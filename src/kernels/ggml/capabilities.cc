@@ -389,6 +389,11 @@ constexpr std::array<Rule, 3> kBf16Product = {
 constexpr std::array<Rule, 2> kFloatConvert = {
     {{.operand = 0, .encodings = kFloatsI32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32F16I32, .layouts = kDense}}};
+// A Q8_0 or Q4_0 cache's cells decoded to F16 (kv_quant.h kKvDecodeF16Name).
+constexpr std::array kKvBlocks = {Encoding::kQ8_0, Encoding::kQ4_0};
+constexpr std::array<Rule, 2> kKvDecode = {
+    {{.operand = 0, .encodings = kKvBlocks, .layouts = kGgml},
+     {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kToBf16 = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kBf16, .layouts = kDense}}};
@@ -1574,6 +1579,30 @@ bool AcceptsAdd(const ex::CapabilityQuery& q) {
          ((a->encoding == b->encoding && out->encoding == a->encoding) ||
           (a->encoding == Encoding::kF32 && b->encoding == Encoding::kF16 &&
            out->encoding == Encoding::kF32));
+}
+
+// CheckKvDecodeF16's contract: whole-block rows, the source contiguous at
+// a whole block from its root, the destination packed F16 of its shape.
+bool AcceptsKvDecode(const ex::CapabilityQuery& q) {
+  const auto* from = Operand(q, 0);
+  const auto* to = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || from == nullptr || to == nullptr || from->ne != to->ne || !from->memory ||
+      !to->memory || from->ne[0] == 0 || from->ne[0] % 32 != 0)
+    return false;
+  const std::uint64_t block = format::Info(from->encoding).block_bytes;
+  const auto& source = *from->memory;
+  if (block == 0 || source.view_offset % block != 0 ||
+      (source.root_alignment != 0 && source.root_alignment < 2))
+    return false;
+  std::uint64_t stride = from->ne[0] / 32 * block, count = from->ne[0];
+  for (std::size_t d = 1; d < 4; ++d) {
+    const auto n = from->ne[d];
+    if (n == 0 || n > static_cast<std::uint64_t>(INT32_MAX) / count) return false;
+    if (n > 1 && source.nb[d] != stride) return false;
+    count *= n;
+    stride *= n;
+  }
+  return PackedOf(to, 2);
 }
 
 bool AcceptsConvert(const ex::CapabilityQuery& q) {
@@ -4663,6 +4692,9 @@ const std::array kEntries = {
         "; selectable for the build's SASS architectures: F16/F32 casts and I32 to F32 within I32 "
         "counts"},
     Entry{kBf16Name, Cap(P(Op::kConvert), kToBf16, &AcceptsAny, true), kBuilt},
+    Entry{kKvDecodeF16Name, Cap(P(Op::kConvert), kKvDecode, &AcceptsKvDecode, true),
+          "; selectable for the build's SASS architectures: contiguous Q8_0 or Q4_0 rows of whole "
+          "blocks into packed F16"},
     Entry{kNvfp4RowsName, Cap(P(Op::kGetRows), kNvfp4Table, &AcceptsNvfp4Rows, true, {}, 2),
           kBuilt},
     Entry{kQRowsName, Cap(P(Op::kGetRows), kQRowsTable, &AcceptsQRows, true, {}, 2),

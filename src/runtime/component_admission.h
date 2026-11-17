@@ -259,7 +259,7 @@ std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
 // execution-domain declarations, and retains its exact charge/refund lifetime.
 // `admitted_semantic` is the admitted spec's identity, taken before
 // composition and per-alias state transformations; a single-stage `model` must
-// be that spec or it under the alias-wide Q8_0 KV encoding, which no numerical
+// be that spec or it under the alias-wide quantized KV encoding, which no numerical
 // site reads. Exact verified source/spec identity is checked once here.
 std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>
 AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,

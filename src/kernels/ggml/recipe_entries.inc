@@ -1226,6 +1226,13 @@ LLMP_GGML_RECIPE(kRopeSetRowsQuantName, llmp::ir::Fused(llmp::ir::FusedKind::kRo
                    return RopeSetRowsQuant(launch, n[0], n[1]);
                  }))
 
+LLMP_GGML_RECIPE(kKvDecodeF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "KvDecodeF16Kernel: a thread per pair of a block's values, d * q exact in F32 "
+                 "rounded once to F16, contiguous Q8_0 or Q4_0 into packed F16; 256 threads a "
+                 "block, no scratch",
+                 1, ([](ConstNodes n) { return CheckKvDecodeF16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return KvDecodeF16(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.select", llmp::ir::Primitive(llmp::ir::Op::kSelect),
                  "I32 nonzero predicate; literal byte copy from chosen dense scalar branch; "
                  "broadcast without arithmetic or inspection of unselected payload",

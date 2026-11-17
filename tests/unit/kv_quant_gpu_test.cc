@@ -908,10 +908,14 @@ struct AttentionCase {
   std::int64_t rows = 0;
   std::int64_t cells = 0;
   float softcap = 0.0f;
+  // gpt-oss-like keys and queries (RE-0xx): one dimension of each K row
+  // carries an outlier of about this many standard deviations (varying by
+  // cell), the queries a quarter of it, and each query head has a sink.
+  float outlier = 0.0f;
 };
 
 TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes) {
-  const std::array<AttentionCase, 17> cases = {{
+  const std::array<AttentionCase, 21> cases = {{
       {.head = 128, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 512},
       {.head = 128, .heads = 4, .kv_heads = 2, .rows = 2, .cells = 512, .softcap = 30.0f},
       {.head = 128, .heads = 14, .kv_heads = 2, .rows = 33, .cells = 768},
@@ -930,13 +934,18 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       {.head = 256, .heads = 8, .kv_heads = 4, .rows = 1, .cells = 512, .softcap = 30.0f},
       {.head = 256, .heads = 8, .kv_heads = 4, .rows = 17, .cells = 512},
       {.head = 256, .heads = 16, .kv_heads = 2, .rows = 1, .cells = 2048},
+      // Q4_0's code offset: Q's rounding must not scale with a block's outlier.
+      {.head = 64, .heads = 16, .kv_heads = 2, .rows = 1, .cells = 512, .outlier = 24.0f},
+      {.head = 64, .heads = 16, .kv_heads = 2, .rows = 33, .cells = 512, .outlier = 24.0f},
+      {.head = 128, .heads = 8, .kv_heads = 2, .rows = 2, .cells = 512, .outlier = 24.0f},
+      {.head = 256, .heads = 8, .kv_heads = 4, .rows = 1, .cells = 512, .outlier = 24.0f},
   }};
   std::uint64_t seed = 900;
   for (const ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
     for (const AttentionCase& ac : cases) {
-      SCOPED_TRACE(std::format("{} D {} heads {}/{} rows {} cells {} softcap {}",
+      SCOPED_TRACE(std::format("{} D {} heads {}/{} rows {} cells {} softcap {} outlier {}",
                                ggml_type_name(type), ac.head, ac.heads, ac.kv_heads, ac.rows,
-                               ac.cells, ac.softcap));
+                               ac.cells, ac.softcap, ac.outlier));
       const std::int64_t d = ac.head;
       const auto row_bytes = ggml_row_size(type, d);
       // K and V: each (KV head, cell) row quantized once; the device cache
@@ -946,8 +955,13 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       std::vector<std::byte> v_cache(k_cache.size());
       std::vector<std::byte> k_ref(k_cache.size());
       std::vector<std::byte> v_ref(k_cache.size());
-      const auto keys = Normal(++seed, N(d * ac.kv_heads * ac.cells));
+      auto keys = Normal(++seed, N(d * ac.kv_heads * ac.cells));
       const auto vals = Normal(++seed, N(d * ac.kv_heads * ac.cells));
+      if (ac.outlier != 0.0f) {
+        const auto spread = Normal(++seed, N(ac.kv_heads * ac.cells), 0.25f);
+        for (std::size_t row = 0; row < spread.size(); ++row)
+          keys[(row * N(d)) + 5] += ac.outlier * (1.0f + spread[row]);
+      }
       for (std::int64_t h = 0; h < ac.kv_heads; ++h) {
         for (std::int64_t cell = 0; cell < ac.cells; ++cell) {
           const std::size_t at = N(((h * ac.cells) + cell) * d);
@@ -961,7 +975,14 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
           std::ranges::copy(v, v_ref.begin() + static_cast<std::ptrdiff_t>(host));
         }
       }
-      const auto queries = Normal(++seed, N(d * ac.rows * ac.heads));
+      auto queries = Normal(++seed, N(d * ac.rows * ac.heads));
+      std::vector<float> sink_values;
+      if (ac.outlier != 0.0f) {
+        for (std::size_t row = 0; row < N(ac.rows * ac.heads); ++row)
+          queries[(row * N(d)) + 5] += ac.outlier / 4.0f;
+        sink_values = Normal(++seed, N(ac.heads), 2.0f);
+        for (float& sink : sink_values) sink += ac.outlier * ac.outlier / 4.0f / std::sqrt(float(d));
+      }
       // Causal over the filled cells: row r at position filled - rows + r.
       const std::int64_t mask_rows = ac.rows + (ac.rows % 2);
       const std::int64_t filled = ac.cells - 37;
@@ -991,8 +1012,14 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       const ir::TensorId v_id = b.Input(kv_format);
       const ir::TensorId mask_id = b.Input(
           ir::Dense(Encoding::kF16, shape({std::uint64_t(ac.cells), std::uint64_t(mask_rows)})));
-      const ir::TensorId out_id = b.Attention(
-          q_id, k_id, v_id, mask_id, {}, ir::AttnParams{.scale = scale, .softcap = ac.softcap});
+      ir::TensorId sinks_id{};
+      if (!sink_values.empty())
+        sinks_id = b.Input(ir::Dense(Encoding::kF32, shape({std::uint64_t(ac.heads)})));
+      const ir::TensorId out_id =
+          b.Attention(q_id, k_id, v_id, mask_id, sinks_id,
+                      ir::AttnParams{.scale = scale,
+                                     .softcap = ac.softcap,
+                                     .sinks = !sink_values.empty()});
       b.Output(out_id);
       auto graph = std::move(b).Finish();
       ASSERT_TRUE(graph.has_value());
@@ -1004,6 +1031,8 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       ASSERT_TRUE(executor->Bind(k_id, std::span(&k_part, 1)).has_value());
       ASSERT_TRUE(executor->Bind(v_id, std::span(&v_part, 1)).has_value());
       ASSERT_TRUE(executor->BindValues(mask_id, mask).has_value());
+      if (!sink_values.empty())
+        ASSERT_TRUE(executor->BindValues(sinks_id, sink_values).has_value());
       ASSERT_TRUE(executor->Run().has_value());
       const auto want = executor->Values(out_id).value();
 
@@ -1019,6 +1048,9 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       for (std::size_t i = 0; i < mask.size(); ++i) mask_bits[i] = ggml_fp32_to_fp16(mask[i]);
       auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, ac.cells, mask_rows), mask_bits);
       auto* node = ggml_flash_attn_ext(c(), q, k, v, m, scale, 0.0f, ac.softcap);
+      if (!sink_values.empty())
+        ggml_flash_attn_ext_add_sinks(
+            node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, ac.heads), sink_values));
       ggml_prec_set_acc(node, GGML_PREC_F32);
       Place(node);
       ASSERT_TRUE(kg::CheckFlashAttnVecQuant(node));
@@ -1031,9 +1063,96 @@ TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes
       const double nmse = Nmse(got, want);
       EXPECT_LE(nmse, kFlashAttnNmse);
       EXPECT_TRUE(std::ranges::all_of(got, [](float x) { return std::isfinite(x); }));
-      std::cout << std::format("{} D {} heads {}/{} rows {} cells {} softcap {}: NMSE {:.3e}\n",
-                               ggml_type_name(type), ac.head, ac.heads, ac.kv_heads, ac.rows,
-                               ac.cells, ac.softcap, nmse);
+      std::cout << std::format(
+          "{} D {} heads {}/{} rows {} cells {} softcap {} outlier {}: NMSE {:.3e}\n",
+          ggml_type_name(type), ac.head, ac.heads, ac.kv_heads, ac.rows, ac.cells, ac.softcap,
+          ac.outlier, nmse);
+    }
+  }
+}
+
+// llmp.kv_decode.f16: a cache's read cells (a view at a whole cell) decoded
+// to F16 equal the reference executor's decode of the same blocks, value
+// for value (each d * q exact, rounded once to F16 on both sides).
+TEST_F(KvQuantTest, BlockDecodeEqualsTheReferenceDecodeExactly) {
+  struct DecodeCase {
+    std::int64_t head, kv_heads, cells, first;
+  };
+  constexpr std::array<DecodeCase, 4> cases = {{{.head = 64, .kv_heads = 8, .cells = 37, .first = 5},
+                                                {.head = 128, .kv_heads = 2, .cells = 300, .first = 0},
+                                                {.head = 256, .kv_heads = 4, .cells = 17, .first = 3},
+                                                {.head = 32, .kv_heads = 1, .cells = 1, .first = 9}}};
+  std::uint64_t seed = 1300;
+  for (const ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+    for (const DecodeCase& dc : cases) {
+      SCOPED_TRACE(std::format("{} D {} KV heads {} cells {} from {}", ggml_type_name(type),
+                               dc.head, dc.kv_heads, dc.cells, dc.first));
+      const std::int64_t width = dc.head * dc.kv_heads;
+      const std::int64_t total = dc.first + dc.cells;
+      const auto row_bytes = ggml_row_size(type, width);
+      auto values = Normal(++seed, N(width * total), 3.0f);
+      // An outlier per row, and a block of zeros (a zero scale).
+      for (std::int64_t cell = 0; cell < total; ++cell) values[N((cell * width) + 7)] += 40.0f;
+      std::fill_n(values.begin() + static_cast<std::ptrdiff_t>(width * (total - 1)), 32, 0.0f);
+      std::vector<std::byte> cache;
+      for (std::int64_t cell = 0; cell < total; ++cell) {
+        const auto row = EncodeRow(type, std::span(values).subspan(N(cell * width), N(width)));
+        cache.insert(cache.end(), row.begin(), row.end());
+      }
+      // The reference: the read cells' blocks, decoded to F16.
+      ir::Builder b;
+      const auto shape = [](std::initializer_list<std::uint64_t> ne) {
+        return llmp::format::ShapeOf(std::vector<std::uint64_t>(ne)).value();
+      };
+      const ir::TensorId in = b.Input(llmp::format::TensorFormat{
+          .encoding = EncodingOf(type),
+          .layout = Layout::kGgmlBlocks,
+          .shape = shape({std::uint64_t(width), std::uint64_t(dc.cells)})});
+      const ir::TensorId out = b.Convert(in, Encoding::kF16);
+      b.Output(out);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph.has_value());
+      auto executor = ref::Executor::Create(*graph);
+      ASSERT_TRUE(executor.has_value());
+      const std::span<const std::byte> read =
+          std::span(cache).subspan(row_bytes * N(dc.first), row_bytes * N(dc.cells));
+      const ref::PartView part{.bytes = read};
+      ASSERT_TRUE(executor->Bind(in, std::span(&part, 1)).has_value());
+      ASSERT_TRUE(executor->Run().has_value());
+      const auto want = executor->Values(out).value();
+
+      // The device: [D, KV heads, cells] of the cache from cell `first`.
+      auto* root = Place(ggml_new_tensor_2d(c(), type, width, total), cache);
+      auto* view = ggml_view_3d(c(), root, dc.head, dc.kv_heads, dc.cells,
+                                ggml_row_size(type, dc.head), root->nb[1],
+                                root->nb[1] * N(dc.first));
+      TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(root->data) +
+                                  (root->nb[1] * N(dc.first)));
+      auto* destination =
+          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, dc.head, dc.kv_heads, dc.cells));
+      auto* node = ggml_cpy(c(), view, destination);
+      TensorArena::Bind(node, reinterpret_cast<std::uintptr_t>(destination->data));
+      ASSERT_TRUE(kg::CheckKvDecodeF16(node));
+      Launched(kg::KvDecodeF16(launch(), node), "the block decode");
+      const auto bits = Download<ggml_fp16_t>(destination);
+      ASSERT_EQ(bits.size(), want.size());
+      std::size_t differ = 0;
+      for (std::size_t i = 0; i < bits.size(); ++i) {
+        if (ggml_fp16_to_fp32(bits[i]) != static_cast<float>(want[i])) ++differ;
+      }
+      EXPECT_EQ(differ, 0U);
+
+      // A view skipping a KV head between cells is not contiguous.
+      if (dc.kv_heads > 1 && dc.cells > 1) {
+        auto* gappy = ggml_view_3d(c(), root, dc.head, dc.kv_heads - 1, dc.cells,
+                                   ggml_row_size(type, dc.head), root->nb[1], 0);
+        TensorArena::Bind(gappy, reinterpret_cast<std::uintptr_t>(root->data));
+        auto* small = Place(
+            ggml_new_tensor_3d(c(), GGML_TYPE_F16, dc.head, dc.kv_heads - 1, dc.cells));
+        auto* refused = ggml_cpy(c(), gappy, small);
+        TensorArena::Bind(refused, reinterpret_cast<std::uintptr_t>(small->data));
+        EXPECT_FALSE(kg::CheckKvDecodeF16(refused));
+      }
     }
   }
 }

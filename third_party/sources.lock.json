@@ -223,9 +223,13 @@
         {
           "path": "patches/ggml/0023-llmp-max-src-12.patch",
           "sha256": "0abef6c1bfa9385ef81573605f7e2d5952fe7e8a2a43d4eb0803a4e4af914780"
+        },
+        {
+          "path": "patches/ggml/0024-llmp-fattn-vec-q4-0-signed-dot.patch",
+          "sha256": "c5d6b37048fb9ba744b35c28e17c388d5c87f1031f3a88c5e8231a91fc41e85f"
         }
       ],
-      "tree_sha256": "d27126708d5de213970464dcfa85ebf379603147724566be4c6c32683d02fe54",
+      "tree_sha256": "5e7187565bea5072ab27fc04da9b0186780c45d73079d4b2a27ad18a9706f916",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

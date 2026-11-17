@@ -1611,3 +1611,18 @@ already gets F32 compute, by upcasting the weights).
   more than ten sources, so this is not proposed there.
 - **Links:** `third_party/patches/ggml/0023-llmp-max-src-12.patch`,
   [m35-f4a-owner-sinks](../experiments/m35-f4a-owner-sinks/README.md).
+
+## The vector attention's Q4_0 key product subtracts Q's unquantized sum (patch 0024)
+
+- **Status:** to send (a small numerical fix, no speed cost expected).
+- **What:** `vec_dot_fattn_vec_KQ_q4_0` (`fattn-common.cuh`) computes
+  `d_K · (Σ nib·q · d_Q − 8 · Σx)`, where `Σx` (`Q_ds.y`, from
+  `quantize_q8_1_to_shared`) is the sum of Q's unquantized values. The
+  rounding error of Q is then weighted by the unsigned code (0..15), not the
+  signed one (−8..7): in a block whose scale an outlier sets, every code near
+  8 adds about `8 · d_K` times its Q element's rounding error. With attention
+  sinks this shifts mass between the sink and the tokens (RE-075; Q4_0 K/V at decode; measured on kv_quant_gpu_test's outlier cases, NMSE 1e-4 to 6.8e-4 before, 1e-5 to 2.3e-5 after). Patch 0024 subtracts 8 from the codes
+  (`__vsub4`) and drops the `Q_ds.y` term. The same pattern in
+  `vec_dot_fattn_vec_KQ_q5_0` was not changed (not compiled here).
+- **Links:** `third_party/patches/ggml/0024-llmp-fattn-vec-q4-0-signed-dot.patch`,
+  [m35-kvq4](../experiments/m35-kvq4/README.md).

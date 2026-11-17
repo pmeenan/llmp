@@ -4822,6 +4822,22 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         Node(t, id);
         return {};
       }
+      if (impl == kKvDecodeF16Name) {
+        if (auto match = Matches(p_.tensor(n.src[0]), src(0), "a block decode source"); !match)
+          return match;
+        const auto& dims = out.shape().ne;
+        ggml_tensor* destination = ggml_new_tensor_4d(
+            c_, GGML_TYPE_F16, static_cast<std::int64_t>(dims[0]),
+            static_cast<std::int64_t>(dims[1]), static_cast<std::int64_t>(dims[2]),
+            static_cast<std::int64_t>(dims[3]));
+        ggml_tensor* t = ggml_cpy(c_, src(0), destination);
+        if (auto match = Matches(out, t, "a block decode result"); !match) return match;
+        placed_root_[n.out[0].v] = destination;
+        made_.at(n.out[0].v) = t;
+        Node(destination, id);
+        Node(t, id);
+        return {};
+      }
       if (impl == kBf16Name) {
         ggml_tensor* t = ToBf16(c_, src(0));
         made_.at(n.out[0].v) = t;
@@ -6513,12 +6529,15 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
   for (std::uint32_t i = 0; i < made_.size(); ++i) {
     const TensorId output{i};
     const auto producer = p_.producer(output);
-    if (p_.node(producer).key != ir::Primitive(Op::kConvert) ||
-        Selected(producer) != "ggml.convert")
-      continue;
+    if (p_.node(producer).key != ir::Primitive(Op::kConvert)) continue;
+    const auto selected = Selected(producer);
+    if (selected != "ggml.convert" && selected != kKvDecodeF16Name) continue;
     const auto placed = placed_root_.find(output.v);
     auto* copy = made_[i];
-    if (!copy || placed == placed_root_.end() || p_.root(output) != output || !CheckConvert(copy) ||
+    const bool checked =
+        copy != nullptr && (selected == kKvDecodeF16Name ? CheckKvDecodeF16(copy).has_value()
+                                                          : CheckConvert(copy).has_value());
+    if (!copy || placed == placed_root_.end() || p_.root(output) != output || !checked ||
         copy->src[1] != placed->second || copy->view_src != copy->src[1] || copy->view_offs != 0 ||
         copy->type != copy->src[1]->type || !std::ranges::equal(copy->nb, copy->src[1]->nb))
       return Refused("a conversion destination differs from its owned planned output");

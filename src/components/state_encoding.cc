@@ -50,14 +50,37 @@ std::expected<void, std::string> Visit(const spec::Stage& stage, const F& f) {
   return {};
 }
 
+bool Quantized(format::Encoding encoding) {
+  return encoding == format::Encoding::kQ8_0 || encoding == format::Encoding::kQ4_0;
+}
+
 }  // namespace
+
+std::optional<format::Encoding> KvCacheEncodingOf(std::string_view name) {
+  if (name == "f16") return format::Encoding::kF16;
+  if (name == "q8_0") return format::Encoding::kQ8_0;
+  if (name == "q4_0") return format::Encoding::kQ4_0;
+  return std::nullopt;
+}
+
+std::string_view KvCacheEncodingName(format::Encoding encoding) {
+  switch (encoding) {
+    case format::Encoding::kF16:
+      return "f16";
+    case format::Encoding::kQ8_0:
+      return "q8_0";
+    case format::Encoding::kQ4_0:
+      return "q4_0";
+    default:
+      return {};
+  }
+}
 
 std::expected<std::uint64_t, std::string> KvCacheEncodingBytes(const spec::ModelSpec& model,
                                                                format::Encoding encoding) {
   if (encoding == format::Encoding::kF16) return 0;
-  if (encoding != format::Encoding::kQ8_0 || model.pipeline != spec::PipelineKind::kLlm ||
-      model.stages.empty() || model.stages.size() > 2 ||
-      model.stages.front().role != spec::StageRole::kTarget ||
+  if (!Quantized(encoding) || model.pipeline != spec::PipelineKind::kLlm || model.stages.empty() ||
+      model.stages.size() > 2 || model.stages.front().role != spec::StageRole::kTarget ||
       !model.stages.front().reads.empty() ||
       (model.stages.size() == 1 && !model.stages.front().taps.empty()))
     return std::unexpected("KV encoding requires a single independent LLM target");
@@ -115,6 +138,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
     }
     return {};
   }
+  const std::string_view name = KvCacheEncodingName(encoding);
   for (const auto& stage : model.stages) {
     const StageFacts facts{.width = stage.stream.width,
                            .context = stage.context,
@@ -146,7 +170,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
           }
           spec::ComponentRef candidate{
               .kind = component.kind, .version = component.version, .params = component.params};
-          SetEncoding(candidate, "q8_0");
+          SetEncoding(candidate, name);
           auto instance =
               MakeInstance(candidate, facts, layer ? Site::kLayer : Site::kEmbedding, 0, 0);
           if (!instance) return std::unexpected(instance.error());
@@ -161,7 +185,7 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
         if (definition && std::ranges::any_of(definition->params, [](const ParamSpec& p) {
               return p.name == "kv_encoding";
             })) {
-          SetEncoding(component, "q8_0");
+          SetEncoding(component, name);
         }
       }
   return {};
@@ -172,7 +196,8 @@ spec::ModelSpec WithoutKvCacheEncoding(const spec::ModelSpec& model) {
   for (auto& stage : source.stages)
     spec::EachComponent(stage, [](spec::ComponentRef& component, const std::string&) {
       std::erase_if(component.params, [](const spec::Param& p) {
-        return p.name == "kv_encoding" && p.value == spec::ParamValue(std::string("q8_0"));
+        return p.name == "kv_encoding" && (p.value == spec::ParamValue(std::string("q8_0")) ||
+                                           p.value == spec::ParamValue(std::string("q4_0")));
       });
     });
   return source;

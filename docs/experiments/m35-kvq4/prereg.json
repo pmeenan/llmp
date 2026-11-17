@@ -1,0 +1,55 @@
+{
+  "format": "llmp-kvq4-prereg/1",
+  "name": "KVQ4: kv_cache_encoding = \"q4_0\" quality against llama.cpp's F16-K/V truth, bounded by llama.cpp's own Q4_0-K/V cost",
+  "written": "2026-11-16, before any Q4_0 reference or native run of this slice",
+  "families": {
+    "muse": {
+      "kind": "dense (attention.dense D128, output gate)",
+      "env": "../m35-muse-glimmer-30b/env.sh",
+      "host": "spark-b"
+    },
+    "gptoss": {
+      "kind": "MoE (MXFP4 experts; attention.dense D64 with sinks, alternating 128-window)",
+      "env": "../m35-gpt-oss-120b/env.sh",
+      "host": "spark-b"
+    }
+  },
+  "phases": [
+    "short (1,024 IDs, 1,023 targets)",
+    "depth (9,216 IDs, 9,215 targets)"
+  ],
+  "truth": "T = the family's existing governing reference dump reference-PHASE.jsonl (llama.cpp v0.6.0 in the pinned reference image, 512-row batches, flash attention on, F16 K/V); its SHA-256 is printed before any comparison",
+  "same_format_reference": "R_g = llama.cpp v0.6.0, same image and IDs, K and V cache type Q4_0 (type_k = type_v = GGML_TYPE_Q4_0), flash attention on (quantized V needs it), at batch geometries g in {512, 64, 2048}",
+  "native": {
+    "N4": "llmp-runtime from this slice's tree, [models.ALIAS] kv_cache_encoding = \"q4_0\", 512-row prefill chunks, one slot",
+    "N16": "the same build with the default F16 K/V (kv_cache_encoding absent), 512-row chunks: the native cost baseline"
+  },
+  "metrics": "tools/reference/logits.py compare of X against T (two-way 0.5-nat near-tie rule): hard mismatches h, mean |dNLL| a, signed PPL change p in percent (X against T)",
+  "bounds_rule": {
+    "why": "Q4_0 K/V is lossy by design (D-108, D-117): native Q4_0 cannot be held to llama.cpp's F16 self-variance. It is held to the same size of loss llama.cpp's own Q4_0 K/V incurs against its F16 truth, plus the family's already pre-registered F16 engine allowance (bounds-PHASE.json of the family's directory), since mean |dNLL| obeys the triangle inequality across the two effects.",
+    "max_hard_mismatches": "max_g h(R_g) + the family's F16 bounds-PHASE.json max_hard_mismatches",
+    "max_mean_abs_nll_diff": "max_g a(R_g) + the family's F16 bounds-PHASE.json max_mean_abs_nll_diff, rounded up to 3 decimals",
+    "max_ppl_increase_pct": "one-sided: p(N4) <= max_g p(R_g) + the family's F16 bounds-PHASE.json max_abs_ppl_delta_pct; a lower PPL than that passes (closer to truth)",
+    "written_to": "bounds-FAMILY-PHASE.json in this directory, from the R_g compares only, before the first N4 run; never edited afterwards"
+  },
+  "recorded_cost": "per family and phase: PPL(N4)/PPL(N16) - 1 and PPL(R_512)/PPL(T) - 1, in percent, plus each arm's a and h against T",
+  "decision_tree": {
+    "pass": "every metric of N4 within its bound in both phases: record numbers in README.md and docs; q4_0 is supported on that family",
+    "fail": "run native q8_0 through the same compare as a diagnostic; confirm the plan selected ggml.flash_attn_ext.vec_q4_0 and the quantizing store; if N4's loss is larger than llama.cpp's by more than the allowance, treat it as a defect and debug (never loosen a bound); if not fixable in this slice, q4_0 refuses on that family at configuration and the docs say so",
+    "reference_fails_to_run": "a geometry llama.cpp cannot run with Q4_0 K/V is dropped from g with the error recorded; at least 512 must run"
+  },
+  "speed": "not speed-gated (an opt-in quality-for-speed mode); one coarse C1 decode reading of N4 against N16 is recorded as a note",
+  "amendments": [
+    {
+      "date": "2026-11-16",
+      "label": "Debugging round 2 (Fix A), written before its runs; bounds files unchanged",
+      "change": "Attention of several query rows (prefill chunks, non-row-invariant verify) over Q4_0 K/V decodes the read cells to F16 (llmp.kv_decode.f16) and runs the F16 attention kernels, as llama.cpp's own selector does past two rows (launch_fattn need_f16_K/V); one-row attention keeps ggml.flash_attn_ext.vec_q4_0. GGML patch 0024 stays.",
+      "runs": "N4 on gpt-oss short and depth, Muse short and depth, each through gate.sh check against the unchanged bounds-FAMILY-PHASE.json",
+      "decision_tree": {
+        "accept": "a family passes every metric in both phases and gpt-oss lands near llama.cpp's own Q4_0 cost (R512/T +19% short, +40% depth): q4_0 is accepted on the attention paths the passing families exercise; other paths refuse generically by their properties (head size, sinks, window, softcap) at configuration",
+        "refuse": "either family still fails: stop iterating; q4_0 refuses everywhere (Rule::kUnsupported, the reason naming the open defect and RE-075); 0024 and the plumbing stay; remaining suspects (the store on real gpt-oss K: bias and outliers; the YaRN unrounded RoPE-store fusion) become an open plan item"
+      },
+      "speed": "one coarse Muse C1 8,192-deep reading of decode and prefill, N4 against N16 (a note, opt-in mode)"
+    }
+  ]
+}

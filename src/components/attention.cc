@@ -245,7 +245,7 @@ constexpr std::array<ParamSpec, kCommon + N> WithCommon(const std::array<ParamSp
   return out;
 }
 
-constexpr std::array<std::string_view, 2> kKvEncodings{"f16", "q8_0"};
+constexpr std::array<std::string_view, 3> kKvEncodings{"f16", "q8_0", "q4_0"};
 // A block drafter's cache (DFlash2's): its target's steps write its K and V
 // from its injection (embedding.inject), a ring of `cells` cells by
 // position, and its own steps' rows see every row of their block. The
@@ -400,7 +400,9 @@ Dims DimsOf(const Instance& in) {
                                      ? static_cast<std::uint32_t>(p.Int("yarn_context"))
                                      : in.stage.context;
   const auto enc_name = p.Name("kv_encoding");
-  const Encoding kv_enc = enc_name == "q8_0" ? Encoding::kQ8_0 : Encoding::kF16;
+  const Encoding kv_enc = enc_name == "q8_0"   ? Encoding::kQ8_0
+                          : enc_name == "q4_0" ? Encoding::kQ4_0
+                                               : Encoding::kF16;
   const bool parallel = !borrowed && p.Flag("parallel");
   const bool longrope = !borrowed && p.Flag("longrope");
   const bool qkv_fused = !borrowed && p.Flag("qkv_fused");
@@ -520,7 +522,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
           "rope_sections (three or four, their pairs rope_dims) need a plain NEOX rotation of a "
           "cached attention");
   }
-  if (d.stateless && d.kv_encoding == Encoding::kQ8_0) {
+  const bool quantized_kv = d.kv_encoding != Encoding::kF16;
+  if (d.stateless && quantized_kv) {
     return std::unexpected("stateless attention does not use quantized KV state");
   }
   if (d.kv_encoding == Encoding::kQ8_0 &&
@@ -529,6 +532,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected(
         "quantized KV requires owned D64/D128/D256/D512 attention, equal K/V, "
         "no explicit scores and softcap only at D128/D256");
+  // GGML's vector kernel compiles Q4_0 K/V at D64, D128 and D256 only
+  // (fattn-vec-instance-q4_0-q4_0.cu; kv_quant.h).
+  if (d.kv_encoding == Encoding::kQ4_0 &&
+      (d.kd != d.vd || (d.kd != 64 && d.kd != 128 && d.kd != 256) || d.explicit_scores ||
+       (d.kd == 64 && d.softcap != 0.0F)))
+    return std::unexpected(
+        "Q4_0 KV requires owned D64/D128/D256 attention, equal K/V, no explicit scores and "
+        "softcap only at D128/D256");
   if (d.heads % d.kv_heads != 0) return std::unexpected("heads are not a multiple of kv_heads");
   if (d.rope_dims % 2 != 0 || d.rope_offset + d.rope_dims > d.kd) {
     return std::unexpected("rope_dims is odd or past key_dim");
@@ -1154,11 +1165,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     // A chunked ring's segment reads its own chunk's cells (ReadFirst).
     const std::uint64_t first = f.step.ReadFirst(s, cells);
+    const bool row_by_row = f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores;
+    // Q4_0 K/V: several query rows read them decoded to F16 (the F16
+    // tensor-core and owner kernels, as llama.cpp's own selector does past
+    // two rows); one row (decode, or a row-invariant verify's rows) reads
+    // the blocks directly with the vector kernel (KVQ4, debugging round 2).
+    const bool decode_f16 = d.kv_encoding == Encoding::kQ4_0 && seg.rows > 1 && !row_by_row;
     const ir::TensorId keys =
-        EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first);
+        EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first, decode_f16);
     const ir::TensorId values =
-        EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false, first);
-    if (f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores) {
+        EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false, first, decode_f16);
+    if (row_by_row) {
       // D-092's exact verify: the attention kernel's column tiles and KV
       // split follow the query rows, so each row attends alone, as its
       // one-row decode step does: its query row and mask row over the same
@@ -1282,8 +1299,8 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
 std::expected<void, std::string> Reference(RefIO& io) {
   const Instance& in = *io.instance;
   const Dims d = DimsOf(in);
-  if (!d.stateless && d.kv_encoding == Encoding::kQ8_0 && io.store_row == nullptr)
-    return std::unexpected("Q8_0 reference state requires the block row codec");
+  if (!d.stateless && d.kv_encoding != Encoding::kF16 && io.store_row == nullptr)
+    return std::unexpected("quantized reference state requires the block row codec");
   const std::uint64_t width = d.width;
   const std::uint64_t rows = io.rows();
   const std::uint64_t axes = (d.rope_axes[1] != 0 || d.rope_axes[2] != 0) ? 3U : 1U;

@@ -537,6 +537,14 @@ kv_cache_encoding = "q8_0"
 The selected Q8 attention also quantizes queries to Q8_1 internally. Paired
 quality reports measure that complete selected path, not cache storage alone.
 
+`kv_cache_encoding = "q4_0"` parses but refuses at model setup, for every
+model, until its quality gate passes: against llama.cpp's own Q4_0 cache it
+fails on Muse (depth hard mismatches) and gpt-oss (short PPL +74.8% against
+llama.cpp's +19%; slice KVQ4, [m35-kvq4](experiments/m35-kvq4/README.md),
+plan item KVQ4-2). Its kernels and state plumbing are in place: Q4_0 stores,
+one-row attention over the blocks (`vec_q4_0`, GGML patch 0024), and
+several-row attention over cells decoded to F16 (`llmp.kv_decode.f16`).
+
 `[models.NAME] fp4_activation_encoding` chooses how the products of FP4
 weights (MXFP4 and NVFP4 in GGML block layouts) that GGML's tile kernel
 (`ggml.mul_mat*.mmq`) runs on a Blackwell GPU pack their activations

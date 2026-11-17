@@ -8,7 +8,12 @@
 //
 //   llamacpp_logits --model GGUF --top-k K --out ROWS.jsonl
 //                   [--n-ubatch N] [--n-batch N] [--flash-attn auto|on|off]
-//                   [--swa-full 0|1] [--kv-unified 0|1] -- DOC.i32...
+//                   [--swa-full 0|1] [--kv-unified 0|1]
+//                   [--cache-type default|f16|q8_0|q4_0] -- DOC.i32...
+//
+// --cache-type sets the K and V cache type of the context (type_k = type_v);
+// "default" leaves llama.cpp's own (F16). A quantized V cache needs flash
+// attention on (KVQ4's same-format reference, docs/experiments/m35-kvq4/).
 //
 // Each DOC.i32 holds one document's token IDs (little-endian int32). Each
 // document is decoded from an empty memory with logits at every position;
@@ -49,7 +54,7 @@ std::vector<llama_token> ReadIds(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_path, out_path, flash = "auto";
+  std::string model_path, out_path, flash = "auto", cache = "default";
   int top_k = 20, n_ubatch = 512, n_batch = 2048, swa_full = 0, kv_unified = 0;
   std::vector<std::string> docs;
   for (int i = 1; i < argc; ++i) {
@@ -70,6 +75,8 @@ int main(int argc, char** argv) {
       n_batch = std::stoi(value());
     else if (a == "--flash-attn")
       flash = value();
+    else if (a == "--cache-type")
+      cache = value();
     else if (a == "--swa-full")
       swa_full = std::stoi(value());
     else if (a == "--kv-unified")
@@ -81,6 +88,8 @@ int main(int argc, char** argv) {
     }
   }
   if (model_path.empty() || out_path.empty() || docs.empty() || top_k < 1) Die("usage");
+  if (cache != "default" && cache != "f16" && cache != "q8_0" && cache != "q4_0")
+    Die("--cache-type is default, f16, q8_0 or q4_0");
 
   std::vector<std::vector<llama_token>> documents;
   std::size_t longest = 0;
@@ -105,6 +114,10 @@ int main(int argc, char** argv) {
   cp.flash_attn_type = flash == "on"    ? LLAMA_FLASH_ATTN_TYPE_ENABLED
                        : flash == "off" ? LLAMA_FLASH_ATTN_TYPE_DISABLED
                                         : LLAMA_FLASH_ATTN_TYPE_AUTO;
+  if (cache != "default") {
+    cp.type_k = cache == "q4_0" ? GGML_TYPE_Q4_0 : cache == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    cp.type_v = cp.type_k;
+  }
   cp.swa_full = swa_full != 0;
   cp.kv_unified = kv_unified != 0;
   cp.no_perf = true;
@@ -168,10 +181,10 @@ int main(int argc, char** argv) {
   llama_batch_free(batch);
   std::printf(
       "{\"n_ctx\":%u,\"n_batch\":%u,\"n_ubatch\":%u,\"flash_attn\":\"%s\",\"swa_full\":%s,"
-      "\"kv_unified\":%s,\"n_gpu_layers\":-1,\"type_k\":\"default\",\"type_v\":\"default\","
+      "\"kv_unified\":%s,\"n_gpu_layers\":-1,\"type_k\":\"%s\",\"type_v\":\"%s\","
       "\"n_vocab\":%d,\"log_softmax\":\"float64\"}\n",
       llama_n_ctx(ctx), cp.n_batch, cp.n_ubatch, flash.c_str(), swa_full ? "true" : "false",
-      kv_unified ? "true" : "false", n_vocab);
+      kv_unified ? "true" : "false", cache.c_str(), cache.c_str(), n_vocab);
   llama_free(ctx);
   llama_model_free(model);
   return 0;

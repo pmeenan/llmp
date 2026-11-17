@@ -899,7 +899,14 @@ carried):
   Ripple-65B Preview (owner, 2026-11-04; archived, waiting for a merged
   llama.cpp or vLLM reference, [m35-families.md](m35-families.md#owner-requested-addition-ripple-65b-preview)).
 - Engine and runtime: masking head rows past `tokenizer_vocab`
-  ([RE-050](rough-edges.md)); `Q4_0` as a KV cache encoding setting; Qwen2's
+  ([RE-050](rough-edges.md)); `Q4_0` as a KV cache encoding setting (slice
+  KVQ4: the choice, kernels and state plumbing landed; it refuses at setup
+  because its quality gate fails, [m35-kvq4](experiments/m35-kvq4/README.md));
+  **KVQ4-2**: find the remaining Q4_0 KV loss (gpt-oss short +74.8% PPL vs
+  llama.cpp's +19%, Muse depth hard mismatches 313 > 284) — suspects the
+  quantizing store on real gpt-oss K (bias, per-head outliers) and the fused
+  YaRN-unrounded RoPE store, then one-row sinks/window handling — re-gate under
+  the unchanged bounds and lift the refusal; Qwen2's
   single-owner policy, the DeepSeek-only schedule products and the kernel
   capability predicates that name DeepSeek, Qwen3.8 or Gemma dimensions (U7
   below).

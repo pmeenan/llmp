@@ -62,7 +62,9 @@ TEST(ReferenceDecode, ComponentStateRowReusesWholeBlockCodec) {
     ASSERT_TRUE(ref::StoreStateRow(Encoding::kQ8_0, input, output));
     for (std::size_t i = 0; i < width; ++i) EXPECT_EQ(output[i], decoded[i]);
     std::ranges::fill(output, -999.0);
-    EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_0, input, output));
+    // Q4_0 (slice KVQ4) takes the same codec; Q4_1 and partial blocks refuse
+    // without writing.
+    EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_1, input, output));
     EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ8_0, std::span(input).first(width - 1), output));
     EXPECT_TRUE(std::ranges::all_of(output, [](double x) { return x == -999.0; }));
   }

@@ -144,6 +144,18 @@ TEST(ModelSettings, LossyCacheChoiceRequiresMatchingFactsAndIsNotCalibrated) {
   entry.drafter.reset();
   entry.overrides.erase("kv_cache_encoding");
   EXPECT_FALSE(ResolveSettings(entry, facts, &calibration, false));
+  // Q4_0 parses and must match the authenticated facts, then refuses for
+  // every model until its quality gate passes (KVQ4).
+  entry.overrides["kv_cache_encoding"] = std::string("q4_0");
+  EXPECT_FALSE(ResolveSettings(entry, facts, &calibration, false));
+  facts.kv_cache_encoding = "q4_0";
+  const auto q4 = ResolveSettings(entry, facts, &calibration, false);
+  ASSERT_FALSE(q4);
+  EXPECT_NE(q4.error().find("q4_0"), std::string::npos) << q4.error();
+  EXPECT_NE(q4.error().find("RE-075"), std::string::npos) << q4.error();
+  entry.overrides["kv_cache_encoding"] = std::string("q4_1");
+  facts.kv_cache_encoding = "q4_1";
+  EXPECT_FALSE(ResolveSettings(entry, facts, &calibration, false));
   auto image_entry = Model("image");
   image_entry.artifact.reset();
   image_entry.composition = std::string(64, 'c');

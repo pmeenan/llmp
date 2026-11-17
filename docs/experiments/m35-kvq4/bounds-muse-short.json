@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "KVQ4, muse, phase short, from llama.cpp's own Q4_0 K/V cost against its F16 truth (prereg.json's rule over R2048, R512, R64): worst hard 34, worst mean |dNLL| 0.17614, worst signed PPL change 4.3865%; plus the family's F16 bounds (hard 9, mean |dNLL| 0.07, |PPL change| 2.0%). Written before any native Q4_0 run.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 43,
+  "max_ppl_increase_pct": 6.3865,
+  "max_mean_abs_nll_diff": 0.247
+ }
+}

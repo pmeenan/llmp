@@ -2626,6 +2626,13 @@ declared with capabilities; the bounded dense Q8_0 opt-in below now consumes the
   (the kernel's Q8_1 Q and F16 V accumulation). The builder's six tests
   (before the below-normal-range test and the GQA-1 and 1,025-row cases
   were added) pass on the workstation's RTX 3080 Ti (sm_86).
+  Slice KVQ4 (2026-11-16): GGML patch 0024 makes the Q4_0 key product use
+  signed codes (RE-075; Q4_0 NMSE with outliers and sinks 1.0e-5 to 2.3e-5),
+  and attention of several query rows over Q4_0 reads the read cells decoded
+  to a transient F16 tensor (`llmp.kv_decode.f16`, an IR Convert from a
+  GGML-block tensor; components/attention.cc) with the F16 kernels, as
+  llama.cpp does; one-row attention keeps `vec_q4_0`. An alias's `q4_0` still
+  refuses at setup: its model-level gate fails (plan item KVQ4-2).
 
 **Bounded dense Q8_0 opt-in (D-117).** The shared dense component computes
 blocked K/V cell strides with the format size rule, uses existing quantizing

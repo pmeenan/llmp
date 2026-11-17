@@ -99,7 +99,9 @@ ir::TensorId EmitSigmoidOutputGate(ir::Builder& b, ir::TensorId attended, ir::Te
 
 ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId values,
                               ir::TensorId store_cells, Encoding kv_encoding) {
-  if (kv_encoding == Encoding::kQ8_0 && b.tensor(values).format.encoding != Encoding::kF32) {
+  // GGML's quantizing set_rows takes F32 rows into Q8_0 or Q4_0 (kv_quant.h).
+  if ((kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0) &&
+      b.tensor(values).format.encoding != Encoding::kF32) {
     values = b.Convert(values, Encoding::kF32);
   }
   return b.CacheStore(state, values, store_cells);
@@ -107,10 +109,11 @@ ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId v
 
 ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t dim,
                              std::uint64_t kv_heads, std::uint64_t read_cells, bool direct_3d_f16,
-                             std::uint64_t first_cell) {
+                             std::uint64_t first_cell, bool decode_f16) {
   // A cell is one row of the cache ([cell values, cells]).
   const std::uint64_t offset = first_cell * b.tensor(cache).nb[1];
-  if (direct_3d_f16 && b.tensor(cache).format.encoding != Encoding::kQ8_0) {
+  const auto cache_encoding = b.tensor(cache).format.encoding;
+  if (direct_3d_f16 && cache_encoding != Encoding::kQ8_0 && cache_encoding != Encoding::kQ4_0) {
     const std::uint64_t el = 2;
     const std::uint64_t kv = dim * kv_heads;
     return b.View(cache, Shape({dim, read_cells, kv_heads}),
@@ -119,7 +122,11 @@ ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t d
   const format::Shape shape = Shape({dim, kv_heads, read_cells});
   auto format = b.tensor(cache).format;
   format.shape = shape;
-  return b.Permute(b.View(cache, shape, ir::NaturalStrides(format), offset), {0, 2, 1, 3});
+  ir::TensorId cells = b.View(cache, shape, ir::NaturalStrides(format), offset);
+  if (decode_f16 && format.layout == format::Layout::kGgmlBlocks) {
+    cells = b.Convert(cells, Encoding::kF16);
+  }
+  return b.Permute(cells, {0, 2, 1, 3});
 }
 
 ir::TensorId EmitSegmentQueries(ir::Builder& b, ir::TensorId q, std::uint64_t kd,
@@ -176,7 +183,8 @@ std::expected<void, std::string> StoreKvCacheRow(std::vector<double>& cache, std
   for (std::uint64_t head = 0; head < kv_heads; ++head) {
     auto dst = std::span(cache).subspan((cell * row_width) + (head * dim), dim);
     const auto src = values.subspan((row * row_width) + (head * dim), dim);
-    if (kv_encoding == Encoding::kQ8_0) {
+    if (kv_encoding == Encoding::kQ8_0 || kv_encoding == Encoding::kQ4_0) {
+      if (store_row == nullptr) return std::unexpected("quantized KV rows require a block codec");
       if (auto stored = store_row(kv_encoding, src, dst); !stored) return stored;
     } else {
       for (std::size_t j = 0; j < dst.size(); ++j) dst[j] = Stored(kv_encoding, src[j]);

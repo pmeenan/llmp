@@ -105,6 +105,57 @@ std::expected<void, KernelFailure> Launch(LaunchContext& launch,
 
 }  // namespace
 
+namespace {
+
+// A thread per pair of a block's values j and j + 16 (one Q4_0 byte's two
+// codes): sixteen consecutive threads write sixteen consecutive halves
+// twice. d * q is exact in F32 (an F16 scale times a code of at most 8
+// bits); __float2half_rn rounds it once.
+template <ggml_type kType>
+__global__ void KvDecodeF16Kernel(const char* __restrict__ source, __half* __restrict__ out,
+                                  std::uint32_t pairs) {
+  const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= pairs) {
+    return;
+  }
+  const std::uint32_t block = t / 16;
+  const std::uint32_t j = t % 16;
+  __half* y = out + (std::uint64_t{block} * 32);
+  if constexpr (kType == GGML_TYPE_Q4_0) {
+    const auto* b = reinterpret_cast<const block_q4_0*>(source) + block;
+    const float d = __half2float(b->d);
+    const int q = b->qs[j];
+    y[j] = __float2half_rn(__fmul_rn(d, static_cast<float>((q & 0x0F) - 8)));
+    y[j + 16] = __float2half_rn(__fmul_rn(d, static_cast<float>((q >> 4) - 8)));
+  } else {
+    const auto* b = reinterpret_cast<const block_q8_0*>(source) + block;
+    const float d = __half2float(b->d);
+    y[j] = __float2half_rn(__fmul_rn(d, static_cast<float>(b->qs[j])));
+    y[j + 16] = __float2half_rn(__fmul_rn(d, static_cast<float>(b->qs[j + 16])));
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> KvDecodeF16(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckKvDecodeF16(node); !checked) {
+    return checked;
+  }
+  const ggml_tensor* source = node->src[0];
+  const auto pairs = static_cast<std::uint32_t>(ggml_nelements(source) / 2);
+  return launch.Run(base::Bytes(0), [node, source, pairs](ggml_backend_cuda_context& context) {
+    constexpr std::uint32_t kThreads = 256;
+    const std::uint32_t blocks = (pairs + kThreads - 1) / kThreads;
+    const auto* x = static_cast<const char*>(source->data);
+    auto* y = static_cast<__half*>(node->src[1]->data);
+    if (source->type == GGML_TYPE_Q4_0) {
+      KvDecodeF16Kernel<GGML_TYPE_Q4_0><<<blocks, kThreads, 0, context.stream()>>>(x, y, pairs);
+    } else {
+      KvDecodeF16Kernel<GGML_TYPE_Q8_0><<<blocks, kThreads, 0, context.stream()>>>(x, y, pairs);
+    }
+  });
+}
+
 std::expected<void, KernelFailure> SetRowsQuant(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckSetRowsQuant(node); !checked) {
     return checked;

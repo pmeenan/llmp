@@ -1,0 +1,378 @@
+{
+  "muse-short": {
+    "R512": {
+      "h": 34,
+      "a": 0.17614,
+      "p": 2.7748,
+      "ppl": 12.541,
+      "near": 52,
+      "T_ppl": 12.2024,
+      "sha256": "955328fd1cb809f1f01c1233a89da96909981cd1c1c081eae3da86850cce437e"
+    },
+    "R64": {
+      "h": 28,
+      "a": 0.16786,
+      "p": 4.3865,
+      "ppl": 12.7377,
+      "near": 58,
+      "T_ppl": 12.2024,
+      "sha256": "485762487139f6e41177c54c0306e13a53ddba6d41e988b8a4de7b47ad50bb47"
+    },
+    "R2048": {
+      "h": 27,
+      "a": 0.16707,
+      "p": 3.8236,
+      "ppl": 12.669,
+      "near": 67,
+      "T_ppl": 12.2024,
+      "sha256": "363ee5e113b44dc5df4cea9765806cedc7953fc9efb68099618245b213657dfc"
+    },
+    "N16": {
+      "h": 0,
+      "a": 0.04573,
+      "p": 0.0492,
+      "ppl": 12.2084,
+      "near": 23,
+      "T_ppl": 12.2024,
+      "sha256": "3c0ac5a662cd319a43cd005f0317fb9a43317b1cf99cc754155035fab6a8bbfc"
+    },
+    "N8": {
+      "h": 0,
+      "a": 0.04853,
+      "p": 0.1377,
+      "ppl": 12.2192,
+      "near": 25,
+      "T_ppl": 12.2024,
+      "sha256": "54cd8c55e774ba9d4b1323f963c9f348f7824690cf498fb47065075e333436cb"
+    },
+    "N4": {
+      "h": 43,
+      "a": 0.19454,
+      "p": 2.9261,
+      "ppl": 12.5595,
+      "near": 62,
+      "T_ppl": 12.2024,
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 43,
+          "limit": 43,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 2.9260514468344434,
+          "limit": 6.3865,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.1945364331674649,
+          "limit": 0.247,
+          "pass": true
+        }
+      ],
+      "pass": true,
+      "bounds_sha256": "ce0bcd09b8afcafc68642b7033ad7ddd79db5813606b89ae94e741ae81f57c79",
+      "sha256": "06a0afa4b691dd24122a14e92050235b0b4f5ad9bfc8e3ea91e99921984f0759"
+    },
+    "T_sha256": "6b646a19326c42e21367b87ed75ecbb222751d2d40007a8063fccec0fb37412e",
+    "N4-r2": {
+      "h": 34,
+      "a": 0.1991,
+      "p": 3.494,
+      "ppl": 12.6288,
+      "T_ppl": 12.2024,
+      "verdict": "PASS",
+      "sha256": "9576b98e6f21647be2f549a812f35434f2e36db69d449b3528c2878810abf65e",
+      "job": "spark-b kvq4-r2-muse",
+      "round": "debugging round 2 (Fix A, patch 0024)"
+    }
+  },
+  "muse-depth": {
+    "R512": {
+      "h": 260,
+      "a": 0.18913,
+      "p": 2.7273,
+      "ppl": 14.4072,
+      "near": 640,
+      "T_ppl": 14.0247,
+      "sha256": "334da33f7b52a2f77351107f8e471f62ec5c9214931f9f9cad85536c47497d64"
+    },
+    "R64": {
+      "h": 248,
+      "a": 0.18668,
+      "p": 2.7091,
+      "ppl": 14.4046,
+      "near": 589,
+      "T_ppl": 14.0247,
+      "sha256": "4614853c6f8354b80a67c36257a051060e6192caefd2a5aa3e2ad01f4cba2aab"
+    },
+    "R2048": {
+      "h": 266,
+      "a": 0.18478,
+      "p": 2.6411,
+      "ppl": 14.3951,
+      "near": 653,
+      "T_ppl": 14.0247,
+      "sha256": "72e1557838cd6468fb87880b16cb0a3183d39ced87e5f068061622418b4403e1"
+    },
+    "N16": {
+      "h": 0,
+      "a": 0.0515,
+      "p": -0.1534,
+      "ppl": 14.0032,
+      "near": 234,
+      "T_ppl": 14.0247,
+      "sha256": "382665e49b60213a428a20a0dd391e159a286665fa6a4ff3ef9e200210a6655c"
+    },
+    "N8": {
+      "h": 1,
+      "a": 0.05488,
+      "p": -0.1621,
+      "ppl": 14.0019,
+      "near": 242,
+      "T_ppl": 14.0247,
+      "sha256": "99b1b55a5aea83c70bdc9c1434494111cb038f6da7b9cc4550100711990131b4"
+    },
+    "N4": {
+      "h": 338,
+      "a": 0.21414,
+      "p": 2.9818,
+      "ppl": 14.4429,
+      "near": 652,
+      "T_ppl": 14.0247,
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 338,
+          "limit": 284,
+          "pass": false
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 2.9818227349803994,
+          "limit": 4.7274,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.2141352639505578,
+          "limit": 0.264,
+          "pass": true
+        }
+      ],
+      "pass": false,
+      "bounds_sha256": "d345eee939b3ed2ef0c91b8ea331a1496cf70d1d41c2875f2c6871555b9eaf16",
+      "sha256": "88faaf8637fc6f99345d0f917129c6589e4ab231f18b7a0e3e6c4c822d3ed7f5"
+    },
+    "T_sha256": "9a62bda1752f1ea615a1304f37dc617fbbdcce4c3e8b838a22b2489931196e3a",
+    "N4-r2": {
+      "h": 313,
+      "a": 0.20834,
+      "p": 3.0539,
+      "ppl": 14.453,
+      "T_ppl": 14.0247,
+      "verdict": "FAIL (h 313 > 284)",
+      "sha256": "2930500072ecd8a774bf0d2982ea692162a525889031cbd24a64870ffffe3833",
+      "job": "spark-b kvq4-r2-muse",
+      "round": "debugging round 2 (Fix A, patch 0024)"
+    }
+  },
+  "gptoss-short": {
+    "R512": {
+      "h": 174,
+      "a": 0.52016,
+      "p": 18.968,
+      "ppl": 23.0648,
+      "near": 47,
+      "T_ppl": 19.3874,
+      "sha256": "e75f9d9d96ef7061af67a0a84de55c18cd77150f63a21d7e924e1d12f1394a99"
+    },
+    "R64": {
+      "h": 198,
+      "a": 0.51133,
+      "p": 17.8754,
+      "ppl": 22.853,
+      "near": 53,
+      "T_ppl": 19.3874,
+      "sha256": "edd892da2d15b47a190be088ce819730f73b4742ccd7e2299c66cfd828cac574"
+    },
+    "R2048": {
+      "h": 195,
+      "a": 0.49507,
+      "p": 15.1285,
+      "ppl": 22.3204,
+      "near": 52,
+      "T_ppl": 19.3874,
+      "sha256": "b597f59463493edcaf04e1472fe678b54b2438d7511394aeb1acb4bba2cfbfbe"
+    },
+    "N16": {
+      "h": 78,
+      "a": 0.31906,
+      "p": 11.0517,
+      "ppl": 21.5301,
+      "near": 70,
+      "T_ppl": 19.3874,
+      "sha256": "2b9d59bf8a3e5f27bb18bc5021c2b3d3c14f93b673485374c05be34c6cd617f8"
+    },
+    "N8": {
+      "h": 61,
+      "a": 0.27745,
+      "p": -1.2264,
+      "ppl": 19.1497,
+      "near": 61,
+      "T_ppl": 19.3874,
+      "sha256": "9124fc850fa09c7da5aa65ee2af55d8971a3443ce34ee21376b7da1cd2649282"
+    },
+    "N4": {
+      "h": 428,
+      "a": 1.09147,
+      "p": 106.7334,
+      "ppl": 40.0803,
+      "near": 23,
+      "T_ppl": 19.3874,
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 428,
+          "limit": 531,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 106.73339998725862,
+          "limit": 57.2156,
+          "pass": false
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 1.09147312643055,
+          "limit": 0.971,
+          "pass": false
+        }
+      ],
+      "pass": false,
+      "bounds_sha256": "762fb311977715ed57ed2f8500cf9229581e61a60ff4b9fa010353b62bb476da",
+      "sha256": "046bb1721ac75a0f771137ff5fe282a5f4bf7561d3de6e8e524e3d4722cc4b00"
+    },
+    "T_sha256": "26bbd69c656960790fcd85f74394b966da33f5594d3343cecb6c13c26ca57bb5",
+    "N4-r2": {
+      "h": 386,
+      "a": 0.9461,
+      "p": 74.8276,
+      "ppl": 33.8946,
+      "T_ppl": 19.3874,
+      "verdict": "FAIL (p 74.83 > 57.2156)",
+      "sha256": "badf36a9c96746a6b1b0e1baea53b469553c532ee6720db6af64ba86a34395ea",
+      "job": "spark-b kvq4-r2-gptoss",
+      "round": "debugging round 2 (Fix A, patch 0024)"
+    }
+  },
+  "gptoss-depth": {
+    "R512": {
+      "h": 2734,
+      "a": 0.73775,
+      "p": 39.9405,
+      "ppl": 89.115,
+      "near": 439,
+      "T_ppl": 63.6807,
+      "sha256": "d18378ff73cd9eb91a41a18868112161092adcb26a79d1a943a31b082b6fb0a4"
+    },
+    "R64": {
+      "h": 3139,
+      "a": 0.87266,
+      "p": 74.8642,
+      "ppl": 111.3547,
+      "near": 425,
+      "T_ppl": 63.6807,
+      "sha256": "8209e210a09bd578192e16d3440a7c1e87d46901d690b52de01532d24a500aa9"
+    },
+    "R2048": {
+      "h": 3126,
+      "a": 0.88364,
+      "p": 78.2923,
+      "ppl": 113.5377,
+      "near": 439,
+      "T_ppl": 63.6807,
+      "sha256": "b9ca1bf9b89063c2809d6d522a850c7a59d3c1729ef48e17b72ad62a63930279"
+    },
+    "N16": {
+      "h": 1615,
+      "a": 0.52345,
+      "p": 31.7721,
+      "ppl": 83.9134,
+      "near": 649,
+      "T_ppl": 63.6807,
+      "sha256": "ca459cf65378eab30b719c3aa3701c5924329dbb20f100b28f94f7741b0ad940"
+    },
+    "N8": {
+      "h": 1574,
+      "a": 0.50597,
+      "p": 22.0088,
+      "ppl": 77.696,
+      "near": 662,
+      "T_ppl": 63.6807,
+      "sha256": "91fe57ad2e5fb70110f3fdb835ad0f18637c96c7cb4add3c29e07b3f7fd95234"
+    },
+    "N4": {
+      "h": 5498,
+      "a": 1.53207,
+      "p": 227.6377,
+      "ppl": 208.6418,
+      "near": 128,
+      "T_ppl": 63.6807,
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 5498,
+          "limit": 7342,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 227.63768981028215,
+          "limit": 127.5675,
+          "pass": false
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 1.5320668957915924,
+          "limit": 1.447,
+          "pass": false
+        }
+      ],
+      "pass": false,
+      "bounds_sha256": "b9d3af939fd5d4408e6ed9646142aa3335b62947bbe8df90d8f10bfe84e83fbe",
+      "sha256": "775aa348190c56bf70ad3496805db452e8fff2c90a95fc72f0f5884978ff6229"
+    },
+    "T_sha256": "9a8edd824329ca694aecebced6b9c756debc56086e990401380ae6325fd9bd48",
+    "N4-r2": {
+      "not_run": "--stop-on-fail after gpt-oss short failed (fail fast); the outcome was already refusal"
+    }
+  }
+}

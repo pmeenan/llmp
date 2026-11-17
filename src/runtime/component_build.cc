@@ -854,8 +854,9 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       hold->spec = std::move(*synthesized);
     }
     if (settings.kv_cache_encoding.value != "f16") {
-      if (settings.kv_cache_encoding.value != "q8_0") return Error("unsupported KV encoding");
-      auto bytes = components::KvCacheEncodingBytes(hold->spec, format::Encoding::kQ8_0);
+      const auto kv_encoding = components::KvCacheEncodingOf(settings.kv_cache_encoding.value);
+      if (!kv_encoding) return Error("unsupported KV encoding");
+      auto bytes = components::KvCacheEncodingBytes(hold->spec, *kv_encoding);
       if (!bytes) return Error(bytes.error());
       if (!metadata) {
         auto admitted = admit_metadata();
@@ -863,12 +864,11 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         metadata = std::move(*admitted);
       }
       if (!charge_metadata(metadata, *bytes))
-        return Error("Q8_0 KV source metadata allowance is insufficient");
+        return Error("quantized KV source metadata allowance is insufficient");
       hold->kv_encoding_charge = std::make_shared<ConstructionCharge>();
       hold->kv_encoding_charge->allowance = metadata;
       hold->kv_encoding_charge->bytes = *bytes;
-      if (auto configured =
-              components::ApplyKvCacheEncoding(hold->spec, format::Encoding::kQ8_0, *bytes);
+      if (auto configured = components::ApplyKvCacheEncoding(hold->spec, *kv_encoding, *bytes);
           !configured)
         return Error(configured.error());
     } else if (auto configured =

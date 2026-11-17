@@ -717,9 +717,12 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
 std::expected<void, std::string> StoreStateRow(format::Encoding encoding,
                                                std::span<const double> source,
                                                std::span<double> destination) {
-  if (encoding != Encoding::kQ8_0 || source.empty() || source.size() > 512 ||
-      source.size() % 32 != 0 || destination.size() != source.size())
-    return std::unexpected("reference state row requires whole Q8_0 blocks, at most 512 values");
+  if ((encoding != Encoding::kQ8_0 && encoding != Encoding::kQ4_0) || source.empty() ||
+      source.size() > 512 || source.size() % 32 != 0 || destination.size() != source.size())
+    return std::unexpected(
+        "reference state row requires whole Q8_0 or Q4_0 blocks, at most 512 values");
+  // block_q8_0 is 34 bytes per 32 values, block_q4_0 18.
+  const std::size_t block_bytes = encoding == Encoding::kQ8_0 ? 34 : 18;
   std::array<float, 512> values{};
   std::array<std::byte, 544> bytes{};
   for (std::size_t i = 0; i < source.size(); ++i) values[i] = static_cast<float>(source[i]);
@@ -727,7 +730,7 @@ std::expected<void, std::string> StoreStateRow(format::Encoding encoding,
   if (!shape) return std::unexpected("invalid reference state row shape");
   const format::TensorFormat row{
       .encoding = encoding, .layout = format::Layout::kGgmlBlocks, .shape = *shape};
-  const auto size = source.size() / 32 * 34;
+  const auto size = source.size() / 32 * block_bytes;
   auto floats = std::span(values).first(source.size());
   auto encoded = std::span(bytes).first(size);
   if (!EncodeRows(row, 0, 0, floats, encoded))

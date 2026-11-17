@@ -100,12 +100,14 @@
 //   llmp.argmax                {custom}                RunArgmax
 // and a device-sampled head (IR kSample, kRows) on
 //   llmp.sample                {custom}                RunSampleRows
-// Block-quantized KV caches (kv_quant.h; no model selects them yet), each
-// declaring its capability (D-108):
+// Block-quantized KV caches (kv_quant.h; a per-alias kv_cache_encoding
+// selects them: q8_0 serves, q4_0 refuses at configuration until its quality
+// gate passes), each declaring its capability (D-108):
 //   ggml.flash_attn_ext.vec_q8_0, _q4_0 {flash_attn_ext}   FlashAttnVecQuant
 //   llmp.set_rows.quant          {set_rows}              SetRowsQuant
 //   llmp.set_rows.grouped_quant  {set_rows ...}          SetRowsQuantGroup
 //   llmp.rope_set_rows.quant     {rope, set_rows}        RopeSetRowsQuant
+//   llmp.kv_decode.f16           {cpy}                   KvDecodeF16
 // The quantized products' two implementations are GGML's kernel families,
 // which the plan names as upstream would route (ops_ext.h SelectMulMatQ);
 // ggml.unary and ggml.rope.ext compute the function the node names.

@@ -44,7 +44,8 @@
 //       encoding and with any shape of the same element count (ggml_cont_4d).
 //   kConcat   (a, b): ConcatParams: along dim, other dims equal, one encoding.
 //   kRepeat   (a): a tiled to the output's shape, a multiple of a's.
-//   kConvert  (a): a dense tensor into another dense encoding (a cast).
+//   kConvert  (a): a dense tensor into another dense encoding (a cast), or
+//       a GGML block tensor decoded into F16.
 //   kGetRows  (a [n, R, A2, A3], ids [N, A2, A3]): [n, N, A2, A3], row
 //       ids[i, j, k] of matrix (j, k) (ggml_get_rows); I32 when a is I32.
 // Products (ProductParams):

@@ -939,18 +939,23 @@ decode_floor_tok_s = 5
 // A model's request slots (docs/runtime-serving.md#request-slots): absent,
 // the model's own default; configured, 1 to 16, and only on an artifact.
 TEST(NodeConfigTest, ReadsExplicitCacheEncodingWithoutChoosingLossyByDefault) {
-  const auto config = Parsed(std::format(R"(schema_version = 2
+  const auto config =
+      Parsed(std::format(R"(schema_version = 2
 [models.exact]
 artifact = "{0}"
 [models.small]
 artifact = "{1}"
 kv_cache_encoding = "q8_0"
+[models.smaller]
+artifact = "{2}"
+kv_cache_encoding = "q4_0"
 )",
-                                         std::string(64, 'a'), std::string(64, 'b')));
-  ASSERT_EQ(config.models.size(), 2U);
+                         std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')));
+  ASSERT_EQ(config.models.size(), 3U);
   EXPECT_FALSE(config.models[0].Text("kv_cache_encoding"));
   EXPECT_EQ(config.models[1].Text("kv_cache_encoding"), "q8_0");
-  for (const auto value : {"q4_0", "auto", "bf16"}) {
+  EXPECT_EQ(config.models[2].Text("kv_cache_encoding"), "q4_0");
+  for (const auto value : {"q4_1", "Q4_0", "auto", "bf16"}) {
     EXPECT_FALSE(Failures(std::format(R"(schema_version = 2
 [models.bad]
 artifact = "{}"

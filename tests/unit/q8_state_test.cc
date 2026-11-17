@@ -8,13 +8,17 @@
 // - ModelSpec transformations via KvCacheEncodingBytes and ApplyKvCacheEncoding
 // - Rejection of specialized MQA (DeepSeek V4)
 // - Kernel predicate checks (AcceptsQuantAttention, CheckFlashAttnVecQuant)
+// Slice KVQ4 adds kv_cache_encoding = "q4_0": attention.dense (and its
+// borrowed reader) at D64/D128/D256 only; every other KV component refuses.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -729,6 +733,174 @@ TEST(Q8StateTest, CheckFlashAttnVecQuantHead512) {
   EXPECT_FALSE(kg::CheckFlashAttnVecQuant(
                    make_attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 256, 0.0f, bad_sinks))
                    .has_value());
+}
+
+// ------------------------------------------------------------- Q4_0 (KVQ4)
+
+TEST(Q4StateTest, EncodingNamesRoundTrip) {
+  for (const auto e : {Encoding::kF16, Encoding::kQ8_0, Encoding::kQ4_0}) {
+    const auto name = KvCacheEncodingName(e);
+    ASSERT_FALSE(name.empty());
+    EXPECT_EQ(KvCacheEncodingOf(name), e);
+  }
+  for (const auto bad : {"q4_1", "Q4_0", "bf16", "", "auto"})
+    EXPECT_FALSE(KvCacheEncodingOf(bad).has_value()) << bad;
+  EXPECT_TRUE(KvCacheEncodingName(Encoding::kQ4_1).empty());
+}
+
+TEST(Q4StateTest, DenseAttentionQ4StateAtSupportedHeads) {
+  for (const std::int64_t head : {64, 128, 256}) {
+    for (const double softcap : {0.0, 30.0}) {
+      const auto instance =
+          MakeInstance(MakeDenseAttention(head, "q4_0", softcap), kFacts, Site::kLayer, 0, 1);
+      if (head == 64 && softcap != 0.0) {
+        EXPECT_FALSE(instance) << "D64 softcap";
+        continue;
+      }
+      ASSERT_TRUE(instance) << head << ": " << instance.error();
+      const auto state = instance->def->state(*instance);
+      ASSERT_EQ(state.tensors.size(), 2U);
+      for (const auto& tensor : state.tensors) {
+        EXPECT_EQ(tensor.encoding, Encoding::kQ4_0);
+        // Two KV heads of head / 32 blocks of 18 bytes (block_q4_0).
+        EXPECT_EQ(tensor.cell_bytes, static_cast<std::uint64_t>(2 * (head / 32) * 18));
+      }
+    }
+  }
+  // GGML compiles no Q4_0 vector kernel at D512; D192 has none in any encoding.
+  for (const std::int64_t head : {512, 192})
+    EXPECT_FALSE(MakeInstance(MakeDenseAttention(head, "q4_0"), kFacts, Site::kLayer, 0, 1));
+  // Unequal K/V refuses.
+  auto unequal = MakeDenseAttention(128, "q4_0");
+  for (auto& p : unequal.params)
+    if (p.name == "value_dim") p.value = I(64);
+  EXPECT_FALSE(MakeInstance(unequal, kFacts, Site::kLayer, 0, 1));
+}
+
+TEST(Q4StateTest, QsaAndMqaRefuseQ4) {
+  EXPECT_FALSE(MakeInstance(MakeQsaAttention(256, "q4_0"), kFactsQwen38, Site::kLayer, 0, 1));
+  EXPECT_FALSE(MakeInstance(MakeMqaAttention(256, "q4_0"), kFacts, Site::kLayer, 0, 1));
+}
+
+// The reference cache row is GGML's own Q4_0 round trip: compare with the
+// pinned ggml-quants.c reference quantizer and dequantizer directly.
+TEST(Q4StateTest, ReferenceStoreRowMatchesGgmlQ4Roundtrip) {
+  std::vector<double> source(128);
+  for (std::size_t i = 0; i < source.size(); ++i)
+    source[i] = std::sin(0.37 * static_cast<double>(i)) * (1.0 + 0.01 * static_cast<double>(i));
+  std::vector<double> stored(source.size());
+  ASSERT_TRUE(ref::StoreStateRow(Encoding::kQ4_0, source, stored));
+  const ggml_type_traits* traits = ggml_get_type_traits(GGML_TYPE_Q4_0);
+  ASSERT_NE(traits, nullptr);
+  std::vector<float> f(source.begin(), source.end());
+  std::vector<std::uint8_t> blocks(source.size() / 32 * 18);
+  traits->from_float_ref(f.data(), blocks.data(), static_cast<std::int64_t>(f.size()));
+  std::vector<float> back(f.size());
+  traits->to_float(blocks.data(), back.data(), static_cast<std::int64_t>(back.size()));
+  double max_error = 0.0;
+  for (std::size_t i = 0; i < source.size(); ++i) {
+    EXPECT_EQ(stored[i], static_cast<double>(back[i])) << i;
+    max_error = std::max(max_error, std::abs(stored[i] - source[i]));
+  }
+  EXPECT_GT(max_error, 0.0);  // Lossy: not F16's identity.
+  std::vector<double> q8(source.size());
+  ASSERT_TRUE(ref::StoreStateRow(Encoding::kQ8_0, source, q8));
+  EXPECT_NE(q8, stored);
+  // Partial blocks and other encodings refuse.
+  std::vector<double> partial(48, 1.0);
+  std::vector<double> partial_out(48);
+  EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_0, partial, partial_out));
+  EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_1, source, stored));
+}
+
+TEST(Q4StateTest, DenseAttentionReferenceRequiresAndUsesStoreRow) {
+  auto inst = MakeInstance(MakeDenseAttention(128, "q4_0"), kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(inst) << inst.error();
+  RefIO io{.instance = &*inst};
+  io.segments = {{.rows = 1, .past = 0, .read_cells = 1, .outputs = 1}};
+  io.stream.assign(kFacts.width, 0.5);
+  io.state_cells = {4, 4};
+  io.state = {{{std::vector<double>(4 * 256, 0.0), std::vector<double>(4 * 256, 0.0)}}};
+  const auto shapes = inst->def->shapes(*inst);
+  ASSERT_TRUE(shapes);
+  io.weights.resize(inst->def->roles.size());
+  for (const auto& s : *shapes) {
+    std::uint64_t count = 1;
+    for (std::size_t i = 0; i < s.rank; ++i) count *= s.ne[i];
+    for (std::uint64_t i = 0; i < count; ++i)
+      io.weights[s.role].push_back((0.01F * static_cast<float>((i * 7) % 13)) - 0.05F);
+  }
+  io.store_row = nullptr;
+  EXPECT_FALSE(inst->def->reference(io));
+  io.store_row = &ref::StoreStateRow;
+  auto res = inst->def->reference(io);
+  ASSERT_TRUE(res) << res.error();
+  // Stored K cells are exactly representable in Q4_0: re-storing is a fixed point.
+  const auto& k = io.state[0][0];
+  std::vector<double> again(256);
+  ASSERT_TRUE(ref::StoreStateRow(Encoding::kQ4_0, std::span(k).first(256), again));
+  for (std::size_t i = 0; i < again.size(); ++i) EXPECT_EQ(again[i], k[i]) << i;
+}
+
+spec::ModelSpec DenseModel(std::int64_t global_head) {
+  return spec::ModelSpec{
+      .pipeline = spec::PipelineKind::kLlm,
+      .stages = {spec::Stage{
+          .name = "dense",
+          .role = spec::StageRole::kTarget,
+          .context = 4096,
+          .stream = {.streams = 1, .width = 256},
+          .layers =
+              {
+                  spec::Layer{.components = {MakeDenseAttention(128, "f16")}},
+                  spec::Layer{.components = {MakeDenseAttention(global_head, "f16")}},
+              },
+      }},
+  };
+}
+
+TEST(Q4StateTest, ApplyKvCacheEncodingQ4AndRecoverSource) {
+  auto model = DenseModel(128);
+  const auto source = model;
+  auto bytes = KvCacheEncodingBytes(model, Encoding::kQ4_0);
+  ASSERT_TRUE(bytes) << bytes.error();
+  EXPECT_FALSE(ApplyKvCacheEncoding(model, Encoding::kQ4_0, *bytes - 1));
+  EXPECT_EQ(model, source);
+  ASSERT_TRUE(ApplyKvCacheEncoding(model, Encoding::kQ4_0, *bytes));
+  for (const auto& layer : model.stages[0].layers) {
+    const auto* p = layer.components[0].Find("kv_encoding");
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->value, ParamValue(std::string("q4_0")));
+  }
+  // Distinct identities per encoding; the admitted source is recoverable.
+  auto q8 = source;
+  ASSERT_TRUE(
+      ApplyKvCacheEncoding(q8, Encoding::kQ8_0, *KvCacheEncodingBytes(q8, Encoding::kQ8_0)));
+  EXPECT_NE(model.Digest(), source.Digest());
+  EXPECT_NE(model.Digest(), q8.Digest());
+  EXPECT_EQ(WithoutKvCacheEncoding(model).Digest(), WithoutKvCacheEncoding(q8).Digest());
+  // The stored-spec "f16" parameters remain; only the quantized choice is removed.
+  auto stripped = WithoutKvCacheEncoding(model);
+  for (const auto& layer : stripped.stages[0].layers)
+    EXPECT_EQ(layer.components[0].Find("kv_encoding"), nullptr);
+  // Re-applying F16 to a Q4_0 spec refuses (another encoding cannot be adopted).
+  EXPECT_FALSE(ApplyKvCacheEncoding(model, Encoding::kF16, 0));
+}
+
+TEST(Q4StateTest, ApplyKvCacheEncodingQ4RefusesWholeModelOnOneUnsupportedLayer) {
+  // A D512 global layer (Gemma 4) has no Q4_0 kernel: the whole alias refuses
+  // and the spec is unchanged (no per-layer fallback to F16).
+  auto model = DenseModel(512);
+  const auto source = model;
+  auto bytes = KvCacheEncodingBytes(model, Encoding::kQ4_0);
+  ASSERT_TRUE(bytes) << bytes.error();
+  EXPECT_FALSE(ApplyKvCacheEncoding(model, Encoding::kQ4_0, *bytes));
+  EXPECT_EQ(model, source);
+  // Q8_0 takes D512.
+  EXPECT_TRUE(
+      ApplyKvCacheEncoding(model, Encoding::kQ8_0, *KvCacheEncodingBytes(model, Encoding::kQ8_0)));
+  // Unsupported encodings refuse before any inspection.
+  EXPECT_FALSE(KvCacheEncodingBytes(source, Encoding::kQ4_1));
 }
 
 }  // namespace llmp::components

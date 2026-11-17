@@ -3,8 +3,9 @@
 
 // Block-quantized KV caches (D-108; docs/engine-components.md, "State
 // encodings"): attention that reads K and V in Q8_0 or Q4_0, and the cache
-// stores that write them. Kernel-level only: no model selects them until
-// its lossy state encoding is an opt-in per-alias setting.
+// stores that write them, selected by an alias's opt-in lossy
+// kv_cache_encoding: "q8_0" serves; "q4_0" refuses at configuration until
+// its quality gate passes (components/state_encoding.h kKvQ4Refusal).
 //
 //   ggml.flash_attn_ext.vec_q8_0  {flash_attn_ext}  FlashAttnVecQuant
 //   ggml.flash_attn_ext.vec_q4_0  {flash_attn_ext}  FlashAttnVecQuant
@@ -20,9 +21,10 @@
 //       own selector takes it for one or two query rows on Ada and later
 //       and otherwise its tensor-core kernel, after converting K and V to
 //       F16 beside the output (launch_fattn's need_f16_K, in the node's
-//       extra allocation, ggml_cuda_flash_attn_ext_get_alloc_size): that
-//       conversion is a transient expansion D-108 allows for prefill only
-//       where it measures faster, and is not built here.
+//       extra allocation, ggml_cuda_flash_attn_ext_get_alloc_size). Here
+//       attention of several query rows over Q4_0 does the same through
+//       llmp.kv_decode.f16 below (components/attention.cc), a transient
+//       expansion D-108 allows for prefill; Q8_0 keeps the vector kernel.
 //   llmp.set_rows.quant           {set_rows}        SetRowsQuant
 //   llmp.set_rows.grouped_quant   {set_rows ...}    SetRowsQuantGroup
 //   llmp.rope_set_rows.quant      {rope, set_rows}  RopeSetRowsQuant
@@ -53,6 +55,16 @@
 //       or a subnormal scale, which -ftz flushes to zero. Every block that
 //       differs so has an F16 zero scale (of either sign) on both sides, so
 //       it decodes to zeros either way (kv_quant_gpu_test checks it).
+//   llmp.kv_decode.f16            {cpy}             KvDecodeF16
+//       A contiguous Q8_0 or Q4_0 tensor (a cache's read cells) decoded
+//       into a packed F16 tensor of its shape, for attention of several
+//       query rows over F16 K and V (the transient conversion upstream's
+//       launch_fattn makes for its tensor-core kernel, need_f16_K/V, here a
+//       graph tensor the plan sizes and charges). Each value is d * q
+//       (Q4_0: d * (q - 8)), exact in F32, rounded once to F16, the
+//       arithmetic of GGML's to_fp16 converters (convert.cu
+//       dequantize_block); kv_quant_gpu_test checks it value for value
+//       against the reference executor's decode (EncodeRows' inverse).
 //
 // Each check refuses, before any launch, what its kernel would not take;
 // row indices read from device memory are the plan's to bound (ops.h). The
@@ -81,6 +93,7 @@ inline constexpr std::string_view kFlashAttnVecQ4Name = "ggml.flash_attn_ext.vec
 inline constexpr std::string_view kSetRowsQuantName = "llmp.set_rows.quant";
 inline constexpr std::string_view kSetRowsQuantGroupName = "llmp.set_rows.grouped_quant";
 inline constexpr std::string_view kRopeSetRowsQuantName = "llmp.rope_set_rows.quant";
+inline constexpr std::string_view kKvDecodeF16Name = "llmp.kv_decode.f16";
 inline constexpr std::size_t kSetRowsQuantGroupMax = 16;
 inline constexpr std::uint32_t kQuantStoreThreads = 256;
 
@@ -189,6 +202,14 @@ std::expected<RopeQuantStoreLaunchRecipe, KernelFailure> DescribeRopeSetRowsQuan
     const ggml_tensor* rope, const ggml_tensor* set_rows);
 std::expected<void, KernelFailure> RopeSetRowsQuant(LaunchContext& launch, ggml_tensor* rope,
                                                     ggml_tensor* set_rows);
+
+// A ggml_cpy node from a contiguous Q8_0 or Q4_0 source (rows of whole
+// blocks, its base at the blocks' 2-byte alignment) into a packed F16
+// destination of its shape (src[1], which the node views, as ggml_cpy
+// builds it), the destination overlapping no operand, at most 2^31 - 1
+// values. Draws no scratch.
+std::expected<void, KernelFailure> CheckKvDecodeF16(const ggml_tensor* node);
+std::expected<void, KernelFailure> KvDecodeF16(LaunchContext& launch, ggml_tensor* node);
 
 }  // namespace llmp::kernels::ggml
 

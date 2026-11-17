@@ -402,17 +402,17 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
        opened_out->drafter_admission || opened_out->composition))
     return Error("artifact facts require an empty retained owner");
   ArtifactFacts facts;
-  if (kv_cache_encoding != "f16" && kv_cache_encoding != "q8_0")
-    return Error("unknown KV cache encoding");
+  const auto kv_encoding = components::KvCacheEncodingOf(kv_cache_encoding);
+  if (!kv_encoding) return Error("unknown KV cache encoding");
   facts.kv_cache_encoding = kv_cache_encoding;
-  const bool quantized_kv = kv_cache_encoding == "q8_0";
+  const bool quantized_kv = *kv_encoding != format::Encoding::kF16;
   const auto configure = [&](spec::ModelSpec& model) -> std::expected<void, std::string> {
     if (!quantized_kv) return components::ApplyKvCacheEncoding(model, format::Encoding::kF16, 0);
-    auto bytes = components::KvCacheEncodingBytes(model, format::Encoding::kQ8_0);
+    auto bytes = components::KvCacheEncodingBytes(model, *kv_encoding);
     if (!bytes) return Error(bytes.error());
     // Bounded metadata-only inspection; the actual factory independently pays
     // and retains the same transform before constructing an executable source.
-    return components::ApplyKvCacheEncoding(model, format::Encoding::kQ8_0, *bytes);
+    return components::ApplyKvCacheEncoding(model, *kv_encoding, *bytes);
   };
   facts.architecture = target.model().architecture;
   facts.container = target.model().container;
@@ -739,11 +739,12 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   if (facts.composition && entry.Text("kv_cache_encoding"))
     return Error("KV cache encoding is not a composition setting");
   const auto kv = entry.Text("kv_cache_encoding").value_or("f16");
-  if ((kv != "f16" && kv != "q8_0") || kv != facts.kv_cache_encoding)
+  if (!components::KvCacheEncodingOf(kv) || kv != facts.kv_cache_encoding)
     return Error("KV cache setting differs from the authenticated source facts");
-  if (kv == "q8_0" &&
+  if (kv == "q4_0") return Error(std::string(components::kKvQ4Refusal));
+  if (kv != "f16" &&
       (facts.composition || (entry.drafter ? !facts.composed_spec : !facts.target_spec)))
-    return Error("Q8_0 KV requires an authenticated model");
+    return Error("quantized KV requires an authenticated model");
   s.kv_cache_encoding = {
       kv, entry.Text("kv_cache_encoding") ? SettingSource::kOverride : SettingSource::kDerived,
       kv == "f16" ? "exact dense-attention contract encoding"

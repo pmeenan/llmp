@@ -217,6 +217,40 @@ std::expected<void, KernelFailure> CheckSetRowsQuant(const ggml_tensor* node) {
   return {};
 }
 
+std::expected<void, KernelFailure> CheckKvDecodeF16(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_CPY || !Bound(node) || !Bound(node->src[0]) ||
+      !Bound(node->src[1])) {
+    return Rejected("not a bound cpy node");
+  }
+  // ggml_cpy's result is a view of its destination, src[1].
+  const ggml_tensor* source = node->src[0];
+  const ggml_tensor* destination = node->src[1];
+  if (!KvQuantType(source->type) || destination->type != GGML_TYPE_F16 ||
+      node->type != GGML_TYPE_F16) {
+    return Rejected("a block decode reads Q8_0 or Q4_0 into F16");
+  }
+  const auto count = detail::Product({source->ne[0], source->ne[1], source->ne[2], source->ne[3]});
+  if (!count || *count > static_cast<std::uint64_t>(kInt32Max)) {
+    return Rejected("a block decode beyond 2^31 - 1 values");
+  }
+  if (AnyEmpty({node, source, destination}) || !AllSane({node, source, destination})) {
+    return Rejected("a block decode of an empty or unmeasurable tensor");
+  }
+  if (source->ne[0] % kBlockValues != 0 || !ggml_are_same_shape(source, destination) ||
+      !ggml_is_contiguous(source) || !BlockStrides(source) || !Packed(destination) ||
+      !Aligned(destination, sizeof(ggml_fp16_t)) || node->view_src != destination ||
+      node->view_offs != 0 || node->data != destination->data ||
+      !ggml_are_same_shape(node, destination) ||
+      !std::equal(std::begin(node->nb), std::end(node->nb), std::begin(destination->nb))) {
+    return Rejected(
+        "a block decode of contiguous whole-block rows into its packed F16 destination");
+  }
+  if (!AllCurrent({node, source, destination}) || Overlap(destination, source)) {
+    return Rejected("a stale view, or a destination overlapping its source");
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckSetRowsQuantGroup(
     std::span<const ggml_tensor* const> nodes) {
   if (nodes.size() < 2 || nodes.size() > kSetRowsQuantGroupMax) {

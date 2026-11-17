@@ -94,6 +94,12 @@ each judged against its current implementation by the matched 1% gate
 models run on the shared `ModelRunner` (`src/engine/model_runner.h`) and
 `SlotLifecycle` (`src/engine/slot_lifecycle.h`).
 
+KV cache encodings ([runtime-serving](runtime-serving.md#model-settings)):
+`f16` everywhere; lossy `q8_0` on the dense-attention targets that state it;
+`q4_0` on none (it refuses at setup: its gate against llama.cpp's own Q4_0
+cache fails on Muse and gpt-oss, [m35-kvq4](experiments/m35-kvq4/README.md),
+plan item KVQ4-2).
+
 ### Decode formats compared with upstream dequantizers
 
 C9 (M3.5 completion run, 2026-11-04) compares our CPU decoders with the upstream

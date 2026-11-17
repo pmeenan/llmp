@@ -65,10 +65,14 @@ ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId v
                               ir::TensorId store_cells, format::Encoding kv_encoding);
 
 // The cache's `read_cells` cells from cell `first_cell` (a chunked ring's
-// chunk, StepContext::ReadFirst; 0 otherwise).
+// chunk, StepContext::ReadFirst; 0 otherwise). With `decode_f16`, a
+// block-quantized cache's cells decode into a transient F16 tensor first
+// (kv_quant.h kKvDecodeF16Name), so the F16 attention kernels read them:
+// upstream's need_f16_K/V conversion for its tensor-core kernel.
 ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t dim,
                              std::uint64_t kv_heads, std::uint64_t read_cells,
-                             bool direct_3d_f16 = false, std::uint64_t first_cell = 0);
+                             bool direct_3d_f16 = false, std::uint64_t first_cell = 0,
+                             bool decode_f16 = false);
 
 ir::TensorId EmitSegmentQueries(ir::Builder& b, ir::TensorId q, std::uint64_t kd,
                                 std::uint64_t heads, const SegmentRows& seg,

@@ -1127,10 +1127,34 @@ TEST_P(GemmaEngineNativeV1Gpu,
 
 // A bounded public-alias opt-in screen. Cross-encoding quality is paired
 // NLL on identical native-tokenized text; exact state/heads are required only
-// when restoring the same Q8 source. No original-weight or speed claim.
-class GemmaEngineQ8CacheGpu : public GemmaEngineServingGpu {};
+// when restoring the same lossy source. No original-weight or speed claim.
+// Run once per lossy encoding (Q8_0, and Q4_0 since KVQ4).
+class GemmaEngineQ8CacheGpu : public GemmaEngineServingGpu {
+ protected:
+  void AliasTeacherScores(std::string_view lossy, llmp::format::Encoding encoding,
+                          std::uint64_t cell_bytes, std::uint64_t block_bytes);
+};
 
 TEST_P(GemmaEngineQ8CacheGpu, AliasTeacherScoresCheckpointSpillAndKeptContinuation) {
+  AliasTeacherScores("q8_0", llmp::format::Encoding::kQ8_0, 1088U, 34U);
+}
+
+// Q4_0 refuses at configuration, for every model, until its quality gate
+// passes (KVQ4, docs/experiments/m35-kvq4); when it does, this runs
+// AliasTeacherScores("q4_0", kQ4_0, 576 (32 blocks of 18 bytes a 1,024-value
+// cell), 18) again.
+TEST_P(GemmaEngineQ8CacheGpu, Q4AliasRefusesAtConfiguration) {
+  ASSERT_EQ(GetParam(), 2U);
+  life->config.models.front().overrides["kv_cache_encoding"] = std::string("q4_0");
+  const auto started = Start(1);
+  ASSERT_FALSE(started);
+  EXPECT_NE(started.error().find("RE-075"), std::string::npos) << started.error();
+}
+
+void GemmaEngineQ8CacheGpu::AliasTeacherScores(std::string_view lossy,
+                                               llmp::format::Encoding encoding,
+                                               std::uint64_t cell_bytes,
+                                               std::uint64_t block_bytes) {
   ASSERT_EQ(GetParam(), 2U);  // Installed D256/positive-softcap artifact.
   constexpr std::string_view text =
       "A tensor's encoding is its numeric content: codes, scales, their formats and block "
@@ -1169,19 +1193,19 @@ TEST_P(GemmaEngineQ8CacheGpu, AliasTeacherScoresCheckpointSpillAndKeptContinuati
     return {};
   };
   for (std::size_t arm = 0; arm < 2; ++arm) {
-    entry.overrides["kv_cache_encoding"] = std::string(arm == 0 ? "f16" : "q8_0");
+    entry.overrides["kv_cache_encoding"] = std::string(arm == 0 ? "f16" : lossy);
     const auto started = Start(1);
     ASSERT_TRUE(started) << (started ? "" : started.error());
     retired_server.reset();
-    ASSERT_EQ(model->settings().kv_cache_encoding.value, arm == 0 ? "f16" : "q8_0");
+    ASSERT_EQ(model->settings().kv_cache_encoding.value,
+              arm == 0 ? std::string_view("f16") : lossy);
     const auto& layout = Engine().runner().slots().layout(0);
     ASSERT_EQ(layout.context, 512U);
     ASSERT_EQ(layout.items.size(), 52U);
     ASSERT_TRUE(layout.borrowed.empty());
     for (const auto& item : layout.items) {
-      ASSERT_EQ(item.contract.encoding,
-                arm == 0 ? llmp::format::Encoding::kF16 : llmp::format::Encoding::kQ8_0);
-      ASSERT_EQ(item.contract.cell_bytes, arm == 0 ? 2048U : 1088U);
+      ASSERT_EQ(item.contract.encoding, arm == 0 ? llmp::format::Encoding::kF16 : encoding);
+      ASSERT_EQ(item.contract.cell_bytes, arm == 0 ? 2048U : cell_bytes);
       logical[arm] += item.bytes;
     }
     reserved[arm] = layout.bytes;
@@ -1224,7 +1248,7 @@ TEST_P(GemmaEngineQ8CacheGpu, AliasTeacherScoresCheckpointSpillAndKeptContinuati
     }
   }
   ASSERT_NE(layout_ids[0], layout_ids[1]);
-  ASSERT_EQ(logical[1] * 64, logical[0] * 34);
+  ASSERT_EQ(logical[1] * 64, logical[0] * block_bytes);
   // State controls start from a completed scorer, then a fresh same-Q8
   // request. No live scorer cursor is rewound.
   ASSERT_TRUE(Branch(0).Clear());
@@ -1299,7 +1323,7 @@ TEST_P(GemmaEngineQ8CacheGpu, AliasTeacherScoresCheckpointSpillAndKeptContinuati
     report += std::format(
         "{{\"encoding\":\"{}\",\"logical_bytes\":{},\"reserved_bytes\":{},"
         "\"losses\":[",
-        arm == 0 ? "f16" : "q8_0", logical[arm], reserved[arm]);
+        arm == 0 ? std::string_view("f16") : lossy, logical[arm], reserved[arm]);
     for (std::size_t i = 0; i < losses[arm].size(); ++i) {
       if (i != 0) report += ',';
       report += std::format("{:.17g}", losses[arm][i]);

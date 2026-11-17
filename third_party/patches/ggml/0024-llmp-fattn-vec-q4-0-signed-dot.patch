@@ -1,0 +1,23 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -194,12 +194,18 @@
+         int v;
+         ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
+         v = (v >> shift) & 0x0F0F0F0F;
++        // llmp: the signed codes (q - 8), so that the product is Q's Q8_1 values
++        // with K's exactly. Subtracting 8 times Q_ds.y (the sum of Q's
++        // unquantized values) instead leaves Q's rounding error times 8·d on
++        // every code, which a block's outlier (d = max/-8) scales up even where
++        // the decoded K is near zero.
++        v = __vsub4(v, 0x08080808);
+         const int u = Q_q8[k_KQ_0/nthreads];
+ 
+         const int sumi = ggml_cuda_dp4a(v, u, 0);
+ 
+         const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+-        sum += __half2float(K_q4_0[ib].d) * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
++        sum += __half2float(K_q4_0[ib].d) * (sumi*Q_ds.x);
+     }
+ 
+     return sum;
