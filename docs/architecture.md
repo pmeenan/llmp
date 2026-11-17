@@ -597,8 +597,8 @@ below apply to each component artifact.
    derives the entry from the manifest, kept metadata and index, runs one
    planning pass to settle support status, and drops those plans. That pass
    reserves its bound in `F` before it starts, like detail below. The entry
-   goes into a disposable cache in `state`, keyed by artifact ID, runtime
-   build, profile configuration and probed platform capabilities. It is not
+   goes into a disposable cache in `state`, keyed by artifact ID and
+   content digest (D-138: a re-import keeps the ID), runtime build, profile configuration and probed platform capabilities. It is not
    one of D-062's versioned durable records. Entries are written atomically
    with a checksum, and a torn, unreadable, unknown-version or mismatched-key
    entry is discarded and rebuilt, never refused. Entries for other keys or

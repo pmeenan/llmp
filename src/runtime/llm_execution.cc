@@ -97,6 +97,9 @@ Status Llm::Setup() {
   // (the tests') has no chat turns. Nor has a token stage whose rows take
   // the caller's side IDs (a speech talker: its runner builds its prompts),
   // which may keep a tokenizer without a chat template.
+  if (parts->target_artifact && entry_.artifact &&
+      parts->target_artifact->id() == *entry_.artifact)
+    artifact_content_ = parts->target_artifact->content_digest();
   turnless_ = parts->source && parts->source->SideRowsAreCallers(0);
   side_steps_ = turnless_ && parts->side_steps;
   if (parts->chat_assets) {
@@ -112,6 +115,7 @@ Status Llm::Setup() {
       auto opened = OpenInstalled(store_, *entry_.artifact);
       if (!opened) return Error(opened.error());
       artifact = std::make_shared<const artifact::Artifact>(std::move(*opened));
+      if (artifact_content_.empty()) artifact_content_ = artifact->content_digest();
     }
     if (auto used = UseChatAssets(*artifact, entry_, parts->startup_cap); !used) return used;
   }

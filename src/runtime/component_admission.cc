@@ -419,6 +419,8 @@ PreparedDrafterComposition::Make(const artifact::Artifact& target,
   auto out = std::shared_ptr<PreparedDrafterComposition>(new PreparedDrafterComposition);
   out->target_ = target.id();
   out->drafter_ = drafter.id();
+  out->target_content_ = target.content_digest();
+  out->drafter_content_ = drafter.content_digest();
   out->target_semantic_ = target_model.Digest();
   out->target_vocabulary_ = vocabulary;
   auto canonical = spec::ComposeStoredDrafter(target_model, *admitted.model);
@@ -511,6 +513,8 @@ std::expected<void, std::string> PreparedDrafterComposition::CheckBinding(
     const spec::ModelSpec& target_model, std::uint32_t vocabulary,
     std::uint32_t requested_vocabulary) const {
   if (target.id() != target_ || drafter.id() != drafter_ ||
+      target.content_digest() != target_content_ ||
+      drafter.content_digest() != drafter_content_ ||
       target_model.Digest() != target_semantic_ || vocabulary != target_vocabulary_)
     return Refused("prepared composition differs from its artifact or target structure binding");
   if (narrowable_ && vocabulary_ &&

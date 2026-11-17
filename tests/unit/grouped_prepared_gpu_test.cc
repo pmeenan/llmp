@@ -261,7 +261,7 @@ class PreparedGrouped final : public en::PagedModel {
       const auto described = node.catalog().Describe(expert_extents[e]);
       if (!described || described->descriptor.content.group != 0 ||
           described->descriptor.content.chunk != e ||
-          llmp::base::ToHex(described->descriptor.content.artifact) != artifact.id() ||
+          llmp::base::ToHex(described->descriptor.content.artifact) != artifact.content_digest() ||
           weights.group_address(static_cast<std::uint32_t>(e)) !=
               weights.group_address(0) + e * en::kPagedExtent)
         return Error("source extent identity");

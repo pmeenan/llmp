@@ -533,7 +533,7 @@ TEST(ImportModelOptModelsTest, PublishesPinnedNativeTargetWithCompleteSourceAuth
   const std::string id(cli_receipt.substr(10, 64));
   ASSERT_TRUE(std::ranges::all_of(
       id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }));
-  const auto written = std::expected<WriteResult, Error>(WriteResult{id, store / id, false});
+  const auto written = std::expected<WriteResult, Error>(WriteResult{.id = id, .path = store / id});
   RecordProperty("cli_funded_publication", true);
   std::size_t directories = 0;
   for (const auto& entry : std::filesystem::directory_iterator(store)) {

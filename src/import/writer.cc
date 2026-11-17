@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <format>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -23,6 +24,7 @@
 
 #include "artifact/composition.h"
 #include "artifact/format_json.h"
+#include "artifact/identity.h"
 #include "artifact/schema.h"
 #include "base/gguf.h"
 #include "base/json.h"
@@ -92,14 +94,67 @@ std::expected<void, Error> Write(int fd, std::uint64_t at, std::span<const std::
   }
   return {};
 }
+// The names directly beneath `staging` that some process holds open or
+// mapped: a scan of /proc/*/fd and /proc/*/maps for paths under its real
+// path (a renamed directory's open descriptors follow it). It sees the
+// caller's own processes, and others' only with the privilege to read their
+// /proc entries: the runtime and imports run as one service user (D-054).
+std::set<std::string> HeldStagingEntries(const fs::path& staging) {
+  std::set<std::string> held;
+  std::error_code error;
+  const auto real = fs::canonical(staging, error);
+  if (error) return held;
+  const std::string prefix = real.string() + '/';
+  const auto take = [&](std::string_view path) {
+    for (auto at = path.find(prefix); at != std::string_view::npos;
+         at = path.find(prefix, at + 1)) {
+      auto rest = path.substr(at + prefix.size());
+      const auto end = rest.find_first_of("/ \n");
+      held.emplace(rest.substr(0, end));
+    }
+  };
+  // Explicit increments with an error code: a process that exits during
+  // the scan makes its fd directory's next read fail (ENOENT), which the
+  // throwing increment of a range-for would turn into an abort
+  // (-fno-exceptions, D-066).
+  const fs::directory_iterator end;
+  for (fs::directory_iterator process("/proc", error); !error && process != end;
+       process.increment(error)) {
+    const auto name = process->path().filename().string();
+    if (name.empty() || !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; }))
+      continue;
+    std::error_code fd_error;
+    for (fs::directory_iterator descriptor(process->path() / "fd", fd_error);
+         !fd_error && descriptor != end; descriptor.increment(fd_error)) {
+      std::error_code link_error;
+      const auto target = fs::read_symlink(descriptor->path(), link_error);
+      if (!link_error) take(target.string());
+    }
+    std::ifstream maps(process->path() / "maps");
+    for (std::string line; std::getline(maps, line);) take(line);
+  }
+  return held;
+}
+// Abandoned jobs and replaced artifacts moved aside (D-138), unless a
+// process still holds them: a runtime that opened the replaced artifact
+// keeps reading it (it reopens shards beneath its directory descriptor).
 void SweepOrphanedStagingJobs(const fs::path& staging) {
   std::error_code error;
-  for (const auto& entry : fs::directory_iterator(staging, error)) {
-    if (error) break;
-    if (entry.is_directory(error) && entry.path().filename().string().starts_with("job-")) {
-      std::error_code remove_err;
-      fs::remove_all(entry.path(), remove_err);
-    }
+  std::vector<fs::path> candidates;
+  for (fs::directory_iterator entry(staging, error), end; !error && entry != end;
+       entry.increment(error)) {
+    const auto name = entry->path().filename().string();
+    std::error_code kind_error;
+    if (entry->is_directory(kind_error) &&
+        (name.starts_with("job-") || name.starts_with("replaced-")))
+      candidates.push_back(entry->path());
+  }
+  if (candidates.empty()) return;
+  const auto held = HeldStagingEntries(staging);
+  for (const auto& path : candidates) {
+    if (held.contains(path.filename().string())) continue;
+    std::error_code remove_err;
+    fs::remove_all(path, remove_err);
   }
 }
 std::expected<FD, Error> Create(const fs::path& path) {
@@ -127,6 +182,81 @@ struct Cleanup {
     if (!path.empty()) fs::remove_all(path, ignored);
   }
 };
+// Publishes the verified staged `job` as `store/id` (D-138), under the held
+// import lock. A new ID is renamed in. An existing directory of the ID that
+// `same` accepts (it opens as this ID with this content) is reused and the
+// job dropped. Any other one, an earlier import of the same identity or a
+// damaged one, is replaced: the job and it swap names atomically
+// (RENAME_EXCHANGE, so the ID never disappears), the previous directory
+// moves to `.staging/replaced-<id>-<job>` and is deleted unless a process
+// holds it, which the next import's sweep retries. `what` names the kind.
+template <typename Same>
+std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs::path& staging,
+                                                Cleanup& cleanup, const std::string& id,
+                                                const std::string& content, Same same,
+                                                std::string_view what) {
+  const fs::path& job = cleanup.path;
+  const auto destination = store / id;
+  WriteResult result{.id = id, .path = destination, .content = content};
+  const auto durable = [&]() -> std::expected<WriteResult, Error> {
+    if (auto ok = Sync(staging); !ok)
+      return Bad(std::format("{} published; staging directory durability sync failed", what));
+    if (auto ok = Sync(store); !ok)
+      return Bad(std::format("{} published; store directory durability sync failed", what));
+    return result;
+  };
+  auto renamed = platform::RenameNoReplace(job, destination);
+  if (renamed) {
+    cleanup.path.clear();
+    return durable();
+  }
+  if (renamed.error() != std::errc::file_exists &&
+      renamed.error() != std::errc::directory_not_empty)
+    return Bad(std::format("cannot publish {}", what));
+  if (same(destination)) {
+    std::error_code remove_err;
+    fs::remove_all(job, remove_err);
+    cleanup.path.clear();
+    result.reused = true;
+    return result;
+  }
+  const fs::path aside = staging / ("replaced-" + id + "-" + job.filename().string());
+  if (auto exchanged = platform::RenameExchange(job, destination); exchanged) {
+    // `job` now names the previous directory; nothing below may delete the
+    // new one.
+    if (::rename(job.c_str(), aside.c_str()) != 0) {
+      // The previous one stays as a job directory the next sweep removes.
+      cleanup.path.clear();
+      result.replaced = true;
+      return durable();
+    }
+    cleanup.path.clear();
+  } else if (exchanged.error() == std::errc::invalid_argument ||
+             exchanged.error() == std::errc::function_not_supported ||
+             exchanged.error() == std::errc::operation_not_supported) {
+    // No atomic exchange: move the previous one aside, then rename the new
+    // one in; a crash between leaves the ID absent until re-imported.
+    if (::rename(destination.c_str(), aside.c_str()) != 0)
+      return Bad(std::format("cannot move the previous {} aside", what));
+    if (!platform::RenameNoReplace(job, destination)) {
+      ::rename(aside.c_str(), destination.c_str());
+      return Bad(std::format("cannot publish {}", what));
+    }
+    cleanup.path.clear();
+  } else {
+    return Bad(std::format("cannot replace the previous {}", what));
+  }
+  result.replaced = true;
+  auto published = durable();
+  if (!published) return published;
+  if (HeldStagingEntries(staging).contains(aside.filename().string())) {
+    result.previous_in_use = true;
+  } else {
+    std::error_code remove_err;
+    fs::remove_all(aside, remove_err);
+  }
+  return result;
+}
 // The lock a publication holds: the caller's on this store, or its own.
 std::expected<std::optional<StoreLock>, Error> HeldLock(const fs::path& store,
                                                         const StoreLock* lock) {
@@ -1265,6 +1395,11 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     importer.emplace("mapping_architecture", Q(plan.mapping_architecture));
     importer.emplace("mapping_version", N(plan.mapping_version));
   }
+  if (!options.variant.empty()) {
+    if (!artifact::schema::IsName(options.variant))
+      return Bad("an import variant tag is not a plain name", Rule::kConfig);
+    importer.emplace("variant", Q(options.variant));
+  }
   const auto manifest = O({{"experimental", "true"},
                            {"files", A(file_list)},
                            {"format", Q("llmp-artifact")},
@@ -1288,8 +1423,14 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   if (auto ok = Save(job / "manifest.json", manifest); !ok) return std::unexpected(ok.error());
   const auto identity = artifact::json::Parse(manifest, true);
   if (!identity || !identity->canonical()) return Bad("invalid canonical manifest", Rule::kConfig);
-  const std::string id = base::ToHex(artifact::schema::ManifestIdentity(identity->root()));
-  auto opened = artifact::Artifact::Open(job, {.expected_id = id});
+  const auto stable = artifact::StableId(identity->root());
+  if (!stable) return Bad("the manifest has no identity", Rule::kConfig);
+  const std::string id = *stable;
+  const std::string content = artifact::ContentDigestHex(identity->root());
+  if (auto ok = Save(job / std::string(artifact::kContentRecord), artifact::ContentRecord(content));
+      !ok)
+    return std::unexpected(ok.error());
+  auto opened = artifact::Artifact::Open(job, {.expected_id = id, .expected_content = content});
   if (!opened) return Bad("the produced artifact failed structural verification", Rule::kConfig);
   auto stored = spec::StoredSpec(*opened);
   if (!stored || *stored != plan.spec())
@@ -1300,42 +1441,17 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   for (const auto& directory : {job / "data", job / "meta", job}) {
     if (auto ok = Sync(directory); !ok) return std::unexpected(ok.error());
   }
-  const auto destination = options.store / id;
-  // An existing artifact of this ID: its manifest, which the ID hashes,
-  // lists exactly the file and chunk digests this import computed from the
-  // bytes it just wrote, so its payload is not re-read (deep verification
-  // is install-time work, D-054). Structural opening checks its listed
-  // files' sizes, its shard headers byte for byte and its documents.
-  const auto verify_existing = [&]() -> std::expected<WriteResult, Error> {
-    auto previous = artifact::Artifact::Open(destination, {.expected_id = id});
-    if (!previous) return Bad("the existing artifact is damaged");
-    auto prev_stored = spec::StoredSpec(*previous);
-    if (!prev_stored || *prev_stored != plan.spec()) return Bad("the existing artifact is damaged");
-    auto prev_source = spec::SourceOf(*previous);
-    if (!prev_source || !ValidatePublicationSpec(*prev_stored, prev_source->tensors))
-      return Bad("the existing artifact is damaged");
-    return WriteResult{id, destination, true};
+  // An existing artifact of this ID and content: its manifest lists exactly
+  // the file and chunk digests this import computed from the bytes it just
+  // wrote, so its payload is not re-read (deep verification is
+  // install-time work, D-054). Structural opening checks its listed files'
+  // sizes, its shard headers byte for byte and its documents (spec.json
+  // included, by the digest the content digest covers).
+  const auto same = [&](const fs::path& existing) {
+    return artifact::Artifact::Open(existing, {.expected_id = id, .expected_content = content})
+        .has_value();
   };
-  const bool exists = fs::exists(destination, error);
-  if (error) return Bad("cannot inspect an existing artifact");
-  if (exists) {
-    return verify_existing();
-  }
-  if (auto renamed = platform::RenameNoReplace(job, destination); !renamed) {
-    if (renamed.error() == std::errc::file_exists) {
-      std::error_code remove_err;
-      fs::remove_all(job, remove_err);
-      cleanup.path.clear();
-      return verify_existing();
-    }
-    return Bad("cannot publish artifact");
-  }
-  cleanup.path.clear();
-  if (auto ok = Sync(staging); !ok)
-    return Bad("artifact published; staging directory durability sync failed");
-  if (auto ok = Sync(options.store); !ok)
-    return Bad("artifact published; store directory durability sync failed");
-  return WriteResult{id, destination, false};
+  return PublishStaged(options.store, staging, cleanup, id, content, same, "artifact");
 }
 }  // namespace
 
@@ -1553,15 +1669,21 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
     const auto json = spec::ToJson(*options.spec);
     file_jsons.push_back(FileJson("spec.json", "spec", json.size(), Hex(json)));
   }
+  std::map<std::string, std::string> importer{{"build", Q(options.build)},
+                                              {"name", Q("llmp-import")},
+                                              {"options_sha256", Q(Hex(""))},
+                                              {"version", Q("1")}};
+  if (!options.variant.empty()) {
+    if (!artifact::schema::IsName(options.variant))
+      return Bad("an import variant tag is not a plain name", Rule::kConfig);
+    importer.emplace("variant", Q(options.variant));
+  }
   const auto manifest = O({{"components", A(comp_jsons)},
                            {"experimental", "true"},
                            {"files", A(file_jsons)},
                            {"format", Q("llmp-composition")},
                            {"format_version", scoped ? "2" : "1"},
-                           {"importer", O({{"build", Q(options.build)},
-                                           {"name", Q("llmp-import")},
-                                           {"options_sha256", Q(Hex(""))},
-                                           {"version", Q("1")}})},
+                           {"importer", O(std::move(importer))},
                            {"model", O({{"architecture", Q(options.architecture)}})},
                            {"source", A(source_jsons)}}) +
                         '\n';
@@ -1571,9 +1693,15 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
   if (auto ok = Save(job / "manifest.json", manifest); !ok) return std::unexpected(ok.error());
   const auto identity = artifact::json::Parse(manifest, true);
   if (!identity || !identity->canonical()) return Bad("invalid canonical manifest", Rule::kConfig);
-  const std::string id = base::ToHex(artifact::schema::ManifestIdentity(identity->root()));
+  const auto stable = artifact::StableId(identity->root());
+  if (!stable) return Bad("the composition manifest has no identity", Rule::kConfig);
+  const std::string id = *stable;
+  const std::string content = artifact::ContentDigestHex(identity->root());
+  if (auto ok = Save(job / std::string(artifact::kContentRecord), artifact::ContentRecord(content));
+      !ok)
+    return std::unexpected(ok.error());
 
-  auto opened = artifact::OpenComposition(job, id);
+  auto opened = artifact::OpenComposition(job, id, content);
   if (!opened) return Bad("the produced composition failed verification", Rule::kConfig);
   if (options.spec) {
     const auto stored = opened->spec_json();
@@ -1588,39 +1716,9 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
   }
   if (auto ok = Sync(job); !ok) return std::unexpected(ok.error());
 
-  const auto destination = options.store / id;
-  const auto verify_existing = [&]() -> std::expected<WriteResult, Error> {
-    auto previous = artifact::OpenComposition(destination, id);
-    if (!previous) return Bad("the existing composition is damaged");
-    if (options.spec) {
-      const auto stored = previous->spec_json();
-      auto parsed = stored ? spec::FromJson(*stored)
-                           : std::expected<spec::ModelSpec, std::string>(std::unexpected("none"));
-      if (!parsed || *parsed != *options.spec) return Bad("the existing composition is damaged");
-    } else if (previous->spec_json().has_value()) {
-      return Bad("the existing composition is damaged");
-    }
-    return WriteResult{id, destination, true};
+  const auto same = [&](const fs::path& existing) {
+    return artifact::OpenComposition(existing, id, content).has_value();
   };
-  const bool exists = fs::exists(destination, error);
-  if (error) return Bad("cannot inspect an existing composition");
-  if (exists) {
-    return verify_existing();
-  }
-  if (auto renamed = platform::RenameNoReplace(job, destination); !renamed) {
-    if (renamed.error() == std::errc::file_exists) {
-      std::error_code remove_err;
-      fs::remove_all(job, remove_err);
-      cleanup.path.clear();
-      return verify_existing();
-    }
-    return Bad("cannot publish composition");
-  }
-  cleanup.path.clear();
-  if (auto ok = Sync(staging); !ok)
-    return Bad("composition published; staging directory durability sync failed");
-  if (auto ok = Sync(options.store); !ok)
-    return Bad("composition published; store directory durability sync failed");
-  return WriteResult{id, destination, false};
+  return PublishStaged(options.store, staging, cleanup, id, content, same, "composition");
 }
 }  // namespace llmp::import

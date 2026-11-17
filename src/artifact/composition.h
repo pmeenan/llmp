@@ -15,12 +15,13 @@
 // (docs/experiments/artifact-layout/import_m3.py), in its order:
 //
 //   - the directory (itself possibly reached through a link): holding
-//     manifest.json, spec.json and meta/ only, regular files, no links
-//     inside it;
+//     manifest.json, content.sha256, spec.json and meta/ only, regular
+//     files, no links inside it;
 //   - manifest.json (at most 1 MiB): strict JSON, format
 //     "llmp-composition" and format_version 1 or 2 (one scoped role level
-//     under meta/), canonical bytes, the directory named by D-120's identity
-//     digest, every key and value typed and patterned, lists in canonical
+//     under meta/), canonical bytes, the directory named by its identity's
+//     digest (D-138, artifact/identity.h), content.sha256 recording the
+//     manifest's content digest, every key and value typed and patterned, lists in canonical
 //     order; 1-16 components, each a role ([a-z][a-z0-9_]{0,63}), an artifact
 //     ID and that artifact's architecture;
 //   - no data/ directory; exactly the listed files present; every kept file
@@ -73,6 +74,8 @@ struct KeptFile {
 class Composition {
  public:
   const std::string& id() const { return id_; }
+  // The content digest (hex; artifact/identity.h): the composition's version.
+  const std::string& content_digest() const { return content_; }
   // 1 or 2.
   std::uint32_t format_version() const { return format_version_; }
   const std::string& architecture() const { return architecture_; }
@@ -92,6 +95,7 @@ class Composition {
  private:
   friend class CompositionOpener;
   std::string id_;
+  std::string content_;
   std::uint32_t format_version_ = 1;
   std::optional<std::string> spec_json_;
   std::string architecture_;
@@ -101,10 +105,16 @@ class Composition {
   std::vector<KeptFile> kept_;
 };
 
-// `expected_id` as in OpenOptions: by default the directory's name.
+// `expected_id` and `expected_content` as in OpenOptions: by default the
+// directory's name and only the content.sha256 record.
 std::expected<Composition, Error> OpenComposition(
     const std::filesystem::path& root,
-    const std::optional<std::string>& expected_id = std::nullopt);
+    const std::optional<std::string>& expected_id = std::nullopt,
+    const std::optional<std::string>& expected_content = std::nullopt);
+
+// As Artifact::OpenLegacy, for `llmp store reseal` alone: a pre-D-138
+// composition, named by its content digest, without content.sha256.
+std::expected<Composition, Error> OpenLegacyComposition(const std::filesystem::path& root);
 
 }  // namespace llmp::artifact
 

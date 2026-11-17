@@ -132,7 +132,7 @@ std::expected<SlabLayout, std::string> LayOutSlab(std::span<const std::uint32_t>
 
 std::array<std::uint8_t, 32> ArtifactKey(const artifact::Artifact& artifact) {
   std::array<std::uint8_t, 32> id{};
-  const std::string& hex = artifact.id();
+  const std::string& hex = artifact.content_digest();
   for (std::size_t i = 0; i < id.size() && (2 * i) + 1 < hex.size(); ++i) {
     (void)std::from_chars(hex.data() + (2 * i), hex.data() + (2 * i) + 2, id.at(i), 16);
   }

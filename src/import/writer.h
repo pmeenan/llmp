@@ -63,6 +63,8 @@ struct CompositionWriteOptions {
   // spec.json, its stages' artifact indexes counting the components in
   // order; none: a composition without one.
   std::optional<spec::ModelSpec> spec{};
+  // As WriteOptions::variant.
+  std::string variant{};
 };
 struct WriteOptions {
   std::filesystem::path store{};
@@ -76,21 +78,35 @@ struct WriteOptions {
   // The import options that change what is published, as canonical JSON
   // (empty: none); the manifest's importer records their SHA-256 (D-113).
   std::string options{};
+  // An import A/B's variant tag (D-138; empty: none), recorded as the
+  // manifest's importer.variant and part of the identity, so a tagged
+  // import coexists with the untagged one of the same model and quant.
+  std::string variant{};
 };
 struct WriteResult {
+  // The stable ID (artifact/identity.h) and the content digest (hex).
   std::string id{};
   std::filesystem::path path{};
+  std::string content{};
+  // The ID existed with this content: verified, nothing written.
   bool reused = false;
+  // The ID existed with other content (an earlier import of the same
+  // identity, or a damaged one): replaced atomically (D-138).
+  bool replaced = false;
+  // The replaced directory is still held by a process, so it stays in
+  // the store's staging directory until a later import's sweep.
+  bool previous_in_use = false;
 };
 // Writes a privately owned normalized plan. Sources remain open one at a time,
 // payload working space is bounded, expert arrays become contiguous slices,
 // and a failed stream leaves no published artifact. After the streams, one
 // read of each written shard (shards in parallel) computes its digest and
-// its chunks'. Publication is serialized within one store. An existing
-// artifact of the same ID is reused after structural verification: its
-// manifest, which the ID hashes, lists exactly the file and chunk digests
-// this import computed from the bytes it wrote; its payload is not re-read
-// (deep verification is install-time work, D-054).
+// its chunks'. Publication is serialized within one store. The ID names the
+// identity (D-138, artifact/identity.h). An existing artifact of the ID with
+// the same content digest is reused after structural verification: its
+// manifest lists exactly the file and chunk digests this import computed
+// from the bytes it wrote; its payload is not re-read (deep verification is
+// install-time work, D-054). One with other content is replaced atomically.
 std::expected<WriteResult, Error> WriteArtifact(const NormalizedPlan& plan,
                                                 const WriteOptions& options);
 std::expected<WriteResult, Error> WriteArtifact(const ComponentPlan& plan,

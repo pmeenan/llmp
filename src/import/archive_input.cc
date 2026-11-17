@@ -395,6 +395,7 @@ namespace {
 std::expected<void, Error> WriteArchiveEvent(const ArchiveInput& archive,
                                              std::string_view format_name,
                                              const std::string& artifact_id,
+                                             const std::string& content,
                                              const artifact::Converter& importer,
                                              std::string_view variant) {
   std::array<char, 256> hostname{};
@@ -418,11 +419,11 @@ std::expected<void, Error> WriteArchiveEvent(const ArchiveInput& archive,
       "{{\"build\":{},\"name\":{},\"options_sha256\":{},\"version\":{}}}", Q(importer.build),
       Q(importer.name), Q(base::ToHex(importer.options_sha256)), Q(importer.version));
   const auto text = std::format(
-      "{{\"body\":{{\"artifact\":{{\"format\":{},\"format_version\":1,\"id\":{},"
-      "\"importer\":{}}},\"commit\":{},\"host\":{},\"repo\":{},\"variant\":{}}},\"format\":\"llmp-"
+      "{{\"body\":{{\"artifact\":{{\"content\":{},\"format\":{},\"format_version\":1,"
+      "\"id\":{},\"importer\":{}}},\"commit\":{},\"host\":{},\"repo\":{},\"variant\":{}}},\"format\":\"llmp-"
       "archive-event\",\"format_version\":1,\"host\":{},\"id\":{},\"kind\":\"import\",\"time\":{},"
       "\"tool\":\"llmp-import/1\"}}\n",
-      Q(format_name), Q(artifact_id), importer_json, Q(archive.commit), Q(host), Q(archive.repo),
+      Q(content), Q(format_name), Q(artifact_id), importer_json, Q(archive.commit), Q(host), Q(archive.repo),
       Q(variant), Q(host), Q(id), Q(time));
   auto marker = Marker(archive.root);
   if (!marker || !*marker)
@@ -498,7 +499,8 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     return std::unexpected(added.error());
   auto variant = SelectedVariant(archive, source_names, indexes);
   if (!variant) return std::unexpected(variant.error());
-  return WriteArchiveEvent(archive, "llmp-artifact", artifact.id(), artifact.converter(), *variant);
+  return WriteArchiveEvent(archive, "llmp-artifact", artifact.id(), artifact.content_digest(),
+                           artifact.converter(), *variant);
 }
 
 std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& archive,
@@ -533,7 +535,8 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
     return std::unexpected(added.error());
   auto variant = SelectedVariant(archive, weights, indexes);
   if (!variant) return std::unexpected(variant.error());
-  return WriteArchiveEvent(archive, "llmp-artifact", artifact.id(), artifact.converter(), *variant);
+  return WriteArchiveEvent(archive, "llmp-artifact", artifact.id(), artifact.content_digest(),
+                           artifact.converter(), *variant);
 }
 
 std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
@@ -569,7 +572,8 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
   }
   auto variant = SelectedVariant(archive, source_names, indexes);
   if (!variant) return std::unexpected(variant.error());
-  return WriteArchiveEvent(archive, "llmp-composition", composition.id(), composition.converter(),
+  return WriteArchiveEvent(archive, "llmp-composition", composition.id(),
+                           composition.content_digest(), composition.converter(),
                            *variant);
 }
 }  // namespace llmp::import

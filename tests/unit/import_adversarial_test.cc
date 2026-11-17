@@ -716,10 +716,10 @@ TEST_F(ImportAdversarialTest, ControlCharactersInNamesRefused) {
 }
 
 // ============================================================================
-// 5. Damaged Existing Artifact Refused & Intact Reused
+// 5. Damaged Existing Artifact Replaced (D-138) & Intact Reused
 // ============================================================================
 
-TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingManifestRefused) {
+TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingManifestReplaced) {
   auto plan = MakePlan();
   ASSERT_TRUE(plan.has_value());
 
@@ -729,9 +729,15 @@ TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingManifestRefused) {
   // Corrupt by removing manifest.json.
   std::filesystem::remove(result->path / "manifest.json");
 
+  // D-138: a damaged artifact of the identity is replaced, not refused.
   auto again = WriteArtifact(*plan, Options());
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().reason, "the existing artifact is damaged");
+  ASSERT_TRUE(again.has_value()) << again.error().ToString();
+  EXPECT_TRUE(again->replaced);
+  EXPECT_FALSE(again->reused);
+  EXPECT_EQ(again->id, result->id);
+  EXPECT_EQ(again->content, result->content);
+  EXPECT_TRUE(llmp::artifact::Artifact::Open(
+      again->path, {.expected_id = result->id, .expected_content = result->content}));
 
   // Verify staging cleaned up.
   for (const auto& entry : std::filesystem::directory_iterator(Options().store / ".staging")) {
@@ -739,7 +745,7 @@ TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingManifestRefused) {
   }
 }
 
-TEST_F(ImportAdversarialTest, DamagedExistingArtifactCorruptedManifestRefused) {
+TEST_F(ImportAdversarialTest, DamagedExistingArtifactCorruptedManifestReplaced) {
   auto plan = MakePlan();
   ASSERT_TRUE(plan.has_value());
 
@@ -749,12 +755,18 @@ TEST_F(ImportAdversarialTest, DamagedExistingArtifactCorruptedManifestRefused) {
   // Corrupt manifest.json with invalid JSON.
   Write(result->path / "manifest.json", "NOT_JSON");
 
+  // D-138: a damaged artifact of the identity is replaced, not refused.
   auto again = WriteArtifact(*plan, Options());
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().reason, "the existing artifact is damaged");
+  ASSERT_TRUE(again.has_value()) << again.error().ToString();
+  EXPECT_TRUE(again->replaced);
+  EXPECT_FALSE(again->reused);
+  EXPECT_EQ(again->id, result->id);
+  EXPECT_EQ(again->content, result->content);
+  EXPECT_TRUE(llmp::artifact::Artifact::Open(
+      again->path, {.expected_id = result->id, .expected_content = result->content}));
 }
 
-TEST_F(ImportAdversarialTest, DamagedExistingArtifactMismatchedIdRefused) {
+TEST_F(ImportAdversarialTest, DamagedExistingArtifactMismatchedIdReplaced) {
   auto plan = MakePlan();
   ASSERT_TRUE(plan.has_value());
 
@@ -767,12 +779,18 @@ TEST_F(ImportAdversarialTest, DamagedExistingArtifactMismatchedIdRefused) {
       std::string("\n");
   Write(result->path / "manifest.json", alt_manifest);
 
+  // D-138: a damaged artifact of the identity is replaced, not refused.
   auto again = WriteArtifact(*plan, Options());
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().reason, "the existing artifact is damaged");
+  ASSERT_TRUE(again.has_value()) << again.error().ToString();
+  EXPECT_TRUE(again->replaced);
+  EXPECT_FALSE(again->reused);
+  EXPECT_EQ(again->id, result->id);
+  EXPECT_EQ(again->content, result->content);
+  EXPECT_TRUE(llmp::artifact::Artifact::Open(
+      again->path, {.expected_id = result->id, .expected_content = result->content}));
 }
 
-TEST_F(ImportAdversarialTest, DamagedExistingArtifactCorruptedShardRefused) {
+TEST_F(ImportAdversarialTest, DamagedExistingArtifactCorruptedShardReplaced) {
   auto plan = MakePlan();
   ASSERT_TRUE(plan.has_value());
 
@@ -782,12 +800,18 @@ TEST_F(ImportAdversarialTest, DamagedExistingArtifactCorruptedShardRefused) {
   // Corrupt 1 byte in shard data.
   Write(result->path / "data/00000.safetensors", "corrupted_shard_data");
 
+  // D-138: a damaged artifact of the identity is replaced, not refused.
   auto again = WriteArtifact(*plan, Options());
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().reason, "the existing artifact is damaged");
+  ASSERT_TRUE(again.has_value()) << again.error().ToString();
+  EXPECT_TRUE(again->replaced);
+  EXPECT_FALSE(again->reused);
+  EXPECT_EQ(again->id, result->id);
+  EXPECT_EQ(again->content, result->content);
+  EXPECT_TRUE(llmp::artifact::Artifact::Open(
+      again->path, {.expected_id = result->id, .expected_content = result->content}));
 }
 
-TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingSpecRefused) {
+TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingSpecReplaced) {
   auto plan = MakePlan();
   ASSERT_TRUE(plan.has_value());
 
@@ -797,9 +821,15 @@ TEST_F(ImportAdversarialTest, DamagedExistingArtifactMissingSpecRefused) {
   // Remove spec.json.
   std::filesystem::remove(result->path / "spec.json");
 
+  // D-138: a damaged artifact of the identity is replaced, not refused.
   auto again = WriteArtifact(*plan, Options());
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().reason, "the existing artifact is damaged");
+  ASSERT_TRUE(again.has_value()) << again.error().ToString();
+  EXPECT_TRUE(again->replaced);
+  EXPECT_FALSE(again->reused);
+  EXPECT_EQ(again->id, result->id);
+  EXPECT_EQ(again->content, result->content);
+  EXPECT_TRUE(llmp::artifact::Artifact::Open(
+      again->path, {.expected_id = result->id, .expected_content = result->content}));
 }
 
 TEST_F(ImportAdversarialTest, IntactExistingArtifactReusedSuccessfully) {

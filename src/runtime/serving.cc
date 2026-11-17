@@ -1203,8 +1203,10 @@ Status Server::PrepareKept() {
                       execution.error()));
       continue;
     }
-    const std::string model_build =
+    std::string model_build =
         *execution ? build + ";execution-v1=" + base::ToHex(**execution) : build;
+    // The configured ID survives a re-import (D-138); the content does not.
+    if (!l.artifact_content().empty()) model_build += ";content=" + l.artifact_content();
     const std::string layout = l.KeptLayout();
     if (!kept::ValidDirectoryName(artifact) || layout.empty()) {
       Log(

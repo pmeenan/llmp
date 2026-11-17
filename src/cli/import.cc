@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "artifact/schema.h"
 #include "base/build_info.h"
 #include "base/json.h"
 #include "cli/cli.h"
@@ -58,6 +59,19 @@ std::string ReadBack(std::FILE* f) {
   return text;
 }
 
+// What a publication did, first word of its result line; a replacement of
+// an earlier import of the same identity (D-138) is reported on stderr.
+std::string Outcome(const import::WriteResult& result, std::FILE* err) {
+  if (result.replaced)
+    Print(err, std::format("llmp import: replaced the earlier import of {} (content now {}){}\n",
+                           result.id, result.content,
+                           result.previous_in_use
+                               ? "; a process still holds the earlier one, which the next "
+                                 "import into this store removes"
+                               : ""));
+  return std::format("{} {}\n", result.reused ? "verified" : "published", result.id);
+}
+
 // A speech pipeline (slice P6a-2g): a multi-codebook talker checkpoint's
 // talker (its own mapping), its code predictor (`--component predictor`)
 // and the codec checkpoint's decoder (`--component codec`), each imported
@@ -65,8 +79,8 @@ std::string ReadBack(std::FILE* f) {
 // the token stage with its post-final-norm tap, the predictor reading it,
 // then the codec (which the frames' codes feed, spec::PipelineStagesOf).
 int ImportSpeech(const std::filesystem::path& source, const std::filesystem::path& store,
-                 const std::filesystem::path& codec, std::uint64_t metadata, std::FILE* out,
-                 std::FILE* err) {
+                 const std::filesystem::path& codec, std::uint64_t metadata,
+                 std::string_view variant, std::FILE* out, std::FILE* err) {
   const std::string source_text = source.string();
   const std::string store_text = store.string();
   const std::string codec_text = codec.string();
@@ -81,6 +95,10 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
                             Part{"codec", "codec", &codec_text, {}}};
   for (auto& part : parts) {
     std::vector<std::string_view> args{*part.from, "--store", store_text, "--metadata-mib", mib};
+    if (!variant.empty()) {
+      args.emplace_back("--variant");
+      args.push_back(variant);
+    }
     if (!part.component.empty()) {
       args.emplace_back("--component");
       args.push_back(part.component);
@@ -150,20 +168,22 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
       .files = {},
       .expected = {},
       .spec = std::move(composed),
+      .variant = std::string(variant),
   });
   if (!composition) return Failure(err, composition.error());
-  return Print(out, std::format("{} {}\n", composition->reused ? "verified" : "published",
-                                composition->id))
-             ? 0
-             : kExitFailure;
+  return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
 }
 }  // namespace
 int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
   const auto usage = [&]() {
     Print(err,
-          "Usage: llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
+          "Usage: llmp import SOURCE --store DIRECTORY [--metadata-mib N] [--variant TAG]\n"
           "                   [--target TARGET_ID] [--component NAME [--draft-head IDS]]\n"
           "                   [--reuse-component ROLE=ARTIFACT_ID]...\n"
+          "  --variant TAG     tag this import (an import A/B): the tag is part of the\n"
+          "                    artifact's identity and ID, so it coexists with the untagged\n"
+          "                    import; without it, a re-import of the same model and quant\n"
+          "                    replaces the earlier one under the same ID\n"
           "  --reuse-component explicitly reuse prepared image weights with matching\n"
           "                    spec, inventory and complete archive source identities;\n"
           "                    authenticates metadata, without rehashing payloads\n"
@@ -190,6 +210,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   std::string_view target_id;
   std::string_view decision_backbone;
   std::filesystem::path speech_codec;
+  std::string_view variant;
   std::map<std::string_view, std::string_view, std::less<>> reuse;
   const auto artifact_id = [](std::string_view id) {
     return id.size() == 64 && std::ranges::all_of(id, [](char c) {
@@ -228,6 +249,9 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       decision_backbone = args[i + 1];
     } else if (args[i] == "--speech-codec" && speech_codec.empty()) {
       speech_codec = args[i + 1];
+    } else if (args[i] == "--variant" && variant.empty() &&
+               artifact::schema::IsName(args[i + 1]) && args[i + 1].size() <= 64) {
+      variant = args[i + 1];
     } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
     } else {
@@ -238,7 +262,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
         !reuse.empty() || !decision_backbone.empty())
       return usage();
-    return ImportSpeech(source, store, speech_codec, metadata, out, err);
+    return ImportSpeech(source, store, speech_codec, metadata, variant, out, err);
   }
   if (store.empty() || (!draft_head.empty() && component != "mtp") ||
       (!reuse.empty() && (!component.empty() || !target_id.empty() || !draft_head.empty())))
@@ -315,7 +339,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                                       .lock = &*taken,
                                                       .build = build,
                                                       .expected = head_expected,
-                                                      .metadata_bytes = metadata});
+                                                      .metadata_bytes = metadata,
+                                                      .variant = std::string(variant)});
     if (!written) return Failure(err, written.error());
     auto composed = import::WriteComposition({
         .store = store,
@@ -331,12 +356,10 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
         .files = {},
         .expected = {},
         .spec = plan->composition,
+        .variant = std::string(variant),
     });
     if (!composed) return Failure(err, composed.error());
-    if (!Print(out,
-               std::format("{} {}\n{} {}\n", written->reused ? "verified" : "published",
-                           written->id, composed->reused ? "verified" : "published", composed->id)))
-      return kExitFailure;
+    if (!Print(out, Outcome(*written, err) + Outcome(*composed, err))) return kExitFailure;
     return kExitOk;
   }
   auto input = import::ReadCheckpoint(source);
@@ -399,7 +422,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   const auto finish = [&](const import::WriteResult& result, const import::Checkpoint& checkpoint,
                           bool composition, bool drafter,
                           const std::optional<std::string>& list_name = std::nullopt) {
-    if (!Print(out, std::format("{} {}\n", result.reused ? "verified" : "published", result.id))) {
+    if (!Print(out, Outcome(result, err))) {
       Print(err, "llmp import: published; cannot write result to standard output\n");
       return kExitFailure;
     }
@@ -454,7 +477,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                                .lock = held_lock(),
                                                .build = build,
                                                .expected = expected,
-                                               .metadata_bytes = metadata - used});
+                                               .metadata_bytes = metadata - used,
+                                               .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, checkpoint, false, false);
   };
@@ -508,7 +532,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                                 .build = build,
                                                 .expected = drafter_expected,
                                                 .metadata_bytes = metadata - bound->metadata_bytes,
-                                                .options = plan->options()});
+                                                .options = plan->options(),
+                                                .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, *input, false, true, list_name);
   }
@@ -548,7 +573,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                       .lock = held_lock(),
                                       .build = build,
                                       .expected = component_expected,
-                                      .metadata_bytes = metadata - bound->metadata_bytes});
+                                      .metadata_bytes = metadata - bound->metadata_bytes,
+                                      .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, *spatial_source, false, true);
   }
@@ -618,7 +644,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                             .lock = held_lock(),
                                             .build = build,
                                             .expected = component_expected[i],
-                                            .metadata_bytes = metadata - bound->metadata_bytes});
+                                            .metadata_bytes = metadata - bound->metadata_bytes,
+                                      .variant = std::string(variant)});
       if (!result) return Failure(err, result.error());
       published_components.push_back({
           .role = comp_plan.checkpoint.role,
@@ -638,6 +665,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
         .files = comp_files,
         .expected = expected,
         .spec = plan->family,
+        .variant = std::string(variant),
     });
     if (!comp_result) return Failure(err, comp_result.error());
 
@@ -666,7 +694,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                       .lock = held_lock(),
                                       .build = build,
                                       .expected = component_expected,
-                                      .metadata_bytes = metadata - bound->metadata_bytes});
+                                      .metadata_bytes = metadata - bound->metadata_bytes,
+                                      .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, *input, false, true);
   }

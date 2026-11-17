@@ -136,6 +136,8 @@ class PreparedDrafterComposition {
  private:
   PreparedDrafterComposition() = default;
   std::string target_, drafter_;
+  // Their content digests: an ID survives a re-import (D-138).
+  std::string target_content_, drafter_content_;
   base::Sha256Digest target_semantic_{}, numerical_semantic_{};
   std::uint32_t target_vocabulary_ = 0, available_vocabulary_ = 0;
   std::optional<std::uint32_t> vocabulary_;

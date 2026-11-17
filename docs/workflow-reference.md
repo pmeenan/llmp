@@ -788,6 +788,14 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   artifact; the server suites do not yet, since each case configures its
   own server.
 - **Generated references.** Some `models` tests read references generated on the Sparks under `<models dir>/references/<experiment>/` (`~/.local/share/llmp` by default, `LLMP_TEST_MODELS` to override). The PDF page gate needs `references/m35-docin2c/reference` (command in `docs/experiments/m35-docin2c/README.md`); it fails with that command when the pages are missing and skips only when llmp-pdf is not built.
+- **One artifact per model and quant per machine** (owner, 2026-11-17). Slices
+  import straight into the shared store (`~/.local/share/llmp/artifacts`), not
+  a slice-private `m35-<slice>/store`; the artifact ID is stable (D-138), so a
+  re-import replaces the earlier content under the same ID
+  ([artifact-format.md](artifact-format.md#identity-content-and-replacement-stableid-d-138-owner-2026-11-17))
+  and IDs in tests and configurations stay valid. `llmp import --variant TAG`
+  is only for an import A/B; delete the loser afterwards.
+  Experiment scripts that pass `--store` keep their own choice; new ones point at the shared store.
 - **Sources and artifacts** (SelfArt-2, owner 2026-11-16). A `models` test reads
   the published v1 artifacts (`LLMP_TEST_V1_STORE`, else `<models dir>/artifacts`;
   IDs from `tests/unit/data/v1_frozen/v1-ids.json`) and never a staged checkpoint.

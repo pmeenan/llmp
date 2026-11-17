@@ -27,6 +27,7 @@
 
 #include "artifact/artifact.h"
 #include "artifact/error.h"
+#include "artifact/identity.h"
 #include "artifact/importer_schema.h"
 #include "artifact/json.h"
 #include "artifact/schema.h"
@@ -196,12 +197,17 @@ std::expected<std::string, Error> ReadFile(int dir, const char* name,
 
 class CompositionOpener {
  public:
-  CompositionOpener(std::filesystem::path root, std::optional<std::string> expected_id)
-      : root_path_(std::move(root)), expected_id_(std::move(expected_id)) {}
+  CompositionOpener(std::filesystem::path root, std::optional<std::string> expected_id,
+                    std::optional<std::string> expected_content, bool legacy = false)
+      : root_path_(std::move(root)),
+        expected_id_(std::move(expected_id)),
+        expected_content_(std::move(expected_content)),
+        legacy_(legacy) {}
 
   std::expected<Composition, Error> Run() {
     for (auto step : {&CompositionOpener::Walk, &CompositionOpener::ReadManifest,
-                      &CompositionOpener::CheckManifest, &CompositionOpener::CheckFiles}) {
+                      &CompositionOpener::CheckManifest, &CompositionOpener::CheckIdentity,
+                      &CompositionOpener::CheckFiles}) {
       if (auto ok = (this->*step)(); !ok) {
         return std::unexpected(ok.error());
       }
@@ -300,8 +306,34 @@ class CompositionOpener {
     if (!doc_->canonical()) {
       return Fail(Rule::kCanonical, "manifest.json is not in canonical form");
     }
-    if (out_.id_ != base::ToHex(schema::ManifestIdentity(m))) {
-      return Fail(Rule::kIdentity, "the composition name is not the manifest digest");
+    return {};
+  }
+
+  // As the artifact reader's (D-138), once the manifest's schema is known.
+  Step CheckIdentity() {
+    const json::Value m = doc_->root();
+    if (legacy_) {
+      out_.content_ = ContentDigestHex(m);
+      if (out_.id_ != out_.content_ || !StableId(m)) {
+        return Fail(Rule::kIdentity, "the composition is not a pre-D-138 one");
+      }
+      return {};
+    }
+    if (out_.id_ != StableId(m)) {
+      return Fail(Rule::kIdentity, "the composition name is not its identity's digest");
+    }
+    out_.content_ = ContentDigestHex(m);
+    if (expected_content_ && *expected_content_ != out_.content_) {
+      return Fail(Rule::kIdentity, "the manifest is not the expected content");
+    }
+    const std::string record = ContentRecord(out_.content_);
+    auto recorded =
+        ReadFile(root_.get(), kContentRecord.data(), record.size(), record.size(), kNoItem);
+    if (!recorded) {
+      return Fail(Rule::kIdentity, "content.sha256 is missing or not one digest");
+    }
+    if (*recorded != record) {
+      return Fail(Rule::kIdentity, "content.sha256 does not record the manifest's digest");
     }
     return {};
   }
@@ -455,6 +487,7 @@ class CompositionOpener {
 
   Step CheckFiles() {
     std::vector<std::string> expected = {"manifest.json"};
+    if (!legacy_) expected.emplace_back(kContentRecord);
     for (const ListedFile& f : listed_) {
       expected.push_back(f.path);
     }
@@ -543,6 +576,8 @@ class CompositionOpener {
 
   std::filesystem::path root_path_;
   std::optional<std::string> expected_id_;
+  std::optional<std::string> expected_content_;
+  bool legacy_ = false;
   FileDescriptor root_;
   FileDescriptor meta_;
   std::vector<std::string> present_;
@@ -553,9 +588,14 @@ class CompositionOpener {
   Composition out_;
 };
 
-std::expected<Composition, Error> OpenComposition(const std::filesystem::path& root,
-                                                  const std::optional<std::string>& expected_id) {
-  return CompositionOpener(root, expected_id).Run();
+std::expected<Composition, Error> OpenComposition(
+    const std::filesystem::path& root, const std::optional<std::string>& expected_id,
+    const std::optional<std::string>& expected_content) {
+  return CompositionOpener(root, expected_id, expected_content).Run();
+}
+
+std::expected<Composition, Error> OpenLegacyComposition(const std::filesystem::path& root) {
+  return CompositionOpener(root, std::nullopt, std::nullopt, true).Run();
 }
 
 }  // namespace llmp::artifact

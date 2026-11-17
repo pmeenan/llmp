@@ -2029,6 +2029,11 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     json::AppendQuoted(table.stage, plan.options_);
     plan.options_ += ",\"draft_head\":";
     json::AppendQuoted(head.file.name, plan.options_);
+    // The list's bytes, not only its name: the options digest is part of
+    // the artifact's identity (D-138), and two lists of one name select
+    // different rows.
+    plan.options_ += ",\"draft_head_sha256\":";
+    json::AppendQuoted(base::ToHex(head.file.parsed.sha256), plan.options_);
     plan.options_ += '}';
   }
   std::optional<AssemblyInventory> assembled;

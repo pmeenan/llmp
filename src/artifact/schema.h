@@ -159,9 +159,9 @@ inline bool IsKeptName(std::string_view s) {
              : IsRoleName(s.substr(0, slash)) && IsFileName(s.substr(slash + 1));
 }
 
-// v1 identity excludes build provenance. The historical sentinel preserves
-// the IDs of already published imports, whose build was "unknown".
-inline base::Sha256Digest ManifestIdentity(json::Value manifest) {
+// The content digest (D-120; artifact/identity.h): the canonical manifest with
+// its build provenance read as "unknown". Not the ID (D-138).
+inline base::Sha256Digest ContentDigest(json::Value manifest) {
   std::string canonical = "{";
   for (std::size_t i = 0; i < manifest.size(); ++i) {
     if (i) canonical += ',';

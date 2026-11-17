@@ -1008,6 +1008,10 @@ class Llm : public Served {
   // The identity a kept record of this model must match: its runner's
   // state layout (after Setup). Empty: this model keeps none.
   std::string KeptLayout() const;
+  // The content digest (D-138) of the artifact the model was built from,
+  // empty when unknown: a kept record binds to it, since the configured ID
+  // stays the same when a re-import replaces the content.
+  const std::string& artifact_content() const { return artifact_content_; }
   // The runner's execution seal, when its source supplies one. Snapshot
   // capture and restore compare it before any native effects.
   std::expected<std::optional<base::Sha256Digest>, std::string> ExecutionIdentity() const;
@@ -2095,6 +2099,7 @@ class Llm : public Served {
  private:
   std::filesystem::path checkpoint_directory_;
   Kept kept_;
+  std::string artifact_content_;
   std::uint64_t checkpoint_serial_ = 0;  // the next kept checkpoint file's
   Clock::duration retention_ = kTurnCheckpointRetention;
   bool turn_checkpoints_ = true;  // set_turn_checkpoints

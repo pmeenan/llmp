@@ -222,7 +222,9 @@ class PagedWeights {
   std::uint64_t slab_padding_ = 0;
 };
 
-// The artifact's identity as the catalog's content key takes it.
+// The artifact's content digest (D-138) as the catalog's content key takes
+// it: the bytes, not the stable ID, so extents of a replaced artifact's
+// earlier content never stand for its new content.
 std::array<std::uint8_t, 32> ArtifactKey(const artifact::Artifact& artifact);
 
 }  // namespace llmp::engine

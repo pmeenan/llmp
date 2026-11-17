@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Apply a `llmp store reseal --map` file to v1-ids.json tables (D-138).
+
+    reseal-apply-map MAP.json FILE [FILE ...] [--check]
+
+Each FILE is a v1 ID table (tests/unit/data/v1_frozen/v1-ids.json, or a
+store's own v1-ids.json): every string value anywhere in it that is a
+pre-D-138 ID the map's "artifacts" names becomes its stable ID, which covers
+the "artifacts" values (v0 ID -> current ID) and the "compositions" pairs.
+Keys are never rewritten: the "artifacts" keys and "names" keys are v0 IDs,
+history rather than store names. A file is replaced atomically (written
+beside it, then renamed) and only when something changed; --check changes
+nothing and exits 1 if any file would change. Prints a count per file.
+Only the map of a completed, non-dry run is accepted.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+
+HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+def load_map(path):
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    if not isinstance(doc, dict) or doc.get("dry_run") is not False or doc.get("complete") is not True:
+        sys.exit(f"{path}: not the map of a completed reseal (a dry run's or an interrupted "
+                 "run's names IDs that may not exist; rerun `llmp store reseal` first)")
+    pairs = doc.get("artifacts")
+    if not isinstance(pairs, dict):
+        sys.exit(f"{path}: not a reseal map (no \"artifacts\" object)")
+    for old, new in pairs.items():
+        if not HEX.match(old) or not isinstance(new, str) or not HEX.match(new):
+            sys.exit(f"{path}: malformed pair {old!r} -> {new!r}")
+    return pairs
+
+
+def rewrite(value, pairs, counter):
+    if isinstance(value, dict):
+        return {k: rewrite(v, pairs, counter) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rewrite(v, pairs, counter) for v in value]
+    if isinstance(value, str) and value in pairs and pairs[value] != value:
+        counter[0] += 1
+        return pairs[value]
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("map")
+    parser.add_argument("files", nargs="+")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    pairs = load_map(args.map)
+    changed_any = False
+    for path in args.files:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        doc = json.loads(text)
+        counter = [0]
+        out = rewrite(doc, pairs, counter)
+        print(f"{path}: {counter[0]} IDs rewritten")
+        if counter[0] == 0:
+            continue
+        changed_any = True
+        if args.check:
+            continue
+        # The table's own layout: one-space indent, keys in their order.
+        new_text = json.dumps(out, indent=1, ensure_ascii=False) + "\n"
+        directory = os.path.dirname(os.path.abspath(path))
+        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".reseal-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(new_text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(temporary, os.stat(path).st_mode & 0o7777)
+            os.replace(temporary, path)
+        except BaseException:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+            raise
+    return 1 if args.check and changed_any else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

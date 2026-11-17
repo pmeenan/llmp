@@ -20,14 +20,15 @@
 
 namespace llmp::artifact::schema {
 
-// Its name, version, build and options digest; with `mappings` (an
+// Its name, version, build, options digest and optional variant tag; with `mappings` (an
 // artifact's, not a composition's), also the optional pair naming the
 // architecture mapping the importer ran, both or neither.
 inline std::expected<Converter, Error> ReadImporter(json::Value importer, bool mappings) {
-  if (auto ok = mappings ? Object(importer, {"name", "version", "build", "options_sha256"},
-                                  {"mapping_architecture", "mapping_version"}, "importer keys")
-                         : Object(importer, {"name", "version", "build", "options_sha256"}, {},
-                                  "importer keys");
+  if (auto ok =
+          mappings ? Object(importer, {"name", "version", "build", "options_sha256"},
+                            {"mapping_architecture", "mapping_version", "variant"}, "importer keys")
+                   : Object(importer, {"name", "version", "build", "options_sha256"}, {"variant"},
+                            "importer keys");
       !ok) {
     return std::unexpected(ok.error());
   }
@@ -51,6 +52,14 @@ inline std::expected<Converter, Error> ReadImporter(json::Value importer, bool m
                 .version = std::string(*version),
                 .build = std::string(*build),
                 .options_sha256 = DigestFromHex(*options).value_or(Digest{})};
+  // An import A/B's variant tag (D-138): part of the identity.
+  if (const auto variant = importer.find("variant")) {
+    auto tag = Str(*variant, IsName, "importer.variant");
+    if (!tag) {
+      return std::unexpected(tag.error());
+    }
+    out.variant = std::string(*tag);
+  }
   if (!mappings) {
     return out;
   }

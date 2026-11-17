@@ -554,7 +554,10 @@ TEST(ImportModelOptDrafterTest, GathersASelectedHeadInItsListsOrder) {
   EXPECT_EQ(plan->canonical().tensors.back().format.encoding, Encoding::kI32);
   EXPECT_EQ(plan->bindings().size() + 1, plan->canonical().tensors.size());
   EXPECT_EQ(plan->selected_rows(), 5U);
-  EXPECT_EQ(plan->options(), R"({"component":"mtp","draft_head":"ids.txt"})");
+  // The list's bytes are part of the options (and so of the ID, D-138).
+  EXPECT_EQ(plan->options(),
+            std::format(R"({{"component":"mtp","draft_head":"ids.txt","draft_head_sha256":"{}"}})",
+                        base::ToHex(base::Sha256().Update("0\n1\n2\n10\n248319\n").Finish())));
   const auto* rows = Find(plan->values(), "qwen4exp-mtp.draft_head_rows");
   ASSERT_NE(rows, nullptr);
   EXPECT_EQ(std::get<std::int64_t>(rows->value), 5);

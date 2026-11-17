@@ -418,7 +418,7 @@ events for "latest" overrides, where hosts' NTP is enough.
 `revision` event's manifest wins, except that a file present in any
 earlier event stays present until a `revision-removed` names it (so a lost
 manifest race cannot hide a file). `import` events accumulate by (artifact
-ID, host); `install`/`uninstall` and `stage`/`unstage` are the latest per
+ID, host), the latest content winning (D-138); `install`/`uninstall` and `stage`/`unstage` are the latest per
 (host, artifact) and (host, revision); overrides the latest per
 repository.
 
@@ -553,6 +553,13 @@ D-109's rule applies: what a user runs is native, no Python.
   each file's size and SHA-256, which tie it to the revision. After
   publishing, the importer writes an `import` event if the source was in
   an archive.
+- **Re-imports replace** (StableID, D-138, 2026-11-17): the artifact ID names
+  the checkpoint's weights, quant and import options, not the importer, so a
+  re-import publishes under the same ID and replaces the earlier content in
+  place ([artifact-format.md](artifact-format.md#identity-content-and-replacement-stableid-d-138-owner-2026-11-17));
+  `--variant TAG` keeps an A/B side apart. The `import` event's `artifact`
+  records the ID and the `content` digest of what was published.
+
 - **`llmp install <org/repo>[@rev] [--variant ID]`** (M5) resolves the
   revision to its commit, uses the archive's revision if the variant is
   present, otherwise fetches the missing files into the `checkpoints`

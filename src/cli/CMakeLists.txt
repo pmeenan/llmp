@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The `llmp` command (/usr/bin/llmp once packaged, D-063).
-add_library(llmp_cli STATIC cli.cc doctor.cc import.cc mcp_media.cc)
+add_library(llmp_cli STATIC cli.cc doctor.cc import.cc mcp_media.cc store.cc)
 target_include_directories(llmp_cli PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_cli PUBLIC llmp_build_info llmp_report llmp_json
                       PRIVATE llmp_import llmp_config llmp_platform llmp_device_probe llmp_warnings)

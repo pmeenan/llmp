@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "artifact/format_json.h"
+#include "artifact/identity.h"
 #include "artifact/json.h"
 #include "artifact/layout.h"
 #include "artifact/schema.h"
@@ -44,13 +45,17 @@ std::string Hex(std::string_view bytes) {
   return base::ToHex(base::Sha256().Update(bytes).Finish());
 }
 
+// The directory name (the stable ID, D-138) of a manifest; an unparsable
+// one is named by its bytes' digest.
 std::string ManifestId(std::string_view text) {
   auto parsed = artifact::json::Parse(text, true);
   if (parsed && parsed->root().is_object()) {
-    return base::ToHex(artifact::schema::ManifestIdentity(parsed->root()));
+    if (auto id = artifact::StableId(parsed->root())) return *id;
   }
   return Hex(text);
 }
+// content.sha256 beside a parsable manifest (artifact/identity.h).
+void WriteContentRecord(const fs::path& dir, std::string_view text);
 
 std::string_view KindName(artifact::GroupKind kind) {
   switch (kind) {
@@ -118,6 +123,14 @@ Json SortedTransformations(std::vector<Json> list) {
 void WriteFile(const fs::path& path, std::string_view data) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   out.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+void WriteContentRecord(const fs::path& dir, std::string_view text) {
+  auto parsed = artifact::json::Parse(text, true);
+  if (parsed && parsed->root().is_object()) {
+    WriteFile(dir / std::string(artifact::kContentRecord),
+              artifact::ContentRecord(artifact::ContentDigestHex(parsed->root())));
+  }
 }
 
 Json FileEntry(std::string_view path, std::string_view role, std::string_view bytes) {
@@ -447,6 +460,13 @@ V1Files Render(const V1Plan& plan) {
                                               {"tensors", Json(std::move(list))}});
   }
   std::vector<std::pair<std::string, std::string>> sources = plan.sources;
+  // The default source stands for the checkpoint the tensors came from:
+  // other tensors are another checkpoint's, so another identity (D-138).
+  if (sources == V1Plan{}.sources) {
+    base::Sha256 tensors;
+    for (const auto& bytes : files.shards) tensors.Update(bytes);
+    sources.front().second += ' ' + base::ToHex(tensors.Finish());
+  }
   for (const auto& m : plan.meta) {
     sources.push_back(m);
   }
@@ -517,6 +537,7 @@ fs::path Publish(const fs::path& store, const V1Files& files, const PublishHooks
   fs::remove_all(dir, error);
   fs::create_directories(dir, error);
   WriteFile(dir / "manifest.json", text);
+  WriteContentRecord(dir, text);
   WriteFile(dir / "index.json", index);
   if (files.spec) {
     WriteFile(dir / "spec.json", *files.spec);
@@ -590,6 +611,7 @@ fs::path Publish(const fs::path& store, const CompositionFiles& files, const Pub
   fs::remove_all(dir, error);
   fs::create_directories(dir, error);
   WriteFile(dir / "manifest.json", text);
+  WriteContentRecord(dir, text);
   if (files.spec) {
     WriteFile(dir / "spec.json", *files.spec);
   }

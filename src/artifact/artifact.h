@@ -23,10 +23,11 @@
 //
 //   - the directory (itself possibly reached through a link): holding
 //     only data/ and meta/ and regular files, no links inside it, exactly
-//     the files the manifest lists plus manifest.json;
+//     the files the manifest lists plus manifest.json and content.sha256;
 //   - manifest.json (at most 1 MiB): strict JSON, the v1 format and
-//     the spark v1 profile exactly, canonical
-//     bytes, the directory named by their SHA-256; every key and value
+//     the spark v1 profile exactly, canonical bytes, the directory named by
+//     its identity's digest and content.sha256 recording its content digest
+//     (D-138, artifact/identity.h); every key and value
 //     typed and patterned, lists in canonical order;
 //   - every listed file's size, before anything reads it; kept metadata
 //     within its caps and covered by the recorded sources;
@@ -149,6 +150,8 @@ struct Converter {
   Digest options_sha256{};
   std::string mapping_architecture{};
   std::uint32_t mapping_version = 0;
+  // An import A/B's variant tag (D-138), empty when none.
+  std::string variant{};
 };
 
 struct Resource {
@@ -206,14 +209,24 @@ struct Placement {
 };
 
 struct OpenOptions {
-  // The ID the manifest must hash to; by default the directory's name.
+  // The ID the manifest's identity must hash to (artifact/identity.h); by
+  // default the directory's name.
   std::optional<std::string> expected_id;
+  // The content digest the manifest must have (hex), beyond the one its
+  // content.sha256 records: what a caller holding it from elsewhere (an
+  // import's own write, D-054's authenticated session) requires.
+  std::optional<std::string> expected_content{};
 };
 
 class Artifact {
  public:
   static std::expected<Artifact, Error> Open(const std::filesystem::path& root,
                                              const OpenOptions& options = {});
+  // The pre-D-138 form, for `llmp store reseal` (import/reseal.h) alone: the
+  // directory named by its manifest's content digest and no content.sha256;
+  // every other check as Open's. No reader that serves or names artifacts
+  // calls it, so what they accept is unchanged. id() is the legacy name.
+  static std::expected<Artifact, Error> OpenLegacy(const std::filesystem::path& root);
 
   Artifact(const Artifact&) = delete;
   Artifact& operator=(const Artifact&) = delete;
@@ -222,6 +235,8 @@ class Artifact {
   ~Artifact() = default;
 
   const std::string& id() const { return id_; }
+  // The content digest (hex; artifact/identity.h): the artifact's version.
+  const std::string& content_digest() const { return content_; }
   // v1.
   std::uint32_t format_version() const { return format_version_; }
   const Model& model() const { return model_; }
@@ -292,6 +307,7 @@ class Artifact {
 
   FileDescriptor root_;
   std::string id_;
+  std::string content_;
   std::uint32_t format_version_ = 1;
   Model model_;
   Converter converter_;

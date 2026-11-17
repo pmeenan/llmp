@@ -1648,7 +1648,7 @@ fields:
 | Field | What it holds | Refused when |
 | --- | --- | --- |
 | `format`, `version` | `llmp-kept-conversation`, 2 | another format or version |
-| `build` | the version, commit, SDK, target and the executable file's device, inode, inode generation, size and modification time | not this build's (another build, or this one rebuilt or reinstalled) |
+| `build` | the version, commit, SDK, target and the executable file's device, inode, inode generation, size and modification time, the execution seal, and the artifact's content digest (D-138: a re-import keeps the ID, not the content) | not this build's (another build, or this one rebuilt or reinstalled) or not this content's |
 | `artifact`, `drafter`, `layout` | the model's artifact and drafter IDs; `model::KeptLayoutId` | not this model's or layout's (a changed context is another layout) |
 | `slot`, `stages` (each `file`, `device`, `inode`, `generation`, `file_bytes`) | the slot, and each stage's spill file's name, identity and size (its region's bytes) | another slot's or stage's, or not the file it names, or another size |
 | `extents` | each used extent (stage, index) with the XXH3-128 of its 2 MiB in its stage's file | outside its region or layout, out of order, none, or a digest the file does not match |

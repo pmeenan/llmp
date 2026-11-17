@@ -184,4 +184,12 @@ std::expected<void, std::error_code> RenameNoReplace(const std::filesystem::path
   return {};
 }
 
+std::expected<void, std::error_code> RenameExchange(const std::filesystem::path& a,
+                                                    const std::filesystem::path& b) {
+  if (::renameat2(AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE) != 0) {
+    return std::unexpected(LastError());
+  }
+  return {};
+}
+
 }  // namespace llmp::platform

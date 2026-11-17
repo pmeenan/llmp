@@ -103,6 +103,12 @@ std::optional<std::filesystem::path> RunningExecutablePath();
 std::expected<void, std::error_code> RenameNoReplace(const std::filesystem::path& from,
                                                      const std::filesystem::path& to);
 
+// Atomically swaps two existing paths (renameat2 RENAME_EXCHANGE): each
+// name then refers to what the other did, with no moment where either is
+// absent. A filesystem without the operation fails with EINVAL.
+std::expected<void, std::error_code> RenameExchange(const std::filesystem::path& a,
+                                                    const std::filesystem::path& b);
+
 }  // namespace llmp::platform
 
 #endif  // LLMP_PLATFORM_FILES_H_

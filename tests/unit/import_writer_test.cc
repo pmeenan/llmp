@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
@@ -8,12 +9,16 @@
 #include <bit>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
+#include <regex>
+#include <set>
 #include <utility>
 #include <variant>
 
+#include "artifact/identity.h"
 #include "artifact_writer.h"
 #include "base/check.h"
 #include "base/json.h"
@@ -31,6 +36,7 @@
 #include "import/reader.h"
 #include "import/readers/gguf.h"
 #include "import/readers/safetensors.h"
+#include "import/reseal.h"
 #include "import/sampling_defaults.h"
 #include "import/source_mapping.h"
 #include "import/stream.h"
@@ -985,7 +991,7 @@ TEST_F(ImportWriterTest, ChangedParsedHeaderAndWrongArchiveHashNeverPublish) {
   for (const auto& entry : std::filesystem::directory_iterator(options.store))
     EXPECT_EQ(entry.path().filename(), ".staging");
 }
-TEST_F(ImportWriterTest, DamagedExistingArtifactRefusedAndUnfundedPlanHasNoSideEffects) {
+TEST_F(ImportWriterTest, DamagedExistingArtifactReplacedAndUnfundedPlanHasNoSideEffects) {
   auto plan = Plan();
   ASSERT_TRUE(plan);
   auto options = Options();
@@ -995,7 +1001,12 @@ TEST_F(ImportWriterTest, DamagedExistingArtifactRefusedAndUnfundedPlanHasNoSideE
   auto result = WriteArtifact(*plan, Options());
   ASSERT_TRUE(result);
   Write(result->path / "data/00000.safetensors", "damaged");
-  EXPECT_FALSE(WriteArtifact(*plan, Options()));
+  // D-138: the damaged artifact of this identity is replaced.
+  auto again = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(again);
+  EXPECT_TRUE(again->replaced);
+  EXPECT_TRUE(artifact::Artifact::Open(
+      again->path, {.expected_id = result->id, .expected_content = result->content}));
 }
 TEST_F(ImportWriterTest, MissingReceiptAndChangedFileIdentityAreRefused) {
   Write(dir_ / "source/model.gguf", Gguf(Tiny()));
@@ -3076,6 +3087,572 @@ TEST_F(ImportWriterTest, CreateImportDirectoryHandlesTrailingSlashesOnExistingDi
   const auto created = dir_ / "created-with-slash";
   EXPECT_TRUE(CreateImportDirectory(created.string() + "/", 0700));
   ExpectMode(created, 0700);
+}
+
+// StableID (D-138): the ID names the model/quant identity, the content
+// digest the bytes. Earlier imports of an identity are made from the real
+// manifest by editing members the identity leaves out.
+std::string ReadText(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+void ReplaceOnce(std::string& text, std::string_view from, std::string_view to) {
+  const auto at = text.find(from);
+  ASSERT_NE(at, std::string::npos) << from;
+  text.replace(at, from.size(), to);
+}
+std::optional<std::string> IdOf(const std::string& manifest) {
+  auto parsed = artifact::json::Parse(manifest, true);
+  if (!parsed) return std::nullopt;
+  return artifact::StableId(parsed->root());
+}
+std::string ContentOf(const std::string& manifest) {
+  auto parsed = artifact::json::Parse(manifest, true);
+  return parsed ? artifact::ContentDigestHex(parsed->root()) : std::string();
+}
+class StableIdTest : public ImportWriterTest {
+ protected:
+  // Rewrites `id`'s manifest by `edit` and records its content digest, as
+  // an import by another importer of the same identity would have left it.
+  void Rewrite(const WriteResult& written, const std::function<void(std::string&)>& edit) {
+    auto text = ReadText(written.path / "manifest.json");
+    edit(text);
+    Write(written.path / "manifest.json", text);
+    Write(written.path / std::string(artifact::kContentRecord),
+          artifact::ContentRecord(ContentOf(text)));
+  }
+  // `llmp import` of the tiny model, its output and error text.
+  int Cli(std::vector<std::string_view> extra, std::string& out, std::string& err) {
+    Write(dir_ / "source/model.gguf", Gguf(Tiny()));
+    const std::string source = (dir_ / "source/model.gguf").string();
+    const std::string store = (dir_ / "store").string();
+    std::vector<std::string_view> args{"import", source, "--store", store};
+    args.insert(args.end(), extra.begin(), extra.end());
+    std::FILE* output = std::tmpfile();
+    std::FILE* error = std::tmpfile();
+    const int code = cli::Run(args, output, error);
+    const auto read = [](std::FILE* f) {
+      std::rewind(f);
+      std::string text;
+      std::array<char, 4096> chunk{};
+      for (std::size_t n = 0; (n = std::fread(chunk.data(), 1, chunk.size(), f)) > 0;)
+        text.append(chunk.data(), n);
+      std::fclose(f);
+      return text;
+    };
+    out = read(output);
+    err = read(error);
+    return code;
+  }
+  std::vector<std::string> Staged(std::string_view prefix) const {
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(dir_ / "store" / ".staging"))
+      if (entry.path().filename().string().starts_with(prefix))
+        names.push_back(entry.path().filename().string());
+    return names;
+  }
+};
+TEST_F(StableIdTest, IdentityIgnoresImporterProvenanceRelayoutsAndKeptMetadata) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto written = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
+  const auto manifest = ReadText(written->path / "manifest.json");
+  ASSERT_EQ(IdOf(manifest), written->id);
+  EXPECT_EQ(ContentOf(manifest), written->content);
+  EXPECT_EQ(ReadText(written->path / "content.sha256"), written->content + "\n");
+  // Not identity: importer version and build, mapping version, produced
+  // file digests, transformations, kept (non-weight) source files.
+  const std::vector<std::function<void(std::string&)>> same{
+      [](std::string& m) { ReplaceOnce(m, R"("version":"1")", R"("version":"7")"); },
+      [](std::string& m) { ReplaceOnce(m, R"("build":"test")", R"("build":"abc.dirty")"); },
+      [](std::string& m) {
+        ReplaceOnce(m, R"("transformations":[)",
+                    R"("transformations":[{"from":"q8_0","kind":"relayout","tensors":["x"]},)");
+      },
+      [](std::string& m) {
+        ReplaceOnce(m, R"("source":[)",
+                    std::string(R"("source":[{"bytes":3,"name":"a_tokenizer.json","sha256":")") +
+                        std::string(64, '0') + R"("},)");
+      },
+      [](std::string& m) {
+        const auto at = m.find(R"("files":[)");
+        const auto sha = m.find(R"("sha256":")", at) + 10;
+        m.replace(sha, 64, std::string(64, 'e'));
+      },
+  };
+  for (std::size_t i = 0; i < same.size(); ++i) {
+    auto edited = manifest;
+    same[i](edited);
+    EXPECT_EQ(IdOf(edited), written->id) << i;
+    // The build is provenance, outside the content digest too (D-120).
+    if (i == 1)
+      EXPECT_EQ(ContentOf(edited), written->content);
+    else
+      EXPECT_NE(ContentOf(edited), written->content) << i;
+  }
+  // Identity: weight file contents (another quant or revision), import
+  // options (a drafter's head, a component), a variant tag, the model.
+  const std::vector<std::function<void(std::string&)>> other{
+      [](std::string& m) {
+        const auto at = m.find(R"("name":"model.gguf")");
+        const auto sha = m.find(R"("sha256":")", at) + 10;
+        m.replace(sha, 64, std::string(64, 'f'));
+      },
+      [](std::string& m) {
+        const auto at = m.find(R"("options_sha256":")") + 18;
+        m[at] = m[at] == '0' ? '1' : '0';
+      },
+      [](std::string& m) {
+        ReplaceOnce(m, R"("options_sha256":)", R"("variant":"ab","options_sha256":)");
+      },
+      [](std::string& m) { ReplaceOnce(m, R"("expert_count":0)", R"("expert_count":2)"); },
+  };
+  std::set<std::string> ids{written->id};
+  for (std::size_t i = 0; i < other.size(); ++i) {
+    auto edited = manifest;
+    other[i](edited);
+    const auto id = IdOf(edited);
+    ASSERT_TRUE(id) << i;
+    EXPECT_TRUE(ids.insert(*id).second) << i;
+  }
+}
+TEST_F(StableIdTest, ContentRecordIsVerifiedOnOpen) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto written = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(written);
+  ASSERT_TRUE(artifact::Artifact::Open(
+      written->path, {.expected_id = std::nullopt, .expected_content = written->content}));
+  EXPECT_FALSE(artifact::Artifact::Open(
+      written->path, {.expected_id = std::nullopt, .expected_content = std::string(64, '0')}));
+  const auto record = written->path / "content.sha256";
+  // A manifest edited in place, outside the identity: the record disagrees.
+  auto text = ReadText(written->path / "manifest.json");
+  const auto original = text;
+  ReplaceOnce(text, R"("version":"1")", R"("version":"7")");
+  Write(written->path / "manifest.json", text);
+  auto opened = artifact::Artifact::Open(written->path);
+  ASSERT_FALSE(opened);
+  EXPECT_EQ(opened.error().rule, artifact::Rule::kIdentity);
+  Write(written->path / "manifest.json", original);
+  ASSERT_TRUE(artifact::Artifact::Open(written->path));
+  for (const std::string_view bad : {std::string_view(), std::string_view("x\n")}) {
+    Write(record, bad);
+    EXPECT_FALSE(artifact::Artifact::Open(written->path));
+  }
+  std::filesystem::remove(record);
+  EXPECT_FALSE(artifact::Artifact::Open(written->path));
+}
+TEST_F(StableIdTest, ReimportOfTheSameIdentityReplacesTheEarlierContentInPlace) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto first = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(first);
+  EXPECT_FALSE(first->reused || first->replaced);
+  // Same content again: verified, nothing written.
+  auto again = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(again);
+  EXPECT_TRUE(again->reused);
+  EXPECT_FALSE(again->replaced);
+  // An earlier importer's content of this identity.
+  Rewrite(*first, [](std::string& m) { ReplaceOnce(m, R"("version":"1")", R"("version":"0")"); });
+  auto earlier = artifact::Artifact::Open(first->path);
+  ASSERT_TRUE(earlier) << test_support::Failed(earlier, &artifact::Error::ToString).value_or("");
+  EXPECT_EQ(earlier->id(), first->id);
+  ASSERT_NE(earlier->content_digest(), first->content);
+  ASSERT_FALSE(earlier->shards().empty());
+  // A running runtime holds the earlier artifact open (its root descriptor)
+  // and reopens shards beneath it after the replacement.
+  plan = Plan();
+  ASSERT_TRUE(plan);
+  auto replaced = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(replaced) << test_support::Failed(replaced, &Error::ToString).value_or("");
+  EXPECT_EQ(replaced->id, first->id);
+  EXPECT_TRUE(replaced->replaced);
+  EXPECT_FALSE(replaced->reused);
+  EXPECT_TRUE(replaced->previous_in_use);
+  auto now = artifact::Artifact::Open(first->path);
+  ASSERT_TRUE(now);
+  EXPECT_EQ(now->content_digest(), first->content);
+  EXPECT_TRUE(earlier->OpenShardForDirectRead(0))
+      << "the replaced artifact a process holds stays readable";
+  EXPECT_EQ(Staged("replaced-").size(), 1U);
+  // Released, the next import's sweep removes it.
+  earlier = std::unexpected(artifact::Error{});
+  ASSERT_TRUE(StoreLock::Acquire(dir_ / "store"));
+  EXPECT_TRUE(Staged("replaced-").empty());
+}
+TEST_F(StableIdTest, ADamagedArtifactOfTheIdentityIsReplacedAndNothingHeldStays) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto first = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(first);
+  std::filesystem::remove(first->path / "index.json");
+  ASSERT_FALSE(artifact::Artifact::Open(first->path));
+  plan = Plan();
+  ASSERT_TRUE(plan);
+  auto repaired = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(repaired) << test_support::Failed(repaired, &Error::ToString).value_or("");
+  EXPECT_TRUE(repaired->replaced);
+  EXPECT_FALSE(repaired->previous_in_use);
+  EXPECT_TRUE(artifact::Artifact::Open(
+      first->path, {.expected_id = std::nullopt, .expected_content = first->content}));
+  EXPECT_TRUE(Staged("replaced-").empty());
+  EXPECT_TRUE(Staged("job-").empty());
+}
+TEST_F(StableIdTest, AVariantTagCoexistsWithTheUntaggedImport) {
+  std::string out, err;
+  ASSERT_EQ(Cli({}, out, err), cli::kExitOk) << err;
+  ASSERT_TRUE(out.starts_with("published "));
+  const auto plain = out.substr(10, 64);
+  ASSERT_EQ(Cli({"--variant", "relayout-b"}, out, err), cli::kExitOk) << err;
+  ASSERT_TRUE(out.starts_with("published ")) << out << err;
+  const auto tagged = out.substr(10, 64);
+  EXPECT_NE(plain, tagged);
+  auto a = artifact::Artifact::Open(dir_ / "store" / plain);
+  auto b = artifact::Artifact::Open(dir_ / "store" / tagged);
+  ASSERT_TRUE(a && b);
+  EXPECT_EQ(a->converter().variant, "");
+  EXPECT_EQ(b->converter().variant, "relayout-b");
+  // The same command again verifies; an invalid tag is a usage error.
+  ASSERT_EQ(Cli({"--variant", "relayout-b"}, out, err), cli::kExitOk) << err;
+  EXPECT_EQ(out, "verified " + tagged + "\n");
+  EXPECT_EQ(Cli({"--variant", "../x"}, out, err), cli::kExitUsage);
+  // Replacing reports on standard error, the ID unchanged on standard output.
+  auto text = ReadText(dir_ / "store" / plain / "manifest.json");
+  ReplaceOnce(text, R"("version":"1")", R"("version":"0")");
+  Write(dir_ / "store" / plain / "manifest.json", text);
+  Write(dir_ / "store" / plain / "content.sha256", artifact::ContentRecord(ContentOf(text)));
+  ASSERT_EQ(Cli({}, out, err), cli::kExitOk) << err;
+  EXPECT_EQ(out, "published " + plain + "\n");
+  EXPECT_NE(err.find("replaced the earlier import of " + plain), std::string::npos) << err;
+}
+
+// --- llmp store reseal (StableID-2, D-138)
+
+std::string ReadAll(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+// Turns a published directory into its pre-D-138 form: the manifest edited
+// by `edit` (canonical bytes kept), no content.sha256, named by the
+// manifest's content digest. Returns the new name.
+std::string MakeLegacy(const std::filesystem::path& dir,
+                       const std::function<std::string(std::string)>& edit = {}) {
+  auto text = ReadAll(dir / "manifest.json");
+  if (edit) text = edit(text);
+  std::filesystem::remove(dir / "manifest.json");
+  std::filesystem::remove(dir / "content.sha256");
+  std::ofstream(dir / "manifest.json", std::ios::binary) << text;
+  auto doc = artifact::json::Parse(text, true);
+  base::Check(doc && doc->canonical(), "reseal fixture");
+  const auto name = artifact::ContentDigestHex(doc->root());
+  std::filesystem::rename(dir, dir.parent_path() / name);
+  return name;
+}
+std::string StripMapping(std::string text) {
+  return std::regex_replace(
+      text, std::regex(R"(,"mapping_architecture":"[^"]*","mapping_version":[0-9]+)"), "");
+}
+std::string Replace(std::string text, std::string_view from, std::string_view to) {
+  const auto at = text.find(from);
+  base::Check(at != std::string::npos, "reseal fixture");
+  return text.replace(at, from.size(), to);
+}
+void Backdate(const std::filesystem::path& dir, std::int64_t seconds) {
+  const timespec times[2] = {{.tv_sec = seconds, .tv_nsec = 0}, {.tv_sec = seconds, .tv_nsec = 0}};
+  base::Check(::utimensat(AT_FDCWD, (dir / "manifest.json").c_str(), times, 0) == 0,
+              "reseal fixture");
+}
+bool NoResealJobs(const std::filesystem::path& store) {
+  std::error_code error;
+  for (std::filesystem::directory_iterator it(store / ".staging", error), end; !error && it != end;
+       it.increment(error))
+    if (it->path().filename().string().starts_with("job-")) return false;
+  return true;
+}
+
+TEST_F(ImportWriterTest, ResealGivesALegacyArtifactTheIdAFreshImportGives) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto fresh = WriteArtifact(*plan, Options("fresh"));
+  ASSERT_TRUE(fresh) << test_support::Failed(fresh, &Error::ToString).value_or("");
+  auto published = WriteArtifact(*plan, Options("legacy"));
+  ASSERT_TRUE(published);
+  const auto store = dir_ / "legacy";
+  // Before 2026-10-22 the importer recorded no mapping (Tiny is gemma2, a
+  // dialect mapping): reseal derives it.
+  const auto old = MakeLegacy(published->path, StripMapping);
+  ASSERT_NE(old, fresh->id);
+  EXPECT_FALSE(artifact::Artifact::Open(store / old));
+  ASSERT_TRUE(artifact::Artifact::OpenLegacy(store / old));
+  const auto data_before = ReadAll(store / old / "manifest.json");
+
+  auto dry = Reseal({.store = store, .dry_run = true});
+  ASSERT_TRUE(dry) << test_support::Failed(dry, &Error::ToString).value_or("");
+  EXPECT_EQ(dry->artifacts.at(old), fresh->id);
+  EXPECT_EQ(dry->resealed, 1U);
+  EXPECT_EQ(ReadAll(store / old / "manifest.json"), data_before);
+  EXPECT_FALSE(std::filesystem::exists(store / fresh->id));
+
+  auto report = Reseal({.store = store});
+  ASSERT_TRUE(report) << test_support::Failed(report, &Error::ToString).value_or("");
+  EXPECT_EQ(report->artifacts.at(old), fresh->id);
+  EXPECT_EQ(report->derived, std::vector<std::string>{old});
+  EXPECT_TRUE(report->needs_reimport.empty());
+  EXPECT_FALSE(std::filesystem::exists(store / old));
+  auto opened = artifact::Artifact::Open(store / fresh->id);
+  ASSERT_TRUE(opened) << test_support::Failed(opened, &artifact::Error::ToString).value_or("");
+  auto reference = artifact::Artifact::Open(fresh->path);
+  ASSERT_TRUE(reference);
+  EXPECT_EQ(opened->converter().mapping_architecture, reference->converter().mapping_architecture);
+  EXPECT_EQ(opened->converter().mapping_version, reference->converter().mapping_version);
+  EXPECT_EQ(opened->content_digest(), reference->content_digest());
+  EXPECT_TRUE(NoResealJobs(store));
+  // A second run finds nothing to do.
+  auto again = Reseal({.store = store});
+  ASSERT_TRUE(again);
+  EXPECT_EQ(again->stable, 1U);
+  EXPECT_EQ(again->resealed, 0U);
+  EXPECT_TRUE(again->artifacts.empty());
+}
+
+TEST_F(ImportWriterTest, ResealRefusesWhatItCannotProveAndLeavesItUntouched) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  const auto store = dir_ / "store";
+  // A drafter's draft head: its options digest predates draft_head_sha256.
+  auto a = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(a);
+  const auto with_options = MakeLegacy(a->path, [](std::string text) {
+    return Replace(
+        StripMapping(text),
+        R"("options_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")",
+        R"("options_sha256":"0000000000000000000000000000000000000000000000000000000000000001")");
+  });
+  // An architecture no registered mapping produces.
+  auto b = WriteArtifact(*plan, Options("other"));
+  ASSERT_TRUE(b);
+  const auto unknown = MakeLegacy(b->path, [](std::string text) {
+    return Replace(StripMapping(text), R"("architecture":"gemma2")", R"("architecture":"nosuch")");
+  });
+  std::filesystem::rename(dir_ / "other" / unknown, store / unknown);
+  // A directory named by neither digest.
+  const std::string stray(64, 'a');
+  std::filesystem::create_directories(store / stray);
+  std::map<std::string, std::string> before;
+  for (const auto& name : {with_options, unknown})
+    before[name] = ReadAll(store / name / "manifest.json");
+  auto report = Reseal({.store = store});
+  ASSERT_TRUE(report) << test_support::Failed(report, &Error::ToString).value_or("");
+  EXPECT_TRUE(report->artifacts.empty());
+  EXPECT_EQ(report->resealed, 0U);
+  std::set<std::string> refused;
+  for (const auto& r : report->needs_reimport) refused.insert(r.id);
+  EXPECT_EQ(refused, (std::set<std::string>{with_options, unknown, stray}));
+  for (const auto& [name, text] : before) {
+    EXPECT_EQ(ReadAll(store / name / "manifest.json"), text);
+    EXPECT_FALSE(std::filesystem::exists(store / name / "content.sha256"));
+  }
+  EXPECT_TRUE(NoResealJobs(store));
+}
+
+TEST_F(ImportWriterTest, ResealDropsDuplicatesAndKeepsTheNewestContent) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  const auto store = dir_ / "store";
+  auto fresh = WriteArtifact(*plan, Options("fresh"));
+  ASSERT_TRUE(fresh);
+  // Three pre-D-138 imports of one identity: with the mapping, without it
+  // (the same content once derived), and an older importer's (other content).
+  const auto make = [&](std::string_view where,
+                        const std::function<std::string(std::string)>& edit) {
+    auto written = WriteArtifact(*plan, Options(where));
+    base::Check(written.has_value(), "reseal fixture");
+    const auto name = MakeLegacy(written->path, edit);
+    if (dir_ / where != store) std::filesystem::rename(dir_ / where / name, store / name);
+    return name;
+  };
+  const auto with_mapping = make("store", {});
+  const auto without = make("b", StripMapping);
+  const auto older = make("c", [](std::string text) {
+    return Replace(text, R"("name":"llmp-import","options_sha256")",
+                   R"("name":"llmp-import-0","options_sha256")");
+  });
+  Backdate(store / with_mapping, 1'000'000'000);
+  Backdate(store / without, 1'000'000'000);
+  Backdate(store / older, 1'100'000'000);  // the newest: it wins
+  auto report = Reseal({.store = store});
+  ASSERT_TRUE(report) << test_support::Failed(report, &Error::ToString).value_or("");
+  for (const auto& name : {with_mapping, without, older}) {
+    EXPECT_EQ(report->artifacts.at(name), fresh->id);
+    EXPECT_FALSE(std::filesystem::exists(store / name));
+  }
+  EXPECT_EQ(report->resealed, 1U);
+  ASSERT_EQ(report->dropped.size(), 2U);
+  auto opened = artifact::Artifact::Open(store / fresh->id);
+  ASSERT_TRUE(opened);
+  EXPECT_EQ(opened->converter().name, "llmp-import-0");
+  // A pre-D-138 duplicate of a stable directory's content is dropped and
+  // the stable directory kept.
+  auto stable = WriteArtifact(*plan, Options("stable"));
+  ASSERT_TRUE(stable);
+  const auto dup = make("d", {});
+  std::filesystem::rename(store / dup, dir_ / "stable" / dup);
+  auto second = Reseal({.store = dir_ / "stable"});
+  ASSERT_TRUE(second) << test_support::Failed(second, &Error::ToString).value_or("");
+  EXPECT_EQ(second->resealed, 0U);
+  EXPECT_EQ(second->artifacts.at(dup), stable->id);
+  ASSERT_EQ(second->dropped.size(), 1U);
+  EXPECT_EQ(second->dropped[0].reason, "duplicate");
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "stable" / dup));
+  EXPECT_TRUE(artifact::Artifact::Open(stable->path));
+}
+
+TEST_F(ImportWriterTest, ResealRewritesCompositionsAndIsSafeToRerunAfterAnInterruption) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  const auto store = dir_ / "store";
+  auto written = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(written);
+  auto comp = WriteComposition(
+      {.store = store,
+       .build = "test",
+       .architecture = "gemma2_pair",
+       .components = {{.role = "backbone", .artifact = written->id, .architecture = "gemma2"}}});
+  ASSERT_TRUE(comp) << test_support::Failed(comp, &Error::ToString).value_or("");
+  const auto old = MakeLegacy(written->path, StripMapping);
+  const auto old_comp =
+      MakeLegacy(comp->path, [&](std::string text) { return Replace(text, written->id, old); });
+  // Keep a copy (hard links) of both pre-D-138 directories to replay crashes.
+  const auto backup = dir_ / "backup";
+  std::filesystem::create_directories(backup);
+  for (const auto& name : {old, old_comp})
+    std::filesystem::copy(store / name, backup / name,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::create_hard_links);
+  const auto restore = [&](const std::string& name) {
+    std::filesystem::copy(backup / name, store / name,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::create_hard_links);
+  };
+  auto first = Reseal({.store = store});
+  ASSERT_TRUE(first) << test_support::Failed(first, &Error::ToString).value_or("");
+  EXPECT_EQ(first->artifacts.at(old), written->id);
+  EXPECT_EQ(first->artifacts.at(old_comp), comp->id);
+  ASSERT_TRUE(artifact::OpenComposition(store / comp->id));
+  ASSERT_TRUE(artifact::Artifact::Open(store / written->id));
+  EXPECT_FALSE(std::filesystem::exists(store / old_comp));
+
+  // Interrupted after the composition published, before the artifact's
+  // rename (with a staged copy left behind): the rerun finishes it.
+  std::filesystem::remove_all(store / written->id);
+  restore(old);
+  std::filesystem::create_directories(store / ".staging" / ("job-reseal-" + old) / "data");
+  auto rerun = Reseal({.store = store, .known = first->artifacts});
+  ASSERT_TRUE(rerun) << test_support::Failed(rerun, &Error::ToString).value_or("");
+  EXPECT_EQ(rerun->artifacts.at(old), written->id);
+  EXPECT_EQ(rerun->resealed, 1U);
+  EXPECT_TRUE(artifact::Artifact::Open(store / written->id));
+  EXPECT_TRUE(artifact::OpenComposition(store / comp->id));
+  EXPECT_TRUE(NoResealJobs(store));
+
+  // Interrupted after the publications, before the old directories went:
+  // the rerun drops them as duplicates.
+  restore(old);
+  restore(old_comp);
+  auto last = Reseal({.store = store});
+  ASSERT_TRUE(last) << test_support::Failed(last, &Error::ToString).value_or("");
+  EXPECT_EQ(last->resealed, 0U);
+  EXPECT_EQ(last->dropped.size(), 2U);
+  EXPECT_FALSE(std::filesystem::exists(store / old));
+  EXPECT_FALSE(std::filesystem::exists(store / old_comp));
+  EXPECT_TRUE(artifact::Artifact::Open(store / written->id));
+  EXPECT_TRUE(artifact::OpenComposition(store / comp->id));
+
+  // A composition whose component is neither resealable nor stable stays.
+  restore(old_comp);
+  std::filesystem::rename(store / written->id, dir_ / "aside");
+  auto orphan = Reseal({.store = store});
+  ASSERT_TRUE(orphan);
+  ASSERT_EQ(orphan->needs_reimport.size(), 1U);
+  EXPECT_EQ(orphan->needs_reimport[0].id, old_comp);
+  EXPECT_TRUE(std::filesystem::exists(store / old_comp / "manifest.json"));
+}
+
+TEST_F(ImportWriterTest, ResealKeepsARefusedCompositionsComponentsAndNeverReplacesUnreadableIds) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  const auto store = dir_ / "store";
+  auto written = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(written);
+  auto other = WriteArtifact(*plan, Options("other"));
+  ASSERT_TRUE(other);
+  const auto good = MakeLegacy(written->path, StripMapping);
+  // A second component reseal cannot prove (a draft head's options).
+  const auto bad = MakeLegacy(other->path, [](std::string text) {
+    return Replace(
+        text,
+        R"("options_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")",
+        R"("options_sha256":"0000000000000000000000000000000000000000000000000000000000000001")");
+  });
+  std::filesystem::rename(dir_ / "other" / bad, store / bad);
+  auto comp =
+      WriteComposition({.store = store,
+                        .build = "test",
+                        .architecture = "gemma2_pair",
+                        .components = {{.role = "a", .artifact = good, .architecture = "gemma2"},
+                                       {.role = "b", .artifact = bad, .architecture = "gemma2"}}});
+  ASSERT_TRUE(comp) << test_support::Failed(comp, &Error::ToString).value_or("");
+  const auto legacy_comp = MakeLegacy(comp->path);
+  auto report = Reseal({.store = store});
+  ASSERT_TRUE(report) << test_support::Failed(report, &Error::ToString).value_or("");
+  std::set<std::string> refused;
+  for (const auto& r : report->needs_reimport) refused.insert(r.id);
+  EXPECT_EQ(refused, (std::set<std::string>{good, bad, legacy_comp}));
+  EXPECT_TRUE(report->artifacts.empty());
+  for (const auto& name : {good, bad, legacy_comp})
+    EXPECT_TRUE(std::filesystem::exists(store / name / "manifest.json")) << name;
+  EXPECT_FALSE(std::filesystem::exists(store / written->id));
+  EXPECT_TRUE(artifact::OpenLegacyComposition(store / legacy_comp));
+
+  // An existing directory of the stable ID that does not open is never
+  // replaced: the pre-D-138 one waits beside it.
+  std::filesystem::remove_all(store / legacy_comp);
+  std::filesystem::create_directories(store / written->id);
+  auto blocked = Reseal({.store = store});
+  ASSERT_TRUE(blocked);
+  EXPECT_TRUE(blocked->artifacts.empty());
+  EXPECT_TRUE(std::filesystem::exists(store / good / "manifest.json"));
+  EXPECT_TRUE(std::filesystem::is_empty(store / written->id));
+}
+
+TEST_F(ImportWriterTest, ResealCliWritesTheMap) {
+  auto plan = Plan();
+  ASSERT_TRUE(plan);
+  auto written = WriteArtifact(*plan, Options());
+  ASSERT_TRUE(written);
+  const auto old = MakeLegacy(written->path, StripMapping);
+  const auto map = dir_ / "map.json";
+  const std::string store = (dir_ / "store").string();
+  const std::string map_arg = map.string();
+  const std::array<std::string_view, 6> args{"store", "reseal", "--store", store, "--map", map_arg};
+  std::FILE* out = std::tmpfile();
+  std::FILE* err = std::tmpfile();
+  EXPECT_EQ(cli::Run(args, out, err), cli::kExitOk);
+  std::fclose(out);
+  std::fclose(err);
+  const auto text = ReadAll(map);
+  auto doc = artifact::json::Parse(text, true);
+  ASSERT_TRUE(doc);
+  EXPECT_TRUE(doc->canonical()) << text;
+  const auto artifacts = doc->root().find("artifacts");
+  ASSERT_TRUE(artifacts);
+  ASSERT_TRUE(artifacts->find(old));
+  EXPECT_EQ(artifacts->find(old)->string(), written->id);
+  ASSERT_TRUE(doc->root().find("complete"));
+  EXPECT_EQ(doc->root().find("complete")->kind(), artifact::json::Kind::kTrue);
 }
 
 }  // namespace

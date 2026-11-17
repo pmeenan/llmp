@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -58,6 +59,9 @@ class ChatStartup : public testing::Test {
                                    .format = {.encoding = llmp::format::Encoding::kBF16,
                                               .layout = llmp::format::Layout::kDense,
                                               .shape = {.ne = {1, 1, 1, 1}, .rank = 1}}}}}};
+    // Each fixture its own checkpoint, so its own ID (D-138: kept files
+    // alone are not identity).
+    plan.sources = {{"toy.gguf", std::format("toy {} {}", piece, keep_tokenizer)}};
     if (keep_tokenizer)
       plan.meta = {{"tokenizer.model", llmp::test_support::chat_tokenizer::Model(piece)},
                    {"tokenizer_config.json",

@@ -37,6 +37,7 @@
 
 #include "artifact/error.h"
 #include "artifact/format_json.h"
+#include "artifact/identity.h"
 #include "artifact/importer_schema.h"
 #include "artifact/json.h"
 #include "artifact/layout.h"
@@ -246,14 +247,14 @@ bool SpanLess(const Span& a, const Span& b) {
 
 class Opener {
  public:
-  Opener(std::filesystem::path root, OpenOptions options)
-      : root_path_(std::move(root)), options_(std::move(options)) {}
+  Opener(std::filesystem::path root, OpenOptions options, bool legacy = false)
+      : root_path_(std::move(root)), options_(std::move(options)), legacy_(legacy) {}
 
   std::expected<Artifact, Error> Run() {
     for (auto step :
          {&Opener::OpenRoot, &Opener::Walk, &Opener::ReadManifest, &Opener::CheckManifest,
-          &Opener::CheckFileSet, &Opener::CheckMetadata, &Opener::ReadSpec, &Opener::ReadIndex,
-          &Opener::CheckIndex, &Opener::CheckShards}) {
+          &Opener::CheckIdentity, &Opener::CheckFileSet, &Opener::CheckMetadata, &Opener::ReadSpec,
+          &Opener::ReadIndex, &Opener::CheckIndex, &Opener::CheckShards}) {
       if (auto ok = (this->*step)(); !ok) {
         return std::unexpected(ok.error());
       }
@@ -378,8 +379,38 @@ class Opener {
     if (!manifest_.canonical()) {
       return Fail(Rule::kCanonical, "manifest.json is not in canonical form");
     }
-    if (artifact_.id_ != base::ToHex(schema::ManifestIdentity(m))) {
-      return Fail(Rule::kIdentity, "the artifact name is not the manifest digest");
+    return {};
+  }
+
+  // The name is the identity's digest and content.sha256 records the
+  // manifest's content digest (D-138), once the manifest's schema is known.
+  Step CheckIdentity() {
+    const json::Value m = manifest_.root();
+    if (legacy_) {
+      // Reseal's input: named by the content digest, carrying an identity,
+      // and no content record yet (reseal writes one only in its staged copy).
+      artifact_.content_ = ContentDigestHex(m);
+      if (artifact_.id_ != artifact_.content_ || !StableId(m)) {
+        return Fail(Rule::kIdentity, "the artifact is not a pre-D-138 one");
+      }
+      return {};
+    }
+    if (artifact_.id_ != StableId(m)) {
+      return Fail(Rule::kIdentity, "the artifact name is not its identity's digest");
+    }
+    artifact_.content_ = ContentDigestHex(m);
+    if (options_.expected_content && *options_.expected_content != artifact_.content_) {
+      return Fail(Rule::kIdentity, "the manifest is not the expected content");
+    }
+    // The recorded version: exactly the record of this manifest's digest.
+    const std::string record = ContentRecord(artifact_.content_);
+    auto recorded = ReadDocument(artifact_.root_.get(), kContentRecord.data(), record.size(),
+                                 record.size(), kNoItem);
+    if (!recorded) {
+      return Fail(Rule::kIdentity, "content.sha256 is missing or not one digest");
+    }
+    if (*recorded != record) {
+      return Fail(Rule::kIdentity, "content.sha256 does not record the manifest's digest");
     }
     return {};
   }
@@ -703,6 +734,7 @@ class Opener {
       listed.push_back(f.path);
     }
     listed.emplace_back("manifest.json");
+    if (!legacy_) listed.emplace_back(kContentRecord);
     std::ranges::sort(listed);
     if (listed != present_) {
       return Fail(Rule::kFileSet, "files present and listed differ");
@@ -1665,6 +1697,7 @@ class Opener {
 
   std::filesystem::path root_path_;
   OpenOptions options_;
+  bool legacy_ = false;
   Artifact artifact_;
   FileDescriptor data_;
   FileDescriptor meta_;
@@ -1694,6 +1727,11 @@ class Opener {
 std::expected<Artifact, Error> Artifact::Open(const std::filesystem::path& root,
                                               const OpenOptions& options) {
   Opener opener(root, options);
+  return opener.Run();
+}
+
+std::expected<Artifact, Error> Artifact::OpenLegacy(const std::filesystem::path& root) {
+  Opener opener(root, {}, true);
   return opener.Run();
 }
 

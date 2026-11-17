@@ -57,17 +57,111 @@ aborts the import, which publishes nothing, D-116 as amended). After structural 
 verification, the writer syncs the staged files and directories and publishes
 by one rename. New store ancestors and archive catalog/event directories are
 synced along with their containing directories before reporting durable
-publication. An existing artifact of the identity the import computed is
-reused after structural verification (its listed sizes, shard headers, index
-and stored spec) without re-reading its payload: its manifest lists exactly
-the file and chunk digests the import computed from the bytes it wrote, and
-payload deep verification is install-time work (D-054). The writer serializes
+publication. An existing artifact of the ID with the content digest the
+import computed is reused after structural verification (its listed sizes,
+shard headers, index and stored spec) without re-reading its payload: its
+manifest lists exactly the file and chunk digests the import computed from
+the bytes it wrote, and payload deep verification is install-time work
+(D-054). One with other content is replaced (below). The writer serializes
 publication with `.staging/native-import.lock`, which `llmp import` takes
 before it plans and holds through every publication of the import (an image
 pipeline's components and composition), so a second import into the store
 fails at once; incomplete private staging directories are never installed
 artifacts. Its orphan sweep removes abandoned job directories only after
 acquiring their locks.
+
+### Identity, content and replacement (StableID, D-138, owner 2026-11-17)
+
+One model and quant has one artifact per store, under one ID that survives
+re-imports. The ID is the SHA-256 of an identity document built from the
+manifest (`src/artifact/identity.h`): for an artifact, `model.architecture`,
+`container` and `expert_count`; `layout.profile` and `profile_version`;
+`importer.mapping_architecture`, `options_sha256` (the options that select
+what is published: a drafter's draft head, a component) and `variant`; and
+the (name, SHA-256) set of the source's weight files (`.safetensors`,
+`.gguf`, `.bin`, `.pt`, `.pth`, `.ckpt`, `.npz`, `.exl3`; every source entry
+when none is one). For a composition: `model.architecture`,
+`importer.options_sha256` and `variant`, and its (role, component ID) list.
+Importer version and build, mapping version, transformations (relayouts,
+folds), produced file and chunk digests and kept metadata files are not
+identity. Another quant, another revision of the weights, another drafter
+head or component, another profile or another variant tag is another ID.
+
+The canonical-manifest digest (D-120: build read as `"unknown"`) is the
+**content digest**, the artifact's version. The writer records it as
+`content.sha256` (64 hex characters and a newline) beside `manifest.json`;
+every open recomputes both digests and refuses (`identity`) a directory
+whose name is not the identity digest or whose record is not the
+manifest's content digest. `OpenOptions::expected_content` (and
+`OpenComposition`'s third argument) additionally require a content digest
+held from elsewhere: the import's own write, D-054's session.
+
+Publishing an ID that exists: the same content digest (and a structural
+open) is reused as before; anything else (an earlier importer's content, a
+damaged directory) is replaced. The staged job directory and the published
+one swap names in one `renameat2(RENAME_EXCHANGE)`, so the ID is never
+absent and never partial; the previous directory moves to
+`.staging/replaced-<id>-<job>` and is deleted at once unless a process holds
+a file or mapping beneath it (a scan of `/proc/*/fd` and `/proc/*/maps`,
+which sees the caller's own processes and others' only with privilege; the
+runtime and imports run as one service user). A held one stays until the
+sweep of a later import's lock, which skips any held `job-*` or
+`replaced-*` directory. A runtime that opened the earlier artifact keeps
+paging from it (it reopens shards beneath its directory descriptor) and
+reads the new content when it next opens the ID. A filesystem without the
+exchange falls back to rename aside, rename in; a crash between leaves the
+ID absent until re-imported. `llmp import` prints `published <id>` and
+notes the replacement and the new content digest on standard error.
+
+An import A/B tags one side: `llmp import --variant TAG` (a plain name)
+records `importer.variant`, which enters the identity, so the tagged and
+the untagged artifact coexist; delete the loser afterwards
+(`rm -r <store>/<id>` while nothing runs it).
+
+### Resealing a store (StableID-2, D-138)
+
+`llmp store reseal --store DIR --map OUT.json [--dry-run] [--events
+ARCHIVE/catalog/events]` renames a store's pre-D-138 directories (named by
+the content digest, no `content.sha256`) to their stable IDs without
+re-importing (`src/import/reseal.h`). It holds the store's import lock
+(a dry run takes nothing and writes only the map). A directory is resealed
+only when its name is its canonical manifest's content digest and the full
+reader accepts it in that form (`Artifact::OpenLegacy`, used by nothing
+else). A manifest without `importer.mapping_architecture` (artifacts before
+2026-10-22) gets it, with `mapping_version`, only when
+`FindImportMapping(container, architecture)` resolves to the one
+(architecture, version) every registered mapping that could have produced
+the manifest's model architecture from its container records (a dialect's
+execution name included), and no configured component mapping accepts the
+architecture as a source class (a diffusers pipeline's component keeps its
+class name and records the pipeline's image mapping, which reseal cannot
+prove). A draft-head drafter (its options digest predates
+`draft_head_sha256`), an unprovable mapping, a linked root, anything
+unrecognized, a composition whose component is not resealed together with
+all of its pre-D-138 components (it still names them), and every directory
+of an ID whose existing directory does not open are listed under
+`needs_reimport` and left untouched.
+
+The pre-D-138 directory is never modified: the resealed copy is built in
+`.staging/job-reseal-<old>` from hard links to its files plus the new
+`manifest.json` and `content.sha256`, synced, opened by the ordinary reader
+at its new ID and content, then renamed in without replacing anything (or
+exchanged with an older directory of the ID); only then is each old
+directory renamed into staging and removed. Compositions, their
+`components[].artifact` rewritten through the map, publish before
+artifacts, so an interruption leaves the unfinished artifacts in their
+pre-D-138 form and a rerun recomputes the same IDs; a leftover old
+directory whose ID now holds the same content is dropped as a duplicate.
+Several directories of one ID: equal content is dropped as a duplicate;
+different content keeps the newest (this host's archive catalog import
+event, keyed by content, else the manifest's modification time) and reports the
+dropped ones under `dropped`. The map (`{"artifacts":{old:new},
+"derived":[...],"dropped":[...],"needs_reimport":[...],...}`) is written
+before the first rename and again at the end, and a rerun reads back an
+existing one's pairs (those whose old directory is gone and stable ID
+present); `"complete": true` marks a finished run, the only map
+`tools/reseal-apply-map MAP FILE...` accepts to rewrite the v1 ID tables'
+values (`artifacts` values and composition pairs; never keys).
 
 ### Historical ModelOpt publication evidence (M3.6)
 
@@ -165,8 +259,9 @@ no checkpoint file's), the head's BF16 rows are gathered from
 which the writer derives from the list file after streaming it against its
 whole-content receipt. Such a drafter lists the head's shard and the list
 file among its sources, and its importer's `options_sha256` is the SHA-256
-of `{"component":"mtp","draft_head":"<file name>"}`, so the artifact ID
-changes with the list. Without a head, the options are empty, as every
+of `{"component":"mtp","draft_head":"<file name>","draft_head_sha256":"<its
+SHA-256>"}`, so the artifact ID (D-138, which takes the options digest but
+not a non-weight source's) changes with the list's name and bytes. Without a head, the options are empty, as every
 other import's. The runtime admits a drafter with Mia's 47,172-ID list
 by its approval row (`runtime/approvals.cc`): the pinned files above with
 the head's shard and that list, its complete tensor inventory, the fold
@@ -195,8 +290,9 @@ a newly admitted checkpoint.
 
 ## Terms
 
-- **Artifact.** One immutable, content-addressed directory holding one
-  model representation.
+- **Artifact.** One directory holding one model representation, named by
+  its identity (D-138); its content, named by the content digest, is
+  immutable, and a re-import replaces it as a whole.
 - **Group.** A dependency group: bytes that page in together. Examples are
   one dense layer's tensors, one expert's private weights in one layer, a
   row table or the output head. A group is **one contiguous file range**
@@ -219,8 +315,9 @@ groups start at 4 KiB, so no file space pays for 2 MiB padding (D-056).
 ## Directory, identity and publication
 
 ```text
-<installed store>/<artifact-id>/        artifact-id = D-120 canonical manifest digest
+<installed store>/<artifact-id>/        artifact-id = identity digest (D-138)
   manifest.json                         root: versions, profile, sources, file list
+  content.sha256                        the content digest (D-120 canonical manifest digest)
   index.json                            resource index (groups, resources, chunk hashes)
   data/00000.safetensors ...            immutable payload shards
   meta/...                              source metadata: tokenizer, config, template
@@ -245,8 +342,9 @@ processor or media configs (`preprocessor_config.json`,
   under its own name, and the verifier checks that coverage: each
   `meta/<name>` must match the size and digest of the source entry `<name>`,
   and each `meta/<stem>.kv.gguf` needs a source `<stem>.gguf`. The
-  digest covers source and metadata content and the converter, so different
-  imports never share a directory. A restarted import of the same inputs
+  content digest covers source and metadata content and the converter; the
+  ID only the identity (D-138), so a different import of the same identity
+  replaces the published one. A restarted import of the same inputs
   replaces its own leftovers. A startup sweep removes only leftovers whose
   lock is free, and refuses a symlinked `.staging`. Released lock files
   stay behind; they are harmless. The job checks the sources against the
@@ -266,8 +364,9 @@ processor or media configs (`preprocessor_config.json`,
   It then verifies the complete staged artifact exactly as an installer
   would, flushes every file and the `data/`, `meta/` and job
   directories, publishes with one `rename` to the artifact ID, and flushes
-  `.staging` and the store. If the ID already exists, that copy is verified
-  and reported as damaged if it fails; it is never silently reused.
+  `.staging` and the store. If the ID already exists, that copy is reused
+  only if it opens with the same content digest; otherwise it is replaced by
+  an atomic exchange ([above](#identity-content-and-replacement-stableid-d-138-owner-2026-11-17)).
   A published name is exactly 64 lowercase hex characters. Staging
   directories are never listed, loaded or archived, so an interrupted
   multi-shard import never appears installed. The unit tests simulate a
@@ -280,9 +379,9 @@ processor or media configs (`preprocessor_config.json`,
   store, then deletes that directory. A crash therefore leaves either the
   published artifact or a leftover that the startup sweep removes once its
   lock is free.
-- The artifact ID is the digest of the canonical manifest with
-  `importer.build` set to `"unknown"` (D-120), not the exact stored manifest
-  bytes. Import is
+- The artifact ID is the digest of the identity document (D-138); the
+  content digest is that of the canonical manifest with `importer.build`
+  set to `"unknown"` (D-120), not the exact stored manifest bytes. Import is
   deterministic: canonical JSON (sorted keys, no insignificant whitespace,
   one trailing newline, lists in a defined order), no timestamps and no host
   paths. Every string is ASCII from a fixed pattern that excludes `"` and
@@ -291,11 +390,13 @@ processor or media configs (`preprocessor_config.json`,
   `resources` by (group, offset), `expert_arrays` by (first group, offset),
   and alias roles after the canonical name, sorted.
   Each shard header is fully determined by the index. The same sources,
-  converter and options give the same artifact ID; readers reject anything
-  else, so one content has one ID. A Qwen2.5 rebuild reproduced its ID. D-054's archive and
-  peer replication key on this ID; the ID travels over the authenticated
-  session and the bytes are verified against it.
-- The directory holds exactly the files that `manifest.json` lists, and only
+  converter and options give the same content digest, so one content has
+  one digest; the same identity gives the same ID whatever the converter.
+  D-054's archive and peer replication key on the ID and the content
+  digest; both travel over the authenticated session, the received manifest
+  is verified against both and the bytes against the manifest.
+- The directory holds exactly the files that `manifest.json` lists plus
+  `manifest.json` and `content.sha256`, and only
   the `data/` and `meta/` subdirectories. Files are regular; there are no
   symlinks inside the artifact and no other directories. The root itself
   may be reached through a link and files may have other hard links (an

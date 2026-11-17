@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "artifact/error.h"
+#include "artifact/identity.h"
+#include "artifact/json.h"
 #include "base/sha256.h"
 
 namespace {
@@ -93,10 +95,17 @@ class CompositionTest : public ::testing::Test {
   // digest, then lets `mutate` change it; returns the directory.
   fs::path Build(const Spec& spec, const std::function<void(const fs::path&)>& mutate = {}) {
     const std::string manifest = spec.Manifest();
-    const fs::path root = base_ / Hex(manifest);
+    // Named by its identity, its content digest recorded (D-138); a
+    // manifest without one by its bytes.
+    const auto parsed = llmp::artifact::json::Parse(manifest, true);
+    const auto id = parsed ? llmp::artifact::StableId(parsed->root()) : std::nullopt;
+    const fs::path root = base_ / id.value_or(Hex(manifest));
     fs::remove_all(root);
     fs::create_directories(root / "meta");
     Write(root / "manifest.json", manifest);
+    if (parsed)
+      Write(root / "content.sha256",
+            llmp::artifact::ContentRecord(llmp::artifact::ContentDigestHex(parsed->root())));
     for (const auto& [name, bytes] : spec.kept) {
       Write(root / "meta" / name, bytes);
     }

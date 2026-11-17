@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "artifact/error.h"
+#include "artifact/identity.h"
 #include "artifact/json.h"
 #include "artifact/layout.h"
 #include "artifact/schema.h"
@@ -222,7 +223,16 @@ fs::path Relist(const fs::path& root, Edit edit) {
   edit(manifest);
   const std::string bytes = manifest.Canonical();
   WriteFile(root / "manifest.json", bytes);
-  const fs::path renamed = root.parent_path() / Sha256Hex(bytes);
+  // Named by its identity, its content digest recorded (D-138).
+  auto parsed = json::Parse(bytes, true);
+  EXPECT_TRUE(parsed.has_value());
+  std::string id = Sha256Hex(bytes);
+  if (parsed) {
+    WriteFile(root / "content.sha256",
+              llmp::artifact::ContentRecord(llmp::artifact::ContentDigestHex(parsed->root())));
+    id = llmp::artifact::StableId(parsed->root()).value_or(id);
+  }
+  const fs::path renamed = root.parent_path() / id;
   std::error_code error;
   fs::rename(root, renamed, error);
   EXPECT_FALSE(error) << error.message();
@@ -570,9 +580,9 @@ TEST(ArtifactJsonTest, ExtendedFileNamesAndStableBuildIdentity) {
   const auto old = json::Parse(unknown, true);
   const auto current = json::Parse(other, true);
   ASSERT_TRUE(old && current);
-  EXPECT_EQ(llmp::artifact::schema::ManifestIdentity(old->root()),
-            llmp::artifact::schema::ManifestIdentity(current->root()));
-  EXPECT_EQ(llmp::base::ToHex(llmp::artifact::schema::ManifestIdentity(old->root())),
+  EXPECT_EQ(llmp::artifact::schema::ContentDigest(old->root()),
+            llmp::artifact::schema::ContentDigest(current->root()));
+  EXPECT_EQ(llmp::base::ToHex(llmp::artifact::schema::ContentDigest(old->root())),
             Sha256Hex(unknown));
   const std::string names = R"(["model \"café\".gguf","tokenizer_2/tokenizer.json"])"
                             "\n";

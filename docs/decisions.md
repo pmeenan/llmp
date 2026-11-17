@@ -39,6 +39,93 @@ one Spark and on two.
 
 ---
 
+## D-138: Stable artifact IDs name the model and quant; the content digest is the version; a re-import replaces in place (2026-11-17, status: owner direction 2026-11-17 ("Switch [to stable artifact IDs] and fold [ImportReplace] into that slice"; AGENTS.md rule 14), slice StableID; amends D-054's and D-056's identity rule and D-120; replaces slice ImportReplace's name map)
+
+**Decision.** An artifact's or composition's ID, its store directory's name
+and what configurations, tests, catalogs and peers name, is the SHA-256 of
+an *identity document* built from its manifest (`artifact/identity.h`):
+
+- an artifact: `model.architecture`, `model.container`,
+  `model.expert_count`, `layout.profile` and `profile_version`,
+  `importer.mapping_architecture`, `importer.options_sha256` (a drafter's
+  head, a component; any import option that selects what is published) and
+  `importer.variant`, and the (name, SHA-256) set of the source's weight
+  files (`.safetensors`, `.gguf`, `.bin`, `.pt`, `.pth`, `.ckpt`, `.npz`,
+  `.exl3`; every source entry when none is one);
+- a composition: `model.architecture`, `importer.options_sha256`,
+  `importer.variant` and its (role, component ID) list. Its components'
+  IDs are themselves stable, so they carry the weights.
+
+The importer's version and build, the mapping version, the transformations
+(relayouts, folds), the produced files' and chunks' digests and the kept
+metadata files (configs, tokenizers, templates; a composition's kept files)
+are not identity. The canonical-manifest digest of D-120 (build read as
+`"unknown"`) stays as the **content digest**, the artifact's version. It is
+recorded in the artifact's root as `content.sha256` (64 hex and a newline,
+the one file beside `manifest.json` the manifest does not list), checked
+on every open, offered to callers that hold it from elsewhere
+(`OpenOptions::expected_content`), printed with every replacement and
+recorded in the archive catalog's import event (`artifact.content`).
+
+A publication of an ID that exists: the same content is verified and
+reused as before; other content (an earlier importer's, a damaged one) is
+replaced. The new directory is built and verified in `.staging/job-*`, then
+swapped with the published one in one `renameat2(RENAME_EXCHANGE)`, so the
+ID never disappears and never names a partial artifact; the previous
+directory moves to `.staging/replaced-<id>-<job>` and is deleted at once
+unless a process holds it (a `/proc/*/fd` and `/proc/*/maps` scan), in
+which case the next import's lock sweep retries. A runtime that opened the
+earlier artifact keeps reading it, since shards are reopened beneath its
+directory descriptor. A filesystem without the exchange falls back to
+rename aside, rename in (a crash between leaves the ID absent until a
+re-import, never wrong). An import A/B tags one side with
+`llmp import --variant TAG`, which enters the identity, so both coexist;
+the loser is deleted afterwards. ImportReplace's `replaced.json` name map,
+its manifest-scanning retirement and `--keep-previous` are not adopted.
+A drafter's `--target` is not part of its identity (owner-side acceptance,
+2026-11-17): harmless, since the runtime re-composes the drafter against
+the real target it is served with.
+
+**Why.** With the ID equal to the content digest, every importer change
+(a relayout, one more kept file) gave the same model and quant a new ID:
+duplicate artifacts on disk, IDs in configurations and tests going stale,
+and old-to-new chains in `tests/unit/data/v1_frozen/v1-ids.json`. The owner's
+rule is one artifact per model and quant per machine. Naming the identity
+makes the ID survive re-imports, and replacement by the same name needs no
+map and no store-wide manifest scan.
+
+**Integrity.** Nothing a manifest records stops being verified: the reader
+still checks the canonical manifest, every listed file's size, shard
+headers and documents, and deep verification still checks every payload,
+chunk and kept-file digest against the manifest (D-054). The name now
+binds the identity rather than every byte; `content.sha256` binds the
+manifest bytes, so an in-place edit of a manifest member outside the
+identity fails the open. D-054's replication sends the ID *and* the content
+digest over the authenticated session and verifies the received manifest
+against both before the bytes against the manifest; its archive keys on
+both. A configuration naming an ID now means "this model and quant, as
+last imported", which is the intent; pinning exact bytes is the content
+digest's job. The in-use scan sees the caller's processes and others' only
+with privilege: the runtime and imports run as one service user (D-054), so
+a runtime started as another user is not protected from losing a replaced
+artifact's directory.
+
+**Consequences.** Every published artifact and composition gets a new ID
+and needs `content.sha256`. Rather than re-import about 1 TB per Spark,
+`llmp store reseal` (slice StableID-2) renames each provably pre-D-138
+directory to its stable ID in place, from hard links, and writes the
+old-to-new map that `tools/reseal-apply-map` applies to the v1 ID tables;
+what it cannot prove (draft-head drafters, an unprovable mapping) is listed
+for re-import (docs/artifact-format.md, "Resealing a store"). The frozen v1
+table's values become the stable IDs and stay put across later re-imports.
+The serving reader no longer accepts a directory named by the content
+digest; only reseal's own open (`Artifact::OpenLegacy`) reads one.
+
+**Reopen if.** Two distinct models or quants share an identity (a weight
+file format outside the extension list whose metadata alone differs, or
+an import option that changes output without entering `options_sha256`),
+or replication needs the content digest in the directory name.
+
 ## D-137: Artifacts are self-contained; configured tokenizer and template paths are overrides (2026-11-16, status: owner direction 2026-11-16 (AGENTS.md rule 14), slice SelfArt; extends D-009, D-056 and D-118)
 
 **Decision.** An import keeps every input serving reads, so a source
@@ -1069,7 +1156,7 @@ plus re-import or regeneration and validation where needed.
 
 **Reopen if.** The owner changes this direction.
 
-## D-120: Stable import identity and scoped composition metadata (2026-10-17, status: accepted at the owner's direction for the M3.6 review follow-ups; amends D-113 and D-089)
+## D-120: Stable import identity and scoped composition metadata (2026-10-17, status: accepted at the owner's direction for the M3.6 review follow-ups; amends D-113 and D-089; the artifact ID is the identity digest and this digest the content digest, by D-138)
 
 **Decision.** Native artifact identity and native composition identity hash the
 canonical manifest with only `importer.build` replaced by `"unknown"`.
@@ -1298,7 +1385,9 @@ what it publishes; `--draft-head` (only with it) adds a selected head from
 a list of strictly ascending token IDs. Both options are additive and
 usage errors exit 2 as before. The first import option that changes what
 is published, the head, is recorded as the manifest importer's
-`options_sha256` over `{"component":"mtp","draft_head":"<name>"}`, beside
+`options_sha256` over `{"component":"mtp","draft_head":"<name>"}` (since
+D-138 also `"draft_head_sha256"`, the list's digest, so the ID changes with
+its bytes), beside
 the list's own source identity; imports without it keep the SHA-256 of no
 options. The writer derives the head's I32 token map from the list file
 only after streaming that file against its whole-content receipt. An
@@ -7477,7 +7566,7 @@ or a measured need for shared binary packages makes maintaining this explicit
 closure more work than a package manager. Preserve pinned inputs, cross-build
 separation and D-017's profile exclusion under any replacement.
 
-## D-056: Experimental artifact v0: safetensors shards, 4 KiB-aligned dependency groups, 2 MiB paging chunks  (2026-09-22, status: accepted; resolves open question 5; amends D-035's on-disk extent and read rules; specializes D-009, D-018 and D-054; coalescing off by default after BP-P1's A/B under D-085; representation descriptors and manifest amended by D-108 and D-109 (encodings and layouts, the model spec; a new format version, version 1 in D-113); a linked root and hard-linked files allowed, 2026-10-09, and a reopened shard checked by its size, not its identity, 2026-10-10, below)
+## D-056: Experimental artifact v0: safetensors shards, 4 KiB-aligned dependency groups, 2 MiB paging chunks  (2026-09-22, status: accepted; resolves open question 5; amends D-035's on-disk extent and read rules; specializes D-009, D-018 and D-054; coalescing off by default after BP-P1's A/B under D-085; representation descriptors and manifest amended by D-108 and D-109 (encodings and layouts, the model spec; a new format version, version 1 in D-113); a linked root and hard-linked files allowed, 2026-10-09, and a reopened shard checked by its size, not its identity, 2026-10-10, below; the ID rule amended by D-138 (identity digest; the manifest digest is the content digest, recorded in content.sha256))
 
 **Decision.** Prepared artifacts use the [v0 format](artifact-format.md),
 experimental under D-018:
@@ -7882,7 +7971,7 @@ of prefix-turn media for models without a media renderer, which refuse
 media at rendering, so it was always empty; it is removed. Media identity
 is in the tokens (each media row holds its item's key, `Llm::MediaKey`).
 
-## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10)
+## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10; replication and archive keys amended by D-138 (stable ID plus content digest))
 
 **Decision.** Model storage has three roles, each a configured path; the
 paths must not overlap:
