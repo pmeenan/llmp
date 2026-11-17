@@ -1535,8 +1535,12 @@ rotation's) and blocks' first positions are an input
 beta and alpha products, the causal depthwise convolution over its fixed
 history and SiLU, q and k L2-normed (rms_norm at eps / d, scaled by
 1 / sqrt(d)), `kGatedDeltaNet` over the fixed recurrent state, the gated
-output norm and the output product. It always requires the
-`gdn.value_heads_tiled` fold. The default requires `ssm.a_neg_exp`; explicit
+output norm and the output product. With the `gdn.value_heads_tiled` fold
+its value head h reads key head h % k_heads; without it the value heads are
+in the checkpoint's key-grouped order and h reads key head
+h / (v_heads / k_heads), q and k repeated in place before the recurrence
+(F17c: an import whose GDN parts no head permutation moves keeps that
+order, below). The default requires `ssm.a_neg_exp`; explicit
 `a_log=true` instead requires that fold to be absent and computes the negative
 exponential in the graph. `attention.qsa` is QSA: the
 indexer's raw keys stored F32 a cell per position, the gated query, K and
@@ -3359,7 +3363,17 @@ tables that select these operations remain to be built.
 
 `gdn.value_heads_tiled` means a permutation from grouped value heads to
 tiled order, so output head `j*K+g` holds source head `g*(V/K)+j` and
-reads key head `g`. The transform's validated plan enumerates source
+reads key head `g`. The fold is all or nothing for a stage: where any
+part of a role it orders is in a format no head permutation moves
+(`HeadPermutationPlan::Permutable`: an EXL3 trellis, GGML blocks, and
+today an HF block-FP8 matrix of several blocks, which could move by whole
+blocks where a head is 128 rows or columns but whose block-granular move
+is not built) and the component runs the source
+order too (`HeadOrdering::source_order_runs`, `attention.gdn`), OrderHeads
+permutes nothing and records no fold, so the stage keeps the checkpoint's
+key-grouped order (F17c: Qwen3.8-27B's EXL3 and FP8 releases). The fold's
+presence is therefore load-bearing: a stage whose GDN weights are tiled
+(a GGUF, a permuted import) must record it, or the grouped order is read. The transform's validated plan enumerates source
 bytes monotonically for each part with constant-size metadata: dense
 F32, or split MXFP8 codes and their block scales, whose corresponding
 head blocks move together without changing the encoding or any byte.

@@ -152,10 +152,12 @@ TEST(ImportModelOptNormalizeTest, NativeMappingRejectsMissingPartAndReadsItsFold
       }
     EXPECT_TRUE(found) << fold;
   }
+  // Unpermuted (no fold recorded): the value heads stay in the checkpoint's
+  // key-grouped order, which attention.gdn runs too (F17c).
   f.source.folds.clear();
   auto unpermuted = spec::Synthesize(spec::mappings::Qwen38Mapping(), f.source, f.values);
   ASSERT_TRUE(unpermuted);
-  EXPECT_FALSE(components::ValidateSpec(*unpermuted, f.source.tensors));
+  EXPECT_TRUE(components::ValidateSpec(*unpermuted, f.source.tensors));
 }
 TEST(ImportModelOptNormalizeTest, CanonicalAndGgufMappingsKeepTheirDistinctContracts) {
   const auto& canonical = spec::mappings::Qwen38Mapping();

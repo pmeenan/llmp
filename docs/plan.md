@@ -1320,11 +1320,32 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         rule 14). Real-weight gates against transformers FP32/BF16 truth and llama.cpp (GGUF) or
         TensorFold (MLX), per format; the family shares the qwen35 mapping with Qwen3.8 and Ornith.
         Depends on F12 (MLX) and the NVFP4 lowering of F7d/CP-b.
+        *F17 (2026-11-17, [report](experiments/m35-f17-qwen35/README.md)):* the Qwen3.5-4B NVFP4
+        GGUF (`4efc3adb…`) passes quality on the BF16 truth (closer than llama.cpp on every metric;
+        llama.cpp's own NVFP4 geometries spread 0.2 nats); the Qwen3.6-35B-A3B MLX (`b12c5b6e…`)
+        passes short on truth and fails depth by hard mismatches only (1,206 against TensorFold's
+        1,190, self-variance 0). Speed against llama-server / TensorFold misses D-085: 8K prefill
+        0.73 / 0.34, C4 0.83 / 0.70 (C1/C2 pass on the 4B). Open: qwen35 C4 decode scaling (every
+        format), GGML NVFP4 and MLX-affine MoE prefill, the 35B depth hard mismatches; Qwen3.5-9B
+        base and Qwen3.6-27B are not archived; the BF16 truths now archived (`Qwen/Qwen3.5-4B@851bf6e8`,
+        `Qwen/Qwen3.6-35B-A3B@345d467b`) are formats to gate.
       - [ ] **F10a Qwen3.8-27B EXL3 4.0/3.0 bpw** (`turboderp/Qwen3.8-27B-exl3@113cf7ab`, `@86b95530`)
         against ExLlamaV3 and TensorFold; **F11c Qwen3.8-27B FP8 and NVFP4** (`Qwen/Qwen3.8-27B-FP8@017b9c7a`,
         `nvidia/Qwen3.8-27B-NVFP4@482ca0f3`, `TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`) against vLLM
         (FP8, NVFP4) and TensorFold (MLX). The F10a/F11c labels were named only in model-support.md.
         Depends on D2f-3 (EXL3), F7d (NVFP4), F12 (MLX).
+        *Import (F17c, 2026-11-16):* all four (EXL3 4.0/3.0, FP8, NVFP4) import with the native
+        importer (EXL3 and FP8 keep the GDN value heads key-grouped; FP8's BF16 block scales widen
+        to F32; NVFP4's MLP/head `input_scale` declare W4A4) and pass a greedy serve smoke; the
+        quality and speed gates remain (F17).
+        *Gates (F17, 2026-11-17, [report](experiments/m35-f17-qwen35/README.md)):* quality passes
+        against the same-format reference for EXL3 4.0/3.0 (ExLlamaV3: mean |dNLL| <= 0.0073, 0 hard),
+        FP8 and NVFP4 (vLLM, within its self-variance); the MLX 4-bit (`8fe905b0…`) fails the truth
+        re-gate narrowly (TensorFold batch-invariant, self-variance 0: hard +6/+26, PPL +0.06/+0.03 pp,
+        mean |dNLL| closer). Speed (D-085): EXL3 prefill 1.00/1.19, C1/C2 pass, C4 0.86/0.81; FP8
+        prefill 0.14, C4 0.81; NVFP4 prefill 0.25, C4 0.63; MLX prefill 0.67, C2/C4 0.83. Open: the
+        shared qwen35 C4 decode gap, block-FP8 / W4A4 NVFP4 / MLX-affine prefill, MLX quality. Not
+        approved until those pass.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

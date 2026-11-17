@@ -396,11 +396,19 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         auto pack = t.affine_pack;
         if (pack && pack->kind == AffinePackKind::kTransposePlanes && atoms)
           pack->scale_atoms = true;
+        // A narrower stored scale part's elements (a tensor scale's one, a
+        // block-FP8 matrix's block scales), each widened to F32.
+        const std::uint64_t stored_elements =
+            t.scalar_storage
+                ? t.extent.bytes / (*t.scalar_storage == format::Encoding::kF32 ? 4U : 2U)
+                : 0;
+        if (t.scalar_storage && out.permutation)
+          return std::unexpected(Bad("a widened scale part under a head permutation"));
         auto route =
             pack     ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
             : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
             : t.scalar_storage ? PartRoutePlan::Fold(t.scalar_fold.value_or(ScalarFold::kIdentity),
-                                                     1, *t.scalar_storage)
+                                                     stored_elements, *t.scalar_storage)
             : interleaved      ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
                                                         ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
             : out.permutation && out.fold
@@ -418,7 +426,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                           : std::nullopt;
         const std::uint64_t produced = t.affine_pack      ? (t_part ? t_part->bytes : 0U)
                                        : is_csf           ? (matrix_rows * cols)
-                                       : t.scalar_storage ? 4U
+                                       : t.scalar_storage ? stored_elements * 4U
                                        : out.fold         ? (t.extent.bytes / elem_size) * 4U
                                                           : t.extent.bytes;
         // The output range it writes in (an interleaved lane's rows' span).

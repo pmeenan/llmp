@@ -91,6 +91,10 @@ class HeadPermutationPlan {
                                                         std::uint64_t value_heads,
                                                         std::uint64_t head_elements,
                                                         std::uint64_t first_value_row = 0);
+  // Whether the format is one Make moves (its encoding, layout and parts),
+  // before any head geometry: OrderHeads keeps a stage's source order where
+  // a part is not and its component runs that order.
+  static bool Permutable(const format::TensorFormat& format);
 
   // One independent monotone cursor per actual part: any source part
   // may arrive first. No caller-provided initial offsets or coverage.

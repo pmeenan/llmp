@@ -3727,7 +3727,8 @@ TEST(ComponentsTest, GdnOneToOneHeadsDoesNotTileValueHeads) {
   auto shapes = in->def->shapes(*in);
   ASSERT_TRUE(shapes.has_value()) << shapes.error();
 
-  // But when hk != hv, gdn.value_heads_tiled is required by Shapes:
+  // hk != hv without gdn.value_heads_tiled: the source's key-grouped order,
+  // which it runs too (q and k repeated in place), as with the fold:
   ComponentRef gdn_mqa = C("attention.gdn", {
                                                 P("conv", I(4)),
                                                 P("eps", R(1e-6)),
@@ -3735,8 +3736,9 @@ TEST(ComponentsTest, GdnOneToOneHeadsDoesNotTileValueHeads) {
                                                 P("k_heads", I(2)),
                                                 P("v_heads", I(4)),
                                             });
-  auto in_mqa_fail = MakeInstance(gdn_mqa, facts, Site::kLayer, 0, 1);
-  EXPECT_FALSE(in_mqa_fail.has_value());
+  auto in_mqa_grouped = MakeInstance(gdn_mqa, facts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in_mqa_grouped.has_value()) << in_mqa_grouped.error();
+  EXPECT_TRUE(in_mqa_grouped->def->shapes(*in_mqa_grouped).has_value());
 
   facts.folds = folds_tiled;
   auto in_mqa_ok = MakeInstance(gdn_mqa, facts, Site::kLayer, 0, 1);

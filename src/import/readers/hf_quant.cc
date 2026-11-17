@@ -955,9 +955,10 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     f.encoding = Encoding::kMxfp4;
     f.shape = {.ne = {k, n, 1, 1}, .rank = 2};
   } else if (scheme == QuantScheme::kFp8Scaled) {
-    if (w.dtype != "F8_E4M3" || s.dtype != "F32" || p.tensor_scale || p.block_rows == 0 ||
-        p.block_cols == 0) {
-      return refuse("HF block FP8 requires E4M3 codes and F32 multiplicative block scales");
+    if (w.dtype != "F8_E4M3" || (s.dtype != "F32" && s.dtype != "BF16" && s.dtype != "F16") ||
+        p.tensor_scale || p.block_rows == 0 || p.block_cols == 0) {
+      return refuse(
+          "HF block FP8 requires E4M3 codes and F32, BF16 or F16 multiplicative block scales");
     }
     f.encoding = Encoding::kFp8Scaled;
     k = w.dims[1];
@@ -994,7 +995,10 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
   const bool scales_bytes_match =
       s.csf ? (s.csf->codec == CsfCodec::kNvfp4Csf ? n + (n * (k / group)) / 2
                                                    : n + (n * (k / group)) / 8) == s.extent.bytes
-            : bytes(PartRole::kBlockScales) == s.extent.bytes;
+      // HF block FP8's BF16 or F16 scales widen exactly to the F32 part.
+      : scheme == QuantScheme::kFp8Scaled && s.dtype != "F32"
+          ? bytes(PartRole::kBlockScales) == s.extent.bytes * 2
+          : bytes(PartRole::kBlockScales) == s.extent.bytes;
   if (bytes(PartRole::kCodes) != w.extent.bytes || !scales_bytes_match ||
       (p.tensor_scale && (tensors[*p.tensor_scale].dtype == "F32" ? 4U : 2U) !=
                              tensors[*p.tensor_scale].extent.bytes)) {
@@ -2039,6 +2043,12 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     };
     set(*weight, PartRole::kCodes);
     set(i, PartRole::kBlockScales);
+    // HF block FP8's narrower block scales, widened exactly to F32 at import
+    // (a matrix's 1/16384 of its code bytes, never a bulk weight).
+    if (*scheme == QuantScheme::kFp8Scaled && tensors[i].dtype == "BF16")
+      tensors[i].scalar_storage = Encoding::kBF16;
+    if (*scheme == QuantScheme::kFp8Scaled && tensors[i].dtype == "F16")
+      tensors[i].scalar_storage = Encoding::kF16;
     // One scalar scale is the 1 x 1 grid of the matrix's single block: the same
     // four bytes, described with the grid's two dimensions.
     if (*scheme == QuantScheme::kFp8Tensor) tensors[i].dims = {1, 1};

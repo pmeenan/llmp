@@ -285,18 +285,23 @@ std::expected<void, Error> FoldBf16(ScalarFold fold, std::span<const std::byte> 
   return FoldScalar(fold, format::Encoding::kBF16, input, output);
 }
 
-std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
-    const format::TensorFormat& format, HeadAxis axis, std::uint64_t key_heads,
-    std::uint64_t value_heads, std::uint64_t head_elements, std::uint64_t first_value_row) {
+namespace {
+// The encodings and layouts a head permutation moves losslessly (the
+// header's list), before any geometry.
+struct PermutableClass {
+  bool dense = false, affine = false, single_block_fp8 = false, mxfp8 = false;
+  bool any() const { return (dense || affine || single_block_fp8 || mxfp8); }
+};
+PermutableClass ClassOf(const format::TensorFormat& format) {
   using format::Encoding;
   using format::Layout;
-  using format::PartRole;
-  const auto parts = format::PartsOf(format);
-  const bool dense = format.encoding == Encoding::kF32 || format.encoding == Encoding::kBF16 ||
-                     format.encoding == Encoding::kF16;
+  PermutableClass c;
+  c.dense = (format.encoding == Encoding::kF32 || format.encoding == Encoding::kBF16 ||
+             format.encoding == Encoding::kF16) &&
+            format.layout == Layout::kDense;
   // This finite affine domain preserves the source code packing and both
   // BF16 parameter planes; no value decoding or implicit zero-point conversion.
-  const bool affine =
+  c.affine =
       format.encoding == Encoding::kAffine && format.layout == Layout::kSplit &&
       format.shape.rank == 2 && (format.params.bits == 4 || format.params.bits == 8) &&
       (format.params.group == 32 || format.params.group == 64 || format.params.group == 128) &&
@@ -306,15 +311,33 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
       !format.params.tensor_scale;
   // ModelOpt FP8's whole-matrix block: the codes are one byte an element, rows
   // and columns addressable, and the one scale belongs to every head.
-  const bool single_block_fp8 =
-      format.encoding == Encoding::kFp8Scaled && format.layout == Layout::kSplit &&
-      format.shape.rank == 2 && format.params.block_rows == format.shape.ne[1] &&
-      format.params.block_cols == format.shape.ne[0] && !format.params.tensor_scale;
-  if (!parts || format.stacked != 1 || format.shape.rank < 1 || format.shape.rank > 2 ||
-      !((dense && format.layout == Layout::kDense) ||
-        (format.encoding == Encoding::kMxfp8 && format.layout == Layout::kSplit &&
-         !format.params.tensor_scale) ||
-        affine || single_block_fp8)) {
+  c.single_block_fp8 = format.encoding == Encoding::kFp8Scaled && format.layout == Layout::kSplit &&
+                       format.shape.rank == 2 && format.params.block_rows == format.shape.ne[1] &&
+                       format.params.block_cols == format.shape.ne[0] &&
+                       !format.params.tensor_scale;
+  c.mxfp8 = format.encoding == Encoding::kMxfp8 && format.layout == Layout::kSplit &&
+            !format.params.tensor_scale;
+  if (format.stacked != 1 || format.shape.rank < 1 || format.shape.rank > 2) c = {};
+  return c;
+}
+}  // namespace
+
+bool HeadPermutationPlan::Permutable(const format::TensorFormat& format) {
+  return ClassOf(format).any() && format::PartsOf(format).has_value();
+}
+
+std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
+    const format::TensorFormat& format, HeadAxis axis, std::uint64_t key_heads,
+    std::uint64_t value_heads, std::uint64_t head_elements, std::uint64_t first_value_row) {
+  using format::Encoding;
+  using format::Layout;
+  using format::PartRole;
+  const auto parts = format::PartsOf(format);
+  const PermutableClass permutable = ClassOf(format);
+  const bool dense = permutable.dense;
+  const bool affine = permutable.affine;
+  const bool single_block_fp8 = permutable.single_block_fp8;
+  if (!parts || !permutable.any()) {
     return Refuse(
         "head permutation needs unstacked dense F32/F16/BF16, split MXFP8, affine4/BF16/group32 "
         "or single-block fp8_scaled");

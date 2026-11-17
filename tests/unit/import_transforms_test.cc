@@ -495,6 +495,48 @@ TEST(ImportTransformsTest, AffineHeadPermutationCoversEveryReaderBitsGroupAndSca
       }
 }
 
+// Which formats a head permutation moves at all, before any geometry:
+// OrderHeads keeps a stage's source order (attention.gdn runs it) where one
+// is not, so the predicate agrees with Make on every format class.
+TEST(ImportTransformsTest, PermutableNamesTheFormatsAHeadPermutationMoves) {
+  const auto dense = [](format::Encoding e) {
+    return format::TensorFormat{.encoding = e,
+                                .layout = format::Layout::kDense,
+                                .shape = {.ne = {256, 24, 1, 1}, .rank = 2}};
+  };
+  for (const auto e : {format::Encoding::kF32, format::Encoding::kBF16, format::Encoding::kF16})
+    EXPECT_TRUE(HeadPermutationPlan::Permutable(dense(e)));
+  EXPECT_TRUE(HeadPermutationPlan::Permutable(AffineMatrix(768, 17)));
+  // An HF block-FP8 matrix of several 128 x 128 blocks: its scales are one
+  // a block, not a row; a block-granular head move is not built (one block
+  // the matrix is permutable).
+  format::TensorFormat fp8{.encoding = format::Encoding::kFp8Scaled,
+                           .layout = format::Layout::kSplit,
+                           .shape = {.ne = {256, 256, 1, 1}, .rank = 2}};
+  fp8.params.block_rows = 128;
+  fp8.params.block_cols = 128;
+  EXPECT_FALSE(HeadPermutationPlan::Permutable(fp8));
+  EXPECT_FALSE(HeadPermutationPlan::Make(fp8, HeadAxis::kRows, 1, 2, 64));
+  fp8.params.block_rows = 256;
+  fp8.params.block_cols = 256;
+  EXPECT_TRUE(HeadPermutationPlan::Permutable(fp8));
+  // An EXL3 trellis (Hadamard-rotated tiles) and GGML blocks never move.
+  format::TensorFormat trellis{.encoding = format::Encoding::kExl3Trellis,
+                               .layout = format::Layout::kExl3Tiles,
+                               .shape = {.ne = {256, 256, 1, 1}, .rank = 2}};
+  trellis.params.k_bits = 4;
+  EXPECT_FALSE(HeadPermutationPlan::Permutable(trellis));
+  EXPECT_FALSE(HeadPermutationPlan::Make(trellis, HeadAxis::kRows, 1, 2, 64));
+  format::TensorFormat q8{.encoding = format::Encoding::kQ8_0,
+                          .layout = format::Layout::kGgmlBlocks,
+                          .shape = {.ne = {256, 24, 1, 1}, .rank = 2}};
+  EXPECT_FALSE(HeadPermutationPlan::Permutable(q8));
+  // A stacked matrix never does either.
+  auto stacked = dense(format::Encoding::kF32);
+  stacked.stacked = 2;
+  EXPECT_FALSE(HeadPermutationPlan::Permutable(stacked));
+}
+
 TEST(ImportTransformsTest, AffineHeadFactoryRefusesPartialGroupsAndUnsupportedFormats) {
   const auto good = AffineMatrix(192, 17);
   const auto refuse = [](format::TensorFormat candidate, HeadAxis axis = HeadAxis::kRows,

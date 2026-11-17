@@ -228,6 +228,12 @@ struct WeightRole {
 struct HeadOrdering {
   std::string_view fold{};
   std::string_view keys{}, values{}, width{};
+  // The component also runs the source's key-grouped order (the fold
+  // absent): an import some of whose ordered parts no lossless head
+  // permutation covers (EXL3's trellis, block-scaled codes whose blocks
+  // straddle heads) keeps every part of the stage in source order and records
+  // no fold (import/normalize.cc OrderHeads).
+  bool source_order_runs = false;
 };
 
 // A role in use for an instance and the logical shape its parameters

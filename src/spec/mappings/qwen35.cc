@@ -328,11 +328,14 @@ constexpr std::array<std::string_view, 7> kQwen35IgnoredPrefixes{
     "model.vision_tower.",    "model.visual.", "vision_tower.",      "visual.",
     "multi_modal_projector.", "mtp.",          "language_model.mtp."};
 // The per-tensor activation scales (`input_scale`) of a ModelOpt mixed-precision
-// export's FP8 attention and linear-attention projections: the matrices' own
-// encodings are bound and the activations stay in the engine's precision, so
-// these are source provenance, not inputs (the dense mappings leave theirs out
-// the same way).
-constexpr std::array<std::string_view, 14> kQwen35IgnoredTensors{
+// export: its FP8 attention and linear-attention projections' (the matrices'
+// own encodings are bound and the activations stay in the engine's
+// precision), and its NVFP4 MLP and output head's, whose presence declares
+// those linears W4A4 (import/expert_relayout.h DeclaredFp4Weights) while the
+// W4A4 products quantize activations with a dynamic per-row scale, never
+// this static one. Source provenance, not inputs (the dense mappings leave
+// theirs out the same way).
+constexpr std::array<std::string_view, 21> kQwen35IgnoredTensors{
     "model.language_model.layers.{layer}.linear_attn.in_proj_qkv.input_scale",
     "model.language_model.layers.{layer}.linear_attn.in_proj_z.input_scale",
     "model.language_model.layers.{layer}.linear_attn.out_proj.input_scale",
@@ -347,6 +350,13 @@ constexpr std::array<std::string_view, 14> kQwen35IgnoredTensors{
     "model.layers.{layer}.self_attn.k_proj.input_scale",
     "model.layers.{layer}.self_attn.v_proj.input_scale",
     "model.layers.{layer}.self_attn.o_proj.input_scale",
+    "model.language_model.layers.{layer}.mlp.gate_proj.input_scale",
+    "model.language_model.layers.{layer}.mlp.up_proj.input_scale",
+    "model.language_model.layers.{layer}.mlp.down_proj.input_scale",
+    "model.layers.{layer}.mlp.gate_proj.input_scale",
+    "model.layers.{layer}.mlp.up_proj.input_scale",
+    "model.layers.{layer}.mlp.down_proj.input_scale",
+    "lm_head.input_scale",
 };
 // The Clef GGUF's decision head: `decision.*`, its blocks `dec.blk.*` and
 // its question-type embedding `token_types.weight`.

@@ -245,7 +245,7 @@ new pin or source change.
 | [Qwen3.8-27B MTP](#qwen38-27b-mtp-drafter-q4_0) Q4_0 | drafter | Served (M3.5, on the shared engine), with its Q4_K_M target; speculation is the pair's default | draft logits within llama.cpp v0.6.0's own variance (D-gate passes); greedy equal or near-tie; decode 1.96× plain at C1; Q8_0 and BF16 siblings import and pass the short draft-logit gate (not approved) |
 | [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 at the production chunk of 4,096 (depth 0.522 ≤ 0.563 with Q8_1 activations; loose, within native's chunk-size noise, and partly agreement); **passes its own-weights truth gate** since G2 made Q8_1 activations the default for FP4 weights (owner, 2026-11-06; D-130): an exact forward on the GGUF's weights, mean 0.207 against 0.250 at chunk 4,096, where FP4 activations (now an opt-in) score 0.388 and llama.cpp 0.483; the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill 2,027 / 1,834 tok/s at 8K/32K, +43–44% against llama.cpp but 18–19% below FP4 activations (follow-up G6), decode −1.7%/−6.8%; with FP4 activations (before G2, not remeasured): 131K 89 s against llama-server's 145 s, C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
 | [Muse Glimmer 30B GGUF](#muse-glimmer-30b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 131,072, 12 slots, prefill chunk 1,024; the checkpoint's and the GGUF's chat templates through the interpreter | passes its pre-registered bounds against llama.cpp v0.6.0 in all 10 comparisons (five reference geometries, short and depth); 8K/32K prefill +10.1%/+9.1% and decode +2.7%/+3.6%; C1–C12 medians +1.6%, +0.4%, −1.2%, −1.1%, −8.4%, greedy rule 0 breaks; memory 1.096×; 131K in 150.5 s against 162.8 s; swap 12/12 exact; NVFP4 (ModelOpt) and EXL3 (4.0 bpw) import and pass their short gates against vLLM (on the bound file's floor of 1 hard mismatch, the prose rule gives 0) and ExLlamaV3, with 8K prefill −65.7% and −76.7% (EXL3 decode −20.1%) recorded as failures |
-| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
+| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (Qwen3.5-4B NVFP4 GGUF, Qwen3.6-35B-A3B MLX) | target | quality-gated (F17; 4B passes on BF16 truth, 35B depth hard mismatches open), not approved | speed below D-085 (8K prefill 0.34-0.73, C4 0.70-0.83); plan.md Q35 |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
@@ -1389,7 +1389,7 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   - `Qwen3.8-27B-MLX-4bit` (`TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`): dense FFN with MLX 4-bit affine split parts (`kCodes`, `kBlockScales`, `kBiases`).
   - `Qwen3.6-35B-A3B-MLX-4bit-MTP` (`TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b`): MoE with 3D stacked `SwitchGLU` expert projections (`switch_mlp.{gate,up,down}_proj`), 8-bit affine router and shared-expert gate, 4-bit affine shared-expert projections, and excluded auxiliary MTP drafter weights (`mtp.`, `language_model.mtp.`).
 - **Fold Semantics:** Zero-centered RMSNorm scale `norm.plus_one` is recorded in effective stage folds without double-folding at import (`mlx-lm` already folds `+1.0` into weights), while `gdn.value_heads_tiled` and `ssm.a_neg_exp` are folded at import time.
-- **Status:** Bounded native import, normalization, spec synthesis, validation, and stage layout qualification; runtime serving qualification remains open.
+- **Status:** Bounded native import, normalization, spec synthesis, validation, and stage layout qualification; both were gated in slice F17 against TensorFold and their BF16 truths ([report](experiments/m35-f17-qwen35/README.md)): neither is approved yet (MLX quality bound and D-085 speed open; plan.md Q35, F10a/F11c).
 
 ## Gemma 2 2B
 
@@ -1983,7 +1983,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   failed its v1 depth bound (2 hard mismatches, bound 0; within both
   engines' own variance) and passes the v2 bounds derived from the
   reference's self-variance (closing run `f1-final`). The EXL3, FP8 and MLX forms of
-  this model are slices F10a, F11c and F12.
+  this model were gated in slice F17
+  ([report](experiments/m35-f17-qwen35/README.md)): EXL3 4.0/3.0 (`c2c5ed94…`, `611e9e54…`),
+  FP8 (`ecc27125…`) and NVFP4 (`e9664050…`) pass quality against ExLlamaV3 / vLLM; the MLX
+  4-bit (`8fe905b0…`) fails its truth re-gate narrowly; every one misses D-085 at C4 and all
+  but EXL3 at 8K prefill, so none is approved (open in plan.md, F10a/F11c).
 
 ## Ornith 1.5 35B-A3B
 
@@ -2001,18 +2005,23 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 
 ## Qwen3.5 Dense and MoE
 
-- **Architecture:** `qwen35` (`spec/mappings/qwen35.*`: hybrid linear attention and
-  full attention with `full_attention_interval: 4` (`"lllf"` schedule), 3D expert
-  tensors `blk.{layer}.ffn_{gate,up,down}_exps.weight`, and pre-FFN norm fallback).
-- **Checkpoints:** `Qwen/Qwen3.5-9B`, `Qwen/Qwen3.5-27B`, `Qwen/Qwen3.5-35B-A3B`, and
-  `Ornith-1.5-27B` across GGUF, HuggingFace safetensors, MLX affine (`group_size = 64`),
-  and EXL3.
-- **Status (`Spec & Importer Only`):** Tested through `ReadGguf` / `ReadSafetensors`, `Normalize`,
-  `ValidateSpec`, `StageLayout`, and `BuildStep`; real-weight reference output comparisons remain open
-  ([MLX report](experiments/m35-qwen35-mlx-and-moe-mapping/README.md),
-  [EXL3 report](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)).
-  Handles 8-bit affine router and shared-expert gate, 4-bit affine shared-expert
-  projections, and ignores `"mtp."` / `"language_model.mtp."` draft weights during target import.
+- **Architecture:** `qwen35` / `qwen3_5_moe` (`spec/mappings/qwen35.*`): hybrid linear attention
+  (`attention.gdn`) and gated full attention every fourth layer (`lllf`), dense GLU or routed
+  MoE with a gated shared expert; Qwen3.8-27B, Ornith, Clef and Bonsai share it.
+- **Gated (slice F17, 2026-11-17, [report](experiments/m35-f17-qwen35/README.md)):**
+  - `FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF@fb9f8b9e` (GGML NVFP4, artifact `4efc3adb…`): quality
+    passes on the BF16 truth (`Qwen/Qwen3.5-4B@851bf6e8`, transformers), closer than llama.cpp
+    v0.6.0 on mean |ΔNLL|, hard mismatches and PPL at 1K and 9K; speed against llama-server:
+    8K prefill 0.73, C1/C2 1.01/1.04, C4 0.83 (D-085 not met).
+  - `TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b` (MLX affine MoE, `b12c5b6e…`; its MTP
+    block is not imported): against the BF16 truth (`Qwen/Qwen3.6-35B-A3B@345d467b`) closer than
+    TensorFold on mean and PPL, short passes, depth fails by hard mismatches (1,206 against
+    1,190; TensorFold's self-variance is 0); speed against TensorFold (no drafts): 8K prefill
+    0.34, C1 0.75, C2 1.05, C4 0.70.
+- **Not archived:** Qwen3.5-9B and Qwen3.6-27B base weights (their archived finetunes, Clef-Flash
+  and Bonsai, have their own rows); Qwen3.5-27B and Qwen3.5-35B-A3B are not in the catalog.
+- **Status:** imported and quality-gated as above; **not approved** (speed below D-085 and the
+  35B depth bound open; plan.md Q35). MLX import detail: [MLX report](experiments/m35-qwen35-mlx-and-moe-mapping/README.md).
 
 ## Nemotron-H and Nemotron 3.5
 

@@ -1174,9 +1174,13 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
     std::array<NodeId, 2> rq{};
     for (std::size_t i = 0; i < qk.size(); ++i) {
       const L2& l = qk[i];
+      // The save's [head * k_heads, n] rows (beside, in the key-grouped
+      // value-head order, the recurrence's repeat's packing copy).
       std::optional<NodeId> rs;
       for (const NodeId r : c.readers(c.node(l.scale).out[0])) {
-        if (Is(c, r, Op::kReshape)) rs = r;
+        if (Is(c, r, Op::kReshape) &&
+            c.tensor(c.node(r).out[0]).shape().ne == ir::ShapeOf({head * hk, n}).ne)
+          rs = r;
       }
       if (!rs) return std::nullopt;
       rq[i] = *rs;

@@ -1064,7 +1064,11 @@ Rules, in place of v0's representation rules:
   Edge blocks may be partial, and scale blocks never cross independently
   stacked projection or matrix boundaries. A row range cannot independently
   address shared scale blocks when `block_rows>1`. Plain `f8_e4m3` remains
-  an unscaled dense element encoding.
+  an unscaled dense element encoding. A checkpoint's BF16 or F16 block
+  scales (Qwen3.8-27B-FP8's `weight_scale_inv`) are widened exactly to these
+  F32 scales at import (F17c): the scales are 1/16,384 of a 128 x 128-block
+  matrix's code bytes, not a bulk weight, and the decode kernels read one
+  scale type.
 - **The size rule.** The format must be one `format::PartsOf` takes (a
   known encoding and layout that holds it, its parameters, whole blocks
   a row), and the entry's `bytes` and `readable_bytes` are exactly what

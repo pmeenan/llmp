@@ -17,10 +17,13 @@
 //     rms_norm(x, eps / d) / sqrt(d), which is x / sqrt(Σ x² + eps));
 //   - the gated delta rule (ir::kGatedDeltaNet) over the recurrent state,
 //     beta = sigmoid(beta), the decay's log g = softplus(alpha + dt_bias) ·
-//     A: value head h reads key head h % k_heads (the value heads tiled:
-//     the gdn.value_heads_tiled fold) and A is stored as -exp(A_log) (the
-//     ssm.a_neg_exp fold). Explicit a_log instead computes -exp(A_log) in
-//     transient F32 storage; the value-head fold remains mandatory;
+//     A: value head h reads key head h % k_heads where the value heads are
+//     tiled (the gdn.value_heads_tiled fold), else the checkpoint's own
+//     key-grouped order, key head h / (v_heads / k_heads): q and k are
+//     repeated so before the recurrence (an import whose parts cannot be
+//     permuted, EXL3's trellis among them, keeps that order). A is stored as
+//     -exp(A_log) (the ssm.a_neg_exp fold); explicit a_log instead computes
+//     -exp(A_log) in transient F32 storage;
 //   - each head's output RMS-normed, times the norm weight and the declared
 //     sigmoid(z) or SiLU(z),
 //     and the output product.
@@ -104,8 +107,10 @@ enum : std::uint16_t {
   kInputNorm,
   kPostNorm,
 };
-// The checkpoint convention groups value heads by key head; the contract
-// tiles them (gdn.value_heads_tiled). Each role's head permutation: the
+// The checkpoint convention groups value heads by key head; the
+// gdn.value_heads_tiled fold tiles them, which the importer applies where it
+// can permute every part (else the stage keeps the grouped order, which the
+// component runs too). Each role's head permutation: the
 // fused q, k, v rows (and the convolution's channels) keep q's and k's two
 // blocks of key heads in place; per-head scalars move one element a head.
 constexpr ImportTransform Tiled(HeadAxis axis, bool head_width, std::uint8_t leading = 0) {
@@ -172,11 +177,23 @@ bool Folded(const Instance& in, std::string_view fold) {
   return std::ranges::find(in.stage.folds, fold) != in.stage.folds.end();
 }
 
+// Value heads in the checkpoint's key-grouped order (no gdn.value_heads_tiled
+// fold) with more value heads than key heads.
+bool Grouped(const Instance& in, const Dims& d) { return d.hv != d.hk && !Folded(in, kTiled); }
+
+// The recurrence's q or k [d, k_heads, n] for value heads in key-grouped
+// order: each key head repeated v_heads / k_heads times in place
+// ([d, v_heads, n]), so value head h reads key head h / (v_heads / k_heads).
+// Packed by the copy that reshapes it: a fused convolution (llmp.gdn.conv)
+// leaves q and k strided views of its output.
+ir::TensorId GroupedKeys(ir::Builder& b, ir::TensorId t, const Dims& d, std::uint64_t n) {
+  const ir::TensorId one = b.Cont(t, Shape({d.d, 1, d.hk, n}));
+  return b.Reshape(b.Repeat(one, Shape({d.d, d.hv / d.hk, d.hk, n})), Shape({d.d, d.hv, n, 1}));
+}
+
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.hv % d.hk != 0) return std::unexpected("v_heads are not a multiple of k_heads");
-  if (d.hv != d.hk && !Folded(in, "gdn.value_heads_tiled"))
-    return std::unexpected("a gated delta rule needs the gdn.value_heads_tiled fold");
   if (in.params.Flag("a_log") == Folded(in, "ssm.a_neg_exp"))
     return std::unexpected("logarithmic A and the ssm.a_neg_exp fold must be exclusive");
   if (d.placement == "none") {
@@ -340,6 +357,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId q = l2(head(d.hk, 0));
     const ir::TensorId k = l2(head(d.hk, d.hk * d.d));
     const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
+    const bool grouped = Grouped(in, d);
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
       // The recurrence's inputs, q and k normed, as one row a token [ch, n]
@@ -371,8 +389,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                   static_cast<std::uint8_t>(s));
     }
     const ir::TensorId state = b.Reshape(f.State(s, 1), Shape({d.d, d.d, d.hv, 1}));
-    const ir::Outputs ran =
-        b.GatedDeltaNet(q, k, v, rows_of(gate, s, 2), rows_of(beta, s, 2), state);
+    const ir::Outputs ran = b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
+                                            grouped ? GroupedKeys(b, k, d, n) : k, v,
+                                            rows_of(gate, s, 2), rows_of(beta, s, 2), state);
     if (!seg_verify) {
       const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
       b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
@@ -426,8 +445,10 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const auto head = [&](std::uint64_t heads, std::uint64_t first) {
       return b.View(conv, Shape({d.d, heads, n, 1}), {4, d.d * 4, ch * 4, ch * n * 4}, first * 4);
     };
-    const ir::TensorId q = head(d.hk, 0);
-    const ir::TensorId k = head(d.hk, d.hk * d.d);
+    const bool grouped = Grouped(in, d);
+    const ir::TensorId q = grouped ? GroupedKeys(b, head(d.hk, 0), d, n) : head(d.hk, 0);
+    const ir::TensorId k =
+        grouped ? GroupedKeys(b, head(d.hk, d.hk * d.d), d, n) : head(d.hk, d.hk * d.d);
     const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
     const ir::TensorId gate = b.Reshape(f.step.Saved(in, "gate", s, d.hv), Shape({1, d.hv, n, 1}));
     const ir::TensorId beta = b.Reshape(f.step.Saved(in, "beta", s, d.hv), Shape({1, d.hv, n, 1}));
@@ -516,7 +537,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       };
       for (std::uint64_t h = 0; h < 2 * d.hk; ++h) l2(h * d.d);
       for (std::uint64_t h = 0; h < d.hv; ++h) {
-        const std::uint64_t kh = h % d.hk;  // tiled
+        const std::uint64_t kh = Grouped(in, d) ? h / (d.hv / d.hk) : h % d.hk;
         const double* q = &conv[kh * d.d];
         const double* k = &conv[(d.hk + kh) * d.d];
         const double* v = &conv[(2 * d.hk * d.d) + (h * d.d)];
@@ -620,7 +641,8 @@ const ComponentDef& AttentionGdn() {
       .head_ordering = {.fold = kTiled,
                         .keys = "k_heads",
                         .values = "v_heads",
-                        .width = "head_dim"},
+                        .width = "head_dim",
+                        .source_order_runs = true},
       .numerical = kNumericalSites,
       .shapes = Shapes,
       .state = State,

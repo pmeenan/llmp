@@ -172,9 +172,10 @@ struct Tensor {
   // (a format or reader table's): it outlives every parser's own state.
   std::string_view dtype{};
   std::vector<std::uint64_t> dims{};
-  // A small scalar part may have a narrower physical source encoding than
-  // its canonical logical format. Only F16/BF16 tensor scales are accepted;
-  // import emits an authenticated, lossless conversion to canonical F32.
+  // A small scale part may have a narrower physical source encoding than
+  // its canonical logical format: F16/BF16 NVFP4 tensor scales and HF
+  // block-FP8 block scales (`weight_scale_inv`) only; import emits an
+  // authenticated, lossless conversion to canonical F32.
   std::optional<format::Encoding> scalar_storage{};
   std::optional<ScalarFold> scalar_fold{};
   std::optional<CsfScaleInfo> csf{};

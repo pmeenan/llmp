@@ -1,0 +1,52 @@
+{
+ "format": "llmp-f17-prereg/1",
+ "written": "2026-11-16, before any F17 reference or native dump",
+ "scope": "F17: Qwen3.5-4B NVFP4 GGUF, Qwen3.6-35B-A3B MLX 4-bit, Qwen3.8-27B MLX 4-bit / EXL3 4.0 and 3.0 bpw / FP8 / NVFP4, each against its same-format reference (keys.sh)",
+ "inputs": {
+  "ids": "m35-qwen38-27b corpus IDs f9b22d93eb798d1ba00d3e61dc59a793df6cadc4bb111ac9138fe4e8a13e603b (40,000 IDs, no BOS)",
+  "prompts_short_sha256": "e563211f54151852903addd4812ff6054fab8845e95ba1b0e47c41f14fa33479",
+  "prompts_depth_sha256": "b718d77cba36c52e27d24e022b2325e91ac0ec461f4678fd140607fe305dfe37",
+  "phases": {
+   "short": "first 1,024 IDs, 1,023 targets",
+   "depth": "first 9,216 IDs, 9,215 targets"
+  }
+ },
+ "references": {
+  "llamacpp": "llmp-llamacpp-reference:20261103 (v0.6.0 d8123504); geometries ub512/b512 FA on (governing), ub64, ub8, FA off",
+  "tensorfold": "llmp-tensorfold:cb2ebf0-m35-reference (TensorFold cb2ebf05, v0.6.6) via tools/reference/logits_tensorfold.py; BF16 prompt arithmetic, BF16 K/V; geometries chunk 512 (governing), 128, 32",
+  "exl3": "llmp-exl3-reference:20261103 (ExLlamaV3 v1.6.6 bd1f5191) via logits_exl3.py; geometries uncached (governing), --chunk 512, --chunk 64",
+  "vllm": "llmp-vllm-reference:20261103 (vLLM v0.33.0); BF16 K/V, one sequence; geometries max-num-batched-tokens 8192 (governing), 1024, 256"
+ },
+ "native": "llmp-runtime spark-native, F16 K/V, slots 1, prefill chunk 512 (governing); the same artifact served from the slice store",
+ "bound_rule": {
+  "source": "the reference's self-variance: every ordered pair of its geometries above, per key and phase, measured before the native dump of that key and phase is read",
+  "near_tie": 0.5,
+  "max_hard_mismatches": "max(3, 3 x the worst pair's hard mismatches)",
+  "max_mean_abs_nll_diff": "the worst pair's mean |dNLL| + 25%, rounded up at the third significant digit, floor 0.02",
+  "max_abs_ppl_delta_pct": 2.0,
+  "expected_targets": "1023 short, 9215 depth",
+  "files": "bounds-KEY-PHASE.json, written from the variance runs and committed with their SHA-256 before the governing native compare"
+ },
+ "speed": {
+  "comparator": "the same reference engine (llama-server for GGUF, ExLlamaV3's generator for EXL3, vLLM for FP8/NVFP4, TensorFold's engine for MLX), same exact IDs, greedy, no prompt cache",
+  "cells": "8K prefill tok/s and decode tok/s (bench.py speed --depths 8192), aggregate decode at C1/C2/C4 (1,024-ID prompts, 128 tokens)",
+  "bound": "D-085: native >= 0.909 x the reference per cell, 3 repeats, median; --gpu with the page cache dropped per arm, arms alternated"
+ },
+ "decision_tree": {
+  "quality_pass_all_bounds": "the format's quality is qualified; it is served once its speed cells pass (approval row proposed to the orchestrator)",
+  "quality_fail": "first re-check the native dump at chunks 64 and 2048 (native self-variance); if native is outside the reference's variance on the same axis, look for a defect (mapping, fold, encoding) and fix it generically; if none is found, re-gate on quality against an independent truth (BF16 weights: the BF16 checkpoint archived under rule 14, transformers in llmp-hf-reference), passing when native's distance to the truth is at most the reference's distance plus the reference's worst self-pair (rule 11: closer to truth passes); never loosen these bounds",
+  "speed_fail": "keep the format an open plan item with the measured cells; fix generically if within reach (shared component or rank row), measured again under the same bound",
+  "reference_cannot_run": "record the refusal with its log; measure against the BF16 truth instead (same rule as quality_fail)"
+ },
+ "truth_regate": {
+  "written": "2026-11-17, after the q35-4b-nvfp4, q38-27b-mlx and q36-35b-mlx compares failed their bounds and before any truth dump; the prereg's quality_fail branch made concrete",
+  "why": {
+   "q38-27b-mlx, q36-35b-mlx": "TensorFold is batch-invariant: its three geometries are bit-identical (self-variance 0), so the floors (mean 0.02, hard 3) are not a measured variance; the reference cannot exercise the axis",
+   "q35-4b-nvfp4": "llama.cpp v0.6.0's NVFP4 geometries differ from each other by mean |dNLL| 0.19-0.22 and PPL up to 4.4% (6.0% at depth), so its geometry spread is not a usable bound"
+  },
+  "truth": "BF16 weights of the source model in transformers (llmp-hf-reference:20261103, tools/reference/logits_hf.py --dtype bfloat16 --attn default): Qwen/Qwen3.5-4B@851bf6e8, Qwen/Qwen3.8-27B@37561816, Qwen/Qwen3.6-35B-A3B@345d467b (archived for this purpose, rule 14)",
+  "metrics": "logits.py compare of each dump against the truth dump of the same phase: mean |dNLL|, hard mismatches (near tie 0.5) and |PPL delta|",
+  "pass": "for every metric and phase: native's distance to the truth <= the reference's governing-geometry distance to the truth + the reference's worst self-pair on that metric (rule 11: closer to truth passes); the native self-variance (chunks 64, 512, 2048) is recorded beside it",
+  "fail": "look for a defect against the truth's per-position deltas; if none, the format stays an open plan item with its numbers"
+ }
+}

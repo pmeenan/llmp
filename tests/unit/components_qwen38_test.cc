@@ -121,6 +121,12 @@ const std::vector<std::string>& Folds() {
                                               "ssm.a_neg_exp"};
   return folds;
 }
+// The value heads in the checkpoint's key-grouped order: no
+// gdn.value_heads_tiled fold (an import that could not permute them).
+const std::vector<std::string>& GroupedFolds() {
+  static const std::vector<std::string> folds{"norm.plus_one", "ssm.a_neg_exp"};
+  return folds;
+}
 
 struct Step {
   planner::StepShape shape;
@@ -483,6 +489,97 @@ TEST(ComponentsQwen38Test, GatedDeltaNetMatchesItsReference) {
   }
 }
 
+TEST(ComponentsQwen38Test, GatedDeltaNetInGroupedValueHeadOrderMatchesItsReference) {
+  // No gdn.value_heads_tiled fold: value head h reads key head h / 2, q and
+  // k repeated in place before the recurrence.
+  StageFacts facts = kFacts;
+  facts.folds = GroupedFolds();
+  auto in = MakeInstance(Gdn(), facts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const std::array<std::uint64_t, 2> cells{1, 1};
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 5, 0, 256, 5), Seg(3, 3, 0, 256, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 5, 256, 1), Seg(3, 1, 3, 256, 1)}}},
+      {.shape = {.segments = {Seg(0, 2, 6, 256, 2)}}},
+  };
+  for (const Encoding e : {Encoding::kF32, Encoding::kQ8_0}) {
+    SCOPED_TRACE(format::Info(e).name);
+    Compare(*in, GdnFormats(e), cells, steps, kTolerance, kTolerance, {}, kGdnRanges);
+  }
+  const auto g = BuildComponent(*in, steps[0].shape, GdnFormats(Encoding::kF32), cells);
+  ASSERT_TRUE(g) << g.error();
+  EXPECT_EQ(Count(g->step.graph, ir::Op::kRepeat), 4U);  // q and k, two owners
+}
+
+TEST(ComponentsQwen38Test, GroupedValueHeadsComputeWhatTheirTiledPermutationDoes) {
+  // The fold's own definition (HF's key-grouped value heads to llama.cpp's
+  // tiled ones: grouped head g = key head kh * r + i goes to i * k_heads +
+  // kh): the grouped reference over a checkpoint's weights equals the tiled
+  // reference over those weights permuted so, row by row.
+  constexpr std::uint64_t kHk = 2, kHv = 6, kD = 8, kConv = 4, kRows = 5;
+  const auto gdn = C("attention.gdn", {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kD)),
+                                       P("k_heads", I(kHk)), P("v_heads", I(kHv))});
+  StageFacts grouped_facts = kFacts, tiled_facts = kFacts;
+  grouped_facts.folds = GroupedFolds();
+  auto grouped = MakeInstance(gdn, grouped_facts, Site::kLayer, 0, 1);
+  auto tiled = MakeInstance(gdn, tiled_facts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(grouped && tiled);
+  const std::uint64_t r = kHv / kHk, ch = (2 * kHk * kD) + (kHv * kD);
+  const auto to_tiled = [&](std::uint64_t g) { return ((g % r) * kHk) + (g / r); };
+  std::mt19937 rng(11);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  const auto random = [&](std::uint64_t n, float lo, float span) {
+    std::vector<float> v(n);
+    for (float& x : v) x = lo + (span * u(rng));
+    return v;
+  };
+  // qkv, gate, beta, alpha, dt_bias, a, conv, norm, output.
+  std::vector<std::vector<float>> w{random(kWidth * ch, 0.0F, 0.3F),
+                                    random(kWidth * kHv * kD, 0.0F, 0.3F),
+                                    random(kWidth * kHv, 0.0F, 0.3F),
+                                    random(kWidth * kHv, 0.0F, 0.3F),
+                                    random(kHv, 0.0F, 0.5F),
+                                    random(kHv, -0.7F, 0.5F),
+                                    random(kConv * ch, 0.0F, 0.6F),
+                                    random(kD, 1.0F, 0.25F),
+                                    random(kHv * kD * kWidth, 0.0F, 0.3F)};
+  auto t = w;
+  // Rows of `per` values a head (from row `first`), or a row's columns.
+  const auto rows = [&](std::size_t role, std::uint64_t first, std::uint64_t per) {
+    for (std::uint64_t g = 0; g < kHv; ++g)
+      std::copy_n(w[role].begin() + static_cast<std::ptrdiff_t>((first + (g * per))),
+                  static_cast<std::ptrdiff_t>(per),
+                  t[role].begin() + static_cast<std::ptrdiff_t>(first + (to_tiled(g) * per)));
+  };
+  rows(0, 2 * kHk * kD * kWidth, kD * kWidth);  // qkv's value rows
+  rows(1, 0, kD * kWidth);                      // the output gate's rows
+  rows(2, 0, kWidth);
+  rows(3, 0, kWidth);
+  rows(4, 0, 1);
+  rows(5, 0, 1);
+  rows(6, 2 * kHk * kD * kConv, kD * kConv);  // the value channels' taps
+  for (std::uint64_t o = 0; o < kWidth; ++o)  // the output product's columns
+    for (std::uint64_t g = 0; g < kHv; ++g)
+      std::copy_n(w[8].begin() + static_cast<std::ptrdiff_t>((o * kHv * kD) + (g * kD)), kD,
+                  t[8].begin() + static_cast<std::ptrdiff_t>((o * kHv * kD) + (to_tiled(g) * kD)));
+  const std::vector<float> x = random(kWidth * kRows, 0.0F, 2.0F);
+  const auto run = [&](const Instance& in, const std::vector<std::vector<float>>& weights) {
+    RefIO io{.instance = &in};
+    io.weights = weights;
+    io.segments = {{.rows = kRows, .past = 0, .read_cells = kRows, .outputs = kRows}};
+    io.state = {
+        {std::vector<double>((kConv - 1) * ch, 0.0), std::vector<double>(kD * kD * kHv, 0.0)}};
+    io.stream.assign(x.begin(), x.end());
+    const auto ran = in.def->reference(io);
+    EXPECT_TRUE(ran) << (ran ? "" : ran.error());
+    return io.stream;
+  };
+  const std::vector<double> want = run(*tiled, t);
+  const std::vector<double> got = run(*grouped, w);
+  ASSERT_EQ(got.size(), want.size());
+  for (std::size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], want[i], 1e-9) << i;
+}
+
 // Runs a step of `graph` from `state` (by StateRef tensor and segment),
 // returning the state after it and the step's saves' values.
 struct Ran {
@@ -550,14 +647,18 @@ Ran RunStep(const StepGraph& step, const planner::StepShape& shape,
   return out;
 }
 
-TEST(ComponentsQwen38Test, AVerifysCommitLeavesTheStateItsKeptRowsWould) {
+// Under `folds`: the value heads tiled (the gdn.value_heads_tiled fold) or
+// in the checkpoint's key-grouped order.
+void VerifyCommitLeavesTheStateItsKeptRowsWould(const std::vector<std::string>& folds) {
+  StageFacts facts = kFacts;
+  facts.folds = folds;
   // A one-layer stage of a hyper-connected Gated DeltaNet (the n-gram
   // block's commit: TheNgramBlocksCommitLeavesTheStateItsKeptRowsWould),
   // two owners: a prefill, then a verify of 4 and 3 rows
   // whose saves commit the first 2 and 3; the state equals a plain step of
   // those rows bit for bit (the reference executor's arithmetic is a row's
   // whatever the other rows).
-  auto gdn = MakeInstance(Gdn(), kFacts, Site::kLayer, 0, 1);
+  auto gdn = MakeInstance(Gdn(), facts, Site::kLayer, 0, 1);
   ASSERT_TRUE(gdn.has_value());
   const auto formats = GdnFormats(Encoding::kF32);
   std::mt19937 rng(5);
@@ -603,7 +704,7 @@ TEST(ComponentsQwen38Test, AVerifysCommitLeavesTheStateItsKeptRowsWould) {
                                               .width = kWidth,
                                               .mixing = C("residual.hc", {P("mix", N("sigmoid"))})},
                                    .layers = {{.components = {Gdn()}}},
-                                   .folds = Folds()}}};
+                                   .folds = folds}}};
   const auto layout = StageLayout(spec, 0, 64, 8);
   ASSERT_TRUE(layout.has_value()) << layout.error();
   const planner::StepShape kept{.segments = {Seg(0, 2, 6, 256, 0), Seg(1, 3, 3, 256, 0)}};
@@ -638,6 +739,14 @@ TEST(ComponentsQwen38Test, AVerifysCommitLeavesTheStateItsKeptRowsWould) {
   const auto plain_layout = StageLayout(none, 0, 64, 8);
   ASSERT_TRUE(plain_layout.has_value());
   EXPECT_FALSE(BuildCommit(none, 0, kept, {.state = &*plain_layout}));
+}
+
+TEST(ComponentsQwen38Test, AVerifysCommitLeavesTheStateItsKeptRowsWould) {
+  VerifyCommitLeavesTheStateItsKeptRowsWould(Folds());
+}
+
+TEST(ComponentsQwen38Test, AVerifysCommitInGroupedValueHeadOrderLeavesItsKeptRowsState) {
+  VerifyCommitLeavesTheStateItsKeptRowsWould(GroupedFolds());
 }
 
 // ---------------------------------------------------------------- QSA
@@ -1204,7 +1313,7 @@ ComponentRef LogGdn(bool logarithmic) {
   return c;
 }
 
-TEST(ComponentsQwen38Test, LogarithmicARequiresExclusiveARepresentationAndTiledHeads) {
+TEST(ComponentsQwen38Test, LogarithmicARequiresAnExclusiveARepresentation) {
   EXPECT_FALSE(MakeInstance(LogGdn(true), kFacts, Site::kLayer, 0, 1));
   const std::vector<std::string> tiled{"gdn.value_heads_tiled", "norm.plus_one"};
   auto facts = kFacts;
@@ -1212,13 +1321,16 @@ TEST(ComponentsQwen38Test, LogarithmicARequiresExclusiveARepresentationAndTiledH
   EXPECT_TRUE(MakeInstance(LogGdn(true), facts, Site::kLayer, 0, 1));
   EXPECT_FALSE(MakeInstance(Gdn(), facts, Site::kLayer, 0, 1));
   EXPECT_FALSE(MakeInstance(LogGdn(false), facts, Site::kLayer, 0, 1));
+  // Value heads in key-grouped order (no gdn.value_heads_tiled fold) run
+  // either A representation, still exclusive.
   const std::vector<std::string> only_exp{"norm.plus_one", "ssm.a_neg_exp"};
   facts.folds = only_exp;
-  EXPECT_FALSE(MakeInstance(Gdn(), facts, Site::kLayer, 0, 1));
-  EXPECT_FALSE(MakeInstance(LogGdn(false), facts, Site::kLayer, 0, 1));
+  EXPECT_TRUE(MakeInstance(Gdn(), facts, Site::kLayer, 0, 1));
+  EXPECT_TRUE(MakeInstance(LogGdn(false), facts, Site::kLayer, 0, 1));
   EXPECT_FALSE(MakeInstance(LogGdn(true), facts, Site::kLayer, 0, 1));
   facts.folds = {};
-  EXPECT_FALSE(MakeInstance(LogGdn(true), facts, Site::kLayer, 0, 1));
+  EXPECT_TRUE(MakeInstance(LogGdn(true), facts, Site::kLayer, 0, 1));
+  EXPECT_FALSE(MakeInstance(Gdn(), facts, Site::kLayer, 0, 1));
 }
 
 TEST(ComponentsQwen38Test, LogarithmicAIsTransientAndMatchesItsScalarDecay) {
@@ -1630,14 +1742,16 @@ TEST(ComponentsQwen38Test, EveryImportsTensorsMakeOneSpecStructure) {
   EXPECT_EQ((*kinds)[0], (std::vector<std::string>{"hc.mix", "attention.gdn", "hc.combine",
                                                    "hc.mix", "ffn.moe", "hc.combine"}));
   EXPECT_EQ((*kinds)[3][1], "attention.qsa");
-  // Without the importer's folds (a checkpoint read as it is), the gated
-  // delta rule refuses the spec.
+  // Without the importer's folds (a checkpoint read as it is), the spec
+  // declares what the checkpoint holds: the zero-centered norms and log A
+  // as parameters, the value heads in key-grouped order, which the gated
+  // delta rule runs too (F17c).
   spec::Source bare = Sources().modelopt_cutlass;
   bare.folds.clear();
   auto unfolded = TargetSpec(bare, fx::Form::kCutlass);
   ASSERT_TRUE(unfolded.has_value()) << unfolded.error();
   EXPECT_TRUE(unfolded->stages.front().folds.empty());
-  EXPECT_FALSE(ValidateSpec(*unfolded, bare.tensors));
+  EXPECT_TRUE(ValidateSpec(*unfolded, bare.tensors));
 }
 
 TEST(ComponentsQwen38Test, TheStageLayoutsHoldTodaysQwenState) {

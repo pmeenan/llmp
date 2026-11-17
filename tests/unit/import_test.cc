@@ -1616,7 +1616,21 @@ TEST(ImportQuantizationTest, PairsHfBlockFp8WithInverseF32ScaleGrid) {
   };
   EXPECT_EQ(rule({E("m.weight", "F8_E4M3", {5, 5}), E("m.weight_scale_inv", "F32", {3, 2})}),
             Rule::kQuantization);
-  EXPECT_EQ(rule({E("m.weight", "F8_E4M3", {5, 5}), E("m.weight_scale_inv", "F16", {2, 3})}),
+  // BF16 or F16 block scales (Qwen3.8-27B-FP8's) are accepted, stored
+  // narrower than the F32 part they widen to; other dtypes are refused.
+  for (const std::string_view dtype : {"BF16", "F16"}) {
+    const auto narrow =
+        ParseSafetensors(Shard({E("m.weight", "F8_E4M3", {5, 5}),
+                                E("m.weight_scale_inv", std::string(dtype), {2, 3})}),
+                         config);
+    ASSERT_TRUE(narrow) << narrow.error().ToString();
+    const auto& s = Named(*narrow, "m.weight_scale_inv");
+    EXPECT_EQ(s.part, PartRole::kBlockScales);
+    EXPECT_EQ(s.extent.bytes, 12U);
+    EXPECT_EQ(s.scalar_storage, dtype == "BF16" ? Encoding::kBF16 : Encoding::kF16);
+    EXPECT_EQ(SourcePartBytes(s), 12U);
+  }
+  EXPECT_EQ(rule({E("m.weight", "F8_E4M3", {5, 5}), E("m.weight_scale_inv", "U8", {2, 3})}),
             Rule::kQuantization);
   EXPECT_EQ(rule({E("m.weight", "F8_E4M3", {5, 5}), E("m.weight_scale_inv", "F32", {2, 3}),
                   E("m.weight_scale", "F32", {2, 3})}),

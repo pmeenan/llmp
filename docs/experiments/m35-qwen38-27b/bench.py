@@ -218,15 +218,18 @@ def batch(args, ids):
     near = json.loads((HERE / "prereg.json").read_text())["bounds"]["near_tie_margin_nats"]
     most = max(args.cells)
     prompts = [ids[i * STRIDE:i * STRIDE + args.prompt] for i in range(most)]
-    solo = [complete(args.api, args.base, args.model, p, args.gen, probs=True) for p in prompts]
+    # --no-solo (F17): an engine without completion log probabilities (TensorFold's
+    # ID-prompt route) is timed only; its greedy cross-check is not made.
+    solo = [] if args.no_solo else [complete(args.api, args.base, args.model, p, args.gen, probs=True)
+                                    for p in prompts]
     cells = []
     for cell in args.cells:
         wall1, _ = together(args.api, args.base, args.model, prompts[:cell], 1)
         wall, results = together(args.api, args.base, args.model, prompts[:cell], args.gen,
-                                 probs=True)
+                                 probs=not args.no_solo)
         tokens = sum(r["count"] - 1 for r in results)
         greedy = []
-        for i, r in enumerate(results):
+        for i, r in enumerate(results if solo else []):
             mine, ref = r["tokens"], solo[i]["tokens"]
             part = next((k for k in range(min(len(mine), len(ref))) if mine[k] != ref[k]), None)
             if part is None and len(mine) != len(ref):
@@ -243,7 +246,7 @@ def batch(args, ids):
                            "near_tie": part is not None and margin is not None and margin < near})
         row = {"cell": cell, "prefill_wall_s": wall1, "wall_s": wall, "tokens": tokens,
                "decode_tok_s": tokens / (wall - wall1),
-               "greedy_ok": all(g["equal"] or g["near_tie"] for g in greedy),
+               "greedy_ok": all(g["equal"] or g["near_tie"] for g in greedy) if solo else None,
                "greedy": greedy}
         print(json.dumps({k: v for k, v in row.items() if k != "greedy"}), flush=True)
         cells.append(row)
@@ -282,6 +285,8 @@ def main() -> int:
                         help="speed: also a GEN_LONG-token request; decode_slope_tok_s is the "
                              "rate between it and the GEN-token one")
     parser.add_argument("--length", type=int, default=262144 - 64)
+    parser.add_argument("--no-solo", action="store_true",
+                        help="batch: time the cells only, no solo log-probability cross-check")
     parser.add_argument("--ignore-eos", action="store_true",
                         help="llmp: generate GEN tokens past the model's stop tokens (F11-2b)")
     args = parser.parse_args()

@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F17 q38-27b-exl3-4 short: prereg.json bound_rule over the reference's 3 geometries (reference-q38-27b-exl3-4-short-c512.jsonl, reference-q38-27b-exl3-4-short-c64.jsonl, reference-q38-27b-exl3-4-short.jsonl; 6 ordered pairs): worst hard 0, worst mean |dNLL| 0.00528, worst |PPL delta| 0.0224%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 3,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.02
+ }
+}

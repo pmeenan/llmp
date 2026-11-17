@@ -1898,7 +1898,9 @@ TEST(PlannerPatternTest, GdnConvolutionChecksBothNormalizedSlicesAndHistoryTail)
   const auto registry = Registry(std::move(implementations));
   const Policy policy{};
   const SelectionView selection(registry, kDevice, policy, false, false);
-  for (int mutation : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}) {
+  // 11: a verify in the key-grouped value-head order, q and k each also read
+  // by the recurrence's repeat (packed [head, 1, k_heads, n]) after the save's rows.
+  for (int mutation : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
     SCOPED_TRACE(mutation);
     ir::Builder b;
     const TensorId state = b.State(F32({18, 1}), ir::StateRef{});
@@ -1932,12 +1934,15 @@ TEST(PlannerPatternTest, GdnConvolutionChecksBothNormalizedSlicesAndHistoryTail)
       const TensorId v =
           b.Cont(b.View(conv, ir::ShapeOf({2, 2}), {4, 24, 48, 48}, mutation == 8 ? 0 : 16));
       b.Keep(mutation == 9 ? b.Concat(v, both, dim) : b.Concat(both, v, dim));
+      if (mutation == 11)
+        for (const TensorId t : qk)
+          b.Output(b.Repeat(b.Cont(t, ir::ShapeOf({2, 1, 1, 2})), ir::ShapeOf({2, 2, 1, 2})));
     }
     const auto g = Finish(b);
     const MatchContext c(g, selection, nullptr);
-    EXPECT_EQ(fusions::GdnConvMatch(c, g.producer(convolution)).has_value(),
-              mutation == 0 || mutation == 6);
-    if (mutation == 0 || mutation == 6) {
+    const bool matches = mutation == 0 || mutation == 6 || mutation == 11;
+    EXPECT_EQ(fusions::GdnConvMatch(c, g.producer(convolution)).has_value(), matches);
+    if (matches) {
       CheckRegisteredRewrite("gdn_conv", g, registry, true);
       if (mutation == 0) CheckMatcherRewrites("gdn_conv", g, registry);
     }

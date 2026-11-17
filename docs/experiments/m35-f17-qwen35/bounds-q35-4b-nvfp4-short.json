@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F17 q35-4b-nvfp4 short: prereg.json bound_rule over the reference's 4 geometries (reference-q35-4b-nvfp4-short-faoff.jsonl, reference-q35-4b-nvfp4-short-ub64.jsonl, reference-q35-4b-nvfp4-short-ub8.jsonl, reference-q35-4b-nvfp4-short.jsonl; 12 ordered pairs): worst hard 61, worst mean |dNLL| 0.21793, worst |PPL delta| 4.3920%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 183,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.273
+ }
+}

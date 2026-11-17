@@ -304,10 +304,12 @@ TEST(ImportMlxNormalizeTest, NativeMappingRejectsMissingPartAndReadsRecordedFold
     for (const auto& layer : folded->stages[0].layers)
       for (const auto& c : layer.components) EXPECT_EQ(c.Find(flag), nullptr) << fold;
   }
+  // Unpermuted (no fold recorded): the value heads stay in the checkpoint's
+  // key-grouped order, which attention.gdn runs too (F17c).
   f.source.folds.clear();
   auto unpermuted = spec::Synthesize(spec::mappings::Qwen38Mapping(), f.source, f.values);
   ASSERT_TRUE(unpermuted);
-  EXPECT_FALSE(components::ValidateSpec(*unpermuted, f.source.tensors));
+  EXPECT_TRUE(components::ValidateSpec(*unpermuted, f.source.tensors));
 }
 
 TEST(ImportMlxNormalizeTest, UnknownSourceRefusalKeepsSourceOwnership) {
@@ -1228,6 +1230,52 @@ TEST(OrnithNvfp4ModelsTest, Fp8ProjectionsAreSingleBlockAndTheFoldIsPlanned) {
   bool tiled = false;
   for (const auto& f : plan->planned_folds()) tiled = tiled || f.fold == "gdn.value_heads_tiled";
   EXPECT_TRUE(tiled);
+}
+
+// The archived Qwen3.8-27B releases (F17c): where every GDN role's parts
+// permute (ModelOpt's single-block FP8 projections) the value heads are tiled
+// at import; where some do not (EXL3's trellis, the official FP8's 128 x 128
+// blocks, whose BF16 block scales widen to F32) the stage keeps the
+// checkpoint's key-grouped order and records no fold; every spec validates.
+TEST(Qwen38Dense27BModelsTest, ValueHeadOrderFollowsWhatTheEncodingsPermute) {
+  const std::string root = "/mnt/llm/checkpoints/hf/";
+  const std::array<std::pair<std::string_view, bool>, 4> releases{{
+      {"turboderp/Qwen3.8-27B-exl3@113cf7ab958054860e43fb7f3063b1af19171095", false},
+      {"turboderp/Qwen3.8-27B-exl3@86b95530f9d365d90dd24d01a997a8de0cdf6c55", false},
+      {"Qwen/Qwen3.8-27B-FP8@017b9c7af6b5689d5dd426a76e0bc077eb5ca20a", false},
+      {"nvidia/Qwen3.8-27B-NVFP4@482ca0f3832238542f8f5295dde86b5f22711d80", true},
+  }};
+  for (const auto& [release, tiled] : releases) {
+    SCOPED_TRACE(release);
+    const std::filesystem::path path = root + std::string(release);
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+    auto checkpoint = ReadCheckpoint(path);
+    ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+    auto bound = NormalizationBound(*checkpoint);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+    auto valid = components::ValidateSpec(plan->spec(), tables);
+    ASSERT_TRUE(valid) << valid.error();
+    bool planned = false;
+    for (const auto& f : plan->planned_folds())
+      planned = planned || f.fold == "gdn.value_heads_tiled";
+    EXPECT_EQ(planned, tiled);
+    ASSERT_FALSE(plan->spec().stages.empty());
+    EXPECT_EQ(std::ranges::contains(plan->spec().stages[0].folds, "gdn.value_heads_tiled"), tiled);
+    EXPECT_TRUE(std::ranges::contains(plan->spec().stages[0].folds, "ssm.a_neg_exp"));
+    // ModelOpt's NVFP4 linears (the MLPs and the output head) write an
+    // input_scale, which declares them W4A4 (fp4_inputs); nothing else is.
+    std::size_t declared = 0;
+    for (const auto& t : plan->canonical().tensors) {
+      if (t.part != PartRole::kCodes || !t.format.params.fp4_inputs) continue;
+      ++declared;
+      EXPECT_EQ(t.format.encoding, Encoding::kNvfp4) << t.name;
+    }
+    EXPECT_EQ(declared, tiled ? (64U * 3U) + 1U : 0U);
+  }
 }
 
 // The same revision's MTP drafter (`mtp-Qwen3.8-27B-Q4_0.gguf`, llama.cpp's

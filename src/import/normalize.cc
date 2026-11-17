@@ -563,7 +563,7 @@ bool SourceDescriptor(const Tensor& tensor) {
              tensor.part == format::PartRole::kBiases) {
     if (tensor.format.encoding == format::Encoding::kFp8Scaled &&
         tensor.part == format::PartRole::kBlockScales) {
-      if (*physical != format::Encoding::kF32) return false;
+      if (*physical != format::Encoding::kF32 && !tensor.scalar_storage) return false;
       const auto grid = format::Fp8ScaleShapeOf(tensor.format);
       if (!grid) return false;
       expected = *grid;
@@ -760,11 +760,33 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
 // HeadOrdering): a component's source convention groups value heads by key
 // head and its contract orders them as its fold names. Plan one lossless
 // permutation for every encoded part of each role whose declared transform
-// realizes `fold`, then record the fold as a whole.
+// realizes `fold`, then record the fold as a whole. Where a component runs
+// the source order too (HeadOrdering::source_order_runs) and some part of
+// its roles is in an encoding no head permutation moves (an EXL3 trellis, a
+// block-scaled matrix), the whole stage keeps the source order: nothing is
+// permuted and the fold is not recorded.
 std::expected<std::vector<std::uint32_t>, Error> OrderHeads(const spec::Stage& stage,
                                                             std::string_view fold,
                                                             std::vector<TensorAssembly>& outputs) {
   std::vector<std::uint32_t> changed;
+  for (const auto& layer : stage.layers)
+    for (const auto& ref : layer.components) {
+      const auto* def = components::Find(ref.kind, ref.version);
+      if (def == nullptr || def->head_ordering.fold != fold ||
+          !def->head_ordering.source_order_runs)
+        continue;
+      for (const auto& w : ref.weights) {
+        const auto role = components::RoleIndex(*def, w.role);
+        if (!role || def->roles[*role].ordering_fold != fold ||
+            def->roles[*role].import_transform.head_axis == components::HeadAxis::kNone)
+          continue;
+        const auto at = std::ranges::find(outputs, w.tensor, &TensorAssembly::name);
+        if (at == outputs.end()) continue;
+        auto source_format = at->format;
+        if (at->relayout_from) source_format.layout = *at->relayout_from;
+        if (!HeadPermutationPlan::Permutable(source_format)) return changed;
+      }
+    }
   for (const auto& layer : stage.layers)
     for (const auto& ref : layer.components) {
       const auto* def = components::Find(ref.kind, ref.version);
