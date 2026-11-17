@@ -82,13 +82,15 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   2026-10-08 (M3.6):* each big plan item is split into sub-tasks in
   [plan.md](plan.md), and each reviewed sub-task lands as one squashed
   commit; main always builds and passes.
-- **The workstation stays quiet.** It runs latency-sensitive measurements.
-  Locally run only light commands (file edits, version control, rsync/ssh,
+- **Use the workstation when possible (owner, 2026-11-17; was "stays
+  quiet").** Heavy local work runs under `hostlock shared`, which yields to the
+  owner's latency-sensitive measurements. Light commands need no hold (file edits, version control, rsync/ssh,
   grep, quick scripts, `rm`, clang-format on a handful of changed files).
   Anything that keeps cores busy for more than a moment (builds, test suites,
-  linters or formatters over many files, long scripts) runs on a Spark
-  ([below](#long-runs-on-the-sparks)) or, when it needs the Linux host (the
-  `cpu` preset, the discrete GPU), under the owner's shared hold, where
+  linters or formatters over many files, long scripts) runs locally under the
+  owner's shared hold when it can (builds of every preset, CPU, qemu and
+  `gpu-discrete` tests), and on a Spark ([below](#long-runs-on-the-sparks))
+  when it needs GB10, staged models or timing, or is a slice's final check; where
   `hostlock` is installed: `hostlock shared --label "llmp: <what>" --
   <command>`. A command that waits for a measurement is expected; never run
   it without the hold to avoid the wait, and say in the note that it ran
@@ -981,11 +983,13 @@ phrasing; "early stop only on a failed gate"; "staged on spark and copied to spa
 rule 14); "It runs latency-sensitive measurements".
 
 ```
-9. **Hosts: the workstation stays quiet.** It runs latency-sensitive
-   measurements, so locally run only light commands (edits, version control,
-   rsync/ssh, grep, short scripts, clang-format on a few files). Builds, test
-   suites, linters over many files and anything that keeps cores busy run on a
-   Spark through the installed `~/.local/bin/spark-job` (`--gpu` exclusive only for
+9. **Hosts: use the workstation when possible (owner, 2026-11-17; formerly
+   "stays quiet").** Heavy local work runs under `hostlock shared`; light
+   commands need no hold (edits, version control,
+   rsync/ssh, grep, short scripts, clang-format on a few files). Builds of every
+   preset, CPU, qemu and `gpu-discrete` tests and lint run locally under the
+   hold; work that needs GB10, staged models or timing, and each slice's final
+   checks, run on a Spark through the installed `~/.local/bin/spark-job` (`--gpu` exclusive only for
    timing (speed gates, benchmarks, profiles) and for `models` selections that
    load DeepSeek or Qwen3.8, so plain `-L models`; everything else on a GPU,
    quality gates and dumps included, is `--gpu-functional --mem SIZE` at its

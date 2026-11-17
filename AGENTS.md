@@ -211,9 +211,12 @@ review → commit loop, the heavy path, the ground rules in brief.
    only what current or later work uses (docs/workflow-reference.md). No
    archive; unused checkpoints go to the NAS; a worktree with unmerged work is
    listed for the owner, never dropped.
-9. **Hosts: the workstation stays quiet.** Locally only edits, VCS,
-   rsync/ssh, grep, short scripts, clang-format on a few files; heavy work runs
-   on a Spark via `~/.local/bin/spark-job`:
+9. **Hosts: use the workstation when possible (owner, 2026-11-17).** Heavy
+   local work (`native`, `cpu` and `cross` builds, CPU and qemu tests,
+   `gpu-discrete` tests, lint, tool tests) runs under `hostlock shared` and
+   yields to measurements; the Sparks take what needs GB10, staged models or
+   timing, plus each slice's final checks (rule 10), via
+   `~/.local/bin/spark-job`:
    - `--gpu` (exclusive) only for timing (speed gates, benchmarks, profiles)
      and `models` selections loading DeepSeek or Qwen3.8 (so plain `-L
      models`); it drops the page cache first (`--keep-cache` opts out; owner,
@@ -222,8 +225,8 @@ review → commit loop, the heavy path, the ground rules in brief.
      most two; never a build beside timing.
    - Workstation work runs under `hostlock shared --label "llmp: <what>"`,
      waiting its turn. When both Sparks are timing-bound, compile-only checks
-     may run there (owner, 2026-11-12), and the `cross` preset may build there
-     and run on a Spark via `tools/cross-run` (owner, 2026-11-13).
+     may run there (owner, 2026-11-12); the `cross` preset builds here and
+     runs on a Spark via `tools/cross-run` (owner, 2026-11-13).
    - Fail fast (probe first, last failures first, `--stop-on-fail`). No
      `nohup`, no log-marker or `pgrep` polling. Every job has a timeout: 600 s
      default, longer when splitting would repeat a load or long prefill, or the
