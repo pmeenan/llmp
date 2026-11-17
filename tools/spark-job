@@ -12,6 +12,7 @@
     spark-job kill NAME
     spark-job gc [--older-than HOURS]     removes old finished jobs
     spark-job busy                        what runs here: exit 0 free, 1 busy, 3 shared/functional only
+    spark-job report [--hours H] [--json] utilization: idle while work waited, lengths vs --timeout, waits
 
 Run it on the Spark (over ssh from the workstation). `start` launches a
 supervisor in its own session, which runs CMD in a process group of its own
@@ -47,8 +48,9 @@ started, where, by which supervisor), gpu.json (its admission), child.json
 Three classes of job share a host. An exclusive job (--gpu: measurements,
 gate runs, profiles, `timing` tests) runs alone: it waits until no other
 job of any class runs. Shared jobs (--shared: builds, lint, CPU and other
-light tests) run up to $LLMP_JOBS_SHARED at a time (default 2), never
-beside an exclusive job. Functional GPU jobs (--gpu-functional --mem SIZE:
+light tests) run up to $LLMP_JOBS_SHARED at a time (default 6), never
+beside an exclusive job, and only while their expected cores fit (below).
+Functional GPU jobs (--gpu-functional --mem SIZE:
 `models` tests and other functional GPU work that needs memory, not a
 quiet host) never run beside an exclusive job, and run beside shared jobs
 and each other, without a slot, while their memory fits. A job given none
@@ -135,6 +137,36 @@ job between, and it ends by the head's modelled start at the latest.
 Nothing is backfilled when in doubt: an exclusive job waits ahead, a running
 or waiting job has no bound or ticket, or a lost or exclusive job runs.
 
+Expected lengths, deadlines and cores (slice SchedFill, 2026-11-17: both
+Sparks sat idle 11% and 22% of a day while work waited, because declared
+--timeouts run 4 to 20 times the real lengths). `start` estimates a shared or
+functional job from the last EXPECT_SAMPLES finished runs of its kind (its
+class and name up to a trailing number) in .history.jsonl, which every
+supervisor appends to when its job ends and `gc` keeps for HISTORY_DAYS:
+`expected` is the longest length times EXPECT_FACTOR plus EXPECT_PAD (kept
+only below its --timeout), `expected_cores` the most cores it kept busy on
+average times EXPECT_FACTOR. Behind an exclusive head, a job whose --timeout
+does not fit the head's latest start S but whose expected length does is
+backfilled with a deadline S + $LLMP_JOBS_BACKFILL_OVERRUN (default 600s; 0
+turns this off): past it, while an exclusive job it passed still waits, its
+supervisor stops it (timed-out, "backfill deadline"). Such a job counts in
+S at the S it was admitted under, never its --timeout, so S does not grow,
+and the head starts by S plus the overrun, --grace and teardown at the
+latest; it still never runs beside anything. It is used only while every
+waiting shared and functional job runs a supervisor of protocol 2, since an
+older one would read the --timeout as the bound. A waiting candidate ahead
+holds a later backfill back only if it fits a slot, memory and cores now.
+Shared and functional jobs are admitted while their expected cores (a
+shared job without history counts every core, a functional one none) add
+up to at most CPU_OVERCOMMIT times the host's: two unmeasured builds fill
+it, as two slots did, while measured light jobs stack up to the slots.
+Supervisors record the job's CPU seconds and the host's peak memory in use
+and busy cores while it ran (final.json, history); `report` sums up
+utilization: time work waited on an idle host, lengths against --timeout,
+waits, backfills, exclusive time spent on builds, staging or `models` test
+steps, and functional reservations against measured peaks. `start --gpu`
+warns of steps that look like builds, staging or imports.
+
 A waiting job holds no lock, except that the exclusive job at
 the head of the queue holds .gate.lock, which shared jobs pass through
 (a backfilled job does not: the head holds it): copies of this tool from
@@ -180,6 +212,7 @@ import math
 import os
 import pathlib
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -194,7 +227,8 @@ POLL = 0.2  # the supervisor's poll of its child, seconds
 WAIT_POLL = 1.0  # wait's poll of the job, seconds
 GPU_POLL = 1.0  # a waiting supervisor's retry of its admission, seconds
 GPU_NOTE = 60.0  # how often a waiting supervisor logs what it waits for, seconds
-SHARED_DEFAULT = 2  # concurrent shared jobs per host unless $LLMP_JOBS_SHARED says otherwise
+SHARED_DEFAULT = 6  # at most this many shared jobs per host unless $LLMP_JOBS_SHARED says otherwise;
+#                    CPU (cpu_budget) and memory decide how many below it actually run
 BUSY_EXIT = 1  # `busy`: an exclusive job runs, waits or survives, or unattributed GPU work runs
 SHARED_EXIT = 3  # `busy`: only shared or functional jobs run or wait
 OWNER_EXIT = 4  # `start`: the owner already has a waiting exclusive job here
@@ -203,6 +237,19 @@ SHARED_MEM_DEFAULT = 16 * GIB  # a shared job's reservation unless --mem or $LLM
 HEADROOM_DEFAULT = 8 * GIB  # kept free beyond every reservation unless $LLMP_JOBS_MEM_HEADROOM says otherwise
 GRACE_DEFAULT = 10.0  # seconds between SIGTERM and SIGKILL unless --grace says otherwise
 BACKFILL_SLACK = 5.0  # a backfilled job's bound must end this much before the exclusive head's, seconds
+BACKFILL_OVERRUN = 600.0  # how far past the head's latest start an expected-length backfill may run, seconds
+EXPECT_SAMPLES = 5  # finished runs of the same kind an estimate looks at (the latest)
+EXPECT_FACTOR = 1.5  # an expected length is the longest of them times this, plus EXPECT_PAD
+EXPECT_PAD = 120.0  # seconds
+CPU_OVERCOMMIT = 2.0  # shared and functional jobs' expected cores may add up to this many times the host's
+CORES_FLOOR = 2.0  # the fewest expected cores a measured shared job counts
+SAMPLE_EVERY = 5.0  # how often a supervisor samples the host's memory and CPU use, seconds
+PROTOCOL = 2  # job.json's `protocol`: 2 knows expected lengths, backfill deadlines and CPU budgets
+HISTORY_DAYS = 14.0  # how long .history.jsonl keeps a finished job's line
+MODELS_STEP_RE = re.compile(r"-L\s*['\"]?models\b")
+# Steps that hold an exclusive window without needing it (build, prepare, stage, import, copies).
+PREP_STEP_RE = re.compile(r"tools/build\b|mise\S* run (build|prepare|stage|archive)\b|\bninja\b|cmake --build|"
+                          r"tools/refbuild (build|export)|\brsync\b|llmp[ _-]?import\b")
 
 
 # ---------------------------------------------------------------- state files
@@ -222,6 +269,119 @@ def shared_slots() -> int:
     if not value.isdigit() or int(value) < 1:
         sys.exit(f"spark-job: LLMP_JOBS_SHARED={value!r} is not a positive whole number")
     return int(value)
+
+
+def cpu_count() -> int:
+    """The host's cores ($LLMP_JOBS_CPUS for tests)."""
+    value = os.environ.get("LLMP_JOBS_CPUS")
+    return int(value) if value and value.isdigit() and int(value) > 0 else (os.cpu_count() or 1)
+
+
+def cpu_budget() -> float:
+    """How many expected cores the admitted shared and functional jobs may add up to."""
+    return cpu_count() * CPU_OVERCOMMIT
+
+
+def job_cores(info: dict) -> float:
+    """The cores a shared or functional job is expected to keep busy (estimate()): its measured use
+    from history, else every core for a shared job (two unknown builds fill the budget, as two
+    slots did) and none for a functional one (GPU work, which never took a slot)."""
+    cores = info.get("expected_cores")
+    if isinstance(cores, (int, float)) and math.isfinite(cores) and cores >= 0:
+        return float(cores)
+    return float(cpu_count()) if job_class(info) == "shared" else 0.0
+
+
+def history_path(root: pathlib.Path) -> pathlib.Path:
+    return root / ".history.jsonl"
+
+
+def history_key(name: str) -> str:
+    """Jobs of one kind share a name up to a trailing number (q35c4-t1, q35c4-t2)."""
+    return re.sub(r"\d+$", "", name)
+
+
+def job_history(root: pathlib.Path) -> list[dict]:
+    """Every finished job's record: .history.jsonl (kept HISTORY_DAYS) and the finished job
+    directories not in it yet, oldest end first; each has name, class, admitted, end, state,
+    timeout, and where measured cpu_seconds, host_peak_used, host_cpu_peak."""
+    rows, seen = [], set()
+    try:
+        lines = history_path(root).read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("name"):
+            rows.append(row)
+            seen.add((row["name"], row.get("admitted")))
+    if root.is_dir():
+        for directory in root.iterdir():
+            final = read_json(directory / "final.json") if directory.is_dir() else None
+            job = read_json(directory / "job.json") if final else None
+            if not job:
+                continue
+            row = history_row(job, read_json(directory / "gpu.json") or {}, final,
+                              (read_json(directory / "steps.json") or {}).get("steps"))
+            if (row["name"], row.get("admitted")) not in seen:
+                rows.append(row)
+    return sorted(rows, key=lambda r: r.get("end") or 0.0)
+
+
+def history_row(job: dict, gpu: dict, final: dict, steps: list | None = None) -> dict:
+    row = {k: job.get(k) for k in ("name", "class", "ticket", "start", "timeout", "mem", "expected",
+                                    "expected_cores")}
+    row.update({k: final.get(k) for k in ("state", "end", "cpu_seconds", "host_peak_used", "host_cpu_peak",
+                                          "reason")})
+    row["class"] = job_class(job)
+    row["admitted"] = gpu.get("acquired")
+    row["backfill"] = bool(gpu.get("backfill"))
+    if steps and row["class"] == "exclusive":  # time spent on preparation inside the exclusive window
+        row["prep_seconds"] = round(sum((s.get("end") or 0) - (s.get("start") or 0) for s in steps
+                                        if s.get("start") and s.get("end") and PREP_STEP_RE.search(s["cmd"])), 3)
+        # Functional `models` tests (not timing) inside the exclusive window: rule 9 keeps DeepSeek and
+        # Qwen3.8 selections exclusive for their memory, so this shows what that costs.
+        row["models_seconds"] = round(sum((s.get("end") or 0) - (s.get("start") or 0) for s in steps
+                                          if s.get("start") and s.get("end") and MODELS_STEP_RE.search(s["cmd"])), 3)
+    return row
+
+
+def estimate(root: pathlib.Path, name: str, cls: str | None, timeout: float | None) -> dict:
+    """What a job of this kind (class and history_key) took the last EXPECT_SAMPLES times it ran
+    to the end (done or failed; a timed-out run counts as its --timeout, a killed one not at all):
+    `expected`, the longest length times EXPECT_FACTOR plus EXPECT_PAD, kept only when below its
+    --timeout, and `expected_cores`, the most cores on average times EXPECT_FACTOR (shared and
+    functional jobs). None of either without history; then the declared values rule."""
+    if cls not in ("shared", "functional"):
+        return {}
+    key = history_key(name)
+
+    def number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    # A failed run may have stopped early (a missing file), so it says nothing of the real length;
+    # a timed-out one counts as its --timeout, and only with one.
+    runs = [r for r in job_history(root) if r.get("class") == cls and history_key(str(r.get("name") or "")) == key
+            and number(r.get("admitted")) and number(r.get("end")) and r["end"] >= r["admitted"]
+            and (r.get("state") == "done" or (r.get("state") == "timed-out" and number(r.get("timeout"))))]
+    runs = runs[-EXPECT_SAMPLES:]
+    if not runs:
+        return {}
+    lengths = [r["timeout"] if r["state"] == "timed-out" else r["end"] - r["admitted"] for r in runs]
+    out = {"expected_from": f"{len(runs)} run(s) of {key}*"}
+    expected = max(lengths) * EXPECT_FACTOR + EXPECT_PAD
+    if timeout and expected < timeout:
+        out["expected"] = round(expected, 1)
+    cores = [r["cpu_seconds"] / max(1.0, r["end"] - r["admitted"]) for r in runs if number(r.get("cpu_seconds"))]
+    if len(cores) == len(runs):  # every run measured (a run from before protocol 2 was not)
+        # Work outside the job's reaped descendants (containers, daemons) is not counted, so a shared
+        # job counts at least CORES_FLOOR.
+        least = CORES_FLOOR if cls == "shared" else 0.0
+        out["expected_cores"] = round(min(float(cpu_count()), max(least, max(cores) * EXPECT_FACTOR)), 2)
+    return out
 
 
 def parse_size(text: str) -> int | None:
@@ -491,16 +651,20 @@ def teardown_bound(info: dict) -> float:
     return POLL + grace + 2 * DOCKER_TIMEOUT
 
 
-def head_bound(infos: list[dict]) -> tuple[float | None, str]:
+def head_bound(infos: list[dict], head: dict | None = None) -> tuple[float | None, str]:
     """When the exclusive job at the head of the queue starts at the latest, without backfill.
 
     The head is held only by jobs admitted before it, so it starts once the
     last of them has ended, and their supervisors end them by their bounds
-    (end_bound): the latest of those bounds is its latest start. Returns it
-    with a text, or None and why there is none: nothing runs (the head is
-    about to start), an exclusive job runs (nothing runs beside it), or a
-    running job has no bound (no --timeout, or a lost supervisor's surviving
-    process group, which nothing will stop).
+    (end_bound): the latest of those bounds is its latest start. A job
+    backfilled ahead of `head` by its expected length counts with the latest
+    start it was admitted under (its record's head_starts_by), not its
+    --timeout: its supervisor stops it BACKFILL_OVERRUN past that while an
+    exclusive job it passed waits, so backfills never move this moment later.
+    Returns it with a text, or None and why there is none: nothing runs (the
+    head is about to start), an exclusive job runs (nothing runs beside it),
+    or a running job has no bound (no --timeout, or a lost supervisor's
+    surviving process group, which nothing will stop).
     """
     running = [i for i in infos if job_class(i) and (
         (i["state"] == "running" and i.get("admitted") is not None)
@@ -514,6 +678,10 @@ def head_bound(infos: list[dict]) -> tuple[float | None, str]:
         if info["state"] == "lost":
             return None, f"{info['name']}'s supervisor is lost, so nothing bounds its process group"
         end = end_bound(info)
+        fill = info.get("backfill") or {}
+        if head is not None and fill.get("deadline") and isinstance(fill.get("head_starts_by"), (int, float)) \
+                and precedes(head, info):
+            end = min(end, fill["head_starts_by"]) if end is not None else fill["head_starts_by"]
         if end is None:
             return None, f"{info['name']} runs without a --timeout"
         ends.append((end, info["name"]))
@@ -521,28 +689,69 @@ def head_bound(infos: list[dict]) -> tuple[float | None, str]:
     return end, f"{stamp(end)}, when {name}'s --timeout and --grace run out"
 
 
+def overrun() -> float:
+    """BACKFILL_OVERRUN, or $LLMP_JOBS_BACKFILL_OVERRUN seconds (0 turns expected-length backfill off)."""
+    try:
+        value = float(os.environ.get("LLMP_JOBS_BACKFILL_OVERRUN", BACKFILL_OVERRUN))
+    except ValueError:
+        return BACKFILL_OVERRUN
+    return value if math.isfinite(value) and value >= 0 else BACKFILL_OVERRUN
+
+
+def host_capacity() -> tuple[int, int, int]:
+    """(MemTotal, bytes in use, headroom), as memory_room counts them."""
+    total, available = meminfo()
+    return total, total - available, env_size("LLMP_JOBS_MEM_HEADROOM", HEADROOM_DEFAULT)
+
+
+def room_now(job: dict, infos: list[dict], slots: int, capacity: tuple[int, int, int],
+             cpu: float | None = None) -> bool:
+    """Whether the waiting job would fit now beside the jobs holding memory: a shared slot, its
+    memory (memory_room's rule) and its expected cores (job_cores, within cpu_budget)."""
+    holders = [i for i in infos if holds_memory(i)]
+    total, used, headroom = capacity
+    committed = max(sum(job_mem(i) for i in holders), used)
+    if holders and committed + job_mem(job) + headroom > total:
+        return False
+    if job_class(job) == "shared" and sum(job_class(i) == "shared" for i in holders) >= slots:
+        return False
+    busy = sum(job_cores(i) for i in holders)
+    return not busy or busy + job_cores(job) <= (cpu_budget() if cpu is None else cpu)
+
+
 def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float, slots: int | None = None,
                       capacity: tuple[int, int, int] | None = None) -> tuple[dict | None, str]:
     """Whether the waiting job `me` may be admitted now ahead of the waiting jobs `ahead`.
 
-    `me` holds its name, class, ticket, timeout and grace; `ahead` is every
-    waiting job before it, in queue order; `infos` every unfinished job.
-    Returns the backfill record, or None and why not. A shared or
-    functional job is backfilled only when
+    `me` holds its name, class, ticket, timeout and grace (and `expected`, its
+    expected length, if estimate() found one); `ahead` is every waiting job
+    before it, in queue order; `infos` every unfinished job. Returns the
+    backfill record, or None and why not. A shared or functional job is
+    backfilled only when
       - the head of the queue is an exclusive job with a ticket, so the
         jobs that hold it are the running ones, admitted before it;
       - those all have bounds (head_bound): the head's latest start S;
-      - this job's own bound, counted from now, plus the longest its
+      - either this job's own bound, counted from now, plus the longest its
         supervisor may hold its locks after it (teardown_bound: a stopped
         group's leftovers, container removal) is at least BACKFILL_SLACK
         before S: so it has released its locks, at the latest, when the
-        head would have started at the latest without it; and
-      - no waiting job between the head and this one is itself a backfill
-        candidate (every one with a ticket and a bound within S), so
-        backfills keep their arrival order among themselves.
-    Admissions behind the head are only backfills, each ending within S, and
-    S only shrinks as jobs end, so no stream of backfills ever pushes the
-    head past the latest start it had when it reached the head.
+        head would have started at the latest without it;
+      - or its expected length (from history) ends BACKFILL_SLACK before S,
+        every waiting shared or functional job runs a supervisor that knows
+        deadlines (protocol 2), and the record carries a deadline S plus
+        overrun(): past it, while an exclusive job it passed still waits,
+        its supervisor stops it (state timed-out). So the head starts by S
+        plus the overrun, its --grace and teardown at the latest;
+      - and no waiting job between the head and this one is itself a
+        backfill candidate that fits a slot, memory and cores now (room_now),
+        so backfills keep their arrival order among themselves, and a big job
+        waiting for memory does not hold the small ones behind it.
+    Admissions behind the head are only backfills, each ending (or stopped)
+    by S (plus the overrun), and S never moves later as they are admitted
+    (head_bound counts an expected-length backfill at the S it was admitted
+    under) and moves earlier as jobs end, so no stream of backfills pushes
+    the head past the latest start it had when it reached the head, plus
+    the overrun.
 
     When the head is a shared or functional job waiting for a slot or memory,
     resource_backfill decides instead (`slots` and `capacity`, the host's
@@ -557,30 +766,60 @@ def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float,
         return None, f"the head of the queue, {waiter_text(head)}, is not a ticketed exclusive job"
     if any(i.get("ticket") is None for i in ahead):
         return None, "a job ahead waits under the protocol from before tickets"
-    bound, why = head_bound(infos)
+    bound, why = head_bound(infos, head)
     if bound is None:
         return None, why
-    mine = end_bound(me, at)
-    if mine is None:
-        return None, f"it has no --timeout, and {head['name']} starts by {why}"
-    mine += teardown_bound(me)
-    if mine + BACKFILL_SLACK > bound:
-        return None, (f"its --timeout, --grace and teardown would end it by {stamp(mine)}, after "
-                      f"{head['name']} starts at the latest ({why})")
+    old = [i["name"] for i in infos + [me] if i is me or is_waiting(i)
+           if job_class(i) in ("shared", "functional") and (i.get("protocol") or 1) < PROTOCOL]
+    by_expected = overrun() > 0 and not old
+
+    def fits(job: dict) -> tuple[str | None, float | None]:
+        """("declared" or "expected", when it ends), or (None, None)."""
+        declared = end_bound(job, at)
+        if declared is not None and declared + teardown_bound(job) + BACKFILL_SLACK <= bound:
+            return "declared", declared + teardown_bound(job)
+        expected = job.get("expected")
+        if by_expected and isinstance(expected, (int, float)) and math.isfinite(expected) and expected > 0 \
+                and at + expected + BACKFILL_SLACK <= bound:
+            return "expected", at + expected
+        return None, None
+
+    how, ends = fits(me)
+    if how is None:
+        mine = end_bound(me, at)
+        if mine is None:
+            return None, f"it has no --timeout, and {head['name']} starts by {why}"
+        text = (f"its --timeout, --grace and teardown would end it by {stamp(mine + teardown_bound(me))}, after "
+                f"{head['name']} starts at the latest ({why})")
+        if isinstance(me.get("expected"), (int, float)):
+            text += (f"; its expected length ({span(me['expected'])}) does not fit either" if by_expected else
+                     f"; expected lengths are off ({'jobs from an older spark-job wait: ' + ', '.join(old) if old else 'overrun 0'})")
+        return None, text
+    slots = shared_slots() if slots is None else slots
+    capacity = capacity or host_capacity()
     for other in ahead[1:]:
-        theirs = end_bound(other, at)
-        if job_class(other) in ("shared", "functional") and theirs is not None \
-                and theirs + teardown_bound(other) + BACKFILL_SLACK <= bound:
+        if job_class(other) in ("shared", "functional") and fits(other)[0] \
+                and room_now(other, infos, slots, capacity):
             return None, f"{waiter_text(other)} is backfilled first, as it arrived first"
-    return {"ahead_of": head["name"], "ahead_of_ticket": head.get("ticket"), "ends_by": round(mine, 3),
-            "head_starts_by": round(bound, 3), "passed": [i["name"] for i in ahead],
-            "reason": (f"ends by {stamp(mine)} at the latest, before {head['name']} "
-                       f"(exclusive, ticket {head.get('ticket')}) could start ({why})")}, ""
+    record = {"ahead_of": head["name"], "ahead_of_ticket": head.get("ticket"), "ends_by": round(ends, 3),
+              "head_starts_by": round(bound, 3), "passed": [i["name"] for i in ahead]}
+    if how == "declared":
+        record["reason"] = (f"ends by {stamp(ends)} at the latest, before {head['name']} "
+                            f"(exclusive, ticket {head.get('ticket')}) could start ({why})")
+    else:
+        record["deadline"] = round(bound + overrun(), 3)
+        record["expected"] = me["expected"]
+        record["reason"] = (f"expected to end by {stamp(ends)} ({me.get('expected_from') or 'history'}), before "
+                            f"{head['name']} (exclusive, ticket {head.get('ticket')}) could start ({why}); "
+                            f"stopped at {stamp(record['deadline'])} if it still runs while an exclusive job "
+                            "it passed waits")
+    return record, ""
 
 
-def running_holders(infos: list[dict]) -> tuple[list[tuple[float, bool, int]] | None, str]:
-    """The admitted shared and functional jobs as (bound, uses a slot, reserved bytes), or None and why
-    the future is unknown: an exclusive job runs, or a job has no bound or a lost supervisor's group survives."""
+def running_holders(infos: list[dict]) -> tuple[list[tuple[float, bool, int, float]] | None, str]:
+    """The admitted shared and functional jobs as (bound, uses a slot, reserved bytes, expected cores), or
+    None and why the future is unknown: an exclusive job runs, or a job has no bound or a lost
+    supervisor's group survives."""
     holders = []
     for info in infos:
         cls = job_class(info)
@@ -594,34 +833,39 @@ def running_holders(infos: list[dict]) -> tuple[list[tuple[float, bool, int]] | 
         end = end_bound(info)
         if end is None:
             return None, f"{info['name']} runs without a --timeout"
-        holders.append((end, cls == "shared", job_mem(info)))
+        holders.append((end, cls == "shared", job_mem(info), job_cores(info)))
     return holders, ""
 
 
-def fifo_starts(holders: list[tuple[float, bool, int]], jobs: list[dict], at: float, slots: int,
-                capacity: tuple[int, int, int]) -> list[float] | None:
+def fifo_starts(holders: list[tuple], jobs: list[dict], at: float, slots: int,
+                capacity: tuple[int, int, int], cpu: float | None = None) -> list[float] | None:
     """When each job would start, in order and none before the one ahead of it, as the holders end.
 
-    A job starts at the first moment (now or when a holder ends) with a free slot (shared jobs) and
+    A job starts at the first moment (now or when a holder ends) with a free slot (shared jobs),
     memory (memory_room's rule: reservations, plus the host's actual use now, and its headroom; an
-    empty host admits any need), and then holds both until its own bound. Holders' bounds are the
+    empty host admits any need) and cores (job_cores within `cpu`, default cpu_budget), and then
+    holds them until its own bound. Holders are (bound, slot, bytes[, cores]); their bounds are the
     earliest they may release, so a start is never later than the real one: both sides of a
     comparison use the same model. None if a job has no bound.
     """
     total, used, headroom = capacity
-    holders, starts, prev = list(holders), [], at
+    cpu = cpu_budget() if cpu is None else cpu
+    holders = [tuple(h) + (0.0,) * (4 - len(h)) for h in holders]
+    starts, prev = [], at
     for job in jobs:
         length = end_bound(job, 0.0)
         if length is None:
             return None
-        slot, need = job_class(job) == "shared", job_mem(job)
-        for t in sorted({prev} | {end for end, _, _ in holders if end > prev}):
+        slot, need, cores = job_class(job) == "shared", job_mem(job), job_cores(job)
+        for t in sorted({prev} | {h[0] for h in holders if h[0] > prev}):
             active = [h for h in holders if h[0] > t]
             committed = max(sum(h[2] for h in active), used if t <= at else 0)
+            busy = sum(h[3] for h in active)
             if (not slot or sum(h[1] for h in active) < slots) \
-                    and (not active or committed + need + headroom <= total):
+                    and (not active or committed + need + headroom <= total) \
+                    and (not busy or busy + cores <= cpu):
                 starts.append(t)
-                holders.append((t + length, slot, need))
+                holders.append((t + length, slot, need, cores))
                 prev = t
                 break
     return starts
@@ -657,15 +901,13 @@ def resource_backfill(me: dict, ahead: list[dict], infos: list[dict], at: float,
             slots = min(slots, int(job.get("shared_slots") or slots))
         except (TypeError, ValueError):
             pass
-    if capacity is None:
-        total, available = meminfo()
-        capacity = (total, total - available, env_size("LLMP_JOBS_MEM_HEADROOM", HEADROOM_DEFAULT))
+    capacity = capacity or host_capacity()
     mine = end_bound(me, at)
     if mine is None:
         return None, "it has no --timeout"
     mine += teardown_bound(me) + BACKFILL_SLACK
     before = fifo_starts(holders, ahead, at, slots, capacity)
-    after = fifo_starts(holders + [(mine, job_class(me) == "shared", job_mem(me))], ahead, at, slots, capacity)
+    after = fifo_starts(holders + [(mine, job_class(me) == "shared", job_mem(me), job_cores(me))], ahead, at, slots, capacity)
     if before is None or after is None:
         return None, "a job ahead has no --timeout"
     for job, start0, start1 in zip(ahead, before, after):
@@ -727,12 +969,13 @@ class Admission:
 
     def __init__(self, root: pathlib.Path, cls: str, slots: int, ticket: int | None,
                  name: str | None = None, start: float | None = None, mem: int | None = None,
-                 timeout: float | None = None, grace: float | None = None):
+                 timeout: float | None = None, grace: float | None = None, estimate: dict | None = None):
         self.root, self.cls, self.slots = root, cls, slots
         self.mem = job_mem({"class": cls, "mem": mem})  # a shared or functional job's reservation
-        self.memory = None  # why memory refused it at the last try, if it did
+        self.memory = None  # why memory or cores refused it at the last try, if they did
         self.me = {"name": name or "", "ticket": ticket, "start": start or time.time(), "class": cls,
-                   "timeout": timeout, "grace": GRACE_DEFAULT if grace is None else grace, "mem": mem}
+                   "timeout": timeout, "grace": GRACE_DEFAULT if grace is None else grace, "mem": mem,
+                   "protocol": PROTOCOL, **(estimate or {})}
         self.backfill = None  # the backfill record if the last try admitted the job by backfill
         self.no_backfill = None  # why the last try did not backfill it, if jobs waited ahead
         self.fill_fd = None  # .backfill.lock, held from a backfill's decision until it is recorded
@@ -858,11 +1101,22 @@ class Admission:
         return False
 
     def _memory_fits(self) -> bool:
-        """Every job admitted before this one has recorded it (ticket order), so its reservation counts."""
+        """Every job admitted before this one has recorded it (ticket order), so its reservation counts.
+
+        Cores too: the admitted shared and functional jobs' expected cores (job_cores) plus this
+        one's stay within cpu_budget, unless none of them is expected to use any."""
         fits, detail = memory_room(self.root, self.mem, self.me["name"])
         if not fits:
             self.memory = detail
-        return fits
+            return False
+        holders = [i for i in scan_jobs(self.root, unfinished=True)
+                   if i["name"] != self.me["name"] and holds_memory(i)]
+        busy, mine = sum(job_cores(i) for i in holders), job_cores(self.me)
+        if busy and busy + mine > cpu_budget():
+            self.memory = (f"cores: expects {mine:g} with {busy:g} expected by {len(holders)} job(s), "
+                           f"beyond {cpu_budget():g} ({cpu_count()} cores x {CPU_OVERCOMMIT:g})")
+            return False
+        return True
 
     def _take_slot(self, lost: list[dict]) -> bool:
         """Takes the lowest free slot if fewer than this job's count of slots are taken.
@@ -1283,6 +1537,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                       f"{', '.join(map(waiter_text, queued))}; start the next once it runs, "
                       "or put back-to-back blocks in one job's --steps", file=sys.stderr)
                 return OWNER_EXIT
+        # Expected length and cores from earlier runs of its kind (the record it replaces included).
+        guess = estimate(root, args.name, cls, args.timeout)
         if job_dir.exists():
             info = job_state(job_dir)
             if info["state"] in ("starting", "running", "remote") or info.get("orphans"):
@@ -1296,7 +1552,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         started = now()
         if args.no_wait:  # admit here, so the refusal is immediate; the supervisor inherits the locks
             admission = Admission(root, cls, slots, ticket, args.name, started, mem,
-                                  args.timeout, args.grace)
+                                  args.timeout, args.grace, guess)
             if not admission.try_admit():
                 admission.close()
                 what = {"exclusive": "the GPU is held by", "shared": "no shared slot:"}.get(
@@ -1320,7 +1576,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                "grace": args.grace, "stop_on_fail": args.stop_on_fail, "start": started,
                "umask": caller_umask | 0o022, "keep_cache": args.keep_cache,
                "lock_fds": list(admission.fds()) if admission else None,
-               "lock_slot": admission.slot if admission else None}
+               "lock_slot": admission.slot if admission else None, "protocol": PROTOCOL, **guess}
         if steps:
             write_json(job_dir / "steps.json", {"steps": [{"cmd": s, "state": "pending"} for s in steps]})
         if admission:  # admitted already: so `status`, `busy` and refusals say so before the supervisor does
@@ -1340,6 +1596,13 @@ def cmd_start(args: argparse.Namespace) -> int:
         # once the job reads as admitted and running to the next backfill's decision.
         if admission:
             admission.close()
+    if cls == "exclusive":
+        prep = [c for c in (steps or [shlex.join(command)]) if PREP_STEP_RE.search(c)]
+        if prep:  # owner, 2026-11-17: minimize exclusive time
+            print(f"spark-job: warning: {len(prep)} step(s) look like builds, staging, imports or copies, which "
+                  "hold the whole host while they run (first: "
+                  f"{prep[0][:120]}); run them as a --shared job and start this one after it",
+                  file=sys.stderr)
     print(f"started {args.name} (supervisor pid {sup.pid}{', ' + cls if cls else ''}"
           f"{f', ticket {ticket}' if ticket is not None else ''}); log {log}")
     if admission and admission.backfill:
@@ -1360,6 +1623,11 @@ class Supervisor:
         self.admitted = None  # when the job was admitted, as gpu.json records it
         self.lock_fds = ()  # held, never closed, until this process ends
         self.scope = None  # the memory scope prefix, once probed
+        self.fill = None  # the backfill record, once admitted by backfill
+        self.fill_checked = 0.0  # when the backfill deadline's waiting jobs were last looked at (monotonic)
+        self.sampled = 0.0  # when the host was last sampled (monotonic)
+        self.cpu_last = None  # /proc/stat's (busy, total) jiffies at the last sample
+        self.peaks = {}  # host_peak_used (bytes) and host_cpu_peak (cores) while the job ran
 
     def start_clock(self) -> None:
         """The --timeout counts from the admission recorded in gpu.json (`start --no-wait` records it
@@ -1403,7 +1671,9 @@ class Supervisor:
         else:
             admission = Admission(root, cls, self.job.get("shared_slots") or SHARED_DEFAULT, ticket,
                                   self.job["name"], self.job.get("start"), self.job.get("mem"),
-                                  self.job.get("timeout"), self.job.get("grace"))
+                                  self.job.get("timeout"), self.job.get("grace"),
+                                  {k: self.job[k] for k in ("expected", "expected_cores", "expected_from")
+                                   if self.job.get(k) is not None})
             began = time.monotonic()
             last_note = None
             while not admission.try_admit():
@@ -1429,6 +1699,7 @@ class Supervisor:
             acquired = None
         if backfill:
             self.note(f"backfilled ahead of {backfill['ahead_of']}: {backfill['reason']}")
+            self.fill = backfill
         if not isinstance(acquired, (int, float)) or not math.isfinite(acquired):
             acquired = now()
         self.admitted = acquired
@@ -1453,7 +1724,46 @@ class Supervisor:
             return {"state": "killed", "reason": self.stop_reason}
         if self.deadline and time.monotonic() > self.deadline:
             return {"state": "timed-out", "reason": f"the job's --timeout of {self.job['timeout']}s"}
-        return None
+        return self.past_fill_deadline()
+
+    def past_fill_deadline(self) -> dict | None:
+        """An expected-length backfill past its deadline while an exclusive job it passed still waits."""
+        deadline = (self.fill or {}).get("deadline")
+        if not deadline or time.time() <= deadline or time.monotonic() - self.fill_checked < 5.0:
+            return None
+        self.fill_checked = time.monotonic()
+        me = {"name": self.job["name"], "ticket": self.job.get("ticket"), "start": self.job.get("start")}
+        passed = [i for i in scan_jobs(self.dir.parent, unfinished=True) if i["name"] != me["name"]
+                  and is_waiting(i) and job_class(i) == "exclusive" and precedes(i, me)]
+        if not passed:
+            self.fill = None  # nothing it passed waits any more (later jobs never precede it)
+            return None
+        return {"state": "timed-out", "reason": (
+            f"backfill deadline {stamp(deadline)}: admitted ahead of {self.fill.get('ahead_of')} by its expected "
+            f"length ({span(self.fill.get('expected') or 0)}), it ran past the head's latest start plus "
+            f"{span(overrun())} while {passed[0]['name']} waits; start it again (its history now knows it is longer)")}
+
+    def sample(self) -> None:
+        """Peaks of the host's memory in use and busy cores while the job runs (an upper bound on its own)."""
+        if time.monotonic() - self.sampled < SAMPLE_EVERY:
+            return
+        self.sampled = time.monotonic()
+        try:
+            total, available = meminfo()
+            self.peaks["host_peak_used"] = max(self.peaks.get("host_peak_used", 0), total - available)
+            fields = [int(x) for x in pathlib.Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
+            busy, all_ = sum(fields) - fields[3] - (fields[4] if len(fields) > 4 else 0), sum(fields)
+            if self.cpu_last and all_ > self.cpu_last[1]:
+                cores = cpu_count() * (busy - self.cpu_last[0]) / (all_ - self.cpu_last[1])
+                self.peaks["host_cpu_peak"] = round(max(self.peaks.get("host_cpu_peak", 0.0), cores), 2)
+            self.cpu_last = (busy, all_)
+        except (OSError, ValueError, KeyError, IndexError):
+            pass
+
+    def measurements(self) -> dict:
+        """The job's CPU seconds (its reaped descendants') and the host's peaks while it ran."""
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return {"cpu_seconds": round(usage.ru_utime + usage.ru_stime, 2), **self.peaks}
 
     def memory_scope(self) -> list[str]:
         """The prefix that holds a step to its declared --mem, or [] (and a note) where it cannot.
@@ -1507,6 +1817,7 @@ class Supervisor:
         write_json(self.dir / "child.json", {"pid": proc.pid, "pgid": proc.pid})
         outcome = None
         while proc.poll() is None:
+            self.sample()
             outcome = self.job_stop()
             if not outcome and step_timeout and time.monotonic() - started > step_timeout:
                 outcome = {"state": "timed-out", "reason": f"the --step-timeout of {step_timeout}s"}
@@ -1586,6 +1897,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, sup.on_signal)
         final = sup.run()
+        if sup.admitted:
+            final.update(sup.measurements())
     except BaseException as e:  # the supervisor's own failure is recorded too, never left as a hang
         child = read_json(job_dir / "child.json") or {}
         if group_alive(child.get("pgid")):
@@ -1594,7 +1907,25 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         final = {"state": "failed", "rc": None, "reason": f"supervisor error: {e!r}"}
     final.update(end=now(), supervisor_pid=os.getpid())
     write_json(job_dir / "final.json", final)
+    record_history(job_dir, final)
     return 0
+
+
+def record_history(job_dir: pathlib.Path, final: dict) -> None:
+    """Appends the finished job's line to .history.jsonl (one O_APPEND write), which outlives `gc`."""
+    job = read_json(job_dir / "job.json")
+    if not job or not job_class(job):
+        return
+    row = history_row(job, read_json(job_dir / "gpu.json") or {}, final,
+                      (read_json(job_dir / "steps.json") or {}).get("steps"))
+    try:
+        fd = os.open(history_path(job_dir.parent), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(row, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- queries
@@ -1745,13 +2076,158 @@ def cmd_gc(args: argparse.Namespace) -> int:
     if not root.is_dir():
         return 0
     cutoff = time.time() - args.older_than * 3600
+    seen = set()  # the jobs .history.jsonl has a line for (not the directories job_history adds)
+    try:
+        for line in history_path(root).read_text().splitlines():
+            try:
+                row = json.loads(line)
+                seen.add((row["name"], row.get("admitted")))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    except OSError:
+        pass
     for job_dir in sorted(d for d in root.iterdir() if d.is_dir()):
         info = job_state(job_dir)
         ended = info.get("end") or info.get("start", time.time())
         if info["state"] in FINAL_STATES + ("lost",) and not info.get("orphans") and ended < cutoff:
             print(f"removing {info['name']} ({describe(info)}, ended {span(time.time() - ended)} ago)")
             if not args.dry_run:
+                if (info["name"], info.get("admitted")) not in seen:  # its history outlives it
+                    record_history(job_dir, read_json(job_dir / "final.json") or {"state": info["state"]})
                 shutil.rmtree(job_dir)
+    if not args.dry_run:
+        trim_history(root)
+    return 0
+
+
+def trim_history(root: pathlib.Path) -> None:
+    """Drops .history.jsonl lines that ended over HISTORY_DAYS ago (a line appended meanwhile may be lost)."""
+    path = history_path(root)
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    cutoff = time.time() - HISTORY_DAYS * 86400
+    keep = []
+    for line in lines:
+        try:
+            if float(json.loads(line).get("end") or 0) >= cutoff:
+                keep.append(line)
+        except (ValueError, AttributeError, TypeError):
+            continue
+    if len(keep) < len(lines):
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text("".join(f"{line}\n" for line in keep))
+            os.replace(tmp, path)
+        except OSError as e:
+            tmp.unlink(missing_ok=True)
+            print(f"spark-job gc: history not trimmed: {e}", file=sys.stderr)
+
+
+def quantile(values: list[float], q: float) -> float | None:
+    values = sorted(values)
+    return values[min(len(values) - 1, int(q * len(values)))] if values else None
+
+
+def utilization(rows: list[dict], live: list[dict], since: float, until: float) -> dict:
+    """Over [since, until]: how long work waited, waited on an idle host, or waited beside a free
+    shared slot; per class lengths against --timeout and waits; exclusive time spent on preparation;
+    functional reservations against the host's peak use. rows: job_history(); live: unfinished jobs."""
+    def sane(r: dict) -> bool:
+        return all(r.get(k) is None or (isinstance(r[k], (int, float)) and math.isfinite(r[k]))
+                   for k in ("start", "admitted", "end", "timeout", "prep_seconds", "models_seconds", "mem",
+                             "host_peak_used"))
+    jobs = [dict(r) for r in rows if sane(r) and (r.get("end") or 0) >= since and r.get("class")]
+    for info in live:
+        if job_class(info) and info["state"] == "running":
+            jobs.append({"name": info["name"], "class": job_class(info), "start": info.get("start"),
+                         "admitted": info.get("admitted"), "end": None, "timeout": info.get("timeout")})
+    edges = {since, until}
+    for j in jobs:
+        edges.update(t for t in (j.get("start"), j.get("admitted"), j.get("end")) if t and since < t < until)
+    edges = sorted(edges)
+    out = {"since": since, "until": until, "hours": round((until - since) / 3600, 2)}
+    acc = dict.fromkeys(("waiting", "idle_waiting", "free_slot_waiting", "exclusive_running"), 0.0)
+    for a, b in zip(edges, edges[1:]):
+        mid = (a + b) / 2
+
+        def running(j):
+            return j.get("admitted") and j["admitted"] <= mid < (j.get("end") or until)
+        run = [j for j in jobs if running(j)]
+        wait = [j for j in jobs if (j.get("start") or mid) <= mid and not running(j)
+                and (j.get("admitted") or j.get("end") or until) > mid]
+        exclusive = any(j["class"] == "exclusive" for j in run)
+        acc["exclusive_running"] += (b - a) * exclusive
+        if wait:
+            acc["waiting"] += b - a
+            acc["idle_waiting"] += (b - a) * (not run)
+            if not exclusive and sum(j["class"] == "shared" for j in run) < 2 \
+                    and any(j["class"] in ("shared", "functional") for j in wait):
+                acc["free_slot_waiting"] += b - a
+    out.update({k: round(v / 3600, 2) for k, v in acc.items()})
+    total = max(1.0, until - since)
+    out["idle_waiting_fraction"] = round(acc["idle_waiting"] / total, 3)
+    out["free_slot_waiting_fraction"] = round(acc["free_slot_waiting"] / total, 3)
+    classes = {}
+    for cls in ("exclusive", "shared", "functional"):
+        done = [j for j in jobs if j["class"] == cls and j.get("admitted") and j.get("end")
+                and j.get("state") in ("done", "failed", "timed-out")]
+        lengths = [j["end"] - j["admitted"] for j in done]
+        ratios = [(j["end"] - j["admitted"]) / j["timeout"] for j in done if j.get("timeout")]
+        waits = [j["admitted"] - j["start"] for j in done if j.get("start")]
+        classes[cls] = {"jobs": len(done), "length_p50_min": round((quantile(lengths, .5) or 0) / 60, 1),
+                        "length_p90_min": round((quantile(lengths, .9) or 0) / 60, 1),
+                        "length_over_timeout_p50": round(quantile(ratios, .5) or 0, 2),
+                        "length_over_timeout_p90": round(quantile(ratios, .9) or 0, 2),
+                        "wait_p50_min": round((quantile(waits, .5) or 0) / 60, 1),
+                        "wait_p90_min": round((quantile(waits, .9) or 0) / 60, 1),
+                        "backfilled": sum(bool(j.get("backfill")) for j in done),
+                        "deadline_stops": sum("backfill deadline" in (j.get("reason") or "") for j in done)}
+    exclusive = [j for j in jobs if j["class"] == "exclusive" and j.get("admitted") and j.get("end")]
+    held = sum(j["end"] - j["admitted"] for j in exclusive)
+    prep = sum(j.get("prep_seconds") or 0 for j in exclusive)
+    models = sum(j.get("models_seconds") or 0 for j in exclusive)
+    classes["exclusive"].update(held_hours=round(held / 3600, 2), prep_hours=round(prep / 3600, 2),
+                                prep_fraction=round(prep / held, 3) if held else 0.0,
+                                models_hours=round(models / 3600, 2),
+                                models_fraction=round(models / held, 3) if held else 0.0)
+    fn = [j for j in jobs if j["class"] == "functional" and j.get("mem") and j.get("host_peak_used")]
+    classes["functional"]["peak_over_reservation"] = sorted(
+        ((j["name"], round(j["host_peak_used"] / j["mem"], 2), size_text(j["mem"])) for j in fn),
+        key=lambda x: x[1])[:5]
+    out["classes"] = classes
+    return out
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    root = jobs_root()
+    until = time.time()
+    rows = job_history(root)
+    since = max(until - args.hours * 3600, min((r.get("start") or until for r in rows), default=until))
+    rep = utilization(rows, scan_jobs(root, unfinished=True), since, until)
+    if args.json:
+        print(json.dumps(rep, indent=1))
+        return 0
+    pct = lambda h: f"{h:.1f} h ({100 * h / max(rep['hours'], 1e-9):.0f}%)"  # noqa: E731
+    print(f"{socket.gethostname()}: last {rep['hours']:.1f} h (records from {stamp(since)})")
+    print(f"  work waiting {pct(rep['waiting'])}; idle while work waited {pct(rep['idle_waiting'])}; "
+          f"a shared or functional job waited with fewer than 2 shared running and no exclusive job "
+          f"{pct(rep['free_slot_waiting'])}; exclusive {pct(rep['exclusive_running'])}")
+    for cls, c in rep["classes"].items():
+        line = (f"  {cls:10s} {c['jobs']:3d} jobs; length p50 {c['length_p50_min']}m p90 {c['length_p90_min']}m, "
+                f"length/--timeout p50 {c['length_over_timeout_p50']} p90 {c['length_over_timeout_p90']}; "
+                f"wait p50 {c['wait_p50_min']}m p90 {c['wait_p90_min']}m; backfilled {c['backfilled']}, "
+                f"deadline stops {c['deadline_stops']}")
+        if cls == "exclusive":
+            line += (f"; held {c['held_hours']} h, of which build/stage/import steps {c['prep_hours']} h "
+                     f"({100 * c['prep_fraction']:.0f}%), `models` test steps {c['models_hours']} h "
+                     f"({100 * c['models_fraction']:.0f}%)")
+        print(line)
+    low = rep["classes"]["functional"]["peak_over_reservation"]
+    if low:
+        print("  functional reservations vs the host's peak use while they ran (lowest): "
+              + ", ".join(f"{n} {r:.2f} of {m}" for n, r, m in low))
     return 0
 
 
@@ -1801,9 +2277,10 @@ def cmd_busy(args: argparse.Namespace) -> int:
             head = ("; later jobs that delay no waiting job (by their --timeout bounds) may be backfilled" if holders is not None
                     else f"; no backfill: {why}")
         if info.get("queue_position") == 1 and job_class(info) == "exclusive":
-            bound, why = head_bound([i for i in infos if i["state"] in ("running", "lost")])
-            head = (f"; starts by {why} at the latest; later shared and functional jobs whose --timeout "
-                    "ends before then are backfilled" if bound else f"; no backfill: {why}")
+            bound, why = head_bound([i for i in infos if i["state"] in ("running", "lost")], info)
+            head = (f"; starts by {why} at the latest; later shared and functional jobs whose --timeout, "
+                    "or expected length from history, ends before then are backfilled" if bound
+                    else f"; no backfill: {why}")
         print(f"{job_class(info)} job {info['name']} waiting for {what} for {span(time.time() - since)}"
               f" (#{info.get('queue_position')} in the queue, ticket {ticket}; cwd {info['cwd']}){head}")
     if others:
@@ -1855,7 +2332,7 @@ def cmd_busy(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="spark-job", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="action", required=True,
-                                metavar="{start,status,wait,tail,kill,gc,busy}")
+                                metavar="{start,status,wait,tail,kill,gc,busy,report}")
     p = sub.add_parser("start", help="run CMD (or a queue of steps) detached under a supervisor")
     p.add_argument("--name", required=True)
     p.add_argument("--timeout", type=float,
@@ -1926,6 +2403,13 @@ def main() -> int:
                                     "memory reserved; exit 0 free, 1 busy (an exclusive job or unattributed "
                                     "GPU work), 3 only shared or functional jobs")
     p.set_defaults(func=cmd_busy)
+    p = sub.add_parser("report", help="utilization from the job records: time work waited on an idle host or "
+                                      "beside a free slot, lengths against --timeout, waits, backfills, "
+                                      "exclusive time spent on builds or staging, functional reservations "
+                                      "against measured peaks")
+    p.add_argument("--hours", type=float, default=48.0)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_report)
     args = parser.parse_args()
     return args.func(args)
 

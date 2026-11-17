@@ -303,11 +303,11 @@ class SparkJobTest(unittest.TestCase):
         busy = self.run_tool("busy")
         self.assertEqual(busy.returncode, 1)
         self.assertIn("exclusive job gpu running", busy.stdout)
-        self.assertIn(": busy (exclusive: 1 running, 0 waiting; shared: 0 of 2 running", busy.stdout)
+        self.assertIn(": busy (exclusive: 1 running, 0 waiting; shared: 0 of 6 running", busy.stdout)
         self.run_tool("kill", "gpu")
         free = self.run_tool("busy")
         self.assertEqual(free.returncode, 0, free.stdout)
-        self.assertIn(": free (exclusive: 0 running, 0 waiting; shared: 0 of 2 running", free.stdout)
+        self.assertIn(": free (exclusive: 0 running, 0 waiting; shared: 0 of 6 running", free.stdout)
         self.assertEqual(self.run_tool("gc", "--older-than", "1").stdout, "")  # too recent
         self.run_tool("gc", "--older-than", "0")
         self.assertFalse((self.tmp / "jobs" / "gpu").exists())
@@ -486,7 +486,7 @@ class SparkJobTest(unittest.TestCase):
         self.assertIn("no shared slot", refused.stderr)
         busy = self.run_tool("busy")
         self.assertEqual(busy.returncode, 3, busy.stdout)
-        self.assertIn(": shared (exclusive: 0 running, 0 waiting; shared: 2 of 2 running, 1 waiting",
+        self.assertIn(": shared (exclusive: 0 running, 0 waiting; shared: 2 of 6 running, 1 waiting",
                       busy.stdout)
         self.assertIn("shared job three waiting for a shared slot", busy.stdout)
         self.assertEqual(self.marks(), [])
@@ -510,7 +510,7 @@ class SparkJobTest(unittest.TestCase):
         self.wait_for(lambda: self.state("later").get("gpu_waiting"))
         busy = self.run_tool("busy")
         self.assertEqual(busy.returncode, 1, busy.stdout)
-        self.assertIn(": busy (exclusive: 0 running, 1 waiting; shared: 1 of 2 running, 1 waiting",
+        self.assertIn(": busy (exclusive: 0 running, 1 waiting; shared: 1 of 6 running, 1 waiting",
                       busy.stdout)
         time.sleep(1.5)  # a few admission rounds: neither may start
         self.assertEqual(self.marks(), ["build-start"])
@@ -1059,7 +1059,7 @@ class SparkJobTest(unittest.TestCase):
         self.assertEqual(waiting, [name for name, _, _ in order])
         self.assertIn("shared job s1 waiting for a shared slot", busy.stdout)
         self.assertIn("(#1 in the queue, ticket 2;", busy.stdout)
-        self.assertIn("exclusive: 1 running, 2 waiting; shared: 0 of 2 running, 4 waiting", busy.stdout)
+        self.assertIn("exclusive: 1 running, 2 waiting; shared: 0 of 6 running, 4 waiting", busy.stdout)
         time.sleep(1.5)  # a few admission rounds: nothing starts beside the exclusive job
         self.assertEqual(self.marks(), [])
         release.touch()
@@ -1072,6 +1072,9 @@ class SparkJobTest(unittest.TestCase):
         self.assertEqual(sorted(marks[6:8]), ["s2-end", "s3-end"])
         self.assertEqual(marks[8:], ["e2-start", "e2-end", "s4-start", "s4-end"])
         admitted = [self.state(name)["admitted"] for name, _, _ in order]
+        # s2 and s3 start together: s3 may be resource-backfilled a poll before s2, since it delays
+        # nothing s2 needs (slice backfill); no job overtakes one outside its pair.
+        admitted[2:4] = sorted(admitted[2:4])
         self.assertEqual(admitted, sorted(admitted))
         self.assertIn("waiting ahead in arrival order: s1 (shared, ticket 2)",
                       pathlib.Path(self.state("e1")["log"]).read_text())
@@ -1218,7 +1221,10 @@ class SparkJobTest(unittest.TestCase):
         release.touch()
         self.assertEqual(self.wait("next")[0].returncode, 0)
         self.assertEqual(self.wait("build")[0].returncode, 0)
-        self.assertEqual(self.marks()[:3], ["big-start", "big-end", "next-start"])
+        # Once big ends both fit: build may be resource-backfilled a poll before next (it delays nothing).
+        self.assertEqual(self.marks()[:2], ["big-start", "big-end"])
+        marks = self.marks()
+        self.assertGreater(min(marks.index("build-start"), marks.index("next-start")), marks.index("big-end"))
         log = pathlib.Path(self.state("next")["log"]).read_text()
         self.assertIn("memory: needs 70.0G with 60.0G of 128.0G committed (60.0G reserved by 1 job(s)", log)
 
@@ -1742,6 +1748,156 @@ class SparkJobTest(unittest.TestCase):
         n = runpy.run_path(str(TOOL))["drop_files"]([root, self.tmp / "absent"], limit=30)
         self.assertEqual(n, 2 + (1 if os.geteuid() == 0 else 0))
 
+    # ------------------------------------------------------------ SchedFill (2026-11-17)
+
+    def test_the_2026_11_17_spark_scenario_backfills_a_build_by_its_expected_length(self):
+        # A 24G functional job ends by 25 minutes from now at the latest; an exclusive job waits; a
+        # build with --timeout 3600 that took 5 minutes before (expected 5 x 1.5 + 2 = 9.5 minutes)
+        # waits behind it. Its --timeout does not fit; its expected length does.
+        make, root = self.admission()
+        self.running_record("fn", "functional", 1, time.time() - 1490, 3000 - 10, mem=24 << 30, protocol=2)
+        self.record("gate", "exclusive", 2, timeout=600, protocol=2)
+        self.record("bt", "shared", 3, timeout=3600, protocol=2, expected=570.0)
+        bt = make("shared", ticket=3, name="bt", timeout=3600)
+        bt.me.update(expected=570.0, protocol=2)
+        self.assertTrue(bt.try_admit(), bt.no_backfill)
+        fill = bt.backfill
+        bound = time.time() - 1490 + 3000  # its --timeout and --grace
+        self.assertAlmostEqual(fill["head_starts_by"], bound, delta=5)
+        self.assertAlmostEqual(fill["deadline"], bound + 600, delta=5)
+        self.assertLessEqual(fill["ends_by"] + 5, fill["head_starts_by"])
+        self.assertIn("expected to end by", fill["reason"])
+        write_atomic(root / "bt" / "gpu.json", {"acquired": time.time(), "slot": bt.slot, "ticket": 3,
+                                                "backfill": fill})
+        bt.recorded()
+        # The head's latest start does not move later for it, though its --timeout runs past it.
+        tool = runpy.run_path(str(TOOL))
+        infos = tool["scan_jobs"](root, unfinished=True)
+        head = next(i for i in infos if i["name"] == "gate")
+        self.assertAlmostEqual(tool["head_bound"](infos, head)[0], fill["head_starts_by"], delta=0.01)
+        bt.close()
+        # Without history, or while a job from an older spark-job waits, the --timeout rules.
+        shutil.rmtree(root / "bt")
+        self.record("plain", "shared", 4, timeout=3600, protocol=2)
+        plain = make("shared", ticket=4, name="plain", timeout=3600)
+        self.assertFalse(plain.try_admit())
+        self.assertIn("would end it by", plain.no_backfill)
+        self.record("old", "shared", 5, timeout=3600)  # no protocol: an older supervisor
+        self.record("bt2", "shared", 6, timeout=3600, protocol=2, expected=570.0)
+        bt2 = make("shared", ticket=6, name="bt2", timeout=3600)
+        bt2.me.update(expected=570.0)
+        self.assertFalse(bt2.try_admit())
+        self.assertIn("expected lengths are off", bt2.no_backfill)
+        self.assertIn("old", bt2.no_backfill)
+
+    def test_the_2026_11_17_spark_b_scenario_a_job_waiting_for_memory_holds_no_backfill_behind_it(self):
+        # A 90G functional job runs for 3 hours; an exclusive job waits; a 48G shared job that fits the
+        # head's latest start but not the memory waited first, and held four 16G builds behind it.
+        self.set_memory(total_gib=121.7, available_gib=70)
+        make, root = self.admission()
+        self.running_record("ref", "functional", 1, time.time(), 3 * 3600, mem=90 << 30)
+        self.record("gate", "exclusive", 2, timeout=600)
+        self.record("big", "shared", 3, timeout=6000, mem=48 << 30)
+        self.record("build", "shared", 4, timeout=3600)
+        big = make("shared", ticket=3, name="big", mem=48 << 30, timeout=6000)
+        build = make("shared", ticket=4, name="build", timeout=3600)
+        self.assertFalse(big.try_admit())
+        self.assertEqual(big.no_backfill, "no free slot or memory for it")
+        self.assertTrue(build.try_admit(), build.no_backfill)
+        self.assertEqual(build.backfill["passed"], ["gate", "big"])
+
+    def test_cores_limit_how_many_shared_jobs_run(self):
+        # 4 cores, so 8 expected cores at most: two builds without history (4 each) fill them; a job
+        # measured at 1 core does not fit beside them, but fits beside one of them.
+        os.environ["LLMP_JOBS_CPUS"] = "4"
+        self.addCleanup(os.environ.pop, "LLMP_JOBS_CPUS", None)
+        make, root = self.admission()
+        a, b = make("shared", slots=6, ticket=1, name="a"), make("shared", slots=6, ticket=2, name="b")
+        self.assertTrue(a.try_admit())
+        self.running_record("a", "shared", 1, time.time(), 600)
+        self.assertTrue(b.try_admit())
+        self.running_record("b", "shared", 2, time.time(), 600)
+        light = make("shared", slots=6, ticket=3, name="light")
+        light.me["expected_cores"] = 1.0
+        self.assertFalse(light.try_admit())
+        self.assertIn("cores: expects 1", light.memory)
+        b.close()
+        shutil.rmtree(root / "b")
+        self.assertTrue(light.try_admit(), light.memory)
+        self.running_record("light", "shared", 3, time.time(), 600, expected_cores=1.0)
+        third = make("shared", slots=6, ticket=4, name="third")
+        third.me["expected_cores"] = 2.0
+        self.assertTrue(third.try_admit(), third.memory)  # 4 + 1 + 2 <= 8: three shared jobs
+
+    def test_estimate_from_history_and_history_outlives_gc(self):
+        tool = runpy.run_path(str(TOOL))
+        root = self.tmp / "jobs"
+        root.mkdir()
+        t = time.time() - 3600
+        lines = [{"name": "x-t1", "class": "shared", "admitted": t, "end": t + 100, "state": "done", "timeout": 900,
+                  "cpu_seconds": 400.0},
+                 {"name": "x-t2", "class": "shared", "admitted": t, "end": t + 200, "state": "done", "timeout": 900,
+                  "cpu_seconds": 200.0},
+                 {"name": "x-t5", "class": "shared", "admitted": t, "end": t + 2, "state": "failed", "timeout": 900},
+                 {"name": "x-t6", "class": "shared", "admitted": t, "end": t + 9, "state": "timed-out", "timeout": None},
+                 {"name": "x-t7", "class": "shared", "admitted": "odd", "end": t + 9, "state": "done"},
+                 {"name": "x-t3", "class": "shared", "admitted": t, "end": t + 5, "state": "killed", "timeout": 900},
+                 {"name": "x-t4", "class": "functional", "admitted": t, "end": t + 800, "state": "done"},
+                 {"name": "y-t1", "class": "shared", "admitted": t, "end": t + 50, "state": "done", "timeout": 900}]
+        (root / ".history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines) + "junk\n")
+        os.environ["LLMP_JOBS_CPUS"] = "20"
+        self.addCleanup(os.environ.pop, "LLMP_JOBS_CPUS", None)
+        guess = tool["estimate"](root, "x-t9", "shared", 3600)
+        self.assertEqual(guess["expected"], 200 * 1.5 + 120)
+        self.assertEqual(guess["expected_cores"], 6.0)  # 4 cores on average, x 1.5
+        self.assertNotIn("expected", tool["estimate"](root, "x-t9", "shared", 300))  # not below its --timeout
+        self.assertEqual(tool["estimate"](root, "z", "shared", 3600), {})
+        self.assertEqual(tool["estimate"](root, "x-t9", "exclusive", 3600), {})
+        # A finished job's line is appended when it ends, and kept when gc removes its directory.
+        self.start("hist-1", "--shared", "--timeout", "60", "--", "true")
+        self.wait("hist-1")
+        rows = [json.loads(line) for line in (root / ".history.jsonl").read_text().splitlines()[-1:]]
+        self.assertEqual((rows[0]["name"], rows[0]["state"], rows[0]["class"]), ("hist-1", "done", "shared"))
+        self.assertIn("cpu_seconds", rows[0])
+        self.assertEqual(self.state("hist-1")["protocol"], 2)
+        self.assertEqual(self.run_tool("gc", "--older-than", "0").returncode, 0)
+        self.assertFalse((root / "hist-1").exists())
+        self.assertEqual(sum('"hist-1"' in line for line in (root / ".history.jsonl").read_text().splitlines()), 1)
+        # A finished job without a line (a supervisor killed after final.json, or an older tool) gets one.
+        old = self.record("old-1", "shared", 7, timeout=60)
+        write_atomic(old / "gpu.json", {"acquired": t, "ticket": 7})
+        write_atomic(old / "final.json", {"state": "done", "end": t + 30})
+        self.assertEqual(self.run_tool("gc", "--older-than", "0").returncode, 0)
+        self.assertFalse(old.exists())
+        self.assertIn('"old-1"', (root / ".history.jsonl").read_text())
+        report = self.run_tool("report", "--json")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertGreaterEqual(json.loads(report.stdout)["classes"]["shared"]["jobs"], 1)
+
+    def test_a_backfill_past_its_deadline_is_stopped_while_the_job_it_passed_waits(self):
+        tool = runpy.run_path(str(TOOL))
+        root = self.tmp / "jobs"
+        self.record("gate", "exclusive", 2, timeout=600)
+        job_dir = self.record("bt", "shared", 3, timeout=3600, grace=10.0, steps_file=None)
+        sup = tool["Supervisor"](job_dir)
+        self.addCleanup(sup.log.close)
+        sup.fill = {"deadline": time.time() - 1, "ahead_of": "gate", "expected": 570.0}
+        stop = sup.job_stop()
+        self.assertEqual(stop["state"], "timed-out")
+        self.assertIn("backfill deadline", stop["reason"])
+        sup.fill_checked = 0.0
+        shutil.rmtree(root / "gate")  # what it passed has started (or gone): it runs on
+        self.assertIsNone(sup.job_stop())
+        self.assertIsNone(sup.fill)
+
+    def test_an_exclusive_job_with_build_steps_is_warned(self):
+        result = self.run_tool("start", "--name", "g", "--gpu", "--timeout", "60", "--",
+                               "bash", "-c", "echo tools/build build spark-native")
+        self.started.append("g")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("look like builds", result.stderr)
+        self.wait("g")
+
 
 class BackfillSimulationTest(unittest.TestCase):
     """The admission rule driven over simulated time: no stream of shared jobs delays the head."""
@@ -1897,6 +2053,46 @@ class BackfillSimulationTest(unittest.TestCase):
         # From 10 s: --timeout 60, --grace 10, then the supervisor's teardown.
         self.assertAlmostEqual(record["ends_by"], 80.0 + self.tool["teardown_bound"](me), places=3)
         self.assertEqual(record["head_starts_by"], 3610.0)
+
+    def test_expected_length_backfills_delay_the_head_at_most_by_the_overrun(self):
+        # The blocker may run 1500 s; jobs (--timeout 3600, expected 300 s) arrive every 60 s and either
+        # take 300 s or never end. Admitted by expected length, each is stopped at the head's latest
+        # start plus the overrun while the head waits, so the head starts by then plus grace and teardown,
+        # and the latest start never grows as they are admitted.
+        decide, teardown = self.tool["backfill_decision"], self.tool["teardown_bound"]
+        overrun = self.tool["BACKFILL_OVERRUN"]
+        cap = (128 << 30, 0, 8 << 30)
+        for real in (300.0, float("inf")):
+            blocker = self.job("blocker", "functional", 1, 1490.0, admitted=0.0)
+            blocker.update(mem=24 << 30, protocol=2)
+            head = dict(self.job("head", "exclusive", 2, 600.0), protocol=2)
+            running, waiting, filled, bounds = [(blocker, 1500.0)], [], 0, set()
+            for step in range(6000):
+                at = float(step)
+                # A supervisor stops its job past the deadline while the head waits.
+                running = [(j, min(e, (j.get("backfill") or {}).get("deadline", e) + j["grace"] + teardown(j)))
+                           for j, e in running]
+                running = [(j, e) for j, e in running if e > at]
+                if not running:
+                    break
+                if step % 60 == 0:
+                    waiting.append(dict(self.job(f"s{step}", "shared", 10 + step, 3600.0), expected=300.0,
+                                        protocol=2))
+                for job in list(waiting):
+                    if len(running) >= 6:
+                        break
+                    infos = [j for j, _ in running] + [head] + waiting
+                    ahead = [head] + [w for w in waiting if w["ticket"] < job["ticket"]]
+                    record, _ = decide(job, ahead, infos, at, 6, cap)
+                    if record:
+                        waiting.remove(job)
+                        job.update(admitted=at, backfill=record)
+                        running.append((job, at + real))
+                        bounds.add(record["head_starts_by"])
+                        filled += 1
+            self.assertGreater(filled, 3)
+            self.assertEqual(bounds, {1500.0})
+            self.assertLessEqual(at, 1500.0 + overrun + 10.0 + teardown({"grace": 10.0}) + 1, real)
 
 
 if __name__ == "__main__":

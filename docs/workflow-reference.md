@@ -589,9 +589,14 @@ not a second time from the internet.
   - `--shared`: builds, lint, and every other test, GPU tests included:
     `mise run build -- spark-native --locked`, or
     `mise run test -- spark-native --locked -- -LE 'models|timing'`.
-    Up to `$LLMP_JOBS_SHARED` (default 2) shared jobs run at once on a
+    Up to `$LLMP_JOBS_SHARED` (default 6) shared jobs run at once on a
     host, never beside an exclusive job, and each also needs its `--mem`
-    (default 16G, reserved but enforced only when given) to fit as above.
+    (default 16G, reserved but enforced only when given) to fit as above
+    and its expected cores to fit: the admitted shared and functional
+    jobs' expected cores add up to at most twice the host's (a shared
+    job without history counts every core, a functional one none; slice
+    SchedFill, 2026-11-17), so two unmeasured builds fill a Spark as two
+    slots did, while measured light jobs stack up to the slot count.
 
   The per-slice check set is therefore two jobs: the build and
   `-LE 'models|timing'` as `--shared`, then
@@ -672,7 +677,32 @@ not a second time from the internet.
   running holder, and starts only move earlier as jobs end. Real memory use
   above the reservations (a `--shared` job without `--mem` reserves 16G
   but is not capped) is the one thing the model does not see, so give
-  builds that use more a `--mem`. `status` and `busy` mark a backfilled job and give its bound and
+  builds that use more a `--mem`. **Expected-length backfill** (slice
+  SchedFill, 2026-11-17, after both Sparks sat idle 11% and 22% of a day
+  while work waited: real lengths are a median 2–16% of the declared
+  `--timeout`). `start` estimates a shared or functional job from the last
+  five finished runs of its kind (class, and name up to a trailing number:
+  `q35c4-t1`, `q35c4-t2`) in the history every supervisor appends to
+  (`.history.jsonl`, kept 14 days through `gc`): the longest length × 1.5
+  + 2 minutes. Behind an exclusive head whose latest start is S, a job
+  whose `--timeout` does not fit but whose expected length does is
+  backfilled with a deadline S + 10 minutes (`$LLMP_JOBS_BACKFILL_OVERRUN`
+  seconds; 0 turns it off): past it, while an exclusive job it passed
+  still waits, its supervisor stops it as `timed-out` ("backfill
+  deadline"; start it again, its history now knows it is longer). It
+  counts in S at the S it was admitted under, so S never grows, and the
+  head starts at most 10 minutes plus `--grace` and teardown past S;
+  nothing ever runs beside it. Name repeated jobs consistently so they
+  have history. A waiting candidate ahead holds a later backfill back only
+  if it fits a slot, memory and cores now (2026-11-17: a 48G job waiting
+  for memory held four 16G builds behind it). `spark-job report [--hours
+  48]` sums up utilization from the records: time work waited on an idle
+  host or beside a free slot, lengths against `--timeout`, waits,
+  backfills and deadline stops, exclusive time spent on build, staging or
+  `models` test steps, and functional reservations against the host's
+  measured peak use while they ran. `start --gpu` warns of steps that look
+  like builds, staging or imports: run those as a `--shared` job and start
+  the exclusive one after it (`spark-job wait` from the workstation). `status` and `busy` mark a backfilled job and give its bound and
   the head's; `busy` gives the head's latest start or why nothing is
   backfilled, and a waiting job's log and a `--no-wait` refusal say why
   it was not. (Until T1's tool is deployed on a host, its installed tool still
