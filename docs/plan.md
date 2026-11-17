@@ -326,7 +326,7 @@ D1, D2 and T9 landed; details in the audit above):
       0.1855-0.1877 against the 0.194 bound at 4.10 bpw, 0.4785-0.4803 against 0.485 at 2.54 bpw);
       the matched check failed in all 16 cells and the orchestrator ruled it an agreement check
       ([ruling](experiments/m35-d2f2-moe-experts/README.md#orchestrator-ruling-2026-11-15)).
-      Speed exceptions: **D2f-2b** (done), **D2f-2c**.
+      Open speed items: **D2f-2b** (done), **D2f-2c**.
 - [x] **D2f-2** (2026-11-15) the decode MoE (1-8 rows) is one fused routed-experts node (ExLlamaV3's
       `exl3_moe_coop`): decode 1.29-2.40x over per projection (C1/C2/C4, 512-8,192 deep), both
       rates, ranges apart; same plan and bits at 64+ rows
@@ -337,7 +337,7 @@ D1, D2 and T9 landed; details in the audit above):
       crossover) on the GB10; verify plans keep the per-pair product. Gemma 4 26B-A4B EXL3 prefill
       2.84-2.98x over main at the default chunk, quality inside D2f-2's truth-spread bounds at
       512/1,024/4,096-row chunks, decode unchanged
-      ([report](experiments/m35-d2f2b-moe-prefill/README.md)). Exception: **D2f-2d**.
+      ([report](experiments/m35-d2f2b-moe-prefill/README.md)). Open: **D2f-2d**.
 - [ ] **D2f-2d** Gemma 4 26B-A4B EXL3 prefill past its qualified envelope (context above 8,192)
       takes the 128-row fallback chunk and stays near 290 tokens/s, 0.12-0.46x of ExLlamaV3; at
       2,048-row chunks it is 1.32x (512 tokens), 0.79-0.84x (2,048) and 1.37x (8,192). Size the
@@ -633,8 +633,8 @@ D1, D2 and T9 landed; details in the audit above):
       by config `dtype`/`torch_dtype` recorded at import (`f16_activations`). F11-2a's
       affine prefill GEMM (decode slices to F16/BF16, cuBLAS F32, from 512 rows) puts 8K
       prefill at 404 (AWQ) and 402 (GPTQ) tok/s against vLLM's 393/384 (2.5× main).
-      **Speed exception (recorded 2026-11-13, narrowed 2026-11-14, by F11-2b and by F11-2d;
-      not owner-accepted): C4 only.** F11-2d ([report](experiments/m35-f11-2d/README.md),
+      **Open speed item (recorded 2026-11-13, narrowed 2026-11-14, by F11-2b and by F11-2d;
+      a failed gate, never an accepted outcome, rule 11): C4 only.** F11-2d ([report](experiments/m35-f11-2d/README.md),
       2026-11-15: the tensor-core products' input prepared once a product instead of in
       every block, F16 tiles for every affine model, a re-measured device table, act-order
       GLUs on tiles from 2 rows; chunk-16 quality passes in all three formats) puts C1 and C2
@@ -642,7 +642,7 @@ D1, D2 and T9 landed; details in the audit above):
       5.91/11.60; 8K decode 5.22/5.19 against 5.54/5.58) and C4 at 20.07 (AWQ), 19.63
       (GPTQ) and 19.59 (compressed-tensors) tok/s, 0.87 to 0.88 of vLLM's 22.70/22.57;
       against main, act-order C2/C4 gain 1.15x/1.65x and no cell is below main / 1.10.
-      None may be approved until C4 passes D-085 or the owner accepts the gap. Named lead
+      None may be approved until C4 passes D-085; the item stays scheduled until it does. Named lead
       (nsys, C1 against C4): the products are nearly flat from 1 to 4 rows (+8 ms a step);
       decode attention runs one launch per row (+9.2 ms with its combine and stores) and
       the host's step gap grows 3.3 ms, against the 7 ms the bound needs: one attention
@@ -651,13 +651,13 @@ D1, D2 and T9 landed; details in the audit above):
       joins the dense decoders' scaled decode attention into one owner-root node per four
       requests and layer where it pays (grouped D128 tile, GQA a multiple of 8, reads to 4,096
       cells, up to 8 requests; operator 2.96x to 4.02x on the GB10); C4 gains 2.1% (AWQ 20.42)
-      and 2.2% (GPTQ 19.83; 4 runs an arm, disjoint), still 0.90/0.88 of vLLM, so the C4 exception stands; next lever:
+      and 2.2% (GPTQ 19.83; 4 runs an arm, disjoint), still 0.90/0.88 of vLLM, so the C4 item stays open; next lever:
       the host's step gap. *StepGap (2026-11-16, [report](experiments/m35-stepgap/README.md)):* the host
       time between C4 decode steps was 1.45 ms, 1.15 ms of it the plan key re-reading every attention
       instance's params for every segment (now a geometry taken once a step source,
       `ComponentDef::shape_geometry`) and 0.15 ms a free-byte round trip to the scheduler thread (skipped
       when every candidate fits); ~0.13 ms remains. AWQ C2/C4 +0.7%/+1.1% (disjoint), GPTQ within range:
-      C4 AWQ 20.62 (0.908 of vLLM, the bound needs 20.64), GPTQ 19.93 (0.883), so the exception stands;
+      C4 AWQ 20.62 (0.908 of vLLM, the bound needs 20.64), GPTQ 19.93 (0.883), so the C4 item stays open;
       what remains is the C4 step's GPU span. Small models gain most (Qwen2.5 C4 decode +9%, Llama 3.2 1B
       +5%). AttnSeg's cohort cap stays 8 (12 x 4,096 cells 1.03x).
       Before it, F11-2b
@@ -1250,6 +1250,63 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
 - [x] **Isolate row 29 prompt/serial geometry with one** same-conditioned 1565-ID native/BF16 TensorFold frontier, complete finite heads and authenticated consumers/retirement. [Record](m35-record.md#plan-entry-isolate-row-29-promptserial-geometry-with-one).
 - [x] **Implement and qualify an optional same-47,172-ID** Q4_1 selected MTP head, including odd-prefix scalar/joined OneToken capture/replay, proposals/confidence, initialized state and protected-peer restore. [Record](m35-record.md#plan-entry-implement-and-qualify-an-optional-same-47172-id).
 - [x] **Selected draft-head performance limitation:** Re-measured on `spark` under the M3.5 shared component engine in bookended ABBA runs across C1, C2, and C4 (results, Spike 62). [Record](m35-record.md#plan-entry-selected-draft-head-performance-limitation).
+- [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
+      an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
+      table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).
+      Each item below: quality against an independent truth, then speed against the named
+      comparator (rule 11), then its `approvals.cc` entry and `model-support.md` row in the same
+      slice (rule 4). Archive names are from the catalog (`mise run archive:catalog -- show <word>`).
+      - [ ] **Q35 Qwen3.5/Qwen3.6 family:** `Qwen/Qwen3.5-9B`, `Qwen/Qwen3.6-27B`, `Qwen/Qwen3.6-35B-A3B`
+        (catalogued; only `FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF@fb9f8b9e` and
+        `TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b` are archived, download the rest first,
+        rule 14). Real-weight gates against transformers FP32/BF16 truth and llama.cpp (GGUF) or
+        TensorFold (MLX), per format; the family shares the qwen35 mapping with Qwen3.8 and Ornith.
+        Depends on F12 (MLX) and the NVFP4 lowering of F7d/CP-b.
+      - [ ] **F10a Qwen3.8-27B EXL3 4.0/3.0 bpw** (`turboderp/Qwen3.8-27B-exl3@113cf7ab`, `@86b95530`)
+        against ExLlamaV3 and TensorFold; **F11c Qwen3.8-27B FP8 and NVFP4** (`Qwen/Qwen3.8-27B-FP8@017b9c7a`,
+        `nvidia/Qwen3.8-27B-NVFP4@482ca0f3`, `TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`) against vLLM
+        (FP8, NVFP4) and TensorFold (MLX). The F10a/F11c labels were named only in model-support.md.
+        Depends on D2f-3 (EXL3), F7d (NVFP4), F12 (MLX).
+      - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
+        against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
+        (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;
+        also the w4a16 compressed-tensors, MXFP4_MOE, QAT Q4_0 and BF16 rows of both models. Depends
+        on D2f-2c/2d (EXL3 speed) and F7d (NVFP4 MoE).
+      - [ ] **G4-12 Gemma 4 12B family** (`google/gemma-4-12B-it`, `unsloth/gemma-4-12b-it-GGUF@fc034cff`
+        Q4_K_M/Q6_K/Q8_0/BF16, QAT Q4_0 and w4a16-ct, mmproj, MTP, `gemma-4-12B-it-assistant`):
+        mapping, Q-gate against llama.cpp and transformers, vision tower (shared with Gemma 4), drafters
+        through P2d.
+      - [ ] **GO gpt-oss:** gpt-oss-120b EXL3 (`turboderp/gpt-oss-120b-exl3@2afc5709`) refuses at
+        `Normalize` (2,880 columns padded to 2,944): serve it (padded-width EXL3 products) and gate against
+        ExLlamaV3; gpt-oss-20b (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`) gate against llama.cpp and
+        transformers, C1-C12 and EAGLE-3 (P2c).
+      - [ ] **FAM-OPT Optional archived families**, each a mapping plus a Q-gate against the upstream
+        runtime and its approval: MiniMax-M2.7 (`unsloth/MiniMax-M2.7-GGUF@d2a05ccf` UD-IQ3_XXS; its
+        EAGLE-3 and DFlash drafters wait on this target), Laguna-S-2.1 (`unsloth/Laguna-S-2.1-GGUF@750f92f9`,
+        DFlash), Step-3.7-Flash (`unsloth/Step-3.7-Flash-GGUF@8dd62fe8`, MTP draft), Ling-3.0-flash
+        (`bartowski/Ling-3.0-flash-GGUF@7e1a1243`), North-Mini-Code-1.0 (`unsloth/...@e306bb4b`, EAGLE),
+        Mistral Medium 3.5 128B (`nvidia/Mistral-Medium-3.5-128B-NVFP4@b8c66d20`, EAGLE; after F8),
+        Mistral-7B-Instruct-v0.3 (`bartowski/...@61fd4167` Q8_0, IQ1_S, IQ1_M), TriLM 1.1B TQ1_0
+        (`Mungert/TriLM_1.1B_Unpacked-GGUF@c385941d`), Llama 3.1 70B (`meta-llama/Llama-3.1-70B`,
+        catalogued, not archived), Llama 3.3 70B FP8-dynamic (`RedHatAI/...-FP8-dynamic@f50dbad2`, with
+        F11). Mistral-7B and TriLM are small, so they are first.
+      - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
+        mixed-precision modelopt) against vLLM, with F11's Nemotron work (Mamba2/NVFP4 grouped MoE);
+        its LiLiCorr head stays P2e.
+      - [ ] **WH Whisper-large-v3-turbo transcription** (`openai/whisper-large-v3-turbo@41f01f3f`) on
+        `/v1/audio/transcriptions` (today only Gemma 4 E4B transcribes): encoder-decoder runner, WER and
+        transformers parity gate; `stream` and `timestamp_granularities` served or refused with a cause.
+        Depends on PIPE.
+      - [ ] **IMG2 FLUX.2-klein-9B and ideogram-4-fp8** (`black-forest-labs/FLUX.2-klein-9B@92196c8e`
+        (partial in the archive), `ideogram-ai/ideogram-4-fp8@ee79a723`) on the image routes:
+        diffusers truth for quality, Qwen-Image's route for serving; after P7a.
+      - [ ] **EMB EmbeddingGemma-2 and the embeddings route** (`google/embeddinggemma-2@914f7f89`):
+        bidirectional encoder component, pooled output, `/v1/embeddings` against transformers
+        (earlier fragments were removed in slice 0g); M10's pooled-output item then covers reranking only.
+      - [ ] **APPR Approvals reconciliation, per family:** for every row `model-support.md` calls served
+        or qualified, `src/runtime/approvals.cc` carries the entry (or the row says why not); known
+        gaps: Llama 4 Scout GGUF UD-Q4_K_XL (gates pass, no entry), the Llama 3.3 formats, Ornith and
+        Muse NVFP4/EXL3, the EXL3 Gemma 4 rows. Done in each family's slice; the C9 sweep verifies.
 - [ ] **Per family**, on the engine skeleton, using the "adding a model
       family" guide, which M3.5 tests and corrects:
       - [x] Gemma 4 26B-A4B and 31B architecture foundation:
@@ -1767,8 +1824,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         where vLLM is the outlier (−4.4% to −4.8%). Speed at 8K/32K, 131K
         (faster than llama-server), C2–C8 by medians, the greedy rule through
         C8, the swap and the harmony template pass. **Failures recorded:**
-        C12 decode −11.5% (median of five) and its greedy rule, accepted by
-        the orchestrator (2026-11-04); the safetensors artifact's speed
+        C12 decode −11.5% (median of five) and its greedy rule, recorded by
+        the orchestrator (2026-11-04) and open under rule 11; the safetensors artifact's speed
         against vLLM (owed to the carried-perf slice). The 131K, C2–C12
         and swap results were measured with FP4 activations, before G2.
         Open until the orchestrator's review lands it.
@@ -2014,7 +2071,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         - **Still open (F16e-rest):**
           - E4B w4a16 ct now imports (F11-1's `weight_shape` publication).
             Its gate against vLLM is owed, and its affine decode products
-            wait on F11-2b's speed exception.
+            wait on F11's open C4 speed item.
           - E2B's other formats are ungated (Q8_0 is approved, F16f-a). The
             E2B BF16, Q4_K_M, qat GGUFs, safetensors and w4a16 follow, by the
             same recipe as E4B's (`gate.sh`, `F16_QUANT`).
@@ -2045,7 +2102,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         vLLM (8K prefill -83%, 8K decode -27%, C1/C2/C4 -24/-34/-48%) because the fused
         NVFP4 grouped MoE path does not form (the importer splits gate_up; the shared expert is
         ungated) and the routed products take the decode GEMV ([report](experiments/m35-f7b-llama4-nvfp4/README.md)). Open: that
-        speed exception (shared MoE lowering), an approval, one C4 request that parts from
+        open speed item (shared MoE lowering), an approval, one C4 request that parts from
         solo at a 1.6-nat margin (I2), and the vision tower (P3b-2). F7c (2026-11-16): stacked gate_up, the shared grouped MoE forms and a
         generic dense W4A4 GEMM for checkpoint-declared linears (`fp4_inputs`, per linear);
         Scout re-gated on quality by truth (native 0.18/0.20 mean |dNLL|, vLLM 0.28-0.30).
@@ -2394,7 +2451,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video
         (2 fps frame sampling, text timestamps). Qwen-Image-2.1's edit
         mode uses the same family of tower for its reference images.
-        *Slice P3b-1a (M-RoPE, in review):* image rows placed by their
+        *Slice P3b-1a (M-RoPE, landed 4251451f):* image rows placed by their
         merged grid through the engine and the runtime (`attention.dense`
         `rope_sections`, the qwen35 mapping's `rope.dimension_sections`;
         `Llm::Branch::BeginMediaPrompt` takes each span's grid, the
@@ -2403,7 +2460,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Q4_K_M with llama.cpp mtmd's own encoder rows, the teacher-forced
         rows after two images are within bounds from mtmd's own spread
         ([report](experiments/m35-p3b1-mrope/README.md)).
-        *Slice P3b-1b (the tower, in review):* the `qwen3vl_merger` mmproj
+        *Slice P3b-1b (the tower, landed 3e539765):* the `qwen3vl_merger` mmproj
         through the clip mapping (`conv.spatial` `paired`,
         `embedding.position` `side`, `rope.spatial` `vision`/`qkv`,
         `merge.spatial`), published as `qwen38-vision` with an encoder
@@ -2680,8 +2737,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       Clef-Flash's fp32 truths (P1 text and P1c images) and Clef's BF16 truths
       are re-gated with `--no-tf32` goldens (new P1 text set and image set;
       Clef BF16's text record already misses the TF32-off truth, 0.0184 against
-      0.0103). Owed from P1c: Clef-Flash image records 1.3 to 1.6 times the
-      references' time (D-085 debt), the encoder up to 53% of a record (0.28 s
+      0.0103). Open from P1c: Clef-Flash image records 1.3 to 1.6 times the
+      references' time (D-085 failed, open item), the encoder up to 53% of a record (0.28 s
       for wide-a's 1,680 patches, the same on Clef; compare with mtmd's encode
       of the same image, attention over the patch grid the lead); a
       decision-specific fit (upstream's `Qwen2VLImageProcessor`: 64 to 16,384

@@ -83,8 +83,8 @@ refusal sits at `import-only` or `unsupported`; the "Spec ..." status labels abo
 say what exists beyond that. Earlier drafts of this legend named further rungs
 (`component-correct`, `contract-qualified`, `stage-qualified`); features.md does
 not define them and they are not used. Performance-validated means a milestone
-exit judged it; an accepted milestone speed exception does not establish measured
-parity.
+exit judged it; a recorded milestone speed miss does not establish measured
+parity and stays an open plan item (AGENTS.md rule 11).
 The [M3 record](m3-record.md) keeps the remaining Qwen/DeepSeek gaps and
 the owner's M9 deferral beside the qualification evidence.
 
@@ -227,7 +227,7 @@ new pin or source change.
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2; PDF pages as images since DocIn-2c, 5 of 5 picture-only questions): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; joined owners beyond (J3) | not verified; bounded controls only (below) |
 | [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | E4B's five gated GGUFs approved (M3.5 slices F16e, X3): per-layer inputs and KV-shared layers, C4 at 8K; E2B Q8_0 approved (F16f-a) | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
-| [Gemma 4 26B-A4B EXL3](#gemma-4-26b-a4b-and-31b) 2.54 and 4.10 bpw (`turboderp/gemma-4-26B-A4B-it-exl3`) | target | Served (M3.5 D2f-2a, on the shared engine; no drafter) | in Gemma 4's own turn, mean |dNLL| against transformers BF16 inside the truth-spread bounds on both rates (4.10 bpw 0.1855-0.1877 against 0.194; 2.54 bpw 0.4785-0.4803 against 0.485; ExLlamaV3 0.1866-0.1899 / 0.4783-0.4812); speed exceptions recorded: decode 0.85-0.94x of ExLlamaV3 (fused, D2f-2c open); prefill grouped by expert (D2f-2b) 2.84-2.98x over per pair, 0.12-0.46x of ExLlamaV3 at the 128-row fallback chunk past 8,192 context, 0.79-1.37x at 2,048-row chunks (D2f-2d open) |
+| [Gemma 4 26B-A4B EXL3](#gemma-4-26b-a4b-and-31b) 2.54 and 4.10 bpw (`turboderp/gemma-4-26B-A4B-it-exl3`) | target | Served (M3.5 D2f-2a, on the shared engine; no drafter) | in Gemma 4's own turn, mean |dNLL| against transformers BF16 inside the truth-spread bounds on both rates (4.10 bpw 0.1855-0.1877 against 0.194; 2.54 bpw 0.4785-0.4803 against 0.485; ExLlamaV3 0.1866-0.1899 / 0.4783-0.4812); speed items open: decode 0.85-0.94x of ExLlamaV3 (fused, D2f-2c open); prefill grouped by expert (D2f-2b) 2.84-2.98x over per pair, 0.12-0.46x of ExLlamaV3 at the 128-row fallback chunk past 8,192 context, 0.79-1.37x at 2,048-row chunks (D2f-2d open) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
 | [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
@@ -282,14 +282,14 @@ normalization in `src/import/`, and isolated component execution / GGML lowering
 checked in unit tests that compare each component with its own scalar reference (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`: internal consistency, not an independent reference), while the media/decision/drafter/embedding
 breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
-`Breeze-TTS-2`, `Kokoro`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open); DFlash2 is the exception, served for Qwen3.8-27B (slice P2b), and so is Qwen3-TTS 12 Hz 0.6B CustomVoice on `/v1/audio/speech` (slice P6a-2g, below). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (LiLiCorr is refused: its math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision pipelines are served (P1, below):
+`Breeze-TTS-2`, `Kokoro`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open; each is a scheduled plan item, see the unserved inventory in [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16)); DFlash2 is the exception, served for Qwen3.8-27B (slice P2b), and so is Qwen3-TTS 12 Hz 0.6B CustomVoice on `/v1/audio/speech` (slice P6a-2g, below). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (LiLiCorr is refused: its math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision pipelines are served (P1, below):
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
   encodes the generated `width * height * 4` RGBA8 image buffer to PNG; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` are explicitly refused (`400`) until edit/batch diffusion execution is wired.
-- **Decision models (`/v1/systemone`):** `NodeBackend::Decide` refuses every model with
-  `400 / invalid_model_type` (`404` for an unknown model) before admission; `Server::Make` does not
-  register `kDecision` runners (`C8` open).
+- **Decision models (`/v1/systemone`):** `NodeBackend::Decide` refuses a model that is not a decision
+  model with `400 / invalid_model_type` (`404` for an unknown model) before admission; Clef-Flash and
+  Clef are served (P1, P1c, below); Clef-Omni is not (P1b).
 - **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
   `NodeBackend` refuses every model but a runnable speech composition with
   `400 / invalid_model_type` (`404` for an unknown model) before admission or any audio decode
@@ -307,8 +307,9 @@ breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
   refusal first.
 - **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
   validates inline image, audio, and video headers, dimensions, and context token
-  budgets, and chat media parts (`image_url`, `input_audio`, `video_url`) are refused
-  with `400` until vision/audio encoder components and embedding injection are wired (`C8` open).
+  budgets. Chat media parts are served per model: `image_url` on the vision-tower models (P3a, P3b-1b,
+  P1c), `input_audio` on Gemma 4 E4B (P4b) and `video_url` on Gemma 4 26B-A4B (P5b); every other model
+  refuses them with `400` (towers P3b-2, video P5, audio AudioG).
 
 Similarly, production speculative serving in `llmp-runtime` uses `VerifyDraft` and
 `SampleDraft` with the DSpark and Qwen3.8 MTP drafters;
@@ -1914,7 +1915,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   layers (`lllf`, also read from the GGUF's `attention.recurrent_layers`
   and checked against `full_attention_interval`), `ffn.glu` every layer,
   untied Q6_K head. No component or kernel was written for it.
-- **Image rows (M-RoPE; slice P3b-1a, in review):** its full-attention
+- **Image rows (M-RoPE; slice P3b-1a, landed 4251451f):** its full-attention
   layers carry `rope_sections` [11, 11, 10, 0] from this slice's qwen35
   mapping (the published artifact, re-imported in this slice), so injected image rows are placed by their grid and later rows by
   the shifted positions. With llama.cpp mtmd's own encoder rows for two
@@ -1922,7 +1923,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   after them are within bounds from mtmd's own spread, alone and joined,
   at default and 64-row prompt chunks
   ([report](experiments/m35-p3b1-mrope/README.md)). Its tower
-  (P3b-1b, in review): the BF16 mmproj imported by the clip mapping
+  (P3b-1b, landed 3e539765): the BF16 mmproj imported by the clip mapping
   (`qwen38-vision`, `b397dd9e…`, approval `qwen3.8-27b-vision-bf16`); a
   model entry with `encoder =` takes images on the chat routes, without a
   drafter, up to 2,304 cells an image. The tower's rows are within twice
@@ -2119,12 +2120,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   activations: prefill +44% / +44% against llama.cpp at 8K/32K. Measured
   before G2 with FP4 activations and not remeasured: prefill +81%/+78%,
   decode −1.7%/−6.8%; 131K in 89.4 s against 145.1 s; medians C2
-  −8.8%, C4 −8.2%, C8 −5.2%, **C12 −11.5% (failed)**; greedy rule through
+  −8.8%, C4 −8.2%, C8 −5.2%, **C12 −11.5% (failed, open)**; greedy rule through
   C8; no cross-request contamination; swap exact.
 - **Safetensors (BF16 attention, MXFP4 experts):** `openai/gpt-oss-120b@b5c939de`
   imports (artifact `cf7e13df…`, not approved; its BF16 biases and sinks
   widened to F32 at import by role) and serves. **Correctness qualified**
-  against the exact forward. **Speed owed:** prefill 58–62% and decode
+  against the exact forward. **Speed open (CP-a):** prefill 58–62% and decode
   11–13% slower than vLLM, its MXFP4 experts on the decode kernels.
 
 ## Muse Glimmer 30B GGUF Q4_K_M
@@ -2221,7 +2222,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   decoder; quality and speed against vLLM and an FP32 truth are in the
   [F11 report](experiments/m35-f11-llama33-70b/README.md). Not approved or served: GPTQ and
   compressed-tensors, and since F11-2a AWQ, are quality-qualified but not speed-qualified
-  (a recorded exception, since F11-2d for C4 only: C1 and C2 within D-085 of vLLM, C4 0.87 to
+  (an open speed item, since F11-2d for C4 only: C1 and C2 within D-085 of vLLM, C4 0.87 to
   0.88 of it, [F11-2d report](experiments/m35-f11-2d/README.md); prefill passes since F11-2a's
   `llmp.decode.dequant_gemm.affine.*`, [report](experiments/m35-f11-2a/README.md)).
 - **Status (`Spec & Importer Only`):** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
@@ -2281,14 +2282,13 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   rates (0.0107, 0.0132); the input passes the short prompt and bounds-p4b2's soxr HQ truth,
   and every WER gate and resampler check passes. It is recorded as failed, not re-gated
   ([report](experiments/m35-p4-audio/README.md#p4b-the-e4b-decoder-with-its-audio-tower)).
-- **Status of the others (`not implemented; C8 open`):** no other encoder or embedding component,
+- **Status of the others (`not implemented`; scheduled, P3b-2/P5/AudioG/embeddings item):** no other encoder or embedding component,
   mapping or runner exists besides the vision towers (P3a) and E4B's audio tower. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
   or pooler, and the EmbeddingGemma-2 pooling head), whose expected values had no generator. The
   earlier rounds' audio host preprocessing (WAV windowing, log-mel) is test support
   (`tests/support/audio_pipeline.{h,cc}`) and is not checked against HF's feature extractor.
-  Chat media header/budget intake is wired on `/v1/chat/completions` while chat media parts
-  (`image_url`, `input_audio`, `video_url`) are refused with `400` until full vision/audio encoder
-  stages and live embedding injection are wired under `C8`
+  Chat media intake is wired on `/v1/chat/completions`; media parts are served for the models with a
+  tower (P3a, P3b-1b, P1c images, P4b audio, P5b video) and refused with `400` for the rest
   ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio report](experiments/m35-audio-intake-and-windowing/README.md),
   [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)).
@@ -2306,7 +2306,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   from upstream against llama.cpp's 0.0023) and the TF32-off re-gate of the fp32 truths. The fit is llama.cpp mtmd's (8 to 2,304 cells, letterboxed),
   not upstream's processor (64 to 16,384 cells, stretched): equal only for 32-aligned images
   of 64 to 2,304 cells. Clef-Flash's image records take 1.3 to 1.6 times the references'
-  time (owed, D-085). The re-imported backbones (`rope_sections`): Clef-Flash BF16
+  time (D-085 failed; open item P1c). The re-imported backbones (`rope_sections`): Clef-Flash BF16
   `70ed76f2…`, Q4_K_M `bbe14d4d…`, Q8_0 `02a18a51…`; Clef BF16 `10f14b5a…`, Q4_K_M
   `ee2e70af…`, Q8_0 `ef71cc10…`.
 - **Status (Clef-Flash and Clef served; Clef-Omni not served):** `POST /v1/systemone`
