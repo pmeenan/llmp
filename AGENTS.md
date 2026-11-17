@@ -277,7 +277,10 @@ review → commit loop, the heavy path, the ground rules in brief.
       measured option within memory; with several streams finish all work
       soonest, not fair time-sharing; cancel between chunks. A starvation bound
       (judgment default 60 s of unit time) reorders so no client times out,
-      never refuses or cancels (owner, 2026-10-20; D-102).
+      never refuses or cancels (owner, 2026-10-20; D-102). A concurrency
+      gate that a decode-window metric fails may be judged on whole-run wall
+      throughput, so work a change pushes outside that window counts (owner,
+      2026-11-16).
     - *Speed over bit-exactness, at the same quality.* Defaults may change bits
       but not quality; quality-for-speed trades (quantized KV or attention,
       approximate sampling, lossy transcodes, FP8 image linears) are per-alias
