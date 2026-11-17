@@ -82,13 +82,13 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   2026-10-08 (M3.6):* each big plan item is split into sub-tasks in
   [plan.md](plan.md), and each reviewed sub-task lands as one squashed
   commit; main always builds and passes.
-- **Use the workstation when possible (owner, 2026-11-17; was "stays
-  quiet").** Heavy local work runs under `hostlock shared`, which yields to the
+- **Sparks first, the workstation as overflow (owner, 2026-11-17; was "stays
+  quiet"): an idle Spark wins; the workstation is available, never preferred.** Heavy local work runs under `hostlock shared`, which yields to the
   owner's latency-sensitive measurements. Light commands need no hold (file edits, version control, rsync/ssh,
   grep, quick scripts, `rm`, clang-format on a handful of changed files).
   Anything that keeps cores busy for more than a moment (builds, test suites,
-  linters or formatters over many files, long scripts) runs locally under the
-  owner's shared hold when it can (builds of every preset, CPU, qemu and
+  linters or formatters over many files, long scripts) runs on whichever host starts it soonest: an idle Spark first, else locally
+  under the owner's shared hold (builds of every preset, CPU, qemu and
   every GPU test the RTX 3080 Ti can run), and on a Spark ([below](#long-runs-on-the-sparks))
   when it needs GB10, staged models or timing, or is a slice's final check; where
   `hostlock` is installed: `hostlock shared --label "llmp: <what>" --
@@ -983,8 +983,8 @@ phrasing; "early stop only on a failed gate"; "staged on spark and copied to spa
 rule 14); "It runs latency-sensitive measurements".
 
 ```
-9. **Hosts: use the workstation when possible (owner, 2026-11-17; formerly
-   "stays quiet").** Heavy local work runs under `hostlock shared`; light
+9. **Hosts: the Sparks first, the workstation as overflow (owner, 2026-11-17;
+   formerly "stays quiet").** An idle Spark wins. Heavy local work runs under `hostlock shared`; light
    commands need no hold (edits, version control,
    rsync/ssh, grep, short scripts, clang-format on a few files). Builds of every
    preset, CPU, qemu and `gpu-discrete` tests and lint run locally under the

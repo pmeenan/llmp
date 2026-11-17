@@ -93,12 +93,13 @@ every builder keeps in mind.
   pushes, tags, amends or rewrites history. One squashed commit per reviewed
   plan task or sub-task; only a protocol's pre-registration (D-079) is committed
   apart. Main always builds and passes.
-- **Use the workstation when possible (owner, 2026-11-17).** Builds (`native`,
-  `cpu`, `cross`), CPU and qemu tests, `gpu-discrete` tests, lint and tool tests
-  plus every GPU test the RTX 3080 Ti can run (sm_86, 12 GB) run locally under `hostlock shared --label "llmp: <what>" -- <cmd>`, which
-  yields to measurements; never skip the hold to avoid the wait. Work that
-  needs GB10, staged models or timing, and each slice's final checks, run on a
-  Spark through `spark-job`. When both Sparks are
+- **Sparks first, the workstation as overflow (owner, 2026-11-17).** Run work
+  where it can start soonest; an idle Spark wins. The workstation is available,
+  never preferred: builds (`native`, `cpu`, `cross`), CPU and qemu tests, every
+  GPU test the RTX 3080 Ti can run (sm_86, 12 GB), lint and tool tests may run
+  there under `hostlock shared --label "llmp: <what>" -- <cmd>`, which yields to
+  measurements; never skip the hold to avoid the wait. GB10, large models,
+  timing and each slice's final checks run on a Spark through `spark-job`. When both Sparks are
   timing-bound, compile-only checks, and the `cross` preset when the workstation is
   free, may build on the workstation under the hold (`tools/cross-run`
   runs the static test binaries on a Spark); the landing check still builds
