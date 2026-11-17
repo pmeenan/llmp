@@ -89,7 +89,7 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   Anything that keeps cores busy for more than a moment (builds, test suites,
   linters or formatters over many files, long scripts) runs locally under the
   owner's shared hold when it can (builds of every preset, CPU, qemu and
-  `gpu-discrete` tests), and on a Spark ([below](#long-runs-on-the-sparks))
+  every GPU test the RTX 3080 Ti can run), and on a Spark ([below](#long-runs-on-the-sparks))
   when it needs GB10, staged models or timing, or is a slice's final check; where
   `hostlock` is installed: `hostlock shared --label "llmp: <what>" --
   <command>`. A command that waits for a measurement is expected; never run

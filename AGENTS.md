@@ -212,10 +212,11 @@ review → commit loop, the heavy path, the ground rules in brief.
    archive; unused checkpoints go to the NAS; a worktree with unmerged work is
    listed for the owner, never dropped.
 9. **Hosts: use the workstation when possible (owner, 2026-11-17).** Heavy
-   local work (`native`, `cpu` and `cross` builds, CPU and qemu tests,
-   `gpu-discrete` tests, lint, tool tests) runs under `hostlock shared` and
-   yields to measurements; the Sparks take what needs GB10, staged models or
-   timing, plus each slice's final checks (rule 10), via
+   local work (`native`, `cpu` and `cross` builds, CPU and qemu tests, every
+   GPU test the RTX 3080 Ti can run (sm_86, 12 GB: functional GPU tests and
+   small models' tests and gates), lint, tool tests) runs under `hostlock
+   shared` and yields to measurements; the Sparks take what needs GB10, large
+   staged models or GB10 timing, plus each slice's final checks (rule 10), via
    `~/.local/bin/spark-job`:
    - `--gpu` (exclusive) only for timing (speed gates, benchmarks, profiles)
      and `models` selections loading DeepSeek or Qwen3.8 (so plain `-L

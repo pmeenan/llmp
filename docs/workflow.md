@@ -95,7 +95,7 @@ every builder keeps in mind.
   apart. Main always builds and passes.
 - **Use the workstation when possible (owner, 2026-11-17).** Builds (`native`,
   `cpu`, `cross`), CPU and qemu tests, `gpu-discrete` tests, lint and tool tests
-  run locally under `hostlock shared --label "llmp: <what>" -- <cmd>`, which
+  plus every GPU test the RTX 3080 Ti can run (sm_86, 12 GB) run locally under `hostlock shared --label "llmp: <what>" -- <cmd>`, which
   yields to measurements; never skip the hold to avoid the wait. Work that
   needs GB10, staged models or timing, and each slice's final checks, run on a
   Spark through `spark-job`. When both Sparks are
