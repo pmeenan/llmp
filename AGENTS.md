@@ -225,8 +225,9 @@ review → commit loop, the heavy path, the ground rules in brief.
      and `models` selections loading DeepSeek or Qwen3.8 (so plain `-L
      models`); it drops the page cache first (`--keep-cache` opts out; owner,
      2026-11-15). All other GPU work, quality gates and dumps included, is
-     `--gpu-functional --mem <measured peak>`; builds and tests `--shared`, at
-     most two; never a build beside timing.
+     `--gpu-functional --mem <measured peak>`; builds and tests `--shared`, as
+     many as memory and spark-job's CPU budget admit (SchedFill); never a build
+     beside timing; size `--mem` from `spark-job report` peaks.
    - Workstation work runs under `hostlock shared --label "llmp: <what>"`,
      waiting its turn. When both Sparks are timing-bound, compile-only checks
      may run there (owner, 2026-11-12); the `cross` preset builds here and
