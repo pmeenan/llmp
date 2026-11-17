@@ -83,17 +83,17 @@ constexpr std::string_view kExperiment = "m35-p1-clef-decision";
 // The published backbones (P1c's re-imports with the qwen35 mapping's
 // rope_sections, P3b-1a; the text tests take them too).
 constexpr std::string_view kP1cFlashBf16 =
-    "70ed76f278313568e1de791948f985548bfd978af0abcedd36058d9bf5cb7816";
+    "538d5b315a533491d11f07f177135f7be3ea6eff3833cb5271dd054aa0877587";
 constexpr std::string_view kP1cFlashQ4 =
-    "bbe14d4db9a54082f21108d9f06640fa8b9b3094deb10fdbffe5a452b6c62d0a";
+    "7b636085a5d949ffa4a14a8db422613f4bd0c545c96200db8899ff9908f5c889";
 constexpr std::string_view kP1cFlashQ8 =
-    "02a18a51c8809c75f335154ae82c28941850efe47c70a8e1e978bac7ffaeb857";
+    "d422a65f19ee14e11efa7f037ff8a67ffc4b980fee4fe8fc365c33f348d26337";
 constexpr std::string_view kP1cClefBf16 =
-    "10f14b5af6e0322d1db6036bf9e2cf11dc6e64e96fa9a663819929fd3ba88b25";
+    "39375ccf036d4a2a3209b4e26a8d861beba39fe45c29462019859cf42d4b6b7b";
 constexpr std::string_view kP1cClefQ4 =
-    "ee2e70afd8bbeb99e2242f2b727a8c147f4b9a1cae10c9b0569020e238fe2d60";
+    "cd29582981925f32ce866f4ff51e059208428108106e2f508a7df3387efbc389";
 constexpr std::string_view kP1cClefQ8 =
-    "ef71cc1084025cc1048a28a873fdcceb2add91acf6593128ba182f2faa1f5d41";
+    "aaef6d71e7befb22b64fcbc965e968411a9cdd46d5566908c3304311e7f7966e";
 // The requests llama.cpp's record matches upstream's on (by token count),
 // for Clef-Flash and Clef alike,
 // written from the reference runs (p1-ref4-*), before the native ones.

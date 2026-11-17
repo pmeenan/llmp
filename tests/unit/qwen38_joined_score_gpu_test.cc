@@ -141,7 +141,7 @@ static_assert(kShapes * (4096 * (32 + 129) + 64 * 1024) + 2 * 8 * kMiB +
               kObservationEnvelope);
 
 constexpr std::string_view kArtifact =
-    "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4";
+    "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58";
 
 bool AllowedShape(const pl::StepShape& shape) {
   if (shape.stage || shape.row_invariant || shape.read_align != 256 ||
@@ -602,7 +602,7 @@ en::Status SetUp(Lifetime& life) {
   for (const auto& file : std::array{
            std::tuple{"manifest.json", std::uint64_t{69190},
                       std::string_view{
-                          "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"}},
+                          "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"}},
            std::tuple{"index.json", std::uint64_t{8243777},
                       std::string_view{
                           "8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"}},

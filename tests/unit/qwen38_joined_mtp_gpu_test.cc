@@ -84,7 +84,7 @@ static_assert(sizeof(pl::Selected) <= 128);
 static_assert(sizeof(llmp::kernels::ggml::PlanStep) <= 64);
 static_assert(sizeof(std::string) <= 32 && sizeof(en::SlotLifecycle::Range) <= 24);
 constexpr std::string_view kTarget =
-    "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4";
+    "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58";
 constexpr std::string_view kDrafter =
     "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263";
 
@@ -308,7 +308,7 @@ en::Status SetUp(Lifetime& life) {
                std::string_view{"8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
                69190ULL,
                std::string_view{
-                   "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"}},
+                   "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"}},
            std::tuple{
                kDrafter, 159859ULL,
                std::string_view{"c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},

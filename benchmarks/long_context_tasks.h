@@ -19,7 +19,7 @@ namespace llmp::benchmarks::long_context {
 inline constexpr std::uint32_t kSeed = 42;
 inline constexpr std::uint32_t kChunkRows = 2048;
 inline constexpr std::string_view kArtifact =
-    "01a5e5ba5a911528fd58268406ac6cff032e767fd09a20fd4c9cbf84f2043f13";
+    "a7d4b845e9e15dfe46b7c0f8461ab174c3df0f5e01a969d0d7f75927b44ec2bf";
 inline constexpr std::string_view kProtocol = "ds4-long-context-tasks-v1";
 
 enum class AnswerKind : std::uint8_t { kNumbers, kVariables, kQualitative };

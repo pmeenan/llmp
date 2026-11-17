@@ -95,8 +95,8 @@ namespace en = llmp::engine;
 namespace cfg = llmp::config;
 namespace fs = std::filesystem;
 
-constexpr const char* kTarget = "01a5e5ba5a911528fd58268406ac6cff032e767fd09a20fd4c9cbf84f2043f13";
-constexpr const char* kDrafter = "e14bf29f28c408a742ba6ab19879e415b1ec13019c0ed33b87b7802232a0bd90";
+constexpr const char* kTarget = "a7d4b845e9e15dfe46b7c0f8461ab174c3df0f5e01a969d0d7f75927b44ec2bf";
+constexpr const char* kDrafter = "ece99a8e66a800e9d51b9927e24ea8cdb9bc63333c169f3c800670b05efbef0f";
 constexpr std::uint32_t kVocab = 129280;
 // The speed gate's diagnostic tuple (its NEW arm): the node's cap (112 GiB,
 // 2 MiB aligned) with the automatic startup payment.

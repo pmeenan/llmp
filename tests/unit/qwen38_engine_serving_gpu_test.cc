@@ -206,30 +206,30 @@ struct FixtureFile {
 };
 constexpr std::array kFixtureFiles{
     FixtureFile{kModelOpt,
-                "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/index.json",
+                "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/index.json",
                 8243777ULL, "8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
     FixtureFile{kModelOpt,
-                "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/manifest.json",
-                69190ULL, "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"},
+                "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/manifest.json",
+                69190ULL, "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"},
     FixtureFile{kModelOpt,
-                "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/meta/config.json",
+                "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
     FixtureFile{kGguf,
-                "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/index.json",
+                "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/index.json",
                 6391531ULL, "40803567725558418f1993e1c50948870d92ea7022fea40151846334fbd03d70"},
     FixtureFile{kGguf,
-                "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/manifest.json",
+                "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/manifest.json",
                 26385ULL, "61827c2fdd87aabd0ee6371054358b6f90433d9452ceef1910edcbe130268be1"},
     FixtureFile{kGguf,
-                "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/"
+                "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/"
                 "meta/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.kv.gguf",
                 10946618ULL, "7c1460a95eb2e95377c32b14deb92cf74fe504d4feb5a62a40d48f78e9e0dcb8"},
     FixtureFile{kGguf,
-                "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/"
+                "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/"
                 "meta/Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00003.kv.gguf",
                 106ULL, "0bd485a7f050b5ac258c3722f25f2be38a7ef3e597696f3e4d7e09ec461ff978"},
     FixtureFile{kGguf,
-                "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/"
+                "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/"
                 "meta/Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00003.kv.gguf",
                 106ULL, "2fd68e0dc3770fdd9e4d52a5e9570394855926807e0e020b879651ded2b004c6"},
     FixtureFile{kMtp, "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263/index.json",
@@ -244,11 +244,11 @@ constexpr std::array kFixtureFiles{
     // artifacts, owner 2026-11-16); nothing reads the staged checkpoint.
     FixtureFile{
         kModelOpt,
-        "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/meta/tokenizer.json",
+        "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/meta/tokenizer.json",
         12809320ULL, "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
     FixtureFile{
         kModelOpt,
-        "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/meta/chat_template.jinja",
+        "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/meta/chat_template.jinja",
         8952ULL, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"},
 };
 

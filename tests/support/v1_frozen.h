@@ -224,9 +224,9 @@ inline std::optional<std::string> V1IdNamed(std::string_view name) {
 namespace v1_store {
 
 inline constexpr std::string_view kQwen38ModelOptTarget =
-    "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4";
+    "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58";
 inline constexpr std::string_view kQwen38Gguf =
-    "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8";
+    "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01";
 inline constexpr std::string_view kQwen38ModelOptDrafter =
     "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263";
 

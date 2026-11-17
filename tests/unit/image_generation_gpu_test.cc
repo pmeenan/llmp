@@ -1439,7 +1439,7 @@ struct ServerGrowthLifetime {
     quality = upstream_quality;
     // Gemma2 2B's published v1 artifact (D-118).
     constexpr std::string_view gemma =
-        "151bedf7db2629c33283bfc66fd4c567a1f45492d8bf661758745a4f9928e1de";
+        "d80f1ad808b10fd3a55009352832fce22752b91956cccbab1c1070ec59d6481a";
     const char* temporary = std::getenv("LLMP_TEST_SCRATCH");
     if (!temporary) return Error("explicit private scratch required");
     std::string pattern = (fs::path(temporary) / "image-growth-XXXXXX").string();

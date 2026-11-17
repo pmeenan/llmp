@@ -406,7 +406,7 @@ TEST(Vocabularies, DeepSeek0731TokenizerEqualsE3aa0d6a) {
 // import (a4fb10cc…, in the published v1 store) keeps its metadata: the 0731
 // GGUF's tokenizer with another chat template, chat-v2.
 constexpr std::string_view kCommunityKvRel =
-    "a4fb10ccdec2623b9e513dfaecfc3521540b112d91f84508c55511f8b97d62ee/meta/"
+    "a04551ce44d609fe577a8c1c7472cfc016b5e6251fd5be8b1a2b9bf7aa6b4935/meta/"
     "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.kv.gguf";
 
 std::string CommunityKvPath() {
