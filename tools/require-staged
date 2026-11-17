@@ -14,10 +14,13 @@ inside a `--gpu` job (owner, 2026-11-16: a large copy must not hold the GPU).
 This check is cheap (stat only): a revision counts as staged when stage-model's
 manifest (written last) is present and every named file is there with the
 manifest's size. Exit 0 prints the directory; exit 2 prints the stage command.
+A copy marked temporary (taken from the other Spark) has its last-use time
+refreshed here; the job releases it with `stage --release` when it ends.
 """
 
 import argparse
 import json
+import os
 import pathlib
 import shlex
 import sys
@@ -37,9 +40,12 @@ def main(argv=None) -> int:
         parser.error("the revision is ORG/REPO@COMMIT")
     directory = pathlib.Path(args.dest) / f"{repo}@{commit[:8]}"
     name = shlex.quote(f"stage-{repo.split('/')[1][:24]}")
+    rev = shlex.quote(args.revision)
     stage = (f"~/.local/bin/spark-job start --shared --timeout 7200 --name {name} -- "
-             f"~/.local/bin/mise run stage -- {shlex.quote(args.revision)}   # in the checkout")
+             f"~/.local/bin/mise run stage -- {rev}   # in the checkout; copies from the other Spark if it has it\n"
+             f"  when the run ends, drop a temporary peer copy: ~/.local/bin/mise run stage -- {rev} --release")
     problem = None
+    marker = directory / ".llmp-temp"  # a temporary peer copy (stage-model); the mtime is its last use
     try:
         manifest = json.loads((directory / MANIFEST).read_text())
         sizes = {e["path"]: e.get("size") for e in manifest.get("files", [])}
@@ -55,6 +61,11 @@ def main(argv=None) -> int:
         problem = "the revision is not staged on this host"
     except (OSError, ValueError, KeyError) as error:
         problem = f"its stage manifest is unreadable ({error})"
+    if not problem and marker.is_file():
+        try:
+            os.utime(marker)
+        except OSError:
+            pass
     if problem:
         print(f"require-staged: {args.revision}: {problem} ({directory}).\n"
               f"Stage it as its own shared job, queued before the GPU job "

@@ -366,7 +366,9 @@ review → commit loop, the heavy path, the ground rules in brief.
     per machine (owner, 2026-11-17): slices import into the shared store and
     reference engines read the staged checkpoint, never slice-private stores
     or checkpoint copies; a new import replaces the old one (keep both only
-    while an import A/B needs them).
+    while an import A/B needs them). Each staged checkpoint is kept on one
+    Spark; the other gets a temporary peer copy over the direct link and
+    releases it (`stage --release`).
 
 ## Current status
 

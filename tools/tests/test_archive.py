@@ -905,6 +905,69 @@ class CatalogTest(ArchiveCase):
 
 
 class StageTest(ArchiveCase):
+    def setUp(self):
+        super().setUp()
+        patcher = unittest.mock.patch.object(stage_model, "peer_has", return_value=[])  # never ssh in tests
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def stage(self, dest, *extra):
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            return stage_model.main(["unsloth/M-GGUF", "--variant", "M-Q4_K_M", "--dest", str(dest),
+                                     "--archive", str(self.root), "--host", "spark", *extra])
+
+    def test_peer_copy_is_temporary_released_and_swept(self):
+        hub = gguf_repo()
+        self.assertEqual(self.archive(hub, "unsloth/M-GGUF", "--include", "M-Q4_K_M.gguf"), 0)
+        peer_store, dest = self.tmp / "peer", self.tmp / "store"
+        self.assertEqual(self.stage(peer_store, "--nas"), 0, self.out.getvalue())
+        rel = f"unsloth/M-GGUF@{COMMIT[:8]}"
+
+        def fake_rsync(cmd, stdin=None):  # the direct link, as a local copy of the files-from list
+            for name in stdin.decode().split():
+                (dest / rel / name).write_bytes((peer_store / rel / name).read_bytes())
+        with unittest.mock.patch.object(stage_model, "peer_has", side_effect=lambda *a: a[2]) as has, \
+                unittest.mock.patch.object(stage_model, "run", side_effect=fake_rsync):
+            self.assertEqual(self.stage(dest), 0, self.out.getvalue())
+        self.assertTrue(has.called)
+        self.assertTrue((dest / rel / stage_model.TEMP).is_file())
+        self.assertEqual((dest / rel / "M-Q4_K_M.gguf").read_bytes(), hub.files["M-Q4_K_M.gguf"])
+        snapshot = json.loads((self.root / "catalog/catalog.json").read_text())
+        self.assertEqual([s["path"] for s in snapshot["revisions"][0]["staged"]], [str(peer_store / rel)])
+        # A sweep keeps a fresh temporary copy and removes a stale one; a permanent copy is never swept.
+        self.assertEqual(stage_model.gc_temp(dest, 48), 0)
+        old = time.time() - 72 * 3600
+        os.utime(dest / rel / stage_model.TEMP, (old, old))
+        self.assertEqual(stage_model.gc_temp(peer_store, 0), 0)
+        self.assertEqual(stage_model.gc_temp(dest, 48), 1)
+        self.assertFalse((dest / rel).exists())
+        # --release removes a temporary copy and refuses a permanent one.
+        with unittest.mock.patch.object(stage_model, "peer_has", side_effect=lambda *a: a[2]), \
+                unittest.mock.patch.object(stage_model, "run", side_effect=fake_rsync):
+            self.assertEqual(self.stage(dest), 0)
+        self.assertEqual(stage_model.main(["unsloth/M-GGUF", "--release", "--dest", str(dest), "--archive", str(self.root)]), 0)
+        self.assertFalse((dest / rel).exists())
+        self.assertEqual(self.stage(peer_store, "--release"), 1)
+        self.assertTrue((peer_store / rel / arc.MANIFEST).is_file())
+
+    def test_a_short_commit_resolves_against_the_archive(self):
+        hub = gguf_repo()
+        self.assertEqual(self.archive(hub, "unsloth/M-GGUF", "--include", "M-Q4_K_M.gguf"), 0)
+        dest = self.tmp / "store"
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            self.assertEqual(stage_model.main([f"unsloth/M-GGUF@{COMMIT[:8]}", "--variant", "M-Q4_K_M", "--dest",
+                                               str(dest), "--archive", str(self.root), "--host", "spark"]), 0,
+                             self.out.getvalue())
+        self.assertTrue((dest / "unsloth" / f"M-GGUF@{COMMIT[:8]}" / arc.MANIFEST).is_file())
+
+    def test_peer_without_the_revision_falls_back_to_the_nas_and_stays(self):
+        hub = gguf_repo()
+        self.assertEqual(self.archive(hub, "unsloth/M-GGUF", "--include", "M-Q4_K_M.gguf"), 0)
+        dest = self.tmp / "store"
+        with unittest.mock.patch.object(stage_model, "peer_has", return_value=[]):
+            self.assertEqual(self.stage(dest), 0, self.out.getvalue())
+        self.assertFalse((dest / f"unsloth/M-GGUF@{COMMIT[:8]}" / stage_model.TEMP).exists())
+
     def test_the_hub_token_is_not_passed_to_ssh_or_rsync(self):
         seen = []
         with unittest.mock.patch.dict(os.environ, {"HF_TOKEN": TOKEN, "HUGGING_FACE_HUB_TOKEN": TOKEN}), \

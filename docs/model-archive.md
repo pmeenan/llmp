@@ -490,6 +490,26 @@ over the direct link (`rsync` over SSH with AES-128-GCM to the peer's
 direct-link address, environment.md), never a second NAS read, has the
 peer rehash them with `sha256sum -c`, and copies the manifest last.
 
+**One copy per checkpoint (owner, 2026-11-17).** A staged source lives on one
+Spark. Staging on the other first looks at the peer (the direct-link address is
+built in for `spark` and `spark-b`): when the peer has the revision staged
+(manifest present) and holds most of the selected bytes at their manifest sizes, those files are pulled over
+the link instead of the NAS, rehashed against the archive's manifest (the rest, small files or
+others the peer lacks, come from the NAS), and the copy is marked temporary (`.llmp-temp`; no catalog `stage` event, so the catalog
+still names the one permanent copy). A peer copy pushed with `--peer` is marked
+the same way. Otherwise the files come from the NAS and stay. A job that needed a
+temporary copy ends with `mise run stage -- ORG/REPO@COMMIT --release` (removes it
+only if marked); `tools/require-staged` refreshes the marker's mtime, and
+`stage --gc-temp [HOURS]` (also run, 48 h, at the start of every stage) removes
+copies unused that long. `--nas` skips the peer source. `--peer` is for when the
+other Spark will need the copy soon; it is not a way to keep two.
+
+Source checkpoints live only under `~/.local/share/llmp/models/` so this one mechanism
+tracks them. A copy made elsewhere (`reference-models/`, `mimo-reference/model`, a slice's
+`gguf-*` directory) is moved into its `<org>/<repo>@<commit8>/` directory and adopted
+(`stage-model REV --adopt DIR [--variant GLOB]`, which verifies it against the archived
+manifest), or hardlinked from there (a hardlink costs no space); never a second download.
+
     ssh spark 'cd ~/src/llmp && ~/.local/bin/spark-job start --shared --name stage-dsv4 --timeout 3600 -- \
       ~/.local/bin/mise exec -- tools/stage-model unsloth/DeepSeek-V4-Flash-0731-GGUF \
         --variant "UD-Q2_K_XL/*" --peer spark-b --peer-address 10.100.208.2'
@@ -520,7 +540,9 @@ printing the command that stages it. Tests that need a staged source skip, namin
 when it is absent (`tests/support/staged_source.h`); serving and numerics tests
 read published artifacts only (docs/workflow-reference.md, "Model tests"). Light reads of the archive itself
 (`/mnt/llm/checkpoints/hf`, as many golden scripts do) stay allowed. Delete
-staged copies once no import or reference run needs them (rule 8's cleanup).
+staged copies once no import or reference run needs them (rule 8's cleanup); a
+checkpoint is permanently staged on one Spark at most, the other Spark's job
+takes a temporary peer copy and releases it ([above](#staging-to-the-sparks)).
 
 ## The native importer and `llmp install`
 

@@ -538,6 +538,12 @@ not a second time from the internet.
   job (a big copy must not hold the GPU lock); harnesses check with
   `tools/require-staged`, which prints the staged directory or the command
   to stage it ([model-archive.md](model-archive.md#sources-stay-on-the-nas)).
+  **One copy per checkpoint** (owner, 2026-11-17): a checkpoint is staged
+  permanently on one Spark; a job on the other runs the same `mise run stage --
+  ORG/REPO@COMMIT` job, which pulls a temporary copy from the peer over the
+  direct link (not the 118 MB/s NAS) and marks it, and the job's last step is
+  `mise run stage -- ORG/REPO@COMMIT --release` (a stale one is swept after
+  48 h).
 - **Dropping the page cache** (owner, 2026-11-15; RE-057). A filled page
   cache on the GB10's unified memory stalls plan lowering and CUDA graph
   instantiation by seconds and halves decode in a timing run's first cells,
@@ -1058,7 +1064,7 @@ rule 14); "It runs latency-sensitive measurements".
    sources with `rsync -rlpc --exclude=/build --exclude=/.env`: the token
    never leaves the workstation). Job steps call
    `~/.local/bin/mise`. Checkpoints come from the model archive (rule 14),
-   staged on `spark` and copied to `spark-b` over the direct link. Details: docs/workflow.md
+   staged on one Spark; the other takes a temporary peer copy over the direct link (`stage --release` when done). Details: docs/workflow.md
    ("Long runs on the Sparks"), docs/environment.md.
 ```
 

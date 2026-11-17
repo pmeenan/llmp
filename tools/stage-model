@@ -6,6 +6,8 @@
     stage-model ORG/REPO[@COMMIT] [--variant GLOB]... [--dest DIR] [--host NAME]
                 [--peer HOST [--peer-address ADDR] [--peer-dest DIR]] [--archive DIR]
     stage-model ORG/REPO@COMMIT --adopt DIR      verify an existing local copy, write its manifest
+    stage-model ORG/REPO@COMMIT --release        remove this host's temporary peer copy
+    stage-model --gc-temp [HOURS]                remove temporary copies unused for HOURS (default 48)
 
 Run on the receiving Spark (docs/model-archive.md, "Staging to the
 Sparks"). Copies the selected variants (globs over variant IDs; all when
@@ -17,6 +19,16 @@ byte. --peer then sends the verified files over SSH (AES-128-GCM, to
 sha256sum -c and sends the manifest last. Records `stage` events. A rerun
 keeps what already matches. --dest defaults to ~/.local/share/llmp/models
 (owner environment).
+
+Each staged checkpoint lives on one Spark (owner, 2026-11-17). When the
+revision is not staged here and the other Spark has it complete (manifest present, selected files at their size), the files come over the direct
+link, are rehashed against the archive's manifest, and the copy is marked
+temporary (`.llmp-temp`, whose mtime is its last use; tools/require-staged
+refreshes it). A peer copy sent with --peer is marked the same way. Without a
+peer copy, the files come from the NAS and stay (permanent). Remove a temporary
+copy with --release when the job ends; --gc-temp, also run (48 h) at the start
+of every stage, removes the forgotten ones. --release and --gc-temp never touch
+an unmarked copy; --nas skips the peer source.
 """
 
 import sys
@@ -28,18 +40,23 @@ import fnmatch
 import os
 import pathlib
 import shlex
+import shutil
 import subprocess
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import llmp_archive as arc  # noqa: E402
 
 TOOL = f"stage-model/{arc.TOOL_VERSION}"
 CIPHER = "aes128-gcm@openssh.com"
+TEMP = ".llmp-temp"  # marks a temporary peer copy; its mtime is the last use
+DIRECT_PEERS = {"spark": ("spark-b", "10.100.208.1"), "spark-b": ("spark", "10.100.208.2")}  # docs/environment.md
+GC_HOURS = 48.0
 
 
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="stage-model", description=__doc__.split("\n\n")[0])
-    p.add_argument("repo", help="ORG/REPO[@COMMIT]; without a commit, the newest archived one")
+    p.add_argument("repo", nargs="?", help="ORG/REPO[@COMMIT]; without a commit, the newest archived one")
     p.add_argument("--variant", action="append", default=[], metavar="GLOB")
     p.add_argument("--dest", type=pathlib.Path, default=pathlib.Path.home() / ".local/share/llmp/models")
     p.add_argument("--host", default=arc.host_name(), help="this host's name in the catalog")
@@ -47,15 +64,64 @@ def parse_args(argv):
     p.add_argument("--peer-address")
     p.add_argument("--peer-dest", help="the peer's store (default: the same path as --dest)")
     p.add_argument("--adopt", type=pathlib.Path)
+    p.add_argument("--nas", action="store_true", help="never use the other Spark's copy as the source")
+    p.add_argument("--release", action="store_true", help="remove this host's temporary copy of the revision")
+    p.add_argument("--gc-temp", nargs="?", type=float, const=GC_HOURS, metavar="HOURS",
+                   help="remove temporary copies unused for HOURS (default 48), then exit")
     p.add_argument("--archive", type=pathlib.Path,
                    default=pathlib.Path(os.environ.get("LLMP_ARCHIVE", "/mnt/llm/checkpoints")))
     args = p.parse_args(argv)
-    args.repo, _, args.commit = args.repo.partition("@")
+    if args.gc_temp is None and not args.repo:
+        p.error("a repo is required")
+    args.repo, _, args.commit = (args.repo or "").partition("@")
     return args
 
 
 def log(message: str) -> None:
     print(f"stage-model: {message}", flush=True)
+
+
+def gc_temp(dest: pathlib.Path, hours: float) -> int:
+    """Remove temporary copies whose marker is older than `hours`; returns how many."""
+    removed = 0
+    cutoff = time.time() - hours * 3600
+    for marker in dest.glob(f"*/*/{TEMP}"):
+        try:
+            if marker.stat().st_mtime < cutoff:
+                log(f"removing unused temporary copy {marker.parent}")
+                shutil.rmtree(marker.parent)
+                removed += 1
+        except OSError as error:
+            log(f"cannot remove {marker.parent}: {error}")
+    return removed
+
+
+def release(directory: pathlib.Path) -> bool:
+    if not (directory / TEMP).is_file():
+        log(f"{directory} is not a temporary copy; kept")
+        return False
+    shutil.rmtree(directory)
+    log(f"removed temporary copy {directory}")
+    return True
+
+
+def peer_has(address: str, peer_target: str, files: list[dict], manifest_bytes: bytes = b"") -> list[dict]:
+    """The selected files a staged peer holds at their manifest size (the pull is rehashed here anyway)."""
+    script = f"cd {shlex.quote(peer_target)} && [ -f {shlex.quote(arc.MANIFEST)} ] && " \
+        "for f in " + " ".join(shlex.quote(e["path"]) for e in files) + \
+        '; do [ -f "$f" ] && stat -c "%n %s" -- "$f"; done; true'
+    try:
+        out = subprocess.run(["ssh", "-c", CIPHER, "-o", "BatchMode=yes", address, script], input=None,
+                             capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if out.returncode != 0:
+        return []
+    sizes = {}
+    for line in out.stdout.decode(errors="replace").splitlines():
+        name, _, size = line.rpartition(" ")
+        sizes[name] = size
+    return [e for e in files if sizes.get(e["path"]) == str(e["size"])]
 
 
 def selected(manifest: dict, globs: list[str]) -> list[dict]:
@@ -75,6 +141,11 @@ def selected(manifest: dict, globs: list[str]) -> list[dict]:
 
 
 def find_revision(root: pathlib.Path, repo: str, commit: str) -> tuple[pathlib.Path, dict]:
+    if commit and len(commit) < 40:  # require-staged's ORG/REPO@<first 8>: resolve against the archive
+        matches = [c for c, _ in arc.list_revisions(root, repo) if c.startswith(commit.lower())]
+        if len(matches) != 1:
+            raise arc.ArchiveError(f"{repo}@{commit}: {len(matches)} archived revisions match")
+        commit = matches[0]
     if commit:
         directory = arc.revision_dir(root, repo, commit)
         manifest = arc.read_manifest(directory)
@@ -101,20 +172,41 @@ def main(argv=None) -> int:
         os.nice(10)
     except OSError:
         pass
+    if args.gc_temp is not None:
+        gc_temp(args.dest, args.gc_temp)
+        return 0
     try:
         root = arc.open_root(args.archive, create=False)
         source, manifest = find_revision(root, arc.check_repo(args.repo), args.commit)
         repo, commit = manifest["repo"], manifest["commit"]
         manifest_bytes = arc.read_capped(source / arc.MANIFEST, arc.MANIFEST_CAP)
-        files = selected(manifest, args.variant)
         org, name = repo.split("/")
+        if args.release:
+            target = args.dest / pathlib.PurePosixPath(org, f"{name}@{commit[:8]}")
+            return 0 if release(target) or not target.exists() else 1
+        files = selected(manifest, args.variant)
         relative = pathlib.PurePosixPath(org, f"{name}@{commit[:8]}")
         target = args.adopt or args.dest / relative
+        if args.release:
+            return 0 if release(target) or not target.exists() else 1
+        if not args.adopt:
+            gc_temp(args.dest, GC_HOURS)
+        peer_name, peer_addr = DIRECT_PEERS.get(args.host, (None, None))
+        peer_files = []
+        if not args.adopt and not args.nas and peer_name and not (target / arc.MANIFEST).is_file():
+            peer_files = peer_has(peer_addr, str(args.dest / relative), files, manifest_bytes)
+        peer_src = sum(e["size"] for e in peer_files) * 2 > sum(e["size"] for e in files)  # most bytes, not just READMEs
         writer = arc.writer_id(args.host)
         variants = [v["id"] for v in manifest["variants"]
                     if not args.variant or any(fnmatch.fnmatchcase(v["id"], g) for g in args.variant)]
         if not args.adopt:
             target.mkdir(parents=True, exist_ok=True)  # local; the archive's directories are never made here
+        if peer_src:
+            (target / TEMP).write_text(f"copied from {peer_name} at {time.time()}\n")
+            log(f"{peer_name} holds {repo}@{commit[:8]}; copying over the direct link (temporary copy)")
+            listing = "".join(f"{e['path']}\n" for e in peer_files).encode()  # the rest come from the NAS below
+            run(["rsync", "-rlp", "--size-only", "--partial", "--files-from=-", "-e", f"ssh -c {CIPHER}",
+                 f"{peer_addr}:{args.dest / relative}/", f"{target}/"], listing)  # hashed against the archive below
         for e in files:
             final = target / e["path"]
             if args.adopt:
@@ -129,14 +221,18 @@ def main(argv=None) -> int:
                 raise arc.ArchiveError(f"{e['path']}: another stage of this revision is running here")
             log(f"{e['path']}: staged and verified ({e['size']:,} bytes)")
         arc.atomic_write(target / arc.MANIFEST, manifest_bytes, writer)
-        arc.write_event(root, "stage", {"host": args.host, "repo": repo, "commit": commit, "path": str(target),
-                                        "variants": variants}, TOOL)
+        if (target / TEMP).is_file():
+            os.utime(target / TEMP)
+        else:  # a temporary copy is not a staging the catalog should send later jobs to
+            arc.write_event(root, "stage", {"host": args.host, "repo": repo, "commit": commit,
+                                            "path": str(target), "variants": variants}, TOOL)
         log(f"staged {repo}@{commit} at {target}")
         if args.peer:
             address = args.peer_address or args.peer
             peer_target = f"{args.peer_dest or args.dest}/{relative}"
             ssh = f"ssh -c {CIPHER}"
-            run(["ssh", "-c", CIPHER, address, f"mkdir -p {shlex.quote(peer_target)}"])
+            run(["ssh", "-c", CIPHER, address, f"mkdir -p {shlex.quote(peer_target)} && "
+                 f"[ -f {shlex.quote(peer_target + '/' + arc.MANIFEST)} ] || touch {shlex.quote(peer_target + '/' + TEMP)}"])
             listing = "".join(f"{e['path']}\n" for e in files).encode()
             run(["rsync", "-rlpc", "--partial", "--files-from=-", "-e", ssh, f"{target}/",
                  f"{address}:{peer_target}/"], listing)
@@ -144,8 +240,6 @@ def main(argv=None) -> int:
             run(["ssh", "-c", CIPHER, address, f"cd {shlex.quote(peer_target)} && nice sha256sum -c --quiet -"],
                 sums)
             run(["rsync", "-p", "-e", ssh, str(target / arc.MANIFEST), f"{address}:{peer_target}/"])
-            arc.write_event(root, "stage", {"host": args.peer, "repo": repo, "commit": commit,
-                                            "path": peer_target, "variants": variants}, TOOL)
             log(f"staged and verified on {args.peer} at {peer_target}")
         arc.compact(root)
         return 0
