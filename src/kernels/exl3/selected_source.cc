@@ -1249,7 +1249,14 @@ class Source final : public kernels::SelectedSource {
             auto& devices = GenericGemv();
             const std::lock_guard lock(devices.mutex);
             if (devices.broad == nullptr) devices.broad = declaration.capability->accepts;
-            if (!std::ranges::contains(devices.capacities, *capacity_))
+            // One counts table per architecture, the newest source's: a process has one
+            // device per architecture, and a first-wins entry kept the counts of whichever
+            // source was built earlier (RE-077).
+            const auto same_arch =
+                std::ranges::find(devices.capacities, capacity_->arch, &GemvCapacity::arch);
+            if (same_arch != devices.capacities.end())
+              *same_arch = *capacity_;
+            else
               devices.capacities.push_back(*capacity_);
             declaration.capability->accepts = &AcceptsGemvAtDeviceOccupancy;
             declaration.variant +=

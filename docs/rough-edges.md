@@ -28,7 +28,7 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
-## RE-077: Four EXL3 GPU tests fail on the workstation's RTX 3080 Ti (sm_86), on main as on the GB10-tuned branches  (2026-11-16, status: open, slice D2f-1d)
+## RE-077: Four EXL3 GPU tests fail on the workstation's RTX 3080 Ti (sm_86), on main as on the GB10-tuned branches  (2026-11-16, status: fixed, slice RE-077)
 
 Workstation `native` build of main `6e6f55b2`, NVIDIA 595.99.02, RTX 3080 Ti,
 run directly (`exl3_selected_test`, `exl3_linear_test`). Observed:
@@ -45,6 +45,17 @@ pick the device's own plan off the GB10, as the reconstruction pins already
 do (`exl3_selected_test.cc` skips "the historical reconstruction pins").
 Impact: `gpu-discrete` runs of the EXL3 tests are red on main; on the Sparks
 they pass. Not fixed in D2f-1d (pre-existing, unrelated to its change).
+
+Fixed (RE-077 slice): (1) the GEMV offer was not reading the host device: the
+generic source's counts registry kept the first counts table registered for an
+architecture, so earlier tests' arch-121 sources won over the synthetic counts
+passed later (the test passed alone, failed after its neighbours). The newest
+source's counts now replace the architecture's entry. (2) The product already
+plans a zero-config (heuristic) algorithm on any non-GB10 device
+(`ReconstructionAlgorithms` has no pin there); only the tests imposed the GB10
+pins, so they now use the pin on the 48-SM GB10 and the same GEMM with
+cuBLASLt's own algorithm elsewhere (shape/output/stride refusals unchanged), and
+the three tests join the `gpu-discrete` set.
 
 ## RE-076: LongRoPE's short/long table must follow the context, not the step; Cohere's GGUF has normal tokens outside the byte alphabet  (2026-11-17, status: worked-around, slice F9a)
 

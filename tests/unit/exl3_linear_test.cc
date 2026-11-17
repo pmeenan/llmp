@@ -69,6 +69,7 @@
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+#include "providers/device_runtime.h"
 
 namespace {
 
@@ -89,18 +90,37 @@ constexpr int kBits = 4;
 // exl3-recon-pin.json's algorithms for 896 × 896 at 145 rows with an F32
 // output (HSS) and at 1,024 rows with an F16 output (HSH), each with the
 // GEMM it was pinned for.
-constexpr exl3::LtAlgorithm kPin145{.config = {67, 316, 1, 0, 0, 66, 35, 0, 0},
-                                    .m = 145,
-                                    .k = kK,
-                                    .n = kN,
-                                    .ldc = kN,
-                                    .output = Output::kF32};
-constexpr exl3::LtAlgorithm kPin1024{.config = {67, 409, 1, 0, 0, 30, 35, 0, 0},
-                                     .m = 1024,
-                                     .k = kK,
-                                     .n = kN,
-                                     .ldc = kN,
-                                     .output = Output::kF16};
+constexpr exl3::LtAlgorithm kGb10Pin145{.config = {67, 316, 1, 0, 0, 66, 35, 0, 0},
+                                        .m = 145,
+                                        .k = kK,
+                                        .n = kN,
+                                        .ldc = kN,
+                                        .output = Output::kF32};
+constexpr exl3::LtAlgorithm kGb10Pin1024{.config = {67, 409, 1, 0, 0, 30, 35, 0, 0},
+                                         .m = 1024,
+                                         .k = kK,
+                                         .n = kN,
+                                         .ldc = kN,
+                                         .output = Output::kF16};
+
+// The pins above are cuBLASLt algorithm IDs and tile configs measured on the GB10 (48 SMs);
+// cuBLASLt on another device refuses them (RE-077), and the product never imposes them there:
+// a source for another device plans each GEMM with a zero-config algorithm that Prepare
+// resolves through cuBLASLt's heuristic. Off the GB10 the same GEMM runs with that algorithm,
+// so exactness is still checked; only the GB10 pins' acceptance is GB10-specific.
+bool OnPinnedDevice() {
+  static const bool pinned = [] {
+    const auto facts = llmp::providers::QueryDeviceFacts(0);
+    return facts && facts->architecture == 1210 && facts->multiprocessors == 48;
+  }();
+  return pinned;
+}
+exl3::LtAlgorithm DevicePin(exl3::LtAlgorithm pin) {
+  if (!OnPinnedDevice()) pin.config = {};
+  return pin;
+}
+exl3::LtAlgorithm Pin145() { return DevicePin(kGb10Pin145); }
+exl3::LtAlgorithm Pin1024() { return DevicePin(kGb10Pin1024); }
 
 std::uint64_t Mix(std::uint64_t x) {
   x += 0x9E3779B97F4A7C15ULL;
@@ -348,7 +368,7 @@ class Exl3LinearTest : public ::testing::Test {
           .output = Output::kF32,
           .m = 145,
           .bias = 0};
-      const std::vector<exl3::LtAlgorithm> pins{kPin145};
+      const std::vector<exl3::LtAlgorithm> pins{Pin145()};
       check(exl3::ReconstructedLinear(*launch, **gemm, o, false, pins));
       r.recon = Download(o.y, 2 * Bytes16(145, kN));
     }
@@ -362,7 +382,7 @@ class Exl3LinearTest : public ::testing::Test {
                                     .output = Output::kF16,
                                     .m = 1024,
                                     .bias = bias};
-      const std::vector<exl3::LtAlgorithm> pins{kPin1024};
+      const std::vector<exl3::LtAlgorithm> pins{Pin1024()};
       check(exl3::ReconstructedLinear(*launch, **gemm, o, true, pins));
       r.fused = Download(o.y, Bytes16(1024, kN));
       o.y = Allocate(placement, Bytes16(1024, kN));
@@ -979,26 +999,26 @@ TEST_F(Exl3LinearTest, AReconstructionGemmRunsOnlyItsOwnPin) {
                                   .ldc = kN,
                                   .output = Output::kF32};
   const int sms = launch->sm_count();
-  EXPECT_TRUE((*gemm)->Check(o, kPin145, sms).has_value());
+  EXPECT_TRUE((*gemm)->Check(o, Pin145(), sms).has_value());
   // 1,024 rows' pin, a valid algorithm for this GEMM too, at 145 rows.
-  exl3::LtAlgorithm other = kPin1024;
+  exl3::LtAlgorithm other = Pin1024();
   other.output = Output::kF32;
   EXPECT_EQ(FailedCode((*gemm)->Check(o, other, sms)), exl3::KernelError::kRejected);
   EXPECT_EQ(FailedCode((*gemm)->Run(*launch, o, other, sms)), exl3::KernelError::kRejected);
   // 145 rows' pin at an unpinned 146 rows, and for the F16 output.
   exl3::ReconGemmOperands unpinned = o;
   unpinned.m = 146;
-  EXPECT_EQ(FailedCode((*gemm)->Check(unpinned, kPin145, sms)), exl3::KernelError::kRejected);
-  other = kPin145;
+  EXPECT_EQ(FailedCode((*gemm)->Check(unpinned, Pin145(), sms)), exl3::KernelError::kRejected);
+  other = Pin145();
   other.output = Output::kF16;
   EXPECT_EQ(FailedCode((*gemm)->Check(o, other, sms)), exl3::KernelError::kRejected);
   // A slice of a wider output: its pin names the slice's width and the
   // output's row stride.
-  other = kPin145;
+  other = Pin145();
   other.ldc = 2 * kN;
   EXPECT_EQ(FailedCode((*gemm)->Check(o, other, sms)), exl3::KernelError::kRejected);
   EXPECT_FALSE(launch->faulted());
-  EXPECT_TRUE((*gemm)->Run(*launch, o, kPin145, sms).has_value());
+  EXPECT_TRUE((*gemm)->Run(*launch, o, Pin145(), sms).has_value());
   Finish();
   EXPECT_FALSE(launch->faulted());
 }
@@ -1016,12 +1036,10 @@ TEST_F(Exl3LinearTest, DISABLED_TimingPackedAgainstReconstruction) {
     const char* name;
     int k, n;
   };
-  constexpr std::array kShapes{Shape{"qwen2.5-0.5b.q", 896, 896},
-                               Shape{"qwen2.5-0.5b.up", 896, 4864},
-                               Shape{"qwen2.5-0.5b.down", 4864, 896},
-                               Shape{"d2048.gate", 2048, 6144},
-                               Shape{"d4096.q", 4096, 4096},
-                               Shape{"d4096.up", 4096, 14336}};
+  constexpr std::array kShapes{
+      Shape{"qwen2.5-0.5b.q", 896, 896},     Shape{"qwen2.5-0.5b.up", 896, 4864},
+      Shape{"qwen2.5-0.5b.down", 4864, 896}, Shape{"d2048.gate", 2048, 6144},
+      Shape{"d4096.q", 4096, 4096},          Shape{"d4096.up", 4096, 14336}};
   constexpr std::array kRows{64, 96, 128, 144, 192, 256, 384, 512, 768, 1023, 1024, 1536, 2048};
   constexpr int kBatches = 3, kRuns = 10;
   const auto capacity = exl3::QueryPackedCapacity(0);
@@ -1039,9 +1057,8 @@ TEST_F(Exl3LinearTest, DISABLED_TimingPackedAgainstReconstruction) {
         if (!once()) return -1.0;
       }
       Finish();
-      seconds.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-                            .count() /
-                        kRuns);
+      seconds.push_back(
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / kRuns);
     }
     std::ranges::sort(seconds);
     return seconds[seconds.size() / 2];
@@ -1063,14 +1080,10 @@ TEST_F(Exl3LinearTest, DISABLED_TimingPackedAgainstReconstruction) {
       const auto plan = exl3::DefaultGemmPlan(llmp::format::Codebook::kMcg, *capacity, rows, sh.k,
                                               sh.n, kBits, Output::kF32, false, false, true);
       ASSERT_TRUE(plan) << (plan ? "" : plan.error());
-      const exl3::LinearOperands packed{.weights = weight,
-                                        .x = x,
-                                        .a_had = a_had,
-                                        .y = y,
-                                        .output = Output::kF32,
-                                        .m = rows};
-      const double t_packed = median(
-          [&] { return exl3::PackedGemmLinear(*launch, packed, *plan, 0).has_value(); });
+      const exl3::LinearOperands packed{
+          .weights = weight, .x = x, .a_had = a_had, .y = y, .output = Output::kF32, .m = rows};
+      const double t_packed =
+          median([&] { return exl3::PackedGemmLinear(*launch, packed, *plan, 0).has_value(); });
       double t_recon[2] = {};
       for (int fused = 0; fused < 2; ++fused) {
         const exl3::ReconstructedOperands o{.weights = weight,
@@ -1084,9 +1097,12 @@ TEST_F(Exl3LinearTest, DISABLED_TimingPackedAgainstReconstruction) {
                                             .workspace = w + aligned};
         std::vector<exl3::LtAlgorithm> algorithms;
         for (const int columns : exl3::ReconstructSlices(sh.n))
-          algorithms.push_back(
-              {.config = {}, .m = rows, .k = sh.k, .n = columns, .ldc = sh.n,
-               .output = Output::kF32});
+          algorithms.push_back({.config = {},
+                                .m = rows,
+                                .k = sh.k,
+                                .n = columns,
+                                .ldc = sh.n,
+                                .output = Output::kF32});
         t_recon[fused] = median([&] {
           return exl3::ReconstructedLinear(*launch, **gemm, o, fused != 0, algorithms).has_value();
         });

@@ -1519,11 +1519,16 @@ if(LLMP_CUDA)
   # in cudaMalloc memory and device VMM alike, every operand flush against
   # unmapped VMM granules (the over-read probe), and every refusal.
   add_executable(exl3_linear_test exl3_linear_test.cc)
-  target_link_libraries(exl3_linear_test PRIVATE llmp_exl3_kernels llmp_cuda_device_memory)
-  # On a discrete GPU too (`gpu-discrete`, D-082), all but what runs the
-  # reconstruction GEMM with its cuBLASLt algorithms pinned on a GB10.
+  target_link_libraries(exl3_linear_test PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+                                              llmp_cuda_device_runtime)
+  # On a discrete GPU too (`gpu-discrete`, D-082): the reconstruction GEMM runs
+  # the GB10's pinned cuBLASLt algorithms there and cuBLASLt's own choice
+  # elsewhere (RE-077).
   llmp_gpu_gtest(exl3_linear_test
                    DISCRETE Exl3LinearTest.TheRegistryBindsEachPathToItsOwnCalls
+                            Exl3LinearTest.AReconstructionGemmRunsOnlyItsOwnPin
+                            Exl3LinearTest.EveryPathIsExactAcrossMemoryKindsAndThePathsAgree
+                            Exl3LinearTest.NoKernelReadsOrWritesOutsideItsOperands
                             Exl3LinearTest.RefusesGridsThatAreNotCoresident
                             Exl3LinearTest.NoTwoLiveContextsShareLockSlots
                             Exl3LinearTest.AFaultReturnsAsAFaultAndStopsTheContext
