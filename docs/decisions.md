@@ -80,6 +80,17 @@ hard links of one file). Measured alternatives:
 "Test and benchmark link size"). Reopened if a test needs DWARF routinely
 (then default `compress`).
 
+**Kernel-object pruning measured, not done (TestLink-2, 2026-11-17).** Making the
+GGML kernel objects a static archive instead of an OBJECT library changes
+nothing: per-test cubin counts and the 28 GB tree were identical on spark-native
+(56 tests carry 177 cubins, 88 carry 1-176, 218 none; llmp-runtime's 177-cubin
+list identical). Every GPU test calls `LaunchContext`, `Implementations()` or
+the executor, and `implementations.cc` (table `kKernels`) and `executor.cc`
+(`Plan*` calls) reference every family's launcher, so the linker keeps all of
+them. Pruning needs the table and executor split into per-family registrations
+that the composition root (`llmp_kernel_set`) lists in full and a test lists in
+part; that touches runtime kernel registration and was not attempted.
+
 ## D-138: Stable artifact IDs name the model and quant; the content digest is the version; a re-import replaces in place (2026-11-17, status: owner direction 2026-11-17 ("Switch [to stable artifact IDs] and fold [ImportReplace] into that slice"; AGENTS.md rule 14), slice StableID; amends D-054's and D-056's identity rule and D-120; replaces slice ImportReplace's name map)
 
 **Decision.** An artifact's or composition's ID, its store directory's name
