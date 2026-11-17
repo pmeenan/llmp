@@ -39,6 +39,24 @@ one Spark and on two.
 
 ---
 
+## D-140: GPU fat binaries are compressed with `nvcc --compress-mode size`  (2026-11-17, status: accepted, slice FatbinCompress; owner, 2026-11-17: "Smaller binaries would be good if there's no runtime impact and minimal startup impact" and "we want to keep model swaps fast"; complements D-139)
+
+**Decision.** `LLMP_CUDA_COMPRESS_MODE` (cmake/toolchains/sdk.cmake) defaults to
+`size`, so every CUDA object, product and test, embeds compressed cubins. Empty
+restores nvcc's own default.
+
+**Why.** Measured on `spark` with the `cross` package profile, ABBA, 8 runs per
+arm ([experiment](experiments/m35-fbcomp/README.md)): llmp-runtime 552 → 373 MB
+(−32%), build tree 3.0 → 1.8 GB; steady state on Llama 3.2 1B and Gemma 4 31B
+within run spread (ratios 0.999–1.001 on Gemma); 11 physical swaps per run
+among Gemma 4 31B, Qwen3.8 27B and Muse NVFP4: swap-ready median 1.510 vs
+1.505 s, first use of a new family 2.39 vs 2.35 s; process start to ready
+within ±0.3 s. Lazy module loading (the default) decompresses only what runs.
+
+**Reopen if** a swap or first-use measurement regresses beyond its run spread,
+a deployment needs `CUDA_MODULE_LOADING=EAGER` (TestLink measured +6% startup
+there), or a newer nvcc changes the trade.
+
 ## D-139: Test and benchmark executables link without debug sections; a test-only shared library was measured and rejected  (2026-11-17, status: accepted, slice TestLink; owner, 2026-11-17: "Shrink the test binaries" and "Keep shipped as static"; applies D-060 and D-064 unchanged)
 
 **Decision.** `LLMP_TEST_LINK_DEBUG` (`strip` by default, `compress`, `full`) sets

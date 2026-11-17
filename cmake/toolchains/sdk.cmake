@@ -288,6 +288,17 @@ if(LLMP_CUDA)
     message(FATAL_ERROR "The SDK lacks CUDA for ${LLMP_CUDA_TARGET_DIR}; remove ${LLMP_SDK} and run `mise run setup`.")
   endif()
   set(CMAKE_CUDA_FLAGS_INIT "--target-directory ${LLMP_CUDA_TARGET_DIR}")
+  # Fat binary compression (D-140): `size` shrinks the embedded cubins (runtime
+  # 552 -> 373 MB) with no measured steady-state, swap or startup cost under
+  # lazy module loading; empty keeps nvcc's own default.
+  set(LLMP_CUDA_COMPRESS_MODE "size" CACHE STRING "nvcc --compress-mode for the fat binaries: empty (nvcc's default), default, size, speed, balance or none")
+  set_property(CACHE LLMP_CUDA_COMPRESS_MODE PROPERTY STRINGS "" default size speed balance none)
+  if(NOT LLMP_CUDA_COMPRESS_MODE STREQUAL "")
+    if(NOT LLMP_CUDA_COMPRESS_MODE MATCHES "^(default|size|speed|balance|none)$")
+      message(FATAL_ERROR "LLMP_CUDA_COMPRESS_MODE is '${LLMP_CUDA_COMPRESS_MODE}': use default, size, speed, balance or none.")
+    endif()
+    string(APPEND CMAKE_CUDA_FLAGS_INIT " --compress-mode ${LLMP_CUDA_COMPRESS_MODE}")
+  endif()
   # The GB10, and the discrete GPUs the profile names (D-082), as SASS: no
   # PTX to JIT (D-011, D-032). Each is named explicitly, never detected.
   # Spark builds stay GB10-only. LLMP_CUDA_DISCRETE_SASS is the discrete
