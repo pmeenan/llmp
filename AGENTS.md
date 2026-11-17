@@ -212,7 +212,9 @@ review → commit loop, the heavy path, the ground rules in brief.
    archive; unused checkpoints go to the NAS; a worktree with unmerged work is
    listed for the owner, never dropped.
 9. **Hosts: the Sparks first, the workstation as overflow (owner,
-   2026-11-17).** Goal: all three machines busy on project work at all times.
+   2026-11-17).** Goal: all three machines busy on project work at all times,
+   non-timing work stacked as heavily as each machine supports, and exclusive
+   time spent only on the timed measurement (no builds, staging or setup in it).
    Work goes to whichever host can start it soonest; an idle Spark wins. The workstation is available, never preferred, for work it can
    run (`native`, `cpu` and `cross` builds, CPU and qemu tests, every GPU test
    the RTX 3080 Ti can run (sm_86, 12 GB), lint, tool tests) under `hostlock
