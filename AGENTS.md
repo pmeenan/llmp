@@ -354,7 +354,11 @@ review → commit loop, the heavy path, the ground rules in brief.
     files), so the source checkpoint can be archived or deleted afterwards;
     staged checkpoints stay only while an import or reference run needs them.
     Staging is its own `spark-job --shared` job before the GPU job, never a
-    step inside a `--gpu` job (owner, 2026-11-16).
+    step inside a `--gpu` job (owner, 2026-11-16). One copy per model/quant
+    per machine (owner, 2026-11-17): slices import into the shared store and
+    reference engines read the staged checkpoint, never slice-private stores
+    or checkpoint copies; a new import replaces the old one (keep both only
+    while an import A/B needs them).
 
 ## Current status
 
