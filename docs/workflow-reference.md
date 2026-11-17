@@ -496,6 +496,19 @@ entries' builds that no remaining entry uses. Commits from before tools3a
 build without the compiler cache, so their first reference build is a full
 one; later ones hit the cache.
 
+## Test and benchmark link size
+
+Every test and benchmark executable links the product statically (D-060), so
+a spark-native tree is large and each build relinks 387 of them. Since D-139
+they link without debug sections by default (`LLMP_TEST_LINK_DEBUG=strip`);
+symbols stay, and the objects keep their DWARF. To debug one test, relink it
+with `cmake -DLLMP_TEST_LINK_DEBUG=compress build/<preset>` (or `full`) and
+`ninja tests/unit/<name>`. Product binaries and the `cross` package are not
+affected. cuBLAS exists once per host (`lib/llmp` and `cublas/` are hard links).
+Numbers: [D-139](decisions.md). One worktree's tree is still tens of GB, so keep
+the number of live spark-native trees per Spark low and delete a slice's `build/`
+when it merges.
+
 ## Long runs on the Sparks
 
 Every Spark build, test, lint or measurement job runs through the installed

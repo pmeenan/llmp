@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
 
+llmp_test_link_options()
+
 # Unit tests of llmpalooza's modules, one GoogleTest executable per module
 # (docs/architecture.md#testing). Every test carries the `unit` label.
 

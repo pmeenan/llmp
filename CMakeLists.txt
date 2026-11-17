@@ -179,6 +179,25 @@ function(llmp_test_executable target)
   endif()
 endfunction()
 
+# Debug information in test and benchmark executables (TestLink, D-139). Each
+# executable statically links the whole product, and its DWARF was 55% of a
+# spark-native build (about 313 MB of 564 MB per binary). `strip` (default) links
+# without debug sections (symbols stay, objects keep their DWARF; relink with
+# `compress` or `full` to debug a test); `compress` compresses the debug
+# sections at link time; `full` is the old behaviour. Product executables (src/, packaging) are never affected: this
+# applies to the directories that call llmp_test_link_options().
+set(LLMP_TEST_LINK_DEBUG "strip" CACHE STRING "Debug sections of test and benchmark executables: compress, strip or full")
+set_property(CACHE LLMP_TEST_LINK_DEBUG PROPERTY STRINGS compress strip full)
+function(llmp_test_link_options)
+  if(LLMP_TEST_LINK_DEBUG STREQUAL "compress")
+    add_link_options("LINKER:--compress-debug-sections=zstd")
+  elseif(LLMP_TEST_LINK_DEBUG STREQUAL "strip")
+    add_link_options("LINKER:--strip-debug")
+  elseif(NOT LLMP_TEST_LINK_DEBUG STREQUAL "full")
+    message(FATAL_ERROR "LLMP_TEST_LINK_DEBUG is '${LLMP_TEST_LINK_DEBUG}': use compress, strip or full.")
+  endif()
+endfunction()
+
 # Third-party sources: the profile's closure from the source lock, checked
 # against it before any of their CMake code runs (D-057). After the flags
 # above, so they build under the same toolchain and without exceptions.

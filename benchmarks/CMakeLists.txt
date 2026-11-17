@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 llmpalooza contributors
 # SPDX-License-Identifier: Apache-2.0
 
+llmp_test_link_options()
+
 # Measurement harnesses: built with the rest, never run by CTest. Each
 # prints aggregate tables that a report under docs/experiments/ records.
 

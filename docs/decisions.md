@@ -39,6 +39,47 @@ one Spark and on two.
 
 ---
 
+## D-139: Test and benchmark executables link without debug sections; a test-only shared library was measured and rejected  (2026-11-17, status: accepted, slice TestLink; owner, 2026-11-17: "Shrink the test binaries" and "Keep shipped as static"; applies D-060 and D-064 unchanged)
+
+**Decision.** `LLMP_TEST_LINK_DEBUG` (`strip` by default, `compress`, `full`) sets
+the debug sections of the executables under `tests/unit` and `benchmarks`:
+`strip` links with `--strip-debug`, `compress` with `--compress-debug-sections=zstd`,
+`full` is the previous behaviour. Symbols stay in every mode, so crash traces
+symbolize; the object files keep their DWARF, so debugging a test means
+relinking it with `-DLLMP_TEST_LINK_DEBUG=compress` (or `full`). Product
+executables, the shipped `cross` package and every library are untouched: only
+link options of test and benchmark targets change, no compile flag, so ccache
+keys and objects are unchanged. D-060's static libstdc++, libgcc and CUDA
+runtime and D-064's "nothing builds a shared library" stand.
+
+**Context.** A spark-native tree was 56 GB: objects 2.6 GB, 387 test and
+benchmark executables the rest, because each statically links the product
+(audio_serving_gpu_test: 564 MB = 313 MB DWARF, 212 MB fat binary of 177
+cubins, 28 MB code). cuBLAS is not duplicated (`lib/llmp` and `cublas/` are
+hard links of one file). Measured alternatives:
+
+- *Test-only shared library of the product code.* Rejected for now. It needs
+  every product library compiled `-fPIC` (today's objects are not, so the
+  spark-native product binaries would change too), loses link-time
+  `--wrap` of CUDA and cuBLAS calls (the launch recorder and eight more
+  tests wrap calls made inside the code the library would hold), and puts a
+  second static libstdc++ and CUDA runtime in each process unless their symbols
+  are exported from the library (D-060 allows only the same-artifact form).
+  The owner then decided that shipped binaries stay static. Reopen as a
+  test-profile-only slice if stripping is not enough: opt out the wrapping tests,
+  build the product libraries `-fPIC` in test profiles only and export the C++
+  and CUDA runtime from one library.
+- *Merging tests into a few executables.* Rejected: 315 sources share
+  non-anonymous names and fixtures (ODR), `--wrap` options and fake-versus-real
+  backend link sets differ per test, and ctest names, labels and `-R` selection
+  would have to be rebuilt.
+- *Fat binaries.* About 40% of a binary; they change with compile flags
+  (`nvcc --compress-mode`), which would also change product objects. Not done.
+
+**Consequences.** Numbers are in the slice's hand-back (workflow-reference.md,
+"Test and benchmark link size"). Reopened if a test needs DWARF routinely
+(then default `compress`).
+
 ## D-138: Stable artifact IDs name the model and quant; the content digest is the version; a re-import replaces in place (2026-11-17, status: owner direction 2026-11-17 ("Switch [to stable artifact IDs] and fold [ImportReplace] into that slice"; AGENTS.md rule 14), slice StableID; amends D-054's and D-056's identity rule and D-120; replaces slice ImportReplace's name map)
 
 **Decision.** An artifact's or composition's ID, its store directory's name
