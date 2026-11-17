@@ -2174,7 +2174,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   (failed; its 386 projections run the decode-matrix kernels at 4,096 rows)**; the ExLlamaV3 4.0 bpw checkpoint
   (`turboderp/Muse-Glimmer-30B-exl3@cbe266d6`; artifact `8188cca2…`, not approved)
   passes its short gate against ExLlamaV3 (0 hard, mean |ΔNLL| 0.0067) with
-  **prefill −76.7% and decode −20.1% at 8K (failed; after D2f-1's reconstruct-into-cuBLAS prefill, prefill passes at 1.05-1.39x of ExLlamaV3 at 512/2K/8K; after D2f-1c's decode tile rule, decode 0.887x of ExLlamaV3 at 8K and 0.91-0.92x at C1/C2/C4 after 1K, still open)**. Both import after the
+  **prefill −76.7% and decode −20.1% at 8K (failed; after D2f-1's reconstruct-into-cuBLAS prefill, prefill passes at 1.05-1.39x of ExLlamaV3 at 512/2K/8K; after D2f-1c's decode tile rule and D2f-1d's attention skip, decode 0.93x of ExLlamaV3 at 8K and 0.93-0.95x at C1/C2/C4 after 1K, same session; passes D-085)**. Both import after the
   importer's all-or-none norm fold and (EXL3) the GEMV selection fix.
   The transformers dialect carries zero-centred block norms and an ordinary
   final norm, so those norms run as `1 + w` at run time. Since slice fill1 it

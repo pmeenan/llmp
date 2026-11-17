@@ -1,0 +1,34 @@
+{
+  "format": "llmp-d2f1d-prereg/1",
+  "name": "D2f-1d: EXL3 decode against ExLlamaV3, continued (D2f-1c's prereg.json addendum)",
+  "written": "2026-11-16, after the discovery screens (d2f1d-screen1, spark) and before any end-to-end speed or quality run of these changes",
+  "discovery": {
+    "products": "llmp_exl3_decode_screen (d2f1d-screen1) at 1, 2 and 4 rows on Muse's and Gemma 4 31B's products: averaged over the rows, no grid below the full 48 blocks is consistently faster for the chosen 16x32x256 or 16x16x512 tile (per-grid means 0.95-1.16x of 48 blocks; every grid from 36 to 46 blocks is slower than 48 on some products and faster on others); D2f-1c's 'up to 1.07-1.11x at 40-46 blocks' was the minimum over 24 noisy plans (winner's curse). 16x16x512 at 48 blocks is 1.01-1.02x faster than 16x32x256 where it has 16 or more column tiles (n >= 8,192), slower below. Neither reaches the paper-cut rule's 1.05x: no plan change is taken.",
+    "conversions": "nsys of Muse at 8K (D2f-1c, the new build): 418 F32-to-F16 input conversions a step, 1.0 ms of 71.1 ms, one before every packed product and k/v GEMV.",
+    "attention": "Muse's 39 sliding layers (window 2,048) read a ring of min(context, window + chunk bound) cells; at an 8K depth the decode row reads all 8K cells and flash_attn_ext_vec (2.3 ms a step) weighs the ones its mask hides. 1K to 8K costs Muse 3.0 ms a token against ExLlamaV3's 0.9 ms."
+  },
+  "change": [
+    "ExLlamaV3 patch 0011: the GEMM and GEMV kernels take an F32 input (A_f32) and round it to half as their input Hadamard loads it; the selected source passes the F32 input to the GEMM and GEMV instead of launching GGML's conversion first. Bit-identical by construction (the same round-to-nearest-even of the same values).",
+    "GGML patch 0025: flash_attn_ext_vec skips, per warp, the 32 cells of a tile that the mask hides from every query. Bit-identical by construction (a hidden cell adds exp(-inf) = 0)."
+  ],
+  "arms": {
+    "main": "the refbuild of main 011a5bd1 (tools/refbuild, spark-native)",
+    "new": "this tree (011a5bd1 plus the change), spark-native",
+    "exl3": "ExLlamaV3 v1.6.6 (exl3_speed.py, D2f-2's) on the same files and IDs"
+  },
+  "part_level": "Bit-identity is checked, not timed, at the part level: the EXL3 unit and models tests (the multi-GEMM bit-identity test included) and the quality dumps below. Each change's own part is read from nsys of one Muse 8K request per arm (run.sh nsys): the conversions' launches gone, flash_attn_ext_vec's time a step.",
+  "speed": {
+    "cells": "As D2f-1c: C1 decode after an 8,192-token prompt (run.sh speed 8192, 3 repeats, 2 jobs an arm) and C1/C2/C4 after 1,024-token prompts (run.sh batch, 3 repeats); Muse, g31 and g41; q05 (Qwen2.5 0.5B EXL3 4.0 bpw, the pinned-profile fixture) C1/C2/C4 after 1,024 tokens only; arms main, new, new, main on spark-b, exclusive, cache dropped before each arm.",
+    "regression": "No new cell slower than main beyond main's own min-max range; a slower cell is a failed gate.",
+    "gain": "Speed-only changes (owner 2026-11-15): Muse C1 @8K at least 1.05x main with disjoint ranges, or each change's own part at least 1.05x (nsys) with no e2e regression (paper-cut rule, 2026-11-16).",
+    "comparator": "D-085: new tok/s >= 0.909 x ExLlamaV3's per Muse and g31 cell, ExLlamaV3 3 repeats per cell; a failure stays open with its number. g41 recorded, not governing."
+  },
+  "quality": {
+    "rule": "As D2f-1c (prompts-short.json, ExLlamaV3 teacher-forced reference, native at 1-row steps). Both changes are bit-identical by construction, so the governing check is exact: new's native-short-new-c1.jsonl equals main's per target (IDs and log-probabilities) for Muse and g31. If not identical, D2f-1c's rule governs (bounds-short and new mean |dNLL| <= 1.10 x main + 0.001) and the difference is investigated before landing."
+  },
+  "decision_tree": [
+    "Identical quality, no e2e regression, Muse C1 @8K >= 1.05x main or a part >= 1.05x -> land; close D2f-1c only if every Muse and g31 cell is >= 0.909 of ExLlamaV3, else keep it open with the numbers.",
+    "A cell regresses beyond main's range -> find the change responsible (nsys or one change reverted), restrict it, re-run that cell; never widen a bound.",
+    "Neither the gain nor a part-level 1.05x -> do not land the change that fails; record it."
+  ]
+}

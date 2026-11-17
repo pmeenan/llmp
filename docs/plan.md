@@ -309,7 +309,7 @@ D1, D2 and T9 landed; details in the audit above):
       1.05-1.39x of ExLlamaV3 at 512/2K/8K (was 0.4-0.5x) and Qwen2.5 0.5B
       4.5 bpw at 512 rows 0.996x. **Open:** Qwen 2K/8K at 0.75x/0.62x, outside
       the linears (T40 D64 masked-GQA attention and F32 elementwise work;
-      D2f-2/D2f-3), Muse decode -20% (D2f-1c: now 0.887x at 8K).
+      D2f-2/D2f-3), Muse decode -20% (D2f-1d: now 0.93x at 8K; Gemma 4 31B C2/C4 0.89-0.91x open).
       Its 0.18-0.39x baseline was measured under CUDA 13.4 and cuBLAS 13.8.0.4,
       the cuBLAS under which `recon_gemm`'s cuBLASLt pins were chosen;
       re-measure it on the 13.5 build (D-131) first. Also owed (D5 review,
@@ -351,9 +351,20 @@ D1, D2 and T9 landed; details in the audit above):
       on the GB10 it now takes the largest 16-row tile with at least 16 column tiles
       (`DefaultGemmPlan`): products 1.05-1.43x, decode Muse 1.11x and Gemma 4 31B EXL3
       1.20-1.24x over main at C1/C2/C4 and 8K, Gemma 4 26B-A4B EXL3 1.01-1.02x.
-      **Open:** Muse at 8K 0.887x of ExLlamaV3 (1K: 0.91-0.92x), Gemma 4 31B 0.89-0.91x;
-      left: the per-product grid (16x16x512 or 40-46 blocks up to 1.11x faster on the
-      widest products), the F32 input conversion a product, attention at depth; the rule
+      *D2f-1d (2026-11-16, [report](experiments/m35-d2f1d/README.md)):* the vector
+      attention skips cells its mask hides (GGML patch 0025, bit-identical): Muse's
+      attention 2.29 to 1.07 ms a step at 8K, decode 1.015-1.018x, no cell slower; the
+      per-product grid and 16x16x512 screened and not taken (no plan 1.05x across
+      products); an F32-input GEMM/GEMV built and reverted (never selected:
+      `trellis_products` shares one conversion per input). Same-session ExLlamaV3 ratios: Muse
+      0.93x at 8K and 0.93-0.95x at C1/C2/C4 after 1K, Gemma 4 31B 0.93x at 8K, 0.94x C1.
+      **Open:** Gemma 4 31B at C2 0.906x and C4 0.891x of ExLlamaV3 (C1 0.94x); next
+      (rule 13): an nsys census of ExLlamaV3 and ours on g31 at C2/C4, diffed per op and
+      kernel (its `MultiLinear` k/v pairing, its GEMM tile and grid per product, its
+      attention and norm launches), closing each difference generically. Also left: the
+      k/v pair in one launch (about 0.2 ms a Muse token); the F32 input conversions
+      (Muse 209 a step, 0.43 ms: let `trellis_products` leave plain F32-output products
+      to an F32-input GEMM/GEMV and measure); the rule
       on sm_86 (unmeasured, keeps the old choice); Gemma 4 31B EXL3 is 0.27 nats from
       ExLlamaV3 on raw text without `<bos>` in both arms (unexplained, not served).
 *Per-device kernel selection:*
@@ -420,7 +431,7 @@ D1, D2 and T9 landed; details in the audit above):
       GGML's block layout (gpt-oss BF16 vs vLLM prefill -61% to -65%, decode
       -10%); BF16 norms and router bias widened at import if measured; NVFP4
       attention projections on `fp8_scaled.split` (Ornith/Muse prefill -36% to
-      -66% vs vLLM); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse; D2f-1c: 0.887x of ExLlamaV3 at 8K); a serving-level
+      -66% vs vLLM); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse; D2f-1d: 0.93x of ExLlamaV3 at 8K); a serving-level
       ExLlamaV3 comparison (`exl3_speed.py` is a one-prompt harness).
 - [ ] **F4 follow-ups**: ~~sinks operand on `fused.owner_attention` and
       `ggml.flash_attn_ext.owners*` (+2.2 ms a C4 step)~~ *done (F4a,

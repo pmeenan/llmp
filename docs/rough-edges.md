@@ -28,6 +28,24 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-077: Four EXL3 GPU tests fail on the workstation's RTX 3080 Ti (sm_86), on main as on the GB10-tuned branches  (2026-11-16, status: open, slice D2f-1d)
+
+Workstation `native` build of main `6e6f55b2`, NVIDIA 595.99.02, RTX 3080 Ti,
+run directly (`exl3_selected_test`, `exl3_linear_test`). Observed:
+`Exl3SelectedTest.GenericGemvIsOfferedWhereTheDeviceCountsGiveItAPlan` does
+not offer the GEMV at 8 rows, k 6,656, n 3,072 although the test passes
+synthetic GB10 counts (arch 121), so something in the offer still reads the
+host device; `Exl3LinearTest.AReconstructionGemmRunsOnlyItsOwnPin`,
+`EveryPathIsExactAcrossMemoryKindsAndThePathsAgree` and
+`NoKernelReadsOrWritesOutsideItsOperands` fail with "cuBLASLt refuses the
+pinned algorithm for this GEMM: the requested functionality is not
+supported" (15 times): the reconstruction GEMM's pinned cuBLASLt algorithm
+is a GB10 measurement that sm_86 does not have. Expected: the tests skip or
+pick the device's own plan off the GB10, as the reconstruction pins already
+do (`exl3_selected_test.cc` skips "the historical reconstruction pins").
+Impact: `gpu-discrete` runs of the EXL3 tests are red on main; on the Sparks
+they pass. Not fixed in D2f-1d (pre-existing, unrelated to its change).
+
 ## RE-075: GGML's vector attention over Q4_0 keys scales Q's rounding error by each block's outlier  (2026-11-16, status: worked-around, slice KVQ4)
 
 `vec_dot_fattn_vec_KQ_q4_0` (fattn-common.cuh) takes the dot of K's unsigned

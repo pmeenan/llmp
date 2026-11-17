@@ -19,7 +19,8 @@
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
   0006-0019 rebased onto b12318, 0004 dropped, 0020 and 0021 added (D3b,
   [report](../experiments/m35-d3b-ggml-mmq/README.md)), 0022 added (G4: F32 P·V
-  accumulators, RE-068). The llama.cpp reference images the quality gates
+  accumulators, RE-068), 0023 (GGML_MAX_SRC), 0024 (Q4_0 key dot, KVQ4) and 0025 (vector attention skips
+  hidden cells, D2f-1d). The llama.cpp reference images the quality gates
   use as truth retain their registered pins: most use `v0.6.0`; the D3a
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references
@@ -1626,3 +1627,23 @@ already gets F32 compute, by upcasting the weights).
   `vec_dot_fattn_vec_KQ_q5_0` was not changed (not compiled here).
 - **Links:** `third_party/patches/ggml/0024-llmp-fattn-vec-q4-0-signed-dot.patch`,
   [m35-kvq4](../experiments/m35-kvq4/README.md).
+
+## The vector flash attention reads masked-out cells (patch 0025; candidate)
+
+- **Status:** llmpalooza patches; ready to propose.
+- **Found:** 2026-11-16 (slice D2f-1d), pin b12318 (`d2712670…` tree).
+- **Problem:** `flash_attn_ext_vec` (`fattn-vec.cuh`) reads every K and V cell
+  up to `KV_max` (the trailing fully masked tiles, and only when the mask
+  scan runs: 1,024 or more queries, several sequences or kv_rows). A
+  decode row over a sliding-window layer whose cache holds more cells than
+  the window (a ring sized for the window plus a prefill chunk, as
+  llmpalooza's are, or llama.cpp's unified KV) reads and weighs every cell
+  its mask hides: Muse Glimmer 30B's 39 sliding layers (window 2,048) read
+  all 8K cells at an 8K depth.
+- **Change:** patch 0025 skips, per warp, the 32 cells of a tile that the
+  mask hides (-inf) from every query of the block (`__any_sync` of the
+  warp's mask reads). Each warp reads and weighs only its own cells (warp
+  syncs only), and a hidden cell adds exp(-inf) = 0 to the row sums, keeps
+  the maximum and adds 0 × V, so the result is bit-identical.
+- **Links:** `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch`,
+  [m35-d2f1d](../experiments/m35-d2f1d/README.md).

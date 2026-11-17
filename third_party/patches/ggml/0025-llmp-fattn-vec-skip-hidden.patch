@@ -1,0 +1,30 @@
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -278,6 +278,26 @@
+              // Increment pointers after each loop:
+              K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
+ 
++        // llmp: a warp reads and weighs only its own 32 cells of the tile (the KQ and V loops below
++        // index i_KQ and k within threadIdx.y*WARP_SIZE + [0, WARP_SIZE), with warp syncs only), so a
++        // warp whose 32 cells the mask hides (-inf) from every query skips them: they would add
++        // exp(-inf - KQ_max) = 0 to KQ_sum, leave KQ_max (scale exp(0) = 1) and add 0 x V to VKQ, so
++        // the result is the same bit for bit. A sliding window over a longer ring, or a ring's unwritten
++        // cells, then costs a mask read instead of its K and V reads.
++        if (mask) {
++            const int i_mask = threadIdx.y*WARP_SIZE + threadIdx.x;
++            bool visible = false;
++#pragma unroll
++            for (int j = 0; j < ncols; ++j) {
++                if (ncols == 1 || ic0 + j < int(ne01.z)) {
++                    visible = visible || __half2float(maskh[j*ne11 + i_mask]) != -INFINITY;
++                }
++            }
++            if (!__any_sync(0xFFFFFFFF, visible)) {
++                continue;
++            }
++        }
++
+         // Calculate KQ tile and keep track of new maximum KQ values:
+         float KQ_reg[ncols]; // KQ in registers.
+ 
