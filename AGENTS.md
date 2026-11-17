@@ -261,7 +261,10 @@ review → commit loop, the heavy path, the ground rules in brief.
     - *Every quant of every supported model runs and is competitively fast;
       there is no "served checkpoint".* Generalize a win across the
       architecture's formats and shapes, measure on several checkpoints, report
-      by format (EXL3 and NVFP4 matter as much as GGUF).
+      by format (EXL3 and NVFP4 matter as much as GGUF). "Not served" is
+      never an outcome (owner, 2026-11-16): a model or format that misses its
+      gate stays an open plan item with its numbers and is scheduled until it
+      is served.
     - *Every model batches concurrent requests;* a FIFO queue is not an
       implementation; batching lives in the shared skeleton, measured at
       C1/C2/C4 against the comparator.
