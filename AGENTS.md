@@ -335,7 +335,11 @@ review → commit loop, the heavy path, the ground rules in brief.
     diffs by `tail`/`grep` or a sonnet subagent; from 60% context look for a
     clean hand-back point, hand back by 70% at the latest (owner, 2026-11-15),
     with a state list; decide quality questions under rule 11; hand-backs under ~60
-    lines. Detail: docs/workflow-reference.md ("Keeping the pipeline full");
+    lines. *Parity gaps are debugging (owner, 2026-11-16):* we have the
+    references' source and binaries, so diff per op and per kernel against
+    what the reference actually runs; when a gap resists, escalate to a fable
+    agent at high effort, or pause with the set of stuck gaps for the owner to
+    hand to other model families. Detail: docs/workflow-reference.md ("Keeping the pipeline full");
     M3.6's specifics: docs/engine-components.md ("Migration and its gate").
 14. **Models are downloaded once, into the NAS archive** (D-114,
     `/mnt/llm/checkpoints`; docs/model-archive.md "Downloader quickstart").
