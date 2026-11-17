@@ -32,6 +32,7 @@
 #include "tokenizer/sentencepiece.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/unicode.h"
+#include "staged_source.h"
 #include "tokenizer_fixtures.h"
 #include "v1_frozen.h"
 
@@ -381,9 +382,12 @@ TEST(Vocabularies, DeepSeek0731TokenizerEqualsE3aa0d6a) {
       ReadFile(ModelsDir() +
                "/reference-models/D/UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf");
   const auto current = ReadFile(now.path);
-  if (!before || !current) {
-    GTEST_FAIL() << "no DeepSeek GGUFs under " << ModelsDir();
+  // The superseded e3aa0d6a revision is a local reference copy, not an artifact.
+  if (!before) {
+    GTEST_SKIP() << llmp::test_support::StageMessage(
+        ModelsDir() + "/reference-models/D/UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf");
   }
+  if (!current) GTEST_FAIL() << "no 0731 artifact metadata " << now.path;
   const auto a = tok::ReadGgufTokenizer(std::as_bytes(std::span(*current)));
   const auto b = tok::ReadGgufTokenizer(std::as_bytes(std::span(*before)));
   ASSERT_TRUE(a.has_value() && b.has_value());

@@ -788,6 +788,19 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   artifact; the server suites do not yet, since each case configures its
   own server.
 - **Generated references.** Some `models` tests read references generated on the Sparks under `<models dir>/references/<experiment>/` (`~/.local/share/llmp` by default, `LLMP_TEST_MODELS` to override). The PDF page gate needs `references/m35-docin2c/reference` (command in `docs/experiments/m35-docin2c/README.md`); it fails with that command when the pages are missing and skips only when llmp-pdf is not built.
+- **Sources and artifacts** (SelfArt-2, owner 2026-11-16). A `models` test reads
+  the published v1 artifacts (`LLMP_TEST_V1_STORE`, else `<models dir>/artifacts`;
+  IDs from `tests/unit/data/v1_frozen/v1-ids.json`) and never a staged checkpoint.
+  A test whose purpose is the importer on a real checkpoint reads the staged
+  source through `tests/support/staged_source.h` (`LLMP_SKIP_UNLESS_STAGED(path)`),
+  which skips with `tools/require-staged`'s stage command when the copy is absent:
+  stage it as its own `spark-job --shared` job queued before the GPU job, never
+  inside it. So `LLMP_TEST_MODELS` pointing at a directory that holds only
+  `artifacts` and `references` runs every serving and numerics test and skips
+  (never fails) the importer tests; read every `Skipped` with `-V`. Reference
+  harnesses read the NAS archive (`/mnt/llm/checkpoints/hf`) or stage through
+  `tools/require-staged` (`gpt_oss_forward.sh`, and `-` as the model directory in
+  `llama_quant_forward.sh` and `llama4_nvfp4_forward.sh`).
 - **Selecting cases.** `-R` matches suite names (`ctest -N -L models` lists
   them). For single cases, set `LLMP_TEST_CASES` to a GoogleTest filter:
   `LLMP_TEST_CASES='*Lookahead*' mise run test -- spark-native --locked --

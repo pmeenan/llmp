@@ -30,6 +30,7 @@
 #include "support/golden.h"
 #include "tokenizer/gguf.h"
 #include "tokenizer/tokenizer.h"
+#include "staged_source.h"
 #include "tokenizer_fixtures.h"
 
 namespace {
@@ -74,8 +75,10 @@ TEST(GptOssChat, HarmonyRendersAsTransformersDoesThroughTheInterpreter) {
   ASSERT_TRUE(golden) << golden.error();
   const auto gguf_path = std::filesystem::path(ModelsDir()) /
                          "models/ggml-org/gpt-oss-120b-GGUF@238abdd2/gpt-oss-120b-MXFP4.gguf";
+  // No published artifact holds gpt-oss yet, so the GGUF header is read from the staged source.
+  LLMP_SKIP_UNLESS_STAGED(gguf_path);
   const std::vector<std::byte> prefix = GgufPrefix(gguf_path);
-  ASSERT_FALSE(prefix.empty()) << "no staged " << gguf_path;
+  ASSERT_FALSE(prefix.empty()) << "unreadable " << gguf_path;
   auto gguf = tok::ReadGgufTokenizer(prefix);
   ASSERT_TRUE(gguf.has_value()) << gguf.error().ToString();
   // The GGUF's template is the archived chat_template.jinja, byte for byte.

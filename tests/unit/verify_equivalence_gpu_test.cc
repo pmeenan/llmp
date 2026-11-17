@@ -97,6 +97,7 @@
 #include "spec/mapping.h"
 #include "spec/stored.h"
 #include "support/golden.h"
+#include "staged_source.h"
 #include "v1_frozen.h"
 
 namespace {
@@ -984,10 +985,13 @@ std::string ReadAll(std::FILE* file) {
   return text;
 }
 
-// The golden model's GGUF imported into the test's scratch store: its staged
-// copy (StandingModelsDir()/models/ORG/REPO@REV8/FILE, mise run stage) if
-// present, else the archive's. The artifact directory, or nullopt.
-std::optional<fs::path> ImportedGolden(std::string_view key) {
+// The golden model's GGUF imported into the test's scratch store, from its
+// staged copy (StandingModelsDir()/models/ORG/REPO@REV8/FILE). No published
+// artifact holds this checkpoint (Gemma 4 E4B Q8_0), so the test skips with the
+// staging command when the copy is absent: the stage is its own shared job
+// queued before the GPU job, and a GPU job never reads the NAS. The artifact
+// directory, or nullopt.
+std::optional<fs::path> ImportedGolden(std::string_view key, std::string* skip) {
   auto doc = golden::LoadJson(kX3Experiment, "batch_sensitivity.json");
   EXPECT_TRUE(doc) << (doc ? "" : doc.error());
   if (!doc) return std::nullopt;
@@ -997,13 +1001,13 @@ std::optional<fs::path> ImportedGolden(std::string_view key) {
   const std::string checkpoint(model->find("checkpoint")->string());
   const std::string file(model->find("file")->string());
   const std::size_t at = checkpoint.find('@');
-  const fs::path staged = fs::path(llmp::test_support::StandingModelsDir()) / "models" /
+  const fs::path source = fs::path(llmp::test_support::StandingModelsDir()) / "models" /
                           (checkpoint.substr(0, at + 9)) / file;
-  const fs::path archived = fs::path("/mnt/llm/checkpoints/hf") / checkpoint / file;
   std::error_code error;
-  const fs::path source = fs::exists(staged, error) ? staged : archived;
-  EXPECT_TRUE(fs::exists(source, error)) << "neither " << staged << " nor " << archived;
-  if (!fs::exists(source, error)) return std::nullopt;
+  if (!fs::exists(source, error)) {
+    *skip = llmp::test_support::StageMessage(source);
+    return std::nullopt;
+  }
   const fs::path store = Scratch() / "kv-shared-store";
   fs::create_directories(store, error);
   fs::permissions(store, fs::perms::owner_all, fs::perm_options::replace, error);
@@ -1034,7 +1038,9 @@ class KvSharedVerifyEquivalenceGpu : public testing::TestWithParam<KvSharedCase>
 // gate runs. Its K-row verify against its one-row decodes, within llama.cpp's
 // own ubatch-K against ubatch-1 statistics (bounds.json, VQ's v2 rule).
 TEST_P(KvSharedVerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
-  const auto artifact = ImportedGolden(GetParam().key);
+  std::string skip;
+  const auto artifact = ImportedGolden(GetParam().key, &skip);
+  if (!skip.empty()) GTEST_SKIP() << skip;
   ASSERT_TRUE(artifact.has_value());
   Parity(kX3Experiment, "bounds.json", GetParam().key, artifact->string());
 }

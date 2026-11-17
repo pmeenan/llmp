@@ -38,6 +38,7 @@
 #include "runtime/model_settings.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
+#include "staged_source.h"
 #include "tokenizer_fixtures.h"
 #include "v1_frozen.h"
 
@@ -571,9 +572,10 @@ TEST(ImportDrafterNormalizeModelsTest,
             : ModelsRoot() / (size == 26 ? "reference-models/mtp-gemma-4-26B-A4B-it.gguf"
                                          : "reference-models/mtp-gemma-4-31B-it.gguf");
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-      GTEST_FAIL() << "no Gemma 4 " << size << "B assistant GGUF: " << path;
-    }
+    if (configured != nullptr)
+      ASSERT_TRUE(std::filesystem::exists(path)) << path;
+    else
+      LLMP_SKIP_UNLESS_STAGED(path);
 
     auto checkpoint = ReadGguf(path);
     ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
@@ -669,9 +671,10 @@ TEST(ImportDrafterNormalizeModelsTest,
                                   "models/unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93/"
                                   "dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf";
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    GTEST_FAIL() << "no DSpark GGUF: " << path;
-  }
+  if (configured != nullptr)
+    ASSERT_TRUE(std::filesystem::exists(path)) << path;
+  else
+    LLMP_SKIP_UNLESS_STAGED(path);
 
   auto checkpoint = ReadGguf(path);
   ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();

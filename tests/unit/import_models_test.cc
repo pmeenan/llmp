@@ -65,6 +65,7 @@
 #include "spec/mapping.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
+#include "staged_source.h"
 #include "v1_frozen.h"
 
 namespace llmp::import {
@@ -263,10 +264,10 @@ class ImportGemmaTest : public testing::TestWithParam<GemmaCase> {};
 TEST_P(ImportGemmaTest, SourceGgufGivesTheV1ArtifactsSpec) {
   const GemmaCase& c = GetParam();
   const std::filesystem::path gguf = Models() / c.gguf;
+  LLMP_SKIP_UNLESS_STAGED(gguf);
   const auto id = test_support::V1IdNamed(c.artifact);
-  if (!Exists(gguf) || !id) {
-    GTEST_FAIL() << "no " << gguf << " or published v1 " << c.artifact << " in "
-                 << test_support::V1Store();
+  if (!id) {
+    GTEST_FAIL() << "no published v1 " << c.artifact << " in " << test_support::V1Store();
   }
   const std::filesystem::path path = std::filesystem::path(test_support::V1Store()) / *id;
   auto checkpoint = ReadCheckpoint(gguf);
@@ -385,9 +386,7 @@ class ImportGgufTest : public testing::TestWithParam<GgufCase> {};
 TEST_P(ImportGgufTest, ReadsWhole) {
   const GgufCase& c = GetParam();
   const std::filesystem::path path = Models() / c.path;
-  if (!Exists(path)) {
-    GTEST_FAIL() << "no " << path;
-  }
+  LLMP_SKIP_UNLESS_STAGED(path);
   const auto checkpoint = ReadGguf(path);
   ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
   EXPECT_EQ(checkpoint->files.size(), c.files);
@@ -456,10 +455,10 @@ class ImportV1FormatsTest : public testing::TestWithParam<V1Case> {};
 TEST_P(ImportV1FormatsTest, SourceFormatsAreTheArtifacts) {
   const V1Case& c = GetParam();
   const std::filesystem::path gguf = Models() / c.gguf;
+  LLMP_SKIP_UNLESS_STAGED(gguf);
   const auto id = test_support::V1IdNamed(c.artifact);
-  if (!Exists(gguf) || !id) {
-    GTEST_FAIL() << "no " << gguf << " or published v1 " << c.artifact << " in "
-                 << test_support::V1Store();
+  if (!id) {
+    GTEST_FAIL() << "no published v1 " << c.artifact << " in " << test_support::V1Store();
   }
   const std::filesystem::path path = std::filesystem::path(test_support::V1Store()) / *id;
   const auto checkpoint = ReadGguf(gguf);
@@ -581,15 +580,13 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<V1Case>& info) { return std::string(info.param.name); });
 
 constexpr std::string_view kQwen38 = "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
-constexpr std::string_view kMlx = "models/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
+constexpr std::string_view kMlx = "models/TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
 
 class ImportSafetensorsModelsTest : public testing::Test {};
 
 TEST_F(ImportSafetensorsModelsTest, Qwen38ModelOptPairsEveryWeight) {
   const std::filesystem::path path = Models() / kQwen38;
-  if (!Exists(path)) {
-    GTEST_FAIL() << "no " << path;
-  }
+  LLMP_SKIP_UNLESS_STAGED(path);
   const auto checkpoint = ReadCheckpoint(path);
   ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
   EXPECT_EQ(checkpoint->container, "safetensors");
@@ -640,9 +637,7 @@ TEST_F(ImportSafetensorsModelsTest, Qwen38ModelOptPairsEveryWeight) {
 
 TEST_F(ImportSafetensorsModelsTest, ReadsQwenImagesTextEncoder) {
   const std::filesystem::path path = Models() / "models/Qwen/Qwen-Image-2.1@790c9263/text_encoder";
-  if (!Exists(path)) {
-    GTEST_FAIL() << "no " << path;
-  }
+  LLMP_SKIP_UNLESS_STAGED(path);
   const auto checkpoint = ReadSafetensors(path);
   ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
   EXPECT_EQ(checkpoint->architecture, "qwen3_vl");
@@ -670,7 +665,8 @@ TEST_F(ImportSafetensorsModelsTest, LeavesOtherReadersCheckpointsToThem) {
     EXPECT_EQ(c->quantization, "mlx affine");
   }
   if (!Exists(transformer) && !Exists(mlx)) {
-    GTEST_FAIL() << "no diffusers or MLX checkpoint";
+    GTEST_SKIP() << test_support::StageMessage(transformer) << "\n or "
+                 << test_support::StageMessage(mlx);
   }
 }
 
@@ -760,9 +756,8 @@ TEST(ImportPipelineModelsTest, QwenImageComponentsAreTheV1Imports) {
   const auto id = test_support::V1IdNamed("qwen-image");
   ASSERT_TRUE(id.has_value());
   const std::filesystem::path composition = store / *id;
-  if (!Exists(path) || !Exists(composition)) {
-    GTEST_FAIL() << "no " << path << " or " << composition;
-  }
+  LLMP_SKIP_UNLESS_STAGED(path);
+  if (!Exists(composition)) GTEST_FAIL() << "no published qwen-image composition " << composition;
   const auto c = ReadCheckpoint(path);
   ASSERT_TRUE(c.has_value()) << c.error().ToString();
   EXPECT_EQ(c->container, "diffusers");
@@ -855,10 +850,10 @@ class ImportExl3ModelsTest : public testing::TestWithParam<Exl3Case> {};
 TEST_P(ImportExl3ModelsTest, FixturesAreTheirV1Imports) {
   const Exl3Case& e = GetParam();
   const std::filesystem::path path = Models() / e.source;
+  LLMP_SKIP_UNLESS_STAGED(path);
   const auto id = test_support::V1IdNamed(e.artifact);
-  if (!Exists(path) || !id) {
-    GTEST_FAIL() << "no " << path << " or published v1 " << e.artifact << " in "
-                 << test_support::V1Store();
+  if (!id) {
+    GTEST_FAIL() << "no published v1 " << e.artifact << " in " << test_support::V1Store();
   }
   const std::filesystem::path root = std::filesystem::path(test_support::V1Store()) / *id;
   const auto c = ReadCheckpoint(path);
@@ -933,9 +928,7 @@ INSTANTIATE_TEST_SUITE_P(Fixtures, ImportExl3ModelsTest,
 // as expert arrays.
 TEST(ImportMlxModelsTest, Qwen38MlxPairsEveryWeight) {
   const std::filesystem::path path = Models() / kMlx;
-  if (!Exists(path)) {
-    GTEST_FAIL() << "no " << path;
-  }
+  LLMP_SKIP_UNLESS_STAGED(path);
   const auto c = ReadCheckpoint(path);
   ASSERT_TRUE(c.has_value()) << c.error().ToString();
   EXPECT_EQ(c->container, "mlx");
@@ -1040,9 +1033,8 @@ double RelativeRms(const std::vector<float>& got, const std::vector<float>& want
 TEST(ImportMlxModelsTest, DecodesLikeTheNativeCheckpoint) {
   const std::filesystem::path mlx_path = Models() / kMlx;
   const std::filesystem::path native_path = Models() / kQwen38;
-  if (!Exists(mlx_path) || !Exists(native_path)) {
-    GTEST_FAIL() << "no " << mlx_path << " or " << native_path;
-  }
+  LLMP_SKIP_UNLESS_STAGED(mlx_path);
+  LLMP_SKIP_UNLESS_STAGED(native_path);
   const auto mlx = ReadCheckpoint(mlx_path);
   ASSERT_TRUE(mlx.has_value()) << mlx.error().ToString();
   const auto native = ReadCheckpoint(native_path);
@@ -1123,7 +1115,7 @@ TEST(ImportMlxModelsTest, DecodesLikeTheNativeCheckpoint) {
 }
 
 TEST(ImportGgufModelsTest, NormalizesClosedQwen38TargetHeadersWithoutPayloadReads) {
-  // An explicitly scheduled source case must refuse missing input, not skip.
+  // An explicitly named LLMP_TEST_QWEN38_GGUF must exist; the standing copy skips unstaged.
   // NOLINTNEXTLINE(concurrency-mt-unsafe): immutable launcher input
   const char* selected = std::getenv("LLMP_TEST_QWEN38_GGUF");
   const auto path =
@@ -1131,7 +1123,7 @@ TEST(ImportGgufModelsTest, NormalizesClosedQwen38TargetHeadersWithoutPayloadRead
           ? std::filesystem::path(selected)
           : Models() /
                 "reference-models/Q/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf";
-  if (selected == nullptr && !Exists(path)) GTEST_FAIL() << "no staged Qwen3.8 GGUF: " << path;
+  if (selected == nullptr) LLMP_SKIP_UNLESS_STAGED(path);
   ASSERT_TRUE(Exists(path));
   auto source = ReadGguf(path);
   ASSERT_TRUE(source) << test_support::Failed(source, &Error::ToString).value_or("");

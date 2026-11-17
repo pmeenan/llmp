@@ -516,7 +516,9 @@ queued before the GPU job, never a step inside a `--gpu` (exclusive) job: a
 big copy must not hold the GPU lock. `tools/require-staged ORG/REPO@COMMIT
 [--file PATH]... [--dest DIR]` prints a staged revision's directory (the
 manifest present, the named files present at the manifest's size), or exits 2
-printing the command that stages it. Light reads of the archive itself
+printing the command that stages it. Tests that need a staged source skip, naming this command,
+when it is absent (`tests/support/staged_source.h`); serving and numerics tests
+read published artifacts only (docs/workflow-reference.md, "Model tests"). Light reads of the archive itself
 (`/mnt/llm/checkpoints/hf`, as many golden scripts do) stay allowed. Delete
 staged copies once no import or reference run needs them (rule 8's cleanup).
 

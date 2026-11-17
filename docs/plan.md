@@ -199,13 +199,21 @@ D1, D2 and T9 landed; details in the audit above):
       paths are overrides; the Qwen3.8 ModelOpt and MLX targets are re-imported;
       tools and tests read artifacts' kept metadata; reference harnesses stage
       on demand as their own shared job (`tools/require-staged`).
-- [ ] **SelfArt-2** (follow-up of SelfArt, 2026-11-16): many `models` tests still
-      import from staged sources at test time (Gemma 2/3 GGUF, Qwen2.5 GGUF,
-      gpt-oss GGUF and HF, GLM-4.7, the Llama 3.3 quants, Muse, Scout GGUF,
-      Gemma 4, Qwen3.8 27B, DFlash2, DeepSeek, Qwen-Image, Ornith;
-      `gpt_oss_chat_test` reads a 64 MiB GGUF prefix). Done means they read
-      published artifacts, or stage on demand through `tools/require-staged`
-      as their own shared job, so the staged copies can leave the Sparks.
+- [x] **SelfArt-2** (follow-up of SelfArt, 2026-11-16): `models` tests read
+      published artifacts or skip with the stage command. One resolver,
+      `tests/support/staged_source.h` (`LLMP_SKIP_UNLESS_STAGED`, the text of
+      `tools/require-staged`), serves the importer tests on real checkpoints
+      (`import_models_test`, `import_mlx_normalize_test`,
+      `import_drafter_normalize_test`, `gpt_oss_chat_test` for gpt-oss, which has
+      no artifact, and `verify_equivalence_gpu_test`'s Gemma 4 E4B Q8_0 import);
+      the Qwen3.8 GGUF tokenizer fixture reads the artifact's kept `kv.gguf`; the
+      MLX path is `TensorFold/` (the `Vontra/` directory is an empty stub);
+      `llama_quant_forward.sh` and `llama4_nvfp4_forward.sh` take `-` for the
+      staged copy. With `LLMP_TEST_MODELS` holding only `artifacts`, `references`
+      and the non-checkpoint inputs (`ucd`, `chat-templates`, `tokenizer-reference`,
+      `corpus`), those tests skip and the rest pass; the shared and per-test checks
+      are in the hand-back. Unpublished artifacts that would let two of these
+      read an artifact instead: gpt-oss-120b (MXFP4 GGUF) and Gemma 4 E4B Q8_0.
 - [ ] **D3a-f** (review follow-up of 3b58f28c/5b7d012c, 2026-11-11): docs, header
       check, `llmp_fused.cu`'s MIT tag, `tools/source_manifest.py` and cleanup done; E4B
       Q8_0 passes outside the I16 grant on sm_86 and at 512-row GB10 chunks. The speed

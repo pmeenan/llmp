@@ -41,6 +41,7 @@
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
+#include "staged_source.h"
 #include "tokenizer_fixtures.h"
 
 namespace llmp::import {
@@ -338,11 +339,12 @@ TEST(ImportMlxNormalizeModelsTest,
   const std::filesystem::path path =
       env_path != nullptr ? std::filesystem::path(env_path)
                           : std::filesystem::path(test_support::ModelsDir()) /
-                                "models/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
+                                "models/TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    GTEST_FAIL() << "no staged MLX Qwen3.8 source: " << path;
-  }
+  if (env_path != nullptr)
+    ASSERT_TRUE(std::filesystem::exists(path)) << path;
+  else
+    LLMP_SKIP_UNLESS_STAGED(path);
   auto checkpoint = ReadCheckpoint(path);
   ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
   EXPECT_EQ(checkpoint->container, "mlx");
@@ -462,11 +464,12 @@ TEST(ImportMlxNormalizeModelsTest, RealStagedCheckpointNormalizesMlxDrafter) {
   const std::filesystem::path path =
       env_path != nullptr ? std::filesystem::path(env_path)
                           : std::filesystem::path(test_support::ModelsDir()) /
-                                "models/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
+                                "models/TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    GTEST_FAIL() << "no staged MLX Qwen3.8 source: " << path;
-  }
+  if (env_path != nullptr)
+    ASSERT_TRUE(std::filesystem::exists(path)) << path;
+  else
+    LLMP_SKIP_UNLESS_STAGED(path);
   auto checkpoint = ReadCheckpoint(path);
   ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
 

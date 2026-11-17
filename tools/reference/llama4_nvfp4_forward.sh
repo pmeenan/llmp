@@ -7,7 +7,7 @@
 # image (tools/reference/images/images.json), offline, read-only root, the revision mounted
 # read-only. Runs on a Spark under `spark-job --gpu-functional --mem <measured peak>`.
 #
-# Usage: tools/reference/llama4_nvfp4_forward.sh MODEL_DIR REPO@REV OUT_DIR NAME NAME=PROMPTS.json...
+# Usage: tools/reference/llama4_nvfp4_forward.sh MODEL_DIR|- REPO@REV OUT_DIR NAME NAME=PROMPTS.json...
 #   writes OUT_DIR/NAME-<prompts name>.jsonl (llmp-logits/1); LAYERS=N runs only the first N
 #   decoder layers (a probe; the dump's engine says so).
 set -euo pipefail
@@ -15,12 +15,16 @@ set -euo pipefail
 IMAGE_TAG="llmp-hf-reference:20261103"
 IMAGE_ID="sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b"
 
-model="$(realpath "${1:?usage: llama4_nvfp4_forward.sh MODEL_DIR REPO@REV OUT_DIR NAME NAME=PROMPTS...}")"
+model_arg="${1:?usage: llama4_nvfp4_forward.sh MODEL_DIR|- REPO@REV OUT_DIR NAME NAME=PROMPTS...}"
 revision="${2:?REPO@REV}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# `-` takes the staged copy (tools/require-staged prints the stage command and fails when it is
+# absent; stage it first as its own shared job, never inside the --gpu job).
+if [[ "$model_arg" == "-" ]]; then model_arg="$("$here/../require-staged" "$revision" --file config.json)"; fi
+model="$(realpath "$model_arg")"
 mkdir -p "${3:?OUT_DIR}"
 out_dir="$(realpath "$3")" name="${4:?NAME}"
 shift 4
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 id="$(sudo -n docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
 if [[ "$id" != "$IMAGE_ID" ]]; then
