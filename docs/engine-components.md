@@ -2586,6 +2586,21 @@ declared with capabilities; the bounded dense Q8_0 opt-in below now consumes the
   (`fattn.cu`'s two F16 cases: 7.5 s) into a 1.77 MB object, and with the
   stores below `llmp-runtime` grows from 226.3 to 228.3 MB (sm_121a SASS
   only; the workstation's profile adds sm_86's).
+- *Rotated Q4_0 cache (KVQ4-2, 2026-11-17).* `attention.dense` with
+  `kv_encoding = "q4_0"` stores Hadamard-rotated keys and values: each head
+  of Q and K (after norm, RoPE and scales) is multiplied by the orthonormal
+  Sylvester matrix of the largest power of two dividing `key_dim` (64 to
+  512), each 64 values of V before its store, and the joined attention
+  output is multiplied back (H = Hᵀ = H⁻¹), through `StepContext::Hadamard`'s
+  constant and the `ggml.mul_mat.fwht` transform (`attention_core.h`
+  `EmitHadamardRows`; the scalar reference `HadamardRowsRef`). This is
+  llama.cpp's attention rotation (PR 21038, `llama_mul_mat_hadamard`): a
+  block's scale is its largest magnitude, so spreading a head's outlier
+  channels over the head before the blocks are cut halves Q4_0's error on
+  outlier-heavy keys (gpt-oss: decoded-K rel RMS 0.130 to 0.072,
+  [m35-kvq4](experiments/m35-kvq4/README.md)). Q8_0 stays unrotated (its
+  gates track F16). The stores and attention kernels below read the rotated
+  blocks unchanged; a rotated cache is its own state identity (the encoding's).
 - *Quantizing stores.* `llmp.set_rows.quant` (ggml_set_rows's shapes, I32
   or I64 indices), `llmp.set_rows.grouped_quant` (2 to 16 stores in one
   launch) and `llmp.rope_set_rows.quant` (NEOX RoPE's rotated rows stored

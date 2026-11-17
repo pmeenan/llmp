@@ -537,13 +537,17 @@ kv_cache_encoding = "q8_0"
 The selected Q8 attention also quantizes queries to Q8_1 internally. Paired
 quality reports measure that complete selected path, not cache storage alone.
 
-`kv_cache_encoding = "q4_0"` parses but refuses at model setup, for every
-model, until its quality gate passes: against llama.cpp's own Q4_0 cache it
-fails on Muse (depth hard mismatches) and gpt-oss (short PPL +74.8% against
-llama.cpp's +19%; slice KVQ4, [m35-kvq4](experiments/m35-kvq4/README.md),
-plan item KVQ4-2). Its kernels and state plumbing are in place: Q4_0 stores,
-one-row attention over the blocks (`vec_q4_0`, GGML patch 0024), and
-several-row attention over cells decoded to F16 (`llmp.kv_decode.f16`).
+`kv_cache_encoding = "q4_0"` serves dense attention at head sizes 64 and 128
+(gpt-oss with sinks and sliding window, Muse; slice KVQ4-2, gated against
+llama.cpp's own Q4_0 cache, [m35-kvq4](experiments/m35-kvq4/README.md)); head
+size 256 refuses at configuration until its gate runs. The cache stores
+Hadamard-rotated keys and values, as llama.cpp does for a quantized cache
+(the queries rotate alike and the output rotates back), which spreads a
+head's outlier channels over its 16-level blocks; one-row attention reads the
+blocks directly (`vec_q4_0`, GGML patch 0024) and several-row attention reads
+cells decoded to F16 (`llmp.kv_decode.f16`). Lossy by design: on gpt-oss it
+costs what llama.cpp's Q4_0 costs (short −1.5% PPL against the F16 truth,
+depth +22.7%, llama.cpp +19.0% and +39.9%); on Muse under 4% in both phases.
 
 `[models.NAME] fp4_activation_encoding` chooses how the products of FP4
 weights (MXFP4 and NVFP4 in GGML block layouts) that GGML's tile kernel

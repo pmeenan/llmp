@@ -93,6 +93,46 @@
       "sha256": "9576b98e6f21647be2f549a812f35434f2e36db69d449b3528c2878810abf65e",
       "job": "spark-b kvq4-r2-muse",
       "round": "debugging round 2 (Fix A, patch 0024)"
+    },
+    "N4-r3": {
+      "h": 28,
+      "a": 0.16219,
+      "p": 3.238,
+      "ppl": 12.5975,
+      "near": 63,
+      "T_ppl": 12.2024,
+      "pass": true,
+      "host": "spark",
+      "job": "kvq4-2-gate-muse",
+      "runtime_sha256": "7f60ac41cc53810f652524fc44be181ba09849397455ed51ad02b3265113d42c",
+      "bounds_sha256": "ce0bcd09b8afcafc68642b7033ad7ddd79db5813606b89ae94e741ae81f57c79",
+      "sha256": "3ea73ca7456c1c05d4ec31e220e8960e253699b4ee3ad15f52a251c0d32171e7",
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 28,
+          "limit": 43,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 3.238028832493689,
+          "limit": 6.3865,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.162187837229665,
+          "limit": 0.247,
+          "pass": true
+        }
+      ]
     }
   },
   "muse-depth": {
@@ -189,6 +229,46 @@
       "sha256": "2930500072ecd8a774bf0d2982ea692162a525889031cbd24a64870ffffe3833",
       "job": "spark-b kvq4-r2-muse",
       "round": "debugging round 2 (Fix A, patch 0024)"
+    },
+    "N4-r3": {
+      "h": 247,
+      "a": 0.18112,
+      "p": 2.418,
+      "ppl": 14.3638,
+      "near": 615,
+      "T_ppl": 14.0247,
+      "pass": true,
+      "host": "spark",
+      "job": "kvq4-2-gate-muse",
+      "runtime_sha256": "7f60ac41cc53810f652524fc44be181ba09849397455ed51ad02b3265113d42c",
+      "bounds_sha256": "d345eee939b3ed2ef0c91b8ea331a1496cf70d1d41c2875f2c6871555b9eaf16",
+      "sha256": "be2700c22fe450f66a525fc154d9ede8e2416d9801ffb28c2b3090d448383969",
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 247,
+          "limit": 284,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 2.4180464518825273,
+          "limit": 4.7274,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.18112122424251534,
+          "limit": 0.264,
+          "pass": true
+        }
+      ]
     }
   },
   "gptoss-short": {
@@ -285,6 +365,73 @@
       "sha256": "badf36a9c96746a6b1b0e1baea53b469553c532ee6720db6af64ba86a34395ea",
       "job": "spark-b kvq4-r2-gptoss",
       "round": "debugging round 2 (Fix A, patch 0024)"
+    },
+    "R512-q4k": {
+      "h": 171,
+      "a": 0.50626,
+      "p": 8.7214,
+      "ppl": 21.0783,
+      "near": 54,
+      "T_ppl": 19.3874,
+      "note": "K q4_0, V f16 (llama.cpp, rotated cache); spark kvq4-2-lcppsplit"
+    },
+    "R512-q4v": {
+      "h": 140,
+      "a": 0.45215,
+      "p": 28.8339,
+      "ppl": 24.9776,
+      "near": 55,
+      "T_ppl": 19.3874,
+      "note": "K f16, V q4_0 (llama.cpp); spark kvq4-2-lcppsplit"
+    },
+    "R512-q8": {
+      "h": 77,
+      "a": 0.30109,
+      "p": 10.2758,
+      "ppl": 21.3796,
+      "near": 70,
+      "T_ppl": 19.3874,
+      "note": "K and V q8_0 (llama.cpp); spark kvq4-2-lcppsplit"
+    },
+    "N4-r3": {
+      "h": 176,
+      "a": 0.46217,
+      "p": -1.5046,
+      "ppl": 19.0957,
+      "near": 49,
+      "T_ppl": 19.3874,
+      "pass": true,
+      "host": "spark",
+      "job": "kvq4-2-gate-gptoss3",
+      "runtime_sha256": "7f60ac41cc53810f652524fc44be181ba09849397455ed51ad02b3265113d42c",
+      "bounds_sha256": "762fb311977715ed57ed2f8500cf9229581e61a60ff4b9fa010353b62bb476da",
+      "sha256": "22168ecf7ba631a3dc2dd802f91377454d464f8bd80fb219fa2b743e62007845",
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 176,
+          "limit": 531,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": -1.5046,
+          "limit": 57.2156,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.46217,
+          "limit": 0.971,
+          "pass": true
+        }
+      ]
     }
   },
   "gptoss-depth": {
@@ -373,6 +520,46 @@
     "T_sha256": "9a8edd824329ca694aecebced6b9c756debc56086e990401380ae6325fd9bd48",
     "N4-r2": {
       "not_run": "--stop-on-fail after gpt-oss short failed (fail fast); the outcome was already refusal"
+    },
+    "N4-r3": {
+      "h": 2715,
+      "a": 0.74839,
+      "p": 22.7467,
+      "ppl": 78.1659,
+      "near": 470,
+      "T_ppl": 63.6807,
+      "pass": true,
+      "host": "spark",
+      "job": "kvq4-2-gate-gptoss3",
+      "runtime_sha256": "7f60ac41cc53810f652524fc44be181ba09849397455ed51ad02b3265113d42c",
+      "bounds_sha256": "b9d3af939fd5d4408e6ed9646142aa3335b62947bbe8df90d8f10bfe84e83fbe",
+      "sha256": "cbe61eb00d7986381a54fa93aba58436c73208dbb30adadb9370ed8e9ed3e11b",
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 2715,
+          "limit": 7342,
+          "pass": true
+        },
+        {
+          "bound": "max_ppl_increase_pct",
+          "value": 22.7467,
+          "limit": 127.5675,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.74839,
+          "limit": 1.447,
+          "pass": true
+        }
+      ]
     }
   }
 }

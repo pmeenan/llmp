@@ -96,9 +96,10 @@ models run on the shared `ModelRunner` (`src/engine/model_runner.h`) and
 
 KV cache encodings ([runtime-serving](runtime-serving.md#model-settings)):
 `f16` everywhere; lossy `q8_0` on the dense-attention targets that state it;
-`q4_0` on none (it refuses at setup: its gate against llama.cpp's own Q4_0
-cache fails on Muse and gpt-oss, [m35-kvq4](experiments/m35-kvq4/README.md),
-plan item KVQ4-2).
+lossy `q4_0` (Hadamard-rotated cache) on dense attention at head sizes 64 and
+128, gated against llama.cpp's own Q4_0 cache on gpt-oss 120B and Muse
+Glimmer 30B ([m35-kvq4](experiments/m35-kvq4/README.md), KVQ4-2); head size
+256 (Gemma) refuses until gated.
 
 ### Decode formats compared with upstream dequantizers
 

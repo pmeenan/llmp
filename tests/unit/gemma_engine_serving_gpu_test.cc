@@ -1139,16 +1139,16 @@ TEST_P(GemmaEngineQ8CacheGpu, AliasTeacherScoresCheckpointSpillAndKeptContinuati
   AliasTeacherScores("q8_0", llmp::format::Encoding::kQ8_0, 1088U, 34U);
 }
 
-// Q4_0 refuses at configuration, for every model, until its quality gate
-// passes (KVQ4, docs/experiments/m35-kvq4); when it does, this runs
-// AliasTeacherScores("q4_0", kQ4_0, 576 (32 blocks of 18 bytes a 1,024-value
-// cell), 18) again.
+// Q4_0 at head size 256 refuses at configuration until KVQ4's gate covers
+// that path (KVQ4-2 gated D64 and D128, docs/experiments/m35-kvq4); when it
+// does, this runs AliasTeacherScores("q4_0", kQ4_0, 576 (32 blocks of 18
+// bytes a 1,024-value cell), 18) again.
 TEST_P(GemmaEngineQ8CacheGpu, Q4AliasRefusesAtConfiguration) {
   ASSERT_EQ(GetParam(), 2U);
   life->config.models.front().overrides["kv_cache_encoding"] = std::string("q4_0");
   const auto started = Start(1);
   ASSERT_FALSE(started);
-  EXPECT_NE(started.error().find("RE-075"), std::string::npos) << started.error();
+  EXPECT_NE(started.error().find("head size 256"), std::string::npos) << started.error();
 }
 
 void GemmaEngineQ8CacheGpu::AliasTeacherScores(std::string_view lossy,

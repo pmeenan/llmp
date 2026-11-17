@@ -175,6 +175,41 @@ ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> ou
   return joined;
 }
 
+ir::TensorId EmitHadamardRows(ir::Builder& b, StepContext& step, ir::TensorId t, std::uint64_t n) {
+  // llama_mul_mat_hadamard: the rows as [n, *], the product with the
+  // Hadamard matrix (ProductHint::kHadamard: the fast transform), the shape
+  // back. The transform reads packed rows.
+  const ir::TensorDesc td = Desc(b, t);
+  const std::uint64_t count = td.ne(0) * td.ne(1) * td.ne(2) * td.ne(3);
+  ir::TensorId packed = ir::IsContiguous(td) ? t : b.Cont(t);
+  if (td.format.encoding != Encoding::kF32) packed = b.Convert(packed, Encoding::kF32);
+  const ir::TensorId flat = b.Reshape(packed, Shape({n, count / n}));
+  const ir::TensorId product =
+      b.MatMul(step.Hadamard(n), flat, {.hint = ir::ProductHint::kHadamard});
+  return b.Reshape(product, Shape({td.ne(0), td.ne(1), td.ne(2), td.ne(3)}));
+}
+
+void HadamardRowsRef(std::span<double> values, std::uint64_t n) {
+  // The Sylvester matrix H_2n = [[H, H], [H, -H]] applied in place: the
+  // natural-order butterflies, then the 1/sqrt(n) of the orthonormal matrix
+  // (step.h HadamardValues).
+  const double scale = 1.0 / std::sqrt(static_cast<double>(n));
+  for (std::size_t first = 0; first + n <= values.size(); first += n) {
+    auto block = values.subspan(first, n);
+    for (std::uint64_t h = 1; h < n; h *= 2) {
+      for (std::uint64_t i = 0; i < n; i += 2 * h) {
+        for (std::uint64_t j = i; j < i + h; ++j) {
+          const double a = block[j];
+          const double c = block[j + h];
+          block[j] = a + c;
+          block[j + h] = a - c;
+        }
+      }
+    }
+    for (auto& v : block) v *= scale;
+  }
+}
+
 std::expected<void, std::string> StoreKvCacheRow(std::vector<double>& cache, std::uint64_t cell,
                                                  std::span<const double> values, std::uint64_t row,
                                                  std::uint64_t kv_heads, std::uint64_t dim,

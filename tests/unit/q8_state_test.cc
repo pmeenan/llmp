@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "components/attention_core.h"
 #include "components/component.h"
 #include "components/defs.h"
 #include "components/state_encoding.h"
@@ -757,6 +758,12 @@ TEST(Q4StateTest, DenseAttentionQ4StateAtSupportedHeads) {
         EXPECT_FALSE(instance) << "D64 softcap";
         continue;
       }
+      if (head == 256) {
+        // KVQ4-2 gated D64 and D128; D256 refuses until its gate runs.
+        ASSERT_FALSE(instance) << "D256 ungated";
+        EXPECT_NE(instance.error().find("head size 256"), std::string::npos) << instance.error();
+        continue;
+      }
       ASSERT_TRUE(instance) << head << ": " << instance.error();
       const auto state = instance->def->state(*instance);
       ASSERT_EQ(state.tensors.size(), 2U);
@@ -811,6 +818,54 @@ TEST(Q4StateTest, ReferenceStoreRowMatchesGgmlQ4Roundtrip) {
   std::vector<double> partial_out(48);
   EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_0, partial, partial_out));
   EXPECT_FALSE(ref::StoreStateRow(Encoding::kQ4_1, source, stored));
+}
+
+// The reference rotation is the orthonormal Hadamard matrix the lowering
+// multiplies by (step.h HadamardValues): an involution preserving the norm.
+TEST(Q4StateTest, HadamardRowsRefMatchesHadamardValues) {
+  for (const std::uint64_t n : {64ULL, 128ULL, 256ULL}) {
+    const std::vector<float> h = HadamardValues(n);
+    ASSERT_EQ(h.size(), n * n);
+    std::vector<double> x(2 * n);
+    for (std::size_t i = 0; i < x.size(); ++i)
+      x[i] = std::cos(0.731 * static_cast<double>(i)) + (i % 37 == 0 ? 25.0 : 0.0);  // outliers
+    std::vector<double> y = x;
+    defs::HadamardRowsRef(y, n);
+    for (std::size_t block = 0; block < 2; ++block) {
+      for (std::uint64_t i = 0; i < n; ++i) {
+        double want = 0.0;
+        for (std::uint64_t j = 0; j < n; ++j)
+          want += static_cast<double>(h[(i * n) + j]) * x[(block * n) + j];
+        // HadamardValues holds F32 entries (1/sqrt(n) rounded once); the
+        // reference transform is double.
+        EXPECT_NEAR(y[(block * n) + i], want, 1e-6 * (1.0 + std::abs(want)))
+            << n << " " << block << " " << i;
+      }
+    }
+    // Norm preserved, and H·H = I.
+    double nx = 0.0;
+    double ny = 0.0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      nx += x[i] * x[i];
+      ny += y[i] * y[i];
+    }
+    EXPECT_NEAR(nx, ny, 1e-9 * nx);
+    defs::HadamardRowsRef(y, n);
+    for (std::size_t i = 0; i < x.size(); ++i) EXPECT_NEAR(y[i], x[i], 1e-9) << i;
+    // The outlier spreads: the rotated block's peak-to-RMS ratio is lower.
+    const auto peak_ratio = [&](const std::vector<double>& v) {
+      double peak = 0.0;
+      double rms = 0.0;
+      for (std::uint64_t i = 0; i < n; ++i) {
+        peak = std::max(peak, std::abs(v[i]));
+        rms += v[i] * v[i];
+      }
+      return peak / std::sqrt(rms / static_cast<double>(n));
+    };
+    std::vector<double> r = x;
+    defs::HadamardRowsRef(r, n);
+    EXPECT_LT(peak_ratio(r), peak_ratio(x));
+  }
 }
 
 TEST(Q4StateTest, DenseAttentionReferenceRequiresAndUsesStoreRow) {

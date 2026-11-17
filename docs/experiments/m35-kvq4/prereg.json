@@ -50,6 +50,19 @@
         "refuse": "either family still fails: stop iterating; q4_0 refuses everywhere (Rule::kUnsupported, the reason naming the open defect and RE-075); 0024 and the plumbing stay; remaining suspects (the store on real gpt-oss K: bias and outliers; the YaRN unrounded RoPE-store fusion) become an open plan item"
       },
       "speed": "one coarse Muse C1 8,192-deep reading of decode and prefill, N4 against N16 (a note, opt-in mode)"
+    },
+    {
+      "date": "2026-11-17",
+      "label": "Debugging round 3 (KVQ4-2: Hadamard-rotated Q4_0 cache), written before its runs; bounds files unchanged",
+      "finding": "A per-layer dump of llama.cpp v0.6.0's Q4_0 cache on the gpt-oss short prompt (first 512-token ubatch, eval callback in the pinned image) shows its stored K blocks equal the reference quantization of H*Kcur, not of Kcur (99.99% of blocks; 0% for unrotated Kcur), H the orthonormal Sylvester Hadamard matrix of the head size (llama-kv-cache.cpp attn_rot_k/attn_rot_v, llama-graph.cpp build_attn: Q and K rotated after RoPE, V rotated before the store, the attention output rotated back; PR 21038). On gpt-oss's keys (per-head channel outliers 10x to 94x the block median) that halves Q4_0's error: decoded-K rel RMS 0.130 unrotated, 0.072 rotated, mean over 36 layers; V 0.088 to 0.086. Our store quantized the unrotated rows; the blocks themselves equal the reference quantizer's.",
+      "change": "attention.dense with kv_encoding q4_0 rotates each head of Q and K (after norm, RoPE and scales) by the Hadamard matrix of the largest power of two dividing key_dim, each 64 values of V before the store, and the joined attention output back (attention_core.h EmitHadamardRows, the existing ggml.mul_mat.fwht transform and StepContext::Hadamard constant; the scalar reference does the same in double). q8_0 is unchanged (its gates track F16). The one-row vector kernel and the F16 decode read the rotated blocks unchanged.",
+      "runs": "kv_quant and Q4State unit tests; N4 on gpt-oss short, then depth, then Muse short and depth, each through gate.sh check against the unchanged bounds-FAMILY-PHASE.json, fail fast in that order; the plan check gate.sh plans confirms ggml.mul_mat.fwht beside the quantizing stores",
+      "decision_tree": {
+        "accept": "both families pass every metric in both phases: q4_0 serves on the gated attention paths (head sizes 64 and 128, dense attention, with or without sinks and sliding window); head size 256 (softcap) refuses at the component until it is gated; the refusal for every model (kKvQ4Refusal) is removed",
+        "partial": "one family passes and the other fails: q4_0 serves the passing family's path properties only, the failing path refuses at the component with the measured numbers in the README",
+        "refuse": "neither passes: the rotation stays as a measured improvement, q4_0 keeps refusing everywhere, the README records the per-layer diff and the remaining gap"
+      },
+      "speed": "one coarse Muse C1 8,192-deep reading of decode and prefill, N4 against N16 (a note, opt-in mode); the four 64-to-256-point transforms per layer are expected within the run-to-run range"
     }
   ]
 }

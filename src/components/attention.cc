@@ -355,6 +355,15 @@ constexpr std::array kRoles{
     WeightRole{.name = "conv_proj"},
 };
 
+// The largest power of two, 64 to 512, dividing `dim` (0 if none):
+// llama.cpp's n_rot_k for a quantized cache's keys.
+constexpr std::uint32_t RotationBlock(std::uint64_t dim) {
+  std::uint32_t n = 0;
+  for (std::uint32_t c = 64; c <= 512; c *= 2)
+    if (dim % c == 0) n = c;
+  return n;
+}
+
 struct Dims {
   Encoding kv_encoding;
   std::uint64_t width, heads, kv_heads, kd, vd, rope_dims, rope_offset;
@@ -364,6 +373,13 @@ struct Dims {
   bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
   bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate, padded_v;
   bool chunked_attention, attn_temp_tuning, hidden_norm, injected;
+  // A block-quantized cache of 16 levels (Q4_0) stores Hadamard-rotated keys
+  // and values (attention_core.h EmitHadamardRows): rot_k values of each
+  // head at a time (the largest power of two dividing key_dim, 64 to 512;
+  // the queries rotate alike), rot_v (64) of each value head (the output
+  // rotates back). Q8_0's 255 levels track F16 unrotated (KVQ4's gates).
+  bool kv_rotate;
+  std::uint32_t rot_k, rot_v;
   std::uint64_t cells;
   DynamicConv conv;
   std::array<std::uint64_t, 3> rope_axes{};
@@ -458,6 +474,9 @@ Dims DimsOf(const Instance& in) {
           .attn_temp_tuning = p.Flag("attn_temp_tuning"),
           .hidden_norm = !borrowed && p.Flag("hidden_norm"),
           .injected = !borrowed && p.Name("cache") == "injected",
+          .kv_rotate = kv_enc == Encoding::kQ4_0,
+          .rot_k = RotationBlock(static_cast<std::uint64_t>(p.Int("key_dim"))),
+          .rot_v = 64,
           .cells = borrowed ? 0 : static_cast<std::uint64_t>(p.Int("cells")),
           .conv = borrowed ? DynamicConv{.width = in.stage.width} : DynamicConvOf(in),
           .rope_axes = rope_axes,
@@ -540,6 +559,16 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected(
         "Q4_0 KV requires owned D64/D128/D256 attention, equal K/V, no explicit scores and "
         "softcap only at D128/D256");
+  // The kernel's D256 instance exists, but only D64 and D128 are gated: KVQ4-2's
+  // quality gates (docs/experiments/m35-kvq4) passed the D64 (sinks,
+  // sliding window) and D128 paths; D256 (softcap) has no gate yet and
+  // refuses honestly rather than serving an unmeasured quality.
+  if (d.kv_encoding == Encoding::kQ4_0 && d.kd == 256)
+    return std::unexpected(
+        "kv_cache_encoding \"q4_0\" at head size 256 is not gated yet (KVQ4-2 gated head sizes "
+        "64 and 128, docs/experiments/m35-kvq4; RE-075): use \"q8_0\" or \"f16\"");
+  if (d.kv_rotate && (d.rot_k == 0 || d.vd % d.rot_v != 0))
+    return std::unexpected("Q4_0 KV rotates heads of a power-of-two multiple of 64 values");
   if (d.heads % d.kv_heads != 0) return std::unexpected("heads are not a multiple of kv_heads");
   if (d.rope_dims % 2 != 0 || d.rope_offset + d.rope_dims > d.kd) {
     return std::unexpected("rope_dims is odd or past key_dim");
@@ -1103,6 +1132,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       }
     }
   }
+  // A rotated cache (Dims::kv_rotate): the queries, keys and values rotate
+  // after their norms, RoPE and scales, the output rotates back below.
+  if (d.kv_rotate && f.stream_needed) q = EmitHadamardRows(b, f.step, q, d.rot_k);
   ir::TensorId k{};
   ir::TensorId v{};
   if (!d.borrowed && !d.shared) {
@@ -1114,8 +1146,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                    : b.Reshape(v_product, Shape({d.vd, d.kv_heads, rows}));
     if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
     if (d.v_norm) v = EmitHeadNorm(b, v, d.eps, {}, d.layer_norm);
+    if (d.kv_rotate) v = EmitHadamardRows(b, f.step, v, d.rot_v);
     k = b.Reshape(k_product, Shape({d.kd, d.kv_heads, rows}));
     k = emit_norm_rope(k, d.kv_heads, d.qk_norm ? w(kKNorm) : ir::TensorId{});
+    if (d.kv_rotate) k = EmitHadamardRows(b, f.step, k, d.rot_k);
   }
 
   const std::uint64_t k_width = d.kd * d.kv_heads;
@@ -1213,6 +1247,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   if (!f.stream_needed) return FragmentOut{.stream = x};
   ir::TensorId joined = JoinSegmentOutputs(b, outputs);
+  if (d.kv_rotate) joined = EmitHadamardRows(b, f.step, joined, d.rot_v);
   if (d.output_gate) joined = EmitSigmoidOutputGate(b, joined, q_full, d.kd, d.vd, d.heads, rows);
   if (d.separate_output_gate) {
     const ir::TensorId gate = b.MatMul(w(kGate), normalized);
@@ -1282,6 +1317,10 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
                        {}, rope, d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
   ir::TensorId v = b.MatMul(f.Weight(kV), input);
   if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
+  if (d.kv_rotate) {
+    k = EmitHadamardRows(b, f.step, k, d.rot_k);
+    v = EmitHadamardRows(b, f.step, v, d.rot_v);
+  }
   const ir::TensorId k_rows = b.Reshape(k, Shape({d.kd * d.kv_heads, injected}));
   std::uint64_t first = 0;
   for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -1642,10 +1681,17 @@ std::expected<void, std::string> Reference(RefIO& io) {
                     pos, seg_freqs);
       }
       apply_temp_tuning_row(r, pos);
+      if (d.kv_rotate) {
+        HadamardRowsRef(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.rot_k);
+      }
       if (d.borrowed || d.shared) continue;
       if (d.rope_dims > 0) {
         RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
                     d.kd, rope, pos, seg_freqs);
+      }
+      if (d.kv_rotate) {
+        HadamardRowsRef(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.rot_k);
+        HadamardRowsRef(std::span(v).subspan(r * d.kv_heads * d.vd, d.kv_heads * d.vd), d.rot_v);
       }
       const std::uint64_t cell = ring ? (seg.past + i) % capacity : seg.past + i;
       if (cell >= capacity) return std::unexpected("attention reference: a row past the cache");
@@ -1692,6 +1738,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
           d.kv_heads, d.kd, d.vd, !d.scale_scores ? static_cast<double>(d.scale) : 1.0,
           d.scale_scores ? static_cast<double>(d.scale) : 1.0, static_cast<double>(d.softcap),
           sinks, std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd));
+      if (d.kv_rotate) {
+        HadamardRowsRef(std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd), d.rot_v);
+      }
     }
     first += seg.rows;
   }

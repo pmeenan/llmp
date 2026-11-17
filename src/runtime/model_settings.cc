@@ -741,7 +741,6 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const auto kv = entry.Text("kv_cache_encoding").value_or("f16");
   if (!components::KvCacheEncodingOf(kv) || kv != facts.kv_cache_encoding)
     return Error("KV cache setting differs from the authenticated source facts");
-  if (kv == "q4_0") return Error(std::string(components::kKvQ4Refusal));
   if (kv != "f16" &&
       (facts.composition || (entry.drafter ? !facts.composed_spec : !facts.target_spec)))
     return Error("quantized KV requires an authenticated model");

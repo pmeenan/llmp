@@ -20,15 +20,6 @@ namespace llmp::components {
 // "q4_0" (GGML block layouts). Each component that declares kv_encoding lists
 // the subset its kernels take; any other choice refuses at construction.
 std::optional<format::Encoding> KvCacheEncodingOf(std::string_view name);
-// Why an alias's "q4_0" refuses at configuration (runtime ResolveSettings),
-// for every model: its pre-registered quality gate fails (slice KVQ4,
-// docs/experiments/m35-kvq4). The components, kernels and state plumbing
-// stay, tested at component level, for the open item that fixes it.
-inline constexpr std::string_view kKvQ4Refusal =
-    "kv_cache_encoding \"q4_0\" is not supported yet: its quality gate fails against "
-    "llama.cpp's own Q4_0 cache (open defect KVQ4-2 in docs/plan.md, "
-    "docs/experiments/m35-kvq4; GGML patch 0024, RE-075, did not close it); use \"q8_0\" or "
-    "\"f16\"";
 std::string_view KvCacheEncodingName(format::Encoding encoding);
 
 // Additional retained parameter storage and serial validation scratch. No

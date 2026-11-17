@@ -85,6 +85,15 @@ ir::TensorId EmitSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::Tens
                                   bool explicit_scores = false);
 
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs);
+// The orthonormal Hadamard rotation of every `n` consecutive values of `t`
+// (a power of two, 64 to 512; the fast transform ggml.mul_mat.fwht), its
+// shape kept: llama.cpp's llama_mul_mat_hadamard. A block-quantized KV
+// cache stores H·K and H·V and the queries rotate the same way (the scores
+// are unchanged, H orthonormal); the attention output rotates back with the
+// same H (H = H^T = H^-1). Spreading each head's outlier channels over its
+// blocks halves Q4_0's error on outlier-heavy keys (KVQ4-2, gpt-oss K: rel
+// RMS 0.130 to 0.072 at D64).
+ir::TensorId EmitHadamardRows(ir::Builder& b, StepContext& step, ir::TensorId t, std::uint64_t n);
 
 // Scalar reference helpers.
 using RowCodecFn = std::expected<void, std::string> (*)(format::Encoding, std::span<const double>,
@@ -109,6 +118,9 @@ void AttendGatheredCellsRow(
     std::uint64_t heads, std::uint64_t dim, double score_scale, std::span<const float> sinks,
     std::span<double> out_row);
 
+// EmitHadamardRows's reference: the natural-order Walsh-Hadamard transform
+// scaled by 1/sqrt(n) over each n consecutive values (`values` a multiple of n).
+void HadamardRowsRef(std::span<double> values, std::uint64_t n);
 void ApplySigmoidOutputGateRef(std::span<double> attended, std::span<const double> qg,
                                std::uint64_t rows, std::uint64_t heads, std::uint64_t kd,
                                std::uint64_t vd);

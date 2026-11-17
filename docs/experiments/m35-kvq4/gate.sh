@@ -7,10 +7,14 @@
 # (../m35-muse-glimmer-30b/env.sh, ../m35-gpt-oss-120b/env.sh). Dumps go to
 # the family's $LLMP_QG_DATA/qg (outside Git), named kvq4-*.
 #
-#   gate.sh FAMILY ref PHASE G        R_g: llamacpp_logits with K and V Q4_0, batch = ubatch = G,
+#   gate.sh FAMILY ref PHASE G [TAG DUMPER_ARGS...]
+#                                     R_g: llamacpp_logits with K and V Q4_0, batch = ubatch = G,
 #                                     flash attention on, in the pinned image (the dumper is
 #                                     compiled inside it from tools/reference/llamacpp_logits.cc
-#                                     with the Dockerfile's command line; the image is unchanged)
+#                                     with the Dockerfile's command line; the image is unchanged);
+#                                     with TAG, the given dumper arguments replace the cache type
+#                                     (KVQ4-2's K-only and V-only arms: --cache-type-k q4_0) and the
+#                                     dump is kvq4-reference-PHASE-TAG.jsonl
 #   gate.sh FAMILY native PHASE ARM   llmp-runtime, 512-row chunks, one slot; ARM n8 = q8_0 (the decision tree's diagnostic), n4 = [models.*]
 #                                     kv_cache_encoding = "q4_0", n16 = the key absent (default F16)
 #   gate.sh FAMILY measure PHASE NAME CANDIDATE.jsonl
@@ -44,6 +48,8 @@ pin=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']
 case "$mode" in
   ref)
     phase="${1:?PHASE}" g="${2:?G}"
+    name="q4-b$g" cache=(--cache-type q4_0)
+    if [[ $# -gt 2 ]]; then name="$3"; shift 3; cache=("$@"); fi
     mkdir -p "$out/kvbin"
     cp "$ref/llamacpp_logits.cc" "$out/kvbin/llamacpp_logits.cc"
     sudo -n docker run --rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" \
@@ -57,10 +63,10 @@ case "$mode" in
         exec python3 -I -B /llmp/logits.py llamacpp --binary /out/kvbin/llamacpp_logits \
           --model "/ckpt/$0" --prompts "/out/prompts-$1.json" --top-k 20 \
           --engine-pin "$2" --checkpoint "$3" --image "$4" \
-          --out "/out/kvq4-reference-$1-q4-b$5.jsonl" -- \
-          --n-batch "$5" --n-ubatch "$5" --flash-attn on --cache-type q4_0' \
-      "$LLMP_QG_MODEL_FILE" "$phase" "$pin" "$LLMP_QG_CKPT" "$image_tag@$image_id" "$g"
-    sha256sum "$out/kvq4-reference-$phase-q4-b$g.jsonl" ;;
+          --out "/out/kvq4-reference-$1-$6.jsonl" -- \
+          --n-batch "$5" --n-ubatch "$5" --flash-attn on "${@:7}"' \
+      "$LLMP_QG_MODEL_FILE" "$phase" "$pin" "$LLMP_QG_CKPT" "$image_tag@$image_id" "$g" "$name" "${cache[@]}"
+    sha256sum "$out/kvq4-reference-$phase-$name.jsonl" ;;
   native)
     phase="${1:?PHASE}" arm="${2:?ARM}"
     case "$arm" in n4) export F1_KV_ENCODING=q4_0 ;; n8) export F1_KV_ENCODING=q8_0 ;; n16) export F1_KV_ENCODING= ;; *) exit 2 ;; esac

@@ -141,3 +141,88 @@ Speed note, round 2 (not a gate; Muse C1, 8,192 deep, 128 tokens, one run
 each, spark-b `kvq4-r2-speed`, `--gpu`, the pre-refusal binary): prefill
 900.9 tok/s N16 vs 893.4 N4 (0.99x; round 1 0.57x), decode 14.76 vs 14.67
 tok/s (0.99x).
+
+## Debugging round 3: KVQ4-2, the Hadamard-rotated cache (2026-11-17, labelled amendment in prereg.json; bounds unchanged)
+
+Method (AGENTS.md rule 13, a diff against the reference): the pinned
+llama.cpp (v0.6.0 image, `--cache-type q4_0` and `f16`) ran the gpt-oss
+short prompt with an eval callback dumping every tensor of the first
+512-token ubatch (scratch `llamacpp_kvdump.cc`, a copy of
+`tools/reference/llamacpp_logits.cc`; spark `kvq4-2-lcppdump`), and the
+dumps were compared layer by layer with the GGML reference quantizer in
+NumPy.
+
+**First divergence: the stored blocks themselves.** llama.cpp's Q4_0 K cache
+of every layer equals the reference quantization of `H · Kcur`, not of
+`Kcur` (99.99% of blocks identical to `quantize_row_q4_0_ref(H · Kcur)`,
+0% to `quantize_row_q4_0_ref(Kcur)`; the same for V with H of 64), where H
+is the orthonormal Sylvester Walsh–Hadamard matrix of the head size. Since
+PR 21038 (`llama-kv-cache.cpp` `attn_rot_k`/`attn_rot_v`, `llama-graph.cpp`
+`build_attn`, `llama_mul_mat_hadamard`), a quantized K or V cache whose head
+size is a multiple of 64 stores rotated keys and values: Q and K are rotated
+after RoPE (the scores are unchanged, H orthonormal), V before its store, and
+the attention output is rotated back (H = Hᵀ = H⁻¹). Our store quantized
+the unrotated rows (its blocks equal the reference quantizer's, as the
+component tests say); the kernels after the store are equivalent.
+
+Why it matters on gpt-oss and not on Muse: gpt-oss's keys have per-head
+channel outliers of 10x to 94x the block median (Muse's keys have none to
+speak of), and a Q4_0 block's scale is its largest magnitude, so the other 31
+channels of an outlier's block lose their precision. On llama.cpp's own
+Kcur of the 36 layers, Q4_0's decoded-K rel RMS error is 0.130 unrotated and
+0.072 rotated (V 0.088 to 0.086): the rotation spreads every outlier over its
+whole head before the blocks are cut. llama.cpp's K-only and V-only Q4_0
+arms (gate.sh `ref ... --cache-type-k q4_0`, spark `kvq4-2-lcppsplit`, short):
+K q4_0 h 171 / a 0.506 / p +8.72%, V q4_0 140 / 0.452 / +28.83%, q8_0 both
+77 / 0.301 / +10.28% (both-Q4 R512 +18.97%): gpt-oss's teacher-forced PPL
+swings about 10% between any two arithmetic variants of either engine, so
+only the four-fold gap was a defect, and these arms are recorded, not bounds.
+
+**Change (generic, in the shared component).** `attention.dense` with
+`kv_encoding = "q4_0"` rotates each head of Q and K after their norms, RoPE
+and scales by the Hadamard matrix of the largest power of two dividing
+`key_dim` (64 to 512), each 64 values of V before the store, and the joined
+attention output back, through the existing `ggml.mul_mat.fwht` transform
+and `StepContext::Hadamard` constant (`attention_core.h EmitHadamardRows`;
+the scalar reference does the same in double, `HadamardRowsRef`). The
+quantizing stores, the F16 decode of several-row attention and the one-row
+vector kernel read the rotated blocks unchanged. (The injected drafter cache
+stays F16: `Shapes` refuses a quantized injected cache, so that rotation branch
+is unreachable today.) `q8_0` is unchanged: its gates track F16 on both
+families, and the rotation would add four transforms a layer for nothing
+measured.
+
+**Round 3 results.** N4 (rotated) against T, h / a / p%, against the unchanged
+bounds; the spark-native build `7f60ac41…` (gpt-oss on spark, job
+`kvq4-2-gate-gptoss3`; Muse on spark, job `kvq4-2-gate-muse`; `results.json`
+key `N4-r3`; the plan check `kvq4-2-plans`: 1,712 `ggml.mul_mat.fwht` beside
+432 `llmp.set_rows.grouped_quant`, 704 `llmp.kv_decode.f16`, 72 `vec_q4_0`):
+
+| family, phase | N4 round 2 | N4 round 3 | llama.cpp R512 | bound h / a / p | verdict |
+| --- | --- | --- | --- | --- | --- |
+| gptoss short | 386 / 0.946 / +74.83 | 176 / 0.462 / −1.50 | 174 / 0.520 / +18.97 | 531 / 0.971 / 57.22 | PASS |
+| gptoss depth | — (round 1: 5498 / 1.532 / +227.6) | 2715 / 0.748 / +22.75 | 2734 / 0.738 / +39.94 | 7342 / 1.447 / 127.57 | PASS |
+| muse short | 34 / 0.199 / +3.49 | 28 / 0.162 / +3.24 | 34 / 0.176 / +2.77 | 43 / 0.247 / 6.39 | PASS |
+| muse depth | 313 / 0.208 / +3.05 | 247 / 0.181 / +2.42 | 260 / 0.189 / +2.73 | 284 / 0.264 / 4.73 | PASS |
+
+gpt-oss's Q4_0 cost is now llama.cpp's own (short 176 vs 174 hard
+mismatches, depth 2715 vs 2734; PPL within gpt-oss's 10% arithmetic swing,
+closer to truth than the reference in both phases).
+
+**Outcome:** all four cells pass under the unchanged bounds (Muse short 28 vs
+43, depth 247 vs 284, both below the F16-reference-plus-bound and within
+0.03 of llama.cpp R512 on PPL), so the preregistered accept branch applies:
+`q4_0` KV serves dense attention at head sizes 64 and 128 (gpt-oss, Muse), as
+a per-alias quality-for-speed mode, off by default. Head size 256 (Gemma,
+softcap) still refuses at setup; it is an open plan item, not a final outcome.
+
+Review follow-ups: the emitted rotation is covered by the model gates above and
+the reference rotation by `q8_state_test`, but no catalog parity case compares
+Emit with Reference for q4_0 (D64 with sinks and window, D128, a shared
+`kv_layer`); it is listed with the D256 gate in plan.md. After the rebase onto
+main (GGML patch 0025, skip-hidden vector attention) the targeted tests passed
+(308/308, spark job `kvq4-2-rb2`) and the gates were rerun on the rebased build
+(job `kvq4-2-post3`, build `ea42bce4…`): all four cells reproduced bit-identical numbers (gpt-oss 176 / 2715 hard, Muse 28 / 247), so patch 0025 changes nothing here.
+
+Speed note, round 3 (not a gate; Muse C1, 8,192 deep, 128 tokens, two
+readings per arm alternating, spark-b `kvq4-2-speed`, `--gpu`): pending; queued as spark-b `kvq4-2-speed2` at landing (2026-11-17), recorded in a follow-up commit

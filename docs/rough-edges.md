@@ -64,7 +64,7 @@ to them directly: a difference in tokenization of text containing those symbols,
 Also: Command-R's chat template ends a turn with two controls in a row, which the stop probe
 joined into an unfindable stop; pinned by template hash.
 
-## RE-075: GGML's vector attention over Q4_0 keys scales Q's rounding error by each block's outlier  (2026-11-16, status: worked-around, slice KVQ4)
+## RE-075: GGML's vector attention over Q4_0 keys scales Q's rounding error by each block's outlier  (2026-11-16, status: worked-around, slice KVQ4; the gpt-oss loss itself explained 2026-11-17, KVQ4-2)
 
 `vec_dot_fattn_vec_KQ_q4_0` (fattn-common.cuh) takes the dot of K's unsigned
 codes with Q's Q8_1 values and subtracts `8 · d_K · Σx`, Σx being the sum of
@@ -77,13 +77,18 @@ quarter of it, sinks) the kernel's NMSE against the exact F64 attention was
 D256; with GGML patch 0024 (signed codes, `__vsub4`, no Q_ds.y term) it is
 1.0e-5 to 2.3e-5, Q8_0's level. llama.cpp's prefill never runs this kernel
 (it converts quantized K/V to F16 beyond two query rows); its decode does.
-This is NOT the cause of gpt-oss's excess Q4_0 KV loss (KVQ4, still open):
-with 0024 gpt-oss short is +137.7% PPL against T (+106.7% before, llama.cpp
-Q4_0 +19%). Q4_0 on gpt-oss's sliding-window layers only (Q8_0 elsewhere)
-costs +41.4%, on its full layers only +51.7%: the loss is spread over both
-layer kinds, not a ring or window defect. Round 2 (Q4_0 prefill decoded to
-F16 as llama.cpp does) brings it to +74.8%, still failing; `q4_0` refuses at
-configuration until plan item KVQ4-2 finds the rest. Links:
+This is NOT the cause of gpt-oss's excess Q4_0 KV loss (KVQ4): with 0024
+gpt-oss short is +137.7% PPL against T (+106.7% before, llama.cpp Q4_0 +19%).
+Q4_0 on gpt-oss's sliding-window layers only (Q8_0 elsewhere) costs +41.4%,
+on its full layers only +51.7%: the loss is spread over both layer kinds, not
+a ring or window defect. Round 2 (Q4_0 prefill decoded to F16 as llama.cpp
+does) brings it to +74.8%, still failing. The cause (KVQ4-2, 2026-11-17, found
+by dumping llama.cpp's cache layer by layer): since PR 21038 llama.cpp stores
+Hadamard-rotated keys and values in a quantized cache (`attn_rot_k`,
+`llama_mul_mat_hadamard`), which halves Q4_0's error on gpt-oss's
+outlier-heavy keys (decoded-K rel RMS 0.130 to 0.072); our store quantized
+the unrotated rows. The rotation is now part of the shared `attention.dense`
+path for `q4_0` (attention_core.h `EmitHadamardRows`). Links:
 [m35-kvq4](experiments/m35-kvq4/README.md), [upstream/ggml.md](upstream/ggml.md).
 ## RE-074: The cross build assembled dav1d's AArch64 .S files as x86-64, and FFmpeg's configure could not link  (2026-11-14, status: worked-around, slice xdav1d)
 

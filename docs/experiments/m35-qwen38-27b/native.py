@@ -35,7 +35,8 @@ REPO = HERE.parent.parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 from speed_gate import Service  # noqa: E402
 
-PORT = 18927
+# F1_PORT: another loopback port when a job on the host holds this one (KVQ4-2).
+PORT = int(os.environ.get("F1_PORT", "18927"))
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOPK = 20
 
