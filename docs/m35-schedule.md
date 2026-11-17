@@ -318,6 +318,10 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   `ImportModelOptDrafterTest.ReadsAStrictAscendingDraftHeadList`, was a -j6 race (four tests wrote
   the same `ids.txt` in a shared `TempDir()`); it passed alone 3/3, and the tests now write one
   directory each. The 3 models skips are F12's opt-in proofs (by design).
+- **IC-13:** on main 987ef692 (after StepGap, FILL11, FILL12, FILL13, D2f-1c, SelfArt, SelfArt-2,
+  F7c): 4,981/4,981 shared (spark-b, `ic13-shared`; 1 profile skip, 3 disabled Timing); 267/267 models
+  (spark, `ic13-models`, 2h43m of tests). No failures. The 3 models skips are opt-in proofs (two F12
+  confined ModelOpt proofs, the MLX 106 GB publication half); no importer test hit a "stage with" skip.
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
