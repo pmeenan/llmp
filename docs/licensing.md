@@ -708,7 +708,8 @@ structural comparison with the cited file, its record, and the owner's
 D-017 disposition. The owner's judgment (D-080) settles the dense GEMV
 files; D-079's optional GEMV module is not created. The upstream MoE
 cooperative files lose the QTIP question they inherited and had their
-own audit in slice D2f-2 (the fused decode MoE, below), and the MiaAI derivatives keep their mixed provenance
+own audit in slice D2f-2 (the fused decode MoE, below; the fused prefill MoE
+files, slice F8b, had the same audit), and the MiaAI derivatives keep their mixed provenance
 ([below](#file-specific-declarations-and-mixed-provenance)).
 
 **Each selected kernel still needs its per-file audit.** None of them
@@ -839,6 +840,13 @@ documentation.
 | `quant/bits_k.cuh` | `14f8c19d5edf0724` | A rate's integer and half-bit parts (D2f-2). **Patched** (0009): c10 include and `TORCH_CHECK` removed |
 | `quant/comp_units/exl3_moe_coop_instances.cuh` | `945a795386fc75f0` | The fused MoE's instance macros (D2f-2) |
 | `quant/comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu` | `78185620f7c27b74`, `2fcda0a89a398241`, `d2c9fd62d6241e93`, `7143583a3cc25df4`, `5ce1f131b9582675`, `b921007dd1170557`, `15700f69c7203fc1`, `fbcbb51e858555c4`, `6d6300ffa1a9890f`, `47a2a20adf20ec09`, `1325b06405bd872d` | One instance macro each, for its rate (D2f-2) |
+| `quant/exl3_moe_kernel.cuh` | `29f2825196ff90ef` | The fused prefill MoE kernel (F8b). **Patched** (0011): an expert above the temp buffers' rows runs in row windows instead of being skipped |
+| `quant/exl3_moe_common.cuh` | `739a547d63b0e0bb` | The fused prefill MoE's parameter and helper definitions (F8b) |
+| `quant/comp_units/exl3_moe_instances.cuh` | `c4336e8e9fd219fe` | The fused prefill MoE's instance macros (F8b) |
+| `quant/comp_units/exl3_moe_inst_common.cuh` | `a601649364636c72` | The instance units' shared includes (F8b) |
+| `quant/comp_units/exl3_moe_inst_k0_{n128_cb1,n128_cb2,n128_cb2_m32,n128_cb2_m64,n256_cb1,n256_cb2}.cu` | `ec0a5fd1e8dbf2a5`, `6d574d4c2b24e05b`, `e86b1754a4bfe5a9`, `758a3daa1bad513f`, `3e10090f4b8950cb`, `f309c05766c823c7` | The k0 instances, in that order (F8b) |
+| `quant/comp_units/exl3_moe_inst_k{1..8}_{cb1,cb2,cb2_m32,cb2_m64}.cu` | `8a147f896a03c404`, `eaa36a1416e7e9da`, `2a4e8c0a3fe0b239`, `906559e25a0150c4`, `01ab747394e96e89`, `65bb1f585280edb4`, `7480bcfd356958bc`, `81cacf345b77e090`, `261e397d233eceb5`, `c9db5cf5274989f1`, `1feca4545093d27b`, `b4f09a8791ace7e7`, `aca48ab6aee3b554`, `cf68f7e210b956ad`, `7623cda191486ad8`, `bd0ed6b79ed5486f`, `d47280f18efdd046`, `39bb15967a3612a4`, `85842c7c608726ca`, `67cba878690c1fa2`, `de5afd852530d3a4`, `72f4509d53914df8`, `2f06d0a781493fd6`, `0e0876e3428f06fb`, `b01d9ea8e06d1e74`, `faf31a03ccc26305`, `e525bd7c77e45dfa`, `70328cb3ba106dbc`, `f8248025594eca2f`, `a71a43d27f557200`, `bf51c9f10716a818`, `2baf24a3a1c94407` | One instance each, rate-major, in that variant order (F8b) |
+| `quant/comp_units/exl3_moe_inst_h{1..3}_{cb2,cb2_m32,cb2_m64}.cu` | `fe2cbd41a8b8d1d3`, `d8a75d00661607ef`, `ef86479fb35ce4a8`, `e8f2fa45a70bacd5`, `88a9c08f0d00a3f8`, `56028a1b54bd79c1`, `13adbb630dc02c75`, `6dfecffb67230fb3`, `45e917f702b412cf` | One instance each, rate-major, in that variant order (F8b) |
 
 **Patches** (`third_party/patches/exllamav3/`, MIT AND Apache-2.0 for
 0001 and 0003, which carry upstream context; Apache-2.0 for 0002 and 0004 to
@@ -885,6 +893,18 @@ includes only already kept headers (`util.h`, `util.cuh`, `compat.cuh`,
 `hadamard_inner.cuh`); the 66-token Hadamard butterfly it shares with
 `hadamard_inner.cuh` is the latter's (above). Root MIT applies, core
 (D-091). The MiaAI cooperative derivatives keep their mixed provenance.
+
+**The fused prefill MoE (slice F8b, 2026-11-18).** Patch `0011` retains
+upstream's `quant/exl3_moe_kernel.cuh` (patched: an expert above the temp
+buffers' rows runs in row windows instead of being skipped),
+`quant/exl3_moe_common.cuh`, `quant/comp_units/exl3_moe_instances.cuh`,
+`quant/comp_units/exl3_moe_inst_common.cuh` and the 47 unchanged instance
+units `comp_units/exl3_moe_inst_*.cu`, and adds
+`llmp/llmp_exl3_moe_fused.cu` (`MIT AND Apache-2.0`, Turboderp's copyright:
+it ports `exl3_moe` and `exl3_moe_gather` from `quant/exl3_moe.cu`, which
+stays dropped with the other ATen host wrappers). Per-file audit as for
+D2f-2: none of the retained files carries a license, copyright or SPDX line
+of its own or names another source; root MIT applies, core (D-091).
 
 **v1.6.6 (slice D2, 2026-11-07).** The root `LICENSE` is byte-identical.
 The kept closure gains `arch.cuh` and `ptx_portable.cuh` (turboderp,

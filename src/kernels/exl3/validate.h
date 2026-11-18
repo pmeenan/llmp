@@ -307,6 +307,52 @@ inline constexpr int kMoeCoopMaxTokens = 8;
 inline constexpr int kMoeCoopMaxSlots = 256;
 std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& operands);
 
+// ExLlamaV3's fused prefill MoE (llmp_exl3_kernels.h MoeFusedLaunch, patch
+// 0011) over the same weights and routing as MoeCoopOperands, for any token
+// count. A prepare launch on the same stream builds the pointer tables, the
+// experts' row counts (`count`, int64, experts + 1, the last zero) and first
+// slots (`slot_base`, int64), the rows sorted by expert, stably in assignment
+// order (`token_sorted` int64 tokens, `weight_sorted` F16 weights times
+// scale[id]), each assignment's slot (`slot_of`, int32, -1 for an id outside
+// [0, experts)) and the F16 input where `x` is F32 (`x_half`). The fused
+// launches write each assignment's weighted output to its row of `slots`
+// (F32 [assignments, W]) through `groups` expert groups' temp buffers of
+// `rows_max` rows (`state_g`, `state_u` F16 [groups, rows_max, W],
+// `interm_g`, `interm_u` F16 [groups, rows_max, F]); a gather writes y
+// [W, tokens] F32, each token's slots summed in k order. CheckMoeFused makes
+// CheckMoeCoop's checks of the weights and routing and of every scratch
+// piece.
+struct MoeFusedOperands {
+  std::uint64_t trellis[3]{}, suh[3]{}, svh[3]{};
+  std::uint64_t trellis_pitch[3]{}, suh_pitch[3]{}, svh_pitch[3]{};
+  int experts = 0;
+  format::Codebook codebook = format::Codebook::kNone;
+  int bits_gu = 0, bits_d = 0;
+  bool half_gu = false, half_d = false;
+  int width = 0;   // W
+  int hidden = 0;  // F
+  int used = 0, tokens = 0;
+  int act = 0;  // 0 SiLU, 1 tanh GELU
+  std::uint64_t x = 0;
+  bool x_is_f32 = false;
+  std::uint64_t ids = 0, ids_stride = 0;
+  std::uint64_t weights = 0, weights_stride = 0;
+  std::uint64_t scale = 0;  // F32 [experts], or 0
+  std::uint64_t y = 0;
+  // Scratch.
+  std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,
+                slot_of = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0, interm_u = 0,
+                slots = 0;
+  int groups = 0, rows_max = 0;
+};
+// The temp buffers' rows an expert group holds: upstream's FUSED_ROWS_WIDE
+// (256; block_sparse_mlp.py). Experts above it run in windows (patch 0011).
+inline constexpr int kMoeFusedRows = 256;
+// At most this many assignments (tokens x top-k) a call: the gather's and
+// the slots' int32 indexing.
+inline constexpr int kMoeFusedMaxAssignments = 1 << 20;
+std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& operands);
+
 // Columns [column, column + columns) of the linear's weights, reconstructed
 // into w (k × columns F16, row-major): in the rotated basis
 // (reconstruct_kernel) or, fused, with both Hadamard transforms and the

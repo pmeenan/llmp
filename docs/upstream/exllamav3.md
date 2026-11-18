@@ -49,6 +49,16 @@
   compiled rate in `llmp/llmp_exl3_kernels.cu` for the grouped MoE prefill
   (llmpalooza's own routing and CUTLASS grouped GEMM around it,
   `src/kernels/exl3/grouped_moe.cu`). Nothing to send upstream.
+  Patch `0011-llmp-moe-fused.patch` (slice F8b) compiles upstream's fused
+  prefill MoE (`quant/exl3_moe_kernel.cuh`, `exl3_moe_common.cuh` and the 47
+  unchanged `comp_units/exl3_moe_inst_*.cu`) behind `llmp/llmp_exl3_moe_fused.cu`,
+  a port of the launch of `exl3_moe` and its deterministic gather
+  (`quant/exl3_moe.cu`, not compiled). One change to upstream's kernel: an
+  expert with more rows than the temp buffers hold runs in windows of
+  `max_tokens_per_expert` rows (a group barrier between windows) instead of
+  being skipped for upstream's reconstruct tiers, which llmpalooza runs as a
+  separate product. Llmpalooza's change for its own dispatch, not a bug
+  report; a candidate upstream suggestion only if useful.
 - **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
   (slice D2), by regenerating every patch on it and building the kept set.
 

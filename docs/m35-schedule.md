@@ -162,7 +162,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | --- | --- | --- | --- | --- |
 | Llama 4 Scout NVFP4 | speed vs vLLM: 8K prefill 1722-1742 tok/s (-42%), C2 26.86 (-11%), C4 31.34 (-32%); 8K decode, C1 pass; one C4 request parts from solo (1.6 nats, I2); Appr. | F7 | F7d | shared NVFP4 MoE lowering |
 | Llama 4 Scout GGUF UD-Q4_K_XL | gates pass; Appr.; vision tower | F7, APPR (new), P3b-2 | none | approval slice |
-| Mistral Small 4 119B (GGUF Q4_K_XL, MXFP4_MOE, EXL3, EAGLE) | GGUF served (quality-gated, faster than llama.cpp v1.0.0); EXL3 2.03/3.03/4.03 quality-gated and approved, speed open (0.86-0.89x decode, 0.37-0.40x prefill vs ExLlamaV3) | F8 | F8 | EXL3 pack after D2f; EAGLE after P2c; Pixtral tower P3b-2 |
+| Mistral Small 4 119B (GGUF Q4_K_XL, MXFP4_MOE, EXL3, EAGLE) | GGUF served (quality-gated, faster than llama.cpp v1.0.0); EXL3 2.03/3.03/4.03 quality-gated, not approved until speed passes (0.86-0.89x decode; prefill 0.37-0.40x, 2.03 now 0.69x after F8b vs ExLlamaV3) | F8 | F8 | EXL3 pack after D2f; EAGLE after P2c; Pixtral tower P3b-2 |
 | Kimi-Linear-48B Q8_0 | KDA kernel and serving | F6 | none | opus slice |
 | Qwen3.5/3.6 (4B NVFP4 GGUF, 35B-A3B MLX; 9B, 27B not archived) | no real-weight comparison | Q35 (new) | none | F12 for MLX; download |
 | Qwen3.8-27B EXL3 4.0/3.0, FP8, NVFP4, MLX 4-bit | no gate, Appr. | F10a, F11c (new), F12 | none | D2f-3, F7d, F12 |

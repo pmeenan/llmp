@@ -1,0 +1,409 @@
+Llmpalooza's fused prefill MoE (slice F8b): llmp/llmp_exl3_moe_fused.cu ports
+the launch of upstream's exl3_moe and its deterministic gather
+(quant/exl3_moe.cu, not compiled) over upstream's instance units
+(quant/comp_units/exl3_moe_inst_*.cu, unchanged), which llmp/CMakeLists.txt
+adds; llmp/llmp_exl3_kernels.h declares the launch without CUDA types. One
+upstream change, in quant/exl3_moe_kernel.cuh: an expert with more rows than
+the temp buffers hold runs in windows of max_tokens_per_expert rows (a group
+barrier between windows) instead of being skipped for upstream's reconstruct
+tiers, which llmpalooza runs as a separate product.
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+index 3c214bd..146d070 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+@@ -189,7 +189,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+ 
+         // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path outside kernel)
+         if (token_count == 0) continue;
+-        if (token_count > max_tokens_per_expert) continue;
++        // llmpalooza (patch 0011): an expert above the temp buffers' rows runs in windows of
++        // max_tokens_per_expert rows below instead of being left to a reconstruct tier
+         // Skip if outside this launch's row-tile tier
+         if (token_count < count_lo || token_count > count_hi) continue;
+ 
+@@ -207,6 +208,16 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+         const half* exp_down_suh = down_suh[expert_idx];
+         const half* exp_down_svh = down_svh[expert_idx];
+ 
++        // Windows of at most max_tokens_per_expert rows (patch 0011): every window gathers,
++        // multiplies and scatters its own rows; a group barrier protects the temp buffers
++        // between windows. Every block of the group takes the same windows
++        const int llmp_expert_start = start;
++        const int llmp_expert_rows = token_count;
++        for (int llmp_w0 = 0; llmp_w0 < llmp_expert_rows; llmp_w0 += max_tokens_per_expert)
++        {
++        start = llmp_expert_start + llmp_w0;
++        token_count = MIN(max_tokens_per_expert, llmp_expert_rows - llmp_w0);
++
+         // Gather + input hadamard for g, u. Non-gated mode skips the g staging (and the g GEMM
+         // below); the activation synthesizes the gate lane from u
+         const bool gated = act_function != MOE_ACT_RELU2_NOGATE;
+@@ -351,7 +362,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+             // stored there; exl3_moe_gather then sums each token's top-k slots in a fixed
+             // order. Otherwise the contributions are atomically added into the token row in
+             // arrival order, which is not bit-reproducible run to run
+-            const int64_t slot_base = output_scratch ? fused_base[expert_idx] : 0;
++            const int64_t slot_base = output_scratch ? fused_base[expert_idx] + llmp_w0 : 0;
+             for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
+             {
+                 int row = warp_idx / warps_per_token;
+@@ -384,6 +395,11 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+         };
+ 
+         had_d_out();
++        if (llmp_w0 + max_tokens_per_expert < llmp_expert_rows)
++            group_barrier(group_idx, group_size, barrier_counters_sense);
++        }
++        start = llmp_expert_start;
++        token_count = llmp_expert_rows;
+ 
+         // Draw the next ticket and publish it to the group through the end-of-expert barrier, which also protects
+         // the temp buffers for reuse. Grabbed tickets continue from num_groups since 0..num_groups-1 are implicit
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+index f4f6e0d..95bf1a4 100644
+--- a/llmp/CMakeLists.txt
++++ b/llmp/CMakeLists.txt
+@@ -76,6 +76,26 @@ if(CMAKE_CUDA_COMPILER)
+     list(APPEND units "${ext}/quant/comp_units/exl3_moe_coop_inst_${rate}.cu")
+   endforeach()
+   list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_moe.cu")
++  # The fused prefill MoE (patch 0011): upstream's instance units for the MCG and mul1
++  # codebooks (k0 is the runtime-rate kernel for mixed gate/up/down rates).
++  foreach(n IN ITEMS 128 256)
++    foreach(cb IN ITEMS 1 2)
++      list(APPEND units "${ext}/quant/comp_units/exl3_moe_inst_k0_n${n}_cb${cb}.cu")
++    endforeach()
++  endforeach()
++  list(APPEND units "${ext}/quant/comp_units/exl3_moe_inst_k0_n128_cb2_m32.cu"
++                    "${ext}/quant/comp_units/exl3_moe_inst_k0_n128_cb2_m64.cu")
++  foreach(rate IN ITEMS k1 k2 k3 k4 k5 k6 k7 k8)
++    foreach(kind IN ITEMS cb1 cb2 cb2_m32 cb2_m64)
++      list(APPEND units "${ext}/quant/comp_units/exl3_moe_inst_${rate}_${kind}.cu")
++    endforeach()
++  endforeach()
++  foreach(rate IN ITEMS h1 h2 h3)
++    foreach(kind IN ITEMS cb2 cb2_m32 cb2_m64)
++      list(APPEND units "${ext}/quant/comp_units/exl3_moe_inst_${rate}_${kind}.cu")
++    endforeach()
++  endforeach()
++  list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_moe_fused.cu")
+   set(architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
+   add_library(llmp_exl3_cuda STATIC ${units})
+   target_link_libraries(llmp_exl3_cuda PUBLIC llmp_exl3_headers)
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index fc83cdb..42eafc6 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -107,6 +107,50 @@ int MoeCoopPrepare(float k_gu, float k_d, int codebook, int Hi);
+ int MoeCoopLaunch(const MoeCoopArgs& args, float k_gu, float k_d, int codebook, int sms,
+                   bool blackwell, void* stream);
+ 
++// ExLlamaV3's fused prefill MoE (quant/exl3_moe_kernel.cuh, exl3_moe in exl3_moe.cu, which
++// llmpalooza does not compile; llmp_exl3_moe_fused.cu ports its launch): expert groups of
++// MOE_SMS_PER_EXPERT co-resident blocks draw the active experts in turn and run each one's
++// input rotation, gate/up GEMMs over all its rows, gated activation, down GEMM and output
++// rotation, writing every assignment's weighted output to its slot of `scratch`. The mul1
++// codebook takes 64- and 32-row tiles for experts above 32 and 16 rows (one launch each), the
++// 16-row tile the rest; MCG has the 16-row tile only. An expert above `rows_max` rows runs in
++// windows of `rows_max` (patch 0011; upstream leaves it to its reconstruct tiers). Then
++// MoeFusedGather sums each token's slots in k order. Device pointers only.
++struct MoeFusedArgs {
++  const void* x = nullptr;              // half (tokens, H), packed
++  const std::int64_t* count = nullptr;  // (experts + 1) rows per expert; the last bin unread
++  const std::int64_t* token_sorted = nullptr;  // (assignments) token of each sorted row
++  const void* weight_sorted = nullptr;         // half (assignments) weight of each sorted row
++  const std::int64_t* slot_base = nullptr;     // (experts) first slot of each expert's rows
++  const std::int64_t* tables = nullptr;  // 9 x experts pointers: g, u, d x trellis, suh, svh
++  int tokens = 0, topk = 0, experts = 0, H = 0, I = 0;
++  int act = 0;  // 0 SiLU (MOE_ACT_SILU), 1 GELU (MOE_ACT_GELU)
++  int groups = 0, rows_max = 0;  // temp buffers: `groups` of `rows_max` rows each
++  void* state_g = nullptr;       // half (groups, rows_max, H)
++  void* state_u = nullptr;       // half (groups, rows_max, H)
++  void* interm_g = nullptr;      // half (groups, rows_max, I)
++  void* interm_u = nullptr;      // half (groups, rows_max, I)
++  float* scratch = nullptr;      // fp32 (assignments, H): the slots
++  int* locks = nullptr;          // the device's EXL3 lock area (kLockBytes), zero at first use
++};
++// Expert groups the device holds co-resident (upstream's exl3_moe_max_concurrency).
++int MoeFusedGroups(int sms);
++// Rates are in half-bit units (upstream's k2_from_K: 2 * bits, + 1 for a half-integer rate);
++// codebook 1 (MCG) or 2 (mul1). Whether a kernel is compiled for the rates, codebook and dims.
++bool MoeFusedSupported(int k2_g, int k2_u, int k2_d, int codebook, int H, int I);
++// The dynamic shared memory opt-in of every kernel a launch at these rates may take, before
++// any launch or stream capture. 0, or an error.
++int MoeFusedPrepare(int k2_g, int k2_u, int k2_d, int codebook, int H, int I);
++// The fused launches on `stream`. 0 when queued; 1 when unsupported (nothing queued); 2 when a
++// launch failed.
++int MoeFusedLaunch(const MoeFusedArgs& args, int k2_g, int k2_u, int k2_d, int codebook,
++                   int sms, void* stream);
++// out[t, :] = the sum over k of scratch[slot(t, k), :] in k order (upstream's
++// exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
++// int32, -1 for a dropped assignment; out fp32 (tokens, H), written, not accumulated.
++int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tokens, int topk,
++                   int H, void* stream);
++
+ }  // namespace llmp_exl3
+ 
+ #endif  // LLMP_EXL3_KERNELS_H_
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+new file mode 100644
+index 0000000..30f6a41
+--- /dev/null
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -0,0 +1,256 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++// Llmpalooza's launcher of ExLlamaV3's fused prefill MoE kernel
++// (llmp_exl3_kernels.h, MoeFusedLaunch). A port of upstream's exl3_moe and
++// exl3_moe_gather (quant/exl3_moe.cu, which llmpalooza does not compile):
++// the same instance choice by rate, codebook, tile width and row tile, the
++// same group geometry (MOE_SMS_PER_EXPERT blocks an expert, as many groups as
++// the device holds), the deterministic slot output and the same row-tile
++// tiers as upstream's caller (block_sparse_mlp.py: experts above 32 rows
++// take the 64-row tile, above 16 the 32-row tile, mul1 only), without ATen,
++// getenv or the device context. Every launch is made with an unknown active
++// expert count (upstream's num_active -1), so the expert counts never leave
++// the device. The kernels are upstream's instance units, unchanged but for
++// patch 0011's row windows.
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <climits>
++
++#include "../exllamav3/exllamav3_ext/util.h"
++#include "../exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh"
++#include "../exllamav3/exllamav3_ext/quant/exl3_devctx.cuh"
++#include "../exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_instances.cuh"
++#include "llmp_exl3_kernels.h"
++
++namespace {
++
++constexpr int kThreads = EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16;
++
++// Upstream's instance tables, [K][cb - 1][N_off] and [K] / [K - 1], as getters.
++fp_exl3_moe_kernel Narrow(int k, int cb, bool n256) {
++  // k: 0 (runtime rates) to 8; cb 1 or 2.
++  switch (k * 4 + (cb - 1) * 2 + (n256 ? 1 : 0)) {
++#define LLMP_MOE_CASES(K)                                       \
++  case K * 4 + 0: return exl3_moe_kernel_k##K##_n128_cb1();     \
++  case K * 4 + 1: return exl3_moe_kernel_k##K##_n256_cb1();     \
++  case K * 4 + 2: return exl3_moe_kernel_k##K##_n128_cb2();     \
++  case K * 4 + 3: return exl3_moe_kernel_k##K##_n256_cb2();
++    LLMP_MOE_CASES(0)
++    LLMP_MOE_CASES(1)
++    LLMP_MOE_CASES(2)
++    LLMP_MOE_CASES(3)
++    LLMP_MOE_CASES(4)
++    LLMP_MOE_CASES(5)
++    LLMP_MOE_CASES(6)
++    LLMP_MOE_CASES(7)
++    LLMP_MOE_CASES(8)
++#undef LLMP_MOE_CASES
++    default: return nullptr;
++  }
++}
++
++fp_exl3_moe_kernel Wide(int k, bool m64) {
++  switch (k * 2 + (m64 ? 1 : 0)) {
++#define LLMP_MOE_CASES(K)                                       \
++  case K * 2 + 0: return exl3_moe_kernel_k##K##_n128_cb2_m32(); \
++  case K * 2 + 1: return exl3_moe_kernel_k##K##_n128_cb2_m64();
++    LLMP_MOE_CASES(0)
++    LLMP_MOE_CASES(1)
++    LLMP_MOE_CASES(2)
++    LLMP_MOE_CASES(3)
++    LLMP_MOE_CASES(4)
++    LLMP_MOE_CASES(5)
++    LLMP_MOE_CASES(6)
++    LLMP_MOE_CASES(7)
++    LLMP_MOE_CASES(8)
++#undef LLMP_MOE_CASES
++    default: return nullptr;
++  }
++}
++
++fp_exl3_moe_kernel Half(int k, int m_tile, bool n256) {
++  // k: 1 to 3 (rates 1.5 to 3.5).
++  switch (k) {
++#define LLMP_MOE_CASES(K)                                                            \
++  case K:                                                                            \
++    if (m_tile >= 64) return exl3_moe_kernel_h##K##_n128_cb2_m64();                  \
++    if (m_tile >= 32) return exl3_moe_kernel_h##K##_n128_cb2_m32();                  \
++    return n256 ? exl3_moe_kernel_h##K##_n256_cb2() : exl3_moe_kernel_h##K##_n128_cb2();
++    LLMP_MOE_CASES(1)
++    LLMP_MOE_CASES(2)
++    LLMP_MOE_CASES(3)
++#undef LLMP_MOE_CASES
++    default: return nullptr;
++  }
++}
++
++// exl3_moe's instance choice. k2_*: half-bit units. nullptr when unsupported.
++fp_exl3_moe_kernel Pick(int k2_g, int k2_u, int k2_d, int cb, int H, int I, int m_tile) {
++  if (cb != 1 && cb != 2) return nullptr;
++  for (const int k2 : {k2_g, k2_u, k2_d})
++    if (k2 < 2 || k2 > 16 || (k2 % 2 != 0 && (cb != 2 || k2 > 7))) return nullptr;
++  int k = 0;
++  bool half_k = false;
++  if (k2_g == k2_u && k2_u == k2_d) {
++    k = k2_g / 2;
++    half_k = (k2_g % 2) != 0;
++  }
++  const bool n256 = H % 256 == 0 && I % 256 == 0;
++  if (m_tile <= 16) return half_k ? Half(k, 16, n256) : Narrow(k, cb, n256);
++  // The wide row tiles exist as N = 128 mul1 instances only.
++  if (cb != 2) return nullptr;
++  return half_k ? Half(k, m_tile, false) : Wide(k, m_tile >= 64);
++}
++
++// The tiers a launch takes: {m_tile, count_lo, count_hi}.
++struct Tier {
++  int m_tile, lo, hi;
++};
++int Tiers(int cb, Tier* out) {
++  if (cb == 2) {
++    out[0] = {64, 33, INT_MAX};
++    out[1] = {32, 17, 32};
++    out[2] = {16, 1, 16};
++    return 3;
++  }
++  out[0] = {16, 1, INT_MAX};
++  return 1;
++}
++
++// Upstream's exl3_moe_gather_kernel with every slot weighted by the fused
++// kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
++constexpr int kGatherMaxTopk = 32;
++__global__ void GatherKernel(float* __restrict__ out, const float* __restrict__ scratch,
++                             const int* __restrict__ slot_of, int topk, int H) {
++  __shared__ int slots[kGatherMaxTopk];
++  __shared__ int nslots;
++  const int token = blockIdx.x;
++  if (threadIdx.x == 0) {
++    int n = 0;
++    for (int k = 0; k < topk; ++k) {
++      const int s = slot_of[static_cast<long long>(token) * topk + k];
++      if (s >= 0) slots[n++] = s;
++    }
++    nslots = n;
++  }
++  __syncthreads();
++  const int n = nslots;
++  for (int col = threadIdx.x; col < H; col += blockDim.x) {
++    float sum = 0.0f;
++    for (int k = 0; k < n; ++k) sum += scratch[static_cast<long long>(slots[k]) * H + col];
++    out[static_cast<long long>(token) * H + col] = sum;
++  }
++}
++
++}  // namespace
++
++namespace llmp_exl3 {
++
++int MoeFusedGroups(int sms) { return std::min(sms / MOE_SMS_PER_EXPERT, MOE_MAX_GROUPS); }
++
++bool MoeFusedSupported(int k2_g, int k2_u, int k2_d, int codebook, int H, int I) {
++  if (H <= 0 || I <= 0 || H % 128 != 0 || I % 128 != 0) return false;
++  Tier tiers[3];
++  const int n = Tiers(codebook, tiers);
++  if (n == 0) return false;
++  for (int t = 0; t < n; ++t)
++    if (Pick(k2_g, k2_u, k2_d, codebook, H, I, tiers[t].m_tile) == nullptr) return false;
++  return true;
++}
++
++int MoeFusedPrepare(int k2_g, int k2_u, int k2_d, int codebook, int H, int I) {
++  if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, H, I)) return 1;
++  Tier tiers[3];
++  const int n = Tiers(codebook, tiers);
++  for (int t = 0; t < n; ++t) {
++    const auto kernel = Pick(k2_g, k2_u, k2_d, codebook, H, I, tiers[t].m_tile);
++    if (cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
++                             cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) != cudaSuccess)
++      return 2;
++  }
++  return 0;
++}
++
++int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int codebook, int sms,
++                   void* stream_handle) {
++  // Upstream's checks (exl3_moe), as refusals.
++  if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, a.H, a.I) || a.tokens < 1 || a.topk < 1 ||
++      a.topk > kGatherMaxTopk || a.experts < 1 || a.groups < 1 ||
++      a.groups > MoeFusedGroups(sms) || a.rows_max < 64 || (a.act != 0 && a.act != 1) ||
++      !a.x || !a.count || !a.token_sorted || !a.weight_sorted || !a.slot_base || !a.tables ||
++      !a.state_g || !a.state_u || !a.interm_g || !a.interm_u || !a.scratch || !a.locks)
++    return 1;
++  const auto stream = static_cast<cudaStream_t>(stream_handle);
++  const long long E = a.experts;
++  const void* hidden_state = a.x;
++  void* temp_state_g = a.state_g;
++  void* temp_state_u = a.state_u;
++  void* temp_intermediate_g = a.interm_g;
++  void* temp_intermediate_u = a.interm_u;
++  // Unused with output_scratch set (the slots take the outputs).
++  void* output_state = a.scratch;
++  const void* gate_trellis = a.tables + 0 * E;
++  const void* gate_suh = a.tables + 1 * E;
++  const void* gate_svh = a.tables + 2 * E;
++  const void* up_trellis = a.tables + 3 * E;
++  const void* up_suh = a.tables + 4 * E;
++  const void* up_svh = a.tables + 5 * E;
++  const void* down_trellis = a.tables + 6 * E;
++  const void* down_suh = a.tables + 7 * E;
++  const void* down_svh = a.tables + 8 * E;
++  const void* expert_count = a.count;
++  const void* token_sorted = a.token_sorted;
++  const void* weight_sorted = a.weight_sorted;
++  int hidden_dim = a.H;
++  int intermediate_dim = a.I;
++  int num_experts = a.experts;
++  int num_experts_per_tok = a.topk;
++  int max_tokens_per_expert = a.rows_max;
++  int num_groups = a.groups;
++  float act_limit = 0.0f;
++  int act_function = a.act;
++  int K2_gate = k2_g, K2_up = k2_u, K2_down = k2_d;
++  int* locks = a.locks;
++  void* output_scratch = a.scratch;
++  const void* fused_base = a.slot_base;
++  Tier tiers[3];
++  const int n = Tiers(codebook, tiers);
++  for (int t = 0; t < n; ++t) {
++    const auto kernel = Pick(k2_g, k2_u, k2_d, codebook, a.H, a.I, tiers[t].m_tile);
++    int count_lo = tiers[t].lo, count_hi = tiers[t].hi;
++    void* args[] = {&hidden_state,     &temp_state_g,     &temp_state_u,
++                    &temp_intermediate_g, &temp_intermediate_u, &output_state,
++                    &gate_trellis,     &gate_suh,         &gate_svh,
++                    &up_trellis,       &up_suh,           &up_svh,
++                    &down_trellis,     &down_suh,         &down_svh,
++                    &expert_count,     &token_sorted,     &weight_sorted,
++                    &hidden_dim,       &intermediate_dim, &num_experts,
++                    &num_experts_per_tok, &max_tokens_per_expert, &num_groups,
++                    &act_limit,        &act_function,     &K2_gate,
++                    &K2_up,            &K2_down,          &locks,
++                    &output_scratch,   &fused_base,       &count_lo,
++                    &count_hi};
++    if (cudaLaunchKernel(reinterpret_cast<const void*>(kernel),
++                         dim3(MOE_SMS_PER_EXPERT, 1, num_groups), dim3(kThreads), args, SMEM_MAX,
++                         stream) != cudaSuccess)
++      return 2;
++  }
++  return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
++}
++
++int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tokens, int topk,
++                   int H, void* stream_handle) {
++  if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1)
++    return 1;
++  const int threads = std::max(std::min(H, 1024), 32);
++  GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(out, scratch,
++                                                                               slot_of, topk, H);
++  return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
++}
++
++}  // namespace llmp_exl3

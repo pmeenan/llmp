@@ -3496,9 +3496,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
 // mcg and mul1 at K 2/3/4 and mul1 2.5, gate/up and down at different rates,
 // 1, 2, 4 and 8 tokens with experts repeated across tokens (expert runs), an
 // out-of-range id, the down scale and both GLUs the kernel has. The bound is
-// the routed product test's relative RMS (1.5e-3). Then the declaration: not
-// row-invariant, so a D-092 verify plan keeps the per-projection products,
-// and 9 tokens decompose.
+// the routed product test's relative RMS (1.5e-3). F8b: the fused prefill
+// MoE (exl3.device.moe.fused) on the same node from 9 tokens, its row tiers,
+// rates and row windows (the cases' comment), to the same bound; each case
+// runs twice and must repeat its output bit for bit. Then the declarations:
+// not row-invariant, so a D-092 verify plan keeps the per-projection
+// products, and 9 tokens take the fused prefill MoE.
 TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   namespace ex = llmp::kernels::exl3;
   namespace fmt = llmp::format;
@@ -3515,7 +3518,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
 
   auto declarations = kg::Implementations();
   std::vector<std::string> preferred;
-  bool declared = false;
+  bool declared = false, declared_fused = false;
   for (auto& impl : (*generic_source)->Implementations()) {
     if (impl.name == "exl3.device.moe.coop") {
       declared = true;
@@ -3524,10 +3527,18 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       EXPECT_TRUE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.max_rows, 8U);
     }
+    if (impl.name == "exl3.device.moe.fused") {
+      declared_fused = true;
+      ASSERT_TRUE(impl.capability.has_value());
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.min_rows, 9U);
+    }
     preferred.push_back(impl.name);
     declarations.push_back(std::move(impl));
   }
   ASSERT_TRUE(declared);
+  ASSERT_TRUE(declared_fused);
   auto registry = llmp::execution::Registry::Create(std::move(declarations));
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
 
@@ -3570,8 +3581,17 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     bool invalid_id;
     ir::GluKind glu;
     bool pitched;  // expert arrays with padded per-expert pitches
+    // Pool experts a token's top-8 draws from (kPool's first `pool`); 8 puts
+    // every token on the same 8 experts (one run each of `tokens` rows).
+    std::size_t pool = 11;
   };
-  const std::array<Case, 5> cases{{
+  // Cases 0-4 take the decode MoE (exl3.device.moe.coop), 5-10 the fused
+  // prefill MoE (exl3.device.moe.fused, slice F8b): its 16-, 32- and 64-row
+  // tiers (12, 24, 40 and 72 tokens over 11 experts: about 9, 17, 29 and 52
+  // rows an expert), a uniform half-integer rate, mixed rates (the runtime-
+  // rate kernel), MCG and, at 264 tokens on 8 experts, the row windows
+  // (256 + 8 rows an expert).
+  const std::array<Case, 11> cases{{
       {fmt::Codebook::kMcg, 3, false, 4, false, 1, Encoding::kF16, true, false,
        ir::GluKind::kGeGluTanh, false},
       {fmt::Codebook::kMcg, 2, false, 3, false, 2, Encoding::kF32, true, true, ir::GluKind::kSwiGlu,
@@ -3582,6 +3602,18 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
        ir::GluKind::kGeGluTanh, true},
       {fmt::Codebook::kMcg, 4, false, 4, false, 8, Encoding::kF32, true, false,
        ir::GluKind::kSwiGlu, false},
+      {fmt::Codebook::kMul1, 2, false, 2, false, 12, Encoding::kF32, true, true,
+       ir::GluKind::kSwiGlu, false},
+      {fmt::Codebook::kMul1, 2, false, 3, false, 24, Encoding::kF16, true, false,
+       ir::GluKind::kSwiGlu, true},
+      {fmt::Codebook::kMul1, 2, true, 2, true, 40, Encoding::kF32, false, false,
+       ir::GluKind::kGeGluTanh, false},
+      {fmt::Codebook::kMul1, 4, false, 4, false, 72, Encoding::kF32, true, false,
+       ir::GluKind::kSwiGlu, false},
+      {fmt::Codebook::kMcg, 3, false, 4, false, 40, Encoding::kF16, true, true,
+       ir::GluKind::kGeGluTanh, true},
+      {fmt::Codebook::kMul1, 3, false, 3, false, 264, Encoding::kF16, true, false,
+       ir::GluKind::kSwiGlu, false, 8},
   }};
 
   std::uint64_t rng = 0x243f6a8885a308d3ULL;
@@ -3760,6 +3792,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
 
   for (std::size_t case_idx = 0; case_idx < cases.size(); ++case_idx) {
     const auto& cfg = cases[case_idx];
+    // The fused prefill MoE is offered on the GB10 only (AcceptsMoeFused).
+    if (cfg.tokens > 8 && packed_cap->arch != 121) {
+      std::printf("[ NOTE     ] fused MoE case %zu: sm_%u offers no fused prefill MoE\n", case_idx,
+                  packed_cap->arch);
+      continue;
+    }
     SCOPED_TRACE(std::format("case={} cb={} gu={}{} d={}{} T={} x={} scale={}", case_idx,
                              static_cast<int>(cfg.codebook), cfg.gu_bits, cfg.gu_half ? ".5" : "",
                              cfg.d_bits, cfg.d_half ? ".5" : "", cfg.tokens,
@@ -3784,7 +3822,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       // Eight distinct pool experts a token, a rotating window: every token
       // shares experts with its neighbours.
       for (std::uint32_t u = 0; u < kU; ++u) {
-        ids[t * kU + u] = kPool[(t * 3U + u) % kPool.size()];
+        ids[t * kU + u] = kPool[(t * 3U + u) % cfg.pool];
         routing[t * kU + u] = 0.05f + static_cast<float>(next_u32() % 64U) / 256.0f;
       }
     }
@@ -3794,7 +3832,13 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
 
     std::vector<double> expected(static_cast<std::size_t>(kW) * cfg.tokens, 0.0);
     std::vector<double> act(kF);
+    // The FP64 reference of every token, or past 72 tokens of the first 8,
+    // every 16th and the last 16 (each expert's second window).
+    const auto checked = [&](std::uint32_t t) {
+      return cfg.tokens <= 72 || t < 8 || t % 16 == 0 || t + 16 >= cfg.tokens;
+    };
     for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
+      if (!checked(t)) continue;
       const float* xr = x_f32.data() + static_cast<std::size_t>(t) * kW;
       for (std::uint32_t u = 0; u < kU; ++u) {
         const std::int32_t e = ids[t * kU + u];
@@ -3895,7 +3939,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
         kg::LowerStep(lower_in, *registry, choices, {.selected_source = generic_source->get()});
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
     ASSERT_EQ(lowered->selected.size(), 1U);
-    EXPECT_EQ(lowered->selected[0].implementation->name, "exl3.device.moe.coop");
+    EXPECT_EQ(lowered->selected[0].implementation->name,
+              cfg.tokens <= 8 ? "exl3.device.moe.coop" : "exl3.device.moe.fused");
 
     const std::size_t x_bytes =
         x_f16.size() * (cfg.x == Encoding::kF32 ? sizeof(float) : sizeof(__half));
@@ -3946,10 +3991,20 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto native_stream = (*execution)->Submission(*stream);
     ASSERT_TRUE(native_stream.has_value()) << native_stream.error().detail;
-    // Twice: the second run starts from the counters the first left.
+    // Twice: the second run starts from the counters (and the fused
+    // prefill MoE's scheduler state) the first left, and repeats its output
+    // bit for bit.
+    std::vector<float> first(expected.size());
     for (int run = 0; run < 2; ++run) {
       auto ran = (*bound)->Run(*native_stream);
       ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+      if (run == 0) {
+        ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream->handle)),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(first.data(), reinterpret_cast<const void*>(d_y), first.size() * 4U,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
     }
     ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream->handle)), cudaSuccess);
     std::vector<float> got(expected.size());
@@ -3958,14 +4013,17 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
               cudaSuccess);
     double diff_sq = 0.0, ref_sq = 0.0;
     bool finite = true;
+    EXPECT_EQ(std::memcmp(first.data(), got.data(), got.size() * 4U), 0)
+        << "a second run changed the output";
     for (std::size_t i = 0; i < got.size(); ++i) {
       finite = finite && std::isfinite(got[i]);
+      if (!checked(static_cast<std::uint32_t>(i / kW))) continue;
       const double d = static_cast<double>(got[i]) - expected[i];
       diff_sq += d * d;
       ref_sq += expected[i] * expected[i];
     }
     const double rel_rms = std::sqrt(diff_sq / std::max(ref_sq, 1e-30));
-    std::printf("[ RESULT   ] coop case %zu rel_rms %.3e ref_rms %.3e\n", case_idx, rel_rms,
+    std::printf("[ RESULT   ] fused MoE case %zu rel_rms %.3e ref_rms %.3e\n", case_idx, rel_rms,
                 std::sqrt(ref_sq / static_cast<double>(got.size())));
     EXPECT_TRUE(finite);
     EXPECT_GT(ref_sq, 0.0);
@@ -3973,7 +4031,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   }
 
   // Not row-invariant: a D-092 verify plan keeps the per-projection products;
-  // past 8 tokens the node decomposes.
+  // past 8 tokens the fused prefill MoE takes the node.
   {
     const auto small_gu = make_projection(fmt::Codebook::kMcg, 4, false, 256, 256, false);
     const auto small_d = make_projection(fmt::Codebook::kMcg, 4, false, 256, 256, false);
@@ -3984,10 +4042,13 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
                          ir::GluKind::kSwiGlu, false, false);
       auto plan = plan_step(*built.step, tokens, row_invariant, staged_of(built));
       ASSERT_TRUE(plan.has_value()) << plan.error().detail;
-      bool coop = false;
-      for (const auto& selected : plan->steps)
+      bool coop = false, fused = false;
+      for (const auto& selected : plan->steps) {
         coop = coop || registry->at(selected.implementation).name == "exl3.device.moe.coop";
+        fused = fused || registry->at(selected.implementation).name == "exl3.device.moe.fused";
+      }
       EXPECT_EQ(coop, tokens <= 8 && !row_invariant);
+      EXPECT_EQ(fused, tokens > 8 && !row_invariant && packed_cap->arch == 121);
     }
     // Fed by GGML's pitched top-k route at 2 tokens, the node lowers onto
     // the route's pitched ids.

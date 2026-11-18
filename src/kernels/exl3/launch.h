@@ -109,6 +109,12 @@ class LaunchContext {
   // kernels into their shared memory, before any capture.
   static std::expected<void, KernelFailure> PrepareMoeCoop(const MoeCoopOperands& operands);
   std::expected<void, KernelFailure> MoeCoop(const MoeCoopOperands& operands);
+  // ExLlamaV3's fused prefill MoE (exl3_moe, patch 0011): the per-call
+  // preparation (routing, pointer tables, F16 input) on this stream, then
+  // upstream's fused launches over the expert groups and the slot gather.
+  // `Prepare` opts its kernels into their shared memory, before any capture.
+  static std::expected<void, KernelFailure> PrepareMoeFused(const MoeFusedOperands& operands);
+  std::expected<void, KernelFailure> MoeFused(const MoeFusedOperands& operands);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.

@@ -1,0 +1,24 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "F8b",
+ "written": "2026-11-18, before any run of the new arm",
+ "question": "Does ExLlamaV3's fused prefill MoE (exl3.device.moe.fused, patch 0011) close Mistral Small 4 EXL3's prefill gap to ExLlamaV3 v1.6.6, and where does it win over the products it replaces (the per-pair matmul_id below 4 pairs an expert, the grouped reconstruction product above)?",
+ "host": "spark-b (Mistral 4 artifacts), spark (Gemma 4 26B-A4B EXL3 artifacts); spark-native builds of main's tip (refbuild) and this tree; --gpu jobs, the artifact's page cache dropped before each server start (RE-057), arms alternated",
+ "cells": {
+  "serve_gate": "Mistral Small 4 EXL3 2.03, 3.03 and 4.03 bpw, depth 7,680, 512 generated tokens, 3 repeats (gate.sh speed native, F8's recipe): C1 prefill and decode tok/s; batch C1/C2/C4 decode (gate.sh batch native)",
+  "comparator": "ExLlamaV3 v1.6.6 (gate.sh exl3speed) at the same depth, generation and concurrency, from the same session",
+  "crossover": "C1 prefill tok/s at fixed prefill chunks 16, 32, 64, 128, 512, 2,048 (and 4,096 where the model's context allows) on Mistral 4 EXL3 2.03 (mul1, 128 experts top-4) and Gemma 4 26B-A4B EXL3 g41 and g254 (MCG, 128 experts top-8), main against new, 3 repeats an arm",
+  "regression": "Gemma 4 31B EXL3 and Qwen2.5-0.5B EXL3 (dense: no routed experts, so no plan change is expected); their plans are diffed, and only a changed plan is timed"
+ },
+ "bounds": {
+  "serve": "Served when every serve_gate cell is at least ExLlamaV3 / 1.10 (0.909x) in prefill and decode for 2.03, 3.03 and 4.03 (the slice's done criterion, D-085)",
+  "speed_feature": "The fused prefill MoE is a speed-only feature (AGENTS.md rule 11, owner 2026-11-15): it runs only where its arm is at least 1.05x main per crossover cell with ranges apart (3 repeats an arm), or a smaller gain with 3 repeats and disjoint ranges; any cell where it runs and is slower than main is a failed gate. Its policy (AcceptsMoeFused) is set from the crossover cells: the fused product where it wins, the existing products elsewhere",
+  "quality": "Rule 11: the Mistral 4 EXL3 short and depth gates (prereg-exl3.json of F8, bounds-{short,depth}-exl3-{2,3,4}.json unchanged) against ExLlamaV3's own geometries, and Gemma 4 26B-A4B's D2f-2 turn-format truth-spread bounds unchanged, on the new arm's prefill chunks; the unit bound is the routed product test's relative RMS 1.5e-3 against the FP64 reference of the independent CPU decoder"
+ },
+ "decision_tree": {
+  "prefill_and_decode_pass": "restore F8's held approvals, run ApprovalsModels on spark-b, mark Mistral 4 EXL3 served",
+  "prefill_pass_decode_fails": "land the fused prefill MoE where it wins; diff decode per kernel against ExLlamaV3's torch.profiler census; hand back with that diff if no generic lever closes it",
+  "prefill_fails": "hand back with the per-op prefill diff (ours from nsys, ExLlamaV3's from torch.profiler) and what each lever measured",
+  "fused_slower_somewhere": "restrict AcceptsMoeFused to the cells it wins (pairs an expert, codebook), never run it where it loses"
+ }
+}

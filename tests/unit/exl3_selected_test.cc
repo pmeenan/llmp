@@ -1573,6 +1573,13 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_TRUE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.min_rows, ex::kGroupedMinRows);
+    } else if (native_name == "exl3.device.moe.fused") {
+      // The fused prefill MoE (F8b): from 9 tokens, above the decode MoE's 8;
+      // its row tiers follow the experts' row counts.
+      EXPECT_EQ(impl.capability->priority, 3);
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.min_rows, 9U);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }

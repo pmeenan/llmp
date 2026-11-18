@@ -579,6 +579,72 @@ std::expected<void, KernelFailure> LaunchContext::MoeCoop(const MoeCoopOperands&
                                      : Fault("the fused MoE launch failed")));
 }
 
+namespace {
+int HalfBits(int bits, bool half_bit) { return 2 * bits + (half_bit ? 1 : 0); }
+llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks) {
+  llmp_exl3::MoeFusedArgs a;
+  a.x = Pointer(o.x_is_f32 ? o.x_half : o.x);
+  a.count = reinterpret_cast<const std::int64_t*>(o.count);
+  a.token_sorted = reinterpret_cast<const std::int64_t*>(o.token_sorted);
+  a.weight_sorted = Pointer(o.weight_sorted);
+  a.slot_base = reinterpret_cast<const std::int64_t*>(o.slot_base);
+  a.tables = reinterpret_cast<const std::int64_t*>(o.tables);
+  a.tokens = o.tokens;
+  a.topk = o.used;
+  a.experts = o.experts;
+  a.H = o.width;
+  a.I = o.hidden;
+  a.act = o.act;
+  a.groups = o.groups;
+  a.rows_max = o.rows_max;
+  a.state_g = Pointer(o.state_g);
+  a.state_u = Pointer(o.state_u);
+  a.interm_g = Pointer(o.interm_g);
+  a.interm_u = Pointer(o.interm_u);
+  a.scratch = static_cast<float*>(Pointer(o.slots));
+  a.locks = static_cast<int*>(Pointer(locks));
+  return a;
+}
+}  // namespace
+
+std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFusedOperands& o) {
+  if (auto checked = CheckMoeFused(o); !checked) return checked;
+  const int gu = HalfBits(o.bits_gu, o.half_gu), d = HalfBits(o.bits_d, o.half_d);
+  const int status =
+      llmp_exl3::MoeFusedPrepare(gu, gu, d, UpstreamCodebook(o.codebook), o.width, o.hidden);
+  if (status != 0) {
+    (void)cudaGetLastError();
+    return Rejected(
+        "the fused prefill MoE kernels are not compiled or refused their shared memory");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperands& o) {
+  if (auto checked = CheckMoeFused(o); !checked) return checked;
+  if (o.groups > llmp_exl3::MoeFusedGroups(sm_count_))
+    return Rejected(std::format("{} expert groups; the device holds {} co-resident", o.groups,
+                                llmp_exl3::MoeFusedGroups(sm_count_)));
+  {
+    auto stream = Begin();
+    if (!stream) return std::unexpected(stream.error());
+    if (auto prepared = End(LaunchPrepareMoeFused(*stream, o)); !prepared) return prepared;
+  }
+  auto stream = Begin();
+  if (!stream) return AfterQueued(std::unexpected(stream.error()));
+  const int gu = HalfBits(o.bits_gu, o.half_gu), d = HalfBits(o.bits_d, o.half_d);
+  int status = llmp_exl3::MoeFusedLaunch(FusedArgs(o, locks_), gu, gu, d,
+                                         UpstreamCodebook(o.codebook), sm_count_, *stream);
+  if (status == 0)
+    status = llmp_exl3::MoeFusedGather(
+        static_cast<float*>(Pointer(o.y)), static_cast<const float*>(Pointer(o.slots)),
+        reinterpret_cast<const int*>(o.slot_of), o.tokens, o.used, o.width, *stream);
+  if (status == 1)
+    return AfterQueued(Rejected("the fused prefill MoE refused its launch arguments"));
+  return AfterQueued(End(status == 0 ? std::expected<void, KernelFailure>{}
+                                     : Fault("the fused prefill MoE launch failed")));
+}
+
 std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructOperands& o) {
   if (auto checked = CheckReconstruct(o); !checked) {
     return checked;

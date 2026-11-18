@@ -1,0 +1,8 @@
+{
+ "slice": "F8b",
+ "written": "2026-11-18, after the F8 EXL3 2.03 depth cell vs ExLlamaV3 c64 failed on hard mismatches only (job f8b-mnat2: 17 > 14; mean |dNLL| 0.0539 <= 0.069, PPL change -0.11% <= 1.0%) and after main's arm on the same prompts (f8b-mdiag: 11), before any text-NLL or text top-1 number of any dump was computed",
+ "why": "AGENTS.md rule 11: the hard-mismatch statistic counts top-1 disagreements with one engine's arithmetic (agreement); before refusing, re-gate on quality against the text itself, which no engine's arithmetic defines. The F8 bounds stay as written and the failed cell is reported as failed.",
+ "statistics": "over every scored row of the dump (8,191 depth, 1,023 short): mean NLL of the text's next token, and text top-1 accuracy (argmax == target)",
+ "rule": "for each phase (short, depth) and bit rate (2.03, 4.03): let lo/hi be the min/max of the statistic over ExLlamaV3 v1.6.6's four geometries (c0, c512, c64, c8) and r = hi - lo. The new arm passes when mean NLL <= hi_nll + 0.25 r_nll and top-1 accuracy >= lo_acc - 0.25 r_acc (closer to the text passes). main's arm is reported beside it where dumped.",
+ "decision": "all cells pass: the fused MoE keeps quality and F8b lands with the failed agreement cell recorded. Any cell fails: F8b does not land as a default; hand back with the cell, the per-op suspicion (fused MoE vs gather order vs F16 input) and main's numbers."
+}

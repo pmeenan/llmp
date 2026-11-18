@@ -141,6 +141,107 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
   for (std::uint32_t i = first; i < outputs; i += stride) y[i] = 0.0f;
 }
 
+constexpr unsigned kFusedRouteThreads = 1024;
+
+// The fused prefill MoE's preparation (MoeFusedOperands). Block 0 routes:
+// it counts each expert's rows, writes the counts and first slots, then one
+// warp places the assignments in order, 32 at a time, so each expert's rows
+// keep assignment order (the slots do not depend on scheduling). The other
+// blocks write the pointer tables and the F16 input, grid-stride.
+__global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeFusedOperands o) {
+  __shared__ std::int32_t cursor[kMaxRoutedExperts];
+  __shared__ std::int32_t runs[kFusedRouteThreads];
+  const auto used = static_cast<std::uint32_t>(o.used);
+  const std::uint32_t assignments = used * static_cast<std::uint32_t>(o.tokens);
+  const int experts = o.experts;
+  const auto id_of = [&](std::uint32_t a) {
+    const std::uint32_t t = a / used, u = a % used;
+    return *reinterpret_cast<const std::int32_t*>(o.ids + t * o.ids_stride + u * 4U);
+  };
+  if (blockIdx.x != 0) {
+    const std::uint32_t stride = (gridDim.x - 1U) * blockDim.x;
+    const std::uint32_t first = (blockIdx.x - 1U) * blockDim.x + threadIdx.x;
+    auto* tables = reinterpret_cast<std::uint64_t*>(o.tables);
+    const auto e_count = static_cast<std::uint32_t>(experts);
+    for (std::uint32_t i = first; i < 9U * e_count; i += stride) {
+      const std::uint32_t table = i / e_count, e = i % e_count, j = table / 3U, part = table % 3U;
+      const std::uint64_t base = part == 0 ? o.trellis[j] : part == 1 ? o.suh[j] : o.svh[j];
+      const std::uint64_t pitch = part == 0   ? o.trellis_pitch[j]
+                                  : part == 1 ? o.suh_pitch[j]
+                                              : o.svh_pitch[j];
+      tables[i] = base + static_cast<std::uint64_t>(e) * pitch;
+    }
+    if (o.x_is_f32) {
+      const std::uint64_t elements =
+          static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.tokens);
+      const auto* x = reinterpret_cast<const float*>(o.x);
+      auto* h = reinterpret_cast<__half*>(o.x_half);
+      for (std::uint64_t i = first; i < elements; i += stride) h[i] = __float2half_rn(x[i]);
+    }
+    return;
+  }
+  for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x))
+    cursor[e] = 0;
+  __syncthreads();
+  for (std::uint32_t a = threadIdx.x; a < assignments; a += blockDim.x) {
+    const std::int32_t e = id_of(a);
+    if (e >= 0 && e < experts) atomicAdd(&cursor[e], 1);
+  }
+  __syncthreads();
+  // Each thread a run of experts; an exclusive scan of the runs' rows.
+  const int per =
+      (experts + static_cast<int>(kFusedRouteThreads) - 1) / static_cast<int>(kFusedRouteThreads);
+  const int first_e = min(experts, static_cast<int>(threadIdx.x) * per);
+  const int last_e = min(experts, first_e + per);
+  std::int32_t mine = 0;
+  for (int e = first_e; e < last_e; ++e) mine += cursor[e];
+  runs[threadIdx.x] = mine;
+  __syncthreads();
+  for (unsigned offset = 1; offset < kFusedRouteThreads; offset <<= 1U) {
+    const std::int32_t v = threadIdx.x >= offset ? runs[threadIdx.x - offset] : 0;
+    __syncthreads();
+    runs[threadIdx.x] += v;
+    __syncthreads();
+  }
+  auto* count = reinterpret_cast<std::int64_t*>(o.count);
+  auto* slot_base = reinterpret_cast<std::int64_t*>(o.slot_base);
+  std::int32_t at = runs[threadIdx.x] - mine;
+  for (int e = first_e; e < last_e; ++e) {
+    const std::int32_t c = cursor[e];
+    count[e] = c;
+    slot_base[e] = at;
+    cursor[e] = at;
+    at += c;
+  }
+  if (threadIdx.x == 0) count[experts] = 0;
+  __syncthreads();
+  if (threadIdx.x >= 32) return;
+  const unsigned lane = threadIdx.x;
+  auto* token_sorted = reinterpret_cast<std::int64_t*>(o.token_sorted);
+  auto* weight_sorted = reinterpret_cast<__half*>(o.weight_sorted);
+  auto* slot_of = reinterpret_cast<std::int32_t*>(o.slot_of);
+  for (std::uint32_t base = 0; base < assignments; base += 32U) {
+    const std::uint32_t a = base + lane;
+    const bool live = a < assignments;
+    const std::int32_t id = live ? id_of(a) : -1;
+    const bool valid = id >= 0 && id < experts;
+    const unsigned peers = __match_any_sync(0xffffffffU, valid ? id : -1);
+    const auto rank = static_cast<std::int32_t>(__popc(peers & ((1U << lane) - 1U)));
+    const std::int32_t pos = valid ? cursor[id] + rank : -1;
+    __syncwarp();
+    if (valid && rank == 0) cursor[id] += static_cast<std::int32_t>(__popc(peers));
+    __syncwarp();
+    if (!live) continue;
+    slot_of[a] = pos;
+    if (!valid) continue;
+    const std::uint32_t t = a / used, u = a % used;
+    const float w = *reinterpret_cast<const float*>(o.weights + t * o.weights_stride + u * 4U);
+    const float scale = o.scale != 0 ? reinterpret_cast<const float*>(o.scale)[id] : 1.0f;
+    token_sorted[pos] = static_cast<std::int64_t>(t);
+    weight_sorted[pos] = __float2half_rn(w * scale);
+  }
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> LaunchWritePointerTable(
@@ -192,6 +293,27 @@ std::expected<void, KernelFailure> LaunchPrepareMoeCoop(void* stream,
   }
   auto cuda_stream = static_cast<cudaStream_t>(stream);
   PrepareMoeCoopKernel<<<32U, 256U, 0, cuda_stream>>>(operands, counters);
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kUnknown, .detail = cudaGetErrorString(err)});
+  }
+  return {};
+}
+
+}  // namespace llmp::kernels::exl3
+
+namespace llmp::kernels::exl3 {
+
+std::expected<void, KernelFailure> LaunchPrepareMoeFused(
+    void* stream, const MoeFusedOperands& operands) noexcept {
+  if (operands.experts < 1 || operands.experts > kMaxRoutedExperts || operands.used < 1 ||
+      operands.tokens < 1) {
+    return std::unexpected(KernelFailure{.error = KernelError::kRejected,
+                                         .detail = "invalid fused prefill MoE operands"});
+  }
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  PrepareMoeFusedKernel<<<33U, kFusedRouteThreads, 0, cuda_stream>>>(operands);
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
     return std::unexpected(

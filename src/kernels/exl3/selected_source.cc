@@ -98,7 +98,8 @@ enum class Kind : std::uint8_t {
   kBias,
   kRouted,
   kCoop,
-  kGrouped
+  kGrouped,
+  kMoeFused
 };
 
 class Bound final : public BoundSelectedCall {
@@ -132,6 +133,9 @@ class Bound final : public BoundSelectedCall {
       case Kind::kCoop:
         ran = runtime_.launch->MoeCoop(coop);
         break;
+      case Kind::kMoeFused:
+        ran = runtime_.launch->MoeFused(moe_fused);
+        break;
       case Kind::kGrouped:
         ran = runtime_.launch->Run([&](void* native) -> std::expected<void, KernelFailure> {
           bool queued = false;
@@ -160,6 +164,7 @@ class Bound final : public BoundSelectedCall {
   MultiLinearOperands multi{};
   RoutedLinearOperands routed{};
   MoeCoopOperands coop{};
+  MoeFusedOperands moe_fused{};
   grouped::Operands grouped_moe{};
   int grouped_blocks = 0;
   MultiGemmPlan multi_plan{};
@@ -213,6 +218,41 @@ CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden,
   return l;
 }
 
+// The fused prefill MoE's scratch (MoeFusedOperands), 256-byte aligned pieces.
+struct FusedLayout {
+  std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,
+                slot_of = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0, interm_u = 0,
+                slots = 0, total = 0;
+};
+FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidden, bool f32,
+                         int groups) {
+  const auto a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
+  const auto e = static_cast<std::uint64_t>(experts);
+  const auto w = static_cast<std::uint64_t>(width), f = static_cast<std::uint64_t>(hidden);
+  const auto temp = static_cast<std::uint64_t>(groups) * static_cast<std::uint64_t>(kMoeFusedRows);
+  FusedLayout l;
+  std::uint64_t at = 0;
+  const auto take = [&](std::uint64_t bytes) {
+    const std::uint64_t here = at;
+    at += Align(bytes);
+    return here;
+  };
+  l.tables = take(9ULL * e * 8ULL);
+  l.count = take((e + 1ULL) * 8ULL);
+  l.slot_base = take(e * 8ULL);
+  l.token_sorted = take(a * 8ULL);
+  l.weight_sorted = take(a * 2ULL);
+  l.slot_of = take(a * 4ULL);
+  l.x_half = f32 ? take(w * static_cast<std::uint64_t>(tokens) * 2ULL) : 0;
+  l.state_g = take(temp * w * 2ULL);
+  l.state_u = take(temp * w * 2ULL);
+  l.interm_g = take(temp * f * 2ULL);
+  l.interm_u = take(temp * f * 2ULL);
+  l.slots = take(a * w * 4ULL);
+  l.total = at;
+  return l;
+}
+
 class Call final : public SelectedCall {
  public:
   Call(const kernels::SelectedSource* owner, Kind kind, const execution::Implementation* native,
@@ -228,6 +268,8 @@ class Call final : public SelectedCall {
   std::uint64_t scratch_bytes() const override {
     if (kind == Kind::kBias) return 0;
     if (kind == Kind::kCoop) return CoopScratch(experts, used, tokens, k, n, convert_input).total;
+    if (kind == Kind::kMoeFused)
+      return FusedScratch(experts, used, tokens, k, n, convert_input, groups).total;
     if (kind == Kind::kGrouped)
       return grouped::ScratchLayout(experts, used, tokens, k, n,
                                     grouped::BatchExperts(experts, k, n))
@@ -260,7 +302,8 @@ class Call final : public SelectedCall {
     return 16384;
   }
   std::uint64_t launches() const override {
-    if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
+    if (kind == Kind::kCoop) return 5;      // lazy zero, prepare, rotation, gate/up, down
+    if (kind == Kind::kMoeFused) return 6;  // lazy zero, prepare, up to 3 row tiers, gather
     if (kind == Kind::kGrouped) {
       // lazy zero, route, gather, then per batch reconstruct, arguments and the
       // GEMM, then the scatter.
@@ -299,7 +342,7 @@ class Call final : public SelectedCall {
       return base >= scratch.base ? base - scratch.base >= scratch.bytes
                                   : scratch.base - base >= bytes;
     };
-    if (kind == Kind::kCoop) {
+    if (kind == Kind::kCoop || kind == Kind::kMoeFused) {
       const auto xf = x ? x.facts() : TensorFacts{};
       const auto idsf = ids ? ids.facts() : TensorFacts{};
       const auto wf = routing ? routing.facts() : TensorFacts{};
@@ -336,35 +379,62 @@ class Call final : public SelectedCall {
       for (const auto& projection : coop_parts)
         if (!std::ranges::all_of(projection, disjoint))
           return Reject("EXL3 fused MoE scratch overlaps an expert weight");
+      const auto common = [&](auto& o) {
+        for (std::size_t j = 0; j < 3; ++j) {
+          o.trellis[j] = Address(coop_parts[j][0]);
+          o.suh[j] = Address(coop_parts[j][1]);
+          o.svh[j] = Address(coop_parts[j][2]);
+          o.trellis_pitch[j] = coop_pitches[j][0];
+          o.suh_pitch[j] = coop_pitches[j][1];
+          o.svh_pitch[j] = coop_pitches[j][2];
+        }
+        o.experts = experts;
+        o.codebook = codebook;
+        o.bits_gu = bits;
+        o.half_gu = half_bit;
+        o.bits_d = bits_down;
+        o.half_d = half_down;
+        o.width = k;
+        o.hidden = n;
+        o.used = used;
+        o.tokens = tokens;
+        o.act = activation;
+        o.x = Address(x);
+        o.x_is_f32 = convert_input;
+        o.ids = Address(ids);
+        o.ids_stride = tokens > 1 ? ids_stride : row;
+        o.weights = Address(routing);
+        o.weights_stride = tokens > 1 ? routing_stride : row;
+        o.scale = Address(scale);
+        o.y = Address(y);
+      };
+      if (kind == Kind::kMoeFused) {
+        if (groups < 1 || groups > llmp_exl3::MoeFusedGroups(runtime.launch->sm_count()))
+          return Reject("the fused prefill MoE's expert groups exceed the device's");
+        const auto l = FusedScratch(experts, used, tokens, k, n, convert_input, groups);
+        auto& o = bound->moe_fused;
+        common(o);
+        o.tables = scratch.base + l.tables;
+        o.count = scratch.base + l.count;
+        o.slot_base = scratch.base + l.slot_base;
+        o.token_sorted = scratch.base + l.token_sorted;
+        o.weight_sorted = scratch.base + l.weight_sorted;
+        o.slot_of = scratch.base + l.slot_of;
+        o.x_half = convert_input ? scratch.base + l.x_half : 0;
+        o.state_g = scratch.base + l.state_g;
+        o.state_u = scratch.base + l.state_u;
+        o.interm_g = scratch.base + l.interm_g;
+        o.interm_u = scratch.base + l.interm_u;
+        o.slots = scratch.base + l.slots;
+        o.groups = groups;
+        o.rows_max = kMoeFusedRows;
+        if (auto prepared = LaunchContext::PrepareMoeFused(o); !prepared)
+          return std::unexpected(Convert(prepared.error()));
+        return bound;
+      }
       const auto l = CoopScratch(experts, used, tokens, k, n, convert_input);
       auto& o = bound->coop;
-      for (std::size_t j = 0; j < 3; ++j) {
-        o.trellis[j] = Address(coop_parts[j][0]);
-        o.suh[j] = Address(coop_parts[j][1]);
-        o.svh[j] = Address(coop_parts[j][2]);
-        o.trellis_pitch[j] = coop_pitches[j][0];
-        o.suh_pitch[j] = coop_pitches[j][1];
-        o.svh_pitch[j] = coop_pitches[j][2];
-      }
-      o.experts = experts;
-      o.codebook = codebook;
-      o.bits_gu = bits;
-      o.half_gu = half_bit;
-      o.bits_d = bits_down;
-      o.half_d = half_down;
-      o.width = k;
-      o.hidden = n;
-      o.used = used;
-      o.tokens = tokens;
-      o.act = activation;
-      o.x = Address(x);
-      o.x_is_f32 = convert_input;
-      o.ids = Address(ids);
-      o.ids_stride = tokens > 1 ? ids_stride : row;
-      o.weights = Address(routing);
-      o.weights_stride = tokens > 1 ? routing_stride : row;
-      o.scale = Address(scale);
-      o.y = Address(y);
+      common(o);
       o.tables = scratch.base + l.tables;
       o.sel = scratch.base + l.sel;
       o.rw = scratch.base + l.rw;
@@ -626,6 +696,8 @@ class Call final : public SelectedCall {
   std::uint64_t ids_stride = 0;
   // The fused MoE's (kCoop): k is W, n is F; bits/half_bit gate and up's.
   std::array<std::vector<TensorRef>, 3> coop_parts{};
+  // The fused prefill MoE's (kMoeFused) expert groups, from the device's SMs.
+  int groups = 0;
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
   TensorRef routing{};
   TensorRef scale{};
@@ -811,14 +883,24 @@ int CoopActivation(const ir::GluParams& glu) {
   if (glu.kind == ir::GluKind::kGeGluTanh) return 1;
   return -1;
 }
-bool AcceptsCoop(const execution::CapabilityQuery& query) {
+// The fused MoEs over ir::FusedKind::kRoutedExperts: the decode MoE (coop,
+// 1 to 8 tokens of at most 256 slots) or, `prefill`, the fused prefill MoE
+// (exl3.device.moe.fused, patch 0011: from 9 tokens, at most 32 experts a
+// token and kMoeFusedMaxAssignments assignments, the MCG and mul1 codebooks
+// and the rates its instances compile).
+bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill) {
   if (!CompiledForDevice(query.arch) || query.op != ir::Fused(ir::FusedKind::kRoutedExperts) ||
       query.params.size() < sizeof(ir::MoeExpertsParams))
     return false;
   ir::MoeExpertsParams params{};
   std::memcpy(&params, query.params.data(), sizeof(params));
-  if (CoopActivation(params.glu) < 0 || query.rows < 1 ||
-      query.rows > static_cast<std::uint64_t>(kMoeCoopMaxTokens))
+  // The fused prefill MoE is offered on the GB10 only (sm_121), where its
+  // crossover against the products it replaces was measured (slice F8b).
+  if (prefill && query.arch != 121) return false;
+  const std::uint64_t min_tokens = prefill ? kMoeCoopMaxTokens + 1U : 1U;
+  const std::uint64_t max_tokens = prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
+                                           : static_cast<std::uint64_t>(kMoeCoopMaxTokens);
+  if (CoopActivation(params.glu) < 0 || query.rows < min_tokens || query.rows > max_tokens)
     return false;
   const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
     const auto at = std::ranges::find(query.operands, id, &execution::OperandFormat::operand);
@@ -851,6 +933,19 @@ bool AcceptsCoop(const execution::CapabilityQuery& query) {
   }
   if (u->params.k_bits != g->params.k_bits || u->params.half_bit != g->params.half_bit)
     return false;
+  // The fused prefill MoE's codebooks and rates (its instances do not depend on
+  // the widths beyond whole 128-wide blocks), also for a shape-free query.
+  if (prefill) {
+    const auto half_bits = [](const execution::OperandFormat& o) {
+      return 2 * static_cast<int>(o.params.k_bits) + (o.params.half_bit ? 1 : 0);
+    };
+    const int cb = g->params.codebook == format::Codebook::kMcg    ? 1
+                   : g->params.codebook == format::Codebook::kMul1 ? 2
+                                                                   : 0;
+    if (cb == 0 ||
+        !llmp_exl3::MoeFusedSupported(half_bits(*g), half_bits(*u), half_bits(*d), cb, 128, 128))
+      return false;
+  }
   if (g->ne[0] == 0) return query.k % kHadamardBlock == 0 && query.n % kHadamardBlock == 0;
   const std::uint64_t width = g->ne[0], hidden = g->ne[1], experts = g->ne[2];
   const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
@@ -860,11 +955,13 @@ bool AcceptsCoop(const execution::CapabilityQuery& query) {
   };
   if (!side(width) || !side(hidden) || hidden != params.hidden || experts < 1 ||
       experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || g->ne[3] != 1 || u->ne != g->ne ||
-      d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 || tokens < 1 ||
-      tokens > static_cast<std::uint64_t>(kMoeCoopMaxTokens) ||
-      used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots) || ids->ne[2] != 1 ||
-      ids->ne[3] != 1 || x->ne != std::array{width, tokens, std::uint64_t{1}, std::uint64_t{1}} ||
-      w->ne != ids->ne || !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2))
+      d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 ||
+      tokens < min_tokens || tokens > max_tokens ||
+      used * tokens > (prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
+                               : static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
+      (prefill && used > 32) || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+      x->ne != std::array{width, tokens, std::uint64_t{1}, std::uint64_t{1}} || w->ne != ids->ne ||
+      !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2))
     return false;
   if ((ids->memory && ids->memory->nb[0] != 4) || (w->memory && w->memory->nb[0] != 4))
     return false;
@@ -883,7 +980,15 @@ bool AcceptsCoop(const execution::CapabilityQuery& query) {
         static_cast<std::uint64_t>(INT32_MAX))
       return false;
   }
+  // The kernel indexes the F16 input as int token * W (exl3_moe_kernel).
+  if (prefill && width * tokens > static_cast<std::uint64_t>(INT32_MAX)) return false;
   return true;
+}
+bool AcceptsCoop(const execution::CapabilityQuery& query) {
+  return AcceptsRoutedExperts(query, false);
+}
+bool AcceptsMoeFused(const execution::CapabilityQuery& query) {
+  return AcceptsRoutedExperts(query, true);
 }
 bool AcceptsBias(const execution::CapabilityQuery& query) {
   const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
@@ -1345,8 +1450,32 @@ class Source final : public kernels::SelectedSource {
           declarations_.push_back(std::move(routed_decl));
           canonical_.push_back(std::move(grouped_canonical));
           declarations_.push_back(std::move(grouped_decl));
+          // ExLlamaV3's fused prefill MoE (slice F8b, patch 0011) over the
+          // same fused node from 9 tokens: expert groups read each expert's
+          // trellis in place and multiply all its rows, with no
+          // reconstruction. Not row-invariant (its row tiles follow each
+          // expert's row count), so D-092 verify plans and exact
+          // continuations keep the products above.
+          // (A copy of the coop's canonical: `mgemm` is invalidated by the
+          // pushes above.)
+          execution::Implementation fused_canonical = coop_canonical;
+          execution::Implementation fused_decl = coop_decl;
+          fused_decl.name = "exl3.device.moe.fused";
+          fused_decl.variant =
+              routed_decl.variant +
+              "; fused prefill MoE (exl3_moe): expert groups of 8 blocks, rotation, gate/up, "
+              "GLU, down and rotation an expert, 64/32/16-row tiles (mul1), slots gathered in k "
+              "order";
+          fused_decl.capability->shape.min_rows =
+              static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;
+          fused_decl.capability->shape.max_rows =
+              static_cast<std::uint64_t>(kMoeFusedMaxAssignments);
+          fused_decl.capability->priority = 3;
+          fused_decl.capability->accepts = &AcceptsMoeFused;
           canonical_.push_back(std::move(coop_canonical));
           declarations_.push_back(std::move(coop_decl));
+          canonical_.push_back(std::move(fused_canonical));
+          declarations_.push_back(std::move(fused_decl));
         }
       }
     }
@@ -1514,7 +1643,9 @@ class Source final : public kernels::SelectedSource {
                     make(grouped ? Kind::kGrouped : Kind::kRouted));
     }
     if (selected->operation == ir::Fused(ir::FusedKind::kRoutedExperts)) {
-      return Coop(node, inputs, outputs, make(Kind::kCoop));
+      return Coop(
+          node, inputs, outputs,
+          make(implementation.name.ends_with(".moe.fused") ? Kind::kMoeFused : Kind::kCoop));
     }
     if (name == "exl3.multi_linear.mgemm") {
       auto multi = make(Kind::kMulti);
@@ -1759,6 +1890,7 @@ class Source final : public kernels::SelectedSource {
         (node.nsrc != 6 && node.nsrc != 7) || inputs.size() != node.nsrc || outputs.size() != 1 ||
         !defaults_)
       return Reject("the fused EXL3 MoE requires six or seven inputs, one output and defaults");
+    const bool prefill = call->kind == Kind::kMoeFused;
     const auto params = node.Params<ir::MoeExpertsParams>();
     const int activation = CoopActivation(params.glu);
     if (activation < 0) return Reject("the fused EXL3 MoE has SiLU and tanh GELU GLUs only");
@@ -1803,10 +1935,12 @@ class Source final : public kernels::SelectedSource {
         experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || up.desc.ne(0) != width ||
         up.desc.ne(1) != hidden || up.desc.ne(2) != experts || down.desc.ne(0) != hidden ||
         down.desc.ne(1) != width || down.desc.ne(2) != experts || used < 1 || tokens < 1 ||
-        tokens > static_cast<std::uint64_t>(kMoeCoopMaxTokens) ||
-        used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots) || x.desc.ne(0) != width ||
-        x.desc.ne(1) != tokens || weights.desc.ne(0) != used || weights.desc.ne(1) != tokens ||
-        out.desc.ne(0) != width || out.desc.ne(1) != tokens)
+        (!prefill && (tokens > static_cast<std::uint64_t>(kMoeCoopMaxTokens) ||
+                      used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots))) ||
+        (prefill && (tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) || used > 32 ||
+                     used * tokens > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))) ||
+        x.desc.ne(0) != width || x.desc.ne(1) != tokens || weights.desc.ne(0) != used ||
+        weights.desc.ne(1) != tokens || out.desc.ne(0) != width || out.desc.ne(1) != tokens)
       return Reject("the fused EXL3 MoE's dimensions are out of bounds or mismatched");
     const auto row_pitch = [&](const SelectedOperand& o, std::uint64_t& pitch) {
       const auto facts = o.tensor.facts();
@@ -1848,6 +1982,17 @@ class Source final : public kernels::SelectedSource {
     call->codebook = gate.desc.format.params.codebook;
     call->activation = activation;
     call->output = Output::kF32;
+    if (prefill) {
+      const int cb = call->codebook == format::Codebook::kMcg    ? 1
+                     : call->codebook == format::Codebook::kMul1 ? 2
+                                                                 : 0;
+      const int gu = 2 * call->bits + (call->half_bit ? 1 : 0);
+      const int d = 2 * call->bits_down + (call->half_down ? 1 : 0);
+      if (cb == 0 || !llmp_exl3::MoeFusedSupported(gu, gu, d, cb, call->k, call->n))
+        return Reject("the fused prefill MoE has no kernel for these rates, codebook or widths");
+      call->groups = llmp_exl3::MoeFusedGroups(defaults_->sms);
+      if (call->groups < 1) return Reject("the device holds no fused prefill MoE expert group");
+    }
     return call;
   }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Pair(

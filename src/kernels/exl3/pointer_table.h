@@ -23,6 +23,12 @@ std::expected<void, KernelFailure> LaunchPrepareMoeCoop(void* stream,
                                                         const MoeCoopOperands& operands,
                                                         std::uint32_t counters) noexcept;
 
+// The fused prefill MoE's preparation (MoeFusedOperands): the routing (one
+// block: counts, first slots, the stable expert-sorted rows and every
+// assignment's slot), the pointer tables and the F16 input.
+std::expected<void, KernelFailure> LaunchPrepareMoeFused(void* stream,
+                                                         const MoeFusedOperands& operands) noexcept;
+
 }  // namespace llmp::kernels::exl3
 
 #endif  // LLMP_KERNELS_EXL3_POINTER_TABLE_H_

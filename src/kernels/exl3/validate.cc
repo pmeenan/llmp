@@ -840,18 +840,16 @@ std::expected<void, KernelFailure> CheckBiasApart(const LinearOperands& o, std::
                   {{"a_had", o.a_had, ScratchBytes(o)}, {"the lock area", locks, kLockBytes}});
 }
 
-std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
-  if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
-    return Rejected(
-        std::format("{} experts; the fused MoE takes 1 to {}", o.experts, kMaxRoutedExperts));
-  }
-  if (o.used < 1 || o.tokens < 1 || o.tokens > kMoeCoopMaxTokens ||
-      o.slots_max < o.used * o.tokens || o.slots_max > kMoeCoopMaxSlots) {
-    return Rejected(
-        std::format("{} x {} slots in {}: the fused MoE takes 1 to {} tokens and at "
-                    "most {} slots",
-                    o.used, o.tokens, o.slots_max, kMoeCoopMaxTokens, kMoeCoopMaxSlots));
-  }
+// The fused MoEs' weights and routing (MoeCoopOperands, MoeFusedOperands):
+// their parts, inputs and output ranges, for the callers' scratch checks.
+struct MoeRanges {
+  std::array<StridedRange, 9> parts{};
+  Range x, ids, weights, scale, y;
+};
+template <class O>
+std::expected<MoeRanges, KernelFailure> CheckMoeInputs(const O& o) {
+  MoeRanges r;
+  auto& parts = r.parts;
   if (o.act != 0 && o.act != 1) return Rejected("the fused MoE has SiLU and tanh GELU only");
   // Upstream's launch refusals (exl3_moe_coop_launch): whole 128-wide blocks.
   if (o.width < 128 || o.width % 128 != 0 || o.hidden < 128 || o.hidden % 128 != 0)
@@ -863,7 +861,6 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
       {"the up trellis", "the up suh", "the up svh"},
       {"the down trellis", "the down suh", "the down svh"},
   }};
-  std::array<StridedRange, 9> parts{};
   const auto extra = static_cast<std::uint64_t>(o.experts - 1);
   for (std::size_t j = 0; j < 3; ++j) {
     const bool down = j == 2;
@@ -875,7 +872,7 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
                     .bits = down ? o.bits_d : o.bits_gu,
                     .codebook = o.codebook,
                     .half_bit = down ? o.half_d : o.half_gu};
-    if (auto checked = CheckWeights(w); !checked) return checked;
+    if (auto checked = CheckWeights(w); !checked) return std::unexpected(checked.error());
     const std::array<std::uint64_t, 3> bytes{TrellisBytes(w), Half(static_cast<std::uint64_t>(w.k)),
                                              Half(static_cast<std::uint64_t>(w.n))};
     const std::array<std::uint64_t, 3> bases{o.trellis[j], o.suh[j], o.svh[j]};
@@ -890,7 +887,8 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
           __builtin_add_overflow(span, bytes[p], &span))
         return Rejected(std::format("{}'s expert span overflows", kPartNames[j][p]));
       const Range all{kPartNames[j][p], bases[p], span};
-      if (auto checked = CheckRange(all, alignment[p]); !checked) return checked;
+      if (auto checked = CheckRange(all, alignment[p]); !checked)
+        return std::unexpected(checked.error());
       parts[3 * j + p] = {all, bytes[p], o.experts > 1 ? pitches[p] : bytes[p]};
     }
   }
@@ -910,10 +908,8 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
       __builtin_mul_overflow(rows_before, o.tokens > 1 ? o.weights_stride : 0U, &weights_bytes) ||
       __builtin_add_overflow(weights_bytes, ids_row, &weights_bytes))
     return Rejected("a fused MoE routing operand's span overflows");
-  const auto w = static_cast<std::uint64_t>(o.width), f = static_cast<std::uint64_t>(o.hidden);
+  const auto w = static_cast<std::uint64_t>(o.width);
   const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
-  const auto slots = static_cast<std::uint64_t>(o.used) * t;
-  const auto rows = static_cast<std::uint64_t>(o.slots_max);
   const Range x{"x", o.x, w * t * (o.x_is_f32 ? 4U : 2U)};
   const Range ids{"ids", o.ids, ids_bytes};
   const Range weights{"the routing weights", o.weights, weights_bytes};
@@ -921,9 +917,37 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
   const Range y{"y", o.y, w * t * 4U};
   for (const auto& [range, alignment] :
        {std::pair{x, 16U}, std::pair{ids, 4U}, std::pair{weights, 4U}, std::pair{y, 16U}})
-    if (auto checked = CheckRange(range, alignment); !checked) return checked;
+    if (auto checked = CheckRange(range, alignment); !checked)
+      return std::unexpected(checked.error());
   if (o.scale != 0)
-    if (auto checked = CheckRange(scale, 4); !checked) return checked;
+    if (auto checked = CheckRange(scale, 4); !checked) return std::unexpected(checked.error());
+  r.x = x;
+  r.ids = ids;
+  r.weights = weights;
+  r.scale = scale;
+  r.y = y;
+  return r;
+}
+
+std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
+  if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
+    return Rejected(
+        std::format("{} experts; the fused MoE takes 1 to {}", o.experts, kMaxRoutedExperts));
+  }
+  if (o.used < 1 || o.tokens < 1 || o.tokens > kMoeCoopMaxTokens ||
+      o.slots_max < o.used * o.tokens || o.slots_max > kMoeCoopMaxSlots) {
+    return Rejected(
+        std::format("{} x {} slots in {}: the fused MoE takes 1 to {} tokens and at "
+                    "most {} slots",
+                    o.used, o.tokens, o.slots_max, kMoeCoopMaxTokens, kMoeCoopMaxSlots));
+  }
+  auto inputs = CheckMoeInputs(o);
+  if (!inputs) return std::unexpected(inputs.error());
+  const auto& [parts, x, ids, weights, scale, y] = *inputs;
+  const auto w = static_cast<std::uint64_t>(o.width), f = static_cast<std::uint64_t>(o.hidden);
+  const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
+  const auto slots = static_cast<std::uint64_t>(o.used) * t;
+  const auto rows = static_cast<std::uint64_t>(o.slots_max);
   if (o.ctr_bytes == 0 || o.ctr_bytes % 4 != 0)
     return Rejected("the fused MoE's counters have no bytes");
   const std::array<Range, 11> scratch{{
@@ -957,6 +981,68 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
     for (const auto& part : parts)
       if (Overlap(written[a], part.span))
         return Rejected(std::format("{} overlaps {}", written[a].name, part.span.name));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o) {
+  if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
+    return Rejected(
+        std::format("{} experts; the fused MoE takes 1 to {}", o.experts, kMaxRoutedExperts));
+  }
+  if (o.used < 1 || o.used > 32 || o.tokens < 1 ||
+      static_cast<std::int64_t>(o.used) * o.tokens > kMoeFusedMaxAssignments)
+    return Rejected(
+        std::format("{} x {} assignments: the fused prefill MoE takes 1 to 32 a token "
+                    "and at most {}",
+                    o.used, o.tokens, kMoeFusedMaxAssignments));
+  if (o.groups < 1 || o.rows_max < 64 || o.rows_max % 64 != 0)
+    return Rejected(
+        std::format("{} groups of {} rows: the fused prefill MoE needs at least one "
+                    "group of a multiple of 64 rows",
+                    o.groups, o.rows_max));
+  auto inputs = CheckMoeInputs(o);
+  if (!inputs) return std::unexpected(inputs.error());
+  const auto& [parts, x, ids, weights, scale, y] = *inputs;
+  const auto w = static_cast<std::uint64_t>(o.width), f = static_cast<std::uint64_t>(o.hidden);
+  const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
+  const auto a = static_cast<std::uint64_t>(o.used) * t;
+  const auto temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
+  // exl3_moe_kernel indexes the F16 input (token * W) and the temp buffers
+  // (group * rows_max * max(W, F)) in int.
+  if (w * t > static_cast<std::uint64_t>(INT32_MAX) ||
+      temp * std::max(w, f) > static_cast<std::uint64_t>(INT32_MAX))
+    return Rejected("the fused prefill MoE's int indexing would overflow at these sizes");
+  const std::array<Range, 12> scratch{{
+      {"the pointer tables", o.tables, 9U * e * 8U},
+      {"the expert counts", o.count, (e + 1U) * 8U},
+      {"the expert slots", o.slot_base, e * 8U},
+      {"the sorted tokens", o.token_sorted, a * 8U},
+      {"the sorted weights", o.weight_sorted, a * 2U},
+      {"the assignment slots", o.slot_of, a * 4U},
+      {"the F16 input", o.x_half, o.x_is_f32 ? w * t * 2U : 0U},
+      {"state_g", o.state_g, temp * w * 2U},
+      {"state_u", o.state_u, temp * w * 2U},
+      {"interm_g", o.interm_g, temp * f * 2U},
+      {"interm_u", o.interm_u, temp * f * 2U},
+      {"the slots", o.slots, a * w * 4U},
+  }};
+  for (const auto& piece : scratch) {
+    if (piece.bytes == 0) continue;
+    if (auto checked = CheckRange(piece, 16); !checked)
+      return Rejected(std::format("fused MoE scratch: {}", checked.error().detail));
+  }
+  if (o.x_is_f32 && o.x_half == 0) return Rejected("the fused MoE's F32 input has no F16 scratch");
+  std::vector<Range> written(scratch.begin(), scratch.end());
+  written.push_back(y);
+  for (std::size_t i = 0; i < written.size(); ++i) {
+    for (std::size_t j = i + 1; j < written.size(); ++j)
+      if (Overlap(written[i], written[j]))
+        return Rejected(std::format("{} overlaps {}", written[i].name, written[j].name));
+    if (auto apart = Disjoint(written[i], {x, ids, weights, scale}); !apart) return apart;
+    for (const auto& part : parts)
+      if (Overlap(written[i], part.span))
+        return Rejected(std::format("{} overlaps {}", written[i].name, part.span.name));
   }
   return {};
 }

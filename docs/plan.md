@@ -2296,9 +2296,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         ExLlamaV3 v1.6.6; C4 contamination is clean; the two GGUFs approved in `runtime/approvals.cc`; EXL3 is not approved until its speed gate passes.
         GGUF is served: faster than llama.cpp v1.0.0 in every cell (depth 7,680 prefill 1.8x/2.0x,
         decode 1.07x/1.06x, C1-C4 batch; v0.6.0 decodes this architecture at 1.7 tok/s, an engine
-        defect) with MLA320's fused K 320 / V 256 attention. Open (scheduled until served): EXL3
-        speed against ExLlamaV3 (decode 0.86x/0.89x, prefill 0.37x/0.40x, batch decode
-        0.89-0.94x for 2.03/4.03; the EXL3 linear layers, per-op diff owed); EXL3 3.03 speed;
+        defect) with MLA320's fused K 320 / V 256 attention. F8b (2026-11-18) ports ExLlamaV3's
+        fused prefill MoE (`exl3.device.moe.fused`, 9 tokens and up, GB10): EXL3 2.03 prefill at
+        depth 7,680 1,566 tok/s against main's 842 (0.69x of ExLlamaV3's 2,280; the line is
+        2,073), decode unchanged, quality gates unchanged
+        ([F8b](experiments/m35-f8b-exl3-speed/README.md)). Open (scheduled until served): EXL3
+        speed against ExLlamaV3. Prefill: MHA-expanded MLA prefill in the shared
+        `attention.mla` (ours attends in the absorbed K 320 / V 256 form, 1.37 s against
+        ExLlamaV3's 0.41 s at 7,680; about 0.95 s) and glue fusion (copies, converts, broadcast
+        adds, about 0.4 s). Decode 0.86x/0.89x (2.03/4.03; batch 0.89-0.94x): a GEMV for K4 at
+        1 row where the shape rule now picks the GEMM (o, shared gate/up: 3.5 ms a token), a
+        fused shared expert, MLA decode and glue (about 1.1 ms a token); ExLlamaV3's int8 GEMV
+        (default mode 2, int8 activations) only as a per-alias opt-in unless its residual mode
+        keeps quality (F8b README section 5). EXL3 3.03 speed;
         EAGLE on MLA (after P2c/EAGLE3-f); Pixtral (P3b-2); GGUFs past 8,192 need the scale
         stated (upstream converter) ([report](experiments/m35-f8-mistral-small-4/README.md)).
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
