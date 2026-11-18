@@ -102,7 +102,7 @@ case "$mode" in
       python3 -I -B "$here/chat_smoke.py" ;;
   swap)
     exec "$f1/swap.sh" "$LLMP_QG_DATA/${1:?NAME}" "$LLMP_QG_ARTIFACT" \
-      e6174d3acddbc922af86df7be0b3171b98dbf4d65cd317caf721c75f857ff70b ;;
+      c159ad66b16edfe5acbe73eb1129656373824ce34ff5ffc2b5f7c9d8681efa25 ;;
   variance)
     phase="${1:?PHASE}"
     exec python3 -I -B "$f1/variance.py" --all-pairs --json "$out/variance-$phase.json" \

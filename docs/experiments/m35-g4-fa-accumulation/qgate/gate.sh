@@ -29,7 +29,7 @@ case "$model" in
           export LLMP_QG_MODEL_SHA=ee91c3e7a4ab95d8c95672f9fcb58bf236b257e9f217966bcf53a5a6df4ab49a
           export LLMP_QG_MODEL_SIZE=2526080992
           export LLMP_QG_CKPT=ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d0/gemma-3-4b-it-qat-Q4_0.gguf
-          artifact=e6174d3acddbc922af86df7be0b3171b98dbf4d65cd317caf721c75f857ff70b ;;
+          artifact=c159ad66b16edfe5acbe73eb1129656373824ce34ff5ffc2b5f7c9d8681efa25 ;;
   gemma31) export LLMP_QG_MODELS="$m/unsloth/gemma-4-31B-it-GGUF@c1ac76e9"
            export LLMP_QG_MODEL_FILE=gemma-4-31B-it-UD-Q4_K_XL.gguf
            export LLMP_QG_MODEL_SHA=9e92cb6236044c6a9870af406029c74a76e0571c157a6f95df724dcc8c7a1575
