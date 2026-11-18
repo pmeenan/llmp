@@ -709,8 +709,8 @@ D1, D2 and T9 landed; details in the audit above):
       by config `dtype`/`torch_dtype` recorded at import (`f16_activations`). F11-2a's
       affine prefill GEMM (decode slices to F16/BF16, cuBLAS F32, from 512 rows) puts 8K
       prefill at 404 (AWQ) and 402 (GPTQ) tok/s against vLLM's 393/384 (2.5× main).
-      **Open speed item (recorded 2026-11-13, narrowed 2026-11-14, by F11-2b and by F11-2d;
-      a failed gate, never an accepted outcome, rule 11): C4 only.** F11-2d ([report](experiments/m35-f11-2d/README.md),
+      **Speed item (recorded 2026-11-13, narrowed 2026-11-14, by F11-2b and by F11-2d;
+      passed by F11-3 on 2026-11-17, below): C4 only.** F11-2d ([report](experiments/m35-f11-2d/README.md),
       2026-11-15: the tensor-core products' input prepared once a product instead of in
       every block, F16 tiles for every affine model, a re-measured device table, act-order
       GLUs on tiles from 2 rows; chunk-16 quality passes in all three formats) puts C1 and C2
@@ -736,6 +736,21 @@ D1, D2 and T9 landed; details in the audit above):
       C4 AWQ 20.62 (0.908 of vLLM, the bound needs 20.64), GPTQ 19.93 (0.883), so the C4 item stays open;
       what remains is the C4 step's GPU span. Small models gain most (Qwen2.5 C4 decode +9%, Llama 3.2 1B
       +5%). AttnSeg's cohort cap stays 8 (12 x 4,096 cells 1.03x).
+      *F11-3 (2026-11-17, [report](experiments/m35-f11-3/README.md)): the C4 speed item passes.*
+      nsys against vLLM per kernel: vLLM's Marlin products are one balanced 48-block launch
+      each; ours left a third of a wave on 32 SMs (q, o, down 1.33 waves; k, v a third of the
+      SMs). The affine tensor-core decode product now splits a tile group's K over a
+      thread-block cluster of 1, 2 or 4 blocks (sm_90 on; block 0 adds the blocks' sums in
+      order through distributed shared memory, reproducible and row-invariant;
+      `AffineClusterOf` picks by shape and device). Products 1.05x to 1.37x at rows 4.
+      End to end (spark-b, 3 runs an arm, disjoint): C4 AWQ 21.34, GPTQ 20.78,
+      compressed-tensors 20.83 tok/s, 0.939/0.921/0.923 of vLLM's 22.71/22.57/22.57
+      (D-085 needs 0.909), every decode cell 1.01x to 1.05x main, prefill unchanged, greedy
+      checks pass. With quality (above) and C1/C2/8K already passing, every gate of the
+      three formats has now passed; owed before they are served: their `approvals.cc`
+      entries (receipts, inventories, spec digests). Qwen3.8 MLX (its products split too) is
+      neutral: C1/C2 1.00x, C4 1.01x, 8K 1.00x of main (4 runs an arm; one unexplained 34 s
+      stall in one new C4 run, not recurring in three more).
       Before it, F11-2b
       ([report](experiments/m35-f11-2b/README.md), landed
       2026-11-14: tensor-core affine decode products, `AffineTilesPay` shape rule) put C1
@@ -778,6 +793,11 @@ D1, D2 and T9 landed; details in the audit above):
       step across q/k/v and gate/up (option B: a planner key on the input tensor plus an
       order identity recorded at import); (c) tune the gather kernel only if the
       end-to-end comparison still shows a gap.
+      *2026-11-17:* F11-3 passed F11's C4 without it. Built and unit-tested apart (slice
+      F11-3b, not landed): equal input orders of an act-order gate and up stored once (an
+      index alias with a `dedupe-identical` record, found by comparing the orders at import),
+      so the GLU gathers once and reads one input (~58 us a layer on the GB10 at rows 4,
+      unmeasured end to end; needs a re-import). q/k/v have different N and stay apart.
 - [x] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
       the template interpreter (Muse's `reasoning_strength`;
       docs/client-api-baseline.md); the GGUF-embedded Muse template is canonical

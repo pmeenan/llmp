@@ -768,6 +768,121 @@ TEST_F(DecodeGpuTest, AffinePreparedInputMatchesEachBlocksOwn) {
   }
 }
 
+// F11-3: the tensor-core form with a tile group's K split over a cluster of
+// 2 to 4 blocks (sm_90 on; block 0 adds the blocks' sums in order) is within
+// a tight bound of the unsplit product (only the summation order differs),
+// reproducible, and row-invariant under the device's own choice (a row alone
+// gives the bits it gives among others); plain and GLU, with the warp split
+// forced to 1 and 2, the prepared input and each block's own.
+TEST_F(DecodeGpuTest, AffineClusterSplitMatchesTheUnsplitProduct) {
+  if (arch_ < 90) GTEST_SKIP() << "no thread-block clusters below sm_90";
+  constexpr std::uint64_t kK = 4096;
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    const auto gate = Upload(MakeWeight(id, kK, kN, 1, rng_, true, 2, 128, 128, true, 128));
+    const auto up = Upload(MakeWeight(id, kK, kN, 1, rng_, true, 2, 128, 128, true, 128));
+    for (const std::uint64_t rows : {1U, 4U, 16U}) {
+      for (const bool glu : {false, true}) {
+        SCOPED_TRACE(std::format("{} {} rows {}", glu ? "vector_glu" : "vector",
+                                 decode::DecoderName(id), rows));
+        const Inputs x = MakeInputs(rows, kK, rng_);
+        const std::uint64_t y_stride = kOutputs + 3;
+        const std::uint64_t outputs = glu ? kOutputs - 2 : kOutputs;
+        const std::uint64_t bytes = decode::AffineVectorScratch(gate->format, kK, rows, glu);
+        const Buffer scratch(bytes);
+        const auto run = [&](const Buffer& y, std::uint32_t split, std::uint32_t cluster,
+                             std::uint32_t input, std::uint64_t n_rows, std::uint64_t row0) {
+          const float* xr = x.device->as<float>() + (row0 * x.stride);
+          float* yr = y.as<float>() + (row0 * y_stride);
+          if (glu) {
+            return decode::RunVectorGlu({.gate = gate->weight(),
+                                         .gate_first = kFirst,
+                                         .up = up->weight(),
+                                         .up_first = kFirst + 2,
+                                         .outputs = outputs,
+                                         .glu = {.kind = ir::GluKind::kSwiGlu},
+                                         .x = xr,
+                                         .rows = n_rows,
+                                         .x_stride = x.stride,
+                                         .y = yr,
+                                         .y_stride = y_stride,
+                                         .scratch = scratch.as<void>(),
+                                         .scratch_bytes = bytes,
+                                         .vector_path = decode::VectorPath::kTiles,
+                                         .vector_split = split,
+                                         .vector_cluster = cluster,
+                                         .vector_input = input},
+                                        nullptr);
+          }
+          return decode::RunVector({.weight = gate->weight(),
+                                    .first = kFirst,
+                                    .outputs = outputs,
+                                    .x = xr,
+                                    .rows = n_rows,
+                                    .x_stride = x.stride,
+                                    .y = yr,
+                                    .y_stride = y_stride,
+                                    .scratch = scratch.as<void>(),
+                                    .scratch_bytes = bytes,
+                                    .vector_path = decode::VectorPath::kTiles,
+                                    .vector_split = split,
+                                    .vector_cluster = cluster,
+                                    .vector_input = input},
+                                   nullptr);
+        };
+        const auto get = [&](std::uint32_t split, std::uint32_t cluster, std::uint32_t input) {
+          const Buffer y(rows * y_stride * sizeof(float));
+          const auto ok = run(y, split, cluster, input, rows, 0);
+          EXPECT_TRUE(ok.has_value()) << ok.error();
+          return y.Get<float>();
+        };
+        for (const std::uint32_t split : {1U, 2U}) {
+          for (const std::uint32_t input : {1U, 4U}) {  // each block's own, prepared
+            const std::vector<float> base = get(split, 1, input);
+            for (const std::uint32_t cluster : {2U, 3U, 4U}) {
+              const std::vector<float> got = get(split, cluster, input);
+              const std::vector<float> again = get(split, cluster, input);
+              // The split ran (review, F11-3): a cluster that fell back to 1
+              // or to the F32 kernel would give the unsplit bits everywhere.
+              std::uint64_t moved = 0;
+              for (std::uint64_t t = 0; t < rows; ++t)
+                for (std::uint64_t j = 0; j < outputs; ++j)
+                  moved += std::bit_cast<std::uint32_t>(got[(t * y_stride) + j]) !=
+                           std::bit_cast<std::uint32_t>(base[(t * y_stride) + j]);
+              EXPECT_GT(moved, 0U) << "split " << split << " cluster " << cluster << " input "
+                                   << input << ": the unsplit product's bits";
+              for (std::uint64_t t = 0; t < rows; ++t) {
+                double scale = 0.0;
+                for (std::uint64_t j = 0; j < outputs; ++j)
+                  scale = std::max(scale, std::abs(static_cast<double>(base[(t * y_stride) + j])));
+                for (std::uint64_t j = 0; j < outputs; ++j) {
+                  const std::uint64_t at = (t * y_stride) + j;
+                  ASSERT_NEAR(got[at], base[at], 1e-5 * scale + 1e-30)
+                      << "split " << split << " cluster " << cluster << " input " << input
+                      << " row " << t << " output " << j;
+                  ASSERT_EQ(std::bit_cast<std::uint32_t>(got[at]),
+                            std::bit_cast<std::uint32_t>(again[at]))
+                      << "not reproducible: cluster " << cluster << " row " << t;
+                }
+              }
+            }
+          }
+        }
+        // The device's choice: each row alone gives the bits it gives in the batch.
+        const std::vector<float> together = get(0, 0, 0);
+        for (std::uint64_t t = 0; t < rows; ++t) {
+          const Buffer alone(rows * y_stride * sizeof(float));
+          ASSERT_TRUE(run(alone, 0, 0, 0, 1, t).has_value());
+          const std::vector<float> got = alone.Get<float>();
+          for (std::uint64_t j = 0; j < outputs; ++j)
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got[(t * y_stride) + j]),
+                      std::bit_cast<std::uint32_t>(together[(t * y_stride) + j]))
+                << "row " << t << " output " << j;
+        }
+      }
+    }
+  }
+}
+
 // The affine prefill path (F11-2a): the input and each slice of weight rows
 // rounded to BF16 (F16 with f16_activations), then cuBLAS in F32. Within the
 // tile product's bound of the exact product, across a slice boundary (K 4096:

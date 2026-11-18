@@ -107,6 +107,11 @@ struct Args {
   // shared memory and K take it; benchmarks only), 0 the device's choice.
   VectorPath vector_path = VectorPath::kAuto;
   std::uint32_t vector_split = 0;
+  // kVector and kVectorGlu, the affine tensor-core form: a forced number of
+  // blocks that split each tile group's K as one thread-block cluster (1 to
+  // kAffineMaxCluster; 1 none; benchmarks only), 0 the device's choice
+  // (F11-3: sm_90 on, by the shape's waves of blocks).
+  std::uint32_t vector_cluster = 0;
   // kVector and kVectorGlu over affine weights: device scratch of at least
   // AffinePreparedBytes(k, rows, inputs) bytes (16-byte aligned) in which
   // the tensor-core form prepares its input once for all its blocks (F11-2d),

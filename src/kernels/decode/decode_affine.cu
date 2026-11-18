@@ -4,6 +4,8 @@
 // Every template over the affine integer quantization decoder; the act-order
 // decoder's row gather, and the input gathers its products run first (D-133).
 
+#include <cooperative_groups.h>
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -16,6 +18,8 @@
 
 namespace llmp::kernels::decode {
 namespace {
+
+namespace cg = cooperative_groups;
 
 // The tile templates' element follows the operand: F16 for a model that
 // computes in F16 (kAffineF16Tiles), BF16 otherwise; the decoded values are
@@ -306,7 +310,8 @@ __device__ __forceinline__ std::uint32_t AffineWordSlot(std::uint32_t wq) {
 }
 
 // The prepared input (launch.h AffinePreparedBytes) of `inputs` inputs of
-// `rows` rows: parts[in][column][chunk][16 slots] (columns t kParts + e), sums[in][row][k / 32] and scales[in][row].
+// `rows` rows: parts[in][column][chunk][16 slots] (columns t kParts + e), sums[in][row][k / 32] and
+// scales[in][row].
 struct AffinePrepared {
   uint4* parts;
   float* sums;
@@ -461,6 +466,11 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   constexpr std::uint32_t kCols = (8U * kNt) + 1U;  // a row's sums in shared memory, padded
   static_assert(kAffineStageChunks == 4, "a stage's chunks are the lanes q");
   static_assert(kTileRows * kCols * 4U <= kStages * kStageBytes, "the sums fit in the stages");
+  // F11-3: every warp's sums, then (a cluster) each tile's rows' sums.
+  static_assert((kAffineWarps * kTileRows * kCols * 4U) +
+                        (kAffineWarps * kMaxVectorRows * kTileRows * kWays * 4U) <=
+                    kAffineWarps * kStages * kStageBytes,
+                "a cluster's sums fit in the stages");
   extern __shared__ __align__(16) std::uint8_t affine_shared[];
 
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -472,14 +482,20 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   const std::uint32_t n0 =
       ((blockIdx.x * (kAffineWarps / (split * kWays))) + (warp / (split * kWays))) * kTileRows;
   const std::uint32_t chunks = a.w.k / kAffineChunk;
-  // Split parts start on even chunks (a row's 128-byte lines).
+  // Split parts start on even chunks (a row's 128-byte lines). F11-3: a
+  // cluster's blocks (gridDim.y, one cluster a tile group) take consecutive
+  // runs of the split parts, block y parts y * split to y * split + split - 1.
   const std::uint32_t pairs = (chunks + 1U) / 2U;
-  const std::uint32_t c = min(2U * ((kw * pairs) / split), chunks);
-  const std::uint32_t c_end = n0 < a.outputs ? min(2U * (((kw + 1U) * pairs) / split), chunks) : c;
+  const std::uint32_t parts_all = split * gridDim.y;
+  const std::uint32_t part0 = blockIdx.y * split;
+  const auto part_begin = [&](std::uint32_t s) {
+    return min(2U * (((part0 + s) * pairs) / parts_all), chunks);
+  };
+  const std::uint32_t c = part_begin(kw);
+  const std::uint32_t c_end = n0 < a.outputs ? part_begin(kw + 1U) : c;
   const std::uint32_t stages = (c_end - c + kAffineStageChunks - 1U) / kAffineStageChunks;
   // The block's stages: its longest split part's (every warp takes part in
   // each stage's copies and barrier).
-  const auto part_begin = [&](std::uint32_t s) { return min(2U * ((s * pairs) / split), chunks); };
   std::uint32_t block_stages = 0;
   for (std::uint32_t s = 0; s < split; ++s)
     block_stages =
@@ -930,8 +946,12 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
       }
   __syncthreads();
   // A tile's first warp (a GLU's gate) writes its outputs: each column's
-  // split parts in warp order, then a row's parts in order.
-  if (kw != 0U || op != 0U || n0 >= a.outputs) return;
+  // split parts in warp order, then a row's parts in order. F11-3: in a
+  // cluster (gridDim.y blocks, sm_90 on) each block first leaves its rows'
+  // sums (gate, then up) in its shared memory, past `sums`; block 0 of the
+  // cluster then adds the blocks' sums in block order (distributed shared
+  // memory) and writes the outputs, the others waiting for its reads.
+  const bool lead = kw == 0U && op == 0U && n0 < a.outputs;
   const auto row_sum = [&](std::uint32_t w0, std::uint32_t r, std::uint32_t t) {
     float y = 0.0f;
 #pragma unroll
@@ -944,23 +964,65 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
     }
     return y;
   };
-  for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
-    const std::uint32_t r = idx % kTileRows;
-    const std::uint32_t t = idx / kTileRows;
+  const auto write = [&](std::uint32_t r, std::uint32_t t, float gate, float up) {
     const std::uint32_t n = n0 + r;
-    if (n >= a.outputs) continue;
     float* out = a.y + (static_cast<std::uint64_t>(t) * a.y_stride) + n;
     // F16: the row's input scale undone (a power of two, exact).
-    float gate = row_sum(warp, r, t);
     if constexpr (kScaled) gate *= InversePow2(xscale[t]);
     if constexpr (kGlu) {
-      float up = row_sum(warp + split, r, t);
       if constexpr (kScaled) up *= InversePow2(xscale[((inputs - 1U) * a.rows) + t]);
       *out =
           Glu(a.glu, gate * RowScale(a.w, a.first + n), up * RowScale(a.w2, a.first2 + n), a.limit);
     } else {
+      (void)up;
       *out = gate * RowScale(a.w, a.first + n);
     }
+  };
+#if __CUDA_ARCH__ >= 900
+  if (gridDim.y > 1U) {
+    // [tile of the block][row t][output row r][gate, up], after `sums`.
+    float* const mine = sums + (kAffineWarps * kTileRows * kCols);
+    const std::uint32_t tile = warp / (split * kWays);
+    const auto at = [&](std::uint32_t r, std::uint32_t t) {
+      return ((((tile * a.rows) + t) * kTileRows) + r) * kWays;
+    };
+    if (lead) {
+      for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
+        const std::uint32_t r = idx % kTileRows;
+        const std::uint32_t t = idx / kTileRows;
+        mine[at(r, t)] = row_sum(warp, r, t);
+        if constexpr (kGlu) mine[at(r, t) + 1U] = row_sum(warp + split, r, t);
+      }
+    }
+    cg::cluster_group cluster = cg::this_cluster();
+    cluster.sync();  // every block's sums are in
+    if (lead && cluster.block_rank() == 0U) {
+      for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
+        const std::uint32_t r = idx % kTileRows;
+        const std::uint32_t t = idx / kTileRows;
+        if (n0 + r >= a.outputs) continue;
+        float gate = mine[at(r, t)];
+        float up = kGlu ? mine[at(r, t) + 1U] : 0.0f;
+        for (std::uint32_t b = 1; b < gridDim.y; ++b) {
+          const float* other = cluster.map_shared_rank(mine, b);
+          gate += other[at(r, t)];
+          if constexpr (kGlu) up += other[at(r, t) + 1U];
+        }
+        write(r, t, gate, up);
+      }
+    }
+    cluster.sync();  // block 0's reads are done; the others' shared memory may go
+    return;
+  }
+#else
+  if (gridDim.y > 1U) __trap();  // clusters are sm_90 on (AffineClusterOf)
+#endif
+  if (!lead) return;
+  for (std::uint32_t idx = lane; idx < kTileRows * a.rows; idx += 32U) {
+    const std::uint32_t r = idx % kTileRows;
+    const std::uint32_t t = idx / kTileRows;
+    if (n0 + r >= a.outputs) continue;
+    write(r, t, row_sum(warp, r, t), kGlu ? row_sum(warp + split, r, t) : 0.0f);
   }
 #else
   (void)a;
@@ -1102,9 +1164,11 @@ std::uint32_t AffineXBytes(std::uint32_t optin) {
 // Launches an instance, programmatically (PDL) where the device and the
 // instance's binary take it (sm_90 on): its prologue overlaps the previous
 // kernel's tail. false when the launch fails.
+// F11-3: cluster > 1 launches grid.y blocks a cluster (sm_90 on; the
+// caller's AffineClusterOf); every launch takes PDL where it can.
 template <class... Params, class... Values>
 bool AffineLaunch(void (*kernel)(Params...), dim3 grid, std::uint32_t bytes, cudaStream_t s,
-                  const Values&... values) {
+                  std::uint32_t cluster, const Values&... values) {
   // Per device: the instances share one binary, so its version is theirs.
   static std::atomic<int> cache[16] = {};  // 2 programmatic, 1 not, 0 unknown
   int device = 0;
@@ -1123,17 +1187,28 @@ bool AffineLaunch(void (*kernel)(Params...), dim3 grid, std::uint32_t bytes, cud
       if (device < 16) cache[device].store(programmatic ? 2 : 1, std::memory_order_relaxed);
     }
   }
-  if (programmatic) {
-    cudaLaunchAttribute attribute{};
-    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attribute.val.programmaticStreamSerializationAllowed = 1;
+  if (programmatic || cluster > 1U) {
+    cudaLaunchAttribute attributes[2] = {};
+    unsigned int count = 0;
+    if (programmatic) {
+      attributes[count].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attributes[count].val.programmaticStreamSerializationAllowed = 1;
+      ++count;
+    }
+    if (cluster > 1U) {
+      attributes[count].id = cudaLaunchAttributeClusterDimension;
+      attributes[count].val.clusterDim.x = 1;
+      attributes[count].val.clusterDim.y = cluster;
+      attributes[count].val.clusterDim.z = 1;
+      ++count;
+    }
     cudaLaunchConfig_t config{};
     config.gridDim = grid;
     config.blockDim = dim3(kAffineWarps * 32);
     config.dynamicSmemBytes = bytes;
     config.stream = s;
-    config.attrs = &attribute;
-    config.numAttrs = 1;
+    config.attrs = attributes;
+    config.numAttrs = count;
     if (cudaLaunchKernelEx(&config, kernel, values...) == cudaSuccess) return true;
     (void)cudaGetLastError();  // the fallback reports its own launch
     return false;
@@ -1213,6 +1288,53 @@ std::uint32_t AffineSplitOf(const Args& a, int sms) {
   return best;
 }
 
+// F11-3: the blocks a tile group's K is split over, as one thread-block
+// cluster (sm_90 on: block 0 adds the others' sums through distributed shared
+// memory, in block order). Chosen by N, K, the format, the split and the
+// device only, never by rows: the power of two up to kAffineMaxCluster
+// whose last wave of blocks wastes the least of the device's resident
+// blocks, the smaller on near ties; each warp keeps at least 4 chunks of K.
+// A block's work is its K share, so unlike the warp split (AffineSplitOf) it
+// adds no shared memory and keeps the residency: Llama 3.3 70B's 8192-row
+// products at 2 blocks an SM on a GB10 ran their last third of a wave of 128
+// blocks at about half the device's bandwidth. Clusters of 3, which fill
+// those waves exactly, measured slower than 2 and 4 on the GB10 (q_proj 167
+// against 159 us, down_proj 577 against 551; m35-f11-3/README.md), so the
+// rule takes powers of two only (3 stays a forced benchmark size).
+inline constexpr std::uint32_t kAffineMaxCluster = 4;
+template <class T, int kP, bool kGlu, bool kOffset>
+std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
+  constexpr std::uint32_t kWays = kGlu ? 2U : 1U;
+  const std::uint32_t chunks = a.w.k / kAffineChunk;
+  const auto fits = [&](std::uint32_t c) { return c == 1U || chunks >= c * split * 4U; };
+  if (AffineDeviceOf().arch < 90) return 1U;
+  if (a.vector_cluster != 0U)  // forced (benchmarks): only the hard limits
+    return a.vector_cluster <= kAffineMaxCluster && fits(a.vector_cluster) ? a.vector_cluster : 1U;
+  // A GLU over groups of 32 gained nothing (2,158 against 2,163 us at 4 rows,
+  // ranges overlapping; its tiles are below the F32 kernel's bandwidth, not
+  // wave-bound): it keeps one block a tile group (F11-3's speed rule).
+  if (kGlu && kP == 4) return 1U;
+  const int resident = AffineBlocksPerSm<T, kP, kGlu, kOffset>();
+  if (resident < 1 || sms < 1) return 1U;
+  const std::uint64_t slots =
+      static_cast<std::uint64_t>(sms) * static_cast<std::uint64_t>(resident);
+  const std::uint64_t per_block = kAffineWarps / (split * kWays);
+  const std::uint64_t groups = (((a.outputs + 15U) / 16U) + per_block - 1U) / per_block;
+  std::uint32_t best = 1;
+  double best_use = -1.0;
+  for (std::uint32_t c = 1; c <= kAffineMaxCluster; c *= 2U) {
+    if (!fits(c)) break;
+    const std::uint64_t blocks = groups * c;
+    const std::uint64_t waves = (blocks + slots - 1U) / slots;
+    const double use = static_cast<double>(blocks) / static_cast<double>(waves * slots);
+    if (use > best_use + 0.03) {
+      best_use = use;
+      best = c;
+    }
+  }
+  return best;
+}
+
 bool AffineOffset(const Operand& p) {
   return (p.scale_type & kAffineZeroPoint) == 0 && p.biases != nullptr;
 }
@@ -1237,7 +1359,8 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
   constexpr std::uint32_t kWays = kGlu ? 2U : 1U;
   const std::uint32_t tiles = (a.outputs + 15U) / 16U;
   const std::uint32_t per_block = kAffineWarps / (split * kWays);
-  const dim3 grid((tiles + per_block - 1U) / per_block);
+  const std::uint32_t cluster = AffineClusterOf<T, kP, kGlu, kOffset>(a, split, sms);
+  const dim3 grid((tiles + per_block - 1U) / per_block, cluster);
   auto* s = static_cast<cudaStream_t>(stream);
   // n-tiles of columns: a row's parts each a column.
   // The input rows staged for the block: as many as the device's shared
@@ -1274,11 +1397,11 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
           inputs);
       const auto product = [&]<int kInput>(std::uint32_t bytes) {
         if (AffinePrepare<T, kNt, kP, kGlu, kOffset, kInput>() == 0 || bytes > optin) return false;
-        if (!AffineLaunch(AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, a.x,
+        if (!AffineLaunch(AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x,
                           inputs == 2U ? a.x2 : a.x, a.x_stride, a.w.k, a.rows, a.prepared))
           return false;
         return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kInput>, grid, bytes, s,
-                            a, split, 0U, kAffineStageChunks);
+                            cluster, a, split, 0U, kAffineStageChunks);
       };
       if (use_ring) return product.template operator()<kAffineInputRing>(kAffineSharedBytes + ring);
       return product.template operator()<kAffineInputGlobal>(kAffineSharedBytes +
@@ -1299,7 +1422,7 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     const std::uint32_t bytes = kAffineSharedBytes + (xrows * split * kRowBytes) + need;
     if (bytes > optin) return false;
     return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kAffineInputOwn>, grid, bytes,
-                        s, a, split, xrows, sub);
+                        s, cluster, a, split, xrows, sub);
   };
   constexpr std::uint32_t kParts = Element2<T>::kParts;
   const std::uint32_t columns = (a.rows * kParts) + 7U;

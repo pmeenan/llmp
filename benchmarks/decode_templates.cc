@@ -1650,7 +1650,8 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
         // shape, and the shape's own choice (production), each checked
         // against the F32 kernel's outputs.
         const auto run = [&](void* stream, float* y, std::size_t r, decode::VectorPath path,
-                             std::uint32_t split = 0, std::uint32_t input = 0) -> Status {
+                             std::uint32_t split = 0, std::uint32_t input = 0,
+                             std::uint32_t cluster = 0) -> Status {
           if (s.glu) {
             const decode::GluProduct p{.gate = {.format = f, .parts = gate[r % copies]},
                                        .up = {.format = f, .parts = up[r % copies]},
@@ -1665,6 +1666,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
                                        .scratch_bytes = scratch_bytes,
                                        .vector_path = path,
                                        .vector_split = split,
+                                       .vector_cluster = cluster,
                                        .vector_input = input};
             return decode::RunVectorGlu(p, stream);
           }
@@ -1673,6 +1675,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
           p.scratch_bytes = scratch_bytes;
           p.vector_path = path;
           p.vector_split = split;
+          p.vector_cluster = cluster;
           p.vector_input = input;
           return decode::RunVector(p, stream);
         };
@@ -1723,6 +1726,20 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
                     }),
                     b.Ours([&, y1, split](void* stream, std::size_t r) -> Status {
                       return run(stream, y1, r, decode::VectorPath::kTiles, split);
+                    })},
+                   y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
+        }
+        // F11-3, --splits: each forced cluster of blocks splitting K (sm_90
+        // on; 1 none) against the device's own choice.
+        for (const std::uint32_t cluster : {1U, 2U, 3U, 4U}) {
+          if (!splits) continue;
+          b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
+                   {name + ".tiles", name + std::format(".tiles.c{}", cluster)},
+                   {b.Ours([&, y0](void* stream, std::size_t r) -> Status {
+                      return run(stream, y0, r, decode::VectorPath::kTiles);
+                    }),
+                    b.Ours([&, y1, cluster](void* stream, std::size_t r) -> Status {
+                      return run(stream, y1, r, decode::VectorPath::kTiles, 0, 0, cluster);
                     })},
                    y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
         }

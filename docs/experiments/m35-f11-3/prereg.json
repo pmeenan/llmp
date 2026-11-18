@@ -1,0 +1,24 @@
+{
+  "slice": "F11-3",
+  "written": "2026-11-17, after the nsys captures (f11-3-nsys) and the forced-split product run (f11-3-split), before the forced-cluster product run and every end-to-end run it governs",
+  "change": "affine tensor-core decode products: a tile group's K split over a thread-block cluster of 1 to 4 blocks (sm_90 on), chosen by shape and device only (AffineClusterOf: least wasted resident-block slots in the last wave, 0.03 margin, smaller on ties); block 0 adds the blocks' sums in block order through distributed shared memory",
+  "product_level": {
+    "run": "llmp_decode_templates --case affine_decode --only llama --splits, rows 4 and 1, spark-b --gpu",
+    "rule": "speed-only feature: for every Llama 3.3 70B shape and row count where the device's choice takes a cluster > 1, the device's choice (.tiles) must be >= 1.05x the forced cluster 1 (.tiles.c1) by medians with disjoint low-high ranges, or the policy is changed so that shape keeps cluster 1 (never loosened); a shape whose choice stays 1 must be within its run-to-run range of c1",
+    "unit": "AffineClusterSplitMatchesTheUnsplitProduct: clusters 2-4 within 1e-5 of each row's largest |y| of the unsplit product, bit-reproducible, row-invariant under the device's choice"
+  },
+  "end_to_end": {
+    "formats": ["awq", "gptq", "ct (if the import fits spark-b's disk)"],
+    "cells": "run.sh batch (C1/C2/C4 decode, 1,024-token prompts, 128 tokens, 4 slots) and run.sh speed (8K prefill and decode, one slot)",
+    "arms": "new (this tree, spark-native) and main (refbuild 0da06c21), 3 runs an arm, order new, main, main, new, new, main; vLLM (gate.sh reference image per format) 2 batch runs and 1 speed run a format the same day, page cache dropped before every server start",
+    "regression_bound": "no new cell's median below main's minimum by more than main's own run-to-run range (min to max), and no cell below main / 1.10",
+    "target": "C4 decode median >= vLLM's same-day median / 1.10 (D-085) for every format",
+    "quality": "summation order only (F32 reassociation of K partials): the unit bound above plus every bench cell's greedy check (solo vs batched first tokens); no quality gate rerun unless a greedy check fails"
+  },
+  "decision_tree": {
+    "A": "product rule passes, no e2e regression, every format's C4 >= vLLM/1.10: land; F11's C4 item closes for the formats measured",
+    "B": "product rule passes, no regression, some format's C4 still short: land the cluster split (it wins where it runs), record the remaining per-kernel diff (README section 1) and hand back for escalation (rule 13); next lever named from the diff (GPTQ/CT: one act-order gather for gate/up and q/k/v whose orders are equal; attention)",
+    "C": "a product shape fails the 1.05x rule: restrict AffineClusterOf so it keeps cluster 1 there, re-run the product level, then the e2e",
+    "D": "an e2e cell regresses beyond the bound: find the shape (nsys per kernel), restrict the policy, re-run; never loosen the bound"
+  }
+}

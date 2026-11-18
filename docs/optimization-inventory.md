@@ -1785,6 +1785,27 @@ rows on the GB10.
   decode attention runs one launch per row (+9.2 ms a step at C4 with its combine and stores) and
   the host's step gap grows 3.3 ms. [Report](experiments/m35-f11-2d/README.md).
 
+### Affine decode products split K over thread-block clusters — 2026-11-17 (F11-3)
+
+nsys against vLLM v0.33's C4 step: each Marlin product is one balanced 48-block launch (one a
+GB10 SM); ours are 128-thread tile blocks, two an SM (96 slots), so q, o and down launched 128
+blocks (1.33 waves, the last third on 32 SMs at about half the bandwidth) and k, v 32. A warp
+split inside the block did not help (its input ring halves residency: down 617 to 764 us).
+
+- **K split over a cluster.** `AffineVectorKernel` splits each tile group's K over a cluster of
+  1, 2 or 4 blocks (sm_90 on, grid y); block 0 adds the blocks' row sums in block order through
+  distributed shared memory, so the result is reproducible and row-invariant. Block shared
+  memory and residency are unchanged. `AffineClusterOf` (N, K, format, warp split, device;
+  never rows) takes the power of two whose last wave wastes the fewest resident-block slots
+  (0.03 margin, smaller on ties). Clusters of 3 fill waves exactly but measured slower than 2
+  and 4 (q_proj 167 vs 159 us); a GLU over groups of 32 keeps 1 (no gain).
+- **Products (GB10, rows 4):** q_proj 1.07x to 1.13x, v_proj 1.29x to 1.37x, gate/up GLU 1.05x to
+  1.09x, down_proj 1.11x to 1.21x over AWQ, GPTQ (act-order too) and MLX; rows 1 1.02x to 1.12x.
+- **Result:** Llama 3.3 70B C4 decode 20.36 to 21.34 tok/s (AWQ), 19.87 to 20.78 (GPTQ), 19.92
+  to 20.83 (compressed-tensors), 0.92 to 0.94 of vLLM, past D-085; every decode cell 1.01x to
+  1.05x. Left against vLLM: q/k/v as one product (vLLM merges them; before the split ours took 21.6 ms a step to its 16.8)
+  and decode attention (8.5 vs 5.9 ms). [Report](experiments/m35-f11-3/README.md).
+
 ### Scaled decode attention as owner roots — 2026-11-16 (AttnSeg)
 
 The `owner_attention` pattern already joined a decode step's per-request attention into

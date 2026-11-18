@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-081: A page-cache drop over a tested build tree hangs on the tests' FIFO  (2026-11-17, status: worked-around, slice F11-3)
+
+- **Symptom:** F11-3's Qwen3.8 MLX speed job (spark-b `--gpu`) printed nothing and hit its
+  80-minute timeout in the first step, before the server started; the same script had run
+  minutes earlier.
+- **Cause:** the speed scripts drop the page cache of the artifact and both build trees with
+  `os.open(path, O_RDONLY)` + `POSIX_FADV_DONTNEED` over every file `os.walk` finds. The shared
+  `-LE 'models|timing'` set leaves a FIFO in the build tree
+  (`tests/unit/scratch/import/ImportGgufFilesTest.OpensRegularFiles/fifo.gguf`), and opening a
+  FIFO read-only blocks until a writer appears: never.
+- **Workaround:** drop only regular files (`lstat` + `S_ISREG`), opened `O_NONBLOCK`
+  (`docs/experiments/m35-f11-2d/run.sh`, `m35-f11-3/run.sh`). Older experiment scripts with the
+  same loop (m35-d2f1c, m35-d2f1d, m35-d2f2b-moe-prefill, m35-f17-qwen35, the dropcache.py
+  copies) hang the same way after a shared set in their build tree; fix them when reused.
+
 ## RE-080: Under `wave_form = "auto"`, a wave with a sampling member picks its form by the clock, so exact-invariant tests lose their fixed composition  (2026-11-17, status: worked-around, slice RegFix)
 
 Spark (GB10), main `64b5feb4`, `HistoryRowsGemmaGpu` (gemma3, gemma26,
@@ -82,6 +97,7 @@ decode number moves with `prefill_chunk`, check the ring's cells first
 (`llmp-runtime settings --json`).
 
 ## RE-077: Four EXL3 GPU tests fail on the workstation's RTX 3080 Ti (sm_86), on main as on the GB10-tuned branches  (2026-11-16, status: fixed, slice RE-077)
+
 
 Workstation `native` build of main `6e6f55b2`, NVIDIA 595.99.02, RTX 3080 Ti,
 run directly (`exl3_selected_test`, `exl3_linear_test`). Observed:

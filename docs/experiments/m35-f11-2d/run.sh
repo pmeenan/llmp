@@ -28,8 +28,10 @@ qg="$data/qg"
 main_rev="${MAIN_REV:-fca24820}"
 f1="$repo/docs/experiments/m35-qwen38-27b"
 store="$HOME/.local/share/llmp/artifacts"
-mlx=9d322a6d0479bceb8152a3b4005f46c5bd59f469d6cf52eda24f67dad5887049
-mq="$HOME/.local/share/llmp/models/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80"
+# MLX_ARTIFACT and MLX_ASSETS override the artifact and its tokenizer/template directory
+# (F11-3: the stable ID after D-138 and the artifact's own meta/, the checkpoint not staged).
+mlx="${MLX_ARTIFACT:-9d322a6d0479bceb8152a3b4005f46c5bd59f469d6cf52eda24f67dad5887049}"
+mq="${MLX_ASSETS:-$HOME/.local/share/llmp/models/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80}"
 mlx_toml="tokenizer = \"$mq/tokenizer.json\"\nchat_template = \"$mq/chat_template.jinja\"\n"
 runtime_of() {
   case "$1" in
@@ -48,14 +50,16 @@ artifact_of() {
 }
 drop() {
   python3 -I -B - "$@" << 'PY'
-import os, sys
+import os, stat, sys
 dropped = 0
 for root in sys.argv[1:]:
     for d, _, files in os.walk(root):
         for f in files:
             p = os.path.join(d, f)
-            try:
-                fd = os.open(p, os.O_RDONLY)
+            try:  # regular files only: a test's FIFO (RE-081) blocks a plain open
+                if not stat.S_ISREG(os.lstat(p).st_mode):
+                    continue
+                fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
             except OSError:
                 continue
             try:

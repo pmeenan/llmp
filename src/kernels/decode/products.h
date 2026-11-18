@@ -124,6 +124,7 @@ struct Product {
   std::uint64_t scratch_bytes = 0;
   VectorPath vector_path = VectorPath::kAuto;  // launch.h
   std::uint32_t vector_split = 0;              // launch.h
+  std::uint32_t vector_cluster = 0;            // launch.h
   std::uint32_t vector_input = 0;              // launch.h (benchmarks)
 };
 
@@ -188,6 +189,7 @@ struct GluProduct {
   std::uint64_t scratch_bytes = 0;
   VectorPath vector_path = VectorPath::kAuto;
   std::uint32_t vector_split = 0;
+  std::uint32_t vector_cluster = 0;
   std::uint32_t vector_input = 0;  // launch.h (benchmarks)
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
