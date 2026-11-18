@@ -1400,6 +1400,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         NVFP4 0.85, FP8 0.90, EXL3 0.86. Open: batch the per-owner GDN kernels, read key-grouped q/k
         without a repeat, owner attention for scaled D256 / GQA 6, and the remaining product gap to
         vLLM's CUTLASS GEMMs.
+        *Q35-C5 (2026-11-18, [report](experiments/m35-q35c5/README.md)):* two changes. First, every
+        GDN layer's per-owner decode chain is now one joined convolution and one joined recurrence
+        (`gdn_owners`), bit-equal per owner, with key-grouped q/k read in place. Second, owner
+        attention joins at head size 256 with GQA 6 and scaled scores, up to 4 owners and 4,096
+        cells (operator 1.18-1.84x). C4 against main: NVFP4 +0.9%, FP8 +1.2%, EXL3 +5.6%; C1 and C2
+        do not regress, and Flash Next shows no regression. Against Q35-C4's references (not
+        re-run the same day): NVFP4 0.82, FP8 0.91, EXL3 0.90. Open: a same-day reference gate, the
+        product gap to vLLM's CUTLASS GEMMs, and EXL3's remaining per-owner and idle time.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

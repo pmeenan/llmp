@@ -1939,6 +1939,126 @@ Outputs DecomposeGdnStep(D& d, const ParamBytes& params) {
   return Many({ran[0], b.CacheStore(d.s(5), rows, d.s(6))});
 }
 
+// The owner cohort's convolution: each owner's columns through kGdnConv
+// and its next history (kGdnHistory) stored over its history at idx, the
+// per-owner chain components/gdn.cc emits; the outputs joined in owner
+// order.
+Outputs DecomposeGdnOwnersConv(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(4, kMaxSources)) {
+    return {};
+  }
+  const auto p = Get<GdnOwnersConvParams>(params);
+  const std::size_t owners = d.count() - 3;
+  const TensorDesc rt = d.t(d.s(0));
+  const TensorDesc wt = d.t(d.s(1));
+  const std::uint64_t c = rt.ne(0);
+  const std::uint64_t total = rt.ne(1);
+  if (!d.check(p.owners == owners && owners <= kGdnOwnersMax, GraphError::kArity,
+               "a history for each of its owners") ||
+      !d.check(
+          total % owners == 0 && rt.ne(2) == 1 && rt.ne(3) == 1 && wt.ne(0) >= 2 && wt.ne(1) == c,
+          GraphError::kShape, "equal rows for every owner, a weight of its channels")) {
+    return {};
+  }
+  const std::uint64_t n = total / owners;
+  const auto taps = static_cast<std::uint32_t>(wt.ne(0) - 1);
+  const TensorId rows = d.Packed(d.s(0));
+  if (!b.ok()) {
+    return {};
+  }
+  const TensorDesc packed = d.t(rows);
+  TensorId joined{};
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorId mine =
+        owners == 1 ? rows
+                    : b.View(rows, S(c, n),
+                             Nb{packed.nb[0], packed.nb[1], packed.nb[1] * n, packed.nb[1] * n},
+                             o * n * packed.nb[1]);
+    const TensorId history = d.s(3 + o);
+    const TensorId out = b.Fused(FusedKind::kGdnConv, std::array{mine, history, d.s(1)}, p.conv)[0];
+    const TensorId next =
+        b.Fused(FusedKind::kGdnHistory, std::array{mine, n < taps ? history : TensorId{}},
+                GdnHistoryParams{.taps = taps})[0];
+    if (!b.ok()) {
+      return {};
+    }
+    const TensorDesc ht = d.t(history);
+    b.CacheStore(history, b.Reshape(next, S(ht.ne(0), ht.ne(1), ht.ne(2), ht.ne(3))), d.s(2));
+    joined = joined.valid() ? b.Concat(joined, out, 1) : out;
+  }
+  return One(joined);
+}
+
+// The owner cohort's recurrence: each owner's q, k and v views of the
+// joined convolution (q and k repeated in place for key-grouped value
+// heads, components/gdn.cc GroupedKeys), its gate and beta rows, and its
+// kGdnStep writing its state; the attention joined in owner order.
+Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(5, kMaxSources)) {
+    return {};
+  }
+  const auto p = Get<GdnOwnersStepParams>(params);
+  const std::size_t owners = d.count() - 4;
+  if (!d.check(p.owners == owners && owners <= kGdnOwnersMax, GraphError::kArity,
+               "a state for each of its owners")) {
+    return {};
+  }
+  const TensorId conv = d.Packed(d.s(0));
+  const TensorId g = d.Packed(d.s(1));
+  const TensorId beta = d.Packed(d.s(2));
+  if (!b.ok()) {
+    return {};
+  }
+  const TensorDesc ct = d.t(conv);
+  const TensorDesc gt = d.t(g);
+  const std::uint64_t c = ct.ne(0);
+  const std::uint64_t total = ct.ne(1);
+  const std::uint64_t heads = gt.ne(1);
+  const std::uint64_t hk = p.k_heads;
+  const std::uint64_t dh = p.head;
+  if (!d.check(ct.format.encoding == format::Encoding::kF32 && total % owners == 0 &&
+                   ct.ne(2) == 1 && ct.ne(3) == 1 && heads % hk == 0 &&
+                   c == ((2 * hk) + heads) * dh && gt.shape().ne == S(1, heads, total).ne &&
+                   d.t(beta).shape().ne == gt.shape().ne,
+               GraphError::kShape, "F32 q, k and v channels of every owner's rows")) {
+    return {};
+  }
+  const std::uint64_t n = total / owners;
+  const std::uint64_t e = 4;
+  const Nb heads_nb{e, dh * e, c * e, c * n * e};
+  const auto grouped = [&](TensorId t) {
+    const TensorId one = b.Cont(t, S(dh, 1, hk, n));
+    return b.Reshape(b.Repeat(one, S(dh, heads / hk, hk, n)), S(dh, heads, n, 1));
+  };
+  TensorId joined{};
+  for (std::size_t o = 0; o < owners; ++o) {
+    const std::uint64_t base = o * n * c * e;
+    TensorId q = b.View(conv, S(dh, hk, n, 1), heads_nb, base);
+    TensorId k = b.View(conv, S(dh, hk, n, 1), heads_nb, base + (hk * dh * e));
+    const TensorId v = b.View(conv, S(dh, heads, n, 1), heads_nb, base + (2 * hk * dh * e));
+    if (p.grouped && hk != heads) {
+      q = grouped(q);
+      k = grouped(k);
+    }
+    const auto rows = [&](TensorId t) {
+      if (owners == 1) return t;
+      const TensorDesc td = d.t(t);
+      return b.View(t, S(1, heads, n, 1), Nb{td.nb[0], td.nb[1], td.nb[2], td.nb[2] * n},
+                    o * n * td.nb[2]);
+    };
+    const TensorId attn =
+        b.Fused(FusedKind::kGdnStep, std::array{q, k, v, rows(g), rows(beta), d.s(4 + o), d.s(3)},
+                GdnStepParams{.write = true})[0];
+    if (!b.ok()) {
+      return {};
+    }
+    joined = joined.valid() ? b.Concat(joined, attn, 2) : attn;
+  }
+  return One(joined);
+}
+
 Outputs DecomposeGdnGates(D& d, const ParamBytes&) {
   Builder& b = d.b();
   if (!d.need(4, 4)) {

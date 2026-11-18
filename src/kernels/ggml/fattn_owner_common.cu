@@ -29,11 +29,13 @@ bool AllKvCellsAligned(const FlashAttnOwners& in) {
 }
 
 // Upstream's query head grouping (switch_ncols2, fattn.cu:194-286), built for head sizes
-// 128 and 64 and one row an owner (decode): a GQA ratio that is a multiple of 8 takes 8
+// 128 and 64 and one row an owner (decode), and head size 256 at a ratio above 4
+// (OwnerCommonGroupedDecode; a partial last group): a GQA ratio that is a multiple of 8 takes 8
 // query heads of a KV head a tile, which reads each K/V cell once for the eight where the
 // group-one tile reads it eight times over (Muse Glimmer's 32 heads over 2 at D128, in a
 // twelve-owner decode; gpt-oss's 64 over 8 at D64 with sinks, F4a). A tile's sinks are
-// read from its first head, so the group must divide the ratio (it does here).
+// read from its first head, so sinks need whole groups (OwnerCommonGroupedWhole); a partial last
+// group masks its missing heads.
 constexpr int kOwnerGroup = 8;
 bool OwnerGrouped(const FlashAttnOwners& in) {
   static_assert(kOwnerGroup == 8);  // OwnerCommonGroupedDecode's ratio
@@ -176,7 +178,7 @@ std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Ca
     }
     return call.template operator()<D, Columns, 1, false, Bounded>();
   };
-  if constexpr (D == 128 || D == 64) {
+  if constexpr (D == 128 || D == 64 || D == 256) {
     if (OwnerGrouped(in)) return call.template operator()<D, 1, kOwnerGroup, false, Bounded>();
   }
   return in.q->ne[1] <= 8 ? column.template operator()<8>() : column.template operator()<32>();

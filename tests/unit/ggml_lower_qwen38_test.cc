@@ -940,9 +940,37 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
         if (n->op == GGML_OP_CUSTOM) ++ops[kg::LlmpOpOf(n)];
       }
       const std::size_t owners = w.owners.size();
+      // A step whose owners decode equal rows (within llmp.gdn.step's 16)
+      // runs each Gated DeltaNet layer's owners as one cohort (gdn_owners):
+      // its convolution and recurrence once for all owners, no per-owner
+      // convolution, history or recurrence left; a verify, mixed rows or
+      // longer chunks keep the per-owner forms.
+      const bool equal = std::ranges::all_of(
+          w.owners, [&](const auto& o) { return o.second == w.owners[0].second; });
+      const bool cohort = equal && w.owners[0].second == 1 && w.kind != Kind::kVerify;
       if (!c.drafter()) {
         EXPECT_EQ(ops[kg::LlmpOp::kQsaPool], 12U * owners);
-        EXPECT_EQ(ops[kg::LlmpOp::kGdnConv], 36U * owners);
+        EXPECT_EQ(ops[kg::LlmpOp::kGdnConv], cohort ? 0U : 36U * owners);
+        EXPECT_EQ(ops[kg::LlmpOp::kGdnOwnersConv], cohort ? 36U : 0U);
+        EXPECT_EQ(ops[kg::LlmpOp::kGdnOwnersStep], cohort ? 36U : 0U);
+        if (cohort) {
+          EXPECT_EQ(ops[kg::LlmpOp::kGdnStep], 0U);
+          EXPECT_EQ(ops[kg::LlmpOp::kGdnHistory], 0U);
+          EXPECT_TRUE(std::ranges::contains(l.applied, "gdn_owners"));
+          // Disabled by name, the per-owner forms remain.
+          pl::Policy off = im.policy;
+          off.disabled.emplace_back("gdn_owners");
+          const Lowered per_owner = Lower(im, c, registry, &off, &shape);
+          ASSERT_TRUE(per_owner.lowered.has_value());
+          std::map<kg::LlmpOp, std::size_t> each;
+          for (const ggml_tensor* n : per_owner.lowered->nodes) {
+            if (n->op == GGML_OP_CUSTOM) ++each[kg::LlmpOpOf(n)];
+          }
+          EXPECT_EQ(each[kg::LlmpOp::kGdnConv], 36U * owners);
+          EXPECT_EQ(each[kg::LlmpOp::kGdnStep], 36U * owners);
+          EXPECT_EQ(each[kg::LlmpOp::kGdnOwnersConv], 0U);
+          EXPECT_EQ(each[kg::LlmpOp::kGdnOwnersStep], 0U);
+        }
       } else {
         EXPECT_EQ(ops[kg::LlmpOp::kQsaPool], owners);
       }

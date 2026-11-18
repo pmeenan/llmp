@@ -79,13 +79,27 @@ inline bool OwnerCommonMmaCompiled(std::int64_t kd, std::int64_t vd, std::int64_
   return true;
 }
 
-// The decode tile of eight query heads of one KV head (one query row, head
-// size 64 or 128, a GQA ratio a multiple of 8, no softcap): the owner MMA's
-// grouped form, which reads each KV head's cells once for its eight heads.
+// The decode tile of eight query heads of one KV head (one query row, no
+// softcap): the owner MMA's grouped form, which reads each KV head's cells
+// once for its eight heads. Head size 64 or 128 at a GQA ratio a multiple
+// of 8; head size 256 at any ratio above 4, as GGML's own decode picks its
+// eight-column tile there (fattn.cu, `gqa_ratio > 4`): a partial last group
+// (Qwen3.8-27B's 24 over 4) masks its missing heads' columns in the shared
+// tile (process_tile's `zt_gqa*ncols2 + c < gqa_ratio`). Sinks need whole
+// groups (OwnerCommonGroupedWhole).
 inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                      std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
-  return (kd == 128 || kd == 64) && vd == kd && rows == 1 && softcap == 0.0F && kv_heads > 0 &&
-         q_heads % kv_heads == 0 && (q_heads / kv_heads) % 8 == 0;
+  if (vd != kd || rows != 1 || softcap != 0.0F || kv_heads <= 0 || q_heads % kv_heads != 0)
+    return false;
+  const std::int64_t ratio = q_heads / kv_heads;
+  // Head size 256 at a multiple of 8 (Gemma 4 E2B's 8 over 1) keeps the
+  // group-one tile it ran before: not measured grouped (Q35-C5).
+  return ((kd == 128 || kd == 64) && ratio % 8 == 0) || (kd == 256 && ratio > 4 && ratio % 8 != 0);
+}
+// Whether the grouped tile's groups are whole (its sinks are read from each
+// group's first head, RE-030).
+inline bool OwnerCommonGroupedWhole(std::int64_t q_heads, std::int64_t kv_heads) {
+  return kv_heads > 0 && q_heads % kv_heads == 0 && (q_heads / kv_heads) % 8 == 0;
 }
 
 // Where owner attention with a score scale other than 1 pays (slice AttnSeg,
@@ -129,10 +143,16 @@ inline constexpr std::int64_t kOwnerScaledMaxCells = 4096;
 // The most requests a step joins this way: measured to 8 (two nodes of
 // four: 1.23x); wider cohorts keep their per-request attention.
 inline constexpr std::int64_t kOwnerScaledMaxCohort = 8;
+inline constexpr std::int64_t kOwnerScaledMaxCohortD256 = 4;
 inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t rows,
                                   std::int64_t q_heads, std::int64_t kv_heads, float softcap,
                                   bool mma_compiled, std::int64_t cells, std::int64_t cohort) {
-  return mma_compiled && kd == 128 && cells > 0 && cells <= kOwnerScaledMaxCells && cohort >= 2 &&
+  // Head size 256 (Q35-C5, docs/experiments/m35-q35c5; Qwen3.8-27B's 24 over
+  // 4, llmp_attention_precision owners): 1.18x to 1.84x at 2 and 4 owners up
+  // to 4,096 cells, 1.02x/1.09x at 8,192, 0.86x with one owner at 8,192
+  // among short ones; measured to 4 owners.
+  const bool head = kd == 128 || (kd == 256 && cohort <= kOwnerScaledMaxCohortD256);
+  return mma_compiled && head && cells > 0 && cells <= kOwnerScaledMaxCells && cohort >= 2 &&
          cohort <= kOwnerScaledMaxCohort &&
          OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap);
 }

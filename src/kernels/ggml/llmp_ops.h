@@ -171,6 +171,8 @@ enum class LlmpOp : std::uint8_t {
   kLstm,
   kSample,
   kNvfp4Gemm,
+  kGdnOwnersConv,
+  kGdnOwnersStep,
 };
 
 class LaunchContext;
@@ -553,7 +555,29 @@ ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,
                      bool write_state = true);
 std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node);
+// The most owners an owner cohort's node takes (ir::kGdnOwnersMax).
+inline constexpr int kGdnOwnersMax = 7;
+// An owner cohort's convolutions (ir kGdnOwnersConv): `x` F32 or BF16
+// [channels, owners · n] (owner o's rows at o · n), `weight` F32 [4,
+// channels], `histories` each an owner's F32 [3 · channels] (written in
+// place with its next history): F32 [channels, owners · n], each owner's
+// GdnConv. Null past kGdnOwnersMax owners.
+ggml_tensor* GdnOwnersConv(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
+                           std::span<ggml_tensor* const> histories, std::int64_t qk_channels,
+                           std::int64_t head, float eps, float scale);
+std::expected<void, KernelFailure> CheckGdnOwnersConv(const ggml_tensor* node);
+// An owner cohort's recurrences (ir kGdnOwnersStep): `conv` F32 [channels,
+// owners · n] (GdnOwnersConv's), `g` and `beta` F32 [1, heads, owners · n],
+// `states` each an owner's F32 [128, 128, heads] (written in place): F32
+// [128, heads, owners · n], each owner's GdnStep. Null past kGdnOwnersMax
+// owners.
+ggml_tensor* GdnOwnersStep(ggml_context* context, ggml_tensor* conv, ggml_tensor* g,
+                           ggml_tensor* beta, std::span<ggml_tensor* const> states,
+                           std::int64_t k_heads, bool grouped);
+std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node);
 class LaunchContext;
+std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 

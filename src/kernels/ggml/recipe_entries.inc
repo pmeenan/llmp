@@ -636,11 +636,12 @@ LLMP_GGML_RECIPE(kAttentionF32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  }),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF32(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir::Op::kAttention),
-                 "upstream group-one MMA at D64/72/80/96/112/128/192, F16 KV, mask or none, arbitrary GQA; "
-                 "query tiles8/32 (D128 retains8/16/32/64), original stream-k fixup",
-                 1, ([](ConstNodes n) { return CheckFlashAttnMmaCommon(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaCommon(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    "ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir::Op::kAttention),
+    "upstream group-one MMA at D64/72/80/96/112/128/192, F16 KV, mask or none, arbitrary GQA; "
+    "query tiles8/32 (D128 retains8/16/32/64), original stream-k fixup",
+    1, ([](ConstNodes n) { return CheckFlashAttnMmaCommon(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaCommon(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("ggml.flash_attn_ext.mma_mla", llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "upstream D576/512 MMA for absorbed MLA, V read from K's tile, F16 KV and mask, "
@@ -1016,6 +1017,18 @@ LLMP_GGML_RECIPE("llmp.gdn.step", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaN
                  "the new state written over the old, the attention output alone",
                  1, ([](ConstNodes n) { return CheckGdnStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnStep(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.gdn.owners_conv", llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersConv),
+                 "GdnOwnersConvKernel<F32 or BF16 rows>: a head of an owner a 128-thread block "
+                 "over the owner's rows, GdnConvKernel's arithmetic, its next history in place",
+                 1, ([](ConstNodes n) { return CheckGdnOwnersConv(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersConv(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.gdn.owners_step", llmp::ir::Fused(llmp::ir::FusedKind::kGdnOwnersStep),
+                 "GdnOwnersStepKernel<4>: GdnColumnsKernel's arithmetic an owner a grid z, "
+                 "q, k and v read from the joined convolution, each owner's state in place",
+                 1, ([](ConstNodes n) { return CheckGdnOwnersStep(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGdnOwnersStep(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan),
                  "SsmScan recurrence over [sk, sv] state per head", 1,

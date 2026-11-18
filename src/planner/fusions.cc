@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1435,6 +1436,327 @@ std::optional<Match> GdnStepMatch(const MatchContext& c, NodeId anchor) {
         r.builder().Fused(FusedKind::kGdnStep, std::span(s).first(source_count), params);
     r.Set(g.node(anchor).out[0], out[0]);
     if (write) r.Set(g.node(store).out[0], out[1]);
+  };
+  return b.Finish({{place, 0}}, std::move(emit));
+}
+
+// gdn_owners (round 1): one Gated DeltaNet layer's decode as round 0 left
+// it, per owner o of O with n rows each (components/gdn.cc Emit): its rows
+// (a view at row o · n of the joined qkv rows X, reshaped), llmp.gdn.conv
+// over them and its history, llmp.gdn.history and the history's store, the
+// q, k and v views of the convolution (q and k repeated in place for
+// key-grouped value heads: Cont, Repeat, Reshape), llmp.gdn.step writing
+// its state over them and its gate and beta rows; and the attentions joined
+// along the rows by a chain of concatenations (or read by nothing). Becomes
+// the owner cohort's kGdnOwnersConv and kGdnOwnersStep (each over at most
+// kGdnOwnersMax owners, the groups' attentions joined) at the chain's last
+// node, each owner's arithmetic its per-owner kernels'. A verify (no
+// stores, a save of the convolution) never matches.
+std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
+  const auto fused = [&](NodeId n, FusedKind kind) {
+    return n.valid() && c.node(n).key == ir::Fused(kind);
+  };
+  if (!fused(anchor, FusedKind::kGdnConv) || c.taken(anchor)) return std::nullopt;
+  const auto reshape0 = Made(c, c.node(anchor).src[0]);
+  if (!Is(c, reshape0, Op::kReshape)) return std::nullopt;
+  // The joined rows X [C, O · n, 1], and each owner's view of them in
+  // owner order (none for a lone owner: X itself).
+  const TensorId first_rows = c.node(reshape0).src[0];
+  const NodeId first_view = Made(c, first_rows);
+  const bool lone = !Is(c, first_view, Op::kView);
+  const TensorId x = lone ? first_rows : c.node(first_view).src[0];
+  if (!x.valid()) return std::nullopt;
+  const ir::TensorDesc& xd = c.tensor(x);
+  const ir::TensorDesc& rd = c.tensor(first_rows);
+  const std::uint64_t ch = xd.ne(0);
+  const std::uint64_t n = rd.ne(1);
+  if (ch == 0 || n == 0 || xd.ne(2) != 1 || xd.ne(3) != 1 || rd.ne(0) != ch || rd.ne(2) != 1 ||
+      xd.ne(1) % n != 0 || !ir::IsContiguous(xd))
+    return std::nullopt;
+  const std::uint64_t owners = xd.ne(1) / n;
+  if (owners > 255 || (lone && owners != 1)) return std::nullopt;
+  // Decode rows only (Q35-C5): the cohort convolution walks an owner's rows
+  // serially where llmp.gdn.conv runs a block a row, so several rows an owner
+  // stay per owner until a measurement shows the cohort wins there.
+  // Several owners only: alone, an owner's chain measured no faster joined
+  // (C1 NVFP4/FP8/EXL3 within or below main's range) and keeps its own kernels.
+  if (n != 1 || owners < 2) return std::nullopt;
+  Building b(c);
+  std::vector<NodeId> views(owners);
+  if (lone) {
+    if (c.readers(x).size() != 1 || c.kept(x)) return std::nullopt;
+  } else {
+    for (const NodeId r : c.readers(x)) {
+      if (!Is(c, r, Op::kView)) return std::nullopt;
+      const ir::TensorDesc& vd = c.tensor(c.node(r).out[0]);
+      if (vd.shape().ne != rd.shape().ne || vd.nb[0] != xd.nb[0] || vd.nb[1] != xd.nb[1] ||
+          vd.view_offset % (n * xd.nb[1]) != 0)
+        return std::nullopt;
+      const std::uint64_t o = vd.view_offset / (n * xd.nb[1]);
+      if (o >= owners || views[o].valid()) return std::nullopt;
+      views[o] = r;
+    }
+    if (views[0] != first_view || c.kept(x) ||
+        !std::ranges::all_of(views, [](NodeId v) { return v.valid(); }))
+      return std::nullopt;
+  }
+  // Each owner's chain.
+  struct Owner {
+    TensorId history, state, attn;
+  };
+  std::vector<Owner> chain(owners);
+  TensorId w{}, idx{}, gate{}, beta{};
+  ir::GdnConvParams params{};
+  std::uint64_t head = 0, hk = 0, hv = 0;
+  int grouped = -1;
+  const auto only = [&](TensorId t) -> NodeId {
+    const auto r = Only(c, t);
+    return r ? *r : NodeId{};
+  };
+  // A gate's or beta's rows of owner o: the tensor itself for a lone owner,
+  // else a view at row o · n of the joined [1, H, O · n, 1].
+  const auto gate_rows = [&](TensorId t, std::uint64_t o, TensorId& root, NodeId step) {
+    if (lone) {
+      if (root.valid() && root != t) return false;
+      root = t;
+      return true;
+    }
+    const NodeId v = Made(c, t);
+    if (!Is(c, v, Op::kView) || only(t) != step || !b.Add(v)) return false;
+    const TensorId joined = c.node(v).src[0];
+    if (root.valid() && root != joined) return false;
+    root = joined;
+    const ir::TensorDesc& jd = c.tensor(joined);
+    const ir::TensorDesc& td = c.tensor(t);
+    return jd.ne(0) == 1 && jd.ne(2) == owners * n && jd.ne(3) == 1 &&
+           td.shape().ne == ir::ShapeOf({1, jd.ne(1), n, 1}).ne && td.nb[0] == jd.nb[0] &&
+           td.nb[1] == jd.nb[1] && td.nb[2] == jd.nb[2] && td.view_offset == o * n * jd.nb[2];
+  };
+  for (std::uint64_t o = 0; o < owners; ++o) {
+    Owner& own = chain[o];
+    // (The views and reshapes stay: bf16_rows may make them again over its
+    // BF16 rows, which the cohort then reads through X.)
+    const TensorId rows3 = lone ? x : c.node(views[o]).out[0];
+    const auto readers = c.readers(rows3);
+    const NodeId reshape = readers.size() == 1 ? readers.front() : NodeId{};
+    if (!Is(c, reshape, Op::kReshape) || c.kept(rows3)) return std::nullopt;
+    const TensorId rows = c.node(reshape).out[0];
+    if (c.tensor(rows).shape().ne != ir::ShapeOf({ch, n}).ne || c.kept(rows) || c.external(rows))
+      return std::nullopt;
+    NodeId conv{}, hist{};
+    for (const NodeId r : c.readers(rows)) {
+      if (fused(r, FusedKind::kGdnConv) && !conv.valid() && c.node(r).src[0] == rows) {
+        conv = r;
+      } else if (fused(r, FusedKind::kGdnHistory) && !hist.valid() && c.node(r).src[0] == rows) {
+        hist = r;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (!conv.valid() || !hist.valid() || (o == 0 && conv != anchor) || !b.Add({conv, hist}))
+      return std::nullopt;
+    const ir::Node& cv = c.node(conv);
+    own.history = cv.src[1];
+    if (!own.history.valid() || c.producer(own.history).key != Prim(Op::kState)) {
+      return std::nullopt;
+    }
+    const auto cp = cv.Params<ir::GdnConvParams>();
+    if (o == 0) {
+      w = cv.src[2];
+      params = cp;
+    } else if (cv.src[2] != w || std::memcmp(&cp, &params, sizeof(cp)) != 0) {
+      return std::nullopt;
+    }
+    // The history: its next value stored over it (the decode's).
+    const ir::Node& hn = c.node(hist);
+    const std::uint32_t taps = hn.Params<ir::GdnHistoryParams>().taps;
+    if (c.tensor(w).ne(0) != std::uint64_t{taps} + 1 ||
+        hn.src[1] != (n < taps ? own.history : TensorId{}))
+      return std::nullopt;
+    const NodeId store = only(hn.out[0]);
+    if (!Is(c, store, Op::kCacheStore) || c.node(store).src[0] != own.history ||
+        c.node(store).src[1] != hn.out[0] || !b.Add(store))
+      return std::nullopt;
+    if (o == 0) idx = c.node(store).src[2];
+    if (c.node(store).src[2] != idx || !idx.valid()) return std::nullopt;
+    // q, k and v: views of the convolution.
+    std::array<NodeId, 3> qkv{};
+    for (const NodeId r : c.readers(cv.out[0])) {
+      if (!Is(c, r, Op::kView) || c.taken(r)) return std::nullopt;
+      const ir::TensorDesc& vd = c.tensor(c.node(r).out[0]);
+      if (head == 0) {
+        head = vd.ne(0);
+        hk = cp.qk_channels / 2 / std::max<std::uint32_t>(cp.head, 1);
+      }
+      const std::array<std::uint64_t, 4> nb{4, head * 4, ch * 4, ch * n * 4};
+      if (vd.ne(0) != head || vd.ne(2) != n || vd.ne(3) != 1 || vd.nb != nb) return std::nullopt;
+      const std::uint64_t at = vd.view_offset / 4;
+      const std::size_t which = at == 0 ? 0 : (at == hk * head ? 1 : (at == 2 * hk * head ? 2 : 3));
+      if (which == 3 || qkv[which].valid() || vd.view_offset % 4 != 0) return std::nullopt;
+      if (which < 2 && vd.ne(1) != hk) return std::nullopt;
+      if (which == 2) {
+        if (hv != 0 && vd.ne(1) != hv) return std::nullopt;
+        hv = vd.ne(1);
+      }
+      qkv[which] = r;
+    }
+    if (!qkv[0].valid() || !qkv[1].valid() || !qkv[2].valid() || head != cp.head ||
+        2 * hk * head != cp.qk_channels || ch != (2 * hk + hv) * head || hv % hk != 0 ||
+        !b.Add({qkv[0], qkv[1], qkv[2]}))
+      return std::nullopt;
+    // The recurrence: q and k directly (tiled) or repeated (key-grouped).
+    const NodeId step = only(c.node(qkv[2]).out[0]);
+    if (!fused(step, FusedKind::kGdnStep) || !b.Add(step)) return std::nullopt;
+    const ir::Node& st = c.node(step);
+    if (!st.Params<ir::GdnStepParams>().write || st.nsrc != 7 ||
+        st.src[2] != c.node(qkv[2]).out[0] || st.src[6] != idx)
+      return std::nullopt;
+    for (std::size_t i = 0; i < 2; ++i) {
+      const TensorId view = c.node(qkv[i]).out[0];
+      if (st.src[i] == view) {
+        if (only(view) != step) return std::nullopt;
+        if (grouped == 1) return std::nullopt;
+        grouped = 0;
+        continue;
+      }
+      // Cont [d, 1, hk, n], Repeat [d, H / hk, hk, n], Reshape [d, H, n, 1].
+      const NodeId cont = only(view);
+      const NodeId rep = Is(c, cont, Op::kCont) ? only(c.node(cont).out[0]) : NodeId{};
+      const NodeId rs = Is(c, rep, Op::kRepeat) ? only(c.node(rep).out[0]) : NodeId{};
+      if (!Is(c, rs, Op::kReshape) || c.node(rs).out[0] != st.src[i] || only(st.src[i]) != step ||
+          grouped == 0 || hv == hk ||
+          c.tensor(c.node(cont).out[0]).shape().ne != ir::ShapeOf({head, 1, hk, n}).ne ||
+          c.tensor(c.node(rep).out[0]).shape().ne != ir::ShapeOf({head, hv / hk, hk, n}).ne ||
+          c.tensor(st.src[i]).shape().ne != ir::ShapeOf({head, hv, n, 1}).ne ||
+          !b.Add({cont, rep, rs}))
+        return std::nullopt;
+      grouped = 1;
+    }
+    own.state = st.src[5];
+    if (!own.state.valid() || c.producer(own.state).key != Prim(Op::kState) ||
+        !gate_rows(st.src[3], o, gate, step) || !gate_rows(st.src[4], o, beta, step))
+      return std::nullopt;
+    if (st.nout != 2 || !c.readers(st.out[1]).empty() || c.external(st.out[1])) {
+      return std::nullopt;
+    }
+    own.attn = st.out[0];
+  }
+  if (grouped < 0 || c.tensor(gate).shape().ne != ir::ShapeOf({1, hv, owners * n, 1}).ne ||
+      c.tensor(beta).shape().ne != c.tensor(gate).shape().ne)
+    return std::nullopt;
+  // Every owner's own state and history.
+  std::set<TensorId> roots;
+  for (const Owner& own : chain) {
+    if (!roots.insert(c.graph().root(own.history)).second ||
+        !roots.insert(c.graph().root(own.state)).second)
+      return std::nullopt;
+  }
+  // The attentions joined along the rows in owner order, or read by nothing.
+  TensorId joined = chain[0].attn;
+  if (owners > 1 && !c.readers(chain[0].attn).empty()) {
+    for (std::uint64_t o = 1; o < owners; ++o) {
+      const NodeId cat = only(joined);
+      if (!Is(c, cat, Op::kConcat) || c.node(cat).Params<ir::ConcatParams>().dim != 2 ||
+          c.node(cat).src[0] != joined || c.node(cat).src[1] != chain[o].attn ||
+          only(chain[o].attn) != cat || !b.Add(cat))
+        return std::nullopt;
+      joined = c.node(cat).out[0];
+    }
+  } else if (owners > 1) {
+    for (const Owner& own : chain) {
+      if (!c.readers(own.attn).empty() || c.external(own.attn)) return std::nullopt;
+    }
+    joined = TensorId{};
+  }
+  const std::array<TensorId, 1> outs{joined};
+  if (!b.Closed(std::span(outs).first(joined.valid() ? 1 : 0))) return std::nullopt;
+  // The owner groups' nodes, each queried.
+  const std::uint32_t group = ir::kGdnOwnersMax;
+  const ir::GdnOwnersStepParams step_params{.owners = 0,
+                                            .k_heads = static_cast<std::uint32_t>(hk),
+                                            .head = static_cast<std::uint32_t>(head),
+                                            .grouped = grouped == 1};
+  const auto query = [&](std::uint32_t count) {
+    const ir::TensorDesc rows_d = DenseDesc(xd.format.encoding, {ch, count * n});
+    const ir::TensorDesc conv_d = DenseDesc(Encoding::kF32, {ch, count * n});
+    const ir::TensorDesc gate_d = DenseDesc(Encoding::kF32, {1, hv, count * n, 1});
+    const ir::TensorDesc attn_d = DenseDesc(Encoding::kF32, {head, hv, count * n, 1});
+    DescPointers s;
+    s.size = 3 + count;
+    s[0] = &rows_d;
+    s[1] = &c.tensor(w);
+    s[2] = &c.tensor(idx);
+    for (std::uint32_t o = 0; o < count; ++o) s[3 + o] = &c.tensor(chain[o].history);
+    const std::array<const ir::TensorDesc*, 1> o1 = {&conv_d};
+    if (!Has(c, ir::Fused(FusedKind::kGdnOwnersConv), s, o1,
+             ir::ToBytes(ir::GdnOwnersConvParams{.conv = params, .owners = count})))
+      return false;
+    DescPointers t;
+    t.size = 4 + count;
+    t[0] = &conv_d;
+    t[1] = &gate_d;
+    t[2] = &gate_d;
+    t[3] = &c.tensor(idx);
+    for (std::uint32_t o = 0; o < count; ++o) t[4 + o] = &c.tensor(chain[o].state);
+    const std::array<const ir::TensorDesc*, 1> o2 = {&attn_d};
+    ir::GdnOwnersStepParams sp = step_params;
+    sp.owners = count;
+    return Has(c, ir::Fused(FusedKind::kGdnOwnersStep), t, o2, ir::ToBytes(sp));
+  };
+  const auto total = static_cast<std::uint32_t>(owners);
+  if (!query(std::min(total, group)) ||
+      (total > group && total % group != 0 && !query(total % group)))
+    return std::nullopt;
+  // At the chain's last node.
+  NodeId place = anchor;
+  for (const Owner& own : chain) place = std::max(place, Made(c, own.attn));
+  if (joined.valid()) place = std::max(place, Made(c, joined));
+  // The cohort reads and writes every state and history at `place`: nothing
+  // else between the first convolution and there touches one.
+  for (const TensorId root : roots) {
+    if (!Undisturbed(c, b, anchor, place, root)) return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(place));
+    ir::Builder& bb = r.builder();
+    if (owners > 1) bb.SetJoined();
+    const TensorId rows_all = bb.Reshape(r.Map(x), ir::ShapeOf({ch, owners * n}));
+    const TensorId gate_all = r.Map(gate);
+    const TensorId beta_all = r.Map(beta);
+    TensorId attn{};
+    for (std::uint32_t first = 0; first < total; first += group) {
+      const std::uint32_t count = std::min(group, total - first);
+      const auto cols = [&](TensorId t, std::size_t dim) {
+        if (count == total) return t;
+        const ir::TensorDesc td = bb.tensor(t);
+        format::Shape shape = td.shape();
+        shape.ne.at(dim) = count * n;
+        auto nb = td.nb;
+        for (std::size_t d = dim + 1; d < nb.size(); ++d)
+          nb.at(d) = nb.at(d - 1) * shape.ne.at(d - 1);
+        return bb.View(t, shape, nb, first * n * td.nb.at(dim));
+      };
+      std::array<TensorId, ir::kMaxSources> s{};
+      s[0] = cols(rows_all, 1);
+      s[1] = r.Map(w);
+      s[2] = r.Map(idx);
+      for (std::uint32_t o = 0; o < count; ++o) s[3 + o] = r.Map(chain[first + o].history);
+      const TensorId conv = bb.Fused(FusedKind::kGdnOwnersConv, std::span(s).first(3 + count),
+                                     ir::GdnOwnersConvParams{.conv = params, .owners = count})[0];
+      std::array<TensorId, ir::kMaxSources> t{};
+      t[0] = conv;
+      t[1] = cols(gate_all, 2);
+      t[2] = cols(beta_all, 2);
+      t[3] = r.Map(idx);
+      for (std::uint32_t o = 0; o < count; ++o) t[4 + o] = r.Map(chain[first + o].state);
+      ir::GdnOwnersStepParams sp = step_params;
+      sp.owners = count;
+      const TensorId out =
+          bb.Fused(FusedKind::kGdnOwnersStep, std::span(t).first(4 + count), sp)[0];
+      attn = attn.valid() ? bb.Concat(attn, out, 2) : out;
+    }
+    if (joined.valid()) r.Set(joined, attn);
   };
   return b.Finish({{place, 0}}, std::move(emit));
 }

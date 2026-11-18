@@ -9758,6 +9758,13 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 28, 4, 0.0F, true, 1280, 4));  // GQA 7
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 2, 64, 8, 0.0F, true, 1280, 4));  // two rows
   EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 64, 8, 0.0F, true, 1280, 4));  // D256
+  // Qwen3.8-27B's D256 24 over 4 (Q35-C5): to 4 owners and 4,096 cells.
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 4096, 4));
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 2));
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 8192, 4));
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 24, 4, 0.0F, true, 1024, 5));
+  EXPECT_TRUE(kg::OwnerCommonGroupedDecode(256, 256, 1, 24, 4, 0.0F));
+  EXPECT_FALSE(kg::OwnerCommonGroupedDecode(256, 256, 1, 8, 1, 0.0F));  // E2B keeps group-one
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4096, 4));
   EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4352, 4));  // long reads
   EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 8));

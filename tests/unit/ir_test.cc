@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <initializer_list>
 #include <limits>
@@ -817,6 +818,100 @@ TEST(IrTest, FusedArityKeepsOptionalHolesAndConditionalStores) {
       }
     }
   }
+}
+
+// The owner cohorts' kinds (kGdnOwnersConv, kGdnOwnersStep): each owner's
+// history or state a source written in place regardless of the outputs,
+// the joined output's shape, the owner count its sources', and their
+// decompositions (each owner's per-owner chain) expand fully.
+TEST(IrTest, GdnOwnerCohortsInferValidateAndWriteEveryOwnersState) {
+  const auto* conv_traits = Traits(Fused(FusedKind::kGdnOwnersConv));
+  const auto* step_traits = Traits(Fused(FusedKind::kGdnOwnersStep));
+  ASSERT_NE(conv_traits, nullptr);
+  ASSERT_NE(step_traits, nullptr);
+  EXPECT_EQ(conv_traits->written_sources, 0x7F8U);
+  EXPECT_EQ(step_traits->written_sources, 0x7F0U);
+  EXPECT_EQ(conv_traits->max_sources, kMaxSources);
+  EXPECT_EQ(step_traits->max_sources, kMaxSources);
+  // Three owners of two rows; heads of 2, one key head, two value heads.
+  constexpr std::uint64_t kOwners = 3, kN = 2, kC = 8, kHv = 2;
+  const GdnOwnersConvParams conv_p{
+      .conv = {.eps = 1e-6F, .scale = 0.5F, .qk_channels = 4, .head = 2}, .owners = kOwners};
+  for (const bool grouped : {false, true}) {
+    Builder b;
+    const auto rows = b.Input(F32({kC, kOwners * kN}));
+    const auto w = b.Input(F32({4, kC}));
+    const auto slot = b.Input(I32({1}));
+    std::vector<TensorId> conv_src{rows, w, slot};
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      conv_src.push_back(b.State(F32({3 * kC, 1}),
+                                 StateRef{.tensor = 0, .segment = static_cast<std::uint8_t>(o)}));
+    }
+    const auto conv = b.Fused(FusedKind::kGdnOwnersConv, conv_src, conv_p);
+    ASSERT_TRUE(b.ok()) << b.error()->detail;
+    ASSERT_EQ(conv.n, 1);
+    EXPECT_EQ(b.tensor(conv[0]).shape().ne, ShapeOf({kC, kOwners * kN}).ne);
+    const auto g = b.Input(F32({1, kHv, kOwners * kN, 1}));
+    const auto beta = b.Input(F32({1, kHv, kOwners * kN, 1}));
+    std::vector<TensorId> step_src{conv[0], g, beta, slot};
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      step_src.push_back(b.State(F32({2 * 2 * kHv, 1}),
+                                 StateRef{.tensor = 1, .segment = static_cast<std::uint8_t>(o)}));
+    }
+    const auto attn = b.Fused(
+        FusedKind::kGdnOwnersStep, step_src,
+        GdnOwnersStepParams{.owners = kOwners, .k_heads = 1, .head = 2, .grouped = grouped});
+    ASSERT_TRUE(b.ok()) << b.error()->detail;
+    ASSERT_EQ(attn.n, 1);
+    EXPECT_EQ(b.tensor(attn[0]).shape().ne, ShapeOf({2, kHv, kOwners * kN, 1}).ne);
+    b.Output(attn[0]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+    std::vector<std::size_t> conv_writes, step_writes;
+    for (const Node& n : graph->nodes()) {
+      if (n.key == Fused(FusedKind::kGdnOwnersConv))
+        ForEachWrittenSource(n, [&](std::size_t s) { conv_writes.push_back(s); });
+      if (n.key == Fused(FusedKind::kGdnOwnersStep))
+        ForEachWrittenSource(n, [&](std::size_t s) { step_writes.push_back(s); });
+    }
+    EXPECT_EQ(conv_writes, (std::vector<std::size_t>{3, 4, 5}));
+    EXPECT_EQ(step_writes, (std::vector<std::size_t>{4, 5, 6}));
+    auto expanded = Expand(*graph, true);
+    ASSERT_TRUE(expanded.has_value()) << expanded.error().detail;
+    std::size_t stores = 0;
+    for (const Node& n : expanded->nodes()) {
+      EXPECT_FALSE(HasDecomposition(n.key)) << OpKeyName(n.key);
+      stores += n.key == Primitive(Op::kCacheStore) ? 1U : 0U;
+    }
+    EXPECT_EQ(stores, 2 * kOwners);  // each owner's history and state
+  }
+  // Refused: an owner count other than its sources', a non-canonical flag,
+  // reserved bytes, a non-positive eps.
+  const auto refused = [](auto params, FusedKind kind, std::size_t owners, std::size_t fixed,
+                          GraphError want) {
+    Builder b;
+    std::vector<TensorId> src;
+    for (std::size_t i = 0; i < fixed; ++i) src.push_back(b.Input(F32({8, 2})));
+    for (std::size_t o = 0; o < owners; ++o)
+      src.push_back(
+          b.State(F32({24, 1}), StateRef{.tensor = 0, .segment = static_cast<std::uint8_t>(o)}));
+    b.Fused(kind, src, params);
+    EXPECT_EQ(ErrorOf(b), want);
+  };
+  refused(GdnOwnersConvParams{.conv = conv_p.conv, .owners = 2}, FusedKind::kGdnOwnersConv, 3, 3,
+          GraphError::kArity);
+  refused(GdnOwnersConvParams{.conv = {.eps = 0.0F, .qk_channels = 4, .head = 2}, .owners = 3},
+          FusedKind::kGdnOwnersConv, 3, 3, GraphError::kParams);
+  refused(GdnOwnersStepParams{.owners = 2, .k_heads = 1, .head = 2}, FusedKind::kGdnOwnersStep, 3,
+          4, GraphError::kArity);
+  GdnOwnersStepParams flag{.owners = 3, .k_heads = 1, .head = 2};
+  std::memset(reinterpret_cast<char*>(&flag) + 12, 2, 1);
+  refused(flag, FusedKind::kGdnOwnersStep, 3, 4, GraphError::kParams);
+  GdnOwnersStepParams reserved{.owners = 3, .k_heads = 1, .head = 2};
+  reserved.reserved[1] = 1;
+  refused(reserved, FusedKind::kGdnOwnersStep, 3, 4, GraphError::kParams);
+  refused(GdnOwnersStepParams{.owners = 3, .k_heads = 0, .head = 2}, FusedKind::kGdnOwnersStep, 3,
+          4, GraphError::kParams);
 }
 
 TEST(IrTest, TraitWritesFollowPresentOutputsAndIgnoreStructuralViews) {

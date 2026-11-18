@@ -429,6 +429,15 @@ constexpr std::array<Rule, 3> kGdnConvRules = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kGdnOwnersConvRules = {
+    {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kGdnOwnersStepRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kSsmConvRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense}}};
@@ -1506,7 +1515,10 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   if (a.sinks) {
     const auto* sinks = Operand(q, static_cast<std::uint8_t>(2 + (2 * p->owners)));
     // Decode rows only: the multirow (prompt) tiles with sinks are not qualified.
-    if (!shape.mma_compiled || rows != 1 || sinks == nullptr || sinks->encoding != Encoding::kF32 ||
+    if (!shape.mma_compiled || rows != 1 || sinks == nullptr ||
+        (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, a.softcap) &&
+         !OwnerCommonGroupedWhole(q_heads, kv_heads)) ||
+        sinks->encoding != Encoding::kF32 ||
         sinks->layout != Layout::kDense ||
         sinks->ne != std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(q_heads), 1, 1, 1} ||
         !KnownAligned(*sinks, 4) || !NativePacked(*sinks, 4))
@@ -2647,6 +2659,84 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
   }
   return true;
 }
+// An owner cohort's in-place states (operands `first` on, `owners` of
+// them, the last): F32 of `elements` each, packed where described.
+bool OwnerStates(const ex::CapabilityQuery& q, std::uint8_t first, std::uint32_t owners,
+                 std::uint64_t elements) {
+  if (owners == 0 || owners > ir::kGdnOwnersMax ||
+      Has(q, static_cast<std::uint8_t>(first + owners)))
+    return false;
+  for (std::uint32_t o = 0; o < owners; ++o) {
+    const auto* s = Operand(q, static_cast<std::uint8_t>(first + o));
+    if (!s || s->encoding != Encoding::kF32 || s->layout != Layout::kDense) return false;
+    std::uint64_t count = 1;
+    for (const auto dim : s->ne) {
+      if (dim == 0 || __builtin_mul_overflow(count, dim, &count)) return false;
+    }
+    if (count != elements || (s->memory && !PackedOf(s, 4))) return false;
+  }
+  return true;
+}
+
+// llmp.gdn.owners_conv: llmp.gdn.conv's shapes (heads of 128, 4 taps) for
+// 1 to kGdnOwnersMax owners of equal rows, each history written in place.
+bool AcceptsGdnOwnersConv(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::GdnOwnersConvParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* weight = Operand(q, 1);
+  const auto* idx = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || !x || !weight || !idx || !out || Has(q, kOut + 1)) return false;
+  const auto& c = p->conv;
+  if (c.head != 128 || c.eps < 0.0F || !std::isfinite(c.eps) || !std::isfinite(c.scale) ||
+      p->owners == 0)
+    return false;
+  const std::uint64_t channels = x->ne[0], total = x->ne[1];
+  std::uint64_t items = 0;
+  if (channels == 0 || channels % 128 != 0 || c.qk_channels % 128 != 0 ||
+      c.qk_channels > channels || total == 0 || total % p->owners != 0 || x->ne[2] != 1 ||
+      x->ne[3] != 1 || __builtin_mul_overflow(channels, total, &items) ||
+      items > static_cast<std::uint64_t>(INT32_MAX))
+    return false;
+  if ((idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
+      !ShapedOperand(q, 1, {4, channels, 1, 1}) || !ShapedOperand(q, kOut, {channels, total, 1, 1}))
+    return false;
+  for (const auto* op : {x, weight, out}) {
+    if (op->memory && !PackedOf(op, op->encoding == Encoding::kBF16 ? 2U : 4U)) return false;
+  }
+  return OwnerStates(q, 3, p->owners, 3 * channels);
+}
+
+// llmp.gdn.owners_step: llmp.gdn.step's shapes (heads of 128, at most
+// kGatedDeltaNetLanesTokens tokens an owner) over the joined convolution,
+// 1 to kGdnOwnersMax owners, each state written in place.
+bool AcceptsGdnOwnersStep(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::GdnOwnersStepParams>(q);
+  const auto* conv = Operand(q, 0);
+  const auto* g = Operand(q, 1);
+  const auto* beta = Operand(q, 2);
+  const auto* idx = Operand(q, 3);
+  const auto* out = Operand(q, kOut);
+  if (!p || !conv || !g || !beta || !idx || !out || Has(q, kOut + 1) || p->head != 128 ||
+      p->k_heads == 0 || p->owners == 0)
+    return false;
+  const std::uint64_t heads = g->ne[1], total = conv->ne[1], hk = p->k_heads;
+  if (heads == 0 || heads > 65535 || heads % hk != 0 || total == 0 || total % p->owners != 0 ||
+      total / p->owners > static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens) ||
+      !ShapedOperand(q, 0, {((2 * hk) + heads) * 128, total, 1, 1}) ||
+      !ShapedOperand(q, 1, {1, heads, total, 1}) || !ShapedOperand(q, 2, {1, heads, total, 1}) ||
+      !ShapedOperand(q, kOut, {128, heads, total, 1}) ||
+      conv->ne[0] * total > static_cast<std::uint64_t>(INT32_MAX) ||
+      (idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64))
+    return false;
+  for (const auto* op : {conv, g, beta, out}) {
+    if (op->memory && !PackedOf(op, 4)) return false;
+  }
+  return OwnerStates(q, 4, p->owners, 128ULL * 128ULL * heads);
+}
+
 bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GdnHistoryParams>(q);
   const auto* x = Operand(q, 0);
@@ -4749,6 +4839,14 @@ const std::array kEntries = {
           "; positive representable F32/BF16 rows and U32 taps; old history for short chunks"},
     Entry{kGdnStepName, Cap(F(FusedKind::kGdnStep), kGatedDeltaStepRules, &AcceptsGdnStep, false),
           "; selectable for the build's SASS architectures: heads of 128, up to 16 tokens"},
+    Entry{kGdnOwnersConvName,
+          Cap(F(FusedKind::kGdnOwnersConv), kGdnOwnersConvRules, &AcceptsGdnOwnersConv, true),
+          "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, 1 to 7 "
+          "owners of equal rows"},
+    Entry{kGdnOwnersStepName,
+          Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, false),
+          "; selectable for the build's SASS architectures: heads of 128, 1 to 7 owners of up to "
+          "16 tokens"},
     Entry{kGdnGatesName, Cap(F(FusedKind::kGdnGates), kHcNormRules, &AcceptsGdnGates, true),
           "; selectable for the build's SASS architectures: positive heads/rows, representable F32 "
           "planes"},

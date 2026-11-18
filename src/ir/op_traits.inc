@@ -377,6 +377,23 @@ LLMP_FUSED(kGdnStep, "gdn_step", sizeof(GdnStepParams), 6, 7, InferFused, Valida
 // H, T, 1].
 LLMP_FUSED(kGdnGates, "gdn_gates", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeGdnGates, kDecomposition, 0, -1, -1)
+// (rows [C, O · n], w [K, C], idx [1], hist_0 .. hist_{O-1} [(K - 1) · C]):
+// GdnOwnersConvParams: an owner cohort's convolutions, owner o's rows the
+// columns o · n .. o · n + n - 1: [C, O · n], each owner's columns its
+// kGdnConv(rows, hist_o, w); and each history written in place with its
+// owner's next history (kGdnHistory's, stored at idx as the per-owner
+// chain's cache store). At most kGdnOwnersMax owners.
+LLMP_FUSED(kGdnOwnersConv, "gdn_owners_conv", sizeof(GdnOwnersConvParams), 4, 11, InferFused,
+           ValidateGdnOwnersConv, kFixed, kWhole, true, DecomposeGdnOwnersConv, kDecomposition,
+           0x7F8, -1, -1)
+// (conv [C, O · n], g [1, H, O · n], beta [1, H, O · n], idx [1], state_0 ..
+// state_{O-1} [S]): GdnOwnersStepParams: an owner cohort's recurrences over
+// kGdnOwnersConv's output (q at channel 0, k at k_heads · head, v at 2 ·
+// k_heads · head): [head, H, O · n, 1], owner o's rows at o · n, each its
+// kGdnStep (write) over state_o, every state written in place.
+LLMP_FUSED(kGdnOwnersStep, "gdn_owners_step", sizeof(GdnOwnersStepParams), 5, 11, InferFused,
+           ValidateGdnOwnersStep, kFixed, kWhole, true, DecomposeGdnOwnersStep, kDecomposition,
+           0x7F0, -1, -1)
 // (attn [d · H, T], q [2 · d · H, T]): HeadGateParams: attn times
 // sigmoid of each head's gate (q's second d of each head's 2 · d).
 LLMP_FUSED(kHeadGate, "head_gate", sizeof(HeadGateParams), 2, 2, InferFused, ValidateNone, kFixed,
@@ -549,5 +566,5 @@ LLMP_FUSED(kPrepareI16, "prepare_i16", 0, 1, 1, InferPrepareI16, ValidateNone, k
 // (Q8_0 weight, raw F32 input, prepared payload). Raw input remains a read
 // dependency for fallback. ProductParams must seal block32_i16_f32 arithmetic.
 LLMP_FUSED(kPreparedI16Product, "prepared_i16_product", sizeof(ProductParams), 3, 3,
-           InferPreparedI16Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone,
-           0, -1, -1)
+           InferPreparedI16Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
+           -1, -1)

@@ -1,0 +1,19 @@
+{
+  "slice": "Q35-C5",
+  "written": "2026-11-18, before the A/B runs it governs",
+  "change": "gdn_owners (round-1 pattern): each GDN layer's per-owner decode chain (llmp.gdn.conv, .history, the history store, key-grouped repeats, llmp.gdn.step, the owners' concat chain) becomes llmp.gdn.owners_conv + llmp.gdn.owners_step for all owners (n == 1 rows an owner). Bit-identical per owner (exact invariant, Qwen38FastTest.GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit); no arithmetic change, so no quality gate is owed beyond equal dumps.",
+  "arms": "old: refbuild of main 7bc73bf5 (spark-native); new: this tree's spark-native build. Both on spark.",
+  "measurement": "../m35-q35c4/run.sh batch 1,2,4 (bench.py batch, 1,024-ID prompts, 128 tokens) per key q38-27b-nvfp4, q38-27b-fp8, q38-27b-exl3-4; 3 runs per arm, arms alternated (old,new,new,old,old,new), page cache dropped per arm; median decode tok/s per cell. Regression cell: Qwen3.8 Flash Next (speed_gate.py run, as Q35-C4), 3 alternated blocks.",
+  "decision": {
+    "speed_only_rule": "Rule 11: the fusion runs only where it wins. Per (key, cell): win = new median >= 1.05x old median, or new's 3-run range disjoint above old's.",
+    "neutral": "Ranges overlapping and |ratio - 1| < 1.05: kept only under the paper-cut clause if no cell of that owner count regresses (new max below old min counts as a regression).",
+    "regression": "Any cell with new's range disjoint below old's: restrict the match (owner count or n) so that cell keeps the per-owner path, then re-measure that cell.",
+    "gate": "D-085 C4 line vs same-day reference (vLLM v0.33.0 for nvfp4/fp8, ExLlamaV3 v1.6.6 for exl3-4): ratio >= 0.909. A miss keeps the item open with its numbers (rule 11); the gain still lands under the decision above."
+  },
+  "restriction_after_run1": "Run 1 (job q35c5-ab, O >= 1): NVFP4 C1 new range 11.53-11.56 below old 11.57-11.67 (regression by this prereg); no key won at C1. The match is restricted to several owners (O >= 2, n == 1) and all three keys re-measured (run 2) as the landing arms.",
+  "lever2": {
+    "change": "owner_attention common kernel: the 8-head grouped tile at D256 for GQA > 4 (OwnerCommonGroupedDecode), served plans unchanged (OwnerCommonScaledPays still kd 128 only).",
+    "measurement": "llmp_attention_precision owners --cases clef-d256-gqa6 (qwen35's D256, 24/4, scale 0.0625), seqs 1024..8192 at 2 and 4 owners, 7 repeats, spark --gpu",
+    "decision": "Widen OwnerCommonScaledPays to kd 256 / GQA > 4 only for the owner counts and cell ranges where the fused node is >= 1.05x per-owner by medians with disjoint ranges and within the benchmark's FP64 error of per-owner; then confirm end to end with run.sh batch C2/C4 (no regression beyond range). Otherwise the patch's tile change stays unused (or is dropped) and attention stays per owner, recorded as open."
+  }
+}

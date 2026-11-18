@@ -342,6 +342,10 @@ class Qwen38FastTest : public ::testing::Test {
           return kg::kGdnGatesName;
         case kg::LlmpOp::kGdnStep:
           return kg::kGdnStepName;
+        case kg::LlmpOp::kGdnOwnersConv:
+          return kg::kGdnOwnersConvName;
+        case kg::LlmpOp::kGdnOwnersStep:
+          return kg::kGdnOwnersStepName;
         case kg::LlmpOp::kQsaPrep:
           return kg::QsaStreaming(node) ? kg::kQsaPrepStreamingName : kg::kQsaPrepName;
         case kg::LlmpOp::kQsaGateQuantize:
@@ -1418,6 +1422,149 @@ TEST_F(Qwen38FastTest, GatedDeltaNetTakesBf16RowsAndQuantizesItsGate) {
     }
     ExpectNear(Download(gated), want, 1e-11, "gated norm, BF16 gate");
     ExpectQuantized(Download<std::uint8_t>(gated8), want, d * heads, t, "gated norm into MXFP8");
+  }
+}
+
+// The owner cohort's kernels (llmp.gdn.owners_conv, llmp.gdn.owners_step)
+// against the per-owner ones each owner ran alone: every owner's
+// convolution and attention rows, next history and next state bit for bit
+// (no owner reads another's, each reproducible whatever the cohort), for
+// key-grouped and tiled value heads, 1, 2, 3 and 5 rows an owner, F32 and
+// BF16 rows, and cohorts past one node's kGdnOwnersMax (consecutive groups).
+TEST_F(Qwen38FastTest, GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit) {
+  constexpr std::int64_t d = 128;
+  constexpr std::int64_t hk = 2;
+  constexpr std::int64_t hv = 4;
+  constexpr std::int64_t ch = ((2 * hk) + hv) * d;
+  constexpr std::int64_t qk = 2 * hk * d;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+  const float eps = kEps / static_cast<float>(d);
+  const auto weight_h = Normal(61, static_cast<std::size_t>(4 * ch), 0.5f);
+  std::uint64_t seed = 100;
+  for (const std::int64_t owners : {1, 2, 4, 5, 9}) {
+    for (const std::int64_t n : {1, 2, 3, 5}) {
+      for (const bool grouped : {false, true}) {
+        for (const bool bf16 : {false, true}) {
+          SCOPED_TRACE(std::format("{} owners, {} rows, {}, {}", owners, n,
+                                   grouped ? "grouped" : "tiled", bf16 ? "BF16" : "F32"));
+          arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
+          const std::int64_t total = owners * n;
+          auto rows_f = Normal(seed++, static_cast<std::size_t>(ch * total));
+          const auto rows_b = ToBf16(rows_f);
+          if (bf16) std::ranges::transform(rows_b, rows_f.begin(), FromBf16);
+          auto g_h = Normal(seed++, static_cast<std::size_t>(hv * total), 0.5f);
+          for (float& v : g_h) v = -std::abs(v);
+          auto beta_h = Normal(seed++, static_cast<std::size_t>(hv * total));
+          for (float& v : beta_h) v = static_cast<float>(Sigmoid(v));
+          std::vector<std::vector<float>> hist_h, state_h;
+          for (std::int64_t o = 0; o < owners; ++o) {
+            hist_h.push_back(Normal(seed++, static_cast<std::size_t>(3 * ch)));
+            state_h.push_back(Normal(seed++, static_cast<std::size_t>(d * d * hv), 0.1f));
+          }
+          ggml_tensor* weight = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, ch), weight_h);
+          const auto slice = [](const std::vector<float>& v, std::int64_t row, std::int64_t from,
+                                std::int64_t count) {
+            return std::vector<float>(v.begin() + (from * row), v.begin() + ((from + count) * row));
+          };
+          const auto rows_leaf = [&](std::int64_t from, std::int64_t count) {
+            if (bf16) {
+              const std::vector<std::uint16_t> b(rows_b.begin() + (from * ch),
+                                                 rows_b.begin() + ((from + count) * ch));
+              return Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, ch, count), b);
+            }
+            return Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, ch, count),
+                        slice(rows_f, ch, from, count));
+          };
+          // The cohort, in groups of at most kGdnOwnersMax owners.
+          std::vector<ggml_tensor*> histories, states, convs, attns;
+          for (std::int64_t o = 0; o < owners; ++o) {
+            histories.push_back(Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3 * ch),
+                                     hist_h[static_cast<std::size_t>(o)]));
+            states.push_back(Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, d, hv),
+                                  state_h[static_cast<std::size_t>(o)]));
+          }
+          for (std::int64_t first = 0; first < owners; first += kg::kGdnOwnersMax) {
+            const std::int64_t count = std::min<std::int64_t>(kg::kGdnOwnersMax, owners - first);
+            ggml_tensor* x = rows_leaf(first * n, count * n);
+            ggml_tensor* conv =
+                kg::GdnOwnersConv(c(), x, weight,
+                                  std::span(histories).subspan(static_cast<std::size_t>(first),
+                                                               static_cast<std::size_t>(count)),
+                                  qk, d, eps, scale);
+            ASSERT_NE(conv, nullptr);
+            ggml_tensor* g = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, count * n),
+                                  slice(g_h, hv, first * n, count * n));
+            ggml_tensor* beta = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, count * n),
+                                     slice(beta_h, hv, first * n, count * n));
+            ggml_tensor* attn =
+                kg::GdnOwnersStep(c(), conv, g, beta,
+                                  std::span(states).subspan(static_cast<std::size_t>(first),
+                                                            static_cast<std::size_t>(count)),
+                                  hk, grouped);
+            ASSERT_NE(attn, nullptr);
+            convs.push_back(conv);
+            attns.push_back(attn);
+          }
+          Run(attns);
+          for (std::size_t i = 0; i < attns.size(); ++i) {
+            EXPECT_TRUE(kg::CheckGdnOwnersConv(convs[i]));
+            EXPECT_TRUE(kg::CheckGdnOwnersStep(attns[i]));
+          }
+          // Each owner alone through the per-owner kernels.
+          for (std::int64_t o = 0; o < owners; ++o) {
+            SCOPED_TRACE(std::format("owner {}", o));
+            ggml_tensor* rows = rows_leaf(o * n, n);
+            ggml_tensor* hist = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3 * ch),
+                                     hist_h[static_cast<std::size_t>(o)]);
+            ggml_tensor* conv = kg::GdnConv(c(), rows, hist, weight, qk, d, eps, scale);
+            ggml_tensor* next = kg::GdnHistory(c(), rows, 3, n < 3 ? hist : nullptr);
+            Run({conv, next});
+            const auto conv_h = Download(conv);
+            const std::int64_t group = o / kg::kGdnOwnersMax;
+            const std::int64_t at = o % kg::kGdnOwnersMax;
+            const auto joined = Download(convs[static_cast<std::size_t>(group)]);
+            EXPECT_TRUE(std::equal(conv_h.begin(), conv_h.end(), joined.begin() + (at * n * ch)));
+            EXPECT_EQ(Download(histories[static_cast<std::size_t>(o)]), Download(next));
+            // q and k as the graph hands them to llmp.gdn.step: a key head
+            // a value head (repeated in place when grouped), or the key heads.
+            const std::int64_t qh = grouped ? hv : hk;
+            std::vector<float> q_h(static_cast<std::size_t>(d * qh * n));
+            std::vector<float> k_h(q_h.size());
+            std::vector<float> v_h(static_cast<std::size_t>(d * hv * n));
+            for (std::int64_t t = 0; t < n; ++t) {
+              for (std::int64_t h = 0; h < qh; ++h) {
+                const std::int64_t key = grouped ? h / (hv / hk) : h;
+                for (std::int64_t i = 0; i < d; ++i) {
+                  const auto to = static_cast<std::size_t>((((t * qh) + h) * d) + i);
+                  q_h[to] = conv_h[static_cast<std::size_t>((t * ch) + (key * d) + i)];
+                  k_h[to] = conv_h[static_cast<std::size_t>((t * ch) + (hk * d) + (key * d) + i)];
+                }
+              }
+              for (std::int64_t i = 0; i < hv * d; ++i) {
+                v_h[static_cast<std::size_t>((t * hv * d) + i)] =
+                    conv_h[static_cast<std::size_t>((t * ch) + qk + i)];
+              }
+            }
+            ggml_tensor* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, qh, n), q_h);
+            ggml_tensor* k = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, qh, n), k_h);
+            ggml_tensor* v = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, hv, n), v_h);
+            ggml_tensor* g =
+                Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, n), slice(g_h, hv, o * n, n));
+            ggml_tensor* beta =
+                Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, n), slice(beta_h, hv, o * n, n));
+            ggml_tensor* state = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, d, hv),
+                                      state_h[static_cast<std::size_t>(o)]);
+            ggml_tensor* attn = kg::GdnStep(c(), q, k, v, g, beta, state, true);
+            Run({attn});
+            const auto attn_h = Download(attn);
+            const auto cohort = Download(attns[static_cast<std::size_t>(group)]);
+            EXPECT_TRUE(
+                std::equal(attn_h.begin(), attn_h.end(), cohort.begin() + (at * n * hv * d)));
+            EXPECT_EQ(Download(states[static_cast<std::size_t>(o)]), Download(state));
+          }
+        }
+      }
+    }
   }
 }
 

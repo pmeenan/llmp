@@ -756,6 +756,29 @@ struct GdnStepParams {
   std::array<std::uint8_t, 3> reserved{};
 };
 
+// The owner cohort's convolution (kGdnOwnersConv): each owner's kGdnConv
+// with `conv`'s parameters, over `owners` owners of equal rows.
+struct GdnOwnersConvParams {
+  GdnConvParams conv{};
+  std::uint32_t owners = 0;
+};
+
+// The owner cohort's recurrence (kGdnOwnersStep): `owners` owners, the
+// convolution's `k_heads` key heads of `head` channels; with `grouped`
+// value head h reads key head h / (v_heads / k_heads) (the checkpoint's
+// key-grouped order), else h % k_heads (tiled).
+struct GdnOwnersStepParams {
+  std::uint32_t owners = 0;
+  std::uint32_t k_heads = 0;
+  std::uint32_t head = 0;
+  bool grouped = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
+// The most owners one cohort node takes: its fixed sources (kGdnOwnersStep's
+// four) and a state each within kMaxSources (graph.h).
+inline constexpr std::uint32_t kGdnOwnersMax = 7;
+
 struct HeadGateParams {
   std::uint32_t head = 0;
 };
@@ -823,6 +846,7 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<OwnerAttnParams> && kIsParams<HcNormPostParams> && kIsParams<DupUpParams> &&
               kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<GdnConvParams> &&
               kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> &&
+              kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
               kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> &&
               kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
               kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> &&
@@ -832,7 +856,9 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
-              sizeof(GdnStepParams) == 4 && sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
+              sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
+              sizeof(GdnOwnersStepParams) == 16 &&
+              sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);
 static_assert(sizeof(SinkhornPreParams) == 16 && sizeof(SpatialNormParams) == 12 &&

@@ -1290,7 +1290,8 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(qwen38_fast_test PRIVATE llmp_kernel_set llmp_ggml_kernels llmp_cuda_device_memory
                                                llmp_device_runtime llmp_engine_core llmp_platform)
-  llmp_gpu_gtest(qwen38_fast_test)
+  llmp_gpu_gtest(qwen38_fast_test
+                 DISCRETE Qwen38FastTest.GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit)
 
   # Real native construction funders, failure teardown and retained-plan transfer.
   add_executable(ggml_step_program_gpu_test ggml_step_program_gpu_test.cc)

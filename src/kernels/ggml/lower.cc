@@ -65,6 +65,8 @@
 
 namespace llmp::kernels::ggml {
 
+static_assert(kGdnOwnersMax == static_cast<int>(ir::kGdnOwnersMax));
+
 std::vector<execution::Choice> GraphPlan::Choices() const {
   std::vector<execution::Choice> choices;
   choices.reserve(steps.size());
@@ -4408,6 +4410,8 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnConv:
     case FusedKind::kGdnHistory:
     case FusedKind::kGdnStep:
+    case FusedKind::kGdnOwnersConv:
+    case FusedKind::kGdnOwnersStep:
     case FusedKind::kGdnGates:
     case FusedKind::kNormGate:
     case FusedKind::kHeadGate:
@@ -5284,6 +5288,36 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         set(1, src(5));
         stores_[src(5)] = t;
       }
+      return {};
+    }
+    case FusedKind::kGdnOwnersConv: {
+      // Each owner's history is written in place (the per-owner chain's
+      // store): it is the latest store into that leaf.
+      const auto p = n.Params<ir::GdnOwnersConvParams>();
+      const std::size_t owners = n.nsrc - 3;
+      std::array<ggml_tensor*, ir::kGdnOwnersMax> histories{};
+      if (owners == 0 || owners > histories.size()) return Refused("an owner cohort of 1 to 7");
+      for (std::size_t o = 0; o < owners; ++o) histories[o] = src(3 + o);
+      ggml_tensor* t = GdnOwnersConv(c_, src(0), src(1), std::span(histories).first(owners),
+                                     p.conv.qk_channels, p.conv.head, p.conv.eps, p.conv.scale);
+      if (!t) return Refused("an owner cohort's convolution beyond its node");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[histories[o]] = t;
+      return {};
+    }
+    case FusedKind::kGdnOwnersStep: {
+      const auto p = n.Params<ir::GdnOwnersStepParams>();
+      const std::size_t owners = n.nsrc - 4;
+      std::array<ggml_tensor*, ir::kGdnOwnersMax> states{};
+      if (owners == 0 || owners > states.size()) return Refused("an owner cohort of 1 to 7");
+      for (std::size_t o = 0; o < owners; ++o) states[o] = src(4 + o);
+      ggml_tensor* t = GdnOwnersStep(c_, src(0), src(1), src(2), std::span(states).first(owners),
+                                     p.k_heads, p.grouped);
+      if (!t) return Refused("an owner cohort's recurrence beyond its node");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[states[o]] = t;
       return {};
     }
     case FusedKind::kGdnGates: {
@@ -6228,6 +6262,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kGdnStep:
             valid = CheckGdnStep(node);
+            break;
+          case LlmpOp::kGdnOwnersConv:
+            valid = CheckGdnOwnersConv(node);
+            break;
+          case LlmpOp::kGdnOwnersStep:
+            valid = CheckGdnOwnersStep(node);
             break;
           case LlmpOp::kSsmScan:
             valid = CheckSsmScan(node);

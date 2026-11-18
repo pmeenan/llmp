@@ -341,28 +341,26 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
 // __restrict__: llmp.gdn.step passes the same state for both (each lane
 // reads its rows into registers before any is written, and writes only
 // its own).
-template <int kColumns, int kSk = 128>
-__global__ void __launch_bounds__(128)
-    GdnColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
-                     const float* __restrict__ v, const float* __restrict__ g,
-                     const float* __restrict__ beta, const float* state_in, float* __restrict__ dst,
-                     float* state_out, int heads, int qk_heads, int tokens, int sv,
-                     std::int64_t sq1, std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
-                     std::int64_t sb1, std::int64_t sb2, float scale) {
-  // A programmatic dependent after it (the next product) may launch now and
-  // fetch its weights; it waits for this kernel before reading its output.
-  ggml_cuda_pdl_lc();
+// The recurrence of value head h (reading key head hq) over one sequence:
+// GdnColumnsKernel's body, which GdnOwnersStepKernel shares (one owner's
+// sequence a block's z), so that both compute the same arithmetic.
+template <int kColumns, int kSk>
+__device__ __forceinline__ void GdnColumns(const float* __restrict__ q, const float* __restrict__ k,
+                                           const float* __restrict__ v, const float* __restrict__ g,
+                                           const float* __restrict__ beta, const float* state_in,
+                                           float* __restrict__ dst, float* state_out, int h, int hq,
+                                           int heads, int tokens, int sv, std::int64_t sq1,
+                                           std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
+                                           std::int64_t sb1, std::int64_t sb2, float scale) {
   constexpr int kLanes = 32 / kColumns;  // lanes_per_col
   constexpr int kRows = kSk / kLanes;    // rows_per_lane
   static_assert(32 % kColumns == 0 && kSk % kLanes == 0);
   const int lane = static_cast<int>(threadIdx.x);
   const int lane_in_col = lane % kLanes;
-  const int h = static_cast<int>(blockIdx.x);
   const int col =
       ((((static_cast<int>(blockIdx.y) * blockDim.y) + static_cast<int>(threadIdx.y)) * kColumns) +
        (lane / kLanes));
   const bool live = col < sv;
-  const int hq = h % qk_heads;
   float s[kRows];
   const float* s0 = state_in + (static_cast<std::int64_t>(h) * kSk * sv);
 #pragma unroll
@@ -444,6 +442,54 @@ __global__ void __launch_bounds__(128)
   for (int r = 0; r < kRows; ++r) {
     s1[(static_cast<std::int64_t>(col) * kSk) + (r * kLanes) + lane_in_col] = s[r];
   }
+}
+
+template <int kColumns, int kSk = 128>
+__global__ void __launch_bounds__(128)
+    GdnColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
+                     const float* __restrict__ v, const float* __restrict__ g,
+                     const float* __restrict__ beta, const float* state_in, float* __restrict__ dst,
+                     float* state_out, int heads, int qk_heads, int tokens, int sv,
+                     std::int64_t sq1, std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
+                     std::int64_t sb1, std::int64_t sb2, float scale) {
+  // A programmatic dependent after it (the next product) may launch now and
+  // fetch its weights; it waits for this kernel before reading its output.
+  ggml_cuda_pdl_lc();
+  const int h = static_cast<int>(blockIdx.x);
+  GdnColumns<kColumns, kSk>(q, k, v, g, beta, state_in, dst, state_out, h, h % qk_heads, heads,
+                            tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2, scale);
+}
+
+// An owner cohort's states (llmp.gdn.owners_step) or histories
+// (llmp.gdn.owners_conv), by value.
+struct GdnOwnerStates {
+  float* p[kGdnOwnersMax];
+};
+
+// llmp.gdn.owners_step: each owner's recurrence (blockIdx.z the owner) over
+// the joined convolution [channels, owners · n] (owner o's tokens at o · n;
+// q at channel 0, k at k_heads · 128, v at 2 · k_heads · 128), its gate and
+// beta rows, and its state in place: GdnColumnsKernel's arithmetic, value
+// head h reading key head h / (heads / k_heads) when `grouped` (the values
+// components/gdn.cc GroupedKeys' repeat copies), else h % k_heads.
+template <int kColumns>
+__global__ void __launch_bounds__(128)
+    GdnOwnersStepKernel(const float* __restrict__ conv, const float* __restrict__ g,
+                        const float* __restrict__ beta, GdnOwnerStates states,
+                        float* __restrict__ dst, int heads, int k_heads, bool grouped, int n,
+                        int channels, std::int64_t sb1, std::int64_t sb2, float scale) {
+  ggml_cuda_pdl_lc();
+  constexpr int kS = 128;
+  const int h = static_cast<int>(blockIdx.x);
+  const int o = static_cast<int>(blockIdx.z);
+  const int hq = grouped ? h / (heads / k_heads) : h % k_heads;
+  const float* q = conv + (static_cast<std::int64_t>(o) * n * channels);
+  const std::int64_t rows = static_cast<std::int64_t>(o) * n;
+  float* state = states.p[o];
+  GdnColumns<kColumns, kS>(q, q + (static_cast<std::int64_t>(k_heads) * kS),
+                           q + (2 * static_cast<std::int64_t>(k_heads) * kS), g + (rows * sb2),
+                           beta + (rows * sb2), state, dst + (rows * kS * heads), state, h, hq,
+                           heads, n, kS, kS, channels, kS, channels, sb1, sb2, scale);
 }
 
 template <int kColumns, int kMaxSk, bool kSsd>
@@ -849,6 +895,52 @@ __global__ void __launch_bounds__(128)
     y = Scale(s * v, scale, bias);
   }
   out[(static_cast<std::int64_t>(t) * channels) + c] = y;
+}
+
+// llmp.gdn.owners_conv: an owner cohort's convolutions, a head of an owner
+// a block (blockIdx.y the owner), a channel a thread over the owner's n
+// rows (columns o · n ..) with the window in registers: GdnConvKernel's
+// arithmetic for each row, then the owner's next history (GdnHistoryKernel's
+// last three of the history then the rows) over its history in place (each
+// thread reads its channel's taps before it writes them).
+template <typename T>
+__global__ void __launch_bounds__(128)
+    GdnOwnersConvKernel(const T* __restrict__ x, const float* __restrict__ weight,
+                        GdnOwnerStates histories, float* __restrict__ out, int channels,
+                        int qk_channels, int n, float eps, float scale, float bias) {
+  __shared__ __align__(16) float shared[128];
+  const int c = (static_cast<int>(blockIdx.x) * 128) + static_cast<int>(threadIdx.x);
+  const int o = static_cast<int>(blockIdx.y);
+  float* history = histories.p[o];
+  const std::int64_t first = static_cast<std::int64_t>(o) * n;
+  const float* w = weight + (c * 4);
+  float in[4];
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    in[j] = history[(c * 3) + j];
+  }
+  for (int t = 0; t < n; ++t) {
+    in[3] = Load(x + ((first + t) * channels) + c);
+    float sum = fmaf(in[0], w[0], 0.0f);
+    sum = fmaf(in[1], w[1], sum);
+    sum = fmaf(in[2], w[2], sum);
+    sum = fmaf(in[3], w[3], sum);
+    sum = sum + bias;
+    const float v = sum / (1.0f + expf(-sum));  // ggml_cuda_op_silu_single
+    float y = v;
+    if (static_cast<int>(blockIdx.x) * 128 < qk_channels) {  // a whole head: uniform
+      const float s = RowScale128(v, eps, shared);
+      y = Scale(s * v, scale, bias);
+    }
+    out[((first + t) * channels) + c] = y;
+    in[0] = in[1];
+    in[1] = in[2];
+    in[2] = in[3];
+  }
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    history[(c * 3) + j] = in[j];
+  }
 }
 
 // One 128-value head a warp: rms_norm_f32's scale in its float4 order
@@ -2115,6 +2207,57 @@ std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor
     } else {
       launch_with(static_cast<const float*>(x->data));
     }
+  });
+}
+
+std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckGdnOwnersConv(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const int owners = LlmpOpInt(node, 4);
+    GdnOwnerStates histories{};
+    for (int o = 0; o < owners; ++o) histories.p[o] = static_cast<float*>(node->src[2 + o]->data);
+    const dim3 grid(static_cast<unsigned>(x->ne[0] / 128), static_cast<unsigned>(owners));
+    const auto launch_with = [&](const auto* rows) {
+      GdnOwnersConvKernel<<<grid, 128, 0, context.stream()>>>(
+          rows, static_cast<const float*>(node->src[1]->data), histories,
+          static_cast<float*>(node->data), static_cast<int>(x->ne[0]), LlmpOpInt(node, 0),
+          static_cast<int>(x->ne[1] / owners), LlmpOpFloat(node, 2), LlmpOpFloat(node, 3), 0.0f);
+    };
+    if (x->type == GGML_TYPE_BF16) {
+      launch_with(static_cast<const nv_bfloat16*>(x->data));
+    } else {
+      launch_with(static_cast<const float*>(x->data));
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckGdnOwnersStep(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* conv = node->src[0];
+    const ggml_tensor* beta = node->src[2];
+    constexpr int kS = 128;
+    const int owners = LlmpOpInt(node, 0);
+    const int heads = static_cast<int>(node->src[1]->ne[1]);
+    GdnOwnerStates states{};
+    for (int o = 0; o < owners; ++o) states.p[o] = static_cast<float*>(node->src[3 + o]->data);
+    const auto f = [](std::size_t bytes) {
+      return static_cast<std::int64_t>(bytes / sizeof(float));
+    };
+    const dim3 block(32, 4);
+    const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns),
+                    static_cast<unsigned>(owners));
+    GdnOwnersStepKernel<kGdnColumns><<<grid, block, 0, context.stream()>>>(
+        static_cast<const float*>(conv->data), static_cast<const float*>(node->src[1]->data),
+        static_cast<const float*>(beta->data), states, static_cast<float*>(node->data), heads,
+        LlmpOpInt(node, 1), LlmpOpInt(node, 2) == 1, static_cast<int>(conv->ne[1] / owners),
+        static_cast<int>(conv->ne[0]), f(beta->nb[1]), f(beta->nb[2]),
+        1.0f / sqrtf(static_cast<float>(kS)));
   });
 }
 

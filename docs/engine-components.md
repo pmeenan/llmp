@@ -533,8 +533,13 @@ primitive ids). It is deterministic. The steps:
   `hc_fold_inputs` (a fold's prepared and rounded rows stand for the
   preparations and BF16 conversions of its result), `bf16_inputs`,
   `bf16_rows` (a product whose rows only a convolution or a gated norm
-  reads records them in BF16; its owners' views made again over them)
-  and `vecq_inputs`. An opt-in option, `owner_row_invariant`, makes a
+  reads records them in BF16; its owners' views made again over them),
+  `vecq_inputs` and `gdn_owners` (a decode's per-owner `gdn_conv` and
+  `gdn_step` chains of one layer, owners of equal rows, as the owner
+  cohort's two kernels: `llmp.gdn.owners_conv` writing every owner's
+  history and `llmp.gdn.owners_step` every owner's state, each owner's
+  arithmetic its per-owner kernels' bit for bit, at most seven owners a
+  node; a verify keeps the per-owner forms). An opt-in option, `owner_row_invariant`, makes a
   step of several owners compute each owner's rows as its lone step does
   (`StepPlan::owner_row_invariant`: today's Qwen3.8 waves; the lowering's
   forms below). Each new fused kind (`ir/op.h`: `kHcPrep` to

@@ -2710,6 +2710,15 @@ constexpr std::array kPatterns = {
             .match = &fusions::GdnNormGateMatch,
             .own_checks = true,
             .rewrite = &fusions::Rewrite},
+    // Round 1: a Gated DeltaNet layer's per-owner decode chains (gdn_conv's
+    // and gdn_step's) as the owner cohort's two kernels.
+    Pattern{.name = "gdn_owners",
+            .result = ir::Fused(FusedKind::kGdnOwnersStep),
+            .anchors = kFusedAnchors,
+            .match = &fusions::GdnOwnersMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 1},
     Pattern{.name = "interleaved_norm_rope",
             .result = ir::Fused(FusedKind::kRmsNormMulRope),
             .anchors = kRopeAnchors,

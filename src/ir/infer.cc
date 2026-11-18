@@ -1560,6 +1560,30 @@ Checked ValidateGdnStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 0));
   return Zero(c, 1, 3);
 }
+// The owner cohorts: an owner's history or state a source, within
+// kGdnOwnersMax, the convolution's parameters kGdnConv's.
+Checked ValidateGdnOwnersConv(const Ctx& c) {
+  const auto p = c.params<GdnOwnersConvParams>();
+  if (!(p.conv.eps > 0.0f) || !Finite(p.conv.eps) || !Finite(p.conv.scale)) {
+    return Fail(GraphError::kParams, c, "positive finite eps and finite scale");
+  }
+  if (p.owners == 0 || p.owners > kGdnOwnersMax || c.count() != 3 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "a history for each of its owners");
+  }
+  return {};
+}
+Checked ValidateGdnOwnersStep(const Ctx& c) {
+  LLMP_TRY(Bool(c, 12));
+  LLMP_TRY(Zero(c, 13, 3));
+  const auto p = c.params<GdnOwnersStepParams>();
+  if (p.k_heads == 0 || p.head == 0) {
+    return Fail(GraphError::kParams, c, "positive key heads and head size");
+  }
+  if (p.owners == 0 || p.owners > kGdnOwnersMax || c.count() != 4 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "a state for each of its owners");
+  }
+  return {};
+}
 Checked ValidateScaledUnary(const Ctx& c) { return Zero(c, 5, 3); }
 Checked ValidateProduct(const Ctx& c) { return CheckProduct(c, *c.src(0)); }
 Checked ValidateHcCombine(const Ctx& c) {

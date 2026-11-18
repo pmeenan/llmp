@@ -5765,6 +5765,125 @@ TEST(PlannerPatternCoverageTest, GdnStepCannotDiscardAnObservedNextState) {
   }
 }
 
+// gdn_owners: one Gated DeltaNet layer's decode chains as round 0 leaves
+// them (gdn_conv's and gdn_step's), per owner, become the owner cohort's
+// two kernels (groups of kGdnOwnersMax), tiled and key-grouped; a chain
+// that leaks an owner's attention or next state, a verify's (no history
+// store), owners sharing a state or rows out of owner order keep the
+// per-owner forms.
+TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.owners_conv", Any(ir::Fused(FusedKind::kGdnOwnersConv))));
+  implementations.push_back(Fake("t.owners_step", Any(ir::Fused(FusedKind::kGdnOwnersStep))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d;
+  for (const std::uint64_t owners : {1U, 3U, 9U}) {
+    for (const std::uint64_t n : {1U, 2U}) {
+      for (const bool grouped : {false, true}) {
+        for (int mutation = 0; mutation != 6; ++mutation) {
+          if (owners == 1 && mutation != 0 && mutation != 2 && mutation != 4) continue;
+          SCOPED_TRACE(std::format("{} owners, {} rows, grouped {}, mutation {}", owners, n,
+                                   grouped, mutation));
+          ir::Builder b;
+          const std::uint64_t rows = owners * n;
+          const TensorId x = b.Reshape(b.Input(F32({ch, rows})), ir::ShapeOf({ch, rows, 1}));
+          const TensorId w = b.Weight(F32({4, ch}), W(0));
+          const TensorId idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+          const TensorId gate = b.Input(F32({1, hv, rows, 1}));
+          const TensorId beta = b.Input(F32({1, hv, rows, 1}));
+          std::vector<TensorId> attn;
+          TensorId shared{};
+          for (std::uint64_t o = 0; o < owners; ++o) {
+            const auto seg = static_cast<std::uint8_t>(o);
+            const TensorId history =
+                b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = 0, .segment = seg});
+            TensorId state =
+                b.State(F32({d * d * hv, 1}), ir::StateRef{.tensor = 1, .segment = seg});
+            if (o == 0) shared = state;
+            if (mutation == 3 && o == 1) state = shared;
+            // Mutation 5: owner 1's rows at owner 2's place.
+            const std::uint64_t at =
+                mutation == 5 && o == 1 ? 2 : (mutation == 5 && o == 2 ? 1 : o);
+            const TensorId mine =
+                owners == 1 ? x
+                            : b.View(x, ir::ShapeOf({ch, n, 1}),
+                                     {4, ch * 4, ch * n * 4, ch * n * 4}, at * n * ch * 4);
+            const TensorId r = b.Reshape(mine, ir::ShapeOf({ch, n}));
+            const TensorId conv =
+                b.Fused(FusedKind::kGdnConv, std::array{r, history, w},
+                        ir::GdnConvParams{
+                            .eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d})[0];
+            // Mutation 2: owner 0's verify (no history stored).
+            if (mutation != 2 || o != 0) {
+              const TensorId next =
+                  b.Fused(FusedKind::kGdnHistory, std::array{r, n < 3 ? history : TensorId{}},
+                          ir::GdnHistoryParams{.taps = 3})[0];
+              b.CacheStore(history, next, idx);
+            }
+            const std::array<std::uint64_t, 4> nb{4, d * 4, ch * 4, ch * n * 4};
+            TensorId q = b.View(conv, ir::ShapeOf({d, hk, n, 1}), nb, 0);
+            TensorId k = b.View(conv, ir::ShapeOf({d, hk, n, 1}), nb, hk * d * 4);
+            const TensorId v = b.View(conv, ir::ShapeOf({d, hv, n, 1}), nb, 2 * hk * d * 4);
+            if (grouped) {
+              const auto rep = [&](TensorId t) {
+                const TensorId one = b.Cont(t, ir::ShapeOf({d, 1, hk, n}));
+                return b.Reshape(b.Repeat(one, ir::ShapeOf({d, hv / hk, hk, n})),
+                                 ir::ShapeOf({d, hv, n, 1}));
+              };
+              q = rep(q);
+              k = rep(k);
+            }
+            const auto rows_of = [&](TensorId t) {
+              if (owners == 1) return t;
+              return b.View(t, ir::ShapeOf({1, hv, n, 1}), {4, 4, hv * 4, hv * n * 4},
+                            o * n * hv * 4);
+            };
+            const ir::Outputs step = b.Fused(
+                FusedKind::kGdnStep, std::array{q, k, v, rows_of(gate), rows_of(beta), state, idx},
+                ir::GdnStepParams{.write = true});
+            if (mutation == 4 && o == 0) b.Output(step[1]);
+            attn.push_back(step[0]);
+          }
+          TensorId out = attn[0];
+          for (std::size_t o = 1; o < attn.size(); ++o) out = b.Concat(out, attn[o], 2);
+          b.Output(out);
+          if (mutation == 1) b.Output(attn[1]);
+          const auto g = Finish(b);
+          const bool matches =
+              mutation == 0 && n == 1 && owners > 1;  // decode rows of several owners
+          CheckRegisteredRewrite("gdn_owners", g, registry, matches);
+          if (!matches) continue;
+          CheckMatcherRewrites("gdn_owners", g, registry);
+          const SelectionView view(registry, kDevice, Policy{}, false, false);
+          auto rewritten =
+              ApplyPatternTable(std::span(FindPattern("gdn_owners"), 1), g, view, nullptr);
+          ASSERT_TRUE(rewritten) << rewritten.error().detail;
+          std::size_t convs = 0, steps = 0, per_owner = 0, concats = 0;
+          for (const ir::Node& node : rewritten->graph.nodes()) {
+            convs += node.key == ir::Fused(FusedKind::kGdnOwnersConv) ? 1U : 0U;
+            steps += node.key == ir::Fused(FusedKind::kGdnOwnersStep) ? 1U : 0U;
+            per_owner += node.key == ir::Fused(FusedKind::kGdnConv) ||
+                                 node.key == ir::Fused(FusedKind::kGdnStep) ||
+                                 node.key == ir::Fused(FusedKind::kGdnHistory) ||
+                                 node.key == ir::Primitive(Op::kCacheStore)
+                             ? 1U
+                             : 0U;
+            concats += node.key == ir::Primitive(Op::kConcat) ? 1U : 0U;
+            if (node.key == ir::Fused(FusedKind::kGdnOwnersStep)) {
+              EXPECT_EQ(node.Params<ir::GdnOwnersStepParams>().grouped, grouped);
+            }
+          }
+          const std::uint64_t groups = (owners + ir::kGdnOwnersMax - 1) / ir::kGdnOwnersMax;
+          EXPECT_EQ(convs, groups);
+          EXPECT_EQ(steps, groups);
+          EXPECT_EQ(per_owner, 0U);
+          EXPECT_EQ(concats, groups - 1);
+        }
+      }
+    }
+  }
+}
+
 TEST(PlannerPatternCoverageTest, GdnGatesRequireVerifyAndSoftplus) {
   const auto registry = Registry({Fake("test.gates", Any(ir::Fused(FusedKind::kGdnGates)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {
@@ -6674,6 +6793,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState",
        "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
+      {"gdn_owners",
+       "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners",
+       "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
       {"gdn_norm_gate", "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders",
        "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders"},
       {"interleaved_norm_rope",
@@ -6783,6 +6905,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"gdn_norm_gate",
        "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
+      {"gdn_owners",
+       "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
       {"grouped_vecq", "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification"},
       {"hc_combine",
        "PlannerPatternTest.HyperConnectionCombineRejectsUnrepresentedScaleParameters"},

@@ -12,6 +12,7 @@
 #include <expected>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -139,6 +140,8 @@ constinit std::array kTagDsv4Compress = std::to_array("llmp.mqa.compress");
 constinit std::array kTagGdnStep = std::to_array("llmp.gdn.step");
 constinit std::array kTagSinkhorn = std::to_array("llmp.hc.sinkhorn");
 constinit std::array kTagGdnGates = std::to_array("llmp.gdn.gates");
+constinit std::array kTagGdnOwnersConv = std::to_array("llmp.gdn.owners_conv");
+constinit std::array kTagGdnOwnersStep = std::to_array("llmp.gdn.owners_step");
 constinit std::array kTagVisibleTopK = std::to_array("llmp.visible_top_k");
 constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
 constinit std::array kTagSelect = std::to_array("llmp.select");
@@ -284,6 +287,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagSsmScan.data(), LlmpOp::kSsmScan},
       {kTagGdnRect.data(), LlmpOp::kGatedDeltaNetRect},
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
+      {kTagGdnOwnersConv.data(), LlmpOp::kGdnOwnersConv},
+      {kTagGdnOwnersStep.data(), LlmpOp::kGdnOwnersStep},
       {kTagSinkhorn.data(), LlmpOp::kSinkhorn},
       {kTagVisibleTopK.data(), LlmpOp::kVisibleTopK},
       {kTagSelectedMask.data(), LlmpOp::kSelectedMask},
@@ -730,6 +735,47 @@ ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
   return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
                          {q, k, v, g, beta, state}, kTagGdnStep.data()),
                   {write_state ? 0 : 1});
+}
+
+namespace {
+// Custom's over a fixed head of operands and then `rest`.
+ggml_tensor* CustomWith(ggml_context* context, ggml_type type, std::array<std::int64_t, 4> ne,
+                        std::initializer_list<ggml_tensor*> head,
+                        std::span<ggml_tensor* const> rest, char* name) {
+  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
+  std::size_t n = 0;
+  for (ggml_tensor* a : head) list[n++] = a;
+  for (ggml_tensor* a : rest) list[n++] = a;
+  return ggml_custom_4d(context, type, ne[0], ne[1], ne[2], ne[3], list.data(), static_cast<int>(n),
+                        &LlmpCustomTag, 1, name);
+}
+static_assert(4 + kGdnOwnersMax <= GGML_MAX_SRC);
+}  // namespace
+
+ggml_tensor* GdnOwnersConv(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
+                           std::span<ggml_tensor* const> histories, std::int64_t qk_channels,
+                           std::int64_t head, float eps, float scale) {
+  if (histories.empty() || histories.size() > static_cast<std::size_t>(kGdnOwnersMax)) {
+    return nullptr;
+  }
+  ggml_tensor* node =
+      WithInts(CustomWith(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}, {x, weight},
+                          histories, kTagGdnOwnersConv.data()),
+               {qk_channels, head, 0, 0, static_cast<std::int64_t>(histories.size())});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 8, &eps, sizeof(eps));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 12, &scale, sizeof(scale));
+  return node;
+}
+
+ggml_tensor* GdnOwnersStep(ggml_context* context, ggml_tensor* conv, ggml_tensor* g,
+                           ggml_tensor* beta, std::span<ggml_tensor* const> states,
+                           std::int64_t k_heads, bool grouped) {
+  if (states.empty() || states.size() > static_cast<std::size_t>(kGdnOwnersMax)) {
+    return nullptr;
+  }
+  return WithInts(CustomWith(context, GGML_TYPE_F32, {128, g->ne[1], conv->ne[1], 1},
+                             {conv, g, beta}, states, kTagGdnOwnersStep.data()),
+                  {static_cast<std::int64_t>(states.size()), k_heads, grouped ? 1 : 0});
 }
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
@@ -2393,6 +2439,100 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node) {
     }
   }
   return CheckDense(node, {g, beta, state});
+}
+
+namespace {
+// An owner cohort's in-place states: each packed F32 of `elements`, aligned,
+// current, disjoint from every other and from each of `reads` and the node.
+std::expected<void, KernelFailure> CheckOwnerStates(const ggml_tensor* node, std::size_t first,
+                                                    std::size_t count,
+                                                    std::initializer_list<const ggml_tensor*> reads,
+                                                    std::int64_t elements) {
+  const auto states = [&](std::size_t i) -> const ggml_tensor* { return node->src[first + i]; };
+  for (std::size_t i = 0; i < count; ++i) {
+    const ggml_tensor* s = states(i);
+    if (!IsF32(s) || ggml_nelements(s) != elements || !Packed(s) || AnyEmpty({s}) ||
+        !AllSane({s}) || !AllCurrent({s}) || !Aligned(s, sizeof(float))) {
+      return Rejected("packed, current, aligned F32 owner states of the cohort's size");
+    }
+    if (!Disjoint(node, s, false)) return Rejected("an owner state overlaps the output");
+    for (const ggml_tensor* r : reads) {
+      if (!Disjoint(s, r, false)) return Rejected("an owner state overlaps an operand");
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (!Disjoint(s, states(j), false)) return Rejected("two owners' states overlap");
+    }
+  }
+  return {};
+}
+
+// The owner count a cohort node records, within kGdnOwnersMax, and its
+// operands: `fixed` then one state an owner.
+std::optional<int> OwnersOf(const ggml_tensor* node, LlmpOp op, int index, int fixed) {
+  if (node == nullptr || LlmpOpOf(node) != op) return std::nullopt;
+  const int owners = LlmpOpInt(node, index);
+  if (owners < 1 || owners > kGdnOwnersMax || !CheckCustom(node, op, fixed + owners)) {
+    return std::nullopt;
+  }
+  return owners;
+}
+}  // namespace
+
+std::expected<void, KernelFailure> CheckGdnOwnersConv(const ggml_tensor* node) {
+  const auto owners = OwnersOf(node, LlmpOp::kGdnOwnersConv, 4, 2);
+  if (!owners) return Rejected("llmp.gdn.owners_conv: one history for each of 1 to 7 owners");
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* weight = node->src[1];
+  const std::int64_t channels = x->ne[0];
+  const std::int64_t total = x->ne[1];
+  const std::int64_t qk = LlmpOpInt(node, 0);
+  const std::int64_t head = LlmpOpInt(node, 1);
+  const float eps = LlmpOpFloat(node, 2);
+  const float scale = LlmpOpFloat(node, 3);
+  if ((!IsF32(x) && x->type != GGML_TYPE_BF16) || !Shaped(x, channels, total, 1) ||
+      total % *owners != 0 || !IsF32(weight) || !Shaped(weight, 4, channels, 1) || !IsF32(node) ||
+      !Shaped(node, channels, total, 1)) {
+    return Rejected("F32 or BF16 rows [channels, owners · n] and a 4-tap weight [4, channels]");
+  }
+  if (head != 128 || qk < 0 || qk % head != 0 || qk > channels || channels % head != 0 ||
+      std::cmp_greater(ggml_nelements(node), kInt32Max) || !std::isfinite(eps) || eps < 0.0f ||
+      !std::isfinite(scale)) {
+    return Rejected("heads of 128 channels, normalized heads leading, within the kernel's grid");
+  }
+  for (const ggml_tensor* tensor : {x, weight, node}) {
+    if (!Aligned(tensor, ggml_type_size(tensor->type))) return Rejected("aligned operands");
+  }
+  if (auto dense = CheckDense(node, {x, weight}); !dense) return dense;
+  return CheckOwnerStates(node, 2, static_cast<std::size_t>(*owners), {x, weight}, 3 * channels);
+}
+
+std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node) {
+  const auto owners = OwnersOf(node, LlmpOp::kGdnOwnersStep, 0, 3);
+  if (!owners) return Rejected("llmp.gdn.owners_step: one state for each of 1 to 7 owners");
+  constexpr std::int64_t kS = 128;
+  const ggml_tensor* conv = node->src[0];
+  const ggml_tensor* g = node->src[1];
+  const ggml_tensor* beta = node->src[2];
+  const std::int64_t k_heads = LlmpOpInt(node, 1);
+  const std::int64_t grouped = LlmpOpInt(node, 2);
+  const std::int64_t heads = g->ne[1];
+  const std::int64_t total = conv->ne[1];
+  if (!IsF32(conv) || !IsF32(g) || !IsF32(beta) || !IsF32(node) || k_heads <= 0 ||
+      (grouped != 0 && grouped != 1) || heads <= 0 || heads > 65535 || heads % k_heads != 0 ||
+      !Shaped(conv, (2 * k_heads + heads) * kS, total, 1) || total % *owners != 0 ||
+      total / *owners > kGatedDeltaNetLanesTokens || !Shaped(g, 1, heads, total) ||
+      !Shaped(beta, 1, heads, total) || !Shaped(node, kS, heads, total) ||
+      std::cmp_greater(ggml_nelements(conv), kInt32Max)) {
+    return Rejected(
+        "llmp.gdn.owners_step takes F32 q, k and v channels of 128-wide heads, a scalar gate "
+        "and at most 16 tokens an owner");
+  }
+  for (const ggml_tensor* tensor : {conv, g, beta, node}) {
+    if (!Aligned(tensor, sizeof(float))) return Rejected("aligned operands");
+  }
+  if (auto dense = CheckDense(node, {conv, g, beta}); !dense) return dense;
+  return CheckOwnerStates(node, 3, static_cast<std::size_t>(*owners), {conv, g, beta},
+                          kS * kS * heads);
 }
 
 namespace {
