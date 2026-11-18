@@ -94,13 +94,35 @@ enum class Rollback : std::uint8_t {
 // How many cells a tensor holds and which a state of `n` positions uses.
 // pad(x) rounds x up to the tensor's cell_pad; align(x) up to the read
 // alignment the caller gives (256 by default, wider for waves).
+// The least rows a non-chunked window ring holds beside its window (RingW,
+// CellRule::kRing): a chunk's rows past its slack attend in sub-segments.
+// A layout's `span_rows` (the widest bidirectional span its stage carries:
+// a vision LLM's media rows, D-129) raises it, so a span always fits one
+// sub-segment. 1,024, not 512: at 512 the extra sub-segments of a 4,096-row
+// chunk cost Gemma 3 and Gemma 4 26B-A4B 3-4% prefill (amendment A5,
+// docs/experiments/m35-ringw).
+inline constexpr std::uint32_t kRingSlackRows = 1024;
+// A plain window ring's slack beside its window: min(max_rows,
+// max(kRingSlackRows, span_rows)).
+std::uint32_t RingSlackRows(std::uint32_t max_rows, std::uint32_t span_rows);
+// The most rows of one sub-segment of a non-chunked window ring of
+// `capacity` cells: the window and the sub-segment's rows fit beside each
+// other (capacity - window, as every unsplit ring segment always had; 0
+// for no window or a ring no wider than it, which then holds its whole
+// context). A step splits a segment of more rows.
+std::uint32_t RingSubRows(std::uint64_t capacity, std::uint32_t window);
+
 enum class CellRule : std::uint8_t {
   // pad(context) cells, position p in cell p; uses min(cells, align(n)).
   kPerPosition,
-  // A window ring: pad(min(context, window + max_rows)) cells (a chunked
-  // one's: pad(min(context, max(2 * window, window + max_rows)))), position p
-  // in cell p mod cells, so a chunk's rows and each row's window are always
-  // in it. Uses min(cells, align(n)), or every cell if ring_reads_whole.
+  // A window ring: pad(min(context, window + RingSlackRows(max_rows,
+  // span_rows))) cells (RingW: sized by its window, not the prefill chunk; a ring another
+  // layer of its stage shares, which that layer reads after the whole chunk
+  // is stored, keeps window + max_rows; a chunked one's: pad(min(context,
+  // max(2 * window, window + max_rows)))), position p in cell p mod cells.
+  // A segment of more rows than RingSubRows attends in sub-segments (each
+  // stores, then attends, its own rows), so each row's window is in it.
+  // Uses min(cells, align(n)), or every cell if ring_reads_whole.
   kRing,
   // A cell per `block_ratio` positions (BlockBasis).
   kPerBlock,
@@ -137,6 +159,11 @@ struct StateTensorContract {
   // chunk's: Llama 4's chunked layers). The ring holds two chunks, so each
   // chunk's cells are contiguous from its first (ChunkReadOf).
   bool chunked = false;
+  // kRing (not chunked): its component attends a chunk wider than the
+  // ring's slack in sub-segments (RingW: attention.dense), so the ring holds
+  // its window and RingSlackRows(max_rows, span_rows); otherwise window +
+  // max_rows.
+  bool sub_segments = false;
   std::uint32_t block_ratio = 0;  // kPerBlock's positions per cell
   std::uint32_t fixed_cells = 0;  // kFixed's or kPositionRing's cells
   std::uint32_t row_carry = 0;    // kPerRow's leading carry cells
@@ -214,6 +241,10 @@ struct StateContract {
 struct StateLayoutDerived {
   std::uint32_t context = 0;
   std::uint32_t max_rows = 0;
+  // The widest bidirectional span a chunk carries (a vision LLM's media
+  // rows, D-129; 0: none): a sub-segmented ring's slack holds it
+  // (RingSlackRows), so no span is split.
+  std::uint32_t span_rows = 0;
   std::uint64_t tensor_align = 256;
   std::uint64_t extent = 0;  // ExtentLayout's; 0: Layout's uniform alignment
   struct Item {
@@ -306,7 +337,7 @@ const StateLayoutDerived::Item* FeatureTap(const StateLayoutDerived& layout);
 // overflows.
 std::expected<StateLayoutDerived, std::string> Layout(
     std::span<const std::pair<std::uint32_t, StateContract>> per_layer, std::uint32_t context,
-    std::uint32_t max_rows, std::uint64_t tensor_align = 256);
+    std::uint32_t max_rows, std::uint64_t tensor_align = 256, std::uint32_t span_rows = 0);
 
 // A chunked ring's read (a kRing tensor with `chunked`): with `capacity`
 // at most two chunks (CellsOf: min(context, max(2 * window, window +
@@ -355,7 +386,15 @@ inline constexpr std::uint64_t kStateExtent = std::uint64_t{2} << 20U;
 // as Layout is.
 std::expected<StateLayoutDerived, std::string> ExtentLayout(
     std::span<const std::pair<std::uint32_t, StateContract>> per_layer, std::uint32_t context,
-    std::uint32_t max_rows, std::uint64_t extent);
+    std::uint32_t max_rows, std::uint64_t extent, std::uint32_t span_rows = 0);
+
+// The distinct sub-segment rows (RingSubRows) of a layout's sub-segmented
+// window rings that can wrap (fewer cells than the context), ascending
+// (empty: none). A chunk splits each such ring's
+// segment at multiples of them from its first row, so a bidirectional span
+// must not cross one (Llm::PromptSession::PlanRows starts a chunk at a span
+// that would).
+std::vector<std::uint32_t> SubSegmentRows(const StateLayoutDerived& layout);
 
 // The ranges a state of `positions` positions reads, each tensor's from
 // its start (and a dummy row's), skipping empty ones; `read_align` a

@@ -195,11 +195,13 @@ std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& mod
 std::expected<std::vector<std::pair<std::uint32_t, model::StateContract>>, std::string>
 StageContracts(const spec::ModelSpec& spec, std::size_t stage);
 // A stage's state layout: model::ExtentLayout over model::kStateExtent,
-// as serving lays it out.
+// as serving lays it out; `span_rows` the widest bidirectional span its
+// chunks carry (StateLayoutDerived::span_rows).
 std::expected<model::StateLayoutDerived, std::string> StageLayout(const spec::ModelSpec& spec,
                                                                   std::size_t stage,
                                                                   std::uint32_t context,
-                                                                  std::uint32_t max_rows);
+                                                                  std::uint32_t max_rows,
+                                                                  std::uint32_t span_rows = 0);
 
 // The largest requested prompt chunk whose declared mask planes fit signed
 // int32 strides (RE-037), from this spec's actual state contracts and geometry.
@@ -259,6 +261,10 @@ struct CellKey {
   // A chunked ring's chunk (model::StateTensorContract::chunked: its
   // window): a step reads its segment's chunk only (model::ChunkReadOf).
   std::uint32_t chunk = 0;
+  // A plain window ring whose component attends a chunk past its slack in
+  // sub-segments (model::StateTensorContract::sub_segments, RingSubRows):
+  // a segment's rows need not fit beside its window.
+  bool sub_segments = false;
   auto operator<=>(const CellKey&) const = default;
 };
 
@@ -394,6 +400,12 @@ struct StepInput {
   bool overlap = false;
   std::uint64_t ring = 0;
   std::uint64_t visible_capacity = 0;  // kVisibleCells: logical real-cell capacity
+  // A sub-segment's (RingW: a window ring's chunk attended in sub-segments,
+  // model::RingSubRows): its segment's rows from `sub_first`, `sub_rows`
+  // of them (0: the whole segment). kCellPositions holds the cells'
+  // positions once its rows are stored; a mask reads its rows.
+  std::uint32_t sub_first = 0;
+  std::uint32_t sub_rows = 0;
 };
 
 struct SegmentRows {
@@ -532,6 +544,15 @@ class StepContext {
   // chunked ring's, its chunk's cells through the segment's end
   // (CellKey::chunk), from ReadFirst.
   std::uint64_t ReadCells(std::size_t segment, const CellKey& cells) const;
+  // RingW: a window ring's sub-segment of its segment (rows `first` to
+  // first + rows - 1): the cells its rows store at (a view of StoreCells),
+  // and its mask over the segment's read cells (ReadCells) once its rows
+  // are stored (a host mask of its own cell positions).
+  ir::TensorId SubStoreCells(std::size_t segment, const CellKey& cells, std::uint32_t first,
+                             std::uint32_t rows);
+  std::expected<ir::TensorId, std::string> SubMask(std::size_t segment, const CellKey& cells,
+                                                   std::uint32_t window, std::uint32_t first,
+                                                   std::uint32_t rows);
   // The first of those cells: 0 but for a chunked ring's odd chunks.
   std::uint64_t ReadFirst(std::size_t segment, const CellKey& cells) const;
   // The step's read alignment (planner::StepShape::read_align), which a
@@ -583,6 +604,9 @@ class StepContext {
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint8_t>, ir::TensorId> blocks_;
   std::vector<ir::TensorId> segment_positions_;
   std::map<std::pair<std::size_t, CellKey>, ir::TensorId> store_cells_;
+  std::map<std::tuple<std::size_t, CellKey, std::uint32_t, std::uint32_t, std::uint32_t>,
+           ir::TensorId>
+      sub_masks_;
   std::map<std::pair<std::size_t, CellKey>, ir::TensorId> output_cells_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t>, ir::TensorId> cell_positions_;
   std::map<std::pair<std::size_t, MaskKey>, ir::TensorId> masks_;
@@ -785,6 +809,12 @@ std::expected<ComponentGraph, std::string> BuildComponent(
 std::expected<Instance, std::string> MakeInstance(const spec::ComponentRef& ref,
                                                   const StageFacts& stage, Site site,
                                                   std::uint32_t layer, std::uint16_t index);
+
+// A segment's sub-segment (RingW, StepInput::sub_first and sub_rows): its
+// rows from `first`, `rows` of them, after the positions before them (no
+// outputs); the segment itself when `rows` is 0.
+std::expected<planner::Segment, std::string> SubSegment(const planner::Segment& segment,
+                                                        std::uint32_t first, std::uint32_t rows);
 
 // An input's values for `shape` (each segment's past) and the step's
 // `tokens` (kTokens'), in the input's logical order; kStream's and

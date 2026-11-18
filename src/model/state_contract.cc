@@ -51,17 +51,30 @@ std::uint64_t CeilDiv(std::uint64_t x, std::uint64_t by) {
 }
 
 // A tensor's cells at this context and chunk bound.
+// `reread`: a ring a later layer of its stage shares (shared_in_stage),
+// which reads it after its owner stores the whole chunk, so it holds a
+// chunk's rows beside its window.
 std::optional<std::uint64_t> CellsOf(const StateTensorContract& t, std::uint32_t context,
-                                     std::uint32_t max_rows) {
+                                     std::uint32_t max_rows, std::uint32_t span_rows,
+                                     bool reread = false) {
   switch (t.cells) {
     case CellRule::kPerPosition:
       return Pad(context, t.cell_pad);
     case CellRule::kRing:
       // A chunked ring holds two chunks (ChunkReadOf), and always a chunk's
-      // rows beside its window.
+      // rows beside its window. A plain one holds its window and a bounded
+      // slack (RingW): a chunk past it attends in sub-segments
+      // (RingSubRows), so decode reads stay window-sized whatever the chunk.
+      if (t.chunked) {
+        return Pad(std::min<std::uint64_t>(
+                       context, std::max<std::uint64_t>(2 * std::uint64_t{t.window},
+                                                        std::uint64_t{t.window} + max_rows)),
+                   t.cell_pad);
+      }
       return Pad(std::min<std::uint64_t>(
-                     context, std::max<std::uint64_t>(t.chunked ? 2 * std::uint64_t{t.window} : 0,
-                                                      std::uint64_t{t.window} + max_rows)),
+                     context, std::uint64_t{t.window} + (reread || !t.sub_segments
+                                                             ? max_rows
+                                                             : RingSlackRows(max_rows, span_rows))),
                  t.cell_pad);
     case CellRule::kPerBlock:
       if (t.basis == BlockBasis::kPositions) {
@@ -122,6 +135,8 @@ std::optional<std::string> Invalid(const StateTensorContract& t) {
     return "only fixed state or a position ring declares fixed cells";
   }
   if (t.chunked && t.cells != CellRule::kRing) return "only a ring is chunked";
+  if (t.sub_segments && (t.cells != CellRule::kRing || t.chunked))
+    return "only a plain window ring attends in sub-segments";
   if (t.row_carry != 0 && t.cells != CellRule::kPerRow) {
     return "only per-row state declares a row carry";
   }
@@ -198,6 +213,30 @@ std::optional<std::string> ChunkInvalid(const StateLayoutDerived& layout, std::u
 
 }  // namespace
 
+std::uint32_t RingSlackRows(std::uint32_t max_rows, std::uint32_t span_rows) {
+  return std::min(max_rows, std::max(kRingSlackRows, span_rows));
+}
+
+std::vector<std::uint32_t> SubSegmentRows(const StateLayoutDerived& layout) {
+  std::vector<std::uint32_t> out;
+  for (const auto& item : layout.items) {
+    const auto& t = item.contract;
+    // A ring of the whole context never wraps, so it never splits.
+    if (t.cells != CellRule::kRing || t.chunked || !t.sub_segments || item.cells >= layout.context)
+      continue;
+    if (const auto sub = RingSubRows(item.cells, t.window); sub != 0) out.push_back(sub);
+  }
+  std::ranges::sort(out);
+  out.erase(std::ranges::unique(out).begin(), out.end());
+  return out;
+}
+
+std::uint32_t RingSubRows(std::uint64_t capacity, std::uint32_t window) {
+  if (window == 0 || capacity <= window) return 0;
+  return static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(capacity - window, std::numeric_limits<std::uint32_t>::max()));
+}
+
 std::string_view KindName(StateKind kind) {
   switch (kind) {
     case StateKind::kKv:
@@ -268,10 +307,12 @@ namespace {
 // (extent 0), or by ExtentLayout's per-tensor rule.
 std::expected<StateLayoutDerived, std::string> Place(
     std::span<const std::pair<std::uint32_t, StateContract>> per_layer, std::uint32_t context,
-    std::uint32_t max_rows, std::uint64_t tensor_align, std::uint64_t extent) {
+    std::uint32_t max_rows, std::uint64_t tensor_align, std::uint64_t extent,
+    std::uint32_t span_rows) {
   StateLayoutDerived s;
   s.context = context;
   s.max_rows = max_rows;
+  s.span_rows = span_rows;
   s.tensor_align = tensor_align;
   s.extent = extent;
   if (!Valid(s)) {
@@ -321,7 +362,12 @@ std::expected<StateLayoutDerived, std::string> Place(
                             .item = static_cast<std::size_t>(owner - s.items.begin())});
         continue;
       }
-      const auto cells = CellsOf(t, context, max_rows);
+      const bool reread = std::ranges::any_of(per_layer, [&](const auto& other) {
+        return other.first > layer && std::ranges::any_of(other.second.tensors, [&](const auto& o) {
+                 return o.shared_in_stage && o.shared_layer == layer && o.name == t.name;
+               });
+      });
+      const auto cells = CellsOf(t, context, max_rows, span_rows, reread);
       const auto bytes = cells ? Mul(*cells, t.cell_bytes) : std::nullopt;
       if (!bytes || *cells == 0) {
         return Refused(std::format("layer {} state {} has no cells or overflows", layer, t.name));
@@ -364,17 +410,17 @@ std::expected<StateLayoutDerived, std::string> Place(
 
 std::expected<StateLayoutDerived, std::string> Layout(
     std::span<const std::pair<std::uint32_t, StateContract>> per_layer, std::uint32_t context,
-    std::uint32_t max_rows, std::uint64_t tensor_align) {
-  return Place(per_layer, context, max_rows, tensor_align, 0);
+    std::uint32_t max_rows, std::uint64_t tensor_align, std::uint32_t span_rows) {
+  return Place(per_layer, context, max_rows, tensor_align, 0, span_rows);
 }
 
 std::expected<StateLayoutDerived, std::string> ExtentLayout(
     std::span<const std::pair<std::uint32_t, StateContract>> per_layer, std::uint32_t context,
-    std::uint32_t max_rows, std::uint64_t extent) {
+    std::uint32_t max_rows, std::uint64_t extent, std::uint32_t span_rows) {
   if (extent < 256 || !std::has_single_bit(extent)) {
     return Refused(std::format("no state layout over extents of {} bytes", extent));
   }
-  return Place(per_layer, context, max_rows, 256, extent);
+  return Place(per_layer, context, max_rows, 256, extent, span_rows);
 }
 
 std::optional<StateBankSpan> ContiguousStateSpan(const StateLayoutDerived& layout,

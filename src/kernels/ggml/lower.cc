@@ -1616,7 +1616,12 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
   const bool spans = n.source(2).valid();
   if (spans && (frozen || ahead || cells.cells.block != 0))
     return Refused("bidirectional spans in a frozen, ahead or block mask");
-  if (!options_.device_masks || cells.cells.block != 0 || p.chunked || spans || cells.first != 0) {
+  // A window ring's sub-segment (RingW, sub_rows) takes the device producer
+  // over its rows' view: a causal window mask reads only each row's own
+  // position, and the ring holds every row's window beside the sub-segment's
+  // later rows (model::RingSubRows) or has not wrapped (one part).
+  if (!options_.device_masks || cells.cells.block != 0 || p.chunked || spans || cells.first != 0 ||
+      (cells.sub_rows != 0 && (frozen || ahead))) {
     if (frozen && !options_.frozen_host_masks) {
       return Refused("a frozen read's host mask without a stager that builds it");
     }
@@ -1635,6 +1640,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
                                    .chunk = cells.cells.chunk},
                          .read = out.ne(0),
                          .first = cells.first,
+                         .sub_first = cells.sub_first,
+                         .sub_rows = cells.sub_rows,
                          .window = window,
                          .mask_rows = static_cast<std::uint32_t>(out.ne(1)),
                          .ahead = ahead,
@@ -1691,10 +1698,17 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
       return Refused("an ahead mask exceeds the device block mask's geometry");
     return mask;
   }
+  // A ring's sub-segment of more rows than its window leaves room for is a
+  // segment attended as one part because its reads do not wrap (attention
+  // Emit): its positions are below the capacity, the producer's bound.
+  const std::uint64_t limit =
+      cells.sub_rows != 0 && std::uint64_t{window} + cells.sub_rows > cells.cells.capacity
+          ? std::min<std::uint64_t>(cells.cells.capacity, in_.token->context)
+          : in_.token->context;
   return CausalRingMask(c_, positions, static_cast<std::int64_t>(out.ne(0)),
                         to_int(rows.view_offset / sizeof(std::int32_t)), to_int(rows.ne(0)),
-                        to_int(cells.cells.capacity), to_int(window), to_int(in_.token->context),
-                        row_layout, mask_type);
+                        to_int(cells.cells.capacity), to_int(window), to_int(limit), row_layout,
+                        mask_type);
 }
 
 std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph, const ir::Node& n,
@@ -3897,11 +3911,24 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return false;
     const auto segment = cells->segment;
     // A spans mask's last seen positions: its segment's typed input.
+    // A sub-segment's mask (RingW: StepContext::SubMask) reads its rows'
+    // positions, and span ends, from its first row.
+    const std::uint32_t seg_rows = in_.token->shape.segments[segment].rows;
+    if (cells->sub_rows != 0 &&
+        (cells->sub_first >= seg_rows || cells->sub_rows > seg_rows - cells->sub_first))
+      return false;
+    const std::uint64_t mask_rows = cells->sub_rows != 0 ? cells->sub_rows : seg_rows;
     if (node.nsrc == 3) {
-      const auto* ends = typed(p_.root(node.src[2]), co::InputKind::kSpanEnds);
-      if (!ends || ends->segment != segment || node.src[2] != p_.root(node.src[2])) return false;
+      const auto ends_root = p_.root(node.src[2]);
+      const auto* ends = typed(ends_root, co::InputKind::kSpanEnds);
+      if (!ends || ends->segment != segment) return false;
+      const auto& e = p_.tensor(node.src[2]);
+      if (cells->sub_rows == 0 ? node.src[2] != ends_root
+                               : (e.shape().ne != ir::ShapeOf({mask_rows}).ne ||
+                                  e.view_offset != std::uint64_t{cells->sub_first} * 4))
+        return false;
     }
-    std::uint64_t first = 0;
+    std::uint64_t first = cells->sub_first;
     for (std::size_t k = 0; k < segment; ++k) first += in_.token->shape.segments[k].rows;
     const auto& rows = p_.tensor(node.src[0]);
     const std::uint64_t joined_rows = in_.token->shape.rows();
@@ -3917,7 +3944,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         row_bytes > section_bytes - rows.view_offset % section_bytes)
       return false;
     if (rows.format.encoding != Encoding::kI32 || rows.nb[0] != 4 ||
-        rows.shape().ne != ir::ShapeOf({in_.token->shape.segments[segment].rows}).ne ||
+        rows.shape().ne != ir::ShapeOf({mask_rows}).ne ||
         rows.view_offset % section_bytes != first * 4 ||
         p_.tensor(position_root).shape().ne != ir::ShapeOf({total_rows}).ne)
       return false;

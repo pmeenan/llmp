@@ -1398,7 +1398,20 @@ resource, the layer's, owner's and tensor's cache, the step input), and
 each mask's window (and the device producer's rows, capacity and
 context). `BuildStep` refuses a ring that wraps with fewer than rows +
 window − 1 cells (its stores precede attention, so a smaller ring would
-overwrite positions its first rows still see). What a
+overwrite positions its first rows still see), except a plain window ring
+(`attention.dense`, slice RingW): it holds its window and a bounded slack
+(`model::RingSlackRows`: min(chunk, max(1,024, the stage's widest
+bidirectional span, D-129's media rows)), not window + chunk, so a decode
+reads a window-sized ring whatever the prefill chunk. A segment of more rows
+than `cells − window` whose read wraps stores, then attends, one sub-segment
+of that many rows at a time (`StepContext::SubStoreCells`, `SubMask`: a
+host mask of the cells' positions once the sub-segment is stored, with its
+rows' spans); the GGML lowering keeps IR node order, and lane ordering and
+fusions keep a cache's store after an earlier read of it. A prompt chunk
+starts at an image span that would cross a sub-segment's end
+(`Llm::PromptSession::PlanRows`), so a span is never split. A ring a later
+layer of its stage shares (Gemma 4 E2B/E4B) keeps window + chunk: its
+reader attends after the owner stores the whole chunk. What a
 fragment does not express, for the lowering and the patterns:
 
 - **Masks.** `kMaskBuild` reads the cells' positions as an input; GGML's
@@ -1463,9 +1476,10 @@ feature after), projected to its width; its state is the tap ring the
 target writes (`target_writes`, kPositionRing of `tap_cells` cells by
 position, at least a verify's rows: the runner refuses a narrower one).
 A sliding-window cache truncates a verify's rejected rows (slice G2c;
-before, no verify could write it): its ring holds a chunk's rows beside
-its window, so a later query's mask puts a rejected row's cell, and the
-older position it overwrote, outside its window. `head.linear` gains `gather` (false: every row an output, a
+before, no verify could write it): its ring holds a verify's rows beside
+its window (RingW: a verify of more rows than `cells − window` is refused
+when the model is built), so a later query's mask puts a rejected row's
+cell, and the older position it overwrote, outside its window. `head.linear` gains `gather` (false: every row an output, a
 drafter's) and `features` (its rows projected to its target's width:
 `StepGraph::features`, the next pass's feature).
 

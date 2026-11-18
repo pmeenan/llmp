@@ -714,11 +714,15 @@ model::StateTensorContract Kv(std::string name, std::uint64_t width, std::uint32
           // Chunked attention (a chunk's positions see only their chunk's):
           // a ring of two chunks, read a chunk at a time (ChunkReadOf).
           .chunked = ring && chunked,
+          // RingW: Emit and Reference attend a chunk past the ring's slack
+          // in sub-segments (model::RingSubRows).
+          .sub_segments = ring && !chunked,
           // A verify's rejected rows are never read: past the kept prefix
-          // (a cell a position), or in a ring, which holds a chunk's rows
-          // beside its window (a verify's rows fit the chunk bound), so a
-          // later query's mask puts a rejected row's cell (and the older
-          // position it overwrote) outside its window.
+          // (a cell a position), or in a ring, which holds a verify's rows
+          // beside its window (RingW: a verify of more rows than the ring's
+          // sub-segment is refused when the model is built), so a later
+          // query's mask puts a rejected row's cell (and the older position
+          // it overwrote) outside its window.
           .rollback = model::Rollback::kTruncate};
 }
 
@@ -863,7 +867,8 @@ CellKey CellsOf(const Fragment& f, std::size_t tensor) {
   return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1),
           .ring = d.window != 0,
           .frozen = d.borrowed,
-          .chunk = d.window != 0 && d.chunked_attention ? d.window : 0U};
+          .chunk = d.window != 0 && d.chunked_attention ? d.window : 0U,
+          .sub_segments = d.window != 0 && !d.chunked_attention && !d.borrowed && !d.shared};
 }
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
@@ -1167,6 +1172,64 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
                     std::uint64_t{seg.first_row} * nb[1]);
     };
+    // RingW: a window ring of its window and a bounded slack holds a
+    // sub-segment's rows beside each row's window (model::RingSubRows); a
+    // longer segment stores, then attends, one sub-segment at a time.
+    const std::uint32_t sub =
+        cells.ring && cells.chunk == 0 && !d.borrowed && !d.shared && !d.injected && !d.stateless
+            ? model::RingSubRows(cells.capacity, d.window)
+            : 0U;
+    // A bidirectional span (an injected image's rows) stays in one
+    // sub-segment: the ring's slack holds the widest (model::RingSlackRows'
+    // span_rows) and a prompt chunk starts at a span that would cross a
+    // sub-segment's end (Llm::PromptSession::PlanRows); its mask refuses a
+    // span that crosses one (engine/step_inputs.cc).
+    // A ring whose read cannot wrap (its segment's read cells, which hold
+    // its positions through the segment's end, within its capacity: early
+    // in a prompt, or a ring capped by its context) attends the whole
+    // segment as one part, its mask a sub-segment mask of all its rows
+    // (the device producer where the backend has one: a ring that has not
+    // wrapped holds each cell's own position).
+    if (sub != 0 && seg.rows > sub) {
+      const std::uint32_t step = seg.read_cells > cells.capacity ? sub : seg.rows;
+      if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
+      if (!v_rows.valid()) v_rows = b.Reshape(v, Shape({v_width, rows}));
+      const float sub_scale = d.scale_scores ? d.scale : 1.0F;
+      const ir::AttnParams sub_params{.scale = sub_scale,
+                                      .softcap = d.softcap,
+                                      .sinks = d.sinks,
+                                      .accumulate = ir::Accumulate::kF32};
+      const std::uint64_t read = f.step.ReadCells(s, cells);
+      for (std::uint32_t a = 0; a < seg.rows; a += step) {
+        const std::uint32_t r = std::min(step, seg.rows - a);
+        const auto part = [&](ir::TensorId t, std::uint64_t width) {
+          const auto nb = b.tensor(t).nb;
+          const format::Shape shape = Shape({width, r});
+          return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
+                        (std::uint64_t{seg.first_row} + a) * nb[1]);
+        };
+        const ir::TensorId store = f.step.SubStoreCells(s, cells, a, r);
+        EmitKvCacheStore(b, f.State(s, 0), part(k_rows, k_width), store, d.kv_encoding);
+        EmitKvCacheStore(b, f.State(s, 1), part(v_rows, v_width), store, d.kv_encoding);
+        if (!f.stream_needed) continue;
+        auto mask = f.step.SubMask(s, cells, d.window, a, r);
+        if (!mask) return std::unexpected(mask.error());
+        b.SetOwner(static_cast<std::uint8_t>(s));
+        const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false);
+        const ir::TensorId values =
+            EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false);
+        SegmentRows part_rows = seg;
+        part_rows.first_row = seg.first_row + a;
+        part_rows.rows = r;
+        part_rows.past = seg.past + a;
+        part_rows.outputs = 0;
+        outputs.push_back(EmitSegmentAttention(
+            b, EmitSegmentQueries(b, q, d.kd, d.heads, part_rows), keys, values, *mask, sinks,
+            sub_params, d.vd, d.heads, r, d.explicit_scores));
+        b.SetJoined();
+      }
+      continue;
+    }
     if (!d.borrowed && !d.stateless && !d.shared) {
       const ir::TensorId store = f.step.StoreCells(s, cells);
       if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
@@ -1662,84 +1725,99 @@ std::expected<void, std::string> Reference(RefIO& io) {
     if (d.injected && seg.rows + std::uint64_t{d.window} > capacity) {
       return std::unexpected("attention reference: an injected ring too small for its block");
     }
-    // The positions the cells hold through: the step's rows stored, or
-    // (borrowed) the positions before them.
-    const std::uint64_t end = std::uint64_t{seg.past} + (d.borrowed ? 0 : seg.rows);
-    // The model sees every position of a row's window; a ring that would
-    // overwrite one before the row attends cannot hold the step.
-    if (!d.borrowed && ring && end > capacity &&
-        seg.rows + std::uint64_t{d.window} > capacity + 1) {
-      return std::unexpected("attention reference: a ring too small for the rows and window");
-    }
-    // Rotate, then store every row before any row attends (the step's
-    // stores precede its attention).
-    for (std::uint64_t i = 0; i < seg.rows; ++i) {
-      const std::uint64_t r = first + i;
-      const auto pos = static_cast<std::int64_t>(seg.past + i);
-      if (d.rope_dims > 0) {
-        RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
-                    pos, seg_freqs);
+    // RingW: a plain window ring stores, then attends, a sub-segment at a
+    // time once a segment's rows pass its slack and its read wraps
+    // (model::RingSubRows), as Emit does.
+    const std::uint32_t ring_sub =
+        ring && !d.chunked_attention && !d.borrowed && !d.shared && !d.injected
+            ? model::RingSubRows(capacity, d.window)
+            : 0U;
+    const std::uint64_t part_rows =
+        ring_sub != 0 && seg.rows > ring_sub && seg.read_cells > capacity ? std::uint64_t{ring_sub}
+                                                                          : std::uint64_t{seg.rows};
+    for (std::uint64_t part = 0; part < seg.rows; part += part_rows) {
+      const std::uint64_t part_end = std::min<std::uint64_t>(seg.rows, part + part_rows);
+      // The positions the cells hold through: the step's rows stored, or
+      // (borrowed) the positions before them.
+      const std::uint64_t end = std::uint64_t{seg.past} + (d.borrowed ? 0 : part_end);
+      // The model sees every position of a row's window; a ring that would
+      // overwrite one before the row attends cannot hold the step.
+      if (!d.borrowed && ring && end > capacity &&
+          (part_end - part) + std::uint64_t{d.window} > capacity + 1) {
+        return std::unexpected("attention reference: a ring too small for the rows and window");
       }
-      apply_temp_tuning_row(r, pos);
-      if (d.kv_rotate) {
-        HadamardRowsRef(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.rot_k);
-      }
-      if (d.borrowed || d.shared) continue;
-      if (d.rope_dims > 0) {
-        RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
-                    d.kd, rope, pos, seg_freqs);
-      }
-      if (d.kv_rotate) {
-        HadamardRowsRef(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.rot_k);
-        HadamardRowsRef(std::span(v).subspan(r * d.kv_heads * d.vd, d.kv_heads * d.vd), d.rot_v);
-      }
-      const std::uint64_t cell = ring ? (seg.past + i) % capacity : seg.past + i;
-      if (cell >= capacity) return std::unexpected("attention reference: a row past the cache");
-      if (auto stored =
-              StoreKvCacheRow(kc, cell, k, r, d.kv_heads, d.kd, d.kv_encoding, io.store_row);
-          !stored) {
-        return stored;
-      }
-      if (auto stored =
-              StoreKvCacheRow(vc, cell, v, r, d.kv_heads, d.vd, d.kv_encoding, io.store_row);
-          !stored) {
-        return stored;
-      }
-    }
-    // An injected cache is read whole (StepContext::ReadCells).
-    const std::uint64_t read =
-        d.injected ? capacity : std::min<std::uint64_t>(capacity, seg.read_cells);
-    std::vector<std::uint8_t> visible(read);
-    for (std::uint64_t i = 0; i < seg.rows; ++i) {
-      const std::uint64_t r = first + i;
-      const auto p = static_cast<std::int64_t>(seg.past + i);
-      for (std::uint64_t c = 0; c < read; ++c) {
-        std::int64_t held = -1;
-        if (c < end) {
-          held = ring ? static_cast<std::int64_t>(c + (((end - 1 - c) / capacity) * capacity))
-                      : static_cast<std::int64_t>(c);
+      // Rotate, then store every row before any row attends (the step's
+      // stores precede its attention).
+      for (std::uint64_t i = part; i < part_end; ++i) {
+        const std::uint64_t r = first + i;
+        const auto pos = static_cast<std::int64_t>(seg.past + i);
+        if (d.rope_dims > 0) {
+          RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
+                      pos, seg_freqs);
         }
-        const bool in_win =
-            d.window == 0 ||
-            (d.chunked_attention ? (held >= 0 && (static_cast<std::uint64_t>(p) / d.window) ==
-                                                     (static_cast<std::uint64_t>(held) / d.window))
-                                 : (p - held < d.window));
-        // An injected cache's rows see every later row of their block too,
-        // and nothing past it: held < end (past + rows), by construction of
-        // these arithmetic held positions (c < end above); the device mask
-        // bounds it explicitly (engine/step_inputs.cc).
-        visible[c] =
-            held >= 0 && (held <= p ? in_win : d.injected && held < static_cast<std::int64_t>(end))
-                ? 1U
-                : 0U;
+        apply_temp_tuning_row(r, pos);
+        if (d.kv_rotate) {
+          HadamardRowsRef(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.rot_k);
+        }
+        if (d.borrowed || d.shared) continue;
+        if (d.rope_dims > 0) {
+          RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
+                      d.kd, rope, pos, seg_freqs);
+        }
+        if (d.kv_rotate) {
+          HadamardRowsRef(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.rot_k);
+          HadamardRowsRef(std::span(v).subspan(r * d.kv_heads * d.vd, d.kv_heads * d.vd), d.rot_v);
+        }
+        const std::uint64_t cell = ring ? (seg.past + i) % capacity : seg.past + i;
+        if (cell >= capacity) return std::unexpected("attention reference: a row past the cache");
+        if (auto stored =
+                StoreKvCacheRow(kc, cell, k, r, d.kv_heads, d.kd, d.kv_encoding, io.store_row);
+            !stored) {
+          return stored;
+        }
+        if (auto stored =
+                StoreKvCacheRow(vc, cell, v, r, d.kv_heads, d.vd, d.kv_encoding, io.store_row);
+            !stored) {
+          return stored;
+        }
       }
-      AttendCacheRow(
-          std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), kc, vc, read, visible, d.heads,
-          d.kv_heads, d.kd, d.vd, !d.scale_scores ? static_cast<double>(d.scale) : 1.0,
-          d.scale_scores ? static_cast<double>(d.scale) : 1.0, static_cast<double>(d.softcap),
-          sinks, std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd));
-      if (d.kv_rotate) {
-        HadamardRowsRef(std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd), d.rot_v);
+      // An injected cache is read whole (StepContext::ReadCells).
+      const std::uint64_t read =
+          d.injected ? capacity : std::min<std::uint64_t>(capacity, seg.read_cells);
+      std::vector<std::uint8_t> visible(read);
+      for (std::uint64_t i = part; i < part_end; ++i) {
+        const std::uint64_t r = first + i;
+        const auto p = static_cast<std::int64_t>(seg.past + i);
+        for (std::uint64_t c = 0; c < read; ++c) {
+          std::int64_t held = -1;
+          if (c < end) {
+            held = ring ? static_cast<std::int64_t>(c + (((end - 1 - c) / capacity) * capacity))
+                        : static_cast<std::int64_t>(c);
+          }
+          const bool in_win =
+              d.window == 0 ||
+              (d.chunked_attention
+                   ? (held >= 0 && (static_cast<std::uint64_t>(p) / d.window) ==
+                                       (static_cast<std::uint64_t>(held) / d.window))
+                   : (p - held < d.window));
+          // An injected cache's rows see every later row of their block too,
+          // and nothing past it: held < end (past + rows), by construction of
+          // these arithmetic held positions (c < end above); the device mask
+          // bounds it explicitly (engine/step_inputs.cc).
+          visible[c] =
+              held >= 0 &&
+                      (held <= p ? in_win : d.injected && held < static_cast<std::int64_t>(end))
+                  ? 1U
+                  : 0U;
+        }
+        AttendCacheRow(
+            std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), kc, vc, read, visible,
+            d.heads, d.kv_heads, d.kd, d.vd, !d.scale_scores ? static_cast<double>(d.scale) : 1.0,
+            d.scale_scores ? static_cast<double>(d.scale) : 1.0, static_cast<double>(d.softcap),
+            sinks, std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd));
+        if (d.kv_rotate) {
+          HadamardRowsRef(std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd), d.rot_v);
+        }
       }
     }
     first += seg.rows;

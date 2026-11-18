@@ -364,11 +364,18 @@ void ExpectWellFormed(const Lowered& w) {
   }
   for (const ggml_tensor* node : nodes) {
     if (!kg::LaunchesNothing(node)) EXPECT_TRUE(planned.contains(node)) << ggml_op_desc(node);
+    // Every device mask fits the producer's geometry (RingW: a ring attended
+    // as one part bounds its positions by the capacity, else the producer
+    // refuses it at run time, an HTTP 500 the CPU lowering never saw).
+    if (kg::LlmpOpOf(node) == kg::LlmpOp::kCausalMask) {
+      EXPECT_TRUE(kg::CausalMaskFits(node)) << ggml_get_name(node);
+    }
   }
 }
 
 // The inputs the step stages: each one a named leaf, a mask only in the
-// host-mask build, of its rows and cells.
+// host-mask build (a window ring's sub-segments, RingW, too take the device
+// producer), of its rows and cells.
 void ExpectInputs(const Lowered& w, bool device_masks) {
   std::map<std::uint64_t, const ggml_tensor*> by_address;
   for (const auto& [t, name] : w.leaves) {

@@ -139,7 +139,9 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
                       .ratio = in.ratio,
                       .overlap = in.overlap,
                       .ring = in.ring,
-                      .visible_capacity = in.visible_capacity};
+                      .visible_capacity = in.visible_capacity,
+                      .sub_first = in.sub_first,
+                      .sub_rows = in.sub_rows};
   std::size_t width = sizeof(std::int32_t);
   switch (in.kind) {
     case kn::InputKind::kHadamard:
@@ -171,7 +173,29 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
     case kn::InputKind::kMaskF32: {
       const std::uint64_t element_bytes = in.kind == kn::InputKind::kMaskF32 ? 4 : 2;
       if (in.segment >= shape.segments.size()) return Error("a mask names no segment");
-      const auto& segment = shape.segments[in.segment];
+      // A sub-segment's mask: its rows, from its first (RingW).
+      auto sub = co::SubSegment(shape.segments[in.segment], in.sub_first, in.sub_rows);
+      if (!sub) return Error(sub.error());
+      const pl::Segment& segment = *sub;
+      // A sub-segment's spans: its segment's within its rows, from its first
+      // (each whole: the ring's slack holds the widest, and a prompt chunk
+      // starts at one that would cross a sub-segment's end).
+      std::vector<RowSpan> sub_spans;
+      if (in.sub_rows != 0 && !spans.empty()) {
+        const std::uint64_t lo = in.sub_first;
+        const std::uint64_t hi = lo + in.sub_rows;
+        for (const RowSpan& s : spans) {
+          const std::uint64_t end = std::uint64_t{s.first} + s.rows;
+          if (end <= lo || s.first >= hi) continue;
+          if (s.first < lo || end > hi)
+            return Error(std::format(
+                "a bidirectional span of rows {} to {} crosses a window ring's sub-segment of "
+                "rows {} to {}",
+                s.first, end - 1, lo, hi - 1));
+          sub_spans.push_back({.first = static_cast<std::uint32_t>(s.first - lo), .rows = s.rows});
+        }
+        spans = sub_spans;
+      }
       std::uint64_t output_cells = 0, bytes = 0;
       if (in.mask_rows < segment.rows ||
           __builtin_mul_overflow(in.read, std::uint64_t{in.mask_rows}, &output_cells) ||

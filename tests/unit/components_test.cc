@@ -632,8 +632,8 @@ TEST(ComponentsTest, ValidateSpecRefusesWhatTheCatalogCannotRun) {
 
 // Gemma's state in closed form (the M3 layouts, retired with their
 // runners): a K and a V tensor per layer, a global one a cell a position,
-// a local one a ring of pad(min(context, window + rows), 256) cells, each
-// on its own extent.
+// a local one a ring of pad(min(context, window + min(rows,
+// kRingSlackRows)), 256) cells (RingW), each on its own extent.
 struct GemmaStateRef {
   struct Tensor {
     std::uint32_t layer = 0, cells = 0;
@@ -647,8 +647,10 @@ template <typename Profile>
 GemmaStateRef GemmaState(const Profile& p, std::uint32_t context, std::uint32_t rows) {
   GemmaStateRef ref;
   const auto global_cells = static_cast<std::uint32_t>(PadUp(context, 256));
-  const auto local_cells =
-      static_cast<std::uint32_t>(PadUp(std::min<std::uint64_t>(context, p.window + rows), 256));
+  const auto local_cells = static_cast<std::uint32_t>(
+      PadUp(std::min<std::uint64_t>(
+                context, p.window + std::min<std::uint64_t>(rows, model::kRingSlackRows)),
+            256));
   for (std::uint32_t il = 0; il < p.layers; ++il) {
     for (const bool value : {false, true}) {
       const auto width = (value ? p.value_dim : p.key_dim) * p.kv_heads;
@@ -1318,7 +1320,15 @@ TEST(ComponentsTest, BiasedAttentionAndExplicitScoresMatchTheirReference) {
   }
 }
 
-TEST(ComponentsTest, ARingTooSmallForItsRowsAndWindowIsRefused) {
+// RingW: a window ring of fewer cells than a chunk's rows and window
+// (model::RingSubRows: 20 - 8 = 12 rows a sub-segment) stores, then
+// attends, a sub-segment at a time; a segment with bidirectional spans too
+// (each span stays within one: the slack holds the widest, PlanRows starts a
+// chunk at one that would cross, and its host mask refuses one that does).
+TEST(ComponentsTest, ARingSplitsAChunkPastItsSlackIntoSubSegments) {
+  EXPECT_EQ(model::RingSubRows(20, 8), 12U);
+  EXPECT_EQ(model::RingSubRows(8, 8), 0U);
+  EXPECT_EQ(model::RingSubRows(20, 0), 0U);
   const ComponentRef r = Attention(8, 0.0, false, "neox", "pre");
   auto in = MakeInstance(r, kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value());
@@ -1327,24 +1337,84 @@ TEST(ComponentsTest, ARingTooSmallForItsRowsAndWindowIsRefused) {
   const auto build = [&](planner::Segment s) {
     return BuildComponent(*in, {.segments = {s}}, formats, cells);
   };
-  // 14 rows after 10 positions store position 23 in cell 3 before the
-  // first row (position 10, window 8) reads position 3 there: refused.
-  EXPECT_FALSE(build(Seg(0, 14, 10, 32, 1)));
-  // 13 rows overwrite only position 2, which no row sees; 14 rows that do
-  // not wrap overwrite nothing.
-  EXPECT_TRUE(build(Seg(0, 13, 10, 32, 1)));
-  EXPECT_TRUE(build(Seg(0, 14, 0, 32, 1)));
-  // The scalar reference refuses the same step.
-  RefIO io{.instance = &*in};
-  io.segments = {{.rows = 14, .past = 10, .read_cells = 32, .outputs = 1}};
-  io.state_cells = {20, 20};
-  io.state = {{std::vector<double>(20 * 64), std::vector<double>(20 * 64)}};
-  io.stream.assign(kWidth * 14, 0.0);
-  io.weights.resize(in->def->roles.size());
+  EXPECT_TRUE(build(Seg(0, 14, 10, 32, 1)));
+  EXPECT_TRUE(build(Seg(0, 40, 10, 64, 1)));
+  planner::Segment spans = Seg(0, 14, 10, 32, 1);
+  spans.spans = true;
+  EXPECT_TRUE(build(spans));
+  // A segment within its sub-segment rows keeps one attention.
+  spans.rows = 12;
+  EXPECT_TRUE(build(spans));
+}
+
+// The truth of a window: a row sees the positions of its window whatever
+// the ring's cells. The scalar reference over a 20-cell ring (sub-segments
+// past 12 rows) gives the outputs it gives over 128 cells, which never
+// wrap, for chunks wider than the ring, at depths past it.
+TEST(ComponentsTest, RingSubSegmentsSeeTheSameWindowAsAnUnwrappedCache) {
+  const ComponentRef r = Attention(8, 0.0, false, "neox", "pre");
+  auto in = MakeInstance(r, kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value());
   const auto shapes = in->def->shapes(*in);
   ASSERT_TRUE(shapes.has_value());
-  for (const RoleShape& s : *shapes) io.weights[s.role].assign(s.ne[0] * s.ne[1], 0.0F);
-  EXPECT_FALSE(in->def->reference(io));
+  const std::vector<std::vector<RefSegment>> steps{
+      {{.rows = 30, .past = 0, .read_cells = 32, .outputs = 30}},
+      {{.rows = 1, .past = 30, .read_cells = 32, .outputs = 1}},
+      {{.rows = 27, .past = 31, .read_cells = 64, .outputs = 27}},
+      {{.rows = 14, .past = 58, .read_cells = 96, .outputs = 14}},
+      {{.rows = 1, .past = 72, .read_cells = 96, .outputs = 1}},
+  };
+  const auto run = [&](std::uint64_t capacity) {
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+    RefIO io{.instance = &*in};
+    io.weights.resize(in->def->roles.size());
+    for (const RoleShape& s : *shapes) {
+      io.weights[s.role].resize(s.ne[0] * s.ne[1]);
+      for (float& x : io.weights[s.role])
+        x = s.ne[1] == 1 ? 1.0F + (0.25F * u(rng)) : 0.3F * u(rng);
+    }
+    io.state_cells = {capacity, capacity};
+    std::vector<std::vector<double>> state{std::vector<double>(capacity * 64),
+                                           std::vector<double>(capacity * 64)};
+    std::vector<double> out;
+    for (const auto& step : steps) {
+      io.segments = step;
+      io.state = {state};
+      io.stream.resize(kWidth * step[0].rows);
+      for (std::size_t i = 0; i < io.stream.size(); ++i)
+        io.stream[i] = 0.5 * std::sin(static_cast<double>(i + (step[0].past * kWidth)) * 0.37);
+      const auto done = in->def->reference(io);
+      EXPECT_TRUE(done) << (done ? "" : done.error());
+      state = io.state[0];
+      out.insert(out.end(), io.stream.begin(), io.stream.end());
+    }
+    return out;
+  };
+  const std::vector<double> ring = run(20);
+  const std::vector<double> whole = run(128);
+  ASSERT_EQ(ring.size(), whole.size());
+  for (std::size_t i = 0; i < ring.size(); ++i) ASSERT_NEAR(ring[i], whole[i], 1e-12) << i;
+}
+
+// The graph's sub-segments (sub-segment stores, held positions and masks)
+// against the scalar reference, chunks wider than the ring at depths past
+// it, two slots in one step.
+TEST(ComponentsTest, RingSubSegmentsMatchTheReference) {
+  const ComponentRef r = Attention(8, 50.0, false, "neox", "sandwich");
+  auto in = MakeInstance(r, kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value());
+  const std::array<std::uint64_t, 2> cells{20, 20};
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 30, 0, 32, 30), Seg(3, 5, 0, 32, 5)}}},
+      {.shape = {.segments = {Seg(0, 1, 30, 32, 1), Seg(3, 1, 5, 32, 1)}}},
+      {.shape = {.segments = {Seg(3, 27, 6, 64, 27), Seg(0, 14, 31, 64, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 45, 64, 1)}}},
+  };
+  for (const Encoding e : {Encoding::kF32, Encoding::kQ8_0}) {
+    SCOPED_TRACE(static_cast<int>(e));
+    Compare(*in, AttentionFormats(e), cells, steps, kOutputTolerance, kF16StateTolerance);
+  }
 }
 
 TEST(ComponentsTest, AttentionStateOnlyStepsWriteTheSameState) {

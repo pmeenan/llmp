@@ -191,12 +191,17 @@ static_assert(sizeof(ComponentHold) <= 4096);  // StoredBindingBytes fixed owner
 
 // Owned preparation phase. The actual stored/composed contracts supply every
 // row, state and batching limit; no serving family supplies capabilities.
-Status PrepareComponentState(ComponentHold& hold, std::uint32_t context, std::uint32_t max_rows) {
+// `span_rows`: the widest bidirectional span the target's chunks carry (a
+// vision LLM's media rows, D-129), which its sub-segmented window rings'
+// slack holds (model::RingSlackRows); drafter stages take no spans.
+Status PrepareComponentState(ComponentHold& hold, std::uint32_t context, std::uint32_t max_rows,
+                             std::uint32_t span_rows) {
   hold.layouts.reserve(hold.spec.stages.size());
   hold.batching.reserve(hold.spec.stages.size());
   hold.stages.reserve(hold.spec.stages.size());
   for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
-    auto layout = components::StageLayout(hold.spec, stage, context, max_rows);
+    auto layout = components::StageLayout(hold.spec, stage, context, max_rows,
+                                          stage == 0 ? std::min(span_rows, max_rows) : 0U);
     if (!layout) return Error(layout.error());
     auto batching = components::StageBatching(hold.spec, stage);
     if (!batching) return Error(batching.error());
@@ -990,7 +995,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     // of an extent or more on its own extents (its growth crosses extents
     // with every other's), smaller ones packed, a bank kept contiguous.
     static_assert(model::kStateExtent == kExtent, "state is laid out over the paged extent");
-    if (auto state = PrepareComponentState(*hold, settings.context.value, configured_chunk); !state)
+    const std::uint32_t span_rows = options.injected_prompts ? options.media_rows : 0U;
+    if (auto state =
+            PrepareComponentState(*hold, settings.context.value, configured_chunk, span_rows);
+        !state)
       return Error(state.error());
     const model::StateLayoutDerived& target = hold->layouts.front();
     const auto caps = hold->batching.front();
@@ -1033,6 +1041,18 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
           return verify_rows > layout.max_rows;
         }))
       return Error("the complete verify exceeds its actual stage row bounds");
+    // A verify's rejected rows are truncated (model::Rollback::kTruncate):
+    // a sub-segmented window ring keeps its accepted rows' windows only if
+    // the verify's rows overwrite no cell of them, i.e. fit beside its
+    // window in one sub-segment (RingW: model::RingSubRows).
+    for (const auto& layout : hold->layouts) {
+      const auto subs = model::SubSegmentRows(layout);
+      if (verify_rows != 0 && !subs.empty() && verify_rows > subs.front())
+        return Error(std::format(
+            "a verify of {} rows exceeds a window ring's {}-row sub-segments (its rollback "
+            "would overwrite its accepted rows' window)",
+            verify_rows, subs.front()));
+    }
     const std::uint32_t read_align = serving_policy->read_align();
     engine::DecodingMode mode;
     if (speculate)

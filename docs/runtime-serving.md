@@ -370,7 +370,11 @@ blocks once, about 10 ns a block visit on x86-64 without SIMD, measured by
 the P3a-3c review); no time, scan or count cap applies (D-102). A media
 prompt's chunk
 is raised to hold an image's rows whole; other chunks keep
-`prefill_chunk`. A follow-up turn reuses the turn that showed the image
+`prefill_chunk`. A sliding-window cache holds its window and a slack of at
+least an image's most rows (RingW; not the chunk's rows): a chunk wider
+than that attends in sub-segments, and a chunk ends before an image that
+would cross a sub-segment's end, so an image's rows always attend
+together. A follow-up turn reuses the turn that showed the image
 (the history keys an image's rows by its digest). **Video is served on
 Gemma 4 26B-A4B only**, whose reply-score gate (G4) passes on P5b's
 frame-order and frame-count clips; every other model refuses it (`400`,

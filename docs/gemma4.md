@@ -105,9 +105,14 @@ Prepared expert arrays bind one expert slice and its count separately, with
 Each request slot gets the same independent virtual layout. Each layer's
 F16 K and V cache starts on a 2 MiB boundary. Global caches append through
 padded context; local caches have
-`pad(min(context, window + max_rows), 256)` cells. The additional chunk room
-preserves every query's window when the complete chunk is written before
-attention starts. Absolute position modulo local capacity selects its ring
+`pad(min(context, window + slack), 256)` cells, the slack
+`min(max_rows, max(1,024, media_rows))` (RingW: sized by the window, not the
+prefill chunk; a vision LLM's widest image span fits it). A chunk wider than
+the slack whose reads wrap the ring stores, then attends, one sub-segment of
+`cells - window` rows at a time, so every query's window is in the ring when
+it attends; an image's rows always sit in one sub-segment. A local cache a
+later layer shares (E2B/E4B KV sharing) is read after its owner stores the
+whole chunk and keeps `window + max_rows`. Absolute position modulo local capacity selects its ring
 cell. Public layouts, bounds and read alignment are checked before returning
 indices or footprints. Arithmetic stays within the verified profile/context
 bounds, including the full 262K virtual layout.

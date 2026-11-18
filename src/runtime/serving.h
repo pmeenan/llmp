@@ -1986,6 +1986,10 @@ class Llm : public Served {
 
   engine::PagedNode* node_ = nullptr;
   std::uint32_t max_rows_ = 0;  // the prefill chunk (runtime/prefill.h), set at construction
+  // The target's sub-segmented window rings' sub-segment rows (RingW,
+  // model::SubSegmentRows): a prompt chunk starts at a bidirectional span
+  // that would cross one's end (PromptSession::PlanRows).
+  std::vector<std::uint32_t> ring_sub_rows_;
   std::optional<std::uint32_t> configured_rows_;  // the configuration's prefill_chunk
   std::uint32_t context_ = config::kDefaultContext;
   bool speculate_ = false;

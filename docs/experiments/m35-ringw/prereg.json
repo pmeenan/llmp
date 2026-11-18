@@ -1,0 +1,85 @@
+{
+ "slice": "RingW",
+ "written": "2026-11-16, before any run of the new arm",
+ "cause": "A non-chunked sliding-window ring held pad(min(context, window + max_rows)) cells (model/state_contract.cc CellsOf), and once a slot's depth passes the ring every step reads the whole ring (UsedCells, StepContext::ReadCells, attention.cc's K/V views from cell 0) while the mask hides all but the window: decode cost grew with the prefill chunk (D2f-2d: Gemma 4 26B-A4B decode at 8K 0.846x main when the chunk went 128 -> 4,096).",
+ "change": "A plain window ring holds window + min(max_rows, kRingSlackRows = 512) cells; a ring another layer of its stage shares (shared_in_stage readers read after the whole chunk is stored) and chunked rings keep their old sizes. A segment of more rows than RingSubRows = cells - window stores, then attends, one sub-segment at a time (attention.cc Emit and Reference; StepContext::SubStoreCells/SubMask: host masks of sub-segment held positions). A segment with bidirectional spans that would split is refused.",
+ "arms": {
+  "main": "tools/refbuild of the main tip this tree is rebased on, spark-native",
+  "new": "this tree, spark-native, built on spark"
+ },
+ "correctness": {
+  "unit": "state_contract_test WindowRingsAreSizedByTheirWindowAndABoundedSlack; components_test ARingSplitsAChunkPastItsSlackIntoSubSegments, RingSubSegmentsSeeTheSameWindowAsAnUnwrappedCache (reference over a 20-cell ring == over 128 cells, 1e-12: the truth of a window does not depend on the ring), RingSubSegmentsMatchTheReference (graph vs scalar reference, F32 and Q8_0 weights, chunks 27-30 rows > 12-row sub-segments, depths past the ring, two slots); existing spill/restore and past-dependence tests in the shared set",
+  "pass": "all pass; shared -LE 'models|timing' set and the touched models tests (gemma, gpt-oss) pass with 0 failures and every Skipped read"
+ },
+ "quality": {
+  "what": "the affected families against their existing independent truths: gemma2/gemma3/gemma26/gemma31 and gpt-oss-120b on their committed truth-gate recipes at a chunk past the slack (4,096) and at depth past the ring",
+  "pass": "within each recipe's committed bounds (unchanged); closer to truth than main passes"
+ },
+ "speed": {
+  "cells": "decode (64 tokens) at depth 2,048 and 8,192 and C1 prefill of those prompts: g41 (Gemma 4 26B-A4B EXL3 4.10), gemma26, gemma3, gemma2 (depth 6,144 at its 8,192 context), gpt-oss-120b; CHUNK 128, 1,024, 4,096; sanity: llama32-1b-q8_0 and qwen38-gguf one cell each (depth 2,048, default chunk)",
+  "protocol": "--gpu jobs on spark, ABBA (main, new, new, main) per model, 3 repeats per run; page cache dropped before every server start (RE-057)",
+  "decode_pass": "new/main >= 0.97 (medians) or overlapping [min-max] ranges in every cell (decode must not regress anywhere); expected gain at chunk >= 1,024 recorded",
+  "prefill_pass": "new/main >= 0.97 (medians) or overlapping ranges in every cell (sub-segment attention must not slow prefill)",
+  "memory": "ring cells and bytes per layout (llmp-runtime settings / state layout) per model and chunk, both arms, reported; new <= main everywhere"
+ },
+ "decision_tree": {
+  "decode or prefill cell fails": "if a prefill cell fails with slack 512, measure slack 1,024 on that model (one constant, shared); keep the slack whose every cell passes; if none, hand back with the numbers",
+  "quality fails": "a sub-segment bug: debug against the scalar reference, never loosen a bound",
+  "spans refusal hits a served image path": "raise the slack to the widest qualified span (D-129 media_rows) or size span-bearing stages' rings by their media chunk; recorded"
+ },
+ "amendments": [
+  {
+   "date": "2026-11-16",
+   "label": "A1: span slack (orchestrator ruling), before any run of the new arm",
+   "change": "A plain window ring's slack is RingSlackRows = min(max_rows, max(kRingSlackRows, span_rows)), span_rows the widest bidirectional span its stage carries (a vision LLM's media_rows, D-129: Gemma 4's 1,120), so every served image span fits one sub-segment. Sub-segment masks carry their segment's spans (shifted to their rows); a prompt chunk starts at a span that would cross a sub-segment's end (Llm::PromptSession::PlanRows); a mask whose span crosses one is refused at staging. A verify (kTruncate rollback) of more rows than a ring's sub-segment is refused at plan time.",
+   "added_checks": "injected_rows_test ASubSegmentsSpanMaskIsItsSegmentsRows; state_contract_test span slack cases; vision_serving_gemma4_gpu_test (models) at its default chunk and at LLMP_TEST_PREFILL_CHUNK=4096, incl. ALargeImagePromptScoresWithinTheBounds (1,064-row image vs mtmd within its committed bounds)",
+   "pass": "all pass with 0 failures, every Skipped read"
+  },
+  {
+   "date": "2026-11-16",
+   "label": "A2: quality recipe, before any quality run",
+   "why": "Of the prereg's 'committed truth-gate recipes', only gpt-oss-120b's reaches depth past its ring at chunk 4,096 (m35-gpt-oss-120b: qgate.sh native depth 4096 vs the exact FP32 forward on the GGUF's weights, bounds-forward-ggufw-depth.json). Gemma 2/3 have D2f-2d's uncommitted llama.cpp gate; Gemma 4 26B/31B have none past 1,152 IDs.",
+   "gemma": "qgate-gemma.sh (D2f-2d's, extended): llama.cpp on the same GGUF (gemma26/gemma31: the published aliases' unsloth GGUFs, gemma4_joined_golden.sh) teacher-forced on the corpus's first IDs (gemma2/26/31 6,144 at context 8,192; gemma3 3,584 at 4,096); bounds by D3b's rule from llama.cpp's own spread over 8/64/512/2,048-row batches and flash attention off, written by `bounds` before any native run, never rewritten. gemma2/gemma3 reuse D2f-2d's llama.cpp dumps (same script and prompts, spark-b). Raw-text scoring of instruct models: this measures engine parity against an independent implementation on the axis RingW changes (attention over a wrapped ring), not turn-format quality (RE-056).",
+   "candidates": "new arm at chunk 4,096 (tag new4096); main arm (refbuild ade94ac5) at chunk 4,096 (tag main4096) recorded for context",
+   "pass": "new4096 within every bound of each model; gpt-oss within bounds-forward-ggufw-depth.json. Fail: a sub-segment bug; debug against the scalar reference, never loosen a bound. If main4096 also fails a bound, it is an existing gap: recorded, compared new vs main (closer to truth passes)."
+  },
+  {
+   "date": "2026-11-16",
+   "label": "A3: speed host and harness, before any speed run",
+   "host": "spark-b, not spark: D2f-2d's g41 import and Gemma 4 IDs live there (both GB10 Sparks on the same stack); main arm = tools/refbuild ade94ac5 built on spark-b, new arm = this tree's spark-native build on spark-b",
+   "harness": "run.sh speed (D2f-2d's, cut down) one server start per run; per model and chunk ABBA (main1 new1 new2 main2), each run 3 repeats at depths 2,048 and 8,192 (gemma2: 2,048 and 6,144 at context 8,192; others context 16,384), 64-token decode; summarize.py pools both runs of an arm (6 samples) and applies decode_pass / prefill_pass as written (>= 0.97 medians or overlapping ranges); sanity cells llama32-1b-q8_0 and qwen38-gguf at depth 2,048, default chunk, one ABBA",
+   "memory": "run.sh settings ARM CHUNK (llmp-runtime settings --json, each model at CHUNK) and bench.py peak GiB per arm"
+  },
+  {
+   "date": "2026-11-16",
+   "label": "A4: slack 1,024 (decision tree, prefill cells failed at slack 512), before any run of the s1024 arm",
+   "why": "speed4 (spark-b, slack 512) failed prefill: gemma26 chunk 4,096 0.946x/0.961x (depth 2,048/8,192), gemma3 chunk 1,024 0.969x/0.969x, gemma3 chunk 4,096 0.947x/0.961x (medians, ranges disjoint). Decode and memory passed.",
+   "rebase": "tree rebased onto main 7fe5b4d7; main arm = tools/refbuild 7fe5b4d7, new arm = this tree's spark-native build, s1024 arm = this tree with kRingSlackRows = 1,024 (only that constant changed), all three built on the measuring host",
+   "host": "spark (GB10, same stack as spark-b; D2f-2d's g41 import there has the same artifact id 8aad4fd3... and the same Gemma 4 / Gemma 3 IDs); spark-b is running speed5",
+   "cells": "g41, gemma26, gemma3 at CHUNK 1,024 and 4,096, depths 2,048 and 8,192, 3 repeats, context 16,384; order per model and chunk main, new, s1024, s1024, new, main; page cache dropped before every server start (RE-057); llmp-runtime settings of all three arms at 1,024 and 4,096 for memory",
+   "pass": "unchanged speed bounds, s1024 vs main: prefill and decode s1024/main >= 0.97 (medians) or overlapping [min-max] ranges in every cell; memory s1024 <= main everywhere",
+   "decision": "s1024 passes every cell: kRingSlackRows = 1,024, gemma2 and gpt-oss cells re-measured at 1,024 before landing. Otherwise: device-built sub-segment masks / fewer launches (a new amendment before its run); if that also fails, hand back with the numbers. Bounds are never loosened."
+  },
+  {
+   "date": "2026-11-16",
+   "label": "A5: device-built sub-segment masks (decision tree after A4), before any run of these arms",
+   "a4_result": "spark, main 7fe5b4d7 vs new (slack 512) vs s1024, 6 runs of 3 per arm and cell: slack 512 failed prefill gemma26@4096 0.947x/0.962x, gemma3@4096 0.947x/0.963x, g41@4096 depth 2,048 0.968x; slack 1,024 passed every cell but gemma3@4096 depth 8,192 prefill 0.966x (ranges disjoint). Decode passed everywhere in both. Even a ring that does not wrap (gemma3 s1024, 2,048 rows in 2,048 cells) lost ~2% prefill: every sub-segment mask, the one-part one included, was a host mask of read x rows F16 staged per step, where main's whole-chunk mask is the device producer.",
+   "change": "A window ring's sub-segment mask (no spans, not frozen or ahead) is built by the device causal-ring producer (kernels/ggml/lower.cc) over its rows' positions view: the window policy reads only each row's own position and the ring holds every row's window beside the sub-segment's later rows (RingSubRows) or has not wrapped. Spans keep host masks. Rebased onto main 011a5bd1; main arm = tools/refbuild 011a5bd1.",
+   "checks_first": "ggml_lower_gemma4_test (device builds stage no mask again), components_test, injected_rows_test, state_contract_test; then the gemma2/gemma3 truth gates (qgate-gemma.sh, A2's bounds) and gpt-oss's at chunk 4,096 on the chosen slack before landing",
+   "cells": "as A4 (g41, gemma26, gemma3; chunks 1,024 and 4,096; depths 2,048 and 8,192; main, new, s1024, s1024, new, main; 3 repeats; spark)",
+   "pass": "unchanged: >= 0.97 medians or overlapping ranges, prefill and decode, every cell; ring bytes <= main",
+   "decision": "keep the smallest slack (512 before 1,024) whose every cell passes, then measure gemma2 and gpt-oss at it; if neither passes every cell, hand back with the numbers. Never loosen a bound.",
+   "fix_2026-11-16": "The first A5 run stopped at its first s1024 cell (gemma3 chunk 4,096, depth 2,048: HTTP 500): the device producer refuses a mask of more rows than capacity - window (CheckCausalMask), which a ring attended as one part (2,048 rows, 2,048 cells, no wrap) asks for. Fix: such a mask's position bound is the capacity (its reads do not wrap, so every position is below it). Every arm is rerun from the start (prefix a5b) on the fixed binaries; the 8 finished a5 runs are discarded, not pooled."
+  },
+  {
+   "date": "2026-11-17",
+   "label": "A6: slack 1,024 chosen; gemma2 and gpt-oss cells, before any a6 run",
+   "a5b_result": "spark, main 011a5bd1 vs new (slack 512) vs s1024, both with device sub-segment masks and the limit=capacity fix, 6 runs of 3 per arm and cell: slack 512 failed prefill gemma26@4096 depth 2,048 0.968x and gemma3@4096 depth 2,048 0.956x (every other cell passed); slack 1,024 passed every cell (prefill 0.992-1.003x, decode 0.960-1.177x, all >= 0.97 medians or overlapping ranges). Peak GiB: chunk 4,096 s1024 below main (g41 35.0 vs 36.2, gemma26 36.8 vs 38.0, gemma3 8.03 vs 8.71); chunk 1,024 within main's run-to-run range (the rings have the same cells as main there).",
+   "decision": "kRingSlackRows = 1,024 (the smallest slack whose every cell passed).",
+   "cells": "spark-b, main = tools/refbuild 987ef692 (RINGW_BASE), new = this tree (slack 1,024) rebased on 987ef692, spark-native on spark-b; gemma2 (context 8,192, depths 2,048 and 6,144) and gptoss (context 16,384, depths 2,048 and 8,192) at CHUNK 1,024 and 4,096, main new new main, 3 repeats; IDs re-made first (run.sh ids, SelfArt artifacts)",
+   "pass": "unchanged: prefill and decode new/main >= 0.97 medians or overlapping ranges in every cell; peak GiB at or below main's range. A failing cell is handed back with numbers (no further iteration).",
+   "quality": "qgate-gemma.sh gemma2/gemma3/gemma26/gemma31 at chunk 4,096 (gemma3 3,584) and gpt-oss qgate depth 4096 on the final (slack 1,024) binaries, A2's bounds unchanged (tag final1024).",
+   "stableid_2026-11-17": "The gpt-oss cells ran (spark-b, main 987ef692, 3 repeats ABBA) before StableID (main b4643c10/d806e2c7) resealed the stores; builds before b4643c10 cannot open resealed artifacts and the gemma2 cells had failed on their IDs (too few IDs for depth 6,144). The tree was rebased onto d806e2c7; gemma2 is measured against tools/refbuild d806e2c7 (RINGW_BASE) with IDs from CTX=8192 CHARS=20000 PIECES=5; the quality gates and models tests are rerun on the rebased tree."
+  }
+ ]
+}

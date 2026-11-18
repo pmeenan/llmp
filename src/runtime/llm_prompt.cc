@@ -147,6 +147,18 @@ std::uint32_t Llm::PromptSession::PlanRows(std::uint32_t at, std::uint32_t end,
     else if (span_end - at <= std::max(cap, model_.media_rows()) && span_end <= end)
       rows = static_cast<std::uint32_t>(span_end - at);
   }
+  // RingW: a sub-segmented window ring attends the chunk in sub-segments of
+  // its RingSubRows from the chunk's first row, and a span must not cross
+  // one's end (its slack holds the widest span, so one starting a chunk
+  // fits): the chunk ends before a later span that would.
+  for (const engine::RowSpan& s : media_spans_) {
+    if (s.first <= at || s.first >= std::uint64_t{at} + rows) continue;
+    const std::uint64_t first = s.first - at;
+    const std::uint64_t last = first + s.rows - 1;
+    if (std::ranges::any_of(model_.ring_sub_rows_,
+                            [&](std::uint32_t sub) { return first / sub != last / sub; }))
+      rows = std::min(rows, static_cast<std::uint32_t>(first));  // spans in any order
+  }
   return rows;
 }
 

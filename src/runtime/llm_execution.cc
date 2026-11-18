@@ -220,6 +220,7 @@ Status Llm::Setup() {
   context_ = std::min(context_, layout.context);
   max_rows_ = std::max<std::uint32_t>(std::min(max_rows_, layout.max_rows), 1);
   if (caps_.max_segment_rows != 0) max_rows_ = std::min(max_rows_, caps_.max_segment_rows);
+  ring_sub_rows_ = model::SubSegmentRows(layout);
   // A full chunk as the prompts cut it (tiled, PrefillRows): the prefill
   // lookahead records ahead only a next chunk of these rows.
   prefill_.chunk_rows = PrefillRows(max_rows_, max_rows_);
@@ -1963,10 +1964,20 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
         if (end > unit.past && s.first < std::uint64_t{unit.past} + unit.rows &&
             (s.first < unit.past || end > std::uint64_t{unit.past} + unit.rows))
           cut = true;
+        // RingW: nor may a span inside the chunk cross the end of a
+        // sub-segment of a sub-segmented window ring (PlanRows ends the
+        // chunk before one): refused for this unit, not the whole step.
+        else if (end > unit.past && s.first < std::uint64_t{unit.past} + unit.rows) {
+          const std::uint64_t first = s.first - unit.past, last = end - 1 - unit.past;
+          if (std::ranges::any_of(ring_sub_rows_,
+                                  [&](std::uint32_t sub) { return first / sub != last / sub; }))
+            cut = true;
+        }
       }
       if (cut) {
-        unit.result = Error(std::format("{}'s prompt chunk [{}, {}) splits a bidirectional span",
-                                        name_, unit.past, unit.past + unit.rows));
+        unit.result = Error(std::format(
+            "{}'s prompt chunk [{}, {}) splits a bidirectional span or a ring sub-segment", name_,
+            unit.past, unit.past + unit.rows));
         injected.resize(first_injected);
         continue;
       }

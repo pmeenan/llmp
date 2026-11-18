@@ -398,10 +398,15 @@ std::expected<void, std::string> CheckCells(const SegmentRows& s, const CellKey&
       return Refused(
           std::format("positions through {} past a cache of {} cells", end, cells.capacity));
     }
-    if (cells.ring && s.rows > cells.capacity) {
+    // RingW: a ring attended in sub-segments holds each sub-segment's rows
+    // beside its window (model::RingSubRows).
+    const bool split =
+        cells.ring && cells.sub_segments && model::RingSubRows(cells.capacity, window) != 0;
+    if (cells.ring && !split && s.rows > cells.capacity) {
       return Refused(std::format("{} rows in a ring of {} cells", s.rows, cells.capacity));
     }
-    if (cells.ring && end > cells.capacity && std::uint64_t{s.rows} + window > cells.capacity + 1) {
+    if (cells.ring && !split && end > cells.capacity &&
+        std::uint64_t{s.rows} + window > cells.capacity + 1) {
       return Refused(std::format("{} rows and a window of {} in a ring of {} cells", s.rows, window,
                                  cells.capacity));
     }
@@ -1043,10 +1048,11 @@ StageContracts(const spec::ModelSpec& spec, std::size_t stage) {
 std::expected<model::StateLayoutDerived, std::string> StageLayout(const spec::ModelSpec& spec,
                                                                   std::size_t stage,
                                                                   std::uint32_t context,
-                                                                  std::uint32_t max_rows) {
+                                                                  std::uint32_t max_rows,
+                                                                  std::uint32_t span_rows) {
   auto contracts = StageContracts(spec, stage);
   if (!contracts) return std::unexpected(contracts.error());
-  return model::ExtentLayout(*contracts, context, max_rows, model::kStateExtent);
+  return model::ExtentLayout(*contracts, context, max_rows, model::kStateExtent, span_rows);
 }
 
 std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec& model,
@@ -1088,7 +1094,9 @@ std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec
     constexpr std::uint64_t limit = std::numeric_limits<std::int32_t>::max();
     for (const Geometry& g : geometry) {
       const std::array contracts{std::pair{std::uint32_t{0}, g.contract}};
-      auto layout = model::ExtentLayout(contracts, context, rows, model::kStateExtent);
+      // Rings at their widest (a span as wide as the chunk: RingSlackRows'
+      // most), so the bound holds whatever spans the layout carries.
+      auto layout = model::ExtentLayout(contracts, context, rows, model::kStateExtent, rows);
       if (!layout) return false;
       std::uint64_t bank = 0;
       for (const MaskUse& mask : g.masks) {
@@ -1257,6 +1265,67 @@ ir::TensorId StepContext::StoreCells(std::size_t segment, const CellKey& cells) 
             std::format("cells.{}.{}{}", segment, cells.capacity, cells.ring ? ".ring" : ""));
   store_cells_.emplace(key, id);
   return id;
+}
+
+ir::TensorId StepContext::SubStoreCells(std::size_t segment, const CellKey& cells,
+                                        std::uint32_t first, std::uint32_t rows) {
+  const ir::TensorId all = StoreCells(segment, cells);
+  const format::Shape shape = ir::ShapeOf({rows});
+  const std::uint64_t row_bytes = sizeof(std::int64_t);
+  return b_.View(all, shape, {row_bytes, row_bytes * rows, row_bytes * rows, row_bytes * rows},
+                 std::uint64_t{first} * row_bytes);
+}
+
+std::expected<ir::TensorId, std::string> StepContext::SubMask(std::size_t segment,
+                                                              const CellKey& cells,
+                                                              std::uint32_t window,
+                                                              std::uint32_t first,
+                                                              std::uint32_t rows) {
+  if (segment >= segments_.size()) return Refused("a sub-segment mask of no segment");
+  const SegmentRows& seg = segments_[segment];
+  if (rows == 0 || first >= seg.rows || rows > seg.rows - first)
+    return Refused("a sub-segment past its segment's rows");
+  if (!cells.ring || cells.chunk != 0 || cells.frozen || cells.recent || cells.block != 0)
+    return Refused("sub-segments of other than a plain window ring");
+  const auto key = std::tuple{segment, cells, window, first, rows};
+  if (const auto at = sub_masks_.find(key); at != sub_masks_.end()) return at->second;
+  const std::uint64_t read = ReadCells(segment, cells);
+  const auto context = b_.context();
+  b_.SetComponent(kFrameworkComponent);
+  b_.SetOwner(static_cast<std::uint8_t>(segment));
+  const ir::TensorId held =
+      Input(InputKind::kCellPositions, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({read})), cells, read,
+            std::format("held.{}.{}.ring.sub{}+{}", segment, cells.capacity, first, rows));
+  inputs_.back().sub_first = first;
+  inputs_.back().sub_rows = rows;
+  const ir::TensorId positions = SegmentPositions(segment);
+  b_.SetComponent(kFrameworkComponent);
+  b_.SetOwner(static_cast<std::uint8_t>(segment));
+  const format::Shape row_shape = ir::ShapeOf({rows});
+  const ir::TensorId sub_positions = b_.View(
+      positions, row_shape, {4, 4ULL * rows, 4ULL * rows, 4ULL * rows}, std::uint64_t{first} * 4);
+  const ir::MaskParams params{.kind = ir::MaskKind::kWindow, .window = window};
+  // A segment's bidirectional spans: its sub-segment's rows see up to their
+  // span's last row (each span within one sub-segment; the host mask
+  // refuses one that crosses its rows, engine/step_inputs.cc).
+  ir::TensorId mask{};
+  if (seg.spans && SpansSee(MaskDecl{.cells = cells, .window = window})) {
+    const ir::TensorId ends = SpanEnds(segment);
+    b_.SetComponent(kFrameworkComponent);
+    b_.SetOwner(static_cast<std::uint8_t>(segment));
+    const ir::TensorId sub_ends = b_.View(
+        ends, row_shape, {4, 4ULL * rows, 4ULL * rows, 4ULL * rows}, std::uint64_t{first} * 4);
+    mask = b_.MaskBuild(sub_positions, held, sub_ends, Pad(rows, kMaskRowAlign), params,
+                        format::Encoding::kF16);
+  } else {
+    mask =
+        b_.MaskBuild(sub_positions, held, Pad(rows, kMaskRowAlign), params, format::Encoding::kF16);
+  }
+  b_.SetJoined();
+  b_.SetContext(context);
+  sub_masks_.emplace(key, mask);
+  return mask;
 }
 
 ir::TensorId StepContext::OutputCells(std::size_t segment, const CellKey& cells) {
@@ -1632,6 +1701,9 @@ CellKey KeyOf(const model::StateTensorContract& c, std::uint64_t cells) {
     case model::CellRule::kRing:
       key.ring = true;
       key.chunk = c.chunked ? c.window : 0;
+      // Only an owner's own ring attends in sub-segments (attention Emit):
+      // a reader of a borrowed or shared ring keeps the chunk-fit check.
+      key.sub_segments = c.sub_segments && !c.borrowed_from_target && !c.shared_in_stage;
       break;
     case model::CellRule::kPositionRing:
       key.ring = true;
@@ -2953,7 +3025,9 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
   if (input.segment >= shape.segments.size() || input.cells.capacity == 0) {
     return Refused("an input of no segment of the shape");
   }
-  const planner::Segment& s = shape.segments[input.segment];
+  const auto sub = SubSegment(shape.segments[input.segment], input.sub_first, input.sub_rows);
+  if (!sub) return std::unexpected(sub.error());
+  const planner::Segment& s = *sub;
   const std::uint64_t cap = input.cells.capacity;
   if (input.kind == InputKind::kBlockPositions) {
     if (input.cells.block == 0) return Refused("block positions of a tensor of no blocks");
@@ -3016,6 +3090,21 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
     }
   }
   return out.Finish();
+}
+
+std::expected<planner::Segment, std::string> SubSegment(const planner::Segment& segment,
+                                                        std::uint32_t first, std::uint32_t rows) {
+  if (rows == 0) {
+    if (first != 0) return Refused("a sub-segment of no rows from a later row");
+    return segment;
+  }
+  if (first >= segment.rows || rows > segment.rows - first)
+    return Refused("a sub-segment past its segment's rows");
+  planner::Segment sub = segment;
+  sub.past = segment.past + first;
+  sub.rows = rows;
+  sub.outputs = 0;
+  return sub;
 }
 
 std::expected<std::vector<std::int64_t>, std::string> InputValues(

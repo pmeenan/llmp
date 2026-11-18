@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "RingW quality gate, gemma31, from llama.cpp's self-variance before any native run (D3b's rule, prereg.json amendment A2, over the 20 ordered pairs of its 5 geometries): worst hard mismatches 515, worst mean |dNLL| 0.54092, worst |PPL change| 16.6628%.",
+ "bounds": {
+  "expected_targets": 6143,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1545,
+  "max_abs_ppl_delta_pct": 33.3256,
+  "max_mean_abs_nll_diff": 0.677
+ }
+}

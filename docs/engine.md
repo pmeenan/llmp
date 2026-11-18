@@ -745,7 +745,7 @@ How each family's speculation maps onto the shared engine (all migrations comple
 | --- | --- | --- |
 | Qwen3.8 MTP | An autoregressive drafter with `catch_up` over its own stage (K, V and indexer cells truncating; the streams a per-row tap the target writes, snapshot); the target's K, V, indexer and completed block keys snapshot by row, its linear layers' state `kCommit` with generated component commits; bounded on-demand n-gram rows and chunk-feature inputs | Completed in M3.6 (slice G3b/G3c); served via `Llm` |
 | DeepSeek V4 + DSpark | A block drafter (its fill the mask token) over its ring (a position ring the target's injection writes); the target's window cells, compressor rings and compressed rows snapshot by row, no commit; the exact mode a row-invariant verify | Completed in M3.6 (slice G4b); served via `Llm` |
-| Gemma4 assistant | An anchored autoregressive drafter with `borrows_target` and `features`, its contract viewing the target's KV (`borrowed_from_target`) and its tap of the target's final-norm rows; the target's KV truncates (a ring holds a chunk's rows beside its window, so a rejected row is never read) | Completed in M3.6 (slice G2c); served via `Llm` |
+| Gemma4 assistant | An anchored autoregressive drafter with `borrows_target` and `features`, its contract viewing the target's KV (`borrowed_from_target`) and its tap of the target's final-norm rows; the target's KV truncates (a ring holds a verify's rows beside its window, a longer verify refused at build (RingW), so a rejected row is never read) | Completed in M3.6 (slice G2c); served via `Llm` |
 
 What the shared pieces reproduce of each family (completed in M3.6):
 

@@ -79,6 +79,7 @@ StateTensorContract GemmaKv(std::string name, std::uint32_t width, bool local,
           .cell_bytes = std::uint64_t{width} * 2,
           .cells = local ? CellRule::kRing : CellRule::kPerPosition,
           .window = local ? window : 0,
+          .sub_segments = local,
           .rollback = local ? Rollback::kNone : Rollback::kTruncate};
 }
 
@@ -97,7 +98,8 @@ Layers GemmaContracts(const Profile& p) {
 // Gemma's state in closed form, as the M3 layouts were (retired with their
 // runners; the contracts above are its one source now): a K and a V tensor
 // per layer, global ones a cell a position, local ones a ring of
-// pad(min(context, window + rows), 256) cells, each tensor on an extent.
+// pad(min(context, window + min(rows, kRingSlackRows)), 256) cells (RingW),
+// each tensor on an extent.
 struct GemmaTensorRef {
   std::uint32_t layer = 0;
   bool local = false;
@@ -116,8 +118,10 @@ template <typename Profile>
 GemmaLayoutRef GemmaRef(const Profile& p, std::uint32_t context, std::uint32_t rows) {
   GemmaLayoutRef out;
   const auto global_cells = static_cast<std::uint32_t>(PadTo(context, 256));
-  const auto local_cells =
-      static_cast<std::uint32_t>(PadTo(std::min<std::uint64_t>(context, p.window + rows), 256));
+  const auto local_cells = static_cast<std::uint32_t>(
+      PadTo(std::min<std::uint64_t>(context,
+                                    p.window + std::min<std::uint64_t>(rows, md::kRingSlackRows)),
+            256));
   for (std::uint32_t il = 0; il < p.layers; ++il) {
     for (const bool value : {false, true}) {
       const auto width = (value ? p.value_dim : p.key_dim) * p.kv_heads;
@@ -1488,6 +1492,71 @@ TEST(StateContractTest, MeasureMutableVsWholePageCheckpointBytesOnQwen38AndDeepS
       EXPECT_LE(comp->mutable_file_bytes, comp->whole_page_file_bytes);
     }
   }
+}
+
+// RingW: a plain window ring holds its window and min(chunk rows,
+// kRingSlackRows) beside it, whatever the chunk; one a later layer shares
+// (read after its owner stores the whole chunk) keeps the chunk's rows; a
+// chunked ring keeps two chunks.
+TEST(StateContractTest, WindowRingsAreSizedByTheirWindowAndABoundedSlack) {
+  const auto ring = [](std::uint32_t window, bool chunked = false) {
+    return md::StateTensorContract{.name = "k",
+                                   .kind = StateKind::kRing,
+                                   .cell_bytes = 1024,
+                                   .cells = md::CellRule::kRing,
+                                   .window = window,
+                                   .chunked = chunked,
+                                   .sub_segments = !chunked};
+  };
+  auto reader = ring(1024);
+  reader.shared_in_stage = true;
+  reader.shared_layer = 1;
+  const Layers layers = {{0, {.tensors = {ring(1024)}}},
+                         {1, {.tensors = {ring(1024)}}},
+                         {2, {.tensors = {reader}}},
+                         {3, {.tensors = {ring(128)}}},
+                         {4, {.tensors = {ring(8192, true)}}}};
+  for (const std::uint32_t rows : {128U, 1024U, 4096U}) {
+    SCOPED_TRACE(rows);
+    const auto layout = md::Layout(layers, 32768, rows);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    ASSERT_EQ(layout->items.size(), 4U);
+    const std::uint64_t slack = std::min(rows, md::kRingSlackRows);
+    const auto pad = [](std::uint64_t x) { return (x + 255) / 256 * 256; };
+    EXPECT_EQ(layout->items[0].cells, pad(1024 + slack));
+    EXPECT_EQ(layout->items[1].cells, pad(1024 + rows));  // shared by layer 2
+    EXPECT_EQ(layout->items[2].cells, pad(128 + slack));
+    EXPECT_EQ(layout->items[3].cells, pad(std::max<std::uint64_t>(2 * 8192, 8192 + rows)));
+    EXPECT_EQ(md::RingSubRows(layout->items[0].cells, 1024), layout->items[0].cells - 1024);
+  }
+  // A ring capped by its context holds every position.
+  const auto small = md::Layout(Layers{{0, {.tensors = {ring(1024)}}}}, 1024, 1024);
+  ASSERT_TRUE(small.has_value()) << small.error();
+  EXPECT_EQ(small->items[0].cells, 1024U);
+  // The widest bidirectional span a chunk carries (a vision LLM's media
+  // rows: Gemma 4's 1,120) raises the slack, so a span always fits one
+  // sub-segment; never past the chunk's rows.
+  for (const std::uint32_t span : {280U, 560U, 1120U}) {
+    for (const std::uint32_t rows : {1120U, 4096U}) {
+      SCOPED_TRACE(std::format("span {} rows {}", span, rows));
+      const auto spans = md::Layout(layers, 32768, rows, 256, span);
+      ASSERT_TRUE(spans.has_value()) << spans.error();
+      EXPECT_EQ(spans->span_rows, span);
+      const std::uint64_t slack = md::RingSlackRows(rows, span);
+      EXPECT_EQ(slack, std::min(rows, std::max(span, md::kRingSlackRows)));
+      EXPECT_EQ(spans->items[0].cells, (1024 + slack + 255) / 256 * 256);
+      EXPECT_GE(md::RingSubRows(spans->items[0].cells, 1024), span);
+      const auto subs = md::SubSegmentRows(*spans);
+      ASSERT_FALSE(subs.empty());
+      EXPECT_GE(subs.front(), span);
+    }
+  }
+  // A ring capped by its context never wraps (its reads never pass the
+  // context): no sub-segments, whatever its span or chunk.
+  const auto capped = md::Layout(Layers{{0, {.tensors = {ring(1024)}}}}, 2048, 2048, 256, 1120);
+  ASSERT_TRUE(capped.has_value()) << capped.error();
+  EXPECT_EQ(capped->items[0].cells, 2048U);
+  EXPECT_TRUE(md::SubSegmentRows(*capped).empty());
 }
 
 // KV-shared layers (Gemma 4 E2B/E4B): a later layer's tensors name an

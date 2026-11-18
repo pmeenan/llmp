@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-078: A window ring sized by the prefill chunk made decode slower as the chunk grew  (2026-11-16, status: worked-around, slice RingW)
+
+Spark, Gemma 4 26B-A4B (and every plain sliding-window model: Gemma 2/3/4,
+gpt-oss). A non-chunked window ring held `pad(min(context, window +
+max_rows))` cells so a whole prompt chunk could be stored before attention;
+once a slot passed the ring, every decode step read the whole ring. Raising
+the prefill chunk from 128 to 4,096 made Gemma 4 26B-A4B decode at 8K depth
+0.846x (D2f-2d), with no change in the attention code. Expected: decode cost
+set by the window. Worked around by RingW: the ring holds the window plus a
+bounded slack and a wider chunk attends in sub-segments
+([experiment](experiments/m35-ringw/prereg.json)). Gemma 4 E2B/E4B's
+KV-shared rings still keep window + chunk (plan.md, RingW open item). When a
+decode number moves with `prefill_chunk`, check the ring's cells first
+(`llmp-runtime settings --json`).
+
 ## RE-077: Four EXL3 GPU tests fail on the workstation's RTX 3080 Ti (sm_86), on main as on the GB10-tuned branches  (2026-11-16, status: fixed, slice RE-077)
 
 Workstation `native` build of main `6e6f55b2`, NVIDIA 595.99.02, RTX 3080 Ti,

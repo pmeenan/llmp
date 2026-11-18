@@ -324,6 +324,11 @@ class VisionServingGpuGemma4 : public ::testing::TestWithParam<std::string> {
     llm.name = tower_->name;
     llm.artifact = *gemma;
     llm.encoder = *vision;
+    // A diagnostic chunk (RingW: a chunk past a window ring's slack attends
+    // in sub-segments, each image's span whole in one).
+    if (const char* chunk =
+            std::getenv("LLMP_TEST_PREFILL_CHUNK"))  // NOLINT(concurrency-mt-unsafe)
+      llm.overrides["prefill_chunk"] = std::int64_t{std::strtoll(chunk, nullptr, 10)};
     cfg::ModelEntry away;
     away.name = "llama";
     away.artifact = *other;

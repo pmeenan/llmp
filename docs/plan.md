@@ -338,6 +338,20 @@ D1, D2 and T9 landed; details in the audit above):
       2.84-2.98x over main at the default chunk, quality inside D2f-2's truth-spread bounds at
       512/1,024/4,096-row chunks, decode unchanged
       ([report](experiments/m35-d2f2b-moe-prefill/README.md)). Open: **D2f-2d**.
+- [x] **RingW** (blocks D2f-2d) sliding-window rings sized by their window, not the prefill
+      chunk: a plain window ring read whole once a slot passes it, so decode cost grew with the
+      chunk (Gemma 4 26B-A4B decode at 8K 0.846x when the chunk went 128 -> 4,096). A ring holds
+      its window and a slack of min(chunk, max(1,024, the widest image span)); a wider chunk whose
+      read wraps attends in sub-segments with device-built masks; image spans never split; a verify
+      past the slack is refused when the model is built. Slack 512 failed prefill at chunk 4,096
+      (0.956-0.968x); 1,024 passed every cell: prefill 0.992-1.004x, decode at 8K and chunk 4,096
+      1.144x (g41) and 1.108x (Gemma 3), ring memory at or below main; Gemma 2/3, gpt-oss and
+      Gemma 4 26B/31B quality gates inside their bounds
+      ([report](experiments/m35-ringw/README.md)). **Open:** Gemma 4 E2B/E4B's KV-shared rings
+      keep window + chunk (their readers attend after the owner stores the whole chunk), so they
+      still pay the chunk-sized decode read; the planner's memory estimates
+      (`planner/partition.cc` `StageLayout` without `span_rows`) size a vision LLM's rings with
+      the 1,024 slack, not the 1,120-row image span (estimates only, serving sizes them right).
 - [ ] **D2f-2d** Gemma 4 26B-A4B EXL3 prefill past its qualified envelope (context above 8,192)
       takes the 128-row fallback chunk and stays near 290 tokens/s, 0.12-0.46x of ExLlamaV3; at
       2,048-row chunks it is 1.32x (512 tokens), 0.79-0.84x (2,048) and 1.37x (8,192). Size the

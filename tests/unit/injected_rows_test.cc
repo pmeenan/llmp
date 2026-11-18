@@ -257,6 +257,55 @@ TEST(InjectedRowsTest, TheHostSpanMaskIsTheReferenceExecutorsAndLlamaCppsRule) {
   EXPECT_FALSE(en::step_inputs::WriteComputed(plain, shape, host, spans));
 }
 
+// RingW: a sub-segment's host mask (a window ring's chunk attended in
+// sub-segments) takes its segment's spans within its rows, shifted to them:
+// its rows are the whole segment's mask's same rows; a span crossing the
+// sub-segment's rows is refused.
+TEST(InjectedRowsTest, ASubSegmentsSpanMaskIsItsSegmentsRows) {
+  const std::uint32_t past = 3, rows = 8, cells = 16, window = 4;
+  const std::vector<en::RowSpan> spans{{.first = 2, .rows = 3}, {.first = 6, .rows = 2}};
+  const pl::StepShape shape{.segments = {{.slot = 0,
+                                          .rows = rows,
+                                          .past = past,
+                                          .read_cells = cells,
+                                          .outputs = 0,
+                                          .spans = true}}};
+  const kn::InputSlot whole{.segment = 0,
+                            .kind = kn::InputKind::kMaskF32,
+                            .cells = {.capacity = cells},
+                            .read = cells,
+                            .window = window,
+                            .mask_rows = rows,
+                            .spans = true};
+  std::vector<float> all(std::size_t{cells} * rows);
+  ASSERT_TRUE(
+      en::step_inputs::WriteComputed(whole, shape, std::as_writable_bytes(std::span(all)), spans));
+  for (const auto& [first, sub_rows] : std::array{std::pair{2U, 4U}, std::pair{6U, 2U}}) {
+    SCOPED_TRACE(first);
+    kn::InputSlot slot = whole;
+    slot.sub_first = first;
+    slot.sub_rows = sub_rows;
+    slot.mask_rows = sub_rows;
+    std::vector<float> sub(std::size_t{cells} * sub_rows);
+    ASSERT_TRUE(
+        en::step_inputs::WriteComputed(slot, shape, std::as_writable_bytes(std::span(sub)), spans));
+    for (std::uint32_t r = 0; r < sub_rows; ++r)
+      for (std::uint32_t i = 0; i < cells; ++i)
+        EXPECT_EQ(sub[(std::size_t{r} * cells) + i], all[(std::size_t{first + r} * cells) + i])
+            << "row " << first + r << " cell " << i;
+  }
+  // Rows 0 to 3 would split the span of rows 2 to 4.
+  kn::InputSlot crossing = whole;
+  crossing.sub_first = 0;
+  crossing.sub_rows = 4;
+  crossing.mask_rows = 4;
+  std::vector<float> sub(std::size_t{cells} * 4);
+  const auto refused = en::step_inputs::WriteComputed(
+      crossing, shape, std::as_writable_bytes(std::span(sub)), spans);
+  ASSERT_FALSE(refused);
+  EXPECT_NE(refused.error().find("crosses"), std::string::npos) << refused.error();
+}
+
 // ------------------------------------------------------------ M-RoPE
 
 TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {

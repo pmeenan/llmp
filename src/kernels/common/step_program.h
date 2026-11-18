@@ -175,6 +175,10 @@ struct InputSlot {
   // (the segment's, padded).
   std::uint64_t read = 0;
   std::uint64_t first = 0;  // kMask's first cell (a chunked ring's odd chunk)
+  // kMask's sub-segment (components/step.h StepInput::sub_first, sub_rows;
+  // sub_rows 0: the whole segment).
+  std::uint32_t sub_first = 0;
+  std::uint32_t sub_rows = 0;
   std::uint32_t window = 0;
   std::uint32_t mask_rows = 0;
   // kStoreCells': 0, every row's cell; else the last `outputs` rows'.
