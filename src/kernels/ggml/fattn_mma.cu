@@ -414,6 +414,9 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
     plan.columns = d128 ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : q->ne[1] <= 4 ? 4 : 8) : 8;
   } else if (plan.head == 192) {  // the 8 and 32 tiles only (a two-tile unit)
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
+  } else if (plan.head == 256) {  // the 32 and 64 tiles only (switch_ncols1's prompt widths)
+    plan.columns =
+        q->ne[1] <= 32 || ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING ? 32 : 64;
   } else if (q->ne[1] <= 8) {
     plan.columns = 8;
   } else if (q->ne[1] <= 16) {

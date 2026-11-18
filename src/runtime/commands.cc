@@ -115,6 +115,14 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
           "LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP is 0 (upstream's tile order) or a column group of "
           "1-65535 tiles");
   }
+  // attention.mla's prompt form for a matched A/B (component_build.cc's
+  // target policy):
+  // absorbed, the measured table (the default) or expanded wherever eligible.
+  if (const auto form = value("LLMP_DIAGNOSTIC_MLA_PREFILL")) {
+    if (*form != "absorbed" && *form != "measured" && *form != "expanded")
+      return Error("LLMP_DIAGNOSTIC_MLA_PREFILL is absorbed, measured (the default) or expanded");
+    options.diagnostic_mla_prefill = std::string(*form);
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

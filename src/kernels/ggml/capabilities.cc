@@ -1188,9 +1188,12 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
   // No mask is full bidirectional attention over every cell (the encoder
   // towers', VEncFA): the tensor-core kernel only, whose tail tile bounds
   // the cells itself; the vector kernels read 256-padded cells and a mask.
+  // D256 (tensor-core only) at one query head a KV head: the expanded MLA
+  // prompt form's K 256 / V 256 (MLA-MHA); grouped D256 has its own recipes.
+  if (q.k == 256 && (vector || QueryHeadGroup(q) != 1)) return false;
   if (!Built(q) || q.arch < 75 ||
       (q.k != 64 && q.k != 72 && q.k != 80 && q.k != 96 && q.k != 112 && q.k != 128 &&
-       q.k != 192) ||
+       q.k != 192 && q.k != 256) ||
       (q.k == 192 && !vector ? (q.n != 128 && q.n != 192) : q.n != q.k) || !p || !query || !key ||
       !value || (!mask && vector) || !AttentionSinks(q, !vector) || p->sparse_any ||
       p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
@@ -4698,7 +4701,7 @@ const std::array kEntries = {
           Cap(P(Op::kAttention), kCommonMaskOptionalAttention, &AcceptsCommonAttention, false,
               kAttentionGroup),
           "; compiled D64/72/80/96/112/128/192 group-one MMA, F16 KV, F16 mask or none, "
-          "arbitrary GQA"},
+          "arbitrary GQA; D256 at one query head a KV head"},
     Entry{"ggml.flash_attn_ext.mma_mla",
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup),
           "; compiled D576/512 (V read from K) and D320/256 (GQA ratio a multiple of 32) "

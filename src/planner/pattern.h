@@ -122,6 +122,13 @@
 //                        prompt form (Gemma 4's envelope rules, slice J2)
 //   rounded_indexer      opt-in bounded CSA indexer recipe; the component
 //                        source requires an owned backend and explicit domain
+//   mla_expanded_prefill default: attention.mla's prompt segments take the
+//                        expanded multi-head form (kv_b over the read cells'
+//                        latents, then MHA) where components/mla.cc's
+//                        measured crossover table picks it; disabled, the
+//                        absorbed form everywhere
+//   mla_expanded_always  opt-in diagnostic: the expanded form on every
+//                        eligible prompt segment, whatever the table says
 //   layout_sinking       default: the step's builder removes its layout round
 //                        trips before planning (ir/layout.h SinkLayouts,
 //                        components/spatial.h sink_layouts): values followed

@@ -2301,9 +2301,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         depth 7,680 1,566 tok/s against main's 842 (0.69x of ExLlamaV3's 2,280; the line is
         2,073), decode unchanged, quality gates unchanged
         ([F8b](experiments/m35-f8b-exl3-speed/README.md)). Open (scheduled until served): EXL3
-        speed against ExLlamaV3. Prefill: MHA-expanded MLA prefill in the shared
-        `attention.mla` (ours attends in the absorbed K 320 / V 256 form, 1.37 s against
-        ExLlamaV3's 0.41 s at 7,680; about 0.95 s) and glue fusion (copies, converts, broadcast
+        speed against ExLlamaV3. Prefill: the expanded MLA prefill landed (MLA-MHA, below; the
+        rest of the attention gap needs an FA2-class D128 kernel) and glue fusion (copies, converts, broadcast
         adds, about 0.4 s). Decode 0.86x/0.89x (2.03/4.03; batch 0.89-0.94x): a GEMV for K4 at
         1 row where the shape rule now picks the GEMM (o, shared gate/up: 3.5 ms a token), a
         fused shared expert, MLA decode and glue (about 1.1 ms a token); ExLlamaV3's int8 GEMV
@@ -2311,6 +2310,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         keeps quality (F8b README section 5). EXL3 3.03 speed;
         EAGLE on MLA (after P2c/EAGLE3-f); Pixtral (P3b-2); GGUFs past 8,192 need the scale
         stated (upstream converter) ([report](experiments/m35-f8-mistral-small-4/README.md)).
+- [x] **MLA-MHA (owner, 2026-11-18)**: an expanded multi-head MLA prefill in the shared
+      `attention.mla` (kv_b over the read cells' latents into per-head K/V, then multi-head
+      attention), chosen per prompt segment by the measured table `kExpandedPrefill`
+      (components/mla.cc; rows and read-cell bands per device and geometry, never
+      extrapolated); decode, verify and row-invariant steps stay absorbed; its memory bounded by
+      the absorbed form's (q_full and the kv_b copies counted). On GB10, Mistral Small 4 MXFP4 prefill against main 1.08x at 1,024 tokens, 1.13-1.14x at 2,048-4,096 and 1.11x at 7,680 (512: absorbed), EXL3 2.03 1.09-1.14x against the absorbed form; decode plans identical; F8's Q-gates pass for MXFP4 and EXL3 2.03 under the expanded form. Open (scheduled):
+      GLM-4.7-Flash gets no band until its short Q-gate's faoff cell (4 hard mismatches against 3
+      under the expanded form) is re-gated against an independent truth; an FA2-class D128 prefill
+      kernel for the rest of ExLlamaV3's lead ([report](experiments/m35-mla-mha/README.md)).
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
 - [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
 - [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).

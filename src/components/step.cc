@@ -2163,6 +2163,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   StepContext& ctx = sb.ctx();
   ctx.EnableOwnerProducts(options.owner_products);
   ctx.SetWindowedSpans(options.windowed_spans);
+  ctx.SetMlaPrefill(options.mla_prefill, options.device_arch);
   if (options.rounded_indexer ||
       (options.rounded_index_mask && has_indexer && bindings.state != nullptr)) {
     ctx.SetRoundedIndexerContext(bindings.state->context);
@@ -2795,6 +2796,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
   StepBuilder sb(shape.stage, shape);
   StepContext& ctx = sb.ctx();
   ctx.EnableOwnerProducts(inputs.owner_products);
+  ctx.SetMlaPrefill(inputs.mla_prefill, inputs.device_arch);
   model::StateContract contract;
   if (in.def->state != nullptr) contract = in.def->state(in);
   if (cells.size() != contract.tensors.size()) return Refused("cells for every state tensor");

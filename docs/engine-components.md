@@ -1681,6 +1681,34 @@ fragment (`components_dsv4_test`):
   combination), and a fragment learns whether a later component reads
   its carry (`Fragment::carry_needed`): a state-only step's last layer
   emits no combination;
+- `attention.mla` is Multi-Latent Attention (DeepSeek-V2/V3, Mistral
+  Small 4, GLM-4.7-Flash, Kimi Linear). With a latent cache (`cache`
+  `latent`, or `split_kv_b`) each cell holds the normed latent and the
+  rotated rotary key; decode, verify and row-invariant steps attend in the
+  **absorbed** form (queries through W_kb into the latent, one KV head of
+  K kv_lora + rope and V kv_lora: `ggml.flash_attn_ext.mma_mla` at 576/512
+  and 320/256). A prompt segment may take the **expanded** form instead
+  (slice MLA-MHA, [report](experiments/m35-mla-mha/README.md)): the read
+  cells' latents through kv_b into per-head K_nope and V (split k_b read
+  transposed, a quantized one decoded to F16 first), the rotary key
+  appended to every head, then plain multi-head attention at K qk_nope +
+  rope, V v_dim (vLLM's, SGLang's and ExLlamaV3's prefill split). The
+  segment's form follows `StepContext::mla_prefill`: the pattern option
+  `mla_expanded_prefill` (default on) lets `components/mla.cc`'s measured
+  table `kExpandedPrefill` choose by device architecture, MLA geometry,
+  the segment's rows and its read cells (never extrapolated); disabled,
+  the absorbed form everywhere; the opt-in `mla_expanded_always` (a
+  diagnostic, also `LLMP_DIAGNOSTIC_MLA_PREFILL`) takes the expanded form
+  wherever eligible. The expanded form's bytes for a segment (`ExpandedBytes`:
+  a head group's kv_b columns and K/V, the read latents in F32, the whole
+  query, the per-head outputs, the step's decoded k_b/v_b copies) are held
+  to the absorbed form's query, latent attention and projected output
+  (`AbsorbedBytes`; up to about 1.2x of that form's peak, a coarse D-085
+  bound): the heads run in the largest group (a divisor of the heads)
+  within it; no group fitting keeps the absorbed form, and a step mixing
+  both forms must also fit both queries (else one head a group, else all
+  absorbed). Segments of both forms in one step project the
+  absorbed ones through W_vb before the join;
 - `attention.mqa` is DeepSeek's attention in one kind, chosen by
   parameters: the low-rank query with per-head norms, one K=V head, YaRN
   NORM rotation of the tail (`defs::YarnRotation`, the angles as GGML's

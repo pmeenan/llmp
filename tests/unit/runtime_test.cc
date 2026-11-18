@@ -1565,6 +1565,46 @@ TEST(ServiceDiagnostics, MmqColumnGroupArmIsRefusedWhenMalformed) {
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+// Slice MLA-MHA's A/B arm: LLMP_DIAGNOSTIC_MLA_PREFILL is absorbed, measured
+// or expanded and nothing else; unset leaves the measured table, and a
+// mistyped arm refuses the service rather than running the default form.
+TEST(ServiceDiagnostics, MlaPrefillArmIsAFormName) {
+  const int status = CrashChild([] {
+    // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads
+    if (::unsetenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_TARGET_POLICY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_MLA_PREFILL") != 0)
+      std::_Exit(2);
+    llmp::runtime::ServingOptions unset;
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(unset) ||
+        unset.diagnostic_mla_prefill.has_value())
+      std::_Exit(3);
+    for (const char* good : {"absorbed", "measured", "expanded"}) {
+      if (::setenv("LLMP_DIAGNOSTIC_MLA_PREFILL", good, 1) != 0) std::_Exit(4);
+      llmp::runtime::ServingOptions options;
+      if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.diagnostic_mla_prefill != good)
+        std::_Exit(5);
+    }
+    for (const char* bad : {"", "Expanded", "expand", " absorbed", "measured ", "1"}) {
+      if (::setenv("LLMP_DIAGNOSTIC_MLA_PREFILL", bad, 1) != 0) std::_Exit(6);
+      llmp::runtime::ServingOptions options;
+      if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.diagnostic_mla_prefill.has_value())
+        std::_Exit(7);
+    }
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::_Exit(0);
+  });
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 // The retired per-architecture selector (LLMP_DIAGNOSTIC_COMPONENT_QWEN) no
 // longer narrows or funds anything: the funded pair alone decides.
 TEST(ServiceDiagnostics, TargetNumericalCandidatePolicyNeedsPaymentAndCanonicalText) {

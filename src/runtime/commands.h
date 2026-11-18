@@ -96,6 +96,10 @@ struct ServingOptions {
   // (0: unbounded) in place of its admitted rule's `joined_prompt_rows`; the
   // service's LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS=N. Absent from CLI/TOML/HTTP.
   std::optional<std::uint32_t> diagnostic_joined_prompt_rows{};
+  // Internal matched A/B: attention.mla's prompt form, "absorbed", "measured"
+  // (the default) or "expanded" (planner/pattern.h mla_expanded_prefill); the
+  // service's LLMP_DIAGNOSTIC_MLA_PREFILL. Absent from CLI/TOML/HTTP.
+  std::optional<std::string> diagnostic_mla_prefill{};
   // Internal matched A/B (slice P4b's S2): an audio encoder's clip in one
   // wrap (true) or each window in its own (false), in place of its spec's
   // audio.input `wrap`. Absent from CLI/TOML/HTTP.

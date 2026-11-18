@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: MIT AND Apache-2.0
 
-// Upstream group-one MMA supports arbitrary GQA ratios and tail KV cells.
+// Upstream group-one MMA supports arbitrary GQA ratios and tail KV cells (D256: one query
+// head a KV head only).
 // Two query tiles per added head size bound template build cost; D128 uses its existing
 // instance unit and retains the image path's launch geometry. D64, D80, D96 and D112 carry
 // upstream's four (8, 16, 32 and 64 query rows, fattn-mma-f16.cuh's switch_ncols1): a
@@ -40,6 +41,11 @@ DECL_FATTN_MMA_F16_CASE(192, 128, 8, 1);
 DECL_FATTN_MMA_F16_CASE(192, 128, 32, 1);
 DECL_FATTN_MMA_F16_CASE(192, 192, 8, 1);
 DECL_FATTN_MMA_F16_CASE(192, 192, 32, 1);
+// D256 at one query head a KV head (MLA-MHA: GLM-4.7-Flash's expanded MLA
+// prompt form, K 256 / V 256 over 20 heads), upstream's 32- and 64-row tiles
+// (switch_ncols1's prompt widths; fattn-mma-f16-instance-ncols1_{32,64}-ncols2_1.cu).
+DECL_FATTN_MMA_F16_CASE(256, 256, 32, 1);
+DECL_FATTN_MMA_F16_CASE(256, 256, 64, 1);
 
 namespace llmp::kernels::ggml::detail {
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
@@ -92,6 +98,10 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int
       break;
     case 128:
       return FlashAttnMmaShape128(columns, device);
+    case 256:
+      if (value == 256 && columns == 32) return MmaShape<256, 32, false, 1>(device);
+      if (value == 256 && columns == 64) return MmaShape<256, 64, false, 1>(device);
+      break;
   }
   return std::unexpected(std::string("no common-head MMA specialization"));
 }
@@ -144,6 +154,12 @@ MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group) {
       break;
     case 128:
       return FlashAttnMmaCase128(columns);
+    case 256:
+      if (value == 256 && columns == 32)
+        return &ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 1>;
+      if (value == 256 && columns == 64)
+        return &ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 64, 1>;
+      break;
   }
   return nullptr;
 }

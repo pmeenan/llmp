@@ -1847,6 +1847,18 @@ tail at 256-cell granularity while the live window at position 1,024 + g is [g, 
   1.02-1.07x on down, about 2 ms a step); the norm converts (1.2 ms); product graphs (1.3 ms).
   [Report](experiments/m35-d2f1e/README.md)
 
+### Expanded multi-head MLA prefill, chosen by measured cost — 2026-11-18 (MLA-MHA)
+
+`attention.mla` prefills a prompt segment in the expanded form (kv_b over the read cells' latents
+into per-head K/V, then multi-head attention at K qk_nope + rope, V v_dim) where the measured table
+`kExpandedPrefill` (components/mla.cc) holds its device, geometry, rows and read cells, and in the
+absorbed form elsewhere; decode stays absorbed. The expansion costs the read cells times the
+heads' kv_b columns a chunk, so it wins only from enough rows: on GB10 at the default 4,096-row
+chunk, Mistral Small 4 MXFP4 gains 1.08x at 1,024 tokens to 1.13x at 2,048-4,096 and 1.10x at 7,680,
+but only 1.04x at 512 (absorbed). EXL3 2.03 gains the same (1.09-1.14x at 1,024-7,680, 1.02x at 16,384: absorbed). GLM-4.7-Flash gains 1.08-1.17x at 512-4,096 but keeps the absorbed form until a quality re-gate (one Q-gate cell missed). The remaining gap to ExLlamaV3's prefill is the
+D128 MMA's efficiency: GGML's MMA flash attention at K 128 / V 128 reaches about 15 TFLOP/s on GB10,
+so closing it needs an FA2-class prefill kernel. [Report](experiments/m35-mla-mha/README.md)
+
 ### Absorbed MLA at K 320 / V 256 on the fused kernel — 2026-11-17 (MLA320)
 
 `ggml.flash_attn_ext.mma_mla` now takes head 320 / value 256 as well as 576/512, as the pinned

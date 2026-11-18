@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <map>
@@ -273,7 +274,10 @@ class CatalogGpuEnvironment {
   std::unique_ptr<ex::Registry> registry_;
 };
 
-void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false) {
+// `implementations` (when given) receives the lowered plan's selected
+// implementation of each step, in order.
+void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false,
+                            std::vector<std::string>* implementations = nullptr) {
   auto& env = CatalogGpuEnvironment::Instance();
   DeviceBufferScope mem{env.execution(), env.stream(), {}};
 
@@ -497,6 +501,10 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false) 
       env.registry(), choices);
   ASSERT_TRUE(lowered.has_value())
       << tc.ref.kind << " (" << tc.label << "): " << lowered.error().detail;
+  if (implementations != nullptr) {
+    for (const auto& operation : lowered->plan.steps)
+      implementations->emplace_back(operation.implementation);
+  }
 
   if (check_qsa) {
     std::size_t selections = 0;
@@ -554,6 +562,10 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false) 
     const ggml_tensor* gt = find_kept(t);
     ASSERT_NE(gt, nullptr) << tc.ref.kind << " (" << tc.label << ") " << what;
     const std::vector<float> got = mem.ReadTensorValues(gt);
+    // The MLA-MHA cases record each form's measured distance from FP64.
+    if (tc.label == "mla-mha")
+      std::printf("mla-mha %.*s gap %.3g\n", static_cast<int>(what.size()), what.data(),
+                  Gap(got, want));
     EXPECT_LE(Gap(got, want), tc.tolerance) << tc.ref.kind << " (" << tc.label << ") " << what;
   };
 
@@ -1218,6 +1230,80 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads, 
     const auto [wrong_scalar_out, _] = run_oracle(false, true);
     EXPECT_GT(Gap(got_out, wrong_scalar_out), 1e-2)
         << "Channelwise decay test must distinguish g[j] from scalar g[0]";
+  }
+}
+
+// MLA-MHA: attention.mla at its production head geometries, its prompt segments forced into each
+// form (components/step.h MlaPrefill), planned, lowered and run on the device against the
+// component's independent FP64 reference: K 320 / V 256 (Mistral Small 4: latent 256 + rotary 64,
+// 32 heads, merged kv_b; expanded K 128 / V 128) and K 576 / V 512 (GLM-4.7-Flash: latent 512 +
+// rotary 64, 20 heads, split k_b / v_b (Q8_0); expanded K 256 / V 256). A chunk from the start (512
+// rows over 512 cells) and one at depth (512 rows after 512 cells of random latents). Both forms
+// round Q, K, V and the probabilities to F16 in their tensor-core kernels. The expanded form is
+// held to the pre-registered 4e-3 of the largest output (docs/experiments/m35-mla-mha/prereg.json);
+// the incumbent absorbed form keeps the GPU catalog's 2e-2, because its production kernel itself
+// measured 1.2e-2 at 576/512 on this fixture (GB10 job mlamha-ut1, sm_86 likewise; the expanded
+// form 2.9e-3 there). The plan's attention kernels show the form: mma_mla absorbed, the group-one
+// MMA expanded.
+TEST(ComponentsCatalogGpuTest, MlaExpandedAndAbsorbedPrefillMatchFp64AtProductionHeads) {
+  using test_catalog::B;
+  using test_catalog::I;
+  using test_catalog::MakeRef;
+  using test_catalog::MakeRoleFormat;
+  using test_catalog::N;
+  using test_catalog::P;
+  using test_catalog::R;
+  using test_catalog::Seg;
+  struct Geometry {
+    const char* name;
+    std::int64_t heads, kv_lora, rope, nope, v;
+    bool split;
+  };
+  for (const Geometry& g : {Geometry{"320/256", 32, 256, 64, 64, 128, false},
+                            Geometry{"576/512", 20, 512, 64, 192, 256, true}}) {
+    for (const MlaPrefill form : {MlaPrefill::kAbsorbed, MlaPrefill::kExpanded}) {
+      for (const bool depth : {false, true}) {
+        SCOPED_TRACE(std::format("{} {} {}", g.name,
+                                 form == MlaPrefill::kExpanded ? "expanded" : "absorbed",
+                                 depth ? "depth" : "start"));
+        CatalogTokenCase tc;
+        tc.label = "mla-mha";
+        tc.ref = MakeRef(
+            "attention.mla", 1,
+            {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(g.heads)),
+             P("q_lora_rank", I(64)), P("kv_lora_rank", I(g.kv_lora)), P("qk_nope_dim", I(g.nope)),
+             P("qk_rope_dim", I(g.rope)), P("v_dim", I(g.v)), P("rope_base", R(10000.0)),
+             P("split_kv_b", B(g.split)), P("cache", N("latent"))});
+        tc.stage = {.width = 64, .context = 4096};
+        tc.inputs = {.mla_prefill = form};
+        tc.cells = {1024};
+        tc.shape = {.segments = {depth ? Seg(0, 512, 512, 1024, 512) : Seg(0, 512, 0, 512, 512)}};
+        tc.random_state = depth;
+        tc.tolerance = form == MlaPrefill::kExpanded ? 4e-3 : 2e-2;
+        tc.state_tolerance = 2e-2;
+        auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+        ASSERT_TRUE(in.has_value()) << in.error();
+        const auto shapes = in->def->shapes(*in);
+        ASSERT_TRUE(shapes.has_value());
+        tc.formats.assign(in->def->roles.size(), ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
+        for (const RoleShape& r : *shapes) {
+          const bool q8 = g.split && r.rank == 3;  // k_b and v_b
+          tc.formats[r.role] = MakeRoleFormat(r, q8 ? Encoding::kQ8_0 : Encoding::kF32, 0);
+        }
+        std::vector<std::string> implementations;
+        RunCatalogTokenGpuCase(tc, false, &implementations);
+        const auto uses = [&](std::string_view name) {
+          return std::ranges::any_of(implementations,
+                                     [&](const std::string& i) { return i == name; });
+        };
+        if (form == MlaPrefill::kAbsorbed) {
+          EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_mla"));
+        } else {
+          EXPECT_FALSE(uses("ggml.flash_attn_ext.mma_mla"));
+          EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_common"));
+        }
+      }
+    }
   }
 }
 

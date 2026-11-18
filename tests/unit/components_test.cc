@@ -733,7 +733,7 @@ void Compare(const Instance& in, std::span<const format::TensorFormat> formats,
              std::span<const std::uint64_t> cells, std::span<const Step> steps, double tolerance,
              double state_tolerance = 0.0,
              const std::map<std::uint16_t, std::pair<float, float>>& ranges = {},
-             bool random_state = false) {
+             bool random_state = false, const ComponentInputs& component_inputs = {}) {
   std::mt19937 rng(1234);
   std::uniform_real_distribution<float> u(-1.0F, 1.0F);
   const auto shapes = in.def->shapes(in);
@@ -782,7 +782,7 @@ void Compare(const Instance& in, std::span<const format::TensorFormat> formats,
   for (std::size_t si = 0; si < steps.size(); ++si) {
     SCOPED_TRACE(std::format("step {}", si));
     const Step& step = steps[si];
-    auto graph = BuildComponent(in, step.shape, formats, cells);
+    auto graph = BuildComponent(in, step.shape, formats, cells, component_inputs);
     ASSERT_TRUE(graph.has_value()) << graph.error();
     auto exec = ref::Executor::Create(graph->step.graph);
     ASSERT_TRUE(exec.has_value()) << exec.error().detail;
@@ -4830,6 +4830,132 @@ TEST(ComponentsTest, MlaSplitKvBNoPeMatchesReference) {
   };
   const std::array<std::uint64_t, 1> cells{256};
   Compare(*in, formats, cells, steps, 1e-4);
+}
+
+// MLA-MHA: a latent cache's prompt segments in the expanded multi-head form (the read cells'
+// latents through kv_b into per-head K/V, then MHA; components/mla.cc ExpandedGroup), forced
+// (MlaPrefill::kExpanded), against the independent reference, merged kv_b and split k_b/v_b (both
+// Q8_0, decoded to F16; k_b transposed). The memory bound (ExpandedBytes against the absorbed
+// form's AbsorbedBytes, with q_full, the outputs and the step's kv_b copies counted) runs step 1
+// (256 rows over 256 cells) in one group of four heads and step 2 (256 rows over 512 cells) in two
+// groups; step 3 (8 rows) keeps the absorbed form (its bound holds no head) and step 4 decodes
+// absorbed; the joined step 5 mixes the forms (one owner's 256 rows expanded, the other's 8
+// absorbed and projected by W_vb before the join), its expanded owner at one head a group so both
+// queries fit (BoundMixedStep). The graph's attention nodes show which form ran. The expanded
+// form rounds its K and V to F16 where the reference keeps them exact (the latent cells are F16 on
+// both sides): two roundings in series of 2^-11 each, so its outputs may move by two F16 steps of
+// the largest value (2^-10), the bound here. (The pre-registered 2^-11 counted one rounding; at
+// this fixture's 192-wide latent it measured 5.1e-4: README.md.)
+constexpr double kExpandedTolerance = 1.0 / 1024;
+TEST(ComponentsTest, MlaExpandedPrefillMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 32;
+  constexpr std::uint64_t kKvLoraRank = 192;
+  constexpr std::uint64_t kQkNopeDim = 32;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  const ComponentInputs expanded{.mla_prefill = MlaPrefill::kExpanded};
+  for (const bool split : {false, true}) {
+    SCOPED_TRACE(split ? "split k_b/v_b" : "merged kv_b");
+    auto in = MakeInstance(
+        C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+                            P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+                            P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+                            P("v_dim", I(kVDim)), P("rope_base", R(10000.0)),
+                            P("split_kv_b", ParamValue(split)), P("cache", N("latent"))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+    formats[2] = Vector(kQLoraRank);
+    formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+    formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+    formats[5] = Vector(kKvLoraRank);
+    formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+    formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+    formats[8] = Vector(kWidth);
+    formats[10] = Matrix3(Encoding::kQ8_0, kQkNopeDim, kKvLoraRank, kHeads);
+    formats[11] = Matrix3(Encoding::kQ8_0, kKvLoraRank, kVDim, kHeads);
+    // The query heads of each attention node's keys (1: the absorbed form's latent head).
+    const auto key_heads = [&](const planner::StepShape& shape) {
+      std::vector<std::uint64_t> heads;
+      const std::array<std::uint64_t, 1> cells{768};
+      auto graph = BuildComponent(*in, shape, formats, cells, expanded);
+      EXPECT_TRUE(graph.has_value()) << graph.error();
+      if (!graph) return heads;
+      const ir::Graph& g = graph->step.graph;
+      for (const auto& node : g.nodes()) {
+        if (node.key == ir::Primitive(ir::Op::kAttention))
+          heads.push_back(g.tensor(node.src[1]).ne(2));
+      }
+      return heads;
+    };
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 256, 0, 256, 256)}}},
+        {.shape = {.segments = {Seg(0, 256, 256, 512, 256)}}},
+        {.shape = {.segments = {Seg(0, 8, 512, 768, 8)}}},
+        {.shape = {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 520, 768, 1)}}},
+    };
+    using H = std::vector<std::uint64_t>;
+    EXPECT_EQ(key_heads(steps[0].shape), (H{4}));
+    EXPECT_EQ(key_heads(steps[1].shape), (H{2, 2}));
+    EXPECT_EQ(key_heads(steps[2].shape), (std::vector<std::uint64_t>{1}));
+    EXPECT_EQ(key_heads(steps[3].shape), (std::vector<std::uint64_t>{1}));
+    const std::array<std::uint64_t, 1> cells{768};
+    Compare(*in, formats, cells, steps, kExpandedTolerance, kF16StateTolerance, {}, false,
+            expanded);
+    // Two owners joined: one expanded, one absorbed.
+    const std::vector<Step> joined{
+        {.shape = {.segments = {Seg(0, 256, 0, 256, 256), Seg(1, 8, 0, 256, 8)}}},
+    };
+    EXPECT_EQ(key_heads(joined[0].shape), (H{1, 1, 1, 1, 1}));
+    Compare(*in, formats, cells, joined, kExpandedTolerance, kF16StateTolerance, {}, false,
+            expanded);
+  }
+}
+
+// MLA-MHA's measured table (components/mla.cc kExpandedPrefill): by default a prompt segment
+// takes the expanded form only on the measured device (arch 121) at a measured geometry
+// (Mistral Small 4's) inside a band: 2,048 rows from the start expanded; 512 rows (1.04x,
+// below 1.05x), 1,024 rows over 4,096 cells (outside every band), another device and decode
+// stay absorbed (one latent KV head).
+TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(32)), P("q_lora_rank", I(32)),
+         P("kv_lora_rank", I(256)), P("qk_nope_dim", I(64)), P("qk_rope_dim", I(64)),
+         P("v_dim", I(128)), P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(false)),
+         P("cache", N("latent"))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  std::vector<format::TensorFormat> formats(12);
+  formats[1] = Matrix(Encoding::kF32, kWidth, 32);
+  formats[2] = Vector(32);
+  formats[3] = Matrix(Encoding::kF32, 32, 32 * 128);
+  formats[4] = Matrix(Encoding::kF32, kWidth, 256 + 64);
+  formats[5] = Vector(256);
+  formats[6] = Matrix(Encoding::kF32, 256, 32 * (64 + 128));
+  formats[7] = Matrix(Encoding::kF32, 32 * 128, kWidth);
+  formats[8] = Vector(kWidth);
+  const auto expanded = [&](const planner::StepShape& shape, std::uint32_t arch) {
+    const std::array<std::uint64_t, 1> cells{8192};
+    auto graph = BuildComponent(*in, shape, formats, cells,
+                                {.mla_prefill = MlaPrefill::kMeasured, .device_arch = arch});
+    EXPECT_TRUE(graph.has_value()) << graph.error();
+    if (!graph) return false;
+    const ir::Graph& g = graph->step.graph;
+    return std::ranges::any_of(g.nodes(), [&](const auto& node) {
+      return node.key == ir::Primitive(ir::Op::kAttention) && g.tensor(node.src[1]).ne(2) > 1;
+    });
+  };
+  const planner::StepShape start{.segments = {Seg(0, 2048, 0, 2048, 2048)}};
+  EXPECT_TRUE(expanded(start, 121));
+  EXPECT_FALSE(expanded(start, 86));
+  EXPECT_FALSE(expanded({.segments = {Seg(0, 512, 0, 512, 512)}}, 121));
+  EXPECT_FALSE(expanded({.segments = {Seg(0, 1024, 3072, 4096, 1024)}}, 121));
+  EXPECT_FALSE(
+      expanded({.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 2048, 2049, 1)}}, 121));
 }
 
 TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {

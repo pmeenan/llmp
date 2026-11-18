@@ -1638,10 +1638,15 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* no
   const auto head = q->ne[0];
   const auto value_head = v->ne[0];
   if ((head != 64 && head != 72 && head != 80 && head != 96 && head != 112 && head != 128 &&
-       head != 192) ||
+       head != 192 && head != 256) ||
       k->ne[0] != head ||
       (head == 192 ? (value_head != 128 && value_head != 192) : value_head != head)) {
     return Rejected("compiled common head dimensions, Q/K widths and the compiled V width");
+  }
+  // D256 is compiled for one query head a KV head only (MLA-MHA: the
+  // expanded MLA prompt form; grouped D256 has its own recipes).
+  if (head == 256 && (k->ne[2] <= 0 || q->ne[2] != k->ne[2])) {
+    return Rejected("common D256 MMA takes one query head per KV head");
   }
   std::initializer_list<const ggml_tensor*> operands = {node, q, k, v};
   if (AnyEmpty(operands) || !AllSane(operands)) {

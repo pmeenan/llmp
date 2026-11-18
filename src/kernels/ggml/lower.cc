@@ -3792,6 +3792,15 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                  : "ggml.flash_attn_ext.mma_common";
     if ((head == 576 || head == 320) && CheckFlashAttnMmaMla(node))
       return "ggml.flash_attn_ext.mma_mla";
+    // D256 at one query head a KV head: the group-one MMA for prompt rows
+    // (MLA-MHA: the expanded MLA prompt form). One row keeps the vector
+    // kernel the plan selected (vec_d256 takes a group of 1 too), as the
+    // other common heads do above, so decode plans do not change.
+    if (head == 256 && node->src[0]->ne[2] == node->src[1]->ne[2] &&
+        !(selected_name != "ggml.flash_attn_ext.mma_common" && node->src[0]->ne[1] == 1 &&
+          CheckFlashAttnVec256(node)) &&
+        CheckFlashAttnMmaCommon(node))
+      return "ggml.flash_attn_ext.mma_common";
     if (head != 256 && head != 512) return Refused("unsupported attention group head");
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] == 2 * node->src[1]->ne[2])
       return device_.flash_attn_vec256 && device_.flash_attn_vec256(node) ? kFlashAttnVec256Name

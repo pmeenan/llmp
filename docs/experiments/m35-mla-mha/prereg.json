@@ -1,0 +1,22 @@
+{
+  "slice": "MLA-MHA (owner, 2026-11-18)",
+  "written": "2026-11-18, before any timed or quality run of this slice",
+  "speed": {
+    "arms": "one spark-native build of this tree; LLMP_DIAGNOSTIC_MLA_PREFILL=absorbed | expanded | measured (the default) through F1_RUNTIME_ENV; main = the orchestrator's refbuild of the base commit",
+    "cells": "bench.py speed (C1): prefill tok/s at depths 512, 2,048 and 7,680 (Mistral Small 4 GGUF, stage context 8,192) and 512, 2,048, 7,680 and 32,768 (EXL3 2.03, context 40,960), the model's default chunk and fixed chunks 256, 512, 1,024, 2,048 and 4,096 for the crossover; decode tok/s (decode_slope_tok_s, gen-long 256) in the same runs",
+    "repeats": "3 runs an arm a cell, arms alternated, page cache dropped before each server start",
+    "table_rule": "a (geometry, chunk rows, read band) enters kExpandedPrefill only where the expanded arm's prefill is at least 1.05x the absorbed arm's (median ratio) with disjoint ranges; elsewhere the absorbed form stays (AGENTS.md rule 11, speed features must win)",
+    "landing_rule": "every measured cell at the default chunk: measured >= the better of main and absorbed within its run-to-run range, and the cells the table switches >= 1.05x main (or the paper-cut rule: the attention operator >= 1.05x with an end-to-end cell no worse than its range)",
+    "decode_rule": "decode keeps the absorbed form: its plans' kernel lists equal main's (plan diff), and decode tok/s within main's run-to-run range or the D-085 1.10x band",
+    "decision_tree": {
+      "expanded wins at the default chunk": "add the band, land",
+      "expanded wins only at some chunks/depths": "add only those bands",
+      "expanded never wins": "table empty, the form stays as the diagnostic; hand back with the per-op diff against ExLlamaV3's _mla_prefill_mha_kernel"
+    }
+  },
+  "quality": {
+    "rule": "gates measure quality, not agreement (AGENTS.md rule 11): re-run F8's teacher-forced Q-gate on the arm the table selects, against F8's pre-registered bounds (../m35-f8-mistral-small-4/bounds-{short,depth}-mistral.json for MXFP4_MOE against llama.cpp; bounds-{short,depth}-exl3-2.json for EXL3 2.03 against ExLlamaV3 v1.6.6); pass = every comparison within its bound",
+    "device_test_bound": "components_catalog_gpu_test MlaExpandedAndAbsorbedPrefillMatchFp64AtProductionHeads: both forms within 4e-3 of the largest output against the FP64 reference (Q, K, V and probabilities F16 in the tensor-core kernels)",
+    "unit_test_bound": "components_test MlaExpandedPrefillMatchesReference: 2^-11 of the largest output (the expanded form's one extra F16 rounding of K and V)"
+  }
+}

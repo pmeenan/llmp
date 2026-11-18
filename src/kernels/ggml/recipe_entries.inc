@@ -639,7 +639,8 @@ LLMP_GGML_RECIPE(kAttentionF32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
 LLMP_GGML_RECIPE(
     "ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir::Op::kAttention),
     "upstream group-one MMA at D64/72/80/96/112/128/192, F16 KV, mask or none, arbitrary GQA; "
-    "query tiles8/32 (D128 retains8/16/32/64), original stream-k fixup",
+    "D256 at one query head a KV head (query tiles 32/64); query tiles8/32 (D128 retains8/16/32/64), "
+    "original stream-k fixup",
     1, ([](ConstNodes n) { return CheckFlashAttnMmaCommon(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaCommon(launch, n[0]); }))
 

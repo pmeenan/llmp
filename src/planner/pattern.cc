@@ -3001,6 +3001,15 @@ constexpr std::array kPatterns = {
             .opt_in = true},
     Pattern{.name = "narrow_final", .kind = PatternKind::kOption},
     Pattern{.name = "rounded_indexer", .kind = PatternKind::kOption, .opt_in = true},
+    // attention.mla's expanded multi-head prompt form where its measured
+    // crossover table picks it (components/step.h MlaPrefill); disabled, the
+    // absorbed form everywhere. Its opt-in child takes the expanded form on
+    // every eligible prompt segment (a diagnostic for measuring the table).
+    Pattern{.name = "mla_expanded_prefill", .kind = PatternKind::kOption},
+    Pattern{.name = "mla_expanded_always",
+            .kind = PatternKind::kOption,
+            .parent = "mla_expanded_prefill",
+            .opt_in = true},
     // A step of several one-row owners retains scalar product arithmetic
     // (each owner's row what it is alone: today's Qwen3.8 waves;
     // StepPlan::owner_row_invariant). Opt-in.

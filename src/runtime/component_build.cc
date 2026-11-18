@@ -324,6 +324,25 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     if (!parsed) return Error(std::format("the target's policy: {}", parsed.error()));
     target_policy = std::move(*parsed);
   }
+  // attention.mla's prompt form forced for a matched A/B of one binary
+  // (ServingOptions::diagnostic_mla_prefill, validated by commands.cc), as
+  // the target policy's options (planner/pattern.h mla_expanded_prefill), so
+  // the plans' policy digest carries it. "measured" is the default.
+  if (options.mla_prefill) {
+    const auto add = [](std::vector<std::string>& names, std::string_view name) {
+      if (!std::ranges::contains(names, name)) names.emplace_back(name);
+    };
+    if (*options.mla_prefill == "absorbed") {
+      add(target_policy.disabled, "mla_expanded_prefill");
+    } else if (*options.mla_prefill == "expanded") {
+      // Forced over a policy that disabled the parent option too.
+      std::erase(target_policy.disabled, "mla_expanded_prefill");
+      add(target_policy.enabled, "mla_expanded_always");
+    } else if (*options.mla_prefill != "measured") {
+      return Error(std::format("unknown attention.mla prompt form {}", *options.mla_prefill));
+    }
+    planner::Canonicalize(target_policy);
+  }
   std::optional<planner::Policy> drafter_policy;
   if (options.drafter_policy) {
     auto parsed = planner::ParsePolicy(*options.drafter_policy);

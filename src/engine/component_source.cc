@@ -19,6 +19,13 @@
 namespace llmp::engine {
 
 namespace {
+// attention.mla's prompt form from the policy's options (planner/pattern.h
+// mla_expanded_prefill and its opt-in mla_expanded_always).
+components::MlaPrefill MlaPrefillOf(const planner::Policy& policy) {
+  if (planner::Disabled(policy, "mla_expanded_prefill")) return components::MlaPrefill::kAbsorbed;
+  if (!planner::Disabled(policy, "mla_expanded_always")) return components::MlaPrefill::kExpanded;
+  return components::MlaPrefill::kMeasured;
+}
 // Manual startup has no shared compiler ceiling. Its canonical backend can
 // optionally fund this acceleration; refusal changes only reuse, never whether
 // a graph is accepted. The automatic path already paid this category.
@@ -623,7 +630,9 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
                          .vocabulary = o_.vocabulary,
                          .windowed_spans = o_.windowed_spans,
                          .rounded_indexer = !planner::Disabled(policy_, "rounded_indexer"),
-                         .rounded_index_mask = !planner::Disabled(policy_, "rounded_index_mask")});
+                         .rounded_index_mask = !planner::Disabled(policy_, "rounded_index_mask"),
+                         .mla_prefill = MlaPrefillOf(policy_),
+                         .device_arch = Backend().device.arch});
   if (!step) return std::unexpected(std::move(step.error()));
   // Keep the existing placement set. Cell positions are synthesized by
   // masks; commit rows retain their legacy reserved place but are bound to

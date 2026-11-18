@@ -446,6 +446,16 @@ struct MaskDecl {
   auto operator<=>(const MaskDecl&) const = default;
 };
 
+// How attention.mla attends a prompt segment of a latent cache: the
+// absorbed form (queries into the latent, scores over the latent cells)
+// always; the expanded form (the read cells' latents through kv_b into
+// per-head K/V, then multi-head attention) where the measured crossover
+// table (components/mla.cc kExpandedPrefill) says it wins on the device; or
+// the expanded form on every eligible prompt segment (a diagnostic, the
+// pattern option mla_expanded_always). Decode, verify and row-invariant
+// steps keep the absorbed form in every mode.
+enum class MlaPrefill : std::uint8_t { kAbsorbed, kMeasured, kExpanded };
+
 class StepContext {
  public:
   StepContext(ir::Builder& b, std::vector<SegmentRows> segments, bool greedy);
@@ -472,6 +482,15 @@ class StepContext {
   // keeps the ordinary indexer. BuildStep validates this bounded option.
   void SetRoundedIndexerContext(std::uint32_t context) { rounded_indexer_context_ = context; }
   std::uint32_t rounded_indexer_context() const { return rounded_indexer_context_; }
+  // How a latent attention (attention.mla) attends a prompt segment
+  // (StepOptions::mla_prefill) and the device architecture its measured
+  // crossover table is keyed by (0: none measured).
+  void SetMlaPrefill(MlaPrefill form, std::uint32_t arch) {
+    mla_prefill_ = form;
+    device_arch_ = arch;
+  }
+  MlaPrefill mla_prefill() const { return mla_prefill_; }
+  std::uint32_t device_arch() const { return device_arch_; }
   // Bidirectional spans on windowed masks only (StepOptions::windowed_spans).
   void SetWindowedSpans(bool windowed) { windowed_spans_ = windowed; }
   // Whether a segment's bidirectional spans reach a mask of `key`: every
@@ -589,6 +608,8 @@ class StepContext {
   bool greedy_ = false;
   bool sampled_ = false;
   std::uint32_t rounded_indexer_context_ = 0;
+  MlaPrefill mla_prefill_ = MlaPrefill::kAbsorbed;
+  std::uint32_t device_arch_ = 0;
   bool windowed_spans_ = false;
   planner::Phase phase_ = planner::Phase::kPrefill;
   bool row_invariant_ = false;
@@ -749,6 +770,10 @@ struct StepOptions {
   bool owner_products = false;
   bool rounded_indexer = false;
   bool rounded_index_mask = false;
+  // attention.mla's prompt form (MlaPrefill) and the device architecture
+  // (e.g. 121 for the GB10) its measured table is keyed by.
+  MlaPrefill mla_prefill = MlaPrefill::kAbsorbed;
+  std::uint32_t device_arch = 0;
 };
 std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std::uint16_t stage,
                                                 const planner::StepShape& shape,
@@ -785,6 +810,8 @@ struct ComponentInputs {
   // input's expert ids) rather than F32.
   bool side_ids = false;
   bool owner_products = false;
+  MlaPrefill mla_prefill = MlaPrefill::kAbsorbed;
+  std::uint32_t device_arch = 0;
 };
 struct ComponentGraph {
   StepGraph step;
