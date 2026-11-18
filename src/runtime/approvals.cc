@@ -395,6 +395,10 @@ constexpr std::array kQwen38MtpSources{
                   "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3", 12809320ULL},
     SourceReceipt{"tokenizer_config.json",
                   "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27", 17928ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"video_preprocessor_config.json",
+                  "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
 };
 
 constexpr std::array kQwen38MlxSources{

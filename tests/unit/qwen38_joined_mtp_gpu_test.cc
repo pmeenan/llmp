@@ -86,7 +86,7 @@ static_assert(sizeof(std::string) <= 32 && sizeof(en::SlotLifecycle::Range) <= 2
 constexpr std::string_view kTarget =
     "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58";
 constexpr std::string_view kDrafter =
-    "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263";
+    "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4";
 
 std::string Env(const char* name) {
   const auto* value = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
@@ -308,13 +308,13 @@ en::Status SetUp(Lifetime& life) {
                std::string_view{"8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
                69190ULL,
                std::string_view{
-                   "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"}},
+                   "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"}},
            std::tuple{
                kDrafter, 159859ULL,
                std::string_view{"c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},
-               4092ULL,
+               4621ULL,
                std::string_view{
-                   "f4d84ed99ca105dfa420b362c39551f73ccb10a730aa6a893b21ff577e83add0"}}}) {
+                   "0db75e9681d2b53ec98da4f5bcfd9dbd05cd7b02b9fd0d2217769810b44145c5"}}}) {
     if (auto x = Metadata(store / id / "index.json", index_bytes, index_hash, true); !x) return x;
     if (auto x = Metadata(store / id / "manifest.json", manifest_bytes, manifest_hash, true); !x)
       return x;

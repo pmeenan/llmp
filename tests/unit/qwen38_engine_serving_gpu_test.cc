@@ -210,7 +210,7 @@ constexpr std::array kFixtureFiles{
                 8243777ULL, "8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
     FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/manifest.json",
-                69190ULL, "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"},
+                69190ULL, "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"},
     FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
@@ -232,13 +232,13 @@ constexpr std::array kFixtureFiles{
                 "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01/"
                 "meta/Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00003.kv.gguf",
                 106ULL, "2fd68e0dc3770fdd9e4d52a5e9570394855926807e0e020b879651ded2b004c6"},
-    FixtureFile{kMtp, "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263/index.json",
+    FixtureFile{kMtp, "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/index.json",
                 159859ULL, "c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},
     FixtureFile{kMtp,
-                "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263/manifest.json",
-                4092ULL, "f4d84ed99ca105dfa420b362c39551f73ccb10a730aa6a893b21ff577e83add0"},
+                "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/manifest.json",
+                4621ULL, "0db75e9681d2b53ec98da4f5bcfd9dbd05cd7b02b9fd0d2217769810b44145c5"},
     FixtureFile{kMtp,
-                "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263/meta/config.json",
+                "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
     // The target keeps its checkpoint's tokenizer and template (self-contained
     // artifacts, owner 2026-11-16); nothing reads the staged checkpoint.

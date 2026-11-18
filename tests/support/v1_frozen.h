@@ -228,7 +228,7 @@ inline constexpr std::string_view kQwen38ModelOptTarget =
 inline constexpr std::string_view kQwen38Gguf =
     "f89c9e119d7c54668bd0eb74d46e6ff72e2279afe22fefa9d5ed1fda043b5f01";
 inline constexpr std::string_view kQwen38ModelOptDrafter =
-    "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263";
+    "bc667e074fd32293f691d4aa81285171f9d07916be236394c3fd8ec2174ec5b4";
 
 }  // namespace v1_store
 

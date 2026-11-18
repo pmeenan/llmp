@@ -1266,7 +1266,7 @@ TEST(ImageGenerationGpu, PublishedCompositionMatchesFrozenPixels) {
 // references/qwen-image-2.1/native/ref512) override them; a models run
 // without them fails, naming what is missing.
 constexpr std::string_view kQ4Composition =
-    "7959b4cd5c3999fb0e46d168b9fa7e7a80fbea73d27dc42cc0dad4848e3afcea";
+    "be472ce6d946a4fcd9433069131f6f07adbc925cbb1016f96cfdfa6849a63a08";
 TEST(ImageGenerationGpu, ImportedQ4CompletesAndRepeatsWithoutInheritedNumerics) {
   const char* given_store = std::getenv("LLMP_IMAGE_IMPORT_STORE");
   const char* given_composition = std::getenv("LLMP_IMAGE_IMPORT_Q4_COMPOSITION");
