@@ -108,6 +108,17 @@ constexpr bool IsSinglePartBlockOrDense(Layout layout) {
   return layout == Layout::kDense || layout == Layout::kGgmlBlocks;
 }
 
+// Whether `layout` is one part of block structs (a row is K / block
+// consecutive blocks; today GGML's, kGgmlBlocks): what a block-decode cast
+// reads. The neutral graph asks this instead of naming the layout.
+constexpr bool IsBlockStructs(Layout layout) { return layout == Layout::kGgmlBlocks; }
+
+// Whether `layout` is the trellis tiling (kExl3Tiles), whose codes, sign
+// vectors and codebook marker are separate arrays read through per-part
+// pointers: the expert slab places them like other split parts. Asked here so
+// the engine does not name the layout.
+constexpr bool IsTrellisTiles(Layout layout) { return layout == Layout::kExl3Tiles; }
+
 inline constexpr std::uint64_t kGgmlRowPadding = 512;  // MATRIX_ROW_PADDING at the pin
 
 // The scale atoms' geometry (kScaleAtoms).

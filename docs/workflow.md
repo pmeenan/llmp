@@ -125,7 +125,10 @@ every builder keeps in mind.
   areas it touched while iterating. A slice lands after its targeted tests and the
   `gpu`/`models` tests of the touched areas pass on the merged tree; the full
   shared set runs at integration checkpoints (every 3-5 slices) and milestone
-  closeout. CPU-only tests are `--shared` jobs; `models` with DeepSeek or Qwen3.8
+  closeout. The portability boundary check (`tools/llmp_boundaries.py`) is the
+  `smoke.boundaries` test, so it runs in that shared set every slice (it first
+  slipped past the per-slice checks, 88 problems by 2026-11-17); run it alone
+  while editing `src/`. CPU-only tests are `--shared` jobs; `models` with DeepSeek or Qwen3.8
   and `timing` tests take `--gpu`. Area-to-pattern table, the owner directions
   behind the cadence and focused optimization checks:
   [Ground rules](workflow-reference.md#ground-rules).

@@ -48,3 +48,14 @@ if(LLMP_CUDA_DISCRETE_SASS)
   set_tests_properties(smoke.doctor.discrete PROPERTIES LABELS "smoke;gpu;gpu-discrete"
                                                         RESOURCE_LOCK llmp_gpu)
 endif()
+
+# The portability boundary check (docs/portability.md; tools/llmp_boundaries.py)
+# over src/: vendor and OS code stays behind its modules. It reads the source
+# tree, so it runs only where the tree is (native builds), in the shared set
+# every slice runs, so a boundary problem cannot land silently (BoundaryFix).
+if(NOT CMAKE_CROSSCOMPILING)
+  add_test(NAME smoke.boundaries
+           COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/llmp_boundaries.py
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(smoke.boundaries PROPERTIES LABELS smoke)
+endif()

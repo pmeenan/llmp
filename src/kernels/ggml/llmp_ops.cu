@@ -827,13 +827,23 @@ struct SampleShared {
   float pair_logit[kSampleTopMost];
 };
 
+// Philox4x32-10 (Salmon et al., SC11; the same generator as
+// execution::UniformAt): the two round multipliers and the two key-schedule
+// increments (the golden ratio and sqrt(3) - 1, as 32-bit fractions).
+constexpr unsigned long long kPhiloxMultiplier0 = 0xD2511F53ULL;
+constexpr unsigned long long kPhiloxMultiplier1 = 0xCD9E8D57ULL;
+constexpr std::uint32_t kPhiloxKeyIncrement0 = 0x9E3779B9U;
+constexpr std::uint32_t kPhiloxKeyIncrement1 = 0xBB67AE85U;
+// The F32 sign bit, for the order-preserving key flip.
+constexpr std::uint32_t kSignBit = 0x80000000U;
+
 __device__ __forceinline__ float NegativeInfinity() { return __int_as_float(0xff800000); }
 
 // A float's bits, ordered as its value (for finite values); -0 is +0 (the
 // host ranks them equal, ties to the lower ID). No fast-math folds the add.
 __device__ __forceinline__ std::uint32_t OrderedBits(float v) {
   const std::uint32_t b = __float_as_uint(v + 0.0F);
-  return (b & 0x80000000U) != 0 ? ~b : b | 0x80000000U;
+  return (b & kSignBit) != 0 ? ~b : b | kSignBit;
 }
 
 __device__ double SampleUniform(const std::int32_t* p) {
@@ -842,8 +852,8 @@ __device__ double SampleUniform(const std::int32_t* p) {
   std::uint32_t c0 = w(8), c1 = w(9), c2 = w(6), c3 = w(7);
   std::uint32_t k0 = w(4), k1 = w(5);
   for (int round = 0; round < 10; ++round) {
-    const unsigned long long p0 = 0xD2511F53ULL * c0;
-    const unsigned long long p1 = 0xCD9E8D57ULL * c2;
+    const unsigned long long p0 = kPhiloxMultiplier0 * c0;
+    const unsigned long long p1 = kPhiloxMultiplier1 * c2;
     const auto hi0 = static_cast<std::uint32_t>(p0 >> 32U);
     const auto lo0 = static_cast<std::uint32_t>(p0);
     const auto hi1 = static_cast<std::uint32_t>(p1 >> 32U);
@@ -854,8 +864,8 @@ __device__ double SampleUniform(const std::int32_t* p) {
     c1 = lo1;
     c2 = n2;
     c3 = lo0;
-    k0 += 0x9E3779B9U;
-    k1 += 0xBB67AE85U;
+    k0 += kPhiloxKeyIncrement0;
+    k1 += kPhiloxKeyIncrement1;
   }
   const unsigned long long bits = (static_cast<unsigned long long>(c0 >> 5U) << 26U) | (c1 >> 6U);
   return static_cast<double>(bits) * 0x1.0p-53;

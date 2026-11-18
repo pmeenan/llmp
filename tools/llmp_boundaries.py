@@ -149,6 +149,8 @@ FAMILY_PATTERN = re.compile(
 IMPL_ID_PATTERN = re.compile(r'"((?:ggml|llmp|exl3|decode|reference)\.[^"]*)"')
 
 DIMENSION_TABLE_FILES = frozenset({
+    "src/kernels/common/nvfp4_gemm_band.h",  # F7d measured W4A4 GEMM row bands (F7c row-bands.json)
+    "src/kernels/decode/affine_tiles.h",  # F11-2d measured KiB-per-SM thresholds, per device
     "src/kernels/exl3/packed_tuning.cc",
     "src/kernels/exl3/reconstruction_tuning.cc",
     "src/kernels/exl3/selected_source.cc",
@@ -236,12 +238,30 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },
-    "src/kernels/decode/launch.h": {4194240: "grid y 65535 times 64 rows per tile"},
+    "src/kernels/decode/decode_affine.cu": {
+        0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
+        0x000F000F: "4-bit code mask in each half of a pair",
+        254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
+        0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",
+    },
+    "src/kernels/decode/launch.h": {
+        4194240: "grid y 65535 times 64 rows per tile",
+        5120: "NVFP4 vector kernels' wide-output band edge, measured on the GB10 (F7c)",
+    },
+    "src/kernels/exl3/validate.cc": {
+        896: "smallest measured fused/reconstruct crossover size, 896 x 896 values (DevThresh)",
+        4864: "middle measured crossover size, 4,864 x 896 values (DevThresh)",
+        14336: "largest measured crossover size, 4,096 x 14,336 values (DevThresh)",
+        86: "CUDA compute capability 8.6 (RTX 3080 Ti), a measured device",
+        768: "rows from which the fused path won in the largest size class (DevThresh)",
+        129: "first row past the GB10's unfused range of 64 to 128 rows (DevThresh)",
+    },
     "src/kernels/ggml/capabilities.cc": {
         1048545: "65535 grid blocks times 16, less 15 (batch grid limit)",
         67107840: "65535 grid blocks times 1024 rows per block",
         4194240: "65535 grid blocks times 64 rows per tile",
         1048560: "65535 grid blocks times 16 columns per block",
+        34359738352: "32-bit problem (2^31 - 1) times 16: padded rows times K bound of the NVFP4 GEMM",
     },
     "src/kernels/ggml/conv2d_tiled.cu": {
         0x7f800000: "F32 infinity bit pattern: the bound of the NaN test on the magnitude bits",
@@ -267,6 +287,11 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0x7fc00000: "F32 quiet NaN bit pattern",
         0xFF800000: "F32 negative-infinity bit pattern",
         0xffff0000: "bfloat16 pair: the high half's bits are an F32 already",
+        0x80000000: "F32 sign bit, for the order-preserving key flip",
+        0xD2511F53: "Philox4x32 round multiplier 0 (Salmon et al., SC11)",
+        0xCD9E8D57: "Philox4x32 round multiplier 1 (Salmon et al., SC11)",
+        0x9E3779B9: "Philox4x32 key increment 0, the golden ratio as a 32-bit fraction",
+        0xBB67AE85: "Philox4x32 key increment 1, sqrt(3) - 1 as a 32-bit fraction",
     },
     "src/kernels/ggml/mqa_sparse.cu": {
         8704: "key tile times its padded stride",

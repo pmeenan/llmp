@@ -54,12 +54,12 @@ std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& a
       // 16-byte expert bases. EXL3's trellis tiles are parts the same way
       // (codes, the input and output sign vectors, a codebook marker),
       // read by its matmuls through per-part pointers.
-      const bool exl3 =
-          array.format && array.format->layout == format::Layout::kExl3Tiles &&
+      const bool trellis =
+          array.format && format::IsTrellisTiles(array.format->layout) &&
           (array.part == format::PartRole::kCodes || array.part == format::PartRole::kInputSigns ||
            array.part == format::PartRole::kOutputSigns ||
            array.part == format::PartRole::kCodebookMarker);
-      const bool split = exl3 || (array.format &&
+      const bool split = trellis || (array.format &&
                                   (array.format->layout == format::Layout::kSplit ||
                                    array.format->layout == format::Layout::kScaleAtoms ||
                                    array.format->layout == format::Layout::kPermutedSplit) &&

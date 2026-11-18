@@ -638,10 +638,10 @@ Out InferConvert(const Ctx& c) {
   // A GGML block tensor (a quantized KV cache's cells) decodes to F16: its
   // values as the encoding defines them, rounded to F16.
   const bool decode =
-      a.format.layout == format::Layout::kGgmlBlocks && r->format.encoding == Encoding::kF16;
+      format::IsBlockStructs(a.format.layout) && r->format.encoding == Encoding::kF16;
   LLMP_TRY(Want((a.format.layout == format::Layout::kDense || decode) &&
                     DenseEncoding(r->format.encoding) && r->format.layout == format::Layout::kDense,
-                c, "casts a dense tensor to a dense encoding, or decodes GGML blocks to F16"));
+                c, "casts a dense tensor to a dense encoding, or decodes block structs to F16"));
   return One(Fresh(a.shape(), r->format.encoding), false);
 }
 
