@@ -87,6 +87,12 @@ constexpr std::array kParams{
     Flag("replayable"),
     Flag("split_kv_b"),
     Flag("nope"),
+    // The YaRN mscale^2 (yarn_log_multiplier) stays out of the softmax scale,
+    // which is plain 1/sqrt(qk_dim); the RoPE magnitude it cancels is
+    // unchanged. Mistral 4's own arithmetic (its transformers contribution
+    // sets scaling = qk_head_dim ** -0.5; params.json yarn apply_scale false);
+    // DeepSeek's folds it.
+    Flag("plain_softmax"),
     ParamSpec{.name = "rope_factor",
               .type = ParamType::kReal,
               .required = false,
@@ -116,6 +122,32 @@ constexpr std::array kParams{
               .required = false,
               .least = 0.0,
               .most = 10.0,
+              .fallback = 0.0},
+    // Position-dependent query scaling (Mistral Small 4's `llama_4_scaling`,
+    // transformers' get_llama_4_attn_scale): the whole query, after RoPE, is
+    // multiplied by 1 + attn_temp_scale * log(1 + floor(pos / attn_temp_length)).
+    // Off unless both are positive.
+    ParamSpec{.name = "attn_temp_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 10.0,
+              .fallback = 0.0},
+    // kv_a's output width when it carries trailing padded outputs (an EXL3
+    // export pads a matrix's outputs to a multiple of 128; ExLlamaV3 trims
+    // them, trim_padded_out): the latent and rotary key are its first
+    // kv_lora_rank + qk_rope_dim outputs. Absent: exactly that width.
+    ParamSpec{.name = "kv_a_width",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 1LL << 20,
+              .fallback = 0.0},
+    ParamSpec{.name = "attn_temp_length",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1LL << 30,
               .fallback = 0.0},
 };
 
@@ -164,6 +196,9 @@ struct Dims {
   float beta_fast = 32.0F;
   float beta_slow = 1.0F;
   float yarn_log_multiplier = 0.0F;
+  float attn_temp_scale = 0.0F;
+  std::uint64_t attn_temp_length = 0;
+  std::uint64_t kv_a_width = 0;
   std::string_view placement;
   std::string_view rope_style;
   std::string_view kv_encoding;
@@ -172,6 +207,7 @@ struct Dims {
   bool replayable = false;
   bool split_kv_b = false;
   bool nope = false;
+  bool plain_softmax = false;
   std::uint64_t qk_dim() const { return qk_nope_dim + qk_rope_dim; }
 };
 
@@ -194,6 +230,12 @@ Dims DimsOf(const Instance& in) {
       .beta_slow = p.Given("beta_slow") ? F32(p.Real("beta_slow")) : 1.0F,
       .yarn_log_multiplier =
           p.Given("yarn_log_multiplier") ? F32(p.Real("yarn_log_multiplier")) : 0.0F,
+      .attn_temp_scale = p.Given("attn_temp_scale") ? F32(p.Real("attn_temp_scale")) : 0.0F,
+      .attn_temp_length =
+          p.Given("attn_temp_length") ? static_cast<std::uint64_t>(p.Int("attn_temp_length")) : 0,
+      .kv_a_width = p.Given("kv_a_width")
+                        ? static_cast<std::uint64_t>(p.Int("kv_a_width"))
+                        : static_cast<std::uint64_t>(p.Int("kv_lora_rank") + p.Int("qk_rope_dim")),
       .placement = p.Name("placement"),
       .rope_style = p.Name("rope_style"),
       .kv_encoding = p.Name("kv_encoding"),
@@ -202,6 +244,7 @@ Dims DimsOf(const Instance& in) {
       .replayable = p.Flag("replayable"),
       .split_kv_b = p.Flag("split_kv_b"),
       .nope = p.Flag("nope"),
+      .plain_softmax = p.Flag("plain_softmax"),
   };
 }
 
@@ -213,7 +256,7 @@ bool IsLatentCache(const Dims& d) {
 
 float AttentionScale(const Dims& d) {
   float scale = 1.0F / std::sqrt(static_cast<float>(d.qk_dim()));
-  if (d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
+  if (!d.plain_softmax && d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
     const float mscale = 0.1F * d.yarn_log_multiplier * std::log(d.rope_factor) + 1.0F;
     scale *= (mscale * mscale);
   }
@@ -222,13 +265,68 @@ float AttentionScale(const Dims& d) {
 
 double AttentionScoreScale(const Dims& d) {
   double scale = 1.0 / std::sqrt(static_cast<double>(d.qk_dim()));
-  if (d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
+  if (!d.plain_softmax && d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
     const double mscale = 0.1 * static_cast<double>(d.yarn_log_multiplier) *
                               std::log(static_cast<double>(d.rope_factor)) +
                           1.0;
     scale *= (mscale * mscale);
   }
   return scale;
+}
+
+bool TemperatureScaled(const Dims& d) { return d.attn_temp_scale > 0.0F && d.attn_temp_length > 0; }
+
+// The query scale at a position (1 when the scaling is off): HF's
+// get_llama_4_attn_scale, computed in double and rounded once to F32.
+float QueryTemperature(const Dims& d, std::uint64_t pos) {
+  if (!TemperatureScaled(d)) return 1.0F;
+  const double bucket = static_cast<double>(pos / d.attn_temp_length);
+  return static_cast<float>(1.0 + static_cast<double>(d.attn_temp_scale) * std::log1p(bucket));
+}
+
+// A segment's query temperature when all its rows share one (a decode row, or
+// a prefill chunk inside one bucket), else 1: the segment's attention takes it
+// in its softmax scale ((t q) . k = t (q . k)), so the query needs no Scale.
+float SegmentTemperature(const Dims& d, const SegmentRows& seg) {
+  if (!TemperatureScaled(d) || seg.rows == 0) return 1.0F;
+  const float first = QueryTemperature(d, seg.past);
+  return QueryTemperature(d, std::uint64_t{seg.past} + seg.rows - 1) == first ? first : 1.0F;
+}
+
+// Scales the rows (dimension 2) of a contiguous [width, heads, rows, 1]
+// query by their positions' temperatures where a segment's rows cross a
+// bucket (SegmentTemperature folds the others into the attention), one Scale
+// per run of equal scale; unchanged when every row's scale is 1.
+ir::TensorId ScaleQueryRows(ir::Builder& b, const Dims& d, const StepContext& step,
+                            ir::TensorId q) {
+  if (!TemperatureScaled(d)) return q;
+  const std::uint64_t rows = step.rows();
+  std::vector<float> scales(rows, 1.0F);
+  for (const SegmentRows& seg : step.segments()) {
+    const float folded = SegmentTemperature(d, seg);
+    for (std::uint32_t i = 0; i < seg.rows; ++i) {
+      scales[seg.first_row + i] =
+          folded != 1.0F ? 1.0F : QueryTemperature(d, std::uint64_t{seg.past} + i);
+    }
+  }
+  if (std::ranges::all_of(scales, [&](float s) { return s == scales[0]; })) {
+    return scales[0] == 1.0F ? q : b.Scale(q, scales[0]);
+  }
+  const auto desc = b.tensor(q);
+  ir::TensorId acc{};
+  std::uint64_t start = 0;
+  while (start < rows) {
+    std::uint64_t end = start + 1;
+    while (end < rows && scales[end] == scales[start]) ++end;
+    const format::Shape shape =
+        Shape({desc.format.shape.ne[0], desc.format.shape.ne[1], end - start, 1});
+    ir::TensorId piece = b.View(q, shape, ViewStrides(desc.nb[0], desc.nb[1], desc.nb[2], shape),
+                                start * desc.nb[2]);
+    if (scales[start] != 1.0F) piece = b.Scale(piece, scales[start]);
+    acc = acc.valid() ? b.Concat(acc, piece, 2) : piece;
+    start = end;
+  }
+  return b.Cont(acc);
 }
 
 ir::RopeParams MakeRopeParams(const Dims& d) {
@@ -252,6 +350,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.eps <= 0.0F) {
     return std::unexpected("attention.mla requires eps > 0");
+  }
+  if (d.attn_temp_scale > 0.0F && d.attn_temp_length == 0) {
+    return std::unexpected("attention.mla attn_temp_scale needs a positive attn_temp_length");
+  }
+  if (const std::uint64_t used = d.kv_lora_rank + d.qk_rope_dim;
+      d.kv_a_width != used && d.kv_a_width != (used + 127) / 128 * 128) {
+    return std::unexpected(
+        "attention.mla kv_a_width is neither kv_lora_rank + qk_rope_dim nor that padded to 128");
   }
   const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
   if (IsLatentCache(d)) {
@@ -290,7 +396,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     out.push_back(Role(kQaNorm, {d.q_lora_rank}));
     out.push_back(Role(kQb, {d.q_lora_rank, d.heads * qk_dim}));
   }
-  out.push_back(Role(kKvA, {w, d.kv_lora_rank + d.qk_rope_dim}));
+  out.push_back(Role(kKvA, {w, d.kv_a_width}));
   out.push_back(Role(kKvANorm, {d.kv_lora_rank}));
   if (d.split_kv_b) {
     out.push_back(Role(kKB, {d.qk_nope_dim, d.kv_lora_rank, d.heads}));
@@ -479,12 +585,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const ir::TensorId q_abs = b.MatMul(w_kb, q_nope_3d);
         q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
       }
+      // The query temperature scales the whole query; W_kb's absorption is
+      // linear, so scaling the latent query is the same product.
+      q_lat = ScaleQueryRows(b, d, f.step, q_lat);
     }
 
     // 2. Key/Value projection
     const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
     const std::uint64_t el = 4;
-    const std::uint64_t kva_stride = (d.kv_lora_rank + d.qk_rope_dim) * el;
+    const std::uint64_t kva_stride = d.kv_a_width * el;
     const ir::TensorId c_kv =
         b.Cont(b.View(kva, Shape({d.kv_lora_rank, rows}), {el, kva_stride}, 0));
     const ir::TensorId c_norm = b.Mul(b.RmsNorm(c_kv, d.eps), parameters.Norm(kKvANorm));
@@ -523,7 +632,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, kd), store, kv_enc);
       if (!f.stream_needed) continue;
 
-      const float scale = AttentionScale(d);
+      const float scale = AttentionScale(d) * SegmentTemperature(d, seg);
       const ir::AttnParams attn_params{.scale = scale, .accumulate = ir::Accumulate::kF32};
       const std::uint64_t read = f.step.ReadCells(s, cells);
       auto mask = f.step.Mask(s, cells, 0);
@@ -600,12 +709,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     } else {
       q = b.Reshape(q_raw, Shape({qk_dim, d.heads, rows, 1}));
     }
+    q = ScaleQueryRows(b, d, f.step, q);
   }
 
   // 2. Key/Value projection
   const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
   const std::uint64_t el = 4;
-  const std::uint64_t kva_stride = (d.kv_lora_rank + d.qk_rope_dim) * el;
+  const std::uint64_t kva_stride = d.kv_a_width * el;
   const ir::TensorId c_kv = b.Cont(b.View(kva, Shape({d.kv_lora_rank, rows}), {el, kva_stride}, 0));
   const ir::TensorId c_norm = b.Mul(b.RmsNorm(c_kv, d.eps), parameters.Norm(kKvANorm));
   ir::TensorId k_nope{};
@@ -667,7 +777,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     EmitKvCacheStore(b, f.State(s, 1), slice(v_rows, v_width), store, kv_enc);
     if (!f.stream_needed) continue;
 
-    const float scale = AttentionScale(d);
+    const float scale = AttentionScale(d) * SegmentTemperature(d, seg);
     const ir::AttnParams attn_params{.scale = scale, .accumulate = ir::Accumulate::kF32};
     const std::uint64_t read = f.step.ReadCells(s, cells);
     auto mask = f.step.Mask(s, cells, 0);
@@ -735,17 +845,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
 
   // 2. Key/Value
-  const std::vector<double> kva =
-      Product(weight(kKvA), w, d.kv_lora_rank + d.qk_rope_dim, in_stream);
+  const std::vector<double> kva = Product(weight(kKvA), w, d.kv_a_width, in_stream);
   std::vector<double> c_kv(d.kv_lora_rank * rows);
   std::vector<double> k_r_all(d.qk_rope_dim * rows);
   for (std::uint64_t r = 0; r < rows; ++r) {
     for (std::uint64_t i = 0; i < d.kv_lora_rank; ++i) {
-      c_kv[r * d.kv_lora_rank + i] = kva[r * (d.kv_lora_rank + d.qk_rope_dim) + i];
+      c_kv[r * d.kv_lora_rank + i] = kva[r * d.kv_a_width + i];
     }
     for (std::uint64_t i = 0; i < d.qk_rope_dim; ++i) {
-      k_r_all[r * d.qk_rope_dim + i] =
-          kva[r * (d.kv_lora_rank + d.qk_rope_dim) + d.kv_lora_rank + i];
+      k_r_all[r * d.qk_rope_dim + i] = kva[r * d.kv_a_width + d.kv_lora_rank + i];
     }
   }
   RmsRows(c_kv, d.kv_lora_rank, d.eps, weight(kKvANorm));
@@ -852,7 +960,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
           std::copy_n(&k_cache[c * kd], vd, &v_cache_view[c * vd]);
         }
         AttendCacheRow(q_row, k_cache, v_cache_view, read_cells, visible, d.heads, 1, kd, vd, 1.0,
-                       score_scale, 0.0, {}, out_row);
+                       score_scale * QueryTemperature(d, seg.past + t), 0.0, {}, out_row);
       }
       cur_row += seg.rows;
     }
@@ -980,7 +1088,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
       std::span<const double> q_row(q.data() + r * d.heads * qk_dim, d.heads * qk_dim);
       std::span<double> out_row(attended.data() + r * d.heads * d.v_dim, d.heads * d.v_dim);
       AttendCacheRow(q_row, k_cache, v_cache, read_cells, visible, d.heads, d.heads, qk_dim,
-                     d.v_dim, 1.0, score_scale, 0.0, {}, out_row);
+                     d.v_dim, 1.0, score_scale * QueryTemperature(d, seg.past + t), 0.0, {},
+                     out_row);
     }
     cur_row += seg.rows;
   }
@@ -998,6 +1107,38 @@ std::expected<void, std::string> Reference(RefIO& io) {
   return {};
 }
 
+// ShapeParameters' geometry (ComponentDef::shape_geometry): word 0 the
+// temperature length (0: no position-dependent query scale).
+ShapeGeometry ShapeGeometryOf(const Instance& instance) {
+  const Dims d = DimsOf(instance);
+  ShapeGeometry g{};
+  if (TemperatureScaled(d)) g[0] = d.attn_temp_length;
+  return g;
+}
+
+// The query temperature is baked into the graph (ScaleQueryRows), so a
+// segment's graph is keyed by its rows' temperature bucket: the bucket when
+// every row shares it (changing once the last row reaches the next bucket),
+// otherwise the segment's start (each crossing its own graph).
+void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t past,
+                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+  const std::uint64_t length = g[0];
+  if (length == 0) return;
+  if (rows == 0) {
+    out.push_back(model::ShapeParameterFact{.value = 0});
+    return;
+  }
+  const std::uint64_t first = std::uint64_t{past} / length;
+  const std::uint64_t last = (std::uint64_t{past} + rows - 1) / length;
+  if (first == last) {
+    out.push_back(
+        model::ShapeParameterFact{.value = first << 1U, .next = (first + 1) * length - (rows - 1)});
+  } else {
+    out.push_back(model::ShapeParameterFact{.value = (std::uint64_t{past} << 1U) | 1ULL,
+                                            .next = std::uint64_t{past} + 1ULL});
+  }
+}
+
 }  // namespace
 
 const ComponentDef& AttentionMla() {
@@ -1013,6 +1154,9 @@ const ComponentDef& AttentionMla() {
       .masks = Masks,
       .emit = Emit,
       .reference = Reference,
+      .shape_parameters = ShapeParameters,
+      .shape_geometry = ShapeGeometryOf,
+      .shape_parameter_intervals = true,
   };
   return def;
 }

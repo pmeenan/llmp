@@ -1,0 +1,53 @@
+{
+ "format": "llmp-f8-qgate-prereg/1",
+ "name": "Mistral Small 4 119B (mistral4: MLA + 128-expert softmax top-4 MoE) text decoder teacher-forced logits: native vs llama.cpp v0.6.0 (GGUF MXFP4_MOE, UD-Q4_K_XL) and vs ExLlamaV3 v1.6.6 (EXL3 2.03/3.03/4.03 bpw)",
+ "written": "2026-11-16, before any reference or native model run of this slice",
+ "checkpoints": {
+  "gguf": "unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff: MXFP4_MOE (3 shards; shard 1 a46511af..., 2 89ab81ea..., 3 492313b6...) and UD-Q4_K_XL (shard 1 fd3cc460..., 2 f51e1102..., 3 9dc960d6...); the repository's other 15 quantizations (BF16, Q8_0, UD-Q3..Q8) are not archived and not run",
+  "exl3": "turboderp/Mistral-Small-4-119B-2603-exl3 @2a11afcd (2.03 bpw), @0c2fc726 (3.03 bpw), @1aabb209 (4.03 bpw), head 6 bits, mul1 codebook"
+ },
+ "reference_image": "llmp-llamacpp-reference:20261103 (llama.cpp v0.6.0) for the GGUF dumps; llmp-exl3-reference:20261103 (ExLlamaV3 v1.6.6, which serves mistral4 since v1.5.0) for the EXL3 dumps",
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "the GGUF tokenizer's first IDs of the corpus, no BOS, no special tokens (F1's collect_reference prepare)",
+ "phases": {
+  "short": {"ids": 1024, "targets": 1023},
+  "depth": {"ids": 8192, "targets": 8191, "note": "ends at the YaRN original context 8,192, the last position before the Llama 4 query scale leaves 1"},
+  "long": {"ids": 9216, "targets": 9215, "note": "positions 8,192-9,215 carry the Llama 4 query scale 1 + 0.1 ln 2 (transformers' get_llama_4_attn_scale), which the published GGUF's metadata omits"}
+ },
+ "softmax_scale_question": {
+  "why": "transformers (modeling_mistral4 yarn_apply_mscale) and llama.cpp (deepseek2 graph, yarn_log_multiplier 0.1 -> 1.0) scale attention scores by mscale^2/sqrt(128), mscale = 1 + 0.1 ln 128 = 1.4852 (2.206x); ExLlamaV3 (architecture/mistral4.py sm_scale) and Mistral's params.json (yarn apply_scale false) use plain 1/sqrt(128). The two are 2.2x apart in attention temperature; one is the model's trained arithmetic.",
+  "arms": {
+   "published": "the GGUF as published (mscale^2)",
+   "plain": "shard 1's mistral4.rope.scaling.yarn_log_multiplier rewritten to 0 (gguf_meta.py): llama.cpp's deepseek2 graph then scales by 1/sqrt(128) with RoPE magnitude 1"
+  },
+  "rule": "llama.cpp scores short and depth in both arms on MXFP4_MOE at the five geometries. The arm whose corpus perplexity is lower in both phases by more than 2 x the published arm's worst |PPL change| across its own geometries is the truth arithmetic; otherwise (split, or within that spread) the upstream transformers/llama.cpp arithmetic (mscale^2) is kept. The ExLlamaV3 arm (plain) is recorded beside it as a third, independent engine, not as the decider.",
+  "consequence": "the chosen arm's five geometries define the GGUF bounds, and the mapping takes the chosen softmax scale for every container (a mistral4 property, not a format one)"
+ },
+ "governing_geometry": {
+  "reference": "512-row batches, flash attention on, F16 K/V, the chosen arm",
+  "native": "512-row prefill chunks, F16 K/V, one slot"
+ },
+ "bound_derivation": {
+  "gguf": "F5/F7's rule, unchanged: before any native run, llama.cpp scores each phase on MXFP4_MOE (chosen arm) at five geometries (8-, 64-, 512- and 2,048-row batches with flash attention on, 512-row batches with flash attention off). Over all 20 ordered pairs, per phase: max_hard_mismatches = max(1, 3 x worst pair's hard mismatches); max_mean_abs_nll_diff = worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; near_tie 0.5; max_abs_ppl_delta_pct = max(2.0, 2 x worst pair's |PPL change|). bounds-short.json and bounds-depth.json are written from these numbers before the first native run and never edited. UD-Q4_K_XL gets its own bounds-*-q4kxl.json by the same rule from its own five geometries.",
+  "long": "the chosen arm with shard 1 also carrying mistral4.attention.temperature_scale 0.1 and temperature_length 8192 (llama.cpp's own deepseek2 Llama 4 scaling, offset 0, the transformers formula), 512-row batches, judged with bounds-depth.json. If llama.cpp v0.6.0 does not read those keys (its long dump equals the arm without them past 8,192 within the depth bounds while native differs), the long phase is judged against ExLlamaV3 on EXL3 instead and the GGUF long result is recorded, not gated.",
+  "exl3": "ExLlamaV3's own spread over >= 3 geometries (chunk sizes) per bpw, F7/F11's rule (hard x1.25 min 1, mean x1.25, PPL max(1, x1.25)), written to bounds-*-exl3-BPW.json before any native EXL3 run of that bpw; verdict: within bounds against every ExLlamaV3 geometry, or (if agreement fails) native closer to the GGUF-family truth than ExLlamaV3 is cannot be shown without a BF16 checkpoint, so a failed EXL3 agreement is recorded as not served"
+ },
+ "decision_tree": {
+  "native passes all five GGUF references": "GGUF quality gate passes; go to speed and batching.",
+  "native fails agreement": "check the mapping against llama.cpp's deepseek2/mistral4 graph and transformers' modeling_mistral4 (q-LoRA norm, k_b/v_b split, interleaved RoPE on 64 dims, YaRN factors, softmax top-4 renormalized, shared expert), fix the code, rerun; never loosen the bounds. Rows where the reference's own five geometries swing more than the bound are excluded with their numbers recorded.",
+  "EXL3 does not import or run": "record the refusal reason; fix the importer if the layout is describable, otherwise refuse honestly and leave EXL3 unserved.",
+  "a speed cell more than 10% slower than the reference": "counters first, the shared component second; record as an open exception, not served at that format."
+ },
+ "concurrency": {
+  "cells": [1, 2, 4],
+  "prompt_ids": 1024,
+  "max_tokens": 128,
+  "greedy_rule": "each request's generated IDs equal its solo run's, or part first at a step whose solo top-1 minus top-2 log-probability margin is below 0.5 nats",
+  "speed_rule": "aggregate decode tok/s per cell against llama-server batched serving on the same Spark, medians of the runs, engines alternated; more than 10% slower fails (D-085)"
+ },
+ "speed": {
+  "rule": "8K prefill and decode tok/s (512 generated) at C1, and C1/C2/C4 aggregate decode, against llama.cpp (GGUF) and ExLlamaV3 (EXL3) on the same Spark, page cache dropped per arm, engines alternated, 3 repeats (speed) / 2 runs (batch); each cell native >= reference / 1.10 (D-085)"
+ },
+ "memory": "peak resident plus device memory in shared mode at the speed cells' context, against llama.cpp's on the same file: within about 1.1x, and inside the single Spark's 128 GB budget",
+ "invariants": "no cross-request contamination (F5's contamination.py at 4 slots)"
+}

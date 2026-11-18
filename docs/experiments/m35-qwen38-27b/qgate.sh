@@ -9,6 +9,10 @@
 # depth = the first 9,216, every position scored.
 #
 #   qgate.sh prompts   OUT          the two prompts files from ids1/ids.i32
+#   (LLMP_QG_IMAGE_KEY picks another images.json llama.cpp image, e.g. llamacpp-v090;
+#   LLMP_QG_CONTEXT the native runtime's context, default 10,240; LLMP_QG_MAX_TOKENS the
+#   completion tokens a scoring request asks for, default 1, 0 for a prompt as long as the context;
+#   LLMP_QG_STORE the artifact store, default DATA/store)
 #   qgate.sh reference OUT PHASE [TAG DUMPER_ARGS...]
 #                                   llamacpp_logits in the pinned reference image (default
 #                                   512-row batches, flash attention on); with TAG, a variant
@@ -36,9 +40,9 @@ ckpt="${LLMP_QG_CKPT:-ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae
 artifact="${LLMP_QG_ARTIFACT:-9bdf990c405a8b7bbef3fe2074320265a269665161efabdaf90f37cfda8a40e6}"
 bounds_dir="${LLMP_QG_BOUNDS:-$here}"
 alias="${LLMP_QG_ALIAS:-qwen27}"
-image_id=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']['image_id'])" "$ref/images/images.json")
-image_tag=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']['tag'])" "$ref/images/images.json")
-pin=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']['source_pin'])" "$ref/images/images.json")
+image_id=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]['image_id'])" "$ref/images/images.json" "${LLMP_QG_IMAGE_KEY:-llamacpp}")
+image_tag=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]['tag'])" "$ref/images/images.json" "${LLMP_QG_IMAGE_KEY:-llamacpp}")
+pin=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]['source_pin'])" "$ref/images/images.json" "${LLMP_QG_IMAGE_KEY:-llamacpp}")
 mode="${1:?mode}" out="${2:?OUT}" phase="${3:-}"
 shift 3 2> /dev/null || shift $#
 mkdir -p "$out"
@@ -74,10 +78,10 @@ EOF
     chunk="${1:-512}" suffix="${2:-}"
     [[ "$chunk" == 512 || -n "$suffix" ]] || suffix="-c$chunk"
     python3 "$here/native.py" serve --runtime "$repo/build/${LLMP_QG_BUILD:-spark-native}/src/runtime/llmp-runtime" \
-      --store "$data/store" --artifact "$artifact" --out "$out/native-$phase$suffix-run" --slots 1 \
+      --store "${LLMP_QG_STORE:-$data/store}" --artifact "$artifact" --out "$out/native-$phase$suffix-run" --slots 1 \
       --context "${LLMP_QG_CONTEXT:-10240}" --chunk "$chunk" --alias "$alias" -- \
       bash -c 'exec python3 -I -B "$0" openai --base "$LLMP_BASE" --model "$LLMP_MODEL" "$@"' \
-      "$ref/logits.py" --prompts "$out/prompts-$phase.json" --top-k 20 --engine llmpalooza \
+      "$ref/logits.py" --prompts "$out/prompts-$phase.json" --top-k 20 --max-tokens "${LLMP_QG_MAX_TOKENS:-1}" --engine llmpalooza \
       --engine-pin "llmp-runtime $(sha256sum "$repo/build/${LLMP_QG_BUILD:-spark-native}/src/runtime/llmp-runtime" | cut -c1-64)" \
       --checkpoint "$ckpt" --out "$out/native-$phase$suffix.jsonl"
     sha256sum "$out/native-$phase$suffix.jsonl" ;;

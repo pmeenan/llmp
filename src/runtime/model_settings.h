@@ -154,6 +154,9 @@ struct ArtifactFacts {
   // where it came from.
   std::optional<std::uint64_t> trained_context;
   std::string trained_context_from;
+  // Why the stored stage's context is below the checkpoint's declared one
+  // (spec::StageContextCause), named in a refusal at that ceiling.
+  std::string trained_context_cause;
   // The checkpoint's sampling defaults (GGUF general.sampling.*,
   // generation_config.json), each where kept, and where they came from.
   std::optional<double> temperature;

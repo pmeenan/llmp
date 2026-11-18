@@ -2257,6 +2257,20 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (scheduled until served): C4 (0.80 of vLLM; expert-major routed GEMV from 2 tokens), C2
         margin, 8K prefill (0.57; GQA-5 prefill attention, shared activation quantization) ([F7d
         report](experiments/m35-f7d-llama4-nvfp4-batched/README.md)).
+      - [ ] **F8 Mistral Small 4 119B** (text decoder, 2026-11-18): `mistral4` on the shared
+        MLA and MoE components, with the Llama 4 query scale (checkpoint-stated only, so the
+        published GGUFs serve up to 8,192 with a named-cause refusal past it) and Mistral's plain
+        softmax (README section 1). The EXL3 dialect adds padded kv_a and ExLlamaV3's 1/128
+        routed-up pre-scale (`mlp.None` to `expert_scale`). Quality passes in every cell for
+        MXFP4_MOE and UD-Q4_K_XL against llama.cpp, and for EXL3 2.03, 3.03 and 4.03 against
+        ExLlamaV3 v1.6.6; C4 contamination is clean; the two GGUFs approved in `runtime/approvals.cc`; EXL3 is not approved until its speed gate passes.
+        GGUF is served: faster than llama.cpp v1.0.0 in every cell (depth 7,680 prefill 1.8x/2.0x,
+        decode 1.07x/1.06x, C1-C4 batch; v0.6.0 decodes this architecture at 1.7 tok/s, an engine
+        defect) with MLA320's fused K 320 / V 256 attention. Open (scheduled until served): EXL3
+        speed against ExLlamaV3 (decode 0.86x/0.89x, prefill 0.37x/0.40x, batch decode
+        0.89-0.94x for 2.03/4.03; the EXL3 linear layers, per-op diff owed); EXL3 3.03 speed;
+        EAGLE on MLA (after P2c/EAGLE3-f); Pixtral (P3b-2); GGUFs past 8,192 need the scale
+        stated (upstream converter) ([report](experiments/m35-f8-mistral-small-4/README.md)).
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
 - [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
 - [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).

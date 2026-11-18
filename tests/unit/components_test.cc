@@ -4652,6 +4652,110 @@ TEST(ComponentsTest, MlaSplitKvBMatchesReference) {
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
+// Mistral Small 4's Llama 4 query scale (attn_temp_scale over attn_temp_length): the whole query
+// times 1 + scale * log(1 + floor(pos / length)), in the latent (split k_b/v_b) and the expanded
+// (merged kv_b) layouts, over a step whose rows cross a bucket and a step inside the next one. The
+// graph is keyed by the rows' bucket, constant up to the announced next position.
+TEST(ComponentsTest, MlaQueryTemperatureMatchesReferenceAndKeysByBucket) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  for (const bool split : {true, false}) {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+           P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(split)),
+           P("attn_temp_scale", R(0.5)), P("attn_temp_length", I(2))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+    formats[2] = Vector(kQLoraRank);
+    formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+    formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+    formats[5] = Vector(kKvLoraRank);
+    formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+    formats[8] = Vector(kWidth);
+    if (split) {
+      formats[10] = Matrix3(Encoding::kF32, kQkNopeDim, kKvLoraRank, kHeads);
+      formats[11] = Matrix3(Encoding::kF32, kKvLoraRank, kVDim, kHeads);
+    } else {
+      formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+    }
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 5, 0, 256, 5)}}},
+        {.shape = {.segments = {Seg(0, 1, 5, 256, 1)}}},
+    };
+    if (split) {
+      const std::array<std::uint64_t, 1> cells{256};
+      Compare(*in, formats, cells, steps, 1e-4);
+    } else {
+      const std::array<std::uint64_t, 2> cells{256, 256};
+      Compare(*in, formats, cells, steps, 1e-4);
+    }
+    // A mixed batch: slot 0's decode row folds its temperature into its attention while slot 1's
+    // prefill crosses buckets (its rows scaled at a non-zero row offset).
+    {
+      const std::vector<Step> mixed{
+          {.shape = {.segments = {Seg(0, 1, 5, 256, 1), Seg(1, 4, 0, 256, 4)}}},
+      };
+      if (split) {
+        const std::array<std::uint64_t, 1> cells{256};
+        Compare(*in, formats, cells, mixed, 1e-4);
+      } else {
+        const std::array<std::uint64_t, 2> cells{256, 256};
+        Compare(*in, formats, cells, mixed, 1e-4);
+      }
+    }
+    // A segment inside one bucket (the decode row at 5: bucket 2, 1 + 0.5 ln 3) takes its
+    // temperature in the attention's softmax scale, with no Scale on the query.
+    {
+      const std::vector<std::uint64_t> cells(split ? 1 : 2, 256);
+      auto g = BuildComponent(*in, steps[1].shape, formats, cells);
+      ASSERT_TRUE(g.has_value()) << g.error();
+      bool attention = false;
+      for (const ir::Node& n : g->step.graph.nodes()) {
+        EXPECT_NE(n.key.op, ir::Op::kScale);
+        if (n.key.op != ir::Op::kAttention) continue;
+        attention = true;
+        EXPECT_NEAR(n.Params<ir::AttnParams>().scale,
+                    static_cast<float>((1.0 + 0.5 * std::log(3.0)) /
+                                       std::sqrt(static_cast<double>(kQkDim))),
+                    1e-6F);
+      }
+      EXPECT_TRUE(attention);
+    }
+
+    ASSERT_NE(in->def->shape_parameters, nullptr);
+    const auto fact = [&](std::uint32_t rows, std::uint32_t past) {
+      std::array<std::uint64_t, 1> word{};
+      model::ShapeParameterSink fill(word);
+      in->def->shape_parameters(in->def->shape_geometry(*in), rows, past, 256, fill);
+      EXPECT_TRUE(fill.Finish().has_value());
+      auto observe = model::ShapeParameterSink::Observe(past, 1U << 20U);
+      in->def->shape_parameters(in->def->shape_geometry(*in), rows, past, 256, observe);
+      const auto next = observe.Next();
+      EXPECT_TRUE(next.has_value());
+      return std::pair{word[0], next ? next->next : std::nullopt};
+    };
+    for (const std::uint32_t rows : {1U, 2U, 3U}) {
+      for (std::uint32_t past = 0; past < 64; ++past) {
+        const auto [value, next] = fact(rows, past);
+        ASSERT_TRUE(next.has_value()) << rows << " " << past;
+        ASSERT_GT(*next, past);
+        if (*next - 1 > past) ASSERT_EQ(fact(rows, *next - 1).first, value) << rows << " " << past;
+        ASSERT_NE(fact(rows, *next).first, value) << rows << " " << past;
+      }
+    }
+  }
+}
+
 // A read in the capacity's last partial pad (a context that is not a multiple of 256 caps a step's
 // read there: F5 review B1) is taken as the whole capacity (StepContext::ReadCells), a count the
 // absorbed-MLA kernel accepts; the cells past the read are backed and masked, so the result is the
@@ -5049,6 +5153,55 @@ TEST(ComponentsTest, MlaYarnLogMultiplierScaling) {
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
+// Mistral 4's plain softmax (plain_softmax): the YaRN multiplier still cancels the RoPE magnitude,
+// but the softmax scale stays 1/sqrt(qk_dim), in the graph and in the reference.
+TEST(ComponentsTest, MlaPlainSoftmaxKeepsRopeMagnitudeAndPlainScale) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kRank = 16;
+  constexpr std::uint64_t kDim = 16;
+  constexpr double kRopeFactor = 128.0;
+  auto in = MakeInstance(
+      C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+                          P("q_lora_rank", I(kRank)), P("kv_lora_rank", I(kRank)),
+                          P("qk_nope_dim", I(kDim)), P("qk_rope_dim", I(kDim)), P("v_dim", I(kDim)),
+                          P("rope_base", R(10000.0)), P("rope_factor", R(kRopeFactor)),
+                          P("yarn_context", I(64)), P("yarn_log_multiplier", R(1.0)),
+                          P("plain_softmax", ParamValue(true)), P("split_kv_b", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  std::vector<format::TensorFormat> formats(12);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kRank);
+  formats[2] = Vector(kRank);
+  formats[3] = Matrix(Encoding::kF32, kRank, kHeads * 2 * kDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kRank + kDim);
+  formats[5] = Vector(kRank);
+  formats[7] = Matrix(Encoding::kF32, kHeads * kDim, kWidth);
+  formats[8] = Vector(kWidth);
+  formats[10] = Matrix3(Encoding::kF32, kDim, kRank, kHeads);
+  formats[11] = Matrix3(Encoding::kF32, kRank, kDim, kHeads);
+  const std::vector<Step> steps{{.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}}};
+  const std::array<std::uint64_t, 1> cells{256};
+  auto g = BuildComponent(*in, steps[0].shape, formats, cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+  bool found_attn = false;
+  bool found_rope = false;
+  for (const ir::Node& n : g->step.graph.nodes()) {
+    if (n.key.op == ir::Op::kAttention) {
+      EXPECT_NEAR(n.Params<ir::AttnParams>().scale,
+                  static_cast<float>(1.0 / std::sqrt(static_cast<double>(2 * kDim))), 1e-7F);
+      found_attn = true;
+    }
+    if (n.key.op == ir::Op::kRope) {
+      EXPECT_NEAR(n.Params<ir::RopeParams>().attn_factor,
+                  static_cast<float>(1.0 / (0.1 * std::log(kRopeFactor) + 1.0)), 1e-6F);
+      found_rope = true;
+    }
+  }
+  EXPECT_TRUE(found_attn);
+  EXPECT_TRUE(found_rope);
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
 TEST(ComponentsTest, MlaQ80InvalidGeometryRejected) {
   // Expanded mode: heads * qk_dim is not a multiple of 32
   {
@@ -5075,6 +5228,83 @@ TEST(ComponentsTest, MlaQ80InvalidGeometryRejected) {
     EXPECT_FALSE(in.has_value());
     EXPECT_NE(in.error().find("invalid KV cache geometry"), std::string::npos);
   }
+}
+
+// An EXL3 export's padded kv_a (turboderp pads kv_lora_rank + qk_rope_dim outputs to a multiple
+// of 128; ExLlamaV3's trim_padded_out reads the first ones): the graph and the reference read the
+// first kv_lora_rank + qk_rope_dim outputs, in the latent and the expanded layouts, and any other
+// width is refused.
+TEST(ComponentsTest, MlaPaddedKvAReadsItsLeadingOutputs) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kRank = 16;
+  constexpr std::uint64_t kDim = 16;
+  constexpr std::uint64_t kPadded = 128;  // (kRank + kDim) padded to 128
+  const auto instance = [&](bool split, std::uint64_t width) {
+    return MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kRank)), P("kv_lora_rank", I(kRank)), P("qk_nope_dim", I(kDim)),
+           P("qk_rope_dim", I(kDim)), P("v_dim", I(kDim)), P("rope_base", R(10000.0)),
+           P("split_kv_b", ParamValue(split)),
+           P("kv_a_width", I(static_cast<std::int64_t>(width)))}),
+        kFacts, Site::kLayer, 0, 1);
+  };
+  for (const bool split : {true, false}) {
+    SCOPED_TRACE(split ? "latent" : "expanded");
+    auto in = instance(split, kPadded);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, kRank);
+    formats[2] = Vector(kRank);
+    formats[3] = Matrix(Encoding::kF32, kRank, kHeads * 2 * kDim);
+    formats[4] = Matrix(Encoding::kF32, kWidth, kPadded);
+    formats[5] = Vector(kRank);
+    formats[7] = Matrix(Encoding::kF32, kHeads * kDim, kWidth);
+    formats[8] = Vector(kWidth);
+    if (split) {
+      formats[10] = Matrix3(Encoding::kF32, kDim, kRank, kHeads);
+      formats[11] = Matrix3(Encoding::kF32, kRank, kDim, kHeads);
+    } else {
+      formats[6] = Matrix(Encoding::kF32, kRank, kHeads * 2 * kDim);
+    }
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
+        {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
+    };
+    if (split) {
+      const std::array<std::uint64_t, 1> cells{256};
+      Compare(*in, formats, cells, steps, 1e-4);
+    } else {
+      const std::array<std::uint64_t, 2> cells{256, 256};
+      Compare(*in, formats, cells, steps, 1e-4);
+    }
+  }
+  auto bad = instance(true, kRank + kDim + 8);
+  std::string error = bad.has_value() ? std::string{} : bad.error();
+  if (bad.has_value()) {
+    const auto shapes = bad->def->shapes(*bad);
+    ASSERT_FALSE(shapes.has_value());
+    error = shapes.error();
+  }
+  EXPECT_NE(error.find("kv_a_width is neither"), std::string::npos) << error;
+}
+
+// A query temperature scale without its length is refused, never run with an implied one.
+TEST(ComponentsTest, MlaQueryTemperatureWithoutLengthIsRefused) {
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+         P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+         P("v_dim", I(16)), P("split_kv_b", ParamValue(true)), P("attn_temp_scale", R(0.1))}),
+      kFacts, Site::kLayer, 0, 1);
+  std::string error = in.has_value() ? std::string{} : in.error();
+  if (in.has_value()) {
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_FALSE(shapes.has_value());
+    error = shapes.error();
+  }
+  EXPECT_NE(error.find("attn_temp_scale needs a positive attn_temp_length"), std::string::npos)
+      << error;
 }
 
 // The latent cache has no quantized-KV implementation (F5: its step fails

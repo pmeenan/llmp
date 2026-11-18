@@ -607,6 +607,14 @@ struct TensorPartOverride {
   std::string_view slot{}, role{};
   bool any_part = true;
 };
+// Why a dialect's stage context sits below the checkpoint's declared one: a
+// source that does not state what a component needs past some position (its
+// `param` absent from every `kind` component of the stored stage, while
+// `present`, the position, is stated) is served only below it. The runtime
+// names `text` in a context refusal.
+struct ContextCause {
+  std::string_view kind{}, param{}, present{}, text{};
+};
 struct SourceDialect {
   std::string_view architecture{}, container{};
   // Optional execution-name translation for source subarchitectures. The
@@ -659,6 +667,7 @@ struct SourceDialect {
   std::span<const RowIndexRequirement> row_indices{};
   std::span<const SemanticTensorRule> semantic_tensors{};
   std::span<const ValueRule> draft_values{};
+  std::span<const ContextCause> context_causes{};
 };
 
 struct Mapping {
@@ -780,6 +789,12 @@ const SourceDialect* FindSourceDialect(const Mapping& mapping, std::string_view 
                                        std::string_view container);
 bool SupportsSource(const Mapping& mapping, std::string_view architecture,
                     std::string_view container);
+// The dialect's account of a stored target stage's capped context
+// (ContextCause), if one applies to `model`.
+std::optional<std::string_view> StageContextCause(const Mapping& mapping,
+                                                  std::string_view source_architecture,
+                                                  std::string_view container,
+                                                  const ModelSpec& model);
 std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& mapping,
                                                                  std::string_view architecture,
                                                                  std::string_view container);

@@ -47,7 +47,9 @@
   "683d6200dd83b2e4d1c35f5e74d3791d235c027ac72a4ed6a6abaac83e785201": "3b0c7a4c0a76f283fa3fefd941abf42e7f6367f2000f722526b4fa0370a2efa6",
   "9ec0a562dfd470c007974cf158b3ac5251707439fe2926b6eccacb931f1fa166": "58aa4f53fe0083987156c9e8ea3cf6c59d5be709ad1b4713473cf69f808c4d11",
   "f55c162d2d7b8743dfe0635664b84dd37e61aec2a572eb2c34737e5be5333efe": "ce3c9ee5ea970b71cd1657ca75efe242e47786f58425b4d6eb70246442dfe66f",
-  "69a383557fb4aa0e8b9c425063d3afd24586500e2a605a49f7c6dd74242ebc63": "9054be0758c91fedbb83d4747d8bf257d8d5fb81a16e3f7fdb4f1067b5e73c21"
+  "69a383557fb4aa0e8b9c425063d3afd24586500e2a605a49f7c6dd74242ebc63": "9054be0758c91fedbb83d4747d8bf257d8d5fb81a16e3f7fdb4f1067b5e73c21",
+  "017caadcbf5c75b47c012fb2bec03438ce5bfa1855b46197766d27bcc8736689": "017caadcbf5c75b47c012fb2bec03438ce5bfa1855b46197766d27bcc8736689",
+  "95ca772efc47c6d89cc47cbf97ea010f9d9b9e576c602dcc333edd949efe1918": "95ca772efc47c6d89cc47cbf97ea010f9d9b9e576c602dcc333edd949efe1918"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
  "compositions": {
@@ -127,7 +129,9 @@
   "683d6200dd83b2e4d1c35f5e74d3791d235c027ac72a4ed6a6abaac83e785201": "gemma4-e4b-qat-q4_0",
   "9ec0a562dfd470c007974cf158b3ac5251707439fe2926b6eccacb931f1fa166": "gemma4-e4b-q4_k_m",
   "f55c162d2d7b8743dfe0635664b84dd37e61aec2a572eb2c34737e5be5333efe": "gemma4-e4b-bf16",
-  "69a383557fb4aa0e8b9c425063d3afd24586500e2a605a49f7c6dd74242ebc63": "gemma4-e2b-q8_0"
+  "69a383557fb4aa0e8b9c425063d3afd24586500e2a605a49f7c6dd74242ebc63": "gemma4-e2b-q8_0",
+  "017caadcbf5c75b47c012fb2bec03438ce5bfa1855b46197766d27bcc8736689": "mistral4-mxfp4_moe",
+  "95ca772efc47c6d89cc47cbf97ea010f9d9b9e576c602dcc333edd949efe1918": "mistral4-ud-q4_k_xl"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }

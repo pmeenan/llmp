@@ -3599,9 +3599,210 @@ TEST(SpecTest, Mistral4GgufAndHfNormalizeYarnLogMultiplierToDimensionlessMscale)
   EXPECT_NEAR(std::get<double>(p_hf->value), 1.0, 1e-6);
 
   // At factor = 128 and yarn_log_multiplier = 1.0, mscale = 0.1 * 1.0 * log(128) + 1.0 ≈ 1.485203,
-  // so mscale^2 ≈ 2.2058 (never 1.0994).
+  // the dimensionless multiplier (never 0.1): the RoPE magnitude cancel; Mistral 4 keeps it out of
+  // the softmax (plain_softmax, below).
   const double mscale = 0.1 * std::get<double>(p_gguf->value) * std::log(128.0) + 1.0;
   EXPECT_NEAR(mscale * mscale, 2.205828, 1e-4);
+
+  // The Llama 4 query scale the published GGUFs omit is never invented: without
+  // attention.temperature_scale the component carries no scale and the stage's
+  // context is the scale's length (the YaRN original context), so longer requests
+  // are refused. A GGUF stating it keeps its value and its full context.
+  const auto& mla = spec_gguf->stages[0].layers[0].components[0];
+  EXPECT_EQ(mla.Find("attn_temp_scale"), nullptr);
+  EXPECT_EQ(spec_gguf->stages[0].context, 8192U);
+  EXPECT_EQ(std::get<std::string>(mla.Find("cache")->value), "latent");
+  EXPECT_EQ(std::get<std::int64_t>(mla.Find("kv_a_width")->value), 32);
+  auto stated = gguf_values;
+  stated.push_back({.key = "mistral4.attention.temperature_scale", .value = 0.25});
+  auto spec_stated = Synthesize(mappings::Mistral4Mapping(), source, stated);
+  ASSERT_TRUE(spec_stated.has_value()) << spec_stated.error();
+  const auto& mla_stated = spec_stated->stages[0].layers[0].components[0];
+  ASSERT_NE(mla_stated.Find("attn_temp_scale"), nullptr);
+  EXPECT_NEAR(std::get<double>(mla_stated.Find("attn_temp_scale")->value), 0.25, 1e-12);
+  EXPECT_EQ(std::get<std::int64_t>(mla_stated.Find("attn_temp_length")->value), 8192);
+  EXPECT_EQ(spec_stated->stages[0].context, 1048576U);
+  // The runtime names the cause of the capped context (a context refusal at 8192), and only
+  // where the scale is absent.
+  const auto cause =
+      spec::StageContextCause(mappings::Mistral4Mapping(), "mistral4", "gguf", *spec_gguf);
+  ASSERT_TRUE(cause.has_value());
+  EXPECT_NE(cause->find("temperature_scale"), std::string_view::npos);
+  EXPECT_FALSE(
+      spec::StageContextCause(mappings::Mistral4Mapping(), "mistral4", "gguf", *spec_stated)
+          .has_value());
+
+  // No mapping default hides a value the checkpoint omits: the GGUF router's normalization is
+  // llama.cpp's absent-key reading (expert_weights_norm false), a stated one is kept, and a GGUF
+  // stating no rotary width is refused (its kv_a is then wider than kv_lora_rank + 0).
+  const auto& moe = spec_gguf->stages[0].layers[0].components[1];
+  EXPECT_FALSE(std::get<bool>(moe.Find("normalize")->value));
+  auto normed = gguf_values;
+  normed.push_back({.key = "mistral4.expert_weights_norm", .value = true});
+  auto spec_normed = Synthesize(mappings::Mistral4Mapping(), source, normed);
+  ASSERT_TRUE(spec_normed.has_value()) << spec_normed.error();
+  EXPECT_TRUE(
+      std::get<bool>(spec_normed->stages[0].layers[0].components[1].Find("normalize")->value));
+  auto no_rope = gguf_values;
+  std::erase_if(no_rope,
+                [](const SourceValue& v) { return v.key == "mistral4.rope.dimension_count"; });
+  auto spec_no_rope = Synthesize(mappings::Mistral4Mapping(), source, no_rope);
+  ASSERT_TRUE(spec_no_rope.has_value()) << spec_no_rope.error();
+  EXPECT_EQ(spec_no_rope->stages[0].layers[0].components[0].Find("qk_rope_dim"), nullptr);
+  EXPECT_FALSE(components::ValidateSpec(*spec_no_rope, source.tensors).has_value());
+
+  // Mistral 4's softmax scale is plain for every container (its own implementation);
+  // the multiplier only cancels the YaRN RoPE magnitude.
+  EXPECT_TRUE(std::get<bool>(mla.Find("plain_softmax")->value));
+  EXPECT_TRUE(
+      std::get<bool>(spec_hf->stages[0].layers[0].components[0].Find("plain_softmax")->value));
+
+  // Neither the GGUF key nor the transformers mscale_all_dim: both upstreams leave
+  // YaRN's own RoPE magnitude, and so does the mapping (no multiplier).
+  auto spec_none = Synthesize(mappings::Mistral4Mapping(), source, common_values);
+  ASSERT_TRUE(spec_none.has_value()) << spec_none.error();
+  EXPECT_EQ(spec_none->stages[0].layers[0].components[0].Find("yarn_log_multiplier"), nullptr);
+}
+
+// Mistral 4's transformers form (Mistral3ForConditionalGeneration's text config, the EXL3
+// exports' wrapper): the Llama 4 query scale comes from rope_parameters.llama_4_scaling_beta and
+// its length from original_max_position_embeddings, the softmax is plain, mscale_all_dim gives the
+// RoPE multiplier, a padded kv_a keeps its stored width; a config without the beta is refused
+// (transformers' get_llama_4_attn_scale has no default), and the widths and the router's
+// normalization the config omits are transformers' Mistral4Config defaults.
+TEST(SpecTest, Mistral4TransformersFormStatesItsQueryScale) {
+  constexpr std::uint64_t kHidden = 64, kHeads = 4, kQLora = 32, kKvLora = 16, kNope = 64,
+                          kRope = 64, kV = 128, kExpertHidden = 16, kExperts = 2;
+  import::Checkpoint cp{.container = "safetensors",
+                        .architecture = "mistral3",
+                        .files = {{.name = "model.safetensors", .bytes = 0}}};
+  const auto add = [&](std::string name, std::initializer_list<std::uint64_t> ne) {
+    const auto f = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne));
+    const auto parts = format::PartsOf(f);
+    ASSERT_TRUE(parts.has_value());
+    const std::uint64_t offset = (cp.files[0].bytes + 31) / 32 * 32;
+    const std::uint64_t bytes = (*parts)[0].bytes;
+    std::vector<std::uint64_t> dims(ne.begin(), ne.end());
+    std::ranges::reverse(dims);
+    cp.tensors.push_back({.name = std::move(name),
+                          .format = f,
+                          .extent = {.file = 0, .offset = offset, .bytes = bytes},
+                          .dtype = "F32",
+                          .dims = std::move(dims)});
+    cp.files[0].bytes = offset + bytes;
+  };
+  add("language_model.model.embed_tokens.weight", {kHidden, 256});
+  add("language_model.model.norm.weight", {kHidden});
+  add("language_model.lm_head.weight", {kHidden, 256});
+  const std::string l = "language_model.model.layers.0.";
+  add(l + "input_layernorm.weight", {kHidden});
+  add(l + "self_attn.q_a_proj.weight", {kHidden, kQLora});
+  add(l + "self_attn.q_a_layernorm.weight", {kQLora});
+  add(l + "self_attn.q_b_proj.weight", {kQLora, kHeads * (kNope + kRope)});
+  // kv_lora_rank + qk_rope_dim = 80 outputs padded to 128, as turboderp's exports store them.
+  add(l + "self_attn.kv_a_proj_with_mqa.weight", {kHidden, 128});
+  add(l + "self_attn.kv_a_layernorm.weight", {kKvLora});
+  add(l + "self_attn.kv_b_proj.weight", {kKvLora, kHeads * (kNope + kV)});
+  add(l + "self_attn.o_proj.weight", {kHeads * kV, kHidden});
+  add(l + "post_attention_layernorm.weight", {kHidden});
+  add(l + "mlp.gate.weight", {kHidden, kExperts});
+  for (std::uint64_t e = 0; e < kExperts; ++e) {
+    const std::string x = std::format("{}mlp.experts.{}.", l, e);
+    add(x + "gate_proj.weight", {kHidden, kExpertHidden});
+    add(x + "up_proj.weight", {kHidden, kExpertHidden});
+    add(x + "down_proj.weight", {kExpertHidden, kHidden});
+  }
+  add(l + "mlp.shared_experts.gate_proj.weight", {kHidden, kExpertHidden});
+  add(l + "mlp.shared_experts.up_proj.weight", {kHidden, kExpertHidden});
+  add(l + "mlp.shared_experts.down_proj.weight", {kExpertHidden, kHidden});
+  // ExLlamaV3's per-expert compensation for its 1/128 up projections (interm_div).
+  add(l + "mlp.None", {kExperts});
+  // The widths (qk_nope/qk_rope/v head dims) and norm_topk_prob are left to Mistral4Config's
+  // defaults (64, 64, 128, true).
+  cp.metadata = {
+      {.key = "model_type", .value = std::string{"mistral3"}},
+      {.key = "text_config.hidden_act", .value = std::string{"silu"}},
+      {.key = "text_config.hidden_size", .value = std::int64_t{kHidden}},
+      {.key = "text_config.kv_lora_rank", .value = std::int64_t{kKvLora}},
+      {.key = "text_config.max_position_embeddings", .value = std::int64_t{1048576}},
+      {.key = "text_config.moe_intermediate_size", .value = std::int64_t{kExpertHidden}},
+      {.key = "text_config.n_routed_experts", .value = std::int64_t{kExperts}},
+      {.key = "text_config.num_attention_heads", .value = std::int64_t{kHeads}},
+      {.key = "text_config.num_experts_per_tok", .value = std::int64_t{1}},
+      {.key = "text_config.num_hidden_layers", .value = std::int64_t{1}},
+      {.key = "text_config.q_lora_rank", .value = std::int64_t{kQLora}},
+      {.key = "text_config.rms_norm_eps", .value = 1e-6},
+      {.key = "text_config.rope_parameters.beta_fast", .value = 32.0},
+      {.key = "text_config.rope_parameters.beta_slow", .value = 1.0},
+      {.key = "text_config.rope_parameters.factor", .value = 128.0},
+      {.key = "text_config.rope_parameters.llama_4_scaling_beta", .value = 0.1},
+      {.key = "text_config.rope_parameters.mscale", .value = 1.0},
+      {.key = "text_config.rope_parameters.mscale_all_dim", .value = 1.0},
+      {.key = "text_config.rope_parameters.original_max_position_embeddings",
+       .value = std::int64_t{8192}},
+      {.key = "text_config.rope_parameters.rope_theta", .value = 10000.0},
+      {.key = "text_config.rope_parameters.rope_type", .value = std::string{"yarn"}},
+  };
+  std::ranges::sort(cp.metadata, {}, &import::MetaEntry::key);
+  const auto normalize = [](const import::Checkpoint& c) {
+    const auto bound = import::NormalizationBound(c);
+    EXPECT_TRUE(bound.has_value()) << (bound ? "" : bound.error().ToString());
+    return import::Normalize(c, {.metadata_bytes = bound ? bound->metadata_bytes : 0,
+                                 .work_units = bound ? bound->work_units : 0});
+  };
+  auto plan = normalize(cp);
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  const auto& spec = plan->spec();
+  EXPECT_EQ(spec.stages[0].context, 1048576U);
+  const auto& mla = spec.stages[0].layers[0].components[0];
+  const auto real = [&](std::string_view name) { return std::get<double>(mla.Find(name)->value); };
+  const auto integer = [&](std::string_view name) {
+    return std::get<std::int64_t>(mla.Find(name)->value);
+  };
+  EXPECT_NEAR(real("attn_temp_scale"), 0.1, 1e-12);
+  EXPECT_EQ(integer("attn_temp_length"), 8192);
+  EXPECT_TRUE(std::get<bool>(mla.Find("plain_softmax")->value));
+  EXPECT_NEAR(real("yarn_log_multiplier"), 1.0, 1e-12);
+  EXPECT_EQ(integer("kv_a_width"), 128);
+  EXPECT_EQ(integer("qk_nope_dim"), static_cast<std::int64_t>(kNope));
+  EXPECT_EQ(integer("qk_rope_dim"), static_cast<std::int64_t>(kRope));
+  EXPECT_EQ(integer("v_dim"), static_cast<std::int64_t>(kV));
+  EXPECT_TRUE(std::get<bool>(spec.stages[0].layers[0].components[1].Find("normalize")->value));
+  EXPECT_TRUE(std::get<bool>(spec.stages[0].layers[0].components[1].Find("expert_scales")->value));
+  EXPECT_FALSE(spec::StageContextCause(mappings::Mistral4Mapping(), "mistral3", "safetensors", spec)
+                   .has_value());
+  const auto valid = components::ValidateSpec(spec, plan->canonical().tensors);
+  EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+
+  // Without the beta: refused, never served without (or with an invented) query scale.
+  import::Checkpoint silent = cp;
+  std::erase_if(silent.metadata, [](const import::MetaEntry& e) {
+    return e.key == "text_config.rope_parameters.llama_4_scaling_beta";
+  });
+  auto refused = normalize(silent);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().ToString().find("attention.attn_temp_scale"), std::string::npos)
+      << refused.error().ToString();
+
+  // The transformers form without ExLlamaV3's compensation: no per-expert scale.
+  import::Checkpoint unscaled = cp;
+  std::erase_if(unscaled.tensors, [&](const auto& t) { return t.name == l + "mlp.None"; });
+  auto plain = normalize(unscaled);
+  ASSERT_TRUE(plain.has_value()) << plain.error().ToString();
+  EXPECT_FALSE(
+      std::get<bool>(plain->spec().stages[0].layers[0].components[1].Find("expert_scales")->value));
+
+  // The EXL3 dialect requires the scale (every ExLlamaV3 export pre-scales its routed up
+  // projections; the 1.6.6 exporter no longer writes the tensor): stated, it applies; absent,
+  // the import is refused rather than served 128x small.
+  import::Checkpoint exl3 = cp;
+  exl3.container = "exl3";
+  auto exl3_plan = normalize(exl3);
+  ASSERT_TRUE(exl3_plan.has_value()) << exl3_plan.error().ToString();
+  EXPECT_TRUE(std::get<bool>(
+      exl3_plan->spec().stages[0].layers[0].components[1].Find("expert_scales")->value));
+  unscaled.container = "exl3";
+  EXPECT_FALSE(normalize(unscaled).has_value());
 }
 
 // A checkpoint's declared W4A4 is no mapping's: Llama 4 keeps the generic

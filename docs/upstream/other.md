@@ -182,3 +182,18 @@ status are recorded per entry below.
 - **Proposed action:** check whether ports snapshots exist now; if not,
   optionally ask Canonical (Launchpad or Discourse). Low priority.
 - **Links:** RE-016 in [rough-edges.md](../rough-edges.md).
+
+## transformers: Mistral 4's softmax scale gained DeepSeek's mscale^2 after release
+
+- **Status:** open; llmpalooza follows Mistral's own arithmetic (plain).
+- **Found:** slice F8 (2026-11-16,
+  [m35-f8-mistral-small-4](../experiments/m35-f8-mistral-small-4/README.md) section 1b).
+- **Problem:** Mistral's contribution of Mistral 4 (3b5032739b, 2026-03-16) set
+  `self.scaling = qk_head_dim ** -0.5`, matching `params.json`'s `yarn.apply_scale: false` and
+  vLLM's Mistral-format path. PR #47435 (4a1c4b1a69, 2026-07-20) added
+  `yarn_apply_mscale` to Mistral 4 by analogy with DeepSeek V2, so transformers now multiplies
+  the softmax scale by `(1 + 0.1 ln 128)^2` = 2.2058 for every Mistral 4 checkpoint whose config
+  states `mscale_all_dim` (the converter writes 1.0 unconditionally). ExLlamaV3 v1.6.6 notes the
+  release's perplexity does not support it.
+- **Proposed action:** report with the PR history; ask Mistral to confirm the trained
+  arithmetic, and the converter to honour `apply_scale`.

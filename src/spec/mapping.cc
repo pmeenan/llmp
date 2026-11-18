@@ -1649,6 +1649,28 @@ const SourceDialect* FindSourceDialect(const Mapping& mapping, std::string_view 
   return found;
 }
 
+std::optional<std::string_view> StageContextCause(const Mapping& mapping,
+                                                  std::string_view source_architecture,
+                                                  std::string_view container,
+                                                  const ModelSpec& model) {
+  const SourceDialect* d = FindSourceDialect(mapping, source_architecture, container);
+  if (d == nullptr || model.stages.empty()) return std::nullopt;
+  for (const ContextCause& cause : d->context_causes) {
+    bool seen = false;
+    bool stated = false;
+    bool bounded = cause.present.empty();
+    for (const Layer& layer : model.stages.front().layers)
+      for (const ComponentRef& c : layer.components) {
+        if (c.kind != cause.kind) continue;
+        seen = true;
+        stated = stated || c.Find(cause.param) != nullptr;
+        bounded = bounded || c.Find(cause.present) != nullptr;
+      }
+    if (seen && !stated && bounded) return cause.text;
+  }
+  return std::nullopt;
+}
+
 bool SupportsSource(const Mapping& mapping, std::string_view architecture,
                     std::string_view container) {
   if (!mapping.dialects.empty()) return FindSourceDialect(mapping, architecture, container);

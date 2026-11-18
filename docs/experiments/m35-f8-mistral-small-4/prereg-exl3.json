@@ -1,0 +1,17 @@
+{
+ "format": "llmp-f8-exl3-prereg/1",
+ "name": "Mistral Small 4 EXL3 (turboderp 2.03/3.03/4.03 bpw) teacher-forced logits: native vs ExLlamaV3 v1.6.6",
+ "written": "2026-11-16, after section 2's softmax-scale arms (llama.cpp only) and before any ExLlamaV3 or native EXL3 run",
+ "context": "Section 2 measured llama.cpp on MXFP4_MOE: the published arithmetic (scores x mscale^2/sqrt(128), mscale 1 + 0.1 ln 128) scores corpus PPL 15.65 (short) and 18.06 (depth); Mistral's plain 1/sqrt(128) scores 34.16 and 56.21. By prereg.json's rule the published arithmetic is the model's, and the mapping keeps it for every container. ExLlamaV3 v1.6.6's mistral4 architecture uses the plain scale, so stock ExLlamaV3 computes a different function than the model's; agreement with it is not a quality measure.",
+ "reference": {
+  "governing": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) on the same archived EXL3 files, with tools/reference/logits_exl3.py --yarn-mscale-fold: every attention module's sm_scale multiplied by (1 + 0.1 mscale_all_dim ln factor)^2 = 2.2058 before load (its own kernels, weights and Llama 4 query scaling otherwise unchanged)",
+  "validity": "the fold arm is valid only if its short PPL moves from the stock arm's toward llama.cpp's published-arm level (lower than the stock arm's by more than the fold arm's own geometry spread); otherwise the patch did not take effect and no EXL3 gate is run",
+  "recorded": "stock ExLlamaV3 (plain scale) short and depth PPL beside it, not gated"
+ },
+ "phases": {"short": 1024, "depth": 8192, "long": "9,216 IDs, recorded against the fold arm at chunk 512 with the depth bounds (positions past 8,192 carry the Llama 4 query scale, which ExLlamaV3 applies)"},
+ "geometries": "chunk 0 (one uncached forward), 512, 64 and 8 (cached forwards), fold arm",
+ "bounds": "per bpw and phase, from the fold arm's 12 ordered pairs of its four geometries, before that bpw's first native run (F11's rule): max_hard_mismatches = max(1, ceil(1.25 x worst)); max_mean_abs_nll_diff = worst x 1.25 rounded up to 3 decimals; max_abs_ppl_delta_pct = max(1.0, 1.25 x worst); near_tie 0.5; written to bounds-PHASE-exl3-BPW.json and never edited",
+ "verdict": "native (512-row chunks, F16 K/V, one slot) within bounds against all four fold-arm geometries: passes; else the mapping or the EXL3 path is debugged (never the bounds); a bpw that cannot pass is recorded as not served",
+ "order": "2.03 bpw first (smallest), then 4.03, then 3.03",
+ "speed": "8K prefill and decode (512 generated) at C1, and C1/C2/C4 aggregate decode, against stock ExLlamaV3 v1.6.6's generator on the same Spark (sm_scale does not change its kernels), engines alternated, cache dropped per arm, 3 repeats; each cell native >= ExLlamaV3 / 1.10 (D-085)"
+}

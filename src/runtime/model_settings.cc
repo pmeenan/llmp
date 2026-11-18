@@ -431,6 +431,11 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
   const spec::Stage& target_stage = admitted->model.stages.front();
   facts.trained_context = target_stage.context;
   facts.trained_context_from = "the admitted stored spec";
+  if (const spec::Mapping* mapping = spec::FindMapping(facts.architecture, facts.container);
+      mapping != nullptr)
+    if (const auto cause = spec::StageContextCause(*mapping, facts.source_architecture,
+                                                   facts.container, admitted->model))
+      facts.trained_context_cause = std::string(*cause);
   facts.pipeline = admitted->model.pipeline;
   const spec::SamplingDefaults& smp = target_stage.sampling;
   Sampling(facts, smp.temperature, smp.top_p, smp.top_k, smp.min_p, "the admitted stored spec");
@@ -794,6 +799,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       *facts.trained_context < runner) {
     ceiling = static_cast<std::uint32_t>(*facts.trained_context);
     ceiling_from = std::format("{} {}", facts.trained_context_from, ceiling);
+    if (!facts.trained_context_cause.empty())
+      ceiling_from += std::format(": {}", facts.trained_context_cause);
   } else if (facts.trained_context) {
     ceiling_from = std::format("{} {}, the {} runner's {}", facts.trained_context_from,
                                *facts.trained_context, arch, runner);

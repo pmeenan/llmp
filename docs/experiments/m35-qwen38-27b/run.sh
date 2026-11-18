@@ -20,7 +20,8 @@
 #       The image's llama-server on loopback PORT (host network), same mounts.
 set -euo pipefail
 umask 077
-image=ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db
+# LLMP_QG_LLAMA_IMAGE: another llama.cpp image by digest (F8 re-measured on v1.0.0).
+image="${LLMP_QG_LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db}"
 scratch="$HOME/.local/share/llmp/llama-reference-v060"
 sdk="$HOME/.local/share/llmp/sdk/aarch64-c09daba6ac31edee"
 # Another family reuses these scripts through the LLMP_QG_* overrides (its

@@ -379,11 +379,12 @@ def cmd_ppl(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------ drivers
 
 
-def openai_prompt_rows(base: str, model: str, ids: list[int], top_k: int, timeout: float) -> list:
+def openai_prompt_rows(base: str, model: str, ids: list[int], top_k: int, timeout: float,
+                       max_tokens: int = 1) -> list:
     """The prompt_logprobs rows of one teacher-forced request (vLLM-style API)."""
     url = urllib.parse.urlsplit(base)
     conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
-    body = {"model": model, "prompt": ids, "max_tokens": 1, "temperature": 0,
+    body = {"model": model, "prompt": ids, "max_tokens": max_tokens, "temperature": 0,
             "prompt_logprobs": top_k}
     conn.request("POST", url.path.rstrip("/") + "/v1/completions", json.dumps(body),
                  {"Content-Type": "application/json"})
@@ -411,7 +412,8 @@ def cmd_openai(args: argparse.Namespace) -> int:
     try:
         for d, doc in enumerate(prompts["documents"]):
             ids = doc["ids"]
-            rows = openai_prompt_rows(args.base, args.model, ids, args.top_k, args.timeout)
+            rows = openai_prompt_rows(args.base, args.model, ids, args.top_k, args.timeout,
+                                          args.max_tokens)
             for p in range(1, len(ids)):
                 entries = rows[p]
                 if not isinstance(entries, dict) or str(ids[p]) not in entries:
@@ -494,6 +496,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--image")
     p.add_argument("--timeout", type=float, default=3600)
+    p.add_argument("--max-tokens", type=int, default=1,
+                   help="completion tokens a request asks for (0: score the prompt only, so a "
+                   "prompt as long as the context fits)")
     p.add_argument("--server-args", help="the server's command line, recorded in the header")
     p.add_argument("--out", required=True)
     p = sub.add_parser("llamacpp")

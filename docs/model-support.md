@@ -141,8 +141,8 @@ archived GGUF with such tensors changes behaviour
 | gpt-oss-20b MXFP4 (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`) | 72 MXFP4 tensors | behaviour changed, not re-gated (not approved); changed again by G6a's MXFP8 default, still not re-gated: no staged checkpoint or reference ([G6a](experiments/m35-g6a-mxfp8-mma/README.md#not-re-gated-the-other-mxfp4-checkpoints)) |
 | DeepSeek V4 Flash (pre-0731) UD-Q2_K_XL (`unsloth/DeepSeek-V4-Flash-GGUF@e3aa0d6a`) | 2 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
 
-Mistral-Small-4-119B MXFP4_MOE is archived but import-only, so no served
-behaviour changes. No archived GGUF holds GGML NVFP4. Checkpoint-declared
+Mistral-Small-4-119B MXFP4_MOE was gated by F8 on the current MXFP4 path
+([Mistral Small 4](#mistral-small-4-119b)). No archived GGUF holds GGML NVFP4. Checkpoint-declared
 W4A4 (ModelOpt NVFP4 with `input_scale`) is unchanged for Qwen3.8 Flash
 Next (its declared experts already ran the grouped W4A4 GEMM; it has no
 declared dense linear). Since F7c, declared dense linears run the dense
@@ -247,7 +247,8 @@ new pin or source change.
 | [Muse Glimmer 30B GGUF](#muse-glimmer-30b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 131,072, 12 slots, prefill chunk 1,024; the checkpoint's and the GGUF's chat templates through the interpreter | passes its pre-registered bounds against llama.cpp v0.6.0 in all 10 comparisons (five reference geometries, short and depth); 8K/32K prefill +10.1%/+9.1% and decode +2.7%/+3.6%; C1–C12 medians +1.6%, +0.4%, −1.2%, −1.1%, −8.4%, greedy rule 0 breaks; memory 1.096×; 131K in 150.5 s against 162.8 s; swap 12/12 exact; NVFP4 (ModelOpt) and EXL3 (4.0 bpw) import and pass their short gates against vLLM (on the bound file's floor of 1 hard mismatch, the prose rule gives 0) and ExLlamaV3, with 8K prefill −65.7% and −76.7% (EXL3 decode −20.1%) recorded as failures |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (Qwen3.5-4B NVFP4 GGUF, Qwen3.6-35B-A3B MLX) | target | quality-gated (F17; 4B passes on BF16 truth, 35B depth hard mismatches open), not approved | speed below D-085 (8K prefill 0.34-0.73, C4 0.70-0.83); plan.md Q35 |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
-| [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Kimi Linear, GLM-4.7/5.1 (mapping spike)](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Mistral Small 4 119B](#mistral-small-4-119b) MXFP4_MOE, UD-Q4_K_XL, EXL3 2.03/3.03/4.03 | target | GGUF served: quality-gated against llama.cpp, faster than llama.cpp v1.0.0 in every speed cell; EXL3 quality-gated against ExLlamaV3 (every cell passes) but slower (decode 0.86-0.89x, prefill 0.37-0.40x; open); the two GGUFs approved in `runtime/approvals.cc` (EXL3 not approved until its speed gate passes) (F8, [report](experiments/m35-f8-mistral-small-4/README.md)) | GGUF context 8,192 (no Llama 4 query scale stated) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors import and run (F11 part 1, not approved): teacher-forced against vLLM and an FP32 forward of the same weights, GPTQ and compressed-tensors pass and are quality-qualified (native 3–4× closer to the truth than BF16 vLLM); AWQ passes since F11-2a's F16 tiles for F16 models (0.00106 short, 0.00141 depth against vLLM's 0.0027/0.0030); 8K prefill now beats vLLM (AWQ 404 against 393, GPTQ 402 against 384 tok/s, F11-2a's prefill GEMM), and since F11-3 (2026-11-17, the affine decode products' K split over thread-block clusters) every speed cell passes D-085 against vLLM: C4 0.939 (AWQ), 0.921 (GPTQ), 0.923 (compressed-tensors), C1/C2/8K decode 0.93–0.95; not yet served: the `approvals.cc` entries are owed, [report](experiments/m35-f11-llama33-70b/README.md), [F11-3](experiments/m35-f11-3/README.md), [F11-2a](experiments/m35-f11-2a/README.md), [F11-2d](experiments/m35-f11-2d/README.md) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
@@ -2036,6 +2037,40 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md),
   [Nemotron-H report](experiments/m35-nemotron-h-mapping/README.md),
   [MLX report](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)).
+
+## Mistral Small 4 119B
+
+- **Architecture:** `mistral4` (`spec/mappings/mla.cc` `Mistral4Mapping`; GGUF, transformers-form
+  safetensors and EXL3 dialects): 36 layers of `attention.mla` (q-LoRA 1,024, latent 256 + rotary
+  64, 32 heads, value 128) with the Llama 4 query scale (`attn_temp_scale`/`attn_temp_length`) and
+  the author's plain softmax scale (`plain_softmax`), over `ffn.moe` (128 experts, softmax top-4,
+  one shared expert); YaRN factor 128 over 8,192. The Pixtral tower is excluded (P3b-2).
+- **Checkpoints:** `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721` MXFP4_MOE and UD-Q4_K_XL;
+  `turboderp/Mistral-Small-4-119B-2603-exl3` 2.03 (`@2a11afcd`), 3.03 (`@0c2fc726`) and 4.03
+  (`@1aabb209`) bpw.
+- **Artifacts (spark-b, stable IDs):** MXFP4_MOE `017caadc…` and UD-Q4_K_XL `95ca772e…`, approved in
+  `runtime/approvals.cc` and named in `v1-ids.json`, 4 owners as gated; EXL3 2.03 `c6936380…`, 3.03
+  `40f14dee…` and 4.03 `b322f515…` in the shared store, not approved until their speed gate passes
+  (their receipts and digests are in the F8 report).
+- **Context:** the published GGUFs do not state the Llama 4 query scale (llama.cpp's converter drops
+  it; docs/upstream/ggml.md), so their stage context is the scale's length, 8,192. Longer requests
+  are refused with that cause rather than computed without the scale. EXL3 configs state it
+  (`llama_4_scaling_beta` 0.1) and serve the full 1,048,576 (started at 64K and 1M). **Open:**
+  serving GGUFs past 8,192 needs the scale stated in the checkpoint (an upstream converter fix or a
+  re-converted GGUF).
+- **EXL3:** ExLlamaV3's exports pre-scale routed up projections by 1/128; the `mlp.None` [128]
+  tensor maps to `ffn.moe` `expert_scale`, and the EXL3 dialect requires it.
+- **Attention:** the absorbed MLA at K 320 / V 256 runs the fused MMA path (slice MLA320).
+- **Evidence ([report](experiments/m35-f8-mistral-small-4/README.md) sections 3-4):** teacher-forced
+  scores pass bounds from each reference's own spread: llama.cpp v0.6.0 on Mistral's arithmetic arm,
+  five geometries, short and depth, for both GGUFs; ExLlamaV3 v1.6.6 stock, four geometries, short,
+  depth and long, for EXL3 2.03, 3.03 and 4.03. C4 contamination is clean. Speed at depth 7,680
+  against llama.cpp v1.0.0 (v0.6.0 decodes this architecture at 1.7 tok/s, an engine defect):
+  MXFP4 prefill 1,626 vs 899 and decode 40.2 vs 36.6 tok/s, UD-Q4_K_XL 1,580 vs 798 and 39.1 vs
+  36.8; C1/C2/C4 batch faster. **Open:** EXL3 speed against ExLlamaV3 v1.6.6 (2.03 decode 47.5 vs
+  55.0, prefill 848 vs 2,280; 4.03 decode 37.8 vs 42.3, prefill 829 vs 2,067; batch decode
+  0.89-0.94x): the gap is in the EXL3 linear layers (GGUF prefill on the same attention is 1,600);
+  EXL3 3.03 speed; EAGLE on MLA (after P2c/EAGLE3-f).
 
 ## Kimi Linear, GLM-4.7 and Mistral Small 4
 

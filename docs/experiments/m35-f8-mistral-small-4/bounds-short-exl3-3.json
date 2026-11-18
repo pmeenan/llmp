@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F8 EXL3 3-bit gate, phase short, from ExLlamaV3 v1.6.6's stock arm over its four geometries (prereg-exl3.json, prereg-addendum-20261116.json): worst hard 1, mean |dNLL| 0.07433, |PPL change| 0.5023%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 2,
+  "max_abs_ppl_delta_pct": 1.0,
+  "max_mean_abs_nll_diff": 0.093
+ }
+}

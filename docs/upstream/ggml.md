@@ -1647,3 +1647,20 @@ already gets F32 compute, by upcasting the weights).
   the maximum and adds 0 × V, so the result is bit-identical.
 - **Links:** `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch`,
   [m35-d2f1d](../experiments/m35-d2f1d/README.md).
+
+## llama.cpp: Mistral 4 GGUFs omit the Llama 4 query scale, and deepseek2 forces mscale^2
+
+- **Status:** open; llmpalooza refuses positions past the scale's length on such GGUFs and
+  computes Mistral 4's plain softmax scale.
+- **Found:** slice F8 (2026-11-16,
+  [m35-f8-mistral-small-4](../experiments/m35-f8-mistral-small-4/README.md) section 1).
+- **Problem:** `conversion/mistral3.py` (master 9581154a) writes
+  `attention.temperature_scale` for Ministral 3 but not for `Mistral4Model`, so the published
+  Mistral 4 GGUFs (unsloth bd93c721) run without the Llama 4 query scale past 8,192 positions.
+  Separately, the deepseek2 graph (v0.6.0 `src/models/deepseek2.cpp` lines 440-444 with
+  `src/llama-context.cpp` lines 187-213) always applies `mscale^2` to `kq_scale` when YaRN is on:
+  `yarn_log_multiplier` 0 keeps `mscale^2` and leaves the RoPE magnitude at 1.4852. Mistral's
+  arithmetic (plain scale, RoPE magnitude 1) is reachable only with `rope.scaling.attn_factor`
+  `1 / (1 + 0.1 ln 128)` beside `yarn_log_multiplier` 0.
+- **Proposed action:** report both: the converter should write `temperature_scale`/`length`
+  from `llama_4_scaling_beta`, and Mistral 4 should not take DeepSeek's mscale^2.

@@ -233,6 +233,32 @@ constexpr std::array kGlm47FlashQ8Sources{
                   31842799968ULL},
 };
 
+// Mistral Small 4 119B (F8, docs/experiments/m35-f8-mistral-small-4): unsloth's GGUFs
+// (unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721, MXFP4_MOE and UD-Q4_K_XL, three shards
+// each) and turboderp's EXL3 exports (turboderp/Mistral-Small-4-119B-2603-exl3, 2.03 bpw
+// @2a11afcd, 3.03 @0c2fc726, 4.03 @1aabb209); no folds, experts sliced at import.
+constexpr std::array kMistral4Mxfp4Sources{
+    SourceReceipt{"Mistral-Small-4-119B-2603-MXFP4_MOE-00001-of-00003.gguf",
+                  "a46511af19832459a6a967c5a259d5b824c808017d33683d281fa0144c690009", 7875616ULL},
+    SourceReceipt{"Mistral-Small-4-119B-2603-MXFP4_MOE-00002-of-00003.gguf",
+                  "89ab81ea411fff16829a2b79632225f844ca4b4386d5c5d25f1bc7d8d418a484",
+                  48912374208ULL},
+    SourceReceipt{"Mistral-Small-4-119B-2603-MXFP4_MOE-00003-of-00003.gguf",
+                  "492313b6d897651cf917968d2e3b5ee66793a20cb35144752ffe7ca560679743",
+                  22892579360ULL},
+};
+
+constexpr std::array kMistral4UdQ4kxlSources{
+    SourceReceipt{"Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf",
+                  "fd3cc46082e4e64eb623eea4611b02583d1de4c20a59411bf1820925d5117dfe", 7875616ULL},
+    SourceReceipt{"Mistral-Small-4-119B-2603-UD-Q4_K_XL-00002-of-00003.gguf",
+                  "f51e11020a2f36c542f3bdfda4c7e127d8d2a865e85a982e0a9185fa60d7b8f7",
+                  49697757344ULL},
+    SourceReceipt{"Mistral-Small-4-119B-2603-UD-Q4_K_XL-00003-of-00003.gguf",
+                  "9dc960d67fb1ef23029d24878b4cf6c63b743ab26cf9137402549591bd770c50",
+                  24456006464ULL},
+};
+
 constexpr std::array kQwen38GgufSources{
     SourceReceipt{"Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf",
                   "268f81fdedf3149a538f252308927a4d5d1f6e062c178568a51e3b519744f8a8", 10946624ULL},
@@ -921,6 +947,35 @@ constexpr std::array kApprovals{
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = 202752,
              .max_slots = 12},
+    // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
+    // quant's Q-gate passed against llama.cpp (GGUF) or ExLlamaV3 v1.6.6 (EXL3) at short,
+    // depth and long, and C4 contamination is clean (README section 3); 4 owners as
+    // gated. A GGUF states no Llama 4 query scale, so its stage context is the
+    // original 8,192 (longer prompts refuse with the cause); the EXL3 exports state it
+    // and keep the checkpoint's 1,048,576 (served at 64K and 1M with the fused K 320 /
+    // V 256 attention, job f8-ctx16).
+    Approval{.name = "mistral-small-4-119b-mxfp4_moe",
+             .label = "Mistral Small 4 GGUF",
+             .architecture = "mistral4",
+             .container = "gguf",
+             .sources = kMistral4Mxfp4Sources,
+             .tensors = 579,
+             .arrays = 72,
+             .inventory = "3c0353e576a0a43fdb00a7f124d76f7b339a5e945383f0ae7f051af4ad1a8d51",
+             .spec = "bd98481157f6a01244bac7e815ce1f0ac8cd9f0bdce7cd834287ad1b87c76a2c",
+             .max_context = 8192,
+             .max_slots = 4},
+    Approval{.name = "mistral-small-4-119b-ud-q4_k_xl",
+             .label = "Mistral Small 4 GGUF",
+             .architecture = "mistral4",
+             .container = "gguf",
+             .sources = kMistral4UdQ4kxlSources,
+             .tensors = 579,
+             .arrays = 72,
+             .inventory = "6abf93eb17c012c12542724bff7fe5e6261493f0971f8c865a6d27804e844a64",
+             .spec = "8c24c90e1f1a0ed228c5fd988f15c1315682a0e2148a9302e75bd4445b396245",
+             .max_context = 8192,
+             .max_slots = 4},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.

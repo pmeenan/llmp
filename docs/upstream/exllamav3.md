@@ -147,3 +147,14 @@
   kernels' SASS between the two pins at shapes 1 to 4 (slice D2,
   [m35-d2-exllamav3](../experiments/m35-d2-exllamav3/README.md)).
 - **Proposed action:** none.
+
+## Mistral 4's plain softmax scale (agrees with Mistral; no defect)
+
+- **Status:** no upstream defect; llmpalooza computes the same.
+- **Found:** slice F8 (2026-11-16,
+  [m35-f8-mistral-small-4](../experiments/m35-f8-mistral-small-4/README.md) section 1b).
+- **Note:** v1.6.6 `architecture/mistral4.py` lines 70-82 keep `sm_scale = qk_head_dim ** -0.5`,
+  as Mistral's own transformers port, `params.json` and vLLM's Mistral-format path do;
+  transformers main and llama.cpp fold DeepSeek's `mscale^2` in instead (other.md, ggml.md).
+  Stock ExLlamaV3 is the EXL3 reference; `logits_exl3.py --yarn-mscale-fold` is recorded only.
+- **Proposed action:** none.

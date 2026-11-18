@@ -381,7 +381,7 @@ constexpr Mapping kDeepSeek2Mapping = {
 // ---------------------------------------------------------------- mistral4
 
 constexpr std::array<std::string_view, 1> kMistral4SourceArchitectures = {"mistral3"};
-constexpr std::array<std::string_view, 2> kMistral4Containers = {"gguf", "safetensors"};
+constexpr std::array<std::string_view, 3> kMistral4Containers = {"gguf", "safetensors", "exl3"};
 
 constexpr std::array kMistral4Slots = {
     SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
@@ -390,6 +390,19 @@ constexpr std::array kMistral4Slots = {
     SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
 };
+
+// A per-expert output scale: ExLlamaV3's export of Mistral 4 (architecture/
+// mistral4.py interm_div = 128) stores each routed expert's up projection
+// times 1/128 (Linear weight_scale, applied before quantization: "the expert
+// tensors arrive already rescaled", block_sparse_mlp.py) and the compensating
+// per-expert factor, 128, under the key `mlp.None` (ExLlamaV3 1.4.0, which
+// made the published exports, wrote its per_expert_scale under a None key;
+// 1.6.6 neither reads nor writes it and re-derives 128 from interm_div, which
+// its std router multiplies into the chosen experts' weights). Linear in the
+// expert output, so the component's expert_scale carries it. The EXL3 dialect
+// requires it (kMistralTrellisOverrides): the pre-scale is in the trellis either
+// way, so an export without the tensor cannot be described and is refused.
+constexpr std::string_view kMistralExpertScale = "blk.{layer}.ffn_exp_scale.weight";
 
 constexpr std::array kMistral4Tensors = {
     Plain(names::kTokenEmbd.gguf, "embedding", "table"),
@@ -414,6 +427,7 @@ constexpr std::array kMistral4Tensors = {
     Plain(names::kFfnGateShexp.gguf, "moe_ffn", "gate", {}, true),
     Plain(names::kFfnUpShexp.gguf, "moe_ffn", "up", {}, true),
     Plain(names::kFfnDownShexp.gguf, "moe_ffn", "down", {}, true),
+    Plain(kMistralExpertScale, "moe_ffn", "expert_scale", {}, true),
     // head
     Plain(names::kOutputNorm.gguf, "final_norm", "weight"),
     Plain(names::kOutput.gguf, "output", "weight"),
@@ -429,19 +443,28 @@ constexpr std::array kMistral4Params = {
     FromKey("attention", "q_lora_rank", "attention.q_lora_rank", kInt),
     FromKey("attention", "kv_lora_rank", "attention.kv_lora_rank", kInt),
     FromTensorDim("attention", "qk_nope_dim", "blk.{layer}.attn_k_b.weight", -1),
-    Int("attention", "qk_nope_dim", 64),
+    FromKey("attention", "qk_nope_dim", "attention.qk_nope_length", kInt, Transform::kNone, {},
+            true),
+    // The widths, the RoPE base and the router's normalization have no
+    // canonical default: each container's reference reader supplies its own
+    // when the checkpoint is silent (kMistralGgufDefaults, kMistralHfDefaults).
     FromKey("attention", "qk_rope_dim", "rope.dimension_count", kInt, Transform::kNone, {}, true),
-    Int("attention", "qk_rope_dim", 64),
     FromKey("attention", "v_dim", "attention.value_length_mla", kInt, Transform::kNone, {}, true),
     FromTensorDim("attention", "v_dim", "blk.{layer}.attn_v_b.weight", 1),
-    Int("attention", "v_dim", 128),
     FromKey("attention", "rope_base", "rope.freq_base", kReal, Transform::kNone, {}, true),
-    Real("attention", "rope_base", 10000.0),
+    // The YaRN keys a checkpoint omits, as both references read them: no
+    // factor is no frequency scaling (llama.cpp's freq scale 1; a
+    // transformers yarn config must state it: the HF dialect requires
+    // rope_type yarn and transformers raises without the factor, a source the
+    // published exports never are), the original context falls back to the
+    // trained one (llama.cpp llama-model.cpp n_ctx_orig_yarn = n_ctx_train;
+    // transformers standardize_rope_params: max_position_embeddings), beta
+    // fast/slow 32/1 (llama-hparams.h; _compute_yarn_parameters).
     FromKey("attention", "rope_factor", "rope.scaling.factor", kReal, Transform::kNone, {}, true),
     Real("attention", "rope_factor", 1.0),
     FromKey("attention", "yarn_context", "rope.scaling.original_context_length", kInt,
             Transform::kNone, {}, true),
-    Int("attention", "yarn_context", 0),
+    FromKey("attention", "yarn_context", "context_length", kInt, Transform::kNone, {}, true),
     FromKey("attention", "beta_fast", "rope.scaling.yarn_beta_fast", kReal, Transform::kNone, {},
             true),
     Real("attention", "beta_fast", 32.0),
@@ -450,12 +473,44 @@ constexpr std::array kMistral4Params = {
     Real("attention", "beta_slow", 1.0),
     FromKey("attention", "yarn_log_multiplier", "rope.scaling.mscale", kReal, Transform::kNone, {},
             true),
+    // YaRN: the checkpoint's mscale_all_dim (HF) or yarn_log_multiplier (GGUF)
+    // sets the RoPE magnitude correction get_mscale(f, mscale) /
+    // get_mscale(f, mscale_all_dim) = 1 (transformers _compute_yarn_parameters;
+    // absent, both upstreams leave YaRN's own magnitude). Mistral 4's softmax
+    // scale is plain 1/sqrt(qk_head_dim): Mistral's transformers contribution
+    // (3b5032739b modular_mistral4.py: scaling = qk_head_dim ** -0.5),
+    // params.json's yarn apply_scale false, vLLM's Mistral-format path and
+    // ExLlamaV3 v1.6.6; transformers' later yarn_apply_mscale (PR #47435) and
+    // llama.cpp's deepseek2 graph fold DeepSeek's mscale^2 in instead
+    // (docs/experiments/m35-f8-mistral-small-4 section 1b).
+    Flag("attention", "plain_softmax", true),
     FromKey("attention", "yarn_log_multiplier", "rope.scaling.yarn_log_multiplier", kReal,
             Transform::kDivideTenth, {}, true),
-    Real("attention", "yarn_log_multiplier", 1.0),
     FromTensor("attention", "split_kv_b", "blk.0.attn_k_b.weight"),
     Flag("attention", "split_kv_b", false),
     Flag("attention", "nope", false),
+    // kv_a's stored output width: an EXL3 export pads it (320) to 384, and the
+    // component reads its first kv_lora_rank + qk_rope_dim outputs.
+    FromTensorDim("attention", "kv_a_width", "blk.{layer}.attn_kv_a_mqa.weight", 0),
+    // The latent (absorbed) cache for both layouts: a merged kv_b (the HF
+    // checkpoints' kv_b_proj) is split into its k_b and v_b views.
+    Name("attention", "cache", "latent"),
+    // Llama 4 query scaling, 1 + beta ln(1 + floor(pos / length)) after RoPE
+    // (transformers modeling_mistral4.py get_llama_4_attn_scale: beta is
+    // rope_parameters.llama_4_scaling_beta, length its
+    // original_max_position_embeddings; llama.cpp's deepseek2 graph reads
+    // attention.temperature_scale and temperature_length). Only the checkpoint
+    // states beta, so there is no default: a GGUF that does not declare it
+    // (the published ones; llama.cpp's Mistral 4 converter drops it) is served
+    // only where the scale is 1, below `length` (kMistralGgufOverrides), and a
+    // transformers-form or EXL3 config must state it (kMistralHfOverrides; its
+    // modeling code cannot run without it).
+    FromKey("attention", "attn_temp_scale", "attention.temperature_scale", kReal, Transform::kNone,
+            {}, true),
+    FromKey("attention", "attn_temp_length", "attention.temperature_length", kInt, Transform::kNone,
+            {}, true),
+    FromKey("attention", "attn_temp_length", "rope.scaling.original_context_length", kInt,
+            Transform::kNone, {}, true),
     // moe_ffn
     Name("moe_ffn", "placement", "pre"),
     FromKey("moe_ffn", "eps", "attention.layer_norm_rms_epsilon", kReal),
@@ -467,11 +522,15 @@ constexpr std::array kMistral4Params = {
     Name("moe_ffn", "router", "softmax_topk"),
     Name("moe_ffn", "router_input", "stream"),
     FromKey("moe_ffn", "normalize", "expert_weights_norm", kBool, Transform::kNone, {}, true),
-    Flag("moe_ffn", "normalize", true),
+    // An absent routed scale is 1 in both references (transformers
+    // Mistral4Config routed_scaling_factor 1.0; llama.cpp's build_moe_ffn
+    // leaves weights unscaled for expert_weights_scale 0, its default).
     FromKey("moe_ffn", "route_scale", "expert_weights_scale", kReal, Transform::kNone, {}, true),
     Real("moe_ffn", "route_scale", 1.0),
     FromTensor("moe_ffn", "stacked", "blk.0.ffn_gate_up_exps.weight"),
     Flag("moe_ffn", "stacked", false),
+    FromTensor("moe_ffn", "expert_scales", "blk.0.ffn_exp_scale.weight"),
+    Flag("moe_ffn", "expert_scales", false),
     // final_norm
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
@@ -528,7 +587,14 @@ constexpr auto kMistralHfTensors = Aliases(
     TensorAlias{"model.layers.{layer}.self_attn.kv_a_layernorm.weight",
                 "blk.{layer}.attn_kv_a_norm.weight"},
     TensorAlias{"model.layers.{layer}.self_attn.kv_b_proj.weight", "blk.{layer}.attn_kv_b.weight"},
-    TensorAlias{"model.layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf});
+    TensorAlias{"model.layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf},
+    // transformers' Mistral4MoE names its shared expert `shared_experts`.
+    TensorAlias{"model.layers.{layer}.mlp.shared_experts.gate_proj.weight",
+                names::kFfnGateShexp.gguf},
+    TensorAlias{"model.layers.{layer}.mlp.shared_experts.up_proj.weight", names::kFfnUpShexp.gguf},
+    TensorAlias{"model.layers.{layer}.mlp.shared_experts.down_proj.weight",
+                names::kFfnDownShexp.gguf},
+    TensorAlias{"model.layers.{layer}.mlp.None", kMistralExpertScale});
 
 constexpr std::array kMistralHfKeys = {
     KeyAlias{"num_hidden_layers", "block_count"},
@@ -549,6 +615,12 @@ constexpr std::array kMistralHfKeys = {
     KeyAlias{"text_config.rms_norm_eps", "attention.layer_norm_rms_epsilon"},
     KeyAlias{"num_local_experts", "expert_count"},
     KeyAlias{"text_config.num_local_experts", "expert_count"},
+    KeyAlias{"n_routed_experts", "expert_count"},
+    KeyAlias{"text_config.n_routed_experts", "expert_count"},
+    KeyAlias{"norm_topk_prob", "expert_weights_norm"},
+    KeyAlias{"text_config.norm_topk_prob", "expert_weights_norm"},
+    KeyAlias{"routed_scaling_factor", "expert_weights_scale"},
+    KeyAlias{"text_config.routed_scaling_factor", "expert_weights_scale"},
     KeyAlias{"num_experts_per_tok", "expert_used_count"},
     KeyAlias{"text_config.num_experts_per_tok", "expert_used_count"},
     KeyAlias{"moe_intermediate_size", "expert_feed_forward_length"},
@@ -573,10 +645,149 @@ constexpr std::array kMistralHfKeys = {
     KeyAlias{"text_config.rope_parameters.beta_slow", "rope.scaling.yarn_beta_slow"},
     KeyAlias{"rope_parameters.mscale", "rope.scaling.mscale"},
     KeyAlias{"text_config.rope_parameters.mscale", "rope.scaling.mscale"},
+    KeyAlias{"qk_rope_head_dim", "rope.dimension_count"},
+    KeyAlias{"text_config.qk_rope_head_dim", "rope.dimension_count"},
+    KeyAlias{"qk_nope_head_dim", "attention.qk_nope_length"},
+    KeyAlias{"text_config.qk_nope_head_dim", "attention.qk_nope_length"},
+    KeyAlias{"rope_parameters.rope_type", "rope.scaling.type"},
+    KeyAlias{"text_config.rope_parameters.rope_type", "rope.scaling.type"},
+    KeyAlias{"rope_parameters.llama_4_scaling_beta", "attention.temperature_scale"},
+    KeyAlias{"text_config.rope_parameters.llama_4_scaling_beta", "attention.temperature_scale"},
     KeyAlias{"rope_parameters.mscale_all_dim", "rope.scaling.mscale", "rope_parameters.mscale"},
     KeyAlias{"text_config.rope_parameters.mscale_all_dim", "rope.scaling.mscale",
              "text_config.rope_parameters.mscale"},
 };
+
+// The Pixtral tower and projector (P3b-2, not imported yet).
+constexpr std::array<std::string_view, 4> kMistralHfIgnoredPrefixes{
+    "vision_tower.", "multi_modal_projector.", "model.vision_tower.",
+    "model.multi_modal_projector."};
+
+// The matrices a transformers-form or EXL3 checkpoint may hold as parts (an
+// EXL3 export's trellis codes, sign vectors and codebook marker): the
+// projections, the experts and the head; norms, the router and kv_b_proj stay
+// whole (turboderp's exports keep kv_b_proj F16).
+constexpr std::array kMistralMatrixParts{
+    TensorPartOverride{"attention", "q_a"},        TensorPartOverride{"attention", "q_b"},
+    TensorPartOverride{"attention", "kv_a"},       TensorPartOverride{"attention", "output"},
+    TensorPartOverride{"moe_ffn", "gate_experts"}, TensorPartOverride{"moe_ffn", "up_experts"},
+    TensorPartOverride{"moe_ffn", "down_experts"}, TensorPartOverride{"moe_ffn", "gate"},
+    TensorPartOverride{"moe_ffn", "up"},           TensorPartOverride{"moe_ffn", "down"},
+    TensorPartOverride{"output", "weight"},
+};
+
+// The transformers config's statements this mapping implements (or must refuse)
+// and its account of the other keys: the Pixtral tower's, the text config's
+// training and provenance keys, and widths MLA does not read.
+constexpr std::array kMistralHfExtras{
+    Require("hidden_act", "silu", false),
+    Require("rope.scaling.type", "yarn", true),
+    RequireInt("first_k_dense_replace", 0, true),
+    RequireInt("n_group", 1, true),
+    RequireInt("topk_group", 1, true),
+    RequireInt("n_shared_experts", 1, true),
+    ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "rope_interleave", .type = kBool, .value = {.flag = true}, .optional = true},
+    ParamRule{
+        .key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}, .optional = true},
+};
+constexpr auto kMistralHfAuxiliary = Concat(
+    kSafetensorsAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"image_token_index",
+                           "vision placeholder token outside this text-only import"},
+        AuxiliaryNamespace{"multimodal_projector_bias",
+                           "vision projector outside this text-only import"},
+        AuxiliaryNamespace{"projector_hidden_act",
+                           "vision projector outside this text-only import"},
+        AuxiliaryNamespace{"spatial_merge_size",
+                           "vision patch merge outside this text-only import"},
+        AuxiliaryNamespace{"vision_feature_layer", "vision tower outside this text-only import"},
+        AuxiliaryNamespace{"vision_config.", "vision tower outside this text-only import"},
+        AuxiliaryNamespace{"tie_word_embeddings",
+                           "the composite's flag; the text config's own is required false"},
+        AuxiliaryNamespace{"text_config.attention_dropout", "training dropout configuration"},
+        AuxiliaryNamespace{"text_config.bos_token_id", "tokenizer bos token id"},
+        AuxiliaryNamespace{"text_config.eos_token_id", "tokenizer eos token id"},
+        AuxiliaryNamespace{"text_config.pad_token_id", "tokenizer padding token id"},
+        AuxiliaryNamespace{"text_config.initializer_range", "weight initializer scale"},
+        AuxiliaryNamespace{"text_config.use_cache", "transformers generation cache default"},
+        AuxiliaryNamespace{"text_config.sliding_window", "sliding window length (null: none)"},
+        AuxiliaryNamespace{"text_config.mlp_bias",
+                           "MLP projection biases: a bias tensor no rule reads is refused"},
+        AuxiliaryNamespace{"text_config.vocab_size", "vocabulary size stated by embedding table",
+                           "language_model.model.embed_tokens.weight", 1},
+        AuxiliaryNamespace{"text_config.head_dim", "unread: MLA's query/key width is qk_head_dim"},
+        AuxiliaryNamespace{"text_config.qk_head_dim",
+                           "unread: qk_nope_head_dim + qk_rope_head_dim, each read"},
+        AuxiliaryNamespace{"text_config.intermediate_size",
+                           "unread dense FFN width on all-MoE Mistral 4 (first_k_dense_replace 0)"},
+        AuxiliaryNamespace{"text_config.num_key_value_heads",
+                           "unread: MLA's latent K/V has no per-head key or value count"},
+        AuxiliaryNamespace{"text_config.rope_parameters.type", "legacy spelling of rope_type"},
+    });
+
+// A GGUF without attention.temperature_scale: the model's arithmetic is known
+// only where the Llama 4 query scale is 1, below the YaRN original context
+// (transformers' length), so that is the stage's context and a longer request
+// is refused instead of computed without the scale. With the key, the GGUF's
+// own context_length (the appended rule).
+constexpr std::array kMistralGgufOverrides{
+    ParamOverride{
+        .slot = kStageSlot,
+        .param = "context",
+        .key = "context_length",
+        .rule = When(FromKey(kStageSlot, "context", "rope.scaling.original_context_length", kInt,
+                             Transform::kNone, {}, true),
+                     "attention.temperature_scale", "")},
+};
+constexpr std::array kMistralGgufCauses{
+    ContextCause{.kind = "attention.mla",
+                 .param = "attn_temp_scale",
+                 .present = "attn_temp_length",
+                 .text = "the GGUF does not state Mistral 4's Llama 4 query scale "
+                         "(mistral4.attention.temperature_scale, which llama.cpp's converter "
+                         "omits), which applies past the YaRN original context"},
+};
+constexpr std::array kMistralGgufParams{
+    FromKey(kStageSlot, "context", "context_length", kInt),
+};
+// llama.cpp's reading of a GGUF that omits a key (the GGUF reference reader):
+// rope_freq_base_train 10000 (llama-model.cpp), expert_weights_norm false
+// (llama-hparams.h). The MLA widths come from the keys or the split k_b/v_b
+// tensors; llama.cpp's own fallback (n_embd_head_k) is no MLA width, so a GGUF
+// that states neither is refused.
+constexpr std::array kMistralGgufDefaults{
+    Real("attention", "rope_base", 10000.0),
+    Flag("moe_ffn", "normalize", false),
+};
+// transformers' Mistral4Config field defaults (5.12.1 configuration_mistral4.py
+// lines 81-88), which its modeling code reads when config.json is silent, and
+// its RoPE standardization's default_theta 10000 (modeling_rope_utils.py,
+// rope_parameters.setdefault("rope_theta", ...)).
+constexpr std::array kMistralHfDefaults{
+    Real("attention", "rope_base", 10000.0), Int("attention", "qk_nope_dim", 64),
+    Int("attention", "qk_rope_dim", 64),     Int("attention", "v_dim", 128),
+    Flag("moe_ffn", "normalize", true),
+};
+// The Llama 4 beta: a config with rope_parameters but no llama_4_scaling_beta
+// cannot run in transformers (get_llama_4_attn_scale receives None), so it is
+// refused. Mistral4Config.__post_init__ fills a whole default yarn block
+// (beta 0.1) only when rope_parameters is absent altogether; such a config is
+// refused too (the dialect requires rope_type yarn), the conservative reading.
+constexpr std::array kMistralHfOverrides{
+    ParamOverride{
+        .slot = "attention",
+        .param = "attn_temp_scale",
+        .key = "attention.temperature_scale",
+        .rule = FromKey("attention", "attn_temp_scale", "attention.temperature_scale", kReal)},
+};
+// Every ExLlamaV3 Mistral 4 export pre-scales the routed up projections
+// (kMistralExpertScale): the scale is required, never inferred from presence.
+constexpr auto kMistralTrellisOverrides = Concat(
+    kMistralHfOverrides, std::array{ParamOverride{.slot = "moe_ffn",
+                                                  .param = "expert_scales",
+                                                  .rule = Flag("moe_ffn", "expert_scales", true)}});
 
 constexpr SourceDialect Mistral4Dialect(std::string_view architecture, std::string_view container) {
   if (container == "gguf") {
@@ -584,27 +795,39 @@ constexpr SourceDialect Mistral4Dialect(std::string_view architecture, std::stri
         .architecture = architecture,
         .container = container,
         .layer_count_key = "block_count",
+        .overrides = kMistralGgufOverrides,
+        .params = kMistralGgufParams,
+        .defaults = kMistralGgufDefaults,
         .tensor_aliases = kMistralGgufTensors,
         .auxiliary = kMistralGgufAuxiliary,
         .requirements = kMistralGgufRequirements,
+        .context_causes = kMistralGgufCauses,
     };
   }
   return SourceDialect{
       .architecture = architecture,
       .container = container,
+      .key_prefix = "text_config",
       .tensor_prefix = "language_model.",
       .source_key_prefix = "text_config.",
       .layer_count_key = "block_count",
+      .overrides = container == "exl3" ? std::span<const ParamOverride>(kMistralTrellisOverrides)
+                                       : std::span<const ParamOverride>(kMistralHfOverrides),
+      .params = kMistralHfExtras,
+      .defaults = kMistralHfDefaults,
+      .parts = kMistralMatrixParts,
       .tensor_aliases = kMistralHfTensors,
       .key_aliases = kMistralHfKeys,
-      .auxiliary = kSafetensorsAuxiliary,
+      .auxiliary = kMistralHfAuxiliary,
+      .requirements = kMistralGgufRequirements,
+      .ignored_tensor_prefixes = kMistralHfIgnoredPrefixes,
   };
 }
 
 constexpr std::array kMistral4Dialects = {
-    Mistral4Dialect("mistral4", "gguf"),
-    Mistral4Dialect("mistral4", "safetensors"),
-    Mistral4Dialect("mistral3", "safetensors"),
+    Mistral4Dialect("mistral4", "gguf"), Mistral4Dialect("mistral4", "safetensors"),
+    Mistral4Dialect("mistral4", "exl3"), Mistral4Dialect("mistral3", "safetensors"),
+    Mistral4Dialect("mistral3", "exl3"),
 };
 
 constexpr Mapping kMistral4Mapping = {

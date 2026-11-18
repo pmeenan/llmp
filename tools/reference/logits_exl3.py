@@ -42,6 +42,11 @@ def main() -> int:
     parser.add_argument("--rows", type=int, default=256, help="rows per float64 log-softmax")
     parser.add_argument("--chunk", type=int, default=0,
                         help="tokens a cached forward (0: one uncached forward a document)")
+    parser.add_argument("--yarn-mscale-fold", action="store_true",
+                        help="multiply every attention module's sm_scale by the DeepSeek-family "
+                        "YaRN fold (1 + 0.1 mscale_all_dim ln factor)^2 of the checkpoint's "
+                        "rope_parameters, as transformers and llama.cpp scale Mistral Small 4 "
+                        "(ExLlamaV3's mistral4 architecture keeps the plain 1/sqrt(qk_head_dim))")
     args = parser.parse_args()
 
     import torch
@@ -55,6 +60,25 @@ def main() -> int:
     pages = (longest + PAGE_SIZE - 1) // PAGE_SIZE
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
+    settings_extra = {}
+    if args.yarn_mscale_fold:
+        import json
+        import math
+        cfg = json.loads((pathlib.Path(args.model) / "config.json").read_text())
+        rope = cfg.get("text_config", cfg).get("rope_parameters") or cfg.get("text_config", cfg).get(
+            "rope_scaling")
+        fold = (0.1 * float(rope["mscale_all_dim"]) * math.log(float(rope["factor"])) + 1.0) ** 2
+        patched = 0
+        stack = [model]
+        while stack:
+            module = stack.pop()
+            if hasattr(module, "sm_scale") and module.sm_scale is not None:
+                module.sm_scale = module.sm_scale * fold
+                patched += 1
+            stack.extend(getattr(module, "modules", None) or [])
+        if patched == 0:
+            raise SystemExit("--yarn-mscale-fold: no module carries sm_scale")
+        settings_extra = {"yarn_mscale_fold": fold, "patched_modules": patched}
     cache = Cache(model, max_num_tokens=pages * PAGE_SIZE) if args.chunk > 0 else None
     model.load(device="cuda:0")
     mode = {"attn_mode": "flash_attn", "chunk": args.chunk} if args.chunk > 0 else {
@@ -63,7 +87,7 @@ def main() -> int:
         args.out, engine="exllamav3", engine_pin=f"exllamav3=={exl3_version}, "
         f"torch=={torch.__version__}", checkpoint=args.checkpoint, image=args.image,
         top_k=args.top_k, prompts_sha256=prompts_sha,
-        settings={**mode, "log_softmax": "float64"},
+        settings={**mode, "log_softmax": "float64", **settings_extra},
         drivers=[__file__])
     try:
         with torch.inference_mode():

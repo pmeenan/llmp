@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F8 Q-gate, Mistral Small 4 MXFP4_MOE, phase depth, from llama.cpp's self-variance before any native run (prereg.json's rule over the 20 ordered pairs of its five geometries): worst hard mismatches 806, worst mean |dNLL| 0.29850, worst |PPL change| 2.1271%.",
+ "bounds": {
+  "expected_targets": 8191,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 2418,
+  "max_abs_ppl_delta_pct": 4.2541,
+  "max_mean_abs_nll_diff": 0.374
+ }
+}

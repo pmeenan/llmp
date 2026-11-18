@@ -1,0 +1,24 @@
+{
+ "format": "llmp-f8-prereg-addendum/1",
+ "written": "2026-11-16 23:10, after the published-arm GGUF gate and before any run of the arms below",
+ "supersedes": "prereg.json softmax_scale_question.rule and consequence; prereg-exl3.json reference.governing and bounds (fold arm)",
+ "why": {
+  "authority": "The softmax scale follows the model author's implementation, not perplexity (orchestrator, 2026-11-16). Mistral's own transformers contribution (huggingface/transformers 3b5032739b, Julien Denize, 2026-03-16, modular_mistral4.py line 147) sets self.scaling = qk_head_dim ** -0.5 (plain); Mistral's params.json states yarn apply_scale false; vLLM's Mistral-format path (the model card's serve command) computes the plain scale (deepseek_llama_scaling); ExLlamaV3 v1.6.6 (architecture/mistral4.py lines 70-82) keeps it plain citing the release's perplexity. transformers' mscale^2 entered later (4a1c4b1a69, PR #47435, 2026-07-20, 'appeared to be missing' by analogy with DeepSeek V2), and llama.cpp's deepseek2 graph always applies mscale^2 when YaRN is on. RoPE magnitude is 1 in every implementation.",
+  "invalid_arm": "prereg.json's 'plain' arm (yarn_log_multiplier 0) did not compute the plain scale: llama.cpp v0.6.0 (src/llama-context.cpp lines 187-213, src/models/deepseek2.cpp lines 440-444) then keeps kq_scale = mscale^2/sqrt(128) through attn_factor_org and leaves the YaRN RoPE magnitude at 1.4852. Its 34.16/56.21 PPL measured that broken function, not Mistral's."
+ },
+ "arms": {
+  "gguf_mistral": "shard 1 with mistral4.rope.scaling.yarn_log_multiplier f32 0 and mistral4.rope.scaling.attn_factor f32 0.6733086 (1 / (1 + 0.1 ln 128)): llama.cpp's own kernels then compute kq_scale 1/sqrt(128) and RoPE magnitude 1, Mistral's arithmetic (gate.sh metaarm mistral)",
+  "exl3_stock": "stock ExLlamaV3 v1.6.6 (plain), which implements Mistral's arithmetic as published"
+ },
+ "corroboration_recorded_not_deciding": "corpus PPL of gguf_mistral vs published (llama.cpp, short and depth, 512-row) and of exl3_stock vs fold (2.03 bpw, short and depth, chunk 512)",
+ "bounds": {
+  "gguf": "prereg.json's five-geometry rule unchanged, on the gguf_mistral arm, per quant, written to bounds-{short,depth}-mistral[-q4kxl].json before any native run of the plain-scale tree; bounds-short.json/bounds-depth.json (published arm) stay as the record of the earlier gate",
+  "exl3": "prereg-exl3.json's four-geometry rule unchanged, on the exl3_stock arm (chunks 0, 512, 64, 8), written to bounds-{short,depth}-exl3-BPW.json before that bpw's first native run"
+ },
+ "native": "the mapping marks Mistral 4's YaRN softmax scale off (plain) with RoPE magnitude 1, for every container; native is judged against gguf_mistral (GGUF) and exl3_stock (EXL3)",
+ "decision_tree": {
+  "native within bounds against every geometry of its arm": "quality passes for that format",
+  "native fails": "debug the mapping/component against the arm (never the bounds); a gap that resists is an open item with the per-op diff",
+  "the corroboration favours mscale^2 in both engines": "recorded beside the authority in the README and handed back to the orchestrator; the authority still decides"
+ }
+}
