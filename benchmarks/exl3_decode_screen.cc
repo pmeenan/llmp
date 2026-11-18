@@ -17,6 +17,10 @@
 //   llmp_exl3_decode_screen [--rows 1,2,4] CASE...
 //   CASE = codebook:bits:k:n:output, codebook mcg|mul1|3inst, output f16|f32
 //
+// SCREEN_PAIR=1 times only the current plan, and for F32 outputs the gate
+// and up of one input as two such launches against one exl3_mgemm_kernel
+// at DefaultMultiGemmPlan (slice Q35-C6, docs/experiments/m35-q35c6/).
+//
 // Decode reads each weight once per step from memory, never from L2, so
 // each plan's launches rotate over enough copies of the weights (random
 // trellis words, real EXL3 operands: every word decodes) to span at least
@@ -206,6 +210,7 @@ int main(int argc, char** argv) {
   constexpr double kMaxRelativeRms = 0x1p-7;
   constexpr std::uint64_t kSpan = 256ULL << 20;
   std::vector<int> rows_list{1, 2, 4};
+  const bool pair = std::getenv("SCREEN_PAIR") != nullptr;
   std::vector<Case> cases;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
@@ -328,6 +333,7 @@ int main(int argc, char** argv) {
       // differs is reported and not timed.
       std::ranges::stable_partition(plans, [](const Plan& plan) { return plan.current; });
       Require(!plans.empty() && plans.front().current, "the current plan is among the timed ones");
+      if (pair) std::erase_if(plans, [](const Plan& plan) { return !plan.current; });
       if (std::getenv("SCREEN_CHECK_ONLY") != nullptr) {
         std::erase_if(plans, [](const Plan& plan) { return plan.blocks != 48 && !plan.current; });
       }
@@ -382,6 +388,105 @@ int main(int argc, char** argv) {
           Cuda(cudaEventElapsedTime(&ms, start, end));
           plan.times.push_back(1000.0 * ms / kRepeats);
         }
+      }
+      // SCREEN_PAIR (slice Q35-C6): the gate and up of one input as the
+      // planner runs them today (two launches of the current plan over two
+      // weights) against upstream's fused gate/up, one exl3_mgemm_kernel at
+      // the generic source's DefaultMultiGemmPlan. The fused second output
+      // must match the second product alone within the same bound; then the
+      // two arms are timed alternately over rotating weight pairs.
+      if (pair && c.output == ex::Output::kF32 && !plans.empty() && plans.front().current) {
+        const auto multi_plan = ex::DefaultMultiGemmPlan(c.codebook, *capacity, rows, c.k, c.n,
+                                                         c.bits, c.output);
+        Require(multi_plan.has_value(), "default multi-GEMM plan");
+        const Plan current = plans.front();
+        const int pairs = copies / 2;
+        const auto weights_of = [&](int index) {
+          ex::Weights w = shape_only;
+          w.trellis = codes[static_cast<std::size_t>(index)]->address();
+          w.suh = suh.address();
+          w.svh = svh.address();
+          return w;
+        };
+        std::vector<std::unique_ptr<Buffer>> tables;
+        for (int p = 0; p < pairs; ++p) {
+          const auto t = ex::MultiGemmTables(weights_of(2 * p), weights_of((2 * p) + 1));
+          tables.push_back(
+              std::make_unique<Buffer>(std::vector<std::uint64_t>(t.begin(), t.end())));
+        }
+        const Buffer multi_scratch(2 * elements * 2),
+            multi_y(2 * static_cast<std::size_t>(rows) * static_cast<unsigned>(c.n) * 4);
+        int at = 0;
+        const auto run_two = [&]() {
+          for (int half = 0; half < 2; ++half) {
+            const auto ops = operands((2 * at) + half);
+            if (current.gemv)
+              Launch(launch->Gemv(ops, {.config = current.shape, .blocks = current.blocks}));
+            else
+              Launch(launch->Gemm(ops, {.shape = current.shape, .blocks = current.blocks}));
+          }
+          at = (at + 1) % pairs;
+        };
+        const auto run_multi = [&]() {
+          const std::uint64_t table = tables[static_cast<std::size_t>(at)]->address();
+          const ex::MultiLinearOperands ops{
+              .first = weights_of(2 * at),
+              .second = weights_of((2 * at) + 1),
+              .trellis_table = table,
+              .suh_table = table + 16,
+              .svh_table = table + 32,
+              .written = ex::MultiGemmTables(weights_of(2 * at), weights_of((2 * at) + 1)),
+              .x = input.address(),
+              .a_had = multi_scratch.address(),
+              .y = multi_y.address(),
+              .output = c.output,
+              .m = rows};
+          Launch(launch->MultiGemm(ops, *multi_plan));
+          at = (at + 1) % pairs;
+        };
+        // y holds the second product of pair 0 after run_two.
+        at = 0;
+        Cuda(cudaDeviceSynchronize());
+        run_two();
+        Cuda(cudaDeviceSynchronize());
+        const auto want = Floats(y, c.output, count);
+        at = 0;
+        run_multi();
+        Cuda(cudaDeviceSynchronize());
+        const auto both = Floats(multi_y, c.output, 2 * count);
+        const std::vector<float> got(both.begin() + static_cast<std::ptrdiff_t>(count),
+                                     both.end());
+        const double rel = RelativeRms(got, want);
+        Require(rel <= kMaxRelativeRms, "the multi-GEMM's second output differs");
+        for (int warm = 0; warm < 2; ++warm) {
+          run_two();
+          run_multi();
+        }
+        auto pair_submission = execution->Submission(*stream);
+        Require(pair_submission.has_value(), "stream submission");
+        auto* pair_native = static_cast<cudaStream_t>(pair_submission->handle);
+        std::vector<double> two_times, multi_times;
+        for (int batch = 0; batch < 2 * kBatches; ++batch) {
+          for (int arm = 0; arm < 2; ++arm) {
+            const bool multi = (arm + batch) % 2 == 1;
+            Cuda(cudaEventRecord(start, pair_native));
+            for (int r = 0; r < kRepeats; ++r) multi ? run_multi() : run_two();
+            Cuda(cudaEventRecord(end, pair_native));
+            Cuda(cudaEventSynchronize(end));
+            float ms = 0;
+            Cuda(cudaEventElapsedTime(&ms, start, end));
+            (multi ? multi_times : two_times).push_back(1000.0 * ms / kRepeats);
+          }
+        }
+        std::ranges::sort(two_times);
+        std::ranges::sort(multi_times);
+        std::println("{},{},pair_two,{},{},1,{:.2f},{:.2f},{:.2f}", c.text, rows, current.shape,
+                     current.blocks, two_times[two_times.size() / 2], two_times.front(),
+                     two_times.back());
+        std::println("{},{},pair_mgemm,{}x{},{},0,{:.2f},{:.2f},{:.2f},rel {:.3g}", c.text, rows,
+                     multi_plan->shape, multi_plan->concurrency, multi_plan->blocks,
+                     multi_times[multi_times.size() / 2], multi_times.front(),
+                     multi_times.back(), rel);
       }
       Cuda(cudaEventDestroy(start));
       Cuda(cudaEventDestroy(end));

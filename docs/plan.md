@@ -1414,6 +1414,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         do not regress, and Flash Next shows no regression. Against Q35-C4's references (not
         re-run the same day): NVFP4 0.82, FP8 0.91, EXL3 0.90. Open: a same-day reference gate, the
         product gap to vLLM's CUTLASS GEMMs, and EXL3's remaining per-owner and idle time.
+        *Q35-C6 (2026-11-18, [report](experiments/m35-q35c6/README.md)):* same-day gate on main
+        `14845ebd`, 3 alternated rounds: C4 NVFP4 36.78 vs vLLM 44.87 (0.820), FP8 27.63 vs 30.09
+        (0.918, meets the line), EXL3 4.0 53.20 vs ExLlamaV3 59.02 (0.901). A per-op census
+        against vLLM puts NVFP4's 14.9 ms busy gap a step in per-call W4A4 scale atoms (6.1 ms),
+        activation quantization (3.2 ms more than vLLM's) and unmerged same-input products
+        (7.0 ms; native is leaner elsewhere). The
+        fused EXL3 gate/up multi-GEMM screened at parity on 27B's shapes, so it is not a lever.
+        Open: NVFP4 (F7f's atoms and shared quantization, then the 4-row W4A4 band against
+        VectorOuts, then merged gate|up, qkv|z and q|k|v products); EXL3 (the GDN recurrence, 1 ms
+        over vLLM's; the norm and F16 conversion before each trellis product; idle time).
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

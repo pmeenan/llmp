@@ -1987,8 +1987,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   this model were gated in slice F17
   ([report](experiments/m35-f17-qwen35/README.md)): EXL3 4.0/3.0 (`c2c5ed94…`, `611e9e54…`),
   FP8 (`ecc27125…`) and NVFP4 (`e9664050…`) pass quality against ExLlamaV3 / vLLM; the MLX
-  4-bit (`8fe905b0…`) fails its truth re-gate narrowly; every one misses D-085 at C4 and all
-  but EXL3 at 8K prefill, so none is approved (open in plan.md, F10a/F11c).
+  4-bit (`8fe905b0…`) fails its truth re-gate narrowly; every one missed D-085 at C4 and all
+  but EXL3 at 8K prefill, so none is approved (open in plan.md, F10a/F11c). Slice Q35-C6's
+  same-day C4 gate on main `14845ebd` (2026-11-18,
+  [report](experiments/m35-q35c6/README.md)): FP8 0.918 of vLLM (meets the C4 line), NVFP4
+  0.820, EXL3 4.0 0.901 of ExLlamaV3.
 
 ## Ornith 1.5 35B-A3B
 

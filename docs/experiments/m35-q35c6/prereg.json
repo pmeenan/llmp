@@ -1,0 +1,20 @@
+{
+  "slice": "Q35-C6",
+  "written": "2026-11-18, before the same-day gate run (job q35c6-gate) and before any lever",
+  "same_day_gate": {
+    "why": "Q35-C5's main arm ran below Q35-C4's numbers (NVFP4 C4 36.4 against 37.95) and its ratios used Q35-C4's 2026-11-17 references",
+    "keys": ["q38-27b-nvfp4", "q38-27b-fp8", "q38-27b-exl3-4"],
+    "native": "refbuild of main 14845ebd (spark-native llmp-runtime), Q35-C4's run.sh batch (F17's batch arm: 1,024-ID prompts, 128 tokens, cells 1,2,4)",
+    "reference": "vLLM v0.33.0 (F17 speed.sh reference batch, same cells) for nvfp4/fp8; ExLlamaV3 v1.6.6 (exl3_speed.py, depth 1,024, gen 128, 3 repeats a call, median) at concurrency 1, 2, 4 for exl3-4",
+    "method": "gate.sh: 3 rounds per key, arms alternated by round, page cache dropped for the arm's files before each arm; spark, spark-job --gpu; staged checkpoints",
+    "bound_c4": "native C4 median >= 0.909 x reference C4 median (D-085)",
+    "decision_tree": {
+      "a key meets 0.909": "record it as meeting the line (README, plan.md, model-support.md evidence); levers for that key must still not regress it",
+      "a key below 0.909": "close the gap with per-op census levers (step 2), re-gate the key on the final tree with the same method"
+    }
+  },
+  "levers": {
+    "speed_only_rule": "each lever runs only where it measured >= 1.05x the better baseline (operator screen, repeats, disjoint ranges) or, under the paper-cut clause, where its own part is >= 1.05x and no end-to-end cell (C1/C2/C4 on the three keys) regresses beyond its run-to-run range; elsewhere the policy keeps the incumbent",
+    "quality": "a lever that changes arithmetic re-runs F17's same-format gate (gate.sh native/compare) on the touched keys with F17's bounds unchanged; a lever that keeps bits shows equal dumps against main"
+  }
+}
