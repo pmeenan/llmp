@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # F17's checkpoints (sourced by gate.sh and speed.sh with KEY): the archived
-# revision, the artifact `llmp import` published from it (README), the
+# revision, the artifact `llmp import` published from it (README; stable IDs
+# after the 2026-11-17 reseal, D-138), the
 # same-format reference engine and its arguments. ckpt_dir prints the staged
 # copy when present (tools/stage-model), else the archive's directory.
 key="${1:?KEY}"
@@ -11,25 +12,25 @@ case "$key" in
   q35-4b-nvfp4)
     ckpt=FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF@fb9f8b9ec432e38872ec9d9707183642cf885ad6
     model_file=qwen3.5-4b-nvfp4.gguf engine=llamacpp truth=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
-    artifact=4efc3adb05fe0af652e027ddc7d7148a4fa636c6c66f275d043f5a397c9f2c3e ;;
+    artifact=d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519 ;;
   q38-27b-mlx)
     ckpt=TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f
-    engine=tensorfold tf_family=qwen3_5 truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=8fe905b0e57909daf76004cdd49b146e04f6ae584e0531e64e1cd366dfb1f442 ;;
+    engine=tensorfold tf_family=qwen3_5 truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=7a8d3e672130a1ed2dfeffc0074887c5c4d851b1671a5733e1afea373c5fb4d3 ;;
   q36-35b-mlx)
     ckpt=TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9bc511a27c1b4eedb77a2cd98ced431847
-    engine=tensorfold tf_family=qwen3_5_moe truth=Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7 artifact=b12c5b6e357c609478a2781e92d1c847aaa74bb494c67ffaa4d9bceda66c8266 ;;
+    engine=tensorfold tf_family=qwen3_5_moe truth=Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7 artifact=27d99644514f019eac01562f0c9c38b11f3c4e7b316d406911c9f575f64c5e6f ;;
   q38-27b-exl3-4)
     ckpt=turboderp/Qwen3.8-27B-exl3@113cf7ab958054860e43fb7f3063b1af19171095
-    engine=exl3 truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=c2c5ed94416d2d376181c97fd469480edd8d52fe9addfb55c273b041d0baf2da ;;
+    engine=exl3 truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=132ed6a07837672c1f415cbf64cb3c155f801afcbcc2cad7fbeb0f15cdf04b55 ;;
   q38-27b-exl3-3)
     ckpt=turboderp/Qwen3.8-27B-exl3@86b95530f9d365d90dd24d01a997a8de0cdf6c55
-    engine=exl3 truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=611e9e541efe907d5f2404df4bad862367920ade96bb7b10d77d26548003be6b ;;
+    engine=exl3 truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=1eb70d532733d9bdd1f5f36ba9ff2a7023b1302b4ca907a2fc9095f307cceab8 ;;
   q38-27b-fp8)
     ckpt=Qwen/Qwen3.8-27B-FP8@017b9c7af6b5689d5dd426a76e0bc077eb5ca20a
-    engine=vllm truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=ecc271252b3845349f6d028e9fd16dcf8f136b13f4f8b7f5cc5cc74f26ca8b97 ;;
+    engine=vllm truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=d79f7cffd301f8e54cdfa44f16bc9e1a03abd84e47abe5899c75bde4da96c744 ;;
   q38-27b-nvfp4)
     ckpt=nvidia/Qwen3.8-27B-NVFP4@482ca0f3832238542f8f5295dde86b5f22711d80
-    engine=vllm truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=e966405068410a87250a351e4dd642f64d168426d6df422dcab0486fd331eecb ;;
+    engine=vllm truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=16271518fbee003a58da5fa316ba83d44358af29b8b1f87d864b19d02a397532 ;;
   *) echo "unknown key $key" >&2; exit 2 ;;
 esac
 ckpt_dir() {

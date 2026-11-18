@@ -13,7 +13,9 @@
 //              accumulates each input row in F32 (fmaf, in k order within
 //              the lane), then a warp sum. One instantiation per row
 //              bucket (1, 2, 4, 8, 16); a row's arithmetic is the same in
-//              every bucket, so the product is row-invariant.
+//              every bucket, so the product is row-invariant. Where a
+//              decoder's screen measured it (VectorOutsOf), two or four
+//              output rows a warp share each input load, same arithmetic.
 //   VectorGlu  the same over a gate and an up weight, each its own
 //              decoder, then out = glu(s_g g, s_u u) (ir::GluKind).
 //   Matrix     tiles of 64 outputs by 16 or 64 input rows, 32 values of k
@@ -44,6 +46,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -239,6 +242,96 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
       const float s = WarpSum(acc[t]);
       if (lane == 0) {
         a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = s * scale;
+      }
+    }
+  }
+}
+
+// Several input rows (Q35-C4): VectorKernel's sums, each output row's the
+// same fmaf sequence (segments in k order a lane, the row's values in
+// segment order, then WarpSum), so the same bits, but each warp computes
+// `Outs` adjacent output rows from one load of the input's segment. With
+// one output row a warp, every row re-reads all `Cols` input rows' F32
+// segments (64 bytes a row a segment beside a 4-bit weight's 8): at four
+// input rows that L1 traffic, not the weight's bytes, bounded the product
+// (docs/experiments/m35-q35c4). Depth as the pipelined form's: a lane's next
+// segments' weights are loaded before any is summed (VectorOutsOf picks it).
+template <class D, int Cols, int Outs, int Depth>
+__global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args a) {
+  static_assert(Outs > 1 && Cols > 1 && Depth >= 1);
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t n0 = ((blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U)) * Outs;
+  if (n0 >= a.outputs) {
+    return;
+  }
+  const std::uint32_t segs = a.w.k / kSegment;
+  // Rows past the product's outputs repeat its last row (read, never written).
+  std::uint32_t row[Outs];
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    row[o] = a.first + min(n0 + static_cast<std::uint32_t>(o), a.outputs - 1U);
+  }
+  float acc[Outs][Cols];
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) acc[o][t] = 0.0f;
+  }
+  const auto accumulate = [&](std::uint32_t seg, const Values(&w)[Outs]) {
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (static_cast<std::uint32_t>(t) < a.rows) {
+        const auto* xp = reinterpret_cast<const float4*>(
+            a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const float4 x = __ldg(xp + q);
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            float s = acc[o][t];
+            s = fmaf(w[o][4 * q], x.x, s);
+            s = fmaf(w[o][(4 * q) + 1], x.y, s);
+            s = fmaf(w[o][(4 * q) + 2], x.z, s);
+            s = fmaf(w[o][(4 * q) + 3], x.w, s);
+            acc[o][t] = s;
+          }
+        }
+      }
+    }
+  };
+  std::uint32_t seg = lane;
+  // Depth: a lane's next segments' weights loaded before any is summed (the
+  // pipelined form's), each row's sums still in k order.
+  if constexpr (Depth > 1) {
+    for (; seg + (32U * (Depth - 1)) < segs; seg += 32U * Depth) {
+      Values w[Depth][Outs];
+#pragma unroll
+      for (int u = 0; u < Depth; ++u) {
+#pragma unroll
+        for (int o = 0; o < Outs; ++o)
+          D::Load(a.w, row[o], seg + (32U * static_cast<std::uint32_t>(u)), w[u][o]);
+      }
+#pragma unroll
+      for (int u = 0; u < Depth; ++u) accumulate(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
+    }
+  }
+  for (; seg < segs; seg += 32U) {
+    Values w[Outs];
+#pragma unroll
+    for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
+    accumulate(seg, w);
+  }
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
+    const float scale = RowScale(a.w, row[o]);
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (static_cast<std::uint32_t>(t) < a.rows) {
+        const float s = WarpSum(acc[o][t]);
+        if (lane == 0 && n < a.outputs) {
+          a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n] = s * scale;
+        }
       }
     }
   }
@@ -622,8 +715,81 @@ Status LaunchVectorForm(const Args& a, Stream stream) {
   return Launched("llmp.decode.vector");
 }
 
+// VectorOutsKernel's form (output rows a warp, depth) for a decoder at `Cols`
+// input rows and K, or {1, 0}: VectorKernel's. The Q35-C4 screen (Qwen3.8
+// 27B's products on a GB10, llmp_decode_templates --case nvfp4_dense and
+// fp8_scaled with a screening build, docs/experiments/m35-q35c4/README.md):
+// each cell the fastest form, taken where it ran at least 1.05 times the
+// incumbent (the pipelined VectorKernel from K 8,192). Only the measured
+// cells take it: exactly 2 or 4 input rows (3 rows, through Cols 4, was not
+// screened), at least kVectorOutsMinBlocks blocks (the narrowest screened
+// winner had 160: N 5,120 at 4 rows a warp) and on sm_121 (the GB10);
+// unmeasured decoders and devices keep VectorKernel.
+struct VectorOutsForm {
+  int outs = 1;
+  int depth = 0;
+};
+inline constexpr std::uint32_t kVectorOutsMinBlocks = 160;
+inline constexpr int kVectorOutsArch = 121;
+template <class D>
+constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
+  if constexpr (std::is_same_v<D, Nvfp4Split>) {
+    if (cols == 2) return {2, 2};
+    if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{4, 1};
+  } else if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
+    if (cols == 4 && !long_k) return {2, 1};
+  }
+  return {};
+}
+
+// Whether the current device is the screened architecture (cached per
+// device; a failed query keeps VectorKernel).
+inline bool VectorOutsDevice() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
+  static std::atomic<int> arch[64] = {};  // 0 unknown, -1 failed
+  if (arch[device].load(std::memory_order_relaxed) == 0) {
+    int major = 0, minor = 0;
+    arch[device] =
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) ==
+                    cudaSuccess
+            ? (major * 10) + minor
+            : -1;
+  }
+  return arch[device] == kVectorOutsArch;
+}
+
+template <class D, int Cols, int Outs, int Depth>
+Status LaunchVectorOuts(const Args& a, Stream stream) {
+  VectorOutsKernel<D, Cols, Outs, Depth>
+      <<<Blocks(a.outputs, kVectorWarps * Outs), kVectorWarps * 32, 0,
+         static_cast<cudaStream_t>(stream)>>>(a);
+  return Launched("llmp.decode.vector_outs");
+}
+
 template <class D, int Cols, class Schedule>
 Status LaunchVectorColumns(const Args& a, Stream stream) {
+  if constexpr (!Schedule::kProgrammatic && (Cols == 2 || Cols == 4)) {
+    constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
+    constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
+    const auto wide = [&](int outs) {
+      return a.rows == static_cast<std::uint32_t>(Cols) &&
+             Blocks(a.outputs, kVectorWarps * static_cast<std::uint32_t>(outs)) >=
+                 kVectorOutsMinBlocks &&
+             VectorOutsDevice();
+    };
+    if (a.w.k >= kPipelinedVectorK) {
+      if constexpr (kLong.outs > 1) {
+        if (wide(kLong.outs)) return LaunchVectorOuts<D, Cols, kLong.outs, kLong.depth>(a, stream);
+      }
+    } else {
+      if constexpr (kShort.outs > 1) {
+        if (wide(kShort.outs))
+          return LaunchVectorOuts<D, Cols, kShort.outs, kShort.depth>(a, stream);
+      }
+    }
+  }
   // Four rows at most: at eight the pipelined form measured slower (the
   // S1 bench, prereg-d3ai-vector-bench.json).
   if constexpr (Cols <= 4) {

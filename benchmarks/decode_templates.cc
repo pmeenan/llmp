@@ -998,7 +998,10 @@ void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (
   };
   for (const Shape shape :
        {Shape{5120, 5120}, Shape{5120, 1024}, Shape{5120, 8192}, Shape{8192, 5120},
-        Shape{8192, 8192}, Shape{8192, 1024}, Shape{8192, 28672}, Shape{28672, 8192}}) {
+        Shape{8192, 8192}, Shape{8192, 1024}, Shape{8192, 28672}, Shape{28672, 8192},
+        // Qwen3.8 27B's (Q35-C4): gate/up, down, GDN qkv and output, attention q.
+        Shape{5120, 17408}, Shape{17408, 5120}, Shape{5120, 10240}, Shape{6144, 5120},
+        Shape{5120, 12288}}) {
     const std::int64_t k = shape.k, n = shape.n;
     const auto codes_bytes = static_cast<std::uint64_t>(k / 2 * n);
     const auto split_scales = static_cast<std::uint64_t>(k / 16 * n);
@@ -1137,8 +1140,14 @@ int Flag(int argc, char** argv, std::string_view name, int fallback) {
 }
 
 void Fp8Scaled(Bench& b) {
-  constexpr std::array<std::pair<std::int64_t, std::int64_t>, 2> shapes = {
-      {{4096, 4096}, {4096, 12288}}};
+  // And Qwen3.8 27B's (Q35-C4): gate/up, down, GDN qkv and output, attention q.
+  constexpr std::array<std::pair<std::int64_t, std::int64_t>, 7> shapes = {{{4096, 4096},
+                                                                            {4096, 12288},
+                                                                            {5120, 17408},
+                                                                            {17408, 5120},
+                                                                            {5120, 10240},
+                                                                            {6144, 5120},
+                                                                            {5120, 12288}}};
   for (const auto& [k, n] : shapes) {
     format::TensorFormat f{
         .encoding = Encoding::kFp8Scaled,
@@ -1158,7 +1167,7 @@ void Fp8Scaled(Bench& b) {
     std::println(
         R"({{"kind":"fp8_scaled","k":{},"n":{},"code_bytes":{},"scale_bytes":{},"copies":8}})", k,
         n, code_bytes, scale_bytes);
-    for (const std::int64_t rows : {1, 128}) {
+    for (const std::int64_t rows : {1, 2, 4, 128}) {
       if (!b.RowsEnabled(rows)) continue;
       const auto inputs = Normal(static_cast<std::size_t>(k * rows), 17);
       auto* x = b.Upload(inputs);

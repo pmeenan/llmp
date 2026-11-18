@@ -1391,6 +1391,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         prefill 0.14, C4 0.81; NVFP4 prefill 0.25, C4 0.63; MLX prefill 0.67, C2/C4 0.83. Open: the
         shared qwen35 C4 decode gap, block-FP8 / W4A4 NVFP4 / MLX-affine prefill, MLX quality. Not
         approved until those pass.
+        *Q35-C4 (2026-11-17, [report](experiments/m35-q35c4/README.md)):* the C4 gap had two
+        causes. The first is the decode module's vector products, which re-read F32 inputs for
+        every output row: they now compute 2-4 output rows a warp where the screen measured >= 1.05x,
+        with each row's bits unchanged. NVFP4 C4 rose 28.3 -> 38.0 tok/s and FP8 24.4 -> 27.3; C1/C2
+        are unchanged. The second is the per-owner GDN, attention and repeat/concat kernels: about
+        1,200 extra kernels a step, the whole EXL3 gap. C4 against the references is still short:
+        NVFP4 0.85, FP8 0.90, EXL3 0.86. Open: batch the per-owner GDN kernels, read key-grouped q/k
+        without a repeat, owner attention for scaled D256 / GQA 6, and the remaining product gap to
+        vLLM's CUTLASS GEMMs.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

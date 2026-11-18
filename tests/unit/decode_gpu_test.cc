@@ -1317,6 +1317,75 @@ TEST_F(DecodeGpuTest, ProductsAreRowInvariant) {
   }
 }
 
+// Q35-C4: wide vector products (enough outputs, 163 blocks at four output
+// rows a warp, that two or four input rows take templates.cuh's
+// VectorOutsKernel where the decoder's measured form does, on the GB10; other
+// devices and three rows keep VectorKernel), at K below and past the
+// pipelined form's, give each input row the bits of its own one-row product,
+// for outputs that end inside a warp's rows at the weight's last row, and
+// write nothing past their outputs.
+TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
+  constexpr std::uint64_t kWideN = 5200;
+  constexpr std::uint64_t kWideOutputs = kWideN - 9;  // 5191: no whole warp group of 2 or 4
+  // The product ends at the weight's last row, so the ragged warp's clamped
+  // rows are the only thing between it and a read past the weight.
+  constexpr std::uint64_t kWideFirst = kWideN - kWideOutputs;
+  for (const DecoderId id : kDecoders) {
+    for (const std::uint64_t k : {KFor(id), 8192 + KFor(id)}) {  // both sides of kPipelinedVectorK
+      const auto w = Upload(MakeWeight(id, k, kWideN, 1, rng_));
+      SCOPED_TRACE(std::format("{} K {}", decode::DecoderName(id), k));
+      const auto run = [&](const Inputs& x, const Buffer& y, std::uint64_t y_stride) {
+        const decode::Product p{.weight = w->weight(),
+                                .first = kWideFirst,
+                                .outputs = kWideOutputs,
+                                .x = x.device->as<float>(),
+                                .rows = x.rows,
+                                .x_stride = x.stride,
+                                .y = y.as<float>(),
+                                .y_stride = y_stride,
+                                .scratch = w->scratch_ptr(),
+                                .scratch_bytes = w->scratch_bytes,
+                                .vector_path = decode::VectorPath::kAuto};
+        return decode::RunVector(p, nullptr);
+      };
+      for (const std::uint64_t rows :
+           {std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{4}, std::uint64_t{8}}) {
+        SCOPED_TRACE(std::format("rows {}", rows));
+        const Inputs x = MakeInputs(rows, k, rng_);
+        const std::uint64_t y_stride = kWideOutputs + 5;
+        constexpr float kSentinel = -12345.0F;
+        const Buffer all(std::vector<float>(rows * y_stride, kSentinel));
+        ASSERT_TRUE(run(x, all, y_stride).has_value());
+        const std::vector<float> together = all.Get<float>();
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          for (std::uint64_t j = kWideOutputs; j < y_stride; ++j) {
+            ASSERT_EQ(together[(r * y_stride) + j], kSentinel) << "row " << r << " past " << j;
+          }
+          Inputs one;
+          one.rows = 1;
+          one.stride = x.stride;
+          one.host.assign(x.row(r), x.row(r) + x.stride);
+          one.device = std::make_unique<Buffer>(one.host);
+          const Buffer alone(y_stride * sizeof(float));
+          ASSERT_TRUE(run(one, alone, y_stride).has_value());
+          const std::vector<float> got = alone.Get<float>();
+          for (std::uint64_t j = 0; j < kWideOutputs; ++j) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got[j]),
+                      std::bit_cast<std::uint32_t>(together[(r * y_stride) + j]))
+                << "row " << r << " output " << j;
+          }
+          // And the one-row product against the F64 reference, on a sample.
+          for (std::uint64_t j = 0; j < kWideOutputs; j += 97) {
+            const Dot d = DotOf(w->row(0, kWideFirst + j), x.row(r), k);
+            ASSERT_LE(std::abs(got[j] - d.sum), Bound(d, Tolerance(id, false, k)))
+                << "row " << r << " output " << j;
+          }
+        }
+      }
+    }
+  }
+}
+
 double GluOf(ir::GluKind kind, double g, double u, double limit) {
   const auto silu = [](double v) { return v / (1.0 + std::exp(-v)); };
   switch (kind) {

@@ -27,7 +27,7 @@ ref="$repo/tools/reference"
 data="${LLMP_F17_DATA:-$HOME/.local/share/llmp/m35-f17}"
 store="${LLMP_F17_STORE:-$HOME/.local/share/llmp/artifacts}"
 archive=/mnt/llm/checkpoints/hf
-runtime="$repo/build/spark-native/src/runtime/llmp-runtime"
+runtime="${F17_RUNTIME:-$repo/build/spark-native/src/runtime/llmp-runtime}"
 image() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]))[sys.argv[2]];print(d[sys.argv[3]])" \
   "$ref/images/images.json" "$1" "$2"; }
 docker_common=(--rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" -e HOME=/tmp
