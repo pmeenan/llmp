@@ -225,4 +225,4 @@ main (GGML patch 0025, skip-hidden vector attention) the targeted tests passed
 (job `kvq4-2-post3`, build `ea42bce4…`): all four cells reproduced bit-identical numbers (gpt-oss 176 / 2715 hard, Muse 28 / 247), so patch 0025 changes nothing here.
 
 Speed note, round 3 (not a gate; Muse C1, 8,192 deep, 128 tokens, two
-readings per arm alternating, spark-b `kvq4-2-speed`, `--gpu`): pending; queued as spark-b `kvq4-2-speed2` at landing (2026-11-17), recorded in a follow-up commit
+readings per arm alternating, spark-b `--gpu`, current main after the StableID reseal, jobs `kvq4sp-speed`/`kvq4sp-speed1`): decode q4_0 15.15 and 15.08 tok/s, F16 15.23 and 14.91 tok/s (means 15.12 vs 15.07, 1.00x; ranges overlap). Order was q4_0, F16, q4_0, F16 (the first F16 reading reran after a stale-directory failure). q4_0 KV is speed-neutral at this depth on Muse; it is a quality-for-speed trade only in memory (KV bytes), not decode speed.
