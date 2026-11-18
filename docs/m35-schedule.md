@@ -359,6 +359,12 @@ Short functional (one model test or a handful of runs):
 - R0 hash lock (docker builds as `--shared`)
 - Tripwire harness runs on already-served families once bounds are declared
 
+**Cross-model slices XM1-XM9 (owner, 2026-11-18; [plan](plan.md)).** Conflict edges:
+F7f, FP8P → XM1 (activation quantization); FP8P, Q35-C7 → XM4 (product input paths);
+MLA-MHA2 → XM2 (attention capability and tiles); XM1 before XM4 where both touch input
+quantization; F7e → XM7. XM3, XM5, XM6, XM8 and XM9 have no open predecessor. At most two
+timing-heavy XM slices run at once, so exclusive time stays available for gates.
+
 ## 5. Deadlock and hazard notes
 
 1. **D5 vs everything that times.** D5 changes the SDK identity. SDKs live side by side under `~/.local/share/llmp/sdk/<identity>`, so other worktrees keep building until they rebase.

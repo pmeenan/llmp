@@ -190,6 +190,48 @@ groups, the filler pool and hazard rules for the remaining work:
 files and what done means. IDs are the run's slice IDs. `[M4]` and `[M9]`
 mark hand-ons that are not M3.5 work.
 
+*Cross-model optimizations (owner, 2026-11-18).* Each lands in a shared component, pattern
+or lifecycle piece, chosen by measured cost (rule 11), and is measured on several models and
+formats; a speed-only path runs only where it wins (>=1.05x or the paper-cut rule). Order
+follows the conflict notes in [m35-schedule.md](m35-schedule.md).
+
+- [ ] **XM1 merged sibling products, one input quantization**: products that read the
+      same input (gate|up, q|k|v, qkv|z) run as one product over concatenated weights
+      where it measures faster, and every product of one input shares one activation
+      quantization (Q8_1, MXFP8, NVFP4 W4A4, block-FP8 W8A8). Concatenation is a lossless
+      import relayout (D-113). After F7f and FP8P (same quantization paths).
+- [ ] **XM2 shared FA2-class prefill attention**: one tensor-core prefill attention
+      for the common head sizes (D64-D256, GQA, sinks, sliding window, MLA's expanded
+      form), competitive with FlashAttention-2 / FlashInfer on GB10 and sm_86; also
+      the 64-row tile at prompt chunks not a multiple of 64 (MLA-MHA2's open item).
+      MLA-MHA2 (landed) left the 64-row tile and grouped-tile items.
+- [ ] **XM3 idle gaps and graph coverage**: measure the idle time and launches between
+      kernels per step (decode C1-C4, prefill) for each served family. Close the gaps with
+      wider CUDA-graph capture of decode steps (including sampling and the drafter
+      loop), and remove host syncs and per-step allocations.
+- [ ] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
+      into the next product's input quantization, norm + conversion into product input
+      staging, and residual add into the GEMM epilogue (`mul_mat_add`). Pattern-level,
+      every family. After FP8P and Q35-C7 (same input paths).
+- [ ] **XM5 per-shape tile choice by measurement**: a measured table, or a short
+      import-time or first-use screen, picks GEMM/GEMV tile and split per (device,
+      encoding, shape, rows) for each product kernel family, replacing fixed heuristics;
+      tables carry provenance like the existing measured bands.
+- [ ] **XM6 lm_head and sampling**: the vocabulary projection and sampler as one fast
+      path. Split-K and expert-major-style GEMV for large vocabularies at 1-4 rows,
+      top-k/top-p on the device without a full-logit copy, and logprobs only when asked.
+      Measured on large-vocabulary models (Qwen, Gemma, GLM, DeepSeek).
+- [ ] **XM7 routed-expert GEMV bandwidth**: MoE decode at 1-8 tokens reaches measured
+      DRAM bandwidth per format (GGUF K/IQ, MXFP4, NVFP4, EXL3, AWQ/GPTQ): expert-major
+      reads, coalesced scales, shared-expert fusion. Builds on F7e.
+- [ ] **XM8 W4A8 int8-activation GEMV (per-alias opt-in)**: 4-bit weights with int8
+      activations through dp4a/IMMA for decode products, as a lossy per-alias mode that is
+      off by default (D-108). Quality is gated against truth; it runs only where it wins.
+- [ ] **XM9 prefill mixed into decode waves**: a request's prefill chunk joins the
+      running decode wave (chunked-prefill piggybacking) where whole-run throughput
+      measures higher, under the starvation bound (D-102). It lives in the shared
+      scheduler and is measured at C2/C4 with arrivals during decode.
+
 *Dependency refresh* (D-121: dependencies track latest and gate on quality;
 D1, D2 and T9 landed; details in the audit above):
 
