@@ -349,6 +349,126 @@ TEST_F(ImportWriterTest, CompressedTensorsWeightShapeIsCheckedAndPublished) {
     ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
   }
 }
+// Shared input orders (docs/artifact-format.md): act-order weights of one
+// layer whose g_idx give equal orders store the order once, the second
+// weight's input order a tied alias of the first's resource, so both bind
+// one extent; different orders stay two resources. Detected from the
+// orders themselves (separate g_idx tensors), never names or architecture.
+TEST_F(ImportWriterTest, ActOrderWeightsWithEqualOrdersShareOneInputOrder) {
+  using fixtures::E;
+  using fixtures::Entry;
+  const std::string config = R"({"model_type":"llama","architectures":["LlamaForCausalLM"],
+    "hidden_size":64,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":4,
+    "num_key_value_heads":1,"head_dim":16,"max_position_embeddings":128,"rms_norm_eps":0.000001,
+    "rope_theta":10000,"hidden_act":"silu","vocab_size":10,"tie_word_embeddings":false,
+    "quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})";
+  // K 64 (two groups of 32), N 32: gate and up act-order, everything else F16.
+  const std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "F16", {10, 64}),
+      E("model.norm.weight", "F16", {64}),
+      E("lm_head.weight", "F16", {10, 64}),
+      E("model.layers.0.input_layernorm.weight", "F16", {64}),
+      E("model.layers.0.post_attention_layernorm.weight", "F16", {64}),
+      E("model.layers.0.self_attn.q_proj.weight", "F16", {64, 64}),
+      E("model.layers.0.self_attn.k_proj.weight", "F16", {16, 64}),
+      E("model.layers.0.self_attn.v_proj.weight", "F16", {16, 64}),
+      E("model.layers.0.self_attn.o_proj.weight", "F16", {64, 64}),
+      E("model.layers.0.mlp.gate_proj.qweight", "I32", {8, 32}),
+      E("model.layers.0.mlp.gate_proj.scales", "F16", {2, 32}),
+      E("model.layers.0.mlp.gate_proj.qzeros", "I32", {2, 4}),
+      E("model.layers.0.mlp.gate_proj.g_idx", "I32", {64}),
+      E("model.layers.0.mlp.up_proj.qweight", "I32", {8, 32}),
+      E("model.layers.0.mlp.up_proj.scales", "F16", {2, 32}),
+      E("model.layers.0.mlp.up_proj.qzeros", "I32", {2, 4}),
+      E("model.layers.0.mlp.up_proj.g_idx", "I32", {64}),
+      E("model.layers.0.mlp.down_proj.weight", "F16", {64, 32}),
+  };
+  std::uint64_t data = 0;
+  std::map<std::string, std::uint64_t> at;
+  for (const Entry& e : entries) {
+    at[e.name] = data;
+    data += e.bytes;
+  }
+  // g_idx[k] = k % 2 (the gate's; the up's too, or its complement).
+  const auto order = [](bool flip) {
+    std::vector<std::int32_t> g(64);
+    for (std::size_t k = 0; k < g.size(); ++k) g[k] = static_cast<std::int32_t>((k + flip) % 2);
+    return g;
+  };
+  for (const bool equal : {true, false}) {
+    std::vector<std::byte> shard = fixtures::Shard(entries);
+    const std::size_t base = shard.size() - data;
+    for (const auto& [name, flip] : {std::pair{"model.layers.0.mlp.gate_proj.g_idx", false},
+                                     std::pair{"model.layers.0.mlp.up_proj.g_idx", !equal}}) {
+      const auto g = order(flip);
+      std::memcpy(shard.data() + base + at[name], g.data(), g.size() * sizeof(std::int32_t));
+    }
+    const auto source = dir_ / std::format("gptq-{}", equal);
+    Write(source / "config.json", config);
+    Write(source / "model.safetensors", shard);
+    auto checkpoint = ReadSafetensors(source);
+    ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+    auto plan = Normalize(std::move(*checkpoint), kFunded);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const auto written = WriteArtifact(*plan, Options(std::format("gptq-store-{}", equal)));
+    ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
+    const auto opened = artifact::Artifact::Open(written->path);
+    ASSERT_TRUE(opened) << opened.error().ToString();
+    std::vector<const artifact::Resource*> orders;
+    for (const auto& r : opened->resources())
+      if (r.part == format::PartRole::kInputOrder) orders.push_back(&r);
+    const std::string gate = "blk.0.ffn_gate.weight_input_order";
+    const std::string up = "blk.0.ffn_up.weight_input_order";
+    const auto gate_at = opened->FindResource(gate);
+    const auto up_at = opened->FindResource(up);
+    ASSERT_TRUE(gate_at && up_at);
+    if (equal) {
+      ASSERT_EQ(orders.size(), 1U);
+      EXPECT_EQ(*gate_at, *up_at);
+      EXPECT_EQ(orders[0]->name, gate);
+      EXPECT_EQ(orders[0]->roles, (std::vector<std::string>{gate, up}));
+      // The record's digest is the shared bytes': the order, little-endian U32.
+      std::vector<std::byte> bytes;
+      for (std::uint32_t i = 0; i < 64; ++i) {
+        const std::uint32_t v = i < 32 ? 2 * i : (2 * (i - 32)) + 1;  // K stably by group
+        for (std::uint32_t b = 0; b < 4; ++b) bytes.push_back(static_cast<std::byte>(v >> (8 * b)));
+      }
+      std::ifstream in(written->path / "manifest.json");
+      const std::string manifest{std::istreambuf_iterator<char>(in), {}};
+      EXPECT_NE(manifest.find(std::format(
+                    R"({{"kind":"dedupe-identical","resource":"{}","role":"{}","sha256":"{}"}})",
+                    gate, up, base::ToHex(base::Sha256().Update(bytes).Finish()))),
+                std::string::npos)
+          << manifest;
+    } else {
+      ASSERT_EQ(orders.size(), 2U);
+      EXPECT_NE(*gate_at, *up_at);
+      for (const auto* r : orders) EXPECT_EQ(r->roles.size(), 1U);
+    }
+    // The stored spec binds both weights' parts through the artifact's roles.
+    const auto stored = spec::StoredSpec(*opened);
+    ASSERT_TRUE(stored) << test_support::Failed(stored).value_or("");
+    EXPECT_EQ(*stored, plan->spec());
+    const auto artifact_source = spec::SourceOf(*opened);
+    ASSERT_TRUE(artifact_source) << test_support::Failed(artifact_source).value_or("");
+    EXPECT_TRUE(components::ValidateSpec(*stored, artifact_source->tensors));
+    if (!equal) continue;
+    // The alias's own route re-reads its g_idx: an up order that changed
+    // after planning (equal then) fails the write, never stores the gate's.
+    auto again = ReadSafetensors(source);
+    ASSERT_TRUE(again) << again.error().ToString();
+    auto replanned = Normalize(std::move(*again), kFunded);
+    ASSERT_TRUE(replanned) << replanned.error().ToString();
+    const auto flipped = order(true);
+    std::memcpy(shard.data() + base + at["model.layers.0.mlp.up_proj.g_idx"], flipped.data(),
+                flipped.size() * sizeof(std::int32_t));
+    Write(source / "model.safetensors", shard);
+    const auto changed = WriteArtifact(*replanned, Options("gptq-store-changed"));
+    ASSERT_FALSE(changed);
+    EXPECT_NE(changed.error().reason.find("g_idx changed"), std::string::npos)
+        << changed.error().ToString();
+  }
+}
 TEST_F(ImportWriterTest, BuildProvenanceDoesNotChangeIdentityOrWeakenReceipts) {
   auto plan = Plan();
   ASSERT_TRUE(plan);

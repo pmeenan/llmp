@@ -1,5 +1,8 @@
 {
  "artifacts": {
+  "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a": "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a",
+  "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07": "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07",
+  "3b4e4a8a8df0eb7022053ef0a87d2cd371243853b69b143defab17a31f0f54f0": "3b4e4a8a8df0eb7022053ef0a87d2cd371243853b69b143defab17a31f0f54f0",
   "00d77caf056c45b6fa05ebdbeff8b38da79d0556a2fd4f1b661e7e21ef9ed83a": "37ecc9d898575879199b42db97e5cdfd2ec0241f41f896c2f89b7bc6275843b7",
   "1040a0299a459e00ad0a77efd77bd319ac593986ba2c9ef29eb03d07ce97db42": "92337d4e37de0030644b9a29749172b7d040c7a66d2cf2efaf8973c43c3419ad",
   "1a0454dc363f665d58fe6cc92c28c96baa64ef23ff2dc4e54c07990e797f936a": "fbeac769d000469638c72ff8c5d2f0d048ba6f47ff3f11ea9dc1b7905ce5819a",
@@ -80,8 +83,11 @@
  },
  "format": "llmp-v1-ids",
  "image_note": "qwen-image is a v1 composition (llmp import of the diffusers pipeline, 2026-10-16): its key is the v0 composition's ID, and its components' keys their v0 artifacts'",
- "mlx_note": "qwen38-mlx, llama32-1b, qwen38-27b-q4_k_m (M3.5 F1), ornith-1.5-35b-a3b-q4_k_m (M3.5 F2), muse-glimmer-30b-q4_k_m (M3.5 F3), glm-4.7-flash-q8_0 (M3.5 F5), qwen38-27b-mtp-q4_0 (M3.5 P2a), qwen38-27b-dflash2-q4_0 (M3.5 P2b) qwen38-vision (M3.5 P3b-1b), clef-vision and clef-flash-vision (M3.5 P1c) phi35-q8_0 and commandr7b-q8_0 (M3.5 F9a), have no v0 artifact: their keys are their own v1 IDs",
+ "mlx_note": "qwen38-mlx, llama32-1b, qwen38-27b-q4_k_m (M3.5 F1), ornith-1.5-35b-a3b-q4_k_m (M3.5 F2), muse-glimmer-30b-q4_k_m (M3.5 F3), glm-4.7-flash-q8_0 (M3.5 F5), qwen38-27b-mtp-q4_0 (M3.5 P2a), qwen38-27b-dflash2-q4_0 (M3.5 P2b) qwen38-vision (M3.5 P3b-1b), clef-vision and clef-flash-vision (M3.5 P1c) phi35-q8_0 and commandr7b-q8_0 (M3.5 F9a), llama33-70b-awq, llama33-70b-gptq and llama33-70b-ct (M3.5 F11-4), have no v0 artifact: their keys are their own v1 IDs",
  "names": {
+  "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a": "llama33-70b-awq",
+  "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07": "llama33-70b-gptq",
+  "3b4e4a8a8df0eb7022053ef0a87d2cd371243853b69b143defab17a31f0f54f0": "llama33-70b-ct",
   "00d77caf056c45b6fa05ebdbeff8b38da79d0556a2fd4f1b661e7e21ef9ed83a": "qwen2-exl3-4.5",
   "1040a0299a459e00ad0a77efd77bd319ac593986ba2c9ef29eb03d07ce97db42": "gemma26-assistant",
   "1a0454dc363f665d58fe6cc92c28c96baa64ef23ff2dc4e54c07990e797f936a": "gemma31-vision-google",

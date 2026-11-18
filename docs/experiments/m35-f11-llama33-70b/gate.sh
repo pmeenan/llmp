@@ -17,6 +17,8 @@
 #   gate.sh prompts OUT               the corpus through the checkpoints' tokenizer (transformers in
 #                                     the vLLM image): BOS then the text's IDs -> OUT/ids.i32,
 #                                     OUT/prompts-short.json (1,024 IDs), OUT/prompts-depth.json (9,216)
+#                                     (PROMPTS_FROM=gptq: that checkpoint's tokenizer, the same
+#                                     tokenizer.json; default awq)
 #   gate.sh import FMT                llmp import of the staged checkpoint into $DATA/store
 #   gate.sh plans OUT ARTIFACT        one ~2K-token prefill's plan as the runtime reports it
 #                                     (`chat --debug-plans`) -> OUT/plans-ID.log
@@ -99,7 +101,7 @@ case "$mode" in
     echo "$corpus_sha  $corpus" | sha256sum --check --quiet
     sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,size=1g \
       -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -e HF_HUB_OFFLINE=1 \
-      -v "$out:/out" -v "$corpus:/corpus.txt:ro" -v "$(staged awq):/ckpt:ro" "$(img vllm image_id)" \
+      -v "$out:/out" -v "$corpus:/corpus.txt:ro" -v "$(staged "${PROMPTS_FROM:-awq}"):/ckpt:ro" "$(img vllm image_id)" \
       python3 -I -B -c '
 import json, struct, transformers
 tok = transformers.AutoTokenizer.from_pretrained("/ckpt")

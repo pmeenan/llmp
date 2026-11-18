@@ -1,0 +1,23 @@
+{
+  "slice": "F11-4 (lever F11-3b: one act-order input gather for a gate and up of equal order)",
+  "written": "2026-11-18, before the product-level and end-to-end runs it governs (none of lever B's runs had been made)",
+  "change": "at import, an act-order gate and up whose g_idx give the same input order store it once (alias role plus a dedupe-identical record); RunVectorGlu sees one order address and gathers once, the GLU reading one input",
+  "product_level": {
+    "run": "llmp_decode_templates --case actorder, spark-b --gpu, default reps and batches: actorder.vector_glu gate_up K8192 N28672 at rows 1 and 4, arm permuted_split.shared_order against permuted_split (two orders)",
+    "part": "the whole GLU call (gathers, input preparation and the GLU product), not the gather alone",
+    "rule": "paper-cut part: shared_order >= 1.05x permuted_split by medians with disjoint low-high ranges at rows 4 (the C4 cell) and not slower beyond its range at row 1"
+  },
+  "end_to_end": {
+    "formats": ["gptq", "ct"],
+    "cells": "m35-f11-3/run.sh batch (C1/C2/C4 decode, 1,024-token prompts, 128 tokens, 4 slots) and speed (8K prefill and decode, one slot)",
+    "arms": "new: this tree's spark-native runtime on the lever's re-import (llmp import --variant f11-3b); main: refbuild of main af693772 on the current shared-store artifact; 3 runs an arm, order new, main, main, new, new, main; page cache dropped before every server start",
+    "regression_bound": "no new cell's median below main's minimum by more than main's own run-to-run range (min to max)",
+    "win": "either every C1/C2/C4/8K-decode cell >= 1.05x main (landing on the end-to-end rule), or the product-level rule passes and no cell regresses (landing on the paper-cut rule)",
+    "quality": "bit-exact by construction (the gathered input is the same values in the same order; DecodeGpuTest ActOrderGluSharingOneOrderGathersOnce asserts bit equality with the two-gather GLU) plus every bench cell's greedy check"
+  },
+  "decision_tree": {
+    "A": "the end-to-end win rule or the paper-cut rule passes for both formats: land; re-import GPTQ and CT in place in the shared store, approvals pin the re-imported artifacts",
+    "B": "the product rule fails, or any end-to-end cell regresses beyond the bound: drop the lever (not landed), record the numbers in the README and plan.md F11b-3; approvals pin the current artifacts",
+    "C": "a greedy check fails in the new arm only: drop the lever and record it (a bit-exact change cannot differ: investigate as a bug, not a quality trade)"
+  }
+}

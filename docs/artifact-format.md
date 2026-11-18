@@ -1049,7 +1049,7 @@ accepted; artifacts must use the canonical identity above. What changes:
 | `experimental`, `layout` | `true`, and `{profile: "spark", profile_version: 1, file_alignment: 4096, chunk_bytes: 2097152, member_alignment: 256, container: "safetensors", byte_order: "little"}` (renamed from v0's `spark-v0` profile in M3.5 U2, D-121) |
 | `model` | `{architecture, container, expert_count}`: the architecture and expert count as v0's; `container` the reader the importer read the checkpoint with, one of `exl3`, `gguf`, `mlx` and `safetensors` (a table, not a pattern: a mapping's folds depend on the container, so one this build does not know is `schema`, never read as another). No representation families |
 | `source` | As v0, with safe UTF-8 plain filenames (no separators, dot entries or control characters), JSON-quoted |
-| `transformations` | v0's `dedupe-identical` (ties) and `expert-slice`, which must describe the index exactly; and `fold` / `source-fold` `{kind, fold, tensors}` and `relayout` `{kind, from, tensors}` (below). In canonical order by each record's canonical JSON |
+| `transformations` | v0's `dedupe-identical` (ties, and shared input orders below) and `expert-slice`, which must describe the index exactly; and `fold` / `source-fold` `{kind, fold, tensors}` and `relayout` `{kind, from, tensors}` (below). In canonical order by each record's canonical JSON |
 | `importer` | `{name, version, build, options_sha256}`: what made the artifact (text fields as v0's converter's; the SHA-256 of the options it ran with), so content and semantics determine the ID while the actual build remains provenance (D-120) |
 | `files` | As v0, plus at most one `spec.json` with role `spec` |
 
@@ -1188,6 +1188,23 @@ Rules, in place of v0's representation rules:
   `[matrix][stacked]` F32 values over every expert, are one resource with
   the stacked 3-D format and part `tensor_scale`, which v0 kept as one
   resource per stacked matrix.
+- **Shared input orders** (F11-3b). Act-order weights of one layer group
+  whose `input_order` parts are equal entry for entry, at one format (a
+  GPTQ or compressed-tensors checkpoint's gate and up, separate `g_idx`
+  tensors giving one order), store the order once: the tensor first by
+  name keeps the resource, each other's part is a tied alias role of it
+  with a `dedupe-identical` record (the digest of the shared bytes). The
+  importer proves equality by comparing the two orders it routes, never by
+  names, shapes or architecture; each alias's route still re-reads its own
+  `g_idx` and writes the same bytes over the shared range. Spec bindings
+  are unchanged (each weight names its own part), and the runtime binds
+  both to one extent, so a GLU product sees one address and gathers its
+  input once (kernels/decode/products.cc `RunVectorGlu`). Expert arrays,
+  row tables and folded or relaid-out outputs never share. Weights of
+  different shapes have different formats and keep their own (Llama 3.3
+  70B: q keeps its own; k and v share one, storage only, as they run as
+  separate products). The selected product's binding accepts two input
+  operands reading one stored range exactly (F11-4).
 - **Expert slices** are of any format of at most two dimensions (v0: a
   2-D GGML matrix); a source of the spec sees the array's format with the
   expert count as `ne[2]`.

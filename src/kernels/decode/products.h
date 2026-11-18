@@ -54,8 +54,9 @@
 // D-133) takes the caller's scratch: its product first gathers the input by
 // the weight's input order into it (an entry past K reads 0), then runs the
 // affine.split decoder over the same stored bytes (two launches; a GLU's
-// gate and up gather each by its own order, three). Permuted*Scratch give
-// the bytes, 16-byte aligned and apart from the input and output.
+// gate and up gather each by its own order, three, or once when both bind
+// one stored order, two). Permuted*Scratch give the bytes (the most a call
+// uses), 16-byte aligned and apart from the input and output.
 
 #ifndef LLMP_KERNELS_DECODE_PRODUCTS_H_
 #define LLMP_KERNELS_DECODE_PRODUCTS_H_

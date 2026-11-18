@@ -6,8 +6,10 @@
 # (../m35-f11-llama33-70b/gate.sh) and F1's harnesses. Timed modes and both nsys
 # captures run under `spark-job --gpu`; prep under `--shared`.
 #
-#   run.sh prep FMT             import the staged checkpoint into the host's shared store
-#                               (records the artifact ID in $data/artifact-FMT); FMT awq, gptq or ct
+#   run.sh prep FMT [VARIANT]   import the staged checkpoint into the host's shared store
+#                               (records the artifact ID in $data/artifact-FMT); FMT awq, gptq or ct;
+#                               with VARIANT, `llmp import --variant VARIANT` (an import A/B,
+#                               F11-4), recorded in $data/artifact-FMT-new: the new arm's artifact
 #   run.sh ids                  gate.sh prompts into $data/qg (ids.i32)
 #   run.sh batch ARM FMT OUT    bench.py batch (1,024-token prompts, 128 tokens, cells 1,2,4,
 #                               slots 4) -> OUT/bench.json; ARM new, main or vllm
@@ -40,7 +42,9 @@ runtime_of() {
     *) echo "unknown arm $1" >&2; return 2 ;;
   esac
 }
-artifact_of() { cat "$data/artifact-$1"; }
+artifact_of() {  # FMT [ARM]: the arm's own import if one is recorded (F11-4), else the format's
+  if [[ -n "${2:-}" && -s "$data/artifact-$1-$2" ]]; then cat "$data/artifact-$1-$2"; else cat "$data/artifact-$1"; fi
+}
 staged() {
   case "$1" in
     awq) echo "$models/casperhansen/llama-3.3-70b-instruct-awq@64d25562" ;;
@@ -87,12 +91,13 @@ bench_args() {
 mode="${1:?mode}"
 case "$mode" in
   prep)
-    fmt="${2:?FMT}"
+    fmt="${2:?FMT}" variant="${3:-}" suffix="" extra=()
+    [[ -n "$variant" ]] && suffix="-new" extra=(--variant "$variant")
     mkdir -m 700 -p "$data"
-    log="$data/import-$fmt.log"
-    "$repo/build/spark-native/src/cli/llmp" import "$(staged "$fmt")" --store "$store" 2>&1 | tee "$log"
-    grep -oE '[0-9a-f]{64}' "$log" | tail -1 > "$data/artifact-$fmt"
-    echo "artifact $(cat "$data/artifact-$fmt")" ;;
+    log="$data/import-$fmt$suffix.log"
+    "$repo/build/spark-native/src/cli/llmp" import "$(staged "$fmt")" --store "$store" "${extra[@]}" 2>&1 | tee "$log"
+    grep -oE '[0-9a-f]{64}' "$log" | tail -1 > "$data/artifact-$fmt$suffix"
+    echo "artifact $(cat "$data/artifact-$fmt$suffix")" ;;
   ids)
     mkdir -m 700 -p "$qg"
     "$gate" prompts "$qg" ;;
@@ -129,7 +134,7 @@ case "$mode" in
       for _ in $(seq 600); do [[ "$(sudo -n docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" == true ]] || break; sleep 1; done
       report="$out/vllm"
     else
-      runtime="$(runtime_of "$arm")" artifact="$(artifact_of "$fmt")"
+      runtime="$(runtime_of "$arm")" artifact="$(artifact_of "$fmt" "$arm")"
       drop "$store/$artifact" "$(dirname "$(dirname "$(dirname "$runtime")")")" "$repo/build/spark-native"
       if [[ "$mode" == nsys ]]; then
         wrapper="$out/llmp-runtime-nsys"

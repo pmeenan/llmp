@@ -1213,7 +1213,8 @@ void Fp8Scaled(Bench& b) {
 // kernel, against affine.split on the same codes, scales and zero points read with x gathered
 // by the order on the host (so both compute the same sums in the same order); GPTQ's 4-bit,
 // group 128, F16 scales and zero points, Llama 3.3 70B's shapes, 4 rotating copies, each copy
-// (and each GLU weight) its own order. The GLU arms are timed only: split reads one x for
+// (and each GLU weight) its own order; the GLU also with its up bound to the gate's stored order
+// (F11-3b's shared input orders: one gather). The GLU arms are timed only: split reads one x for
 // both weights, so their outputs differ (DecodeGpuTest checks the mixed-order GLU).
 // docs/experiments/m35-f11b2-permuted-products/bounds.json registers the bound.
 void ActOrder(Bench& b, bool probe) {
@@ -1265,6 +1266,15 @@ void ActOrder(Bench& b, bool probe) {
           {sp[0], sp[1], sp[2],
            decode::DevicePart{.role = PartRole::kInputOrder, .address = order_d, .bytes = k * 4}});
     }
+    // A GLU's up bound to its gate's stored order (the importer's shared input orders,
+    // docs/artifact-format.md): its own codes and scales, the gate's order part.
+    std::vector<std::array<decode::DevicePart, 4>> shared_parts;
+    if (s.glu) {
+      for (std::size_t c = 0; c < kCopies; ++c) {
+        shared_parts.push_back(permuted_parts[(2 * c) + 1]);
+        shared_parts.back()[3] = permuted_parts[2 * c][3];
+      }
+    }
     for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}, std::int64_t{512}}) {
       if (!b.RowsEnabled(rows) || (probe && rows != 512)) continue;
       if (s.glu && rows > 16) continue;  // the GLU template is decode-shaped
@@ -1292,14 +1302,17 @@ void ActOrder(Bench& b, bool probe) {
       // the product, as one call's launches.
       void* scratch = Pointer<void>(b.Allocate(decode::PermutedGluScratch(k, r64)));
       const std::uint64_t scratch_bytes = decode::PermutedGluScratch(k, r64);
-      const auto arm = [&](bool perm) {
+      const auto arm = [&](bool perm, bool shared = false) {
         float* y = perm ? y1 : y0;
-        return b.Ours([&, perm, y](void* stream, std::size_t r) -> Status {
+        return b.Ours([&, perm, shared, y](void* stream, std::size_t r) -> Status {
           const std::size_t c = r % kCopies;
           const float* in = perm ? x : xg[c];
           if (s.glu) {
+            const decode::Weight up =
+                shared ? decode::Weight{.format = permuted, .parts = shared_parts[c]}
+                       : weight(perm, (2 * c) + 1);
             return decode::RunVectorGlu({.gate = weight(perm, 2 * c),
-                                         .up = weight(perm, (2 * c) + 1),
+                                         .up = up,
                                          .outputs = n,
                                          .glu = {.kind = ir::GluKind::kSwiGlu},
                                          .x = in,
@@ -1325,10 +1338,15 @@ void ActOrder(Bench& b, bool probe) {
         });
       };
       const std::string tmpl = s.glu ? "vector_glu" : (rows <= 16 ? "vector" : "matrix");
+      std::vector<std::string> names = {std::format("llmp.decode.{}.affine.split", tmpl),
+                                        std::format("llmp.decode.{}.affine.permuted_split", tmpl)};
+      std::vector<Bench::Replay> arms = {arm(false), arm(true)};
+      if (s.glu) {  // F11-3b: one gather for a gate and up of one stored order
+        names.push_back("llmp.decode.vector_glu.affine.permuted_split.shared_order");
+        arms.push_back(arm(true, true));
+      }
       b.Report(std::format("actorder.{}", tmpl), std::format("{} K{} N{}", s.name, s.k, s.n), rows,
-               {std::format("llmp.decode.{}.affine.split", tmpl),
-                std::format("llmp.decode.{}.affine.permuted_split", tmpl)},
-               {arm(false), arm(true)}, s.glu ? nullptr : y0, s.glu ? nullptr : y1,
+               names, arms, s.glu ? nullptr : y0, s.glu ? nullptr : y1,
                static_cast<std::size_t>(out * r64), 1e-6);
     }
   }

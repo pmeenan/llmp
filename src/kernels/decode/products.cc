@@ -576,7 +576,12 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   DecoderId g = *DecoderOf(p.gate.format);
   DecoderId u = *DecoderOf(p.up.format);
   // Act-order weights read their own gathered input (each its own order):
-  // the gate's in the scratch's first half, the up's in its second.
+  // the gate's in the scratch's first half, the up's in its second. A gate
+  // and up bound to one stored input order (the importer stored identical
+  // orders once, docs/artifact-format.md "Shared input orders") read one
+  // gathered input: the same address holds the same order, so the up's
+  // gather would repeat the gate's, and the GLU reads x once (prepares one
+  // input) as for an unpermuted pair.
   const bool gate_permuted = g == DecoderId::kAffinePermuted;
   const bool up_permuted = u == DecoderId::kAffinePermuted;
   if (gate_permuted) g = DecoderId::kAffineSplit;
@@ -598,10 +603,12 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
       return ok;
     auto* half = static_cast<float*>(p.scratch);
     if (auto ok = GatherInput(*gate, p.x, p.rows, p.x_stride, half, stream); !ok) return ok;
-    auto* second = half + (p.rows * gate->k);
-    if (auto ok = GatherInput(*up, p.x, p.rows, p.x_stride, second, stream); !ok) return ok;
-    gx = half;
-    ux = second;
+    gx = ux = half;
+    if (up->input_order != gate->input_order) {
+      auto* second = half + (p.rows * gate->k);
+      if (auto ok = GatherInput(*up, p.x, p.rows, p.x_stride, second, stream); !ok) return ok;
+      ux = second;
+    }
     x_stride = gate->k;
   }
   Args a;

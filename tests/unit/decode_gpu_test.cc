@@ -1498,6 +1498,78 @@ TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
   }
 }
 
+// Act-order gate and up weights bound to one stored input order (the
+// importer's shared input orders, docs/artifact-format.md): the GLU gathers
+// x once and reads it as one input. Every vector path, row count and K
+// form is within the GLU's bound and bit for bit the two-gather GLU's over
+// two copies of the same order (two addresses: each weight gathers its own).
+TEST_F(DecodeGpuTest, ActOrderGluSharingOneOrderGathersOnce) {
+  for (const std::uint64_t k : {std::uint64_t{256 + 32}, std::uint64_t{2048}}) {
+    for (const bool zero_point : {false, true}) {
+      const DecoderId id = DecoderId::kAffinePermuted;
+      const HostWeight gate_host = MakeWeight(id, k, kN, 1, rng_, true, 2, 128, 128, zero_point);
+      HostWeight up_host = MakeWeight(id, k, kN, 1, rng_, true, 2, 128, 128, zero_point);
+      // The up's order is the gate's (its own codes and scales).
+      for (std::size_t i = 0; i < up_host.roles.size(); ++i)
+        if (up_host.roles[i] == PartRole::kInputOrder)
+          for (std::size_t j = 0; j < gate_host.roles.size(); ++j)
+            if (gate_host.roles[j] == PartRole::kInputOrder) up_host.bytes[i] = gate_host.bytes[j];
+      const auto gate = Upload(gate_host);
+      const auto up = Upload(up_host);  // its own copy of the order: two gathers
+      decode::Weight shared = up->weight();
+      std::vector<decode::DevicePart> shared_parts = up->parts;
+      for (auto& part : shared_parts)
+        if (part.role == PartRole::kInputOrder)
+          for (const auto& g : gate->parts)
+            if (g.role == PartRole::kInputOrder) part = g;
+      shared.parts = shared_parts;
+      constexpr std::uint64_t kGateFirst = 4;
+      constexpr std::uint64_t kUpFirst = 10;
+      constexpr std::uint64_t kGluOutputs = 100;
+      const ir::GluParams glu{.kind = ir::GluKind::kSwiGlu};
+      for (const auto path :
+           {decode::VectorPath::kAuto, decode::VectorPath::kTiles, decode::VectorPath::kF32}) {
+        for (const std::uint64_t rows : kVectorRows) {
+          const std::string what = std::format("k {} zero point {} path {} rows {}", k, zero_point,
+                                               static_cast<int>(path), rows);
+          SCOPED_TRACE(what);
+          const Inputs x = MakeInputs(rows, k, rng_);
+          const std::uint64_t y_stride = kGluOutputs + 2;
+          const auto run = [&](const decode::Weight& up_weight) {
+            const Buffer y(rows * y_stride * sizeof(float));
+            const decode::GluProduct p{.gate = gate->weight(),
+                                       .gate_first = kGateFirst,
+                                       .up = up_weight,
+                                       .up_first = kUpFirst,
+                                       .outputs = kGluOutputs,
+                                       .glu = glu,
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = y.as<float>(),
+                                       .y_stride = y_stride,
+                                       .scratch = gate->scratch_ptr(),
+                                       .scratch_bytes = gate->scratch_bytes,
+                                       .vector_path = path};
+            const auto ran = decode::RunVectorGlu(p, nullptr);
+            EXPECT_TRUE(ran.has_value()) << ran.error();
+            return y.Get<float>();
+          };
+          const std::vector<float> once = run(shared);
+          const std::vector<float> twice = run(up->weight());
+          ExpectGlu(once, y_stride, x, *gate, kGateFirst, id, *up, kUpFirst, id, kGluOutputs, glu,
+                    what);
+          for (std::uint64_t r = 0; r < rows; ++r)
+            for (std::uint64_t j = 0; j < kGluOutputs; ++j)
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(once[(r * y_stride) + j]),
+                        std::bit_cast<std::uint32_t>(twice[(r * y_stride) + j]))
+                  << "row " << r << " output " << j;
+        }
+      }
+    }
+  }
+}
+
 // The affine vector_glu products on tensor cores (F11-2b; VectorPath::kTiles
 // at this size): separate gate and up weights (act-order ones each with its
 // own order), every group size and element, the GLU within its bound and
@@ -2828,7 +2900,8 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
                              .scratch_bytes = w->scratch_bytes};
     };
     // An act-order weight's product is its input gather and the split kernel
-    // (a GLU's two gathers and the kernel), every one a kernel node.
+    // (a GLU's gate and up of one stored order gather once; of two orders,
+    // twice), every one a kernel node.
     const bool permuted = id == DecoderId::kAffinePermuted;
     const auto check = [&](std::string_view what, const auto& run, std::size_t floats,
                            std::size_t permuted_kernels = 2) {
@@ -2868,7 +2941,28 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
                                        .scratch_bytes = w->scratch_bytes},
                                       s);
         },
-        2 * (kN / 2), 3);
+        2 * (kN / 2), 2);
+    if (permuted) {
+      const auto up = Upload(MakeWeight(id, k, kN, 1, rng_));  // its own order
+      check(
+          "vector_glu_two_orders",
+          [&](decode::Stream s, float* y) {
+            return decode::RunVectorGlu({.gate = w->weight(),
+                                         .gate_first = 0,
+                                         .up = up->weight(),
+                                         .up_first = kN / 2,
+                                         .outputs = kN / 2,
+                                         .x = x2.device->as<float>(),
+                                         .rows = 2,
+                                         .x_stride = x2.stride,
+                                         .y = y,
+                                         .y_stride = kN / 2,
+                                         .scratch = w->scratch_ptr(),
+                                         .scratch_bytes = w->scratch_bytes},
+                                        s);
+          },
+          2 * (kN / 2), 3);
+    }
     const decode::Operand op = decode::OperandOf(w->weight()).value();
     const Buffer table(std::vector<decode::Operand>{op, op});
     const Worklist work = WorklistOf({Iota(37), {0, 1, 2}}, {0, 37});
@@ -3490,6 +3584,94 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
       EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
     }
   }
+  const auto fence = execution->Record(stream).value();
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_TRUE(execution->Release(fence));
+  launch.reset();
+  EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
+// The selected GLU binds a gate and up whose input-order parts are one
+// stored range (the importer's shared input orders, docs/artifact-format.md):
+// two operands reading one range exactly are not an overlap, and the run is
+// bit for bit the run over two copies of the same order (F11-4: the graph's
+// binding refused it, "selected product operand ranges overlap").
+TEST_F(DecodeGpuTest, SelectedGluBindsOneSharedInputOrder) {
+  namespace kg = llmp::kernels::ggml;
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  auto source = decode::ProductsSelectedSource().value();
+  auto launch = source->Launch(0, *execution, stream, {}).value();
+  constexpr std::uint64_t k = 256 + 32, rows = 3;
+  const auto x = MakeInputs(rows, k, rng_);
+  std::size_t ran = 0;
+  for (const auto& impl : source->Implementations()) {
+    const auto declaration = decode::Bind(impl);
+    if (!declaration || declaration->tmpl != decode::Template::kVectorGlu ||
+        declaration->gate != DecoderId::kAffinePermuted ||
+        declaration->up != DecoderId::kAffinePermuted)
+      continue;
+    SCOPED_TRACE(impl.name);
+    const HostWeight gate_host =
+        MakeWeight(DecoderId::kAffinePermuted, k, kN, 1, rng_, true, 2, 128, 128, true);
+    HostWeight up_host =
+        MakeWeight(DecoderId::kAffinePermuted, k, kN, 1, rng_, true, 2, 128, 128, true);
+    for (std::size_t i = 0; i < up_host.roles.size(); ++i)
+      if (up_host.roles[i] == PartRole::kInputOrder)
+        for (std::size_t j = 0; j < gate_host.roles.size(); ++j)
+          if (gate_host.roles[j] == PartRole::kInputOrder) up_host.bytes[i] = gate_host.bytes[j];
+    const auto gate = Upload(gate_host);
+    const auto up = Upload(up_host);  // its own copy of the order
+    DeviceWeight shared;
+    shared.format = up->format;
+    shared.parts = up->parts;
+    for (auto& part : shared.parts)
+      if (part.role == PartRole::kInputOrder)
+        for (const auto& g : gate->parts)
+          if (g.role == PartRole::kInputOrder) part = g;
+    const auto run = [&](const DeviceWeight& up_weight) {
+      auto arena = kg::TensorArena::Create(16).value();
+      auto input = SelectedActivation(arena, ir::ShapeOf({k, rows}), Encoding::kF32, GGML_TYPE_F32,
+                                      x.device->as<void>());
+      input.desc.nb = {4, x.stride * 4, x.stride * rows * 4, x.stride * rows * 4};
+      std::ranges::copy(input.desc.nb, kg::TensorOf(input.tensor)->nb);
+      Buffer y(kN * rows * sizeof(float));
+      std::array outputs{SelectedActivation(arena, ir::ShapeOf({kN, rows}), Encoding::kF32,
+                                            GGML_TYPE_F32, y.as<void>())};
+      const std::array inputs{SelectedWeight(arena, *gate), SelectedWeight(arena, up_weight),
+                              input};
+      ir::Node node;
+      node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
+      node.nsrc = 3;
+      node.nout = 1;
+      node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+      auto call = source->Lower(impl, node, inputs, outputs);
+      EXPECT_TRUE(call) << Failed(call)->detail;
+      if (!call) return std::vector<float>{};
+      const std::uint64_t bytes = (*call)->scratch_bytes();
+      Buffer scratch(std::max<std::uint64_t>(bytes, 16));
+      auto bound = (*call)->Bind(
+          impl, *launch,
+          {.base = bytes == 0 ? 0 : reinterpret_cast<std::uintptr_t>(scratch.as<void>()),
+           .bytes = bytes});
+      EXPECT_TRUE(bound) << Failed(bound)->detail;
+      if (!bound) return std::vector<float>{};
+      EXPECT_TRUE((*bound)->Run(native));
+      EXPECT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+      return y.Get<float>();
+    };
+    const auto once = run(shared);
+    const auto twice = run(*up);
+    ASSERT_EQ(once.size(), kN * rows);
+    ASSERT_EQ(twice.size(), kN * rows);
+    for (std::size_t i = 0; i < once.size(); ++i)
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(once[i]), std::bit_cast<std::uint32_t>(twice[i]))
+          << "output " << i;
+    ++ran;
+  }
+  EXPECT_GE(ran, 1U);
   const auto fence = execution->Record(stream).value();
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
   ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);

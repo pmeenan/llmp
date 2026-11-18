@@ -393,6 +393,10 @@ struct Layout {
   std::vector<artifact::AppliedFold> folds{};
   std::vector<artifact::AppliedFold> source_folds{};
   std::vector<artifact::Relayout> relayouts{};
+  // Shared input orders (SharedInputOrders): each canonical tensor's tied
+  // aliases, sorted by name, and the SHA-256 of the bytes they share.
+  std::vector<std::vector<std::uint32_t>> aliases{};
+  std::vector<base::Sha256Digest> alias_sha256{};
   std::uint32_t experts = 0;
 };
 struct GroupKey {
@@ -628,6 +632,77 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
   });
   return {};
 }
+// Shared input orders (docs/artifact-format.md): act-order weights of one
+// group whose input orders (format::PartRole::kInputOrder) are equal entry
+// for entry, at one format, store the order once. The tensor first by name
+// keeps it; each other is a tied alias of that resource (a
+// dedupe-identical record), so every weight binding it reads one extent,
+// which the selected GLU product sees as one address (kernels/decode/
+// products.cc RunVectorGlu gathers its input once). Equality is the two
+// routes' whole outputs compared, never names, shapes or architectures.
+// An alias's route still runs, re-checking its own g_idx against the
+// order, and writes the same bytes over the shared range. Outputs that a
+// fold or relayout record names, expert arrays and row tables never share.
+void SharedInputOrders(const PublicationView& plan,
+                       const std::map<GroupKey, std::vector<std::uint32_t>>& batches, Layout& out) {
+  const auto& tensors = plan.canonical().tensors;
+  out.aliases.assign(tensors.size(), {});
+  out.alias_sha256.assign(tensors.size(), {});
+  if (plan.parts == nullptr) return;
+  const std::size_t bound = tensors.size() - std::min(tensors.size(), plan.generated.size());
+  if (plan.bindings.size() != bound) return;  // Transfers refuses it
+  std::map<std::pair<std::uint32_t, format::PartRole>, std::uint32_t> tensor_of;
+  for (std::uint32_t i = 0; i < bound; ++i)
+    tensor_of.emplace(std::pair(plan.bindings[i].output, plan.bindings[i].part), i);
+  std::set<std::uint32_t> folded;
+  for (const auto& receipt : plan.planned_folds)
+    folded.insert(receipt.outputs.begin(), receipt.outputs.end());
+  std::vector<const std::vector<std::uint32_t>*> order(tensors.size(), nullptr);
+  std::vector<std::uint32_t> routes(tensors.size(), 0);
+  for (const auto& member : plan.parts->members()) {
+    const auto at = tensor_of.find({member.output, member.part});
+    if (at == tensor_of.end()) continue;
+    const auto ti = at->second;
+    ++routes[ti];
+    const auto* entries = member.route.input_order();
+    const auto& t = tensors[ti];
+    const auto parts = format::PartsOf(t.format);
+    const auto part = parts ? parts->Find(t.part) : std::nullopt;
+    if (entries == nullptr || t.part != format::PartRole::kInputOrder || t.experts ||
+        member.destination != 0 || !part ||
+        member.route.output_bytes() != entries->size() * sizeof(std::uint32_t) ||
+        part->bytes != member.route.output_bytes() || folded.contains(member.output) ||
+        member.output >= plan.parts->outputs().size() ||
+        plan.parts->outputs()[member.output].relayout_from)
+      continue;
+    order[ti] = entries;
+  }
+  for (const auto& [key, indices] : batches) {
+    if (key.order == 0) continue;  // a table's parts are row-paged groups of their own
+    std::vector<std::uint32_t> named = indices;
+    std::ranges::sort(named, [&](auto a, auto b) { return tensors[a].name < tensors[b].name; });
+    std::vector<std::uint32_t> kept;
+    for (const auto i : named) {
+      if (order[i] == nullptr || routes[i] != 1) continue;
+      const auto same = std::ranges::find_if(kept, [&](auto c) {
+        return tensors[c].format == tensors[i].format && *order[c] == *order[i] &&
+               out.aliases[c].size() < artifact::kMaxAliases;
+      });
+      if (same == kept.end()) {
+        kept.push_back(i);
+        continue;
+      }
+      if (out.aliases[*same].empty()) {
+        std::vector<std::byte> bytes(order[*same]->size() * sizeof(std::uint32_t));
+        for (std::size_t e = 0; e < order[*same]->size(); ++e)
+          for (std::size_t b = 0; b < 4; ++b)
+            bytes[(4 * e) + b] = static_cast<std::byte>((*order[*same])[e] >> (8U * b));
+        out.alias_sha256[*same] = base::Sha256().Update(bytes).Finish();
+      }
+      out.aliases[*same].push_back(i);  // in name order
+    }
+  }
+}
 std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t funding) {
   const auto& tensors = plan.canonical().tensors;
   if (tensors.empty() || tensors.size() > artifact::kMaxEntries ||
@@ -811,6 +886,10 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     batches[found->second].push_back(static_cast<std::uint32_t>(i));
   }
   Layout out{.metadata_bytes = bound};
+  SharedInputOrders(plan, batches, out);
+  std::vector<bool> aliased(tensors.size(), false);
+  for (const auto& list : out.aliases)
+    for (const auto a : list) aliased[a] = true;
   std::uint64_t total = 0, next_chunk = 0;
   for (auto& [key, indices] : batches) {
     std::ranges::sort(indices, [&](auto a, auto b) { return tensors[a].name < tensors[b].name; });
@@ -841,6 +920,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
               .layer = key.order == 2 ? std::optional(key.layer) : std::nullopt,
               .expert = expert};
       for (auto i : members) {
+        if (aliased[i]) continue;  // stored as its canonical tensor's resource
         const auto& t = tensors[i];
         auto format = t.format;
         if (expert) {
@@ -922,6 +1002,9 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       at = target + m.bytes;
       const auto begin = m.expert ? *m.expert * m.bytes : 0;
       out.destinations.push_back({m.tensor, g.shard, begin, begin + m.bytes, target});
+      // A shared input order's aliases write the same bytes to the same range.
+      for (const auto a : out.aliases[m.tensor])
+        out.destinations.push_back({a, g.shard, 0, m.bytes, target});
     }
     pad(g.offset + g.stored);
   }
@@ -1310,6 +1393,16 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
       std::string format;
       artifact::AppendFormatJson(m.format, format);
       if (!m.expert) {
+        std::vector<std::string> roles{Q(tensor.name)};
+        for (const auto a : layout->aliases[m.tensor]) {
+          const auto& alias = plan.canonical().tensors[a].name;
+          roles.push_back(Q(alias));
+          transformations.push_back(
+              O({{"kind", Q("dedupe-identical")},
+                 {"resource", Q(tensor.name)},
+                 {"role", Q(alias)},
+                 {"sha256", Q(base::ToHex(layout->alias_sha256[m.tensor]))}}));
+        }
         std::map<std::string, std::string> r{{"bytes", N(m.bytes)},
                                              {"format", format},
                                              {"group", N(gi)},
@@ -1317,7 +1410,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                                              {"offset", N(m.offset)},
                                              {"part", Q(format::PartRoleName(tensor.part))},
                                              {"readable_bytes", N(m.readable)},
-                                             {"roles", A({Q(tensor.name)})}};
+                                             {"roles", A(roles)}};
         if (g.kind == "table" && RowTable(m.format, tensor.part)) r.emplace("access", Q("rows"));
         resources.push_back(O(std::move(r)));
       } else if (*m.expert == 0) {

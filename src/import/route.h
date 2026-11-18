@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "import/checkpoint.h"
 #include "import/transforms.h"
@@ -158,6 +159,14 @@ class PartRoutePlan {
   // The least workspace Start accepts (above).
   std::uint64_t workspace_bytes() const;
   format::Encoding source_encoding() const { return source_encoding_; }
+  // An input-order route's whole output (format::PartRole::kInputOrder,
+  // D-133): the K entries it writes as little-endian U32 once its g_idx
+  // re-reads to this same order; null for every other route.
+  const std::vector<std::uint32_t>* input_order() const {
+    return affine_pack_ && affine_pack_->kind == AffinePackKind::kInputOrder
+               ? affine_pack_->input_order.get()
+               : nullptr;
+  }
 
  private:
   PartRoutePlan() = default;

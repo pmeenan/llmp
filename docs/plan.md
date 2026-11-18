@@ -701,7 +701,7 @@ D1, D2 and T9 landed; details in the audit above):
       early EXL3 0.0.1 with no `mcg`/`mul1`), Q8_1 and Q8_K (no checkpoint ships them).
 - [ ] **F11** (part 1 done 2026-11-13, [report](experiments/m35-f11-llama33-70b/README.md)):
       Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors import and run on
-      the dense decoder; none is approved in `approvals.cc` or served. Quality against vLLM (v0.33.0 for AWQ; the pre-#54809 build for
+      the dense decoder; since F11-4 (2026-11-18, [report](experiments/m35-f11-4/README.md)) all three are approved in `approvals.cc` and served (10,240 context, four owners: the gates' envelope). Quality against vLLM (v0.33.0 for AWQ; the pre-#54809 build for
       act-order, RE-072) and an FP32 truth of the same weights: GPTQ and compressed-tensors
       pass (native is 3–4× closer to the truth than BF16 vLLM); since F11-2a
       (2026-11-14, [report](experiments/m35-f11-2a/README.md)) AWQ passes too (short
@@ -747,8 +747,8 @@ D1, D2 and T9 landed; details in the audit above):
       compressed-tensors 20.83 tok/s, 0.939/0.921/0.923 of vLLM's 22.71/22.57/22.57
       (D-085 needs 0.909), every decode cell 1.01x to 1.05x main, prefill unchanged, greedy
       checks pass. With quality (above) and C1/C2/8K already passing, every gate of the
-      three formats has now passed; owed before they are served: their `approvals.cc`
-      entries (receipts, inventories, spec digests). Qwen3.8 MLX (its products split too) is
+      three formats has now passed; F11-4 added their `approvals.cc` entries (receipts,
+      inventories, spec digests; ApprovalsModels passes on spark-b), so they are served. Qwen3.8 MLX (its products split too) is
       neutral: C1/C2 1.00x, C4 1.01x, 8K 1.00x of main (4 runs an arm; one unexplained 34 s
       stall in one new C4 run, not recurring in three more).
       Before it, F11-2b
@@ -798,6 +798,12 @@ D1, D2 and T9 landed; details in the audit above):
       index alias with a `dedupe-identical` record, found by comparing the orders at import),
       so the GLU gathers once and reads one input (~58 us a layer on the GB10 at rows 4,
       unmeasured end to end; needs a re-import). q/k/v have different N and stay apart.
+      *F11-4 (2026-11-18, [report](experiments/m35-f11-4/README.md)): (b) landed for gate/up.*
+      The act-order GLU at 4 rows is 1.105x (2,533 to 2,293 us, disjoint); end to end GPTQ and
+      compressed-tensors C4 +2.0% (21.28/21.23 tok/s, 0.943/0.941 of vLLM), no cell below main;
+      GPTQ and compressed-tensors re-imported in place (IDs unchanged). k and v share their
+      stored order too (storage only). The selected product's binding now accepts two inputs
+      reading one stored range. Still open: (a) and (c).
 - [x] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
       the template interpreter (Muse's `reasoning_strength`;
       docs/client-api-baseline.md); the GGUF-embedded Muse template is canonical

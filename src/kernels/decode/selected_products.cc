@@ -113,6 +113,12 @@ std::expected<void, Failure> Disjoint(std::span<const TensorRef> all) {
       // remains illegal even when it reuses the exact same descriptor.
       if (all[i] == all[j] && i + 1 != all.size()) continue;
       const auto other = all[j].facts();
+      // So is one stored range read exactly by two input operands (a gate
+      // and up bound to one shared input order, docs/artifact-format.md
+      // "Shared input orders"): inputs are only read. The output (last)
+      // never shares, and a partial overlap stays illegal.
+      if (i + 1 != all.size() && AddressOf(t) == AddressOf(other) && t.bytes == other.bytes)
+        continue;
       if (AddressOf(t) < AddressOf(other) + other.bytes &&
           AddressOf(other) < AddressOf(t) + t.bytes)
         return Reject("selected product operand ranges overlap");
@@ -483,8 +489,9 @@ class Call final : public SelectedCall {
       const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
       return (1 + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
     }
-    // An act-order product gathers first (a GLU's gate and up each); an
-    // affine decode product may prepare its input first (F11-2d).
+    // An act-order product gathers first (a GLU's gate and up each, or
+    // once for a shared order: the most); an affine decode product may
+    // prepare its input first (F11-2d).
     const std::uint64_t each =
         (!permuted() ? 1 : (std::holds_alternative<GluGeometry>(geometry_) ? 3 : 2)) +
         (affine_vector() ? 1 : 0);
