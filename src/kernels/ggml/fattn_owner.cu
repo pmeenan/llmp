@@ -11,6 +11,7 @@
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_kernel.cuh"
 #include "kernels/ggml/fattn_owner_partial_kernel.cuh"
+#include "kernels/ggml/fattn_owner_range.cuh"
 #include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {
@@ -121,14 +122,16 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in,
                                                       ggml_cuda_info().devices[ctx.device].cc);
   const int kvtiles = (cells + batch - 1) / batch;
   const auto blocks = static_cast<unsigned>(plan.original.blocks);
+  // The visible range of each (owner, query tile) in KV batches, packed in
+  // the original case's one int a tile (fattn_owner_range.cuh).
   maximum.alloc(static_cast<std::size_t>(query_tiles * owners));
   const ggml_cuda_kernel_launch_params mask_launch(
-      dim3(static_cast<unsigned>(query_tiles), static_cast<unsigned>(owners), 1),
-      dim3(FATTN_KQ_STRIDE / 2, 1, 1), 0, stream);
-  ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<Columns>, mask_launch,
-                          static_cast<const half2*>(in.mask->data), maximum.ptr,
-                          cells / FATTN_KQ_STRIDE, in.mask->nb[1] / sizeof(half2),
-                          in.mask->nb[3] / sizeof(half2));
+      dim3(static_cast<unsigned>(query_tiles), static_cast<unsigned>(owners), 1), dim3(32, 1, 1), 0,
+      stream);
+  ggml_cuda_kernel_launch(llmp_fattn_owner::owner_mask_range<Columns>, mask_launch,
+                          static_cast<const half2*>(in.mask->data), maximum.ptr, cells, batch,
+                          static_cast<std::int64_t>(in.mask->nb[1] / sizeof(half2)),
+                          static_cast<std::int64_t>(in.mask->nb[3] / sizeof(half2)));
   CUDA_CHECK(cudaGetLastError());
   if (tiles % plan.original.blocks != 0)
     metadata.alloc(std::size_t(blocks) * Columns * Group * (2 + D / 2));

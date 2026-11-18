@@ -358,10 +358,21 @@ D1, D2 and T9 landed; details in the audit above):
       products); an F32-input GEMM/GEMV built and reverted (never selected:
       `trellis_products` shares one conversion per input). Same-session ExLlamaV3 ratios: Muse
       0.93x at 8K and 0.93-0.95x at C1/C2/C4 after 1K, Gemma 4 31B 0.93x at 8K, 0.94x C1.
-      **Open:** Gemma 4 31B at C2 0.906x and C4 0.891x of ExLlamaV3 (C1 0.94x); next
-      (rule 13): an nsys census of ExLlamaV3 and ours on g31 at C2/C4, diffed per op and
-      kernel (its `MultiLinear` k/v pairing, its GEMM tile and grid per product, its
-      attention and norm launches), closing each difference generically. Also left: the
+      *D2f-1e (2026-11-17, [report](experiments/m35-d2f1e/README.md)):* ExLlamaV3's
+      per-kernel census (torch.profiler inside its container; nsys drops its records on the
+      GB10) put the C4 gap in attention (4.1 ms of 8.6), not the products (1.5). The owner-root
+      decode kernel read the whole 1,280-cell aligned span for a 1,024-cell window; a
+      visible-range pre-pass (`owner_mask_range`, 64-cell granules, head and tail) makes it
+      read 1,088-1,152: sliding owner kernel 1.15-1.17x, global 1.15-1.18x a layer; g31 C2
+      0.919-0.922x and C4 0.921-0.929x of ExLlamaV3 (3 jobs an arm; C1 0.93x, unchanged),
+      E4B Q8_0 C2 0.99-1.00x. Bit-identical (hidden cells add 0; sinks kept on hidden dst-writing blocks).
+      **Open:** per-shape EXL3 product plans (ExLlamaV3 autotunes tile and grid: 16x16x512
+      at 42-46 blocks is 1.04-1.15x on gate/up, 42-44 blocks 1.02-1.07x on down; about 2 ms
+      of a 54.5 ms g31 step, to be screened on Muse mul1 and Gemma 4 26B-A4B before a rule);
+      the 421 BF16-to-F32 norm converts a dense-EXL3 step (1.2 ms; the import widening never
+      reached the dense dialects, dropped); EXL3 products in graphs (1.3 ms of gaps a step);
+      ExLlamaV3's attention is still about 2 ms a step ahead at C4 (reads at 32-cell
+      granularity, 250 GB/s). Also left: the
       k/v pair in one launch (about 0.2 ms a Muse token); the F32 input conversions
       (Muse 209 a step, 0.43 ms: let `trellis_products` leave plain F32-output products
       to an F32-input GEMM/GEMV and measure); the rule

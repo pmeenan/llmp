@@ -1798,3 +1798,30 @@ GB10, Llama 3.3 70B's shape: 4.02x (2 x 1,152 cells), 3.45x (4 x 1,152), 1.11x (
 tensor-core kernel). One query head a column (GQA 4, 7) loses on the RTX 3080 Ti (0.25x to
 0.61x), so those shapes keep their own attention. End to end, C4 +2.1% (AWQ) and +2.2%
 (GPTQ). Open lever: a 4-head owner tile for GQA 4 (Llama 3.x 8B, Llama 3.2). [Report](experiments/m35-attnseg/README.md)
+
+### Owner-root decode attention reads only the visible range — 2026-11-17 (D2f-1e)
+
+Gemma 4 31B EXL3's batched decode was 0.89-0.91x of ExLlamaV3 at C2/C4 after two rounds of
+screens. ExLlamaV3's per-kernel census (torch.profiler inside its container works where nsys
+drops its records on the GB10; `exl3_ops.py`) put the C4 gap in attention (4.1 ms of 8.6 ms a
+step), small kernels (1.5), products (1.5) and host gaps (1.3). The owner MMA kernel took 363 us
+a sliding layer at C4 against 283 us on the bench at the same 1,024 visible cells: it read the
+whole 1,280-cell aligned mask span, because GGML's `flash_attn_mask_to_KV_max` trims only the
+tail at 256-cell granularity while the live window at position 1,024 + g is [g, 1,024 + g).
+
+- **A one-warp pre-pass finds each (owner, query tile)'s first and last live KV batch**
+  (`owner_mask_range`, 64 cells for D256/D512 at 8 columns, 32 granules a round by ballot),
+  packed into the one int a tile the original case already drew; the owner kernel starts each
+  tile at the first live batch and stops after the last; a block whose whole share is hidden
+  writes the all-masked partial, except the block that writes dst with sinks, which scores one
+  hidden batch so its sink term is kept. Generic: every owner-root launch (sliding windows,
+  chunked rings, global layers' padded tails). Hidden cells add exp(-inf) = 0: outputs unchanged.
+- **Result (GB10, g31, after 1,024 tokens):** sliding owner kernel 184 to 159 us (C2) and 365 to
+  312 us (C4) a layer; global 104 to 88 and 199 to 173; step 1.016x (C2) and 1.039x (C4); g31
+  C2 0.919-0.922x and C4 0.921-0.929x of ExLlamaV3 (gate 0.909; 3 jobs an arm); Gemma 4 E4B Q8_0
+  C2 0.99-1.00x. The pre-pass itself costs 7.8 us a layer (0.46 ms a step): a paper cut left open.
+- **Open:** ExLlamaV3's attention is still about 2 ms a step ahead at C4 (its Triton split
+  kernel reads [w_lo, total) at 32-cell granularity at about 250 GB/s); per-shape EXL3 product
+  plans (`d2f1e-screen2`: 16x16x512 at 42-46 blocks 1.04-1.15x on gate/up, 42-44 blocks
+  1.02-1.07x on down, about 2 ms a step); the norm converts (1.2 ms); product graphs (1.3 ms).
+  [Report](experiments/m35-d2f1e/README.md)

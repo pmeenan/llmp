@@ -1,0 +1,37 @@
+{
+  "format": "llmp-d2f1e-prereg/1",
+  "name": "D2f-1e: Gemma 4 31B EXL3 (mcg 3.0) batched decode against ExLlamaV3",
+  "written": "2026-11-17, after the discovery censuses and the owner decode-columns screen, before any end-to-end speed or quality run of the change; round 3 (the owner range pre-pass) added 2026-11-17 after the in-model owner-kernel reads were explained and before its runs",
+  "discovery": {
+    "ours": "nsys census after 1,024 tokens (run.sh nsys-c, d2f1e-nsys4/6): step 67.5/73.1/83.8 ms at C1/C2/C4; EXL3 products 54.3 flat; sliding attention 5.94 (vec 81 us + combine 20 us + Q convert 18 us a layer) / 9.20 (owner MMA 184 us) / 18.17 ms (363 us); 421 BF16-to-F32 norm-scale conversions a step, 1.2 ms of kernel time; C2 with owner_attention disabled (per-request vec) 72.5 ms against 73.1.",
+    "exllamav3": "Source read (v1.6.6 container): decode attention is its BC graph path, per layer one CUDA graph of Q/K/V EXL3 products, fused head norm + RoPE, cache append, an AOT Triton split-K paged kernel (grid bsz*kvh x splits, about 2 x SMs CTAs, the GQA group packed as MMA rows, the sliding window range only) and a combine, then o_proj; norm weights are converted to FP16 at load. nsys (eager and graphed, CUPTI flush flags) records only 10 kernel records of its process on the GB10: no per-kernel census. Its step deltas (63.4/67.0/75.2 ms) put a request's marginal cost at 3.6-4.1 ms against our 5.5-5.6 ms.",
+    "owner_columns_screen": "llmp_owner_attention_bench, Gemma 4 sliding shape (D256, 32 heads, GQA 2, 1,024 visible cells), C2/C4, decode tile columns 4 (current), 8, 16 (34 KB smem, 96 blocks), 32; 3 rounds x 7 samples. GB10: 4 columns best or tied everywhere (C2 118-128 us, C4 276-283 us = 228-256 GB/s, near the products' bandwidth); RTX 3080 Ti: 4 columns best everywhere (55/86 us). No occupancy change is taken.",
+    "round3": "The in-model owner kernel (C4 363 us a layer against 283 us on the bench at 1,024 visible cells) reads the whole 1,280-cell aligned mask span: GGML's flash_attn_mask_to_KV_max trims only the tail, at 256-cell granularity, while the live window at position 1,024+g is [g, 1,024+g): 283 x 1,280 / 1,024 = 354 us, so the gap is the cells read, not clocks or L2. ExLlamaV3's split kernel reads only [w_lo, total) at 32-cell granularity (triton_paged.py). Its per-module CUDA-event census (exl3_ops.py) is recorded in the README."
+  },
+  "change": [
+    "Owner-root decode attention reads only each (owner, query tile)'s visible KV range: a one-warp pre-pass (fattn_owner_range.cuh, owner_mask_range) finds the first and last live granule of the kernel's KV batch (64 cells for D256/D512) in the mask rows; the owner kernel starts each tile at the first live granule and stops after the last (KV_min beside GGML's KV_max). Blocks whose whole share is hidden write the all-masked partial (empty_owner_tile). Bit-identical: hidden cells add exp(-inf) = 0 to every sum. Generic: every owner-root launch (sliding windows, chunked rings, padded tails of global layers).",
+    "The norm-scale widening (WeightRole::widen_to_f32) is dropped from this slice: bit-exact but its end-to-end effect on g31 was inside noise and dense EXL3/GGUF dialects never reached it; left as an open lead (421 BF16-to-F32 converts, 1.2 ms of kernel time a g31 step)."
+  ],
+  "arms": {
+    "main": "the refbuild of main d806e2c7 (tools/refbuild, spark-native) on the shared-store g31 artifact (stable ID 08e9bc6d...)",
+    "new": "this tree (rebased on d806e2c7), spark-native, same artifact",
+    "exl3": "ExLlamaV3 v1.6.6 (run.sh exl3-speed) on the same checkpoint and IDs"
+  },
+  "speed": {
+    "cells": "g31 C1/C2/C4 decode after 1,024-token prompts (run.sh batch, 128 generated, 3 repeats a job), arms main, new, new, main on spark, exclusive, cache dropped before each arm; ExLlamaV3 3 repeats per concurrency in the same session.",
+    "part": "nsys census (run.sh nsys-c) at C2 and C4: the owner kernel's time a sliding layer against main's 184 / 363 us, expected 1,280 -> about 1,088 cells read (>= 1.10x); the pre-pass must cost under 5 us a layer; C1 (the vector kernel, which already skips hidden cells) unchanged within noise.",
+    "regression": "No new cell slower than main beyond main's own min-max range (C1 included).",
+    "gain": "Speed-only change (owner, 2026-11-15): it must be >= 1.05x at C2 or C4 end to end, or its part >= 1.05x with no end-to-end cell outside main's range (paper-cut rule, owner 2026-11-16); otherwise it is reverted.",
+    "comparator": "D-085: new tok/s >= 0.909 x ExLlamaV3's per cell, both arms 3 repeats reported as ranges. A failing cell stays open with its number.",
+    "others": "One other owner-root model with sliding windows (Gemma 3 4B GGUF or Gemma 4 E4B, whichever artifact the shared store holds) at C2 after 1,024 tokens, new against main: within main's range or faster."
+  },
+  "quality": {
+    "rule": "Bit-identical kernel outputs are claimed: the owner-root unit tests (GgmlExtOpsTest *Owner*, fp64 oracles with sliding masks) pass, and prompts-short.json teacher-forced against ExLlamaV3 (new build, 1-row steps) gives mean |dNLL| <= main's + 0.001 (equal expected)."
+  },
+  "decision_tree": [
+    "Unit tests pass, part >= 1.05x, no cell regresses -> land; comparator cells pass or stay open with their numbers.",
+    "Any owner test fails or the quality score moves -> a bug in the range pre-pass or the empty-partial path; fix and re-run the tests before any speed run.",
+    "Part < 1.05x or a cell regresses beyond main's range -> revert the pre-pass; record the census.",
+    "Comparator still short at C2/C4 after this -> next lever is the EXL3 products (ExLlamaV3 autotunes tile and grid per shape; d2f1e-screen2's per-plan times say how much a tuned grid gains), then graphs for the products."
+  ]
+}

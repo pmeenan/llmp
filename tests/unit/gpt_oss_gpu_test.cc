@@ -557,6 +557,11 @@ TEST(GptOssAttentionGpuTest, OwnerRootsTakeSinks) {
     bool bounded = false;  // owners' caches narrower than the mask (bounded roots)
     std::uint32_t window;
     float scale;
+    // Positions near the start of a 4,096-cell mask: the hidden tail covers
+    // most KV batches, so the blocks that write a tile's output (several a
+    // tile, unbounded plan) find their whole share hidden and must still
+    // carry the sinks (D2f-1e's visible-range pre-pass).
+    bool early = false;
   };
   std::vector<Case> cases;
   for (const std::uint64_t owners : {2ULL, 3ULL, 4ULL})
@@ -566,6 +571,9 @@ TEST(GptOssAttentionGpuTest, OwnerRootsTakeSinks) {
           cases.push_back({owners, cells, false, window, scale});
   for (const std::uint32_t window : {0U, 128U})
     for (const float scale : {1.0F, 4.0F}) cases.push_back({4, 4096, true, window, scale});
+  for (const std::uint64_t owners : {2ULL, 4ULL})
+    for (const std::uint32_t window : {0U, 128U})
+      cases.push_back({owners, 4096, false, window, 1.0F, true});
   // Amendment 5: per draw, the owner's worst and RMS over the worse
   // tensor-core tiling's, with the sinks and with them dropped (against the
   // sink-free truth): {on worst, on RMS, off worst, off RMS}.
@@ -585,7 +593,8 @@ TEST(GptOssAttentionGpuTest, OwnerRootsTakeSinks) {
       std::vector<std::uint64_t> pos(n);
       std::vector<std::uint64_t> width(n, cells);
       if (t.bounded) width = {4096, 3840, 1024, 256};
-      for (std::uint64_t o = 0; o < n; ++o) pos[o] = width[o] - 1 - (37 * o);
+      for (std::uint64_t o = 0; o < n; ++o)
+        pos[o] = t.early ? 40 + 37 * o : width[o] - 1 - (37 * o);
       const auto qv = values(kHead * kHeads * n, t.scale * 0.125F);
       std::vector<std::vector<float>> kv(n), vv(n);
       for (std::uint64_t o = 0; o < n; ++o) {
