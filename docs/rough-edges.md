@@ -28,6 +28,19 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-079: A `unit` test that launches on the real device fails under `mise run test` but passes run directly  (2026-11-17, status: worked-around, slice unitgpu)
+
+Workstation, `native` test preset. The no-GPU presets run with
+`LD_LIBRARY_PATH=build/<preset>/cuda-stub`, a stub libcuda, so
+`providers::QueryDeviceFacts` finds no device and `Launch` refuses ("selected
+products device or persistent workspace differs"). Run directly, the binary
+sees the RTX 3080 Ti and passes. Two `DecodeSelectedProducts` I16 cases hit
+it. Expected: a `unit` test needs no device. Fix: name such cases
+`<Suite>GpuTest` and register them with the `gpu;gpu-discrete` labels and
+`RESOURCE_LOCK llmp_gpu` (as m35_qualification_test does); run them with
+`mise run test -- native --gpu`. A test that fails only under ctest: check
+the stub first.
+
 ## RE-078: A window ring sized by the prefill chunk made decode slower as the chunk grew  (2026-11-16, status: worked-around, slice RingW)
 
 Spark, Gemma 4 26B-A4B (and every plain sliding-window model: Gemma 2/3/4,

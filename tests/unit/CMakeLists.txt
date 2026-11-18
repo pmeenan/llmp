@@ -1474,7 +1474,13 @@ if(LLMP_CUDA)
   target_link_libraries(decode_selected_products_test PRIVATE llmp_ggml_kernels llmp_decode_selected
                                                              llmp_fake_providers llmp_planner)
   llmp_cublas_runpath(decode_selected_products_test)
-  llmp_gtest(decode_selected_products_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+  # The *GpuTest cases launch on the real device (QueryDeviceFacts), which the
+  # no-GPU test presets hide behind the CUDA stub (RE-079).
+  llmp_gtest(decode_selected_products_test TEST_PREFIX unit. TEST_FILTER "-*GpuTest.*"
+             PROPERTIES LABELS unit)
+  gtest_discover_tests(decode_selected_products_test DISCOVERY_MODE PRE_TEST TEST_PREFIX gpu.
+                       TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete"
+                       RESOURCE_LOCK llmp_gpu)
   add_executable(routed_component_gpu_test routed_component_gpu_test.cc)
   target_link_libraries(routed_component_gpu_test PRIVATE llmp_ggml_kernels llmp_decode_selected llmp_engine
                                                          llmp_runner_kernels

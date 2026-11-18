@@ -1258,7 +1258,7 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsMismatchedRowRanges) {
   EXPECT_FALSE(call.has_value());
 }
 
-TEST(DecodeSelectedProducts, I16ExplicitArithmeticPaysTwoLaunchesAndBindsCheckedWorkspace) {
+TEST(DecodeSelectedProductsGpuTest, I16ExplicitArithmeticPaysTwoLaunchesAndBindsCheckedWorkspace) {
   const auto source = de::ProductsSelectedSource().value();
   const auto implementations = source->Implementations();
   const auto at = std::ranges::find(implementations, "llmp.decode.vector_i16.q8_0.ggml_blocks",
@@ -1320,7 +1320,7 @@ TEST(DecodeSelectedProducts, I16ExplicitArithmeticPaysTwoLaunchesAndBindsChecked
   EXPECT_TRUE(execution.Release(*fence));
   EXPECT_TRUE(execution.DestroyStream(*stream));
 }
-TEST(DecodeSelectedProducts, ExplicitI16PreparedActivationBindsCurrentPaidStorage) {
+TEST(DecodeSelectedProductsGpuTest, ExplicitI16PreparedActivationBindsCurrentPaidStorage) {
   const auto prep_source = de::I16PrepareSelectedSource().value();
   const auto dot_source = de::ProductsSelectedSource().value();
   for (const bool prepare : {true, false}) {
