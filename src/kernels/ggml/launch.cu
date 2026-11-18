@@ -263,6 +263,7 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
     lane_delay_cycles_ = std::strtoull(env, nullptr, 10);
   }
   ApplyMmqDiagnosticEnvironment();
+  ApplyMoeGemvDiagnosticEnvironment();
   ConfigureMmqDevice(device);
 }
 

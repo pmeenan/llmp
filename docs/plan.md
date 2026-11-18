@@ -2256,7 +2256,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         main): Qwen3.8 C1 27.6 vs 27.3, Llama 3.3 70B NVFP4 C4 15.57 vs 11.04 (1.41x). Open
         (scheduled until served): C4 (0.80 of vLLM; expert-major routed GEMV from 2 tokens), C2
         margin, 8K prefill (0.57; GQA-5 prefill attention, shared activation quantization) ([F7d
-        report](experiments/m35-f7d-llama4-nvfp4-batched/README.md)).
+        report](experiments/m35-f7d-llama4-nvfp4-batched/README.md)). F7e (2026-11-18): the routed GEMV takes its
+        expert-major form below 5 tokens where independent routings repeat at least 8% of expert reads
+        (Scout's 4-token waves); C4 39.4-40.2 (main 37.3-37.4, vLLM 46.5-46.8: 0.94 of the line),
+        C2 28.4-28.8 (line 27.9), 8K prefill 1758-1779 (0.63); narrower W4A4 GEMM tiles lost. Still
+        open: C4 (weight scale atoms at import 3.3 ms, merged q/k/v and gate/up quantization, owner
+        attention), 8K prefill (an FA2-class D128 prefill kernel: vLLM runs FA2) ([F7e
+        report](experiments/m35-f7e-llama4-nvfp4-small-m/README.md)).
       - [ ] **F8 Mistral Small 4 119B** (text decoder, 2026-11-18): `mistral4` on the shared
         MLA and MoE components, with the Llama 4 query scale (checkpoint-stated only, so the
         published GGUFs serve up to 8,192 with a named-cause refusal past it) and Mistral's plain

@@ -115,6 +115,14 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
           "LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP is 0 (upstream's tile order) or a column group of "
           "1-65535 tiles");
   }
+  if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
+    std::uint32_t parsed = 0;
+    // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).
+    if (!Number(*tokens, std::uint32_t{0}, std::uint32_t{17}, parsed))
+      return Error(
+          "LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS is 0 (the measured default) or the first token "
+          "count, 1-17, that takes llmp.moe.gemv's expert-major form");
+  }
   return {};
 }
 

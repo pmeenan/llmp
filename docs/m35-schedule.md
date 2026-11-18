@@ -124,7 +124,7 @@ plan routes to the owner although rule 3 would not.
 | F9c | Rotated Hadamard Bonsai-2 (`prism.hadamard.*`) instead of refusing | M | F | new IR/kernel op; after F9b | no | opus |
 | F9d | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes | no | opus |
 | F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | opus |
-| F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692 landed; F7d open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | opus |
+| F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692, F7d c7db71b5 landed; F7e open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | opus |
 | F8 | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 pack after D2f; EAGLE after EAGLE3-f/P2c | no | opus |
 | F11 | Llama 3.3 70B AWQ (+GPTQ after F11b) vs vLLM; Nemotron 3 Super 120B NVFP4 vs vLLM (Mamba2 SSD from C3) | L (2×M-L) | F, X | F11b for GPTQ; vLLM reference containers | no | opus |
 | F12 | MLX affine: serve-qualify Qwen3.8 Flash Next MLX (and 27B MLX) against TensorFold, same format | M | F, X | TensorFold pin stays until exit re-pin | no | sonnet runs, opus |
@@ -155,7 +155,7 @@ AGENTS.md rule 11: "not served" is never an outcome; each row is open until serv
 Sources checked 2026-11-16: model-support.md, plan.md, `src/runtime/approvals.cc`, the NAS catalog
 (Present rows), `git log`. Rows above marked done landed since 2026-11-12; so did IC-8 to IC-12,
 StepGap (f1a85aa4), AttnSeg (da93ea77), SelfArt-2 and P3b-1a/1b (plan text had them "in review").
-Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7d; D2f-2d is parked on RingW.
+Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on RingW.
 "Appr." = no `approvals.cc` entry. "New" = plan item added by INV (plan.md "Unserved-inventory items").
 
 | Model x format / feature | Missing (numbers) | Plan item | Active | Blocker |

@@ -17,7 +17,7 @@
 //   BF16-product bounds;
 // - decode's vector products (activations quantized to 8 bits as MMVQ
 //   quantizes them) are within upstream's quantized bound (5e-4) of the
-//   FP64 product, and a wave's expert-major form (5 to 16 tokens) is the
+//   FP64 product, and a wave's expert-major form (2 to 16 tokens) is the
 //   per-slot form bit for bit.
 
 #include <cuda_runtime.h>
@@ -814,7 +814,13 @@ TEST_F(Qwen38MoeTest, ExpertMajorProductsMatchTheirPerSlotProducts) {
                     moe::ExpertLayout::gate_up_codes(), l.gate_up_scales()),
         kg::MoeGemv(c(), experts, act, ids, kDownRows, 0, kWidth, l.down_codes(), l.down_scales())};
   };
-  for (const std::int64_t t : {5, 8, 12, 16}) {
+  // The per-slot form forced for the parts (17: never expert-major), the
+  // expert-major form for the whole wave (2: from 2 tokens; F7e's policy
+  // also takes it below 5 tokens when the routings share enough reads).
+  struct Restore {
+    ~Restore() { kg::SetMoeGemvMajorTokensOverride(0); }
+  } restore;
+  for (const std::int64_t t : {2, 3, 4, 5, 8, 12, 16}) {
     const std::string what = "tokens " + std::to_string(t);
     const auto x_h = Normal(61 + t, static_cast<std::size_t>(kWidth * t), 1.0f);
     const auto act_h = Normal(62 + t, static_cast<std::size_t>(kFfn * kUsed * t), 1.0f);
@@ -824,8 +830,10 @@ TEST_F(Qwen38MoeTest, ExpertMajorProductsMatchTheirPerSlotProducts) {
       routes[static_cast<std::size_t>(r * kUsed)] = 5;
       routes[static_cast<std::size_t>((r * kUsed) + 6)] = 5;
     }
+    // Inside the wave's t · kUsed slots (at 2 tokens, 18).
+    const std::int64_t second = std::min((2 * kUsed) + 4, (t * kUsed) - 2);
     const std::vector<std::size_t> outside = {static_cast<std::size_t>(kUsed + 3),
-                                              static_cast<std::size_t>((2 * kUsed) + 4),
+                                              static_cast<std::size_t>(second),
                                               static_cast<std::size_t>((t * kUsed) - 1)};
     routes[outside[0]] = kExperts;
     routes[outside[1]] = -1;
@@ -834,6 +842,8 @@ TEST_F(Qwen38MoeTest, ExpertMajorProductsMatchTheirPerSlotProducts) {
     ggml_tensor* act = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kFfn, kUsed, t), act_h);
     ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), routes);
     const auto whole = build(x, act, ids);
+    kg::SetMoeGemvMajorTokensOverride(2);
+    Run(std::vector<ggml_tensor*>(whole.begin(), whole.end()));
     std::vector<ggml_tensor*> outputs(whole.begin(), whole.end());
     for (std::int64_t first = 0; first < t; first += kChunk) {
       const std::int64_t n = std::min(kChunk, t - first);
@@ -847,7 +857,9 @@ TEST_F(Qwen38MoeTest, ExpertMajorProductsMatchTheirPerSlotProducts) {
           Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, n), slice(routes, kUsed)));
       outputs.insert(outputs.end(), part.begin(), part.end());
     }
-    Run(outputs);
+    kg::SetMoeGemvMajorTokensOverride(17);
+    Run(std::vector<ggml_tensor*>(outputs.begin() + static_cast<std::ptrdiff_t>(whole.size()),
+                                  outputs.end()));
     for (std::size_t form = 0; form < whole.size(); ++form) {
       const auto got = Download(whole[form]);
       const auto per_slot = static_cast<std::size_t>(whole[form]->ne[0]);

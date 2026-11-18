@@ -125,6 +125,17 @@ void ApplyMmqDiagnosticEnvironment();
 void SetMmqColumnGroupOverride(int group);
 int MmqColumnGroupOverride();
 
+// LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS, a matched A/B switch like the MMQ
+// one above, not configuration: N in 1..17 makes llmp.moe.gemv take its
+// expert-major form from N tokens (17: never), 0 the measured policy
+// (llmp_moe.cu MoeGemvExpertMajor).
+// ApplyMoeGemvDiagnosticEnvironment reads it once per process
+// (LaunchContext's constructor) and aborts on a value that does not parse.
+// Set/MoeGemvMajorTokensOverride are for tests and benchmarks.
+void ApplyMoeGemvDiagnosticEnvironment();
+void SetMoeGemvMajorTokensOverride(int tokens);
+int MoeGemvMajorTokensOverride();
+
 // Upstream's fused quantized gate/up product (ggml-cuda.cu:3950-3975,
 // ggml_cuda_should_fuse_mul_mat_vec_q at 1794-1820): one
 // ggml_cuda_mul_mat_vec_q over the up product's weights and activations,

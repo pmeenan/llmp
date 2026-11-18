@@ -2252,7 +2252,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   D-085), against F7b's native 502 / 13.59 / 13.9 / 19.7 / 24.7. F7d (2026-11-17, spark, vLLM
   same day): C4 36.9-37.5 (vLLM 46.2-46.6, fail), C2 27.7-28.4 (29.6-30.5, at the line), C1 and
   8K decode pass, 8K prefill 1745-1761 (2894-3064, fail): still open
-  ([F7d report](experiments/m35-f7d-llama4-nvfp4-batched/README.md)). Vision tower:
+  ([F7d report](experiments/m35-f7d-llama4-nvfp4-batched/README.md)). F7e (2026-11-18, spark-b,
+  vLLM same day): C4 39.4-40.2 (vLLM 46.5-46.8, fail at 0.94 of the line), C2 28.4-28.8 (29.7-30.7,
+  pass), 8K prefill 1758-1779 (2938-3110, fail): still open
+  ([F7e report](experiments/m35-f7e-llama4-nvfp4-small-m/README.md)). Vision tower:
   P3b-2. [F7a report](experiments/m35-f7-llama4-scout/README.md),
   [F7b report](experiments/m35-f7b-llama4-nvfp4/README.md).
 

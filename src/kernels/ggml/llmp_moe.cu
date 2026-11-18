@@ -19,11 +19,18 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <expected>
 #include <format>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "base/bytes.h"
@@ -33,6 +40,7 @@
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/nvfp4_cutlass.h"
+#include "kernels/ggml/ops_ext.h"
 #include "vecdotq.cuh"
 
 namespace llmp::kernels::ggml {
@@ -682,12 +690,36 @@ __global__ void __launch_bounds__(256) Gemv(GemvArgs a) {
 // the same 8-bit quantization of x, dot products, scales and warp sums.
 constexpr int kMatched = 8;
 
-// Whether `tokens` take the expert-major form: more than one request's
-// verify rows (a wave's shared product). Within one request's rows L2
-// already serves the repeated experts, and the per-slot form is as fast
-// (C2 screen on GB10: +7.0% shared-wave throughput, −0.6% solo, outputs
-// identical).
-constexpr bool MoeGemvExpertMajor(std::int64_t tokens) { return tokens > 4; }
+// Whether a wave of `tokens` tokens, each choosing `used` of `experts`,
+// takes the expert-major form: more than one request's verify rows (a
+// wave's shared product; within one request's rows L2 already serves the
+// repeated experts, and the per-slot form is as fast: C2 screen on GB10,
+// +7.0% shared-wave throughput, -0.6% solo, outputs identical), or fewer
+// tokens whose independent routings are expected to share enough expert
+// reads: 1 - E[distinct experts] / (used * tokens), the reads the form
+// saves, at least kMoeGemvSharedReads. F7e (GB10, decode tok/s, two runs
+// an arm, disjoint): Scout's 1 of 16 at 4 tokens (9.0%) gains 1.07x, at 3
+// (6.1%) 1.025x and at 2 (3.1%) loses 0.975x; Qwen3.8 Flash Next's 10 of
+// 512 at 4 (2.9%) is unchanged and at 3 (1.9%) loses 0.98x.
+// The 8% cut is calibrated on those two shapes (top-1 of 16 the only one
+// past it); it ignores expert size and the leader scan's cost in
+// used * tokens, so a new shape that crosses it is measured before relying
+// on it (no other NVFP4 MoE in model-support.md does at 4 tokens or fewer).
+constexpr std::int64_t kMoeGemvExpertMajorTokens = 5;
+constexpr double kMoeGemvSharedReads = 0.08;
+// LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS (ops_ext.h): 0 this policy.
+int moe_gemv_major_tokens_override = 0;
+double MoeGemvSharedReads(std::int64_t experts, std::int64_t used, std::int64_t tokens) {
+  if (experts <= 0 || used <= 0 || used > experts || tokens <= 1) return 0.0;
+  const double e = static_cast<double>(experts);
+  const double miss = std::pow(1.0 - (static_cast<double>(used) / e), static_cast<double>(tokens));
+  return 1.0 - (e * (1.0 - miss) / static_cast<double>(used * tokens));
+}
+bool MoeGemvExpertMajor(std::int64_t experts, std::int64_t used, std::int64_t tokens) {
+  if (const int forced = moe_gemv_major_tokens_override; forced > 0) return tokens >= forced;
+  return tokens >= kMoeGemvExpertMajorTokens ||
+         MoeGemvSharedReads(experts, used, tokens) >= kMoeGemvSharedReads;
+}
 
 template <bool kGlu, int kTiles>
 __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
@@ -1139,7 +1171,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
     const dim3 grid(static_cast<unsigned>((node->ne[0] + per_block - 1) / per_block),
                     static_cast<unsigned>(ids->ne[0] * ids->ne[1]));
     const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, context.stream());
-    if (MoeGemvExpertMajor(ids->ne[1])) {
+    if (MoeGemvExpertMajor(w->ne[1], ids->ne[0], ids->ne[1])) {
       // Several output tiles a block, one leader scan for them all: the
       // SwiGLU (gate/up) form 4, the down projection 8 (C4 HTTP profiles on
       // GB10, a layer: 588 -> 544 and 458 -> 312 us).
@@ -1158,6 +1190,30 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
     } else {
       ggml_cuda_kernel_launch(Gemv<false>, params, a);
     }
+  });
+}
+
+void SetMoeGemvMajorTokensOverride(int tokens) { moe_gemv_major_tokens_override = tokens; }
+
+int MoeGemvMajorTokensOverride() { return moe_gemv_major_tokens_override; }
+
+void ApplyMoeGemvDiagnosticEnvironment() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): once, before this process's first launch
+    const char* text = std::getenv("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS");
+    if (text == nullptr) return;
+    int tokens = 0;
+    const std::string_view view(text);
+    const auto parsed = std::from_chars(view.data(), view.data() + view.size(), tokens);
+    if (view.empty() || parsed.ec != std::errc{} || parsed.ptr != view.data() + view.size() ||
+        tokens < 0 || tokens > static_cast<int>(kMoeGemvWaveTokens) + 1) {
+      // A mistyped A/B arm must not silently run the default form.
+      std::fprintf(stderr, "LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS='%s' is 0 (the policy) or 1-%d\n",
+                   text, static_cast<int>(kMoeGemvWaveTokens) + 1);
+      std::abort();
+    }
+    moe_gemv_major_tokens_override = tokens;
   });
 }
 

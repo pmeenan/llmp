@@ -1,0 +1,29 @@
+{
+ "format": "llmp-f7e-prereg/1",
+ "name": "Llama 4 Scout NVFP4: the W4A4 GEMM's CTA tile at few rows, and the routed GEMV's expert-major threshold",
+ "written": "2026-11-18, before any run of this tree; after reading vLLM v0.33.0's source in its image (FlashInfer mm_fp4 cutlass on sm_12x, default tactic 128x128x256 data-parallel, merged QKV with one input scale; FA2 attention on sm_12x) and the F7c/F7d records",
+ "levers": {
+  "tile": "llmp.nvfp4.gemm.cutlass takes a 128 x N x 256 CTA tile, N 128, 64 or 32 (nvfp4::ChooseTileN): within one 128-row M tile, the widest N whose tile count reaches the multiprocessors (48 on GB10), else 32; past 128 rows 128 as before. Arithmetic per output is unchanged (the same K loop a tile), so quality carries from F7c.",
+  "expert_major": "llmp.moe.gemv's expert-major form from N tokens instead of 5, by LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS (an A/B switch only). Expected small: with top-1 of 16 (Scout) and top-10 of 512 (Qwen3.8), four independent requests rarely share an expert, and F7d's C4/C1 routed time (58.4/16.1 = 3.63) already matches the expected distinct experts (3.64)."
+ },
+ "part": {
+  "bench": "llmp_decode_templates --case nvfp4_tiles on spark-native, GB10, 7 batches: each forced tile against 128 at rows 1-512 on Scout's and Llama 3.3 70B's 8 linear shapes, weights rotated past 96 MiB, outputs compared (relative RMS <= 1e-6)",
+  "bound": "where ChooseTileN picks a narrower tile, it must be >= 1.05x the 128 tile with disjoint ranges (speed-feature rule); a cell where it is not moves the policy back to 128 for that band before any end-to-end run (the policy is rewritten from the measured cells, recorded here as an amendment)"
+ },
+ "end_to_end": {
+  "cells": "F7d's: Scout C1/C2/C4 aggregate decode (bench.py batch, prompt 1024, gen 128) and 8K prefill/decode (speed, depth 8192, gen 128, 3 repeats, warmup); regression cells Llama 3.3 70B NVFP4 75ad562e C4 and Qwen3.8 Flash Next 3d39c092 C1",
+  "arms": "this tree and main's refbuild (c7db71b5), spark-native, alternated n,m,m,n, page cache dropped before every server start, one --gpu job; vLLM v0.33.0 the same day for Scout (v,v between the native arms)",
+  "bounds": "tile: no cell below main beyond main's run-to-run range; C2/C4 are expected to gain (the k/v products at N 1024 run on 8 of 48 multiprocessors at 128). Served: every Scout cell >= vLLM's best run / 1.10 (D-085). expert_major: adopted from 2 (or 3) tokens only if its Scout or Qwen3.8 C2/C4 cell gains beyond both arms' ranges and no cell regresses; otherwise the threshold stays 5 and the measurement is recorded.",
+  "decision": "all Scout cells pass: served. Otherwise the tile change lands under the paper-cut rule if its part passes and no cell regresses, with the remaining per-cell gap recorded."
+ },
+ "amendments": [
+  {
+   "written": "2026-11-18, after the part run f7e-tiles1 (tiles.json) and before any end-to-end run of the tile policy",
+   "tile": "every narrower tile lost at every measured row count on K5120 N5120 (0.37x-0.79x below 64 rows) and was even on K5120 N1024 (1.01x-1.04x, overlapping ranges): the lever fails its part bound; the code is reverted and only tiles.json is kept."
+  },
+  {
+   "written": "2026-11-18, after the expert-major A/Bs f7e-g1 (forced from 2 tokens: Scout C2 0.975x, C4 1.07x) and f7e-g2 (forced from 3: Scout C3 1.025x; Qwen3.8 C3 0.98x, C4 1.00x), before the confirmation run f7e-fin",
+   "expert_major": "a single token threshold cannot pass (2 loses Scout C2; 3 loses Qwen3.8 C3), so the policy becomes shape-keyed: expert-major from 5 tokens as before, or when the expected share of expert reads that independent routings repeat, 1 - E[distinct]/(used*tokens), is at least 0.08 (between Scout's 3-token 6.1%, 1.025x, and 4-token 9.0%, 1.07x). Only Scout's 4-token waves move. Confirmation (f7e-fin, spark-b, policy build against main's refbuild 7bc73bf5, alternated): Scout C1/C2/C4 and Qwen3.8 C1/C2/C4, bound: Scout C4 above main beyond both ranges, every other cell not below main beyond its run-to-run range. The 8K cells are unchanged by construction (prefill never takes llmp.moe.gemv) and run against vLLM only for the record. Llama 3.3 70B NVFP4 is dense (no llmp.moe.gemv): its regression cell cannot move and is not run."
+  }
+ ]
+}
