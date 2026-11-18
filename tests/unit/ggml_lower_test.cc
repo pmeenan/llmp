@@ -3224,13 +3224,17 @@ TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) 
   operands[1].ne[1] = operands[2].ne[1] = 256;
   operands[3].ne = {256, 1025, 1, 1};
   EXPECT_FALSE(accepts(base));
+  operands[3].ne[1] = 1056;  // Whole 32-row tiles: enough at one query head a KV head only.
+  EXPECT_FALSE(accepts(base));
   operands[3].ne[1] = 1088;  // Complete64-row MMA query tiles.
   EXPECT_TRUE(accepts(base));
 }
 
-// F9a: heads 64, 80, 96 and 112 plan 64-row MMA tiles beyond 32 query rows (as D128), so a
-// 32-padded mask is refused by the capability check rather than failing the step's plan.
-TEST(GgmlLowerTest, CommonAttentionMaskPaddingFollowsTheSixtyFourRowTileAtEveryCommonHead) {
+// F9a: heads 64, 80, 96 and 112 plan 64-row MMA tiles beyond 32 query rows (as D128); at one
+// query head a KV head, where a 32-padded mask ends inside the last 64-row tile, the plan takes
+// the 32-row tile (MLA-MHA2), so the capability accepts whole 32-row tiles there and refuses
+// only a mask short of those.
+TEST(GgmlLowerTest, CommonAttentionMaskPaddingFollowsTheThirtyTwoRowTileAtEveryCommonHead) {
   using llmp::format::Encoding;
   using llmp::format::Layout;
   const auto registry = PlanningRegistry();
@@ -3268,7 +3272,9 @@ TEST(GgmlLowerTest, CommonAttentionMaskPaddingFollowsTheSixtyFourRowTileAtEveryC
           found, [&](auto at) { return registry.at(at).name == "ggml.flash_attn_ext.mma_common"; });
     };
     SCOPED_TRACE(head);
-    EXPECT_FALSE(accepts());  // 1,120 mask rows: 17 whole tiles of 64 and a partial one
+    EXPECT_TRUE(accepts());    // 1,120 mask rows: 35 whole tiles of 32 (17 of 64 and a partial one)
+    operands[3].ne[1] = 1100;  // exact rows: the last 32-row tile reads past them
+    EXPECT_FALSE(accepts());
     operands[3].ne[1] = 1152;
     EXPECT_TRUE(accepts());
   }

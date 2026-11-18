@@ -1202,7 +1202,13 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
   if (mask && key->ne[1] % 256 == 0 && query->ne[1] >= 1024) {
     // The upstream mask pre-pass reads whole query tiles. Vector uses two
     // rows; common MMA uses 64 beyond Turing (32 on Turing, and at D192).
-    const std::uint64_t columns = vector ? 2 : q.arch != 75 && q.k != 192 ? 64 : 32;
+    // At one query head a KV head the plan takes the 32-row tile where the
+    // mask's rows do not reach the 64-row tiles' tail (PlanFlashAttnMmaCommon,
+    // MLA-MHA2), so whole 32-row tiles suffice there. The grouped tiles (8 or
+    // 16 rows) would too, but keep the 64-row rule until that change to other
+    // families' unaligned chunks is measured (open, MLA-MHA2 README).
+    const std::uint64_t columns =
+        vector ? 2 : q.arch != 75 && q.k != 192 && QueryHeadGroup(q) != 1 ? 64 : 32;
     if (mask->ne[1] / columns < (query->ne[1] - 1) / columns + 1) return false;
   }
   return query->ne[0] == q.k && key->ne[0] == q.k && value->ne[0] == q.n &&

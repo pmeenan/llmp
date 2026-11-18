@@ -141,8 +141,12 @@ Decode 44.7-52.3 tok/s against main's 45.4-52.3, within range.
 
 **Finding:** in the expanded 3,144-row plan the K 128 / V 128 attention lowered to the decomposed
 product, `ggml.soft_max` and product (140 soft_max selections, 35 layers x 4 head groups), not a
-fused MMA kernel; the gain above is without it. Why the MMA flash attention is not selected there
-is open (section 7).
+fused MMA kernel; the gain above is without it. Cause (MLA-MHA2): `CommonAttention` required the
+mask's rows to cover whole 64-row tiles from 1,024 rows, and the framework pads masks to 32 rows,
+so any chunk of rows 1..32 mod 64 fell to the decomposed form. MLA-MHA2 takes the 32-row tile
+there: those prompts now run about 2x faster (3,144 rows: 1,834 against 921 tok/s EXL3, 1,828
+against 875 MXFP4) and the bands were re-measured
+([report](../m35-mla-mha2/README.md)).
 
 ## 5. Quality
 
@@ -212,15 +216,11 @@ the Q-gates) carry the quality claim.
 
 ## 7. Open
 
-- GLM-4.7-Flash: no band, though it wins 1.08-1.17x at 512-4,096 (section 3). Its short Q-gate's
-  faoff cell (4 hard mismatches against 3) measures agreement with llama.cpp; the pre-registered
-  path is a re-gate against an independent truth (BF16 transformers, turn format) before a band
-  can land.
+- GLM-4.7-Flash: closed by MLA-MHA2 (FP32 truth re-gate passes; bands landed).
 - Past 7,680 cells (EXL3 at 32,768 lost 4% under the earlier bound) and below 1,024 rows the
   absorbed form stays. Closing ExLlamaV3's remaining prefill lead needs an FA2-class D128 prefill
   kernel: GGML's MMA at K 128 / V 128 reaches about 15 TFLOP/s on GB10
   (docs/optimization-inventory.md).
-- Mistral's expanded attention on GB10 at 3,144 rows runs decomposed (section 4): find why the
-  MMA flash attention is not eligible or not chosen there, then re-measure the bands.
+- Mistral's expanded attention at 3,144 rows ran decomposed: closed by MLA-MHA2 (section 4).
 - Fixed chunks other than the default (256-2,048) were not measured; the bands key on rows, so a
   smaller configured chunk stays absorbed below 1,024 rows.

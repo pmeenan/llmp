@@ -541,10 +541,32 @@ constexpr ExpandedPrefillBand Mistral4Gb10(std::uint32_t min_rows, std::uint32_t
           .min_read = min_read,
           .max_read = max_read};
 }
+// GLM-4.7-Flash's geometry (latent 512, rotary 64, nope 192, V 256, 20
+// heads: expanded K 256 / V 256) on GB10 (MLA-MHA2, 2026-11-18, its Q8_0
+// GGUF on spark, 6 runs an arm; quality re-gated against an FP32 forward of
+// the same weights, docs/experiments/m35-mla-mha2): 512 to 2,048 rows from
+// the start (1.08-1.16x) and 4,096 (1.09x); 3,144 rows (1.04x, its last
+// 64-row tile partial: the 32-row MMA tile) and 8,192 (1.00x; per chunk: an 8,192-token prompt's
+// first 4,096-row chunk is expanded) stay absorbed. Read cells are 256-padded, so a 769-1,023-row
+// chunk reads 1,024 cells and stays absorbed (never extrapolated).
+constexpr ExpandedPrefillBand Glm47Gb10(std::uint32_t min_rows, std::uint32_t min_read,
+                                        std::uint32_t max_read) {
+  return {.arch = 121,
+          .kv_lora_rank = 512,
+          .qk_rope_dim = 64,
+          .qk_nope_dim = 192,
+          .v_dim = 256,
+          .heads = 20,
+          .min_rows = min_rows,
+          .min_read = min_read,
+          .max_read = max_read};
+}
+// MLA-MHA2 (2026-11-18, both Mistral formats again, 6 runs an arm): 768 rows
+// won too (1.063 GGUF, 1.078 EXL3); 512 still does not (1.04).
 inline constexpr std::array kExpandedPrefill{
-    Mistral4Gb10(1024, 1024, 2047),
-    Mistral4Gb10(2048, 2048, 4096),
-    Mistral4Gb10(3584, 4097, 7680),
+    Mistral4Gb10(768, 768, 1023),   Mistral4Gb10(1024, 1024, 2047), Mistral4Gb10(2048, 2048, 4096),
+    Mistral4Gb10(3584, 4097, 7680), Glm47Gb10(512, 512, 1023),      Glm47Gb10(1024, 1024, 2048),
+    Glm47Gb10(4096, 4096, 4096),
 };
 
 // The transient bytes one head of the expanded form holds for `read` cells:

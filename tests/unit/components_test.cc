@@ -4917,28 +4917,35 @@ TEST(ComponentsTest, MlaExpandedPrefillMatchesReference) {
 
 // MLA-MHA's measured table (components/mla.cc kExpandedPrefill): by default a prompt segment
 // takes the expanded form only on the measured device (arch 121) at a measured geometry
-// (Mistral Small 4's) inside a band: 2,048 rows from the start expanded; 512 rows (1.04x,
-// below 1.05x), 1,024 rows over 4,096 cells (outside every band), another device and decode
-// stay absorbed (one latent KV head).
+// (Mistral Small 4's or GLM-4.7-Flash's) inside a band: Mistral's 768 and 2,048 rows from the
+// start expanded; 512 rows (1.04x, below 1.05x), 1,024 rows over 4,096 cells (outside every
+// band), another device and decode stay absorbed (one latent KV head). MLA-MHA2 added 768 rows
+// and GLM's bands.
 TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
-  auto in = MakeInstance(
-      C("attention.mla",
-        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(32)), P("q_lora_rank", I(32)),
-         P("kv_lora_rank", I(256)), P("qk_nope_dim", I(64)), P("qk_rope_dim", I(64)),
-         P("v_dim", I(128)), P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(false)),
-         P("cache", N("latent"))}),
-      kFacts, Site::kLayer, 0, 1);
-  ASSERT_TRUE(in.has_value()) << in.error();
-  std::vector<format::TensorFormat> formats(12);
-  formats[1] = Matrix(Encoding::kF32, kWidth, 32);
-  formats[2] = Vector(32);
-  formats[3] = Matrix(Encoding::kF32, 32, 32 * 128);
-  formats[4] = Matrix(Encoding::kF32, kWidth, 256 + 64);
-  formats[5] = Vector(256);
-  formats[6] = Matrix(Encoding::kF32, 256, 32 * (64 + 128));
-  formats[7] = Matrix(Encoding::kF32, 32 * 128, kWidth);
-  formats[8] = Vector(kWidth);
-  const auto expanded = [&](const planner::StepShape& shape, std::uint32_t arch) {
+  struct Geometry {
+    std::int64_t heads, kv_lora, nope, rope, v;
+  };
+  const auto expanded = [&](const Geometry& m, const planner::StepShape& shape,
+                            std::uint32_t arch) {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(m.heads)),
+           P("q_lora_rank", I(32)), P("kv_lora_rank", I(m.kv_lora)), P("qk_nope_dim", I(m.nope)),
+           P("qk_rope_dim", I(m.rope)), P("v_dim", I(m.v)), P("rope_base", R(10000.0)),
+           P("split_kv_b", ParamValue(false)), P("cache", N("latent"))}),
+        kFacts, Site::kLayer, 0, 1);
+    EXPECT_TRUE(in.has_value()) << in.error();
+    if (!in) return false;
+    const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, 32);
+    formats[2] = Vector(32);
+    formats[3] = Matrix(Encoding::kF32, 32, u(m.heads * (m.nope + m.rope)));
+    formats[4] = Matrix(Encoding::kF32, kWidth, u(m.kv_lora + m.rope));
+    formats[5] = Vector(u(m.kv_lora));
+    formats[6] = Matrix(Encoding::kF32, u(m.kv_lora), u(m.heads * (m.nope + m.v)));
+    formats[7] = Matrix(Encoding::kF32, u(m.heads * m.v), kWidth);
+    formats[8] = Vector(kWidth);
     const std::array<std::uint64_t, 1> cells{8192};
     auto graph = BuildComponent(*in, shape, formats, cells,
                                 {.mla_prefill = MlaPrefill::kMeasured, .device_arch = arch});
@@ -4949,13 +4956,28 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
       return node.key == ir::Primitive(ir::Op::kAttention) && g.tensor(node.src[1]).ne(2) > 1;
     });
   };
-  const planner::StepShape start{.segments = {Seg(0, 2048, 0, 2048, 2048)}};
-  EXPECT_TRUE(expanded(start, 121));
-  EXPECT_FALSE(expanded(start, 86));
-  EXPECT_FALSE(expanded({.segments = {Seg(0, 512, 0, 512, 512)}}, 121));
-  EXPECT_FALSE(expanded({.segments = {Seg(0, 1024, 3072, 4096, 1024)}}, 121));
-  EXPECT_FALSE(
-      expanded({.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 2048, 2049, 1)}}, 121));
+  const auto from_start = [](std::uint32_t rows) {
+    return planner::StepShape{.segments = {Seg(0, rows, 0, rows, rows)}};
+  };
+  // Mistral Small 4's geometry (expanded K 128 / V 128).
+  const Geometry mistral{.heads = 32, .kv_lora = 256, .nope = 64, .rope = 64, .v = 128};
+  EXPECT_TRUE(expanded(mistral, from_start(2048), 121));
+  EXPECT_TRUE(expanded(mistral, from_start(768), 121));
+  EXPECT_FALSE(expanded(mistral, from_start(2048), 86));
+  EXPECT_FALSE(expanded(mistral, from_start(512), 121));
+  EXPECT_FALSE(expanded(mistral, {.segments = {Seg(0, 1024, 3072, 4096, 1024)}}, 121));
+  EXPECT_FALSE(expanded(mistral, {.phase = planner::Phase::kDecode,
+                                  .segments = {Seg(0, 1, 2048, 2049, 1)}},
+                        121));
+  // GLM-4.7-Flash's (expanded K 256 / V 256): 512 to 2,048 rows and 4,096 from the start;
+  // 3,072 rows (1.04x at 3,144) stay absorbed.
+  const Geometry glm{.heads = 20, .kv_lora = 512, .nope = 192, .rope = 64, .v = 256};
+  EXPECT_TRUE(expanded(glm, from_start(512), 121));
+  EXPECT_TRUE(expanded(glm, from_start(2048), 121));
+  EXPECT_TRUE(expanded(glm, from_start(4096), 121));
+  EXPECT_FALSE(expanded(glm, from_start(3072), 121));
+  EXPECT_FALSE(expanded(glm, from_start(256), 121));
+  EXPECT_FALSE(expanded(glm, from_start(2048), 86));
 }
 
 TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {

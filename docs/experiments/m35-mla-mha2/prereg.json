@@ -1,0 +1,28 @@
+{
+  "slice": "MLA-MHA2 (2026-11-18)",
+  "written": "2026-11-18, before any timed run of this slice and before the GLM truth forward ran",
+  "kernel": {
+    "finding": "plans.sh on main (EXL3 2.03 artifact c6936380, spark, jobs mlamha2-p1/p2): the expanded K 128 / V 128 attention selects ggml.flash_attn_ext.mma_common at 3,128 rows but ggml.soft_max (decomposed) at 3,144 and 3,168 rows. CommonAttention required the mask's rows to cover whole 64-row tiles from 1,024 rows (the upstream mask pre-pass reads whole query tiles); the framework pads masks to 32 rows, so every chunk of rows = 1..32 mod 64 fell to the decomposed form",
+    "change": "PlanFlashAttnMmaCommon takes the 32-row tile where the 64-row tiles' tail would read past the mask; CommonAttention accepts whole 32-row tiles",
+    "device_test": "ggml_ext_ops_test CommonMmaTakesThirtyTwoRowTilesWhereTheMaskEndsInsideASixtyFourRowTile: D128 and D256 group-one causal attention at 1,032 rows (32-row tiles) and 1,088 (64-row tiles) within the existing kFlashAttnNmse of an FP64 reference",
+    "speed_rule": "a speed-only change: the fused kernel runs only where it measured faster; end-to-end prefill at an unaligned prompt (rows 1..32 mod 64 in its last chunk) must be >= the decomposed form's (main's) within run-to-run ranges, and no aligned cell may regress beyond its range"
+  },
+  "bands": {
+    "method": "docs/experiments/m35-mla-mha/speed.sh and summarize.py: one fresh server an arm, page cache dropped, bench.py speed 3 repeats a run, two runs an arm alternated A E E A (n = 6), default chunk; arms LLMP_DIAGNOSTIC_MLA_PREFILL=absorbed and expanded on this tree's spark-native build",
+    "cells": "Mistral Small 4 MXFP4 GGUF and EXL3 2.03: depths 512, 768, 1,024, 2,048, 3,144, 4,096, 7,680 (EXL3 also 16,384); GLM-4.7-Flash Q8_0 (only if its truth re-gate passes): 512, 1,024, 2,048, 3,144, 4,096, 8,192",
+    "table_rule": "a band enters kExpandedPrefill only where the expanded arm's median is >= 1.05x the absorbed arm's with disjoint ranges in every format measured for that geometry (or a smaller gain with 3+ runs an arm and non-overlapping ranges); bands may start below 1,024 rows if they win there; never extrapolated past the measured cells"
+  },
+  "glm_truth_regate": {
+    "why": "F5's short Q-gate cell faoff measured agreement with llama.cpp (expanded: 4 hard mismatches against a bound of 3; absorbed passes). AGENTS.md rule 11: gates measure quality, not agreement; closer to truth than the reference passes",
+    "truth": "tools/reference/glm_mla_forward.py: a teacher-forced forward of GLM-4.7-Flash over the Q8_0 GGUF's own weights (unsloth/GLM-4.7-Flash-GGUF@0d32489e, dequantized by gguf-py: d x q is exact in float32), transformers 5.22.1's glm4_moe_lite modules in llmp-hf-reference:20261103, one layer resident, float32 throughout (K and V never rounded to F16), TF32 off; float64 log-softmax over the whole vocabulary (logits.py's dump format). The same IDs as F5's gate (prompts-short.json, 1,024 IDs; prompts-depth.json, 9,216)",
+    "truth_variance": "a second truth arm with the attention (scores, softmax, products) in float64; the distance between the two arms is the truth's own variance on the arithmetic axis",
+    "truth_sanity": "the truth is a valid forward only if, against llama.cpp at 512 rows FA on, |PPL change| <= 2% and mean |dNLL| <= 0.15 (native's own distance is 0.063-0.070); otherwise the forward is debugged, no verdict",
+    "metrics": "logits.py compare of each candidate against the truth: |PPL change| %, mean |dNLL|, hard mismatches (two-way 0.5-nat rule), near ties. Candidates: F5's existing dumps on spark (~/.local/share/llmp/m35-f5/qg): native-short-mlax (expanded, every eligible prompt segment, 512-row chunks), native-short-abs (absorbed), reference-short{,-b8,-b64,-b2048,-faoff} (llama.cpp's five geometries); depth likewise where dumps exist",
+    "pass_rule": "the expanded form passes a phase when each of its three distances to the truth (|PPL change|, mean |dNLL|, hard mismatches) is at most the largest of llama.cpp's five geometries' distances to the same truth plus the truth's own variance on that metric (the reference's spread against truth; closer to truth than the reference passes)",
+    "decision_tree": {
+      "pass (short and depth)": "measure GLM's crossover (cells above) and add the bands that win by the table rule",
+      "fail": "record the numbers; GLM keeps the absorbed form (no band) and stays an open item",
+      "truth fails its sanity check": "debug the forward (rope layout, kv_b reconstruction, routing) before any verdict"
+    }
+  }
+}

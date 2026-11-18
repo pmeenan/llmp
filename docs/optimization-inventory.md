@@ -1855,9 +1855,9 @@ into per-head K/V, then multi-head attention at K qk_nope + rope, V v_dim) where
 absorbed form elsewhere; decode stays absorbed. The expansion costs the read cells times the
 heads' kv_b columns a chunk, so it wins only from enough rows: on GB10 at the default 4,096-row
 chunk, Mistral Small 4 MXFP4 gains 1.08x at 1,024 tokens to 1.13x at 2,048-4,096 and 1.10x at 7,680,
-but only 1.04x at 512 (absorbed). EXL3 2.03 gains the same (1.09-1.14x at 1,024-7,680, 1.02x at 16,384: absorbed). GLM-4.7-Flash gains 1.08-1.17x at 512-4,096 but keeps the absorbed form until a quality re-gate (one Q-gate cell missed). The remaining gap to ExLlamaV3's prefill is the
+but only 1.04x at 512 (absorbed). EXL3 2.03 gains the same (1.09-1.14x at 1,024-7,680, 1.02x at 16,384: absorbed). GLM-4.7-Flash gains 1.08-1.16x at 512-2,048 and 4,096 (3,144 and 8,192 stay absorbed) after its quality re-gate against an FP32 truth passed (MLA-MHA2). The group-one MMA flash attention takes 32-row tiles where the mask ends inside a 64-row tile (cost about 7% against 64-row tiles), which doubled prefill at unaligned chunks (3,144 rows) that had fallen to cuBLAS + soft_max. The remaining gap to ExLlamaV3's prefill is the
 D128 MMA's efficiency: GGML's MMA flash attention at K 128 / V 128 reaches about 15 TFLOP/s on GB10,
-so closing it needs an FA2-class prefill kernel. [Report](experiments/m35-mla-mha/README.md)
+so closing it needs an FA2-class prefill kernel. [Report](experiments/m35-mla-mha/README.md), [MLA-MHA2](experiments/m35-mla-mha2/README.md)
 
 ### Absorbed MLA at K 320 / V 256 on the fused kernel — 2026-11-17 (MLA320)
 

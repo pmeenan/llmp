@@ -2315,10 +2315,20 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       attention), chosen per prompt segment by the measured table `kExpandedPrefill`
       (components/mla.cc; rows and read-cell bands per device and geometry, never
       extrapolated); decode, verify and row-invariant steps stay absorbed; its memory bounded by
-      the absorbed form's (q_full and the kv_b copies counted). On GB10, Mistral Small 4 MXFP4 prefill against main 1.08x at 1,024 tokens, 1.13-1.14x at 2,048-4,096 and 1.11x at 7,680 (512: absorbed), EXL3 2.03 1.09-1.14x against the absorbed form; decode plans identical; F8's Q-gates pass for MXFP4 and EXL3 2.03 under the expanded form. Open (scheduled):
-      GLM-4.7-Flash gets no band until its short Q-gate's faoff cell (4 hard mismatches against 3
-      under the expanded form) is re-gated against an independent truth; an FA2-class D128 prefill
-      kernel for the rest of ExLlamaV3's lead ([report](experiments/m35-mla-mha/README.md)).
+      the absorbed form's (q_full and the kv_b copies counted). On GB10, Mistral Small 4 MXFP4 prefill against main 1.08x at 1,024 tokens, 1.13-1.14x at 2,048-4,096 and 1.11x at 7,680 (512: absorbed), EXL3 2.03 1.09-1.14x against the absorbed form; decode plans identical; F8's Q-gates pass for MXFP4 and EXL3 2.03 under the expanded form. GLM-4.7-Flash and the unaligned-chunk fix landed in MLA-MHA2 (below). Open (scheduled):
+      an FA2-class D128 prefill kernel for the rest of ExLlamaV3's lead ([report](experiments/m35-mla-mha/README.md)).
+- [x] **MLA-MHA2 (2026-11-18)**: the group-one flash-attention MMA now takes 32-row tiles where
+      the mask ends inside a 64-row tile (`PlanFlashAttnMmaCommon`; `CommonAttention` narrowed to
+      one query head per KV head), so unaligned prompt chunks no longer fall to cuBLAS + soft_max:
+      Mistral Small 4 3,144-token prefill 2.0-2.1x main's (EXL3 1,834 against 921 tok/s, MXFP4
+      1,828 against 875), aligned cells unchanged. GLM-4.7-Flash's expanded form passes its quality
+      re-gate against a new FP32 truth (`tools/reference/glm_mla_forward.py`; PPL -0.06%/+0.15%,
+      0 hard mismatches, closer to truth than llama.cpp); `kExpandedPrefill` gains GLM bands
+      (512-2,048 and 4,096 rows: 1.08-1.17x main) and a Mistral 768-row band (1.07-1.08x).
+      Open (scheduled): the grouped-tile capability relaxation (MMA at more than one query head
+      per KV head; needs a per-family measurement); a 64-row tile at unaligned rows (a bounded
+      pre-pass patch or 64-row mask padding; the 32-row tile costs about 7%); the FA2-class D128
+      kernel. [Report](experiments/m35-mla-mha2/README.md)
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
 - [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
 - [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).

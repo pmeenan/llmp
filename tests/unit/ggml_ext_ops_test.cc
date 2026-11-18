@@ -3713,6 +3713,86 @@ TEST_F(GgmlExtOpsTest, MasklessTowerAttentionMatchesTheReference) {
   }
 }
 
+// A causal prompt chunk of 1,024 rows or more over 256-padded cells takes the
+// mask pre-pass, which reads whole query tiles; the framework pads masks to 32
+// rows (components/step.h kMaskRowAlign). Where the 64-row tiles' tail would
+// read past them (rows 1,032: 1,056 mask rows, 17 tiles of 64 need 1,088), the
+// group-one MMA runs its 32-row tile instead; at a whole number of 64-row
+// tiles it keeps 64 (MLA-MHA2: the expanded MLA prompt form's K 128 / V 128
+// and K 256 / V 256 at one query head a KV head). Each is held to an FP64
+// reference over the F16 K and V.
+TEST_F(GgmlExtOpsTest, CommonMmaTakesThirtyTwoRowTilesWhereTheMaskEndsInsideASixtyFourRowTile) {
+  struct Case {
+    std::int64_t head, rows;
+    int columns;
+  };
+  constexpr std::int64_t kHeads = 4;
+  constexpr std::int64_t kCells = 1280;
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const Case test : {Case{128, 1032, 32}, Case{128, 1088, 64}, Case{256, 1032, 32}}) {
+    SCOPED_TRACE(std::format("D{} rows {}", test.head, test.rows));
+    const std::int64_t d = test.head;
+    const std::int64_t mask_rows = (test.rows + 31) / 32 * 32;
+    const std::int64_t past = kCells - test.rows;
+    const std::vector<float> q = Normal(191, n(d * test.rows * kHeads));
+    const std::vector<ggml_fp16_t> k16 = Halves(Normal(192, n(d * kCells * kHeads)));
+    const std::vector<ggml_fp16_t> v16 = Halves(Normal(193, n(d * kCells * kHeads)));
+    // Causal over the cells: row r sees cells up to past + r; the padding
+    // rows see none.
+    std::vector<ggml_fp16_t> mask16(n(kCells * mask_rows));
+    for (std::int64_t r = 0; r < mask_rows; ++r)
+      for (std::int64_t cell = 0; cell < kCells; ++cell)
+        mask16[n((r * kCells) + cell)] = ggml_fp32_to_fp16(
+            r < test.rows && cell <= past + r ? 0.0F : -std::numeric_limits<float>::infinity());
+    ggml_tensor* tq = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, test.rows, kHeads, 1), q);
+    ggml_tensor* tk = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, kCells, kHeads, 1), k16);
+    ggml_tensor* tv = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, kCells, kHeads, 1), v16);
+    ggml_tensor* tm = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kCells, mask_rows), mask16);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    ASSERT_TRUE(kg::CheckFlashAttnMmaCommon(node).has_value());
+    const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    EXPECT_EQ(plan->group, 1);
+    EXPECT_EQ(plan->columns, test.columns);
+    EXPECT_TRUE(plan->mask_prepass);
+    launch().ResetScratchPeak();
+    Launched(kg::FlashAttnMmaCommon(launch(), node), "causal group-one attention");
+    EXPECT_LE(launch().scratch_peak().value(), plan->scratch);
+    const auto got = Download(node);
+    // The output is [D, heads, rows].
+    std::vector<double> want(n(d * kHeads * test.rows));
+    std::vector<double> logits(n(kCells));
+    for (std::int64_t h = 0; h < kHeads; ++h) {
+      for (std::int64_t r = 0; r < test.rows; ++r) {
+        const std::int64_t seen = past + r + 1;
+        double max = -std::numeric_limits<double>::infinity();
+        for (std::int64_t cell = 0; cell < seen; ++cell) {
+          double dot = 0.0;
+          for (std::int64_t j = 0; j < d; ++j)
+            dot += static_cast<double>(q[n((((h * test.rows) + r) * d) + j)]) *
+                   ggml_fp16_to_fp32(k16[n((((h * kCells) + cell) * d) + j)]);
+          logits[n(cell)] = dot * scale;
+          max = std::max(max, logits[n(cell)]);
+        }
+        double sum = 0.0;
+        std::vector<double> out(n(d));
+        for (std::int64_t cell = 0; cell < seen; ++cell) {
+          const double p = std::exp(logits[n(cell)] - max);
+          sum += p;
+          for (std::int64_t j = 0; j < d; ++j)
+            out[n(j)] += p * ggml_fp16_to_fp32(v16[n((((h * kCells) + cell) * d) + j)]);
+        }
+        for (std::int64_t j = 0; j < d; ++j)
+          want[n((((r * kHeads) + h) * d) + j)] = out[n(j)] / sum;
+      }
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "causal group-one attention");
+  }
+}
+
 // Muse Glimmer's attention (D128, 32 query heads over 2 KV heads, one mask
 // plane, 256-padded cells) takes upstream's kernel choice
 // (ggml_cuda_get_best_fattn_kernel, fattn.cu:632-664, on a device of Ada or

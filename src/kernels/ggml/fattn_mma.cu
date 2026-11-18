@@ -426,6 +426,16 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   } else {
     plan.columns = 64;
   }
+  // From 1,024 rows the mask pre-pass reads whole query tiles, the tail
+  // tile's included, and the framework pads a mask's rows to 32
+  // (components/step.h kMaskRowAlign): where the 64-row tiles' tail would
+  // read past the mask's rows, the 32-row tile (the same kernel's other
+  // prompt width) runs instead of no fused kernel at all (MLA-MHA2).
+  if (const auto* mask = node->src[3]; plan.columns == 64 && mask && k->ne[1] % 256 == 0 &&
+                                       q->ne[1] >= 1024 &&
+                                       mask->ne[1] < (q->ne[1] + 63) / 64 * 64) {
+    plan.columns = 32;
+  }
   auto shape = detail::FlashAttnMmaShapeCommon(plan.head, static_cast<int>(node->src[2]->ne[0]),
                                                plan.columns, launch.device(), plan.group);
   if (!shape) {
