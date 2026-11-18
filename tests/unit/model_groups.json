@@ -1,0 +1,21 @@
+{
+  "_doc": "The `models` tests grouped by model (ModelsSplit, owner 2026-11-17). A test belongs to the first group whose `match` (a regex valid in CMake and Python, searched in the CTest name) matches it, else to `other`. CMake labels each registered models suite `model:<group>`, and `models-large` when the group needs more than `large_gb`; tools/models-split submits large groups as an exclusive job and the others as --gpu-functional jobs with `peak_gb` plus margin. `peak_gb` is the group's measured peak host memory in GiB (spark-job's host_peak_used, a --gpu-functional --mem 100G job on an otherwise idle host, tools/models-split --measure); null means unmeasured and is treated as large. `needs_gb` (optional) is memory the group's tests assert is available (qwen38: Qwen38JoinedMtpGpu wants 110 GiB, qwen38_joined_mtp_gpu_test.cc): above large_gb it keeps the group exclusive whatever its measured peak. Re-measure a group when its tests or models change; a new model's tests join a group here or get one.",
+  "large_gb": 80,
+  "margin": 0.15,
+  "margin_gb": 2,
+  "groups": [
+    {"name": "tokenizer", "match": "ChatTokens|ChatCorpus|Vocabularies|Nfc|ChatAssets|Agreement", "artifacts": [], "peak_gb": 14},
+    {"name": "image", "match": "ImageGeneration|ImageRequest|ImageSpatial|ImageWholeVae|ImageTimestep|ImportedImageHarness",
+     "artifacts": ["qwen-image", "qwen-image-text-encoder", "qwen-image-transformer", "qwen-image-vae"], "peak_gb": 54},
+    {"name": "importer", "match": "Import|SpecModels|Exl3Trellis|DecodeProof", "artifacts": [], "peak_gb": 8},
+    {"name": "dsv4", "match": "Dsv4", "artifacts": ["deepseek", "dspark", "deepseek-iq2xxs"], "peak_gb": 119},
+    {"name": "qwen38", "match": "Qwen38", "artifacts": ["qwen38-gguf", "qwen38-modelopt", "qwen38-modelopt-mtp"], "peak_gb": null, "needs_gb": 110},
+    {"name": "gemma4", "match": "Gemma4|Gemma26|Gemma31|GemmaAssistantV1",
+     "artifacts": ["gemma26", "gemma26-assistant", "gemma31", "gemma31-assistant"], "peak_gb": 88},
+    {"name": "gemma23", "match": "Gemma2|Gemma3|GemmaEngine|GemmaNativeV1|ComponentRunnerGpu|ComponentsModels",
+     "artifacts": ["gemma2", "gemma3"], "peak_gb": 51},
+    {"name": "dense", "match": "DenseDecoder|Qwen2|Exl3|WeightFilesServing",
+     "artifacts": ["qwen2-fp16", "qwen2-exl3-4.0", "qwen2-exl3-4.5", "llama32-1b-q8_0", "llama32-1b-q4_k_m"], "peak_gb": 17},
+    {"name": "other", "match": "", "artifacts": ["*"], "peak_gb": 69}
+  ]
+}

@@ -329,6 +329,40 @@ function(llmp_gtest_suites target groups out remainders_out)
   set(${remainders_out} ${remainders} PARENT_SCOPE)
 endfunction()
 
+# The `models` tests' groups (tests/unit/model_groups.json; docs/workflow-reference.md,
+# "Model tests"): each suite in `tests` gets the label model:<group> of the first
+# group whose regex matches its name, and models-large when that group's measured
+# peak is above large_gb, unmeasured (null) or its needs_gb (memory its tests assert is available) is above large_gb, so `ctest -L models-large` is the
+# exclusive part of a sweep. The regexes are shared with tools/models-split.
+function(llmp_model_group_labels)
+  set(table "${PROJECT_SOURCE_DIR}/tests/unit/model_groups.json")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${table}")
+  file(READ "${table}" json)
+  string(JSON large_gb GET "${json}" large_gb)
+  string(JSON count LENGTH "${json}" groups)
+  math(EXPR last "${count} - 1")
+  foreach(test IN LISTS ARGN)
+    foreach(i RANGE ${last})
+      string(JSON match GET "${json}" groups ${i} match)
+      if(match AND test MATCHES "${match}")
+        string(JSON name GET "${json}" groups ${i} name)
+        string(JSON peak_type TYPE "${json}" groups ${i} peak_gb)
+        string(JSON peak GET "${json}" groups ${i} peak_gb)
+        string(JSON needs_type ERROR_VARIABLE needs_err TYPE "${json}" groups ${i} needs_gb)
+        set(needs 0)
+        if(NOT needs_err AND needs_type STREQUAL "NUMBER")
+          string(JSON needs GET "${json}" groups ${i} needs_gb)
+        endif()
+        set_property(TEST ${test} APPEND PROPERTY LABELS "model:${name}")
+        if(NOT peak_type STREQUAL "NUMBER" OR peak GREATER large_gb OR needs GREATER large_gb)
+          set_property(TEST ${test} APPEND PROPERTY LABELS models-large)
+        endif()
+        break()
+      endif()
+    endforeach()
+  endforeach()
+endfunction()
+
 # A GoogleTest executable that needs a GPU (label `gpu`): a GB10, and for
 # the tests DISCRETE names (Suite.Name, or ALL) also the discrete GPUs a
 # build targets (label `gpu-discrete` as well, where the build has any;
@@ -368,6 +402,7 @@ function(llmp_gpu_gtest target)
     set(environment ${arg_ENVIRONMENT} LLMP_TEST_SUITE_RUN=1)
     set_tests_properties(${tests} PROPERTIES LABELS "gpu;models" RESOURCE_LOCK llmp_gpu
                          SKIP_RETURN_CODE 77 ENVIRONMENT "${environment}")
+    llmp_model_group_labels(${tests})
     if(remainders)
       set_property(TEST ${remainders} APPEND PROPERTY ENVIRONMENT LLMP_TEST_SUITE_REMAINDER=1)
     endif()
@@ -412,6 +447,9 @@ function(llmp_gpu_gtest target)
     endif()
     set_property(TEST "unit.${name}" APPEND PROPERTY LABELS timing)
   endforeach()
+  if(arg_MODELS)
+    llmp_model_group_labels(${tests})
+  endif()
 endfunction()
 
 add_subdirectory(src)

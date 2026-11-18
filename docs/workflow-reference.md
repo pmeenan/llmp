@@ -573,8 +573,9 @@ not a second time from the internet.
     alone.
   - `--gpu-functional --mem SIZE`: functional GPU work whose result does
     not depend on timing and whose peak memory was measured below SIZE.
-    `models` selections that include DeepSeek or Qwen3.8 (plain `-L
-    models` among them) stay `--gpu` ([Model tests](#model-tests)). SIZE is the job's peak memory
+    `models` groups above 80 GiB (label `models-large`: DeepSeek, Qwen3.8,
+    and any group not yet measured) stay `--gpu`; the other groups are
+    `--gpu-functional` with their measured peak ([Model tests](#model-tests)). SIZE is the job's peak memory
     (CPU and GPU: one budget), such as `--mem 100G`. It never runs beside
     an exclusive job; it runs beside shared jobs and other functional
     jobs while its memory fits: with `reserved` the declared memory of
@@ -870,25 +871,48 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   passes, so read those lines (or `-V`) before believing it (RE-053).
   `LLMP_TEST_CASES` that selects nothing in a suite fails it: narrow with
   `-R` too.
-- **Both Sparks at once.** `mise run test:models -- --tree ~/src/llmp-wt/X
-  [-R REGEX] [--class functional]` (tools/models-split, from the
-  workstation, with the tree synced and built on both) splits the selected
-  `models` tests by family across `spark` and `spark-b`, each family where
-  its v1 artifacts are, balanced by CTest's cost data, runs each share as
-  one spark-job (with `-C` the tree, so its owner is the tree's path, and a
-  `--timeout` of twice the share's expected time plus 10 min, at least an
-  hour) and prints both summaries, every skipped case among them. It exits
-  3, "incomplete", on a skip outside its `EXPECTED_SKIPS` (each listed with
-  its reason: the opt-in MLX publication store and the two confined ModelOpt
-  proofs); a missing reference or checkpoint on a Spark is a real gap. If a
-  share cannot start, the shares already started are killed. Tests no
-  family names go only to a host holding the whole pinned store.
+- **Both Sparks at once, split by memory** (ModelsSplit, owner 2026-11-17).
+  `mise run test:models -- --tree ~/src/llmp-wt/X [-R REGEX] [--group G]
+  [--class gpu]` (tools/models-split, from the workstation, with the tree
+  synced and built on both) groups the selected `models` tests by model
+  (`tests/unit/model_groups.json`: a regex per group, the v1 artifacts it
+  needs, and its measured `peak_gb`), puts each group on a host holding its
+  artifacts, balanced by CTest's cost data, and submits what the table says:
+  one exclusive `--gpu` job per host for the groups above `large_gb` (80 GiB)
+  or not measured yet, and one `--gpu-functional --mem <peak x 1.15 + 2 GiB>`
+  job per remaining group, so builds and other functional work run beside
+  them. `--class gpu` is the old one exclusive job per host. CMake labels
+  each registered `models` suite with its group (`ctest -N -L model:dsv4`) and
+  `models-large` for a large or unmeasured group (`ctest -L models-large` is the
+  exclusive part); the other cases (the CPU-only import, tokenizer and
+  discovered tests) are grouped by name only. Each job passes
+  `--output-junit` (jobs of one tree run at once, so LastTest.log is not
+  theirs alone), and the tool prints each job's failed tests and every skipped
+  case from it, with `tests run: N of M selected`. It exits 3, "incomplete",
+  on a skip outside its `EXPECTED_SKIPS` (each listed with its reason: the
+  opt-in MLX publication store and the two confined ModelOpt proofs); a
+  missing reference or checkpoint on a Spark is a real gap. If a job cannot
+  start, the jobs already started are killed. Tests no group names go to
+  `other`, only to a host holding the whole pinned store.
+- **Measuring a group's peak (new model or group).** Add its regex and
+  artifacts to `model_groups.json` with `"peak_gb": null` (treated as large:
+  exclusive, so a new model is safe before it is measured), build, then
+  `mise run test:models -- --tree DIR --measure --group NAME --write` (add
+  `--exclusive NAME` for one that needs the whole host). It runs each group as
+  a `--gpu-functional --mem 100G` job, which spark-job admits only beside
+  little else, and writes spark-job's `host_peak_used` (MemTotal less
+  MemAvailable, GiB rounded up) into the table. Run it on a quiet host;
+  re-measure when a group's tests or models change. A group whose tests assert
+  free memory sets `needs_gb` (qwen38: 110, Qwen38JoinedMtpGpu), which keeps it
+  `models-large` whatever it measures. Check the label change with
+  `ctest -N -L models-large`.
 - **Their class.** DeepSeek and Qwen3.8 tests drive MemAvailable to about
-  3 GiB (their servers size themselves to the headroom), so any selection
-  that includes them, and so plain `-L models`, runs as `--gpu`. Only
-  families whose peak was measured below their declaration run as
-  `--gpu-functional` (none yet; `models-split --class functional` applies
-  this rule per host).
+  3 GiB (their servers size themselves to the headroom), so they are the
+  `models-large` groups and run as `--gpu`; every group whose measured peak
+  is at most 80 GiB runs as `--gpu-functional` with that peak as `--mem`.
+  A hand-run selection follows the same rule: `-L models-large` exclusive,
+  `-L model:NAME` functional with the table's `--mem`; a plain `-L models`
+  sweep by hand is a single exclusive job and wastes the host, so use the tool.
 
 
 ## AGENTS.md detail (moved verbatim 2026-11-15)

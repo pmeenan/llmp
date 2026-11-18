@@ -71,23 +71,39 @@ class Partition(unittest.TestCase):
         shares = split.partition(["unit.SomethingNew"], ["a", "b"], {}, held, {})
         self.assertEqual(self.families(shares), {"a": [], "b": ["other"]})
 
-    def test_only_measured_shares_run_functional(self):
+    def test_split_runs_large_and_unmeasured_groups_exclusive_and_the_rest_functional(self):
         family = dict((f[0], f) for f in split.FAMILIES)
-        share = lambda *names: [(family[n], [], 0.0) for n in names]
-        self.assertEqual(split.job_flags(share("dsv4"), "functional"), ["--gpu"])
-        self.assertEqual(split.job_flags(share("gemma23"), "functional"), ["--gpu"])  # unmeasured
-        measured = [(("small", "", [], "20G"), [], 0.0), (("tiny", "", [], "4G"), [], 0.0)]
-        self.assertEqual(split.job_flags(measured, "functional"), ["--gpu-functional", "--mem", "20G"])
-        self.assertEqual(split.job_flags(measured, "gpu"), ["--gpu"])
+        small = ("small", "x", [], 20)
+        share = {"a": [(family["dsv4"], ["d"], 10.0), (small, ["s1", "s2"], 5.0),
+                       (("big", "y", [], 90), ["b"], 7.0), (("edge", "z", [], 80), ["e"], 1.0)]}
+        jobs = split.plan_jobs(share, "split", "p")
+        self.assertEqual([(j.name, j.flags, j.tests) for j in jobs],
+                         [("p-a-large", ["--gpu"], ["b", "d"]),
+                          ("p-a-small", ["--gpu-functional", "--mem", "25G"], ["s1", "s2"]),  # 20*1.15+2
+                          ("p-a-edge", ["--gpu-functional", "--mem", "94G"], ["e"])])
+        whole = split.plan_jobs(share, "gpu", "p")
+        self.assertEqual([(j.name, j.flags) for j in whole], [("p-a", ["--gpu"])])
+        self.assertEqual(sorted(whole[0].tests), ["b", "d", "e", "s1", "s2"])
+
+    def test_needs_gb_keeps_a_small_measured_group_large(self):
+        row = split._row({"name": "q", "match": "Q", "artifacts": [], "peak_gb": 30, "needs_gb": 110})
+        self.assertTrue(split.is_large(row))
+        self.assertTrue(split.is_large(dict((f[0], f) for f in split.FAMILIES)["qwen38"]))
+
+    def test_the_table_is_the_cmake_regexes_and_covers_every_group_once(self):
+        names = [f[0] for f in split.FAMILIES] + [split.OTHER[0]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(split.OTHER[2], ["*"])
+        for f in split.FAMILIES:
+            self.assertTrue(f[1] and (f[3] is None or isinstance(f[3], int)), f)
 
     def test_skipped_cases_are_read_once(self):
         text = "12: [  SKIPPED ] A.b (0 ms)\n[  SKIPPED ] 1 test, listed below:\n[  SKIPPED ] A.b\n"
         self.assertEqual(split.skipped_cases(text), ["A.b"])
 
     def test_a_failed_list_write_on_the_second_host_kills_the_first_hosts_job(self):
-        family = dict((f[0], f) for f in split.FAMILIES)
-        shares = {"a": [(family["dsv4"], ["unit.Dsv4EngineTarget"], 600.0)],
-                  "b": [(family["qwen38"], ["unit.Qwen38EngineServingGpu"], 600.0)]}
+        jobs = [split.Job("a", "t-a", ["dsv4"], ["unit.Dsv4EngineTarget"], 600.0, ["--gpu"]),
+                split.Job("b", "t-b", ["qwen38"], ["unit.Qwen38EngineServingGpu"], 600.0, ["--gpu"])]
         calls = []
 
         def fake_ssh(host, script, check=True):
@@ -100,19 +116,16 @@ class Partition(unittest.TestCase):
         args = argparse.Namespace(cls="gpu", timeout=None, dry_run=False, name="t", tree="~/src/x")
         with mock.patch.object(split, "ssh", side_effect=fake_ssh), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.assertIsNone(split.start_or_kill(shares, args, []))
+            self.assertFalse(split.start_or_kill(jobs, args, []))
         started = [c for c in calls if "spark-job start" in c[1]]
         self.assertEqual([h for h, _ in started], ["a"])
-        self.assertIn('-C "$PWD" --name t-a --timeout 3600', started[0][1])
+        self.assertIn('-C "$PWD" --owner "$PWD"/t-a --name t-a --timeout 3600', started[0][1])
+        self.assertIn("--output-junit", started[0][1])
         self.assertIn(("a", "~/.local/bin/spark-job kill t-a"), calls)
 
     def test_timeouts_scale_with_the_share(self):
         self.assertEqual(split.share_timeout(600), 3600)
         self.assertEqual(split.share_timeout(3300), 7200)
-
-    def test_sizes(self):
-        self.assertEqual(split.size_of("110G"), 110 << 30)
-        self.assertEqual(split.size_of("512M"), 512 << 20)
 
 
 if __name__ == "__main__":
