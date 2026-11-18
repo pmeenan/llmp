@@ -23,6 +23,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/common/grouped_worklist.h"
+#include "kernels/common/nvfp4_gemm_band.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
 #include "kernels/decode/product_rows.h"
@@ -213,7 +214,13 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   // An NVFP4 weight's vector kernels give way to the tiles past the
   // device's measured rows (launch.h Nvfp4VectorRows) wherever the plan
   // need not be row-invariant; a D-092 verify plan keeps them to 16 rows.
+  // A checkpoint-declared W4A4 weight's vector kernels (product and GLU)
+  // give way to llmp.nvfp4.gemm.cutlass from its measured rows
+  // (kernels/common/nvfp4_gemm_band.h) wherever the plan need not be
+  // row-invariant: the GEMM is not, so a D-092 verify keeps the vector
+  // kernels (each row the one-row step's arithmetic).
   const auto* w = Operand(q, 0);
+  if (!q.row_invariant && w != nullptr && Nvfp4DeclaredGemmTakes(q, *w)) return false;
   return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
          q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]);
 }

@@ -1,0 +1,22 @@
+{
+ "format": "llmp-f7d-prereg/1",
+ "name": "Llama 4 Scout 17B-16E Instruct NVFP4 (ModelOpt): batched decode and 8K prefill against vLLM on the shared W4A4 paths",
+ "written": "2026-11-17, after the per-op diagnosis traces of main's tree (f7d-prof, nsys node traces of C1, C4 and 8K prefill) and the owner-attention part bench (f7d-oa), before any end-to-end gate run of this tree",
+ "checkpoint": "nvidia/Llama-4-Scout-17B-16E-Instruct-NVFP4@9417590c9bc99b359f3ac66d1346ecd54249888e (declared W4A4), imported by this tree into the shared store (stable ID c646a9c3...)",
+ "changes": {
+  "band": "llmp.nvfp4.gemm.cutlass's first row by the weight's outputs N (kernels/common/nvfp4_gemm_band.h Nvfp4GemmMinRows): 4 from N 5120, 5 below (F7c's row-bands.json: at 4 rows every N >= 5120 product 1.27x-1.49x the faster W4A16 kernel and every N >= 5120 GLU 1.23x-1.51x as two GEMMs against the fused vector GLU, disjoint ranges; at 3 rows K 28672 N 8192 and two GLUs fail; N 1024 fails at 4)",
+  "glu": "a declared W4A4 weight's vector kernels (product and GLU) refuse from that band (Nvfp4DeclaredGemmTakes), so a declared GLU's two products take the GEMM instead of staying fused on the vector GLU (before: fused through Nvfp4VectorRows, 7 or 15 rows; at 5-7 rows from N 5120 the vector GLU measured 1.9-2.0x the two GEMMs)",
+  "owner_attention": "a decode step's owner_attention at head size 128, one row an owner, softcap 0 and a GQA ratio the grouped tile cannot take (not a multiple of 8) keeps each owner's own attention (OwnerCommonGroupOneDecodeLoses). Part level (f7d-oa, llmp_owner_attention_corridor_bench on spark, D128 40 over 8, two runs of 7 samples): joined/per-owner 63/39 us (2 owners, 1,280 cells), 178/79 (4, 1,280), 473/159 (4, 2,048), 1481/306 (4, 4,096), 1481/303 (2, 8,192), 2948/606 (4, 8,192): 1.6x-4.9x, ranges disjoint"
+ },
+ "speed": {
+  "cells": "F7c's: C1/C2/C4 aggregate decode (bench.py batch, prompt 1024, gen 128), 8K prefill and 8K decode (bench.py speed, depth 8192, gen 128, 3 repeats, warmup); spark-b, spark-native builds, page cache dropped before every server start, arms native/vLLM/vLLM/native; the IDs are regenerated for this run (F7a's ids2 was deleted with the F7 data): the runtime's own Scout tokenization of the first 200,000 characters of the M3 reference corpus (tokenize_ids.py), the same file for every arm",
+  "comparator": "vLLM v0.33.0 (F7b's image), re-run the same day",
+  "bounds": "D-085 per cell: native >= vLLM / 1.10 (the best vLLM run's value). Floor: no cell below F7c's native (C1 18.58, C2 26.86, C4 31.34, 8K prefill 1722, 8K decode 18.13) beyond its run-to-run range.",
+  "speed_feature_rule": "the band and GLU changes are speed-only: their part (the changed products, llmp_decode_templates --case nvfp4_dense rows 4-7) must be >= 1.05x with disjoint ranges (F7c's sweep already shows it; re-measured on this tree only if a cell regresses) and no end-to-end cell may regress beyond its run-to-run range",
+  "decision": "every cell passes: Scout NVFP4 served (model-support.md, plan.md). Some fail: not served; the measured improvements land under the paper-cut rule with the remaining gap per cell recorded.",
+  "arms": "one --gpu job on spark-b: batch native(this tree) / main / vLLM / vLLM / main / native, then 8K speed native / vLLM / vLLM / native; main is the refbuild of main d806e2c7 (the tree's base: this change reverted), on the same artifact",
+  "main_bound": "this tree vs main per batch cell: not below main's range (speed-only rule; the changes' parts are measured >= 1.05x)"
+ },
+ "regressions": "one cell each against main's refbuild 987ef692, arms alternated, page cache dropped: Qwen3.8 Flash Next NVFP4 (its experts take the grouped path; it has no declared dense NVFP4 linear, so its plans should be unchanged: decode C1) and Llama 3.3 70B Instruct NVFP4 (every dense linear declared; decode at 1 row is unchanged by construction, so its cell is C4 decode, where the band moves). Bound: not below main beyond its run-to-run range (speed-only rule).",
+ "quality": "the changes only move a declared W4A4 product between kernels that implement the checkpoint's declared arithmetic (the GEMM's per-row arithmetic does not depend on rows, F7c amendment 3), so F7c's quality-by-truth verdict carries; a quality re-check runs only if a later amendment changes numerics"
+}

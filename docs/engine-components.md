@@ -2300,7 +2300,9 @@ Gemma 4 31B (MLPs), GLM-5.3 (3 dense MLPs) and Nemotron 3 Super (one);
 Qwen3.8 Flash Next, Muse Glimmer, Ornith, Nemotron 3.5 Lightning and Gemma
 4 26B have no dense NVFP4 linear with an `input_scale`. Such a matrix (K a
 multiple of 64, N of 4, a tensor scale) runs `llmp.nvfp4.gemm.cutlass`
-from `kNvfp4GemmMinRows` (5, measured) rows, the dense W4A4 block-scaled
+from `Nvfp4GemmMinRows` rows (`kernels/common/nvfp4_gemm_band.h`, measured: 4 from
+N 5120, 5 below; the vector kernels give way there outside D-092 verify plans,
+F7d), the dense W4A4 block-scaled
 GEMM (`kernels/ggml/nvfp4_cutlass.cu`; activations quantized to NVFP4
 with a dynamic per-row scale, row amax / (6 · 448), never the checkpoint's
 static `input_scale`); below it the decode family reads the split matrix

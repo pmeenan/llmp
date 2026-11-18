@@ -101,6 +101,30 @@ inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int6
 // the RTX 3080 Ti), so those keep their per-request attention; the grouped
 // tile at head size 64 has no scaled adopter measured and keeps it too. Scale-1
 // adopters (Gemma's, gpt-oss's and Muse's owners) keep their own selections.
+// Where a decode step's owners keep their own attention at any score scale
+// (F7d, docs/experiments/m35-f7d-llama4-nvfp4-batched): at head size 128 and
+// one row an owner, a GQA ratio the grouped tile cannot take runs the
+// group-one tile, which reads each K/V cell once per query head. Against
+// each request's own attention on the GB10 (Llama 4 Scout's 40 query heads
+// over 8, two and four owners, 1,280 to 8,192 cells; two runs of
+// llmp_owner_attention_corridor_bench, job f7d-oa) the joined node was 1.6x
+// to 4.9x slower, ranges disjoint, as AttnSeg measured for GQA 4 (D128 32
+// over 8: 0.26x to 0.48x) and GQA 7 (28 over 4). Only that measured span of
+// ratios, 4 to 7 (6 lies between measured ratios; each extra query head
+// rereads the cells), refuses: ratios 2 and 3 (Gemma 3 27B's 32 over 16),
+// ratios past 8, other head sizes and softcapped scores are not measured and
+// keep their selections.
+inline constexpr std::int64_t kOwnerGroupOneLosesMinRatio = 4;
+inline constexpr std::int64_t kOwnerGroupOneLosesMaxRatio = 7;
+inline bool OwnerCommonGroupOneDecodeLoses(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                           std::int64_t q_heads, std::int64_t kv_heads,
+                                           float softcap) {
+  if (kd != 128 || vd != kd || rows != 1 || softcap != 0.0F || kv_heads <= 0 ||
+      q_heads % kv_heads != 0)
+    return false;
+  const std::int64_t ratio = q_heads / kv_heads;
+  return ratio >= kOwnerGroupOneLosesMinRatio && ratio <= kOwnerGroupOneLosesMaxRatio;
+}
 inline constexpr std::int64_t kOwnerScaledMaxCells = 4096;
 // The most requests a step joins this way: measured to 8 (two nodes of
 // four: 1.23x); wider cohorts keep their per-request attention.

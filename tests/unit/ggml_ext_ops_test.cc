@@ -9770,6 +9770,27 @@ TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   }
 }
 
+TEST(GgmlOwnerCapabilityTest, GroupOneDecodeKeepsEachOwnersAttention) {
+  // F7d: at D128 and one row an owner, the measured GQA ratios 4 to 7 the
+  // grouped tile cannot take (Llama 4 Scout's 40 over 8; AttnSeg's 32 over 8
+  // and 28 over 4) keep each owner's own attention at any scale; the grouped
+  // ratios, the unmeasured ratios (2, 3, past 8), two rows, other heads and
+  // softcaps keep their selections.
+  EXPECT_TRUE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 40, 8, 0.0F));    // GQA 5
+  EXPECT_TRUE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 32, 8, 0.0F));    // GQA 4
+  EXPECT_TRUE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 48, 8, 0.0F));    // GQA 6
+  EXPECT_TRUE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 28, 4, 0.0F));    // GQA 7
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 64, 8, 0.0F));   // grouped
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 32, 2, 0.0F));   // grouped
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 32, 16, 0.0F));  // GQA 2
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 15, 5, 0.0F));   // GQA 3
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 96, 8, 0.0F));   // GQA 12
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 2, 40, 8, 0.0F));   // two rows
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(256, 256, 1, 40, 8, 0.0F));   // D256
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(64, 64, 1, 40, 8, 0.0F));     // D64
+  EXPECT_FALSE(kg::OwnerCommonGroupOneDecodeLoses(128, 128, 1, 40, 8, 50.0F));  // softcap
+}
+
 void GgmlExtOpsTest::RunScheduleProductsCrossFamilyScreen() {
   const auto native_stream =
       static_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);

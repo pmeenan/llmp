@@ -2214,7 +2214,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   C1/C2/C4 re-run that day 17.7-18.3/30.1-30.2/46.3-46.4, 8K prefill and decode F7b's
   2960-3035 and 18.49-18.81): 8K prefill 1722-1742 tok/s (-42%), 8K decode 18.13-18.34 (pass),
   C1 18.58 (pass), C2 26.86 (-11%), C4 31.34 (-32%); still **not served** (C2, C4 and prefill fail
-  D-085), against F7b's native 502 / 13.59 / 13.9 / 19.7 / 24.7. Vision tower:
+  D-085), against F7b's native 502 / 13.59 / 13.9 / 19.7 / 24.7. F7d (2026-11-17, spark, vLLM
+  same day): C4 36.9-37.5 (vLLM 46.2-46.6, fail), C2 27.7-28.4 (29.6-30.5, at the line), C1 and
+  8K decode pass, 8K prefill 1745-1761 (2894-3064, fail): still open
+  ([F7d report](experiments/m35-f7d-llama4-nvfp4-batched/README.md)). Vision tower:
   P3b-2. [F7a report](experiments/m35-f7-llama4-scout/README.md),
   [F7b report](experiments/m35-f7b-llama4-nvfp4/README.md).
 

@@ -18,6 +18,7 @@
 #include "format/tensor_format.h"
 #include "ir/builder.h"
 #include "kernels/common/composite_source.h"
+#include "kernels/common/nvfp4_gemm_band.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
@@ -460,7 +461,8 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
 // Nvfp4VectorRows (7 from N 5120, 15 below); a D-092 verify
 // plan keeps the vector kernels to 16 rows; a checkpoint-declared W4A4
 // weight in the split layout takes llmp.nvfp4.gemm.cutlass from
-// kNvfp4GemmMinRows. No row count is left without a kernel.
+// Nvfp4GemmMinRows (4 from N 5120, 5 below). No row count is left without a
+// kernel.
 TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
   std::vector<ex::Implementation> impls = kg::PlanningImplementations();
   for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
@@ -516,16 +518,83 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
         EXPECT_EQ(verify.name, rows <= de::kMaxVectorRows ? vector : tiles) << verify.refusal;
         const Choice declared = chosen(layout, n, rows, false, true);
         const std::string expect_declared =
-            layout == fmt::Layout::kSplit && rows >= kg::kNvfp4GemmMinRows
+            layout == fmt::Layout::kSplit && rows >= llmp::kernels::Nvfp4GemmMinRows(n)
                 ? gemm
                 : (rows <= band ? vector : tiles);
         EXPECT_EQ(declared.name, expect_declared) << declared.refusal;
+        // A D-092 verify of a declared weight keeps the vector kernels (the
+        // GEMM is not row-invariant): each row the one-row step's kernel.
+        const Choice declared_verify = chosen(layout, n, rows, true, true);
+        EXPECT_EQ(declared_verify.name, rows <= de::kMaxVectorRows ? vector : tiles)
+            << declared_verify.refusal;
       }
       for (const std::uint64_t rows : {std::uint64_t{64}, std::uint64_t{2048}}) {
         SCOPED_TRACE(std::format("{} N {} rows {}", suffix, n, rows));
         const Choice plain = chosen(layout, n, rows, false, false);
         EXPECT_FALSE(plain.name.empty()) << plain.refusal;
         EXPECT_NE(plain.name, vector);
+      }
+    }
+  }
+}
+
+// F7d: a checkpoint-declared W4A4 GLU's products (a shared expert's gate
+// and up) take llmp.nvfp4.gemm.cutlass from Nvfp4GemmMinRows (4 from N
+// 5120: 1.23x to 1.51x the fused vector GLU and 1.27x to 1.49x the vector
+// product at 4 rows); below it neither product does. A fused vector GLU
+// never keeps them from it: the vector kernels refuse a declared weight in
+// the GEMM's band (Nvfp4DeclaredGemmTakes).
+TEST(DecodeSelectedProducts, DeclaredNvfp4GluGivesWayToTheGemm) {
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+  // The names of the steps that run the products, in plan order.
+  const auto chosen = [&](std::uint64_t n, std::uint64_t rows,
+                          bool declared) -> std::vector<std::string> {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kNvfp4,
+                        .layout = fmt::Layout::kSplit,
+                        .shape = {.ne = {5120, n, 1, 1}, .rank = 2}};
+    w.params.tensor_scale = true;
+    w.params.fp4_inputs = declared;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({5120, rows})));
+    const auto gate = b.Weight(w, ir::WeightRef{.role = 0});
+    const auto up = b.Weight(w, ir::WeightRef{.role = 1});
+    b.Output(b.Glu(b.MatMul(gate, x), b.MatMul(up, x), {.kind = ir::GluKind::kSwiGlu}));
+    auto g = std::move(b).Finish();
+    if (!g) return {"graph"};
+    pl::Policy policy;
+    policy.products.declared_fp4_inputs = declared;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (!plan) return {plan.error().detail};
+    std::vector<std::string> names;
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes) {
+        const auto key = plan->graph.node(id).key;
+        if (key == ir::Primitive(ir::Op::kMatMul) || key == ir::Fused(ir::FusedKind::kMatMulGlu))
+          names.emplace_back(registry.at(step.implementation).name);
+      }
+    return names;
+  };
+  const std::string gemm(kg::kNvfp4GemmName);
+  for (const std::uint64_t n : {std::uint64_t{1024}, std::uint64_t{5120}, std::uint64_t{8192}}) {
+    const std::uint64_t from = llmp::kernels::Nvfp4GemmMinRows(n);
+    EXPECT_EQ(from, n >= 5120 ? 4U : 5U);
+    for (std::uint64_t rows = 1; rows <= 8; ++rows) {
+      SCOPED_TRACE(std::format("N {} rows {}", n, rows));
+      const auto declared = chosen(n, rows, true);
+      if (rows >= from) {
+        EXPECT_EQ(declared, (std::vector<std::string>{gemm, gemm}));
+      } else {
+        EXPECT_FALSE(declared.empty());
+        EXPECT_EQ(std::ranges::count(declared, gemm), 0);
       }
     }
   }

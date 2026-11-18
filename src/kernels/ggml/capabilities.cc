@@ -26,6 +26,7 @@
 #include "format/layout.h"
 #include "ir/graph.h"
 #include "ir/op.h"
+#include "kernels/common/nvfp4_gemm_band.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/fattn_owner_common.h"
@@ -1418,6 +1419,8 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   const auto cells = static_cast<std::int64_t>(mask->ne[0]);
   if (rows <= 0 || q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0 || cells <= 0)
     return false;
+  // A group-one decode joins owners only where that pays: nowhere measured.
+  if (OwnerCommonGroupOneDecodeLoses(kd, vd, rows, q_heads, kv_heads, a.softcap)) return false;
 
   if (query->ne[3] != p->owners ||
       static_cast<std::int64_t>(mask->ne[1]) != (rows + 31) / 32 * 32 || mask->ne[2] != 1 ||
@@ -2257,18 +2260,17 @@ bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
 // checkpoint's declared W4A4 (planner/policy.h ProductPolicy::
 // declared_fp4_inputs: its `input_scale` tensors, D-130's carve-out; never
 // a default) and the weight's own declaration (its format's fp4_inputs),
-// on the GB10, past kNvfp4GemmMinRows (the measured rows below which the
-// decode family is as fast), a whole matrix with its tensor scale, K of
-// whole 64-value atom columns, N of whole 16-byte rows.
+// on the GB10, from Nvfp4GemmMinRows (kernels/common/nvfp4_gemm_band.h: the
+// measured rows by the weight's outputs below which the decode family is as fast), a whole matrix
+// with its tensor scale, K of whole 64-value atom columns, N of whole 16-byte rows.
 bool AcceptsNvfp4Gemm(const ex::CapabilityQuery& q) {
   if (!Built(q) || q.arch != kCutlassArch ||
       (q.features & (ex::kFp4Mma | ex::kBlockScaledMma)) != (ex::kFp4Mma | ex::kBlockScaledMma) ||
-      !q.policy.options || !std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs) ||
-      q.rows < kNvfp4GemmMinRows)
+      !q.policy.options || !std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs))
     return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  if (w == nullptr || x == nullptr) return false;
+  if (w == nullptr || x == nullptr || q.rows < Nvfp4GemmMinRows(w->ne[1])) return false;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
     ir::ProductParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));

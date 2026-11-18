@@ -50,6 +50,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/common/lower.h"
+#include "kernels/common/nvfp4_gemm_band.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
@@ -1201,7 +1202,7 @@ TEST(GgmlLowerQwen38Test, KeptNormResultsAreNotReplacedByPreparedRows) {
 // F7c: a dense NVFP4 product over the weight's split layout takes the W4A4
 // GEMM (llmp.nvfp4.gemm.cutlass) only where the stage's policy names the
 // checkpoint's declared W4A4 (product declared_fp4_inputs, which the
-// runtime sets from the artifact's declared linears) and from kNvfp4GemmMinRows on;
+// runtime sets from the artifact's declared linears) and from Nvfp4GemmMinRows on;
 // never by default, below those rows, over scale atoms, without a tensor
 // scale, or on a device without FP4 tensor cores. This registry holds
 // only the ggml family, so a W4A16 NVFP4 product has no kernel here;
@@ -1238,17 +1239,21 @@ TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
   using llmp::format::Layout;
   const std::string gemm(kg::kNvfp4GemmName);
   EXPECT_EQ(chosen(2048, true, Layout::kSplit, true, Gb10()), gemm);
-  EXPECT_EQ(chosen(kg::kNvfp4GemmMinRows, true, Layout::kSplit, true, Gb10()), gemm);
-  EXPECT_NE(chosen(kg::kNvfp4GemmMinRows - 1, true, Layout::kSplit, true, Gb10()), gemm);
+  // N 1024: from 5 rows (llmp::kernels::Nvfp4GemmMinRows).
+  EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(1024), 5U);
+  EXPECT_EQ(chosen(5, true, Layout::kSplit, true, Gb10()), gemm);
+  EXPECT_NE(chosen(4, true, Layout::kSplit, true, Gb10()), gemm);
   EXPECT_NE(chosen(2048, false, Layout::kSplit, true, Gb10()), gemm);
   EXPECT_NE(chosen(2048, true, Layout::kScaleAtoms, true, Gb10()), gemm);
   EXPECT_NE(chosen(2048, true, Layout::kSplit, false, Gb10()), gemm);
   // Per linear: a weight its checkpoint did not declare (a mixed
   // checkpoint's W4A16 linear) keeps the W4A16 products.
   EXPECT_NE(chosen(2048, true, Layout::kSplit, true, Gb10(), false), gemm);
-  // The W4A4 GEMM takes a declared weight from kNvfp4GemmMinRows on, at
-  // Llama 4 Scout's K 5120 N 5120 too.
-  EXPECT_EQ(chosen(kg::kNvfp4GemmMinRows, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
+  // From N 5120 the W4A4 GEMM takes a declared weight from 4 rows on (K 5120
+  // N 5120), not at 3.
+  EXPECT_EQ(llmp::kernels::Nvfp4GemmMinRows(5120), 4U);
+  EXPECT_EQ(chosen(4, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
+  EXPECT_NE(chosen(3, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
   pl::DeviceFacts no_fp4 = Gb10();
   no_fp4.features &= ~llmp::execution::kFp4Mma;
   EXPECT_NE(chosen(2048, true, Layout::kSplit, true, no_fp4), gemm);

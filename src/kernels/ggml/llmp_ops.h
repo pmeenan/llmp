@@ -279,15 +279,8 @@ inline constexpr std::int64_t kMxfp8VecColumns = 8;
 // join up to four requests' verify rows. Each
 // column's arithmetic is the eight-column kernel's.
 inline constexpr std::int64_t kMxfp8VecWaveColumns = 16;
-// The rows from which llmp.nvfp4.gemm.cutlass runs (a checkpoint-declared
-// W4A4 product): the smallest measured count from which, at every measured
-// count and shape, it ran at least 1.05 times the faster W4A16 product
-// over the weight's split layout (vector or tiles) with disjoint ranges,
-// its time including the per-call scale atoms (benchmarks/decode_templates
-// --case nvfp4_dense on the GB10, slice F7c: Llama 4 Scout's and Llama 3.3
-// 70B's linears, rows 1 to 2,048; 1.07x to 1.4x at 5 rows, 1.5x to 3.1x
-// from 8). At 4 rows it lost on the N 1024 shapes.
-inline constexpr std::uint64_t kNvfp4GemmMinRows = 5;
+// The rows from which llmp.nvfp4.gemm.cutlass runs: kernels/common/
+// nvfp4_gemm_band.h Nvfp4GemmMinRows (by the weight's outputs, measured).
 
 // Builders. `codes` I8 [k, n], `x` F32 [k, t]. Scales are row-major I8
 // [k / 32, n], or with scale_atoms, a flat I8 plane of SwizzledScaleBytes.

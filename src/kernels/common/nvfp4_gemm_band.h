@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The measured row band of llmp.nvfp4.gemm.cutlass (a checkpoint-declared
+// W4A4 dense product on the GB10), shared by the GEMM's declaration
+// (kernels/ggml/capabilities.cc) and the decode family's vector kernels
+// (kernels/decode/implementations.cc), which give way to it where it is
+// faster: a vector GLU that stayed fused there would keep its two products
+// from the GEMM (the fusion forms wherever an implementation takes it).
+// Decisions by encoding, shape and device only, never by model.
+#ifndef LLMP_KERNELS_COMMON_NVFP4_GEMM_BAND_H_
+#define LLMP_KERNELS_COMMON_NVFP4_GEMM_BAND_H_
+
+#include <algorithm>
+#include <cstdint>
+
+#include "execution/registry.h"
+#include "format/encoding.h"
+#include "format/layout.h"
+
+namespace llmp::kernels {
+
+// The rows from which llmp.nvfp4.gemm.cutlass runs, by the weight's outputs
+// N: the smallest measured count from which, at every measured count and
+// shape of the class, it ran at least 1.05 times the faster W4A16 product
+// over the weight's split layout (vector or tiles), and two of its products
+// at least 1.05 times the fused vector GLU, with disjoint ranges, its time
+// including the per-call scale atoms (benchmarks/decode_templates --case
+// nvfp4_dense on the GB10: F7c's row-bands.json, Llama 4 Scout's and Llama
+// 3.3 70B's linears, K 5120 to 28672). From N 5120 (measured 5120, 8192,
+// 28672) it won from 4 rows (1.27x to 1.49x, GLUs 1.23x to 1.51x; at 3
+// rows K 28672 N 8192 and two GLUs did not); below (measured N 1024) from 5
+// (at 4 rows K 5120 N 1024 lost, 0.84x).
+inline constexpr std::uint64_t kNvfp4GemmWideOutputs = 5120;
+constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs) {
+  return outputs >= kNvfp4GemmWideOutputs ? 4U : 5U;
+}
+
+// Whether a declared W4A4 product of weight `w` at the query's rows is one
+// llmp.nvfp4.gemm.cutlass takes by its device, policy, band and weight (its
+// AcceptsNvfp4Gemm's weight-side conditions; the input side is any packed
+// F32 activation): the vector kernels refuse such a query so the GEMM, and
+// not a fused vector GLU, runs it.
+inline bool Nvfp4DeclaredGemmTakes(const execution::CapabilityQuery& q,
+                                   const execution::OperandFormat& w) {
+  constexpr std::uint32_t kFeatures = execution::kFp4Mma | execution::kBlockScaledMma;
+  return q.arch == 121 && (q.features & kFeatures) == kFeatures && q.policy.options &&
+         std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs) &&
+         w.encoding == format::Encoding::kNvfp4 && w.layout == format::Layout::kSplit &&
+         w.params.tensor_scale && w.params.fp4_inputs && w.stacked == 1 && w.ne[2] <= 1 &&
+         w.ne[3] <= 1 && w.ne[0] % 64 == 0 && w.ne[1] % 4 == 0 &&
+         (!w.memory || (!w.memory->is_view && w.memory->view_offset == 0)) &&
+         q.rows >= Nvfp4GemmMinRows(w.ne[1]);
+}
+
+}  // namespace llmp::kernels
+
+#endif  // LLMP_KERNELS_COMMON_NVFP4_GEMM_BAND_H_

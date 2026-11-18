@@ -989,7 +989,7 @@ void OneBit(Bench& b, bool rectangular) {
 // split layout (every dense NVFP4 matrix's, declared or not), and
 // llmp.nvfp4.gemm.cutlass (the rows' FP4 quantization, the weight's scales
 // into transient atoms and CUTLASS's block-scaled GEMM). The row bands'
-// policy (kNvfp4VectorRows, kNvfp4GemmMinRows) comes from these cells. Two
+// policy (Nvfp4VectorRows, Nvfp4GemmMinRows) comes from these cells. Two
 // copies of each weight, alternated; random codes, E4M3 scales of 1, a
 // tensor scale of 1/64.
 void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (sm_121)
