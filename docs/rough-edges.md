@@ -52,6 +52,7 @@ is part of the composition. Impact: a test that holds exact equality across
 runs with a sampled member in a speculative model's waves must force
 `wave_form` (as `gemma_engine_serving_gpu_test.cc` already does) or compare
 at the same recorded forms.
+
 ## RE-079: A `unit` test that launches on the real device fails under `mise run test` but passes run directly  (2026-11-17, status: worked-around, slice unitgpu)
 
 Workstation, `native` test preset. The no-GPU presets run with
