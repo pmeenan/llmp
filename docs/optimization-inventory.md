@@ -1825,3 +1825,14 @@ tail at 256-cell granularity while the live window at position 1,024 + g is [g, 
   plans (`d2f1e-screen2`: 16x16x512 at 42-46 blocks 1.04-1.15x on gate/up, 42-44 blocks
   1.02-1.07x on down, about 2 ms a step); the norm converts (1.2 ms); product graphs (1.3 ms).
   [Report](experiments/m35-d2f1e/README.md)
+
+### Absorbed MLA at K 320 / V 256 on the fused kernel — 2026-11-17 (MLA320)
+
+`ggml.flash_attn_ext.mma_mla` now takes head 320 / value 256 as well as 576/512, as the pinned
+GGML's `fattn.cu` `case 320` does: 32 query heads to a tile, a GQA ratio that is a multiple of 32,
+cells padded to 256, and V read through its own strides. Before this, Mistral Small 4's attention
+ran decomposed in every layer. The device test passes on sm_86 and GB10 at NMSE at most 1.13e-7
+(bound 5e-4). End to end on spark-b (MXFP4 GGUF, 4 runs an arm), prefill gains 1.02x at depth 256,
+1.32x at 1,024, 2.51x at 3,072 and 3.61x at 7,680. Decode gains 1.07x, 1.18x, 1.44x and 1.99x, so
+decode at 7,680 goes from 18-19 to 39-40 tok/s. The quality gate is unchanged. The 256-token
+prefill cell is below 1.05x but has disjoint ranges. [Report](experiments/m35-mla320/README.md)

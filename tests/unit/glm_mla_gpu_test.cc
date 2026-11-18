@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// GLM-4.7-Flash's absorbed MLA attention on the GPU through planner::Plan,
+// Absorbed MLA attention on the GPU through planner::Plan,
 // kernels::ggml::LowerStep and BoundGraph::Run (labels `gpu`, `models`):
 // Q and K of 576 (the latent 512 and the rotary 64), V the first 512 columns
 // of K's own cells (a view of the same cache), 20 query heads over one KV
 // head, F16 K and mask. It runs the tensor-core kernel the recipe
 // `ggml.flash_attn_ext.mma_mla` instantiates from GGML (fattn.cu's case 576)
 // and the decomposed form (the scores' soft_max), each against the
-// reference executor (op.h's kAttention definition). The harness is
-// gpt_oss_gpu_test's.
+// reference executor (op.h's kAttention definition). The second test does
+// the same at head 320 / value 256 (Mistral Small 4, fattn.cu's case 320, 32
+// query heads a tile). The harness is gpt_oss_gpu_test's.
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -327,6 +328,112 @@ TEST(GlmMlaAttentionGpuTest, AbsorbedAttentionMatchesTheReferenceOnTheDeviceAndD
     ASSERT_TRUE(flat) << flat.error();
     EXPECT_TRUE(flat->implementations.contains("ggml.soft_max"));
     EXPECT_LE(Nmse(flat->values, want), kMaxNmse);
+  }
+}
+
+// The absorbed MLA shape at head 320, value 256 (Mistral Small 4: a 256-wide latent and a 64-wide
+// rotary part; fattn.cu's `case 320`, 32 query heads a tile): 32 query heads over one KV head at
+// decode, prefill tails, a chunk and a chunk with the mask pre-pass; 64 heads (two head tiles);
+// V a separate tensor rather than a view of K (the kernel reads V through its own strides at
+// 320); and unpadded cells, which keep the decomposed form. Each against the reference executor
+// under upstream's NMSE criterion (as above), planned and decomposed.
+TEST(GlmMlaAttentionGpuTest, MlaAttention320MatchesTheReferenceOnTheDeviceAndDecomposed) {
+  constexpr std::uint64_t kHeadK = 320;
+  constexpr std::uint64_t kHeadV = 256;
+  constexpr double kMaxNmse = 5e-4;
+  std::mt19937 random(320);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * scale;
+    return out;
+  };
+  struct Shape {
+    std::uint64_t rows;
+    std::uint64_t cells;
+    std::uint64_t heads;
+    bool view;  // V a view of K's cells (as mla.cc builds it) or its own tensor
+  };
+  for (const Shape s :
+       {Shape{1, 512, 32, true}, Shape{2, 512, 32, true}, Shape{5, 512, 32, true},
+        Shape{64, 512, 32, true}, Shape{1104, 2048, 32, true}, Shape{1, 7936, 32, true},
+        Shape{1, 512, 64, true}, Shape{9, 512, 64, true}, Shape{1, 512, 32, false},
+        Shape{9, 768, 32, false}, Shape{1, 333, 32, true}, Shape{9, 1000, 32, true}}) {
+    SCOPED_TRACE(std::to_string(s.rows) + " rows, " + std::to_string(s.cells) + " cells, " +
+                 std::to_string(s.heads) + " heads, V " + (s.view ? "a view" : "separate"));
+    const std::uint64_t rows = s.rows;
+    const std::uint64_t cells = s.cells;
+    const std::uint64_t past = cells - rows;  // cells before the first row
+    std::vector<float> mask(cells * rows, -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t c = 0; c <= past + r && c < cells; ++c) mask[(r * cells) + c] = 0.0F;
+    }
+    const auto build = [&](Bindings& bind) {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto q =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHeadK, rows, s.heads})), "q");
+      const auto cache =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHeadK, cells, 1})), "k");
+      const std::uint64_t cell_bytes = kHeadK * 2;
+      const auto k = b.View(cache, ir::ShapeOf({kHeadK, cells, 1, 1}),
+                            {2, cell_bytes, cell_bytes * cells, cell_bytes * cells}, 0);
+      ir::TensorId v{};
+      ir::TensorId v_input{};
+      if (s.view) {
+        v = b.Permute(b.View(cache, ir::ShapeOf({kHeadV, 1, cells, 1}),
+                             {2, kHeadV * 2, cell_bytes, cell_bytes * cells}, 0),
+                      {0, 2, 1, 3});
+      } else {
+        v_input = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHeadV, cells, 1})), "v");
+        v = v_input;
+      }
+      const auto m = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, rows})), "mask");
+      b.Output(b.Attention(q, k, v, m, {},
+                           {.scale = 1.0F / std::sqrt(static_cast<float>(kHeadK)),
+                            .accumulate = ir::Accumulate::kF32}));
+      random.seed(320 + rows + cells + s.heads);
+      bind.values.emplace_back(q, values(kHeadK * rows * s.heads, 1.0F));
+      bind.values.emplace_back(cache, values(kHeadK * cells, 1.0F));
+      if (!s.view) bind.values.emplace_back(v_input, values(kHeadV * cells, 1.0F));
+      bind.values.emplace_back(m, mask);
+      return std::move(b).Finish();
+    };
+    Bindings bind;
+    auto graph = build(bind);
+    ASSERT_TRUE(graph) << graph.error().detail;
+    auto exec = kn::reference::Executor::Create(*graph);
+    ASSERT_TRUE(exec);
+    for (const auto& [id, vals] : bind.values) ASSERT_TRUE(exec->BindValues(id, vals));
+    ASSERT_TRUE(exec->Run());
+    const auto want_f = exec->Values(graph->outputs()[0]);
+    ASSERT_TRUE(want_f);
+    const std::vector<double> want(want_f->begin(), want_f->end());
+    const auto planned = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(planned) << planned.error();
+    std::string ran;
+    for (const auto& name : planned->implementations) ran += " " + name;
+    EXPECT_EQ(planned->implementations.contains("ggml.flash_attn_ext.mma_mla"), cells % 256 == 0)
+        << "ggml.flash_attn_ext.mma_mla vs ran" << ran;
+    EXPECT_LE(Nmse(planned->values, want), kMaxNmse);
+    std::printf("D320 %llu rows %llu cells %llu heads: planned worst gap %.2e nmse %.2e\n",
+                static_cast<unsigned long long>(rows), static_cast<unsigned long long>(cells),
+                static_cast<unsigned long long>(s.heads), WorstGap(planned->values, want),
+                Nmse(planned->values, want));
+
+    auto expanded = ir::ExpandWithMap(*graph, true);
+    ASSERT_TRUE(expanded) << expanded.error().detail;
+    Bindings moved;
+    for (const auto& [id, vals] : bind.values) {
+      moved.values.emplace_back(expanded->map[id.v], vals);
+    }
+    const auto flat = RunOnGpu(expanded->graph, moved);
+    ASSERT_TRUE(flat) << flat.error();
+    EXPECT_TRUE(flat->implementations.contains("ggml.soft_max"));
+    EXPECT_LE(Nmse(flat->values, want), kMaxNmse);
+    std::printf("D320 %llu rows %llu cells %llu heads: decomposed nmse %.2e\n",
+                static_cast<unsigned long long>(rows), static_cast<unsigned long long>(cells),
+                static_cast<unsigned long long>(s.heads), Nmse(flat->values, want));
   }
 }
 

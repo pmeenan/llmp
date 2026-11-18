@@ -3788,7 +3788,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                      CheckFlashAttnVecCommon(node)
                  ? "ggml.flash_attn_ext.vec_common"
                  : "ggml.flash_attn_ext.mma_common";
-    if (head == 576 && CheckFlashAttnMmaMla(node)) return "ggml.flash_attn_ext.mma_mla";
+    if ((head == 576 || head == 320) && CheckFlashAttnMmaMla(node))
+      return "ggml.flash_attn_ext.mma_mla";
     if (head != 256 && head != 512) return Refused("unsupported attention group head");
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] == 2 * node->src[1]->ne[2])
       return device_.flash_attn_vec256 && device_.flash_attn_vec256(node) ? kFlashAttnVec256Name
@@ -6563,7 +6564,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
     auto* copy = made_[i];
     const bool checked =
         copy != nullptr && (selected == kKvDecodeF16Name ? CheckKvDecodeF16(copy).has_value()
-                                                          : CheckConvert(copy).has_value());
+                                                         : CheckConvert(copy).has_value());
     if (!copy || placed == placed_root_.end() || p_.root(output) != output || !checked ||
         copy->src[1] != placed->second || copy->view_src != copy->src[1] || copy->view_offs != 0 ||
         copy->type != copy->src[1]->type || !std::ranges::equal(copy->nb, copy->src[1]->nb))

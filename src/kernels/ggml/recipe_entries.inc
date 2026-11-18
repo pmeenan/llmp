@@ -645,7 +645,8 @@ LLMP_GGML_RECIPE("ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir:
 LLMP_GGML_RECIPE("ggml.flash_attn_ext.mma_mla", llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "upstream D576/512 MMA for absorbed MLA, V read from K's tile, F16 KV and mask, "
                  "query heads grouped 4/16/32 as fattn.cu's case 576 picks them (GLM-4.7-Flash's "
-                 "20 over one KV head), original stream-k fixup",
+                 "20 over one KV head); D320/256 with 32 query heads a tile as its case 320 "
+                 "(Mistral Small 4); original stream-k fixup",
                  1, ([](ConstNodes n) { return CheckFlashAttnMmaMla(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return FlashAttnMmaMla(launch, n[0]); }))
 

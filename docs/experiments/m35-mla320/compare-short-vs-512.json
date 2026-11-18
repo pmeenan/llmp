@@ -1,0 +1,199 @@
+{
+ "format": "llmp-logit-compare/1",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 126,
+  "max_abs_ppl_delta_pct": 3.9897,
+  "max_mean_abs_nll_diff": 0.246
+ },
+ "bounds_sha256": "20a1364cff56c19f3d35d8a1e2423acc7fabe4ab8b4e4587af734ac5581b7913",
+ "driver_sha256": {
+  "logits.py": "b0685651e91a9755f1c8307ac11859bb8c07a640ee83e2e8ea129a8d03a37cfc"
+ },
+ "candidate": {
+  "path": "/home/pmeenan/.local/share/llmp/m35-f8/qg-MXFP4_MOE-mistral/native-short-mla320.jsonl",
+  "sha256": "d743243495d9bb3a3063583cdd2d9e30cea32a0e1da05815964cbfda23b0c301",
+  "header": {
+   "checkpoint": "unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff/MXFP4_MOE/Mistral-Small-4-119B-2603-MXFP4_MOE-00001-of-00003.gguf (metadata arm mistral)",
+   "driver_sha256": {
+    "logits.py": "b0685651e91a9755f1c8307ac11859bb8c07a640ee83e2e8ea129a8d03a37cfc"
+   },
+   "engine": "llmpalooza",
+   "engine_pin": "llmp-runtime 35e7442b9a95e3ba4e0fc691e13024f45c988231af1aad2a62cf06024db19648",
+   "format": "llmp-logits/1",
+   "image": null,
+   "prompts_sha256": "b29868332a37c4622de52de7e3d440ea80e42e92fbeb6d1d82f4f0ade2c5d285",
+   "settings": {
+    "base": "http://127.0.0.1:18927",
+    "model": "mistral4",
+    "prompt_logprobs": 20,
+    "route": "/v1/completions",
+    "server": null
+   },
+   "top_k": 20
+  }
+ },
+ "reference": {
+  "path": "/home/pmeenan/.local/share/llmp/m35-f8/qg-MXFP4_MOE-mistral/reference-short.jsonl",
+  "sha256": "37864aea1f9200b445bfb44e47e24c01114930e0cad8e964b7ebe31708a6b00a",
+  "header": {
+   "checkpoint": "unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff/MXFP4_MOE/Mistral-Small-4-119B-2603-MXFP4_MOE-00001-of-00003.gguf (metadata arm mistral)",
+   "driver_sha256": {
+    "llamacpp_logits.cc": "5248431ecf607d7d9cfa4a6e51c962dc3e8df696e3d78b98011c52619e0651d8",
+    "logits.py": "493474276c56ebf57447d6a8b2b864f68bdab9c9ce34d83f984583fd01b32dcc"
+   },
+   "engine": "llama.cpp",
+   "engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+   "format": "llmp-logits/1",
+   "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+   "prompts_sha256": "b29868332a37c4622de52de7e3d440ea80e42e92fbeb6d1d82f4f0ade2c5d285",
+   "settings": {
+    "flash_attn": "on",
+    "kv_unified": false,
+    "log_softmax": "float64",
+    "n_batch": 512,
+    "n_ctx": 1024,
+    "n_gpu_layers": -1,
+    "n_ubatch": 512,
+    "n_vocab": 131072,
+    "swa_full": false,
+    "type_k": "default",
+    "type_v": "default"
+   },
+   "top_k": 20
+  }
+ },
+ "result": {
+  "targets": 1023,
+  "candidate": {
+   "nll": 2.5522349258328627,
+   "ppl": 12.835758718652038
+  },
+  "reference": {
+   "nll": 2.5471542037023265,
+   "ppl": 12.770709184502731
+  },
+  "ppl_delta_pct": 0.5093650885750645,
+  "mean_abs_nll_diff": 0.18455282806879483,
+  "max_abs_nll_diff": 2.3909828203098797,
+  "max_abs_nll_diff_at": [
+   0,
+   13
+  ],
+  "top1_agreement": 0.9100684261974584,
+  "greedy_mismatches": 92,
+  "near_tie_mismatches": 59,
+  "hard_mismatches": 33,
+  "hard_mismatch_examples": [
+   {
+    "document": 0,
+    "position": 1,
+    "candidate_argmax": 4019,
+    "reference_argmax": 1035,
+    "reference_gap": 1.3706121444702148,
+    "candidate_gap": 2.355466842651367
+   },
+   {
+    "document": 0,
+    "position": 16,
+    "candidate_argmax": 1534,
+    "reference_argmax": 1111,
+    "reference_gap": 1.127211570739746,
+    "candidate_gap": 0.30750274658203125
+   },
+   {
+    "document": 0,
+    "position": 55,
+    "candidate_argmax": 3180,
+    "reference_argmax": 1736,
+    "reference_gap": 0.4005146026611328,
+    "candidate_gap": 1.3328933715820312
+   },
+   {
+    "document": 0,
+    "position": 86,
+    "candidate_argmax": 11277,
+    "reference_argmax": 6896,
+    "reference_gap": 1.1482648849487305,
+    "candidate_gap": 0.04666328430175781
+   },
+   {
+    "document": 0,
+    "position": 108,
+    "candidate_argmax": 126481,
+    "reference_argmax": 30915,
+    "reference_gap": 0.06863021850585938,
+    "candidate_gap": 0.6023578643798828
+   },
+   {
+    "document": 0,
+    "position": 148,
+    "candidate_argmax": 1278,
+    "reference_argmax": 1455,
+    "reference_gap": 0.583892822265625,
+    "candidate_gap": 0.2228870391845703
+   },
+   {
+    "document": 0,
+    "position": 159,
+    "candidate_argmax": 1261,
+    "reference_argmax": 40724,
+    "reference_gap": 0.16136932373046875,
+    "candidate_gap": 2.068439483642578
+   },
+   {
+    "document": 0,
+    "position": 164,
+    "candidate_argmax": 10547,
+    "reference_argmax": 14240,
+    "reference_gap": 0.06057167053222656,
+    "candidate_gap": 0.6550235748291016
+   },
+   {
+    "document": 0,
+    "position": 170,
+    "candidate_argmax": 20911,
+    "reference_argmax": 35756,
+    "reference_gap": 2.471160888671875,
+    "candidate_gap": 1.3111743927001953
+   },
+   {
+    "document": 0,
+    "position": 188,
+    "candidate_argmax": 3403,
+    "reference_argmax": 3346,
+    "reference_gap": 0.6238079071044922,
+    "candidate_gap": 0.6963443756103516
+   }
+  ],
+  "topk_overlap": 0.8856793743890538
+ },
+ "checks": [
+  {
+   "bound": "expected_targets",
+   "value": 1023,
+   "limit": 1023,
+   "pass": true
+  },
+  {
+   "bound": "max_hard_mismatches",
+   "value": 33,
+   "limit": 126,
+   "pass": true
+  },
+  {
+   "bound": "max_abs_ppl_delta_pct",
+   "value": 0.5093650885750645,
+   "limit": 3.9897,
+   "pass": true
+  },
+  {
+   "bound": "max_mean_abs_nll_diff",
+   "value": 0.18455282806879483,
+   "limit": 0.246,
+   "pass": true
+  }
+ ],
+ "pass": true
+}

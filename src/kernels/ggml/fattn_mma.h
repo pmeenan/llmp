@@ -77,10 +77,12 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeGroup4(int head, int
                                                                    int device);
 MmaCase FlashAttnMmaCaseGroup4(int head, int columns);
 int FlashAttnMmaColumnsGroup4(int head, long long rows, bool turing_only);
-// The absorbed-MLA case, head 576 and value 512 (fattn_mma_mla.cu): group
-// (query heads a tile) 4, 16 or 32, and the column tiles upstream picks for it.
-std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int columns, int group, int device);
-MmaCase FlashAttnMmaCaseMla(int columns, int group);
+// The absorbed-MLA cases (fattn_mma_mla.cu): head 576 and value 512, group
+// (query heads a tile) 4, 16 or 32; head 320 and value 256, group 32; and the
+// column tiles upstream picks for them.
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int head, int columns, int group,
+                                                                int device);
+MmaCase FlashAttnMmaCaseMla(int head, int columns, int group);
 
 }  // namespace llmp::kernels::ggml::detail
 

@@ -1,0 +1,50 @@
+{
+  "mode": "speed",
+  "api": "llmp",
+  "peak_gib": 113.64986038208008,
+  "memory": {
+    "before_kb": 122563852,
+    "ready": {
+      "MemFree": 36443844,
+      "MemAvailable": 38616240,
+      "Cached": 2579712,
+      "Shmem": 47648
+    },
+    "at_peak": {
+      "MemFree": 1219344,
+      "MemAvailable": 3393336,
+      "Cached": 2583396,
+      "Shmem": 49696,
+      "EngineRSS": 1321000
+    },
+    "peak_engine_rss_kb": 1330572
+  },
+  "result": [
+    {
+      "depth": 7680,
+      "repeat": 0,
+      "prefill_s": 17.23284131498076,
+      "prefill_tok_s": 445.660692837905,
+      "gen_wall_s": 23.8879576070467,
+      "tokens": 128,
+      "decode_tok_s": 19.083062478022534,
+      "timings": null,
+      "decode_slope_tok_s": 19.105666854196727,
+      "gen_long_wall_s": 43.98670647200197,
+      "tokens_long": 512
+    },
+    {
+      "depth": 7680,
+      "repeat": 1,
+      "prefill_s": 17.338866887032054,
+      "prefill_tok_s": 442.93551879932613,
+      "gen_wall_s": 23.88621729996521,
+      "tokens": 128,
+      "decode_tok_s": 19.39715945997537,
+      "timings": null,
+      "decode_slope_tok_s": 19.081689561341282,
+      "gen_long_wall_s": 44.01022145408206,
+      "tokens_long": 512
+    }
+  ]
+}

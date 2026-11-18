@@ -13,6 +13,14 @@
 // for 576/512. The kernel reads V from K's tile (`V_is_K_view`, fixed for
 // DKQ 576), so the recipe requires V to be K's first 512 columns.
 //
+// The same kernel at head 320, value 256 (Mistral Small 4's absorbed MLA: a
+// 256-wide latent plus a 64-wide rotary part): fattn.cu's `case 320`, which
+// groups 32 query heads to a tile and asserts a GQA ratio that is a multiple
+// of 32, through switch_ncols1<320, 256, 32> (ncols1 1 or 2), instantiated as
+// template-instances/fattn-mma-f16-instance-ncols1_{1,2}-ncols2_32.cu do.
+// The kernel reads V through its own pointer and strides at head 320
+// (`V_is_K_view` is DKQ == 576 only), so V need not be a view of K.
+//
 // PlanFlashAttnMmaMla is a recorded copy of launch_fattn's host arithmetic with
 // stream-k on (fattn-common.cuh:1085-1180) for a GQA ratio that need not be a
 // multiple of the tile's group (ntiles_z_gqa = ceil(ratio / group)), so the pool
@@ -45,11 +53,19 @@ DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16);
 DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16);
 DECL_FATTN_MMA_F16_CASE(576, 512, 1, 32);
 DECL_FATTN_MMA_F16_CASE(576, 512, 2, 32);
+DECL_FATTN_MMA_F16_CASE(320, 256, 1, 32);
+DECL_FATTN_MMA_F16_CASE(320, 256, 2, 32);
 
 namespace llmp::kernels::ggml::detail {
 
-std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int columns, int group,
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int head, int columns, int group,
                                                                 int device) {
+  if (head == 320) {
+    if (group == 32 && columns == 1) return MmaShape<320, 1, false, 32, false, 256>(device);
+    if (group == 32 && columns == 2) return MmaShape<320, 2, false, 32, false, 256>(device);
+    return std::unexpected(std::string("no D=320/256 MMA case for this group and column count"));
+  }
+  if (head != 576) return std::unexpected(std::string("no absorbed-MLA MMA case for this head"));
   if (group == 4) {
     switch (columns) {
       case 2:
@@ -87,7 +103,13 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int columns, int
   return std::unexpected(std::string("no D=576/512 MMA case for this group and column count"));
 }
 
-MmaCase FlashAttnMmaCaseMla(int columns, int group) {
+MmaCase FlashAttnMmaCaseMla(int head, int columns, int group) {
+  if (head == 320) {
+    if (group == 32 && columns == 1) return &ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 1, 32>;
+    if (group == 32 && columns == 2) return &ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 2, 32>;
+    return nullptr;
+  }
+  if (head != 576) return nullptr;
   if (group == 4) {
     switch (columns) {
       case 2:
@@ -139,8 +161,9 @@ constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)
 
 std::uint64_t Round(std::uint64_t bytes) { return (bytes + kBlock - 1) / kBlock * kBlock; }
 
-// fattn.cu's `case 576` (which tile group, by device class, rows and cells),
-// then ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1's column choice.
+// fattn.cu's `case 576` (which tile group, by device class, rows and cells)
+// or `case 320` (always 32), then ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1's
+// column choice.
 struct MlaTile {
   int group = 4;
   int columns = 2;
@@ -148,9 +171,12 @@ struct MlaTile {
 
 // The ratio-20 branch is upstream's own rule for GLM-4.7-Flash, copied as it is; do not
 // generalize it (the capability admits only ratio 20).
-MlaTile ChooseMlaTile(int cc, std::int64_t rows, std::int64_t cells, std::int64_t ratio) {
+MlaTile ChooseMlaTile(int cc, std::int64_t head, std::int64_t rows, std::int64_t cells,
+                      std::int64_t ratio) {
   int group = 4;
-  if (ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {  // GLM 4.7 Flash
+  if (head == 320) {
+    group = 32;
+  } else if (ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {  // GLM 4.7 Flash
     if (cc >= GGML_CUDA_CC_DGX_SPARK) {
       group = rows <= 8 ? 16 : 4;
     } else if (cc >= GGML_CUDA_CC_BLACKWELL) {
@@ -195,10 +221,10 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   FlashAttnMmaPlan plan;
   plan.head = static_cast<int>(q->ne[0]);
   const std::int64_t ratio = q->ne[2] / k->ne[2];
-  const MlaTile tile = ChooseMlaTile(cc, q->ne[1], k->ne[1], ratio);
+  const MlaTile tile = ChooseMlaTile(cc, q->ne[0], q->ne[1], k->ne[1], ratio);
   plan.group = tile.group;
   plan.columns = tile.columns;
-  auto shape = detail::FlashAttnMmaShapeMla(plan.columns, plan.group, launch.device());
+  auto shape = detail::FlashAttnMmaShapeMla(plan.head, plan.columns, plan.group, launch.device());
   if (!shape) {
     return std::unexpected(KernelFailure{.error = KernelError::kUnknown, .detail = shape.error()});
   }
@@ -255,8 +281,8 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
 std::expected<void, KernelFailure> FlashAttnMmaMla(LaunchContext& launch, ggml_tensor* node) {
   auto plan = PlanFlashAttnMmaMla(launch, node);
   if (!plan) return std::unexpected(plan.error());
-  const auto run = detail::FlashAttnMmaCaseMla(plan->columns, plan->group);
-  if (run == nullptr) return detail::Rejected("no D=576/512 MMA query tile");
+  const auto run = detail::FlashAttnMmaCaseMla(plan->head, plan->columns, plan->group);
+  if (run == nullptr) return detail::Rejected("no absorbed-MLA MMA query tile");
   return launch.Run(base::Bytes(plan->scratch),
                     [node, run](ggml_backend_cuda_context& context) { run(context, node); });
 }

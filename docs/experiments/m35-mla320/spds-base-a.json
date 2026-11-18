@@ -1,0 +1,102 @@
+{
+  "mode": "speed",
+  "api": "llmp",
+  "peak_gib": 113.97524642944336,
+  "memory": {
+    "before_kb": 122775708,
+    "ready": {
+      "MemFree": 37861304,
+      "MemAvailable": 38496564,
+      "Cached": 1506208,
+      "Shmem": 47576
+    },
+    "at_peak": {
+      "MemFree": 2418268,
+      "MemAvailable": 3264000,
+      "Cached": 1678532,
+      "Shmem": 49640,
+      "EngineRSS": 1380092
+    },
+    "peak_engine_rss_kb": 1380648
+  },
+  "result": [
+    {
+      "depth": 256,
+      "repeat": 0,
+      "prefill_s": 0.5124395049642771,
+      "prefill_tok_s": 499.5711640495908,
+      "gen_wall_s": 4.076652687974274,
+      "tokens": 128,
+      "decode_tok_s": 35.631987616618325,
+      "timings": null,
+      "decode_slope_tok_s": 40.43283190291862,
+      "gen_long_wall_s": 13.57388505898416,
+      "tokens_long": 512
+    },
+    {
+      "depth": 256,
+      "repeat": 1,
+      "prefill_s": 0.5097075289813802,
+      "prefill_tok_s": 502.2488102375113,
+      "gen_wall_s": 3.724913013051264,
+      "tokens": 128,
+      "decode_tok_s": 39.499808217308825,
+      "timings": null,
+      "decode_slope_tok_s": 39.14447295610451,
+      "gen_long_wall_s": 13.53472704300657,
+      "tokens_long": 512
+    },
+    {
+      "depth": 1024,
+      "repeat": 0,
+      "prefill_s": 1.0630799720529467,
+      "prefill_tok_s": 963.23891609257,
+      "gen_wall_s": 4.621671144966967,
+      "tokens": 128,
+      "decode_tok_s": 35.6882805101783,
+      "timings": null,
+      "decode_slope_tok_s": 35.20258459487552,
+      "gen_long_wall_s": 15.529961102060042,
+      "tokens_long": 512
+    },
+    {
+      "depth": 1024,
+      "repeat": 1,
+      "prefill_s": 1.0775961530162022,
+      "prefill_tok_s": 950.2632290713121,
+      "gen_wall_s": 4.610553693957627,
+      "tokens": 128,
+      "decode_tok_s": 35.94721944101213,
+      "timings": null,
+      "decode_slope_tok_s": 35.141231816412194,
+      "gen_long_wall_s": 15.537888341932558,
+      "tokens_long": 512
+    },
+    {
+      "depth": 3072,
+      "repeat": 0,
+      "prefill_s": 4.485149190062657,
+      "prefill_tok_s": 684.9270492063798,
+      "gen_wall_s": 8.967909093014896,
+      "tokens": 128,
+      "decode_tok_s": 28.330761126947895,
+      "timings": null,
+      "decode_slope_tok_s": 27.867571815364393,
+      "gen_long_wall_s": 22.74736582301557,
+      "tokens_long": 512
+    },
+    {
+      "depth": 3072,
+      "repeat": 1,
+      "prefill_s": 4.480575771071017,
+      "prefill_tok_s": 685.6261688139431,
+      "gen_wall_s": 8.996693696943112,
+      "tokens": 128,
+      "decode_tok_s": 28.12149772981745,
+      "timings": null,
+      "decode_slope_tok_s": 27.857843705126893,
+      "gen_long_wall_s": 22.780962288030423,
+      "tokens_long": 512
+    }
+  ]
+}
