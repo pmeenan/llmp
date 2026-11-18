@@ -28,6 +28,30 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-080: Under `wave_form = "auto"`, a wave with a sampling member picks its form by the clock, so exact-invariant tests lose their fixed composition  (2026-11-17, status: worked-around, slice RegFix)
+
+Spark (GB10), main `64b5feb4`, `HistoryRowsGemmaGpu` (gemma3, gemma26,
+gemma31). Observed: the greedy owner's logits rows differed between two
+runs whose sampled peer differed only in content and seed (`SameRows`,
+content independence) since SpeedPolicy-1 (`0da06c21`); green at
+`987ef692`. Cause: before SpeedPolicy-1 a wave with a sampling member
+always speculated and "wall time never changes a schedule"; since, sampled
+waves keep their own costs, measured in service from wave times
+(`AdaptiveWaveMode`, "Calibrate": both forms in turns until a width has a
+cost, then probes), and the test's runs share one server. So which waves
+verify draft rows and which decode plain rows follows the clock, and the
+owner's rows take the other arithmetic (multi-row verify against one-row
+decode). Not a cross-request leak: with `wave_form` forced (a forced form
+takes every wave of two or more), `"speculative"` and `"plain"` alike, all
+three models pass bit-exact content independence and reproducibility, rows
+kept and tokens only; the same build in `auto` fails. Also note: since
+SampSpec-1 a sampled peer speculates on its own history copies (Gemma 4
+26B/31B peers drafted 68 and 23 rows), so "a sampled request never
+proposes" no longer holds. Reproducibility is an invariant at a fixed composition, and the form
+is part of the composition. Impact: a test that holds exact equality across
+runs with a sampled member in a speculative model's waves must force
+`wave_form` (as `gemma_engine_serving_gpu_test.cc` already does) or compare
+at the same recorded forms.
 ## RE-079: A `unit` test that launches on the real device fails under `mise run test` but passes run directly  (2026-11-17, status: worked-around, slice unitgpu)
 
 Workstation, `native` test preset. The no-GPU presets run with

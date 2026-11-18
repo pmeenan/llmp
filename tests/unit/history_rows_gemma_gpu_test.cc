@@ -7,9 +7,16 @@
 // hold whatever the multi-row verify's arithmetic.
 //
 // A greedy owner whose prompt repeats a passage, so its own history proposes
-// drafts, generates beside a sampled peer. A sampled request never proposes,
-// so every wave's composition (which units verify how many rows) is the
-// greedy owner's alone. Then:
+// drafts, generates beside a sampled peer, with every wave's form forced:
+// `wave_form = "speculative"` (draft-verify waves) and, as its own case,
+// `"plain"` (one-row decode waves beside the peer's). In `auto`, a wave with
+// a sampling member chooses its form by costs measured in service
+// (SpeedPolicy-1, execution/adaptive_wave_mode.h), so its form follows the
+// clock and the exact invariants below would not be at a fixed composition
+// (RE-080). In draft-verify waves the sampled peer may also speculate on its
+// own history copies (SampSpec-1; Gemma 4's peers do), so its verify rows
+// follow its content; the owner's rows are held bit-identical across that
+// too, as they were before. Then:
 // - content independence: the greedy owner's tokens and every logits row are
 //   bit-identical when the peer's prompt content and seed change at the same
 //   length;
@@ -36,6 +43,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <vector>
@@ -59,7 +67,7 @@ constexpr std::uint32_t kPeerTokens = 64;  // never ends before the greedy owner
 struct Owners {
   std::array<std::vector<std::int32_t>, 2> tokens;
   std::array<std::vector<std::vector<float>>, 2> rows;
-  std::uint64_t drafted = 0, accepted = 0;
+  std::uint64_t drafted = 0, accepted = 0, peer_drafted = 0;
 };
 
 bool SameRows(const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b) {
@@ -73,6 +81,8 @@ bool SameRows(const std::vector<std::vector<float>>& a, const std::vector<std::v
 
 class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
  protected:
+  // The forced form of every wave of two (RE-080).
+  virtual const char* WaveForm() const { return "speculative"; }
   void SetUp() override {
     const std::filesystem::path installed = llmp::test_support::V1Store();
     const auto artifact = llmp::test_support::V1IdNamed(GetParam());
@@ -104,6 +114,7 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
     entry.overrides["context"] = std::int64_t{4096};
     entry.overrides["max_slots"] = std::int64_t{2};
     entry.overrides["history_rows"] = std::int64_t{kHistoryRows};
+    entry.overrides["wave_form"] = std::string(WaveForm());  // a fixed composition
     config.models.push_back(entry);
     server = std::make_unique<rt::Server>(config, roles, options, stderr);
     auto r = server->Start(true);
@@ -203,12 +214,53 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
       out.rows[id] = output[id].logits;
     }
     out.drafted = output[0].drafted;
+    out.peer_drafted = output[1].drafted;
     out.accepted = output[0].accepted;
     if (out.tokens[0].size() != kGreedyTokens)
       return std::unexpected("the greedy owner did not generate its tokens");
     if (rows && out.rows[0].size() != kGreedyTokens)
       return std::unexpected("the greedy owner's rows were not kept");
     return {};
+  }
+
+  // The exact invariants, in the forced form's waves.
+  void ExpectInvariants() {
+    const bool speculative = std::string_view(WaveForm()) == "speculative";
+    for (const bool rows : {true, false}) {
+      SCOPED_TRACE(rows ? "rows kept" : "tokens only");
+      Owners a, b, again;
+      for (auto [owners, at, seed] :
+           {std::tuple{&a, 400U, 11U}, std::tuple{&b, 700U, 12U}, std::tuple{&again, 400U, 11U}}) {
+        const auto ran = Run(Peer(at), seed, rows, *owners);
+        ASSERT_TRUE(ran) << ran.error();
+      }
+      if (speculative) {
+        // The history copies speculated, and some drafts were kept.
+        EXPECT_GT(a.drafted, 0U);
+        EXPECT_GT(a.accepted, 0U);
+        RecordProperty(rows ? "peer_drafted_rows" : "peer_drafted_tokens",
+                       static_cast<int>(a.peer_drafted));
+      } else {
+        // Plain waves draft nothing, for either owner.
+        EXPECT_EQ(a.drafted + b.drafted + again.drafted, 0U);
+        EXPECT_EQ(a.peer_drafted + b.peer_drafted + again.peer_drafted, 0U);
+      }
+      // The peer differed in content.
+      EXPECT_NE(a.tokens[1], b.tokens[1]);
+      // Content independence at a fixed composition.
+      EXPECT_EQ(a.tokens[0], b.tokens[0]);
+      EXPECT_TRUE(SameRows(a.rows[0], b.rows[0]));
+      // Bit-reproducible at a fixed composition, for both owners.
+      EXPECT_EQ(a.tokens[0], again.tokens[0]);
+      EXPECT_EQ(a.tokens[1], again.tokens[1]);
+      EXPECT_TRUE(SameRows(a.rows[0], again.rows[0]));
+      EXPECT_TRUE(SameRows(a.rows[1], again.rows[1]));
+      if (rows)
+        for (const auto& row : a.rows[0])
+          EXPECT_TRUE(std::ranges::all_of(row, [](float v) { return std::isfinite(v); }));
+      RecordProperty(rows ? "drafted_rows" : "drafted_tokens", static_cast<int>(a.drafted));
+      RecordProperty(rows ? "accepted_rows" : "accepted_tokens", static_cast<int>(a.accepted));
+    }
   }
 
   std::vector<std::int32_t> passage;
@@ -221,36 +273,25 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
 };
 
 TEST_P(HistoryRowsGemmaGpu, AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible) {
-  for (const bool rows : {true, false}) {
-    SCOPED_TRACE(rows ? "rows kept" : "tokens only");
-    Owners a, b, again;
-    for (auto [owners, at, seed] :
-         {std::tuple{&a, 400U, 11U}, std::tuple{&b, 700U, 12U}, std::tuple{&again, 400U, 11U}}) {
-      const auto ran = Run(Peer(at), seed, rows, *owners);
-      ASSERT_TRUE(ran) << ran.error();
-    }
-    // The history copies speculated, and some drafts were kept.
-    EXPECT_GT(a.drafted, 0U);
-    EXPECT_GT(a.accepted, 0U);
-    // The peer differed in content.
-    EXPECT_NE(a.tokens[1], b.tokens[1]);
-    // Content independence at a fixed composition.
-    EXPECT_EQ(a.tokens[0], b.tokens[0]);
-    EXPECT_TRUE(SameRows(a.rows[0], b.rows[0]));
-    // Bit-reproducible at a fixed composition, for both owners.
-    EXPECT_EQ(a.tokens[0], again.tokens[0]);
-    EXPECT_EQ(a.tokens[1], again.tokens[1]);
-    EXPECT_TRUE(SameRows(a.rows[0], again.rows[0]));
-    EXPECT_TRUE(SameRows(a.rows[1], again.rows[1]));
-    if (rows)
-      for (const auto& row : a.rows[0])
-        EXPECT_TRUE(std::ranges::all_of(row, [](float v) { return std::isfinite(v); }));
-    RecordProperty(rows ? "drafted_rows" : "drafted_tokens", static_cast<int>(a.drafted));
-    RecordProperty(rows ? "accepted_rows" : "accepted_tokens", static_cast<int>(a.accepted));
-  }
+  ExpectInvariants();
+}
+
+// The same invariants in plain waves: each owner decodes one row a wave beside
+// the peer's (the vector attention's path); none verifies drafts.
+class HistoryRowsGemmaPlainGpu : public HistoryRowsGemmaGpu {
+ protected:
+  const char* WaveForm() const override { return "plain"; }
+};
+
+TEST_P(HistoryRowsGemmaPlainGpu, AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible) {
+  ExpectInvariants();
 }
 
 INSTANTIATE_TEST_SUITE_P(Published, HistoryRowsGemmaGpu,
+                         ::testing::Values("gemma3", "gemma26", "gemma31"),
+                         [](const auto& info) { return std::string(info.param); });
+
+INSTANTIATE_TEST_SUITE_P(Published, HistoryRowsGemmaPlainGpu,
                          ::testing::Values("gemma3", "gemma26", "gemma31"),
                          [](const auto& info) { return std::string(info.param); });
 
