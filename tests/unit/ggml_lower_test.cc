@@ -151,6 +151,15 @@ bool SplitGluBand(llmp::format::Encoding e, std::uint64_t rows, std::uint64_t ou
   }
 }
 
+// The RTX 3080 Ti's fusion rows (DevThresh, MeasuredFusionRanks'
+// VecQGluRowSm86): the decomposition won at 2 to 8 columns, any width, for
+// the encodings whose products take GGML's MMVQ there.
+bool Sm86SplitGluBand(llmp::format::Encoding e, std::uint64_t rows) {
+  using llmp::format::Encoding;
+  const bool listed = e == Encoding::kQ6_K || e == Encoding::kQ8_0 || e == Encoding::kQ4_K;
+  return listed && rows >= 2 && rows <= 8;
+}
+
 std::optional<llmp::format::Encoding> EncodingOf(ggml_type type) {
   for (const auto& info : llmp::format::Encodings()) {
     if (info.ggml && info.ggml->type == static_cast<std::uint32_t>(type)) return info.id;
@@ -946,14 +955,16 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
         params = ir::ToBytes(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
         for (const bool automatic : {true, false}) {
           query.automatic_fusion = automatic;
-          EXPECT_EQ(has("llmp.vecq.glu"), !(gb10 && SplitGluBand(encoding, rows)));
+          EXPECT_EQ(has("llmp.vecq.glu"), !(gb10 ? SplitGluBand(encoding, rows)
+                                                    : Sm86SplitGluBand(encoding, rows)));
         }
         // The same GLU with an FFN's outputs.
         glu_operands[0].ne[1] = glu_operands[1].ne[1] = glu_operands[3].ne[0] = 8192;
         query.n = 8192;
         for (const bool automatic : {true, false}) {
           query.automatic_fusion = automatic;
-          EXPECT_EQ(has("llmp.vecq.glu"), !(gb10 && SplitGluBand(encoding, rows, 8192)));
+          EXPECT_EQ(has("llmp.vecq.glu"), !(gb10 ? SplitGluBand(encoding, rows, 8192)
+                                                    : Sm86SplitGluBand(encoding, rows)));
         }
       }
     }
