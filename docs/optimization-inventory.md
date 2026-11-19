@@ -1862,6 +1862,23 @@ The port reaches 80-85% of vLLM's own FA2 on the same shapes (the classification
 mask reads are part of the rest). End to end: Mistral Small 4 MXFP4 1.23x at 3,144 and 7,680 tokens; gpt-oss-120b 1.46x at 3,144 (an unaligned chunk: the relaxation and the port) and 1.01x at 8,192; Qwen3.8-27B 1.02x / 1.005x; Gemma 4 26B-A4B and Muse Glimmer 30B unchanged (0.995-1.00, inside main's run range).
 [Report](experiments/m35-xm2/README.md)
 
+### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
+
+`attention.gdn`'s `state_encoding = "f16"` (per-alias `recurrent_state_encoding`) stores the
+recurrent state in FP16, as ExLlamaV3's `Cache(recurrent_dtype)` does. Every kernel still computes
+in F32 and rounds the state once a pass. `llmp.gdn.step` and the owners' cohort step load and store
+F16, `GdnStepMatch` takes the widening convert, and prefill runs on a widened F32 copy. The step is
+bandwidth-bound: on Qwen3.8-27B EXL3 4.0 at C4, `GdnOwnersStepKernel` goes from 4.40 to 2.05 ms a
+step (2.14x) and the step wall from 71.7 to 69.0 ms. Decode cand/main is 1.008-1.039 (EXL3 4.0),
+1.011-1.048 (3.0) and 1.018-1.035 (Qwen3.5-4B NVFP4 GGUF), 3 rounds each, with no cell regressing.
+Quality at 9,216 tokens is mixed. NVFP4, FP8 and GGUF stay within their references' spread and are
+sometimes closer to the truth. EXL3 4.0 PPL at chunk 512 (0.644 against F32 0.632 + 0.0069 spread; ExLlamaV3 0.630)
+lands further from the BF16 truth than F32 by more than the spread, so the mode is off by default
+(D-108). The MLX keys and exl3-4 C1 hard mismatches have a reference self-pair spread of 0, so the
+bound degenerates; against the reference they pass (q38-mlx mean 0.23301 vs 0.23406; q36-mlx mean
+0.34494 vs 0.34574, PPL 5.3176 vs 5.3658; exl3-4 C1 hard 65 vs 65). ExLlamaV3's own F16 state reaches 0.630 on 4.0, so the remaining loss is in how
+native rounds, not in FP16 storage itself. [Report](experiments/m35-q35c8/README.md)
+
 ### The norm writes the trellis product's F16 input — 2026-11-18 (Q35-C7)
 
 Lowering joins a `ggml.rms_norm_mul.fused` step and the `ggml.convert` of its F32 rows that

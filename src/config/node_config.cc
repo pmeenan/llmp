@@ -1392,6 +1392,7 @@ class Validator {
 
 constexpr std::array<std::string_view, 3> kWaveForms = {"auto", "speculative", "plain"};
 constexpr std::array<std::string_view, 3> kKvCacheEncodings = {"f16", "q8_0", "q4_0"};
+constexpr std::array<std::string_view, 2> kRecurrentStateEncodings = {"f32", "f16"};
 constexpr std::array<std::string_view, 3> kFp4ActivationEncodings = {"q8_1", "fp4", "mxfp8"};
 constexpr std::array<std::string_view, 2> kFp8ActivationEncodings = {"fp8", "bf16"};
 constexpr std::int64_t kU32Max = 0xFFFF'FFFF;
@@ -1441,6 +1442,11 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .choices = kKvCacheEncodings,
      .summary = "KV state encoding; Q8_0 is lossy and requires supported dense attention; "
                 "Q4_0 parses but refuses at model setup until its quality gate passes"},
+    {.key = "recurrent_state_encoding",
+     .type = ModelKeyType::kChoice,
+     .choices = kRecurrentStateEncodings,
+     .summary = "Gated DeltaNet recurrent state encoding (computed in F32, stored as this); "
+                "unset keeps the component's default"},
     {.key = "fp4_activation_encoding",
      .type = ModelKeyType::kChoice,
      .choices = kFp4ActivationEncodings,

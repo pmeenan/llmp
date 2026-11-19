@@ -52,6 +52,10 @@ def config(args, out: pathlib.Path, slots: int, context: int, chunk: int) -> pat
             + f'max_slots = {slots}\n'
             + (f'kv_cache_encoding = "{os.environ.get("F1_KV_ENCODING", "f16")}"\n'
                if os.environ.get("F1_KV_ENCODING", "f16") else "")
+            # F1_RECURRENT_ENCODING: the recurrent state's encoding (Q35-C8's "f16" or "f32");
+            # unset omits the key (the component's default).
+            + (f'recurrent_state_encoding = "{os.environ["F1_RECURRENT_ENCODING"]}"\n'
+               if os.environ.get("F1_RECURRENT_ENCODING") else "")
             # Extra tables (a diagnostic run's `[memory] mode`), recorded in launch.json.
             + os.environ.get("F1_EXTRA_TOML", "").replace("\\n", "\n"))
     path = out / "llmp.toml"

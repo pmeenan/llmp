@@ -874,8 +874,9 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
       std::ranges::none_of(admitted_semantic, [](std::uint8_t byte) { return byte != 0; }))
     return Refused("numerical source facts differ from the active admitted source");
   // A single stage is the admitted spec itself, or it under the alias-wide
-  // quantized (Q8_0 or Q4_0) KV encoding (the one per-alias transform, which no numerical site
-  // reads); a composition's semantic is its canonical spec's.
+  // quantized (Q8_0 or Q4_0) KV encoding or the F16 GDN `state_encoding`. Both per-alias
+  // transforms are stripped unconditionally, so F32-qualified grants bind to F16-state aliases as
+  // to q8 KV; a composition's semantic is its canonical spec's.
   if (model.stages.size() == 1 && model.Digest() != admitted_semantic &&
       components::WithoutKvCacheEncoding(model).Digest() != admitted_semantic)
     return Refused("numerical semantic identity differs from the admitted spec");

@@ -29,8 +29,10 @@
 //     and the output product.
 //
 // Its state is fixed: the convolution's history F32 [(conv - 1) ·
-// channels] and the recurrent state F32 [d · d · v_heads], one cell a
-// request, rewritten whole by every step. A speculative verify never
+// channels] and the recurrent state [d · d · v_heads] in its
+// state_encoding (F32, or F16 as ExLlamaV3 keeps it: computed in F32 and
+// rounded once a pass, Q35-C8), one cell a request, rewritten whole by
+// every step. A speculative verify never
 // writes them (Rollback::kCommit): in a verify step its fragment reads the
 // state and saves each row's convolution input (the qkv rows), the
 // recurrence's q, k and v (its convolution's output, q and k L2-normed),
@@ -70,6 +72,11 @@ constexpr std::array<std::string_view, 3> kPlacements{"none", "pre", "sandwich"}
 
 constexpr std::array<std::string_view, 2> kOutputGates{"sigmoid", "silu"};
 
+// The recurrent state's stored encoding (an alias's recurrent_state_encoding,
+// components/state_encoding.h): every kernel computes in F32 and rounds the
+// state once a pass. The first choice is the default.
+constexpr std::array<std::string_view, 2> kStateEncodings{"f32", "f16"};
+
 constexpr std::array kParams{
     ParamSpec{.name = "output_gate",
               .type = ParamType::kName,
@@ -92,6 +99,10 @@ constexpr std::array kParams{
               .fallback = 0.0},
     // The convolution's kernel.
     ParamSpec{.name = "conv", .type = ParamType::kInt, .least = 2, .most = 64},
+    ParamSpec{.name = "state_encoding",
+              .type = ParamType::kName,
+              .required = false,
+              .choices = kStateEncodings},
 };
 
 enum : std::uint16_t {
@@ -160,17 +171,21 @@ struct Dims {
   std::uint64_t width, hk, hv, d, conv;
   float eps;
   std::string_view placement;
+  format::Encoding state;  // the recurrent state's stored encoding (F32 or F16)
+  std::uint64_t state_bytes() const { return state == format::Encoding::kF16 ? 2 : 4; }
   std::uint64_t channels() const { return (2 * hk * d) + (hv * d); }
 };
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
-  return {.width = in.stage.width,
-          .hk = static_cast<std::uint64_t>(p.Int("k_heads")),
-          .hv = static_cast<std::uint64_t>(p.Int("v_heads")),
-          .d = static_cast<std::uint64_t>(p.Int("head_dim")),
-          .conv = static_cast<std::uint64_t>(p.Int("conv")),
-          .eps = F32(p.Real("eps")),
-          .placement = p.Name("placement")};
+  return {
+      .width = in.stage.width,
+      .hk = static_cast<std::uint64_t>(p.Int("k_heads")),
+      .hv = static_cast<std::uint64_t>(p.Int("v_heads")),
+      .d = static_cast<std::uint64_t>(p.Int("head_dim")),
+      .conv = static_cast<std::uint64_t>(p.Int("conv")),
+      .eps = F32(p.Real("eps")),
+      .placement = p.Name("placement"),
+      .state = p.Name("state_encoding") == "f16" ? format::Encoding::kF16 : format::Encoding::kF32};
 }
 
 bool Folded(const Instance& in, std::string_view fold) {
@@ -189,6 +204,16 @@ bool Grouped(const Instance& in, const Dims& d) { return d.hv != d.hk && !Folded
 ir::TensorId GroupedKeys(ir::Builder& b, ir::TensorId t, const Dims& d, std::uint64_t n) {
   const ir::TensorId one = b.Cont(t, Shape({d.d, 1, d.hk, n}));
   return b.Reshape(b.Repeat(one, Shape({d.d, d.hv / d.hk, d.hk, n})), Shape({d.d, d.hv, n, 1}));
+}
+
+// The recurrent state as the recurrence reads it, F32 [d, d, v_heads, 1]: an
+// F16 state widened by a conversion (which llmp.gdn.step and its owner
+// cohort take into their loads; components/gdn.cc's state contract). The
+// recurrence's new state is stored back by its cache store, rounded to the
+// state's encoding once a pass.
+ir::TensorId Widened(ir::Builder& b, ir::TensorId state, const Dims& d) {
+  const ir::TensorId shaped = b.Reshape(state, Shape({d.d, d.d, d.hv, 1}));
+  return d.state == format::Encoding::kF32 ? shaped : b.Convert(shaped, format::Encoding::kF32);
 }
 
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
@@ -228,10 +253,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   return out;
 }
 
-model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::uint64_t bytes) {
+model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::uint64_t bytes,
+                                 format::Encoding encoding = format::Encoding::kF32) {
   return {.name = std::move(name),
           .kind = kind,
-          .encoding = format::Encoding::kF32,
+          .encoding = encoding,
           .cell_bytes = bytes,
           .cells = model::CellRule::kFixed,
           .fixed_cells = 1,
@@ -242,7 +268,8 @@ model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   return {
       .tensors = {Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.channels() * 4),
-                  Fixed("recurrent", model::StateKind::kRecurrent, d.d * d.d * d.hv * 4)}};
+                  Fixed("recurrent", model::StateKind::kRecurrent,
+                        d.d * d.d * d.hv * d.state_bytes(), d.state)}};
 }
 
 // By heads: the gate/beta/alpha products' value-head columns, their
@@ -388,7 +415,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       f.step.Save(in, "beta", b.Reshape(rows_of(beta, s, 2), Shape({d.hv, kept})),
                   static_cast<std::uint8_t>(s));
     }
-    const ir::TensorId state = b.Reshape(f.State(s, 1), Shape({d.d, d.d, d.hv, 1}));
+    const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran = b.GatedDeltaNet(grouped ? GroupedKeys(b, q, d, n) : q,
                                             grouped ? GroupedKeys(b, k, d, n) : k, v,
                                             rows_of(gate, s, 2), rows_of(beta, s, 2), state);
@@ -452,7 +479,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
     const ir::TensorId gate = b.Reshape(f.step.Saved(in, "gate", s, d.hv), Shape({1, d.hv, n, 1}));
     const ir::TensorId beta = b.Reshape(f.step.Saved(in, "beta", s, d.hv), Shape({1, d.hv, n, 1}));
-    const ir::TensorId state = b.Reshape(f.State(s, 1), Shape({d.d, d.d, d.hv, 1}));
+    const ir::TensorId state = Widened(b, f.State(s, 1), d);
     const ir::Outputs ran = b.GatedDeltaNet(q, k, v, gate, beta, state);
     const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
     b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
@@ -563,8 +590,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
         }
       }
     }
-    // The state as stored (F32).
-    for (double& v : recurrent) v = Stored(format::Encoding::kF32, v);
+    // The state as stored (F32 or F16), rounded once a pass.
+    for (double& v : recurrent) v = Stored(d.state, v);
     first += seg.rows;
   }
   RmsRows(out, d.d, d.eps, weight(kNorm));

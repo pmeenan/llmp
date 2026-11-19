@@ -1941,7 +1941,11 @@ Outputs DecomposeGdnStep(D& d, const ParamBytes& params) {
                GraphError::kShape, "a state of every value head's matrix")) {
     return {};
   }
-  const TensorId state = b.Reshape(d.Packed(d.s(5)), S(q.ne(0), v.ne(0), v.ne(1), 1));
+  // An F16 state (components/gdn.cc's state_encoding) widens for the
+  // recurrence; its store rounds the new state back.
+  TensorId state = b.Reshape(d.Packed(d.s(5)), S(q.ne(0), v.ne(0), v.ne(1), 1));
+  if (st.format.encoding == format::Encoding::kF16)
+    state = b.Convert(state, format::Encoding::kF32);
   const Outputs ran = b.GatedDeltaNet(d.s(0), d.s(1), d.s(2), d.s(3), d.s(4), state);
   if (!p.write || !b.ok()) {
     return One(ran[0]);

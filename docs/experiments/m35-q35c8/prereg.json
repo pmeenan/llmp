@@ -1,0 +1,26 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "Q35-C8",
+ "written": "2026-11-19, before any F16-state run",
+ "question": "Does keeping attention.gdn's recurrent state in F16 (computed in F32, rounded once a pass) keep quality within the independent reference's spread on every served GDN checkpoint, at depth and in per-token decode?",
+ "arms": {
+  "f32": "candidate build, recurrent_state_encoding = \"f32\" (main's arithmetic)",
+  "f16": "candidate build, recurrent_state_encoding = \"f16\""
+ },
+ "keys": ["q38-27b-exl3-4", "q38-27b-exl3-3", "q38-27b-nvfp4", "q38-27b-fp8", "q38-27b-mlx", "q35-4b-nvfp4", "q36-35b-mlx"],
+ "cells": {
+  "depth_c512": "F17's depth phase (9,216 IDs, teacher-forced logits, chunk 512: the state rounded every 512 rows) for every key, both arms",
+  "depth_c1": "the depth phase at prefill_chunk 1 (every row a decode step through llmp.gdn.step / owners_step: the state rounded every token, 9,215 times) for q35-4b-nvfp4 (GGUF) and q38-27b-exl3-4, both arms"
+ },
+ "truth": "F17's BF16 transformers dumps (truth-Qwen3.8-27B-depth, truth-Qwen3.5-4B-depth, truth-Qwen3.6-35B-A3B-depth) and same-format reference dumps with their self-pair variance (variance-KEY-depth.json), all from F17, unchanged",
+ "metrics": "logits.py compare against the truth: mean |dNLL|, hard mismatches (near tie 0.5), |PPL delta| %",
+ "bound": {
+  "primary": "per key, cell and metric: d_truth(f16) <= d_truth(f32) + reference worst self-pair (variance-KEY-depth.json, the F17 truth_verdict spread). Closer to truth always passes.",
+  "secondary": "F17's own verdict for the f16 arm: bounds-KEY-depth.json against the reference dump, or failing that truth_verdict.py's truth re-gate (as F17 judged f32)"
+ },
+ "decision_tree": {
+  "all_cells_pass_primary_and_secondary": "F16 becomes attention.gdn's default state_encoding (first choice), recurrent_state_encoding = \"f32\" the per-alias opt-out; speed gate decides only whether it also lands as a speed win (it is a numerics-format default, its speed must still not regress any cell beyond main's range)",
+  "a_cell_fails_primary": "F16 stays a per-alias mode, off by default (D-108); numbers recorded; investigate (per-head error growth) before any re-run, never loosen this bound",
+  "secondary_fails_but_f32_fails_it_too": "judged by the primary alone (a pre-existing gap, not this change's)"
+ }
+}

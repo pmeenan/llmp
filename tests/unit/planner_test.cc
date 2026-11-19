@@ -5890,6 +5890,38 @@ TEST(PlannerPatternCoverageTest, GdnStepCannotDiscardAnObservedNextState) {
   }
 }
 
+// Q35-C8: an F16 recurrent state reaches the recurrence through its
+// widening conversion, which gdn_step takes into llmp.gdn.step's loads (its
+// store, or a verify's none); a widening something else reads keeps the
+// unfused form.
+TEST(PlannerPatternCoverageTest, GdnStepTakesAnF16StatesWidening) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.gdn_step", Any(ir::Fused(FusedKind::kGdnStep))));
+  const auto registry = Registry(std::move(implementations));
+  for (int mutation = 0; mutation != 3; ++mutation) {
+    SCOPED_TRACE(std::format("mutation {}", mutation));
+    ir::Builder b;
+    const auto q = b.Input(F32({4, 2, 3, 1}));
+    const auto k = b.Input(F32({4, 2, 3, 1}));
+    const auto v = b.Input(F32({4, 4, 3, 1}));
+    const auto g = b.Input(F32({1, 4, 3, 1}));
+    const auto beta = b.Input(F32({1, 4, 3, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto state =
+        b.State(ir::Dense(Encoding::kF16, ir::ShapeOf({64, 1})), ir::StateRef{.tensor = 1});
+    const auto wide = b.Convert(b.Reshape(state, ir::ShapeOf({4, 4, 4, 1})), Encoding::kF32);
+    const auto step = b.GatedDeltaNet(q, k, v, g, beta, wide);
+    // Mutation 2: a verify's recurrence (no store).
+    if (mutation != 2) b.CacheStore(state, b.Reshape(step[1], ir::ShapeOf({64, 1})), idx);
+    b.Output(step[0]);
+    // Mutation 1: the widened state observed.
+    if (mutation == 1) b.Output(wide);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("gdn_step", graph, registry, mutation != 1);
+    if (mutation != 1) CheckMatcherRewrites("gdn_step", graph, registry);
+  }
+}
+
 // gdn_owners: one Gated DeltaNet layer's decode chains as round 0 leaves
 // them (gdn_conv's and gdn_step's), per owner, become the owner cohort's
 // two kernels (groups of kGdnOwnersMax), tiled and key-grouped; a chain

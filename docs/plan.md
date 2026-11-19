@@ -1581,9 +1581,26 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         GB10's bandwidth. On 3.0, native's products are also 3.4 ms slower (28 K2 products a step on
         the upstream GEMV, 102 us each). The norm before each trellis product now writes the
         product's F16 input in the same launch (`llmp.rms_norm_mul_f16`, bit-equal): 1.48 to
-        0.62 ms a step (2.38x), end to end neutral (0.995-1.003 of main, no cell regressing; kept as a paper cut). Same-day gate (spark-b, 3 rounds): 4.0 C4 53.79 against 58.49 (0.920, meets, but main is 0.917 and ExLlamaV3 ran 59.30 earlier that day: a pass on the reference's spread), 3.0 64.21 against 73.68 (0.871); C1/C2 at or above ExLlamaV3 on 3.0, 0.95-0.96 on 4.0. Open: an FP16 GDN recurrent state (a
-        quality-measured default or a per-alias mode, every GDN kernel, verify and spill), 3.0's K2
+        0.62 ms a step (2.38x), end to end neutral (0.995-1.003 of main, no cell regressing; kept as a paper cut). Same-day gate (spark-b, 3 rounds): 4.0 C4 53.79 against 58.49 (0.920, meets, but main is 0.917 and ExLlamaV3 ran 59.30 earlier that day: a pass on the reference's spread), 3.0 64.21 against 73.68 (0.871); C1/C2 at or above ExLlamaV3 on 3.0, 0.95-0.96 on 4.0. Open: 3.0's K2
         products (GEMV against `exl3_mgemm`), the two beta/alpha products as one.
+        *Q35-C8 (2026-11-19, [report](experiments/m35-q35c8/README.md)):* `attention.gdn` stores its
+        recurrent state in F32 or F16 (`state_encoding`; per-alias `recurrent_state_encoding`). F16
+        is computed in F32 and rounded once a pass, in every GDN kernel, and halves the state and
+        spill bytes. GDN step 4.40 -> 2.05 ms a step at C4 (2.14x). cand/main C1/C2/C4 1.008-1.039
+        (EXL3 4.0), 1.011-1.048 (3.0) and 1.018-1.035 (Qwen3.5-4B NVFP4 GGUF). At C4 against
+        ExLlamaV3, 4.0 goes from 0.922 to 0.957 and 3.0 from 0.893 to 0.935. It stays a per-alias mode,
+        **off by default** (D-108): at 9,216 tokens F16 lands further from the BF16 truth than F32
+        by more than the reference's self-pair spread on EXL3 4.0 at chunk 512 (|PPL delta| 0.644 against
+        F32 0.632 + 0.0069; ExLlamaV3, FP16 state, 0.630). The MLX keys and exl3-4 C1 hard mismatches
+        have a reference self-pair spread of 0, so the bound degenerates; against the reference they
+        pass (q38-mlx mean 0.23301 vs 0.23406; q36-mlx mean 0.34494 vs 0.34574, PPL 5.3176 vs 5.3658;
+        exl3-4 C1 hard 65 vs 65). The prereg is not loosened. Open: (a) why native F16 rounding loses
+        on EXL3 4.0 when ExLlamaV3's FP16 state does (per-head error growth, the rounding point), then
+        re-gate F16 as the default; (b) an end-to-end F16 speculative verify/commit/rollback test
+        (catalog or engine case); (c) a candidate-F32 vs main arm showing default-path neutrality
+        directly; (d) the speed gate's main was refbuild 86e906c4, not the branch base 2648448e (TD1
+        is test-only, no effect on GB10 timing); (e) nit: `RecurrentStateEncodingBytes` refuses at
+        kMaxParams even for "f32".
         Fixed (q38fused-sm86, RE-082): on sm_86 ptxas contracts GGML's one-float4 rms_norm scale into a
         multiply-add where sm_121a adds eps separately; `RmsNormScale` now follows the target's contraction.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)

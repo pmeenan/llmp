@@ -384,6 +384,14 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("v_heads", I(4))},
       {}, {1, 1}, Seg(0, 3, 0, 256, 3), {},
       {{4, {-0.5F, 0.5F}}, {5, {-1.2F, 0.5F}}, {6, {-0.6F, 0.6F}}});
+  // 3b. Its recurrent state kept in F16 (Q35-C8): widened for the
+  // recurrence, rounded once a pass by its store.
+  add("attention.gdn", 1, Site::kLayer,
+      {.width = 64, .context = 4096, .streams = 4, .folds = GdnFolds()},
+      {P("conv", I(4)), P("eps", R(1e-6)), P("head_dim", I(16)), P("k_heads", I(2)),
+       P("state_encoding", N("f16")), P("v_heads", I(4))},
+      {}, {1, 1}, Seg(0, 3, 0, 256, 3), {},
+      {{4, {-0.5F, 0.5F}}, {5, {-1.2F, 0.5F}}, {6, {-0.6F, 0.6F}}});
 
   // attention.kda v1
   add("attention.kda", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 4},

@@ -163,6 +163,7 @@ struct ComponentHold {
   std::shared_ptr<engine::SharedCompilerAllowance> compiler;
   std::uint64_t compiler_bytes = 0, compiler_memo_bytes = 0;
   std::shared_ptr<ConstructionCharge> kv_encoding_charge;
+  std::shared_ptr<ConstructionCharge> state_encoding_charge;
   std::shared_ptr<ConstructionCharge> setup_charge;
   std::unique_ptr<StoredBindingPayment> stored_payment;
   spec::ModelSpec spec;
@@ -885,6 +886,30 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
       hold->sources.push_back(prepared->drafter_admission->source);
     } else {
       hold->spec = std::move(*synthesized);
+    }
+    // The alias's recurrent state encoding (Q35-C8), before the KV
+    // encoding's transform, as ArtifactFactsOf applies them.
+    if (settings.recurrent_state_encoding.source == SettingSource::kOverride) {
+      const auto recurrent =
+          components::RecurrentStateEncodingOf(settings.recurrent_state_encoding.value);
+      if (!recurrent) return Error("unsupported recurrent state encoding");
+      auto bytes = components::RecurrentStateEncodingBytes(hold->spec);
+      if (!bytes) return Error(bytes.error());
+      if (*bytes != 0) {
+        if (!metadata) {
+          auto admitted = admit_metadata();
+          if (!admitted) return Error(admitted.error());
+          metadata = std::move(*admitted);
+        }
+        if (!charge_metadata(metadata, *bytes))
+          return Error("recurrent state source metadata allowance is insufficient");
+        hold->state_encoding_charge = std::make_shared<ConstructionCharge>();
+        hold->state_encoding_charge->allowance = metadata;
+        hold->state_encoding_charge->bytes = *bytes;
+      }
+      if (auto configured = components::ApplyRecurrentStateEncoding(hold->spec, *recurrent);
+          !configured)
+        return Error(configured.error());
     }
     if (settings.kv_cache_encoding.value != "f16") {
       const auto kv_encoding = components::KvCacheEncodingOf(settings.kv_cache_encoding.value);

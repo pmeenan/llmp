@@ -406,11 +406,10 @@ std::expected<std::string, std::string> ReadRegularFile(const fs::path& path, st
   return bytes;
 }
 
-std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& target,
-                                                          const ja::Artifact* drafter,
-                                                          std::string_view kv_cache_encoding,
-                                                          std::optional<std::uint32_t> draft_vocab,
-                                                          OpenedModelArtifacts* opened_out) {
+std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
+    const ja::Artifact& target, const ja::Artifact* drafter, std::string_view kv_cache_encoding,
+    std::optional<std::uint32_t> draft_vocab, OpenedModelArtifacts* opened_out,
+    std::string_view recurrent_state_encoding) {
   if (opened_out != nullptr &&
       (opened_out->target || opened_out->drafter || opened_out->target_admission ||
        opened_out->drafter_admission || opened_out->composition))
@@ -420,7 +419,18 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
   if (!kv_encoding) return Error("unknown KV cache encoding");
   facts.kv_cache_encoding = kv_cache_encoding;
   const bool quantized_kv = *kv_encoding != format::Encoding::kF16;
+  // The alias's recurrent state encoding, or each component's default.
+  std::optional<format::Encoding> recurrent;
+  if (!recurrent_state_encoding.empty()) {
+    recurrent = components::RecurrentStateEncodingOf(recurrent_state_encoding);
+    if (!recurrent) return Error("unknown recurrent state encoding");
+  }
+  facts.recurrent_state_encoding = recurrent_state_encoding;
   const auto configure = [&](spec::ModelSpec& model) -> std::expected<void, std::string> {
+    if (recurrent) {
+      if (auto applied = components::ApplyRecurrentStateEncoding(model, *recurrent); !applied)
+        return applied;
+    }
     if (!quantized_kv) return components::ApplyKvCacheEncoding(model, format::Encoding::kF16, 0);
     auto bytes = components::KvCacheEncodingBytes(model, *kv_encoding);
     if (!bytes) return Error(bytes.error());
@@ -602,7 +612,8 @@ std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelE
   }
   auto facts = ArtifactFactsOf(*target, drafter ? &*drafter : nullptr,
                                entry.Text("kv_cache_encoding").value_or("f16"),
-                               U32(entry.Integer("draft_vocab")), opened_out);
+                               U32(entry.Integer("draft_vocab")), opened_out,
+                               entry.Text("recurrent_state_encoding").value_or(""));
   if (facts && opened_out != nullptr) {
     opened_out->target = std::move(*target);
     opened_out->drafter = std::move(drafter);
@@ -768,6 +779,16 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       kv, entry.Text("kv_cache_encoding") ? SettingSource::kOverride : SettingSource::kDerived,
       kv == "f16" ? "exact dense-attention contract encoding"
                   : "explicit lossy KV state override; never calibrated"};
+  const auto recurrent = entry.Text("recurrent_state_encoding");
+  if (facts.composition && recurrent)
+    return Error("recurrent state encoding is not a composition setting");
+  if (recurrent.value_or("") != facts.recurrent_state_encoding ||
+      (recurrent && !components::RecurrentStateEncodingOf(*recurrent)))
+    return Error("recurrent state setting differs from the authenticated source facts");
+  s.recurrent_state_encoding = {recurrent ? std::string(*recurrent) : std::string("default"),
+                                recurrent ? SettingSource::kOverride : SettingSource::kDerived,
+                                recurrent ? "explicit recurrent (Gated DeltaNet) state encoding"
+                                          : "each recurrent component's default state encoding"};
   const auto fp4_choice = entry.Text("fp4_activation_encoding");
   if (facts.composition && fp4_choice)
     return Error("FP4 activation encoding is not a composition setting");
@@ -1369,6 +1390,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
     const std::string_view k = spec.key;
     if (k == "kv_cache_encoding") {
       add(k, kv_cache_encoding);
+    } else if (k == "recurrent_state_encoding") {
+      add(k, recurrent_state_encoding);
     } else if (k == "fp4_activation_encoding") {
       add(k, fp4_activation_encoding);
     } else if (k == "fp8_activation_encoding") {

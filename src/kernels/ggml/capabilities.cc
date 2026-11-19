@@ -505,7 +505,7 @@ constexpr std::array<Rule, 7> kGatedDeltaStepRules = {
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = 4, .encodings = kF32, .layouts = kDense},
-     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32F16, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 8> kGatedDeltaRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -2668,19 +2668,25 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
 }
 // An owner cohort's in-place states (operands `first` on, `owners` of
 // them, the last): F32 of `elements` each, packed where described.
+// Each owner's history or state: packed, of `elements`, F32 (or, with
+// `f16`, every owner's F16: an F16 recurrent state, components/gdn.cc).
 bool OwnerStates(const ex::CapabilityQuery& q, std::uint8_t first, std::uint32_t owners,
-                 std::uint64_t elements) {
+                 std::uint64_t elements, bool f16 = false) {
   if (owners == 0 || owners > ir::kGdnOwnersMax ||
       Has(q, static_cast<std::uint8_t>(first + owners)))
     return false;
+  const auto* lead = Operand(q, first);
+  if (!lead || (lead->encoding != Encoding::kF32 && (!f16 || lead->encoding != Encoding::kF16)))
+    return false;
+  const std::uint64_t element = lead->encoding == Encoding::kF16 ? 2 : 4;
   for (std::uint32_t o = 0; o < owners; ++o) {
     const auto* s = Operand(q, static_cast<std::uint8_t>(first + o));
-    if (!s || s->encoding != Encoding::kF32 || s->layout != Layout::kDense) return false;
+    if (!s || s->encoding != lead->encoding || s->layout != Layout::kDense) return false;
     std::uint64_t count = 1;
     for (const auto dim : s->ne) {
       if (dim == 0 || __builtin_mul_overflow(count, dim, &count)) return false;
     }
-    if (count != elements || (s->memory && !PackedOf(s, 4))) return false;
+    if (count != elements || (s->memory && !PackedOf(s, element))) return false;
   }
   return true;
 }
@@ -2741,7 +2747,7 @@ bool AcceptsGdnOwnersStep(const ex::CapabilityQuery& q) {
   for (const auto* op : {conv, g, beta, out}) {
     if (op->memory && !PackedOf(op, 4)) return false;
   }
-  return OwnerStates(q, 4, p->owners, 128ULL * 128ULL * heads);
+  return OwnerStates(q, 4, p->owners, 128ULL * 128ULL * heads, true);
 }
 
 bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
@@ -2801,7 +2807,7 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
     const auto* idx = Operand(q, 6);
     const auto* out1 = Operand(q, kOut + 1);
     if (!idx || (idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
-        idx->layout != Layout::kDense || Has(q, 7) || !out1 || out1->encoding != Encoding::kF32 ||
+        idx->layout != Layout::kDense || Has(q, 7) || !out1 || out1->encoding != s_op->encoding ||
         out1->layout != Layout::kDense || Has(q, kOut + 2) || out1->ne != s_op->ne) {
       return false;
     }
@@ -2810,10 +2816,15 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   }
   const auto* out1 = p->write ? Operand(q, kOut + 1) : nullptr;
 
-  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0}) {
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, out0}) {
     if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
   }
-  if (out1 && (out1->encoding != Encoding::kF32 || out1->layout != Layout::kDense)) return false;
+  // The state F32, or F16 (components/gdn.cc's state_encoding), its store's alike.
+  if ((s_op->encoding != Encoding::kF32 && s_op->encoding != Encoding::kF16) ||
+      s_op->layout != Layout::kDense)
+    return false;
+  const std::uint64_t state_element = s_op->encoding == Encoding::kF16 ? 2 : 4;
+  if (out1 && (out1->encoding != s_op->encoding || out1->layout != Layout::kDense)) return false;
 
   const std::uint64_t s = q_op->ne[0], qk_heads = q_op->ne[1], tokens = q_op->ne[2],
                       heads = v_op->ne[1];
@@ -2840,13 +2851,14 @@ bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
   for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
     if (!op || !op->memory) continue;
     const auto& m = *op->memory;
-    if (m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0) ||
-        m.nb[0] != 4 || m.nb[1] % 4 != 0 || m.nb[2] % 4 != 0 || m.nb[3] % 4 != 0) {
+    const std::uint64_t e = (op == s_op || op == out1) ? state_element : 4;
+    if (m.view_offset % e != 0 || (m.root_alignment != 0 && m.root_alignment % e != 0) ||
+        m.nb[0] != e || m.nb[1] % e != 0 || m.nb[2] % e != 0 || m.nb[3] % e != 0) {
       return false;
     }
   }
   for (const auto* op : {g_op, b_op, s_op, out0, out1}) {
-    if (op && op->memory && !PackedOf(op, 4)) {
+    if (op && op->memory && !PackedOf(op, (op == s_op || op == out1) ? state_element : 4)) {
       return false;
     }
   }

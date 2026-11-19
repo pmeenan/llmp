@@ -2399,10 +2399,14 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node) {
   const ggml_tensor* g = node->src[3];
   const ggml_tensor* beta = node->src[4];
   const ggml_tensor* state = node->src[5];
-  for (const ggml_tensor* tensor : {q, k, v, g, beta, state}) {
+  for (const ggml_tensor* tensor : {q, k, v, g, beta}) {
     if (!IsF32(tensor)) {
       return Rejected("llmp.gdn.step takes F32 operands");
     }
+  }
+  // The state F32 or F16 (components/gdn.cc's state_encoding).
+  if (state == nullptr || (state->type != GGML_TYPE_F32 && state->type != GGML_TYPE_F16)) {
+    return Rejected("llmp.gdn.step takes an F32 or F16 state");
   }
   if (!IsF32(node) || AnyEmpty({node, q, k, v, g, beta, state}) ||
       !AllSane({node, q, k, v, g, beta, state}) || !AllCurrent({q, k, v})) {
@@ -2426,10 +2430,13 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node) {
       std::cmp_greater(v->nb[2] / sizeof(float), kInt32Max)) {
     return Rejected("llmp.gdn.step needs contiguous rows of q, k and v");
   }
-  for (const ggml_tensor* tensor : {q, k, v, g, beta, state, node}) {
+  for (const ggml_tensor* tensor : {q, k, v, g, beta, node}) {
     if (!Aligned(tensor, sizeof(float))) {
       return Rejected("llmp.gdn.step operands at misaligned addresses");
     }
+  }
+  if (!Aligned(state, ggml_type_size(state->type))) {
+    return Rejected("llmp.gdn.step's state at a misaligned address");
   }
   // The state is written in place: nothing else it reads may share its
   // bytes, nor the output.
@@ -2447,13 +2454,18 @@ namespace {
 std::expected<void, KernelFailure> CheckOwnerStates(const ggml_tensor* node, std::size_t first,
                                                     std::size_t count,
                                                     std::initializer_list<const ggml_tensor*> reads,
-                                                    std::int64_t elements) {
+                                                    std::int64_t elements, bool f16 = false) {
   const auto states = [&](std::size_t i) -> const ggml_tensor* { return node->src[first + i]; };
+  // F32, or (`f16`) every owner's F16: an F16 recurrent state.
+  const ggml_type type = states(0) != nullptr ? states(0)->type : GGML_TYPE_COUNT;
+  if (type != GGML_TYPE_F32 && (!f16 || type != GGML_TYPE_F16)) {
+    return Rejected("F32 owner states (or F16 recurrent states)");
+  }
   for (std::size_t i = 0; i < count; ++i) {
     const ggml_tensor* s = states(i);
-    if (!IsF32(s) || ggml_nelements(s) != elements || !Packed(s) || AnyEmpty({s}) ||
-        !AllSane({s}) || !AllCurrent({s}) || !Aligned(s, sizeof(float))) {
-      return Rejected("packed, current, aligned F32 owner states of the cohort's size");
+    if (s == nullptr || s->type != type || ggml_nelements(s) != elements || !Packed(s) ||
+        AnyEmpty({s}) || !AllSane({s}) || !AllCurrent({s}) || !Aligned(s, ggml_type_size(type))) {
+      return Rejected("packed, current, aligned owner states of one type and the cohort's size");
     }
     if (!Disjoint(node, s, false)) return Rejected("an owner state overlaps the output");
     for (const ggml_tensor* r : reads) {
@@ -2532,7 +2544,7 @@ std::expected<void, KernelFailure> CheckGdnOwnersStep(const ggml_tensor* node) {
   }
   if (auto dense = CheckDense(node, {conv, g, beta}); !dense) return dense;
   return CheckOwnerStates(node, 3, static_cast<std::size_t>(*owners), {conv, g, beta},
-                          kS * kS * heads);
+                          kS * kS * heads, true);
 }
 
 namespace {

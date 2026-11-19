@@ -1378,16 +1378,28 @@ std::optional<Match> GdnStepMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const ir::Node& gd = c.node(anchor);
-  const NodeId sr = Made(c, gd.src[5]);
-  if (!Is(c, sr, Op::kReshape) || Only(c, gd.src[5]) != anchor) {
+  // An F16 state (components/gdn.cc's state_encoding) reaches the
+  // recurrence through its widening conversion, which the kernel's loads take.
+  NodeId widen = Made(c, gd.src[5]);
+  if (Is(c, widen, Op::kConvert)) {
+    if (Only(c, gd.src[5]) != anchor || c.tensor(gd.src[5]).format.encoding != Encoding::kF32) {
+      return std::nullopt;
+    }
+  } else {
+    widen = NodeId{};
+  }
+  const TensorId shaped = widen.valid() ? c.node(widen).src[0] : gd.src[5];
+  const NodeId sr = Made(c, shaped);
+  if (!Is(c, sr, Op::kReshape) || Only(c, shaped) != (widen.valid() ? widen : anchor)) {
     return std::nullopt;
   }
   const TensorId state = c.node(sr).src[0];
-  if (c.producer(state).key != Prim(Op::kState)) {
+  if (c.producer(state).key != Prim(Op::kState) ||
+      c.tensor(state).format.encoding != (widen.valid() ? Encoding::kF16 : Encoding::kF32)) {
     return std::nullopt;
   }
   Building b(c);
-  if (!b.Add({sr, anchor})) {
+  if (!b.Add({sr, anchor}) || (widen.valid() && !b.Add(widen))) {
     return std::nullopt;
   }
   NodeId store{};

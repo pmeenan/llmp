@@ -39,11 +39,30 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
                                                       format::Encoding encoding,
                                                       std::uint64_t metadata_bytes);
 
-// The source spec a quantized ApplyKvCacheEncoding was applied to: `model`
-// with every component's "q8_0" or "q4_0" kv_encoding parameter removed. Stored specs carry
-// no kv_encoding (F16 is its absence), so this is the admitted spec whose
-// identity numerical grants bind to (runtime AdmittedNumerics). A copy of
-// the spec, within the caller's temporary spec allowance.
+// The recurrent-state encodings an alias may select
+// (`recurrent_state_encoding`, Q35-C8): "f32" or "f16" for every component
+// declaring a state_encoding parameter (attention.gdn's recurrent state,
+// computed in F32 by every kernel and rounded to it once a pass). The
+// component's first choice is its default.
+std::optional<format::Encoding> RecurrentStateEncodingOf(std::string_view name);
+// The parameter bytes ApplyRecurrentStateEncoding may add (one parameter a
+// declaring component); zero when no component declares it.
+std::expected<std::uint64_t, std::string> RecurrentStateEncodingBytes(const spec::ModelSpec& model);
+// Sets every declaring component's state_encoding to `encoding`'s name, or
+// removes the parameter where `encoding` is the component's default (stored
+// specs carry none, so the default leaves the spec's bytes unchanged). The
+// caller has admitted RecurrentStateEncodingBytes. A component of the
+// catalog that does not take the encoding refuses the whole transform.
+std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& model,
+                                                             format::Encoding encoding);
+
+// The source spec ApplyKvCacheEncoding and ApplyRecurrentStateEncoding were
+// applied to: `model` with every component's "q8_0" or "q4_0" kv_encoding
+// parameter and every state_encoding parameter removed. Stored specs carry
+// neither (F16 KV and the default state encoding are their absence), so this
+// is the admitted spec whose identity numerical grants bind to (runtime
+// AdmittedNumerics). A copy of the spec, within the caller's temporary spec
+// allowance.
 spec::ModelSpec WithoutKvCacheEncoding(const spec::ModelSpec& model);
 
 }  // namespace llmp::components

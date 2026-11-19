@@ -1444,9 +1444,24 @@ TEST_F(Qwen38FastTest, GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit) {
   for (const std::int64_t owners : {1, 2, 4, 5, 9}) {
     for (const std::int64_t n : {1, 2, 3, 5}) {
       for (const bool grouped : {false, true}) {
-        for (const bool bf16 : {false, true}) {
-          SCOPED_TRACE(std::format("{} owners, {} rows, {}, {}", owners, n,
-                                   grouped ? "grouped" : "tiled", bf16 ? "BF16" : "F32"));
+        // F32 or F16 states (Q35-C8's state_encoding), each owner's alike.
+        for (const auto [bf16, half] : {std::pair{false, false}, std::pair{true, false},
+                                        std::pair{false, true}, std::pair{true, true}}) {
+          SCOPED_TRACE(std::format("{} owners, {} rows, {}, {}{}", owners, n,
+                                   grouped ? "grouped" : "tiled", bf16 ? "BF16" : "F32",
+                                   half ? ", F16 state" : ""));
+          const auto state_leaf = [&](const std::vector<float>& v) {
+            if (!half) return Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, d, hv), v);
+            std::vector<std::uint16_t> h(v.size());
+            std::ranges::transform(v, h.begin(), [](float x) { return ggml_fp32_to_fp16(x); });
+            return Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, d, hv), h);
+          };
+          const auto state_bytes = [&](const ggml_tensor* t) {
+            return half ? std::vector<float>() : Download(t);
+          };
+          const auto state_halves = [&](const ggml_tensor* t) {
+            return half ? Download<std::uint16_t>(t) : std::vector<std::uint16_t>();
+          };
           arena_ = std::make_unique<TensorArena>(TensorArena::Create(1024).value());
           const std::int64_t total = owners * n;
           auto rows_f = Normal(seed++, static_cast<std::size_t>(ch * total));
@@ -1480,8 +1495,7 @@ TEST_F(Qwen38FastTest, GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit) {
           for (std::int64_t o = 0; o < owners; ++o) {
             histories.push_back(Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 3 * ch),
                                      hist_h[static_cast<std::size_t>(o)]));
-            states.push_back(Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, d, hv),
-                                  state_h[static_cast<std::size_t>(o)]));
+            states.push_back(state_leaf(state_h[static_cast<std::size_t>(o)]));
           }
           for (std::int64_t first = 0; first < owners; first += kg::kGdnOwnersMax) {
             const std::int64_t count = std::min<std::int64_t>(kg::kGdnOwnersMax, owners - first);
@@ -1552,15 +1566,15 @@ TEST_F(Qwen38FastTest, GdnOwnerCohortsMatchEachOwnersOwnKernelsBitForBit) {
                 Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, n), slice(g_h, hv, o * n, n));
             ggml_tensor* beta =
                 Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hv, n), slice(beta_h, hv, o * n, n));
-            ggml_tensor* state = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, d, hv),
-                                      state_h[static_cast<std::size_t>(o)]);
+            ggml_tensor* state = state_leaf(state_h[static_cast<std::size_t>(o)]);
             ggml_tensor* attn = kg::GdnStep(c(), q, k, v, g, beta, state, true);
             Run({attn});
             const auto attn_h = Download(attn);
             const auto cohort = Download(attns[static_cast<std::size_t>(group)]);
             EXPECT_TRUE(
                 std::equal(attn_h.begin(), attn_h.end(), cohort.begin() + (at * n * hv * d)));
-            EXPECT_EQ(Download(states[static_cast<std::size_t>(o)]), Download(state));
+            EXPECT_EQ(state_bytes(states[static_cast<std::size_t>(o)]), state_bytes(state));
+            EXPECT_EQ(state_halves(states[static_cast<std::size_t>(o)]), state_halves(state));
           }
         }
       }
@@ -1913,6 +1927,81 @@ TEST_F(Qwen38FastTest, GdnStepIsTheColumnsRecurrenceInPlace) {
         << what;
     // The reference's state is untouched.
     EXPECT_EQ(Download(state_ref), state_h) << what;
+  }
+}
+
+// Q35-C8: an F16 recurrent state (components/gdn.cc's state_encoding) is
+// widened on load and rounded to nearest once on store, the arithmetic F32:
+// the attention is the F32 recurrence's over the widened state bit for bit,
+// and the stored state its F32 result rounded once; a verify's reads it and
+// leaves it as it was. The same for the owner cohort (llmp.gdn.owners_step).
+TEST_F(Qwen38FastTest, GdnStepF16StateIsTheF32RecurrenceRoundedOnce) {
+  constexpr std::int64_t d = 128;
+  constexpr std::int64_t qk_heads = 16;
+  constexpr std::int64_t heads = 48;
+  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{4}, std::int64_t{16}}) {
+    const std::string what = "t " + std::to_string(t);
+    const auto seed = (static_cast<std::uint64_t>(t) * 10) + 3;
+    auto unit = [&](std::uint64_t s, std::int64_t n) {
+      auto x = Normal(s, static_cast<std::size_t>(d * n * t));
+      for (std::int64_t h = 0; h < n * t; ++h) {
+        double sum = 0.0;
+        for (std::int64_t i = 0; i < d; ++i) {
+          sum += static_cast<double>(x[static_cast<std::size_t>((h * d) + i)]) *
+                 x[static_cast<std::size_t>((h * d) + i)];
+        }
+        for (std::int64_t i = 0; i < d; ++i) {
+          x[static_cast<std::size_t>((h * d) + i)] /= static_cast<float>(std::sqrt(sum));
+        }
+      }
+      return x;
+    };
+    const auto q_h = unit(seed + 1, qk_heads);
+    const auto k_h = unit(seed + 2, qk_heads);
+    const auto v_h = Normal(seed + 3, static_cast<std::size_t>(d * heads * t));
+    auto g_h = Normal(seed + 4, static_cast<std::size_t>(heads * t), 0.3f);
+    for (float& g : g_h) g = -std::abs(g);
+    auto beta_h = Normal(seed + 5, static_cast<std::size_t>(heads * t));
+    for (float& b : beta_h) b = static_cast<float>(Sigmoid(b));
+    // The F16 state and its exact F32 widening.
+    const auto raw = Normal(seed + 6, static_cast<std::size_t>(d * d * heads), 0.1f);
+    std::vector<std::uint16_t> half(raw.size());
+    std::vector<float> wide(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      half[i] = ggml_fp32_to_fp16(raw[i]);
+      wide[i] = ggml_fp16_to_fp32(half[i]);
+    }
+    auto leaf = [&](const std::vector<float>& data, std::int64_t n0, std::int64_t n1,
+                    std::int64_t n2) {
+      return Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, n0, n1, n2, 1), data);
+    };
+    auto half_leaf = [&]() {
+      return Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, d, heads, 1), half);
+    };
+    ggml_tensor* q = leaf(q_h, d, qk_heads, t);
+    ggml_tensor* k = leaf(k_h, d, qk_heads, t);
+    ggml_tensor* v = leaf(v_h, d, heads, t);
+    ggml_tensor* g = leaf(g_h, 1, heads, t);
+    ggml_tensor* beta = leaf(beta_h, 1, heads, t);
+    ggml_tensor* state_wide = leaf(wide, d, d, heads);
+    ggml_tensor* state = half_leaf();
+    ggml_tensor* state_read = half_leaf();
+    ggml_tensor* wide_step = kg::GdnStep(c(), q, k, v, g, beta, state_wide);
+    ggml_tensor* step = kg::GdnStep(c(), q, k, v, g, beta, state);
+    ggml_tensor* read = kg::GdnStep(c(), q, k, v, g, beta, state_read, false);
+    Run({wide_step, step, read});
+    EXPECT_EQ(PlannedFor(step), kg::kGdnStepName) << what;
+    EXPECT_EQ(Download(step), Download(wide_step)) << what;
+    EXPECT_EQ(Download(read), Download(wide_step)) << what;
+    EXPECT_EQ(Download<std::uint16_t>(state_read), half) << what;
+    const auto f32_after = Download(state_wide);
+    const auto f16_after = Download<std::uint16_t>(state);
+    ASSERT_EQ(f32_after.size(), f16_after.size()) << what;
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < f32_after.size(); ++i) {
+      differ += f16_after[i] != ggml_fp32_to_fp16(f32_after[i]) ? 1 : 0;
+    }
+    EXPECT_EQ(differ, 0U) << what;
   }
 }
 

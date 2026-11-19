@@ -127,6 +127,9 @@ struct ArtifactFacts {
   bool diagnostic_unqualified_verify = false;
   // Encoding used to compute target_spec; independent of speed calibration.
   std::string kv_cache_encoding = "f16";
+  // The alias's recurrent_state_encoding ("" for each component's default),
+  // also applied to target_spec.
+  std::string recurrent_state_encoding;
   // Actual spec/artifact identities for current component serving. No parsed
   // model is retained. Legacy facts leave these absent.
   std::optional<base::Sha256Digest> target_spec{};
@@ -272,7 +275,7 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
     const artifact::Artifact& target, const artifact::Artifact* drafter,
     std::string_view kv_cache_encoding = "f16",
     std::optional<std::uint32_t> draft_vocab = std::nullopt,
-    OpenedModelArtifacts* opened_out = nullptr);
+    OpenedModelArtifacts* opened_out = nullptr, std::string_view recurrent_state_encoding = {});
 
 // A model's tokenizer and chat template, from its artifact's kept metadata
 // (a GGUF's, the first shard's; or tokenizer.json and chat_template.jinja):
@@ -341,6 +344,10 @@ struct ModelSettings {
   // Every LLM.
   Setting<std::string> kv_cache_encoding{"f16", SettingSource::kDerived,
                                          "dense-attention state default"};
+  // The recurrent (Gated DeltaNet) state's encoding: "default" (each
+  // component's own), or the alias's "f32" or "f16" (Q35-C8).
+  Setting<std::string> recurrent_state_encoding{"default", SettingSource::kDerived,
+                                                "each recurrent component's default"};
   // FP4 weights' tile products (D-130 as amended by G6a): by default MXFP4
   // weights' activations at MXFP8 for the E2M1 x E4M3 block-scaled MMA
   // (planner::ProductPolicy::mxfp8_activations) and NVFP4 weights' at Q8_1;

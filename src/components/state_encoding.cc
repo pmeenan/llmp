@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -191,11 +192,80 @@ std::expected<void, std::string> ApplyKvCacheEncoding(spec::ModelSpec& model,
   return {};
 }
 
+std::optional<format::Encoding> RecurrentStateEncodingOf(std::string_view name) {
+  if (name == "f32") return format::Encoding::kF32;
+  if (name == "f16") return format::Encoding::kF16;
+  return std::nullopt;
+}
+
+namespace {
+// The state_encoding parameter a component's definition declares, if any.
+const ParamSpec* StateEncodingParam(const spec::ComponentRef& component) {
+  const auto* definition = Find(component.kind, component.version);
+  if (definition == nullptr) return nullptr;
+  const auto it =
+      std::ranges::find(definition->params, std::string_view("state_encoding"), &ParamSpec::name);
+  return it == definition->params.end() ? nullptr : &*it;
+}
+}  // namespace
+
+std::expected<std::uint64_t, std::string> RecurrentStateEncodingBytes(
+    const spec::ModelSpec& model) {
+  std::uint64_t bytes = 0;
+  std::size_t count = 0;
+  for (const auto& stage : model.stages) {
+    auto visited = Visit(
+        stage, [&](const spec::ComponentRef& component, bool) -> std::expected<void, std::string> {
+          if (StateEncodingParam(component) == nullptr) return {};
+          if (component.params.size() >= spec::kMaxParams || ++count > spec::kMaxComponents)
+            return std::unexpected("state parameter inventory exceeds the catalog bound");
+          const auto added = ((component.params.size() + 1) * sizeof(spec::Param)) + 64;
+          if (__builtin_add_overflow(bytes, added, &bytes))
+            return std::unexpected("state parameter payment overflows");
+          return {};
+        });
+    if (!visited) return std::unexpected(visited.error());
+  }
+  return bytes;
+}
+
+std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& model,
+                                                             format::Encoding encoding) {
+  const std::string_view name = encoding == format::Encoding::kF16   ? "f16"
+                                : encoding == format::Encoding::kF32 ? "f32"
+                                                                     : "";
+  if (name.empty()) return std::unexpected("unknown recurrent state encoding");
+  for (auto& stage : model.stages) {
+    std::expected<void, std::string> result;
+    spec::EachComponent(stage, [&](spec::ComponentRef& component, const std::string&) {
+      const ParamSpec* param = StateEncodingParam(component);
+      if (param == nullptr || !result) return;
+      if (std::ranges::find(param->choices, name) == param->choices.end()) {
+        result = std::unexpected(std::format("{} does not keep a {} state", component.kind, name));
+        return;
+      }
+      const auto at = std::ranges::lower_bound(component.params, std::string_view("state_encoding"),
+                                               {}, &spec::Param::name);
+      const bool present = at != component.params.end() && at->name == "state_encoding";
+      if (name == param->choices.front()) {
+        if (present) component.params.erase(at);
+      } else if (present) {
+        at->value = std::string(name);
+      } else {
+        component.params.insert(at, {.name = "state_encoding", .value = std::string(name)});
+      }
+    });
+    if (!result) return result;
+  }
+  return {};
+}
+
 spec::ModelSpec WithoutKvCacheEncoding(const spec::ModelSpec& model) {
   auto source = model;
   for (auto& stage : source.stages)
     spec::EachComponent(stage, [](spec::ComponentRef& component, const std::string&) {
       std::erase_if(component.params, [](const spec::Param& p) {
+        if (p.name == "state_encoding") return true;
         return p.name == "kv_encoding" && (p.value == spec::ParamValue(std::string("q8_0")) ||
                                            p.value == spec::ParamValue(std::string("q4_0")));
       });

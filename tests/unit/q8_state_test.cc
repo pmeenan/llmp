@@ -375,6 +375,60 @@ TEST(Q8StateTest, ApplyKvCacheEncodingGemma4MultiLayer) {
   }
 }
 
+// Q35-C8: an alias's recurrent_state_encoding sets attention.gdn's
+// state_encoding (the recurrent state's contract encoding and cell bytes),
+// the component's default removes it again, and the admitted source is the
+// spec without it.
+TEST(Q8StateTest, RecurrentStateEncodingSetsTheGdnStateContract) {
+  std::vector<Param> params{P("a_log", B(true)),  P("conv", I(4)),    P("eps", R(1e-6)),
+                            P("head_dim", I(16)), P("k_heads", I(2)), P("v_heads", I(4))};
+  spec::ModelSpec model{
+      .pipeline = spec::PipelineKind::kLlm,
+      .stages = {spec::Stage{
+          .name = "qwen",
+          .role = spec::StageRole::kTarget,
+          .context = 4096,
+          .stream = {.streams = 1, .width = 256},
+          .layers = {spec::Layer{.components = {ComponentRef{
+                                     .kind = "attention.gdn", .version = 1, .params = params}}}},
+      }},
+  };
+  const auto source = model;
+  EXPECT_EQ(RecurrentStateEncodingOf("f16"), Encoding::kF16);
+  EXPECT_EQ(RecurrentStateEncodingOf("f32"), Encoding::kF32);
+  EXPECT_FALSE(RecurrentStateEncodingOf("bf16").has_value());
+  const auto bytes = RecurrentStateEncodingBytes(model);
+  ASSERT_TRUE(bytes.has_value()) << bytes.error();
+  EXPECT_GT(*bytes, 0U);
+  const auto recurrent = [&]() {
+    const auto inst =
+        MakeInstance(model.stages[0].layers[0].components[0], kFacts, Site::kLayer, 0, 1);
+    EXPECT_TRUE(inst.has_value()) << inst.error();
+    const model::StateContract contract = inst->def->state(*inst);
+    EXPECT_EQ(contract.tensors.size(), 2U);
+    return contract.tensors.at(1);
+  };
+  // The default (F32) leaves the stored spec's bytes as they were.
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF32).has_value());
+  EXPECT_EQ(model.Digest(), source.Digest());
+  EXPECT_EQ(recurrent().encoding, Encoding::kF32);
+  EXPECT_EQ(recurrent().cell_bytes, 16U * 16U * 4U * 4U);
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF16).has_value());
+  EXPECT_NE(model.Digest(), source.Digest());
+  const auto* p = model.stages[0].layers[0].components[0].Find("state_encoding");
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->value, ParamValue(std::string("f16")));
+  EXPECT_TRUE(
+      std::ranges::is_sorted(model.stages[0].layers[0].components[0].params, {}, &Param::name));
+  EXPECT_EQ(recurrent().encoding, Encoding::kF16);
+  EXPECT_EQ(recurrent().cell_bytes, 16U * 16U * 4U * 2U);  // half the F32 state
+  EXPECT_EQ(WithoutKvCacheEncoding(model), source);
+  // Another encoding than the component keeps refuses; the default removes it.
+  EXPECT_FALSE(ApplyRecurrentStateEncoding(model, Encoding::kBF16).has_value());
+  ASSERT_TRUE(ApplyRecurrentStateEncoding(model, Encoding::kF32).has_value());
+  EXPECT_EQ(model, source);
+}
+
 TEST(Q8StateTest, ApplyKvCacheEncodingQwen38WithMtpAndExemptComponents) {
   // Construct a model spec mimicking Qwen3.8:
   // Target stage (4 streams):

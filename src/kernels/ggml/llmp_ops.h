@@ -550,8 +550,10 @@ std::expected<void, KernelFailure> CheckGdnGates(const ggml_tensor* node);
 //                        rows' state the commit writes) the state is read
 //                        and not written at all.
 // `q`, `k` F32 [128, qk heads, t] and `v` F32 [128, heads, t] (views with
-// contiguous rows), `g` and `beta` F32 [1, heads, t], `state` F32 [128, 128,
-// heads] (packed, written): F32 [128, heads, t], the attention output.
+// contiguous rows), `g` and `beta` F32 [1, heads, t], `state` F32 or F16
+// [128, 128, heads] (packed, written; an F16 state, components/gdn.cc's
+// state_encoding, is widened on load and rounded to nearest once on store,
+// the arithmetic F32's): F32 [128, heads, t], the attention output.
 ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,
                      bool write_state = true);
@@ -569,9 +571,9 @@ ggml_tensor* GdnOwnersConv(ggml_context* context, ggml_tensor* x, ggml_tensor* w
 std::expected<void, KernelFailure> CheckGdnOwnersConv(const ggml_tensor* node);
 // An owner cohort's recurrences (ir kGdnOwnersStep): `conv` F32 [channels,
 // owners · n] (GdnOwnersConv's), `g` and `beta` F32 [1, heads, owners · n],
-// `states` each an owner's F32 [128, 128, heads] (written in place): F32
-// [128, heads, owners · n], each owner's GdnStep. Null past kGdnOwnersMax
-// owners.
+// `states` each an owner's F32 [128, 128, heads] (or every owner's F16, as
+// GdnStep's; written in place): F32 [128, heads, owners · n], each owner's
+// GdnStep. Null past kGdnOwnersMax owners.
 ggml_tensor* GdnOwnersStep(ggml_context* context, ggml_tensor* conv, ggml_tensor* g,
                            ggml_tensor* beta, std::span<ggml_tensor* const> states,
                            std::int64_t k_heads, bool grouped);
