@@ -33,6 +33,9 @@ case "$key" in
     engine=vllm truth=Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 artifact=16271518fbee003a58da5fa316ba83d44358af29b8b1f87d864b19d02a397532 ;;
   *) echo "unknown key $key" >&2; exit 2 ;;
 esac
+# A gate's other arm may name another import of the key (FP8P's main arm
+# reads the artifact main's runtime parses).
+artifact="${F17_ARTIFACT:-$artifact}"
 ckpt_dir() {
   local repo="${ckpt%@*}" rev="${ckpt#*@}"
   local staged="$HOME/.local/share/llmp/models/$repo@${rev:0:8}"

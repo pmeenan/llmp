@@ -62,6 +62,7 @@
 #include "format/tensor_format.h"
 #include "ir/builder.h"
 #include "ir/op.h"
+#include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/grouped_route.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
@@ -2224,8 +2225,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const auto no_mma = static_cast<std::size_t>(
       std::ranges::count_if(kDecoders, [](DecoderId id) { return !decode::DecoderHasMma(id); }));
   // One sealed Q8 I16 recipe; two affine prefill GEMMs (F11-2a); the affine
-  // vector and vector_glu tiles by rows, split and act-order (DevThresh).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 + 4 - no_mma);
+  // vector and vector_glu tiles by rows, split and act-order (DevThresh);
+  // the block-FP8 prefill GEMM where the build has it (FP8P).
+  EXPECT_EQ(declared.size(),
+            (kDecoders.size() * 6) + 10 + 2 + 4 - no_mma + (decode::fp8::Available() ? 1 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -2234,9 +2237,16 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     EXPECT_EQ(decode::ImplementationName(*bound), impl.name);
     ASSERT_TRUE(impl.capability.has_value());
     // Only the affine prefill GEMM expands (its decoded slices): never at decode rows.
-    EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm
+    EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm ||
+                                                  bound->tmpl == decode::Template::kFp8Gemm
                                               ? execution::Expansion::kTransientWorkspace
                                               : execution::Expansion::kNone);
+    if (bound->tmpl == decode::Template::kFp8Gemm) {
+      EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
+      EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp8GemmMinRows);
+      EXPECT_EQ(impl.capability->device.min_arch, 121U);
+      EXPECT_FALSE(impl.capability->row_invariant);
+    }
     // The tiles by rows (DevThresh): affine vector templates only, never
     // in a D-092 verify plan.
     if (bound->by_rows) {
@@ -4280,6 +4290,125 @@ TEST_F(DecodeGpuTest, Q8VectorPackedAlignmentAndSignedScaleBytes) {
         }
       }
       EXPECT_EQ(weights.Get<std::uint8_t>(), bytes);
+    }
+  }
+}
+
+// E4M3FN's value of a code, and the nearest code of a value (ties to an even
+// mantissa, saturating at ±448), as the device's satfinite conversion rounds.
+double E4m3Value(std::uint32_t c) {
+  const std::uint32_t e = (c >> 3U) & 0xFU, m = c & 7U;
+  const double v =
+      e == 0 ? std::ldexp(m / 8.0, -6) : std::ldexp(1.0 + (m / 8.0), static_cast<int>(e) - 7);
+  return (c & 0x80U) != 0 ? -v : v;
+}
+double E4m3Round(double x) {
+  const double a = std::min(std::abs(x), 448.0);
+  std::uint32_t best = 0;
+  for (std::uint32_t c = 1; c <= 0x7EU; ++c) {
+    const double d = std::abs(E4m3Value(c) - a), b = std::abs(E4m3Value(best) - a);
+    if (d < b || (d == b && (c & 1U) == 0)) best = c;
+  }
+  return x < 0 ? -E4m3Value(best) : E4m3Value(best);
+}
+
+// The block-FP8 prefill GEMM (FP8P) on sm_121a: the checkpoint-declared W8A8
+// product, each input row and 128-value group quantized to E4M3 with scale
+// max |x| / 448, both operands' scales per K block. Matches that arithmetic
+// (emulated in F64) within F32 accumulation, across the narrow (<= 256 rows)
+// and wide tiles, stacked projections and a slice from a block row; refused
+// with y untouched for an undeclared weight, short scratch or a misaligned
+// output; and off sm_121 the declaration is absent.
+TEST_F(DecodeGpuTest, Fp8GemmMatchesTheDeclaredW8A8Product) {
+  const auto all = decode::Implementations();
+  const auto declared = std::ranges::find_if(all, [](const execution::Implementation& i) {
+    return i.name.find("fp8_gemm") != std::string::npos;
+  });
+  ASSERT_EQ(declared != all.end(), decode::fp8::Available());
+  if (arch_ != 121) {
+    // Declared where the build has sm_121a SASS, but no other device takes it.
+    if (declared != all.end())
+      EXPECT_TRUE(arch_ < declared->capability->device.min_arch ||
+                  arch_ > declared->capability->device.max_arch)
+          << "fp8_gemm admits sm_" << arch_;
+    GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  }
+  ASSERT_TRUE(declared != all.end());
+  struct Case {
+    std::uint64_t k, n;
+    std::uint8_t stacked;
+    std::uint64_t first, outputs, rows;
+  };
+  for (const Case c : {Case{512, 768, 1, 0, 768, 64}, Case{1024, 512, 2, 0, 512, 300},
+                       Case{256, 384, 3, 128, 256, 257}, Case{384, 256, 1, 0, 256, 1}}) {
+    const std::string what = std::format("k {} n {} stacked {} [{}, +{}) rows {}", c.k, c.n,
+                                         c.stacked, c.first, c.outputs, c.rows);
+    SCOPED_TRACE(what);
+    HostWeight host =
+        MakeWeight(DecoderId::kFp8ScaledSplit, c.k, c.n, 1, rng_, false, c.stacked, 128, 128);
+    host.format.params.fp8_inputs = true;
+    const auto w = Upload(host);
+    const Inputs x = MakeInputs(c.rows, c.k, rng_);
+    const std::uint64_t y_stride = c.outputs + 4;
+    const std::vector<float> poison(c.rows * y_stride, std::numeric_limits<float>::quiet_NaN());
+    const Buffer y(poison);
+    const std::uint64_t need = decode::Fp8GemmScratch(c.k, c.outputs, c.rows);
+    const Buffer scratch(need);
+    decode::Product p{.weight = w->weight(),
+                      .first = c.first,
+                      .outputs = c.outputs,
+                      .x = x.device->as<float>(),
+                      .rows = c.rows,
+                      .x_stride = x.stride,
+                      .y = y.as<float>(),
+                      .y_stride = y_stride,
+                      .scratch = scratch.as<void>(),
+                      .scratch_bytes = need};
+    auto short_scratch = p;
+    short_scratch.scratch_bytes = need - 1;
+    EXPECT_FALSE(decode::RunFp8Gemm(short_scratch, nullptr).has_value());
+    auto misaligned = p;
+    misaligned.y = y.as<float>() + 1;
+    misaligned.y_stride = y_stride - 1;
+    EXPECT_FALSE(decode::RunFp8Gemm(misaligned, nullptr).has_value());
+    HostWeight undeclared = host;
+    undeclared.format.params.fp8_inputs = false;
+    const auto u = Upload(undeclared);
+    auto weight_only = p;
+    weight_only.weight = u->weight();
+    EXPECT_FALSE(decode::RunFp8Gemm(weight_only, nullptr).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (const float v : y.Get<float>()) ASSERT_TRUE(std::isnan(v)) << "a refusal wrote y";
+    const auto ran = decode::RunFp8Gemm(p, nullptr);
+    ASSERT_TRUE(ran.has_value()) << ran.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const std::vector<float> got = y.Get<float>();
+    for (std::uint64_t t = 0; t < c.rows; ++t) {
+      // The row's quantized input, as the checkpoint defines it.
+      std::vector<double> q(c.k), s(c.k / 128);
+      for (std::uint64_t g = 0; g < c.k / 128; ++g) {
+        double m = 0;
+        for (std::uint64_t i = 0; i < 128; ++i)
+          m = std::max(m, static_cast<double>(std::abs(x.row(t)[(g * 128) + i])));
+        s[g] = static_cast<double>(std::max(static_cast<float>(m), 1e-10F) / 448.0F);
+        for (std::uint64_t i = 0; i < 128; ++i)
+          q[(g * 128) + i] =
+              E4m3Round(static_cast<double>(x.row(t)[(g * 128) + i] / static_cast<float>(s[g])));
+      }
+      for (std::uint64_t j = 0; j < c.outputs; ++j) {
+        const float* wr = w->row(0, c.first + j);
+        double want = 0, magnitude = 0;
+        for (std::uint64_t i = 0; i < c.k; ++i) {
+          const double term = q[i] * s[i / 128] * static_cast<double>(wr[i]);
+          want += term;
+          magnitude += std::abs(term);
+        }
+        const double error = std::abs(static_cast<double>(got[(t * y_stride) + j]) - want);
+        ASSERT_LE(error, (1e-5 * magnitude) + 1e-12)
+            << what << ": row " << t << " output " << j << " want " << want;
+      }
+      for (std::uint64_t j = c.outputs; j < y_stride; ++j)
+        ASSERT_TRUE(std::isnan(got[(t * y_stride) + j])) << "wrote past the outputs";
     }
   }
 }

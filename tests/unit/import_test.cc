@@ -1597,6 +1597,19 @@ TEST(ImportQuantizationTest, PairsHfBlockFp8WithInverseF32ScaleGrid) {
   EXPECT_EQ(weight.format.encoding, Encoding::kFp8Scaled);
   EXPECT_EQ(weight.format.params.block_rows, 3U);
   EXPECT_EQ(weight.format.params.block_cols, 2U);
+  // `activation_scheme: dynamic` declares the W8A8 inputs (FP8P), as does
+  // no scheme (transformers' default); "static" does not.
+  EXPECT_TRUE(weight.format.params.fp8_inputs);
+  for (const auto& [qc, declared] :
+       {std::pair{R"({"quant_method":"fp8","weight_block_size":[3,2]})", true},
+        std::pair{
+            R"({"quant_method":"fp8","weight_block_size":[3,2],"activation_scheme":"static"})",
+            false}}) {
+    const auto other = ParseSafetensors(
+        Shard(entries), std::format(R"({{"model_type":"t","quantization_config":{}}})", qc));
+    ASSERT_TRUE(other) << other.error().ToString();
+    EXPECT_EQ(Named(*other, "m.weight").format.params.fp8_inputs, declared) << qc;
+  }
   EXPECT_EQ(weight.part, PartRole::kCodes);
   EXPECT_EQ(weight.dtype, "F8_E4M3");
   EXPECT_EQ(weight.extent.bytes, 25U);

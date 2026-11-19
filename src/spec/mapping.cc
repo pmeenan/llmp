@@ -2340,6 +2340,10 @@ Status ValidateMapping(const Mapping& m) {
     if (p.text.find("\nproduct declared_fp4_inputs\n") != std::string_view::npos) {
       return Refuse(where, "a policy enabling declared FP4 inputs");
     }
+    // So is a block-FP8 checkpoint's declared W8A8 (FP8P).
+    if (p.text.find("\nproduct declared_fp8_inputs\n") != std::string_view::npos) {
+      return Refuse(where, "a policy enabling declared FP8 inputs");
+    }
     // MXFP8 activations (G6a) are likewise the alias's choice.
     if (p.text.find("\nproduct mxfp8_activations\n") != std::string_view::npos) {
       return Refuse(where, "a policy enabling MXFP8 activations");

@@ -414,9 +414,11 @@ TEST(ArtifactV1Test, FormatsRoundTripThroughTheirJson) {
   fp8.params.block_cols = 2;
   TensorFormat declared = Nvfp4Atoms(64, 256);
   declared.params.fp4_inputs = true;
+  TensorFormat fp8_declared = fp8;
+  fp8_declared.params.fp8_inputs = true;
   for (const TensorFormat& f :
-       {scalar, four, zeros, f16_zeros, three, interleaved, fp8, Nvfp4Atoms(64, 256), declared,
-        Mxfp8Split(64, 32), Blocks(Encoding::kNvfp4, {128, 2}),
+       {scalar, four, zeros, f16_zeros, three, interleaved, fp8, fp8_declared, Nvfp4Atoms(64, 256),
+        declared, Mxfp8Split(64, 32), Blocks(Encoding::kNvfp4, {128, 2}),
         Blocks(Encoding::kIQ2_XXS, {256, 4}), Dense(Encoding::kE8M0, {7})}) {
     std::string text;
     artifact::AppendFormatJson(f, text);
@@ -445,6 +447,15 @@ TEST(ArtifactV1Test, FormatsRoundTripThroughTheirJson) {
   artifact::AppendFormatJson(fp8, text);
   EXPECT_EQ(text, R"({"encoding":"fp8_scaled","layout":"split","ne":[5,10,2],)"
                   R"("params":{"block_cols":2,"block_rows":3},"stacked":2})");
+  // A declared W8A8 FP8 weight (FP8P) is fp8_scaled's alone.
+  text.clear();
+  artifact::AppendFormatJson(fp8_declared, text);
+  EXPECT_EQ(text, R"({"encoding":"fp8_scaled","layout":"split","ne":[5,10,2],)"
+                  R"("params":{"block_cols":2,"block_rows":3,"fp8_inputs":true},"stacked":2})");
+  TensorFormat wrong_fp8 = declared;
+  wrong_fp8.params.fp4_inputs = false;
+  wrong_fp8.params.fp8_inputs = true;
+  EXPECT_FALSE(format::Validate(wrong_fp8).has_value());
 }
 
 // The container entry: a dense tensor keeps its dtype and shape (outermost

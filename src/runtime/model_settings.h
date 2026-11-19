@@ -182,6 +182,10 @@ struct ArtifactFacts {
   bool has_moe = false;
   // Whether the target's or the drafter's artifact holds FP4 (MXFP4 or
   // NVFP4) weights (HoldsFp4Weights): fp4_activation_encoding's reach.
+  // Whether the target's artifact holds block-FP8 weights whose checkpoint
+  // declares FP8 activations (HoldsDeclaredFp8Matrices): the reach of
+  // fp8_activation_encoding.
+  bool target_declared_fp8 = false;
   bool target_fp4_weights = false;
   bool drafter_fp4_weights = false;
   // Whether they hold MXFP4 weights (HoldsMxfp4Weights), MXFP8's reach
@@ -200,6 +204,11 @@ bool HoldsMxfp4Weights(const artifact::Artifact& artifact);
 // the importer records each such weight as its format's fp4_inputs
 // (import/normalize.cc DeclaredFp4Weights, artifact-format.md).
 bool HoldsDeclaredFp4Matrices(const artifact::Artifact& artifact);
+// Whether it holds block-FP8 (`fp8_scaled`) matrices whose checkpoint
+// declares dynamic FP8 activations (HF FineGrainedFP8 activation_scheme;
+// the importer records each as its format's fp8_inputs, artifact-format.md;
+// slice FP8P): fp8_activation_encoding's reach.
+bool HoldsDeclaredFp8Matrices(const artifact::Artifact& artifact);
 
 struct ModelSettings;
 
@@ -342,6 +351,14 @@ struct ModelSettings {
   Setting<std::string> fp4_activation_encoding{
       "mxfp8", SettingSource::kDerived,
       "MXFP4 weights' activations at MXFP8, NVFP4 weights' at Q8_1"};
+  // Block-FP8 weights whose checkpoint declares FP8 activations (FP8P): by
+  // default their prefill products take the declared W8A8 arithmetic
+  // (planner::ProductPolicy::declared_fp8_inputs); "bf16" keeps W8A16 (the
+  // BF16 tile products). "fp8" is the default spelled out. No mapping sets
+  // it; it has no effect where no served weight declares FP8 activations.
+  Setting<std::string> fp8_activation_encoding{
+      "fp8", SettingSource::kDerived,
+      "declared FP8 activations (W8A8) where the checkpoint declares them"};
   Setting<std::uint32_t> context;
   Setting<bool> speculation;
   Setting<std::uint32_t> prefill_chunk;  // before the model caps it at its context
@@ -427,6 +444,14 @@ struct ModelSettings {
 // without FP4 tensor cores.
 bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
                     bool fp4_device);
+
+// Whether a stage's block-FP8 products take the checkpoint's declared FP8
+// activations (planner::ProductPolicy::declared_fp8_inputs; FP8P), from the
+// alias's `choice` (ModelSettings::fp8_activation_encoding): on unless it is
+// "bf16". Never set where it has no effect, so it leaves the plan and
+// contract identity alone: on an artifact that declares no FP8 activations,
+// or a device other than the GB10 (sm_121a's FP8 MMA).
+bool DeclaredFp8Inputs(const Setting<std::string>& choice, bool declared_fp8, bool fp8_device);
 
 // Whether a stage's products of MXFP4 weights take MXFP8 activations for
 // the E2M1 x E4M3 block-scaled MMA (planner::ProductPolicy::

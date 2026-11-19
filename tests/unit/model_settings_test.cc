@@ -40,6 +40,7 @@ namespace {
 using ::llmp::config::ModelEntry;
 using ::llmp::runtime::ArtifactFacts;
 using ::llmp::runtime::Calibration;
+using ::llmp::runtime::DeclaredFp8Inputs;
 using ::llmp::runtime::Fp4Activations;
 using ::llmp::runtime::ModelSettings;
 using ::llmp::runtime::ResolveReasoning;
@@ -302,6 +303,70 @@ TEST(ModelSettings, Fp4ActivationsFollowTheAliasAndOnlyTheDrafterKeepsFp4ByDefau
   ASSERT_TRUE(none) << none.error();
   EXPECT_EQ(none->fp4_activation_encoding.value, "fp4");
   EXPECT_THAT(none->fp4_activation_encoding.basis, testing::StartsWith("no effect"));
+}
+
+// A block-FP8 checkpoint's declared FP8 activations (FP8P): on by default
+// where the target holds such weights; the alias's "bf16" keeps W8A16 and
+// "fp8" spells the default; bad values and compositions are refused; the
+// key has no effect (and the plan identity stays) without declared weights
+// or on a device without the GB10's FP8 MMA. SealComponentSources takes
+// exactly DeclaredFp8Inputs per stage.
+TEST(ModelSettings, DeclaredFp8ActivationsAreTheDefaultAndTheAliasMayKeepW8A16) {
+  auto entry = Model("shared");
+  auto facts = Facts("gemma2");
+  facts.target_spec = llmp::base::Sha256Digest{};
+  facts.target_declared_fp8 = true;
+  const auto unset = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(unset) << unset.error();
+  const auto& d = unset->fp8_activation_encoding;
+  EXPECT_EQ(d.value, "fp8");
+  EXPECT_EQ(d.source, SettingSource::kDerived);
+  EXPECT_THAT(d.basis, testing::HasSubstr("declared FP8 activations (W8A8"));
+  EXPECT_TRUE(DeclaredFp8Inputs(d, /*declared_fp8=*/true, /*fp8_device=*/true));
+  EXPECT_FALSE(DeclaredFp8Inputs(d, false, true));  // no declared weights: no change
+  EXPECT_FALSE(DeclaredFp8Inputs(d, true, false));  // no GB10 FP8 MMA: no change
+  EXPECT_TRUE(std::ranges::any_of(unset->Lines(), [](const auto& line) {
+    return line.key == "fp8_activation_encoding" && line.value == "\"fp8\"";
+  }));
+
+  entry.overrides["fp8_activation_encoding"] = std::string("fp8");
+  const auto spelled = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(spelled) << spelled.error();
+  EXPECT_EQ(spelled->fp8_activation_encoding.source, SettingSource::kOverride);
+  EXPECT_TRUE(DeclaredFp8Inputs(spelled->fp8_activation_encoding, true, true));
+
+  entry.overrides["fp8_activation_encoding"] = std::string("bf16");
+  const auto off = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(off) << off.error();
+  const auto& o = off->fp8_activation_encoding;
+  EXPECT_EQ(o.value, "bf16");
+  EXPECT_EQ(o.source, SettingSource::kOverride);
+  EXPECT_THAT(o.basis, testing::HasSubstr("W8A16"));
+  EXPECT_FALSE(DeclaredFp8Inputs(o, true, true));  // the product choice: tiles
+
+  // No declared weights: accepted, reported as no effect.
+  facts.target_declared_fp8 = false;
+  const auto none = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(none) << none.error();
+  EXPECT_EQ(none->fp8_activation_encoding.value, "bf16");
+  EXPECT_THAT(none->fp8_activation_encoding.basis, testing::StartsWith("no effect"));
+  entry.overrides.erase("fp8_activation_encoding");
+  const auto quiet = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(quiet) << quiet.error();
+  EXPECT_THAT(quiet->fp8_activation_encoding.basis, testing::Not(testing::StartsWith("no effect")));
+
+  // Bad values and compositions are refused.
+  for (const char* bad : {"q8_1", "fp4", "mxfp8", "FP8", ""}) {
+    entry.overrides["fp8_activation_encoding"] = std::string(bad);
+    EXPECT_FALSE(ResolveSettings(entry, facts, nullptr, false)) << bad;
+  }
+  auto image_entry = Model("image");
+  image_entry.artifact.reset();
+  image_entry.composition = std::string(64, 'c');
+  ArtifactFacts image_facts;
+  image_facts.composition = true;
+  image_entry.overrides["fp8_activation_encoding"] = std::string("bf16");
+  EXPECT_FALSE(ResolveSettings(image_entry, image_facts, nullptr, false));
 }
 
 TEST(ModelSettings, DrafterCompositionAdmitsQ80WithComposedSpec) {

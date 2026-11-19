@@ -1,0 +1,25 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "FP8P",
+  "written": "2026-11-18, before any gate or screen run of the new path",
+  "change": "llmp.decode.fp8_gemm.fp8_scaled.split: a checkpoint-declared W8A8 block-FP8 weight (fp8_inputs; HF FineGrainedFP8 activation_scheme dynamic) at prefill rows on sm_121a takes its input quantized per row and 128-value group (E4M3, F32 scale max|x|/448) and CUTLASS 4.8.1's SM120 blockwise-scaled FP8 GEMM, in place of the BF16 mma.sync tile template",
+  "operator_screen": {
+    "tool": "decode_templates --case fp8_gemm (spark-native), --gpu, tiles vs fp8_gemm alternated per batch",
+    "shapes": "Qwen3.8-27B-FP8 linears (q, kv, o, gdn qkv, gdn z, gate, down) plus MiMo-V2.6 and DeepSeek V3 128x128 block-FP8 shapes",
+    "rows": [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192],
+    "min_rows_rule": "kFp8GemmMinRows = the smallest measured row count from which fp8_gemm is >= 1.05x the tiles with disjoint batch ranges on every shape at that and every larger row count (speed-feature rule, owner 2026-11-15); rows below keep the tiles",
+    "correctness": "relative RMS of fp8_gemm against the W8A16 tiles <= 0.08 (E4M3 input rounding), otherwise the screen dies"
+  },
+  "quality": {
+    "tool": "m35-f17-qwen35/gate.sh native q38-27b-fp8 (chunk 512, F16 K/V) then compare against vLLM v0.33.0's existing dumps (reference-q38-27b-fp8-{short,depth}.jsonl)",
+    "bounds": "F17's unchanged bounds-q38-27b-fp8-short.json and -depth.json (vLLM's self-variance over batched 8192/1024/256: max(3, 3 x worst hard), worst mean +25%, |PPL| <= 2%)",
+    "decision": "pass both phases -> the GEMM is the default for declared W8A8 weights; fail -> re-gate against the BF16 truth if the failure is agreement only (rule 11), else the path stays off (min rows unreachable) and the gap stays open"
+  },
+  "speed": {
+    "tool": "m35-f17-qwen35/speed.sh native / reference (vLLM v0.33.0), 8K prefill (bench.py speed --depths 8192) and C1/C2/C4 (batch --cells 1,2,4), 3 alternated rounds, page cache dropped per arm, on spark-b (--gpu)",
+    "prefill_line": "native 8K prefill >= 0.909 x vLLM (D-085), median of rounds",
+    "decode": "C1/C2/C4 against main's arm the same day: no cell below main's run-to-run range (decode plans keep their kernels: min rows >= 16 > decode rows); against vLLM the C4 line 0.909 as Q35-C6",
+    "decision": "prefill >= 0.909 and decode and quality pass -> propose approval (approvals.cc only with every number recorded); prefill short -> land the win (it is >= 1.05x the tiles where it runs) and leave the remaining gap open with the per-op census"
+  },
+  "second_checkpoint": "No other 128x128 block-FP8 checkpoint fits one Spark today (MiMo-V2.6-Flash-RL is 173 GB, M4); generalization is measured at the operator level on MiMo-V2.6 and DeepSeek V3 shapes"
+}

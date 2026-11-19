@@ -15,8 +15,19 @@ if(LLMP_CUDA)
   target_include_directories(llmp_decode_kernels PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_include_directories(llmp_decode_kernels SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  # The block-FP8 prefill GEMM (fp8_gemm.h, slice FP8P): CUTLASS's SM120
+  # blockwise-scaled FP8 GEMM and its input quantization, a unit of its own
+  # with device code for sm_121a only (a plan names it only on that device),
+  # built with the flags CUTLASS's examples use.
+  add_library(llmp_decode_cutlass STATIC fp8_gemm.cu)
+  target_include_directories(llmp_decode_cutlass PUBLIC "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(llmp_decode_cutlass PRIVATE llmp_cutlass_headers)
+  set_target_properties(llmp_decode_cutlass PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  target_compile_options(llmp_decode_cutlass PRIVATE --expt-relaxed-constexpr
+                                                     --diag-suppress=20012)
   target_link_libraries(llmp_decode_kernels PUBLIC llmp_execution llmp_format llmp_ir
-                                            PRIVATE llmp_step_common llmp_warnings llmp_cublas)
+                                            PRIVATE llmp_step_common llmp_warnings llmp_cublas
+                                                    llmp_decode_cutlass)
   # Only the packed IQ decoder TU reads ggml-common.h's MIT grid table.
   # Its include directory belongs to the prepared, validated component.
   get_target_property(ggml_project_dir llmp_ggml_base SOURCE_DIR)
@@ -54,7 +65,7 @@ if(LLMP_CUDA)
   # hashed at build time into a generated source (module_digest.cmake). A
   # file added here without being listed fails the next configure.
   set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_dense.cu decode_iq1.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
-                   decode_q8_0.cu decoders.cuh dequant_gemm.cc ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
+                   decode_q8_0.cu decoders.cuh dequant_gemm.cc fp8_gemm.cu fp8_gemm.h ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
                    i16_products.h i16_products.cu module_digest.cmake operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_i16.cc selected_i16.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")

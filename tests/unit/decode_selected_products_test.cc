@@ -19,6 +19,7 @@
 #include "ir/builder.h"
 #include "kernels/common/composite_source.h"
 #include "kernels/common/nvfp4_gemm_band.h"
+#include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
@@ -293,9 +294,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
     if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
   }
   // + 2: the affine prefill GEMMs (split and act-order, F11-2a); + 4 their
-  // vector and vector_glu tiles by rows (DevThresh).
-  ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 + 4 - no_mma);
+  // vector and vector_glu tiles by rows (DevThresh); + 1 the block-FP8
+  // prefill GEMM where the build has it (FP8P).
+  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 +
+                                        4 - no_mma + (de::fp8::Available() ? 1 : 0));
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm.fp8_scaled.split"), de::fp8::Available());
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
@@ -329,7 +332,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U);
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U + (de::fp8::Available() ? 1U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
@@ -536,6 +539,71 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
       }
     }
   }
+}
+
+// FP8P: a block-FP8 weight whose checkpoint declares FP8 activations takes
+// llmp.decode.fp8_gemm.fp8_scaled.split from kFp8GemmMinRows on the GB10 only
+// where the stage's policy names it (product declared_fp8_inputs, which the
+// runtime leaves off for an alias at fp8_activation_encoding = "bf16");
+// otherwise, for an undeclared weight, a D-092 verify plan or fewer rows, the
+// W8A16 tiles or vector kernels.
+TEST(DecodeSelectedProducts, DeclaredFp8GemmFollowsThePolicyOption) {
+  if (!de::fp8::Available()) GTEST_SKIP() << "the build has no sm_121a SASS";
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+  const auto chosen = [&](std::uint64_t rows, bool declared_weight, bool option,
+                          bool row_invariant) -> std::string {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
+                        .layout = fmt::Layout::kSplit,
+                        .shape = {.ne = {5120, 5120, 1, 1}, .rank = 2}};
+    w.params.block_rows = 128;
+    w.params.block_cols = 128;
+    w.params.fp8_inputs = declared_weight;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({5120, rows})));
+    const auto wt = b.Weight(w, ir::WeightRef{});
+    b.Output(b.MatMul(wt, x));
+    auto g = std::move(b).Finish();
+    if (!g) return "graph";
+    pl::Policy policy;
+    policy.row_invariant = row_invariant;
+    policy.products.declared_fp8_inputs = option;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (!plan) return "refused: " + plan.error().detail;
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes)
+        if (plan->graph.node(id).key == ir::Primitive(ir::Op::kMatMul))
+          return std::string(registry.at(step.implementation).name);
+    return "no product step";
+  };
+  const std::string gemm = "llmp.decode.fp8_gemm.fp8_scaled.split";
+  for (const std::uint64_t rows : {std::uint64_t{32}, std::uint64_t{512}, std::uint64_t{4096}}) {
+    SCOPED_TRACE(std::format("rows {}", rows));
+    EXPECT_EQ(chosen(rows, true, true, false), gemm);
+    // The alias's "bf16": no option, the tiles.
+    EXPECT_NE(chosen(rows, true, false, false), gemm);
+    // An undeclared weight never takes it, option or not.
+    EXPECT_NE(chosen(rows, false, true, false), gemm);
+    // A verify plan is row-invariant: the tiles.
+    EXPECT_NE(chosen(rows, true, true, true), gemm);
+  }
+  EXPECT_NE(chosen(16, true, true, false), gemm);
+  // The option is canonical policy text (a plan's identity) only when set.
+  pl::Policy off, on;
+  on.products.declared_fp8_inputs = true;
+  EXPECT_EQ(pl::ToText(off).find("declared_fp8_inputs"), std::string::npos);
+  EXPECT_NE(pl::ToText(on).find("\nproduct declared_fp8_inputs\n"), std::string::npos);
+  const auto parsed = pl::ParsePolicy(pl::ToText(on));
+  ASSERT_TRUE(parsed);
+  EXPECT_TRUE(parsed->products.declared_fp8_inputs);
 }
 
 // F7d: a checkpoint-declared W4A4 GLU's products (a shared expert's gate

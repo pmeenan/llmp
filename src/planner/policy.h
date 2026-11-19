@@ -114,6 +114,14 @@ struct ProductPolicy {
   // selection option execution::kDeclaredFp4Inputs). The runtime sets it
   // from the artifact (HoldsDeclaredFp4Matrices); no mapping may.
   bool declared_fp4_inputs = false;
+  // Likewise a block-FP8 checkpoint's declared dynamic FP8 activations (HF
+  // `activation_scheme: dynamic`, recorded at import as the format's
+  // fp8_inputs; slice FP8P): its prefill products may quantize the input to
+  // E4M3 (W8A8, llmp.decode.fp8_gemm, the option execution::
+  // kDeclaredFp8Inputs). The runtime sets it from the artifact, on the
+  // device that runs it, unless the alias's `fp8_activation_encoding` is
+  // "bf16" (W8A16); no mapping may.
+  bool declared_fp8_inputs = false;
 
   bool operator==(const ProductPolicy&) const = default;
 };

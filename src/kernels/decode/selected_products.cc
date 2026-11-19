@@ -380,6 +380,8 @@ class BoundCall final : public BoundSelectedCall {
             status = RunMatrix(p, MatrixPath::kFma, stream.handle);
           } else if (g.tmpl == Template::kDequantGemm) {
             status = RunDequantGemm(p, runtime_.blas, stream.handle);
+          } else if (g.tmpl == Template::kFp8Gemm) {
+            status = RunFp8Gemm(p, stream.handle);
           }
           if (!status) {
             runtime_.failed = true;
@@ -448,6 +450,10 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm)
       return DequantGemmScratch(g->k, g->outputs, g->rows);
+    // The block-FP8 prefill GEMM (FP8P): the quantized input, its scales and
+    // CUTLASS's workspace.
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && g->tmpl == Template::kFp8Gemm)
+      return Fp8GemmScratch(g->k, g->outputs, g->rows);
     // Affine decode products: an act-order weight's input gathered by the
     // order (D-133), then the tensor-core form's prepared input (F11-2d),
     // reused by every batch in turn on the call's stream.
@@ -489,6 +495,9 @@ class Call final : public SelectedCall {
       const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
       return (1 + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
     }
+    // The input's quantization and the GEMM.
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && g->tmpl == Template::kFp8Gemm)
+      return 2 * g->batches2 * g->batches3;
     // An act-order product gathers first (a GLU's gate and up each, or
     // once for a shared order: the most); an affine decode product may
     // prepare its input first (F11-2d).
@@ -523,8 +532,8 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
-      if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm || permuted() ||
-          affine_vector()) {
+      if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm ||
+          g.tmpl == Template::kFp8Gemm || permuted() || affine_vector()) {
         const auto bytes = scratch_bytes();
         if (workspace.base == 0 ||
             workspace.base % std::max<std::uint64_t>(alignof(i16::I16Block), 16) ||
@@ -532,6 +541,8 @@ class Call final : public SelectedCall {
           return Reject(
               g.tmpl == Template::kDequantGemm
                   ? "affine prefill GEMM workspace is absent, misaligned, short or overflows"
+              : g.tmpl == Template::kFp8Gemm
+                  ? "FP8 prefill GEMM workspace is absent, misaligned, short or overflows"
               : permuted() ? "act-order product workspace is absent, misaligned, short or overflows"
               : affine_vector()
                   ? "affine decode product workspace is absent, misaligned, short or overflows"
@@ -539,12 +550,22 @@ class Call final : public SelectedCall {
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject(g.tmpl == Template::kDequantGemm
-                              ? "affine prefill GEMM workspace overlaps operands"
-                          : permuted()      ? "act-order product workspace overlaps operands"
-                          : affine_vector() ? "affine decode product workspace overlaps operands"
-                                            : "I16 product workspace overlaps operands");
+            return Reject(
+                g.tmpl == Template::kDequantGemm ? "affine prefill GEMM workspace overlaps operands"
+                : g.tmpl == Template::kFp8Gemm   ? "FP8 prefill GEMM workspace overlaps operands"
+                : permuted()                     ? "act-order product workspace overlaps operands"
+                : affine_vector() ? "affine decode product workspace overlaps operands"
+                                  : "I16 product workspace overlaps operands");
         }
+      }
+      if (g.tmpl == Template::kFp8Gemm) {
+        bool fits = AddressOf(g.y.facts()) % 16 == 0 && g.outputs % 4 == 0;
+        for (std::uint64_t m = 0; fits && m < format::Matrices(g.weight.format); ++m) {
+          const auto range = g.weight.Range(m);
+          fits = Fp8GemmFits(g.weight.stored_format, range.first, range.rows);
+        }
+        if (!fits)
+          return Reject("FP8 prefill GEMM output misaligned or weight geometry unsupported");
       }
       if (g.tmpl == Template::kDequantGemm && static_cast<Runtime&>(launch).blas == nullptr)
         return Reject("the affine prefill GEMM needs the step program's cuBLAS handle");
@@ -639,8 +660,8 @@ class Source final : public SelectedSource {
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
-    } else if (bound->tmpl == Template::kDequantGemm) {
-      auto geom = ShapeSingle(Template::kDequantGemm, node, inputs, outputs);
+    } else if (bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kFp8Gemm) {
+      auto geom = ShapeSingle(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
@@ -693,7 +714,7 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
         (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
          bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu ||
          bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
-         bound->tmpl == Template::kDequantGemm) &&
+         bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kFp8Gemm) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }

@@ -312,7 +312,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     const base::Sha256Digest& bound, std::uint32_t slots, std::uint32_t context,
     const std::shared_ptr<const engine::NumericalDomain>& execution_domain,
     const ja::Artifact& artifact, const ja::Artifact* drafter,
-    const Setting<std::string>& fp4_activation_encoding) {
+    const Setting<std::string>& fp4_activation_encoding,
+    const Setting<std::string>& fp8_activation_encoding) {
   // The target's policy: a harness's matched recipe or the rule admission
   // chose (AdmittedPolicy); where it chose none
   // (an approval's kNone, or no rule holds), the engine's default. Its
@@ -369,6 +370,9 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   }
   const auto backend = hold.backend->Backend();
   const bool fp4_device = (backend.Device().features & execution::kFp4Mma) != 0;
+  // FP8P's GEMM runs on the GB10's FP8 MMA only.
+  const bool fp8_device =
+      (backend.Device().features & execution::kFp8Mma) != 0 && backend.Device().arch == 121;
   // Each stage's numerical facts, from its own artifact. A block drafter's
   // injection runs in its target's steps; those products read the drafter's
   // weights, so the target's programs also carry the drafter's own facts for
@@ -435,6 +439,11 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     // its MoE the declared W4A4 grouped forms, on a device with FP4 MMA.
     if (fp4_device && HoldsDeclaredFp4Matrices(admitted_artifact))
       stage_policy->products.declared_fp4_inputs = true;
+    // The checkpoint's declared W8A8 for block-FP8 weights (FP8P), unless
+    // the alias's fp8_activation_encoding is "bf16".
+    if (DeclaredFp8Inputs(fp8_activation_encoding, HoldsDeclaredFp8Matrices(admitted_artifact),
+                          fp8_device))
+      stage_policy->products.declared_fp8_inputs = true;
     stage_policy->numerical = stage_numerics[stage];
     if (stage == 0 && injecting != UINT16_MAX) {
       stage_policy->injected_numerical = stage_numerics[injecting];
@@ -1219,10 +1228,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         return Error(declared.error());
     }
 
-    auto sealed =
-        SealComponentSources(*hold, options, composition, forced, speculate, drafter_mapping,
-                             *bound, slots, context, execution_domain, *artifact,
-                             drafter ? &*drafter : nullptr, settings.fp4_activation_encoding);
+    auto sealed = SealComponentSources(
+        *hold, options, composition, forced, speculate, drafter_mapping, *bound, slots, context,
+        execution_domain, *artifact, drafter ? &*drafter : nullptr,
+        settings.fp4_activation_encoding, settings.fp8_activation_encoding);
     if (!sealed) return Error(sealed.error());
     auto step_source = std::move(*sealed);
     const auto choice_vocabulary = hold->choice_vocabulary;

@@ -155,6 +155,12 @@ struct EncodingParams {
   // D-130's carve-out: a ModelOpt linear's `input_scale`, recorded at
   // import), so its products may quantize their inputs to NVFP4.
   bool fp4_inputs = false;
+  // fp8_scaled: the checkpoint declares this weight's activations FP8,
+  // quantized dynamically per row and 128-value group (HF FineGrainedFP8's
+  // `activation_scheme: dynamic`, recorded at import; slice FP8P), so its
+  // products may quantize their inputs so (W8A8, the checkpoint's own
+  // arithmetic, as fp4_inputs is for NVFP4).
+  bool fp8_inputs = false;
   bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;

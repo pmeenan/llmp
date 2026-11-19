@@ -587,9 +587,27 @@ made MXFP8 the default for MXFP4 weights, under the owner's G6 direction
 below FP4, so G6 in plan.md stays open
 ([report](experiments/m35-g6a-mxfp8-mma/README.md)).
 
+`[models.NAME] fp8_activation_encoding` chooses how the prefill products of
+block-FP8 weights (`fp8_scaled`, 128 x 128 blocks) whose checkpoint declares
+dynamic FP8 activations (HF `activation_scheme: dynamic`, recorded at import
+as the format's `fp8_inputs`) take their input (slice FP8P, [D-130](decisions.md)
+amended; accepted by the owner 2026-11-18). The default, `"fp8"` (also the
+unset value), is the checkpoint's own arithmetic: the input quantized per row
+and 128-value group to E4M3 and fed to CUTLASS's blockwise FP8 MMA
+(`llmp.decode.fp8_gemm.fp8_scaled.split`, from 32 rows on a GB10). `"bf16"`
+keeps W8A16, the BF16 tile products, on every device (closer to the BF16
+truth than the declared W8A8, about 0.01 mean |dNLL| on Qwen3.8-27B-FP8, and
+4.9 times slower at 8K prefill). The choice reaches the plan as the policy's
+`product declared_fp8_inputs`, which no mapping may set; it is set only
+where it acts (an artifact with declared FP8 activations on a GB10; elsewhere
+the key is a no-op and the settings report says "no effect"), so it leaves
+plan identity alone otherwise. Decode rows and sm_86 never use it.
+Compositions refuse the key.
+
 ```toml
 # Within an LLM's [models.NAME] section:
 fp4_activation_encoding = "fp4"
+fp8_activation_encoding = "bf16"   # W8A16 instead of the declared W8A8
 ```
 
 Users bring any model, so no setting is chosen for a named checkpoint

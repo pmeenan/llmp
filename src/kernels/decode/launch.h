@@ -33,6 +33,7 @@ enum class Template : std::uint8_t {
   kPrepareI16,          // explicit graph activation, one launch
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
   kDequantGemm,         // affine prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a)
+  kFp8Gemm,             // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
   kCount
 };
 

@@ -966,6 +966,39 @@ kv_cache_encoding = "{}"
   }
 }
 
+// FP8P: the declared FP8 activations of block-FP8 weights default on (unset);
+// the alias may spell "fp8" or choose "bf16" (W8A16); nothing else parses.
+TEST(NodeConfigTest, ReadsFp8ActivationEncoding) {
+  const auto config =
+      Parsed(std::format(R"(schema_version = 2
+[models.unset]
+artifact = "{0}"
+[models.off]
+artifact = "{1}"
+fp8_activation_encoding = "bf16"
+[models.on]
+artifact = "{2}"
+fp8_activation_encoding = "fp8"
+)",
+                         std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')));
+  ASSERT_EQ(config.models.size(), 3U);
+  for (const auto& model : config.models) {  // in name order
+    if (model.name == "unset") EXPECT_FALSE(model.Text("fp8_activation_encoding"));
+    if (model.name == "off") EXPECT_EQ(model.Text("fp8_activation_encoding"), "bf16");
+    if (model.name == "on") EXPECT_EQ(model.Text("fp8_activation_encoding"), "fp8");
+  }
+  for (const auto value : {"q8_1", "fp4", "FP8", "f16", ""}) {
+    EXPECT_FALSE(Failures(std::format(R"(schema_version = 2
+[models.bad]
+artifact = "{}"
+fp8_activation_encoding = "{}"
+)",
+                                      std::string(64, 'a'), value))
+                     .empty())
+        << value;
+  }
+}
+
 TEST(NodeConfigTest, ReadsMaxSlots) {
   const NodeConfig config =
       Parsed(std::format(R"(schema_version = 2

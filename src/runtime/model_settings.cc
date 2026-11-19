@@ -254,6 +254,20 @@ bool HoldsDeclaredFp4Matrices(const ja::Artifact& artifact) {
                              [&](const ja::ExpertArray& a) { return declared(a.format); });
 }
 
+bool HoldsDeclaredFp8Matrices(const ja::Artifact& artifact) {
+  const auto declared = [](const std::optional<format::TensorFormat>& f) {
+    return f && f->params.fp8_inputs;
+  };
+  return std::ranges::any_of(artifact.resources(),
+                             [&](const ja::Resource& r) { return declared(r.format); }) ||
+         std::ranges::any_of(artifact.expert_arrays(),
+                             [&](const ja::ExpertArray& a) { return declared(a.format); });
+}
+
+bool DeclaredFp8Inputs(const Setting<std::string>& choice, bool declared_fp8, bool fp8_device) {
+  return declared_fp8 && fp8_device && choice.value != "bf16";
+}
+
 bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
                     bool fp4_device) {
   if (!fp4_weights || !fp4_device) return false;
@@ -475,6 +489,7 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
   {
     spec::ModelSpec model = admitted->model;
     facts.context_ceiling = model.stages.front().context;
+    facts.target_declared_fp8 = HoldsDeclaredFp8Matrices(target);
     facts.target_fp4_weights = HoldsFp4Weights(target);
     facts.drafter_fp4_weights = drafter != nullptr && HoldsFp4Weights(*drafter);
     facts.target_mxfp4_weights = HoldsMxfp4Weights(target);
@@ -758,6 +773,11 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
     return Error("FP4 activation encoding is not a composition setting");
   if (fp4_choice && *fp4_choice != "q8_1" && *fp4_choice != "fp4" && *fp4_choice != "mxfp8")
     return Error("unknown FP4 activation encoding");
+  const auto fp8_choice = entry.Text("fp8_activation_encoding");
+  if (facts.composition && fp8_choice)
+    return Error("FP8 activation encoding is not a composition setting");
+  if (fp8_choice && *fp8_choice != "fp8" && *fp8_choice != "bf16")
+    return Error("unknown FP8 activation encoding");
   const Calibration none;
   const Calibration& cal = calibration != nullptr ? *calibration : none;
   const auto basis = [&](std::string_view key) { return OverrideBasis(entry, key); };
@@ -913,6 +933,29 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
     }
     s.fp4_activation_encoding = {
         fp4, fp4_choice ? SettingSource::kOverride : SettingSource::kDerived, std::move(reason)};
+  }
+
+  // Block-FP8 weights' declared activations (FP8P): the value is the
+  // alias's choice; the reason says whether it acts.
+  {
+    const std::string fp8(fp8_choice.value_or("fp8"));
+    std::string reason;
+    if (!facts.target_declared_fp8) {
+      reason = fp8_choice ? "no effect: the target holds no FP8 weights whose checkpoint declares "
+                            "FP8 activations"
+                          : "the target holds no FP8 weights whose checkpoint declares FP8 "
+                            "activations";
+    } else if (fp8 == "bf16") {
+      reason =
+          "explicit: the declared FP8 activations stay BF16 (W8A16 tile products), on every "
+          "device";
+    } else {
+      reason = std::string(fp8_choice ? "explicit: " : "") +
+               "the checkpoint's declared FP8 activations (W8A8, FP8 tensor cores) at prefill "
+               "rows on a GB10; W8A16 elsewhere (FP8P; set \"bf16\" for W8A16)";
+    }
+    s.fp8_activation_encoding = {
+        fp8, fp8_choice ? SettingSource::kOverride : SettingSource::kDerived, std::move(reason)};
   }
 
   // Speed trades: calibrated on the machine, else M3's measured constants.
@@ -1328,6 +1371,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, kv_cache_encoding);
     } else if (k == "fp4_activation_encoding") {
       add(k, fp4_activation_encoding);
+    } else if (k == "fp8_activation_encoding") {
+      add(k, fp8_activation_encoding);
     } else if (k == "context") {
       add(k, context);
     } else if (k == "speculation") {

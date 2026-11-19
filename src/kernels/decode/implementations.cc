@@ -24,6 +24,7 @@
 #include "ir/op.h"
 #include "kernels/common/grouped_worklist.h"
 #include "kernels/common/nvfp4_gemm_band.h"
+#include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
 #include "kernels/decode/product_rows.h"
@@ -90,8 +91,9 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 }};
 
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
-    {"vector", "vector_glu", "matrix",      "matrix_fma",           "grouped",
-     "rows",   "vector_i16", "prepare_i16", "prepared_i16_product", "dequant_gemm"};
+    {"vector",  "vector_glu", "matrix",      "matrix_fma",           "grouped",
+     "rows",    "vector_i16", "prepare_i16", "prepared_i16_product", "dequant_gemm",
+     "fp8_gemm"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -207,6 +209,22 @@ bool AcceptsProduct(const execution::CapabilityQuery& q) {
     if (p.hint != ir::ProductHint::kNone) return false;
   }
   return true;
+}
+// The block-FP8 prefill GEMM (FP8P): a weight whose checkpoint declares FP8
+// activations, in 128 x 128 blocks of whole-block projections, and a packed
+// output (products.h Fp8GemmFits; the query covers the whole weight).
+bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
+  if (!AcceptsProduct(q)) return false;
+  // Only where the stage's policy names the checkpoint's declared W8A8
+  // (ProductPolicy::declared_fp8_inputs: off for an alias at "bf16").
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  const auto* w = Operand(q, 0);
+  if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
+  format::TensorFormat f{.encoding = w->encoding, .params = w->params, .layout = w->layout};
+  f.shape = ir::ShapeOf({w->ne[0], w->ne[1]});
+  f.stacked = w->stacked;
+  return Fp8GemmFits(f, 0, w->ne[1]);
 }
 bool AcceptsVector(const execution::CapabilityQuery& q) {
   if (!AcceptsProduct(q) || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
@@ -371,6 +389,12 @@ std::string TemplateText(Template t, std::string_view mma) {
           "cublasGemmEx (CUBLAS_COMPUTE_32F, F32 output, the step program's cuBLAS handle, "
           "default math) into the output",
           mma, kDequantSliceBytes >> 20U);
+    case Template::kFp8Gemm:
+      return "QuantizeKernel (the input per row and 128-value group to E4M3 with an F32 scale "
+             "max(max |x|, 1e-10) / 448, satfinite round to nearest) into the call's scratch, "
+             "then CUTLASS 4.8.1's SM120 blockwise-scaled FP8 GEMM (scales 1 x 128 x 128 applied "
+             "per K block in F32, tile 128 x 128 x 128 cooperative above 256 rows, 64 x 128 x 128 "
+             "ping-pong otherwise, CTA swizzle 8 when the weight exceeds the L2, F32 output)";
     case Template::kCount:
       break;
   }
@@ -425,6 +449,7 @@ Declared Declare(const Bound& b) {
     case Template::kMatrix:
     case Template::kMatrixFma:
     case Template::kDequantGemm:
+    case Template::kFp8Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
@@ -467,6 +492,9 @@ const std::vector<Declared>& Table() {
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
             id != DecoderId::kAffinePermuted)
+          continue;
+        if (static_cast<Template>(j) == Template::kFp8Gemm &&
+            (id != DecoderId::kFp8ScaledSplit || !fp8::Available()))
           continue;
         if ((static_cast<Template>(j) == Template::kVectorI16 ||
              static_cast<Template>(j) == Template::kPrepareI16 ||
@@ -556,6 +584,25 @@ Implementation Declaration(const Declared& d) {
       c.expansion = execution::Expansion::kTransientWorkspace;
       c.row_invariant = false;
       c.priority = 4;
+      break;
+    case Template::kFp8Gemm:
+      // A checkpoint-declared W8A8 weight's own arithmetic (its input
+      // quantized per row and 128-value group), not a lossy mode; from
+      // kFp8GemmMinRows (measured, FP8P) it beats the tiles. CUTLASS's tile
+      // depends on the row count, so it is not row-invariant (verify plans
+      // keep the tiles). sm_121a's FP8 MMA only.
+      c.op = ir::Primitive(ir::Op::kMatMul);
+      c.accepts = &AcceptsFp8Gemm;
+      c.shape.min_rows = kFp8GemmMinRows;
+      c.shape.max_rows = kMaxMatrixRows;
+      c.shape.k_multiple = fp8::kGroup;
+      c.shape.n_multiple = fp8::kGroup;
+      c.device.min_arch = 121;
+      c.device.max_arch = 121;
+      c.device.needs = execution::kFp8Mma;
+      c.expansion = execution::Expansion::kTransientWorkspace;
+      c.row_invariant = false;
+      c.priority = 5;
       break;
     case Template::kVectorGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulGlu);

@@ -270,6 +270,10 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       Quantization q{.method = "fp8", .algorithm = "fp8", .scheme = QuantScheme::kFp8Scaled};
       q.block_rows = static_cast<std::uint32_t>(*block->at(0).int64());
       q.block_cols = static_cast<std::uint32_t>(*block->at(1).int64());
+      const auto scheme = object.find("activation_scheme");
+      if (scheme && !scheme->is_string())
+        return Refuse(Rule::kConfig, "an HF fp8 activation_scheme that is not a string");
+      q.fp8_dynamic_inputs = !scheme || scheme->string() == "dynamic";
       return std::optional<Quantization>(std::move(q));
     }
     if (m == "compressed-tensors") {
@@ -889,6 +893,7 @@ struct Pair {
   std::size_t scale = 0;
   std::optional<std::size_t> tensor_scale{};
   std::uint32_t block_rows = 0, block_cols = 0;
+  bool fp8_inputs = false;  // HF fine-grained FP8's dynamic activations
 };
 
 // The pair's format under `scheme`, every part's bytes checked.
@@ -965,6 +970,7 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     f.shape = {.ne = {k, n, 1, 1}, .rank = 2};
     f.params.block_rows = p.block_rows;
     f.params.block_cols = p.block_cols;
+    f.params.fp8_inputs = p.fp8_inputs;
   } else {
     if (w.dtype != "F8_E4M3" || (s.dtype != "U8" && s.dtype != "F8_E8M0")) {
       return refuse("MXFP8 codes that are not F8_E4M3 or block scales that are not E8M0 bytes");
@@ -2027,7 +2033,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                                   ? std::nullopt
                                   : find(module + ".weight_scale_2"),
               .block_rows = q.block_rows,
-              .block_cols = q.block_cols};
+              .block_cols = q.block_cols,
+              .fp8_inputs = q.fp8_dynamic_inputs};
     if (!pair.tensor_scale && *scheme == QuantScheme::kNvfp4) {
       pair.tensor_scale = inherited(module);
     }

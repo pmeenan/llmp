@@ -668,6 +668,27 @@ variance for a model, or the owner accepts the speed for the quality.
 
 ---
 
+
+**Amendment (FP8P, 2026-11-18; proposed by the slice under rule 11's
+checkpoint-declared carve-out; accepted by the owner 2026-11-18, "make
+it the default like you suggested").** An `fp8_scaled`
+weight whose checkpoint declares dynamic FP8 activations (HF
+FineGrainedFP8's `activation_scheme: "dynamic"`, or none, recorded at import
+as the format's `fp8_inputs`) takes, at 32 or more rows on sm_121a, its
+input quantized per row and 128-value group to E4M3 (W8A8, the
+checkpoint's own arithmetic, as vLLM and transformers run it) and CUTLASS's
+blockwise FP8 GEMM; decode rows and other devices keep W8A16. Basis
+(Qwen3.8-27B-FP8, [m35-fp8p](experiments/m35-fp8p/README.md)): within
+vLLM's self-variance bounds on both phases, and closer to the BF16 truth
+than vLLM (depth mean |dNLL| 0.0734 against 0.0754, hard 11 against 17),
+but farther than the previous W8A16 path (0.0586, hard 5); 8K prefill 4.8x.
+The opt-out exists: `[models.NAME] fp8_activation_encoding = "bf16"` keeps
+W8A16 (`"fp8"` or unset is the declared default); the runtime sets
+`product declared_fp8_inputs` from the artifact only where it acts (a GB10,
+an artifact with declared FP8 activations, an alias not at `"bf16"`), no
+mapping may set it, and the settings report says "no effect" elsewhere
+([runtime-serving.md](runtime-serving.md)).
+
 ## D-129: A vision LLM is one served model: `encoder` beside `drafter` (2026-11-04, status: decided by the orchestrator for slice P3a, owner review pending; extends D-089 and D-107)
 
 **Decision.** A `[models.<name>]` entry with an `artifact` may name its

@@ -259,6 +259,10 @@ struct OperandFormat {
 // carve-out): FP4 products of FP4 activations are then the checkpoint's own
 // arithmetic, which an implementation may take only on this option.
 inline constexpr std::string_view kDeclaredFp4Inputs = "declared_fp4_inputs";
+// Likewise where its checkpoint declared FP8 activations (ProductPolicy::
+// declared_fp8_inputs; FP8P): block-FP8 products of such weights may quantize
+// their input to FP8 (W8A8), the checkpoint's own arithmetic.
+inline constexpr std::string_view kDeclaredFp8Inputs = "declared_fp8_inputs";
 
 struct SelectionPolicy {
   // Products of at most this many rows are decode-shaped: never a

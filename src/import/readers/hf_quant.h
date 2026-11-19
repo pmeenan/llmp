@@ -34,7 +34,8 @@
 //   - HF FineGrainedFP8 (`quant_method: fp8`, `weight_block_size: [rows, cols]`):
 //     M.weight F8_E4M3 [N,K] and M.weight_scale_inv F32
 //     [ceil(N/rows),ceil(K/cols)], whose values multiply the E4M3 codes. The
-//     fp8_scaled encoding retains both physical parts and their bytes.
+//     fp8_scaled encoding retains both physical parts and their bytes; an
+//     `activation_scheme` of "dynamic" (or none) records fp8_inputs.
 //
 // The scheme is the module's in `quantized_layers` (the longest module
 // name that is M or an ancestor of it), or the single algorithm's unless an
@@ -116,6 +117,11 @@ struct Quantization {
   std::map<std::string, QuantScheme> layers{};   // MIXED_PRECISION's modules
   std::vector<std::string> exclude{};            // a single algorithm's exclusions
   std::uint32_t block_rows = 0, block_cols = 0;  // HF fine-grained FP8 only
+  // HF fine-grained FP8: `activation_scheme` "dynamic" (or absent, which
+  // transformers' FineGrainedFP8Config takes as dynamic): activations
+  // quantized per row and 128-value group at run time, recorded as each
+  // weight's fp8_inputs.
+  bool fp8_dynamic_inputs = false;
   std::uint8_t bits = 0;
   std::uint32_t group_size = 0;
   bool zero_point = true;

@@ -1114,6 +1114,18 @@ take only weights that carry it. Declared dense NVFP4 resources keep the
 `split` layout like every other dense NVFP4 matrix (the W4A4 GEMM moves
 their scales into atoms in its own per-call workspace).
 
+An `fp8_scaled` weight whose checkpoint declares its activations FP8,
+quantized at run time per row and 128-value group (HF FineGrainedFP8's
+`quant_method: fp8` with `activation_scheme: "dynamic"`, or no
+`activation_scheme`, which transformers takes as dynamic), records it as its
+format's `"fp8_inputs":true` parameter (`fp8_scaled` only; slice FP8P). The
+block-FP8 prefill GEMM (`llmp.decode.fp8_gemm.fp8_scaled.split`, sm_121a)
+takes only weights that carry it, and only where the stage's policy names it
+(`product declared_fp8_inputs`, which the runtime sets unless the alias's
+`fp8_activation_encoding` is `"bf16"`): it is that checkpoint's own W8A8
+arithmetic, not a lossy mode. A weight without it keeps the BF16 tile
+products (W8A16).
+
 ### spec.json
 
 The model spec ([engine-components.md](engine-components.md#the-model-spec)),

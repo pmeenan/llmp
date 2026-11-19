@@ -170,6 +170,30 @@ std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs);
 std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows);
 Status RunDequantGemm(const Product& product, void* blas, Stream stream);
 
+// Prefill-sized block-FP8 products of a weight whose checkpoint declares FP8
+// activations (format::EncodingParams::fp8_inputs; slice FP8P,
+// Template::kFp8Gemm; fp8_gemm.h): the input quantized per row and 128-value
+// group to E4M3 with F32 scales, as the checkpoint defines it, then CUTLASS's
+// SM120 blockwise-scaled FP8 GEMM (F32 output) into y. sm_121a only. The
+// weight's blocks are 128 x 128; K, the outputs, their first row and each
+// stacked projection's rows multiples of 128; y 16-byte aligned
+// with a row stride a multiple of 4. Scratch: the input's rows · K codes and
+// K / 128 · rows scales (each rounded up to 256 bytes), then CUTLASS's
+// workspace (Fp8GemmScratch). Refused, with nothing queued, as RunMatrix
+// refuses, and for any other weight.
+// The rows from which the planner prefers it to the tile template
+// (implementations.cc), measured on the GB10 (docs/experiments/m35-fp8p,
+// screen1): from 16 rows (the smallest measured) it is 1.6-11x the tiles with
+// disjoint ranges on all 14 shapes (Qwen3.8-27B's, MiMo-V2.6's, DeepSeek
+// V3's); 16 rows and fewer stay with the vector kernels, so it starts at the
+// next measured count, 32.
+inline constexpr std::uint32_t kFp8GemmMinRows = 32;
+std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows);
+// Whether a product of this weight, slice and output fits the GEMM (the
+// checks RunFp8Gemm makes of the weight and output geometry).
+bool Fp8GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
+Status RunFp8Gemm(const Product& product, Stream stream);
+
 // out[t, j] = glu(gate[t, j], up[t, j]) of the two products' rows
 // gate_first + j and up_first + j (one weight may be both, as a stacked
 // gate and up), 1 to 16 rows; the weights may differ in format, not in K.

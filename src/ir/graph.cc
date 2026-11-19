@@ -255,6 +255,8 @@ void Format(Hasher& h, const format::TensorFormat& f) {
   }
   // A declared W4A4 weight (fp4_inputs) adds a byte; others hash as before.
   if (f.params.fp4_inputs) h.U8(4);
+  // So does a declared W8A8 FP8 weight (fp8_inputs).
+  if (f.params.fp8_inputs) h.U8(8);
   if (f.encoding == format::Encoding::kFp8Scaled) {
     h.U32(f.params.block_rows);
     h.U32(f.params.block_cols);

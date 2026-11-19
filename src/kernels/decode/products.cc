@@ -19,6 +19,7 @@
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "ir/op.h"
+#include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
 
@@ -540,6 +541,87 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
         !ok)
       return ok;
   }
+  return {};
+}
+
+namespace {
+constexpr std::uint64_t Round256(std::uint64_t b) { return (b + 255) / 256 * 256; }
+}  // namespace
+
+bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64_t outputs) {
+  constexpr std::uint64_t kBlock = fp8::kGroup;
+  if (!fp8::Available() || f.encoding != Encoding::kFp8Scaled || f.layout != Layout::kSplit ||
+      !f.params.fp8_inputs || f.params.tensor_scale || f.params.block_rows != kBlock ||
+      f.params.block_cols != kBlock || f.stacked == 0 || outputs == 0)
+    return false;
+  const std::uint64_t k = f.shape.ne[0];
+  const std::uint64_t n = f.shape.ne[1];
+  if (k == 0 || k % kBlock != 0 || n % f.stacked != 0 || outputs % kBlock != 0 || first > n ||
+      outputs > n - first || k > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      outputs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+    return false;
+  // Each stacked projection whole block rows, so that row r's scales are
+  // grid row r / 128 throughout; the slice from a block row.
+  return (n / f.stacked) % kBlock == 0 && first % kBlock == 0;
+}
+
+std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows) {
+  if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+    return 0;
+  return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) +
+         fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k));
+}
+
+Status RunFp8Gemm(const Product& p, Stream stream) {
+  const auto op = OperandOf(p.weight);
+  if (!op) return std::unexpected(op.error());
+  const auto& f = p.weight.format;
+  if (!Fp8GemmFits(f, p.first, p.outputs))
+    return Refused(std::format(
+        "fp8 gemm: needs a declared-W8A8 fp8_scaled weight of 128 x 128 blocks on sm_121a, K, "
+        "outputs and each projection's rows multiples of 128 (outputs [{}, {}) of {})",
+        p.first, p.first + p.outputs, op->rows));
+  if (p.rows == 0 || p.rows > kMaxMatrixRows)
+    return Refused(std::format("fp8 gemm: rows {} (1 to {})", p.rows, kMaxMatrixRows));
+  if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok)
+    return ok;
+  if (reinterpret_cast<std::uintptr_t>(p.y) % 16 != 0 || p.y_stride % 4 != 0)
+    return Refused(
+        "fp8 gemm: the output must be 16-byte aligned with a row stride of whole float4s");
+  const std::uint64_t need = Fp8GemmScratch(op->k, p.outputs, p.rows);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
+                             p.rows * p.y_stride * 4);
+      !ok)
+    return ok;
+  // Projections of whole block rows (Fp8GemmFits): the grid's rows are the
+  // matrix's 128-row blocks in order, across stacked projections too.
+  const std::uint64_t grid_cols = op->k / fp8::kGroup;
+  const std::uint64_t grid_row = p.first / fp8::kGroup;
+  auto* base = static_cast<std::byte*>(p.scratch);
+  void* codes = base;
+  auto* scales = reinterpret_cast<float*>(base + Round256(p.rows * op->k));
+  void* workspace = base + Round256(p.rows * op->k) + Round256(grid_cols * p.rows * 4);
+  const fp8::Gemm gemm{
+      .m = static_cast<int>(p.rows),
+      .n = static_cast<int>(p.outputs),
+      .k = static_cast<int>(op->k),
+      .a = codes,
+      .a_scales = scales,
+      .b = op->data + p.first * op->k,
+      .b_scales = reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
+      .d = p.y,
+      .ldd = static_cast<std::int64_t>(p.y_stride),
+      .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
+                                  static_cast<int>(op->k)) != 0
+                       ? workspace
+                       : nullptr};
+  if (const int e = fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k, codes,
+                                  scales, stream);
+      e != 0)
+    return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));
+  if (const int e = fp8::Run(gemm, stream); e != 0)
+    return std::unexpected(
+        std::format("fp8 gemm: CUTLASS {} ({})", e > 0 ? "refused" : "failed", e));
   return {};
 }
 

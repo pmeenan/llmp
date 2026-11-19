@@ -1466,6 +1466,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Open: NVFP4 (F7f's atoms and shared quantization, then the 4-row W4A4 band against
         VectorOuts, then merged gate|up, qkv|z and q|k|v products); EXL3 (the GDN recurrence, 1 ms
         over vLLM's; the norm and F16 conversion before each trellis product; idle time).
+        *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs
+        the checkpoint's declared W8A8 (`fp8_inputs` at import; input quantized per row and 128-group,
+        CUTLASS SM120 blockwise FP8 GEMM, `llmp.decode.fp8_gemm`, GB10 from 32 rows; D-130 amendment,
+        accepted by the owner 2026-11-18; per-alias opt-out `fp8_activation_encoding = "bf16"`). Operator 1.6-11x the tiles on 14 Qwen3.8-27B, MiMo-V2.6 and DeepSeek V3
+        shapes; FP8 8K prefill 307.5 -> 1,494 tok/s (0.682 of vLLM's 2,190), C1/C2/C4 unchanged
+        (C4 0.920 of vLLM); quality within F17's vLLM bounds and closer to the BF16 truth than vLLM.
+        Open: FP8 prefill to 0.909 (SwiGLU-into-quantization fusion ~0.6 s, quantization shared per
+        input ~0.3 s, residual add in the epilogue ~0.28 s, GDN prefill 0.33 s over FlashInfer's),
+        compressed-tensors and ModelOpt FP8 declarations.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

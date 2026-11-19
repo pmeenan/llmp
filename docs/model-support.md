@@ -1991,7 +1991,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   but EXL3 at 8K prefill, so none is approved (open in plan.md, F10a/F11c). Slice Q35-C6's
   same-day C4 gate on main `14845ebd` (2026-11-18,
   [report](experiments/m35-q35c6/README.md)): FP8 0.918 of vLLM (meets the C4 line), NVFP4
-  0.820, EXL3 4.0 0.901 of ExLlamaV3.
+  0.820, EXL3 4.0 0.901 of ExLlamaV3. Slice FP8P (2026-11-18,
+  [report](experiments/m35-fp8p/README.md)): the FP8 form re-imports with `fp8_inputs`
+  (re-imported untagged under the same ID `d79f7cff…`, one copy; the owner made the declared W8A8 the default 2026-11-18, and
+  `fp8_activation_encoding = "bf16"` keeps W8A16) and prefills on the W8A8 FP8 GEMM: 8K prefill 1,494 tok/s,
+  0.682 of vLLM (was 0.14), C4 0.920; quality passes F17's vLLM bounds. Not approved: prefill
+  misses D-085.
 
 ## Ornith 1.5 35B-A3B
 

@@ -94,7 +94,7 @@ std::expected<void, std::string> internal::CheckInventory(const spec::Source& so
     number(f.params.group);
     number(std::to_underlying(f.params.scale));
     number((f.params.zero_point ? 1 : 0) | (f.params.f16_activations ? 2 : 0) |
-           (f.params.fp4_inputs ? 4 : 0));
+           (f.params.fp4_inputs ? 4 : 0) | (f.params.fp8_inputs ? 8 : 0));
     for (std::uint8_t i = 0; i < f.shape.rank; ++i)
       hash.Update(std::to_string(f.shape.ne[i])).Update(",");
     hash.Update("\n");
@@ -513,8 +513,7 @@ std::expected<void, std::string> PreparedDrafterComposition::CheckBinding(
     const spec::ModelSpec& target_model, std::uint32_t vocabulary,
     std::uint32_t requested_vocabulary) const {
   if (target.id() != target_ || drafter.id() != drafter_ ||
-      target.content_digest() != target_content_ ||
-      drafter.content_digest() != drafter_content_ ||
+      target.content_digest() != target_content_ || drafter.content_digest() != drafter_content_ ||
       target_model.Digest() != target_semantic_ || vocabulary != target_vocabulary_)
     return Refused("prepared composition differs from its artifact or target structure binding");
   if (narrowable_ && vocabulary_ &&
