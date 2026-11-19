@@ -56,6 +56,22 @@ __device__ __forceinline__ std::uint32_t Byte(const std::uint8_t* p) { return __
 
 // Eight E2M1 codes, two a byte (value 2i in byte i's low nibble), times s.
 __device__ __forceinline__ void Fp4Pairs(std::uint32_t lo, std::uint32_t hi, float s, Values& v) {
+#if defined(LLMP_PRECISION_E2M1_CVT)
+  // s is a UE4M3 block scale: exact in F16, and its product with an E2M1
+  // value has at most 6 significant bits between 2^-10 and 2,880, so the
+  // F16 products are exact and widen to the same F32 bits as E2m1(code) * s
+  // (a NaN scale stays NaN). Three instructions an element with the FMA.
+  const __half2 s2 = __float2half2_rn(s);
+  const auto two = [&](std::uint32_t word, int i, float& first, float& second) {
+    const float2 f = __half22float2(__hmul2(precision::E2m1x2((word >> (8 * i)) & 0xFFU), s2));
+    first = f.x;
+    second = f.y;
+  };
+#pragma unroll
+  for (int i = 0; i < 4; ++i) two(lo, i, v[2 * i], v[(2 * i) + 1]);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) two(hi, i, v[8 + (2 * i)], v[8 + (2 * i) + 1]);
+#else
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const std::uint32_t b = (lo >> (8 * i)) & 0xFFU;
@@ -68,6 +84,7 @@ __device__ __forceinline__ void Fp4Pairs(std::uint32_t lo, std::uint32_t hi, flo
     v[8 + (2 * i)] = E2m1(b & 15U) * s;
     v[8 + (2 * i) + 1] = E2m1(b >> 4U) * s;
   }
+#endif
 }
 
 struct Bf16Dense {

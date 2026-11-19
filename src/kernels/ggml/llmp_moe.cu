@@ -352,7 +352,8 @@ __global__ void QuantizeRows(const float* __restrict__ x, Route r, Quantized out
 // The dense products' quantization (llmp.nvfp4.gemm): one row a block, as
 // QuantizeRows quantizes a token, into the rows' codes and scale atoms,
 // and alpha[row] = its row scale times the weight's tensor scale (the
-// GEMM's epilogue); a padded row's alpha 0.
+// GEMM's epilogue); a padded row's alpha and scales 0 (its block of the
+// grid of PaddedRows(rows) blocks writes them, never stale bytes).
 __global__ void QuantizeDenseRows(const float* __restrict__ x, std::int64_t x_stride, int rows,
                                   const float* __restrict__ tensor_scale, std::uint8_t* codes,
                                   std::uint8_t* scales, float* alpha, int k) {
@@ -362,6 +363,10 @@ __global__ void QuantizeDenseRows(const float* __restrict__ x, std::int64_t x_st
   if (t >= rows) {
     if (threadIdx.x == 0) {
       alpha[t] = 0.0f;
+    }
+    for (int b = static_cast<int>(threadIdx.x); b < k / kSub; b += blockDim.x) {
+      scales[moe::SfOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b),
+                           static_cast<std::uint64_t>(k / kSub))] = 0;
     }
     return;
   }
@@ -999,8 +1004,9 @@ nvfp4::RowsLayout DenseRowsOf(const ggml_tensor* node) {
 }
 
 // The weight's transient scale atoms in the GEMM's workspace, after the
-// rows' (RowsLayout::bytes()).
+// rows' (RowsLayout::bytes()); none when the weight stores atoms.
 std::uint64_t WeightAtomBytes(const ggml_tensor* node) {
+  if (LlmpOpInt(node, 3) != 0) return 0;
   const auto n = static_cast<std::uint64_t>(LlmpOpInt(node, 1));
   const auto k = static_cast<std::uint64_t>(LlmpOpInt(node, 0));
   return nvfp4::RowsLayout::Align(nvfp4::PaddedRows(n) * (k / nvfp4::kBlock));
@@ -1048,26 +1054,29 @@ std::expected<void, KernelFailure> RunNvfp4Gemm(LaunchContext& launch, ggml_tens
     std::uint8_t* rows = pool.get();
     const ggml_tensor* x = node->src[0];
     const int t = LlmpOpInt(node, 2);
-    // The padding rows' scales are zero, never stale bytes.
-    (void)cudaMemsetAsync(rows + q.scales(), 0, q.scale_bytes(), context.stream());
     QuantizeDenseRows<<<static_cast<unsigned>(nvfp4::PaddedRows(q.rows)), 128, 0,
                         context.stream()>>>(
         static_cast<const float*>(x->data), static_cast<std::int64_t>(x->nb[1] / sizeof(float)), t,
         static_cast<const float*>(node->src[3]->data), rows + q.codes(), rows + q.scales(),
         reinterpret_cast<float*>(rows + q.alpha()), static_cast<int>(q.k));
-    // The weight's split scales into this call's atoms (an execution
-    // workspace, engine-components.md "Declared W4A4"): the artifact keeps
-    // NVFP4's split layout, which the decode family reads.
-    std::uint8_t* weight_atoms = rows + q.bytes();
-    const auto n = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
-    const auto words = static_cast<std::uint32_t>(q.k / nvfp4::kBlock / 4U);
-    const dim3 grid((words + kAtomRunWords - 1U) / kAtomRunWords,
-                    static_cast<unsigned>(nvfp4::PaddedRows(n) / nvfp4::kAtomRows));
-    SplitScalesToAtoms<<<grid, 256, 0, context.stream()>>>(
-        static_cast<const std::uint32_t*>(node->src[2]->data),
-        reinterpret_cast<std::uint32_t*>(weight_atoms), n, words);
+    // A weight stored in scale atoms (format::Layout::kScaleAtoms: a
+    // declared W4A4 matrix's import relayout) is read as it is; split
+    // scales move into this call's atoms (an execution workspace).
+    std::uint8_t* workspace = rows + q.bytes();
+    const std::uint8_t* weight_atoms = workspace;
+    if (LlmpOpInt(node, 3) != 0) {
+      weight_atoms = static_cast<const std::uint8_t*>(node->src[2]->data);
+    } else {
+      const auto n = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+      const auto words = static_cast<std::uint32_t>(q.k / nvfp4::kBlock / 4U);
+      const dim3 grid((words + kAtomRunWords - 1U) / kAtomRunWords,
+                      static_cast<unsigned>(nvfp4::PaddedRows(n) / nvfp4::kAtomRows));
+      SplitScalesToAtoms<<<grid, 256, 0, context.stream()>>>(
+          static_cast<const std::uint32_t*>(node->src[2]->data),
+          reinterpret_cast<std::uint32_t*>(workspace), n, words);
+    }
     nvfp4::Gemm gemm = DenseGemmOf(node, rows, weight_atoms);
-    gemm.scratch = weight_atoms + WeightAtomBytes(node);
+    gemm.scratch = workspace + WeightAtomBytes(node);
     status = nvfp4::Run(gemm, sms, context.stream());
     if (status < 0) {
       // Work was queued: recorded for LaunchContext::End, which faults.

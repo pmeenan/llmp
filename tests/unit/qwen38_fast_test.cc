@@ -47,6 +47,7 @@
 #include "families/qwen.h"
 #include "ggml.h"
 #include "ir/builder.h"
+#include "format/layout.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
@@ -84,6 +85,7 @@ using llmp::providers::FenceState;
 using llmp::providers::StreamId;
 namespace co = llmp::components;
 namespace fam = llmp::test_support::families;
+namespace fmt = llmp::format;
 namespace fx = llmp::test_support::qwen38;
 namespace ir = llmp::ir;
 namespace kg = llmp::kernels::ggml;
@@ -867,7 +869,8 @@ TEST_F(Qwen38FastTest, TheMxfp8ProductIsTheProductOfItsQuantizedOperands) {
 // Shapes: Llama 4 Scout's K 5120 (N 1024), a K of 320 (not whole
 // 256-value tiles), K 1088 with N 200 (17 scale words a row: a partial
 // second run of the scale move, and a partial atom of weight rows), and
-// past 4,096 rows (swizzled tiles).
+// past 4,096 rows (swizzled tiles). The same random scales stored as atoms
+// (F7f) give the split scales' bits.
 TEST_F(Qwen38FastTest, TheDeclaredW4a4ProductIsNearTheFp64Product) {
   for (const auto& [k, n, t] :
        {std::tuple<std::int64_t, std::int64_t, std::int64_t>{5120, 1024, 257},
@@ -905,12 +908,30 @@ TEST_F(Qwen38FastTest, TheDeclaredW4a4ProductIsNearTheFp64Product) {
     ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
     const std::vector<float> head(x_h.begin(), x_h.begin() + (k * 9));
     ggml_tensor* x9 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 9), head);
+    // F7f: the same scales stored as the importer stores them (CUTLASS's
+    // scale atoms, rows padded to whole 128-row atoms with zeros) and read
+    // in place: the same bytes reach the MMA, so the same bits.
+    const std::uint64_t blocks = static_cast<std::uint64_t>(k / 16);
+    const std::uint64_t atom_rows = (static_cast<std::uint64_t>(n) + 127) / 128 * 128;
+    std::vector<std::uint8_t> atoms(atom_rows * blocks, 0);
+    for (std::uint64_t row = 0; row < static_cast<std::uint64_t>(n); ++row)
+      for (std::uint64_t b = 0; b < blocks; ++b)
+        atoms[fmt::ScaleAtomOffset(row, b, blocks)] = split[(row * blocks) + b];
+    ggml_tensor* atoms_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(atoms.size())), atoms);
     ggml_tensor* y = kg::Nvfp4Gemm(c(), x, codes_t, split_t, scale_t, n);
     ggml_tensor* y9 = kg::Nvfp4Gemm(c(), x9, codes_t, split_t, scale_t, n);
-    Run({y, y9});
+    ggml_tensor* ya = kg::Nvfp4Gemm(c(), x, codes_t, atoms_t, scale_t, n, true);
+    Run({y, y9, ya});
     const auto got = Download(y);
     const auto got9 = Download(y9);
+    const auto got_atoms = Download(ya);
     EXPECT_TRUE(std::equal(got9.begin(), got9.end(), got.begin())) << "row independence " << what;
+    ASSERT_EQ(got_atoms.size(), got.size()) << what;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_atoms[i]), std::bit_cast<std::uint32_t>(got[i]))
+          << "stored atoms vs moved split scales " << what << " at " << i;
+    }
     std::vector<double> exact(static_cast<std::size_t>(n * t));
     for (std::int64_t r = 0; r < t; ++r)
       for (std::int64_t j = 0; j < n; ++j) {

@@ -1458,7 +1458,9 @@ TEST_F(DecodeGpuTest, ProductsAreRowInvariant) {
 // devices and three rows keep VectorKernel), at K below and past the
 // pipelined form's, give each input row the bits of its own one-row product,
 // for outputs that end inside a warp's rows at the weight's last row, and
-// write nothing past their outputs.
+// write nothing past their outputs. F7f: one row too (the scale atoms'
+// grouped lane mapping may take several output rows a warp at one), and a
+// second run gives the same bits (reproducible at a fixed composition).
 TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
   constexpr std::uint64_t kWideN = 5200;
   constexpr std::uint64_t kWideOutputs = kWideN - 9;  // 5191: no whole warp group of 2 or 4
@@ -1483,8 +1485,8 @@ TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
                                 .vector_path = decode::VectorPath::kAuto};
         return decode::RunVector(p, nullptr);
       };
-      for (const std::uint64_t rows :
-           {std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{4}, std::uint64_t{8}}) {
+      for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+                                       std::uint64_t{4}, std::uint64_t{8}}) {
         SCOPED_TRACE(std::format("rows {}", rows));
         const Inputs x = MakeInputs(rows, k, rng_);
         const std::uint64_t y_stride = kWideOutputs + 5;
@@ -1492,6 +1494,14 @@ TEST_F(DecodeGpuTest, WideVectorProductsKeepTheOneRowBits) {
         const Buffer all(std::vector<float>(rows * y_stride, kSentinel));
         ASSERT_TRUE(run(x, all, y_stride).has_value());
         const std::vector<float> together = all.Get<float>();
+        const Buffer repeat(std::vector<float>(rows * y_stride, kSentinel));
+        ASSERT_TRUE(run(x, repeat, y_stride).has_value());
+        const std::vector<float> again = repeat.Get<float>();
+        for (std::uint64_t i = 0; i < together.size(); ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(again[i]),
+                    std::bit_cast<std::uint32_t>(together[i]))
+              << "rerun at " << i;
+        }
         for (std::uint64_t r = 0; r < rows; ++r) {
           for (std::uint64_t j = kWideOutputs; j < y_stride; ++j) {
             ASSERT_EQ(together[(r * y_stride) + j], kSentinel) << "row " << r << " past " << j;
@@ -1560,6 +1570,153 @@ void ExpectGlu(const std::vector<float>& y, std::uint64_t y_stride, const Inputs
       const double got = y[(t * y_stride) + j];
       ASSERT_LE(std::abs(got - want), bound)
           << what << ": row " << t << " output " << j << " got " << got << " want " << want;
+    }
+  }
+}
+
+// F7f: products over scale atoms whose rows are whole 128-row atoms take
+// the CTA-staged form (templates.cuh, StagedAtomsFit); one row short of an
+// atom keeps the unstaged VectorKernel. Both give every row the same bits,
+// within the F64 bound, at K below and past the pipelined form's, from an
+// atom past the weight's first, for plain products and a GLU (gate and up
+// rows of one weight), and write nothing past their outputs.
+TEST_F(DecodeGpuTest, StagedScaleAtomsKeepTheUnstagedBits) {
+  // 21 whole atoms: 168 blocks at two output rows a warp, past
+  // kVectorOutsMinBlocks, so two and four rows take that form.
+  constexpr std::uint64_t kAtomsN = 3072;
+  constexpr std::uint64_t kAtomFirst = 128;
+  constexpr std::uint64_t kStaged = 2688;
+  constexpr float kSentinel = -12345.0F;
+  const DecoderId id = DecoderId::kNvfp4Atoms;
+  for (const std::uint64_t k : {std::uint64_t{1024}, std::uint64_t{8192 + 64}}) {
+    const auto w = Upload(MakeWeight(id, k, kAtomsN, 1, rng_));
+    for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL, 8ULL, 16ULL}) {
+      SCOPED_TRACE(std::format("K {} rows {}", k, rows));
+      const Inputs x = MakeInputs(rows, k, rng_);
+      const std::uint64_t y_stride = kAtomsN + 3;
+      const auto run = [&](std::uint64_t outputs) {
+        const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+        const decode::Product p{.weight = w->weight(),
+                                .first = kAtomFirst,
+                                .outputs = outputs,
+                                .x = x.device->as<float>(),
+                                .rows = rows,
+                                .x_stride = x.stride,
+                                .y = y.as<float>(),
+                                .y_stride = y_stride,
+                                .scratch = w->scratch_ptr(),
+                                .scratch_bytes = w->scratch_bytes};
+        const auto ran = decode::RunVector(p, nullptr);
+        EXPECT_TRUE(ran.has_value()) << ran.error();
+        return y.Get<float>();
+      };
+      const std::vector<float> staged = run(kStaged);
+      const std::vector<float> plain = run(kStaged - 1);
+      const std::vector<float> again = run(kStaged);
+      const double tolerance = Tolerance(id, false, k);
+      for (std::uint64_t t = 0; t < rows; ++t) {
+        for (std::uint64_t j = 0; j < y_stride; ++j) {
+          const float got = staged[(t * y_stride) + j];
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(again[(t * y_stride) + j]),
+                    std::bit_cast<std::uint32_t>(got))
+              << "rerun row " << t << " output " << j;
+          if (j >= kStaged) {
+            ASSERT_EQ(got, kSentinel) << "row " << t << " past " << j;
+            continue;
+          }
+          if (j + 1 < kStaged) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(plain[(t * y_stride) + j]),
+                      std::bit_cast<std::uint32_t>(got))
+                << "row " << t << " output " << j;
+          }
+          const Dot d = DotOf(w->row(0, kAtomFirst + j), x.row(t), k);
+          ASSERT_LE(std::abs(got - d.sum), Bound(d, tolerance))
+              << "row " << t << " output " << j << " got " << got << " want " << d.sum;
+        }
+      }
+      // A GLU: gate rows [0, 256), up rows [256, 512) of the one weight.
+      const auto glu = [&](std::uint64_t outputs) {
+        const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+        const decode::GluProduct p{.gate = w->weight(),
+                                   .gate_first = 0,
+                                   .up = w->weight(),
+                                   .up_first = kAtomsN / 2,
+                                   .outputs = outputs,
+                                   .glu = {.kind = ir::GluKind::kSwiGlu},
+                                   .x = x.device->as<float>(),
+                                   .rows = rows,
+                                   .x_stride = x.stride,
+                                   .y = y.as<float>(),
+                                   .y_stride = y_stride,
+                                   .scratch = w->scratch_ptr(),
+                                   .scratch_bytes = w->scratch_bytes};
+        const auto ran = decode::RunVectorGlu(p, nullptr);
+        EXPECT_TRUE(ran.has_value()) << ran.error();
+        return y.Get<float>();
+      };
+      const std::vector<float> glu_staged = glu(kAtomsN / 2);
+      const std::vector<float> glu_plain = glu((kAtomsN / 2) - 1);
+      for (std::uint64_t t = 0; t < rows; ++t) {
+        for (std::uint64_t j = 0; j + 1 < kAtomsN / 2; ++j) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(glu_plain[(t * y_stride) + j]),
+                    std::bit_cast<std::uint32_t>(glu_staged[(t * y_stride) + j]))
+              << "glu row " << t << " output " << j;
+        }
+        ASSERT_EQ(glu_staged[(t * y_stride) + (kAtomsN / 2)], kSentinel);
+      }
+      ExpectGlu(glu_staged, y_stride, x, *w, 0, id, *w, kAtomsN / 2, id, kAtomsN / 2,
+                {.kind = ir::GluKind::kSwiGlu}, "staged glu");
+    }
+  }
+}
+
+// The staged form's widest line (four output rows a warp, Span 8) stages
+// 4 x 8 x K / 16 bytes a block, past the default shared memory (48 KiB)
+// above K 24,576; LaunchStagedAtomsForm halves the form until it fits (K
+// 65,536: Span 8 and 4 exceed it, Span 2 fits; at four rows the halved
+// two-output form yields to the unstaged decoder). The halved forms keep
+// the unstaged decoder's bits and the F64 reference's bound (F7f round 7).
+TEST_F(DecodeGpuTest, StagedScaleAtomsHalveTheLineWhileTheScalesExceedSharedMemory) {
+  constexpr std::uint64_t kAtomsN = 256;  // two whole atoms
+  constexpr float kSentinel = -12345.0F;
+  const DecoderId id = DecoderId::kNvfp4Atoms;
+  for (const std::uint64_t k : {std::uint64_t{32768}, std::uint64_t{65536}}) {
+    const auto w = Upload(MakeWeight(id, k, kAtomsN, 1, rng_));
+    for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL}) {
+      SCOPED_TRACE(std::format("K {} rows {}", k, rows));
+      const Inputs x = MakeInputs(rows, k, rng_);
+      const std::uint64_t y_stride = kAtomsN + 1;
+      const auto run = [&](std::uint64_t outputs) {
+        const Buffer y(std::vector<float>(rows * y_stride, kSentinel));
+        const decode::Product p{.weight = w->weight(),
+                                .first = 0,
+                                .outputs = outputs,
+                                .x = x.device->as<float>(),
+                                .rows = rows,
+                                .x_stride = x.stride,
+                                .y = y.as<float>(),
+                                .y_stride = y_stride,
+                                .scratch = w->scratch_ptr(),
+                                .scratch_bytes = w->scratch_bytes};
+        const auto ran = decode::RunVector(p, nullptr);
+        EXPECT_TRUE(ran.has_value()) << ran.error();
+        return y.Get<float>();
+      };
+      const std::vector<float> staged = run(kAtomsN);
+      const std::vector<float> plain = run(kAtomsN - 1);
+      const double tolerance = Tolerance(id, false, k);
+      for (std::uint64_t t = 0; t < rows; ++t) {
+        for (std::uint64_t j = 0; j + 1 < kAtomsN; ++j) {
+          const float got = staged[(t * y_stride) + j];
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(plain[(t * y_stride) + j]),
+                    std::bit_cast<std::uint32_t>(got))
+              << "row " << t << " output " << j;
+          const Dot d = DotOf(w->row(0, j), x.row(t), k);
+          ASSERT_LE(std::abs(got - d.sum), Bound(d, tolerance))
+              << "row " << t << " output " << j << " got " << got << " want " << d.sum;
+        }
+        ASSERT_EQ(staged[(t * y_stride) + kAtomsN], kSentinel);
+      }
     }
   }
 }

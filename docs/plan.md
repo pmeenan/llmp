@@ -293,8 +293,8 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       Gemma's C2/C4 variants follow arrival in both arms (a GB10 test repeats Gemma-shaped
       rows word-exact in every cluster split).
       *Open:* NVFP4 dense products at 2-4 rows relayout their weight scales every step
-      (`SplitScalesToAtoms`, about 6.1 ms of a 108 ms Qwen3.8-27B C4 step; an import-time
-      atom layout or the vector kernel at 2-4 rows); Q6_K heads at 212-220 GB/s; Gemma's
+      (`SplitScalesToAtoms`, about 6.1 ms of a 108 ms Qwen3.8-27B C4 step; F7f's import-time
+      atom layout covers declared W4A4 matrices; the re-imported Qwen3.8 27B NVFP4 measured C4 1.094x main, 0.898 of vLLM); Q6_K heads at 212-220 GB/s; Gemma's
       softcap fusion (11-36 us); the argmax beside a sampled wave's sampler.
 - [ ] **XM7 routed-expert GEMV bandwidth**: MoE decode at 1-8 tokens reaches measured
       DRAM bandwidth per format (GGUF K/IQ, MXFP4, NVFP4, EXL3, AWQ/GPTQ): expert-major
@@ -1617,7 +1617,27 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         activation quantization (3.2 ms more than vLLM's) and unmerged same-input products
         (7.0 ms; native is leaner elsewhere). The
         fused EXL3 gate/up multi-GEMM screened at parity on 27B's shapes, so it is not a lever.
-        Open: NVFP4 (F7f's atoms (moving `SplitScalesToAtoms`'s per-step scale relayout to import; XM6's census re-measured it at about 6.1 ms of a 108 ms Qwen3.8-27B C4 step, [report](experiments/m35-xm6/README.md)) and shared quantization, then the 4-row W4A4 band against
+        *F7f (2026-11-19, [report](experiments/m35-f7f-llama4-nvfp4-atoms/README.md)):*
+        declared W4A4 matrices store their scales as CUTLASS scale atoms at import (one layout
+        for the GEMM, which drops its per-call relayout and memset, and the staged decode
+        vectors; logits identical to main on 70B and Scout), and the NVFP4 decode templates
+        take the hardware E2M1 conversion (3 instructions an element instead of 10,
+        bit-identical). The one-row loss of rounds 4-5 was the width of the atom line a block
+        reads with the scales streaming cold from DRAM (the bench's two weight copies had kept
+        them L2-warm): the staged form now takes four output rows a warp (a 128-byte line of
+        every atom a block) where its scales fit the default shared memory, measured per op in
+        the steps. End to end (3 runs an arm vs main, disjoint): Scout C1 1.033, C2 1.016, C4
+        1.035, 8K decode 1.030; 70B C1 1.007, C2 1.029, C4 1.194, 8K decode 1.005; Qwen3.8 27B
+        NVFP4 (re-imported) C1 1.032, C2 1.019, C4 1.094 (0.898 of vLLM's C4, from 0.820).
+        Round 7's cold screen set the staged form to four output rows a warp at every row
+        count up to 16 (3-16 rows run only in D-092 verify plans): 1.0-1.4x the split vector
+        at 4 rows and 2.1-3.0x at 8 and 16, where the split kernel re-reads the input per
+        output row; the GLU takes the same forms. Open: the one-wave N 1,024 products' ~0.5 us
+        a launch; the unstaged GLU at 5-16 rows (up to 0.90x at K 28,672; no 70B, Scout or 27B
+        plan fuses a dense GLU today). Speculative C1 on 27B NVFP4 with the MTP drafter: 1.177x.
+        Qwen3.8 27B FP8 stays at parity (C1 1.002, C4 1.000) once E4M3 element decode keeps
+        main's form (round 8: a branch-free `E4m3` had cost FP8 C4 0.962).
+        Open: NVFP4 (F7f stores declared W4A4 matrices as atoms at import; the re-imported Qwen3.8 27B NVFP4 drops the per-step `SplitScalesToAtoms` XM6's census had measured at about 6.1 ms of a 108 ms C4 step, [report](experiments/m35-xm6/README.md): C4 36.8 -> 40.3 tok/s, 0.898 of vLLM; shared quantization, then the 4-row W4A4 band against
         VectorOuts, then merged gate|up, qkv|z and q|k|v products); EXL3 (the GDN recurrence, 1 ms
         over vLLM's; the norm and F16 conversion before each trellis product; idle time).
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs

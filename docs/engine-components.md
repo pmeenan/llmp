@@ -2345,18 +2345,31 @@ N 5120, 5 below; the vector kernels give way there outside D-092 verify plans,
 F7d), the dense W4A4 block-scaled
 GEMM (`kernels/ggml/nvfp4_cutlass.cu`; activations quantized to NVFP4
 with a dynamic per-row scale, row amax / (6 · 448), never the checkpoint's
-static `input_scale`); below it the decode family reads the split matrix
-as for any NVFP4 checkpoint. The GEMM reads its weight's split block
-scales and moves them into CUTLASS's scale atoms in a transient per-call
-workspace (`SplitScalesToAtoms`, a block a 128-row group's 8 KiB run of atoms through shared memory)
-before the GEMM. This is execution, not a load-time relayout (D-108,
-D-113 keep relayouts at import): storing the atoms would serve the GEMM
-alone and cost the decode rows, which read the split layout faster (F7c
-measured the vector kernels over atoms 2-17% slower at 2-4 rows and
-Llama 3.3 70B decode below main with atoms), while the move is a pass over
-1/8 of the code bytes: on the GB10 it costs the GEMM 4-26% at 6 to 64
-rows, -4 to +12% at 512 and 0-15% at 2,048 against atoms stored at
-import (F7c's sweep, Llama 4 Scout's and Llama 3.3 70B's linears), and
+static `input_scale`); below it the decode family reads the matrix
+as for any NVFP4 checkpoint. A declared W4A4 dense matrix (rank 2, one
+matrix, K a multiple of 64, N of 128) stores its block scales in
+`scale_atoms` at import (F7f, `RelayoutBlockScaledMatrix`: the same bytes
+moved, the tensor scale kept), one layout serving both the GEMM, which
+reads the atoms as stored, and the decode vectors, which read them through
+`Nvfp4Atoms` or, for whole 128-row atoms on the GB10, the CTA-staged
+`StagedAtomsKernel` (a block's warps take the 32 rows that share one
+128-byte line of every atom and stage their scales once, since with the
+scales streaming cold from DRAM the width of the line a block reads is the
+layout's whole cost; each warp sums four output rows at every row count up
+to 16, halving the line while the staged bytes exceed the default shared
+memory, and the same forms serve a fused GLU over two such weights;
+`templates.cuh`). A matrix
+the relayout cannot take (an odd N, a view) keeps the split layout, and the
+GEMM then moves its split scales into a transient per-call workspace
+(`SplitScalesToAtoms`) before the GEMM. F7c had measured the vector kernels
+over atoms 2-17% slower at 2-4 rows and kept the split layout for that;
+F7f closed the gap generically (the E2M1 decode on the Blackwell targets in
+one `cvt.rn.f16x2.e2m1x2` an element pair, branch-free UE4M3, the staged
+loop without per-segment guards; `device/float_formats.cuh`,
+[report](experiments/m35-f7f-llama4-nvfp4-atoms/README.md)), bit-identical
+to the arithmetic decode. The per-call move had cost the GEMM 4-26% at 6 to
+64 rows, -4 to +12% at 512 and 0-15% at 2,048 against stored atoms (F7c's
+sweep, Llama 4 Scout's and Llama 3.3 70B's linears);
 the row band below already includes it. On the GB10 an
 NVFP4 weight's vector kernels (either layout) take at most
 `Nvfp4VectorRows` rows outside D-092 verify plans (7 for a weight of N

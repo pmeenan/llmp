@@ -239,10 +239,15 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
       const bool atom_table = relaid && out.format.layout == format::Layout::kScaleAtoms;
       // A copied expert table may be a gate_up stacked at its source
       // (stacked 2: its gate's atoms, then its up's).
+      // A declared W4A4 NVFP4 matrix keeps its tensor scale, copied.
+      const bool nvfp4_matrix = out.format.stacked == 1 && out.format.shape.rank == 2 &&
+                                out.format.encoding == format::Encoding::kNvfp4 &&
+                                out.format.params.fp4_inputs && out.format.params.tensor_scale;
       const bool atom_matrix =
           atom_table && kind == PartAssemblyKind::kCopy &&
           ((out.format.stacked == 1 && out.format.encoding == format::Encoding::kMxfp8 &&
             out.format.shape.rank == 2) ||
+           nvfp4_matrix ||
            ((out.format.stacked == 1 || out.format.stacked == 2) &&
             (out.format.encoding == format::Encoding::kNvfp4 ||
              out.format.encoding == format::Encoding::kMxfp8) &&
@@ -252,9 +257,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                      *out.relayout_from != format::Layout::kSplit ||
                      (atom_table && ((!atom_matrix && (kind != PartAssemblyKind::kMatrices ||
                                                        out.format.shape.rank != 3)) ||
-                                     out.format.params.tensor_scale || out.format.stacked == 0 ||
+                                     (out.format.params.tensor_scale && !nvfp4_matrix) ||
+                                     out.format.stacked == 0 ||
                                      (assembly.part != format::PartRole::kCodes &&
-                                      assembly.part != format::PartRole::kBlockScales))) ||
+                                      assembly.part != format::PartRole::kBlockScales &&
+                                      !(nvfp4_matrix &&
+                                        assembly.part == format::PartRole::kTensorScale)))) ||
                      (row_table && (out.format.shape.rank != 2 || out.format.stacked != 1 ||
                                     (assembly.part == format::PartRole::kData
                                          ? !interleaved
@@ -325,7 +333,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         if (atom_table) {
           as_output.layout = out.format.layout;
           as_output.stacked = out.format.stacked;
-          as_output.params.tensor_scale = false;
+          as_output.params.tensor_scale = nvfp4_matrix;
         }
         const bool scalar = kind == PartAssemblyKind::kScalars;
         // An interleaved pair: a block's codes, then its scales.

@@ -394,16 +394,26 @@ bool CopiedParts(const TensorAssembly& matrix, std::span<const PartRole> roles) 
 
 }  // namespace
 
-std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
-                                               const spec::Mapping& mapping) {
+std::expected<bool, Error> RelayoutBlockScaledMatrix(TensorAssembly& matrix,
+                                                     const spec::Mapping& mapping) {
   if (RowTableOf(matrix, mapping)) return false;
   const auto& f = matrix.format;
-  if (f.encoding != Encoding::kMxfp8 || f.layout != Layout::kSplit || f.shape.rank != 2 ||
-      f.stacked != 1 || f.shape.ne[0] % 128 != 0 || f.shape.ne[1] % 128 != 0 || matrix.fold ||
-      matrix.relayout_from)
+  const bool mxfp8 = f.encoding == Encoding::kMxfp8;
+  // A declared W4A4 NVFP4 matrix (fp4_inputs; F7f): its block-scaled GEMM
+  // reads the atoms, its few-row vector products read them too; its tensor
+  // scale is copied as it is.
+  const bool nvfp4 = f.encoding == Encoding::kNvfp4 && f.params.fp4_inputs &&
+                     f.params.tensor_scale;
+  if ((!mxfp8 && !nvfp4) || f.layout != Layout::kSplit || f.shape.rank != 2 || f.stacked != 1 ||
+      f.shape.ne[0] % (format::kScaleAtomBlocks * format::Info(f.encoding).block_elements) != 0 ||
+      f.shape.ne[1] % format::kScaleAtomRows != 0 || matrix.fold || matrix.relayout_from)
     return false;
-  constexpr std::array kRoles{PartRole::kCodes, PartRole::kBlockScales};
-  if (!format::PartsOf(f) || !CopiedParts(matrix, kRoles)) return false;
+  constexpr std::array kMxfp8Roles{PartRole::kCodes, PartRole::kBlockScales};
+  constexpr std::array kNvfp4Roles{PartRole::kCodes, PartRole::kBlockScales,
+                                   PartRole::kTensorScale};
+  if (!format::PartsOf(f) ||
+      !(mxfp8 ? CopiedParts(matrix, kMxfp8Roles) : CopiedParts(matrix, kNvfp4Roles)))
+    return false;
   matrix.format.layout = Layout::kScaleAtoms;
   matrix.relayout_from = Layout::kSplit;
   return true;

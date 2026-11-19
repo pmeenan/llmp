@@ -1272,7 +1272,8 @@ TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
   EXPECT_EQ(chosen(5, true, Layout::kSplit, true, Gb10()), gemm);
   EXPECT_NE(chosen(4, true, Layout::kSplit, true, Gb10()), gemm);
   EXPECT_NE(chosen(2048, false, Layout::kSplit, true, Gb10()), gemm);
-  EXPECT_NE(chosen(2048, true, Layout::kScaleAtoms, true, Gb10()), gemm);
+  // F7f: a declared matrix whose scales were stored as atoms at import.
+  EXPECT_EQ(chosen(2048, true, Layout::kScaleAtoms, true, Gb10()), gemm);
   EXPECT_NE(chosen(2048, true, Layout::kSplit, false, Gb10()), gemm);
   // Per linear: a weight its checkpoint did not declare (a mixed
   // checkpoint's W4A16 linear) keeps the W4A16 products.

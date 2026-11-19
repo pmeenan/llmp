@@ -46,7 +46,8 @@ inline bool Nvfp4DeclaredGemmTakes(const execution::CapabilityQuery& q,
   constexpr std::uint32_t kFeatures = execution::kFp4Mma | execution::kBlockScaledMma;
   return q.arch == 121 && (q.features & kFeatures) == kFeatures && q.policy.options &&
          std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs) &&
-         w.encoding == format::Encoding::kNvfp4 && w.layout == format::Layout::kSplit &&
+         w.encoding == format::Encoding::kNvfp4 &&
+         (w.layout == format::Layout::kSplit || w.layout == format::Layout::kScaleAtoms) &&
          w.params.tensor_scale && w.params.fp4_inputs && w.stacked == 1 && w.ne[2] <= 1 &&
          w.ne[3] <= 1 && w.ne[0] % 64 == 0 && w.ne[1] % 4 == 0 &&
          (!w.memory || (!w.memory->is_view && w.memory->view_offset == 0)) &&

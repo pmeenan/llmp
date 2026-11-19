@@ -2059,7 +2059,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     auto relaid = RelayoutExpertTables(assembled->outputs, table);
     if (!relaid) return std::unexpected(relaid.error());
     for (auto& out : assembled->outputs)
-      if (auto relaid_matrix = RelayoutMxfp8Matrix(out, table); !relaid_matrix)
+      if (auto relaid_matrix = RelayoutBlockScaledMatrix(out, table); !relaid_matrix)
         return std::unexpected(relaid_matrix.error());
     // Row-gathered lookup tables, by their roles' declared transform.
     for (auto& out : assembled->outputs) {

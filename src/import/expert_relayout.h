@@ -94,13 +94,14 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
 std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     std::vector<TensorAssembly>& outputs, const spec::Mapping& mapping);
 
-// A single dense MXFP8 matrix copied from split parts. Whole scale atoms
-// preserve the source byte count; other shapes remain split. Composes
+// A single dense MXFP8 matrix, or a declared W4A4 NVFP4 one (fp4_inputs,
+// its tensor scale copied unchanged), copied from split parts. Whole scale
+// atoms preserve the source byte count; other shapes remain split. Composes
 // with an existing head permutation of the source's split parts. Uses the same authenticated routes
 // and relayout receipt as expert tables, without changing codes or numerical values.
 // Declared lookup-table roles stay split, including copied or tied tables.
-std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
-                                               const spec::Mapping& mapping);
+std::expected<bool, Error> RelayoutBlockScaledMatrix(TensorAssembly& matrix,
+                                                     const spec::Mapping& mapping);
 
 // The weights whose checkpoint declares FP4 activations (D-130's
 // carve-out), a per-linear quantization fact: a ModelOpt checkpoint's

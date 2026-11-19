@@ -776,12 +776,14 @@ std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tens
 // 4-byte F32 scale): F32 [n, t]. The step quantizes each row to NVFP4 (a
 // row scale amax / (6 · 448), each 16 values' E4M3 scale searched as
 // GGML's quantize_mmq_nvfp4 does: llmp.moe.quantize's arithmetic) into
-// pool scratch, moves the weight's scales into the scale atoms CUTLASS
-// reads (pool scratch, per call), then runs the block-scaled GEMM with the
-// row's scale times the tensor scale applied to its outputs. k a multiple
-// of 64, n of 4.
+// pool scratch, moves split weight scales into the scale atoms CUTLASS
+// reads (pool scratch, per call; `atoms`: the weight's scales are stored
+// as atoms, format::Layout::kScaleAtoms, and read as they are), then runs
+// the block-scaled GEMM with the row's scale times the tensor scale applied
+// to its outputs. k a multiple of 64, n of 4.
 ggml_tensor* Nvfp4Gemm(ggml_context* context, ggml_tensor* x, ggml_tensor* codes,
-                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n);
+                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n,
+                       bool atoms = false);
 std::expected<void, KernelFailure> CheckNvfp4Gemm(const ggml_tensor* node);
 // On a compute capability 12.1 device only: the quantized rows and
 // the weight's scale atoms and CUTLASS's workspace from the pool,

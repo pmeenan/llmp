@@ -48,7 +48,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "kernels/decode/decoders.cuh"
@@ -183,6 +186,296 @@ struct Q8VectorPdlSchedule {
   }
 };
 #endif
+
+// CTA-staged scale atoms (F7f). In CUTLASS's atoms (AtomOffset) a 32-byte
+// sector holds the scales of four blocks of rows r and r + 1 (r even) and
+// of their +32, +64 and +96 rows; one warp reading its row's 32 consecutive
+// blocks touches eight atoms, a sector each for 4 useful bytes. Staged, a
+// block's warps take rows that share sectors: Span consecutive base rows
+// (r0 a multiple of Span) times the four 32-row groups of one 128-row
+// atom, 4 · Span rows. The block loads its whole K of those rows' scales,
+// Span 16-byte lines an atom (every byte used), into shared memory as
+// [slot][block] bytes (slot = base offset + Span · group), then
+// StagedAtomsKernel sums from there. The launch takes it only for products
+// whose rows are whole atoms (first and outputs multiples of 128) and whose
+// staged bytes fit (StagedAtomsFit).
+inline constexpr std::uint32_t kStagedRows = 128;
+__device__ __forceinline__ std::uint8_t* StagedScales() {
+  extern __shared__ __align__(16) std::uint8_t staged_scales[];
+  return staged_scales;
+}
+// Output row (from the product's first) of slot `slot` of block `block`.
+template <int Span>
+__device__ __forceinline__ std::uint32_t StagedOutput(std::uint32_t block, std::uint32_t slot) {
+  constexpr std::uint32_t kBlocksPerAtom = 32U / Span;
+  return ((block / kBlocksPerAtom) * kStagedRows) + ((block % kBlocksPerAtom) * Span) +
+         (slot % Span) + (32U * (slot / Span));
+}
+// Stages block `block`'s rows of `p` (rows from `first`, a multiple of 128).
+template <int Span>
+__device__ __forceinline__ void StageAtoms(const Operand& p, std::uint32_t first,
+                                           std::uint32_t block, std::uint8_t* to) {
+  const auto atoms = static_cast<std::uint32_t>(p.k / (kNvfp4Block * kAtomBlocks));
+  const std::uint32_t base = first + StagedOutput<Span>(block, 0);
+  const std::uint8_t* from = p.scales +
+                             (static_cast<std::uint64_t>(base / kStagedRows) * atoms * kAtomBytes) +
+                             ((base % 32U) * 16U);
+  auto* words = reinterpret_cast<std::uint32_t*>(to);
+  // kBatch lines a thread in flight before any is stored.
+  constexpr int kBatch = 4;
+  const std::uint32_t lines = atoms * Span;
+  for (std::uint32_t first_line = threadIdx.x; first_line < lines;
+       first_line += blockDim.x * kBatch) {
+    uint4 line[kBatch];
+#pragma unroll
+    for (int u = 0; u < kBatch; ++u) {
+      const std::uint32_t i = first_line + (static_cast<std::uint32_t>(u) * blockDim.x);
+      if (i < lines) {
+        line[u] = __ldg(reinterpret_cast<const uint4*>(
+            from + (static_cast<std::uint64_t>(i / Span) * kAtomBytes) + ((i % Span) * 16U)));
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < kBatch; ++u) {
+      const std::uint32_t i = first_line + (static_cast<std::uint32_t>(u) * blockDim.x);
+      if (i < lines) {
+        const std::uint32_t atom = i / Span;
+        const std::uint32_t b = i % Span;
+        words[(b * atoms) + atom] = line[u].x;
+        words[((b + Span) * atoms) + atom] = line[u].y;
+        words[((b + (2U * Span)) * atoms) + atom] = line[u].z;
+        words[((b + (3U * Span)) * atoms) + atom] = line[u].w;
+      }
+    }
+  }
+}
+// A staged block's rows and regions in shared memory: 4 · Span rows of K / 16 bytes.
+LLMP_DECODE_HD constexpr std::uint64_t StagedBytes(std::uint64_t k, int span, int regions) {
+  return static_cast<std::uint64_t>(regions) * 4U * static_cast<std::uint64_t>(span) *
+         (k / kNvfp4Block);
+}
+
+// The staged sums (F7f round 3). Each warp takes Outs output rows (slots
+// warp + 8 · o) of Regions weights (2: a GLU's gate and up, one output row
+// each), Cols input rows. A lane's codes are fetched Depth segments ahead
+// of their sums, double-buffered (2 · Depth 8-byte loads a weight row in
+// flight a lane), and the first Depth are fetched before the block stages
+// its scales, so the staging round trip overlaps the first code loads. Each
+// output row's sum is the decoders' fmaf sequence (a lane's segments in k
+// order, a segment's 16 values in order, then WarpSum): Nvfp4Atoms' bits.
+//
+// Staged false (round 4): no staging prologue or barrier; each lane fetches
+// its segments' scale bytes from the atoms in global memory with their
+// codes, Depth segments ahead. A block's warps still take rows that share
+// atom sectors, so a sector one warp misses on is in L1 for the others.
+template <int Span, int Cols, int Outs, int Regions, int Depth, bool Staged = true>
+__global__ void __launch_bounds__(kVectorWarps * 32) StagedAtomsKernel(const Args a) {
+  static_assert(Span * 4 == kVectorWarps * Outs && Depth >= 1);
+  static_assert(Regions == 1 || Regions == 2);
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t warp = threadIdx.x >> 5U;
+  // StagedAtomsFit: whole atoms, so every slot's output exists.
+  std::uint32_t n[Outs];
+  const std::uint8_t* code[Regions][Outs];
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    n[o] = StagedOutput<Span>(blockIdx.x, warp + (kVectorWarps * static_cast<std::uint32_t>(o)));
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+      const Operand& p = r == 0 ? a.w : a.w2;
+      const std::uint32_t first = r == 0 ? a.first : a.first2;
+      code[r][o] = p.data + (static_cast<std::uint64_t>(first + n[o]) * p.row_bytes);
+    }
+  }
+  const std::uint32_t segs = a.w.k / kSegment;
+  const std::uint32_t blocks = a.w.k / kNvfp4Block;  // a staged row's scale bytes
+  // A slot's scale row: slot = row % Span + Span · ((row % 128) / 32), the
+  // same for every region (each region's base rows are multiples of 128).
+  const std::uint8_t* scale[Regions][Outs];
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    const std::uint32_t slot = (n[o] % Span) + (Span * ((n[o] % kStagedRows) / 32U));
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+      if constexpr (Staged) {
+        scale[r][o] = StagedScales() + ((((r * 4U * Span) + slot) * blocks));
+      } else {
+        scale[r][o] = nullptr;
+      }
+    }
+  }
+  // A fetched segment: its 8 code bytes and (Staged false) its scale byte.
+  struct Fetched {
+    uint2 c;
+    std::uint32_t s;
+  };
+  // The Depth segments at, at + 32, ... of every row; Guarded past K (the
+  // last, partial group only: a whole group's fetch carries no select, so
+  // its loads issue ahead of the sums without per-segment predicates).
+  const auto fetch = [&]<bool Guarded>(std::uint32_t at, Fetched(&c)[Depth][Regions][Outs]) {
+#pragma unroll
+    for (int u = 0; u < Depth; ++u) {
+      const std::uint32_t seg = at + (32U * static_cast<std::uint32_t>(u));
+      const bool in = !Guarded || seg < segs;
+#pragma unroll
+      for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) {
+          c[u][r][o].c = in ? __ldg(reinterpret_cast<const uint2*>(code[r][o] + (seg * 8U)))
+                            : make_uint2(0U, 0U);
+          if constexpr (!Staged) {
+            const Operand& p = r == 0 ? a.w : a.w2;
+            const std::uint32_t first = r == 0 ? a.first : a.first2;
+            c[u][r][o].s = in ? Byte(p.scales + AtomOffset(first + n[o], seg, blocks)) : 0U;
+          }
+        }
+      }
+    }
+  };
+  // Groups every lane completes without a guard: whole rounds of 32
+  // segments, Depth a group.
+  const std::uint32_t whole = (segs / 32U) / Depth;
+  Fetched cur[Depth][Regions][Outs];
+  if (whole > 0) {
+    fetch.template operator()<false>(lane, cur);
+  } else {
+    fetch.template operator()<true>(lane, cur);
+  }
+  if constexpr (Staged) {
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+      StageAtoms<Span>(r == 0 ? a.w : a.w2, r == 0 ? a.first : a.first2, blockIdx.x,
+                       StagedScales() + StagedBytes(a.w.k, Span, r));
+    }
+    __syncthreads();
+  }
+  float acc[Regions][Outs][Cols];
+#pragma unroll
+  for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+    for (int o = 0; o < Outs; ++o) {
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) acc[r][o][t] = 0.0f;
+    }
+  }
+  const float* x2 = Regions == 2 && a.x2 != nullptr ? a.x2 : a.x;
+  // A segment's block scales, decoded (Ue4m3 branches on NaN codes, so a
+  // group's scales are decoded before its sums, which stay branch-free).
+  const auto scales = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
+                          float (&sc)[Regions][Outs]) {
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        if constexpr (Staged) {
+          sc[r][o] = Ue4m3(scale[r][o][seg]);
+        } else {
+          sc[r][o] = Ue4m3(c[r][o].s);
+        }
+      }
+    }
+  };
+  // One segment's sums from its fetched codes `c` and scales `sc`. Input
+  // rows past a.rows re-read row 0 (their sums are never written), so the
+  // sums carry no branch.
+  const auto sum = [&](std::uint32_t seg, const Fetched(&c)[Regions][Outs],
+                       const float (&sc)[Regions][Outs]) {
+    Values w[Regions][Outs];
+#pragma unroll
+    for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) Fp4Pairs(c[r][o].c.x, c[r][o].c.y, sc[r][o], w[r][o]);
+    }
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      const std::uint64_t row = static_cast<std::uint32_t>(t) < a.rows ? t : 0U;
+      const std::uint64_t off = (row * a.x_stride) + (seg * kSegment);
+      const auto* xp = reinterpret_cast<const float4*>(a.x + off);
+      const auto* xq = reinterpret_cast<const float4*>(x2 + off);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float4 xa = __ldg(xp + q);
+        const float4 xb = Regions == 2 && x2 != a.x ? __ldg(xq + q) : xa;
+#pragma unroll
+        for (int r = 0; r < Regions; ++r) {
+          const float4 x = r == 0 ? xa : xb;
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            float s = acc[r][o][t];
+            s = fmaf(w[r][o][4 * q], x.x, s);
+            s = fmaf(w[r][o][(4 * q) + 1], x.y, s);
+            s = fmaf(w[r][o][(4 * q) + 2], x.z, s);
+            s = fmaf(w[r][o][(4 * q) + 3], x.w, s);
+            acc[r][o][t] = s;
+          }
+        }
+      }
+    }
+  };
+  // Whole groups carry no per-segment guard, so the compiler can issue a
+  // group's input loads ahead of its first sums (the pipelined
+  // VectorKernel's schedule). The last whole group's prefetch (the tail
+  // group, guarded) is peeled out of the loop, which keeps the loop body
+  // to the unguarded form; the tail's sums are guarded. Segments stay in k
+  // order a lane either way.
+  const auto group = [&](std::uint32_t at, const Fetched(&c)[Depth][Regions][Outs]) {
+    float sc[Depth][Regions][Outs];
+#pragma unroll
+    for (int u = 0; u < Depth; ++u) scales(at + (32U * static_cast<std::uint32_t>(u)), c[u], sc[u]);
+#pragma unroll
+    for (int u = 0; u < Depth; ++u) sum(at + (32U * static_cast<std::uint32_t>(u)), c[u], sc[u]);
+  };
+  const auto take = [&](const Fetched(&from)[Depth][Regions][Outs],
+                        Fetched(&to)[Depth][Regions][Outs]) {
+#pragma unroll
+    for (int u = 0; u < Depth; ++u) {
+#pragma unroll
+      for (int r = 0; r < Regions; ++r) {
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) to[u][r][o] = from[u][r][o];
+      }
+    }
+  };
+  std::uint32_t at = lane;
+  for (std::uint32_t g = 0; g + 1 < whole; ++g, at += 32U * Depth) {
+    Fetched next[Depth][Regions][Outs];
+    fetch.template operator()<false>(at + (32U * Depth), next);
+    group(at, cur);
+    take(next, cur);
+  }
+  if (whole > 0) {
+    Fetched next[Depth][Regions][Outs];
+    fetch.template operator()<true>(at + (32U * Depth), next);
+    group(at, cur);
+    take(next, cur);
+    at += 32U * Depth;
+  }
+#pragma unroll
+  for (int u = 0; u < Depth; ++u) {
+    const std::uint32_t seg = at + (32U * static_cast<std::uint32_t>(u));
+    if (seg < segs) {
+      float sc[Regions][Outs];
+      scales(seg, cur[u], sc);
+      sum(seg, cur[u], sc);
+    }
+  }
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    const float s0 = RowScale(a.w, a.first + n[o]);
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (static_cast<std::uint32_t>(t) < a.rows) {
+        const float g = WarpSum(acc[0][o][t]);
+        float out = g * s0;
+        if constexpr (Regions == 2) {
+          const float us = WarpSum(acc[1][o][t]);
+          out = Glu(a.glu, out, us * RowScale(a.w2, a.first2 + n[o]), a.limit);
+        }
+        if (lane == 0) a.y[(static_cast<std::uint64_t>(t) * a.y_stride) + n[o]] = out;
+      }
+    }
+  }
+}
 
 // Pipelined: the K >= 8,192 form (kPipelinedVectorK) for one to four rows, a separate
 // instantiation so shorter rows keep the one-segment loop's registers.
@@ -768,8 +1061,202 @@ Status LaunchVectorOuts(const Args& a, Stream stream) {
   return Launched("llmp.decode.vector_outs");
 }
 
+// The current device's shared bytes a block without an opt-in (cached per
+// device; a failed query gives 0, so nothing is staged).
+inline std::uint64_t BlockSharedBytes() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return 0;
+  static std::atomic<std::int64_t> bytes[64] = {};  // 0 unknown, -1 failed
+  if (bytes[device].load(std::memory_order_relaxed) == 0) {
+    int b = 0;
+    bytes[device] =
+        cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlock, device) == cudaSuccess &&
+                b > 0
+            ? b
+            : -1;
+  }
+  const std::int64_t b = bytes[device].load(std::memory_order_relaxed);
+  return b > 0 ? static_cast<std::uint64_t>(b) : 0U;
+}
+
+// Whether a product over scale atoms can take the staged form (the atom
+// rows whole, the scales' lines aligned, the staged bytes within the
+// default shared memory): `regions` 2 for a GLU's two weights.
+inline bool StagedAtomsFit(const Args& a, int span, int regions) {
+  const auto aligned = [](const Operand& p) {
+    return (reinterpret_cast<std::uintptr_t>(p.scales) % 16U) == 0 &&
+           p.k % (kNvfp4Block * kAtomBlocks) == 0;
+  };
+  return a.outputs > 0 && a.outputs % kStagedRows == 0 && a.first % kStagedRows == 0 &&
+         aligned(a.w) && StagedBytes(a.w.k, span, regions) <= BlockSharedBytes() &&
+         (regions == 1 || (a.first2 % kStagedRows == 0 && a.w2.k == a.w.k && aligned(a.w2)));
+}
+
+// F7f screens (diagnostic A/B only): LLMP_DIAGNOSTIC_ATOM_OUTS forces the
+// atoms' vector form ("u" unstaged; "1", "2" or "4" staged output rows a warp),
+// LLMP_DIAGNOSTIC_ATOM_DEPTH the staged code depth (1, 2, 4 or 8). Unset (or
+// another value): the policy below.
+inline int AtomDiagnostic(const char* name) {
+  const char* v = std::getenv(name);
+  if (v == nullptr) return -1;
+  const std::string_view f(v);
+  return f == "u" ? 0 : f == "1" ? 1 : f == "2" ? 2 : f == "4" ? 4 : f == "8" ? 8 : -1;
+}
+inline int AtomOutsDiagnostic() {
+  static const int form = AtomDiagnostic("LLMP_DIAGNOSTIC_ATOM_OUTS");
+  return form;
+}
+// LLMP_DIAGNOSTIC_ATOM_SCALES=g: the atom forms read their scales from
+// global memory (no staging); s: staged in shared memory.
+inline bool AtomScalesGlobal() {
+  static const bool global = [] {
+    const char* v = std::getenv("LLMP_DIAGNOSTIC_ATOM_SCALES");
+    return v != nullptr && std::string_view(v) == "g";
+  }();
+  return global;
+}
+// LLMP_DIAGNOSTIC_ATOM_PAD: dynamic shared bytes a block of the global
+// form (bounds resident blocks an SM; screens only, at most the
+// device's default shared bytes a block).
+inline std::size_t AtomPadDiagnostic() {
+  static const std::size_t pad = [] {
+    const char* v = std::getenv("LLMP_DIAGNOSTIC_ATOM_PAD");
+    const long n = v == nullptr ? 0 : std::strtol(v, nullptr, 10);
+    return static_cast<std::size_t>(
+        n > 0 && static_cast<std::uint64_t>(n) <= BlockSharedBytes() ? n : 0);
+  }();
+  return pad;
+}
+inline int AtomDepthDiagnostic() {
+  static const int depth = AtomDiagnostic("LLMP_DIAGNOSTIC_ATOM_DEPTH");
+  return depth;
+}
+
+// The staged form's output rows a warp at `cols` input rows and K, the
+// widest a product fits (LaunchAtomsVector halves it while the staged
+// bytes exceed the default shared memory). A block's Span = 2 · Outs
+// consecutive base rows read 16 · Span contiguous bytes of every atom (32
+// at one output row a warp, 128 at four): with the scales streaming cold
+// from DRAM, as a model step reads them, the line's width is what the
+// layout costs or saves (round 6 in
+// docs/experiments/m35-f7f-llama4-nvfp4-atoms, forced forms in the steps
+// under nsys, us a launch). Llama 3.3 70B one row: gate/up K8192 N28672
+// 591.6 at Span 2, 571.7 at 4, 565.7 at 8 against main's split 568.0; down
+// K28672 N8192 602.1 at Span 2, 578.1 at 4 (Span 8 past the default shared
+// bytes); k/v K8192 N1024 (32 blocks at Span 8) 24.9 / 25.4 / 25.1 against
+// 25.7. Scout two rows: gate/up K5120 N8192 112.4 at Span 4, 110.0 at 8
+// (main 109.8); down K8192 N5120 114.8 / 109.2; k/v K5120 N1024 21.7 at
+// Span 2 (the one-wave fallback of round 5), 18.5 at Span 8 (main 19.1), so
+// no grid minimum narrows the form. At one to four input rows, four
+// (round 7's cold screen at four rows: four output rows a warp 0.96-2.26x
+// the split vector where Span 8 fits, below 1.0 only on three K 5,120-6,144
+// cells within the split's own range; two 0.86-1.05x, one 0.51-0.68x; round
+// 5's warm screen had read the two-row form as better from K 8,192). Three
+// input rows take the four-row forms too (the padded row re-reads row 0;
+// a lone output row a warp at three rows measured 0.55-0.81x cold, the
+// unstaged decoder 0.96x). Eight and sixteen input rows (a D-092 verify of
+// a declared weight; the GEMM takes these rows otherwise) take four too:
+// the split VectorKernel has no several-output form there and re-reads the
+// input for every output row, so four output rows a warp measured 2.1-3.0x
+// it cold (two, where Span 8 does not fit, 1.4-1.9x; one 0.92-1.03x; the
+// unstaged decoder 0.98-0.99x). 0 keeps Nvfp4Atoms' VectorKernel. The same
+// forms serve a GLU over two atom weights (LaunchAtomsGlu; before round 7
+// it staged one output row a warp, Span 2, which cost 5% cold at K 28,672).
+constexpr int StagedAtomsOuts(int cols, std::uint32_t k) {
+  (void)k;
+  return cols <= 16 ? 4 : 0;
+}
+inline constexpr int kStagedDepth = 2;
+// Below this many blocks (one wave or so) the staged form fetches one
+// segment ahead: at depth 2 the one-wave N 1,024 products measured 0.90x
+// the split vector, at depth 1 0.95x (round 5, rows 1).
+inline constexpr std::uint32_t kStagedDepth1Blocks = kVectorOutsMinBlocks;
+inline constexpr std::uint32_t kStagedGluMaxRows = 4;
+
+template <int Cols, int Outs, int Regions, int Depth>
+Status LaunchStagedAtoms(const Args& a, Stream stream) {
+  constexpr int kSpan = 2 * Outs;
+  const dim3 grid((a.outputs / kStagedRows) * (32U / kSpan));
+  auto* s = static_cast<cudaStream_t>(stream);
+  if (AtomScalesGlobal()) {
+    StagedAtomsKernel<kSpan, Cols, Outs, Regions, Depth, false>
+        <<<grid, kVectorWarps * 32, AtomPadDiagnostic(), s>>>(a);
+  } else {
+    const auto bytes = static_cast<std::size_t>(StagedBytes(a.w.k, kSpan, Regions));
+    StagedAtomsKernel<kSpan, Cols, Outs, Regions, Depth><<<grid, kVectorWarps * 32, bytes, s>>>(a);
+  }
+  if constexpr (Regions == 2) return Launched("llmp.decode.vector_glu");
+  return Launched(Outs == 1 ? "llmp.decode.vector" : "llmp.decode.vector_outs");
+}
+template <int Cols, int Outs, int Regions>
+Status LaunchStagedAtomsDepth(const Args& a, Stream stream) {
+  switch (AtomDepthDiagnostic()) {
+    case 1:
+      return LaunchStagedAtoms<Cols, Outs, Regions, 1>(a, stream);
+    case 2:
+      return LaunchStagedAtoms<Cols, Outs, Regions, 2>(a, stream);
+    case 8:
+      return LaunchStagedAtoms<Cols, Outs, Regions, 8>(a, stream);
+    case 4:
+      return LaunchStagedAtoms<Cols, Outs, Regions, 4>(a, stream);
+    default:
+      break;
+  }
+  // The screened depth (F7f round 4, docs/experiments/m35-f7f-llama4-nvfp4-atoms):
+  // kStagedDepth on the GB10 and at one input row elsewhere; one segment at
+  // several input rows off the GB10 (the sm_86 screen's best there).
+  const bool one_wave = (a.outputs / kStagedRows) * (32U / (2U * Outs)) < kStagedDepth1Blocks;
+  if (!one_wave && (Cols == 1 || VectorOutsDevice()))
+    return LaunchStagedAtoms<Cols, Outs, Regions, kStagedDepth>(a, stream);
+  return LaunchStagedAtoms<Cols, Outs, Regions, 1>(a, stream);
+}
+
+// The staged form of a product (Regions 1) or GLU (2) over atoms at Cols
+// input rows, or nothing when none fits: the policy's output rows a warp
+// (StagedAtomsOuts; the rows past a.rows re-read row 0, so the form is the
+// same at every row count a Cols serves), narrowed while the staged bytes
+// exceed the default shared memory; a forced form (LLMP_DIAGNOSTIC_ATOM_OUTS)
+// falls through to the unstaged decoder instead of narrowing. Two narrowed
+// forms measured below the unstaged decoder cold (round 7, K 28,672, the
+// one K where Span 8 exceeds the default shared memory) and take it instead:
+// a GLU at one or two rows narrowed to one output row a warp (Span 2 with
+// two regions: 0.95-0.97x the split GLU, unstaged 1.02x) and a four-row
+// product narrowed to two (0.89-0.94x the split vector at three and four
+// rows, unstaged 0.96-0.98x; at eight and sixteen rows the same narrowed
+// form wins 1.4-1.9x and stays).
+template <int Cols, int Regions>
+std::optional<Status> LaunchStagedAtomsForm(const Args& a, Stream stream) {
+  const int forced = AtomOutsDiagnostic();
+  int outs = forced >= 0 ? forced : StagedAtomsOuts(Cols, a.w.k);
+  if (forced < 0) {
+    while (outs > 1 && !StagedAtomsFit(a, 2 * outs, Regions)) outs /= 2;
+    if (Regions == 2 && Cols <= 2 && outs == 1) return std::nullopt;
+    if (Regions == 1 && Cols == 4 && outs == 2) return std::nullopt;
+  }
+  if (outs <= 0 || a.rows == 0 || !StagedAtomsFit(a, 2 * outs, Regions)) return std::nullopt;
+  if (outs == 4) return LaunchStagedAtomsDepth<Cols, 4, Regions>(a, stream);
+  if (outs == 2) return LaunchStagedAtomsDepth<Cols, 2, Regions>(a, stream);
+  return LaunchStagedAtomsDepth<Cols, 1, Regions>(a, stream);
+}
+
+template <int Cols>
+std::optional<Status> LaunchAtomsVector(const Args& a, Stream stream) {
+  return LaunchStagedAtomsForm<Cols, 1>(a, stream);
+}
+
+// A GLU over two atom weights, staged at one to four rows.
+inline std::optional<Status> LaunchAtomsGlu(const Args& a, Stream stream) {
+  if (a.rows == 0 || a.rows > kStagedGluMaxRows) return std::nullopt;
+  if (a.rows <= 1) return LaunchStagedAtomsForm<1, 2>(a, stream);
+  if (a.rows <= 2) return LaunchStagedAtomsForm<2, 2>(a, stream);
+  return LaunchStagedAtomsForm<4, 2>(a, stream);
+}
+
 template <class D, int Cols, class Schedule>
 Status LaunchVectorColumns(const Args& a, Stream stream) {
+  if constexpr (std::is_same_v<D, Nvfp4Atoms> && !Schedule::kProgrammatic) {
+    if (auto staged = LaunchAtomsVector<Cols>(a, stream)) return *staged;
+  }
   if constexpr (!Schedule::kProgrammatic && (Cols == 2 || Cols == 4)) {
     constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
@@ -812,6 +1299,9 @@ Status LaunchVectorGlu(const Args& a, Stream stream) {
   const dim3 grid(Blocks(a.outputs, kVectorWarps));
   const dim3 block(kVectorWarps * 32);
   auto* s = static_cast<cudaStream_t>(stream);
+  if constexpr (std::is_same_v<DG, Nvfp4Atoms> && std::is_same_v<DU, Nvfp4Atoms>) {
+    if (auto staged = LaunchAtomsGlu(a, stream)) return *staged;
+  }
   if (a.rows <= 1) {
     VectorGluKernel<DG, DU, 1><<<grid, block, 0, s>>>(a);
   } else if (a.rows <= 2) {

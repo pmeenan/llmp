@@ -4791,18 +4791,20 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       const ir::TensorDesc& w = p_.tensor(n.src[0]);
       const ir::TensorDesc& x = p_.tensor(n.src[1]);
       if (impl == kNvfp4GemmName) {
-        // A checkpoint-declared W4A4 product (D-130): the weight's split
-        // parts (its scales into atoms per call), the input's rows
-        // quantized in the step.
+        // A checkpoint-declared W4A4 product (D-130): the weight's parts
+        // (scale atoms as stored, or split scales moved into atoms per
+        // call), the input's rows quantized in the step.
         ggml_tensor* codes = Part(n.src[0], format::PartRole::kCodes);
         ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
         ggml_tensor* tensor_scale = Part(n.src[0], format::PartRole::kTensorScale);
+        const bool atoms = w.format.layout == format::Layout::kScaleAtoms;
         if (codes == nullptr || scales == nullptr || tensor_scale == nullptr ||
-            w.format.encoding != Encoding::kNvfp4 || w.format.layout != format::Layout::kSplit ||
+            w.format.encoding != Encoding::kNvfp4 ||
+            (w.format.layout != format::Layout::kSplit && !atoms) ||
             x.format.encoding != Encoding::kF32)
           return Refused("an NVFP4 W4A4 product's parts");
-        ggml_tensor* t =
-            Nvfp4Gemm(c_, src(1), codes, scales, tensor_scale, static_cast<std::int64_t>(w.ne(1)));
+        ggml_tensor* t = Nvfp4Gemm(c_, src(1), codes, scales, tensor_scale,
+                                   static_cast<std::int64_t>(w.ne(1)), atoms);
         Node(t, id);
         made_.at(n.out[0].v) = t;
         return {};

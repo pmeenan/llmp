@@ -144,15 +144,25 @@ std::vector<float> Decode(const TensorFormat& f,
   return out;
 }
 
-TEST(ImportExpertRelayoutTest, DenseMxfp8AtomsPreserveValuesAndHeadPermutations) {
-  for (int permutation : {0, 1, 2}) {
-    SCOPED_TRACE(permutation);
-    const TensorFormat f{.encoding = Encoding::kMxfp8,
-                         .layout = Layout::kSplit,
-                         .shape = {.ne = {384, 256, 1, 1}, .rank = 2}};
+// MXFP8, and a declared W4A4 NVFP4 matrix (F7f: its tensor scale copied).
+TEST(ImportExpertRelayoutTest, DenseBlockScaledAtomsPreserveValuesAndHeadPermutations) {
+  for (int combo = 0; combo < 6; ++combo) {
+    const int permutation = combo % 3;
+    const bool nvfp4 = combo >= 3;
+    // HeadPermutationPlan makes no plan for an NVFP4 matrix (its split
+    // source's own), so there is no permuted NVFP4 matrix to relay out.
+    if (nvfp4 && permutation != 0) continue;
+    SCOPED_TRACE(combo);
+    TensorFormat f{.encoding = nvfp4 ? Encoding::kNvfp4 : Encoding::kMxfp8,
+                   .layout = Layout::kSplit,
+                   .shape = {.ne = {384, 256, 1, 1}, .rank = 2}};
+    f.params.tensor_scale = nvfp4;
+    f.params.fp4_inputs = nvfp4;
+    std::vector<PartRole> roles{PartRole::kCodes, PartRole::kBlockScales};
+    if (nvfp4) roles.push_back(PartRole::kTensorScale);
     Source source;
     TensorAssembly matrix{.name = "matrix", .format = f};
-    for (const auto role : {PartRole::kCodes, PartRole::kBlockScales}) {
+    for (const auto role : roles) {
       const auto index = static_cast<std::uint32_t>(source.checkpoint.tensors.size());
       source.Add(std::to_string(index), f, role, 3);
       matrix.parts.push_back({.part = role, .sources = {index}});
@@ -167,7 +177,7 @@ TEST(ImportExpertRelayoutTest, DenseMxfp8AtomsPreserveValuesAndHeadPermutations)
       matrix.permutation = *plan;
     }
     const auto original = matrix;
-    ASSERT_EQ(RelayoutMxfp8Matrix(matrix, {}), true);
+    ASSERT_EQ(RelayoutBlockScaledMatrix(matrix, {}), true);
     EXPECT_EQ(matrix.format.layout, Layout::kScaleAtoms);
     EXPECT_EQ(matrix.relayout_from, Layout::kSplit);
     std::vector<TensorAssembly> outputs{matrix};
@@ -184,9 +194,9 @@ TEST(ImportExpertRelayoutTest, DenseMxfp8AtomsPreserveValuesAndHeadPermutations)
         IndexedPartPlan::Make(Checkpoint(source.checkpoint), controls, dispositions, *control_cost);
     ASSERT_TRUE(control);
     const auto split = Publish(*control, source.file);
-    std::array<kernels::reference::PartView, 2> atoms_view{}, split_view{};
+    std::vector<kernels::reference::PartView> atoms_view(roles.size()), split_view(roles.size());
     std::size_t i = 0;
-    for (const auto role : {PartRole::kCodes, PartRole::kBlockScales}) {
+    for (const auto role : roles) {
       atoms_view[i] = {role, published.at({0, role})};
       split_view[i] = {role, split.at({0, role})};
       EXPECT_EQ(published.at({0, role}).size(), split.at({0, role}).size());
@@ -197,6 +207,8 @@ TEST(ImportExpertRelayoutTest, DenseMxfp8AtomsPreserveValuesAndHeadPermutations)
     ASSERT_EQ(actual.size(), expected.size());
     EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
     EXPECT_EQ(published.at({0, PartRole::kCodes}), split.at({0, PartRole::kCodes}));
+    if (nvfp4)
+      EXPECT_EQ(published.at({0, PartRole::kTensorScale}), split.at({0, PartRole::kTensorScale}));
     // Index trust boundary: refuse truncated scales and a transformed
     // source whose advertised format no longer matches its authenticated part.
     auto bad = source.checkpoint;
@@ -208,6 +220,66 @@ TEST(ImportExpertRelayoutTest, DenseMxfp8AtomsPreserveValuesAndHeadPermutations)
   }
 }
 
+// Only a declared W4A4 NVFP4 matrix moves to atoms: an undeclared one
+// (W4A16, the decode family's split scales) stays split.
+TEST(ImportExpertRelayoutTest, UndeclaredNvfp4MatrixStaysSplit) {
+  TensorFormat f{.encoding = Encoding::kNvfp4,
+                 .layout = Layout::kSplit,
+                 .shape = {.ne = {384, 256, 1, 1}, .rank = 2}};
+  f.params.tensor_scale = true;
+  TensorAssembly matrix{.name = "matrix",
+                        .format = f,
+                        .parts = {{.part = PartRole::kCodes, .sources = {0}},
+                                  {.part = PartRole::kBlockScales, .sources = {1}},
+                                  {.part = PartRole::kTensorScale, .sources = {2}}}};
+  EXPECT_EQ(RelayoutBlockScaledMatrix(matrix, {}), false);
+  EXPECT_EQ(matrix.format.layout, Layout::kSplit);
+  matrix.format.params.fp4_inputs = true;
+  EXPECT_EQ(RelayoutBlockScaledMatrix(matrix, {}), true);
+  EXPECT_EQ(matrix.format.layout, Layout::kScaleAtoms);
+}
+
+// A declared NVFP4 matrix stays split unless its rows are whole atoms (N a
+// multiple of 128) and its K whole atom columns (a multiple of 64 = 4 blocks
+// of 16); the one such matrix no head permutation ever reaches (F7f).
+TEST(ImportExpertRelayoutTest, DeclaredNvfp4MatrixWithPartialAtomsStaysSplit) {
+  const auto declared = [](std::uint64_t k, std::uint64_t n) {
+    TensorFormat f{.encoding = Encoding::kNvfp4,
+                   .layout = Layout::kSplit,
+                   .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    f.params.tensor_scale = true;
+    f.params.fp4_inputs = true;
+    return TensorAssembly{.name = "matrix",
+                          .format = f,
+                          .parts = {{.part = PartRole::kCodes, .sources = {0}},
+                                    {.part = PartRole::kBlockScales, .sources = {1}},
+                                    {.part = PartRole::kTensorScale, .sources = {2}}}};
+  };
+  // K 352: 22 blocks of 16, not whole atom columns. N 192: a partial atom.
+  for (const auto [k, n] :
+       {std::pair{352ULL, 256ULL}, std::pair{384ULL, 192ULL}, std::pair{352ULL, 192ULL}}) {
+    SCOPED_TRACE(std::format("K {} N {}", k, n));
+    auto matrix = declared(k, n);
+    EXPECT_EQ(RelayoutBlockScaledMatrix(matrix, {}), false);
+    EXPECT_EQ(matrix.format.layout, Layout::kSplit);
+    EXPECT_FALSE(matrix.relayout_from);
+  }
+  auto whole = declared(384, 256);
+  EXPECT_EQ(RelayoutBlockScaledMatrix(whole, {}), true);
+  EXPECT_EQ(whole.format.layout, Layout::kScaleAtoms);
+  // The head permutation plan refuses an NVFP4 matrix (its split source's own
+  // layout is what a permuted read decodes), so no permuted NVFP4 matrix
+  // reaches the relayout: the composition the MXFP8 case above exercises is
+  // never asked of NVFP4 atoms.
+  const auto nvfp4 = declared(384, 256);
+  for (const HeadAxis axis : {HeadAxis::kRows, HeadAxis::kColumns}) {
+    EXPECT_FALSE(HeadPermutationPlan::Make(nvfp4.format, axis, 2, 4,
+                                           axis == HeadAxis::kRows ? 32 : 96,
+                                           axis == HeadAxis::kRows ? 64 : 0)
+                     .has_value());
+  }
+}
+
 TEST(ImportExpertRelayoutTest, DenseMxfp8RelayoutKeepsPartialAtomsSplit) {
   for (const auto shape : {std::array<std::uint64_t, 2>{384, 48}, {352, 256}, {384, 255}}) {
     TensorAssembly matrix{.name = "matrix",
@@ -216,7 +288,7 @@ TEST(ImportExpertRelayoutTest, DenseMxfp8RelayoutKeepsPartialAtomsSplit) {
                                      .shape = {.ne = {shape[0], shape[1], 1, 1}, .rank = 2}},
                           .parts = {{.part = PartRole::kCodes, .sources = {0}},
                                     {.part = PartRole::kBlockScales, .sources = {1}}}};
-    EXPECT_EQ(RelayoutMxfp8Matrix(matrix, {}), false);
+    EXPECT_EQ(RelayoutBlockScaledMatrix(matrix, {}), false);
     EXPECT_EQ(matrix.format.layout, Layout::kSplit);
     EXPECT_FALSE(matrix.relayout_from);
   }
@@ -235,7 +307,7 @@ TEST(ImportExpertRelayoutTest, CopiedMxfp8LookupAndTiedTablesKeepRowAddressableS
                           .parts = {{.part = PartRole::kCodes, .sources = {0}},
                                     {.part = PartRole::kBlockScales, .sources = {1}}}};
     const bool linear = name == "linear";
-    EXPECT_EQ(RelayoutMxfp8Matrix(matrix, mapping), linear);
+    EXPECT_EQ(RelayoutBlockScaledMatrix(matrix, mapping), linear);
     EXPECT_EQ(matrix.format.layout, linear ? Layout::kScaleAtoms : Layout::kSplit);
     EXPECT_EQ(matrix.relayout_from.has_value(), linear);
     EXPECT_EQ(format::RowBytes(matrix.format, PartRole::kBlockScales).has_value(), !linear);

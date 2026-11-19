@@ -96,9 +96,8 @@ constexpr std::array kBf16 = {Encoding::kBF16};
 constexpr std::array kF32Bf16 = {Encoding::kF32, Encoding::kBF16};
 constexpr std::array kMxfp8 = {Encoding::kMxfp8};
 constexpr std::array kNvfp4 = {Encoding::kNvfp4};
-constexpr std::array kMxfp8WeightLayouts = {Layout::kSplit, Layout::kScaleAtoms};
+constexpr std::array kMxfp8WeightLayouts = {Layout::kSplit, Layout::kScaleAtoms};  // also NVFP4's W4A4
 constexpr std::array kAtoms = {Layout::kScaleAtoms};
-constexpr std::array kSplitOnly = {Layout::kSplit};
 constexpr std::array kRowsLayout = {Layout::kRowInterleaved};
 constexpr std::array kNvfp4Ggml = {Layout::kGgmlNvfp4Blocks};
 // GGML's expert products over NVFP4 blocks (the ModelOpt import's GGML
@@ -372,10 +371,10 @@ constexpr std::array<Rule, 3> kMxfp8Gemm = {
      {.operand = 1, .encodings = kMxfp8, .layouts = kAtoms},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
 // A checkpoint-declared W4A4 dense product (llmp.nvfp4.gemm.cutlass): the
-// weight's split NVFP4 parts with its tensor scale (its scales into atoms
-// per call), F32 input rows, F32 result.
+// weight's NVFP4 parts with its tensor scale (scale atoms as stored, or
+// split scales into atoms per call), F32 input rows, F32 result.
 constexpr std::array<Rule, 3> kNvfp4Gemm = {
-    {{.operand = 0, .encodings = kNvfp4, .layouts = kSplitOnly},
+    {{.operand = 0, .encodings = kNvfp4, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kMxfp8Prepare = {

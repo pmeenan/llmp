@@ -2819,12 +2819,13 @@ std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node) {
 }
 
 ggml_tensor* Nvfp4Gemm(ggml_context* context, ggml_tensor* x, ggml_tensor* codes,
-                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n) {
+                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n,
+                       bool atoms) {
   const std::int64_t k = x->ne[0];
   const std::int64_t t = x->ne[1];
   return WithInts(Custom(context, GGML_TYPE_F32, {n, t, 1, 1}, {x, codes, scales, tensor_scale},
                          kTagNvfp4Gemm.data()),
-                  {k, n, t});
+                  {k, n, t, atoms ? 1 : 0});
 }
 
 std::expected<void, KernelFailure> CheckNvfp4Gemm(const ggml_tensor* node) {
@@ -2860,10 +2861,16 @@ std::expected<void, KernelFailure> CheckNvfp4Gemm(const ggml_tensor* node) {
   }
   const auto un = static_cast<std::uint64_t>(n);
   const auto uk = static_cast<std::uint64_t>(k);
-  if (!IsBytes(codes) || ggml_nbytes(codes) != un * (uk / 2) || !Aligned(codes, 16) ||
-      !IsBytes(scales) || ggml_nbytes(scales) != un * (uk / nvfp4::kBlock) || !Aligned(scales, 4) ||
-      ggml_nbytes(tensor_scale) != sizeof(float) || !Aligned(tensor_scale, 4)) {
-    return Rejected("the weight's NVFP4 codes, split block scales and F32 tensor scale");
+  // Split scales (n rows), or scale atoms (whole 128-row atoms, CUTLASS's
+  // SFB as stored: no per-call move).
+  const std::int64_t atoms = LlmpOpInt(node, 3);
+  const std::uint64_t scale_rows = atoms != 0 ? padded(n) : un;
+  if ((atoms != 0 && atoms != 1) || !IsBytes(codes) || ggml_nbytes(codes) != un * (uk / 2) ||
+      !Aligned(codes, 16) || !IsBytes(scales) ||
+      ggml_nbytes(scales) != scale_rows * (uk / nvfp4::kBlock) ||
+      !Aligned(scales, atoms != 0 ? 128 : 4) || ggml_nbytes(tensor_scale) != sizeof(float) ||
+      !Aligned(tensor_scale, 4)) {
+    return Rejected("the weight's NVFP4 codes, split or atom block scales and F32 tensor scale");
   }
   if (!Shaped(node, n, t, 1) || !Aligned(node, 16)) {
     return Rejected("an F32 output [n, t], 16-byte aligned");

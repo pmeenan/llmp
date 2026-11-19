@@ -523,10 +523,9 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
         const Choice verify = chosen(layout, n, rows, true, false);
         EXPECT_EQ(verify.name, rows <= de::kMaxVectorRows ? vector : tiles) << verify.refusal;
         const Choice declared = chosen(layout, n, rows, false, true);
+        // F7f: the W4A4 GEMM reads split scales or stored scale atoms.
         const std::string expect_declared =
-            layout == fmt::Layout::kSplit && rows >= llmp::kernels::Nvfp4GemmMinRows(n)
-                ? gemm
-                : (rows <= band ? vector : tiles);
+            rows >= llmp::kernels::Nvfp4GemmMinRows(n) ? gemm : (rows <= band ? vector : tiles);
         EXPECT_EQ(declared.name, expect_declared) << declared.refusal;
         // A D-092 verify of a declared weight keeps the vector kernels (the
         // GEMM is not row-invariant): each row the one-row step's kernel.

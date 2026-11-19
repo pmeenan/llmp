@@ -995,7 +995,10 @@ void OneBit(Bench& b, bool rectangular) {
 // policy (Nvfp4VectorRows, Nvfp4GemmMinRows) comes from these cells. Two
 // copies of each weight, alternated; random codes, E4M3 scales of 1, a
 // tensor scale of 1/64.
-void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (sm_121)
+// atoms_only (F7f, --atoms): only the vector kernels over the split scales
+// against the same products over scale atoms (rows 1 to 16), whose outputs
+// must match bit for bit (the same scales: E4M3 1 everywhere).
+void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only) {
   struct Shape {
     std::int64_t k, n;
   };
@@ -1012,7 +1015,16 @@ void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (
       std::uint64_t codes, split, scale;
       std::array<decode::DevicePart, 3> split_parts;
     };
-    std::vector<Copy> w(2);
+    // F7f: the atoms screen rotates 8 weight copies (LLMP_DIAGNOSTIC_ATOM_COPIES,
+    // 2 to 16), so no scale buffer survives in the L2 between launches: the
+    // scales stream cold, as a model step reads them (round 6: two copies
+    // left them warm and hid the atom forms' line width).
+    std::size_t copies = atoms_only ? 8 : 2;
+    if (const char* v = atoms_only ? std::getenv("LLMP_DIAGNOSTIC_ATOM_COPIES") : nullptr) {
+      const long want = std::strtol(v, nullptr, 10);
+      if (want >= 2 && want <= 16) copies = static_cast<std::size_t>(want);
+    }
+    std::vector<Copy> w(copies);
     std::mt19937 rng(static_cast<std::uint32_t>(k + n));
     std::vector<std::uint8_t> random_codes(codes_bytes);
     for (auto& c : random_codes) c = static_cast<std::uint8_t>(rng());
@@ -1034,8 +1046,8 @@ void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (
       };
       float* y_split = out();
       float* y = out();
-      const auto product = [&](const Copy& m, float* to) {
-        auto f = Format(Encoding::kNvfp4, Layout::kSplit, k, n);
+      const auto product = [&](const Copy& m, float* to, Layout layout = Layout::kSplit) {
+        auto f = Format(Encoding::kNvfp4, layout, k, n);
         f.params.tensor_scale = true;
         return decode::Product{.weight = {.format = f, .parts = std::span(m.split_parts)},
                                .first = 0,
@@ -1051,11 +1063,78 @@ void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (
           return decode::RunMatrix(product(w[r % w.size()], to), decode::MatrixPath::kMma, s);
         });
       };
-      const auto vector = [&](float* to) {
-        return b.Ours([&, to](void* s, std::size_t r) {
-          return decode::RunVector(product(w[r % w.size()], to), s);
+      const auto vector = [&](float* to, Layout layout = Layout::kSplit) {
+        return b.Ours([&, to, layout](void* s, std::size_t r) {
+          return decode::RunVector(product(w[r % w.size()], to, layout), s);
         });
       };
+      if (atoms_only) {
+        // The W4A4 GEMM over split scales (its per-call move into atoms)
+        // against the same weight stored as atoms (no move): same bytes
+        // here, so the same outputs.
+        // A few row counts (the bench's one GGML context holds every node);
+        // not under a forced vector form (it changes no GEMM).
+        if (w4a4 &&
+            (rows == 3 || rows == 4 || rows == 5 || rows == 8 || rows == 64 || rows == 512) &&
+            std::getenv("LLMP_DIAGNOSTIC_ATOM_OUTS") == nullptr) {
+          std::array<std::vector<std::pair<ggml_tensor*, std::string_view>>, 2> arms;
+          float* y_moved = out();
+          float* y_stored = out();
+          for (const Copy& m : w) {
+            for (int stored = 0; stored < 2; ++stored) {
+              ggml_tensor* xt = b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, k, rows), x);
+              ggml_tensor* codes = b.Leaf(
+                  ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes_bytes)),
+                  m.codes);
+              ggml_tensor* scales = b.Leaf(
+                  ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(split_scales)),
+                  m.split);
+              ggml_tensor* ts = b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_F32, 1), m.scale);
+              ggml_tensor* g = kg::Nvfp4Gemm(b.c(), xt, codes, scales, ts, n, stored == 1);
+              b.Leaf(g, stored == 1 ? y_stored : y_moved);
+              if (auto checked = kg::CheckNvfp4Gemm(g); !checked) Die(checked.error().detail);
+              arms[static_cast<std::size_t>(stored)].emplace_back(g, kg::kNvfp4GemmName);
+            }
+          }
+          b.Report("nvfp4_dense", std::format("nvfp4 K{} N{}", k, n), rows,
+                   {"llmp.nvfp4.gemm.cutlass split", "llmp.nvfp4.gemm.cutlass scale_atoms"},
+                   {b.Nodes(arms[0]), b.Nodes(arms[1])}, y_moved, y_stored,
+                   static_cast<std::size_t>(n * rows), 0.0);
+        }
+        if (rows <= 16) {
+          float* y_atoms = out();
+          b.Report("nvfp4_dense", std::format("nvfp4 K{} N{}", k, n), rows,
+                   {"llmp.decode.vector.nvfp4.split", "llmp.decode.vector.nvfp4.scale_atoms"},
+                   {vector(y_split), vector(y_atoms, Layout::kScaleAtoms)}, y_split, y_atoms,
+                   static_cast<std::size_t>(n * rows), 0.0);
+          // The fused vector GLU (two copies a launch, the gate's and the
+          // up's, rotated like the vectors' so the scales stay cold), both layouts.
+          const auto glu = [&](float* to, Layout layout) {
+            return b.Ours([&, to, layout](void* s, std::size_t r) {
+              const auto g = product(w[(2 * r) % w.size()], to, layout),
+                         u = product(w[((2 * r) + 1) % w.size()], to, layout);
+              return decode::RunVectorGlu({.gate = g.weight,
+                                           .up = u.weight,
+                                           .outputs = static_cast<std::uint64_t>(n),
+                                           .glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+                                           .x = x,
+                                           .rows = static_cast<std::uint64_t>(rows),
+                                           .x_stride = static_cast<std::uint64_t>(k),
+                                           .y = to,
+                                           .y_stride = static_cast<std::uint64_t>(n)},
+                                          s);
+            });
+          };
+          float* y_glu_split = out();
+          float* y_glu_atoms = out();
+          b.Report(
+              "nvfp4_dense", std::format("nvfp4 glu K{} N{}", k, n), rows,
+              {"llmp.decode.vector_glu.nvfp4.split", "llmp.decode.vector_glu.nvfp4.scale_atoms"},
+              {glu(y_glu_split, Layout::kSplit), glu(y_glu_atoms, Layout::kScaleAtoms)},
+              y_glu_split, y_glu_atoms, static_cast<std::size_t>(n * rows), 0.0);
+        }
+        continue;
+      }
       std::vector<std::pair<ggml_tensor*, std::string_view>> gemms;
       for (const Copy& m : w) {
         if (!w4a4) break;
@@ -2043,7 +2122,12 @@ int main(int argc, char** argv) {
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
     Fp8Fused(b, only);
   }
-  if (selected == "nvfp4_dense") Nvfp4Dense(b, device.major * 10 + device.minor == 121);
+  if (selected == "nvfp4_dense") {
+    bool atoms_only = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::string_view(argv[i]) == "--atoms") atoms_only = true;
+    Nvfp4Dense(b, device.major * 10 + device.minor == 121, atoms_only);
+  }
   if (selected == "affine_decode") {
     std::string_view only;  // --only: shapes starting with it, or one format
     for (int i = 1; i + 1 < argc; ++i)

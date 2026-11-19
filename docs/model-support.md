@@ -151,7 +151,13 @@ declared NVFP4 checkpoints change behaviour and are not re-gated (none is
 served or qualified on NVFP4): Llama 3.3 70B Instruct (every linear),
 Qwen3.8 27B and Mistral Medium 3.5 (MLPs), Gemma 4 31B (MLPs), GLM-5.3
 (3 dense MLPs), Nemotron 3 Super (one linear). Llama 4 Scout NVFP4 is
-re-gated by truth (F7c). Separately, every NVFP4 weight's decode vector
+re-gated by truth (F7c). Since F7f a declared W4A4 dense matrix stores its
+block scales as scale atoms at import (lossless; the GEMM reads them as
+stored, the decode rows through the staged atoms kernel), logits identical
+to the split import on Llama 3.3 70B NVFP4 and Llama 4 Scout; re-import to
+get it (Qwen3.8 27B NVFP4 re-imported under the same stable ID `16271518…`:
+C1 1.032x, C2 1.019x, C4 1.094x main, 3 runs an arm, disjoint; its MTP
+drafter `87f58820…` re-imported against it). Separately, every NVFP4 weight's decode vector
 kernels now give way to the tiles past 7 rows (N >= 5120) or 15 rows on
 the GB10 (measured, F7c).
 
