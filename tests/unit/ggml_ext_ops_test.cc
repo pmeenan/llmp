@@ -295,6 +295,9 @@ class GgmlExtOpsTest : public ::testing::Test {
     return values;
   }
 
+  // GGML_CUDA_CC_ADA_LOVELACE: the vector D256 attention is selected from here.
+  static constexpr int kAdaLovelace = 890;
+
   static int ComputeCapability() {
     int major = 0;
     int minor = 0;
@@ -1432,7 +1435,15 @@ TEST_F(GgmlExtOpsTest, WideTileProductsInColumnGroupsMatchTheReference) {
       const int group =
           kg::MmqDenseColumnGroup(launch().device(), column_tiles, kTileColumns, kInner);
       EXPECT_TRUE(bits(whole, upstream)) << what << ": a group of every tile is upstream's order";
-      if (test.split) {
+      // Whether a group reorders the accumulation is the device's own stream-k
+      // partition (the case table was sized for GB10's 48 SMs): the first
+      // case differs from upstream's order on every device the suite runs on,
+      // which shows the groups take effect; the partial-tile case differs on
+      // GB10 only, where a 80-SM partition leaves it one order. Correctness
+      // against FP64 is checked for every arm above.
+      int sms = 0;
+      EXPECT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+      if (test.split && (&test == &kCases[0] || sms == 48)) {
         EXPECT_FALSE(bits(group8, upstream)) << what << ": groups of 8 did not change the order";
         EXPECT_FALSE(bits(group3, upstream)) << what << ": groups of 3 did not change the order";
       }
@@ -2362,7 +2373,12 @@ TEST_F(GgmlExtOpsTest, RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch)
   ASSERT_TRUE(d2r_plan);
   auto selected = kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices);
   ASSERT_TRUE(selected.has_value()) << (selected ? "" : selected.error().detail);
-  EXPECT_EQ(selected->plan.steps[0].implementation, kg::kMulMatIdQ2D2r);
+  // D2R's kernels are GB10's alone (MulMatIdQ2D2rFits: the DGX Spark's cc and
+  // 64 to 4,096 tokens); another device takes the ordinary MMQ product, and
+  // the policy never forces D2R onto it.
+  EXPECT_EQ(kg::MulMatIdQ2D2rFits(launch(), product), ComputeCapability() == 1210);
+  EXPECT_EQ(selected->plan.steps[0].implementation,
+            ComputeCapability() == 1210 ? kg::kMulMatIdQ2D2r : kg::kMulMatIdQ);
 
   choices.q2_d2r_fits = [](const ggml_tensor*) {
     return false;
@@ -3646,16 +3662,27 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
         bool visible = true;
         float value = 0.0F;
         switch (t.mask) {
-          case Mask::kCausal: visible = c <= pos; break;
-          case Mask::kWindow: visible = c <= pos && pos - c < kWindow; break;
+          case Mask::kCausal:
+            visible = c <= pos;
+            break;
+          case Mask::kWindow:
+            visible = c <= pos && pos - c < kWindow;
+            break;
           case Mask::kBlock:
             visible = (c / 64 + r / 32) % 3 != 0;
             value = visible ? bias[n((r * t.cells) + c)] : 0.0F;
             break;
-          case Mask::kNone: break;
-          case Mask::kEmptyRows: visible = r % 7 != 3 && c <= pos; break;
-          case Mask::kGap: visible = c <= pos && (c < 128 || c >= 384); break;
-          case Mask::kHiddenTile: visible = r >= 128 && c <= pos; break;
+          case Mask::kNone:
+            break;
+          case Mask::kEmptyRows:
+            visible = r % 7 != 3 && c <= pos;
+            break;
+          case Mask::kGap:
+            visible = c <= pos && (c < 128 || c >= 384);
+            break;
+          case Mask::kHiddenTile:
+            visible = r >= 128 && c <= pos;
+            break;
         }
         maskf[n((r * t.cells) + c)] = visible ? value : -std::numeric_limits<float>::infinity();
       }
@@ -3669,16 +3696,16 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
     ggml_tensor* tk = ggml_permute(c(), tk0, 0, 2, 1, 3);
     ggml_tensor* tv0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, t.kv_heads, t.cells), v16);
     ggml_tensor* tv = ggml_permute(c(), tv0, 0, 2, 1, 3);
-    ggml_tensor* tm = t.mask == Mask::kNone
-                          ? nullptr
-                          : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, t.cells, mask_rows),
-                                  mask16);
+    ggml_tensor* tm =
+        t.mask == Mask::kNone
+            ? nullptr
+            : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, t.cells, mask_rows), mask16);
     const float scale = 1.0F / std::sqrt(static_cast<float>(d));
     ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
     ggml_prec_set_acc(node, GGML_PREC_F32);
     if (t.sinks)
-      ggml_flash_attn_ext_add_sinks(
-          node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, t.heads), sink));
+      ggml_flash_attn_ext_add_sinks(node,
+                                    Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, t.heads), sink));
     Place(node);
     for (ggml_tensor* view : {tq, tk, tv}) {
       view->data = view->view_src->data;
@@ -3697,8 +3724,8 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
     for (std::int64_t h = 0; h < t.heads; ++h) {
       const std::int64_t kvh = h / ratio;
       for (std::int64_t r = 0; r < t.rows; ++r) {
-        double max = t.sinks ? static_cast<double>(sink[n(h)])
-                             : -std::numeric_limits<double>::infinity();
+        double max =
+            t.sinks ? static_cast<double>(sink[n(h)]) : -std::numeric_limits<double>::infinity();
         for (std::int64_t cell = 0; cell < t.cells; ++cell) {
           const double m = t.mask == Mask::kNone ? 0.0 : maskd[n((r * t.cells) + cell)];
           if (m == -std::numeric_limits<double>::infinity()) {
@@ -4690,12 +4717,18 @@ TEST_F(GgmlExtOpsTest, GemmaLocalAttentionPreservesIndependentRingMasksAndPlansS
         auto* node = Place(ggml_flash_attn_ext(ctx, tq, tk, tv, tm, 1, 0, 0));
         ggml_prec_set_acc(node, GGML_PREC_F32);
         const bool vector = rows == 1 && sequences == 1;
-        EXPECT_EQ(kg::FlashAttnVec256Selected(launch(), node), vector);
-        const kg::GraphPlan graph{.steps = {{.operation = ir::Primitive(ir::Op::kAttention),
-                                             .implementation = vector ? kg::kFlashAttnVec256Name
-                                                                      : kg::kFlashAttnMmaGqa2Name,
-                                             .nodes = {node}}},
-                                  .regions = {}};
+        // The overall selector takes the vector kernel on Ada and newer only
+        // (fattn.cu FlashAttnVec256Selected); the kernel itself runs, and is
+        // checked below, wherever the test calls it.
+        EXPECT_EQ(kg::FlashAttnVec256Selected(launch(), node),
+                  vector && ComputeCapability() >= kAdaLovelace);
+        const bool selects_vec = vector && ComputeCapability() >= kAdaLovelace;
+        const kg::GraphPlan graph{
+            .steps = {{.operation = ir::Primitive(ir::Op::kAttention),
+                       .implementation =
+                           selects_vec ? kg::kFlashAttnVec256Name : kg::kFlashAttnMmaGqa2Name,
+                       .nodes = {node}}},
+            .regions = {}};
         const auto scratch = kg::PlanScratch(launch(), graph);
         ASSERT_TRUE(scratch.has_value());
         auto mma = kg::PlanFlashAttnMmaGqa2(launch(), node);
@@ -4828,11 +4861,13 @@ TEST_F(GgmlExtOpsTest, Gemma2SoftcapUsesFundedSpecializationsAndMatchesFp64) {
       if (sequences == 1) ASSERT_TRUE(kg::CheckFlashAttnVec256(node));
       ASSERT_TRUE(kg::CheckFlashAttnMmaGqa2(node));
       const bool is_vec = rows == 1 && sequences == 1;
-      EXPECT_EQ(kg::FlashAttnVec256Selected(launch(), node), is_vec);
+      EXPECT_EQ(kg::FlashAttnVec256Selected(launch(), node),
+                is_vec && ComputeCapability() >= kAdaLovelace);
+      const bool selects_vec = is_vec && ComputeCapability() >= kAdaLovelace;
       const kg::GraphPlan selected_graph{
           .steps = {{.operation = ir::Primitive(ir::Op::kAttention),
                      .implementation =
-                         is_vec ? kg::kFlashAttnVec256Name : kg::kFlashAttnMmaGqa2Name,
+                         selects_vec ? kg::kFlashAttnVec256Name : kg::kFlashAttnMmaGqa2Name,
                      .nodes = {node}}},
           .regions = {}};
       EXPECT_TRUE(kg::PlanScratch(launch(), selected_graph));

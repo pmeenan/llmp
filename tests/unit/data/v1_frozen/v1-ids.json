@@ -1,5 +1,6 @@
 {
  "artifacts": {
+  "86c33c0c49bdae66c9f9cfc1f689b03619176b6bf72858cc85c280597f6574dd": "86c33c0c49bdae66c9f9cfc1f689b03619176b6bf72858cc85c280597f6574dd",
   "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a": "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a",
   "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07": "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07",
   "3b4e4a8a8df0eb7022053ef0a87d2cd371243853b69b143defab17a31f0f54f0": "3b4e4a8a8df0eb7022053ef0a87d2cd371243853b69b143defab17a31f0f54f0",
@@ -85,6 +86,7 @@
  "image_note": "qwen-image is a v1 composition (llmp import of the diffusers pipeline, 2026-10-16): its key is the v0 composition's ID, and its components' keys their v0 artifacts'",
  "mlx_note": "qwen38-mlx, llama32-1b, qwen38-27b-q4_k_m (M3.5 F1), ornith-1.5-35b-a3b-q4_k_m (M3.5 F2), muse-glimmer-30b-q4_k_m (M3.5 F3), glm-4.7-flash-q8_0 (M3.5 F5), qwen38-27b-mtp-q4_0 (M3.5 P2a), qwen38-27b-dflash2-q4_0 (M3.5 P2b) qwen38-vision (M3.5 P3b-1b), clef-vision and clef-flash-vision (M3.5 P1c) phi35-q8_0 and commandr7b-q8_0 (M3.5 F9a), llama33-70b-awq, llama33-70b-gptq and llama33-70b-ct (M3.5 F11-4), have no v0 artifact: their keys are their own v1 IDs",
  "names": {
+  "86c33c0c49bdae66c9f9cfc1f689b03619176b6bf72858cc85c280597f6574dd": "gpt-oss-120b-mxfp4",
   "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a": "llama33-70b-awq",
   "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07": "llama33-70b-gptq",
   "3b4e4a8a8df0eb7022053ef0a87d2cd371243853b69b143defab17a31f0f54f0": "llama33-70b-ct",

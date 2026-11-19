@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-083: GgmlExtOps tests asserted GB10's device policy as if it were an invariant, so four failed on sm_86  (2026-11-19, status: fixed, slice TD1)
+
+Not a product bug on the workstation RTX 3080 Ti (sm_86, 80 SMs, cc 8.6).
+Four tests encoded GB10 (48 SMs, cc 12.1) facts: (1) D2R's Q2 kernels are
+GB10's alone (`MulMatIdQ2D2rFits`), so the lowering takes `mul_mat_id.mmq`
+elsewhere; (2, 3) `FlashAttnVec256Selected` takes the vector D256 kernel on Ada
+(cc 8.9) and newer only, so a one-row Gemma local attention is selected as the
+MMA kernel on sm_86 (the vector kernel itself still runs and passes); (4) the
+wide-tile case table's "groups change the order" check holds for the
+256x2,500 partial-tile case only under GB10's 48-SM stream-k partition (the
+bits are equal on 80 SMs; each arm is still within NMSE of FP64). The tests now
+derive the expectation from the device (compute capability, SM count).
+Lesson: a "selected X" or "bits differ" assertion is a device policy, not a
+quality gate; state which device it holds on.
+
 ## RE-082: ptxas contracts GGML's `rms_norm_f32` scale differently per architecture, so a bit-equal fused norm is arch-specific  (2026-11-18, status: worked-around, slice q38fused-sm86)
 
 Workstation RTX 3080 Ti (sm_86) against GB10 (sm_121a), GGML v0.9.0. In the

@@ -12,6 +12,8 @@
 // - RunFp8Gemm with `up` writes the bits of RunFp8Gemm over GGML's GLU
 //   output, and with `c` the bits of the product plus c added in F32 (the
 //   graph's separate add: one rounding);
+// - the epilogue's residual at 1,024 rows and up (the planner's band) is the
+//   product then the add, bit for byte;
 // - it refuses, writing nothing, a misaligned residual, a residual or up
 //   overlapping the output, a swapped or unknown GLU;
 // - the fused declarations (llmp.decode.fp8_glu_gemm and fp8_gemm_add)
@@ -394,6 +396,73 @@ TEST_F(Fp8GluTest, FusedGemmsAreTheSeparateOperations) {
     p.glu.kind = static_cast<ir::GluKind>(9);
     refused(p, "an unknown GLU");
     for (const float v : Get<float>(y, yn)) ASSERT_TRUE(std::isnan(v)) << "a refusal wrote y";
+  }
+}
+
+// The residual add in the epilogue (`fp8_gemm_add`, a stateless product_add:
+// no state, the weight, x and the residual in, y out) at the band the planner
+// gives it (kFp8FusedMinRows and up), against the same product written to
+// memory and then added in F32 (one rounding): bit-equal, XM4's property.
+TEST_F(Fp8GluTest, ProductAddInTheEpilogueIsTheProductThenTheAddAtTheFusedBand) {
+  if (Arch() != 121 || !fp8::Available()) GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  std::mt19937 rng(47);
+  struct Case {
+    std::uint64_t k, n, rows;
+  };
+  for (const Case cs : {Case{1024, 768, decode::kFp8FusedMinRows}, Case{2048, 512, 1536},
+                        Case{4096, 1024, 2051}, Case{5120, 256, 4096}}) {
+    SCOPED_TRACE(std::format("k {} n {} rows {}", cs.k, cs.n, cs.rows));
+    ASSERT_GE(cs.rows, decode::kFp8FusedMinRows);
+    DeviceWeight w;
+    w.format = format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                    .layout = Layout::kSplit,
+                                    .stacked = 1,
+                                    .shape = ir::ShapeOf({cs.k, cs.n})};
+    w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    w.format.params.fp8_inputs = true;
+    for (const auto& e : format::PartsOf(w.format).value().parts()) {
+      std::vector<std::uint8_t> bytes(e.bytes);
+      if (e.role == format::PartRole::kBlockScales) {
+        for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+          const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+          std::memcpy(bytes.data() + j, &v, 4);
+        }
+      } else {
+        for (auto& v : bytes) {
+          v = static_cast<std::uint8_t>(rng());
+          if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+        }
+      }
+      w.parts.push_back({.role = e.role, .address = Upload(bytes), .bytes = e.bytes});
+    }
+    const std::size_t yn = cs.n * cs.rows;
+    const float* x = Upload(Values(cs.k * cs.rows, rng));
+    const auto residual_host = Values(yn, rng);
+    const float* residual = Upload(residual_host);
+    const std::uint64_t need = decode::Fp8GemmScratch(cs.k, cs.n, cs.rows, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(need));
+    const auto poison = std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN());
+    auto* separate = Upload(poison);
+    auto* fused = Upload(poison);
+    for (const bool add : {false, true}) {
+      decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                        .outputs = cs.n,
+                        .x = x,
+                        .rows = cs.rows,
+                        .x_stride = cs.k,
+                        .y = add ? fused : separate,
+                        .y_stride = cs.n,
+                        .scratch = scratch,
+                        .scratch_bytes = need};
+      p.c = add ? residual : nullptr;
+      p.c_stride = cs.n;
+      const auto r = decode::RunFp8Gemm(p, nullptr);
+      ASSERT_TRUE(r.has_value()) << r.error();
+    }
+    auto want = Get<float>(separate, yn);
+    for (std::size_t i = 0; i < yn; ++i) want[i] += residual_host[i];
+    const auto got = Get<float>(fused, yn);
+    EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0) << "the epilogue's add differs";
   }
 }
 

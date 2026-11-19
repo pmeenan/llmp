@@ -217,14 +217,12 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       bands for unmeasured ratios (D256 by 3/4, D64 by 16, D128 by 5-7) and chunks below
       256 rows; FlashInfer (faster than FA2 at D128 on GB10, 92-96 TFLOP/s) as the next
       comparator.
-      Found beside XM2, not caused by it: on the workstation RTX 3080 Ti (sm_86) main's
-      `GgmlExtOpsTest.{WideTileProductsInColumnGroupsMatchTheReference,
-      RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch,
-      GemmaLocalAttentionPreservesIndependentRingMasksAndPlansScratch,
-      Gemma2SoftcapUsesFundedSpecializationsAndMatchesFp64}` fail (GB10 passes); and
-      `GptOssChat.HarmonyRendersAsTransformersDoesThroughTheInterpreter` skips because it
-      reads the staged gpt-oss GGUF; point it at the imported artifact (self-contained
-      artifacts, owner 2026-11-16).
+      Found beside XM2 and closed by TD1 (2026-11-19): four `GgmlExtOps` tests failed on the
+      workstation RTX 3080 Ti (sm_86) because they asserted GB10 device policy (D2R
+      selection, the vector D256 selector from Ada, a 48-SM split) as invariants; they now
+      derive it from the device ([RE-083](rough-edges.md)). `GptOssChat.Harmony...` reads
+      the published gpt-oss-120b artifact's kept GGUF header (pinned name
+      `gpt-oss-120b-mxfp4` in v1-ids.json), not the staged GGUF.
 - [ ] **XM3 idle gaps and graph coverage**: measure the idle time and launches between
       kernels per step (decode C1-C4, prefill) for each served family. Close the gaps with
       wider CUDA-graph capture of decode steps (including sampling and the drafter
@@ -259,6 +257,8 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       Launch creation, or re-evaluate `positioned` after the first run.
       (b) `Runtime::capturable` reads the plain bool `needs_zero_` and relies
       on Bind and Run sharing the device-driver thread, which nothing enforces.
+      (TD1 looked at (a): zeroing needs an owned, fenced job at Launch creation, which
+      the launch API does not give; left open.)
 - [~] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
       into the next product's input quantization, norm + conversion into product input
       staging, and residual add into the GEMM epilogue (`mul_mat_add`). Pattern-level,
@@ -269,8 +269,9 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       operations, from 1,024 rows (screen: 1.08-1.76x on six shapes). Qwen3.8-27B-FP8
       8K prefill 1.105x main (1,644 vs 1,488 tok/s; 0.748 of vLLM; busy 5,297 -> 4,865
       ms), decode unchanged. Open: GGUF GLU into `quantize_mmq_q8_1` (GGML patch),
-      norm + conversion into staging, the stateless FP8 `product_add` test, and
-      XM1's shared quantization.
+      norm + conversion into staging, and XM1's shared quantization. The fused
+      residual's bit-equality is now tested at 1,024 to 4,096 rows (TD1,
+      `Fp8GluTest.ProductAddInTheEpilogue...`).
 - [ ] **XM5 per-shape tile choice by measurement**: a measured table, or a short
       import-time or first-use screen, picks GEMM/GEMV tile and split per (device,
       encoding, shape, rows) for each product kernel family, replacing fixed heuristics;

@@ -5,7 +5,7 @@
 // Hugging Face transformers (tools/reference/gpt_oss_golden.py's
 // gpt_oss_harmony_golden.json: every corpus conversation with
 // reasoning_effort unset, low and high): the GGUF's own template text and
-// tokenizer (the staged ggml-org/gpt-oss-120b-GGUF), how ChatTemplate
+// tokenizer (the published gpt-oss-120b artifact's kept header), how ChatTemplate
 // chooses for it (interpreted, harmony's pinned stops and tool calls), each
 // rendering's text, and its IDs through the native tokenizer against
 // tokenizers' on the archived tokenizer.json. Label `models`.
@@ -30,8 +30,8 @@
 #include "support/golden.h"
 #include "tokenizer/gguf.h"
 #include "tokenizer/tokenizer.h"
-#include "staged_source.h"
 #include "tokenizer_fixtures.h"
+#include "v1_frozen.h"
 
 namespace {
 
@@ -41,7 +41,8 @@ namespace tok = llmp::tokenizer;
 using llmp::test_support::ConversationFrom;
 using llmp::test_support::Get;
 using llmp::test_support::LoadJson;
-using llmp::test_support::ModelsDir;
+using llmp::test_support::V1IdNamed;
+using llmp::test_support::V1Store;
 
 constexpr std::string_view kTemplateSha =
     "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146";
@@ -59,11 +60,11 @@ std::string Hex(std::string_view text) {
   return llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish());
 }
 
-// The GGUF's header, which holds its tokenizer and template (the first
-// 64 MiB; the tensors follow).
+// The artifact's kept GGUF header (meta/<stem>.kv.gguf: the source's keys and
+// no tensors), which holds its tokenizer and template.
 std::vector<std::byte> GgufPrefix(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
-  std::vector<std::byte> bytes(std::size_t{64} << 20U);
+  std::vector<std::byte> bytes(std::size_t{256} << 20U);
   in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
   bytes.resize(static_cast<std::size_t>(in.gcount()));
   return bytes;
@@ -73,10 +74,13 @@ TEST(GptOssChat, HarmonyRendersAsTransformersDoesThroughTheInterpreter) {
   auto golden =
       llmp::test_support::golden::LoadJson("m35-gpt-oss-120b", "gpt_oss_harmony_golden.json");
   ASSERT_TRUE(golden) << golden.error();
-  const auto gguf_path = std::filesystem::path(ModelsDir()) /
-                         "models/ggml-org/gpt-oss-120b-GGUF@238abdd2/gpt-oss-120b-MXFP4.gguf";
-  // No published artifact holds gpt-oss yet, so the GGUF header is read from the staged source.
-  LLMP_SKIP_UNLESS_STAGED(gguf_path);
+  // The published gpt-oss-120b artifact (self-contained: the template and
+  // tokenizer travel in its kept GGUF header, not the staged source).
+  const auto id = V1IdNamed("gpt-oss-120b-mxfp4");
+  ASSERT_TRUE(id) << "the pinned map names no gpt-oss-120b-mxfp4";
+  const auto gguf_path =
+      std::filesystem::path(V1Store()) / *id / "meta" / "gpt-oss-120b-MXFP4.kv.gguf";
+  ASSERT_TRUE(std::filesystem::exists(gguf_path)) << "no published artifact: " << gguf_path;
   const std::vector<std::byte> prefix = GgufPrefix(gguf_path);
   ASSERT_FALSE(prefix.empty()) << "unreadable " << gguf_path;
   auto gguf = tok::ReadGgufTokenizer(prefix);
