@@ -173,12 +173,12 @@ constexpr std::array kRoles{
     WeightRole{.name = "q_b"},
     WeightRole{.name = "kv_a"},
     WeightRole{.name = "kv_a_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
-    WeightRole{.name = "kv_b"},
+    WeightRole{.name = "kv_b", .import_transform = {.split_k = "k_b", .split_v = "v_b"}},
     WeightRole{.name = "output"},
     WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
-    WeightRole{.name = "k_b"},
-    WeightRole{.name = "v_b"},
+    WeightRole{.name = "k_b", .ordering_fold = "mla.kv_b_split"},
+    WeightRole{.name = "v_b", .ordering_fold = "mla.kv_b_split"},
 };
 
 struct Dims {

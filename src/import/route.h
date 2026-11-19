@@ -24,6 +24,16 @@ using PartSink =
     std::function<std::expected<void, Error>(std::uint64_t, std::span<const std::byte>)>;
 class PartRoutePlan;
 
+// A merged MLA kv_b (heads * (nope + v) rows of `lora` elements, each head's
+// nope K rows then its v V rows) read as the output of one split role
+// (`values` false: k_b, per head `lora` rows of `nope` elements; true: v_b,
+// per head `v` rows of `lora`), element size 2 or 4.
+struct KvbSplitGeometry {
+  std::uint64_t heads = 0, nope = 0, v = 0, lora = 0, element_bytes = 0;
+  bool values = false;
+  bool operator==(const KvbSplitGeometry&) const = default;
+};
+
 struct CsfExecution {
   std::shared_ptr<const std::vector<std::uint32_t>> exceptions{};
   std::uint64_t rows = 0;
@@ -80,6 +90,7 @@ class PartRouteExecution {
   std::uint64_t atom_blocks_ = 0;  // a scale-atom route's scales a row
   // A strided route's row bytes, output row stride and offset in a row.
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
+  std::optional<KvbSplitGeometry> kvb_{};
   std::unique_ptr<CsfExecution> csf_{};
   std::unique_ptr<AffineUnpackExecution> affine_unpack_{};
   std::span<std::byte> workspace_{};
@@ -127,6 +138,11 @@ class PartRoutePlan {
   // its sibling lanes cover the rest of the span.
   static std::expected<PartRoutePlan, Error> Strided(std::uint64_t rows, std::uint64_t row_bytes,
                                                      std::uint64_t stride, std::uint64_t lane);
+  // One of a merged kv_b's two split outputs (KvbSplitGeometry). The source
+  // is read whole by each of the pair (shares_source); k_b buffers one head's
+  // K rows and its transpose in the workspace (2 * nope * lora elements),
+  // v_b buffers nothing. Lossless: the elements move, none changes.
+  static std::expected<PartRoutePlan, Error> KvbSplit(const KvbSplitGeometry& geometry);
   // One 4-byte tensor scale written `count` times in a row: a routed-expert
   // table's one scalar scale gathered into its per-expert F32 vector (at
   // most 64 Ki experts).
@@ -148,6 +164,8 @@ class PartRoutePlan {
     return stride_ != 0 ? input_bytes_ / row_bytes_ * stride_ : output_bytes_;
   }
   std::uint64_t lane() const { return lane_; }
+  // A kv_b split route: its source also feeds the other output of the pair.
+  const std::optional<KvbSplitGeometry>& kvb_split() const { return kvb_; }
   // No allocation: caller owns/funds workspace and keeps it alive through
   // execution. A fold needs >=4 bytes and uses at most 64 KiB; a permuted
   // fold its input and output (4 * 16 KiB = 64 KiB); a scale-atom
@@ -177,6 +195,7 @@ class PartRoutePlan {
   std::uint64_t atom_blocks_ = 0;
   std::uint64_t repeat_ = 0;
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
+  std::optional<KvbSplitGeometry> kvb_{};
   bool is_csf_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
   bool csf_scale_atoms_ = false;

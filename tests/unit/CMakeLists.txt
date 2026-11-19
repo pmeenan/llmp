@@ -2248,6 +2248,9 @@ llmp_gtest(import_expert_relayout_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(import_parameter_folds_test import_parameter_folds_test.cc)
 target_link_libraries(import_parameter_folds_test PRIVATE llmp_import llmp_components llmp_spec)
 llmp_gtest(import_parameter_folds_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_executable(import_kv_b_split_test import_kv_b_split_test.cc)
+target_link_libraries(import_kv_b_split_test PRIVATE llmp_import llmp_components llmp_spec)
+llmp_gtest(import_kv_b_split_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # Import-time BF16 folds and complete multipart value-head permutations.
 add_executable(import_transforms_test import_transforms_test.cc)

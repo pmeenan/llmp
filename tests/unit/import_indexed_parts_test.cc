@@ -626,5 +626,69 @@ TEST(ImportIndexedPartsTest, TransposedPlanesShareOnlyWithTransposedPlanes) {
   EXPECT_TRUE(MaySharePayload(plain, halves));
 }
 
+// A merged kv_b's two split outputs read one source: each of the pair once
+// (a lone half would drop the other's rows), nothing else may share it.
+TEST(ImportIndexedPartsTest, KvbSplitPairSharesItsSource) {
+  constexpr std::uint64_t kHeads = 2, kNope = 3, kV = 4, kLora = 5;
+  const auto shape = [](std::initializer_list<std::uint64_t> ne) {
+    return *format::ShapeOf(std::span<const std::uint64_t>(ne.begin(), ne.size()));
+  };
+  const format::TensorFormat merged{.encoding = Encoding::kF16,
+                                    .layout = Layout::kDense,
+                                    .shape = shape({kLora, kHeads * (kNope + kV)})};
+  auto split = [&](bool values, std::uint32_t source) {
+    auto geometry = KvbSplitGeometry{.heads = kHeads,
+                                     .nope = kNope,
+                                     .v = kV,
+                                     .lora = kLora,
+                                     .element_bytes = 2,
+                                     .values = values};
+    auto format = merged;
+    format.shape = values ? shape({kLora, kV, kHeads}) : shape({kNope, kLora, kHeads});
+    return TensorAssembly{.name = values ? "v_b" : "k_b",
+                          .format = format,
+                          .parts = {{.part = PartRole::kData,
+                                     .kind = PartAssemblyKind::kKvbSplit,
+                                     .sources = {source}}},
+                          .kv_split = geometry};
+  };
+  Fixture f;
+  const auto source = f.Add("kv_b", merged, PartRole::kData, 5);
+  f.outputs = {split(false, source), split(true, source)};
+  auto plan = f.Build();
+  ASSERT_TRUE(plan) << plan.error().reason;
+  EXPECT_EQ(plan->members().size(), 2U);
+  EXPECT_EQ(plan->members()[0].extent, plan->members()[1].extent);
+  EXPECT_EQ(plan->route_workspace_bytes(), 2 * kNope * kLora * 2);
+  // A lone half, the same half twice and a mismatched geometry are refused.
+  f.outputs = {split(false, source)};
+  EXPECT_FALSE(f.Build());
+  f.outputs = {split(false, source), split(true, source)};
+  f.outputs[1].name = "k_b2";
+  f.outputs[1].kv_split->values = false;
+  f.outputs[1].format = f.outputs[0].format;
+  EXPECT_FALSE(f.Build());
+  f.outputs = {split(false, source), split(true, source)};
+  f.outputs[1].kv_split->v = kV + 1;
+  EXPECT_FALSE(f.Build());
+  // Halves that each fit the source but split its rows differently (nope 3 + v 4
+  // against nope 2 + v 5) are refused: only the pair's cross-check sees it.
+  f.outputs = {split(false, source), split(true, source)};
+  f.outputs[1].kv_split->nope = 2;
+  f.outputs[1].kv_split->v = 5;
+  f.outputs[1].format.shape = shape({kLora, 5, kHeads});
+  auto skewed = f.Build();
+  ASSERT_FALSE(skewed);
+  EXPECT_NE(skewed.error().reason.find("disagree"), std::string::npos) << skewed.error().reason;
+  // Another assembly of the same source is not allowed beside the pair.
+  f.outputs = {split(false, source), split(true, source),
+               TensorAssembly{.name = "copy",
+                              .format = merged,
+                              .parts = {{.part = PartRole::kData,
+                                         .kind = PartAssemblyKind::kCopy,
+                                         .sources = {source}}}}};
+  EXPECT_FALSE(f.Build());
+}
+
 }  // namespace
 }  // namespace llmp::import

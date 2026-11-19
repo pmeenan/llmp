@@ -377,8 +377,9 @@ struct SemanticCheck {
   std::uint64_t received = 0;
   base::Sha256 hash{};
 };
+// A Copy holds its route's cursor (a kv_b split's geometry included: 320).
 static_assert(format::PartList::kMax <= 4);
-static_assert(sizeof(Copy) <= 272 && sizeof(Destination) <= 64 && sizeof(SemanticCheck) <= 256);
+static_assert(sizeof(Copy) <= 320 && sizeof(Destination) <= 64 && sizeof(SemanticCheck) <= 256);
 struct Layout {
   std::uint64_t metadata_bytes = 0;
   std::vector<Group> groups{};
@@ -506,11 +507,17 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
   layout.copies.reserve(plan.members());
   const auto add = [&](std::uint32_t si, std::uint32_t ti, Extent extent, std::uint64_t destination,
                        const PartRoutePlan& route) -> std::expected<void, Error> {
-    if (si >= source.tensors.size() || ti >= tensors.size() || used[si]++ != 0 ||
+    // A kv_b split's pair (route.kvb_split) both read their one source: the
+    // first marks it used, the second only itself (bit 2 K, bit 4 V).
+    const auto& kvb = route.kvb_split();
+    const std::uint8_t pair = kvb ? (kvb->values ? 4U : 2U) : 0U;
+    if (si >= source.tensors.size() || ti >= tensors.size() ||
+        (kvb ? (used[si] & (pair | 1U)) != 0 : used[si] != 0) ||
         source.tensors[si].extent != extent || !valid_extent(extent) ||
         route.input_bytes() != extent.bytes ||
         (plan.parts && plan.parts->dispositions()[si].kind != SourceDispositionKind::kRouted))
       return Bad("part publication source identity or duplicate", Rule::kConfig);
+    used[si] |= pair != 0 ? pair : 1U;
     const auto parts = format::PartsOf(tensors[ti].format);
     const auto part = parts ? parts->Find(tensors[ti].part) : std::nullopt;
     if (!part || destination > part->bytes || route.span() > part->bytes - destination)
@@ -552,7 +559,8 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     }
     for (std::size_t i = 0; i < used.size(); ++i) {
       const auto kind = plan.parts->dispositions()[i].kind;
-      if (used[i] != (kind == SourceDispositionKind::kAuxiliary ? 0 : 1))
+      // 1, or 6: both halves of a kv_b split (their source's one use).
+      if (used[i] != (kind == SourceDispositionKind::kAuxiliary ? 0 : 1) && used[i] != 6)
         return std::unexpected(Error{.rule = Rule::kConfig,
                                      .reason = "part publication source disposition coverage",
                                      .kind = ItemKind::kTensor,

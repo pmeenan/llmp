@@ -1090,7 +1090,9 @@ plans, those that only change the tensor's layout between two
 `format::Layout`s of one format (NVFP4 scale atoms) are `relayout`
 records, and everything else is a `fold` record: whatever changes a
 tensor's meaning or which row or value means what (`(1 + w)`,
-`−exp(A_log)`, value-head tiling, a fused q/k projection split, and a
+`−exp(A_log)`, value-head tiling, a fused q/k projection split, a merged MLA
+`kv_b` stored as its `k_b` (each head's K block transposed) and `v_b` roles
+(`mla.kv_b_split`; dense matrices only), and a
 permutation of linear attention's heads, which keeps its layout and so
 cannot be a relayout). A spec synthesized from a v1 artifact without one
 (`spec::SourceOf`, then its mapping) lists, on the stage made of it, the

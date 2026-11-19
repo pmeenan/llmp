@@ -1,0 +1,25 @@
+{
+  "slice": "KVB: split merged MLA kv_b at import",
+  "written": "2026-11-19, before the A/B runs it governs",
+  "models": {
+    "m2": "Mistral Small 4 119B EXL3 2.03 bpw, artifact c6936380 (spark), the A/B model",
+    "m3_m4": "EXL3 3.03 / 4.03 (spark-b's store): imported and byte-verified where spark-b is free; not timed (the change is independent of the rate)"
+  },
+  "arms": {
+    "main": "refbuild of main 22bc161d (de090c96713dc708, spark-native) on the artifact main imported (merged kv_b)",
+    "new": "this tree's spark-native on the artifact this tree imported (k_b, v_b; same artifact ID, replacing)"
+  },
+  "runs": "run.sh ab m2 1,2,4 3 TAG: 3 alternated main/new pairs, a fresh runtime each (4 slots, 8,192 context, the artifact's pages dropped first); bench.py batch: decode of 128 tokens after a 1,024-token prompt at C1, C2, C4; solo greedy tokens recorded by each arm.",
+  "gate": {
+    "exactness": "the relayout moves elements only, so verify_split.py must find every new k_b/v_b byte equal to the old kv_b's elements and every other tensor byte-equal; the decode arithmetic is unchanged (the same F16 operand), so each arm's solo greedy tokens and per-position top logprobs must be identical",
+    "plan": "a --debug-plans chat on the new binary and new artifact has no kv_b/k_b Cont(Permute) in the decode plan; the old artifact on the same binary still has them (the merged path stays supported)",
+    "speed_feature": "speed-only change (rule 11): new median >= 1.05x main per cell, or a smaller gain with the arms' 3-run ranges disjoint and the changed stage (the 36 per-step k_b copies, 20 us each) measured >= 1.05x faster; no cell where new's median is below main's by more than main's own range with disjoint ranges",
+    "expected": "0.72 ms of a 20.0 ms C1 step (3.6%) if the copy is not hidden by overlap: about 1.03-1.04x at C1, less at C4 (a 34.95 ms step)"
+  },
+  "decision_tree": {
+    "all_pass": "land: record the per-cell numbers; replace the shared store's artifact with the new import",
+    "exact_fails": "a bug in the route or the engine's read of k_b: stop and debug, never loosen",
+    "gain_below_1.05_with_disjoint_ranges": "the paper-cut clause applies if the per-step copy time falls by >= 1.05x of its stage (census); record both levels and land",
+    "a_cell_slower": "the layout cannot be slower (same kernel on the same bytes): investigate the clocks/thermal first (RE-057), then the plan"
+  }
+}

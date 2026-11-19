@@ -83,6 +83,9 @@ std::expected<IndexedPartCost, Error> IndexedPartPlan::Bound(
     if (f.name.size() > kMaxNameBytes || f.path.native().size() > 4096)
       return std::unexpected(Bad("indexed source file name outside bound", Rule::kBounds));
   IndexedPartCost cost{};
+  std::uint64_t shared_members = 0;  // a kv_b split's second reader of its source
+  for (const auto& out : outputs)
+    if (out.kv_split && out.kv_split->values) ++shared_members;
   for (const auto& t : source.tensors)
     if (t.name.empty() || t.name.size() > kMaxNameBytes || !NoControlCharacters(t.name))
       return std::unexpected(Bad("indexed source name outside bound", Rule::kBounds));
@@ -92,7 +95,8 @@ std::expected<IndexedPartCost, Error> IndexedPartPlan::Bound(
       return std::unexpected(Bad("indexed output outside bound", Rule::kBounds));
     for (const auto& part : out.parts) {
       if (part.sources.empty() || part.sources.size() > source.tensors.size() ||
-          !Add(cost.members, part.sources.size()) || cost.members > source.tensors.size())
+          !Add(cost.members, part.sources.size()) ||
+          cost.members > source.tensors.size() + shared_members)
         return std::unexpected(Bad("indexed members outside bound", Rule::kBounds));
     }
   }
@@ -174,6 +178,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
     if (outputs[output_names[i - 1]].name == outputs[output_names[i]].name)
       return std::unexpected(Bad("duplicate indexed output name"));
   std::vector<std::uint8_t> used(tensors.size(), 0);
+  // A kv_b split's first half's geometry per source: the second must match it.
+  std::vector<std::optional<KvbSplitGeometry>> kv_first(tensors.size());
   plan.outputs_.reserve(outputs.size());
   plan.members_.reserve(static_cast<std::size_t>(bound->members));
   plan.physical_order_.reserve(static_cast<std::size_t>(bound->members));
@@ -216,9 +222,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         return std::unexpected(Bad("duplicate or unknown indexed output part"));
       seen[pi] = true;
       const auto kind = assembly.kind;
-      const bool single = kind == PartAssemblyKind::kCopy ||
-                          kind == PartAssemblyKind::kDenseReshape ||
-                          kind == PartAssemblyKind::kSharedTensorScale;
+      const bool single =
+          kind == PartAssemblyKind::kCopy || kind == PartAssemblyKind::kDenseReshape ||
+          kind == PartAssemblyKind::kSharedTensorScale || kind == PartAssemblyKind::kKvbSplit;
       const bool relaid = out.relayout_from.has_value();
       // A folded output's permutation reorders its source.
       auto unfolded = out.format;
@@ -280,6 +286,16 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                         out.format.layout != format::Layout::kDense ||
                         out.format.encoding != format::Encoding::kF32)))
         return std::unexpected(Bad("invalid indexed assembly transform"));
+      const bool kvb = kind == PartAssemblyKind::kKvbSplit;
+      if (kvb != out.kv_split.has_value() ||
+          (kvb && (out.permutation || out.fold || relaid || out.parts.size() != 1 ||
+                   assembly.part != format::PartRole::kData ||
+                   out.format.layout != format::Layout::kDense || out.format.shape.rank != 3 ||
+                   out.format.stacked != 1 || !IsFoldSourceEncoding(out.format.encoding))))
+        return std::unexpected(Bad("invalid indexed kv_b split"));
+      // Each of a split's pair reads the source once: bit 1 is any other use.
+      const std::uint8_t use =
+          kvb ? (out.kv_split->values ? std::uint8_t{4} : std::uint8_t{2}) : std::uint8_t{1};
       std::uint64_t destination = 0, rows = 0, ordinal = 0;
       // An interleaved table's row stride: a row's codes and its scales.
       std::optional<std::uint64_t> stride;
@@ -288,7 +304,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
       if (interleaved && (!stride || *stride == 0))
         return std::unexpected(Bad("invalid indexed row interleave"));
       for (auto si : assembly.sources) {
-        if (si >= tensors.size() || used[si] != 0 ||
+        if (si >= tensors.size() || (kvb ? (used[si] & (use | 1U)) != 0 : used[si] != 0) ||
             dispositions[si].kind != SourceDispositionKind::kRouted || dispositions[si].rule != 0)
           return std::unexpected(Bad("indexed source missing, repeated or excluded"));
         const auto& t = tensors[si];
@@ -369,6 +385,19 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                     (ordinal % 2 == 0 ? Add(rows, t.format.shape.ne[1])
                                       : tensors[assembly.sources[ordinal - 1]].format == t.format);
             break;
+          case PartAssemblyKind::kKvbSplit: {
+            const auto& g = *out.kv_split;
+            const std::uint64_t element = out.format.encoding == format::Encoding::kF32 ? 4U : 2U;
+            valid =
+                t.format.layout == format::Layout::kDense && t.format.stacked == 1 &&
+                t.format.shape.rank == 2 && t.format.encoding == out.format.encoding &&
+                g.element_bytes == element && t.format.shape.ne[0] == g.lora &&
+                t.format.shape.ne[1] == g.heads * (g.nope + g.v) &&
+                out.format.shape.ne[2] == g.heads &&
+                (g.values ? out.format.shape.ne[0] == g.lora && out.format.shape.ne[1] == g.v
+                          : out.format.shape.ne[0] == g.nope && out.format.shape.ne[1] == g.lora);
+            break;
+          }
           case PartAssemblyKind::kSharedTensorScale:
             valid = out.format.encoding == format::Encoding::kNvfp4 && out.format.shape.rank == 2 &&
                     t.format.shape.rank == 2 && out.format.stacked == 1 &&
@@ -405,7 +434,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         if (t.scalar_storage && out.permutation)
           return std::unexpected(Bad("a widened scale part under a head permutation"));
         auto route =
-            pack     ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
+            kvb      ? PartRoutePlan::KvbSplit(*out.kv_split)
+            : pack   ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
             : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
             : t.scalar_storage ? PartRoutePlan::Fold(t.scalar_fold.value_or(ScalarFold::kIdentity),
                                                      stored_elements, *t.scalar_storage)
@@ -424,7 +454,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           return p ? p->Find(t.part) : std::nullopt;
         }())
                                           : std::nullopt;
-        const std::uint64_t produced = t.affine_pack      ? (t_part ? t_part->bytes : 0U)
+        const std::uint64_t produced = kvb                ? (route ? route->output_bytes() : 0U)
+                                       : t.affine_pack    ? (t_part ? t_part->bytes : 0U)
                                        : is_csf           ? (matrix_rows * cols)
                                        : t.scalar_storage ? stored_elements * 4U
                                        : out.fold         ? (t.extent.bytes / elem_size) * 4U
@@ -442,7 +473,15 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                  .route = *route});
         // An interleaved pair's codes and scales share their rows' span.
         if (!interleaved || ordinal % 2 == 1) destination += span;
-        used[si] = 1;
+        if (kvb) {
+          auto& first = kv_first[si];
+          auto mine = *out.kv_split;
+          mine.values = false;
+          if (first && *first != mine)
+            return std::unexpected(Bad("kv_b split halves disagree on geometry"));
+          first = mine;
+        }
+        used[si] |= use;
         ++ordinal;
       }
       if (destination != (*out_parts)[pi].bytes ||
@@ -456,6 +495,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
   }
   for (std::size_t i = 0; i < dispositions.size(); ++i) {
     const auto& d = dispositions[i];
+    // A split source feeds both of its pair (a lone half drops the other's rows).
+    if (used[i] == 2 || used[i] == 4)
+      return std::unexpected(Bad("indexed kv_b split lacks its pair"));
     if ((d.kind == SourceDispositionKind::kRouted && (used[i] == 0 || d.rule != 0)) ||
         ((d.kind == SourceDispositionKind::kSemantic ||
           d.kind == SourceDispositionKind::kAuxiliary) &&

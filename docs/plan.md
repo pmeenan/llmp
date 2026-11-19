@@ -515,8 +515,15 @@ D1, D2 and T9 landed; details in the audit above):
       after 1,024 and C1 after 8,192 (Mistral Small 4 EXL3 2.03, Gemma 4 26B-A4B EXL3 4.10 and
       2.54; ranges disjoint, solo greedy tokens identical), and 0.954-1.040x of ExLlamaV3. Not built: a one-expert coop launch for the shared expert
       (ExLlamaV3's is slower than ours, 2.82 vs 2.68 ms a step) and o_proj as a GEMV (no win on
-      the GB10). **Open:** the MLA merged-`kv_b` k_b relayout runs every step (0.72 ms a step on
-      Mistral Small 4); the importer should split it into `split_kv_b` roles.
+      the GB10). The merged-`kv_b` k_b relayout it left (0.72 ms a step on Mistral Small 4) is KVB.
+- [x] **KVB** (2026-11-19) Split the merged MLA `kv_b` at import ([report](experiments/m35-kvb/README.md)):
+      a dense F16/BF16/F32 `kv_b` (Mistral Small 4's EXL3 and transformers forms) becomes the
+      `k_b` (K block transposed) and `v_b` roles by the role's declared transform
+      (`mla.kv_b_split` fold), so decode no longer rebuilds the transpose each step (the plan loses
+      36 steps and 72 `ggml.cont`). Byte-exact against the old artifacts (2.03, 3.03, 4.03);
+      decode on 2.03 after 1,024 tokens 1.02-1.03x at C1/C2/C4 over main (ranges disjoint), solo
+      greedy tokens identical, prefill neutral at 1,024 and 1.056x at 7,680, memory unchanged; the shared
+      store's three artifacts were replaced in place (IDs unchanged).
 - [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
       *Part landed (2026-11-16, [report](experiments/m35-d2f1c/README.md)):* the generic
       EXL3 source launched every decode product on the 16x16x128 tile (a cost-model tie);

@@ -2069,6 +2069,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 - **EXL3:** ExLlamaV3's exports pre-scale routed up projections by 1/128; the `mlp.None` [128]
   tensor maps to `ffn.moe` `expert_scale`, and the EXL3 dialect requires it.
 - **Attention:** the absorbed MLA at K 320 / V 256 runs the fused MMA path (slice MLA320).
+- **EXL3 `kv_b`:** the exports store one merged dense F16 `kv_b` per layer; the importer splits it
+  into `k_b` (each head's K block transposed) and `v_b`, recorded as the `mla.kv_b_split` fold, so
+  the artifacts carry `k_b`/`v_b` and the spec has `split_kv_b` true (slice KVB, [report](experiments/m35-kvb/README.md);
+  decode 1.02-1.03x at C1/C2/C4). Artifact IDs are unchanged (D-138); the content digest changed.
 - **Evidence ([report](experiments/m35-f8-mistral-small-4/README.md) sections 3-4):** teacher-forced
   scores pass bounds from each reference's own spread: llama.cpp v0.6.0 on Mistral's arithmetic arm,
   five geometries, short and depth, for both GGUFs; ExLlamaV3 v1.6.6 stock, four geometries, short,

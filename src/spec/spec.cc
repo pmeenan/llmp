@@ -50,6 +50,9 @@ constexpr std::array kFolds = {
     FoldInfo{.name = "gdn.value_heads_tiled",
              .meaning = "a gated delta rule's per-value-head tensors tiled to the value heads "
                         "(Qwen3.8; llama.cpp's converter)"},
+    FoldInfo{.name = "mla.kv_b_split",
+             .meaning = "a merged MLA kv_b stored as its k_b (each head's K block transposed) and "
+                        "v_b roles, the layout llama.cpp's converter writes (import/kv_b_split.h)"},
 };
 
 constexpr std::array<std::string_view, 6> kPipelines = {"llm",    "image",    "embedding",

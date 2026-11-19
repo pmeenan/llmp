@@ -193,6 +193,13 @@ struct ImportTransform {
   HeadAxis head_axis = HeadAxis::kNone;
   bool head_width = false;
   std::uint8_t leading_key_heads = 0;
+  // A merged per-head table (MLA's kv_b: each head's `nope` K rows then its
+  // V rows, one latent-wide row each) stored dense is split at import into
+  // the roles `split_k` (each head's K block transposed, latent by nope: the
+  // pre-transposed operand the absorbed form reads) and `split_v` (each
+  // head's V rows, the same bytes): import/kv_b_split.h. A role in a
+  // quantized encoding stays merged.
+  std::string_view split_k{}, split_v{};
 };
 
 struct WeightRole {

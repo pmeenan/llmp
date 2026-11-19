@@ -61,7 +61,11 @@ enum class PartAssemblyKind : std::uint8_t {
   // kSplit): sources are pairs, a block's codes then its block scales, each
   // row's codes and scales side by side in the output (PartRoutePlan::
   // Strided); the blocks' rows in order. Its tensor scale is shared.
-  kInterleavedRows
+  kInterleavedRows,
+  // One of a merged MLA kv_b's two split outputs (TensorAssembly::kv_split):
+  // one dense source, which its pair (the output of the other kind) reads
+  // too. The one assembly kind a source may feed twice.
+  kKvbSplit
 };
 enum class SourceDispositionKind : std::uint8_t { kRouted, kSemantic, kAuxiliary };
 struct SourceDisposition {
@@ -100,6 +104,9 @@ struct TensorAssembly {
   // A routed expert table may keep its packed layout while moving each
   // matrix's scalar into a separately bound F32 projection-scale vector.
   bool separate_tensor_scale = false;
+  // A kKvbSplit assembly's geometry (and which of the pair it is); the
+  // output's format is the split role's, shape and all.
+  std::optional<KvbSplitGeometry> kv_split{};
   // Set when a 3D tensor binds a non-expert role (e.g. a 3D convolution kernel).
   bool non_expert_3d = false;
 };

@@ -26,6 +26,7 @@
 #include "import/expert_relayout.h"
 #include "import/files.h"
 #include "import/image_pipeline.h"
+#include "import/kv_b_split.h"
 #include "import/parameter_folds.h"
 #include "import/readers/gguf.h"
 #include "import/sampling_defaults.h"
@@ -2480,6 +2481,36 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     // to F32 once here (D-108's small folds), never at every step.
     auto widened = WidenUndeclaredParameters(own_stage(), plan.source_.tensors, outputs);
     if (!widened) return std::unexpected(widened.error());
+    // A merged kv_b a component's role splits (kv_b_split.h): the split
+    // roles' tensors are the rule's own names for the same layer.
+    if (assembled) {
+      auto split = SplitMergedKvB(
+          own_stage(), plan.source_.tensors,
+          [&](std::string_view merged, std::string_view role) -> std::optional<std::string> {
+            const spec::TensorRule* from = nullptr;
+            for (const auto& r : table.tensors)
+              if (r.experts == false && nd::Match(r.pattern, merged, cost->layers)) {
+                from = &r;
+                break;
+              }
+            if (from == nullptr) return std::nullopt;
+            const auto layer = nd::Match(from->pattern, merged, cost->layers)->digits;
+            for (const auto& r : table.tensors) {
+              if (r.role != role || r.slot != from->slot || r.part != from->part) continue;
+              std::string name(r.pattern);
+              const auto at = name.find(spec::kLayerField);
+              if (at != std::string::npos) name.replace(at, spec::kLayerField.size(), layer);
+              return name;
+            }
+            return std::nullopt;
+          },
+          outputs);
+      if (!split) return std::unexpected(split.error());
+      if (!split->empty()) {
+        plan.canonical_.folds.emplace_back("mla.kv_b_split");
+        plan.planned_folds_.push_back({"mla.kv_b_split", std::move(*split)});
+      }
+    }
     if (!assembled)
       for (const std::uint32_t oi : *widened) {
         plan.canonical_.tensors[oi].format = outputs[oi].format;

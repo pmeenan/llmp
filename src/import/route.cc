@@ -137,6 +137,26 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Strided(std::uint64_t rows,
   out.lane_ = lane;
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::KvbSplit(const KvbSplitGeometry& g) {
+  constexpr std::uint64_t kLimit = std::uint64_t{1} << 40;
+  if (g.heads == 0 || g.nope == 0 || g.v == 0 || g.lora == 0 ||
+      (g.element_bytes != 2 && g.element_bytes != 4) || g.heads > kLimit || g.nope > kLimit ||
+      g.v > kLimit || g.lora > kLimit)
+    return Bad("a kv_b split needs heads, widths and a 2 or 4 byte element");
+  // heads * (nope + v) * lora * element_bytes, each factor below 2^40 but
+  // checked in turn.
+  std::uint64_t rows = g.nope + g.v, bytes = 0;
+  if (__builtin_mul_overflow(g.heads, rows, &rows) ||
+      __builtin_mul_overflow(rows, g.lora, &bytes) ||
+      __builtin_mul_overflow(bytes, g.element_bytes, &bytes))
+    return Bad("a kv_b split's size overflows");
+  PartRoutePlan out;
+  out.input_bytes_ = bytes;
+  out.output_bytes_ = bytes / (g.nope + g.v) * (g.values ? g.v : g.nope);
+  out.row_bytes_ = g.lora * g.element_bytes;
+  out.kvb_ = g;
+  return out;
+}
 std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(CsfCodec codec, std::uint64_t rows,
                                                        std::uint64_t cols, bool scale_atoms,
                                                        std::vector<std::uint32_t> exceptions) {
@@ -371,6 +391,7 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
     const std::uint64_t step_out = step_rows * csf_cols_;
     return csf_scale_atoms_ ? (step_in + 2 * step_out) : (step_in + step_out);
   }
+  if (kvb_) return kvb_->values ? 0 : 2 * kvb_->nope * row_bytes_;
   if (atom_blocks_ != 0)
     return (permutation_ ? input_bytes_ : format::kScaleAtomRows * atom_blocks_) +
            format::kScaleAtomRows * atom_blocks_;
@@ -388,7 +409,10 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     return Bad("permuted fold workspace was not provided");
   if (atom_blocks_ != 0 && workspace.size() < workspace_bytes())
     return Bad("scale-atom route workspace was not provided");
+  if (kvb_ && workspace.size() < workspace_bytes())
+    return Bad("kv_b split route workspace was not provided");
   PartRouteExecution out;
+  out.kvb_ = kvb_;
   out.input_bytes_ = input_bytes_;
   out.output_bytes_ = output_bytes_;
   out.permutation_ = permutation_;
@@ -414,6 +438,8 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
         csf_codec_ == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf_cols_ / 2) : 16 + 16 * (csf_cols_ / 8);
     out.csf_->step_in = (out.csf_->step_rows / 16) * tile_bytes;
     out.csf_->step_out = out.csf_->step_rows * csf_cols_;
+    out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
+  } else if (kvb_) {
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
   } else {
     if (fold_) out.workspace_ = workspace.first(std::min<std::size_t>(workspace.size(), 65536));
@@ -446,6 +472,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   row_bytes_ = other.row_bytes_;
   stride_ = other.stride_;
   lane_ = other.lane_;
+  kvb_ = other.kvb_;
   csf_ = std::move(other.csf_);
   affine_unpack_ = std::move(other.affine_unpack_);
   workspace_ = other.workspace_;
@@ -917,6 +944,43 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       csf.buffered_in = 0;
     }
 
+    complete = true;
+    return {};
+  }
+  if (kvb_) {
+    // Rows arrive in order: a head's `nope` K rows, then its `v` V rows.
+    const auto& g = *kvb_;
+    const std::uint64_t per_head = g.nope + g.v;
+    const std::uint64_t k_block = g.nope * row_bytes_;
+    while (!input.empty()) {
+      const auto row = received_ / row_bytes_, at = received_ % row_bytes_;
+      const auto head = row / per_head, in_head = row % per_head;
+      const auto count =
+          static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), row_bytes_ - at));
+      const bool is_k = in_head < g.nope;
+      if (g.values && !is_k) {
+        if (auto ok = emit(((head * g.v) + in_head - g.nope) * row_bytes_ + at, input.first(count));
+            !ok)
+          return ok;
+        acknowledged_ += count;
+      } else if (!g.values && is_k) {
+        std::memcpy(workspace_.data() + (in_head * row_bytes_) + at, input.data(), count);
+        if (in_head + 1 == g.nope && at + count == row_bytes_) {
+          // The head's K block [nope][lora] becomes [lora][nope].
+          const auto* in = workspace_.data();
+          auto* out = workspace_.data() + k_block;
+          const std::uint64_t e = g.element_bytes;
+          for (std::uint64_t n = 0; n < g.nope; ++n)
+            for (std::uint64_t l = 0; l < g.lora; ++l)
+              std::memcpy(out + ((l * g.nope) + n) * e, in + ((n * g.lora) + l) * e, e);
+          if (auto ok = emit(head * k_block, std::span<const std::byte>(out, k_block)); !ok)
+            return ok;
+          acknowledged_ += k_block;
+        }
+      }
+      received_ += count;
+      input = input.subspan(count);
+    }
     complete = true;
     return {};
   }

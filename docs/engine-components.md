@@ -2076,8 +2076,8 @@ reciprocal square root) and constants, tried in order per layer type,
 ratio rules deriving parameters from two keys (`ParamRule::FromRatio` and
 `FromOrRatio` over `numerator_key` and `divisor_key`),
 requirements on source values, and folds from a fixed catalog
-(`norm.plus_one`, `ssm.a_neg_exp`, `gdn.value_heads_tiled`) asserted per
-source container; a stage's folds are its source container's with the
+(`norm.plus_one`, `ssm.a_neg_exp`, `gdn.value_heads_tiled`, and the importer's
+`mla.kv_b_split`, below) asserted per source container; a stage's folds are its source container's with the
 folds its importer recorded (`Source::folds`). Mappings are validated like untrusted input.
 Synthesis binds every source tensor to exactly one rule and every
 required role to a tensor, and resolves every parameter. The native
@@ -2785,6 +2785,25 @@ Native C++, part of the distribution; no Python (D-109).
   records and the importer's identity in the manifest, compositions of
   version 1 that may carry a model's spec; the groups, chunks and page-in
   are v0's, and the reader takes both versions.
+- **Merged MLA `kv_b` split at import** (slice KVB,
+  [report](experiments/m35-kvb/README.md)). A checkpoint that stores one
+  `kv_b` (HF `kv_b_proj`; Mistral Small 4's transformers and EXL3 forms:
+  each head's `nope` K rows then its `v` V rows, a latent-wide row each) has
+  it stored as the `k_b` and `v_b` roles GGUF checkpoints already use, by
+  the role's declared transform (`ImportTransform::split_k`/`split_v` on
+  `attention.mla`'s `kv_b`, never by architecture): `v_b` is each head's V
+  rows, `k_b` each head's K block transposed (latent by nope), which the
+  absorbed form reads as it is instead of rebuilding with a `Cont(Permute)`
+  every decode step. Only a whole dense F16/BF16/F32 matrix of one copied
+  source qualifies (`import/kv_b_split.h`; a block-quantized `kv_b` cannot
+  be transposed on block boundaries and keeps the merged role, the whole
+  stage with it). It is a lossless move of elements (`PartRoutePlan::
+  KvbSplit`, one head's K block buffered at a time; the two outputs read one
+  source, `PartAssemblyKind::kKvbSplit`), recorded as the stage's
+  `mla.kv_b_split` fold over every `k_b` and `v_b` tensor (the roles'
+  `ordering_fold`); GGUF checkpoints, which store the split roles, record
+  nothing. The mapping re-reads the canonical tensors afterwards, so the
+  spec binds `k_b`/`v_b` and `split_kv_b` is true.
 - **Admission.** <a id="admitting-a-checkpoint"></a>The runtime admits any
   format-v1 artifact or composition of a supported architecture directly from
   its stored `spec.json`, its native tensor inventory, and its architecture's

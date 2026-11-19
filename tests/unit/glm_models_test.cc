@@ -201,5 +201,41 @@ TEST(GlmGgufModelsTest, TrailingNextnBlockIsLeftOutOfTheTrunk) {
   EXPECT_EQ(refused.error().item, stray_item);
 }
 
+// The merged MLA kv_b of turboderp's Mistral Small 4 EXL3 exports (dense F16) is
+// split at import (import/kv_b_split.h): the synthesized spec binds k_b/v_b with
+// `split_kv_b` true, the stored fold lists `mla.kv_b_split`, and the spec
+// validates against the canonical tensors (no merged kv_b remains).
+TEST(MistralExl3KvbSplitModelsTest, NormalizedSpecBindsTheSplitPairAndRecordsItsFold) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/turboderp/"
+      "Mistral-Small-4-119B-2603-exl3@2a11afcd95023bbe7e840cfe9978e85d6526c6d1";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+  auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  auto bound = NormalizationBound(*checkpoint);
+  ASSERT_TRUE(bound) << bound.error().ToString();
+  auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+  auto valid = components::ValidateSpec(plan->spec(), tables);
+  ASSERT_TRUE(valid) << valid.error();
+  const auto& stage = plan->spec().stages.at(0);
+  EXPECT_TRUE(std::ranges::find(stage.folds, "mla.kv_b_split") != stage.folds.end());
+  EXPECT_TRUE(std::ranges::find(plan->canonical().folds, "mla.kv_b_split") !=
+              plan->canonical().folds.end());
+  std::size_t mla = 0;
+  for (const auto& layer : stage.layers)
+    for (const auto& c : layer.components) {
+      if (c.kind != "attention.mla") continue;
+      ++mla;
+      EXPECT_TRUE(std::get<bool>(Must(c, "split_kv_b").value));
+      for (const auto& w : c.weights) EXPECT_NE(w.role, "kv_b");
+    }
+  EXPECT_GT(mla, 0U);
+  for (const auto& t : plan->canonical().tensors)
+    EXPECT_EQ(t.name.find("kv_b"), std::string::npos) << t.name;
+}
+
 }  // namespace
 }  // namespace llmp::import

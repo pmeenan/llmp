@@ -1220,5 +1220,53 @@ TEST(ImportRouteTest, TransposePlanesAndBroadcastRefuseHostileGeometryAndTranspo
         }
   }
 }
+// A merged kv_b (heads x [nope K rows, v V rows] of lora elements) split into
+// k_b (each head's K block transposed, lora x nope) and v_b (each head's V
+// rows): the elements only move, for 2- and 4-byte elements and any chunking.
+TEST(ImportRouteTest, KvbSplitTransposesKAndSlicesV) {
+  constexpr std::uint64_t kHeads = 3, kNope = 4, kV = 5, kLora = 6;
+  for (const std::uint64_t element : {2U, 4U}) {
+    std::vector<std::byte> source(kHeads * (kNope + kV) * kLora * element);
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::byte>(i * 7 + 3);
+    const auto at = [&](std::uint64_t row, std::uint64_t l) {
+      return std::span(source).subspan((row * kLora + l) * element, element);
+    };
+    std::vector<std::byte> k_expected(kHeads * kNope * kLora * element),
+        v_expected(kHeads * kV * kLora * element);
+    for (std::uint64_t h = 0; h < kHeads; ++h)
+      for (std::uint64_t l = 0; l < kLora; ++l) {
+        for (std::uint64_t n = 0; n < kNope; ++n)
+          std::ranges::copy(at(h * (kNope + kV) + n, l),
+                            k_expected.begin() + static_cast<std::ptrdiff_t>(
+                                                     (((h * kLora + l) * kNope) + n) * element));
+        for (std::uint64_t v = 0; v < kV; ++v)
+          std::ranges::copy(at(h * (kNope + kV) + kNope + v, l),
+                            v_expected.begin() + static_cast<std::ptrdiff_t>(
+                                                     (((h * kV + v) * kLora) + l) * element));
+      }
+    for (const bool values : {false, true}) {
+      auto plan = PartRoutePlan::KvbSplit({.heads = kHeads,
+                                           .nope = kNope,
+                                           .v = kV,
+                                           .lora = kLora,
+                                           .element_bytes = element,
+                                           .values = values});
+      ASSERT_TRUE(plan);
+      EXPECT_EQ(plan->input_bytes(), source.size());
+      EXPECT_EQ(plan->output_bytes(), (values ? v_expected : k_expected).size());
+      EXPECT_TRUE(plan->kvb_split());
+      std::vector<std::byte> workspace(static_cast<std::size_t>(plan->workspace_bytes()));
+      EXPECT_EQ(plan->workspace_bytes(), values ? 0U : 2 * kNope * kLora * element);
+      for (const std::size_t chunk : {1U, 5U, 12U, 4096U})
+        Check(*plan, source, values ? v_expected : k_expected, chunk, workspace);
+      if (!values) EXPECT_FALSE(plan->Start(std::span(workspace).first(workspace.size() - 1)));
+    }
+  }
+  EXPECT_FALSE(
+      PartRoutePlan::KvbSplit({.heads = 0, .nope = 4, .v = 5, .lora = 6, .element_bytes = 2}));
+  EXPECT_FALSE(
+      PartRoutePlan::KvbSplit({.heads = 1, .nope = 4, .v = 5, .lora = 6, .element_bytes = 1}));
+}
+
 }  // namespace
 }  // namespace llmp::import
