@@ -1,0 +1,19 @@
+{
+  "slice": "Q35-C7",
+  "written": "2026-11-18, after the per-op censuses (job q35c7-census1, spark-b) and before the gate run",
+  "census_finding": "ExLlamaV3 v1.6.6 at C4 (torch.profiler, 10 decode steps, eager modules in graphs): products 57.8 ms + 6-bit head 4.1 ms a step against native 57.4 + 4.0 + 0.7 GEMV; its GDN recurrence 1.72 ms (FP16 state, Cache(recurrent_dtype) default half) against native 4.39 (F32 state); its norms 0.50 ms (F16 output) against native 0.74 norm + 0.73 F32-to-F16 conversion.",
+  "lever": "llmp.rms_norm_mul_f16: lowering pairs ggml.rms_norm_mul.fused with the ggml.convert of its F32 rows that the next step runs (trellis_products' input staging) into one launch writing both results with each recipe's bits (qwen38_fused_test NormMulF16*: bit-equal F32 rows and RN F16 rows on sm_86 and GB10).",
+  "quality": "bits unchanged (bit-equal F32 and F16 rows against both recipes), so no same-format re-gate; F17's quality results stand",
+  "gate": {
+    "keys": ["q38-27b-exl3-4", "q38-27b-exl3-3"],
+    "arms": "candidate (this tree's spark-native llmp-runtime), main (refbuild of 1e8611e9) and ExLlamaV3 v1.6.6 (exl3_speed.py at concurrency 1, 2, 4, depth 1,024, gen 128, median of 3 repeats a call)",
+    "method": "gate.sh: 3 rounds per key, the three arms' order rotated by round, the arm's files dropped from the page cache first; spark-b, spark-job --gpu; staged checkpoints",
+    "bound_c4": "candidate C4 median >= 0.909 x ExLlamaV3 C4 median (D-085)",
+    "paper_cut": "the lever's own part (norm + conversion, ms a step in the native census) >= 1.05x faster, and no candidate C1/C2/C4 median below main's minimum of its 3 rounds by more than main's own range; otherwise the pairing is not kept",
+    "decision_tree": {
+      "a key meets 0.909 and no regression": "record it as meeting the C4 line; plan.md, model-support.md evidence",
+      "a key below 0.909, no regression": "keep the lever under the paper-cut rule, record the remaining per-op gap (the FP16-state recurrence is ExLlamaV3's next 2.7 ms) as the open item",
+      "a regression beyond main's range": "drop the pairing (lowering keeps the two recipes)"
+    }
+  }
+}

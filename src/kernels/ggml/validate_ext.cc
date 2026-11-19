@@ -1797,4 +1797,41 @@ std::expected<void, KernelFailure> CheckFlashAttnMma128(const ggml_tensor* node)
   return {};
 }
 
+bool RmsNormMulF16Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* copy) {
+  if (norm == nullptr || mul == nullptr || copy == nullptr || norm->op != GGML_OP_RMS_NORM ||
+      mul->op != GGML_OP_MUL || copy->op != GGML_OP_CPY || copy->src[0] != mul ||
+      (mul->src[0] != norm && mul->src[1] != norm))
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  const ggml_tensor* half = copy->src[1];
+  // Rows of x, a [width] weight shared by every row, packed F32 product rows
+  // and packed F16 rows of the same shape.
+  return x != nullptr && weight != nullptr && half != nullptr && x->type == GGML_TYPE_F32 &&
+         weight->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+         half->type == GGML_TYPE_F16 && ggml_is_contiguous(half) && ggml_is_contiguous(mul) &&
+         ggml_are_same_shape(half, mul) && ggml_are_same_shape(mul, norm) &&
+         x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0 && x->ne[2] == 1 &&
+         x->ne[3] == 1 && x->ne[1] >= 1 && x->ne[1] <= INT32_MAX && x->ne[0] >= 1 &&
+         x->ne[0] <= INT32_MAX - 1024 && weight->ne[0] == x->ne[0] &&
+         ggml_nelements(weight) == weight->ne[0] && weight->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulF16(const ggml_tensor* norm,
+                                                      const ggml_tensor* mul,
+                                                      const ggml_tensor* copy) {
+  if (auto checked = CheckRmsNormMul(norm, mul); !checked) return checked;
+  if (auto checked = CheckConvert(copy); !checked) return checked;
+  if (!RmsNormMulF16Pairs(norm, mul, copy))
+    return Rejected("llmp.rms_norm_mul_f16 converts packed 2-D norm rows times a row weight");
+  // Each block writes its F16 row while others still read theirs: the F16
+  // rows share no byte with any operand.
+  const ggml_tensor* half = copy->src[1];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(half, norm->src[0]) || detail::Overlap(half, weight) ||
+      detail::Overlap(half, mul))
+    return Rejected("llmp.rms_norm_mul_f16's F16 rows overlap an operand");
+  return {};
+}
+
 }  // namespace llmp::kernels::ggml

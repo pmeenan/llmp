@@ -2526,6 +2526,60 @@ TEST(GgmlLowerTest, FusedExpansionWaitsForComputedNormScale) {
   }
 }
 
+// A fused norm whose product the next step converts to F16 lowers to one
+// llmp.rms_norm_mul_f16 step over [norm, mul, cpy]; a conversion of anything
+// else stays its own step beside the fused norm.
+TEST(GgmlLowerTest, FusedNormPairsWithTheConversionOfItsProductOnly) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  for (const bool of_product : {true, false}) {
+    SCOPED_TRACE(of_product);
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({896, 4})));
+    const auto weight = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({896})));
+    const auto product = b.Mul(b.RmsNorm(x, 1.0e-6F), weight);
+    if (of_product) {
+      b.Output(b.Convert(product, Encoding::kF16));
+    } else {
+      b.Output(product);
+      b.Output(b.Convert(x, Encoding::kF16));
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+    co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+    for (const auto tensor : {x, weight})
+      step.inputs.push_back({.tensor = tensor, .kind = co::InputKind::kFeatures});
+    const std::vector<ir::TensorId> staged{x, weight};
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {},
+                         {.staged = staged, .written = &kg::WrittenBytes});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    ASSERT_EQ(plan->steps.size(), 2U);
+    const pl::StepShape shape{};
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    const auto& steps = lowered->plan.steps;
+    const auto named = [&](std::string_view name) {
+      return std::ranges::count(steps, name, &kg::PlanStep::implementation);
+    };
+    if (!of_product) {
+      EXPECT_EQ(named(kg::kRmsNormMulF16Name), 0);
+      EXPECT_EQ(named(kg::kRmsNormMulFused), 1);
+      EXPECT_EQ(named("ggml.convert"), 1);
+      continue;
+    }
+    ASSERT_EQ(steps.size(), 1U);
+    const auto& paired = steps[0];
+    EXPECT_EQ(paired.implementation, kg::kRmsNormMulF16Name);
+    EXPECT_EQ(paired.operation, llmp::ir::Primitive(llmp::ir::Op::kConvert));
+    ASSERT_EQ(paired.nodes.size(), 3U);
+    EXPECT_EQ(paired.nodes[0]->op, GGML_OP_RMS_NORM);
+    EXPECT_EQ(paired.nodes[1]->op, GGML_OP_MUL);
+    EXPECT_EQ(paired.nodes[2]->op, GGML_OP_CPY);
+    EXPECT_EQ(paired.nodes[2]->src[0], paired.nodes[1]);
+  }
+}
+
 // Source logarithmic BF16 parameters stay external weight leaves. Their
 // F32 cast and scalar arithmetic have ordinary paid activation placements.
 TEST(GgmlLowerTest, Bf16LogParameterHasTransientPlacementAndStrictLowering) {

@@ -1848,6 +1848,19 @@ tail at 256-cell granularity while the live window at position 1,024 + g is [g, 
   1.02-1.07x on down, about 2 ms a step); the norm converts (1.2 ms); product graphs (1.3 ms).
   [Report](experiments/m35-d2f1e/README.md)
 
+### The norm writes the trellis product's F16 input — 2026-11-18 (Q35-C7)
+
+Lowering joins a `ggml.rms_norm_mul.fused` step and the `ggml.convert` of its F32 rows that
+follows it (trellis_products' input staging) into one launch, `llmp.rms_norm_mul_f16`, which
+writes both the F32 rows (GGML's reduction order) and their RN F16 copy, bit for bit the pair's.
+It never joins across lanes, lane regions or the prologue's edge. On Qwen3.8-27B EXL3 4.0 at C4
+the 129 pairs a step take 0.62 ms instead of 1.48 (2.38x), but the step does not move:
+candidate/main 0.995-1.003 at C1/C2/C4 on EXL3 4.0 and 3.0 (3 rounds each). The conversion it removes ran under the next product's programmatic launch, so
+little of it was on the critical path. ExLlamaV3's census puts the real difference elsewhere:
+its GDN state is FP16 (recurrence 1.7 against 4.4 ms a step; F32 state is bandwidth-bound at
+1.2 GB a step) and, on 3.0, its K2 products run as multi-GEMMs where native runs the upstream
+GEMV (2.9 ms). [Report](experiments/m35-q35c7/README.md)
+
 ### Expanded multi-head MLA prefill, chosen by measured cost — 2026-11-18 (MLA-MHA)
 
 `attention.mla` prefills a prompt segment in the expanded form (kv_b over the read cells' latents

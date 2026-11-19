@@ -86,6 +86,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 
 #include "ggml.h"
 #include "kernels/ggml/tensors.h"
@@ -580,6 +581,20 @@ std::expected<void, KernelFailure> RunGdnOwnersConv(LaunchContext& launch, ggml_
 std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.rms_norm_mul_f16: the nodes of ggml.rms_norm_mul.fused (norm, mul) and
+// the ggml.convert of the mul's F32 rows to F16 (copy) that follows it, one
+// launch writing both the mul's F32 rows and the copy's F16 destination with
+// each recipe's bits (lowering's EmitSchedule pairs them).
+// RmsNormMulF16Pairs is the descriptors' test (lowering, before binding);
+// CheckRmsNormMulF16 adds both recipes' bound checks and disjoint F16 rows.
+bool RmsNormMulF16Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* copy);
+std::expected<void, KernelFailure> CheckRmsNormMulF16(const ggml_tensor* norm,
+                                                      const ggml_tensor* mul,
+                                                      const ggml_tensor* copy);
+std::expected<void, KernelFailure> RunRmsNormMulF16(LaunchContext& launch, ggml_tensor* norm,
+                                                    ggml_tensor* mul, ggml_tensor* copy);
+inline constexpr std::string_view kRmsNormMulF16Name = "llmp.rms_norm_mul_f16";
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);

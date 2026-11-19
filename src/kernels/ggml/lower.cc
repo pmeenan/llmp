@@ -3991,6 +3991,28 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kRmsNormMulUnfused, std::move(want), origins); !e) return e;
       continue;
     }
+    // A fused norm whose F32 rows the next step converts to F16 (a trellis
+    // product's input staging, planner trellis_products): one launch writes
+    // both results with each recipe's bits (llmp.rms_norm_mul_f16). Never
+    // across the prologue's edge, which a joined step would be refused for,
+    // nor a lane region's: joined into a region, the norm would run beside
+    // other lanes' steps that read its product or rewrite its input.
+    const auto region_of = [&](std::size_t k) {
+      return std::ranges::find_if(
+          plan_.regions, [k](const planner::Region& r) { return r.first <= k && k <= r.last; });
+    };
+    if (impl.name == kRmsNormMulFused && want.size() == 2 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == "ggml.convert" &&
+        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
+        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
+        region_of(i) == region_of(i + 1) &&
+        RmsNormMulF16Pairs(want[0], want[1], wanted[i + 1][0])) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      if (auto e = emit(kRmsNormMulF16Name, std::move(want), origins); !e) return e;
+      continue;
+    }
     if (impl.name == kDsv4CombineName && want.size() == 2 && i + 1 < plan_.steps.size() &&
         registry_.at(plan_.steps[i + 1].implementation).name == kDsv4HcPostNormF16Name &&
         plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2 &&
@@ -6234,6 +6256,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (step.nodes.size() != 4) return Refused("an HC post experts/norm without four nodes");
       valid =
           CheckDsv4HcPostExpertsNormF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
+    } else if (step.implementation == kRmsNormMulF16Name) {
+      if (step.nodes.size() != 3) return Refused("a norm/F16 conversion without its three nodes");
+      if (!measuring) valid = CheckRmsNormMulF16(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
       if (!measuring && step.implementation == kGatedDeltaNetLanesName) {

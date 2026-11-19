@@ -1475,6 +1475,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Open: FP8 prefill to 0.909 (SwiGLU-into-quantization fusion ~0.6 s, quantization shared per
         input ~0.3 s, residual add in the epilogue ~0.28 s, GDN prefill 0.33 s over FlashInfer's),
         compressed-tensors and ModelOpt FP8 declarations.
+        *Q35-C7 (2026-11-18, [report](experiments/m35-q35c7/README.md)):* ExLlamaV3's own census
+        at C4 (spark-b): its products match native's on 4.0 (61.9 against 62.2 ms a step) and its
+        GDN recurrence takes 1.7 ms against native's 4.4 because it stores the state in FP16
+        (`Cache(recurrent_dtype)` defaults to half); native's F32 state is 1.2 GB a step at the
+        GB10's bandwidth. On 3.0, native's products are also 3.4 ms slower (28 K2 products a step on
+        the upstream GEMV, 102 us each). The norm before each trellis product now writes the
+        product's F16 input in the same launch (`llmp.rms_norm_mul_f16`, bit-equal): 1.48 to
+        0.62 ms a step (2.38x), end to end neutral (0.995-1.003 of main, no cell regressing; kept as a paper cut). Same-day gate (spark-b, 3 rounds): 4.0 C4 53.79 against 58.49 (0.920, meets, but main is 0.917 and ExLlamaV3 ran 59.30 earlier that day: a pass on the reference's spread), 3.0 64.21 against 73.68 (0.871); C1/C2 at or above ExLlamaV3 on 3.0, 0.95-0.96 on 4.0. Open: an FP16 GDN recurrent state (a
+        quality-measured default or a per-alias mode, every GDN kernel, verify and spill), 3.0's K2
+        products (GEMV against `exl3_mgemm`), the two beta/alpha products as one.
+        Open (found here, not caused by it): on the workstation RTX 3080 Ti (sm_86), `Qwen38FusedTest.NormIsTheUnfusedNodesInF32AndRoundedInBf16`
+        and `Qwen38FusedTest.MixIsTheUnfusedNodes` fail on main (`909b28a7`) as well; the same build's other 15 tests pass and the
+        Spark (sm_121) run passes them. Find which bit-equality or tolerance assumption sm_86 breaks.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

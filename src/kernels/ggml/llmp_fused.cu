@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <string>
 #include <type_traits>
@@ -137,6 +138,34 @@ __global__ void __launch_bounds__(kNormThreads)
   const float scale = RowScale(xr, width, eps, shared, order);
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
     out[c] = Store<T>(scale * xr[c] * wk[c]);
+  }
+}
+
+// llmp.rms_norm_mul_f16: ggml.rms_norm_mul.fused's rows (rms_norm_f32 with
+// do_multiply: (scale · x) · w, the sum in GGML's order, rms_norm_order.cuh)
+// and ggml.convert's round-to-nearest F16 copy of them (cpy_f32_f16's
+// __float2half), one row a block: the norm before a trellis product's F16
+// input staging writes both results in one launch, each bit for bit the
+// pair's.
+__global__ void __launch_bounds__(kNormThreads)
+    RmsNormMulF16Kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                        float* __restrict__ dst, __half* __restrict__ half, int width,
+                        std::int64_t x_row, float eps, RmsNormOrder order) {
+  // As rms_norm_f32: a programmatic dependent after it (the trellis product)
+  // may launch now and fetch its weights; it waits for this kernel before
+  // reading the F16 rows.
+  ggml_cuda_pdl_lc();
+  ggml_cuda_pdl_sync();
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float* xr = x + (row * x_row);
+  float* out = dst + (row * width);
+  __half* h = half + (row * width);
+  const float scale = RowScale(xr, width, eps, shared, order);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    const float v = scale * xr[c] * weight[c];
+    out[c] = v;
+    h[c] = __float2half(v);
   }
 }
 
@@ -1903,6 +1932,34 @@ std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tens
         static_cast<const float4*>(res->data), static_cast<const float4*>(node->src[1]->data),
         static_cast<const float*>(node->src[2]->data), static_cast<float4*>(node->data),
         static_cast<int>(res->ne[0] / 4), hc, n4, 1.0f / static_cast<float>(hc), 0.0f);
+  });
+}
+
+namespace {
+// ggml_cuda_op_rms_norm's epsilon, its node's first parameter.
+float NormEps(const ggml_tensor* norm) {
+  float eps = 0.0f;
+  std::memcpy(&eps, norm->op_params, sizeof(float));
+  return eps;
+}
+}  // namespace
+
+std::expected<void, KernelFailure> RunRmsNormMulF16(LaunchContext& launch, ggml_tensor* norm,
+                                                    ggml_tensor* mul, ggml_tensor* copy) {
+  if (auto checked = CheckRmsNormMulF16(norm, mul, copy); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm, mul, copy](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = norm->src[0];
+    const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    // rms_norm_f32_dispatch's float4 test: x, the weight and the product
+    // 16-byte aligned, the weight as wide as the row.
+    const bool aligned = detail::AlignedEverywhere(x, 16) &&
+                         detail::AlignedEverywhere(weight, 16) &&
+                         (reinterpret_cast<std::uintptr_t>(mul->data) & 15U) == 0;
+    RmsNormMulF16Kernel<<<static_cast<unsigned>(x->ne[1]), kNormThreads, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(weight->data),
+        static_cast<float*>(mul->data), static_cast<__half*>(copy->src[1]->data),
+        static_cast<int>(x->ne[0]), static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
+        NormEps(norm), RmsNormOrderOf(x->ne[0], aligned));
   });
 }
 

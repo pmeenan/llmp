@@ -79,6 +79,15 @@ LLMP_GGML_RECIPE(kDsv4QHeadName, llmp::ir::Primitive(llmp::ir::Op::kRope),
                  1, ([](ConstNodes n) { return CheckDsv4QHead(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4QHead(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kRmsNormMulF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "RmsNormMulF16Kernel: ggml.rms_norm_mul.fused's F32 rows (GGML's reduction "
+                 "order) and ggml.convert's RN F16 copy of them in one launch; paired by "
+                 "lowering only",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulF16(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulF16(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "F16CopyKernel: RN F32-to-F16 copy shared by F16-weight cuBLAS products "
                  "(experimental)",

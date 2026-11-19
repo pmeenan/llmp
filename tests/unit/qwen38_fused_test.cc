@@ -48,6 +48,7 @@
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
+#include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
@@ -609,6 +610,82 @@ TEST_F(Qwen38FusedTest, NormIsTheUnfusedNodesInF32AndRoundedInBf16) {
     }
     EXPECT_EQ(differing, 0U) << "bf16 norm t " << t;
   }
+}
+
+// llmp.rms_norm_mul_f16 (a norm before a trellis product's F16 input): its F32
+// rows are ggml.rms_norm_mul.fused's and the unfused nodes' bit for bit, and its
+// F16 rows their round-to-nearest conversion, for both of GGML's reduction
+// variants (float4 at widths that are multiples of 4 with aligned rows, scalar
+// otherwise). The fused norm takes packed rows only, so its pair does too.
+TEST_F(Qwen38FusedTest, NormMulF16IsTheFusedNormAndItsConversion) {
+  struct Case {
+    std::int64_t width, rows;
+    float eps;
+  };
+  for (const auto [width, rows, eps] :
+       {Case{5120, 1, 1e-6F}, Case{5120, 4, 1e-6F}, Case{5120, 7, 1e-6F}, Case{5124, 3, 1e-6F},
+        Case{4096, 4, 0.0F}, Case{1024, 2, 1e-5F}, Case{1000, 3, 1e-5F}, Case{17, 2, 0.1F},
+        Case{16388, 2, 1e-6F}, Case{2560, 33, 1e-6F}}) {
+    SCOPED_TRACE(std::to_string(width) + "x" + std::to_string(rows));
+    const std::int64_t stride = width;
+    const auto x_h = Normal(31, static_cast<std::size_t>(stride * rows), 2.0f, 0.5f);
+    const auto w_h = Normal(32, static_cast<std::size_t>(width), 0.3f, 1.0f);
+    ggml_tensor* x_all = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, stride, rows), x_h);
+    ggml_tensor* x = ggml_view_2d(c(), x_all, width, rows, x_all->nb[1], 0);
+    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), w_h);
+    // The unfused nodes through the module's own recipes.
+    ggml_tensor* unfused = ggml_mul(c(), ggml_rms_norm(c(), ggml_cont(c(), x), eps), w);
+    Run({unfused});
+    const auto want = Download(unfused);
+    // GGML's fused norm and the fused conversion, each on its own nodes.
+    const auto nodes = [&]() {
+      ggml_tensor* norm = ggml_rms_norm(c(), x, eps);
+      ggml_tensor* mul = ggml_mul(c(), norm, w);
+      ggml_tensor* half = ggml_new_tensor_2d(c(), GGML_TYPE_F16, width, rows);
+      ggml_tensor* copy = ggml_cpy(c(), mul, half);
+      for (ggml_tensor* t : {norm, mul, half}) TensorArena::Bind(t, Allocate(ggml_nbytes(t)));
+      const std::vector<ggml_tensor*> all = {norm, mul, half, copy};
+      kg::BindViews(all);
+      return std::array{norm, mul, copy};
+    };
+    const auto ggml_fused = nodes();
+    ASSERT_TRUE(kg::RmsNormMul(launch(), ggml_fused[0], ggml_fused[1]).has_value());
+    const auto ours = nodes();
+    ASSERT_TRUE(kg::RmsNormMulF16Pairs(ours[0], ours[1], ours[2]));
+    ASSERT_TRUE(kg::RunRmsNormMulF16(launch(), ours[0], ours[1], ours[2]).has_value());
+    ExpectSame(Download(ours[1]), want, "F32 rows against the unfused nodes");
+    ExpectSame(Download(ours[1]), Download(ggml_fused[1]), "F32 rows against the fused norm");
+    const auto halves = Download<std::uint16_t>(ours[2]->src[1]);
+    std::size_t differing = 0;
+    for (std::size_t i = 0; i < halves.size(); ++i) {
+      differing += halves[i] != ggml_fp32_to_fp16(want[i]);
+    }
+    EXPECT_EQ(differing, 0U) << "F16 rows against their RN conversion";
+  }
+}
+
+TEST_F(Qwen38FusedTest, NormMulF16RefusesOverlapsAndOtherShapes) {
+  ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 256, 4), Normal(41, 1024));
+  ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 256), Normal(42, 256));
+  ggml_tensor* norm = ggml_rms_norm(c(), x, 1e-6F);
+  ggml_tensor* mul = ggml_mul(c(), norm, w);
+  TensorArena::Bind(norm, Allocate(ggml_nbytes(norm)));
+  TensorArena::Bind(mul, Allocate(ggml_nbytes(mul)));
+  // F16 rows over x's bytes: another block may still read them.
+  ggml_tensor* over = ggml_new_tensor_2d(c(), GGML_TYPE_F16, 256, 4);
+  over->data = x->data;
+  ggml_tensor* copy = ggml_cpy(c(), mul, over);
+  std::vector<ggml_tensor*> all = {norm, mul, over, copy};
+  kg::BindViews(all);
+  EXPECT_TRUE(kg::RmsNormMulF16Pairs(norm, mul, copy));
+  EXPECT_EQ(FailedCode(kg::RunRmsNormMulF16(launch(), norm, mul, copy)), KernelError::kRejected);
+  // A copy of something else, and a weight that is not one row.
+  ggml_tensor* other = ggml_cpy(c(), x, ggml_new_tensor_2d(c(), GGML_TYPE_F16, 256, 4));
+  EXPECT_FALSE(kg::RmsNormMulF16Pairs(norm, mul, other));
+  ggml_tensor* w2 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 256, 4), Normal(43, 1024));
+  ggml_tensor* mul2 = ggml_mul(c(), norm, w2);
+  ggml_tensor* copy2 = ggml_cpy(c(), mul2, ggml_new_tensor_2d(c(), GGML_TYPE_F16, 256, 4));
+  EXPECT_FALSE(kg::RmsNormMulF16Pairs(norm, mul2, copy2));
 }
 
 TEST_F(Qwen38FusedTest, MixIsTheUnfusedNodes) {
