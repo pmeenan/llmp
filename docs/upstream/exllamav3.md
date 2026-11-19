@@ -59,6 +59,16 @@
   being skipped for upstream's reconstruct tiers, which llmpalooza runs as a
   separate product. Llmpalooza's change for its own dispatch, not a bug
   report; a candidate upstream suggestion only if useful.
+  Patch `0012-llmp-moe-heavy.patch` (slice D2f-2e) changes llmpalooza's own
+  files only: `llmp_reconstruct_live_kernel` (a port of upstream's
+  `reconstruct_batch_kernel` behind a device-side matrix count; its file,
+  `llmp_exl3_kernels.cu`, created by patch 0002 as Apache-2.0, is now tagged
+  `MIT AND Apache-2.0` with Turboderp's copyright line, as 0009 and 0011 tag
+  their ports) and a `count_max` that clamps the fused
+  launch's row tiers, so llmpalooza's heavy-expert tier
+  (`src/kernels/exl3/heavy_moe.cu`) takes the experts above it, as upstream's
+  `block_sparse_mlp.py` hands experts above `fused_rows` to
+  `moe_batch_recon.py`. Nothing to send upstream.
 - **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
   (slice D2), by regenerating every patch on it and building the kept set.
 

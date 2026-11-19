@@ -603,6 +603,7 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.interm_u = Pointer(o.interm_u);
   a.scratch = static_cast<float*>(Pointer(o.slots));
   a.locks = static_cast<int*>(Pointer(locks));
+  a.count_max = o.heavy_rows;
   return a;
 }
 }  // namespace
@@ -620,8 +621,12 @@ std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFused
   return {};
 }
 
-std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperands& o) {
+std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperands& o,
+                                                           const HeavyTier* tier) {
   if (auto checked = CheckMoeFused(o); !checked) return checked;
+  // Experts above heavy_rows are the heavy tier's: without it they would be dropped.
+  if (o.heavy_rows > 0 && (tier == nullptr || tier->run == nullptr))
+    return Rejected("the fused prefill MoE's heavy experts have no tier to run them");
   if (o.groups > llmp_exl3::MoeFusedGroups(sm_count_))
     return Rejected(std::format("{} expert groups; the device holds {} co-resident", o.groups,
                                 llmp_exl3::MoeFusedGroups(sm_count_)));
@@ -635,6 +640,12 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
   const int gu = HalfBits(o.bits_gu, o.half_gu), d = HalfBits(o.bits_d, o.half_d);
   int status = llmp_exl3::MoeFusedLaunch(FusedArgs(o, locks_), gu, gu, d,
                                          UpstreamCodebook(o.codebook), sm_count_, *stream);
+  if (status == 0 && o.heavy_rows > 0) {
+    bool queued = false;
+    // The prepare and fused launches are queued: any failure here is a fault.
+    if (auto failed = tier->run(tier->context, *stream, &queued); !failed.empty())
+      return AfterQueued(End(Fault(failed)));
+  }
   if (status == 0)
     status = llmp_exl3::MoeFusedGather(
         static_cast<float*>(Pointer(o.y)), static_cast<const float*>(Pointer(o.slots)),

@@ -91,7 +91,7 @@ if(LLMP_CUDA)
   # the GGML module does. A file added here without being listed fails the
   # next configure.
   set(module_files CMakeLists.txt implementations.cc implementations.h launch.cc launch.h
-                   launch_contract.h linear.cc linear.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h grouped_moe.cu grouped_moe.h
+                   launch_contract.h linear.cc linear.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h grouped_moe.cu grouped_moe.h heavy_moe.cu heavy_moe.h
                    recon_gemm.cc recon_gemm.h reconstruction_tuning.cc reconstruction_tuning.h upstream_gemv.cc upstream_gemv.h validate.cc
                    validate.h packed_tuning.cc packed_tuning.h selected_source.cc selected_source.h)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -115,10 +115,11 @@ if(LLMP_CUDA)
     VERBATIM)
   target_sources(llmp_exl3_kernels PRIVATE "${module_digest}")
 
-  # The grouped routed MoE product (grouped_moe.h, slice D2f-2b): CUTLASS's
-  # sm80 grouped GEMM, built for the kernels' architectures, in a unit of its
+  # The grouped routed MoE product (grouped_moe.h, slice D2f-2b) and the fused
+  # prefill MoE's heavy-expert tier (heavy_moe.h, slice D2f-2e): CUTLASS's
+  # sm80 grouped GEMM, built for the kernels' architectures, in units of their
   # own with the flags CUTLASS's headers need.
-  add_library(llmp_exl3_grouped STATIC grouped_moe.cu)
+  add_library(llmp_exl3_grouped STATIC grouped_moe.cu heavy_moe.cu)
   target_include_directories(llmp_exl3_grouped PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_exl3_grouped PRIVATE llmp_cutlass_headers)
   set_target_properties(llmp_exl3_grouped PROPERTIES CUDA_ARCHITECTURES "${architectures}")

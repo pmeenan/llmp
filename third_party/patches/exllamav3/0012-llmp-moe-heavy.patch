@@ -1,0 +1,132 @@
+Llmpalooza's heavy-expert tier for the fused EXL3 MoE prefill (slice D2f-2e),
+in llmpalooza's own files only: llmp/llmp_exl3_kernels.cu instantiates
+llmp_reconstruct_live_kernel, a port of upstream's reconstruct_batch_kernel
+(quant/reconstruct.cu: the rotated-basis reconstruction) with a
+device-side matrix count, so a launch sized for the most experts a call can
+route above the fused tier writes only the ones it did, and
+llmp/llmp_exl3_moe_fused.cu clamps every row tier's upper bound to
+MoeFusedArgs::count_max, leaving the experts above it to the caller's
+reconstruct-and-GEMM tier, as upstream's block_sparse_mlp.py leaves experts
+above its fused_rows to moe_batch_recon.py. No upstream file changes. The
+port retags llmp_exl3_kernels.cu (created by patch 0002 as Apache-2.0 alone, its
+content otherwise untouched here) MIT AND Apache-2.0 with Turboderp's copyright
+line, as patches 0009 and 0011 tag their ports (AGENTS.md rule 12).
+
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index e9c48b0..079d59b 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -1,5 +1,6 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
+ // SPDX-FileCopyrightText: 2026 llmpalooza contributors
+-// SPDX-License-Identifier: Apache-2.0
++// SPDX-License-Identifier: MIT AND Apache-2.0
+ 
+ // Llmpalooza's instances of the ExLlamaV3 kernels its native linear launches
+ // beyond upstream's GEMM compilation units (llmp_exl3_kernels.h). It
+@@ -58,6 +59,33 @@ EXL3_KERNEL_EXTERNS_H(1)
+ EXL3_KERNEL_EXTERNS_H(2)
+ EXL3_KERNEL_EXTERNS_H(3)
+ 
++// llmpalooza (slice D2f-2e): a port of upstream's reconstruct_batch_kernel
++// (quant/reconstruct.cu, the rotated-basis reconstruction, exact in F16) for a
++// device-side matrix count. Matrices b = blockIdx.z, + gridDim.z, ... below `count` are
++// reconstructed while first + b is below *live, so a launch sized for the most
++// matrices a call can hold does almost no work for the ones the call's routing
++// did not select, and the count never leaves the device.
++template <int K, int cb, bool HALF = false>
++__global__ __launch_bounds__(256)
++void llmp_reconstruct_live_kernel
++(
++    half* __restrict__ g_unpacked,
++    const uint16_t* const* __restrict__ packed_ptrs,
++    int packed_blocks_n,
++    size_t out_stride,
++    const int* __restrict__ live,
++    int first,
++    int count
++)
++{
++    const int n = min(count, *live - first);
++    for (int b = blockIdx.z; b < n; b += gridDim.z)
++    {
++        reconstruct_tile<K, cb, HALF>(g_unpacked + (size_t) b * out_stride, packed_ptrs[b], packed_blocks_n, 0);
++        __syncthreads();  // the tile's shared memory is reloaded by the next matrix
++    }
++}
++
+ namespace llmp_exl3 {
+ namespace {
+ 
+@@ -91,6 +119,7 @@ const void* const kReconstruct[] = {(const void*) reconstruct_kernel<1, 1>, (con
+ const void* const kReconstructHad[] = {(const void*) reconstruct_had_kernel<1, 1>, (const void*) reconstruct_had_kernel<2, 1>, (const void*) reconstruct_had_kernel<3, 1>, (const void*) reconstruct_had_kernel<4, 1>, (const void*) reconstruct_had_kernel<5, 1>, (const void*) reconstruct_had_kernel<6, 1>, (const void*) reconstruct_had_kernel<7, 1>, (const void*) reconstruct_had_kernel<8, 1>, (const void*) reconstruct_had_kernel<1, 0>, (const void*) reconstruct_had_kernel<2, 0>, (const void*) reconstruct_had_kernel<3, 0>, (const void*) reconstruct_had_kernel<4, 0>, (const void*) reconstruct_had_kernel<5, 0>, (const void*) reconstruct_had_kernel<6, 0>, (const void*) reconstruct_had_kernel<7, 0>, (const void*) reconstruct_had_kernel<8, 0>, (const void*) reconstruct_had_kernel<1, 2>, (const void*) reconstruct_had_kernel<2, 2>, (const void*) reconstruct_had_kernel<3, 2>, (const void*) reconstruct_had_kernel<4, 2>, (const void*) reconstruct_had_kernel<5, 2>, (const void*) reconstruct_had_kernel<6, 2>, (const void*) reconstruct_had_kernel<7, 2>, (const void*) reconstruct_had_kernel<8, 2>, (const void*) reconstruct_had_kernel<1, 2, true>, (const void*) reconstruct_had_kernel<2, 2, true>, (const void*) reconstruct_had_kernel<3, 2, true>};
+ 
+ const void* const kReconstructHadBatch[] = {(const void*) reconstruct_had_batch_kernel<1, 1>, (const void*) reconstruct_had_batch_kernel<2, 1>, (const void*) reconstruct_had_batch_kernel<3, 1>, (const void*) reconstruct_had_batch_kernel<4, 1>, (const void*) reconstruct_had_batch_kernel<5, 1>, (const void*) reconstruct_had_batch_kernel<6, 1>, (const void*) reconstruct_had_batch_kernel<7, 1>, (const void*) reconstruct_had_batch_kernel<8, 1>, (const void*) reconstruct_had_batch_kernel<1, 0>, (const void*) reconstruct_had_batch_kernel<2, 0>, (const void*) reconstruct_had_batch_kernel<3, 0>, (const void*) reconstruct_had_batch_kernel<4, 0>, (const void*) reconstruct_had_batch_kernel<5, 0>, (const void*) reconstruct_had_batch_kernel<6, 0>, (const void*) reconstruct_had_batch_kernel<7, 0>, (const void*) reconstruct_had_batch_kernel<8, 0>, (const void*) reconstruct_had_batch_kernel<1, 2>, (const void*) reconstruct_had_batch_kernel<2, 2>, (const void*) reconstruct_had_batch_kernel<3, 2>, (const void*) reconstruct_had_batch_kernel<4, 2>, (const void*) reconstruct_had_batch_kernel<5, 2>, (const void*) reconstruct_had_batch_kernel<6, 2>, (const void*) reconstruct_had_batch_kernel<7, 2>, (const void*) reconstruct_had_batch_kernel<8, 2>, (const void*) reconstruct_had_batch_kernel<1, 2, true>, (const void*) reconstruct_had_batch_kernel<2, 2, true>, (const void*) reconstruct_had_batch_kernel<3, 2, true>};
++const void* const kReconstructLive[] = {(const void*) llmp_reconstruct_live_kernel<1, 1>, (const void*) llmp_reconstruct_live_kernel<2, 1>, (const void*) llmp_reconstruct_live_kernel<3, 1>, (const void*) llmp_reconstruct_live_kernel<4, 1>, (const void*) llmp_reconstruct_live_kernel<5, 1>, (const void*) llmp_reconstruct_live_kernel<6, 1>, (const void*) llmp_reconstruct_live_kernel<7, 1>, (const void*) llmp_reconstruct_live_kernel<8, 1>, (const void*) llmp_reconstruct_live_kernel<1, 0>, (const void*) llmp_reconstruct_live_kernel<2, 0>, (const void*) llmp_reconstruct_live_kernel<3, 0>, (const void*) llmp_reconstruct_live_kernel<4, 0>, (const void*) llmp_reconstruct_live_kernel<5, 0>, (const void*) llmp_reconstruct_live_kernel<6, 0>, (const void*) llmp_reconstruct_live_kernel<7, 0>, (const void*) llmp_reconstruct_live_kernel<8, 0>, (const void*) llmp_reconstruct_live_kernel<1, 2>, (const void*) llmp_reconstruct_live_kernel<2, 2>, (const void*) llmp_reconstruct_live_kernel<3, 2>, (const void*) llmp_reconstruct_live_kernel<4, 2>, (const void*) llmp_reconstruct_live_kernel<5, 2>, (const void*) llmp_reconstruct_live_kernel<6, 2>, (const void*) llmp_reconstruct_live_kernel<7, 2>, (const void*) llmp_reconstruct_live_kernel<8, 2>, (const void*) llmp_reconstruct_live_kernel<1, 2, true>, (const void*) llmp_reconstruct_live_kernel<2, 2, true>, (const void*) llmp_reconstruct_live_kernel<3, 2, true>};
+ 
+ }  // namespace
+ 
+@@ -129,6 +158,11 @@ const void* ReconstructHadBatchKernel(int codebook, int bits, bool half_bit) {
+     return rate < 0 ? nullptr : kReconstructHadBatch[rate];
+ }
+ 
++const void* ReconstructLiveKernel(int codebook, int bits, bool half_bit) {
++    const int rate = RateIndex(codebook, bits, half_bit);
++    return rate < 0 ? nullptr : kReconstructLive[rate];
++}
++
+ const void* HadamardKernel(bool fp32, bool pre_scale, bool post_scale) {
+     if (pre_scale && !post_scale) return fp32 ? nullptr : (const void*) had_hf_r_128_kernel<true, false>;
+     if (!pre_scale && post_scale)
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 42eafc6..4b1d51d 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -41,6 +41,14 @@ const void* ReconstructHadKernel(int codebook, int bits, bool half_bit = false);
+ // reconstruction of whole matrices, blockIdx.z selecting each from pointer tables, the
+ // outputs consecutive [k, n] slabs (the grouped MoE prefill, slice D2f-2b).
+ const void* ReconstructHadBatchKernel(int codebook, int bits, bool half_bit = false);
++// llmp_reconstruct_live_kernel<bits, codebook> (slice D2f-2e): reconstruct_kernel's
++// rotated-basis reconstruction of whole matrices, blockIdx.z selecting each from a
++// pointer table (grid n / 128 x k / 16 x z, 256 threads), for a device-side
++// count: arguments (half* out, const uint16_t* const* packed, int n / 16,
++// size_t out_stride, const int* live, int first, int count); matrices
++// blockIdx.z, + gridDim.z, ... below `count` are written while first + their
++// index is below *live.
++const void* ReconstructLiveKernel(int codebook, int bits, bool half_bit = false);
+ // had_hf_r_128_kernel (FP16) or had_ff_r_128_kernel (FP32) <pre_scale,
+ // post_scale> (quant/hadamard.cu), in the three variants the linear uses:
+ // <true, false> on its FP16 input, <false, true> on its FP16 or FP32
+@@ -132,6 +140,9 @@ struct MoeFusedArgs {
+   void* interm_u = nullptr;      // half (groups, rows_max, I)
+   float* scratch = nullptr;      // fp32 (assignments, H): the slots
+   int* locks = nullptr;          // the device's EXL3 lock area (kLockBytes), zero at first use
++  // Experts above this many rows are left to the caller's heavy-expert tier (slice D2f-2e):
++  // every row tier's upper bound is clamped to it. 0: no bound (every expert fused).
++  int count_max = 0;
+ };
+ // Expert groups the device holds co-resident (upstream's exl3_moe_max_concurrency).
+ int MoeFusedGroups(int sms);
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 30f6a41..40d2fbf 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -181,7 +181,7 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+   // Upstream's checks (exl3_moe), as refusals.
+   if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, a.H, a.I) || a.tokens < 1 || a.topk < 1 ||
+       a.topk > kGatherMaxTopk || a.experts < 1 || a.groups < 1 ||
+-      a.groups > MoeFusedGroups(sms) || a.rows_max < 64 || (a.act != 0 && a.act != 1) ||
++      a.groups > MoeFusedGroups(sms) || a.rows_max < 64 || a.count_max < 0 || (a.act != 0 && a.act != 1) ||
+       !a.x || !a.count || !a.token_sorted || !a.weight_sorted || !a.slot_base || !a.tables ||
+       !a.state_g || !a.state_u || !a.interm_g || !a.interm_u || !a.scratch || !a.locks)
+     return 1;
+@@ -223,6 +223,9 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+   for (int t = 0; t < n; ++t) {
+     const auto kernel = Pick(k2_g, k2_u, k2_d, codebook, a.H, a.I, tiers[t].m_tile);
+     int count_lo = tiers[t].lo, count_hi = tiers[t].hi;
++    // An expert above count_max rows is the caller's (its heavy-expert tier).
++    if (a.count_max > 0) count_hi = std::min(count_hi, a.count_max);
++    if (count_lo > count_hi) continue;
+     void* args[] = {&hidden_state,     &temp_state_g,     &temp_state_u,
+                     &temp_intermediate_g, &temp_intermediate_u, &output_state,
+                     &gate_trellis,     &gate_suh,         &gate_svh,

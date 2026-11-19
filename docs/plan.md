@@ -551,9 +551,26 @@ D1, D2 and T9 landed; details in the audit above):
       lowered, or measure a dense eight-owner cell; `MmqMapRows()` reads the calling thread's current
       device (latent on a multi-GPU host: pass the device or take the minimum over devices); a media
       span wider than the bound cannot split and is refused by the composer with its row reason;
-      **D2f-2e**, a heavy-expert tier in the EXL3 MoE
+      **D2f-2e** (done, below), a heavy-expert tier in the EXL3 MoE
       prefill: at 2,048 tokens ExLlamaV3's kernels are busy 0.65 s against our 0.82 s (routed
       experts 154 + 139 ms against our 485 ms), hidden in wall time by its launch gaps.
+- [x] **D2f-2e** (2026-11-19) A heavy-expert tier in the fused EXL3 MoE prefill
+      ([report](experiments/m35-d2f2e/README.md)): as ExLlamaV3's caller does above its
+      `fused_rows`, experts routed more than a measured bound leave `exl3.device.moe.fused` (its row
+      tiers clamped, patch 0012) for a tier that reconstructs their weights to F16 in the rotated
+      basis and runs CUTLASS grouped GEMMs with the fused kernel's rotations and GLU, all on the
+      device (`src/kernels/exl3/heavy_moe.cu`; upstream's folded reconstruction doubled the product's
+      error, the rotated form is closer to FP64 than the fused kernel). Bounds per codebook
+      (not per fused kernel class: 3INST shares MCG's tile shape but gets 0) from a sweep of
+      32-1,024 rows: MCG measured 256, mul1 off (Mistral Small 4 2.03 gained at no bound), 3INST off
+      (unmeasured). EXL3 MoE models imported but not yet served (Nemotron-H, Kimi and GLM EXL3)
+      whose codebook is MCG inherit 256: their serving gates must measure it.
+      Gemma 4 26B-A4B EXL3 prefill 1.16-1.27x over main from 2,048 to 16,384 tokens and 1.04-1.05x
+      at 512 (4.10 and 2.54 bpw, ranges disjoint), decode unchanged, +0.23/+0.28 GiB peak (weight
+      batches halved to 128 MiB after the first gate raised it 0.67), 1.18x of ExLlamaV3 v1.6.6 at 2,048 tokens (from 1.01x/0.96x) and 1.39-1.97x at 8,192-16,384; quality inside
+      D2f-2's truth-spread and D2f-2d's long-cell bounds; Mistral 2.03 1.00x. Open: mul1's tier (a
+      cheaper reconstruction, or more fused rows), and the tier's GEMM against ExLlamaV3's cuBLAS
+      batched GEMM per tile.
 - [x] **D2f-2c** (2026-11-19) EXL3 MoE decode against ExLlamaV3 ([report](experiments/m35-d2f2c/README.md)):
       the census put native kernel time at ExLlamaV3's step time; the gap was launch gaps, because
       the fused decode MoE kept these models' decode steps eager. `exl3.device.moe.coop` is now

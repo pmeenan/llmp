@@ -1,0 +1,29 @@
+{
+ "slice": "D2f-2e",
+ "written": "2026-11-19, after the threshold sweep (exploratory, 2 runs an arm, README section 2) and before any gate run",
+ "change": "The fused EXL3 MoE prefill (exl3.device.moe.fused) clamps its row tiers to a per-codebook bound and runs the experts above it through a heavy-expert tier (src/kernels/exl3/heavy_moe.cu): rotated-basis reconstruction to F16 (patch 0012's llmp_reconstruct_live_kernel), CUTLASS grouped GEMMs, the fused kernel's rotations and GLU, F32 into the same slots the gather sums. Bounds: MCG 256 rows, mul1 0 (no tier), from the sweep. Enabled for a call when tokens > bound.",
+ "arms": {
+  "main": "refbuild of main 7b2d109f (tools/refbuild path 7b2d109f), spark-native, on spark",
+  "new": "this tree (main 7b2d109f + D2f-2e), spark-native, built on spark",
+  "exl3": "ExLlamaV3 v1.6.6's generator (D2f-2's exl3_speed.py, 3 repeats, 64 generated) on the staged checkpoints, reported, not gated"
+ },
+ "speed": {
+  "cells": "Gemma 4 26B-A4B EXL3 g41 (4.10 bpw) and g254 (2.54 bpw): C1 prefill at 512, 2,048, 8,192 and 16,384 tokens then 64 decoded tokens, context 40,960, the model's default chunk (4,096); Mistral Small 4 EXL3 m2 (2.03 bpw, mul1, tier off by policy): 2,048 and 8,192",
+  "protocol": "--gpu job on spark; arms alternated new/main x3 (one server start each, one run of every depth a start, warmup on), the artifact's page cache dropped before each start (run.sh dropcache, RE-057)",
+  "rule_prefill_gemma": "speed-feature rule (owner 2026-11-15): a cell passes at median new/main >= 1.05 with the arms' ranges disjoint, or a smaller gain with disjoint ranges over the 3 runs an arm; a cell whose new range lies below main's fails, and the policy must then keep the fused kernel there (the bound is raised or the tier gated by tokens) before any re-run",
+  "rule_decode": "decode after prefill is not touched by the change (decode steps take the 1-8-token decode MoE): each cell median new/main >= 0.97 or overlapping ranges, else investigate before landing",
+  "rule_mistral": "mul1's tier is off, so its plans run the same launches: D-085's coarse band, median new/main within [0.91, 1.10] at both depths",
+  "memory": "peak_gib per arm reported; the tier's scratch (charged in the operation's scratch_bytes) at most 0.5 GiB above main's peak at a 4,096-row chunk"
+ },
+ "quality": {
+  "gemma": "D2f-2d's checks, bounds unchanged: the turn-format truth-spread cells against transformers BF16 sdpa (D2f-2's committed bounds-MODEL-truthspread-turn-text.json) for g41 and g254 at the default chunk, and D2f-2d's long cell (one 4,608-ID document, its committed bounds-MODEL-long.json), new arm. A failed cell that measured agreement is re-gated on quality against the truth before any refusal (rule 11).",
+  "mistral": "none: mul1's tier is off, its launches are main's",
+  "unit": "ComponentRunnerExl3Gpu.Exl3FusedMoeCoopMatchesReference cases 11-14 (heavy/light split, all-heavy over two batches, MCG policy bound) against the FP64 forward of the independent CPU decoder, the existing bound 1.5e-3 relative RMS, and bit-identical repeats"
+ },
+ "decision_tree": [
+  "All Gemma prefill cells pass and decode, Mistral and quality pass: land with MCG 256 / mul1 0.",
+  "A Gemma cell at 512 fails (the tier rarely fires there): gate the tier by tokens (enable from the smallest passing depth) and re-run that cell only.",
+  "A larger cell fails: hand back with the per-op census (no landing).",
+  "A quality cell fails on agreement only: re-gate on quality against the truth; a real quality failure: hand back."
+ ]
+}

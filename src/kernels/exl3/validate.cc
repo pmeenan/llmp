@@ -1001,6 +1001,8 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o) {
         std::format("{} groups of {} rows: the fused prefill MoE needs at least one "
                     "group of a multiple of 64 rows",
                     o.groups, o.rows_max));
+  if (o.heavy_rows < 0)
+    return Rejected(std::format("heavy-expert bound {}: 0 (none) or a row count", o.heavy_rows));
   auto inputs = CheckMoeInputs(o);
   if (!inputs) return std::unexpected(inputs.error());
   const auto& [parts, x, ids, weights, scale, y] = *inputs;

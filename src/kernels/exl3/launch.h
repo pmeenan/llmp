@@ -59,6 +59,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 
 #include "kernels/exl3/launch_contract.h"
 #include "kernels/exl3/upstream_gemv.h"
@@ -113,8 +114,17 @@ class LaunchContext {
   // preparation (routing, pointer tables, F16 input) on this stream, then
   // upstream's fused launches over the expert groups and the slot gather.
   // `Prepare` opts its kernels into their shared memory, before any capture.
+  // With operands.heavy_rows set, the fused tiers take the experts of at
+  // most that many rows and `tier` (the heavy-expert tier, heavy_moe.h) the
+  // rest: run on this stream after the fused launches and before the gather;
+  // it returns "" or its failure, and whether it queued anything.
+  struct HeavyTier {
+    std::string (*run)(const void* context, void* stream, bool* queued) = nullptr;
+    const void* context = nullptr;
+  };
   static std::expected<void, KernelFailure> PrepareMoeFused(const MoeFusedOperands& operands);
-  std::expected<void, KernelFailure> MoeFused(const MoeFusedOperands& operands);
+  std::expected<void, KernelFailure> MoeFused(const MoeFusedOperands& operands,
+                                              const HeavyTier* tier = nullptr);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.

@@ -344,6 +344,9 @@ struct MoeFusedOperands {
                 slot_of = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0, interm_u = 0,
                 slots = 0;
   int groups = 0, rows_max = 0;
+  // Experts above this many rows are left to the heavy-expert tier
+  // (heavy_moe.h, LaunchContext::MoeFused); 0, every expert fused.
+  int heavy_rows = 0;
 };
 // The temp buffers' rows an expert group holds: upstream's FUSED_ROWS_WIDE
 // (256; block_sparse_mlp.py). Experts above it run in windows (patch 0011).

@@ -3568,7 +3568,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   constexpr std::uint32_t kW = 2816, kF = 768, kE = 128, kU = 8;
   // The experts the routing picks from: few enough that tokens share
   // experts (runs) and the reference decodes only these.
-  constexpr std::array<std::int32_t, 11> kPool{3, 17, 31, 42, 64, 77, 90, 101, 115, 126, 127};
+  constexpr std::array<std::int32_t, 40> kPool{
+      3,  17, 31, 42, 64, 77, 90, 101, 115, 126, 127, 0,  5,   9,   12,  20,  24,  28,  35,  38,
+      46, 50, 53, 57, 60, 68, 71, 74,  81,  85,  94,  97, 105, 108, 111, 118, 120, 122, 124, 125};
   struct Case {
     fmt::Codebook codebook;
     std::uint8_t gu_bits;
@@ -3584,14 +3586,25 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     // Pool experts a token's top-8 draws from (kPool's first `pool`); 8 puts
     // every token on the same 8 experts (one run each of `tokens` rows).
     std::size_t pool = 11;
+    // The heavy-expert tier's bound (slice D2f-2e): -1 the policy, 0 none.
+    int heavy = -1;
+    // Every token's first four experts are the pool's first four (`tokens`
+    // rows each), the other four rotate over the rest: heavy and light
+    // experts in one call.
+    bool skew = false;
   };
   // Cases 0-4 take the decode MoE (exl3.device.moe.coop), 5-10 the fused
   // prefill MoE (exl3.device.moe.fused, slice F8b): its 16-, 32- and 64-row
   // tiers (12, 24, 40 and 72 tokens over 11 experts: about 9, 17, 29 and 52
   // rows an expert), a uniform half-integer rate, mixed rates (the runtime-
-  // rate kernel), MCG and, at 264 tokens on 8 experts, the row windows
-  // (256 + 8 rows an expert).
-  const std::array<Case, 11> cases{{
+  // rate kernel), MCG and, at 264 tokens on 8 experts with the heavy tier
+  // off, the row windows (256 + 8 rows an expert). 11-14 add the
+  // heavy-expert tier (slice D2f-2e): four experts of 72 rows above a bound
+  // of 60 beside seven of about 41 below it (MCG, and mul1 at a half rate,
+  // with an invalid ID, F32 and F16 inputs), all 40 experts of 8 rows above a
+  // bound of 1 (three batches of 15 with live experts, six empty), and MCG's
+  // policy bound (256) at 264 rows an expert.
+  const std::array<Case, 15> cases{{
       {fmt::Codebook::kMcg, 3, false, 4, false, 1, Encoding::kF16, true, false,
        ir::GluKind::kGeGluTanh, false},
       {fmt::Codebook::kMcg, 2, false, 3, false, 2, Encoding::kF32, true, true, ir::GluKind::kSwiGlu,
@@ -3613,6 +3626,14 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       {fmt::Codebook::kMcg, 3, false, 4, false, 40, Encoding::kF16, true, true,
        ir::GluKind::kGeGluTanh, true},
       {fmt::Codebook::kMul1, 3, false, 3, false, 264, Encoding::kF16, true, false,
+       ir::GluKind::kSwiGlu, false, 8, 0},
+      {fmt::Codebook::kMcg, 4, false, 4, false, 72, Encoding::kF32, true, true,
+       ir::GluKind::kSwiGlu, true, 11, 60, true},
+      {fmt::Codebook::kMul1, 2, true, 3, false, 72, Encoding::kF16, true, false,
+       ir::GluKind::kGeGluTanh, false, 11, 60, true},
+      {fmt::Codebook::kMul1, 2, false, 2, false, 40, Encoding::kF32, true, false,
+       ir::GluKind::kGeGluTanh, false, 40, 1},
+      {fmt::Codebook::kMcg, 4, false, 3, false, 264, Encoding::kF16, true, false,
        ir::GluKind::kSwiGlu, false, 8},
   }};
 
@@ -3632,7 +3653,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     std::map<std::int32_t, std::vector<float>> decoded;  // [n][k] per pool expert
   };
   const auto make_projection = [&](fmt::Codebook codebook, std::uint8_t bits, bool half,
-                                   std::uint32_t k, std::uint32_t n, bool pitched) {
+                                   std::uint32_t k, std::uint32_t n, bool pitched,
+                                   std::size_t pool = 11) {
     Projection p;
     p.all = {.encoding = Encoding::kExl3Trellis,
              .params = {.k_bits = bits, .codebook = codebook, .half_bit = half},
@@ -3672,7 +3694,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       if (p.marker != 0)
         std::memcpy(p.host_marker.data() + e * p.pitch[3], &marker, sizeof(marker));
     }
-    for (const std::int32_t e : kPool) {
+    for (std::size_t i = 0; i < pool; ++i) {
+      const std::int32_t e = kPool[i];
       auto& out = p.decoded[e];
       out.resize(static_cast<std::size_t>(k) * n);
       const auto at = static_cast<std::size_t>(e);
@@ -3805,9 +3828,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     std::vector<Allocation> owned;
     const auto allocate = [&](std::uint64_t bytes) { return allocate_in(owned, bytes); };
     const std::array<Projection, 3> projections{
-        make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched),
-        make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched),
-        make_projection(cfg.codebook, cfg.d_bits, cfg.d_half, kF, kW, cfg.pitched)};
+        make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched, cfg.pool),
+        make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched, cfg.pool),
+        make_projection(cfg.codebook, cfg.d_bits, cfg.d_half, kF, kW, cfg.pitched, cfg.pool)};
     const std::size_t slots = static_cast<std::size_t>(kU) * cfg.tokens;
     std::vector<__half> x_f16(static_cast<std::size_t>(kW) * cfg.tokens);
     std::vector<float> x_f32(x_f16.size());
@@ -3822,7 +3845,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       // Eight distinct pool experts a token, a rotating window: every token
       // shares experts with its neighbours.
       for (std::uint32_t u = 0; u < kU; ++u) {
-        ids[t * kU + u] = kPool[(t * 3U + u) % cfg.pool];
+        ids[t * kU + u] = !cfg.skew ? kPool[(t * 3U + u) % cfg.pool]
+                          : u < 4   ? kPool[u]
+                                    : kPool[4U + ((t * 3U + u) % (cfg.pool - 4U))];
         routing[t * kU + u] = 0.05f + static_cast<float>(next_u32() % 64U) / 256.0f;
       }
     }
@@ -3865,6 +3890,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       }
     }
 
+    // The heavy-expert bound the fused prefill MoE's call takes when lowered.
+    ex::SetHeavyExpertRowsOverride(cfg.heavy);
+    struct ResetHeavy {
+      ~ResetHeavy() { llmp::kernels::exl3::SetHeavyExpertRowsOverride(-1); }
+    } reset_heavy;
     auto built = build({&projections[0], &projections[1], &projections[2]}, cfg.x, cfg.tokens,
                        cfg.scale, cfg.glu, cfg.pitched, false);
     auto plan = plan_step(*built.step, cfg.tokens, false, staged_of(built));
@@ -3941,6 +3971,21 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     ASSERT_EQ(lowered->selected.size(), 1U);
     EXPECT_EQ(lowered->selected[0].implementation->name,
               cfg.tokens <= 8 ? "exl3.device.moe.coop" : "exl3.device.moe.fused");
+    if (cfg.tokens > 8) {
+      // The heavy tier engaged exactly where its bound says: lowering drops it
+      // silently when a condition fails, which would leave the fused kernel
+      // answering for every expert and these cases passing without the tier.
+      // A fused-only call queues 6 launches; the tier adds its plan, gather and
+      // 9 a batch.
+      const int bound =
+          cfg.heavy >= 0 ? cfg.heavy : (cfg.codebook == fmt::Codebook::kMcg ? 256 : 0);
+      const bool expect_heavy = bound > 0 && cfg.tokens > static_cast<std::uint32_t>(bound);
+      const auto launches = lowered->selected[0].call->launches();
+      if (expect_heavy)
+        EXPECT_GE(launches, 6U + 2U + 9U) << "the heavy-expert tier did not engage";
+      else
+        EXPECT_EQ(launches, 6U) << "the heavy-expert tier engaged beyond its bound";
+    }
 
     const std::size_t x_bytes =
         x_f16.size() * (cfg.x == Encoding::kF32 ? sizeof(float) : sizeof(__half));

@@ -47,6 +47,21 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Devic
 // (docs/experiments/m35-d2f2b-moe-prefill/).
 inline constexpr std::uint64_t kGroupedMinRows = 9;
 inline constexpr std::uint64_t kGroupedPairsPerExpert = 4;
+// The heavy-expert tier of the fused prefill MoE (exl3.device.moe.fused,
+// heavy_moe.h; slice D2f-2e): an expert routed more than this many rows in a
+// call is reconstructed to F16 and multiplied by a grouped GEMM, the others
+// stay on the fused kernel, as ExLlamaV3's caller splits them at its
+// fused_rows. One bound for each codebook (HeavyExpertRows keys on the codebook, not on
+// the fused kernel's tile shape: 3INST shares MCG's shape but is unmeasured, so 0), measured on the
+// GB10 (docs/experiments/m35-d2f2e/; prefill at 512, 2,048 and 8,192 tokens over bounds of 32 to
+// 1,024 rows): MCG, whose fused kernel runs every expert in 16-row tiles, gains most at 192-256
+// rows (Gemma 4 26B-A4B 4.10 bpw 1.04-1.22x); mul1, with 32- and 64-row tiles, gains at no bound
+// (Mistral Small 4 2.03 bpw 0.54-0.99x), so its tier is off. 0 keeps every expert fused.
+inline constexpr int kMoeHeavyRowsMcg = 256;
+inline constexpr int kMoeHeavyRowsMul1 = 0;  // and 3INST: off, unmeasured
+// Overrides both bounds for the calls lowered after it (tests and
+// LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS): -1 the policy, 0 no heavy tier.
+void SetHeavyExpertRowsOverride(int rows);
 constexpr bool GroupedRouted(std::uint64_t tokens, std::uint64_t used, std::uint64_t experts) {
   return tokens >= kGroupedMinRows && tokens * used >= kGroupedPairsPerExpert * experts;
 }

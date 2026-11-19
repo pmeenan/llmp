@@ -1,0 +1,486 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The heavy-expert tier of the fused EXL3 MoE prefill (heavy_moe.h).
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <format>
+#include <string>
+
+#include "cutlass/cutlass.h"
+#include "cutlass/epilogue/thread/linear_combination.h"
+#include "cutlass/gemm/device/gemm_grouped.h"
+#include "cutlass/gemm/kernel/default_gemm_grouped.h"
+#include "kernels/exl3/heavy_moe.h"
+
+namespace llmp::kernels::exl3::heavy {
+namespace {
+
+// D2f-2b's grouped GEMM (grouped_moe.cu): F16 row-major A and B, F32
+// accumulation; F16 out for gate/up, F32 out for down.
+template <class Out, int kOutAlign>
+using GroupedGemm =
+    cutlass::gemm::device::GemmGrouped<typename cutlass::gemm::kernel::DefaultGemmGrouped<
+        cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8,
+        cutlass::half_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 8, Out,
+        cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+        cutlass::gemm::GemmShape<64, 128, 32>, cutlass::gemm::GemmShape<32, 64, 32>,
+        cutlass::gemm::GemmShape<16, 8, 16>,
+        cutlass::epilogue::thread::LinearCombination<Out, kOutAlign, float, float>,
+        cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, 3,
+        cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel>;
+using GemmF16 = GroupedGemm<cutlass::half_t, 8>;
+using GemmF32 = GroupedGemm<float, 4>;
+static_assert(sizeof(typename GemmF16::GemmKernel::SharedStorage) < (48U << 10U));
+static_assert(sizeof(typename GemmF32::GemmKernel::SharedStorage) < (48U << 10U));
+
+constexpr unsigned kPlanThreads = 1024;
+
+template <class T>
+T* At(std::uint64_t base, std::uint64_t offset) {
+  return reinterpret_cast<T*>(static_cast<std::uintptr_t>(base + offset));
+}
+
+// Lists the experts above `rows` rows in expert order, their number and their
+// pointer tables (the fused preparation's, by list entry).
+__global__ void __launch_bounds__(kPlanThreads)
+    PlanKernel(const std::int64_t* count, int experts, int rows, const std::uint64_t* tables,
+               std::int32_t* list, std::int32_t* live, std::uint64_t* heavy_tables) {
+  __shared__ std::int32_t warp_sums[kPlanThreads / 32];
+  __shared__ std::int32_t base;
+  if (threadIdx.x == 0) base = 0;
+  __syncthreads();
+  const unsigned lane = threadIdx.x % 32U, warp = threadIdx.x / 32U;
+  for (int first = 0; first < experts; first += static_cast<int>(kPlanThreads)) {
+    const int e = first + static_cast<int>(threadIdx.x);
+    const bool heavy = e < experts && count[e] > rows;
+    const unsigned ballot = __ballot_sync(0xffffffffU, heavy);
+    if (lane == 0) warp_sums[warp] = __popc(ballot);
+    __syncthreads();
+    std::int32_t before = base;
+    for (unsigned w = 0; w < warp; ++w) before += warp_sums[w];
+    if (heavy) list[before + __popc(ballot & ((1U << lane) - 1U))] = e;
+    __syncthreads();
+    if (threadIdx.x == 0)
+      for (unsigned w = 0; w < kPlanThreads / 32U; ++w) base += warp_sums[w];
+    __syncthreads();
+  }
+  const std::int32_t n = base;
+  if (threadIdx.x == 0) *live = n;
+  const auto e_count = static_cast<std::uint32_t>(experts);
+  for (std::uint32_t i = threadIdx.x; i < 9U * static_cast<std::uint32_t>(n); i += blockDim.x) {
+    const std::uint32_t table = i / static_cast<std::uint32_t>(n),
+                        h = i % static_cast<std::uint32_t>(n);
+    heavy_tables[(table * e_count) + h] =
+        tables[(table * e_count) + static_cast<std::uint32_t>(list[h])];
+  }
+}
+
+constexpr float kHadScale = 0.088388347648318447F;  // 1 / sqrt(128)
+
+// The 128-point Sylvester Hadamard transform of a warp's 128 values, lane l
+// holding elements 4l to 4l + 3 (unnormalized).
+__device__ __forceinline__ void Hadamard128(float (&v)[4], unsigned lane) {
+  float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+  v[0] = a + c;
+  v[1] = b + d;
+  v[2] = a - c;
+  v[3] = b - d;
+#pragma unroll
+  for (unsigned m = 1; m < 32; m <<= 1U) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float other = __shfl_xor_sync(0xffffffffU, v[j], static_cast<int>(m));
+      v[j] = (lane & m) != 0U ? other - v[j] : v[j] + other;
+    }
+  }
+}
+
+__device__ __forceinline__ void Load4(const __half* p, float (&v)[4]) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  v[0] = lo.x;
+  v[1] = lo.y;
+  v[2] = hi.x;
+  v[3] = hi.y;
+}
+
+__device__ __forceinline__ void Store4(__half* p, const float (&v)[4]) {
+  uint2 raw;
+  *reinterpret_cast<__half2*>(&raw.x) = __floats2half2_rn(v[0], v[1]);
+  *reinterpret_cast<__half2*>(&raw.y) = __floats2half2_rn(v[2], v[3]);
+  *reinterpret_cast<uint2*>(p) = raw;
+}
+
+constexpr unsigned kWarps = 8;  // warps a block of the row kernels
+// Experts a launch spreads over its grid at once (grid y or z); each block
+// loops over the rest, so entries the call did not fill cost little.
+constexpr int kSpread = 8;
+
+// Each heavy expert's input rows in its own F32 slot rows, as two F16
+// [count, width] slabs from its first slot row's address (gate's, then up's),
+// rotated into each projection's basis as the fused kernel rotates them:
+// H128(x . suh) / sqrt(128) per 128 columns. Its down product overwrites them
+// last.
+__global__ void __launch_bounds__(kWarps * 32)
+    GatherKernel(const __half* x, const std::int64_t* count, const std::int64_t* slot_base,
+                 const std::int64_t* token_sorted, const std::int32_t* list,
+                 const std::int32_t* live, const std::uint64_t* tables, int experts, int width,
+                 float* slots) {
+  const int n = *live;
+  for (int h = static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+    const std::int32_t e = list[h];
+    const std::int64_t rows = count[e], first = slot_base[e];
+    const auto e_count = static_cast<std::uint64_t>(experts);
+    const auto* suh_g = reinterpret_cast<const __half*>(tables[(1U * e_count) + h]);
+    const auto* suh_u = reinterpret_cast<const __half*>(tables[(4U * e_count) + h]);
+    auto* a_g = reinterpret_cast<__half*>(slots + (first * width));
+    auto* a_u = a_g + (rows * width);
+    const unsigned lane = threadIdx.x % 32U;
+    const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
+    for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+         i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
+      const std::uint64_t r = i / chunks, c = i % chunks;
+      const auto t = static_cast<std::uint64_t>(token_sorted[first + static_cast<std::int64_t>(r)]);
+      const std::uint64_t col = (c * 128U) + (4U * lane);
+      float xv[4], sg[4], su[4], g[4], u[4];
+      Load4(x + (t * static_cast<std::uint64_t>(width)) + col, xv);
+      Load4(suh_g + col, sg);
+      Load4(suh_u + col, su);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        g[j] = xv[j] * sg[j];
+        u[j] = xv[j] * su[j];
+      }
+      Hadamard128(g, lane);
+      Hadamard128(u, lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        g[j] *= kHadScale;
+        u[j] *= kHadScale;
+      }
+      const std::uint64_t at = (r * static_cast<std::uint64_t>(width)) + col;
+      Store4(a_g + at, g);
+      Store4(a_u + at, u);
+    }
+  }
+}
+
+// Gate/up's GEMM problems of list entries [first, first + batch): gate's
+// entry g, up's batch + g; past `live` an empty problem.
+__global__ void ArgsGateUpKernel(const std::int64_t* count, const std::int64_t* slot_base,
+                                 const std::int32_t* list, const std::int32_t* live, int first,
+                                 int batch, int width, int hidden, const float* slots,
+                                 const __half* w, __half* g_out, __half* u_out,
+                                 cutlass::gemm::GemmCoord* problems, std::uint64_t* ptrs,
+                                 std::int64_t* lds) {
+  const int n = *live;
+  const auto wf = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
+  for (int g = static_cast<int>(threadIdx.x); g < batch; g += static_cast<int>(blockDim.x)) {
+    const int h = first + g;
+    std::int64_t m = 0, s = 0;
+    if (h < n) {
+      m = count[list[h]];
+      s = slot_base[list[h]];
+    }
+    const auto* a_g = reinterpret_cast<const __half*>(slots + (s * width));
+    for (int p = 0; p < 2; ++p) {
+      const int j = (p * batch) + g;
+      problems[j] = cutlass::gemm::GemmCoord(static_cast<int>(m), hidden, width);
+      ptrs[j] = reinterpret_cast<std::uint64_t>(a_g + (p == 0 ? 0 : m * width));
+      ptrs[(2 * batch) + j] = reinterpret_cast<std::uint64_t>(
+          w + ((static_cast<std::uint64_t>(p * batch) + static_cast<std::uint64_t>(g)) * wf));
+      ptrs[(4 * batch) + j] = reinterpret_cast<std::uint64_t>(
+          (p == 0 ? g_out : u_out) + (static_cast<std::uint64_t>(s) * hidden));
+      lds[j] = width;
+      lds[(2 * batch) + j] = hidden;
+      lds[(4 * batch) + j] = hidden;
+    }
+  }
+}
+
+// Down's GEMM problems: the GLU rows times expert g's [hidden, width] slab,
+// F32 into the expert's slots.
+__global__ void ArgsDownKernel(const std::int64_t* count, const std::int64_t* slot_base,
+                               const std::int32_t* list, const std::int32_t* live, int first,
+                               int batch, int width, int hidden, const __half* w, const __half* act,
+                               float* slots, cutlass::gemm::GemmCoord* problems,
+                               std::uint64_t* ptrs, std::int64_t* lds) {
+  const int n = *live;
+  const auto wf = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
+  for (int g = static_cast<int>(threadIdx.x); g < batch; g += static_cast<int>(blockDim.x)) {
+    const int h = first + g;
+    std::int64_t m = 0, s = 0;
+    if (h < n) {
+      m = count[list[h]];
+      s = slot_base[list[h]];
+    }
+    problems[g] = cutlass::gemm::GemmCoord(static_cast<int>(m), width, hidden);
+    ptrs[g] = reinterpret_cast<std::uint64_t>(act + (static_cast<std::uint64_t>(s) * hidden));
+    ptrs[batch + g] = reinterpret_cast<std::uint64_t>(w + (static_cast<std::uint64_t>(g) * wf));
+    ptrs[(2 * batch) + g] = reinterpret_cast<std::uint64_t>(slots + (s * width));
+    lds[g] = hidden;
+    lds[batch + g] = width;
+    lds[(2 * batch) + g] = width;
+  }
+}
+
+__device__ __forceinline__ float Act(float x, int act) {
+  if (act == 0) return x / (1.0F + __expf(-x));
+  const float t = 0.7978845608028654F * (x + (0.044715F * x * x * x));
+  return 0.5F * x * (1.0F + tanhf(t));
+}
+
+// The fused kernel's step between its products, per 128 columns of a row:
+// gate's and up's output rotations (H128, svh, 1 / sqrt(128)), the GLU, and
+// down's input rotation (suh, H128, 1 / sqrt(128)), F16 into gate's rows.
+__global__ void __launch_bounds__(kWarps * 32)
+    GluKernel(const std::int64_t* count, const std::int64_t* slot_base, const std::int32_t* list,
+              const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
+              int batch, int hidden, int act, __half* g, const __half* u) {
+  const int n = min(first + batch, *live);
+  for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+    const std::int32_t e = list[h];
+    const std::int64_t rows = count[e], s = slot_base[e];
+    const auto e_count = static_cast<std::uint64_t>(experts);
+    const auto* svh_g = reinterpret_cast<const __half*>(tables[(2U * e_count) + h]);
+    const auto* svh_u = reinterpret_cast<const __half*>(tables[(5U * e_count) + h]);
+    const auto* suh_d = reinterpret_cast<const __half*>(tables[(7U * e_count) + h]);
+    const unsigned lane = threadIdx.x % 32U;
+    const std::uint64_t chunks = static_cast<std::uint64_t>(hidden) / 128U;
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
+    for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+         i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
+      const std::uint64_t r = i / chunks, c = i % chunks;
+      const std::uint64_t col = (c * 128U) + (4U * lane);
+      const std::uint64_t at = ((static_cast<std::uint64_t>(s) + r) * hidden) + col;
+      float gv[4], uv[4], sg[4], su[4], sd[4];
+      Load4(g + at, gv);
+      Load4(u + at, uv);
+      Load4(svh_g + col, sg);
+      Load4(svh_u + col, su);
+      Load4(suh_d + col, sd);
+      Hadamard128(gv, lane);
+      Hadamard128(uv, lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        gv[j] = Act(gv[j] * kHadScale * sg[j], act) * (uv[j] * kHadScale * su[j]) * sd[j];
+      Hadamard128(gv, lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) gv[j] *= kHadScale;
+      Store4(g + at, gv);
+    }
+  }
+}
+
+// Down's output rotation per 128 columns of each slot row (H128, svh,
+// 1 / sqrt(128)) times the row's routing weight, F32 in place.
+__global__ void __launch_bounds__(kWarps * 32)
+    OutKernel(const std::int64_t* count, const std::int64_t* slot_base, const std::int32_t* list,
+              const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
+              int batch, int width, const __half* weight_sorted, float* slots) {
+  const int n = min(first + batch, *live);
+  for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
+    const std::int32_t e = list[h];
+    const std::int64_t rows = count[e], s = slot_base[e];
+    const auto* svh_d =
+        reinterpret_cast<const __half*>(tables[(8U * static_cast<std::uint64_t>(experts)) + h]);
+    const unsigned lane = threadIdx.x % 32U;
+    const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
+    for (std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * kWarps) + (threadIdx.x / 32U);
+         i < total; i += static_cast<std::uint64_t>(gridDim.x) * kWarps) {
+      const std::uint64_t r = i / chunks, c = i % chunks;
+      const std::uint64_t col = (c * 128U) + (4U * lane);
+      float* row = slots + ((static_cast<std::uint64_t>(s) + r) * width) + col;
+      const float4 z = *reinterpret_cast<const float4*>(row);
+      float v[4] = {z.x, z.y, z.z, z.w}, sv[4];
+      Load4(svh_d + col, sv);
+      Hadamard128(v, lane);
+      const float scale = kHadScale * __half2float(weight_sorted[s + static_cast<std::int64_t>(r)]);
+      *reinterpret_cast<float4*>(row) = make_float4(v[0] * sv[0] * scale, v[1] * sv[1] * scale,
+                                                    v[2] * sv[2] * scale, v[3] * sv[3] * scale);
+    }
+  }
+}
+
+std::string Error(const char* what, cudaError_t error) {
+  return std::format("heavy EXL3 MoE tier: {}: {}", what, cudaGetErrorString(error));
+}
+
+// Reconstructs list entries [first, first + batch) of projection `j` (0 gate,
+// 1 up, 2 down) in the rotated basis into consecutive [k, n] slabs at w.
+cudaError_t Reconstruct(const void* kernel, __half* w, const std::uint64_t* tables, int experts,
+                        int j, int first, int batch, int k, int n, const std::int32_t* live,
+                        cudaStream_t stream) {
+  half* unpacked = reinterpret_cast<half*>(w);
+  const std::uint64_t* packed =
+      tables + ((3U * static_cast<std::uint64_t>(j)) * static_cast<std::uint64_t>(experts)) + first;
+  int blocks_n = n / 16;
+  std::size_t stride = static_cast<std::size_t>(k) * static_cast<std::size_t>(n);
+  const std::int32_t* live_count = live;
+  int first_entry = first;
+  int matrices = batch;
+  void* args[] = {&unpacked, &packed, &blocks_n, &stride, &live_count, &first_entry, &matrices};
+  return cudaLaunchKernel(kernel,
+                          dim3(static_cast<unsigned>(n / 128), static_cast<unsigned>(k / 16),
+                               static_cast<unsigned>(std::min(batch, kSpread))),
+                          dim3(256), args, 0, stream);
+}
+
+template <class Gemm, class Out>
+std::string RunGemm(cutlass::gemm::GemmCoord* problems, int count, std::uint64_t* ptrs,
+                    std::int64_t* lds, int sms, int blocks, cudaStream_t stream) {
+  typename Gemm::EpilogueOutputOp::Params epilogue(1.0F, 0.0F);
+  auto* pa = reinterpret_cast<cutlass::half_t**>(ptrs);
+  auto* pb = reinterpret_cast<cutlass::half_t**>(ptrs + count);
+  auto* pd = reinterpret_cast<Out**>(ptrs + (2 * count));
+  typename Gemm::Arguments arguments(problems, count, sms * blocks, epilogue, pa, pb, pd, pd, lds,
+                                     lds + count, lds + (2 * count), lds + (2 * count));
+  Gemm gemm;
+  if (gemm.initialize(arguments, nullptr, stream) != cutlass::Status::kSuccess)
+    return "heavy EXL3 MoE tier: CUTLASS refused the grouped GEMM";
+  if (const auto status = gemm.run(stream); status != cutlass::Status::kSuccess)
+    return std::format("heavy EXL3 MoE tier: grouped GEMM: {}", cutlassGetStatusString(status));
+  return {};
+}
+
+template <class Gemm>
+int Blocks() {
+  const int smem = static_cast<int>(sizeof(typename Gemm::GemmKernel::SharedStorage));
+  if (smem >= (48 << 10) &&
+      cudaFuncSetAttribute(cutlass::Kernel<typename Gemm::GemmKernel>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+    return 0;
+  return Gemm::maximum_active_blocks();
+}
+
+}  // namespace
+
+std::string Check(const Operands& o) {
+  const std::uint64_t assignments =
+      static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
+  if (o.width < 128 || o.hidden < 128 || o.width % 128 != 0 || o.hidden % 128 != 0 ||
+      o.experts < 1 || o.experts > 4096 || o.used < 1 || o.tokens < 1 || assignments > INT32_MAX ||
+      o.rows < 1 || (o.act != 0 && o.act != 1) ||
+      o.batch != BatchExperts(o.experts, o.width, o.hidden) ||
+      Batches(o.experts, assignments, o.rows, o.batch) < 1 || o.reconstruct_gu == nullptr ||
+      o.reconstruct_d == nullptr)
+    return std::format(
+        "heavy EXL3 MoE tier: width {} hidden {} experts {} used {} tokens {} rows {} batch {}",
+        o.width, o.hidden, o.experts, o.used, o.tokens, o.rows, o.batch);
+  // CUTLASS's GemmCoord and the kernels' row indexing are int.
+  if (static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.hidden) > INT32_MAX ||
+      assignments * static_cast<std::uint64_t>(o.width) > INT32_MAX * 8ULL)
+    return "heavy EXL3 MoE tier: dimensions exceed the kernels' indexing";
+  const auto l = ScratchLayout(o.experts, assignments, o.width, o.hidden, o.batch);
+  if (o.scratch % kAlign != 0 || o.scratch_bytes < l.total)
+    return std::format("heavy EXL3 MoE tier: scratch {} bytes, {} needed", o.scratch_bytes,
+                       l.total);
+  if (o.count == 0 || o.slot_base == 0 || o.token_sorted == 0 || o.weight_sorted == 0 ||
+      o.tables == 0 || o.x_half % 16 != 0 || o.x_half == 0 || o.slots % 16 != 0 || o.slots == 0)
+    return "heavy EXL3 MoE tier: operand alignment";
+  return {};
+}
+
+bool Prepare(int* blocks_gu, int* blocks_d) {
+  *blocks_gu = Blocks<GemmF16>();
+  *blocks_d = Blocks<GemmF32>();
+  return *blocks_gu > 0 && *blocks_d > 0;
+}
+
+std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* stream_handle,
+                bool* queued) {
+  *queued = false;
+  if (auto checked = Check(o); !checked.empty()) return checked;
+  if (sms < 1 || blocks_gu < 1 || blocks_d < 1)
+    return "heavy EXL3 MoE tier: no co-resident GEMM blocks";
+  auto stream = static_cast<cudaStream_t>(stream_handle);
+  const std::uint64_t assignments =
+      static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
+  const auto l = ScratchLayout(o.experts, assignments, o.width, o.hidden, o.batch);
+  const std::uint64_t s = o.scratch;
+  auto* list = At<std::int32_t>(s, l.list);
+  auto* live = At<std::int32_t>(s, l.live);
+  auto* tables = At<std::uint64_t>(s, l.tables);
+  auto* g = At<__half>(s, l.g);
+  auto* u = At<__half>(s, l.u);
+  auto* w = At<__half>(s, l.w);
+  auto* problems_gu = At<cutlass::gemm::GemmCoord>(s, l.problems_gu);
+  auto* ptrs_gu = At<std::uint64_t>(s, l.ptrs_gu);
+  auto* lds_gu = At<std::int64_t>(s, l.lds_gu);
+  auto* problems_d = At<cutlass::gemm::GemmCoord>(s, l.problems_d);
+  auto* ptrs_d = At<std::uint64_t>(s, l.ptrs_d);
+  auto* lds_d = At<std::int64_t>(s, l.lds_d);
+  const auto* count = At<const std::int64_t>(o.count, 0);
+  const auto* slot_base = At<const std::int64_t>(o.slot_base, 0);
+  const auto* token_sorted = At<const std::int64_t>(o.token_sorted, 0);
+  const auto* weight_sorted = At<const __half>(o.weight_sorted, 0);
+  auto* slots = At<float>(o.slots, 0);
+  const int most = MaxHeavy(o.experts, assignments, o.rows);
+
+  PlanKernel<<<1, kPlanThreads, 0, stream>>>(
+      count, o.experts, o.rows, At<const std::uint64_t>(o.tables, 0), list, live, tables);
+  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("plan", e);
+  *queued = true;
+  // Blocks an expert of the row kernels (a warp a row's 128 columns): sized
+  // for the fewest rows a heavy expert has (rows + 1); each loops over the rest.
+  const auto row_blocks = [&](int columns) {
+    const std::uint64_t warps =
+        (static_cast<std::uint64_t>(o.rows) + 1U) * (static_cast<unsigned>(columns) / 128U);
+    return static_cast<unsigned>(std::clamp<std::uint64_t>((warps + kWarps - 1) / kWarps, 1, 1024));
+  };
+  GatherKernel<<<dim3(row_blocks(o.width), static_cast<unsigned>(std::min(most, kSpread))),
+                 kWarps * 32, 0, stream>>>(At<const __half>(o.x_half, 0), count, slot_base,
+                                           token_sorted, list, live, tables, o.experts, o.width,
+                                           slots);
+  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gather", e);
+  const std::uint64_t wf =
+      static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.hidden);
+  for (int first = 0; first < most; first += o.batch) {
+    if (cudaError_t e = Reconstruct(o.reconstruct_gu, w, tables, o.experts, 0, first, o.batch,
+                                    o.width, o.hidden, live, stream);
+        e != cudaSuccess)
+      return Error("reconstruct gate", e);
+    if (cudaError_t e =
+            Reconstruct(o.reconstruct_gu, w + (static_cast<std::uint64_t>(o.batch) * wf), tables,
+                        o.experts, 1, first, o.batch, o.width, o.hidden, live, stream);
+        e != cudaSuccess)
+      return Error("reconstruct up", e);
+    ArgsGateUpKernel<<<1, 64, 0, stream>>>(count, slot_base, list, live, first, o.batch, o.width,
+                                           o.hidden, slots, w, g, u, problems_gu, ptrs_gu, lds_gu);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("gate/up arguments", e);
+    if (auto failed = RunGemm<GemmF16, cutlass::half_t>(problems_gu, 2 * o.batch, ptrs_gu, lds_gu,
+                                                        sms, blocks_gu, stream);
+        !failed.empty())
+      return failed;
+    GluKernel<<<dim3(row_blocks(o.hidden), static_cast<unsigned>(std::min(o.batch, kSpread))),
+                kWarps * 32, 0, stream>>>(count, slot_base, list, live, tables, o.experts, first,
+                                          o.batch, o.hidden, o.act, g, u);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("GLU", e);
+    if (cudaError_t e = Reconstruct(o.reconstruct_d, w, tables, o.experts, 2, first, o.batch,
+                                    o.hidden, o.width, live, stream);
+        e != cudaSuccess)
+      return Error("reconstruct down", e);
+    ArgsDownKernel<<<1, 64, 0, stream>>>(count, slot_base, list, live, first, o.batch, o.width,
+                                         o.hidden, w, g, slots, problems_d, ptrs_d, lds_d);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("down arguments", e);
+    if (auto failed =
+            RunGemm<GemmF32, float>(problems_d, o.batch, ptrs_d, lds_d, sms, blocks_d, stream);
+        !failed.empty())
+      return failed;
+    OutKernel<<<dim3(row_blocks(o.width), static_cast<unsigned>(std::min(o.batch, kSpread))),
+                kWarps * 32, 0, stream>>>(count, slot_base, list, live, tables, o.experts, first,
+                                          o.batch, o.width, weight_sorted, slots);
+    if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("output rotation", e);
+  }
+  return {};
+}
+
+}  // namespace llmp::kernels::exl3::heavy

@@ -798,7 +798,8 @@ records every added upstream file hash, the patch and prepared-tree digest (`7dc
     at tile shapes 1 to 7 (since v1.6.6, slice D2: the 16-row shapes 1 to 4
     and the 32-, 48- and 64-row shapes 5 to 7);
   - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005/0006/0007,
-    Apache-2.0), which includes the GEMV kernel's header and the three
+    Apache-2.0; `MIT AND Apache-2.0` since patch 0012, whose
+    `llmp_reconstruct_live_kernel` ports `reconstruct_batch_kernel`), which includes the GEMV kernel's header and the three
     sources patch 0003 reduces to their kernels, and instantiates what the
     native linear launches: both reconstruction kernels across all 24 integer
     variants, the 3inst K4 and MCG/mul1 K2/K3/K4 GEMV, three Hadamard variants, and `add.cu`'s kernels as that

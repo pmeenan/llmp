@@ -6,8 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <expected>
 #include <format>
 #include <memory>
@@ -24,6 +28,7 @@
 #include "ir/graph.h"
 #include "kernels/common/composite_source.h"
 #include "kernels/exl3/grouped_moe.h"
+#include "kernels/exl3/heavy_moe.h"
 #include "kernels/exl3/implementations.h"
 #include "kernels/exl3/input_conversion.h"
 #include "kernels/exl3/launch.h"
@@ -91,6 +96,8 @@ class Runtime final : public SelectedLaunch {
   std::unique_ptr<LaunchContext> launch;
   std::unique_ptr<ReconGemm> gemm;
   int grouped_blocks = -1;
+  // The heavy-expert tier's GEMMs' co-resident blocks (heavy::Prepare), once.
+  int heavy_blocks_gu = -1, heavy_blocks_d = -1;
 
  private:
   int device_;
@@ -145,7 +152,12 @@ class Bound final : public BoundSelectedCall {
         ran = runtime_.launch->MoeCoop(coop);
         break;
       case Kind::kMoeFused:
-        ran = runtime_.launch->MoeFused(moe_fused);
+        if (moe_fused.heavy_rows > 0) {
+          const LaunchContext::HeavyTier tier{.run = &RunHeavy, .context = this};
+          ran = runtime_.launch->MoeFused(moe_fused, &tier);
+        } else {
+          ran = runtime_.launch->MoeFused(moe_fused);
+        }
         break;
       case Kind::kGrouped:
         ran = runtime_.launch->Run([&](void* native) -> std::expected<void, KernelFailure> {
@@ -171,11 +183,19 @@ class Bound final : public BoundSelectedCall {
     if (!ran) return std::unexpected(Convert(ran.error()));
     return {};
   }
+  // The heavy-expert tier (heavy_moe.h), inside the fused prefill MoE's launches.
+  static std::string RunHeavy(const void* context, void* stream, bool* queued) {
+    const auto& self = *static_cast<const Bound*>(context);
+    return heavy::Run(self.heavy_moe, self.runtime_.launch->sm_count(), self.heavy_blocks_gu,
+                      self.heavy_blocks_d, stream, queued);
+  }
   std::uint64_t convert_x = 0, convert_y = 0, convert_elements = 0;
   MultiLinearOperands multi{};
   RoutedLinearOperands routed{};
   MoeCoopOperands coop{};
   MoeFusedOperands moe_fused{};
+  heavy::Operands heavy_moe{};
+  int heavy_blocks_gu = 0, heavy_blocks_d = 0;
   grouped::Operands grouped_moe{};
   int grouped_blocks = 0;
   MultiGemmPlan multi_plan{};
@@ -235,6 +255,37 @@ struct FusedLayout {
                 slot_of = 0, x_half = 0, state_g = 0, state_u = 0, interm_g = 0, interm_u = 0,
                 slots = 0, total = 0;
 };
+// The heavy-expert tier's bound override: -1 the policy, 0 no heavy tier, a
+// row count that bound for every codebook. LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS
+// sets it once, before the first plan; tests set it directly.
+std::atomic<int> heavy_rows_override{-1};
+
+// The heavy-expert tier's bound for the codebook (selected_source.h; per
+// codebook: MCG measured 256, mul1 and 3INST off, unmeasured), or the override.
+int HeavyExpertRows(format::Codebook codebook) {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): once, before this process's first plan
+    const char* text = std::getenv("LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS");
+    if (text == nullptr) return;
+    int rows = 0;
+    const std::string_view view(text);
+    const auto parsed = std::from_chars(view.data(), view.data() + view.size(), rows);
+    if (view.empty() || parsed.ec != std::errc{} || parsed.ptr != view.data() + view.size() ||
+        rows < 0 || rows > kMoeFusedMaxAssignments) {
+      // A mistyped A/B arm must not silently run the policy.
+      std::fprintf(stderr, "LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS='%s' is 0 (off) or a row count\n",
+                   text);
+      std::abort();
+    }
+    heavy_rows_override.store(rows);
+  });
+  if (const int rows = heavy_rows_override.load(); rows >= 0) return rows;
+  if (codebook == format::Codebook::kMcg) return kMoeHeavyRowsMcg;
+  if (codebook == format::Codebook::kMul1) return kMoeHeavyRowsMul1;
+  return 0;
+}
+
 FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidden, bool f32,
                          int groups) {
   const auto a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
@@ -276,11 +327,18 @@ class Call final : public SelectedCall {
                ? kReconWorkspaceBytes
                : 0U;
   }
+  int HeavyBatch() const { return heavy::BatchExperts(experts, k, n); }
+  std::uint64_t HeavyScratch() const {
+    if (heavy_rows <= 0) return 0;
+    const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
+    return heavy::ScratchLayout(experts, a, k, n, HeavyBatch()).total;
+  }
   std::uint64_t scratch_bytes() const override {
     if (kind == Kind::kBias) return 0;
     if (kind == Kind::kCoop) return CoopScratch(experts, used, tokens, k, n, convert_input).total;
     if (kind == Kind::kMoeFused)
-      return FusedScratch(experts, used, tokens, k, n, convert_input, groups).total;
+      return FusedScratch(experts, used, tokens, k, n, convert_input, groups).total +
+             HeavyScratch();
     if (kind == Kind::kGrouped)
       return grouped::ScratchLayout(experts, used, tokens, k, n,
                                     grouped::BatchExperts(experts, k, n))
@@ -301,20 +359,28 @@ class Call final : public SelectedCall {
     return conversion + slice + WorkspaceBytes() + (kind == Kind::kFused ? 0 : input);
   }
   std::uint64_t host_bytes() const override {
-    // At most 16 reconstruction slices. Cover both descriptors (2.5 KiB),
+    // At most 16 reconstruction slices. Cover both descriptors (3 KiB),
     // two pinned-algorithm copies (4 KiB), twice the maximum capacity of
     // both per-run slice vectors (8 KiB), slice indices and allocation
     // headers and the two format-part vectors (under 1 KiB). The checked
     // sum is below this 16 KiB owner.
-    static_assert(sizeof(Call) <= 1024 && sizeof(Bound) <= 1536);
+    static_assert(sizeof(Call) <= 1024 && sizeof(Bound) <= 2048);
     static_assert(sizeof(LtAlgorithm) <= 128 && sizeof(ReconstructOperands) <= 128 &&
                   sizeof(ReconGemmOperands) <= 128);
     static_assert(kMaxDimension <= 16 * kReconstructSliceColumns);
     return 16384;
   }
   std::uint64_t launches() const override {
-    if (kind == Kind::kCoop) return 5;      // lazy zero, prepare, rotation, gate/up, down
-    if (kind == Kind::kMoeFused) return 6;  // lazy zero, prepare, up to 3 row tiers, gather
+    if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
+    if (kind == Kind::kMoeFused) {
+      // lazy zero, prepare, up to 3 row tiers, gather; the heavy tier's plan and
+      // gather, then 9 a batch (reconstruct gate and up, arguments, GEMM, GLU,
+      // reconstruct down, arguments, GEMM, output rotation).
+      const std::uint64_t a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
+      return 6U + (heavy_rows > 0 ? 2U + (9U * static_cast<unsigned>(heavy::Batches(
+                                                   experts, a, heavy_rows, HeavyBatch())))
+                                  : 0U);
+    }
     if (kind == Kind::kGrouped) {
       // lazy zero, route, gather, then per batch reconstruct, arguments and the
       // GEMM, then the scatter.
@@ -441,6 +507,39 @@ class Call final : public SelectedCall {
         o.rows_max = kMoeFusedRows;
         if (auto prepared = LaunchContext::PrepareMoeFused(o); !prepared)
           return std::unexpected(Convert(prepared.error()));
+        if (heavy_rows > 0) {
+          // The GEMMs' shared-memory opt-in and occupancy, once a device runtime,
+          // before any capture.
+          if (runtime.heavy_blocks_gu < 0 &&
+              !heavy::Prepare(&runtime.heavy_blocks_gu, &runtime.heavy_blocks_d))
+            return Reject("the heavy-expert tier's GEMMs refused their shared memory");
+          auto& h = bound->heavy_moe;
+          h = {.experts = experts,
+               .width = k,
+               .hidden = n,
+               .used = used,
+               .tokens = tokens,
+               .act = activation,
+               .rows = heavy_rows,
+               .batch = HeavyBatch(),
+               .count = o.count,
+               .slot_base = o.slot_base,
+               .token_sorted = o.token_sorted,
+               .weight_sorted = o.weight_sorted,
+               .tables = o.tables,
+               .x_half = convert_input ? o.x_half : o.x,
+               .slots = o.slots,
+               .scratch = scratch.base + l.total,
+               .scratch_bytes = scratch.bytes - l.total,
+               .reconstruct_gu =
+                   llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(codebook), bits, half_bit),
+               .reconstruct_d = llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(codebook),
+                                                                 bits_down, half_down)};
+          if (auto failed = heavy::Check(h); !failed.empty()) return Reject(failed);
+          o.heavy_rows = heavy_rows;
+          bound->heavy_blocks_gu = runtime.heavy_blocks_gu;
+          bound->heavy_blocks_d = runtime.heavy_blocks_d;
+        }
         return bound;
       }
       const auto l = CoopScratch(experts, used, tokens, k, n, convert_input);
@@ -707,8 +806,10 @@ class Call final : public SelectedCall {
   std::uint64_t ids_stride = 0;
   // The fused MoE's (kCoop): k is W, n is F; bits/half_bit gate and up's.
   std::array<std::vector<TensorRef>, 3> coop_parts{};
-  // The fused prefill MoE's (kMoeFused) expert groups, from the device's SMs.
+  // The fused prefill MoE's (kMoeFused) expert groups, from the device's SMs,
+  // and its heavy-expert bound (0: no heavy tier; HeavyExpertRows).
   int groups = 0;
+  int heavy_rows = 0;
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
   TensorRef routing{};
   TensorRef scale{};
@@ -1490,7 +1591,12 @@ class Source final : public kernels::SelectedSource {
               routed_decl.variant +
               "; fused prefill MoE (exl3_moe): expert groups of 8 blocks, rotation, gate/up, "
               "GLU, down and rotation an expert, 64/32/16-row tiles (mul1), slots gathered in k "
-              "order";
+              "order" +
+              std::format(
+                  "; heavy-expert tier above {} rows (MCG) or {} (mul1; 0 none): "
+                  "llmp_reconstruct_live_kernel to F16 (rotated basis) and CUTLASS {} GemmGrouped "
+                  "64x128x32x3 sm80 (gate/up F16 out, down F32 into the slots)",
+                  kMoeHeavyRowsMcg, kMoeHeavyRowsMul1, LLMP_EXL3_CUTLASS_TREE);
           fused_decl.capability->shape.min_rows =
               static_cast<std::uint64_t>(kMoeCoopMaxTokens) + 1U;
           fused_decl.capability->shape.max_rows =
@@ -2019,6 +2125,19 @@ class Source final : public kernels::SelectedSource {
         return Reject("the fused prefill MoE has no kernel for these rates, codebook or widths");
       call->groups = llmp_exl3::MoeFusedGroups(defaults_->sms);
       if (call->groups < 1) return Reject("the device holds no fused prefill MoE expert group");
+      const int rows = HeavyExpertRows(call->codebook);
+      // The heavy tier runs where an expert can pass its bound (a router's top-k
+      // experts are distinct, so an expert holds at most one row a token; were
+      // they not, the fused kernel still takes every expert of a call without
+      // the tier) and its kernels exist.
+      if (rows > 0 && tokens > static_cast<std::uint64_t>(rows) &&
+          heavy::MaxHeavy(call->experts, used * tokens, rows) > 0 &&
+          width * hidden <= static_cast<std::uint64_t>(INT32_MAX) &&
+          llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits,
+                                           call->half_bit) != nullptr &&
+          llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits_down,
+                                           call->half_down) != nullptr)
+        call->heavy_rows = rows;
     }
     return call;
   }
@@ -2085,6 +2204,8 @@ class Source final : public kernels::SelectedSource {
   std::vector<execution::Implementation> declarations_;
 };
 }  // namespace
+
+void SetHeavyExpertRowsOverride(int rows) { heavy_rows_override.store(rows < 0 ? -1 : rows); }
 std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
   const auto facts = providers::QueryDeviceFacts(device);
   int current = -1, sms = 0;
