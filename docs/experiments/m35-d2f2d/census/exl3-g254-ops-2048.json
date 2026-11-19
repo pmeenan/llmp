@@ -1,0 +1,55 @@
+{
+ "engine": "exllamav3==1.6.6",
+ "depth": 2048,
+ "chunk": 2048,
+ "prefill_wall_ms": 2065.716068027541,
+ "tok_s": 991.4237642327789,
+ "sum_module_ms": 665.623102742713,
+ "modules": {
+  "top/Embedding/model.language_model.embed_tokens": {
+   "cls": "Embedding",
+   "ms": 4.825023923069239,
+   "launches": 3
+  },
+  "attn_norm": {
+   "cls": "RMSNorm",
+   "ms": 3.1055040264036506,
+   "launches": 90
+  },
+  "attn": {
+   "cls": "SlidingAttention",
+   "ms": 144.41632056236267,
+   "launches": 90
+  },
+  "attn_post_norm": {
+   "cls": "RMSNorm",
+   "ms": 5.863263929262757,
+   "launches": 88
+  },
+  "mlp_norm": {
+   "cls": "RMSNorm",
+   "ms": 3.2348160336259753,
+   "launches": 88
+  },
+  "mlp": {
+   "cls": "BlockSparseMLP",
+   "ms": 493.74665424227715,
+   "launches": 88
+  },
+  "mlp_post_norm": {
+   "cls": "RMSNorm",
+   "ms": 7.842880017589778,
+   "launches": 88
+  },
+  "top/RMSNorm/model.language_model.norm": {
+   "cls": "RMSNorm",
+   "ms": 0.02191999927163124,
+   "launches": 1
+  },
+  "top/Linear/lm_head": {
+   "cls": "Linear",
+   "ms": 2.5667200088500977,
+   "launches": 1
+  }
+ }
+}

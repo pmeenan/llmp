@@ -48,6 +48,7 @@ using ::llmp::runtime::ResolveSettings;
 using ::llmp::runtime::SettingSource;
 using ::testing::Contains;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 ModelEntry Model(std::string name, bool drafter = false) {
   ModelEntry entry;
@@ -932,6 +933,21 @@ TEST(ModelSettings, UnpinnedGemma3ClampsMaxSlotsToOneAboveWideContext) {
   EXPECT_THAT(settings.max_slots.basis, HasSubstr("Gemma3 recipe's one owner above 4096 tokens"));
 }
 
+// Gemma 2 and 3 keep their own 128 rows, a retired runner's constant: the
+// basis must not claim a GB10 measurement (D2f-2d review).
+TEST(ModelSettings, Gemma2And3KeepTheirOwnRowsWithAnUncalibratedBasis) {
+  for (const auto* architecture : {"gemma2", "gemma3"}) {
+    SCOPED_TRACE(architecture);
+    auto facts = Facts(architecture);
+    facts.trained_context = 8192;
+    facts.trained_context_from = "stored context";
+    const auto s = Resolved(Model("gemma"), facts);
+    EXPECT_EQ(s.prefill_chunk.value, 128U);
+    EXPECT_THAT(s.prefill_chunk.basis, HasSubstr("runner envelope; uncalibrated"));
+    EXPECT_THAT(s.prefill_chunk.basis, Not(HasSubstr("measured on a GB10")));
+  }
+}
+
 TEST(ModelSettings, GemmaDefaultsKeepAnUncalibratedFourOwnerPreference) {
   auto entry = Model("gemma");
   auto facts = Facts("gemma4");
@@ -940,9 +956,11 @@ TEST(ModelSettings, GemmaDefaultsKeepAnUncalibratedFourOwnerPreference) {
   const auto s = Resolved(entry, facts);
   EXPECT_EQ(s.context.value, 262144U);
   EXPECT_EQ(s.max_slots.value, 4U);
-  EXPECT_EQ(s.prefill_chunk.value, 128U);
+  // Outside a qualified envelope: the engine's measured default (D2f-2d).
+  EXPECT_EQ(s.prefill_chunk.value, 4096U);
+  EXPECT_EQ(s.prefill_chunk.source, SettingSource::kFallback);
   EXPECT_THAT(s.max_slots.basis, HasSubstr("uncalibrated"));
-  EXPECT_THAT(s.prefill_chunk.basis, HasSubstr("uncalibrated"));
+  EXPECT_THAT(s.prefill_chunk.basis, HasSubstr("the engine's default"));
   EXPECT_THAT(s.recompute_ms_per_token.basis, HasSubstr("uncalibrated"));
   EXPECT_FALSE(s.speculation.value);
   for (const auto owners : {1, 2, 4, 8, 16}) {
@@ -1053,11 +1071,11 @@ TEST(ModelSettings, Gemma26ProductionUses1024WithinBoundsAndPreservesSmallerOver
   ASSERT_TRUE(defaults);
   EXPECT_EQ(defaults->context.value, 8192U);
   EXPECT_EQ(defaults->prefill_chunk.value, 1024U);
-  // A wider context than the envelope: the prior recipe.
+  // A wider context than the envelope: the engine's measured default.
   entry.overrides["context"] = std::int64_t{16384};
   auto unbounded = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(unbounded);
-  EXPECT_EQ(unbounded->prefill_chunk.value, 128U);
+  EXPECT_EQ(unbounded->prefill_chunk.value, 4096U);
   entry.overrides["context"] = std::int64_t{8192};
   auto candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);
@@ -1068,7 +1086,7 @@ TEST(ModelSettings, Gemma26ProductionUses1024WithinBoundsAndPreservesSmallerOver
   entry.overrides["max_slots"] = std::int64_t{5};
   auto larger_cohort = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(larger_cohort);
-  EXPECT_EQ(larger_cohort->prefill_chunk.value, 128U);
+  EXPECT_EQ(larger_cohort->prefill_chunk.value, 4096U);
   entry.overrides["max_slots"] = std::int64_t{4};
   entry.overrides["context"] = std::int64_t{8193};
   auto larger_context = ResolveSettings(entry, facts, nullptr, true);
@@ -1096,7 +1114,7 @@ TEST(ModelSettings, Gemma31ProductionUses256WithinBoundsAndPreservesSmallerOverr
   entry.overrides["context"] = std::int64_t{16384};
   candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);
-  EXPECT_EQ(candidate->prefill_chunk.value, 128U);
+  EXPECT_EQ(candidate->prefill_chunk.value, 4096U);
   entry.overrides["context"] = std::int64_t{8192};
   candidate = ResolveSettings(entry, facts, nullptr, true);
   ASSERT_TRUE(candidate);

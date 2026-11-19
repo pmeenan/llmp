@@ -57,6 +57,32 @@ TEST(LlmServingPolicyTest, ActualCapabilitiesAndPreferencesDetermineOneOwnedValu
   EXPECT_EQ(policy->lookahead(), 3U);
 }
 
+// A backend's real per-step bound splits joined prompt steps, never refuses
+// them, and a rule's own tighter bound stays (D2f-2d).
+TEST(LlmServingPolicyTest, TheBackendsJoinedRowBoundCapsJoinedPromptSteps) {
+  auto backend = kBackend;
+  EXPECT_EQ(
+      rt::LlmServingPolicy::Resolve(Source(), backend, Request())->batching().max_prompt_step_rows,
+      0U);
+  backend.max_joined_rows = 25344;
+  auto policy = rt::LlmServingPolicy::Resolve(Source(), backend, Request());
+  ASSERT_TRUE(policy) << policy.error();
+  EXPECT_EQ(policy->batching().max_prompt_step_rows, 25344U);
+  auto request = Request();
+  request.joined_prompt_rows = 2048;
+  policy = rt::LlmServingPolicy::Resolve(Source(), backend, request);
+  ASSERT_TRUE(policy) << policy.error();
+  EXPECT_EQ(policy->batching().max_prompt_step_rows, 2048U);
+  // One owner's chunk beyond the bound splits too (a user's 32,768 override).
+  auto wide = Source();
+  wide.context = 65536;
+  wide.max_rows = 32768;
+  wide.batching.max_segment_rows = 32768;
+  policy = rt::LlmServingPolicy::Resolve(wide, backend, Request());
+  ASSERT_TRUE(policy) << policy.error();
+  EXPECT_EQ(policy->batching().max_segment_rows, 25344U);
+}
+
 TEST(LlmServingPolicyTest, DisablingLanesRemovesTheirActualWorkspace) {
   auto request = Request();
   request.wave_lanes = false;

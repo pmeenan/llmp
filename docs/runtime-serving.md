@@ -661,7 +661,7 @@ artifacts (no process lock, no device), so it runs beside the service.
 | --- | --- | --- | --- |
 | `context` | LLM | tokens, 512 to 2^32−1 | derived: the trained context (GGUF `<arch>.context_length`, `config.json` `max_position_embeddings`, or the original context times a rope scaling factor where that is longer) when below 262,144, within the runner's own ceiling; else fallback 262,144. An override past the ceiling is refused |
 | `speculation` | LLM | boolean | derived: true with a drafter, false without (`--plain`: false) |
-| `prefill_chunk` | LLM | rows, 1 to 262,144 | fallback: 4,096 (DeepSeek above 262,144 tokens of context: 2,048); then capped by the model at its context (below) |
+| `prefill_chunk` | LLM | rows, 1 to 262,144 | fallback: 4,096 (DeepSeek above 262,144 tokens of context: 2,048; Gemma 2 and 3: 128, their retired runners' rows); a qualified envelope's rule may name its own (Gemma 4's); then capped by the model at its context (below) |
 | `max_slots` | LLM | 1 to 16 | fallback: 4; an admitted envelope or calibration may choose fewer. Actual component/backend and paid capacity govern each step |
 | `prefill_floor_tok_s` | LLM | tokens a second, 1 to 1,000,000 | calibrated: a third of the measured prefill speed at short context; else fallback 100 (progress and deadlines, below) |
 | `decode_floor_tok_s` | LLM | tokens a second, 1 to 100,000 | calibrated: a third of the measured decode speed a request at short context (its steps', or its waves' with the peers sharing them); else fallback 5 |
@@ -1818,7 +1818,11 @@ tiles. The reference graph's host
 masks have the separate RE-037 bound of F32 [context, rows] tensors under
 2^31 bytes: 4,095 rows at 131,072 and 2,047 at 262,144. The configured
 prefill chunk's cap stays 262,144 rows, as do the
-runtime's default chunks: Qwen3.8 4,096; DeepSeek 4,096 to a 262,144-token
+runtime's default chunks: Qwen3.8 4,096; Gemma 4 4,096 outside its qualified
+envelopes (D2f-2d: 1.28-1.66x the prefill speed of the 128 rows its retired scalar
+runner took, on 26B-A4B EXL3; inside an envelope its rule's rows stand: 1,024
+on 26B-A4B, 256 on 31B, 512 on E2B/E4B;
+[report](experiments/m35-d2f2d/README.md)); DeepSeek 4,096 to a 262,144-token
 context and 2,048 above it, since its attention mask is sized for the
 whole context (at 1,048,576 its capped 4,024 rows fix 4.50 GiB against
 2,048 rows' 2.36 GiB, room the recorded 1M conversation's state needs). Every supported

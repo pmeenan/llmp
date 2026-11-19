@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # RingW's teacher-forced quality gate (prereg.json "quality", amendment A2), D2f-2d's
-# qgate-gemma.sh (../m35-d2f2d-prefill-chunk, parked) extended to Gemma 4 26B-A4B and 31B:
+# qgate-gemma.sh (../m35-d2f2d, parked) extended to Gemma 4 26B-A4B and 31B:
 # llama.cpp (tools/reference/images/images.json `llamacpp`) on the same GGUF is the independent
 # reference, D3b's method unchanged (bounds from its own spread over five geometries); llmp-runtime
 # is scored through the openai driver at chunk 4,096 (prompts past each window ring's cells).

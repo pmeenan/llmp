@@ -93,12 +93,8 @@ struct GgmlBackendOptions {
 
 class GgmlBackend {
  public:
-  static constexpr kernels::BackendCapabilities Capabilities() {
-    return {.owner_lanes = planner::kMaxLanes,
-            .device_tokens = true,
-            .indexed_masks = true,
-            .device_sampling = true};
-  }
+  // Of the current device (its expert maps' bound, MmqMapRows).
+  static kernels::BackendCapabilities Capabilities();
   // On `stream` of `execution`'s device `device`, lending `cublas` (null:
   // none; a plan needing it is refused) to its launches, which must
   // outlive the backend. Refused before a kernel set is registered

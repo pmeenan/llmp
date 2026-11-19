@@ -1,0 +1,51 @@
+{
+  "slice": "D2f-2d",
+  "written": "2026-11-16, before any run of the new arm",
+  "cause": "A model's default prompt chunk is its serving recipe's prefill_rows unless a qualified envelope's policy rule names one. Gemma 2, 3 and 4 kept prefill_rows = 128 from the retired scalar bounded runners (never measured on the component engine), so every Gemma 4 configuration outside its qualified envelopes (context above 8,192 or more than four owners; every EXL3/non-approved artifact at its default 262,144 context), every Gemma 3 and every Gemma 2 configuration prefills in 128-row chunks. The grouped EXL3 MoE product reconstructs every expert once a step, so 128-row steps cap Gemma 4 26B-A4B EXL3 near 290 tok/s.",
+  "change": "runtime/model_settings.cc: a recipe without its own measured prefill_rows takes the engine's measured default (kDefaultServingRecipe, 4,096 rows, measured on a GB10; docs/runtime-serving.md 'Prefill chunks and cancellation'); Gemma 2/3/4 recipes drop their 128. Qualified envelope rules (Gemma 4 GGUF approvals at context <= 8,192 and <= 4 owners: 1,024 / 256 / E2B-E4B 512) and every other family (own 4,096 or the default 4,096) are unchanged; the state layout's real bounds (StagePrefillRows, RE-037; below the context in whole tiles) still cap the chunk at Setup.",
+  "arms": {
+    "main": "refbuild of main 250efe5f (tools/refbuild path 250efe5f), spark-native",
+    "new": "this tree (main 250efe5f + D2f-2d), spark-native, built on spark",
+    "exl3": "ExLlamaV3 v1.6.6 numbers from docs/experiments/m35-d2f2b-moe-prefill/README.md (same Spark, same IDs recipe); reported, not re-measured unless a cell sits within 0.05 of 0.90x"
+  },
+  "settings_check": {
+    "what": "run.sh settings main|new: llmp-runtime settings --json for every published LLM v1 artifact at its defaults and at context 32,768, and g41 at its defaults",
+    "pass": "every model outside Gemma 2/3/4 resolves byte-identical settings in both arms (its plans and speed are then unchanged by construction: no speed run owed); Gemma 4 inside its qualified envelope keeps its rule's chunk; the changed models are exactly those whose prefill_chunk basis was the 128-row recipe value"
+  },
+  "speed": {
+    "cells": {
+      "g41, g254 (Gemma 4 26B-A4B EXL3)": "context 32,768, C1 prefill at 512, 2,048, 8,192 tokens",
+      "gemma26, gemma31 (GGUF, approved)": "context 32,768 (outside the qualified envelope), C1 prefill at 512, 2,048, 8,192 tokens",
+      "gemma3 (4B QAT Q4_0)": "its default context 4,096, C1 prefill at 512, 2,048, 3,584 tokens",
+      "gemma2 (2B Q8_0)": "its default context 8,192, C1 prefill at 512, 2,048, 6,144 tokens"
+    },
+    "protocol": "--gpu jobs on spark; run.sh speed ARM MODEL CONTEXT DEPTHS 3 NAME (bench.py speed: a warm-up request per depth, then 3 repeats of a cold 1-token prefill and a 64-token generation); the store's page cache dropped before every server start (run.sh dropcache, MemFree/Cached logged); arms alternate (main first on g41, gemma26, gemma3; new first on g254, gemma31, gemma2); no timed arm right after a test set",
+    "prefill_pass": "a speed-only change must win where it runs: new >= 1.05x main (medians) with non-overlapping [min-max] ranges in every cell whose prompt exceeds 128 tokens (all cells here); a cell that fails is a failed gate for that model, whose default then stays as on main (decision tree below)",
+    "decode_pass": "decode plans are unchanged by construction: C1 decode new/main >= 0.97 (medians) or ranges overlapping in every cell",
+    "memory_pass": "bench.py's peak MemAvailable drop: new - main <= max(2 GiB, 10% of main's peak) per model at C1; the run completes without refusal or OOM",
+    "against_exl3": "g41/g254 new prefill against ExLlamaV3's D2f-2b numbers (D-085's 0.90x), reported; a cell below 0.90x stays an open speed item in plan.md"
+  },
+  "concurrency": {
+    "cells": "g41 and gemma26 at context 32,768, 4 slots: run.sh batch ARM MODEL 32768 1,2,4 4096 1 NAME (C1/C2/C4 of 4,096-token prompts released together; prefill_wall_s = time to the last first token, the cell's TTFT); two runs per arm, ABBA (main, new, new, main)",
+    "ttft_pass": "new prefill_wall_s <= main's / 1.05 (both runs' max of new below both runs' min of main / 1.05) in every cell",
+    "memory_pass": "both arms complete every cell; new's peak MemAvailable drop leaves at least 8 GiB of the host's MemTotal free (real resources); the growth over main is reported",
+    "decode": "reported (batch decode includes overlap effects, D2f-2b README)"
+  },
+  "chunk_sweep": {
+    "purpose": "diagnostic: whether the engine's 4,096-row default is the fastest measured option for these models (rule 11), governs no pass",
+    "cells": "new arm, CHUNK = 1024, 2048, 4096, 8192 at 8,192 tokens (context 32,768) for g41, gemma26, gemma31; gemma3 at 3,584 tokens (context 4,096) and gemma2 at 6,144 (context 8,192) with CHUNK 1024, 2048, 4096; 2 repeats each",
+    "decision": "if 4,096 is within 5% of the fastest chunk on every model, the default stands and is recorded as measured for them; if another chunk wins >= 1.05x with ranges apart on a model, the shared default is not changed in this slice (it is measured for Qwen3.8/DeepSeek); the cell is recorded and plan.md gets an open item for a measured per-model chunk (a family override is the last step, owner 2026-11-15)"
+  },
+  "quality": {
+    "exl3": "D2f-2's turn-format truth-spread check (docs/experiments/m35-d2f2-moe-experts/prereg.json addendum quality_turn_format, D2f-2b's recipe): native new against transformers BF16 sdpa on the turn-format texts, bounds ../m35-d2f2-moe-experts/bounds-{g41,g254}-truthspread-turn-text.json unchanged (g41 0.194 / 90 / 0.912%, g254 0.485 / 515 / 2.169%); the new arm at context 16,384 and its default chunk (run.sh q-native new MODEL 16384 0 default), so every prompt (at most 1,035 IDs) is one chunk of the new default, plus an explicit 2,048-row cell; truth regenerated by D2f-2b's recipe (its digest checked by turn_rows.py)",
+    "gguf": "Gemma4WideServingGpu.* (J3's gate: joined - alone <= llama.cpp's own envelope + 2 sigma at context 32,768, eight slots, the served default chunk, now 4,096) for 26B and 31B, on the new tree",
+    "gemma3_gemma2": "their models tests (GemmaNativeV1ServingGpu, GemmaEngineServing*, gemma2/gemma3 selections) on the new tree",
+    "pass": "every cell within its bounds; on a failure the change is a defect for that model until shown otherwise (compare the same cell at 128 rows on main); never loosen a bound"
+  },
+  "decision_tree": {
+    "all_pass": "land: the engine's default for every recipe without its own measured chunk",
+    "a_model_fails_prefill_or_ttft": "that model keeps a measured recipe value (its fastest measured chunk from the sweep, with numbers), not 128 unless 128 is measured fastest",
+    "memory_fails": "cap the default chunk by measured workspace (a recipe deep-context rule as DeepSeek's) and re-measure that model",
+    "quality_fails": "debug against main's 128-row arm at the same cell; no landing for that model's default until it passes"
+  }
+}

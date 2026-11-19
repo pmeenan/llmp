@@ -258,6 +258,14 @@ class GgmlConstructionGpu : public testing::TestWithParam<bool> {
   std::unique_ptr<Life, Retire> life;
 };
 
+// The joined-row bound is the device's opt-in shared memory over the expert
+// maps' 4 bytes a token (D2f-2d); its value is printed for the docs.
+TEST_P(GgmlConstructionGpu, DeclaresTheExpertMapJoinedRowBound) {
+  const auto caps = kg::GgmlBackend::Capabilities();
+  std::printf("MmqMapRows=%u\n", static_cast<unsigned>(caps.max_joined_rows));
+  EXPECT_GT(caps.max_joined_rows, 0U);
+}
+
 TEST_P(GgmlConstructionGpu, MissingPartialAndRefusedFunderCannotAllocateNativeStorage) {
   const auto probe = life->probe;
   const auto charge = [probe](std::uint64_t bytes) { return probe->Charge(bytes); };

@@ -345,6 +345,9 @@ struct ServingRecipe {
   // Profile defaults may depend on the admitted envelope. Settings remain
   // preferences; actual component/backend and paid capacity bound execution.
   bool bounded = false;
+  // A family's own measured prompt chunk (0: the engine's measured default,
+  // kDefaultServingRecipe's, D2f-2d); a qualified envelope's policy rule
+  // names its own (PolicyRule::prefill_chunk).
   std::uint32_t prefill_rows = 0;
   // Above this context, `deep_prefill_rows` (the mask's memory; 0: none).
   std::uint32_t deep_context = 0;

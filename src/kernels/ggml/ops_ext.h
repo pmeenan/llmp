@@ -54,6 +54,10 @@ bool DenseMmvqShapeSelected(const LaunchContext& launch, ggml_type type, std::in
 // Q8_1 activations (mmvq.cu:1484-1486); MMQ's expert maps for mul_mat_id,
 // its quantized activations and the stream-k fixup buffer
 // (mmq.cu:199-278, mmq.cuh:1446-1455).
+// The most tokens one mul_mat_id step's expert maps hold on the current
+// device: the maps' helper keeps 4 bytes per token in shared memory
+// (mmid.cu:136-147) and packs a token in 22 bits; 0 when no device is known.
+std::uint32_t MmqMapRows();
 std::expected<std::uint64_t, KernelFailure> PlanMulMatVecQ(const LaunchContext& launch,
                                                            const ggml_tensor* node);
 std::expected<std::uint64_t, KernelFailure> PlanMulMatQ(const LaunchContext& launch,
@@ -369,7 +373,7 @@ std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggm
 // CheckFlashAttnFa2): the mask classification's bytes from the pool, then the
 // FA2 forward kernel; lowering chooses it by measured band (lower.cc).
 std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext& launch,
-                                                            const ggml_tensor* node);
+                                                             const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node);
 // Prompt rows below this keep GGML's kernels: the shortest chunk the measured
 // bands cover (FA2's query tiles are 64 or 128 rows).

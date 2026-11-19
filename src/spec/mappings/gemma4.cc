@@ -309,7 +309,8 @@ constexpr auto kParams = Concat(kBaseParams, GgufAttentionParams<false>("attenti
 // join too (slice J3, docs/experiments/m35-j3-gemma4-wide: quality against
 // llama.cpp's own batch spread at 32,768 and eight owners, decodes at reads
 // to 20K, and speed against owners alone); those rules name no prompt chunk,
-// so serving takes the recipe's 128 rows there. E2B and E4B (approved only
+// so serving takes the engine's measured default there (slice D2f-2d,
+// docs/experiments/m35-d2f2d). E2B and E4B (approved only
 // within 8,192 and four owners) still step each owner alone outside it.
 // E2B and E4B (gated by their per-layer inputs) take 512-row prompt chunks
 // at every context: F16's 8K prefill sweep (docs/experiments/
@@ -418,7 +419,6 @@ constexpr std::array<std::uint32_t, 2> kVerifyHeads{256, 512};
 constexpr ServingRecipe kServing{.family = "Gemma",
                                  .name = "Gemma4",
                                  .bounded = true,
-                                 .prefill_rows = 128,
                                  .multirow_verify_qualified = true,
                                  .multirow_verify_head_dims = kVerifyHeads,
                                  .exact_verify_qualified = true,

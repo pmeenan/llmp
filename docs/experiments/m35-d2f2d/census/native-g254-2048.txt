@@ -1,0 +1,27 @@
+3328 kernels, 2 bursts; last burst 1664 kernels
+prefill wall 838.5 ms (first kernel start to last end; last end 838544928 ns), busy 837.2 ms, summed kernel time 839.4 ms
+   260.48 ms  31.0%  x15     void exl3_moe_kernel<(int)2, (int)256, (int)1, (int)16, (bool)0, (bool)0>(const __half *, __half *, __half *, __half *, __half *, float *, c
+   243.76 ms  29.0%  x14     void exl3_moe_kernel<(int)3, (int)256, (int)1, (int)16, (bool)0, (bool)0>(const __half *, __half *, __half *, __half *, __half *, float *, c
+    52.79 ms   6.3%  x117    void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_f16_256x128_32x3_nn_align8>(T1::Params)
+    27.64 ms   3.3%  x150    void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, con
+    27.61 ms   3.3%  x29     <unnamed>::GatherKernel(float *, const float *, const int *, int, int)
+    26.95 ms   3.2%  x90     void k_bin_bcast<&op_add, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3,
+    20.89 ms   2.5%  x30     nvjet_sm121_hss_mma_128x208x64_2_32x104x64_tmaAB_alignCD4_bz_NNNN
+    18.96 ms   2.3%  x29     llmp::kernels::exl3::<unnamed>::PrepareMoeFusedKernel(llmp::kernels::exl3::MoeFusedOperands)
+    18.19 ms   2.2%  x5      void flash_attn_ext_f16<(int)512, (int)512, (int)8, (int)8, (bool)0, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, co
+    15.61 ms   1.9%  x55     nvjet_sm121_hss_mma_128x176x64_2_32x88x64_tmaAB_alignCD4_bz_NNNN
+    14.95 ms   1.8%  x25     void llmp_fa2::<unnamed>::Forward<llmp_fa2::Flash_fwd_kernel_traits<(int)256, (int)64, (int)64, (int)4, (bool)0, (bool)0, cutlass::half_t, l
+    14.20 ms   1.7%  x61     llmp::kernels::ggml::<unnamed>::RmsNormMulF16Kernel(const float *, const float *, float *, __half *, int, long, float, llmp::kernels::ggml::
+    12.68 ms   1.5%  x115    void reconstruct_had_kernel<(int)4, (int)1, (bool)0>(__half *, const unsigned short *, const __half *, const __half *, int, int)
+    11.90 ms   1.4%  x50     void rms_norm_mul_rope_f32<(int)256, (bool)0, float>(const float *, T3 *, int, int, int, long, long, long, long, long, long, float, const fl
+    11.12 ms   1.3%  x60     void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3,
+    10.04 ms   1.2%  x60     void cpy_scalar_contiguous<float, __half>(const char *, char *, long)
+     6.62 ms   0.8%  x30     void unary_gated_op_kernel<&op_gelu, float>(const T2 *, const T2 *, T2 *, long, long, long, long)
+     6.12 ms   0.7%  x33     void scale_f32<float>(const T1 *, T1 *, float, float, unsigned int, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned 
+     5.62 ms   0.7%  x30     llmp::kernels::ggml::<unnamed>::GroupedStores(llmp::kernels::ggml::<unnamed>::Stores)
+     5.56 ms   0.7%  x87     void reconstruct_had_kernel<(int)3, (int)1, (bool)0>(__half *, const unsigned short *, const __half *, const __half *, int, int)
+     5.42 ms   0.6%  x30     void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)0, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, con
+     4.17 ms   0.5%  x29     void convert_unary_cont_vec4<float, __half>(const void *, T2 *, long)
+     3.91 ms   0.5%  x30     void rms_norm_f32<(int)128, (int)1, (bool)1, (bool)0, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, cons
+     3.26 ms   0.4%  x10     void llmp::kernels::ggml::<unnamed>::ScaledRopeKernel<float, (bool)0>(const char *, const int *, const float *, const long *, char *, long, 
+     3.24 ms   0.4%  x10     void rms_norm_f32<(int)128, (int)1, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, cons

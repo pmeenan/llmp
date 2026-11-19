@@ -1,0 +1,11 @@
+{
+  "slice": "D2f-2d",
+  "written": "2026-11-19, before any long-cell dump; the speed job d2f2d2-speed was already queued",
+  "why": "The turn-format truth-spread cells' prompts are at most 1,035 IDs, so a 4,096-row chunk is never wider than one 1,035-row step there. The default chunk change needs a cell whose chunks are thousands of rows wide (prereg.json 'quality' says every cell within its bounds).",
+  "cell": "one 4,608-ID document (<bos> + 4,607 corpus IDs at offset 3,000 of the Gemma 4 tokenizer's IDs of the corpus), plain scoring (run.sh q-long-prompts), every next-token position scored, g41 and g254",
+  "truth": "transformers BF16 sdpa on google/gemma-4-26B-A4B-it (D2f-2's truth, q-hf with QSET=long); independent of every native chunk",
+  "bounds": "long_bounds.py: D3b's rule over ExLlamaV3 v1.6.6's own arms on the same EXL3 files (cached forwards of 512 and 2,048 tokens, and one uncached forward), each against the truth: max_hard_mismatches = max(1, 3 x worst), max_mean_abs_nll_diff = worst + 25% rounded up to 3 decimals, max_abs_ppl_delta_pct = max(2.0, 2 x worst); written to bounds-MODEL-long.json before any native dump of this cell, never edited",
+  "candidates": "native new at its default chunk (4,096: a 4,096 and a 512 row chunk), native new at 8,192 (one 4,608-row chunk), native main's behaviour at 128 rows (--chunk 128), each against the truth",
+  "pass": "native new (default and one-chunk) within every bound; 128 rows is recorded for context (the old default). A candidate outside a bound while 128 rows is inside: a defect at the wider chunk, no landing; both outside: an existing gap of the EXL3 product on a long document, recorded, and the chunk default is not blamed",
+  "context": "16,384 (the bench's server flag; the chunk is explicit per run)"
+}

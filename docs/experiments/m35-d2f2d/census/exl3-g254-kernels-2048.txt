@@ -1,0 +1,14 @@
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA t
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------
+                       Memcpy DtoH (Device -> Pageable)         0.00%       0.000us         0.00%       0.000us       0.000us        1.218s        65.93%        1.218s      11
+void exl3_moe_kernel<3, 256, 1, 16, false, false>(__...         0.00%       0.000us         0.00%       0.000us       0.000us      79.858ms         4.32%      79.858ms       2
+void exl3_moe_kernel<2, 256, 1, 16, false, false>(__...         0.00%       0.000us         0.00%       0.000us       0.000us      71.415ms         3.87%      71.415ms       2
+void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm...         0.00%       0.000us         0.00%       0.000us       0.000us      67.016ms         3.63%      67.016ms     159
+void reconstruct_had_batch_kernel<3, 1, false>(__hal...         0.00%       0.000us         0.00%       0.000us       0.000us      33.399ms         1.81%      33.399ms      89
+nvjet_sm121_hsh_mma_128x208x64_2_32x104x64_tmaAB_ali...         0.00%       0.000us         0.00%       0.000us       0.000us      32.848ms         1.78%      32.848ms     386
+                             _paged_attn_prefill_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      30.887ms         1.67%      30.887ms     514
+exl3_moe_gather_kernel(float*, float const*, long co...         0.00%       0.000us         0.00%       0.000us       0.000us      30.342ms         1.64%      30.342ms     523
+void reconstruct_had_batch_kernel<2, 1, false>(__hal...         0.00%       0.000us         0.00%       0.000us       0.000us      29.996ms         1.62%      29.996ms      64
+void rms_norm_kernel<0, float, __half, __nv_bfloat16...         0.00%       0.000us         0.00%       0.000us       0.000us      14.753ms         0.80%      14.753ms      41
+void at::native::vectorized_gather_kernel<16, long>(...         0.00%       0.000us         0.00%       0.000us       0.000us      14.397ms         0.78%      14.397ms      51
+void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816...         0.00%       0.000us         0.00%       0.000us       0.000us      14.331ms         0.78%      14.331ms     477

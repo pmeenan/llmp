@@ -152,7 +152,11 @@ TEST(Approvals, EveryServedArchitectureHasARecipeAndEveryDrafterADraftingOne) {
     } else {
       const llmp::spec::ServingRecipe* recipe = llmp::spec::ServingRecipeOf(*m);
       ASSERT_NE(recipe, nullptr);
-      EXPECT_NE(recipe->prefill_rows, 0U);
+      // 0 rows: the engine's measured default chunk (D2f-2d); the chunk a
+      // model resolves to is never zero.
+      EXPECT_NE(recipe->prefill_rows != 0 ? recipe->prefill_rows
+                                          : llmp::spec::kDefaultServingRecipe.prefill_rows,
+                0U);
       EXPECT_FALSE(recipe->name.empty());
       if (m->serving == nullptr) {
         EXPECT_EQ(recipe, &llmp::spec::kDefaultServingRecipe);

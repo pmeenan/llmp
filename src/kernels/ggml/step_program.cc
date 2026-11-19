@@ -29,10 +29,20 @@
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/measured_ranks.h"
+#include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
 #include "providers/device_runtime.h"
 
 namespace llmp::kernels::ggml {
+
+kernels::BackendCapabilities GgmlBackend::Capabilities() {
+  return {.owner_lanes = planner::kMaxLanes,
+          .device_tokens = true,
+          .indexed_masks = true,
+          .device_sampling = true,
+          .max_joined_rows = MmqMapRows()};
+}
+
 namespace {
 
 StepFailure Failure(const KernelFailure& f) {

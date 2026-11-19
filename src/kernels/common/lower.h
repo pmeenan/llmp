@@ -111,6 +111,11 @@ struct BackendCapabilities {
   // A plain decode head may draw sampled owners' tokens on the device
   // (ir kSample kRows; planner::Segment::sampled).
   bool device_sampling = false;
+  // The most rows one joined step may hold (0: no bound the backend knows):
+  // a kernel's real per-step bound on this device, such as the quantized
+  // expert maps' (ggml MmqMapRows). A serving policy keeps joined prompt
+  // steps and one owner's chunk within it (LlmServingPolicy::Resolve).
+  std::uint32_t max_joined_rows = 0;
 };
 
 struct StepBackend {

@@ -1,0 +1,14 @@
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA t
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------
+                       Memcpy DtoH (Device -> Pageable)         0.00%       0.000us         0.00%       0.000us       0.000us        1.177s        64.52%        1.177s      10
+void exl3_moe_kernel<4, 256, 1, 16, false, false>(__...         0.00%       0.000us         0.00%       0.000us       0.000us     154.260ms         8.46%     154.260ms       2
+void reconstruct_had_batch_kernel<4, 1, false>(__hal...         0.00%       0.000us         0.00%       0.000us       0.000us      69.987ms         3.84%      69.987ms      86
+void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm...         0.00%       0.000us         0.00%       0.000us       0.000us      69.459ms         3.81%      69.459ms     154
+nvjet_sm121_hsh_mma_128x208x64_2_32x104x64_tmaAB_ali...         0.00%       0.000us         0.00%       0.000us       0.000us      33.390ms         1.83%      33.390ms     392
+                             _paged_attn_prefill_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      30.778ms         1.69%      30.778ms     512
+exl3_moe_gather_kernel(float*, float const*, long co...         0.00%       0.000us         0.00%       0.000us       0.000us      30.517ms         1.67%      30.517ms     526
+void at::native::vectorized_gather_kernel<16, long>(...         0.00%       0.000us         0.00%       0.000us       0.000us      14.585ms         0.80%      14.585ms      54
+void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816...         0.00%       0.000us         0.00%       0.000us       0.000us      14.508ms         0.80%      14.508ms     483
+nvjet_sm121_hsh_mma_256x112x64_2_64x56x64_tmaAB_alig...         0.00%       0.000us         0.00%       0.000us       0.000us      14.301ms         0.78%      14.301ms     246
+void rms_norm_kernel<0, float, __half, __nv_bfloat16...         0.00%       0.000us         0.00%       0.000us       0.000us      13.965ms         0.77%      13.965ms      39
+void reconstruct_had_kernel<6, 1, false>(__half*, un...         0.00%       0.000us         0.00%       0.000us       0.000us      12.977ms         0.71%      12.977ms     112

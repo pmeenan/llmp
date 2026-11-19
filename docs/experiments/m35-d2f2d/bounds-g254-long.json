@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "D2f-2d long cell, D3b's rule over ExLlamaV3 arms against the BF16 sdpa truth: exl3-g254-c512-long.jsonl 1.5291/1634/+5.946%; exl3-g254-c2048-long.jsonl 1.5315/1629/+8.427%; exl3-g254-c0-long.jsonl 1.5207/1620/+7.258%",
+ "bounds": {
+  "expected_targets": 4607,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 4902,
+  "max_abs_ppl_delta_pct": 16.8542,
+  "max_mean_abs_nll_diff": 1.915
+ }
+}

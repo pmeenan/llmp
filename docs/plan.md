@@ -514,11 +514,31 @@ D1, D2 and T9 landed; details in the audit above):
       still pay the chunk-sized decode read; the planner's memory estimates
       (`planner/partition.cc` `StageLayout` without `span_rows`) size a vision LLM's rings with
       the 1,024 slack, not the 1,120-row image span (estimates only, serving sizes them right).
-- [ ] **D2f-2d** Gemma 4 26B-A4B EXL3 prefill past its qualified envelope (context above 8,192)
-      takes the 128-row fallback chunk and stays near 290 tokens/s, 0.12-0.46x of ExLlamaV3; at
-      2,048-row chunks it is 1.32x (512 tokens), 0.79-0.84x (2,048) and 1.37x (8,192). Size the
-      chunk by measured throughput (rule 11) for this model or in the chunk policy; then the
-      2,048-token gap.
+- [x] **D2f-2d** (2026-11-19) Gemma 4's prompt chunk outside its qualified envelopes
+      ([report](experiments/m35-d2f2d/README.md)): the 128 rows were the retired scalar runner's
+      `prefill_rows` left in the recipe, not a planner fallback; a recipe that names none now takes
+      the engine's measured 4,096 (`spec::kDefaultServingRecipe`). Gemma 4 26B-A4B EXL3 (4.10 and
+      2.54 bpw) prefill at context 40,960 is 1.28-1.66x main at 512 to 32,768 tokens (all ten cells
+      disjoint ranges, decode after prefill 0.983-1.017x, +1.1 GiB), and at least 0.95x of
+      ExLlamaV3 v1.6.6 in every cell (2,048 tokens: 1.01x and 0.96x, from 0.79-0.84x; 1.14-1.63x at
+      8K-16K). Main's 128-row figure is now 1,366-1,553 tokens/s, not 290: F8b's fused MoE prefill
+      removed most of the per-step cost. Inside the envelope (context at most 8,192) the rule's
+      1,024 rows are as fast as 4,096 (0.99-1.02x), so they stand; a sweep (2,048 to 16,384 rows)
+      shows no chunk 1.05x over 4,096. Quality inside the D2f-2 truth-spread bounds at the default,
+      2,048 and 4,096 rows, plus a 4,608-ID long cell. J3's GGUF wide gate (context 32,768, eight
+      owners) found the wider chunk joined 32,768 rows beyond MMQ's expert maps (25,344 tokens on a
+      GB10): `BackendCapabilities::max_joined_rows` now bounds a joined prompt step (the policy splits
+      it); all four wide quality cases (26B-A4B and 31B) pass. Open: Gemma 2 and 3 keep 128 rows (speed after
+      RingW and a llama.cpp quality gate unmeasured; their basis stays "uncalibrated"); the joined-row
+      cap applies to every GGML-backend model, not only plans that run MMQ `mul_mat_id` (dense, EXL3
+      and NVFP4 models at seven or eight owners now split a joined prompt step about 6+2; unmeasured,
+      expected inside the speed-neutral band): declare the bound only where MMQ `mul_mat_id` is
+      lowered, or measure a dense eight-owner cell; `MmqMapRows()` reads the calling thread's current
+      device (latent on a multi-GPU host: pass the device or take the minimum over devices); a media
+      span wider than the bound cannot split and is refused by the composer with its row reason;
+      **D2f-2e**, a heavy-expert tier in the EXL3 MoE
+      prefill: at 2,048 tokens ExLlamaV3's kernels are busy 0.65 s against our 0.82 s (routed
+      experts 154 + 139 ms against our 485 ms), hidden in wall time by its launch gaps.
 - [x] **D2f-2c** (2026-11-19) EXL3 MoE decode against ExLlamaV3 ([report](experiments/m35-d2f2c/README.md)):
       the census put native kernel time at ExLlamaV3's step time; the gap was launch gaps, because
       the fused decode MoE kept these models' decode steps eager. `exl3.device.moe.coop` is now

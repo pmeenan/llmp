@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # RingW's speed and memory measurements (prereg.json "speed"), D2f-2d's run.sh
-# (../m35-d2f2d-prefill-chunk, parked) cut to its speed modes. Slice data lives in $D (outside
+# (../m35-d2f2d, parked) cut to its speed modes. Slice data lives in $D (outside
 # Git). ARM is `new` (this tree's spark-native build), `main` (the refbuild of main: ade94ac5 before
 # A4, 7fe5b4d7 in A4, 011a5bd1 in A5, 987ef692 in A6 (gpt-oss), d806e2c7 after StableID; RINGW_BASE) or `s1024` (A4: this tree with kRingSlackRows = 1,024, RINGW_ALT).
 # MODEL is g41 (Gemma 4 26B-A4B EXL3 4.10 bpw, D2f-2d's import), gptoss (gpt-oss-120b MXFP4

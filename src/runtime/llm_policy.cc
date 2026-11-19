@@ -61,8 +61,20 @@ std::expected<LlmServingPolicy, std::string> LlmServingPolicy::Resolve(
         result.batching_.max_prompt_step_rows == 0
             ? request.joined_prompt_rows
             : std::min(result.batching_.max_prompt_step_rows, request.joined_prompt_rows);
+  // The backend's real per-step bound on this device (its expert maps'): a
+  // wider joined prompt step is split, never refused (D2f-2d).
+  if (backend.max_joined_rows != 0)
+    result.batching_.max_prompt_step_rows =
+        result.batching_.max_prompt_step_rows == 0
+            ? backend.max_joined_rows
+            : std::min(result.batching_.max_prompt_step_rows, backend.max_joined_rows);
   const auto rows = source.batching.max_segment_rows;
   result.batching_.max_segment_rows = rows == 0 ? source.max_rows : std::min(rows, source.max_rows);
+  // One owner's chunk is a joined step's rows too: clamp it, so an oversized
+  // user chunk splits rather than failing Start (D2f-2d).
+  if (backend.max_joined_rows != 0)
+    result.batching_.max_segment_rows =
+        std::min(result.batching_.max_segment_rows, backend.max_joined_rows);
   result.batching_.common_read |= request.common_read;
   if (request.trial_mixed_outputs && !backend.device_tokens)
     return std::unexpected("mixed output trial requires actual device-token lowering");

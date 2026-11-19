@@ -469,6 +469,15 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
 
 }  // namespace
 
+std::uint32_t MmqMapRows() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return 0;
+  const auto& info = ggml_cuda_info();
+  if (device >= info.device_count) return 0;
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+      info.devices[device].smpbo / sizeof(std::uint32_t), (std::uint64_t{1} << 22) - 1));
+}
+
 std::expected<std::uint64_t, KernelFailure> PlanMulMatQ(const LaunchContext& launch,
                                                         const ggml_tensor* node) {
   return PlanMulMatQPrepared(launch, node);

@@ -1,0 +1,13 @@
+{
+  "slice": "D2f-2d",
+  "written": "2026-11-19, before any run of this round; prereg.json and prereg-addendum.json are unchanged",
+  "why": "RingW landed on main (the decode regression at the 4,096-row chunk that blocked this slice), so the old measurements are redone against main 22bc161d; the brief adds 16K and 32K prompt cells and the 2,048-token census against ExLlamaV3.",
+  "arms": "main = refbuild of 22bc161d (spark-native); new = this tree (22bc161d + the default-chunk change), spark-native; both from the same preset on spark",
+  "speed_cells": "g41 and g254 at context 40,960: C1 prefill at 512, 2,048, 8,192, 16,384, 32,768 prompt tokens, 3 alternated runs per arm, --gpu, page cache dropped before every server start; gemma26/gemma31/gemma3/gemma2 cells as prereg.json (512, 2,048, 8,192 for the 26B/31B)",
+  "decode_after_long_prefill": "C1 decode tok/s of the 64 generated tokens after each of those prefills (bench.py speed reports it), pass: new/main >= 0.97 by medians or ranges overlapping",
+  "speed_pass": "as prereg.json: >= 1.05x main with disjoint ranges in every cell above 128 tokens; a model whose cells fail keeps its main default",
+  "against_exl3": "ExLlamaV3 v1.6.6 re-measured here (run.sh exl3-speed, same IDs, 3 repeats) at 512, 2,048, 8,192, 16,384 (32,768 if its cache fits); reported; a cell below 0.90x stays open",
+  "census": "2,048-token prefill of g41: native nsys kernel census (run.sh nsys-prefill, chunk 2,048 and the default) beside ExLlamaV3's per-module CUDA-event table and torch.profiler kernel table (exl3_prefill_ops.py); a gap is attributed per op to kernels, then debugged against ExLlamaV3's kernel",
+  "chunk_choice": "the default stays the engine's 4,096 unless the recorded chunk sweep at 16K shows a measured, disjoint-range win >= 1.05x for another size within the memory bound (peak growth <= max(2 GiB, 10%))",
+  "quality": "an extension of the qualified envelope or any default change for a model needs prereg.json's quality cells (real weights, independent truth, bounds unchanged) passing for that model; gemma2/gemma3 default changes also need qgate-gemma.sh passing, else they keep 128 rows"
+}

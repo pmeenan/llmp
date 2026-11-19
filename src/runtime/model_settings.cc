@@ -981,15 +981,27 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
 
   // Speed trades: calibrated on the machine, else M3's measured constants.
   const bool bounded = recipe.bounded;
+  // The prompt chunk (rule 11: the fastest measured option within memory):
+  // a recipe's own measured rows where it names them, else the engine's
+  // measured default (D2f-2d: no family keeps a retired runner's constant).
+  // A qualified envelope's policy rule names its own chunk below, and the
+  // state layout's real bounds cap any chunk at Setup.
   const bool deep = recipe.deep_context != 0 && context > recipe.deep_context;
-  const std::uint32_t rows = deep ? recipe.deep_prefill_rows : recipe.prefill_rows;
+  const bool own_rows = recipe.prefill_rows != 0;
+  const std::uint32_t rows = deep       ? recipe.deep_prefill_rows
+                             : own_rows ? recipe.prefill_rows
+                                        : spec::kDefaultServingRecipe.prefill_rows;
   s.prefill_chunk = Pick<std::uint32_t>(
       U32(entry.Integer("prefill_chunk")), basis("prefill_chunk"), cal.prefill_chunk, cal.basis, {},
       {}, rows,
-      bounded ? std::format("bounded {} runner envelope; uncalibrated", recipe.family)
-      : deep  ? std::format("measured on a GB10 (above {} tokens: the mask's memory)",
-                            Grouped(recipe.deep_context))
-              : std::string("measured on a GB10"));
+      own_rows && bounded ? std::format("bounded {} runner envelope; uncalibrated", recipe.family)
+      : deep              ? std::format("measured on a GB10 (above {} tokens: the mask's memory)",
+                                        Grouped(recipe.deep_context))
+      : own_rows
+          ? std::string("measured on a GB10")
+          : std::format("the engine's default, measured on a GB10{}",
+                        bounded ? std::format(" (outside a qualified {} envelope)", recipe.family)
+                                : std::string()));
   s.max_slots = Pick<std::uint32_t>(
       U32(entry.Integer("max_slots")), basis("max_slots"), cal.max_slots, cal.basis, {}, {},
       kDefaultSlots,

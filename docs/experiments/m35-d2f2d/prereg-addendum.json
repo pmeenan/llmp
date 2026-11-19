@@ -1,0 +1,14 @@
+{
+  "slice": "D2f-2d",
+  "written": "2026-11-16, before any quality run of Gemma 2 or Gemma 3 and before any speed run; prereg.json (sha256 85f487d8...598b) is unchanged",
+  "why": "Gemma 2 and Gemma 3 had no quality gate against an independent reference at the new default chunk (their models tests compare frozen digests or pin their own chunk; rule 11). This adds one, D3b's method unchanged.",
+  "host": "Every run of this slice (prep, speed, quality) is on spark-b, not spark as prereg.json says: spark was held by an exclusive job; spark-b built both arms (both spark-native, the same preset). Both are GB10 Sparks on the same stack.",
+  "quality_gemma2_gemma3": {
+    "script": "qgate-gemma.sh",
+    "truth": "llama.cpp (tools/reference/images/images.json `llamacpp`) on the same GGUF, teacher-forced on the corpus's first IDs through the GGUF's own tokenizer (<bos> first): gemma2 6,144 IDs (default context 8,192; the new arm prefills 4,096 + 2,048), gemma3 3,584 IDs (default context 4,096; one 3,584-row chunk on the new arm, 28 x 128 on main)",
+    "bounds": "D3b's rule (docs/experiments/m35-d3b-ggml-mmq/qgate/prereg.json bound_derivation): llama.cpp at 8/64/512/2,048-row batches with flash attention on and 512 with it off; over all ordered pairs, max_hard_mismatches = max(1, 3 x worst), max_mean_abs_nll_diff = worst + 25% rounded up to 3 decimals, near_tie 0.5, max_abs_ppl_delta_pct = max(2.0, 2 x worst); written to bounds-MODEL.json before any native run, never rewritten; a geometry llama.cpp cannot run is left out (at least three kept)",
+    "candidates": "new arm at its default chunk (native-new), main arm at its default 128 rows (native-main), each against reference.jsonl (the 512-row geometry)",
+    "pass": "native-new within every bound. native-main is recorded for context only (closer to truth than main is not required; within bounds is)",
+    "on_fail": "native-new outside a bound while native-main is inside: a defect at the larger chunk for that model; debug, no landing of that model's default until it passes. Both outside: an existing quality gap, not this slice's; recorded, and that model keeps 128 (no change without a passing quality gate)"
+  }
+}
