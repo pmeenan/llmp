@@ -3591,6 +3591,153 @@ TEST_F(GgmlExtOpsTest, GemmaLocalAttentionRefusesOverflowingTotalIterationsBefor
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
+// XM2's FA2-class prefill attention (fa2_prefill.h) against an FP64 reference
+// over the F16 K and V: head sizes 64, 96, 128 and 256, GQA ratios 1, 2, 6 and 8,
+// masks of every kind the kernel classifies (causal at an offset, a sliding
+// window that hides whole key tiles, a block mask with finite non-zero biases,
+// none), per-head sinks, query rows that end inside a tile, rows with nothing
+// visible (zero, or the sink's zero contribution), and Q and K/V read through
+// strided (head-interleaved) views.
+TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
+  enum class Mask { kCausal, kWindow, kBlock, kNone, kEmptyRows, kGap, kHiddenTile };
+  struct Case {
+    std::int64_t head, heads, kv_heads, rows, cells;
+    Mask mask;
+    bool sinks;
+  };
+  const std::array<Case, 15> cases = {{
+      // Whole key tiles hidden between visible ones (cells 128-383), and whole
+      // query tiles with nothing visible (rows 0-127: the kernel's zero exit).
+      {128, 8, 1, 300, 768, Mask::kGap, true},
+      {64, 4, 4, 300, 768, Mask::kGap, false},
+      {128, 8, 1, 300, 512, Mask::kHiddenTile, true},
+      {64, 8, 1, 200, 512, Mask::kCausal, true},
+      {64, 8, 1, 300, 640, Mask::kWindow, true},
+      {96, 4, 4, 130, 384, Mask::kCausal, false},
+      {128, 8, 1, 257, 768, Mask::kCausal, false},
+      {128, 6, 1, 96, 512, Mask::kBlock, false},
+      {128, 4, 2, 64, 256, Mask::kNone, false},
+      {128, 4, 4, 200, 1024, Mask::kWindow, false},
+      {128, 8, 1, 70, 256, Mask::kEmptyRows, true},
+      {128, 8, 1, 70, 256, Mask::kEmptyRows, false},
+      {256, 4, 2, 150, 512, Mask::kCausal, false},
+      {256, 6, 1, 90, 384, Mask::kBlock, true},
+      {256, 4, 4, 65, 256, Mask::kWindow, false},
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  constexpr std::int64_t kWindow = 160;
+  for (const Case t : cases) {
+    SCOPED_TRACE(std::format("D{} heads {}/{} rows {} cells {} mask {} sinks {}", t.head, t.heads,
+                             t.kv_heads, t.rows, t.cells, static_cast<int>(t.mask), t.sinks));
+    const std::int64_t d = t.head;
+    const std::int64_t mask_rows = (t.rows + 31) / 32 * 32;
+    const std::int64_t past = t.cells - t.rows;
+    // Q as the roped [D, heads, rows] rows read as [D, rows, heads]; K and V
+    // interleaved by KV head ([D, kv_heads, cells] read as [D, cells, kv_heads]).
+    const std::vector<float> q = Normal(301, n(d * t.heads * t.rows));
+    const std::vector<ggml_fp16_t> k16 = Halves(Normal(302, n(d * t.cells * t.kv_heads)));
+    const std::vector<ggml_fp16_t> v16 = Halves(Normal(303, n(d * t.cells * t.kv_heads)));
+    const std::vector<float> sink = Normal(304, n(t.heads));
+    std::vector<float> maskf(n(t.cells * mask_rows), -std::numeric_limits<float>::infinity());
+    const std::vector<float> bias = Normal(305, n(t.cells * mask_rows), 2.0f);
+    for (std::int64_t r = 0; r < t.rows; ++r) {
+      for (std::int64_t c = 0; c < t.cells; ++c) {
+        const std::int64_t pos = past + r;
+        bool visible = true;
+        float value = 0.0F;
+        switch (t.mask) {
+          case Mask::kCausal: visible = c <= pos; break;
+          case Mask::kWindow: visible = c <= pos && pos - c < kWindow; break;
+          case Mask::kBlock:
+            visible = (c / 64 + r / 32) % 3 != 0;
+            value = visible ? bias[n((r * t.cells) + c)] : 0.0F;
+            break;
+          case Mask::kNone: break;
+          case Mask::kEmptyRows: visible = r % 7 != 3 && c <= pos; break;
+          case Mask::kGap: visible = c <= pos && (c < 128 || c >= 384); break;
+          case Mask::kHiddenTile: visible = r >= 128 && c <= pos; break;
+        }
+        maskf[n((r * t.cells) + c)] = visible ? value : -std::numeric_limits<float>::infinity();
+      }
+    }
+    const std::vector<ggml_fp16_t> mask16 = Halves(maskf);
+    std::vector<double> maskd(maskf.size());
+    for (std::size_t i = 0; i < maskf.size(); ++i) maskd[i] = ggml_fp16_to_fp32(mask16[i]);
+    ggml_tensor* tq0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, t.heads, t.rows), q);
+    ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+    ggml_tensor* tk0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, t.kv_heads, t.cells), k16);
+    ggml_tensor* tk = ggml_permute(c(), tk0, 0, 2, 1, 3);
+    ggml_tensor* tv0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, t.kv_heads, t.cells), v16);
+    ggml_tensor* tv = ggml_permute(c(), tv0, 0, 2, 1, 3);
+    ggml_tensor* tm = t.mask == Mask::kNone
+                          ? nullptr
+                          : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, t.cells, mask_rows),
+                                  mask16);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    if (t.sinks)
+      ggml_flash_attn_ext_add_sinks(
+          node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, t.heads), sink));
+    Place(node);
+    for (ggml_tensor* view : {tq, tk, tv}) {
+      view->data = view->view_src->data;
+    }
+    const auto checked = kg::CheckFlashAttnFa2(node);
+    ASSERT_TRUE(checked.has_value()) << checked.error().detail;
+    const auto plan = kg::PlanFlashAttnFa2(launch(), node);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    launch().ResetScratchPeak();
+    Launched(kg::FlashAttnFa2(launch(), node), "FA2 prefill attention");
+    EXPECT_LE(launch().scratch_peak().value(), *plan);
+    const auto got = Download(node);
+    std::vector<double> want(n(d * t.heads * t.rows));
+    std::vector<double> logits(n(t.cells));
+    const std::int64_t ratio = t.heads / t.kv_heads;
+    for (std::int64_t h = 0; h < t.heads; ++h) {
+      const std::int64_t kvh = h / ratio;
+      for (std::int64_t r = 0; r < t.rows; ++r) {
+        double max = t.sinks ? static_cast<double>(sink[n(h)])
+                             : -std::numeric_limits<double>::infinity();
+        for (std::int64_t cell = 0; cell < t.cells; ++cell) {
+          const double m = t.mask == Mask::kNone ? 0.0 : maskd[n((r * t.cells) + cell)];
+          if (m == -std::numeric_limits<double>::infinity()) {
+            logits[n(cell)] = m;
+            continue;
+          }
+          double dot = 0.0;
+          for (std::int64_t j = 0; j < d; ++j)
+            dot += static_cast<double>(q[n((((r * t.heads) + h) * d) + j)]) *
+                   ggml_fp16_to_fp32(k16[n((((cell * t.kv_heads) + kvh) * d) + j)]);
+          logits[n(cell)] = (dot * scale) + m;
+          max = std::max(max, logits[n(cell)]);
+        }
+        double sum = t.sinks ? std::exp(static_cast<double>(sink[n(h)]) - max) : 0.0;
+        std::vector<double> out(n(d));
+        for (std::int64_t cell = 0; cell < t.cells; ++cell) {
+          if (logits[n(cell)] == -std::numeric_limits<double>::infinity()) continue;
+          const double p = std::exp(logits[n(cell)] - max);
+          sum += p;
+          for (std::int64_t j = 0; j < d; ++j)
+            out[n(j)] += p * ggml_fp16_to_fp32(v16[n((((cell * t.kv_heads) + kvh) * d) + j)]);
+        }
+        for (std::int64_t j = 0; j < d; ++j)
+          want[n((((r * t.heads) + h) * d) + j)] = sum > 0.0 ? out[n(j)] / sum : 0.0;
+      }
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "FA2 prefill attention");
+    if (t.mask == Mask::kHiddenTile) {
+      for (std::int64_t i = 0; i < 128 * t.heads * d; ++i) EXPECT_EQ(got[n(i)], 0.0F) << i;
+    }
+    if (t.mask == Mask::kEmptyRows) {
+      // A row with nothing visible is exactly zero, with or without a sink.
+      for (std::int64_t r = 3; r < t.rows; r += 7)
+        for (std::int64_t j = 0; j < d * t.heads; ++j)
+          EXPECT_EQ(got[n((r * t.heads * d) + j)], 0.0F) << "row " << r;
+    }
+  }
+}
+
 // gpt-oss's prefill attention (D64, 64 query heads over 8 KV heads, F32
 // sinks, 256-padded cells, one mask plane) takes the common MMA kernel's
 // upstream GQA tile, 8 query heads of a KV head (ncols2 8) by 8 rows, at 64

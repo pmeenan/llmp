@@ -190,6 +190,11 @@ COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # here is allowed in that file only, and an entry the file no longer needs is
 # itself a problem (check()), so the table stays exact.
 FILE_CONSTANTS: dict[str, dict[int, str]] = {
+    # XM2: the FA2 port's measured bands name the measured devices' compute
+    # capabilities (8.6, the RTX 3080 Ti; 12.1 is a hardware constant), and
+    # FA2's retained traits header its upstream __CUDA_ARCH__ >= 750 guard.
+    "src/kernels/ggml/fa2_prefill.cu": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
+    "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
     # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
     # infinities, the order-preserving sign flip, and codebook constants that
     # a format or an upstream decoder defines. They are not dimensions; the

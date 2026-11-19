@@ -304,6 +304,7 @@ std::expected<void, KernelFailure> CheckDsv4HcaTokentile(const ggml_tensor* node
 // stride a multiple of 16 bytes, into the packed F32 output [128, heads,
 // rows, 1]. Qwen-Image-2.1's denoiser attends this way.
 std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node);
 // Absorbed MLA (fattn_mma_mla.cu): Q of 576 F32, K F16 of 576, V the first 512
 // columns of K's own cells (the kernel reads V from K's tile), any whole GQA
 // ratio; or Q and K of 320 and an F16 V of 256 over the same cells (read

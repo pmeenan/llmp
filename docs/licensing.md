@@ -536,6 +536,23 @@ Historical reference images, scripts and numerical results retain their own
 pins. New-release reference setup and model comparisons have separate
 receipts; no whole-container redistribution clearance follows from this audit.
 
+## FlashAttention-2's forward kernel in the core (XM2, M3.5)
+
+`src/kernels/ggml/fa2_prefill_kernels.cu` ports FlashAttention-2's forward
+kernel as vLLM 0.33 builds it (vllm-project/flash-attention
+`9cd61de38763d712bb6ce56e2a02cc2bf718c89f`, `csrc/flash_attn/src/flash_fwd_kernel.h`
+`compute_attn_1rowblock` and the tile choices of `flash_fwd_launch_template.h`);
+`fa2_kernel_traits.h`, `fa2_utils.h`, `fa2_softmax.h` and `fa2_namespace_config.h`
+keep its traits, CuTe GEMM and softmax headers with the edits
+`src/kernels/ggml/fa2_source.json` lists (archive, file and LICENSE SHA-256s).
+License: BSD-3-Clause ("Copyright (c) 2022, the respective contributors, as shown
+by the AUTHORS file"), category implementation, tier core (D-091: permissive);
+the files carry `BSD-3-Clause AND Apache-2.0` and the upstream copyright (rule
+12), NOTICE reproduces the notice, LICENSES/BSD-3-Clause.txt the text. Its CuTe
+headers come from the locked CUTLASS 4.8.1 (BSD-3-Clause). The archive is not a
+lock component: nothing is compiled from it; the retained headers live in the
+tree like the vLLM-adapted `fp8_gemm.cu` configuration.
+
 ## Tokenizer Unicode tables (M3)
 
 The provenance record for the native tokenizer's Unicode data (D-017's

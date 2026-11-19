@@ -3780,6 +3780,15 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     const auto head = node->src[0]->ne[0];
     const auto selected_name = registry_.at(selected.implementation).name;
     if (head == 128 && node->src[1]->type == GGML_TYPE_F32) return kAttentionF32;
+    // XM2: a prompt's plain attention takes the FA2-class prefill where its
+    // measured band (or the diagnostic arm) selects it on this device.
+    if ((selected_name == "ggml.flash_attn_ext.vec" ||
+         selected_name == "ggml.flash_attn_ext.mma_common" ||
+         selected_name == "ggml.flash_attn_ext.vec_common" ||
+         selected_name == "ggml.flash_attn_ext.vec_d256" ||
+         selected_name == kFlashAttnMmaGqa2Name || selected_name == kFlashAttnMmaName) &&
+        device_.flash_attn_fa2 && device_.flash_attn_fa2(node))
+      return kFlashAttnFa2Name;
     if (head == 64 && node->src[1]->ne[1] % 256 == 0 &&
         selected_name != "ggml.flash_attn_ext.mma_common" &&
         selected_name != "ggml.flash_attn_ext.vec_common")

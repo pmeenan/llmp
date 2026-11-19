@@ -1849,6 +1849,19 @@ tail at 256-cell granularity while the live window at position 1,024 + g is [g, 
   1.02-1.07x on down, about 2 ms a step); the norm converts (1.2 ms); product graphs (1.3 ms).
   [Report](experiments/m35-d2f1e/README.md)
 
+### FlashAttention-2's forward as the prefill attention, chosen by measured band — 2026-11-18 (XM2)
+
+A port of FA2's forward kernel (vLLM's build, `llmp.flash_attn_ext.fa2`, fa2_prefill_kernels.cu)
+takes a prompt's attention where it measured at least 1.05x GGML's selected kernel
+(`Fa2MeasuredBand`): F32 Q rounded into FA2's Q tile, the F16 mask classified per tile pair by a
+pre-pass (hidden tiles skipped, open ones read no mask), sinks in the normalizer. On GB10 the
+group-one shapes (expanded MLA, Phi-3.5, GLM D256) run 45-80 TFLOP/s against GGML's 10-13
+(4-6.5x), D256 grouped 1.45-1.7x, Gemma's 1,024 window 1.45-4.5x, gpt-oss's D64 over 8
+1.10-1.24x from 1,024 rows; GGML's D128 grouped tile holds (0.93-1.03x) and keeps those shapes.
+The port reaches 80-85% of vLLM's own FA2 on the same shapes (the classification pre-pass and
+mask reads are part of the rest). End to end: Mistral Small 4 MXFP4 1.23x at 3,144 and 7,680 tokens; gpt-oss-120b 1.46x at 3,144 (an unaligned chunk: the relaxation and the port) and 1.01x at 8,192; Qwen3.8-27B 1.02x / 1.005x; Gemma 4 26B-A4B and Muse Glimmer 30B unchanged (0.995-1.00, inside main's run range).
+[Report](experiments/m35-xm2/README.md)
+
 ### The norm writes the trellis product's F16 input — 2026-11-18 (Q35-C7)
 
 Lowering joins a `ggml.rms_norm_mul.fused` step and the `ggml.convert` of its F32 rows that

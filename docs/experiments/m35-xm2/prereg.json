@@ -1,0 +1,23 @@
+{
+  "slice": "XM2",
+  "written": "2026-11-18, after the kernel tables (results/base1.csv, fa2v1.csv, bands.csv) and before any end-to-end run",
+  "kernel_bands": "A band enters Fa2MeasuredBand only where every measured shape it covers is at least 1.05x GGML's selected kernel (median of 7 GB10 / 5 sm_86 samples, ranges disjoint); everything else keeps GGML's kernel.",
+  "quality": {
+    "kernel": "Fa2PrefillMatchesTheReference: NMSE against an FP64 reference over the F16 K/V within kFlashAttnNmse (5e-4, the existing attention bound), every mask kind, sinks, GQA 1-8, D64-D256; empty rows exactly zero.",
+    "families": "The arithmetic changes (F16 Q unscaled, P rounded to F16 as before, F32 accumulation): the touched families' models tests run as they are; their quality gates are not re-run unless a models test fails, since the kernel-level error is below GGML's own (7e-8 against 1.6e-7 NMSE on the same reference)."
+  },
+  "end_to_end": {
+    "families": ["gptoss (D64 GQA8 + sinks + SWA)", "qwen27 (Qwen3.8-27B, D256 GQA6 full-attention layers)", "mistral4 (Mistral Small 4 MXFP4, expanded MLA D128 group one)", "gemma26 (Gemma 4 26B-A4B, D256 GQA2 sliding + D512 global)", "llama70 (Llama 3.3 70B AWQ, D128 GQA8: a control the bands leave on GGML)"],
+    "protocol": "speed.sh: main's refbuild aa317352 against this tree, A B B A, fresh server and dropped page cache each, 3 repeats a run (6 an arm), 8,192-token prompts, prefill tok/s median.",
+    "bounds": {
+      "win": "A family whose attention the bands move passes when its median prefill tok/s is at least main's and the arm ranges do not show a regression beyond main's own run-to-run range; >= 1.05x is reported as a win, below 1.05x as a paper cut (the kernel itself is >= 1.05x, owner 2026-11-16).",
+      "control": "llama70: within main's run-to-run range (no plan change expected but the capability relaxation at unaligned chunks, which 8,192 tokens does not exercise).",
+      "fail": "Any family's median below main's minimum: the band covering it is withdrawn (Fa2MeasuredBand returns false there) and the family re-run."
+    }
+  },
+  "decision_tree": [
+    "kernel test fails on either GPU: fix before any e2e run",
+    "a family regresses: withdraw its band, re-run that family, record both",
+    "all pass: land the bands as measured"
+  ]
+}

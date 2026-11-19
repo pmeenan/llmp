@@ -129,6 +129,9 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu)
   target_sources(llmp_ggml_objects PRIVATE outa.cu)
   target_sources(llmp_ggml_objects PRIVATE norm_fused.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
+  # XM2's FA2-class prefill attention: the glue here, its kernels (a port of
+  # FlashAttention-2's forward, CuTe from CUTLASS) a unit of their own.
+  target_sources(llmp_ggml_objects PRIVATE fa2_prefill.cu)
   # Block-quantized KV caches (kv_quant.h): the quantized vector attention
   # and the quantizing cache stores.
   target_sources(llmp_ggml_objects PRIVATE fattn_vec_quant.cu kv_quant_store.cu kv_quant_rope.cu)
@@ -148,12 +151,18 @@ if(LLMP_CUDA)
   # SM100 tile scheduler declares.
   target_compile_options(llmp_ggml_cutlass PRIVATE --expt-relaxed-constexpr
                                                      --diag-suppress=20012)
+  add_library(llmp_ggml_fa2 STATIC fa2_prefill_kernels.cu)
+  target_include_directories(llmp_ggml_fa2 PUBLIC "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(llmp_ggml_fa2 PRIVATE llmp_cutlass_headers)
+  set_target_properties(llmp_ggml_fa2 PROPERTIES CUDA_ARCHITECTURES "${architectures}"
+                                                 CUDA_STANDARD 20)
+  target_compile_options(llmp_ggml_fa2 PRIVATE --expt-relaxed-constexpr)
   target_link_libraries(llmp_ggml_objects
                         PUBLIC llmp_ggml_tensors llmp_ggml_cuda llmp_ggml_support llmp_device_memory
                                llmp_cublas llmp_cublaslt llmp_execution llmp_ds4_d2r llmp_ds4_hca
                         # the NVIDIA driver, for ggml_support.cu's device queries
                         PRIVATE llmp_cuda_device_memory llmp_device_runtime llmp_warnings
-                                llmp_ggml_cutlass)
+                                llmp_ggml_cutlass llmp_ggml_fa2)
   set_target_properties(llmp_ggml_objects PROPERTIES CUDA_ARCHITECTURES "${architectures}")
   # What each implementation's identity records of the build (D-053): the
   # prepared GGML tree the build used, as the source receipt records it
@@ -233,7 +242,9 @@ if(LLMP_CUDA)
                    mul_mat_cublas.cu mul_mat_q.cu mul_mat_q2_d2r.cu ops.cu ops.h ops_ext.cu qsa_sparse.cu
                    ops_ext.h
                    tensors.cc tensors.h validate.cc validate.h validate_ext.cc validate_ext.h
-                   validate_util.h shared_q8.h)
+                   validate_util.h shared_q8.h
+                   fa2_prefill.h fa2_prefill.cu fa2_prefill_kernels.cu fa2_kernel_traits.h fa2_utils.h
+                   fa2_softmax.h fa2_namespace_config.h fa2_source.json fa2_source.json.license)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")
   foreach(name IN LISTS present)

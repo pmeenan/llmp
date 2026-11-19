@@ -645,6 +645,13 @@ LLMP_GGML_RECIPE(kAttentionF32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  }),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF32(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "FlashAttention-2's forward (vLLM's build) at D64/96/128/256, any GQA, F32 Q "
+                 "rounded to F16, F16 K/V, the F16 mask classified per tile pair (hidden "
+                 "tiles skipped), optional sinks, F32 accumulation and output",
+                 1, ([](ConstNodes n) { return CheckFlashAttnFa2(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return FlashAttnFa2(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(
     "ggml.flash_attn_ext.mma_common", llmp::ir::Primitive(llmp::ir::Op::kAttention),
     "upstream group-one MMA at D64/72/80/96/112/128/192, F16 KV, mask or none, arbitrary GQA; "

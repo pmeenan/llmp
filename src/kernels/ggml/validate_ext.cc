@@ -1694,6 +1694,86 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* no
   return {};
 }
 
+// XM2's FA2-class prefill (fa2_prefill.h): head sizes 64, 96, 128 and 256 with V
+// as wide as K, any GQA ratio, optional per-head sinks, an optional F16 mask of
+// any pattern, K/V cells a whole number of 128-cell tiles, and 16-byte rows.
+std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by native flash attention");
+  }
+  if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node) ||
+      !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2])) {
+    return Rejected("not a bound flash_attn_ext node");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* sinks = node->src[4];
+  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+    return Rejected("F32 Q, F16 K and V, into F32");
+  }
+  if (sinks != nullptr &&
+      (!Bound(sinks) || !IsF32(sinks) || sinks->ne[0] != q->ne[2] ||
+       ggml_nelements(sinks) != q->ne[2] || sinks->nb[0] != sizeof(float) ||
+       !Aligned(sinks, sizeof(float)) || !AllSane({sinks}) || !AllCurrent({sinks}) ||
+       !Disjoint(node, sinks, false))) {
+    return Rejected("sinks: one current F32 a query head");
+  }
+  if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
+      ParamF32(node, 2) != 0.0f || node->op_params[4] != 0) {
+    return Rejected("no ALiBi, no logit soft-capping and no sparse bound");
+  }
+  const auto head = q->ne[0];
+  if ((head != 64 && head != 96 && head != 128 && head != 256) || k->ne[0] != head ||
+      v->ne[0] != head) {
+    return Rejected("FA2 prefill head sizes 64, 96, 128 and 256, V as wide as K");
+  }
+  std::initializer_list<const ggml_tensor*> operands = {node, q, k, v};
+  if (AnyEmpty(operands) || !AllSane(operands)) {
+    return Rejected("flash attention on an empty or unmeasurable tensor");
+  }
+  if ((k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[3] != v->ne[3]) || k->ne[2] <= 0 ||
+      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || node->ne[0] != head ||
+      node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != 1) {
+    return Rejected("multi-head attention whose shapes do not follow ggml_flash_attn_ext's");
+  }
+  if (k->ne[1] % 128 != 0) {
+    return Rejected("FA2 prefill reads whole 128-cell key tiles");
+  }
+  // Grid y: the query heads (attention), the 64-row query tiles (classification).
+  if (q->ne[2] > 65535 || (q->ne[1] + 63) / 64 > 65535) {
+    return Rejected("FA2 prefill beyond its grid's y extent");
+  }
+  if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) ||
+      v->nb[0] != sizeof(ggml_fp16_t) || !AlignedEverywhere(q, 16) || !AlignedEverywhere(k, 16) ||
+      !AlignedEverywhere(v, 16) || !Packed(node) || !Aligned(node, 16)) {
+    return Rejected("contiguous rows at 16-byte strides, and a packed output");
+  }
+  for (const ggml_tensor* tensor : {q, k, v, node}) {
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+      if (std::cmp_greater(tensor->ne[i], kInt32Max)) {
+        return Rejected("flash attention beyond the kernel's 32-bit extents");
+      }
+    }
+  }
+  if (const auto* mask = node->src[3]) {
+    if (!Bound(mask) || mask->type != GGML_TYPE_F16 || !AllSane({mask}) || !AllCurrent({mask}) ||
+        mask->nb[0] != sizeof(ggml_fp16_t) || !Aligned(mask, 16) || mask->nb[1] % 16 != 0 ||
+        mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
+        mask->ne[3] != 1 || !Disjoint(node, mask, false))
+      return Rejected("FA2 prefill needs a current disjoint F16 mask at 16-byte rows");
+  }
+  if (!AllCurrent(operands)) {
+    return Rejected("a stale view");
+  }
+  for (const ggml_tensor* tensor : {q, k, v}) {
+    if (!Disjoint(node, tensor, /*in_place=*/false)) {
+      return Rejected("an output overlapping an operand");
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node) {
   // Native plans fund contiguous KV storage; indexed KV needs its own contract.
   if (node != nullptr && node->src[5] != nullptr) {

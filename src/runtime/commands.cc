@@ -129,6 +129,13 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
       return Error("LLMP_DIAGNOSTIC_MLA_PREFILL is absorbed, measured (the default) or expanded");
     options.diagnostic_mla_prefill = std::string(*form);
   }
+  // XM2's FA2-class prefill attention for a matched A/B (fa2_prefill.cu reads
+  // it): never, the measured bands (the default) or wherever its check takes a
+  // prompt node.
+  if (const auto fa2 = value("LLMP_DIAGNOSTIC_FA2_PREFILL")) {
+    if (*fa2 != "off" && *fa2 != "measured" && *fa2 != "on")
+      return Error("LLMP_DIAGNOSTIC_FA2_PREFILL is off, measured (the default) or on");
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

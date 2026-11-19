@@ -205,6 +205,26 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       form), competitive with FlashAttention-2 / FlashInfer on GB10 and sm_86; also
       the 64-row tile at prompt chunks not a multiple of 64 (MLA-MHA2's open item).
       MLA-MHA2 (landed) left the 64-row tile and grouped-tile items.
+      **First win landed (XM2, 2026-11-18;
+      [report](experiments/m35-xm2/README.md))**: a port of FA2's forward kernel
+      (`llmp.flash_attn_ext.fa2`) takes prompt attention by measured band on GB10 and
+      sm_86 (group one 4-6.5x, D256 grouped 1.45-1.7x, windows to 4.5x, gpt-oss D64
+      1.10-1.24x on GB10); both MLA-MHA2 items are closed (FA2 takes any row count;
+      grouped MMA plans take 32-padded masks). End to end at 8K: Mistral Small 4 MXFP4 1.23x at 3,144 and 7,680 tokens; gpt-oss-120b 1.46x at 3,144 (an unaligned chunk: the relaxation and the port) and 1.01x at 8,192; Qwen3.8-27B 1.02x / 1.005x; Gemma 4 26B-A4B and Muse Glimmer 30B unchanged (0.995-1.00, inside main's run range).
+      Open: the port reaches 80-85% of vLLM's FA2 (a per-step mask summary instead of the
+      per-layer classification, and the mixed-tile mask reads); D128 grouped by 4/8 stays
+      on GGML (0.93-1.03x) and D64 grouped on sm_86 (0.87-0.97x): an FA2 GQA-packed tile;
+      bands for unmeasured ratios (D256 by 3/4, D64 by 16, D128 by 5-7) and chunks below
+      256 rows; FlashInfer (faster than FA2 at D128 on GB10, 92-96 TFLOP/s) as the next
+      comparator.
+      Found beside XM2, not caused by it: on the workstation RTX 3080 Ti (sm_86) main's
+      `GgmlExtOpsTest.{WideTileProductsInColumnGroupsMatchTheReference,
+      RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch,
+      GemmaLocalAttentionPreservesIndependentRingMasksAndPlansScratch,
+      Gemma2SoftcapUsesFundedSpecializationsAndMatchesFp64}` fail (GB10 passes); and
+      `GptOssChat.HarmonyRendersAsTransformersDoesThroughTheInterpreter` skips because it
+      reads the staged gpt-oss GGUF; point it at the imported artifact (self-contained
+      artifacts, owner 2026-11-16).
 - [ ] **XM3 idle gaps and graph coverage**: measure the idle time and launches between
       kernels per step (decode C1-C4, prefill) for each served family. Close the gaps with
       wider CUDA-graph capture of decode steps (including sampling and the drafter

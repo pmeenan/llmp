@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// XM2: an FA2-class prefill attention (fa2_prefill_kernels.cu, a port of
+// FlashAttention-2's forward kernel as vLLM builds it) for llmpalooza's
+// attention node: F32 Q, F16 K/V with any GQA ratio, an F16 additive mask of
+// any pattern or none, optional per-head F32 sinks, F32 output. A pre-pass
+// classifies each (query tile, key tile) of the mask as hidden (every value
+// -inf: skipped, as FA2 skips causal and sliding-window blocks), open (every
+// value 0: no mask read) or mixed (the mask's values added to the scores), so
+// causal, sliding, chunked and block masks skip what they hide.
+// Plain C++ interface: the kernels' unit includes CUTLASS's CuTe and nothing
+// of GGML, and this header nothing of either.
+
+#ifndef LLMP_KERNELS_GGML_FA2_PREFILL_H_
+#define LLMP_KERNELS_GGML_FA2_PREFILL_H_
+
+#include <cstddef>
+#include <cstdint>
+
+typedef struct CUstream_st* cudaStream_t;
+
+namespace llmp::kernels::ggml::fa2 {
+
+struct Args {
+  const float* q = nullptr;         // [rows][heads][d] at the strides below, in floats
+  const void* k = nullptr;          // F16 [cells][kv_heads][d]
+  const void* v = nullptr;          // F16 [cells][kv_heads][d]
+  const void* mask = nullptr;       // F16 [rows][cells] or null (every cell visible)
+  const float* sinks = nullptr;     // [heads] or null
+  float* o = nullptr;               // [rows][heads][d]
+  std::uint8_t* classes = nullptr;  // scratch: TileClassBytes, when there is a mask
+  std::int64_t q_row = 0, q_head = 0;
+  std::int64_t k_row = 0, k_head = 0, v_row = 0, v_head = 0;
+  std::int64_t mask_row = 0;
+  std::int64_t o_row = 0, o_head = 0;
+  int rows = 0, cells = 0, heads = 0, kv_heads = 0;
+  float scale = 0;
+};
+
+// The compiled tile geometry for head size `d` on a device of compute
+// capability `cc` (major * 10 + minor), FA2's own choice for its forward kernel
+// (flash_fwd_launch_template.h): block_m 0 where none is compiled.
+struct Tile {
+  int block_m = 0;
+  int block_n = 0;
+  int threads = 0;
+  std::size_t shared_bytes = 0;
+};
+Tile TileFor(int d, int cc);
+
+// Scratch the mask classification needs (one byte a tile pair).
+std::size_t TileClassBytes(const Tile& tile, int rows, int cells);
+
+// Raises the kernel's dynamic shared memory limit on the current device.
+bool Prepare(int d, int cc);
+
+// Queues the classification (with a mask) and the attention on `stream`.
+// Returns false (queueing nothing) for a head size or device with no tile.
+bool Launch(const Args& args, int d, int cc, cudaStream_t stream);
+
+}  // namespace llmp::kernels::ggml::fa2
+
+#endif  // LLMP_KERNELS_GGML_FA2_PREFILL_H_

@@ -252,6 +252,14 @@ if(LLMP_CUDA)
   target_link_options(llmp_prefill_transfer_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  # XM2: prefill attention at served models' shapes (docs/experiments/m35-xm2/).
+  add_executable(llmp_prefill_attention_bench prefill_attention_bench.cc)
+  target_include_directories(llmp_prefill_attention_bench SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_prefill_attention_bench PRIVATE llmp_ggml_kernels llmp_warnings)
+  target_link_options(llmp_prefill_attention_bench PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   # K1: GGML's dense MMQ product across the step's row count, whole against
   # split launches, and its activation quantization alone
   # (docs/experiments/m35-k1-mmq-width/).

@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/vllm-project/flash-attention",
+  "commit": "9cd61de38763d712bb6ce56e2a02cc2bf718c89f",
+  "why": "The FlashAttention-2 build vLLM 0.33 runs on compute capability 12.x (vllm/cmake/external_projects/vllm_flash_attn.cmake GIT_TAG; vllm/platforms/cuda.py prefers FLASH_ATTN there).",
+  "archive": {
+    "url": "https://github.com/vllm-project/flash-attention/archive/9cd61de38763d712bb6ce56e2a02cc2bf718c89f.tar.gz",
+    "sha256": "b0dcc13a7e4d5ed4bf69f092d7eb50c1b80de76a4e33315a722c893f9488ab9d",
+    "size": 14454207
+  },
+  "license": {
+    "expression": "BSD-3-Clause",
+    "file": "LICENSE",
+    "sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+    "copyright": "Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file (Tri Dao); file headers Copyright (c) 2023-2024 Tri Dao"
+  },
+  "files": [
+    {
+      "upstream": "csrc/flash_attn/src/kernel_traits.h",
+      "sha256": "14fec3ad6efa9ae421d77d6d3946bf4b613481cf40d5475ecf9e466d53c7ebdb",
+      "llmp": "fa2_kernel_traits.h",
+      "adaptation": "Flash_kernel_traits and Flash_fwd_kernel_traits through GmemTiledCopyO, verbatim; the backward and paged/rotary members dropped; `using namespace cute` inside namespace llmp_fa2"
+    },
+    {
+      "upstream": "csrc/flash_attn/src/utils.h",
+      "sha256": "f0b0e9e737fc72ea3f00130fc7aa3acb6f17b5bd672db59fcb1cb0b7385f0392",
+      "llmp": "fa2_utils.h",
+      "adaptation": "verbatim but for the namespace_config.h include path"
+    },
+    {
+      "upstream": "csrc/flash_attn/src/softmax.h",
+      "sha256": "77e70b8d0dbe72f459ced29199a554a0d1e0559cad2370a2e5b5f1fa5faf73f1",
+      "llmp": "fa2_softmax.h",
+      "adaptation": "verbatim but for include paths and the dropped philox.cuh include (dropout RNG, unused)"
+    },
+    {
+      "upstream": "csrc/flash_attn/src/namespace_config.h",
+      "sha256": "2f50a22748285224426a7d374715fc63123ad4b4153e1f46b455a87a8a07f4a5",
+      "llmp": "fa2_namespace_config.h",
+      "adaptation": "its macros verbatim; the upstream usage comment dropped"
+    },
+    {
+      "upstream": "csrc/flash_attn/src/flash_fwd_kernel.h",
+      "sha256": "7cd8cf9554237d0324da0a751414a2d8516d6aa0fb7f2d7028fbb2ff06cabb6a",
+      "llmp": "fa2_prefill_kernels.cu",
+      "adaptation": "compute_attn_1rowblock (lines 54-503) ported as Forward: F32 Q rounded into the Q tile, the node's mask classified per tile pair (hidden tiles skipped, mixed ones added as mask / scale), sinks in the normalizer, F32 output from the accumulators; no dropout, ALiBi, softcap, split-KV, paging or LSE"
+    },
+    {
+      "upstream": "csrc/flash_attn/src/flash_fwd_launch_template.h",
+      "sha256": "2b2b6da2029aceebcf5ad5c0376e708e60a6218ae48a406ab43a01e62ace296b",
+      "llmp": "fa2_prefill_kernels.cu",
+      "adaptation": "run_mha_fwd_hdim64/96/128/256's tile choices"
+    }
+  ]
+}

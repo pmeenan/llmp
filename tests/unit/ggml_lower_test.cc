@@ -3278,9 +3278,9 @@ TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) 
   operands[1].ne[1] = operands[2].ne[1] = 256;
   operands[3].ne = {256, 1025, 1, 1};
   EXPECT_FALSE(accepts(base));
-  operands[3].ne[1] = 1056;  // Whole 32-row tiles: enough at one query head a KV head only.
-  EXPECT_FALSE(accepts(base));
-  operands[3].ne[1] = 1088;  // Complete64-row MMA query tiles.
+  // Whole 32-row tiles: enough for every MMA plan since XM2 (this ratio of 4
+  // plans 16-row tiles, which the 32-padded mask covers).
+  operands[3].ne[1] = 1056;
   EXPECT_TRUE(accepts(base));
 }
 
@@ -3331,6 +3331,19 @@ TEST(GgmlLowerTest, CommonAttentionMaskPaddingFollowsTheThirtyTwoRowTileAtEveryC
     EXPECT_FALSE(accepts());
     operands[3].ne[1] = 1152;
     EXPECT_TRUE(accepts());
+    // Grouped (8 and 4 query heads a KV head: tiles of 8 or 16 rows) take the
+    // 32-row padding too (XM2; before, the 64-row rule sent them to the
+    // decomposed form at unaligned chunks of 1,024 rows or more).
+    for (const std::uint64_t kv : {4U, 8U}) {
+      operands[1].ne[2] = kv;
+      operands[2].ne[2] = kv;
+      operands[3].ne[1] = 1120;
+      EXPECT_TRUE(accepts()) << kv;
+      operands[3].ne[1] = 1100;
+      EXPECT_FALSE(accepts()) << kv;
+    }
+    operands[1].ne[2] = 32;
+    operands[2].ne[2] = 32;
   }
 }
 

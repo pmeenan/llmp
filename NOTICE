@@ -38,6 +38,16 @@ contributors to the vLLM project, Apache-2.0), itself built on NVIDIA
 CUTLASS's collective builders, Copyright (c) 2017 - 2026 NVIDIA CORPORATION
 & AFFILIATES, under the BSD 3-Clause License (LICENSES/BSD-3-Clause.txt).
 
+src/kernels/ggml/fa2_prefill_kernels.cu ports the forward kernel of
+FlashAttention-2 as vLLM builds it (vllm-project/flash-attention
+9cd61de38763d712bb6ce56e2a02cc2bf718c89f, csrc/flash_attn/src), and
+src/kernels/ggml/fa2_kernel_traits.h, fa2_utils.h, fa2_softmax.h and
+fa2_namespace_config.h retain its traits, GEMM and softmax headers: "Copyright
+(c) 2022, the respective contributors, as shown by the AUTHORS file" (Tri Dao),
+file headers Copyright (c) 2023-2024 Tri Dao, under the BSD 3-Clause License
+(LICENSES/BSD-3-Clause.txt); the provenance and adaptations are in
+src/kernels/ggml/fa2_source.json.
+
 src/tokenizer/presets.cc incorporates expression and alias data from
 llama.cpp v0.6.0, d81235049384534c167caea52b85a694f6103d14,
 src/llama-vocab.cpp, Copyright (c) 2023-2026 The ggml authors, under the

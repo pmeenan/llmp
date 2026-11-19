@@ -1300,7 +1300,10 @@ TEST(ComponentsCatalogGpuTest, MlaExpandedAndAbsorbedPrefillMatchFp64AtProductio
           EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_mla"));
         } else {
           EXPECT_FALSE(uses("ggml.flash_attn_ext.mma_mla"));
-          EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_common"));
+          // A fused multi-head kernel: GGML's group-one MMA, or the FA2 port
+          // where its measured band picks it (XM2).
+          EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_common") ||
+                      uses("llmp.flash_attn_ext.fa2"));
         }
       }
     }

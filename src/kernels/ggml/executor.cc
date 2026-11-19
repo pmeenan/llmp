@@ -75,6 +75,8 @@ DeviceChoices DeviceChoicesOf(const LaunchContext& launch) {
       .mul_mat = [&launch](const ggml_tensor* node) { return SelectMulMat(launch, node); },
       .flash_attn_vec256 =
           [&launch](const ggml_tensor* node) { return FlashAttnVec256Selected(launch, node); },
+      .flash_attn_fa2 =
+          [&launch](const ggml_tensor* node) { return FlashAttnFa2Selected(launch, node); },
       .vector_fusible =
           [&launch](const ggml_tensor* node) { return MulMatVecFusible(launch, node); },
       .quant = [&launch](const ggml_tensor* node) { return SelectMulMatQ(launch, node); },
@@ -224,6 +226,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kFlashAttnVecQ4Name, &Attention<&PlanFlashAttnVecQuant>},
     {kAttentionF32, &First<&PlanAttentionF32>},
     {kFlashAttnMmaGqa2Name, &Attention<&PlanFlashAttnMmaGqa2>},
+    {kFlashAttnFa2Name, &First<&PlanFlashAttnFa2>},
     {kFlashAttnMmaName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto attention = PlanFlashAttnMma(launch, step.nodes.front(), false);

@@ -365,6 +365,18 @@ std::expected<void, KernelFailure> FlashAttnMmaGqa2(LaunchContext& launch, ggml_
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const LaunchContext& launch,
                                                                       const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggml_tensor* node);
+// XM2's FA2-class prefill attention (fa2_prefill.h, validate_ext.h
+// CheckFlashAttnFa2): the mask classification's bytes from the pool, then the
+// FA2 forward kernel; lowering chooses it by measured band (lower.cc).
+std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext& launch,
+                                                            const ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node);
+// Prompt rows below this keep GGML's kernels: the shortest chunk the measured
+// bands cover (FA2's query tiles are 64 or 128 rows).
+inline constexpr std::int64_t kFlashAttnFa2MinRows = 256;
+// Lowering's choice: the check takes the node and its measured band (or the
+// LLMP_DIAGNOSTIC_FA2_PREFILL arm) selects it.
+bool FlashAttnFa2Selected(const LaunchContext& launch, const ggml_tensor* node);
 // The absorbed MLA shapes (head 576, value 512, V a view of K; head 320, value
 // 256, a GQA ratio that is a multiple of 32; fattn_mma_mla.cu, validate_ext.h
 // CheckFlashAttnMmaMla): upstream's `case 576` and `case 320` tiles, stream-k

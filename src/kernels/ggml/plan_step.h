@@ -36,6 +36,9 @@ struct DeviceChoices {
   // Pinned local D256/GQA2 solo choice. Without a device selector use
   // the checked group2 MMA primitive; existing attention paths stay intact.
   std::function<bool(const ggml_tensor*)> flash_attn_vec256 = nullptr;
+  // XM2: the FA2-class prefill attention where its measured band selects it
+  // (ops_ext.h FlashAttnFa2Selected). Empty keeps GGML's kernels.
+  std::function<bool(const ggml_tensor*)> flash_attn_fa2 = nullptr;
   // ops.h MulMatVecFusible: the MMVF fusion gates' device condition.
   std::function<bool(const ggml_tensor*)> vector_fusible;
   // ops_ext.h SelectMulMatQ: the family upstream routes a quantized
@@ -236,6 +239,7 @@ inline constexpr std::string_view kHcPreName = "ggml.hc_pre";
 inline constexpr std::string_view kHcPostName = "ggml.hc_post";
 inline constexpr std::string_view kFlashAttnVec256Name = "ggml.flash_attn_ext.vec_d256";
 inline constexpr std::string_view kFlashAttnMmaGqa2Name = "ggml.flash_attn_ext.mma_gqa2";
+inline constexpr std::string_view kFlashAttnFa2Name = "llmp.flash_attn_ext.fa2";
 inline constexpr std::string_view kFlashAttnMmaName = "ggml.flash_attn_ext.mma";
 inline constexpr std::string_view kFlashAttnMmaWideName = "llmp.flash_attn_ext.mma_wide";
 inline constexpr std::string_view kDsv4HcaTokentileName = "llmp.mqa.hca_tokentile";
