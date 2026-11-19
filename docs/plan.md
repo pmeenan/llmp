@@ -209,6 +209,18 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       kernels per step (decode C1-C4, prefill) for each served family. Close the gaps with
       wider CUDA-graph capture of decode steps (including sampling and the drafter
       loop), and remove host syncs and per-step allocations.
+      *In progress 2026-11-18* ([census](experiments/m35-xm3/README.md)):
+      steady decode replays one graph per step on every served family but
+      EXL3 (host turnaround 22-130 us, idle 1-6% inside graphs); the gaps
+      are first-use shapes on composition changes (16% of a C4 spec round on
+      Llama 1B: plan lowering + eager run, no decode lookahead), EXL3's
+      launch-by-launch decode, and VMM growth inside prefill. Decode lookahead
+      attempt 1 (StepAhead from DecodingOrchestrator) measured no win and a 3%
+      steady cost on Llama 1B spec, not landed: builds in `meanwhile` stay on
+      the token path and verify widths are unpredictable. Open: an off-driver
+      plan builder or cheaper lowering, prediction only at composition changes,
+      verify plans by total rows, EXL3 capture opt-in audit, state growth
+      mapped at a request's arrival.
 - [ ] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
       into the next product's input quantization, norm + conversion into product input
       staging, and residual add into the GEMM epilogue (`mul_mat_add`). Pattern-level,

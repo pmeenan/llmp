@@ -1,0 +1,22 @@
+{
+  "slice": "XM3 decode lookahead",
+  "written": "2026-11-18, before the A/B runs it governs",
+  "arms": {"A": "main e2046f36 refbuild (spark-native)", "B": "XM3 tree (main + decode lookahead), spark-native"},
+  "runs": "ab.sh: 3 alternated pairs per model, fresh runtime per run, artifact pages dropped, 4 slots, 8192 context; stagger.py --cells 1,2,4 --rounds 4 --gen 64",
+  "metrics": {
+    "gen_wall": "sum of the 4 varied rounds' walls per cell (new positions and staggered budgets: first-use shapes)",
+    "steady1": "the second repeat of the last round (shapes planned and recorded): steady-state overhead of the lookahead"
+  },
+  "gate": {
+    "win": "a cell where B's gen_wall median is >= 1.05x A's with disjoint ranges counts as a win (speed-feature rule, owner 2026-11-15)",
+    "paper_cut": "otherwise the lookahead's own stage (host stall before a new shape, census.py) >= 1.05x faster with no end-to-end regression",
+    "no_regression": "no cell (gen_wall or steady1) where B's median is slower than A's by more than A's own run-to-run range (max-min) and the ranges are disjoint; a regression fails the gate",
+    "outputs": "C1 reply texts identical across arms and reps (same computation)"
+  },
+  "decision_tree": {
+    "wins_somewhere_no_regression": "land; record per-cell numbers",
+    "no_win_no_regression": "census the 1B spec C4 cell (stall share) for the paper-cut rule; land only if the stall stage is >= 1.05x faster",
+    "regression": "find the per-step cost (host turnaround in census) and fix or restrict the prediction (e.g. builds only, capture off) before re-running; never loosen the bound",
+    "outputs_differ": "a bug: stop and debug"
+  }
+}
