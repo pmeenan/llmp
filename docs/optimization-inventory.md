@@ -1898,6 +1898,23 @@ ran decomposed in every layer. The device test passes on sm_86 and GB10 at NMSE 
 decode at 7,680 goes from 18-19 to 39-40 tok/s. The quality gate is unchanged. The 256-token
 prefill cell is below 1.05x but has disjoint ranges. [Report](experiments/m35-mla320/README.md)
 
+### lm_head and sampling — 2026-11-18 (XM6)
+
+A census of the decode step's tail on seven models and formats (GB10; Llama
+3.2 1B, gpt-oss-20b, GLM-4.7-Flash, Gemma 4 26B-A4B, Qwen3.8-27B Q4_K_M,
+NVFP4 and EXL3) found the vocabulary products already at 212-252 GB/s (88-104%
+of the measured scan rate) at 1 and 4 rows on every format, and no full-logit
+row copied to the host. The time after the product was the gap: a one-block
+argmax (60-129 us) and a one-block sampler (324-654 us sampled, 148-262 us with
+logprobs). The argmax now reads with 1,024 threads and vector loads (9-16 us,
+same answer); the sampler splits a row over a thread-block cluster of 8, 4 or
+2 blocks on sm_90+ (0.16 ms instead of 0.69 ms at 248,320 logits, top-p 0.95;
+same tokens, ranks and top pairs; sm_86 keeps one block). Open: NVFP4 W4A4
+products at 2-4 rows relayout their weight scales every step
+(`SplitScalesToAtoms`, about 6.1 ms of a 108 ms Qwen3.8-27B C4 step), Q6_K
+heads at 212-220 GB/s, Gemma's softcap (11-36 us).
+[Report](experiments/m35-xm6/README.md)
+
 ### Prefill chunks mixed into decode waves — 2026-11-18 (XM9)
 
 Running an arriving request's prompt chunks in the same step as the decoding

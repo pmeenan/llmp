@@ -6,13 +6,16 @@
 // launch (mxfp8_cutlass.h), NVFP4 table rows, and rows of GGML's 32-value
 // block types (through GGML's own dequantize.cuh and kvalues_iq4nl).
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <mutex>
 #include <string>
 
 #include "base/bytes.h"
@@ -586,6 +589,83 @@ __global__ void __launch_bounds__(kArgmaxThreads)
   }
 }
 
+// The index flavours' row maximum (XM6): the same answer as ArgmaxKernel
+// (Better is commutative and associative, so neither the threads' parts
+// nor the reduction's order changes it), with more of the row in flight. A
+// row was latency-bound at 256 threads and one scalar load each: 60 us for
+// 128,256 logits and 100 us for 201,088 on the GB10, beside a 1-2.5 ms
+// head product. Here 1,024 threads read aligned rows four floats a load,
+// kArgmaxFastUnroll loads in flight, then reduce by warp shuffles.
+constexpr int kArgmaxFastThreads = 1024;
+constexpr int kArgmaxFastUnroll = 4;
+
+__device__ __forceinline__ Best WarpBest(Best b) {
+  for (int o = 16; o > 0; o >>= 1) {
+    const Best other{__shfl_xor_sync(0xffffffffU, b.value, o),
+                     __shfl_xor_sync(0xffffffffU, b.index, o)};
+    b = Better(b, other);
+  }
+  return b;
+}
+
+template <bool kHostGreedy>
+__global__ void __launch_bounds__(kArgmaxFastThreads)
+    ArgmaxFastKernel(const float* __restrict__ x, std::int32_t* __restrict__ out, int n,
+                     std::int64_t row_stride) {
+  const float* row = x + static_cast<std::int64_t>(blockIdx.x) * row_stride;
+  const int tid = static_cast<int>(threadIdx.x);
+  Best best{0.0f, -1};
+  const auto take = [&](float v, int i) {
+    if (!isnan(v)) best = Better(best, Best{v, i});
+  };
+  // The aligned head of the row four at a time (block-uniform: the row's
+  // address decides), the rest one at a time.
+  int scalar_from = 0;
+  if ((reinterpret_cast<std::uintptr_t>(row) & 15U) == 0) {
+    const int quads = n / 4;
+    const auto* q = reinterpret_cast<const float4*>(row);
+    constexpr int kStep = kArgmaxFastThreads * kArgmaxFastUnroll;
+    int base = 0;
+    for (; base + kStep <= quads; base += kStep) {
+      float4 f[kArgmaxFastUnroll];
+#pragma unroll
+      for (int u = 0; u < kArgmaxFastUnroll; ++u) f[u] = q[base + (u * kArgmaxFastThreads) + tid];
+#pragma unroll
+      for (int u = 0; u < kArgmaxFastUnroll; ++u) {
+        const int i = 4 * (base + (u * kArgmaxFastThreads) + tid);
+        take(f[u].x, i);
+        take(f[u].y, i + 1);
+        take(f[u].z, i + 2);
+        take(f[u].w, i + 3);
+      }
+    }
+    for (int j = base + tid; j < quads; j += kArgmaxFastThreads) {
+      const float4 f = q[j];
+      take(f.x, 4 * j);
+      take(f.y, (4 * j) + 1);
+      take(f.z, (4 * j) + 2);
+      take(f.w, (4 * j) + 3);
+    }
+    scalar_from = 4 * quads;
+  }
+  for (int i = scalar_from + tid; i < n; i += kArgmaxFastThreads) take(row[i], i);
+  best = WarpBest(best);
+  __shared__ float values[kArgmaxFastThreads / 32];
+  __shared__ int indices[kArgmaxFastThreads / 32];
+  if ((tid & 31) == 0) {
+    values[tid >> 5] = best.value;
+    indices[tid >> 5] = best.index;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    best = WarpBest(Best{values[tid], indices[tid]});
+    if (tid == 0) {
+      // A row of NaN gives 0, never -1, as ArgmaxKernel.
+      out[blockIdx.x] = (kHostGreedy && isnan(row[0])) || best.index < 0 ? 0 : best.index;
+    }
+  }
+}
+
 // Thirty-two values of row `x` from `at` as floats.
 __device__ __forceinline__ void Load32(const float* x, float v[32]) {
   const auto* p = reinterpret_cast<const float4*>(x);
@@ -805,7 +885,11 @@ namespace {
 //   6. One uniform number (Philox4x32-10, as UniformAt) times the kept mass
 //      picks the token by inverse CDF in ID order.
 // Every reduction runs in a fixed order, so a row's record is a function of
-// the row and its parameters alone.
+// the row, its parameters and the launch's blocks a row (XM6: a cluster of
+// 8, 4 or 2, or one block; SampleClusterOf). The token, status, rank and
+// top pairs are the same at every split (integer sums and ID-order walks);
+// the logsumexp's double sums, and so the logprob, may differ in the last
+// bits between splits, never within a fixed composition.
 constexpr int kSampleThreads = 1024;
 constexpr int kSampleWarps = kSampleThreads / 32;
 constexpr int kSampleUnroll = 8;      // loads in flight a lane
@@ -825,6 +909,58 @@ struct SampleShared {
   unsigned pairs;
   int pair_id[kSampleTopMost];
   float pair_logit[kSampleTopMost];
+  // A cluster's exchange (XM6): each block's value of a reduction, in one
+  // of two slots by turn (a block writes a slot again only two cluster
+  // barriers later, after every block has read it), the digit totals of a
+  // radix pass, and the token a block's draw found (-1: none).
+  unsigned long long exchange[2][2];
+  unsigned long long digits[256];
+  int found;
+};
+
+// A row's blocks (XM6): one block, or a thread-block cluster of kCluster
+// blocks (sm_90 and later) that splits the row, each block a contiguous
+// part in ID order, and exchanges its reductions through distributed
+// shared memory at cluster barriers. A row's answer is the same at either:
+// every combination runs in rank order, then in warp order.
+template <int kCluster>
+struct SampleBlocks {
+  __device__ static unsigned Rank() {
+    if constexpr (kCluster == 1) {
+      return 0;
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+      return cooperative_groups::this_cluster().block_rank();
+#else
+      __trap();
+      return 0;
+#endif
+    }
+  }
+  __device__ static void Sync() {
+    if constexpr (kCluster == 1) {
+      __syncthreads();
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+      cooperative_groups::this_cluster().sync();
+#else
+      __trap();
+#endif
+    }
+  }
+  template <typename T>
+  __device__ static T* At(T* p, unsigned rank) {
+    if constexpr (kCluster == 1) {
+      return p;
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+      return cooperative_groups::this_cluster().map_shared_rank(p, rank);
+#else
+      __trap();
+      return p;
+#endif
+    }
+  }
 };
 
 // Philox4x32-10 (Salmon et al., SC11; the same generator as
@@ -883,21 +1019,27 @@ __device__ T SampleBlockSum(T v, T* scratch) {
   return total;
 }
 
+template <int kCluster>
 __global__ void __launch_bounds__(kSampleThreads)
     SampleRowsKernel(const float* __restrict__ x, int n, std::int64_t row_stride,
                      const std::int32_t* __restrict__ params, std::int32_t* __restrict__ out) {
+  using Blocks = SampleBlocks<kCluster>;
   __shared__ SampleShared s;
-  const float* row = x + static_cast<std::int64_t>(blockIdx.x) * row_stride;
-  const std::int32_t* p = params + static_cast<std::int64_t>(blockIdx.x) * kSampleRowWords;
-  std::int32_t* record = out + static_cast<std::int64_t>(blockIdx.x) * kSampleRecordWords;
+  const unsigned row_index = blockIdx.x / static_cast<unsigned>(kCluster);
+  const unsigned rank = Blocks::Rank();
+  const float* row = x + static_cast<std::int64_t>(row_index) * row_stride;
+  const std::int32_t* p = params + static_cast<std::int64_t>(row_index) * kSampleRowWords;
+  std::int32_t* record = out + static_cast<std::int64_t>(row_index) * kSampleRecordWords;
   const unsigned tid = threadIdx.x;
   const unsigned lane = tid & 31U;
   const unsigned warp = tid >> 5U;
   const unsigned below = (1U << lane) - 1U;  // the lanes before this one
-  // Each warp owns a contiguous segment, read 32 consecutive logits at a
-  // time (coalesced): ID order is the segment's, then the lane's.
-  const int seg = (((n + kSampleWarps - 1) / kSampleWarps) + 31) / 32 * 32;
-  const int wbegin = min(n, static_cast<int>(warp) * seg);
+  // Each warp of the row's blocks owns a contiguous segment, read 32
+  // consecutive logits at a time (coalesced): ID order is the block's, the
+  // segment's, then the lane's.
+  constexpr int kRowWarps = kSampleWarps * kCluster;
+  const int seg = (((n + kRowWarps - 1) / kRowWarps) + 31) / 32 * 32;
+  const int wbegin = min(n, static_cast<int>((rank * kSampleWarps) + warp) * seg);
   const int wend = min(n, wbegin + seg);
   const float ninf = NegativeInfinity();
   const auto at = [&](int base) {
@@ -914,6 +1056,48 @@ __global__ void __launch_bounds__(kSampleThreads)
       for (int u = 0; u < kSampleUnroll; ++u) fn(v[u], base + (u * 32));
     }
   };
+  // The cluster's exchange: each block's two words (a block total) in this
+  // turn's slot, then every block's in rank order. One cluster barrier a
+  // turn; at one block, the block itself.
+  unsigned turn = 0;
+  const auto exchange = [&](unsigned long long w0, unsigned long long w1, auto&& fn) {
+    const unsigned slot = turn++ & 1U;
+    if (kCluster > 1) {
+      if (tid == 0) {
+        s.exchange[slot][0] = w0;
+        s.exchange[slot][1] = w1;
+      }
+      Blocks::Sync();
+      for (unsigned r = 0; r < static_cast<unsigned>(kCluster); ++r) {
+        const unsigned long long* e = Blocks::At(&s.exchange[slot][0], r);
+        fn(r, e[0], e[1]);
+      }
+    } else {
+      fn(0U, w0, w1);
+    }
+  };
+  // A sum over the row's blocks, in rank order.
+  const auto row_sum = [&](auto block_total) {
+    using T = decltype(block_total);
+    T total = 0;
+    unsigned long long bits = 0;
+    if constexpr (sizeof(T) == 8) {
+      memcpy(&bits, &block_total, 8);
+    } else {
+      bits = static_cast<unsigned long long>(block_total);
+    }
+    exchange(bits, 0, [&](unsigned /*r*/, unsigned long long w, unsigned long long /*w1*/) {
+      T v;
+      if constexpr (sizeof(T) == 8) {
+        memcpy(&v, &w, 8);
+      } else {
+        v = static_cast<T>(w);
+      }
+      total += v;
+    });
+    return total;
+  };
+  if (tid == 0) s.found = -1;
 
   // 1. Maximum, its first index, the finite count, refusals.
   float best = ninf;
@@ -949,8 +1133,36 @@ __global__ void __launch_bounds__(kSampleThreads)
       best_index = s.best_index[i];
     }
   }
+  if (kCluster > 1) {
+    const float mine = best;
+    const int mine_index = best_index;
+    exchange(__float_as_uint(mine), static_cast<std::uint32_t>(mine_index),
+             [&](unsigned r, unsigned long long w0, unsigned long long w1) {
+               const float v = __uint_as_float(static_cast<std::uint32_t>(w0));
+               const auto i = static_cast<int>(static_cast<std::uint32_t>(w1));
+               if (r == 0) {
+                 best = v;
+                 best_index = i;
+               } else if (v > best || (v == best && i < best_index)) {
+                 best = v;
+                 best_index = i;
+               }
+             });
+  }
   bad = SampleBlockSum(bad, reinterpret_cast<unsigned*>(s.scan));
   finite = SampleBlockSum(finite, reinterpret_cast<unsigned*>(s.scan));
+  if (kCluster > 1) {
+    const unsigned mine_bad = bad;
+    const unsigned mine_finite = finite;
+    exchange(mine_bad, mine_finite, [&](unsigned r, unsigned long long w0, unsigned long long w1) {
+      if (r == 0) {
+        bad = 0;
+        finite = 0;
+      }
+      bad |= static_cast<unsigned>(w0);
+      finite += static_cast<unsigned>(w1);
+    });
+  }
 
   const float temperature = __int_as_float(p[0]);
   const auto top_k = static_cast<std::uint32_t>(p[1]);
@@ -967,28 +1179,69 @@ __global__ void __launch_bounds__(kSampleThreads)
   int status = !valid ? 3 : bad != 0 ? 2 : finite == 0 ? 1 : 0;
   if (status == 0 && forced >= 0 && !(row[forced] > ninf)) status = 2;
   if (status != 0) {
-    for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
-      record[i] = i == 1 ? status : 0;
+    // The same status at every block of the row: its inputs are the row's.
+    if (rank == 0) {
+      for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
+        record[i] = i == 1 ? status : 0;
+      }
     }
+    if (kCluster > 1) Blocks::Sync();  // no block leaves while another reads its exchange
     return;
   }
 
   // 2. The natural logsumexp: float sums a lane (a few hundred terms each;
-  // the GB10's FP64 is slow), double across the lanes.
+  // the GB10's FP64 is slow), double across the lanes, then the blocks.
   float lane_sum = 0;
   walk([&](float v, int /*base*/) {
     if (v > ninf) lane_sum += expf(v - best);
   });
-  const double sum = SampleBlockSum(static_cast<double>(lane_sum), s.sums);
+  double sum = SampleBlockSum(static_cast<double>(lane_sum), s.sums);
+  if (kCluster > 1) sum = row_sum(sum);
   const double lse = static_cast<double>(best) + log(sum);
-  // The warps' exclusive prefix of a per-warp count, in warp order.
+  // The row's exclusive prefix of a per-warp count, in block then warp
+  // order, and the row's total.
+  struct Prefix {
+    unsigned long long before;
+    unsigned long long total;
+  };
   const auto warp_prefix = [&](unsigned long long count) {
     __syncthreads();
     if (lane == 0) s.scan[warp] = count;
     __syncthreads();
     unsigned long long before = 0;
-    for (unsigned i = 0; i < warp; ++i) before += s.scan[i];
-    return before;
+    unsigned long long block = 0;
+    for (unsigned i = 0; i < static_cast<unsigned>(kSampleWarps); ++i) {
+      if (i < warp) before += s.scan[i];
+      block += s.scan[i];
+    }
+    unsigned long long total = block;
+    if (kCluster > 1) {
+      total = 0;
+      exchange(block, 0, [&](unsigned r, unsigned long long w, unsigned long long /*w1*/) {
+        if (r < rank) before += w;
+        total += w;
+      });
+    }
+    return Prefix{.before = before, .total = total};
+  };
+  // A radix pass's digit totals over the row's blocks into s.digits (a
+  // block's own `local` counts at one block), then the barrier that lets
+  // every block reuse its counts.
+  const auto row_digits = [&](auto* local) {
+    __syncthreads();
+    if (kCluster > 1) {
+      Blocks::Sync();
+      if (tid < 256) {
+        unsigned long long total = 0;
+        for (unsigned r = 0; r < static_cast<unsigned>(kCluster); ++r)
+          total += Blocks::At(local, r)[tid];
+        s.digits[tid] = total;
+      }
+      Blocks::Sync();
+    } else if (tid < 256) {
+      s.digits[tid] = local[tid];
+    }
+    __syncthreads();
   };
   // The k-th highest finite logit's ordered bits (1 < k < finite) by a
   // radix select, counts a digit: `tau`, how many equal to it are kept (the
@@ -1014,13 +1267,13 @@ __global__ void __launch_bounds__(kSampleThreads)
           atomicAdd(&s.count[bin], static_cast<unsigned>(__popc(peers)));
         }
       });
-      __syncthreads();
+      row_digits(s.count);
       if (tid == 0) {
         std::uint32_t cumulative = 0;
         int d = 255;
         for (; d > 0; --d) {
-          if (cumulative + s.count[d] >= remaining) break;
-          cumulative += s.count[d];
+          if (cumulative + s.digits[d] >= remaining) break;
+          cumulative += static_cast<std::uint32_t>(s.digits[d]);
         }
         s.select[0] = static_cast<unsigned long long>(d);
         s.select[1] = cumulative;
@@ -1037,7 +1290,7 @@ __global__ void __launch_bounds__(kSampleThreads)
       equal += static_cast<unsigned long long>(
           __popc(__ballot_sync(kFullMask, v > ninf && OrderedBits(v) == found.tau)));
     });
-    found.before = warp_prefix(equal);
+    found.before = warp_prefix(equal).before;
     return found;
   };
   // Whether a boundary keeps this lane's logit, for 32 logits of the warp
@@ -1047,13 +1300,13 @@ __global__ void __launch_bounds__(kSampleThreads)
     const std::uint32_t key = OrderedBits(v);
     const bool tie = v > ninf && key == b.tau;
     const unsigned ties = __ballot_sync(kFullMask, tie);
-    const unsigned long long rank = seen + static_cast<unsigned>(__popc(ties & below));
+    const unsigned long long rank_of = seen + static_cast<unsigned>(__popc(ties & below));
     seen += static_cast<unsigned>(__popc(ties));
-    return v > ninf && (key > b.tau || (tie && rank < b.need));
+    return v > ninf && (key > b.tau || (tie && rank_of < b.need));
   };
 
   // The token: forced, the most likely (temperature 0 or top-k 1), or drawn.
-  if (tid == 0) s.token = forced >= 0 ? forced : best_index;
+  int token = forced >= 0 ? forced : best_index;
   if (forced < 0 && temperature != 0.0F && top_k != 1) {
     // 3. Top-k's boundary.
     const bool topk = top_k != 0 && top_k < finite;
@@ -1091,7 +1344,8 @@ __global__ void __launch_bounds__(kSampleThreads)
           own += kept(v, seen, w);
         });
       }
-      const unsigned long long total = SampleBlockSum(own, s.scan);
+      unsigned long long total = SampleBlockSum(own, s.scan);
+      if (kCluster > 1) total = row_sum(total);
       const double target = static_cast<double>(top_p) * static_cast<double>(total);
       unsigned long long remaining = static_cast<unsigned long long>(ceil(target));
       remaining = remaining < 1 ? 1 : remaining > total ? total : remaining;
@@ -1119,13 +1373,13 @@ __global__ void __launch_bounds__(kSampleThreads)
           for (int c = 1; c < kSampleMassCopies; ++c) m += s.mass[c][tid];
           s.mass[0][tid] = m;
         }
-        __syncthreads();
+        row_digits(&s.mass[0][0]);
         if (tid == 0) {
           unsigned long long cumulative = 0;
           int d = 255;
           for (; d > 0; --d) {
-            if (cumulative + s.mass[0][d] >= remaining) break;
-            cumulative += s.mass[0][d];
+            if (cumulative + s.digits[d] >= remaining) break;
+            cumulative += s.digits[d];
           }
           s.select[0] = static_cast<unsigned long long>(d);
           s.select[1] = cumulative;
@@ -1147,7 +1401,7 @@ __global__ void __launch_bounds__(kSampleThreads)
         equal += static_cast<unsigned long long>(
             __popc(__ballot_sync(kFullMask, f != 0 && __float_as_uint(w) == omega)));
       });
-      eq2_before = warp_prefix(equal);
+      eq2_before = warp_prefix(equal).before;
     }
 
     // 6. The draw: the kept mass in ID order, and the token one uniform
@@ -1160,9 +1414,9 @@ __global__ void __launch_bounds__(kSampleThreads)
       const std::uint32_t bits = __float_as_uint(w);
       const bool tie = f != 0 && bits == omega;
       const unsigned ties = __ballot_sync(kFullMask, tie);
-      const unsigned long long rank = seen2 + static_cast<unsigned>(__popc(ties & below));
+      const unsigned long long rank_of = seen2 + static_cast<unsigned>(__popc(ties & below));
       seen2 += static_cast<unsigned>(__popc(ties));
-      return f != 0 && (bits > omega || (tie && rank < need_eq2)) ? f : 0;
+      return f != 0 && (bits > omega || (tie && rank_of < need_eq2)) ? f : 0;
     };
     unsigned long long own = 0;
     {
@@ -1171,11 +1425,9 @@ __global__ void __launch_bounds__(kSampleThreads)
       walk([&](float v, int /*base*/) { own += final_weight(v, seen, seen2); });
     }
     for (int o = 16; o > 0; o >>= 1) own += __shfl_xor_sync(kFullMask, own, o);
-    // The most likely token (s.token) until the draw's warp writes (the
-    // prefix's barriers order the two): a token is always chosen.
-    const unsigned long long before = warp_prefix(own);
-    unsigned long long total = 0;
-    for (int i = 0; i < kSampleWarps; ++i) total += s.scan[i];
+    const Prefix mass = warp_prefix(own);
+    const unsigned long long before = mass.before;
+    const unsigned long long total = mass.total;
     const double u = SampleUniform(p);
     unsigned long long target = static_cast<unsigned long long>(u * static_cast<double>(total));
     if (target >= total) target = total - 1;  // total > 0: the most likely token is always kept
@@ -1193,27 +1445,36 @@ __global__ void __launch_bounds__(kSampleThreads)
         const unsigned hit = __ballot_sync(kFullMask, f != 0 && target < cumulative + inclusive);
         if (hit != 0) {
           if (lane == static_cast<unsigned>(__ffs(hit) - 1))
-            s.token = base + static_cast<int>(lane);
+            s.found = base + static_cast<int>(lane);
           break;
         }
         cumulative += __shfl_sync(kFullMask, inclusive, 31);
       }
     }
+    // The block whose warp holds the draw found it (one warp of the row);
+    // the most likely token otherwise: a token is always chosen.
+    __syncthreads();
+    const int mine = s.found;
+    exchange(static_cast<std::uint32_t>(mine), 0,
+             [&](unsigned /*r*/, unsigned long long w, unsigned long long /*w1*/) {
+               const auto f = static_cast<int>(static_cast<std::uint32_t>(w));
+               if (f >= 0) token = f;
+             });
   }
-  __syncthreads();
-  const int token = s.token;
   const float logit = row[token];
 
   // 7. The scores asked for (T6a-3): the token's rank and the `top` most
   // likely finite logits, more likely first, ties to the lower ID.
-  unsigned rank = 0;
+  unsigned rank_out = 0;
   const unsigned count = top < finite ? top : finite;
   if (top != 0) {
     unsigned above = 0;
     walk([&](float v, int /*base*/) { above += static_cast<unsigned>(v > logit); });
-    rank = 1 + SampleBlockSum(above, reinterpret_cast<unsigned*>(s.scan));
+    above = SampleBlockSum(above, reinterpret_cast<unsigned*>(s.scan));
+    if (kCluster > 1) above = row_sum(above);
+    rank_out = 1 + above;
     if (count == 1) {
-      if (tid == 0) {
+      if (tid == 0 && rank == 0) {
         s.pair_id[0] = best_index;
         s.pair_logit[0] = best;
       }
@@ -1229,15 +1490,35 @@ __global__ void __launch_bounds__(kSampleThreads)
       walk([&](float v, int base) {
         const bool keep = bounded ? within(tb, v, seen) : v > ninf;
         if (keep) {
-          const unsigned at = atomicAdd(&s.pairs, 1U);
-          if (at < static_cast<unsigned>(kSampleTopMost)) {
-            s.pair_id[at] = base + static_cast<int>(lane);
-            s.pair_logit[at] = v;
+          const unsigned at_pair = atomicAdd(&s.pairs, 1U);
+          if (at_pair < static_cast<unsigned>(kSampleTopMost)) {
+            s.pair_id[at_pair] = base + static_cast<int>(lane);
+            s.pair_logit[at_pair] = v;
           }
         }
       });
       __syncthreads();
-      if (tid == 0) {
+      if (kCluster > 1) {
+        // The row keeps `count` in all; the first block gathers every
+        // block's (ranks after its own), then sorts them.
+        Blocks::Sync();
+        if (rank == 0 && tid == 0) {
+          unsigned have = s.pairs < static_cast<unsigned>(kSampleTopMost)
+                              ? s.pairs
+                              : static_cast<unsigned>(kSampleTopMost);
+          for (unsigned r = 1; r < static_cast<unsigned>(kCluster); ++r) {
+            const unsigned theirs = *Blocks::At(&s.pairs, r);
+            const int* ids = Blocks::At(&s.pair_id[0], r);
+            const float* logits = Blocks::At(&s.pair_logit[0], r);
+            for (unsigned i = 0; i < theirs && have < static_cast<unsigned>(kSampleTopMost); ++i) {
+              s.pair_id[have] = ids[i];
+              s.pair_logit[have] = logits[i];
+              ++have;
+            }
+          }
+        }
+      }
+      if (rank == 0 && tid == 0) {
         // At most kSampleTopMost: an insertion sort, more likely first.
         for (unsigned i = 1; i < count; ++i) {
           const int id = s.pair_id[i];
@@ -1256,23 +1537,112 @@ __global__ void __launch_bounds__(kSampleThreads)
     }
   }
   __syncthreads();
-  const auto bits = static_cast<unsigned long long>(__double_as_longlong(lse));
-  for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
-    std::int32_t word = 0;
-    if (i == 0) word = token;
-    if (i == 2) word = __float_as_int(static_cast<float>(static_cast<double>(logit) - lse));
-    if (i == 3) word = __float_as_int(static_cast<float>(lse));
-    if (i == 4) word = __float_as_int(logit);
-    if (i == 5) word = static_cast<std::int32_t>(rank);
-    if (i == 6) word = static_cast<std::int32_t>(top != 0 ? count : 0U);
-    if (i == 8) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits));
-    if (i == 9) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits >> 32U));
-    if (i >= 10 && top != 0 && (i - 10) / 2 < count) {
-      const unsigned j = (i - 10) / 2;
-      word = (i % 2 == 0) ? s.pair_id[j] : __float_as_int(s.pair_logit[j]);
+  if (rank == 0) {
+    const auto bits = static_cast<unsigned long long>(__double_as_longlong(lse));
+    for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
+      std::int32_t word = 0;
+      if (i == 0) word = token;
+      if (i == 2) word = __float_as_int(static_cast<float>(static_cast<double>(logit) - lse));
+      if (i == 3) word = __float_as_int(static_cast<float>(lse));
+      if (i == 4) word = __float_as_int(logit);
+      if (i == 5) word = static_cast<std::int32_t>(rank_out);
+      if (i == 6) word = static_cast<std::int32_t>(top != 0 ? count : 0U);
+      if (i == 8) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits));
+      if (i == 9) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits >> 32U));
+      if (i >= 10 && top != 0 && (i - 10) / 2 < count) {
+        const unsigned j = (i - 10) / 2;
+        word = (i % 2 == 0) ? s.pair_id[j] : __float_as_int(s.pair_logit[j]);
+      }
+      record[i] = word;
     }
-    record[i] = word;
   }
+  // No block leaves while another may still read its shared memory.
+  if (kCluster > 1) Blocks::Sync();
+}
+
+// A row a cluster of blocks (XM6) where the device runs clusters (compute
+// capability 9.0 and later) and an 8-block one fits: the widest of 8, 4 or
+// 2 blocks that keeps every block of the launch resident at once (rows
+// times blocks within the SMs; a second wave would double the time), else
+// a block a row. GB10, 248,320 logits, top-p 0.95 (ggml_ops_test's
+// SampleRowsReportsItsTime): one row 0.69 ms a block, 0.16 ms a cluster
+// of 8.
+constexpr unsigned kSampleClusterMost = 8;
+
+struct SampleDevice {
+  bool clusters = false;
+  unsigned sms = 0;
+};
+
+// The current device's facts, found once a device (up to kSampleDevices;
+// past them every launch takes a block a row).
+constexpr int kSampleDevices = 16;
+
+SampleDevice FindSampleDevice(int device) {
+  SampleDevice out{};
+  int major = 0;
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+      major < 9) {
+    return out;
+  }
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(kSampleClusterMost);
+  config.blockDim = dim3(kSampleThreads);
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeClusterDimension;
+  attribute.val.clusterDim.x = kSampleClusterMost;
+  attribute.val.clusterDim.y = 1;
+  attribute.val.clusterDim.z = 1;
+  config.attrs = &attribute;
+  config.numAttrs = 1;
+  int active = 0;
+  // Neither query is a stream operation (safe under graph capture); a
+  // refusal only means no clusters.
+  const cudaError_t queried =
+      cudaOccupancyMaxActiveClusters(&active, SampleRowsKernel<kSampleClusterMost>, &config);
+  if (queried != cudaSuccess) (void)cudaGetLastError();  // this query's own error only
+  out.clusters = queried == cudaSuccess && active > 0;
+  out.sms = static_cast<unsigned>(sms);
+  return out;
+}
+
+SampleDevice SampleDeviceInfo() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kSampleDevices) return {};
+  static std::array<std::once_flag, kSampleDevices> once;
+  static std::array<SampleDevice, kSampleDevices> info;
+  std::call_once(once[static_cast<std::size_t>(device)],
+                 [device] { info[static_cast<std::size_t>(device)] = FindSampleDevice(device); });
+  return info[static_cast<std::size_t>(device)];
+}
+
+unsigned SampleClusterOf(unsigned rows) {
+  const SampleDevice d = SampleDeviceInfo();
+  if (!d.clusters) return 1;
+  for (unsigned c = kSampleClusterMost; c > 1; c /= 2) {
+    if (static_cast<unsigned long long>(rows) * c <= d.sms) return c;
+  }
+  return 1;
+}
+
+template <int kCluster>
+void LaunchSampleCluster(cudaStream_t stream, unsigned rows, const float* logits, int n,
+                         std::int64_t stride, const std::int32_t* params, std::int32_t* records) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(rows * kCluster);
+  config.blockDim = dim3(kSampleThreads);
+  config.stream = stream;
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeClusterDimension;
+  attribute.val.clusterDim.x = kCluster;
+  attribute.val.clusterDim.y = 1;
+  attribute.val.clusterDim.z = 1;
+  config.attrs = &attribute;
+  config.numAttrs = 1;
+  CUDA_CHECK(
+      cudaLaunchKernelEx(&config, SampleRowsKernel<kCluster>, logits, n, stride, params, records));
 }
 
 }  // namespace
@@ -1284,10 +1654,26 @@ std::expected<void, KernelFailure> RunSampleRows(LaunchContext& launch, ggml_ten
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
     const auto stride = static_cast<std::int64_t>(x->nb[1] / sizeof(float));
-    SampleRowsKernel<<<static_cast<unsigned>(x->ne[1]), kSampleThreads, 0, context.stream()>>>(
-        static_cast<const float*>(x->data), static_cast<int>(x->ne[0]), stride,
-        static_cast<const std::int32_t*>(node->src[1]->data),
-        static_cast<std::int32_t*>(node->data));
+    const auto* logits = static_cast<const float*>(x->data);
+    const auto n = static_cast<int>(x->ne[0]);
+    const auto* rows = static_cast<const std::int32_t*>(node->src[1]->data);
+    auto* records = static_cast<std::int32_t*>(node->data);
+    const auto count = static_cast<unsigned>(x->ne[1]);
+    switch (SampleClusterOf(count)) {
+      case 8:
+        LaunchSampleCluster<8>(context.stream(), count, logits, n, stride, rows, records);
+        break;
+      case 4:
+        LaunchSampleCluster<4>(context.stream(), count, logits, n, stride, rows, records);
+        break;
+      case 2:
+        LaunchSampleCluster<2>(context.stream(), count, logits, n, stride, rows, records);
+        break;
+      default:
+        SampleRowsKernel<1>
+            <<<count, kSampleThreads, 0, context.stream()>>>(logits, n, stride, rows, records);
+        break;
+    }
   });
 }
 
@@ -1303,14 +1689,15 @@ std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor*
           static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
           static_cast<int>(x->ne[0]), stride);
     } else if (LlmpOpInt(node, 1) == static_cast<std::int32_t>(ArgmaxFlavor::kHostGreedy)) {
-      ArgmaxKernel<false, true>
-          <<<static_cast<unsigned>(x->ne[1]), kArgmaxThreads, 0, context.stream()>>>(
+      ArgmaxFastKernel<true>
+          <<<static_cast<unsigned>(x->ne[1]), kArgmaxFastThreads, 0, context.stream()>>>(
               static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
               static_cast<int>(x->ne[0]), stride);
     } else {
-      ArgmaxKernel<false><<<static_cast<unsigned>(x->ne[1]), kArgmaxThreads, 0, context.stream()>>>(
-          static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
-          static_cast<int>(x->ne[0]), stride);
+      ArgmaxFastKernel<false>
+          <<<static_cast<unsigned>(x->ne[1]), kArgmaxFastThreads, 0, context.stream()>>>(
+              static_cast<const float*>(x->data), static_cast<std::int32_t*>(node->data),
+              static_cast<int>(x->ne[0]), stride);
     }
   });
 }

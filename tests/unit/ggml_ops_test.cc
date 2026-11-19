@@ -2168,6 +2168,26 @@ TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
   auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, view, params));
   Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
   const auto all = Download<std::int32_t>(record);
+  // Each row alone too (XM6): a cluster of 8 a row where the device runs
+  // clusters, against the whole launch's split; the same words but the
+  // logsumexp's (2, 3, 8, 9), which only round apart.
+  for (std::int64_t r = 0; r < rows; ++r) {
+    SCOPED_TRACE(r);
+    auto part = TensorArena::Create(4).value();
+    auto* pc = part.context();
+    auto* xs =
+        ggml_view_2d(pc, full, kVocab, 1, full->nb[1], static_cast<std::size_t>(r) * full->nb[1]);
+    auto* ps = ggml_view_2d(pc, params, llmp::kernels::ggml::kSampleRowWords, 1, params->nb[1],
+                            static_cast<std::size_t>(r) * params->nb[1]);
+    auto* rs = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(pc, xs, ps));
+    Launched(llmp::kernels::ggml::RunSampleRows(*launch, rs), "llmp.sample, one row");
+    const auto one = Download<std::int32_t>(rs);
+    for (std::size_t w = 0; w < kSampleRecordWords; ++w) {
+      if (w == 2 || w == 3 || w == 8 || w == 9) continue;
+      EXPECT_EQ(one[w], all[(static_cast<std::size_t>(r) * kSampleRecordWords) + w])
+          << "word " << w;
+    }
+  }
   std::vector<llmp::execution::SamplingCandidate> scratch;
   for (std::size_t r = 0; r < cases.size(); ++r) {
     SCOPED_TRACE(r);
@@ -2318,6 +2338,43 @@ TEST_F(GgmlOpsTest, SampleRowsDrawsTheExactDistribution) {
     auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, x, params));
     Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
     const auto records = Download<std::int32_t>(record);
+    // The same rows a few at a time (XM6): where the device runs clusters,
+    // a launch of few rows splits each row over a cluster of 8, 4 or 2
+    // blocks, and a launch of many takes a block a row, as above. Both draw
+    // the same token, status, rank and top pairs for every key; only the
+    // logsumexp's double sums run in another order.
+    {
+      constexpr std::array<std::int64_t, 6> kChunks = {1, 3, 6, 7, 12, 24};
+      std::int64_t d = 0;
+      for (std::size_t i = 0; d < cs.draws; ++i) {
+        const std::int64_t rows = std::min(kChunks[i % kChunks.size()], cs.draws - d);
+        auto part = TensorArena::Create(4).value();
+        auto* pc = part.context();
+        auto* xs =
+            ggml_view_2d(pc, x, cs.vocab, rows, x->nb[1], static_cast<std::size_t>(d) * x->nb[1]);
+        auto* ps = ggml_view_2d(pc, params, llmp::kernels::ggml::kSampleRowWords, rows,
+                                params->nb[1], static_cast<std::size_t>(d) * params->nb[1]);
+        auto* rs = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(pc, xs, ps));
+        Launched(llmp::kernels::ggml::RunSampleRows(*launch, rs), "llmp.sample, few rows");
+        const auto got = Download<std::int32_t>(rs);
+        for (std::int64_t r = 0; r < rows; ++r) {
+          const auto at = static_cast<std::size_t>(r) * llmp::execution::kSampleRecordWords;
+          const auto want = static_cast<std::size_t>(d + r) * llmp::execution::kSampleRecordWords;
+          for (std::size_t w = 0; w < llmp::execution::kSampleRecordWords; ++w) {
+            if (w == 2 || w == 3 || w == 8 || w == 9) continue;  // the logsumexp's
+            ASSERT_EQ(got[at + w], records[want + w]) << "row " << d + r << " word " << w;
+          }
+          for (const std::size_t w : {std::size_t{2}, std::size_t{3}}) {
+            float a = 0;
+            float b = 0;
+            std::memcpy(&a, &got[at + w], sizeof(a));
+            std::memcpy(&b, &records[want + w], sizeof(b));
+            EXPECT_NEAR(a, b, 1e-5F * std::max(1.0F, std::abs(b))) << "row " << d + r;
+          }
+        }
+        d += rows;
+      }
+    }
     std::vector<std::int32_t> device_draws;
     for (std::int64_t d = 0; d < cs.draws; ++d) {
       EXPECT_EQ(records[(static_cast<std::size_t>(d) * llmp::execution::kSampleRecordWords) + 1],
@@ -2349,6 +2406,96 @@ TEST_F(GgmlOpsTest, SampleRowsDrawsTheExactDistribution) {
   }
 }
 
+// Reproducible at Gemma 4's shapes (XM6): 262,144 softcapped logits
+// (30 tanh(x / 30), so the leaders crowd below the cap and round into ties),
+// the A/B client's parameters (temperature 0.7, top-p 0.95, top-k 40, with
+// and without 5 top pairs), top-p alone and greedy. Every launch shape
+// (1-24 rows: clusters of 8, 4 and 2 where the device runs them, a block a
+// row past them) runs six times. Each repeat gives the same words as the
+// first, logsumexp included (a fixed composition is an exact invariant), and
+// every shape the one-block launch's token, status, rank and top pairs.
+TEST_F(GgmlOpsTest, SampleRowsRepeatsAtGemmaShapes) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  constexpr std::int64_t kVocab = 262'144;
+  constexpr float kCap = 30.0F;
+  const std::array<std::pair<SamplingParams, std::uint32_t>, 5> requests = {{
+      {{.temperature = 0.7F, .top_k = 40, .top_p = 0.95F}, 0},
+      {{.temperature = 0.7F, .top_k = 40, .top_p = 0.95F}, 5},
+      {{.temperature = 1.0F, .top_p = 0.95F}, 0},
+      {{.temperature = 0.7F, .top_p = 0.99F}, 5},
+      {{.temperature = 0}, 5},
+  }};
+  // A launch of 48 rows takes a block a row below 96 SMs (the GB10 has 48):
+  // the reference. 48 MiB of logits, within the test's staging.
+  constexpr std::int64_t rows = 48;
+  std::vector<float> host;
+  std::vector<std::int32_t> words;
+  for (std::int64_t r = 0; r < rows; ++r) {
+    std::vector<float> row = Values(500 + static_cast<std::uint64_t>(r), kVocab, 8.0F);
+    // A few leaders, some far above the cap (they saturate together).
+    for (std::size_t i = 0; i < 24; ++i) {
+      row[(static_cast<std::size_t>(r) * 7919U + i * 10'007U) % kVocab] +=
+          20.0F + (6.0F * static_cast<float>(i));
+    }
+    for (float& v : row) v = kCap * std::tanh(v / kCap);
+    host.insert(host.end(), row.begin(), row.end());
+    const auto& [params, top] = requests[static_cast<std::size_t>(r) % requests.size()];
+    const auto packed =
+        llmp::execution::PackSampleRow(params,
+                                       SamplingKey{.seed = 1000 + static_cast<std::uint64_t>(r % 4),
+                                                   .stream = static_cast<std::uint64_t>(r),
+                                                   .position = 512 + static_cast<std::uint64_t>(r)},
+                                       -1, top);
+    words.insert(words.end(), packed.begin(), packed.end());
+  }
+  auto arena = TensorArena::Create(16).value();
+  auto* c = arena.context();
+  auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kVocab, rows), host);
+  auto* params = Place(
+      Memory::kCudaMalloc,
+      ggml_new_tensor_2d(c, GGML_TYPE_I32, llmp::kernels::ggml::kSampleRowWords, rows), words);
+  auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, x, params));
+  Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample, a block a row");
+  const auto reference = Download<std::int32_t>(record);
+  constexpr std::size_t kWords = llmp::execution::kSampleRecordWords;
+  for (const std::int64_t chunk : {1, 2, 3, 4, 6, 12, 24}) {
+    SCOPED_TRACE(chunk);
+    std::vector<std::int32_t> first;
+    for (int repeat = 0; repeat < 6; ++repeat) {
+      std::vector<std::int32_t> got;
+      for (std::int64_t d = 0; d < rows; d += chunk) {
+        const std::int64_t n = std::min(chunk, rows - d);
+        auto part = TensorArena::Create(4).value();
+        auto* pc = part.context();
+        auto* xs = ggml_view_2d(pc, x, kVocab, n, x->nb[1], static_cast<std::size_t>(d) * x->nb[1]);
+        auto* ps = ggml_view_2d(pc, params, llmp::kernels::ggml::kSampleRowWords, n, params->nb[1],
+                                static_cast<std::size_t>(d) * params->nb[1]);
+        auto* rs = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(pc, xs, ps));
+        Launched(llmp::kernels::ggml::RunSampleRows(*launch, rs), "llmp.sample, a chunk");
+        const auto part_words = Download<std::int32_t>(rs);
+        got.insert(got.end(), part_words.begin(), part_words.end());
+      }
+      if (repeat == 0) {
+        first = got;
+        for (std::int64_t r = 0; r < rows; ++r) {
+          for (std::size_t w = 0; w < kWords; ++w) {
+            if (w == 2 || w == 3 || w == 8 || w == 9) continue;  // the logsumexp's
+            const std::size_t i = (static_cast<std::size_t>(r) * kWords) + w;
+            ASSERT_EQ(got[i], reference[i]) << "row " << r << " word " << w;
+          }
+        }
+      } else {
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          ASSERT_EQ(got[i], first[i])
+              << "repeat " << repeat << " row " << i / kWords << " word " << i % kWords;
+        }
+      }
+    }
+  }
+}
+
 // Informational (no bound): the kernel's time a step at the plan's request
 // (temperature 0.7, top-p 0.95), and without top-p, with top-k and greedy,
 // beside the host sampler's on the same rows.
@@ -2365,7 +2512,7 @@ TEST_F(GgmlOpsTest, SampleRowsReportsItsTime) {
                                                    {.temperature = 0}}};
   for (const SamplingParams& request : requests)
     for (const std::int64_t vocab : {129'280, 248'320}) {
-      for (const std::int64_t rows : {1, 8}) {
+      for (const std::int64_t rows : {1, 4, 8}) {
         std::vector<float> host;
         std::vector<std::int32_t> words;
         for (std::int64_t r = 0; r < rows; ++r) {
@@ -2431,6 +2578,66 @@ TEST_F(GgmlOpsTest, SampleRowsReportsItsTime) {
                   << " ms\n";
       }
     }
+}
+
+// Informational (no bound): llmp.argmax's time a step at the large
+// vocabularies (XM6), captured as a step's graph runs it.
+TEST_F(GgmlOpsTest, ArgmaxReportsItsTime) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  const auto stream = static_cast<cudaStream_t>(
+      const_cast<void*>(execution_->Submission(stream_).value().handle));  // NOLINT
+  for (const std::int64_t vocab : {128'256, 201'088, 262'144}) {
+    for (const std::int64_t rows : {1, 4}) {
+      std::vector<float> host;
+      for (std::int64_t r = 0; r < rows; ++r) {
+        const auto row =
+            Row(71 + static_cast<std::uint64_t>(r), static_cast<std::size_t>(vocab), false);
+        host.insert(host.end(), row.begin(), row.end());
+      }
+      auto arena = TensorArena::Create(16).value();
+      auto* c = arena.context();
+      auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, vocab, rows), host);
+      auto* out = Place(Memory::kCudaMalloc, llmp::kernels::ggml::Argmax(c, x));
+      Finish();
+      constexpr int kRepeats = 50;
+      Launched(llmp::kernels::ggml::RunArgmax(*launch, out), "warm");
+      Finish();
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+      for (int i = 0; i < kRepeats; ++i) {
+        Launched(llmp::kernels::ggml::RunArgmax(*launch, out), "timed");
+      }
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      cudaEvent_t start = nullptr;
+      cudaEvent_t stop = nullptr;
+      ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+      ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+      ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+      ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+      float ms = 0;
+      ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+      cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      const auto got = Download<std::int32_t>(out);
+      for (std::int64_t r = 0; r < rows; ++r) {
+        const auto row = std::span(host).subspan(static_cast<std::size_t>(r * vocab),
+                                                 static_cast<std::size_t>(vocab));
+        EXPECT_EQ(got[static_cast<std::size_t>(r)],
+                  static_cast<std::int32_t>(std::ranges::max_element(row) - row.begin()));
+      }
+      std::cout << "llmp.argmax vocabulary " << vocab << ", rows " << rows << ": device "
+                << 1000.0F * ms / kRepeats << " us a step\n";
+    }
+  }
 }
 
 }  // namespace

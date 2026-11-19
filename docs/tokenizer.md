@@ -985,13 +985,18 @@ one launch mixes greedy, sampled and scored rows. `ScoresOf` turns a
 record into `ScoreToken`'s answer for its token and top count (logprob =
 logit less the double logsumexp; equal logits share a rank; the token
 after the pairs when it is not among them). It follows `Sample`'s
-distribution, not its token for a key: one block a row finds the
+distribution, not its token for a key: one block a row (or, on compute
+capability 9.0 and later, a thread-block cluster of 8, 4 or 2 blocks a
+row, the widest that keeps the launch resident; XM6) finds the
 maximum, the logsumexp (float exponentials and lane sums, double across
 lanes), top-k's
 boundary by a radix select of the logits' ordered bits, min-p as a
 threshold, and top-p's by a radix select over the weights' bits by mass;
 the weights are 2^-S fixed point (S = 63 - bit_width(row), so integer
-sums are exact in any order and a record is a function of its inputs),
+sums are exact in any order and a record is a function of its inputs
+and the launch's blocks a row: every split draws the same token, status,
+rank and top pairs, and only the logsumexp's double sums, so the logprob's
+last bits, follow the split),
 and one `UniformAt` number picks the token by inverse CDF in ID order.
 Ties at either boundary go to the lower ID, as on the host. Weights below
 2^-S of the most likely token's carry no mass (under 3e-8 of it at
@@ -999,9 +1004,11 @@ Ties at either boundary go to the lower ID, as on the host. Weights below
 exactly. The GB10 test holds 900-4,096 keyed draws in each of 19 cases
 (1 to 17,000 logits) to an exact FP64 distribution by chi-square, beside
 the host sampler's own draws under the same bound. In a captured graph a
-row at temperature 0.7 and top-p 0.95 takes 0.34 ms at 129,280 logits
-and 0.69 ms at 248,320 (the host sampler 0.59 and 1.13 ms), eight rows
-0.39 and 0.76 ms (host 4.7 and 9.1 ms)
+row at temperature 0.7 and top-p 0.95 took 0.34 ms at 129,280 logits
+and 0.69 ms at 248,320 one block a row (the host sampler 0.59 and 1.13
+ms), eight rows 0.39 and 0.76 ms (host 4.7 and 9.1 ms); split over a
+cluster (XM6, GB10) 0.11 and 0.16 ms, eight rows 0.13 and 0.22 ms
+([XM6](experiments/m35-xm6/README.md))
 ([pre-registration](experiments/m35-t6a-device-sampling/prereg.json)).
 Plain decode draws on it (T6a-2): a sampled owner (temperature, top-k,
 top-p, min-p) that asks for no rows (no logprobs, kept logits or teacher),

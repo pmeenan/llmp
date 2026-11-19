@@ -253,6 +253,22 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       path. Split-K and expert-major-style GEMV for large vocabularies at 1-4 rows,
       top-k/top-p on the device without a full-logit copy, and logprobs only when asked.
       Measured on large-vocabulary models (Qwen, Gemma, GLM, DeepSeek).
+      *XM6-1 (2026-11-18, [report](experiments/m35-xm6/README.md)):* census of seven
+      models/formats on the GB10: the head products already run at 212-252 GB/s (88-104%
+      of the measured scan rate) at 1 and 4 rows, and no full-logit row reaches the host.
+      The gaps were after the product: the argmax (60-129 us, one 256-thread block) and
+      the one-block sampler (324-654 us sampled, 148-262 us with logprobs). Landed: a
+      1,024-thread vector-load argmax (9-16 us) and the sampler split over a thread-block
+      cluster of 8/4/2 blocks a row on sm_90+ (GB10 0.16 ms at 248,320 logits, from 0.69;
+      the same tokens, ranks and top pairs as one block). End to end (3 pairs, 7 models; 5-pair
+      repeats for Llama 1B greedy and Gemma 4 26B C2/C4): every cell within its bound,
+      0.999-1.014 greedy and 1.003-1.076 sampled; texts identical at a fixed composition, and
+      Gemma's C2/C4 variants follow arrival in both arms (a GB10 test repeats Gemma-shaped
+      rows word-exact in every cluster split).
+      *Open:* NVFP4 dense products at 2-4 rows relayout their weight scales every step
+      (`SplitScalesToAtoms`, about 6.1 ms of a 108 ms Qwen3.8-27B C4 step; an import-time
+      atom layout or the vector kernel at 2-4 rows); Q6_K heads at 212-220 GB/s; Gemma's
+      softcap fusion (11-36 us); the argmax beside a sampled wave's sampler.
 - [ ] **XM7 routed-expert GEMV bandwidth**: MoE decode at 1-8 tokens reaches measured
       DRAM bandwidth per format (GGUF K/IQ, MXFP4, NVFP4, EXL3, AWQ/GPTQ): expert-major
       reads, coalesced scales, shared-expert fusion. Builds on F7e.
@@ -1513,7 +1529,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         activation quantization (3.2 ms more than vLLM's) and unmerged same-input products
         (7.0 ms; native is leaner elsewhere). The
         fused EXL3 gate/up multi-GEMM screened at parity on 27B's shapes, so it is not a lever.
-        Open: NVFP4 (F7f's atoms and shared quantization, then the 4-row W4A4 band against
+        Open: NVFP4 (F7f's atoms (moving `SplitScalesToAtoms`'s per-step scale relayout to import; XM6's census re-measured it at about 6.1 ms of a 108 ms Qwen3.8-27B C4 step, [report](experiments/m35-xm6/README.md)) and shared quantization, then the 4-row W4A4 band against
         VectorOuts, then merged gate|up, qkv|z and q|k|v products); EXL3 (the GDN recurrence, 1 ms
         over vLLM's; the norm and F16 conversion before each trellis product; idle time).
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs

@@ -1,0 +1,35 @@
+{
+ "slice": "XM6 lm_head and sampling",
+ "written": "2026-11-18, before the A/B runs it governs",
+ "change": "llmp.argmax's index flavours at 1,024 threads with vector loads (ArgmaxFastKernel); llmp.sample a row a thread-block cluster of 8 blocks on compute capability 9.0 and later (SampleRowsKernel<8>), one block a row elsewhere (unchanged). The head products are unchanged (the census found them at 220-252 GB/s on GGUF and NVFP4 at one row).",
+ "arms": {
+  "A": "main's refbuild (spark-native, aa317352: main 9a03813d's code)",
+  "B": "the slice's tree on the same base, spark-native"
+ },
+ "operator_gate": {
+  "what": "the kernels' time in situ: run.sh's census (nsys, graph-node tracing) of the same models and rounds on A (main's refbuild, done first) and B; per round the kernel's median over the round's middle decode jobs (about 30), with its minimum and maximum",
+  "bound": "argmax and the sampler each >= 1.05x faster (median) in every census cell where they run, with disjoint [min, max] ranges, for the paper-cut rule; slower anywhere is a failure",
+  "microbenchmark": "ggml_ops_test SampleRowsReportsItsTime / ArgmaxReportsItsTime (captured graph) are reported beside it on the GB10 and the RTX 3080 Ti; sm_86 keeps the one-block sampler (unchanged code: within 1.10x of main's 0.46/0.91 ms at 129,280/248,320 logits, top-p 0.95)"
+ },
+ "e2e": {
+  "harness": "ab.sh with client.py --cells 1,2,4 --modes greedy,sampled --gen 64 --reps 2; 3 alternated pairs a model, each run a fresh server, page cache of the artifact dropped",
+  "models": {
+   "llama1b": "Llama 3.2 1B Q4_K_M, history_rows 0",
+   "gptoss20b": "gpt-oss-20b MXFP4",
+   "glm47flash": "GLM-4.7-Flash Q8_0",
+   "gemma26-mxfp4": "Gemma 4 26B-A4B MXFP4, history_rows 0",
+   "q38-27b-q4km": "Qwen3.8-27B Q4_K_M",
+   "q38-27b-nvfp4": "Qwen3.8-27B NVFP4"
+  },
+  "metric": "client ms/step = (T_gen - T_ttft) / (gen - 1), median of a run's two gen rounds; per cell the 3 runs per arm",
+  "bound": "no cell's B median slower than A's by more than A's own run-to-run range (max - min over its 3 runs) and never by more than 2%; a sampled cell's gain is reported, not required (paper-cut rule: the operators carry the 1.05x)",
+  "identity": "greedy: every request's text identical between arms in every cell (the argmax's answer is the same by construction; the products are unchanged). Sampled: every request's text identical (the cluster sampler keeps the integer masses, boundaries and draw of the one-block kernel; only the logsumexp's double summation order changes, which no token depends on)."
+ },
+ "decision_tree": {
+  "operator gate passes, e2e within bound, identity holds": "land both kernels",
+  "sampler operator passes but an e2e cell regresses beyond bound": "rerun that model's cells once (thermal, RE-057); if it reproduces, keep the cluster sampler off for the regressing shape (rows) and record it",
+  "argmax not >= 1.05x on the GB10": "drop the argmax change",
+  "a sampled text differs between arms": "a bug: find the first differing draw with the GPU test before landing; never land on a distribution argument alone",
+  "a greedy text differs": "a bug in the argmax: fix before landing"
+ }
+}
