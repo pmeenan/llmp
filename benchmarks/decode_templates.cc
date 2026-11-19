@@ -51,6 +51,8 @@
 //   fp8_gemm|fp8_fused]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
+//   [--inputs (affine_decode: only each block's own input against the
+//   prepared one, XM8b's table sweep)]
 //                         [--reps 64] [--batches 7]
 
 #include <cublas_v2.h>
@@ -1750,7 +1752,7 @@ void Fp8Fused(Bench& b, std::string_view only) {
 // the vector arm's output is checked against matrix_fma's (F32). Each
 // line's "bytes" is the weight bytes a launch reads (codes, scales, zeros
 // or biases).
-void AffineDecode(Bench& b, std::string_view only, bool splits) {
+void AffineDecode(Bench& b, std::string_view only, bool splits, bool inputs) {
   struct Shape {
     std::string_view name;
     std::int64_t k, n;
@@ -1852,7 +1854,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
       };
       const auto gate = upload();
       const auto up = s.glu ? upload() : gate;
-      for (const std::int64_t rows : {1, 2, 4, 8, 16}) {
+      for (const std::int64_t rows : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
         if (!b.RowsEnabled(rows)) continue;
         const auto r64 = static_cast<std::uint64_t>(rows);
         float* x = b.Upload(Normal(k * r64, 5));
@@ -1877,7 +1879,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
         // against the F32 kernel's outputs.
         const auto run = [&](void* stream, float* y, std::size_t r, decode::VectorPath path,
                              std::uint32_t split = 0, std::uint32_t input = 0,
-                             std::uint32_t cluster = 0) -> Status {
+                             std::uint32_t cluster = 0, std::uint32_t mtile = 0) -> Status {
           if (s.glu) {
             const decode::GluProduct p{.gate = {.format = f, .parts = gate[r % copies]},
                                        .up = {.format = f, .parts = up[r % copies]},
@@ -1903,6 +1905,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
           p.vector_split = split;
           p.vector_cluster = cluster;
           p.vector_input = input;
+          p.vector_mtile = mtile;
           return decode::RunVector(p, stream);
         };
         const std::string name =
@@ -1911,6 +1914,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
         // `.rows` declarations, DevThresh).
         for (const auto path : {decode::VectorPath::kTiles, decode::VectorPath::kAuto,
                                 decode::VectorPath::kAutoRows}) {
+          if (inputs) break;
           b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
                    {name + ".f32", name + (path == decode::VectorPath::kTiles      ? ".tiles"
                                            : path == decode::VectorPath::kAutoRows ? ".rows"
@@ -1926,7 +1930,19 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
         // The tensor-core form with each block preparing its input itself,
         // the prepared input read from global memory, and the prepared
         // input at any size (forced), against the device's choice (F11-2d).
+        if (inputs) {  // --inputs: the prepared-input table's two forms only
+          b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
+                   {name + ".tiles.inblock", name + ".tiles.prep"},
+                   {b.Ours([&, y0](void* stream, std::size_t r) -> Status {
+                      return run(stream, y0, r, decode::VectorPath::kTiles, 0, 1);
+                    }),
+                    b.Ours([&, y1](void* stream, std::size_t r) -> Status {
+                      return run(stream, y1, r, decode::VectorPath::kTiles, 0, 4);
+                    })},
+                   y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
+        }
         for (const std::uint32_t input : {1U, 3U, 4U}) {
+          if (inputs) break;
           b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
                    {name + (input == 1U   ? ".tiles.inblock"
                             : input == 3U ? ".tiles.global"
@@ -1937,6 +1953,19 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
                     }),
                     b.Ours([&, y1](void* stream, std::size_t r) -> Status {
                       return run(stream, y1, r, decode::VectorPath::kTiles);
+                    })},
+                   y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
+        }
+        // XM8b: 16 and 32 output rows a warp forced (the input form and split
+        // the device's), past one n-tile (rows 5 to 8), plain products only.
+        if (rows >= 5 && rows <= 8 && !inputs && !s.glu) {
+          b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
+                   {name + ".rows.m16", name + ".rows.m32"},
+                   {b.Ours([&, y0](void* stream, std::size_t r) -> Status {
+                      return run(stream, y0, r, decode::VectorPath::kAutoRows, 0, 0, 0, 16);
+                    }),
+                    b.Ours([&, y1](void* stream, std::size_t r) -> Status {
+                      return run(stream, y1, r, decode::VectorPath::kAutoRows, 0, 0, 0, 32);
                     })},
                    y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
         }
@@ -2022,7 +2051,10 @@ int main(int argc, char** argv) {
     bool splits = false;
     for (int i = 1; i < argc; ++i)
       if (std::string_view(argv[i]) == "--splits") splits = true;
-    AffineDecode(b, only, splits);
+    bool inputs = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::string_view(argv[i]) == "--inputs") inputs = true;
+    AffineDecode(b, only, splits, inputs);
   }
   if (selected == "actorder" || selected == "actorder_probe")
     ActOrder(b, selected == "actorder_probe");

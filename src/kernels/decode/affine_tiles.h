@@ -162,21 +162,96 @@ constexpr bool AffineTilesRule(int arch, int sms, std::uint32_t groups, bool off
   return false;
 }
 
+// XM8b: the input form measured at every row count 1-8 (not by the row pair's
+// neighbours) for the groups-1 forms (AWQ, GPTQ, act-order GPTQ) on sm_121,
+// where the end-to-end A/B (Llama 3.3 70B AWQ and GPTQ, 8 slots) covered rows
+// up to 8. Other forms (MLX's groups 2 and 4), other devices (sm_86: no
+// end-to-end A/B) and rows 9-15 keep kAffineTilesData's values, by the
+// neighbouring rows' larger.
+struct AffinePreparedRowsData {
+  int arch;
+  std::uint32_t groups;
+  bool offset;
+  AffineTilesKind kind;
+  std::array<std::uint32_t, 8> prepared_kib_per_sm;  // rows 1 to 8
+};
+inline constexpr std::array kAffinePreparedRowsData{
+    AffinePreparedRowsData{121,
+                           1,
+                           false,
+                           AffineTilesKind::kGlu,
+                           {kAffineTilesNever, kAffineTilesNever, kAffineTilesNever,
+                            kAffineTilesNever, kAffineTilesNever, kAffineTilesNever, 85, 85}},
+    AffinePreparedRowsData{
+        121,
+        1,
+        false,
+        AffineTilesKind::kGlu2,
+        {kAffineTilesNever, kAffineTilesNever, kAffineTilesNever, 85, 85, 85, 85, 85}},
+    AffinePreparedRowsData{121,
+                           1,
+                           false,
+                           AffineTilesKind::kPlain,
+                           {kAffineTilesNever, 2389, 2389, 682, 2389, 5, 5, 5}},
+};
+
 // Whether a tensor-core product of `codes` bytes and `rows` rows prepares its
 // input once (F11-2d): by the measured rows around `rows`, as the by-rows
 // rule (the input form never changes a value, so the row-blind rule does
-// not apply); a device, form or kind without a table prepares in each block.
+// not apply), or by the row count's own measurement at 1-8 rows where
+// kAffinePreparedRowsData has one; a device, form or kind without a table
+// prepares in each block.
 constexpr bool AffinePreparedRule(int arch, int sms, std::uint32_t groups, bool offset,
                                   AffineTilesKind kind, std::uint64_t codes, std::uint32_t rows) {
   if (sms < 1 || rows < 1 || rows > kAffineTilesRows.back()) return false;
+  const auto prepared = [&](std::uint32_t kib) {
+    return kib != kAffineTilesNever &&
+           codes >= std::uint64_t{kib} * 1024U * static_cast<std::uint64_t>(sms);
+  };
+  if (rows <= 8U) {
+    for (const AffinePreparedRowsData& d : kAffinePreparedRowsData) {
+      if (d.arch == arch && d.groups == groups && d.offset == offset && d.kind == kind)
+        return prepared(d.prepared_kib_per_sm[rows - 1U]);
+    }
+  }
   for (const AffineTilesData& d : kAffineTilesData) {
     if (d.arch != arch || d.groups != groups || d.offset != offset || d.kind != kind) continue;
     const auto at = [&](std::uint32_t r) {
       return d.prepared_kib_per_sm[static_cast<std::size_t>(std::countr_zero(r))];
     };
-    const std::uint32_t kib = std::max(at(std::bit_floor(rows)), at(std::bit_ceil(rows)));
-    return kib != kAffineTilesNever &&
-           codes >= std::uint64_t{kib} * 1024U * static_cast<std::uint64_t>(sms);
+    return prepared(std::max(at(std::bit_floor(rows)), at(std::bit_ceil(rows))));
+  }
+  return false;
+}
+
+// XM8b: whether a plain tensor-core product past one n-tile (five or more
+// rows: ten or more input columns) runs 32 output rows a warp (two m-tiles
+// sharing each input fragment; one block an SM) instead of 16. Each value is
+// the smallest K measured faster by at least 1.05 (disjoint ranges) at every
+// row count 5-8 above the largest K measured not faster
+// (docs/experiments/m35-xm8b/README.md): its prepared input outgrows what the
+// 16-row form keeps near the SM, so every warp re-reads it from L2.
+// kAffineTilesNever: never (GLUs, MLX groups of 32, and devices without a
+// measurement).
+struct AffineWideData {
+  int arch;
+  std::uint32_t groups;
+  bool offset;
+  std::uint32_t min_k;
+};
+inline constexpr std::array kAffineWideData{
+    // sm_121 (GB10): Llama 3.3 70B down_proj (K 28672) wins at rows 5-8 in AWQ, GPTQ,
+    // act-order GPTQ (groups 1) and MLX g64 (groups 2); K 2560-17408 lose
+    // (Llama q_proj K 8192, Qwen3.8-27B down_proj K 17408: within 1.05 or slower).
+    AffineWideData{121, 1, false, 28672},
+    AffineWideData{121, 2, true, 28672},
+    // sm_86 (RTX 3080 Ti): none; 32 rows lose at 6-8 rows at K 8192-28672 in every form.
+};
+constexpr bool AffineWideRule(int arch, int sms, std::uint32_t groups, bool offset,
+                              AffineTilesKind kind, std::uint64_t k, std::uint32_t rows) {
+  if (sms < 1 || kind != AffineTilesKind::kPlain || rows < 5 || rows > 8) return false;
+  for (const AffineWideData& d : kAffineWideData) {
+    if (d.arch == arch && d.groups == groups && d.offset == offset) return k >= d.min_k;
   }
   return false;
 }

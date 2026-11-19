@@ -1787,6 +1787,27 @@ rows on the GB10.
   decode attention runs one launch per row (+9.2 ms a step at C4 with its combine and stores) and
   the host's step gap grows 3.3 ms. [Report](experiments/m35-f11-2d/README.md).
 
+### Affine decode products at 5-8 rows: 32-row tiles, per-row prepared table — 2026-11-19 (XM8b)
+
+The XM8 census put Llama 3.3 70B's down_proj (K 28672) at 128-136 GB/s at 5-8 rows against 217 at
+4. Past 4 rows (over 8 input columns) the prepared input's ring no longer fits beside the codes
+at two blocks an SM, and a row-block's input (0.6-0.9 MB) does not stay in L1, so every warp
+re-reads it from L2. The cost is input-side: a forced second n-tile with one input part ran as
+fast as one part.
+
+- **32 output rows a warp** (`kMt`; two m-tiles share each input fragment, one block an SM):
+  exact, 588-609 us against 766-990 (AWQ) at 5-8 rows. `AffineWideRule` uses it on GB10 for plain
+  groups 1 and 2 at K >= 28672; it loses on GLUs, MLX g32, and K <= 17408 (within 1.05x or slower).
+  The 32-row form uses the 16-row form's split-K and cluster (row invariance, D-092; a form that
+  would pick others, or cannot hold them, runs 16 rows); plain products only.
+- **Prepared-input table measured at every row 1-8 on GB10** instead of the larger of the
+  neighbouring rows' thresholds, for the groups-1 forms (the end-to-end A/B covered up to 8 slots);
+  MLX's forms, sm_86 (no end-to-end A/B there) and rows 9-15 keep their previous values (the
+  re-measured MLX ones lost 0.5% at C4/C8 on Qwen3.8 Flash Next).
+- **Result:** Llama 3.3 70B AWQ/GPTQ C8 decode 1.138x/1.139x, C1-C4 equal, greedy tokens identical;
+  Qwen3.8 Flash Next MLX C1-C8 0.989/1.002/0.999/1.000 (overlapping ranges, 3 pairs). Not built: one F16 input part (213-217 GB/s
+  on down at 5-8 rows, a numerics change). [Report](experiments/m35-xm8b/README.md).
+
 ### Affine decode products split K over thread-block clusters — 2026-11-17 (F11-3)
 
 nsys against vLLM v0.33's C4 step: each Marlin product is one balanced 48-block launch (one a

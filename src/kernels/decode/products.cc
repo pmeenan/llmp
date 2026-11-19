@@ -377,6 +377,9 @@ Status RunVector(const Product& p, Stream stream) {
     return Refused(std::format("vector: rows {} (1 to 16), outputs [{}, {}) of {}", p.rows, p.first,
                                p.first + p.outputs, op->rows));
   }
+  if (p.vector_mtile != 0 && p.vector_mtile != 16 && p.vector_mtile != 32) {
+    return Refused(std::format("vector: vector_mtile {} (0, 16 or 32)", p.vector_mtile));
+  }
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
@@ -414,6 +417,7 @@ Status RunVector(const Product& p, Stream stream) {
   a.vector_split = p.vector_split;
   a.vector_cluster = p.vector_cluster;
   a.vector_input = p.vector_input;
+  a.vector_mtile = p.vector_mtile;
   return LauncherFor(id, Template::kVector)(a, stream);
 }
 

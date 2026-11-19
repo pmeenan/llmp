@@ -759,9 +759,10 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
           return decode::AffinePreparedRule(d.arch, sms, d.groups, d.offset, d.kind, codes, r);
         };
         if (by_rows) EXPECT_TRUE(at(std::bit_floor(rows)) && at(std::bit_ceil(rows))) << rows;
-        if (prepared_at(rows))
-          EXPECT_TRUE(prepared_at(std::bit_floor(rows)) && prepared_at(std::bit_ceil(rows)))
-              << rows;
+        // Between 8 and 16 rows both neighbours' thresholds hold (1 to 8 may
+        // have their own measurement, XM8b).
+        if (rows > 8 && rows < 16 && prepared_at(rows))
+          EXPECT_TRUE(prepared_at(8) && prepared_at(16)) << rows;
       }
       EXPECT_FALSE(
           decode::AffineTilesRule(d.arch, sms, d.groups, d.offset, d.kind, codes, 0, true));
@@ -781,9 +782,14 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
     EXPECT_TRUE(decode::AffineTilesRule(121, 48, 1, false, kind, 4 * kMiB, 2, true));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 1, false, kind, 3 * kMiB, 2, true));
     EXPECT_FALSE(decode::AffineTilesRule(121, 48, 1, false, kind, 224 * kMiB, 2, false));
-    // Each block prepares its own input below 16 rows.
-    EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 4));
+    // Each block prepares its own input at 2 rows; prepared once at 8 and 16
+    // (XM8b: from 7 rows a one-input GLU, from 4 an act-order one).
+    EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 2));
+    EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 8));
     EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, 16));
+    // Rows 9-15 keep F11-2d's values (not measured end to end): own input.
+    for (const std::uint32_t rows : {9U, 12U, 15U})
+      EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 1, false, kind, 224 * kMiB, rows));
   }
   // A plain product: the row-blind rule from Llama 3.3 70B's q_proj (32 MiB),
   // F32 below it; the input prepared once at 4 rows from that size.
@@ -793,6 +799,63 @@ TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCe
       decode::AffineTilesRule(121, 48, 1, false, AffineTilesKind::kPlain, 30 * kMiB, 16, false));
   EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 1, false, AffineTilesKind::kPlain, 32 * kMiB, 4));
   EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 1, false, AffineTilesKind::kPlain, 4 * kMiB, 4));
+  // XM8b: the groups-1 plain form's own per-row values at rows 1-8 (GB10), and
+  // F11-2d's (5 KiB an SM) at 9-16.
+  {
+    const std::uint64_t sm = 48;
+    const auto plain = [&](std::uint64_t kib, std::uint32_t rows) {
+      return decode::AffinePreparedRule(121, 48, 1, false, AffineTilesKind::kPlain, kib * 1024 * sm,
+                                        rows);
+    };
+    EXPECT_FALSE(plain(1U << 20, 1));
+    EXPECT_TRUE(plain(2389, 2));
+    EXPECT_FALSE(plain(2388, 2));
+    EXPECT_TRUE(plain(682, 4));
+    EXPECT_FALSE(plain(681, 4));
+    EXPECT_TRUE(plain(2389, 5));
+    EXPECT_FALSE(plain(2388, 5));
+    for (const std::uint32_t rows : {6U, 7U, 8U, 9U, 12U, 15U, 16U}) {
+      EXPECT_TRUE(plain(5, rows)) << rows;
+      EXPECT_FALSE(plain(4, rows)) << rows;
+    }
+  }
+  // XM8b: sm_86 (80 SMs) keeps F11-2d's groups-1 plain values, expanded per
+  // row (no end-to-end A/B there): 1433 KiB an SM at rows 1, 3 and 4, 12 at
+  // 2, never at 5-8, 3 at 16.
+  {
+    const std::uint64_t sm = 80;
+    const auto plain = [&](std::uint64_t kib, std::uint32_t rows) {
+      return decode::AffinePreparedRule(86, 80, 1, false, AffineTilesKind::kPlain, kib * 1024 * sm,
+                                        rows);
+    };
+    for (const std::uint32_t rows : {1U, 3U, 4U}) {
+      EXPECT_TRUE(plain(1433, rows)) << rows;
+      EXPECT_FALSE(plain(1432, rows)) << rows;
+    }
+    EXPECT_TRUE(plain(12, 2));
+    EXPECT_FALSE(plain(11, 2));
+    for (const std::uint32_t rows : {5U, 6U, 7U, 8U}) EXPECT_FALSE(plain(1U << 20, rows)) << rows;
+    EXPECT_TRUE(plain(3, 16));
+    EXPECT_FALSE(plain(2, 16));
+  }
+  // XM8b: MLX's forms (groups 2 and 4) keep the input form F11-2d measured at
+  // rows 4 and 8 (the larger of both neighbours between), since the per-row
+  // re-measurement showed no 1.05x win end to end (Qwen3.8 Flash Next MLX, g32,
+  // C4/C8 0.994-0.995 of main with it): groups 4 plain, 5-8 rows from 426 KiB
+  // an SM, 4 rows from 170.
+  {
+    const std::uint64_t sm = 48;
+    for (const std::uint32_t rows : {5U, 6U, 7U, 8U}) {
+      EXPECT_TRUE(decode::AffinePreparedRule(121, 48, 4, true, AffineTilesKind::kPlain,
+                                             426 * 1024 * sm, rows));
+      EXPECT_FALSE(decode::AffinePreparedRule(121, 48, 4, true, AffineTilesKind::kPlain,
+                                              425 * 1024 * sm, rows));
+    }
+    EXPECT_TRUE(
+        decode::AffinePreparedRule(121, 48, 4, true, AffineTilesKind::kPlain, 170 * 1024 * sm, 4));
+    EXPECT_FALSE(
+        decode::AffinePreparedRule(121, 48, 4, true, AffineTilesKind::kPlain, 169 * 1024 * sm, 4));
+  }
   // An unmeasured form keeps F32 and each block's own input: zero points at
   // groups of 64, MLX's offset form at groups of 128.
   EXPECT_FALSE(

@@ -656,6 +656,140 @@ TEST_F(DecodeGpuTest, AffineVectorOfEveryGroupAndSplit) {
   }
 }
 
+// XM8b: 32 output rows a warp (two m-tiles sharing each input fragment, at
+// five to eight rows) give exactly what 16 give at the same split-K and
+// cluster (both forced to 1: each column's sum is then one warp's, over every
+// chunk in order), for every group and form, and the product within its bound.
+TEST_F(DecodeGpuTest, AffineWideTilesMatchTheNarrowOnes) {
+  if (arch_ < 80) GTEST_SKIP() << "no tensor-core form below sm_80";
+  constexpr std::uint64_t kK = 4096;
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}, std::uint16_t{128}}) {
+      for (const int form : {0, 1, 2}) {  // biases, zero points, zero points in F16
+        HostWeight host = MakeWeight(id, kK, kN, 1, rng_, true, 2, 128, 128, form != 0, group);
+        if (form == 2) {
+          host.format.params.scale = format::AffineScale::kF16;
+          host.format.params.f16_activations = true;
+        }
+        const auto w = Upload(host);
+        for (const std::uint64_t rows : {5U, 6U, 7U, 8U}) {
+          const std::string what = std::format("{} group {} form {} rows {}",
+                                               decode::DecoderName(id), group, form, rows);
+          SCOPED_TRACE(what);
+          const Inputs x = MakeInputs(rows, kK, rng_);
+          const std::uint64_t y_stride = kOutputs + 1;
+          const auto run = [&](std::uint32_t mtile, const Buffer& y) {
+            decode::Product p{.weight = w->weight(),
+                              .first = kFirst,
+                              .outputs = kOutputs,
+                              .x = x.device->as<float>(),
+                              .rows = x.rows,
+                              .x_stride = x.stride,
+                              .y = y.as<float>(),
+                              .y_stride = y_stride,
+                              .scratch = w->scratch_ptr(),
+                              .scratch_bytes = w->scratch_bytes,
+                              .vector_path = decode::VectorPath::kTiles};
+            p.vector_split = 1;
+            p.vector_cluster = 1;
+            p.vector_mtile = mtile;
+            return decode::RunVector(p, nullptr);
+          };
+          const Buffer narrow(rows * y_stride * sizeof(float));
+          const Buffer wide(rows * y_stride * sizeof(float));
+          ASSERT_TRUE(run(16, narrow).has_value());
+          ASSERT_TRUE(run(32, wide).has_value());
+          const std::vector<float> a = narrow.Get<float>();
+          const std::vector<float> b = wide.Get<float>();
+          for (std::uint64_t t = 0; t < rows; ++t)
+            for (std::uint64_t j = 0; j < kOutputs; ++j)
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(a[(t * y_stride) + j]),
+                        std::bit_cast<std::uint32_t>(b[(t * y_stride) + j]))
+                  << "row " << t << " output " << j;
+          ExpectProduct(b, y_stride, x, *w, 0, Tolerance(id, false, kK), what);
+        }
+      }
+    }
+  }
+}
+
+// XM8b, D-092 row invariance: at K 28672 (where the wide tiles are the device's
+// choice) under the device's own split-K and cluster, a product's rows 5-8
+// give, bit for bit, what the one-row product gives each row, whether the rule
+// or the knob picks 16 or 32 output rows a warp (the split and cluster follow
+// the 16-row form: a small N wants a split and a cluster, a large one none).
+TEST_F(DecodeGpuTest, AffineWideTilesKeepRowInvarianceAtLongK) {
+  if (arch_ < 80) GTEST_SKIP() << "no tensor-core form below sm_80";
+  constexpr std::uint64_t kK = 28672;
+  struct Form {
+    std::uint16_t group;
+    bool zero_point;
+  };
+  for (const std::uint64_t n : {std::uint64_t{1024}, std::uint64_t{8192}}) {
+    for (const Form form : {Form{128, false}, Form{64, true}}) {
+      HostWeight host = MakeWeight(DecoderId::kAffineSplit, kK, n, 1, rng_, true, 2, 128, 128,
+                                   form.zero_point, form.group);
+      const auto w = Upload(host);
+      const Inputs x = MakeInputs(8, kK, rng_);
+      const std::uint64_t y_stride = n;
+      const auto run = [&](std::uint64_t first_row, std::uint64_t rows, std::uint32_t mtile,
+                           const Buffer& y) {
+        decode::Product p{.weight = w->weight(),
+                          .first = 0,
+                          .outputs = n,
+                          .x = x.device->as<float>() + (first_row * x.stride),
+                          .rows = rows,
+                          .x_stride = x.stride,
+                          .y = y.as<float>(),
+                          .y_stride = y_stride,
+                          .scratch = w->scratch_ptr(),
+                          .scratch_bytes = w->scratch_bytes,
+                          .vector_path = decode::VectorPath::kTiles};
+        p.vector_mtile = mtile;
+        return decode::RunVector(p, nullptr);
+      };
+      std::vector<std::vector<float>> single;
+      for (std::uint64_t t = 0; t < 8; ++t) {
+        const Buffer y(y_stride * sizeof(float));
+        ASSERT_TRUE(run(t, 1, 0, y).has_value());
+        single.push_back(y.Get<float>());
+      }
+      for (const std::uint64_t rows : {5U, 6U, 7U, 8U}) {
+        for (const std::uint32_t mtile : {0U, 16U, 32U}) {
+          SCOPED_TRACE(std::format("N {} group {} zero point {} rows {} mtile {}", n, form.group,
+                                   form.zero_point, rows, mtile));
+          const Buffer y(rows * y_stride * sizeof(float));
+          ASSERT_TRUE(run(0, rows, mtile, y).has_value());
+          const std::vector<float> got = y.Get<float>();
+          for (std::uint64_t t = 0; t < rows; ++t)
+            for (std::uint64_t j = 0; j < n; ++j)
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(got[(t * y_stride) + j]),
+                        std::bit_cast<std::uint32_t>(single[t][j]))
+                  << "row " << t << " output " << j;
+        }
+      }
+    }
+  }
+  const Inputs x = MakeInputs(5, 4096, rng_);  // a bad knob is refused
+  HostWeight host =
+      MakeWeight(DecoderId::kAffineSplit, 4096, kN, 1, rng_, true, 2, 128, 128, false, 128);
+  const auto w = Upload(host);
+  const Buffer y(5 * kN * sizeof(float));
+  decode::Product p{.weight = w->weight(),
+                    .first = 0,
+                    .outputs = kN,
+                    .x = x.device->as<float>(),
+                    .rows = 5,
+                    .x_stride = x.stride,
+                    .y = y.as<float>(),
+                    .y_stride = kN,
+                    .scratch = w->scratch_ptr(),
+                    .scratch_bytes = w->scratch_bytes,
+                    .vector_path = decode::VectorPath::kTiles};
+  p.vector_mtile = 24;
+  EXPECT_FALSE(decode::RunVector(p, nullptr).has_value());
+}
+
 // F11-2d: the tensor-core form's input prepared once for every block (in the
 // caller's AffineVectorScratch), read through the ring beside the codes or
 // from global memory, gives exactly what each block preparing its own gives,

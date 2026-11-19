@@ -219,10 +219,14 @@ inline constexpr std::uint32_t kAffinePitch = kAffineStageChunks * kAffineChunkB
 // One 16-row m-tile a warp (two measured never faster and were never chosen
 // on a GB10 or sm_86: their residency halves, F11-2b) and two stages in
 // flight (the codes of one ahead; three or four measured no faster).
-inline constexpr int kAffineMt = 1;
 inline constexpr int kAffineStages = 2;
+template <int kMt>
 inline constexpr std::uint32_t kAffineSharedBytes =
-    kAffineWarps * kAffineStages * 16U * kAffineMt * kAffinePitch;
+    kAffineWarps * kAffineStages * 16U * kMt * kAffinePitch;
+// The fewest n-tiles an instance of kMt m-tiles runs: XM8b's two m-tiles a
+// warp run only past one n-tile (five or more rows), so their occupancy and
+// shared memory are read from their 2-n-tile instance.
+constexpr int AffineSmallestNt(int mt) { return mt == 1 ? 1 : 2; }
 // A read takes 64 / kP bytes of each of 128 kP / 64 rows a bank cycle: row
 // r's run XOR (r mod (128 kP / 64)) times 64 / kP.
 template <int kP>
@@ -448,14 +452,13 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
 inline constexpr int kAffineInputOwn = 0;
 inline constexpr int kAffineInputRing = 1;
 inline constexpr int kAffineInputGlobal = 2;
-template <class T, int kNt, int kP, bool kGlu, bool kOffset, int kInput>
+template <class T, int kMt, int kNt, int kP, bool kGlu, bool kOffset, int kInput>
 __global__ void __launch_bounds__(kAffineWarps * 32)
     AffineVectorKernel(const Args a, const std::uint32_t split, const std::uint32_t xrows,
                        const std::uint32_t sub) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr std::uint32_t kWays = kGlu ? 2U : 1U;  // warps a tile and split part
   constexpr std::uint32_t kParts = Element2<T>::kParts;
-  constexpr int kMt = kAffineMt;
   constexpr int kStages = kAffineStages;
   constexpr int kRows = 2 * kMt;  // weight rows a lane: g + 8 r
   constexpr std::uint32_t kTileRows = 16U * kMt;
@@ -1093,7 +1096,7 @@ inline constexpr int kAffineResidentBlocks = 2;
 // depends on the rows. 0 when the device cannot hold a block.
 // Returns the shared bytes a block of the instance may take (the device's
 // opt-in), 0 when it cannot hold the codes' stages.
-template <class T, int kNt, int kP, bool kGlu, bool kOffset, int kInput = kAffineInputOwn>
+template <class T, int kMt, int kNt, int kP, bool kGlu, bool kOffset, int kInput = kAffineInputOwn>
 std::uint32_t AffinePrepare() {
   static std::atomic<int> cache[16] = {};  // bytes, -1 refused, 0 unknown
   int device = 0;
@@ -1106,13 +1109,13 @@ std::uint32_t AffinePrepare() {
   const bool ok =
       cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
           cudaSuccess &&
-      static_cast<std::uint32_t>(optin) >= kAffineSharedBytes &&
-      cudaFuncSetAttribute(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kInput>,
+      static_cast<std::uint32_t>(optin) >= kAffineSharedBytes<kMt> &&
+      cudaFuncSetAttribute(AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kInput>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, optin) == cudaSuccess;
   if (device < 16) cache[device].store(ok ? optin : -1, std::memory_order_relaxed);
   return ok ? static_cast<std::uint32_t>(optin) : 0U;
 }
-template <class T, int kP, bool kGlu, bool kOffset>
+template <class T, int kMt, int kP, bool kGlu, bool kOffset>
 int AffineBlocksPerSm() {
   static std::atomic<int> cache[16] = {};  // blocks + 1; 0 unknown
   int device = 0;
@@ -1122,10 +1125,11 @@ int AffineBlocksPerSm() {
     if (v != 0) return v - 1;
   }
   int blocks = 0;
-  if (AffinePrepare<T, 1, kP, kGlu, kOffset>() == 0 ||
+  constexpr int kNt = AffineSmallestNt(kMt);
+  if (AffinePrepare<T, kMt, kNt, kP, kGlu, kOffset>() == 0 ||
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &blocks, AffineVectorKernel<T, 1, kP, kGlu, kOffset, kAffineInputOwn>, kAffineWarps * 32,
-          kAffineSharedBytes) != cudaSuccess ||
+          &blocks, AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kAffineInputOwn>,
+          kAffineWarps * 32, kAffineSharedBytes<kMt>) != cudaSuccess ||
       blocks < 0)
     blocks = 0;
   blocks = std::min(blocks, kAffineResidentBlocks);
@@ -1135,7 +1139,7 @@ int AffineBlocksPerSm() {
 // The shared bytes a block may give its staged input: what the codes leave
 // of the device's share of an SM for AffineBlocksPerSm's blocks (so the
 // residency, and the shape chosen from it, never depends on the rows).
-template <class T, int kP, bool kGlu, bool kOffset>
+template <class T, int kMt, int kP, bool kGlu, bool kOffset>
 std::uint32_t AffineXBytes(std::uint32_t optin) {
   static std::atomic<int> cache[16] = {};  // bytes + 1; 0 unknown
   int device = 0;
@@ -1144,7 +1148,7 @@ std::uint32_t AffineXBytes(std::uint32_t optin) {
     const int v = cache[device].load(std::memory_order_relaxed);
     if (v != 0) return static_cast<std::uint32_t>(v - 1);
   }
-  const int blocks = AffineBlocksPerSm<T, kP, kGlu, kOffset>();
+  const int blocks = AffineBlocksPerSm<T, kMt, kP, kGlu, kOffset>();
   int sm = 0;
   int reserved = 0;
   if (blocks < 1 ||
@@ -1155,7 +1159,7 @@ std::uint32_t AffineXBytes(std::uint32_t optin) {
     return 0;
   const std::uint32_t per_block =
       std::min(optin, static_cast<std::uint32_t>(std::max(0, (sm / blocks) - reserved)));
-  constexpr std::uint32_t kBytes = kAffineSharedBytes;
+  constexpr std::uint32_t kBytes = kAffineSharedBytes<kMt>;
   const std::uint32_t bytes = per_block > kBytes ? per_block - kBytes : 0U;
   if (device < 16) cache[device].store(static_cast<int>(bytes) + 1, std::memory_order_relaxed);
   return bytes;
@@ -1234,23 +1238,24 @@ template <class T>
 std::uint32_t AffineScaleBytes(std::uint32_t inputs, std::uint32_t rows) {
   return std::is_same_v<T, __half> ? inputs * rows * 4U : 0U;
 }
-template <class T, int kP, bool kGlu, bool kOffset>
+template <class T, int kMt, int kP, bool kGlu, bool kOffset>
 std::uint32_t AffineSplitOf(const Args& a, int sms) {
   constexpr std::uint32_t kWays = kGlu ? 2U : 1U;
   const std::uint32_t chunks = a.w.k / kAffineChunk;
-  const int resident = AffineBlocksPerSm<T, kP, kGlu, kOffset>();
+  const int resident = AffineBlocksPerSm<T, kMt, kP, kGlu, kOffset>();
   if (resident < 1) return 0;
-  const std::uint64_t tiles = (a.outputs + 15U) / 16U;
+  const std::uint64_t tiles = (a.outputs + (16U * kMt) - 1U) / (16U * kMt);
   const auto slots =
       static_cast<std::uint64_t>(std::max(sms, 1)) * static_cast<std::uint64_t>(resident);
-  const std::uint32_t optin = AffinePrepare<T, 1, kP, kGlu, kOffset>();
+  const std::uint32_t optin = AffinePrepare<T, kMt, AffineSmallestNt(kMt), kP, kGlu, kOffset>();
   const std::uint64_t blocks1 = (tiles + (kAffineWarps / kWays) - 1U) / (kAffineWarps / kWays);
   // One chunk's split inputs at the most rows (the split never depends on
   // the rows) within the shared memory, and 4 chunks a warp.
   const auto fits = [&](std::uint32_t split) {
     const std::uint32_t most = AffineInputs(a) * split * kMaxVectorRows;
     return (split == 1U || chunks >= split * 4U) &&
-           kAffineSharedBytes + (most * Element2<T>::kParts * 256U) + (kOffset ? most * 64U : 0U) +
+           kAffineSharedBytes<kMt> + (most * Element2<T>::kParts * 256U) +
+                   (kOffset ? most * 64U : 0U) +
                    AffineScaleBytes<T>(AffineInputs(a), kMaxVectorRows) <=
                optin;
   };
@@ -1302,7 +1307,7 @@ std::uint32_t AffineSplitOf(const Args& a, int sms) {
 // against 159 us, down_proj 577 against 551; m35-f11-3/README.md), so the
 // rule takes powers of two only (3 stays a forced benchmark size).
 inline constexpr std::uint32_t kAffineMaxCluster = 4;
-template <class T, int kP, bool kGlu, bool kOffset>
+template <class T, int kMt, int kP, bool kGlu, bool kOffset>
 std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
   constexpr std::uint32_t kWays = kGlu ? 2U : 1U;
   const std::uint32_t chunks = a.w.k / kAffineChunk;
@@ -1314,12 +1319,13 @@ std::uint32_t AffineClusterOf(const Args& a, std::uint32_t split, int sms) {
   // ranges overlapping; its tiles are below the F32 kernel's bandwidth, not
   // wave-bound): it keeps one block a tile group (F11-3's speed rule).
   if (kGlu && kP == 4) return 1U;
-  const int resident = AffineBlocksPerSm<T, kP, kGlu, kOffset>();
+  const int resident = AffineBlocksPerSm<T, kMt, kP, kGlu, kOffset>();
   if (resident < 1 || sms < 1) return 1U;
   const std::uint64_t slots =
       static_cast<std::uint64_t>(sms) * static_cast<std::uint64_t>(resident);
   const std::uint64_t per_block = kAffineWarps / (split * kWays);
-  const std::uint64_t groups = (((a.outputs + 15U) / 16U) + per_block - 1U) / per_block;
+  const std::uint64_t groups =
+      (((a.outputs + (16U * kMt) - 1U) / (16U * kMt)) + per_block - 1U) / per_block;
   std::uint32_t best = 1;
   double best_use = -1.0;
   for (std::uint32_t c = 1; c <= kAffineMaxCluster; c *= 2U) {
@@ -1352,24 +1358,24 @@ template <bool kGlu>
 std::uint64_t AffineCodes(const Args& a) {
   return static_cast<std::uint64_t>(a.outputs) * a.w.k / 2U * (kGlu ? 2U : 1U);
 }
-template <class T, int kP, bool kGlu, bool kOffset>
+template <class T, int kMt, int kP, bool kGlu, bool kOffset>
 Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
-  const std::uint32_t split = AffineSplitOf<T, kP, kGlu, kOffset>(a, sms);
+  const std::uint32_t split = AffineSplitOf<T, kMt, kP, kGlu, kOffset>(a, sms);
   if (split == 0) return LaunchAffineFallback<kGlu>(a, stream);
   constexpr std::uint32_t kWays = kGlu ? 2U : 1U;
-  const std::uint32_t tiles = (a.outputs + 15U) / 16U;
+  const std::uint32_t tiles = (a.outputs + (16U * kMt) - 1U) / (16U * kMt);
   const std::uint32_t per_block = kAffineWarps / (split * kWays);
-  const std::uint32_t cluster = AffineClusterOf<T, kP, kGlu, kOffset>(a, split, sms);
+  const std::uint32_t cluster = AffineClusterOf<T, kMt, kP, kGlu, kOffset>(a, split, sms);
   const dim3 grid((tiles + per_block - 1U) / per_block, cluster);
   auto* s = static_cast<cudaStream_t>(stream);
   // n-tiles of columns: a row's parts each a column.
   // The input rows staged for the block: as many as the device's shared
   // memory beyond the codes' takes (a GLU's separate up input is not staged).
   const auto launch = [&]<int kNt>() {
-    const std::uint32_t optin = AffinePrepare<T, kNt, kP, kGlu, kOffset>();
+    const std::uint32_t optin = AffinePrepare<T, kMt, kNt, kP, kGlu, kOffset>();
     if (optin == 0) return false;
     constexpr std::uint32_t kRowBytes = kAffineStages * kAffineStageChunks * kAffineChunk * 4U;
-    const std::uint32_t budget = AffineXBytes<T, kP, kGlu, kOffset>(optin);
+    const std::uint32_t budget = AffineXBytes<T, kMt, kP, kGlu, kOffset>(optin);
     // F11-2d: the input prepared once for every block, when the caller gave
     // the scratch and a ring of kAffineStages stages of its parts and sums
     // fits beside the codes (the residency stays the codes' own).
@@ -1396,15 +1402,17 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
           (a.w.k / kAffineChunk + kAffinePrepareChunks - 1U) / kAffinePrepareChunks, a.rows,
           inputs);
       const auto product = [&]<int kInput>(std::uint32_t bytes) {
-        if (AffinePrepare<T, kNt, kP, kGlu, kOffset, kInput>() == 0 || bytes > optin) return false;
+        if (AffinePrepare<T, kMt, kNt, kP, kGlu, kOffset, kInput>() == 0 || bytes > optin)
+          return false;
         if (!AffineLaunch(AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, 1U, a.x,
                           inputs == 2U ? a.x2 : a.x, a.x_stride, a.w.k, a.rows, a.prepared))
           return false;
-        return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kInput>, grid, bytes, s,
-                            cluster, a, split, 0U, kAffineStageChunks);
+        return AffineLaunch(AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kInput>, grid, bytes,
+                            s, cluster, a, split, 0U, kAffineStageChunks);
       };
-      if (use_ring) return product.template operator()<kAffineInputRing>(kAffineSharedBytes + ring);
-      return product.template operator()<kAffineInputGlobal>(kAffineSharedBytes +
+      if (use_ring)
+        return product.template operator()<kAffineInputRing>(kAffineSharedBytes<kMt> + ring);
+      return product.template operator()<kAffineInputGlobal>(kAffineSharedBytes<kMt> +
                                                              AffineScaleBytes<T>(inputs, a.rows));
     }
     // The split inputs first, for a stage's chunks if they fit (else two,
@@ -1419,31 +1427,73 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     std::uint32_t xrows = 0;
     if (AffineInputs(a) == 1U && budget > need)
       xrows = min(a.rows, (budget - need) / (kRowBytes * split));
-    const std::uint32_t bytes = kAffineSharedBytes + (xrows * split * kRowBytes) + need;
+    const std::uint32_t bytes = kAffineSharedBytes<kMt> + (xrows * split * kRowBytes) + need;
     if (bytes > optin) return false;
-    return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kAffineInputOwn>, grid, bytes,
-                        s, cluster, a, split, xrows, sub);
+    return AffineLaunch(AffineVectorKernel<T, kMt, kNt, kP, kGlu, kOffset, kAffineInputOwn>, grid,
+                        bytes, s, cluster, a, split, xrows, sub);
   };
   constexpr std::uint32_t kParts = Element2<T>::kParts;
   const std::uint32_t columns = (a.rows * kParts) + 7U;
+  static_assert(kMaxVectorRows * kParts <= 32U, "16 rows' parts fill four n-tiles");
   bool ok = false;
-  if (columns < 16U) {
-    ok = launch.template operator()<1>();
-  } else if (columns < 24U) {
-    ok = launch.template operator()<2>();
-  } else {
-    static_assert(kParts == 2U, "16 rows' parts fill four n-tiles");
-    ok = launch.template operator()<4>();
+  if constexpr (kMt == 1) {
+    if (columns < 16U) {
+      ok = launch.template operator()<1>();
+    } else if (columns < 24U) {
+      ok = launch.template operator()<2>();
+    } else {
+      ok = launch.template operator()<4>();
+    }
+  } else {  // XM8b: 32 output rows a warp past one n-tile only (AffineWideTiles)
+    if (columns >= 16U && columns < 24U) {
+      ok = launch.template operator()<2>();
+    } else if (columns >= 24U) {
+      ok = launch.template operator()<4>();
+    }
   }
   if (!ok) return LaunchAffineFallback<kGlu>(a, stream);
   return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
 }
 
+// XM8b: a plain product at 32 output rows a warp. The split-K and cluster
+// are the 16-row form's own (D-092 row invariance: they fix each column's
+// summation order, and a product's rows 5-8 must equal its row 1 bit for
+// bit, so the choice never follows the form); where the 32-row form would
+// pick another, or cannot hold them, the product runs 16 rows.
+template <class T, int kP, bool kOffset>
+Status LaunchAffineVectorWide(const Args& a, int sms, Stream stream) {
+  const std::uint32_t split = AffineSplitOf<T, 1, kP, false, kOffset>(a, sms);
+  if (split != 0U) {
+    Args b = a;
+    b.vector_split = split;
+    b.vector_cluster = AffineClusterOf<T, 1, kP, false, kOffset>(a, split, sms);
+    if (AffineSplitOf<T, 2, kP, false, kOffset>(b, sms) == split &&
+        AffineClusterOf<T, 2, kP, false, kOffset>(b, split, sms) == b.vector_cluster)
+      return LaunchAffineVectorAs<T, 2, kP, false, kOffset>(b, sms, stream);
+  }
+  return LaunchAffineVectorAs<T, 1, kP, false, kOffset>(a, sms, stream);
+}
 template <class T, bool kGlu, bool kOffset>
 Status LaunchAffineVectorGroups(const Args& a, std::uint32_t groups, int sms, Stream stream) {
-  return groups == 1U   ? LaunchAffineVectorAs<T, 1, kGlu, kOffset>(a, sms, stream)
-         : groups == 2U ? LaunchAffineVectorAs<T, 2, kGlu, kOffset>(a, sms, stream)
-                        : LaunchAffineVectorAs<T, 4, kGlu, kOffset>(a, sms, stream);
+  // XM8b: 32 output rows a warp (plain products past one n-tile) where they
+  // measured faster (AffineWideRule), or forced.
+  bool wide = false;
+  if constexpr (!kGlu) {
+    wide = a.rows * Element2<T>::kParts > 8U &&
+           (a.vector_mtile == 32U ||
+            (a.vector_mtile == 0U && AffineWideRule(AffineDeviceOf().arch, sms, groups, kOffset,
+                                                    AffineKindOf<kGlu>(a), a.w.k, a.rows)));
+  }
+  if constexpr (!kGlu) {
+    if (wide) {
+      return groups == 1U   ? LaunchAffineVectorWide<T, 1, kOffset>(a, sms, stream)
+             : groups == 2U ? LaunchAffineVectorWide<T, 2, kOffset>(a, sms, stream)
+                            : LaunchAffineVectorWide<T, 4, kOffset>(a, sms, stream);
+    }
+  }
+  return groups == 1U   ? LaunchAffineVectorAs<T, 1, 1, kGlu, kOffset>(a, sms, stream)
+         : groups == 2U ? LaunchAffineVectorAs<T, 1, 2, kGlu, kOffset>(a, sms, stream)
+                        : LaunchAffineVectorAs<T, 1, 4, kGlu, kOffset>(a, sms, stream);
 }
 
 template <class T, bool kGlu>

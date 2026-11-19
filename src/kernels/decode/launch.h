@@ -126,6 +126,10 @@ struct Args {
   // input read from global memory, 4 prepared by the ring where it fits and
   // global otherwise, at any size (2 to 4 only with `prepared`).
   std::uint32_t vector_input = 0;
+  // XM8b: forced output rows a warp of the tensor-core form (benchmarks and
+  // tests only): 0 the device's choice, 16 or 32 (32 only past 8 columns, five
+  // or more rows, plain products with the tensor-core form; elsewhere 16).
+  std::uint32_t vector_mtile = 0;
 };
 
 // The affine tensor-core form's prepared input (F11-2d): for each input,

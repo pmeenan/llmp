@@ -1,0 +1,33 @@
+{
+  "slice": "XM8b",
+  "written": "2026-11-19, before any XM8b measurement (the XM8 census, 2cba1de7, is the only prior data)",
+  "question": "Can the affine 4-bit decode products (AWQ, GPTQ incl. act-order, MLX g64/g32; llmp.decode.vector(_glu).affine.split) run at 5-8 rows (and MLX g32 / Qwen27 gate_up at 2-4 rows) near the weight-bandwidth rate they reach at 1-4 rows, without losing quality?",
+  "arms": {
+    "two_part": "production (main): each prescaled F32 input row split into two F16 parts, two mma columns a row (Element2<__half>::kParts = 2); exact to 2^-22 of the prescaled input",
+    "one_part": "option (a): one F16 part a row (the prescaled F32 input rounded to F16 once, as vLLM's Marlin W4A16 takes F16 inputs), one column a row; a numerics change",
+    "one_part_nt2": "diagnostic only: one_part with a forced second (empty) n-tile at rows <= 8, so its mma and epilogue work equals two_part's at the same rows while its input traffic is one_part's: splits the two_part 5-8 row cost into input-side and mma/epilogue parts",
+    "exact_restructure": "option (b), only if the diagnostic shows the 5-8 row cost is input-side (staging/conversion/B-fragment traffic, one_part_nt2 within 1.10x of one_part): reuse each input fragment across more output rows (32 rows a warp) at 5-8 rows; exact, so preferred when it reaches the bound below"
+  },
+  "screen": {
+    "method": "llmp_decode_templates --case affine_decode (rows 1, 2, 4, 5, 6, 7, 8, 16; --reps 16 --batches 5) --only llama.down_proj | llama.gate_up | qwen27.gate_up | q38 (every affine format), cross build, one spark-job --gpu job, page cache dropped, nothing else in it; arms by LLMP_XM8B_PARTS / LLMP_XM8B_NT (scratch knobs, not landed); production '.rows' choice",
+    "bandwidth_bound": "a product 'reaches bandwidth' at r rows when t(r) <= 1.05 t_two_part(min(r, 4) rows' best of 1-4) of the same shape and format, or runs at >= 210 GB/s",
+    "selection": "per format kind, row count and device, the faster arm by measured median with disjoint batch ranges (>= 1.05x where it is a speed-only change); 1-4 rows keep two_part unless one_part wins there by >= 1.05x with disjoint ranges"
+  },
+  "quality": {
+    "applies_to": "one_part only (two_part and exact_restructure keep the product's arithmetic within 2^-22 of the prescaled input; their checks are the existing decode_gpu_test F32/F64 references)",
+    "operator": "decode_gpu_test: one_part against an FP64 product of the dequantized weights and the unrounded F32 input, relative RMS <= 2^-10 (F16 input rounding gives about 2^-12 relative per element; the bound is the F16 rounding's own scale, 4x headroom), at rows 1-8, every affine variant",
+    "model": "Llama 3.3 70B AWQ (the F16 model, the format nearest its bound in F11) teacher-forced with F11's gate.sh at CHUNK=8 (every linear runs as an 8-row decode product), short phase: one_part and two_part native against the FP32 truth arm (gate.sh truth); rule (F11 prereg truth rule, owner 2026-11-13): one_part's mean |dNLL| <= vLLM's smallest (0.0027 short, F11), |PPL change| <= vLLM's largest (0.018%), hard mismatches <= vLLM's largest (0)",
+    "default_rule": "one_part may be the default (rule 11: bits may change, not quality) only if it passes the model rule AND its mean |dNLL| to the truth is within 1.10x (+0.0002 absolute) of two_part's at the same chunk (no measurable quality loss); otherwise one_part is a per-alias mode, off by default (D-108), and the default stays two_part"
+  },
+  "speed": {
+    "end_to_end": "m35-f11-3/run.sh cells (C1, C2, C4 and C8 batch decode), Llama 3.3 70B AWQ and act-order GPTQ, plus Qwen3.8 Flash Next MLX 4-bit; 3 runs an arm alternated (new, main, main, new, new, main), page cache dropped before every server start, spark-job --gpu; main = the main-tip refbuild",
+    "rule": "speed-only feature rule (owner 2026-11-15/16): the change runs only where its product is >= 1.05x (disjoint ranges); no end-to-end cell's new median below main's minimum (a regression fails the gate); land if some cell gains >= 1.05x, or as a paper cut (product >= 1.05x, end-to-end no regression)"
+  },
+  "decision_tree": {
+    "one_part_nt2 close to one_part (input-side cost)": "try exact_restructure first; land it if it reaches the bandwidth bound at 5-8 rows, else continue with one_part as below",
+    "one_part_nt2 close to two_part (mma/epilogue cost)": "no exact layout removes the second part's mma columns: one_part is the lever",
+    "one_part not >= 1.05x two_part at any 5-8 row cell": "stop: record the measured negative result (README, plan.md XM8b), no code lands",
+    "one_part wins and passes default_rule": "one_part becomes the default at the rows/shapes where it wins (selection above), two_part elsewhere; doc the numerics change",
+    "one_part wins but fails default_rule": "per-alias mode off by default (affine one-part input), selected only where it wins; record the quality numbers"
+  }
+}

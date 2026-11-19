@@ -318,6 +318,17 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       it waits for F7f's NVFP4 template work. Affine's gap is its two-F16-part input (two mma
       columns a row). A one-part F16 input mode closes it with less error than int8, so it is
       not a W4A8 item.
+      *XM8b (2026-11-19, [report](experiments/m35-xm8b/README.md)):* affine decode products at
+      5-8 rows. 32-row tiles (`AffineWideRule`, GB10, K >= 28672: Llama down_proj) are exact and
+      1.15-1.64x on the operator; Llama 3.3 70B AWQ/GPTQ C8 decode 1.138x/1.139x (disjoint, C1-C4
+      equal, greedy tokens identical); the 32-row form takes the 16-row form's split-K and cluster (D-092 row
+      invariance, tested bit for bit at K 28672), and the prepared-input table is measured at every
+      row 1-8 on GB10 for groups 1 (MLX's forms, sm_86 and rows 9-15 keep main's values: their re-measured
+      entries lost 0.5% at C4/C8, so with main's values Qwen3.8 Flash Next MLX reads
+      1.00/1.00 at C4/C8 over 3 pairs, C1 0.989 inside main's range). Open: a size-band prepared rule and the one-part F16 input
+      mode (213-217 GB/s on down at 5-8 rows; a numerics change that needs its own quality gate).
+      `llmp_decode_templates --case all` fails on main with "a spatial input is not an exact
+      owned graph port" (found in xm8b-t3; the affine case is unaffected).
 - [ ] **XM9 prefill mixed into decode waves**: a request's prefill chunk joins the
       running decode wave (chunked-prefill piggybacking) where whole-run throughput
       measures higher, under the starvation bound (D-102). It lives in the shared
