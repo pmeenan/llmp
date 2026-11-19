@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -3674,6 +3675,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     while (t && t->view_src) t = t->view_src;
     return t;
   };
+  struct DenseIndex {
+    std::unordered_map<const ggml_tensor*, std::size_t> position;
+    std::unordered_map<const ggml_tensor*, std::vector<std::size_t>> single;
+  };
+  std::optional<DenseIndex> dense_index;
   const auto same_group = [&](std::size_t i, std::string_view group, std::uint8_t lane) {
     return i < plan_.steps.size() && !consumed[i] && plan_.steps[i].group == group &&
            plan_.steps[i].lane == lane && wanted[i].size() == 1;
@@ -4130,15 +4136,37 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         }
       }
       if (s.group == kMulMatGroupName && products.dense_pair && *name == kMulMatQ) {
-        const auto at = std::ranges::find(out_.nodes, node);
+        // Indexed once per schedule (XM3b): a node's position in the launch
+        // order and the steps that launch exactly one given node, so the
+        // partner search below costs its window, not window x steps.
+        if (!dense_index) {
+          dense_index.emplace();
+          dense_index->position.reserve(out_.nodes.size());
+          for (std::size_t k = 0; k < out_.nodes.size(); ++k)
+            dense_index->position.try_emplace(out_.nodes[k], k);
+          for (std::size_t k = 0; k < wanted.size(); ++k)
+            if (wanted[k].size() == 1) dense_index->single[wanted[k][0]].push_back(k);
+        }
+        // The first step after i that is still an unconsumed single-node
+        // product of this lane and launches `other` (the plain scan's next).
+        const auto next_launching = [&](const ggml_tensor* other) {
+          const auto found = dense_index->single.find(other);
+          if (found == dense_index->single.end()) return wanted.size();
+          for (const std::size_t k : found->second)
+            if (k > i && same_group(k, kMulMatGroupName, s.lane)) return k;
+          return wanted.size();
+        };
+        const auto placed = dense_index->position.find(node);
+        const auto at = placed == dense_index->position.end()
+                            ? out_.nodes.end()
+                            : out_.nodes.begin() + static_cast<std::ptrdiff_t>(placed->second);
         bool paired = false;
-        for (auto pos = at + 1; pos < out_.nodes.end() && pos - at < 512; ++pos) {
+        for (auto pos = at == out_.nodes.end() ? at : at + 1;
+             pos < out_.nodes.end() && pos - at < 512; ++pos) {
           auto* other = *pos;
           if (other->view_src && storage(other) == storage(node->src[1]) && !LaunchesNothing(other))
             break;
-          std::size_t next = i + 1;
-          for (; next < wanted.size(); ++next)
-            if (same_group(next, kMulMatGroupName, s.lane) && wanted[next][0] == other) break;
+          const std::size_t next = next_launching(other);
           if (next == wanted.size() || !MulMatQPairDenseFits(node, other) ||
               storage(other->src[0])->op != GGML_OP_NONE)
             continue;

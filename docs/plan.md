@@ -241,6 +241,24 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       plan builder or cheaper lowering, prediction only at composition changes,
       verify plans by total rows, EXL3 capture opt-in audit, state growth
       mapped at a request's arrival.
+      *XM3b 2026-11-19* ([report](experiments/m35-xm3b/README.md)): plan
+      lowering profiled (Llama 1B spec 8.3 ms a plan) and two quadratic spots
+      fixed (dense-pair partner index, anchored pattern rounds, no rebuild of
+      an empty final round): 6.9 to 4.2 ms a plan on the 3-run A/B (1.65x,
+      disjoint); EXL3 dense decode records graphs (1,384 eager launches to 102
+      plus 1,242 replays on Qwen3.8-27B): Qwen2.5 0.5B C1 1.088x and C2
+      1.056x, Qwen3.8-27B 1.01-1.02x, Mistral Small 4 (routed MoE) unchanged.
+      Still open: the empty round-1 rebuild in `ApplyPatterns`, `BuildStep`
+      (1.2 ms), digests and `Select` (about 1.3 ms), an off-driver plan
+      builder, prediction at composition changes, verify plans by total rows,
+      captured routed-MoE EXL3 calls, state growth at arrival.
+      Open from the XM3b review: (a) capturability is frozen at Bind
+      (`engine/program_lifecycle.cc:91` sets `positioned` once while
+      `needs_zero` stays true until the first owned EXL3 run), so plans bound
+      before it stay eager forever; zero the lock area in an owned job at
+      Launch creation, or re-evaluate `positioned` after the first run.
+      (b) `Runtime::capturable` reads the plain bool `needs_zero_` and relies
+      on Bind and Run sharing the device-driver thread, which nothing enforces.
 - [ ] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
       into the next product's input quantization, norm + conversion into product input
       staging, and residual add into the GEMM epilogue (`mul_mat_add`). Pattern-level,

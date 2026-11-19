@@ -1931,3 +1931,26 @@ longest gap fell from 5.6-8.7 s to one chunk), which rule 11 ranks below
 throughput. Revisit where chunks are small next to wide decode waves or
 prefill is cheap relative to decode (sm_86), with a measured-cost policy
 through `execution::SpeedPolicy`.
+
+### Cheaper plan lowering and EXL3 decode capture — 2026-11-19 (XM3b)
+
+A first-use step shape stalls the host for its plan build. Profiled on Llama
+3.2 1B speculative (about 200 builds): 8.3 ms a plan, of which GGML's
+`EmitSchedule` dense-pair partner scan took about 2.9 ms (window x steps) and
+`ApplyPatterns` 2.8 ms (every pattern visited every node; round 2 matched
+nothing in 197 of 197 builds). An index built once per schedule and anchor
+sets per pattern cut the plan to 4.2 ms on the A/B (6.9 before; 1.65x,
+disjoint ranges, identical `--debug-plans`); on plain Llama (cheaper plans) the
+gain is inside the noise, and on EXL3 models the plan is dominated by other
+stages (18 to 80 ms; 1.0-1.04x). What remains of a plan: component graph
+build 1.2 ms, SHA-256 digests 0.5, `Select`/`MakeNode` 0.75, the empty
+round-1 rebuild 0.5.
+
+EXL3 dense decode opted into capture (packed GEMM, GEMV, multi-GEMM, bias add
+and the F32-input companions; the lock area is zeroed by an eager run first):
+Qwen3.8-27B decode drops from 1,384 eager launches a workload to 102 eager
+plus 1,242 graph replays. The gain is the host launch stage: Qwen2.5 0.5B
+(kernels of microseconds) 1.088x at C1 and 1.056x at C2, Qwen3.8-27B 1.01-1.02x
+(its kernels dominate), no cell slower. Routed, cooperative MoE, grouped and
+reconstruction calls stay eager, so Mistral Small 4 EXL3 is unchanged: the
+open piece for it ([report](experiments/m35-xm3b/README.md)).

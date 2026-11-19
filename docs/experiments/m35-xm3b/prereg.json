@@ -1,0 +1,25 @@
+{
+  "slice": "XM3b: cheaper plan lowering, EXL3 decode capture",
+  "written": "2026-11-18, before the A/B runs it governs",
+  "arms": {"A": "main 9a03813d refbuild (spark-native)", "B": "XM3b tree (main + changes), spark-native, without profile instrumentation"},
+  "runs": "../m35-xm3/ab.sh: 3 alternated pairs per model, fresh runtime per run, artifact pages dropped, 4 slots, 8192 context; stagger.py --cells 1,2,4 --rounds 4 --gen 64; Llama 3.2 1B Q4_K_M spec (default history_rows) and plain (history_rows = 0), Gemma 4 26B-A4B (C4 cell read), Qwen3.8-27B EXL3 4.0 and 3.0, Mistral Small 4 EXL3, Qwen2.5-0.5B EXL3 4.0",
+  "metrics": {
+    "plan_ms": "the server's final 'N plans ... planned in S s' line: S / N, per run (the plan-build stage)",
+    "gen_wall": "sum of the 4 varied rounds' walls per cell",
+    "steady1": "the second repeat of the last round per cell",
+    "graphs": "the server's graph count and eager/replayed runs (EXL3: B must replay graphs in steady decode)"
+  },
+  "gate": {
+    "lowering_paper_cut": "plan_ms: B median <= A median / 1.05 with disjoint ranges on Llama 1B spec and plain (the stage the change is for)",
+    "exl3_capture": "speed feature: a cell where B's steady1 or gen_wall median is >= 1.05x A's with disjoint ranges is a win; otherwise the paper-cut rule (host launch stage per decode step: replays instead of eager launches, from the run's eager/replayed counts) with no end-to-end regression",
+    "no_regression": "no cell (gen_wall or steady1) where B's median is slower than A's by more than A's own run-to-run range (max-min) with disjoint ranges",
+    "outputs": "C1 reply texts identical across arms and reps (same computation); every cell's texts identical where the composition is fixed",
+    "plan_identity": "plan reports (--debug-plans) of a fixed C1 workload identical between arms for Llama 1B (same plans; the change is algorithmic only)"
+  },
+  "decision_tree": {
+    "all_pass": "land; record per-cell numbers",
+    "lowering_stage_short_of_1.05x": "do not claim the paper cut; land only what has its own measured win",
+    "exl3_regression_in_a_cell": "restrict capture where it loses (policy falls back to eager) or drop the opt-in; never loosen the bound",
+    "outputs_or_plans_differ": "a bug: stop and debug"
+  }
+}

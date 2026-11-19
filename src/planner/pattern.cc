@@ -3159,7 +3159,7 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
     const ir::Graph& graph, const SelectionView& view, const StepShape* shape,
     const StateSpans& state_spans, std::uint8_t round, std::span<const NodeId> preserve,
     std::span<const Pattern> table, std::span<const Excluded> excluded,
-    std::optional<Excluded>& failed) {
+    std::optional<Excluded>& failed, bool discarded_unless_changed) {
   struct Found {
     const Pattern* pattern = nullptr;
     NodeId anchor{};
@@ -3176,13 +3176,31 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
         .change = change, .device_arch = arch, .component = node.component, .anchor = node.key};
     if (!std::ranges::contains(missing_numerical, record)) missing_numerical.push_back(record);
   };
+  // Each operation's nodes, in node order: a pattern visits only the nodes
+  // its anchors name (XM3b), in the same order as a scan of every node.
+  std::vector<std::vector<std::uint32_t>> by_op(ir::kOpCount);
+  for (std::uint32_t i = 0; i < graph.nodes().size(); ++i) {
+    const auto op = static_cast<std::size_t>(graph.node(NodeId{i}).key.op);
+    if (op < by_op.size()) by_op[op].push_back(i);
+  }
+  std::vector<std::uint32_t> anchored;
   // The table's order is priority: each pattern over the whole graph, in
   // node order, before the next.
   for (const Pattern& p : table) {
     if (p.kind != PatternKind::kRewrite || p.round != round || Disabled(view.policy(), p.name)) {
       continue;
     }
-    for (std::uint32_t i = 0; i < graph.nodes().size(); ++i) {
+    anchored.clear();
+    for (const ir::Op op : p.anchors) {
+      const auto at = static_cast<std::size_t>(op);
+      if (at < by_op.size()) anchored.insert(anchored.end(), by_op[at].begin(), by_op[at].end());
+    }
+    if (p.anchors.size() > 1) {
+      std::ranges::sort(anchored);
+      const auto [first, last] = std::ranges::unique(anchored);
+      anchored.erase(first, last);
+    }
+    for (const std::uint32_t i : anchored) {
       const NodeId id{i};
       const ir::Node& node = graph.node(id);
       // Round 0 anchors at primitives; a later round at another's results
@@ -3283,6 +3301,16 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
       found.push_back(
           {.pattern = &p, .anchor = id, .match = std::move(*m), .numerical = std::move(numerical)});
     }
+  }
+  // A pass whose caller keeps only a change (ApplyPatternTable's final
+  // round) and that matched nothing and recorded nothing rebuilds nothing:
+  // the caller drops a result with nothing applied unread (XM3b). Not on a
+  // retry after a dropped match: the caller then composes this result, maps
+  // included.
+  if (discarded_unless_changed && excluded.empty() && found.empty() && missing_numerical.empty()) {
+    auto unchanged = graph.Clone();
+    if (!unchanged) return std::unexpected(std::move(unchanged.error()));
+    return Rewritten{.graph = std::move(*unchanged), .applied = {}, .from = {}, .tensors = {}};
   }
   // Recorded in node order (of each match's first node).
   std::ranges::sort(found, {}, [](const Found& f) { return f.match.nodes.front(); });
@@ -3437,12 +3465,13 @@ Rewritten ComposeRewritten(Rewritten earlier, Rewritten later) {
 std::expected<Rewritten, ir::VerifyError> ApplyRoundDropping(
     const ir::Graph& graph, const SelectionView& view, const StepShape* shape,
     const StateSpans& state_spans, std::uint8_t round, std::span<const NodeId> preserve,
-    std::span<const Pattern> table) {
+    std::span<const Pattern> table, bool discarded_unless_changed = false) {
   std::vector<Excluded> excluded;
   std::vector<DroppedRewrite> dropped;
   for (;;) {
     std::optional<Excluded> failed;
-    auto r = ApplyRound(graph, view, shape, state_spans, round, preserve, table, excluded, failed);
+    auto r = ApplyRound(graph, view, shape, state_spans, round, preserve, table, excluded, failed,
+                        discarded_unless_changed);
     if (r) {
       r->dropped = std::move(dropped);
       return r;
@@ -3483,7 +3512,7 @@ std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
     for (std::uint32_t i = 0; i < current->from.size(); ++i)
       if (std::ranges::contains(preserve, current->from[i])) next_preserve.push_back(NodeId{i});
     auto next = ApplyRoundDropping(current->graph, next_view, shape, state_spans, round,
-                                   next_preserve, table);
+                                   next_preserve, table, /*discarded_unless_changed=*/round == 2);
     if (!next) return next;
     // Avoid changing the old graph/seals/provenance for a no-match final pass.
     if (round == 2 && next->applied.empty() && next->missing_numerical.empty() &&

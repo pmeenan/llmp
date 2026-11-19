@@ -63,6 +63,14 @@ class Runtime final : public SelectedLaunch {
         locks_(locks),
         sms_(sms) {}
   bool faulted() const override { return launch && launch->faulted(); }
+  // Capture opt-in for the dense decode calls (Call kinds kGemm, kGemv,
+  // kMulti, kBias, with or without the F32 input conversion): each queues
+  // only kernels on the owned stream with operands fixed at Bind (the
+  // multi-GEMM's pointer table is a kernel argument), and the occupancy
+  // queries are host-only and cached. Never before the lock area's deferred
+  // zeroing ran eagerly, never after a fault. Routed and reconstruction
+  // calls stay uncaptured.
+  bool capturable(const kernels::SelectedCall& call) const override;
   // Bind runs on the owning device driver, before submission/capture. Lower
   // only builds immutable descriptors and may run concurrently without entering
   // this state. Unused registered sources claim no live lock context/handle.
@@ -717,6 +725,19 @@ class Call final : public SelectedCall {
   std::vector<LtAlgorithm> algorithms;
 };
 
+bool Runtime::capturable(const kernels::SelectedCall& call) const {
+  if (!launch || launch->faulted() || launch->needs_zero() || call.owner() != owner()) return false;
+  switch (static_cast<const Call&>(call).kind) {
+    case Kind::kGemm:
+    case Kind::kGemv:
+    case Kind::kMulti:
+    case Kind::kBias:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool Dense(const SelectedOperand& operand, format::Encoding encoding) {
   return static_cast<bool>(operand.tensor) && operand.parts.empty() &&
          operand.desc.format.encoding == encoding &&
@@ -1245,7 +1266,7 @@ class Source final : public kernels::SelectedSource {
                                                          : capacity_ ? capacity_->arch
                                                                      : 121U},
                                   .row_invariant = true,
-                                  .capturable = false,
+                                  .capturable = true,
                                   .priority = 1,
                                   .accepts = &AcceptsBias};
       } else {
@@ -1536,7 +1557,9 @@ class Source final : public kernels::SelectedSource {
       companion.capability->operands =
           is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
                     : std::span<const execution::OperandRule>(kF32LinearRules);
-      companion.capability->capturable = is_routed;
+      // The conversion is one more kernel on the owned stream: the companion
+      // captures where its product does.
+      companion.capability->capturable = is_routed || declarations_[i].capability->capturable;
       canonical_.push_back(canonical_[i]);
       declarations_.push_back(std::move(companion));
     }

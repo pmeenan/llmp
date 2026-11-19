@@ -124,11 +124,14 @@ bool Reconstructs(Path path) {
 // expansion: a slice of weights becomes F16 in workspace (D-052's bounded
 // reconstruction), so Candidates() never offers them for a decode-shaped
 // product; their predicate cannot see whether a plan holds each slice's
-// pinned algorithm, which ReconGemm requires (implementations.h). Nothing
-// is declared row-invariant or capturable: neither is established for
-// these cooperative kernels (the M3 fixture path runs them uncaptured, so
-// a plan that needs neither selects them as today). The bias add declares
-// none: it is the linear's own operation, not a product.
+// pinned algorithm, which ReconGemm requires (implementations.h). The
+// packed paths (GEMM, GEMV, multi-GEMM) are capturable (XM3b): each queues
+// only kernels on the owned stream, cooperative ones included, with every
+// operand fixed at Bind; the selected launch (selected_source.cc Runtime)
+// still refuses capture before its lock area was zeroed. The
+// reconstruction paths are not (cuBLASLt slices, uncaptured as before).
+// The bias add declares none: it is the linear's own operation, not a
+// product.
 
 constexpr std::array<format::Encoding, 1> kTrellis = {format::Encoding::kExl3Trellis};
 constexpr std::array<format::Layout, 1> kTiles = {format::Layout::kExl3Tiles};
@@ -307,10 +310,12 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
   switch (path) {
     case Path::kGemm:
       c.row_invariant = true;
+      c.capturable = true;
       c.priority = 2;
       return c;
     case Path::kGemv:
       c.shape.max_rows = static_cast<std::uint64_t>(kGemvMaxRows);
+      c.capturable = true;
       c.priority = 3;
       c.accepts = &AcceptsGemv;
       return c;
@@ -328,6 +333,7 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
       c.op = ir::Fused(ir::FusedKind::kPreparedProducts);
       c.operands = kMultiRules;
       c.row_invariant = true;
+      c.capturable = true;
       c.accepts = &AcceptsMulti;
       return c;
     case Path::kBias:

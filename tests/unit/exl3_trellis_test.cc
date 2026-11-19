@@ -193,6 +193,10 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
     EXPECT_EQ(Names(r, Product(kb, 1)), Strings{"exl3.linear.gemm"}) << bits;
     EXPECT_EQ(Names(r, Tuned(Product(kb, 145), tuned)), prefill) << bits;
+    // The reconstruction paths are not capturable; the packed GEMM is.
+    auto captured = Tuned(Product(kb, 145), tuned);
+    captured.capturable = true;
+    EXPECT_EQ(Names(r, captured), Strings{"exl3.linear.gemm"}) << bits;
   }
   // Rates and codebooks without kernels, no rate at all, an F32 input.
   for (const int bits : {0, 9}) {
@@ -216,9 +220,10 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     EXPECT_EQ(Names(r, Product(other, 1)),
               bits >= 2 && bits <= 4 ? packed : Strings{"exl3.linear.gemm"});
     EXPECT_EQ(Names(r, Tuned(Product(other, 145), tuned)), Strings{"exl3.linear.gemm"});
+    // The packed paths capture (XM3b): a captured query keeps them.
     auto captured = Product(other, 1);
     captured.capturable = true;
-    EXPECT_TRUE(Names(r, captured).empty());
+    EXPECT_EQ(Names(r, captured), Names(r, Product(other, 1)));
   }
   for (int bits = 1; bits <= 8; ++bits) {
     const std::array other = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::k3Inst),

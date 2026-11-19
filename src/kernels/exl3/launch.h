@@ -177,6 +177,9 @@ class LaunchContext {
   CcClass cc_class() const { return cc_class_; }
   std::uint64_t locks() const { return locks_; }
   bool faulted() const { return faulted_; }
+  // The lock area's deferred zeroing is still owed to the first owned run
+  // (Begin queues it): a capture now would record it into every replay.
+  bool needs_zero() const { return needs_zero_; }
 
  private:
   LaunchContext(int device, providers::DeviceExecution& execution, providers::StreamId stream,

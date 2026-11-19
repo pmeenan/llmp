@@ -2240,6 +2240,47 @@ constexpr std::array kRefusingTable = {Pattern{
         },
 }};
 
+// A pattern of several anchors visits its anchored nodes in node order,
+// whatever the order of its anchor list (ApplyRound indexes nodes by
+// operation, XM3b): the first anchored node takes the next one with it.
+constexpr std::array kAddThenScaleAnchors = {Op::kAdd, Op::kScale};
+constexpr std::array kPairingTable = {Pattern{
+    .name = "t.pairing",
+    .kind = PatternKind::kRewrite,
+    .result = ir::Primitive(Op::kScale),
+    .anchors = kAddThenScaleAnchors,
+    .match = [](const MatchContext& c, ir::NodeId anchor) -> std::optional<Match> {
+      const ir::NodeId next{anchor.v + 1};
+      if (next.v < c.graph().nodes().size() && !c.taken(next) &&
+          (c.graph().node(next).key.op == Op::kAdd || c.graph().node(next).key.op == Op::kScale))
+        return Match{.nodes = {anchor, next}};
+      return Match{.nodes = {anchor}};
+    },
+    .own_checks = true,
+    .rewrite = [](RewriteContext& r, const Match& m,
+                  std::size_t index) { r.Copy(r.original().node(m.nodes[index])); },
+}};
+
+TEST(PlannerPatternTest, SeveralAnchorsMatchInNodeOrder) {
+  const auto registry = Registry();
+  const Policy policy{};
+  const SelectionView view(registry, kDevice, policy, false, false);
+  ir::Builder b;
+  const TensorId x = b.Input(F32({8}));
+  const TensorId scaled = b.Scale(x, 3.0F);
+  const TensorId added = b.Add(scaled, x);
+  const TensorId last = b.Scale(added, 5.0F);
+  b.Output(last);
+  const ir::Graph g = Finish(b);
+  const auto out = ApplyPatternTable(kPairingTable, g, view);
+  ASSERT_TRUE(out.has_value()) << out.error().detail;
+  ASSERT_EQ(out->applied.size(), 2U);
+  // Node order: the first scale takes the add; the last scale stands alone.
+  EXPECT_EQ(out->applied[0].replaced,
+            (std::vector<ir::NodeId>{g.producer(scaled), g.producer(added)}));
+  EXPECT_EQ(out->applied[1].replaced, std::vector<ir::NodeId>{g.producer(last)});
+}
+
 TEST(PlannerPatternTest, ARefusedRewriteFallsBackToItsPrimitives) {
   const auto registry = Registry();
   const Policy policy{};
@@ -2262,6 +2303,41 @@ TEST(PlannerPatternTest, ARefusedRewriteFallsBackToItsPrimitives) {
   // The built-in table refuses none of it (StepPlan::dropped_rewrites).
   const auto plan = PlanOf(g.Clone(), registry);
   EXPECT_TRUE(plan.dropped_rewrites.empty());
+}
+
+// A final-round pass whose only match is refused applies nothing but keeps
+// its dropped record: the retry composes in, maps and all (XM3b review).
+constexpr std::array kRefusingFinalTable = {Pattern{
+    .name = "t.refusing_final",
+    .kind = PatternKind::kRewrite,
+    .result = ir::Primitive(Op::kScale),
+    .anchors = kScaleAnchors,
+    .match = [](const MatchContext&, ir::NodeId anchor) -> std::optional<Match> {
+      return Match{.nodes = {anchor}};
+    },
+    .rewrite =
+        [](RewriteContext& r, const Match& m, std::size_t) {
+          r.builder().Refuse(ir::GraphError::kFormat, "a test's refused emission");
+          (void)m;
+        },
+    .round = 2,
+}};
+
+TEST(PlannerPatternTest, AFinalRoundsOnlyRefusedMatchIsRecorded) {
+  const auto registry = Registry();
+  const Policy policy{};
+  const SelectionView view(registry, kDevice, policy, false, false);
+  ir::Builder b;
+  const TensorId refused = b.Scale(b.Input(F32({8})), 2.0F);
+  b.Output(refused);
+  const ir::Graph g = Finish(b);
+  const auto out = ApplyPatternTable(kRefusingFinalTable, g, view);
+  ASSERT_TRUE(out.has_value()) << out.error().detail;
+  ASSERT_EQ(out->dropped.size(), 1U);
+  EXPECT_EQ(out->dropped[0].anchor, g.producer(refused));
+  EXPECT_TRUE(out->applied.empty());
+  EXPECT_EQ(out->from.size(), g.nodes().size());
+  EXPECT_EQ(out->graph.Digest(), g.Digest());
 }
 
 // One write set (ir::ForEachWrittenSource): a cache store writes its cache,
