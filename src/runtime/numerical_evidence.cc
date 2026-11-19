@@ -56,6 +56,25 @@ constexpr std::array kFinalExpert{Encoding::kIQ2_XS, Encoding::kIQ3_XXS, Encodin
 constexpr std::array kFinalRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
                                 std::uint64_t{4}, std::uint64_t{5}};
 constexpr std::string_view kFinalReport = "docs/experiments/m36-final/README.md";
+// XM7: the routed (selected-expert) products of the K-quant block types the
+// served MoE GGUFs store (Mistral Small 4 UD-Q4_K_XL gate_up Q4_K and down
+// Q5_K, MXFP4_MOE down Q5_K, Ornith-1.5-35B-A3B Q4_K_M gate/up/down Q4_K),
+// measured at 1 to 8 rows (granted at 2 to 8, below) against llama.cpp on the
+// same GGUF within its own spread. Not dense products, not other types. Speed
+// decides where the preparation runs: Gemma 4 26B's Q4_K gate_up keeps GGML's
+// MMVQ by a measured routed rank cell (kernels/ggml/measured_ranks.h).
+constexpr std::array kXm7Expert{Encoding::kQ4_K, Encoding::kQ5_K};
+// Rows 2 to 8 only: at one row the measured A/B (Mistral Small 4 C1 0.999x)
+// is no win over GGML MMVQ, so a speed-only feature does not take it
+// (AGENTS.md rule 11); row 1 stays on ggml.mul_mat_id.mmvq. Q5_1 (Gemma 4
+// 26B down) is not granted: no cell reached 1.05x (README section 2).
+constexpr std::array kXm7Rows{std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{4},
+                              std::uint64_t{5}, std::uint64_t{6}, std::uint64_t{7},
+                              std::uint64_t{8}};
+constexpr std::string_view kXm7Report =
+    "docs/experiments/m35-xm7/selected-q8-quality-evidence.json";
+constexpr std::string_view kXm7Digest =
+    "5ca5f16f4ad6d1339a6602a186ef958beebee64c916c724877a66b030c8f0ce4";
 // Report provenance includes 1024x1024 / 25 text rows at width4096.
 // Geometry is not a selection condition (D-123); transfer of these component
 // arithmetic contracts is subject to U4's additional controls and image run.
@@ -371,6 +390,17 @@ constexpr std::array kEvidence{
                                .scope = kSelectedScope,
                                .rows = kFinalRows,
                                .incumbent_recipe = true},
+    ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
+                               .semantic = "product.selected_block32_q8",
+                               .report = kXm7Report,
+                               .digest = kXm7Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kXm7Expert,
+                               .scope = kSelectedScope,
+                               .rows = kXm7Rows},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kImageReport,

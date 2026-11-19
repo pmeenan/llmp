@@ -743,6 +743,17 @@ void SelectionView::Inspect(const ir::Graph& graph, const ir::Node& node, ir::Op
                             const QueryInspector& inspect, bool automatic_fusion) const {
   if (inspect) (void)CandidatesForNode(graph, node, key, automatic_fusion, inspect);
 }
+bool SelectionView::MeasuredIncumbent(const ir::Graph& graph, const ir::Node& node) const {
+  const auto candidates = Candidates(graph, node);
+  if (candidates.empty()) return false;
+  const execution::Implementation& first = registry_.at(candidates.front());
+  bool measured = false;
+  Inspect(graph, node, [&](const execution::CapabilityQuery& query) {
+    measured = execution::DeviceRank(query, first.name, registry_.ranks().records, first.version)
+                   .has_value();
+  });
+  return measured;
+}
 QueryShape SelectionView::Shape(const ir::Graph& graph, const ir::Node& node, ir::OpKey key) const {
   std::array<const ir::TensorDesc*, ir::kMaxSources> sources{};
   std::array<const ir::TensorDesc*, ir::kMaxOutputs> outputs{};

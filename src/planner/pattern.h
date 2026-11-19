@@ -245,6 +245,11 @@ class RewriteSelectionView {
   bool HasCandidate(const ir::Graph& graph, const ir::Node& node, ir::OpKey key) const {
     return view_.HasCandidate(graph, node, key, true);
   }
+  // Whether the node as it stands selects a device-measured first choice
+  // (SelectionView::MeasuredIncumbent).
+  bool MeasuredIncumbent(const ir::Graph& graph, const ir::Node& node) const {
+    return view_.MeasuredIncumbent(graph, node);
+  }
 
  private:
   const SelectionView& view_;

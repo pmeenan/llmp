@@ -3350,6 +3350,16 @@ std::optional<Match> Mxfp8InputsMatch(const MatchContext& c, NodeId anchor) {
                         format::Layout::kScaleAtoms);
 }
 
+// A routed product whose own selection, unprepared, is a device-measured
+// first choice (measured_ranks.h MeasuredRoutedMmvqRanks: GGML's MMVQ ahead
+// of llmp.vecq.experts end to end at that encoding, shape and row count):
+// neither its Q8_1 preparation nor its GLU form takes it there.
+namespace {
+bool RoutedMeasuredIncumbent(const MatchContext& c, const ir::Node& q) {
+  return q.key == Prim(Op::kMatMulId) && c.view().MeasuredIncumbent(c.graph(), q);
+}
+}  // namespace
+
 // vecq_glu: a quantized GLU of decode rows (llmp.vecq's GLU form: dense
 // gate and up of one type and shape, or routed experts' without scales),
 // for vecq_inputs (round 1) to prepare its input.
@@ -3379,6 +3389,8 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
   // The fused GLU encodes default products. Numerical authority for an input
   // preparation cannot erase a separate requested accumulation or recipe seal.
   if (!default_product(gn) || !default_product(un)) return std::nullopt;
+  if (routed && (RoutedMeasuredIncumbent(c, gn) || RoutedMeasuredIncumbent(c, un)))
+    return std::nullopt;
   if (gn.src[1] != un.src[1] || (routed && gn.src[2] != un.src[2]) ||
       !(c.tensor(gn.src[0]).format == c.tensor(un.src[0]).format)) {
     return std::nullopt;
@@ -3424,6 +3436,8 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
         const NodeId rpg = Made(c, rgl.src[0]);
         const NodeId rpu = Made(c, rgl.src[1]);
         if (!Is(c, rpg, Op::kMatMulId) || !Is(c, rpu, Op::kMatMulId)) return std::nullopt;
+        if (RoutedMeasuredIncumbent(c, c.node(rpg)) || RoutedMeasuredIncumbent(c, c.node(rpu)))
+          return std::nullopt;
         const ir::MoeExpertsParams rp{
             .glu = rgl.Params<ir::GluParams>(),
             .hidden = static_cast<std::uint32_t>(c.tensor(c.node(rpg).out[0]).ne(0))};
@@ -3744,7 +3758,8 @@ std::optional<Match> VecQInputsMatch(const MatchContext& c, NodeId anchor) {
     if (input(q) != x) return false;
     const TensorId w = q.src[0];
     return c.producer(w).key == Prim(Op::kWeight) &&
-           c.tensor(w).format.layout == format::Layout::kGgmlBlocks;
+           c.tensor(w).format.layout == format::Layout::kGgmlBlocks &&
+           !RoutedMeasuredIncumbent(c, q);
   };
   if (!takes(p)) {
     return std::nullopt;

@@ -455,17 +455,24 @@ std::optional<std::uint32_t> DeviceRank(const CapabilityQuery& query,
                                         std::span<const DeviceMeasuredRank> table,
                                         std::uint32_t version) {
   const auto weight = std::ranges::find(query.operands, 0, &OperandFormat::operand);
+  // A routed product's weight stacks its experts (ne[2]) and its input b is
+  // [k, slots, rows] (ShapeOfNode's kMatMulId); every other ranked operation
+  // is two-dimensional.
+  const bool routed = query.op == ir::Primitive(ir::Op::kMatMulId);
   if (weight == query.operands.end() || weight->ne[0] != query.k || weight->ne[1] != query.n ||
-      weight->ne[2] != 1 || weight->ne[3] != 1)
+      (!routed && weight->ne[2] != 1) || weight->ne[3] != 1)
     return {};
   const auto input = std::ranges::find(query.operands, 1, &OperandFormat::operand);
   if (input == query.operands.end()) return {};
   if (query.op == ir::Primitive(ir::Op::kMatMul) &&
       (input->ne[0] != query.k || input->ne[1] != query.rows))
     return {};
+  if (routed && (input->ne[0] != query.k || input->ne[2] != query.rows || input->ne[3] != 1))
+    return {};
   if (query.op == ir::Primitive(ir::Op::kGetRows) && input->ne[0] != query.rows) return {};
-  for (const auto& operand : query.operands)
-    if (operand.ne[2] != 1 || operand.ne[3] != 1) return {};
+  if (!routed)
+    for (const auto& operand : query.operands)
+      if (operand.ne[2] != 1 || operand.ne[3] != 1) return {};
   for (const auto& record : table) {
     if (record.implementation == implementation && record.version == version &&
         record.op == query.op && record.device_class == query.device_class &&

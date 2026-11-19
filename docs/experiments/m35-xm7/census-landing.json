@@ -1,0 +1,85 @@
+{
+ "format": "llmp-xm7-opcensus/1",
+ "method": "census.sh (nsys, m35-xm3 client, 4 slots, 48 tokens, C1/C2[/C4]) on A (this tree) and B (refbuild 86e906c4), runs alternated A1 B1 B2 A2; opcensus.py: per run, ms a decode step of the kernels whose names differ between the arms plus activation quantization (quantize_q8_1, llmp q8_1 preparation)",
+ "ornith": {
+  "host": "spark",
+  "job": "xm7-census-a",
+  "artifact": "0c39b91b",
+  "tags": {
+   "c1-gen": {
+    "op_ms": {
+     "A1": 0.598,
+     "A2": 0.615,
+     "B1": 0.592,
+     "B2": 0.618
+    },
+    "kernels": [
+     "quantize_q8_1"
+    ]
+   },
+   "c2-gen": {
+    "op_ms": {
+     "A1": 6.288,
+     "A2": 6.335,
+     "B1": 6.605,
+     "B2": 6.61
+    },
+    "kernels": [
+     "llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)12, (int)2, (int)4, (int)1, (bool)0, (bool)1>",
+     "llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)12, (int)2, (int)4, (int)1, (bool)1, (bool)1>",
+     "mul_mat_vec_q_moe<(ggml_type)12, (int)2, (bool)0>",
+     "quantize_q8_1",
+     "unary_gated_op_kernel<&op_silu, float>"
+    ]
+   },
+   "c4-gen": {
+    "op_ms": {
+     "A1": 9.529,
+     "A2": 9.533,
+     "B1": 10.313,
+     "B2": 10.357
+    },
+    "kernels": [
+     "llmp::kernels::ggml::<unnamed>::GroupedStores",
+     "llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)12, (int)2, (int)4, (int)1, (bool)0, (bool)1>",
+     "llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)12, (int)2, (int)4, (int)1, (bool)1, (bool)1>",
+     "mul_mat_vec_q_moe<(ggml_type)12, (int)2, (bool)0>",
+     "quantize_mmq_q8_1<(mmq_q8_1_ds_layout)1, (bool)0>",
+     "quantize_q8_1"
+    ]
+   }
+  }
+ },
+ "mistral4mx": {
+  "host": "spark-b",
+  "job": "xm7-census-b",
+  "artifact": "017caadc",
+  "tags": {
+   "c1-gen": {
+    "op_ms": {
+     "A1": 0.198,
+     "A2": 0.19,
+     "B1": 0.194,
+     "B2": 0.192
+    },
+    "kernels": [
+     "k_get_rows<(int)32, (int)1, &dequantize_q8_0, float>",
+     "quantize_q8_1"
+    ]
+   },
+   "c2-gen": {
+    "op_ms": {
+     "A1": 6.449,
+     "A2": 6.373,
+     "B1": 7.023,
+     "B2": 6.995
+    },
+    "kernels": [
+     "llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)13, (int)2, (int)4, (int)1, (bool)0, (bool)1>",
+     "mul_mat_vec_q_moe<(ggml_type)13, (int)2, (bool)0>",
+     "quantize_q8_1"
+    ]
+   }
+  }
+ }
+}

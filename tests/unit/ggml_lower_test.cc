@@ -1012,6 +1012,70 @@ TEST(GgmlLowerTest, MeasuredRanksPlanMmvqProductsAndSeparateGlus) {
   }
 }
 
+// A device rank row for a routed product (measured_ranks.h
+// MeasuredRoutedMmvqRanks' form: ggml.mul_mat_id.mmvq first at an encoding,
+// weight shape and row band) keeps that product, and the GLU of a pair of
+// them, on GGML's MMVQ: no Q8_1 preparation takes them there. Another
+// shape or row count keeps llmp.vecq.experts(_glu).
+TEST(GgmlLowerTest, RoutedMmvqRankRowsKeepMeasuredProductsUnprepared) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  auto ranks = kg::MeasuredRanks();
+  ranks.records.push_back({.device_class = "sm_121",
+                           .device_model = "NVIDIA GB10",
+                           .arch = 121,
+                           .multiprocessors = 48,
+                           .op = ir::Primitive(ir::Op::kMatMulId),
+                           .encoding = Encoding::kQ4_K,
+                           .layout = Layout::kGgmlBlocks,
+                           .rows_min = 2,
+                           .rows_max = 4,
+                           .k = 256,
+                           .n = 64,
+                           .implementation = "ggml.mul_mat_id.mmvq",
+                           .rank = 0});
+  const auto registry =
+      std::move(ex::Registry::Create(kg::PlanningImplementations(), std::move(ranks)).value());
+  for (const std::uint32_t rows : {2U, 4U, 5U}) {
+    for (const std::uint64_t n : {64U, 128U}) {
+      for (const bool glu : {false, true}) {
+        SCOPED_TRACE(std::format("rows {} n {} glu {}", rows, n, glu));
+        ir::Builder b;
+        b.SetComponent(1);
+        const llmp::format::TensorFormat expert{.encoding = Encoding::kQ4_K,
+                                                .layout = Layout::kGgmlBlocks,
+                                                .shape = ir::ShapeOf({256, n, 4})};
+        const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({256, rows})));
+        const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, rows})));
+        const auto xr = b.Reshape(x, ir::ShapeOf({256, 1, rows}));
+        const auto gate = b.Weight(expert, {.component = 1, .role = 0});
+        if (glu) {
+          const auto up = b.Weight(expert, {.component = 1, .role = 1});
+          b.Output(b.Glu(b.MatMulId(gate, xr, ids), b.MatMulId(up, xr, ids),
+                         {.kind = ir::GluKind::kSwiGlu}));
+        } else {
+          b.Output(b.MatMulId(gate, xr, ids));
+        }
+        auto graph = std::move(b).Finish();
+        ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+        pl::Policy policy;
+        policy.numerical_candidates = {pl::NumericalChange::kQ8VectorReduction};
+        auto plan = pl::Plan(graph->Clone(), registry, MeasuredGb10(), policy);
+        ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+        std::size_t mmvq = 0, vecq = 0;
+        for (const auto& step : plan->steps) {
+          const auto& name = registry.at(step.implementation).name;
+          mmvq += name == "ggml.mul_mat_id.mmvq";
+          vecq += name == "llmp.vecq.experts" || name == "llmp.vecq.experts_glu";
+        }
+        const bool measured = rows <= 4 && n == 64;
+        EXPECT_EQ(mmvq, measured ? (glu ? 2U : 1U) : 0U);
+        EXPECT_EQ(vecq, measured ? 0U : 1U);
+      }
+    }
+  }
+}
+
 TEST(GgmlLowerTest, OrdinaryWideVectorRoutingKeepsRoutedSiblingAndGroupedProducts) {
   using llmp::format::Encoding;
   using llmp::format::Layout;

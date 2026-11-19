@@ -197,6 +197,11 @@ class SelectionView {
   void Inspect(const ir::Graph& graph, const ir::Node& node, const QueryInspector& inspect) const;
   void Inspect(const ir::Graph& graph, const ir::Node& node, ir::OpKey key,
                const QueryInspector& inspect, bool automatic_fusion = false) const;
+  // Whether the node, as it stands, selects first an implementation the
+  // device's measured rank rows name (execution::DeviceRank, e.g.
+  // measured_ranks.h's routed MMVQ cells): a rewrite that would move the
+  // node to another implementation leaves it where a measurement put it.
+  bool MeasuredIncumbent(const ir::Graph& graph, const ir::Node& node) const;
   QueryShape Shape(const ir::Graph& graph, const ir::Node& node, ir::OpKey key) const;
   ir::ProductArithmetic IncumbentArithmetic(const ir::Graph& graph, const ir::Node& node) const;
   // A compound GLU changes two independent product contracts. Its operands

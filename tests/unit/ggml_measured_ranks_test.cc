@@ -33,6 +33,9 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
   ASSERT_GE(data.records.size(), 2U);
   for (const auto& record : data.records) {
     SCOPED_TRACE(record.implementation);
+    // Routed rows (stacked experts, [k, slots, rows] inputs): their own test
+    // below, RoutedMmvqCellsMatchOnlyTheirShapeRowsAndDevice.
+    if (record.op == ir::Primitive(ir::Op::kMatMulId)) continue;
     const bool product = record.op == ir::Primitive(ir::Op::kMatMul);
     std::array operands{
         ex::OperandFormat{.operand = 0,
@@ -246,6 +249,46 @@ TEST(GgmlMeasuredRanksTest, Rtx3080TiMmvqBandsMatchOnlyItsFacts) {
       query.multiprocessors = 82;
       EXPECT_FALSE(ex::DeviceRank(query, "ggml.mul_mat.mmvq", ranks).has_value()) << rows;
     }
+  }
+}
+
+// XM7's routed MMVQ cells: a selected-expert product of the measured
+// encoding and weight shape (experts stacked in ne[2]) ranks GGML's routed
+// MMVQ first at the measured rows on the GB10 only; another shape, row count
+// or device has no row (llmp.vecq.experts keeps it where evidence grants).
+TEST(GgmlMeasuredRanksTest, RoutedMmvqCellsMatchOnlyTheirShapeRowsAndDevice) {
+  const auto ranks = llmp::kernels::ggml::MeasuredRanks().records;
+  const auto rank = [&](std::uint64_t k, std::uint64_t n, std::uint64_t rows, std::uint32_t arch) {
+    const std::array operands{ex::OperandFormat{.operand = 0,
+                                                .encoding = Encoding::kQ4_K,
+                                                .layout = Layout::kGgmlBlocks,
+                                                .ne = {k, n, 128, 1}},
+                              ex::OperandFormat{.operand = 1,
+                                                .encoding = Encoding::kF32,
+                                                .layout = Layout::kDense,
+                                                .ne = {k, 1, rows, 1}},
+                              ex::OperandFormat{.operand = 2,
+                                                .encoding = Encoding::kI32,
+                                                .layout = Layout::kDense,
+                                                .ne = {8, rows, 1, 1}}};
+    const ex::CapabilityQuery query{
+        .op = ir::Primitive(ir::Op::kMatMulId),
+        .operands = operands,
+        .rows = rows,
+        .k = k,
+        .n = n,
+        .arch = arch,
+        .device_class = arch == 121 ? "sm_121" : "sm_86",
+        .device_model = arch == 121 ? "NVIDIA GB10" : "NVIDIA GeForce RTX 3080 Ti",
+        .multiprocessors = arch == 121 ? 48U : 80U};
+    return ex::DeviceRank(query, "ggml.mul_mat_id.mmvq", ranks);
+  };
+  for (const std::uint64_t rows : {1U, 2U, 5U, 8U, 9U}) {
+    SCOPED_TRACE(rows);
+    EXPECT_EQ(rank(2816, 1408, rows, 121).has_value(), rows >= 2 && rows <= 8);
+    EXPECT_FALSE(rank(4096, 4096, rows, 121).has_value());  // Mistral Small 4's gate_up
+    EXPECT_FALSE(rank(2048, 512, rows, 121).has_value());   // Ornith's gate, up
+    EXPECT_FALSE(rank(2816, 1408, rows, 86).has_value());
   }
 }
 

@@ -1,0 +1,15 @@
+{
+  "slice": "XM7 (review round 1)",
+  "written": "2026-11-19, after the adversarial review and before any timed run of the landing tree",
+  "why": "prereg-speed.json's A arm granted rows 1-8 and Q5_1; the record that lands grants Q4_K and Q5_K at rows 2-8 only, which was never timed, and Gemma 4 26B's Q4_K gate_up and Mistral Small 4 MXFP4_MOE's Q5_K down were not timed on it.",
+  "arms": "A: this tree rebased on main 86e906c4 (record product.selected_block32_q8: Q4_K, Q5_K, rows 2-8), spark-native llmp-runtime; B: tools/refbuild of main 86e906c4, spark-native, the same host",
+  "affected_checkpoints": "every approved GGUF whose routed experts store Q4_K or Q5_K (artifact index expert_arrays, both Sparks): Mistral Small 4 UD-Q4_K_XL 95ca772e (gate_up Q4_K x35, Q5_K x1; down Q5_K x32, Q6_K x4), Mistral Small 4 MXFP4_MOE 017caadc (gate_up MXFP4 x35, Q5_K x1; down Q5_K x32, Q6_K x4), Ornith-1.5-35B-A3B Q4_K_M 0c39b91b (gate/up Q4_K x40; down Q4_K x20, Q6_K x20), Gemma 4 26B-A4B UD-Q4_K_M 8e1aed2b (gate_up Q4_K x30; down Q5_1 x29, Q8_0 x1)",
+  "method": "ab.sh under spark-job --gpu (nothing else in the job), 3 alternated pairs a configuration (A B, B A, A B), page cache of the artifact dropped before every server start; m35-xm3/client.py, 512-token random prompts, greedy, 96 tokens, ignore_eos. Mistral (spark-b) and Ornith (spark): 8 slots, cells 1,2,4,8. Gemma 26B (spark): (a) its default serving envelope, 4 slots, no drafter (history-copy drafts, history_rows 7, its default for greedy), cells 1,2,4; (b) 4 slots with its assistant drafter (92337d4e, the profile's gemma4-assistant), cells 1,2,4; (c) 8 slots, no drafter, cells 1,2,4,8.",
+  "rule": "Per configuration and cell, speedup = B median / A median of ms a generated token. Win: >= 1.05 with A's 3-run range below B's; or a smaller gain with A's range entirely below B's (non-overlapping, 3 runs an arm). Paper cut (judgement): the routed products' own time (census.sh, case-insensitive routed regex, on both arms) >= 1.05x faster at that cell and no e2e cell slower than B beyond B's range. Failed cell: A's median above B's maximum.",
+  "decision_tree": {
+    "every cell of every configuration wins or is a paper cut": "land as measured",
+    "a configuration's cells neither win nor fail (overlapping ranges, no census win)": "the feature must not run there: add a generic measured selection keyed by (device, encoding, routed weight shape, rows) that ranks ggml.mul_mat_id.mmvq first for those cells, data-driven like MeasuredMmvqRanks; rerun this A/B for every changed configuration",
+    "a failed cell": "the same selection for that (encoding, shape, rows); rerun",
+    "Ornith C2 (1.018, overlapping in round 0)": "take census.sh on both arms at C2; a routed-product gain >= 1.05 with no e2e regression keeps it as a paper cut; otherwise the selection above keeps C2's rows on MMVQ"
+  }
+}

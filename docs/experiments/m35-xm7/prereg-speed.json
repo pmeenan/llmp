@@ -1,0 +1,13 @@
+{
+  "slice": "XM7",
+  "written": "2026-11-19, after prereg-quality.json and before any timed run of the change",
+  "arms": "A: this tree's spark-native llmp-runtime (the selected_block32_q8 record for Q4_K, Q5_K, Q5_1 at rows 1-8); B: main's refbuild of 901783a3, spark-native, the same host",
+  "method": "ab.sh under spark-job --gpu (nothing else in the job): per model 3 alternated pairs (A B, B A, A B), each a fresh server with 8 slots and an 8,192-token context after the artifact's pages are dropped (POSIX_FADV_DONTNEED); m35-xm3/client.py cells C1, C2, C4, C8 (512-token random prompts, greedy, 96 tokens, ignore_eos), ms a decode step = (T_gen - T_ttft) / 95 of the measured round",
+  "models": {"mistral4": "95ca772e on spark-b", "gemma26": "8e1aed2b on spark", "ornith": "0c39b91b on spark"},
+  "rule": "A speed-only feature (owner 2026-11-15): per model and cell, the speedup is B's median / A's median. A cell wins at >= 1.05 with A's 3-run range below B's. A cell between 1.0 and 1.05 is accepted only by the paper-cut rule: the routed products' own time (m35-xm7/census.sh on A against main's census, ms a step) >= 1.05x faster at that cell and the cell not slower than B beyond B's own range. A cell slower than B by more than B's range is a failed cell.",
+  "decision_tree": {
+    "every cell wins or is a paper cut": "land the record as measured; record the table in README.md",
+    "a failed cell Cn on a model": "add kMatMulId rows to MeasuredMmvqRanks (ggml.mul_mat_id.mmvq first) for that model's newly granted encodings at row n (and the band up to 8 when every larger measured cell of that model also misses 1.05), then rerun the A/B for the affected models and cells; the band rule applies to every model storing that encoding",
+    "C1 misses on every model": "rows 1 go back to MMVQ by the same rank rows; the record still grants the measured rows (quality is separate from speed)"
+  }
+}

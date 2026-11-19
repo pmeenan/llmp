@@ -1,0 +1,26 @@
+{
+  "slice": "XM7",
+  "written": "2026-11-19, before any reference or native dump of this gate",
+  "change": "q8_vector_reduction at the routed (selected-expert) products of Q4_K, Q5_K and Q5_1 weights: the vecq_inputs pattern prepares the activations as Q8_1 rows once and llmp.vecq.experts(_glu) reads them, in place of ggml.mul_mat_id.mmvq (which also quantizes the activations to Q8_1, per (token, slot) pair). Granted by a new product.selected_block32_q8 record, rows 1 to 8, GB10 (sm_121, 48 SMs) only.",
+  "models": {
+    "mistral4": "unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721 UD-Q4_K_XL (routed gate/up Q4_K in 35 layers and Q5_K in 1; down Q5_K in 32 and Q6_K in 4), artifact 95ca772e, spark-b",
+    "gemma26": "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48 UD-Q4_K_M (routed gate_up Q4_K in 30 layers; down Q5_1 in 29 and Q8_0 in 1), artifact 8e1aed2b, spark",
+    "ornith": "ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612 Q4_K_M (qwen35moe; routed gate and up Q4_K in 40 layers; down Q4_K in 20 and Q6_K in 20), artifact 0c39b91b, spark"
+  },
+  "prompts": "qgate.sh prompts: two documents a model, each BOS where the GGUF adds one, the model's own turn wrapper (qgate.sh), then 1,024 corpus IDs (m3-reference-corpus.txt [0,1024) and [2048,3072) through the GGUF's llama-tokenize); only the 2,048 text rows are scored (RE-056; turn_rows.py)",
+  "reference": "llama.cpp, images.json `llamacpp` (the pinned image), llamacpp_logits on the same GGUF, six geometries: 512 (governing), b1, b4, b8, b64 (n-batch = n-ubatch), faoff (512 rows, flash attention off). b1 and b4 run llama.cpp's own MMVQ with Q8_1 activations at those rows.",
+  "bounds_rule": "D3b's rule as m35-ringw/qgate-gemma.sh, from the 30 ordered pairs of the six reference geometries, computed and committed to bounds-MODEL.json before any native dump: near_tie 0.5; max_hard_mismatches = max(1, 3 x worst hard); max_abs_ppl_delta_pct = max(2.0, 2 x worst |PPL change|); max_mean_abs_nll_diff = ceil(1.25 x worst mean |dNLL|, 3 digits). Bounds files are never rewritten.",
+  "native": "llmp-runtime of this tree with the new record (its digest literal provisional; the landing tree differs only in that literal), one slot, F16 K/V, context 4,096, prefill chunks of 1, 2, 3, 4, 5, 6, 7 and 8 rows (the rows the record grants), each a fresh server; plus main's refbuild (901783a3) at chunks 1, 4 and 8 as the control (not gated). qgate.sh plans MODEL RT 4 records which routed recipes each arm's 4-row plan selects (candidate: llmp.vecq.experts; main: ggml.mul_mat_id).",
+  "gate": "Every candidate chunk of every model passes logits.py compare against reference-512 within bounds-MODEL.json (targets 2,048, |PPL change|, mean |dNLL|, hard mismatches). The other five geometries are reported, not governing. Closer to the reference than main's control passes by rule 11 regardless of agreement with main.",
+  "decision_tree": {
+    "all pass": "write selected-q8-quality-evidence.json (dumps' and bounds' SHA-256, runtime SHA-256, per-chunk results), set the record's digest to it, and go on to the speed A/B (prereg-speed.json)",
+    "a chunk fails and main's control at that chunk also fails the same bound": "the reference geometry disagrees with any Q8_1 decode arithmetic: record both; rows where the candidate is no worse than main's control on every metric are kept, documented as such; no bound is changed",
+    "a chunk fails and main's control passes": "that row (and, for a model-specific failure, that model's encodings) is left out of the record; if an encoding fails on any model it is not granted at all; record the numbers and the open item",
+    "plans show the candidate not selecting llmp.vecq.experts": "the gate measured nothing: fix the admission or report the blocker before any record"
+  },
+  "amendment_1": {
+    "written": "2026-11-19, after mistral4's first candidate dump (chunk 1) and before any other native run on Mistral",
+    "finding": "the mistral4 reference ran llama.cpp on the GGUF as published, whose metadata makes llama.cpp compute mscale^2 attention, not Mistral's arithmetic (m35-f8-mistral-small-4 README 1b; F8 gates against the `mistral` metadata arm). The first candidate dump differed from it by PPL -18.7% and mean |dNLL| 0.69, the size of that known difference, so it measured the reference's arithmetic, not the change.",
+    "change": "Mistral's governing reference is model key mistral4-arm: the same six geometries and bounds rule on F8's metadata arm (shard 1 with yarn_log_multiplier 0 and attn_factor 0.6733086, prereg-addendum-20261116.json). bounds-mistral4.json (the published arm) stays as written and governs nothing; its one native dump is recorded, not gated."
+  }
+}

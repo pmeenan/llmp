@@ -299,6 +299,14 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
 - [ ] **XM7 routed-expert GEMV bandwidth**: MoE decode at 1-8 tokens reaches measured
       DRAM bandwidth per format (GGUF K/IQ, MXFP4, NVFP4, EXL3, AWQ/GPTQ): expert-major
       reads, coalesced scales, shared-expert fusion. Builds on F7e.
+      *In progress 2026-11-19* ([README](experiments/m35-xm7/README.md)): one-token routed
+      products run at 203-218 GB/s (EXL3 149, compute-bound, at ExLlamaV3 parity); the gap was
+      K-quants at 2-8 tokens, where GGML's `mul_mat_vec_q_moe` read per (token, slot). Done:
+      selected-expert Q8_1 evidence for Q4_K/Q5_K at rows 2-8, quality-gated against llama.cpp
+      (Mistral Small 4 UD-Q4_K_XL C2/C4/C8 1.06/1.12/1.22x, MXFP4_MOE 1.02-1.07x, Ornith
+      1.02-1.04x disjoint), and measured per-shape routed rank cells that keep Gemma 4 26B's Q4_K
+      gate_up on MMVQ (no win). Open: EXL3 shared-expert one-expert coop launch (D2f-2c),
+      expert-major reads for MXFP4/NVFP4/AWQ/GPTQ.
 - [ ] **XM8 W4A8 int8-activation GEMV (per-alias opt-in)**: 4-bit weights with int8
       activations through dp4a/IMMA for decode products, as a lossy per-alias mode that is
       off by default (D-108). Quality is gated against truth; it runs only where it wins.

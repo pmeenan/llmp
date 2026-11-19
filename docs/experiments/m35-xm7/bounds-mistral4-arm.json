@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "XM7 selected-expert Q8_1 gate, mistral4-arm, turn format, from llama.cpp's self-variance before any native run (prereg-quality.json, D3b's rule over the 30 ordered pairs of its 6 geometries): worst hard mismatches 28, worst mean |dNLL| 0.10432, worst |PPL change| 1.1355%.",
+ "bounds": {
+  "expected_targets": 2048,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 84,
+  "max_abs_ppl_delta_pct": 2.2711,
+  "max_mean_abs_nll_diff": 0.131
+ }
+}

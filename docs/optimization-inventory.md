@@ -1971,3 +1971,19 @@ plus 1,242 graph replays. The gain is the host launch stage: Qwen2.5 0.5B
 (its kernels dominate), no cell slower. Routed, cooperative MoE, grouped and
 reconstruction calls stay eager, so Mistral Small 4 EXL3 is unchanged: the
 open piece for it ([report](experiments/m35-xm3b/README.md)).
+
+### Selected-expert Q8_1 products for K-quants at 2-8 rows — 2026-11-19 (XM7)
+
+Routed Q4_K/Q5_K products at 2-8 rows read each expert once through `llmp.vecq.experts(_glu)`
+(Q8_1 activations, the arithmetic class of GGML's MMVQ), where `mul_mat_vec_q_moe` reads per
+(token, slot) (2.1x the C1 time at C2, 4.1x at C4 on the census). Measured on GB10 against main
+(3 alternated pairs): Mistral Small 4 UD-Q4_K_XL 1.06x / 1.12x / 1.22x at C2 / C4 / C8; MXFP4_MOE
+(its Q5_K down and one Q5_K gate_up layer) 1.02x / 1.045x / 1.07x, its C2 a paper cut (the Q5_K products 1.09x on the
+census); Ornith Q4_K 1.02-1.04x with disjoint ranges (operator 1.05x at C2, 1.08x at C4); C1
+unchanged (row 1 not granted). Gemma 4 26B's Q4_K gate_up (2816 x 1408) showed no win beyond its
+bimodal step times (the assistant's C2 swings 0.84-0.85x even with main's own plans), so a measured routed rank cell
+(`MeasuredRoutedMmvqRanks`: device, encoding, weight shape, rows) keeps it on MMVQ. Limit: the
+selection is opt-out (a routed Q4_K/Q5_K product takes vecq at 2-8 rows unless a rank cell
+names MMVQ), so a new checkpoint's routed K-quant shapes need their own A/B (Gemma 4 26B
+MXFP4_MOE's one Q5_K gate_up layer, not approved, is untimed). Details:
+[XM7](experiments/m35-xm7/README.md).
