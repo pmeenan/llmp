@@ -1,0 +1,25 @@
+{
+  "slice": "XM8",
+  "written": "2026-11-19, before the census run (no XM8 measurement exists yet)",
+  "question": "Is there a served 4-bit format whose decode products at 1-8 rows on the GB10 could run >= 1.05x faster end to end with int8 activations (dp4a/IMMA) instead of the F16/BF16/F32 activations they use today?",
+  "scope": {
+    "in": "4-bit formats whose decode products take floating-point activations today: affine (AWQ, GPTQ, GPTQ act-order, compressed-tensors W4A16, MLX groups of 64 and 32) through llmp.decode.vector(_glu).affine.split, and NVFP4 weight-only (W4A16) through the NVFP4 vector/GEMM decode paths",
+    "out_already_int8": "GGUF K-quants, legacy quants, IQ types and MXFP4 decode products already quantize activations to Q8_1 (GGML MMVQ, llmp.vecq; XM7): they are W4A8 today",
+    "out_not_integer_weights": "EXL3: the trellis decodes weights to F16 values, not 4-bit integers, so dp4a/IMMA would need a second lossy weight quantization; its products are compute-bound in the trellis decode itself (XM7: 149 GB/s, at ExLlamaV3 parity), which int8 activations do not shorten",
+    "out_w4a4": "NVFP4 checkpoints that declare FP4 activations already run W4A4 (FP8P/F7d)"
+  },
+  "method": "llmp_decode_templates (cross preset, tools/cross-run, spark-job --gpu, nothing else in the job): --case affine_decode --only llama|qwen27|q38 (every affine format at rows 1, 2, 4, 8, 16) and --case nvfp4_dense --rows 1|2|4|8; the production candidate is the shape's own choice ('.rows' for affine; the device's choice for NVFP4). GB/s = stored weight bytes / median time.",
+  "streaming_rate": "240 GB/s (GB10 GPU streaming reads 240-243 GB/s, docs/experiments/host-vmm-diagnosis)",
+  "bounds": {
+    "attainable_rate": "220 GB/s: the best measured 4-bit decode product rate on the GB10 (vLLM Marlin W4A16 217-228 GB/s, m35-f11-3; XM7 routed products 203-218 GB/s). A W4A8 kernel is assumed to reach it at every row count 1-8 (generous upper bound: no measured W4A8 kernel exists here)",
+    "product_ceiling": "for each served shape and row count r: ceiling(r) = t_production(r) / (bytes / 220 GB/s), floored at 1",
+    "activation_attributable": "only the part of a product's time that grows with rows can be removed by cheaper activation arithmetic: ceiling_act(r) = t_production(r) / max(t_production(1), bytes / 220 GB/s)",
+    "end_to_end_ceiling": "byte-weighted over a model's decode linears at row r: G(r) = sum t_production / sum max(t_production(1), bytes/220 GB/s); E(r) = 1 / ((1 - s) + s / G(r)) with s = 1.0 (upper bound: the whole decode step is counted as product time, so E = G)",
+    "target_rule": "a format is a target when E(r) >= 1.05 at some r in {1, 2, 4, 8} for at least one served model's shapes"
+  },
+  "decision_tree": {
+    "no format reaches E >= 1.05": "stop: record the census as a measured negative result in docs/experiments/m35-xm8/README.md and plan.md XM8 (no per-alias key, no kernel); name what would change the answer (larger row counts, a GPU with lower bandwidth/compute ratio)",
+    "a format reaches E >= 1.05 only through a gap present at row 1 too": "not a W4A8 target (the gap is the W4A16 kernel's grid or occupancy, not activation arithmetic): hand it on as a W4A16 kernel item and stop XM8 as above",
+    "a format reaches E >= 1.05 through row growth": "build the per-alias mode for that format: kernel, measured-rank selection, quality against an FP32 forward of the same weights (bounds from that reference's own spread, written in a second prereg before the run), speed A/B 3 alternated pairs a cell C1/C2/C4/C8 against the main refbuild; it runs only where it wins >= 1.05x"
+  }
+}

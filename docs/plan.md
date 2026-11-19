@@ -310,6 +310,14 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
 - [ ] **XM8 W4A8 int8-activation GEMV (per-alias opt-in)**: 4-bit weights with int8
       activations through dp4a/IMMA for decode products, as a lossy per-alias mode that is
       off by default (D-108). Quality is gated against truth; it runs only where it wins.
+      *Census (2026-11-19, [report](experiments/m35-xm8/README.md)):* one-row products run at
+      221-247 GB/s in every format, but from 2 rows NVFP4's vector and tile decode kernels fall
+      to 107-183 GB/s (Llama 70B linears byte-weighted 1.10x / 1.75x / 2.19x above their floor at
+      2 / 4 / 8 rows), and affine at 8 rows (AWQ 1.23x, act-order GPTQ 1.38x, MLX g32 from 4
+      rows). Target: NVFP4 W4A8 (dp4a on its codes, which are integers times 2). Not yet built:
+      it waits for F7f's NVFP4 template work. Affine's gap is its two-F16-part input (two mma
+      columns a row). A one-part F16 input mode closes it with less error than int8, so it is
+      not a W4A8 item.
 - [ ] **XM9 prefill mixed into decode waves**: a request's prefill chunk joins the
       running decode wave (chunked-prefill piggybacking) where whole-run throughput
       measures higher, under the starvation bound (D-102). It lives in the shared
