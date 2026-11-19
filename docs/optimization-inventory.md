@@ -1883,3 +1883,20 @@ ran decomposed in every layer. The device test passes on sm_86 and GB10 at NMSE 
 1.32x at 1,024, 2.51x at 3,072 and 3.61x at 7,680. Decode gains 1.07x, 1.18x, 1.44x and 1.99x, so
 decode at 7,680 goes from 18-19 to 39-40 tok/s. The quality gate is unchanged. The 256-token
 prefill cell is below 1.05x but has disjoint ranges. [Report](experiments/m35-mla320/README.md)
+
+### Prefill chunks mixed into decode waves — 2026-11-18 (XM9)
+
+Running an arriving request's prompt chunks in the same step as the decoding
+requests' rows (vLLM/SGLang-style mixed batches; `Llm::RunCausalWave`) is
+measured, not adopted ([report](experiments/m35-xm9/README.md)). A mixed
+step saves at most one decode wave per chunk, D(G), against a compute-bound
+chunk, P(R): at the GB10's default chunks that bounds the whole-run gain to a
+few percent, and on Qwen3.8-27B the riding rows cost more than the wave they
+replace (open loop 0.991-0.997x in every cell). Gemma 4 26B-A4B's 1,024-row
+chunk was neutral at C2 (1.001-1.008x, within noise) and slower at C4 (0.895x
+at 1K, 0.972x at 250, 0.988x at 8K); a closed-loop 1.044x at C2 8K did not
+reproduce. It buys decode-stall latency (the
+longest gap fell from 5.6-8.7 s to one chunk), which rule 11 ranks below
+throughput. Revisit where chunks are small next to wide decode waves or
+prefill is cheap relative to decode (sm_86), with a measured-cost policy
+through `execution::SpeedPolicy`.

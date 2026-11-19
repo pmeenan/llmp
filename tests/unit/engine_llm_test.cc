@@ -166,6 +166,73 @@ TEST_F(EngineLlmTest, MixedCausalWaveRunsSpeculativeVerificationWithPrefill) {
   Close();
 }
 
+// A mixed causal wave of a prompt chunk, a speculative unit (its history
+// proposes a draft) and a non-speculative one (it proposes none, so it takes
+// a device greedy segment): the wave's non-speculative outcome reads its
+// 4-byte device token, not a logits row.
+TEST_F(EngineLlmTest, MixedCausalWaveMapsNonSpeculativeDeviceGreedyBesideSpeculativeUnit) {
+  using Wave = llmp::execution::AdaptiveWaveMode;
+  wave_mode_.emplace(Wave::Costs{}, Wave::Force::kSpeculative);
+  native_outputs_ = true;
+  mixed_causal_ = true;
+  slot_count_ = 3;
+  StartHistoryOnly();
+  EXPECT_TRUE(llm_->supports_causal_waves());
+  std::vector<std::int32_t> matching;
+  for (std::int32_t q = 0; q < 40; ++q) matching.push_back(10 + q % 4);
+  const std::vector<std::int32_t> unique{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const std::array<const std::vector<std::int32_t>*, 2> originals{&matching, &unique};
+  Open({&BranchAt(0), &BranchAt(1), &BranchAt(2)});
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*originals[i], 0, head, reused));
+    options[i].max_tokens = 8;
+    options[i].stop = false;
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  const auto incoming = Prompt(5, 9);
+  auto prompt = BranchAt(2).BeginPrompt(incoming);
+  ASSERT_TRUE(prompt) << Failed(prompt).value_or("");
+  while (!(*prompt)->done()) {
+    const auto next = (*prompt)->NextUnit();
+    ASSERT_TRUE(next) << Failed(next).value_or("");
+    if (next->phase == rt::Llm::PromptSession::Phase::kChunk) break;
+    ASSERT_TRUE((*prompt)->Advance());
+  }
+  const auto before_greedy = llm_->counts().greedy_tokens;
+  const auto before_spec = llm_->counts().speculative_units;
+  const std::array prompts{prompt->get()};
+  const std::array generations{sessions[0].get(), sessions[1].get()};
+  const std::array<rt::PrefillGoOn, 1> callbacks{};
+  ASSERT_TRUE(llm_->RunCausalWave(prompts, callbacks, generations));
+  EXPECT_GT(llm_->counts().speculative_units, before_spec)
+      << llm_->counts().joined_causal_steps << ' ' << llm_->counts().drafted << ' '
+      << llm_->counts().greedy_tokens;
+  EXPECT_GT(llm_->counts().greedy_tokens, before_greedy);
+  EXPECT_EQ(BranchAt(2).history(), incoming);
+  ASSERT_TRUE((*prompt)->done());
+  ASSERT_TRUE((*prompt)->Finish());
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->done());
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, CycleAfter(originals[i]->size(), 8)) << i;
+  }
+  Close();
+}
+
 TEST_F(EngineLlmTest, MixedCausalWaveFallsBackToPlainDecodeWhenAdaptiveModeSelectsPlain) {
   using Wave = llmp::execution::AdaptiveWaveMode;
   wave_mode_.emplace(Wave::Costs{}, Wave::Force::kPlain);

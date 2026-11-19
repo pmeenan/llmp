@@ -2486,11 +2486,16 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
 
     // 2. Non-speculative generations
     std::vector<std::size_t> non_spec_indices;
+    // Whether each one's segment returns its device-chosen token (4 bytes)
+    // rather than its logits row: decided here, read when its outcome maps
+    // back (`chosen` is empty until then).
+    std::vector<bool> non_spec_greedy;
     for (std::size_t i = 0; i < generations.size(); ++i) {
       if (!generations[i].step.speculative) {
         auto& g = generations[i];
         g.chosen.reset();
         const bool greedy = device_greedy_ && !PaddedHead() && GreedyWithoutRows(g);
+        non_spec_greedy.push_back(greedy);
         combined_pending.push_back({
             .slot = Slot(*g.branch),
             .stage = 0,
@@ -2593,14 +2598,19 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
         g.failed_prefix_valid = StateUsableFor(*g.branch);
         continue;
       }
-      if (g.chosen) {
+      if (non_spec_greedy[k]) {
         std::int32_t token = 0;
         if (outcome.outputs.size() != sizeof(token)) {
           g.result = Error("causal step returned no complete device token");
           continue;
         }
         std::memcpy(&token, outcome.outputs.data(), sizeof(token));
-        *g.chosen = token;
+        if (!execution::InVocabulary(token, tokenizer_ ? tokenizer_->size() : 0) ||
+            std::cmp_greater_equal(token, logit_width_)) {
+          g.result = Error("causal step returned an invalid device token");
+          continue;
+        }
+        g.chosen = token;
         ++counts_.greedy_tokens;
       } else {
         auto row = LogitsRow(outcome.outputs, 0);

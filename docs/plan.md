@@ -231,6 +231,24 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       running decode wave (chunked-prefill piggybacking) where whole-run throughput
       measures higher, under the starvation bound (D-102). It lives in the shared
       scheduler and is measured at C2/C4 with arrivals during decode.
+      *XM9-1 (2026-11-18, [report](experiments/m35-xm9/README.md)):* measured with
+      staggered arrivals (`tools/arrival_bench.py`, closed loop and open loop). Mixing
+      at the default chunks wins no cell. Open loop: Qwen3.8-27B Q4_K_M 0.991-0.997x in
+      all six cells; Gemma 4 26B-A4B 1.001x, 1.008x and 1.007x (C2 8K, 1K, 250; noise)
+      and 0.988x, 0.895x and 0.972x at C4 8K, 1K, 250. Closed loop's Gemma C2 8K 1.044x
+      did not reproduce. The default stays main's schedule; mixing is a diagnostic
+      (`LLMP_DIAGNOSTIC_MIXED_CAUSAL`), and it lowers the decoding streams' longest
+      stall (5.6-8.7 s at 8K to one chunk) but delays the arriving requests' first
+      tokens. Fixed: a non-speculative device-greedy unit beside a speculative one in a
+      mixed wave read its token as logits. Untimed: GLM-4.7-Flash Q8_0, Qwen2.5 EXL3 (it
+      never ran mixed; the probe refused context 16,384), Qwen3.8 Flash Next, and Qwen2.5
+      with real overlap. vLLM comparison not done (its harness needs sudo docker).
+      *Follow-up (owed only if a cell can win):* a measured-cost per-wave policy,
+      (P(R) + D(G)) / M(R, G) at least 1.05 through `execution::SpeedPolicy`, for small
+      prompt units beside wide decode waves, sm_86, or drafter verify waves. Production
+      scope: `mixed_causal` is model-wide today, it disables device sampling
+      (`Llm::DeviceSampled`) and changes Gemma 2/3's equal-prefill joins
+      (`wave_composer.cc` `Join`), so a policy must scope it to the mixed step.
 
 *Dependency refresh* (D-121: dependencies track latest and gate on quality;
 D1, D2 and T9 landed; details in the audit above):

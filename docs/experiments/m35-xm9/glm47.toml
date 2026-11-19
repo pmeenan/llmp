@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# glm-4.7-flash-q8_0
+[models.glm47]
+artifact = "090a892668098932e4159e3fd34795cf25e689d16bc57c4a153714ef9cd7fcbf"
+context = 16384
+max_slots = 4

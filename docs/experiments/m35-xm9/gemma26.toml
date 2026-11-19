@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# gemma26
+[models.gemma26]
+artifact = "8e1aed2b63d8dde0a4ae9a8ccb4c911f702110d648bc7d254c1faf9c8ef905c8"
+context = 16384
+max_slots = 4

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# ornith-1.5-35b-a3b-q4_k_m
+[models.ornith]
+artifact = "0c39b91bff172fa311a800b54e0829244e34bca8105facb3c9af9b5566233c2e"
+context = 16384
+max_slots = 4

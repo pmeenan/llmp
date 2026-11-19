@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# qwen2-fp16
+[models.qwen25]
+artifact = "2a061cb5a6460ddf6f65fc36fd2c6abae026944cb84d14de652773dfbb4077ff"
+context = 8192
+max_slots = 4

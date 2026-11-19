@@ -1,0 +1,19 @@
+{
+  "slice": "XM9 prefill mixed into decode waves (owner, 2026-11-18)",
+  "written": "2026-11-18, before any timed run",
+  "harness": "tools/arrival_bench.py: request k sent --gap 1.0 s after request k-1's first streamed token; greedy, streamed, max_tokens 256; cells C2/C4 x 8K-class (30000 chars; Qwen2.5 22000 chars, context 8192) and 1K-class (3700 chars) prompts; one warm-up pass then measured passes in each fresh runtime; arms alternate old,new,new,old in one exclusive job per model",
+  "metric_primary": "tok_s = completion tokens of every request / (first send to last [DONE]) per cell (whole-run wall throughput; owner 2026-11-16)",
+  "metrics_secondary": ["ttft_mean_s", "ttft_max_s", "stall_max_s (longest gap between a decoding stream's chunks)", "stalled_s (sum of gaps > 4x the stream's median)"],
+  "phase1": "descriptive: main's schedule (LLMP_DIAGNOSTIC_MIXED_CAUSAL=0) against every concurrent prompt unit mixed (=1) on dense (Qwen2.5-7B FP16, EXL3 4.0), MoE (Gemma 4 26B-A4B, GLM-4.7-Flash Q8_0) and hybrid/GDN (Qwen3.8-27B Q4_K_M, Qwen3.8 Flash Next GGUF) models",
+  "gate": {
+    "win": "the policy's arm runs mixed in a cell only if its tok_s is >= 1.05x the better of the two pure arms there, or > 1.0x with >= 3 runs per arm and disjoint ranges (paper-cut rule needs the operator-level >= 1.05x too)",
+    "never_slower": "in every measured cell the policy arm's tok_s median is >= the better pure arm's median less that cell's run-to-run range (max-min of the better arm); a cell below that fails the gate",
+    "quality": "greedy replies: the fixed-composition reproducibility and no-leak invariants are exact; replies in mixed waves are compared with solo replies by the existing gates' bounds only (rule 11: never equality to unbatched output)"
+  },
+  "decision_tree": {
+    "mixed >= 1.05x in some cells, never slower elsewhere": "land a measured-cost policy that mixes where its calibrated cost says it wins; gate the policy arm against both pure arms",
+    "mixed between 1.0x and 1.05x everywhere": "no default change; keep the knob diagnostic; land measurements and the harness; list chunk sizing (smaller chunks while decode rides) as the next lever",
+    "mixed slower somewhere": "the policy must fall back there by its measured cost; if the cost signal cannot separate the cells, the default stays main's schedule",
+    "a model fails or errors under mixing": "that model keeps main's schedule (capability), recorded as an open item"
+  }
+}

@@ -2401,6 +2401,14 @@ requests wait within the same calibrated starvation bound before a wave of all
 generating members runs, avoiding interruption after single short prompt units
 (`scheduler/cohort_schedule.h`;
 [prompt order](experiments/deepseek-batching/README.md#prompt-order-adopted)).
+A prompt unit does not carry the generating requests' rows: running the
+arriving prompt's chunks in the decode wave (chunked-prefill piggybacking, the
+diagnostic `LLMP_DIAGNOSTIC_MIXED_CAUSAL=1`) cut the decoding streams' longest
+stall from the whole prefill to one chunk but won no whole-run throughput cell
+(open loop at C2/C4 with arrivals during decode: Qwen3.8-27B 0.991-0.997x,
+Gemma 4 26B-A4B 0.895-1.008x) and delayed the arriving requests' first tokens
+([XM9](experiments/m35-xm9/README.md)), so the schedule stays
+throughput-first (rule 11).
 Compatible small-row target/draft products of consecutive requests share
 weights while their rows fit sixteen (four requests of a depth-2 verify's
 three rows, five at most; more requests form more groups; MXFP8 and routed

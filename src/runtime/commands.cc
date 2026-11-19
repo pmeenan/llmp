@@ -97,6 +97,12 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
     if (*alone != "0" && *alone != "1") return Error("LLMP_DIAGNOSTIC_PROMPTS_ALONE is 0 or 1");
     options.diagnostic_prompts_alone = *alone == "1";
   }
+  // Prefill chunks joined into the running decode wave (XM9): 1 every
+  // concurrent prompt unit, 0 or absent never (main's schedule).
+  if (const auto mixed = value("LLMP_DIAGNOSTIC_MIXED_CAUSAL")) {
+    if (*mixed != "0" && *mixed != "1") return Error("LLMP_DIAGNOSTIC_MIXED_CAUSAL is 0 or 1");
+    options.diagnostic_mixed_causal = *mixed == "1";
+  }
   if (const auto rows = value("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS")) {
     std::uint32_t parsed = 0;
     if (!Number(*rows, std::uint32_t{0}, UINT32_MAX, parsed))
