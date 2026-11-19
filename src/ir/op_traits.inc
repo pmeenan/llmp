@@ -263,6 +263,12 @@ LLMP_FUSED(kMatMulGlu, "mul_mat_glu", sizeof(GluParams), 3, 3, InferFused, Valid
 // (w, x, b): w · x + b
 LLMP_FUSED(kMatMulAdd, "mul_mat_add", 0, 3, 3, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeMatMulAdd, kDecomposition, 0, -1, -1)
+// (w, gate, up[, b]): GluParams: w · glu(gate, up) [+ b], the GLU of two
+// separate sources (not swapped) whose only reader is the product, and a
+// sole same-shape add after it (XM4: the GLU folds into the product's input
+// preparation, the add into its epilogue).
+LLMP_FUSED(kGluMatMul, "glu_mul_mat", sizeof(GluParams), 3, 4, InferFused, ValidateFlag1Reserved2,
+           kFixed, kWhole, true, DecomposeGluMatMul, kDecomposition, 0, -1, -1)
 // (a [n, U, T], b [n, E], ids I32 [U, T]): a + b[:, ids] (GGML's
 // ggml_add_id): each routed slot's row plus its expert's bias, the gathered
 // bias never materialized.

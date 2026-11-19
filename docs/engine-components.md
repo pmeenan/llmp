@@ -375,7 +375,14 @@ primitive ids). It is deterministic. The steps:
   once, by the match, and neither returned nor kept) and only where the
   registry has a candidate for its result on the device under the policy,
   and emits the replacement at the match's last node. The table:
-  `rms_norm_mul_rope`, `rms_norm_mul_add`, `mul_mat_glu`, `rope_store`,
+  `rms_norm_mul_rope`, `rms_norm_mul_add`, `mul_mat_glu`, `glu_product`
+  and `product_add` (XM4: `fused.glu_mul_mat`, a product of a private
+  two-source GLU, `w · glu(gate, up)`, with its sole same-shape residual
+  add when the implementation takes four sources, and `fused.mul_mat_add`
+  for a product and its sole same-shape add in either order, F16 weights
+  excepted; the block-FP8 GEMM computes the GLU inside its input
+  quantization and adds the residual in its epilogue, bit-equal to the
+  separate operations), `rope_store`,
   `rms_norm_mul`, `owner_attention` (below), `prepared_inputs` (two or
   more products of one F32 input share one Q8_1 `kPrepare`, each product
   reading it: the builders' shared Q8, kept as primitives in the

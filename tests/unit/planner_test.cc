@@ -5797,6 +5797,55 @@ TEST(PlannerPatternCoverageTest, FloatProductAddPreservesExplicitArithmeticAndSh
   }
 }
 
+// XM4: a product of a private two-source GLU takes the GLU, and its sole
+// same-shape add where an implementation takes the four-source form.
+TEST(PlannerPatternCoverageTest, GluProductTakesItsPrivateGluAndResidual) {
+  for (unsigned mutation = 0; mutation != 5; ++mutation) {
+    auto implementations = Everything();
+    implementations.push_back(Fake("test.glu_product", Any(ir::Fused(FusedKind::kGluMatMul))));
+    const auto registry = Registry(std::move(implementations));
+    ir::Builder b;
+    const auto gate = b.Input(F32({8, 2}));
+    const auto up = b.Input(F32({8, 2}));
+    const auto glu = b.Glu(gate, up, ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+    const auto w = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({8, 4})), W(0));
+    ir::ProductParams params;
+    if (mutation == 2) params.accumulate = ir::Accumulate::kF32;
+    const auto product = b.MatMul(w, glu, params);
+    const auto residual = b.Input(F32({4, 2}));
+    b.Output(mutation == 3 ? product : b.Add(residual, product));
+    if (mutation == 1) b.Output(glu);      // the GLU read elsewhere stays
+    if (mutation == 4) b.Output(product);  // the add's product read elsewhere: no add
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("glu_product", graph, registry,
+                           mutation == 0 || mutation == 3 || mutation == 4);
+    if (mutation == 0) CheckMatcherRewrites("glu_product", graph, registry);
+  }
+}
+
+// XM4: a product and the sole same-shape add reading it, in either order.
+TEST(PlannerPatternCoverageTest, ProductAddTakesASoleSameShapeResidual) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.product_add", Any(ir::Fused(FusedKind::kMatMulAdd))));
+  const auto registry = Registry(std::move(implementations));
+  for (unsigned mutation = 0; mutation != 6; ++mutation) {
+    ir::Builder b;
+    const auto x = b.Input(F32({8, 2}));
+    const auto w = b.Weight(
+        ir::Dense(mutation == 5 ? Encoding::kF16 : Encoding::kBF16, ir::ShapeOf({8, 4})), W(0));
+    ir::ProductParams params;
+    if (mutation == 1) params.accumulate = ir::Accumulate::kF32;
+    const auto product = b.MatMul(w, x, params);
+    const auto residual = b.Input(F32({4, mutation == 2 ? 1U : 2U}));
+    // GGML's add broadcasts its second operand: the narrower residual goes second.
+    b.Output(mutation == 2 || mutation == 4 ? b.Add(product, residual) : b.Add(residual, product));
+    if (mutation == 3) b.Output(product);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("product_add", graph, registry, mutation == 0 || mutation == 4);
+    if (mutation == 0) CheckMatcherRewrites("product_add", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, GdnNormGatePreservesGateFunctionAndNormReaders) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.norm_gate", Any(ir::Fused(FusedKind::kNormGate))));
@@ -6943,6 +6992,10 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.FloatProductAddPreservesExplicitArithmeticAndShape"},
       {"mul_mat_glu", "PlannerPatternTest.GateAndUpProductsJoinTheirGlu",
        "PlannerPatternTest.GateAndUpProductsJoinTheirGlu"},
+      {"glu_product", "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual",
+       "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual"},
+      {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual",
+       "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
       {"rope_store", "PlannerPatternTest.ARotationStoredWhole",
        "PlannerPatternTest.ARotationStoredWhole"},
       {"rms_norm_mul", "PlannerPatternTest.NormAndItsWeightFuse",
@@ -6976,6 +7029,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.FloatProductAddPreservesExplicitArithmeticAndShape"},
       {"float_mul_mat_glu",
        "PlannerPatternCoverageTest.PairedAndFloatingGluPreserveSharedInputAndVisibleProducts"},
+      {"glu_product", "PlannerPatternCoverageTest.GluProductTakesItsPrivateGluAndResidual"},
+      {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
       {"gdn_conv", "PlannerPatternTest.GdnHistoryChecksStandaloneCommitTail"},
       {"gdn_gates", "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus"},
       {"gdn_norm_gate",

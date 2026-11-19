@@ -1,0 +1,22 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "XM4",
+  "written": "2026-11-18, before any screen or gate run of the fused path",
+  "change": "planner patterns glu_product (fused.glu_mul_mat: w . glu(gate, up) [+ b]) and product_add (fused.mul_mat_add for non-F16 weights); decode module llmp.decode.fp8_glu_gemm (GGML's GLU formula computed inside the FP8 input quantization, never stored) and llmp.decode.fp8_gemm_add (the residual added in CUTLASS's epilogue, LinearCombination alpha = beta = 1), same capability as fp8_gemm (sm_121a, declared W8A8, from 32 rows, not row-invariant)",
+  "numerics": "bit-equal to the separate GGML GLU + QuantizeKernel + GEMM + GGML add (fp8_glu_gpu_test, GB10). If not bit-equal: gate quality against F17's unchanged bounds (bounds-q38-27b-fp8-{short,depth}.json) and the BF16 truth as FP8P did; never loosen",
+  "operator_screen": {
+    "tool": "llmp_decode_templates --case fp8_fused (spark-native), --gpu, separate (ggml.swiglu + fp8_gemm + ggml.add, or fp8_gemm + ggml.add) vs fused alternated ABBA per batch, reps 64 x batches 7",
+    "shapes": "Qwen3.8-27B down_proj (K17408 N5120, GLU + add) and o_proj (K6144 N5120, add); MiMo-V2.6 shared down (K2048 N4096, GLU + add) and o_proj (K8192 N4096, add); DeepSeek V3 down (K18432 N7168, GLU + add) and o_proj (K16384 N7168, add)",
+    "rows": [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192],
+    "rule": "speed-feature rule (owner 2026-11-15): a fused form runs at a row count only if it is >= 1.05x the separate operations with disjoint batch ranges on every shape of its form at that row count; else the paper-cut rule (owner 2026-11-16) applies only if the operator is >= 1.05x and no end-to-end cell regresses",
+    "decision": "every cell >= 1.05x -> min rows stay kFp8GemmMinRows (32); some small-row cells short -> the fused form's min_rows rises to the smallest measured count from which every larger cell wins; a cell slower than 1/1.05 at rows the plan uses -> that form does not run there (min rows) and the gap is recorded"
+  },
+  "speed": {
+    "tool": "docs/experiments/m35-fp8p/gate.sh logic (copied as gate.sh here): q38-27b-fp8 on one Spark, --gpu, 3 rounds rotating arm order: this tree (XM4) and main's refbuild 8a7b9b5b199d182b on the same import (no artifact change), and vLLM v0.33.0; 8K prefill (bench.py speed --depths 8192) and C1/C2/C4 (batch --cells 1,2,4); page cache dropped per arm",
+    "prefill": "XM4 8K prefill tok/s vs main: >= 1.05x with disjoint ranges (speed feature), or the paper-cut rule (operator >= 1.05x, prefill not below main's range); vs vLLM recorded (D-085 line 0.909 needs XM1 and GDN prefill too: no approval proposed from XM4 alone)",
+    "decode": "C1/C2/C4 vs main: no cell below main's run-to-run range minus 1% (decode rows < 32: kernels unchanged)",
+    "estimate_not_measurement": "previous builder: 8K prefill 5.49 s -> ~5.0 s",
+    "decision": "prefill wins or paper cut holds and decode does not regress -> land; prefill regresses -> do not land the regressing form (raise its min rows or drop the pattern) and hand back with the per-op diff"
+  },
+  "checks": "touched unit tests (planner_test, decode_selected_products_test, decode_gpu_test, fp8_glu_gpu_test) on GB10 and sm_86 (workstation, hostlock); shared -LE 'models|timing' set once on the final tree (spark-native, --shared --mem 48G); Qwen3.8 models tests"
+}

@@ -1751,6 +1751,78 @@ std::optional<Match> FloatMulMatAddMatch(const MatchContext& c, NodeId anchor) {
   return m;
 }
 
+// The sole same-shape add reading a product's output, and its other
+// operand (either order): the product's residual.
+struct ResidualAdd {
+  NodeId add{};
+  TensorId b{};
+};
+std::optional<ResidualAdd> ResidualOf(const MatchContext& c, TensorId product) {
+  const auto next = Next(c, product);
+  if (!next) return std::nullopt;
+  const ir::Node& a = c.node(*next);
+  if (a.key != Prim(Op::kAdd) || a.nsrc != 2 || !a.src[0].valid() || !a.src[1].valid() ||
+      a.src[0] == a.src[1] || (a.src[0] != product && a.src[1] != product))
+    return std::nullopt;
+  const TensorId b = a.src[0] == product ? a.src[1] : a.src[0];
+  if (!SameShape(c.tensor(b), c.tensor(product)) ||
+      !SameShape(c.tensor(a.out[0]), c.tensor(product)))
+    return std::nullopt;
+  return ResidualAdd{.add = *next, .b = b};
+}
+
+// glu_product (XM4): a product whose input is a GLU of two sources read
+// only by it, w · glu(gate, up), and the sole same-shape add after it when
+// an implementation takes that too. The anchor is the product.
+std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p) || !p.src[1].valid())
+    return std::nullopt;
+  const NodeId glu = c.graph().producer(p.src[1]);
+  if (!glu.valid() || c.taken(glu)) return std::nullopt;
+  const ir::Node& g = c.node(glu);
+  if (g.key != Prim(Op::kGlu) || g.nsrc != 2 || !g.src[0].valid() || !g.src[1].valid() ||
+      g.src[0] == g.src[1] || g.out[0] != p.src[1] || c.OnlyReader(g.out[0]) != anchor ||
+      c.graph().root(g.src[0]) == c.graph().root(g.src[1]))  // views of one buffer: overlap
+    return std::nullopt;
+  const auto params = g.Params<ir::GluParams>();
+  if (params.swapped) return std::nullopt;
+  if (const auto residual = ResidualOf(c, p.out[0])) {
+    const std::array nodes{glu, anchor, residual->add};
+    const std::array sources{p.src[0], g.src[0], g.src[1], residual->b};
+    if (auto m = Fusion(c, nodes, sources, params);
+        m && Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources,
+                         c.node(residual->add).outputs(), m->params))
+      return m;
+  }
+  const std::array nodes{glu, anchor};
+  const std::array sources{p.src[0], g.src[0], g.src[1]};
+  auto m = Fusion(c, nodes, sources, params);
+  if (!m || !Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources, p.outputs(), m->params))
+    return std::nullopt;
+  return m;
+}
+
+// product_add (XM4): a product and the sole same-shape add reading it, in
+// either operand order, as w · x + b wherever an implementation takes it
+// (a GEMM's epilogue). F16 weights are float_mul_mat_add's, whose GGML
+// window has its own rules.
+std::optional<Match> ProductAddMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p) ||
+      c.tensor(p.src[0]).format.encoding == format::Encoding::kF16)
+    return std::nullopt;
+  const auto residual = ResidualOf(c, p.out[0]);
+  if (!residual) return std::nullopt;
+  const std::array nodes{anchor, residual->add};
+  const std::array sources{p.src[0], p.src[1], residual->b};
+  auto m = Fusion(c, nodes, sources, ir::ProductParams{});
+  if (!m || !Implemented(c, ir::Fused(FusedKind::kMatMulAdd), m->sources,
+                         c.node(residual->add).outputs(), m->params))
+    return std::nullopt;
+  return m;
+}
+
 // A rotation [D, H, T] read only as its rows [D · H, T] (a reshape and a
 // view of the whole, in either order or alone), which one cache store
 // stores.
@@ -2944,6 +3016,18 @@ constexpr std::array kPatterns = {
             .anchors = kProductAnchors,
             .match = &MulMatGluMatch,
             .rewrite = &Fused<FusedKind::kMatMulGlu>},
+    // After mul_mat_glu, which takes a GLU's gate and up products first;
+    // glu_product before product_add, so a GLU's product keeps its add.
+    Pattern{.name = "glu_product",
+            .result = ir::Fused(FusedKind::kGluMatMul),
+            .anchors = kProductAnchors,
+            .match = &GluProductMatch,
+            .rewrite = &Fused<FusedKind::kGluMatMul>},
+    Pattern{.name = "product_add",
+            .result = ir::Fused(FusedKind::kMatMulAdd),
+            .anchors = kProductAnchors,
+            .match = &ProductAddMatch,
+            .rewrite = &Fused<FusedKind::kMatMulAdd>},
     Pattern{.name = "rope_store",
             .result = ir::Fused(FusedKind::kRopeStore),
             .anchors = kRopeAnchors,

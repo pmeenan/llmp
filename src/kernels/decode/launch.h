@@ -34,6 +34,8 @@ enum class Template : std::uint8_t {
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
   kDequantGemm,         // affine prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a)
   kFp8Gemm,             // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
+  kFp8GluGemm,          // the same over a GLU's output, quantized as computed (XM4)
+  kFp8GemmAdd,          // the same plus a residual in the epilogue (XM4)
   kCount
 };
 

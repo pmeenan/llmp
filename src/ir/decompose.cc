@@ -1319,6 +1319,17 @@ Outputs DecomposeMatMulAdd(D& d, const ParamBytes&) {
   return One(b.Add(b.MatMul(d.s(0), d.s(1)), d.s(2)));
 }
 
+Outputs DecomposeGluMatMul(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(3, 4)) {
+    return {};
+  }
+  const auto p = Get<GluParams>(params);
+  if (!d.check(!p.swapped, GraphError::kShape, "glu_mul_mat's GLU reads two sources")) return {};
+  const TensorId y = b.MatMul(d.s(0), b.Glu(d.s(1), d.s(2), p));
+  return One(d.s(3).valid() ? b.Add(y, d.s(3)) : y);
+}
+
 Outputs DecomposeAddId(D& d, const ParamBytes&) {
   Builder& b = d.b();
   if (!d.need(3, 3)) return {};

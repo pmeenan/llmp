@@ -2414,7 +2414,9 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
         .id = tensor, .desc = p_.tensor(tensor), .tensor = Ref(made), .parts = {}};
     if (made == nullptr) return Refused("a selected-source input was not made");
     if ((((n.key == ir::Primitive(Op::kMatMul) ||
-           n.key == ir::Fused(FusedKind::kPreparedI16Product)) &&
+           n.key == ir::Fused(FusedKind::kPreparedI16Product) ||
+           n.key == ir::Fused(FusedKind::kMatMulAdd) ||
+           n.key == ir::Fused(FusedKind::kGluMatMul)) &&
           i == 0) ||
          (n.key == ir::Fused(FusedKind::kMatMulGlu) && i < 2))) {
       if (const auto whole = WholeWeightReshape(tensor)) {
@@ -2580,11 +2582,13 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
         }
         for (const NodeId r : readers_.at(n.out[0].v)) {
           const auto& reader = p_.node(r);
-          const bool ok =
-              options_.selected_source && options_.selected_source->Owns(Selected(r)) &&
-              ((reader.key == ir::Primitive(Op::kMatMul) && reader.src[0] == n.out[0]) ||
-               (reader.key == ir::Fused(FusedKind::kMatMulGlu) &&
-                (reader.src[0] == n.out[0] || reader.src[1] == n.out[0])));
+          const bool ok = options_.selected_source && options_.selected_source->Owns(Selected(r)) &&
+                          (((reader.key == ir::Primitive(Op::kMatMul) ||
+                             reader.key == ir::Fused(FusedKind::kMatMulAdd) ||
+                             reader.key == ir::Fused(FusedKind::kGluMatMul)) &&
+                            reader.src[0] == n.out[0]) ||
+                           (reader.key == ir::Fused(FusedKind::kMatMulGlu) &&
+                            (reader.src[0] == n.out[0] || reader.src[1] == n.out[0])));
           if (!ok) {
             return Refused(
                 "a multipart reshape is only valid as a selected product's whole-weight "
@@ -6487,8 +6491,14 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         return planned_implementation(graph, n) == kGemmaNormRopeName;
       if (n.key == ir::Fused(FusedKind::kRmsNormMulAdd))
         return planned_implementation(graph, n) == kGemmaNormAddName;
-      if (n.key == ir::Fused(FusedKind::kMatMulAdd))
-        return planned_implementation(graph, n) == kMulMatAddFused;
+      // XM4's selected forms (fp8_gemm_add, fp8_glu_gemm): a planned
+      // implementation the selected source owns (MakeSelected validates it).
+      if (n.key == ir::Fused(FusedKind::kMatMulAdd) || n.key == ir::Fused(FusedKind::kGluMatMul)) {
+        const auto selected = planned_implementation(graph, n);
+        if (n.key == ir::Fused(FusedKind::kMatMulAdd) && selected == kMulMatAddFused) return true;
+        return !selected.empty() && options_.selected_source != nullptr &&
+               options_.selected_source->Owns(selected);
+      }
       if (n.key == ir::Fused(FusedKind::kMatMulGlu)) {
         const auto selected = planned_implementation(graph, n);
         return selected == kMulMatGluFused || selected == kMulMatGeGluFused ||

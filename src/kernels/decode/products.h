@@ -127,6 +127,15 @@ struct Product {
   std::uint32_t vector_split = 0;              // launch.h
   std::uint32_t vector_cluster = 0;            // launch.h
   std::uint32_t vector_input = 0;              // launch.h (benchmarks)
+  // RunFp8Gemm only (XM4). With `up`, the input is glu(x, up) (x the GLU's
+  // gate, rows of up at up_stride floats; `glu` not swapped), computed as
+  // GGML's GLU computes it while it is quantized. With `c`, y = the product
+  // + c (rows at c_stride floats, apart from y), added in the epilogue.
+  const float* up = nullptr;
+  std::uint64_t up_stride = 0;
+  ir::GluParams glu{};
+  const float* c = nullptr;
+  std::uint64_t c_stride = 0;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -181,6 +190,12 @@ Status RunDequantGemm(const Product& product, void* blas, Stream stream);
 // K / 128 · rows scales (each rounded up to 256 bytes), then CUTLASS's
 // workspace (Fp8GemmScratch). Refused, with nothing queued, as RunMatrix
 // refuses, and for any other weight.
+// A Product's `up` (XM4, Template::kFp8GluGemm) quantizes the GLU of x and
+// up instead of x, never storing it (fp8_gemm.h GluQuantize: the same codes
+// as GGML's GLU into an F32 tensor, then the quantization); its `c`
+// (Template::kFp8GemmAdd, or the GLU's with a residual) is added in
+// CUTLASS's epilogue (the same F32 sums as the product then an add).
+// Fp8GemmScratch's `residual` sizes the workspace of that form.
 // The rows from which the planner prefers it to the tile template
 // (implementations.cc), measured on the GB10 (docs/experiments/m35-fp8p,
 // screen1): from 16 rows (the smallest measured) it is 1.6-11x the tiles with
@@ -188,7 +203,16 @@ Status RunDequantGemm(const Product& product, void* blas, Stream stream);
 // V3's); 16 rows and fewer stay with the vector kernels, so it starts at the
 // next measured count, 32.
 inline constexpr std::uint32_t kFp8GemmMinRows = 32;
-std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows);
+// The XM4 fused forms (GLU into the input quantization, residual in the
+// epilogue) run from here (measured, docs/experiments/m35-xm4 screen, GB10):
+// at 1024 rows and above each form is 1.08-1.76x the separate operations with
+// disjoint ranges on all six shapes (Qwen3.8-27B, MiMo-V2.6, DeepSeek V3
+// down and o_proj); below it some shapes are short of 1.05x or slower (MiMo
+// shared down 0.905x at 512, Qwen3.8 o_proj 0.900x at 256), so the separate
+// operations stay.
+inline constexpr std::uint32_t kFp8FusedMinRows = 1024;
+std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
+                             bool residual = false);
 // Whether a product of this weight, slice and output fits the GEMM (the
 // checks RunFp8Gemm makes of the weight and output geometry).
 bool Fp8GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);

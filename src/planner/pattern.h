@@ -81,6 +81,15 @@
 //                      (fuse_norm_add)
 //   mul_mat_glu        fused.mul_mat_glu: gate and up products of one input
 //                      and the GLU over them (fuse_quant_glu)
+//   glu_product        fused.glu_mul_mat: a product whose input is a GLU of
+//                      two sources read only by it, and the sole same-shape
+//                      add after it where an implementation takes both (the
+//                      block-FP8 GEMM quantizes the GLU's output as it
+//                      computes it and adds the residual in its epilogue; XM4)
+//   product_add        fused.mul_mat_add: a product and the sole same-shape
+//                      add reading it, in either operand order, wherever an
+//                      implementation takes it (not F16 weights, whose GGML
+//                      window float_mul_mat_add owns; XM4)
 //   rope_store         fused.rope_store: a rotation stored whole as cache
 //                      rows (fuse_rope_store)
 //   rms_norm_mul       fused.rms_norm_mul (fuse_norms)

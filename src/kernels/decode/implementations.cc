@@ -91,9 +91,9 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 }};
 
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
-    {"vector",  "vector_glu", "matrix",      "matrix_fma",           "grouped",
-     "rows",    "vector_i16", "prepare_i16", "prepared_i16_product", "dequant_gemm",
-     "fp8_gemm"};
+    {"vector",   "vector_glu",   "matrix",      "matrix_fma",           "grouped",
+     "rows",     "vector_i16",   "prepare_i16", "prepared_i16_product", "dequant_gemm",
+     "fp8_gemm", "fp8_glu_gemm", "fp8_gemm_add"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -214,6 +214,52 @@ bool AcceptsProduct(const execution::CapabilityQuery& q) {
 // activations, in 128 x 128 blocks of whole-block projections, and a packed
 // output (products.h Fp8GemmFits; the query covers the whole weight).
 bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
+  if (q.op == ir::Fused(ir::FusedKind::kGluMatMul) ||
+      q.op == ir::Fused(ir::FusedKind::kMatMulAdd)) {
+    // XM4's fused forms: the product's own checks over (w, input), then the
+    // GLU's up (the gate's shape) and the residual (the output's), F32,
+    // dense and packed.
+    const bool glu = q.op == ir::Fused(ir::FusedKind::kGluMatMul);
+    auto product = q;
+    product.op = ir::Primitive(ir::Op::kMatMul);
+    std::array<execution::OperandFormat, ir::kMaxSources + ir::kMaxOutputs> operands{};
+    std::size_t count = 0;
+    const execution::OperandFormat* up = nullptr;
+    const execution::OperandFormat* residual = nullptr;
+    for (const auto& o : q.operands) {
+      if (glu && o.operand == 2) {
+        up = &o;
+        continue;
+      }
+      if (o.operand == (glu ? 3 : 2)) {
+        residual = &o;
+        continue;
+      }
+      if (count == operands.size()) return false;
+      operands[count++] = o;
+    }
+    product.operands = std::span(operands).first(count);
+    if (glu) {
+      if (q.params.size() < sizeof(ir::GluParams)) return false;
+      ir::GluParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.swapped ||
+          static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai))
+        return false;
+      product.params = {};
+    }
+    // A GLU product with no residual is the GLU form's; the add form needs one.
+    if (!glu && residual == nullptr) return false;
+    const auto* gate = Operand(q, 1);
+    const auto* y = Operand(q, execution::kOutputOperand);
+    const auto dense = [](const execution::OperandFormat& o) {
+      return o.encoding == Encoding::kF32 && o.layout == Layout::kDense && Packed(o, 4);
+    };
+    if (glu && (up == nullptr || !dense(*up) || (gate && gate->ne[0] && up->ne != gate->ne)))
+      return false;
+    if (residual && (!dense(*residual) || (y && y->ne[0] && residual->ne != y->ne))) return false;
+    return AcceptsFp8Gemm(product);
+  }
   if (!AcceptsProduct(q)) return false;
   // Only where the stage's policy names the checkpoint's declared W8A8
   // (ProductPolicy::declared_fp8_inputs: off for an alias at "bf16").
@@ -395,6 +441,15 @@ std::string TemplateText(Template t, std::string_view mma) {
              "then CUTLASS 4.8.1's SM120 blockwise-scaled FP8 GEMM (scales 1 x 128 x 128 applied "
              "per K block in F32, tile 128 x 128 x 128 cooperative above 256 rows, 64 x 128 x 128 "
              "ping-pong otherwise, CTA swizzle 8 when the weight exceeds the L2, F32 output)";
+    case Template::kFp8GluGemm:
+      return "GluQuantizeKernel (fused.glu_mul_mat: each value of the input GGML's CUDA GLU "
+             "formula of gate and up, -use_fast_math as GGML's unary.cu, never stored, then "
+             "QuantizeKernel's E4M3 codes and scales) into the call's scratch, then fp8_gemm's "
+             "CUTLASS GEMM; with a residual (w, gate, up, b), the fp8_gemm_add epilogue";
+    case Template::kFp8GemmAdd:
+      return "QuantizeKernel into the call's scratch, then fp8_gemm's CUTLASS GEMM whose "
+             "epilogue adds the residual (fused.mul_mat_add: LinearCombination alpha = beta = "
+             "1, F32 C, one rounding as the product then the add)";
     case Template::kCount:
       break;
   }
@@ -453,6 +508,12 @@ Declared Declare(const Bound& b) {
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
+    case Template::kFp8GluGemm:
+    case Template::kFp8GemmAdd:
+      // (w, gate, up[, b]) and (w, x, b): AcceptsFp8Gemm checks the rest.
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
+      d.rule_count = 3;
+      break;
     case Template::kPrepareI16:
       d.rules = {DenseRule(0, kF32), {}, {}};
       d.rule_count = 1;
@@ -493,7 +554,9 @@ const std::vector<Declared>& Table() {
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
             id != DecoderId::kAffinePermuted)
           continue;
-        if (static_cast<Template>(j) == Template::kFp8Gemm &&
+        if ((static_cast<Template>(j) == Template::kFp8Gemm ||
+             static_cast<Template>(j) == Template::kFp8GluGemm ||
+             static_cast<Template>(j) == Template::kFp8GemmAdd) &&
             (id != DecoderId::kFp8ScaledSplit || !fp8::Available()))
           continue;
         if ((static_cast<Template>(j) == Template::kVectorI16 ||
@@ -594,6 +657,28 @@ Implementation Declaration(const Declared& d) {
       c.op = ir::Primitive(ir::Op::kMatMul);
       c.accepts = &AcceptsFp8Gemm;
       c.shape.min_rows = kFp8GemmMinRows;
+      c.shape.max_rows = kMaxMatrixRows;
+      c.shape.k_multiple = fp8::kGroup;
+      c.shape.n_multiple = fp8::kGroup;
+      c.device.min_arch = 121;
+      c.device.max_arch = 121;
+      c.device.needs = execution::kFp8Mma;
+      c.expansion = execution::Expansion::kTransientWorkspace;
+      c.row_invariant = false;
+      c.priority = 5;
+      break;
+    case Template::kFp8GluGemm:
+    case Template::kFp8GemmAdd:
+      // XM4: kFp8Gemm's GEMM with the GLU before it folded into its input
+      // quantization, or the residual add after it into its epilogue: the
+      // same values as the separate GLU, quantization and add (bit-equal,
+      // decode_gpu_test), so the same capability as kFp8Gemm from
+      // kFp8FusedMinRows (measured, products.h): the fusion wins from there.
+      c.op = operation = d.bound.tmpl == Template::kFp8GluGemm
+                             ? ir::Fused(ir::FusedKind::kGluMatMul)
+                             : ir::Fused(ir::FusedKind::kMatMulAdd);
+      c.accepts = &AcceptsFp8Gemm;
+      c.shape.min_rows = kFp8FusedMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
       c.shape.n_multiple = fp8::kGroup;

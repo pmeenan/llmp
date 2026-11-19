@@ -24,10 +24,11 @@ namespace llmp::kernels::decode::fp8 {
 inline constexpr std::uint32_t kGroup = 128;
 
 // d[t, j] = Σ_k (a[t, k] · sa[k / 128, t]) (b[j, k] · sb[j / 128, k / 128])
-// for t < m, j < n: a row-major E4M3 [m, k], sa F32 [k / 128, m] (m
-// contiguous), b row-major E4M3 [n, k], sb F32 [n / 128, k / 128] (k / 128
-// contiguous), d F32 rows of pitch ldd. k and n are multiples of 128; every
-// address is 16-byte aligned and ldd a multiple of 4.
+// [+ c[t, j], in the epilogue, one F32 rounding: XM4] for t < m, j < n: a row-major E4M3 [m, k], sa
+// F32 [k / 128, m] (m contiguous), b row-major E4M3 [n, k], sb F32 [n / 128, k / 128] (k / 128
+// contiguous), d F32 rows of pitch ldd (c, when given, F32 rows of pitch
+// ldc, apart from d). k and n are multiples of 128; every address is
+// 16-byte aligned and ldd and ldc multiples of 4.
 struct Gemm {
   int m = 0, n = 0, k = 0;
   const void* a = nullptr;
@@ -37,12 +38,14 @@ struct Gemm {
   float* d = nullptr;
   std::int64_t ldd = 0;
   void* workspace = nullptr;  // Workspace() bytes, or null when that is 0
+  const float* c = nullptr;   // the residual added in the epilogue, or none
+  std::int64_t ldc = 0;
 };
 
 bool Available();
 // The CUTLASS workspace a call of these sizes takes on the current device
-// (0 or a multiple of 256).
-std::size_t Workspace(int m, int n, int k);
+// (0 or a multiple of 256), with or without the residual operand c.
+std::size_t Workspace(int m, int n, int k, bool residual = false);
 // Queues the GEMM on `stream` (a cudaStream_t): 0 on success; > 0 refused
 // with nothing queued (can_implement); < 0 a failure after queueing began.
 int Run(const Gemm& gemm, void* stream);
@@ -54,6 +57,17 @@ int Run(const Gemm& gemm, void* stream);
 // error code (0: queued).
 int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
              void* codes, float* scales, void* stream);
+
+// XM4 (fp8_glu.cu): Quantize's codes and scales of x = glu(gate, up), each
+// value computed as GGML's CUDA GLU computes it (unary.cu/unary.cuh,
+// -use_fast_math) and never stored: the same bits as GGML's GLU into an F32
+// tensor, then Quantize. The forms are ir::GluKind's, in its order
+// (products.cc checks). Gate and up rows at their pitches in floats,
+// 16-byte aligned.
+enum class GluForm : std::uint8_t { kSwiGlu, kGeGluErf, kGeGluTanh, kSwiGluClamp, kSwiGluOai };
+int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
+                std::uint64_t gate_stride, const float* up, std::uint64_t up_stride,
+                std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream);
 
 }  // namespace llmp::kernels::decode::fp8
 

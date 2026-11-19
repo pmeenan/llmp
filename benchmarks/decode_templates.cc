@@ -47,7 +47,8 @@
 //               only).
 //
 //   llmp_decode_templates [--case
-//   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense]
+//   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
+//   fp8_gemm|fp8_fused]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //                         [--reps 64] [--batches 7]
@@ -1627,6 +1628,120 @@ void Fp8Gemm(Bench& b, std::string_view only) {
   }
 }
 
+// XM4: the block-FP8 GEMM's fused forms against the separate operations the
+// plan ran before (GGML's ggml.swiglu into F32, the GEMM with its own input
+// quantization, GGML's ggml.add): a SwiGLU into a product with its residual
+// add (fp8_glu_gemm) and a product with its residual add (fp8_gemm_add), on
+// Qwen3.8-27B's down and o projections and MiMo-V2.6's and DeepSeek V3's,
+// rows 32 to 8192 (--rows one), 2 weight copies each. Both arms write the
+// same bits (fp8_glu_gpu_test); the check here is a 1e-6 relative RMS.
+void Fp8Fused(Bench& b, std::string_view only) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+    bool glu;
+  };
+  constexpr std::array<Shape, 6> kShapes = {{{"qwen27.down_proj+glu+add", 17408, 5120, true},
+                                             {"mimo.shared_down+glu+add", 2048, 4096, true},
+                                             {"dsv3.down_proj+glu+add", 18432, 7168, true},
+                                             {"qwen27.o_proj+add", 6144, 5120, false},
+                                             {"mimo.o_proj+add", 8192, 4096, false},
+                                             {"dsv3.o_proj+add", 16384, 7168, false}}};
+  constexpr std::size_t kCopies = 2;
+  std::mt19937 rng(19);
+  for (const Shape& s : kShapes) {
+    if (!only.empty() && !s.name.starts_with(only)) continue;
+    const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+    format::TensorFormat f = Format(Encoding::kFp8Scaled, Layout::kSplit, s.k, s.n);
+    f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    f.params.fp8_inputs = true;
+    std::vector<std::vector<decode::DevicePart>> parts;
+    for (std::size_t c = 0; c < kCopies; ++c) {
+      auto& sp = parts.emplace_back();
+      for (const auto& e : format::PartsOf(f).value().parts()) {
+        std::vector<std::uint8_t> bytes(e.bytes);
+        if (e.role == PartRole::kBlockScales) {
+          for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+            const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+            std::memcpy(bytes.data() + j, &v, 4);
+          }
+        } else {
+          for (auto& v : bytes) {
+            v = static_cast<std::uint8_t>(rng());
+            if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);  // not NaN
+          }
+        }
+        sp.push_back({.role = e.role, .address = b.Upload(bytes), .bytes = e.bytes});
+      }
+    }
+    for (const std::int64_t rows : {32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      float* gate = b.Upload(Normal(k * r64, 3));
+      float* up = b.Upload(Normal(k * r64, 3));
+      float* residual = b.Upload(Normal(n * r64, 3));
+      auto* glu = Pointer<float>(b.Allocate(k * r64 * 4));
+      auto* y_sep = Pointer<float>(b.Allocate(n * r64 * 4));
+      auto* y_sum = Pointer<float>(b.Allocate(n * r64 * 4));
+      auto* y_fused = Pointer<float>(b.Allocate(n * r64 * 4));
+      const std::uint64_t scratch_bytes = decode::Fp8GemmScratch(k, n, r64, true);
+      void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+      const auto product = [&](bool fused) {
+        return b.Ours([&, fused](void* stream, std::size_t r) -> Status {
+          decode::Product p{.weight = {.format = f, .parts = parts[r % kCopies]},
+                            .outputs = n,
+                            .x = s.glu && !fused ? glu : gate,
+                            .rows = r64,
+                            .x_stride = k,
+                            .y = fused ? y_fused : y_sep,
+                            .y_stride = n,
+                            .scratch = scratch,
+                            .scratch_bytes = scratch_bytes};
+          if (fused) {
+            if (s.glu) {
+              p.up = up;
+              p.up_stride = k;
+              p.glu = {.kind = llmp::ir::GluKind::kSwiGlu};
+            }
+            p.c = residual;
+            p.c_stride = n;
+          }
+          return decode::RunFp8Gemm(p, stream);
+        });
+      };
+      ggml_tensor* add =
+          ggml_add(b.c(), b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.n, rows), y_sep),
+                   b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.n, rows), residual));
+      b.Leaf(add, y_sum);
+      const Bench::Replay add_run = b.Nodes({{add, "ggml.add"}});
+      const Bench::Replay gemm_run = product(false);
+      Bench::Replay separate;
+      if (s.glu) {
+        ggml_tensor* g = ggml_swiglu_split(
+            b.c(), b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.k, rows), gate),
+            b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.k, rows), up));
+        b.Leaf(g, glu);
+        const Bench::Replay glu_run = b.Nodes({{g, "ggml.swiglu"}});
+        separate = [glu_run, gemm_run, add_run] {
+          glu_run();
+          gemm_run();
+          add_run();
+        };
+      } else {
+        separate = [gemm_run, add_run] {
+          gemm_run();
+          add_run();
+        };
+      }
+      b.Report(
+          "fp8_fused", std::format("{} K{} N{}", s.name, s.k, s.n), rows,
+          {s.glu ? "ggml.swiglu+llmp.decode.fp8_gemm+ggml.add" : "llmp.decode.fp8_gemm+ggml.add",
+           s.glu ? "llmp.decode.fp8_glu_gemm (residual)" : "llmp.decode.fp8_gemm_add"},
+          {separate, product(true)}, y_sum, y_fused, static_cast<std::size_t>(n * r64), 1e-6);
+    }
+  }
+}
+
 // F11-2b: the affine decode products (vector and vector_glu, 1 to 16 rows)
 // on Llama 3.3 70B's and Qwen3.8 27B's linears, in AWQ's format (4-bit,
 // group 128, F16 scales, zero points, F16 activations), GPTQ's (the same
@@ -1865,7 +1980,7 @@ int main(int argc, char** argv) {
       selected != "rows" && selected != "dense" && selected != "onebit" &&
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
       selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
-      selected != "nvfp4_dense" && selected != "fp8_gemm")
+      selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -1892,6 +2007,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
     Fp8Gemm(b, only);
+  }
+  if (selected == "fp8_fused") {
+    std::string_view only;  // --only: shapes starting with it
+    for (int i = 1; i + 1 < argc; ++i)
+      if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
+    Fp8Fused(b, only);
   }
   if (selected == "nvfp4_dense") Nvfp4Dense(b, device.major * 10 + device.minor == 121);
   if (selected == "affine_decode") {

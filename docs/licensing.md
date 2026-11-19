@@ -243,7 +243,8 @@ lock pin):
   (dflash.cpp's `graph_dsv4` feature extraction and injection), and in the
   files above `hc.cc` (`build_hc_pre`, `build_hc_post`, `build_hc_head`),
   `moe.cc` (the √softplus and token-hash routing, the clamped SwiGLU) and
-  `blocks.cc` (`build_dspark_markov_head`). The packaged GGML MIT notice
+  `blocks.cc` (`build_dspark_markov_head`), and the GLU formulas of
+  unary.cuh and unary.cu in `src/kernels/decode/fp8_glu.cu` (slice XM4). The packaged GGML MIT notice
   covers them.
 - ExLlamaV3 (`2025 Turboderp`): `src/kernels/reference/decode_exl3.cc`
   (codebook.cuh's `decode_3inst`, exl3_dq.cuh's state extraction and

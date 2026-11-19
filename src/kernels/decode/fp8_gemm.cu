@@ -101,14 +101,17 @@ using ScaleConfig = cutlass::detail::Sm120BlockwiseScaleConfig<1, 128, 128, cute
 using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA());
 using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
 
-template <class Tile, class Schedule>
+// ElementC void: D = acc. ElementC float (XM4's residual): D = acc + C,
+// LinearCombination's alpha · acc + beta · C at alpha = beta = 1, one F32
+// rounding (1 · acc and 1 · C are exact), as the product then the add.
+template <class Tile, class Schedule, class ElementC = void>
 struct Config {
   using Cluster = Shape<_1, _1, _1>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, Tile, Cluster,
-      cutlass::epilogue::collective::EpilogueTileAuto, float, float, void, LayoutD, kAlignD, float,
-      LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
-      cutlass::epilogue::fusion::LinearCombination<float, float, void, float>>::CollectiveOp;
+      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignD,
+      float, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
+      cutlass::epilogue::fusion::LinearCombination<float, float, ElementC, float>>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, ElementAB,
       cute::tuple<LayoutA, LayoutSFA>, kAlignAB, ElementAB, cute::tuple<LayoutB, LayoutSFB>,
@@ -123,6 +126,9 @@ struct Config {
 using Wide = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto>;
 using Narrow =
     Config<Shape<_64, _128, _128>, cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120>;
+using WideC = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto, float>;
+using NarrowC = Config<Shape<_64, _128, _128>,
+                       cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120, float>;
 
 // The rows above which the cooperative 128-row tile runs (vLLM's).
 constexpr int kNarrowRows = 256;
@@ -162,7 +168,10 @@ typename C::Gemm::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
   mainloop.layout_SFA = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(g.m, g.n, g.k, 1));
   mainloop.ptr_SFB = g.b_scales;
   mainloop.layout_SFB = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(g.m, g.n, g.k, 1));
-  typename Kernel::EpilogueArguments epilogue{{1.0F, 0.0F}, nullptr, stride_d, g.d, stride_d};
+  auto stride_c = cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {g.m, g.n, 1});
+  cute::get<0>(stride_c) = g.ldc;
+  typename Kernel::EpilogueArguments epilogue{
+      {1.0F, g.c != nullptr ? 1.0F : 0.0F}, g.c, stride_c, g.d, stride_d};
   typename G::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm, {g.m, g.n, g.k, 1}, mainloop, epilogue};
   arguments.hw_info.device_id = dev.id;
@@ -198,11 +207,13 @@ int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
 
 bool Available() { return true; }
 
-std::size_t Workspace(int m, int n, int k) {
+std::size_t Workspace(int m, int n, int k, bool residual) {
   const Device dev = DeviceOf();
-  const Gemm g{.m = m, .n = n, .k = k, .ldd = n};
+  static const float kAny = 0.0F;
+  const Gemm g{.m = m, .n = n, .k = k, .ldd = n, .c = residual ? &kAny : nullptr, .ldc = n};
   const std::size_t bytes =
-      m > kNarrowRows ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev);
+      residual ? (m > kNarrowRows ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
+               : (m > kNarrowRows ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));
   return (bytes + 255) / 256 * 256;
 }
 
@@ -210,13 +221,15 @@ int Run(const Gemm& gemm, void* stream) {
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
   auto* s = static_cast<cudaStream_t>(stream);
+  if (gemm.c != nullptr)
+    return gemm.m > kNarrowRows ? RunOf<WideC>(gemm, dev, s) : RunOf<NarrowC>(gemm, dev, s);
   return gemm.m > kNarrowRows ? RunOf<Wide>(gemm, dev, s) : RunOf<Narrow>(gemm, dev, s);
 }
 
 #else
 
 bool Available() { return false; }
-std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/) { return 0; }
+std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/) { return 0; }
 int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }
 
 #endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)

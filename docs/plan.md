@@ -259,10 +259,18 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       Launch creation, or re-evaluate `positioned` after the first run.
       (b) `Runtime::capturable` reads the plain bool `needs_zero_` and relies
       on Bind and Run sharing the device-driver thread, which nothing enforces.
-- [ ] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
+- [~] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
       into the next product's input quantization, norm + conversion into product input
       staging, and residual add into the GEMM epilogue (`mul_mat_add`). Pattern-level,
-      every family. After FP8P and Q35-C7 (same input paths).
+      every family. After FP8P and Q35-C7 (same input paths). **Block-FP8 part landed
+      (2026-11-19; [record](experiments/m35-xm4/README.md)):** `glu_product` and
+      `product_add` patterns; `fp8_glu_gemm` (GLU inside the FP8 quantization) and
+      `fp8_gemm_add` (residual in CUTLASS's epilogue), bit-equal to the separate
+      operations, from 1,024 rows (screen: 1.08-1.76x on six shapes). Qwen3.8-27B-FP8
+      8K prefill 1.105x main (1,644 vs 1,488 tok/s; 0.748 of vLLM; busy 5,297 -> 4,865
+      ms), decode unchanged. Open: GGUF GLU into `quantize_mmq_q8_1` (GGML patch),
+      norm + conversion into staging, the stateless FP8 `product_add` test, and
+      XM1's shared quantization.
 - [ ] **XM5 per-shape tile choice by measurement**: a measured table, or a short
       import-time or first-use screen, picks GEMM/GEMV tile and split per (device,
       encoding, shape, rows) for each product kernel family, replacing fixed heuristics;
@@ -1559,6 +1567,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Open: FP8 prefill to 0.909 (SwiGLU-into-quantization fusion ~0.6 s, quantization shared per
         input ~0.3 s, residual add in the epilogue ~0.28 s, GDN prefill 0.33 s over FlashInfer's),
         compressed-tensors and ModelOpt FP8 declarations.
+        *XM4 (2026-11-19, [report](experiments/m35-xm4/README.md)):* SwiGLU folded into the FP8
+        input quantization (`llmp.decode.fp8_glu_gemm`) and the residual add into CUTLASS's
+        epilogue (`fp8_gemm_add`), bit-equal to the separate operations, from 1,024 rows (operator
+        1.08-1.76x). FP8 8K prefill 1,488 -> 1,644 tok/s (1.105x main, 0.748 of vLLM's 2,199;
+        busy 5,297 -> 4,865 ms), C1/C2/C4 unchanged. Open: FP8 prefill to 0.909 (quantization
+        shared per input, XM1; GDN prefill) and the GGUF GLU into `quantize_mmq_q8_1`.
         *Q35-C7 (2026-11-18, [report](experiments/m35-q35c7/README.md)):* ExLlamaV3's own census
         at C4 (spark-b): its products match native's on 4.0 (61.9 against 62.2 ms a step) and its
         GDN recurrence takes 1.7 ms against native's 4.4 because it stores the state in FP16

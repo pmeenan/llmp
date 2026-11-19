@@ -294,11 +294,14 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
     if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
   }
   // + 2: the affine prefill GEMMs (split and act-order, F11-2a); + 4 their
-  // vector and vector_glu tiles by rows (DevThresh); + 1 the block-FP8
-  // prefill GEMM where the build has it (FP8P).
+  // vector and vector_glu tiles by rows (DevThresh); + 3 the block-FP8
+  // prefill GEMM and its fused GLU and residual forms where the build has it
+  // (FP8P, XM4).
   ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 +
-                                        4 - no_mma + (de::fp8::Available() ? 1 : 0));
+                                        4 - no_mma + (de::fp8::Available() ? 3 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm.fp8_scaled.split"), de::fp8::Available());
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp8_glu_gemm.fp8_scaled.split"), de::fp8::Available());
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm_add.fp8_scaled.split"), de::fp8::Available());
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
@@ -332,7 +335,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U + (de::fp8::Available() ? 1U : 0U));
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U + (de::fp8::Available() ? 3U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
@@ -604,6 +607,78 @@ TEST(DecodeSelectedProducts, DeclaredFp8GemmFollowsThePolicyOption) {
   const auto parsed = pl::ParsePolicy(pl::ToText(on));
   ASSERT_TRUE(parsed);
   EXPECT_TRUE(parsed->products.declared_fp8_inputs);
+}
+
+// XM4: in a plan that takes the FP8 GEMM, a SwiGLU feeding a product folds
+// into it with the residual add after it (fused.glu_mul_mat, four sources,
+// llmp.decode.fp8_glu_gemm), and a plain product's residual add joins it
+// (fused.mul_mat_add, llmp.decode.fp8_gemm_add); where the GEMM does not run
+// (the option off, 16 rows, a verify plan) nothing fuses.
+TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
+  if (!de::fp8::Available()) GTEST_SKIP() << "the build has no sm_121a SASS";
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+  const auto weight = [](std::uint64_t k, std::uint64_t n) {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
+                        .layout = fmt::Layout::kSplit,
+                        .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    w.params.block_rows = 128;
+    w.params.block_cols = 128;
+    w.params.fp8_inputs = true;
+    return w;
+  };
+  // The fused nodes' implementations, by kind name and source count.
+  const auto fused = [&](std::uint64_t rows, bool option,
+                         bool row_invariant) -> std::vector<std::string> {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1024, rows})));
+    const auto residual = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1024, rows})));
+    const auto ref = [](std::uint16_t layer) { return ir::WeightRef{.layer = layer}; };
+    const auto o = b.Add(residual, b.MatMul(b.Weight(weight(1024, 1024), ref(0)), x));
+    const auto gate = b.MatMul(b.Weight(weight(1024, 2048), ref(1)), o);
+    const auto up = b.MatMul(b.Weight(weight(1024, 2048), ref(2)), o);
+    const auto glu = b.Glu(gate, up, ir::GluParams{});
+    b.Output(b.Add(b.MatMul(b.Weight(weight(2048, 1024), ref(3)), glu), o));
+    auto g = std::move(b).Finish();
+    if (!g) return {"graph"};
+    pl::Policy policy;
+    policy.row_invariant = row_invariant;
+    policy.products.declared_fp8_inputs = option;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (!plan) return {"refused: " + plan.error().detail};
+    std::vector<std::string> out;
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes) {
+        const auto& node = plan->graph.node(id);
+        if (node.key == ir::Fused(ir::FusedKind::kGluMatMul) ||
+            node.key == ir::Fused(ir::FusedKind::kMatMulAdd))
+          out.push_back(std::format("{}/{} {}", ir::FusedKindName(node.key.fused), node.nsrc,
+                                    registry.at(step.implementation).name));
+      }
+    std::ranges::sort(out);
+    return out;
+  };
+  for (const std::uint64_t rows : {std::uint64_t{1024}, std::uint64_t{4096}}) {
+    SCOPED_TRACE(std::format("rows {}", rows));
+    EXPECT_EQ(
+        fused(rows, true, false),
+        (std::vector<std::string>{"glu_mul_mat/4 llmp.decode.fp8_glu_gemm.fp8_scaled.split",
+                                  "mul_mat_add/3 llmp.decode.fp8_gemm_add.fp8_scaled.split"}));
+    EXPECT_TRUE(fused(rows, false, false).empty());
+    EXPECT_TRUE(fused(rows, true, true).empty());
+  }
+  // Below kFp8FusedMinRows (the screen: some shapes short of 1.05x there) the
+  // separate GLU, quantization, GEMM and add stay.
+  for (const std::uint64_t rows : {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{512}})
+    EXPECT_TRUE(fused(rows, true, false).empty()) << rows;
 }
 
 // F7d: a checkpoint-declared W4A4 GLU's products (a shared expert's gate
