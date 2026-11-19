@@ -1,0 +1,29 @@
+{
+  "slice": "D2f-2c: EXL3 MoE decode against ExLlamaV3 v1.6.6",
+  "written": "2026-11-19, after the census of main (not governed) and before the A/B runs it governs",
+  "models": {
+    "m2": "Mistral Small 4 119B EXL3 2.03 bpw (mul1), artifact c6936380, spark",
+    "g41": "Gemma 4 26B-A4B EXL3 4.10 bpw (mcg), artifact 02f3dbc7, spark",
+    "g254": "Gemma 4 26B-A4B EXL3 2.54 bpw (mcg), artifact ccb6dc65, spark",
+    "m3_m4": "Mistral Small 4 EXL3 3.03 / 4.03 (spark-b's store), where spark-b is free: the other rates' check"
+  },
+  "arms": {
+    "main": "refbuild of the main tip this tree is rebased on (spark-native)",
+    "new": "this tree, spark-native",
+    "exl3": "ExLlamaV3 v1.6.6 (pinned image), exl3_speed.py on the same token IDs (ExLlamaV3's tokenizer of the M3 corpus)"
+  },
+  "runs": "run.sh ab MODEL 1,2,4 3 TAG: 3 alternated main/new pairs (order flips each pair), each a fresh runtime with 4 slots, 8,192 context, the artifact's pages dropped first; bench.py batch: decode of 128 tokens after a 1,024-token prompt at C1, C2, C4 (aggregate tokens/s). run.sh exl3-speed MODEL 1024 C for C in 1, 2, 4 (3 repeats) in the same job.",
+  "gate": {
+    "speed_feature": "each change is speed-only (identical or reference-gated arithmetic). Win: new median >= 1.05x main per cell, or a smaller gain with the arms' 3-run ranges disjoint; paper cut: the changed stage (kernel/launch time from the census) >= 1.05x faster with no end-to-end cell regressing",
+    "no_regression": "no cell where new's median is below main's by more than main's own range (max - min) with disjoint ranges; such a cell makes the change's policy fall back there, or the change is dropped",
+    "exllamav3_line": "D-085: new / ExLlamaV3 >= 0.90 per cell (median of 3 each, same job); reported, not a landing condition for a change that wins over main",
+    "outputs": "graph capture replays the same kernels with the same operands: C1 reply texts identical between arms (greedy). A fused shared expert or another product kernel changes arithmetic: quality gate against the truth (below)",
+    "quality": "for any change that alters arithmetic (fused shared expert, GEMV in place of GEMM): teacher-forced scoring of 1,024 corpus tokens per model against ExLlamaV3 (the F8b/D2f-2 harness); new's mean |dNLL| to ExLlamaV3 must not exceed main's by more than main's own spread across its chunk geometries (measured in the same job), else the change is not a default"
+  },
+  "decision_tree": {
+    "all_pass": "land; record per-cell numbers and the ExLlamaV3 ratios",
+    "capture_slower_in_a_cell": "restrict capture where it loses or drop the opt-in; never loosen the bound",
+    "texts_differ_under_capture": "a bug: stop and debug (capture must not change results)",
+    "exllamav3_below_0.90_after_the_changes": "keep the measured gains, record the per-op diff that remains, leave D2f-2c open with it"
+  }
+}

@@ -64,11 +64,14 @@ class Runtime final : public SelectedLaunch {
         sms_(sms) {}
   bool faulted() const override { return launch && launch->faulted(); }
   // Capture opt-in for the dense decode calls (Call kinds kGemm, kGemv,
-  // kMulti, kBias, with or without the F32 input conversion): each queues
-  // only kernels on the owned stream with operands fixed at Bind (the
-  // multi-GEMM's pointer table is a kernel argument), and the occupancy
-  // queries are host-only and cached. Never before the lock area's deferred
-  // zeroing ran eagerly, never after a fault. Routed and reconstruction
+  // kMulti, kBias, with or without the F32 input conversion) and the fused
+  // decode MoE (kCoop, slice D2f-2c): each queues only kernels on the owned
+  // stream with operands fixed at Bind (the multi-GEMM's pointer table is a
+  // kernel argument; the fused MoE's prepare kernel takes its operands by
+  // value and rebuilds its tables, routing and zeroed counters on every
+  // replay), and the occupancy queries are host-only and cached. Never
+  // before the lock area's deferred zeroing ran eagerly, never after a
+  // fault. The per-pair routed, grouped, fused prefill and reconstruction
   // calls stay uncaptured.
   bool capturable(const kernels::SelectedCall& call) const override;
   // Bind runs on the owning device driver, before submission/capture. Lower
@@ -732,6 +735,7 @@ bool Runtime::capturable(const kernels::SelectedCall& call) const {
     case Kind::kGemv:
     case Kind::kMulti:
     case Kind::kBias:
+    case Kind::kCoop:
       return true;
     default:
       return false;

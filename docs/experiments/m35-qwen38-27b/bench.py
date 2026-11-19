@@ -250,7 +250,9 @@ def batch(args, ids):
                "greedy": greedy}
         print(json.dumps({k: v for k, v in row.items() if k != "greedy"}), flush=True)
         cells.append(row)
-    return {"solo_counts": [s["count"] for s in solo], "cells": cells}
+    # solo_tokens (D2f-2c): each request's solo greedy tokens, for comparing arms.
+    return {"solo_counts": [s["count"] for s in solo], "solo_tokens": [s["tokens"] for s in solo],
+            "cells": cells}
 
 
 def long(args, ids):

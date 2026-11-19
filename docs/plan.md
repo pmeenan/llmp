@@ -305,8 +305,8 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       selected-expert Q8_1 evidence for Q4_K/Q5_K at rows 2-8, quality-gated against llama.cpp
       (Mistral Small 4 UD-Q4_K_XL C2/C4/C8 1.06/1.12/1.22x, MXFP4_MOE 1.02-1.07x, Ornith
       1.02-1.04x disjoint), and measured per-shape routed rank cells that keep Gemma 4 26B's Q4_K
-      gate_up on MMVQ (no win). Open: EXL3 shared-expert one-expert coop launch (D2f-2c),
-      expert-major reads for MXFP4/NVFP4/AWQ/GPTQ.
+      gate_up on MMVQ (no win). EXL3 shared-expert one-expert coop launch:
+      measured, not built (D2f-2c: ExLlamaV3's is slower than ours). Open: expert-major reads for MXFP4/NVFP4/AWQ/GPTQ.
 - [ ] **XM8 W4A8 int8-activation GEMV (per-alias opt-in)**: 4-bit weights with int8
       activations through dp4a/IMMA for decode products, as a lossy per-alias mode that is
       off by default (D-108). Quality is gated against truth; it runs only where it wins.
@@ -477,7 +477,7 @@ D1, D2 and T9 landed; details in the audit above):
       0.1855-0.1877 against the 0.194 bound at 4.10 bpw, 0.4785-0.4803 against 0.485 at 2.54 bpw);
       the matched check failed in all 16 cells and the orchestrator ruled it an agreement check
       ([ruling](experiments/m35-d2f2-moe-experts/README.md#orchestrator-ruling-2026-11-15)).
-      Open speed items: **D2f-2b** (done), **D2f-2c**.
+      Open speed items: **D2f-2b** (done), **D2f-2c** (done).
 - [x] **D2f-2** (2026-11-15) the decode MoE (1-8 rows) is one fused routed-experts node (ExLlamaV3's
       `exl3_moe_coop`): decode 1.29-2.40x over per projection (C1/C2/C4, 512-8,192 deep), both
       rates, ranges apart; same plan and bits at 64+ rows
@@ -508,8 +508,15 @@ D1, D2 and T9 landed; details in the audit above):
       2,048-row chunks it is 1.32x (512 tokens), 0.79-0.84x (2,048) and 1.37x (8,192). Size the
       chunk by measured throughput (rule 11) for this model or in the chunk policy; then the
       2,048-token gap.
-- [ ] **D2f-2c** EXL3 MoE decode: 0.85-0.94x of ExLlamaV3 against D-085's 0.90x (fusion already
-      1.29-2.40x over per projection); close the remaining gap.
+- [x] **D2f-2c** (2026-11-19) EXL3 MoE decode against ExLlamaV3 ([report](experiments/m35-d2f2c/README.md)):
+      the census put native kernel time at ExLlamaV3's step time; the gap was launch gaps, because
+      the fused decode MoE kept these models' decode steps eager. `exl3.device.moe.coop` is now
+      capturable, so whole decode steps replay as graphs: 1.035-1.090x over main at C1/C2/C4
+      after 1,024 and C1 after 8,192 (Mistral Small 4 EXL3 2.03, Gemma 4 26B-A4B EXL3 4.10 and
+      2.54; ranges disjoint, solo greedy tokens identical), and 0.954-1.040x of ExLlamaV3. Not built: a one-expert coop launch for the shared expert
+      (ExLlamaV3's is slower than ours, 2.82 vs 2.68 ms a step) and o_proj as a GEMV (no win on
+      the GB10). **Open:** the MLA merged-`kv_b` k_b relayout runs every step (0.72 ms a step on
+      Mistral Small 4); the importer should split it into `split_kv_b` roles.
 - [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
       *Part landed (2026-11-16, [report](experiments/m35-d2f1c/README.md)):* the generic
       EXL3 source launched every decode product on the 16x16x128 tile (a cost-model tie);

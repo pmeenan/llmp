@@ -4015,6 +4015,39 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     bool finite = true;
     EXPECT_EQ(std::memcmp(first.data(), got.data(), got.size() * 4U), 0)
         << "a second run changed the output";
+    // D2f-2c: the decode MoE is capturable once its first run zeroed the lock
+    // area; a captured run, replayed twice over a poisoned output and
+    // scratch, repeats the eager output bit for bit (its prepare kernel
+    // rebuilds the tables, routing and counters on every replay).
+    if (cfg.tokens <= 8) {
+      ASSERT_TRUE(lowered->selected[0].call->capturable(**launch));
+      const auto cuda_stream = static_cast<cudaStream_t>(native_stream->handle);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+      auto captured = (*bound)->Run(*native_stream);
+      ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+      ASSERT_TRUE(captured.has_value()) << captured.error().detail;
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      for (int replay = 0; replay < 2; ++replay) {
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(d_y), 0x7F,
+                                  expected.size() * sizeof(float), cuda_stream),
+                  cudaSuccess);
+        ASSERT_EQ(
+            cudaMemsetAsync(reinterpret_cast<void*>(d_scratch), 0x5A, scratch_bytes, cuda_stream),
+            cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec, cuda_stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        std::vector<float> replayed(expected.size());
+        ASSERT_EQ(cudaMemcpy(replayed.data(), reinterpret_cast<const void*>(d_y),
+                             replayed.size() * 4U, cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(std::memcmp(first.data(), replayed.data(), replayed.size() * 4U), 0)
+            << "a replay of the captured fused MoE changed the output";
+      }
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
     for (std::size_t i = 0; i < got.size(); ++i) {
       finite = finite && std::isfinite(got[i]);
       if (!checked(static_cast<std::uint32_t>(i / kW))) continue;
