@@ -48,7 +48,7 @@
 //
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
-//   fp8_gemm|fp8_fused]
+//   fp8_gemm|fp8_fused|fp8_shared]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -1823,6 +1823,127 @@ void Fp8Fused(Bench& b, std::string_view only) {
   }
 }
 
+// XM1: block-FP8 products of one input (Qwen3.8-27B's sibling sets, K 5120)
+// three ways: each product quantizing the input itself (the plan before
+// XM1), one prepare_fp8_rows and each product over its rows (the shared
+// quantization), and one GEMM over the weights concatenated (lever B, an
+// import relayout: timing only, its outputs not compared). Rows 32 to 4096
+// (--rows one), 2 weight copies each. The first two write the same bits
+// (fp8_glu_gpu_test); the check here is all products' relative RMS, 0.
+void Fp8Shared(Bench& b, std::string_view only) {
+  struct Set {
+    std::string_view name;
+    std::vector<std::int64_t> n;
+  };
+  const std::array<Set, 3> kSets = {{{"qwen27.gdn_qkv+z", {10240, 6144}},
+                                     {"qwen27.q+k+v", {12288, 1024, 1024}},
+                                     {"qwen27.gate+up", {17408, 17408}}}};
+  constexpr std::int64_t kK = 5120;
+  constexpr std::size_t kCopies = 2;
+  std::mt19937 rng(23);
+  const auto weight = [&](std::int64_t n) {
+    format::TensorFormat f = Format(Encoding::kFp8Scaled, Layout::kSplit, kK, n);
+    f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    f.params.fp8_inputs = true;
+    std::vector<std::vector<decode::DevicePart>> parts;
+    for (std::size_t c = 0; c < kCopies; ++c) {
+      auto& sp = parts.emplace_back();
+      for (const auto& e : format::PartsOf(f).value().parts()) {
+        std::vector<std::uint8_t> bytes(e.bytes);
+        if (e.role == PartRole::kBlockScales) {
+          for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+            const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+            std::memcpy(bytes.data() + j, &v, 4);
+          }
+        } else {
+          for (auto& v : bytes) {
+            v = static_cast<std::uint8_t>(rng());
+            if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);  // not NaN
+          }
+        }
+        sp.push_back({.role = e.role, .address = b.Upload(bytes), .bytes = e.bytes});
+      }
+    }
+    return std::pair{f, parts};
+  };
+  const auto k = static_cast<std::uint64_t>(kK);
+  for (const Set& s : kSets) {
+    if (!only.empty() && !s.name.starts_with(only)) continue;
+    std::vector<std::pair<format::TensorFormat, std::vector<std::vector<decode::DevicePart>>>> ws;
+    std::int64_t total = 0;
+    std::string label;
+    for (const std::int64_t n : s.n) {
+      ws.push_back(weight(n));
+      total += n;
+      label += std::format("{}{}", label.empty() ? "N" : "+", n);
+    }
+    const auto concatenated = weight(total);
+    for (const std::int64_t rows : {32, 64, 128, 256, 512, 1024, 2048, 4096}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      const auto sum = static_cast<std::uint64_t>(total);
+      float* x = b.Upload(Normal(k * r64, 7));
+      // Each arm its own outputs, one after another per product.
+      std::array<float*, 3> y{};
+      for (auto& out : y) out = Pointer<float>(b.Allocate(sum * r64 * 4));
+      std::uint64_t scratch_bytes = decode::Fp8GemmScratch(k, sum, r64);
+      for (const std::int64_t n : s.n)
+        scratch_bytes =
+            std::max(scratch_bytes, decode::Fp8GemmScratch(k, static_cast<std::uint64_t>(n), r64));
+      void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+      const std::uint64_t payload_bytes = llmp::ir::Fp8PreparedBytes(k, r64);
+      auto* payload = Pointer<std::byte>(b.Allocate(payload_bytes));
+      const auto* scales =
+          reinterpret_cast<const float*>(payload + llmp::ir::Fp8PreparedScalesOffset(k, r64));
+      const auto arm = [&](int form) {
+        return b.Ours([&, form](void* stream, std::size_t r) -> Status {
+          if (form == 2) {
+            const decode::Product p{
+                .weight = {.format = concatenated.first, .parts = concatenated.second[r % kCopies]},
+                .outputs = sum,
+                .x = x,
+                .rows = r64,
+                .x_stride = k,
+                .y = y[2],
+                .y_stride = sum,
+                .scratch = scratch,
+                .scratch_bytes = scratch_bytes};
+            return decode::RunFp8Gemm(p, stream);
+          }
+          if (form == 1) {
+            if (auto ok = decode::RunFp8Prepare(x, r64, k, k, payload, payload_bytes, stream); !ok)
+              return ok;
+          }
+          float* out = y[static_cast<std::size_t>(form)];
+          for (const auto& [f, parts] : ws) {
+            const auto n = static_cast<std::uint64_t>(f.shape.ne[1]);
+            decode::Product p{.weight = {.format = f, .parts = parts[r % kCopies]},
+                              .outputs = n,
+                              .x = x,
+                              .rows = r64,
+                              .x_stride = k,
+                              .y = out,
+                              .y_stride = n,
+                              .scratch = scratch,
+                              .scratch_bytes = scratch_bytes};
+            if (form == 1) {
+              p.prepared_codes = payload;
+              p.prepared_scales = scales;
+            }
+            if (auto ok = decode::RunFp8Gemm(p, stream); !ok) return ok;
+            out += n * r64;
+          }
+          return Status{};
+        });
+      };
+      b.Report("fp8_shared", std::format("{} K{} {}", s.name, kK, label), rows,
+               {"each llmp.decode.fp8_gemm", "prepare_fp8_rows+each prepared_fp8_gemm",
+                std::format("one llmp.decode.fp8_gemm N{} (concatenated)", total)},
+               {arm(0), arm(1), arm(2)}, y[0], y[1], static_cast<std::size_t>(sum * r64), 0.0);
+    }
+  }
+}
+
 // F11-2b: the affine decode products (vector and vector_glu, 1 to 16 rows)
 // on Llama 3.3 70B's and Qwen3.8 27B's linears, in AWQ's format (4-bit,
 // group 128, F16 scales, zero points, F16 activations), GPTQ's (the same
@@ -2088,7 +2209,8 @@ int main(int argc, char** argv) {
       selected != "rows" && selected != "dense" && selected != "onebit" &&
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
       selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
-      selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused")
+      selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused" &&
+      selected != "fp8_shared")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -2121,6 +2243,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
     Fp8Fused(b, only);
+  }
+  if (selected == "fp8_shared") {
+    std::string_view only;  // --only: sets starting with it
+    for (int i = 1; i + 1 < argc; ++i)
+      if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
+    Fp8Shared(b, only);
   }
   if (selected == "nvfp4_dense") {
     bool atoms_only = false;

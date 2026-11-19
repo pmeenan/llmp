@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "kernels/common/composite_source.h"
+#include "kernels/decode/fp8_gemm.h"
+#include "kernels/decode/selected_fp8_rows.h"
 #include "kernels/decode/selected_grouped.h"
 #include "kernels/decode/selected_i16.h"
 #include "kernels/decode/selected_products.h"
@@ -37,6 +39,13 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
   }
   if (!encoding || *encoding == format::Encoding::kQ8_0) {
     auto prep = I16PrepareSelectedSource();
+    if (!prep) return std::unexpected(prep.error());
+    sources.push_back(std::move(*prep));
+  }
+  // XM1: block-FP8 rows prepared once for sibling products, where the build
+  // has the FP8 GEMM (implementations.cc declares it only then).
+  if ((!encoding || *encoding == format::Encoding::kFp8Scaled) && fp8::Available()) {
+    auto prep = Fp8RowsPrepareSelectedSource();
     if (!prep) return std::unexpected(prep.error());
     sources.push_back(std::move(*prep));
   }

@@ -163,6 +163,12 @@ struct Capability {
   // span. A shape-only query has no such fact. Other implementations of
   // the same formula can omit this requirement and compute its copies.
   bool needs_state_span = false;
+  // The implementation (by name) this one is a split form of: its
+  // first-stage and second-stage operations compute the same values as that
+  // one's single operation (XM1: prepared_fp8_gemm splits fp8_gemm at its
+  // input quantization). A planner rewrite that substitutes the split form
+  // for an incumbent checks the incumbent is this one. Empty: none.
+  std::string_view splits{};
   // A group may contain paths that do not expand. Its module can prove
   // whether the concrete query uses the declared expansion; null means
   // every matching query expands. The variant/source identity covers it.

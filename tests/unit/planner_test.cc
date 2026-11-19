@@ -392,6 +392,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"tf32_product", kElidesNothing},
     {"f16_attention_operands", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
+    {"shared_fp8_inputs", kElidesNothing},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -6899,6 +6900,131 @@ TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallyS
   EXPECT_EQ(std::ranges::count(Names(defaults, registry), "t.prepare"), 0);
 }
 
+// XM1: the block-FP8 products of one input share one quantization where
+// both prepared forms have candidates (prefill rows of a declared-FP8
+// weight): one prepare_fp8_rows, each product a prepared_fp8_product at its
+// place. Decode rows, other formats, a lone product, a write between and a
+// product a round-0 fusion took (product_add) keep their own.
+TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandidates) {
+  constexpr std::uint32_t kMinRows = 32;
+  const auto fp8_weight = +[](const ex::CapabilityQuery& q) {
+    const auto w = std::ranges::find(q.operands, 0, &ex::OperandFormat::operand);
+    return w != q.operands.end() && w->encoding == Encoding::kFp8Scaled;
+  };
+  auto prepare = Any(ir::Fused(ir::FusedKind::kPrepareFp8Rows));
+  prepare.shape.min_rows = kMinRows;
+  auto prepared = Any(ir::Fused(ir::FusedKind::kPreparedFp8Product));
+  prepared.shape.min_rows = kMinRows;
+  prepared.accepts = fp8_weight;
+  prepared.device.min_arch = 121;
+  prepared.splits = "t.gemm";
+  // The quantizing GEMM the prepared form splits (the same device needs),
+  // ahead of the generic product where it runs.
+  auto gemm = Any(ir::Primitive(Op::kMatMul));
+  gemm.shape.min_rows = kMinRows;
+  gemm.accepts = fp8_weight;
+  gemm.device.min_arch = 121;
+  gemm.priority = 5;
+  const auto registry =
+      Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+                Fake("t.prepare", prepare), Fake("t.prepared", prepared),
+                Fake("t.add", Any(ir::Fused(FusedKind::kMatMulAdd))),
+                Fake("t.plus", Any(ir::Primitive(Op::kAdd)))});
+  // A product whose first candidate is another implementation keeps it.
+  auto generic = Any(ir::Primitive(Op::kMatMul));
+  generic.priority = 9;
+  const auto elsewhere = Registry({Fake("t.product", generic), Fake("t.gemm", gemm),
+                                   Fake("t.prepare", prepare), Fake("t.prepared", prepared)});
+  // An incumbent of equal provenance and needs that is not the GEMM the
+  // prepared form splits keeps its products (it is another implementation's
+  // bits).
+  const auto other_gemm =
+      Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm_other", gemm),
+                Fake("t.prepare", prepare), Fake("t.prepared", prepared)});
+  struct Shape {
+    unsigned fp8 = 2, q8 = 0;
+    std::uint64_t rows = 64;
+    bool same_x = true, write_between = false, residual = false;
+  };
+  const auto graph = [](Shape g) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x =
+        g.write_between ? b.State(F32({256, g.rows}), ir::StateRef{}) : b.Input(F32({256, g.rows}));
+    std::uint16_t role = 0;
+    const auto product = [&](Encoding encoding) {
+      if (g.write_between && role == 1)
+        b.CacheStore(x, b.Input(F32({256, 1})),
+                     b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1}))));
+      format::TensorFormat f{
+          .encoding = encoding,
+          .layout = encoding == Encoding::kFp8Scaled ? Layout::kSplit : Layout::kGgmlBlocks,
+          .stacked = 1,
+          .shape = ir::ShapeOf({256, 128})};
+      if (encoding == Encoding::kFp8Scaled) {
+        f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+        f.params.fp8_inputs = true;
+      }
+      const auto w = b.Weight(f, W(role++));
+      return b.MatMul(w, g.same_x ? x : b.Input(F32({256, g.rows})));
+    };
+    for (unsigned i = 0; i < g.fp8; ++i) b.Output(product(Encoding::kFp8Scaled));
+    for (unsigned i = 0; i < g.q8; ++i) b.Output(product(Encoding::kQ8_0));
+    if (g.residual) b.Output(b.Add(product(Encoding::kFp8Scaled), b.Input(F32({128, g.rows}))));
+    return Finish(b);
+  };
+  const auto pattern = FindPattern("shared_fp8_inputs");
+  ASSERT_NE(pattern, nullptr);
+  EXPECT_FALSE(pattern->numerical_change.has_value());
+  EXPECT_EQ(pattern->round, 2);
+  const Policy policy;
+  const auto count = [&](const StepPlan& plan, std::string_view name) {
+    return std::ranges::count(Names(plan, registry), name);
+  };
+  for (const unsigned readers : {2U, 3U}) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckMatcherRewrites("shared_fp8_inputs", graph({.fp8 = readers}), registry, &policy));
+    const auto planned = PlanOf(graph({.fp8 = readers}), registry, policy);
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_fp8_inputs"), 1);
+    EXPECT_EQ(count(planned, "t.prepare"), 1);
+    EXPECT_EQ(count(planned, "t.prepared"), readers);
+    EXPECT_EQ(count(planned, "t.product"), 0);
+    const auto kept = PlanOf(graph({.fp8 = readers}), elsewhere, policy);
+    EXPECT_EQ(std::ranges::count(Names(kept, elsewhere), "t.prepared"), 0);
+    EXPECT_EQ(std::ranges::count(Names(kept, elsewhere), "t.product"), readers);
+    const auto renamed = PlanOf(graph({.fp8 = readers}), other_gemm, policy);
+    EXPECT_EQ(std::ranges::count(Names(renamed, other_gemm), "t.prepared"), 0);
+    EXPECT_EQ(std::ranges::count(Names(renamed, other_gemm), "t.prepare"), 0);
+    EXPECT_EQ(std::ranges::count(Names(renamed, other_gemm), "t.gemm_other"), readers);
+  }
+  // Another format's sibling keeps its own product; the FP8 pair shares.
+  const auto mixed = PlanOf(graph({.fp8 = 2, .q8 = 1}), registry, policy);
+  EXPECT_EQ(count(mixed, "t.prepare"), 1);
+  EXPECT_EQ(count(mixed, "t.prepared"), 2);
+  EXPECT_EQ(count(mixed, "t.product"), 1);
+  // product_add (round 0) keeps its product; the other two share.
+  const auto added = PlanOf(graph({.fp8 = 2, .residual = true}), registry, policy);
+  EXPECT_EQ(count(added, "t.add"), 1);
+  EXPECT_EQ(count(added, "t.prepare"), 1);
+  EXPECT_EQ(count(added, "t.prepared"), 2);
+  // Refusals: decode rows, one product, other inputs, other formats, a write
+  // between: no prepare, every product its own.
+  const SelectionView view(registry, kDevice, policy, false, false);
+  for (const Shape negative :
+       {Shape{.rows = kMinRows - 1}, Shape{.rows = 4}, Shape{.fp8 = 1}, Shape{.same_x = false},
+        Shape{.fp8 = 0, .q8 = 3}, Shape{.write_between = true}}) {
+    const auto g = graph(negative);
+    const MatchContext context(g, view);
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i)
+      if (g.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+    if (negative.write_between) continue;  // the fake registry stores nothing
+    const auto plan = PlanOf(graph(negative), registry, policy);
+    EXPECT_EQ(count(plan, "t.prepare"), 0);
+    EXPECT_EQ(count(plan, "t.prepared"), 0);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;
@@ -6909,6 +7035,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"shared_i16_inputs",
        "PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts",
        "PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts"},
+      {"shared_fp8_inputs",
+       "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
       {"block32_i16_product",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority"},

@@ -1422,7 +1422,8 @@ TEST_F(GgmlCublasTest, PermutedAffineWeightsSelectOnlyTheirOwnDecoder) {
                                  llmp::ir::Fused(FusedKind::kInverseRopeGroupedMatMul),
                                  llmp::ir::Fused(FusedKind::kGroupedStores),
                                  llmp::ir::Fused(FusedKind::kPreparedProducts),
-                                 llmp::ir::Fused(FusedKind::kPreparedI16Product)};
+                                 llmp::ir::Fused(FusedKind::kPreparedI16Product),
+                                 llmp::ir::Fused(FusedKind::kPreparedFp8Product)};
   std::size_t scanned = 0, predicated = 0;
   std::vector<std::string> open_elsewhere;  // open weight-op operands outside the mixed GLUs
   for (const auto& impl : impls) {

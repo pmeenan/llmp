@@ -574,3 +574,18 @@ LLMP_FUSED(kPrepareI16, "prepare_i16", 0, 1, 1, InferPrepareI16, ValidateNone, k
 LLMP_FUSED(kPreparedI16Product, "prepared_i16_product", sizeof(ProductParams), 3, 3,
            InferPreparedI16Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
            -1, -1)
+// Block-FP8 activation rows (XM1): x F32 dense [K, rows] (K a multiple of
+// 128, one batch) quantized per row and 128-value group to E4M3 with an F32
+// scale, as a checkpoint declaring FP8 inputs defines it: payload U8 dense
+// [ir::Fp8PreparedBytes(K, rows)], the codes [K, rows] then, from the next
+// 256-byte boundary, the scales [K / 128, rows]. Shared by every block-FP8
+// product of x (the products' own quantization, done once).
+LLMP_FUSED(kPrepareFp8Rows, "prepare_fp8_rows", 0, 1, 1, InferPrepareFp8Rows, ValidateNone, kFixed,
+           kWhole, false, NoDecomposition, kNone, 0, -1, -1)
+// (block-FP8 weight declaring FP8 inputs, raw F32 x, prepare_fp8_rows(x)):
+// ProductParams; the product of the weight and x's prepared rows, the same
+// value as the MatMul's quantizing implementation. x stays a source (its
+// shape and the payload's dependency).
+LLMP_FUSED(kPreparedFp8Product, "prepared_fp8_product", sizeof(ProductParams), 3, 3,
+           InferPreparedFp8Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
+           -1, -1)

@@ -1550,7 +1550,9 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
     EXPECT_EQ(HasDecomposition(Fused(static_cast<FusedKind>(k))),
               static_cast<FusedKind>(k) != FusedKind::kGroupedStores &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareI16 &&
-                  static_cast<FusedKind>(k) != FusedKind::kPreparedI16Product)
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedI16Product &&
+                  static_cast<FusedKind>(k) != FusedKind::kPrepareFp8Rows &&
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedFp8Product)
         << k;
   }
   EXPECT_FALSE(HasDecomposition(Fused(FusedKind::kNone)));
@@ -2121,6 +2123,62 @@ TEST(IrI16, OpaquePreparationHasExactSchemaAndNoSurrogateDecomposition) {
     EXPECT_TRUE(std::move(b).Finish());
   }
   for (const auto kind : {FusedKind::kPrepareI16, FusedKind::kPreparedI16Product}) {
+    EXPECT_FALSE(HasDecomposition(Fused(kind)));
+    ASSERT_NE(Traits(Fused(kind)), nullptr);
+    EXPECT_EQ(Traits(Fused(kind))->reference, ReferencePath::kNone);
+  }
+}
+
+// XM1: block-FP8 prepared rows have an exact byte schema (codes, then the
+// scales from the next 256 bytes), only a declared-FP8 weight's prepared
+// product reads them, and neither op has a surrogate decomposition.
+TEST(IrFp8Rows, PreparedRowsHaveExactSchemaAndNoSurrogateDecomposition) {
+  EXPECT_EQ(Fp8PreparedScalesOffset(256, 3), 768U);
+  EXPECT_EQ(Fp8PreparedBytes(256, 3), 768U + (2 * 3 * 4));
+  EXPECT_EQ(Fp8PreparedScalesOffset(128, 1), 128U + 128U);
+  EXPECT_EQ(Fp8PreparedBytes(128, 1), 256U + 4U);
+  EXPECT_EQ(Fp8PreparedBytes(192, 2), 0U);
+  EXPECT_EQ(Fp8PreparedBytes(0, 2), 0U);
+  for (unsigned bad = 0; bad < 9; ++bad) {
+    SCOPED_TRACE(bad);
+    Builder b;
+    const auto x = b.Input(F32({256, 3}));
+    const auto p = b.Fused(FusedKind::kPrepareFp8Rows, std::array{x})[0];
+    EXPECT_EQ(b.tensor(p).format.encoding, Encoding::kU8);
+    EXPECT_EQ(b.tensor(p).shape().ne, ShapeOf({Fp8PreparedBytes(256, 3)}).ne);
+    auto payload = p;
+    if (bad == 1) payload = b.Input(Dense(Encoding::kI8, ShapeOf({Fp8PreparedBytes(256, 3)})));
+    if (bad == 2) payload = b.Input(Dense(Encoding::kU8, ShapeOf({Fp8PreparedBytes(256, 3) - 1})));
+    if (bad == 3) payload = b.Input(Dense(Encoding::kU8, ShapeOf({Fp8PreparedBytes(256, 2)})));
+    format::TensorFormat f{.encoding = bad == 6 ? Encoding::kQ8_0 : Encoding::kFp8Scaled,
+                           .layout = bad == 6 ? Layout::kGgmlBlocks : Layout::kSplit,
+                           .stacked = 1,
+                           .shape = ShapeOf({256, 128})};
+    if (bad != 6) {
+      f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+      f.params.fp8_inputs = bad != 7;
+    }
+    const auto w = b.Weight(f, WeightRef{});
+    ProductParams params{};
+    if (bad == 4) params.arithmetic = ProductArithmetic::kBlock32I16F32;
+    if (bad == 5) params.accumulate = Accumulate::kF32;
+    const auto input = bad == 8 ? b.Input(F32({256, 2})) : x;
+    const auto y =
+        b.Fused(FusedKind::kPreparedFp8Product, std::array{w, input, payload}, params)[0];
+    if (bad) {
+      EXPECT_FALSE(b.ok());
+      continue;
+    }
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({128, 3}).ne);
+    b.Output(y);
+    EXPECT_TRUE(std::move(b).Finish());
+  }
+  {
+    Builder b;
+    b.Fused(FusedKind::kPrepareFp8Rows, std::array{b.Input(F32({192, 3}))});
+    EXPECT_FALSE(b.ok()) << "K off the 128-value group";
+  }
+  for (const auto kind : {FusedKind::kPrepareFp8Rows, FusedKind::kPreparedFp8Product}) {
     EXPECT_FALSE(HasDecomposition(Fused(kind)));
     ASSERT_NE(Traits(Fused(kind)), nullptr);
     EXPECT_EQ(Traits(Fused(kind))->reference, ReferencePath::kNone);

@@ -389,7 +389,12 @@ primitive ids). It is deterministic. The steps:
   builders' order rather than `fused.prepared_products`, which would
   move the products to one place;
   placement keeps the prepared input's source live with it, as GGML's
-  prepared product reads both) and the batch `grouped_stores`
+  prepared product reads both), `shared_fp8_inputs` (XM1, round 2:
+  two or more block-FP8 W8A8 products of one F32 input whose first
+  choice is the quantizing `fp8_gemm` share one `fused.prepare_fp8_rows`,
+  the E4M3 codes and F32 group scales `fp8_gemm` wrote into its scratch,
+  each read by a `fused.prepared_fp8_product`; bit-identical, so no
+  numerical change is declared) and the batch `grouped_stores`
   (consecutive independent cache stores under one implementation of the
   `fused.grouped_stores` key whose capability declares a `batch`, up to
   16 as `set_rows_group.h` and `llmp.set_rows.grouped_quant` take; the

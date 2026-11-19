@@ -200,6 +200,21 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       where it measures faster, and every product of one input shares one activation
       quantization (Q8_1, MXFP8, NVFP4 W4A4, block-FP8 W8A8). Concatenation is a lossless
       import relayout (D-113). After F7f and FP8P (same quantization paths).
+      **First win landed (XM1, 2026-11-19;
+      [report](experiments/m35-xm1/README.md))**: block-FP8 W8A8 sibling products of
+      one F32 input share one activation quantization (`fused.prepare_fp8_rows` +
+      `fused.prepared_fp8_product`; `llmp.decode.prepare_fp8_rows` /
+      `prepared_fp8_gemm`; planner pattern `shared_fp8_inputs`), bit-identical; the
+      operator is 1.005-1.215x and never slower; Qwen3.8-27B-FP8 8K prefill 1.032x
+      of main (0.787 of vLLM), decode unchanged. Open: NVFP4 W4A4 dense sharing
+      (Llama 3.3 70B, Qwen3.8-27B NVFP4, Scout), the GGUF MMQ pair extended to every
+      product of one input, small-row q|k|v concatenation (1.117x at 32 rows, 1.084x
+      at 64), and a GPU unit test for the `selected_fp8_rows` Lower/Bind/Run path
+      (`fp8_shared_gpu_test` runs the planned q/k/v + gate/up graph end to end; a
+      direct per-source test is still open). Review follow-up: `MeasuredIncumbent`
+      makes `shared_fp8_inputs` refuse sharing even when the measured first choice
+      is `fp8_gemm` itself; it should accept that case (the incumbent check names
+      the split implementation, `Capability::splits`).
 - [ ] **XM2 shared FA2-class prefill attention**: one tensor-core prefill attention
       for the common head sizes (D64-D256, GQA, sinks, sliding window, MLA's expanded
       form), competitive with FlashAttention-2 / FlashInfer on GB10 and sm_86; also

@@ -18,6 +18,12 @@
 //   overlapping the output, a swapped or unknown GLU;
 // - the fused declarations (llmp.decode.fp8_glu_gemm and fp8_gemm_add)
 //   admit sm_121 only, as fp8_gemm does.
+// - XM1: RunFp8Prepare writes exactly the codes and scales RunFp8Gemm
+//   quantizes into its own scratch, and RunFp8Gemm over those prepared rows
+//   writes each sibling product's own bits (with and without a residual,
+//   packed and strided inputs, rows not a multiple of 128); prepared rows
+//   that are misaligned, split, or given with a GLU are refused; the
+//   declarations (prepare_fp8_rows, prepared_fp8_gemm) admit sm_121 only.
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -463,6 +469,149 @@ TEST_F(Fp8GluTest, ProductAddInTheEpilogueIsTheProductThenTheAddAtTheFusedBand) 
     for (std::size_t i = 0; i < yn; ++i) want[i] += residual_host[i];
     const auto got = Get<float>(fused, yn);
     EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0) << "the epilogue's add differs";
+  }
+}
+
+// XM1: sibling products of one input share one quantization, bit for bit
+// each product's own.
+TEST_F(Fp8GluTest, PreparedRowsAreEachProductsOwnQuantization) {
+  const auto all = decode::Implementations();
+  for (const std::string_view name : {"llmp.decode.prepare_fp8_rows.fp8_scaled.split",
+                                      "llmp.decode.prepared_fp8_gemm.fp8_scaled.split"}) {
+    SCOPED_TRACE(name);
+    const auto at = std::ranges::find(all, name, &llmp::execution::Implementation::name);
+    ASSERT_EQ(at != all.end(), fp8::Available());
+    if (at == all.end()) continue;
+    const auto& c = *at->capability;
+    EXPECT_EQ(c.device.min_arch, 121U);
+    EXPECT_EQ(c.device.max_arch, 121U);
+    EXPECT_EQ(c.shape.min_rows, decode::kFp8GemmMinRows);
+    EXPECT_EQ(c.shape.max_rows, decode::kMaxMatrixRows);
+    EXPECT_FALSE(c.row_invariant);
+    EXPECT_EQ(c.op, name.find("prepare_") != std::string_view::npos
+                        ? ir::Fused(ir::FusedKind::kPrepareFp8Rows)
+                        : ir::Fused(ir::FusedKind::kPreparedFp8Product));
+  }
+  if (Arch() != 121 || !fp8::Available()) GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  std::mt19937 rng(47);
+  struct Case {
+    std::uint64_t k, rows, x_stride;
+    std::vector<std::uint64_t> n;
+  };
+  for (const Case& cs :
+       {Case{256, 32, 256, {384, 128, 256}}, Case{1024, 300, 1024 + 64, {512, 256}},
+        Case{5120, 513, 5120, {1024, 128, 128}}, Case{5120, 129, 5120 + 128, {6144, 1024}}}) {
+    SCOPED_TRACE(std::format("k {} rows {} x_stride {}", cs.k, cs.rows, cs.x_stride));
+    const std::size_t xn = cs.x_stride * (cs.rows - 1) + cs.k;
+    const float* x = Upload(Values(xn, rng));
+    const std::uint64_t bytes = ir::Fp8PreparedBytes(cs.k, cs.rows);
+    ASSERT_NE(bytes, 0U);
+    auto* payload = reinterpret_cast<std::byte*>(Allocate(bytes));
+    cudaMemset(payload, 0xA5, bytes);
+    ASSERT_TRUE(decode::RunFp8Prepare(x, cs.rows, cs.x_stride, cs.k, payload, bytes, nullptr));
+    const auto prepared_bytes = Get<std::uint8_t>(payload, bytes);
+    const auto* scales =
+        reinterpret_cast<const float*>(payload + ir::Fp8PreparedScalesOffset(cs.k, cs.rows));
+    for (const std::uint64_t n : cs.n) {
+      SCOPED_TRACE(std::format("n {}", n));
+      DeviceWeight w;
+      w.format = format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                      .layout = Layout::kSplit,
+                                      .stacked = 1,
+                                      .shape = ir::ShapeOf({cs.k, n})};
+      w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+      w.format.params.fp8_inputs = true;
+      for (const auto& e : format::PartsOf(w.format).value().parts()) {
+        std::vector<std::uint8_t> b(e.bytes);
+        if (e.role == format::PartRole::kBlockScales) {
+          for (std::size_t j = 0; j + 3 < b.size(); j += 4) {
+            const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+            std::memcpy(b.data() + j, &v, 4);
+          }
+        } else {
+          for (auto& v : b) {
+            v = static_cast<std::uint8_t>(rng());
+            if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+          }
+        }
+        w.parts.push_back({.role = e.role, .address = Upload(b), .bytes = e.bytes});
+      }
+      const std::size_t yn = n * cs.rows;
+      const auto residual_host = Values(yn, rng);
+      const float* residual = Upload(residual_host);
+      const auto poison = std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN());
+      for (const bool with_c : {false, true}) {
+        SCOPED_TRACE(with_c ? "with a residual" : "plain");
+        const std::uint64_t need = decode::Fp8GemmScratch(cs.k, n, cs.rows, with_c);
+        const std::uint64_t need_prepared =
+            decode::Fp8GemmScratch(cs.k, n, cs.rows, with_c, /*prepared=*/true);
+        EXPECT_LT(need_prepared, need);
+        auto* scratch = reinterpret_cast<std::byte*>(Allocate(need));
+        void* workspace =
+            need_prepared ? reinterpret_cast<void*>(Allocate(need_prepared)) : nullptr;
+        decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                          .outputs = n,
+                          .x = x,
+                          .rows = cs.rows,
+                          .x_stride = cs.x_stride,
+                          .y = Upload(poison),
+                          .y_stride = n,
+                          .scratch = scratch,
+                          .scratch_bytes = need};
+        p.c = with_c ? residual : nullptr;
+        p.c_stride = n;
+        ASSERT_TRUE(decode::RunFp8Gemm(p, nullptr).has_value());
+        // The product's own quantization is the prepared payload, byte for byte.
+        const auto own = Get<std::uint8_t>(scratch, bytes);
+        EXPECT_EQ(std::memcmp(own.data(), prepared_bytes.data(), cs.rows * cs.k), 0)
+            << "the prepared codes differ";
+        const std::size_t at = ir::Fp8PreparedScalesOffset(cs.k, cs.rows);
+        EXPECT_EQ(std::memcmp(own.data() + at, prepared_bytes.data() + at, bytes - at), 0)
+            << "the prepared scales differ";
+        auto q = p;
+        q.y = Upload(poison);
+        q.scratch = workspace;
+        q.scratch_bytes = need_prepared;
+        q.prepared_codes = payload;
+        q.prepared_scales = scales;
+        const auto r = decode::RunFp8Gemm(q, nullptr);
+        ASSERT_TRUE(r.has_value()) << r.error();
+        const auto want = Get<float>(p.y, yn), got = Get<float>(q.y, yn);
+        EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0)
+            << "the product over prepared rows differs";
+        // Refusals write nothing.
+        auto* y = Upload(poison);
+        const auto refused = [&](decode::Product bad, const char* what) {
+          bad.y = y;
+          EXPECT_FALSE(decode::RunFp8Gemm(bad, nullptr).has_value()) << what;
+        };
+        auto bad = q;
+        bad.prepared_scales = nullptr;
+        refused(bad, "codes without scales");
+        bad = q;
+        bad.prepared_scales = scales + 4;
+        refused(bad, "scales apart from the codes");
+        bad = q;
+        bad.prepared_codes = payload + 4;
+        refused(bad, "misaligned codes");
+        bad = q;
+        bad.up = x;
+        bad.up_stride = cs.x_stride;
+        refused(bad, "a GLU over prepared rows");
+        bad = q;
+        bad.prepared_codes = y;
+        bad.prepared_scales = reinterpret_cast<const float*>(
+            reinterpret_cast<const std::byte*>(y) + ir::Fp8PreparedScalesOffset(cs.k, cs.rows));
+        refused(bad, "prepared rows overlapping the output");
+        for (const float v : Get<float>(y, yn)) ASSERT_TRUE(std::isnan(v)) << "a refusal wrote y";
+      }
+    }
+    // The prepare refuses a short or misaligned payload and K off the group.
+    EXPECT_FALSE(decode::RunFp8Prepare(x, cs.rows, cs.x_stride, cs.k, payload, bytes - 1, nullptr));
+    EXPECT_FALSE(
+        decode::RunFp8Prepare(x, cs.rows, cs.x_stride, cs.k, payload + 4, bytes - 4, nullptr));
+    EXPECT_FALSE(
+        decode::RunFp8Prepare(x, cs.rows, cs.x_stride, cs.k - 64, payload, bytes, nullptr));
   }
 }
 

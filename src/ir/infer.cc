@@ -741,6 +741,36 @@ Out InferPreparedI16Product(const Ctx& c) {
   return FloatResult(S(w.ne(1), x.ne(1)), Encoding::kF32);
 }
 
+Out InferPrepareFp8Rows(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  const auto& x = *c.src(0);
+  const std::uint64_t bytes = Fp8PreparedBytes(x.ne(0), x.ne(1));
+  LLMP_TRY(Want(x.format.encoding == Encoding::kF32 && x.format.layout == format::Layout::kDense &&
+                    bytes != 0 && x.ne(2) == 1 && x.ne(3) == 1,
+                c, "FP8 row preparation requires one batch of F32 rows, K a multiple of 128"));
+  return One(Fresh(S(bytes), Encoding::kU8), false);
+}
+Out InferPreparedFp8Product(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  LLMP_TRY(FloatSrc(c, 1));
+  LLMP_TRY(Readable(c, 2));
+  const auto& w = *c.src(0);
+  const auto& x = *c.src(1);
+  const auto& p = *c.src(2);
+  const auto params = c.params<ProductParams>();
+  LLMP_TRY(Want(
+      params.arithmetic == ProductArithmetic::kImplementation &&
+          params.accumulate == Accumulate::kDefault && params.hint == ProductHint::kNone &&
+          w.format.encoding == Encoding::kFp8Scaled && w.format.params.fp8_inputs && w.ne(0) > 0 &&
+          w.ne(1) > 0 && w.ne(2) == 1 && w.ne(3) == 1 && x.format.encoding == Encoding::kF32 &&
+          x.format.layout == format::Layout::kDense && x.ne(0) == w.ne(0) && x.ne(2) == 1 &&
+          x.ne(3) == 1 && p.format.encoding == Encoding::kU8 &&
+          p.format.layout == format::Layout::kDense && Fp8PreparedBytes(x.ne(0), x.ne(1)) != 0 &&
+          p.shape().ne == S(Fp8PreparedBytes(x.ne(0), x.ne(1))).ne && IsContiguous(p),
+      c, "prepared FP8 product requires a declared-FP8 weight and x's prepared rows"));
+  return FloatResult(S(w.ne(1), x.ne(1)), Encoding::kF32);
+}
+
 Out InferExpertSort(const Ctx& c) {
   LLMP_TRY(IndexSrc(c, 0));
   const auto p = c.params<ExpertSortParams>();
@@ -2022,7 +2052,9 @@ Out InferFused(const Ctx& c) {
   static_assert((infer != &InferInvalid && infer != &InferBatchKey) ==                    \
                 (ReferencePath::ref != ReferencePath::kNone ||                            \
                  FusedKind::kind == FusedKind::kPrepareI16 ||                             \
-                 FusedKind::kind == FusedKind::kPreparedI16Product));
+                 FusedKind::kind == FusedKind::kPreparedI16Product ||                     \
+                 FusedKind::kind == FusedKind::kPrepareFp8Rows ||                         \
+                 FusedKind::kind == FusedKind::kPreparedFp8Product));
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED
@@ -2077,7 +2109,8 @@ std::expected<Inferred, VerifyError> Infer(OpKey key,
   // Invalid-as-node fused keys keep their parameter error below. Valid keys
   // share static bounds; decompositions refine parameter-dependent arities.
   if (traits->reference != ReferencePath::kNone || key == Fused(FusedKind::kPrepareI16) ||
-      key == Fused(FusedKind::kPreparedI16Product)) {
+      key == Fused(FusedKind::kPreparedI16Product) || key == Fused(FusedKind::kPrepareFp8Rows) ||
+      key == Fused(FusedKind::kPreparedFp8Product)) {
     LLMP_TRY(Arity(c, traits->required_sources, traits->max_sources));
   }
   const auto& dispatch = key.op == Op::kFused

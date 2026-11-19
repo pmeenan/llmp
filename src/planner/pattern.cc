@@ -1453,6 +1453,81 @@ void SharedI16Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
         c.builder().FusedBytes(FusedKind::kPreparedI16Product, source, product.params, {})[0]);
 }
 
+// XM1 (round 2, after every fusion that takes a product): the products of
+// one F32 input that a block-FP8 GEMM computes over that input's own
+// per-row quantization (a weight declaring FP8 inputs) share one: one
+// prepare_fp8_rows at the first product's place, each product a
+// prepared_fp8_product of it at its own. The same kernels on the same
+// values, so no numerical change: the candidates' own gates (rows, device,
+// the stage's declared_fp8_inputs) decide, and a decode or row-invariant
+// plan, which has no candidate, keeps its products. A product a round-0
+// fusion took (kMatMulAdd, kGluMatMul) quantizes its own input still.
+std::optional<Match> SharedFp8Match(const MatchContext& c, NodeId anchor) {
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(first))
+    return std::nullopt;
+  const auto x = first.src[1];
+  const auto& xd = c.tensor(x);
+  const std::uint64_t bytes = ir::Fp8PreparedBytes(xd.ne(0), xd.ne(1));
+  if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
+      bytes == 0 || xd.ne(2) != 1 || xd.ne(3) != 1)
+    return std::nullopt;
+  ir::TensorDesc payload;
+  payload.format = ir::Dense(format::Encoding::kU8, ir::ShapeOf({bytes}));
+  payload.nb = ir::NaturalStrides(payload.format);
+  const auto products = [&](NodeId reader) {
+    const auto& product = c.node(reader);
+    if (c.taken(reader) || product.key != Prim(Op::kMatMul) || product.src[1] != x ||
+        !DefaultProduct(product))
+      return false;
+    const std::array<const ir::TensorDesc*, 3> src{&c.tensor(product.src[0]), &xd, &payload};
+    const std::array<const ir::TensorDesc*, 1> out{&c.tensor(product.out[0])};
+    const auto prepared = c.view().NextCandidate(ir::Fused(FusedKind::kPreparedFp8Product), src,
+                                                 out, product.params, std::nullopt);
+    // Only where the product would have taken that GEMM with its own
+    // quantization: its first candidate one of the same build with the same
+    // device needs (the quantizing form), never one a measurement put first
+    // (another implementation's bits stay its own).
+    const auto incumbent = c.view().NextCandidate(c.graph(), product, product.key, std::nullopt);
+    if (!prepared || !incumbent || c.view().MeasuredIncumbent(c.graph(), product)) return false;
+    const auto& a = c.view().registry().at(*prepared);
+    const auto& b = c.view().registry().at(*incumbent);
+    return a.capability && b.capability && !a.capability->splits.empty() &&
+           a.capability->splits == b.name && a.source == b.source && a.revision == b.revision &&
+           a.build == b.build && a.capability->device.needs == b.capability->device.needs &&
+           a.capability->device.min_arch == b.capability->device.min_arch;
+  };
+  const std::array<const ir::TensorDesc*, 1> xs{&xd}, po{&payload};
+  if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPrepareFp8Rows), xs, po))
+    return std::nullopt;
+  if (!products(anchor)) return std::nullopt;
+  Match match;
+  match.nodes.push_back(anchor);
+  for (const auto reader : c.readers(x)) {
+    if (reader <= anchor || std::ranges::contains(match.nodes, reader)) continue;
+    bool unwritten = true;
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i)
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}),
+                       [&](TensorId root) { unwritten = unwritten && root != c.graph().root(x); });
+    if (unwritten && products(reader)) match.nodes.push_back(reader);
+  }
+  if (match.nodes.size() < 2) return std::nullopt;
+  match.sources.push_back(x);
+  return match;
+}
+void SharedFp8Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& product = c.original().node(m.nodes.at(index));
+  ContextOf(c, product);
+  if (index == 0) {
+    c.local().assign(1, TensorId{});
+    const std::array source{c.Map(m.sources.front())};
+    c.local()[0] = c.builder().Fused(FusedKind::kPrepareFp8Rows, source)[0];
+  }
+  const std::array source{c.Map(product.src[0]), c.Map(product.src[1]), c.local()[0]};
+  c.Set(product.out[0],
+        c.builder().FusedBytes(FusedKind::kPreparedFp8Product, source, product.params, {})[0]);
+}
+
 // bf16_branch (round 1): the product of a BF16 weight whose result only a
 // split gated residual reads, as its branch, records it in BF16 from a BF16
 // input (rounding there: a policy enables it, the image's).
@@ -2895,6 +2970,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &SharedI16Rewrite,
             .numerical_change = NumericalChange::kBlock32I16ProductInput,
+            .round = 2},
+    Pattern{.name = "shared_fp8_inputs",
+            .result = ir::Fused(FusedKind::kPreparedFp8Product),
+            .anchors = kProductAnchors,
+            .match = &SharedFp8Match,
+            .own_checks = true,
+            .rewrite = &SharedFp8Rewrite,
             .round = 2},
     Pattern{.name = "block32_i16_product",
             .result = ir::Primitive(Op::kMatMul),

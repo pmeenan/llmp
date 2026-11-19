@@ -1258,6 +1258,17 @@ if(LLMP_CUDA)
                                                  llmp_decode_kernels)
   llmp_gpu_gtest(fp8_glu_gpu_test DISCRETE ALL)
 
+  # XM1: the block-FP8 sibling products' shared quantization through the
+  # real planner, decode source and step program (sm_121a; skips elsewhere).
+  add_executable(fp8_shared_gpu_test fp8_shared_gpu_test.cc)
+  target_include_directories(fp8_shared_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(fp8_shared_gpu_test PRIVATE llmp_ggml_kernels llmp_engine llmp_runner_kernels
+                                                    llmp_components llmp_spec llmp_cuda_device_memory
+                                                    llmp_decode_kernels)
+  llmp_cublas_runpath(fp8_shared_gpu_test)
+  llmp_gpu_gtest(fp8_shared_gpu_test DISCRETE ALL)
+
   add_executable(kv_quant_gpu_test kv_quant_gpu_test.cc)
   target_include_directories(kv_quant_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")

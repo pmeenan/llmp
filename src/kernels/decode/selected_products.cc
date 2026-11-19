@@ -70,7 +70,8 @@ struct SingleGeometry : ActivationGeometry {
   ir::GluParams glu{};
 };
 bool Fp8Template(Template t) {
-  return t == Template::kFp8Gemm || t == Template::kFp8GluGemm || t == Template::kFp8GemmAdd;
+  return t == Template::kFp8Gemm || t == Template::kFp8GluGemm || t == Template::kFp8GemmAdd ||
+         t == Template::kPreparedFp8Gemm;
 }
 struct GluGeometry : ActivationGeometry {
   WeightGeometry gate;
@@ -148,6 +149,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
                                                    std::span<const SelectedOperand> inputs,
                                                    std::span<const SelectedOperand> outputs) {
   const bool prepared = tmpl == Template::kPreparedI16Product;
+  // XM1: (w, x, prepare_fp8_rows(x)).
+  const bool fp8_rows = tmpl == Template::kPreparedFp8Gemm;
   const bool glu = tmpl == Template::kFp8GluGemm;
   const bool add = tmpl == Template::kFp8GemmAdd;
   if (glu || add) {
@@ -157,6 +160,10 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         node.nsrc != inputs.size() || node.nout != 1 || outputs.size() != 1 ||
         (glu ? (inputs.size() != 3 && inputs.size() != 4) : inputs.size() != 3))
       return Reject("selected FP8 GEMM requires its fused GLU or residual product");
+  } else if (fp8_rows) {
+    if (node.key != ir::Fused(ir::FusedKind::kPreparedFp8Product) || node.nsrc != 3 ||
+        node.nout != 1 || inputs.size() != 3 || outputs.size() != 1)
+      return Reject("selected prepared FP8 GEMM requires one prepared_fp8_product");
   } else if (node.key != (prepared ? ir::Fused(ir::FusedKind::kPreparedI16Product)
                                    : ir::Primitive(ir::Op::kMatMul)) ||
              node.nsrc != (prepared ? 3 : 2) || node.nout != 1 ||
@@ -264,6 +271,22 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         return Reject("selected FP8 GEMM residual rows must be packed float4s");
     }
   }
+  if (fp8_rows) {
+    const auto& payload = inputs[2];
+    g.p_bytes = ir::Fp8PreparedBytes(g.k, g.rows);
+    if (g.batches2 != 1 || g.batches3 != 1 || g.p_bytes == 0 ||
+        payload.desc.format.encoding != format::Encoding::kU8 ||
+        payload.desc.format.layout != format::Layout::kDense ||
+        payload.desc.shape().ne != ir::ShapeOf({g.p_bytes}).ne || !ir::IsContiguous(payload.desc) ||
+        !payload.parts.empty() || !payload.tensor)
+      return Reject("prepared FP8 rows require one batch and their exact dense byte schema");
+    g.prepared = payload.tensor;
+    const auto pf = g.prepared.facts();
+    if (pf.type != StorageType::kI8 || !pf.contiguous || !Matches(payload.desc, pf))
+      return Reject("prepared FP8 rows' physical payload differs");
+    g.p_ne = pf.ne;
+    g.p_nb = pf.nb;
+  }
   if (prepared) {
     const auto& payload = inputs[2];
     g.p_bytes = (g.k / 32) * g.rows * sizeof(i16::I16Block);
@@ -358,13 +381,14 @@ std::uint64_t MatrixAt(const WeightGeometry& w, std::uint64_t b2, std::uint64_t 
 }
 
 std::expected<void, Failure> CurrentPrepared(const SingleGeometry& g) {
-  if (g.tmpl != Template::kPreparedI16Product) return {};
-  if (!g.prepared) return Reject("prepared I16 payload is absent");
+  if (g.tmpl != Template::kPreparedI16Product && g.tmpl != Template::kPreparedFp8Gemm) return {};
+  if (!g.prepared) return Reject("prepared payload is absent");
   const auto p = g.prepared.facts();
+  const std::uint64_t align = g.tmpl == Template::kPreparedFp8Gemm ? 16 : alignof(i16::I16Block);
   if (!p.current || !p.extent || p.type != StorageType::kI8 || !p.contiguous || p.ne != g.p_ne ||
       p.nb != g.p_nb || p.bytes < g.p_bytes || *p.extent < g.p_bytes || AddressOf(p) == 0 ||
-      AddressOf(p) % alignof(i16::I16Block))
-    return Reject("prepared I16 payload binding changed");
+      AddressOf(p) % align)
+    return Reject("prepared payload binding changed");
   std::array<TensorRef, format::PartList::kMax + 3> all{};
   std::size_t count = 0;
   for (std::size_t i = 0; i < g.weight.count; ++i) all[count++] = g.weight.parts[i];
@@ -451,6 +475,12 @@ class BoundCall final : public BoundSelectedCall {
           p.glu = g.glu;
           p.c = (*extras)[1];
           p.c_stride = g.c.ref ? g.c.nb[1] / sizeof(float) : 0;
+          if (g.tmpl == Template::kPreparedFp8Gemm) {  // XM1: one batch (ShapeSingle)
+            const auto* payload = static_cast<const std::byte*>(g.prepared.facts().data);
+            p.prepared_codes = payload;
+            p.prepared_scales =
+                reinterpret_cast<const float*>(payload + ir::Fp8PreparedScalesOffset(g.k, g.rows));
+          }
           Status status;
           if (g.tmpl == Template::kVectorI16) {
             status = i16::Run(p, reinterpret_cast<void*>(workspace_.base), workspace_.bytes,
@@ -538,7 +568,8 @@ class Call final : public SelectedCall {
     // The block-FP8 prefill GEMM (FP8P): the quantized input, its scales and
     // CUTLASS's workspace.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp8Template(g->tmpl))
-      return Fp8GemmScratch(g->k, g->outputs, g->rows, static_cast<bool>(g->c.ref));
+      return Fp8GemmScratch(g->k, g->outputs, g->rows, static_cast<bool>(g->c.ref),
+                            g->tmpl == Template::kPreparedFp8Gemm);
     // Affine decode products: an act-order weight's input gathered by the
     // order (D-133), then the tensor-core form's prepared input (F11-2d),
     // reused by every batch in turn on the call's stream.
@@ -580,9 +611,9 @@ class Call final : public SelectedCall {
       const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
       return (1 + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
     }
-    // The input's quantization and the GEMM.
+    // The input's quantization and the GEMM (prepared rows: the GEMM).
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp8Template(g->tmpl))
-      return 2 * g->batches2 * g->batches3;
+      return (g->tmpl == Template::kPreparedFp8Gemm ? 1 : 2) * g->batches2 * g->batches3;
     // An act-order product gathers first (a GLU's gate and up each, or
     // once for a shared order: the most); an affine decode product may
     // prepare its input first (F11-2d).
@@ -608,10 +639,11 @@ class Call final : public SelectedCall {
       if (auto valid = CurrentPrepared(g); !valid) return std::unexpected(valid.error());
       auto parts = BindWeightParts(g.weight);
       if (!parts) return std::unexpected(parts.error());
-      std::array<TensorRef, 8> all{};
+      std::array<TensorRef, format::PartList::kMax + 5> all{};
       std::size_t all_count = 0;
       for (std::size_t i = 0; i < g.weight.count; ++i) all[all_count++] = g.weight.parts[i];
       all[all_count++] = g.x;
+      if (g.prepared) all[all_count++] = g.prepared;
       if (g.up.ref) all[all_count++] = g.up.ref;
       if (g.c.ref) all[all_count++] = g.c.ref;
       all[all_count++] = g.y;
@@ -620,8 +652,10 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
+      // Prepared FP8 rows may leave no workspace (CUTLASS's alone) to need.
       if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm ||
-          Fp8Template(g.tmpl) || permuted() || affine_vector()) {
+          (Fp8Template(g.tmpl) && (g.tmpl != Template::kPreparedFp8Gemm || scratch_bytes())) ||
+          permuted() || affine_vector()) {
         const auto bytes = scratch_bytes();
         if (workspace.base == 0 ||
             workspace.base % std::max<std::uint64_t>(alignof(i16::I16Block), 16) ||
@@ -736,7 +770,7 @@ class Source final : public SelectedSource {
     const auto bound = decode::Bind(implementation);
     if (!bound) return Reject("product declaration has no decoder");
     if (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
-        bound->tmpl == Template::kVectorI16) {
+        bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kPreparedFp8Gemm) {
       auto geom = ShapeSingle(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)

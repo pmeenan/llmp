@@ -2415,6 +2415,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     if (made == nullptr) return Refused("a selected-source input was not made");
     if ((((n.key == ir::Primitive(Op::kMatMul) ||
            n.key == ir::Fused(FusedKind::kPreparedI16Product) ||
+           n.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
            n.key == ir::Fused(FusedKind::kMatMulAdd) ||
            n.key == ir::Fused(FusedKind::kGluMatMul)) &&
           i == 0) ||
@@ -2585,7 +2586,8 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
           const bool ok = options_.selected_source && options_.selected_source->Owns(Selected(r)) &&
                           (((reader.key == ir::Primitive(Op::kMatMul) ||
                              reader.key == ir::Fused(FusedKind::kMatMulAdd) ||
-                             reader.key == ir::Fused(FusedKind::kGluMatMul)) &&
+                             reader.key == ir::Fused(FusedKind::kGluMatMul) ||
+                             reader.key == ir::Fused(FusedKind::kPreparedFp8Product)) &&
                             reader.src[0] == n.out[0]) ||
                            (reader.key == ir::Fused(FusedKind::kMatMulGlu) &&
                             (reader.src[0] == n.out[0] || reader.src[1] == n.out[0])));
@@ -6499,6 +6501,15 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         const auto selected = planned_implementation(graph, n);
         if (n.key == ir::Fused(FusedKind::kMatMulAdd) && selected == kMulMatAddFused) return true;
         return !selected.empty() && options_.selected_source != nullptr &&
+               options_.selected_source->Owns(selected);
+      }
+      // XM1's shared block-FP8 quantization: the stateless pair of a prepared
+      // input and the products over it, each a planned selection the selected
+      // source owns (MakeSelected validates its physical operands).
+      if (n.key == ir::Fused(FusedKind::kPrepareFp8Rows) ||
+          n.key == ir::Fused(FusedKind::kPreparedFp8Product)) {
+        const auto selected = planned_implementation(graph, n);
+        return &graph != &g_ && !selected.empty() && options_.selected_source != nullptr &&
                options_.selected_source->Owns(selected);
       }
       if (n.key == ir::Fused(FusedKind::kMatMulGlu)) {

@@ -2518,9 +2518,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // One sealed Q8 I16 recipe; two affine prefill GEMMs (F11-2a); the affine
   // vector and vector_glu tiles by rows, split and act-order (DevThresh);
   // the block-FP8 prefill GEMM and its fused GLU and residual forms where
-  // the build has it (FP8P, XM4).
+  // the build has it (FP8P, XM4), and its preparation and GEMM over
+  // prepared rows (XM1).
   EXPECT_EQ(declared.size(),
-            (kDecoders.size() * 6) + 10 + 2 + 4 - no_mma + (decode::fp8::Available() ? 3 : 0));
+            (kDecoders.size() * 6) + 10 + 2 + 4 - no_mma + (decode::fp8::Available() ? 5 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -2531,15 +2532,25 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     // Only the affine prefill GEMM expands (its decoded slices): never at decode rows.
     const bool fp8_gemm = bound->tmpl == decode::Template::kFp8Gemm ||
                           bound->tmpl == decode::Template::kFp8GluGemm ||
-                          bound->tmpl == decode::Template::kFp8GemmAdd;
+                          bound->tmpl == decode::Template::kFp8GemmAdd ||
+                          bound->tmpl == decode::Template::kPreparedFp8Gemm;
+    // XM1: the GEMM's input quantization alone (no workspace), the GEMM's band.
+    if (bound->tmpl == decode::Template::kPrepareFp8Rows) {
+      EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
+      EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp8GemmMinRows);
+      EXPECT_EQ(impl.capability->device.min_arch, 121U);
+      EXPECT_FALSE(impl.capability->row_invariant);
+    }
     EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm || fp8_gemm
                                               ? execution::Expansion::kTransientWorkspace
                                               : execution::Expansion::kNone);
     if (fp8_gemm) {
       EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
-      EXPECT_EQ(impl.capability->shape.min_rows, bound->tmpl == decode::Template::kFp8Gemm
-                                                     ? decode::kFp8GemmMinRows
-                                                     : decode::kFp8FusedMinRows);
+      EXPECT_EQ(impl.capability->shape.min_rows,
+                bound->tmpl == decode::Template::kFp8Gemm ||
+                        bound->tmpl == decode::Template::kPreparedFp8Gemm
+                    ? decode::kFp8GemmMinRows
+                    : decode::kFp8FusedMinRows);
       EXPECT_EQ(impl.capability->device.min_arch, 121U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }

@@ -36,6 +36,8 @@ enum class Template : std::uint8_t {
   kFp8Gemm,             // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
   kFp8GluGemm,          // the same over a GLU's output, quantized as computed (XM4)
   kFp8GemmAdd,          // the same plus a residual in the epilogue (XM4)
+  kPrepareFp8Rows,      // kFp8Gemm's input quantization alone, shared by sibling products (XM1)
+  kPreparedFp8Gemm,     // kFp8Gemm's GEMM over prepared rows (XM1)
   kCount
 };
 

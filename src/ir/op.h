@@ -300,6 +300,20 @@ namespace llmp::ir {
 inline constexpr std::uint32_t kOpSetVersion = 1;
 // Opaque block32 signed16 preparation payload; schema in op_traits.inc.
 inline constexpr std::uint64_t kI16PreparedBlockBytes = 72;
+// Block-FP8 prepared rows (kPrepareFp8Rows; schema in op_traits.inc): the
+// rows' E4M3 codes, rows · K bytes, then from the next 256-byte boundary
+// their F32 scales, K / kFp8PreparedGroup · rows of them. 0 when K is not
+// a multiple of the group (or the size would overflow).
+inline constexpr std::uint64_t kFp8PreparedGroup = 128;
+constexpr std::uint64_t Fp8PreparedScalesOffset(std::uint64_t k, std::uint64_t rows) {
+  return (rows * k + 255) / 256 * 256;
+}
+constexpr std::uint64_t Fp8PreparedBytes(std::uint64_t k, std::uint64_t rows) {
+  if (k == 0 || rows == 0 || k % kFp8PreparedGroup != 0 || k >= (1ULL << 30) ||
+      rows >= (1ULL << 31))
+    return 0;
+  return Fp8PreparedScalesOffset(k, rows) + (k / kFp8PreparedGroup) * rows * 4;
+}
 
 enum class Op : std::uint16_t {
 #define LLMP_PRIMITIVE(op, ...) op,

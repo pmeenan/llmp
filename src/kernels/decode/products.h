@@ -137,6 +137,11 @@ struct Product {
   ir::GluParams glu{};
   const float* c = nullptr;
   std::uint64_t c_stride = 0;
+  // RunFp8Gemm only (XM1): x's rows already quantized (RunFp8Prepare's
+  // payload, ir::Fp8PreparedBytes), its codes and scales; the GEMM reads
+  // them instead of quantizing x (no `up`), x only checked.
+  const void* prepared_codes = nullptr;
+  const float* prepared_scales = nullptr;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -212,12 +217,22 @@ inline constexpr std::uint32_t kFp8GemmMinRows = 32;
 // shared down 0.905x at 512, Qwen3.8 o_proj 0.900x at 256), so the separate
 // operations stay.
 inline constexpr std::uint32_t kFp8FusedMinRows = 1024;
+// `prepared` (XM1): of a Product with prepared rows, only the workspace.
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual = false);
+                             bool residual = false, bool prepared = false);
 // Whether a product of this weight, slice and output fits the GEMM (the
 // checks RunFp8Gemm makes of the weight and output geometry).
 bool Fp8GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
 Status RunFp8Gemm(const Product& product, Stream stream);
+// XM1 (Template::kPrepareFp8Rows): RunFp8Gemm's input quantization alone,
+// rows of x (row t at x + t · x_stride) into `payload` laid out as
+// ir::Fp8PreparedBytes describes (codes, then from the next 256 bytes the
+// scales, exactly the scratch RunFp8Gemm quantizes into), so that every
+// product of x reads one quantization (Product::prepared_codes and
+// prepared_scales), bit for bit its own. The payload 16-byte aligned, apart
+// from x. Refused, with nothing queued, otherwise.
+Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+                     void* payload, std::uint64_t payload_bytes, Stream stream);
 
 // out[t, j] = glu(gate[t, j], up[t, j]) of the two products' rows
 // gate_first + j and up_first + j (one weight may be both, as a stacked

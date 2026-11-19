@@ -69,7 +69,7 @@ if(LLMP_CUDA)
   # file added here without being listed fails the next configure.
   set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_dense.cu decode_iq1.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
                    decode_q8_0.cu decoders.cuh dequant_gemm.cc fp8_gemm.cu fp8_gemm.h fp8_glu.cu ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
-                   i16_products.h i16_products.cu module_digest.cmake operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_i16.cc selected_i16.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
+                   i16_products.h i16_products.cu module_digest.cmake operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_i16.cc selected_i16.h selected_fp8_rows.cc selected_fp8_rows.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")
   foreach(name IN LISTS present)
@@ -91,7 +91,7 @@ if(LLMP_CUDA)
     VERBATIM)
   target_sources(llmp_decode_kernels PRIVATE "${module_digest}")
   # One optional operation source for the ordinary shared ordered program.
-  add_library(llmp_decode_selected STATIC selected_rows.cc selected_grouped.cc selected_products.cc selected_i16.cc selected_source.cc)
+  add_library(llmp_decode_selected STATIC selected_rows.cc selected_grouped.cc selected_products.cc selected_i16.cc selected_fp8_rows.cc selected_source.cc)
   target_link_libraries(llmp_decode_selected PUBLIC llmp_decode_kernels llmp_step_common
                                                PRIVATE llmp_device_runtime llmp_warnings)
 endif()

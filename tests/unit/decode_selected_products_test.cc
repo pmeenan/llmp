@@ -296,12 +296,15 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // + 2: the affine prefill GEMMs (split and act-order, F11-2a); + 4 their
   // vector and vector_glu tiles by rows (DevThresh); + 3 the block-FP8
   // prefill GEMM and its fused GLU and residual forms where the build has it
-  // (FP8P, XM4).
+  // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1).
   ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 +
-                                        4 - no_mma + (de::fp8::Available() ? 3 : 0));
+                                        4 - no_mma + (de::fp8::Available() ? 4 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm.fp8_scaled.split"), de::fp8::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_glu_gemm.fp8_scaled.split"), de::fp8::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm_add.fp8_scaled.split"), de::fp8::Available());
+  EXPECT_EQ((*source)->Owns("llmp.decode.prepared_fp8_gemm.fp8_scaled.split"),
+            de::fp8::Available());
+  EXPECT_FALSE((*source)->Owns("llmp.decode.prepare_fp8_rows.fp8_scaled.split"));
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
@@ -335,7 +338,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
-  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U + (de::fp8::Available() ? 3U : 0U));
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U + (de::fp8::Available() ? 4U : 0U));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
@@ -678,6 +681,97 @@ TEST(DecodeSelectedProducts, Fp8GemmTakesTheGluAndTheResidual) {
   // separate GLU, quantization, GEMM and add stay.
   for (const std::uint64_t rows : {std::uint64_t{16}, std::uint64_t{32}, std::uint64_t{512}})
     EXPECT_TRUE(fused(rows, true, false).empty()) << rows;
+}
+
+// XM1: in a plan that takes the FP8 GEMM, the products of one input (a
+// GLU's gate and up, attention's q, k and v) share one quantization: one
+// llmp.decode.prepare_fp8_rows and a prepared_fp8_gemm per product; where
+// the GEMM does not run (the option off, 16 rows, a verify plan) each
+// product stays its own, and a product the residual fusion took (from
+// kFp8FusedMinRows) keeps its own quantization.
+TEST(DecodeSelectedProducts, Fp8SiblingProductsShareOneQuantization) {
+  if (!de::fp8::Available()) GTEST_SKIP() << "the build has no sm_121a SASS";
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+  const auto weight = [](std::uint64_t k, std::uint64_t n) {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kFp8Scaled,
+                        .layout = fmt::Layout::kSplit,
+                        .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+    w.params.block_rows = 128;
+    w.params.block_cols = 128;
+    w.params.fp8_inputs = true;
+    return w;
+  };
+  // The steps' implementations of products and preparations, sorted.
+  const auto steps = [&](std::uint64_t rows, bool option,
+                         bool row_invariant) -> std::vector<std::string> {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1024, rows})));
+    const auto ref = [](std::uint16_t layer) { return ir::WeightRef{.layer = layer}; };
+    const auto q = b.MatMul(b.Weight(weight(1024, 1024), ref(0)), x);
+    const auto k = b.MatMul(b.Weight(weight(1024, 256), ref(1)), x);
+    const auto v = b.MatMul(b.Weight(weight(1024, 256), ref(2)), x);
+    const auto o = b.Add(x, b.MatMul(b.Weight(weight(1024, 1024), ref(3)), q));
+    b.Output(k);
+    b.Output(v);
+    const auto gate = b.MatMul(b.Weight(weight(1024, 2048), ref(4)), o);
+    const auto up = b.MatMul(b.Weight(weight(1024, 2048), ref(5)), o);
+    b.Output(b.Glu(gate, up, ir::GluParams{}));
+    auto g = std::move(b).Finish();
+    if (!g) return {"graph"};
+    pl::Policy policy;
+    policy.row_invariant = row_invariant;
+    policy.products.declared_fp8_inputs = option;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (!plan) return {"refused: " + plan.error().detail};
+    std::vector<std::string> out;
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes) {
+        const auto& node = plan->graph.node(id);
+        if (node.key == ir::Primitive(ir::Op::kMatMul) ||
+            node.key == ir::Fused(ir::FusedKind::kMatMulAdd) ||
+            node.key == ir::Fused(ir::FusedKind::kPrepareFp8Rows) ||
+            node.key == ir::Fused(ir::FusedKind::kPreparedFp8Product))
+          out.push_back(
+              std::format("{} {}", ir::OpKeyName(node.key), registry.at(step.implementation).name));
+      }
+    std::ranges::sort(out);
+    return out;
+  };
+  const std::string prepare =
+      "fused.prepare_fp8_rows llmp.decode.prepare_fp8_rows.fp8_scaled.split";
+  const std::string prepared =
+      "fused.prepared_fp8_product llmp.decode.prepared_fp8_gemm.fp8_scaled.split";
+  for (const std::uint64_t rows :
+       {std::uint64_t{32}, std::uint64_t{512}, std::uint64_t{1024}, std::uint64_t{4096}}) {
+    SCOPED_TRACE(std::format("rows {}", rows));
+    const auto got = steps(rows, true, false);
+    // Two inputs shared (x by q, k, v; o by gate and up): two preparations,
+    // five prepared products; o_proj its own (fused with the add from 1024).
+    EXPECT_EQ(std::ranges::count(got, prepare), 2);
+    EXPECT_EQ(std::ranges::count(got, prepared), 5);
+    const auto own = rows >= de::kFp8FusedMinRows
+                         ? "fused.mul_mat_add llmp.decode.fp8_gemm_add.fp8_scaled.split"
+                         : "mul_mat llmp.decode.fp8_gemm.fp8_scaled.split";
+    EXPECT_EQ(std::ranges::count(got, std::string(own)), 1);
+    EXPECT_EQ(got.size(), 8U);
+    for (const auto& [option, row_invariant] : {std::pair{false, false}, std::pair{true, true}}) {
+      const auto none = steps(rows, option, row_invariant);
+      EXPECT_EQ(std::ranges::count(none, prepare), 0);
+      EXPECT_EQ(std::ranges::count(none, prepared), 0);
+    }
+  }
+  const auto decode = steps(16, true, false);
+  EXPECT_EQ(std::ranges::count(decode, prepare), 0);
+  EXPECT_EQ(std::ranges::count(decode, prepared), 0);
 }
 
 // F7d: a checkpoint-declared W4A4 GLU's products (a shared expert's gate

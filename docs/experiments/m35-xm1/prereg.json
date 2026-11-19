@@ -1,0 +1,23 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "XM1",
+  "written": "2026-11-19, before any screen of the shared quantization",
+  "change": "planner pattern shared_fp8_inputs (round 2, after every product fusion): >= 2 MatMuls of one F32 input, unwritten between, each with a fused.prepared_fp8_product candidate, become one fused.prepare_fp8_rows (llmp.decode.prepare_fp8_rows: fp8_gemm's QuantizeKernel alone) and one prepared_fp8_product per product (llmp.decode.prepared_fp8_gemm: fp8_gemm's CUTLASS GEMM over the payload); same capability as fp8_gemm (sm_121a, declared W8A8, from kFp8GemmMinRows = 32, not row-invariant)",
+  "numerics": "bit-identical by construction (the same QuantizeKernel on the same rows, the same GEMM on the same codes and scales); proven byte-equal by fp8_glu_gpu_test PreparedRowsAreEachProductsOwnQuantization on the GB10. No quality gate: none is owed for a bit-identical change. If not byte-equal: the change does not ship",
+  "operator_screen": {
+    "tool": "llmp_decode_templates --case fp8_shared (spark-native), --gpu, three arms alternated per batch, reps 64 x batches 7, 2 weight copies each",
+    "arms": {
+      "arm1": "each product llmp.decode.fp8_gemm (its own quantization; the plan before XM1)",
+      "arm2": "one prepare_fp8_rows + each prepared_fp8_gemm (XM1)",
+      "arm3": "one fp8_gemm over the siblings' weights concatenated (lever B, an import relayout; timing only)"
+    },
+    "sets": "Qwen3.8-27B FP8, K 5120: GDN in_proj_qkv N10240 + z N6144; full attention q N12288 + k N1024 + v N1024; MLP gate N17408 + up N17408",
+    "rows": [32, 64, 128, 256, 512, 1024, 2048, 4096],
+    "statistic": "median us per set of products over 7 batches, range = batch min..max"
+  },
+  "decision": {
+    "sharing": "sharing removes work (N-1 quantizations of the same rows) and adds none, so it is not a speed-only feature with its own path to beat; it ships at every row count where arm2 <= arm1 or the arm1 and arm2 ranges overlap (within run-to-run range), on all three sets. If at some row count arm2 is slower than arm1 with disjoint ranges on any set, the prepared candidates take min_rows = the smallest measured row count from which arm2 is within range or faster on every set at that count and every larger one, and the screen is rerun once to confirm",
+    "concatenation": "lever B (an import relayout concatenating sibling weights) is recorded as worth a follow-up slice only at row counts where arm3 is >= 1.05x arm2 (arm2 median / arm3 median) with disjoint ranges, on a set; otherwise not pursued. This slice ships no concatenation either way",
+    "end_to_end": "not run here; the orchestrator's end-to-end check (Qwen3.8-27B FP8 prefill) follows the D-085 1.10x band for a change not meant to slow anything, and the paper-cut rule (owner 2026-11-16) for the operator-level gain"
+  }
+}

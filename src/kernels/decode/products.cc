@@ -570,12 +570,41 @@ bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
 }
 
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual) {
+                             bool residual, bool prepared) {
   if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
-  return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) +
-         fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k),
-                        residual);
+  const std::uint64_t workspace = fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs),
+                                                 static_cast<int>(k), residual);
+  if (prepared) return workspace;
+  return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) + workspace;
+}
+
+static_assert(fp8::kGroup == ir::kFp8PreparedGroup);
+
+Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+                     void* payload, std::uint64_t payload_bytes, Stream stream) {
+  const std::uint64_t need = ir::Fp8PreparedBytes(k, rows);
+  if (!fp8::Available() || need == 0 || rows > kMaxMatrixRows)
+    return Refused(std::format(
+        "fp8 prepare: needs sm_121a, K a multiple of 128 below 2^30 and 1 to {} rows (K {}, "
+        "rows {})",
+        kMaxMatrixRows, k, rows));
+  if (x == nullptr || payload == nullptr || payload_bytes < need ||
+      reinterpret_cast<std::uintptr_t>(payload) % 16 != 0 || (rows > 1 && x_stride < k) ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 != 0 || x_stride % 4 != 0)
+    return Refused(std::format(
+        "fp8 prepare: x 16-byte aligned rows of whole float4s, a payload of {} bytes 16-byte "
+        "aligned",
+        need));
+  if (!Apart(x, ((rows - 1) * x_stride + k) * 4, payload, need))
+    return Refused("fp8 prepare: the payload overlaps x");
+  auto* base = static_cast<std::byte*>(payload);
+  if (const int e = fp8::Quantize(x, static_cast<std::uint32_t>(rows), x_stride,
+                                  static_cast<std::uint32_t>(k), base,
+                                  reinterpret_cast<float*>(base + Round256(rows * k)), stream);
+      e != 0)
+    return std::unexpected(std::format("fp8 prepare: CUDA error {}", e));
+  return {};
 }
 
 namespace {
@@ -626,11 +655,23 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       return Refused("fp8 gemm: the residual overlaps the output");
   }
   const bool residual = p.c != nullptr;
-  const std::uint64_t need = Fp8GemmScratch(op->k, p.outputs, p.rows, residual);
-  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
-                             p.rows * p.y_stride * 4);
-      !ok)
-    return ok;
+  // XM1: prepared rows (RunFp8Prepare's payload) replace the quantization.
+  const bool prepared = p.prepared_codes != nullptr || p.prepared_scales != nullptr;
+  if (prepared && (p.prepared_codes == nullptr || p.prepared_scales == nullptr || p.up != nullptr ||
+                   reinterpret_cast<std::uintptr_t>(p.prepared_codes) % 16 != 0 ||
+                   reinterpret_cast<const std::byte*>(p.prepared_scales) !=
+                       static_cast<const std::byte*>(p.prepared_codes) + Round256(p.rows * op->k)))
+    return Refused(
+        "fp8 gemm: prepared rows are one 16-byte aligned payload of codes then scales, with no "
+        "GLU");
+  const std::uint64_t need = Fp8GemmScratch(op->k, p.outputs, p.rows, residual, prepared);
+  // Prepared rows may leave no workspace to need (and none given).
+  if (need != 0 || !prepared) {
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
+                               p.rows * p.y_stride * 4);
+        !ok)
+      return ok;
+  }
   if (p.up != nullptr && !Apart(p.scratch, need, p.up, span(p.up_stride, op->k)))
     return Refused("fp8 gemm: the scratch overlaps the GLU's up");
   if (residual && !Apart(p.scratch, need, p.c, span(p.c_stride, p.outputs)))
@@ -642,7 +683,17 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   auto* base = static_cast<std::byte*>(p.scratch);
   void* codes = base;
   auto* scales = reinterpret_cast<float*>(base + Round256(p.rows * op->k));
-  void* workspace = base + Round256(p.rows * op->k) + Round256(grid_cols * p.rows * 4);
+  void* workspace =
+      prepared ? base : base + Round256(p.rows * op->k) + Round256(grid_cols * p.rows * 4);
+  if (prepared) {
+    const std::uint64_t payload = ir::Fp8PreparedBytes(op->k, p.rows);
+    if (!Apart(p.prepared_codes, payload, p.y, span(p.y_stride, p.outputs)) ||
+        (residual && !Apart(p.prepared_codes, payload, p.c, span(p.c_stride, p.outputs))) ||
+        (need != 0 && !Apart(p.prepared_codes, payload, p.scratch, need)))
+      return Refused("fp8 gemm: the prepared rows overlap the output, residual or scratch");
+    codes = const_cast<void*>(p.prepared_codes);
+    scales = const_cast<float*>(p.prepared_scales);
+  }
   const fp8::Gemm gemm{
       .m = static_cast<int>(p.rows),
       .n = static_cast<int>(p.outputs),
@@ -660,12 +711,13 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .c = p.c,
       .ldc = static_cast<std::int64_t>(p.c_stride)};
   const int quantized =
-      p.up != nullptr ? fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
-                                         ir::kSwiGluOaiAlpha, p.x, p.x_stride, p.up, p.up_stride,
-                                         static_cast<std::uint32_t>(p.rows),
-                                         static_cast<std::uint32_t>(op->k), codes, scales, stream)
-                      : fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
-                                      codes, scales, stream);
+      prepared          ? 0
+      : p.up != nullptr ? fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,
+                                           ir::kSwiGluOaiAlpha, p.x, p.x_stride, p.up, p.up_stride,
+                                           static_cast<std::uint32_t>(p.rows),
+                                           static_cast<std::uint32_t>(op->k), codes, scales, stream)
+                        : fp8::Quantize(p.x, static_cast<std::uint32_t>(p.rows), p.x_stride, op->k,
+                                        codes, scales, stream);
   if (const int e = quantized; e != 0)
     return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));
   if (const int e = fp8::Run(gemm, stream); e != 0)
