@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-082: ptxas contracts GGML's `rms_norm_f32` scale differently per architecture, so a bit-equal fused norm is arch-specific  (2026-11-18, status: worked-around, slice q38fused-sm86)
+
+Workstation RTX 3080 Ti (sm_86) against GB10 (sm_121a), GGML v0.9.0. In the
+float4 variant with one float4 a thread (rows of up to 4,096 columns,
+e.g. the 2,560-column Qwen3.8 streams), `rsqrtf(tmp / ncols +
+eps)` is an add after the multiply on sm_121a but one multiply-add on sm_86.
+Our fused norms (`RmsNormScale`, rms_norm_order.cuh) matched sm_121a only: on
+sm_86 `Qwen38FusedTest.NormIsTheUnfusedNodesInF32AndRoundedInBf16` and
+`MixIsTheUnfusedNodes` differed by one ulp in the scale (NMSE against FP64
+unaffected, 1e-15). The contraction is now chosen per `__CUDA_ARCH__`
+(>= 1200 separate add, else fma). Other targets are unmeasured: a new
+architecture's bit-equal fused-norm tests may need the same check. cuobjdump is
+not in the SDK; the diagnosis was by trying both forms against GGML's own
+output on the device.
+
 ## RE-081: A page-cache drop over a tested build tree hangs on the tests' FIFO  (2026-11-17, status: worked-around, slice F11-3)
 
 - **Symptom:** F11-3's Qwen3.8 MLX speed job (spark-b `--gpu`) printed nothing and hit its

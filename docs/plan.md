@@ -1503,9 +1503,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         0.62 ms a step (2.38x), end to end neutral (0.995-1.003 of main, no cell regressing; kept as a paper cut). Same-day gate (spark-b, 3 rounds): 4.0 C4 53.79 against 58.49 (0.920, meets, but main is 0.917 and ExLlamaV3 ran 59.30 earlier that day: a pass on the reference's spread), 3.0 64.21 against 73.68 (0.871); C1/C2 at or above ExLlamaV3 on 3.0, 0.95-0.96 on 4.0. Open: an FP16 GDN recurrent state (a
         quality-measured default or a per-alias mode, every GDN kernel, verify and spill), 3.0's K2
         products (GEMV against `exl3_mgemm`), the two beta/alpha products as one.
-        Open (found here, not caused by it): on the workstation RTX 3080 Ti (sm_86), `Qwen38FusedTest.NormIsTheUnfusedNodesInF32AndRoundedInBf16`
-        and `Qwen38FusedTest.MixIsTheUnfusedNodes` fail on main (`909b28a7`) as well; the same build's other 15 tests pass and the
-        Spark (sm_121) run passes them. Find which bit-equality or tolerance assumption sm_86 breaks.
+        Fixed (q38fused-sm86, RE-082): on sm_86 ptxas contracts GGML's one-float4 rms_norm scale into a
+        multiply-add where sm_121a adds eps separately; `RmsNormScale` now follows the target's contraction.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

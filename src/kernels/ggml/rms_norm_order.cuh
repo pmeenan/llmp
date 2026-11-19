@@ -85,16 +85,27 @@ __device__ __forceinline__ float RmsNormPartial(const float* __restrict__ x, std
   return tmp;
 }
 
-// rsqrtf(sum / n + eps) as the variant compiles it (sm_121a, fast math; the
-// SASS of every rms_norm_f32 instantiation at v0.9.0): sum times the
-// approximate reciprocal of n, then eps added as its own instruction in the
-// float4 variant with one float4 a thread, contracted into one multiply-add
-// in the scalar variant and the four-float4 one.
+// rsqrtf(sum / n + eps) as the variant compiles it (fast math): sum times the
+// approximate reciprocal of n, then eps added. Whether the add is its own
+// instruction or contracted into one multiply-add is ptxas's choice per
+// target, so it is an architecture's property, measured per target: the
+// SASS of every rms_norm_f32 instantiation at v0.9.0 on sm_121a adds eps as
+// its own instruction in the float4 variant with one float4 a thread, and
+// contracts it in the scalar variant and the four-float4 one; on sm_86 the
+// one-float4 variant contracts too (the first differing bit at 2,560-column
+// streams, the Qwen3.8 fused norm and mix tests, RE-082). Other targets are
+// unmeasured and follow sm_86's contraction.
 __device__ __forceinline__ float RmsNormScale(float sum, std::int64_t n, float eps,
                                               RmsNormOrder order) {
   const float inverse = 1.0f / static_cast<float>(n);
-  return rsqrtf(order.vec && order.vpt == 1 ? __fadd_rn(__fmul_rn(sum, inverse), eps)
-                                            : __fmaf_rn(sum, inverse, eps));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  constexpr bool kSeparateAddOneFloat4 = true;
+#else
+  constexpr bool kSeparateAddOneFloat4 = false;
+#endif
+  return rsqrtf(kSeparateAddOneFloat4 && order.vec && order.vpt == 1
+                    ? __fadd_rn(__fmul_rn(sum, inverse), eps)
+                    : __fmaf_rn(sum, inverse, eps));
 }
 
 }  // namespace llmp::kernels::ggml
