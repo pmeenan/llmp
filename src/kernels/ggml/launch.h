@@ -242,6 +242,26 @@ class LaunchContext {
   // is refused there (implementations.h UsesCublas).
   const CublasHandle* cublas() const { return active_ == 0 ? cublas_ : nullptr; }
 
+  // A step-scoped buffer (XM2c; executor.h StepScoped): workspace bytes,
+  // above every step's pool scratch, that the plan gives several steps
+  // deriving the same data from the same input (one mask's FA2 tile classes)
+  // for one run. The first such step of a run writes it (`ready` false), the
+  // later ones read it. BoundGraph sets it around a step's run only; zero
+  // bytes outside one (each step then derives its own, from the pool).
+  struct Scoped {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    bool ready = false;
+  };
+  void SetScoped(Scoped scoped) { scoped_ = scoped; }
+  Scoped scoped() const { return scoped_; }
+  // While a graph with step-scoped buffers runs (BoundGraph sets it around
+  // each of its steps): a run on the stream may declare at most `floor`
+  // bytes of scratch, the buffers' offset in the pool, so no draw reaches
+  // them; kNoScopedFloor otherwise.
+  static constexpr std::uint64_t kNoScopedFloor = ~std::uint64_t{0};
+  void SetScopedFloor(std::uint64_t floor) { scoped_floor_ = floor; }
+
   void SetLaneDelayCycles(std::uint64_t cycles) { lane_delay_cycles_ = cycles; }
   std::uint64_t lane_delay_cycles() const { return lane_delay_cycles_; }
   std::uint64_t lane_delays_injected() const { return lane_delays_injected_; }
@@ -292,6 +312,8 @@ class LaunchContext {
   std::int64_t capture_started_ = 0;  // steady_clock ticks, while capturing
   std::uint64_t lane_delay_cycles_ = 0;
   std::uint64_t lane_delays_injected_ = 0;
+  Scoped scoped_;
+  std::uint64_t scoped_floor_ = kNoScopedFloor;
 };
 
 }  // namespace llmp::kernels::ggml

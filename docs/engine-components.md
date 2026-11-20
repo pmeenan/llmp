@@ -722,6 +722,21 @@ primitive ids). It is deterministic. The steps:
   A later step needing more is refused before binding (`ModelRunner::Planned`,
   a private batch's resources), and binding still holds each plan's lane need
   against the launch's slices.
+  **Step-scoped buffers** (XM2c; `executor.h` `PlanStepScoped`,
+  `LaunchContext::Scoped`): steps whose implementations derive the same bytes
+  from the same input (an FA2 node's mask tile classes, `ops_ext.h`
+  `ScopedKey`: the mask's storage, view, rows, cells and tile) share one buffer
+  a run. The first writes it, the later ones read it, so a step classifies
+  each distinct mask once instead of once a layer. Sharing needs a plan without
+  lane steps, steps outside the prologue, within one routed segment and with no write of the
+  input's storage between; anything else derives its own from the pool. The
+  buffers sit above the plan's widest pool scratch in the stream's pool,
+  selected-source calls' included (`StepScopedBase`; those calls are then
+  bound to the pool below them), which the program's reported pool includes;
+  while the graph runs, a step declaring more stream scratch than that is
+  refused rather than overwrite them, and a launch whose pool lacks the room
+  binds without them. Captured graphs replay them at
+  the pinned workspace place. `LLMP_DIAGNOSTIC_STEP_SCOPED=off` is the A/B arm.
 - **Lanes** (`lanes.h`) and **placement** (`placement.h`): ports of
   `AssignLanes` and `PlaceActivations` onto the IR's steps (largest first,
   lowest free offset, step lifetimes, regions live for their spans). The

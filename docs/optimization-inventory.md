@@ -1935,6 +1935,18 @@ quality cell, EXL3 depth hard mismatches), decode unchanged; F17's quality cells
 conv (140 ms) and key-grouped q/k repeats (115 ms) into the kernel's load, the norm-gate (130 ms).
 [Report](experiments/m35-gdnp/README.md)
 
+### One mask classification a step for FA2 prefill — 2026-11-20 (XM2c)
+
+The FA2 port's per-node mask classification (XM2b: 4-8% of the attention at 8K on GB10, 30% on
+SWA 128) runs once per distinct mask a step. Steps with equal keys (the mask's storage, view,
+rows, cells and tile) share one buffer through a generic executor mechanism (`PlanStepScoped`): a
+step-scoped region above the pool scratch, the first node writes it and the rest read it. Per
+node over a step's layers it is GB10 1.02x (Llama 70B, 80 layers) to 1.40x (gpt-oss SWA 128), and
+sm_86 1.00-1.21x. End to end at 8K: 1.00-1.01x, a paper cut. Limits: the classification is
+bandwidth-bound and small beside D128/D256 compute, so dense full-attention models gain little.
+Plans with selected-source calls bind those calls below the region; lane, prologue and
+cross-segment steps keep their own. [m35-xm2c](experiments/m35-xm2c/README.md).
+
 ### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
 
 `attention.gdn`'s `state_encoding = "f16"` (per-alias `recurrent_state_encoding`) stores the

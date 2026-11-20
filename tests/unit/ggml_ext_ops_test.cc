@@ -3772,6 +3772,150 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
   }
 }
 
+// XM2c: FA2 nodes on one mask share its tile classification for a run
+// (executor.h PlanStepScoped): two masks interleaved as Gemma's local and
+// global layers are, and a third read once. The shared run, and a captured
+// graph replayed after the masks changed, write exactly the bytes each node
+// writes alone (the classification is exact), and the plan shares nothing
+// across a write of the mask, a prologue step, a lane step or a routed cut.
+TEST_F(GgmlExtOpsTest, Fa2LayersShareTheirMaskClassification) {
+  constexpr std::int64_t d = 128, heads = 8, kv_heads = 2, rows = 300, cells = 640;
+  constexpr std::int64_t mask_rows = 320, past = cells - rows;
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  const auto mask_of = [&](int kind) {
+    std::vector<float> m(n(cells * mask_rows), -std::numeric_limits<float>::infinity());
+    for (std::int64_t r = 0; r < rows; ++r)
+      for (std::int64_t c = 0; c < cells; ++c) {
+        const std::int64_t pos = past + r;
+        const bool visible = kind == 0   ? c <= pos
+                             : kind == 1 ? c <= pos && pos - c < 160
+                             : kind == 2 ? c <= pos && c / 96 == pos / 96
+                                         : c <= pos && pos - c < 96;
+        if (visible) m[n((r * cells) + c)] = 0.0F;
+      }
+    return Halves(m);
+  };
+  ggml_tensor* masks[3];
+  for (int i = 0; i < 3; ++i)
+    masks[i] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, cells, mask_rows), mask_of(i));
+  ggml_tensor* tk0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, cells),
+                           Halves(Normal(402, n(d * cells * kv_heads))));
+  ggml_tensor* tv0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, cells),
+                           Halves(Normal(403, n(d * cells * kv_heads))));
+  // Layers: global, local, global, local, global, then one on the third mask.
+  constexpr std::array<int, 6> kLayerMask = {0, 1, 0, 1, 0, 2};
+  kg::GraphPlan plan;
+  std::vector<ggml_tensor*> nodes;
+  for (std::size_t layer = 0; layer < kLayerMask.size(); ++layer) {
+    ggml_tensor* tq0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, rows),
+                             Normal(410 + layer, n(d * heads * rows)));
+    ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+    ggml_tensor* tk = ggml_permute(c(), tk0, 0, 2, 1, 3);
+    ggml_tensor* tv = ggml_permute(c(), tv0, 0, 2, 1, 3);
+    for (ggml_tensor* view : {tq, tk, tv}) view->data = view->view_src->data;
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, masks[kLayerMask[layer]],
+                                            1.0F / std::sqrt(static_cast<float>(d)), 0.0F, 0.0F);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    ASSERT_TRUE(kg::CheckFlashAttnFa2(node).has_value());
+    if (!kg::PlanFlashAttnFa2(launch(), node).has_value()) GTEST_SKIP() << "no FA2 tile here";
+    nodes.push_back(node);
+    plan.steps.push_back({.operation = llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                          .implementation = kg::kFlashAttnFa2Name,
+                          .nodes = {node}});
+  }
+  const auto alone = [&] {
+    std::vector<std::vector<float>> out;
+    for (ggml_tensor* node : nodes) {
+      Launched(kg::FlashAttnFa2(launch(), node), "FA2 alone");
+      out.push_back(Download(node));
+    }
+    return out;
+  };
+  const auto clear = [&] {
+    for (ggml_tensor* node : nodes)
+      ASSERT_EQ(cudaMemset(node->data, 0xff, ggml_nbytes(node)), cudaSuccess);
+  };
+  const auto scoped = kg::PlanStepScoped(launch(), plan);
+  ASSERT_TRUE(scoped.has_value()) << scoped.error().detail;
+  EXPECT_EQ(scoped->buffers, 2U);
+  ASSERT_EQ(scoped->entries.size(), 5U);  // the third mask's one node keeps its own
+  const std::array<bool, 5> ready = {false, false, true, true, true};
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(scoped->entries[i].step, i);
+    EXPECT_EQ(scoped->entries[i].ready, ready[i]) << i;
+  }
+  EXPECT_EQ(scoped->entries[0].offset, scoped->entries[2].offset);
+  EXPECT_NE(scoped->entries[0].offset, scoped->entries[1].offset);
+  auto registry = llmp::execution::Registry::Create(kg::Implementations());
+  ASSERT_TRUE(registry.has_value());
+  auto bound = kg::BoundGraph::Bind(*registry, plan);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+  const auto scratch = kg::PlanScratch(launch(), plan);
+  ASSERT_TRUE(scratch.has_value());
+  const std::uint64_t base = kg::StepScopedBase(*scratch);
+  ASSERT_LE(base + scoped->bytes, launch().scratch_size(0).value());
+  ASSERT_TRUE(bound->Scope(*scoped, launch().workspace().base + base, base).has_value());
+  EXPECT_EQ(bound->scoped_steps(), 5U);
+  const auto want = alone();
+  clear();
+  ASSERT_TRUE(bound->Run(launch()).has_value());
+  for (std::size_t i = 0; i < nodes.size(); ++i)
+    ExpectSameBytes(Download(nodes[i]), want[i], std::format("shared layer {}", i));
+  // A captured graph reclassifies at each replay: the masks change between.
+  auto captured = launch().Capture([&](auto& context) { return bound->Run(context); });
+  ASSERT_TRUE(captured.has_value()) << captured.error().detail;
+  // Six attention kernels and three classifications (one a mask), not six.
+  EXPECT_EQ(captured->nodes(), 9U);
+  const auto upload = [&](ggml_tensor* mask, const std::vector<ggml_fp16_t>& values) {
+    ASSERT_EQ(cudaMemcpy(mask->data, values.data(), ggml_nbytes(mask), cudaMemcpyHostToDevice),
+              cudaSuccess);
+  };
+  upload(masks[0], mask_of(3));
+  upload(masks[1], mask_of(2));
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  const auto changed = alone();
+  clear();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_TRUE(launch().Launch(*captured).has_value());
+  for (std::size_t i = 0; i < nodes.size(); ++i)
+    ExpectSameBytes(Download(nodes[i]), changed[i], std::format("replayed layer {}", i));
+  for (std::size_t i = 0; i + 1 < nodes.size(); ++i)
+    EXPECT_FALSE(std::ranges::equal(changed[i], want[i])) << "the mask change shows, layer " << i;
+  EXPECT_FALSE(launch().faulted());
+
+  // What ends or prevents sharing.
+  const auto planned = [&](const kg::GraphPlan& p, std::span<const std::size_t> skipped,
+                           std::span<const std::size_t> cuts) {
+    auto s = kg::PlanStepScoped(launch(), p, skipped, cuts);
+    EXPECT_TRUE(s.has_value());
+    std::vector<std::pair<std::uint32_t, bool>> out;
+    for (const auto& e : s->entries) out.emplace_back(e.step, e.ready);
+    return out;
+  };
+  using Got = std::vector<std::pair<std::uint32_t, bool>>;
+  {
+    // A write into the global mask's storage after layer 2: layer 4 derives anew.
+    kg::GraphPlan written = plan;
+    ggml_tensor* source = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, cells, mask_rows));
+    ggml_tensor* write = ggml_cpy(c(), source, masks[0]);
+    written.steps.insert(written.steps.begin() + 3,
+                         {.operation = llmp::ir::Primitive(llmp::ir::Op::kCont),
+                          .implementation = "ggml.cpy",
+                          .nodes = {write}});
+    EXPECT_EQ(planned(written, {}, {}), (Got{{0, false}, {1, false}, {2, true}, {4, true}}));
+  }
+  {
+    const std::array<std::size_t, 1> prologue = {0};
+    EXPECT_EQ(planned(plan, prologue, {}), (Got{{1, false}, {2, false}, {3, true}, {4, true}}));
+    const std::array<std::size_t, 1> cut = {2};
+    EXPECT_EQ(planned(plan, {}, cut), (Got{{2, false}, {4, true}}));
+    kg::GraphPlan laned = plan;
+    laned.steps[2].lane = 1;
+    EXPECT_EQ(planned(laned, {}, {}), Got{});  // a plan with lane steps shares nothing
+  }
+}
+
 // gpt-oss's prefill attention (D64, 64 query heads over 8 KV heads, F32
 // sinks, 256-padded cells, one mask plane) takes the common MMA kernel's
 // upstream GQA tile, 8 query heads of a KV head (ncols2 8) by 8 rows, at 64

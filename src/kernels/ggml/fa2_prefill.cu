@@ -10,6 +10,7 @@
 #include <cstring>
 #include <expected>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -154,17 +155,43 @@ std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext
   return (bytes + kBlock - 1) / kBlock * kBlock;
 }
 
+std::optional<ScopedKey> FlashAttnFa2Scoped(const LaunchContext& launch, const ggml_tensor* node) {
+  const ggml_tensor* mask = node->src[3];
+  if (mask == nullptr || node->src[0] == nullptr || node->src[1] == nullptr) return std::nullopt;
+  auto tile = TileOf(launch.device(), node);
+  if (!tile) return std::nullopt;
+  const int rows = static_cast<int>(node->src[0]->ne[1]);
+  const int cells = static_cast<int>(node->src[1]->ne[1]);
+  // ggml_view_* keeps the root as view_src and the offset from it.
+  return ScopedKey{
+      .source = mask->view_src != nullptr ? mask->view_src : mask,
+      .shape = {static_cast<std::int64_t>(mask->view_src != nullptr ? mask->view_offs : 0),
+                static_cast<std::int64_t>(mask->nb[1]), rows, cells, tile->block_m, tile->block_n},
+      .bytes = fa2::TileClassBytes(*tile, rows, cells)};
+}
+
 std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node) {
   auto scratch = PlanFlashAttnFa2(launch, node);
   if (!scratch) return std::unexpected(scratch.error());
-  return launch.Run(base::Bytes(*scratch), [node,
-                                            bytes = *scratch](ggml_backend_cuda_context& context) {
+  // XM2c: the step-scoped classification the plan shares among the nodes on
+  // this mask (executor.h PlanStepScoped): the first of a run writes it, the
+  // others skip the pre-pass. Without one, the pool holds this node's own.
+  const LaunchContext::Scoped scoped =
+      node->src[3] != nullptr ? launch.scoped() : LaunchContext::Scoped{};
+  if (scoped.bytes != 0) {
+    auto key = FlashAttnFa2Scoped(launch, node);
+    if (!key || key->bytes != scoped.bytes)
+      return detail::Rejected("the step-scoped mask classification is not this node's");
+  }
+  const std::uint64_t pool = scoped.bytes != 0 ? 0 : *scratch;
+  return launch.Run(base::Bytes(pool), [node, bytes = pool,
+                                        scoped](ggml_backend_cuda_context& context) {
     const ggml_tensor* q = node->src[0];
     const ggml_tensor* k = node->src[1];
     const ggml_tensor* v = node->src[2];
     const ggml_tensor* mask = node->src[3];
     ggml_cuda_pool_alloc<std::uint8_t> classes(context.pool());
-    if (mask != nullptr) classes.alloc(bytes);
+    if (mask != nullptr && scoped.bytes == 0) classes.alloc(bytes);
     fa2::Args args;
     args.q = static_cast<const float*>(q->data);
     args.k = k->data;
@@ -172,7 +199,12 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     args.mask = mask != nullptr ? mask->data : nullptr;
     args.sinks = node->src[4] != nullptr ? static_cast<const float*>(node->src[4]->data) : nullptr;
     args.o = static_cast<float*>(node->data);
-    args.classes = mask != nullptr ? reinterpret_cast<std::uint32_t*>(classes.get()) : nullptr;
+    args.classes =
+        mask == nullptr ? nullptr
+        : scoped.bytes != 0
+            ? reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(scoped.address))
+            : reinterpret_cast<std::uint32_t*>(classes.get());
+    args.classes_ready = mask != nullptr && scoped.bytes != 0 && scoped.ready;
     args.q_row = static_cast<std::int64_t>(q->nb[1] / sizeof(float));
     args.q_head = static_cast<std::int64_t>(q->nb[2] / sizeof(float));
     args.k_row = static_cast<std::int64_t>(k->nb[1] / sizeof(half));

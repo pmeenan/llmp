@@ -52,6 +52,39 @@ std::expected<std::uint64_t, KernelFailure> PlanScratchOn(const LaunchContext& l
 // The implementations PlanScratchOn plans a pool draw for (one planner each).
 std::vector<std::string_view> ScratchPlannedImplementations();
 
+// XM2c: step-scoped buffers. Steps whose implementations derive the same
+// bytes from the same input (ops_ext.h ScopedKey: an FA2 node's mask tile
+// classes) share one buffer for a run: the first of them writes it and the
+// later ones read it, so each distinct mask is classified once a run instead
+// of once a layer. A buffer is shared only in a plan without lane steps (one
+// stream, so in order), outside `skipped` (a prologue, which warm runs leave
+// out), within one of the parts that `cuts` (ascending step indices: routed
+// segments) divide the plan into, and only while no step between writes the
+// input's storage; a step that cannot share derives its own from the pool. The
+// region holds every buffer at its own offset, above all pool scratch
+// (StepScopedBase), so neither another step's draw nor a replay of a captured
+// graph (the region is the workspace's, at a pinned place) disturbs it.
+struct StepScoped {
+  struct Entry {
+    std::uint32_t step = 0;
+    std::uint64_t offset = 0;  // in the region
+    std::uint64_t bytes = 0;
+    bool ready = false;  // an earlier step of the run wrote it
+  };
+  std::vector<Entry> entries;  // ascending steps
+  std::uint64_t bytes = 0;     // the region's
+  std::uint32_t buffers = 0;   // shared buffers (each two or more steps)
+};
+// LLMP_DIAGNOSTIC_STEP_SCOPED=off (runtime/commands.cc checks it) plans none:
+// the matched A/B arm.
+std::expected<StepScoped, KernelFailure> PlanStepScoped(const LaunchContext& launch,
+                                                        const GraphPlan& plan,
+                                                        std::span<const std::size_t> skipped = {},
+                                                        std::span<const std::size_t> cuts = {});
+// Where a region goes in the pool: above `scratch` (the plan's most pool
+// scratch, or more) at the pool's block boundary.
+std::uint64_t StepScopedBase(std::uint64_t scratch);
+
 // SCRATCH DIAGNOSTIC ONLY: an installed observer sees the existing bound
 // launches without adding uses or changing placement. Its owning arm and
 // paid readback storage survive until submission completion, or forever on
@@ -91,6 +124,17 @@ class BoundGraph {
 
   const execution::BoundPlan& bound() const { return bound_; }
   bool has_lanes() const { return !regions_.empty(); }
+  // Gives the steps `scoped` names their buffers in the region at `base` (a
+  // device address in the context's workspace that stays mapped while the
+  // graph or its captures run), `floor` bytes into the stream's pool, above
+  // every step's pool scratch: while the graph runs, a step declaring more
+  // stream scratch than `floor` is refused (LaunchContext::SetScopedFloor)
+  // rather than overwrite them. Refused, changing nothing, if an entry names
+  // a step that is not a lane-0 step of this graph.
+  std::expected<void, KernelFailure> Scope(const StepScoped& scoped, std::uint64_t base,
+                                           std::uint64_t floor);
+  // The steps that run with a step-scoped buffer.
+  std::size_t scoped_steps() const;
 
  private:
   friend class GgmlStepProgram;
@@ -106,6 +150,7 @@ class BoundGraph {
     std::variant<Kernel, RmsNormMulKernel, std::unique_ptr<BoundSelectedCall>> kernel;
     std::vector<ggml_tensor*> nodes;
     std::uint8_t lane = 0;
+    LaunchContext::Scoped scoped;  // zero bytes: none (Scope)
   };
   BoundGraph(execution::BoundPlan bound, std::vector<Step> steps,
              std::vector<GraphPlan::Region> regions)
@@ -118,6 +163,7 @@ class BoundGraph {
   execution::BoundPlan bound_;
   std::vector<Step> steps_;
   std::vector<GraphPlan::Region> regions_;
+  std::uint64_t scoped_floor_ = LaunchContext::kNoScopedFloor;
 };
 
 }  // namespace llmp::kernels::ggml

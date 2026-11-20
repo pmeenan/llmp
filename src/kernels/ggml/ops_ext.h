@@ -25,6 +25,7 @@
 #ifndef LLMP_KERNELS_GGML_OPS_EXT_H_
 #define LLMP_KERNELS_GGML_OPS_EXT_H_
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -375,6 +376,22 @@ std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggm
 std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext& launch,
                                                              const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node);
+// A step-scoped buffer's key (XM2c; executor.h PlanStepScoped): steps whose
+// keys are equal derive the same bytes from the same input, so a run's first
+// derives them once into the plan's step-scoped region and the later ones
+// read them (LaunchContext::Scoped), while nothing writes the input between.
+struct ScopedKey {
+  const ggml_tensor* source = nullptr;  // the input's storage root
+  // What the derived bytes depend on besides the input's contents, in the
+  // operation's own terms.
+  std::array<std::int64_t, 6> shape{};
+  std::uint64_t bytes = 0;
+  bool operator==(const ScopedKey&) const = default;
+};
+// An FA2 node's mask classification: its mask's storage root, the mask view's
+// offset and row stride, the query rows, the cells and the tile geometry
+// (fa2_prefill.h TileFor). None for a node without a mask.
+std::optional<ScopedKey> FlashAttnFa2Scoped(const LaunchContext& launch, const ggml_tensor* node);
 // Prompt rows below this keep GGML's kernels: the shortest chunk the measured
 // bands cover (XM2b's screen; FA2's query tiles are 64 or 128 rows).
 inline constexpr std::int64_t kFlashAttnFa2MinRows = 128;

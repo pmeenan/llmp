@@ -136,6 +136,12 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
     if (*fa2 != "off" && *fa2 != "measured" && *fa2 != "on")
       return Error("LLMP_DIAGNOSTIC_FA2_PREFILL is off, measured (the default) or on");
   }
+  // XM2c's step-scoped buffers (one mask's FA2 tile classes shared by its
+  // layers) for a matched A/B (executor.cc reads it): off or on (the default).
+  if (const auto scoped = value("LLMP_DIAGNOSTIC_STEP_SCOPED")) {
+    if (*scoped != "off" && *scoped != "on")
+      return Error("LLMP_DIAGNOSTIC_STEP_SCOPED is off or on (the default)");
+  }
   if (const auto tokens = value("LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS")) {
     std::uint32_t parsed = 0;
     // 17: kernels::ggml::kMoeGemvWaveTokens + 1 (llmp_ops.h, ops_ext.h).

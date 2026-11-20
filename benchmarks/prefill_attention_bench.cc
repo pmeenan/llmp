@@ -5,14 +5,15 @@
 // kernel entry points lowering selects (lower.cc's attention member choice):
 // the common-head MMA for D64-D192 and one-group D256, group2 MMA for D256 at
 // two query heads a KV head, the grouped MMA otherwise. Shapes come from a
-// file of lines `name D DV HQ HKV ROWS CELLS WINDOW SINKS`, the chunk's rows
+// file of lines `name D DV HQ HKV ROWS CELLS WINDOW SINKS [LAYERS]`, the chunk's rows
 // ending at the last cell (bottom-right causal), WINDOW 0 for full causal, -1 for no mask (every
 // cell visible), SINKS 1 for per-head F32 sinks; the mask is an F16 [cells, rows padded to 32]
-// plane as the framework builds it. F32 Q, F16 K/V, F32 accumulation. Median of N samples after two
-// warmups, each after a 512 MiB L2-displacing write; prints
-// `name,llmp,median,min,max,tflops,kernel` where TFLOP/s count only the visible (row, cell) pairs
-// (QK and PV), as ref_attention.py does. Synthetic operands; correctness is the operation tests'
-// job. Usage: llmp_prefill_attention_bench SHAPES [REPEATS]
+// plane as the framework builds it; LAYERS (XM2c), the step's nodes on that mask, adds the
+// fa2-layers (each classifies) and fa2-shared (the first classifies) arms, per node. F32 Q, F16
+// K/V, F32 accumulation. Median of N samples after two warmups, each after a 512 MiB L2-displacing
+// write; prints `name,llmp,median,min,max,tflops,kernel` where TFLOP/s count only the visible (row,
+// cell) pairs (QK and PV), as ref_attention.py does. Synthetic operands; correctness is the
+// operation tests' job. Usage: llmp_prefill_attention_bench SHAPES [REPEATS]
 
 #include <cuda_runtime.h>
 
@@ -63,6 +64,7 @@ struct Shape {
   std::string name;
   int d = 0, dv = 0, hq = 0, hkv = 0, rows = 0, cells = 0, window = 0;
   bool sinks = false;
+  int layers = 0;  // XM2c: layers on the mask (an optional tenth field)
 };
 
 // The device's compute capability as major * 10 + minor (fa2_prefill.h).
@@ -136,6 +138,29 @@ class Fixture {
   }
   kg::LaunchContext& launch() { return *launch_; }
   cudaStream_t native() const { return native_; }
+  // XM2c: `layers` launches a sample, each after its own L2-displacing
+  // write (as other layers' weights displace it between a step's attention
+  // nodes), timed alone and summed; the median, min and max of the sums.
+  std::array<float, 3> MeasureLayers(int repeats, int layers, const std::function<bool(int)>& arm) {
+    std::vector<float> samples;
+    for (int sample = -2; sample < repeats; ++sample) {
+      float total = 0;
+      for (int layer = 0; layer < layers; ++layer) {
+        Check(cudaMemsetAsync(flush_, 0, kFlush, native_));
+        Check(cudaEventRecord(start_, native_));
+        if (!arm(layer)) return {-1, -1, -1};
+        Check(cudaEventRecord(stop_, native_));
+        Check(cudaEventSynchronize(stop_));
+        float ms = 0;
+        Check(cudaEventElapsedTime(&ms, start_, stop_));
+        total += ms;
+      }
+      if (sample >= 0) samples.push_back(total);
+    }
+    std::ranges::sort(samples);
+    return {samples[samples.size() / 2], samples.front(), samples.back()};
+  }
+
   // Median, min, max in ms.
   std::array<float, 3> Measure(int repeats, const std::function<bool()>& arm) {
     std::vector<float> samples;
@@ -278,6 +303,25 @@ void Run(Fixture& f, const Shape& s, int repeats) {
         std::println("{},fa2-fwd,{:.4f},{:.4f},{:.4f},{:.2f},fa2", s.name, w[0], w[1], w[2],
                      flops / w[0] / 1e9);
       }
+      // XM2c: a step's `layers` nodes on this mask as the shared plan runs
+      // them (the first classifies, the others read its classes) and as
+      // main's did (each classifies), per node.
+      if (s.layers > 1) {
+        const auto layered = [&](bool shared) {
+          return f.MeasureLayers(repeats, s.layers, [&](int layer) {
+            a.classes_ready = shared && layer != 0;
+            return kg::fa2::Launch(a, s.d, cc, f.native());
+          });
+        };
+        const auto per_layer = layered(false);
+        const auto shared = layered(true);
+        for (const auto& [arm, x] : {std::pair{"fa2-layers", per_layer}, {"fa2-shared", shared}}) {
+          if (x[0] < 0) continue;
+          const float n = static_cast<float>(s.layers);
+          std::println("{},{},{:.4f},{:.4f},{:.4f},{:.2f},fa2 x{}", s.name, arm, x[0] / n, x[1] / n,
+                       x[2] / n, flops * n / x[0] / 1e9, s.layers);
+        }
+      }
     }
   } else {
     std::println("{},fa2-llmp,ERR,{}", s.name,
@@ -305,6 +349,7 @@ int main(int argc, char** argv) {
           sinks))
       continue;
     s.sinks = sinks != 0;
+    if (!(fields >> s.layers)) s.layers = 0;
     Fixture f;  // per shape, so operands do not accumulate
     Run(f, s, repeats);
   }

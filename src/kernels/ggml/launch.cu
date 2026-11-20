@@ -450,6 +450,11 @@ std::expected<void, KernelFailure> LaunchContext::Begin(base::Bytes scratch) {
   if (faulted()) {
     return Rejected("the launch context faulted earlier; its stream awaits recovery");
   }
+  if (active_ == 0 && scratch.value() > scoped_floor_) {
+    return Rejected(
+        std::format("the operation needs {} bytes of scratch; the step-scoped buffers start at {}",
+                    scratch.value(), scoped_floor_));
+  }
   if (scratch > scratch_size(active_)) {
     return Rejected(std::format("the operation needs {} bytes of scratch; lane {}'s pool has {}",
                                 scratch.value(), active_, scratch_size(active_).value()));

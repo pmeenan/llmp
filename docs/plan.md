@@ -234,9 +234,16 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       4/8 at 4,096-row chunks on GB10, D64 by 8/16, D256 by 3/4, from 128 rows).
       End to end (3f19b3e4 vs this tree, n=9, 8K prefill): Llama 3.3 70B NVFP4 1.034x
       (disjoint ranges), gpt-oss 1.009x, Qwen3.8-27B 1.003x, Gemma 4 26B 1.003x, Mistral
-      Small 4 1.010x; no regression. Open: a classification shared by a
-      step's layers (4-8% of the attention, 30% on SWA 128); D128 grouped on sm_86 and
+      Small 4 1.010x; no regression. Open: D128 grouped on sm_86 and
       D256 (76-82 vs 88); FlashInfer as the next comparator.
+      **XM2c (2026-11-20; [report](experiments/m35-xm2c/README.md))**: each distinct mask
+      is classified once a step and the classes shared by every attention node on it, via a
+      generic step-scoped buffer in the executor (`PlanStepScoped`; bit-identical). The
+      attention of a step's layers runs 1.02-1.40x faster on GB10 (SWA 128 1.37-1.40x, Gemma
+      local 1.10x, gpt-oss full 1.07x, Qwen3.8-27B 1.03x, Llama 70B 1.02x, disjoint ranges)
+      and 1.00-1.21x on sm_86. End to end at 8K this is a paper cut: gpt-oss 1.011x, Gemma 4
+      26B 1.002x, Qwen3.8-27B 1.001x, Llama 3.3 70B NVFP4 1.004x over both gates (inside main's run range); none
+      regresses.
       Found beside XM2 and closed by TD1 (2026-11-19): four `GgmlExtOps` tests failed on the
       workstation RTX 3080 Ti (sm_86) because they asserted GB10 device policy (D2R
       selection, the vector D256 selector from Ada, a 48-SM split) as invariants; they now

@@ -1,0 +1,25 @@
+{
+  "slice": "XM2c",
+  "written": "2026-11-20, before any operator or end-to-end measurement of the shared classification",
+  "change": "Each distinct mask's FA2 tile classification runs once a run in a step-scoped buffer (executor.h PlanStepScoped) and the other attention nodes on that mask read it; not meant to change any output bit.",
+  "quality": "Exact: Fa2LayersShareTheirMaskClassification compares the shared run and a captured graph replayed after the masks changed with each node run alone, byte for byte (GB10 and sm_86); the existing Fa2PrefillMatchesTheReference and the touched families' models tests run unchanged.",
+  "operator": {
+    "tool": "benchmarks/prefill_attention_bench.cc fa2-layers (each node classifies, main) against fa2-shared (the first classifies), shapes.txt, LAYERS nodes a sample, each after its own 512 MiB L2 flush; GB10 9 samples a run, 3 runs; sm_86 5 samples, 3 runs.",
+    "pass": "per shape: fa2-shared median >= 1.05x fa2-layers in every run, or a smaller gain whose ranges are disjoint in all 3 runs (owner 2026-11-15)."
+  },
+  "end_to_end": {
+    "families": ["gptoss (gpt-oss-120b, D64 by 8, SWA 128 and full, 18 layers each)", "gemma26 (Gemma 4 26B-A4B, D256 local by 2, 25 local layers)", "llama70 (Llama 3.3 70B NVFP4 75ad562e, D128 by 8, 80 layers)", "qwen27 (Qwen3.8-27B, D256 by 6, 16 attention layers)"],
+    "protocol": "speed.sh: the refbuild of main d9d91f90 against this tree (both spark-native), ARMS main xm2c xm2c main main xm2c (3 alternated runs an arm, 3 repeats a run, n=9), fresh one-slot server and dropped page cache each run, 8,192-token prompts, prefill tok/s. gptoss, gemma26, qwen27 on spark; llama70 on spark-b (IDs: greedy longest match of the M3 corpus's first 200,000 characters over the artifact's tokenizer.json vocabulary, 51,572 valid IDs; prefill speed of the dense model does not depend on which).",
+    "bounds": {
+      "win": "median >= 1.05x main with disjoint ranges.",
+      "paper_cut": "the family's operator shapes pass the operator rule and this tree's median is not below main's minimum (no regression beyond main's run-to-run range).",
+      "fail": "this tree's median below main's minimum."
+    }
+  },
+  "decision_tree": [
+    "the exactness test fails on either GPU: fix before any measurement",
+    "an operator shape misses its rule: record it; the mechanism only removes launches, so look for a measurement fault (thermal, order) and re-run that shape once; if it still misses, the slice lands only where its parts pass and says so",
+    "a family fails end to end: re-run that family once in the reverse arm order; a repeated failure is handed back with both runs (sharing adds no GPU work, so a real regression would be a pool or placement effect to debug)",
+    "otherwise: land as a win or paper cut per family, recording operator and end-to-end levels"
+  ]
+}

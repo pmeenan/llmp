@@ -8,9 +8,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -279,6 +283,144 @@ std::expected<std::uint64_t, KernelFailure> PlanScratchOn(const LaunchContext& l
   return most;
 }
 
+namespace {
+
+// LLMP_DIAGNOSTIC_STEP_SCOPED (runtime/commands.cc checks it at start): `off`
+// plans no step-scoped buffer, `on` (the default) plans them.
+bool StepScopedEnabled() {
+  static bool enabled = true;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): once, before this process's first plan
+    const char* text = std::getenv("LLMP_DIAGNOSTIC_STEP_SCOPED");
+    if (text == nullptr) return;
+    const std::string_view value(text);
+    if (value == "off") {
+      enabled = false;
+    } else if (value != "on") {
+      // A mistyped A/B arm must not silently run the default.
+      std::fprintf(stderr, "LLMP_DIAGNOSTIC_STEP_SCOPED='%s' is off or on\n", text);
+      std::abort();
+    }
+  });
+  return enabled;
+}
+
+using ScopedKeyOf = std::optional<ScopedKey> (*)(const LaunchContext&, const ggml_tensor*);
+// The implementations that derive a step-scoped buffer, and their keys.
+ScopedKeyOf ScopedKeyFor(std::string_view implementation) {
+  if (implementation == kFlashAttnFa2Name) return &FlashAttnFa2Scoped;
+  return nullptr;
+}
+
+const ggml_tensor* StorageOf(const ggml_tensor* t) {
+  return t->view_src != nullptr ? t->view_src : t;
+}
+
+// A node that names storage without writing it.
+bool Names(const ggml_tensor* t) {
+  switch (t->op) {
+    case GGML_OP_NONE:
+    case GGML_OP_VIEW:
+    case GGML_OP_RESHAPE:
+    case GGML_OP_PERMUTE:
+    case GGML_OP_TRANSPOSE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+constexpr std::uint64_t kScopedAlign = 256;  // the pool's block boundary (launch.h)
+
+std::uint64_t AlignScoped(std::uint64_t bytes) {
+  return (bytes + kScopedAlign - 1) / kScopedAlign * kScopedAlign;
+}
+
+}  // namespace
+
+std::uint64_t StepScopedBase(std::uint64_t scratch) { return AlignScoped(scratch); }
+
+std::expected<StepScoped, KernelFailure> PlanStepScoped(const LaunchContext& launch,
+                                                        const GraphPlan& plan,
+                                                        std::span<const std::size_t> skipped,
+                                                        std::span<const std::size_t> cuts) {
+  StepScoped out;
+  if (!StepScopedEnabled()) return out;
+  // A plan with lane steps gets none: a lane step can run on the stream
+  // (outside a region, or on a context with fewer lanes), drawing scratch
+  // PlanScratch does not count, which the region could not stay above.
+  if (std::ranges::any_of(plan.steps, [](const PlanStep& s) { return s.lane != 0; })) return out;
+  struct Open {
+    ScopedKey key;
+    std::size_t part = 0;
+    std::vector<std::uint32_t> steps;
+    bool closed = false;
+  };
+  std::vector<Open> open;
+  std::size_t part = 0;
+  std::size_t skip = 0;
+  for (std::size_t i = 0; i < plan.steps.size(); ++i) {
+    while (part < cuts.size() && cuts[part] <= i) ++part;
+    const PlanStep& step = plan.steps[i];
+    // A write of a buffer's input ends that buffer: a later step keyed on
+    // the same input derives a new one.
+    for (const ggml_tensor* node : step.nodes) {
+      if (node == nullptr || Names(node)) continue;
+      const ggml_tensor* storage = StorageOf(node);
+      for (Open& o : open)
+        if (!o.closed && o.key.source == storage) o.closed = true;
+    }
+    while (skip < skipped.size() && skipped[skip] < i) ++skip;
+    if (skip < skipped.size() && skipped[skip] == i) continue;
+    if (step.lane != 0 || step.nodes.size() != 1) continue;
+    const ScopedKeyOf key_of = ScopedKeyFor(step.implementation);
+    if (key_of == nullptr) continue;
+    const std::optional<ScopedKey> key = key_of(launch, step.nodes[0]);
+    if (!key || key->source == nullptr || key->bytes == 0) continue;
+    const auto same = std::ranges::find_if(
+        open, [&](const Open& o) { return !o.closed && o.part == part && o.key == *key; });
+    if (same != open.end()) {
+      same->steps.push_back(static_cast<std::uint32_t>(i));
+    } else {
+      open.push_back(
+          {.key = *key, .part = part, .steps = {static_cast<std::uint32_t>(i)}, .closed = false});
+    }
+  }
+  for (const Open& o : open) {
+    if (o.steps.size() < 2) continue;
+    const std::uint64_t offset = out.bytes;
+    out.bytes += AlignScoped(o.key.bytes);
+    ++out.buffers;
+    for (std::size_t k = 0; k < o.steps.size(); ++k)
+      out.entries.push_back(
+          {.step = o.steps[k], .offset = offset, .bytes = o.key.bytes, .ready = k != 0});
+  }
+  std::ranges::sort(out.entries, {}, &StepScoped::Entry::step);
+  return out;
+}
+
+std::expected<void, KernelFailure> BoundGraph::Scope(const StepScoped& scoped, std::uint64_t base,
+                                                     std::uint64_t floor) {
+  for (const StepScoped::Entry& e : scoped.entries) {
+    if (e.step >= steps_.size() || steps_[e.step].lane != 0 || e.bytes == 0 ||
+        e.offset + e.bytes > scoped.bytes ||
+        std::holds_alternative<std::unique_ptr<BoundSelectedCall>>(steps_[e.step].kernel))
+      return Rejected(
+          std::format("a step-scoped buffer names step {}, which cannot take it", e.step));
+  }
+  for (Step& step : steps_) step.scoped = {};
+  scoped_floor_ = scoped.entries.empty() ? LaunchContext::kNoScopedFloor : floor;
+  for (const StepScoped::Entry& e : scoped.entries)
+    steps_[e.step].scoped = {.address = base + e.offset, .bytes = e.bytes, .ready = e.ready};
+  return {};
+}
+
+std::size_t BoundGraph::scoped_steps() const {
+  return static_cast<std::size_t>(
+      std::ranges::count_if(steps_, [](const Step& s) { return s.scoped.bytes != 0; }));
+}
+
 std::expected<BoundGraph, KernelFailure> BoundGraph::Bind(const execution::Registry& registry,
                                                           const GraphPlan& plan,
                                                           std::span<const SelectedNode> selected,
@@ -329,7 +471,8 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
         return Rejected("a selected-source call has foreign binding or concurrent lanes");
       auto call = external->call->Bind(implementation, *native, scratch);
       if (!call) return std::unexpected(call.error());
-      steps.push_back({.kernel = std::move(*call), .nodes = planned.nodes, .lane = 0});
+      steps.push_back(
+          {.kernel = std::move(*call), .nodes = planned.nodes, .lane = 0, .scoped = {}});
       continue;
     }
     const auto cached = std::ranges::find(wrappers, &implementation, &CachedWrapper::first);
@@ -349,7 +492,8 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
         return Rejected(std::format("step {} ({}): {}{}", i, kernel->name(), checked.error().detail,
                                     Describe(planned.nodes)));
       }
-      steps.push_back({.kernel = *kernel, .nodes = planned.nodes, .lane = planned.lane});
+      steps.push_back(
+          {.kernel = *kernel, .nodes = planned.nodes, .lane = planned.lane, .scoped = {}});
       if (cached == wrappers.end()) wrappers.emplace_back(&implementation, steps.size() - 1);
       continue;
     }
@@ -370,7 +514,8 @@ std::expected<BoundGraph, KernelFailure> BoundGraph::BindImpl(
       return Rejected(std::format("step {} ({}) borrows cuBLAS but is on lane {}", i,
                                   kernel->name(), planned.lane));
     }
-    steps.push_back({.kernel = *kernel, .nodes = planned.nodes, .lane = planned.lane});
+    steps.push_back(
+        {.kernel = *kernel, .nodes = planned.nodes, .lane = planned.lane, .scoped = {}});
     if (cached == wrappers.end()) wrappers.emplace_back(&implementation, steps.size() - 1);
   }
   BoundGraph result(std::move(*bound), std::move(steps), plan.regions);
@@ -397,13 +542,19 @@ std::expected<void, KernelFailure> BoundGraph::RunStep(LaunchContext& launch, st
     if (auto observed = observer->Observe(launch, step.nodes, name, false); !observed)
       return observed;
   std::expected<void, KernelFailure> ran;
+  launch.SetScopedFloor(scoped_floor_);
   if (const auto* rms = std::get_if<RmsNormMulKernel>(&step.kernel)) {
     ran = rms->Run(launch, step.nodes[0], step.nodes[1]);
   } else if (const auto* native = std::get_if<std::unique_ptr<BoundSelectedCall>>(&step.kernel)) {
     ran = (*native)->Run(launch.native_stream());
+  } else if (step.scoped.bytes != 0) {
+    launch.SetScoped(step.scoped);
+    ran = std::get<Kernel>(step.kernel).Run(launch, step.nodes);
+    launch.SetScoped({});
   } else {
     ran = std::get<Kernel>(step.kernel).Run(launch, step.nodes);
   }
+  launch.SetScopedFloor(LaunchContext::kNoScopedFloor);
   if (!ran) {
     return std::unexpected(KernelFailure{
         .error = ran.error().error, .detail = std::format("step {}: {}", i, ran.error().detail)});

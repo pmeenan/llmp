@@ -92,6 +92,25 @@ class GgmlRecorded final : public Recorded {
   std::uint64_t generation_;
 };
 
+// XM2c: the plan's step-scoped buffers (executor.h PlanStepScoped), outside
+// its prologue (warm runs skip it) and within each routed segment.
+std::expected<StepScoped, KernelFailure> ScopedOf(const LaunchContext& launch,
+                                                  const LoweredStep& lowered) {
+  std::vector<std::size_t> cuts;
+  cuts.reserve(lowered.routing.size());
+  for (const auto& group : lowered.routing) cuts.push_back(group.cut);
+  return PlanStepScoped(launch, lowered.plan, lowered.prologue, cuts);
+}
+
+// Where the buffers start in the stream's pool: above the steps' pool
+// scratch and every selected-source call's (which is then bound to the pool
+// below them, not its whole range).
+std::uint64_t ScopedBaseOf(const LoweredStep& lowered, std::uint64_t scratch) {
+  for (const auto& selected : lowered.selected)
+    scratch = std::max(scratch, selected.call->scratch_bytes());
+  return StepScopedBase(scratch);
+}
+
 }  // namespace
 
 class GgmlStepProgram final : public StepProgram, public RoutedProgram {
@@ -232,10 +251,23 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
           StepFailure{.detail = std::format(
                           "the step's lane scratch ({} bytes) exceeds a lane's pool", *lane)});
     }
-    auto bound = BoundGraph::BindImpl(registry_, plan, lowered_.selected, (*launch_)->selected(),
-                                      {context.workspace().base, context.scratch_size(0).value()},
-                                      !lowered_.routing.empty());
+    // XM2c: the step-scoped buffers above the steps' and selected calls'
+    // pool scratch, where the launch's pool holds them (the selected calls
+    // then bound below them); otherwise each step derives its own.
+    auto scoped = ScopedOf(context, lowered_);
+    if (!scoped) return std::unexpected(Failure(scoped.error()));
+    const std::uint64_t scoped_base = ScopedBaseOf(lowered_, *scratch);
+    const bool scope =
+        scoped->buffers != 0 && scoped_base + scoped->bytes <= context.scratch_size(0).value();
+    auto bound = BoundGraph::BindImpl(
+        registry_, plan, lowered_.selected, (*launch_)->selected(),
+        {context.workspace().base, scope ? scoped_base : context.scratch_size(0).value()},
+        !lowered_.routing.empty());
     if (!bound) return std::unexpected(Failure(bound.error()));
+    if (scope)
+      if (auto given = bound->Scope(*scoped, context.workspace().base + scoped_base, scoped_base);
+          !given)
+        return std::unexpected(Failure(given.error()));
     bound_.emplace(std::move(*bound));
     bound_generation_ = *generation_;
     return {};
@@ -1023,6 +1055,14 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
   for (const auto& selected : lowered->selected) {
     pool = std::max(pool, selected.call->scratch_bytes());
     private_pool = std::max(private_pool, selected.call->scratch_bytes());
+  }
+  // XM2c: room for the step-scoped buffers above the steps' pool scratch.
+  auto scoped = ScopedOf(*measuring_, *lowered);
+  if (!scoped) return std::unexpected(scoped.error().detail);
+  if (scoped->buffers != 0) {
+    const std::uint64_t scoped_end = ScopedBaseOf(*lowered, *scratch) + scoped->bytes;
+    pool = std::max(pool, scoped_end);
+    private_pool = std::max(private_pool, scoped_end);
   }
   auto program =
       std::make_unique<GgmlStepProgram>(launch, generation, *registry_, std::move(*lowered), pool,
