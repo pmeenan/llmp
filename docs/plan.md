@@ -1858,9 +1858,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         gate products re-screened against GGML's own F16 path: 2.09-2.85x at 1,024-8,192 rows, threshold
         unchanged. Preregistered bisection (prereg-4) not done; the chunk-4,096 cells are the substitute
         evidence (report, "Preregistration deviations").
+        *GDN86 (2026-11-20, [report](experiments/m35-gdn86/README.md)):* screened on the RTX 3080 Ti (3 x 7
+        samples, 64-8,192 rows): `gdn_chunk` over F32 rows 1.06-1.07x from 2,048 rows (selected there; BF16
+        rows 0.94-0.98x declined), `gdn_chunk_gate` 0.88-0.99x (declined), F16 `gdn_gate_products` 1.38-2.54x
+        from 2,048 rows (selected; 1,024 loses). GB10 unchanged; no end-to-end A/B (no GDN model imported on
+        the workstation). The 91,648 B CTA fits sm_86's 99 KB opt-in but holds one CTA a SM and the 48-head
+        grid fills 60% of 80 SMs (a head split would help).
         Open: BF16 gate products (FP8, BF16 checkpoints) need a new prereg that takes main's own chunk arms as
-        the variance, then a re-gate; screen `gdn_chunk`, `gdn_chunk_gate` and `gdn_gate_products` on sm_86
-        (probe: products 1.88x at 4,096 rows).
+        the variance, then a re-gate (also unselected on sm_86).
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

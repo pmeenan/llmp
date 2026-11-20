@@ -3191,9 +3191,9 @@ TEST(GgmlLowerQwen38Test, GdnGatesCapabilityUsesRepresentableShapes) {
   EXPECT_FALSE(kg::GdnGatesShapeFits(max_values, 2));
 }
 
-// GDNP3: llmp.gdn.gate_products is a speed-only fusion, so GB10 only (arch
-// 121), from kGdnGateProductsRows rows, over F16 weights only (BF16 ones
-// failed prereg-4's FP8 depth cell), of one type for both products.
+// GDNP3: llmp.gdn.gate_products is a speed-only fusion, so GB10 (arch 121)
+// from kGdnGateProductsRows rows and sm_86 from kGdnGateProductsSm86Rows, over F16 weights only
+// (BF16 ones failed prereg-4's FP8 depth cell), of one type for both products.
 TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
   using llmp::format::Encoding;
   using llmp::format::Layout;
@@ -3222,9 +3222,16 @@ TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
   // The row threshold: 1,023 loses to the unfused path.
   EXPECT_FALSE(accepts(121, Encoding::kF16, 1023));
   EXPECT_FALSE(accepts(121, Encoding::kF16, 1));
-  // Only GB10 was screened.
-  EXPECT_FALSE(accepts(86, Encoding::kF16, 4096));
+  // sm_86 (GDN86): from kGdnGateProductsSm86Rows, F16 weights only.
+  // (Only where the build carries sm_86 SASS: the native one, not spark-native.)
+  EXPECT_EQ(accepts(86, Encoding::kF16, 2048), kg::CompiledFor(86));
+  EXPECT_EQ(accepts(86, Encoding::kF16, 8192), kg::CompiledFor(86));
+  EXPECT_FALSE(accepts(86, Encoding::kF16, 2047));
+  EXPECT_FALSE(accepts(86, Encoding::kF16, 1024));
+  EXPECT_FALSE(accepts(86, Encoding::kBF16, 4096));
+  // Other architectures were not screened.
   EXPECT_FALSE(accepts(89, Encoding::kF16, 4096));
+  EXPECT_FALSE(accepts(80, Encoding::kF16, 4096));
   // BF16 weights (the FP8 checkpoint's) are declined by default.
   EXPECT_FALSE(accepts(121, Encoding::kBF16, 4096));
   // Mixed weight types are refused.
@@ -3255,6 +3262,8 @@ TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
     std::array<std::uint64_t, 4> z_ne{128, kHeads, 1024, 1};
     std::array<std::uint64_t, 4> weight_ne{128, 1, 1, 1};
     bool with_gate_operands = true;
+    std::uint32_t arch = 121;
+    Encoding x = Encoding::kF32;
   };
   const auto accepts = [&](const Variant& v) {
     const ir::GdnChunkParams params{
@@ -3262,7 +3271,7 @@ TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
         .gate = v.gate,
         .norm_eps = 1e-6F};
     const auto bytes = ir::ToBytes(params);
-    std::vector operands{operand(0, Encoding::kF32, {kChannels, v.rows, 1, 1}),
+    std::vector operands{operand(0, v.x, {kChannels, v.rows, 1, 1}),
                          operand(1, Encoding::kF32, {3 * kChannels, 1, 1, 1}),
                          operand(2, Encoding::kF32, {4, kChannels, 1, 1}),
                          operand(3, Encoding::kF32, {1, kHeads, v.rows, 1}),
@@ -3275,7 +3284,7 @@ TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
     operands.push_back(operand(ex::kOutputOperand, Encoding::kF32, {128, kHeads, v.rows, 1}));
     operands.push_back(operand(ex::kOutputOperand + 1, Encoding::kF32, {128, 128, kHeads, 1}));
     return cap->accepts(
-        ex::CapabilityQuery{.op = cap->op, .operands = operands, .arch = 121, .params = bytes});
+        ex::CapabilityQuery{.op = cap->op, .operands = operands, .arch = v.arch, .params = bytes});
   };
   EXPECT_TRUE(accepts({}));
   EXPECT_TRUE(accepts({.z = Encoding::kBF16}));
@@ -3297,6 +3306,25 @@ TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
   EXPECT_FALSE(accepts({.rows = 512, .z_ne = {128, kHeads, 512, 1}}));
   EXPECT_TRUE(accepts({.rows = 512, .gate = 0, .with_gate_operands = false}));
   EXPECT_FALSE(accepts({.gate = 0}));
+  // sm_86 (GDN86): the ungated form over F32 rows from kGdnChunkSm86Rows;
+  // BF16 rows and the gated norm lost its screen, other archs are unscreened.
+  const auto sm86 = [](std::uint64_t rows) {
+    return Variant{.rows = rows, .gate = 0, .with_gate_operands = false, .arch = 86};
+  };
+  // (Accepted only where the build carries sm_86 SASS: native, not spark-native.)
+  EXPECT_EQ(accepts(sm86(2048)), kg::CompiledFor(86));
+  EXPECT_EQ(accepts(sm86(8192)), kg::CompiledFor(86));
+  EXPECT_FALSE(accepts(sm86(2047)));
+  EXPECT_FALSE(accepts(sm86(1024)));
+  auto bf16_rows = sm86(4096);
+  bf16_rows.x = Encoding::kBF16;
+  EXPECT_FALSE(accepts(bf16_rows));
+  EXPECT_FALSE(accepts({.rows = 4096, .z_ne = {128, kHeads, 4096, 1}, .arch = 86}));
+  EXPECT_FALSE(
+      accepts({.rows = 4096, .z = Encoding::kBF16, .z_ne = {128, kHeads, 4096, 1}, .arch = 86}));
+  auto other = sm86(4096);
+  other.arch = 89;
+  EXPECT_FALSE(accepts(other));
 }
 
 TEST(GgmlLowerQwen38Test, GdnHistoryCapabilityUsesCheckedGeometry) {

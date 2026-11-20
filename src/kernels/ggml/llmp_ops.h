@@ -506,6 +506,10 @@ struct GdnChunkShape {
 // docs/experiments/m35-gdnp part 4) won with disjoint ranges from 1,024 rows
 // on GB10 (512 overlapped).
 inline constexpr std::int64_t kGdnChunkGateRows = 1024;
+// GDN86 (docs/experiments/m35-gdn86): on sm_86 only the ungated llmp.gdn.chunk
+// over F32 rows is selected, from this many rows (1,024 overlapped its
+// unfused arm; BF16 rows and the gated form lost at every count).
+inline constexpr std::int64_t kGdnChunkSm86Rows = 2048;
 struct GdnChunkGate {
   ggml_tensor* z = nullptr;
   ggml_tensor* w = nullptr;
@@ -524,6 +528,8 @@ GdnChunkShape GdnChunkShapeOf(const ggml_tensor* node);
 // (dt_bias F32 or BF16, a F32 [heads]) then sigmoid(beta).
 // The fewest rows llmp.gdn.gate_products is selected for (its screen).
 inline constexpr std::int64_t kGdnGateProductsRows = 1024;
+// On sm_86 (GDN86): F16 weights only, from this many rows (1,024 lost).
+inline constexpr std::int64_t kGdnGateProductsSm86Rows = 2048;
 ggml_tensor* GdnGateProducts(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha_w,
                              ggml_tensor* beta_w, ggml_tensor* dt_bias, ggml_tensor* ssm_a);
 std::expected<void, KernelFailure> CheckGdnGateProducts(const ggml_tensor* node);

@@ -1905,6 +1905,7 @@ bool AcceptsSelectedMask(const ex::CapabilityQuery& q) {
 // The architecture llmpalooza's CUTLASS tensor-core kernels (MXFP8 products,
 // NVFP4 grouped GEMMs) are built for: the GB10 alone.
 constexpr std::uint32_t kCutlassArch = 121;
+constexpr std::uint32_t kSm86Arch = 86;  // the RTX 3080 Ti (GDN86)
 
 std::uint64_t Ne(const ex::CapabilityQuery& q, std::uint8_t operand, std::size_t d) {
   const ex::OperandFormat* o = Operand(q, operand);
@@ -2918,16 +2919,19 @@ bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
 }
 // llmp.gdn.gate_products (GDNP3): both products' weights of one 16-bit type,
 // a depth of whole 128s, at most 64 heads (a multiple of 4). A speed-only
-// fusion: GB10 only, from kGdnGateProductsRows rows (its screen,
-// docs/experiments/m35-gdnp part 4).
+// fusion: GB10 from kGdnGateProductsRows rows (its screen,
+// docs/experiments/m35-gdnp part 4); sm_86 from kGdnGateProductsSm86Rows
+// rows (docs/experiments/m35-gdn86); other archs are unscreened.
 bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch != kCutlassArch) return false;
+  if (!Built(q) || (q.arch != kCutlassArch && q.arch != kSm86Arch)) return false;
+  const auto min_rows = q.arch == kSm86Arch ? kGdnGateProductsSm86Rows : kGdnGateProductsRows;
   const auto* x = Operand(q, 0);
   const auto* wa = Operand(q, 1);
   const auto* wb = Operand(q, 2);
   const auto* dt = Operand(q, 3);
   const auto* a = Operand(q, 4);
-  if (!x || !wa || !wb || !dt || !a || Has(q, 5) || Has(q, kOut + 2) || wa->encoding != wb->encoding)
+  if (!x || !wa || !wb || !dt || !a || Has(q, 5) || Has(q, kOut + 2) ||
+      wa->encoding != wb->encoding)
     return false;
   // BF16 weights (Qwen3.8-27B FP8's) failed a quality cell of prereg-4 (FP8
   // depth |PPL delta| 0.267 against main's 0.072 + 0.0909 at chunk 512), so
@@ -2935,15 +2939,15 @@ bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
   if (wa->encoding != Encoding::kF16) return false;
   const std::uint64_t k = x->ne[0], t = x->ne[1], heads = wa->ne[1];
   if (k == 0 || k % 128 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || heads == 0 ||
-      heads % 4 != 0 || heads > 64 || t < static_cast<std::uint64_t>(kGdnGateProductsRows) ||
+      heads % 4 != 0 || heads > 64 || t < static_cast<std::uint64_t>(min_rows) ||
       t > static_cast<std::uint64_t>(INT32_MAX / 2) || x->ne[2] != 1 || x->ne[3] != 1 ||
       !ShapedOperand(q, 1, {k, heads, 1, 1}) || !ShapedOperand(q, 2, {k, heads, 1, 1}) ||
       dt->ne[0] * dt->ne[1] * dt->ne[2] * dt->ne[3] != heads ||
       a->ne[0] * a->ne[1] * a->ne[2] * a->ne[3] != heads ||
       !ShapedOperand(q, kOut, {1, heads, t, 1}) || !ShapedOperand(q, kOut + 1, {1, heads, t, 1}))
     return false;
-  if (x->memory && (x->memory->nb[0] != 4 || x->memory->nb[1] % 16 != 0 ||
-                    x->memory->view_offset % 16 != 0))
+  if (x->memory &&
+      (x->memory->nb[0] != 4 || x->memory->nb[1] % 16 != 0 || x->memory->view_offset % 16 != 0))
     return false;
   for (const auto* w : {wa, wb}) {
     if (w->memory && (!PackedOf(w, 2) || w->memory->view_offset % 16 != 0)) return false;
@@ -3132,15 +3136,20 @@ bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
 // one owner's rows from kGatedDeltaNetChunkedTokens (the chunked kernel's
 // prefill), its q and k the recurrence's key heads; F32 gates and state.
 // A speed-only fusion, so only where it measured a win (rule 11): GB10
-// (sm_121; docs/experiments/m35-gdnp, screen4). sm_86 is unscreened.
+// (sm_121; docs/experiments/m35-gdnp, screen4). sm_86 (GDN86,
+// docs/experiments/m35-gdn86): the ungated form over F32 rows from
+// kGdnChunkSm86Rows; BF16 rows and the gated norm lost there.
 bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.arch != kCutlassArch) return false;
+  if (!Built(q) || (q.arch != kCutlassArch && q.arch != kSm86Arch)) return false;
   const auto p = ParamsOf<ir::GdnChunkParams>(q);
   const auto* x = Operand(q, 0);
   const auto* g = Operand(q, 3);
   if (!p || !x || !g || !Operand(q, 1) || !Operand(q, 2) || !Operand(q, 4) || !Operand(q, 5) ||
-      !Operand(q, kOut) || !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) ||
-      p->gate > 2 || Has(q, 6) != (p->gate != 0) || Has(q, 7) != (p->gate != 0))
+      !Operand(q, kOut) || !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) || p->gate > 2 ||
+      Has(q, 6) != (p->gate != 0) || Has(q, 7) != (p->gate != 0))
+    return false;
+  if (q.arch == kSm86Arch && (p->gate != 0 || x->encoding != Encoding::kF32 ||
+                              x->ne[1] < static_cast<std::uint64_t>(kGdnChunkSm86Rows)))
     return false;
   if (p->conv.head != 128 || p->conv.qk_channels == 0 || p->conv.qk_channels % 256 != 0 ||
       p->conv.eps < 0.0F || !std::isfinite(p->conv.eps) || !std::isfinite(p->conv.scale))
@@ -4990,14 +4999,14 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: heads of 128, 1 to 7 owners of up to "
           "16 tokens"},
     Entry{kGdnChunkName, Cap(F(FusedKind::kGdnChunk), kGdnChunkRules, &AcceptsGdnChunk, false),
-          "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, from 64 "
-          "tokens in the chunked recurrence's 64-token chunks"},
-    Entry{kGdnGateProductsName,
-          Cap(F(FusedKind::kGdnGateProducts), kGdnGateProductsRules, &AcceptsGdnGateProducts,
-              false),
-          "; selectable on GB10: F16 alpha and beta weights (BF16's quality cell failed) of whole "
-          "128-deep rows, at "
-          "most 64 heads, from 1,024 rows"},
+          "; selectable on sm_121 (heads of 128, a kernel of 4, from 64 tokens in the chunked "
+          "recurrence's 64-token chunks; the gated norm from 1,024) and on sm_86 (F32 rows, "
+          "ungated, from 2,048)"},
+    Entry{
+        kGdnGateProductsName,
+        Cap(F(FusedKind::kGdnGateProducts), kGdnGateProductsRules, &AcceptsGdnGateProducts, false),
+        "; selectable on GB10 (from 1,024 rows) and sm_86 (from 2,048): F16 alpha and beta "
+        "weights (BF16's quality cell failed) of whole 128-deep rows, at most 64 heads"},
     Entry{kGdnGatesName, Cap(F(FusedKind::kGdnGates), kHcNormRules, &AcceptsGdnGates, true),
           "; selectable for the build's SASS architectures: positive heads/rows, representable F32 "
           "planes"},

@@ -338,7 +338,7 @@ of the BF16 conversion and two small GEMMs), so both fusions select from
 wins with disjoint ranges). Fused against unfused agree to NMSE 2.5e-15 (the
 gated chunk, the sum of squares in the accumulators' order) and 5e-13 to
 4e-12 (the products). A probe on the RTX 3080 Ti (sm_86, 4,096 rows) measured
-the products 1.88x; neither fusion is screened or selected on sm_86.
+the products 1.88x; sm_86 was screened later (GDN86, `../m35-gdn86/README.md`).
 
 Census (nsys, one warm 8,192-ID prefill, `census.sh`; spark FP8
 `nsys-q38-27b-fp8-native-8192-{main,cand}`, spark-b EXL3 4.0

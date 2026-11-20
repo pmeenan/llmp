@@ -1968,6 +1968,15 @@ checkpoints) failed one quality cell (depth |PPL delta| 0.267 against main's 0.0
 sessions), so they are declined until a prereg takes main's chunk arms as the variance.
 [Report](experiments/m35-gdnp/README.md)
 
+### The GDNP fusions on sm_86 — 2026-11-20 (GDN86)
+
+Screened on the RTX 3080 Ti (3 x 7 samples, 64-8,192 rows, Qwen3.8-27B shape): `gdn_chunk` over F32
+rows 1.04-1.07x (disjoint from 2,048 rows; BF16 rows 0.94-0.98x), `gdn_chunk_gate` 0.88-0.99x, F16
+`gdn_gate_products` 0.21-0.89x below 2,048 rows and 1.38-2.54x from there (BF16 products 2.0x at 4,096
+but 1.03x at 2,048 and quality-declined). Selected on sm_86: `gdn_chunk` F32 and F16 products from 2,048
+rows. Limit: 91,648 B of shared memory means one 8-warp CTA a SM, and one CTA a value head leaves 32 of
+80 SMs idle at 48 heads (head split open). [Report](experiments/m35-gdn86/README.md)
+
 ### One mask classification a step for FA2 prefill — 2026-11-20 (XM2c)
 
 The FA2 port's per-node mask classification (XM2b: 4-8% of the attention at 8K on GB10, 30% on
