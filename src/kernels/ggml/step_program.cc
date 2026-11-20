@@ -50,6 +50,17 @@ StepFailure Failure(const KernelFailure& f) {
           .detail = f.detail};
 }
 
+// A recording's replay: first the selected launch's one-time
+// initialization, if no eager run queued it yet (a capture records none;
+// XM3c), then the graph, both in the owned job queueing the replay.
+std::expected<void, KernelFailure> ReplayGraph(const GgmlStepLaunch& step,
+                                               const CapturedGraph& graph) {
+  if (SelectedLaunch* selected = step.selected(); selected != nullptr) {
+    if (auto ready = selected->BeforeReplay(); !ready) return ready;
+  }
+  return step.context().Launch(graph);
+}
+
 // The launch context queues on its own stream, never the one a caller
 // names: a runner's job on another stream would not fence its work.
 std::expected<void, StepFailure> SameStream(const LaunchContext& context,
@@ -438,7 +449,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
       if (auto valid = owner_.Access(access); !valid) return valid;
       if (!owner_.progress_.Submit(access.epoch(), segment_))
         return std::unexpected(StepFailure{.detail = "routed recording already submitted"});
-      if (auto ran = (*owner_.launch_)->context().Launch(graph_); !ran)
+      if (auto ran = ReplayGraph(**owner_.launch_, graph_); !ran)
         return std::unexpected(Failure(ran.error()));
       return {};
     }
@@ -545,7 +556,7 @@ std::expected<void, StepFailure> GgmlStepLaunch::Launch(providers::NativeStream 
       static_cast<const GgmlRecorded&>(recorded).generation() != generation_) {
     return std::unexpected(StepFailure{.detail = "another launch's recording"});
   }
-  if (auto launched = launch_->Launch(static_cast<const GgmlRecorded&>(recorded).graph());
+  if (auto launched = ReplayGraph(*this, static_cast<const GgmlRecorded&>(recorded).graph());
       !launched) {
     return std::unexpected(Failure(launched.error()));
   }

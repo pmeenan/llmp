@@ -50,6 +50,15 @@ class CompositeLaunch final : public SelectedLaunch {
     return std::ranges::all_of(launches_, [](const auto& child) { return child->capturable(); });
   }
 
+  // A later child's refusal may follow an earlier child's queued
+  // initialization; that work is idempotent (a lock-area zeroing owed until
+  // done), so the refusal stays a refusal rather than a fault.
+  std::expected<void, KernelFailure> BeforeReplay() override {
+    for (const auto& child : launches_)
+      if (auto ready = child->BeforeReplay(); !ready) return ready;
+    return {};
+  }
+
   SelectedLaunch& Child(std::size_t index) { return *launches_.at(index); }
   const SelectedLaunch& Child(std::size_t index) const { return *launches_.at(index); }
 

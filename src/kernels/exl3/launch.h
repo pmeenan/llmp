@@ -60,6 +60,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 
 #include "kernels/exl3/launch_contract.h"
 #include "kernels/exl3/upstream_gemv.h"
@@ -77,8 +78,9 @@ class LaunchContext {
   static std::expected<std::unique_ptr<LaunchContext>, KernelFailure> Create(
       int device, providers::DeviceExecution& execution, providers::StreamId stream,
       std::uint64_t locks, bool defer_zero = false);
-  // defer_zero retains construction without a device write: the first Run
-  // zeros locks in stream order, as part of that completion-tracked job.
+  // defer_zero retains construction without a device write: the first
+  // eager Run, or Initialize before the first replay, zeros the locks in
+  // stream order, as part of that completion-tracked job.
 
   LaunchContext(const LaunchContext&) = delete;
   LaunchContext& operator=(const LaunchContext&) = delete;
@@ -187,9 +189,21 @@ class LaunchContext {
   CcClass cc_class() const { return cc_class_; }
   std::uint64_t locks() const { return locks_; }
   bool faulted() const { return faulted_; }
-  // The lock area's deferred zeroing is still owed to the first owned run
-  // (Begin queues it): a capture now would record it into every replay.
+  // The lock area's deferred zeroing is still owed. It is queued by the
+  // first eager launch (Begin) or by Initialize before the first replay of
+  // a recording, whichever comes first in stream order; never recorded:
+  // a capture leaves it owed, so no replay repeats it.
   bool needs_zero() const { return needs_zero_; }
+  // Queues the deferred zeroing if it is still owed, ahead of a recording's
+  // replay on the owned stream, as part of the owned job that queues the
+  // replay. Refused while the stream captures or off the owning thread;
+  // a failed zeroing faults the context (it may have queued work).
+  std::expected<void, KernelFailure> Initialize();
+  // Threading contract (XM3c): a context is created, launched, initialized
+  // and asked about capture on one thread, its device driver's; faulted_ and
+  // needs_zero_ are plain fields that only that thread writes. Begin and
+  // Initialize refuse on another thread, and a capture query answers no.
+  bool on_owner_thread() const { return owner_thread_ == std::this_thread::get_id(); }
 
  private:
   LaunchContext(int device, providers::DeviceExecution& execution, providers::StreamId stream,
@@ -210,6 +224,7 @@ class LaunchContext {
   CcClass cc_class_;
   bool faulted_ = false;
   bool needs_zero_ = false;
+  std::thread::id owner_thread_ = std::this_thread::get_id();
   std::map<const void*, int> coresident_;
 };
 

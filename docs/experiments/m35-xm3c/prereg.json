@@ -1,0 +1,24 @@
+{
+  "slice": "XM3c: EXL3 capturability no longer waits for an eager run (lock-area zeroing queued before the first replay, never recorded); driver-thread contract enforced",
+  "written": "2026-11-19, before the A/B runs it governs",
+  "arms": {"A": "main refbuild (spark-native) of the tree's base", "B": "XM3c tree (base + changes), spark-native"},
+  "runs": "../m35-xm3/ab.sh: 3 alternated pairs per model, fresh runtime per run, artifact pages dropped, 4 slots, 8192 context; stagger.py --cells 1,2,4 --rounds 4 --gen 64; Qwen2.5-0.5B EXL3 4.0 (cc8cd682), Qwen3.8-27B EXL3 3.0 (1eb70d53) and 4.0 (132ed6a0)",
+  "metrics": {
+    "graphs": "the server's eager / captured / replayed run counts per run (the slice's direct effect: plans bound before the first EXL3 run now capture)",
+    "gen_wall": "sum of the 4 varied rounds' walls per cell",
+    "steady1": "the second repeat of the last round per cell"
+  },
+  "gate": {
+    "kind": "correctness fix of capture coverage (bind-order independence) that is also speed-only where it changes which runs replay: rule 11's speed-feature rule applies to cells whose counts change",
+    "coverage": "B's eager runs <= A's on every model (never more eager work); the counts are reported as measured",
+    "win_or_paper_cut": "a cell with B median >= 1.05x A (gen_wall or steady1) with disjoint ranges is a win; otherwise the paper-cut rule: eager runs replaced by replays (counts) with no end-to-end regression",
+    "no_regression": "no cell (gen_wall or steady1) where B's median is slower than A's by more than A's own run-to-run range (max-min) with disjoint ranges",
+    "outputs": "C1 reply texts identical across arms and reps (same kernels, same arithmetic)"
+  },
+  "decision_tree": {
+    "counts_unchanged_and_no_regression": "land as a correctness fix (coverage no longer depends on bind order; the unit test proves a plan bound before any run captures and replays equal to eager); claim no speed",
+    "counts_improve_no_regression": "land; record counts and per-cell numbers as a paper cut",
+    "regression_in_a_cell": "find why (an extra memset per replay is impossible by construction; check BeforeReplay cost on the replay path); never loosen the bound",
+    "outputs_differ": "a bug: stop and debug"
+  }
+}

@@ -178,6 +178,9 @@ LaunchContext::~LaunchContext() {
 }
 
 std::expected<void*, KernelFailure> LaunchContext::Begin() {
+  if (!on_owner_thread()) {
+    return Rejected("an EXL3 launch context is used only on its device driver's thread");
+  }
   if (faulted_) {
     return Rejected("the launch context faulted earlier; its stream awaits recovery");
   }
@@ -201,18 +204,41 @@ std::expected<void*, KernelFailure> LaunchContext::Begin() {
     return Fault(std::string("a CUDA error before the launch: ") + cudaGetErrorString(stale));
   }
   if (needs_zero_) {
-    // Initialization is queued only while running an owned, fenced job.
-    // Even failure may have queued work, so it faults and retains ownership.
-    if (const auto error = cudaMemsetAsync(Pointer(locks_), 0, kLockBytes,
-                                           static_cast<cudaStream_t>(native_.handle));
-        error != cudaSuccess) {
+    // Initialization is queued only while running an owned, fenced job, and
+    // never into a recording: a capture leaves it owed, and Initialize
+    // queues it ahead of the recording's first replay (XM3c), so a plan's
+    // capturability does not depend on whether an eager run came first.
+    auto* const stream = static_cast<cudaStream_t>(native_.handle);
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (const cudaError_t queried = cudaStreamIsCapturing(stream, &status);
+        queried != cudaSuccess) {
       (void)cudaGetLastError();
       faulted_ = true;
-      return Fault(std::string("initializing EXL3 locks failed: ") + cudaGetErrorString(error));
+      return Fault(std::string("reading the stream's capture state failed: ") +
+                   cudaGetErrorString(queried));
     }
-    needs_zero_ = false;
+    if (status == cudaStreamCaptureStatusNone) {
+      // Even failure may have queued work, so it faults and retains ownership.
+      if (const auto error = cudaMemsetAsync(Pointer(locks_), 0, kLockBytes, stream);
+          error != cudaSuccess) {
+        (void)cudaGetLastError();
+        faulted_ = true;
+        return Fault(std::string("initializing EXL3 locks failed: ") + cudaGetErrorString(error));
+      }
+      needs_zero_ = false;
+    }
   }
   return native_.handle;
+}
+
+std::expected<void, KernelFailure> LaunchContext::Initialize() {
+  if (!on_owner_thread()) {
+    return Rejected("an EXL3 launch context is used only on its device driver's thread");
+  }
+  if (!needs_zero_) return {};
+  if (auto begun = Begin(); !begun) return std::unexpected(begun.error());
+  if (needs_zero_) return Rejected("the EXL3 lock area cannot be zeroed inside a capture");
+  return {};
 }
 
 std::expected<void, KernelFailure> LaunchContext::End(std::expected<void, KernelFailure> launched) {

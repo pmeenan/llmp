@@ -265,15 +265,16 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       (1.2 ms), digests and `Select` (about 1.3 ms), an off-driver plan
       builder, prediction at composition changes, verify plans by total rows,
       captured routed-MoE EXL3 calls, state growth at arrival.
-      Open from the XM3b review: (a) capturability is frozen at Bind
-      (`engine/program_lifecycle.cc:91` sets `positioned` once while
-      `needs_zero` stays true until the first owned EXL3 run), so plans bound
-      before it stay eager forever; zero the lock area in an owned job at
-      Launch creation, or re-evaluate `positioned` after the first run.
-      (b) `Runtime::capturable` reads the plain bool `needs_zero_` and relies
-      on Bind and Run sharing the device-driver thread, which nothing enforces.
-      (TD1 looked at (a): zeroing needs an owned, fenced job at Launch creation, which
-      the launch API does not give; left open.)
+      *XM3c 2026-11-19* ([report](experiments/m35-xm3c/README.md)): the
+      XM3b review's (a) and (b) are closed. EXL3 capturability no longer waits
+      for an eager run: a capture never records the lock area's zeroing
+      (`LaunchContext::Begin` skips it while the stream captures), and the new
+      `SelectedLaunch::BeforeReplay`, called by GGML's step launch before every
+      graph replay, queues it in the replay's owned job if no eager run did, so
+      `positioned` is right at Bind whatever the bind order. The EXL3 launch
+      context records its driver thread: `Begin`/`Initialize` refuse and
+      `capturable` answers no off it. Served counts and speed unchanged
+      (each plan already ran eagerly first).
 - [~] **XM4 glue fusion**: fold elementwise glue into neighbouring kernels: SwiGLU/GeGLU
       into the next product's input quantization, norm + conversion into product input
       staging, and residual add into the GEMM epilogue (`mul_mat_add`). Pattern-level,

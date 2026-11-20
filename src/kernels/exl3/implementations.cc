@@ -127,8 +127,8 @@ bool Reconstructs(Path path) {
 // pinned algorithm, which ReconGemm requires (implementations.h). The
 // packed paths (GEMM, GEMV, multi-GEMM) are capturable (XM3b): each queues
 // only kernels on the owned stream, cooperative ones included, with every
-// operand fixed at Bind; the selected launch (selected_source.cc Runtime)
-// still refuses capture before its lock area was zeroed. The
+// operand fixed at Bind; the lock area's one-time zeroing is never
+// recorded (the first eager run or the first replay queues it, XM3c). The
 // reconstruction paths are not (cuBLASLt slices, uncaptured as before).
 // The bias add declares none: it is the linear's own operation, not a
 // product.

@@ -2007,13 +2007,19 @@ build 1.2 ms, SHA-256 digests 0.5, `Select`/`MakeNode` 0.75, the empty
 round-1 rebuild 0.5.
 
 EXL3 dense decode opted into capture (packed GEMM, GEMV, multi-GEMM, bias add
-and the F32-input companions; the lock area is zeroed by an eager run first):
+and the F32-input companions; the lock area's one-time zeroing is never
+recorded: the first eager run or the first replay queues it, XM3c):
 Qwen3.8-27B decode drops from 1,384 eager launches a workload to 102 eager
 plus 1,242 graph replays. The gain is the host launch stage: Qwen2.5 0.5B
 (kernels of microseconds) 1.088x at C1 and 1.056x at C2, Qwen3.8-27B 1.01-1.02x
 (its kernels dominate), no cell slower. Routed, cooperative MoE, grouped and
 reconstruction calls stay eager, so Mistral Small 4 EXL3 is unchanged: the
 open piece for it ([report](experiments/m35-xm3b/README.md)).
+XM3c made that coverage independent of bind order (before it, a plan bound
+before the first EXL3 run was marked positioned and never recorded); the
+served workloads already ran each plan eagerly first, so their counts
+(about 100-117 eager, 37-45 captured, 1,232-1,248 replayed) and speed are
+unchanged ([report](experiments/m35-xm3c/README.md)).
 
 ### Selected-expert Q8_1 products for K-quants at 2-8 rows — 2026-11-19 (XM7)
 

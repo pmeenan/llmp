@@ -70,7 +70,8 @@ class SelectedCall;
 
 // Launch resources outlive every bound call and recording, and are released
 // only after the runner proves retirement. Construction must queue no work;
-// initialization, if needed, is part of the first Run on the owned stream.
+// initialization, if needed, is part of the first Run on the owned stream or
+// of BeforeReplay, whichever an owned job queues first; never recorded.
 class SelectedLaunch {
  public:
   explicit SelectedLaunch(const SelectedSource* owner, providers::NativeStream stream)
@@ -87,6 +88,12 @@ class SelectedLaunch {
   // A launch may prove a narrower call safe (e.g. a routed call inside an
   // already admitted segment) while refusing capture of a whole program.
   virtual bool capturable(const SelectedCall&) const { return capturable(); }
+  // Before a recording of this launch's calls replays on the owned stream,
+  // in the owned job queueing the replay: queues the one-time
+  // initialization its calls rely on if no eager Run queued it yet (a
+  // capture records none, so capturability never waits for an eager run).
+  // A failure that may have queued work faults the launch (kUnknown).
+  virtual std::expected<void, KernelFailure> BeforeReplay() { return {}; }
 
  private:
   const SelectedSource* owner_;

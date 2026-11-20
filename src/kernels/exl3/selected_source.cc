@@ -75,10 +75,17 @@ class Runtime final : public SelectedLaunch {
   // kernel argument; the fused MoE's prepare kernel takes its operands by
   // value and rebuilds its tables, routing and zeroed counters on every
   // replay), and the occupancy queries are host-only and cached. Never
-  // before the lock area's deferred zeroing ran eagerly, never after a
-  // fault. The per-pair routed, grouped, fused prefill and reconstruction
-  // calls stay uncaptured.
+  // after a fault, never off the driver thread. The lock area's deferred
+  // zeroing is never recorded: the first eager run or BeforeReplay queues
+  // it (XM3c), so a plan bound before any EXL3 run is captured too. The
+  // per-pair routed, grouped, fused prefill and reconstruction calls stay
+  // uncaptured.
   bool capturable(const kernels::SelectedCall& call) const override;
+  std::expected<void, Failure> BeforeReplay() override {
+    if (!launch) return {};
+    if (auto ready = launch->Initialize(); !ready) return std::unexpected(Convert(ready.error()));
+    return {};
+  }
   // Bind runs on the owning device driver, before submission/capture. Lower
   // only builds immutable descriptors and may run concurrently without entering
   // this state. Unused registered sources claim no live lock context/handle.
@@ -830,7 +837,8 @@ class Call final : public SelectedCall {
 };
 
 bool Runtime::capturable(const kernels::SelectedCall& call) const {
-  if (!launch || launch->faulted() || launch->needs_zero() || call.owner() != owner()) return false;
+  if (!launch || !launch->on_owner_thread() || launch->faulted() || call.owner() != owner())
+    return false;
   switch (static_cast<const Call&>(call).kind) {
     case Kind::kGemm:
     case Kind::kGemv:

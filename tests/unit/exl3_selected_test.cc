@@ -1296,9 +1296,9 @@ TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
     ASSERT_TRUE(launch);
     auto bound = (*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed});
     ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
-    // Capture waits for the lock area's deferred zeroing, which the first
-    // owned run queues (XM3b); after it the dense call is capturable.
-    EXPECT_FALSE((*call)->capturable(**launch));
+    // Capturable before any run (XM3c): the lock area's deferred zeroing is
+    // queued by the first eager run or before the first replay, never recorded.
+    EXPECT_TRUE((*call)->capturable(**launch));
     {
       const auto first = execution->Submission(stream).value();
       const auto ran = (*bound)->Run(first);
@@ -1778,8 +1778,13 @@ struct ReplayCase {
   bool f32_output = false;
 };
 
+// Eager first (the eager run owns the lock area's zeroing), or captured
+// first (XM3c: a plan bound before any EXL3 run captures, the recording
+// holds no zeroing, and BeforeReplay queues it before the first replay).
 void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::SelectedSource>& source,
-                                 DeviceBuffers& buffers, ReplayCase& test, bool uses_locks) {
+                                 DeviceBuffers& buffers, ReplayCase& test, bool uses_locks,
+                                 bool capture_first) {
+  SCOPED_TRACE(capture_first ? "captured before any run" : "eager run first");
   const auto declarations = source->Implementations();
   const auto implementation =
       std::ranges::find(declarations, test.implementation, &llmp::execution::Implementation::name);
@@ -1809,17 +1814,75 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
     const auto host = download(locks, ex::kLockBytes);
     return std::ranges::all_of(host, [](std::uint8_t byte) { return byte == 0; });
   };
-
-  // Not capturable before the first owned run (the deferred zeroing).
-  EXPECT_FALSE((*call)->capturable(**launch));
-  {
+  const auto sentinel = std::vector<std::uint8_t>(test.output_bytes, 0xFF);
+  const auto run_eager = [&] {
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(test.output_address), 0xFF, test.output_bytes,
+                              cuda_stream),
+              cudaSuccess);
     const auto ran = (*bound)->Run(native);
     ASSERT_TRUE(ran) << ran.error().detail;
-  }
-  ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    if (uses_locks) EXPECT_TRUE(locks_zero()) << "lock area not zero after the eager run";
+  };
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  const auto capture = [&] {
+    ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeRelaxed), cudaSuccess);
+    const auto captured = (*bound)->Run(native);
+    // Refused inside a capture: the zeroing is never recorded.
+    const auto inside = (*launch)->BeforeReplay();
+    ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+    ASSERT_TRUE(captured) << captured.error().detail;
+    ASSERT_NE(graph, nullptr);
+    if (capture_first) EXPECT_FALSE(inside) << "BeforeReplay queued work into a capture";
+    std::size_t count = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &count), cudaSuccess);
+    std::vector<cudaGraphNode_t> nodes(count);
+    ASSERT_EQ(cudaGraphGetNodes(graph, nodes.data(), &count), cudaSuccess);
+    for (cudaGraphNode_t node : nodes) {
+      cudaGraphNodeType type{};
+      ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+      EXPECT_EQ(type, cudaGraphNodeTypeKernel) << "a recording holds a non-kernel node";
+    }
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+  };
+  const auto replay = [&] {
+    ASSERT_TRUE((*launch)->BeforeReplay());
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(test.output_address), 0xFF, test.output_bytes,
+                              cuda_stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+    if (uses_locks) EXPECT_TRUE(locks_zero()) << "lock area not zero after the replay";
+  };
+
+  // The driver-thread contract: another thread is never told a call captures.
+  bool elsewhere = true;
+  std::thread([&] { elsewhere = (*call)->capturable(**launch); }).join();
+  EXPECT_FALSE(elsewhere);
+  // Capturable before the first owned run: the deferred zeroing is no reason
+  // to refuse (XM3c).
   EXPECT_TRUE((*call)->capturable(**launch));
-  if (uses_locks) EXPECT_TRUE(locks_zero()) << "lock area not zero after the eager run";
-  const auto eager = download(test.output_address, test.output_bytes);
+  std::vector<std::uint8_t> eager;
+  if (capture_first) {
+    capture();
+    if (::testing::Test::HasFatalFailure()) return;
+    if (uses_locks) EXPECT_FALSE(locks_zero()) << "a capture zeroed the lock area";
+    replay();
+    if (::testing::Test::HasFatalFailure()) return;
+    const auto first = download(test.output_address, test.output_bytes);
+    run_eager();
+    if (::testing::Test::HasFatalFailure()) return;
+    eager = download(test.output_address, test.output_bytes);
+    EXPECT_TRUE(first == eager) << "the first replay differs from the eager run";
+  } else {
+    run_eager();
+    if (::testing::Test::HasFatalFailure()) return;
+    eager = download(test.output_address, test.output_bytes);
+    EXPECT_TRUE((*call)->capturable(**launch));
+    capture();
+    if (::testing::Test::HasFatalFailure()) return;
+  }
   if (test.f32_output) {
     for (std::uint64_t i = 0; i + 3 < eager.size(); i += 4) {
       float value = 0;
@@ -1827,26 +1890,12 @@ void CaptureAndReplayEqualsEager(const std::shared_ptr<const llmp::kernels::Sele
       ASSERT_TRUE(std::isfinite(value)) << "non-finite eager output at " << i / 4;
     }
   }
-  const auto sentinel = std::vector<std::uint8_t>(test.output_bytes, 0xFF);
   ASSERT_NE(eager, sentinel);
-
-  cudaGraph_t graph = nullptr;
-  cudaGraphExec_t exec = nullptr;
-  ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeRelaxed), cudaSuccess);
-  const auto captured = (*bound)->Run(native);
-  ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
-  ASSERT_TRUE(captured) << captured.error().detail;
-  ASSERT_NE(graph, nullptr);
-  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
-  for (int replay = 0; replay < 4; ++replay) {
-    SCOPED_TRACE(std::format("{} replay {}", test.implementation, replay));
-    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(test.output_address), 0xFF, test.output_bytes,
-                              cuda_stream),
-              cudaSuccess);
-    ASSERT_EQ(cudaGraphLaunch(exec, cuda_stream), cudaSuccess);
-    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+  for (int round = 0; round < 4; ++round) {
+    SCOPED_TRACE(std::format("{} replay {}", test.implementation, round));
+    replay();
+    if (::testing::Test::HasFatalFailure()) return;
     EXPECT_TRUE(download(test.output_address, test.output_bytes) == eager);
-    if (uses_locks) EXPECT_TRUE(locks_zero()) << "lock area not zero after the replay";
   }
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
@@ -1895,85 +1944,87 @@ TEST(Exl3SelectedTest, CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZ
     return test;
   };
 
-  for (const auto& [name, rows, f32_input, output, label] :
-       {std::tuple{"exl3.device.linear.gemm", 2, false, Encoding::kF32, "GEMM F32 out"},
-        std::tuple{"exl3.device.linear.gemm", 3, false, Encoding::kF16, "GEMM F16 out"},
-        std::tuple{"exl3.device.linear.gemm.f32_input", 2, true, Encoding::kF32,
-                   "GEMM F32 companion"},
-        std::tuple{"exl3.device.linear.gemv", 1, false, Encoding::kF32, "GEMV F32 out"},
-        std::tuple{"exl3.device.linear.gemv", 1, false, Encoding::kF16, "GEMV F16 out"},
-        std::tuple{"exl3.device.linear.gemv.f32_input", 1, true, Encoding::kF32,
-                   "GEMV F32 companion"}}) {
-    SCOPED_TRACE(label);
-    DeviceBuffers buffers;
-    auto arena = kg::TensorArena::Create(32).value();
-    auto test = linear(buffers, arena, name, rows, f32_input, output);
-    CaptureAndReplayEqualsEager(source, buffers, test, true);
-  }
+  for (const bool capture_first : {false, true}) {
+    for (const auto& [name, rows, f32_input, output, label] :
+         {std::tuple{"exl3.device.linear.gemm", 2, false, Encoding::kF32, "GEMM F32 out"},
+          std::tuple{"exl3.device.linear.gemm", 3, false, Encoding::kF16, "GEMM F16 out"},
+          std::tuple{"exl3.device.linear.gemm.f32_input", 2, true, Encoding::kF32,
+                     "GEMM F32 companion"},
+          std::tuple{"exl3.device.linear.gemv", 1, false, Encoding::kF32, "GEMV F32 out"},
+          std::tuple{"exl3.device.linear.gemv", 1, false, Encoding::kF16, "GEMV F16 out"},
+          std::tuple{"exl3.device.linear.gemv.f32_input", 1, true, Encoding::kF32,
+                     "GEMV F32 companion"}}) {
+      SCOPED_TRACE(label);
+      DeviceBuffers buffers;
+      auto arena = kg::TensorArena::Create(32).value();
+      auto test = linear(buffers, arena, name, rows, f32_input, output);
+      CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
+    }
 
-  {
-    SCOPED_TRACE("multi-GEMM");
-    DeviceBuffers buffers;
-    auto arena = kg::TensorArena::Create(32).value();
-    constexpr int kRows = 2;
-    auto first = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
-    auto second = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
-    UploadWeight(buffers, first, 0, 21);
-    UploadWeight(buffers, second, 0, 22);
-    kg::TensorOf(first.inputs[1].tensor)->data = reinterpret_cast<void*>(
-        buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 5)));
-    const std::uint64_t one = static_cast<std::uint64_t>(kRows) * kN * 4U;
-    const auto address = buffers.Take(2 * one);
-    kg::TensorOf(first.output.tensor)->data = reinterpret_cast<void*>(address);
-    kg::TensorOf(second.output.tensor)->data = reinterpret_cast<void*>(address + one);
-    ir::Node node;
-    node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
-    node.nsrc = 3;
-    node.nout = 2;
-    ReplayCase test{.implementation = "exl3.device.multi_linear.mgemm",
-                    .node = node,
-                    .inputs = {first.inputs[0], second.inputs[0], first.inputs[1]},
-                    .outputs = {first.output, second.output},
-                    .output_bytes = 2 * one,
-                    .output_address = address,
-                    .f32_output = true};
-    CaptureAndReplayEqualsEager(source, buffers, test, true);
-  }
+    {
+      SCOPED_TRACE("multi-GEMM");
+      DeviceBuffers buffers;
+      auto arena = kg::TensorArena::Create(32).value();
+      constexpr int kRows = 2;
+      auto first = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
+      auto second = Make(arena.context(), kRows, kK, kN, Encoding::kF32, 4);
+      UploadWeight(buffers, first, 0, 21);
+      UploadWeight(buffers, second, 0, 22);
+      kg::TensorOf(first.inputs[1].tensor)->data = reinterpret_cast<void*>(
+          buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kK, false, 5)));
+      const std::uint64_t one = static_cast<std::uint64_t>(kRows) * kN * 4U;
+      const auto address = buffers.Take(2 * one);
+      kg::TensorOf(first.output.tensor)->data = reinterpret_cast<void*>(address);
+      kg::TensorOf(second.output.tensor)->data = reinterpret_cast<void*>(address + one);
+      ir::Node node;
+      node.key = ir::Fused(ir::FusedKind::kPreparedProducts);
+      node.nsrc = 3;
+      node.nout = 2;
+      ReplayCase test{.implementation = "exl3.device.multi_linear.mgemm",
+                      .node = node,
+                      .inputs = {first.inputs[0], second.inputs[0], first.inputs[1]},
+                      .outputs = {first.output, second.output},
+                      .output_bytes = 2 * one,
+                      .output_address = address,
+                      .f32_output = true};
+      CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
+    }
 
-  {
-    SCOPED_TRACE("bias add");
-    DeviceBuffers buffers;
-    auto arena = kg::TensorArena::Create(8).value();
-    constexpr int kRows = 5, kWidth = 128;
-    const auto dense = [&](std::uint64_t rows) {
-      kg::SelectedOperand value;
-      value.desc.format = ir::Dense(Encoding::kF16, ir::ShapeOf({kWidth, rows}));
-      value.desc.nb = ir::NaturalStrides(value.desc.format);
-      value.tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), GGML_TYPE_F16, kWidth,
-                                                static_cast<std::int64_t>(rows)));
-      return value;
-    };
-    auto x = dense(kRows), bias = dense(1), out = dense(kRows);
-    kg::TensorOf(x.tensor)->data = reinterpret_cast<void*>(
-        buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kWidth, false, 9)));
-    kg::TensorOf(bias.tensor)->data =
-        reinterpret_cast<void*>(buffers.Upload(SmallValues(kWidth, false, 10)));
-    const std::uint64_t bytes = static_cast<std::uint64_t>(kRows) * kWidth * 2U;
-    const auto address = buffers.Take(bytes);
-    kg::TensorOf(out.tensor)->data = reinterpret_cast<void*>(address);
-    ir::Node node;
-    node.key = ir::Primitive(ir::Op::kAdd);
-    node.nsrc = 2;
-    node.nout = 1;
-    ReplayCase test{.implementation = "exl3.device.bias_add",
-                    .node = node,
-                    .inputs = {x, bias},
-                    .outputs = {out},
-                    .output_bytes = bytes,
-                    .output_address = address};
-    // The bias add launches no cooperative kernel, but its first run still
-    // owns the lock-area zeroing, which the replays must not disturb.
-    CaptureAndReplayEqualsEager(source, buffers, test, true);
+    {
+      SCOPED_TRACE("bias add");
+      DeviceBuffers buffers;
+      auto arena = kg::TensorArena::Create(8).value();
+      constexpr int kRows = 5, kWidth = 128;
+      const auto dense = [&](std::uint64_t rows) {
+        kg::SelectedOperand value;
+        value.desc.format = ir::Dense(Encoding::kF16, ir::ShapeOf({kWidth, rows}));
+        value.desc.nb = ir::NaturalStrides(value.desc.format);
+        value.tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), GGML_TYPE_F16, kWidth,
+                                                  static_cast<std::int64_t>(rows)));
+        return value;
+      };
+      auto x = dense(kRows), bias = dense(1), out = dense(kRows);
+      kg::TensorOf(x.tensor)->data = reinterpret_cast<void*>(
+          buffers.Upload(SmallValues(static_cast<std::uint64_t>(kRows) * kWidth, false, 9)));
+      kg::TensorOf(bias.tensor)->data =
+          reinterpret_cast<void*>(buffers.Upload(SmallValues(kWidth, false, 10)));
+      const std::uint64_t bytes = static_cast<std::uint64_t>(kRows) * kWidth * 2U;
+      const auto address = buffers.Take(bytes);
+      kg::TensorOf(out.tensor)->data = reinterpret_cast<void*>(address);
+      ir::Node node;
+      node.key = ir::Primitive(ir::Op::kAdd);
+      node.nsrc = 2;
+      node.nout = 1;
+      ReplayCase test{.implementation = "exl3.device.bias_add",
+                      .node = node,
+                      .inputs = {x, bias},
+                      .outputs = {out},
+                      .output_bytes = bytes,
+                      .output_address = address};
+      // The bias add launches no cooperative kernel, but its first run still
+      // owns the lock-area zeroing, which the replays must not disturb.
+      CaptureAndReplayEqualsEager(source, buffers, test, true, capture_first);
+    }
   }
 }
 
