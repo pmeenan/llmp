@@ -1803,10 +1803,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - [ ] **EMB EmbeddingGemma-2 and the embeddings route** (`google/embeddinggemma-2@914f7f89`):
         bidirectional encoder component, pooled output, `/v1/embeddings` against transformers
         (earlier fragments were removed in slice 0g); M10's pooled-output item then covers reranking only.
-      - [ ] **APPR Approvals reconciliation, per family:** for every row `model-support.md` calls served
-        or qualified, `src/runtime/approvals.cc` carries the entry (or the row says why not); known
-        gaps: Llama 4 Scout GGUF UD-Q4_K_XL (gates pass, no entry), the Llama 3.3 formats, Ornith and
-        Muse NVFP4/EXL3, the EXL3 Gemma 4 rows. Done in each family's slice; the C9 sweep verifies.
+      - [ ] **APPR Approvals reconciliation, per family** (2026-11-20 pass: Scout GGUF and Gemma 4 26B-A4B
+        EXL3 2.54/4.10 entered; the Llama 3.3 AWQ/GPTQ/w4a16 entries already existed since F11-4). Remaining, each
+        needs its evidence first (rule 11), then its entry: **Ornith** BF16 (speed measurement, depth set) and NVFP4
+        (8K prefill within D-085 of vLLM, depth set; Ornith/F2, CP); **Muse** NVFP4 (prefill within D-085, depth set,
+        re-import after fill1) and EXL3 (re-import, depth gate against ExLlamaV3, speed re-check; Muse/F3 leftovers);
+        **Mistral Small 4 EXL3** (prefill speed gate, F8); **Clef/Clef-Flash** backbones (Clef BF16, Q4_K_M, Q8_0 and
+        Clef-Flash BF16 only need entries pinning the re-imported artifacts; Clef-Flash Q4_K_M/Q8_0 need P1's short-record
+        speed gap closed); **Qwen3.5 family** formats (F10a/F11c); **Gemma 4 31B EXL3** (G4-31). The C9 sweep verifies.
 - [ ] **Per family**, on the engine skeleton, using the "adding a model
       family" guide, which M3.5 tests and corrects:
       - [x] Gemma 4 26B-A4B and 31B architecture foundation:

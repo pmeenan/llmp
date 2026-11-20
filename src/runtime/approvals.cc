@@ -111,6 +111,60 @@ constexpr std::array kGemma31AssistantSources{
                   "5ae8b0117bed601e8924c6305bd5b0585de361d51f0e77091bcb4252cf1f27de", 514687104ULL},
 };
 
+// Gemma 4 26B-A4B EXL3 (D2f-2a..e, docs/experiments/m35-d2f2-moe-experts, m35-d2f2e;
+// turboderp/gemma-4-26B-A4B-it-exl3 at 2.54 bpw @5b468457 and 4.10 bpw @71026023).
+constexpr std::array kGemma26TrellisBpw254Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c", 12045ULL},
+    SourceReceipt{"config.json", "5ae5125ffcc2d8249911995b59c5f9d513f96ad84de0436e5cd4bfedb37c3b5f",
+                  4731ULL},
+    SourceReceipt{"generation_config.json",
+                  "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de", 208ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "f036391442e92fb1949d8d1d5970c104b80371cb751884723a97d8890129f114",
+                  8370469655ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "dd912839c01f2d8ead4f3901c3eb4a4db8f770f4c7c4abd659c9130c596fb3d5",
+                  3363534117ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "833e5bfb531ec6b52d96014fd463cc5d34b5fa08a33f335f0e8ae57543ff17d9", 4914245ULL},
+    SourceReceipt{"tokenizer.json",
+                  "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f", 32169626ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "97af7f9a43d9c26b4ae9558b39c2d6ffed60b9869f2cf2b9a5282b05c6dac67c", 2068ULL},
+};
+constexpr std::array kGemma26TrellisBpw410Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c", 12045ULL},
+    SourceReceipt{"config.json", "121719f33aa120f29fe31380aa469127be68fb8f62c6cfd5ba18819ecaba5cd1",
+                  4730ULL},
+    SourceReceipt{"generation_config.json",
+                  "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de", 208ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "23262eaeceda87246126f8bc668302336daad5c425f8366eae1e3f2262ace2bf",
+                  8345193978ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "c3e220adaf3581e618a899f0a23f6b0cf119d5778b4cd0290fd099ea65a368ab",
+                  8579448430ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "2feebb926ffb1be0441ce0b569631223f9f2172ceeb50f034d739cb63847b238", 4914245ULL},
+    SourceReceipt{"tokenizer.json",
+                  "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f", 32169626ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "97af7f9a43d9c26b4ae9558b39c2d6ffed60b9869f2cf2b9a5282b05c6dac67c", 2068ULL},
+};
+
+// Llama 4 Scout 17B-16E UD-Q4_K_XL (F7a, docs/experiments/m35-f7-llama4-scout;
+// unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f, two shards).
+constexpr std::array kLlama4ScoutUdQ4kxlSources{
+    SourceReceipt{"Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00001-of-00002.gguf",
+                  "bc2e19afa97799f31a9e99818f235bb3a16fa12b695cf49d3ab7c93eca1d4d45",
+                  49647697664ULL},
+    SourceReceipt{"Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00002-of-00002.gguf",
+                  "8cecd4c41f02bc2437c22e733f38e5db2ebe4a43b161513fb90d1b37fbff77e9",
+                  12350410688ULL},
+};
+
 constexpr std::array kQwen2Fp16Sources{
     SourceReceipt{"qwen2.5-0.5b-instruct-fp16.gguf",
                   "8e0ae26000627ed62de0e78e41860af70094558b9d2913385c842a6aa06cf3fc",
@@ -719,6 +773,9 @@ constexpr std::uint32_t kGemma4Owners = 12;
 // F16e's measured envelope for E4B: 8K contexts at four owners (C1 to C4).
 constexpr std::uint32_t kGemma4E4bContext = 8192;
 constexpr std::uint32_t kGemma4E4bOwners = 4;
+// Gemma 4 26B-A4B EXL3's measured envelope (C4 at 8,192 context; D2f-2e).
+constexpr std::uint32_t kGemma426bTrellisContext = 8192;
+constexpr std::uint32_t kGemma426bTrellisOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -770,6 +827,56 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners},
+    // Gemma 4 26B-A4B EXL3 (D2f-2e): quality against transformers BF16 in Gemma 4's own
+    // turn inside the truth-spread bounds at both rates, speed against ExLlamaV3 v1.6.6
+    // inside D-085 (decode 0.96-1.04x, prefill 1.18x at 2,048 tokens); envelope C4 at
+    // 8,192 context as measured (beyond it the 128-row fallback chunk is an open speed
+    // item, D2f-2d).
+    Approval{.name = "gemma-4-26b-a4b-it-exl3-2.54bpw",
+             .label = "Gemma26 EXL3 2.54",
+             .architecture = "gemma4",
+             .container = "exl3",
+             .sources = kGemma26TrellisBpw254Sources,
+             .tensors = 1576,
+             .arrays = 360,
+             .inventory = "be8e04386cd46c094244cf91bfb43c7f0e9aa573d6568d4909079b364e2dd6d4",
+             .spec = "8f9893d6aab63b42bf728941a957439d35ae33e104c98362058a0e1b80dd4757",
+             .tied_output = true,
+             .max_context = kGemma426bTrellisContext,
+             .max_slots = kGemma426bTrellisOwners,
+             .gates = kGemma4Experts},
+    Approval{.name = "gemma-4-26b-a4b-it-exl3-4.10bpw",
+             .label = "Gemma26 EXL3 4.10",
+             .architecture = "gemma4",
+             .container = "exl3",
+             .sources = kGemma26TrellisBpw410Sources,
+             .tensors = 1576,
+             .arrays = 360,
+             .inventory = "978dfac426cac0649194208fe0e0e630fb2605c9b220a441f018aad7a0e82e69",
+             .spec = "8f9893d6aab63b42bf728941a957439d35ae33e104c98362058a0e1b80dd4757",
+             .tied_output = true,
+             .max_context = kGemma426bTrellisContext,
+             .max_slots = kGemma426bTrellisOwners,
+             .gates = kGemma4Experts},
+    // Llama 4 Scout UD-Q4_K_XL (F7a): quality against llama.cpp v0.6.0 on the same file
+    // inside bounds from its own spread (ten comparisons on the earlier artifact; the short
+    // five re-run on this artifact 9f2cbb61, APPR 2026-11-20, README section 6), speed better
+    // than llama.cpp (8K prefill +66-70%, decode +15-17% on this artifact; 32K +27%/+11%,
+    // C1-C12 +4% to -3% on the earlier one). The C4 greedy parting is a tie-break, not a
+    // quality failure (rows identical, contamination dNLL 0; orchestrator, 2026-11-20).
+    // Envelope: 32K context is measured on speed only, quality to about 10K tokens (the
+    // depth set); twelve owners (C1-C12).
+    Approval{.name = "llama-4-scout-17b-16e-instruct-ud-q4_k_xl",
+             .label = "Llama 4 Scout GGUF",
+             .architecture = "llama4",
+             .container = "gguf",
+             .sources = kLlama4ScoutUdQ4kxlSources,
+             .tensors = 628,
+             .arrays = 144,
+             .inventory = "0a7d891670796937bbeeb6567d5ba14b3e6a90ac39bf299e176d594818575349",
+             .spec = "41086b2532accf19474d5e90db04397d41491a90703d453d0a694155f4d89a93",
+             .max_context = 32768,
+             .max_slots = 12},
     // Gemma 4 E4B (F16e): each format re-passed its gate on X3's GGML patch 0017
     // (runtime afc46088…, job x3f-regate3, docs/experiments/m35-x3-pdl-verify).
     // Envelope: C4 at 8K. Inventories and spec: gemma4_small_models_test.cc.

@@ -78,6 +78,8 @@ identical 128 greedy tokens each, one prompt four times gives four identical row
 teacher-forced NLL alone against batched is bit-identical (mean |dNLL| 0). There is no cross-request leak;
 the C4 parting is decode arithmetic that differs with batch size, amplified by top-1 routing.
 
+**Accepted exception (orchestrator, 2026-11-20):** the C4 greedy parting is a tie-break, not a quality failure: rows identical, contamination dNLL 0, all quality cells in bounds.
+
 ## 3b. Decode at depth: chunk-aware reads and the vector decode rule
 
 **Counters first** (job `f7-diag1`, spark-b, exclusive, one repeat per depth, decode slope over 512
@@ -185,5 +187,34 @@ the import stops at "tensor has no mapping role" (`_weight_scale` names). Not do
 
 - Decode at depth: closed in section 3b. A tensor-core tile padded to 8 heads for ratios such as 5
   (upstream's) is a possible further gain at long context; not measured.
-- C4 greedy parting at margin 1.6 (above).
-- NVFP4 import and its vLLM/transformers gate (F7b); vision tower (P3b-2); approval entry.
+- C4 greedy parting at margin 1.6: accepted exception (above).
+- NVFP4 import and its vLLM/transformers gate (F7b); vision tower (P3b-2). The approval entry is done (APPR, 2026-11-20; section 6).
+
+## 6. Re-gate on the approved artifact (APPR, 2026-11-20)
+
+Sections 2 to 3b were measured on artifact `19142c8e...` (since deleted) and before FA2 and the XM kernels. The
+approval entry pins artifact `9f2cbb61...` (re-imported 2026-11-20, spec `41086b25...`), so the short quality
+gate and one speed cell were re-run on it with main `d9d91f90` plus the APPR diff (runtime sha256 `a356f8c1...`,
+built on spark-b), bounds unchanged ([bounds-short.json](bounds-short.json), sha256 `ad1c0d52...`).
+
+**Quality** (job `appr-quality`, spark-b, functional; llama.cpp v0.6.0 re-run in all five geometries on the
+same GGUF, native 512-row chunks, one slot; the short phase stays in chunk 0). PPL change % / mean |dNLL| /
+hard / near-tie, bounds 2.10% / 0.136 / 36:
+
+| vs 512 | vs b8 | vs b64 | vs b2048 | vs FA off |
+| --- | --- | --- | --- | --- |
+| -0.10 / 0.089 / 3 / 39 | +0.03 / 0.059 / 4 / 28 | +0.95 / 0.087 / 6 / 38 | +0.33 / 0.077 / 3 / 34 | +0.39 / 0.102 / 11 / 35 |
+
+All five pass. The depth phase (past the 8,192 chunk) was not re-run: quality is established to about 10K tokens
+(the depth set of section 3b, on the old artifact and tree), the 32,768 envelope on speed only.
+
+**Speed** (job `appr-speed`, spark-b, exclusive; page cache dropped per arm; arms native a, llama a, llama b,
+native b; 3 repeats each, 8,192-token prompt, decode slope over 512 tokens; the C1 cell is this one-slot decode):
+
+| cell | native (6 runs) | llama.cpp (6 runs) | native vs llama.cpp |
+| --- | ---: | ---: | ---: |
+| 8K prefill tok/s | 1185-1195 | 702-721 | **+66-70%** |
+| 8K decode tok/s (C1) | 20.32-20.46 | 17.47-17.69 | **+15-17%** |
+
+Both ranges are disjoint. Prefill is 25% above section 3b's 960-997, from the FA2 and XM changes. Not re-run
+here: 32K, C2-C12, depth quality, contamination (sections 3b and the C4 exception stand as measured).
