@@ -1791,9 +1791,6 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         disjoint); 8K prefill 1.015x on FP8 and 1.009x on EXL3 4.0 against
         main d9d91f90 (disjoint; part 1's BF16 kernel was 1.026x and 1.015x but failed one quality cell), a
         paper cut; C1/C2/C4 within or above main's ranges.
-        Open: fold the conv and the q/k repeats into the chunked kernel's loads
-        (a planner fusion), overlap its loads, the norm-gate; FP8 prefill to 0.909 of vLLM; main's
-        FP8 truth distance drift since F17 (not this slice's; worth a bisect).
         *X3K2 (2026-11-20, [report](experiments/m35-x3k2/README.md)):* ExLlamaV3's own kernel census
         corrects Q35-C7: its K2 products also run upstream's GEMV and cost what native's cost; the 3.0
         product gap is the K3 tile (ExLlamaV3's autotuner takes 16x16x512, `DefaultGemmPlan` took
@@ -1809,6 +1806,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         degenerate truth criterion is reported missed, not loosened); Gemma 4 31B 2.0 (turn format,
         1-row steps) within main's and ExLlamaV3's truth spread on every metric. Open: the two
         beta/alpha products as one (0.36 ms a step), the GDN state (Q35-C8), Gemma 31B 2.5/3.0/4.0 gates.
+        *GDNP2 (2026-11-20, same report, part 3):* a round-1 planner fusion `gdn_chunk` folds one
+        owner's prefill convolution (llmp.gdn.conv), its q/k/v views and the key-grouped q/k repeats
+        into the recurrence as `llmp.gdn.chunk` (the chunked kernel computing the convolution, SiLU and
+        L2 norms in its loads, v staged in the head's output rows; every GDN model and format, from 64
+        rows, GB10 only). Bit for bit the unfused pair (tiled; unit test), NMSE 4.5e-11 against FP64;
+        F17's FP8 and EXL3 4.0 dumps identical to main's (0 differing rows, depth and short).
+        Operator 1.35-1.84x over llmp.gdn.conv + chunked at 64-8,192 rows (disjoint, repeats not
+        counted); 8K prefill FP8 1.088x, EXL3 4.0 1.050x (rerun; first 1.046x), both disjoint; C1/C2/C4
+        within or above main's ranges (EXL3 after the prereg's one rerun).
+        Open: screen llmp.gdn.chunk on sm_86 before selecting it there; a head split for kGdnChunk
+        before M4's tensor parallelism; overlap the chunk's loads (registers are full: 253 of 255);
+        the norm-gate (130 ms at 8K FP8) and the alpha/beta conversion and GEMMs (94 ms); FP8 prefill
+        0.870 of vLLM; main's FP8 truth distance drift since F17 (not this slice's; worth a bisect).
         Fixed (q38fused-sm86, RE-082): on sm_86 ptxas contracts GGML's one-float4 rms_norm scale into a
         multiply-add where sm_121a adds eps separately; `RmsNormScale` now follows the target's contraction.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)

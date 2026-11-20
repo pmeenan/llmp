@@ -1655,6 +1655,17 @@ Checked ValidateHcCombine(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateGdnChunk(const Ctx& c) {
+  LLMP_TRY(Bool(c, 16));
+  LLMP_TRY(Zero(c, 17, 3));
+  const auto p = c.params<GdnChunkParams>();
+  if (!(p.conv.eps > 0.0f) || !Finite(p.conv.eps) || !Finite(p.conv.scale) || p.conv.head == 0 ||
+      p.conv.qk_channels == 0 || p.conv.qk_channels % (2 * p.conv.head) != 0) {
+    return Fail(GraphError::kParams, c,
+                "positive finite eps, finite scale and whole q and k heads of a positive size");
+  }
+  return {};
+}
 Checked ValidateGdnConv(const Ctx& c) {
   const auto p = c.params<GdnConvParams>();
   if (!(p.eps > 0.0f) || !Finite(p.eps) || !Finite(p.scale)) {

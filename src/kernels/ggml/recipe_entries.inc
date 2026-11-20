@@ -869,6 +869,12 @@ LLMP_GGML_RECIPE("llmp.gated_delta_net.chunked",
                    return RunGatedDeltaNetChunked(launch, n[0]);
                  }))
 
+LLMP_GGML_RECIPE("llmp.gdn.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kGdnChunk),
+                 "GdnChunkedKernel<8, F32 or BF16 rows>: llmp.gdn.conv's convolution, SiLU and "
+                 "L2 norms in the chunked recurrence's loads, key heads read in place",
+                 1, ([](ConstNodes n) { return CheckGdnChunk(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGdnChunk(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gdn.conv", llmp::ir::Primitive(llmp::ir::Op::kSsmConv),
                  "GdnConvKernel<F32 or BF16 rows>: a head of a token a 128-thread block; "
                  "ssm_conv, silu, and rms_norm_f32<256>'s reduction for the query and key heads",

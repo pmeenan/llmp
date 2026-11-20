@@ -2074,6 +2074,56 @@ Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
   return One(joined);
 }
 
+// A prefill's convolution and recurrence: kGdnConv over the rows, its q,
+// k and v views (q and k repeated in place for key-grouped value heads, as
+// components/gdn.cc emits them), and kGatedDeltaNet over them, the state
+// and the gates: the attention and the new state.
+Outputs DecomposeGdnChunk(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(6, 6)) {
+    return {};
+  }
+  const auto p = Get<GdnChunkParams>(params);
+  const TensorDesc rt = d.t(d.s(0));
+  const TensorDesc gt = d.t(d.s(3));
+  const TensorDesc st = d.t(d.s(5));
+  const std::uint64_t c = rt.ne(0);
+  const std::uint64_t n = rt.ne(1);
+  const std::uint64_t dh = p.conv.head;
+  const std::uint64_t heads = gt.ne(1);
+  const std::uint64_t hk = dh == 0 ? 0 : p.conv.qk_channels / 2 / dh;
+  if (!d.check(dh != 0 && hk != 0 && heads % hk == 0 && c == ((2 * hk) + heads) * dh &&
+                   rt.ne(2) == 1 && rt.ne(3) == 1 && gt.shape().ne == S(1, heads, n, 1).ne &&
+                   d.t(d.s(4)).shape().ne == gt.shape().ne &&
+                   st.shape().ne == S(dh, dh, heads, 1).ne &&
+                   st.format.encoding == format::Encoding::kF32,
+               GraphError::kShape, "q, k and v heads of the rows, their gates and F32 state")) {
+    return {};
+  }
+  const TensorId conv = b.Fused(FusedKind::kGdnConv, std::array{d.s(0), d.s(1), d.s(2)}, p.conv)[0];
+  if (!b.ok()) {
+    return {};
+  }
+  const std::uint64_t e = 4;
+  const Nb heads_nb{e, dh * e, c * e, c * n * e};
+  TensorId q = b.View(conv, S(dh, hk, n, 1), heads_nb, 0);
+  TensorId k = b.View(conv, S(dh, hk, n, 1), heads_nb, hk * dh * e);
+  const TensorId v = b.View(conv, S(dh, heads, n, 1), heads_nb, 2 * hk * dh * e);
+  if (p.grouped && hk != heads) {
+    const auto grouped = [&](TensorId t) {
+      const TensorId one = b.Cont(t, S(dh, 1, hk, n));
+      return b.Reshape(b.Repeat(one, S(dh, heads / hk, hk, n)), S(dh, heads, n, 1));
+    };
+    q = grouped(q);
+    k = grouped(k);
+  }
+  const Outputs ran = b.GatedDeltaNet(q, k, v, d.s(3), d.s(4), d.s(5));
+  if (!b.ok()) {
+    return {};
+  }
+  return Many({ran[0], ran[1]});
+}
+
 Outputs DecomposeGdnGates(D& d, const ParamBytes&) {
   Builder& b = d.b();
   if (!d.need(4, 4)) {

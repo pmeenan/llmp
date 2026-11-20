@@ -2885,6 +2885,15 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 1},
+    // Round 1: a Gated DeltaNet prefill's convolution (gdn_conv's) and
+    // recurrence as one kernel, the convolution in its loads.
+    Pattern{.name = "gdn_chunk",
+            .result = ir::Fused(FusedKind::kGdnChunk),
+            .anchors = kFusedAnchors,
+            .match = &fusions::GdnChunkMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 1},
     Pattern{.name = "interleaved_norm_rope",
             .result = ir::Fused(FusedKind::kRmsNormMulRope),
             .anchors = kRopeAnchors,

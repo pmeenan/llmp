@@ -29,6 +29,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1209,6 +1210,142 @@ TEST_F(Qwen38FusedTest, GatedDeltaNetChunkedIsTheRecurrenceInBf16Pairs) {
     EXPECT_LE(Nmse(got_state, want_state), 2e-10) << what << " (state)";
     std::cout << what << ": NMSE attention " << Nmse(got_attn, want_attn) << ", state "
               << Nmse(got_state, want_state) << " against FP64\n";
+  }
+}
+
+// llmp.gdn.chunk (GDNP2): the convolution in the chunked recurrence's loads.
+// Against FP64 (the convolution over the history then the rows, SiLU, the
+// q and k heads' L2 norms, then the token recurrence with value head h
+// reading key head h / 3 key-grouped, h % 16 tiled) within the chunked
+// kernel's bound (2e-10), for F32 and BF16 rows, whole and partial last
+// chunks, a nonzero history and state; and, tiled, bit for bit the unfused
+// pair it replaces (llmp.gdn.conv, then llmp.gated_delta_net.chunked over the
+// convolution's views): the same arithmetic, only its loads moved.
+TEST_F(Qwen38FusedTest, GdnChunkIsTheConvolutionAndChunkedRecurrence) {
+  constexpr std::int64_t kS = 128;
+  constexpr std::int64_t kHk = 16;
+  constexpr std::int64_t kHv = 48;
+  constexpr std::int64_t kChannels = kS * ((2 * kHk) + kHv);
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  const float eps = kEps / static_cast<float>(kS);
+  const float l2 = 1.0f / std::sqrt(static_cast<float>(kS));
+  for (const auto [tokens, bf16, grouped] : {std::tuple<std::int64_t, bool, bool>{64, false, false},
+                                             {129, false, true},
+                                             {100, true, false},
+                                             {200, true, true},
+                                             {1000, false, false},
+                                             {1000, false, true}}) {
+    std::vector<float> rows = Normal(241 + n(tokens), n(kChannels * tokens));
+    std::vector<std::uint16_t> rows16;
+    if (bf16) {
+      rows16.resize(rows.size());
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        rows16[i] = Bf16Bits(rows[i]);
+        rows[i] = FromBf16(rows16[i]);
+      }
+    }
+    const std::vector<float> history = Normal(242, n(3 * kChannels));
+    const std::vector<float> weight = Normal(243, n(4 * kChannels), 0.5f);
+    std::vector<float> g = Normal(244, n(kHv * tokens), 0.5f, -1.0f);
+    for (float& v : g) v = -std::abs(v);
+    std::vector<float> beta = Normal(245, n(kHv * tokens), 0.2f, 0.5f);
+    for (float& v : beta) v = std::clamp(v, 0.0f, 1.0f);
+    const std::vector<float> state = Normal(246, n(kS * kS * kHv), 0.1f);
+    ggml_tensor* x = bf16 ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, kChannels, tokens), rows16)
+                          : Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kChannels, tokens), rows);
+    ggml_tensor* th = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 3 * kChannels, 1), history);
+    ggml_tensor* tw = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 4, kChannels), weight);
+    ggml_tensor* tg = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), g);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, 1, kHv, tokens, 1), beta);
+    ggml_tensor* ts = Leaf(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kS, kS, kHv, 1), state);
+    ggml_tensor* fused = kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2);
+    TensorArena::Bind(fused, Allocate(ggml_nbytes(fused)));
+    ASSERT_TRUE(kg::CheckGdnChunk(fused).has_value());
+    ASSERT_TRUE(kg::RunGdnChunk(launch(), fused).has_value());
+    const auto got = Download(fused);
+    // FP64: the convolution's output, then the recurrence.
+    std::vector<double> conv(n(kChannels * tokens));
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      for (std::int64_t ch = 0; ch < kChannels; ++ch) {
+        double sum = 0.0;
+        for (std::int64_t j = 0; j < 4; ++j) {
+          const std::int64_t tau = t + j;  // time in the history-then-rows sequence
+          const double in =
+              tau < 3 ? history[n((ch * 3) + tau)] : rows[n(((tau - 3) * kChannels) + ch)];
+          sum += in * weight[n((ch * 4) + j)];
+        }
+        conv[n((t * kChannels) + ch)] = sum / (1.0 + std::exp(-sum));
+      }
+      for (std::int64_t head = 0; head < 2 * kHk; ++head) {
+        double* row = conv.data() + n((t * kChannels) + (head * kS));
+        double ss = 0.0;
+        for (std::int64_t i = 0; i < kS; ++i) ss += row[i] * row[i];
+        const double inv = l2 / std::sqrt((ss / kS) + eps);
+        for (std::int64_t i = 0; i < kS; ++i) row[i] *= inv;
+      }
+    }
+    std::vector<double> want(got.size());
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kS));
+    for (std::int64_t h = 0; h < kHv; ++h) {
+      const std::int64_t hq = grouped ? h / (kHv / kHk) : h % kHk;
+      std::vector<double> s(state.begin() + static_cast<std::ptrdiff_t>(h * kS * kS),
+                            state.begin() + static_cast<std::ptrdiff_t>((h + 1) * kS * kS));
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        const double decay = std::exp(static_cast<double>(g[n((t * kHv) + h)]));
+        const double b = beta[n((t * kHv) + h)];
+        const double* qt = conv.data() + n((t * kChannels) + (hq * kS));
+        const double* kt = qt + (kHk * kS);
+        const double* vt = conv.data() + n((t * kChannels) + (((2 * kHk) + h) * kS));
+        for (std::int64_t col = 0; col < kS; ++col) {
+          double kv = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) kv += s[n((col * kS) + i)] * kt[i];
+          const double delta = (vt[col] - (decay * kv)) * b;
+          double attn = 0.0;
+          for (std::int64_t i = 0; i < kS; ++i) {
+            double& cell = s[n((col * kS) + i)];
+            cell = (decay * cell) + (kt[i] * delta);
+            attn += cell * qt[i];
+          }
+          want[n(((t * kHv) + h) * kS) + n(col)] = attn * scale;
+        }
+      }
+      std::ranges::copy(
+          s, want.begin() + static_cast<std::ptrdiff_t>((kS * kHv * tokens) + (h * kS * kS)));
+    }
+    const std::size_t attn_size = n(kS * kHv * tokens);
+    const auto at = [](const auto& v, std::size_t from, std::size_t to) {
+      using T = typename std::decay_t<decltype(v)>::value_type;
+      return std::vector<T>(v.begin() + static_cast<std::ptrdiff_t>(from),
+                            v.begin() + static_cast<std::ptrdiff_t>(to));
+    };
+    const std::string what = "gdn chunk x " + std::to_string(tokens) + (bf16 ? " BF16" : " F32") +
+                             (grouped ? " key-grouped" : " tiled");
+    const double attn_nmse = Nmse(at(got, 0, attn_size), at(want, 0, attn_size));
+    const double state_nmse =
+        Nmse(at(got, attn_size, got.size()), at(want, attn_size, want.size()));
+    EXPECT_LE(attn_nmse, 2e-10) << what << " (attention)";
+    EXPECT_LE(state_nmse, 2e-10) << what << " (state)";
+    std::cout << what << ": NMSE attention " << attn_nmse << ", state " << state_nmse
+              << " against FP64\n";
+    if (grouped) continue;
+    // The unfused pair over the same operands, tiled.
+    ggml_tensor* conv_node = kg::GdnConv(c(), x, th, tw, 2 * kHk * kS, kS, eps, l2);
+    TensorArena::Bind(conv_node, Allocate(ggml_nbytes(conv_node)));
+    const std::size_t head = ggml_row_size(GGML_TYPE_F32, kS);
+    const std::size_t token = conv_node->nb[1];
+    ggml_tensor* tq =
+        ggml_view_4d(c(), conv_node, kS, kHk, tokens, 1, head, token, token * n(tokens), 0);
+    ggml_tensor* tk = ggml_view_4d(c(), conv_node, kS, kHk, tokens, 1, head, token,
+                                   token * n(tokens), head * n(kHk));
+    ggml_tensor* tv = ggml_view_4d(c(), conv_node, kS, kHv, tokens, 1, head, token,
+                                   token * n(tokens), head * n(2 * kHk));
+    ggml_tensor* chunked = ggml_gated_delta_net(c(), tq, tk, tv, tg, tb, ts, 1);
+    TensorArena::Bind(chunked, Allocate(ggml_nbytes(chunked)));
+    const std::vector<ggml_tensor*> views = {tq, tk, tv};
+    kg::BindViews(views);
+    ASSERT_TRUE(kg::RunGdnConv(launch(), conv_node).has_value());
+    ASSERT_TRUE(kg::RunGatedDeltaNetChunked(launch(), chunked).has_value());
+    ExpectSame(got, Download(chunked), what + " against the unfused pair");
   }
 }
 

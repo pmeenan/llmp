@@ -90,6 +90,7 @@ constinit std::array kTagMoeGluQuantize = std::to_array("llmp.moe.glu_quantize")
 constinit std::array kTagMoeCombineSorted = std::to_array("llmp.moe.combine_sorted");
 constinit std::array kTagMoeGemv = std::to_array("llmp.moe.gemv");
 constinit std::array kTagGdnConv = std::to_array("llmp.gdn.conv");
+constinit std::array kTagGdnChunk = std::to_array("llmp.gdn.chunk");
 constinit std::array kTagGdnNormGate = std::to_array("llmp.gdn.norm_gate");
 constinit std::array kTagMxfp8Quantize = std::to_array("llmp.mxfp8.quantize");
 constinit std::array kTagMxfp8Swizzle = std::to_array("llmp.mxfp8.swizzle");
@@ -289,6 +290,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
       {kTagGdnOwnersConv.data(), LlmpOp::kGdnOwnersConv},
       {kTagGdnOwnersStep.data(), LlmpOp::kGdnOwnersStep},
+      {kTagGdnChunk.data(), LlmpOp::kGdnChunk},
       {kTagSinkhorn.data(), LlmpOp::kSinkhorn},
       {kTagVisibleTopK.data(), LlmpOp::kVisibleTopK},
       {kTagSelectedMask.data(), LlmpOp::kSelectedMask},
@@ -626,6 +628,29 @@ ggml_tensor* GdnConv(ggml_context* context, ggml_tensor* x, ggml_tensor* history
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 8, &eps, sizeof(eps));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 12, &scale, sizeof(scale));
   return node;
+}
+
+ggml_tensor* GdnChunk(ggml_context* context, ggml_tensor* x, ggml_tensor* history,
+                      ggml_tensor* weight, ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,
+                      std::int64_t k_heads, bool grouped, float eps, float l2_scale) {
+  const std::int64_t v_heads = g->ne[1];
+  const std::int64_t t = x->ne[1];
+  ggml_tensor* node = WithInts(
+      Custom(context, GGML_TYPE_F32, {(128 * v_heads * t) + (128 * 128 * v_heads), 1, 1, 1},
+             {x, history, weight, g, beta, state}, kTagGdnChunk.data()),
+      {k_heads, grouped ? 1 : 0});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 8, &eps, sizeof(eps));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 12, &l2_scale,
+              sizeof(l2_scale));
+  return node;
+}
+
+GdnChunkShape GdnChunkShapeOf(const ggml_tensor* node) {
+  return GdnChunkShape{.k_heads = LlmpOpInt(node, 0),
+                       .v_heads = node->src[3] != nullptr ? node->src[3]->ne[1] : 0,
+                       .grouped = LlmpOpInt(node, 1) == 1,
+                       .eps = LlmpOpFloat(node, 2),
+                       .l2_scale = LlmpOpFloat(node, 3)};
 }
 
 ggml_tensor* GdnNormGate(ggml_context* context, ggml_tensor* o, ggml_tensor* weight, ggml_tensor* z,
@@ -2620,6 +2645,54 @@ std::expected<void, KernelFailure> CheckGatedDeltaNetRect(const ggml_tensor* nod
   return CheckScanNode(node, LlmpOp::kGatedDeltaNetRect, "llmp.gdn.rect");
 }
 
+std::expected<void, KernelFailure> CheckGdnChunk(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGdnChunk, 6); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* history = node->src[1];
+  const ggml_tensor* weight = node->src[2];
+  const ggml_tensor* g = node->src[3];
+  const ggml_tensor* beta = node->src[4];
+  const ggml_tensor* state = node->src[5];
+  if ((!IsF32(x) && x->type != GGML_TYPE_BF16) || !IsF32(history) || !IsF32(weight) || !IsF32(g) ||
+      !IsF32(beta) || !IsF32(state) || !IsF32(node) ||
+      AnyEmpty({node, x, history, weight, g, beta, state}) ||
+      !AllSane({node, x, history, weight, g, beta, state})) {
+    return Rejected("llmp.gdn.chunk takes F32 or BF16 rows and F32 operands");
+  }
+  constexpr std::int64_t kS = 128;
+  const GdnChunkShape shape = GdnChunkShapeOf(node);
+  const std::int64_t channels = x->ne[0];
+  const std::int64_t t = x->ne[1];
+  const std::int64_t hk = shape.k_heads;
+  const std::int64_t hv = shape.v_heads;
+  const std::int32_t grouped = LlmpOpInt(node, 1);
+  if (hk <= 0 || hv <= 0 || hv % hk != 0 || hv > 65535 || (grouped != 0 && grouped != 1) ||
+      channels != ((2 * hk) + hv) * kS || std::cmp_greater(channels, kInt32Max / 4) ||
+      t < kGatedDeltaNetChunkedTokens || std::cmp_greater(t * kS * hv, kInt32Max) ||
+      !Shaped(x, channels, t, 1) || !Shaped(weight, 4, channels, 1) ||
+      ggml_nelements(history) != 3 * channels || !Shaped(g, 1, hv, t) || !Shaped(beta, 1, hv, t) ||
+      !Shaped(state, kS, kS, hv) || ggml_nelements(node) != (kS * hv * t) + (kS * kS * hv) ||
+      !std::isfinite(shape.eps) || shape.eps < 0.0f || !std::isfinite(shape.l2_scale)) {
+    return Rejected(
+        "llmp.gdn.chunk takes one sequence of at least 64 rows of 128-wide key and value heads, "
+        "a 4-tap convolution and a scalar gate");
+  }
+  if (!ggml_is_contiguous(x) || !ggml_is_contiguous(history) || !ggml_is_contiguous(weight) ||
+      !ggml_is_contiguous(state) || !ggml_is_contiguous(node) || !ggml_are_same_stride(g, beta) ||
+      !detail::ElementStrides(g) || g->nb[0] != sizeof(float) ||
+      std::cmp_greater(g->nb[2] / sizeof(float), kInt32Max)) {
+    return Rejected("llmp.gdn.chunk needs packed rows, history, weight and state");
+  }
+  if (!Aligned(x, x->type == GGML_TYPE_BF16 ? 8 : 16) || !Aligned(weight, 16) ||
+      !Aligned(state, 8) || !Aligned(history, sizeof(float)) || !Aligned(g, sizeof(float)) ||
+      !Aligned(beta, sizeof(float)) || !Aligned(node, 16)) {
+    return Rejected("llmp.gdn.chunk operands at misaligned addresses");
+  }
+  return {};
+}
+
 bool GatedDeltaNetColumnsFits(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_GATED_DELTA_NET) {
     return false;
@@ -2827,8 +2900,7 @@ std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node) {
 }
 
 ggml_tensor* Nvfp4Gemm(ggml_context* context, ggml_tensor* x, ggml_tensor* codes,
-                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n,
-                       bool atoms) {
+                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n, bool atoms) {
   const std::int64_t k = x->ne[0];
   const std::int64_t t = x->ne[1];
   return WithInts(Custom(context, GGML_TYPE_F32, {n, t, 1, 1}, {x, codes, scales, tensor_scale},

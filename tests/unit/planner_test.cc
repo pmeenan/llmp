@@ -6043,6 +6043,94 @@ TEST(PlannerPatternCoverageTest, GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOw
   }
 }
 
+// gdn_chunk: a Gated DeltaNet prefill's chain as round 0 leaves it
+// (gdn_conv's convolution and history store, the convolution's q, k and v
+// views, q and k repeated when key-grouped, the recurrence) becomes
+// kGdnChunk at the recurrence, then the history and its store; a chain whose
+// convolution is read elsewhere, a verify's (no history store), or one with
+// a read of the history between the convolution and the recurrence keeps
+// its nodes.
+TEST(PlannerPatternCoverageTest, GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
+  for (const bool grouped : {false, true}) {
+    for (int mutation = 0; mutation != 4; ++mutation) {
+      SCOPED_TRACE(std::format("grouped {}, mutation {}", grouped, mutation));
+      ir::Builder b;
+      const TensorId r = b.Reshape(b.Input(F32({ch, n})), ir::ShapeOf({ch, n}));
+      const TensorId w = b.Weight(F32({4, ch}), W(0));
+      const TensorId idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+      const TensorId gate = b.Input(F32({1, hv, n, 1}));
+      const TensorId beta = b.Input(F32({1, hv, n, 1}));
+      const TensorId history = b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = 0});
+      const TensorId state = b.State(F32({d * d * hv, 1}), ir::StateRef{.tensor = 1});
+      const TensorId conv = b.Fused(
+          FusedKind::kGdnConv, std::array{r, history, w},
+          ir::GdnConvParams{.eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d})[0];
+      // Mutation 2: a verify (no history stored).
+      if (mutation != 2) {
+        const TensorId next = b.Fused(FusedKind::kGdnHistory, std::array{r, TensorId{}},
+                                      ir::GdnHistoryParams{.taps = 3})[0];
+        b.CacheStore(history, next, idx);
+      }
+      // Mutation 1: the convolution observed.
+      if (mutation == 1) b.Output(conv);
+      // Mutation 3: the history read before the recurrence.
+      if (mutation == 3) b.Output(b.Scale(history, 2.0F));
+      const std::array<std::uint64_t, 4> nb{4, d * 4, ch * 4, ch * n * 4};
+      TensorId q = b.View(conv, ir::ShapeOf({d, hk, n, 1}), nb, 0);
+      TensorId k = b.View(conv, ir::ShapeOf({d, hk, n, 1}), nb, hk * d * 4);
+      const TensorId v = b.View(conv, ir::ShapeOf({d, hv, n, 1}), nb, 2 * hk * d * 4);
+      if (grouped) {
+        const auto rep = [&](TensorId t) {
+          const TensorId one = b.Cont(t, ir::ShapeOf({d, 1, hk, n}));
+          return b.Reshape(b.Repeat(one, ir::ShapeOf({d, hv / hk, hk, n})),
+                           ir::ShapeOf({d, hv, n, 1}));
+        };
+        q = rep(q);
+        k = rep(k);
+      }
+      const ir::Outputs ran =
+          b.GatedDeltaNet(q, k, v, gate, beta, b.Reshape(state, ir::ShapeOf({d, d, hv, 1})));
+      b.CacheStore(state, b.Reshape(ran[1], ir::ShapeOf({d * d * hv, 1})), idx);
+      b.Output(ran[0]);
+      const auto g = Finish(b);
+      const bool matches = mutation == 0;
+      CheckRegisteredRewrite("gdn_chunk", g, registry, matches);
+      if (!matches) continue;
+      CheckMatcherRewrites("gdn_chunk", g, registry);
+      const SelectionView view(registry, kDevice, Policy{}, false, false);
+      auto rewritten = ApplyPatternTable(std::span(FindPattern("gdn_chunk"), 1), g, view, nullptr);
+      ASSERT_TRUE(rewritten) << rewritten.error().detail;
+      std::size_t chunks = 0, unfused = 0, histories = 0;
+      std::size_t chunk_at = 0, history_store_at = 0, at = 0;
+      for (const ir::Node& node : rewritten->graph.nodes()) {
+        if (node.key == ir::Fused(FusedKind::kGdnChunk)) {
+          ++chunks;
+          chunk_at = at;
+          EXPECT_EQ(node.Params<ir::GdnChunkParams>().grouped, grouped);
+        }
+        unfused += node.key == ir::Fused(FusedKind::kGdnConv) ||
+                           node.key == ir::Primitive(Op::kGatedDeltaNet) ||
+                           node.key == ir::Primitive(Op::kRepeat)
+                       ? 1U
+                       : 0U;
+        histories += node.key == ir::Fused(FusedKind::kGdnHistory) ? 1U : 0U;
+        if (node.key == ir::Primitive(Op::kCacheStore) &&
+            rewritten->graph.tensor(node.src[0]).ne(0) == 3 * ch)
+          history_store_at = at;
+        ++at;
+      }
+      EXPECT_EQ(chunks, 1U);
+      EXPECT_EQ(unfused, 0U);
+      EXPECT_EQ(histories, 1U);
+      EXPECT_GT(history_store_at, chunk_at);
+    }
+  }
+}
+
 TEST(PlannerPatternCoverageTest, GdnGatesRequireVerifyAndSoftplus) {
   const auto registry = Registry({Fake("test.gates", Any(ir::Fused(FusedKind::kGdnGates)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {
@@ -7163,6 +7251,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState",
        "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
+      {"gdn_chunk", "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence",
+       "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence"},
       {"gdn_owners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
@@ -7281,6 +7371,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"gdn_norm_gate",
        "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
+      {"gdn_chunk", "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence"},
       {"gdn_owners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
       {"grouped_vecq", "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification"},

@@ -174,6 +174,7 @@ enum class LlmpOp : std::uint8_t {
   kNvfp4Gemm,
   kGdnOwnersConv,
   kGdnOwnersStep,
+  kGdnChunk,
 };
 
 class LaunchContext;
@@ -478,6 +479,28 @@ inline constexpr std::int64_t kGatedDeltaNetChunkedTokens = 64;
 bool GatedDeltaNetChunkedFits(const ggml_tensor* node);
 std::size_t GatedDeltaNetChunkedSharedBytes();
 std::expected<void, KernelFailure> CheckGatedDeltaNetChunked(const ggml_tensor* node);
+// llmp.gdn.chunk (ir kGdnChunk; gdn_chunked.cu): llmp.gdn.conv folded into
+// the chunked recurrence's loads. x F32 or BF16 [channels, t] (the qkv rows
+// before the convolution), its history F32 [3 · channels] and weight F32
+// [4, channels]; q (channels 0 ..) and k (k_heads · 128 ..) of k_heads key
+// heads L2-normed (rms_norm with eps, times l2_scale), v the remaining
+// v_heads; value head h reads key head h / (v_heads / k_heads) when
+// `grouped`, else h % k_heads; g and beta F32 [1, v_heads, t] and the state
+// F32 [128, 128, v_heads]. F32 [128 · v_heads · t + 128 · 128 · v_heads]:
+// the attention then the new state, as ggml_gated_delta_net lays them out.
+// From kGatedDeltaNetChunkedTokens tokens.
+struct GdnChunkShape {
+  std::int64_t k_heads = 0;
+  std::int64_t v_heads = 0;
+  bool grouped = false;
+  float eps = 0.0f;
+  float l2_scale = 1.0f;
+};
+ggml_tensor* GdnChunk(ggml_context* context, ggml_tensor* x, ggml_tensor* history,
+                      ggml_tensor* weight, ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,
+                      std::int64_t k_heads, bool grouped, float eps, float l2_scale);
+GdnChunkShape GdnChunkShapeOf(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckGdnChunk(const ggml_tensor* node);
 
 // And two more fusions of Qwen3.8's Gated DeltaNet nodes, the same
 // arithmetic in the same order:
@@ -725,6 +748,7 @@ std::expected<void, KernelFailure> RunGatedDeltaNetLanes(LaunchContext& launch, 
 std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch,
                                                            ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnHistory(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeRoute(LaunchContext& launch, ggml_tensor* node);

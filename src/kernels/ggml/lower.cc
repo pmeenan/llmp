@@ -4488,6 +4488,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnStep:
     case FusedKind::kGdnOwnersConv:
     case FusedKind::kGdnOwnersStep:
+    case FusedKind::kGdnChunk:
     case FusedKind::kGdnGates:
     case FusedKind::kNormGate:
     case FusedKind::kHeadGate:
@@ -5342,6 +5343,37 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* t = GdnConv(c_, src(0), src(1), src(2), p.qk_channels, p.head, p.eps, p.scale);
       Node(t, id);
       set(0, t);
+      return {};
+    }
+    case FusedKind::kGdnChunk: {
+      const auto p = n.Params<ir::GdnChunkParams>();
+      if (p.conv.head != 128 || p.conv.qk_channels % (2 * p.conv.head) != 0)
+        return Refused("a prefill's convolution and recurrence over heads of 128");
+      const ir::TensorDesc& g = desc(3);
+      const std::int64_t d = p.conv.head;
+      const std::int64_t hv = static_cast<std::int64_t>(g.ne(1));
+      const std::int64_t nt = static_cast<std::int64_t>(g.ne(2));
+      ggml_tensor* result =
+          GdnChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5),
+                   static_cast<std::int64_t>(p.conv.qk_channels / 2 / p.conv.head), p.grouped,
+                   p.conv.eps, p.conv.scale);
+      Node(result, id);
+      ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, 1, ggml_row_size(result->type, d),
+                                       ggml_row_size(result->type, d * hv),
+                                       ggml_row_size(result->type, d * hv * nt), 0);
+      ggml_tensor* state =
+          ggml_view_4d(c_, result, d, d, hv, 1, ggml_row_size(result->type, d),
+                       ggml_row_size(result->type, d * d), ggml_row_size(result->type, d * d * hv),
+                       ggml_row_size(result->type, d * hv * nt));
+      Node(attn, id);
+      Node(state, id);
+      if (auto m = Matches(p_.tensor(n.out[0]), attn, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      if (auto m = Matches(p_.tensor(n.out[1]), state, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      set(0, attn);
+      set(1, state);
+      placed_root_[n.out[0].v] = result;
       return {};
     }
     case FusedKind::kGdnHistory: {
@@ -6352,6 +6384,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kGdnOwnersStep:
             valid = CheckGdnOwnersStep(node);
             break;
+          case LlmpOp::kGdnChunk:
+            valid = CheckGdnChunk(node);
+            break;
           case LlmpOp::kSsmScan:
             valid = CheckSsmScan(node);
             break;
@@ -7131,6 +7166,13 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
                                leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32), 1);
       total = ggml_nbytes(r);
     }
+  } else if (n.key == ir::Fused(FusedKind::kGdnChunk)) {
+    // The attention then the new state, as ggml_gated_delta_net lays them out.
+    const ir::TensorDesc& attn = graph.tensor(n.out[0]);
+    const ir::TensorDesc& state = graph.tensor(n.out[1]);
+    total = (attn.ne(0) * attn.ne(1) * attn.ne(2) * attn.ne(3) +
+             state.ne(0) * state.ne(1) * state.ne(2) * state.ne(3)) *
+            sizeof(float);
   } else if (n.key == ir::Fused(FusedKind::kSsmScan)) {
     const ir::TensorDesc& q = graph.tensor(n.src[0]);
     const ir::TensorDesc& v = graph.tensor(n.src[2]);
@@ -7155,7 +7197,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kHcPrep) || n.key == ir::Fused(FusedKind::kHcFold) ||
       n.key == ir::Fused(FusedKind::kMoeRouter) || n.key == ir::Fused(FusedKind::kGdnGates) ||
       n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
-      SelectedRoutePlane(graph, n) != 0 || DirectHcPreCarries(graph, n);
+      n.key == ir::Fused(FusedKind::kGdnChunk) || SelectedRoutePlane(graph, n) != 0 ||
+      DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // A preparation into MXFP8 rows of a gated norm's result alone (through
   // its reshape): llmp.gdn.norm_gate writes the rows in the norm's place.
@@ -7270,7 +7313,7 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         made.key == ir::Fused(FusedKind::kMoeExperts) ||
         made.key == ir::Fused(FusedKind::kBlockSparseAttention) ||
         made.key == ir::Primitive(Op::kGatedDeltaNet) ||
-        made.key == ir::Fused(FusedKind::kSsmScan) ||
+        made.key == ir::Fused(FusedKind::kSsmScan) || made.key == ir::Fused(FusedKind::kGdnChunk) ||
         (made.key == ir::Primitive(Op::kMatMul) &&
          graph.tensor(made.src[0]).format.encoding == Encoding::kMxfp8 &&
          ir::PreparedRows(graph.tensor(made.src[1]).format))) {

@@ -45,7 +45,8 @@
 // recurrence with its state's store, then the gated output; the
 // recurrence's attention and state are the two outputs of one node where
 // GGML views one result. Its fusions (llmp.gdn.conv, .history, .step,
-// .norm_gate, the gates) are the planner's (G3b). Joined owners each run
+// .norm_gate, the gates; a prefill's convolution and recurrence as one
+// llmp.gdn.chunk, GDNP2) are the planner's (G3b). Joined owners each run
 // their own convolution and recurrence over their rows.
 
 #include <array>

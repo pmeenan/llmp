@@ -96,7 +96,8 @@ constexpr std::array kBf16 = {Encoding::kBF16};
 constexpr std::array kF32Bf16 = {Encoding::kF32, Encoding::kBF16};
 constexpr std::array kMxfp8 = {Encoding::kMxfp8};
 constexpr std::array kNvfp4 = {Encoding::kNvfp4};
-constexpr std::array kMxfp8WeightLayouts = {Layout::kSplit, Layout::kScaleAtoms};  // also NVFP4's W4A4
+constexpr std::array kMxfp8WeightLayouts = {Layout::kSplit,
+                                            Layout::kScaleAtoms};  // also NVFP4's W4A4
 constexpr std::array kAtoms = {Layout::kScaleAtoms};
 constexpr std::array kRowsLayout = {Layout::kRowInterleaved};
 constexpr std::array kNvfp4Ggml = {Layout::kGgmlNvfp4Blocks};
@@ -506,6 +507,15 @@ constexpr std::array<Rule, 7> kGatedDeltaStepRules = {
      {.operand = 4, .encodings = kF32, .layouts = kDense},
      {.operand = 5, .encodings = kF32F16, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 8> kGdnChunkRules = {
+    {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 8> kGatedDeltaRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -1191,8 +1201,8 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
   // prompt form's K 256 / V 256 (MLA-MHA); grouped D256 has its own recipes.
   if (q.k == 256 && (vector || QueryHeadGroup(q) != 1)) return false;
   if (!Built(q) || q.arch < 75 ||
-      (q.k != 64 && q.k != 72 && q.k != 80 && q.k != 96 && q.k != 112 && q.k != 128 &&
-       q.k != 192 && q.k != 256) ||
+      (q.k != 64 && q.k != 72 && q.k != 80 && q.k != 96 && q.k != 112 && q.k != 128 && q.k != 192 &&
+       q.k != 256) ||
       (q.k == 192 && !vector ? (q.n != 128 && q.n != 192) : q.n != q.k) || !p || !query || !key ||
       !value || (!mask && vector) || !AttentionSinks(q, !vector) || p->sparse_any ||
       p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
@@ -1524,8 +1534,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
     if (!shape.mma_compiled || rows != 1 || sinks == nullptr ||
         (OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, a.softcap) &&
          !OwnerCommonGroupedWhole(q_heads, kv_heads)) ||
-        sinks->encoding != Encoding::kF32 ||
-        sinks->layout != Layout::kDense ||
+        sinks->encoding != Encoding::kF32 || sinks->layout != Layout::kDense ||
         sinks->ne != std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(q_heads), 1, 1, 1} ||
         !KnownAligned(*sinks, 4) || !NativePacked(*sinks, 4))
       return false;
@@ -3071,6 +3080,53 @@ bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
       }
     }
   }
+  return true;
+}
+
+// llmp.gdn.chunk: llmp.gdn.conv's shapes (heads of 128, a kernel of 4) over
+// one owner's rows from kGatedDeltaNetChunkedTokens (the chunked kernel's
+// prefill), its q and k the recurrence's key heads; F32 gates and state.
+// A speed-only fusion, so only where it measured a win (rule 11): GB10
+// (sm_121; docs/experiments/m35-gdnp, screen4). sm_86 is unscreened.
+bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.arch != kCutlassArch) return false;
+  const auto p = ParamsOf<ir::GdnChunkParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* g = Operand(q, 3);
+  if (!p || !x || !g || !Operand(q, 1) || !Operand(q, 2) || !Operand(q, 4) || !Operand(q, 5) ||
+      !Operand(q, kOut) || !Operand(q, kOut + 1) || Has(q, 6) || Has(q, kOut + 2))
+    return false;
+  if (p->conv.head != 128 || p->conv.qk_channels == 0 || p->conv.qk_channels % 256 != 0 ||
+      p->conv.eps < 0.0F || !std::isfinite(p->conv.eps) || !std::isfinite(p->conv.scale))
+    return false;
+  const std::uint64_t hk = p->conv.qk_channels / 256;
+  const std::uint64_t heads = g->ne[1];
+  const std::uint64_t channels = x->ne[0];
+  const std::uint64_t t = x->ne[1];
+  if (heads == 0 || heads > 65535 || heads % hk != 0 || channels != ((2 * hk) + heads) * 128 ||
+      t < static_cast<std::uint64_t>(kGatedDeltaNetChunkedTokens) ||
+      channels > static_cast<std::uint64_t>(INT32_MAX) / 4 ||
+      t > static_cast<std::uint64_t>(INT32_MAX) / (128 * heads) ||
+      !ShapedOperand(q, 0, {channels, t, 1, 1}) || !ShapedOperand(q, 2, {4, channels, 1, 1}) ||
+      Operand(q, 1)->ne[0] * Operand(q, 1)->ne[1] * Operand(q, 1)->ne[2] * Operand(q, 1)->ne[3] !=
+          3 * channels ||
+      !ShapedOperand(q, 3, {1, heads, t, 1}) || !ShapedOperand(q, 4, {1, heads, t, 1}) ||
+      !ShapedOperand(q, 5, {128, 128, heads, 1}) || !ShapedOperand(q, kOut, {128, heads, t, 1}) ||
+      !ShapedOperand(q, kOut + 1, {128, 128, heads, 1}))
+    return false;
+  if (x->memory && !PackedOf(x, x->encoding == Encoding::kBF16 ? 2 : 4)) return false;
+  for (const std::uint8_t at : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}}) {
+    const auto* op = Operand(q, at);
+    if (op->memory && !PackedOf(op, 4)) return false;
+  }
+  // As CheckGdnChunk: g and beta of the same element strides; the rows
+  // 8- (BF16) or 16-byte (F32) aligned, the weight 16.
+  const auto* b = Operand(q, 4);
+  if (g->memory && b->memory && (g->memory->nb != b->memory->nb || g->memory->nb[0] != 4))
+    return false;
+  if (x->memory && x->memory->view_offset % (x->encoding == Encoding::kBF16 ? 8 : 16) != 0)
+    return false;
+  if (Operand(q, 2)->memory && Operand(q, 2)->memory->view_offset % 16 != 0) return false;
   return true;
 }
 
@@ -4872,6 +4928,9 @@ const std::array kEntries = {
           Cap(F(FusedKind::kGdnOwnersStep), kGdnOwnersStepRules, &AcceptsGdnOwnersStep, false),
           "; selectable for the build's SASS architectures: heads of 128, 1 to 7 owners of up to "
           "16 tokens"},
+    Entry{kGdnChunkName, Cap(F(FusedKind::kGdnChunk), kGdnChunkRules, &AcceptsGdnChunk, false),
+          "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, from 64 "
+          "tokens in the chunked recurrence's 64-token chunks"},
     Entry{kGdnGatesName, Cap(F(FusedKind::kGdnGates), kHcNormRules, &AcceptsGdnGates, true),
           "; selectable for the build's SASS architectures: positive heads/rows, representable F32 "
           "planes"},

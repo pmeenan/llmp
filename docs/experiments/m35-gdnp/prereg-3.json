@@ -1,0 +1,29 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "GDNP2 (M3.5): the GDN prefill's causal convolution and key-head repeats folded into the chunked recurrence's loads (llmp.gdn.chunk, planner fusion gdn_chunk)",
+  "written": "2026-11-20, after the kernel, the fusion and its unit test were written, before any operator screen, quality dump or speed gate",
+  "change": "round-1 planner fusion gdn_chunk: llmp.gdn.conv + its q/k/v views + (key-grouped) Cont/Repeat/Reshape + kGatedDeltaNet of one owner's prefill becomes kGdnChunk at the recurrence, followed by the history and its store; kernel GdnChunkedKernel<8, F32|BF16 rows> computes llmp.gdn.conv's arithmetic (4-tap fmaf chain, SiLU, the L2 norm in rms_norm's float4 order) in the chunked kernel's load phase, key heads read in place. Selected from the chunked kernel's 64 tokens (capability); decode, verify and passes under 64 rows keep their kernels.",
+  "baseline": "census of main 5739f804 (GDNP README), Qwen3.8-27B FP8, one 8,192-ID prefill: GdnConvKernel 140.5 ms (96 calls), the key-grouped q/k repeats 115.1 ms (192 calls); GDNP part 2 gate: FP8 8K prefill 1,752.7 tok/s, EXL3 4.0 1,048.9",
+  "invariant": {
+    "test": "tests/unit/qwen38_fused_test.cc GdnChunkIsTheConvolutionAndChunkedRecurrence",
+    "rule": "against FP64 (convolution, SiLU, L2 norms, token recurrence): NMSE <= 2e-10 on attention and state (the chunked kernel's bound), F32 and BF16 rows, tiled and key-grouped, 64-1,000 tokens; tiled: bit for bit llmp.gdn.conv then llmp.gated_delta_net.chunked (the arithmetic is unchanged, only the loads move)"
+  },
+  "operator_screen": {
+    "what": "screen4: llmp_gdn_chunk_bench at Qwen3.8-27B's shape (16 key, 48 value heads of 128; F32 rows, and BF16 rows once), tokens 64-8,192, 7 alternated samples of 10 launches, GB10 --gpu. The unfused arm is llmp.gdn.conv + llmp.gated_delta_net.chunked over the tiled views, without the key-grouped repeat: a lower bound of the graph it replaces",
+    "rule": "the fusion is selected from the smallest count from which every measured count is >= 1.05x the unfused arm with disjoint ranges (64 if all). A count below 1.05x but disjoint and faster is a paper cut only if the end-to-end gate passes; a count where the fused arm is slower (overlapping or below) raises the threshold above it.",
+    "decision": "all counts >= 1.05x disjoint -> threshold 64; else raise the capability's threshold to the smallest count from which all win; no count wins -> not selected, report with the per-phase diff"
+  },
+  "quality": {
+    "keys": ["q38-27b-fp8", "q38-27b-exl3-4"],
+    "phases": ["depth", "short"],
+    "method": "F17's gate.sh native dumps (chunk 512) of this tree and of main's refbuild, the same day, the same imports; then logits.py compare candidate vs main",
+    "rule": "identical dumps (the unit test's invariant at model scale) pass: the distance to the BF16 truth is main's. Otherwise per key, phase and metric (mean |dNLL|, hard mismatches, |PPL delta|) against the BF16 truth (truth_verdict.py): candidate <= main + spread, spread = prereg-2.json's (FP8 depth 0.0668/12/0.0909, short 0.0549/1/0.6855; EXL3 4.0 depth 0.0069/1/0.013, short 0.0053/0/0.0224); closer to the truth than main passes",
+    "decision": "pass -> default; a failing cell -> not selected by default, report"
+  },
+  "speed": {
+    "method": "gate.sh (this directory) NO_REF=1: this tree vs the refbuild of the main it is rebased on, the same import, 3 rounds rotating arm order, page cache dropped per arm; FP8 and EXL3 4.0, split across spark and spark-b",
+    "expectation": "at most the census's conv + repeats (256 ms of FP8's 4,674 ms, 5.5%) minus the fused kernel's added load time",
+    "rule": "8K prefill: >= 1.05x main with disjoint ranges, or a paper cut: the operator >= 1.05x with disjoint ranges at every selected count and the prefill median above main's maximum (disjoint gain); C1/C2/C4: no cell's median below main's minimum (decode plans are unchanged). Running anywhere slower fails the gate.",
+    "decision": "pass -> land; a decode cell below main's range -> rerun that cell once and land only if within range; 8K prefill below main's minimum -> not selected, report with a per-kernel diff (nsys) of the GDN layer"
+  }
+}

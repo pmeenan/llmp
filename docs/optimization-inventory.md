@@ -1932,7 +1932,22 @@ token-recurrent `lanes` kernel at 64-4,096 tokens; 0.49x of FlashInfer's SM120 k
 (BF16 inputs over TMA, warp-specialized). End to end 8K prefill FP8 1.015x, EXL3
 4.0 1.009x (a paper cut; part 1's BF16 operands gave 1.026x and 1.015x but failed one
 quality cell, EXL3 depth hard mismatches), decode unchanged; F17's quality cells all within main's. Next in the same layer (census at 8K FP8): the
-conv (140 ms) and key-grouped q/k repeats (115 ms) into the kernel's load, the norm-gate (130 ms).
+conv (140 ms) and key-grouped q/k repeats (115 ms) went into the kernel's load (GDNP2, above); the
+norm-gate (130 ms) remains.
+[Report](experiments/m35-gdnp/README.md)
+
+### The GDN convolution in the chunked recurrence's loads — 2026-11-20 (GDNP2)
+
+Planner fusion `gdn_chunk` (round 1): one owner's prefill `llmp.gdn.conv` + q/k/v views + key-grouped
+Cont/Repeat/Reshape + `gated_delta_net` becomes `llmp.gdn.chunk`, the chunked kernel whose load phase
+computes the convolution's arithmetic (a warp eight tokens, a lane four channels, the 11-row window in
+registers, the L2 norm in rms_norm's float4 order) and reads key heads in place; the history store
+moves after it. v's convolution is staged in the chunk's rows of the head's own output (read back with
+`__ldcg`, then overwritten by the same thread): reading v's taps per element in the MMA layout cost 80
+serialized loads a thread (0.84x on sm_86), hoisting them spilled (0.69x). Bit for bit the unfused
+pair. Operator (GB10, Qwen3.8-27B shape) 1.35-1.84x over conv + chunked at 64-8,192 rows without the
+repeats; 8K prefill FP8 1.088x, EXL3 4.0 1.050x; decode unchanged. GB10 only (sm_86 unscreened). The
+kernel sits at 253 registers, so further load overlap needs another staging scheme.
 [Report](experiments/m35-gdnp/README.md)
 
 ### One mask classification a step for FA2 prefill — 2026-11-20 (XM2c)

@@ -555,7 +555,11 @@ primitive ids). It is deterministic. The steps:
   cohort's two kernels: `llmp.gdn.owners_conv` writing every owner's
   history and `llmp.gdn.owners_step` every owner's state, each owner's
   arithmetic its per-owner kernels' bit for bit, at most seven owners a
-  node; a verify keeps the per-owner forms). An opt-in option, `owner_row_invariant`, makes a
+  node; a verify keeps the per-owner forms) and `gdn_chunk` (GDNP2: one
+  owner's prefill `gdn_conv`, its q/k/v views, the key-grouped repeats and
+  the recurrence as `llmp.gdn.chunk`, the convolution in the chunked
+  recurrence's loads; the history and its store follow it; from 64 rows,
+  GB10 only). An opt-in option, `owner_row_invariant`, makes a
   step of several owners compute each owner's rows as its lone step does
   (`StepPlan::owner_row_invariant`: today's Qwen3.8 waves; the lowering's
   forms below). Each new fused kind (`ir/op.h`: `kHcPrep` to
@@ -987,7 +991,8 @@ lower to `qwen38_graph.cc`'s kernels over the same operands
 (`MakeDirect`): `llmp.hc.prep` (its blob's later outputs within the
 first's place, `WithinRoot`, which placement honours), `llmp.hc.lo`,
 `llmp.hc.mix_bf16`, `llmp.gdn.conv`, `.history`, `.step` (written in
-place), `.gates` and `.norm_gate` (its I8 rows the output product's
+place), `.chunk` (its attention and new state one blob, as
+`ggml_gated_delta_net`'s), `.gates` and `.norm_gate` (its I8 rows the output product's
 MXFP8 input), `llmp.qsa.prep`, `.pool` (its marker past the positions'
 bytes), `.topk` and `.attn` (the selection's two kernels for one
 `kBlockSparseAttention`), `llmp.qsa.gate_quantize`, `llmp.moe.router`, the

@@ -587,11 +587,11 @@ class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "8b36406448fb59c338c26dfcfa424045be44cdbc49fb626a8cbe8bed69fba757";
+      return "31a42f36fe95a4d00a357cfd4eb610d0bf93747e4dbb4bded8eb85683170ecd3";
     case fx::Form::kGgmlExperts:
-      return "ec6cea2c916431e5cd043d56364fcee642846e77d961a22a6645e0f5221efc0d";
+      return "bf769df65d1940fdeb673e6b41d3dcb026b9c4810f259268b98d4800cae5bf26";
     case fx::Form::kGguf:
-      return "c4eff0df1b3da1a5600fe739bea7ae556f5731d14e5fe822e21d680a0cf21c31";
+      return "60724674ae54fcb7823b189e6009a03478e29361fcb1a836a3fe98a20e1dd559";
   }
   return "";
 }
@@ -948,9 +948,16 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
       const bool equal = std::ranges::all_of(
           w.owners, [&](const auto& o) { return o.second == w.owners[0].second; });
       const bool cohort = equal && w.owners[0].second == 1 && w.kind != Kind::kVerify;
+      // An owner's prefill of at least 64 rows runs its convolution in the
+      // chunked recurrence's loads (gdn_chunk): no llmp.gdn.conv of its own.
+      std::size_t chunked = 0;
+      for (const auto& o : w.owners) {
+        chunked += w.kind != Kind::kVerify && o.second >= kg::kGatedDeltaNetChunkedTokens ? 1U : 0U;
+      }
       if (!c.drafter()) {
         EXPECT_EQ(ops[kg::LlmpOp::kQsaPool], 12U * owners);
-        EXPECT_EQ(ops[kg::LlmpOp::kGdnConv], cohort ? 0U : 36U * owners);
+        EXPECT_EQ(ops[kg::LlmpOp::kGdnConv], cohort ? 0U : 36U * (owners - chunked));
+        EXPECT_EQ(ops[kg::LlmpOp::kGdnChunk], 36U * chunked);
         EXPECT_EQ(ops[kg::LlmpOp::kGdnOwnersConv], cohort ? 36U : 0U);
         EXPECT_EQ(ops[kg::LlmpOp::kGdnOwnersStep], cohort ? 36U : 0U);
         if (cohort) {

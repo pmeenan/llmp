@@ -1773,6 +1773,154 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{place, 0}}, std::move(emit));
 }
 
+// gdn_chunk (round 1): one owner's Gated DeltaNet prefill as round 0 left it
+// (components/gdn.cc Emit): its rows R [C, n], llmp.gdn.conv over them and
+// its history, llmp.gdn.history of the rows alone and the history's store,
+// the q, k and v views of the convolution (q and k repeated in place for
+// key-grouped value heads: Cont, Repeat, Reshape) and kGatedDeltaNet over
+// them, its gates and its F32 state (the recurrent state's widening and
+// store stay). Becomes kGdnChunk at the recurrence, then the history and
+// its store, moved after it (the chunk reads the old history): the
+// convolution in the recurrence's loads, no convolution output or repeated
+// heads written. Where the selection has a kGdnChunk candidate (its
+// capability names the rows it takes); a verify (no store, a save of the
+// convolution) and a decode (gdn_owners, gdn_step) never match.
+std::optional<Match> GdnChunkMatch(const MatchContext& c, NodeId anchor) {
+  const auto fused = [&](NodeId n, FusedKind kind) {
+    return n.valid() && c.node(n).key == ir::Fused(kind);
+  };
+  const auto only = [&](TensorId t) -> NodeId {
+    const auto r = Only(c, t);
+    return r ? *r : NodeId{};
+  };
+  if (!fused(anchor, FusedKind::kGdnConv) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& cv = c.node(anchor);
+  const TensorId rows = cv.src[0];
+  const TensorId history = cv.src[1];
+  const TensorId w = cv.src[2];
+  if (!rows.valid() || !history.valid() || !w.valid() ||
+      c.producer(history).key != Prim(Op::kState))
+    return std::nullopt;
+  const ir::TensorDesc& rd = c.tensor(rows);
+  const std::uint64_t ch = rd.ne(0);
+  const std::uint64_t n = rd.ne(1);
+  if (ch == 0 || n == 0 || rd.ne(2) != 1 || rd.ne(3) != 1 || c.kept(rows) || c.external(rows))
+    return std::nullopt;
+  const auto cp = cv.Params<ir::GdnConvParams>();
+  // The rows' readers: the convolution and the history of the rows alone.
+  NodeId hist{};
+  for (const NodeId r : c.readers(rows)) {
+    if (r == anchor) continue;
+    if (!fused(r, FusedKind::kGdnHistory) || hist.valid() || c.node(r).src[0] != rows ||
+        c.node(r).src[1].valid())
+      return std::nullopt;
+    hist = r;
+  }
+  if (!hist.valid()) return std::nullopt;
+  const ir::Node& hn = c.node(hist);
+  const auto hparams = hn.Params<ir::GdnHistoryParams>();
+  if (c.tensor(w).ne(0) != std::uint64_t{hparams.taps} + 1) return std::nullopt;
+  const NodeId store = only(hn.out[0]);
+  if (!Is(c, store, Op::kCacheStore) || c.node(store).src[0] != history ||
+      c.node(store).src[1] != hn.out[0])
+    return std::nullopt;
+  Building b(c);
+  if (!b.Add({anchor, hist, store})) return std::nullopt;
+  // q, k and v: views of the convolution.
+  std::uint64_t head = cp.head;
+  if (head == 0 || cp.qk_channels % (2 * head) != 0) return std::nullopt;
+  const std::uint64_t hk = cp.qk_channels / 2 / head;
+  if (2 * hk * head >= ch || (ch - (2 * hk * head)) % head != 0) return std::nullopt;
+  const std::uint64_t hv = (ch - (2 * hk * head)) / head;
+  if (hk == 0 || hv % hk != 0) return std::nullopt;
+  std::array<NodeId, 3> qkv{};
+  for (const NodeId r : c.readers(cv.out[0])) {
+    if (!Is(c, r, Op::kView) || c.taken(r)) return std::nullopt;
+    const ir::TensorDesc& vd = c.tensor(c.node(r).out[0]);
+    const std::array<std::uint64_t, 4> nb{4, head * 4, ch * 4, ch * n * 4};
+    if (vd.ne(0) != head || vd.ne(2) != n || vd.ne(3) != 1 || vd.nb != nb ||
+        vd.view_offset % 4 != 0)
+      return std::nullopt;
+    const std::uint64_t at = vd.view_offset / 4;
+    const std::size_t which = at == 0 ? 0 : (at == hk * head ? 1 : (at == 2 * hk * head ? 2 : 3));
+    if (which == 3 || qkv[which].valid() || vd.ne(1) != (which < 2 ? hk : hv)) return std::nullopt;
+    qkv[which] = r;
+  }
+  if (!qkv[0].valid() || !qkv[1].valid() || !qkv[2].valid() || !b.Add({qkv[0], qkv[1], qkv[2]}))
+    return std::nullopt;
+  // The recurrence over v, and q and k directly (tiled) or repeated
+  // (key-grouped).
+  const NodeId gd = only(c.node(qkv[2]).out[0]);
+  if (!Is(c, gd, Op::kGatedDeltaNet) || c.taken(gd) || !b.Add(gd)) return std::nullopt;
+  const ir::Node& st = c.node(gd);
+  if (st.nsrc != 6 || st.nout != 2 || st.src[2] != c.node(qkv[2]).out[0]) return std::nullopt;
+  int grouped = -1;
+  for (std::size_t i = 0; i < 2; ++i) {
+    const TensorId view = c.node(qkv[i]).out[0];
+    if (st.src[i] == view) {
+      if (only(view) != gd || grouped == 1) return std::nullopt;
+      grouped = 0;
+      continue;
+    }
+    // Cont [d, 1, hk, n], Repeat [d, H / hk, hk, n], Reshape [d, H, n, 1].
+    const NodeId cont = only(view);
+    const NodeId rep = Is(c, cont, Op::kCont) ? only(c.node(cont).out[0]) : NodeId{};
+    const NodeId rs = Is(c, rep, Op::kRepeat) ? only(c.node(rep).out[0]) : NodeId{};
+    if (!Is(c, rs, Op::kReshape) || c.node(rs).out[0] != st.src[i] || only(st.src[i]) != gd ||
+        grouped == 0 || hv == hk ||
+        c.tensor(c.node(cont).out[0]).shape().ne != ir::ShapeOf({head, 1, hk, n}).ne ||
+        c.tensor(c.node(rep).out[0]).shape().ne != ir::ShapeOf({head, hv / hk, hk, n}).ne ||
+        c.tensor(st.src[i]).shape().ne != ir::ShapeOf({head, hv, n, 1}).ne ||
+        !b.Add({cont, rep, rs}))
+      return std::nullopt;
+    grouped = 1;
+  }
+  if (grouped < 0) return std::nullopt;
+  const TensorId g = st.src[3];
+  const TensorId beta = st.src[4];
+  const TensorId state = st.src[5];
+  if (!g.valid() || !beta.valid() || !state.valid() ||
+      c.tensor(g).shape().ne != ir::ShapeOf({1, hv, n, 1}).ne ||
+      c.tensor(beta).shape().ne != c.tensor(g).shape().ne ||
+      c.tensor(state).shape().ne != ir::ShapeOf({head, head, hv, 1}).ne ||
+      c.tensor(state).format.encoding != Encoding::kF32)
+    return std::nullopt;
+  // The history's store moves to the recurrence: nothing between reads or
+  // writes the history, and nothing before it reads the store.
+  for (const NodeId r : c.readers(c.node(store).out[0])) {
+    if (r < gd) return std::nullopt;
+  }
+  if (!Undisturbed(c, b, anchor, gd, c.graph().root(history))) return std::nullopt;
+  // The rows are read at the recurrence now: nothing between writes them.
+  if (!Unwritten(c.graph(), anchor, gd, rows)) return std::nullopt;
+  const std::array<TensorId, 3> outs{st.out[0], st.out[1], c.node(store).out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+  const ir::GdnChunkParams params{.conv = cp, .grouped = grouped == 1};
+  {
+    const ir::TensorDesc rows_d = DenseDesc(rd.format.encoding, {ch, n});
+    const std::array<const ir::TensorDesc*, 6> s = {
+        &rows_d, &c.tensor(history), &c.tensor(w), &c.tensor(g), &c.tensor(beta), &c.tensor(state)};
+    const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(st.out[0]), &c.tensor(st.out[1])};
+    if (!Has(c, ir::Fused(FusedKind::kGdnChunk), s, o, ir::ToBytes(params))) return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(gd));
+    ir::Builder& bb = r.builder();
+    const ir::Outputs out = bb.Fused(
+        FusedKind::kGdnChunk,
+        std::array{r.Map(rows), r.Map(history), r.Map(w), r.Map(g), r.Map(beta), r.Map(state)},
+        params);
+    r.Set(gr.node(gd).out[0], out[0]);
+    r.Set(gr.node(gd).out[1], out[1]);
+    const ir::Node& sn = gr.node(store);
+    const TensorId next =
+        bb.Fused(FusedKind::kGdnHistory, std::array{r.Map(rows), TensorId{}}, hparams)[0];
+    r.Set(sn.out[0], bb.CacheStore(r.Map(history), next, r.Map(sn.src[2])));
+  };
+  return b.Finish({{gd, 0}}, std::move(emit));
+}
+
 // gdn_norm_gate: the gated output norm (each head's RMS norm times the
 // weight and sigmoid(z) or SiLU(z)) as llmp.gdn.norm_gate.
 std::optional<Match> GdnNormGateMatch(const MatchContext& c, NodeId anchor) {

@@ -811,6 +811,17 @@ struct GdnOwnersStepParams {
   std::array<std::uint8_t, 3> reserved{};
 };
 
+// A Gated DeltaNet prefill's convolution and recurrence (kGdnChunk): the
+// convolution's parameters (kGdnConv's; its q and k heads are the
+// recurrence's key heads) and, with `grouped`, value head h reads key head
+// h / (v_heads / k_heads) (the checkpoint's key-grouped order), else
+// h % k_heads (tiled).
+struct GdnChunkParams {
+  GdnConvParams conv{};
+  bool grouped = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
 // The most owners one cohort node takes: its fixed sources (kGdnOwnersStep's
 // four) and a state each within kMaxSources (graph.h).
 inline constexpr std::uint32_t kGdnOwnersMax = 7;
@@ -883,17 +894,18 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<ScaledUnaryParams> && kIsParams<HcFoldParams> && kIsParams<GdnConvParams> &&
               kIsParams<GdnHistoryParams> && kIsParams<GdnStepParams> &&
               kIsParams<GdnOwnersConvParams> && kIsParams<GdnOwnersStepParams> &&
-              kIsParams<HeadGateParams> && kIsParams<BlockPoolParams> &&
-              kIsParams<BlockSparseAttnParams> && kIsParams<MoeExpertsParams> &&
-              kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> &&
-              kIsParams<SpatialNormParams> && kIsParams<RopeSectionsParams> &&
-              kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> &&
-              kIsParams<SplitModulateParams> && kIsParams<InputParams> && kIsParams<Conv1dParams> &&
+              kIsParams<GdnChunkParams> && kIsParams<HeadGateParams> &&
+              kIsParams<BlockPoolParams> && kIsParams<BlockSparseAttnParams> &&
+              kIsParams<MoeExpertsParams> && kIsParams<CompressorParams> &&
+              kIsParams<SinkhornPreParams> && kIsParams<SpatialNormParams> &&
+              kIsParams<RopeSectionsParams> && kIsParams<MaskPackParams> &&
+              kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
+              kIsParams<InputParams> && kIsParams<Conv1dParams> &&
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
-              sizeof(GdnOwnersStepParams) == 16 &&
+              sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 20 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);

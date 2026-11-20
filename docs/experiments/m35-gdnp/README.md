@@ -182,18 +182,99 @@ main's 15.36-15.50 (every decode median within or above main's range).
   the census's 281 ms of lanes). FP8 prefill is 0.797 of vLLM's part-1
   number.
 
+## Part 3 (GDNP2, 2026-11-20): the convolution in the recurrence's loads
+
+`prereg-3.json` (before any screen, dump or gate). A round-1 planner
+fusion, `gdn_chunk` (src/planner/fusions.cc `GdnChunkMatch`; shared by every
+`attention.gdn` model and format), turns one owner's prefill as round 0
+leaves it (llmp.gdn.conv, its q/k/v views, the key-grouped Cont/Repeat/
+Reshape, kGatedDeltaNet) into `kGdnChunk` at the recurrence, the history and
+its store moved after it. `llmp.gdn.chunk` is `GdnChunkedKernel<8, F32 |
+BF16 rows>`: the chunked kernel whose load phase computes llmp.gdn.conv's
+arithmetic (the 4-tap chain, SiLU, the q and k L2 norms in rms_norm's float4
+order: a warp eight tokens, a lane four channels, the window in registers)
+and reads key heads in place, so neither the convolution's F32 output (336 MB
+a 4,096-row call) nor the repeated heads are written. v's convolution is
+staged in the chunk's rows of the head's own attention output and read
+back by the thread that overwrites each element (reading v's taps
+per element instead, part 3's first try, was 0.84x on the RTX 3080 Ti:
+80 serialized loads a thread). Selected from 64 rows on GB10 only (a
+speed-only fusion; sm_86 is unscreened). Tiled, it is bit for bit
+llmp.gdn.conv then llmp.gated_delta_net.chunked (unit test; the screen's
+`differing` 0 at every count); against FP64 NMSE 4.4e-11 to 4.5e-11
+(F32 and BF16 rows, tiled and key-grouped, 64 to 1,000 tokens; bound 2e-10).
+
+Operator screen (`llmp_gdn_chunk_bench`, spark-b `--gpu`, `gdnp2-screen1`;
+7 alternated samples of 10 launches, ms a launch, ratio at the medians and
+worst pair). The unfused arm has no repeat (tiled views), a lower bound of
+the key-grouped graph:
+
+| Tokens | conv + chunked | chunk | ratio |
+| --- | --- | --- | --- |
+| 64 | 0.045-0.047 | 0.031-0.033 | 1.38 (1.35) |
+| 128 | 0.092-0.117 | 0.055-0.071 | 1.76 (1.31) |
+| 256 | 0.218-0.227 | 0.114-0.152 | 1.83 (1.44) |
+| 512 | 0.411-0.453 | 0.268-0.307 | 1.52 (1.34) |
+| 1,024 | 0.765-0.830 | 0.458-0.508 | 1.73 (1.51) |
+| 2,048 | 1.483-1.545 | 0.828-0.908 | 1.83 (1.63) |
+| 4,096 | 2.898-2.980 | 1.628-1.684 | 1.77 (1.72) |
+| 8,192 | 5.926-5.956 | 3.084-3.246 | 1.84 (1.83) |
+| 4,096 BF16 rows | 2.540-2.664 | 1.600-1.630 | 1.61 (1.56) |
+| 4,096 key-grouped | 2.909-3.005 | 1.648-1.681 | 1.78 (1.73) |
+
+Every count wins with disjoint ranges, so the threshold stays 64.
+
+Quality (`prereg-3.json`): F17's native dumps (chunk 512) of this tree and
+of main's refbuild (9eb182ab; main 13203745 adds only approvals.cc), the
+same day and imports, compared row by row (`same_dumps.py`): FP8 (spark,
+`gdnp2-q-fp8`) and EXL3 4.0 (spark-b, `gdnp2-q-exl3b`), depth (9,215
+rows) and short (1,023): 0 differing rows in all four, so every distance
+to the BF16 truth is main's (part 2's table) and the 12 cells pass.
+
+Speed gate (`gate.sh`, NO_REF, 3 rounds rotating arm order, the same
+imports, against main's refbuild 9eb182ab; tok/s, median (min-max)):
+
+| Cell | GDNP2 | main | GDNP2 / main |
+| --- | --- | --- | --- |
+| FP8 8K prefill | 1,913.3 (1,907.1-1,914.2) | 1,758.9 (1,755.8-1,759.7) | **1.088** |
+| FP8 C1 / C2 / C4 | 7.87 / 15.49 / 27.60 | 7.88 / 15.49 / 27.55 | 0.999 / 1.000 / 1.002 |
+| EXL3 4.0 8K prefill (rerun) | 1,100.1 (1,097.3-1,102.6) | 1,047.5 (1,046.8-1,050.1) | **1.050** |
+| EXL3 4.0 8K prefill (first) | 1,097.2 (1,094.6-1,099.1) | 1,049.4 (1,046.5-1,053.6) | 1.046 |
+| EXL3 4.0 C1 / C2 / C4 (rerun) | 15.30 / 28.98 / 54.48 | 15.30 / 28.94 / 54.37 | 1.000 / 1.001 / 1.002 |
+
+FP8: `gate3-summary-fp8.json` (spark, `gdnp2-gate-fp8`); decode ranges
+within or above main's (C1 7.87-7.88 against 7.81-7.89). EXL3 4.0:
+`gate3-summary-exl3-4.json` (spark-b, `gdnp2-gate-exl3b`) had C1 and C2
+medians below main's minimum (15.29 against 15.32-15.40, 28.92 against
+29.02-29.08; the new arm's ranges were wide, 15.13-15.32 and 28.33-29.02),
+so per the prereg's decision tree both arms were rerun once
+(`gate3-summary-exl3-4-rerun.json`, `gdnp2-gate-exl3c`): every decode
+median within or above main's range (C1 15.29-15.32 against 15.28-15.31).
+Decode plans do not change (gdn_chunk needs 64 rows of one owner).
+
+- **Speed-feature rule.** FP8 8K prefill 1.088x with disjoint ranges
+  (>= 1.05x outright); EXL3 4.0 1.046x and 1.050x, disjoint both times,
+  with the operator 1.35-1.84x disjoint at every count: a paper cut on
+  EXL3 by the prereg. No cell regresses.
+- **Saved time.** FP8 8K prefill 4.657 -> 4.281 s (-376 ms; the census's
+  conv and repeats were 256 ms, the rest the convolution output's and the
+  repeats' reads in the recurrence). FP8 prefill is now 0.870 of vLLM's
+  part-1 number (2,198.7).
+
+
 ## Open
 
-- **Conv and repeat into the recurrence.** `GdnConvKernel` (140 ms) and the
-  key-grouped q/k repeats (115 ms) at 8K FP8 can fold into the chunked
-  kernel: it already loads each chunk's rows and has a `grouped` head map,
-  so reading the qkv rows, the conv taps (history for the first chunk),
-  SiLU and the L2 norms in its load phase would remove both kernels and the
-  F32 conv output's write and read. Needs a planner fusion (GdnConv, views,
-  Cont/Repeat/Reshape, GatedDeltaNet), like `GdnOwnersMatch` for decode.
+- **sm_86.** llmp.gdn.chunk is selected on GB10 only. On the RTX 3080 Ti
+  a probe (not a gate) measured it 1.05-1.06x the unfused pair at 512 and
+  4,096 rows without the repeats; screen it there (64-8,192) before
+  selecting it.
+- **Partitioning.** kGdnChunk is `kWhole`; it needs kGatedDeltaNet's head
+  split before M4's tensor parallelism.
 - **Load overlap and BF16 inputs.** Half of a chunk is its load; FlashInfer
-  (BF16 inputs, TMA, warp-specialized) is 1.8x faster. With the conv fused,
-  the loads could be issued a chunk ahead into registers.
+  (BF16 inputs, TMA, warp-specialized) is 1.8x faster. The fused kernel
+  uses 253 of 255 registers, so a chunk-ahead register prefetch spills
+  (part 3 tried hoisting v's taps: 0.69x on the RTX 3080 Ti); cp.async staging needs shared
+  memory the pairs already use.
 - **Norm-gate** (130 ms, F32 in and out) and the alpha/beta products' BF16
   conversion (53 ms) plus GEMMs (41 ms): candidates for the same layer.
 - **Pair cost.** The pairs triple the MMAs (10-25% of the operator). Pairs
