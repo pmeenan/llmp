@@ -1,0 +1,256 @@
+{
+ "slice": "ORN-DEC",
+ "host": "spark (spark-c4e2), GB10, driver 580.178.04",
+ "runtimes": {
+  "old": "refbuild main 4fdb2bc7, llmp-runtime sha256 f5585be05ee9a241...",
+  "new": "this tree (spark-native), llmp-runtime sha256 49baff1d22f36953..."
+ },
+ "artifacts": {
+  "nvfp4": "e50b5176... (NV4P-ORN import, copied from spark-b)",
+  "q4_k_m": "0c39b91b... (v1 ID of e3a2c507...)"
+ },
+ "ids": "~/.local/share/llmp/m35-f17/ids/ids.i32 (F1/F2 GGUF-tokenizer corpus IDs, sha256 f9b22d93...)",
+ "diagnosis": {
+  "job": "orndec-diag1, orndec-diag2 (--gpu, spark)",
+  "nvfp4_c1_1slot_vs_12slot_tok_s": [
+   83.0,
+   70.3
+  ],
+  "nvfp4_c1_prefill_wall_1slot_vs_12slot_s": [
+   0.215,
+   0.398
+  ],
+  "q4_k_m_c1_1slot_vs_12slot_tok_s": [
+   90.8,
+   90.2
+  ],
+  "nvfp4_12slot_repeated_c1_tok_s": [
+   69.4,
+   67.7,
+   66.3,
+   66.3,
+   66.8,
+   67.9,
+   68.9,
+   70.2
+  ],
+  "startup_max_missing_numerical_qualifications_1slot_vs_12slot": [
+   0,
+   40
+  ],
+  "nsys_decode_step_ms_1slot_vs_12slot": [
+   12.159,
+   14.376
+  ],
+  "nsys_routed_experts": "1 slot: llmp.moe.gemv (Gemv g16 2.086 ms + g32 0.934 ms a step); 12 slots: TileKernel<Nvfp4Atoms> g16 3.357 + g32 1.451 ms plus RouteKernel, get_rows, bin_bcast mul/repeat and silu (0.87 ms): the moe_experts fusion (NumericalChange::kNvfp4ExpertIntermediates) had no grant"
+ },
+ "gate": {
+  "job": "orndec-gate1 (--gpu, spark, 3 rounds alternated)",
+  "prereg": "prereg.json",
+  "summary": {
+   "new_nv_c1": {
+    "median": 81.74,
+    "min": 81.01,
+    "max": 82.17,
+    "n": 3
+   },
+   "new_nv_c1_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "new_nv_c2": {
+    "median": 122.09,
+    "min": 121.91,
+    "max": 122.86,
+    "n": 3
+   },
+   "new_nv_c2_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "new_nv_c4": {
+    "median": 167.44,
+    "min": 166.95,
+    "max": 168.33,
+    "n": 3
+   },
+   "new_nv_c4_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "new_nv_solo_tokens_rounds_equal": true,
+   "new_nv_prefill8k": {
+    "median": 7070.93,
+    "min": 7069.66,
+    "max": 7077.15,
+    "n": 3
+   },
+   "new_nv_decode8k": {
+    "median": 76.54,
+    "min": 76.51,
+    "max": 76.61,
+    "n": 3
+   },
+   "new_q4_c1": {
+    "median": 88.94,
+    "min": 88.84,
+    "max": 89.02,
+    "n": 3
+   },
+   "new_q4_c1_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "new_q4_c2": {
+    "median": 128.24,
+    "min": 127.63,
+    "max": 128.43,
+    "n": 3
+   },
+   "new_q4_c2_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "new_q4_c4": {
+    "median": 181.24,
+    "min": 181.02,
+    "max": 181.86,
+    "n": 3
+   },
+   "new_q4_c4_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "new_q4_solo_tokens_rounds_equal": true,
+   "old_nv_c1": {
+    "median": 68.99,
+    "min": 68.83,
+    "max": 69.55,
+    "n": 3
+   },
+   "old_nv_c1_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "old_nv_c2": {
+    "median": 98.79,
+    "min": 98.72,
+    "max": 98.9,
+    "n": 3
+   },
+   "old_nv_c2_greedy_ok": [
+    false,
+    false,
+    false
+   ],
+   "old_nv_c4": {
+    "median": 128.59,
+    "min": 128.01,
+    "max": 128.75,
+    "n": 3
+   },
+   "old_nv_c4_greedy_ok": [
+    false,
+    false,
+    false
+   ],
+   "old_nv_solo_tokens_rounds_equal": true,
+   "old_nv_prefill8k": {
+    "median": 7083.31,
+    "min": 7054.78,
+    "max": 7085.47,
+    "n": 3
+   },
+   "old_nv_decode8k": {
+    "median": 76.68,
+    "min": 76.48,
+    "max": 76.74,
+    "n": 3
+   },
+   "old_q4_c1": {
+    "median": 89.09,
+    "min": 88.67,
+    "max": 90.31,
+    "n": 3
+   },
+   "old_q4_c1_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "old_q4_c2": {
+    "median": 127.98,
+    "min": 127.26,
+    "max": 128.32,
+    "n": 3
+   },
+   "old_q4_c2_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "old_q4_c4": {
+    "median": 181.58,
+    "min": 180.58,
+    "max": 181.95,
+    "n": 3
+   },
+   "old_q4_c4_greedy_ok": [
+    true,
+    true,
+    true
+   ],
+   "old_q4_solo_tokens_rounds_equal": true,
+   "ratio_nv_c1": 1.185,
+   "ratio_nv_c2": 1.236,
+   "ratio_nv_c4": 1.302,
+   "ratio_nv_prefill8k": 0.998,
+   "ratio_nv_decode8k": 0.998,
+   "ratio_q4_c1": 0.998,
+   "ratio_q4_c2": 1.002,
+   "ratio_q4_c4": 0.998
+  }
+ },
+ "solo_invariance": {
+  "job": "orndec-solo (--gpu-functional, spark)",
+  "new_12slot_equals_new_1slot": [
+   true,
+   true,
+   true,
+   true
+  ],
+  "old_1slot_equals_new_1slot": [
+   true,
+   true,
+   true,
+   true
+  ],
+  "old_12slot_equals_new_1slot": [
+   false,
+   false,
+   false,
+   false
+  ]
+ },
+ "vllm_v0_33_0_nvfp4_spark_b": {
+  "c1": 77.8,
+  "c2": 116.9,
+  "c4": 178.6,
+  "decode8k": 75.3,
+  "prefill8k": 7507,
+  "source": "../m35-nv4p-orn/README.md"
+ },
+ "llama_cpp_v0_6_0_q4_k_m_spark": {
+  "c1": 71.0,
+  "c2": 100.5,
+  "c4": 135.0,
+  "source": "../m35-ornith-35b/README.md section 5"
+ }
+}

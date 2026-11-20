@@ -42,6 +42,10 @@ struct ComponentNumericalEvidence {
   std::span<const format::Encoding> encodings;
   std::span<const NumericalEvidenceScope> scope;
   std::span<const std::uint64_t> rows{};
+  // With `rows` empty, an owner-scoped record: it grants steps of 1 to
+  // rows_per_owner x min(slots, owners) rows (x the stage's streams when
+  // stream_rows, x the row parameter when named) at any slot count, since
+  // its changes are row-local (AdmittedNumerics, ORN-DEC).
   std::uint64_t rows_per_owner = 0;
   std::uint32_t owners = 0;
   bool stream_rows = false;

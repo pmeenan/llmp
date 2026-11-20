@@ -926,9 +926,17 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                                          instance.def->kind, binding.role, tensor->format.encoding,
                                          device))
                     continue;
-                  if (evidence.rows.empty() &&
-                      (envelope.slots == 0 || envelope.slots > evidence.owners))
+                  // An owner-scoped record grants the rows it measured
+                  // (rows_per_owner times its owners, times the row
+                  // parameter), at any slot count: its changes are row-local
+                  // (each row's arithmetic is the same however a step's rows
+                  // split among owners), so a wider server takes them in
+                  // every step within those rows and the exact path past
+                  // them (ORN-DEC: a 12-slot Ornith NVFP4 server ran its
+                  // solo steps without them, 0.85x of the 1-slot decode).
+                  if (evidence.rows.empty() && (envelope.slots == 0 || evidence.owners == 0))
                     continue;
+                  const std::uint32_t owners = std::min(envelope.slots, evidence.owners);
                   auto digest = NumericalDigest(evidence.digest);
                   if (!digest) {
                     invalid = true;
@@ -941,7 +949,7 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                             ? instance.params.Int(evidence.row_parameter)
                             : 1;
                     if (param_rows <= 0 ||
-                        __builtin_mul_overflow(rows, std::uint64_t{envelope.slots}, &rows) ||
+                        __builtin_mul_overflow(rows, std::uint64_t{owners}, &rows) ||
                         (evidence.stream_rows &&
                          __builtin_mul_overflow(rows, std::uint64_t{instance.stage.streams},
                                                 &rows)) ||

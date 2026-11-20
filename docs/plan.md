@@ -1098,8 +1098,10 @@ D1, D2 and T9 landed; details in the audit above):
       (NV4P-ORN, 2026-11-20; W8A8 default accepted by the owner (2026-11-20)): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
       against 7,507 tok/s); against the BF16 truth W8A8 is farther than W8A16 (98 against 81 hard,
       PPL +3.26% against +1.65%; both inside F2q's bounds), and vLLM agreement still fails (71/79/84
-      hard against 65); decode C1/C2/C4 are 0.89x/0.84x/0.72x of vLLM's (slot-count overhead: the 12-slot
-      C1 cell is 11% under the 1-slot decode). Open: those decode cells, the depth set; MTP head (blk.40) not imported (P2d); C1-C12, swap and long context unrun.
+      hard against 65); decode C1/C2/C4 were 0.89x/0.84x/0.72x of vLLM's, now 1.05x/1.04x/0.94x
+      (ORN-DEC, 2026-11-20: a server with more slots than an owner-scoped numerical record's owners
+      lost the record's grants, so 12-slot steps ran the exact MoE path; 1.19x/1.24x/1.30x, Q4_K_M unchanged,
+      [report](experiments/m35-orn-dec/README.md)). Open: C4's remaining 6% (lead: `llmp.moe.gemv` per token-expert pair at 4 tokens against vLLM's grouped MoE, unprofiled); the depth set; MTP head (blk.40) not imported (P2d); C1-C12, swap and long context unrun.
 - [ ] **Muse/F3 leftovers**: the transformers dialect cannot type a prefixed
       layer-type key (`text_config.layer_types`; `source_mapping.cc`); Muse
       NVFP4/EXL3 C1-C12, swap, long context unrun. *fill1:* the dialect reads

@@ -1788,6 +1788,22 @@ rows on the GB10.
   decode attention runs one launch per row (+9.2 ms a step at C4 with its combine and stores) and
   the host's step gap grows 3.3 ms. [Report](experiments/m35-f11-2d/README.md).
 
+### Owner-scoped numerical grants at any slot count — 2026-11-20 (ORN-DEC)
+
+Ornith NVFP4's 12-slot C1 decode ran 15% under the 1-slot one (70.3 against 83.0 tok/s, prefill 1.85x
+slower), Q4_K_M not at all. Counter: the startup's `max_missing_numerical_qualifications`, 0 at one slot,
+40 at twelve. `AdmittedNumerics` dropped an owner-scoped evidence record (four owners' 4,096-row chunks)
+whole when the server had more slots, so every step lost the `moe_experts` fusion (`llmp.moe.gemv` at
+decode, the grouped CUTLASS GEMM in prefill; nsys: 3.0 against 5.7 ms of routed experts a step) and the
+other ModelOpt grants. Such a record now grants its measured rows (`rows_per_owner x min(slots, owners)`)
+at any slot count; its changes are row-local.
+
+- **Result (spark, 3 rounds, disjoint ranges):** NVFP4 C1/C2/C4 1.185x/1.236x/1.302x (81.7/122.1/167.4
+  tok/s, 1.05x/1.04x/0.94x of vLLM v0.33.0); 8K decode/prefill and Q4_K_M within old's spread; 12-slot
+  solo outputs equal to 1-slot ones (old: all four differed). [Report](experiments/m35-orn-dec/README.md).
+- **Lesson:** a slot-count-dependent speed gap on one format is a numerics-admission question first; read
+  the startup plan report's qualification counts before profiling.
+
 ### NVFP4 dp4a decode products over int8 and FP4 activations — 2026-11-19 (XM8c, built, not selected)
 
 The XM8 census found NVFP4 decode products at 2-8 rows paying F32 activation loads and FMAs per row.

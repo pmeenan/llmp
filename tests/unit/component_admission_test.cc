@@ -739,6 +739,38 @@ TEST(ComponentAdmissionModelOptTest, ServingNumericsUseOwnedFactsAndPayerInstead
   EXPECT_FALSE(bind(token));
 }
 
+// ORN-DEC: an owner-scoped record (four owners' 4,096-row chunks) grants its
+// measured rows at any slot count. A twelve-slot server keeps the four-slot
+// grants (it lost every one, so its solo steps ran the exact paths); a
+// two-slot server's grants are its own two owners' rows.
+TEST(ComponentAdmissionModelOptTest, OwnerScopedNumericsGrantTheirMeasuredRowsAtAnySlotCount) {
+  const auto fixture = llmp::test_support::qwen38::NativeModelOpt();
+  const auto origins = llmp::test_support::qwen38::ModelOptOrigins();
+  auto payer = std::make_shared<NumericalOwner>();
+  const llmp::kernels::StepBackend table{.device = NumericalDevice(),
+                                         .construction_funder = NumericalFunder(payer)};
+  const auto bind = [&](std::uint32_t slots) {
+    return rt::AdmittedNumerics(fixture.model, fixture.source, origins, fixture.model.Digest(),
+                                {.context = 8192, .slots = slots}, 0, table);
+  };
+  const auto four = bind(4), twelve = bind(12), two = bind(2);
+  ASSERT_TRUE(four && *four && twelve && *twelve && two && *two);
+  EXPECT_EQ((*twelve)->entries().size(), (*four)->entries().size());
+  EXPECT_EQ((*twelve)->digest(), (*four)->digest());
+  EXPECT_GT(std::ranges::count((*twelve)->entries(),
+                               llmp::planner::NumericalChange::kNvfp4ExpertIntermediates,
+                               &llmp::planner::NumericalQualification::change),
+            0);
+  ASSERT_EQ((*two)->entries().size(), (*four)->entries().size());
+  for (std::size_t i = 0; i < (*four)->entries().size(); ++i) {
+    const auto& wide = (*four)->entries()[i];
+    const auto& narrow = (*two)->entries()[i];
+    EXPECT_EQ(narrow.change, wide.change);
+    EXPECT_EQ(narrow.min_rows, 1U);
+    EXPECT_EQ(narrow.max_rows * 2, wide.max_rows);
+  }
+}
+
 TEST_F(ComponentAdmissionTest, NativeNumericalContractsUseActualEncodingAcrossContainers) {
   auto fixture = llmp::test_support::qwen38::NativeModelOpt();
   FixturePreprocessing(fixture.model, fixture.source);

@@ -1,0 +1,25 @@
+{
+  "slice": "ORN-DEC",
+  "written": "2026-11-20, before any arm of the gate below was run (after diagnostics d1/d2 only)",
+  "change": "component_admission.cc: owner-scoped numerical evidence grants its measured rows (rows_per_owner x min(slots, owners) x row parameter) at any slot count, instead of being dropped when the server has more slots than the record's owners",
+  "arms": {
+    "old": "refbuild of main 4fdb2bc7 (llmp-runtime)",
+    "new": "this tree's spark-native llmp-runtime"
+  },
+  "host": "spark (--gpu), page cache dropped for the artifact before each server start, arm order alternated per round, 3 rounds",
+  "cells": {
+    "nvfp4": "Ornith NVFP4 e50b5176: batch C1/C2/C4 (12 slots, context 4,096, 1,024-ID prompts, 128 tokens); 8K speed (1 slot, context 40,960) prefill and decode",
+    "q4km": "Ornith Q4_K_M 0c39b91b: batch C1/C2/C4 (12 slots, context 4,096)"
+  },
+  "bounds": {
+    "win": "a cell the change acts on (NVFP4 batch cells) wins if new median >= 1.05x old median, or new min > old max over 3 rounds",
+    "no_regression": "every other cell: new median >= old min less old's range (old's own spread); a cell outside that is a failed gate",
+    "quality": "the 12-slot server's solo greedy tokens (bench solo_tokens) equal the 1-slot server's for all 4 prompts on the new runtime (the numerics the NV4P-ORN quality gate scored at one slot); the batch greedy rule as bench.py reports it, compared against old's"
+  },
+  "decision_tree": {
+    "all pass": "land; record per-cell numbers against vLLM v0.33.0 (README NV4P-ORN table)",
+    "NVFP4 cells win, another cell regresses": "do not land as is; find the regression's cause (per-op diff), fix in the shared piece, rerun the gate",
+    "no NVFP4 win": "the diagnosis is wrong; do not land; hand back with the per-op diff",
+    "solo tokens differ between 1-slot and 12-slot servers": "the slot count still changes numerics; investigate before landing"
+  }
+}
