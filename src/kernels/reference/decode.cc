@@ -718,13 +718,13 @@ std::expected<void, std::string> StoreStateRow(format::Encoding encoding,
                                                std::span<const double> source,
                                                std::span<double> destination) {
   if ((encoding != Encoding::kQ8_0 && encoding != Encoding::kQ4_0) || source.empty() ||
-      source.size() > 512 || source.size() % 32 != 0 || destination.size() != source.size())
+      source.size() > 1024 || source.size() % 32 != 0 || destination.size() != source.size())
     return std::unexpected(
-        "reference state row requires whole Q8_0 or Q4_0 blocks, at most 512 values");
+        "reference state row requires whole Q8_0 or Q4_0 blocks, at most 1024 values");
   // block_q8_0 is 34 bytes per 32 values, block_q4_0 18.
   const std::size_t block_bytes = encoding == Encoding::kQ8_0 ? 34 : 18;
-  std::array<float, 512> values{};
-  std::array<std::byte, 544> bytes{};
+  std::array<float, 1024> values{};  // MLA's 576-wide latent cell, 18 blocks
+  std::array<std::byte, 1088> bytes{};
   for (std::size_t i = 0; i < source.size(); ++i) values[i] = static_cast<float>(source[i]);
   const auto shape = format::ShapeOf(std::array<std::uint64_t, 2>{source.size(), 1});
   if (!shape) return std::unexpected("invalid reference state row shape");

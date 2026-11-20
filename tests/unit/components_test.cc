@@ -5455,11 +5455,9 @@ TEST(ComponentsTest, MlaQueryTemperatureWithoutLengthIsRefused) {
       << error;
 }
 
-// The latent cache has no quantized-KV implementation (F5: its step fails
-// planning at a convert the planner refuses): a valid latent geometry with
-// kv_encoding q8_0 is refused at instance validation, the configuration-time
-// check ApplyKvCacheEncoding runs, not when a step is first planned.
-TEST(ComponentsTest, MlaLatentQ80KvIsRefusedAtConfiguration) {
+// The latent cache serves Q8_0 cells (GLM-F5): they decode to F16 beside
+// the tensor-core MLA kernel, and the state contract carries Q8_0 cells.
+TEST(ComponentsTest, MlaLatentQ80KvAcceptsQ8Cells) {
   // Q8_0-valid geometry: latent K 32 + 32 and V 32, expanded heads 64 and 32 wide.
   const auto mla = [](bool latent) {
     return C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)),
@@ -5468,10 +5466,11 @@ TEST(ComponentsTest, MlaLatentQ80KvIsRefusedAtConfiguration) {
                                P("kv_encoding", N("q8_0")), P("split_kv_b", ParamValue(latent))});
   };
   auto latent = MakeInstance(mla(true), kFacts, Site::kLayer, 0, 1);
-  ASSERT_FALSE(latent.has_value());
-  EXPECT_NE(latent.error().find("not implemented for the latent cache"), std::string::npos)
-      << latent.error();
-  // The expanded cache keeps its own geometry rules (MlaQ80InvalidGeometryRejected).
+  ASSERT_TRUE(latent.has_value()) << latent.error();
+  const auto contract = latent->def->state(*latent);
+  ASSERT_EQ(contract.tensors.size(), 1U);
+  EXPECT_EQ(contract.tensors[0].encoding, Encoding::kQ8_0);
+  EXPECT_EQ(contract.tensors[0].cell_bytes, 2 * 34U);  // 64 values: two blocks of 34 bytes
   auto expanded = MakeInstance(mla(false), kFacts, Site::kLayer, 0, 1);
   EXPECT_TRUE(expanded.has_value()) << expanded.error();
 }

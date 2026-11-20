@@ -1,0 +1,15 @@
+{
+  "format": "llmp-glm-f5-quant-prereg/1",
+  "name": "GLM-4.7-Flash Q4_K_M and MXFP4_MOE teacher-forced logits, native vs llama.cpp v0.6.0",
+  "written": "2026-11-20, before any reference or native run on these two files",
+  "checkpoints": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d, GLM-4.7-Flash-Q4_K_M.gguf and GLM-4.7-Flash-MXFP4_MOE.gguf (hashes in the README)",
+  "inputs": "the F5 Q8_0 gate's IDs (same tokenizer), prompts-short.json (1,024 IDs) and prompts-depth.json (9,216), reference image and v0.6.0 pin of ../m35-glm-4-7-flash/prereg.json",
+  "rule": "Exactly F5's: per quant and phase, llama.cpp scores five geometries (8-, 64-, 512- and 2,048-row batches flash on; 512 flash off); over the 20 ordered pairs, max_hard = max(1, 3 x worst hard), max_abs_ppl = max(2.0, 2 x worst |PPL change|), max_mean_abs_nll = ceil(1.25 x worst mean |dNLL|, 3 decimals); bounds-QUANT-PHASE.json written by quant-gate.sh bounds before the first native run, never edited. Native (512-row chunks, F16 K/V, one slot) is compared with all five geometries and must pass all.",
+  "speed": "C1 prefill and decode at 8K and 32K against llama.cpp on the same Spark (2 repeats after a warmup, engines alternated), the coarse D-085 check (more than 10% slower fails and becomes an open item with the per-op diff); recorded, not re-derived",
+  "decision_tree": {
+    "pass": "record the numbers; the quant is a served row of model-support",
+    "fail_quality": "debug per op against llama.cpp (never loosen a bound); unresolved: the row stays an open plan item with the numbers",
+    "fail_speed": "record the cell, find the per-op gap against llama.cpp's kernel choice, open item with the diff"
+  },
+  "not_in_this_slice": "C1-C12 batching, the 202K long context, memory ratio, swap and contamination checks are the Q8_0 row's (docs/experiments/m35-glm-4-7-flash); they share the quant-independent plan except for the expert and projection products, and stay open for these two files"
+}

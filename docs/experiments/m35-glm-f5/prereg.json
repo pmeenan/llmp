@@ -1,0 +1,20 @@
+{
+  "format": "llmp-glm-f5-prereg/1",
+  "name": "GLM-F5: kv_cache_encoding = \"q8_0\" on GLM-4.7-Flash Q8_0 (latent MLA cache) against llama.cpp's F16-K/V truth, bounded by llama.cpp's own Q8_0-K/V cost",
+  "written": "2026-11-20, before any Q8_0-KV reference or native run of this slice",
+  "change_under_test": "attention.mla's latent cache stores Q8_0 cells (18 blocks of 32 for the 576-wide K cell; V is its first 512 values); attention reads them through llmp.kv_decode.f16 (a transient F16 decode of the read cells) into ggml.flash_attn_ext.mma_mla, upstream's need_f16_K path; no Q8_0 kernel exists at D576/512",
+  "truth": "T = the F5 governing reference dump reference-PHASE.jsonl (llama.cpp v0.6.0, pinned image, 512-row batches, flash attention on, F16 K/V), $LLMP_QG_DATA/qg",
+  "same_format_reference": "R_g = llama.cpp v0.6.0, same image and IDs, type_k = type_v = q8_0, flash attention on, batch = ubatch = g in {512, 64, 2048}",
+  "native": {
+    "N8": "llmp-runtime from this tree, [models.glm47] kv_cache_encoding = \"q8_0\", 512-row chunks, one slot",
+    "N16": "same build, key absent (F16): the native cost baseline"
+  },
+  "metrics": "tools/reference/logits.py compare of X against T: hard mismatches h (0.5-nat rule), mean |dNLL| a, signed PPL change p in percent",
+  "bounds_rule": "As KVQ4's: max_hard = max_g h(R_g) + the F5 F16 bound (3 short, see bounds-depth.json for depth); max_mean_abs_nll_diff = max_g a(R_g) + the F5 F16 bound, rounded up to 3 decimals; max_ppl_increase_pct one-sided = max_g p(R_g) + the F5 F16 max_abs_ppl_delta_pct. Written by gate.sh bounds from the R_g compares only, before the first N8 run, never edited.",
+  "decision_tree": {
+    "pass": "N8 within every bound in both phases: q8_0 KV is supported on GLM's latent cache as a per-alias mode (off by default); record its speed against N16",
+    "fail": "diagnose against R_g per op (cache store codec vs the reference EncodeRows, the decode, the plan's kernels); a defect is fixed, never a loosened bound; unfixable in this slice: kv_cache_encoding q8_0 refuses again at configuration for the latent cache with the measured numbers in the README and the plan item stays open",
+    "reference_fails_to_run": "a geometry llama.cpp cannot run with Q8_0 K/V is dropped from g with the error recorded; if none runs, the truth for q8_0 is native F16 vs a CPU double reference of the store/decode, and that is recorded as the weaker gate"
+  },
+  "speed": "Not gated as a speed feature (a quality-for-memory mode off by default); one coarse C1 decode and one 8K prefill reading of N8 against N16 are recorded, with the cache bytes per token (612 against 1,152 bytes a token)."
+}

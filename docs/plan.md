@@ -1087,13 +1087,16 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **Norm fold per role**: make `components::FoldTensors` /
       `ValidateFoldReceipts` flag-aware so Muse folds only flagged norms and
       drops the per-step `1 + w` nodes.
-- [ ] **GLM/F5**: q8_0 KV cache refuses at planning ("casts a dense tensor to a
-      dense encoding", node 51): fix or refuse clearly; `trailing_layers_key` on a
-      GGUF without NextN refuses its own last block (`normalize.cc`); router-id
-      export from the engine; archive a GLM-4.7-Flash K-quant and MXFP4_MOE.
-      *fill1:* trailing key on `DeepSeek2Mapping` (F5's refusal did not reproduce;
-      `GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk`); MLA latent q8_0 KV
-      refuses at configuration. Open: router-id export, archives, q8_0 KV itself.
+- [ ] **GLM/F5**: *GLM-F5 (2026-11-20, [report](experiments/m35-glm-f5/README.md)):* q8_0 KV
+      now serves on MLA's latent cache (Q8_0 cells decode to F16 beside `ggml.flash_attn_ext.mma_mla`,
+      upstream's `need_f16_K` path); gated on quality against llama.cpp's F16-KV truth within
+      llama.cpp's own q8_0-KV cost (N8 passes, both phases); Q4_K_M and MXFP4_MOE archived
+      (`unsloth/GLM-4.7-Flash-GGUF@0d32489e`), imported and passing teacher-forced scores against
+      llama.cpp v0.6.0 (10 of 10 comparisons each). *fill1:* trailing key on `DeepSeek2Mapping`
+      (`GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk`). Open: router-id export (a
+      step output through StepGraph, planner and engine: not small), 202K-context q8_0 run,
+      q8_0 decode speed against llama.cpp's q8_0 (own cost: decode 0.90x/0.73x of F16 KV at 8K/32K), MXFP4_MOE prefill 0.82x/0.86x of llama.cpp at 8K/32K (per-op diff; Q4_K_M is within D-085), the quants' C1-C12, long-context, memory and
+      swap rows, and their approvals pins.
 - [ ] **Ornith/F2**: NVFP4 qualified on quality (F2q) and re-imported with W8A8 and F32 norms
       (NV4P-ORN, 2026-11-20; W8A8 default accepted by the owner (2026-11-20)): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
       against 7,507 tok/s); against the BF16 truth W8A8 is farther than W8A16 (98 against 81 hard,

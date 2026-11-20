@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "GLM-F5 q8_0 KV, glm, phase short, from llama.cpp's own Q8_0 K/V cost against its F16 truth (prereg.json's rule over R2048, R512, R64): worst hard 1, worst mean |dNLL| 0.07979, worst signed PPL change -0.1259%; plus the family's F16 bounds (hard 3, mean |dNLL| 0.086, |PPL change| 2.0%). Written before any native q8_0 run.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 4,
+  "max_ppl_increase_pct": 1.8741,
+  "max_mean_abs_nll_diff": 0.166
+ }
+}

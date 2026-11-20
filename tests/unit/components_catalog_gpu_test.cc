@@ -289,6 +289,7 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false,
   std::mt19937 rng(77);
   std::uniform_real_distribution<float> u(-1.0F, 1.0F);
   RefIO io{.instance = &*in};
+  io.store_row = &ref::StoreStateRow;
   io.weights.resize(in->def->roles.size());
   io.weight_shapes.resize(in->def->roles.size());
   std::vector<std::vector<std::byte>> encoded(in->def->roles.size());
@@ -1264,47 +1265,52 @@ TEST(ComponentsCatalogGpuTest, MlaExpandedAndAbsorbedPrefillMatchFp64AtProductio
                             Geometry{"576/512", 20, 512, 64, 192, 256, true}}) {
     for (const MlaPrefill form : {MlaPrefill::kAbsorbed, MlaPrefill::kExpanded}) {
       for (const bool depth : {false, true}) {
-        SCOPED_TRACE(std::format("{} {} {}", g.name,
-                                 form == MlaPrefill::kExpanded ? "expanded" : "absorbed",
-                                 depth ? "depth" : "start"));
-        CatalogTokenCase tc;
-        tc.label = "mla-mha";
-        tc.ref = MakeRef(
-            "attention.mla", 1,
-            {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(g.heads)),
-             P("q_lora_rank", I(64)), P("kv_lora_rank", I(g.kv_lora)), P("qk_nope_dim", I(g.nope)),
-             P("qk_rope_dim", I(g.rope)), P("v_dim", I(g.v)), P("rope_base", R(10000.0)),
-             P("split_kv_b", B(g.split)), P("cache", N("latent"))});
-        tc.stage = {.width = 64, .context = 4096};
-        tc.inputs = {.mla_prefill = form};
-        tc.cells = {1024};
-        tc.shape = {.segments = {depth ? Seg(0, 512, 512, 1024, 512) : Seg(0, 512, 0, 512, 512)}};
-        tc.random_state = depth;
-        tc.tolerance = form == MlaPrefill::kExpanded ? 4e-3 : 2e-2;
-        tc.state_tolerance = 2e-2;
-        auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
-        ASSERT_TRUE(in.has_value()) << in.error();
-        const auto shapes = in->def->shapes(*in);
-        ASSERT_TRUE(shapes.has_value());
-        tc.formats.assign(in->def->roles.size(), ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
-        for (const RoleShape& r : *shapes) {
-          const bool q8 = g.split && r.rank == 3;  // k_b and v_b
-          tc.formats[r.role] = MakeRoleFormat(r, q8 ? Encoding::kQ8_0 : Encoding::kF32, 0);
-        }
-        std::vector<std::string> implementations;
-        RunCatalogTokenGpuCase(tc, false, &implementations);
-        const auto uses = [&](std::string_view name) {
-          return std::ranges::any_of(implementations,
-                                     [&](const std::string& i) { return i == name; });
-        };
-        if (form == MlaPrefill::kAbsorbed) {
-          EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_mla"));
-        } else {
-          EXPECT_FALSE(uses("ggml.flash_attn_ext.mma_mla"));
-          // A fused multi-head kernel: GGML's group-one MMA, or the FA2 port
-          // where its measured band picks it (XM2).
-          EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_common") ||
-                      uses("llmp.flash_attn_ext.fa2"));
+        // F16 cells, then (absorbed only: a Q8_0 cache never expands) Q8_0 cells
+        // decoded to F16 beside the same kernel (GLM-F5).
+        for (const bool q8_kv : {false, true}) {
+          if (q8_kv && form == MlaPrefill::kExpanded) continue;
+          SCOPED_TRACE(std::format("{} {} {} {}", g.name,
+                                   form == MlaPrefill::kExpanded ? "expanded" : "absorbed",
+                                   depth ? "depth" : "start", q8_kv ? "q8_0 kv" : "f16 kv"));
+          CatalogTokenCase tc;
+          tc.label = "mla-mha";
+          tc.ref =
+              MakeRef("attention.mla", 1,
+                      {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(g.heads)),
+                       P("q_lora_rank", I(64)), P("kv_lora_rank", I(g.kv_lora)),
+                       P("qk_nope_dim", I(g.nope)), P("qk_rope_dim", I(g.rope)), P("v_dim", I(g.v)),
+                       P("rope_base", R(10000.0)), P("split_kv_b", B(g.split)),
+                       P("cache", N("latent")), P("kv_encoding", N(q8_kv ? "q8_0" : "f16"))});
+          tc.stage = {.width = 64, .context = 4096};
+          tc.inputs = {.mla_prefill = form};
+          tc.cells = {1024};
+          tc.shape = {.segments = {depth ? Seg(0, 512, 512, 1024, 512) : Seg(0, 512, 0, 512, 512)}};
+          tc.random_state = depth;
+          tc.tolerance = form == MlaPrefill::kExpanded ? 4e-3 : 2e-2;
+          tc.state_tolerance = 2e-2;
+          auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+          ASSERT_TRUE(in.has_value()) << in.error();
+          const auto shapes = in->def->shapes(*in);
+          ASSERT_TRUE(shapes.has_value());
+          tc.formats.assign(in->def->roles.size(), ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
+          for (const RoleShape& r : *shapes) {
+            const bool q8 = g.split && r.rank == 3;  // k_b and v_b
+            tc.formats[r.role] = MakeRoleFormat(r, q8 ? Encoding::kQ8_0 : Encoding::kF32, 0);
+          }
+          std::vector<std::string> implementations;
+          RunCatalogTokenGpuCase(tc, false, &implementations);
+          const auto uses = [&](std::string_view name) {
+            return std::ranges::any_of(implementations,
+                                       [&](const std::string& i) { return i == name; });
+          };
+          if (form == MlaPrefill::kAbsorbed) {
+            EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_mla"));
+          } else {
+            EXPECT_FALSE(uses("ggml.flash_attn_ext.mma_mla"));
+            // A fused multi-head kernel: GGML's group-one MMA, or the FA2 port
+            // where its measured band picks it (XM2).
+            EXPECT_TRUE(uses("ggml.flash_attn_ext.mma_common") || uses("llmp.flash_attn_ext.fa2"));
+          }
         }
       }
     }

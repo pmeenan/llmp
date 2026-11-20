@@ -378,14 +378,6 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     if (!k_cells || !v_cells) {
       return std::unexpected("attention.mla: invalid KV cache geometry for latent cache");
     }
-    // A latent-cache step with Q8_0 cells fails planning (F5, GLM-4.7-Flash:
-    // the planner refuses a convert node that casts a dense tensor to a dense
-    // encoding), so it is refused here, at configuration, instead.
-    if (enc == format::Encoding::kQ8_0) {
-      return std::unexpected(
-          "attention.mla: quantized KV (kv_encoding q8_0) is not implemented for the latent "
-          "cache; use f16");
-    }
   } else {
     const auto k_head_cells = model::CellBytes(enc, d.qk_dim());
     const auto v_head_cells = model::CellBytes(enc, d.v_dim);
@@ -979,13 +971,25 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         continue;
       }
       const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
-      const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), kd, 1, read);
-      const auto cache_desc = b.tensor(f.State(s, 0));
-      const auto cell_bytes_opt = model::CellBytes(kv_enc, kd);
-      base::Check(cell_bytes_opt.has_value(), "cell bytes validated in Shapes");
-      const std::uint64_t cell_stride = *cell_bytes_opt;
-      const std::uint64_t unit = ir::UnitBytes(cache_desc.format);
-      const std::uint64_t per = ir::UnitElements(cache_desc.format);
+      // Q8_0 cells decode into a transient F16 tensor first (D-108; upstream's
+      // need_f16_K conversion for its tensor-core MLA kernel, no kernel reads
+      // Q8_0 latents at D576/512); the values are the first vd of each cell.
+      const bool quantized = kv_enc == format::Encoding::kQ8_0;
+      ir::TensorId latents = f.State(s, 0);
+      if (quantized) {
+        format::TensorFormat cell_format = b.tensor(latents).format;
+        cell_format.shape = Shape({kd, 1, read});
+        latents = b.Convert(b.View(latents, cell_format.shape, ir::NaturalStrides(cell_format), 0),
+                            format::Encoding::kF16);
+      }
+      const ir::TensorId keys =
+          quantized ? b.Permute(latents, {0, 2, 1, 3}) : EmitKvCacheView(b, latents, kd, 1, read);
+      const std::uint64_t h16 = 2;
+      const std::uint64_t unit = quantized ? h16 : ir::UnitBytes(b.tensor(latents).format);
+      const std::uint64_t per = quantized ? 1 : ir::UnitElements(b.tensor(latents).format);
+      const std::uint64_t cell_stride =
+          quantized ? kd * h16 : model::CellBytes(kv_enc, kd).value_or(0);
+      base::Check(cell_stride != 0, "cell bytes validated in Shapes");
       const std::uint64_t head_stride = unit * (vd / per);
       const std::array<std::uint64_t, format::kMaxDims> v_nb{
           unit,
@@ -994,7 +998,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           cell_stride * read,
       };
       const format::Shape v_shape = Shape({vd, 1, read, 1});
-      const ir::TensorId values = b.Permute(b.View(f.State(s, 0), v_shape, v_nb, 0), {0, 2, 1, 3});
+      const ir::TensorId values = b.Permute(b.View(latents, v_shape, v_nb, 0), {0, 2, 1, 3});
       ir::TensorId att = EmitSegmentAttention(b, queries, keys, values, *mask, {}, attn_params, vd,
                                               d.heads, seg.rows);
       if (any_expanded) att = project_latent(att, seg.rows);
