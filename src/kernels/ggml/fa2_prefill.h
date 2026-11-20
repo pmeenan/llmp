@@ -7,8 +7,10 @@
 // any pattern or none, optional per-head F32 sinks, F32 output. A pre-pass
 // classifies each (query tile, key tile) of the mask as hidden (every value
 // -inf: skipped, as FA2 skips causal and sliding-window blocks), open (every
-// value 0: no mask read) or mixed (the mask's values added to the scores), so
-// causal, sliding, chunked and block masks skip what they hide.
+// value 0: no mask read), a band (0 or -inf by diagonal: a causal or window
+// edge, applied by arithmetic as FA2 masks) or mixed (the mask's values added
+// to the scores), so causal, sliding, chunked and block masks skip what they
+// hide.
 // Plain C++ interface: the kernels' unit includes CUTLASS's CuTe and nothing
 // of GGML, and this header nothing of either.
 
@@ -23,19 +25,22 @@ typedef struct CUstream_st* cudaStream_t;
 namespace llmp::kernels::ggml::fa2 {
 
 struct Args {
-  const float* q = nullptr;         // [rows][heads][d] at the strides below, in floats
-  const void* k = nullptr;          // F16 [cells][kv_heads][d]
-  const void* v = nullptr;          // F16 [cells][kv_heads][d]
-  const void* mask = nullptr;       // F16 [rows][cells] or null (every cell visible)
-  const float* sinks = nullptr;     // [heads] or null
-  float* o = nullptr;               // [rows][heads][d]
-  std::uint8_t* classes = nullptr;  // scratch: TileClassBytes, when there is a mask
+  const float* q = nullptr;          // [rows][heads][d] at the strides below, in floats
+  const void* k = nullptr;           // F16 [cells][kv_heads][d]
+  const void* v = nullptr;           // F16 [cells][kv_heads][d]
+  const void* mask = nullptr;        // F16 [rows][cells] or null (every cell visible)
+  const float* sinks = nullptr;      // [heads] or null
+  float* o = nullptr;                // [rows][heads][d]
+  std::uint32_t* classes = nullptr;  // scratch: TileClassBytes, when there is a mask
   std::int64_t q_row = 0, q_head = 0;
   std::int64_t k_row = 0, k_head = 0, v_row = 0, v_head = 0;
   std::int64_t mask_row = 0;
   std::int64_t o_row = 0, o_head = 0;
   int rows = 0, cells = 0, heads = 0, kv_heads = 0;
   float scale = 0;
+  // `classes` already holds this mask's classification at this tile geometry
+  // (an earlier launch on the same mask wrote it): the pre-pass is skipped.
+  bool classes_ready = false;
 };
 
 // The compiled tile geometry for head size `d` on a device of compute
@@ -49,7 +54,7 @@ struct Tile {
 };
 Tile TileFor(int d, int cc);
 
-// Scratch the mask classification needs (one byte a tile pair).
+// Scratch the mask classification needs (one word a tile pair).
 std::size_t TileClassBytes(const Tile& tile, int rows, int cells);
 
 // Raises the kernel's dynamic shared memory limit on the current device.

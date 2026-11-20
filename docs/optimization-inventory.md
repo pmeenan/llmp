@@ -1905,6 +1905,18 @@ The port reaches 80-85% of vLLM's own FA2 on the same shapes (the classification
 mask reads are part of the rest). End to end: Mistral Small 4 MXFP4 1.23x at 3,144 and 7,680 tokens; gpt-oss-120b 1.46x at 3,144 (an unaligned chunk: the relaxation and the port) and 1.01x at 8,192; Qwen3.8-27B 1.02x / 1.005x; Gemma 4 26B-A4B and Muse Glimmer 30B unchanged (0.995-1.00, inside main's run range).
 [Report](experiments/m35-xm2/README.md)
 
+### FA2 port: the per-kernel diff against vLLM's FA2 — 2026-11-19 (XM2b)
+
+Upstream FA2 built by our SDK runs as vLLM's binary (92 TFLOP/s at D128 by 8 on GB10), so the
+port's gap was its own: no `--use_fast_math` (FA2's flag; IEEE `exp2f` in the softmax), mask code
+live in every step, causal/window edges read from the F16 mask. Fixed by FA2's flags, FA2's
+unmasked steps for open tiles (and a no-mask instance), a pre-pass that recognizes band tiles
+(0/-inf by diagonal, masked by FA2's `apply_mask_local`) and half2 / shared-memory mixed reads
+where occupancy allows: D128 by 8 72 -> 80.5 (open 78 -> 88), D64 by 8 84 -> 90.5 on GB10, sm_86
+D64 55.6 -> 65.7, SWA 128 up to 2x. Limits: a shared-memory mask stage that halves D64's or
+D96's two blocks a multiprocessor costs 7%; the per-layer classification is 4-8% at 8K (30% on
+SWA). Bands re-screened to 128-row chunks. [m35-xm2b](experiments/m35-xm2b/README.md).
+
 ### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
 
 `attention.gdn`'s `state_encoding = "f16"` (per-alias `recurrent_state_encoding`) stores the

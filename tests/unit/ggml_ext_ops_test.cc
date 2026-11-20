@@ -3611,17 +3611,21 @@ TEST_F(GgmlExtOpsTest, GemmaLocalAttentionRefusesOverflowingTotalIterationsBefor
 // over the F16 K and V: head sizes 64, 96, 128 and 256, GQA ratios 1, 2, 6 and 8,
 // masks of every kind the kernel classifies (causal at an offset, a sliding
 // window that hides whole key tiles, a block mask with finite non-zero biases,
-// none), per-head sinks, query rows that end inside a tile, rows with nothing
-// visible (zero, or the sink's zero contribution), and Q and K/V read through
-// strided (head-interleaved) views.
+// chunked causal attention whose 0/-inf tiles are not one diagonal band (XM2b:
+// they must stay mixed), none), per-head sinks, query rows that end inside a tile, rows with
+// nothing visible (zero, or the sink's zero contribution), and Q and K/V read through strided
+// (head-interleaved) views.
 TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
-  enum class Mask { kCausal, kWindow, kBlock, kNone, kEmptyRows, kGap, kHiddenTile };
+  enum class Mask { kCausal, kWindow, kBlock, kNone, kEmptyRows, kGap, kHiddenTile, kChunked };
   struct Case {
     std::int64_t head, heads, kv_heads, rows, cells;
     Mask mask;
     bool sinks;
   };
-  const std::array<Case, 15> cases = {{
+  const std::array<Case, 18> cases = {{
+      {64, 8, 1, 300, 640, Mask::kChunked, false},
+      {128, 8, 2, 300, 640, Mask::kChunked, true},
+      {256, 6, 1, 200, 512, Mask::kChunked, false},
       // Whole key tiles hidden between visible ones (cells 128-383), and whole
       // query tiles with nothing visible (rows 0-127: the kernel's zero exit).
       {128, 8, 1, 300, 768, Mask::kGap, true},
@@ -3682,6 +3686,9 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
             break;
           case Mask::kHiddenTile:
             visible = r >= 128 && c <= pos;
+            break;
+          case Mask::kChunked:  // chunks of 96 cells: the left edge steps within a tile
+            visible = c <= pos && c / 96 == pos / 96;
             break;
         }
         maskf[n((r * t.cells) + c)] = visible ? value : -std::numeric_limits<float>::infinity();

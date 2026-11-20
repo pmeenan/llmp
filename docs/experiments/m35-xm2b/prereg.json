@@ -1,0 +1,19 @@
+{
+  "slice": "XM2b",
+  "written": "2026-11-19, after the kernel screens (README.md sections 2-3) and before any end-to-end run",
+  "kernel_bands": "A (device, head, ratio) cell enters Fa2BandMinRows from the fewest rows at which every measured chunk (128, 256, 1,024, 4,096 rows) was at least 1.05x GGML's selected kernel in both screen runs (medians of 7 GB10 / 5 sm_86 samples); confirmed on served shapes (shapes-confirm.txt, two runs a device).",
+  "quality": "Fa2PrefillMatchesTheReference against an FP64 reference over the F16 K/V within kFlashAttnNmse (5e-4), on GB10 and sm_86, with chunked 0/-inf masks that must stay mixed. Band tiles mask by arithmetic exactly where the mask is 0 (same values as adding the mask); fast-math exp2 is FA2's own build. Touched families' models tests run; family Q-gates only if a models test fails.",
+  "end_to_end": {
+    "families": ["llama70 (Llama 3.3 70B, D128 by 8: newly in band at 4,096-row chunks on GB10)", "qwen27 (Qwen3.8-27B, D256 by 6)", "gemma26 (Gemma 4 26B-A4B, D256 local by 2)", "gptoss (gpt-oss-120b, D64 by 8, sinks, SWA 128)", "mistral4 (Mistral Small 4, expanded MLA D128 group one)"],
+    "protocol": "../m35-xm2/speed.sh: the refbuild of main's tip against this tree, A B B A ordering, fresh one-slot server and dropped page cache each run, 3 alternated runs an arm (3 repeats a run), 8,192-token prompts (Mistral: 7,680, its cap), prefill tok/s.",
+    "bounds": {
+      "win": "median >= 1.05x main and ranges disjoint: a win; between main's median and 1.05x with no regression beyond main's run-to-run range: a paper cut (the kernel's own gain is >= 1.05x, owner 2026-11-16).",
+      "fail": "a family's median below main's minimum: its band cell is withdrawn (Fa2BandMinRows 0 there) and the family re-run."
+    }
+  },
+  "decision_tree": [
+    "kernel test fails on either GPU: fix before any end-to-end run",
+    "a family regresses: withdraw its band cell, re-run that family, record both",
+    "all pass: land the bands as measured"
+  ]
+}

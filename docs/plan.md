@@ -226,12 +226,17 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       sm_86 (group one 4-6.5x, D256 grouped 1.45-1.7x, windows to 4.5x, gpt-oss D64
       1.10-1.24x on GB10); both MLA-MHA2 items are closed (FA2 takes any row count;
       grouped MMA plans take 32-padded masks). End to end at 8K: Mistral Small 4 MXFP4 1.23x at 3,144 and 7,680 tokens; gpt-oss-120b 1.46x at 3,144 (an unaligned chunk: the relaxation and the port) and 1.01x at 8,192; Qwen3.8-27B 1.02x / 1.005x; Gemma 4 26B-A4B and Muse Glimmer 30B unchanged (0.995-1.00, inside main's run range).
-      Open: the port reaches 80-85% of vLLM's FA2 (a per-step mask summary instead of the
-      per-layer classification, and the mixed-tile mask reads); D128 grouped by 4/8 stays
-      on GGML (0.93-1.03x) and D64 grouped on sm_86 (0.87-0.97x): an FA2 GQA-packed tile;
-      bands for unmeasured ratios (D256 by 3/4, D64 by 16, D128 by 5-7) and chunks below
-      256 rows; FlashInfer (faster than FA2 at D128 on GB10, 92-96 TFLOP/s) as the next
-      comparator.
+      **XM2b (2026-11-19; [report](experiments/m35-xm2b/README.md))**: per-kernel diff
+      against vLLM's FA2 (which packs no GQA heads for prompts): FA2's `--use_fast_math`,
+      FA2's unmasked steps for open tiles, causal/window edges as band tiles masked by
+      FA2's `apply_mask_local`, vectorized mixed-tile reads; the port goes 72 -> 80.5
+      TFLOP/s at D128 by 8 (FA2 91), D64 sm_86 55.6 -> 65.7. Bands re-screened (D128 by 3,
+      4/8 at 4,096-row chunks on GB10, D64 by 8/16, D256 by 3/4, from 128 rows).
+      End to end (3f19b3e4 vs this tree, n=9, 8K prefill): Llama 3.3 70B NVFP4 1.034x
+      (disjoint ranges), gpt-oss 1.009x, Qwen3.8-27B 1.003x, Gemma 4 26B 1.003x, Mistral
+      Small 4 1.010x; no regression. Open: a classification shared by a
+      step's layers (4-8% of the attention, 30% on SWA 128); D128 grouped on sm_86 and
+      D256 (76-82 vs 88); FlashInfer as the next comparator.
       Found beside XM2 and closed by TD1 (2026-11-19): four `GgmlExtOps` tests failed on the
       workstation RTX 3080 Ti (sm_86) because they asserted GB10 device policy (D2R
       selection, the vector D256 selector from Ada, a 48-SM split) as invariants; they now

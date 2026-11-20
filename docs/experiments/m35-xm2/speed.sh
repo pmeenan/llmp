@@ -20,13 +20,13 @@ case "$family" in
   mistral4) art=017caadcbf5c75b47c012fb2bec03438ce5bfa1855b46197766d27bcc8736689 ids=$data/m35-f8/ids1/ids.i32 ;;
   gemma26) art=8e1aed2b63d8dde0a4ae9a8ccb4c911f702110d648bc7d254c1faf9c8ef905c8 ids=$data/m35-f16/ids2/ids.i32 ;;
   muse) art=c2a6a9a385b46e215b8bc56c3553913ee7ac860451728864389dc41643d626d5 ids=$data/m35-xm2/ids-muse/ids.i32 ;;
-  llama70) art=951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a ids=$data/m35-f7e/ids/ids.i32 ;;
+  llama70) art=75ad562e7cbd14ec089b8401e1c83b8f076accea76e42b7d9f49e9eef80f493a ids=$data/m35-xm2/ids-llama70nv4/ids.i32 ;;
   *) echo "unknown family $family" >&2; exit 2 ;;
 esac
 export LLMP_QG_STORE="$data/artifacts" LLMP_QG_ALIAS="$family" F1_CHUNK=0
 xm2="$repo/build/spark-native/src/runtime/llmp-runtime"
 i=0
-for arm in main xm2 xm2 main; do
+for arm in ${ARMS:-main xm2 xm2 main}; do
   i=$((i + 1))
   python3 "$here/../m35-f8-mistral-small-4/dropcache.py" "$LLMP_QG_STORE/$art" > /dev/null
   runtime="$main"; [[ "$arm" == xm2 ]] && runtime="$xm2"

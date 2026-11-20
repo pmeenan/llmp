@@ -543,8 +543,8 @@ receipts; no whole-container redistribution clearance follows from this audit.
 kernel as vLLM 0.33 builds it (vllm-project/flash-attention
 `9cd61de38763d712bb6ce56e2a02cc2bf718c89f`, `csrc/flash_attn/src/flash_fwd_kernel.h`
 `compute_attn_1rowblock` and the tile choices of `flash_fwd_launch_template.h`);
-`fa2_kernel_traits.h`, `fa2_utils.h`, `fa2_softmax.h` and `fa2_namespace_config.h`
-keep its traits, CuTe GEMM and softmax headers with the edits
+`fa2_kernel_traits.h`, `fa2_utils.h`, `fa2_softmax.h`, `fa2_mask.h` (XM2b) and
+`fa2_namespace_config.h` keep its traits, CuTe GEMM, softmax and local-mask headers with the edits
 `src/kernels/ggml/fa2_source.json` lists (archive, file and LICENSE SHA-256s).
 License: BSD-3-Clause ("Copyright (c) 2022, the respective contributors, as shown
 by the AUTHORS file"), category implementation, tier core (D-091: permissive);

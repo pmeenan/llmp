@@ -156,7 +156,10 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_ggml_fa2 PRIVATE llmp_cutlass_headers)
   set_target_properties(llmp_ggml_fa2 PROPERTIES CUDA_ARCHITECTURES "${architectures}"
                                                  CUDA_STANDARD 20)
-  target_compile_options(llmp_ggml_fa2 PRIVATE --expt-relaxed-constexpr)
+  # FA2's own device flags (vllm-project/flash-attention CMakeLists.txt
+  # VLLM_FA_GPU_FLAGS): --use_fast_math maps the softmax's exp2f to the bare
+  # MUFU.EX2 the kernel was tuned with (XM2b).
+  target_compile_options(llmp_ggml_fa2 PRIVATE --expt-relaxed-constexpr --use_fast_math)
   target_link_libraries(llmp_ggml_objects
                         PUBLIC llmp_ggml_tensors llmp_ggml_cuda llmp_ggml_support llmp_device_memory
                                llmp_cublas llmp_cublaslt llmp_execution llmp_ds4_d2r llmp_ds4_hca
@@ -244,7 +247,7 @@ if(LLMP_CUDA)
                    tensors.cc tensors.h validate.cc validate.h validate_ext.cc validate_ext.h
                    validate_util.h shared_q8.h
                    fa2_prefill.h fa2_prefill.cu fa2_prefill_kernels.cu fa2_kernel_traits.h fa2_utils.h
-                   fa2_softmax.h fa2_namespace_config.h fa2_source.json fa2_source.json.license)
+                   fa2_softmax.h fa2_mask.h fa2_namespace_config.h fa2_source.json fa2_source.json.license)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")
   foreach(name IN LISTS present)

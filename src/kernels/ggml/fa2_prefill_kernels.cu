@@ -31,6 +31,7 @@
 
 #define FLASH_NAMESPACE llmp_fa2
 #include "kernels/ggml/fa2_kernel_traits.h"
+#include "kernels/ggml/fa2_mask.h"
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fa2_softmax.h"
 #include "kernels/ggml/fa2_utils.h"
@@ -40,46 +41,136 @@ namespace {
 
 using Args = llmp::kernels::ggml::fa2::Args;
 
-enum : std::uint8_t { kHidden = 0, kOpen = 1, kMixed = 2 };
+// A (query tile, key tile)'s class, one word a pair: the class in the low
+// byte; a band's lowest and highest visible diagonal (column - row within the
+// tile, -127..127) as signed bytes above it.
+enum : std::uint8_t { kHidden = 0, kOpen = 1, kMixed = 2, kBand = 3 };
 
+constexpr std::uint32_t BandEntry(int lo, int hi) {
+  return kBand | (static_cast<std::uint32_t>(static_cast<std::uint8_t>(lo)) << 8U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(hi)) << 16U);
+}
+
+// Classifies each tile pair of the mask: hidden (every value -inf), open
+// (every value 0), a band (every value 0 or -inf, the zeros exactly the cells
+// whose diagonal c - r lies in [lo, hi]: a causal or sliding-window edge,
+// which the attention applies by arithmetic, as FA2's own masking does), or
+// mixed (anything else: its values are read and added).
 template <int kBlockM, int kBlockN>
 __global__ void __launch_bounds__(256)
     ClassifyTiles(const half* __restrict__ mask, std::int64_t mask_row, int rows, int n_blocks,
-                  std::uint8_t* __restrict__ classes) {
+                  std::uint32_t* __restrict__ classes) {
+  static_assert(kBlockM <= 128 && kBlockN <= 128, "diagonals fit a signed byte");
   const int nb = blockIdx.x;
   const int mb = blockIdx.y;
   const int r_end = min(kBlockM, rows - mb * kBlockM);
   constexpr int kVectors = kBlockN / 8;
   int finite = 0;
   int zero = 1;
+  int general = 0;  // a value neither 0 nor -inf
+  int lo = kBlockN;
+  int hi = -kBlockM;
   const half* base = mask + static_cast<std::int64_t>(mb) * kBlockM * mask_row + nb * kBlockN;
-  for (int i = threadIdx.x; i < r_end * kVectors; i += blockDim.x) {
+  const auto values = [&](int i, float (&f)[8]) {
     const int r = i / kVectors;
     const int c = (i % kVectors) * 8;
     const uint4 raw = *reinterpret_cast<const uint4*>(base + r * mask_row + c);
     const half2* h = reinterpret_cast<const half2*>(&raw);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float2 f = __half22float2(h[j]);
-      finite |= static_cast<int>(isfinite(f.x)) | static_cast<int>(isfinite(f.y));
-      zero &= static_cast<int>(f.x == 0.0f && f.y == 0.0f);
+      const float2 v = __half22float2(h[j]);
+      f[2 * j] = v.x;
+      f[2 * j + 1] = v.y;
     }
+    return c - r;  // the first value's diagonal
+  };
+  for (int i = threadIdx.x; i < r_end * kVectors; i += blockDim.x) {
+    float f[8];
+    const int d = values(i, f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const bool is_zero = f[j] == 0.0f;
+      finite |= static_cast<int>(isfinite(f[j]));
+      zero &= static_cast<int>(is_zero);
+      general |= static_cast<int>(!is_zero && f[j] != -INFINITY);
+      if (is_zero) {
+        lo = min(lo, d + j);
+        hi = max(hi, d + j);
+      }
+    }
+  }
+  __shared__ int s_lo;
+  __shared__ int s_hi;
+  if (threadIdx.x == 0) {
+    s_lo = kBlockN;
+    s_hi = -kBlockM;
   }
   finite = __syncthreads_or(finite);
   zero = __syncthreads_and(zero);
+  general = __syncthreads_or(general);
+  if (finite == 0 || zero != 0 || general != 0) {
+    if (threadIdx.x == 0) {
+      classes[static_cast<std::int64_t>(mb) * n_blocks + nb] =
+          finite == 0 ? kHidden : (zero != 0 ? kOpen : kMixed);
+    }
+    return;
+  }
+  atomicMin(&s_lo, lo);
+  atomicMax(&s_hi, hi);
+  __syncthreads();
+  lo = s_lo;
+  hi = s_hi;
+  // Zeros and -inf only: a band if no -inf lies on a diagonal inside [lo, hi]
+  // (the tile is in cache from the pass above).
+  int hole = 0;
+  for (int i = threadIdx.x; i < r_end * kVectors; i += blockDim.x) {
+    float f[8];
+    const int d = values(i, f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      hole |= static_cast<int>(f[j] != 0.0f && d + j >= lo && d + j <= hi);
+  }
+  hole = __syncthreads_or(hole);
   if (threadIdx.x == 0) {
-    classes[static_cast<std::int64_t>(mb) * n_blocks + nb] =
-        finite == 0 ? kHidden : (zero != 0 ? kOpen : kMixed);
+    classes[static_cast<std::int64_t>(mb) * n_blocks + nb] = hole != 0 ? kMixed : BandEntry(lo, hi);
   }
 }
 
+// Shared memory a multiprocessor holds on the devices the bands cover (sm_86
+// and GB10's sm_121: 100 KiB, 1 KiB of it reserved a resident block). Another
+// device entering the bands should query cudaDevAttrMaxSharedMemoryPerMultiprocessor.
+constexpr int kSmemPerSm = 100 * 1024;
+constexpr int kSmemReservedPerBlock = 1024;
+constexpr int BlocksPerSm(int bytes) { return kSmemPerSm / (bytes + kSmemReservedPerBlock); }
+
+// The staged mask tile's bytes beyond FA2's own shared memory: 128-row tiles
+// whose blocks a multiprocessor holds stay as many with it (D128: one either
+// way); elsewhere (D64's and D96's two blocks) the mask is read from global
+// memory, into registers before the product on 64-row tiles.
 template <typename KT>
+constexpr int MaskSmemBytes() {
+  constexpr int bytes = KT::kBlockM * (KT::kBlockN + 8) * static_cast<int>(sizeof(half));
+  return KT::kBlockM == 128 && BlocksPerSm(KT::kSmemSize + bytes) == BlocksPerSm(KT::kSmemSize)
+             ? bytes
+             : 0;
+}
+
+template <typename KT>
+constexpr int SmemBytes() {
+  return KT::kSmemSize + MaskSmemBytes<KT>();
+}
+
+// kMasked false: a node without a mask (every cell visible), its instance
+// free of the mask paths' code and live values.
+template <typename KT, bool kMasked>
 __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__ Args p) {
   using Element = typename KT::Element;
   constexpr int kBlockM = KT::kBlockM;
   constexpr int kBlockN = KT::kBlockN;
   constexpr int kHeadDim = KT::kHeadDim;
   constexpr int kNThreads = KT::kNThreads;
+  constexpr bool kMaskSmem = MaskSmemBytes<KT>() != 0;
+  constexpr int kMaskStride = kBlockN + 8;
 
   extern __shared__ char smem_[];
   const int tidx = threadIdx.x;
@@ -87,9 +178,11 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
   const int m_block = gridDim.x - 1 - blockIdx.x;
   const int bidh = blockIdx.y;
   const int n_blocks = p.cells / kBlockN;
-  const std::uint8_t* cls =
-      p.classes != nullptr ? p.classes + static_cast<std::int64_t>(m_block) * n_blocks : nullptr;
-  const auto hidden = [&](int n) { return cls != nullptr && cls[n] == kHidden; };
+  const std::uint32_t* cls = kMasked && p.classes != nullptr
+                                 ? p.classes + static_cast<std::int64_t>(m_block) * n_blocks
+                                 : nullptr;
+  const auto klass = [&](int n) { return cls != nullptr ? cls[n] & 0xFFU : kOpen; };
+  const auto hidden = [&](int n) { return klass(n) == kHidden; };
 
   float* o = p.o + bidh * p.o_head;
   const int row0 = m_block * kBlockM;
@@ -118,20 +211,6 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
   Tensor sV = make_tensor(sK.data() + size(sK), typename KT::SmemLayoutKV{});
   Tensor sVt = make_tensor(sV.data(), typename KT::SmemLayoutVtransposed{});
   Tensor sVtNoSwizzle = make_tensor(sV.data().get(), typename KT::SmemLayoutVtransposedNoSwizzle{});
-
-  // Q: F32 rows rounded to F16 into the swizzled tile; rows past the end are zero.
-  {
-    const float* q = p.q + bidh * p.q_head;
-    for (int i = tidx; i < kBlockM * (kHeadDim / 2); i += kNThreads) {
-      const int m = i / (kHeadDim / 2);
-      const int d = 2 * (i % (kHeadDim / 2));
-      const int row = row0 + m;
-      const float2 value = row < p.rows ? *reinterpret_cast<const float2*>(q + row * p.q_row + d)
-                                        : make_float2(0.0f, 0.0f);
-      sQ(m, d) = Element(value.x);
-      sQ(m, d + 1) = Element(value.y);
-    }
-  }
 
   const int kv_head = bidh / (p.heads / p.kv_heads);
   Tensor mK = make_tensor(
@@ -171,17 +250,69 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
   Tensor caccS = make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{});
   Tensor taccScS = thr_mma.partition_C(caccS);
 
+  // 128-row tiles stage a mixed tile's mask in shared memory, copied with
+  // its K tile (one cp.async group) and read conflict-free (rows padded by 8
+  // halves); 64-row tiles read it into registers (below).
+  const half* mask = static_cast<const half*>(p.mask);
+  half* s_mask = reinterpret_cast<half*>(smem_ + KT::kSmemSize);
+  const auto stage_mask = [&](int tile_n) {
+    if constexpr (kMaskSmem) {
+      if (klass(tile_n) != kMixed) return;
+      constexpr int kChunks = kBlockN / 8;  // 16-byte copies a row
+      const half* src = mask + tile_n * kBlockN;
+#pragma unroll
+      for (int i = tidx; i < kBlockM * kChunks; i += kNThreads) {
+        const int r = i / kChunks;
+        const int c = (i % kChunks) * 8;
+        if (row0 + r < p.rows) {
+          const auto dst =
+              static_cast<unsigned>(__cvta_generic_to_shared(s_mask + r * kMaskStride + c));
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst),
+                       "l"(src + static_cast<std::int64_t>(row0 + r) * p.mask_row + c));
+        }
+      }
+    }
+  };
   FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
       gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+  stage_mask(n);
   cute::cp_async_fence();
+
+  // Q: F32 rows rounded to F16 into the swizzled tile; rows past the end are zero.
+  // Converted while the first K tile (and its mask) copies in.
+  // Eight values a thread a step: FA2's swizzle keeps each aligned run of 8
+  // columns contiguous (one 16-byte store), as its own 128-bit Q copies need.
+  {
+    const float* q = p.q + bidh * p.q_head;
+    static_assert(kHeadDim % 8 == 0);
+#pragma unroll 4
+    for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
+      const int m = i / (kHeadDim / 8);
+      const int d = 8 * (i % (kHeadDim / 8));
+      const int row = row0 + m;
+      float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 hi = lo;
+      if (row < p.rows) {
+        const auto* src = reinterpret_cast<const float4*>(q + row * p.q_row + d);
+        lo = src[0];
+        hi = src[1];
+      }
+      const half2 packed[4] = {__floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
+                               __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
+      *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
+    }
+  }
 
   FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
   const float inv_scale = 1.0f / p.scale;
   const float scale_log2 = p.scale * static_cast<float>(M_LOG2E);
-  const half* mask = static_cast<const half*>(p.mask);
 
+  // One key tile. kEdge: the first tile, or a band or mixed one (the mask
+  // applied, Check_inf); otherwise an open tile after the first, FA2's
+  // unmasked steps (no mask code, no -inf check: every score is finite).
   bool first = true;
-  while (true) {
+  const auto step = [&](auto edge) __attribute__((always_inline)) -> int {
+    constexpr bool kEdge = decltype(edge)::value;
     Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
     clear(acc_s);
     FLASH_NAMESPACE::cp_async_wait<0>();
@@ -193,19 +324,59 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
     // loads' latency hides behind it rather than stalling the next K copy.
     int next = n - 1;
     while (next >= 0 && hidden(next)) --next;
-    const bool mixed = cls != nullptr && cls[n] == kMixed;
+    const std::uint32_t entry = kEdge && cls != nullptr ? cls[n] : kOpen;
+    const bool mixed = kEdge && (entry & 0xFFU) == kMixed;
+    const bool band = kEdge && (entry & 0xFFU) == kBand;
+    // A mixed tile's mask values, two adjacent columns a load (the C
+    // fragment's pairs): from the staged shared copy where there is one;
+    // otherwise from global memory, into registers before the product on
+    // 64-row tiles (16 a thread) so their latency hides behind it, after it
+    // on 128-row ones (whose 32 or 64 would spill).
+    constexpr bool kPrefetch = !kMaskSmem && decltype(size(acc_s))::value <= 32;
+    [[maybe_unused]] const half* tile = mask + n * kBlockN;
+    const auto bias_at = [&](int i) {
+      const int r = get<0>(taccScS(i));
+      const int c = get<1>(taccScS(i));
+      if (row0 + r >= p.rows) return __float2half2_rn(0.0f);
+      if constexpr (kMaskSmem) {
+        return *reinterpret_cast<const half2*>(s_mask + r * kMaskStride + c);
+      } else {
+        return *reinterpret_cast<const half2*>(tile + (row0 + r) * p.mask_row + c);
+      }
+    };
+    [[maybe_unused]] half2 bias[kPrefetch ? decltype(size(acc_s))::value / 2 : 1];
+    if constexpr (kPrefetch) {
+      if (mixed) {
+#pragma unroll
+        for (int i = 0; i < size(acc_s); i += 2) bias[i / 2] = bias_at(i);
+      }
+    }
 
     FLASH_NAMESPACE::gemm</*A_in_regs=*/false>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma,
                                                smem_tiled_copy_Q, smem_tiled_copy_K,
                                                smem_thr_copy_Q, smem_thr_copy_K);
+    if (band) {  // visible exactly where lo <= column - row <= hi (the mask's zeros)
+      // FA2's local mask over the tile's own coordinates: as many key as query
+      // positions (no offset), the window lo below and hi above the diagonal.
+      Tensor scores =
+          make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
+      FLASH_NAMESPACE::apply_mask_local</*HasWSLeft=*/true>(
+          scores, 0, kBlockN, (tidx / 32) * 16 + (tidx % 32) / 4, kBlockN, KT::kNWarps * 16,
+          -static_cast<int>(static_cast<std::int8_t>((entry >> 8U) & 0xFFU)),
+          static_cast<int>(static_cast<std::int8_t>((entry >> 16U) & 0xFFU)));
+    }
     if (mixed) {
-      const half* tile = mask + n * kBlockN;
 #pragma unroll
-      for (int i = 0; i < size(acc_s); ++i) {
-        const int row = row0 + get<0>(taccScS(i));
-        const float m =
-            row < p.rows ? __half2float(tile[row * p.mask_row + get<1>(taccScS(i))]) : 0.0f;
-        acc_s(i) += m * inv_scale;
+      for (int i = 0; i < size(acc_s); i += 2) {
+        half2 b;
+        if constexpr (kPrefetch) {
+          b = bias[i / 2];
+        } else {
+          b = bias_at(i);
+        }
+        const float2 m = __half22float2(b);
+        acc_s(i) += m.x * inv_scale;
+        acc_s(i + 1) += m.y * inv_scale;
       }
     }
 
@@ -214,25 +385,34 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
     if (next >= 0) {
       FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
           gmem_tiled_copy_QKV, tKgK(_, _, _, next), tKsK, tKVcKV, tKVpKV);
+      stage_mask(next);
       cute::cp_async_fence();
     }
 
-    if (first) {
-      softmax.template softmax_rescale_o</*Is_first=*/true, /*Check_inf=*/true>(acc_s, acc_o,
-                                                                                scale_log2);
+    if constexpr (kEdge) {
+      if (first) {
+        softmax.template softmax_rescale_o</*Is_first=*/true, /*Check_inf=*/true>(acc_s, acc_o,
+                                                                                  scale_log2);
+      } else {
+        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o,
+                                                                                   scale_log2);
+      }
+      first = false;
     } else {
-      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o,
-                                                                                 scale_log2);
+      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/false>(acc_s, acc_o,
+                                                                                  scale_log2);
     }
-    first = false;
 
     Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
     Tensor tOrP = make_tensor(
         rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename KT::TiledMma>(rP.layout()));
     FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V,
                              smem_thr_copy_V);
-    if (next < 0) break;
-    n = next;
+    return next;
+  };
+  n = step(cute::true_type{});
+  while (n >= 0) {
+    n = klass(n) == kOpen ? step(cute::false_type{}) : step(cute::true_type{});
   }
 
   // Normalize, the sink joining each row's sum; rows with nothing visible and no sink are zero.
@@ -284,13 +464,15 @@ llmp::kernels::ggml::fa2::Tile TileOf() {
   return {.block_m = KT::kBlockM,
           .block_n = KT::kBlockN,
           .threads = KT::kNThreads,
-          .shared_bytes = static_cast<std::size_t>(KT::kSmemSize)};
+          .shared_bytes = static_cast<std::size_t>(SmemBytes<KT>())};
 }
 
 template <typename KT>
 bool Raise() {
-  if (cudaFuncSetAttribute(Forward<KT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           KT::kSmemSize) == cudaSuccess)
+  if (cudaFuncSetAttribute(Forward<KT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           SmemBytes<KT>()) == cudaSuccess &&
+      cudaFuncSetAttribute(Forward<KT, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           SmemBytes<KT>()) == cudaSuccess)
     return true;
   (void)cudaGetLastError();
   return false;
@@ -299,14 +481,18 @@ bool Raise() {
 template <typename KT>
 void Queue(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + KT::kBlockM - 1) / KT::kBlockM;
-  if (args.classes != nullptr) {
+  if (args.classes != nullptr && !args.classes_ready) {
     ClassifyTiles<KT::kBlockM, KT::kBlockN>
         <<<dim3(static_cast<unsigned>(args.cells / KT::kBlockN), static_cast<unsigned>(m_blocks)),
            256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.rows,
                              args.cells / KT::kBlockN, args.classes);
   }
-  Forward<KT><<<dim3(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads)),
-                KT::kNThreads, KT::kSmemSize, stream>>>(args);
+  const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads));
+  if (args.classes != nullptr) {
+    Forward<KT, true><<<grid, KT::kNThreads, SmemBytes<KT>(), stream>>>(args);
+  } else {
+    Forward<KT, false><<<grid, KT::kNThreads, SmemBytes<KT>(), stream>>>(args);
+  }
 }
 
 template <typename F>
@@ -344,7 +530,7 @@ Tile TileFor(int d, int cc) {
 std::size_t TileClassBytes(const Tile& tile, int rows, int cells) {
   if (tile.block_m == 0) return 0;
   return static_cast<std::size_t>((rows + tile.block_m - 1) / tile.block_m) *
-         static_cast<std::size_t>(cells / tile.block_n);
+         static_cast<std::size_t>(cells / tile.block_n) * sizeof(std::uint32_t);
 }
 
 bool Prepare(int d, int cc) {

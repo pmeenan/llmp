@@ -40,10 +40,16 @@
       "adaptation": "its macros verbatim; the upstream usage comment dropped"
     },
     {
+      "upstream": "csrc/flash_attn/src/mask.h",
+      "sha256": "4ea99928f81a7861894a6fbeb9ab127abccce49fdb81fdca0b8e570b3f6f1a22",
+      "llmp": "fa2_mask.h",
+      "adaptation": "apply_mask_local verbatim (XM2b: a band tile's causal or window edge); the rest of the file dropped"
+    },
+    {
       "upstream": "csrc/flash_attn/src/flash_fwd_kernel.h",
       "sha256": "7cd8cf9554237d0324da0a751414a2d8516d6aa0fb7f2d7028fbb2ff06cabb6a",
       "llmp": "fa2_prefill_kernels.cu",
-      "adaptation": "compute_attn_1rowblock (lines 54-503) ported as Forward: F32 Q rounded into the Q tile, the node's mask classified per tile pair (hidden tiles skipped, mixed ones added as mask / scale), sinks in the normalizer, F32 output from the accumulators; no dropout, ALiBi, softcap, split-KV, paging or LSE"
+      "adaptation": "compute_attn_1rowblock (lines 54-503) ported as Forward: F32 Q rounded into the Q tile, the node's mask classified per tile pair (hidden tiles skipped, band tiles masked by diagonal as FA2's local mask, mixed ones added as mask / scale, staged in shared memory where occupancy allows), sinks in the normalizer, F32 output from the accumulators; no dropout, ALiBi, softcap, split-KV, paging or LSE"
     },
     {
       "upstream": "csrc/flash_attn/src/flash_fwd_launch_template.h",

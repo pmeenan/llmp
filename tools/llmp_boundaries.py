@@ -201,6 +201,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         384: "largest measured row count of the 64-row tile's half-SM grid band (XM5)",
         896: "seven 128-row tiles, below the measured swizzle-2 band (XM5)",
     },
+    "src/kernels/ggml/fa2_prefill_kernels.cu": {102400: "100 KiB of shared memory a multiprocessor on sm_86 and sm_121 (the bands' devices), for the mask stage's occupancy check"},
     # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
     # infinities, the order-preserving sign flip, and codebook constants that
     # a format or an upstream decoder defines. They are not dimensions; the

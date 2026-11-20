@@ -43,38 +43,60 @@ std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* no
 }
 
 // Where the FA2 prefill measured faster than the GGML kernel lowering would
-// otherwise take (docs/experiments/m35-xm2/README.md section 2, the kernel
-// tables), by device, head size, query heads a KV head and rows (from
-// kFlashAttnFa2MinRows, the shortest measured chunk). Each band is at least
-// 1.05x on every measured shape it covers; everything else keeps GGML's.
-// Only measured (head, ratio, rows) cells enter; an unmeasured ratio or a
-// shorter chunk keeps GGML's kernel even where the port likely wins.
-bool Fa2MeasuredBand(int cc, const ggml_tensor* node) {
-  const std::int64_t head = node->src[0]->ne[0];
-  const std::int64_t ratio = node->src[0]->ne[2] / node->src[1]->ne[2];
-  const std::int64_t rows = node->src[0]->ne[1];
+// otherwise take (docs/experiments/m35-xm2b/README.md, the band screen: two
+// runs of 128, 256, 1,024 and 4,096 rows a (head, ratio) cell, causal over
+// 2,048 cells of history), by device, head size, query heads a KV head and
+// rows: the fewest rows from which every measured chunk was at least 1.05x in
+// both runs. 0 keeps GGML's kernel: an unmeasured ratio or device, or a cell
+// that never cleared 1.05x. Below 128 rows (unmeasured) GGML's kernels stay.
+std::int64_t Fa2BandMinRows(int cc, std::int64_t head, std::int64_t ratio) {
+  struct Cell {
+    std::int64_t head, ratio, gb10, sm86;  // the first in-band rows, 0 never
+  };
+  static constexpr Cell kCells[] = {
+      // D64: GB10 1.06-3.2x from 128 rows; sm_86 ratio 1 from 1,024 (1.6x),
+      // 8 only at 4,096 (1.10x; 1.03-1.05x below), 16 never (1.03-1.09x).
+      {64, 1, 128, 1024},
+      {64, 8, 128, 4096},
+      {64, 16, 128, 0},
+      // D96 (Phi-3.5): ratio 1 from 256 (GB10 1.26-3.3x) or 1,024 (sm_86 1.7-1.9x);
+      // ratio 4 from 128 (1.4-4.3x).
+      {96, 1, 256, 1024},
+      {96, 4, 128, 128},
+      // D128: ratios GGML runs group-one at (1, 2, 5-7) 1.16-4.0x on GB10 from
+      // 128 rows; sm_86 from 1,024 (1), 256 (2) or 128 (5-7). Ratio 3 (GGML's
+      // 4-column tile) 1.31-1.83x on GB10, from 1,024 on sm_86 (1.00x at 256).
+      // Grouped by 4 or 8: 1.10-1.17x on GB10 at 4,096 rows, 1.02-1.06x at
+      // 256-1,024; never on sm_86 (0.98-1.06x).
+      {128, 1, 128, 1024},
+      {128, 2, 128, 256},
+      {128, 3, 128, 1024},
+      {128, 4, 4096, 0},
+      {128, 5, 128, 128},
+      {128, 6, 128, 128},
+      {128, 7, 128, 128},
+      {128, 8, 4096, 0},
+      // D256: ratio 1 (GLM's expanded MLA) from 128 on GB10 (1.24-5.8x), 1,024
+      // on sm_86; ratios 2, 3, 4 and 6 from 256 (GB10 1.33-3.35x; sm_86 1.06-1.48x
+      // but ratio 4 1.03-1.12x, never).
+      {256, 1, 128, 1024},
+      {256, 2, 256, 256},
+      {256, 3, 256, 256},
+      {256, 4, 256, 0},
+      {256, 6, 256, 256},
+  };
   const bool gb10 = cc == 121;
-  if (!gb10 && cc != 86) return false;  // unmeasured devices keep GGML's kernels
-  switch (head) {
-    case 64:
-      // Ratio 1: 1.11-1.60x from 1,024 rows (sm_86, GB10); gpt-oss's 8 a KV head:
-      // 1.10-1.24x on GB10 from 1,024 rows (0.93x at 256), 0.87-0.97x on sm_86.
-      return rows >= 1024 && (ratio == 1 || (gb10 && ratio == 8));
-    case 96:
-      // Phi-3.5's ratio 1 from 256 rows (1.6-6.5x); ratio 4 at 2,048 (1.8x, 3.2x).
-      return ratio == 1 || (ratio == 4 && rows >= 2048);
-    case 128:
-      // Ratio 1 (expanded MLA) from 256 rows (1.9-5.3x); ratio 2 at 2,048 (1.8x, 2.6x).
-      // Grouped by 4 or 8, GGML's grouped tile holds (0.93-1.03x).
-      return ratio == 1 || (ratio == 2 && rows >= 2048);
-    case 256:
-      // Ratio 1 (GLM's expanded MLA) from 256 rows (1.9-6.2x); 2 (Gemma's local
-      // layers) and 6 (Qwen3.8-27B) from 256 rows on GB10 (1.45-4.5x), from
-      // 1,024 on sm_86 (1.02-1.09x at 256).
-      return ratio == 1 || ((ratio == 2 || ratio == 6) && (gb10 || rows >= 1024));
-    default:
-      return false;
+  if (!gb10 && cc != 86) return 0;  // unmeasured devices keep GGML's kernels
+  for (const Cell& cell : kCells) {
+    if (cell.head == head && cell.ratio == ratio) return gb10 ? cell.gb10 : cell.sm86;
   }
+  return 0;
+}
+
+bool Fa2MeasuredBand(int cc, const ggml_tensor* node) {
+  const std::int64_t first =
+      Fa2BandMinRows(cc, node->src[0]->ne[0], node->src[0]->ne[2] / node->src[1]->ne[2]);
+  return first != 0 && node->src[0]->ne[1] >= first;
 }
 
 enum class Fa2Policy { kMeasured, kOff, kOn };
@@ -150,7 +172,7 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     args.mask = mask != nullptr ? mask->data : nullptr;
     args.sinks = node->src[4] != nullptr ? static_cast<const float*>(node->src[4]->data) : nullptr;
     args.o = static_cast<float*>(node->data);
-    args.classes = mask != nullptr ? classes.get() : nullptr;
+    args.classes = mask != nullptr ? reinterpret_cast<std::uint32_t*>(classes.get()) : nullptr;
     args.q_row = static_cast<std::int64_t>(q->nb[1] / sizeof(float));
     args.q_head = static_cast<std::int64_t>(q->nb[2] / sizeof(float));
     args.k_row = static_cast<std::int64_t>(k->nb[1] / sizeof(half));

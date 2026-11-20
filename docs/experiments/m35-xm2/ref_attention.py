@@ -19,6 +19,8 @@ REPEATS = int(sys.argv[2]) if len(sys.argv) > 2 else 9
 
 
 def visible_pairs(rows, cells, window):
+    if window < 0:  # no mask (XM2b): every cell visible, not causal
+        return rows * cells
     off = cells - rows
     total = 0
     for r in range(rows):
@@ -73,12 +75,12 @@ def main():
             def fa2():
                 return flash_attn_varlen_func(
                     q, k, v, rows, cu_q, cells, cu_seqlens_k=cu_k, softmax_scale=scale,
-                    causal=True, window_size=[window - 1, 0] if window > 0 else [-1, -1],
+                    causal=window >= 0, window_size=[window - 1, 0] if window > 0 else [-1, -1],
                     fa_version=2, s_aux=s_aux)
             arms.append(("fa2", fa2))
         def fi():
             return flashinfer.single_prefill_with_kv_cache(
-                q, k, v, causal=True, sm_scale=scale, window_left=window - 1 if window > 0 else -1)
+                q, k, v, causal=window >= 0, sm_scale=scale, window_left=window - 1 if window > 0 else -1)
         if not sinks:
             arms.append(("flashinfer", fi))
         for engine, fn in arms:

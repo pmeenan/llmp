@@ -6,14 +6,13 @@
 // the common-head MMA for D64-D192 and one-group D256, group2 MMA for D256 at
 // two query heads a KV head, the grouped MMA otherwise. Shapes come from a
 // file of lines `name D DV HQ HKV ROWS CELLS WINDOW SINKS`, the chunk's rows
-// ending at the last cell (bottom-right causal), WINDOW 0 for full causal,
-// SINKS 1 for per-head F32 sinks; the mask is an F16 [cells, rows padded to
-// 32] plane as the framework builds it. F32 Q, F16 K/V, F32 accumulation.
-// Median of N samples after two warmups, each after a 512 MiB L2-displacing
-// write; prints `name,llmp,median,min,max,tflops,kernel` where TFLOP/s count
-// only the visible (row, cell) pairs (QK and PV), as ref_attention.py does.
-// Synthetic operands; correctness is the operation tests' job.
-// Usage: llmp_prefill_attention_bench SHAPES [REPEATS]
+// ending at the last cell (bottom-right causal), WINDOW 0 for full causal, -1 for no mask (every
+// cell visible), SINKS 1 for per-head F32 sinks; the mask is an F16 [cells, rows padded to 32]
+// plane as the framework builds it. F32 Q, F16 K/V, F32 accumulation. Median of N samples after two
+// warmups, each after a 512 MiB L2-displacing write; prints
+// `name,llmp,median,min,max,tflops,kernel` where TFLOP/s count only the visible (row, cell) pairs
+// (QK and PV), as ref_attention.py does. Synthetic operands; correctness is the operation tests'
+// job. Usage: llmp_prefill_attention_bench SHAPES [REPEATS]
 
 #include <cuda_runtime.h>
 
@@ -38,6 +37,7 @@
 
 #include "base/bytes.h"
 #include "ggml.h"
+#include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops_ext.h"
@@ -65,7 +65,15 @@ struct Shape {
   bool sinks = false;
 };
 
+// The device's compute capability as major * 10 + minor (fa2_prefill.h).
+int Capability() {
+  cudaDeviceProp prop{};
+  Check(cudaGetDeviceProperties(&prop, 0));
+  return prop.major * 10 + prop.minor;
+}
+
 double VisiblePairs(const Shape& s) {
+  if (s.window < 0) return static_cast<double>(s.rows) * s.cells;  // no mask
   const std::int64_t off = s.cells - s.rows;
   double total = 0;
   for (std::int64_t r = 0; r < s.rows; ++r) {
@@ -127,6 +135,7 @@ class Fixture {
     return tensor;
   }
   kg::LaunchContext& launch() { return *launch_; }
+  cudaStream_t native() const { return native_; }
   // Median, min, max in ms.
   std::array<float, 3> Measure(int repeats, const std::function<bool()>& arm) {
     std::vector<float> samples;
@@ -188,7 +197,9 @@ void Run(Fixture& f, const Shape& s, int repeats) {
     for (int cell = lo; cell < hi; ++cell)
       mask[sz(r, s.cells) + static_cast<std::size_t>(cell)] = 0;
   }
-  auto* m = f.Place(ggml_new_tensor_4d(c, GGML_TYPE_F16, s.cells, mask_rows, 1, 1), Halves(mask));
+  ggml_tensor* m = nullptr;
+  if (s.window >= 0)
+    m = f.Place(ggml_new_tensor_4d(c, GGML_TYPE_F16, s.cells, mask_rows, 1, 1), Halves(mask));
   auto* node =
       f.Place(ggml_flash_attn_ext(c, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(s.d)), 0, 0));
   ggml_prec_set_acc(node, GGML_PREC_F32);
@@ -230,6 +241,43 @@ void Run(Fixture& f, const Shape& s, int repeats) {
     if (u[0] >= 0) {
       std::println("{},fa2-llmp,{:.4f},{:.4f},{:.4f},{:.2f},fa2", s.name, u[0], u[1], u[2],
                    flops / u[0] / 1e9);
+    }
+    // The attention alone, its mask classification computed once beforehand
+    // (XM2b: what a classification shared by a step's layers leaves).
+    if (m != nullptr) {
+      const kg::fa2::Tile tile = kg::fa2::TileFor(s.d, Capability());
+      auto* classes = static_cast<std::uint32_t*>(
+          f.Allocate(std::max<std::size_t>(1, kg::fa2::TileClassBytes(tile, s.rows, s.cells))));
+      kg::fa2::Args a;
+      a.q = static_cast<const float*>(q->data);
+      a.k = k->data;
+      a.v = v->data;
+      a.mask = m->data;
+      a.sinks = node->src[4] != nullptr ? static_cast<const float*>(node->src[4]->data) : nullptr;
+      a.o = static_cast<float*>(node->data);
+      a.classes = classes;
+      a.q_row = static_cast<std::int64_t>(q->nb[1] / sizeof(float));
+      a.q_head = static_cast<std::int64_t>(q->nb[2] / sizeof(float));
+      a.k_row = static_cast<std::int64_t>(k->nb[1] / 2);
+      a.k_head = static_cast<std::int64_t>(k->nb[2] / 2);
+      a.v_row = static_cast<std::int64_t>(v->nb[1] / 2);
+      a.v_head = static_cast<std::int64_t>(v->nb[2] / 2);
+      a.mask_row = static_cast<std::int64_t>(m->nb[1] / 2);
+      a.o_head = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
+      a.o_row = static_cast<std::int64_t>(node->nb[2] / sizeof(float));
+      a.rows = s.rows;
+      a.cells = s.cells;
+      a.heads = s.hq;
+      a.kv_heads = s.hkv;
+      a.scale = 1.0f / std::sqrt(static_cast<float>(s.d));
+      const int cc = Capability();
+      if (!kg::fa2::Launch(a, s.d, cc, f.native())) std::abort();
+      a.classes_ready = true;
+      const auto w = f.Measure(repeats, [&] { return kg::fa2::Launch(a, s.d, cc, f.native()); });
+      if (w[0] >= 0) {
+        std::println("{},fa2-fwd,{:.4f},{:.4f},{:.4f},{:.2f},fa2", s.name, w[0], w[1], w[2],
+                     flops / w[0] / 1e9);
+      }
     }
   } else {
     std::println("{},fa2-llmp,ERR,{}", s.name,

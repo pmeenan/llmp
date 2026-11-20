@@ -376,8 +376,8 @@ std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext
                                                              const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node);
 // Prompt rows below this keep GGML's kernels: the shortest chunk the measured
-// bands cover (FA2's query tiles are 64 or 128 rows).
-inline constexpr std::int64_t kFlashAttnFa2MinRows = 256;
+// bands cover (XM2b's screen; FA2's query tiles are 64 or 128 rows).
+inline constexpr std::int64_t kFlashAttnFa2MinRows = 128;
 // Lowering's choice: the check takes the node and its measured band (or the
 // LLMP_DIAGNOSTIC_FA2_PREFILL arm) selects it.
 bool FlashAttnFa2Selected(const LaunchContext& launch, const ggml_tensor* node);
