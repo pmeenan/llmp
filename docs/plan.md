@@ -1701,6 +1701,28 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Open: NVFP4 (F7f stores declared W4A4 matrices as atoms at import; the re-imported Qwen3.8 27B NVFP4 drops the per-step `SplitScalesToAtoms` XM6's census had measured at about 6.1 ms of a 108 ms C4 step, [report](experiments/m35-xm6/README.md): C4 36.8 -> 40.3 tok/s, 0.898 of vLLM; shared quantization, then the 4-row W4A4 band against
         VectorOuts, then merged gate|up, qkv|z and q|k|v products); EXL3 (the GDN recurrence, 1 ms
         over vLLM's; the norm and F16 conversion before each trellis product; idle time).
+        *NV4P (2026-11-19, [report](experiments/m35-nv4p/README.md)):* the NVFP4 8K prefill gap
+        was the attention and GDN linears, not the W4A4 MLP: NVIDIA's checkpoint is ModelOpt
+        `MIXED_PRECISION`, those linears are per-tensor FP8 with a static `input_scale`, and the
+        importer described them W8A16 (6.0 s of 9.8 s busy). They now declare W8A8 (a D-130
+        amendment, accepted by the owner 2026-11-20) and run FP8P's GEMM, XM4's fusions and XM1's
+        shared quantization; the W4A4 MLP runs a declared FP4 GEMM in the decode module
+        (`llmp.nvfp4.gemm.cutlass`'s bits, the residual fused from 512 rows (the fused GLU measured slower, not selected), one
+        quantization per shared input). Qwen3.8-27B NVFP4 8K prefill 1,793-1,808 tok/s against main
+        864-867 (2.08x, disjoint, `nv4p-final-a`; vLLM 0.536, from 0.254); C1/C2/C4 within main's
+        range (0.885 of vLLM at C4). Quality within F17's vLLM bounds (depth hard 415 of 1,194). Llama 3.3 70B NVFP4:
+        logits byte-identical to main, 8K prefill 1.047x (disjoint, `nv4p-final-b`; a paper cut: `fp4_gemm_add` 1.33-1.36x, prepared q+k+v 1.24-1.55x), decode and C2/C4 within main's range (C1: one round, 5.404, below main's minimum 5.495, its median 5.502 above it). The plain
+        `fp4_gemm`'s screen losses were a biased harness, a float source operand in its CUTLASS
+        epilogue and a slower row-max read in its quantization (fixed: the same GEMM configuration
+        and loads as the incumbent); its quantization stays slower at long inputs, so the
+        self-quantizing forms give way to the CUTLASS GEMM at K >= 16,384 from 256 rows. Open:
+        NVFP4 prefill is about 0.55 of vLLM (GDN, attention and norm kernels, the GLU's F32 round
+        trip), and the per-alias opt-out for
+        W8A8 on ModelOpt FP8 is the existing `fp8_activation_encoding`.
+        - [ ] **NV4P-GLIM** Muse Glimmer 30B NVFP4 (artifact `8d9bd2ca…`) is also ModelOpt
+          `MIXED_PRECISION` with per-tensor FP8 layers; its next re-import switches them to W8A8
+          under the D-130 amendment, and nothing has gated that (NV4P measured Qwen3.8-27B only).
+          Re-import it, gate it against its vLLM bounds, and measure 8K prefill against main.
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs
         the checkpoint's declared W8A8 (`fp8_inputs` at import; input quantized per row and 128-group,
         CUTLASS SM120 blockwise FP8 GEMM, `llmp.decode.fp8_gemm`, GB10 from 32 rows; D-130 amendment,

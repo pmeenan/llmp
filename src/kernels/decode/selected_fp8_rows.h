@@ -11,4 +11,8 @@ namespace llmp::kernels::decode {
 // products.h RunFp8Prepare): one quantization of an input that every
 // prepared_fp8_product of it reads.
 std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp8RowsPrepareSelectedSource();
+// NV4P: prepare_fp4_rows's (Template::kPrepareFp4Rows, products.h
+// RunFp4Prepare), the declared-W4A4 NVFP4 rows every prepared_fp4_product of
+// the input reads.
+std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp4RowsPrepareSelectedSource();
 }  // namespace llmp::kernels::decode

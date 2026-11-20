@@ -69,7 +69,26 @@ __global__ void QuantizeKernel(const float* __restrict__ x, std::uint32_t rows,
   if (lane == 0) scales[static_cast<std::uint64_t>(group) * rows + row] = s;
 }
 
+__global__ void FillScaleGridKernel(const float* __restrict__ scales, std::uint64_t per,
+                                    std::uint64_t first, std::uint32_t grid_rows,
+                                    std::uint32_t grid_cols, float* __restrict__ grid) {
+  const std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i >= static_cast<std::uint64_t>(grid_rows) * grid_cols) return;
+  const std::uint64_t g = i / grid_cols;
+  grid[i] = scales[(first + (g * kGroup)) / per];
+}
+
 }  // namespace
+
+int FillScaleGrid(const float* scales, std::uint64_t per, std::uint64_t first,
+                  std::uint32_t grid_rows, std::uint32_t grid_cols, float* grid, void* stream) {
+  const std::uint64_t n = static_cast<std::uint64_t>(grid_rows) * grid_cols;
+  if (n == 0 || per == 0 || n > 0x7FFFFFFFULL) return static_cast<int>(cudaErrorInvalidValue);
+  FillScaleGridKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0,
+                        static_cast<cudaStream_t>(stream)>>>(scales, per, first, grid_rows,
+                                                             grid_cols, grid);
+  return static_cast<int>(cudaPeekAtLastError());
+}
 
 int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
              void* codes, float* scales, void* stream) {

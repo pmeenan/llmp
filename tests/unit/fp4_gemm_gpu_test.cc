@@ -1,0 +1,635 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// NV4P's declared-W4A4 NVFP4 prefill GEMM in the decode module
+// (kernels/decode/fp4_gemm.h, fp4_quant.cu, products.h RunFp4Gemm), on a
+// GB10 (label `gpu`) and a discrete GPU (`gpu-discrete`, where only the
+// declarations are checked):
+// - RunFp4Gemm writes exactly the bits of llmp.nvfp4.gemm.cutlass (the GGML
+//   module's RunNvfp4Gemm over the same weight in scale atoms), at K 1,024
+//   to 17,408, rows not a multiple of 128, packed and strided inputs, with
+//   exact zeros, subnormals and large magnitudes in the input;
+// - with `up` it writes the bits of the plain form over GGML's own CUDA GLU
+//   output (each of the five GLUs), and with `c` the bits of the product
+//   plus c added in F32 (the graph's separate add: one rounding);
+// - RunFp4Prepare writes one payload whose prepared products are each
+//   product's own bits (with and without a residual), and a slice of a
+//   stacked weight (its own tensor scale) is the projection's product;
+// - it refuses, writing nothing, a slice that is not a whole atom row or
+//   crosses a projection, a misaligned residual, prepared rows with a GLU;
+// - the declarations (fp4_gemm, fp4_glu_gemm, fp4_gemm_add,
+//   prepare_fp4_rows, prepared_fp4_gemm) admit sm_121 only.
+
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <limits>
+#include <memory>
+#include <random>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "base/bytes.h"
+#include "execution/registry.h"
+#include "format/encoding.h"
+#include "format/layout.h"
+#include "format/tensor_format.h"
+#include "ggml.h"
+#include "ir/op.h"
+#include "kernels/decode/fp4_gemm.h"
+#include "kernels/decode/fp8_gemm.h"
+#include "kernels/decode/implementations.h"
+#include "kernels/decode/launch.h"
+#include "kernels/decode/products.h"
+#include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/tensors.h"
+#include "providers/cuda/cuda_device_execution.h"
+#include "providers/device_execution.h"
+
+struct ggml_backend_cuda_context;
+void ggml_cuda_op_swiglu(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
+void ggml_cuda_op_geglu(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
+void ggml_cuda_op_geglu_erf(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
+void ggml_cuda_op_swiglu_clamp(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
+void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context& ctx, ggml_tensor* dst);
+
+namespace {
+
+using llmp::base::Bytes;
+using llmp::format::Encoding;
+using llmp::format::Layout;
+using llmp::kernels::ggml::KernelFailure;
+using llmp::kernels::ggml::LaunchContext;
+using llmp::kernels::ggml::TensorArena;
+using llmp::providers::DeviceExecution;
+using llmp::providers::FenceState;
+using llmp::providers::StreamId;
+namespace decode = llmp::kernels::decode;
+namespace fp4 = llmp::kernels::decode::fp4;
+namespace kg = llmp::kernels::ggml;
+namespace ir = llmp::ir;
+namespace format = llmp::format;
+
+constexpr std::uint64_t kWorkspace = 256ULL << 20U;
+constexpr float kLimit = 7.0F;
+
+int Arch() {
+  int major = 0, minor = 0;
+  EXPECT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  EXPECT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  return (10 * major) + minor;
+}
+
+void Launched(const std::expected<void, KernelFailure>& result, const std::string& what) {
+  EXPECT_TRUE(result.has_value()) << what << ": " << (result ? "" : result.error().detail);
+}
+
+// A declared-W4A4 NVFP4 weight of k x n (stacked projections) in scale
+// atoms: random codes, E4M3 scales of small positive values, one tensor
+// scale a projection.
+struct DeviceWeight {
+  format::TensorFormat format;
+  std::vector<decode::DevicePart> parts;
+  const void* codes = nullptr;
+  const void* atoms = nullptr;
+  const float* tensor_scales = nullptr;
+};
+
+class Fp4GemmTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (Arch() != 121) return;
+    execution_ = std::move(llmp::providers::cuda::OpenDeviceExecution(0).value());
+    stream_ = execution_->CreateStream().value();
+    const std::uint64_t workspace = Allocate(kWorkspace);
+    auto launch = LaunchContext::Create(0, *execution_, stream_,
+                                        {.base = workspace, .size = Bytes(kWorkspace)});
+    ASSERT_TRUE(launch.has_value()) << (launch ? "" : launch.error().detail);
+    launch_ = std::move(*launch);
+    arena_ = std::make_unique<TensorArena>(TensorArena::Create(64).value());
+  }
+  void TearDown() override {
+    if (execution_) {
+      Finish();
+      launch_.reset();
+      ASSERT_TRUE(execution_->DestroyStream(stream_).has_value());
+    }
+    for (void* pointer : device_) EXPECT_EQ(cudaFree(pointer), cudaSuccess);
+  }
+  void Finish() {
+    const auto fence = execution_->Record(stream_).value();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    FenceState state = FenceState::kPending;
+    while ((state = execution_->Query(fence).value()) == FenceState::kPending &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    ASSERT_EQ(state, FenceState::kComplete);
+    ASSERT_TRUE(execution_->Release(fence).has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+  std::uint64_t Allocate(std::size_t bytes) {
+    void* pointer = nullptr;
+    EXPECT_EQ(cudaMalloc(&pointer, std::max<std::size_t>(bytes, 256)), cudaSuccess);
+    device_.push_back(pointer);
+    return reinterpret_cast<std::uintptr_t>(pointer);
+  }
+  template <typename T>
+  T* Upload(const std::vector<T>& data) {
+    auto* p = reinterpret_cast<T*>(Allocate(data.size() * sizeof(T)));
+    EXPECT_EQ(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    return p;
+  }
+  template <typename T>
+  std::vector<T> Get(const void* p, std::size_t count) {
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<T> out(count);
+    EXPECT_EQ(cudaMemcpy(out.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
+    return out;
+  }
+  ggml_tensor* Bound(ggml_tensor* t, const void* address) {
+    TensorArena::Bind(t, reinterpret_cast<std::uintptr_t>(address));
+    return t;
+  }
+
+  DeviceWeight Weight(std::uint64_t k, std::uint64_t n, std::uint64_t stacked, std::mt19937& rng) {
+    DeviceWeight w;
+    w.format = format::TensorFormat{.encoding = Encoding::kNvfp4,
+                                    .layout = Layout::kScaleAtoms,
+                                    .stacked = static_cast<std::uint8_t>(stacked),
+                                    .shape = ir::ShapeOf({k, n})};
+    w.format.params.tensor_scale = true;
+    w.format.params.fp4_inputs = true;
+    const auto parts = format::PartsOf(w.format);
+    EXPECT_TRUE(parts.has_value());
+    for (const auto& e : parts.value().parts()) {
+      std::vector<std::uint8_t> bytes(e.bytes);
+      if (e.role == format::PartRole::kTensorScale) {
+        for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+          const float v = 0.25F * static_cast<float>(1 + (rng() % 8));
+          std::memcpy(bytes.data() + j, &v, 4);
+        }
+      } else if (e.role == format::PartRole::kBlockScales) {
+        for (auto& v : bytes) v = static_cast<std::uint8_t>(0x28 + (rng() % 0x20));  // E4M3
+      } else {
+        for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+      }
+      const auto* address = Upload(bytes);
+      w.parts.push_back({.role = e.role, .address = address, .bytes = e.bytes});
+      if (e.role == format::PartRole::kTensorScale)
+        w.tensor_scales = reinterpret_cast<const float*>(address);
+      else if (e.role == format::PartRole::kBlockScales)
+        w.atoms = address;
+      else
+        w.codes = address;
+    }
+    return w;
+  }
+
+  // llmp.nvfp4.gemm.cutlass (kernels/ggml/llmp_moe.cu RunNvfp4Gemm) over
+  // rows [first, first + n) of the weight.
+  float* GgmlGemm(const DeviceWeight& w, std::uint64_t first, std::uint64_t n, const float* x,
+                  std::uint64_t rows, std::uint64_t x_stride) {
+    const std::uint64_t k = w.format.shape.ne[0];
+    const std::uint64_t per = w.format.shape.ne[1] / w.format.stacked;
+    ggml_context* c = arena_->context();
+    ggml_tensor* xt = ggml_new_tensor_2d(c, GGML_TYPE_F32, static_cast<std::int64_t>(k),
+                                         static_cast<std::int64_t>(rows));
+    xt->nb[1] = x_stride * sizeof(float);
+    xt->nb[2] = xt->nb[3] = xt->nb[1] * rows;
+    Bound(xt, x);
+    ggml_tensor* codes =
+        Bound(ggml_new_tensor_1d(c, GGML_TYPE_I8, static_cast<std::int64_t>(n * (k / 2))),
+              static_cast<const std::uint8_t*>(w.codes) + first * (k / 2));
+    ggml_tensor* scales =
+        Bound(ggml_new_tensor_1d(c, GGML_TYPE_I8,
+                                 static_cast<std::int64_t>(fp4::PaddedRows(n) * (k / 16))),
+              static_cast<const std::uint8_t*>(w.atoms) + first * (k / 16));
+    ggml_tensor* ts = Bound(ggml_new_tensor_1d(c, GGML_TYPE_F32, 1), w.tensor_scales + first / per);
+    ggml_tensor* node = kg::Nvfp4Gemm(c, xt, codes, scales, ts, static_cast<std::int64_t>(n), true);
+    auto* out = reinterpret_cast<float*>(Allocate(n * rows * 4));
+    Bound(node, out);
+    Launched(kg::RunNvfp4Gemm(*launch_, node), "llmp.nvfp4.gemm.cutlass");
+    Finish();
+    return out;
+  }
+
+  float* GgmlGlu(ir::GluKind kind, const float* gate, const float* up, std::int64_t k,
+                 std::int64_t rows) {
+    ggml_context* c = arena_->context();
+    ggml_tensor* g = Bound(ggml_new_tensor_2d(c, GGML_TYPE_F32, k, rows), gate);
+    ggml_tensor* u = Bound(ggml_new_tensor_2d(c, GGML_TYPE_F32, k, rows), up);
+    ggml_tensor* node = nullptr;
+    void (*op)(ggml_backend_cuda_context&, ggml_tensor*) = nullptr;
+    switch (kind) {
+      case ir::GluKind::kSwiGlu:
+        node = ggml_swiglu_split(c, g, u), op = &ggml_cuda_op_swiglu;
+        break;
+      case ir::GluKind::kGeGluTanh:
+        node = ggml_geglu_split(c, g, u), op = &ggml_cuda_op_geglu;
+        break;
+      case ir::GluKind::kGeGluErf:
+        node = ggml_glu_split(c, g, u, GGML_GLU_OP_GEGLU_ERF), op = &ggml_cuda_op_geglu_erf;
+        break;
+      case ir::GluKind::kSwiGluClamp:
+        node = ggml_swiglu_clamp(c, g, u, kLimit), op = &ggml_cuda_op_swiglu_clamp;
+        break;
+      case ir::GluKind::kSwiGluOai:
+        node = ggml_swiglu_oai(c, g, u, ir::kSwiGluOaiAlpha, kLimit), op = &ggml_cuda_op_swiglu_oai;
+        break;
+    }
+    auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
+    Bound(node, out);
+    Launched(launch_->Run(Bytes(0),
+                          [node, op](ggml_backend_cuda_context& context) { op(context, node); }),
+             "GGML's GLU");
+    Finish();
+    return out;
+  }
+
+  static std::vector<float> Values(std::size_t n, std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0F, 3.0F);
+    constexpr std::array<float, 8> kEdges = {0.0F, -0.0F,  1e-40F, -3e-39F,
+                                             9.5F, -12.0F, 80.0F,  -1e4F};
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i)
+      v[i] = i % 61 == 7 ? kEdges.at((i / 61) % kEdges.size()) : normal(rng);
+    return v;
+  }
+
+  std::unique_ptr<DeviceExecution> execution_;
+  StreamId stream_{};
+  std::vector<void*> device_;
+  std::unique_ptr<LaunchContext> launch_;
+  std::unique_ptr<TensorArena> arena_;
+};
+
+constexpr std::array kKinds = {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluErf,
+                               ir::GluKind::kGeGluTanh, ir::GluKind::kSwiGluClamp,
+                               ir::GluKind::kSwiGluOai};
+
+bool BitEqual(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+}
+
+TEST_F(Fp4GemmTest, DeclaredForSm121Only) {
+  const auto all = decode::Implementations();
+  // The GLU form is built, not declared (kFp4AddMinRows: slower from 256 rows).
+  EXPECT_EQ(std::ranges::count(all, "llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms",
+                               &llmp::execution::Implementation::name),
+            0);
+  for (const std::string_view name :
+       {"llmp.decode.fp4_gemm.nvfp4.scale_atoms", "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms",
+        "llmp.decode.prepare_fp4_rows.nvfp4.scale_atoms",
+        "llmp.decode.prepared_fp4_gemm.nvfp4.scale_atoms"}) {
+    SCOPED_TRACE(name);
+    const auto at = std::ranges::find(all, name, &llmp::execution::Implementation::name);
+    ASSERT_EQ(at != all.end(), fp4::Available());
+    if (at == all.end()) continue;
+    const auto& c = *at->capability;
+    EXPECT_EQ(c.device.min_arch, 121U);
+    EXPECT_EQ(c.device.max_arch, 121U);
+    EXPECT_FALSE(c.row_invariant);
+    if (name.find("add") != std::string_view::npos)
+      EXPECT_EQ(c.shape.min_rows, decode::kFp4AddMinRows);
+    const auto arch = static_cast<std::uint32_t>(Arch());
+    EXPECT_EQ(arch >= c.device.min_arch && arch <= c.device.max_arch, arch == 121U)
+        << "admits sm_" << arch;
+  }
+}
+
+// The forms that quantize their own input give way to llmp.nvfp4.gemm.cutlass
+// at an input row of 16,384 or more from 256 rows (the operator screen's
+// long-K losses).
+bool Accepts(std::string_view name, std::uint64_t k, std::uint64_t rows) {
+  const auto all = decode::Implementations();
+
+  const auto at = std::ranges::find(all, name, &llmp::execution::Implementation::name);
+  if (at == all.end()) return false;
+  llmp::execution::OperandFormat w{.operand = 0,
+                                   .encoding = llmp::format::Encoding::kNvfp4,
+                                   .layout = llmp::format::Layout::kScaleAtoms};
+  w.ne = {k, 5120, 1, 1};
+  w.stacked = 1;
+  w.params.tensor_scale = true;
+  w.params.fp4_inputs = true;
+  const std::array operands = {w};
+  const std::array<std::string_view, 1> named{llmp::execution::kDeclaredFp4Inputs};
+  llmp::execution::CapabilityQuery q{
+      .op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+      .operands = operands,
+      .rows = rows,
+      .k = k,
+      .n = 5120,
+      .arch = 121,
+      .features = llmp::execution::kFp4Mma | llmp::execution::kBlockScaledMma};
+  q.policy.options = std::span<const std::string_view>(named);
+  return at->capability->accepts(q);
+}
+
+TEST_F(Fp4GemmTest, LongInputsFromRowsGiveWayToTheGgmlGemm) {
+  const auto accepts = [](std::string_view name, std::uint64_t k, std::uint64_t rows) {
+    return Accepts(name, k, rows);
+  };
+  if (!fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  constexpr std::string_view kPlain = "llmp.decode.fp4_gemm.nvfp4.scale_atoms";
+  EXPECT_TRUE(accepts(kPlain, 8192, 8192));
+  EXPECT_TRUE(accepts(kPlain, 17408, 255));
+  EXPECT_FALSE(accepts(kPlain, 17408, 256));
+  EXPECT_FALSE(accepts(kPlain, 28672, 8192));
+  // The residual form gives way alike (it declares from kFp4AddMinRows rows).
+  constexpr std::string_view kAdd = "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms";
+  EXPECT_TRUE(accepts(kAdd, 8192, 8192));
+  EXPECT_FALSE(accepts(kAdd, 17408, 8192));
+  EXPECT_FALSE(accepts(kAdd, 28672, 8192));
+}
+
+// The exact boundary: K 16,320 (the largest multiple of 64 below 16,384) is
+// the FP4 GEMM's, 16,384 is handed off, for both forms from 256 rows.
+TEST_F(Fp4GemmTest, LongKBoundaryIsSixteenThousandThreeHundredEightyFour) {
+  if (!fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  for (const std::string_view name :
+       {"llmp.decode.fp4_gemm.nvfp4.scale_atoms", "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"}) {
+    SCOPED_TRACE(name);
+    EXPECT_TRUE(Accepts(name, 16320, 8192));
+    EXPECT_FALSE(Accepts(name, 16384, 8192));
+  }
+  constexpr std::string_view kPlain = "llmp.decode.fp4_gemm.nvfp4.scale_atoms";
+  EXPECT_TRUE(Accepts(kPlain, 16320, 256));
+  EXPECT_FALSE(Accepts(kPlain, 16384, 256));
+  EXPECT_TRUE(Accepts(kPlain, 16384, 255));  // below the rows, K does not matter
+}
+
+struct Case {
+  std::uint64_t k, n, rows, x_stride;
+};
+constexpr std::array kCases = {Case{1024, 512, 33, 1024}, Case{5120, 1024, 300, 5184},
+                               Case{17408, 768, 129, 17408}, Case{256, 128, 4097, 256}};
+
+TEST_F(Fp4GemmTest, PlainResidualAndPreparedAreTheGgmlGemm) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(47);
+  for (const Case cs : kCases) {
+    SCOPED_TRACE(std::format("k {} n {} rows {} stride {}", cs.k, cs.n, cs.rows, cs.x_stride));
+    const DeviceWeight w = Weight(cs.k, cs.n, 1, rng);
+    const float* x = Upload(Values(cs.x_stride * cs.rows, rng));
+    const std::size_t yn = cs.n * cs.rows;
+    const auto reference = Get<float>(GgmlGemm(w, 0, cs.n, x, cs.rows, cs.x_stride), yn);
+    const auto residual_host = Values(yn, rng);
+    const float* residual = Upload(residual_host);
+    const std::uint64_t need = decode::Fp4GemmScratch(cs.k, cs.n, cs.rows, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(need));
+    const auto poison = std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN());
+    const auto product = [&](const float* c, const void* prepared) {
+      float* y = Upload(poison);
+      decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                        .outputs = cs.n,
+                        .x = x,
+                        .rows = cs.rows,
+                        .x_stride = cs.x_stride,
+                        .y = y,
+                        .y_stride = cs.n,
+                        .scratch = scratch,
+                        .scratch_bytes = need};
+      p.c = c;
+      p.c_stride = cs.n;
+      p.prepared_codes = prepared;
+      const auto ran = decode::RunFp4Gemm(p, nullptr);
+      EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error());
+      return Get<float>(y, yn);
+    };
+    EXPECT_TRUE(BitEqual(product(nullptr, nullptr), reference)) << "plain";
+    std::vector<float> added(yn);
+    for (std::size_t i = 0; i < yn; ++i) added[i] = reference[i] + residual_host[i];
+    EXPECT_TRUE(BitEqual(product(residual, nullptr), added)) << "residual";
+    const std::uint64_t bytes = ir::Fp4PreparedBytes(cs.k, cs.rows);
+    ASSERT_NE(bytes, 0U);
+    void* payload = reinterpret_cast<void*>(Allocate(bytes));
+    const auto prepared =
+        decode::RunFp4Prepare(x, cs.rows, cs.x_stride, cs.k, payload, bytes, nullptr);
+    ASSERT_TRUE(prepared.has_value()) << (prepared ? "" : prepared.error());
+    EXPECT_TRUE(BitEqual(product(nullptr, payload), reference)) << "prepared";
+    EXPECT_TRUE(BitEqual(product(residual, payload), added)) << "prepared residual";
+  }
+}
+
+TEST_F(Fp4GemmTest, ResidualAliasingTheOutputIsRefused) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(53);
+  constexpr std::uint64_t k = 1024, n = 512, rows = 33;
+  const DeviceWeight w = Weight(k, n, 1, rng);
+  const float* x = Upload(Values(k * rows, rng));
+  const std::uint64_t need = decode::Fp4GemmScratch(k, n, rows, true);
+  void* scratch = reinterpret_cast<void*>(Allocate(need));
+  float* y = Upload(Values(n * rows, rng));
+  const auto run = [&](const float* c) {
+    decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                      .outputs = n,
+                      .x = x,
+                      .rows = rows,
+                      .x_stride = k,
+                      .y = y,
+                      .y_stride = n,
+                      .scratch = scratch,
+                      .scratch_bytes = need};
+    p.c = c;
+    p.c_stride = n;
+    return decode::RunFp4Gemm(p, nullptr);
+  };
+  const auto same = run(y);
+  ASSERT_FALSE(same.has_value());
+  EXPECT_NE(same.error().find("residual overlaps the output"), std::string::npos) << same.error();
+  const auto partial = run(y + n);  // a row's offset into the same buffer still overlaps
+  ASSERT_FALSE(partial.has_value());
+  EXPECT_NE(partial.error().find("residual overlaps the output"), std::string::npos);
+  const float* apart = Upload(Values(n * rows, rng));
+  const auto ok = run(apart);
+  EXPECT_TRUE(ok.has_value()) << (ok ? "" : ok.error());
+}
+
+TEST_F(Fp4GemmTest, GluFormIsGgmlGluThenTheGemm) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(53);
+  for (const Case cs : {Case{1024, 256, 37, 1024}, Case{17408, 512, 130, 17408}}) {
+    const DeviceWeight w = Weight(cs.k, cs.n, 1, rng);
+    const std::size_t xn = cs.k * cs.rows, yn = cs.n * cs.rows;
+    const float* gate = Upload(Values(xn, rng));
+    const float* up = Upload(Values(xn, rng));
+    const float* residual = Upload(Values(yn, rng));
+    const std::uint64_t need = decode::Fp4GemmScratch(cs.k, cs.n, cs.rows, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(need));
+    for (const auto kind : kKinds) {
+      SCOPED_TRACE(std::format("glu {} k {} rows {}", static_cast<int>(kind), cs.k, cs.rows));
+      const float* glu = GgmlGlu(kind, gate, up, static_cast<std::int64_t>(cs.k),
+                                 static_cast<std::int64_t>(cs.rows));
+      const auto run = [&](const float* x, const float* u, const float* c) {
+        float* y = reinterpret_cast<float*>(Allocate(yn * 4));
+        decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                          .outputs = cs.n,
+                          .x = x,
+                          .rows = cs.rows,
+                          .x_stride = cs.k,
+                          .y = y,
+                          .y_stride = cs.n,
+                          .scratch = scratch,
+                          .scratch_bytes = need};
+        p.up = u;
+        p.up_stride = cs.k;
+        p.glu = ir::GluParams{.kind = kind, .limit = kLimit};
+        p.c = c;
+        p.c_stride = cs.n;
+        const auto ran = decode::RunFp4Gemm(p, nullptr);
+        EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error());
+        return Get<float>(y, yn);
+      };
+      EXPECT_TRUE(BitEqual(run(gate, up, nullptr), run(glu, nullptr, nullptr))) << "glu";
+      EXPECT_TRUE(BitEqual(run(gate, up, residual), run(glu, nullptr, residual)))
+          << "glu with a residual";
+    }
+  }
+}
+
+TEST_F(Fp4GemmTest, StackedSlicesTakeTheirProjectionAndRefuseOthers) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(59);
+  constexpr std::uint64_t k = 2048, per = 384, rows = 65;
+  const DeviceWeight w = Weight(k, 2 * per, 2, rng);
+  const float* x = Upload(Values(k * rows, rng));
+  const std::uint64_t need = decode::Fp4GemmScratch(k, per, rows, true);
+  void* scratch = reinterpret_cast<void*>(Allocate(need));
+  const auto run = [&](std::uint64_t first, std::uint64_t outputs, float* y, const float* c) {
+    decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                      .first = first,
+                      .outputs = outputs,
+                      .x = x,
+                      .rows = rows,
+                      .x_stride = k,
+                      .y = y,
+                      .y_stride = outputs,
+                      .scratch = scratch,
+                      .scratch_bytes = need};
+    p.c = c;
+    p.c_stride = outputs;
+    return decode::RunFp4Gemm(p, nullptr);
+  };
+  for (const std::uint64_t first : {std::uint64_t{0}, per}) {
+    SCOPED_TRACE(first);
+    float* y = reinterpret_cast<float*>(Allocate(per * rows * 4));
+    const auto ran = run(first, per, y, nullptr);
+    ASSERT_TRUE(ran.has_value()) << ran.error();
+    EXPECT_TRUE(BitEqual(Get<float>(y, per * rows),
+                         Get<float>(GgmlGemm(w, first, per, x, rows, k), per * rows)));
+  }
+  float* y = reinterpret_cast<float*>(Allocate(2 * per * rows * 4));
+  EXPECT_FALSE(run(0, 2 * per, y, nullptr).has_value()) << "crosses a projection";
+  EXPECT_FALSE(run(64, 128, y, nullptr).has_value()) << "not a whole atom row";
+  const auto* misaligned = reinterpret_cast<const float*>(Allocate(per * rows * 4 + 16)) + 1;
+  EXPECT_FALSE(run(0, per, y, misaligned).has_value()) << "a misaligned residual";
+  decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                    .outputs = per,
+                    .x = x,
+                    .rows = rows,
+                    .x_stride = k,
+                    .y = y,
+                    .y_stride = per,
+                    .scratch = scratch,
+                    .scratch_bytes = need};
+  p.up = x;
+  p.up_stride = k;
+  p.prepared_codes = scratch;
+  EXPECT_FALSE(decode::RunFp4Gemm(p, nullptr).has_value()) << "prepared rows with a GLU";
+}
+
+// NV4P: a per-tensor-scaled FP8 weight (ModelOpt's FP8: one block a
+// projection) declaring FP8 inputs takes the block-FP8 GEMM, its scale read
+// as a 128 x 128 grid of that value: the bits of the same codes described
+// with that grid, for a whole weight and for each projection of a stacked
+// one, with and without a residual.
+TEST_F(Fp4GemmTest, Fp8TensorScaledIsItsBlockGrid) {
+  if (Arch() != 121 || !llmp::kernels::decode::fp8::Available())
+    GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  std::mt19937 rng(61);
+  constexpr std::uint64_t k = 1024, per = 384, rows = 300;
+  for (const std::uint64_t stacked : {std::uint64_t{1}, std::uint64_t{2}}) {
+    SCOPED_TRACE(stacked);
+    const std::uint64_t n = per * stacked;
+    std::vector<std::uint8_t> codes(n * k);
+    for (auto& v : codes) {
+      v = static_cast<std::uint8_t>(rng());
+      if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+    }
+    std::vector<float> scale(stacked);
+    for (auto& v : scale) v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+    std::vector<float> grid((n / 128) * (k / 128));
+    for (std::size_t g = 0; g < n / 128; ++g)
+      for (std::size_t c = 0; c < k / 128; ++c) grid[(g * (k / 128)) + c] = scale[(g * 128) / per];
+    const auto weight = [&](std::uint32_t block_rows, std::uint32_t block_cols,
+                            const std::vector<float>& scales) {
+      DeviceWeight w;
+      w.format = format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                      .layout = Layout::kSplit,
+                                      .stacked = static_cast<std::uint8_t>(stacked),
+                                      .shape = ir::ShapeOf({k, n})};
+      w.format.params = format::EncodingParams{.block_rows = block_rows, .block_cols = block_cols};
+      w.format.params.fp8_inputs = true;
+      const auto parts = format::PartsOf(w.format);
+      EXPECT_TRUE(parts.has_value());
+      for (const auto& e : parts.value().parts()) {
+        if (e.role == format::PartRole::kCodes) {
+          EXPECT_EQ(e.bytes, codes.size());
+          w.parts.push_back({.role = e.role, .address = Upload(codes), .bytes = e.bytes});
+        } else {
+          EXPECT_EQ(e.bytes, scales.size() * 4);
+          w.parts.push_back({.role = e.role,
+                             .address = reinterpret_cast<const std::uint8_t*>(Upload(scales)),
+                             .bytes = e.bytes});
+        }
+      }
+      return w;
+    };
+    const DeviceWeight tensor = weight(per, k, scale);
+    const DeviceWeight blocks = weight(128, 128, grid);
+    ASSERT_TRUE(decode::Fp8TensorScaled(tensor.format));
+    ASSERT_FALSE(decode::Fp8TensorScaled(blocks.format));
+    const float* x = Upload(Values(k * rows, rng));
+    const float* residual = Upload(Values(per * rows, rng));
+    for (std::uint64_t j = 0; j < stacked; ++j) {
+      for (const float* c : {static_cast<const float*>(nullptr), residual}) {
+        const auto run = [&](const DeviceWeight& w) {
+          const std::uint64_t need = decode::Fp8GemmScratch(k, per, rows, c != nullptr, false,
+                                                            decode::Fp8TensorScaled(w.format));
+          void* scratch = reinterpret_cast<void*>(Allocate(need));
+          float* y = reinterpret_cast<float*>(Allocate(per * rows * 4));
+          decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                            .first = j * per,
+                            .outputs = per,
+                            .x = x,
+                            .rows = rows,
+                            .x_stride = k,
+                            .y = y,
+                            .y_stride = per,
+                            .scratch = scratch,
+                            .scratch_bytes = need};
+          p.c = c;
+          p.c_stride = per;
+          const auto ran = decode::RunFp8Gemm(p, nullptr);
+          EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error());
+          return Get<float>(y, per * rows);
+        };
+        EXPECT_TRUE(BitEqual(run(tensor), run(blocks))) << "projection " << j;
+      }
+    }
+  }
+}
+
+}  // namespace

@@ -19,6 +19,7 @@
 #include "ir/builder.h"
 #include "kernels/common/composite_source.h"
 #include "kernels/common/nvfp4_gemm_band.h"
+#include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/launch.h"
@@ -298,9 +299,16 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // prefill GEMM and its fused GLU and residual forms where the build has it
   // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1); + 8 the NVFP4
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
-  // FP4 input).
+  // FP4 input); + 3 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
+  // prepared; the GLU form is built, not declared).
   ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 +
-                                        4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0));
+                                        4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                                        (de::fp4::Available() ? 3 : 0));
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
+  EXPECT_FALSE((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"));
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"), de::fp4::Available());
+  EXPECT_EQ((*source)->Owns("llmp.decode.prepared_fp4_gemm.nvfp4.scale_atoms"),
+            de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm.fp8_scaled.split"), de::fp8::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_glu_gemm.fp8_scaled.split"), de::fp8::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm_add.fp8_scaled.split"), de::fp8::Available());
@@ -337,9 +345,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto nvfp4_source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(nvfp4_source);
   // Four decoders' vector, vector_glu, matrix and matrix_fma, two mixed GLUs,
-  // and the integer forms (XM8c): split and atoms, product and GLU, int8 and
-  // FP4 input.
-  EXPECT_EQ((*nvfp4_source)->Implementations().size(), 4U * 4U + 2U + 8U);
+  // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
+  // input), and the declared-W4A4 GEMM's plain, residual and prepared
+  // forms over scale atoms (NV4P; the GLU form is not declared), where the build has it.
+  EXPECT_EQ((*nvfp4_source)->Implementations().size(),
+            4U * 4U + 2U + 8U + (de::fp4::Available() ? 3U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 
@@ -533,9 +543,18 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
         const Choice verify = chosen(layout, n, rows, true, false);
         EXPECT_EQ(verify.name, rows <= de::kMaxVectorRows ? vector : tiles) << verify.refusal;
         const Choice declared = chosen(layout, n, rows, false, true);
-        // F7f: the W4A4 GEMM reads split scales or stored scale atoms.
-        const std::string expect_declared =
-            rows >= llmp::kernels::Nvfp4GemmMinRows(n) ? gemm : (rows <= band ? vector : tiles);
+        // F7f: the W4A4 GEMM reads split scales or stored scale atoms;
+        // NV4P: stored atoms take the decode module's form of it past the
+        // policy's decode rows (it takes a transient workspace; the same
+        // arithmetic, its fused and prepared forms beside it).
+        const std::string declared_gemm =
+            layout == fmt::Layout::kScaleAtoms && de::fp4::Available() &&
+                    rows > pl::Policy{}.max_decode_rows
+                ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
+                : gemm;
+        const std::string expect_declared = rows >= llmp::kernels::Nvfp4GemmMinRows(n)
+                                                ? declared_gemm
+                                                : (rows <= band ? vector : tiles);
         EXPECT_EQ(declared.name, expect_declared) << declared.refusal;
         // A D-092 verify of a declared weight keeps the vector kernels (the
         // GEMM is not row-invariant): each row the one-row step's kernel.
@@ -548,6 +567,12 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
         const Choice plain = chosen(layout, n, rows, false, false);
         EXPECT_FALSE(plain.name.empty()) << plain.refusal;
         EXPECT_NE(plain.name, vector);
+        // NV4P: a declared weight in atoms takes the decode module's GEMM.
+        const Choice declared = chosen(layout, n, rows, false, true);
+        EXPECT_EQ(declared.name, layout == fmt::Layout::kScaleAtoms && de::fp4::Available()
+                                     ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
+                                     : gemm)
+            << declared.refusal;
       }
     }
   }

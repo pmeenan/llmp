@@ -394,7 +394,11 @@ primitive ids). It is deterministic. The steps:
   choice is the quantizing `fp8_gemm` share one `fused.prepare_fp8_rows`,
   the E4M3 codes and F32 group scales `fp8_gemm` wrote into its scratch,
   each read by a `fused.prepared_fp8_product`; bit-identical, so no
-  numerical change is declared) and the batch `grouped_stores`
+  numerical change is declared), `shared_fp4_inputs` (NV4P: the same
+  matcher, `SharedRowsMatch<K>`, over declared-W4A4 NVFP4 products whose
+  first choice is `fp4_gemm`: one `fused.prepare_fp4_rows` writes the FP4
+  codes and scale atoms, each product's `fused.prepared_fp4_product` reads
+  them; bit-identical) and the batch `grouped_stores`
   (consecutive independent cache stores under one implementation of the
   `fused.grouped_stores` key whose capability declares a `batch`, up to
   16 as `set_rows_group.h` and `llmp.set_rows.grouped_quant` take; the

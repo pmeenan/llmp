@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "kernels/common/composite_source.h"
+#include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/selected_fp8_rows.h"
 #include "kernels/decode/selected_grouped.h"
@@ -46,6 +47,12 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
   // has the FP8 GEMM (implementations.cc declares it only then).
   if ((!encoding || *encoding == format::Encoding::kFp8Scaled) && fp8::Available()) {
     auto prep = Fp8RowsPrepareSelectedSource();
+    if (!prep) return std::unexpected(prep.error());
+    sources.push_back(std::move(*prep));
+  }
+  // NV4P: declared-W4A4 NVFP4 rows likewise.
+  if ((!encoding || *encoding == format::Encoding::kNvfp4) && fp4::Available()) {
+    auto prep = Fp4RowsPrepareSelectedSource();
     if (!prep) return std::unexpected(prep.error());
     sources.push_back(std::move(*prep));
   }

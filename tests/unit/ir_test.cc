@@ -1552,7 +1552,9 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
                   static_cast<FusedKind>(k) != FusedKind::kPrepareI16 &&
                   static_cast<FusedKind>(k) != FusedKind::kPreparedI16Product &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareFp8Rows &&
-                  static_cast<FusedKind>(k) != FusedKind::kPreparedFp8Product)
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedFp8Product &&
+                  static_cast<FusedKind>(k) != FusedKind::kPrepareFp4Rows &&
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedFp4Product)
         << k;
   }
   EXPECT_FALSE(HasDecomposition(Fused(FusedKind::kNone)));

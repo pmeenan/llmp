@@ -589,3 +589,19 @@ LLMP_FUSED(kPrepareFp8Rows, "prepare_fp8_rows", 0, 1, 1, InferPrepareFp8Rows, Va
 LLMP_FUSED(kPreparedFp8Product, "prepared_fp8_product", sizeof(ProductParams), 3, 3,
            InferPreparedFp8Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
            -1, -1)
+// Declared-W4A4 NVFP4 activation rows (NV4P): x F32 dense [K, rows] (K a
+// multiple of 64, one batch) quantized per row to NVFP4 as a checkpoint
+// declaring FP4 inputs runs it (a row scale max |x| / (6 · 448), an E4M3
+// scale a 16 values): payload U8 dense [ir::Fp4PreparedBytes(K, rows)], the
+// E2M1 codes [K / 2, rows], then from the next 256-byte boundary the scales
+// in CUTLASS's scale atoms of the rows padded to 128, then from the next
+// 256-byte boundary each padded row's F32 scale. Shared by every
+// declared-W4A4 product of x (the products' own quantization, done once).
+LLMP_FUSED(kPrepareFp4Rows, "prepare_fp4_rows", 0, 1, 1, InferPrepareFp4Rows, ValidateNone, kFixed,
+           kWhole, false, NoDecomposition, kNone, 0, -1, -1)
+// (declared-W4A4 NVFP4 weight, raw F32 x, prepare_fp4_rows(x)):
+// ProductParams; the product of the weight and x's prepared rows, the same
+// value as the MatMul's quantizing implementation. x stays a source.
+LLMP_FUSED(kPreparedFp4Product, "prepared_fp4_product", sizeof(ProductParams), 3, 3,
+           InferPreparedFp4Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
+           -1, -1)

@@ -163,6 +163,7 @@ the GB10 (measured, F7c).
 XM8c built dp4a NVFP4 decode products over int8 and over the declared FP4 activations; no served
 NVFP4 checkpoint selects them (declared W4A4 on scale atoms), so none of these rows changed
 (Qwen3.8 27B NVFP4 speculative C1 21.3-22.1 tok/s with and without; [report](experiments/m35-xm8c/README.md)).
+NV4P: Qwen3.8 27B NVFP4's ModelOpt per-tensor FP8 linears (attention, GDN) declare W8A8 at import (re-import; D-130 amendment accepted by the owner 2026-11-20) and its W4A4 MLP runs a declared FP4 GEMM in the decode module: 8K prefill 2.08x main (0.536 of vLLM), C1/C2/C4 unchanged, quality within F17's vLLM bounds (Muse Glimmer 30B NVFP4's artifact `8d9bd2ca…` predates the amendment and still runs W8A16; its re-import is open, plan NV4P-GLIM); Llama 3.3 70B NVFP4 logits byte-identical to main, 8K prefill 1.047x ([report](experiments/m35-nv4p/README.md)).
 
 ### Workflow for adding a model
 

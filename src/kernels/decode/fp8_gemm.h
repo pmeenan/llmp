@@ -70,6 +70,15 @@ int Run(const Gemm& gemm, void* stream);
 int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
              void* codes, float* scales, void* stream);
 
+// NV4P: a per-tensor-scaled weight's block grid (ModelOpt FP8: one scale a
+// projection of `per` rows, the whole of K) as the GEMM reads one:
+// grid[g, c] = scales[(first + 128 g) / per] for g < grid_rows, c <
+// grid_cols (K / 128), the same value in every block of a projection, so
+// the GEMM's sums are those of the block grid such a weight describes.
+// Returns a CUDA error code (0: queued).
+int FillScaleGrid(const float* scales, std::uint64_t per, std::uint64_t first,
+                  std::uint32_t grid_rows, std::uint32_t grid_cols, float* grid, void* stream);
+
 // XM4 (fp8_glu.cu): Quantize's codes and scales of x = glu(gate, up), each
 // value computed as GGML's CUDA GLU computes it (unary.cu/unary.cuh,
 // -use_fast_math) and never stored: the same bits as GGML's GLU into an F32

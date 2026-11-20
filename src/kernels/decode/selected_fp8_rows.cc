@@ -20,7 +20,29 @@ using Failure = KernelFailure;
 std::unexpected<Failure> Reject(const char* text) {
   return std::unexpected(Failure{.detail = text});
 }
+// The prepared rows' kind: block-FP8 (XM1) or declared-W4A4 NVFP4 (NV4P).
+struct Kind {
+  Template tmpl;
+  ir::FusedKind op;
+  std::uint64_t (*bytes)(std::uint64_t, std::uint64_t);
+  Status (*run)(const float*, std::uint64_t, std::uint64_t, std::uint64_t, void*, std::uint64_t,
+                Stream);
+  const char* identity;
+};
+constexpr std::uint64_t Fp8Bytes(std::uint64_t k, std::uint64_t rows) {
+  return ir::Fp8PreparedBytes(k, rows);
+}
+constexpr std::uint64_t Fp4Bytes(std::uint64_t k, std::uint64_t rows) {
+  return ir::Fp4PreparedBytes(k, rows);
+}
+constexpr Kind kFp8Rows{Template::kPrepareFp8Rows, ir::FusedKind::kPrepareFp8Rows, &Fp8Bytes,
+                        &RunFp8Prepare,
+                        "fp8-rows-prepare-codes-then-scales256-align16-one-launch-v1"};
+constexpr Kind kFp4Rows{Template::kPrepareFp4Rows, ir::FusedKind::kPrepareFp4Rows, &Fp4Bytes,
+                        &RunFp4Prepare,
+                        "fp4-rows-prepare-codes-atoms-rowscales256-align16-one-launch-v1"};
 struct Geometry {
+  const Kind* kind = nullptr;
   TensorRef x, prepared;
   std::array<std::int64_t, 4> x_ne{}, p_ne{};
   std::array<std::uint64_t, 4> x_nb{}, p_nb{};
@@ -53,9 +75,9 @@ class Bound final : public BoundSelectedCall {
     if (runtime_.failed || stream.handle != runtime_.stream().handle || !geometry_.Current())
       return Reject("FP8 rows prepare stream or current bindings differ");
     const auto& g = geometry_;
-    auto status = RunFp8Prepare(static_cast<const float*>(g.x.facts().data), g.rows,
-                                g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), g.k,
-                                g.prepared.facts().data, g.p_bytes, stream.handle);
+    auto status = g.kind->run(static_cast<const float*>(g.x.facts().data), g.rows,
+                              g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), g.k,
+                              g.prepared.facts().data, g.p_bytes, stream.handle);
     if (!status) {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = status.error()});
@@ -89,10 +111,10 @@ class Call final : public SelectedCall {
 };
 class Source final : public SelectedSource {
  public:
-  explicit Source(std::vector<execution::Implementation> impls)
-      : implementations_(std::move(impls)) {
+  Source(const Kind& kind, std::vector<execution::Implementation> impls)
+      : kind_(kind), implementations_(std::move(impls)) {
     base::Sha256 hash;
-    hash.Update("fp8-rows-prepare-codes-then-scales256-align16-one-launch-v1");
+    hash.Update(kind_.identity);
     for (const auto& impl : implementations_) {
       const auto identity = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(identity)));
@@ -115,28 +137,29 @@ class Source final : public SelectedSource {
     const auto at =
         std::ranges::find(implementations_, impl.name, &execution::Implementation::name);
     if (at == implementations_.end() || execution::IdentityOf(*at) != execution::IdentityOf(impl) ||
-        node.key != ir::Fused(ir::FusedKind::kPrepareFp8Rows) || node.nsrc != 1 || node.nout != 1 ||
+        node.key != ir::Fused(kind_.op) || node.nsrc != 1 || node.nout != 1 ||
         inputs.size() != 1 || outputs.size() != 1)
       return Reject("FP8 rows prepare declaration or operation differs");
     const auto& x = inputs[0];
     const auto& p = outputs[0];
     Geometry g;
+    g.kind = &kind_;
     g.k = x.desc.ne(0);
     g.rows = x.desc.ne(1);
     if (x.desc.format.encoding != format::Encoding::kF32 ||
         x.desc.format.layout != format::Layout::kDense || !x.parts.empty() || !p.parts.empty() ||
-        !x.tensor || !p.tensor || ir::Fp8PreparedBytes(g.k, g.rows) == 0 ||
+        !x.tensor || !p.tensor || kind_.bytes(g.k, g.rows) == 0 ||
         g.rows > kMaxMatrixRows || x.desc.ne(2) != 1 || x.desc.ne(3) != 1 ||
         p.desc.format.encoding != format::Encoding::kU8 ||
         p.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(p.desc) ||
-        p.desc.shape().ne != ir::ShapeOf({ir::Fp8PreparedBytes(g.k, g.rows)}).ne)
+        p.desc.shape().ne != ir::ShapeOf({kind_.bytes(g.k, g.rows)}).ne)
       return Reject("FP8 rows prepare requires one batch of F32 rows and its exact byte schema");
     const auto extent = ProductRowsExtent(x.desc.shape().ne, x.desc.nb);
     if (!extent) return Reject("FP8 rows prepare input pitch differs");
     g.x = x.tensor;
     g.prepared = p.tensor;
     g.x_bytes = *extent;
-    g.p_bytes = ir::Fp8PreparedBytes(g.k, g.rows);
+    g.p_bytes = kind_.bytes(g.k, g.rows);
     const auto xf = g.x.facts(), pf = g.prepared.facts();
     g.x_ne = xf.ne;
     g.x_nb = xf.nb;
@@ -161,17 +184,25 @@ class Source final : public SelectedSource {
   }
 
  private:
+  const Kind& kind_;
   std::vector<execution::Implementation> implementations_;
   base::Sha256Digest identity_{};
 };
-}  // namespace
-std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp8RowsPrepareSelectedSource() {
+std::expected<std::shared_ptr<const SelectedSource>, std::string> RowsPrepareSource(
+    const Kind& kind) {
   std::vector<execution::Implementation> impls;
   for (const auto& impl : decode::Implementations()) {
     const auto bound = decode::Bind(impl);
-    if (bound && bound->tmpl == Template::kPrepareFp8Rows) impls.push_back(impl);
+    if (bound && bound->tmpl == kind.tmpl) impls.push_back(impl);
   }
-  if (impls.empty()) return std::unexpected("FP8 rows prepare implementation missing");
-  return std::make_shared<Source>(std::move(impls));
+  if (impls.empty()) return std::unexpected("rows prepare implementation missing");
+  return std::make_shared<Source>(kind, std::move(impls));
+}
+}  // namespace
+std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp8RowsPrepareSelectedSource() {
+  return RowsPrepareSource(kFp8Rows);
+}
+std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp4RowsPrepareSelectedSource() {
+  return RowsPrepareSource(kFp4Rows);
 }
 }  // namespace llmp::kernels::decode

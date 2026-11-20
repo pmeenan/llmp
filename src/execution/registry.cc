@@ -193,7 +193,8 @@ bool Computes(const Capability& c, const CapabilityQuery& q) {
   if (q.op.op == ir::Op::kMatMul || q.op.op == ir::Op::kMatMulId ||
       q.op == ir::Fused(ir::FusedKind::kGroupedMatMul) ||
       q.op == ir::Fused(ir::FusedKind::kPreparedI16Product) ||
-      q.op == ir::Fused(ir::FusedKind::kPreparedFp8Product)) {
+      q.op == ir::Fused(ir::FusedKind::kPreparedFp8Product) ||
+      q.op == ir::Fused(ir::FusedKind::kPreparedFp4Product)) {
     ir::ProductParams product{};
     if (q.params.size() >= sizeof(product)) std::memcpy(&product, q.params.data(), sizeof(product));
     if (product.arithmetic != ir::ProductArithmetic::kImplementation &&

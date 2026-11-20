@@ -1258,6 +1258,16 @@ if(LLMP_CUDA)
                                                  llmp_decode_kernels)
   llmp_gpu_gtest(fp8_glu_gpu_test DISCRETE ALL)
 
+  # NV4P: the declared-W4A4 NVFP4 GEMM in the decode module against
+  # llmp.nvfp4.gemm.cutlass, its fused and prepared forms (sm_121a; the
+  # declarations elsewhere).
+  add_executable(fp4_gemm_gpu_test fp4_gemm_gpu_test.cc)
+  target_include_directories(fp4_gemm_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(fp4_gemm_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
+                                                  llmp_decode_kernels)
+  llmp_gpu_gtest(fp4_gemm_gpu_test DISCRETE ALL)
+
   # XM1: the block-FP8 sibling products' shared quantization through the
   # real planner, decode source and step program (sm_121a; skips elsewhere).
   add_executable(fp8_shared_gpu_test fp8_shared_gpu_test.cc)

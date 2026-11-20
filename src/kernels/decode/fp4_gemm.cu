@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-FileCopyrightText: Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0
+
+// fp4_gemm.h Run (slice NV4P): CUTLASS 4.8.1's SM120 block-scaled
+// tensor-op GEMM, both operands NVFP4 (the kernel CUTLASS's example 79a
+// builds), for sm_121a, with a per-row alpha in the epilogue
+// (PerRowLinCombPerRowBiasEltAct, no bias, identity) and an F32 output:
+// kernels/ggml/nvfp4_cutlass.cu's configuration (tile 128 x 128 x 256,
+// ping-pong, tiles swizzled 8 along N past 4,096 rows), so the same sums.
+// With a residual the epilogue's source is C at beta 1: D = 1 · C +
+// (alpha · acc + 0), each step one F32 rounding, the product's value then
+// the add's; without one beta is 0 and the source is not read. The CUTLASS kernel collective
+// configuration adapts NVIDIA CUTLASS 4.7.1 example 79a under BSD-3-Clause
+// (LICENSES/BSD-3-Clause.txt, NOTICE).
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "cute/tensor.hpp"
+#include "cutlass/cutlass.h"
+#include "cutlass/epilogue/collective/collective_builder.hpp"
+#include "cutlass/epilogue/thread/activation.h"
+#include "cutlass/gemm/collective/collective_builder.hpp"
+#include "cutlass/gemm/device/gemm_universal_adapter.h"
+#include "cutlass/gemm/kernel/gemm_universal.hpp"
+#include "cutlass/util/packed_stride.hpp"
+#include "kernels/decode/fp4_gemm.h"
+
+namespace llmp::kernels::decode::fp4 {
+
+#if defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+
+namespace {
+
+using ElementAB = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
+using LayoutA = cutlass::layout::RowMajor;
+using LayoutB = cutlass::layout::ColumnMajor;
+using LayoutD = cutlass::layout::RowMajor;
+using Tile = cute::Shape<cute::_128, cute::_128, cute::_256>;
+using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
+constexpr int kAlignAB = 32;  // FP4 elements: 16 bytes
+constexpr int kAlignD = 4;    // F32 elements: 16 bytes
+
+// D = alpha · acc (Plain: ElementC void, the source neither held in shared
+// memory nor read: nvfp4_cutlass.cu's kernel) or D = 1 · C + alpha · acc
+// (Residual: ElementC float, beta 1). Plain names the persistent tile
+// scheduler that void selects (the same scheduler, so the same kernel and
+// sums): instantiating with void would emit the very device symbol
+// kernels/ggml/nvfp4_cutlass.cu does, whose duplicate in another unit leaves
+// one copy without its shared-memory attribute (cudaLaunchKernel's invalid
+// argument). A float source at beta 0 is not read either, but its epilogue
+// keeps three C stages in shared memory; the plain products take the
+// incumbent's configuration exactly.
+template <class ElementC, class Scheduler>
+struct Config {
+  using Fusion =
+      cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<cutlass::epilogue::thread::Identity,
+                                                               float, float, float, float, float>;
+  using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+      cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
+      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignD,
+      float, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
+      Fusion>::CollectiveOp;
+  using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+      cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, ElementAB, LayoutA, kAlignAB,
+      ElementAB, LayoutB, kAlignAB, float, Tile, Cluster,
+      cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
+          sizeof(typename Epilogue::SharedStorage))>,
+      cutlass::gemm::KernelTmaWarpSpecializedPingpong>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Mainloop,
+                                                      Epilogue, Scheduler>;
+  using Op = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+  using ScaleConfig = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
+  using ElementSF = typename Kernel::CollectiveMainloop::ElementSF;
+};
+using Plain = Config<void, cutlass::gemm::PersistentScheduler>;
+using Residual = Config<float, void>;
+
+// The rows past which the tiles are swizzled in groups along N, so that a
+// wave's tiles share A and B rows in L2 (nvfp4_cutlass.cu's).
+constexpr int kSwizzleRows = 4096;
+constexpr int kSwizzle = 8;
+
+struct Device {
+  int id = 0;
+  int sms = 0;
+};
+Device DeviceOf() {
+  Device d;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) return d;
+  d.id = device;
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess)
+    d.sms = sms;
+  return d;
+}
+
+template <class C>
+typename C::Op::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
+  using Kernel = typename C::Kernel;
+  using ElementSF = typename C::ElementSF;
+  const int m = g.m, n = g.n, k = g.k;
+  auto stride_d = cutlass::make_cute_packed_stride(typename Kernel::StrideD{}, {m, n, 1});
+  cute::get<0>(stride_d) = g.ldd;
+  auto stride_c = cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {m, n, 1});
+  cute::get<0>(stride_c) = g.ldc;
+  typename C::Op::Arguments arguments{
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {m, n, k, 1},
+      {static_cast<const typename C::Op::ElementA*>(g.a),
+       cutlass::make_cute_packed_stride(typename Kernel::StrideA{}, {m, k, 1}),
+       static_cast<const typename C::Op::ElementB*>(g.b),
+       cutlass::make_cute_packed_stride(typename Kernel::StrideB{}, {n, k, 1}),
+       static_cast<const ElementSF*>(g.a_scales),
+       C::ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, 1)),
+       static_cast<const ElementSF*>(g.b_scales),
+       C::ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1))},
+      {{}, static_cast<const typename C::Op::ElementC*>(g.c), stride_c, g.d, stride_d}};
+  auto& fusion = arguments.epilogue.thread;
+  fusion.alpha_ptr = g.alpha;
+  fusion.dAlpha = {bool(1), cute::_0{}, 0};  // a vector over m
+  fusion.beta = g.c != nullptr ? 1.0f : 0.0f;
+  arguments.hw_info.device_id = dev.id;
+  arguments.hw_info.sm_count = dev.sms;
+  if (m > kSwizzleRows) {
+    arguments.scheduler.max_swizzle_size = kSwizzle;
+    arguments.scheduler.raster_order = cutlass::gemm::kernel::detail::RasterOrderOptions::AlongN;
+  }
+  return arguments;
+}
+
+template <class C>
+int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
+  const auto arguments = ArgumentsOf<C>(g, dev);
+  typename C::Op op;
+  cutlass::Status status = op.can_implement(arguments);
+  if (status != cutlass::Status::kSuccess) return static_cast<int>(status) + 1;
+  // initialize() may queue workspace setup and run() queues the kernel;
+  // either failing leaves queued work undetermined, so it is negative.
+  status = op.initialize(arguments, g.workspace, stream);
+  if (status == cutlass::Status::kSuccess) status = op.run(stream);
+  return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
+}
+
+}  // namespace
+
+bool Available() { return true; }
+
+std::size_t Workspace(int m, int n, int k, bool residual) {
+  const Device dev = DeviceOf();
+  static const float kAny = 0.0F;
+  const Gemm g{.m = m, .n = n, .k = k, .ldd = n, .c = residual ? &kAny : nullptr, .ldc = n};
+  const std::size_t bytes = residual
+                                ? Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev))
+                                : Plain::Op::get_workspace_size(ArgumentsOf<Plain>(g, dev));
+  return (bytes + 255) / 256 * 256;
+}
+
+int Run(const Gemm& gemm, void* stream) {
+  const Device dev = DeviceOf();
+  if (dev.sms <= 0) return 1;
+  auto* s = static_cast<cudaStream_t>(stream);
+  return gemm.c != nullptr ? RunOf<Residual>(gemm, dev, s) : RunOf<Plain>(gemm, dev, s);
+}
+
+#else
+
+bool Available() { return false; }
+std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/) { return 0; }
+int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }
+
+#endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+
+}  // namespace llmp::kernels::decode::fp4

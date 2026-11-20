@@ -24,6 +24,7 @@
 #include "ir/op.h"
 #include "kernels/common/grouped_worklist.h"
 #include "kernels/common/nvfp4_gemm_band.h"
+#include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
@@ -93,7 +94,8 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
     {"vector",   "vector_glu",   "matrix",       "matrix_fma",           "grouped",
      "rows",     "vector_i16",   "prepare_i16",  "prepared_i16_product", "dequant_gemm",
-     "fp8_gemm", "fp8_glu_gemm", "fp8_gemm_add", "prepare_fp8_rows",     "prepared_fp8_gemm"};
+     "fp8_gemm", "fp8_glu_gemm", "fp8_gemm_add", "prepare_fp8_rows",     "prepared_fp8_gemm",
+     "fp4_gemm", "fp4_glu_gemm", "fp4_gemm_add", "prepare_fp4_rows",     "prepared_fp4_gemm"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -213,7 +215,15 @@ bool AcceptsProduct(const execution::CapabilityQuery& q) {
 // The block-FP8 prefill GEMM (FP8P): a weight whose checkpoint declares FP8
 // activations, in 128 x 128 blocks of whole-block projections, and a packed
 // output (products.h Fp8GemmFits; the query covers the whole weight).
-bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
+// The declared-activation GEMMs' plain products (w, x): block-FP8 W8A8
+// (FP8P) and NVFP4 W4A4 (NV4P).
+bool AcceptsFp8Plain(const execution::CapabilityQuery& q);
+bool AcceptsFp4Plain(const execution::CapabilityQuery& q);
+// A declared-activation GEMM, plain or in XM4's fused forms (the GLU into
+// its input quantization, the residual into its epilogue), by its plain
+// product's acceptance.
+template <bool (*Plain)(const execution::CapabilityQuery&)>
+bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
   if (q.op == ir::Fused(ir::FusedKind::kGluMatMul) ||
       q.op == ir::Fused(ir::FusedKind::kMatMulAdd)) {
     // XM4's fused forms: the product's own checks over (w, input), then the
@@ -258,8 +268,30 @@ bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
     if (glu && (up == nullptr || !dense(*up) || (gate && gate->ne[0] && up->ne != gate->ne)))
       return false;
     if (residual && (!dense(*residual) || (y && y->ne[0] && residual->ne != y->ne))) return false;
-    return AcceptsFp8Gemm(product);
+    return Plain(product);
   }
+  return Plain(q);
+}
+bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
+  return AcceptsDeclaredGemm<&AcceptsFp8Plain>(q);
+}
+// NV4P: the forms that quantize their own input (fp4_gemm, fp4_gemm_add) give
+// way to llmp.nvfp4.gemm.cutlass, the same GEMM over the same bits, at a long
+// input row from kFp4LongKRows rows: there its input quantization measured
+// slower than that GEMM's (fp4_quant.cu; operator screen, docs/experiments/
+// m35-nv4p: plain 0.91-0.97x at K 17,408 and 28,672 from 256 to 8,192 rows,
+// ties or wins at K 5,120 to 8,192 at every row and below 256 rows at every
+// K). By the input's length and rows only; the prepared form (one
+// quantization for sibling products) is not limited.
+constexpr std::uint64_t kFp4LongK = 16384;
+constexpr std::uint64_t kFp4LongKRows = 256;
+bool AcceptsFp4Gemm(const execution::CapabilityQuery& q) {
+  if (!AcceptsDeclaredGemm<&AcceptsFp4Plain>(q)) return false;
+  const auto* w = Operand(q, 0);
+  const std::uint64_t k = w != nullptr && w->ne[0] != 0 ? w->ne[0] : q.k;
+  return !(k >= kFp4LongK && q.rows >= kFp4LongKRows);
+}
+bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
   if (!AcceptsProduct(q)) return false;
   // Only where the stage's policy names the checkpoint's declared W8A8
   // (ProductPolicy::declared_fp8_inputs: off for an alias at "bf16").
@@ -272,12 +304,47 @@ bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
   f.stacked = w->stacked;
   return Fp8GemmFits(f, 0, w->ne[1]);
 }
-// XM1: kFp8Gemm's input quantization alone (x F32 rows of one batch, the
-// payload ir::Fp8PreparedBytes U8 dense), where the policy names declared
-// FP8 inputs, as kFp8Gemm.
-bool AcceptsPrepareFp8Rows(const execution::CapabilityQuery& q) {
-  if (!CompiledFor(q.arch) || ir::Fp8PreparedBytes(q.k, q.rows) == 0 || !q.policy.options ||
-      !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+// NV4P: a checkpoint-declared W4A4 NVFP4 weight in scale atoms with its
+// tensor scale (products.h Fp4GemmFits; the query covers the whole weight),
+// where the stage's policy names declared FP4 inputs (ProductPolicy::
+// declared_fp4_inputs) and from the rows of the measured band
+// llmp.nvfp4.gemm.cutlass ran from (nvfp4_gemm_band.h Nvfp4GemmMinRows): the
+// same arithmetic, so the same band.
+bool AcceptsFp4Plain(const execution::CapabilityQuery& q) {
+  if (!AcceptsProduct(q)) return false;
+  if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs))
+    return false;
+  if (q.params.size() >= sizeof(ir::ProductParams)) {
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.hint != ir::ProductHint::kNone || p.accumulate != ir::Accumulate::kDefault ||
+        p.arithmetic != ir::ProductArithmetic::kImplementation)
+      return false;
+  }
+  const auto* w = Operand(q, 0);
+  if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
+  if (w->stacked == 0 || q.rows < Nvfp4GemmMinRows(w->ne[1] / w->stacked) ||
+      q.rows > kMaxMatrixRows)
+    return false;
+  if (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) return false;
+  const auto* x = Operand(q, 1);
+  if (x != nullptr && x->ne[0] != 0 && (x->ne[2] != 1 || x->ne[3] != 1)) return false;
+  format::TensorFormat f{.encoding = w->encoding, .params = w->params, .layout = w->layout};
+  f.shape = ir::ShapeOf({w->ne[0], w->ne[1]});
+  f.stacked = w->stacked;
+  // A stacked weight's products are its projections' (each its own tensor
+  // scale; the binding checks the slice): the first stands for them.
+  return w->ne[2] <= 1 && w->ne[3] <= 1 && w->stacked != 0 &&
+         Fp4GemmFits(f, 0, w->ne[1] / w->stacked);
+}
+// XM1: a declared-activation GEMM's input quantization alone (x F32 rows of
+// one batch, the payload Bytes(K, rows) U8 dense), where the policy names
+// the declared inputs, as the GEMM: block-FP8 (kFp8Gemm, ir::
+// Fp8PreparedBytes) and NVFP4 (NV4P, kFp4Gemm, ir::Fp4PreparedBytes).
+template <std::uint64_t (*Bytes)(std::uint64_t, std::uint64_t), const std::string_view* Option>
+bool AcceptsPrepareRows(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch) || Bytes(q.k, q.rows) == 0 || !q.policy.options ||
+      !std::ranges::contains(*q.policy.options, *Option))
     return false;
   const auto* x = Operand(q, 0);
   const auto* y = Operand(q, execution::kOutputOperand);
@@ -286,11 +353,13 @@ bool AcceptsPrepareFp8Rows(const execution::CapabilityQuery& q) {
          x->encoding == Encoding::kF32 && x->layout == Layout::kDense && ProductRows(*x) &&
          (y == nullptr || y->ne[0] == 0 ||
           (y->encoding == Encoding::kU8 && y->layout == Layout::kDense && Packed(*y, 1) &&
-           y->ne == std::array{ir::Fp8PreparedBytes(q.k, q.rows), std::uint64_t{1},
-                               std::uint64_t{1}, std::uint64_t{1}}));
+           y->ne == std::array{Bytes(q.k, q.rows), std::uint64_t{1}, std::uint64_t{1},
+                               std::uint64_t{1}}));
 }
-// XM1: kFp8Gemm's own checks over (w, x), then the payload of x's rows.
-bool AcceptsPreparedFp8(const execution::CapabilityQuery& q) {
+// XM1: the GEMM's own checks over (w, x), then the payload of x's rows.
+template <bool (*Plain)(const execution::CapabilityQuery&),
+          std::uint64_t (*Bytes)(std::uint64_t, std::uint64_t)>
+bool AcceptsPreparedRows(const execution::CapabilityQuery& q) {
   auto product = q;
   product.op = ir::Primitive(ir::Op::kMatMul);
   std::array<execution::OperandFormat, ir::kMaxSources + ir::kMaxOutputs> operands{};
@@ -305,14 +374,34 @@ bool AcceptsPreparedFp8(const execution::CapabilityQuery& q) {
     operands[count++] = o;
   }
   product.operands = std::span(operands).first(count);
-  if (!AcceptsFp8Gemm(product)) return false;
+  if (!Plain(product)) return false;
   const auto* x = Operand(q, 1);
   if (x && x->ne[0] != 0 && (x->ne[2] != 1 || x->ne[3] != 1)) return false;
   return payload == nullptr || payload->ne[0] == 0 ||
          (payload->encoding == Encoding::kU8 && payload->layout == Layout::kDense &&
           Packed(*payload, 1) &&
-          payload->ne == std::array{ir::Fp8PreparedBytes(q.k, q.rows), std::uint64_t{1},
-                                    std::uint64_t{1}, std::uint64_t{1}});
+          payload->ne ==
+              std::array{Bytes(q.k, q.rows), std::uint64_t{1}, std::uint64_t{1}, std::uint64_t{1}});
+}
+constexpr std::uint64_t Fp8Payload(std::uint64_t k, std::uint64_t rows) {
+  return ir::Fp8PreparedBytes(k, rows);
+}
+constexpr std::uint64_t Fp4Payload(std::uint64_t k, std::uint64_t rows) {
+  return ir::Fp4PreparedBytes(k, rows);
+}
+bool AcceptsPrepareFp8Rows(const execution::CapabilityQuery& q) {
+  return AcceptsPrepareRows<&Fp8Payload, &execution::kDeclaredFp8Inputs>(q);
+}
+bool AcceptsPreparedFp8(const execution::CapabilityQuery& q) {
+  return AcceptsPreparedRows<&AcceptsFp8Plain, &Fp8Payload>(q);
+}
+// NV4P: the NVFP4 forms' prepare; its rows from the GEMM's narrowest band
+// (a product of the input checks its own).
+bool AcceptsPrepareFp4Rows(const execution::CapabilityQuery& q) {
+  return AcceptsPrepareRows<&Fp4Payload, &execution::kDeclaredFp4Inputs>(q);
+}
+bool AcceptsPreparedFp4(const execution::CapabilityQuery& q) {
+  return AcceptsPreparedRows<&AcceptsFp4Plain, &Fp4Payload>(q);
 }
 bool AcceptsVector(const execution::CapabilityQuery& q) {
   if (!AcceptsProduct(q) || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
@@ -551,6 +640,31 @@ std::string TemplateText(Template t, std::string_view mma) {
       return "fp8_gemm's CUTLASS GEMM over the payload of prepare_fp8_rows (the same codes and "
              "scales fp8_gemm quantizes into its scratch, so the same sums bit for bit); raw x a "
              "read dependency only; scratch CUTLASS's workspace";
+    case Template::kFp4Gemm:
+      return "QuantizeRowsKernel (the input per row to NVFP4: row scale max |x| / (6 x 448), each "
+             "16 values' E4M3 scale searched as GGML's quantize_mmq_nvfp4, -use_fast_math as "
+             "llmp.nvfp4.gemm.cutlass's) into the call's scratch, then CUTLASS 4.8.1's SM120 "
+             "block-scaled NVFP4 GEMM (tile 128 x 128 x 256 ping-pong, tiles swizzled 8 along N "
+             "past 4,096 rows, F32 PerRowLinCombPerRowBiasEltAct epilogue: the row scale times "
+             "the tensor scale), llmp.nvfp4.gemm.cutlass's arithmetic bit for bit";
+    case Template::kFp4GluGemm:
+      return "QuantizeRowsKernel over GGML's CUDA GLU formula of gate and up (fused.glu_mul_mat, "
+             "each value computed twice, never stored) into the call's scratch, then fp4_gemm's "
+             "CUTLASS GEMM; with a residual (w, gate, up, b), the fp4_gemm_add epilogue";
+    case Template::kFp4GemmAdd:
+      return "QuantizeRowsKernel into the call's scratch, then fp4_gemm's CUTLASS GEMM whose "
+             "epilogue adds the residual (fused.mul_mat_add: beta 1, F32 C, one rounding as the "
+             "product then the add)";
+    case Template::kPrepareFp4Rows:
+      return "QuantizeRowsKernel alone (fp4_gemm's input quantization) into the U8 payload "
+             "[codes rows x K / 2, scale atoms of the rows padded to 128, each padded row's F32 "
+             "scale, each from a 256-byte boundary], shared by every prepared_fp4_gemm of the "
+             "input";
+    case Template::kPreparedFp4Gemm:
+      return "AlphaKernel (each row's scale times the weight's tensor scale, fp4_gemm's alpha) "
+             "into the call's scratch, then fp4_gemm's CUTLASS GEMM over the payload of "
+             "prepare_fp4_rows (the same codes and scales, so the same sums bit for bit); raw x "
+             "a read dependency only";
     case Template::kCount:
       break;
   }
@@ -572,9 +686,12 @@ Declared Declare(const Bound& b) {
   Declared d;
   d.bound = b;
   d.name = ImplementationName(b);
-  if (b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm) {
+  if (b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm ||
+      b.tmpl == Template::kPrepareFp4Rows || b.tmpl == Template::kPreparedFp4Gemm) {
     Bound whole = b;
-    whole.tmpl = Template::kFp8Gemm;
+    whole.tmpl = b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm
+                     ? Template::kFp8Gemm
+                     : Template::kFp4Gemm;
     d.splits = ImplementationName(whole);
   }
   const std::uint32_t k_multiple = std::max(DecoderKMultiple(b.gate), DecoderKMultiple(b.up));
@@ -624,20 +741,25 @@ Declared Declare(const Bound& b) {
     case Template::kMatrixFma:
     case Template::kDequantGemm:
     case Template::kFp8Gemm:
+    case Template::kFp4Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
     case Template::kFp8GluGemm:
     case Template::kFp8GemmAdd:
+    case Template::kFp4GluGemm:
+    case Template::kFp4GemmAdd:
       // (w, gate, up[, b]) and (w, x, b): AcceptsFp8Gemm checks the rest.
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
       d.rule_count = 3;
       break;
     case Template::kPrepareFp8Rows:
+    case Template::kPrepareFp4Rows:
       d.rules = {DenseRule(0, kF32), {}, {}};
       d.rule_count = 1;
       break;
     case Template::kPreparedFp8Gemm:
+    case Template::kPreparedFp4Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kU8)};
       d.rule_count = 3;
       break;
@@ -687,6 +809,17 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kPrepareFp8Rows ||
              static_cast<Template>(j) == Template::kPreparedFp8Gemm) &&
             (id != DecoderId::kFp8ScaledSplit || !fp8::Available()))
+          continue;
+        // NV4P: the GLU form is built and bit-checked, not declared: slower
+        // than the separate GLU and GEMM from 256 rows up (kFp4AddMinRows,
+        // products.h), so no row count selects it.
+        if (static_cast<Template>(j) == Template::kFp4GluGemm) continue;
+        if ((static_cast<Template>(j) == Template::kFp4Gemm ||
+             static_cast<Template>(j) == Template::kFp4GluGemm ||
+             static_cast<Template>(j) == Template::kFp4GemmAdd ||
+             static_cast<Template>(j) == Template::kPrepareFp4Rows ||
+             static_cast<Template>(j) == Template::kPreparedFp4Gemm) &&
+            (id != DecoderId::kNvfp4Atoms || !fp4::Available()))
           continue;
         if ((static_cast<Template>(j) == Template::kVectorI16 ||
              static_cast<Template>(j) == Template::kPrepareI16 ||
@@ -847,6 +980,61 @@ Implementation Declaration(const Declared& d) {
       c.device.needs = execution::kFp8Mma;
       c.row_invariant = false;
       c.priority = 5;
+      break;
+    case Template::kFp4Gemm:
+    case Template::kFp4GluGemm:
+    case Template::kFp4GemmAdd:
+    case Template::kPrepareFp4Rows:
+    case Template::kPreparedFp4Gemm:
+      // NV4P: a checkpoint-declared W4A4 weight's own arithmetic, the
+      // arithmetic of llmp.nvfp4.gemm.cutlass (which it outranks), from that
+      // GEMM's measured band (AcceptsFp4Plain); the residual form, bit-equal to
+      // the separate GEMM and add, from kFp4AddMinRows (measured, products.h,
+      // docs/experiments/m35-nv4p operator screen); prepare and prepared split the plain form at
+      // its quantization, so that the products of one input share one.
+      // CUTLASS's tile does not depend on the rows, but its swizzle does
+      // past 4,096 rows: not row-invariant (verify plans keep the vector
+      // kernels). sm_121a's FP4 MMA only.
+      switch (d.bound.tmpl) {
+        case Template::kFp4Gemm:
+          c.op = ir::Primitive(ir::Op::kMatMul);
+          c.accepts = &AcceptsFp4Gemm;
+          break;
+        case Template::kFp4GluGemm:
+        case Template::kFp4GemmAdd:
+          c.op = operation = d.bound.tmpl == Template::kFp4GluGemm
+                                 ? ir::Fused(ir::FusedKind::kGluMatMul)
+                                 : ir::Fused(ir::FusedKind::kMatMulAdd);
+          c.accepts = &AcceptsFp4Gemm;
+          c.shape.min_rows = kFp4AddMinRows;
+          break;
+        case Template::kPrepareFp4Rows:
+          c.op = operation = ir::Fused(ir::FusedKind::kPrepareFp4Rows);
+          c.accepts = &AcceptsPrepareFp4Rows;
+          c.splits = d.splits;
+          break;
+        default:
+          c.op = operation = ir::Fused(ir::FusedKind::kPreparedFp4Product);
+          c.accepts = &AcceptsPreparedFp4;
+          c.splits = d.splits;
+          break;
+      }
+      c.shape.max_rows = kMaxMatrixRows;
+      c.shape.k_multiple = fp4::kKMultiple;
+      if (d.bound.tmpl != Template::kPrepareFp4Rows) {
+        c.shape.n_multiple = 4;
+        c.expansion = execution::Expansion::kTransientWorkspace;
+      }
+      c.device.min_arch = 121;
+      c.device.max_arch = 121;
+      c.device.needs = execution::kFp4Mma | execution::kBlockScaledMma;
+      // The native rung of the GEMM it outranks (the weight's own FP4 codes
+      // on FP4 tensor cores, nothing decoded), one priority above it (the
+      // ggml family's 4 plus its native-product 8: capabilities.cc), so it
+      // takes the declared weights in atoms that both accept.
+      c.rung = execution::Rung::kNative;
+      c.row_invariant = false;
+      c.priority = 13;
       break;
     case Template::kVectorGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulGlu);

@@ -19,6 +19,7 @@
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "ir/op.h"
+#include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
@@ -552,11 +553,21 @@ namespace {
 constexpr std::uint64_t Round256(std::uint64_t b) { return (b + 255) / 256 * 256; }
 }  // namespace
 
+bool Fp8TensorScaled(const format::TensorFormat& f) {
+  return f.encoding == Encoding::kFp8Scaled && f.stacked != 0 && f.shape.ne[1] % f.stacked == 0 &&
+         f.params.block_cols == f.shape.ne[0] &&
+         f.params.block_rows == f.shape.ne[1] / f.stacked &&
+         (f.params.block_rows != fp8::kGroup || f.params.block_cols != fp8::kGroup);
+}
+
 bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64_t outputs) {
   constexpr std::uint64_t kBlock = fp8::kGroup;
+  // 128 x 128 blocks, or (NV4P) one block a projection, which the GEMM
+  // reads as such a grid of its scale (Fp8TensorScaled).
   if (!fp8::Available() || f.encoding != Encoding::kFp8Scaled || f.layout != Layout::kSplit ||
-      !f.params.fp8_inputs || f.params.tensor_scale || f.params.block_rows != kBlock ||
-      f.params.block_cols != kBlock || f.stacked == 0 || outputs == 0)
+      !f.params.fp8_inputs || f.params.tensor_scale ||
+      !((f.params.block_rows == kBlock && f.params.block_cols == kBlock) || Fp8TensorScaled(f)) ||
+      f.stacked == 0 || outputs == 0)
     return false;
   const std::uint64_t k = f.shape.ne[0];
   const std::uint64_t n = f.shape.ne[1];
@@ -570,7 +581,7 @@ bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
 }
 
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual, bool prepared) {
+                             bool residual, bool prepared, bool tensor_scaled) {
   if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
   // Sized for either tile, so that a forced tile (Product::gemm_tile) fits.
@@ -578,9 +589,12 @@ std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64
     return fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k),
                           residual, tile);
   };
-  const std::uint64_t workspace = std::max(workspace_of(64), workspace_of(128));
-  if (prepared) return workspace;
-  return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) + workspace;
+  const std::uint64_t workspace = Round256(std::max(workspace_of(64), workspace_of(128)));
+  // A tensor-scaled weight's scale grid (FillScaleGrid) after the rest.
+  const std::uint64_t grid =
+      tensor_scaled ? Round256((outputs / fp8::kGroup) * (k / fp8::kGroup) * 4) : 0;
+  if (prepared) return workspace + grid;
+  return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) + workspace + grid;
 }
 
 static_assert(fp8::kGroup == ir::kFp8PreparedGroup);
@@ -668,7 +682,9 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     return Refused(
         "fp8 gemm: prepared rows are one 16-byte aligned payload of codes then scales, with no "
         "GLU");
-  const std::uint64_t need = Fp8GemmScratch(op->k, p.outputs, p.rows, residual, prepared);
+  const bool tensor_scaled = Fp8TensorScaled(f);
+  const std::uint64_t need =
+      Fp8GemmScratch(op->k, p.outputs, p.rows, residual, prepared, tensor_scaled);
   // Prepared rows may leave no workspace to need (and none given).
   if (need != 0 || !prepared) {
     if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
@@ -698,6 +714,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     codes = const_cast<void*>(p.prepared_codes);
     scales = const_cast<float*>(p.prepared_scales);
   }
+  // A tensor-scaled weight's grid, filled per call at the scratch's end.
+  float* grid = tensor_scaled ? reinterpret_cast<float*>(
+                                    base + need - Round256((p.outputs / fp8::kGroup) * grid_cols * 4))
+                              : nullptr;
   const fp8::Gemm gemm{
       .m = static_cast<int>(p.rows),
       .n = static_cast<int>(p.outputs),
@@ -705,7 +725,9 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .a = codes,
       .a_scales = scales,
       .b = op->data + p.first * op->k,
-      .b_scales = reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
+      .b_scales = tensor_scaled
+                      ? grid
+                      : reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
       .d = p.y,
       .ldd = static_cast<std::int64_t>(p.y_stride),
       .workspace =
@@ -727,9 +749,187 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
                                         codes, scales, stream);
   if (const int e = quantized; e != 0)
     return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));
+  if (tensor_scaled) {
+    if (const int e = fp8::FillScaleGrid(reinterpret_cast<const float*>(op->scales),
+                                         f.params.block_rows, p.first,
+                                         static_cast<std::uint32_t>(p.outputs / fp8::kGroup),
+                                         static_cast<std::uint32_t>(grid_cols), grid, stream);
+        e != 0)
+      return std::unexpected(std::format("fp8 gemm: scale grid: CUDA error {}", e));
+  }
   if (const int e = fp8::Run(gemm, stream); e != 0)
     return std::unexpected(
         std::format("fp8 gemm: CUTLASS {} ({})", e > 0 ? "refused" : "failed", e));
+  return {};
+}
+
+bool Fp4GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64_t outputs) {
+  if (!fp4::Available() || f.encoding != Encoding::kNvfp4 || f.layout != Layout::kScaleAtoms ||
+      !f.params.fp4_inputs || !f.params.tensor_scale || f.stacked == 0 || outputs == 0 ||
+      f.shape.ne[2] > 1 || f.shape.ne[3] > 1)
+    return false;
+  const std::uint64_t k = f.shape.ne[0];
+  const std::uint64_t n = f.shape.ne[1];
+  if (k == 0 || k % fp4::kKMultiple != 0 || k > (std::uint64_t{1} << 20) || n % f.stacked != 0 ||
+      outputs % 4 != 0 || first > n || outputs > n - first ||
+      outputs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      fp4::PaddedRows(n) / fp4::kAtomRows > 65535U)
+    return false;
+  // The slice from a whole atom row (its scales then start a 128-row atom
+  // group), within one stacked projection (one tensor scale).
+  const std::uint64_t per = n / f.stacked;
+  return first % fp4::kAtomRows == 0 && first / per == (first + outputs - 1) / per;
+}
+
+std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
+                             bool residual, bool prepared) {
+  if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+    return 0;
+  const std::uint64_t workspace = fp4::Workspace(static_cast<int>(rows), static_cast<int>(outputs),
+                                                 static_cast<int>(k), residual);
+  if (prepared) return Round256(fp4::PaddedRows(rows) * 4) + workspace;
+  return fp4::RowsLayout{.k = k, .rows = rows}.bytes() + workspace;
+}
+
+static_assert(fp4::kKMultiple == ir::kFp4PreparedKMultiple);
+
+Status RunFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+                     void* payload, std::uint64_t payload_bytes, Stream stream) {
+  const std::uint64_t need = ir::Fp4PreparedBytes(k, rows);
+  if (!fp4::Available() || need == 0 || rows > kMaxMatrixRows)
+    return Refused(std::format(
+        "fp4 prepare: needs sm_121a, K a multiple of 64 to 2^20 and 1 to {} rows (K {}, rows {})",
+        kMaxMatrixRows, k, rows));
+  const fp4::RowsLayout q{.k = k, .rows = rows};
+  static_assert(sizeof(float) == 4);
+  if (q.bytes() != need || q.scales() != ir::Fp4PreparedScalesOffset(k, rows) ||
+      q.row_scales() != ir::Fp4PreparedRowScalesOffset(k, rows))
+    return Refused("fp4 prepare: the payload schema differs from the rows' layout");
+  if (x == nullptr || payload == nullptr || payload_bytes < need ||
+      reinterpret_cast<std::uintptr_t>(payload) % 16 != 0 || (rows > 1 && x_stride < k) ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 != 0 || x_stride % 4 != 0)
+    return Refused(std::format(
+        "fp4 prepare: x 16-byte aligned rows of whole float4s, a payload of {} bytes 16-byte "
+        "aligned",
+        need));
+  if (!Apart(x, ((rows - 1) * x_stride + k) * 4, payload, need))
+    return Refused("fp4 prepare: the payload overlaps x");
+  auto* base = static_cast<std::byte*>(payload);
+  if (const int e = fp4::Quantize(x, static_cast<std::uint32_t>(rows), x_stride,
+                                  static_cast<std::uint32_t>(k), nullptr, base + q.codes(),
+                                  base + q.scales(),
+                                  reinterpret_cast<float*>(base + q.row_scales()), stream);
+      e != 0)
+    return std::unexpected(std::format("fp4 prepare: CUDA error {}", e));
+  return {};
+}
+
+Status RunFp4Gemm(const Product& p, Stream stream) {
+  const auto op = OperandOf(p.weight);
+  if (!op) return std::unexpected(op.error());
+  const auto& f = p.weight.format;
+  if (!Fp4GemmFits(f, p.first, p.outputs) || op->tensor_scale == nullptr ||
+      op->rows_per_scale == 0)
+    return Refused(std::format(
+        "fp4 gemm: needs a declared-W4A4 NVFP4 weight in scale atoms with its tensor scale on "
+        "sm_121a, K a multiple of 64, outputs a multiple of 4 from a 128-row atom within one "
+        "projection (outputs [{}, {}) of {})",
+        p.first, p.first + p.outputs, op->rows));
+  if (p.rows == 0 || p.rows > kMaxMatrixRows)
+    return Refused(std::format("fp4 gemm: rows {} (1 to {})", p.rows, kMaxMatrixRows));
+  if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok)
+    return ok;
+  if (reinterpret_cast<std::uintptr_t>(p.y) % 16 != 0 || p.y_stride % 4 != 0)
+    return Refused(
+        "fp4 gemm: the output must be 16-byte aligned with a row stride of whole float4s");
+  const auto span = [&](std::uint64_t stride, std::uint64_t width) {
+    return ((p.rows - 1) * stride + width) * 4;
+  };
+  if (p.up != nullptr) {
+    if (auto ok = CheckRows(p.up, p.rows, p.up_stride, op->k, p.y, p.y_stride, p.outputs); !ok)
+      return ok;
+    if (p.glu.swapped ||
+        static_cast<std::uint8_t>(p.glu.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai))
+      return Refused("fp4 gemm: the GLU of two sources, of a known kind");
+    if (!Apart(p.up, span(p.up_stride, op->k), p.y, span(p.y_stride, p.outputs)))
+      return Refused("fp4 gemm: the GLU's up overlaps the output");
+  }
+  if (p.c != nullptr) {
+    if (reinterpret_cast<std::uintptr_t>(p.c) % 16 != 0 || p.c_stride % 4 != 0 ||
+        (p.rows > 1 && p.c_stride < p.outputs))
+      return Refused(
+          "fp4 gemm: the residual must be 16-byte aligned with rows of whole float4s, a row "
+          "apart");
+    if (!Apart(p.c, span(p.c_stride, p.outputs), p.y, span(p.y_stride, p.outputs)))
+      return Refused("fp4 gemm: the residual overlaps the output");
+  }
+  const bool residual = p.c != nullptr;
+  const bool prepared = p.prepared_codes != nullptr || p.prepared_scales != nullptr;
+  const fp4::RowsLayout q{.k = op->k, .rows = p.rows};
+  const auto* payload = static_cast<const std::byte*>(p.prepared_codes);
+  if (prepared && (p.prepared_codes == nullptr || p.up != nullptr ||
+                   reinterpret_cast<std::uintptr_t>(p.prepared_codes) % 16 != 0 ||
+                   (p.prepared_scales != nullptr &&
+                    reinterpret_cast<const std::byte*>(p.prepared_scales) != payload + q.scales())))
+    return Refused(
+        "fp4 gemm: prepared rows are one 16-byte aligned payload of codes, atoms and row scales, "
+        "with no GLU");
+  const std::uint64_t need = Fp4GemmScratch(op->k, p.outputs, p.rows, residual, prepared);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, span(p.x_stride, op->k), p.y,
+                             span(p.y_stride, p.outputs));
+      !ok)
+    return ok;
+  if (p.up != nullptr && !Apart(p.scratch, need, p.up, span(p.up_stride, op->k)))
+    return Refused("fp4 gemm: the scratch overlaps the GLU's up");
+  if (residual && !Apart(p.scratch, need, p.c, span(p.c_stride, p.outputs)))
+    return Refused("fp4 gemm: the scratch overlaps the residual");
+  if (prepared) {
+    const std::uint64_t bytes = ir::Fp4PreparedBytes(op->k, p.rows);
+    if (bytes != q.bytes() || !Apart(payload, bytes, p.y, span(p.y_stride, p.outputs)) ||
+        (residual && !Apart(payload, bytes, p.c, span(p.c_stride, p.outputs))) ||
+        !Apart(payload, bytes, p.scratch, need))
+      return Refused("fp4 gemm: the prepared rows overlap the output, residual or scratch");
+  }
+  const float* tensor_scale = op->tensor_scale + p.first / op->rows_per_scale;
+  auto* base = static_cast<std::byte*>(p.scratch);
+  const std::byte* rows = prepared ? payload : base;
+  float* alpha = reinterpret_cast<float*>(prepared ? base : base + q.row_scales());
+  void* workspace = prepared ? base + Round256(fp4::PaddedRows(p.rows) * 4) : base + q.bytes();
+  const fp4::Gemm gemm{
+      .m = static_cast<int>(p.rows),
+      .n = static_cast<int>(p.outputs),
+      .k = static_cast<int>(op->k),
+      .a = rows + q.codes(),
+      .a_scales = rows + q.scales(),
+      .b = op->data + p.first * (op->k / 2),
+      .b_scales = op->scales + p.first * (op->k / fp4::kBlock),
+      .alpha = alpha,
+      .d = p.y,
+      .ldd = static_cast<std::int64_t>(p.y_stride),
+      .workspace = fp4::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
+                                  static_cast<int>(op->k), residual) != 0
+                       ? workspace
+                       : nullptr,
+      .c = p.c,
+      .ldc = static_cast<std::int64_t>(p.c_stride)};
+  const auto rows32 = static_cast<std::uint32_t>(p.rows);
+  const auto k32 = static_cast<std::uint32_t>(op->k);
+  int e = 0;
+  if (prepared) {
+    e = fp4::Alpha(reinterpret_cast<const float*>(payload + q.row_scales()), tensor_scale,
+                   static_cast<std::uint32_t>(fp4::PaddedRows(p.rows)), alpha, stream);
+  } else if (p.up != nullptr) {
+    e = fp4::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit, ir::kSwiGluOaiAlpha,
+                         p.x, p.x_stride, p.up, p.up_stride, rows32, k32, tensor_scale,
+                         base + q.codes(), base + q.scales(), alpha, stream);
+  } else {
+    e = fp4::Quantize(p.x, rows32, p.x_stride, k32, tensor_scale, base + q.codes(),
+                      base + q.scales(), alpha, stream);
+  }
+  if (e != 0) return std::unexpected(std::format("fp4 gemm: input quantization: CUDA error {}", e));
+  if (const int r = fp4::Run(gemm, stream); r != 0)
+    return std::unexpected(
+        std::format("fp4 gemm: CUTLASS {} ({})", r > 0 ? "refused" : "failed", r));
   return {};
 }
 

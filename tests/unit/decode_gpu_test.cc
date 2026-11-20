@@ -62,6 +62,7 @@
 #include "format/tensor_format.h"
 #include "ir/builder.h"
 #include "ir/op.h"
+#include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/grouped_route.h"
 #include "kernels/decode/i16_products.h"
@@ -2603,9 +2604,13 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // the block-FP8 prefill GEMM and its fused GLU and residual forms where
   // the build has it (FP8P, XM4), and its preparation and GEMM over
   // prepared rows (XM1); the NVFP4 integer products, vector and
-  // vector_glu by split and scale atoms by int8 and FP4 input (XM8c).
-  EXPECT_EQ(declared.size(),
-            (kDecoders.size() * 6) + 10 + 2 + 4 + 8 - no_mma + (decode::fp8::Available() ? 5 : 0));
+  // vector_glu by split and scale atoms by int8 and FP4 input (XM8c); the
+  // NVFP4 W4A4 GEMM, its GLU and residual forms, its preparation and its
+  // GEMM over prepared rows where the build has it (NV4P; its GLU form is
+  // built, not declared).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 + 4 + 8 - no_mma +
+                                 (decode::fp8::Available() ? 5 : 0) +
+                                 (decode::fp4::Available() ? 4 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -2625,9 +2630,26 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       EXPECT_EQ(impl.capability->device.min_arch, 121U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
-    EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm || fp8_gemm
-                                              ? execution::Expansion::kTransientWorkspace
-                                              : execution::Expansion::kNone);
+    // NV4P: the W4A4 GEMM's forms, the native rung of llmp.nvfp4.gemm.cutlass
+    // (workspace for the quantized input, none for the preparation alone).
+    const bool fp4_gemm = bound->tmpl == decode::Template::kFp4Gemm ||
+                          bound->tmpl == decode::Template::kFp4GluGemm ||
+                          bound->tmpl == decode::Template::kFp4GemmAdd ||
+                          bound->tmpl == decode::Template::kPreparedFp4Gemm;
+    const bool fp4_form = fp4_gemm || bound->tmpl == decode::Template::kPrepareFp4Rows;
+    if (fp4_form) {
+      EXPECT_EQ(bound->gate, DecoderId::kNvfp4Atoms);
+      EXPECT_EQ(impl.capability->device.min_arch, 121U);
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_NE(bound->tmpl, decode::Template::kFp4GluGemm);
+      if (bound->tmpl == decode::Template::kFp4GemmAdd) {
+        EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp4AddMinRows);
+      }
+    }
+    EXPECT_EQ(impl.capability->expansion,
+              bound->tmpl == decode::Template::kDequantGemm || fp8_gemm || fp4_gemm
+                  ? execution::Expansion::kTransientWorkspace
+                  : execution::Expansion::kNone);
     if (fp8_gemm) {
       EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
       EXPECT_EQ(impl.capability->shape.min_rows,
@@ -2651,11 +2673,13 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
-    EXPECT_EQ(impl.capability->rung,
-              (bound->gate == DecoderId::kBf16Dense || bound->gate == DecoderId::kF16Dense) &&
-                      (bound->up == DecoderId::kBf16Dense || bound->up == DecoderId::kF16Dense)
-                  ? execution::Rung::kNative
-                  : execution::Rung::kOnChipDecode);
+    EXPECT_EQ(
+        impl.capability->rung,
+        fp4_form ||
+                ((bound->gate == DecoderId::kBf16Dense || bound->gate == DecoderId::kF16Dense) &&
+                 (bound->up == DecoderId::kBf16Dense || bound->up == DecoderId::kF16Dense))
+            ? execution::Rung::kNative
+            : execution::Rung::kOnChipDecode);
   }
   execution::Implementation stale = declared.front();
   stale.variant += " (another)";

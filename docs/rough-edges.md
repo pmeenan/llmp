@@ -28,6 +28,28 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-085: Two translation units instantiating the same CUTLASS block-scaled GEMM kernel left one copy without its shared-memory attribute, so `cudaLaunchKernel` failed with "invalid argument"  (2026-11-19, status: worked-around, slice NV4P)
+
+Spark (GB10, sm_121a), CUDA 13, CUTLASS's SM120 block-scaled NVFP4 GEMM
+(`nv_float4_t<float_e2m1_t>`, tile 128x128x256, cluster 1x1x1). The decode
+module's declared-W4A4 GEMM (`fp4_gemm.cu`) first used `ElementC = void` (default scheduler) for
+its no-residual form, which is the very kernel type `kernels/ggml/
+nvfp4_cutlass.cu` instantiates. Both units define the kernel's device symbol;
+the linker keeps one copy and the shared-memory opt-in
+(`cudaFuncSetAttribute(MaxDynamicSharedMemorySize)`) that each unit's caller
+set applied to the other unit's copy, so the launch of the copy without it
+failed with `cudaErrorInvalidValue` ("invalid argument", no other hint) once
+the kernel needed more than the default 48 KB. Passed on a build where the
+symbols resolved the other way, which hid it. Fix: the module's kernel types
+differ from `nvfp4_cutlass.cu`'s by construction: the plain and prepared forms
+use `Config<void, cutlass::gemm::PersistentScheduler>` (the scheduler named
+explicitly), the residual form `Config<float, void>` (`ElementC = float`), so
+no device symbol is shared.
+Lesson: a CUTLASS kernel type used in two units must be made distinct (or
+exist in one unit); an "invalid argument" from `cudaLaunchKernel` of a CUTLASS
+kernel that sets a shared-memory attribute is this until proven otherwise.
+The explicit scheduler and the float `ElementC` are what separate the symbols.
+
 ## RE-084: Archived "main" quality dumps go stale: gate a kernel change against main measured the same day  (2026-11-20, status: worked-around, slice GDNP)
 
 GDNP part 1 compared its chunked GDN kernel's F17 distances to the BF16

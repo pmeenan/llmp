@@ -911,9 +911,12 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
         w.dims[1] > std::numeric_limits<std::uint32_t>::max()) {
       return refuse("a ModelOpt FP8 weight that is not E4M3 codes [N, K] with one F32 scale");
     }
-    // One block the size of the matrix: the scale grid is 1 x 1.
+    // One block the size of the matrix: the scale grid is 1 x 1. A module
+    // with its static `input_scale` declares FP8 activations (W8A8; NV4P,
+    // D-130 as amended), recorded as the format's fp8_inputs.
     format::TensorFormat f{.layout = format::Layout::kSplit};
     f.encoding = Encoding::kFp8Scaled;
+    f.params.fp8_inputs = p.fp8_inputs;
     f.shape = {.ne = {w.dims[1], w.dims[0], 1, 1}, .rank = 2};
     f.params.block_rows = static_cast<std::uint32_t>(w.dims[0]);
     f.params.block_cols = static_cast<std::uint32_t>(w.dims[1]);
@@ -2034,7 +2037,9 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                                   : find(module + ".weight_scale_2"),
               .block_rows = q.block_rows,
               .block_cols = q.block_cols,
-              .fp8_inputs = q.fp8_dynamic_inputs};
+              .fp8_inputs = *scheme == QuantScheme::kFp8Tensor
+                                ? find(module + ".input_scale").has_value()
+                                : q.fp8_dynamic_inputs};
     if (!pair.tensor_scale && *scheme == QuantScheme::kNvfp4) {
       pair.tensor_scale = inherited(module);
     }

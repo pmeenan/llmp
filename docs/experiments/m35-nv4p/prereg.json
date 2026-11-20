@@ -1,0 +1,51 @@
+{
+ "slice": "NV4P (M3.5): declared-W4A4 NVFP4 prefill toward vLLM",
+ "written": "2026-11-19, after the baseline census (main 5739f804, refbuild cb6d35d3d82c8c07) and before any gate of the change",
+ "census_basis": "Qwen3.8-27B NVFP4 (artifact 16271518...) 8K prefill under nsys: busy 9,784 ms; the ModelOpt per-tensor FP8 linears (GDN qkv/z/out, attention q/k/v/o) on the decode tiles (W8A16) 6,010 ms; the W4A4 NVFP4 GEMMs 1,444 ms, their quantization 435 ms, the MLP GLU 469 ms, residual adds 275 ms",
+ "changes": {
+  "A": "ModelOpt FP8 modules with their static input_scale declare FP8 activations at import (fp8_inputs); the block-FP8 W8A8 GEMM reads their one block a projection as a 128 x 128 grid of that scale (input quantized per row and 128-value group, finer than the declared static scale). Re-import of the 27B NVFP4 (and Ornith NVFP4) needed.",
+  "B": "Declared-W4A4 NVFP4 dense products in the decode module (llmp.decode.fp4_gemm): llmp.nvfp4.gemm.cutlass's arithmetic bit for bit, with the GLU folded into the input quantization and the residual add into the epilogue from 1,024 rows, and one quantization per shared input (shared_fp4_inputs)."
+ },
+ "quality": {
+  "A": "Qwen3.8-27B NVFP4 new import against vLLM v0.33.0 with F17's bounds (bounds-q38-27b-nvfp4-short.json, -depth.json: vLLM's own geometry spread); if a bound fails, re-gate on the BF16 truth (F17 truth_verdict.py): pass when no farther from the truth than vLLM on mean |dNLL|, hard mismatches and PPL (rule 11: closer to truth passes).",
+  "B": "Bit-equal: fp4_gemm_gpu_test (memcmp against llmp.nvfp4.gemm.cutlass, GGML's GLU then the GEMM, the product then the add, prepared rows); no quality gate owed for B alone."
+ },
+ "speed": {
+  "protocol": "3 rounds, arms alternated (new, main refbuild, vLLM on the 27B), page cache dropped per arm (gate.sh); 8K prefill median of repeats 2-3, C1/C2/C4 bench.py batch (1,024-ID prompts, 128 tokens)",
+  "bounds": {
+   "27b_prefill": "A+B must be >= 1.05x main with disjoint ranges (expected well above: the tiles' 6.0 s against FP8P's measured 1.6-11x for the FP8 GEMM)",
+   "27b_c1_c2_c4": "no cell below main's min over rounds by more than main's own range (decode rows < 32 take neither change; C4 at 4 rows takes fp4_gemm bit for bit as before)",
+   "llama_70b_prefill": "B alone: >= 1.05x main, or a paper cut (B's fused operators >= 1.05x in a screen with disjoint ranges) with no end-to-end cell below main's range",
+   "llama_70b_c1_c2_c4": "no regression beyond main's range"
+  }
+ },
+ "decision_tree": {
+  "A quality pass, speed pass": "land A",
+  "A quality fail on vLLM bounds, truth re-gate pass": "land A, record both",
+  "A quality fail on both": "do not land A's declaration (keep W8A16 for ModelOpt FP8); hand back with numbers",
+  "B a fused form slower in an operator screen at some rows": "raise kFp4FusedMinRows to the measured row from which it wins, or drop that form",
+  "B end to end regression on any cell": "do not land the regressing form; record"
+ },
+ "rerun_2026_11_20": {
+  "written": "2026-11-20, after the cause of the plain-GEMM screen losses was found (below) and before the screens and gates it governs",
+  "cause": "the plain fp4_gemm ran CUTLASS's kernel with a float source operand (ElementC float at beta 0: not read, but three C stages in the epilogue's shared memory), where llmp.nvfp4.gemm.cutlass's has none; and the screen's two arms differed (the CUTLASS arm one weight copy, warm in L2 for a 16 MB o_proj, ours two; the plain arm of the down projections read an all-zero buffer (the GLU output before any GLU ran) where the CUTLASS arm read the input, and the bit check compared an output with itself)",
+  "fix": "the plain and prepared forms run nvfp4_cutlass.cu's configuration exactly (ElementC void; the persistent scheduler named so the device symbol differs); the residual form keeps the float source; the screen's arms read the same input and rotate the same 2 weight copies, outputs checked against each other",
+  "screen": {
+   "protocol": "llmp_decode_templates --case fp4_fused and --case fp4_shared on spark-b under spark-job --gpu, 7 ABBA batches of 64 launches a cell, rows 4 to 8192",
+   "plain_fp4_gemm": "every cell at least the incumbent's speed: fp4_gemm median <= llmp.nvfp4.gemm.cutlass median, or the two ranges overlap; a cell with disjoint ranges and fp4_gemm slower fails",
+   "fp4_gemm_add": "runs from the smallest measured row from which, at every larger measured row of both o_proj shapes, it is >= 1.05x GEMM + ggml.add with disjoint ranges (kFp4AddMinRows); never below",
+   "prepared_fp4": "the shared quantization (prepare_fp4_rows + prepared_fp4_gemm) runs from the smallest measured row from which, at every larger measured row of every set, it is faster than the better of each-CUTLASS and each-fp4_gemm with disjoint ranges (7 batches an arm, AGENTS.md rule 11's smaller-gain clause) and >= 1.05x at the rows that decide the e2e prefill cells (512 and up); below it the products quantize their own input",
+   "decision_tree": {
+    "plain cells all pass": "keep fp4_gemm over the incumbent at its band",
+    "plain cells fail at some (K, N, rows)": "give way to llmp.nvfp4.gemm.cutlass there by a generic shape rule (K, N, rows; never a model), re-screen those cells",
+    "add or prepared loses at a row the constant admits": "raise its minimum rows to the measured row; if no row wins, drop the form from selection"
+   }
+  },
+  "end_to_end": {
+   "protocol": "3 rounds alternated against refbuild d9d91f90 (29951e176d694b93), page cache dropped per arm; 27B on spark (gate.sh, ARMS='new main', MODES='speed batch', the new import in a temporary store), 70B NVFP4 on spark-b (m35-f11 gate.sh native-bench, 8K speed and batch C1/C2/C4)",
+   "27b_prefill": ">= 1.05x main, disjoint ranges",
+   "70b_prefill": ">= 1.05x main disjoint, or a paper cut (operator >= 1.05x in the screen) with no e2e cell below main's range",
+   "c1_c2_c4_and_decode": "no cell's new median below main's minimum over rounds by more than main's own range (max - min)"
+  }
+ }
+}

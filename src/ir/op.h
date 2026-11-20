@@ -314,6 +314,28 @@ constexpr std::uint64_t Fp8PreparedBytes(std::uint64_t k, std::uint64_t rows) {
     return 0;
   return Fp8PreparedScalesOffset(k, rows) + (k / kFp8PreparedGroup) * rows * 4;
 }
+// Declared-W4A4 NVFP4 prepared rows (kPrepareFp4Rows; schema in
+// op_traits.inc): the rows' E2M1 codes, rows · K / 2 bytes; from the next
+// 256-byte boundary their E4M3 scales (one per 16 values) in CUTLASS's
+// scale atoms of the rows padded to 128, PaddedRows · K / 16 bytes; from
+// the next 256-byte boundary each padded row's F32 scale. 0 when K is not
+// a multiple of 64 (an atom's columns) or past 2^20, or rows past 2^31.
+inline constexpr std::uint64_t kFp4PreparedKMultiple = 64;
+constexpr std::uint64_t Fp4PreparedPaddedRows(std::uint64_t rows) {
+  return (rows + 127) / 128 * 128;
+}
+constexpr std::uint64_t Fp4PreparedScalesOffset(std::uint64_t k, std::uint64_t rows) {
+  return (rows * (k / 2) + 255) / 256 * 256;
+}
+constexpr std::uint64_t Fp4PreparedRowScalesOffset(std::uint64_t k, std::uint64_t rows) {
+  return Fp4PreparedScalesOffset(k, rows) + (Fp4PreparedPaddedRows(rows) * (k / 16) + 255) / 256 * 256;
+}
+constexpr std::uint64_t Fp4PreparedBytes(std::uint64_t k, std::uint64_t rows) {
+  if (k == 0 || rows == 0 || k % kFp4PreparedKMultiple != 0 || k > (1ULL << 20) ||
+      rows >= (1ULL << 31))
+    return 0;
+  return Fp4PreparedRowScalesOffset(k, rows) + (Fp4PreparedPaddedRows(rows) * 4 + 255) / 256 * 256;
+}
 
 enum class Op : std::uint16_t {
 #define LLMP_PRIMITIVE(op, ...) op,

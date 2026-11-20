@@ -26,8 +26,11 @@ if(LLMP_CUDA)
   # built with the flags CUTLASS's examples use.
   # fp8_glu.cu (XM4) computes GGML's GLU values as GGML's unary.cu does,
   # with its flags (-use_fast_math), before the same quantization.
-  add_library(llmp_decode_cutlass STATIC fp8_gemm.cu fp8_glu.cu)
-  set_source_files_properties(fp8_glu.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math")
+  # fp4_gemm.cu and fp4_quant.cu (NV4P): the declared-W4A4 NVFP4 GEMM and its
+  # input quantization, the latter with llmp_moe.cu's flags (-use_fast_math)
+  # so that its codes and scales are llmp.nvfp4.gemm.cutlass's.
+  add_library(llmp_decode_cutlass STATIC fp8_gemm.cu fp8_glu.cu fp4_gemm.cu fp4_quant.cu)
+  set_source_files_properties(fp8_glu.cu fp4_quant.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math")
   target_include_directories(llmp_decode_cutlass PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_decode_cutlass PRIVATE llmp_cutlass_headers)
   set_target_properties(llmp_decode_cutlass PROPERTIES CUDA_ARCHITECTURES 121a-real)
@@ -73,7 +76,7 @@ if(LLMP_CUDA)
   # hashed at build time into a generated source (module_digest.cmake). A
   # file added here without being listed fails the next configure.
   set(module_files CMakeLists.txt affine_tiles.h decode_affine.cu decode_dense.cu decode_iq1.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
-                   decode_q8_0.cu decoders.cuh dequant_gemm.cc fp8_gemm.cu fp8_gemm.h fp8_glu.cu ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
+                   decode_q8_0.cu decoders.cuh dequant_gemm.cc fp4_gemm.cu fp4_gemm.h fp4_quant.cu fp8_gemm.cu fp8_gemm.h fp8_glu.cu ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
                    i16_products.h i16_products.cu module_digest.cmake nvfp4_w4a8.cu nvfp4_w4a8.h nvfp4_w4a8_fp4.cu nvfp4_w4a8_fp4.h ../device/nvfp4_quantize.cuh operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_i16.cc selected_i16.h selected_fp8_rows.cc selected_fp8_rows.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")

@@ -689,6 +689,27 @@ an artifact with declared FP8 activations, an alias not at `"bf16"`), no
 mapping may set it, and the settings report says "no effect" elsewhere
 ([runtime-serving.md](runtime-serving.md)).
 
+**Amendment (NV4P, 2026-11-19; proposed by the slice; accepted by the owner
+2026-11-20: "Yes, allow fp8 checkpoints to quantize inputs dynamically").** A ModelOpt per-tensor FP8 module (`quant_algo` FP8 with a static
+per-tensor `input_scale`, as in NVIDIA's `MIXED_PRECISION` NVFP4 checkpoints,
+e.g. Qwen3.8-27B NVFP4's attention and GDN linears) declares FP8 activations
+at import (`fp8_inputs`) and takes the same W8A8 path as the FineGrainedFP8
+amendment above: at 32 or more rows on sm_121a, its input quantized to E4M3
+per row and 128-value group by the dynamic scheme (finer than the checkpoint's
+one static `input_scale`, and not that scale), CUTLASS's blockwise FP8 GEMM
+over the per-tensor weight scale read as a 128 x 128 grid; decode rows and
+other devices keep W8A16. The checkpoint's calibrated static scale is therefore not
+applied to the activations: the arithmetic is the FP8P one, not ModelOpt's
+calibrated per-tensor one; the owner accepted that (2026-11-20). Basis (Qwen3.8-27B NVFP4
+against vLLM v0.33.0 with F17's bounds, [m35-nv4p](experiments/m35-nv4p/README.md)):
+short PPL +0.175% (bound 2.0), mean |dNLL| 0.1665 (0.200), hard mismatches 35
+(84); depth PPL -0.253%, mean |dNLL| 0.1941 (0.253), hard 415 (1,194); the
+BF16 truth re-gate was not needed. 8K prefill 2.08x main (0.536 of vLLM,
+from 0.254), decode unchanged; measured on Qwen3.8-27B NVFP4 only (Llama 3.3 70B's
+logits are unchanged). Muse Glimmer 30B NVFP4 is also ModelOpt MIXED_PRECISION and will take
+this on its next re-import, ungated until plan item NV4P-GLIM. The opt-out is the one above:
+`fp8_activation_encoding = "bf16"` keeps W8A16.
+
 ## D-129: A vision LLM is one served model: `encoder` beside `drafter` (2026-11-04, status: decided by the orchestrator for slice P3a, owner review pending; extends D-089 and D-107)
 
 **Decision.** A `[models.<name>]` entry with an `artifact` may name its

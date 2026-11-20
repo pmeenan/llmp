@@ -1527,8 +1527,9 @@ TEST(ImportQuantizationTest, PairsMxfp8AndMixedPrecision) {
 // ModelOpt FP8 beside NVFP4 in a MIXED_PRECISION export (Ornith 1.5's NVFP4
 // checkpoint, slice F2): the FP8 module's weight and its one scalar F32 scale
 // are one fp8_scaled tensor with a single block the size of the matrix, its
-// activation scale stays a dense tensor of its own; a module the config does
-// not list as FP8 keeps its scalar scale dense, as before.
+// activation scale stays a dense tensor of its own and declares FP8
+// activations (fp8_inputs, NV4P); a module the config does not list as FP8
+// keeps its scalar scale dense, as before.
 TEST(ImportQuantizationTest, PairsModelOptFp8WithOneScalarScale) {
   const std::string mixed = R"({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION",
     "quantized_layers":{"layers.0.attn.q_proj":{"quant_algo":"FP8"},
@@ -1560,6 +1561,8 @@ TEST(ImportQuantizationTest, PairsModelOptFp8WithOneScalarScale) {
   EXPECT_EQ(scale.extent.bytes, 4U);
   EXPECT_EQ(scale.dims, (std::vector<std::uint64_t>{1, 1}));
   EXPECT_NE(Named(*ok, "layers.0.attn.q_proj.input_scale").format, weight.format);
+  // NV4P: its static input_scale declares FP8 activations (W8A8).
+  EXPECT_TRUE(weight.format.params.fp8_inputs);
   // k_proj is not listed: its scalar scale is a tensor of its own.
   EXPECT_NE(Named(*ok, "layers.0.attn.k_proj.weight").format.encoding, Encoding::kFp8Scaled);
 
@@ -1571,6 +1574,8 @@ TEST(ImportQuantizationTest, PairsModelOptFp8WithOneScalarScale) {
   ASSERT_TRUE(top.has_value()) << top.error().ToString();
   EXPECT_EQ(Named(*top, "m.weight").format.encoding, Encoding::kFp8Scaled);
   EXPECT_EQ(Named(*top, "m.weight").format.params.block_rows, 8U);
+  // Without an input_scale it declares no FP8 activations (W8A16).
+  EXPECT_FALSE(Named(*top, "m.weight").format.params.fp8_inputs);
 
   // A scale that is not one F32 value, or codes that are not E4M3, are refused.
   EXPECT_EQ(RuleOf(parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),

@@ -1462,13 +1462,31 @@ void SharedI16Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
 // the stage's declared_fp8_inputs) decide, and a decode or row-invariant
 // plan, which has no candidate, keeps its products. A product a round-0
 // fusion took (kMatMulAdd, kGluMatMul) quantizes its own input still.
-std::optional<Match> SharedFp8Match(const MatchContext& c, NodeId anchor) {
+// NV4P: the same for declared-W4A4 NVFP4 products (prepare_fp4_rows,
+// prepared_fp4_product): one template over the prepared kind.
+struct SharedRowsKind {
+  FusedKind prepare;
+  FusedKind prepared;
+  std::uint64_t (*bytes)(std::uint64_t, std::uint64_t);
+};
+constexpr std::uint64_t Fp8RowsBytes(std::uint64_t k, std::uint64_t rows) {
+  return ir::Fp8PreparedBytes(k, rows);
+}
+constexpr std::uint64_t Fp4RowsBytes(std::uint64_t k, std::uint64_t rows) {
+  return ir::Fp4PreparedBytes(k, rows);
+}
+constexpr SharedRowsKind kSharedFp8{FusedKind::kPrepareFp8Rows, FusedKind::kPreparedFp8Product,
+                                    &Fp8RowsBytes};
+constexpr SharedRowsKind kSharedFp4{FusedKind::kPrepareFp4Rows, FusedKind::kPreparedFp4Product,
+                                    &Fp4RowsBytes};
+template <const SharedRowsKind& K>
+std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
   const auto& first = c.node(anchor);
   if (first.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(first))
     return std::nullopt;
   const auto x = first.src[1];
   const auto& xd = c.tensor(x);
-  const std::uint64_t bytes = ir::Fp8PreparedBytes(xd.ne(0), xd.ne(1));
+  const std::uint64_t bytes = K.bytes(xd.ne(0), xd.ne(1));
   if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
       bytes == 0 || xd.ne(2) != 1 || xd.ne(3) != 1)
     return std::nullopt;
@@ -1482,7 +1500,7 @@ std::optional<Match> SharedFp8Match(const MatchContext& c, NodeId anchor) {
       return false;
     const std::array<const ir::TensorDesc*, 3> src{&c.tensor(product.src[0]), &xd, &payload};
     const std::array<const ir::TensorDesc*, 1> out{&c.tensor(product.out[0])};
-    const auto prepared = c.view().NextCandidate(ir::Fused(FusedKind::kPreparedFp8Product), src,
+    const auto prepared = c.view().NextCandidate(ir::Fused(K.prepared), src,
                                                  out, product.params, std::nullopt);
     // Only where the product would have taken that GEMM with its own
     // quantization: its first candidate one of the same build with the same
@@ -1498,7 +1516,7 @@ std::optional<Match> SharedFp8Match(const MatchContext& c, NodeId anchor) {
            a.capability->device.min_arch == b.capability->device.min_arch;
   };
   const std::array<const ir::TensorDesc*, 1> xs{&xd}, po{&payload};
-  if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPrepareFp8Rows), xs, po))
+  if (!HasCandidateNoAllocation(c, ir::Fused(K.prepare), xs, po))
     return std::nullopt;
   if (!products(anchor)) return std::nullopt;
   Match match;
@@ -1515,17 +1533,18 @@ std::optional<Match> SharedFp8Match(const MatchContext& c, NodeId anchor) {
   match.sources.push_back(x);
   return match;
 }
-void SharedFp8Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
+template <const SharedRowsKind& K>
+void SharedRowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   const auto& product = c.original().node(m.nodes.at(index));
   ContextOf(c, product);
   if (index == 0) {
     c.local().assign(1, TensorId{});
     const std::array source{c.Map(m.sources.front())};
-    c.local()[0] = c.builder().Fused(FusedKind::kPrepareFp8Rows, source)[0];
+    c.local()[0] = c.builder().Fused(K.prepare, source)[0];
   }
   const std::array source{c.Map(product.src[0]), c.Map(product.src[1]), c.local()[0]};
   c.Set(product.out[0],
-        c.builder().FusedBytes(FusedKind::kPreparedFp8Product, source, product.params, {})[0]);
+        c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);
 }
 
 // bf16_branch (round 1): the product of a BF16 weight whose result only a
@@ -2974,9 +2993,16 @@ constexpr std::array kPatterns = {
     Pattern{.name = "shared_fp8_inputs",
             .result = ir::Fused(FusedKind::kPreparedFp8Product),
             .anchors = kProductAnchors,
-            .match = &SharedFp8Match,
+            .match = &SharedRowsMatch<kSharedFp8>,
             .own_checks = true,
-            .rewrite = &SharedFp8Rewrite,
+            .rewrite = &SharedRowsRewrite<kSharedFp8>,
+            .round = 2},
+        Pattern{.name = "shared_fp4_inputs",
+            .result = ir::Fused(FusedKind::kPreparedFp4Product),
+            .anchors = kProductAnchors,
+            .match = &SharedRowsMatch<kSharedFp4>,
+            .own_checks = true,
+            .rewrite = &SharedRowsRewrite<kSharedFp4>,
             .round = 2},
     Pattern{.name = "block32_i16_product",
             .result = ir::Primitive(Op::kMatMul),

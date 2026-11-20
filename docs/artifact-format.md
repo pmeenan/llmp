@@ -1126,7 +1126,12 @@ takes only weights that carry it, and only where the stage's policy names it
 (`product declared_fp8_inputs`, which the runtime sets unless the alias's
 `fp8_activation_encoding` is `"bf16"`): it is that checkpoint's own W8A8
 arithmetic, not a lossy mode. A weight without it keeps the BF16 tile
-products (W8A16).
+products (W8A16). ModelOpt's per-tensor FP8 (a `MIXED_PRECISION` module
+with `quant_algo` `FP8`, one scale a matrix) whose module writes its static
+`input_scale` records the same parameter (slice NV4P, D-130 as amended): the
+GEMM reads its one block a projection as a grid of 128 x 128 blocks of that
+scale, and quantizes the input per row and 128-value group as for
+FineGrainedFP8 (finer than the declared static scale).
 
 ### spec.json
 

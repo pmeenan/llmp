@@ -220,8 +220,13 @@ inline constexpr std::uint32_t kFp8GemmMinRows = 32;
 // operations stay.
 inline constexpr std::uint32_t kFp8FusedMinRows = 1024;
 // `prepared` (XM1): of a Product with prepared rows, only the workspace.
+// `tensor_scaled` (NV4P, Fp8TensorScaled): the weight's scale grid too.
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual = false, bool prepared = false);
+                             bool residual = false, bool prepared = false,
+                             bool tensor_scaled = false);
+// NV4P: an fp8_scaled weight of one block a projection (ModelOpt's FP8: one
+// scale a matrix), which the GEMM reads as a 128 x 128 grid of that scale.
+bool Fp8TensorScaled(const format::TensorFormat& format);
 // Whether a product of this weight, slice and output fits the GEMM (the
 // checks RunFp8Gemm makes of the weight and output geometry).
 bool Fp8GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
@@ -234,6 +239,45 @@ Status RunFp8Gemm(const Product& product, Stream stream);
 // prepared_scales), bit for bit its own. The payload 16-byte aligned, apart
 // from x. Refused, with nothing queued, otherwise.
 Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
+                     void* payload, std::uint64_t payload_bytes, Stream stream);
+
+// Prefill-sized NVFP4 products of a weight whose checkpoint declares FP4
+// activations (format::EncodingParams::fp4_inputs with its tensor scale, in
+// scale atoms; slice NV4P, Template::kFp4Gemm; fp4_gemm.h), the W4A4
+// counterpart of RunFp8Gemm: the input quantized per row to NVFP4 as
+// llmp.nvfp4.gemm.cutlass quantizes it, then CUTLASS's SM120 block-scaled
+// NVFP4 GEMM (F32 output, the row scale times the tensor scale in the
+// epilogue) into y, the same sums. sm_121a only. K a multiple of 64, the
+// outputs a multiple of 4 within one stacked projection, their first row a
+// multiple of 128 (or 0); y 16-byte aligned with a row stride a multiple of
+// 4. Scratch: Fp4GemmScratch (the rows' codes, atoms and alphas, then
+// CUTLASS's workspace). A Product's `up` (Template::kFp4GluGemm) quantizes
+// glu(x, up) as computed, its `c` (Template::kFp4GemmAdd, or the GLU's with
+// a residual) is added in the epilogue, and its `prepared_codes`
+// (Template::kPreparedFp4Gemm: RunFp4Prepare's payload, ir::
+// Fp4PreparedBytes) replace the quantization, the GEMM's alphas then formed
+// from the payload's row scales in the scratch. Refused, with nothing
+// queued, as RunFp8Gemm refuses.
+// The plain form runs from the rows of the GEMM it replaces (kernels/common/
+// nvfp4_gemm_band.h Nvfp4GemmMinRows); the residual form from here: the
+// lowest measured count from which fp4_gemm_add ran at least 1.05 times the
+// GEMM then ggml.add on every measured shape (1.13x to 1.43x, ranges
+// disjoint; Qwen3.8-27B's and Llama 3.3 70B's o_proj, GB10,
+// benchmarks/decode_templates --case fp4_fused, docs/experiments/m35-nv4p).
+// The GLU form (fp4_glu_gemm) is not declared: 0.87 to 0.99 times the
+// separate GLU, GEMM and add from 256 rows up on both down projections.
+inline constexpr std::uint32_t kFp4AddMinRows = 512;
+std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
+                             bool residual = false, bool prepared = false);
+// Whether a product of this weight, slice and output fits the GEMM.
+bool Fp4GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
+Status RunFp4Gemm(const Product& product, Stream stream);
+// Template::kPrepareFp4Rows: RunFp4Gemm's input quantization alone, rows of
+// x into `payload` laid out as ir::Fp4PreparedBytes describes (fp4_gemm.h
+// RowsLayout: codes, atoms, then each padded row's scale), so that every
+// product of x reads one quantization, bit for bit its own. The payload
+// 16-byte aligned, apart from x.
+Status RunFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
                      void* payload, std::uint64_t payload_bytes, Stream stream);
 
 // out[t, j] = glu(gate[t, j], up[t, j]) of the two products' rows

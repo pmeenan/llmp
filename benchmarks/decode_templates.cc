@@ -46,13 +46,19 @@
 //               Llama 4 Scout's and Llama 3.3 70B's linears (--case nvfp4_dense
 //               only).
 //
+//   fp4_fused   NV4P: the declared-W4A4 GEMM and its fused GLU and residual
+//               forms against llmp.nvfp4.gemm.cutlass and the plan before, rows
+//               4 to 8192 (--case fp4_fused [--only PREFIX]).
+//   fp4_shared  NV4P: products of one input over one prepare_fp4_rows against
+//               each quantizing its own (--case fp4_shared [--only PREFIX]).
+//
 //   nvfp4_w4a8  XM8c: NVFP4 products over int8 activations against the
 //               production decode products, rows 1 to 16, cold weights
 //               (--case nvfp4_w4a8 [--only llama70|scout|qwen27]).
 //
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
-//   fp8_gemm|fp8_fused|fp8_shared|nvfp4_w4a8|fp8_tiles]
+//   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -94,6 +100,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "ir/op.h"
+#include "kernels/decode/fp4_gemm.h"
 #include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/launch.h"
@@ -106,6 +113,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/moe_layout.h"
+#include "kernels/ggml/nvfp4_cutlass.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 #include "planner/plan.h"
@@ -116,6 +124,7 @@ namespace {
 
 namespace kg = llmp::kernels::ggml;
 namespace decode = llmp::kernels::decode;
+namespace fp4 = llmp::kernels::decode::fp4;
 namespace format = llmp::format;
 namespace pl = llmp::planner;
 namespace co = llmp::components;
@@ -2085,6 +2094,406 @@ void Fp8Fused(Bench& b, std::string_view only) {
   }
 }
 
+// NV4P: declared-W4A4 NVFP4 products from 4 rows (llmp.decode.fp4_gemm
+// and its fused forms against llmp.nvfp4.gemm.cutlass and the plan before):
+// a SwiGLU into a product with its residual add (fp4_glu_gemm) and a product
+// with its residual add (fp4_gemm_add) against GGML's ggml.swiglu, the
+// CUTLASS GEMM and ggml.add; and the plain fp4_gemm against the CUTLASS
+// GEMM. Qwen3.8-27B's and Llama 3.3 70B's down and o projections, 2 weight
+// copies each, scale atoms. Every arm writes the same bits (fp4_gemm_gpu_test);
+// the check here is a 1e-6 relative RMS. kFp4AddMinRows comes from these cells.
+void Fp4Fused(Bench& b, std::string_view only) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+    bool glu;
+  };
+  constexpr std::array<Shape, 6> kShapes = {{{"qwen27.down_proj+glu+add", 17408, 5120, true},
+                                             {"llama70.down_proj+glu+add", 28672, 8192, true},
+                                             {"qwen27.o_proj+add", 6144, 5120, false},
+                                             {"llama70.o_proj+add", 8192, 8192, false},
+                                             {"qwen27.gate_proj", 5120, 17408, false},
+                                             {"llama70.q_proj", 8192, 8192, false}}};
+  constexpr std::size_t kCopies = 2;
+  std::mt19937 rng(23);
+  for (const Shape& s : kShapes) {
+    if (!only.empty() && !s.name.starts_with(only)) continue;
+    const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+    format::TensorFormat f = Format(Encoding::kNvfp4, Layout::kScaleAtoms, s.k, s.n);
+    f.params.tensor_scale = true;
+    f.params.fp4_inputs = true;
+    struct Copy {
+      std::vector<decode::DevicePart> parts;
+      std::uint64_t codes = 0, scales = 0, ts = 0;
+    };
+    std::vector<Copy> w(kCopies);
+    // The copies hold the same bytes, so the arms' outputs compare.
+    std::vector<std::vector<std::uint8_t>> contents;
+    for (const auto& e : format::PartsOf(f).value().parts()) {
+      std::vector<std::uint8_t> bytes(e.bytes);
+      if (e.role == PartRole::kTensorScale) {
+        const float v = 1.0F / 64.0F;
+        std::memcpy(bytes.data(), &v, 4);
+      } else if (e.role == PartRole::kBlockScales) {
+        for (auto& v : bytes) v = static_cast<std::uint8_t>(0x28 + (rng() % 0x20));  // E4M3
+      } else {
+        for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+      }
+      contents.push_back(std::move(bytes));
+    }
+    for (Copy& c : w) {
+      std::size_t part = 0;
+      for (const auto& e : format::PartsOf(f).value().parts()) {
+        const void* address = b.Upload(contents[part++]);
+        c.parts.push_back({.role = e.role, .address = address, .bytes = e.bytes});
+        const auto a = reinterpret_cast<std::uintptr_t>(address);
+        (e.role == PartRole::kTensorScale   ? c.ts
+         : e.role == PartRole::kBlockScales ? c.scales
+                                            : c.codes) = a;
+      }
+    }
+    for (const std::int64_t rows : {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      float* gate = b.Upload(Normal(k * r64, 3));
+      float* up = b.Upload(Normal(k * r64, 3));
+      float* residual = b.Upload(Normal(n * r64, 3));
+      auto* glu = Pointer<float>(b.Allocate(k * r64 * 4));
+      auto* y_sep = Pointer<float>(b.Allocate(n * r64 * 4));
+      auto* y_sum = Pointer<float>(b.Allocate(n * r64 * 4));
+      auto* y_fused = Pointer<float>(b.Allocate(n * r64 * 4));
+      auto* y_plain = Pointer<float>(b.Allocate(n * r64 * 4));
+      const std::uint64_t scratch_bytes = decode::Fp4GemmScratch(k, n, r64, true);
+      void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+      const bool fusable = s.glu || s.name.find("+add") != std::string_view::npos;
+      const auto ours = [&](bool fused, bool plain_arm) {
+        return b.Ours([&, fused, plain_arm](void* stream, std::size_t r) -> Status {
+          decode::Product p{.weight = {.format = f, .parts = w[r % kCopies].parts},
+                            .outputs = n,
+                            .x = s.glu && !fused && !plain_arm ? glu : gate,
+                            .rows = r64,
+                            .x_stride = k,
+                            .y = plain_arm ? y_plain
+                                 : fused   ? y_fused
+                                           : y_sep,
+                            .y_stride = n,
+                            .scratch = scratch,
+                            .scratch_bytes = scratch_bytes};
+          if (fused) {
+            if (s.glu) {
+              p.up = up;
+              p.up_stride = k;
+              p.glu = {.kind = llmp::ir::GluKind::kSwiGlu};
+            }
+            p.c = residual;
+            p.c_stride = n;
+          }
+          return decode::RunFp4Gemm(p, stream);
+        });
+      };
+      // The main chain's GEMM: llmp.nvfp4.gemm.cutlass over the same atoms,
+      // launch r over weight copy r mod kCopies as ours (one plan a copy:
+      // a single copy would stay in L2 where ours would not).
+      const auto cutlass = [&](float* to, const float* x) {
+        std::vector<std::pair<ggml_tensor*, std::string_view>> nodes;
+        for (const Copy& c : w) {
+          ggml_tensor* xt = b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.k, rows), x);
+          ggml_tensor* codes =
+              b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(k / 2 * n)),
+                     c.codes);
+          ggml_tensor* scales =
+              b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_I8,
+                                        static_cast<std::int64_t>(fp4::PaddedRows(n) * (k / 16))),
+                     c.scales);
+          ggml_tensor* ts = b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_F32, 1), c.ts);
+          ggml_tensor* g = kg::Nvfp4Gemm(b.c(), xt, codes, scales, ts, s.n, true);
+          b.Leaf(g, to);
+          if (auto checked = kg::CheckNvfp4Gemm(g); !checked) Die(checked.error().detail);
+          nodes.emplace_back(g, kg::kNvfp4GemmName);
+        }
+        return b.Nodes(nodes);
+      };
+      const Bench::Replay gemm_run = cutlass(y_sep, s.glu ? glu : gate);
+      // Both plain arms read the same input (gate) into their own outputs.
+      b.Report("fp4_fused", std::format("{} K{} N{} plain", s.name, s.k, s.n), rows,
+               {"llmp.nvfp4.gemm.cutlass", "llmp.decode.fp4_gemm"},
+               {cutlass(y_sep, gate), ours(false, true)}, y_sep, y_plain,
+               static_cast<std::size_t>(n * r64), 1e-6);
+      if (!fusable) continue;
+      ggml_tensor* add =
+          ggml_add(b.c(), b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.n, rows), y_sep),
+                   b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.n, rows), residual));
+      b.Leaf(add, y_sum);
+      const Bench::Replay add_run = b.Nodes({{add, "ggml.add"}});
+      Bench::Replay separate;
+      if (s.glu) {
+        ggml_tensor* g = ggml_swiglu_split(
+            b.c(), b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.k, rows), gate),
+            b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.k, rows), up));
+        b.Leaf(g, glu);
+        const Bench::Replay glu_run = b.Nodes({{g, "ggml.swiglu"}});
+        separate = [glu_run, gemm_run, add_run] {
+          glu_run();
+          gemm_run();
+          add_run();
+        };
+      } else {
+        separate = [gemm_run, add_run] {
+          gemm_run();
+          add_run();
+        };
+      }
+      b.Report("fp4_fused", std::format("{} K{} N{}", s.name, s.k, s.n), rows,
+               {s.glu ? "ggml.swiglu+llmp.nvfp4.gemm.cutlass+ggml.add"
+                      : "llmp.nvfp4.gemm.cutlass+ggml.add",
+                s.glu ? "llmp.decode.fp4_glu_gemm (residual)" : "llmp.decode.fp4_gemm_add"},
+               {separate, ours(true, false)}, y_sum, y_fused, static_cast<std::size_t>(n * r64),
+               1e-6);
+    }
+  }
+}
+
+// NV4P diagnosis: the two units' CUTLASS GEMMs (kernels/ggml/nvfp4_cutlass.cu
+// Run, what llmp.nvfp4.gemm.cutlass launches, and kernels/decode/fp4_gemm.cu
+// Run) over the same quantized rows, alpha and weight copies, and the decode
+// unit's input quantization alone (--case fp4_parts). Outputs of the two
+// GEMMs compared (relative RMS 0).
+void Fp4Parts(Bench& b) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+  };
+  constexpr std::array<Shape, 3> kShapes = {{{"qwen27.down_proj", 17408, 5120},
+                                             {"llama70.down_proj", 28672, 8192},
+                                             {"qwen27.o_proj", 6144, 5120}}};
+  constexpr std::size_t kCopies = 2;
+  std::mt19937 rng(31);
+  int sms = 0;
+  Cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), "sms");
+  for (const Shape& s : kShapes) {
+    const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+    std::vector<const void*> codes, atoms;
+    for (std::size_t c = 0; c < kCopies; ++c) {
+      std::vector<std::uint8_t> w(k / 2 * n), sc(fp4::PaddedRows(n) * (k / 16));
+      for (auto& v : w) v = static_cast<std::uint8_t>(rng());
+      for (auto& v : sc) v = static_cast<std::uint8_t>(0x28 + (rng() % 0x20));
+      codes.push_back(b.Upload(w));
+      atoms.push_back(b.Upload(sc));
+    }
+    const float* ts = b.Upload(std::vector<float>{1.0F / 64.0F});
+    for (const std::int64_t rows : {256, 1024, 2048, 8192}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      const float* x = b.Upload(Normal(k * r64, 3));
+      const fp4::RowsLayout q{.k = k, .rows = r64};
+      auto* rowsb = Pointer<std::byte>(b.Allocate(q.bytes()));
+      auto* qrows = Pointer<std::byte>(b.Allocate(q.bytes()));
+      auto* alpha = reinterpret_cast<float*>(rowsb + q.row_scales());
+      Cuda(static_cast<cudaError_t>(fp4::Quantize(x, static_cast<std::uint32_t>(r64), k,
+                                                  static_cast<std::uint32_t>(k), ts, rowsb,
+                                                  rowsb + q.scales(), alpha, b.native())),
+           "quantize");
+      Cuda(cudaStreamSynchronize(b.native()), "sync");
+      std::array<float*, 2> y{};
+      for (auto& out : y) out = Pointer<float>(b.Allocate(n * r64 * 4));
+      kg::nvfp4::Gemm base{.m = static_cast<int>(r64),
+                           .n = static_cast<int>(n),
+                           .k = static_cast<int>(k),
+                           .a = rowsb + q.codes(),
+                           .a_scales = rowsb + q.scales(),
+                           .alpha = alpha};
+      void* ws0 =
+          Pointer<void>(b.Allocate(std::max<std::size_t>(kg::nvfp4::Scratch(base, sms), 256)));
+      const std::size_t ws1_bytes = fp4::Workspace(base.m, base.n, base.k, false);
+      void* ws1 = Pointer<void>(b.Allocate(std::max<std::size_t>(ws1_bytes, 256)));
+      const auto ggml_arm = b.Ours([&](void* stream, std::size_t r) -> Status {
+        kg::nvfp4::Gemm g = base;
+        g.b = codes[r % kCopies];
+        g.b_scales = atoms[r % kCopies];
+        g.d = y[0];
+        g.scratch = ws0;
+        if (kg::nvfp4::Run(g, sms, stream) != 0) return std::unexpected("ggml nvfp4 run");
+        return Status{};
+      });
+      const auto decode_arm = b.Ours([&](void* stream, std::size_t r) -> Status {
+        const fp4::Gemm g{.m = base.m,
+                          .n = base.n,
+                          .k = base.k,
+                          .a = base.a,
+                          .a_scales = base.a_scales,
+                          .b = codes[r % kCopies],
+                          .b_scales = atoms[r % kCopies],
+                          .alpha = alpha,
+                          .d = y[1],
+                          .ldd = static_cast<std::int64_t>(n),
+                          .workspace = ws1_bytes != 0 ? ws1 : nullptr};
+        if (fp4::Run(g, stream) != 0) return std::unexpected("decode fp4 run");
+        return Status{};
+      });
+      const auto quant_arm = b.Ours([&](void* stream, std::size_t) -> Status {
+        if (fp4::Quantize(x, static_cast<std::uint32_t>(r64), k, static_cast<std::uint32_t>(k), ts,
+                          qrows, qrows + q.scales(),
+                          reinterpret_cast<float*>(qrows + q.row_scales()), stream) != 0)
+          return std::unexpected("quantize");
+        return Status{};
+      });
+      b.Report("fp4_parts", std::format("{} K{} N{}", s.name, s.k, s.n), rows,
+               {"ggml nvfp4::Run", "decode fp4::Run", "decode fp4::Quantize"},
+               {ggml_arm, decode_arm, quant_arm}, y[0], y[1], static_cast<std::size_t>(n * r64),
+               0.0);
+    }
+  }
+}
+
+// NV4P: declared-W4A4 NVFP4 products of one input (shared_fp4_inputs) three
+// ways: each llmp.nvfp4.gemm.cutlass (the plan before: each quantizes the
+// input), each plain llmp.decode.fp4_gemm, and one prepare_fp4_rows then each
+// prepared_fp4_gemm over its rows; Qwen3.8-27B's gate+up and Llama 3.3 70B's
+// q+k+v and gate+up, rows 4 to 8192, 2 weight copies each (launch r over copy
+// r mod 2 in every arm). The prepared arm's outputs are checked against the
+// CUTLASS arm's (relative RMS 0: the same bits, fp4_gemm_gpu_test).
+void Fp4Shared(Bench& b, std::string_view only) {
+  struct Set {
+    std::string_view name;
+    std::int64_t k;
+    std::vector<std::int64_t> n;
+  };
+  const std::array<Set, 3> kSets = {{{"qwen27.gate+up", 5120, {17408, 17408}},
+                                     {"llama70.q+k+v", 8192, {8192, 1024, 1024}},
+                                     {"llama70.gate+up", 8192, {28672, 28672}}}};
+  constexpr std::size_t kCopies = 2;
+  std::mt19937 rng(29);
+  struct Copy {
+    std::vector<decode::DevicePart> parts;
+    std::uint64_t codes = 0, scales = 0, ts = 0;
+  };
+  struct Weight {
+    format::TensorFormat f;
+    std::vector<Copy> copies;
+  };
+  const auto weight = [&](std::int64_t k, std::int64_t n) {
+    Weight w{.f = Format(Encoding::kNvfp4, Layout::kScaleAtoms, k, n), .copies = {}};
+    w.f.params.tensor_scale = true;
+    w.f.params.fp4_inputs = true;
+    std::vector<std::vector<std::uint8_t>> contents;
+    for (const auto& e : format::PartsOf(w.f).value().parts()) {
+      std::vector<std::uint8_t> bytes(e.bytes);
+      if (e.role == PartRole::kTensorScale) {
+        const float v = 1.0F / 64.0F;
+        std::memcpy(bytes.data(), &v, 4);
+      } else if (e.role == PartRole::kBlockScales) {
+        for (auto& v : bytes) v = static_cast<std::uint8_t>(0x28 + (rng() % 0x20));  // E4M3
+      } else {
+        for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+      }
+      contents.push_back(std::move(bytes));
+    }
+    for (std::size_t c = 0; c < kCopies; ++c) {
+      Copy& copy = w.copies.emplace_back();
+      std::size_t part = 0;
+      for (const auto& e : format::PartsOf(w.f).value().parts()) {
+        const void* address = b.Upload(contents[part++]);
+        copy.parts.push_back({.role = e.role, .address = address, .bytes = e.bytes});
+        const auto a = reinterpret_cast<std::uintptr_t>(address);
+        (e.role == PartRole::kTensorScale   ? copy.ts
+         : e.role == PartRole::kBlockScales ? copy.scales
+                                            : copy.codes) = a;
+      }
+    }
+    return w;
+  };
+  for (const Set& s : kSets) {
+    if (!only.empty() && !s.name.starts_with(only)) continue;
+    const auto k = static_cast<std::uint64_t>(s.k);
+    std::vector<Weight> ws;
+    std::uint64_t sum = 0;
+    std::string label;
+    for (const std::int64_t n : s.n) {
+      ws.push_back(weight(s.k, n));
+      sum += static_cast<std::uint64_t>(n);
+      label += std::format("{}{}", label.empty() ? "N" : "+", n);
+    }
+    for (const std::int64_t rows : {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      float* x = b.Upload(Normal(k * r64, 7));
+      std::array<float*, 3> y{};
+      for (auto& out : y) out = Pointer<float>(b.Allocate(sum * r64 * 4));
+      std::uint64_t scratch_bytes = 0;
+      for (const std::int64_t n : s.n) {
+        const auto n64 = static_cast<std::uint64_t>(n);
+        scratch_bytes = std::max({scratch_bytes, decode::Fp4GemmScratch(k, n64, r64, false),
+                                  decode::Fp4GemmScratch(k, n64, r64, false, true)});
+      }
+      void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+      const std::uint64_t payload_bytes = llmp::ir::Fp4PreparedBytes(k, r64);
+      auto* payload = Pointer<std::byte>(b.Allocate(payload_bytes));
+      const auto* atoms =
+          reinterpret_cast<const float*>(payload + llmp::ir::Fp4PreparedScalesOffset(k, r64));
+      // The CUTLASS arm: one replay a product (launch r over copy r mod 2).
+      std::vector<Bench::Replay> each;
+      float* to = y[0];
+      for (std::size_t i = 0; i < ws.size(); ++i) {
+        const auto n = static_cast<std::uint64_t>(s.n[i]);
+        std::vector<std::pair<ggml_tensor*, std::string_view>> nodes;
+        for (const Copy& c : ws[i].copies) {
+          ggml_tensor* xt = b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, s.k, rows), x);
+          ggml_tensor* codes =
+              b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(k / 2 * n)),
+                     c.codes);
+          ggml_tensor* sc =
+              b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_I8,
+                                        static_cast<std::int64_t>(fp4::PaddedRows(n) * (k / 16))),
+                     c.scales);
+          ggml_tensor* ts = b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_F32, 1), c.ts);
+          ggml_tensor* g = kg::Nvfp4Gemm(b.c(), xt, codes, sc, ts, s.n[i], true);
+          b.Leaf(g, to);
+          if (auto checked = kg::CheckNvfp4Gemm(g); !checked) Die(checked.error().detail);
+          nodes.emplace_back(g, kg::kNvfp4GemmName);
+        }
+        each.push_back(b.Nodes(nodes));
+        to += n * r64;
+      }
+      const Bench::Replay cutlass = [each] {
+        for (const Bench::Replay& r : each) r();
+      };
+      const auto ours = [&](bool prepared) {
+        return b.Ours([&, prepared](void* stream, std::size_t r) -> Status {
+          if (prepared) {
+            if (auto ok = decode::RunFp4Prepare(x, r64, k, k, payload, payload_bytes, stream); !ok)
+              return ok;
+          }
+          float* out = y[prepared ? 1 : 2];
+          for (const Weight& w : ws) {
+            const auto n = static_cast<std::uint64_t>(w.f.shape.ne[1]);
+            decode::Product p{.weight = {.format = w.f, .parts = w.copies[r % kCopies].parts},
+                              .outputs = n,
+                              .x = x,
+                              .rows = r64,
+                              .x_stride = k,
+                              .y = out,
+                              .y_stride = n,
+                              .scratch = scratch,
+                              .scratch_bytes = scratch_bytes};
+            if (prepared) {
+              p.prepared_codes = payload;
+              p.prepared_scales = atoms;
+            }
+            if (auto ok = decode::RunFp4Gemm(p, stream); !ok) return ok;
+            out += n * r64;
+          }
+          return Status{};
+        });
+      };
+      b.Report("fp4_shared", std::format("{} K{} {}", s.name, s.k, label), rows,
+               {"each llmp.nvfp4.gemm.cutlass", "prepare_fp4_rows+each prepared_fp4_gemm",
+                "each llmp.decode.fp4_gemm"},
+               {cutlass, ours(true), ours(false)}, y[0], y[1], static_cast<std::size_t>(sum * r64),
+               0.0);
+    }
+  }
+}
+
 // XM1: block-FP8 products of one input (Qwen3.8-27B's sibling sets, K 5120)
 // three ways: each product quantizing the input itself (the plan before
 // XM1), one prepare_fp8_rows and each product over its rows (the shared
@@ -2472,8 +2881,8 @@ int main(int argc, char** argv) {
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
       selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
       selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused" &&
-      selected != "fp8_shared" && selected != "nvfp4_w4a8" &&
-      selected != "fp8_tiles")
+      selected != "fp8_shared" && selected != "fp4_fused" && selected != "fp4_shared" &&
+      selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -2520,6 +2929,19 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
     Fp8Fused(b, only);
+  }
+  if (selected == "fp4_fused") {
+    std::string_view only;  // --only: shapes starting with it
+    for (int i = 1; i + 1 < argc; ++i)
+      if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
+    Fp4Fused(b, only);
+  }
+  if (selected == "fp4_parts") Fp4Parts(b);
+  if (selected == "fp4_shared") {
+    std::string_view only;  // --only: sets starting with it
+    for (int i = 1; i + 1 < argc; ++i)
+      if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
+    Fp4Shared(b, only);
   }
   if (selected == "fp8_shared") {
     std::string_view only;  // --only: sets starting with it

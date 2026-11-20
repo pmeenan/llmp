@@ -2416,6 +2416,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     if ((((n.key == ir::Primitive(Op::kMatMul) ||
            n.key == ir::Fused(FusedKind::kPreparedI16Product) ||
            n.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+           n.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
            n.key == ir::Fused(FusedKind::kMatMulAdd) ||
            n.key == ir::Fused(FusedKind::kGluMatMul)) &&
           i == 0) ||
@@ -2587,7 +2588,8 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
                           (((reader.key == ir::Primitive(Op::kMatMul) ||
                              reader.key == ir::Fused(FusedKind::kMatMulAdd) ||
                              reader.key == ir::Fused(FusedKind::kGluMatMul) ||
-                             reader.key == ir::Fused(FusedKind::kPreparedFp8Product)) &&
+                             reader.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+                             reader.key == ir::Fused(FusedKind::kPreparedFp4Product)) &&
                             reader.src[0] == n.out[0]) ||
                            (reader.key == ir::Fused(FusedKind::kMatMulGlu) &&
                             (reader.src[0] == n.out[0] || reader.src[1] == n.out[0])));
@@ -6509,8 +6511,11 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       // XM1's shared block-FP8 quantization: the stateless pair of a prepared
       // input and the products over it, each a planned selection the selected
       // source owns (MakeSelected validates its physical operands).
+      // NV4P's shared NVFP4 quantization likewise.
       if (n.key == ir::Fused(FusedKind::kPrepareFp8Rows) ||
-          n.key == ir::Fused(FusedKind::kPreparedFp8Product)) {
+          n.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+          n.key == ir::Fused(FusedKind::kPrepareFp4Rows) ||
+          n.key == ir::Fused(FusedKind::kPreparedFp4Product)) {
         const auto selected = planned_implementation(graph, n);
         return &graph != &g_ && !selected.empty() && options_.selected_source != nullptr &&
                options_.selected_source->Owns(selected);

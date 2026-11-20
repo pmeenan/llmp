@@ -393,6 +393,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"f16_attention_operands", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
+    {"shared_fp4_inputs", kElidesNothing},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -7025,6 +7026,86 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
   }
 }
 
+// NV4P: the declared-W4A4 NVFP4 products of one input share one
+// quantization likewise (shared_fp4_inputs: prepare_fp4_rows and
+// prepared_fp4_product, the same matcher over the FP4 kind); a lone product,
+// decode rows and an FP8 sibling keep their own.
+TEST(PlannerPatternCoverageTest, SharedFp4RequiresMultipleUnwrittenPreparedCandidates) {
+  constexpr std::uint32_t kMinRows = 4;
+  const auto fp4_weight = +[](const ex::CapabilityQuery& q) {
+    const auto w = std::ranges::find(q.operands, 0, &ex::OperandFormat::operand);
+    return w != q.operands.end() && w->encoding == Encoding::kNvfp4;
+  };
+  auto prepare = Any(ir::Fused(ir::FusedKind::kPrepareFp4Rows));
+  prepare.shape.min_rows = kMinRows;
+  auto prepared = Any(ir::Fused(ir::FusedKind::kPreparedFp4Product));
+  prepared.shape.min_rows = kMinRows;
+  prepared.accepts = fp4_weight;
+  prepared.device.min_arch = 121;
+  prepared.splits = "t.gemm";
+  auto gemm = Any(ir::Primitive(Op::kMatMul));
+  gemm.shape.min_rows = kMinRows;
+  gemm.accepts = fp4_weight;
+  gemm.device.min_arch = 121;
+  gemm.priority = 5;
+  const auto registry =
+      Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+                Fake("t.prepare", prepare), Fake("t.prepared", prepared)});
+  const auto graph = [](unsigned fp4, std::uint64_t rows, bool fp8_sibling) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(F32({256, rows}));
+    std::uint16_t role = 0;
+    for (unsigned i = 0; i < fp4 + (fp8_sibling ? 1 : 0); ++i) {
+      const bool nvfp4 = i < fp4;
+      format::TensorFormat f{.encoding = nvfp4 ? Encoding::kNvfp4 : Encoding::kFp8Scaled,
+                             .layout = nvfp4 ? Layout::kScaleAtoms : Layout::kSplit,
+                             .stacked = 1,
+                             .shape = ir::ShapeOf({256, 128})};
+      if (nvfp4) {
+        f.params.tensor_scale = true;
+        f.params.fp4_inputs = true;
+      } else {
+        f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+        f.params.fp8_inputs = true;
+      }
+      b.Output(b.MatMul(b.Weight(f, W(role++)), x));
+    }
+    return Finish(b);
+  };
+  const auto pattern = FindPattern("shared_fp4_inputs");
+  ASSERT_NE(pattern, nullptr);
+  EXPECT_FALSE(pattern->numerical_change.has_value());
+  EXPECT_EQ(pattern->round, 2);
+  const Policy policy;
+  const auto count = [&](const StepPlan& plan, std::string_view name) {
+    return std::ranges::count(Names(plan, registry), name);
+  };
+  for (const unsigned readers : {2U, 3U}) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckMatcherRewrites("shared_fp4_inputs", graph(readers, 64, false), registry, &policy));
+    const auto planned = PlanOf(graph(readers, 64, false), registry, policy);
+    EXPECT_EQ(std::ranges::count(Patterns(planned), "shared_fp4_inputs"), 1);
+    EXPECT_EQ(count(planned, "t.prepare"), 1);
+    EXPECT_EQ(count(planned, "t.prepared"), readers);
+  }
+  // An FP8 sibling is not an FP4 product: the NVFP4 pair shares alone.
+  const auto mixed = PlanOf(graph(2, 64, true), registry, policy);
+  EXPECT_EQ(count(mixed, "t.prepare"), 1);
+  EXPECT_EQ(count(mixed, "t.prepared"), 2);
+  const SelectionView view(registry, kDevice, policy, false, false);
+  for (const auto [fp4, rows] : {std::pair{1U, std::uint64_t{64}}, std::pair{2U, std::uint64_t{kMinRows - 1}}}) {
+    const auto negative = graph(fp4, rows, false);
+    const MatchContext context(negative, view);
+    for (std::uint32_t i = 0; i < negative.nodes().size(); ++i)
+      if (negative.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+    const auto plan = PlanOf(graph(fp4, rows, false), registry, policy);
+    EXPECT_EQ(count(plan, "t.prepare"), 0);
+    EXPECT_EQ(count(plan, "t.prepared"), 0);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;
@@ -7038,6 +7119,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"shared_fp8_inputs",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
+      {"shared_fp4_inputs",
+       "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
       {"block32_i16_product",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority"},
