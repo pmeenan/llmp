@@ -1,0 +1,27 @@
+{
+ "slice": "NORMW-Q27 (M3.5): Qwen3.8-27B NVFP4 and FP8 re-imported with import-time norm widening",
+ "written": "2026-11-20, before any new import is scored or timed (importer and runtime: refbuild c765f7f969e88b39 = main eb270379, which holds 0ad8b5a3 NV4P-GLIM's WeightRole::f32_read widening)",
+ "arms": {
+  "old": "the artifact in spark's shared store: NVFP4 16271518... (content 5a40e750..., imported 2026-11-19), FP8 d79f7cff... (content 53b234f0..., imported 2026-11-18)",
+  "new": "llmp import of the staged checkpoint (nvidia/Qwen3.8-27B-NVFP4@482ca0f3, Qwen/Qwen3.8-27B-FP8@017b9c7a) with refbuild c765f7f9's llmp, into a temporary store; same stable ID by D-138, new content digest",
+  "runtime": "one build (refbuild c765f7f9 llmp-runtime) for both arms, so only the artifact differs"
+ },
+ "expectation": "small. attn/ffn/final norms of this family already store F32 (the zero-centered norm.plus_one fold derives F32 in the old import); the widening reaches the 48 GDN ssm_norm.weight tensors (BF16 in the old index.json, one cpy_scalar_contiguous<bf16,float> each a step). dt_bias, ssm_a and conv taps are tiled by the import and stay as they are. About 48 tiny launches of a ~1,000-kernel step: prefill and C1/C2/C4 expected within run-to-run range, a C2/C4 gain of at most a few tenths of a percent.",
+ "quality": {
+  "claim": "bit-identical: the widening BF16 -> F32 is exact, so every logit the new artifact yields equals the old artifact's on the same build",
+  "protocol": "F17 native dump (gate.sh native, prompts-short.json = first 1,024 corpus IDs, chunk 512, F16 K/V, 1 slot, top-20), one dump per arm and model on the same runtime, compared record by record (all fields except engine-pin/provenance headers)",
+  "bound": "0 differing records",
+  "if_not_identical": "run the model's existing quality gate against its independent truth and judge as NV4P did: F17 bounds vs vLLM v0.33.0 (bounds-q38-27b-nvfp4-short.json, bounds-q38-27b-fp8-short.json), the old artifact scored as control on the same build; closer to the truth than the old, or inside the bounds with the old inside them, passes (rule 11)"
+ },
+ "speed": {
+  "protocol": "3 rounds alternated new/old on spark under --gpu, page cache dropped per arm (m35-nv4p/gate.sh KEY OUT 3 with ARMS='new main', NEW_RT=MAIN_RT=refbuild c765f7f9 runtime, NEW_STORE the temporary store); 8K prefill = median of repeats 2-3 a round, C1/C2/C4 bench.py batch (1,024-ID prompts, 128 tokens)",
+  "bounds": "each new median >= old min over rounds less old's range (max - min); the change is not a speed feature, so there is no 1.05x requirement, and a gain is recorded, not required. D-085's 1.10x is the outer band.",
+  "page_cache": "MemFree/Cached are read per arm (meminfo.txt); no timed arm starts right after a build or import job"
+ },
+ "decision_tree": {
+  "quality identical and every speed cell within bound": "replace the old import in spark's shared store under the same stable ID; docs, plan, CHANGELOG; release the staged checkpoints",
+  "quality identical, a speed cell below its bound": "re-run that cell once (3 more rounds) before judging; if it persists, do not replace, record the cell, hand back",
+  "quality not identical": "the widening is not exact for this artifact: do not replace; find the differing tensor by index.json diff (a non-norm tensor changed encoding, or an importer change since the old import) and run the quality gate above; replace only if it passes and the speed bounds hold",
+  "the old artifact's own repeat is not stable (old range > 2% of its median)": "gate not comparable: report and rerun on the other Spark's idle window"
+ }
+}

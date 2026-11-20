@@ -157,7 +157,7 @@ stored, the decode rows through the staged atoms kernel), logits identical
 to the split import on Llama 3.3 70B NVFP4 and Llama 4 Scout; re-import to
 get it (Qwen3.8 27B NVFP4 re-imported under the same stable ID `16271518…`:
 C1 1.032x, C2 1.019x, C4 1.094x main, 3 runs an arm, disjoint; its MTP
-drafter `87f58820…` re-imported against it). Separately, every NVFP4 weight's decode vector
+drafter `87f58820…` re-imported against it). NORMW-Q27 (2026-11-20): that import's 48 GDN `ssm_norm` scales widen to F32 (content `3d3b8a86…`), logits byte-identical, 8K prefill and C1/C2/C4 0.998-1.004x ([report](experiments/m35-normw-q27/README.md)). Separately, every NVFP4 weight's decode vector
 kernels now give way to the tiles past 7 rows (N >= 5120) or 15 rows on
 the GB10 (measured, F7c).
 XM8c built dp4a NVFP4 decode products over int8 and over the declared FP4 activations; no served
@@ -2003,7 +2003,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   [report](experiments/m35-q35c6/README.md)): FP8 0.918 of vLLM (meets the C4 line), NVFP4
   0.820, EXL3 4.0 0.901 of ExLlamaV3. Slice FP8P (2026-11-18,
   [report](experiments/m35-fp8p/README.md)): the FP8 form re-imports with `fp8_inputs`
-  (re-imported untagged under the same ID `d79f7cff…`, one copy; the owner made the declared W8A8 the default 2026-11-18, and
+  (re-imported untagged under the same ID `d79f7cff…`, one copy; content `440d1d7b…` since NORMW-Q27 (2026-11-20): its 48 `ssm_norm` and 48 `ssm_dt.bias` widen to F32 at import, logits byte-identical, 8K prefill and C1/C2/C4 0.995-1.003x, [report](experiments/m35-normw-q27/README.md); the owner made the declared W8A8 the default 2026-11-18, and
   `fp8_activation_encoding = "bf16"` keeps W8A16) and prefills on the W8A8 FP8 GEMM: 8K prefill 1,494 tok/s,
   0.682 of vLLM (was 0.14), C4 0.920; quality passes F17's vLLM bounds. Not approved: prefill
   misses D-085.
@@ -2020,7 +2020,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   - The Q4_K_M GGUF carries the checkpoint's MTP head as a trailing block; it is not imported (slice P2d).
   - The served chat template is the GGUF publisher's (`f55f5293…`); it differs from the checkpoint's `182e77dd…` only in merging two leading system messages.
 - **Accepted exception (orchestrator, 2026-11-04):** the Q-gate's greedy rule fails at C12 (request 6, step 33, solo margin 0.871 against the pre-registered 0.783, deterministic across seven runs); C1-C8 pass and the same-prompt and slot-order contamination checks are clean. Accepted as batch-shape numerics; `max_slots` stays 12.
-- **Status:** Q4_K_M served (component engine), pending review; BF16 passes its short gate; NVFP4 correctness is qualified on quality (short set against the BF16 truth, F2q); its agreement with vLLM (71/79/84 hard against 65 at W8A8, NV4P-ORN; 85/73/70 recorded for W8A16 earlier) fails and is not explained by W8A8 versus W8A16; BF16 is recorded slower than vLLM at 8K prefill (F2, not re-measured) and neither is approved in `approvals.cc` (APPR, 2026-11-20). **What each needs (rule 11):** BF16: a recorded speed measurement against transformers or vLLM (none exists) and the depth set; NVFP4: the depth set, C1-C12 and a decode answer (C2/C4 are 0.84x/0.72x of vLLM's, NV4P-ORN; 8K prefill is within D-085 now); both: C1-C12 (plan.md Ornith/F2).
+- **Status:** Q4_K_M served (component engine), pending review; BF16 passes its short gate; NVFP4 correctness is qualified on quality (short set against the BF16 truth, F2q); W8A8 default accepted by the owner (2026-11-20); its agreement with vLLM (71/79/84 hard against 65 at W8A8, NV4P-ORN; 85/73/70 recorded for W8A16 earlier) fails and is not explained by W8A8 versus W8A16; BF16 is recorded slower than vLLM at 8K prefill (F2, not re-measured) and neither is approved in `approvals.cc` (APPR, 2026-11-20). **What each needs (rule 11):** BF16: a recorded speed measurement against transformers or vLLM (none exists) and the depth set; NVFP4: the depth set, C1-C12 and a decode answer (C2/C4 are 0.84x/0.72x of vLLM's, NV4P-ORN; 8K prefill is within D-085 now); both: C1-C12 (plan.md Ornith/F2).
 
 ## Qwen3.5 Dense and MoE
 

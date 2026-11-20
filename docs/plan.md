@@ -1089,7 +1089,7 @@ D1, D2 and T9 landed; details in the audit above):
       `GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk`); MLA latent q8_0 KV
       refuses at configuration. Open: router-id export, archives, q8_0 KV itself.
 - [ ] **Ornith/F2**: NVFP4 qualified on quality (F2q) and re-imported with W8A8 and F32 norms
-      (NV4P-ORN, 2026-11-20): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
+      (NV4P-ORN, 2026-11-20; W8A8 default accepted by the owner (2026-11-20)): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
       against 7,507 tok/s); against the BF16 truth W8A8 is farther than W8A16 (98 against 81 hard,
       PPL +3.26% against +1.65%; both inside F2q's bounds), and vLLM agreement still fails (71/79/84
       hard against 65); decode C1/C2/C4 are 0.89x/0.84x/0.72x of vLLM's (slot-count overhead: the 12-slot
@@ -1739,9 +1739,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           once). Fixed import (content `29bbaa7c…`): quality passes F3's vLLM bounds in all three
           geometries (hard 0, mean 0.059-0.064 of 0.070, PPL within 0.27%), 8K prefill 1.304x / 1.296x
           old (spark / spark-b, disjoint), C1/C2/C4 and 8K decode 0.997-1.003x, every cell within its
-          pre-registered bound; it replaced the old import in both shared stores. Open: re-import the
-          other HF-imported artifacts (Qwen3.8-27B NVFP4/FP8 first) to drop their norm converts, each
-          gated; widening reshaped/permuted parameters (HF conv taps, GDN tiled heads) and EXL3's
+          pre-registered bound; it replaced the old import in both shared stores. Qwen3.8-27B NVFP4/FP8 re-imported
+          (NORMW-Q27, 2026-11-20, [report](experiments/m35-normw-q27/README.md): logits byte-identical, speed within
+          range, 48/96 converts gone). Open: re-import the other HF-imported artifacts that still carry
+          BF16 norms (the report's list: Gemma 4, Muse HF, Qwen3.8-27B MLX, Llama 3.3 70B, Mistral Medium 3.5,
+          Qwen3-VL, Llama 4, gpt-oss, Flash Next, ...), each gated; widening reshaped/permuted parameters (HF conv taps, GDN tiled heads) and EXL3's
           fold-less imports is not done.
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs
         the checkpoint's declared W8A8 (`fp8_inputs` at import; input quantized per row and 128-group,
