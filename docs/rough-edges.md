@@ -40,7 +40,7 @@ attention kernels) shift these metrics by as much as a precision change, so
 a quality comparison needs main's dump from the current refbuild, plus
 main's own arms (prefill chunk 64 / 512 / 2,048; native is deterministic run
 to run) as its variance. `docs/experiments/m35-gdnp/` (prereg-2.json) does
-this; why main's FP8 distance grew since F17 is not bisected.
+this. Cause found (FP8DRIFT, 2026-11-20, status stays worked-around): FP8P (d83a974d) made block-FP8 prefill W8A8; main d9d91f90 with `fp8_activation_encoding = "bf16"` measures 0.0588 / 4 / 0.098 (F17 archive 0.0586 / 5 / 0.107), the default 0.0726 / 11 / 0.239 exactly as GDNP saw. Not a kernel regression; inside F17's bounds (0.0836 / 36 / 2.0), closer than vLLM on mean/hard; |PPL| fails the truth re-gate by 0.017 points (plan.md FP8DRIFT). See m35-fp8p README note.
 
 ## RE-083: GgmlExtOps tests asserted GB10's device policy as if it were an invariant, so four failed on sm_86  (2026-11-19, status: fixed, slice TD1)
 

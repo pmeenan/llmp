@@ -1710,6 +1710,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Open: FP8 prefill to 0.909 (SwiGLU-into-quantization fusion ~0.6 s, quantization shared per
         input ~0.3 s, residual add in the epilogue ~0.28 s, GDN prefill 0.33 s over FlashInfer's),
         compressed-tensors and ModelOpt FP8 declarations.
+        *FP8DRIFT (2026-11-20, [note](experiments/m35-fp8p/README.md)):* the FP8 depth distance to the BF16
+        truth (0.0726 / 11 / 0.239 on main vs F17's 0.0586 / 5 / 0.107) is this W8A8 default (the
+        `bf16` opt-out measures 0.0588 / 4 / 0.098). Open: its |PPL delta| 0.239 exceeds vLLM's 0.131 +
+        its worst self-pair 0.0909 (truth re-gate) by 0.017 points; find whether the quantization
+        (rounding mode, scale rounding, the SwiGLU output's second quantization) accounts for it, or
+        record it as W8A8's own bias.
         *XM4 (2026-11-19, [report](experiments/m35-xm4/README.md)):* SwiGLU folded into the FP8
         input quantization (`llmp.decode.fp8_glu_gemm`) and the residual add into CUTLASS's
         epilogue (`fp8_gemm_add`), bit-equal to the separate operations, from 1,024 rows (operator

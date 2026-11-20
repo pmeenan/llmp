@@ -123,3 +123,24 @@ every margin (`gate-summary.json`).
 - **Other FP8 formats.** compressed-tensors block FP8 and ModelOpt
   per-tensor FP8 (Ornith/Muse attention projections) do not record the
   declaration yet, so they keep W8A16.
+
+## Note 2026-11-20 (FP8DRIFT): the FP8 quality distance moved with this slice
+
+GDNP's same-day controls put main `d9d91f90` at 0.0726 / 11 / 0.239 (depth
+mean |dNLL| / hard / |PPL delta| % to the BF16 truth) against F17's archived
+0.0586 / 5 / 0.107. The cause is this slice's W8A8 default, not a later
+commit. Same artifact, chunk 512, F17's depth gate, spark
+(`fp8drift-default`, `fp8drift-bf16c`; the native dump is deterministic):
+
+| Arm (main `d9d91f90`) | mean / hard / \|PPL\| % | F17 bounds (0.0836 / 36 / 2.0) |
+| --- | --- | --- |
+| default (`fp8`, W8A8) | 0.0726 / 11 / 0.239 (reproduces GDNP's number exactly) | pass |
+| `fp8_activation_encoding = "bf16"` (W8A16) | 0.0588 / 4 / 0.098 (F17 archive 0.0586 / 5 / 0.107) | pass |
+
+The opt-out returns the pre-FP8P distance, and this README's own table above
+already had W8A8 at 0.0734 / 11 vs W8A16 0.0586 / 5. No other commit between
+`ce76723e` and `d9d91f90` moves it. Against vLLM's W8A8 (0.0754 / 17 / 0.131,
+self-pair 0.0668 / 12 / 0.0909) W8A8 is closer on mean and hard, but the
+truth re-gate (`truth_verdict.py`, distance <= vLLM's + its worst self-pair)
+fails on |PPL delta|: 0.239 > 0.131 + 0.0909 = 0.222. The report above gated
+mean and hard only, so this axis was not stated; short phase passes (GDNP).
