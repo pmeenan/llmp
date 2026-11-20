@@ -28,6 +28,22 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-088: The import-time norm widening runs only for stages with an imported fold or an assembled (indexed) source, and never for a permuted tensor  (2026-11-20, status: open, slice NORMW-2)
+
+Environment: refbuild of main `4fdb2bc7`, `spark-b`. Observed: re-importing the Qwen-Image-2.1
+pipeline (text encoder = Qwen3-VL, 144 BF16 norm resources) gave byte-identical content digests, 0
+differing resources, so `WeightRole::f32_read` widened nothing: `WidenUndeclaredParameters` and
+`FoldDerivedParameters` sit inside `if (has_imported_folds || assembled)` in `src/import/normalize.cc`,
+and a plain BF16 safetensors stage has neither. Llama 3.3 70B's quantized imports are assembled and
+widened all 161 norms. Separately, Qwen3.8-27B NVFP4 keeps GDN `ssm_dt.bias` (and the conv taps) BF16
+while FP8 widens `ssm_dt.bias`: the ModelOpt checkpoint's `gdn.value_heads_tiled` fold gives them a head
+permutation and `Widenable()` (`src/import/parameter_folds.cc`) refuses an output with a `permutation`.
+Expected: every `f32_read` role widens once at import (the scan's plain-BF16 artifacts: Qwen2, Qwen-Image,
+gpt-oss BF16, ...). Impact: those artifacts keep paying a per-step convert; a re-import changes nothing
+until the gate is fixed, so do not queue them. Fix (not made in NORMW-2): run the widening for any stage
+with an `f32_read` role, and let `Widenable` compose with a pure head permutation. Links:
+[NORMW-2](experiments/m35-normw-2/README.md#why-the-other-candidates-did-not-change).
+
 ## RE-086: A re-import A/B also compares every other encoding the importer changed since the old import: Muse's "W8A8 decode cost" was 209 per-step BF16 norm converts  (2026-11-20, status: fixed, slice NV4P-GLIM)
 
 NV4P-GLIM's first gate blamed a 0.4% C2 decode loss on the W8A8 declaration (the opt-out arm

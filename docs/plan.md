@@ -1752,10 +1752,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           old (spark / spark-b, disjoint), C1/C2/C4 and 8K decode 0.997-1.003x, every cell within its
           pre-registered bound; it replaced the old import in both shared stores. Qwen3.8-27B NVFP4/FP8 re-imported
           (NORMW-Q27, 2026-11-20, [report](experiments/m35-normw-q27/README.md): logits byte-identical, speed within
-          range, 48/96 converts gone). Open: re-import the other HF-imported artifacts that still carry
-          BF16 norms (the report's list: Gemma 4, Muse HF, Qwen3.8-27B MLX, Llama 3.3 70B, Mistral Medium 3.5,
-          Qwen3-VL, Llama 4, gpt-oss, Flash Next, ...), each gated; widening reshaped/permuted parameters (HF conv taps, GDN tiled heads) and EXL3's
-          fold-less imports is not done.
+          range, 48/96 converts gone); Llama 3.3 70B NVFP4, AWQ, GPTQ and compressed-tensors re-imported
+          (NORMW-2, 2026-11-20, [report](experiments/m35-normw-2/README.md): 161 norms each, dumps byte-identical,
+          NVFP4 and AWQ speed within bounds). Open: the importer gate that skips widening for plain BF16 stages and
+          permuted tensors (RE-088: the Qwen-Image text encoder re-imported identically, so Qwen2, Qwen-Image,
+          gpt-oss BF16 wait for the fix); re-import the rest of the report's list that does widen (Gemma 4, Muse HF,
+          Qwen3.8-27B MLX, Llama 4, Flash Next, ...), each gated; EXL3 artifacts (Mistral Medium 3.5 `c6936380`,
+          `40f14dee`, `b322f515` 145 each, Muse HF `04198a39` 209) were out of NORMW-2's scope; widening
+          reshaped/permuted parameters (HF conv taps, GDN tiled heads) is not done.
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs
         the checkpoint's declared W8A8 (`fp8_inputs` at import; input quantized per row and 128-group,
         CUTLASS SM120 blockwise FP8 GEMM, `llmp.decode.fp8_gemm`, GB10 from 32 rows; D-130 amendment,

@@ -1,0 +1,28 @@
+{
+ "slice": "NORMW-2 (M3.5): Llama 3.3 70B (compressed-tensors, AWQ, GPTQ, NVFP4) and the Qwen3-VL text encoder re-imported with import-time norm widening",
+ "written": "2026-11-20, before any new import was scored or timed. Importer and runtime: refbuild 786596874c070aca = main 4fdb2bc7 (holds 0ad8b5a3 NV4P-GLIM's WeightRole::f32_read widening and GDNP3), built on spark and spark-b by job rb-4fdb2bc7; both arms of every comparison run that one runtime.",
+ "scope_decision": "Mistral Medium 3.5 `c6936380`, `40f14dee`, `b322f515` (Mistral-Small-4-119B EXL3 2.03/3.03/4.03 bpw: container safetensors, 1,012 exl3_trellis resources each) and the Muse HF variant `04198a39` (1,668 exl3_trellis) are EXL3 artifacts; the brief puts anything EXL3 out of scope, so they are not re-imported here and are carried over as open items. The Qwen3-VL artifact `1e75f4c7` is the text encoder of Qwen-Image-2.1 (Qwen/Qwen-Image-2.1@790c9263, text_encoder), not a chat model: it has no decode and no 8K prefill cell.",
+ "arms": {
+  "old": "the artifact in the shared store (Llama: ccd01450 `3b4e4a8a` compressed-tensors, 0557d273 `951cb3a2` AWQ, 3d6e126f `b1e4f095` GPTQ, 66e0cff1 `75ad562e` NVFP4; text encoder f7e28353 `1e75f4c7`)",
+  "new": "llmp import of the staged checkpoint with the refbuild's llmp into a temporary store; same stable ID (D-138), new content digest"
+ },
+ "expectation": "Llama 3.3 70B: 161 plain norm resources (80 layers x 2 + final) widen BF16/F16 -> F32; each removes one cpy_scalar_contiguous convert a step (161 of ~2,000 launches of a step). Prefill and C1 within range; C2/C4 may gain a few tenths of a percent to ~1% (GLIM measured a C2 gain at 209 converts). The text encoder: 144 widened norms (36 layers x 4 = q/k/input/post + final), run once per prompt.",
+ "quality": {
+  "claim": "bit-identical: BF16/F16 -> F32 widening is exact and the reading kernels already read F32 through the convert, so every logit equals the old artifact's on the same build",
+  "protocol": "Llama: native logits dump of 1,024 IDs (the runtime's own tokenization of the head of m3-reference-corpus.txt, no BOS; chunk 512, F16 K/V, 1 slot, context 10,240, top-20, tools/reference/logits.py openai), one dump per arm on the same runtime, compared as bytes (the files carry the same engine pin and checkpoint label). Text encoder: the encoder's kept hidden states for a fixed prompt (see README), old against new, compared as bytes.",
+  "bound": "0 differing bytes",
+  "if_not_identical": "the widening is not exact for that artifact: find the differing resource with index_diff.py; run the model's existing quality gate (F11: bounds-short-{awq,gptq,ct}.json against the FP32 truth and vLLM; NVFP4: none exists, so the F11 AWQ-style short bounds are not applied: compare against the old artifact and an FP32 forward as NV4P did) and replace only if the new artifact is closer to truth than the old or both inside the bounds"
+ },
+ "speed": {
+  "scope": "time one representative artifact per family: Llama 3.3 70B NVFP4 (BF16 norms) first, and the F16-norm AWQ if time permits, the other two quants by logits identity and index diff only. The text encoder is not timed (no decode; one forward per image prompt, 0.07 s).",
+  "protocol": "speed.sh: 3 rounds, arms old/new alternated with the order flipping each round, page cache dropped per arm, `spark` under --gpu; 8K prefill = median of repeats 2-3 a round, C1/C2/C4 = bench.py batch (1,024-ID prompts, 128 tokens), 4 slots, context 16,384, chunk by the model's policy",
+  "bounds": "each new median >= old min over rounds less old's range (max - min); this is not a speed feature, so no 1.05x requirement and a gain is recorded, not required; D-085's 1.10x is the outer band. A cell whose old range exceeds 2% of its median is not comparable and is rerun.",
+  "page_cache": "MemFree/Cached read per arm (meminfo files); no timed arm starts right after an import job"
+ },
+ "decision_tree": {
+  "identical and every timed cell within bound": "replace the old artifact in the shared store of every host that holds it, under the same stable ID; docs, plan, CHANGELOG",
+  "identical, a speed cell below its bound": "re-run that cell once (3 more rounds, arm order flipped) before judging; if it persists, do not replace that family, record the cell",
+  "not identical": "do not replace; locate the differing resource by index diff; run the quality gate above; replace only if it passes and the speed bounds hold",
+  "untimed quants of a family": "replaced when logits are identical and the timed representative passed (the import path and the widening are one shared mechanism, by tensor role, not by quant)"
+ }
+}

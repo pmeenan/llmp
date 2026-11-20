@@ -1,0 +1,206 @@
+{
+ "slice": "NORMW-2",
+ "host": "spark-b (spark-56f5), GB10",
+ "runtime": "refbuild 786596874c070aca = main 4fdb2bc7 (llmp and llmp-runtime), both arms",
+ "identity": {
+  "protocol": "ident.sh: 1,024 IDs, chunk 512, 1 slot, top-20, old vs new dump as bytes",
+  "job": "nw2-ident (--gpu-functional --mem 56G)",
+  "nvfp4": {
+   "stable_id": "75ad562e",
+   "old_content": "66e0cff1",
+   "new_content": "7a0c7b8c",
+   "dump_sha256_12": "b94783b81183",
+   "bytes": 675524,
+   "identical": true
+  },
+  "awq": {
+   "stable_id": "951cb3a2",
+   "old_content": "0557d273",
+   "new_content": "d173eebd",
+   "dump_sha256_12": "0c738ef01bea",
+   "bytes": 675401,
+   "identical": true
+  },
+  "gptq": {
+   "stable_id": "b1e4f095",
+   "old_content": "3d6e126f",
+   "new_content": "7107b5f8",
+   "dump_sha256_12": "4c767811f49e",
+   "bytes": 675797,
+   "identical": true
+  },
+  "compressed_tensors": {
+   "stable_id": "3b4e4a8a",
+   "old_content": "ccd01450",
+   "new_content": "7f235cdb",
+   "dump_sha256_12": "163ae331cc9b",
+   "bytes": 675676,
+   "identical": true
+  }
+ },
+ "speed_nvfp4": {
+  "prefill": {
+   "old": [
+    724.87,
+    711.08,
+    715.13
+   ],
+   "new": [
+    721.45,
+    705.42,
+    718.73
+   ],
+   "ratio": 1.005,
+   "bound": 697.28,
+   "ok": true,
+   "old_range_pct": 1.93
+  },
+  "c1": {
+   "old": [
+    5.47,
+    5.47,
+    5.46
+   ],
+   "new": [
+    5.47,
+    5.47,
+    5.46
+   ],
+   "ratio": 0.9999,
+   "bound": 5.46,
+   "ok": true,
+   "old_range_pct": 0.1
+  },
+  "c2": {
+   "old": [
+    10.5,
+    10.5,
+    10.49
+   ],
+   "new": [
+    10.51,
+    10.5,
+    10.5
+   ],
+   "ratio": 1.0007,
+   "bound": 10.47,
+   "ok": true,
+   "old_range_pct": 0.12
+  },
+  "c4": {
+   "old": [
+    18.69,
+    18.69,
+    18.69
+   ],
+   "new": [
+    18.71,
+    18.71,
+    18.7
+   ],
+   "ratio": 1.0008,
+   "bound": 18.68,
+   "ok": true,
+   "old_range_pct": 0.04
+  }
+ },
+ "speed_awq": {
+  "prefill": {
+   "old": [
+    411.38,
+    410.63,
+    411.83
+   ],
+   "new": [
+    409.09,
+    410.24,
+    410.4
+   ],
+   "ratio": 0.9972,
+   "bound": 409.43,
+   "ok": true,
+   "old_range_pct": 0.29
+  },
+  "c1": {
+   "old": [
+    5.56,
+    5.56,
+    5.56
+   ],
+   "new": [
+    5.55,
+    5.55,
+    5.55
+   ],
+   "ratio": 0.9988,
+   "bound": 5.55,
+   "ok": false,
+   "old_range_pct": 0.07
+  },
+  "c2": {
+   "old": [
+    11.08,
+    11.08,
+    11.07
+   ],
+   "new": [
+    10.98,
+    11.09,
+    11.1
+   ],
+   "ratio": 1.0011,
+   "bound": 11.07,
+   "ok": true,
+   "old_range_pct": 0.05
+  },
+  "c4": {
+   "old": [
+    21.46,
+    21.49,
+    21.48
+   ],
+   "new": [
+    21.39,
+    21.55,
+    21.5
+   ],
+   "ratio": 1.0007,
+   "bound": 21.42,
+   "ok": true,
+   "old_range_pct": 0.14
+  }
+ },
+ "speed_awq_c1_rerun": {
+  "job": "nw2-speed-awq3 (a first rerun, nw2-speed-awq2, was killed: a rsync on the host overlapped it)",
+  "old_c1": [
+   5.56,
+   5.56,
+   5.56
+  ],
+  "new_c1": [
+   5.56,
+   5.56,
+   5.56
+  ],
+  "old_c2": [
+   11.11,
+   11.11,
+   11.1
+  ],
+  "new_c2": [
+   11.15,
+   11.08,
+   11.12
+  ],
+  "old_c4": [
+   21.56,
+   21.48,
+   21.46
+  ],
+  "new_c4": [
+   21.61,
+   21.29,
+   21.58
+  ]
+ }
+}

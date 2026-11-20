@@ -157,7 +157,7 @@ stored, the decode rows through the staged atoms kernel), logits identical
 to the split import on Llama 3.3 70B NVFP4 and Llama 4 Scout; re-import to
 get it (Qwen3.8 27B NVFP4 re-imported under the same stable ID `16271518…`:
 C1 1.032x, C2 1.019x, C4 1.094x main, 3 runs an arm, disjoint; its MTP
-drafter `87f58820…` re-imported against it). NORMW-Q27 (2026-11-20): that import's 48 GDN `ssm_norm` scales widen to F32 (content `3d3b8a86…`), logits byte-identical, 8K prefill and C1/C2/C4 0.998-1.004x ([report](experiments/m35-normw-q27/README.md)). Separately, every NVFP4 weight's decode vector
+drafter `87f58820…` re-imported against it). NORMW-Q27 (2026-11-20): that import's 48 GDN `ssm_norm` scales widen to F32 (content `3d3b8a86…`), logits byte-identical, 8K prefill and C1/C2/C4 0.998-1.004x ([report](experiments/m35-normw-q27/README.md)). NORMW-2 (2026-11-20): the Llama 3.3 70B NVFP4 `75ad562e…` (content `7a0c7b8c…`) widens its 161 norms to F32 the same way, dumps byte-identical, 8K prefill and C1/C2/C4 1.000-1.005x ([report](experiments/m35-normw-2/README.md)). Separately, every NVFP4 weight's decode vector
 kernels now give way to the tiles past 7 rows (N >= 5120) or 15 rows on
 the GB10 (measured, F7c).
 XM8c built dp4a NVFP4 decode products over int8 and over the declared FP4 activations; no served
@@ -2311,6 +2311,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   and 8K decode 0.93 to 0.95, prefill 1.04 to 1.06 ([F11-3 report](experiments/m35-f11-3/README.md);
   C1/C2 since [F11-2d](experiments/m35-f11-2d/README.md), prefill since F11-2a's
   `llmp.decode.dequant_gemm.affine.*`, [report](experiments/m35-f11-2a/README.md)).
+  NORMW-2 (2026-11-20): the three artifacts re-imported under the same IDs with their 161 norms widened to F32
+  (contents `7f235cdb…` compressed-tensors, `d173eebd…` AWQ, `7107b5f8…` GPTQ; spec digests unchanged, so the pins above hold),
+  dumps byte-identical to the earlier imports, AWQ 8K prefill and C1/C2/C4 0.997-1.001x
+  ([report](experiments/m35-normw-2/README.md)).
 - **Status (Llama 3.3 70B in the three formats served; other checkpoints `Spec & Importer Only`):** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
   `Layout::kSplit` bytes and executes via `llmp.decode.matrix.affine.split` (from 512 rows `llmp.decode.dequant_gemm.affine.split`, F11-2a). Act-order weights
   import as `Layout::kPermutedSplit` (K sorted by group at import, plus an `input_order` part)
