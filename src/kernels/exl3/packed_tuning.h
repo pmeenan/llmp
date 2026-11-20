@@ -42,6 +42,22 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
                                                                int rows, int k, int n, int bits,
                                                                Output output, bool half_bit = false,
                                                                bool row_tiles = false);
+// Whether the generic source declines upstream's GEMV plan `plan`
+// (exl3_gemv_cfg's configuration, with its blocks) for a product of `k`
+// inputs, `n` outputs and `bits` on a device of architecture `arch`, so that
+// the packed GEMM at DefaultGemmPlan takes it. Measured on the GB10 (sm_121)
+// only (slice X3K2, docs/experiments/m35-x3k2/, 1-8 rows, mcg and mul1):
+// - the narrow configuration (32 outputs a block) where its grid spans more
+//   than one co-resident wave (plan.blocks < n / 32): the GEMM ran
+//   1.08-1.45x faster on every such product screened (2 bpw from 2,048
+//   outputs; 3-4 bpw at k 896-2,048 from 2,048 outputs), where upstream's
+//   envelope was measured on other GPUs; within one wave the GEMV is kept
+//   (6,656 x 256, 2,048 x 1,024: 1.1-1.3x faster than the GEMM);
+// - the wide configuration at 2 bpw from k 5,120 (the screened range): the
+//   GEMM ran 1.012-1.20x faster at 10,240-21,504 outputs. At 3-4 bpw the wide
+//   configuration is kept (896 x 151,936: 1.09x faster than the GEMM).
+// Other devices keep upstream's heuristic.
+bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan);
 std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,
                                                     std::uint32_t arch, int sms, int rows, int k,
                                                     int n, int bits, Output output,

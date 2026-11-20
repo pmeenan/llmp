@@ -168,16 +168,22 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   // with at least 16 column tiles (kMinColumnTiles) at the full grid was
   // within 11% of the best (most within 5%; d2f1c-screen2/3), and fewer column tiles lost to the
   // split-K reduction (2,816 x 2,048: 16x16x512 1.26x, 16x32x256 1.08x of 16x32x128). So: the
-  // largest tile with at least 16 column tiles, the one with more columns on a tie; else the most
-  // column tiles, the larger tile on a tie. It does not depend on the rows (the output and multi
-  // enter only through which kernels have a co-resident count), so a row-invariant plan stays one,
-  // and the multi-GEMM takes the same tile as the single product, so the two stay bit-identical per
-  // matrix (component_runner_qwen2_exl3_gpu_test). Measured on the GB10 (sm_121) only: other
-  // devices (the RTX 3080 Ti, sm_86) keep the smallest-work choice below until a screen measures
-  // them.
+  // largest tile with at least 16 column tiles; on a tie (16x16x512 against 16x32x256, equal
+  // area) the wider one at 2-3 bpw where it keeps 24 column tiles (n >= 12,288), else the one with
+  // more columns; else the most column tiles, the larger tile on a tie. There the wider tile,
+  // ExLlamaV3's autotuned pick, ran 1.015-1.065x faster at every screened row count (1-128;
+  // mcg and mul1, 12,288-21,504 outputs); at 8,192 and 10,240 outputs it won at 1-8 rows but lost
+  // up to 0.973x at 12-64, and at 4-6 bpw it ranged 0.984-1.053x at 1-8 rows, so those keep
+  // D2f-1c's choice (X3K2, docs/experiments/m35-x3k2/). It does not depend on the rows (the
+  // output and multi enter only through which kernels have a co-resident count), so a
+  // row-invariant plan stays one, and the multi-GEMM takes the same tile as the single product, so
+  // the two stay bit-identical per matrix (component_runner_qwen2_exl3_gpu_test). Measured on the
+  // GB10 (sm_121) only: other devices (the RTX 3080 Ti, sm_86) keep the smallest-work choice below
+  // until a screen measures them.
   int tile16 = 0;
   if (capacity.arch == 121) {
-    constexpr int kMinColumnTiles = 16;
+    constexpr int kMinColumnTiles = 16, kWideTieColumnTiles = 24;
+    const bool wider_on_tie = !half_bit && (bits == 2 || bits == 3);  // the screened rates
     const auto better = [&](int a, int b) {  // is shape a preferred to shape b
       if (b == 0) return true;
       const auto ia = static_cast<std::size_t>(a), ib = static_cast<std::size_t>(b);
@@ -185,7 +191,10 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
       const bool wa = ca >= kMinColumnTiles, wb = cb >= kMinColumnTiles;
       const int area_a = kTileK[ia] * kTileN[ia], area_b = kTileK[ib] * kTileN[ib];
       if (wa != wb) return wa;
-      if (wa) return area_a != area_b ? area_a > area_b : ca > cb;
+      if (wa)
+        return area_a != area_b                                          ? area_a > area_b
+               : wider_on_tie && std::min(ca, cb) >= kWideTieColumnTiles ? ca < cb
+                                                                         : ca > cb;
       return ca != cb ? ca > cb : area_a > area_b;
     };
     for (int shape = 1; shape <= kShapes; ++shape) {
@@ -245,6 +254,12 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
           .multi[output == Output::kF32 ? 1 : 0][static_cast<std::size_t>(rate - rates.begin())];
   const int concurrency = (slices * 2 <= counts[at - 1] && counts[at - 1] >= 2) ? 2 : 1;
   return MultiGemmPlan{r->shape, r->blocks, concurrency};
+}
+
+bool DeviceDeclinesGemv(std::uint32_t arch, int bits, int k, int n, const GemvPlan& plan) {
+  if (arch != 121) return false;
+  if (plan.config == 0) return plan.blocks < n / GemvColumns(0);
+  return bits == 2 && k >= 5120;
 }
 
 std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,

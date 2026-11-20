@@ -216,26 +216,35 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
   EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(multi_solo->shape)), 16);
 }
 
-// The 16-row tile of a single product (D2f-1c): the largest tile with at
-// least 16 column tiles, the one with more columns on a tie; else the most
-// column tiles, the larger tile on a tie. The multi-GEMM takes the same tile.
+// The 16-row tile of a single product (D2f-1c, X3K2): the largest tile with
+// at least 16 column tiles, the wider one on a tie; else the most column
+// tiles, the larger tile on a tie. The multi-GEMM takes the same tile.
 TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
   exl3::PackedCapacity capacity{.arch = 121, .sms = 48};
   for (auto& output : capacity.gemm)
     for (auto& rate : output) rate.fill(48);
   capacity.multi = capacity.gemm;
-  const auto shape = [&](int k, int n, bool row_tiles = false, int rows = 1) {
-    const auto p = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, rows, k, n, 4,
-                                         exl3::Output::kF32, false, false, row_tiles);
+  const auto shape = [&](int k, int n, bool row_tiles = false, int rows = 1, int bits = 4,
+                         bool half_bit = false) {
+    const auto p = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, rows, k, n, bits,
+                                         exl3::Output::kF32, false, half_bit, row_tiles);
     EXPECT_TRUE(p.has_value()) << k << " " << n;
     return p ? p->shape : 0;
   };
   EXPECT_EQ(shape(6656, 4096), 3);   // 16x32x256 (16 columns) over 16x16x512 (8)
-  EXPECT_EQ(shape(6656, 19968), 3);  // equal area: more columns
+  EXPECT_EQ(shape(6656, 19968), 3);  // equal area at 4 bpw: more columns
   EXPECT_EQ(shape(19968, 6656), 3);
-  EXPECT_EQ(shape(6656, 202112), 2);  // n not a multiple of 256
-  EXPECT_EQ(shape(2816, 2048), 2);    // 16x32x256 has 8 column tiles only
-  EXPECT_EQ(shape(6656, 256), 2);     // two column tiles at most: the larger tile
+  // At 2-3 bpw the wider tile on the tie (X3K2), where it keeps 24 column tiles.
+  EXPECT_EQ(shape(6656, 19968, false, 1, 3), 4);
+  EXPECT_EQ(shape(5120, 12288, false, 1, 2), 4);  // 24 column tiles of 512
+  EXPECT_EQ(shape(5120, 12288, false, 16, 2), 4);
+  EXPECT_EQ(shape(5120, 10240, false, 1, 3), 3);  // 20 column tiles of 512: more columns
+  EXPECT_EQ(shape(5120, 8192, false, 1, 2), 3);
+  EXPECT_EQ(shape(19968, 6656, false, 1, 3), 3);        // 13 column tiles of 512 only
+  EXPECT_EQ(shape(5120, 12288, false, 1, 2, true), 3);  // unmeasured half-integer rate
+  EXPECT_EQ(shape(6656, 202112), 2);                    // n not a multiple of 256
+  EXPECT_EQ(shape(2816, 2048), 2);                      // 16x32x256 has 8 column tiles only
+  EXPECT_EQ(shape(6656, 256), 2);                       // two column tiles at most: the larger tile
   EXPECT_EQ(shape(6656, 4096, true, 16), 3);
   EXPECT_EQ(shape(6656, 4096, false, 144), 3);
   EXPECT_EQ(shape(6656, 4096, true, 32), 5);
@@ -254,6 +263,25 @@ TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
                                            exl3::Output::kF32);
   ASSERT_TRUE(other.has_value());
   EXPECT_EQ(other->shape, 1);
+}
+
+// The GB10 declines upstream's narrow GEMV past one co-resident wave and its
+// wide GEMV at 2 bpw from k 5,120 (X3K2); other devices keep upstream's plans.
+TEST(Exl3ValidateTest, DeviceDeclinesGemvWhereTheGb10MeasuredTheGemmFaster) {
+  const exl3::GemvPlan narrow_one_wave{.config = 0, .blocks = 32};
+  const exl3::GemvPlan narrow_waves{.config = 0, .blocks = 48};
+  const exl3::GemvPlan wide{.config = 1, .blocks = 96};
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 5120, 1024, narrow_one_wave));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 6656, 256, {.config = 0, .blocks = 8}));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 1536, 1536, narrow_waves));  // 48 of 48
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 17408, 5120, narrow_waves));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 4, 896, 4864, narrow_waves));
+  EXPECT_TRUE(exl3::DeviceDeclinesGemv(121, 2, 5120, 17408, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 2, 4096, 17408, wide));  // below the screened k
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 4, 896, 151936, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(121, 3, 5120, 17408, wide));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(86, 2, 17408, 5120, narrow_waves));
+  EXPECT_FALSE(exl3::DeviceDeclinesGemv(120, 2, 5120, 17408, wide));
 }
 
 TEST(Exl3ValidateTest, GemmOperandsMustBeAlignedAndDisjoint) {

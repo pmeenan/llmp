@@ -1307,10 +1307,13 @@ bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
   if (weight == nullptr || output == nullptr) return false;
   for (const auto& capacity : devices.capacities) {
     if (capacity.arch != q.arch) continue;
-    return GemvPlanAt(capacity, weight->params.codebook, static_cast<int>(q.rows),
-                      static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
-                      output->encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16)
-        .has_value();
+    const auto plan =
+        GemvPlanAt(capacity, weight->params.codebook, static_cast<int>(q.rows),
+                   static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
+                   output->encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16);
+    // Where the device measured the packed GEMM faster (X3K2), the GEMM takes the product.
+    return plan && !DeviceDeclinesGemv(q.arch, weight->params.k_bits, static_cast<int>(q.k),
+                                       static_cast<int>(q.n), *plan);
   }
   return false;
 }
@@ -1353,7 +1356,8 @@ class Source final : public kernels::SelectedSource {
           generic ? std::format("exl3.device.{}", native_name.substr(5))
                   : std::format("exl3.pinned.{}.{}", ProfileName(cache), native_name.substr(5));
       declaration.variant +=
-          generic ? "; actual-device occupancy defaults; no measured pins"
+          generic ? "; actual-device occupancy defaults; no measured pins; GB10 plan rules X3K2 "
+                    "(2-3 bpw wider tile on the 16-row tie, GEMV declines)"
                   : std::format("; frozen profile {}, exact cache keys; ordered shared IR",
                                 ProfileName(cache));
       // The device's counts enter the identity as one digest each, not as text:

@@ -1,0 +1,62 @@
+{
+  "slice": "X3K2",
+  "written": "2026-11-20, after the censuses (x3k2-census1, spark-b) and operator screens (x3k2-screen1..4, spark) and before any end-to-end gate or quality dump",
+  "census_finding": "Qwen3.8-27B EXL3 3.0 bpw at C4 (ExLlamaV3 v1.6.6 torch.profiler with graphs, ~10 steps; native nsys, 24 steps, main 29951e17 refbuild of d9d91f90): K2 products cost the same in both engines (ExLlamaV3 also runs upstream's GEMV at K2, narrow and wide, about 2.9 ms a step), so Q35-C7's K2 attribution does not hold. The product difference is the K3 tile: ExLlamaV3's autotuner picks 16x16x512 at 48 blocks for its K3 products, native's DefaultGemmPlan 16x32x256 (K3 products 35.97 against 37.45 ms a step). The rest of the 5.1 ms busy gap is the F32 GDN state (2.66 ms; Q35-C8's per-alias F16 mode, another slice), the beta/alpha products (0.72 against 0.36 ms) and small copies.",
+  "levers": {
+    "tile": "DefaultGemmPlan on sm_121: on the equal-area tie of 16x16x512 against 16x32x256 where both keep >= 16 column tiles (n >= 8,192), the wider tile at 2-3 bpw (integer rates); 4-6 bpw and half-integer rates keep D2f-1c's choice. Screen: 1.012-1.05x at 1-8 rows on every 2-3 bpw product screened (mcg, mul1); 4-6 bpw ranged 0.984-1.053 so they are excluded.",
+    "gemv": "AcceptsGemvAtDeviceOccupancy on sm_121 declines upstream's narrow GEMV past one co-resident wave (blocks < n/32) and its wide GEMV at 2 bpw from k 5,120, so the packed GEMM takes the product. Screen: 1.07-1.50x (narrow) and 1.012-1.14x (2 bpw wide) on every product it changes; the pinned (frozen) profiles are unchanged.",
+    "screen_rule": "every product cell the two rules change (152 cells: case x rows 1, 2, 4, 8, 30 batches of 40 launches, medians) runs faster under the new plan than main's (min 1.012); verdict.py over screen2-4",
+    "tile_amended_2026-11-20": "after x3k2-screen5 (rows 12-128 on the tie cells; reviewer finding) and before any gate of the amended rule: the wider tile only where it keeps 24 column tiles (n >= 12,288); at n 8,192/10,240 it lost up to 0.973x at 12-64 rows. The gates x3k2-gate3 and x3k2-gateg2 measured the earlier rule (n >= 8,192); the amended rule needs a confirmation gate (same gate.sh, same bounds) on 3.0 and g31-2 before landing",
+    "gemv_extrapolation_check": "x3k2-screen5 also screened the cells the reviewer flagged as extrapolated (4 bpw large k, 3inst 4 bpw, F16 outputs, 2 bpw wide at k 7,168): every GEMV the rule declines there lost to the GEMM"
+  },
+  "quality": {
+    "nature": "not bit-equal: the tile changes the split-K partition and the GEMV->GEMM change the accumulation, so each affected product's bits change (the multi-GEMM keeps the single product's tile, so the two stay bit-identical per matrix)",
+    "keys": [
+      "q38-27b-exl3-3",
+      "q38-27b-exl3-4"
+    ],
+    "method": "F17's gate (../m35-f17-qwen35/gate.sh native, chunk 512, F16 K/V, slots 1; short 1,024 IDs and depth 9,216 IDs) on the candidate runtime, compared (logits.py compare) against F17's committed ExLlamaV3 reference dumps with F17's committed bounds files bounds-KEY-PHASE.json, and truth_verdict.py against the BF16 truth dumps (native distance <= reference distance + reference worst self-pair, per metric)",
+    "pass": "every key and phase within its F17 bounds file and passing truth_verdict; 4.0's affected products are only its 2-3 bpw tensors (the rule leaves 4 bpw alone) and its narrow multi-wave GEMVs",
+    "on_fail": "a key failing the reference bounds but passing truth is re-gated on truth (rule 11: closer to truth passes); failing both drops the lever responsible (bisect tile vs GEMV by a runtime built with one rule)",
+    "addendum_2026-11-20": {
+      "written": "after the candidate's 3.0 dumps (x3k2-q1: reference bounds pass short and depth; truth_verdict passes short, fails depth on hard and PPL) and before main's same-day dumps and the reference geometries' truth distances",
+      "finding": "F17's own main dump fails the same depth truth_verdict (hard 378 > 376 + 0, PPL 3.617 > 3.601 + 0.005): the reference's hard self-pair spread is 0, so the bound degenerates (as Q35-C8 found); the prereg's truth criterion is not loosened and is reported as failed by both",
+      "added_check": "the candidate's depth distances to the BF16 truth (mean |dNLL|, hard, |PPL delta|) against the spread of distances that arithmetic variants of the same weights show: main same-day (chunk 512) and ExLlamaV3 at its three geometries (uncached, chunk 512, chunk 64). Within that spread (<= its maximum) on every metric: quality unchanged by this slice; beyond it on any metric: the slice's levers are bisected and the one responsible dropped"
+    },
+    "addendum_2026-11-20b": {
+      "written": "after x3k2-q2 showed the candidate's chunk-512 dumps identical to main's same-day dumps (teacher forcing at 512-row chunks reconstructs the weights, so it never reaches the packed decode products this slice changes), before any decode-path dump",
+      "decode_path": "the same F17 gate at prefill chunk 1 (short: every target a 1-row step, the GEMV/GEMM decode plans) and chunk 4 (depth: 4-row steps, C4's plans), candidate and main same-day",
+      "pass": "each decode-path dump within its F17 bounds file against ExLlamaV3 (governing), and within the truth spread (truth_spread.py: <= the maximum distance to the BF16 truth over main's same-chunk dump and ExLlamaV3's three geometries) on every metric",
+      "on_fail": "as above: bisect and drop the lever responsible"
+    }
+  },
+  "speed": {
+    "keys": [
+      "q38-27b-exl3-3 (spark-b)",
+      "g31-2: Gemma 4 31B EXL3 2.0 bpw mul1 (turboderp/gemma-4-31b-it-exl3@37c1d76c), the other family (spark)"
+    ],
+    "arms": "candidate (this tree's spark-native llmp-runtime), main (refbuild 29951e17 of d9d91f90), ExLlamaV3 v1.6.6 (exl3_speed.py)",
+    "method": "gate.sh: 3 rounds, arms rotated by round, page cache dropped for the arm's files before each server or reference start; cells C1/C2/C4 decode after 1,024-ID prompts (128 tokens) and C1 decode at depth 8,192 (3 repeats, median); spark-job --gpu",
+    "rule": "speed-only change (owner 2026-11-15/16): per key and cell, the candidate median must not fall below main's minimum by more than main's own range (no regression). Landing: either >= 1.05x main on a cell with disjoint ranges, or the paper-cut rule: the products' own part (screened per product above, every changed cell faster, the K2 GEMV cells 1.07-1.50x) >= 1.05x on the products it changes with no end-to-end cell regressing; both levels recorded",
+    "reference": "candidate C4/ExLlamaV3 C4 against D-085's 0.909 reported for each Qwen key (the slice's goal; not a landing condition for a no-regression paper cut)",
+    "decision_tree": {
+      "no regression anywhere, quality passes": "land both rules; record per-op and end-to-end numbers, C4 ratios to ExLlamaV3",
+      "a regression on a key": "bisect (a runtime with one rule reverted, a 1-round A/B on that key's regressing cell); drop or narrow the rule responsible and re-gate that key",
+      "quality fails both reference and truth": "drop the lever responsible (bisected), keep the other"
+    }
+  },
+  "identity": {
+    "key": "q38-27b-exl3-4",
+    "why": "its tensors are 4 bpw (400) and one 6 bpw head: neither rule changes a 4-6 bpw tile, and its only GEMVs (k/v 5,120 x 1,024, 32 blocks) are within one wave, so its plans are main's",
+    "check": "F17 gate.sh native short (1,024 IDs) with the candidate and main runtimes: the two dumps' per-target logprobs identical (logits.py compare: mean |dNLL| 0, 0 hard mismatches); then no speed gate is owed for 4.0 (plans and bits are main's)",
+    "on_fail": "run 4.0's speed gate like 3.0's"
+  },
+  "quality_gemma_2026-11-20": {
+    "written": "after the 3.0 quality dumps and the Gemma speed rounds, before any Gemma 4 31B EXL3 2.0 quality dump",
+    "why": "2.0 bpw is the format whose plans change most (gate/up/down products move to 16x16x512 at n >= 12,288 and 13 narrow GEMVs and 2 bpw wide GEMVs go to the GEMM); no Gemma EXL3 gate exists (D2f-1c's raw-text one fails by 0.27 nats against ExLlamaV3 in both arms, no <bos>, recorded open)",
+    "method": "gq.sh: 1,023 text targets scored in Gemma 4's own model turn (RE-056, D2f-2 quality_turn_format: <bos>, GEMMA4_TURN, then the first 1,023 runtime-tokenizer IDs; only text rows count, turn_rows.py); dumps: BF16 truth (transformers, google/gemma-4-31B-it), ExLlamaV3 v1.6.6 on the EXL3 checkpoint, native at 1-row steps (chunk 1: every target through the decode plans) for the candidate (final rule), main (refbuild 29951e17), and the tile-only and GEMV-only runtimes",
+    "pass": "the candidate's distances to the BF16 truth (mean |dNLL|, hard mismatches at near tie 0.5, |PPL delta|) are each <= the maximum of main's and ExLlamaV3's distances (truth_spread.py; closer to truth than the reference passes, rule 11); the candidate's paired distance to main is also reported",
+    "on_fail": "bisect with tile-only and GEMV-only runtimes at chunk 1 and drop the lever responsible; a candidate and main that are both far from the truth (as D2f-1c measured against ExLlamaV3) is not this slice's regression and is recorded with numbers",
+    "amended_before_scoring": "the first dumps (<bos> then raw text, x3k2-gq1/gq2) put every engine at a mean NLL of 9-10 nats (truth 8.7, ExLlamaV3 9.9, native 9.9; distances to the truth 2.64-2.65 mean |dNLL|, hard 341-343 of 1,023): the low-likelihood regime D2f-2 recorded, so they were not scored against the criterion and were replaced by the turn format before the pass rule was applied; their only use is the plan-effect line in the README (tile-only dump bit-equal to main's, since 1-row Gemma 2.0 products take the GEMV)"
+  }
+}

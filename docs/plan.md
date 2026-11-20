@@ -1765,6 +1765,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Open: fold the conv and the q/k repeats into the chunked kernel's loads
         (a planner fusion), overlap its loads, the norm-gate; FP8 prefill to 0.909 of vLLM; main's
         FP8 truth distance drift since F17 (not this slice's; worth a bisect).
+        *X3K2 (2026-11-20, [report](experiments/m35-x3k2/README.md)):* ExLlamaV3's own kernel census
+        corrects Q35-C7: its K2 products also run upstream's GEMV and cost what native's cost; the 3.0
+        product gap is the K3 tile (ExLlamaV3's autotuner takes 16x16x512, `DefaultGemmPlan` took
+        16x32x256 on the equal-area tie). On the GB10 the tie now takes the wider tile at 2-3 bpw, and the
+        generic source declines upstream's narrow GEMV past one co-resident wave and its 2 bpw wide GEMV
+        from k 5,120 (`DeviceDeclinesGemv`); 152 screened product cells all faster (1.012-1.45x). 3.0 bpw
+        C1/C2/C4/8K 1.019-1.026x main (disjoint), C4 0.914 of ExLlamaV3 (main 0.891); 4.0 plans and logits
+        unchanged (4 bpw keeps its tile); Gemma 4 31B EXL3 2.0 bpw 1.147/1.121/1.114/1.128x main (disjoint),
+        0.999/1.011/1.030/0.985 of ExLlamaV3 (main 0.871-0.925). Quality: 3.0 decode path (chunk 1 and 4)
+        within F17's ExLlamaV3 bounds; depth's mean |dNLL| to the BF16 truth sits 7.5e-5 above the
+        preregistered `<=` max of main's chunk 4 and ExLlamaV3's geometries, inside main's own chunk 4 to
+        chunk 512 spread (9.8e-5), and neither rule alone moves it past that (bisect; the prereg's
+        degenerate truth criterion is reported missed, not loosened); Gemma 4 31B 2.0 (turn format,
+        1-row steps) within main's and ExLlamaV3's truth spread on every metric. Open: the two
+        beta/alpha products as one (0.36 ms a step), the GDN state (Q35-C8), Gemma 31B 2.5/3.0/4.0 gates.
         Fixed (q38fused-sm86, RE-082): on sm_86 ptxas contracts GGML's one-float4 rms_norm scale into a
         multiply-add where sm_121a adds eps separately; `RmsNormScale` now follows the target's contraction.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
