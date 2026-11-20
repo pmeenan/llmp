@@ -122,6 +122,16 @@ struct ProductPolicy {
   // device that runs it, unless the alias's `fp8_activation_encoding` is
   // "bf16" (W8A16); no mapping may.
   bool declared_fp8_inputs = false;
+  // NVFP4 weights' decode products (1 to 16 rows) may quantize their input
+  // to int8 per 16-value block for the dp4a W4A8 products (XM8c; the option
+  // execution::kNvfp4Int8Inputs): lossy in the activations (D-108). No setting
+  // or mapping sets it; only a diagnostic policy does (the XM8c README).
+  bool nvfp4_int8_activations = false;
+  // A declared-W4A4 checkpoint's (declared_fp4_inputs) D-092 verify-plan
+  // decode products may take its FP4 input in the dp4a products (XM8c, the
+  // option execution::kDeclaredFp4Decode): its own arithmetic, not lossy,
+  // but off until measured faster end to end (`product declared_fp4_decode`).
+  bool declared_fp4_decode = false;
 
   bool operator==(const ProductPolicy&) const = default;
 };

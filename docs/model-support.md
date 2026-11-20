@@ -160,6 +160,9 @@ C1 1.032x, C2 1.019x, C4 1.094x main, 3 runs an arm, disjoint; its MTP
 drafter `87f58820…` re-imported against it). Separately, every NVFP4 weight's decode vector
 kernels now give way to the tiles past 7 rows (N >= 5120) or 15 rows on
 the GB10 (measured, F7c).
+XM8c built dp4a NVFP4 decode products over int8 and over the declared FP4 activations; no served
+NVFP4 checkpoint selects them (declared W4A4 on scale atoms), so none of these rows changed
+(Qwen3.8 27B NVFP4 speculative C1 21.3-22.1 tok/s with and without; [report](experiments/m35-xm8c/README.md)).
 
 ### Workflow for adding a model
 

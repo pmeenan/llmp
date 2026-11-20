@@ -2348,6 +2348,14 @@ Status ValidateMapping(const Mapping& m) {
     if (p.text.find("\nproduct mxfp8_activations\n") != std::string_view::npos) {
       return Refuse(where, "a policy enabling MXFP8 activations");
     }
+    // As are NVFP4 weights' lossy int8 decode activations (XM8c).
+    if (p.text.find("\nproduct nvfp4_int8_activations\n") != std::string_view::npos) {
+      return Refuse(where, "a policy enabling NVFP4 int8 activations");
+    }
+    // And a declared-W4A4 checkpoint's FP4 decode products (XM8c).
+    if (p.text.find("\nproduct declared_fp4_decode\n") != std::string_view::npos) {
+      return Refuse(where, "a policy enabling declared FP4 decode");
+    }
   }
   if (m.slots.size() + m.tensors.size() + m.params.size() + m.folds.size() + m.reads.size() +
           m.policies.size() >

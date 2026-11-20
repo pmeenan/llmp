@@ -775,7 +775,10 @@ TEST(MappingTest, InvalidMappingsAreRefused) {
                          "no_product pair_glu\n"),
         std::string_view("max_decode_rows 16\nproduct mxfp8_activations\n"),
         std::string_view("max_decode_rows 16\nproduct d2r_experts\nproduct mxfp8_activations\n"
-                         "no_product pair_glu\n")}) {
+                         "no_product pair_glu\n"),
+        // XM8c: the NVFP4 decode options no mapping may enable.
+        std::string_view("max_decode_rows 16\nproduct nvfp4_int8_activations\n"),
+        std::string_view("max_decode_rows 16\nproduct declared_fp4_decode\n")}) {
     Mapping m = good;
     const std::array rules{PolicyRule{.text = policy}};
     m.policies = rules;

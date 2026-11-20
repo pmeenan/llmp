@@ -72,6 +72,11 @@ inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 // compare them). Every other weight has one vector kernel and ignores it.
 enum class VectorPath : std::uint8_t { kAuto, kTiles, kF32, kAutoRows };
 
+// The NVFP4 integer decode products' input encoding (nvfp4_w4a8.h, XM8c):
+// int8 per 16-value block (the lossy per-alias opt-in) or the declared-W4A4
+// FP4 quantization (llmp.nvfp4.gemm.cutlass's), held as int8 2 · value.
+enum class W4A8Input : std::uint8_t { kInt8, kFp4 };
+
 // Everything a template kernel reads; each uses its own fields.
 struct Args {
   // The weight (a GLU's gate); kGrouped: only its k and rows, the format's,

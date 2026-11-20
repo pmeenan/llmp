@@ -330,6 +330,56 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
          q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]);
 }
+// The NVFP4 integer products (nvfp4_w4a8.h, XM8c; Bound::w4a8) where their
+// input encoding is allowed and measured faster (llmp_decode_templates --case
+// nvfp4_w4a8 on the GB10, 8 cold weight copies, Llama 3.3 70B's, Llama 4
+// Scout's and Qwen3.8 27B's linears and GLUs; docs/experiments/m35-xm8c):
+// - int8 (the alias's lossy opt-in, option kNvfp4Int8Inputs): over split
+//   weights from 3 rows to the vector band (Nvfp4VectorRows), where every
+//   measured shape ran 1.22x to 3.5x the F32 vector kernel (at 2 rows some
+//   lost); in a D-092 verify plan at every row, both layouts (the rows the
+//   one-row step shares; judged end to end with the mode on). Outside verify
+//   plans the atoms (declared W4A4) keep the F32 vector kernel to 3 rows (at
+//   1 to 3 rows no output class won on every shape) and the declared GEMM
+//   past them.
+// - FP4 (the declared W4A4 quantization, option kDeclaredFp4Inputs and the
+//   weight's fp4_inputs): in a verify plan only, and only on the stage
+//   policy's declared_fp4_decode (off by default: at 1 and 2 rows it ran
+//   0.66x to 0.98x the F32 kernel; its verify-plan cell is measured end to
+//   end before it may default on). Outside verify plans no class won at 1 to
+//   3 rows.
+template <W4A8Input Input>
+bool AcceptsW4A8(const execution::CapabilityQuery& q) {
+  if (!AcceptsProduct(q) || q.rows == 0 || q.rows > kMaxVectorRows ||
+      (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows) || !q.policy.options)
+    return false;
+  const auto* w = Operand(q, 0);
+  if (w != nullptr && w->ne[0] != 0) {
+    if (w->encoding != Encoding::kNvfp4 || w->ne[0] % 64 != 0 || w->stacked != 1 || w->ne[2] > 1 ||
+        w->ne[3] > 1 || (w->layout == Layout::kScaleAtoms && w->ne[1] % 128 != 0))
+      return false;
+    if (Input == W4A8Input::kFp4 && !w->params.fp4_inputs) return false;
+  }
+  if (q.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+    ir::GluParams p{};
+    if (q.params.size() >= sizeof(p)) std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.swapped ||
+        static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluClamp))
+      return false;
+  }
+  const auto& options = *q.policy.options;
+  if constexpr (Input == W4A8Input::kInt8) {
+    if (!std::ranges::contains(options, execution::kNvfp4Int8Inputs)) return false;
+    if (q.row_invariant) return true;
+    if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
+    // The declared GEMM keeps its band (int8 against it is unmeasured).
+    return w->layout == Layout::kSplit && q.rows >= 3 &&
+           q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]) && !Nvfp4DeclaredGemmTakes(q, *w);
+  } else {
+    return q.row_invariant && std::ranges::contains(options, execution::kDeclaredFp4Inputs) &&
+           std::ranges::contains(options, execution::kDeclaredFp4Decode);
+  }
+}
 // Only an explicitly sealed ordinary product can select this approximate recipe.
 // In particular, default and shape-only queries must never acquire it.
 bool AcceptsI16(const execution::CapabilityQuery& q) {
@@ -550,6 +600,18 @@ Declared Declare(const Bound& b) {
         "; the tensor-core form by the device's measured table at this row count "
         "(affine_tiles.h), so not row-invariant";
   }
+  if (b.w4a8) {
+    d.variant += *b.w4a8 == W4A8Input::kInt8
+                     ? "; nvfp4_w4a8.cu: each 16-value input block rounded to int8 under an F32 "
+                       "scale max |x| / 127 into the call's scratch (lossy, "
+                       "nvfp4_int8_activations), then dp4a over the weight's E2M1 "
+                       "codes as int8 2 x value, block terms scaled and summed in F32, "
+                       "row-invariant"
+                     : "; nvfp4_w4a8.cu: the input quantized as llmp.nvfp4.gemm.cutlass's "
+                       "QuantizeDenseRows (the checkpoint's declared W4A4) into the call's "
+                       "scratch, codes as int8 2 x value, then dp4a over the weight's E2M1 "
+                       "codes, block terms exact in F32 and summed in F32, row-invariant";
+  }
   if (b.tmpl == Template::kVector && b.gate == DecoderId::kQ8_0Blocks) {
     d.variant +=
         "; priority 16 for sm_121 true 2D weight/input, otherwise 3; F32 activation "
@@ -643,6 +705,11 @@ const std::vector<Declared>& Table() {
     for (const auto& [gate, up] : kMixedGlu) {
       t.push_back(Declare({.tmpl = Template::kVectorGlu, .gate = gate, .up = up}));
     }
+    // The NVFP4 integer forms (XM8c, AcceptsW4A8).
+    for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms})
+      for (const Template tmpl : {Template::kVector, Template::kVectorGlu})
+        for (const W4A8Input input : {W4A8Input::kInt8, W4A8Input::kFp4})
+          t.push_back(Declare({.tmpl = tmpl, .gate = id, .up = id, .w4a8 = input}));
     return t;
   }();
   return table;
@@ -805,6 +872,12 @@ Implementation Declaration(const Declared& d) {
     case Template::kCount:
       break;
   }
+  // Ahead of the F32 vector forms wherever AcceptsW4A8 takes the rows.
+  if (d.bound.w4a8) {
+    c.accepts = *d.bound.w4a8 == W4A8Input::kInt8 ? &AcceptsW4A8<W4A8Input::kInt8>
+                                                  : &AcceptsW4A8<W4A8Input::kFp4>;
+    c.priority = static_cast<std::uint16_t>(c.priority + 8U);
+  }
   // Ahead of the row-blind declaration wherever a plan need not be
   // row-invariant.
   if (d.bound.by_rows) {
@@ -880,6 +953,7 @@ std::string ImplementationName(const Bound& b) {
     name += std::format(".{}", DecoderName(b.up));
   }
   if (b.by_rows) name += ".rows";
+  if (b.w4a8) name += *b.w4a8 == W4A8Input::kInt8 ? ".w4a8" : ".w4a4";
   return name;
 }
 

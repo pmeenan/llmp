@@ -392,6 +392,10 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
     return Refused("a serving rule enabling declared FP8 inputs (FP8P)");
   if (rule->text.find("\nproduct mxfp8_activations\n") != std::string_view::npos)
     return Refused("a serving rule enabling MXFP8 activations (G6a)");
+  if (rule->text.find("\nproduct nvfp4_int8_activations\n") != std::string_view::npos)
+    return Refused("a serving rule enabling NVFP4 int8 activations (XM8c)");
+  if (rule->text.find("\nproduct declared_fp4_decode\n") != std::string_view::npos)
+    return Refused("a serving rule enabling declared FP4 decode (XM8c)");
   return {};
 }
 

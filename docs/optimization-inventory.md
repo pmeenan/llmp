@@ -1787,6 +1787,28 @@ rows on the GB10.
   decode attention runs one launch per row (+9.2 ms a step at C4 with its combine and stores) and
   the host's step gap grows 3.3 ms. [Report](experiments/m35-f11-2d/README.md).
 
+### NVFP4 dp4a decode products over int8 and FP4 activations — 2026-11-19 (XM8c, built, not selected)
+
+The XM8 census found NVFP4 decode products at 2-8 rows paying F32 activation loads and FMAs per row.
+`nvfp4_w4a8.cu` expands E2M1 codes to int8 2 x value (three `__byte_perm`) and runs four `__dp4a` a
+16-value block against int8 activations (per-block scale max |x| / 127), a warp to four output rows,
+GLU form over one quantized input, staged scale atoms (a block takes its 128-byte line of every atom).
+`nvfp4_w4a8_fp4.cu` takes the declared-W4A4 FP4 input instead (the GEMM's `QuantizeDenseRows`
+arithmetic, exact to the declared quantization).
+
+- **Operator (cold weights, relative RMS <= 0.006):** split 1.3-3.1x from 2 rows; atoms at parity at
+  1-2 rows and 1.2-4x from 5 rows (the row time stays about the one-row time). The FP4 input loses on
+  atoms at 1-3 rows (quantization 5-27 us; a float4 row amax did not move it) and wins on split
+  from 3 rows.
+- **Why nothing ships:** every served NVFP4 checkpoint is declared W4A4 on scale atoms, where the
+  declared GEMM takes rows from 4 (N >= 5120) and the verify-plan form needs `exact_verify`
+  (Gemma GGUF only). Qwen3.8 27B speculative C1 with MTP: 21.43-21.98 tok/s on main, 21.28-22.12 with
+  int8, 21.37-21.88 with the FP4 input, 21.33-21.88 at the tree's default: no cell moves. The depth
+  truth gate at chunk 8 is bit-identical with the mode on (it never acted), so no setting selects the
+  lossy int8 products (the per-alias key was withdrawn); `product declared_fp4_decode` stays off.
+- **For a later slice:** weight-only (split) NVFP4 checkpoints would take these kernels; they need a
+  served checkpoint and a truth gate. [Report](experiments/m35-xm8c/README.md).
+
 ### Affine decode products at 5-8 rows: 32-row tiles, per-row prepared table — 2026-11-19 (XM8b)
 
 The XM8 census put Llama 3.3 70B's down_proj (K 28672) at 128-136 GB/s at 5-8 rows against 217 at

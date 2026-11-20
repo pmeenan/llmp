@@ -45,10 +45,11 @@
 #include "engine/execution_contract.h"
 #include "execution/registry.h"
 #include "families/qwen.h"
+#include "format/layout.h"
 #include "ggml.h"
 #include "ir/builder.h"
-#include "format/layout.h"
 #include "kernels/compose/kernel_set.h"
+#include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
@@ -941,6 +942,203 @@ TEST_F(Qwen38FastTest, TheDeclaredW4a4ProductIsNearTheFp64Product) {
         exact[static_cast<std::size_t>((r * n) + j)] = sum;
       }
     ExpectNear(got, exact, 3e-2, "W4A4 product " + what);
+  }
+}
+
+// XM8c: the NVFP4 integer decode products' declared-W4A4 input
+// (kernels/decode/nvfp4_w4a8.h W4A8Input::kFp4) is the GEMM's own
+// quantization. With an identity weight (row j: E2M1 1.0 at element j,
+// block scales 1.0, tensor scale 1) each output of llmp.nvfp4.gemm.cutlass
+// is one exact product, the GEMM's dequantized activation times one F32
+// alpha, and the integer product's must be the same bits. Over random
+// weights both products are within F32 summation order of the FP64 sum over
+// those quantized values (each block's term is exact in both; only the
+// order the terms are summed differs), and the integer product's rows are
+// row-invariant (bit for bit at 1, 3 and 8 rows), split or scale atoms.
+TEST_F(Qwen38FastTest, DeclaredFp4DecodeInputIsTheGemmsQuantization) {
+  namespace de = llmp::kernels::decode;
+  const auto e2m1 = [](std::uint8_t code) {
+    constexpr std::array<double, 8> kValues = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    return ((code & 8) != 0 ? -1.0 : 1.0) * kValues[code & 7];
+  };
+  const auto format = [](fmt::Layout layout, std::int64_t k, std::int64_t n) {
+    fmt::TensorFormat f;
+    f.encoding = fmt::Encoding::kNvfp4;
+    f.layout = layout;
+    f.shape = fmt::ShapeOf(std::array{static_cast<std::uint64_t>(k), static_cast<std::uint64_t>(n)})
+                  .value();
+    f.params.tensor_scale = true;
+    return f;
+  };
+  const auto run = [&](const fmt::TensorFormat& f, std::span<const de::DevicePart> parts,
+                       std::int64_t k, std::int64_t n, const ggml_tensor* x, std::int64_t rows,
+                       std::uint64_t scratch) {
+    const std::uint64_t y = Allocate(static_cast<std::size_t>(n * rows) * 4);
+    const de::Product p{.weight = {.format = f, .parts = parts},
+                        .first = 0,
+                        .outputs = static_cast<std::uint64_t>(n),
+                        .x = static_cast<const float*>(x->data),
+                        .rows = static_cast<std::uint64_t>(rows),
+                        .x_stride = static_cast<std::uint64_t>(k),
+                        .y = reinterpret_cast<float*>(y),
+                        .y_stride = static_cast<std::uint64_t>(n),
+                        .scratch = reinterpret_cast<void*>(scratch),
+                        .scratch_bytes = de::Nvfp4W4A8Scratch(static_cast<std::uint64_t>(k), 16)};
+    const auto ran = de::RunNvfp4W4A8(p, de::W4A8Input::kFp4, nullptr);
+    EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error());
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<float> out(static_cast<std::size_t>(n * rows));
+    EXPECT_EQ(cudaMemcpy(out.data(), reinterpret_cast<const void*>(y), out.size() * 4,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return out;
+  };
+  // 1. Identity: the dequantized activations, bit for bit. Rows of a wide
+  // range (normal, x 1e-3, x 300, a zero row, a row with one large value).
+  {
+    constexpr std::int64_t k = 1024;
+    constexpr std::int64_t t = 6;
+    std::vector<float> x_h = Normal(77, static_cast<std::size_t>(k * t), 2.0f);
+    for (std::int64_t i = 0; i < k; ++i) {
+      x_h[static_cast<std::size_t>(k + i)] *= 1e-3f;
+      x_h[static_cast<std::size_t>((2 * k) + i)] *= 300.0f;
+      x_h[static_cast<std::size_t>((3 * k) + i)] = 0.0f;
+    }
+    x_h[static_cast<std::size_t>((4 * k) + 17)] = 4000.0f;
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(k / 2 * k), 0);
+    for (std::int64_t j = 0; j < k; ++j)
+      codes[static_cast<std::size_t>((j * k / 2) + (j / 2))] = j % 2 == 0 ? 0x02 : 0x20;
+    const std::vector<std::uint8_t> split(static_cast<std::size_t>(k / 16 * k), 0x38);
+    ggml_tensor* codes_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes.size())), codes);
+    ggml_tensor* split_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(split.size())), split);
+    ggml_tensor* scale_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 1), std::vector<float>{1.0f});
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
+    ggml_tensor* y = kg::Nvfp4Gemm(c(), x, codes_t, split_t, scale_t, k);
+    Run({y});
+    const auto gemm = Download(y);
+    const std::array<de::DevicePart, 3> parts{
+        {{fmt::PartRole::kCodes, codes_t->data, codes.size()},
+         {fmt::PartRole::kBlockScales, split_t->data, split.size()},
+         {fmt::PartRole::kTensorScale, scale_t->data, 4}}};
+    const std::uint64_t scratch = Allocate(de::Nvfp4W4A8Scratch(k, 16));
+    const auto ours = run(format(fmt::Layout::kSplit, k, k), parts, k, k, x, t, scratch);
+    ASSERT_EQ(ours.size(), gemm.size());
+    std::size_t nonzero = 0;
+    for (std::size_t i = 0; i < gemm.size(); ++i) {
+      nonzero += gemm[i] != 0.0f ? 1U : 0U;
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(ours[i]), std::bit_cast<std::uint32_t>(gemm[i]))
+          << "dequantized activation " << i << ": " << ours[i] << " vs the GEMM's " << gemm[i];
+    }
+    EXPECT_GT(nonzero, gemm.size() / 2);
+  }
+  // 2. Random weights: both within F32 summation order of the FP64 sum
+  // over the quantized values (read back from the scratch: int8 2 · code,
+  // the block's E4M3 value, the row scale / 4), rows invariant.
+  for (const auto& [k, n] : {std::pair<std::int64_t, std::int64_t>{5120, 1024}, {1088, 256}}) {
+    constexpr std::int64_t t = 8;
+    const std::string what = "k " + std::to_string(k) + " n " + std::to_string(n);
+    std::mt19937 random(static_cast<unsigned>(k + n));
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(k / 2 * n));
+    for (auto& v : codes) v = static_cast<std::uint8_t>(random());
+    std::vector<std::uint8_t> split(static_cast<std::size_t>(k / 16 * n));
+    for (auto& sc : split)
+      sc = static_cast<std::uint8_t>(((4 + (random() % 6)) << 3) | (random() & 7));
+    const float tensor_scale = 0.0123f;
+    const std::vector<float> x_h =
+        Normal(static_cast<std::uint64_t>(k + 5), static_cast<std::size_t>(k * t), 2.0f);
+    const std::uint64_t blocks = static_cast<std::uint64_t>(k / 16);
+    const std::uint64_t atom_rows = (static_cast<std::uint64_t>(n) + 127) / 128 * 128;
+    std::vector<std::uint8_t> atoms(atom_rows * blocks, 0);
+    for (std::uint64_t row = 0; row < static_cast<std::uint64_t>(n); ++row)
+      for (std::uint64_t b = 0; b < blocks; ++b)
+        atoms[fmt::ScaleAtomOffset(row, b, blocks)] = split[(row * blocks) + b];
+    ggml_tensor* codes_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes.size())), codes);
+    ggml_tensor* split_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(split.size())), split);
+    ggml_tensor* atoms_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(atoms.size())), atoms);
+    ggml_tensor* scale_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 1), std::vector<float>{tensor_scale});
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
+    ggml_tensor* y = kg::Nvfp4Gemm(c(), x, codes_t, split_t, scale_t, n);
+    Run({y});
+    const auto gemm = Download(y);
+    const std::array<de::DevicePart, 3> split_parts{
+        {{fmt::PartRole::kCodes, codes_t->data, codes.size()},
+         {fmt::PartRole::kBlockScales, split_t->data, split.size()},
+         {fmt::PartRole::kTensorScale, scale_t->data, 4}}};
+    const std::array<de::DevicePart, 3> atom_parts{
+        {{fmt::PartRole::kCodes, codes_t->data, codes.size()},
+         {fmt::PartRole::kBlockScales, atoms_t->data, atoms.size()},
+         {fmt::PartRole::kTensorScale, scale_t->data, 4}}};
+    const std::uint64_t scratch = Allocate(de::Nvfp4W4A8Scratch(static_cast<std::uint64_t>(k), 16));
+    const auto ours = run(format(fmt::Layout::kSplit, k, n), split_parts, k, n, x, t, scratch);
+    // The scratch as the 8-row call left it (nvfp4_w4a8.h: 256-byte
+    // aligned regions).
+    const auto align = [](std::uint64_t v) { return (v + 255) / 256 * 256; };
+    std::vector<std::int8_t> xq(static_cast<std::size_t>(k * t));
+    std::vector<float> xs(static_cast<std::size_t>(t) * blocks), xf(static_cast<std::size_t>(t));
+    const std::uint64_t q_end = align(static_cast<std::uint64_t>(k * t));
+    ASSERT_EQ(cudaMemcpy(xq.data(), reinterpret_cast<const void*>(scratch), xq.size(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(xs.data(), reinterpret_cast<const void*>(scratch + q_end), xs.size() * 4,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(xf.data(), reinterpret_cast<const void*>(scratch + q_end + align(xs.size() * 4)),
+                   xf.size() * 4, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    for (const std::int8_t v : xq) {
+      ASSERT_TRUE(v % 2 == 0 || std::abs(v) <= 3) << "not 2 x an E2M1 value: " << int{v};
+      ASSERT_LE(std::abs(v), 12);
+    }
+    for (std::int64_t r = 0; r < t; ++r)
+      for (std::int64_t j = 0; j < n; ++j) {
+        double sum = 0.0;
+        double magnitude = 0.0;
+        for (std::int64_t i = 0; i < k; ++i) {
+          const std::uint8_t byte = codes[static_cast<std::size_t>((j * k / 2) + (i / 2))];
+          const double w = e2m1(static_cast<std::uint8_t>(i % 2 == 0 ? byte & 15 : byte >> 4)) *
+                           E4m3(split[static_cast<std::size_t>((j * (k / 16)) + (i / 16))]);
+          const double a =
+              static_cast<double>(xq[static_cast<std::size_t>((r * k) + i)]) / 2.0 *
+              static_cast<double>(
+                  xs[static_cast<std::size_t>(r) * blocks + static_cast<std::uint64_t>(i / 16)]);
+          sum += w * a;
+          magnitude += std::abs(w * a);
+        }
+        const double scale = 4.0 * static_cast<double>(xf[static_cast<std::size_t>(r)]) *
+                             static_cast<double>(tensor_scale);
+        // F32 summation of K / 16 exact block terms, and the epilogue.
+        const double bound =
+            (1e-6 * std::abs(sum) + (static_cast<double>(k / 16) * 6e-8 * magnitude)) * scale +
+            1e-30;
+        const std::size_t at = static_cast<std::size_t>((r * n) + j);
+        ASSERT_LE(std::abs(static_cast<double>(ours[at]) - sum * scale), bound)
+            << "W4A8 FP4 vs the exact sum over its quantized values " << what << " row " << r
+            << " out " << j;
+        ASSERT_LE(std::abs(static_cast<double>(gemm[at]) - sum * scale), bound)
+            << "the GEMM vs the exact sum over the W4A8 input's quantized values " << what
+            << " row " << r << " out " << j;
+      }
+    const auto atoms_out =
+        run(format(fmt::Layout::kScaleAtoms, k, n), atom_parts, k, n, x, t, scratch);
+    for (const std::int64_t rows : {1, 3}) {
+      const auto few = run(format(fmt::Layout::kSplit, k, n), split_parts, k, n, x, rows, scratch);
+      for (std::size_t i = 0; i < few.size(); ++i)
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(few[i]), std::bit_cast<std::uint32_t>(ours[i]))
+            << "row invariance at " << rows << " rows " << what << " at " << i;
+    }
+    if (n % 128 == 0) {
+      for (std::size_t i = 0; i < ours.size(); ++i)
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(atoms_out[i]), std::bit_cast<std::uint32_t>(ours[i]))
+            << "scale atoms vs split " << what << " at " << i;
+    }
   }
 }
 

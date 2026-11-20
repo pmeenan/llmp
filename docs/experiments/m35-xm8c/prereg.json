@@ -1,0 +1,39 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "XM8c",
+ "written": "2026-11-19, before any XM8c measurement (kernel written, nothing run)",
+ "question": "Do NVFP4 decode products at 2-8 rows run >= 1.05x faster with integer activations (dp4a over E2M1 codes x 2 against int8 activations, nvfp4_w4a8.cu), and if so does the lossy int8 mode keep quality within the independent truth's spread, and does the declared-W4A4 FP4-activation form win where declared checkpoints still take the vector kernels?",
+ "arms": {
+  "production": "main's decode product for the shape and row count: the vector kernel (split: rows <= Nvfp4VectorRows; atoms: the staged/unstaged forms F7f chose) or the tiles past it; the declared GEMM's band (Nvfp4GemmMinRows) is out of the vector arm",
+  "w4a8_int8": "per 16-value input block: int8 = rint(x * 127 / max|x|), F32 scale max|x| / 127; quantization time included in every operator cell",
+  "w4a8_fp4": "declared W4A4 only: llmp.nvfp4.gemm.cutlass's QuantizeDenseRows arithmetic (row scale, UE4M3 block scale search, E2M1 codes) held as int8 2 x value; only where the declared GEMM does not take the rows"
+ },
+ "operator_screen": {
+  "method": "llmp_decode_templates --case nvfp4_w4a8 (cross build, tools/cross-run, spark-job --gpu, nothing else in the job), 8 rotating weight copies (scales and codes stream cold, F7f round 6), random UE4M3 scales, 64 reps x 7 batches, medians; shapes: Llama 3.3 70B, Llama 4 Scout and Qwen3.8 27B linears and GLUs, both layouts; rows 1-8, 12, 16",
+  "correctness": "relative RMS of w4a8_int8 against the F32 production output <= 0.02 per cell (expected ~0.004-0.008 for int8 under per-16 scales); a cell over it is a kernel bug, never a bound to loosen",
+  "win": "a (shape, rows, layout) cell wins when production / w4a8 >= 1.05 with disjoint batch ranges",
+  "gate": "proceed to plumbing only if wins exist at 2-8 rows on the shapes of at least one served NVFP4 model carrying most of its decode bytes (gate/up/down)"
+ },
+ "selection": "the mode runs only in measured winning cells: a measured rows x output-class table (the same classes Nvfp4VectorRows uses: N >= 5120 and below) per layout; elsewhere the production kernel",
+ "quality": {
+  "int8_mode": {
+   "model_truth": "q38-27b-nvfp4 (nvidia/Qwen3.8-27B-NVFP4@482ca0f3, artifact 16271518...): F17's BF16 transformers truth (truth-Qwen3.8-27B-depth.jsonl on spark) and the vLLM reference's worst self-pair (variance-q38-27b-nvfp4-depth.json)",
+   "cells": "F17 depth phase (9,216 IDs) at prefill_chunk 1 (every row a one-row decode step) and prefill_chunk 8 (every row in an 8-row decode product), arms off (main's arithmetic) and int8",
+   "metrics": "logits.py compare against the truth: mean |dNLL|, hard mismatches (near tie 0.5), |PPL delta| %",
+   "primary": "per cell and metric: d_truth(int8) <= d_truth(off) + the reference's worst self-pair (Q35-C8's rule). Closer to truth always passes.",
+   "llama_scout": "no independent truth dump exists on disk for Llama 3.3 70B NVFP4 or Scout NVFP4 (a float32 forward of 70B does not fit a Spark). Recorded, not gated: d(int8, off) on the same prompts at chunk 8 with the off arm's own chunk-1-vs-chunk-512 spread beside it; the mode's adoption as a default is out of scope anyway (it stays an opt-in)"
+  },
+  "fp4_declared": "exact to the checkpoint's declared arithmetic (the GEMM's own quantization): checked by a unit test against the GEMM's quantization bits and products to F32 order; default-eligible without a model gate (rule 11: the checkpoint's declared W4A4), only where measured faster"
+ },
+ "speed_gate": {
+  "cells": "Qwen3.8-27B NVFP4 C1/C2/C4/C8 and speculative C1 (MTP); Llama 3.3 70B NVFP4 C1/C2/C4/C8 with the mode on vs main refbuild of the rebased tip; 3 alternated runs an arm, spark-job --gpu, page cache dropped before every server start",
+  "rule": "speed-only feature (owner 2026-11-15): >= 1.05x the better baseline with disjoint ranges where it runs, or the policy falls back there; any cell slower than main's range fails. The per-alias int8 mode's cells are judged with the mode on; the default (off) arm must be within main's range (no change meant)"
+ },
+ "decision_tree": {
+  "no_operator_win_at_2_8_rows": "stop: no plumbing; record the screen as a measured negative in README and plan.md XM8 with the per-shape ratios and what bounds the kernel",
+  "operator_wins_but_e2e_below_1.05": "keep only if the paper-cut rule applies (operator >= 1.05x with disjoint ranges and no end-to-end cell regressing); else policy off for those cells and recorded",
+  "int8_quality_fails_primary": "the int8 mode is not offered (no key value selects it); numbers recorded in the README; the bound is never loosened",
+  "int8_quality_passes": "per-alias opt-in nvfp4_activation_encoding = \"int8\", off by default (D-108), selection only in measured winning cells",
+  "fp4_declared_wins": "default for declared-W4A4 weights in the measured winning cells (the checkpoint's arithmetic); otherwise not selected"
+ }
+}

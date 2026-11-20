@@ -1297,6 +1297,30 @@ TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
   EXPECT_TRUE(parsed->products.declared_fp4_inputs);
 }
 
+// XM8c: the NVFP4 decode products' two policy choices default off and
+// round-trip through a policy's text.
+TEST(GgmlLowerQwen38Test, Nvfp4Int8AndDeclaredFp4DecodeProductsRoundTrip) {
+  pl::Policy defaults;
+  EXPECT_FALSE(defaults.products.nvfp4_int8_activations);
+  EXPECT_FALSE(defaults.products.declared_fp4_decode);
+  pl::Canonicalize(defaults);
+  const std::string base = pl::ToText(defaults);
+  EXPECT_EQ(base.find("nvfp4_int8_activations"), std::string::npos) << base;
+  EXPECT_EQ(base.find("declared_fp4_decode"), std::string::npos) << base;
+  pl::Policy on;
+  on.products.nvfp4_int8_activations = true;
+  on.products.declared_fp4_decode = true;
+  pl::Canonicalize(on);
+  const std::string text = pl::ToText(on);
+  EXPECT_NE(text.find("\nproduct nvfp4_int8_activations\n"), std::string::npos) << text;
+  EXPECT_NE(text.find("\nproduct declared_fp4_decode\n"), std::string::npos) << text;
+  EXPECT_NE(text, base);
+  auto parsed = pl::ParsePolicy(text);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->products.nvfp4_int8_activations);
+  EXPECT_TRUE(parsed->products.declared_fp4_decode);
+}
+
 // F7c: the grouped NVFP4 GEMM's forms past Qwen3.8's (input-scaled routing,
 // an ungated shared expert) quantize activations to FP4, so
 // llmp.moe.experts.cutlass takes them only where the stage's policy names

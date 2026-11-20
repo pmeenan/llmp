@@ -66,6 +66,7 @@
 #include "kernels/decode/grouped_route.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_grouped.h"
 #include "kernels/decode/selected_products.h"
@@ -1721,6 +1722,88 @@ TEST_F(DecodeGpuTest, StagedScaleAtomsHalveTheLineWhileTheScalesExceedSharedMemo
   }
 }
 
+// XM8c: the NVFP4 integer products (nvfp4_w4a8.h) over int8 and over the
+// declared-W4A4 FP4 input, split and scale atoms, product and GLU forms:
+// every row's bits are the same at 1, 2, 3, 8 and 16 rows (row-invariant, so
+// a D-092 verify plan may take them), and the int8 input stays within the
+// prereg's 0.02 relative RMS of the FP64 product over unquantized inputs
+// (FP4 inputs within 0.3: only a broken kernel exceeds it; their exactness
+// to the declared arithmetic is qwen38_fast_test's, against the GEMM).
+TEST_F(DecodeGpuTest, Nvfp4IntegerProductsAreBoundedAndRowInvariant) {
+  constexpr std::uint64_t k = 1088;  // 17 columns of 64: a partial lane sweep
+  constexpr std::uint64_t n = 256;
+  constexpr std::uint64_t rows = 16;
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  std::vector<float> x_h(k * rows);
+  for (auto& v : x_h) v = normal(rng_);
+  const Buffer x(x_h);
+  const std::uint64_t scratch_bytes = decode::Nvfp4W4A8Scratch(k, rows);
+  const Buffer scratch(scratch_bytes);
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms}) {
+    const auto gate = Upload(MakeWeight(id, k, n, 1, rng_, true, 1));
+    const auto up = Upload(MakeWeight(id, k, n, 1, rng_, true, 1));
+    for (const auto input : {decode::W4A8Input::kInt8, decode::W4A8Input::kFp4}) {
+      const std::string what = std::format("{} {}", decode::DecoderName(id),
+                                           input == decode::W4A8Input::kInt8 ? "int8" : "fp4");
+      std::vector<float> full, glu_full;
+      for (const std::uint64_t r :
+           {rows, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{8}}) {
+        const Buffer y(n * r * 4);
+        const Buffer y_glu(n * r * 4);
+        const decode::Product p{.weight = gate->weight(),
+                                .outputs = n,
+                                .x = x.as<float>(),
+                                .rows = r,
+                                .x_stride = k,
+                                .y = y.as<float>(),
+                                .y_stride = n,
+                                .scratch = scratch.as<void>(),
+                                .scratch_bytes = scratch_bytes};
+        const auto ran = decode::RunNvfp4W4A8(p, input, nullptr);
+        ASSERT_TRUE(ran.has_value()) << what << ": " << ran.error();
+        const decode::GluProduct g{.gate = gate->weight(),
+                                   .up = up->weight(),
+                                   .outputs = n,
+                                   .glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+                                   .x = x.as<float>(),
+                                   .rows = r,
+                                   .x_stride = k,
+                                   .y = y_glu.as<float>(),
+                                   .y_stride = n};
+        const auto ran_glu =
+            decode::RunNvfp4W4A8Glu(g, input, scratch.as<void>(), scratch_bytes, nullptr);
+        ASSERT_TRUE(ran_glu.has_value()) << what << ": " << ran_glu.error();
+        const auto got = y.Get<float>();
+        const auto got_glu = y_glu.Get<float>();
+        if (r == rows) {
+          full = got;
+          glu_full = got_glu;
+          double squared = 0.0, reference = 0.0;
+          for (std::uint64_t t = 0; t < rows; ++t)
+            for (std::uint64_t j = 0; j < n; ++j) {
+              double sum = 0.0;
+              for (std::uint64_t i = 0; i < k; ++i)
+                sum += static_cast<double>(gate->row(0, j)[i]) * x_h[(t * k) + i];
+              const double d = sum - got[(t * n) + j];
+              squared += d * d;
+              reference += sum * sum;
+            }
+          const double rms = std::sqrt(squared / reference);
+          EXPECT_LE(rms, input == decode::W4A8Input::kInt8 ? 0.02 : 0.3) << what;
+          continue;
+        }
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]), std::bit_cast<std::uint32_t>(full[i]))
+              << what << " product at " << r << " rows, element " << i;
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got_glu[i]),
+                    std::bit_cast<std::uint32_t>(glu_full[i]))
+              << what << " GLU at " << r << " rows, element " << i;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
   struct Case {
     DecoderId gate;
@@ -2519,9 +2602,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // vector and vector_glu tiles by rows, split and act-order (DevThresh);
   // the block-FP8 prefill GEMM and its fused GLU and residual forms where
   // the build has it (FP8P, XM4), and its preparation and GEMM over
-  // prepared rows (XM1).
+  // prepared rows (XM1); the NVFP4 integer products, vector and
+  // vector_glu by split and scale atoms by int8 and FP4 input (XM8c).
   EXPECT_EQ(declared.size(),
-            (kDecoders.size() * 6) + 10 + 2 + 4 - no_mma + (decode::fp8::Available() ? 5 : 0));
+            (kDecoders.size() * 6) + 10 + 2 + 4 + 8 - no_mma + (decode::fp8::Available() ? 5 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -3837,6 +3921,9 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
   for (const auto& impl : source->Implementations()) {
     const auto declaration = decode::Bind(impl);
     if (!declaration || declaration->tmpl != decode::Template::kVectorGlu) continue;
+    // The NVFP4 integer forms read whole atoms only (N a multiple of 128:
+    // Nvfp4W4A8Fits); kN is not, and the import keeps such a matrix split.
+    if (declaration->w4a8 && impl.name.find(".scale_atoms.") != std::string::npos) continue;
     SCOPED_TRACE(impl.name);
     const auto gate = Upload(MakeWeight(declaration->gate, k, kN, 2, rng_));
     const auto up = Upload(MakeWeight(declaration->up, k, kN, 2, rng_));
@@ -3883,6 +3970,10 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
       ASSERT_EQ(cudaGraphInstantiate(&captured, graph, 0), cudaSuccess);
       ASSERT_EQ(cudaGraphLaunch(captured, static_cast<cudaStream_t>(native.handle)), cudaSuccess);
       const auto got = y.Get<float>();
+      // The NVFP4 integer forms quantize their input (XM8c): int8 within the
+      // prereg's 0.02 relative RMS, the FP4 input within the 0.3 that only a
+      // broken kernel exceeds (qwen38_fast_test holds its exactness).
+      double diff_sq = 0, want_sq = 0;
       for (std::uint64_t b = 0; b < batches; ++b)
         for (std::uint64_t r = 0; r < rows; ++r)
           for (std::uint64_t j = 0; j < kN; ++j) {
@@ -3895,12 +3986,117 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
             const auto act = GluOf(ir::GluKind::kSwiGlu, g.sum, 1, 0);
             const auto tolerance = (1.2 * bg * (std::abs(u.sum) + bu)) + std::abs(act) * bu +
                                    0x1p-20 * std::abs(want) + 1e-30;
-            EXPECT_LE(std::abs(got[index * kN + j] - want), tolerance);
+            if (declaration->w4a8) {
+              diff_sq += (got[index * kN + j] - want) * (got[index * kN + j] - want);
+              want_sq += want * want;
+            } else {
+              EXPECT_LE(std::abs(got[index * kN + j] - want), tolerance);
+            }
           }
+      if (declaration->w4a8)
+        EXPECT_LE(std::sqrt(diff_sq / std::max(want_sq, 1e-30)),
+                  *declaration->w4a8 == decode::W4A8Input::kInt8 ? 0.02 : 0.3);
       EXPECT_EQ(cudaGraphExecDestroy(captured), cudaSuccess);
       EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
     }
   }
+  const auto fence = execution->Record(stream).value();
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_TRUE(execution->Release(fence));
+  launch.reset();
+  EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
+// XM8c: the scale-atoms NVFP4 integer forms through a selected call at N 256
+// (whole atoms, Nvfp4W4A8Fits), product and GLU: the call needs its checked
+// workspace (absent, short, misaligned to 256 and operand-overlapping ones
+// are refused at Bind), the result stays within the bounded error, and a GLU
+// whose gate and up hold different layouts is refused.
+TEST_F(DecodeGpuTest, SelectedNvfp4IntegerScaleAtomsCheckWorkspaceAndGluLayout) {
+  namespace kg = llmp::kernels::ggml;
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  auto source = decode::ProductsSelectedSource(Encoding::kNvfp4).value();
+  auto launch = source->Launch(0, *execution, stream, {}).value();
+  constexpr std::uint64_t k = 256, n = 256, rows = 3;
+  const auto x = MakeInputs(rows, k, rng_);
+  std::size_t seen = 0;
+  for (const auto& impl : source->Implementations()) {
+    const auto declaration = decode::Bind(impl);
+    if (!declaration || !declaration->w4a8 ||
+        impl.name.find(".scale_atoms.") == std::string::npos ||
+        (declaration->tmpl != decode::Template::kVector &&
+         declaration->tmpl != decode::Template::kVectorGlu))
+      continue;
+    ++seen;
+    SCOPED_TRACE(impl.name);
+    const bool glu = declaration->tmpl == decode::Template::kVectorGlu;
+    const auto gate = Upload(MakeWeight(declaration->gate, k, n, 1, rng_));
+    const auto up = Upload(MakeWeight(declaration->up, k, n, 1, rng_));
+    auto arena = kg::TensorArena::Create(16).value();
+    const auto gate_operand = SelectedWeight(arena, *gate);
+    const auto up_operand = SelectedWeight(arena, *up);
+    Buffer y(n * rows * sizeof(float));
+    auto input = SelectedActivation(arena, ir::ShapeOf({k, rows}), Encoding::kF32, GGML_TYPE_F32,
+                                    x.device->as<void>());
+    input.desc.nb = {4, x.stride * 4, x.stride * rows * 4, x.stride * rows * 4};
+    std::ranges::copy(input.desc.nb, kg::TensorOf(input.tensor)->nb);
+    std::array outputs{SelectedActivation(arena, ir::ShapeOf({n, rows}), Encoding::kF32,
+                                          GGML_TYPE_F32, y.as<void>())};
+    ir::Node node;
+    node.nout = 1;
+    std::vector<kg::SelectedOperand> inputs;
+    if (glu) {
+      node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
+      node.nsrc = 3;
+      node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
+      inputs = {gate_operand, up_operand, input};
+    } else {
+      node.key = ir::Primitive(ir::Op::kMatMul);
+      node.nsrc = 2;
+      inputs = {gate_operand, input};
+    }
+    auto call = source->Lower(impl, node, inputs, outputs);
+    ASSERT_TRUE(call) << Failed(call)->detail;
+    const std::uint64_t bytes = (*call)->scratch_bytes();
+    ASSERT_GT(bytes, 0U);
+    Buffer scratch(bytes + 512);
+    const auto base = reinterpret_cast<std::uintptr_t>(scratch.as<void>());
+    ASSERT_EQ(base % 256, 0U);
+    // No workspace, a short one, a misaligned one, one overlapping the output.
+    EXPECT_FALSE((*call)->Bind(impl, *launch, {}));
+    EXPECT_FALSE((*call)->Bind(impl, *launch, {.base = base, .bytes = bytes - 1}));
+    EXPECT_FALSE((*call)->Bind(impl, *launch, {.base = base + 16, .bytes = bytes}));
+    EXPECT_FALSE((*call)->Bind(
+        impl, *launch, {.base = reinterpret_cast<std::uintptr_t>(y.as<void>()), .bytes = bytes}));
+    auto bound = (*call)->Bind(impl, *launch, {.base = base, .bytes = bytes});
+    ASSERT_TRUE(bound) << Failed(bound)->detail;
+    ASSERT_TRUE((*bound)->Run(native));
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+    const auto got = y.Get<float>();
+    double diff_sq = 0, want_sq = 0;
+    for (std::uint64_t r = 0; r < rows; ++r)
+      for (std::uint64_t j = 0; j < n; ++j) {
+        const double g = DotOf(gate->row(0, j), x.row(r), k).sum;
+        const double want =
+            glu ? GluOf(ir::GluKind::kSwiGlu, g, DotOf(up->row(0, j), x.row(r), k).sum, 0) : g;
+        diff_sq += (got[(r * n) + j] - want) * (got[(r * n) + j] - want);
+        want_sq += want * want;
+      }
+    EXPECT_LE(std::sqrt(diff_sq / std::max(want_sq, 1e-30)),
+              *declaration->w4a8 == decode::W4A8Input::kInt8 ? 0.02 : 0.3);
+    if (!glu) continue;
+    // A split up beside an atoms gate: the integer GLU needs one layout.
+    const auto split_up = Upload(MakeWeight(DecoderId::kNvfp4Split, k, n, 1, rng_));
+    const std::vector<kg::SelectedOperand> mixed{gate_operand, SelectedWeight(arena, *split_up),
+                                                 input};
+    auto mixed_call = source->Lower(impl, node, mixed, outputs);
+    if (mixed_call)
+      EXPECT_FALSE((*mixed_call)->Bind(impl, *launch, {.base = base, .bytes = bytes}));
+  }
+  EXPECT_EQ(seen, 4U);  // product and GLU, int8 and FP4 input
   const auto fence = execution->Record(stream).value();
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
   ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);

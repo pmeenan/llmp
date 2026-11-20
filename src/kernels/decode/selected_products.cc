@@ -18,6 +18,7 @@
 #include "base/sha256.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_weight.h"
@@ -428,11 +429,12 @@ class Runtime final : public SelectedLaunch {
 class BoundCall final : public BoundSelectedCall {
  public:
   BoundCall(Runtime& runtime, ProductGeometry geometry, SelectedWorkspace workspace,
-            VectorPath vector_path)
+            VectorPath vector_path, std::optional<W4A8Input> w4a8)
       : runtime_(runtime),
         geometry_(std::move(geometry)),
         workspace_(workspace),
-        vector_path_(vector_path) {}
+        vector_path_(vector_path),
+        w4a8_(w4a8) {}
 
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -487,6 +489,8 @@ class BoundCall final : public BoundSelectedCall {
                               stream.handle);
           } else if (g.tmpl == Template::kPreparedI16Product) {
             status = i16::RunPrepared(p, g.prepared.facts().data, g.p_bytes, stream.handle);
+          } else if (g.tmpl == Template::kVector && w4a8_) {
+            status = RunNvfp4W4A8(p, *w4a8_, stream.handle);
           } else if (g.tmpl == Template::kVector) {
             status = RunVector(p, stream.handle);
           } else if (g.tmpl == Template::kMatrix) {
@@ -534,7 +538,9 @@ class BoundCall final : public BoundSelectedCall {
               .scratch_bytes = workspace_.bytes,
               .vector_path = vector_path_,
           };
-          auto status = RunVectorGlu(p, stream.handle);
+          auto status = w4a8_
+                            ? RunNvfp4W4A8Glu(p, *w4a8_, p.scratch, p.scratch_bytes, stream.handle)
+                            : RunVectorGlu(p, stream.handle);
           if (!status) {
             runtime_.failed = true;
             return std::unexpected(
@@ -551,13 +557,19 @@ class BoundCall final : public BoundSelectedCall {
   ProductGeometry geometry_;
   const SelectedWorkspace workspace_;
   const VectorPath vector_path_;
+  const std::optional<W4A8Input> w4a8_;  // the NVFP4 integer forms (XM8c)
 };
 
 class Call final : public SelectedCall {
  public:
-  Call(const SelectedSource* owner, ProductGeometry geometry, base::Sha256Digest identity)
-      : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity) {}
+  Call(const SelectedSource* owner, ProductGeometry geometry, base::Sha256Digest identity,
+       std::optional<W4A8Input> w4a8 = std::nullopt)
+      : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity), w4a8_(w4a8) {}
   std::uint64_t scratch_bytes() const override {
+    // The NVFP4 integer forms (XM8c): the quantized input, its block scales
+    // and row factors, reused by every batch in turn on the call's stream.
+    if (w4a8_)
+      return std::visit([](const auto& g) { return Nvfp4W4A8Scratch(g.k, g.rows); }, geometry_);
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return (g->k / 32) * g->rows * sizeof(i16::I16Block);
@@ -602,6 +614,9 @@ class Call final : public SelectedCall {
   }
   std::uint64_t host_bytes() const override { return sizeof(Call) + sizeof(BoundCall) + 128; }
   std::uint64_t launches() const override {
+    // The input's quantization and the product.
+    if (w4a8_)
+      return 2 * std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return 2;
@@ -655,13 +670,14 @@ class Call final : public SelectedCall {
       // Prepared FP8 rows may leave no workspace (CUTLASS's alone) to need.
       if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm ||
           (Fp8Template(g.tmpl) && (g.tmpl != Template::kPreparedFp8Gemm || scratch_bytes())) ||
-          permuted() || affine_vector()) {
+          permuted() || affine_vector() || w4a8_) {
         const auto bytes = scratch_bytes();
         if (workspace.base == 0 ||
-            workspace.base % std::max<std::uint64_t>(alignof(i16::I16Block), 16) ||
+            workspace.base % (w4a8_ ? 256U : std::max<std::uint64_t>(alignof(i16::I16Block), 16)) ||
             workspace.bytes < bytes || bytes > UINT64_MAX - workspace.base)
           return Reject(
-              g.tmpl == Template::kDequantGemm
+              w4a8_ ? "NVFP4 integer product workspace is absent, misaligned, short or overflows"
+              : g.tmpl == Template::kDequantGemm
                   ? "affine prefill GEMM workspace is absent, misaligned, short or overflows"
               : Fp8Template(g.tmpl)
                   ? "FP8 prefill GEMM workspace is absent, misaligned, short or overflows"
@@ -672,7 +688,8 @@ class Call final : public SelectedCall {
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject(g.tmpl == Template::kDequantGemm
+            return Reject(w4a8_ ? "NVFP4 integer product workspace overlaps operands"
+                          : g.tmpl == Template::kDequantGemm
                               ? "affine prefill GEMM workspace overlaps operands"
                           : Fp8Template(g.tmpl) ? "FP8 prefill GEMM workspace overlaps operands"
                           : permuted()          ? "act-order product workspace overlaps operands"
@@ -689,6 +706,8 @@ class Call final : public SelectedCall {
         if (!fits)
           return Reject("FP8 prefill GEMM output misaligned or weight geometry unsupported");
       }
+      if (w4a8_ && !Nvfp4W4A8Fits(g.weight.stored_format, 0, g.outputs))
+        return Reject("NVFP4 integer product weight geometry unsupported");
       if (g.tmpl == Template::kDequantGemm && static_cast<Runtime&>(launch).blas == nullptr)
         return Reject("the affine prefill GEMM needs the step program's cuBLAS handle");
     } else {
@@ -710,26 +729,35 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
-      if (permuted() || affine_vector()) {
+      if (w4a8_ && (!Nvfp4W4A8Fits(g.gate.stored_format, 0, g.outputs) ||
+                    !Nvfp4W4A8Fits(g.up.stored_format, 0, g.outputs) ||
+                    g.gate.stored_format.layout != g.up.stored_format.layout))
+        return Reject("NVFP4 integer GLU weight geometry unsupported");
+      if (permuted() || affine_vector() || w4a8_) {
         const auto bytes = scratch_bytes();
-        if (workspace.base == 0 || workspace.base % 16 || workspace.bytes < bytes ||
-            bytes > UINT64_MAX - workspace.base)
-          return Reject("affine GLU workspace is absent, misaligned, short or overflows");
+        if (workspace.base == 0 || workspace.base % (w4a8_ ? 256U : 16U) ||
+            workspace.bytes < bytes || bytes > UINT64_MAX - workspace.base)
+          return Reject(w4a8_ ? "NVFP4 integer GLU workspace is absent, misaligned, short or "
+                                "overflows"
+                              : "affine GLU workspace is absent, misaligned, short or overflows");
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject("affine GLU workspace overlaps operands");
+            return Reject(w4a8_ ? "NVFP4 integer GLU workspace overlaps operands"
+                                : "affine GLU workspace overlaps operands");
         }
       }
     }
     // The `.rows` declarations choose the affine tensor-core form by rows.
     return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, workspace,
-                                       bound->by_rows ? VectorPath::kAutoRows : VectorPath::kAuto);
+                                       bound->by_rows ? VectorPath::kAutoRows : VectorPath::kAuto,
+                                       w4a8_);
   }
 
  private:
   ProductGeometry geometry_;
   base::Sha256Digest identity_;
+  std::optional<W4A8Input> w4a8_;
 };
 
 class Source final : public SelectedSource {
@@ -775,7 +803,8 @@ class Source final : public SelectedSource {
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
-      return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
+      return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation),
+                                    bound->w4a8);
     } else if (bound->tmpl == Template::kMatrix) {
       auto geom = ShapeSingle(Template::kMatrix, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
@@ -799,7 +828,8 @@ class Source final : public SelectedSource {
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->gate.format) != bound->gate || DecoderOf(geom->up.format) != bound->up)
         return Reject("GLU decoder pair and physical operand formats differ");
-      return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
+      return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation),
+                                    bound->w4a8);
     }
     return Reject("unsupported product implementation name");
   }

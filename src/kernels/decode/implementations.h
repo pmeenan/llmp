@@ -35,6 +35,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,6 +63,10 @@ struct Bound {
   DecoderId gate = DecoderId::kBf16Dense;
   DecoderId up = DecoderId::kBf16Dense;
   bool by_rows = false;
+  // An NVFP4 vector or vector_glu's integer form (nvfp4_w4a8.h, XM8c): its
+  // input quantized to int8 (the per-alias opt-in, `.w4a8`) or to the
+  // declared W4A4 FP4 (`.w4a4`), the dp4a product over the weight's codes.
+  std::optional<W4A8Input> w4a8{};
   bool operator==(const Bound&) const = default;
 };
 std::string ImplementationName(const Bound& bound);

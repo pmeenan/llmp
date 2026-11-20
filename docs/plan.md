@@ -333,6 +333,20 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       it waits for F7f's NVFP4 template work. Affine's gap is its two-F16-part input (two mma
       columns a row). A one-part F16 input mode closes it with less error than int8, so it is
       not a W4A8 item.
+      *XM8c (2026-11-19, [report](experiments/m35-xm8c/README.md)):* NVFP4 dp4a decode products over
+      int8 activations and over the declared-W4A4 FP4 input (`nvfp4_w4a8.cu`, `nvfp4_w4a8_fp4.cu`;
+      split and staged scale atoms, GLU form, row-invariant). Operator screen (cold weights, relative
+      RMS <= 0.006 for int8): 1.3-3.1x on split from 2 rows, 1.2-4x on atoms from 5 rows, parity at
+      1-2 rows on atoms; the FP4 input loses on atoms at 1-3 rows (0 of 26 shapes win at one row, float4
+      amax re-screen unchanged) and wins on split from 3 rows. **No served checkpoint reaches either:** the
+      served NVFP4 models (Llama 3.3 70B, Scout, Qwen3.8 27B MLPs) are declared W4A4 on scale atoms,
+      where the declared GEMM takes rows from 4 and the verify-plan form needs `exact_verify` (qualified
+      on Gemma GGUF only). 27B speculative C1 with MTP: main 21.43-21.98, int8 21.28-22.12,
+      `declared_fp4_decode` 21.37-21.88, tree default 21.33-21.88 tok/s (all overlapping). The 27B depth
+      truth gate at chunk 8 is bit-identical with the mode on (it did not act), so it cannot be
+      qualified: **no setting selects the int8 products** (the per-alias key was withdrawn before landing);
+      `product declared_fp4_decode` stays off; defaults unchanged. Open: a served split-layout
+      (weight-only) NVFP4 checkpoint would take the split kernels, with a truth gate on it.
       *XM8b (2026-11-19, [report](experiments/m35-xm8b/README.md)):* affine decode products at
       5-8 rows. 32-row tiles (`AffineWideRule`, GB10, K >= 28672: Llama down_proj) are exact and
       1.15-1.64x on the operator; Llama 3.3 70B AWQ/GPTQ C8 decode 1.138x/1.139x (disjoint, C1-C4

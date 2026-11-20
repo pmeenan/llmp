@@ -577,6 +577,11 @@ FP4 kernels (the W4A4 grouped GEMM a ModelOpt NVFP4 checkpoint selects by
 its `input_scale` tensors, the W4A16 grouped decode) do not read it.
 Compositions refuse the key.
 
+NVFP4 weights' decode products (the vector kernels, one to sixteen rows) have
+no setting: XM8c's dp4a int8 and FP4-input products are built but nothing
+selects them, so they stay over F32 activations; see the
+[XM8c report](experiments/m35-xm8c/README.md).
+
 The owner made Q8_1 the default (2026-11-06): on gpt-oss-120b GGUF it
 passes the own-weights truth gate that FP4 activations fail (mean |ΔNLL|
 0.207 against 0.388; bound 0.250), and costs 18–19% of prefill

@@ -46,9 +46,13 @@
 //               Llama 4 Scout's and Llama 3.3 70B's linears (--case nvfp4_dense
 //               only).
 //
+//   nvfp4_w4a8  XM8c: NVFP4 products over int8 activations against the
+//               production decode products, rows 1 to 16, cold weights
+//               (--case nvfp4_w4a8 [--only llama70|scout|qwen27]).
+//
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
-//   fp8_gemm|fp8_fused|fp8_shared]
+//   fp8_gemm|fp8_fused|fp8_shared|nvfp4_w4a8]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -91,6 +95,8 @@
 #include "ir/builder.h"
 #include "ir/op.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/launch.h"
+#include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/decode/products.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/fusion.h"
@@ -1200,6 +1206,143 @@ void Nvfp4Dense(Bench& b, bool w4a4, bool atoms_only) {
   }
 }
 
+// XM8c: NVFP4 products over int8 activations (nvfp4_w4a8.h) against the
+// production decode products at rows 1 to 16, cold (8 rotating weight
+// copies, so no scale or code buffer survives in the L2 between launches),
+// random codes and random UE4M3 scales (0.25 to 4), both layouts: the
+// product (vector to Nvfp4VectorRows, the tiles past it over split; the
+// vector over atoms at every row count) and the GLU
+// (vector GLU, else two of the products). The W4A8 arm includes its
+// quantization; its outputs are checked against the production arm's by
+// relative RMS (int8 activations: 0.02).
+void Nvfp4W4A8(Bench& b, std::string_view only) {
+  struct Shape {
+    std::int64_t k, n;
+    std::string_view name;
+  };
+  for (const Shape shape :
+       {Shape{8192, 28672, "llama70"}, Shape{28672, 8192, "llama70"}, Shape{8192, 8192, "llama70"},
+        Shape{8192, 1024, "llama70"}, Shape{5120, 8192, "scout"}, Shape{8192, 5120, "scout"},
+        Shape{5120, 5120, "scout"}, Shape{5120, 1024, "scout"}, Shape{5120, 17408, "qwen27"},
+        Shape{17408, 5120, "qwen27"}, Shape{5120, 10240, "qwen27"}, Shape{6144, 5120, "qwen27"},
+        Shape{5120, 12288, "qwen27"}}) {
+    if (!only.empty() && shape.name != only) continue;
+    const std::int64_t k = shape.k, n = shape.n;
+    const auto codes_bytes = static_cast<std::uint64_t>(k / 2 * n);
+    const auto scale_bytes = static_cast<std::uint64_t>(k / 16 * n);
+    constexpr std::size_t kCopies = 8;
+    std::mt19937 rng(static_cast<std::uint32_t>(k + n));
+    std::vector<std::uint8_t> random_codes(codes_bytes), random_scales(scale_bytes);
+    for (auto& c : random_codes) c = static_cast<std::uint8_t>(rng());
+    // UE4M3 0.25 (0x28) to 4 (0x48).
+    for (auto& c : random_scales) c = static_cast<std::uint8_t>(0x28 + (rng() % 0x21));
+    struct Copy {
+      std::array<decode::DevicePart, 3> parts;
+    };
+    std::vector<Copy> w(kCopies);
+    for (Copy& m : w) {
+      m.parts = {{{PartRole::kCodes, b.Upload(random_codes), codes_bytes},
+                  {PartRole::kBlockScales, b.Upload(random_scales), scale_bytes},
+                  {PartRole::kTensorScale, b.Upload(std::vector<float>{1.0f / 64.0f}), 4}}};
+    }
+    const std::uint64_t scratch_bytes = decode::Nvfp4W4A8Scratch(static_cast<std::uint64_t>(k), 16);
+    void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+    for (const std::int64_t rows : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
+      if (!b.RowsEnabled(rows)) continue;
+      float* x = b.Upload(Normal(static_cast<std::size_t>(k * rows), 3));
+      const auto out = [&] {
+        return Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      };
+      for (const Layout layout : {Layout::kSplit, Layout::kScaleAtoms}) {
+        const bool atoms = layout == Layout::kScaleAtoms;
+        const auto product = [&](const Copy& m, float* to) {
+          auto f = Format(Encoding::kNvfp4, layout, k, n);
+          f.params.tensor_scale = true;
+          return decode::Product{.weight = {.format = f, .parts = std::span(m.parts)},
+                                 .first = 0,
+                                 .outputs = static_cast<std::uint64_t>(n),
+                                 .x = x,
+                                 .rows = static_cast<std::uint64_t>(rows),
+                                 .x_stride = static_cast<std::uint64_t>(k),
+                                 .y = to,
+                                 .y_stride = static_cast<std::uint64_t>(n),
+                                 .scratch = scratch,
+                                 .scratch_bytes = scratch_bytes};
+        };
+        // Atoms: the vector kernels at every row count (a D-092 verify plan
+        // keeps a declared W4A4 weight's products in them to 16 rows; other
+        // plans take the declared GEMM from Nvfp4GemmMinRows, screened by
+        // nvfp4_dense).
+        const bool vector_rows = atoms || rows <= static_cast<std::int64_t>(decode::Nvfp4VectorRows(
+                                                      121, static_cast<std::uint64_t>(n)));
+        float* y_prod = out();
+        float* y_w4a8 = out();
+        const auto production = b.Ours([&, y_prod](void* s, std::size_t r) {
+          const auto p = product(w[r % w.size()], y_prod);
+          return vector_rows ? decode::RunVector(p, s)
+                             : decode::RunMatrix(p, decode::MatrixPath::kMma, s);
+        });
+        const auto w4a8 = b.Ours([&, y_w4a8](void* s, std::size_t r) {
+          return decode::RunNvfp4W4A8(product(w[r % w.size()], y_w4a8), decode::W4A8Input::kInt8,
+                                      s);
+        });
+        const std::string_view lname = atoms ? "scale_atoms" : "split";
+        b.Report("nvfp4_w4a8", std::format("{} K{} N{} {}", shape.name, k, n, lname), rows,
+                 {vector_rows ? "llmp.decode.vector.nvfp4" : "llmp.decode.matrix.nvfp4",
+                  "nvfp4.w4a8.int8"},
+                 {production, w4a8}, y_prod, y_w4a8, static_cast<std::size_t>(n * rows), 0.02);
+        // The declared-W4A4 input (W4A8Input::kFp4, the GEMM's own
+        // quantization): its quality is the checkpoint's arithmetic (exact
+        // to it, qwen38_fast_test); the RMS bound here only catches a broken
+        // kernel (FP4 activations put the products ~0.1 from F32's).
+        float* y_fp4 = out();
+        const auto fp4 = b.Ours([&, y_fp4](void* s, std::size_t r) {
+          return decode::RunNvfp4W4A8(product(w[r % w.size()], y_fp4), decode::W4A8Input::kFp4, s);
+        });
+        b.Report("nvfp4_w4a8_fp4", std::format("{} K{} N{} {}", shape.name, k, n, lname), rows,
+                 {vector_rows ? "llmp.decode.vector.nvfp4" : "llmp.decode.matrix.nvfp4",
+                  "nvfp4.w4a8.fp4"},
+                 {production, fp4}, y_prod, y_fp4, static_cast<std::size_t>(n * rows), 0.3);
+        // GLU: copy 2r the gate, 2r + 1 the up.
+        const auto glu_of = [&](std::size_t r, float* to) {
+          const auto g = product(w[(2 * r) % w.size()], to),
+                     u = product(w[((2 * r) + 1) % w.size()], to);
+          return decode::GluProduct{.gate = g.weight,
+                                    .up = u.weight,
+                                    .outputs = static_cast<std::uint64_t>(n),
+                                    .glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+                                    .x = x,
+                                    .rows = static_cast<std::uint64_t>(rows),
+                                    .x_stride = static_cast<std::uint64_t>(k),
+                                    .y = to,
+                                    .y_stride = static_cast<std::uint64_t>(n)};
+        };
+        if (!vector_rows) continue;
+        float* y_glu = out();
+        float* y_glu_w4a8 = out();
+        const auto glu_prod = b.Ours([&, y_glu](void* s, std::size_t r) {
+          return decode::RunVectorGlu(glu_of(r, y_glu), s);
+        });
+        const auto glu_w4a8 = b.Ours([&, y_glu_w4a8](void* s, std::size_t r) {
+          return decode::RunNvfp4W4A8Glu(glu_of(r, y_glu_w4a8), decode::W4A8Input::kInt8, scratch,
+                                         scratch_bytes, s);
+        });
+        b.Report("nvfp4_w4a8", std::format("{} glu K{} N{} {}", shape.name, k, n, lname), rows,
+                 {"llmp.decode.vector_glu.nvfp4", "nvfp4.w4a8_glu.int8"}, {glu_prod, glu_w4a8},
+                 y_glu, y_glu_w4a8, static_cast<std::size_t>(n * rows), 0.02);
+        float* y_glu_fp4 = out();
+        const auto glu_fp4 = b.Ours([&, y_glu_fp4](void* s, std::size_t r) {
+          return decode::RunNvfp4W4A8Glu(glu_of(r, y_glu_fp4), decode::W4A8Input::kFp4, scratch,
+                                         scratch_bytes, s);
+        });
+        b.Report("nvfp4_w4a8_fp4", std::format("{} glu K{} N{} {}", shape.name, k, n, lname), rows,
+                 {"llmp.decode.vector_glu.nvfp4", "nvfp4.w4a8_glu.fp4"}, {glu_prod, glu_fp4}, y_glu,
+                 y_glu_fp4, static_cast<std::size_t>(n * rows), 0.3);
+      }
+    }
+  }
+}
+
 std::string_view Case(int argc, char** argv) {
   for (int i = 1; i + 1 < argc; ++i)
     if (std::string_view(argv[i]) == "--case") return argv[i + 1];
@@ -2210,7 +2353,8 @@ int main(int argc, char** argv) {
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
       selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
       selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused" &&
-      selected != "fp8_shared")
+      selected != "fp8_shared" &&
+      selected != "nvfp4_w4a8")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -2255,6 +2399,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
       if (std::string_view(argv[i]) == "--atoms") atoms_only = true;
     Nvfp4Dense(b, device.major * 10 + device.minor == 121, atoms_only);
+  }
+  if (selected == "nvfp4_w4a8") {
+    std::string_view only;  // --only: llama70, scout or qwen27
+    for (int i = 1; i + 1 < argc; ++i)
+      if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
+    Nvfp4W4A8(b, only);
   }
   if (selected == "affine_decode") {
     std::string_view only;  // --only: shapes starting with it, or one format

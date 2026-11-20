@@ -519,6 +519,10 @@ SelectionView::SelectionView(const execution::Registry& registry, const DeviceFa
     enabled_options_.push_back(execution::kDeclaredFp4Inputs);
   if (policy.products.declared_fp8_inputs)
     enabled_options_.push_back(execution::kDeclaredFp8Inputs);
+  if (policy.products.nvfp4_int8_activations)
+    enabled_options_.push_back(execution::kNvfp4Int8Inputs);
+  if (policy.products.declared_fp4_decode)
+    enabled_options_.push_back(execution::kDeclaredFp4Decode);
 }
 
 void SelectionView::Forward(const ir::Graph& before, const ir::Graph& after,

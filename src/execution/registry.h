@@ -269,6 +269,16 @@ inline constexpr std::string_view kDeclaredFp4Inputs = "declared_fp4_inputs";
 // declared_fp8_inputs; FP8P): block-FP8 products of such weights may quantize
 // their input to FP8 (W8A8), the checkpoint's own arithmetic.
 inline constexpr std::string_view kDeclaredFp8Inputs = "declared_fp8_inputs";
+// Where the alias opted into int8 activations for NVFP4 weights' decode
+// products (ProductPolicy::nvfp4_int8_activations; XM8c's lossy mode, D-108,
+// set by no setting or mapping, only by an experiment's diagnostic policy):
+// the dp4a W4A8 products may quantize their input to int8 per 16-value block.
+inline constexpr std::string_view kNvfp4Int8Inputs = "nvfp4_int8_inputs";
+// Where the stage's policy lets a declared-W4A4 checkpoint's verify-plan
+// decode products take its FP4 input (ProductPolicy::declared_fp4_decode,
+// XM8c; with kDeclaredFp4Inputs): the checkpoint's own arithmetic, off by
+// default until its end-to-end cell is measured faster.
+inline constexpr std::string_view kDeclaredFp4Decode = "declared_fp4_decode";
 
 struct SelectionPolicy {
   // Products of at most this many rows are decode-shaped: never a

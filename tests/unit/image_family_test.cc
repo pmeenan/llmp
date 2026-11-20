@@ -467,6 +467,19 @@ TEST(ImageFamily, AMappingRefusesWhatItCannotSay) {
   auto mxfp8_mapping = good;
   mxfp8_mapping.serving = &mxfp8_recipe;
   EXPECT_FALSE(sp::ValidateImageMapping(mxfp8_mapping));
+  // As are XM8c's NVFP4 decode options.
+  for (const int which : {0, 1}) {
+    llmp::planner::Policy nvfp4;
+    (which == 0 ? nvfp4.products.nvfp4_int8_activations : nvfp4.products.declared_fp4_decode) =
+        true;
+    const std::string nvfp4_text = llmp::planner::ToText(nvfp4);
+    const sp::PolicyRule nvfp4_rule{.text = nvfp4_text};
+    sp::ServingRecipe nvfp4_recipe = *good.serving;
+    nvfp4_recipe.serving_rule = &nvfp4_rule;
+    auto nvfp4_mapping = good;
+    nvfp4_mapping.serving = &nvfp4_recipe;
+    EXPECT_FALSE(sp::ValidateImageMapping(nvfp4_mapping)) << which;
+  }
   const sp::PolicyRule plain_rule{.text = good.serving->serving_rule->text};
   sp::ServingRecipe plain_recipe = *good.serving;
   plain_recipe.serving_rule = &plain_rule;

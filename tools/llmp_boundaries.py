@@ -240,6 +240,18 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         0xC931: "F16 addend of the mul1 __hfma, -10.3828125 (upstream definition)",
         0x7E00: "F16 quiet NaN, for a codebook that does not exist",
     },
+    "src/kernels/decode/nvfp4_w4a8.cu": {
+        0x7777: "E2M1 magnitude bits of four nibble selectors (__byte_perm reads 3 bits each)",
+        0x03020100: "E2M1 magnitudes x 2 for codes 0-3 (0, 1, 2, 3) as int8 bytes",
+        0x0C080604: "E2M1 magnitudes x 2 for codes 4-7 (4, 6, 8, 12) as int8 bytes",
+        0xFDFEFF00: "their negations for codes 8-11 (0, -1, -2, -3) as int8 bytes",
+        0xF4F8FAFC: "their negations for codes 12-15 (-4, -6, -8, -12) as int8 bytes",
+        0x3210: "__byte_perm identity selector of four bytes",
+        0x8888: "E2M1 sign bits of four nibbles",
+    },
+    "src/kernels/decode/nvfp4_w4a8_fp4.cu": {
+        0xC8643210: "E2M1 magnitudes x 2 (0, 1, 2, 3, 4, 6, 8, 12) as nibbles",
+    },
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },

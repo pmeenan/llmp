@@ -296,9 +296,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // + 2: the affine prefill GEMMs (split and act-order, F11-2a); + 4 their
   // vector and vector_glu tiles by rows (DevThresh); + 3 the block-FP8
   // prefill GEMM and its fused GLU and residual forms where the build has it
-  // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1).
+  // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1); + 8 the NVFP4
+  // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
+  // FP4 input).
   ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 +
-                                        4 - no_mma + (de::fp8::Available() ? 4 : 0));
+                                        4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm.fp8_scaled.split"), de::fp8::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_glu_gemm.fp8_scaled.split"), de::fp8::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp8_gemm_add.fp8_scaled.split"), de::fp8::Available());
@@ -334,7 +336,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto nvfp4_source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(nvfp4_source);
-  EXPECT_EQ((*nvfp4_source)->Implementations().size(), 4U * 4U + 2U);
+  // Four decoders' vector, vector_glu, matrix and matrix_fma, two mixed GLUs,
+  // and the integer forms (XM8c): split and atoms, product and GLU, int8 and
+  // FP4 input.
+  EXPECT_EQ((*nvfp4_source)->Implementations().size(), 4U * 4U + 2U + 8U);
+  EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
+  EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 
   auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
   ASSERT_TRUE(fp8_source);
@@ -1027,7 +1034,9 @@ TEST(DecodeSelectedProducts, EverySameAndMixedGluPairLowersInBothOperandOrders) 
       // an affine gate's product may prepare its input first (F11-2d).
       const bool permuted = bound->gate == de::DecoderId::kAffinePermuted;
       const bool affine = permuted || bound->gate == de::DecoderId::kAffineSplit;
-      EXPECT_EQ((*call)->launches(), ((permuted ? 3U : 1U) + (affine ? 1U : 0U)) * 2U);
+      // The NVFP4 integer forms quantize the input first (XM8c).
+      const std::uint32_t each = bound->w4a8 ? 2U : (permuted ? 3U : 1U) + (affine ? 1U : 0U);
+      EXPECT_EQ((*call)->launches(), each * 2U);
     }
   }
 }

@@ -1,0 +1,499 @@
+# XM8c operator screen (spark-b GB10, cross build of m35/xm8c on b66a0f18, spark-job --gpu, 64 reps x 7 batches, 8 cold copies).
+# ratio = production us / w4a8 us; Y = disjoint ranges faster, slow = disjoint slower, N = overlap.
+## split layout: llama70 (job xm8c-screen2), scout and qwen27 (xm8c-screen3-*)
+llama70 K8192 N28672 split                  1    597.8    581.3  1.028  Y
+llama70 glu K8192 N28672 split              1   1236.5   1154.5  1.071  Y
+llama70 K8192 N28672 split                  2    592.1    577.1  1.026  Y
+llama70 glu K8192 N28672 split              2   1227.9   1164.4  1.054  Y
+llama70 K8192 N28672 split                  3    827.9    582.2  1.422  Y
+llama70 glu K8192 N28672 split              3   1549.5   1159.3  1.337  Y
+llama70 K8192 N28672 split                  4    612.7    580.8  1.055  Y
+llama70 glu K8192 N28672 split              4   2047.8   1152.7  1.776  Y
+llama70 K8192 N28672 split                  5   1285.5    583.4  2.203  Y
+llama70 glu K8192 N28672 split              5   2761.0   1159.8  2.380  Y
+llama70 K8192 N28672 split                  6   1529.8    573.9  2.666  Y
+llama70 glu K8192 N28672 split              6   3277.1   1164.7  2.814  Y
+llama70 K8192 N28672 split                  7   1770.2    574.2  3.083  Y
+llama70 glu K8192 N28672 split              7   3777.8   1182.0  3.196  Y
+llama70 K8192 N28672 split                  8   1264.1    589.4  2.145  Y
+llama70 K8192 N28672 split                 12   1249.3   1167.6  1.070  Y
+llama70 K8192 N28672 split                 16   1261.5   1186.6  1.063  Y
+llama70 K28672 N8192 split                  1    637.6    575.3  1.108  Y
+llama70 glu K28672 N8192 split              1   1240.3   1137.1  1.091  Y
+llama70 K28672 N8192 split                  2    790.6    601.5  1.314  Y
+llama70 glu K28672 N8192 split              2   1581.1   1189.4  1.329  Y
+llama70 K28672 N8192 split                  3    835.2    616.5  1.355  Y
+llama70 glu K28672 N8192 split              3   1825.8   1232.3  1.482  Y
+llama70 K28672 N8192 split                  4   1073.3    644.7  1.665  Y
+llama70 glu K28672 N8192 split              4   2172.6   1288.0  1.687  Y
+llama70 K28672 N8192 split                  5   1328.3    690.5  1.924  Y
+llama70 glu K28672 N8192 split              5   2923.1   1383.6  2.113  Y
+llama70 K28672 N8192 split                  6   1583.9    709.4  2.233  Y
+llama70 glu K28672 N8192 split              6   3380.7   1475.5  2.291  Y
+llama70 K28672 N8192 split                  7   1829.8    735.3  2.489  Y
+llama70 glu K28672 N8192 split              7   3879.9   1570.2  2.471  Y
+llama70 K28672 N8192 split                  8   1383.0    759.4  1.821  Y
+llama70 K28672 N8192 split                 12   1496.4   1502.5  0.996  N
+llama70 K28672 N8192 split                 16   1574.0   1715.8  0.917  slow
+llama70 K8192 N8192 split                   1    171.0    168.1  1.017  N
+llama70 glu K8192 N8192 split               1    340.5    325.2  1.047  Y
+llama70 K8192 N8192 split                   2    172.1    167.7  1.026  Y
+llama70 glu K8192 N8192 split               2    365.0    326.7  1.117  Y
+llama70 K8192 N8192 split                   3    249.0    167.0  1.491  Y
+llama70 glu K8192 N8192 split               3    466.2    327.1  1.425  Y
+llama70 K8192 N8192 split                   4    202.3    166.0  1.219  Y
+llama70 glu K8192 N8192 split               4    612.9    336.4  1.822  Y
+llama70 K8192 N8192 split                   5    386.5    165.8  2.331  Y
+llama70 glu K8192 N8192 split               5    819.1    343.2  2.386  Y
+llama70 K8192 N8192 split                   6    459.8    168.2  2.734  Y
+llama70 glu K8192 N8192 split               6    953.9    360.2  2.648  Y
+llama70 K8192 N8192 split                   7    530.4    170.6  3.108  Y
+llama70 glu K8192 N8192 split               7   1097.2    372.9  2.943  Y
+llama70 K8192 N8192 split                   8    425.1    173.3  2.452  Y
+llama70 K8192 N8192 split                  12    426.1    336.3  1.267  Y
+llama70 K8192 N8192 split                  16    458.9    358.3  1.281  Y
+llama70 K8192 N1024 split                   1     22.7     24.5  0.927  N
+llama70 glu K8192 N1024 split               1     45.7     47.1  0.970  N
+llama70 K8192 N1024 split                   2     31.3     24.2  1.294  Y
+llama70 glu K8192 N1024 split               2     48.3     45.5  1.061  Y
+llama70 K8192 N1024 split                   3     45.9     24.9  1.841  Y
+llama70 glu K8192 N1024 split               3     66.2     46.4  1.426  Y
+llama70 K8192 N1024 split                   4     58.7     25.8  2.278  Y
+llama70 glu K8192 N1024 split               4     87.2     47.8  1.823  Y
+llama70 K8192 N1024 split                   5     56.5     26.9  2.098  Y
+llama70 glu K8192 N1024 split               5    148.2     49.9  2.973  Y
+llama70 K8192 N1024 split                   6     65.4     27.4  2.384  Y
+llama70 glu K8192 N1024 split               6    173.9     50.6  3.439  Y
+llama70 K8192 N1024 split                   7     75.9     28.8  2.640  Y
+llama70 glu K8192 N1024 split               7    200.2     52.2  3.835  Y
+llama70 K8192 N1024 split                   8     86.7     31.0  2.797  Y
+llama70 glu K8192 N1024 split               8    226.1     54.6  4.138  Y
+llama70 K8192 N1024 split                  12    126.5     43.2  2.927  Y
+llama70 glu K8192 N1024 split              12    291.4     79.3  3.675  Y
+llama70 K8192 N1024 split                  16    175.6     49.8  3.527  Y
+max rel rms 0.00565395
+scout K5120 N8192 split                     1    113.6    106.1  1.071  N
+scout glu K5120 N8192 split                 1    220.9    210.5  1.049  Y
+scout K5120 N8192 split                     2    106.6    106.4  1.002  N
+scout glu K5120 N8192 split                 2    242.4    209.4  1.157  Y
+scout K5120 N8192 split                     3    144.3    106.8  1.352  Y
+scout glu K5120 N8192 split                 3    292.8    217.8  1.344  Y
+scout K5120 N8192 split                     4    114.2    108.0  1.057  Y
+scout glu K5120 N8192 split                 4    381.8    229.1  1.666  Y
+scout K5120 N8192 split                     5    241.4    110.9  2.176  Y
+scout glu K5120 N8192 split                 5    507.7    235.4  2.157  Y
+scout K5120 N8192 split                     6    286.7    114.5  2.504  Y
+scout glu K5120 N8192 split                 6    599.8    245.3  2.445  Y
+scout K5120 N8192 split                     7    334.9    118.3  2.831  Y
+scout glu K5120 N8192 split                 7    690.7    252.3  2.738  Y
+scout K5120 N8192 split                     8    227.2    121.6  1.868  Y
+scout K5120 N8192 split                    12    225.3    190.6  1.182  Y
+scout K5120 N8192 split                    16    242.6    205.1  1.183  Y
+scout K8192 N5120 split                     1    101.3    100.2  1.011  Y
+scout glu K8192 N5120 split                 1    213.2    198.9  1.072  Y
+scout K8192 N5120 split                     2    108.6    101.7  1.069  N
+scout glu K8192 N5120 split                 2    244.1    201.2  1.213  Y
+scout K8192 N5120 split                     3    156.3    105.2  1.486  Y
+scout glu K8192 N5120 split                 3    298.1    210.2  1.418  Y
+scout K8192 N5120 split                     4    139.4    103.7  1.345  Y
+scout glu K8192 N5120 split                 4    389.1    212.4  1.832  Y
+scout K8192 N5120 split                     5    244.0    105.8  2.307  Y
+scout glu K8192 N5120 split                 5    518.9    222.7  2.330  Y
+scout K8192 N5120 split                     6    288.2    108.2  2.663  Y
+scout glu K8192 N5120 split                 6    609.7    229.8  2.653  Y
+scout K8192 N5120 split                     7    335.7    116.0  2.895  Y
+scout glu K8192 N5120 split                 7    699.1    234.1  2.986  Y
+scout K8192 N5120 split                     8    296.9    112.9  2.630  Y
+scout K8192 N5120 split                    12    325.0    169.3  1.920  Y
+scout K8192 N5120 split                    16    340.3    185.2  1.837  Y
+scout K5120 N5120 split                     1     67.8     63.2  1.072  N
+scout glu K5120 N5120 split                 1    130.9    124.9  1.048  N
+scout K5120 N5120 split                     2     68.5     64.5  1.063  Y
+scout glu K5120 N5120 split                 2    148.7    128.4  1.157  Y
+scout K5120 N5120 split                     3     90.7     66.8  1.359  Y
+scout glu K5120 N5120 split                 3    192.1    134.7  1.426  Y
+scout K5120 N5120 split                     4     69.7     68.2  1.022  Y
+scout glu K5120 N5120 split                 4    249.6    139.6  1.788  Y
+scout K5120 N5120 split                     5    152.1     70.6  2.154  Y
+scout glu K5120 N5120 split                 5    325.5    150.0  2.170  Y
+scout K5120 N5120 split                     6    182.0     72.5  2.512  Y
+scout glu K5120 N5120 split                 6    384.7    156.4  2.460  Y
+scout K5120 N5120 split                     7    212.6     75.8  2.805  Y
+scout glu K5120 N5120 split                 7    443.2    161.6  2.743  Y
+scout K5120 N5120 split                     8    149.1     78.6  1.897  Y
+scout K5120 N5120 split                    12    151.3    112.2  1.348  Y
+scout K5120 N5120 split                    16    153.3    136.1  1.126  Y
+scout K5120 N1024 split                     1      9.1     11.5  0.787  N
+scout glu K5120 N1024 split                 1     17.1     22.4  0.763  slow
+scout K5120 N1024 split                     2     15.1     11.0  1.375  Y
+scout glu K5120 N1024 split                 2     28.9     18.5  1.561  Y
+scout K5120 N1024 split                     3     21.6     11.4  1.901  Y
+scout glu K5120 N1024 split                 3     42.4     19.6  2.162  Y
+scout K5120 N1024 split                     4     27.6     12.8  2.152  Y
+scout glu K5120 N1024 split                 4     55.0     21.0  2.621  Y
+scout K5120 N1024 split                     5     34.7     13.8  2.512  Y
+scout glu K5120 N1024 split                 5     90.7     24.4  3.710  Y
+scout K5120 N1024 split                     6     41.1     14.9  2.752  Y
+scout glu K5120 N1024 split                 6    107.2     26.4  4.058  Y
+scout K5120 N1024 split                     7     47.3     16.8  2.815  Y
+scout glu K5120 N1024 split                 7    124.1     29.0  4.279  Y
+scout K5120 N1024 split                     8     53.3     17.0  3.141  Y
+scout glu K5120 N1024 split                 8    140.4     30.6  4.583  Y
+scout K5120 N1024 split                    12     78.9     27.4  2.880  Y
+scout glu K5120 N1024 split                12    181.9     49.6  3.669  Y
+scout K5120 N1024 split                    16    106.4     31.8  3.345  Y
+max rel rms 0.00558774123
+qwen27 K5120 N17408 split                   1    231.0    219.5  1.053  Y
+qwen27 glu K5120 N17408 split               1    466.0    440.7  1.057  Y
+qwen27 K5120 N17408 split                   2    225.4    224.6  1.004  N
+qwen27 glu K5120 N17408 split               2    481.4    440.8  1.092  Y
+qwen27 K5120 N17408 split                   3    300.3    223.2  1.346  Y
+qwen27 glu K5120 N17408 split               3    599.2    455.2  1.316  Y
+qwen27 K5120 N17408 split                   4    236.4    221.5  1.068  Y
+qwen27 glu K5120 N17408 split               4    790.3    466.2  1.695  Y
+qwen27 K5120 N17408 split                   5    489.8    226.1  2.166  Y
+qwen27 glu K5120 N17408 split               5   1072.3    480.0  2.234  Y
+qwen27 K5120 N17408 split                   6    587.3    233.3  2.517  Y
+qwen27 glu K5120 N17408 split               6   1261.8    496.2  2.543  Y
+qwen27 K5120 N17408 split                   7    684.1    238.3  2.871  Y
+qwen27 glu K5120 N17408 split               7   1452.6    508.8  2.855  Y
+qwen27 K5120 N17408 split                   8    429.5    248.9  1.726  Y
+qwen27 K5120 N17408 split                  12    418.8    471.6  0.888  slow
+qwen27 K5120 N17408 split                  16    421.1    500.6  0.841  slow
+qwen27 K17408 N5120 split                   1    231.8    223.8  1.036  N
+qwen27 glu K17408 N5120 split               1    467.0    433.1  1.078  Y
+qwen27 K17408 N5120 split                   2    273.4    218.4  1.252  Y
+qwen27 glu K17408 N5120 split               2    587.6    454.1  1.294  Y
+qwen27 K17408 N5120 split                   3    332.7    229.5  1.450  Y
+qwen27 glu K17408 N5120 split               3    646.2    464.9  1.390  Y
+qwen27 K17408 N5120 split                   4    363.5    226.1  1.608  Y
+qwen27 glu K17408 N5120 split               4    818.0    482.6  1.695  Y
+qwen27 K17408 N5120 split                   5    522.5    232.4  2.249  Y
+qwen27 glu K17408 N5120 split               5   1092.7    515.7  2.119  Y
+qwen27 K17408 N5120 split                   6    614.3    236.8  2.594  Y
+qwen27 glu K17408 N5120 split               6   1281.9    554.8  2.310  Y
+qwen27 K17408 N5120 split                   7    717.0    240.6  2.980  Y
+qwen27 glu K17408 N5120 split               7   1474.2    593.1  2.486  Y
+qwen27 K17408 N5120 split                   8    653.8    246.4  2.653  Y
+qwen27 K17408 N5120 split                  12    687.6    500.9  1.373  Y
+qwen27 K17408 N5120 split                  16    728.0    559.0  1.302  Y
+qwen27 K5120 N10240 split                   1    135.7    126.7  1.071  N
+qwen27 glu K5120 N10240 split               1    263.3    253.5  1.039  N
+qwen27 K5120 N10240 split                   2    133.0    127.3  1.045  N
+qwen27 glu K5120 N10240 split               2    283.2    258.3  1.096  Y
+qwen27 K5120 N10240 split                   3    174.9    132.5  1.320  Y
+qwen27 glu K5120 N10240 split               3    363.6    258.7  1.405  Y
+qwen27 K5120 N10240 split                   4    144.5    128.2  1.127  Y
+qwen27 glu K5120 N10240 split               4    471.7    273.4  1.725  Y
+qwen27 K5120 N10240 split                   5    292.7    132.3  2.212  Y
+qwen27 glu K5120 N10240 split               5    643.7    279.6  2.303  Y
+qwen27 K5120 N10240 split                   6    350.0    135.9  2.576  Y
+qwen27 glu K5120 N10240 split               6    766.3    288.5  2.656  Y
+qwen27 K5120 N10240 split                   7    407.9    139.6  2.922  Y
+qwen27 glu K5120 N10240 split               7    888.5    295.2  3.010  Y
+qwen27 K5120 N10240 split                   8    273.5    142.6  1.918  Y
+qwen27 K5120 N10240 split                  12    262.4    244.8  1.072  Y
+qwen27 K5120 N10240 split                  16    285.7    268.6  1.064  N
+qwen27 K6144 N5120 split                    1     81.4     77.5  1.050  Y
+qwen27 glu K6144 N5120 split                1    162.1    155.4  1.043  Y
+qwen27 K6144 N5120 split                    2     83.0     77.9  1.065  Y
+qwen27 glu K6144 N5120 split                2    186.9    158.9  1.176  Y
+qwen27 K6144 N5120 split                    3    109.3     78.3  1.396  Y
+qwen27 glu K6144 N5120 split                3    228.2    157.6  1.448  Y
+qwen27 K6144 N5120 split                    4     85.0     79.4  1.070  Y
+qwen27 glu K6144 N5120 split                4    292.6    161.4  1.813  Y
+qwen27 K6144 N5120 split                    5    183.6     80.7  2.276  Y
+qwen27 glu K6144 N5120 split                5    399.6    174.2  2.294  Y
+qwen27 K6144 N5120 split                    6    220.1     82.0  2.685  Y
+qwen27 glu K6144 N5120 split                6    465.9    180.0  2.589  Y
+qwen27 K6144 N5120 split                    7    256.7     83.6  3.072  Y
+qwen27 glu K6144 N5120 split                7    532.9    183.7  2.901  Y
+qwen27 K6144 N5120 split                    8    190.5     85.3  2.232  Y
+qwen27 K6144 N5120 split                   12    195.4    121.5  1.608  Y
+qwen27 K6144 N5120 split                   16    194.7    141.9  1.372  Y
+qwen27 K5120 N12288 split                   1    158.3    152.6  1.038  Y
+qwen27 glu K5120 N12288 split               1    313.6    312.7  1.003  N
+qwen27 K5120 N12288 split                   2    158.3    157.0  1.009  N
+qwen27 glu K5120 N12288 split               2    325.3    312.4  1.041  Y
+qwen27 K5120 N12288 split                   3    211.1    158.6  1.331  Y
+qwen27 glu K5120 N12288 split               3    426.2    310.5  1.373  Y
+qwen27 K5120 N12288 split                   4    163.7    152.9  1.070  Y
+qwen27 glu K5120 N12288 split               4    561.2    315.7  1.778  Y
+qwen27 K5120 N12288 split                   5    353.3    156.8  2.253  Y
+qwen27 glu K5120 N12288 split               5    757.1    330.1  2.294  Y
+qwen27 K5120 N12288 split                   6    425.4    160.4  2.651  Y
+qwen27 glu K5120 N12288 split               6    892.2    339.1  2.631  Y
+qwen27 K5120 N12288 split                   7    495.4    163.9  3.023  Y
+qwen27 glu K5120 N12288 split               7   1023.6    346.2  2.956  Y
+qwen27 K5120 N12288 split                   8    302.3    168.8  1.791  Y
+qwen27 K5120 N12288 split                  12    290.5    324.2  0.896  slow
+qwen27 K5120 N12288 split                  16    311.4    341.9  0.911  slow
+max rel rms 0.00545687955
+## scale atoms, staged form (llama70 xm8c-screen4-llama70, qwen27 xm8c-screen4-qwen27)
+llama70 K8192 N28672 scale_atoms            1    566.7    571.7  0.991  N
+llama70 glu K8192 N28672 scale_atoms        1   1125.0   1138.1  0.988  slow
+llama70 K8192 N28672 scale_atoms            2    578.0    578.2  1.000  N
+llama70 glu K8192 N28672 scale_atoms        2   1141.0   1144.5  0.997  N
+llama70 K8192 N28672 scale_atoms            3    579.9    579.3  1.001  N
+llama70 glu K8192 N28672 scale_atoms        3   1181.8   1147.1  1.030  Y
+llama70 K8192 N28672 scale_atoms            4    581.8    582.9  0.998  N
+llama70 glu K8192 N28672 scale_atoms        4   1182.4   1145.8  1.032  Y
+llama70 K8192 N28672 scale_atoms            5    651.2    579.2  1.124  Y
+llama70 glu K8192 N28672 scale_atoms        5   2754.5   1145.5  2.405  Y
+llama70 K8192 N28672 scale_atoms            6    677.3    588.0  1.152  Y
+llama70 glu K8192 N28672 scale_atoms        6   3229.5   1153.0  2.801  Y
+llama70 K8192 N28672 scale_atoms            7    679.4    590.0  1.152  Y
+llama70 glu K8192 N28672 scale_atoms        7   3718.8   1163.6  3.196  Y
+llama70 K8192 N28672 scale_atoms            8    685.5    595.7  1.151  Y
+llama70 glu K8192 N28672 scale_atoms        8   4208.9   1165.1  3.613  Y
+llama70 K8192 N28672 scale_atoms           12   1368.3   1198.5  1.142  Y
+llama70 glu K8192 N28672 scale_atoms       12   7154.6   2349.9  3.045  Y
+llama70 K8192 N28672 scale_atoms           16   1408.8   1206.0  1.168  Y
+llama70 glu K8192 N28672 scale_atoms       16   9246.7   2362.4  3.914  Y
+llama70 K28672 N8192 scale_atoms            1    582.7    579.8  1.005  N
+llama70 glu K28672 N8192 scale_atoms        1   1222.2   1221.9  1.000  N
+llama70 K28672 N8192 scale_atoms            2    627.7    583.9  1.075  Y
+llama70 glu K28672 N8192 scale_atoms        2   1557.3   1249.0  1.247  Y
+llama70 K28672 N8192 scale_atoms            3    877.6    589.9  1.488  Y
+llama70 glu K28672 N8192 scale_atoms        3   1534.1   1321.5  1.161  Y
+llama70 K28672 N8192 scale_atoms            4   1106.2    597.8  1.850  Y
+llama70 glu K28672 N8192 scale_atoms        4   1652.1   1371.8  1.204  Y
+llama70 K28672 N8192 scale_atoms            5   1368.2    607.5  2.252  Y
+llama70 glu K28672 N8192 scale_atoms        5   3231.5   1405.2  2.300  Y
+llama70 K28672 N8192 scale_atoms            6   1436.6    613.5  2.342  Y
+llama70 glu K28672 N8192 scale_atoms        6   3772.1   1498.4  2.517  Y
+llama70 K28672 N8192 scale_atoms            7   1544.0    603.5  2.559  Y
+llama70 glu K28672 N8192 scale_atoms        7   4316.8   1600.9  2.697  Y
+llama70 K28672 N8192 scale_atoms            8   1544.3    626.9  2.463  Y
+llama70 glu K28672 N8192 scale_atoms        8   4834.4   1715.6  2.818  Y
+llama70 K28672 N8192 scale_atoms           12   2310.8   1448.6  1.595  Y
+llama70 glu K28672 N8192 scale_atoms       12   7175.9   3119.7  2.300  Y
+llama70 K28672 N8192 scale_atoms           16   2369.6   1553.0  1.526  Y
+llama70 glu K28672 N8192 scale_atoms       16   9269.3   3485.2  2.660  Y
+llama70 K8192 N8192 scale_atoms             1    160.5    163.8  0.980  N
+llama70 glu K8192 N8192 scale_atoms         1    313.3    319.4  0.981  slow
+llama70 K8192 N8192 scale_atoms             2    162.0    162.8  0.995  slow
+llama70 glu K8192 N8192 scale_atoms         2    321.6    322.6  0.997  N
+llama70 K8192 N8192 scale_atoms             3    175.4    170.3  1.030  N
+llama70 glu K8192 N8192 scale_atoms         3    366.6    328.4  1.116  Y
+llama70 K8192 N8192 scale_atoms             4    178.2    171.8  1.038  N
+llama70 glu K8192 N8192 scale_atoms         4    362.1    337.5  1.073  Y
+llama70 K8192 N8192 scale_atoms             5    215.9    171.5  1.259  Y
+llama70 glu K8192 N8192 scale_atoms         5    809.2    344.7  2.348  Y
+llama70 K8192 N8192 scale_atoms             6    221.0    169.0  1.308  Y
+llama70 glu K8192 N8192 scale_atoms         6    950.8    357.9  2.656  Y
+llama70 K8192 N8192 scale_atoms             7    223.8    173.0  1.294  Y
+llama70 glu K8192 N8192 scale_atoms         7   1088.8    360.9  3.016  Y
+llama70 K8192 N8192 scale_atoms             8    226.9    174.6  1.299  Y
+llama70 glu K8192 N8192 scale_atoms         8   1234.0    366.9  3.364  Y
+llama70 K8192 N8192 scale_atoms            12    438.0    361.2  1.213  Y
+llama70 glu K8192 N8192 scale_atoms        12   2099.8    735.1  2.857  Y
+llama70 K8192 N8192 scale_atoms            16    449.7    368.3  1.221  Y
+llama70 glu K8192 N8192 scale_atoms        16   2706.9    751.7  3.601  Y
+llama70 K8192 N1024 scale_atoms             1     22.7     23.6  0.961  slow
+llama70 glu K8192 N1024 scale_atoms         1     42.4     43.8  0.967  N
+llama70 K8192 N1024 scale_atoms             2     23.2     23.6  0.986  N
+llama70 glu K8192 N1024 scale_atoms         2     42.8     43.7  0.981  slow
+llama70 K8192 N1024 scale_atoms             3     25.2     24.1  1.044  N
+llama70 glu K8192 N1024 scale_atoms         3     45.9     44.6  1.028  N
+llama70 K8192 N1024 scale_atoms             4     25.8     26.4  0.979  N
+llama70 glu K8192 N1024 scale_atoms         4     46.5     45.9  1.014  Y
+llama70 K8192 N1024 scale_atoms             5     39.6     26.3  1.508  Y
+llama70 glu K8192 N1024 scale_atoms         5    145.8     46.8  3.112  Y
+llama70 K8192 N1024 scale_atoms             6     40.9     27.7  1.477  Y
+llama70 glu K8192 N1024 scale_atoms         6    171.8     48.9  3.513  Y
+llama70 K8192 N1024 scale_atoms             7     40.5     29.2  1.390  Y
+llama70 glu K8192 N1024 scale_atoms         7    197.8     51.1  3.869  Y
+llama70 K8192 N1024 scale_atoms             8     42.5     30.6  1.389  Y
+llama70 glu K8192 N1024 scale_atoms         8    224.0     53.8  4.162  Y
+llama70 K8192 N1024 scale_atoms            12     74.8     45.7  1.638  Y
+llama70 glu K8192 N1024 scale_atoms        12    289.9     85.5  3.389  Y
+llama70 K8192 N1024 scale_atoms            16     74.8     49.5  1.511  Y
+llama70 glu K8192 N1024 scale_atoms        16    374.6     94.2  3.976  Y
+qwen27 K5120 N17408 scale_atoms             1    217.6    218.6  0.995  slow
+qwen27 glu K5120 N17408 scale_atoms         1    428.3    435.5  0.984  slow
+qwen27 K5120 N17408 scale_atoms             2    221.0    217.4  1.017  N
+qwen27 glu K5120 N17408 scale_atoms         2    433.9    435.7  0.996  N
+qwen27 K5120 N17408 scale_atoms             3    234.4    228.5  1.026  N
+qwen27 glu K5120 N17408 scale_atoms         3    472.5    452.1  1.045  N
+qwen27 K5120 N17408 scale_atoms             4    239.3    223.8  1.069  N
+qwen27 glu K5120 N17408 scale_atoms         4    472.6    453.1  1.043  Y
+qwen27 K5120 N17408 scale_atoms             5    287.9    231.1  1.246  Y
+qwen27 glu K5120 N17408 scale_atoms         5   1056.0    455.9  2.316  Y
+qwen27 K5120 N17408 scale_atoms             6    293.6    227.1  1.293  Y
+qwen27 glu K5120 N17408 scale_atoms         6   1242.1    467.0  2.660  Y
+qwen27 K5120 N17408 scale_atoms             7    302.3    240.0  1.259  Y
+qwen27 glu K5120 N17408 scale_atoms         7   1429.9    474.3  3.015  Y
+qwen27 K5120 N17408 scale_atoms             8    307.0    248.9  1.233  Y
+qwen27 glu K5120 N17408 scale_atoms         8   1630.3    486.1  3.354  Y
+qwen27 K5120 N17408 scale_atoms            12    588.4    483.5  1.217  Y
+qwen27 glu K5120 N17408 scale_atoms        12   2778.2    971.9  2.859  Y
+qwen27 K5120 N17408 scale_atoms            16    598.7    500.9  1.195  Y
+qwen27 glu K5120 N17408 scale_atoms        16   3579.4    993.2  3.604  Y
+qwen27 K17408 N5120 scale_atoms             1    230.0    216.4  1.063  Y
+qwen27 glu K17408 N5120 scale_atoms         1    421.5    454.4  0.928  slow
+qwen27 K17408 N5120 scale_atoms             2    256.7    218.8  1.173  Y
+qwen27 glu K17408 N5120 scale_atoms         2    430.7    451.0  0.955  slow
+qwen27 K17408 N5120 scale_atoms             3    250.7    229.6  1.092  Y
+qwen27 glu K17408 N5120 scale_atoms         3    455.5    452.8  1.006  N
+qwen27 K17408 N5120 scale_atoms             4    255.8    225.0  1.137  Y
+qwen27 glu K17408 N5120 scale_atoms         4    472.4    464.8  1.017  N
+qwen27 K17408 N5120 scale_atoms             5    302.0    236.7  1.276  Y
+qwen27 glu K17408 N5120 scale_atoms         5   1079.4    481.2  2.243  Y
+qwen27 K17408 N5120 scale_atoms             6    308.9    241.2  1.281  Y
+qwen27 glu K17408 N5120 scale_atoms         6   1260.5    525.4  2.399  Y
+qwen27 K17408 N5120 scale_atoms             7    311.0    239.0  1.301  Y
+qwen27 glu K17408 N5120 scale_atoms         7   1451.9    571.6  2.540  Y
+qwen27 K17408 N5120 scale_atoms             8    311.3    246.7  1.262  Y
+qwen27 glu K17408 N5120 scale_atoms         8   1651.7    612.6  2.696  Y
+qwen27 K17408 N5120 scale_atoms            12    608.2    526.4  1.155  Y
+qwen27 glu K17408 N5120 scale_atoms        12   2783.3   1135.6  2.451  Y
+qwen27 K17408 N5120 scale_atoms            16    657.1    555.4  1.183  Y
+qwen27 glu K17408 N5120 scale_atoms        16   3590.3   1311.7  2.737  Y
+qwen27 K5120 N10240 scale_atoms             1    126.8    130.2  0.974  N
+qwen27 glu K5120 N10240 scale_atoms         1    249.7    256.1  0.975  N
+qwen27 K5120 N10240 scale_atoms             2    128.4    129.3  0.993  N
+qwen27 glu K5120 N10240 scale_atoms         2    255.9    258.7  0.989  N
+qwen27 K5120 N10240 scale_atoms             3    137.7    132.7  1.038  N
+qwen27 glu K5120 N10240 scale_atoms         3    282.0    266.2  1.059  Y
+qwen27 K5120 N10240 scale_atoms             4    137.4    138.1  0.995  N
+qwen27 glu K5120 N10240 scale_atoms         4    283.4    270.4  1.048  Y
+qwen27 K5120 N10240 scale_atoms             5    167.3    134.1  1.248  Y
+qwen27 glu K5120 N10240 scale_atoms         5    646.2    275.6  2.345  Y
+qwen27 K5120 N10240 scale_atoms             6    172.8    147.8  1.169  Y
+qwen27 glu K5120 N10240 scale_atoms         6    761.1    284.8  2.672  Y
+qwen27 K5120 N10240 scale_atoms             7    176.3    140.9  1.251  Y
+qwen27 glu K5120 N10240 scale_atoms         7    876.6    293.2  2.990  Y
+qwen27 K5120 N10240 scale_atoms             8    179.2    144.4  1.241  Y
+qwen27 glu K5120 N10240 scale_atoms         8    992.2    301.2  3.294  Y
+qwen27 K5120 N10240 scale_atoms            12    347.7    261.8  1.328  Y
+qwen27 glu K5120 N10240 scale_atoms        12   1654.4    604.7  2.736  Y
+qwen27 K5120 N10240 scale_atoms            16    357.4    270.9  1.320  Y
+qwen27 glu K5120 N10240 scale_atoms        16   2132.6    621.5  3.432  Y
+qwen27 K6144 N5120 scale_atoms              1     75.8     75.6  1.003  N
+qwen27 glu K6144 N5120 scale_atoms          1    149.6    149.7  0.999  N
+qwen27 K6144 N5120 scale_atoms              2     76.0     76.4  0.994  N
+qwen27 glu K6144 N5120 scale_atoms          2    154.5    152.1  1.016  Y
+qwen27 K6144 N5120 scale_atoms              3     85.7     77.5  1.106  Y
+qwen27 glu K6144 N5120 scale_atoms          3    181.7    156.2  1.163  Y
+qwen27 K6144 N5120 scale_atoms              4     87.2     78.8  1.107  Y
+qwen27 glu K6144 N5120 scale_atoms          4    185.5    161.2  1.151  Y
+qwen27 K6144 N5120 scale_atoms              5    110.5     80.4  1.375  Y
+qwen27 glu K6144 N5120 scale_atoms          5    387.6    170.3  2.277  Y
+qwen27 K6144 N5120 scale_atoms              6    113.6     82.8  1.371  Y
+qwen27 glu K6144 N5120 scale_atoms          6    456.2    177.7  2.567  Y
+qwen27 K6144 N5120 scale_atoms              7    115.5     85.4  1.353  Y
+qwen27 glu K6144 N5120 scale_atoms          7    525.5    182.8  2.875  Y
+qwen27 K6144 N5120 scale_atoms              8    117.3     88.1  1.331  Y
+qwen27 glu K6144 N5120 scale_atoms          8    594.9    183.0  3.251  Y
+qwen27 K6144 N5120 scale_atoms             12    226.7    120.8  1.877  Y
+qwen27 glu K6144 N5120 scale_atoms         12   1012.8    366.4  2.764  Y
+qwen27 K6144 N5120 scale_atoms             16    233.6    147.5  1.584  Y
+qwen27 glu K6144 N5120 scale_atoms         16   1304.5    357.9  3.645  Y
+qwen27 K5120 N12288 scale_atoms             1    151.6    151.9  0.998  slow
+qwen27 glu K5120 N12288 scale_atoms         1    291.9    299.5  0.975  slow
+qwen27 K5120 N12288 scale_atoms             2    155.8    158.0  0.986  N
+qwen27 glu K5120 N12288 scale_atoms         2    296.4    299.7  0.989  slow
+qwen27 K5120 N12288 scale_atoms             3    156.8    153.4  1.022  Y
+qwen27 glu K5120 N12288 scale_atoms         3    331.0    302.3  1.095  Y
+qwen27 K5120 N12288 scale_atoms             4    159.8    155.5  1.028  Y
+qwen27 glu K5120 N12288 scale_atoms         4    335.4    307.8  1.090  Y
+qwen27 K5120 N12288 scale_atoms             5    202.9    164.1  1.237  Y
+qwen27 glu K5120 N12288 scale_atoms         5    743.3    321.1  2.315  Y
+qwen27 K5120 N12288 scale_atoms             6    212.5    161.4  1.317  Y
+qwen27 glu K5120 N12288 scale_atoms         6    874.6    331.2  2.641  Y
+qwen27 K5120 N12288 scale_atoms             7    215.9    171.9  1.256  Y
+qwen27 glu K5120 N12288 scale_atoms         7   1006.9    340.1  2.960  Y
+qwen27 K5120 N12288 scale_atoms             8    209.4    174.3  1.201  Y
+qwen27 glu K5120 N12288 scale_atoms         8   1138.5    345.7  3.293  Y
+qwen27 K5120 N12288 scale_atoms            12    400.6    329.8  1.215  Y
+qwen27 glu K5120 N12288 scale_atoms        12   1978.1    696.1  2.842  Y
+qwen27 K5120 N12288 scale_atoms            16    414.3    343.5  1.206  Y
+qwen27 glu K5120 N12288 scale_atoms        16   2550.6    706.9  3.608  Y
+## scale atoms, unstaged form (superseded; scout xm8c-screen3-scout)
+scout K5120 N8192 scale_atoms               1    103.3    110.7  0.934  slow
+scout glu K5120 N8192 scale_atoms           1    203.6    220.3  0.924  slow
+scout K5120 N8192 scale_atoms               2    103.5    109.4  0.946  slow
+scout glu K5120 N8192 scale_atoms           2    208.9    216.4  0.965  N
+scout K5120 N8192 scale_atoms               3    111.6    113.2  0.986  N
+scout glu K5120 N8192 scale_atoms           3    237.5    233.7  1.017  Y
+scout K5120 N8192 scale_atoms               4    113.2    113.2  1.001  N
+scout glu K5120 N8192 scale_atoms           4    249.1    227.1  1.097  Y
+scout K5120 N8192 scale_atoms               5    140.6    117.5  1.196  Y
+scout glu K5120 N8192 scale_atoms           5    510.3    242.3  2.106  Y
+scout K5120 N8192 scale_atoms               6    144.2    124.9  1.155  Y
+scout glu K5120 N8192 scale_atoms           6    597.4    250.4  2.385  Y
+scout K5120 N8192 scale_atoms               7    147.7    128.0  1.154  Y
+scout glu K5120 N8192 scale_atoms           7    680.7    260.9  2.609  Y
+scout K5120 N8192 scale_atoms               8    150.1    128.9  1.165  Y
+scout glu K5120 N8192 scale_atoms           8    770.1    272.1  2.830  Y
+scout K5120 N8192 scale_atoms              12    287.6    193.7  1.485  Y
+scout glu K5120 N8192 scale_atoms          12   1315.7    534.8  2.460  Y
+scout K5120 N8192 scale_atoms              16    295.0    213.6  1.381  Y
+scout glu K5120 N8192 scale_atoms          16   1693.8    555.4  3.050  Y
+scout K8192 N5120 scale_atoms               1     99.8    106.1  0.940  slow
+scout glu K8192 N5120 scale_atoms           1    197.3    210.3  0.938  slow
+scout K8192 N5120 scale_atoms               2    101.3    111.3  0.910  slow
+scout glu K8192 N5120 scale_atoms           2    203.8    207.6  0.982  slow
+scout K8192 N5120 scale_atoms               3    109.3    110.5  0.989  N
+scout glu K8192 N5120 scale_atoms           3    243.5    215.4  1.130  Y
+scout K8192 N5120 scale_atoms               4    111.3    110.0  1.012  N
+scout glu K8192 N5120 scale_atoms           4    241.1    222.6  1.083  Y
+scout K8192 N5120 scale_atoms               5    141.9    118.2  1.201  Y
+scout glu K8192 N5120 scale_atoms           5    520.6    232.1  2.243  Y
+scout K8192 N5120 scale_atoms               6    143.3    116.9  1.226  Y
+scout glu K8192 N5120 scale_atoms           6    593.2    237.1  2.502  Y
+scout K8192 N5120 scale_atoms               7    144.7    116.4  1.243  Y
+scout glu K8192 N5120 scale_atoms           7    683.9    245.4  2.787  Y
+scout K8192 N5120 scale_atoms               8    145.3    117.5  1.237  Y
+scout glu K8192 N5120 scale_atoms           8    779.9    251.6  3.100  Y
+scout K8192 N5120 scale_atoms              12    286.4    176.7  1.621  Y
+scout glu K8192 N5120 scale_atoms          12   1317.8    508.6  2.591  Y
+scout K8192 N5120 scale_atoms              16    294.1    194.5  1.512  Y
+scout glu K8192 N5120 scale_atoms          16   1698.2    522.8  3.249  Y
+scout K5120 N5120 scale_atoms               1     63.4     66.3  0.956  slow
+scout glu K5120 N5120 scale_atoms           1    124.2    131.9  0.942  slow
+scout K5120 N5120 scale_atoms               2     63.6     68.4  0.931  N
+scout glu K5120 N5120 scale_atoms           2    129.8    133.2  0.974  slow
+scout K5120 N5120 scale_atoms               3     72.8     70.3  1.036  Y
+scout glu K5120 N5120 scale_atoms           3    155.5    137.7  1.130  Y
+scout K5120 N5120 scale_atoms               4     74.4     73.2  1.017  N
+scout glu K5120 N5120 scale_atoms           4    161.7    147.9  1.094  Y
+scout K5120 N5120 scale_atoms               5     94.9     74.2  1.279  Y
+scout glu K5120 N5120 scale_atoms           5    323.3    152.5  2.120  Y
+scout K5120 N5120 scale_atoms               6     98.1     76.4  1.284  Y
+scout glu K5120 N5120 scale_atoms           6    380.2    160.5  2.370  Y
+scout K5120 N5120 scale_atoms               7     99.8     80.3  1.244  Y
+scout glu K5120 N5120 scale_atoms           7    438.0    168.6  2.598  Y
+scout K5120 N5120 scale_atoms               8    101.6     83.2  1.221  Y
+scout glu K5120 N5120 scale_atoms           8    495.3    176.2  2.811  Y
+scout K5120 N5120 scale_atoms              12    193.1    122.0  1.583  Y
+scout glu K5120 N5120 scale_atoms          12    844.3    316.6  2.667  Y
+scout K5120 N5120 scale_atoms              16    200.2    135.6  1.476  Y
+scout glu K5120 N5120 scale_atoms          16   1086.7    321.9  3.376  Y
+scout K5120 N1024 scale_atoms               1     10.2     11.4  0.896  slow
+scout glu K5120 N1024 scale_atoms           1     16.4     20.9  0.787  slow
+scout K5120 N1024 scale_atoms               2     12.0     11.2  1.072  Y
+scout glu K5120 N1024 scale_atoms           2     18.3     17.7  1.030  Y
+scout K5120 N1024 scale_atoms               3     14.9     13.7  1.087  Y
+scout glu K5120 N1024 scale_atoms           3     24.9     20.2  1.231  Y
+scout K5120 N1024 scale_atoms               4     14.9     14.2  1.050  Y
+scout glu K5120 N1024 scale_atoms           4     25.4     22.4  1.135  Y
+scout K5120 N1024 scale_atoms               5     25.0     14.1  1.781  Y
+scout glu K5120 N1024 scale_atoms           5     91.3     25.1  3.633  Y
+scout K5120 N1024 scale_atoms               6     25.7     15.8  1.634  Y
+scout glu K5120 N1024 scale_atoms           6    107.5     26.9  3.998  Y
+scout K5120 N1024 scale_atoms               7     25.8     17.0  1.512  Y
+scout glu K5120 N1024 scale_atoms           7    123.9     29.4  4.210  Y
+scout K5120 N1024 scale_atoms               8     25.6     17.3  1.484  Y
+scout glu K5120 N1024 scale_atoms           8    140.7     33.0  4.271  Y
+scout K5120 N1024 scale_atoms              12     48.1     29.1  1.651  Y
+scout glu K5120 N1024 scale_atoms          12    181.2     51.0  3.553  Y
+scout K5120 N1024 scale_atoms              16     48.6     32.5  1.494  Y
+scout glu K5120 N1024 scale_atoms          16    235.9     63.3  3.728  Y
+## max relative RMS against the F32 production outputs (int8 activations), per job
+screen2 max rel rms 0.00565395
+screen3-scout max rel rms 0.00558774123
+screen3-qwen27 max rel rms 0.00545687955
+screen4-llama70 max rel rms 0.00566486131
+screen4-qwen27 max rel rms 0.00545687955
