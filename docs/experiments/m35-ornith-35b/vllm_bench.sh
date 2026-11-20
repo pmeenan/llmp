@@ -7,7 +7,7 @@
 # vLLM's completions API takes token-ID prompts and `return_tokens_as_token_ids`, so bench.py's
 # `llmp` client speaks to it unchanged.
 #
-#   vllm_bench.sh bf16|nvfp4 OUT -- BENCH_ARGS...
+#   vllm_bench.sh bf16|nvfp4 OUT -- BENCH_ARGS...   (F2_VLLM_SEQS, F2_VLLM_BATCH_ARGS: see the end)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
@@ -29,7 +29,7 @@ sudo -n docker run -d --name "$name" --read-only --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e VLLM_CACHE_ROOT=/tmp/vllm -e PYTHONDONTWRITEBYTECODE=1 \
   -v "/mnt/llm/checkpoints/hf/$ckpt:/ckpt:ro" "$image" \
   vllm serve /ckpt --served-model-name ornith --host 127.0.0.1 --port "$port" --max-model-len 16384 \
-  --gpu-memory-utilization "$util" --max-num-seqs 1 --no-enable-prefix-caching \
+  --gpu-memory-utilization "$util" --max-num-seqs "${F2_VLLM_SEQS:-1}" --no-enable-prefix-caching \
   --generation-config vllm --kv-cache-dtype bfloat16 --limit-mm-per-prompt '{"image":0,"video":0}'
 for _ in $(seq 240); do
   curl -sf "http://127.0.0.1:$port/v1/models" > /dev/null && break
@@ -37,3 +37,8 @@ for _ in $(seq 240); do
   sleep 5
 done
 python3 "$here/bench.py" "$@" --model ornith --api llmp --base "http://127.0.0.1:$port" --out "$out/bench.json"
+# F2_VLLM_SEQS and F2_VLLM_BATCH_ARGS (NV4P-ORN): a second bench.py run on the same server, e.g. the C1/C2/C4 batch cells.
+if [[ -n "${F2_VLLM_BATCH_ARGS:-}" ]]; then
+  # shellcheck disable=SC2086
+  python3 "$here/bench.py" $F2_VLLM_BATCH_ARGS --model ornith --api llmp --base "http://127.0.0.1:$port" --out "$out/bench-batch.json"
+fi

@@ -1,0 +1,32 @@
+{
+ "slice": "NV4P-ORN (M3.5): Ornith 1.5 35B-A3B NVFP4 (ModelOpt MIXED_PRECISION) re-import on main 0ad8b5a3",
+ "written": "2026-11-20, before the new import is scored or timed; the old arm is imported with the pre-NV4P tree before its first run",
+ "why_the_old_arm_is_rebuilt": "the 2026-11-05 artifact 24c01b82... is not in either Spark's store (reseal 2026-11-17 and later cleanups removed it) and F2's data directory, ids and dumps are gone. The old arm is a fresh import of the same checkpoint with main e4369103 (the commit before NV4P 007deacb: W8A16 FP8 layers, checkpoint-encoded BF16 norm scales), both arms run on the one runtime build of main 0ad8b5a3.",
+ "arms": {
+  "old": "llmp import of ornith-ai/Ornith-1.5-35B-A3B-NVFP4@94e431d9 with refbuild 6cc4cd16dce430db (main e4369103)",
+  "new": "the same import with this tree (main 0ad8b5a3: fp8_inputs declared, f32_read norm widening)",
+  "runtime": "this tree's spark-native build (main 0ad8b5a3) for both arms"
+ },
+ "quality": {
+  "truth": "transformers 5.22.1 BF16 of ornith-ai/Ornith-1.5-35B-A3B@10fbf86f, regenerated (gate2.sh hf) on prompts-short.json made from the NVFP4 checkpoint's HF tokenizer (F2's llama.cpp ids were deleted); 1,023 targets",
+  "bounds_file": "../m35-ornith-35b/bounds-short-nvfp4-quality.json (F2q, written 2026-11-05 from vLLM NVFP4's own distance to the truth plus its self-variance, never rewritten): hard <= 151, mean |dNLL| <= 0.529, |PPL change| <= 4.77%",
+  "agreement_context": "vLLM v0.33.0 NVFP4 (--kv-cache-dtype bfloat16) dumps at max-num-batched-tokens 256/512/1024 regenerated on the same prompts and scored with bounds-short-nvfp4-v3.json (hard <= 65, mean <= 0.27, PPL <= 1.7): recorded and compared with F2's 85/73/70 hard for the W8A16 artifact. Not a gate (rule 11: agreement is not quality); a W8A8 arm is expected to sit closer than W8A16 because vLLM applies the checkpoint's static FP8 input scales.",
+  "controls": "the old arm scored the same way on the same build; the vLLM dumps' own distance to the truth is reported as in F2q",
+  "depth": "not gated: no BF16 or vLLM depth dumps exist; open since F2",
+  "regression_rule": "the new artifact must be inside the F2q bounds; its hard-mismatch count against the truth should not exceed the old arm's by more than the old arm's run-to-run spread (the runs are deterministic, so by more than 10%)"
+ },
+ "speed": {
+  "protocol": "spark-b, spark-job --gpu, 3 rounds alternated new/old, page cache dropped per arm; speed.sh as NV4P-GLIM: 8K prefill (bench.py speed --depths 8192 --repeats 3, median of repeats 2-3 a round, 1 slot, context 40,960) and C1/C2/C4 (12 slots, context 4,096, 1,024-ID prompts)",
+  "prefill_new_vs_old": ">= 1.05x with disjoint ranges for a speed-only change; below that the new import is no faster and the finding is recorded (the artifact is still kept if no cell is slower, as it is the current main's format)",
+  "decode_cells": "no cell slower: each new median >= old min less old range (max - min)",
+  "vllm": "vLLM v0.33.0 NVFP4, --kv-cache-dtype bfloat16, vllm_bench.sh nvfp4: 8K prefill and decode at C1 (max-num-seqs 1, so C2/C4 are not defined for it in F2's harness; recorded as not measured unless a batched server is run). D-085 band: within 1.10x of vLLM; F2 recorded 7,424 tok/s prefill (native 4,624, 1.61x slower), decode 74.7 (parity)."
+ },
+ "profile": "if prefill stays outside the D-085 band of vLLM: counters only (nsys kernel times by name for one 8K chunk, spark-job --gpu, one run) to say where the time goes; a fix lands only if the cause is small and within import or components, otherwise the numbers and the cause go to plan.md Ornith/F2 and CP",
+ "decision_tree": {
+  "quality inside the F2q bounds, no decode cell slower, prefill >= 1.05x disjoint": "new import stays in the shared store (spark-b; spark gets it as a copy by import), old deleted; docs, plan, CHANGELOG",
+  "quality inside, no cell slower, prefill < 1.05x": "same, recorded as no prefill gain",
+  "a decode cell slower than its bound": "kernel/plan diff by counters first (the GLIM addendum's method); if generic and small fix, else record and keep the old import's format on neither: the artifact is not replaced",
+  "quality outside a bound": "report; the opt-out `fp8_activation_encoding = \"bf16\"` arm on the new bytes is run to separate W8A8 from the import; no bound is loosened",
+  "old arm outside a bound": "gate not comparable: report, stop"
+ }
+}

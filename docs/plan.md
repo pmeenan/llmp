@@ -719,8 +719,8 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **CP** carried-perf slice: safetensors MXFP4 experts relayout at import to
       GGML's block layout (gpt-oss BF16 vs vLLM prefill -61% to -65%, decode
       -10%); BF16 norms and router bias widened at import if measured; NVFP4
-      attention projections on `fp8_scaled.split` (Ornith/Muse prefill -36% to
-      -66% vs vLLM); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse; D2f-1d: 0.93x of ExLlamaV3 at 8K); a serving-level
+      attention projections on `fp8_scaled.split` (Ornith prefill closed by NV4P-ORN:
+      -6.5% vs vLLM, was -36%; Muse's -66% not re-measured here); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse; D2f-1d: 0.93x of ExLlamaV3 at 8K); a serving-level
       ExLlamaV3 comparison (`exl3_speed.py` is a one-prompt harness).
 - [ ] **F4 follow-ups**: ~~sinks operand on `fused.owner_attention` and
       `ggml.flash_attn_ext.owners*` (+2.2 ms a C4 step)~~ *done (F4a,
@@ -1088,8 +1088,12 @@ D1, D2 and T9 landed; details in the audit above):
       *fill1:* trailing key on `DeepSeek2Mapping` (F5's refusal did not reproduce;
       `GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk`); MLA latent q8_0 KV
       refuses at configuration. Open: router-id export, archives, q8_0 KV itself.
-- [ ] **Ornith/F2**: NVFP4 not qualified (optional per-alias W8A8 FP8 mode);
-      MTP head (blk.40) not imported (P2d); C1-C12, swap and long context unrun.
+- [ ] **Ornith/F2**: NVFP4 qualified on quality (F2q) and re-imported with W8A8 and F32 norms
+      (NV4P-ORN, 2026-11-20): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
+      against 7,507 tok/s); against the BF16 truth W8A8 is farther than W8A16 (98 against 81 hard,
+      PPL +3.26% against +1.65%; both inside F2q's bounds), and vLLM agreement still fails (71/79/84
+      hard against 65); decode C1/C2/C4 are 0.89x/0.84x/0.72x of vLLM's (slot-count overhead: the 12-slot
+      C1 cell is 11% under the 1-slot decode). Open: those decode cells, the depth set; MTP head (blk.40) not imported (P2d); C1-C12, swap and long context unrun.
 - [ ] **Muse/F3 leftovers**: the transformers dialect cannot type a prefixed
       layer-type key (`text_config.layer_types`; `source_mapping.cc`); Muse
       NVFP4/EXL3 C1-C12, swap, long context unrun. *fill1:* the dialect reads
