@@ -1834,6 +1834,31 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         0.870 of vLLM; main's FP8 truth distance drift since F17 (not this slice's; worth a bisect).
         Fixed (q38fused-sm86, RE-082): on sm_86 ptxas contracts GGML's one-float4 rms_norm scale into a
         multiply-add where sm_121a adds eps separately; `RmsNormScale` now follows the target's contraction.
+        *GDNP3 (2026-11-20, same report, part 4):* round-2 planner fusion `gdn_chunk_gate` puts the
+        gated output norm (RMS norm, weight, sigmoid/SiLU of z) in `llmp.gdn.chunk`'s epilogue (sum of
+        squares from the accumulators; F32 or BF16 z; the BF16 z's L2 prefetch screened 1.16x -> 1.32x), and
+        round-0 `gdn_gate_products` makes the alpha/beta products and their gates one kernel
+        (`llmp.gdn.gate_products`); both GB10 only, from 1,024 rows (below it the norm-gate's ranges overlap
+        and the products lose). Gated chunk against FP64 NMSE <= 2e-10; operator 1.16-1.25x over chunk +
+        norm-gate (disjoint, worst pair >= 1.11 from 1,024 rows), gate products 1.25-1.73x; census FP8 8K
+        chunk + norm-gate 289.8 -> 239.9 ms, EXL3 4.0 289.0 -> 241.5 and F16 converts + GEMMs + gates 146.2 ->
+        59.0 ms (2.48x, so F16 stays selected). 8K prefill FP8 1.013x, EXL3 4.0 1.016x, disjoint ranges, a paper
+        cut by the operators; decode within main's ranges. Quality: EXL3 4.0 all four cells pass; FP8
+        depth |PPL delta| 0.267 failed prereg-4's bound (0.163) with BF16 gate products on (the chunk-4,096
+        supplement is closer to the truth than main's, 0.160 against 0.314), so BF16 weights are declined by
+        default (`AcceptsGdnGateProducts`); the final tree's chunk-4,096 depth cells (where the fusions run) pass on FP8
+        (0.135 PPL against main's 0.314) and EXL3 4.0; shorts and chunk 512 are bit for bit main's.
+        Scope: the gated norm fires only where one owner is alone in the wave (gdn.cc concatenates several
+        owners before the norm, so batched prefill waves get no gain) and `GdnChunkGateMatch` declines when
+        a `kPrepare` reads the norm through reshapes (Q8_1 and similar keep the unfused norm); both fusions
+        select on the wave's total rows, so a request's arithmetic depends on wave composition (reproducible
+        at a fixed one; slice XLEAK fixes composition dependence in general: Open item in the report). F16
+        gate products re-screened against GGML's own F16 path: 2.09-2.85x at 1,024-8,192 rows, threshold
+        unchanged. Preregistered bisection (prereg-4) not done; the chunk-4,096 cells are the substitute
+        evidence (report, "Preregistration deviations").
+        Open: BF16 gate products (FP8, BF16 checkpoints) need a new prereg that takes main's own chunk arms as
+        the variance, then a re-gate; screen `gdn_chunk`, `gdn_chunk_gate` and `gdn_gate_products` on sm_86
+        (probe: products 1.88x at 4,096 rows).
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

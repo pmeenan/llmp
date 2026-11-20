@@ -383,6 +383,11 @@ LLMP_FUSED(kGdnStep, "gdn_step", sizeof(GdnStepParams), 6, 7, InferFused, Valida
 // H, T, 1].
 LLMP_FUSED(kGdnGates, "gdn_gates", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeGdnGates, kDecomposition, 0, -1, -1)
+// (x [K, T], alpha_w [K, H], beta_w [K, H], dt_bias [H], a [H]): the alpha
+// and beta products of x, then kGdnGates over them (GDNP3): the decay's log
+// and sigmoid(beta), each [1, H, T, 1].
+LLMP_FUSED(kGdnGateProducts, "gdn_gate_products", 0, 5, 5, InferFused, ValidateNone, kFixed,
+           kWhole, true, DecomposeGdnGateProducts, kDecomposition, 0, -1, -1)
 // (rows [C, O · n], w [K, C], idx [1], hist_0 .. hist_{O-1} [(K - 1) · C]):
 // GdnOwnersConvParams: an owner cohort's convolutions, owner o's rows the
 // columns o · n .. o · n + n - 1: [C, O · n], each owner's columns its
@@ -405,8 +410,10 @@ LLMP_FUSED(kGdnOwnersStep, "gdn_owners_step", sizeof(GdnOwnersStepParams), 5, 11
 // and kGatedDeltaNet over its q (channels 0 ..), k (k_heads · head ..) and v
 // (2 · k_heads · head .., H heads of `head`), key head h / (H / k_heads) or h
 // % k_heads read by value head h: its two outputs, the attention [d, H, T,
-// 1] and the new state [d, d, H, 1].
-LLMP_FUSED(kGdnChunk, "gdn_chunk", sizeof(GdnChunkParams), 6, 6, InferFused, ValidateGdnChunk,
+// 1] and the new state [d, d, H, 1]. Gated (GdnChunkParams::gate; z [d, H,
+// T, 1] and the norm weight [d] after the state): the attention's place
+// holds kNormGate(attention, weight, z).
+LLMP_FUSED(kGdnChunk, "gdn_chunk", sizeof(GdnChunkParams), 6, 8, InferFused, ValidateGdnChunk,
            kFixed, kWhole, true, DecomposeGdnChunk, kDecomposition, 0, -1, -1)
 // (attn [d · H, T], q [2 · d · H, T]): HeadGateParams: attn times
 // sigmoid of each head's gate (q's second d of each head's 2 · d).

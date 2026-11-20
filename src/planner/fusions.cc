@@ -1283,13 +1283,15 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{anchor, 0}}, std::move(emit));
 }
 
-// gdn_gates: a verify's gates (the decay's log and beta) as llmp.gdn.gates
-// over the alpha and beta products, at beta's place.
-std::optional<Match> GdnGatesMatch(const MatchContext& c, NodeId anchor) {
-  if (c.shape() == nullptr || c.shape()->phase != Phase::kVerify) {
-    return std::nullopt;
-  }
-  // alpha's chain: reshape, add dt_bias, softplus, times A, reshape.
+// A Gated DeltaNet layer's gates chain at its alpha add (components/gdn.cc
+// Emit): alpha's product reshaped, plus dt_bias, softplus, times A,
+// reshaped; and beta's, the next sigmoid of a reshaped product of the same
+// input.
+struct GatesChain {
+  NodeId alpha, ra, sp, ma, rg, beta, rb, sb;
+  TensorId dt, a;
+};
+std::optional<GatesChain> ParseGates(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kAdd) || c.taken(anchor)) {
     return std::nullopt;
   }
@@ -1314,11 +1316,7 @@ std::optional<Match> GdnGatesMatch(const MatchContext& c, NodeId anchor) {
   if (!rg) {
     return std::nullopt;
   }
-  // beta's: the next sigmoid of a reshaped product of the same input.
   const TensorId x = c.node(alpha).src[1];
-  NodeId sb{};
-  NodeId rb{};
-  NodeId beta{};
   for (const NodeId r : c.readers(x)) {
     if (r == alpha || !Is(c, r, Op::kMatMul)) {
       continue;
@@ -1327,48 +1325,102 @@ std::optional<Match> GdnGatesMatch(const MatchContext& c, NodeId anchor) {
     const auto s = rr ? Only(c, c.node(*rr).out[0]) : std::nullopt;
     if (s && IsUnary(c, *s, ir::UnaryFn::kSigmoid) &&
         c.tensor(c.node(*rr).out[0]).ne(1) == c.tensor(c.node(*rg).out[0]).ne(1) && *s > *rg) {
-      beta = r;
-      rb = *rr;
-      sb = *s;
-      break;
+      return GatesChain{.alpha = alpha,
+                        .ra = ra,
+                        .sp = *sp,
+                        .ma = *ma,
+                        .rg = *rg,
+                        .beta = r,
+                        .rb = *rr,
+                        .sb = *s,
+                        .dt = ad.src[1],
+                        .a = c.node(*ma).src[1]};
     }
   }
-  if (!sb.valid()) {
+  return std::nullopt;
+}
+
+// gdn_gates: a verify's gates (the decay's log and beta) as llmp.gdn.gates
+// over the alpha and beta products, at beta's place.
+std::optional<Match> GdnGatesMatch(const MatchContext& c, NodeId anchor) {
+  if (c.shape() == nullptr || c.shape()->phase != Phase::kVerify) {
     return std::nullopt;
   }
+  const auto chain = ParseGates(c, anchor);
+  if (!chain) return std::nullopt;
+  const GatesChain g0 = *chain;
   Building b(c);
-  if (!b.Add({ra, anchor, *sp, *ma, *rg, rb, sb})) {
+  if (!b.Add({g0.ra, anchor, g0.sp, g0.ma, g0.rg, g0.rb, g0.sb})) {
     return std::nullopt;
   }
-  const TensorId gate = c.node(*rg).out[0];
-  const TensorId bout = c.node(sb).out[0];
+  const TensorId gate = c.node(g0.rg).out[0];
+  const TensorId bout = c.node(g0.sb).out[0];
   for (const NodeId r : c.readers(gate)) {
-    if (r < sb) return std::nullopt;
+    if (r < g0.sb) return std::nullopt;
   }
   const std::array<TensorId, 2> outs = {gate, bout};
   if (!b.Closed(outs)) {
     return std::nullopt;
   }
-  const TensorId dt = ad.src[1];
-  const TensorId a = c.node(*ma).src[1];
-  const std::array<TensorId, 4> s = {c.node(alpha).out[0], c.node(beta).out[0], dt, a};
+  const std::array<TensorId, 4> s = {c.node(g0.alpha).out[0], c.node(g0.beta).out[0], g0.dt, g0.a};
   const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(gate), &c.tensor(bout)};
   if (!Has(c, ir::Fused(FusedKind::kGdnGates), Descs(c, s), o, {})) {
     return std::nullopt;
   }
-  const NodeId alpha_n = alpha;
-  const NodeId beta_n = beta;
-  const NodeId rg_n = *rg;
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
-    ContextOf(r, g.node(sb));
-    const std::array<TensorId, 4> src = {r.Map(g.node(alpha_n).out[0]),
-                                         r.Map(g.node(beta_n).out[0]), r.Map(dt), r.Map(a)};
+    ContextOf(r, g.node(g0.sb));
+    const std::array<TensorId, 4> src = {r.Map(g.node(g0.alpha).out[0]),
+                                         r.Map(g.node(g0.beta).out[0]), r.Map(g0.dt), r.Map(g0.a)};
     const ir::Outputs outs = r.builder().Fused(FusedKind::kGdnGates, src);
-    r.Set(g.node(rg_n).out[0], outs[0]);
-    r.Set(g.node(sb).out[0], outs[1]);
+    r.Set(g.node(g0.rg).out[0], outs[0]);
+    r.Set(g.node(g0.sb).out[0], outs[1]);
   };
-  return b.Finish({{sb, 0}}, std::move(emit));
+  return b.Finish({{g0.sb, 0}}, std::move(emit));
+}
+
+// gdn_gate_products (GDNP3): the gates chain with both of its products (of
+// one input, 16-bit weights, read by nothing else) as one
+// llmp.gdn.gate_products at beta's place, in any phase its capability takes
+// (the rows it measured a win from); elsewhere gdn_gates (a verify) or the
+// products and the elementwise chain stay.
+std::optional<Match> GdnGateProductsMatch(const MatchContext& c, NodeId anchor) {
+  const auto chain = ParseGates(c, anchor);
+  if (!chain) return std::nullopt;
+  const GatesChain g0 = *chain;
+  const ir::Node& an = c.node(g0.alpha);
+  const ir::Node& bn = c.node(g0.beta);
+  if (an.nsrc != 2 || bn.nsrc != 2 || an.src[1] != bn.src[1] || !Parameter(c, an.src[0]) ||
+      !Parameter(c, bn.src[0]) || Only(c, bn.out[0]) != std::optional<NodeId>{g0.rb})
+    return std::nullopt;
+  Building b(c);
+  if (!b.Add({g0.alpha, g0.ra, anchor, g0.sp, g0.ma, g0.rg, g0.beta, g0.rb, g0.sb})) {
+    return std::nullopt;
+  }
+  const TensorId gate = c.node(g0.rg).out[0];
+  const TensorId bout = c.node(g0.sb).out[0];
+  for (const NodeId r : c.readers(gate)) {
+    if (r < g0.sb) return std::nullopt;
+  }
+  const std::array<TensorId, 2> outs = {gate, bout};
+  if (!b.Closed(outs)) {
+    return std::nullopt;
+  }
+  const std::array<TensorId, 5> s = {an.src[1], an.src[0], bn.src[0], g0.dt, g0.a};
+  const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(gate), &c.tensor(bout)};
+  if (!Has(c, ir::Fused(FusedKind::kGdnGateProducts), Descs(c, s), o, {})) {
+    return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(g0.sb));
+    const std::array<TensorId, 5> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3]),
+                                         r.Map(s[4])};
+    const ir::Outputs made = r.builder().Fused(FusedKind::kGdnGateProducts, src);
+    r.Set(g.node(g0.rg).out[0], made[0]);
+    r.Set(g.node(g0.sb).out[0], made[1]);
+  };
+  return b.Finish({{g0.sb, 0}}, std::move(emit));
 }
 
 // gdn_step: an owner's recurrence and its state's store (or a verify's
@@ -1919,6 +1971,93 @@ std::optional<Match> GdnChunkMatch(const MatchContext& c, NodeId anchor) {
     r.Set(sn.out[0], bb.CacheStore(r.Map(history), next, r.Map(sn.src[2])));
   };
   return b.Finish({{gd, 0}}, std::move(emit));
+}
+
+// gdn_chunk_gate (GDNP3): one owner's prefill recurrence (kGdnChunk, gdn_chunk's)
+// whose attention only its gated output norm (kNormGate, gdn_norm_gate's)
+// reads, as the gated kGdnChunk at the norm: the norm in the recurrence's
+// epilogue, the attention never written. The chunk's tail between them
+// (the history's update and store, the state's reshape and store, and
+// whatever reads them) moves after it; Finish refuses an intervening read
+// or write of what they touch. Not where the norm writes MXFP8 rows for
+// its product's preparation (llmp.gdn.norm_gate's own fold).
+std::optional<Match> GdnChunkGateMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kNormGate) || c.taken(anchor))
+    return std::nullopt;
+  const ir::Node& an = c.node(anchor);
+  if (an.nsrc != 3 || an.nout != 1) return std::nullopt;
+  const TensorId o = an.src[0];
+  const NodeId chn = Made(c, o);
+  if (!chn.valid() || chn >= anchor || c.node(chn).key != ir::Fused(FusedKind::kGdnChunk) ||
+      c.taken(chn))
+    return std::nullopt;
+  const ir::Node& ch = c.node(chn);
+  auto params = ch.Params<ir::GdnChunkParams>();
+  if (params.gate != 0 || ch.nsrc != 6 || ch.nout != 2 || ch.out[0] != o ||
+      Only(c, o) != std::optional<NodeId>{anchor})
+    return std::nullopt;
+  const auto np = an.Params<ir::NormGateParams>();
+  if (np.gate != ir::NormGateFn::kSigmoid && np.gate != ir::NormGateFn::kSilu) return std::nullopt;
+  // Folded into an MXFP8 rows preparation (lower.cc): keep llmp.gdn.norm_gate.
+  {
+    TensorId t = an.out[0];
+    for (int depth = 0; depth < 8; ++depth) {
+      const auto r = Only(c, t);
+      if (!r) break;
+      const ir::Node& rn = c.node(*r);
+      if (rn.key == Prim(Op::kPrepare)) return std::nullopt;
+      if (rn.key != Prim(Op::kReshape)) break;
+      t = rn.out[0];
+    }
+  }
+  Building b(c);
+  if (!b.Add({chn, anchor})) return std::nullopt;
+  // The tail: every node between them reading what the chunk or the tail
+  // made, and the history's update of the chunk's rows (and its readers).
+  std::set<TensorId> made{ch.out[1]};
+  std::vector<NodeId> tail;
+  for (std::uint32_t k = chn.v + 1; k < anchor.v; ++k) {
+    const NodeId id{k};
+    const ir::Node& n = c.node(id);
+    bool joins = n.key == ir::Fused(FusedKind::kGdnHistory) && n.nsrc >= 1 && n.src[0] == ch.src[0];
+    for (const TensorId s : n.sources()) joins = joins || (s.valid() && made.contains(s));
+    if (!joins) continue;
+    if (!b.Add(id)) return std::nullopt;
+    tail.push_back(id);
+    for (const TensorId t : n.outputs()) made.insert(t);
+  }
+  // What leaves: the gated output, and what the tail's last nodes made
+  // (stores' results) for readers after the norm.
+  std::vector<TensorId> outs{an.out[0]};
+  for (const NodeId id : tail) {
+    for (const TensorId t : c.node(id).outputs()) {
+      for (const NodeId r : c.readers(t)) {
+        if (r < anchor && !b.Has(r)) return std::nullopt;
+      }
+      outs.push_back(t);
+    }
+  }
+  if (!b.Closed(outs)) return std::nullopt;
+  params.gate = np.gate == ir::NormGateFn::kSilu ? 2 : 1;
+  params.norm_eps = np.eps;
+  const std::array<TensorId, 8> s{ch.src[0], ch.src[1], ch.src[2], ch.src[3],
+                                  ch.src[4], ch.src[5], an.src[2], an.src[1]};
+  {
+    const std::array<const ir::TensorDesc*, 2> od = {&c.tensor(an.out[0]), &c.tensor(ch.out[1])};
+    if (!Has(c, ir::Fused(FusedKind::kGdnChunk), Descs(c, s), od, ir::ToBytes(params)))
+      return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(chn));
+    std::array<TensorId, 8> src{};
+    for (std::size_t i = 0; i < s.size(); ++i) src[i] = r.Map(s[i]);
+    const ir::Outputs out = r.builder().Fused(FusedKind::kGdnChunk, src, params);
+    r.Set(gr.node(anchor).out[0], out[0]);
+    r.Set(gr.node(chn).out[1], out[1]);
+    for (const NodeId id : tail) r.Copy(gr.node(id));
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
 }
 
 // gdn_norm_gate: the gated output norm (each head's RMS norm times the

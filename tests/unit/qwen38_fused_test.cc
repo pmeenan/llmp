@@ -1327,6 +1327,50 @@ TEST_F(Qwen38FusedTest, GdnChunkIsTheConvolutionAndChunkedRecurrence) {
     EXPECT_LE(state_nmse, 2e-10) << what << " (state)";
     std::cout << what << ": NMSE attention " << attn_nmse << ", state " << state_nmse
               << " against FP64\n";
+    // GDNP3: the gated output norm in the epilogue (each head's RMS norm
+    // times the weight and sigmoid(z) or SiLU(z), F32 or BF16 z), against
+    // FP64's of the FP64 attention within the same bound; the state is the
+    // ungated node's bit for bit.
+    for (const auto [zbf16, silu] : {std::pair{false, false}, std::pair{true, true}}) {
+      std::vector<float> zf = Normal(247 + n(tokens), attn_size);
+      std::vector<std::uint16_t> z16;
+      if (zbf16) {
+        z16.resize(zf.size());
+        for (std::size_t i = 0; i < zf.size(); ++i) {
+          z16[i] = Bf16Bits(zf[i]);
+          zf[i] = FromBf16(z16[i]);
+        }
+      }
+      const std::vector<float> nw = Normal(248, n(kS), 0.3f, 1.0f);
+      ggml_tensor* tz =
+          zbf16 ? Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_BF16, kS, kHv, tokens), z16)
+                : Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kS, kHv, tokens), zf);
+      ggml_tensor* tn = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kS), nw);
+      ggml_tensor* gated =
+          kg::GdnChunk(c(), x, th, tw, tg, tb, ts, kHk, grouped, eps, l2,
+                       kg::GdnChunkGate{.z = tz, .w = tn, .fn = silu ? 2 : 1, .eps = kEps});
+      TensorArena::Bind(gated, Allocate(ggml_nbytes(gated)));
+      ASSERT_TRUE(kg::CheckGdnChunk(gated).has_value());
+      ASSERT_TRUE(kg::RunGdnChunk(launch(), gated).has_value());
+      const auto gg = Download(gated);
+      std::vector<double> wg(attn_size);
+      for (std::size_t r = 0; r < attn_size / n(kS); ++r) {
+        double ss = 0.0;
+        for (std::size_t i = 0; i < n(kS); ++i) ss += want[(r * n(kS)) + i] * want[(r * n(kS)) + i];
+        const double inv = 1.0 / std::sqrt((ss / kS) + kEps);
+        for (std::size_t i = 0; i < n(kS); ++i) {
+          const double zz = zf[(r * n(kS)) + i];
+          const double gate = silu ? zz / (1.0 + std::exp(-zz)) : 1.0 / (1.0 + std::exp(-zz));
+          wg[(r * n(kS)) + i] = want[(r * n(kS)) + i] * inv * nw[i] * gate;
+        }
+      }
+      const double gated_nmse = Nmse(at(gg, 0, attn_size), wg);
+      EXPECT_LE(gated_nmse, 2e-10) << what << (silu ? " SiLU" : " sigmoid") << " gated";
+      ExpectSame(at(gg, attn_size, gg.size()), at(got, attn_size, got.size()),
+                 what + " gated state");
+      std::cout << what << (zbf16 ? " BF16 z" : " F32 z") << (silu ? " SiLU" : " sigmoid")
+                << ": NMSE gated " << gated_nmse << " against FP64\n";
+    }
     if (grouped) continue;
     // The unfused pair over the same operands, tiled.
     ggml_tensor* conv_node = kg::GdnConv(c(), x, th, tw, 2 * kHk * kS, kS, eps, l2);
@@ -1346,6 +1390,80 @@ TEST_F(Qwen38FusedTest, GdnChunkIsTheConvolutionAndChunkedRecurrence) {
     ASSERT_TRUE(kg::RunGdnConv(launch(), conv_node).has_value());
     ASSERT_TRUE(kg::RunGatedDeltaNetChunked(launch(), chunked).has_value());
     ExpectSame(got, Download(chunked), what + " against the unfused pair");
+  }
+}
+
+// llmp.gdn.gate_products (GDNP3): the alpha and beta products of one input
+// and llmp.gdn.gates' epilogue, at Qwen3.8-27B's shape (5,120 deep, 48
+// heads), for BF16 weights (the FP8 checkpoint's; x rounded to BF16, as the
+// BF16 product's conversion) and F16 (EXL3's; x rounded to F16, as GGML's
+// F16 product), F32 and BF16 dt_bias, whole and partial 32-row tiles:
+// against FP64 over the same rounded operands within F32 accumulation's
+// bound (NMSE 1e-10).
+TEST_F(Qwen38FusedTest, GdnGateProductsAreTheProductsAndTheirGates) {
+  constexpr std::int64_t kK = 5120;
+  constexpr std::int64_t kH = 48;
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const auto [tokens, f16, bf16_dt] : {std::tuple<std::int64_t, bool, bool>{64, false, false},
+                                            {77, true, true},
+                                            {300, false, true},
+                                            {1000, true, false}}) {
+    std::vector<float> x = Normal(301 + n(tokens), n(kK * tokens));
+    std::vector<float> wa = Normal(302, n(kK * kH), 0.02f);
+    std::vector<float> wb = Normal(303, n(kK * kH), 0.02f);
+    std::vector<float> dt = Normal(304, n(kH), 1.0f);
+    const std::vector<float> a = Normal(305, n(kH), 0.5f, -1.0f);
+    const auto round16 = [&](std::vector<float>& v, std::vector<std::uint16_t>& bits, bool half) {
+      bits.resize(v.size());
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        bits[i] = half ? ggml_fp32_to_fp16(v[i]) : Bf16Bits(v[i]);
+        v[i] = half ? ggml_fp16_to_fp32(bits[i]) : FromBf16(bits[i]);
+      }
+    };
+    std::vector<std::uint16_t> wa16, wb16, dt16, x16;
+    round16(wa, wa16, f16);
+    round16(wb, wb16, f16);
+    std::vector<float> xr = x;
+    round16(xr, x16, f16);  // the kernel's rounding of x, for the reference
+    if (bf16_dt) round16(dt, dt16, false);
+    const ggml_type wt = f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    ggml_tensor* tx = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, tokens), x);
+    ggml_tensor* ta = Leaf(ggml_new_tensor_2d(c(), wt, kK, kH), wa16);
+    ggml_tensor* tb = Leaf(ggml_new_tensor_2d(c(), wt, kK, kH), wb16);
+    ggml_tensor* tdt = bf16_dt ? Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_BF16, kH), dt16)
+                               : Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kH), dt);
+    ggml_tensor* tsa = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kH), a);
+    ggml_tensor* node = kg::GdnGateProducts(c(), tx, ta, tb, tdt, tsa);
+    TensorArena::Bind(node, Allocate(ggml_nbytes(node)));
+    ASSERT_TRUE(kg::CheckGdnGateProducts(node).has_value());
+    ASSERT_TRUE(kg::RunGdnGateProducts(launch(), node).has_value());
+    const auto got = Download(node);
+    std::vector<double> want(got.size());
+    const std::size_t plane = n(kH * tokens);
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      for (std::int64_t h = 0; h < kH; ++h) {
+        double sa = 0.0, sb = 0.0;
+        for (std::int64_t k = 0; k < kK; ++k) {
+          const double xv = xr[n((t * kK) + k)];
+          sa += xv * wa[n((h * kK) + k)];
+          sb += xv * wb[n((h * kK) + k)];
+        }
+        const double z = sa + dt[n(h)];
+        const double sp = z > 20.0 ? z : std::log1p(std::exp(z));
+        want[n((t * kH) + h)] = sp * a[n(h)];
+        want[plane + n((t * kH) + h)] = 1.0 / (1.0 + std::exp(-sb));
+      }
+    }
+    const std::string what = "gate products x " + std::to_string(tokens) +
+                             (f16 ? " F16" : " BF16") + (bf16_dt ? " BF16 dt" : " F32 dt");
+    const std::vector<float> gg(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(plane));
+    const std::vector<double> wg(want.begin(), want.begin() + static_cast<std::ptrdiff_t>(plane));
+    const std::vector<float> gb(got.begin() + static_cast<std::ptrdiff_t>(plane), got.end());
+    const std::vector<double> wbv(want.begin() + static_cast<std::ptrdiff_t>(plane), want.end());
+    EXPECT_LE(Nmse(gg, wg), 1e-10) << what << " (decay)";
+    EXPECT_LE(Nmse(gb, wbv), 1e-10) << what << " (beta)";
+    std::cout << what << ": NMSE decay " << Nmse(gg, wg) << ", beta " << Nmse(gb, wbv)
+              << " against FP64\n";
   }
 }
 

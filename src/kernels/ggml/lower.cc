@@ -4490,6 +4490,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGdnOwnersStep:
     case FusedKind::kGdnChunk:
     case FusedKind::kGdnGates:
+    case FusedKind::kGdnGateProducts:
     case FusedKind::kNormGate:
     case FusedKind::kHeadGate:
     case FusedKind::kMeanPoolNormRopeStore:
@@ -5353,10 +5354,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const std::int64_t d = p.conv.head;
       const std::int64_t hv = static_cast<std::int64_t>(g.ne(1));
       const std::int64_t nt = static_cast<std::int64_t>(g.ne(2));
+      GdnChunkGate gate{};
+      if (p.gate != 0) {
+        gate = GdnChunkGate{.z = src(6), .w = src(7), .fn = p.gate, .eps = p.norm_eps};
+      }
       ggml_tensor* result =
           GdnChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5),
                    static_cast<std::int64_t>(p.conv.qk_channels / 2 / p.conv.head), p.grouped,
-                   p.conv.eps, p.conv.scale);
+                   p.conv.eps, p.conv.scale, gate);
       Node(result, id);
       ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, 1, ggml_row_size(result->type, d),
                                        ggml_row_size(result->type, d * hv),
@@ -5430,11 +5435,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       for (std::size_t o = 0; o < owners; ++o) stores_[states[o]] = t;
       return {};
     }
-    case FusedKind::kGdnGates: {
-      ggml_tensor* gates = GdnGates(c_, src(0), src(1), src(2), src(3));
+    case FusedKind::kGdnGates:
+    case FusedKind::kGdnGateProducts: {
+      const bool products = n.key == ir::Fused(FusedKind::kGdnGateProducts);
+      ggml_tensor* gates = products ? GdnGateProducts(c_, src(0), src(1), src(2), src(3), src(4))
+                                    : GdnGates(c_, src(0), src(1), src(2), src(3));
+      if (gates == nullptr) return Refused("the GDN gates' operands");
       Node(gates, id);
       const ir::TensorDesc& a = desc(0);
-      const auto hv = static_cast<std::int64_t>(a.ne(0));
+      const auto hv = static_cast<std::int64_t>(products ? desc(1).ne(1) : a.ne(0));
       const auto nt = static_cast<std::int64_t>(a.ne(1));
       const std::size_t row = ggml_row_size(GGML_TYPE_F32, hv);
       const std::size_t plane = row * static_cast<std::size_t>(nt);
@@ -6387,6 +6396,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kGdnChunk:
             valid = CheckGdnChunk(node);
             break;
+          case LlmpOp::kGdnGateProducts:
+            valid = CheckGdnGateProducts(node);
+            break;
           case LlmpOp::kSsmScan:
             valid = CheckSsmScan(node);
             break;
@@ -6496,6 +6508,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         return planned_implementation(graph, n) == kHcCombineName;
       if (n.key == ir::Fused(FusedKind::kGdnGates))
         return planned_implementation(graph, n) == kGdnGatesName;
+      if (n.key == ir::Fused(FusedKind::kGdnGateProducts))
+        return planned_implementation(graph, n) == kGdnGateProductsName;
       if (n.key == ir::Fused(FusedKind::kGdnConv)) {
         if (&graph == &g_) return true;
         return planned_implementation(graph, n) == kGdnConvName;
@@ -7196,6 +7210,7 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
   const bool blob =
       n.key == ir::Fused(FusedKind::kHcPrep) || n.key == ir::Fused(FusedKind::kHcFold) ||
       n.key == ir::Fused(FusedKind::kMoeRouter) || n.key == ir::Fused(FusedKind::kGdnGates) ||
+      n.key == ir::Fused(FusedKind::kGdnGateProducts) ||
       n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
       n.key == ir::Fused(FusedKind::kGdnChunk) || SelectedRoutePlane(graph, n) != 0 ||
       DirectHcPreCarries(graph, n);
@@ -7303,6 +7318,9 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
     }
     if (made.key == ir::Fused(FusedKind::kGdnGates)) {
       return rows(0).ne(0) * rows(0).ne(1) * 2 * sizeof(float);
+    }
+    if (made.key == ir::Fused(FusedKind::kGdnGateProducts)) {
+      return rows(1).ne(1) * rows(0).ne(1) * 2 * sizeof(float);
     }
     if (made.key == ir::Fused(FusedKind::kInverseRopeGroupedMatMul)) {
       return t.ne(0) *

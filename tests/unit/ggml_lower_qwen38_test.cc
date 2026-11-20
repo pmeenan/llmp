@@ -990,6 +990,78 @@ TEST(GgmlLowerQwen38Test, SeveralOwnersStepsLower) {
   }
 }
 
+// GDNP3's gated norm in the recurrence (gdn_chunk_gate) fires only where one
+// owner is alone in the wave and has at least kGdnChunkGateRows rows: with
+// several owners the layer concatenates their rows before the norm
+// (gdn.cc), and below the threshold the unfused pair wins. Where it fires
+// the layer has no llmp.gdn.norm_gate of its own; otherwise the count is
+// what disabling the pattern leaves.
+TEST(GgmlLowerQwen38Test, GatedNormFusesOnlyForOneOwnerAloneWithEnoughRows) {
+  const ex::Registry registry = PlanningRegistry();
+  constexpr std::uint32_t kRowsCap = 2048;
+  const auto lower = [&](const Import& im, const std::vector<std::uint32_t>& owner_rows,
+                         bool fuse) {
+    Case c{.kind = Kind::kHead, .past = 0, .rows = owner_rows[0]};
+    pl::StepShape shape = StepShapeOf(im, c);
+    shape.segments.clear();
+    for (std::size_t s = 0; s < owner_rows.size(); ++s) {
+      shape.segments.push_back(
+          {.slot = static_cast<std::uint8_t>(s),
+           .rows = owner_rows[s],
+           .past = 0,
+           .read_cells = std::min<std::uint32_t>((owner_rows[s] + 255) / 256 * 256, im.cells),
+           .outputs = 1,
+           .want_head = true,
+           .greedy = false});
+    }
+    pl::Policy policy = im.policy;
+    if (!fuse) policy.disabled.emplace_back("gdn_chunk_gate");
+    return Lower(im, c, registry, &policy, &shape);
+  };
+  const auto norm_gates = [](const Lowered& l) {
+    std::size_t n = 0;
+    for (const ggml_tensor* node : l.lowered->nodes) {
+      if (node->op == GGML_OP_CUSTOM && kg::LlmpOpOf(node) == kg::LlmpOp::kGdnNormGate) ++n;
+    }
+    return n;
+  };
+  bool fused_anywhere = false;
+  for (const fx::Form form : {fx::Form::kCutlass, fx::Form::kGgmlExperts, fx::Form::kGguf}) {
+    Import im = ImportOf(form);
+    im.layouts.clear();
+    im.layouts.push_back(co::StageLayoutUniform(*im.spec, 0, kContext, kRowsCap, kExtent) |
+                         Must(__LINE__));
+    const std::vector<std::vector<std::uint32_t>> waves = {
+        {1024}, {2048}, {1023}, {1024, 1024}, {1024, 64}};
+    for (const auto& owner_rows : waves) {
+      SCOPED_TRACE(
+          std::format("{} owners {} first {}", FormName(form), owner_rows.size(), owner_rows[0]));
+      const Lowered on = lower(im, owner_rows, true);
+      const Lowered off = lower(im, owner_rows, false);
+      ASSERT_TRUE(on.lowered.has_value());
+      ASSERT_TRUE(off.lowered.has_value());
+      EXPECT_FALSE(std::ranges::contains(off.applied, "gdn_chunk_gate"));
+      const bool alone_and_long = owner_rows.size() == 1 && owner_rows[0] >= 1024;
+      const bool applied = std::ranges::contains(on.applied, "gdn_chunk_gate");
+      if (!alone_and_long) {
+        EXPECT_FALSE(applied);
+        EXPECT_EQ(norm_gates(on), norm_gates(off));
+        continue;
+      }
+      if (applied) {
+        fused_anywhere = true;
+        EXPECT_EQ(norm_gates(on), 0U);
+        EXPECT_GT(norm_gates(off), 0U);
+      } else {
+        // A norm that writes MXFP8 rows, or reads through other
+        // reshapes, keeps its own kernel.
+        EXPECT_EQ(norm_gates(on), norm_gates(off));
+      }
+    }
+  }
+  EXPECT_TRUE(fused_anywhere);
+}
+
 // A verify's commit (components/step.h BuildCommit) of k of its rows, one
 // owner or two, lowers under the target's policy: each Gated DeltaNet
 // layer's recurrence over the kept rows' saves in place (llmp.gdn.step,
@@ -3117,6 +3189,114 @@ TEST(GgmlLowerQwen38Test, GdnGatesCapabilityUsesRepresentableShapes) {
   EXPECT_TRUE(kg::GdnGatesShapeFits(1, max_values));
   EXPECT_FALSE(kg::GdnGatesShapeFits(1, max_values + 1));
   EXPECT_FALSE(kg::GdnGatesShapeFits(max_values, 2));
+}
+
+// GDNP3: llmp.gdn.gate_products is a speed-only fusion, so GB10 only (arch
+// 121), from kGdnGateProductsRows rows, over F16 weights only (BF16 ones
+// failed prereg-4's FP8 depth cell), of one type for both products.
+TEST(GgmlLowerQwen38Test, GdnGateProductsCapabilitySelectsOnlyWhereItWon) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const ex::Capability* cap = kg::CapabilityOf(kg::kGdnGateProductsName);
+  ASSERT_NE(cap, nullptr);
+  ASSERT_NE(cap->accepts, nullptr);
+  const auto operand = [](std::uint8_t at, Encoding encoding, std::array<std::uint64_t, 4> ne) {
+    return ex::OperandFormat{
+        .operand = at, .encoding = encoding, .layout = Layout::kDense, .ne = ne};
+  };
+  const auto accepts = [&](std::uint32_t arch, Encoding weights, std::uint64_t rows,
+                           Encoding second = Encoding::kF32) {
+    constexpr std::uint64_t k = 5120, heads = 48;
+    const Encoding other = second == Encoding::kF32 ? weights : second;
+    const std::array operands{operand(0, Encoding::kF32, {k, rows, 1, 1}),
+                              operand(1, weights, {k, heads, 1, 1}),
+                              operand(2, other, {k, heads, 1, 1}),
+                              operand(3, Encoding::kF32, {heads, 1, 1, 1}),
+                              operand(4, Encoding::kF32, {heads, 1, 1, 1}),
+                              operand(ex::kOutputOperand, Encoding::kF32, {1, heads, rows, 1}),
+                              operand(ex::kOutputOperand + 1, Encoding::kF32, {1, heads, rows, 1})};
+    return cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = operands, .arch = arch});
+  };
+  EXPECT_TRUE(accepts(121, Encoding::kF16, 1024));
+  EXPECT_TRUE(accepts(121, Encoding::kF16, 8192));
+  // The row threshold: 1,023 loses to the unfused path.
+  EXPECT_FALSE(accepts(121, Encoding::kF16, 1023));
+  EXPECT_FALSE(accepts(121, Encoding::kF16, 1));
+  // Only GB10 was screened.
+  EXPECT_FALSE(accepts(86, Encoding::kF16, 4096));
+  EXPECT_FALSE(accepts(89, Encoding::kF16, 4096));
+  // BF16 weights (the FP8 checkpoint's) are declined by default.
+  EXPECT_FALSE(accepts(121, Encoding::kBF16, 4096));
+  // Mixed weight types are refused.
+  EXPECT_FALSE(accepts(121, Encoding::kF16, 4096, Encoding::kBF16));
+  // F32 weights have no kernel.
+  EXPECT_FALSE(accepts(121, Encoding::kF32, 4096));
+}
+
+// GDNP3: the gated norm in llmp.gdn.chunk (params.gate) needs z of the
+// attention's shape (F32 or BF16) and an F32 weight of 128, from
+// kGdnChunkGateRows rows; an ungated chunk takes neither.
+TEST(GgmlLowerQwen38Test, GdnChunkGateCapabilityRequiresItsOperands) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const ex::Capability* cap = kg::CapabilityOf(kg::kGdnChunkName);
+  ASSERT_NE(cap, nullptr);
+  ASSERT_NE(cap->accepts, nullptr);
+  constexpr std::uint64_t kHk = 2, kHeads = 4, kChannels = ((2 * kHk) + kHeads) * 128;
+  const auto operand = [](std::uint8_t at, Encoding encoding, std::array<std::uint64_t, 4> ne) {
+    return ex::OperandFormat{
+        .operand = at, .encoding = encoding, .layout = Layout::kDense, .ne = ne};
+  };
+  struct Variant {
+    std::uint64_t rows = 1024;
+    std::uint8_t gate = 1;
+    Encoding z = Encoding::kF32;
+    Encoding weight = Encoding::kF32;
+    std::array<std::uint64_t, 4> z_ne{128, kHeads, 1024, 1};
+    std::array<std::uint64_t, 4> weight_ne{128, 1, 1, 1};
+    bool with_gate_operands = true;
+  };
+  const auto accepts = [&](const Variant& v) {
+    const ir::GdnChunkParams params{
+        .conv = {.eps = 1e-6F, .scale = 0.088F, .qk_channels = 256 * kHk, .head = 128},
+        .gate = v.gate,
+        .norm_eps = 1e-6F};
+    const auto bytes = ir::ToBytes(params);
+    std::vector operands{operand(0, Encoding::kF32, {kChannels, v.rows, 1, 1}),
+                         operand(1, Encoding::kF32, {3 * kChannels, 1, 1, 1}),
+                         operand(2, Encoding::kF32, {4, kChannels, 1, 1}),
+                         operand(3, Encoding::kF32, {1, kHeads, v.rows, 1}),
+                         operand(4, Encoding::kF32, {1, kHeads, v.rows, 1}),
+                         operand(5, Encoding::kF32, {128, 128, kHeads, 1})};
+    if (v.with_gate_operands) {
+      operands.push_back(operand(6, v.z, v.z_ne));
+      operands.push_back(operand(7, v.weight, v.weight_ne));
+    }
+    operands.push_back(operand(ex::kOutputOperand, Encoding::kF32, {128, kHeads, v.rows, 1}));
+    operands.push_back(operand(ex::kOutputOperand + 1, Encoding::kF32, {128, 128, kHeads, 1}));
+    return cap->accepts(
+        ex::CapabilityQuery{.op = cap->op, .operands = operands, .arch = 121, .params = bytes});
+  };
+  EXPECT_TRUE(accepts({}));
+  EXPECT_TRUE(accepts({.z = Encoding::kBF16}));
+  EXPECT_TRUE(accepts({.rows = 4096, .z_ne = {128, kHeads, 4096, 1}}));
+  // z must be F32 or BF16; the weight F32.
+  EXPECT_FALSE(accepts({.z = Encoding::kF16}));
+  EXPECT_FALSE(accepts({.weight = Encoding::kBF16}));
+  EXPECT_FALSE(accepts({.weight = Encoding::kF16}));
+  // The weight is 128 values, z is [128, heads, rows].
+  EXPECT_FALSE(accepts({.weight_ne = {64, 1, 1, 1}}));
+  EXPECT_FALSE(accepts({.weight_ne = {256, 1, 1, 1}}));
+  EXPECT_FALSE(accepts({.z_ne = {128, kHeads + 1, 1024, 1}}));
+  EXPECT_FALSE(accepts({.z_ne = {128, kHeads, 1023, 1}}));
+  EXPECT_FALSE(accepts({.z_ne = {64, kHeads, 1024, 1}}));
+  // The gate's operands go with params.gate and each other.
+  EXPECT_FALSE(accepts({.with_gate_operands = false}));
+  EXPECT_FALSE(accepts({.gate = 3}));
+  // Below kGdnChunkGateRows the gate is not selected; the ungated chunk is.
+  EXPECT_FALSE(accepts({.rows = 512, .z_ne = {128, kHeads, 512, 1}}));
+  EXPECT_TRUE(accepts({.rows = 512, .gate = 0, .with_gate_operands = false}));
+  EXPECT_FALSE(accepts({.gate = 0}));
 }
 
 TEST(GgmlLowerQwen38Test, GdnHistoryCapabilityUsesCheckedGeometry) {

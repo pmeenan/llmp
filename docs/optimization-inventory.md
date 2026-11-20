@@ -1950,6 +1950,24 @@ repeats; 8K prefill FP8 1.088x, EXL3 4.0 1.050x; decode unchanged. GB10 only (sm
 kernel sits at 253 registers, so further load overlap needs another staging scheme.
 [Report](experiments/m35-gdnp/README.md)
 
+### The GDN gated norm in the recurrence, the gate products as one kernel — 2026-11-20 (GDNP3)
+
+Planner fusions `gdn_chunk_gate` (round 2) and `gdn_gate_products` (round 0). The gated output norm
+(RMS norm, weight, sigmoid/SiLU of z) moves into `llmp.gdn.chunk`'s epilogue: the sum of squares comes
+from the O accumulators (shuffles over a warp's 16 columns, 2 KB of shared memory over the 8 warps),
+z is read in place (F32 or BF16), and BF16 z's rows are prefetched into L2 a chunk ahead (1.16x ->
+1.32x at 4,096 rows; the same prefetch for F32 z lost, 1.25x -> 1.17x). The alpha/beta products and
+their gate chains become one `mma.sync` kernel (32 rows a CTA, both products' columns). Operator (GB10,
+Qwen3.8-27B shape): gated chunk 1.08-1.25x over chunk + norm-gate at 64-8,192 rows (ranges overlap
+below 1,024), gate products 0.2-0.6x below 1,024 rows (a 0.08 ms floor) and 1.25-1.73x from 1,024, so
+both select from 1,024 rows. Census 8K: FP8 chunk + norm-gate 289.8 -> 239.9 ms; EXL3 4.0 289.0 ->
+241.5 ms and F16 converts + GEMMs + gates 146.2 -> 59.0 ms. 8K prefill FP8 1.013x, EXL3 4.0 1.016x
+(paper cut: the operators win, prefill gains are disjoint). Limit: BF16 gate products (FP8
+checkpoints) failed one quality cell (depth |PPL delta| 0.267 against main's 0.072 + 0.0909 at chunk
+512, but 0.160 against main's 0.314 at chunk 4,096, and main's own cell has moved 0.07-0.31 between
+sessions), so they are declined until a prereg takes main's chunk arms as the variance.
+[Report](experiments/m35-gdnp/README.md)
+
 ### One mask classification a step for FA2 prefill — 2026-11-20 (XM2c)
 
 The FA2 port's per-node mask classification (XM2b: 4-8% of the attention at 8K on GB10, 30% on

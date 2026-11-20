@@ -815,11 +815,15 @@ struct GdnOwnersStepParams {
 // convolution's parameters (kGdnConv's; its q and k heads are the
 // recurrence's key heads) and, with `grouped`, value head h reads key head
 // h / (v_heads / k_heads) (the checkpoint's key-grouped order), else
-// h % k_heads (tiled).
+// h % k_heads (tiled). With `gate` (GDNP3: 1 sigmoid, 2 SiLU; sources z and
+// the norm weight after the state), the attention output is kNormGate of it
+// (norm_eps; kNormGate's eps) instead: the gated norm in the recurrence.
 struct GdnChunkParams {
   GdnConvParams conv{};
   bool grouped = false;
-  std::array<std::uint8_t, 3> reserved{};
+  std::uint8_t gate = 0;
+  std::array<std::uint8_t, 2> reserved{};
+  float norm_eps = 0.0f;
 };
 
 // The most owners one cohort node takes: its fixed sources (kGdnOwnersStep's
@@ -905,7 +909,7 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
-              sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 20 &&
+              sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 24 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);

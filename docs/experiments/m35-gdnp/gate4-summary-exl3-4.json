@@ -1,0 +1,54 @@
+{
+ "main_c1": {
+  "median": 15.48,
+  "min": 15.37,
+  "max": 15.68,
+  "n": 3
+ },
+ "main_c2": {
+  "median": 29.21,
+  "min": 29.15,
+  "max": 29.59,
+  "n": 3
+ },
+ "main_c4": {
+  "median": 54.77,
+  "min": 54.67,
+  "max": 55.28,
+  "n": 3
+ },
+ "main_prefill": {
+  "median": 1102.96,
+  "min": 1097.81,
+  "max": 1103.39,
+  "n": 3
+ },
+ "new_c1": {
+  "median": 15.45,
+  "min": 15.44,
+  "max": 15.53,
+  "n": 3
+ },
+ "new_c2": {
+  "median": 29.17,
+  "min": 29.09,
+  "max": 29.26,
+  "n": 3
+ },
+ "new_c4": {
+  "median": 54.78,
+  "min": 54.73,
+  "max": 54.85,
+  "n": 3
+ },
+ "new_prefill": {
+  "median": 1120.83,
+  "min": 1119.93,
+  "max": 1135.39,
+  "n": 3
+ },
+ "prefill_new_over_main": 1.016,
+ "c1_new_over_main": 0.998,
+ "c2_new_over_main": 0.999,
+ "c4_new_over_main": 1.0
+}

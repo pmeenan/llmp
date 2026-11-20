@@ -1657,8 +1657,12 @@ Checked ValidateHcCombine(const Ctx& c) {
 }
 Checked ValidateGdnChunk(const Ctx& c) {
   LLMP_TRY(Bool(c, 16));
-  LLMP_TRY(Zero(c, 17, 3));
+  LLMP_TRY(Zero(c, 18, 2));
   const auto p = c.params<GdnChunkParams>();
+  if (p.gate > 2 || (p.gate != 0 && (!(p.norm_eps >= 0.0f) || !Finite(p.norm_eps))) ||
+      (p.gate == 0 && p.norm_eps != 0.0f)) {
+    return Fail(GraphError::kParams, c, "a gate of none, sigmoid or SiLU and its finite norm eps");
+  }
   if (!(p.conv.eps > 0.0f) || !Finite(p.conv.eps) || !Finite(p.conv.scale) || p.conv.head == 0 ||
       p.conv.qk_channels == 0 || p.conv.qk_channels % (2 * p.conv.head) != 0) {
     return Fail(GraphError::kParams, c,

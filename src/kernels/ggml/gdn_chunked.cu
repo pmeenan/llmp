@@ -45,6 +45,7 @@
 // element in step 4. Bit for bit the unfused pair (unit test, tiled; key-grouped against FP64).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -92,6 +93,7 @@ struct Smem {
   } u;
   float gc[kC];
   float beta[kC];
+  float red[8][kC];  // the gated norm's per-warp sums of squares (llmp.gdn.chunk, gated)
 };
 
 __device__ __forceinline__ std::uint32_t Smem32(const void* p) {
@@ -173,6 +175,12 @@ struct ChunkArgs {
   float l2_scale;
   float bias;  // llmp.gdn.conv's zero bias, an argument so it is not folded away
   float scale;
+  // The gated output norm (kGate): each head's RMS norm times norm_w and
+  // sigmoid(z) or SiLU(z) (silu), z [d, heads, t] dense, in the attention's place.
+  const void* z;
+  const float* norm_w;
+  float norm_eps;
+  int silu;
 };
 
 __device__ __forceinline__ float4 Load4(const float* p) {
@@ -219,7 +227,13 @@ __device__ __forceinline__ void LoadWindow(float4 (&win)[11], const X* __restric
   }
 }
 
-template <int kNW, int kMode>
+__device__ __forceinline__ float LoadZ(const float* p) { return *p; }
+__device__ __forceinline__ float LoadZ(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+
+// kGate: 0 the attention; 1 (F32 z) or 2 (BF16 z) the gated output norm of
+// it (llmp.gdn.norm_gate's arithmetic, its sum of squares in the
+// accumulators' order) in its place.
+template <int kNW, int kMode, int kGate = 0>
 __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs a) {
   using X = std::conditional_t<kMode == 2, __nv_bfloat16, float>;
   const float* __restrict__ q = a.q;
@@ -361,6 +375,24 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
           Split(y.z, y.w, h1, l1);
           *reinterpret_cast<uint2*>(&dstp.hi[tok][4 * lane]) = make_uint2(h0, h1);
           *reinterpret_cast<uint2*>(&dstp.lo[tok][4 * lane]) = make_uint2(l0, l1);
+        }
+      }
+    }
+    if constexpr (kGate == 2) {
+      // BF16 gates: the next chunk's rows (this one's too, the first time)
+      // into L2, 64 rows of the head's 128 values (128 B lines). Screened
+      // (GDNP3 part 4): 1.16x -> 1.32x at 4,096 rows for BF16 z, but F32 z
+      // lost (1.25x -> 1.17x), so F32 gates are read without it.
+      using Z = std::conditional_t<kGate == 2, __nv_bfloat16, float>;
+      constexpr int kLines = kD * static_cast<int>(sizeof(Z)) / 128;
+      for (int pass = c == 0 ? 0 : 1; pass < 2; ++pass) {
+        const int tz = t0 + (pass * kC);
+        const int nz = min(kC, tokens - tz);
+        for (int i = tid; i < nz * kLines; i += kThreads) {
+          const Z* line = static_cast<const Z*>(a.z) +
+                          (static_cast<std::int64_t>(tz + (i / kLines)) * so) + (h * kD) +
+                          ((i % kLines) * (128 / static_cast<int>(sizeof(Z))));
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(line));
         }
       }
     }
@@ -685,13 +717,55 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
         }
       }
     }
+    if constexpr (kGate == 0) {
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+      for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int tok = (8 * nt) + (2 * ti) + (e % 2);
-        const int col = vb0 + vw + gi + ((e / 2) * 8);
-        if (tok < n) dst[(static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + col] = o[nt][e];
+        for (int e = 0; e < 4; ++e) {
+          const int tok = (8 * nt) + (2 * ti) + (e % 2);
+          const int col = vb0 + vw + gi + ((e / 2) * 8);
+          if (tok < n) dst[(static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + col] = o[nt][e];
+        }
+      }
+    } else {
+      // The gated norm from the accumulators: each token's sum of squares
+      // over the warp's 16 columns (lanes of one ti), then over the warps.
+      static_assert(kBV == kD && kNW == 8, "a CTA the head's whole row");
+      using Z = std::conditional_t<kGate == 2, __nv_bfloat16, float>;
+      const Z* __restrict__ zp = static_cast<const Z*>(a.z);
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          float sq = fmaf(o[nt][p], o[nt][p], o[nt][p + 2] * o[nt][p + 2]);
+          sq += __shfl_xor_sync(0xffffffffu, sq, 4, 32);
+          sq += __shfl_xor_sync(0xffffffffu, sq, 8, 32);
+          sq += __shfl_xor_sync(0xffffffffu, sq, 16, 32);
+          if (gi == 0) s.red[warp][(8 * nt) + (2 * ti) + p] = sq;
+        }
+      }
+      __syncthreads();
+      const float w0 = __ldg(a.norm_w + vw + gi);
+      const float w1 = __ldg(a.norm_w + vw + gi + 8);
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          const int tok = (8 * nt) + (2 * ti) + p;
+          float sum = 0.f;
+#pragma unroll
+          for (int w = 0; w < 8; ++w) sum += s.red[w][tok];
+          const float r = rsqrtf(fmaf(sum, 1.0f / kD, a.norm_eps));
+          if (tok < n) {
+            const std::int64_t at = (static_cast<std::int64_t>(t0 + tok) * so) + (h * kD) + vw + gi;
+            const float z0 = LoadZ(zp + at);
+            const float z1 = LoadZ(zp + at + 8);
+            const float g0 = a.silu ? z0 / (1.0f + expf(-z0)) : 1.0f / (1.0f + expf(-z0));
+            const float g1 = a.silu ? z1 / (1.0f + expf(-z1)) : 1.0f / (1.0f + expf(-z1));
+            dst[at] = r * o[nt][p] * w0 * g0;
+            dst[at + 8] = r * o[nt][p + 2] * w1 * g1;
+          }
+        }
       }
     }
     // H^T = e^glast H^T + (Vn^T o e^(gc_last - gc_tok)) K.
@@ -738,11 +812,159 @@ __global__ void __launch_bounds__(kNW * 32, 1) GdnChunkedKernel(const ChunkArgs 
   }
 }
 
+
+// llmp.gdn.gate_products (GDNP3): a Gated DeltaNet layer's alpha and beta
+// products of one input x F32 [k, t] (weights [k, heads] each, BF16 or F16)
+// as one tensor-core product with llmp.gdn.gates' epilogue: the decay's log
+// softplus(alpha + dt_bias) · a and sigmoid(beta). x is rounded to the
+// weights' type on its load (as the BF16 product's conversion and GGML's
+// F16 product round it), F32 accumulation. A CTA 32 rows and all 2 · heads
+// columns (at most 128); four warps, 16 rows and half of each 128-deep k
+// step each, the halves summed in shared memory at the end.
+constexpr int kGpRows = 32;
+constexpr int kGpK = 128;
+constexpr int kGpKp = kGpK + 8;
+constexpr int kGpMaxN = 128;
+
+template <typename W>
+__device__ __forceinline__ void MmaW(float (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                     std::uint32_t b1) {
+  if constexpr (std::is_same_v<W, __nv_bfloat16>) {
+    Mma(c, a, b0, b1);
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+        "{%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
+}
+template <typename W>
+__device__ __forceinline__ std::uint32_t PackW(float x0, float x1) {
+  if constexpr (std::is_same_v<W, __nv_bfloat16>) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(x0, x1);
+    return *reinterpret_cast<const std::uint32_t*>(&h);
+  } else {
+    const __half2 h = __floats2half2_rn(x0, x1);
+    return *reinterpret_cast<const std::uint32_t*>(&h);
+  }
+}
+__device__ __forceinline__ float LoadDt(const float* p) { return __ldg(p); }
+__device__ __forceinline__ float LoadDt(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+
+struct GateProductArgs {
+  const float* x;
+  const void* wa;
+  const void* wb;
+  const void* dt;
+  const float* a;
+  float* dst;  // the decay's log [heads, t], then beta [heads, t]
+  int k;
+  int heads;
+  int tokens;
+  std::int64_t sx;  // x's row stride in floats
+};
+
+template <typename W, typename D>
+__global__ void __launch_bounds__(128) GdnGateProductsKernel(const GateProductArgs a) {
+  __shared__ __align__(16) W as[kGpRows][kGpKp];
+  __shared__ __align__(16) W bs[kGpMaxN][kGpKp];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  const int gi = lane / 4;
+  const int ti = lane % 4;
+  const int heads = a.heads;
+  const int cols = 2 * heads;
+  const int r0 = static_cast<int>(blockIdx.x) * kGpRows;
+  const int wr = (warp % 2) * 16;
+  const int wk = (warp / 2) * (kGpK / 2);
+  const W* __restrict__ wa = static_cast<const W*>(a.wa);
+  const W* __restrict__ wb = static_cast<const W*>(a.wb);
+  float acc[kGpMaxN / 8][4] = {};
+  for (int k0 = 0; k0 < a.k; k0 += kGpK) {
+#pragma unroll
+    for (int u = 0; u < kGpRows * kGpK / 4 / 128; ++u) {
+      const int i = tid + (u * 128);
+      const int row = i / (kGpK / 4);
+      const int c4 = i % (kGpK / 4);
+      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (r0 + row < a.tokens) {
+        v = __ldg(reinterpret_cast<const float4*>(a.x + ((r0 + row) * a.sx) + k0) + c4);
+      }
+      *reinterpret_cast<uint2*>(&as[row][4 * c4]) = make_uint2(PackW<W>(v.x, v.y), PackW<W>(v.z, v.w));
+    }
+    for (int i = tid; i < cols * (kGpK / 8); i += 128) {
+      const int n = i / (kGpK / 8);
+      const int c8 = i % (kGpK / 8);
+      const W* src = n < heads ? wa + (static_cast<std::int64_t>(n) * a.k)
+                               : wb + (static_cast<std::int64_t>(n - heads) * a.k);
+      *reinterpret_cast<uint4*>(&bs[n][8 * c8]) =
+          __ldg(reinterpret_cast<const uint4*>(src + k0) + c8);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < kGpK / 2 / 16; ++ks) {
+      const int kk = wk + (16 * ks) + (2 * ti);
+      std::uint32_t af[4];
+      af[0] = *reinterpret_cast<const std::uint32_t*>(&as[wr + gi][kk]);
+      af[1] = *reinterpret_cast<const std::uint32_t*>(&as[wr + gi + 8][kk]);
+      af[2] = *reinterpret_cast<const std::uint32_t*>(&as[wr + gi][kk + 8]);
+      af[3] = *reinterpret_cast<const std::uint32_t*>(&as[wr + gi + 8][kk + 8]);
+#pragma unroll
+      for (int nt = 0; nt < kGpMaxN / 8; ++nt) {
+        if (8 * nt < cols) {
+          const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&bs[(8 * nt) + gi][kk]);
+          const std::uint32_t b1 =
+              *reinterpret_cast<const std::uint32_t*>(&bs[(8 * nt) + gi][kk + 8]);
+          MmaW<W>(acc[nt], af, b0, b1);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  // The second k half's partial sums through shared memory (bs is free).
+  static_assert(sizeof(float) * kGpRows * kGpMaxN <= sizeof(W) * kGpMaxN * kGpKp);
+  float* part = reinterpret_cast<float*>(&bs[0][0]);
+  if (warp >= 2) {
+#pragma unroll
+    for (int nt = 0; nt < kGpMaxN / 8; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        part[((wr + gi + ((e / 2) * 8)) * kGpMaxN) + (8 * nt) + (2 * ti) + (e % 2)] = acc[nt][e];
+      }
+    }
+  }
+  __syncthreads();
+  if (warp >= 2) return;
+  const D* __restrict__ dt = static_cast<const D*>(a.dt);
+  const std::int64_t plane = static_cast<std::int64_t>(heads) * a.tokens;
+#pragma unroll
+  for (int nt = 0; nt < kGpMaxN / 8; ++nt) {
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int row = wr + gi + ((e / 2) * 8);
+      const int col = (8 * nt) + (2 * ti) + (e % 2);
+      const int t = r0 + row;
+      if (col >= cols || t >= a.tokens) continue;
+      const float v = acc[nt][e] + part[(row * kGpMaxN) + col];
+      if (col < heads) {
+        const float x = __fadd_rn(v, LoadDt(dt + col));
+        const float sp = x > 20.0f ? x : log1pf(expf(x));
+        a.dst[(static_cast<std::int64_t>(t) * heads) + col] = __fmul_rn(sp, __ldg(a.a + col));
+      } else {
+        a.dst[plane + (static_cast<std::int64_t>(t) * heads) + (col - heads)] =
+            1.0f / (1.0f + expf(-v));
+      }
+    }
+  }
+}
+
 constexpr int kWarps = 8;
 
-template <int kMode>
+template <int kMode, int kGate = 0>
 bool Raised() {
-  static const bool raised = cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode>,
+  static const bool raised = cudaFuncSetAttribute(GdnChunkedKernel<kWarps, kMode, kGate>,
                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                   static_cast<int>(sizeof(Smem))) == cudaSuccess;
   return raised;
@@ -756,9 +978,9 @@ std::expected<void, KernelFailure> SharedRefused(std::string_view name) {
                                                  " bytes of shared memory a block"});
 }
 
-template <int kMode>
+template <int kMode, int kGate = 0>
 void Launch(const ChunkArgs& args, cudaStream_t stream) {
-  GdnChunkedKernel<kWarps, kMode>
+  GdnChunkedKernel<kWarps, kMode, kGate>
       <<<dim3(static_cast<unsigned>(args.heads), 1), 32 * kWarps, sizeof(Smem), stream>>>(args);
 }
 
@@ -810,8 +1032,12 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     return checked;
   }
   const bool bf16 = node->src[0]->type == GGML_TYPE_BF16;
-  if (!(bf16 ? Raised<2>() : Raised<1>())) return SharedRefused("llmp.gdn.chunk");
-  return launch.Run(base::Bytes(0), [node, bf16](ggml_backend_cuda_context& context) {
+  const std::int32_t gate = GdnChunkShapeOf(node).gate;
+  const int zg = gate == 0 ? 0 : (node->src[6]->type == GGML_TYPE_BF16 ? 2 : 1);
+  const bool raised = bf16 ? (zg == 0 ? Raised<2>() : zg == 1 ? Raised<2, 1>() : Raised<2, 2>())
+                           : (zg == 0 ? Raised<1>() : zg == 1 ? Raised<1, 1>() : Raised<1, 2>());
+  if (!raised) return SharedRefused("llmp.gdn.chunk");
+  return launch.Run(base::Bytes(0), [node, bf16, zg](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
     const ggml_tensor* g = node->src[3];
     const int channels = static_cast<int>(x->ne[0]);
@@ -839,10 +1065,52 @@ std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tenso
     args.l2_scale = shape.l2_scale;
     args.bias = 0.0f;
     args.scale = 1.0f / sqrtf(static_cast<float>(kD));
+    if (zg != 0) {
+      args.z = node->src[6]->data;
+      args.norm_w = static_cast<const float*>(node->src[7]->data);
+      args.norm_eps = shape.norm_eps;
+      args.silu = shape.gate == 2 ? 1 : 0;
+    }
+    cudaStream_t stream = context.stream();
     if (bf16) {
-      Launch<2>(args, context.stream());
+      zg == 0 ? Launch<2>(args, stream) : zg == 1 ? Launch<2, 1>(args, stream) : Launch<2, 2>(args, stream);
     } else {
-      Launch<1>(args, context.stream());
+      zg == 0 ? Launch<1>(args, stream) : zg == 1 ? Launch<1, 1>(args, stream) : Launch<1, 2>(args, stream);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunGdnGateProducts(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckGdnGateProducts(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* wa = node->src[1];
+    GateProductArgs args{};
+    args.x = static_cast<const float*>(x->data);
+    args.wa = wa->data;
+    args.wb = node->src[2]->data;
+    args.dt = node->src[3]->data;
+    args.a = static_cast<const float*>(node->src[4]->data);
+    args.dst = static_cast<float*>(node->data);
+    args.k = static_cast<int>(x->ne[0]);
+    args.heads = static_cast<int>(wa->ne[1]);
+    args.tokens = static_cast<int>(x->ne[1]);
+    args.sx = Floats(x->nb[1]);
+    const dim3 grid(static_cast<unsigned>((args.tokens + kGpRows - 1) / kGpRows));
+    cudaStream_t stream = context.stream();
+    const bool bf16_dt = node->src[3]->type == GGML_TYPE_BF16;
+    if (wa->type == GGML_TYPE_BF16) {
+      if (bf16_dt) {
+        GdnGateProductsKernel<__nv_bfloat16, __nv_bfloat16><<<grid, 128, 0, stream>>>(args);
+      } else {
+        GdnGateProductsKernel<__nv_bfloat16, float><<<grid, 128, 0, stream>>>(args);
+      }
+    } else if (bf16_dt) {
+      GdnGateProductsKernel<__half, __nv_bfloat16><<<grid, 128, 0, stream>>>(args);
+    } else {
+      GdnGateProductsKernel<__half, float><<<grid, 128, 0, stream>>>(args);
     }
   });
 }

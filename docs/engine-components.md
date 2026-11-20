@@ -559,7 +559,15 @@ primitive ids). It is deterministic. The steps:
   owner's prefill `gdn_conv`, its q/k/v views, the key-grouped repeats and
   the recurrence as `llmp.gdn.chunk`, the convolution in the chunked
   recurrence's loads; the history and its store follow it; from 64 rows,
-  GB10 only). An opt-in option, `owner_row_invariant`, makes a
+  GB10 only), `gdn_chunk_gate` (GDNP3, round 2: a `gdn_chunk` whose
+  attention only `gdn_norm_gate` reads becomes `llmp.gdn.chunk` with
+  `GdnChunkParams::gate` and the norm's z and weight, the RMS norm, weight
+  and sigmoid/SiLU gate computed in the recurrence's epilogue; not where the
+  norm writes MXFP8 rows; GB10, from 1,024 rows) and `gdn_gate_products`
+  (GDNP3, round 0, before `gdn_gates`: the alpha and beta products of one
+  input and the gates chain as `llmp.gdn.gate_products`; GB10, from 1,024
+  rows, F16 weights only: BF16 weights are declined by default, README part
+  4). An opt-in option, `owner_row_invariant`, makes a
   step of several owners compute each owner's rows as its lone step does
   (`StepPlan::owner_row_invariant`: today's Qwen3.8 waves; the lowering's
   forms below). Each new fused kind (`ir/op.h`: `kHcPrep` to

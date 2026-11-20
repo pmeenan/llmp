@@ -6131,6 +6131,84 @@ TEST(PlannerPatternCoverageTest, GdnChunkFoldsAPrefillConvolutionIntoTheRecurren
   }
 }
 
+// gdn_chunk_gate (GDNP3): a prefill's kGdnChunk whose attention only a
+// gated norm (kNormGate) reads becomes the gated kGdnChunk at the norm, the
+// chunk's tail (the history's update and store, the state's store) after
+// it; an attention read elsewhere, a read of the history between them, or
+// a norm that is another chunk's keeps its nodes.
+TEST(PlannerPatternCoverageTest, GdnChunkGateFoldsTheGatedNormIntoTheRecurrence) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("t.chunk", Any(ir::Fused(FusedKind::kGdnChunk))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t d = 2, hk = 1, hv = 2, ch = ((2 * hk) + hv) * d, n = 4;
+  for (const bool silu : {false, true}) {
+    for (int mutation = 0; mutation != 3; ++mutation) {
+      SCOPED_TRACE(std::format("silu {}, mutation {}", silu, mutation));
+      ir::Builder b;
+      const TensorId r = b.Reshape(b.Input(F32({ch, n})), ir::ShapeOf({ch, n}));
+      const TensorId w = b.Weight(F32({4, ch}), W(0));
+      const TensorId nw = b.Weight(F32({d}), W(1));
+      const TensorId idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+      const TensorId gate = b.Input(F32({1, hv, n, 1}));
+      const TensorId beta = b.Input(F32({1, hv, n, 1}));
+      const TensorId zin = b.Input(F32({d, hv, n, 1}));
+      const TensorId history = b.State(F32({3 * ch, 1}), ir::StateRef{.tensor = 0});
+      const TensorId state = b.State(F32({d * d * hv, 1}), ir::StateRef{.tensor = 1});
+      const ir::GdnChunkParams cp{
+          .conv = {.eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d}};
+      const ir::Outputs ran =
+          b.Fused(FusedKind::kGdnChunk,
+                  std::array{r, history, w, gate, beta, b.Reshape(state, ir::ShapeOf({d, d, hv, 1}))},
+                  cp);
+      const TensorId next = b.Fused(FusedKind::kGdnHistory, std::array{r, TensorId{}},
+                                    ir::GdnHistoryParams{.taps = 3})[0];
+      b.CacheStore(history, next, idx);
+      b.CacheStore(state, b.Reshape(ran[1], ir::ShapeOf({d * d * hv, 1})), idx);
+      // Mutation 2: the history read between the chunk and the norm.
+      if (mutation == 2) b.Output(b.Scale(history, 2.0F));
+      // z made between them (the gate's product in the component).
+      const TensorId z = b.Scale(zin, 0.5F);
+      // Mutation 1: the attention observed.
+      if (mutation == 1) b.Output(ran[0]);
+      const TensorId gated = b.Fused(
+          FusedKind::kNormGate, std::array{ran[0], nw, z},
+          ir::NormGateParams{.eps = 1e-5F,
+                             .gate = silu ? ir::NormGateFn::kSilu : ir::NormGateFn::kSigmoid})[0];
+      b.Output(gated);
+      const auto g = Finish(b);
+      const bool matches = mutation == 0;
+      CheckRegisteredRewrite("gdn_chunk_gate", g, registry, matches);
+      if (!matches) continue;
+      CheckMatcherRewrites("gdn_chunk_gate", g, registry);
+      const SelectionView view(registry, kDevice, Policy{}, false, false);
+      auto rewritten =
+          ApplyPatternTable(std::span(FindPattern("gdn_chunk_gate"), 1), g, view, nullptr);
+      ASSERT_TRUE(rewritten) << rewritten.error().detail;
+      std::size_t chunks = 0, norms = 0, histories = 0, stores = 0;
+      std::size_t chunk_at = 0, first_store_at = 0, at = 0;
+      for (const ir::Node& node : rewritten->graph.nodes()) {
+        if (node.key == ir::Fused(FusedKind::kGdnChunk)) {
+          ++chunks;
+          chunk_at = at;
+          const auto p = node.Params<ir::GdnChunkParams>();
+          EXPECT_EQ(p.gate, silu ? 2 : 1);
+          EXPECT_EQ(p.norm_eps, 1e-5F);
+          EXPECT_EQ(node.nsrc, 8U);
+        }
+        norms += node.key == ir::Fused(FusedKind::kNormGate) ? 1U : 0U;
+        histories += node.key == ir::Fused(FusedKind::kGdnHistory) ? 1U : 0U;
+        if (node.key == ir::Primitive(Op::kCacheStore) && stores++ == 0) first_store_at = at;
+        ++at;
+      }
+      EXPECT_EQ(chunks, 1U);
+      EXPECT_EQ(norms, 0U);
+      EXPECT_EQ(histories, 1U);
+      EXPECT_EQ(stores, 2U);
+      EXPECT_GT(first_store_at, chunk_at);
+    }
+  }
+}
+
 TEST(PlannerPatternCoverageTest, GdnGatesRequireVerifyAndSoftplus) {
   const auto registry = Registry({Fake("test.gates", Any(ir::Fused(FusedKind::kGdnGates)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {
@@ -6153,6 +6231,41 @@ TEST(PlannerPatternCoverageTest, GdnGatesRequireVerifyAndSoftplus) {
     shape.phase = mutation == 1 ? Phase::kDecode : Phase::kVerify;
     CheckRegisteredRewrite("gdn_gates", graph, registry, mutation == 0, &shape);
     if (mutation == 0) CheckMatcherRewrites("gdn_gates", graph, registry, nullptr, &shape);
+  }
+}
+
+// gdn_gate_products (GDNP3): the gates chain with both products of one
+// input becomes kGdnGateProducts in any phase; beta's product of another
+// input, or an observed product, keeps the nodes.
+TEST(PlannerPatternCoverageTest, GdnGateProductsTakeBothProductsOfOneInput) {
+  const auto registry =
+      Registry({Fake("test.gate_products", Any(ir::Fused(FusedKind::kGdnGateProducts)))});
+  for (unsigned mutation = 0; mutation != 3; ++mutation) {
+    SCOPED_TRACE(std::format("mutation {}", mutation));
+    ir::Builder b;
+    const auto x = b.Input(F32({8, 3}));
+    const auto other = b.Input(F32({8, 3}));
+    const auto wa = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({8, 4})), W(0));
+    const auto wb = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({8, 4})), W(1));
+    const auto dt = b.Weight(F32({4}), W(2));
+    const auto a = b.Weight(F32({4}), W(3));
+    const auto pa = b.MatMul(wa, x);
+    if (mutation == 2) b.Output(pa);
+    auto alpha = b.Reshape(pa, ir::ShapeOf({4, 3, 1}));
+    alpha = b.Add(alpha, dt);
+    alpha = b.Unary(alpha, ir::UnaryFn::kSoftplus);
+    alpha = b.Reshape(b.Mul(alpha, a), ir::ShapeOf({1, 4, 3, 1}));
+    const auto beta = b.Unary(b.Reshape(b.MatMul(wb, mutation == 1 ? other : x),
+                                        ir::ShapeOf({1, 4, 3, 1})),
+                              ir::UnaryFn::kSigmoid);
+    b.Output(alpha);
+    b.Output(beta);
+    auto graph = Finish(b);
+    StepShape shape;
+    shape.phase = Phase::kPrefill;
+    CheckRegisteredRewrite("gdn_gate_products", graph, registry, mutation == 0, &shape);
+    if (mutation == 0)
+      CheckMatcherRewrites("gdn_gate_products", graph, registry, nullptr, &shape);
   }
 }
 
@@ -7249,10 +7362,15 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.GdnHistoryChecksStandaloneCommitTail"},
       {"gdn_gates", "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus",
        "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus"},
+      {"gdn_gate_products", "PlannerPatternCoverageTest.GdnGateProductsTakeBothProductsOfOneInput",
+       "PlannerPatternCoverageTest.GdnGateProductsTakeBothProductsOfOneInput"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState",
        "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
       {"gdn_chunk", "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence",
        "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence"},
+      {"gdn_chunk_gate",
+       "PlannerPatternCoverageTest.GdnChunkGateFoldsTheGatedNormIntoTheRecurrence",
+       "PlannerPatternCoverageTest.GdnChunkGateFoldsTheGatedNormIntoTheRecurrence"},
       {"gdn_owners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
@@ -7368,10 +7486,13 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"product_add", "PlannerPatternCoverageTest.ProductAddTakesASoleSameShapeResidual"},
       {"gdn_conv", "PlannerPatternTest.GdnHistoryChecksStandaloneCommitTail"},
       {"gdn_gates", "PlannerPatternCoverageTest.GdnGatesRequireVerifyAndSoftplus"},
+      {"gdn_gate_products", "PlannerPatternCoverageTest.GdnGateProductsTakeBothProductsOfOneInput"},
       {"gdn_norm_gate",
        "PlannerPatternCoverageTest.GdnNormGatePreservesGateFunctionAndNormReaders"},
       {"gdn_step", "PlannerPatternCoverageTest.GdnStepCannotDiscardAnObservedNextState"},
       {"gdn_chunk", "PlannerPatternCoverageTest.GdnChunkFoldsAPrefillConvolutionIntoTheRecurrence"},
+      {"gdn_chunk_gate",
+       "PlannerPatternCoverageTest.GdnChunkGateFoldsTheGatedNormIntoTheRecurrence"},
       {"gdn_owners",
        "PlannerPatternCoverageTest.GdnOwnersJoinOnlyClosedDecodeChainsOfDistinctOwners"},
       {"grouped_vecq", "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification"},

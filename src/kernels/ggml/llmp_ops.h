@@ -175,6 +175,7 @@ enum class LlmpOp : std::uint8_t {
   kGdnOwnersConv,
   kGdnOwnersStep,
   kGdnChunk,
+  kGdnGateProducts,
 };
 
 class LaunchContext;
@@ -489,17 +490,43 @@ std::expected<void, KernelFailure> CheckGatedDeltaNetChunked(const ggml_tensor* 
 // F32 [128, 128, v_heads]. F32 [128 · v_heads · t + 128 · 128 · v_heads]:
 // the attention then the new state, as ggml_gated_delta_net lays them out.
 // From kGatedDeltaNetChunkedTokens tokens.
+// With a gate (GDNP3), the attention's place holds llmp.gdn.norm_gate of it
+// instead: each head's RMS norm (norm eps) times w F32 [128] and sigmoid(z)
+// (fn 1) or SiLU(z) (fn 2), z F32 or BF16 [128, v_heads, t] packed.
 struct GdnChunkShape {
   std::int64_t k_heads = 0;
   std::int64_t v_heads = 0;
   bool grouped = false;
   float eps = 0.0f;
   float l2_scale = 1.0f;
+  std::int32_t gate = 0;
+  float norm_eps = 0.0f;
+};
+// The fewest rows the gated form is selected for: its screen (GDNP3,
+// docs/experiments/m35-gdnp part 4) won with disjoint ranges from 1,024 rows
+// on GB10 (512 overlapped).
+inline constexpr std::int64_t kGdnChunkGateRows = 1024;
+struct GdnChunkGate {
+  ggml_tensor* z = nullptr;
+  ggml_tensor* w = nullptr;
+  std::int32_t fn = 0;
+  float eps = 0.0f;
 };
 ggml_tensor* GdnChunk(ggml_context* context, ggml_tensor* x, ggml_tensor* history,
                       ggml_tensor* weight, ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state,
-                      std::int64_t k_heads, bool grouped, float eps, float l2_scale);
+                      std::int64_t k_heads, bool grouped, float eps, float l2_scale,
+                      const GdnChunkGate& gate = {});
 GdnChunkShape GdnChunkShapeOf(const ggml_tensor* node);
+// llmp.gdn.gate_products (ir kGdnGateProducts; gdn_chunked.cu, GDNP3): a
+// Gated DeltaNet layer's alpha and beta products of x F32 [k, t] (weights
+// BF16 or F16 [k, heads] each, x rounded to their type) with llmp.gdn.gates'
+// epilogue: F32 [heads, t, 2], the decay's log softplus(alpha + dt_bias) · a
+// (dt_bias F32 or BF16, a F32 [heads]) then sigmoid(beta).
+// The fewest rows llmp.gdn.gate_products is selected for (its screen).
+inline constexpr std::int64_t kGdnGateProductsRows = 1024;
+ggml_tensor* GdnGateProducts(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha_w,
+                             ggml_tensor* beta_w, ggml_tensor* dt_bias, ggml_tensor* ssm_a);
+std::expected<void, KernelFailure> CheckGdnGateProducts(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGdnChunk(const ggml_tensor* node);
 
 // And two more fusions of Qwen3.8's Gated DeltaNet nodes, the same
@@ -749,6 +776,7 @@ std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch
                                                            ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnChunk(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGdnGateProducts(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnHistory(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeRoute(LaunchContext& launch, ggml_tensor* node);

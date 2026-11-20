@@ -516,6 +516,15 @@ constexpr std::array<Rule, 8> kGdnChunkRules = {
      {.operand = 5, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array kBf16F16 = {Encoding::kBF16, Encoding::kF16};
+constexpr std::array<Rule, 7> kGdnGateProductsRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kBf16F16, .layouts = kDense},
+     {.operand = 2, .encodings = kBf16F16, .layouts = kDense},
+     {.operand = 3, .encodings = kF32Bf16, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 8> kGatedDeltaRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -2907,6 +2916,42 @@ bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
   }
   return true;
 }
+// llmp.gdn.gate_products (GDNP3): both products' weights of one 16-bit type,
+// a depth of whole 128s, at most 64 heads (a multiple of 4). A speed-only
+// fusion: GB10 only, from kGdnGateProductsRows rows (its screen,
+// docs/experiments/m35-gdnp part 4).
+bool AcceptsGdnGateProducts(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.arch != kCutlassArch) return false;
+  const auto* x = Operand(q, 0);
+  const auto* wa = Operand(q, 1);
+  const auto* wb = Operand(q, 2);
+  const auto* dt = Operand(q, 3);
+  const auto* a = Operand(q, 4);
+  if (!x || !wa || !wb || !dt || !a || Has(q, 5) || Has(q, kOut + 2) || wa->encoding != wb->encoding)
+    return false;
+  // BF16 weights (Qwen3.8-27B FP8's) failed a quality cell of prereg-4 (FP8
+  // depth |PPL delta| 0.267 against main's 0.072 + 0.0909 at chunk 512), so
+  // by its decision they are not selected by default; F16 (EXL3's) passed.
+  if (wa->encoding != Encoding::kF16) return false;
+  const std::uint64_t k = x->ne[0], t = x->ne[1], heads = wa->ne[1];
+  if (k == 0 || k % 128 != 0 || k > static_cast<std::uint64_t>(INT32_MAX) || heads == 0 ||
+      heads % 4 != 0 || heads > 64 || t < static_cast<std::uint64_t>(kGdnGateProductsRows) ||
+      t > static_cast<std::uint64_t>(INT32_MAX / 2) || x->ne[2] != 1 || x->ne[3] != 1 ||
+      !ShapedOperand(q, 1, {k, heads, 1, 1}) || !ShapedOperand(q, 2, {k, heads, 1, 1}) ||
+      dt->ne[0] * dt->ne[1] * dt->ne[2] * dt->ne[3] != heads ||
+      a->ne[0] * a->ne[1] * a->ne[2] * a->ne[3] != heads ||
+      !ShapedOperand(q, kOut, {1, heads, t, 1}) || !ShapedOperand(q, kOut + 1, {1, heads, t, 1}))
+    return false;
+  if (x->memory && (x->memory->nb[0] != 4 || x->memory->nb[1] % 16 != 0 ||
+                    x->memory->view_offset % 16 != 0))
+    return false;
+  for (const auto* w : {wa, wb}) {
+    if (w->memory && (!PackedOf(w, 2) || w->memory->view_offset % 16 != 0)) return false;
+  }
+  if (dt->memory && !PackedOf(dt, dt->encoding == Encoding::kBF16 ? 2 : 4)) return false;
+  if (a->memory && !PackedOf(a, 4)) return false;
+  return true;
+}
 bool AcceptsGdnNormGate(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto p = ParamsOf<ir::NormGateParams>(q);
@@ -3094,7 +3139,8 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
   const auto* x = Operand(q, 0);
   const auto* g = Operand(q, 3);
   if (!p || !x || !g || !Operand(q, 1) || !Operand(q, 2) || !Operand(q, 4) || !Operand(q, 5) ||
-      !Operand(q, kOut) || !Operand(q, kOut + 1) || Has(q, 6) || Has(q, kOut + 2))
+      !Operand(q, kOut) || !Operand(q, kOut + 1) || Has(q, kOut + 2) || Has(q, 8) ||
+      p->gate > 2 || Has(q, 6) != (p->gate != 0) || Has(q, 7) != (p->gate != 0))
     return false;
   if (p->conv.head != 128 || p->conv.qk_channels == 0 || p->conv.qk_channels % 256 != 0 ||
       p->conv.eps < 0.0F || !std::isfinite(p->conv.eps) || !std::isfinite(p->conv.scale))
@@ -3127,6 +3173,21 @@ bool AcceptsGdnChunk(const ex::CapabilityQuery& q) {
   if (x->memory && x->memory->view_offset % (x->encoding == Encoding::kBF16 ? 8 : 16) != 0)
     return false;
   if (Operand(q, 2)->memory && Operand(q, 2)->memory->view_offset % 16 != 0) return false;
+  if (p->gate != 0) {
+    // The gated norm in the attention's place (GDNP3): z of its shape, F32
+    // or BF16, packed; an F32 weight of a head.
+    const auto* z = Operand(q, 6);
+    const auto* w = Operand(q, 7);
+    if (!std::isfinite(p->norm_eps) || p->norm_eps < 0.0F ||
+        t < static_cast<std::uint64_t>(kGdnChunkGateRows) ||
+        (z->encoding != Encoding::kF32 && z->encoding != Encoding::kBF16) ||
+        z->layout != Layout::kDense || w->encoding != Encoding::kF32 ||
+        w->layout != Layout::kDense || !ShapedOperand(q, 6, {128, heads, t, 1}) ||
+        w->ne[0] * w->ne[1] * w->ne[2] * w->ne[3] != 128)
+      return false;
+    if (z->memory && !PackedOf(z, z->encoding == Encoding::kBF16 ? 2 : 4)) return false;
+    if (w->memory && !PackedOf(w, 4)) return false;
+  }
   return true;
 }
 
@@ -4931,6 +4992,12 @@ const std::array kEntries = {
     Entry{kGdnChunkName, Cap(F(FusedKind::kGdnChunk), kGdnChunkRules, &AcceptsGdnChunk, false),
           "; selectable for the build's SASS architectures: heads of 128, a kernel of 4, from 64 "
           "tokens in the chunked recurrence's 64-token chunks"},
+    Entry{kGdnGateProductsName,
+          Cap(F(FusedKind::kGdnGateProducts), kGdnGateProductsRules, &AcceptsGdnGateProducts,
+              false),
+          "; selectable on GB10: F16 alpha and beta weights (BF16's quality cell failed) of whole "
+          "128-deep rows, at "
+          "most 64 heads, from 1,024 rows"},
     Entry{kGdnGatesName, Cap(F(FusedKind::kGdnGates), kHcNormRules, &AcceptsGdnGates, true),
           "; selectable for the build's SASS architectures: positive heads/rows, representable F32 "
           "planes"},

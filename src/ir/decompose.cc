@@ -2080,10 +2080,10 @@ Outputs DecomposeGdnOwnersStep(D& d, const ParamBytes& params) {
 // and the gates: the attention and the new state.
 Outputs DecomposeGdnChunk(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(6, 6)) {
+  const auto p = Get<GdnChunkParams>(params);
+  if (!d.need(p.gate != 0 ? 8 : 6, p.gate != 0 ? 8 : 6)) {
     return {};
   }
-  const auto p = Get<GdnChunkParams>(params);
   const TensorDesc rt = d.t(d.s(0));
   const TensorDesc gt = d.t(d.s(3));
   const TensorDesc st = d.t(d.s(5));
@@ -2121,7 +2121,33 @@ Outputs DecomposeGdnChunk(D& d, const ParamBytes& params) {
   if (!b.ok()) {
     return {};
   }
+  if (p.gate != 0) {
+    const NormGateParams np{.eps = p.norm_eps,
+                            .gate = p.gate == 2 ? NormGateFn::kSilu : NormGateFn::kSigmoid};
+    const TensorId gated = b.Fused(FusedKind::kNormGate, std::array{ran[0], d.s(7), d.s(6)}, np)[0];
+    if (!b.ok()) {
+      return {};
+    }
+    return Many({gated, ran[1]});
+  }
   return Many({ran[0], ran[1]});
+}
+
+Outputs DecomposeGdnGateProducts(D& d, const ParamBytes&) {
+  Builder& b = d.b();
+  if (!d.need(5, 5)) {
+    return {};
+  }
+  const TensorId alpha = b.MatMul(d.s(1), d.s(0));
+  const TensorId beta = b.MatMul(d.s(2), d.s(0));
+  if (!b.ok()) {
+    return {};
+  }
+  const Outputs gates = b.Fused(FusedKind::kGdnGates, std::array{alpha, beta, d.s(3), d.s(4)});
+  if (!b.ok()) {
+    return {};
+  }
+  return Many({gates[0], gates[1]});
 }
 
 Outputs DecomposeGdnGates(D& d, const ParamBytes&) {

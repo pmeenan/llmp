@@ -1,0 +1,47 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "GDNP3 (M3.5): the GDN prefill's gated output norm in the chunked recurrence's epilogue (gated llmp.gdn.chunk, planner fusion gdn_chunk_gate) and the alpha/beta products with their gates as one kernel (llmp.gdn.gate_products, planner fusion gdn_gate_products)",
+  "written": "2026-11-20, after the kernel epilogue, the fusion and its unit and planner tests were written, before any operator screen, quality dump or speed gate",
+  "change": "round-2 planner fusion gdn_chunk_gate: one owner's kGdnChunk (gdn_chunk's) whose attention only kNormGate (gdn_norm_gate's) reads becomes kGdnChunk with GdnChunkParams::gate (1 sigmoid, 2 SiLU) and the norm's z and weight as sources 6 and 7, emitted at the norm; the chunk's tail (history update and store, state reshape and store) moves after it. Not where the norm writes MXFP8 rows for a preparation (llmp.gdn.norm_gate's own fold). Kernel: GdnChunkedKernel<8, rows, kGate> computes the per-token sum of squares from the O accumulators (shuffles over the warp's 16 columns, 2 KB of shared memory over the 8 warps) and writes rms * o * w * gate(z) in the attention's F32 place. Selected wherever gdn_chunk is (GB10, from 64 rows).",
+  "baseline": "census of main 5739f804 (GDNP README): GdnNormGateKernel 130.1 ms (96 calls) at FP8 8K; GDNP2 gate (main add026bc's parent 9eb182ab): FP8 8K 1,913.3 tok/s, EXL3 4.0 1,100.1 (rerun)",
+  "invariant": {
+    "test": "tests/unit/qwen38_fused_test.cc GdnChunkIsTheConvolutionAndChunkedRecurrence (gated variants)",
+    "rule": "the gated output against FP64 (the FP64 attention's RMS norm, weight and sigmoid/SiLU of z): NMSE <= 2e-10 (the chunked kernel's bound), F32 and BF16 z, every token count and both head orders of the test; the state output bit for bit the ungated node's"
+  },
+  "operator_screen": {
+    "what": "llmp_gdn_chunk_bench --gate (and --gate --zbf16 at 4,096) at Qwen3.8-27B's shape, tokens 64-8,192, 7 alternated samples of 10 launches, GB10 --gpu: llmp.gdn.chunk then llmp.gdn.norm_gate (F32 out) against the gated llmp.gdn.chunk",
+    "rule": "selected from the smallest count from which every measured count is >= 1.05x the unfused pair with disjoint ranges (64 if all); a count below 1.05x but disjoint and faster is a paper cut only if the end-to-end gate passes; a count where the gated arm is slower (overlapping or below) raises the threshold above it",
+    "decision": "all counts >= 1.05x disjoint -> selected wherever gdn_chunk is; else threshold raised (capability rows) to the smallest count from which all win; no count wins (register spills or the epilogue's barrier cost) -> try the separate fused-op alternative (a norm-gate reading the chunk's output in place, BF16 z), screened the same way; neither wins -> not selected, report per-phase"
+  },
+  "quality": {
+    "keys": [
+      "q38-27b-fp8",
+      "q38-27b-exl3-4"
+    ],
+    "phases": [
+      "depth",
+      "short"
+    ],
+    "method": "F17's gate.sh native dumps (chunk 512) of this tree and of main's refbuild (add026bc), the same day, the same imports; same_dumps.py, then truth_verdict.py against the BF16 truth for any differing cell",
+    "rule": "per key, phase and metric (mean |dNLL|, hard mismatches, |PPL delta|) against the BF16 truth: candidate <= main + spread, spread = prereg-2.json's (FP8 depth 0.0668/12/0.0909, short 0.0549/1/0.6855; EXL3 4.0 depth 0.0069/1/0.013, short 0.0053/0/0.0224); closer to the truth than main passes. Bit identity is not expected (the sum of squares is in the accumulators' order, not rms_norm's float4 order)",
+    "decision": "pass -> default; a failing cell -> not selected by default, report"
+  },
+  "speed": {
+    "method": "gate.sh (this directory) NO_REF=1: this tree vs the refbuild of the main it is rebased on, the same import, 3 rounds rotating arm order, page cache dropped per arm; FP8 (spark) and EXL3 4.0 (spark-b)",
+    "expectation": "at most the census's norm-gate (130 ms of FP8's ~4,280 ms, 3%) minus the epilogue's cost inside the recurrence",
+    "rule": "8K prefill: >= 1.05x main with disjoint ranges, or a paper cut: the operator >= 1.05x with disjoint ranges at every selected count and the prefill median above main's maximum (disjoint gain); C1/C2/C4: no cell's median below main's minimum (decode plans are unchanged: gdn_chunk needs 64 rows of one owner). Running anywhere slower fails the gate.",
+    "decision": "pass -> land; a decode cell below main's range -> rerun both arms once and land only if within range; 8K prefill below main's minimum -> not selected, report with a per-kernel diff of the GDN layer"
+  },
+  "gate_products": {
+    "change": "round-0 planner fusion gdn_gate_products (before gdn_gates): the gates chain (alpha's product reshaped, + dt_bias, softplus, x A, reshaped; beta's product reshaped, sigmoid) with both products of one input and 16-bit weights becomes kGdnGateProducts(x, alpha_w, beta_w, dt_bias, a). Kernel GdnGateProductsKernel<BF16|F16 weights, F32|BF16 dt>: x F32 rounded to the weights' type on its load (the BF16 product's conversion; GGML's F16 product's), mma.sync m16n8k16 F32 accumulation, 32 rows a CTA and all 2 x heads columns, llmp.gdn.gates' epilogue. Capability: GB10 only, k a multiple of 128, heads a multiple of 4 up to 64, from kGdnGateProductsRows rows",
+    "baseline": "census of main 5739f804 at FP8 8K: Bf16Kernel 53.0 ms (96) + the BF16 GEMMs 40.9 ms (192) + the gates' elementwise kernels",
+    "invariant": "tests/unit/qwen38_fused_test.cc GdnGateProductsAreTheProductsAndTheirGates: decay and beta NMSE <= 1e-10 against FP64 over the same rounded operands (BF16 and F16 weights, F32 and BF16 dt_bias, 64-1,000 rows)",
+    "operator_screen": {
+      "what": "llmp_gdn_gate_products_bench at Qwen3.8-27B's shape (5,120 x 48, BF16 weights: the FP8 checkpoint's path), rows 1, 4, 16, 64-8,192, 7 alternated samples of 10 launches, GB10 --gpu: Bf16 conversion + two GemmBf16 + llmp.gdn.gates against llmp.gdn.gate_products; EXL3's F16 path is screened by the census (nsys, the GDN layer's gate kernels per 8K prefill, candidate against main)",
+      "rule": "kGdnGateProductsRows = the smallest count from which every measured count is >= 1.05x with disjoint ranges; a count below that keeps the unfused path (decode and verify rows included); if no count from 64 wins, not selected",
+      "decision": "as the rule; the F16 path is selected only if its census sum (gate products) is below main's (Bf16/convert + GEMMs + gates) at 8K by >= 1.05x, else the capability declines F16 weights"
+    },
+    "quality": "the same F17 dumps and rule as the norm-gate (one candidate tree carrying both), against main's refbuild the same day; a failing cell is bisected by disabling each pattern (Policy disabled patterns) before anything is selected",
+    "speed": "the same gate.sh run (one candidate carrying both fusions); the expectation adds at most the census's 94 ms (2.2%) at FP8 8K; the rule is the speed section's"
+  }
+}

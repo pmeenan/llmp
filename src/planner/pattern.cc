@@ -2858,6 +2858,14 @@ constexpr std::array kPatterns = {
             .match = &fusions::GdnConvMatch,
             .own_checks = true,
             .rewrite = &fusions::Rewrite},
+    // GDNP3: the gates with both of their products, where selected; before
+    // gdn_gates so a verify the capability takes is one kernel too.
+    Pattern{.name = "gdn_gate_products",
+            .result = ir::Fused(FusedKind::kGdnGateProducts),
+            .anchors = kAddAnchors,
+            .match = &fusions::GdnGateProductsMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite},
     Pattern{.name = "gdn_gates",
             .result = ir::Fused(FusedKind::kGdnGates),
             .anchors = kAddAnchors,
@@ -2894,6 +2902,15 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .round = 1},
+    // Round 2 (GDNP3): gdn_chunk's recurrence and gdn_norm_gate's gated
+    // norm of its attention as one kernel, the norm in its epilogue.
+    Pattern{.name = "gdn_chunk_gate",
+            .result = ir::Fused(FusedKind::kGdnChunk),
+            .anchors = kFusedAnchors,
+            .match = &fusions::GdnChunkGateMatch,
+            .own_checks = true,
+            .rewrite = &fusions::Rewrite,
+            .round = 2},
     Pattern{.name = "interleaved_norm_rope",
             .result = ir::Fused(FusedKind::kRmsNormMulRope),
             .anchors = kRopeAnchors,

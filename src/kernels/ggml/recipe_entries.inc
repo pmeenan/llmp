@@ -875,6 +875,12 @@ LLMP_GGML_RECIPE("llmp.gdn.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kGdnChun
                  1, ([](ConstNodes n) { return CheckGdnChunk(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnChunk(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.gdn.gate_products", llmp::ir::Fused(llmp::ir::FusedKind::kGdnGateProducts),
+                 "GdnGateProductsKernel<BF16 or F16 weights>: the alpha and beta products of one "
+                 "input on mma.sync (32 rows a block), llmp.gdn.gates' epilogue",
+                 1, ([](ConstNodes n) { return CheckGdnGateProducts(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGdnGateProducts(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gdn.conv", llmp::ir::Primitive(llmp::ir::Op::kSsmConv),
                  "GdnConvKernel<F32 or BF16 rows>: a head of a token a 128-thread block; "
                  "ssm_conv, silu, and rms_norm_f32<256>'s reduction for the query and key heads",

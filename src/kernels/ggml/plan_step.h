@@ -270,6 +270,7 @@ inline constexpr std::string_view kMoeCombineSortedName = "llmp.moe.combine_sort
 inline constexpr std::string_view kMoeGemvName = "llmp.moe.gemv";
 inline constexpr std::string_view kGdnConvName = "llmp.gdn.conv";
 inline constexpr std::string_view kGdnChunkName = "llmp.gdn.chunk";
+inline constexpr std::string_view kGdnGateProductsName = "llmp.gdn.gate_products";
 inline constexpr std::string_view kGdnNormGateName = "llmp.gdn.norm_gate";
 inline constexpr std::string_view kArgmaxName = "llmp.argmax";
 inline constexpr std::string_view kMxfp8QuantizeName = "llmp.mxfp8.quantize";
