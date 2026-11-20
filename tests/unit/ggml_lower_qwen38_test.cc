@@ -3555,6 +3555,22 @@ TEST(GgmlLowerQwen38Test, GatedDeltaNetCapabilitiesSelectLanesColumnsUpstreamOrD
     EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetLanesName);
   }
 
+  // 1b. From 64 tokens the chunked kernel; at 63 still lanes.
+  for (const auto [tokens, want] :
+       {std::pair<std::uint64_t, std::string_view>{64, kg::kGatedDeltaNetChunkedName},
+        {63, kg::kGatedDeltaNetLanesName}}) {
+    auto [graph, q] = build_graph(128, tokens, 4, 1);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, want) << tokens;
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, want) << tokens;
+  }
+
   // 2. s = 128, tokens = 8, scalar gate -> selects columns directly
   {
     auto [graph, q] = build_graph(128, 8, 4, 1);

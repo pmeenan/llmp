@@ -1917,6 +1917,23 @@ D64 55.6 -> 65.7, SWA 128 up to 2x. Limits: a shared-memory mask stage that halv
 D96's two blocks a multiprocessor costs 7%; the per-layer classification is 4-8% at 8K (30% on
 SWA). Bands re-screened to 128-row chunks. [m35-xm2b](experiments/m35-xm2b/README.md).
 
+### Chunked Gated DeltaNet prefill on BF16-pair tensor cores — 2026-11-19/20 (GDNP)
+
+`llmp.gated_delta_net.chunked` runs GGML's `gated_delta_net` node from 64 rows in 64-token chunks
+(WY/UT form; S^T K^T folded into the residual so W and U are never formed), `mma.sync` with F32
+accumulation, the F32 state in the accumulators, one CTA a value head. Precision: BF16 operands
+(part 1) cost NMSE 4e-6 against FP64 on real Qwen3.8-27B activations, spread over a dozen
+comparable roundings (no single operand to fix; TF32 everywhere would give 6e-8); BF16 pairs
+(hi + lo, three MMAs a product) on every operand and v in F32 give 4e-11, and fit 99 KB of shared
+memory by reusing q's pair for T and P after the state's products. The pairs cost 10-25% of the
+operator (half a chunk is its loads). Operator (GB10, Qwen3.8-27B shape) 1.7-2.0x over the
+token-recurrent `lanes` kernel at 64-4,096 tokens; 0.49x of FlashInfer's SM120 kernel at 4,096
+(BF16 inputs over TMA, warp-specialized). End to end 8K prefill FP8 1.015x, EXL3
+4.0 1.009x (a paper cut; part 1's BF16 operands gave 1.026x and 1.015x but failed one
+quality cell, EXL3 depth hard mismatches), decode unchanged; F17's quality cells all within main's. Next in the same layer (census at 8K FP8): the
+conv (140 ms) and key-grouped q/k repeats (115 ms) into the kernel's load, the norm-gate (130 ms).
+[Report](experiments/m35-gdnp/README.md)
+
 ### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
 
 `attention.gdn`'s `state_encoding = "f16"` (per-alias `recurrent_state_encoding`) stores the

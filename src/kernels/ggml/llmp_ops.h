@@ -465,6 +465,19 @@ std::expected<void, KernelFailure> CheckGatedDeltaNetColumns(const ggml_tensor* 
 inline constexpr std::int64_t kGatedDeltaNetLanesTokens = 16;
 bool GatedDeltaNetLanesFits(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGatedDeltaNetLanes(const ggml_tensor* node);
+// llmp.gated_delta_net.chunked: the same recurrence in 64-token chunks on
+// tensor cores (gdn_chunked.cu: the WY/UT form, the state F32 in the
+// accumulators), for prefill of at least kGatedDeltaNetChunkedTokens tokens
+// (the plan's structural choice, docs/experiments/m35-gdnp). Not bit for bit:
+// every product operand enters as a BF16 pair (hi + lo, three MMAs) and v in
+// F32, NMSE about 6e-11 against the FP64 recurrence. Its checks are the
+// lanes kernel's (16-byte aligned q, k, v and state); its launch needs
+// GatedDeltaNetChunkedSharedBytes of opt-in shared memory a block (every
+// build architecture, sm_86 and sm_121, has 99 KB) and refuses otherwise.
+inline constexpr std::int64_t kGatedDeltaNetChunkedTokens = 64;
+bool GatedDeltaNetChunkedFits(const ggml_tensor* node);
+std::size_t GatedDeltaNetChunkedSharedBytes();
+std::expected<void, KernelFailure> CheckGatedDeltaNetChunked(const ggml_tensor* node);
 
 // And two more fusions of Qwen3.8's Gated DeltaNet nodes, the same
 // arithmetic in the same order:
@@ -709,6 +722,8 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
 std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch,
                                                            ggml_tensor* node);
 std::expected<void, KernelFailure> RunGatedDeltaNetLanes(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunGatedDeltaNetChunked(LaunchContext& launch,
+                                                           ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnHistory(LaunchContext& launch, ggml_tensor* node);

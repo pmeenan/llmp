@@ -1743,6 +1743,22 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         directly; (d) the speed gate's main was refbuild 86e906c4, not the branch base 2648448e (TD1
         is test-only, no effect on GB10 timing); (e) nit: `RecurrentStateEncodingBytes` refuses at
         kMaxParams even for "f32".
+        *GDNP (2026-11-19/20, [report](experiments/m35-gdnp/README.md)):* `attention.gdn` prefill
+        from 64 rows runs `llmp.gated_delta_net.chunked` (64-token chunks on tensor cores over BF16
+        pairs, hi + lo and three MMAs a product, v in F32, the F32 state in the accumulators; every
+        GDN model and format). Census at 8K FP8 (main): lanes 281 ms, conv 141, norm-gate 130,
+        key-grouped q/k repeats 115, alpha/beta BF16 conversion and GEMMs 94; FlashInfer's
+        recurrence 1.30 ms at 8K against lanes' 5.9. Part 2 replaced part 1's BF16 operands: on
+        Qwen3.8-27B's dumped activations their error (NMSE 4e-6) was a dozen comparable roundings,
+        no operand dominant; the pairs give 4e-11 (F32 lanes 2e-13), and all 12 quality cells pass
+        against main d9d91f90 measured fresh (F17's lanes dumps were stale: main itself moved FP8
+        depth 0.0586 -> 0.0726 mean |dNLL| since). Operator 1.7-2.0x over lanes (64-4,096 tokens,
+        disjoint); 8K prefill 1.015x on FP8 and 1.009x on EXL3 4.0 against
+        main d9d91f90 (disjoint; part 1's BF16 kernel was 1.026x and 1.015x but failed one quality cell), a
+        paper cut; C1/C2/C4 within or above main's ranges.
+        Open: fold the conv and the q/k repeats into the chunked kernel's loads
+        (a planner fusion), overlap its loads, the norm-gate; FP8 prefill to 0.909 of vLLM; main's
+        FP8 truth distance drift since F17 (not this slice's; worth a bisect).
         Fixed (q38fused-sm86, RE-082): on sm_86 ptxas contracts GGML's one-float4 rms_norm scale into a
         multiply-add where sm_121a adds eps separately; `RmsNormScale` now follows the target's contraction.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)

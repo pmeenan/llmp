@@ -28,6 +28,20 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-084: Archived "main" quality dumps go stale: gate a kernel change against main measured the same day  (2026-11-20, status: worked-around, slice GDNP)
+
+GDNP part 1 compared its chunked GDN kernel's F17 distances to the BF16
+truth against F17's archived lanes dumps (`m35-f17/q/native-*.jsonl`) and
+concluded it was further from the truth than main (FP8 depth mean |dNLL|
+0.0715 vs 0.0586). Main `d9d91f90` measured fresh sits at 0.0726 / 11 /
+0.239 (mean / hard / |PPL|%): main itself had moved by more than the
+kernel did. Unrelated slices' arithmetic changes (GEMM tiles, quantize-once,
+attention kernels) shift these metrics by as much as a precision change, so
+a quality comparison needs main's dump from the current refbuild, plus
+main's own arms (prefill chunk 64 / 512 / 2,048; native is deterministic run
+to run) as its variance. `docs/experiments/m35-gdnp/` (prereg-2.json) does
+this; why main's FP8 distance grew since F17 is not bisected.
+
 ## RE-083: GgmlExtOps tests asserted GB10's device policy as if it were an invariant, so four failed on sm_86  (2026-11-19, status: fixed, slice TD1)
 
 Not a product bug on the workstation RTX 3080 Ti (sm_86, 80 SMs, cc 8.6).

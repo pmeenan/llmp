@@ -1,0 +1,29 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "GDNP (M3.5)",
+  "written": "2026-11-19, before the operator screen, the quality dumps and the speed gate",
+  "change": "llmp.gated_delta_net.chunked: GGML's gated_delta_net node (one sequence, 128-wide heads, scalar gate) in 64-token chunks on BF16 mma.sync (WY/UT form), selected over llmp.gated_delta_net.lanes from kGatedDeltaNetChunkedTokens tokens; decode and verify (<= 16 rows) keep their kernels; the recurrent state stays F32 (Q35-C8 default unchanged)",
+  "census": {
+    "method": "nsys census of one warm 8,192-ID prefill (census.sh nsys-native), main refbuild 5739f804, spark; vLLM's recurrence timed per operator in its image (vllm_ops.sh), spark-b",
+    "note": "the vLLM nsys census captured no kernels (68 KB trace); the operator timing replaces it for the recurrence"
+  },
+  "unit": {
+    "test": "Qwen38FusedTest.GatedDeltaNetChunkedIsTheRecurrenceInBf16",
+    "bound": "NMSE <= 5e-5 against the FP64 token recurrence for attention and final state at 64, 100 and 1,000 tokens (measured BF16 rounding level 1.6e-5 on sm_86 before this file; 3x headroom; a correctness bound, not the quality gate)"
+  },
+  "operator_screen": {
+    "what": "llmp_gdn_chunked_bench: lanes vs chunked at Qwen3.8-27B's shape (48 value, 16 key heads, tiled q/k), tokens 64, 128, 256, 512, 1024, 2048, 4096; GB10 --gpu; arms alternated, 7 samples each",
+    "rule": "the chunked kernel runs from the smallest token count at which it and every larger measured count are >= 1.05x lanes with disjoint sample ranges; kGatedDeltaNetChunkedTokens is set to that count (64 if all win); if no count wins, the slice does not select it"
+  },
+  "quality": {
+    "keys": ["q38-27b-fp8"],
+    "method": "F17's gate (../m35-f17-qwen35/gate.sh native KEY OUT short|depth at its chunk 512, then compare against vLLM's reference dump with bounds-KEY-PHASE.json, and truth_verdict.py against the BF16 truth with the reference's worst self-pair)",
+    "rule": "pass = F17's bounds against the reference pass, or (rule 11, quality not agreement) truth_verdict passes on every metric (native's distance to the BF16 truth <= vLLM's + vLLM's worst self-pair); otherwise the chunked kernel is not selected by default and the slice reports the numbers",
+    "also": "q38-27b-exl3-4 the same way when its dumps fit the session"
+  },
+  "speed": {
+    "method": "../m35-fp8p/gate.sh (8K prefill tok/s, C1/C2/C4 decode tok/s; this tree vs main refbuild 5739f804 on the same import, and vLLM v0.33.0), 3 rounds rotating arm order, page cache dropped per arm; EXL3 4.0 via ../m35-f17-qwen35/speed.sh or the same bench where time allows",
+    "rule": "8K prefill: >= 1.05x main with disjoint ranges (speed-feature rule), or a paper cut (operator >= 1.05x with disjoint ranges and no end-to-end cell below main's run-to-run range); C1/C2/C4: no cell below main's run-to-run range (decode plans keep their kernels). Running anywhere slower fails the gate.",
+    "decision": "pass -> land with the measured threshold; prefill win but a decode cell slower -> investigate (decode plans should be unchanged) before landing; no prefill win -> keep the kernel unselected and report the per-op numbers"
+  }
+}

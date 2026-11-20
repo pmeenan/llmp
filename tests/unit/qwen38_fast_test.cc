@@ -393,6 +393,9 @@ class Qwen38FastTest : public ::testing::Test {
     }
     switch (node->op) {
       case GGML_OP_GATED_DELTA_NET:
+        if (kg::GatedDeltaNetChunkedFits(node)) {
+          return kg::kGatedDeltaNetChunkedName;
+        }
         if (kg::GatedDeltaNetLanesFits(node)) {
           return kg::kGatedDeltaNetLanesName;
         }

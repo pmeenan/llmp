@@ -2663,6 +2663,14 @@ std::expected<void, KernelFailure> CheckGatedDeltaNetLanes(const ggml_tensor* no
   return {};
 }
 
+bool GatedDeltaNetChunkedFits(const ggml_tensor* node) {
+  return GatedDeltaNetColumnsFits(node) && node->src[2]->ne[2] >= kGatedDeltaNetChunkedTokens;
+}
+
+std::expected<void, KernelFailure> CheckGatedDeltaNetChunked(const ggml_tensor* node) {
+  return CheckGatedDeltaNetLanes(node);
+}
+
 std::expected<void, KernelFailure> CheckGemmBf16(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kGemmBf16, 2); !checked) {
     return checked;

@@ -261,6 +261,7 @@ inline constexpr std::string_view kBf16Name = "llmp.bf16";
 inline constexpr std::string_view kGemmBf16Name = "llmp.gemm.bf16";
 inline constexpr std::string_view kGatedDeltaNetColumnsName = "llmp.gated_delta_net.columns";
 inline constexpr std::string_view kGatedDeltaNetLanesName = "llmp.gated_delta_net.lanes";
+inline constexpr std::string_view kGatedDeltaNetChunkedName = "llmp.gated_delta_net.chunked";
 inline constexpr std::string_view kMoeRouteName = "llmp.moe.route";
 inline constexpr std::string_view kMoeQuantizeName = "llmp.moe.quantize";
 inline constexpr std::string_view kMoeGemmName = "llmp.moe.gemm.cutlass";

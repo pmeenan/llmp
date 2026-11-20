@@ -1,0 +1,38 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "GDNP part 2 (M3.5): the chunked GDN recurrence on BF16 pairs",
+  "written": "2026-11-20, after the precision census (dumps, emulator, the pairs kernel's dump check and a feasibility screen screen2.jsonl) and the fresh controls (main d9d91f90 and the BF16 kernel on F17's gate), before the pairs kernel's quality dumps, the gating operator screen (screen3) and the speed gate",
+  "change": "llmp.gated_delta_net.chunked takes every product operand as a BF16 pair (hi + lo, three mma.sync m16n8k16, F32 accumulation) and v in F32; the BF16-operand kernel of part 1 is replaced, not kept as a mode",
+  "controls": {
+    "why": "part 1 compared against F17's lanes dumps, made on an older main; main d9d91f90 measured fresh is further from the truth than those dumps (FP8 depth mean |dNLL| 0.0726 vs 0.0586), so every comparison here is against main measured the same day",
+    "main_d9d91f90": {
+      "q38-27b-fp8": {"depth": [0.0726, 11, 0.239], "short": [0.0601, 2, 0.327]},
+      "q38-27b-exl3-4": {"depth": [0.1049, 63, 0.646], "short": [0.0843, 8, 0.868]}
+    },
+    "main_arms": "main at prefill chunks 64, 512 (twice, identical) and 2,048: FP8 depth mean 0.0723-0.0739, hard 11-13, ppl 0.233-0.239; short 0.0569-0.0601, 1-2, 0.145-0.327; EXL3 4.0 depth 0.1048-0.1049, 62-63, 0.636-0.649; short 0.0840-0.0843, 8-8, 0.854-0.868",
+    "bf16_kernel_part1": {
+      "q38-27b-fp8": {"depth": [0.0727, 13, 0.114], "short": [0.0583, 0, 0.426]},
+      "q38-27b-exl3-4": {"depth": [0.1050, 66, 0.636], "short": [0.0844, 8, 0.831]}
+    },
+    "metrics": "[mean |dNLL|, hard mismatches, |PPL delta| %] to the BF16 truth (truth_verdict.py), chunk 512"
+  },
+  "quality": {
+    "keys": ["q38-27b-fp8", "q38-27b-exl3-4"],
+    "phases": ["depth", "short"],
+    "rule": "per key, phase and metric: pairs distance <= main's distance + spread, spread = max(the reference's worst self-pair (variance-KEY-PHASE.json), main's own arm range above); closer to the truth than main passes",
+    "spread": {
+      "q38-27b-fp8": {"depth": [0.0668, 12, 0.0909], "short": [0.0549, 1, 0.6855]},
+      "q38-27b-exl3-4": {"depth": [0.0069, 1, 0.013], "short": [0.0053, 0, 0.0224]}
+    },
+    "decision": "all 12 cells pass -> the pairs kernel is the default; any cell fails -> report it, and the kernel is not selected by default (the lanes kernel keeps prefill) unless the failing cell is also failed by main's own arms, which would make it main's noise"
+  },
+  "operator_screen": {
+    "what": "screen3: llmp_gdn_chunked_bench at Qwen3.8-27B's shape, tokens 64-4,096, 7 alternated samples of 10 launches, GB10 --gpu",
+    "rule": "as prereg.json: the threshold is the smallest count from which every measured count is >= 1.05x lanes with disjoint ranges (64 if all)"
+  },
+  "speed": {
+    "method": "gate.sh with NO_REF=1 (vLLM's arm measured in part 1): this tree vs main d9d91f90's refbuild on the same import, 3 rounds rotating arm order, page cache dropped per arm; FP8 on spark, EXL3 4.0 on spark-b",
+    "rule": "8K prefill: >= 1.05x main with disjoint ranges, or a paper cut (operator >= 1.05x with disjoint ranges and the prefill median not below main's minimum); C1/C2/C4: no cell's median below main's minimum (decode plans keep their kernels). Running anywhere slower fails the gate.",
+    "decision": "pass -> land; a decode cell below main's range -> rerun that cell's arms once (decode plans are unchanged) and land only if the rerun is within range; prefill below main's minimum -> not selected, report"
+  }
+}

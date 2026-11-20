@@ -1178,7 +1178,8 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads, 
   for (const kg::PlanStep& ps : lowered->plan.steps) {
     const std::string_view impl = ps.implementation;
     if (impl == kg::kSsmScanName || impl == kg::kGdnRectName ||
-        impl == kg::kGatedDeltaNetColumnsName || impl == kg::kGatedDeltaNetLanesName) {
+        impl == kg::kGatedDeltaNetColumnsName || impl == kg::kGatedDeltaNetLanesName ||
+        impl == kg::kGatedDeltaNetChunkedName) {
       found_fused = true;
     }
   }

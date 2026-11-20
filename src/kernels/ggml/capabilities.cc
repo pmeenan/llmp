@@ -3074,6 +3074,13 @@ bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
   return true;
 }
 
+// The chunked kernel's operands are the lanes kernel's, from 64 tokens
+// (kGatedDeltaNetChunkedTokens; docs/experiments/m35-gdnp's screen).
+bool AcceptsGatedDeltaChunked(const ex::CapabilityQuery& q) {
+  return AcceptsGatedDeltaLanes(q) &&
+         Operand(q, 2)->ne[2] >= static_cast<std::uint64_t>(kGatedDeltaNetChunkedTokens);
+}
+
 bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto* q_op = Operand(q, 0);
@@ -4882,6 +4889,10 @@ const std::array kEntries = {
           Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaLanes, false, {}, 2),
           "; selectable for the build's SASS architectures: one sequence of 128-wide heads, a "
           "scalar gate, past 16 tokens with 16-byte aligned operands and strides"},
+    Entry{kGatedDeltaNetChunkedName,
+          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaChunked, false, {}, 3),
+          "; selectable for the build's SASS architectures: the lanes kernel's operands, from 64 "
+          "tokens, in 64-token chunks on BF16-pair tensor cores"},
     Entry{
         kGdnRectName, Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaRect, false),
         "; selectable for the build's SASS architectures: rectangular state, heads within bounds"},

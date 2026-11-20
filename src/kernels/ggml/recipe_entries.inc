@@ -860,6 +860,15 @@ LLMP_GGML_RECIPE("llmp.gated_delta_net.lanes", llmp::ir::Primitive(llmp::ir::Op:
                    return RunGatedDeltaNetLanes(launch, n[0]);
                  }))
 
+LLMP_GGML_RECIPE("llmp.gated_delta_net.chunked",
+                 llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
+                 "GdnChunkedKernel<8>: 64-token chunks in the WY/UT form on BF16 mma.sync, one "
+                 "value head a block, the F32 state in the accumulators",
+                 1, ([](ConstNodes n) { return CheckGatedDeltaNetChunked(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGatedDeltaNetChunked(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.gdn.conv", llmp::ir::Primitive(llmp::ir::Op::kSsmConv),
                  "GdnConvKernel<F32 or BF16 rows>: a head of a token a 128-thread block; "
                  "ssm_conv, silu, and rms_norm_f32<256>'s reduction for the query and key heads",
