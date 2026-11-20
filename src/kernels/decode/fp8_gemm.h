@@ -40,12 +40,24 @@ struct Gemm {
   void* workspace = nullptr;  // Workspace() bytes, or null when that is 0
   const float* c = nullptr;   // the residual added in the epilogue, or none
   std::int64_t ldc = 0;
+  // The CUTLASS tile's rows: 0 takes TileRows' measured choice; 64 (the
+  // ping-pong tile) or 128 (the cooperative one) force it (benchmarks,
+  // tests). Either tile gives the same bits (fp8_gemm.cu).
+  int tile_m = 0;
+  // CUTLASS's tile swizzle: 0 takes the measured choice (SwizzleOf in
+  // fp8_gemm.cu); 1 (none), 2, 4 or 8 force it (benchmarks). The swizzle
+  // only orders the tiles: bits are the same.
+  int swizzle = 0;
 };
+
+// The tile rows a call of these sizes runs with when tile_m is 0, on the
+// current device.
+int TileRows(int m, int n, int k);
 
 bool Available();
 // The CUTLASS workspace a call of these sizes takes on the current device
 // (0 or a multiple of 256), with or without the residual operand c.
-std::size_t Workspace(int m, int n, int k, bool residual = false);
+std::size_t Workspace(int m, int n, int k, bool residual = false, int tile_m = 0);
 // Queues the GEMM on `stream` (a cudaStream_t): 0 on success; > 0 refused
 // with nothing queued (can_implement); < 0 a failure after queueing began.
 int Run(const Gemm& gemm, void* stream);

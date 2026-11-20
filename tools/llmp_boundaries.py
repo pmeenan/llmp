@@ -195,6 +195,12 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     # FA2's retained traits header its upstream __CUDA_ARCH__ >= 750 guard.
     "src/kernels/ggml/fa2_prefill.cu": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
     "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
+    # XM5: the block-FP8 GEMM's measured tile and swizzle bands (row counts
+    # the fp8_tiles screens measured on the GB10, docs/experiments/m35-xm5).
+    "src/kernels/decode/fp8_gemm.cu": {
+        384: "largest measured row count of the 64-row tile's half-SM grid band (XM5)",
+        896: "seven 128-row tiles, below the measured swizzle-2 band (XM5)",
+    },
     # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
     # infinities, the order-preserving sign flip, and codebook constants that
     # a format or an upstream decoder defines. They are not dimensions; the

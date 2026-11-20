@@ -128,6 +128,8 @@ struct Product {
   std::uint32_t vector_cluster = 0;            // launch.h
   std::uint32_t vector_input = 0;              // launch.h (benchmarks)
   std::uint32_t vector_mtile = 0;              // launch.h (benchmarks, tests)
+  std::uint32_t gemm_tile = 0;                 // RunFp8Gemm: fp8_gemm.h tile_m (benchmarks, tests)
+  std::uint32_t gemm_swizzle = 0;              // RunFp8Gemm: fp8_gemm.h swizzle (benchmarks)
   // RunFp8Gemm only (XM4). With `up`, the input is glu(x, up) (x the GLU's
   // gate, rows of up at up_stride floats; `glu` not swapped), computed as
   // GGML's GLU computes it while it is quantized. With `c`, y = the product

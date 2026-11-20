@@ -573,8 +573,12 @@ std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64
                              bool residual, bool prepared) {
   if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
-  const std::uint64_t workspace = fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs),
-                                                 static_cast<int>(k), residual);
+  // Sized for either tile, so that a forced tile (Product::gemm_tile) fits.
+  const auto workspace_of = [&](int tile) {
+    return fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k),
+                          residual, tile);
+  };
+  const std::uint64_t workspace = std::max(workspace_of(64), workspace_of(128));
   if (prepared) return workspace;
   return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) + workspace;
 }
@@ -704,12 +708,15 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .b_scales = reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
       .d = p.y,
       .ldd = static_cast<std::int64_t>(p.y_stride),
-      .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
-                                  static_cast<int>(op->k), residual) != 0
-                       ? workspace
-                       : nullptr,
+      .workspace =
+          fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
+                         static_cast<int>(op->k), residual, static_cast<int>(p.gemm_tile)) != 0
+              ? workspace
+              : nullptr,
       .c = p.c,
-      .ldc = static_cast<std::int64_t>(p.c_stride)};
+      .ldc = static_cast<std::int64_t>(p.c_stride),
+      .tile_m = static_cast<int>(p.gemm_tile),
+      .swizzle = static_cast<int>(p.gemm_swizzle)};
   const int quantized =
       prepared          ? 0
       : p.up != nullptr ? fp8::GluQuantize(static_cast<fp8::GluForm>(p.glu.kind), p.glu.limit,

@@ -52,7 +52,7 @@
 //
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
-//   fp8_gemm|fp8_fused|fp8_shared|nvfp4_w4a8]
+//   fp8_gemm|fp8_fused|fp8_shared|nvfp4_w4a8|fp8_tiles]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -94,6 +94,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "ir/op.h"
+#include "kernels/decode/fp8_gemm.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/nvfp4_w4a8.h"
@@ -195,6 +196,7 @@ class Bench {
   }
 
   bool RowsEnabled(std::int64_t rows) const { return rows_ == 0 || rows_ == rows; }
+  bool RowsExact(std::int64_t rows) const { return rows_ == rows; }
   cudaStream_t native() const { return native_; }
 
   std::uint64_t Allocate(std::uint64_t bytes, int fill = 0) {
@@ -1852,6 +1854,123 @@ void Fp8Gemm(Bench& b, std::string_view only) {
   }
 }
 
+// XM5: the block-FP8 GEMM's two CUTLASS tiles (fp8_gemm.h tile_m: 64, the
+// ping-pong tile, against 128, the cooperative one), plain and with the
+// epilogue residual (--residual on), on Fp8Gemm's shapes and rows 16 to 8192
+// (--rows one); with --swizzle on, CUTLASS's tile swizzle 1 (none), 2, 4 and 8
+// at the measured tile instead; with --confirm on, the measured choice
+// (tile and swizzle 0) against the fixed rule it replaced (64 rows up to 256,
+// swizzle 8 once N x K exceeds the L2). Enough weight copies rotate through each timed batch to
+// stream the weight from DRAM (at least 256 MiB of codes), as a model's
+// layers do; the input is quantized inside each call, as served.
+void Fp8Tiles(Bench& b, std::string_view only, bool residual_form, bool swizzles, bool confirm) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+  };
+  constexpr std::array<Shape, 14> kShapes = {{{"qwen27.q_proj", 5120, 12288},
+                                              {"qwen27.kv_proj", 5120, 1024},
+                                              {"qwen27.o_proj", 6144, 5120},
+                                              {"qwen27.gdn_qkv", 5120, 10240},
+                                              {"qwen27.gdn_z", 5120, 6144},
+                                              {"qwen27.gate_proj", 5120, 17408},
+                                              {"qwen27.down_proj", 17408, 5120},
+                                              {"mimo.q_proj", 4096, 8192},
+                                              {"mimo.o_proj", 8192, 4096},
+                                              {"mimo.shared_up", 4096, 2048},
+                                              {"dsv3.q_b_proj", 1536, 24576},
+                                              {"dsv3.o_proj", 16384, 7168},
+                                              {"dsv3.gate_proj", 7168, 18432},
+                                              {"dsv3.down_proj", 18432, 7168}}};
+  std::mt19937 rng(23);
+  for (const Shape& s : kShapes) {
+    if (!only.empty() && !s.name.starts_with(only)) continue;
+    const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+    format::TensorFormat f = Format(Encoding::kFp8Scaled, Layout::kSplit, s.k, s.n);
+    f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    f.params.fp8_inputs = true;
+    const std::size_t copies = std::max<std::size_t>(2, ((256ULL << 20) + k * n - 1) / (k * n));
+    std::vector<std::vector<decode::DevicePart>> parts;
+    for (std::size_t c = 0; c < copies; ++c) {
+      auto& sp = parts.emplace_back();
+      for (const auto& e : format::PartsOf(f).value().parts()) {
+        std::vector<std::uint8_t> bytes(e.bytes);
+        if (e.role == PartRole::kBlockScales) {
+          for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+            const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+            std::memcpy(bytes.data() + j, &v, 4);
+          }
+        } else {
+          for (auto& v : bytes) {
+            v = static_cast<std::uint8_t>(rng());
+            if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);  // not NaN
+          }
+        }
+        sp.push_back({.role = e.role, .address = b.Upload(bytes), .bytes = e.bytes});
+      }
+    }
+    for (const std::int64_t rows : {16,  32,  64,  96,  128, 192,  256,  288,  320,  352,  384,
+                                    512, 768, 832, 896, 960, 1024, 1088, 1536, 2048, 4096, 8192}) {
+      // The rows between the first screen's (XM5's confirmation): only by --rows.
+      const bool between =
+          rows == 288 || rows == 352 || (rows > 768 && rows < 1536 && rows != 1024);
+      if (!b.RowsEnabled(rows) || (between && !b.RowsExact(rows))) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      float* x = b.Upload(Normal(k * r64, 5));
+      float* residual = residual_form ? b.Upload(Normal(n * r64, 3)) : nullptr;
+      auto* y0 = Pointer<float>(b.Allocate(n * r64 * 4));
+      auto* y1 = Pointer<float>(b.Allocate(n * r64 * 4));
+      const std::uint64_t scratch_bytes = decode::Fp8GemmScratch(k, n, r64, residual_form);
+      void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+      const auto arm = [&](std::uint32_t tile, std::uint32_t swizzle, float* y) {
+        return b.Ours([&, tile, swizzle, y](void* stream, std::size_t r) -> Status {
+          decode::Product p{.weight = {.format = f, .parts = parts[r % copies]},
+                            .outputs = n,
+                            .x = x,
+                            .rows = r64,
+                            .x_stride = k,
+                            .y = y,
+                            .y_stride = n,
+                            .scratch = scratch,
+                            .scratch_bytes = scratch_bytes};
+          p.gemm_tile = tile;
+          p.gemm_swizzle = swizzle;
+          if (residual != nullptr) {
+            p.c = residual;
+            p.c_stride = n;
+          }
+          return decode::RunFp8Gemm(p, stream);
+        });
+      };
+      const std::string label = std::format("{} K{} N{}", s.name, s.k, s.n);
+      if (confirm) {
+        int device = 0, l2 = 0;
+        Cuda(cudaGetDevice(&device), "device");
+        Cuda(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device), "L2 size");
+        const std::uint32_t old_tile = rows > 256 ? 128 : 64;
+        const std::uint32_t old_swizzle = n * k > static_cast<std::uint64_t>(l2) ? 8 : 1;
+        const int tile =
+            decode::fp8::TileRows(static_cast<int>(rows), static_cast<int>(n), static_cast<int>(k));
+        b.Report(residual_form ? "fp8_confirm_add" : "fp8_confirm", label, rows,
+                 {std::format("fixed tile {} swizzle {}", old_tile, old_swizzle),
+                  std::format("measured (tile {})", tile)},
+                 {arm(old_tile, old_swizzle, y0), arm(0, 0, y1)}, y0, y1,
+                 static_cast<std::size_t>(n * r64), 1e-6);
+      } else if (swizzles) {
+        b.Report(residual_form ? "fp8_swizzle_add" : "fp8_swizzle", label, rows,
+                 {"swizzle 1", "swizzle 2", "swizzle 4", "swizzle 8"},
+                 {arm(0, 1, y0), arm(0, 2, y1), arm(0, 4, y1), arm(0, 8, y1)}, y0, y1,
+                 static_cast<std::size_t>(n * r64), 1e-6);
+      } else {
+        b.Report(residual_form ? "fp8_tiles_add" : "fp8_tiles", label, rows,
+                 {"fp8_gemm tile 64 (ping-pong)", "fp8_gemm tile 128 (cooperative)"},
+                 {arm(64, 0, y0), arm(128, 0, y1)}, y0, y1, static_cast<std::size_t>(n * r64),
+                 1e-6);
+      }
+    }
+  }
+}
+
 // XM4: the block-FP8 GEMM's fused forms against the separate operations the
 // plan ran before (GGML's ggml.swiglu into F32, the GEMM with its own input
 // quantization, GGML's ggml.add): a SwiGLU into a product with its residual
@@ -2353,8 +2472,8 @@ int main(int argc, char** argv) {
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
       selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
       selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused" &&
-      selected != "fp8_shared" &&
-      selected != "nvfp4_w4a8")
+      selected != "fp8_shared" && selected != "nvfp4_w4a8" &&
+      selected != "fp8_tiles")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -2381,6 +2500,20 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
     Fp8Gemm(b, only);
+  }
+  if (selected == "fp8_tiles") {
+    std::string_view only;  // --only: shapes starting with it
+    bool residual = false;  // --residual on: the epilogue-add form
+    bool swizzles = false;  // --swizzle on: the tile swizzles instead of the tiles
+    bool confirm = false;   // --confirm on: the measured choice against the fixed rule
+    for (int i = 1; i + 1 < argc; ++i) {
+      const std::string_view arg = argv[i], value = argv[i + 1];
+      if (arg == "--only") only = value;
+      if (arg == "--residual") residual = value == "on";
+      if (arg == "--swizzle") swizzles = value == "on";
+      if (arg == "--confirm") confirm = value == "on";
+    }
+    Fp8Tiles(b, only, residual, swizzles, confirm);
   }
   if (selected == "fp8_fused") {
     std::string_view only;  // --only: shapes starting with it

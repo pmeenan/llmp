@@ -40,6 +40,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "base/bytes.h"
@@ -469,6 +470,90 @@ TEST_F(Fp8GluTest, ProductAddInTheEpilogueIsTheProductThenTheAddAtTheFusedBand) 
     for (std::size_t i = 0; i < yn; ++i) want[i] += residual_host[i];
     const auto got = Get<float>(fused, yn);
     EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0) << "the epilogue's add differs";
+  }
+}
+
+// XM5: the GEMM's measured tile and swizzle (fp8_gemm.cu) only regroup and
+// reorder the same per-block arithmetic: every forced tile and swizzle gives
+// the measured choice's bits, plain and with the epilogue residual. The tile
+// rule: 64 rows to 256, 128 past 384, and between them 64 only while the
+// 128-row grid fills at most half the SMs.
+TEST_F(Fp8GluTest, TilesAndSwizzlesGiveTheSameBits) {
+  if (Arch() != 121 || !fp8::Available()) GTEST_SKIP() << "the FP8 GEMM is sm_121a's";
+  int device = 0, sms = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), cudaSuccess);
+  EXPECT_EQ(fp8::TileRows(256, 17408, 5120), 64);
+  EXPECT_EQ(fp8::TileRows(385, 128, 5120), 128);
+  EXPECT_EQ(fp8::TileRows(385, 1024, 5120), 128);
+  EXPECT_EQ(fp8::TileRows(257, 1024, 5120), 8 * 3 * 2 <= sms ? 64 : 128);
+  EXPECT_EQ(fp8::TileRows(384, 1024, 5120), 8 * 3 * 2 <= sms ? 64 : 128);
+  EXPECT_EQ(fp8::TileRows(320, 1024, 5120), 8 * 3 * 2 <= sms ? 64 : 128);
+  EXPECT_EQ(fp8::TileRows(320, 17408, 5120), 128);
+  std::mt19937 rng(53);
+  struct Case {
+    std::uint64_t k, n, rows;
+  };
+  // Qwen3.8-27B's kv_proj in the narrow-fill band; gdn_z (N x K past the
+  // L2) at eight 128-row tiles, the swizzle-2 band; a short-K one.
+  for (const Case cs : {Case{5120, 1024, 352}, Case{5120, 6144, 1000}, Case{1536, 2048, 300}}) {
+    SCOPED_TRACE(std::format("k {} n {} rows {}", cs.k, cs.n, cs.rows));
+    DeviceWeight w;
+    w.format = format::TensorFormat{.encoding = Encoding::kFp8Scaled,
+                                    .layout = Layout::kSplit,
+                                    .stacked = 1,
+                                    .shape = ir::ShapeOf({cs.k, cs.n})};
+    w.format.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    w.format.params.fp8_inputs = true;
+    for (const auto& e : format::PartsOf(w.format).value().parts()) {
+      std::vector<std::uint8_t> bytes(e.bytes);
+      if (e.role == format::PartRole::kBlockScales) {
+        for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+          const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+          std::memcpy(bytes.data() + j, &v, 4);
+        }
+      } else {
+        for (auto& v : bytes) {
+          v = static_cast<std::uint8_t>(rng());
+          if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+        }
+      }
+      w.parts.push_back({.role = e.role, .address = Upload(bytes), .bytes = e.bytes});
+    }
+    const std::size_t yn = cs.n * cs.rows;
+    const float* x = Upload(Values(cs.k * cs.rows, rng));
+    const float* residual = Upload(Values(yn, rng));
+    const auto poison = std::vector<float>(yn, std::numeric_limits<float>::quiet_NaN());
+    for (const bool add : {false, true}) {
+      const std::uint64_t need = decode::Fp8GemmScratch(cs.k, cs.n, cs.rows, add);
+      void* scratch = reinterpret_cast<void*>(Allocate(need));
+      const auto run = [&](std::uint32_t tile, std::uint32_t swizzle) {
+        float* y = Upload(poison);
+        decode::Product p{.weight = {.format = w.format, .parts = w.parts},
+                          .outputs = cs.n,
+                          .x = x,
+                          .rows = cs.rows,
+                          .x_stride = cs.k,
+                          .y = y,
+                          .y_stride = cs.n,
+                          .scratch = scratch,
+                          .scratch_bytes = need};
+        p.c = add ? residual : nullptr;
+        p.c_stride = cs.n;
+        p.gemm_tile = tile;
+        p.gemm_swizzle = swizzle;
+        const auto r = decode::RunFp8Gemm(p, nullptr);
+        EXPECT_TRUE(r.has_value()) << r.error();
+        return Get<float>(y, yn);
+      };
+      const auto want = run(0, 0);
+      for (const auto& [tile, swizzle] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+               {64, 0}, {128, 0}, {0, 1}, {0, 2}, {0, 4}, {0, 8}, {64, 8}, {128, 2}}) {
+        SCOPED_TRACE(std::format("add {} tile {} swizzle {}", add, tile, swizzle));
+        const auto got = run(tile, swizzle);
+        EXPECT_EQ(std::memcmp(want.data(), got.data(), yn * 4), 0);
+      }
+    }
   }
 }
 

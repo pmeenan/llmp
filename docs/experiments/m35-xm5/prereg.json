@@ -1,0 +1,39 @@
+{
+  "format": "llmp-prereg/1",
+  "slice": "XM5",
+  "written": "2026-11-19, before any screen of the tiles or swizzles below (the census came first)",
+  "census": "README.md lists every fixed product-kernel heuristic found (file, what it picks, on what basis); this prereg covers the ones screened",
+  "change": "fixed selection constants of the CUTLASS GEMMs replaced by measured tables where the alternative wins: block-FP8 W8A8 (decode/fp8_gemm.cu: tile rows 64 ping-pong vs 128 cooperative, fixed at rows > 256 'vLLM's'; tile swizzle 8 when N*K > L2 'vLLM's measurement')",
+  "numerics": "tile and swizzle only reorder or regroup the same per-K-block MMA and scale arithmetic; expected bit-equal (the screen compares the arms' outputs, relative RMS bound 1e-6). If any cell is not bit-equal, that alternative is not taken without the F17 quality gate (bounds-q38-27b-fp8-*), never loosened",
+  "operator_screen": {
+    "tool": "llmp_decode_templates --case fp8_tiles [--residual on] [--swizzle on] (spark-native, spark-b, --gpu, cache dropped by spark-job), arms alternated per batch, reps 32 x batches 5; weight copies rotated so >= 256 MiB of codes stream from DRAM per batch; input quantized in every call as served",
+    "shapes": "Qwen3.8-27B-FP8 (served: q_proj 5120x12288, kv_proj 5120x1024, o_proj 6144x5120, gdn_qkv 5120x10240, gdn_z 5120x6144, gate_proj 5120x17408, down_proj 17408x5120), MiMo-V2.6 and DeepSeek V3 block-FP8 shapes (K x N)",
+    "rows": [
+      16,
+      32,
+      64,
+      96,
+      128,
+      192,
+      256,
+      320,
+      384,
+      512,
+      768,
+      1024,
+      1536,
+      2048,
+      4096,
+      8192
+    ],
+    "rule": "an alternative replaces the current choice in a cell only where it is >= 1.05x with disjoint batch ranges (speed-feature rule, owner 2026-11-15); the table is written per (device sm_121, N*K or N class, row band) from the smallest measured band in which every measured shape of the class wins; no cell of the new table may be slower than the old choice beyond 1/1.05 at any measured shape (else the band shrinks or the old choice stays)",
+    "decision": "no cell wins -> the fixed constants stay, now with this screen as their provenance (comment + README), no e2e gate owed; some band wins -> measured table in fp8_gemm.cu with provenance, then the e2e gate below",
+    "result_rule_note": "tile and swizzle bands as screened: see README section 3; the swizzle band narrowed to 897-1,024 rows by the confirm screen (832/896 rows 0.97-0.99x)"
+  },
+  "speed": {
+    "written": "2026-11-19, after the operator screens and before the end-to-end run",
+    "tool": "gate.sh here (FP8P's gate.sh without vLLM): q38-27b-fp8 on spark, --gpu, 3 rounds alternating this tree and main's refbuild 851e66d9 on the same import; prefill at 1,024 IDs (swizzle band) and 4,448 IDs (4,096-row chunk + 352-row tail: kv_proj tile band), repeats 2-3; C1/C2/C4 batch (1,024-ID prompts: prefill wall and decode); page cache dropped per arm",
+    "bounds": "paper-cut rule (owner 2026-11-16): the operator cells are >= 1.05x with disjoint ranges (screens); land if no end-to-end cell is worse with disjoint ranges beyond 1% (median new/main < 0.99 and ranges disjoint); a gain is recorded, not required",
+    "decision": "a regressing cell -> drop the band whose rows that cell exercises (swizzle: 1,024-ID prefill and batch prefill; tile: 4,448-ID prefill), re-run that cell; no regression -> land both rules"
+  }
+}

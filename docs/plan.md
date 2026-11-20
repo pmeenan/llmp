@@ -292,6 +292,15 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       import-time or first-use screen, picks GEMM/GEMV tile and split per (device,
       encoding, shape, rows) for each product kernel family, replacing fixed heuristics;
       tables carry provenance like the existing measured bands.
+      *XM5-1 (2026-11-19, [report](experiments/m35-xm5/README.md)):* census of the
+      fixed selections (12, by family; the rest are already measured). The block-FP8
+      GEMM's tile and swizzle are now measured rules, bit-identical: 64-row tile to
+      384 rows where the 128-row grid fills at most half the SMs (kv_proj 1.23-1.29x),
+      swizzle 2 at 897-1,024 rows for K >= 4,096 (1.03-1.16x on 36 of 44 cells).
+      Qwen3.8-27B-FP8: 1,024-ID prefill 1.04x; other cells unchanged. Open: the
+      MXFP8/NVFP4/MoE CUTLASS tiles (one tile instantiated), MiMo shared_up's 512-row
+      tile and DeepSeek q_b_proj's 4,096-row swizzle, and the GGUF MMQ/MMVQ upstream
+      rules.
 - [ ] **XM6 lm_head and sampling**: the vocabulary projection and sampler as one fast
       path. Split-K and expert-major-style GEMV for large vocabularies at 1-4 rows,
       top-k/top-p on the device without a full-logit copy, and logprobs only when asked.

@@ -130,9 +130,38 @@ using WideC = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelS
 using NarrowC = Config<Shape<_64, _128, _128>,
                        cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120, float>;
 
-// The rows above which the cooperative 128-row tile runs (vLLM's).
+// Tile and swizzle by measurement (slice XM5, docs/experiments/m35-xm5/:
+// benchmarks/decode_templates --case fp8_tiles on the GB10, 48 SMs, 14
+// block-FP8 shapes of Qwen3.8-27B, MiMo-V2.6 and DeepSeek V3, rows 16 to
+// 8,192, plain and with the epilogue residual, weights streamed from DRAM).
+// Every alternative is bit-identical (relative RMS 0 in every cell).
+//
+// Tile rows. The ping-pong 64-row tile up to kNarrowRows (vLLM's bound,
+// confirmed: up to 256 rows 64 is never slower than 1/1.05 and up to 1.36x
+// faster); past kNarrowFillRows the cooperative 128-row tile (from 512 rows
+// 1.05-1.48x faster on 12 of the 14 shapes; MiMo's shared_up, N 2,048, keeps
+// a 1.14x 64-row win at 512 rows that no generic rule here separates). In
+// between, the 64-row tile only while the 128-row grid would occupy at most
+// half the SMs: there its doubled grid is 1.23-1.29x faster (Qwen3.8-27B's
+// kv_proj, N 1,024, at 288 to 384 rows: the only measured shape inside the
+// band, so the win rests on one shape); elsewhere the two are within noise
+// or 64 is up to 0.94x.
 constexpr int kNarrowRows = 256;
+constexpr int kNarrowFillRows = 384;
+// Swizzle. vLLM's 8 once the weight exceeds the L2 (at 4,096 and 8,192 rows
+// 8 beats 4 by 1.06-1.17x and no swizzle by up to 3x on every shape but
+// DeepSeek V3's q_b_proj, K 1,536, where 2 is 1.15x at 4,096 rows: open),
+// except at eight 128-row tiles
+// (kSwizzle2Rows, kSwizzle2MaxRows] with K of at least kSwizzle2MinK: there a
+// swizzle of 2 is 1.03-1.16x faster on 36 of 44 measured cells (960 and 1,024
+// rows, plain and with the residual), 0.994-1.03x on the rest, none slower
+// with disjoint ranges (confirm-swz.jsonl). At seven tiles (832, 896 rows) it
+// is 0.97-0.99x, at nine (1,088) neutral, at 2,048 rows it loses on the
+// long-K shapes, and at K 1,536 it is 0.95x at 1,024 rows.
 constexpr int kSwizzle = 8;
+constexpr int kSwizzle2Rows = 896;
+constexpr int kSwizzle2MaxRows = 1024;
+constexpr int kSwizzle2MinK = 4096;
 
 struct Device {
   int id = 0;
@@ -179,8 +208,11 @@ typename C::Gemm::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
   // The weight re-streamed from DRAM per row of tiles loses most of the
   // throughput once it exceeds the L2 (vLLM's measurement on the GB10);
   // swizzled tiles share it. Bit-identical either way.
-  if (dev.l2 > 0 && static_cast<std::int64_t>(g.n) * g.k > dev.l2)
-    arguments.scheduler.max_swizzle_size = kSwizzle;
+  if (g.swizzle > 0)
+    arguments.scheduler.max_swizzle_size = g.swizzle;
+  else if (dev.l2 > 0 && static_cast<std::int64_t>(g.n) * g.k > dev.l2)
+    arguments.scheduler.max_swizzle_size =
+        g.m > kSwizzle2Rows && g.m <= kSwizzle2MaxRows && g.k >= kSwizzle2MinK ? 2 : kSwizzle;
   return arguments;
 }
 
@@ -207,29 +239,57 @@ int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
 
 bool Available() { return true; }
 
-std::size_t Workspace(int m, int n, int k, bool residual) {
+namespace {
+int TileRowsOf(int m, int n, const Device& dev) {
+  if (m <= kNarrowRows) return 64;
+  if (m > kNarrowFillRows) return 128;
+  const std::int64_t grid = static_cast<std::int64_t>((n + 127) / 128) * ((m + 127) / 128);
+  return dev.sms > 0 && grid * 2 <= dev.sms ? 64 : 128;
+}
+bool WideOf(const Gemm& g, const Device& dev) {
+  return (g.tile_m != 0 ? g.tile_m : TileRowsOf(g.m, g.n, dev)) == 128;
+}
+}  // namespace
+
+int TileRows(int m, int n, int /*k*/) { return TileRowsOf(m, n, DeviceOf()); }
+
+std::size_t Workspace(int m, int n, int k, bool residual, int tile_m) {
   const Device dev = DeviceOf();
   static const float kAny = 0.0F;
-  const Gemm g{.m = m, .n = n, .k = k, .ldd = n, .c = residual ? &kAny : nullptr, .ldc = n};
-  const std::size_t bytes =
-      residual ? (m > kNarrowRows ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
-               : (m > kNarrowRows ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));
+  const Gemm g{.m = m,
+               .n = n,
+               .k = k,
+               .ldd = n,
+               .c = residual ? &kAny : nullptr,
+               .ldc = n,
+               .tile_m = tile_m};
+  const bool wide = WideOf(g, dev);
+  const std::size_t bytes = residual
+                                ? (wide ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
+                                : (wide ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));
   return (bytes + 255) / 256 * 256;
 }
 
 int Run(const Gemm& gemm, void* stream) {
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
+  if ((gemm.tile_m != 0 && gemm.tile_m != 64 && gemm.tile_m != 128) ||
+      (gemm.swizzle != 0 && gemm.swizzle != 1 && gemm.swizzle != 2 && gemm.swizzle != 4 &&
+       gemm.swizzle != 8))
+    return 1;
   auto* s = static_cast<cudaStream_t>(stream);
-  if (gemm.c != nullptr)
-    return gemm.m > kNarrowRows ? RunOf<WideC>(gemm, dev, s) : RunOf<NarrowC>(gemm, dev, s);
-  return gemm.m > kNarrowRows ? RunOf<Wide>(gemm, dev, s) : RunOf<Narrow>(gemm, dev, s);
+  const bool wide = WideOf(gemm, dev);
+  if (gemm.c != nullptr) return wide ? RunOf<WideC>(gemm, dev, s) : RunOf<NarrowC>(gemm, dev, s);
+  return wide ? RunOf<Wide>(gemm, dev, s) : RunOf<Narrow>(gemm, dev, s);
 }
 
 #else
 
 bool Available() { return false; }
-std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/) { return 0; }
+int TileRows(int /*m*/, int /*n*/, int /*k*/) { return 0; }
+std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, int /*tile_m*/) {
+  return 0;
+}
 int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }
 
 #endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
