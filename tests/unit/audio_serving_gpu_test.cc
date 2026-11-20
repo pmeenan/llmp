@@ -478,7 +478,8 @@ TEST_F(AudioServingGpu, TwoClipsArePlannedOnceEachWithTheirOwnKeys) {
     for (const auto& span : plan->spans) {
       EXPECT_EQ(images[window].digest, span.digest);
       for (std::uint32_t r = 0; r < span.rows; ++r)
-        ASSERT_EQ(keyed[prompt->media_first[window] + r], rt::Llm::MediaKey(span.digest, r));
+        ASSERT_EQ(keyed[prompt->media_first[window] + r],
+                  rt::Llm::MediaKey(span.digest, span.rows, r));
       ++window;
     }
   }

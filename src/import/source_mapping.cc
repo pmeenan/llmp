@@ -565,11 +565,13 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     const auto& a = table.auxiliary[i];
     if (a.prefix.empty() || !spec::IsSourceKey(a.prefix) || a.reason.empty() ||
         a.reason.size() > spec::kMaxText ||
+        (!a.mapped.empty() && (!a.prefix.ends_with('.') || !a.mapped.starts_with(a.prefix))) ||
         (!a.equals_tensor.empty() &&
          (a.prefix.ends_with('.') || !spec::IsSourceKey(a.equals_tensor) || a.equals_dim >= 4)))
       return Invalid();
     const auto matches_aux_raw = [&](std::string_view key) {
-      return a.prefix.ends_with('.') ? key.starts_with(a.prefix) : key == a.prefix;
+      return (a.prefix.ends_with('.') ? key.starts_with(a.prefix) : key == a.prefix) &&
+             (a.mapped.empty() || key != a.mapped);
     };
     const auto matches_aux = [&](std::string_view rule_key) {
       if (rule_key.empty()) return false;

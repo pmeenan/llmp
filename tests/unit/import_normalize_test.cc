@@ -1380,6 +1380,33 @@ TEST(ImportNormalizeTest, Gemma4SmallCheckpointsShareKvAndReadPerLayerInputs) {
   }
 }
 
+// P4b: the per-layer side input's media token is the checkpoint's declared pad
+// token (GGUF tokenizer.ggml.padding_token_id), 0 where it declares none; a
+// negative or non-integer declaration refuses. (Synthetic: every archived
+// Gemma 4 checkpoint declares pad 0.)
+TEST(ImportNormalizeTest, Gemma4MediaTokenIsTheCheckpointsPadToken) {
+  const auto media_token = [](Checkpoint s) -> std::optional<spec::ParamValue> {
+    auto p = test_support::NormalizeWithFixtureTarget(std::move(s), kFunded);
+    if (!p) return std::nullopt;
+    const auto& source = p->spec().stages.at(0).side.at(0).source;
+    const auto at = std::ranges::find(source.params, "media_token", &spec::Param::name);
+    return at == source.params.end() ? std::nullopt : std::optional(at->value);
+  };
+  const auto doc = test_support::gemma4::Fixture("e2b");
+  EXPECT_EQ(media_token(Gemma4FixtureCheckpoint(doc)), spec::ParamValue(std::int64_t{0}));
+  for (const std::int64_t id : {0, 5, 262143}) {
+    auto s = Gemma4FixtureCheckpoint(doc);
+    Value(s, "tokenizer.ggml.padding_token_id", id);
+    EXPECT_EQ(media_token(std::move(s)), spec::ParamValue(id)) << id;
+  }
+  auto negative = Gemma4FixtureCheckpoint(doc);
+  Value(negative, "tokenizer.ggml.padding_token_id", std::int64_t{-1});
+  EXPECT_FALSE(media_token(std::move(negative)).has_value());
+  auto text = Gemma4FixtureCheckpoint(doc);
+  Value(text, "tokenizer.ggml.padding_token_id", std::string("<pad>"));
+  EXPECT_FALSE(media_token(std::move(text)).has_value());
+}
+
 TEST(ImportNormalizeTest, ApprovedCompleteDescriptorInventoriesMatchExistingSpecs) {
   for (const bool g3 : {false, true}) {
     const auto doc = g3 ? test_support::gemma3::Fixture() : test_support::gemma2::Fixture();
@@ -2923,7 +2950,7 @@ TEST(ImportNormalizeSafetensorsTest, Gemma4NativeDirectGammaPreservesEveryNormRo
           entries.push_back(fixtures::E(tensor.name, dtype, std::move(shape)));
         }
         const auto config = std::string(R"({"model_type":"gemma4","text_config":{
-          "model_type":"gemma4_text","num_hidden_layers":6,"hidden_size":8,
+          "model_type":"gemma4_text","num_hidden_layers":6,"hidden_size":8,"pad_token_id":0,
           "intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,
           "num_global_key_value_heads":1,"head_dim":4,"global_head_dim":4,
           "max_position_embeddings":128,"rms_norm_eps":0.000001,"sliding_window":64,

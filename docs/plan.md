@@ -691,13 +691,19 @@ D1, D2 and T9 landed; details in the audit above):
 
 *P4b audio follow-ups:*
 
-- [ ] **P4b media_token**: read the audio/media token id from the checkpoint
-      (`Int("ple_input", "media_token", 0)` in `src/spec/mappings/gemma4.cc` is a
-      constant 0) instead of a mapping constant; done when an import with another
-      id serves it.
-- [ ] **N2** tighten the media-key match (`engine::MediaKey` is 31-bit; a
-      collision can reuse a prefix mid-span). Done when reuse needs the full
-      encoder-input identity and the backstop in `RunPrefill` is unreachable.
+- [x] **P4b media_token**: read the audio/media token id from the checkpoint
+      instead of a mapping constant. (MEDIA-P4N2: the mapping reads the pad
+      token, GGUF `tokenizer.ggml.padding_token_id`, HF `text_config.pad_token_id`,
+      falling back to 0 where undeclared; `side.per_layer` refuses an id past the
+      table's rows. Checked with a synthetic GGUF declaring other ids
+      (`Gemma4MediaTokenIsTheCheckpointsPadToken`): every archived E2B/E4B
+      checkpoint declares pad 0, so no real checkpoint with another id exists
+      and no artifact is re-imported (an import's spec is unchanged for pad 0).)
+- [x] **N2** tighten the media-key match. (MEDIA-P4N2: `MediaKeyRegistry`
+      makes a span's first-row key the property of its full identity, digest
+      and row count compared in full, rehashing a colliding hash; a reuse never
+      ends inside a span, so within a process `RunPrefill`'s start-inside refusal is unreachable;
+      `AFirstRowKeyCollisionBetweenSpansReusesNothing` forces the collision. A conversation restored from a previous process can still collide at 2^-31 and is refused.)
 - [x] **N3** plan each audio clip once per request (not per consumer); done when a request with one clip plans its windows once, checked in a test. (fill3: `ChatPrompt::audio_plans`; `AudioServingGpu.AClipIsPlannedOncePerRequest`.) [Record](m35-record.md#plan-entry-n3).
 - [ ] **Audio gates**: multi-sample precision spreads (several clips, repeated
       runs) for future audio gates in place of the single-clip spreads; also

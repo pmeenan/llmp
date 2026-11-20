@@ -1587,7 +1587,10 @@ stream). A side input that reads the stream as well as its table
 (`side_reads_stream`: Gemma 4 E2B/E4B's `side.per_layer`) may also mark
 `side_media_rows`: an injected encoder row (its history a media key)
 then reads the `media_token`'s table row and its own injected stream, as
-HF's `Gemma4Model` reads `pad_token_id`'s. Only such side inputs may sit
+HF's `Gemma4Model` reads `pad_token_id`'s (the mapping reads it from the
+checkpoint: GGUF `tokenizer.ggml.padding_token_id`, HF
+`text_config.pad_token_id`; 0 where undeclared; a negative id or one past
+the table's rows refuses). Only such side inputs may sit
 beside injected rows (slice P4b). Three cell rules join the contracts' (`CellKey`): fixed state
 (one cell a request rewritten whole, stored at `StateRow`), a cell per
 block of positions (whose held position is its last once complete), and a

@@ -110,6 +110,11 @@ std::expected<FragmentOut, std::string> SideEmit(Fragment& f) {
   if (Desc(b, table).ne(1) > static_cast<std::uint64_t>(kInt32)) {
     return std::unexpected("a per-layer table of more rows than a lookup indexes");
   }
+  if (const auto media = in.params.Int("media_token");
+      static_cast<std::uint64_t>(media) >= Desc(b, table).ne(1)) {
+    return std::unexpected(std::format("the per-layer media token {} is no row of the table's {}",
+                                       media, Desc(b, table).ne(1)));
+  }
   const float eps = F32(in.params.Real("eps"));
   // The token's rows, scaled.
   ir::TensorId picked = b.GetRows(table, f.step.SideRows(in.index, 1));

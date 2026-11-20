@@ -43,6 +43,7 @@
 #include "runtime/intake_limits.h"
 #include "runtime/kept_record.h"
 #include "runtime/llm_internal.h"
+#include "runtime/media_key.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
 #include "runtime/prefix_key.h"
@@ -329,20 +330,13 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   return opened;
 }
 
-std::int32_t Llm::MediaKey(const base::Sha256Digest& digest, std::uint32_t row) {
-  base::Sha256 hash;
-  hash.Update("llmp.media.row.v1");
-  hash.Update(std::as_bytes(std::span(digest)));
-  const std::array<std::uint8_t, 4> at{
-      static_cast<std::uint8_t>(row), static_cast<std::uint8_t>(row >> 8U),
-      static_cast<std::uint8_t>(row >> 16U), static_cast<std::uint8_t>(row >> 24U)};
-  hash.Update(std::as_bytes(std::span(at)));
-  const auto d = hash.Finish();
-  const std::uint32_t bits = std::uint32_t{d[0]} | (std::uint32_t{d[1]} << 8U) |
-                             (std::uint32_t{d[2]} << 16U) | (std::uint32_t{d[3]} << 24U);
-  // [-2^31 + 1, -2]: below every token ID and the -1 some readers keep
-  // for none.
-  return -2 - static_cast<std::int32_t>(bits % 0x7FFFFFFEU);
+std::int32_t Llm::MediaKey(const base::Sha256Digest& digest, std::uint32_t rows,
+                           std::uint32_t row) {
+  return MediaKeys().Key(digest, rows, row);
+}
+
+void Llm::MediaKeysOf(const base::Sha256Digest& digest, std::span<std::int32_t> out) {
+  MediaKeys().Fill(digest, out);
 }
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginMediaPrompt(
@@ -436,7 +430,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   session.injected_.reserve(media.size());
   session.media_spans_.reserve(media.size());
   for (const PromptMedia& m : media) {
-    for (std::uint32_t r = 0; r < m.rows; ++r) session.tokens_[m.first + r] = MediaKey(m.digest, r);
+    MediaKeysOf(m.digest, std::span(session.tokens_).subspan(m.first, m.rows));
     session.injected_.push_back({.first = m.first,
                                  .rows = m.rows,
                                  .values = m.values,

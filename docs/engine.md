@@ -875,13 +875,22 @@ placement and every image. Only a target's prompt rows take them
   cut, and takes one starting at its first row whole even past the tile
   rounding; a span wider than a chunk, or crossed by a checkpoint boundary,
   is refused before any work, and `RunPrefill` refuses a chunk that would
-  cut one or start inside one rather than clip it). Injected and token
+  cut one rather than clip it; none starts inside one: a reuse never ends
+  inside a span, see `MediaKeyRegistry`). Injected and token
   prompts join one wave like any prompt chunks.
 - **The runtime's entry** is `Llm::Branch::BeginMediaPrompt(tokens, media)`
   (`Llm::PromptMedia`: rows, values, the media's digest, bidirectional): a
-  prompt session whose history holds `Llm::MediaKey(digest, row)` at the
-  media's rows, so a prefix is reused only over the same media at the same
-  positions, while its steps read the caller's placeholder tokens. It is
+  prompt session whose history holds `Llm::MediaKey(digest, rows, row)` at
+  the media's rows, so a prefix is reused only over the same media at the
+  same positions, while its steps read the caller's placeholder tokens. A
+  key is 31 bits, so `MediaKeyRegistry` (`media_key.h`) makes a span's
+  first-row key the property of its full identity (digest and row count,
+  compared in full): a hash already another identity's, or a restored
+  history's, is rehashed under the next salt, and two identities never
+  share a first row key in a process (N2). A conversation restored from a
+  previous process (kept record, snapshot) keeps its reuse: the identity
+  hashing to its keys claims them; only a 31-bit collision with such a
+  history can still alias, and `RunPrefill` refuses it. It is
   refused on a model with drafters and on one set up without injected
   shapes (`ModelRunner::embeds_row_bytes`, measured from
   `ComponentSetupShapes(..., injected_prompts)`). A chat request with media

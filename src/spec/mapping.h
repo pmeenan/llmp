@@ -590,6 +590,10 @@ struct AuxiliaryNamespace {
   // source is refused. Empty: unchecked.
   std::string_view equals_tensor{};
   std::uint8_t equals_dim = 0;
+  // A prefix namespace only: one whole key under it that a parameter rule
+  // reads, so it is selected (Classify tries rules first), never auxiliary
+  // (Gemma 4's GGUF tokenizer.ggml.padding_token_id under "tokenizer.").
+  std::string_view mapped{};
 };
 
 // Source spellings and conventions overlay one architecture's component rules.

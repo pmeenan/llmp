@@ -23,6 +23,7 @@
 #include "engine/support.h"
 #include "llm_fixture.h"
 #include "providers/device_runtime.h"
+#include "runtime/media_key.h"
 #include "scheduler/commands.h"
 
 namespace {
@@ -4245,7 +4246,7 @@ TEST_F(MediaPromptLlmTest, InjectedRowsReachTheStepAndPrefixesAreKeyedByTheMedia
   // The history holds the media's keys at its rows, the tokens elsewhere.
   ASSERT_EQ(a.history().size(), prompt.size());
   for (std::uint32_t r = 0; r < 150; ++r)
-    EXPECT_EQ(a.history()[r], r < 110 ? prompt[r] : rt::Llm::MediaKey(d1, r - 110)) << r;
+    EXPECT_EQ(a.history()[r], r < 110 ? prompt[r] : rt::Llm::MediaKey(d1, 40, r - 110)) << r;
   // The next turn (the prompt and more text) over the same media reuses
   // the whole history; over other media at the same rows (another digest)
   // the history is no prefix of it, so nothing is reused (no turn
@@ -4266,7 +4267,7 @@ TEST_F(MediaPromptLlmTest, InjectedRowsReachTheStepAndPrefixesAreKeyedByTheMedia
   const Ran two = RunAlone(**changed);
   EXPECT_EQ(two.reused, 0U);
   ASSERT_EQ(a.history().size(), next.size());
-  EXPECT_EQ(a.history()[110], rt::Llm::MediaKey(d2, 0));
+  EXPECT_EQ(a.history()[110], rt::Llm::MediaKey(d2, 40, 0));
   // Nor do the placeholder tokens themselves match the media's keys.
   ASSERT_TRUE(a.Clear());
   auto reseeded = a.BeginMediaPrompt(prompt, media);
@@ -4463,13 +4464,11 @@ TEST_F(MediaPromptLlmTest, ReplayedStepsTakeEachRequestsOwnInjectedRows) {
   Close();
 }
 
-// A history that ends inside a span (a shorter media of the same digest
-// before it: only a key collision, or a digest reused for other rows, makes
-// one) is not reused past the span's start: the live history cannot be cut
-// there and no turn checkpoint precedes it, so the prompt is prefilled from
-// its start, the span whole, and completes (RunPrefill's refusal of a chunk
-// starting inside a span stays the backstop).
-TEST_F(MediaPromptLlmTest, AReuseEndingInsideASpanIsRoundedDownToItsStart) {
+// A history that ends inside a span's identity (a shorter media of the same
+// digest before it) shares no key with the whole span: the span's keys belong
+// to its digest and its row count together, so nothing of it is reused and the
+// prompt is prefilled from its start, the span whole, and completes.
+TEST_F(MediaPromptLlmTest, ASpanOfAnotherRowCountUnderOneDigestSharesNoKeys) {
   media_shapes_ = true;
   Start(false, false);
   const auto prompt = Prompt(150, 3);
@@ -4494,7 +4493,47 @@ TEST_F(MediaPromptLlmTest, AReuseEndingInsideASpanIsRoundedDownToItsStart) {
   EXPECT_EQ(ran.chunks, 3U);  // 64, 46 (cut before the span), 40
   EXPECT_EQ(Argmax(ran.last), ts::FakeLogit(6, 149, kWidth));
   ASSERT_EQ(a.history().size(), 150U);
-  EXPECT_EQ(a.history()[149], rt::Llm::MediaKey(d, 39));
+  EXPECT_EQ(a.history()[149], rt::Llm::MediaKey(d, 40, 39));
+  Close();
+}
+
+// N2: a 31-bit key collision between two spans' first rows reuses nothing.
+// The row hash is forced to collide for every identity at its first salt;
+// the registry compares identities in full, so the second span's keys are
+// rehashed, its prompt reuses nothing and RunPrefill's mid-span refusal is not reached.
+TEST_F(MediaPromptLlmTest, AFirstRowKeyCollisionBetweenSpansReusesNothing) {
+  struct Restore {
+    ~Restore() { rt::ResetMediaKeysForTest(nullptr); }
+  } restore;
+  rt::ResetMediaKeysForTest([](const llmp::base::Sha256Digest& d, std::uint32_t rows,
+                               std::uint32_t salt, std::uint32_t row) -> std::uint32_t {
+    if (salt == 0) return 4242U + row;  // every identity's salt-0 keys equal
+    return 99U * salt + std::uint32_t{d[0]} * 7919U + rows * 31U + row * 13U;
+  });
+  media_shapes_ = true;
+  Start(false, false);
+  const auto prompt = Prompt(150, 3);
+  std::vector<float> values(40, 6.0F), others(40, 7.0F);
+  const llmp::base::Sha256Digest d1{1}, d2{2};
+  EXPECT_EQ(rt::Llm::MediaKey(d1, 40, 0), rt::Llm::MediaKey(d1, 40, 0));
+  EXPECT_NE(rt::Llm::MediaKey(d1, 40, 0), rt::Llm::MediaKey(d2, 40, 0));
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  const std::array first_media{
+      rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = values, .digest = d1}};
+  auto first = a.BeginMediaPrompt(prompt, first_media);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  RunAlone(**first);
+  std::vector<std::int32_t> next(prompt.begin(), prompt.end());
+  for (const std::int32_t t : Prompt(20, 11)) next.push_back(t);
+  const std::array other_media{
+      rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = others, .digest = d2}};
+  auto second = a.BeginMediaPrompt(next, other_media);
+  ASSERT_TRUE(second.has_value()) << second.error();
+  const Ran ran = RunAlone(**second);
+  EXPECT_EQ(ran.reused, 0U);
+  EXPECT_NE(a.history()[110], rt::Llm::MediaKey(d1, 40, 0));
+  EXPECT_EQ(a.history()[110], rt::Llm::MediaKey(d2, 40, 0));
   Close();
 }
 

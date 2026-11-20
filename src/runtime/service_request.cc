@@ -1673,6 +1673,18 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
   return std::nullopt;
 }
 
+namespace {
+// The keys of a span of `rows` rows at `first` (Llm::MediaKeysOf: the keys
+// belong to the span's full identity, its row count included), the rows past
+// the prompt's end dropped.
+void KeyRows(const base::Sha256Digest& digest, std::uint32_t rows, std::uint32_t first,
+             std::vector<std::int32_t>& out) {
+  std::vector<std::int32_t> keys(rows);
+  Llm::MediaKeysOf(digest, keys);
+  for (std::uint32_t r = 0; r < rows && first + r < out.size(); ++r) out[first + r] = keys[r];
+}
+}  // namespace
+
 std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPrompt& rendered,
                                             std::span<const std::int32_t> tokens) {
   std::vector<std::int32_t> out(tokens.begin(), tokens.end());
@@ -1693,8 +1705,7 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
       for (const auto& span : plan->spans) {
         if (image >= rendered.media_first.size()) return out;
         const std::uint32_t first = rendered.media_first[image++];
-        for (std::uint32_t r = 0; r < span.rows && first + r < out.size(); ++r)
-          out[first + r] = Llm::MediaKey(span.digest, r);
+        KeyRows(span.digest, span.rows, first, out);
       }
     }
     return out;
@@ -1717,8 +1728,7 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
             VideoFrameDigest(model.vision(), content, model.vision().spans != VisionSpans::kNone,
                              index, sampling->frame);
         const std::uint32_t first = rendered.media_first[image++];
-        for (std::uint32_t r = 0; r < sampling->rows && first + r < out.size(); ++r)
-          out[first + r] = Llm::MediaKey(digest, r);
+        KeyRows(digest, sampling->rows, first, out);
       }
       continue;
     }
@@ -1739,8 +1749,7 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
       out.resize(std::min<std::size_t>(first, out.size()));
       return out;
     }
-    for (std::uint32_t r = 0; r < *rows && first + r < out.size(); ++r)
-      out[first + r] = Llm::MediaKey(digest, r);
+    KeyRows(digest, *rows, first, out);
   }
   return out;
 }

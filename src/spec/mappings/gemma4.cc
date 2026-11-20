@@ -178,6 +178,7 @@ constexpr std::array kTensors = {
                .fallback = names::kTokenEmbd.gguf},
 };
 
+constexpr std::string_view kPadToken = "tokenizer.ggml.padding_token_id";
 constexpr std::string_view kEps = "attention.layer_norm_rms_epsilon";
 constexpr std::string_view kFfn = "feed_forward_length";
 
@@ -266,11 +267,13 @@ constexpr std::array kPerLayerParams = {
     Real("ple_input", "input_scale", 0.70710678118654752),
     // The token an injected media row reads its table row by: the pad
     // token, as HF's Gemma4Model replaces multimodal IDs with
-    // pad_token_id before the per-layer lookup (slice P4b). Gemma 4's pad
-    // is 0 in every archived E2B/E4B checkpoint (GGUF
-    // tokenizer.ggml.padding_token_id, HF text_config.pad_token_id); the
-    // importer keeps tokenizer metadata auxiliary (rules.h kGgufAuxiliary),
-    // so the mapping states it rather than reads it.
+    // pad_token_id before the per-layer lookup (slice P4b). Read from the
+    // checkpoint (GGUF tokenizer.ggml.padding_token_id; HF
+    // text_config.pad_token_id, aliased below); a checkpoint that declares
+    // none gets 0, Gemma's <pad> and the config class's default. A
+    // negative id refuses (ParamSpec) and so does one past the per-layer
+    // table's rows (side.per_layer's emit).
+    FromKey("ple_input", "media_token", kPadToken, kInt),
     Int("ple_input", "media_token", 0),
     FromKey("ple", "eps", kEps, kReal),
     Name("ple", "input", "ple_input"),
@@ -429,6 +432,16 @@ constexpr ServingRecipe kServing{.family = "Gemma",
 constexpr std::array kGates = {GateRule{.key = kPolicyExperts, .kind = "ffn.moe"},
                                GateRule{.key = kPolicyPerLayer, .kind = "side.per_layer"}};
 
+// kGgufAuxiliary, its tokenizer metadata but for the pad token the per-layer
+// side input's media token reads (P4b).
+static_assert(kGgufAuxiliary.size() == 3 && kGgufAuxiliary[1].prefix == "tokenizer.");
+constexpr std::array kGemma4GgufAuxiliary{
+    kGgufAuxiliary[0],
+    AuxiliaryNamespace{.prefix = "tokenizer.",
+                       .reason = "tokenizer metadata retained for the writer",
+                       .mapped = kPadToken},
+    kGgufAuxiliary[2]};
+
 constexpr Mapping kMapping{
     .architecture = "gemma4",
     .version = 1,
@@ -445,7 +458,7 @@ constexpr Mapping kMapping{
     .serving = &kServing,
     .containers = kGgufContainers,
     .gates = kGates,
-    .auxiliary = kGgufAuxiliary,
+    .auxiliary = kGemma4GgufAuxiliary,
 };
 
 constexpr std::array kGemma4LayerTypeCodes{
@@ -635,6 +648,7 @@ constexpr std::array kGemma4KeyAliases = {
     KeyAlias{"use_double_wide_mlp", "use_double_wide_mlp"},
     keys::kBidirectional,
     KeyAlias{"text_config.model_type", "text_model_type"},
+    KeyAlias{"pad_token_id", kPadToken},
     KeyAlias{"rope_parameters.full_attention.rope_type", "rope.full.type"},
     KeyAlias{"rope_parameters.sliding_attention.rope_type", "rope.local.type"},
     keys::kLayerCount,
@@ -810,7 +824,7 @@ constexpr std::array<SourceDialect, 7> kGemma4Dialects = {
                   .params = kParams,
                   .tensors = kTensors,
                   .folds = {},
-                  .auxiliary = kGgufAuxiliary,
+                  .auxiliary = kGemma4GgufAuxiliary,
                   .trailing_ignored_tensors = kGemma4SharedKvGguf,
                   .trailing_ignored_key = kSharedKv,
                   .policies = kPolicies,

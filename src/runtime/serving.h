@@ -594,8 +594,13 @@ class Llm : public Served {
     int owner = 0;
     std::uint32_t grid_w = 0, grid_h = 0;
   };
-  // The history's key of media row `row` (a negative ID no token has).
-  static std::int32_t MediaKey(const base::Sha256Digest& digest, std::uint32_t row);
+  // The history's key of row `row` of a media span of `rows` rows under
+  // `digest` (a negative ID no token has; MediaKeyRegistry: the span's
+  // first-row key belongs to its full identity, digest and rows, alone, so a
+  // reuse never ends inside a span). MediaKeysOf fills a span's keys at once.
+  static std::int32_t MediaKey(const base::Sha256Digest& digest, std::uint32_t rows,
+                               std::uint32_t row);
+  static void MediaKeysOf(const base::Sha256Digest& digest, std::span<std::int32_t> out);
   // Host conversation ownership over this model's immutable metadata. Only
   // this model constructs branches; each names one of its native state slots.
   // A branch never registers or owns another model.

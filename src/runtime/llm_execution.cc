@@ -97,8 +97,7 @@ Status Llm::Setup() {
   // (the tests') has no chat turns. Nor has a token stage whose rows take
   // the caller's side IDs (a speech talker: its runner builds its prompts),
   // which may keep a tokenizer without a chat template.
-  if (parts->target_artifact && entry_.artifact &&
-      parts->target_artifact->id() == *entry_.artifact)
+  if (parts->target_artifact && entry_.artifact && parts->target_artifact->id() == *entry_.artifact)
     artifact_content_ = parts->target_artifact->content_digest();
   turnless_ = parts->source && parts->source->SideRowsAreCallers(0);
   side_steps_ = turnless_ && parts->side_steps;
@@ -1956,8 +1955,11 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       en::SpansWithin(std::span<const en::InjectedRows>(session.injected_), unit.past, unit.rows,
                       injected, &en::InjectedRowsPart);
       // A chunk holds each bidirectional span it touches whole (PlanRows):
-      // one it would cut, or start inside (a reuse that ended within a span,
-      // only by a media key collision), is refused, never clipped.
+      // one it would cut, or start inside, is refused, never clipped. A
+      // first-row media key belongs to one full span identity
+      // (MediaKeyRegistry) and ReusePrompt rounds any reuse down to a span's
+      // start (MediaSafePrefix), so only a 31-bit collision with a history
+      // restored from a previous process reaches the second case (N2).
       bool cut = false;
       for (const en::RowSpan& s : session.media_spans_) {
         const std::uint64_t end = std::uint64_t{s.first} + s.rows;
