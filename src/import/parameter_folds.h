@@ -54,15 +54,19 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
 // whose roles all carry components::WeightRole::small_parameter (biases,
 // sinks, rotary frequencies), whose stored encoding a role does not declare
 // and whose roles all take F32: a safetensors checkpoint's BF16 attention
-// biases and sinks. Chosen by the roles each tensor binds and its encoding,
-// never by architecture or size, and done once here rather than at every
-// step. Only whole dense BF16 or F16 tensors of one copied source qualify;
-// a kernel or bulk weight carries no marker and never widens. Not a catalog
-// fold (the values are unchanged): the returned outputs, in order, are
-// those now F32.
-// `sources` are the checkpoint's tensors the outputs' parts name; a source
-// read through a transform (a deinterleave, a scalar or CSF decode) is not
-// widened.
+// biases and sinks. Also (NV4P-GLIM) every parameter whose roles all carry
+// components::WeightRole::f32_read (norm scales and the other per-channel
+// parameters a component reads as F32 only, through a per-step convert) and
+// take F32, whatever encodings they declare, up to kMaxFoldedBytes as F32:
+// the convert is done once here instead of at every step (Muse Glimmer 30B
+// NVFP4: 209 converts a decode step). Chosen by the roles each tensor binds and its encoding
+// (and, for f32_read, the 1 MiB cap), never by architecture, and done once here rather than at
+// every step. It runs where the normalizer applies import folds (normalize.cc); an import that
+// takes no fold there (EXL3 without part rules, GGUF, whose norms are F32) keeps its encodings.
+// Only whole dense BF16 or F16 tensors of one copied source qualify; a kernel or bulk weight
+// carries no marker and never widens. Not a catalog fold (the values are unchanged): the returned
+// outputs, in order, are those now F32. `sources` are the checkpoint's tensors the outputs' parts
+// name; a source read through a transform (a deinterleave, a scalar or CSF decode) is not widened.
 std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
     const spec::Stage& stage, std::span<const Tensor> sources,
     std::vector<TensorAssembly>& outputs);

@@ -163,13 +163,19 @@ constexpr std::array kMixParams{
 };
 enum : std::uint16_t { kMixNorm, kMixDown, kMixUp, kMixFn, kMixBase, kMixScale, kMixPostNorm };
 constexpr std::array kMixRoles{
-    WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
     WeightRole{.name = "down"},
     WeightRole{.name = "up"},
     WeightRole{.name = "fn"},
     WeightRole{.name = "base", .encodings = kF32Only},
     WeightRole{.name = "scale", .encodings = kF32Only},
-    WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "post_norm",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
 };
 
 std::expected<std::vector<RoleShape>, std::string> MixShapes(const Instance& in) {

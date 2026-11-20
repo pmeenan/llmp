@@ -3799,8 +3799,9 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
   auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
   EXPECT_TRUE(valid.has_value()) << valid.error();
   // The BF16 attention biases and sinks, whose roles take F32 or F16 and
-  // F32, are widened to F32 here, once; the BF16 norms and router, whose
-  // roles take BF16, and the bulk weights stay as stored.
+  // F32, are widened to F32 here, once; so are the BF16 norms and router
+  // bias, whose roles take BF16 but read them as F32 only (WeightRole::
+  // f32_read, NV4P-GLIM); the bulk weights stay as stored.
   const auto encoding = [&](std::string_view name) {
     const auto& tensors = plan->canonical().tensors;
     const auto at = std::ranges::find(tensors, name, &spec::SourceTensor::name);
@@ -3809,10 +3810,10 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
   };
   for (const char* widened :
        {"blk.0.attn_q.bias", "blk.0.attn_k.bias", "blk.0.attn_v.bias", "blk.0.attn_output.bias",
-        "blk.1.attn_sinks.weight", "blk.1.ffn_down_exps.bias"})
+        "blk.1.attn_sinks.weight", "blk.1.ffn_down_exps.bias", "blk.0.attn_norm.weight",
+        "blk.0.ffn_gate_inp.bias"})
     EXPECT_EQ(encoding(widened), Encoding::kF32) << widened;
-  for (const char* kept : {"blk.0.attn_norm.weight", "blk.0.ffn_gate_inp.bias",
-                           "blk.0.attn_q.weight", "token_embd.weight"})
+  for (const char* kept : {"blk.0.attn_q.weight", "token_embd.weight"})
     EXPECT_EQ(encoding(kept), Encoding::kBF16) << kept;
 }
 

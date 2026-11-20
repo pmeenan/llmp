@@ -1,0 +1,17 @@
+{
+ "slice": "NV4P-GLIM addendum 1 (M3.5)",
+ "written": "2026-11-20, after the cause was found (nsys kernel diff, diagnostic, untimed for the gate) and before the fixed import is scored or timed",
+ "cause": "not the W8A8 product: decode rows 1-4 run the same W8A16 VectorKernel<Fp8ScaledSplit> products in old, new and new-opt-out (FP8 GEMM min_rows 32). The 2026-11-20 import stores Muse's 209 norm scales as BF16 (the checkpoint's encoding), the old import (2026-11-17 seal) as F32; the runtime converts each BF16 norm scale to F32 every step (NormScale): 209 extra cpy_scalar_contiguous<bf16,float> launches a decode step in both new arms (nsys, glim2-nsys3/4, spark). The per-call FillScaleGrid is prefill only (720 launches, 1.5 ms of 339 ms of FP8 GEMM time in a C2 run): not a decode cost, left as is.",
+ "fix": "importer: a role the component reads as F32 only (WeightRole::f32_read: every norm-scale-like role of the decoder components, read through NormScale / F32Parameters) widens a whole BF16/F16 copy exactly to F32 at import (WidenUndeclaredParameters, at most 1 MiB as F32). Generic by role and encoding; no model or shape condition. Takes effect on re-import only.",
+ "operator_screen": "the operator is the norm-scale convert itself: the fixed import must show 0 cpy_scalar_contiguous<bf16,float> launches in a decode step (nsys kernel count, as in glim2-nsys3), against 209 in the 2026-11-20 import. Qwen3.8-27B NVFP4's served artifact is not re-imported here, so its plans are unchanged; its re-import (gaining the same widening) is a separate gated item.",
+ "arms": {"old": "shared-store artifact 8d9bd2ca (content 7eabae54, W8A16 FP8, F32 norms)", "fixed": "llmp import of nvidia/Muse-Glimmer-30B-NVFP4@47818374 with this tree (W8A8 declared, F32 norms)", "runtime": "one spark-native build of this tree for both arms on each Spark"},
+ "quality": "unchanged harness and bounds (prereg.json): the fixed artifact against vLLM b256/b512/b1024 with bounds-short-nvfp4.json (hard <= 1, mean |dNLL| <= 0.070, |PPL| <= 1.0%). The widening is exact, so the scores are expected to equal the 2026-11-20 new import's; any bound exceeded fails as before.",
+ "speed": "unchanged protocol and rules (prereg.json, speed.sh): 3 rounds alternated fixed/old, --gpu, cache dropped per arm, on spark and on spark-b. 8K prefill >= 1.05x old with disjoint ranges; C1/C2/C4 and 8K decode: each fixed median >= old min less old range.",
+ "decision_tree": {
+  "quality pass, prefill >= 1.05x disjoint, every decode cell within its bound on both Sparks": "replace the shared-store artifact on spark and spark-b (one copy each), tick NV4P-GLIM, docs",
+  "a decode cell fails on one Spark only, within 0.1% of its bound, and passes on the other": "one more 3-round set on that Spark only; the second set governs; still failing: do not replace, hand back",
+  "a decode cell fails on both Sparks": "do not replace; hand back with the cell and the kernel diff",
+  "quality exceeds a bound": "do not replace; report (no truth re-gate available)",
+  "prefill < 1.05x or overlapping": "do not replace; record"
+ }
+}

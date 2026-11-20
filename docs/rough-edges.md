@@ -28,6 +28,19 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-086: A re-import A/B also compares every other encoding the importer changed since the old import: Muse's "W8A8 decode cost" was 209 per-step BF16 norm converts  (2026-11-20, status: fixed, slice NV4P-GLIM)
+
+NV4P-GLIM's first gate blamed a 0.4% C2 decode loss on the W8A8 declaration (the opt-out arm
+looked like old), but decode rows never reach the FP8 GEMM (min 32 rows). An nsys kernel diff of
+one decode step (old, new, new opt-out) showed identical products and 209 extra
+`cpy_scalar_contiguous<bf16,float>` launches in both new arms: the old artifact (sealed 2026-11-17
+from an older import) stored the norm scales as F32, the fresh import as the checkpoint's BF16, and
+`NormScale` converted each one every step. Fix: `WeightRole::f32_read` widens such parameters at
+import. Lesson: before attributing an import A/B delta to the intended change, diff the two
+artifacts' `index.json` formats (every tensor's encoding and params) and, for a decode delta, one
+step's kernel list (nsys `--cuda-graph-trace=node`, `glim2-step.py`-style window between argmax
+kernels); a three-run opt-out arm within 0.1-0.3% is not proof.
+
 ## RE-085: Two translation units instantiating the same CUTLASS block-scaled GEMM kernel left one copy without its shared-memory attribute, so `cudaLaunchKernel` failed with "invalid argument"  (2026-11-19, status: worked-around, slice NV4P)
 
 Spark (GB10, sm_121a), CUDA 13, CUTLASS's SM120 block-scaled NVFP4 GEMM

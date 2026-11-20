@@ -1726,10 +1726,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         NVFP4 prefill is about 0.55 of vLLM (GDN, attention and norm kernels, the GLU's F32 round
         trip), and the per-alias opt-out for
         W8A8 on ModelOpt FP8 is the existing `fp8_activation_encoding`.
-        - [ ] **NV4P-GLIM** Muse Glimmer 30B NVFP4 (artifact `8d9bd2ca…`) is also ModelOpt
-          `MIXED_PRECISION` with per-tensor FP8 layers; its next re-import switches them to W8A8
-          under the D-130 amendment, and nothing has gated that (NV4P measured Qwen3.8-27B only).
-          Re-import it, gate it against its vLLM bounds, and measure 8K prefill against main.
+        - [x] **NV4P-GLIM** Muse Glimmer 30B NVFP4 (artifact `8d9bd2ca…`) re-imported under the D-130
+          amendment (W8A8 on its ModelOpt per-tensor FP8 layers) and gated (2026-11-20,
+          [report](experiments/m35-nv4p-glim/README.md)). The first gate's 0.4% C2 decode loss was not
+          the W8A8 product (decode rows keep W8A16) but 209 per-step BF16-to-F32 norm-scale converts
+          the fresh import introduced (the old seal stored them F32; nsys, RE-086); fixed generically at
+          import (`WeightRole::f32_read`: norm-scale roles read as F32 only widen a plain BF16/F16 copy
+          once). Fixed import (content `29bbaa7c…`): quality passes F3's vLLM bounds in all three
+          geometries (hard 0, mean 0.059-0.064 of 0.070, PPL within 0.27%), 8K prefill 1.304x / 1.296x
+          old (spark / spark-b, disjoint), C1/C2/C4 and 8K decode 0.997-1.003x, every cell within its
+          pre-registered bound; it replaced the old import in both shared stores. Open: re-import the
+          other HF-imported artifacts (Qwen3.8-27B NVFP4/FP8 first) to drop their norm converts, each
+          gated; widening reshaped/permuted parameters (HF conv taps, GDN tiled heads) and EXL3's
+          fold-less imports is not done.
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs
         the checkpoint's declared W8A8 (`fp8_inputs` at import; input quantized per row and 128-group,
         CUTLASS SM120 blockwise FP8 GEMM, `llmp.decode.fp8_gemm`, GB10 from 32 rows; D-130 amendment,

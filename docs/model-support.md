@@ -163,7 +163,7 @@ the GB10 (measured, F7c).
 XM8c built dp4a NVFP4 decode products over int8 and over the declared FP4 activations; no served
 NVFP4 checkpoint selects them (declared W4A4 on scale atoms), so none of these rows changed
 (Qwen3.8 27B NVFP4 speculative C1 21.3-22.1 tok/s with and without; [report](experiments/m35-xm8c/README.md)).
-NV4P: Qwen3.8 27B NVFP4's ModelOpt per-tensor FP8 linears (attention, GDN) declare W8A8 at import (re-import; D-130 amendment accepted by the owner 2026-11-20) and its W4A4 MLP runs a declared FP4 GEMM in the decode module: 8K prefill 2.08x main (0.536 of vLLM), C1/C2/C4 unchanged, quality within F17's vLLM bounds (Muse Glimmer 30B NVFP4's artifact `8d9bd2ca…` predates the amendment and still runs W8A16; its re-import is open, plan NV4P-GLIM); Llama 3.3 70B NVFP4 logits byte-identical to main, 8K prefill 1.047x ([report](experiments/m35-nv4p/README.md)).
+NV4P: Qwen3.8 27B NVFP4's ModelOpt per-tensor FP8 linears (attention, GDN) declare W8A8 at import (re-import; D-130 amendment accepted by the owner 2026-11-20) and its W4A4 MLP runs a declared FP4 GEMM in the decode module: 8K prefill 2.08x main (0.536 of vLLM), C1/C2/C4 unchanged, quality within F17's vLLM bounds (Muse Glimmer 30B NVFP4, artifact `8d9bd2ca…`, re-imported under it, plan NV4P-GLIM: vLLM quality passes, 8K prefill 1.30x, C1/C2/C4 0.997-1.003x on both Sparks; its norm scales now widen to F32 at import, [report](experiments/m35-nv4p-glim/README.md)); Llama 3.3 70B NVFP4 logits byte-identical to main, 8K prefill 1.047x ([report](experiments/m35-nv4p/README.md)).
 
 ### Workflow for adding a model
 
@@ -2227,7 +2227,8 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   1.096× (1.175× at the old 4,096-row chunk); 131K in 150.5 s against 162.8 s;
   swap exact.
 - **Other quants (rule 11):** ModelOpt NVFP4
-  (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`; artifact `2eae57bb…`, not approved)
+  (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`; artifact `8d9bd2ca…`, content `29bbaa7c…` since
+  NV4P-GLIM's W8A8 re-import, 8K prefill 1.30x the W8A16 import, [report](experiments/m35-nv4p-glim/README.md); not approved)
   passes its short gate against vLLM's own spread (1 hard mismatch in three
   geometries, the bound file's floor of 1; the prose rule gives 0) and decodes within 5.4% at 8K, **prefill −65.7%
   (failed; its 386 projections run the decode-matrix kernels at 4,096 rows)**; the ExLlamaV3 4.0 bpw checkpoint

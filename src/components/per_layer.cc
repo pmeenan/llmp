@@ -77,7 +77,7 @@ enum : std::uint16_t { kTable, kProjection, kProjectionNorm };
 constexpr std::array kSideRoles{
     WeightRole{.name = "table", .rows_on_demand = true, .import_transform = {.row_table = true}},
     WeightRole{.name = "projection"},
-    WeightRole{.name = "projection_norm", .encodings = kNormEncodings},
+    WeightRole{.name = "projection_norm", .encodings = kNormEncodings, .f32_read = true},
 };
 
 struct SideDims {
@@ -189,7 +189,7 @@ enum : std::uint16_t { kGate, kBlockProjection, kPostNorm };
 constexpr std::array kBlockRoles{
     WeightRole{.name = "gate"},
     WeightRole{.name = "projection"},
-    WeightRole{.name = "post_norm", .encodings = kNormEncodings},
+    WeightRole{.name = "post_norm", .encodings = kNormEncodings, .f32_read = true},
 };
 
 std::string_view BlockInput(const Instance& in) { return in.params.Name("input"); }

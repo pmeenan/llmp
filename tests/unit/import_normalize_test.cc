@@ -2414,6 +2414,32 @@ TEST(ImportNormalizeSafetensorsTest, OnlyModelSubConfigLeavesMatchSharedProvenan
   }
 }
 
+// A route's output: the payload copied, or (WeightRole::f32_read,
+// NV4P-GLIM) a BF16 per-channel parameter widened exactly to F32 (each
+// value's bits shifted up 16) or F16 one (the same value in F32).
+std::uint32_t WidenedBits(Encoding encoding, std::uint32_t v) {
+  if (encoding == Encoding::kBF16) return v << 16U;
+  const std::uint32_t sign = (v & 0x8000U) << 16U, exp = (v >> 10U) & 0x1FU, man = v & 0x3FFU;
+  if (exp == 0x1FU) return sign | 0x7F800000U | (man << 13U);
+  if (exp != 0) return sign | ((exp + 112U) << 23U) | (man << 13U);
+  return sign | std::bit_cast<std::uint32_t>(std::ldexp(static_cast<float>(man), -24));
+}
+bool RoutedExactly(const Tensor& source, std::span<const std::byte> payload,
+                   std::span<const std::byte> output) {
+  if ((source.format.encoding != Encoding::kBF16 && source.format.encoding != Encoding::kF16) ||
+      output.size() != payload.size() * 2)
+    return std::ranges::equal(payload, output);
+  for (std::size_t i = 0; i < payload.size() / 2; ++i) {
+    const auto v = std::to_integer<std::uint32_t>(payload[2 * i]) |
+                   (std::to_integer<std::uint32_t>(payload[2 * i + 1]) << 8U);
+    std::uint32_t got = 0;
+    for (std::size_t k = 0; k < 4; ++k)
+      got |= std::to_integer<std::uint32_t>(output[4 * i + k]) << (8U * k);
+    if (got != WidenedBits(source.format.encoding, v)) return false;
+  }
+  return true;
+}
+
 TEST(ImportNormalizeSafetensorsTest, ModelOptMxfp4SafetensorsNormalizesAndRoutesEveryPart) {
   auto entries = fixtures::TinyQwen2HfEntries();
   for (auto& entry : entries) {
@@ -2481,7 +2507,8 @@ TEST(ImportNormalizeSafetensorsTest, ModelOptMxfp4SafetensorsNormalizesAndRoutes
     ASSERT_EQ(member.route.input_bytes(), member.extent.bytes);
     std::vector<std::byte> output;
     output.reserve(member.route.output_bytes());
-    auto execution = member.route.Start();
+    std::vector<std::byte> workspace(member.route.workspace_bytes());
+    auto execution = member.route.Start(workspace);
     ASSERT_TRUE(execution);
     const auto payload = std::span(shard).subspan(member.extent.offset, member.extent.bytes);
     const PartSink sink = [&](std::uint64_t offset,
@@ -2494,7 +2521,7 @@ TEST(ImportNormalizeSafetensorsTest, ModelOptMxfp4SafetensorsNormalizesAndRoutes
     auto consumed = execution->Consume(0, payload, sink);
     ASSERT_TRUE(consumed);
     ASSERT_TRUE(execution->Finish());
-    EXPECT_TRUE(std::ranges::equal(payload, output)) << source_tensor.name;
+    EXPECT_TRUE(RoutedExactly(source_tensor, payload, output)) << source_tensor.name;
     ++routed;
   }
   EXPECT_EQ(routed, plan->source().tensors.size());
@@ -2566,12 +2593,13 @@ TEST(ImportNormalizeSafetensorsTest, HfFp8InverseScaleCompanionNormalizesAndRout
       output.insert(output.end(), bytes.begin(), bytes.end());
       return {};
     };
-    auto execution = member.route.Start();
+    std::vector<std::byte> workspace(member.route.workspace_bytes());
+    auto execution = member.route.Start(workspace);
     ASSERT_TRUE(execution);
     const auto payload = std::span(shard).subspan(member.extent.offset, member.extent.bytes);
     ASSERT_TRUE(execution->Consume(0, payload, sink));
     ASSERT_TRUE(execution->Finish());
-    EXPECT_TRUE(std::ranges::equal(payload, output)) << source.name;
+    EXPECT_TRUE(RoutedExactly(source, payload, output)) << source.name;
   }
 }
 
@@ -2653,7 +2681,7 @@ TEST(ImportNormalizeSafetensorsTest, HfFp8Bf16InverseScalesWidenExactlyToF32) {
     ASSERT_TRUE(execution->Consume(0, payload, sink));
     ASSERT_TRUE(execution->Finish());
     if (source.part != format::PartRole::kBlockScales) {
-      EXPECT_TRUE(std::ranges::equal(payload, output)) << source.name;
+      EXPECT_TRUE(RoutedExactly(source, payload, output)) << source.name;
       continue;
     }
     widened = true;
@@ -2871,7 +2899,9 @@ TEST(ImportNormalizeTest, LlamaMappingSynthesizesLlama3FrequencyScaledRope) {
 }
 
 // Gemma 4 HF/MLX store direct gamma, unlike Gemma 2/3. The reader and
-// writer route must retain both the values and the small vectors' source dtype.
+// writer route must retain the values exactly: in the source dtype, or (a
+// BF16 or F16 norm its roles read as F32 only, WeightRole::f32_read;
+// NV4P-GLIM) widened exactly to F32 at import.
 TEST(ImportNormalizeSafetensorsTest, Gemma4NativeDirectGammaPreservesEveryNormRoleAndEncoding) {
   constexpr std::array<std::uint32_t, 4> f32{0xBF000000, 0, 0x3D800000, 0x3FC00000};
   constexpr std::array<std::uint32_t, 4> bf16{0xBF00, 0, 0x3D80, 0x3FC0};
@@ -2955,7 +2985,9 @@ TEST(ImportNormalizeSafetensorsTest, Gemma4NativeDirectGammaPreservesEveryNormRo
           const auto& output = plan->parts().outputs()[member.output];
           if (output.name.find("norm") == std::string::npos) continue;
           ++norms;
-          EXPECT_EQ(output.format.encoding, encoding);
+          // BF16/F16 norms widen (every norm role reads F32 only); F32 stays.
+          const bool widened = encoding != Encoding::kF32;
+          EXPECT_EQ(output.format.encoding, widened ? Encoding::kF32 : encoding) << output.name;
           EXPECT_EQ(output.format.layout, format::Layout::kDense);
           ASSERT_LE(member.extent.offset + member.extent.bytes, bytes.size());
           const auto input = std::span(bytes).subspan(member.extent.offset, member.extent.bytes);
@@ -2973,8 +3005,18 @@ TEST(ImportNormalizeSafetensorsTest, Gemma4NativeDirectGammaPreservesEveryNormRo
           };
           ASSERT_TRUE(run->Consume(0, input, sink));
           ASSERT_TRUE(run->Finish());
-          EXPECT_EQ(actual.size(), input.size());
-          EXPECT_TRUE(std::ranges::equal(actual, input)) << output.name;
+          if (!widened) {
+            EXPECT_EQ(actual.size(), input.size());
+            EXPECT_TRUE(std::ranges::equal(actual, input)) << output.name;
+            continue;
+          }
+          ASSERT_EQ(actual.size(), input.size() * 2);
+          for (std::size_t j = 0; j < input.size() / 2; ++j) {
+            std::uint32_t got = 0;
+            for (std::size_t k = 0; k < 4; ++k)
+              got |= std::to_integer<std::uint32_t>(actual[4 * j + k]) << (8U * k);
+            EXPECT_EQ(got, f32[j % 4]) << output.name << " value " << j;
+          }
         }
         EXPECT_EQ(norms, moe ? 55U : 37U);  // 9/6 norms per block plus final norm.
       }
@@ -3226,8 +3268,10 @@ TEST(ImportNormalizeSafetensorsTest, Qwen35MlxNormsAreConverterFoldedAndHfNormsA
       const auto& output = plan->parts().outputs()[member.output];
       if (!output.name.ends_with("norm.weight")) continue;
       ++norms;
-      const bool gated = output.name == "blk.0.ssm_norm.weight";
-      EXPECT_EQ(output.format.encoding, mlx || gated ? Encoding::kBF16 : Encoding::kF32);
+      // MLX's converter-folded norms and the gated GDN norm (not zero-centered,
+      // no fold) widen exactly at import too: their roles read them as F32
+      // only (WeightRole::f32_read; NV4P-GLIM).
+      EXPECT_EQ(output.format.encoding, Encoding::kF32);
       std::vector<std::byte> input(member.extent.bytes), actual(member.route.output_bytes());
       // In-memory reader fixtures have no backing pathname; feed their exact
       // recorded source extent into the same output route the writer uses.
@@ -3246,12 +3290,10 @@ TEST(ImportNormalizeSafetensorsTest, Qwen35MlxNormsAreConverterFoldedAndHfNormsA
       };
       ASSERT_TRUE(run->Consume(0, input, sink));
       ASSERT_TRUE(run->Finish());
-      const std::size_t width = mlx || gated ? 2 : 4;
-      for (std::size_t j = 0; j < actual.size() / width; ++j) {
+      for (std::size_t j = 0; j < actual.size() / 4; ++j) {
         std::uint32_t bits = 0;
-        for (std::size_t b = 0; b < width; ++b)
-          bits |= std::to_integer<std::uint32_t>(actual[j * width + b]) << (8U * b);
-        if (width == 2) bits <<= 16U;
+        for (std::size_t b = 0; b < 4; ++b)
+          bits |= std::to_integer<std::uint32_t>(actual[j * 4 + b]) << (8U * b);
         EXPECT_EQ(std::bit_cast<float>(bits), expected[j % 4]) << output.name << " " << j;
       }
     }

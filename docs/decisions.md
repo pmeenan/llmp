@@ -706,8 +706,10 @@ short PPL +0.175% (bound 2.0), mean |dNLL| 0.1665 (0.200), hard mismatches 35
 (84); depth PPL -0.253%, mean |dNLL| 0.1941 (0.253), hard 415 (1,194); the
 BF16 truth re-gate was not needed. 8K prefill 2.08x main (0.536 of vLLM,
 from 0.254), decode unchanged; measured on Qwen3.8-27B NVFP4 only (Llama 3.3 70B's
-logits are unchanged). Muse Glimmer 30B NVFP4 is also ModelOpt MIXED_PRECISION and will take
-this on its next re-import, ungated until plan item NV4P-GLIM. The opt-out is the one above:
+logits are unchanged). Muse Glimmer 30B NVFP4 (also ModelOpt MIXED_PRECISION) took it on
+re-import, gated 2026-11-20 (plan NV4P-GLIM, [m35-nv4p-glim](experiments/m35-nv4p-glim/README.md)):
+vLLM short bounds pass (hard 0, mean |dNLL| 0.059-0.064 of 0.070, PPL within 0.27%), 8K prefill
+1.30x, decode cells within range on both Sparks. The opt-out is the one above:
 `fp8_activation_encoding = "bf16"` keeps W8A16.
 
 ## D-129: A vision LLM is one served model: `encoder` beside `drafter` (2026-11-04, status: decided by the orchestrator for slice P3a, owner review pending; extends D-089 and D-107)

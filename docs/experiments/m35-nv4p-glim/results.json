@@ -1,0 +1,369 @@
+{
+ "note": "NV4P-GLIM results, 2026-11-20, main 007deacb refbuild b7a941b2de7817de; old artifact content digest 7eabae54 (shared store), new 0aef97d1 (temporary store); both stable ID 8d9bd2ca (D-138)",
+ "quality_short_vs_vllm": {
+  "old-w8a16-vs-b256": {
+   "pass": true,
+   "targets": 1023,
+   "ppl_delta_pct": 0.1257,
+   "mean_abs_nll_diff": 0.0525,
+   "hard": 0,
+   "near_tie": 37,
+   "top1": 0.9638318670576735
+  },
+  "old-w8a16-vs-b512": {
+   "pass": true,
+   "targets": 1023,
+   "ppl_delta_pct": -0.2212,
+   "mean_abs_nll_diff": 0.04978,
+   "hard": 0,
+   "near_tie": 49,
+   "top1": 0.9521016617790812
+  },
+  "old-w8a16-vs-b1024": {
+   "pass": true,
+   "targets": 1023,
+   "ppl_delta_pct": 0.1547,
+   "mean_abs_nll_diff": 0.05312,
+   "hard": 0,
+   "near_tie": 38,
+   "top1": 0.9628543499511242
+  },
+  "new-w8a8-vs-b256": {
+   "pass": true,
+   "targets": 1023,
+   "ppl_delta_pct": 0.0772,
+   "mean_abs_nll_diff": 0.05944,
+   "hard": 0,
+   "near_tie": 34,
+   "top1": 0.9667644183773216
+  },
+  "new-w8a8-vs-b512": {
+   "pass": true,
+   "targets": 1023,
+   "ppl_delta_pct": -0.2695,
+   "mean_abs_nll_diff": 0.06314,
+   "hard": 0,
+   "near_tie": 45,
+   "top1": 0.9560117302052786
+  },
+  "new-w8a8-vs-b1024": {
+   "pass": true,
+   "targets": 1023,
+   "ppl_delta_pct": 0.1062,
+   "mean_abs_nll_diff": 0.06383,
+   "hard": 0,
+   "near_tie": 38,
+   "top1": 0.9628543499511242
+  }
+ },
+ "speed": {
+  "spark": {
+   "new_c1": {
+    "median": 11.25,
+    "min": 11.23,
+    "max": 11.28,
+    "n": 3
+   },
+   "new_c2": {
+    "median": 22.21,
+    "min": 22.17,
+    "max": 22.28,
+    "n": 3
+   },
+   "new_c4": {
+    "median": 40.18,
+    "min": 40.11,
+    "max": 40.29,
+    "n": 3
+   },
+   "new_prefill": {
+    "median": 550.92,
+    "min": 550.07,
+    "max": 551.21,
+    "n": 3
+   },
+   "new_decode8k": {
+    "median": 11.15,
+    "min": 11.15,
+    "max": 11.16,
+    "n": 3
+   },
+   "old_c1": {
+    "median": 11.28,
+    "min": 11.25,
+    "max": 11.29,
+    "n": 3
+   },
+   "old_c2": {
+    "median": 22.29,
+    "min": 22.27,
+    "max": 22.3,
+    "n": 3
+   },
+   "old_c4": {
+    "median": 40.4,
+    "min": 40.36,
+    "max": 40.45,
+    "n": 3
+   },
+   "old_prefill": {
+    "median": 425.0,
+    "min": 420.69,
+    "max": 425.47,
+    "n": 3
+   },
+   "old_decode8k": {
+    "median": 11.18,
+    "min": 11.16,
+    "max": 11.2,
+    "n": 3
+   },
+   "prefill_new_over_old": 1.296,
+   "decode8k_new_over_old": 0.997,
+   "c1_new_over_old": 0.997,
+   "c2_new_over_old": 0.996,
+   "c4_new_over_old": 0.995
+  },
+  "spark-b": {
+   "new_c1": {
+    "median": 11.24,
+    "min": 11.24,
+    "max": 11.25,
+    "n": 3
+   },
+   "new_c2": {
+    "median": 22.16,
+    "min": 22.13,
+    "max": 22.19,
+    "n": 3
+   },
+   "new_c4": {
+    "median": 40.24,
+    "min": 40.22,
+    "max": 40.26,
+    "n": 3
+   },
+   "new_prefill": {
+    "median": 555.48,
+    "min": 550.4,
+    "max": 556.68,
+    "n": 3
+   },
+   "new_decode8k": {
+    "median": 11.12,
+    "min": 10.92,
+    "max": 11.17,
+    "n": 3
+   },
+   "newopt_c1": {
+    "median": 11.25,
+    "min": 11.25,
+    "max": 11.25,
+    "n": 3
+   },
+   "newopt_c2": {
+    "median": 22.23,
+    "min": 22.18,
+    "max": 22.24,
+    "n": 3
+   },
+   "newopt_c4": {
+    "median": 40.33,
+    "min": 39.97,
+    "max": 40.35,
+    "n": 3
+   },
+   "newopt_prefill": {
+    "median": 427.88,
+    "min": 427.28,
+    "max": 428.7,
+    "n": 3
+   },
+   "newopt_decode8k": {
+    "median": 11.13,
+    "min": 11.13,
+    "max": 11.13,
+    "n": 3
+   },
+   "old_c1": {
+    "median": 11.25,
+    "min": 11.24,
+    "max": 11.29,
+    "n": 3
+   },
+   "old_c2": {
+    "median": 22.25,
+    "min": 22.22,
+    "max": 22.25,
+    "n": 3
+   },
+   "old_c4": {
+    "median": 40.17,
+    "min": 40.16,
+    "max": 40.2,
+    "n": 3
+   },
+   "old_prefill": {
+    "median": 428.08,
+    "min": 426.14,
+    "max": 428.45,
+    "n": 3
+   },
+   "old_decode8k": {
+    "median": 11.13,
+    "min": 11.13,
+    "max": 11.14,
+    "n": 3
+   },
+   "prefill_new_over_old": 1.298,
+   "prefill_newopt_over_old": 1.0,
+   "decode8k_new_over_old": 0.999,
+   "decode8k_newopt_over_old": 1.0,
+   "c1_new_over_old": 0.999,
+   "c1_newopt_over_old": 1.0,
+   "c2_new_over_old": 0.996,
+   "c2_newopt_over_old": 0.999,
+   "c4_new_over_old": 1.002,
+   "c4_newopt_over_old": 1.004
+  }
+ },
+ "addendum1": {
+  "note": "fixed import (norm scales widened at import, WeightRole::f32_read), content 29bbaa7c, this tree's spark-native runtime both arms",
+  "quality_short_vs_vllm": {
+   "b256": {
+    "pass": true,
+    "ppl_delta_pct": 0.0772,
+    "mean_abs_nll_diff": 0.05944,
+    "hard": 0,
+    "near_tie": 34
+   },
+   "b512": {
+    "pass": true,
+    "ppl_delta_pct": -0.2695,
+    "mean_abs_nll_diff": 0.06314,
+    "hard": 0,
+    "near_tie": 45
+   },
+   "b1024": {
+    "pass": true,
+    "ppl_delta_pct": 0.1062,
+    "mean_abs_nll_diff": 0.06383,
+    "hard": 0,
+    "near_tie": 38
+   }
+  },
+  "speed": {
+   "spark": {
+    "new_prefill": [
+     544.4,
+     549.28,
+     550.53
+    ],
+    "old_prefill": [
+     420.84,
+     421.2,
+     421.61
+    ],
+    "new_decode8k": [
+     11.17,
+     11.19,
+     11.24
+    ],
+    "old_decode8k": [
+     11.15,
+     11.19,
+     11.2
+    ],
+    "new_c1": [
+     11.27,
+     11.28,
+     11.34
+    ],
+    "old_c1": [
+     11.27,
+     11.27,
+     11.29
+    ],
+    "new_c2": [
+     22.28,
+     22.33,
+     22.39
+    ],
+    "old_c2": [
+     22.27,
+     22.27,
+     22.32
+    ],
+    "new_c4": [
+     40.3,
+     40.33,
+     40.37
+    ],
+    "old_c4": [
+     39.16,
+     40.29,
+     40.58
+    ]
+   },
+   "spark-b": {
+    "new_prefill": [
+     546.04,
+     549.26,
+     549.68
+    ],
+    "old_prefill": [
+     423.74,
+     423.87,
+     424.82
+    ],
+    "new_decode8k": [
+     11.2,
+     11.24,
+     11.31
+    ],
+    "old_decode8k": [
+     11.21,
+     11.21,
+     11.21
+    ],
+    "new_c1": [
+     11.36,
+     11.39,
+     11.39
+    ],
+    "old_c1": [
+     11.35,
+     11.38,
+     11.48
+    ],
+    "new_c2": [
+     22.43,
+     22.47,
+     22.47
+    ],
+    "old_c2": [
+     22.36,
+     22.54,
+     22.69
+    ],
+    "new_c4": [
+     40.48,
+     40.67,
+     40.68
+    ],
+    "old_c4": [
+     40.21,
+     40.55,
+     40.64
+    ]
+   },
+   "format": "[min, median, max] tok/s"
+  },
+  "nsys_decode_step_kernels": {
+   "old": 1549,
+   "new_bf16_norms": 1758,
+   "new_opt_out": 1758,
+   "fixed": 1549
+  }
+ }
+}

@@ -208,6 +208,16 @@ struct WeightRole {
   // describes (a product's or a lookup's operand reads any of them through
   // its decoder).
   std::span<const format::Encoding> encodings{};
+  // A per-channel parameter the component reads as F32 only, through a
+  // widening convert of a narrower stored copy every step (defs.h NormScale
+  // and F32Parameters: norm scales, gates' biases and decays, conv taps): the
+  // importer widens a whole BF16 or F16 plain copy exactly to F32 instead
+  // (import/parameter_folds.h WidenUndeclaredParameters, at most 1 MiB as
+  // F32), so no step converts it. A tensor the import reshapes, permutes or
+  // folds otherwise (HF conv taps, GDN's tiled heads) still converts per step. Lossless and small:
+  // not a bulk weight's widening (D-108). NV4P-GLIM: Muse Glimmer 30B NVFP4 paid 209 such converts
+  // a decode step.
+  bool f32_read = false;
   // A table read by rows on demand (D-035): never resident whole; before a
   // step the engine reads the rows its lookup names into row slots, which
   // the step's lookup then reads (engine/ple_rows.h: Qwen3.8's n-gram

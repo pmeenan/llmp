@@ -1,0 +1,24 @@
+{
+ "slice": "NV4P-GLIM (M3.5): Muse Glimmer 30B NVFP4 ModelOpt FP8 W8A8",
+ "written": "2026-11-20, before the new import is scored or timed (main 007deacb)",
+ "arms": {"old": "artifact 8d9bd2ca... as stored (W8A16 FP8 layers)", "new": "llmp import of nvidia/Muse-Glimmer-30B-NVFP4@47818374 on main 007deacb (fp8_inputs declared)", "runtime": "one main 007deacb spark-native build for both"},
+ "quality": {
+  "reference": "vLLM v0.33.0 dumps reference-short-nvfp4-b256/b512/b1024.jsonl (F3, bf16 K/V)",
+  "bounds_file": "docs/experiments/m35-muse-glimmer-30b/bounds-short-nvfp4.json sha256 7c60c0bc...",
+  "bounds": {"expected_targets": 1023, "near_tie": 0.5, "max_hard_mismatches": 1, "max_abs_ppl_delta_pct": 1.0, "max_mean_abs_nll_diff": 0.07},
+  "applies_to": "the new artifact against all three vLLM dumps (native: chunk 512, F16 K/V, 1 slot, context 10,240)",
+  "controls": "old artifact on the same build against the same dumps",
+  "depth": "not gated: no vLLM depth spread exists for this checkpoint; open"
+ },
+ "speed": {
+  "protocol": "3 rounds alternated new/old on spark under --gpu, cache dropped per arm; 8K prefill median of repeats 2-3; C1/C2/C4 bench.py batch",
+  "prefill": ">= 1.05x old with disjoint ranges, else the artifact is not replaced",
+  "decode_cells": "each new median >= old min less old range (max - min)"
+ },
+ "decision_tree": {
+  "quality exceeds a bound": "keep the old artifact, delete the new, no loosening, report; no BF16 truth for Muse so no truth re-gate",
+  "old exceeds a bound": "gate not comparable: report, stop",
+  "quality pass and speed pass": "replace in the shared store on both Sparks; docs, plan, CHANGELOG",
+  "quality pass, speed fail": "do not replace; record"
+ }
+}

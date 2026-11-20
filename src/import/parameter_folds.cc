@@ -97,7 +97,8 @@ std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
   struct Reading {
     bool undeclared = false;
     bool f32 = true;
-    bool small = true;  // every role it binds is a marked small parameter
+    bool small = true;     // every role it binds is a marked small parameter
+    bool f32_read = true;  // every role it binds reads it as F32 only (WeightRole::f32_read)
   };
   std::map<std::uint32_t, Reading> readings;
   auto visited =
@@ -113,6 +114,7 @@ std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
           if (!role) return Bad("a widened parameter's spec binds a role its component lacks");
           const auto accepted = def->roles[*role].encodings;
           r.small = r.small && def->roles[*role].small_parameter;
+          r.f32_read = r.f32_read && def->roles[*role].f32_read;
           if (!w.stage.empty() || w.part != format::PartRole::kData) {
             r.f32 = false;
             continue;
@@ -127,7 +129,15 @@ std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
   if (!visited) return std::unexpected(visited.error());
   std::vector<std::uint32_t> widened;
   for (const auto& [o, r] : readings) {
-    if (!r.small || !r.undeclared || !r.f32 || !Widenable(outputs[o])) continue;
+    // A small parameter stored in an encoding its roles do not declare, or
+    // (NV4P-GLIM) one every role reads as F32 through a per-step convert,
+    // small enough that the widening is a per-channel vector's.
+    const auto& ne = outputs[o].format.shape.ne;
+    std::uint64_t elements = 1;
+    bool fits = true;
+    for (const std::uint64_t n : ne) fits = fits && !__builtin_mul_overflow(elements, n, &elements);
+    const bool read_f32 = r.f32_read && fits && elements <= kMaxFoldedBytes / 4;
+    if (!((r.small && r.undeclared) || read_f32) || !r.f32 || !Widenable(outputs[o])) continue;
     const std::uint32_t si = outputs[o].parts[0].sources[0];
     if (si >= sources.size() || sources[si].affine_pack || sources[si].csf ||
         sources[si].scalar_storage || sources[si].format.encoding != outputs[o].format.encoding ||

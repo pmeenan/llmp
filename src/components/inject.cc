@@ -53,9 +53,9 @@ constexpr std::array kParams{
     ParamSpec{.name = "cells", .type = ParamType::kInt, .least = 1, .most = 1 << 24},
 };
 enum : std::uint16_t { kTable, kFc, kNorm };
-constexpr std::array kRoles{WeightRole{.name = "table", .import_transform = {.row_table = true}},
-                            WeightRole{.name = "fc"},
-                            WeightRole{.name = "norm", .encodings = kNormEncodings}};
+constexpr std::array kRoles{
+    WeightRole{.name = "table", .import_transform = {.row_table = true}}, WeightRole{.name = "fc"},
+    WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true}};
 
 std::uint64_t Taps(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("taps")); }
 
@@ -197,9 +197,9 @@ enum : std::uint16_t { kEagleTable, kEagleFc, kEagleInputNorm, kEagleNorm, kEagl
 constexpr std::array kEagleRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}},
     WeightRole{.name = "fc"},
-    WeightRole{.name = "input_norm", .encodings = kNormEncodings},
-    WeightRole{.name = "norm", .encodings = kNormEncodings},
-    WeightRole{.name = "fc_bias", .encodings = kNormEncodings},
+    WeightRole{.name = "input_norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true},
+    WeightRole{.name = "fc_bias", .encodings = kNormEncodings, .f32_read = true},
 };
 
 std::uint64_t EagleFeatureWidth(const Instance& in) {

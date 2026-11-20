@@ -121,8 +121,10 @@ inline constexpr std::array kNormEncodings{format::Encoding::kF32, format::Encod
 inline constexpr std::array kSpatialEncodings{format::Encoding::kF32, format::Encoding::kBF16};
 inline constexpr std::array kBiasEncodings{format::Encoding::kF32, format::Encoding::kF16};
 
-// Norm scales keep their source encoding resident. Widen a low-precision
-// scale in transient graph storage before the F32 normalization product.
+// A norm scale stored narrower than F32 (an artifact imported before
+// WeightRole::f32_read, or one the import reshaped or permuted) is widened in
+// transient graph storage before the F32 normalization product; the importer
+// widens a plain BF16/F16 copy at import instead (NV4P-GLIM).
 inline ir::TensorId NormScale(ir::Builder& b, ir::TensorId weight) {
   const auto& format = b.tensor(weight).format;
   return format.encoding == format::Encoding::kF32 || format.layout != format::Layout::kDense
@@ -155,7 +157,8 @@ inline ParameterTransform NormTransform(const Instance& in) {
                                               : ParameterTransform::kNone;
 }
 
-// Tiny parameter roles remain immutable source-encoded weight leaves. Cache
+// Tiny parameter roles remain immutable weight leaves (F32 when the importer
+// widened them, WeightRole::f32_read, else source-encoded). Cache
 // only their transient graph results, lazily at the original Weight call site:
 // eager leaf creation would change existing F32 graph identities. Joined casts
 // are shared across owners, then the caller's emission context is restored.

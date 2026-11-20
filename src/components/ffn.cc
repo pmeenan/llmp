@@ -76,11 +76,17 @@ constexpr std::array kParams{
 
 enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm, kConvBase, kConvProj };
 constexpr std::array kRoles{
-    WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
     WeightRole{.name = "gate"},
     WeightRole{.name = "up"},
     WeightRole{.name = "down"},
-    WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "post_norm",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
     WeightRole{.name = "conv_base", .encodings = kF32Only, .small_parameter = true},
     WeightRole{.name = "conv_proj"},
 };

@@ -169,7 +169,9 @@ TEST(ImportParameterFoldsTest, AFoldCoversAllItsTensorsOrNone) {
 // (WeightRole::small_parameter) stored in an encoding the role does not
 // declare: BF16 attention biases and sinks do; a conv.spatial kernel (F16,
 // which its role does not declare) and its bias carry no marker and never
-// widen, nor does a BF16 norm its role declares.
+// widen. A BF16 norm its role declares widens too (NV4P-GLIM): the role
+// reads it as F32 only (WeightRole::f32_read), so the importer converts it
+// once instead of every step, up to 1 MiB as F32.
 TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
   const auto tensor = [](std::string name, Encoding e, std::vector<std::uint64_t> ne) {
     TensorAssembly t{
@@ -184,14 +186,17 @@ TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
   stage.layers.push_back({.components = {Ref("attention.dense", {},
                                              {{"q_bias", "blk.0.attn_q.bias"},
                                               {"sinks", "blk.0.attn_sinks.weight"},
-                                              {"norm", "blk.0.attn_norm.weight"}}),
+                                              {"norm", "blk.0.attn_norm.weight"},
+                                              {"post_norm", "blk.0.post_attention_norm.weight"}}),
                                          Ref("conv.spatial", {},
                                              {{"kernel", "conv.weight"}, {"bias", "conv.bias"}})}});
-  std::vector<TensorAssembly> outputs{tensor("blk.0.attn_q.bias", Encoding::kBF16, {64}),
-                                      tensor("blk.0.attn_sinks.weight", Encoding::kBF16, {8}),
-                                      tensor("blk.0.attn_norm.weight", Encoding::kBF16, {64}),
-                                      tensor("conv.weight", Encoding::kF16, {3, 3, 4, 4}),
-                                      tensor("conv.bias", Encoding::kF16, {4})};
+  std::vector<TensorAssembly> outputs{
+      tensor("blk.0.attn_q.bias", Encoding::kBF16, {64}),
+      tensor("blk.0.attn_sinks.weight", Encoding::kBF16, {8}),
+      tensor("blk.0.attn_norm.weight", Encoding::kBF16, {64}),
+      tensor("conv.weight", Encoding::kF16, {3, 3, 4, 4}),
+      tensor("conv.bias", Encoding::kF16, {4}),
+      tensor("blk.0.post_attention_norm.weight", Encoding::kBF16, {(std::uint64_t{1} << 18U) + 1})};
   std::vector<Tensor> sources;
   for (std::uint32_t i = 0; i < outputs.size(); ++i) {
     outputs[i].parts[0].sources = {i};
@@ -199,10 +204,12 @@ TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
   }
   auto widened = WidenUndeclaredParameters(stage, sources, outputs);
   ASSERT_TRUE(widened) << widened.error().ToString();
-  EXPECT_EQ(*widened, (std::vector<std::uint32_t>{0, 1}));
+  EXPECT_EQ(*widened, (std::vector<std::uint32_t>{0, 1, 2}));
   EXPECT_EQ(outputs[0].format.encoding, Encoding::kF32);
   EXPECT_EQ(outputs[1].format.encoding, Encoding::kF32);
-  EXPECT_EQ(outputs[2].format.encoding, Encoding::kBF16);
+  EXPECT_EQ(outputs[2].format.encoding, Encoding::kF32);
+  EXPECT_EQ(outputs[2].fold, ScalarFold::kIdentity);
+  EXPECT_EQ(outputs[5].format.encoding, Encoding::kBF16);  // over 1 MiB as F32
   EXPECT_EQ(outputs[3].format.encoding, Encoding::kF16);
   EXPECT_EQ(outputs[4].format.encoding, Encoding::kF16);
   EXPECT_FALSE(outputs[3].fold);
@@ -210,10 +217,12 @@ TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
   // declared encoding (a bulk weight) or on a spatial kernel.
   for (const components::ComponentDef* def : components::Catalog())
     for (const auto& role : def->roles) {
-      if (!role.small_parameter) continue;
+      if (!role.small_parameter && !role.f32_read) continue;
       SCOPED_TRACE(std::string(def->kind) + "." + std::string(role.name));
       EXPECT_FALSE(role.encodings.empty());
       EXPECT_NE(role.name, "kernel");
+      // A role read as F32 only takes F32 (the widened copy).
+      if (role.f32_read) EXPECT_TRUE(std::ranges::contains(role.encodings, Encoding::kF32));
     }
 }
 

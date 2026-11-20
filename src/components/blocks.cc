@@ -103,8 +103,8 @@ constexpr std::array kNormParams{
               .most = 65536,
               .fallback = 1},
 };
-constexpr std::array kNormRoles{
-    WeightRole{.name = "weight", .encodings = kNormEncodings, .derived = kZeroCenteredNorm}};
+constexpr std::array kNormRoles{WeightRole{
+    .name = "weight", .encodings = kNormEncodings, .f32_read = true, .derived = kZeroCenteredNorm}};
 
 std::uint64_t NormChannels(const Instance& in) {
   const auto explicit_width = in.params.Int("channels");
@@ -200,7 +200,8 @@ std::expected<void, std::string> NormReference(RefIO& io) {
 
 // ------------------------------------------------------------- scale.learned
 
-constexpr std::array kScaleRoles{WeightRole{.name = "weight", .encodings = kNormEncodings}};
+constexpr std::array kScaleRoles{
+    WeightRole{.name = "weight", .encodings = kNormEncodings, .f32_read = true}};
 
 std::expected<std::vector<RoleShape>, std::string> ScaleShapes(const Instance&) {
   return std::vector<RoleShape>{Role(0, {1})};

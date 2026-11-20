@@ -211,12 +211,22 @@ enum : std::uint16_t { kKey, kValue, kNormKey, kNormQuery, kNormConv, kConvW };
 constexpr std::array kPleRoles{
     WeightRole{.name = "key"},
     WeightRole{.name = "value"},
-    WeightRole{.name = "norm_key", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
-    WeightRole{.name = "norm_query", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
-    WeightRole{.name = "norm_conv", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm_key",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm_query",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm_conv",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
     // A converter's [channels, 1, kernel] convolution: the unit axis dropped.
     WeightRole{.name = "conv",
                .encodings = kNormEncodings,
+               .f32_read = true,
                .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b011}},
 };
 
@@ -471,9 +481,15 @@ constexpr std::array kMtpParams{
 enum : std::uint16_t { kTable, kNormEmbd, kFcEmbd, kNormHidden, kFcHidden, kFc };
 constexpr std::array kMtpRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}},
-    WeightRole{.name = "norm_embd", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm_embd",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
     WeightRole{.name = "fc_embd"},
-    WeightRole{.name = "norm_hidden", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "norm_hidden",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
     WeightRole{.name = "fc_hidden"},
     WeightRole{.name = "fc"},
 };
