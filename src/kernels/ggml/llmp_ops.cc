@@ -683,18 +683,18 @@ std::expected<void, KernelFailure> CheckGdnGateProducts(const ggml_tensor* node)
   if (!IsF32(x) || (wa->type != GGML_TYPE_BF16 && wa->type != GGML_TYPE_F16) ||
       wb->type != wa->type || (!IsF32(dt) && dt->type != GGML_TYPE_BF16) || !IsF32(a) ||
       !IsF32(node) || k % 128 != 0 || heads <= 0 || heads % 4 != 0 || heads > 64 ||
-      std::cmp_greater(k, kInt32Max) || std::cmp_greater(t, kInt32Max / 2) ||
-      x->ne[2] != 1 || x->ne[3] != 1 || !shaped(wa, k, heads, 1) || !shaped(wb, k, heads, 1) ||
+      std::cmp_greater(k, kInt32Max) || std::cmp_greater(t, kInt32Max / 2) || x->ne[2] != 1 ||
+      x->ne[3] != 1 || !shaped(wa, k, heads, 1) || !shaped(wb, k, heads, 1) ||
       ggml_nelements(dt) != heads || ggml_nelements(a) != heads || !shaped(node, heads, t, 2)) {
     return Rejected(
         "llmp.gdn.gate_products takes F32 rows [k, t] (k a multiple of 128), BF16 or F16 alpha "
         "and beta weights [k, heads] (heads a multiple of 4, at most 64), dt_bias and a [heads]");
   }
   if (x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || !Aligned(x, 16) ||
-      !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) || !Aligned(wa, 16) ||
-      !Aligned(wb, 16) || !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) ||
-      !ggml_is_contiguous(node) || !Aligned(dt, ggml_type_size(dt->type)) ||
-      !Aligned(a, sizeof(float)) || !Aligned(node, sizeof(float))) {
+      !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) || !Aligned(wa, 16) || !Aligned(wb, 16) ||
+      !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || !ggml_is_contiguous(node) ||
+      !Aligned(dt, ggml_type_size(dt->type)) || !Aligned(a, sizeof(float)) ||
+      !Aligned(node, sizeof(float))) {
     return Rejected("llmp.gdn.gate_products needs 16-byte rows and packed weights and gates");
   }
   return {};
@@ -1444,20 +1444,22 @@ std::expected<void, KernelFailure> CheckQkAttention(const ggml_tensor* node) {
   const auto bf16 = [](const ggml_tensor* t) { return t->type == GGML_TYPE_BF16; };
   // FlashForwardBf16RowMajorKernel: D 128, a block of 128 query rows a
   // head, its keys in tiles of 64 the mask's columns cover.
-  if (!bf16(q) || !bf16(wq) || !bf16(k) || !bf16(v) || mask->type != GGML_TYPE_F16 ||
-      !IsF32(table) || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16) ||
-      q->ne[0] % 128 != 0 || k->ne[0] % 128 != 0 || !ggml_are_same_shape(k, v) ||
-      k->ne[1] != rows || q->ne[2] != 1 || q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 ||
-      (q->ne[0] / 128) % (k->ne[0] / 128) != 0 || q->ne[0] / 128 > 65535 ||
-      !Shaped(wq, 128, 1, 1) || !Shaped(table, 2, 64, rows) ||
+  const bool wide_weight = IsF32(wq);
+  if (!bf16(q) || (!bf16(wq) && !wide_weight) || !bf16(k) || !bf16(v) ||
+      mask->type != GGML_TYPE_F16 || !IsF32(table) ||
+      (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16) || q->ne[0] % 128 != 0 ||
+      k->ne[0] % 128 != 0 || !ggml_are_same_shape(k, v) || k->ne[1] != rows || q->ne[2] != 1 ||
+      q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || (q->ne[0] / 128) % (k->ne[0] / 128) != 0 ||
+      q->ne[0] / 128 > 65535 || !Shaped(wq, 128, 1, 1) || !Shaped(table, 2, 64, rows) ||
       mask->ne[0] < ((rows + 255) / 256) * 256 || mask->ne[1] < rows || mask->ne[2] != 1 ||
       mask->ne[3] != 1 || !ggml_are_same_shape(node, q) || rows <= 0 ||
       std::cmp_greater(rows, kInt32Max) || !std::isfinite(LlmpOpFloat(node, 0)) ||
       !(LlmpOpFloat(node, 0) >= 0.0f) || !std::isfinite(LlmpOpFloat(node, 1)) || !Aligned(q, 16) ||
-      !Aligned(k, 16) || !Aligned(v, 16) || !Aligned(wq, 4) || !Aligned(mask, 16) ||
-      !Aligned(table, 8) || !Aligned(node, 16))
+      !Aligned(k, 16) || !Aligned(v, 16) || !Aligned(wq, wide_weight ? 8 : 4) ||
+      !Aligned(mask, 16) || !Aligned(table, 8) || !Aligned(node, 16))
     return Rejected(
-        "BF16 q [128 H, R], k and v [128 Hk, R], a BF16 [128] weight, a packed F16 mask and an F32 "
+        "BF16 q [128 H, R], k and v [128 Hk, R], a BF16 or F32 [128] weight, a packed F16 mask and "
+        "an F32 "
         "[2, 64, R] table into F32 or BF16 [128 H, R]");
   return CheckDense(node, {q, wq, k, v, mask, table});
 }

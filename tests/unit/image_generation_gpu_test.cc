@@ -74,10 +74,10 @@ const std::array<std::string, 3> kIds{llmp::test_support::QwenImageText(),
                                       llmp::test_support::QwenImageTransformer(),
                                       llmp::test_support::QwenImageVae()};
 constexpr std::array<std::string_view, 3> kIndexHashes{
-    "d26a01d51576225995ad4b87405ea7846ce5b2f3361d19df614fcce6072408ee",
-    "d47e662718b6c0a5c83119aef376d8fa9e425eb10b11606daab9acb2fa671838",
+    "f1511280a986f305b66d3ea39f8e20108a65829d23c4f9f6a04e34cb5fa701c4",
+    "878296a2d6f718f6698c6210d467e9f55e520632c77db02dc40442103112544b",
     "7c84ef9445a334645d83276c4774b43853ab82e303c1f7e6976fb25c5f30cf96"};
-constexpr std::array<std::uint64_t, 3> kIndexBytes{610814, 543282, 68162};
+constexpr std::array<std::uint64_t, 3> kIndexBytes{610850, 543251, 68162};
 constexpr std::string_view kPrompt =
     "A red ceramic teapot on a plain wooden table, soft daylight, no text.";
 constexpr std::string_view kRectangularPrompt =

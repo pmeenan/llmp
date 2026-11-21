@@ -2339,6 +2339,97 @@ TEST_F(ImportWriterTest, ImageComponentPreservesGgmlQ4KFormatAndLogicalShape) {
   EXPECT_EQ(planned->canonical.tensors[0].format, encoded);
 }
 
+TEST_F(ImportWriterTest, ImageComponentWidensAnF32OnlyParameterExactlyAndLeavesOthersAlone) {
+  // One norm.rms weight (every role of it reads F32 only: f32_read) and
+  // one projection kernel (BF16 stays): RE-088's image component widening.
+  constexpr std::array<std::uint16_t, 4> scale{0x3f80, 0xbf00, 0x0000, 0x7f7f};  // 1, -.5, 0, max
+  std::array<std::byte, 8 + 32> payload{};
+  for (std::size_t i = 0; i < scale.size(); ++i) {
+    payload[2 * i] = static_cast<std::byte>(scale[i] & 0xffU);
+    payload[(2 * i) + 1] = static_cast<std::byte>(scale[i] >> 8U);
+  }
+  for (std::size_t i = 8; i < payload.size(); ++i) payload[i] = static_cast<std::byte>(i);
+  const auto source_path = dir_ / "widen/source.safetensors";
+  Write(source_path, payload);
+  struct stat status{};
+  ASSERT_EQ(::stat(source_path.c_str(), &status), 0);
+  const auto vector_shape = *format::ShapeOf(std::array<std::uint64_t, 1>{4});
+  const auto matrix_shape = *format::ShapeOf(std::array<std::uint64_t, 2>{4, 4});
+  const auto vector_format = ir::Dense(Encoding::kBF16, vector_shape);
+  const auto matrix_format = ir::Dense(Encoding::kBF16, matrix_shape);
+  Checkpoint component{.role = "transformer",
+                       .container = "safetensors",
+                       .architecture = "QwenImage21Transformer2DModel"};
+  component.files.push_back(
+      {.name = "model.safetensors",
+       .path = source_path,
+       .bytes = payload.size(),
+       .device = static_cast<std::uint64_t>(status.st_dev),
+       .inode = static_cast<std::uint64_t>(status.st_ino),
+       .parsed = {.bytes = payload.size(), .sha256 = base::Sha256().Update(payload).Finish()}});
+  component.tensors.push_back({.name = "scale.weight",
+                               .format = vector_format,
+                               .extent = {.file = 0, .offset = 0, .bytes = 8},
+                               .dtype = "BF16",
+                               .dims = {4}});
+  component.tensors.push_back({.name = "projection.weight",
+                               .format = matrix_format,
+                               .extent = {.file = 0, .offset = 8, .bytes = 32},
+                               .dtype = "BF16",
+                               .dims = {4, 4}});
+  spec::Stage stage{.name = "denoiser", .role = spec::StageRole::kDenoiser};
+  stage.stream.width = 4;
+  spec::Layer layer;
+  layer.components.push_back({.kind = "norm.rms",
+                              .params = {{"eps", 1e-6}, {"scaled", true}},
+                              .weights = {{.role = "weight", .tensor = "scale.weight"}}});
+  layer.components.push_back({.kind = "projection.spatial",
+                              .params = {{"in_channels", std::int64_t{4}},
+                                         {"out_channels", std::int64_t{4}},
+                                         {"gelu", false}},
+                              .weights = {{.role = "weight", .tensor = "projection.weight"}}});
+  stage.layers.push_back(std::move(layer));
+  spec::ModelSpec component_spec{.pipeline = spec::PipelineKind::kImage,
+                                 .stages = {std::move(stage)}};
+  spec::Canonicalize(component_spec);
+  const std::array expected{
+      model::ImageTensor{.name = "scale.weight", .dtype = {}, .shape = {4}},
+      model::ImageTensor{.name = "projection.weight", .dtype = {}, .shape = {4, 4}}};
+  auto planned = image_pipeline_detail::PlanComponent(component, expected, {}, component_spec, {});
+  ASSERT_TRUE(planned) << test_support::Failed(planned, &Error::ToString).value_or("");
+  ASSERT_EQ(planned->canonical.tensors.size(), 2U);
+  EXPECT_EQ(planned->canonical.tensors[0].format.encoding, Encoding::kF32);
+  EXPECT_EQ(planned->canonical.tensors[1].format.encoding, Encoding::kBF16);
+  ASSERT_TRUE(planned->routes[0].fold);
+  EXPECT_FALSE(planned->routes[1].fold);
+  EXPECT_EQ(planned->payload_bytes, payload.size());
+  auto written = WriteArtifact(*planned, Options("widen-store"));
+  ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
+  auto opened = artifact::Artifact::Open(written->path, {.expected_id = written->id});
+  ASSERT_TRUE(opened) << test_support::Failed(opened, &artifact::Error::ToString).value_or("");
+  std::string bytes;
+  {
+    std::ifstream in(written->path / "data/00000.safetensors", std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  // Each BF16 is its F32 high half, exactly: the F32 vector is somewhere in
+  // the shard, beside the untouched kernel bytes.
+  std::string widened;
+  for (const auto bits : scale) {
+    const std::uint32_t word = static_cast<std::uint32_t>(bits) << 16U;
+    widened.append(reinterpret_cast<const char*>(&word), sizeof(word));
+  }
+  EXPECT_NE(bytes.find(widened), std::string::npos);
+  EXPECT_NE(bytes.find(std::string(reinterpret_cast<const char*>(payload.data()) + 8, 32)),
+            std::string::npos);
+  // The layout is a stored fact, reuse and re-import see the F32 format.
+  auto inventory = spec::SourceOf(*opened);
+  ASSERT_TRUE(inventory);
+  for (const auto& tensor : inventory->tensors)
+    EXPECT_EQ(tensor.format.encoding,
+              tensor.name == "scale.weight" ? Encoding::kF32 : Encoding::kBF16);
+}
+
 TEST_F(ImportWriterTest, ImageComponentRefusesTensorsItsMappingNeitherReadsNorLeavesOut) {
   const auto& family = test_support::QwenImage();
   const auto tensors = model::VaeDecoderTensors(family.profile.vae, family.mapping->names.vae);

@@ -99,6 +99,12 @@ struct CopyRoute {
   std::uint32_t source_tensor = 0;
   Extent extent{};
   std::uint64_t readable = 0;  // output padding obligation; never source bytes
+  // A whole dense BF16/F16/F32 tensor the route folds to F32 (an exact
+  // widening, ScalarFold::kIdentity: the image component planner's f32_read
+  // parameters, RE-088); `extent` stays the source's, the canonical tensor
+  // is F32 of the same shape. None: a plain copy.
+  std::optional<ScalarFold> fold{};
+  format::Encoding source_encoding = format::Encoding::kBF16;
 };
 struct SourceCopy {
   std::uint32_t file = 0;

@@ -533,7 +533,23 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     if (routes.size() != tensors.size()) return Bad("copy publication route count", Rule::kConfig);
     for (std::size_t i = 0; i < tensors.size(); ++i) {
       const auto& route = routes[i];
-      auto checked = PartRoutePlan::Copy(route.extent.bytes);
+      std::expected<PartRoutePlan, Error> checked = std::unexpected(Error{});
+      if (route.fold) {
+        // A widening route: the canonical tensor is the F32 of the source's
+        // elements (a single dense data part), no other fold or relayout.
+        const auto& out = tensors[i];
+        const std::uint64_t elem = route.source_encoding == format::Encoding::kF32 ? 4 : 2;
+        if (out.format.encoding != format::Encoding::kF32 || out.part != format::PartRole::kData ||
+            out.experts || route.extent.bytes % elem != 0 ||
+            route.source_tensor >= source.tensors.size() ||
+            source.tensors[route.source_tensor].format.encoding != route.source_encoding ||
+            !(source.tensors[route.source_tensor].format.shape == out.format.shape))
+          return Bad("copy publication fold route is not a dense F32 tensor", Rule::kConfig);
+        checked =
+            PartRoutePlan::Fold(*route.fold, route.extent.bytes / elem, route.source_encoding);
+      } else {
+        checked = PartRoutePlan::Copy(route.extent.bytes);
+      }
       if (!checked) return std::unexpected(checked.error());
       if (auto ok =
               add(route.source_tensor, static_cast<std::uint32_t>(i), route.extent, 0, *checked);

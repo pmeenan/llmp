@@ -28,6 +28,7 @@
 #include "format/layout.h"
 #include "format/tensor_format.h"
 #include "import/files.h"
+#include "import/parameter_folds.h"
 #include "import/readers/diffusers.h"
 #include "import/readers/safetensors.h"
 #include "import/source_mapping.h"
@@ -39,6 +40,11 @@
 
 namespace llmp::import {
 namespace {
+// What PlanComponent's widening pass holds for one tensor besides its name
+// copies: a TensorAssembly with its one part and source index, an output
+// index and a reading record, rounded up.
+constexpr std::uint64_t kWidenWorkBytes =
+    sizeof(TensorAssembly) + sizeof(PartAssembly) + 3 * 64 + 256;
 
 std::unexpected<Error> Bad(std::string_view reason, Rule rule = Rule::kConfig) {
   return std::unexpected(Error{.rule = rule, .reason = reason});
@@ -402,6 +408,36 @@ std::expected<ComponentPlan, Error> PlanComponent(
       return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
     }
   }
+  // Per-channel parameters every role of which reads them as F32 only (norm
+  // scales: components::WeightRole::f32_read) widen once here, exactly, as the
+  // LLM route's WidenUndeclaredParameters does, instead of converting at every
+  // step (RE-088). The working set is one TensorAssembly per canonical tensor,
+  // paid by ImagePipelineBound (kWidenWorkBytes a tensor).
+  {
+    std::vector<TensorAssembly> outputs;
+    outputs.reserve(canonical.tensors.size());
+    for (std::size_t i = 0; i < canonical.tensors.size(); ++i)
+      outputs.push_back({.name = canonical.tensors[i].name,
+                         .format = canonical.tensors[i].format,
+                         .parts = {{.part = format::PartRole::kData,
+                                    .kind = PartAssemblyKind::kCopy,
+                                    .sources = {routes[i].source_tensor}}}});
+    std::vector<std::uint32_t> widened;
+    for (const auto& stage : spec.stages) {
+      auto more = WidenUndeclaredParameters(stage, comp.tensors, outputs);
+      if (!more) return std::unexpected(more.error());
+      widened.insert(widened.end(), more->begin(), more->end());
+    }
+    for (const std::uint32_t o : widened) {
+      const auto parts = format::PartsOf(outputs[o].format);
+      const auto data = parts ? parts->Find(format::PartRole::kData) : std::nullopt;
+      if (!data) return Bad("a widened component tensor has no data part");
+      routes[o].source_encoding = canonical.tensors[o].format.encoding;
+      routes[o].fold = ScalarFold::kIdentity;
+      routes[o].readable = data->readable;
+      canonical.tensors[o].format = outputs[o].format;
+    }
+  }
   std::set<std::pair<std::string_view, format::PartRole>> checked_source_shapes;
   for (const auto& contract : recipe_inventory) {
     if (contract.source_dims.empty()) continue;
@@ -698,6 +734,12 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
       max_name = std::max(max_name, static_cast<std::uint64_t>(tensor.name.size()));
     for (const auto& file : comp.files)
       max_path = std::max(max_path, static_cast<std::uint64_t>(file.path.native().size()));
+    // PlanComponent's widening pass: an assembly, its name copies and the
+    // name and reading maps' nodes for each tensor.
+    if (__builtin_mul_overflow(static_cast<std::uint64_t>(comp.tensors.size()),
+                               kWidenWorkBytes + 8 * (max_name + 1), &bytes) ||
+        __builtin_add_overflow(metadata_bytes, bytes, &metadata_bytes))
+      return Bad("image pipeline widening work bound overflows", Rule::kBounds);
     const auto depth = static_cast<std::uint64_t>(std::bit_width(comp.tensors.size())) + 1;
     if (__builtin_mul_overflow(static_cast<std::uint64_t>(comp.tensors.size()), 16 * depth,
                                &bytes) ||

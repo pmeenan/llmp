@@ -61,7 +61,8 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
 // the convert is done once here instead of at every step (Muse Glimmer 30B
 // NVFP4: 209 converts a decode step). Chosen by the roles each tensor binds and its encoding
 // (and, for f32_read, the 1 MiB cap), never by architecture, and done once here rather than at
-// every step. It runs where the normalizer applies import folds (normalize.cc); an import that
+// every step. It runs where the normalizer applies import folds (normalize.cc) and in the image
+// component planner (image_pipeline.cc PlanComponent, RE-088, as CopyRoute::fold); an import that
 // takes no fold there (EXL3 without part rules, GGUF, whose norms are F32) keeps its encodings.
 // Only whole dense BF16 or F16 tensors of one copied source qualify; a kernel or bulk weight
 // carries no marker and never widens. Not a catalog fold (the values are unchanged): the returned

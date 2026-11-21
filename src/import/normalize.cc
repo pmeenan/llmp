@@ -914,9 +914,12 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
     max_source_name_bytes = std::max(max_source_name_bytes, tensor_name_bytes);
     const auto source_copy =
         arithmetic.Add(sizeof(Tensor), arithmetic.Mul(tensor.dims.size(), sizeof(std::uint64_t)));
+    // Plus PlanComponent's widening pass (image_pipeline.cc kWidenWorkBytes):
+    // an assembly with its part, source index, map nodes and a name copy.
     const auto descriptor = arithmetic.Add(
-        sizeof(spec::SourceTensor) + sizeof(CopyRoute) + sizeof(ComponentGroup) + 128 + source_copy,
-        arithmetic.Mul(tensor.name.size(), 4));
+        sizeof(spec::SourceTensor) + sizeof(CopyRoute) + sizeof(ComponentGroup) + 128 +
+            sizeof(TensorAssembly) + sizeof(PartAssembly) + 3 * 64 + 256 + source_copy,
+        arithmetic.Mul(tensor.name.size() + 1, 12));
     metadata = arithmetic.Add(metadata, descriptor);
   }
   for (const auto& entry : source.metadata) {

@@ -280,6 +280,54 @@ TEST(ImageFamily, PipelineBoundFundsRetainedMetadataBeforeFamilyConstruction) {
   ASSERT_TRUE(ordinary) << ordinary.error().ToString();
   ASSERT_TRUE(im::PlanImagePipeline(source, {ordinary->metadata_bytes, ordinary->work_units}));
 
+  // A BF16 checkpoint (Qwen-Image's): every tensor a component's roles read
+  // as F32 only (the norm scales) widens in the plan, by a route folding the
+  // BF16 extent to F32 (RE-088); the kernels and biases the roles accept as
+  // BF16 stay. The widening's working set is funded by the bound.
+  {
+    auto bf16 = source;
+    for (auto& component : bf16.components) {
+      component.files[0].bytes = 0;
+      for (auto& tensor : component.tensors) {
+        const auto format = llmp::ir::Dense(llmp::format::Encoding::kBF16, tensor.format.shape);
+        const auto bytes = llmp::format::PartsOf(format)->Find(tensor.part)->bytes;
+        tensor.format = format;
+        tensor.extent = {.offset = component.files[0].bytes, .bytes = bytes};
+        component.files[0].bytes += bytes;
+      }
+    }
+    const auto cost = im::ImagePipelineBound(bf16);
+    ASSERT_TRUE(cost) << cost.error().ToString();
+    EXPECT_GT(cost->metadata_bytes, ordinary->metadata_bytes - 1);
+    const auto refused = im::PlanImagePipeline(bf16, {cost->metadata_bytes - 1, UINT64_MAX});
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().rule, im::Rule::kBounds);
+    const auto planned = im::PlanImagePipeline(bf16, {cost->metadata_bytes, cost->work_units});
+    ASSERT_TRUE(planned) << planned.error().ToString();
+    for (std::size_t c : {std::size_t{0}, std::size_t{1}}) {
+      const auto& plan = planned->components[c];
+      ASSERT_EQ(plan.routes.size(), plan.canonical.tensors.size());
+      std::size_t widened = 0;
+      for (std::size_t i = 0; i < plan.routes.size(); ++i) {
+        const auto& route = plan.routes[i];
+        const auto& out = plan.canonical.tensors[i];
+        const auto& in = plan.checkpoint.tensors[route.source_tensor];
+        if (!route.fold) {
+          EXPECT_EQ(out.format.encoding, llmp::format::Encoding::kBF16) << out.name;
+          continue;
+        }
+        ++widened;
+        EXPECT_EQ(*route.fold, im::ScalarFold::kIdentity);
+        EXPECT_EQ(route.source_encoding, llmp::format::Encoding::kBF16);
+        EXPECT_EQ(out.format.encoding, llmp::format::Encoding::kF32) << out.name;
+        EXPECT_EQ(out.format.shape, in.format.shape) << out.name;
+        EXPECT_EQ(llmp::format::PartsOf(out.format)->Find(out.part)->bytes, 2 * in.extent.bytes);
+        EXPECT_EQ(route.extent, in.extent);
+      }
+      EXPECT_GT(widened, 0U) << "component " << c;
+    }
+  }
+
   // The text inventory is derived from config, independent of how few
   // tensors a malformed source supplies. Refuse representation and budget
   // violations before allocating those derived descriptors.

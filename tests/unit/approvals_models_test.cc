@@ -80,14 +80,22 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
       for (const auto& a : opened) components.push_back(&a);
       auto admitted = rt::ReadImageAdmission(*composition, components);
       ASSERT_TRUE(admitted) << admitted.error();
-      ASSERT_NE(admitted->approval, nullptr);
+      if (admitted->approval == nullptr) {
+        // Its components' checks below name the pin that differs.
+        ADD_FAILURE() << "the composition matches no image approval's pins";
+        ++pipelines;
+        continue;
+      }
       EXPECT_EQ(admitted->approval, &rt::ImageApprovals().front());
       EXPECT_EQ(llmp::base::ToHex(admitted->family.Digest()), admitted->approval->spec);
       ++pipelines;
       continue;
     }
     auto artifact = rt::OpenInstalled(store, v1);
-    ASSERT_TRUE(artifact) << artifact.error();
+    if (!artifact) {
+      ADD_FAILURE() << artifact.error();  // and on to the next artifact
+      continue;
+    }
     const rt::Approval* approval =
         rt::FindApproval(artifact->model().architecture, artifact->sources());
     if (approval == nullptr &&
@@ -100,13 +108,22 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
     }
     if (approval == nullptr) {
       // An image pipeline's component, admitted with its composition above.
-      const bool component = std::ranges::any_of(rt::ImageApprovals(), [&](const auto& p) {
-        return std::ranges::any_of(p.components, [&](const rt::Approval& c) {
-          return c.architecture == artifact->model().architecture &&
-                 rt::SourcesMatch(c.sources, artifact->sources());
-        });
-      });
+      const rt::Approval* want = nullptr;
+      for (const auto& p : rt::ImageApprovals())
+        for (const rt::Approval& c : p.components)
+          if (c.architecture == artifact->model().architecture &&
+              rt::SourcesMatch(c.sources, artifact->sources()))
+            want = &c;
+      const bool component = want != nullptr;
       EXPECT_TRUE(component) << "no approval names it";
+      if (want != nullptr) {
+        // Its pinned native inventory is the artifact's (the digest a
+        // re-import changes; the composition's admission does not say which).
+        auto source = sp::SourceOf(*artifact);
+        ASSERT_TRUE(source) << source.error();
+        auto inventory = rt::internal::CheckInventory(*source, *want);
+        EXPECT_TRUE(inventory) << want->name << ": " << (inventory ? "" : inventory.error());
+      }
       image_components += component ? 1 : 0;
       continue;
     }

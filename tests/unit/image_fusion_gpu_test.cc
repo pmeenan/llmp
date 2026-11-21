@@ -184,6 +184,9 @@ struct FlowShape {
   bool oracle = true;
   std::uint32_t blocks = 1;
   double bound = 5e-3;  // relative RMS against the reference
+  // The q/k and text norm scales stored F32, as the importer widens them
+  // (WeightRole::f32_read; NORMW-4's 65 DiT tensors), the rest BF16.
+  bool f32_norms = false;
 };
 // The image's fused implementations, each in some case's plan (a gated
 // residual alone, kGatedResidualSplitName, is not: every flow joins each
@@ -594,7 +597,12 @@ class ImageFusionGpu : public ::testing::Test {
     auto mapped = ::llmp::test_support::QwenImageFlowGraph(full, shape.text, image_rows);
     EXPECT_TRUE(mapped) << Failed(mapped).value_or("");
     if (!mapped) return nullptr;
-    const auto tensors = Bound(source, fm::Encoding::kBF16);
+    auto tensors = Bound(source, fm::Encoding::kBF16);
+    if (shape.f32_norms)
+      for (auto& t : tensors)
+        if (t.name.ends_with("norm_q.weight") || t.name.ends_with("norm_k.weight") ||
+            t.name.ends_with("text_norm.weight"))
+          t.format = ir::Dense(fm::Encoding::kF32, t.format.shape);
     const std::array<std::span<const co::BoundTensor>, 1> tables{tensors};
     const std::uint32_t rows = shape.text + image_rows;
     const std::array owners{co::SpatialOwner{0, {1, shape.text, profile.context, 1}}};
@@ -821,6 +829,18 @@ TEST_F(ImageFusionGpu, TransferWidth256Rows77MatchesTheOracle) {
 
 TEST_F(ImageFusionGpu, TransferWidth256Rows264MatchesTheOracle) {
   TransferFlow({"transfer_w256_r264", 2, 512, 8, 16});
+}
+
+// NORMW-5: importer-widened F32 norm scales keep every fast path
+// (qk_attention read its query weight as BF16 only and fell back to the
+// primitive attention: Qwen-Image 1.13x slower end to end).
+TEST_F(ImageFusionGpu, TransferWithF32NormScalesMatchesTheOracle) {
+  TransferFlow({.name = "transfer_w256_r77_f32_norms",
+                .heads = 2,
+                .mlp = 512,
+                .text = 13,
+                .grid = 8,
+                .f32_norms = true});
 }
 
 TEST_F(ImageFusionGpu, TransferWidth4096Rows17MatchesTheOracle) {

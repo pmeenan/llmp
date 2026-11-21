@@ -198,7 +198,7 @@ constexpr std::array<Rule, 2> kRopeTableRules = {
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 7> kQkAttentionRules = {
     {{.operand = 0, .encodings = kBf16, .layouts = kDense},
-     {.operand = 1, .encodings = kBf16, .layouts = kDense},
+     {.operand = 1, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 2, .encodings = kBf16, .layouts = kDense},
      {.operand = 3, .encodings = kBf16, .layouts = kDense},
      {.operand = 4, .encodings = kF16, .layouts = kDense},
@@ -1052,8 +1052,9 @@ bool AcceptsQkAttention(const ex::CapabilityQuery& q) {
   const auto* table = Operand(q, 5);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || q.arch < 80 || !p || !std::isfinite(p->eps) || p->eps < 0.0F ||
-      !std::isfinite(p->scale) || !PackedOf(qs, 2) || !PackedOf(w, 2) || !PackedOf(k, 2) ||
-      !PackedOf(v, 2) || !PackedOf(mask, 2) || !PackedOf(table, 4) || out == nullptr ||
+      !std::isfinite(p->scale) || !PackedOf(qs, 2) || w == nullptr ||
+      !PackedOf(w, w->encoding == Encoding::kF32 ? 4 : 2) || !PackedOf(k, 2) || !PackedOf(v, 2) ||
+      !PackedOf(mask, 2) || !PackedOf(table, 4) || out == nullptr ||
       !PackedOf(out, out->encoding == Encoding::kF32 ? 4 : 2))
     return false;
   const std::uint64_t rows = qs->ne[1];
@@ -4809,7 +4810,8 @@ const std::array kEntries = {
           "head of at most 512"},
     Entry{kQkAttentionName,
           Cap(F(FusedKind::kQkAttention), kQkAttentionRules, &AcceptsQkAttention, false),
-          "; selectable from compute capability 8.0: BF16 heads of 128, a packed mask and table"},
+          "; selectable from compute capability 8.0: BF16 heads of 128, an F32 or BF16 [128] "
+          "query norm weight, a packed mask and table"},
     Entry{kLayerNormModulateSplitName,
           Cap(F(FusedKind::kLayerNormModulateSplit), kModulateSplitRules, &AcceptsModulateSplit,
               true),

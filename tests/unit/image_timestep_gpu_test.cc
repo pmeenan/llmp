@@ -108,8 +108,9 @@ constexpr std::array<std::string_view, 9> kBlockNames{
     "transformer_blocks.0.attn.norm_q.weight",        "transformer_blocks.0.attn.norm_k.weight",
     "transformer_blocks.0.img_mlp.gate_layer.weight", "transformer_blocks.0.img_mlp.proj.weight",
     "transformer_blocks.0.img_mlp.out.weight"};
-constexpr std::array<std::uint64_t, 9> kBlockBytes{33554432, 33554432,  33554432,  33554432, 256,
-                                                   256,      100663296, 100663296, 100663296};
+// The q/k norm scales stored F32 (the importer widens f32_read roles, RE-088).
+constexpr std::array<std::uint64_t, 9> kBlockBytes{33554432, 33554432,  33554432,  33554432, 512,
+                                                   512,      100663296, 100663296, 100663296};
 static_assert(llmp::test_support::compiler_inventory::GraphBytes(250, 500) + 4096 * (250 + 500ULL) +
                   llmp::test_support::compiler_inventory::NativeBytes((500 + 13 + 31 * 250ULL + 4),
                                                                       500) +
@@ -124,7 +125,8 @@ static_assert(645922816ULL + kBlock.metadata + kBlock.activation + kBlock.pool +
 constexpr Limits kFlow{16ULL << 30U, 1024 * kMiB, 768 * kMiB, 16 * kMiB,   32 * kMiB,
                        32 * kMiB,    65536,       5948,       11896,       5948,
                        297,          6818,        6818,       {1024, 1024}};
-constexpr std::uint64_t kFlowSourceBytes = 14230249472ULL;
+// 64 q/k norm scales and txt_in.text_norm widened to F32: +16,384 + 8,192 bytes.
+constexpr std::uint64_t kFlowSourceBytes = 14230274048ULL;
 constexpr std::uint64_t kFlowMappingBytes = 1233920;
 static_assert(llmp::test_support::compiler_inventory::GraphBytes(5948, 11896) +
                   4096 * (5948 + 11896ULL) +
@@ -294,7 +296,7 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
     return Error("preconstruction owner payment");
   std::error_code ec;
   if (std::filesystem::file_size(path / "manifest.json", ec) != 2308 || ec ||
-      std::filesystem::file_size(path / "index.json", ec) != 543282 || ec)
+      std::filesystem::file_size(path / "index.json", ec) != 543251 || ec)
     return Error("fixed source metadata extents");
   if (auto r = life.weights.Open(path, {.expected_id = std::string(kArtifact)}); !r) return r;
   const auto& artifact = life.weights.artifact();
@@ -325,8 +327,17 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
   std::vector<en::GroupPlace> groups(33, en::GroupPlace::kNone);
   for (std::size_t i = 0; i < life.limits.parts; ++i) {
     life.source_bytes[i] = i < 4 ? kWeightBytes[i] : (i < 13 ? kBlockBytes[i - 4] : 0);
+    const auto found = std::ranges::find(source->tensors, tensors[i].name, &co::BoundTensor::name);
+    if (found == source->tensors.end()) return Error("actual source role");
+    // Norm scales widened to F32 at import (WeightRole::f32_read, RE-088);
+    // every other role keeps the checkpoint's BF16.
+    const bool norm_scale = tensors[i].name.ends_with("norm_q.weight") ||
+                            tensors[i].name.ends_with("norm_k.weight") ||
+                            tensors[i].name.ends_with("text_norm.weight");
+    if (found->format.encoding != (norm_scale ? fm::Encoding::kF32 : fm::Encoding::kBF16))
+      return Error("actual source format");
     if (life.flow) {
-      std::uint64_t bytes = 2;
+      std::uint64_t bytes = norm_scale ? 4 : 2;
       for (const auto n : tensors[i].shape)
         if (!n || __builtin_mul_overflow(bytes, n, &bytes)) return Error("source size overflow");
       life.source_bytes[i] = bytes;
@@ -337,9 +348,6 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
         (!life.flow && placement->group != (i < 4 ? 0U : 1U)))
       return Error("source role bytes or group differ");
     groups[placement->group] = en::GroupPlace::kDevice;
-    const auto found = std::ranges::find(source->tensors, tensors[i].name, &co::BoundTensor::name);
-    if (found == source->tensors.end() || found->format.encoding != fm::Encoding::kBF16)
-      return Error("actual BF16 source format");
     bound.push_back(*found);
   }
   if (life.flow &&
@@ -406,8 +414,10 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
         "/0 outputs=" + std::to_string(graph->outputs().size()) + "/2");
   life.graph.emplace(std::move(*graph));
   for (const auto& weight : life.graph->weights()) {
+    // BF16 roots, and the F32 norm scales the importer widened (RE-088).
+    const auto encoding = life.graph->graph().tensor(weight.tensor).format.encoding;
     if (weight.parts.size() != 1 ||
-        life.graph->graph().tensor(weight.tensor).format.encoding != fm::Encoding::kBF16)
+        (encoding != fm::Encoding::kBF16 && encoding != fm::Encoding::kF32))
       return Error("source-resident encoded root");
     const auto& [name, part] = weight.parts[0];
     const auto id = artifact.FindResource(name);

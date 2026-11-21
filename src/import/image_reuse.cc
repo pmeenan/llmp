@@ -32,8 +32,10 @@ std::expected<void, Error> ValidateImageComponentReuse(
       plan.spec.pipeline != spec::PipelineKind::kImage)
     return Refuse("reused image component architecture or container differs from its plan");
   // The mapping, its version and the options that planned it, and what the
-  // importer did to the bytes: a component plan copies whole source tensors,
-  // so it applies no fold or relayout. A route, permutation or relayout fix
+  // importer did to the bytes: a component plan copies whole source tensors
+  // (or widens a per-channel one to F32 exactly, a format the tensor
+  // inventory comparison below sees), so it applies no catalog fold or
+  // relayout. A route, permutation or relayout fix
   // that keeps names, formats and the spec bumps the mapping's version.
   const auto& importer = artifact.converter();
   if (plan.mapping_architecture.empty() || plan.mapping_version == 0 ||

@@ -402,6 +402,9 @@ TEST_F(ImageOpsGpu, QkAttentionMatchesItsDecomposition) {
     };
     std::vector<float> q = Normal(41, kD * kH * kRows), k = Normal(42, kD * kHk * kRows),
                        v = Normal(43, kD * kHk * kRows), w = Normal(44, kD);
+    // The query norm's weight also as F32 (an importer-widened scale,
+    // WeightRole::f32_read): its unrounded values, read as stored.
+    const std::vector<float> w_wide = w;
     std::vector<std::uint16_t> qb, kb, vb, wb;
     bf16(q, qb);
     bf16(k, kb);
@@ -420,14 +423,16 @@ TEST_F(ImageOpsGpu, QkAttentionMatchesItsDecomposition) {
     const ir::RopeSectionsParams rope{
         .eps = 0.0F, .base = 10000.0F, .mode = ir::RopeMode::kNormal, .sections = 3, .dims = dims};
     const ir::QkAttentionParams params{.eps = 1e-6F, .scale = 1.0F / std::sqrt(128.0F)};
-    for (const bool bf16_out : {false, true}) {
-      SCOPED_TRACE(bf16_out ? "BF16 out" : "F32 out");
+    for (const int form : {0, 1, 2, 3}) {
+      const bool bf16_out = (form & 1) != 0, wide_weight = (form & 2) != 0;
+      SCOPED_TRACE(std::format("{} out, {} weight", bf16_out ? "BF16" : "F32",
+                               wide_weight ? "F32" : "BF16"));
       ir::Builder b;
       const auto in = [&](Encoding e, std::initializer_list<std::uint64_t> ne) {
         return b.Input(ir::Dense(e, ir::ShapeOf(ne)));
       };
       const ir::TensorId tq = in(Encoding::kBF16, {kD * kH, kRows});
-      const ir::TensorId tw = in(Encoding::kBF16, {kD});
+      const ir::TensorId tw = in(wide_weight ? Encoding::kF32 : Encoding::kBF16, {kD});
       const ir::TensorId tk = in(Encoding::kBF16, {kD * kHk, kRows});
       const ir::TensorId tv = in(Encoding::kBF16, {kD * kHk, kRows});
       const ir::TensorId tm = in(Encoding::kF32, {kRows, kRows});
@@ -446,7 +451,7 @@ TEST_F(ImageOpsGpu, QkAttentionMatchesItsDecomposition) {
       auto exec = ref::Executor::Create(*graph);
       ASSERT_TRUE(exec) << exec.error().detail;
       ASSERT_TRUE(exec->BindValues(tq, q));
-      ASSERT_TRUE(exec->BindValues(tw, w));
+      ASSERT_TRUE(exec->BindValues(tw, wide_weight ? w_wide : w));
       ASSERT_TRUE(exec->BindValues(tk, k));
       ASSERT_TRUE(exec->BindValues(tv, v));
       ASSERT_TRUE(exec->BindValues(tm, mask));
@@ -460,7 +465,8 @@ TEST_F(ImageOpsGpu, QkAttentionMatchesItsDecomposition) {
 
       ggml_context* c = arena_->context();
       ggml_tensor* gq = Place(ggml_new_tensor_2d(c, GGML_TYPE_BF16, kD * kH, kRows), qb);
-      ggml_tensor* gw = Place(ggml_new_tensor_1d(c, GGML_TYPE_BF16, kD), wb);
+      ggml_tensor* gw = wide_weight ? Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, kD), w_wide)
+                                    : Place(ggml_new_tensor_1d(c, GGML_TYPE_BF16, kD), wb);
       ggml_tensor* gk = Place(ggml_new_tensor_2d(c, GGML_TYPE_BF16, kD * kHk, kRows), kb);
       ggml_tensor* gv = Place(ggml_new_tensor_2d(c, GGML_TYPE_BF16, kD * kHk, kRows), vb);
       ggml_tensor* gm = Place(ggml_new_tensor_2d(c, GGML_TYPE_F32, kRows, kRows), mask);

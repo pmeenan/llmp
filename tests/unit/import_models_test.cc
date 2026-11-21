@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -743,6 +744,51 @@ std::uint64_t ExpectResourcesAreTheCheckpoints(const std::filesystem::path& root
   return bytes;
 }
 
+// A widened resource (an f32_read norm scale): the artifact's F32 values are
+// the source's BF16, F16 or F32 values exactly (small: read whole).
+testing::AssertionResult SameWidenedBytes(const std::filesystem::path& root,
+                                          const artifact::Artifact& a, std::uint32_t resource,
+                                          const Checkpoint& c, const Tensor& t) {
+  const auto p = a.ResourcePlacement(resource);
+  if (!p) return testing::AssertionFailure() << "no placement";
+  const auto encoding = t.format.encoding;
+  const std::uint64_t width = encoding == format::Encoding::kF32 ? 4 : 2;
+  if ((encoding != format::Encoding::kF32 && encoding != format::Encoding::kBF16 &&
+       encoding != format::Encoding::kF16) ||
+      t.extent.bytes % width != 0 || p->bytes.value() != t.extent.bytes / width * 4 ||
+      p->bytes.value() > (std::uint64_t{4} << 20U))
+    return testing::AssertionFailure()
+           << "widened sizes " << p->bytes.value() << " and " << t.extent.bytes;
+  const artifact::Group& g = a.groups()[p->group];
+  const artifact::Shard& shard = a.shards()[g.shard];
+  const artifact::FileDescriptor stored(::open((root / shard.path).c_str(), O_RDONLY | O_CLOEXEC));
+  if (!stored.valid()) return testing::AssertionFailure() << "cannot open an artifact shard";
+  const std::uint64_t base = shard.data_offset.value() + g.offset.value() + p->offset.value();
+  std::vector<std::byte> want(p->bytes.value());
+  std::vector<std::byte> got(t.extent.bytes);
+  if (::pread(stored.get(), want.data(), want.size(), static_cast<off_t>(base)) !=
+      static_cast<ssize_t>(want.size()))
+    return testing::AssertionFailure() << "short artifact read";
+  if (auto ok = c.Read(t.extent, 0, got); !ok)
+    return testing::AssertionFailure() << ok.error().ToString();
+  for (std::uint64_t e = 0; e < want.size() / 4; ++e) {
+    float source = 0.0F;
+    if (encoding == format::Encoding::kF32) {
+      std::memcpy(&source, got.data() + e * 4, 4);
+    } else {
+      std::uint16_t h = 0;
+      std::memcpy(&h, got.data() + e * 2, 2);
+      source = encoding == format::Encoding::kBF16 ? std::bit_cast<float>(std::uint32_t{h} << 16U)
+                                                   : static_cast<float>(std::bit_cast<_Float16>(h));
+    }
+    std::uint32_t stored_bits = 0;
+    std::memcpy(&stored_bits, want.data() + e * 4, 4);
+    if (stored_bits != std::bit_cast<std::uint32_t>(source))
+      return testing::AssertionFailure() << "widened value " << e << " differs";
+  }
+  return testing::AssertionSuccess();
+}
+
 // ---------------------------------------------------------------- diffusers
 
 // Qwen-Image-2.1's pipeline as the diffusers reader gives it against the
@@ -808,25 +854,43 @@ TEST(ImportPipelineModelsTest, QwenImageComponentsAreTheV1Imports) {
     const auto source = spec::SourceOf(*a);
     ASSERT_TRUE(source.has_value()) << source.error();
     EXPECT_EQ(source->tensors.size(), cp.canonical.tensors.size());
-    std::map<std::string_view, const Tensor*> raw_by_canonical;
-    for (std::size_t j = 0; j < cp.canonical.tensors.size(); ++j) {
-      raw_by_canonical.emplace(cp.canonical.tensors[j].name,
-                               &cp.checkpoint.tensors[cp.routes[j].source_tensor]);
-    }
+    // Each canonical tensor's raw source and route: a plain copy keeps the
+    // source's format and bytes; a fold route (an f32_read norm scale,
+    // RE-088) holds the planned F32 tensor, the source's values widened.
+    std::map<std::string_view, std::size_t> by_canonical;
+    for (std::size_t j = 0; j < cp.canonical.tensors.size(); ++j)
+      by_canonical.emplace(cp.canonical.tensors[j].name, j);
+    const auto raw = [&](std::size_t j) -> const Tensor& {
+      return cp.checkpoint.tensors[cp.routes[j].source_tensor];
+    };
+    std::size_t widened = 0;
     for (const spec::SourceTensor& t : source->tensors) {
-      const auto found = raw_by_canonical.find(t.name);
-      ASSERT_NE(found, raw_by_canonical.end()) << t.name;
-      EXPECT_EQ(found->second->format, t.format) << t.name;
-      EXPECT_EQ(found->second->part, t.part) << t.name;
+      const auto found = by_canonical.find(t.name);
+      ASSERT_NE(found, by_canonical.end()) << t.name;
+      const std::size_t j = found->second;
+      if (cp.routes[j].fold.has_value()) {
+        EXPECT_EQ(cp.canonical.tensors[j].format, t.format) << t.name;
+        EXPECT_EQ(t.format.encoding, format::Encoding::kF32) << t.name;
+        EXPECT_EQ(t.format.shape.ne, raw(j).format.shape.ne) << t.name;
+        ++widened;
+      } else {
+        EXPECT_EQ(raw(j).format, t.format) << t.name;
+      }
+      EXPECT_EQ(raw(j).part, t.part) << t.name;
     }
+    RecordProperty(std::format("component_{}_widened", i), std::to_string(widened));
     for (std::uint32_t r = 0; r < a->resources().size(); ++r) {
       for (const std::string& role : a->resources()[r].roles) {
-        const auto found = raw_by_canonical.find(role);
-        EXPECT_NE(found, raw_by_canonical.end()) << role;
-        if (found != raw_by_canonical.end()) {
-          EXPECT_TRUE(SameResourceBytes(root, *a, r, cp.checkpoint, *found->second)) << role;
-          compared += found->second->extent.bytes;
+        const auto found = by_canonical.find(role);
+        EXPECT_NE(found, by_canonical.end()) << role;
+        if (found == by_canonical.end()) continue;
+        const Tensor& t = raw(found->second);
+        if (cp.routes[found->second].fold.has_value()) {
+          EXPECT_TRUE(SameWidenedBytes(root, *a, r, cp.checkpoint, t)) << role;
+        } else {
+          EXPECT_TRUE(SameResourceBytes(root, *a, r, cp.checkpoint, t)) << role;
         }
+        compared += t.extent.bytes;
       }
     }
   }

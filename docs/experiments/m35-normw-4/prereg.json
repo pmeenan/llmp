@@ -1,0 +1,23 @@
+{
+ "slice": "NORMW-4 (M3.5): the image component planner widens f32_read parameters (RE-088's open half): Qwen-Image-2.1's Qwen3-VL text encoder and DiT",
+ "written": "2026-11-20, before the new import was built, scored or timed. Importer: uncommitted worktree m35/normw4 on main e5d613d0 (src/import/image_pipeline.cc PlanComponent runs WidenUndeclaredParameters over the component's stage and publishes a CopyRoute::fold route per widened tensor; src/import/writer.cc builds PartRoutePlan::Fold for it).",
+ "expectation": "text encoder 1e75f4c7 (qwen3_vl): 144 norm resources bf16 -> f32 (36 layers x 4 + final); transformer 4c08e5f9: 65 norm resources bf16 -> f32 (the NORMW-3 scan's counts); VAE 9489c58e unchanged unless its RMS-norm gammas are f32_read (the index diff says); stable IDs unchanged, content digests of the changed components new, composition b237b421 stable ID unchanged. Every other resource's format and size is equal (index_diff.py).",
+ "quality": {
+  "claim": "bit-identical: BF16 -> F32 widening is exact and the reading kernels already convert the BF16 scale to F32 per step",
+  "protocol": "ImageGenerationGpu.PublishedCompositionMatchesFrozenPixels (1024x1024, 40 steps, frozen pixel pin) on one runtime (one build, spark), LLMP_IMAGE_IMPORT_STORE (and LLMP_IMAGE_GENERATION_STORE) set to the old store, then to the new store; compare the test's published_pixel_sha256 property (and that the pin passes).",
+  "bound": "equal RGBA8 sha256 of the two arms, both equal to the frozen pin",
+  "if_not_identical": "do not replace; find the differing resource by index diff; replace only if the independent comparator (compare_image.py floors 32 dB / 0.98 SSIM against the diffusers reference) passes and the new output is no farther from the reference than the old"
+ },
+ "speed": {
+  "scope": "the same test's wall time (the googletest JSON 'time': load, text encode, 40 DiT steps, VAE) per arm",
+  "protocol": "image-speed.sh: 3 rounds, arms old/new alternated, order flipping each round, the arms' artifact files dropped from the page cache first, spark under --gpu",
+  "bounds": "new median >= old min over rounds less old's range is not applicable to a time: each new time <= old max over rounds plus old's range (max - min); not a speed feature, so no 1.05x requirement; D-085's 1.10x is the outer band. If the old range exceeds 3% of its median the cell is rerun once (arm order flipped).",
+  "page_cache": "MemFree/Cached read per arm (meminfo files)"
+ },
+ "decision_tree": {
+  "identical and speed within bound": "replace the old artifacts in every shared store that holds them, under the same stable IDs (re-import into the staged host's shared store, then copy to the other host)",
+  "identical, speed outside bound": "re-run once (3 rounds, arm order flipped); if it persists, do not replace and record it",
+  "not identical": "do not replace; run the quality gate above"
+ },
+ "llm_reimports": "Qwen2, gpt-oss BF16, Llama 4 (plain-BF16 LLM safetensors that predate NV4P-GLIM): each re-import gets an index diff, a logits identity dump (ident.sh protocol, NORMW-3's) and a short speed check (8K prefill, C1/C2/C4; bound as NORMW-3), if context and checkpoints allow."
+}

@@ -563,8 +563,18 @@ __device__ __forceinline__ std::uint32_t PackBf16Pair(float lo, float hi) {
   return *reinterpret_cast<const std::uint32_t*>(&b2);
 }
 
+// A pair of the query norm's weight as F32: a BF16 one widened, an F32 one
+// (an importer-widened scale, WeightRole::f32_read) read as stored.
+__device__ __forceinline__ float2 WeightPair(const nv_bfloat16* w, int d) {
+  return __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(w + d));
+}
+__device__ __forceinline__ float2 WeightPair(const float* w, int d) {
+  return *reinterpret_cast<const float2*>(w + d);
+}
+
+template <typename WeightT>
 __device__ __forceinline__ void NormRopeRowBf16(std::uint32_t (&a)[8], std::uint32_t (&b)[8],
-                                                const nv_bfloat16* w, const float* freqs, int tig,
+                                                const WeightT* w, const float* freqs, int tig,
                                                 float eps) {
   float2 va[8];
   float2 vb[8];
@@ -584,7 +594,7 @@ __device__ __forceinline__ void NormRopeRowBf16(std::uint32_t (&a)[8], std::uint
     for (int h = 0; h < 2; ++h) {
       const int d = kk * 16 + tig * 2 + h * 8;
       const float2 v = (h == 0) ? va[kk] : vb[kk];
-      const float2 wf = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(w + d));
+      const float2 wf = WeightPair(w, d);
       const float2 cs = *reinterpret_cast<const float2*>(freqs + d);
       const float n0 = v.x * inv_rms * wf.x;
       const float n1 = v.y * inv_rms * wf.y;
@@ -600,14 +610,14 @@ __device__ __forceinline__ void NormRopeRowBf16(std::uint32_t (&a)[8], std::uint
   }
 }
 
-template <int kStages, bool kOutIsBf16 = false, bool kNormQ = false>
+template <int kStages, bool kOutIsBf16 = false, bool kNormQ = false, typename WeightT = nv_bfloat16>
 __global__ void __launch_bounds__(kF16Threads, 1)
     FlashForwardBf16RowMajorKernel(const nv_bfloat16* __restrict__ q,
                                    const nv_bfloat16* __restrict__ k,
                                    const nv_bfloat16* __restrict__ v, const half* __restrict__ mask,
                                    void* __restrict__ out, int q_rows, int kv_rows,
                                    int padded_kv_cols, int heads, int heads_k, float scale,
-                                   const nv_bfloat16* __restrict__ q_weight,
+                                   const WeightT* __restrict__ q_weight,
                                    const float* __restrict__ freqs, float q_eps) {
   extern __shared__ __align__(128) unsigned char smem[];
   const std::uint32_t base = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
@@ -932,6 +942,10 @@ std::expected<void, KernelFailure> RunQkAttention(LaunchContext& launch, ggml_te
     if (cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
         cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, false, true, float>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+        cudaFuncSetAttribute(FlashForwardBf16RowMajorKernel<kF16Depth, true, true, float>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess)
       return true;
     (void)cudaGetLastError();
@@ -950,23 +964,30 @@ std::expected<void, KernelFailure> RunQkAttention(LaunchContext& launch, ggml_te
     const auto* qb = static_cast<const nv_bfloat16*>(q->data);
     const auto* kb = static_cast<const nv_bfloat16*>(k->data);
     const auto* vb = static_cast<const nv_bfloat16*>(node->src[3]->data);
-    const auto* wq = static_cast<const nv_bfloat16*>(node->src[1]->data);
     const auto* mask = static_cast<const half*>(node->src[4]->data);
     const auto* table = static_cast<const float*>(node->src[5]->data);
     const int cells = static_cast<int>(node->src[4]->ne[0]);
     const float eps = LlmpOpFloat(node, 0);
     const float scale = LlmpOpFloat(node, 1);
-    if (node->type == GGML_TYPE_BF16) {
-      FlashForwardBf16RowMajorKernel<kF16Depth, true, true>
-          <<<grid, kF16Threads, smem, context.stream()>>>(qb, kb, vb, mask, node->data, rows, rows,
-                                                          cells, heads, heads_k, scale, wq, table,
-                                                          eps);
-    } else {
-      FlashForwardBf16RowMajorKernel<kF16Depth, false, true>
-          <<<grid, kF16Threads, smem, context.stream()>>>(qb, kb, vb, mask, node->data, rows, rows,
-                                                          cells, heads, heads_k, scale, wq, table,
-                                                          eps);
-    }
+    // The query norm's weight as stored: BF16, or F32 (an importer-widened
+    // scale, read without a per-step convert).
+    const auto launch_with = [&]<typename WeightT>(const WeightT* wq) {
+      if (node->type == GGML_TYPE_BF16) {
+        FlashForwardBf16RowMajorKernel<kF16Depth, true, true, WeightT>
+            <<<grid, kF16Threads, smem, context.stream()>>>(qb, kb, vb, mask, node->data, rows,
+                                                            rows, cells, heads, heads_k, scale, wq,
+                                                            table, eps);
+      } else {
+        FlashForwardBf16RowMajorKernel<kF16Depth, false, true, WeightT>
+            <<<grid, kF16Threads, smem, context.stream()>>>(qb, kb, vb, mask, node->data, rows,
+                                                            rows, cells, heads, heads_k, scale, wq,
+                                                            table, eps);
+      }
+    };
+    if (node->src[1]->type == GGML_TYPE_F32)
+      launch_with(static_cast<const float*>(node->src[1]->data));
+    else
+      launch_with(static_cast<const nv_bfloat16*>(node->src[1]->data));
     CUDA_CHECK(cudaGetLastError());
   });
 }

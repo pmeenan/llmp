@@ -28,7 +28,17 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
-## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (open)  (2026-11-20, status: partly fixed, slices NORMW-2, NORMW-3)
+## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: open, slices NORMW-4, NORMW-5)
+
+Environment: `spark-b` (GB10), spark-native builds of the NORMW-4 tree and of main `8500dcf9` plus NORMW-5 (no EXL3 or
+runtime change). In the shared `-LE 'models|timing'` set (jobs `n4-all`, `n5-all2`), and alone under
+`--gpu-functional` (`n5-exl`) while another job's GPU test ran, the case never finished (killed after 5-8 minutes;
+CTest reports "Subprocess terminated"). The same binary's case alone on an idle `spark` passes in 0.6 s (`n5-exl2`).
+Observed three times. Not investigated: the case captures decode calls into a CUDA graph and checks a lock area, so a
+wait on work or memory another process holds is the first suspect. Impact: a shared-set run beside GPU jobs fails on
+it; rerun it alone before blaming a change.
+
+## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (fixed; a BF16-only fused kernel operand made the widened DiT slower, fixed)  (2026-11-20, status: fixed, slices NORMW-2, NORMW-3, NORMW-4, NORMW-5)
 
 Environment: `spark-b`, refbuild of main `4fdb2bc7` then the NORMW-3 worktree. Two causes, one wrongly named in
 NORMW-2. (1) `Widenable()` (`src/import/parameter_folds.cc`) refused any output with a `permutation`, so on the
@@ -39,9 +49,16 @@ Qwen3.8-27B NVFP4's 48 `ssm_dt.bias` are F32 now. The conv taps (rank 2) and `ss
 encoder re-importing identically. That was wrong: every safetensors and MLX source is indexed (`IndexedSource`),
 so those LLM stages always run the widening; the Qwen-Image components never reach `normalize::Build`. They are
 planned by `image_pipeline_detail::PlanComponent` (`src/import/image_pipeline.cc`), which has no widening at all
-and publishes plain copy routes (`ComponentPlan::routes`). Open: give `ComponentPlan` an indexed-part plan (or a
-per-route fold) so the text encoder (144 norms), the DiT (65) and the other spatial components widen; until then
-re-importing Qwen-Image changes nothing. Artifacts the scan lists as plain BF16 that are LLM safetensors (Qwen2,
+and published plain copy routes (`ComponentPlan::routes`). Importer fixed in NORMW-4: `PlanComponent` runs `WidenUndeclaredParameters` over the component's stage and
+publishes a `CopyRoute::fold` route per widened tensor (`writer.cc` builds `PartRoutePlan::Fold` for it); a
+Qwen-Image-2.1 import widens the text encoder's 144 and the DiT's 65 norms, the VAE unchanged. The first re-import was 1.13x slower (50.3 s
+against 44.4 s) and its pixels moved: `fused.qk_attention`'s capability rule and check admitted only a BF16 query
+norm weight, so with an F32 scale the whole match failed and the DiT ran the primitive attention (nsys census: 1,280
+`FlashForwardF16Kernel` plus K/V packs, transposes and converts in place of `FlashForwardBf16RowMajorKernel`). Fixed
+in NORMW-5: the kernel reads an F32 or BF16 weight; the re-import is bit-identical at the pixel pin and 0.97x old's
+time, installed on both Sparks ([NORMW-4/5](experiments/m35-normw-4/README.md)). Lesson: a widened operand must be
+admitted by every fused kernel that read the narrow one; the census's lost fused kernel names the rule. Still open:
+the LLM re-imports. Artifacts the scan lists as plain BF16 that are LLM safetensors (Qwen2,
 gpt-oss BF16, Gemma 4, Llama 4) most likely only predate NV4P-GLIM; a re-import shows. Links:
 [NORMW-2](experiments/m35-normw-2/README.md#why-the-other-candidates-did-not-change),
 [NORMW-3](experiments/m35-normw-3/README.md).

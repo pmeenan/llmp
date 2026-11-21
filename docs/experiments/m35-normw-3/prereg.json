@@ -4,7 +4,7 @@
  "expectation": "Qwen-Image text encoder 1e75f4c7: 144 norm resources bf16 -> f32 (36 layers x 4 + final); denoiser 4c08e5f9: 65 norm resources bf16 -> f32; VAE unchanged. Qwen3.8-27B NVFP4 16271518: the 48 GDN ssm_dt.bias (rank 1, 48 elements, head-permuted by gdn.value_heads_tiled) bf16 -> f32; conv taps (rank 2, over the permuted-fold bound) stay BF16. Every other resource's format and size is equal (index_diff.py).",
  "quality": {
   "claim": "bit-identical: BF16 -> F32 widening is exact and the reading kernels already read F32 through the convert",
-  "protocol": "Qwen3.8-27B: native logits dump of 1,024 IDs (ident.sh, chunk 512, 1 slot, top-20), one per arm on one runtime, compared as bytes. Qwen-Image: ImageGenerationGpu.PublishedCompositionMatchesFrozenPixels (frozen pixel pin 80774112...) with LLMP_IMAGE_GENERATION_STORE set to the old, then the new pipeline store; the exported RGBA8 sha256 of each is compared.",
+  "protocol": "Qwen3.8-27B: native logits dump of 1,024 IDs (ident.sh, chunk 512, 1 slot, top-20), one per arm on one runtime, compared as bytes. Qwen-Image: ImageGenerationGpu.PublishedCompositionMatchesFrozenPixels (frozen pixel pin 80774112...) with LLMP_IMAGE_IMPORT_STORE (the variable the test reads) set to the old, then the new pipeline store; the exported RGBA8 sha256 of each is compared.",
   "bound": "0 differing bytes (logits); equal RGBA8 sha256 (image)",
   "if_not_identical": "do not replace; find the differing resource by index diff; replace only if the independent comparator (compare_image.py floors 32 dB / 0.98 SSIM, or the model's F11/F17 quality bounds) passes and the new output is no farther from the reference than the old"
  },

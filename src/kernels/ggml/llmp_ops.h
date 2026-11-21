@@ -1024,11 +1024,10 @@ std::expected<void, KernelFailure> RunRopeTable(LaunchContext& launch, ggml_tens
 
 // Attention of RMS-normed, table-rotated queries over packed BF16 rows (ir
 // FusedKind::kQkAttention), as llmp.image.qk_attention: `q` BF16 [128 · H,
-// R], `wq` BF16 [128], `k` and `v` BF16 [128 · Hk, R] (H a multiple of Hk),
-// `mask` a packed F16 [cells, >= R] (AttentionMaskPack's, cells at least R
-// rounded up to 256), `table` F32 [2, 64, R] (RopeTable's), into F32 or
-// BF16 (`type`) [128 · H, R] (attention_f32.cu's row-major BF16 kernel
-// with the query's norm and rotation in it).
+// R], `wq` BF16 or F32 [128] (an importer-widened norm scale), `k` and `v` BF16 [128 · Hk, R] (H a
+// multiple of Hk), `mask` a packed F16 [cells, >= R] (AttentionMaskPack's, cells at least R rounded
+// up to 256), `table` F32 [2, 64, R] (RopeTable's), into F32 or BF16 (`type`) [128 · H, R]
+// (attention_f32.cu's row-major BF16 kernel with the query's norm and rotation in it).
 ggml_tensor* QkAttention(ggml_context* context, ggml_tensor* q, ggml_tensor* wq, ggml_tensor* k,
                          ggml_tensor* v, ggml_tensor* mask, ggml_tensor* table, float eps,
                          float scale, ggml_type type);
