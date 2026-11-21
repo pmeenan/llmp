@@ -150,6 +150,7 @@ enum class LlmpOp : std::uint8_t {
   kVisibleTopK,
   kSelectedMask,
   kPrefixOverwrite,
+  kRelativeBias,
   kSelect,
   kRoundedIndexScore,
   kSpatialChannelNorm,
@@ -202,6 +203,16 @@ ggml_tensor* PrefixOverwrite(ggml_context* context, ggml_tensor* values, ggml_te
                              std::uint32_t fill_bits);
 std::expected<void, KernelFailure> CheckPrefixOverwrite(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunPrefixOverwrite(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.relative_bias (ir kRelativeBias): table F32 [E, H, R], q_pos I32 [R],
+// cell_pos I32 [C] into packed F32 [C, R, H]: the table's entry at distance
+// q_pos[r] - cell_pos[c] where the cell holds a position and the distance is
+// in [0, E), else +0. Integer bit copies; arbitrary whole-element operand
+// strides (repeated views too); the output disjoint from every operand.
+ggml_tensor* RelativeBias(ggml_context* context, ggml_tensor* table, ggml_tensor* q_pos,
+                          ggml_tensor* cell_pos);
+std::expected<void, KernelFailure> CheckRelativeBias(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunRelativeBias(LaunchContext& launch, ggml_tensor* node);
 
 // Exact standalone IR selection/mask primitives. Inputs may have arbitrary
 // whole-element strides, including repeated views. The mask launch is duplicate

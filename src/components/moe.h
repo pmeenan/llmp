@@ -107,6 +107,10 @@ struct ExpertParams {
   bool relu2 = false;
   bool scale_expert_input = false;
   bool swiglu_oai = false;
+  // The softcapped SwiGLU's (both above 0, `kind` aside): gate_softcap ·
+  // tanh(g / gate_softcap) · sigmoid(g) · up_softcap · tanh(u / up_softcap).
+  float gate_softcap = 0.0F;
+  float up_softcap = 0.0F;
 };
 // h [width, rows]; gate_up [width, 2 · hidden, experts] when stacked, else
 // gate and up [width, hidden, experts]; down [hidden, width, experts];

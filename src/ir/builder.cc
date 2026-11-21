@@ -367,6 +367,10 @@ TensorId Builder::Mul(TensorId a, TensorId b) {
   return One(Primitive(Op::kMul), ParamBytes{}, std::array{a, b});
 }
 
+TensorId Builder::RelativeBias(TensorId table, TensorId q_pos, TensorId cell_pos) {
+  return One(Primitive(Op::kRelativeBias), ParamBytes{}, std::array{table, q_pos, cell_pos});
+}
+
 TensorId Builder::Select(TensorId condition, TensorId yes, TensorId no) {
   return One(Primitive(Op::kSelect), ParamBytes{}, std::array{condition, yes, no});
 }

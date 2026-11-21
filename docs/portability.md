@@ -490,6 +490,14 @@ primitive plan over GGML's operations or an equivalent set, with the
 BF16 rounding points the reference needs. None of this changes the
 GB10's plans, which keep their fastest implementations.
 
+`RelativeBias` (Inkling 2's learned relative-position logits, INK-3) is a
+primitive with no decomposition: an exact F32 gather of `table[q_pos[r] -
+cell_pos[c], h, r]` into explicit scores `[C, R, H]` (+0 for an empty cell
+or a distance outside `[0, E)`), with an independent CPU implementation and
+a strided-input native launch (`llmp.relative_bias`). A backend provides it
+or cannot run Inkling 2's attention; its log scaling needs `UnaryFn::kLog`
+(`ggml_log`).
+
 The rounded-query score composite has a real primitive fallback: funded
 F32→F16→F32 conversion, ordinary product/ReLU/weighting/reduction, then a
 literal prefix overwrite. Nonpacked F16 keys use funded `Cont`; the native

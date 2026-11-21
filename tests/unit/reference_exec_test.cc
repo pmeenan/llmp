@@ -334,6 +334,49 @@ TEST_F(ExecTest, SelectedMaskCopiesHalfBitsAndAcceptsArbitraryAliasedIds) {
   EXPECT_EQ(read_from(*split, primitive->map.at(duplicate_mask.v)), want_dup);
 }
 
+// kRelativeBias (slice INK-3), hand-computed: E 4, H 2, R 3, C 6, table
+// entry t[d, h, r] = 100 h + 10 r + d + 1 (never 0, so a 0 is a refusal).
+// Cell 0 is empty (-1; row 2 would otherwise see it at distance 3), row 0
+// reaches distance E - 1 at cell 1, row 1 distance E at cell 2, and later
+// cells sit at negative distances.
+TEST_F(ExecTest, RelativeBiasCopiesTheTableAtInRangeDistancesOnly) {
+  constexpr std::uint64_t kE = 4, kH = 2, kR = 3, kC = 6;
+  const TensorId table = F({kE, kH, kR});
+  const TensorId q_pos = I({kR});
+  const TensorId cell_pos = I({kC});
+  const TensorId bias = b.RelativeBias(table, q_pos, cell_pos);
+  b.Output(bias);
+  ASSERT_TRUE(Finish());
+  std::vector<float> t(N(kE * kH * kR));
+  for (std::uint64_t r = 0; r < kR; ++r)
+    for (std::uint64_t h = 0; h < kH; ++h)
+      for (std::uint64_t d = 0; d < kE; ++d)
+        t[N(d + kE * (h + kH * r))] = static_cast<float>(100 * h + 10 * r + d + 1);
+  Set(table, t);
+  SetInts(q_pos, {5, 7, 2});
+  SetInts(cell_pos, {-1, 2, 3, 5, 6, 8});
+  ASSERT_TRUE(Run());
+  // [C, R, H]: cells fastest, then rows, then heads.
+  const std::vector<double> head0 = {0, 4,  3, 1,  0,  0,   // q 5: d -, 3, 2, 0, -1, -3
+                                     0, 0,  0, 13, 12, 0,   // q 7: d -, 5, 4, 2, 1, -1
+                                     0, 21, 0, 0,  0,  0};  // q 2: d (3), 0, -1, ...
+  std::vector<double> want = head0;
+  for (const double v : head0) want.push_back(v == 0 ? 0 : v + 100);
+  ExpectNear(Get(bias), want, 0, "relative bias");
+  EXPECT_EQ(graph->tensor(bias).shape().ne, ir::ShapeOf({kC, kR, kH}).ne);
+}
+
+// kLog: the natural log, -inf at 0 (Inkling 2's log attention scaling).
+TEST_F(ExecTest, LogIsTheNaturalLog) {
+  const TensorId x = F({4});
+  const TensorId y = b.Unary(x, ir::UnaryFn::kLog);
+  b.Output(y);
+  ASSERT_TRUE(Finish());
+  Set(x, {1.0f, 2.0f, 0.25f, 0.0f});
+  ASSERT_TRUE(Run());
+  ExpectNear(Get(y), D({0.0, std::log(2.0f), std::log(0.25f), -kInf}), 1e-7, "log");
+}
+
 TEST_F(ExecTest, PrefixOverwritePreservesEveryBitAcrossStridedAndRepeatedViews) {
   const auto root = F({20, 3});
   const auto count_root = I({7});

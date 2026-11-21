@@ -905,6 +905,22 @@ Out InferMaskBuild(const Ctx& c) {
   return One(Fresh(S(cp.ne(0), r->ne(1)), e), false);
 }
 
+Out InferRelativeBias(const Ctx& c) {
+  const TensorDesc& table = *c.src(0);
+  const TensorDesc& qp = *c.src(1);
+  const TensorDesc& cp = *c.src(2);
+  LLMP_TRY(Want(table.format.encoding == Encoding::kF32 &&
+                    table.format.layout == format::Layout::kDense && table.ne(0) <= INT32_MAX &&
+                    table.ne(3) == 1 && qp.format.encoding == Encoding::kI32 &&
+                    qp.shape().ne == S(table.ne(2)).ne && cp.format.encoding == Encoding::kI32 &&
+                    Elements(cp.shape()) == cp.ne(0),
+                c,
+                std::format("a table F32 [E, H, R] {}, query positions I32 [R] {} and cell "
+                            "positions I32 [C] {}",
+                            Text(table.shape()), Text(qp.shape()), Text(cp.shape()))));
+  return One(Fresh(S(cp.ne(0), table.ne(2), table.ne(1)), Encoding::kF32), false);
+}
+
 Out InferCacheStore(const Ctx& c) {
   LLMP_TRY(Readable(c, 0));
   LLMP_TRY(FloatSrc(c, 1));

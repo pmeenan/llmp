@@ -239,12 +239,27 @@ constexpr std::array kEmbeddingParams{
               .least = 0.0,
               .most = 1.0,
               .fallback = 0.0},
+    // That norm times a learned weight per channel (role norm; Inkling 2's
+    // embed_norm, Olmo2-style: weight · (x · rsqrt(mean(x²) + eps))).
+    ParamSpec{.name = "norm_weight",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
 constexpr std::array kEmbeddingRoles{
-    WeightRole{.name = "table", .import_transform = {.row_table = true}}};
+    WeightRole{.name = "table", .import_transform = {.row_table = true}},
+    WeightRole{.name = "norm", .encodings = kNormEncodings, .f32_read = true}};
 
 std::expected<std::vector<RoleShape>, std::string> EmbeddingShapes(const Instance& in) {
-  return std::vector<RoleShape>{Role(0, {in.stage.width, 0})};
+  std::vector<RoleShape> out{Role(0, {in.stage.width, 0})};
+  if (in.params.Flag("norm_weight")) {
+    if (!(F32(in.params.Real("norm_eps")) > 0.0F))
+      return std::unexpected("embedding.token: a norm weight needs norm_eps above 0");
+    out.push_back(Role(1, {in.stage.width}));
+  }
+  return out;
 }
 
 std::expected<FragmentOut, std::string> EmbeddingEmit(Fragment& f) {
@@ -256,7 +271,11 @@ std::expected<FragmentOut, std::string> EmbeddingEmit(Fragment& f) {
   const float scale = F32(f.instance.params.Real("scale"));
   const ir::TensorId scaled = scale == 1.0F ? rows : f.b.Scale(rows, scale);
   const float norm_eps = F32(f.instance.params.Real("norm_eps"));
-  return FragmentOut{.stream = norm_eps > 0.0F ? f.b.RmsNorm(scaled, norm_eps) : scaled};
+  if (!(norm_eps > 0.0F)) return FragmentOut{.stream = scaled};
+  const ir::TensorId normed = f.b.RmsNorm(scaled, norm_eps);
+  if (!f.instance.params.Flag("norm_weight")) return FragmentOut{.stream = normed};
+  F32Parameters<kEmbeddingRoles.size()> parameters(f);
+  return FragmentOut{.stream = f.b.Mul(normed, parameters.Get(1))};
 }
 
 // Each token's row of `table` (`width` values a row) times `scale`.
@@ -282,7 +301,10 @@ std::expected<void, std::string> EmbeddingReference(RefIO& io) {
   auto rows = TableRows(io.weights.at(0), in.stage.width, io.tokens, F32(in.params.Real("scale")));
   if (!rows) return std::unexpected(rows.error());
   const float norm_eps = F32(in.params.Real("norm_eps"));
-  if (norm_eps > 0.0F) RmsRows(*rows, in.stage.width, norm_eps, {});
+  if (norm_eps > 0.0F)
+    RmsRows(*rows, in.stage.width, norm_eps,
+            in.params.Flag("norm_weight") ? std::span<const float>(io.weights.at(1))
+                                          : std::span<const float>{});
   io.stream = std::move(*rows);
   return {};
 }
@@ -953,6 +975,8 @@ std::expected<SpatialShape, std::string> EmbeddingSpatialShape(
       shape != SpatialShape{1, shape.height, 1, 1} ||
       !SpatialElements({1, shape.height, instance.stage.width, 1}))
     return std::unexpected("spatial token embedding requires unit-scale row IDs");
+  if (instance.params.Flag("norm_weight"))
+    return std::unexpected("spatial token embedding has no weighted norm");
   return SpatialShape{1, shape.height, instance.stage.width, 1};
 }
 

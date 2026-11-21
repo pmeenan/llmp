@@ -16,6 +16,7 @@
      "artifacts": ["gemma2", "gemma3"], "peak_gb": 51},
     {"name": "dense", "match": "DenseDecoder|Qwen2|Exl3|WeightFilesServing",
      "artifacts": ["qwen2-fp16", "qwen2-exl3-4.0", "qwen2-exl3-4.5", "llama32-1b-q8_0", "llama32-1b-q4_k_m"], "peak_gb": 17},
+    {"name": "inkling", "match": "InklingGolden", "artifacts": [], "peak_gb": 24},
     {"name": "other", "match": "", "artifacts": ["*"], "peak_gb": 69}
   ]
 }

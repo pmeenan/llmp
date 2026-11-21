@@ -527,8 +527,9 @@ std::expected<void, KernelFailure> CheckUnary(const ggml_tensor* node) {
       default:
         return Rejected("a unary function this implementation does not launch");
     }
-  } else if (node->op != GGML_OP_SQRT && node->op != GGML_OP_SIN && node->op != GGML_OP_COS) {
-    return Rejected("not a unary, sqrt, sin or cos node");
+  } else if (node->op != GGML_OP_SQRT && node->op != GGML_OP_SIN && node->op != GGML_OP_COS &&
+             node->op != GGML_OP_LOG) {
+    return Rejected("not a unary, sqrt, sin, cos or log node");
   }
   return CheckElementwise(node, node->op, kIntElements);
 }

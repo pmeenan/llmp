@@ -638,6 +638,54 @@ TEST(IrTest, SelectRequiresIntegerPredicateAndExactBranchEncodingsAndBroadcasts)
   EXPECT_FALSE(HasDecomposition(Primitive(Op::kSelect)));
 }
 
+// Inkling 2's learned relative-position logits (slice INK-3): table F32
+// [E, H, R], query positions I32 [R], cell positions I32 [C] into F32
+// [C, R, H], explicit attention scores' layout.
+TEST(IrTest, RelativeBiasHasAStrictTypedContract) {
+  const OpTraits* traits = Traits(Primitive(Op::kRelativeBias));
+  ASSERT_NE(traits, nullptr);
+  EXPECT_EQ(traits->name, "relative_bias");
+  EXPECT_EQ(traits->param_bytes, 0U);
+  EXPECT_EQ(traits->required_sources, 3);
+  EXPECT_EQ(traits->max_sources, 3);
+  EXPECT_FALSE(HasDecomposition(Primitive(Op::kRelativeBias)));
+  Builder b;
+  const auto table = b.Input(F32({16, 4, 3}));
+  const auto q_pos = b.Input(I32({3}));
+  const auto cell_pos = b.Input(I32({7}));
+  const auto bias = b.RelativeBias(table, q_pos, cell_pos);
+  EXPECT_EQ(b.tensor(bias).shape().ne, ShapeOf({7, 3, 4}).ne);
+  EXPECT_EQ(b.tensor(bias).format.encoding, Encoding::kF32);
+  b.Output(bias);
+  ASSERT_TRUE(std::move(b).Finish());
+  // A wrong encoding or shape of each source is refused.
+  for (int bad = 0; bad < 9; ++bad) {
+    Builder x;
+    const auto t = x.Input(Dense(bad == 0   ? Encoding::kF16
+                                 : bad == 1 ? Encoding::kBF16
+                                            : Encoding::kF32,
+                                 ShapeOf({16, 4, 3, bad == 2 ? 2U : 1U})));
+    const auto q =
+        x.Input(Dense(bad == 3 ? Encoding::kI64 : Encoding::kI32, bad == 4   ? ShapeOf({2})
+                                                                  : bad == 5 ? ShapeOf({3, 2})
+                                                                             : ShapeOf({3})));
+    const auto c = x.Input(Dense(bad == 6   ? Encoding::kF32
+                                 : bad == 7 ? Encoding::kI64
+                                            : Encoding::kI32,
+                                 bad == 8 ? ShapeOf({7, 2}) : ShapeOf({7})));
+    x.RelativeBias(t, q, c);
+    EXPECT_FALSE(std::move(x).Finish()) << bad;
+  }
+  // The natural log is a unary function like the others.
+  Builder u;
+  const auto positions = u.Input(F32({5}));
+  const auto log = u.Unary(positions, UnaryFn::kLog);
+  EXPECT_EQ(u.tensor(log).shape().ne, ShapeOf({5}).ne);
+  u.Output(log);
+  ASSERT_TRUE(std::move(u).Finish());
+  EXPECT_EQ(kLastUnaryFn, UnaryFn::kLog);
+}
+
 TEST(IrTest, PrefixOverwriteLiteralBitsArePartOfItsDigest) {
   const auto make = [](std::uint32_t fill) {
     Builder b;

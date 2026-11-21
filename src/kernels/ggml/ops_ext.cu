@@ -79,6 +79,9 @@ Launcher UnaryLauncher(const ggml_tensor* node) {
   if (node->op == GGML_OP_COS) {
     return &ggml_cuda_op_cos;
   }
+  if (node->op == GGML_OP_LOG) {
+    return &ggml_cuda_op_log;
+  }
   switch (ggml_get_unary_op(node)) {
     case GGML_UNARY_OP_ABS:
       return &ggml_cuda_op_abs;

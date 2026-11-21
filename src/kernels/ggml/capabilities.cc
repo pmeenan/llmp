@@ -185,6 +185,11 @@ constexpr std::array<Rule, 3> kPrefixOverwriteRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kI32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kRelativeBiasRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kI32, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kSelectedMaskRules = {
     {{.operand = 0, .encodings = kF16, .layouts = kDense},
      {.operand = 1, .encodings = kI32, .layouts = kDense},
@@ -655,6 +660,7 @@ bool AcceptsUnary(const ex::CapabilityQuery& q) {
     case ir::UnaryFn::kSqrt:
     case ir::UnaryFn::kSin:
     case ir::UnaryFn::kCos:
+    case ir::UnaryFn::kLog:  // GGML_OP_LOG (CUDA supports it: logf)
     // ggml_gelu_erf (GGML_UNARY_OP_GELU_ERF: CUDA supports it), which the
     // lowering emits; PyTorch's exact GELU (a decision head's feed-forward).
     case ir::UnaryFn::kGeluErf:
@@ -1888,6 +1894,21 @@ bool AcceptsPrefixOverwrite(const ex::CapabilityQuery& q) {
   return Built(q) && p && values && counts && values->ne[0] > 0 && values->ne[0] <= max &&
          values->ne[1] > 0 && values->ne[1] <= max / values->ne[0] && values->ne[2] == 1 &&
          values->ne[3] == 1 && counts->ne == std::array<std::uint64_t, 4>{values->ne[1], 1, 1, 1};
+}
+
+// CheckRelativeBias's shape bounds: every index within I32.
+bool AcceptsRelativeBias(const ex::CapabilityQuery& q) {
+  const auto* table = Operand(q, 0);
+  const auto* q_pos = Operand(q, 1);
+  const auto* cell_pos = Operand(q, 2);
+  constexpr auto max = static_cast<std::uint64_t>(INT32_MAX);
+  if (!Built(q) || !table || !q_pos || !cell_pos) return false;
+  const std::uint64_t distances = table->ne[0], heads = table->ne[1], rows = table->ne[2];
+  const std::uint64_t cells = cell_pos->ne[0];
+  return distances > 0 && distances <= max && heads > 0 && rows > 0 && table->ne[3] == 1 &&
+         cells > 0 && cells <= max && rows <= max / cells && heads <= max / (cells * rows) &&
+         q_pos->ne == std::array<std::uint64_t, 4>{rows, 1, 1, 1} &&
+         cell_pos->ne == std::array<std::uint64_t, 4>{cells, 1, 1, 1};
 }
 
 bool AcceptsVisibleTopK(const ex::CapabilityQuery& q) {
@@ -4690,6 +4711,8 @@ const std::array kEntries = {
     Entry{kPrefixOverwriteName,
           Cap(P(Op::kPrefixOverwrite), kPrefixOverwriteRules, &AcceptsPrefixOverwrite, true),
           kBuilt},
+    Entry{kRelativeBiasName,
+          Cap(P(Op::kRelativeBias), kRelativeBiasRules, &AcceptsRelativeBias, true), kBuilt},
     Entry{kSelectedMaskName,
           Cap(P(Op::kSelectedMask), kSelectedMaskRules, &AcceptsSelectedMask, true), kBuilt},
     Entry{kTopKName, Cap(P(Op::kTopK), kF32In, &AcceptsTopK, true),

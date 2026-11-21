@@ -148,6 +148,7 @@ constinit std::array kTagVisibleTopK = std::to_array("llmp.visible_top_k");
 constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
 constinit std::array kTagSelect = std::to_array("llmp.select");
 constinit std::array kTagPrefixOverwrite = std::to_array("llmp.prefix_overwrite");
+constinit std::array kTagRelativeBias = std::to_array("llmp.relative_bias");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
@@ -297,6 +298,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagVisibleTopK.data(), LlmpOp::kVisibleTopK},
       {kTagSelectedMask.data(), LlmpOp::kSelectedMask},
       {kTagPrefixOverwrite.data(), LlmpOp::kPrefixOverwrite},
+      {kTagRelativeBias.data(), LlmpOp::kRelativeBias},
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
@@ -4664,6 +4666,37 @@ std::expected<void, KernelFailure> CheckPrefixOverwrite(const ggml_tensor* node)
     return Rejected("F32 [C,T], I32 [T] into packed F32 [C,T], bounded I32 elements");
   if (!Disjoint(node, values, false) || !Disjoint(node, counts, false))
     return Rejected("a prefix overwrite output overlapping an operand");
+  return {};
+}
+
+ggml_tensor* RelativeBias(ggml_context* context, ggml_tensor* table, ggml_tensor* q_pos,
+                          ggml_tensor* cell_pos) {
+  return Custom(context, GGML_TYPE_F32, {cell_pos->ne[0], table->ne[2], table->ne[1], 1},
+                {table, q_pos, cell_pos}, kTagRelativeBias.data());
+}
+
+std::expected<void, KernelFailure> CheckRelativeBias(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kRelativeBias, 3); !checked) return checked;
+  const ggml_tensor* table = node->src[0];
+  const ggml_tensor* q_pos = node->src[1];
+  const ggml_tensor* cell_pos = node->src[2];
+  if (AnyEmpty({node, table, q_pos, cell_pos}) || !AllSane({node, table, q_pos, cell_pos}) ||
+      !AllCurrent({node, table, q_pos, cell_pos}))
+    return Rejected("empty, unmeasurable or stale relative bias");
+  const auto distances = table->ne[0];
+  const auto heads = table->ne[1];
+  const auto rows = table->ne[2];
+  const auto cells = cell_pos->ne[0];
+  if (!IsF32(table) || !Shaped(table, distances, heads, rows) || q_pos->type != GGML_TYPE_I32 ||
+      !Shaped(q_pos, rows, 1, 1) || cell_pos->type != GGML_TYPE_I32 ||
+      !Shaped(cell_pos, cells, 1, 1) || !IsF32(node) || !Packed(node) ||
+      !Shaped(node, cells, rows, heads) || distances > INT32_MAX || cells > INT32_MAX ||
+      rows > INT32_MAX / cells || heads > INT32_MAX / (cells * rows) || !Aligned(table, 4) ||
+      table->nb[0] % 4 || table->nb[1] % 4 || table->nb[2] % 4 || !Aligned(q_pos, 4) ||
+      q_pos->nb[0] % 4 || !Aligned(cell_pos, 4) || cell_pos->nb[0] % 4 || !Aligned(node, 4))
+    return Rejected("F32 [E,H,R], I32 [R], I32 [C] into packed F32 [C,R,H], bounded I32 elements");
+  for (const auto* input : {table, q_pos, cell_pos})
+    if (!Disjoint(node, input, false)) return Rejected("a relative bias overlapping an operand");
   return {};
 }
 

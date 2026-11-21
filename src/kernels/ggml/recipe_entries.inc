@@ -1199,6 +1199,12 @@ LLMP_GGML_RECIPE("llmp.prefix_overwrite", llmp::ir::Primitive(llmp::ir::Op::kFil
                  ([](ConstNodes n) { return CheckPrefixOverwrite(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunPrefixOverwrite(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kRelativeBiasName, llmp::ir::Primitive(llmp::ir::Op::kRelativeBias),
+                 "exact integer bit-copy of the table at in-range distances and +0 elsewhere; "
+                 "one thread an output element",
+                 1, ([](ConstNodes n) { return CheckRelativeBias(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunRelativeBias(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.selected_mask", llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "duplicate-safe shared bitset and one writer per output half", 1,
                  ([](ConstNodes n) { return CheckSelectedMask(n[0]); }),

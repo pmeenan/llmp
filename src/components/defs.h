@@ -109,6 +109,7 @@ const ComponentDef& LookupCodebook();
 const ComponentDef& LookupChosen();
 const ComponentDef& SampleRows();
 const ComponentDef& ConvCausal();
+const ComponentDef& ConvShort();
 const ComponentDef& ConvTranspose();
 const ComponentDef& SnakeBeta();
 const ComponentDef& ScaleChannel();

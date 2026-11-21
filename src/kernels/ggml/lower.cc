@@ -1920,6 +1920,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           return ggml_sin(c_, s[0]);
         case ir::UnaryFn::kCos:
           return ggml_cos(c_, s[0]);
+        case ir::UnaryFn::kLog:
+          return ggml_log(c_, s[0]);
       }
       return Refused("an unknown unary function");
     case Op::kFill: {
@@ -2053,6 +2055,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       return RoundedIndexScore(c_, s[0], s[1], s[2], s[3]);
     case Op::kPrefixOverwrite:
       return PrefixOverwrite(c_, s[0], s[1], n.Params<ir::PrefixOverwriteParams>().fill_bits);
+    case Op::kRelativeBias:
+      return RelativeBias(c_, s[0], s[1], s[2]);
     case Op::kSelectedMask: {
       const auto p = n.Params<ir::SelectedMaskParams>();
       return SelectedMask(c_, s[0], s[1], p.raw_cells, p.cells);
@@ -6414,6 +6418,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kSelect:
             valid = CheckSelect(node);
             break;
+          case LlmpOp::kRelativeBias:
+            valid = CheckRelativeBias(node);
+            break;
           case LlmpOp::kDsv4LidTopK:
             valid = CheckDsv4LidTopK(node);
             break;
@@ -6629,7 +6636,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kAttention:
         case Op::kGatedDeltaNet:
         case Op::kSsmConv:
-        case Op::kSumRows:  // a decision head's per-option dot products
+        case Op::kRelativeBias:  // a gather by positions, no state
+        case Op::kSumRows:       // a decision head's per-option dot products
           return true;
         // A row's keyed choice (the code predictor's codes, P6a-2h): a pure
         // function of its logits and parameters, no state.

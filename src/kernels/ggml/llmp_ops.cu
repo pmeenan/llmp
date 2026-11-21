@@ -73,6 +73,30 @@ __global__ void PrefixOverwriteKernel(const std::uint32_t* values, const std::in
                    : fill_bits;
 }
 
+// One thread an output element, consecutive threads consecutive cells: an
+// integer load preserves every F32 bit. Distances are formed in 64 bits, so
+// no position pair wraps into the table.
+__global__ void RelativeBiasKernel(const std::uint32_t* table, const std::int32_t* q_pos,
+                                   const std::int32_t* cell_pos, std::uint32_t* out,
+                                   std::int64_t elements, int cells, int rows, int distances,
+                                   std::uint64_t distance_stride, std::uint64_t head_stride,
+                                   std::uint64_t row_stride, std::uint64_t q_stride,
+                                   std::uint64_t cell_stride) {
+  const std::int64_t index = std::int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (index >= elements) return;
+  const int cell = static_cast<int>(index % cells);
+  const std::int64_t rest = index / cells;
+  const int row = static_cast<int>(rest % rows);
+  const auto head = static_cast<std::uint64_t>(rest / rows);
+  const std::int32_t at = cell_pos[static_cast<std::uint64_t>(cell) * cell_stride];
+  const std::int64_t d =
+      std::int64_t{q_pos[static_cast<std::uint64_t>(row) * q_stride]} - std::int64_t{at};
+  out[index] = at >= 0 && d >= 0 && d < distances
+                   ? table[static_cast<std::uint64_t>(d) * distance_stride + head * head_stride +
+                           static_cast<std::uint64_t>(row) * row_stride]
+                   : 0U;
+}
+
 // The entire padded output is initialized. Position data is fresh at replay;
 // invalid positions produce -inf rather than being cast to a large index.
 template <typename Bits>
@@ -1906,6 +1930,25 @@ std::expected<void, KernelFailure> RunPrefixOverwrite(LaunchContext& launch, ggm
         static_cast<const std::int32_t*>(counts->data), static_cast<std::uint32_t*>(node->data),
         elements, static_cast<int>(node->ne[0]), values->nb[0] / 4, values->nb[1] / 4,
         counts->nb[0] / 4, static_cast<std::uint32_t>(LlmpOpInt(node, 0)));
+  });
+}
+
+std::expected<void, KernelFailure> RunRelativeBias(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckRelativeBias(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto elements = ggml_nelements(node);
+    constexpr int threads = 256;
+    const ggml_tensor* table = node->src[0];
+    const ggml_tensor* q_pos = node->src[1];
+    const ggml_tensor* cell_pos = node->src[2];
+    RelativeBiasKernel<<<static_cast<unsigned>((elements + threads - 1) / threads), threads, 0,
+                         context.stream()>>>(
+        static_cast<const std::uint32_t*>(table->data),
+        static_cast<const std::int32_t*>(q_pos->data),
+        static_cast<const std::int32_t*>(cell_pos->data), static_cast<std::uint32_t*>(node->data),
+        elements, static_cast<int>(node->ne[0]), static_cast<int>(node->ne[1]),
+        static_cast<int>(table->ne[0]), table->nb[0] / 4, table->nb[1] / 4, table->nb[2] / 4,
+        q_pos->nb[0] / 4, cell_pos->nb[0] / 4);
   });
 }
 

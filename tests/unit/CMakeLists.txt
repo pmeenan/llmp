@@ -1728,6 +1728,27 @@ if(LLMP_CUDA)
   target_include_directories(media_ops_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   llmp_gpu_gtest(media_ops_gpu_test)
 
+  # Inkling 2's relative-position bias (llmp.relative_bias) and log scaling
+  # (ggml_log) planned, lowered and run on the GPU against the reference
+  # executor (INK-3).
+  add_executable(relative_bias_gpu_test relative_bias_gpu_test.cc)
+  target_include_directories(relative_bias_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(relative_bias_gpu_test PRIVATE llmp_components llmp_planner
+                                                       llmp_reference_kernels llmp_ggml_kernels
+                                                       llmp_cuda_device_memory)
+  llmp_gpu_gtest(relative_bias_gpu_test)
+
+  # Inkling 2's components on real weights against the INK-3 goldens (the
+  # PR #51050 module classes' FP32 truth and BF16 spread).
+  add_executable(inkling_golden_gpu_test inkling_golden_gpu_test.cc)
+  target_include_directories(inkling_golden_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(inkling_golden_gpu_test PRIVATE llmp_components llmp_planner
+                                                        llmp_reference_kernels llmp_ggml_kernels
+                                                        llmp_cuda_device_memory)
+  llmp_gpu_gtest(inkling_golden_gpu_test MODELS)
+
   # The same rotation on the GPU (planned, lowered, run) against the same
   # golden.
   add_executable(gpt_oss_gpu_test gpt_oss_gpu_test.cc)

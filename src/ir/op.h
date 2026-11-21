@@ -98,6 +98,14 @@
 //       still p - c < window (or p's chunk): the rows of an injected span
 //       (an image's) see one another, as llama.cpp's non-causal ubatch with
 //       its sliding window on positions does (LLAMA_NON_CAUSAL_TYPE_ALL).
+//   kRelativeBias (table F32 [E, H, R], q_pos I32 [R], cell_pos I32 [C]):
+//       F32 [C, R, H] (added 2026-11-21, slice INK-3): out[c, r, h] =
+//       table[q_pos[r] - cell_pos[c], h, r] where cell_pos[c] >= 0 and 0 <=
+//       q_pos[r] - cell_pos[c] < E, else +0: learned relative-position
+//       logits by query and distance (Inkling 2's Inkling2RelativePositionBias,
+//       transformers PR #51050), laid out as explicit attention scores
+//       [C, R, H] so a mask [C, R, 1] (kMaskBuild's rows viewed to R)
+//       broadcasts over it. An exact bit copy, no arithmetic.
 //   kCacheStore (cache [n, C, A2, A3], src [n, R, A2, A3], idx [R, I1, I2],
 //       I32 or I64): the output is a view of cache with src's rows stored
 //       at rows idx[r, j % I1, k % I2] of matrix (j, k), in cache's encoding
@@ -528,8 +536,10 @@ enum class UnaryFn : std::uint8_t {
   kSgn,
   kSin,  // sin(x) (GGML's ggml_sin; media's SnakeBeta, sources and phases)
   kCos,  // cos(x) (ggml_cos)
+  kLog,  // natural log ln(x) (ggml_log): -inf at 0, NaN below (Inkling 2's
+         // log scaling of attention by position)
 };
-inline constexpr UnaryFn kLastUnaryFn = UnaryFn::kCos;
+inline constexpr UnaryFn kLastUnaryFn = UnaryFn::kLog;
 struct UnaryParams {
   UnaryFn fn = UnaryFn::kSilu;
 };

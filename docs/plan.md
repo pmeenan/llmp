@@ -1747,6 +1747,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       Inkling mapping until its components exist). From transformers PR #51050: the inter-pass
       message is a same-token graph value (passes 2-3 restart from the pre-loop state), the
       `attn_res` and cross-pass queries are per stored layer, tap 48 is the post-final-norm output.
+      *INK-3a (2026-11-21, [report](experiments/m35-ink3/README.md)):* goldens from the PR's
+      module classes on real weights (FP32 truth, BF16 spread; kept on spark-b), `UnaryFn::kLog`
+      and the `relative_bias` primitive, `conv.short`, `embedding.token`'s weighted norm,
+      `ffn.moe`'s softcapped SwiGLU, and `inkling_golden_gpu_test`: sconv0, embed and the unpadded
+      head pass on GPU and CPU reference, moe0 on the CPU reference (no F32 routed products on
+      GGML). Open (INK-3b): the NVFP4 experts and the MoE's GPU gate, the attention options.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

@@ -73,6 +73,10 @@ LLMP_PRIMITIVE(kAttention, "attention", sizeof(AttnParams), 3, 5, InferAttention
 LLMP_PRIMITIVE(kMaskBuild, "mask_build", sizeof(MaskParams), 2, 3, InferMaskBuild, ValidateNone,
                kFixed, kWhole, false, NoDecomposition, kDirect, 0, -1, -1)
 
+// (table F32 [E, H, R], q_pos I32 [R], cell_pos I32 [C]): F32 [C, R, H]
+LLMP_PRIMITIVE(kRelativeBias, "relative_bias", 0, 3, 3, InferRelativeBias, ValidateNone, kFixed,
+               kWhole, false, NoDecomposition, kDirect, 0, -1, -1)
+
 // rows stored at indices (set_rows)
 LLMP_PRIMITIVE(kCacheStore, "cache_store", 0, 3, 3, InferCacheStore, ValidateNone, kFixed,
                kCacheStore, false, NoDecomposition, kDirect, 1, -1, -1)

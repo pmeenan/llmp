@@ -34,6 +34,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::ConditionRows(),
       &defs::ConvCausal(),
       &defs::ConvDepthwise(),
+      &defs::ConvShort(),
       &defs::Conv2d(),
       &defs::ConvTranspose(),
       &defs::DecisionCrossBlock(),

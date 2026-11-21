@@ -295,9 +295,19 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
     }
     g = add_bias(g, gate_bias);
     u = add_bias(u, up_bias);
-    // swiglu_oai is the IR's own GLU kind (ir::GluKind::kSwiGluOai): one
-    // fused node, as every GLU here.
-    act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
+    if (p.gate_softcap > 0.0F) {
+      // The softcapped SwiGLU from primitives (F32 products).
+      const auto softcap = [&](ir::TensorId t, float cap) {
+        return b.Scale(b.Unary(b.Scale(t, 1.0F / cap), ir::UnaryFn::kTanh), cap);
+      };
+      const ir::TensorId gc = b.Cont(g);
+      act = b.Mul(b.Mul(softcap(gc, p.gate_softcap), b.Unary(gc, ir::UnaryFn::kSigmoid)),
+                  softcap(b.Cont(u), p.up_softcap));
+    } else {
+      // swiglu_oai is the IR's own GLU kind (ir::GluKind::kSwiGluOai): one
+      // fused node, as every GLU here.
+      act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
+    }
   }
   const ir::TensorId out = add_bias(b.MatMulId(down, act, routed.ids), down_bias);
   const ir::TensorId reduce_weights =
@@ -353,7 +363,11 @@ std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef&
           if (!up_scale.empty()) su *= static_cast<double>(up_scale[e]);
           if (!gate_bias.empty()) sg += static_cast<double>(gate_bias[(e * f) + j]);
           if (!up_bias.empty()) su += static_cast<double>(up_bias[(e * f) + j]);
-          if (p.swiglu_oai) {
+          if (p.gate_softcap > 0.0F) {
+            const auto cg = static_cast<double>(p.gate_softcap);
+            const auto cu = static_cast<double>(p.up_softcap);
+            uv[j] = cg * std::tanh(sg / cg) * (1.0 / (1.0 + std::exp(-sg))) * cu * std::tanh(su / cu);
+          } else if (p.swiglu_oai) {
             const double gc = std::min(sg, static_cast<double>(p.limit));
             const double uc =
                 std::clamp(su, -static_cast<double>(p.limit), static_cast<double>(p.limit));
@@ -391,8 +405,11 @@ constexpr std::array<std::string_view, 3> kPlacements{"parallel", "none", "pre"}
 // the dense GLU). "swiglu_oai": OpenAI SwiGLU with gate clamped above at limit,
 // up clamped both ways at limit, plus one on up, and gate activation
 // min(gate, limit) * sigmoid(1.702 * min(gate, limit)) (gpt-oss).
-constexpr std::array<std::string_view, 5> kActivations{"gelu_tanh", "silu", "silu_clamp", "relu2",
-                                                       "swiglu_oai"};
+// "silu_softcap": c_g tanh(g / c_g) · sigmoid(g) · c_u tanh(u / c_u), the
+// sigmoid of the raw gate and softcaps `gate_softcap` and `up_softcap`
+// (Inkling 2's Inkling2LoopSoftcappedSwiGLU, routed experts only).
+constexpr std::array<std::string_view, 6> kActivations{"gelu_tanh",  "silu",        "silu_clamp",
+                                                       "relu2",      "swiglu_oai",  "silu_softcap"};
 // "sqrt_softplus": sqrt(softplus) probabilities, the highest plus a bias
 // per expert chosen (role router_bias); "hash": each row's experts a
 // token-hash side input names (`hash`); both DeepSeek V4's.
@@ -458,6 +475,9 @@ constexpr std::array kParams{
     // The clamped SwiGLU's limits: the routed experts', the dense GLU's.
     Real("limit", 0.0),
     Real("shared_limit", 0.0),
+    // The softcapped SwiGLU's softcaps (activation silu_softcap).
+    Real("gate_softcap", 0.0),
+    Real("up_softcap", 0.0),
     // A hash router's side input (spec.h SideInput: its ids).
     ParamSpec{.name = "hash", .type = ParamType::kName, .required = false},
     Flag("ungated"),
@@ -561,6 +581,7 @@ struct Dims {
   ir::RouteKind route;
   float route_scale, limit, shared_limit;
   bool router_f32;
+  float gate_softcap, up_softcap;
 };
 ir::GluKind GluKindOf(std::string_view name) {
   if (name == "swiglu_oai") return ir::GluKind::kSwiGluOai;
@@ -606,7 +627,9 @@ Dims DimsOf(const Instance& in) {
           .route_scale = F32(p.Real("route_scale")),
           .limit = F32(p.Real("limit")),
           .shared_limit = F32(p.Real("shared_limit")),
-          .router_f32 = p.Flag("router_f32")};
+          .router_f32 = p.Flag("router_f32"),
+          .gate_softcap = F32(p.Real("gate_softcap")),
+          .up_softcap = F32(p.Real("up_softcap"))};
 }
 
 std::string_view HashInput(const Instance& in) {
@@ -654,6 +677,15 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("relu2 activation does not admit clamp limits");
   }
   if (!(d.route_scale > 0.0F)) return std::unexpected("a route scale above zero");
+  const bool softcapped = in.params.Name("activation") == "silu_softcap";
+  if (softcapped != (d.gate_softcap > 0.0F && d.up_softcap > 0.0F) ||
+      (!softcapped && (in.params.Given("gate_softcap") || in.params.Given("up_softcap")))) {
+    return std::unexpected("a softcapped SwiGLU's softcaps, both above zero, and only its");
+  }
+  if (softcapped && (d.hidden > 0 || d.expert_bias || d.scale_expert_input)) {
+    return std::unexpected(
+        "a softcapped SwiGLU's routed experts alone, without expert biases or input scaling");
+  }
   const std::uint64_t w = d.width;
   const std::uint64_t ew = d.latent_dim > 0 ? d.latent_dim : w;
   const std::uint64_t e = d.experts;
@@ -792,7 +824,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
        .ungated = d.ungated,
        .relu2 = d.relu2,
        .scale_expert_input = d.scale_expert_input,
-       .swiglu_oai = d.swiglu_oai},
+       .swiglu_oai = d.swiglu_oai,
+       .gate_softcap = d.gate_softcap,
+       .up_softcap = d.up_softcap},
       d.gate_scale ? w(kGateScale) : ir::TensorId{}, d.up_scale ? w(kUpScale) : ir::TensorId{},
       d.expert_bias ? w(kGateExpertsBias) : ir::TensorId{},
       d.expert_bias ? w(kUpExpertsBias) : ir::TensorId{},
@@ -942,7 +976,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
                              .ungated = d.ungated,
                              .relu2 = d.relu2,
                              .scale_expert_input = d.scale_expert_input,
-                             .swiglu_oai = d.swiglu_oai},
+                             .swiglu_oai = d.swiglu_oai,
+                             .gate_softcap = d.gate_softcap,
+                             .up_softcap = d.up_softcap},
                             d.gate_scale ? w(kGateScale) : std::span<const float>{},
                             d.up_scale ? w(kUpScale) : std::span<const float>{},
                             d.expert_bias ? w(kGateExpertsBias) : std::span<const float>{},

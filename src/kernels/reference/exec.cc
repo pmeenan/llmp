@@ -245,6 +245,8 @@ double Apply(ir::UnaryFn fn, double x) {
       return std::sin(x);
     case ir::UnaryFn::kCos:
       return std::cos(x);
+    case ir::UnaryFn::kLog:
+      return std::log(x);
   }
   return x;
 }
@@ -1173,6 +1175,34 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         }
       }
       return Store(out, r);
+    }
+    case Op::kRelativeBias: {
+      // An exact bit copy of the table's entries (op.h kRelativeBias).
+      const auto qp = LoadInts(node.src[1]);
+      if (!qp) return std::unexpected(qp.error());
+      const auto cp = LoadInts(node.src[2]);
+      if (!cp) return std::unexpected(cp.error());
+      const TensorDesc& table = graph().tensor(node.src[0]);
+      const TensorDesc& dest = graph().tensor(out);
+      const auto& source = RootOf(node.src[0]).parts[0];
+      auto& target = RootOf(out).parts[0];
+      const auto distances = static_cast<std::int64_t>(table.ne(0));
+      for (std::uint64_t h = 0; h < table.ne(1); ++h) {
+        for (std::uint64_t r = 0; r < qp->size(); ++r) {
+          for (std::uint64_t c = 0; c < cp->size(); ++c) {
+            const std::int64_t d = (*qp)[r] - (*cp)[c];
+            const std::uint32_t bits =
+                (*cp)[c] >= 0 && d >= 0 && d < distances
+                    ? Raw<std::uint32_t>(source.data() + table.view_offset +
+                                         static_cast<std::uint64_t>(d) * table.nb[0] +
+                                         h * table.nb[1] + r * table.nb[2])
+                    : 0U;
+            Put(target.data() + dest.view_offset + c * dest.nb[0] + r * dest.nb[1] + h * dest.nb[2],
+                bits);
+          }
+        }
+      }
+      return {};
     }
     case Op::kCacheStore: {
       // Only the stored rows are written; the cache's other bytes stay.

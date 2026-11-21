@@ -2268,6 +2268,26 @@ and a head-ordering fold permutes it once. The schedule only unrolls: a pass res
 stream, and the previous pass's messages, are the components' and the
 graph's (open in [m35-ink2](experiments/m35-ink2/README.md)).
 
+Slice INK-3a ([m35-ink3](experiments/m35-ink3/README.md)) adds Inkling's
+first components and IR pieces: `UnaryFn::kLog` and the primitive
+`relative_bias` (a learned per-head bias by query-to-cell distance, the
+GGML custom op `llmp.relative_bias`); `conv.short` (a state-carrying causal
+depthwise convolution of the stream, `kernel` taps over a one-cell history
+of the last `kernel - 1` rows, an optional `residual` and an output
+`scale`, the history committed after a verify from the kept rows as
+`attention.gdn`'s); `embedding.token`'s `norm_weight` (its RMS norm times a
+learned per-channel weight, role `norm`); and `ffn.moe`'s `silu_softcap`
+activation (`gate_softcap` tanh(g / gate_softcap) · sigmoid(g) ·
+`up_softcap` tanh(u / up_softcap), routed experts only, from primitives).
+`inkling_golden_gpu_test` (labels `gpu;models`, model group `inkling`) runs
+them on the real weights through the catalog's GPU harness
+(`tests/unit/catalog_token_gpu.h`, whose `TokenFixture` gives weights,
+inputs and state and takes the outputs) against the goldens' FP32 truth.
+GGML's routed products take quantized experts only, so the MoE's F32 golden
+gates its CPU reference alone until the NVFP4 experts load. The attention
+options (q/k clips, log scaling, relative bias, sinks, output gate, K/V
+short convolutions) are open (INK-3b).
+
 **Since slice 4b (D-118)** serving reads v1 artifacts only, and no family
 has code outside its mapping data: the per-family profiles, binders and
 `*V0Values`, `SynthesizeV0`, `SourceOfV0` and `ComposeDrafterV0` are

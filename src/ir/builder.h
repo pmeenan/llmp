@@ -154,6 +154,9 @@ class Builder {
   // span's bidirectional rows, op.h kMaskBuild).
   TensorId MaskBuild(TensorId q_pos, TensorId cell_pos, TensorId q_end, std::uint64_t rows,
                      const MaskParams& params, format::Encoding encoding = format::Encoding::kF16);
+  // Learned relative-position logits (table F32 [E, H, R], q_pos I32 [R],
+  // cell_pos I32 [C]) as F32 [C, R, H] (op.h kRelativeBias).
+  TensorId RelativeBias(TensorId table, TensorId q_pos, TensorId cell_pos);
   TensorId CacheStore(TensorId cache, TensorId src, TensorId idx);
   TensorId IndexScore(TensorId q, TensorId k, TensorId w, TensorId mask);
   TensorId RoundedIndexScore(TensorId q, TensorId k, TensorId w, TensorId counts,
