@@ -128,7 +128,9 @@ are read, not totals). Two causes:
   large shapes, about 5.4 s an image of 21.6 s of the trace's 28.2 s of
   kernels. Both arms, so this is the 512² gap against diffusers, not the
   batch's. Fix: on the GB10 a 3×3 shape of one image within the screened envelope (at least 64×64 pixels, 64 input and 4 output channels) takes the tiled
-  convolution (other devices where tuned, as before).
+  convolution (other devices where tuned, as before). NORMW-7 lowered the floor to 32×32: the 512²
+  decoder's latent is 32×32 (spatial factor 16), so its 1,152-channel convolutions stayed direct
+  ([NORMW-7](../m35-normw-7/README.md)).
 - *The batch lost the denoiser's fusions.* At images > 1 the attention
   (`kQkAttention`: BF16 flash with the query norm and rotation, 0.32 s in
   the sequential trace) did not match and decomposed into F32 GEMMs and
@@ -241,4 +243,7 @@ F32-norm text encoder and DiT artifacts (NORMW-4/5 timed the artifacts at 1024²
 only, 0.97×). It belongs to those artifacts, not to this slice, and is open in
 plan.md (F32 norm scales at 512²: find the kernel that costs more per step;
 suspect the modulation or norm kernels' F32 weight reads, small shapes).
-The shipped 512² C1 figure is 0.229 images/s (4.37 s an image against diffusers BF16's 5.67 s, 1.30×).
+**Correction (NORMW-7):** the step cost did not rise. Same binary, the two artifact sets step alike
+(182-184 ms), and so does `928db059`. The 0.47 s went to the decoder's 32 x 32 convolutions, which this
+slice's 64 x 64 floor left direct; NORMW-7 lowered the floor
+([report](../m35-normw-7/README.md)). The shipped 512² C1 figure here, before that fix, is 0.229 images/s (4.37 s an image against diffusers BF16's 5.67 s, 1.30×).

@@ -1568,11 +1568,11 @@ live LLM step graph) and the remaining open M3.5 items close:
         image within its solo bound (43.9-51.5 dB), the single image's pixels unchanged.
         Round 2 (census): the 512² decoder ran GGML's direct convolution (the tiled one was
         admitted for the 1024² shapes only; now any one-image 3×3 shape in the screened envelope on the GB10): 512²
-        2.40× on the BF16-norm artifacts (0.2559 images/s), 2.14× main and 0.229 images/s (1.30× diffusers) on the F32-norm ones installed since NORMW-4/5, whose per-step cost at 512² is about 14% higher (183 against about 160 ms; IMGB and main step alike); the wave lost the denoiser's fused
+        2.40× on the BF16-norm artifacts (0.2559 images/s), 2.14× main and 0.229 images/s (1.30× diffusers) on the F32-norm ones installed since NORMW-4/5 (NORMW-7: not a per-step cost; the 512² decoder's 32 x 32 convolutions stayed direct, now tiled); the wave lost the denoiser's fused
         attention and split modulation (both now take the images axis). The wave wins 1.05×
         only at 1024² n = 4 (1.06×); elsewhere 0.81-1.03× (compute-bound from 512²), so a
         measured policy (`image_wave_policy.h`) runs waves only where they win.
-      - *Open (IMGB follow-up):* Qwen-Image 512² per-step cost on the F32-norm artifacts (183 ms against about 160 ms on the BF16 ones; main shows the same 184 ms, so NORMW-4/5, not IMGB; NORMW-4/5 timed 1024² only): find the kernel that costs more at one image and fix it in the component.
+      - *NORMW-7 (2026-11-21, [report](experiments/m35-normw-7/README.md); not landed):* the 512² "per-step" gap was not per step. Same binary, the BF16-norm and F32-norm artifacts step alike (182-184 ms) with the same PNG, and `928db059` (before NORMW-4/5) steps at 185-187 ms. IMGB's 160 ms was inferred from a fixed cost that the rebase changed. The cost was the 512² VAE decoder's 32 x 32 convolutions (11 direct calls, 0.46 s an image) under IMGB's 64 x 64 floor for the tiled convolution. The floor is now 32 x 32: 512² C1 3.97 s against 4.40 s (1.11x); 1024² is unchanged.
       - *Open (everything below refuses with `400` today, no stand-in output):* Qwen-Image
         edits (`/v1/images/edits`, `/sdapi/v1/img2img`: a VAE encoder stage and edit
         conditioning; the checkpoint's edit path needs a reference check first); the image

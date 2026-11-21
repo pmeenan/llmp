@@ -1355,10 +1355,12 @@ TEST(GgmlSpatialTest, TiledDefaultQualificationKeepsPhysicalShapeDeviceAndFormat
   auto registry = Registry();
   ASSERT_TRUE(registry);
   const ir::Conv2dParams params{.stride = 1, .padding = 1, .dilation = 1};
-  // The same collapsed rows/K/N in three geometries: one image of 4,096
-  // pixels or more (64 x 64, 128 x 32) is within the measured envelope; a
-  // batch of two images stays direct.
-  for (const auto dims : {std::array<std::int64_t, 3>{64, 64, 1}, {128, 32, 1}, {32, 64, 2}}) {
+  // The same collapsed rows/K/N in five geometries: one image of 1,024
+  // pixels or more (64 x 64, 128 x 32, 32 x 32: the 512² decoder's) is
+  // within the measured envelope; one of 512 pixels and a batch of two
+  // images stay direct.
+  for (const auto dims : {std::array<std::int64_t, 3>{64, 64, 1}, {128, 32, 1}, {32, 32, 1},
+                          {16, 32, 1}, {32, 64, 2}}) {
     ConvDescriptor descriptor(dims[0], dims[1], 64, 1152, dims[2]);
     ggml_tensor bias{};
     ConvDescriptor::Set(bias, {1152, 1, 1, 1}, 0x400000000ULL);
@@ -1389,7 +1391,7 @@ TEST(GgmlSpatialTest, TiledDefaultQualificationKeepsPhysicalShapeDeviceAndFormat
       }
       const auto candidates = ex::Candidates(*registry, query);
       ASSERT_FALSE(candidates.empty());
-      const bool qualified = arch == 121 && dims[2] == 1;
+      const bool qualified = arch == 121 && dims[2] == 1 && dims[0] * dims[1] >= 1024;
       EXPECT_EQ(registry->at(candidates.front()).name,
                 qualified ? kg::kConv2dTiledF32 : std::string_view("ggml.conv2d.f32"));
     }

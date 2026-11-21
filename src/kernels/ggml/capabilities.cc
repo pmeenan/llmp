@@ -3905,12 +3905,13 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
       round(4 * x->ne[0] * k) + 2 * round(4 * x->ne[0] * w->ne[3]) > kConv2dTileBudget)
     return false;
   // On the GB10, one image whose shape lies within the measured envelope:
-  // at least 64 x 64 pixels, 64 input and 4 output channels (the smallest of
-  // each the qualification screened; slice IMGB: the exact 1024² shape list
-  // it replaces left the 512² decoder on the direct convolution, 250-290 ms
-  // a call against the tiled GEMM's few ms). Smaller convolutions and other
-  // devices take it where tuned (unmeasured).
-  if (q.arch == 121 && x->ne[3] == 1 && x->ne[0] * x->ne[1] >= 4096 && w->ne[2] >= 64 &&
+  // at least 32 x 32 pixels, 64 input and 4 output channels (slice IMGB
+  // screened from 64 x 64 up: the exact 1024² shape list it replaced left
+  // the 512² decoder on the direct convolution, 250-290 ms a call against
+  // the tiled GEMM's few ms; NORMW-7 measured the 512² decoder's 32 x 32
+  // 1,152-channel convolutions, 46 ms a call direct, 0.46 s an image).
+  // Smaller convolutions and other devices take it where tuned (unmeasured).
+  if (q.arch == 121 && x->ne[3] == 1 && x->ne[0] * x->ne[1] >= 1024 && w->ne[2] >= 64 &&
       w->ne[3] >= 4)
     return true;
   // Preserve the existing explicit owned-tuning path for diagnostic or later

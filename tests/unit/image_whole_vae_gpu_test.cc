@@ -55,7 +55,9 @@ using llmp::test_support::Failed;
 constexpr std::uint64_t kMiB = 1ULL << 20U;
 constexpr std::uint64_t kDomain = 3ULL << 30U, kMetadata = 512 * kMiB;
 constexpr std::uint64_t kProgram = 8 * kMiB;
-constexpr std::uint64_t kActivation = 64 * kMiB, kPool = 2 * kMiB;
+// The pool holds the tiled convolution's columns and products: on the GB10 the
+// decoder's 32 x 32 stages take it (NORMW-7; 144 channels, about 6.5 MB).
+constexpr std::uint64_t kActivation = 64 * kMiB, kPool = 16 * kMiB;
 constexpr std::uint64_t kPinned = 8 * kMiB, kOutputOffset = kMiB;
 constexpr std::uint64_t kWeightOffset = 2 * kMiB;
 const std::string kArtifact = llmp::test_support::QwenImageVae();
@@ -180,9 +182,11 @@ en::Status CheckProgram(const SpanCase& item, const kn::StepProgram& program, st
   if (!program.bound()) return {};
   const auto& bound = *program.bound();
   if (bound.size() > 1024) return Error("bounded selected implementation inventory");
-  std::size_t conv = 0, pointwise = 0, norm = 0, softmax = 0, products = 0;
+  std::size_t conv = 0, tiled = 0, pointwise = 0, norm = 0, softmax = 0, products = 0;
   for (std::size_t i = 0; i < bound.size(); ++i) {
     conv += bound.at(i).name == "ggml.conv2d.f32";
+    // The GB10 takes the tiled convolution at the 32 x 32 stages (NORMW-7).
+    tiled += bound.at(i).name == "ggml.conv2d.tiled_f32";
     // Every 1x1 convolution is llmp.image.conv1x1's.
     pointwise += bound.at(i).name == "llmp.image.conv1x1";
     products += bound.at(i).name.starts_with("ggml.mul_mat.");
@@ -191,7 +195,8 @@ en::Status CheckProgram(const SpanCase& item, const kn::StepProgram& program, st
     if (bound.at(i).name == "ggml.l2_norm") return Error("a primitive channel norm remains");
     softmax += bound.at(i).name == "ggml.soft_max";
   }
-  if (products != (index == 0 ? 0U : 2U) || conv != (index == 0 ? 1U : 40U) ||
+  if (products != (index == 0 ? 0U : 2U) || (index == 0 && tiled != 0) ||
+      conv + tiled != (index == 0 ? 1U : 40U) ||
       pointwise != (index == 0 ? 1U : 6U) || norm != (index == 0 ? 0U : 36U) ||
       softmax != (index == 0 ? 0U : 1U))
     return Error("complete actual decoder primitive selection");

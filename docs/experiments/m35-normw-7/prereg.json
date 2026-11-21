@@ -1,0 +1,35 @@
+{
+  "slice": "NORMW-7",
+  "written": "2026-11-21, before the fix arm was built or timed",
+  "host": "spark-b, spark-job --gpu, page cache dropped",
+  "arms": {
+    "main": "811dccda refbuild (tools/refbuild 741b07a055b4c5f6), llmp-runtime",
+    "fix": "811dccda + capabilities.cc tiled-convolution pixel floor 4096 -> 1024"
+  },
+  "store": "installed F32-norm artifacts (text encoder 76866760, DiT 75427940, VAE 1c510319, composition b237b421)",
+  "cells": {
+    "512x512 C1": {
+      "harness": "step-cost.sh (image_bench 1x1, 4 and 20 steps, warm passes min)",
+      "rounds": 3,
+      "alternated": true,
+      "bounds": [
+        "fix per-step cost <= old-artifacts max 183.9 ms * 1.02 = 187.6 ms",
+        "fix 20-step warm wall <= main 20-step warm wall min / 1.05 (speed-only change must win)"
+      ]
+    },
+    "1024x1024 C1": {
+      "harness": "step-cost.sh with SIZE 1024x1024",
+      "rounds": 3,
+      "alternated": true,
+      "bounds": [
+        "fix 20-step warm wall <= main max 20-step warm wall (images/s not below main's min); the change does not touch 1024\u00b2 shapes"
+      ]
+    }
+  },
+  "quality": [
+    "ImageGenerationGpu.PublishedCompositionMatchesFrozenPixels keeps 80774112 (1024\u00b2, unaffected shapes)",
+    "512\u00b2 (amended before any fix run, after review): main's 512\u00b2 image runs the changed convolutions as the direct F32 convolution, the exact-F32 truth for the changed operation; the fix image against it must meet compare_image.py's floors (PSNR >= 32 dB, luma SSIM >= 0.98)",
+    "-L models -R 'Image|ImportPipeline' pass"
+  ],
+  "early_stop": "fail_only"
+}
