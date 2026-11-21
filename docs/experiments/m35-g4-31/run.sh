@@ -40,6 +40,10 @@
 #   run.sh q-fresh-prompts                    prompts-short-docs.json (five fresh <bos> documents) and prompts-short-turn.json in $Q_DIR
 #   (q-hf sdpa|eager, q-exl3, q-native with Q_PHASE=-turn; q-tbounds, q-tcompare, q-mbounds, q-matched
 #   with Q_PHASE=-turn-text)
+# prereg-large.json (20 documents; main a402bbb2 via G431_MAIN): Q_DIR=$HOME/.local/share/llmp/g431/ql, QT=-large, Q_PHASE=-turn to dump,
+# -turn-text to bound and compare (q-tbounds adds --truth-additive when QT=-large):
+#   run.sh ids-large MODEL                    ids-large.i32: the runtime's IDs of the corpus' first 180,000 characters
+#   run.sh q-large-prompts                    prompts-short-docs.json (20 documents at offsets 21,504 + 1,024 k) and prompts-short-turn.json in $Q_DIR
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
@@ -86,6 +90,19 @@ case "$mode" in
       --artifact "$LLMP_QG_ARTIFACT" --out "$D/$m/ids-run" --slots 1 --context 32768 --chunk 0 --alias "$m" -- \
       python3 "$exp/m35-d2f1-recon-prefill/tokenize_ids.py" --corpus "$corpus" --chars 100000 --out "$D/ids/ids.i32"
     sha256sum "$D/ids/ids.i32"; wc -c "$D/ids/ids.i32" ;;
+  ids-large)
+    mkdir -p "$D/ids"
+    m=$1; model_env "$m"
+    python3 "$exp/m35-qwen38-27b/native.py" serve --runtime "$(rt main)" --store "$store" \
+      --artifact "$LLMP_QG_ARTIFACT" --out "$D/$m/ids-large-run" --slots 1 --context 65536 --chunk 0 --alias "$m" -- \
+      python3 "$exp/m35-d2f1-recon-prefill/tokenize_ids.py" --corpus "$corpus" --chars 180000 --out "$D/ids/ids-large.i32"
+    python3 -I -c "
+import array,sys
+a=array.array('i'); a.frombytes(open(sys.argv[1],'rb').read())
+b=array.array('i'); b.frombytes(open(sys.argv[2],'rb').read())
+assert len(b) >= 42984 and list(a[:27900]) == list(b[:27900]), (len(a), len(b))
+print('ids-large', len(b), 'IDs; first 27,900 equal ids.i32')" "$D/ids/ids.i32" "$D/ids/ids-large.i32"
+    sha256sum "$D/ids/ids-large.i32" ;;
   drop)
     # RE-057: drop the artifact's page cache before a timed server start; MemFree/Cached first.
     m=$1; model_env "$m"
@@ -199,7 +216,7 @@ json.dump({'format':'llmp-logit-prompts/1','source':'m3-reference-corpus.txt, ll
     m=$1; case "$qp" in ""|-turn-text) ;; *) echo "q-tbounds: the first phase or -turn-text" >&2; exit 2 ;; esac
     python3 -I -B "$here/truth_spread_bounds.py" --logits "$ref" --truth "$QD/truth-sdpa$qp.jsonl" \
       --eager "$QD/truth-eager$qp.jsonl" --out "$here/bounds-$m-truthspread$qp${QT:-}.json" \
-      --label="${qp:-first-phase}" "$QD/exl3-$m"-c{0,512,64,8}"$qp".jsonl ;;
+      --label="${qp:-first-phase}" ${QT:+$([[ $QT == -large ]] && echo --truth-additive)} "$QD/exl3-$m"-c{0,512,64,8}"$qp".jsonl ;;
   q-tcompare)
     m=$1 tag=$2; case "$qp" in ""|-turn-text) ;; *) echo "q-tcompare: the first phase or -turn-text" >&2; exit 2 ;; esac
     sha256sum "$here/bounds-$m-truthspread$qp${QT:-}.json"
@@ -226,6 +243,25 @@ docs=[{'id':f'corpus-{o}','ids':[2]+list(ids[o:o+1023])} for o in (4096,8192,122
 assert all(len(d['ids'])==1024 for d in docs), len(ids)
 json.dump({'format':'llmp-logit-prompts/1','source':'m3-reference-corpus.txt, llmp-runtime Gemma 4 tokenizer (G4-31 ids), <bos> then 1,023 IDs at five fresh offsets','documents':docs},open(sys.argv[2],'w'))
 " "$D/ids/ids.i32" "$QD/prompts-short-docs.json"
+    bf16=google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475
+    hf_image=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['hf']['image_id'])" "$ref/images/images.json")
+    sudo -n docker run --rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" \
+      -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --network none --shm-size 8g \
+      -v "$QD:/out" -v "$here:/exp:ro" -v "$archive/$bf16:/ckpt:ro" "$hf_image" \
+      python3 -I -B /exp/turn_prompts.py --tokenizer /ckpt \
+      --docs /out/prompts-short-docs.json --out /out/prompts-short-turn.json
+    sha256sum "$QD/prompts-short-docs.json" "$QD/prompts-short-turn.json" ;;
+  q-large-prompts)
+    # Twenty 1,024-ID documents: <bos> (2), then 1,023 runtime-tokenized corpus IDs at offsets 21,504 + 1,024 k
+    # (prereg-large.json); the earlier gates' documents end at ID 21,503.
+    mkdir -p "$QD"
+    python3 -I -c "
+import array,json,sys
+ids=array.array('i'); ids.frombytes(open(sys.argv[1],'rb').read())
+docs=[{'id':f'corpus-{o}','ids':[2]+list(ids[o:o+1023])} for o in range(21504, 21504 + 20 * 1024, 1024)]
+assert len(docs) == 20 and all(len(d['ids'])==1024 for d in docs), len(ids)
+json.dump({'format':'llmp-logit-prompts/1','source':'m3-reference-corpus.txt, llmp-runtime Gemma 4 tokenizer (ids-large), <bos> then 1,023 IDs at twenty offsets from 21,504','documents':docs},open(sys.argv[2],'w'))
+" "$D/ids/ids-large.i32" "$QD/prompts-short-docs.json"
     bf16=google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475
     hf_image=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['hf']['image_id'])" "$ref/images/images.json")
     sudo -n docker run --rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" \

@@ -278,6 +278,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     "src/kernels/decode/launch.h": {
         4194240: "grid y 65535 times 64 rows per tile",
         5120: "NVFP4 vector kernels' wide-output band edge, measured on the GB10 (F7c)",
+        2048: "the grouped vector form's screened reduction length, MLX affine experts' gate/up K, measured on the GB10 (Q35-C9)",
     },
     "src/kernels/exl3/validate.cc": {
         896: "smallest measured fused/reconstruct crossover size, 896 x 896 values (DevThresh)",

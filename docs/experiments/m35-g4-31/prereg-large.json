@@ -1,0 +1,24 @@
+{
+ "format": "llmp-g431-prereg/1",
+ "name": "G4-31 large-corpus re-gate: Gemma 4 31B EXL3 q25 (2.50 bpw mul1, d72250d4) and m30 (3.00 bpw mcg, d27c062b)",
+ "written": "2026-11-21, before any large-corpus ID file, prompt file, truth dump, ExLlamaV3 dump or native dump existed; prereg.json, prereg-fresh.json and their bounds-*.json are unchanged and their results stand (q25: 890-892 hard rows > 888 first gate, pass on fresh rows; m30: n8/n1 hard 320 > 319 and 318 > 316)",
+ "reason": "Orchestrator ruling (README, 2026-11-21): the two earlier gates' misses are 1-3 rows of 5,115 and the fresh gate's control missed on PPL because one document's implementation noise (the truth's own eager-against-sdpa per-document spread) is larger than a five-document bound. Re-gate on 20 documents (so a single document's noise averages out) with the truth's own eager-against-sdpa spread added to the PPL and hard-row bounds. Result reported as measured; no bound is edited after a dump.",
+ "main": "a402bbb2dcea4bc969d09a564f4c897773ea599d (refbuild e8e631a23a79e6ca on spark, spark-native: llmp-runtime and llmp), with XM2d's FA2 D256 tile, which the earlier gates did not have. Artifacts: the shared-store imports of the two checkpoints (README); the refbuild's own import is not redone (artifact format unchanged) unless its runtime refuses them, in which case the quant is re-imported by that refbuild first and the new artifact id is recorded",
+ "rows": {
+  "source": "the runtime's Gemma 4 IDs of the first 180,000 characters of m3-reference-corpus.txt (run.sh ids-large: ids-large.i32, about 50,000 IDs); its first 27,900 IDs must equal the earlier gates' ids.i32 (checked) so offsets mean the same text",
+  "documents": "twenty documents of <bos> + 1,023 IDs at offsets 21,504 + 1,024 k, k = 0..19 (21,504 .. 41,000; the last ends at ID 42,983). The earlier gates' documents end at ID 21,503 (offsets 0, 2,048, 4,096 ... 20,480 of 1,023 IDs), so nothing is shared and no ID of an earlier document is reused",
+  "format": "D2f-2's quality_turn_format unchanged (turn_prompts.py, <bos>, GEMMA4_TURN, the text), text rows only: 20 x 1,023 = 20,460 scored rows (4x the fresh gate)"
+ },
+ "quality": {
+  "truth": "transformers BF16 sdpa (governing) and eager (its own variance, measured on the same rows) on google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475, llmp-hf-reference:20261103",
+  "reference": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) at four geometries (c0 one uncached forward, c512, c64, c8 cached forwards) per quant on the same rows",
+  "bounds": "truth_spread_bounds.py --truth-additive, run per quant on the 20-document dumps before any native dump and never rewritten (bounds-QUANT-truthspread-turn-text-large.json). With E_g the ExLlamaV3 geometries against the sdpa truth, P every ordered pair of them, T the eager truth against the sdpa truth and S = max(E) - min(E): mean |dNLL| bound = max(E, P, T) + S (unchanged); hard-row bound = max(E, P) + T + S; |PPL change| bound = max(E, P) + T + S (T added, not a candidate for the max, so the truth's own implementation spread is carried in full). Rounding as the earlier gates (hard rows up to an integer, PPL to 1e-4, mean to 1e-3).",
+  "native": "llmp-runtime of main a402bbb2 at 512-, 8- and 1-row prefill chunks, one slot, F16 K/V; a quant passes if every statistic of every chunk is within its bound (the earlier gates' criterion)",
+  "reported_not_governing": "per-document |dNLL|/hard/PPL of each native and ExLlamaV3 geometry against the truth and the eager truth against the sdpa truth (diagnosis only); native against ExLlamaV3 c0"
+ },
+ "decision_tree": [
+  "Every statistic within its bound at all three chunks -> the quant passes quality; with the earlier gates' misses recorded beside it. Speed already passes (README); the approval entry is added as for 4.0, 3.0 and 2.0 mul1 (envelope 8,192 context, four owners).",
+  "Any statistic over its bound -> fail as measured; the quant stays an open item with numbers. No bound is changed, no second corpus is drawn to pick a winner.",
+  "The truth's own dumps disagree with each other on a statistic by more than the ExLlamaV3 geometries' whole bound -> reported (the bound then is the truth's spread plus ExLlamaV3's) and not treated as a procedure failure."
+ ]
+}

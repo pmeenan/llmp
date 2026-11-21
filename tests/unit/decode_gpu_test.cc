@@ -2697,7 +2697,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // launch.h GroupedVectorRows screened (Q35-C9: affine.split).
   const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
-  // None while Q35-C9's quality gate stands unmet (GroupedVectorRows returns 0).
+  // One: affine.split's `.rows` form (Q35-C9b admitted it after its quality re-gate).
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 - no_mma + grouped_rows +
                                  (decode::fp8::Available() ? 5 : 0) +
                                  (decode::fp4::Available() ? 4 : 0));

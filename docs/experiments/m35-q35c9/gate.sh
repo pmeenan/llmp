@@ -10,7 +10,7 @@
 # (bench.py speed --depths 8192, 3 repeats, median of 2-3); every arm drops its files from
 # the page cache first. Results: $OUT/<arm>-<speed|batch>-<round>.json; summary.py.
 #
-#   MAIN_RT=... gate.sh KEY OUT [REPEATS]
+#   MAIN_RT=... [NEW_RT=... SPEED=1] gate.sh KEY OUT [REPEATS]   (NEW_RT: a frozen copy of this tree's runtime)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
@@ -53,7 +53,7 @@ reference() {  # ROUND
     cp "$o/bench.json" "$out/ref-$mode-$1.json"; rm -rf "$o"
   done
 }
-new_rt="$repo/build/spark-native/src/runtime/llmp-runtime"
+new_rt="${NEW_RT:-$repo/build/spark-native/src/runtime/llmp-runtime}"
 mkdir -p "$out"
 for r in $(seq "$repeats"); do
   case $((r % 3)) in

@@ -1,0 +1,24 @@
+{
+ "slice": "Q35-C9b",
+ "written": "2026-11-21, before any fresh-row prompt file, truth dump, main dump or new dump existed; prereg.json (Q35-C9) and its result stand",
+ "reason": "The first gate required new <= main exactly on one geometry and one row set, which ignored main's own variance (README, Open). This gate measures main's own spread across prefill geometries and repeats on fresh rows and bounds the new tree by main's worst plus that spread.",
+ "main": "a402bbb2dcea4bc969d09a564f4c897773ea599d (refbuild e8e631a23a79e6ca on spark, spark-native), GroupedVectorRows 0",
+ "new": "main's tree plus one change: launch.h GroupedVectorRows(kAffineSplit, 2048) = 4 (the screened K == 2048 affine split, 1-4 tokens, GB10); everything else identical",
+ "model": "q36-35b-mlx: TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b, artifact 27d99644... (the shared-store import F17 keys.sh names); truth Qwen/Qwen3.6-35B-A3B@345d467b BF16 in transformers (llmp-hf-reference:20261103, --attn default), as F17's truth dumps",
+ "rows": {
+  "source": "m35-f17 ids.i32 (the Q-gate corpus IDs, no BOS, 40,000 IDs); F17's rows are IDs 0..9,215 (short = first 1,024, depth = first 9,216)",
+  "documents": "twelve documents of 1,024 IDs at offsets 10,240 + 1,024 k, k = 0..11 (10,240..22,527): fresh (no ID shared with F17's rows or the first gate's), 12 x 1,023 = 12,276 scored targets"
+ },
+ "main_spread": {
+  "runs": "main (refbuild) at prefill chunks 512, 64, 8, 4 and 1 rows, plus a repeat of 512, 4 and 1 (eight runs, one slot, F16 K/V, the same artifact)",
+  "statistics": "against the truth, per run: mean |dNLL|, hard mismatches (near tie 0.5), |PPL delta %|, by tools/reference/logits.py compare",
+  "bound": "per statistic: bound = max over main's runs + (max - min over main's runs): main's worst plus main's own spread (the rule of truth_spread_bounds.py, with main's geometries and repeats as the spread population); rounding as the G4-31 gates (mean up at 1e-4, hard up to an integer, PPL up at 1e-4). Written to bounds-main-spread.json by regate.sh before any new dump is read"
+ },
+ "new_runs": "new at chunks 512, 4, 2 and 1 rows (the grouped vector form runs only at 1-4 tokens, so 512 is the control that must equal main's) plus a repeat of 4; the same fresh rows",
+ "pass": "every statistic of every new run <= its bound",
+ "decision_tree": [
+  "Pass -> GroupedVectorRows admits (kAffineSplit, K 2048) up to 4 tokens in the shipped policy; its speed is re-timed once on current main (3 runs per arm, --gpu, C1/C2/C4 and 8K prefill, new / main / TensorFold) and kept only where the speed rule holds (each changed cell >= 1.05x main, no cell below main's range, else the policy picks the baseline where it loses).",
+  "Fail -> GroupedVectorRows stays 0, the numbers are recorded as the verdict; no bound is changed and no second fresh set is drawn.",
+  "The control (new chunk 512) differs from main -> a defect in the change or the procedure; no verdict until diagnosed."
+ ]
+}

@@ -43,8 +43,8 @@ shared memory (107-134 GB/s).
    form (`llmp.decode.grouped.affine.split.rows`, not row-invariant, ahead of the tiles
    where a plan need not be: D-092 verify plans keep the tiles), taken on the GB10 where
    `launch.h GroupedVectorRows` admits it. It changes the expert products' bits (F32 instead
-   of BF16 inputs) and **failed the quality gate (below), so `GroupedVectorRows` returns 0 and
-   no decoder takes it**; the screened K 2048 affine split is the candidate for a re-gate.
+   of BF16 inputs) and **failed the quality gate (below), so `GroupedVectorRows` returned 0 and
+   no decoder took it**; the screened K 2048 affine split was re-gated and admitted by Q35-C9b (below).
 
 ## Operator screen (spark-b, `llmp_decode_templates`, median us)
 
@@ -125,12 +125,58 @@ geometry each, the F17 rows):
 
 New is worse on mean |dNLL| in both sets (+0.0003 depth, +0.0001 short) and on short
 |PPL delta| (+0.27 points); hard mismatches and depth PPL are better. **Verdict: FAIL for
-the grouped vector kernel.** The rule is not changed after the result (no bound moved):
+the grouped vector kernel** (as pre-registered; superseded by the Q35-C9b re-gate below, which admits it). The rule is not changed after the result (no bound moved):
 `GroupedVectorRows` now admits nothing, so the 35B runs main's tiles by construction (its
 speed gain, 35B C1/C2/C4 1.324/1.211/1.177x, is withdrawn with it; the 35B cells above
 are of the withdrawn form). The kernel, its declaration, the unit tests and the bench stay;
 the unit tests force the vector path. The 4B GGML NVFP4 change is bit-identical to main and
 needs no quality gate; its cells stand (4B C4 1.183x main, 1.037x llama-server).
+
+## Re-gate on main's own spread (Q35-C9b, 2026-11-21, [prereg-regate.json](prereg-regate.json), written before any fresh dump)
+
+The first quality gate required new <= main exactly, on one geometry and one row set; main's own variance was never
+measured. Re-gate: fresh rows (twelve 1,024-ID documents of F17's `ids.i32` at offsets 10,240 + 1,024 k, disjoint from F17's
+IDs 0..9,215; 12,276 scored targets), truth = transformers BF16 `Qwen/Qwen3.6-35B-A3B@345d467b` (F17's recipe, new dump on
+these rows), artifact `27d99644...` (F17's `q36-35b-mlx`). **main** (a402bbb2, refbuild `e8e631a23a79e6ca`, `GroupedVectorRows`
+0) at prefill chunks 512, 64, 8, 4 and 1 rows plus repeats of 512, 4 and 1 (eight runs) fixes the bound per statistic:
+main's worst + (max - min) over those runs (`regate_bounds.py bounds`, `bounds-main-spread.json`, written before any new
+dump was read). **new** = main + `GroupedVectorRows(kAffineSplit, K 2048) = 4` at chunks 512 (control: the grouped form runs
+only at 1-4 rows, so it must equal main), 4, 4 again, 2 and 1. Each run is a separate server (`regate.sh`, F17's `gate.sh native`).
+
+| Run (chunks, repeats) | mean \|dNLL\| | hard rows | PPL change |
+| --- | --- | --- | --- |
+| main c512 r1, r2 | 0.33728, 0.33728 | 1,529, 1,529 | +6.199%, +6.199% |
+| main c64 / c8 | 0.33806 / 0.33938 | 1,511 / 1,518 | +6.288% / +6.126% |
+| main c4 r1, r2 | 0.33938, 0.33979 | 1,518, 1,518 | +6.126%, +6.210% |
+| main c1 r1, r2 | 0.33927, 0.33927 | 1,521, 1,521 | +6.052%, +6.052% |
+| **bound** (worst + spread) | **0.3423** | **1,547** | **6.523%** |
+| new c512 (control) | 0.33728 | 1,529 | +6.199% (= main c512) |
+| new c4 r1, r2 | 0.33942, 0.33942 | 1,528, 1,528 | +6.111%, +6.111% |
+| new c2 | 0.33877 | 1,523 | +6.125% |
+| new c1 | 0.33887 | 1,530 | +6.094% |
+
+Main's spread across geometries and repeats is 0.0025 nats, 18 hard rows and 0.24 PPL points (its two c4 repeats differ, cause not
+diagnosed; new's two repeats are identical). **Verdict: PASS** (`regate-result.json`): every
+statistic of every new run is inside its bound, the control equals main's c512, and new's mean |dNLL| (0.33877-0.33942) sits among
+main's own 0.33728-0.33979. The earlier failure's mean |dNLL| excess (+0.0001-0.0003 nats) is a tenth of main's own spread on fresh
+rows and its PPL excess (+0.27 points on one geometry) is the size of main's (0.24). `GroupedVectorRows` admits the affine split at K 2,048 up to 4 tokens again (kernel, `.rows`
+declaration and tests were kept; the unit tests now expect the `.rows` form).
+
+Speed, re-timed once on current main (job `regate-speed4`, spark, `--gpu` with the page cache dropped per arm; `gate.sh` with
+`NEW_RT` = a copy of this tree's runtime beside its build, `MAIN_RT` = refbuild `e8e631a23a79e6ca` (a402bbb2), reference =
+TensorFold; 3 rounds, arms rotated, median [min-max]; [regate-speed.json](regate-speed.json)). Main moved since the first gate
+(its 35B C1/C2/C4 were 62.07/91.13/128.10):
+
+| Cell | new | main | TensorFold | new/main | new/TensorFold |
+| --- | --- | --- | --- | --- | --- |
+| 35B C1 | 82.14 [82.05-82.48] | 61.81 [61.72-61.81] | 81.35 | **1.329** | 1.010 |
+| 35B C2 | 110.98 [110.39-111.94] | 92.18 [91.85-92.60] | 85.99 | **1.204** | 1.291 |
+| 35B C4 | 151.33 [150.88-151.97] | 130.93 [130.69-131.22] | 183.55 | **1.156** | 0.824 |
+| 35B 8K prefill | 2,734 [2,731-2,735] | 2,729 [2,723-2,729] | 7,590 | 1.002 | 0.360 |
+
+Rule (AGENTS.md rule 11, prereg-regate.json): every changed cell (C1, C2, C4) is at least 1.05x main with disjoint ranges, and
+8K prefill (untouched) is not below main's range, so the form stays on. C4 against TensorFold is 0.824 (main 0.713); C1 and C2 are at or
+above it; the 8K prefill gap (0.36) is the open item above.
 
 ## Checks
 
@@ -154,11 +200,18 @@ Final tree (main c546af4c plus this slice, `GroupedVectorRows` 0), spark-native:
   not this slice's. Run beside a 49 GB shared test, the suite instead fails its startup memory
   budget ("diagnostic budget cap exceeds the ordinary dynamic budget"); run it alone.
 
+Checks for the re-enabled form (Q35-C9b; tree = main a402bbb2 plus this change; spark `regate-fina`, spark-native): targeted
+`Decode|Grouped|boundaries|Nvfp4|Affine|VectorOuts` (without `models`) 367 of 367 passed, including `DecodeSelectedGrouped` (its two tests
+now expect the `.rows` declaration the planner takes ahead of the tiles; one Skipped, `MediaDecode.CoreProfile...`); touched `models`
+tests (`ImportMlxNormalize*`, `ImportMlxModelsTest`, `Qwen38DecodeProof`, `Qwen35MtpGoldenGpu`, `HiddenExportGpu`, `Exl3Trellis*`,
+`M35RealWeights`) 31 of 31 passed, with `ImportMlxNormalizeModelsTest.RealStagedCheckpointNormalizesPublishesAdmitsAndPlansAffineSplitWeights`
+Skipped (the 35B MLX checkpoint is not staged on spark at present, so it did not run). The shared `-LE 'models|timing'` set on spark-b:
+5,154 of 5,154 passed. boundaries: 917 files, 0 problems (`launch.h`'s `k == 2048` is a `FILE_CONSTANTS` entry again).
+
 ## Open
 
-- **Grouped vector experts (35B), re-gate owed:** 35B C1/C2/C4 1.32/1.21/1.18x but failed
-  new<=main on |dNLL| (+0.0001-0.0003) and short PPL; needs a re-gate whose bound comes from
-  main's own measured cross-geometry spread on fresh rows, pre-registered before the run.
+- **Grouped vector experts (35B), re-gate done:** see "Re-gate on main's own spread" above (quality
+  PASS, policy re-enabled; speed re-timed below).
 
 - GGML NVFP4 at 2 rows and 3 rows (no form won at 2; 3 rows not screened), and the 4B's
   C4 remainder against llama-server's MMVQ.

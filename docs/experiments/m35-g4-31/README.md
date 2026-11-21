@@ -107,6 +107,38 @@ per-document implementation shifts. The PPL bound (0.1802%) is narrower than tha
 - Note (not a failure): 2.5 mul1 C4 request 1 departs from its solo greedy run at token 97 (batch against solo is
   agreement, not an invariant).
 
+## Large-corpus re-gate (2026-11-21, [prereg-large.json](prereg-large.json), written before any large-corpus dump)
+
+The orchestrator's open item: 2.50 mul1 (`d72250d4`) and 3.00 mcg (`d27c062b`) on a corpus large enough that one
+document's implementation noise averages out, with the truth's own eager-against-sdpa spread carried in the PPL and
+hard-row bounds. Corpus: **20 documents** of `<bos>` + 1,023 runtime IDs at offsets 21,504 + 1,024 k (k = 0..19) of
+`ids-large.i32` (the first 180,000 characters of the corpus, 50,619 IDs; its first 27,900 IDs equal the earlier gates'
+`ids.i32`, checked), disjoint from both earlier gates (their documents end at ID 21,503), in Gemma 4's own turn,
+**20,460 scored rows** (4x the fresh gate). Truth: transformers BF16 sdpa (governing) and eager on
+`google/gemma-4-31B-it@842da379`; reference: ExLlamaV3 v1.6.6 at c0 / c512 / c64 / c8; native: **main a402bbb2**
+(refbuild `e8e631a23a79e6ca`, with XM2d's FA2 D256 tile the earlier gates did not have) at 512-, 8- and 1-row chunks, one slot.
+Bounds by `truth_spread_bounds.py --truth-additive` before any native dump (`bounds-QUANT-truthspread-turn-text-large.json`):
+mean |dNLL| = max(E, P, T) + S as before; hard rows and |PPL change| = max(E, P) + **T** + S (E = ExLlamaV3's geometries
+against the sdpa truth, P their pairs, T the eager truth against the sdpa truth, S = max E - min E). T on these rows is
+0.0547 / 1 / +0.089% (the earlier gates' per-document shifts of ~10 nats average to 0.089% PPL over 20 documents). All
+steps are `run.sh` modes (`ids-large`, `q-large-prompts`, then the earlier `q-hf`, `q-exl3`, `q-text`, `q-tbounds`,
+`q-native`, `q-tcompare` with `Q_DIR=$D/ql QT=-large Q_PHASE=-turn`).
+
+| Quant | ExLlamaV3 vs truth (|dNLL| / hard / PPL), c0 c512 c64 c8 | Bound | Native n512 / n8 / n1 (|dNLL| / hard / PPL) | Verdict |
+| --- | --- | --- | --- | --- |
+| 2.50 bpw mul1 (`d72250d4`) | 0.7885/3702/+10.596, 0.7881/3703/+10.516, 0.7881/3694/+10.509, 0.7882/3698/+10.467 | 0.789 / 3,713 / 10.8128% | 0.7877/3702/+10.504, 0.7877/3698/+10.487, 0.7877/3704/+10.469 | **pass, every statistic, every chunk** |
+| 3.00 bpw mcg (`d27c062b`) | 0.4131/1243/-0.907, 0.4124/1236/-0.949, 0.4124/1235/-0.936, 0.4124/1233/-0.958 | 0.414 / 1,254 / 1.098% | 0.4126/1239/-0.915, 0.4128/1243/-0.928, 0.4127/1241/-0.937 | **pass, every statistic, every chunk** |
+
+ExLlamaV3's pairwise spread is 0.0096 / 2 / 0.116% (2.50) and 0.0087 / 0 / 0.052% (mcg). Native sits at ExLlamaV3's distance
+to the truth (mean |dNLL| 0.0004-0.0008 nats below ExLlamaV3's on 2.50; within 0.0004 of its geometries on mcg) and inside
+the bounds with 9-15 hard rows (2.50: 9-15, mcg: 11-15) and 0.16-0.34 PPL points to spare; the earlier gates' misses (3 rows and 1-2 rows of 5,115) do not recur. Native results: [large-results.json](large-results.json). Not
+produced: the per-document diagnostic table of the prereg's reported-not-governing list (no statistic was over a bound, so
+there was nothing to diagnose). Verdict: both quants pass quality on the pre-registered large-corpus gate; speed already
+passed (above). **Approved** in `runtime/approvals.cc` as `gemma-4-31b-it-exl3-2.50bpw` (artifact `2aab99de...`, inventory
+`8b429b52...`) and `gemma-4-31b-it-exl3-3.00bpw-mcg` (`08e9bc6d...`, inventory `e3729516...`), envelope 8,192 context and four
+owners (as 4.0, 3.0 and 2.0 mul1); `v1-ids.json` pins both artifacts; `ApprovalsModels` (spark-b, whose store holds them
+after the direct-link copy) passes. Only 3.5 and 6.0 bpw remain unmeasured (not on the NAS).
+
 ## Speed (spark, exclusive `g431-speed-a`, main 4fdb2bc7, page cache dropped before each native start)
 
 Decode tok/s, native against ExLlamaV3 v1.6.6 (same IDs, same session; F16 K/V; medians of 3 repeats for ExLlamaV3,
@@ -129,9 +161,8 @@ C4 first-token deltas are 0.005-0.35 nats on every rate, 0 at C1/C2). Open, not 
 
 ## What is left
 
-- The larger pre-registered corpus (20+ documents; bounds including the truth's eager-against-sdpa spread, written before
-  the run) for 2.50 mul1 and 3.00 mcg mul1/mcg; their checkpoints stay staged on spark. Truth and ExLlamaV3 dumps are
-  regenerated for it (`run.sh`).
+- Done: the larger pre-registered corpus (see "Large-corpus re-gate": both quants pass and are approved). The two
+  checkpoints can be unstaged from spark once nothing else needs them.
 - 3.5 and 6.0 bpw are not on the NAS and not in this slice.
 - Kept for it: the 2.50 mul1 (`d72250d4`) and mcg 3.00 (`d27c062b`) checkpoints staged on spark and the shared-store
   artifacts of every rate; the dumps, the diagnostic re-dumps and the worktree copies were deleted (the truth and
@@ -143,4 +174,12 @@ built, so the core-profile refusal does not apply); `approvals_test` 5/5 and `Ap
 published store (its ids filtered to the artifacts spark holds: the Llama 4 Scout and the two Mistral 4 artifacts live
 on another host); models tests from the 9bee65f5 refbuild on spark: ImportRealArchives (3), Gemma4 Envelope / Wide /
 WideDecode / Serving, GemmaNativeV1Serving, ComponentRunnerExl3 (2), Exl3Trellis* (9), M35RealWeights (6), no Skipped.
+
+Checks for the large-corpus approvals (2026-11-21, tree = main a402bbb2 plus this change; the same tree carries Q35-C9b): spark-b
+`regate-finb2`: shared `-LE 'models|timing'` set 5,154 of 5,154 passed (one Skipped, `MediaDecode.CoreProfileRefusesByNameAndKeepsPngAndJpeg`, the
+media module is built); the touched `-L models -LE models-large -R 'Gemma4|GemmaNativeV1|Exl3|M35RealWeights|ImportRealArchives'` set 47 of 47
+passed. `ApprovalsModels` passed on spark-b with the two new entries (its store holds both artifacts, copied from spark over the direct link,
+`rsync -a --inplace`); in the final run it fails only on `qwen3.8-flash-next-modelopt` and `qwen3.8-flash-next-mlx`, whose
+spark-b artifacts another slice re-imported at 12:26 (their pinned inventories in this tree are the earlier ones), not on any Gemma
+artifact. boundaries: 917 files, 0 problems.
 

@@ -75,13 +75,11 @@ inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 // screen (llmp_decode_templates --case grouped_vector), a decoder only where
 // every screened shape ran at least 1.05 times the tiles.
 // Unscreened decoders keep the tiles and declare no `.rows` grouped form.
-constexpr std::uint32_t GroupedVectorRows(DecoderId /*decoder*/, std::uint32_t /*k*/) {
-  // Admits nothing: MLX affine (Qwen3.6-35B-A3B's experts) at K 2048 ran 1.09-1.46x
-  // the tiles at 1 to 4 tokens, 35B C1/C2/C4 1.32/1.21/1.18x, but failed the
-  // pre-registered quality gate (new <= main on mean |dNLL| and short |PPL delta|,
-  // docs/experiments/m35-q35c9/README.md), so the tiles stay. The kernel and its
-  // forced-vector tests remain; a re-gate admits a (decoder, k) here.
-  return 0;
+constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
+  // MLX affine (Qwen3.6-35B-A3B's experts) at K 2048: 1.09-1.46x the tiles at 1 to 4
+  // tokens (the down products, K 512 and 768, lose and keep the tiles); admitted by the
+  // Q35-C9b quality re-gate (docs/experiments/m35-q35c9/README.md).
+  return decoder == DecoderId::kAffineSplit && k == 2048 ? 4U : 0U;
 }
 
 // Whether a grouped product at 64-row tiles (more than 16 pairs an expert

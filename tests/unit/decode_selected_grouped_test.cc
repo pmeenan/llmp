@@ -16,6 +16,7 @@
 #include "ir/builder.h"
 #include "kernels/common/step_program.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_grouped.h"
@@ -82,7 +83,13 @@ TEST(DecodeSelectedGrouped, StackedPaddedExpertsRetainEveryPhysicalPart) {
   auto source = de::GroupedSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
-  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount));
+  // One tiles declaration a decoder, and a `.rows` one (Q35-C9b) for each decoder launch.h
+  // GroupedVectorRows admits at its screened K.
+  std::size_t expected = static_cast<std::size_t>(de::DecoderId::kCount);
+  for (std::size_t id = 0; id != static_cast<std::size_t>(de::DecoderId::kCount); ++id) {
+    expected += de::GroupedVectorRows(static_cast<de::DecoderId>(id), 2048U) != 0;
+  }
+  ASSERT_EQ(implementations.size(), expected);
   const auto at = std::ranges::find(implementations, "llmp.decode.grouped.nvfp4.split",
                                     &llmp::execution::Implementation::name);
   ASSERT_NE(at, implementations.end());
@@ -370,9 +377,12 @@ TEST(DecodeSelectedGrouped, AffineSplitExpertPartBindsLeavesInLowerStep) {
                            {.written = kg::WrittenBytes, .within = kg::WithinRoot});
       ASSERT_TRUE(plan) << plan.error().detail;
       EXPECT_TRUE(std::ranges::any_of(plan->steps, [&](const auto& s) {
-        return registry->at(s.implementation).name ==
-               (encoding == fmt::Encoding::kAffine ? "llmp.decode.grouped.affine.split"
-                                                   : "llmp.decode.grouped.fp8_scaled.split");
+        // The affine form's `.rows` declaration (not row-invariant, ahead of the tiles) when
+        // launch.h GroupedVectorRows admits one; it falls back to the tiles at an unscreened K.
+        const std::string_view name = registry->at(s.implementation).name;
+        return encoding == fmt::Encoding::kAffine
+                   ? name.starts_with("llmp.decode.grouped.affine.split")
+                   : name == "llmp.decode.grouped.fp8_scaled.split";
       }));
 
       auto one = format;

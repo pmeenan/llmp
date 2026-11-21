@@ -22,6 +22,9 @@ p.add_argument("--truth", required=True, help="truth-sdpa.jsonl")
 p.add_argument("--eager", required=True, help="truth-eager.jsonl")
 p.add_argument("--out", required=True)
 p.add_argument("--label", default="first-phase", help="the phase named in the note")
+p.add_argument("--truth-additive", action="store_true",
+               help="prereg-large.json: the PPL and hard-row bounds are max(E_max, P_max) + T + spread, "
+                    "the truth's own eager-vs-sdpa statistic added rather than a candidate for the max")
 p.add_argument("dumps", nargs="+")
 a = p.parse_args()
 target = pathlib.Path(a.out)
@@ -47,6 +50,8 @@ def stat(r, key):
 def bound(key):
     ev = [stat(r, key) for _, r in e]
     top = max(max(ev), max(stat(r, key) for _, r in pw), stat(t, key))
+    if a.truth_additive and key in ("hard_mismatches", "ppl_delta_pct"):
+        top = max(max(ev), max(stat(r, key) for _, r in pw)) + stat(t, key)
     return top + (max(ev) - min(ev))
 
 
@@ -62,9 +67,12 @@ def fmt(n, r):
     return f"{n} {r['mean_abs_nll_diff']:.4f}/{r['hard_mismatches']}/{r['ppl_delta_pct']:+.3f}%"
 
 
+rule = ("max(ExLlamaV3 vs truth, ExLlamaV3 pairwise, eager vs sdpa truth) + ExLlamaV3's spread "
+        "against the truth" if not a.truth_additive else
+        "mean |dNLL|: that rule; hard rows and PPL change: max(ExLlamaV3 vs truth, ExLlamaV3 pairwise) "
+        "+ eager vs sdpa truth + ExLlamaV3's spread against the truth (prereg-large.json)")
 note = (f"D2f-2 {a.label} truth-spread bounds (prereg.json \"quality_phase1_truth_spread\" rule): "
-        "max(ExLlamaV3 vs truth, ExLlamaV3 pairwise, eager vs sdpa truth) + ExLlamaV3's spread "
-        "against the truth; mean|dNLL|/hard/PPL change: truth-eager vs truth-sdpa " +
+        + rule + "; mean|dNLL|/hard/PPL change: truth-eager vs truth-sdpa " +
         fmt("", t).strip() + "; " + ", ".join(fmt(n, r) for n, r in e) + "; pairwise max " +
         f"{max(r['mean_abs_nll_diff'] for _, r in pw):.4f}/"
         f"{max(r['hard_mismatches'] for _, r in pw)}/"

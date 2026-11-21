@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "Q35-C9b main spread: main-c1-r1 0.33927/1521/+6.052%; main-c1-r2 0.33927/1521/+6.052%; main-c4-r1 0.33938/1518/+6.126%; main-c4-r2 0.33979/1518/+6.210%; main-c512-r1 0.33728/1529/+6.199%; main-c512-r2 0.33728/1529/+6.199%; main-c64-r1 0.33806/1511/+6.288%; main-c8-r1 0.33938/1518/+6.126%",
+ "bounds": {
+  "expected_targets": 12276,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1547,
+  "max_abs_ppl_delta_pct": 6.523,
+  "max_mean_abs_nll_diff": 0.3423
+ }
+}

@@ -2065,10 +2065,12 @@ inputs. Screened 1.09-1.46x at K 2,048 (gate/up), 0.28-0.79x at K 512/768 (down;
 the bench's worklist covers all experts), so only K 2,048 takes it (equality, no wider band). Census at C4: 4B step 23.5 ->
 19.7 ms (gate/up 108.7 -> 79.6 us, down 142.0 -> 61.7 us a launch; llama.cpp 63.6/50.1); 35B 31.4 -> 26.6 ms.
 Gate (3 rounds, new/main): 4B C1/C2/C4/8K 1.023/1.022/1.183/1.011 (4B C4 1.037 of llama-server). The
-grouped form's 35B C1/C2/C4 1.324/1.211/1.177x failed the pre-registered quality gate against the BF16
-truth (mean |dNLL| +0.0003 depth, +0.0001 short; short PPL delta +2.896% vs +2.630%), so
-`GroupedVectorRows` admits nothing and the 35B is main's; a re-gate needs a bound from main's own
-cross-geometry spread on fresh rows, pre-registered. 8K prefill is untouched (GGML NVFP4 0.79, MLX MoE 0.36). [Report](experiments/m35-q35c9/README.md)
+grouped form's 35B C1/C2/C4 1.324/1.211/1.177x failed the first pre-registered quality gate against the BF16
+truth (new <= main exactly: mean |dNLL| +0.0003 depth, +0.0001 short; short PPL delta +2.896% vs +2.630%), which
+ignored main's own variance. Q35-C9b (2026-11-21) re-gated on twelve fresh documents with a bound from main's own
+spread over five prefill geometries and repeats (worst + spread: 0.3423 / 1,547 / 6.523%; new at chunks 512, 4, 2, 1
+0.33728-0.33942 / 1,523-1,530 / +6.09..+6.20%, the 512 control equal to main's): PASS, so `GroupedVectorRows` admits the
+affine split at K 2,048 up to 4 tokens (re-timed on a402bbb2, 3 runs, new/main C1/C2/C4 1.329/1.204/1.156, 8K prefill 1.002). 8K prefill is untouched (GGML NVFP4 0.79, MLX MoE 0.36). [Report](experiments/m35-q35c9/README.md)
 
 ### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
 

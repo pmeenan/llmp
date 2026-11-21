@@ -1947,9 +1947,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         35B C1/C2/C4 1.32/1.21/1.18x) **failed its pre-registered quality gate** (new <= main on
         mean |dNLL| and |PPL delta| against F17's BF16 truth: depth 0.344493 vs 0.344224, short
         0.316330 vs 0.316211 and PPL +2.896% vs +2.630%) and is gated off
-        (`GroupedVectorRows` returns 0; kernel, tests and bench kept). Open: **35B grouped
-        vector re-gate** (needs a bound from main's own measured cross-geometry spread on
-        fresh rows, pre-registered before the run), GGML NVFP4 at 2-3 rows, 8K prefill (GGML
+        (`GroupedVectorRows` returned 0; kernel, tests and bench kept). **Q35-C9b (2026-11-21,
+        [report](experiments/m35-q35c9/README.md)): re-gate on main's own spread PASSES** (twelve fresh documents, 12,276 rows;
+        main at chunks 512/64/8/4/1 and repeats bounds new at 0.3423 / 1,547 / 6.523%; new at chunks 512, 4, 2, 1 is
+        0.33728-0.33942 / 1,523-1,530 / +6.09..+6.20%, the 512 control equal to main's) and `GroupedVectorRows` admits the
+        affine split at K 2,048 up to 4 tokens again (speed re-timed on a402bbb2, 3 runs, new/main C1/C2/C4 1.329/1.204/1.156, 8K prefill 1.002). Open: GGML NVFP4 at 2-3 rows, 8K prefill (GGML
         NVFP4 0.79, MLX MoE 0.36), the 35B C4 gap (main 0.70 of TensorFold).
         *X3K2 (2026-11-20, [report](experiments/m35-x3k2/README.md)):* ExLlamaV3's own kernel census
         corrects Q35-C7: its K2 products also run upstream's GEMV and cost what native's cost; the 3.0
@@ -2043,11 +2045,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         512-row chunks (0.204 > 0.1802), diagnosed as one document's FA2 prefill one-off at row ~506 (FA2 matches an FP32
         recomputation to F16 rounding), the size of the truth's own eager/sdpa per-document spread. **Orchestrator ruling
         (2026-11-21, rule 11):** not a native defect, results stand as measured, no bound edited. **Approved:** 4.00, 3.00 and
-        2.00 bpw mul1 (`approvals.cc`; speed 8K prefill 2.26-2.31x, decode 0.954-1.168x of ExLlamaV3). **Open (item not
-        ticked):** 2.50 mul1 and 3.00 mcg (speed passes: 0.963-1.081x decode; 2.50 C4 request 1 parts from solo at token 97,
-        agreement not an invariant): a larger pre-registered corpus (20+ documents so one document's implementation noise
-        averages out) with PPL and hard-row bounds including the truth's own eager-against-sdpa spread, written before
-        the run; and the NVFP4, w4a16-ct, QAT and BF16 rows of G4-NV.
+        2.00 bpw mul1 (`approvals.cc`; speed 8K prefill 2.26-2.31x, decode 0.954-1.168x of ExLlamaV3). **Large-corpus re-gate
+        (2026-11-21, main `a402bbb2`, [prereg-large](experiments/m35-g4-31/prereg-large.json), 20 documents, 20,460 rows, bounds with
+        the truth's eager-against-sdpa spread added to the PPL and hard-row bounds, written before any dump): 2.50 mul1 and 3.00
+        mcg pass every statistic at 512-, 8- and 1-row chunks** (2.50: 0.7877 / 3,698-3,704 / +10.47..+10.50% against
+        0.789 / 3,713 / 10.8128%; mcg: 0.4126-0.4128 / 1,239-1,243 / -0.92..-0.94% against 0.414 / 1,254 / 1.098%) and are
+        **approved** (`gemma-4-31b-it-exl3-2.50bpw`, `-3.00bpw-mcg`; speed 0.963-1.081x decode; 2.50 C4 request 1 parts from
+        solo at token 97, agreement not an invariant). **Open (item not ticked):** 3.5 and 6.0 bpw (not on the NAS) and the
+        NVFP4, w4a16-ct, QAT and BF16 rows of G4-NV.
       - [ ] **G4-12 Gemma 4 12B family** (`google/gemma-4-12B-it`, `unsloth/gemma-4-12b-it-GGUF@fc034cff`
         Q4_K_M/Q6_K/Q8_0/BF16, QAT Q4_0 and w4a16-ct, mmproj, MTP, `gemma-4-12B-it-assistant`):
         mapping, Q-gate against llama.cpp and transformers, vision tower (shared with Gemma 4), drafters
