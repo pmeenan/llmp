@@ -67,6 +67,11 @@ class SparkJobTest(unittest.TestCase):
         (self.home / ".local/share/llmp").mkdir(parents=True)
         self.env.update(HOME=str(self.home), LLMP_DROP_HELPER=str(self.tmp / "no-such-helper"))
         self.env.pop("LLMP_JOBS_SHARED", None)
+        # Most tests queue more than the per-directory cap from one directory; the cap's tests set it.
+        self.env["LLMP_JOBS_QUEUE_CAP"] = "0"
+        for name in ("LLMP_JOBS_WINDOW_JOBS", "LLMP_JOBS_WINDOW_SECONDS", "LLMP_CTEST_TIMEOUT",
+                     "LLMP_JOBS_FUNCTIONAL_MEM"):
+            self.env.pop(name, None)
         self.env.pop("LLMP_JOB_OWNER", None)
         self.env.pop("FAKE_SCOPE_FAIL", None)
         for name in ("LLMP_JOBS_SHARED_MEM", "LLMP_JOBS_MEM_HEADROOM"):
@@ -1039,7 +1044,9 @@ class SparkJobTest(unittest.TestCase):
 
     def test_jobs_are_admitted_in_arrival_order_across_classes(self):
         # One exclusive job holds the host while six more queue behind it;
-        # shared jobs with consecutive tickets run together, and nothing overtakes.
+        # shared jobs with consecutive tickets run together, and nothing overtakes
+        # (with timing windows off: test_a_timing_window_runs_queued_exclusive_jobs_back_to_back).
+        self.env["LLMP_JOBS_WINDOW_JOBS"] = "0"
         release = self.tmp / "release"
         self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
         self.wait_for(lambda: self.state("hold").get("admitted"))
@@ -1164,8 +1171,7 @@ class SparkJobTest(unittest.TestCase):
     # ------------------------------------------------------------ functional GPU jobs
 
     def test_functional_flags_are_checked(self):
-        cases = [(["--gpu-functional"], "needs --mem"),
-                 (["--gpu-functional", "--mem", "lots"], "not a size"),
+        cases = [(["--gpu-functional", "--mem", "lots"], "not a size"),
                  (["--gpu-functional", "--mem", "129G"], "exceeds this host"),
                  (["--gpu", "--mem", "8G"], "--mem applies"),
                  (["--mem", "8G"], "--mem applies"),
@@ -1859,7 +1865,7 @@ class SparkJobTest(unittest.TestCase):
         rows = [json.loads(line) for line in (root / ".history.jsonl").read_text().splitlines()[-1:]]
         self.assertEqual((rows[0]["name"], rows[0]["state"], rows[0]["class"]), ("hist-1", "done", "shared"))
         self.assertIn("cpu_seconds", rows[0])
-        self.assertEqual(self.state("hist-1")["protocol"], 2)
+        self.assertEqual(self.state("hist-1")["protocol"], 3)
         self.assertEqual(self.run_tool("gc", "--older-than", "0").returncode, 0)
         self.assertFalse((root / "hist-1").exists())
         self.assertEqual(sum('"hist-1"' in line for line in (root / ".history.jsonl").read_text().splitlines()), 1)
@@ -1897,6 +1903,298 @@ class SparkJobTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("look like builds", result.stderr)
         self.wait("g")
+
+
+    # ------------------------------------------------------------ slice sjtune (owner, 2026-11-21)
+
+    def history(self, *rows) -> None:
+        root = self.tmp / "jobs"
+        root.mkdir(exist_ok=True)
+        with open(root / ".history.jsonl", "a") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+
+    def test_mem_defaults_from_the_recorded_peak_of_the_same_work(self):
+        tool = runpy.run_path(str(TOOL))
+        key = tool["mem_key"](["bash", "-c", "work"], None)
+        t = time.time() - 3600
+        run = {"class": "functional", "admitted": t, "end": t + 300, "state": "done", "mem": 80 * (1 << 30)}
+        self.history(dict(run, name="a-1", mem_key=key, job_peak=10 * (1 << 30)),
+                     dict(run, name="a-2", mem_key=key, job_peak=6 * (1 << 30)),
+                     dict(run, name="a-3", mem_key=key, job_peak=50 * (1 << 30), state="killed"),  # not counted
+                     dict(run, name="a-4", mem_key=key, job_peak=70 * (1 << 30), end=t + 5),  # too short to count
+                     dict(run, name="b-1", mem_key="other", host_peak_used=20 * (1 << 30)))
+        # The same command under another name: 10G x 1.3, rounded up to whole GiB.
+        self.start("x1", "--gpu-functional", "--timeout", "60", "--", "bash", "-c", "work")
+        info = self.state("x1")
+        self.assertEqual(info["mem"], 13 * (1 << 30))
+        self.assertIn("own peak 10.0G x 1.3", info["mem_default"])
+        self.assertFalse(info["mem_given"])
+        self.wait("x1")
+        # Not enforced: a defaulted reservation never runs a step in a MemoryMax scope.
+        self.assertFalse(self.scopes.exists() and "MemoryMax" in self.scopes.read_text())
+        # Another command, by name (older records: the host's peak), and the class defaults without history.
+        self.start("b-2", "--gpu-functional", "--timeout", "60", "--", "true")
+        self.assertEqual(self.state("b-2")["mem"], 26 * (1 << 30))
+        self.start("c-1", "--gpu-functional", "--timeout", "60", "--", "true")
+        self.assertEqual(self.state("c-1")["mem"], 48 * (1 << 30))
+        self.start("c-2", "--shared", "--timeout", "60", "--", "true")
+        self.assertEqual(self.state("c-2")["mem"], 16 * (1 << 30))
+        # A tiny peak reserves the floor.
+        self.history(dict(run, name="d-1", class_="x", mem_key=tool["mem_key"](["true", "d"], None),
+                          job_peak=1 << 20))
+        self.start("d-2", "--gpu-functional", "--timeout", "60", "--", "true", "d")
+        self.assertEqual(self.state("d-2")["mem"], 4 * (1 << 30))
+        # A --mem over 3x the recorded peak warns and is recorded; admission uses it.
+        result = self.run_tool("start", "--name", "x2", "--gpu-functional", "--mem", "40G", "--timeout", "60",
+                               "--", "bash", "-c", "work")
+        self.started.append("x2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("4.0x the recorded peak", result.stderr)
+        info = self.state("x2")
+        self.assertEqual(info["mem"], 40 * (1 << 30))
+        self.assertIn("4.0x", info["mem_warning"])
+        for name in ("b-2", "c-1", "c-2", "d-2", "x2"):
+            self.wait(name)
+        report = json.loads(self.run_tool("report", "--json").stdout)
+        self.assertGreaterEqual(report["classes"]["functional"]["mem_defaulted"], 4)
+        self.assertEqual(report["classes"]["functional"]["mem_warnings"], 1)
+
+    def test_a_job_records_its_own_peak(self):
+        self.start("big", "--shared", "--timeout", "60", "--", sys.executable, "-c",
+                   "import time; x = bytearray(256 << 20); x[::4096] = b'1' * len(x[::4096]); time.sleep(7)")
+        self.assertEqual(self.wait("big")[0].returncode, 0)
+        final = json.loads((self.tmp / "jobs" / "big" / "final.json").read_text())
+        self.assertGreater(final["job_peak"], 200 << 20)
+        self.assertLess(final["job_peak"], 2 << 30)
+
+    def test_queue_cap_per_owner_and_directory(self):
+        self.env.pop("LLMP_JOBS_QUEUE_CAP")
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        self.start("q1", "--shared", "--", "true")
+        self.start("q2", "--gpu-functional", "--mem", "2G", "--", "true")
+        self.wait_for(lambda: self.state("q2").get("gpu_waiting"))
+        refused = self.run_tool("start", "--name", "q3", "--shared", "--", "true")
+        self.assertEqual(refused.returncode, 5, refused.stdout)
+        self.assertIn("2 jobs from", refused.stderr)
+        self.assertIn("--allow-queue", refused.stderr)
+        self.assertFalse((self.tmp / "jobs" / "q3").exists())
+        # A job without a class never waits, so it is not capped; nor is the orchestrator, or another tree.
+        self.start("plain", "--", "true")
+        self.start("q3", "--shared", "--allow-queue", "--", "true")
+        tree = self.tmp / "wt2"
+        tree.mkdir()
+        self.start("t1", "--shared", "-C", str(tree), "--", "true")
+        release.touch()
+        for name in ("q1", "q2", "q3", "t1"):
+            self.assertEqual(self.wait(name)[0].returncode, 0, name)
+        # Once they ran, the directory may queue again.
+        self.start("q4", "--shared", "--", "true")
+
+    def test_queue_timeout_bounds_the_wait_and_timeout_counts_from_admission(self):
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        self.start("late", "--shared", "--queue-timeout", "2", "--timeout", "1", "--", "bash", "-c", self.mark("late"))
+        result, took = self.wait("late")
+        self.assertEqual(result.returncode, 1)
+        info = self.state("late")
+        self.assertEqual(info["state"], "timed-out")
+        self.assertIn("--queue-timeout of 2s: never admitted", info["reason"])
+        self.assertIsNone(info.get("admitted"))
+        self.assertEqual(self.marks(), [])
+        # A --timeout shorter than the wait: it counts from admission, so the job still runs.
+        self.start("patient", "--shared", "--timeout", "3", "--", "bash", "-c", "sleep 1; " + self.mark("patient"))
+        time.sleep(4)
+        release.touch()
+        self.assertEqual(self.wait("patient")[0].returncode, 0)
+        self.assertEqual(self.marks(), ["patient"])
+        refused = self.run_tool("start", "--name", "x", "--queue-timeout", "5", "--", "true")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--queue-timeout applies", refused.stderr)
+
+    def test_steps_see_a_per_test_ctest_timeout(self):
+        steps = self.tmp / "steps"
+        out = self.tmp / "out"
+        steps.write_text(f"echo plain $LLMP_CTEST_TIMEOUT >> {out}\n"
+                         f"echo models $LLMP_CTEST_TIMEOUT -L 'models|timing' >> {out}\n")
+        self.start("ct", "--shared", "--steps", str(steps))
+        self.assertEqual(self.wait("ct")[0].returncode, 0)
+        self.assertEqual(out.read_text().split("\n")[:2], ["plain 900", "models 2400 -L models|timing"])
+        out.unlink()
+        self.start("ct2", "--shared", "--test-timeout", "50", "--steps", str(steps))
+        self.wait("ct2")
+        self.assertEqual([line.split()[1] for line in out.read_text().splitlines()], ["50", "50"])
+        out.unlink()
+        self.env["LLMP_CTEST_TIMEOUT"] = "77"  # the caller's wins
+        self.start("ct3", "--shared", "--steps", str(steps))
+        self.wait("ct3")
+        self.assertEqual([line.split()[1] for line in out.read_text().splitlines()], ["77", "77"])
+
+    def window_jobs(self, *flags_by_name):
+        """hold (exclusive) runs; then, in this order, each (name, class) queues behind it."""
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--timeout", "60", "--", "bash", "-c", self.until(release) + "; sleep 0.5")
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        for name, cls in flags_by_name:
+            self.ordered_job(name, cls)
+            self.wait_for(lambda n=name: self.state(n).get("gpu_waiting"))
+        return release
+
+    def test_a_timing_window_runs_queued_exclusive_jobs_back_to_back(self):
+        order = [("s1", "--shared"), ("f1", "--gpu-functional"), ("e1", "--gpu"), ("s2", "--shared"), ("e2", "--gpu")]
+        release = self.window_jobs(*order)
+        time.sleep(1.5)  # a few admission rounds of the waiting jobs, which now say what they wait for
+        busy = self.run_tool("busy").stdout
+        self.assertIn("shared job s1 waiting", busy)
+        release.touch()
+        for name, _ in order:
+            self.assertEqual(self.wait(name, timeout=60)[0].returncode, 0, name)
+        marks = self.marks()
+        # e1 and e2 run right after hold, in their order; then the shared and functional work.
+        self.assertEqual(marks[:4], ["e1-start", "e1-end", "e2-start", "e2-end"])
+        self.assertEqual(sorted(marks[4:]), sorted(f"{n}-{w}" for n in ("s1", "f1", "s2") for w in ("start", "end")))
+        windows = [json.loads((self.tmp / "jobs" / n / "gpu.json").read_text())["window"] for n in ("hold", "e1", "e2")]
+        self.assertEqual([w["count"] for w in windows], [1, 2, 3])
+        self.assertEqual(len({w["start"] for w in windows}), 1)
+        self.assertEqual(windows[1]["jumped"], ["s1", "f1"])
+        self.assertIn("admitted ahead of s1, f1", pathlib.Path(self.state("e1")["log"]).read_text())
+        report = json.loads(self.run_tool("report", "--json").stdout)["classes"]["exclusive"]
+        self.assertEqual((report["windows"], report["windowed_jobs"], report["largest_window"],
+                          report["window_jumps"]), (1, 3, 3, 2))
+        self.assertIn("timing windows 1 (3 jobs", self.run_tool("report").stdout)
+
+    def test_a_timing_window_is_bounded_by_its_job_cap(self):
+        self.env["LLMP_JOBS_WINDOW_JOBS"] = "2"
+        order = [("s1", "--shared"), ("e1", "--gpu"), ("e2", "--gpu")]
+        release = self.window_jobs(*order)
+        release.touch()
+        for name, _ in order:
+            self.assertEqual(self.wait(name, timeout=60)[0].returncode, 0, name)
+        # hold and e1 fill the window; s1 runs before e2, which opens the next.
+        self.assertEqual(self.marks(), ["e1-start", "e1-end", "s1-start", "s1-end", "e2-start", "e2-end"])
+        self.assertEqual(json.loads((self.tmp / "jobs" / "e2" / "gpu.json").read_text())["window"]["count"], 1)
+
+    def test_a_timing_window_is_bounded_by_its_age(self):
+        self.env["LLMP_JOBS_WINDOW_SECONDS"] = "1"
+        order = [("s1", "--shared"), ("e1", "--gpu")]
+        release = self.window_jobs(*order)
+        time.sleep(1.5)
+        release.touch()
+        for name, _ in order:
+            self.assertEqual(self.wait(name, timeout=60)[0].returncode, 0, name)
+        self.assertEqual(self.marks(), ["s1-start", "s1-end", "e1-start", "e1-end"])
+
+    def test_window_state_closes_after_its_gap_or_once_other_work_was_admitted(self):
+        tool = runpy.run_path(str(TOOL))
+        root = self.tmp / "jobs"
+        root.mkdir()
+        now = time.time()
+        (root / "e").mkdir()
+        write_atomic(root / ".window.json", {"name": "e", "acquired": now - 100, "start": now - 100, "count": 1})
+        write_atomic(root / "e" / "final.json", {"state": "done", "end": now - 10})
+        self.assertIsNotNone(tool["window_state"](root, [], now))
+        self.assertIsNone(tool["window_state"](root, [], now + 60))  # past WINDOW_GAP
+        shared = {"name": "s", "class": "shared", "state": "running", "admitted": now - 5}
+        self.assertIsNone(tool["window_state"](root, [shared], now))
+        self.assertIsNotNone(tool["window_state"](root, [dict(shared, admitted=now - 200)], now))
+        write_atomic(root / ".window.json", {"name": "e", "acquired": now - 100, "start": now - 100, "count": 1,
+                                             "closed": now - 5})
+        self.assertIsNone(tool["window_state"](root, [], now))  # a shared job ran and ended since
+        write_atomic(root / ".window.json", {"name": "e", "acquired": now - 100, "start": now - 100, "count": 1})
+        # A candidate needs shared or functional work ahead of it, protocol 3 and room in the window.
+        window = tool["window_state"](root, [], now)
+        waiting = [{"name": "s", "class": "shared", "state": "running", "ticket": 5},
+                   {"name": "x", "class": "exclusive", "state": "running", "ticket": 6, "protocol": 3}]
+        self.assertEqual(tool["window_candidate"](waiting, window, now)[0]["name"], "x")
+        self.assertIsNone(tool["window_candidate"](waiting[1:], window, now)[0])
+        old = [waiting[0], dict(waiting[1], protocol=2)]
+        self.assertIsNone(tool["window_candidate"](old, window, now)[0])
+        self.assertIsNone(tool["window_candidate"](waiting, dict(window, count=4), now)[0])
+
+    # ------------------------------------------------------------ sjtune review
+
+    def test_concurrent_writers_of_one_record_never_fail(self):
+        # Two shared jobs admitted together each close .window.json: a shared temporary name let one
+        # writer move or truncate the other's, and its os.replace failed (a supervisor error).
+        target = self.tmp / "shared.json"
+        code = ("import pathlib, runpy, sys; t = runpy.run_path(sys.argv[1]); p = pathlib.Path(sys.argv[2])\n"
+                "for i in range(400): t['write_json'](p, {'i': i, 'pad': 'x' * 4096})")
+        procs = [subprocess.Popen([sys.executable, "-B", "-c", code, str(TOOL), str(target)],
+                                  stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        for proc in procs:
+            _, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(target.read_text())["i"], 399)
+
+    def test_recorded_peak_distrusts_partial_and_failed_only_runs(self):
+        tool = runpy.run_path(str(TOOL))
+        g = 1 << 30
+        t = time.time() - 3600
+        run = {"class": "functional", "admitted": t, "end": t + 300, "state": "done"}
+        key = tool["mem_key"](["docker-ref"], None)
+        # A run that started containers: its session's 1G is not its peak; the host's 70G is (under --mem).
+        self.history(dict(run, name="r-1", mem_key=key, mem=90 * g, mem_given=False, host_peak_used=70 * g,
+                          job_peak_partial="the job ran docker containers (sessions' own 1.0G)"))
+        self.assertEqual(tool["recorded_peak"](self.tmp / "jobs", key, "r-1", "functional")[0], 70 * g)
+        # An old row's host peak is capped at the --mem it was held to.
+        old = tool["mem_key"](["old"], None)
+        self.history(dict(run, name="o-1", mem_key=old, mem=20 * g, host_peak_used=100 * g))
+        self.assertEqual(tool["recorded_peak"](self.tmp / "jobs", old, "o-1", "functional")[0], 20 * g)
+        # Failed runs alone (perhaps early) are not enough; with a done run they count.
+        early = tool["mem_key"](["early"], None)
+        self.history(dict(run, name="f-1", mem_key=early, state="failed", job_peak=1 * g))
+        self.assertIsNone(tool["recorded_peak"](self.tmp / "jobs", early, "zz-1", "functional")[0])
+        self.history(dict(run, name="f-2", mem_key=early, job_peak=3 * g))
+        self.assertEqual(tool["recorded_peak"](self.tmp / "jobs", early, "zz-1", "functional")[0], 3 * g)
+        # A class default never exceeds the host less its headroom (a smaller host does not refuse).
+        self.set_memory(total_gib=32, available_gib=30)
+        self.assertEqual(tool["default_mem"](self.tmp / "jobs", "none", "n-1", "functional")[0], 24 * g)
+
+    def test_gpu_memory_unknown_when_nvidia_smi_gives_no_number(self):
+        tool = runpy.run_path(str(TOOL))
+        fake = self.tmp / "smi"
+        fake.mkdir()
+        (fake / "nvidia-smi").write_text(f"#!/bin/sh\necho '{os.getpid()}, [N/A]'\n")
+        (fake / "nvidia-smi").chmod(0o755)
+        with unittest.mock.patch.dict(os.environ, {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}):
+            self.assertIsNone(tool["gpu_memory"]({os.getpid()}))
+            (fake / "nvidia-smi").write_text(f"#!/bin/sh\necho '{os.getpid()}, 512'\necho '1, [N/A]'\n")
+            self.assertEqual(tool["gpu_memory"]({os.getpid()}), 512 << 20)
+            (fake / "nvidia-smi").write_text("#!/bin/sh\nexit 9\n")
+            self.assertIsNone(tool["gpu_memory"]({os.getpid()}))
+
+    def test_a_job_running_containers_records_a_partial_peak(self):
+        fake = self.tmp / "bin" / "docker"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        self.start("ref", "--gpu-functional", "--mem", "2G", "--timeout", "60", "--", "bash", "-c",
+                   "docker run --rm image true; sleep 1")
+        self.assertEqual(self.wait("ref")[0].returncode, 0)
+        final = json.loads((self.tmp / "jobs" / "ref" / "final.json").read_text())
+        self.assertNotIn("job_peak", final)
+        self.assertIn("docker containers", final["job_peak_partial"])
+
+    def test_queue_cap_counts_fresh_jobs_behind_a_waiting_one_and_skips_no_wait(self):
+        self.env.pop("LLMP_JOBS_QUEUE_CAP")
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        self.start("q1", "--shared", "--", "true")
+        self.wait_for(lambda: self.state("q1").get("gpu_waiting"))
+        # q2 is younger than QUEUE_GRACE and its supervisor may not have tried yet, but it waits behind q1.
+        self.start("q2", "--shared", "--", "true")
+        refused = self.run_tool("start", "--name", "q3", "--shared", "--", "true")
+        self.assertEqual(refused.returncode, 5, refused.stderr)
+        # --no-wait never waits: refused for the held GPU, not for the cap.
+        nowait = self.run_tool("start", "--name", "q4", "--shared", "--no-wait", "--", "true")
+        self.assertEqual(nowait.returncode, 1, nowait.stderr)
+        self.assertIn("not started (--no-wait)", nowait.stderr)
+        release.touch()
+        for name in ("hold", "q1", "q2"):
+            self.assertEqual(self.wait(name)[0].returncode, 0, name)
 
 
 class BackfillSimulationTest(unittest.TestCase):

@@ -1706,6 +1706,13 @@ class DeviceBuffers {
     void* pointer = nullptr;
     EXPECT_EQ(cudaMalloc(&pointer, bytes), cudaSuccess);
     EXPECT_EQ(cudaMemset(pointer, fill, bytes), cudaSuccess);
+    // cudaMemset is asynchronous to the host and queued on the legacy
+    // stream, which never orders against the provider's non-blocking
+    // streams: without this wait a 0xFF lock fill can land after the
+    // launch context's zeroing, and the GEMM's split-K barrier then spins
+    // forever on a slot that never reads its stage (RE-089; seen when
+    // another process's GPU work delayed the fill).
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     pointers_.push_back(pointer);
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
   }
@@ -1714,6 +1721,9 @@ class DeviceBuffers {
     EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(address), bytes.data(), bytes.size(),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    // A pageable upload may return before its DMA lands; the kernels read
+    // it from a non-blocking stream.
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     return address;
   }
 

@@ -305,7 +305,9 @@ def start_job(job: Job, args, ctest_args: list[str]) -> None:
     listing = f".cache/llmp/models-split/{job.name}.txt"
     ssh(job.host, f'mkdir -p "$HOME"/.cache/llmp/models-split && rm -f "$HOME"/{junit_path(job.name)} && '
                   f'cat > "$HOME"/{listing} <<\'EOF\'\n' + "\n".join(job.tests) + "\nEOF")
-    test = (f"~/.local/bin/mise run test -- {PRESET} --locked -- --tests-from-file \"$HOME\"/{listing} "
+    # Each CTest test here is one `models` suite, which loads its checkpoint: a longer per-test
+    # timeout than spark-job's default 900 s (RE-089), still far below the job's.
+    test = (f"LLMP_CTEST_TIMEOUT=2400 ~/.local/bin/mise run test -- {PRESET} --locked -- --tests-from-file \"$HOME\"/{listing} "
             f"--output-junit \"$HOME\"/{junit_path(job.name)} {shlex.join(ctest_args)}").strip()
     timeout = args.timeout or share_timeout(job.expected)
     # -C names the tree; each job is its own owner under it (spark-job admits one waiting ticket per owner,

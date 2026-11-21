@@ -267,6 +267,23 @@ def split_ctest_args(argv: list[str]) -> tuple[list[str], list[str]]:
     return argv, []
 
 
+def with_test_timeout(args: list[str]) -> list[str]:
+    """Prepends `--timeout $LLMP_CTEST_TIMEOUT` (spark-job sets it for every step) unless the
+    caller gives its own --timeout: one hung test fails after it instead of holding the job
+    (RE-089). Tests with a TIMEOUT property keep theirs."""
+    value = os.environ.get("LLMP_CTEST_TIMEOUT", "").strip()
+    head = args[:args.index("--")] if "--" in args else args
+    if not value or any(a == "--timeout" or a.startswith("--timeout=") for a in head):
+        return args
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise SdkError(f"LLMP_CTEST_TIMEOUT={value!r} is not a number of seconds")
+    if not seconds > 0 or seconds != seconds or seconds == float("inf"):
+        raise SdkError(f"LLMP_CTEST_TIMEOUT={value!r} is not a number of seconds above 0")
+    return ["--timeout", f"{seconds:g}", *args]
+
+
 def run_ctest(sdk: sdklib.Sdk, preset: str, parallel: int, args: list[str], env: dict) -> None:
     """Caller label exclusions narrow the preset's selection, never weaken it.
 
@@ -276,6 +293,7 @@ def run_ctest(sdk: sdklib.Sdk, preset: str, parallel: int, args: list[str], env:
     separately while leaving the preset's original restrictions intact.
     """
     ctest = sdk.root / "bin" / "ctest"
+    args = with_test_timeout(args)
     labels, files, remaining, selection = [], [], [], []
     tail = []
     index = 0

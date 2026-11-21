@@ -429,7 +429,12 @@ evicted past it. A fresh worktree, a second worktree of the same commit or
 a commit with a small change compiles only what no tree on the host has
 compiled before: on `spark-b` a fresh worktree's full spark-native build
 took 52 s warm against 431 s cold
-([numbers](experiments/tools3a-build-cache/README.md)).
+([numbers](experiments/tools3a-build-cache/README.md)). On the workstation
+(slice sjtune, 2026-11-21, a second worktree at main's commit, under
+`hostlock shared` beside other work): the `cpu` preset took 795 s with
+`CCACHE_DISABLE=1` and 139 s warm (97% hits); `native` took 1,386 s warm
+(89% hits; the misses are CUDA objects no tree had built, and linking the
+static test executables dominates the rest).
 
 What makes a hit safe and path-independent is in
 [sdk.cmake](../cmake/toolchains/sdk.cmake). The key covers the compilers'
@@ -513,7 +518,7 @@ when it merges.
 
 Every Spark build, test, lint or measurement job runs through the installed
 `~/.local/bin/spark-job start` with `--gpu` (exclusive), `--gpu-functional
---mem SIZE` or `--shared`, then is waited on with the same installed tool. Detached runs longer than
+[--mem SIZE]` or `--shared`, then is waited on with the same installed tool. Detached runs longer than
 a minute also use it. Use the installed
 supervisor, not a source tree's `tools/spark-job`. Its supervisor records
 how every job ended (exit code, signal, timeout, kill) and `status` reports
@@ -571,8 +576,10 @@ not a second time from the internet.
     time: lags in milliseconds, cores busy), and anything else whose
     result depends on having the host to itself. An exclusive job runs
     alone.
-  - `--gpu-functional --mem SIZE`: functional GPU work whose result does
-    not depend on timing and whose peak memory was measured below SIZE.
+  - `--gpu-functional [--mem SIZE]`: functional GPU work whose result does
+    not depend on timing and whose peak memory was measured below SIZE
+    (without `--mem`, the recorded peak; see "Reservations from recorded
+    peaks" below).
     `models` groups above 80 GiB (label `models-large`: DeepSeek, Qwen3.8,
     and any group not yet measured) stay `--gpu`; the other groups are
     `--gpu-functional` with their measured peak ([Model tests](#model-tests)). SIZE is the job's peak memory
@@ -613,6 +620,62 @@ not a second time from the internet.
   for work that loads neither the CPU nor the GPU. (Until the tools3b
   `spark-job` is installed on a host, its installed tool has no
   `--gpu-functional`; run `models` tests as `--gpu` there.)
+- **Reservations from recorded peaks, timing windows, the queue cap and
+  timeouts** (slice sjtune, owner 2026-11-21, after 48 hours in which work
+  waited 84% (`spark`) and 68% (`spark-b`) of the time, exclusive jobs held
+  42-47% in 100-133 short jobs that each drained the host, and functional
+  jobs used 6-12% of 48-80G `--mem` guesses).
+  - *`--mem` defaults from the recorded peak.* Omit `--mem` for `--shared`
+    and `--gpu-functional` jobs that ran before: `start` reserves the
+    largest peak of the last five runs of the same command or steps (by
+    content, so one steps file matches across worktrees; else the same name
+    up to a trailing number) times 1.3, at least 4G, else 16G (shared) or 48G
+    (functional; `$LLMP_JOBS_FUNCTIONAL_MEM`). A run's peak is its own: each
+    step's resident memory plus its processes' GPU memory (nvidia-smi every
+    15 s; never sampled in an exclusive job), recorded as `job_peak`. A run
+    that started docker containers (their memory is outside its session), or
+    whose GPU memory nvidia-smi did not give, records `job_peak_partial`
+    instead; it and older records give the host's peak use while the job ran,
+    capped at the run's enforced `--mem`. Runs that all failed are not enough
+    to default from. A defaulted
+    reservation is declared, not enforced (no `MemoryMax=`), so a low
+    estimate never kills a step, and admission still counts the host's real
+    use. `start` says what it reserved and why. A given `--mem` above 3x the
+    recorded peak warns and is recorded; give one only for work that grew.
+  - *Timing windows.* Fold a slice's timing arms into one `--gpu` job. Beyond
+    that, once an exclusive job holds the GPU, the next waiting exclusive job
+    (the first in arrival order) is admitted when it ends, ahead of the shared
+    and functional jobs waiting before it, so the host drains once per window
+    rather than once per job. A window holds at most 4 exclusive jobs and
+    admits none once 30 minutes have passed since it began
+    (`$LLMP_JOBS_WINDOW_JOBS`, `$LLMP_JOBS_WINDOW_SECONDS`; 0 jobs turns windows
+    off): so shared or functional work waits behind a window at most until its
+    start plus 30 minutes plus the last admitted exclusive job's `--timeout` and
+    `--grace`. A window stays open 60 s after its last job ends, for the next
+    to take the GPU, and closes as soon as a shared or functional job is
+    admitted. Exclusive jobs keep their order among themselves; `busy` shows
+    an open window, and the record (`gpu.json` `window`) its count. Jobs started
+    by an older `spark-job` take no part.
+  - *Queue cap.* At most 2 jobs per owner and working directory (`-C`, else
+    the current one) wait on a host; a third `start` refuses with exit code 5
+    and says which wait. Fold the work into one job's `--steps`, or start the
+    next once one runs. A `--no-wait` start is never capped (it never
+    waits). `--allow-queue` passes the cap, for the orchestrator
+    only (`tools/models-split` gives each of its jobs its own owner). The older
+    rule stays: one waiting `--gpu` or `--gpu-functional` job per owner (exit
+    code 4).
+  - *Timeouts.* `--timeout` counts from the job's admission (its first step's
+    start), never from submission; `--queue-timeout S` bounds the wait (the job
+    ends `timed-out` without running). `spark-job wait --timeout` only bounds
+    the caller's wait.
+  - *Per-test CTest timeout* (RE-089: one hung test held a shared slot about
+    50 minutes). Every step sees `$LLMP_CTEST_TIMEOUT`, 900 s, or 2400 s for a
+    step that runs `-L models` or `test:models` (`--test-timeout S` sets
+    another; a caller's own value wins), and `tools/build test` passes it to
+    ctest as `--timeout` unless the ctest arguments give one. A test with a
+    `TIMEOUT` property keeps its own. So a hung test fails after 15 minutes
+    and the job moves on; a `models` suite that legitimately needs longer sets
+    `TIMEOUT` in CMake. `tools/models-split` runs its suites with 2400 s.
 - **Start** with an explicit timeout (the process group gets SIGTERM, then
   SIGKILL): 600 seconds by default. A longer timeout is fine whenever
   splitting would repeat work (reloading a model, re-prefilling a long
@@ -719,7 +782,7 @@ not a second time from the internet.
   shared slot" in `status` and `busy`, with its ticket and place in the
   queue, logs what it waits for, then starts by itself; a waiting job whose
   supervisor died drops out of the queue; its `--timeout` counts from its
-  admission, and `--no-wait` refuses at once instead (also when any job
+  admission (`--queue-timeout` bounds the wait), and `--no-wait` refuses at once instead (also when any job
   already waits and the job cannot be backfilled). Checking `busy` first is not enough on its own,
   since two agents can both see the host free. A queue is a `--steps`
   file, one command per line; a failed step is recorded and the queue

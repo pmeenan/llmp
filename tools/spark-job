@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runs long work detached on a Spark, under a supervisor that always records how it ended.
 
-    spark-job start --name N [--timeout S] [--gpu | --shared [--mem SIZE] | --gpu-functional --mem SIZE]
-                    [--no-wait] [--keep-cache] [-C DIR] -- CMD [ARGS...]
+    spark-job start --name N [--timeout S] [--queue-timeout S] [--gpu | --shared | --gpu-functional]
+                    [--mem SIZE] [--test-timeout S] [--allow-queue] [--no-wait] [--keep-cache] [-C DIR]
+                    -- CMD [ARGS...]
     spark-job start --name N --steps FILE [--step-timeout S] [--stop-on-fail] ...
     spark-job status [NAME] [--json]      running, done, failed, timed-out, killed or lost
     spark-job wait NAME [--timeout S]     blocks until a final state; 0 only for success
@@ -50,7 +51,7 @@ gate runs, profiles, `timing` tests) runs alone: it waits until no other
 job of any class runs. Shared jobs (--shared: builds, lint, CPU and other
 light tests) run up to $LLMP_JOBS_SHARED at a time (default 6), never
 beside an exclusive job, and only while their expected cores fit (below).
-Functional GPU jobs (--gpu-functional --mem SIZE:
+Functional GPU jobs (--gpu-functional [--mem SIZE]:
 `models` tests and other functional GPU work that needs memory, not a
 quiet host) never run beside an exclusive job, and run beside shared jobs
 and each other, without a slot, while their memory fits. A job given none
@@ -167,6 +168,53 @@ waits, backfills, exclusive time spent on builds, staging or `models` test
 steps, and functional reservations against measured peaks. `start --gpu`
 warns of steps that look like builds, staging or imports.
 
+Reservations from recorded peaks, timing windows, the queue cap and timeouts
+(slice sjtune, owner 2026-11-21: work waited 68-84% of two days while
+functional jobs used 6-12% of their --mem guesses and exclusive jobs drained
+the host one at a time).
+  - --mem omitted: a shared or functional job reserves the recorded peak of
+    the latest MEM_SAMPLES runs of the same command or steps (mem_key; else
+    the same class and name up to a trailing number) times MEM_FACTOR, at
+    least MEM_FLOOR, else 16G shared / 48G functional ($LLMP_JOBS_SHARED_MEM,
+    $LLMP_JOBS_FUNCTIONAL_MEM). A run's peak is its own (`job_peak`: the
+    resident memory of each step's session plus those processes' GPU memory
+    from nvidia-smi, sampled while it runs), or for older records and runs
+    whose own peak may miss memory (docker containers, GPU memory nvidia-smi
+    did not give: `job_peak_partial`) the host's peak use while it ran,
+    capped at the run's enforced --mem; runs that all failed are not enough.
+    A defaulted reservation is declared, not enforced
+    (no MemoryMax), so a low estimate never kills a step; admission still
+    counts the host's real use. A given --mem over MEM_WARN_RATIO times the
+    recorded peak warns and is recorded (`mem_warning`). Admission uses the
+    reservation either way.
+  - Timing windows: once an exclusive job holds the GPU, the next waiting
+    exclusive job (the first in arrival order) is admitted when it ends,
+    ahead of the shared and functional jobs waiting before it, so the host
+    does not drain and refill between timing jobs (window_state,
+    window_candidate). .window.json names the last exclusive job admitted
+    and its window's start and count; the window stays open while that job
+    runs and WINDOW_GAP seconds after it ends, unless a shared or functional
+    job was admitted after it. Bound: a window admits at most WINDOW_JOBS
+    exclusive jobs and none once WINDOW_SECONDS have passed since it began
+    ($LLMP_JOBS_WINDOW_JOBS, $LLMP_JOBS_WINDOW_SECONDS; 0 jobs turns windows
+    off), so work waiting behind a window waits at most until its start plus
+    WINDOW_SECONDS plus the last admitted job's --timeout, --grace and
+    teardown. Exclusive jobs keep their order among themselves, and nothing
+    else changes arrival order.
+  - Queue cap: `start` refuses (rc QUEUE_EXIT) a classed job while QUEUE_CAP
+    jobs of the same owner and directory (-C, else the current one) wait
+    here (a --no-wait start never waits, so is never capped); --allow-queue
+    passes it (the orchestrator only). A just started
+    job counts once its supervisor has tried its admission or QUEUE_GRACE
+    has passed. $LLMP_JOBS_QUEUE_CAP sets another cap (0: none).
+  - --timeout counts from admission, never from submission; --queue-timeout
+    bounds the wait (timed-out, nothing ran). `wait --timeout` only bounds
+    the caller's wait.
+  - Steps see $LLMP_CTEST_TIMEOUT (CTEST_TIMEOUT, CTEST_MODELS_TIMEOUT for a
+    step running `models` tests, or --test-timeout), which tools/build passes
+    to ctest as --timeout, so one hung test fails instead of holding the job
+    (RE-089).
+
 A waiting job holds no lock, except that the exclusive job at
 the head of the queue holds .gate.lock, which shared jobs pass through
 (a backfilled job does not: the head holds it): copies of this tool from
@@ -221,6 +269,7 @@ import stat
 import subprocess
 import time
 
+GIB = 1 << 30
 FINAL_STATES = ("done", "failed", "timed-out", "killed")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 POLL = 0.2  # the supervisor's poll of its child, seconds
@@ -232,7 +281,6 @@ SHARED_DEFAULT = 6  # at most this many shared jobs per host unless $LLMP_JOBS_S
 BUSY_EXIT = 1  # `busy`: an exclusive job runs, waits or survives, or unattributed GPU work runs
 SHARED_EXIT = 3  # `busy`: only shared or functional jobs run or wait
 OWNER_EXIT = 4  # `start`: the owner already has a waiting exclusive job here
-GIB = 1 << 30
 SHARED_MEM_DEFAULT = 16 * GIB  # a shared job's reservation unless --mem or $LLMP_JOBS_SHARED_MEM says otherwise
 HEADROOM_DEFAULT = 8 * GIB  # kept free beyond every reservation unless $LLMP_JOBS_MEM_HEADROOM says otherwise
 GRACE_DEFAULT = 10.0  # seconds between SIGTERM and SIGKILL unless --grace says otherwise
@@ -244,7 +292,22 @@ EXPECT_PAD = 120.0  # seconds
 CPU_OVERCOMMIT = 2.0  # shared and functional jobs' expected cores may add up to this many times the host's
 CORES_FLOOR = 2.0  # the fewest expected cores a measured shared job counts
 SAMPLE_EVERY = 5.0  # how often a supervisor samples the host's memory and CPU use, seconds
-PROTOCOL = 2  # job.json's `protocol`: 2 knows expected lengths, backfill deadlines and CPU budgets
+PROTOCOL = 3  # job.json's `protocol`: 2 knows expected lengths, backfill deadlines and CPU budgets; 3 timing windows
+DEADLINE_PROTOCOL = 2  # the first protocol whose supervisors stop an expected-length backfill at its deadline
+MEM_FACTOR = 1.3  # a job without --mem reserves its kind's recorded peak times this (slice sjtune, owner 2026-11-21)
+MEM_FLOOR = 4 * GIB  # and at least this
+FUNCTIONAL_MEM_DEFAULT = 48 * GIB  # a functional job without --mem or a recorded peak, unless $LLMP_JOBS_FUNCTIONAL_MEM
+MEM_WARN_RATIO = 3.0  # `start` warns of a --mem above this many times the recorded peak
+MEM_SAMPLES = 5  # the latest finished runs a recorded peak looks at
+GPU_SAMPLE_EVERY = 15.0  # how often a shared or functional job's own GPU memory is read from nvidia-smi, seconds
+WINDOW_JOBS = 4  # a timing window admits at most this many exclusive jobs back to back ($LLMP_JOBS_WINDOW_JOBS; 0 off)
+WINDOW_SECONDS = 1800.0  # and continues only while it began less than this long ago ($LLMP_JOBS_WINDOW_SECONDS)
+WINDOW_GAP = 60.0  # an ended exclusive job keeps its window open this long for the next one to take the GPU, seconds
+QUEUE_CAP = 2  # waiting jobs per owner and working directory per host, unless start --allow-queue
+QUEUE_EXIT = 5  # `start`: that owner and directory already have QUEUE_CAP waiting jobs here
+QUEUE_GRACE = 3.0  # a job younger than this whose supervisor has not tried its admission yet does not count, seconds
+CTEST_TIMEOUT = 900  # per-test CTest timeout a step sees as $LLMP_CTEST_TIMEOUT (tools/build passes it as --timeout)
+CTEST_MODELS_TIMEOUT = 2400  # the same for a step that runs `models` tests
 HISTORY_DAYS = 14.0  # how long .history.jsonl keeps a finished job's line
 MODELS_STEP_RE = re.compile(r"-L\s*['\"]?models\b")
 # Steps that hold an exclusive window without needing it (build, prepare, stage, import, copies).
@@ -333,12 +396,14 @@ def job_history(root: pathlib.Path) -> list[dict]:
 
 def history_row(job: dict, gpu: dict, final: dict, steps: list | None = None) -> dict:
     row = {k: job.get(k) for k in ("name", "class", "ticket", "start", "timeout", "mem", "expected",
-                                    "expected_cores")}
+                                    "expected_cores", "mem_key", "mem_given", "mem_default", "mem_warning")}
     row.update({k: final.get(k) for k in ("state", "end", "cpu_seconds", "host_peak_used", "host_cpu_peak",
-                                          "reason")})
+                                          "job_peak", "job_peak_partial", "reason")})
     row["class"] = job_class(job)
     row["admitted"] = gpu.get("acquired")
     row["backfill"] = bool(gpu.get("backfill"))
+    if isinstance(gpu.get("window"), dict):  # an exclusive job's timing window (protocol 3)
+        row["window"] = {k: gpu["window"].get(k) for k in ("start", "count", "jumped")}
     if steps and row["class"] == "exclusive":  # time spent on preparation inside the exclusive window
         row["prep_seconds"] = round(sum((s.get("end") or 0) - (s.get("start") or 0) for s in steps
                                         if s.get("start") and s.get("end") and PREP_STEP_RE.search(s["cmd"])), 3)
@@ -382,6 +447,66 @@ def estimate(root: pathlib.Path, name: str, cls: str | None, timeout: float | No
         least = CORES_FLOOR if cls == "shared" else 0.0
         out["expected_cores"] = round(min(float(cpu_count()), max(least, max(cores) * EXPECT_FACTOR)), 2)
     return out
+
+
+def mem_key(command: list[str] | None, steps: list[str] | None) -> str:
+    """What a recorded peak is matched by: the job's command or its steps (not their file's path, so
+    one steps file in two worktrees matches), hashed."""
+    import hashlib
+    body = json.dumps({"command": command} if command else {"steps": steps}, separators=(",", ":"))
+    return hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+def recorded_peak(root: pathlib.Path, key: str, name: str, cls: str) -> tuple[int | None, str]:
+    """The largest memory peak of the latest MEM_SAMPLES finished runs of the same command or steps
+    (mem_key; else, of the same class, the same name up to a trailing number), and where it came from.
+
+    A run's peak is its own (`job_peak`: its processes' resident memory plus their GPU memory, both
+    sampled), else, for a run from before protocol 3, the host's peak use while it ran
+    (`host_peak_used`, an upper bound on its own), or for a run that may have used memory outside its
+    session (`job_peak_partial`: docker containers, or GPU memory nvidia-smi did not give); that
+    host peak is capped at the run's enforced --mem (a row from before protocol 3: its --mem or the
+    old 16G shared default, what it reserved then). Killed runs and runs shorter than a sample are left
+    out; a failed or timed-out run counts, since its peak was real, but runs that all failed (perhaps
+    early, before their work loaded) are not enough on their own."""
+    def number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+    def host(r: dict) -> float:
+        if r.get("mem_given", True) and number(r.get("mem")):
+            return min(r["host_peak_used"], r["mem"])
+        return r["host_peak_used"]
+
+    rows = [r for r in job_history(root) if r.get("state") in ("done", "failed", "timed-out")
+            and r.get("class") in ("shared", "functional") and (number(r.get("job_peak")) or number(r.get("host_peak_used")))
+            and number(r.get("admitted")) and number(r.get("end")) and r["end"] - r["admitted"] >= 2 * SAMPLE_EVERY]
+    for match, what in ((lambda r: r.get("mem_key") == key, "the same command or steps"),
+                        (lambda r: r.get("class") == cls and history_key(str(r.get("name") or "")) == history_key(name),
+                         f"{history_key(name)}*")):
+        runs = [r for r in rows if match(r)][-MEM_SAMPLES:]
+        if runs and any(r["state"] != "failed" for r in runs):
+            own = [r["job_peak"] for r in runs if number(r.get("job_peak"))]
+            own += [host(r) for r in runs if r.get("job_peak_partial") and number(r.get("host_peak_used"))]
+            peak = max(own) if own else max(host(r) for r in runs)
+            kind = "own peak" if own else "host peak while it ran"
+            return int(peak), f"{len(runs)} run(s) of {what}: {kind} {size_text(peak)}"
+    return None, "no recorded run"
+
+
+def default_mem(root: pathlib.Path, key: str, name: str, cls: str) -> tuple[int, str]:
+    """A shared or functional job's reservation without --mem: its recorded peak times MEM_FACTOR, at
+    least MEM_FLOOR and within the host less its headroom; without a recorded run, the class default
+    ($LLMP_JOBS_SHARED_MEM, 16G; $LLMP_JOBS_FUNCTIONAL_MEM, 48G)."""
+    peak, why = recorded_peak(root, key, name, cls)
+    total, _ = meminfo()
+    cap = max(GIB, total - env_size("LLMP_JOBS_MEM_HEADROOM", HEADROOM_DEFAULT))
+    if peak is None:  # within the host too: an omitted --mem never makes `start` refuse a smaller host
+        if cls == "functional":
+            return min(cap, env_size("LLMP_JOBS_FUNCTIONAL_MEM", FUNCTIONAL_MEM_DEFAULT)), \
+                "the functional default (no recorded run)"
+        return min(cap, env_size("LLMP_JOBS_SHARED_MEM", SHARED_MEM_DEFAULT)), "the shared default (no recorded run)"
+    mem = -(-max(MEM_FLOOR, int(peak * MEM_FACTOR)) // GIB) * GIB  # whole GiB, rounded up
+    return min(cap, mem), f"{why} x {MEM_FACTOR:g}"
 
 
 def parse_size(text: str) -> int | None:
@@ -770,7 +895,7 @@ def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float,
     if bound is None:
         return None, why
     old = [i["name"] for i in infos + [me] if i is me or is_waiting(i)
-           if job_class(i) in ("shared", "functional") and (i.get("protocol") or 1) < PROTOCOL]
+           if job_class(i) in ("shared", "functional") and (i.get("protocol") or 1) < DEADLINE_PROTOCOL]
     by_expected = overrun() > 0 and not old
 
     def fits(job: dict) -> tuple[str | None, float | None]:
@@ -944,6 +1069,85 @@ def next_ticket(root: pathlib.Path) -> int:
     return ticket
 
 
+def queue_cap() -> int:
+    """QUEUE_CAP, or $LLMP_JOBS_QUEUE_CAP (0 turns the cap off)."""
+    value = os.environ.get("LLMP_JOBS_QUEUE_CAP")
+    return int(value) if value and value.isdigit() else QUEUE_CAP
+
+
+def window_path(root: pathlib.Path) -> pathlib.Path:
+    return root / ".window.json"
+
+
+def window_limits() -> tuple[int, float]:
+    """(WINDOW_JOBS, WINDOW_SECONDS), or $LLMP_JOBS_WINDOW_JOBS / $LLMP_JOBS_WINDOW_SECONDS; 0 jobs turns windows off."""
+    def read(name: str, default: float) -> float:
+        try:
+            value = float(os.environ.get(name, default))
+        except ValueError:
+            return default
+        return value if math.isfinite(value) and value >= 0 else default
+    return int(read("LLMP_JOBS_WINDOW_JOBS", WINDOW_JOBS)), read("LLMP_JOBS_WINDOW_SECONDS", WINDOW_SECONDS)
+
+
+def window_state(root: pathlib.Path, infos: list[dict], at: float | None = None) -> dict | None:
+    """The open timing window, or None (owner, 2026-11-21: queued exclusive jobs run back to back).
+
+    .window.json names the exclusive job admitted last, with its window's start and how many
+    exclusive jobs it has admitted. It is open while that job runs, and for WINDOW_GAP seconds after
+    it ended, so the next exclusive job can take the GPU, unless a shared or functional job was
+    admitted after it (its supervisor marks the file `closed`; a running one is also seen here) (that is, the host drained to other work: a new window starts at the next
+    exclusive admission). `infos` are the unfinished jobs."""
+    window = read_json(window_path(root))
+    at = time.time() if at is None else at
+    if not window or not isinstance(window.get("acquired"), (int, float)) or not window.get("name") \
+            or window.get("closed"):
+        return None
+    if any(job_class(i) in ("shared", "functional") and isinstance(i.get("admitted"), (int, float))
+           and i["admitted"] > window["acquired"] and i["state"] in ("running", "lost") for i in infos):
+        return None
+    last = next((i for i in infos if i["name"] == window["name"]), None)
+    if last is not None and last["state"] == "running" and last.get("admitted") == window["acquired"]:
+        return window
+    final = read_json(root / str(window["name"]) / "final.json") if NAME_RE.fullmatch(str(window["name"])) else None
+    ended = (final or {}).get("end")
+    if last is None and isinstance(ended, (int, float)) and 0 <= at - ended <= WINDOW_GAP:
+        return window
+    return None
+
+
+def window_candidate(infos: list[dict], window: dict | None, at: float | None = None) -> tuple[dict | None, str]:
+    """The exclusive job the open window admits next ahead of the shared and functional jobs waiting
+    before it, or None and why not.
+
+    It is the first waiting exclusive job in arrival order (exclusive jobs keep their order), with
+    a ticket and a supervisor that knows windows (protocol 3), and only while the window holds fewer
+    than its job cap and began less than its seconds cap ago (window_limits): so a shared or
+    functional job waiting behind a window waits at most until the window's start plus the seconds
+    cap plus the last exclusive job's --timeout, --grace and teardown, or WINDOW_JOBS exclusive jobs.
+    None too when no shared or functional job waits ahead of it (plain arrival order admits it)."""
+    if not window:
+        return None, "no timing window is open"
+    at = time.time() if at is None else at
+    jobs, seconds = window_limits()
+    waiting = in_queue_order(i for i in infos if is_waiting(i))
+    head = next((i for i in waiting if job_class(i) == "exclusive"), None)
+    if head is None:
+        return None, "no exclusive job waits"
+    if head is waiting[0]:
+        return None, f"{head['name']} is the head of the queue"
+    if head.get("ticket") is None or (head.get("protocol") or 1) < 3:
+        return None, f"{head['name']} waits under an older protocol"
+    count = int(window.get("count") or 1)
+    if count >= jobs:
+        return None, f"the timing window holds {count} exclusive job(s), its cap"
+    if at - float(window.get("start") or window["acquired"]) >= seconds:
+        return None, (f"the timing window began {span(at - float(window.get('start') or window['acquired']))} ago, "
+                      f"its cap {span(seconds)}")
+    return head, f"timing window {count + 1}/{jobs}: {head['name']} takes the GPU next, ahead of " \
+                 f"{', '.join(i['name'] for i in waiting if precedes(i, head))}"
+
+
 class Admission:
     """One job's locks: tries to admit it without blocking, and keeps what it took.
 
@@ -984,6 +1188,7 @@ class Admission:
         self.slot_fd = None
         self.slot = None
         self.ahead: list[dict] = []  # the waiting jobs ahead of this one, at the last try
+        self.window = None  # an admitted exclusive job's timing window: start, count, jumped
 
     def fds(self) -> tuple[int, ...]:
         """The descriptors the supervisor and its child inherit."""
@@ -994,12 +1199,32 @@ class Admission:
         # another never takes a lock the one ahead of it needs.
         infos = [i for i in scan_jobs(self.root, unfinished=True) if i["name"] != self.me["name"]]
         self.ahead = in_queue_order(i for i in infos if is_waiting(i) and precedes(i, self.me))
-        self.memory = self.backfill = self.no_backfill = None
+        self.memory = self.backfill = self.no_backfill = self.window = None
+        at = time.time()
+        window = window_state(self.root, infos, at)
+        candidate, why = window_candidate(infos + [dict(self.me, state="running", dir="")], window, at)
+        if candidate is not None and candidate["name"] == self.me["name"]:
+            # The next exclusive job of an open timing window: ahead of the shared and functional jobs
+            # waiting before it, so the host does not drain between timing jobs (owner, 2026-11-21).
+            if self._exclusive():
+                self.window = {"start": window.get("start") or window["acquired"],
+                               "count": int(window.get("count") or 1) + 1, "jumped": [i["name"] for i in self.ahead]}
+                return True
+            self.no_backfill = why
+            return False
+        if candidate is not None and self.cls != "exclusive":
+            self.no_backfill = why  # it waits for the window's next exclusive job, which arrived after it
+            return False
         if self.ahead:
             self.drop_gate()  # an old-protocol job ahead may need it
             return self._backfill(infos)
         if self.cls == "exclusive":
-            return self._exclusive()
+            if not self._exclusive():
+                return False
+            self.window = ({"start": window.get("start") or window["acquired"],
+                            "count": int(window.get("count") or 1) + 1, "jumped": []}
+                           if window else {"start": round(at, 3), "count": 1, "jumped": []})
+            return True
         return self._shared() if self.cls == "shared" else self._functional()
 
     def _backfill(self, infos: list[dict]) -> bool:
@@ -1207,8 +1432,12 @@ def read_json(path: pathlib.Path) -> dict | None:
 
 
 def write_json(path: pathlib.Path, value: dict) -> None:
-    """Replaces path atomically, so a reader sees the old or the new file, never half of one."""
-    tmp = path.with_name(path.name + ".tmp")
+    """Replaces path atomically, so a reader sees the old or the new file, never half of one.
+
+    The temporary name is the writer's own: two supervisors writing one shared file at once (two
+    shared jobs admitted together each closing .window.json) must not truncate or move the other's
+    temporary file, or one os.replace fails and that admitted job dies as a supervisor error."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(value, indent=1) + "\n")
     os.replace(tmp, path)
 
@@ -1314,6 +1543,10 @@ if label:
         at += 2 if argv[at] in ("-H", "--host", "-c", "--context", "-l", "--log-level", "--config") else 1
     if at < len(argv) and argv[at] in ("run", "create"):
         argv[at + 1:at + 1] = ["--label", label]
+        try:  # the job runs containers: their memory is outside its session (job_peak_partial)
+            open(os.path.join(here, "containers"), "a").close()
+        except OSError:
+            pass
 os.execvp(me, [me] + argv)
 '''
 
@@ -1487,7 +1720,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     cls = "exclusive" if args.gpu else ("shared" if args.shared else
                                         ("functional" if args.gpu_functional else None))
     for flag, value, least in (("--timeout", args.timeout, None), ("--step-timeout", args.step_timeout, None),
-                               ("--grace", args.grace, 0.0)):
+                               ("--queue-timeout", args.queue_timeout, None),
+                               ("--test-timeout", args.test_timeout, None), ("--grace", args.grace, 0.0)):
         if value is not None and (not math.isfinite(value) or (value <= 0 if least is None else value < least)):
             sys.exit(f"spark-job start: {flag} {value} is not a finite number of seconds "
                      f"{'above 0' if least is None else 'of at least 0'}")
@@ -1495,7 +1729,18 @@ def cmd_start(args: argparse.Namespace) -> int:
         sys.exit("spark-job start: --keep-cache applies to --gpu jobs only (only they drop the page cache)")
     if args.no_wait and not cls:
         sys.exit("spark-job start: --no-wait applies to --gpu, --shared and --gpu-functional jobs only")
-    mem = None
+    if args.queue_timeout is not None and not cls:
+        sys.exit("spark-job start: --queue-timeout applies to --gpu, --shared and --gpu-functional jobs only "
+                 "(a job without a class never waits)")
+    steps = None
+    if args.steps:
+        lines = pathlib.Path(args.steps).read_text().splitlines()
+        steps = [s.strip() for s in lines if s.strip() and not s.strip().startswith("#")]
+        if not steps:
+            sys.exit(f"spark-job start: {args.steps} has no steps")
+    root = jobs_root()
+    key = mem_key(command, steps)
+    mem = mem_default = mem_warning = None
     if args.mem is not None:
         if cls not in ("shared", "functional"):
             sys.exit("spark-job start: --mem applies to --gpu-functional and --shared jobs only")
@@ -1503,27 +1748,25 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not mem or mem < GIB:
             sys.exit(f"spark-job start: --mem {args.mem!r} is not a size of at least 1G with its unit "
                      "(such as 90G or 1536M)")
-    elif cls == "functional":
-        sys.exit("spark-job start: --gpu-functional needs --mem SIZE, the job's peak memory (such as 90G)")
+        if cls in ("shared", "functional"):  # a declaration far above what this work used before
+            peak, why = recorded_peak(root, key, args.name, cls)
+            if peak and mem > MEM_WARN_RATIO * peak:
+                mem_warning = f"--mem {size_text(mem)} is {mem / peak:.1f}x the recorded peak ({why})"
+                print(f"spark-job: warning: {mem_warning}; it reserves memory other jobs could use "
+                      f"(omit --mem to reserve the peak x {MEM_FACTOR:g})", file=sys.stderr)
+    elif cls in ("shared", "functional"):  # from the recorded peak of the same work (owner, 2026-11-21)
+        mem, mem_default = default_mem(root, key, args.name, cls)
     if cls in ("shared", "functional"):
-        need = job_mem({"class": cls, "mem": mem})
         total, _ = meminfo()
-        if need > total:
-            sys.exit(f"spark-job start: --mem {size_text(need)} exceeds this host's {size_text(total)}")
+        if mem > total:
+            sys.exit(f"spark-job start: --mem {size_text(mem)} exceeds this host's {size_text(total)}")
     slots = shared_slots() if cls == "shared" else None
-    steps = None
-    if args.steps:
-        lines = pathlib.Path(args.steps).read_text().splitlines()
-        steps = [s.strip() for s in lines if s.strip() and not s.strip().startswith("#")]
-        if not steps:
-            sys.exit(f"spark-job start: {args.steps} has no steps")
     cwd = os.path.abspath(args.cwd or os.getcwd())
     owner = args.owner if args.owner is not None else (
         os.environ.get("LLMP_JOB_OWNER") or (os.path.normpath(cwd) if args.cwd else ""))
     if not os.path.isdir(cwd):
         sys.exit(f"spark-job start: {cwd} is not a directory")
     job_dir = job_dir_for(args.name)
-    root = jobs_root()
     root.mkdir(parents=True, exist_ok=True)
     with open(root / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # two starts of one name cannot both pass the check
@@ -1537,6 +1780,23 @@ def cmd_start(args: argparse.Namespace) -> int:
                       f"{', '.join(map(waiter_text, queued))}; start the next once it runs, "
                       "or put back-to-back blocks in one job's --steps", file=sys.stderr)
                 return OWNER_EXIT
+        cap = queue_cap()
+        if cls and cap and not args.allow_queue and not args.no_wait:  # a --no-wait job never waits
+            # At most QUEUE_CAP waiting jobs per owner and directory (owner, 2026-11-21: a slice queued 48).
+            # A job whose supervisor has not tried its admission yet counts once QUEUE_GRACE has passed,
+            # or at once behind a job that already waits (ticket order holds it too), so a loop of
+            # starts faster than the supervisors cannot pass the cap.
+            waiting = [i for i in scan_jobs(root, unfinished=True) if is_waiting(i) and i["name"] != args.name]
+            tried = [i for i in waiting if i.get("gpu_waiting")]
+            mine = [i for i in waiting if (i.get("owner") or "") == (owner or "") and i.get("cwd") == cwd
+                    and (i.get("gpu_waiting") or time.time() - (i.get("start") or 0) > QUEUE_GRACE
+                         or any(precedes(t, i) for t in tried))]
+            if len(mine) >= cap:
+                print(f"spark-job: {len(mine)} jobs from {cwd}{f' (owner {owner})' if owner else ''} already wait "
+                      f"here: {', '.join(map(waiter_text, in_queue_order(mine)))}; at most {cap} may wait "
+                      "per owner and directory. Start the next once one runs, fold the work into one job's "
+                      "--steps, or pass --allow-queue (the orchestrator only)", file=sys.stderr)
+                return QUEUE_EXIT
         # Expected length and cores from earlier runs of its kind (the record it replaces included).
         guess = estimate(root, args.name, cls, args.timeout)
         if job_dir.exists():
@@ -1570,8 +1830,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         job = {"name": args.name, "host": socket.gethostname(), "cwd": cwd, "log": str(log),
                "command": command or None, "steps_file": os.path.abspath(args.steps) if steps else None,
                "class": cls, "gpu": cls == "exclusive", "shared_slots": slots, "ticket": ticket,
-               "owner": owner or None, "mem_given": mem is not None,
-               "mem": job_mem({"class": cls, "mem": mem}) if cls in ("shared", "functional") else None,
+               "owner": owner or None, "mem_given": args.mem is not None,
+               "mem": mem if cls in ("shared", "functional") else None, "mem_key": key,
+               "mem_default": mem_default, "mem_warning": mem_warning,
+               "queue_timeout": args.queue_timeout, "test_timeout": args.test_timeout,
                "timeout": args.timeout, "step_timeout": args.step_timeout,
                "grace": args.grace, "stop_on_fail": args.stop_on_fail, "start": started,
                "umask": caller_umask | 0o022, "keep_cache": args.keep_cache,
@@ -1581,7 +1843,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             write_json(job_dir / "steps.json", {"steps": [{"cmd": s, "state": "pending"} for s in steps]})
         if admission:  # admitted already: so `status`, `busy` and refusals say so before the supervisor does
             write_json(job_dir / "gpu.json", {"acquired": now(), "slot": admission.slot, "ticket": ticket,
-                                              "backfill": admission.backfill})
+                                              "backfill": admission.backfill, "window": admission.window})
         write_json(job_dir / "job.json", job)
         with open(log, "ab") as out:
             sup = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "_supervise",
@@ -1604,7 +1866,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                   f"{prep[0][:120]}); run them as a --shared job and start this one after it",
                   file=sys.stderr)
     print(f"started {args.name} (supervisor pid {sup.pid}{', ' + cls if cls else ''}"
-          f"{f', ticket {ticket}' if ticket is not None else ''}); log {log}")
+          f"{f', ticket {ticket}' if ticket is not None else ''}"
+          f"{f', reserves {size_text(mem)} from {mem_default}' if mem_default else ''}); log {log}")
     if admission and admission.backfill:
         print(f"backfilled ahead of {admission.backfill['ahead_of']}: {admission.backfill['reason']}")
     print(f"wait with: {shlex.join([os.path.abspath(__file__), 'wait', args.name])}")
@@ -1627,7 +1890,10 @@ class Supervisor:
         self.fill_checked = 0.0  # when the backfill deadline's waiting jobs were last looked at (monotonic)
         self.sampled = 0.0  # when the host was last sampled (monotonic)
         self.cpu_last = None  # /proc/stat's (busy, total) jiffies at the last sample
-        self.peaks = {}  # host_peak_used (bytes) and host_cpu_peak (cores) while the job ran
+        self.peaks = {}  # host_peak_used (bytes) and host_cpu_peak (cores) while the job ran; job_peak (bytes)
+        self.gpu_sampled = 0.0  # when the job's GPU memory was last read (monotonic)
+        self.gpu_bytes = 0  # its processes' GPU memory at that read
+        self.partial = None  # why job_peak may miss some of the job's memory, if it may
 
     def start_clock(self) -> None:
         """The --timeout counts from the admission recorded in gpu.json (`start --no-wait` records it
@@ -1661,12 +1927,13 @@ class Supervisor:
             if ticket is None and not passed:
                 ticket = next_ticket(root)
                 write_json(self.dir / "gpu.json", {"ticket": ticket})
-        backfill = admission = None
+        backfill = admission = window = None
         if passed:  # `start --no-wait` took them and passed them on
             self.lock_fds = tuple(passed)
             slot = self.job.get("lock_slot")
             recorded = read_json(self.dir / "gpu.json") or {}
             backfill = recorded.get("backfill")
+            window = recorded.get("window")
             acquired = recorded.get("acquired")
         else:
             admission = Admission(root, cls, self.job.get("shared_slots") or SHARED_DEFAULT, ticket,
@@ -1680,6 +1947,12 @@ class Supervisor:
                 if self.stop_reason:
                     admission.close()
                     return {"state": "killed", "reason": f"{self.stop_reason}, waiting for {what}"}
+                limit = self.job.get("queue_timeout")
+                if limit and time.time() - (self.job.get("start") or time.time()) > limit:
+                    admission.close()
+                    return {"state": "timed-out", "reason": (
+                        f"the job's --queue-timeout of {limit:g}s: never admitted (waiting for {what}: "
+                        f"{blockers(root, self.job['name'], admission.ahead, admission.memory, admission.no_backfill)})")}
                 if last_note is None:
                     write_json(self.dir / "gpu.json", {"waiting_since": now(), "ticket": ticket})
                 if last_note is None or time.monotonic() - last_note >= GPU_NOTE:
@@ -1696,6 +1969,7 @@ class Supervisor:
             self.lock_fds = admission.fds()
             slot = admission.slot
             backfill = admission.backfill
+            window = admission.window
             acquired = None
         if backfill:
             self.note(f"backfilled ahead of {backfill['ahead_of']}: {backfill['reason']}")
@@ -1704,9 +1978,22 @@ class Supervisor:
             acquired = now()
         self.admitted = acquired
         write_json(self.dir / "gpu.json", {"acquired": acquired, "slot": slot, "ticket": ticket,
-                                           "backfill": backfill})
+                                           "backfill": backfill, "window": window})
         if admission:
             admission.recorded()
+        if cls == "exclusive" and isinstance(window, dict):  # the timing window this job opened or continues
+            write_json(root / ".window.json", {"name": self.job["name"], "ticket": ticket, "acquired": acquired,
+                                               "start": window.get("start") or acquired,
+                                               "count": window.get("count") or 1})
+            if window.get("jumped"):
+                self.note(f"timing window: exclusive job {window.get('count')} of this window, admitted ahead of "
+                          f"{', '.join(window['jumped'])}")
+        elif cls in ("shared", "functional"):
+            # The host drained to other work: the timing window is closed. Written while this job holds
+            # its class lock, so no exclusive job can be admitted (and rewrite the file) meanwhile.
+            window = read_json(root / ".window.json")
+            if window and not window.get("closed"):
+                write_json(root / ".window.json", dict(window, closed=acquired, closed_by=self.job["name"]))
         if cls == "exclusive":  # what older copies of this tool read
             write_json(root / ".gpu.json", {"name": self.job["name"], "supervisor_pid": os.getpid(),
                                             "since": now()})
@@ -1743,11 +2030,28 @@ class Supervisor:
             f"length ({span(self.fill.get('expected') or 0)}), it ran past the head's latest start plus "
             f"{span(overrun())} while {passed[0]['name']} waits; start it again (its history now knows it is longer)")}
 
-    def sample(self) -> None:
-        """Peaks of the host's memory in use and busy cores while the job runs (an upper bound on its own)."""
+    def sample(self, session: int | None = None) -> None:
+        """Peaks of the host's memory in use and busy cores while the job runs (an upper bound on its own),
+        and, for a shared or functional job, its own: the resident memory of the step's session plus
+        those processes' GPU memory (nvidia-smi, every GPU_SAMPLE_EVERY; never in an exclusive job,
+        whose timing a query could disturb). Resident memory counts shared pages once per process,
+        so it errs high."""
         if time.monotonic() - self.sampled < SAMPLE_EVERY:
             return
         self.sampled = time.monotonic()
+        if session and job_class(self.job) in ("shared", "functional"):
+            try:
+                pids, rss = session_memory(session)
+                if pids and time.monotonic() - self.gpu_sampled >= GPU_SAMPLE_EVERY:
+                    self.gpu_sampled = time.monotonic()
+                    gpu = gpu_memory(pids)
+                    if gpu is None:  # nvidia-smi failed or gave no number for one of them (unified memory)
+                        self.partial = self.partial or "nvidia-smi gave no GPU memory for the job's processes"
+                    self.gpu_bytes = gpu or 0
+                if pids:
+                    self.peaks["job_peak"] = max(self.peaks.get("job_peak", 0), rss + self.gpu_bytes)
+            except (OSError, ValueError):
+                pass
         try:
             total, available = meminfo()
             self.peaks["host_peak_used"] = max(self.peaks.get("host_peak_used", 0), total - available)
@@ -1763,7 +2067,13 @@ class Supervisor:
     def measurements(self) -> dict:
         """The job's CPU seconds (its reaped descendants') and the host's peaks while it ran."""
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return {"cpu_seconds": round(usage.ru_utime + usage.ru_stime, 2), **self.peaks}
+        peaks = dict(self.peaks)
+        if (self.dir / "shim" / "containers").exists():
+            self.partial = "the job ran docker containers, whose memory is outside its session"
+        if self.partial and "job_peak" in peaks:
+            # Not its own peak: recorded_peak uses the host's peak for it instead.
+            peaks["job_peak_partial"] = f"{self.partial} (sessions' own {size_text(peaks.pop('job_peak'))})"
+        return {"cpu_seconds": round(usage.ru_utime + usage.ru_stime, 2), **peaks}
 
     def memory_scope(self) -> list[str]:
         """The prefix that holds a step to its declared --mem, or [] (and a note) where it cannot.
@@ -1778,7 +2088,9 @@ class Supervisor:
             return self.scope
         self.scope = []
         cls, mem = job_class(self.job), self.job.get("mem")
-        if not mem or not (cls == "functional" or (cls == "shared" and self.job.get("mem_given"))):
+        # A reservation defaulted from a recorded peak (or the class default) is declared, not enforced:
+        # a low estimate must not kill the step. A record from before protocol 3 has no mem_default.
+        if not mem or cls not in ("functional", "shared") or not self.job.get("mem_given", cls == "functional"):
             return self.scope
         # MemorySwapMax=0: past its declaration a step is killed, never swapped (both Sparks have swap).
         prefix = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={mem}",
@@ -1802,6 +2114,12 @@ class Supervisor:
         env = dict(os.environ, LLMP_JOB_NAME=name, LLMP_JOB_LABEL=job_label(name))
         if self.job.get("mem") and job_class(self.job) in ("shared", "functional"):
             env["LLMP_JOB_MEM"] = str(self.job["mem"])  # a server sizing itself by headroom may cap at it
+        # Per-test CTest timeout (RE-089: one hung test held a slot 50 minutes): tools/build passes it to
+        # ctest as --timeout unless the step gives its own; the caller's $LLMP_CTEST_TIMEOUT wins.
+        if not env.get("LLMP_CTEST_TIMEOUT"):
+            text = " ".join(argv)
+            env["LLMP_CTEST_TIMEOUT"] = str(int(self.job.get("test_timeout") or (
+                CTEST_MODELS_TIMEOUT if MODELS_STEP_RE.search(text) or "test:models" in text else CTEST_TIMEOUT)))
         argv = self.memory_scope() + argv
         try:
             env["PATH"] = f"{install_shim(self.dir)}{os.pathsep}{env.get('PATH', '')}"
@@ -1817,7 +2135,7 @@ class Supervisor:
         write_json(self.dir / "child.json", {"pid": proc.pid, "pgid": proc.pid})
         outcome = None
         while proc.poll() is None:
-            self.sample()
+            self.sample(proc.pid)
             outcome = self.job_stop()
             if not outcome and step_timeout and time.monotonic() - started > step_timeout:
                 outcome = {"state": "timed-out", "reason": f"the --step-timeout of {step_timeout}s"}
@@ -2196,6 +2514,24 @@ def utilization(rows: list[dict], live: list[dict], since: float, until: float) 
     classes["functional"]["peak_over_reservation"] = sorted(
         ((j["name"], round(j["host_peak_used"] / j["mem"], 2), size_text(j["mem"])) for j in fn),
         key=lambda x: x[1])[:5]
+    # Timing windows (protocol 3): exclusive jobs run back to back count in one window.
+    windowed = [j for j in exclusive if isinstance(j.get("window"), dict) and j["window"].get("start")]
+    sizes = {}
+    for j in windowed:
+        sizes[j["window"]["start"]] = max(sizes.get(j["window"]["start"], 0), int(j["window"].get("count") or 1))
+    classes["exclusive"].update(windows=len(sizes), windowed_jobs=len(windowed),
+                                jobs_per_window=round(len(windowed) / len(sizes), 2) if sizes else 0.0,
+                                largest_window=max(sizes.values(), default=0),
+                                window_jumps=sum(bool(j["window"].get("jumped")) for j in windowed))
+    # Reservations: defaulted from recorded peaks or given, against the job's own measured peak.
+    for cls in ("shared", "functional"):
+        mine = [j for j in jobs if j["class"] == cls and j.get("end")]
+        own = [j["job_peak"] / j["mem"] for j in mine if isinstance(j.get("job_peak"), (int, float))
+               and isinstance(j.get("mem"), (int, float)) and j["mem"] > 0]
+        classes[cls].update(mem_defaulted=sum(bool(j.get("mem_default")) for j in mine),
+                            mem_warnings=sum(bool(j.get("mem_warning")) for j in mine),
+                            own_peak_over_reservation_p50=round(quantile(own, .5) or 0, 2),
+                            own_peak_measured=len(own))
     out["classes"] = classes
     return out
 
@@ -2222,13 +2558,61 @@ def cmd_report(args: argparse.Namespace) -> int:
         if cls == "exclusive":
             line += (f"; held {c['held_hours']} h, of which build/stage/import steps {c['prep_hours']} h "
                      f"({100 * c['prep_fraction']:.0f}%), `models` test steps {c['models_hours']} h "
-                     f"({100 * c['models_fraction']:.0f}%)")
+                     f"({100 * c['models_fraction']:.0f}%); timing windows {c['windows']} "
+                     f"({c['windowed_jobs']} jobs, {c['jobs_per_window']} per window, largest {c['largest_window']}, "
+                     f"{c['window_jumps']} admitted ahead of waiting work)")
+        else:
+            line += (f"; --mem omitted (defaulted) {c['mem_defaulted']}, over-{MEM_WARN_RATIO:g}x warnings "
+                     f"{c['mem_warnings']}; own peak/reservation p50 {c['own_peak_over_reservation_p50']} "
+                     f"({c['own_peak_measured']} measured)")
         print(line)
     low = rep["classes"]["functional"]["peak_over_reservation"]
     if low:
         print("  functional reservations vs the host's peak use while they ran (lowest): "
               + ", ".join(f"{n} {r:.2f} of {m}" for n, r, m in low))
     return 0
+
+
+def session_memory(session: int) -> tuple[set[int], int]:
+    """The processes of a session (a step's: it starts one) and their resident bytes."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    pids, rss = set(), 0
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = pathlib.Path(f"/proc/{entry.name}/stat").read_text()
+            if int(stat[stat.rindex(")") + 2:].split()[3]) != session:  # field 6, session
+                continue
+            rss += int(pathlib.Path(f"/proc/{entry.name}/statm").read_text().split()[1]) * page
+            pids.add(int(entry.name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return pids, rss
+
+
+def gpu_memory(pids: set[int]) -> int | None:
+    """The GPU memory nvidia-smi gives these processes, bytes: 0 without nvidia-smi (no NVIDIA GPU),
+    None when it fails or gives one of them no number (`[N/A]`, as unified-memory GPUs may), since
+    then the job's own peak is not known."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return 0
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    total = 0
+    for line in out.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) in pids:
+            try:
+                total += int(float(parts[1]) * (1 << 20))  # MiB
+            except ValueError:
+                return None
+    return total
 
 
 def gpu_processes() -> list[str] | None:
@@ -2283,6 +2667,13 @@ def cmd_busy(args: argparse.Namespace) -> int:
                     else f"; no backfill: {why}")
         print(f"{job_class(info)} job {info['name']} waiting for {what} for {span(time.time() - since)}"
               f" (#{info.get('queue_position')} in the queue, ticket {ticket}; cwd {info['cwd']}){head}")
+    unfinished = [i for i in infos if i["state"] in ("running", "lost")]
+    window = window_state(jobs_root(), unfinished)
+    if window:
+        candidate, why = window_candidate(unfinished, window)
+        print(f"timing window open since {stamp(float(window.get('start') or window['acquired']))} "
+              f"({window.get('count') or 1} exclusive job(s), last {window['name']})"
+              + (f"; {why}" if candidate else ""))
     if others:
         print(f"also running (no lock): {', '.join(i['name'] for i in others)}")
     procs = gpu_processes()
@@ -2336,8 +2727,19 @@ def main() -> int:
     p = sub.add_parser("start", help="run CMD (or a queue of steps) detached under a supervisor")
     p.add_argument("--name", required=True)
     p.add_argument("--timeout", type=float,
-                   help="the whole job's limit, seconds, counted from admission; also the bound by which a "
-                        "--shared or --gpu-functional job may be backfilled ahead of a waiting job")
+                   help="the whole job's limit, seconds, counted from its admission (the start of its first "
+                        "step), never from submission; also the bound by which a --shared or "
+                        "--gpu-functional job may be backfilled ahead of a waiting job")
+    p.add_argument("--queue-timeout", type=float, metavar="S",
+                   help="give up waiting for admission after S seconds from submission (state timed-out, "
+                        "nothing ran); default: wait as long as it takes")
+    p.add_argument("--test-timeout", type=float, metavar="S",
+                   help=f"the per-test CTest timeout its steps see as $LLMP_CTEST_TIMEOUT, which tools/build "
+                        f"passes to ctest as --timeout (default {CTEST_TIMEOUT}s, {CTEST_MODELS_TIMEOUT}s for a "
+                        "step that runs `-L models` or test:models; a step's own --timeout wins)")
+    p.add_argument("--allow-queue", action="store_true",
+                   help=f"pass the cap of {QUEUE_CAP} waiting jobs per owner and directory per host "
+                        "(the orchestrator only)")
     p.add_argument("--gpu", action="store_true",
                    help="an exclusive job (measurements, gate runs, profiles, timing tests): it runs "
                         "alone, waiting for every other job here to end (see `busy`)")
@@ -2354,9 +2756,11 @@ def main() -> int:
                    help="a functional GPU job (models tests): never beside a --gpu job; beside shared "
                         "and other functional jobs while its --mem fits the host's memory")
     p.add_argument("--mem", metavar="SIZE",
-                   help="the job's peak memory (such as 90G; binary units): required with "
-                        "--gpu-functional; a --shared job reserves $LLMP_JOBS_SHARED_MEM (default 16G) "
-                        "without it")
+                   help="the job's peak memory (such as 90G; binary units), enforced per step; without it "
+                        f"a --shared or --gpu-functional job reserves the recorded peak of the same command "
+                        f"or steps x {MEM_FACTOR:g} (at least {MEM_FLOOR // GIB}G; declared, not enforced), "
+                        "else 16G (shared) or 48G (functional); a --mem over "
+                        f"{MEM_WARN_RATIO:g}x the recorded peak warns")
     p.add_argument("--keep-cache", action="store_true",
                    help="with --gpu: do not drop the page cache before the job (a deliberately warm-cache "
                         "measurement); otherwise an exclusive job starts after `sudo -n llmp-drop-caches`, "

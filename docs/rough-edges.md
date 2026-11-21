@@ -80,7 +80,7 @@ Newest first. RE-numbers are never reused.
 
 ## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (open)  (2026-11-20, status: partly fixed, slices NORMW-2, NORMW-3)
 
-## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: open, slices NORMW-4, NORMW-5)
+## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: fixed, slices NORMW-4, NORMW-5, sjtune)
 
 Environment: `spark-b` (GB10), spark-native builds of the NORMW-4 tree and of main `8500dcf9` plus NORMW-5 (no EXL3 or
 runtime change). In the shared `-LE 'models|timing'` set (jobs `n4-all`, `n5-all2`), and alone under
@@ -89,6 +89,20 @@ CTest reports "Subprocess terminated"). The same binary's case alone on an idle 
 Observed three times. Not investigated: the case captures decode calls into a CUDA graph and checks a lock area, so a
 wait on work or memory another process holds is the first suspect. Impact: a shared-set run beside GPU jobs fails on
 it; rerun it alone before blaming a change.
+
+Cause and fix (slice sjtune): a race in the test helper, not the kernels. `DeviceBuffers::Take`
+(`tests/unit/exl3_selected_test.cc`) filled the split-K lock area with 0xFF by `cudaMemset` on the legacy stream,
+which does not order against the provider's `CU_STREAM_NON_BLOCKING` streams. When another process delays the
+fill, it can land after `LaunchContext`'s zeroing (`src/kernels/exl3/launch.cc`), leaving -1 lock slots on which
+upstream exllamav3's `barrier_acquire` spins forever (it has no timeout). The runtime zeroes its lock area on the
+stream it launches on, so product code is unaffected. The helper now synchronizes the legacy stream after each
+fill and upload (`Upload`'s pageable copy had the same ordering gap, a wrong-data rather than a hang risk). On
+`spark-b` beside a looping GPU load, the unfixed case hung 4 of 8 runs (`sjt-repro-unfixed`, rc 124 after 90 s);
+the fixed one passed 12 of 12 in 1.6-2.8 s and the whole binary passed (`sjt-repro-fixed`). Other tests that
+`cudaMemset` on the legacy stream before provider-stream kernels (`dsv4_fast_test.cc`,
+`component_runner_qwen2_exl3_gpu_test.cc`, `fp8_glu_gpu_test.cc`, `dsv4_stages_test.cc`) are not audited yet.
+Since sjtune every `spark-job` step also passes a per-test CTest timeout (900 s, `models` 2400 s), so a hang of
+this kind fails one test instead of holding a slot.
 
 ## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (fixed; a BF16-only fused kernel operand made the widened DiT slower, fixed)  (2026-11-20, status: fixed, slices NORMW-2, NORMW-3, NORMW-4, NORMW-5)
 

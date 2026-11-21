@@ -165,6 +165,25 @@ class CtestArgs(unittest.TestCase):
 class CtestExclusions(unittest.TestCase):
     SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"))
 
+    def setUp(self):
+        # spark-job sets it for every step; these tests name it themselves.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("LLMP_CTEST_TIMEOUT", None)
+
+    def test_a_per_test_timeout_from_the_environment_unless_the_caller_gives_one(self):
+        os.environ["LLMP_CTEST_TIMEOUT"] = "900"
+        captured, _ = self.invoke(["-R", "unit"])
+        self.assertEqual(captured["command"][5:], ["--timeout", "900", "-R", "unit"])
+        captured, _ = self.invoke(["--timeout", "30", "-R", "unit"])
+        self.assertEqual(captured["command"][5:], ["--timeout", "30", "-R", "unit"])
+        captured, _ = self.invoke(["-LE", "models|timing"], ["unit.timed"])
+        self.assertEqual(captured["command"][5:7], ["--timeout", "900"])
+        os.environ["LLMP_CTEST_TIMEOUT"] = "soon"
+        with self.assertRaises(build.SdkError):
+            self.invoke(["-R", "unit"])
+
     def invoke(self, args, names=(), *, code=0, report=None, reports=None):
         result = subprocess.CompletedProcess([], code, report if report is not None else
                                              json.dumps({"tests": [{"name": n} for n in names]}),
