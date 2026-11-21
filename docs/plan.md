@@ -1497,10 +1497,10 @@ live LLM step graph) and the remaining open M3.5 items close:
         `kSampledDistribution`) across all drafters in a cascade with pre-reserved,
         host-accounted `draft_logits_scratch_` (`sampling_scratch_bytes()` /
         `host_input_bytes()`) and padded-head sampling scratch support (`PrepareSamplingScratchFor`);
-        `Qwen-Image-2.1` (`n = 1`, non-edit) is served end-to-end on the engine via
+        `Qwen-Image-2.1` (non-edit) is served end-to-end on the engine via
         `NodeBackend::GenerateImages`, which charges output RGBA/PNG bytes to `RequestMemory`,
         executes `ImageModel::Run` via `temp_output_dir`, and encodes the generated
-        `width * height * 4` RGBA8 image to PNG while refusing edit and `n > 1` requests (`400`);
+        `width * height * 4` RGBA8 image to PNG while refusing edit requests (`400`);
         test-support helpers for drafters, Clef's head oracle (checked against upstream
         PyTorch) and the earlier audio preprocessing live in `tests/support/`; in production,
         `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`, `/v1/systemone`, and
@@ -1513,11 +1513,35 @@ live LLM step graph) and the remaining open M3.5 items close:
         a tap edge's rows come through I2's hidden export; no pipeline is served by it,
         and borrowed weight-row reads and the typed stages' per-layout replanning are
         still owed.
-      - *Open:* build real declarative mappings, IR components, and the per-kind
-        compositions on that runner (decision, speech, transcription, and video models;
-        their qualification by P slices; image edits and `n > 1`
-        batching; real multimodal encoder-embedding injection into the live LLM step graph)
-        and verify them against reference outputs on real weights.
+      - *C8-N (2026-11-20; audit of the production path):* production already serves what
+        has a tower or runner: chat `image_url` (SigLIP, gemma4v, Qwen-VL and Clef towers),
+        `input_audio` and `/v1/audio/transcriptions` (Gemma 4 E4B audio LLM), `video_url`
+        (Gemma 4 26B-A4B, P5b), `/v1/systemone` (Clef, Clef-Flash), `/v1/audio/speech` (Qwen3-TTS
+        0.6B CustomVoice, `EngineSpeech`), Qwen-Image-2.1 generation. `NodeBackend::GenerateImages`
+        now serves `n` up to 16: image i is the single image of seed base + i (the SD WebUI
+        convention; `all_seeds` in the WebUI info), one admission and one swap, each a full
+        denoising run, the encoded text charged while the function runs
+        (`ImageGenerationServing.NImagesAreTheSingleImagesOfConsecutiveSeeds`, real Qwen-Image-2.1
+        weights through `Server::Start`: image i of n = 3 byte-equal to the n = 1 image of its
+        seed, a seed reproducible; the n = 1 path is the one `image_generation_gpu_test` gates
+        against the reference fixture). Seeds above INT64_MAX do not round-trip through the
+        int64 seed parsers (open, with the image wave).
+      - *Open (everything below refuses with `400` today, no stand-in output):* Qwen-Image
+        edits (`/v1/images/edits`, `/sdapi/v1/img2img`: a VAE encoder stage and edit
+        conditioning; the checkpoint's edit path needs a reference check first); an image
+        wave that runs concurrent requests (and one request's `n` images) as one batch
+        instead of in turn (rule 11); Ming-Image-0.1-Design composition (P7b); video
+        generation (MiniMax-H3, LTX-2.5: no component, mapping or `kVideo` runner;
+        `GenerateVideo`); speech models other than Qwen3-TTS 0.6B CustomVoice (Breeze-TTS-2,
+        Kokoro, Qwen3-TTS 1.7B/VoiceDesign/Base) and reference-audio voice cloning (the speaker
+        encoder, C7); dedicated transcription models (only the E4B audio LLM transcribes);
+        Clef-Omni (P1b: thinker and encoders) and the decision models' approvals (APPR);
+        EmbeddingGemma-2 and the other encoder towers (Llama 4 tiles, Pixtral, DeepSeek V4
+        vision, Qwen3-Omni: P3b-2/P5); the typed stages' per-layout replanning and borrowed
+        weight-row reads of the `EnginePipeline` runner (I4). Each needs its declarative
+        mapping, components and a comparison against an independent reference on real weights
+        before it is served.
+
 - [ ] **C9 Production qualification tests and support-matrix reassessment (P1-8, Design-3, re-review P1-13):**
       replace silent skips and finiteness-only checks in
       `tests/unit/m35_format_and_kernel_qualification_test.cc` and circular/self-labeled
@@ -2327,7 +2351,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         covering quantization formats (GGUF, microfloats MXFP4/NVFP4/MXFP8, AWQ/GPTQ,
         MLX affine, and EXL3) have component and importer coverage on the shared
         component engine with primitive fallbacks (D-053) and template bindings;
-        `Qwen-Image-2.1` single-image (`n = 1`) generation and `llmp mcp-media` are
+        `Qwen-Image-2.1` generation (`n` images) and `llmp mcp-media` are
         wired end-to-end, while real-weight reference output comparisons across the
         new M3.5 families and component-engine runners for decision, speech,
         transcription, video, and multimodal encoders remain open (`C8`, `C9`);
@@ -3444,9 +3468,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - **Clients:** the TypeSafe Python and JavaScript SDKs, unmodified,
         pointed at llmpalooza by base URL.
 - [ ] **Media generation routes** (D-101, the owner, 2026-10-02; *`Qwen-Image-2.1`
-      single-image (`n = 1`) generation through `/v1/images/generations`, `/sdapi/v1/txt2img`,
+      generation (`n` images, seeds base + i: slice C8-N, 2026-11-20) through `/v1/images/generations`, `/sdapi/v1/txt2img`,
       chat `message.images`, `mcp-media`, and funded HTTP parsers/lifecycle are wired end-to-end;
-      `/v1/images/edits`, `/sdapi/v1/img2img`, `n > 1` image batching, and `Server::Start`
+      `/v1/images/edits`, `/sdapi/v1/img2img`, and `Server::Start`
       artifact runner registration for speech, transcription, and video models remain open
       under `C8`*):
       - **Image batching:** Qwen-Image-2.1 and
@@ -3731,13 +3755,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             before the route serves.
       - Stable Diffusion WebUI's `/sdapi/v1/txt2img`, `/img2img`,
         `/sd-models` and `/options` over the same pipeline, for Open
-        WebUI, SillyTavern and LibreChat. *HTTP routes and `/sdapi/v1/txt2img` (`n = 1`),
+        WebUI, SillyTavern and LibreChat. *HTTP routes and `/sdapi/v1/txt2img` (`batch_size * n_iter` images, `all_seeds` reported),
         `/sd-models`, and `/options` wired end-to-end (`ParseSdWebUiRequest`,
         `FormatSdWebUiResponse`, `FormatSdModelsJson` and `FormatSdOptionsJson` in
         `src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`,
         `src/runtime/api_server.{h,cc}`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md));
         `NodeBackend::GenerateImages` explicitly refuses `/sdapi/v1/img2img` (`image_edit_unsupported`)
-        and `n > 1` (`unsupported_batch_size`) until edit/batch diffusion execution is wired under `C8`.*
+        until edit diffusion execution is wired under `C8`.*
       - Images in chat responses (OpenRouter's `message.images` and
         `delta.images`, D-046), so a chat request to an image model
         returns its image. **Done 2026-10-31** (`CompletionJson` `images` parameter and `ImageChunkJson` in `src/runtime/api.{h,cc}` and `chat_image_route` in `src/runtime/api_connection.cc` / `src/runtime/api_dispatch.cc`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
@@ -3914,13 +3938,13 @@ TensorFold comparisons report speed, memory and separate quality controls.
   jobs each run from create to download and cancel cleanly. Through the MCP
   media server, Claude Code and at least one other coding agent show a generated image
   in a chat turn.
-  *In progress (`C8` open):* `Qwen-Image-2.1` single-image (`n = 1`) generation
-  (`NodeBackend::GenerateImages`), Stable Diffusion WebUI `/sdapi/v1/txt2img`, `/sd-models`,
+  *In progress (`C8` open):* `Qwen-Image-2.1` generation (`n` images, seeds base + i;
+  `NodeBackend::GenerateImages`), Stable Diffusion WebUI `/sdapi/v1/txt2img`, `/sd-models`,
   and `/options` routes, OpenRouter images in chat responses, funded HTTP media
   parsers/cancellation, and the stdio MCP media server (`llmp mcp-media`) are wired
-  end-to-end; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` image batching are
+  end-to-end; `/v1/images/edits` and `/sdapi/v1/img2img` are
   parsed at the HTTP layer and explicitly refused by `NodeBackend::GenerateImages` until
-  edit/batch diffusion execution is wired under `C8`; Ming-Image-0.1-Design has import-only
+  edit diffusion execution is wired under `C8`; Ming-Image-0.1-Design has import-only
   transformer and VAE mappings (U8) and no composed pipeline, and MiniMax-H3 video
   diffusion and the transcription pipeline are not implemented (their earlier fragment graphs were
   removed in slice 0g; `/v1/audio/transcriptions` and `/v1/videos` parse and bound input, then

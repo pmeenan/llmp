@@ -382,6 +382,9 @@ struct ImageGenerationResult {
   bool size_adjusted = false;
   std::string size_adjustment_log;
   std::optional<std::uint64_t> seed;
+  // The seed of each image (base seed + index); empty from a backend that
+  // reports only `seed`.
+  std::vector<std::uint64_t> seeds;
   std::vector<std::string> b64_images;
 };
 

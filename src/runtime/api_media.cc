@@ -620,6 +620,14 @@ std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
       res.width != 0 ? res.width : req.adjusted_width,
       res.height != 0 ? res.height : req.adjusted_height, req.num_inference_steps,
       kEffectiveCfgScale, actual_seed ? static_cast<std::int64_t>(*actual_seed) : -1, req.n);
+  if (res.seeds.size() > 1) {
+    params += ",\"all_seeds\":[";
+    for (std::size_t i = 0; i < res.seeds.size(); ++i) {
+      if (i > 0) params += ",";
+      params += std::to_string(static_cast<std::int64_t>(res.seeds[i]));
+    }
+    params += "]";
+  }
   if (!req.ignored.empty()) {
     params += ",\"ignored\":[";
     for (std::size_t i = 0; i < req.ignored.size(); ++i) {

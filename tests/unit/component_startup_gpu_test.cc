@@ -623,6 +623,34 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
     EXPECT_EQ(image_ptr->finish_calls, 1U);
   }
 
+  // 5. n > 1: one full denoising run per image, seeds base + i, each its
+  // own prepared request (never abandoned after a completed Finish).
+  {
+    rt::api::ImageGenerationRequest req;
+    req.model = "test-image";
+    req.prompt = "a mountain";
+    req.seed = 1000ULL;
+    req.n = 3;
+    req.adjusted_width = 16;
+    req.adjusted_height = 16;
+    req.num_inference_steps = 4;
+    RecordingImageExchange ex;
+    const auto first_before = image_ptr->first_output_calls;
+    const auto finish_before = image_ptr->finish_calls;
+    const auto abandon_before = image_ptr->abandon_calls;
+    auto res = backend.GenerateImages(req, ex);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(res->b64_images.size(), 3U);
+    EXPECT_EQ(res->seeds, (std::vector<std::uint64_t>{1000, 1001, 1002}));
+    EXPECT_EQ(res->seed, std::optional<std::uint64_t>(1000));
+    EXPECT_EQ(*image_ptr->last_seed, 1002ULL);
+    EXPECT_EQ(ex.admit_calls, 1U);
+    EXPECT_EQ(ex.prefill_calls, 3U);
+    EXPECT_EQ(image_ptr->first_output_calls - first_before, 3U);
+    EXPECT_EQ(image_ptr->finish_calls - finish_before, 3U);
+    EXPECT_EQ(image_ptr->abandon_calls, abandon_before);
+  }
+
   rt::ServerTestAccess::models(server).clear();
   rt::ServerTestAccess::resident(server) = nullptr;
   rt::ServerTestAccess::torn_down(server) = true;

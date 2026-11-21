@@ -7830,6 +7830,10 @@ TEST(ApiFixes, ToolChoiceEffortClefAndVideoJobs) {
     const std::string sd_json = api::FormatSdWebUiResponse(*sd_cfg, sd_res);
     EXPECT_THAT(sd_json, HasSubstr(R"("cfg_scale":1.0)"));
     EXPECT_THAT(sd_json, HasSubstr(R"("ignored":["cfg_scale"])"));
+    EXPECT_THAT(sd_json, ::testing::Not(HasSubstr("all_seeds")));
+    sd_res.b64_images = {"AAAA", "BBBB"};
+    sd_res.seeds = {7, 8};
+    EXPECT_THAT(api::FormatSdWebUiResponse(*sd_cfg, sd_res), HasSubstr(R"("all_seeds":[7,8])"));
 
     auto bad_mp = api::ParseAudioTranscriptionRequest(
         "--b\r\nContent-Disposition: form-data; name=\"model\"\r\nno-double-crlf\r\n--b--\r\n",

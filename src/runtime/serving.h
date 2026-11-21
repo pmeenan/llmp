@@ -2330,7 +2330,7 @@ struct ImageInput {
 class Image : public Served {
  public:
   bool llm() const override { return false; }
-  // Called outside the request lease, before activation/execution. Legacy
+  // Called outside the request lease; before activation/execution for a request's first image, and after it for the next images of an n-image request. Legacy
   // adapters may retain their registered-request restriction.
   virtual Status PrepareRequest(const ImageInput&) {
     return std::unexpected("this image adapter cannot replace its registered request");

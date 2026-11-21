@@ -844,11 +844,6 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
         Failure(400, "image editing is not supported by this image generation pipeline",
                 "image_edit_unsupported", "image"));
   }
-  if (request.n > 1) {
-    return std::unexpected(Failure(
-        400, "batch image generation (n > 1) is not supported by this image generation pipeline",
-        "unsupported_batch_size", "n"));
-  }
   if (request.negative_prompt.has_value() && !request.negative_prompt->empty()) {
     return std::unexpected(
         Failure(400, "negative_prompt is not supported by this unguided image generation pipeline",
@@ -876,27 +871,41 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
   TempDirRemover remover{.path = temp_output_dir};
 
   const std::uint64_t base_seed = request.seed.has_value() ? *request.seed : RandomSeed();
-  ImageInput input{
-      .prompt = request.prompt,
-      .width = request.adjusted_width,
-      .height = request.adjusted_height,
-      .steps = request.num_inference_steps,
-      .seed = base_seed,
-      .output = temp_output_dir,
+  const std::uint32_t count = std::max<std::uint32_t>(request.n, 1U);
+  // Image i of an n-image request is the single image of seed base + i (the
+  // SD WebUI convention); each is its own full denoising run, so image i
+  // equals an n = 1 request with that seed.
+  const auto image_seed = [&](std::uint32_t i) { return base_seed + i; };
+
+  const auto prepare = [&](std::uint32_t index) -> std::optional<api::Error> {
+    ImageInput input{
+        .prompt = request.prompt,
+        .width = request.adjusted_width,
+        .height = request.adjusted_height,
+        .steps = request.num_inference_steps,
+        .seed = image_seed(index),
+        .output = temp_output_dir,
+    };
+    if (auto prepared = image.PrepareRequest(input); !prepared) {
+      return Failure(400, "image request preparation failed: " + prepared.error(),
+                     "invalid_image_request");
+    }
+    return std::nullopt;
   };
-  if (auto prepared = image.PrepareRequest(input); !prepared) {
-    return std::unexpected(Failure(400, "image request preparation failed: " + prepared.error(),
-                                   "invalid_image_request"));
-  }
+  // The prepared request is abandoned unless its Finish completed; image 0
+  // is prepared before the swap, so a request the pipeline refuses costs
+  // none.
   struct AbandonPreparedImage {
     Image& image;
-    bool completed = false;
+    bool prepared = false;
     ~AbandonPreparedImage() {
-      if (!completed) {
+      if (prepared) {
         (void)image.Abandon();
       }
     }
   } abandon_image{.image = image};
+  if (auto refused = prepare(0)) return std::unexpected(std::move(*refused));
+  abandon_image.prepared = true;
 
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
@@ -910,8 +919,8 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
   const auto step_scale = std::max<std::uint32_t>(
       1U, (request.adjusted_width * request.adjusted_height) / (256U * 256U));
   const auto step_work = std::max<std::uint32_t>(1U, request.num_inference_steps) * step_scale;
-  if (!exchange.Admit({.prompt_tokens = prompt_work,
-                       .max_tokens = step_work,
+  if (!exchange.Admit({.prompt_tokens = prompt_work * count,
+                       .max_tokens = step_work * count,
                        .swap_bytes = swap_bytes,
                        .floors = {}})) {
     return std::unexpected(Failure(499, "image generation cancelled at admission", "cancelled"));
@@ -928,76 +937,96 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
         Failure(499, "image generation cancelled after model swap", "cancelled"));
   }
 
-  std::string step_sha;
-  std::string pixels_sha;
-  bool cancelled_in_flight = false;
-  auto ran = server_.InRequest(image, [&]() -> Status {
-    if (!exchange.Next(Phase::kPrefill, prompt_work) || !exchange.Continue()) {
-      cancelled_in_flight = true;
-      return std::unexpected("cancelled");
-    }
-    if (auto r = image.FirstOutput(step_sha); !r) return r;
-    return image.Finish(pixels_sha, [&]() -> bool {
-      if (!exchange.Next(Phase::kDecode, step_scale) || !exchange.Continue()) {
-        cancelled_in_flight = true;
-        return false;
-      }
-      return true;
-    });
-  });
-  if (!ran) {
-    if (server_.node().TakeHangCancelled()) {
-      return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
-    }
-    if (cancelled_in_flight) {
-      return std::unexpected(
-          Failure(499, "image generation cancelled during execution", "cancelled"));
-    }
-    return std::unexpected(Failure(500, "image generation failed: " + ran.error()));
-  }
-  abandon_image.completed = true;
-
-  const std::filesystem::path rgba_path = temp_output_dir / "image.rgba8";
   const std::uintmax_t expected_rgba_bytes =
       static_cast<std::uintmax_t>(request.adjusted_width) * request.adjusted_height * 4;
-  std::error_code ec;
-  if (!std::filesystem::exists(rgba_path, ec) ||
-      std::filesystem::file_size(rgba_path, ec) != expected_rgba_bytes) {
-    return std::unexpected(
-        Failure(500, "image generation pipeline did not produce expected RGBA8 output",
-                "image_output_missing"));
-  }
-  const std::uint64_t image_host_bytes = static_cast<std::uint64_t>(expected_rgba_bytes) * 3;
   MemoryCharge image_charge;
-  if (!image_charge.Add(*memory_, image_host_bytes)) {
-    return std::unexpected(api::MemoryRefusal(*memory_, image_host_bytes, "image output encoding"));
-  }
-  std::ifstream file(rgba_path, std::ios::binary);
-  std::vector<std::uint8_t> rgba_bytes((std::istreambuf_iterator<char>(file)),
-                                       std::istreambuf_iterator<char>());
-  if (rgba_bytes.size() != expected_rgba_bytes) {
-    return std::unexpected(
-        Failure(500, "failed to read complete RGBA8 image output", "image_output_truncated"));
-  }
-  auto encoded_png =
-      api::EncodeImageAsBase64Png(rgba_bytes, request.adjusted_width, request.adjusted_height, 4);
-  if (!encoded_png) {
-    return std::unexpected(encoded_png.error());
-  }
-  const std::uint64_t resp_json_bytes = 256 + encoded_png->size() * 2;
-  if (!image_charge.Add(*memory_, resp_json_bytes)) {
-    return std::unexpected(
-        api::MemoryRefusal(*memory_, image_charge.bytes() + resp_json_bytes, "image response"));
+  api::ImageGenerationResult res;
+  for (std::uint32_t index = 0; index < count; ++index) {
+    if (index > 0) {
+      if (auto refused = prepare(index)) {
+        // Not the client's request (image 0 took it): the pipeline's state.
+        refused->status = 500;
+        return std::unexpected(std::move(*refused));
+      }
+      abandon_image.prepared = true;
+    }
+
+    std::string step_sha;
+    std::string pixels_sha;
+    bool cancelled_in_flight = false;
+    auto ran = server_.InRequest(image, [&]() -> Status {
+      if (!exchange.Next(Phase::kPrefill, prompt_work) || !exchange.Continue()) {
+        cancelled_in_flight = true;
+        return std::unexpected("cancelled");
+      }
+      if (auto r = image.FirstOutput(step_sha); !r) return r;
+      return image.Finish(pixels_sha, [&]() -> bool {
+        if (!exchange.Next(Phase::kDecode, step_scale) || !exchange.Continue()) {
+          cancelled_in_flight = true;
+          return false;
+        }
+        return true;
+      });
+    });
+    if (!ran) {
+      if (server_.node().TakeHangCancelled()) {
+        return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+      }
+      if (cancelled_in_flight) {
+        return std::unexpected(
+            Failure(499, "image generation cancelled during execution", "cancelled"));
+      }
+      return std::unexpected(Failure(500, "image generation failed: " + ran.error()));
+    }
+    abandon_image.prepared = false;
+
+    const std::filesystem::path rgba_path = temp_output_dir / "image.rgba8";
+    std::error_code ec;
+    if (!std::filesystem::exists(rgba_path, ec) ||
+        std::filesystem::file_size(rgba_path, ec) != expected_rgba_bytes) {
+      return std::unexpected(
+          Failure(500, "image generation pipeline did not produce expected RGBA8 output",
+                  "image_output_missing"));
+    }
+    // The raw, decoded and encoded copies of this image (the earlier images
+    // of the request stay charged as their encoded text).
+    const std::uint64_t image_host_bytes = static_cast<std::uint64_t>(expected_rgba_bytes) * 3;
+    MemoryCharge working;
+    if (!working.Add(*memory_, image_host_bytes)) {
+      return std::unexpected(
+          api::MemoryRefusal(*memory_, image_host_bytes, "image output encoding"));
+    }
+    std::vector<std::uint8_t> rgba_bytes;
+    {
+      std::ifstream file(rgba_path, std::ios::binary);
+      rgba_bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    // Each image's output is its own: a stale file is never served again.
+    std::filesystem::remove(rgba_path, ec);
+    if (rgba_bytes.size() != expected_rgba_bytes) {
+      return std::unexpected(
+          Failure(500, "failed to read complete RGBA8 image output", "image_output_truncated"));
+    }
+    auto encoded_png =
+        api::EncodeImageAsBase64Png(rgba_bytes, request.adjusted_width, request.adjusted_height, 4);
+    if (!encoded_png) {
+      return std::unexpected(encoded_png.error());
+    }
+    const std::uint64_t resp_json_bytes = 256 + encoded_png->size() * 2;
+    if (!image_charge.Add(*memory_, resp_json_bytes)) {
+      return std::unexpected(api::MemoryRefusal(
+          *memory_, image_charge.bytes() + resp_json_bytes, "image response"));
+    }
+    res.b64_images.push_back(std::move(*encoded_png));
+    res.seeds.push_back(image_seed(index));
   }
 
-  api::ImageGenerationResult res;
   res.created = static_cast<std::int64_t>(std::time(nullptr));
   res.width = request.adjusted_width;
   res.height = request.adjusted_height;
   res.seed = base_seed;
   res.size_adjusted = request.size_adjusted;
   res.size_adjustment_log = request.size_adjustment_log;
-  res.b64_images.push_back(std::move(*encoded_png));
   if (ladder_ != nullptr) {
     ladder_->Served(m->name());
   }
