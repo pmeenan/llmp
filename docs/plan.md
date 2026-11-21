@@ -730,7 +730,7 @@ D1, D2 and T9 landed; details in the audit above):
       audio beside images in one model (needs E4B's vision tower and a model
       with two typed encoders; the
       [survey](experiments/m35-p4-audio/README.md#audio-beside-images-audio-2-survey-not-implemented)
-      is the brief; its own opus slice).
+      is the brief; its own frontier-model slice).
 - [ ] **I3 leftovers**: N5 done (fill3: `PrefillHint`/`PrefillStage` carry
       `embeds`/`spans`, so `Predict`'s future media chunks plan as their own
       shapes), N6 done (fill3: `BeginMediaPrompt` pays the session's

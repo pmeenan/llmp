@@ -1176,10 +1176,10 @@ rule 14); "It runs latency-sensitive measurements".
 
 ### Orchestration and token economy (AGENTS.md rule 13, full text)
 Draft trimmed the mechanical-work examples "(searches, inventories, log and test triage, harness
-runs, doc-only edits, rerun recipes)" and sonnet's slice list "(serving, API, config, importer
+runs, doc-only edits, rerun recipes)" and the worker model's slice list "(serving, API, config, importer
 mappings, tools, docs, reference scripts, gate runs)". Note: builder-rules.md also says the reviewer
-is opus only for heavy-path changes, otherwise sonnet at medium, and mechanical helpers sonnet or
-haiku at low effort; the orchestrator may want those lines here too.
+is a frontier model only for heavy-path changes, otherwise a worker model at medium, and mechanical
+helpers a worker or the cheapest model at low effort; the orchestrator may want those lines here too.
 
 ```
 13. **Orchestrating other agents.** Use a smaller, cheaper model for
@@ -1193,13 +1193,13 @@ haiku at low effort; the orchestrator may want those lines here too.
     docs/engine-components.md ("Migration and its gate").
     *Token economy (owner, 2026-11-13):* the strongest model is reserved
     for heavy-path builders (kernels, lowering, graphs, paging, numerics),
-    adversarial reviews and debugging; sonnet builds ordinary slices
+    adversarial reviews and debugging; a worker model builds ordinary slices
     (serving, API, config, importer mappings, tools, docs, reference
     scripts, gate runs). Set effort explicitly on every agent: low for
-    mechanical work, medium for everything else, opus included; high only
+    mechanical work, medium for everything else, frontier included; high only
     where a task is expected to really need it (a problem a medium attempt
     did not crack). Agents read logs, diffs and
-    transcripts by `tail`/`grep` or through a sonnet subagent that returns
+    transcripts by `tail`/`grep` or through a worker subagent that returns
     only its conclusion, hand off at about 60% context with a state list,
     decide quality questions under rule 11 instead of handing back, and
     keep hand-backs under about 60 lines.

@@ -343,18 +343,19 @@ review → commit loop, the heavy path, the ground rules in brief.
 13. **Orchestrating agents.** Give every builder and reviewer these rules and
     host limits; merges and merge checks stay with the main agent; keep the
     pipeline full (parallel small slices, review beside gates, fillers).
-    *Token economy (owner, 2026-11-13):* the strongest model only for
+    *Token economy (owner, 2026-11-13):* the frontier model only for
     heavy-path builders (kernels, lowering, graphs, paging, numerics),
-    adversarial reviews and debugging; sonnet for ordinary slices, cheaper
-    models for mechanical work. Effort on every agent: low mechanical, medium
-    otherwise (opus included), high only after medium failed. Read logs and
-    diffs by `tail`/`grep` or a sonnet subagent; from 60% context look for a
+    adversarial reviews and debugging; a worker model for ordinary slices, the
+    cheapest models for mechanical work (each harness maps these tiers to its
+    own models, e.g. CLAUDE.md). Effort on every agent: low mechanical, medium
+    otherwise (frontier included), high only after medium failed. Read logs and
+    diffs by `tail`/`grep` or a worker subagent; from 60% context look for a
     clean hand-back point, hand back by 70% at the latest (owner, 2026-11-15),
     with a state list; decide quality questions under rule 11; hand-backs under ~60
     lines. *Parity gaps are debugging (owner, 2026-11-16):* we have the
     references' source and binaries, so diff per op and per kernel against
-    what the reference actually runs; when a gap resists, escalate to a fable
-    agent at high effort, or pause with the set of stuck gaps for the owner to
+    what the reference actually runs; when a gap resists, escalate to the
+    strongest available frontier agent at high effort, or pause with the set of stuck gaps for the owner to
     hand to other model families. Detail: docs/workflow-reference.md ("Keeping the pipeline full");
     M3.6's specifics: docs/engine-components.md ("Migration and its gate").
 14. **Models are downloaded once, into the NAS archive** (D-114,

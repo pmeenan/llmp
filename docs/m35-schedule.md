@@ -49,105 +49,105 @@ plan routes to the owner although rule 3 would not.
 | ID | Item | Size | Res | Deps / conflicts | Owner? | Model |
 | --- | --- | --- | --- | --- | --- | --- |
 | D3a-close | Close D3a-f/-g/-h after d3ai | S | C | d3ai | no | orch |
-| D2f (D2f-1 7531a620, 1c 7fe5b4d7, 2 b0a7bd23, 2a edbfc13a, 2b 250efe5f landed; 2c, 2d, 3 open) | EXL3 0.18-0.39x of ExLlamaV3 (D2 follow-up, also the core of "EXL3 optimization"). Split: **D2f-1** reconstruct-into-cuBLAS for large rows (prefill); **D2f-2** grouped mixed-width routed-expert kernel (TensorFold #42 study); **D2f-3** ExLlamaV3 and TensorFold speed table on Muse/Gemma4/Qwen3.8-27B EXL3 | L (3×M) | F, X | EXL3; **after D5 lands** (D5 edits `recon_gemm.cc`, `cublas.cc`). Unblocks MiMo, CP-c, Muse EXL3 C1-C12 | no | opus (D2f-3 runs: sonnet) |
-| RingW | Window rings sized by the window plus a bounded slack (not the chunk); chunks past it attend in sub-segments; blocks D2f-2d's larger default chunk | M | F, X | FA-adjacent (`attention.cc` Emit, `step.cc` masks, `lower.cc` host masks), MEDIA (`llm_prompt.cc` PlanRows) | no | opus |
-| K2+I2D256 | Grouped FA tile for query-head group 4 (E4B, Llama 3.2 1B) and the D256 ncols2=4 MMA instance (Clef-Flash, Qwen3.5-9B) | M | F, X | FA; after G4 (same kernel family) | no | opus |
-| G4 | `mma_common` FA accumulates P·V in F16 when F32 is asked (RE-068): quality vs truth at 32K-262K, A/B speed, then F32 default or IR-contract change + decision entry | M | F, X (long runs) | FA; first in the FA chain; may resolve F16f | no (agent logs decision) | opus |
-| F16f (done 4a8eb4eb, bda2ccea) | E2B Q8_0 PPL fails with FA on (MMA path suspect) | S-M | F | FA; after G4 | no | opus |
-| F4a | Sinks operand on `fused.owner_attention` / `flash_attn_ext.owners*` (+2.2 ms a C4 step, gpt-oss) | M | F, X | FA; after K2 | no | opus |
-| F4b | Host turnaround between decode steps (6.2-7.3 ms idle vs 4.1 ms; the C8 gap) | M | F, X | runtime step loop; touches every model's decode, so time Gemma and gpt-oss | no | opus |
-| F4c | MMVQ bias/GLU MoE fusion (`mul_mat_vec_q_moe`) | M | F, X | VEC; **after d3ai lands** | no | opus |
-| G5 | TF32-allowed declared precision kind for PREC_F32 roles where neutral (DSv4, Qwen3.8) | M | F, X | numerics (D-126), `cublas.cc` (**D5 conflict**), PINS; after d3ai and D5 | no | opus |
-| G6 (+G6c) | Q8_1-activation FP4 MMQ prefill within 10% of FP4 | L | X | **external: GGML v0.10.0 via D3b**; MMQ | no | opus |
-| G7/G8 | G8 batch the ~24k pool-regrowth creates after a load; G7 prove or drop per-step churn | M | F, X (swap table first-output) | POOL, heavy path | no | opus |
-| S1 | Size `kLaneScratchBytes` from need (D-102); DSpark confidence as its own output kind; `deepseek4-dspark` GGUF mapping | M | C, F | SPEC; before S1b | no | opus |
-| S1b | (= Drafter confidence calibration screen's remainder) **S1b-1** per-request/per-depth acceptance profile replacing AdaptiveDepth where no worse; **S1b-2** verify graphs keyed by total rows (per-request rows/offsets as device inputs); **S1b-3** draft and verify as two graphs for confidence drafters; re-measure C2/C4 | L (3×M) | F, X (DSpark, Qwen3.8) | SPEC, PLANKEY; after S1; after d3ai (same DeepSeek baselines) | no | opus |
-| SampSpec (done 9010714d, 09ee7107) | Sampled speculation: device-native sampled verify, measured C1/C2/C4 + M9 criterion (PIT/KS, fixed seeds) | M-L | F, X | SPEC, SAMP; after S1b-2 and T6a | no | opus |
-| J1c (done 2909680f, eef90acf) | Slot-independent plans (state addresses as inputs); re-measure joined prefill on K1; drop the 2,048-row cap if unneeded | M-L | F, X | PLANKEY (conflicts S1b-2: do J1c first or give both to one builder) | no | opus |
-| T6a (done 4d432b0f, 1d9d5017) | One device pass for sampling, logsumexp and gathered logprobs (C1/C8 on Qwen3.8, DSv4; literal-route 4K) | M | F, X | SAMP; before SampSpec | no | opus |
-| T5 | Make shared-prefix checkpoint reuse eligibility deterministic (VisionServingGpu cohorts 2-3) | S-M | F | runtime `llm.cc` prefix reuse | no | opus |
-| CP | Carried perf. **CP-a** safetensors MXFP4 expert relayout at import (gpt-oss vs vLLM); **CP-b** NVFP4 attention projections on `fp8_scaled.split` (Ornith/Muse vs vLLM); **CP-c** = D2f-3; **CP-d** serving-level ExLlamaV3 harness | L | F, X; CP-d C | CP-a: IMP + layout read by MMQ, **after D3b** (inf); CP-b independent; CP-d tooling only | no | opus; CP-d sonnet |
-| SplitNVFP4 | Split NVFP4 experts' fast products (grouped vector decode product, block-scaled grouped GEMM over split scales); MXFP4/MXFP8 relayout of dense NVFP4 linears (carried from M3.6) | M-L | F, X | fold into CP-b (same NVFP4 projections) **(inf)** | no | opus |
-| I2BI | Per-alias batch-invariant mode (cuBLAS split-K, MMQ stream-k); F4's gpt-oss C4 contamination check first | M-L | F, X | MMQ → **after D3b**; contamination check (S, F) can run now | no | opus |
-| G6-crossovers | Re-measure vector-to-tile row boundary, `vector_rows`, gpt-oss 4,096 chunk, K1 threshold under Q8_1 | M | X | part of G6, after D3b | no | sonnet runs, opus reads |
+| D2f (D2f-1 7531a620, 1c 7fe5b4d7, 2 b0a7bd23, 2a edbfc13a, 2b 250efe5f landed; 2c, 2d, 3 open) | EXL3 0.18-0.39x of ExLlamaV3 (D2 follow-up, also the core of "EXL3 optimization"). Split: **D2f-1** reconstruct-into-cuBLAS for large rows (prefill); **D2f-2** grouped mixed-width routed-expert kernel (TensorFold #42 study); **D2f-3** ExLlamaV3 and TensorFold speed table on Muse/Gemma4/Qwen3.8-27B EXL3 | L (3×M) | F, X | EXL3; **after D5 lands** (D5 edits `recon_gemm.cc`, `cublas.cc`). Unblocks MiMo, CP-c, Muse EXL3 C1-C12 | no | frontier (D2f-3 runs: worker) |
+| RingW | Window rings sized by the window plus a bounded slack (not the chunk); chunks past it attend in sub-segments; blocks D2f-2d's larger default chunk | M | F, X | FA-adjacent (`attention.cc` Emit, `step.cc` masks, `lower.cc` host masks), MEDIA (`llm_prompt.cc` PlanRows) | no | frontier |
+| K2+I2D256 | Grouped FA tile for query-head group 4 (E4B, Llama 3.2 1B) and the D256 ncols2=4 MMA instance (Clef-Flash, Qwen3.5-9B) | M | F, X | FA; after G4 (same kernel family) | no | frontier |
+| G4 | `mma_common` FA accumulates P·V in F16 when F32 is asked (RE-068): quality vs truth at 32K-262K, A/B speed, then F32 default or IR-contract change + decision entry | M | F, X (long runs) | FA; first in the FA chain; may resolve F16f | no (agent logs decision) | frontier |
+| F16f (done 4a8eb4eb, bda2ccea) | E2B Q8_0 PPL fails with FA on (MMA path suspect) | S-M | F | FA; after G4 | no | frontier |
+| F4a | Sinks operand on `fused.owner_attention` / `flash_attn_ext.owners*` (+2.2 ms a C4 step, gpt-oss) | M | F, X | FA; after K2 | no | frontier |
+| F4b | Host turnaround between decode steps (6.2-7.3 ms idle vs 4.1 ms; the C8 gap) | M | F, X | runtime step loop; touches every model's decode, so time Gemma and gpt-oss | no | frontier |
+| F4c | MMVQ bias/GLU MoE fusion (`mul_mat_vec_q_moe`) | M | F, X | VEC; **after d3ai lands** | no | frontier |
+| G5 | TF32-allowed declared precision kind for PREC_F32 roles where neutral (DSv4, Qwen3.8) | M | F, X | numerics (D-126), `cublas.cc` (**D5 conflict**), PINS; after d3ai and D5 | no | frontier |
+| G6 (+G6c) | Q8_1-activation FP4 MMQ prefill within 10% of FP4 | L | X | **external: GGML v0.10.0 via D3b**; MMQ | no | frontier |
+| G7/G8 | G8 batch the ~24k pool-regrowth creates after a load; G7 prove or drop per-step churn | M | F, X (swap table first-output) | POOL, heavy path | no | frontier |
+| S1 | Size `kLaneScratchBytes` from need (D-102); DSpark confidence as its own output kind; `deepseek4-dspark` GGUF mapping | M | C, F | SPEC; before S1b | no | frontier |
+| S1b | (= Drafter confidence calibration screen's remainder) **S1b-1** per-request/per-depth acceptance profile replacing AdaptiveDepth where no worse; **S1b-2** verify graphs keyed by total rows (per-request rows/offsets as device inputs); **S1b-3** draft and verify as two graphs for confidence drafters; re-measure C2/C4 | L (3×M) | F, X (DSpark, Qwen3.8) | SPEC, PLANKEY; after S1; after d3ai (same DeepSeek baselines) | no | frontier |
+| SampSpec (done 9010714d, 09ee7107) | Sampled speculation: device-native sampled verify, measured C1/C2/C4 + M9 criterion (PIT/KS, fixed seeds) | M-L | F, X | SPEC, SAMP; after S1b-2 and T6a | no | frontier |
+| J1c (done 2909680f, eef90acf) | Slot-independent plans (state addresses as inputs); re-measure joined prefill on K1; drop the 2,048-row cap if unneeded | M-L | F, X | PLANKEY (conflicts S1b-2: do J1c first or give both to one builder) | no | frontier |
+| T6a (done 4d432b0f, 1d9d5017) | One device pass for sampling, logsumexp and gathered logprobs (C1/C8 on Qwen3.8, DSv4; literal-route 4K) | M | F, X | SAMP; before SampSpec | no | frontier |
+| T5 | Make shared-prefix checkpoint reuse eligibility deterministic (VisionServingGpu cohorts 2-3) | S-M | F | runtime `llm.cc` prefix reuse | no | frontier |
+| CP | Carried perf. **CP-a** safetensors MXFP4 expert relayout at import (gpt-oss vs vLLM); **CP-b** NVFP4 attention projections on `fp8_scaled.split` (Ornith/Muse vs vLLM); **CP-c** = D2f-3; **CP-d** serving-level ExLlamaV3 harness | L | F, X; CP-d C | CP-a: IMP + layout read by MMQ, **after D3b** (inf); CP-b independent; CP-d tooling only | no | frontier; CP-d worker |
+| SplitNVFP4 | Split NVFP4 experts' fast products (grouped vector decode product, block-scaled grouped GEMM over split scales); MXFP4/MXFP8 relayout of dense NVFP4 linears (carried from M3.6) | M-L | F, X | fold into CP-b (same NVFP4 projections) **(inf)** | no | frontier |
+| I2BI | Per-alias batch-invariant mode (cuBLAS split-K, MMQ stream-k); F4's gpt-oss C4 contamination check first | M-L | F, X | MMQ → **after D3b**; contamination check (S, F) can run now | no | frontier |
+| G6-crossovers | Re-measure vector-to-tile row boundary, `vector_rows`, gpt-oss 4,096 chunk, K1 threshold under Q8_1 | M | X | part of G6, after D3b | no | worker runs, frontier reads |
 
 ### Gemma 4, attention, audio, media plumbing
 
 | ID | Item | Size | Res | Deps / conflicts | Owner? | Model |
 | --- | --- | --- | --- | --- | --- | --- |
-| VQ | D-092 row-invariant verify plans for Gemma 3 and Gemma 4 26B/31B; D256 vec attention for verify rows; measure DSv4 and Qwen3.8 MTP verify-vs-decode parity | M | F, X | `lower.cc` verify selection (FA-adjacent: after K2); SPEC | no | opus |
-| J3 | Gemma 4 joined owners beyond 8,192 ctx / 4 slots; lift `owners_alone` where quality and speed hold | M | F, X | `gemma4.cc` (MAP-G4), after VQ | no | opus |
-| F16-N | F16 N2-N4 (`CheckReads` borrow, `PleLandingBound` default, `FromTensorAbsent` overload); S5 is M4 | S | C | none | no | sonnet |
-| F16e-rest | E4B/E2B leftovers: ~~qat UD-Q2_K_XL~~ (approved 2026-11-14); w4a16 ct (imports since F11-1; gate vs vLLM owed, speed after F11-2b); E2B's other formats (after F16f); history speculation for PLE/KV-shared targets (S3g-style gate) | L (4×S-M) | F, X | IMP for F16b; after F16f | no | opus; gate runs sonnet |
-| P4b-mt | Read the media token id from the checkpoint (not a mapping constant) | S | C, F | MAP-G4, IMP | no | sonnet + opus review |
-| N2 | Full encoder-input identity for media-key reuse; `RunPrefill` backstop unreachable | S-M | C, F | MEDIA | no | opus |
-| N3 | Plan each audio clip once per request, with a test | S | C | MEDIA | no | sonnet |
-| AudioG | Multi-sample precision spreads for audio gates; audio beside images in one model (E4B vision tower); safetensors audio tower | M (3×S-M) | F; tower: IMP | MEDIA; E4B vision tower overlaps P3b | no | spreads: sonnet; towers: opus |
-| I3-left | N5 media chunks as plain shapes in `Predict`; N6 host-metadata pay; N7 `last_outputs` caller; M-RoPE position input (with P3b-1); device-port injected rows (discrete) | S each; device-port M | C; device-port W | MEDIA | no | sonnet (N5-N7), opus (M-RoPE, device-port) |
-| MediaAPI | `ParseAudioSpeechRequest` base64 peak, transcription copy, MP4 results unspillable (with P8), `ReadSafetensorsFileHeader` only in tests | S-M | C | MEDIA; parser = heavy path | no | opus |
+| VQ | D-092 row-invariant verify plans for Gemma 3 and Gemma 4 26B/31B; D256 vec attention for verify rows; measure DSv4 and Qwen3.8 MTP verify-vs-decode parity | M | F, X | `lower.cc` verify selection (FA-adjacent: after K2); SPEC | no | frontier |
+| J3 | Gemma 4 joined owners beyond 8,192 ctx / 4 slots; lift `owners_alone` where quality and speed hold | M | F, X | `gemma4.cc` (MAP-G4), after VQ | no | frontier |
+| F16-N | F16 N2-N4 (`CheckReads` borrow, `PleLandingBound` default, `FromTensorAbsent` overload); S5 is M4 | S | C | none | no | worker |
+| F16e-rest | E4B/E2B leftovers: ~~qat UD-Q2_K_XL~~ (approved 2026-11-14); w4a16 ct (imports since F11-1; gate vs vLLM owed, speed after F11-2b); E2B's other formats (after F16f); history speculation for PLE/KV-shared targets (S3g-style gate) | L (4×S-M) | F, X | IMP for F16b; after F16f | no | frontier; gate runs worker |
+| P4b-mt | Read the media token id from the checkpoint (not a mapping constant) | S | C, F | MAP-G4, IMP | no | worker + frontier review |
+| N2 | Full encoder-input identity for media-key reuse; `RunPrefill` backstop unreachable | S-M | C, F | MEDIA | no | frontier |
+| N3 | Plan each audio clip once per request, with a test | S | C | MEDIA | no | worker |
+| AudioG | Multi-sample precision spreads for audio gates; audio beside images in one model (E4B vision tower); safetensors audio tower | M (3×S-M) | F; tower: IMP | MEDIA; E4B vision tower overlaps P3b | no | spreads: worker; towers: frontier |
+| I3-left | N5 media chunks as plain shapes in `Predict`; N6 host-metadata pay; N7 `last_outputs` caller; M-RoPE position input (with P3b-1); device-port injected rows (discrete) | S each; device-port M | C; device-port W | MEDIA | no | worker (N5-N7), frontier (M-RoPE, device-port) |
+| MediaAPI | `ParseAudioSpeechRequest` base64 peak, transcription copy, MP4 results unspillable (with P8), `ReadSafetensorsFileHeader` only in tests | S-M | C | MEDIA; parser = heavy path | no | frontier |
 
 ### Quality, formats, API, tests
 
 | ID | Item | Size | Res | Deps / conflicts | Owner? | Model |
 | --- | --- | --- | --- | --- | --- | --- |
-| F11b (done d5005e1b, cbbe4e91) | GPTQ `desc_act` and compressed-tensors `actorder=group` (act-order permutation, every quant); then C9's GPTQ decode vs its library | M | C, F | IMP (heavy path); unblocks F11 GPTQ and C9 | no | opus |
-| DL-types | Archive checkpoints carrying EXL3 3inst and GGML Q5_0/Q8_1/Q8_K/IQ1_S/IQ1_M/TQ1_0/NVFP4/Q2_0 tensors; real-tensor decode tests (C9 owed) | S + S | D, then C/F | none | no | sonnet |
-| SelfArt (done e6717772, c70f41a9) | Self-contained artifacts: import keeps every serving input; config tokenizer/template paths are overrides; tools/tests read artifacts; reference runs stage on demand | M | C, F | IMP (safetensors reader; F7c rebase), PINS (Qwen3.8 ModelOpt/MLX re-import, store link) | no | opus |
-| CTK (done 98129ea6) | `chat_template_kwargs` on the chat route and template interpreter (Muse `reasoning_strength`) | M | C, F | public API = heavy path; **plan says owner** for the canonical Muse template (checkpoint vs GGUF); rule 3 would let the agent choose and record. Ask once, don't block: implement both, choose default after | plan says owner | opus |
-| NormFold | `FoldTensors`/`ValidateFoldReceipts` flag-aware; Muse folds only flagged norms | S-M | C, F (Muse model test) | IMP, PINS (Muse artifact digest changes → re-import) | no | opus |
-| GLM-F5 | q8_0 KV refusal at planning; `trailing_layers_key` without NextN; router-id export; archive a GLM-4.7-Flash K-quant and MXFP4_MOE | M (3×S) + D | C, F, D | IMP for trailing key | no | sonnet (download), opus (fixes) |
-| Ornith-F2 | NVFP4 qualification (optional per-alias W8A8 FP8); C1-C12, swap, long context | M | F, X | CP-b first for useful speed numbers; MTP head = P2d | no | sonnet runs, opus |
-| Muse-F3 | Dialect types a prefixed `text_config.layer_types` key; NVFP4/EXL3 C1-C12, swap, long ctx | S + M | C; F, X | key: IMP; runs after CP-b / D2f | no | sonnet |
-| I1-left | Negative `CheckMulMat` alignment test; MMVF 4-not-8 stride GPU test; iSTFT decomposed taps; `conv1d.direct` measure; `kConv3d` (with P5); cumsum/interp and LSTM `h_seq` (with P6c Kokoro) | S each | C, F | per pipeline | no | sonnet / opus for kernels |
-| P2a-d | Qwen3.8-27B Q8_0/BF16 MTP: depth gate, greedy equality, C2/C4, plain control at 230K | M | X (long) | Qwen3.8 baselines (spark-b) | no | sonnet runs |
-| EAGLE3-f | `norm_before_fc` precedence, `target_layers` sort, drafter vs target vocab check, `as_llama` refusal reason | S | C | `spec/mappings/drafters.cc`; before P2c | no | sonnet |
-| ImgPin | Bisect commit that moved `IMAGE_PIXELS_SHA256` (3b7770ca→93356574), record, update pin | S-M | F (image gen per bisect step) | PINS; **plan says owner decision** to update the pin | plan says owner | sonnet bisect, opus judgment |
-| R0 | Hash-lock reference images (pip transitive deps, TTS apt); refresh baked driver copies; record espeak-ng (GPL, reference-only) under D-017 | S-M | C (docker builds on Spark `--shared`) | none | **yes: GPL tool record is a license entry** (confirm category) | sonnet |
-| ClefSeed | Clef rebuild seed recovery (with P1b); Alibaba copyright line on `tests/support/clef_head_oracle.*` (rule 12) | S | C | P1b | rule-12 judgment (agent) | sonnet |
-| ImpHelper | Share flattened-array parent classification (`image_pipeline.cc`, `normalize.cc`) | S | C | IMP (light) | no | sonnet |
-| CheckTiers | `mise run check`: format, headers, cross (workstation qemu lacks `/lib/ld-linux-aarch64.so.1`), tidy (~11.4K hits). Split: **CT-1** format+headers (S); **CT-2** qemu loader (S; may need a host package, **(inf)** possibly owner sudo); **CT-3** tidy by module (L, mechanical, many small slices) | M-L | C (W under hostlock) | touches many files: run CT-3 per module only where no builder is active | CT-2 maybe | sonnet |
-| Lint-rest | `x>=N && x<=N`, `(x^N)==0`, constexpr width fns, `std::array` sizes in `llmp_boundaries.py` | S | C | none | no | sonnet |
-| KVQ4 | `Q4_0` as a KV-cache encoding setting (carried from M3.6). **Done 2026-11-16 as a refusal:** choice, kernels (0024, `llmp.kv_decode.f16`) and plumbing landed; gate fails, `q4_0` refuses at setup; follow-up KVQ4-2 | S-M | C, F | config schema (public = heavy path) | no | opus |
-| Clef-ctx | Explicit 262,144 context refuses at setup; Clef-Flash GGUF fixed ~11 ms a request | S + M | F, X | decision runner | no | opus |
-| Tripwires | Run decode-against-prefill (KL/top-1/top-10, three-way noise floor) and sampler PIT/KS on every served family's real rollouts; declare bounds from measured baselines first | M | F (models) | after T6a for logprobs **(inf)**; no default changes | no | opus designs bounds, sonnet runs |
-| Pager-PE | Adopt partial eviction for ordinary serving only after a never-worse-than-full cold-switch gate (cold first-arrival now +11.9%) | L | X (swap tables, whole host) | POOL (conflicts G8), heavy path; load-bearing floor "never worse than a full swap" is kept, not changed | no (unless the floor is relaxed) | opus |
-| C7 (done 1359249b) | Remove fabricated PCM speaker embeddings and dummy codec codes from the speech reference helper; voice-cache key; refuse cloning without a bound speaker encoder | S-M | C | PIPE; before P6 | no | opus (rule 11 correctness) |
-| C9-rest | Real-weight comparisons for model-step tests (Phi-3.5, Command-R, Bonsai, Llama 4, gpt-oss, Nemotron-H, Muse); DSpark confidence-head independent reference; final support-matrix reassessment | rides on family slices; final S-M | F | each family's Q-gate; closeout | no | opus |
-| FamClose | Orchestrator review-and-land of F1, P2a, P2b, F2, F4, F3, F5 ("open until the orchestrator's review lands it"): confirm follow-ups are captured, tick | S each (M total) | C | DOCS | no | opus reviewer |
+| F11b (done d5005e1b, cbbe4e91) | GPTQ `desc_act` and compressed-tensors `actorder=group` (act-order permutation, every quant); then C9's GPTQ decode vs its library | M | C, F | IMP (heavy path); unblocks F11 GPTQ and C9 | no | frontier |
+| DL-types | Archive checkpoints carrying EXL3 3inst and GGML Q5_0/Q8_1/Q8_K/IQ1_S/IQ1_M/TQ1_0/NVFP4/Q2_0 tensors; real-tensor decode tests (C9 owed) | S + S | D, then C/F | none | no | worker |
+| SelfArt (done e6717772, c70f41a9) | Self-contained artifacts: import keeps every serving input; config tokenizer/template paths are overrides; tools/tests read artifacts; reference runs stage on demand | M | C, F | IMP (safetensors reader; F7c rebase), PINS (Qwen3.8 ModelOpt/MLX re-import, store link) | no | frontier |
+| CTK (done 98129ea6) | `chat_template_kwargs` on the chat route and template interpreter (Muse `reasoning_strength`) | M | C, F | public API = heavy path; **plan says owner** for the canonical Muse template (checkpoint vs GGUF); rule 3 would let the agent choose and record. Ask once, don't block: implement both, choose default after | plan says owner | frontier |
+| NormFold | `FoldTensors`/`ValidateFoldReceipts` flag-aware; Muse folds only flagged norms | S-M | C, F (Muse model test) | IMP, PINS (Muse artifact digest changes → re-import) | no | frontier |
+| GLM-F5 | q8_0 KV refusal at planning; `trailing_layers_key` without NextN; router-id export; archive a GLM-4.7-Flash K-quant and MXFP4_MOE | M (3×S) + D | C, F, D | IMP for trailing key | no | worker (download), frontier (fixes) |
+| Ornith-F2 | NVFP4 qualification (optional per-alias W8A8 FP8); C1-C12, swap, long context | M | F, X | CP-b first for useful speed numbers; MTP head = P2d | no | worker runs, frontier |
+| Muse-F3 | Dialect types a prefixed `text_config.layer_types` key; NVFP4/EXL3 C1-C12, swap, long ctx | S + M | C; F, X | key: IMP; runs after CP-b / D2f | no | worker |
+| I1-left | Negative `CheckMulMat` alignment test; MMVF 4-not-8 stride GPU test; iSTFT decomposed taps; `conv1d.direct` measure; `kConv3d` (with P5); cumsum/interp and LSTM `h_seq` (with P6c Kokoro) | S each | C, F | per pipeline | no | worker / frontier for kernels |
+| P2a-d | Qwen3.8-27B Q8_0/BF16 MTP: depth gate, greedy equality, C2/C4, plain control at 230K | M | X (long) | Qwen3.8 baselines (spark-b) | no | worker runs |
+| EAGLE3-f | `norm_before_fc` precedence, `target_layers` sort, drafter vs target vocab check, `as_llama` refusal reason | S | C | `spec/mappings/drafters.cc`; before P2c | no | worker |
+| ImgPin | Bisect commit that moved `IMAGE_PIXELS_SHA256` (3b7770ca→93356574), record, update pin | S-M | F (image gen per bisect step) | PINS; **plan says owner decision** to update the pin | plan says owner | worker bisect, frontier judgment |
+| R0 | Hash-lock reference images (pip transitive deps, TTS apt); refresh baked driver copies; record espeak-ng (GPL, reference-only) under D-017 | S-M | C (docker builds on Spark `--shared`) | none | **yes: GPL tool record is a license entry** (confirm category) | worker |
+| ClefSeed | Clef rebuild seed recovery (with P1b); Alibaba copyright line on `tests/support/clef_head_oracle.*` (rule 12) | S | C | P1b | rule-12 judgment (agent) | worker |
+| ImpHelper | Share flattened-array parent classification (`image_pipeline.cc`, `normalize.cc`) | S | C | IMP (light) | no | worker |
+| CheckTiers | `mise run check`: format, headers, cross (workstation qemu lacks `/lib/ld-linux-aarch64.so.1`), tidy (~11.4K hits). Split: **CT-1** format+headers (S); **CT-2** qemu loader (S; may need a host package, **(inf)** possibly owner sudo); **CT-3** tidy by module (L, mechanical, many small slices) | M-L | C (W under hostlock) | touches many files: run CT-3 per module only where no builder is active | CT-2 maybe | worker |
+| Lint-rest | `x>=N && x<=N`, `(x^N)==0`, constexpr width fns, `std::array` sizes in `llmp_boundaries.py` | S | C | none | no | worker |
+| KVQ4 | `Q4_0` as a KV-cache encoding setting (carried from M3.6). **Done 2026-11-16 as a refusal:** choice, kernels (0024, `llmp.kv_decode.f16`) and plumbing landed; gate fails, `q4_0` refuses at setup; follow-up KVQ4-2 | S-M | C, F | config schema (public = heavy path) | no | frontier |
+| Clef-ctx | Explicit 262,144 context refuses at setup; Clef-Flash GGUF fixed ~11 ms a request | S + M | F, X | decision runner | no | frontier |
+| Tripwires | Run decode-against-prefill (KL/top-1/top-10, three-way noise floor) and sampler PIT/KS on every served family's real rollouts; declare bounds from measured baselines first | M | F (models) | after T6a for logprobs **(inf)**; no default changes | no | frontier designs bounds, worker runs |
+| Pager-PE | Adopt partial eviction for ordinary serving only after a never-worse-than-full cold-switch gate (cold first-arrival now +11.9%) | L | X (swap tables, whole host) | POOL (conflicts G8), heavy path; load-bearing floor "never worse than a full swap" is kept, not changed | no (unless the floor is relaxed) | frontier |
+| C7 (done 1359249b) | Remove fabricated PCM speaker embeddings and dummy codec codes from the speech reference helper; voice-cache key; refuse cloning without a bound speaker encoder | S-M | C | PIPE; before P6 | no | frontier (rule 11 correctness) |
+| C9-rest | Real-weight comparisons for model-step tests (Phi-3.5, Command-R, Bonsai, Llama 4, gpt-oss, Nemotron-H, Muse); DSpark confidence-head independent reference; final support-matrix reassessment | rides on family slices; final S-M | F | each family's Q-gate; closeout | no | frontier |
+| FamClose | Orchestrator review-and-land of F1, P2a, P2b, F2, F4, F3, F5 ("open until the orchestrator's review lands it"): confirm follow-ups are captured, tick | S each (M total) | C | DOCS | no | frontier reviewer |
 
 ### Families, formats, pipelines (the big blocks)
 
 | ID | Item | Size | Res | Deps / conflicts | Owner? | Model |
 | --- | --- | --- | --- | --- | --- | --- |
-| F9a (done) | Phi-3.5 + Command-R 7B real-weight Q-gate vs llama.cpp (legacy tier) | M | F, X | archived; reuse generic dense mapping | no | opus build, sonnet gates |
-| F9b | Bonsai-27B Q1_0 (+Q4_1 DSpark drafter), Ternary Q2_0/PQ2_0 vs PrismML's llama.cpp fork | M | F, X | reference container for the fork (provenance record, MIT **(inf)**) | no | opus |
-| F9c | Rotated Hadamard Bonsai-2 (`prism.hadamard.*`) instead of refusing | M | F | new IR/kernel op; after F9b | no | opus |
-| F9d | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes | no | opus |
-| F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | opus |
-| F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692, F7d c7db71b5 landed; F7e open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | opus |
-| F8 | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 pack after D2f; EAGLE after EAGLE3-f/P2c | no | opus |
-| F11 | Llama 3.3 70B AWQ (+GPTQ after F11b) vs vLLM; Nemotron 3 Super 120B NVFP4 vs vLLM (Mamba2 SSD from C3) | L (2×M-L) | F, X | F11b for GPTQ; vLLM reference containers | no | opus |
-| F12 | MLX affine: serve-qualify Qwen3.8 Flash Next MLX (and 27B MLX) against TensorFold, same format | M | F, X | TensorFold pin stays until exit re-pin | no | sonnet runs, opus |
-| F13 | Nemotron 3.5 Super VL NVFP4 (+P2e LiLiCorr) | L | F, X | after F11's Nemotron and P3b tower work | no | opus |
-| F14 | Qwen3.8 Flash Next FP4-Local (CSF importer done) | M | F, X | Qwen3.8 baselines (spark-b) | no | opus |
-| F15 | Ripple-65B Preview | L | F, X | **external: merged llama.cpp #31692 / vLLM #65745 release**; re-pin "Preview" at bring-up | no | opus |
-| MiMo | MiMo-V2.6-Flash-RL EXL3 2.27 bpw (+MTP, DFlash) | L | F, X | after D2f-2 (grouped mixed-width experts) | no | opus |
-| P2c | EAGLE-3 for gpt-oss (YaRN `truncate:false`, joined-tap feature input) | M | F, X | after EAGLE3-f; D3c moves YaRN `truncate` (re-touch after D3b/D3c) | no | opus |
-| P2d | Ornith MTP head (blk.40), Muse assistant/DFlash, Gemma 4 MTP drafters | M each | F, X | SPEC | no | opus |
-| A2 | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | opus |
+| F9a (done) | Phi-3.5 + Command-R 7B real-weight Q-gate vs llama.cpp (legacy tier) | M | F, X | archived; reuse generic dense mapping | no | frontier build, worker gates |
+| F9b | Bonsai-27B Q1_0 (+Q4_1 DSpark drafter), Ternary Q2_0/PQ2_0 vs PrismML's llama.cpp fork | M | F, X | reference container for the fork (provenance record, MIT **(inf)**) | no | frontier |
+| F9c | Rotated Hadamard Bonsai-2 (`prism.hadamard.*`) instead of refusing | M | F | new IR/kernel op; after F9b | no | frontier |
+| F9d | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes | no | frontier |
+| F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | frontier |
+| F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692, F7d c7db71b5 landed; F7e open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | frontier |
+| F8 | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 pack after D2f; EAGLE after EAGLE3-f/P2c | no | frontier |
+| F11 | Llama 3.3 70B AWQ (+GPTQ after F11b) vs vLLM; Nemotron 3 Super 120B NVFP4 vs vLLM (Mamba2 SSD from C3) | L (2×M-L) | F, X | F11b for GPTQ; vLLM reference containers | no | frontier |
+| F12 | MLX affine: serve-qualify Qwen3.8 Flash Next MLX (and 27B MLX) against TensorFold, same format | M | F, X | TensorFold pin stays until exit re-pin | no | worker runs, frontier |
+| F13 | Nemotron 3.5 Super VL NVFP4 (+P2e LiLiCorr) | L | F, X | after F11's Nemotron and P3b tower work | no | frontier |
+| F14 | Qwen3.8 Flash Next FP4-Local (CSF importer done) | M | F, X | Qwen3.8 baselines (spark-b) | no | frontier |
+| F15 | Ripple-65B Preview | L | F, X | **external: merged llama.cpp #31692 / vLLM #65745 release**; re-pin "Preview" at bring-up | no | frontier |
+| MiMo | MiMo-V2.6-Flash-RL EXL3 2.27 bpw (+MTP, DFlash) | L | F, X | after D2f-2 (grouped mixed-width experts) | no | frontier |
+| P2c | EAGLE-3 for gpt-oss (YaRN `truncate:false`, joined-tap feature input) | M | F, X | after EAGLE3-f; D3c moves YaRN `truncate` (re-touch after D3b/D3c) | no | frontier |
+| P2d | Ornith MTP head (blk.40), Muse assistant/DFlash, Gemma 4 MTP drafters | M each | F, X | SPEC | no | frontier |
+| A2 | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | frontier |
 | QFmt | Quantization-formats umbrella: speed parity vs same-format refs per format; closes when CP, D2f, F11, F12, F14 report by format | rollup S | C | those slices | no | orch |
-| P3b-1 | Qwen3-VL vision tower (27 layers, 2×2 merge, interleaved M-RoPE) for Qwen3.8-27B/Ornith/Bonsai/Clef; wires I3's M-RoPE input (P3b-1a 4251451f M-RoPE and P3b-1b 3e539765 the tower landed; remaining: Ornith/Bonsai images, Clef-Omni, edits) | L | F, X | MEDIA, PIPE; unlocks P1c, P7a, P5 | no | opus |
-| P3b-2 | Other towers: Llama 4 tiles, Pixtral (Mistral 4), Muse images, MiMo, DSv4 Vision-Exp N-layout (CSF archived) | L (per tower M) | F | each after its family LLM | no | opus |
-| P5 | Video input (Gemma 4 frames, Qwen3-VL 2 fps, `kConv3d`) | L | F | after P3b-1 | no | opus |
-| P1b/P1c | Clef-Omni (Qwen3-Omni thinker + encoders) and Clef/Clef-Flash images; KEV | L | F, X | after P3b-1; ClefSeed | no | opus |
-| P6a | Qwen3-TTS (talker + code2wav; shared with Omni's), voice cache, TTFA | L | F, X | after C7; PIPE | no | opus |
-| P6b | Breeze-TTS-2 | L | F | after P6a (codec/depth decoder reuse **(inf)**) | no | opus |
-| P6c | Kokoro-82M (misaki G2P native; espeak-ng fallback in the copyleft tier, D-080) | L | F | I1 cumsum/interp/LSTM; pickle import exists | copyleft module already allowed by D-080 | opus |
-| P7a | Qwen-Image edits (`/v1/images/edits`, `/sdapi/v1/img2img`) | M-L | F | reference-image tower (P3b-1 family **(inf)**); ImgPin first so the image gate is citable | no | opus |
-| P7b | Image batched waves (`n > 1` itself serves, C8-N); Ming-Image-0.1-Design composition (RGBA) | L | F, X | after P7a | no | opus |
-| P8 | MiniMax H3 text/image-to-video on `/v1/videos` jobs; MP4 result spill (moved from MediaAPI) | L | F | after P5/P7 phase sharing | no (license informational, D-087) | opus |
-| StoredImgSpec | Stored per-geometry image spec (with U8; carried from M3.6) | M | C, F | with P7a/P7b | no | opus |
-| IC6 | Closeout: full all-models sweep (split across both Sparks), `cpu` preset build, `check:full`/`check:spark`, TensorFold re-pin, support matrix, M3.5 record | L | X (both hosts), W | everything | commit of record only (standing auth) | opus orch, sonnet runs |
+| P3b-1 | Qwen3-VL vision tower (27 layers, 2×2 merge, interleaved M-RoPE) for Qwen3.8-27B/Ornith/Bonsai/Clef; wires I3's M-RoPE input (P3b-1a 4251451f M-RoPE and P3b-1b 3e539765 the tower landed; remaining: Ornith/Bonsai images, Clef-Omni, edits) | L | F, X | MEDIA, PIPE; unlocks P1c, P7a, P5 | no | frontier |
+| P3b-2 | Other towers: Llama 4 tiles, Pixtral (Mistral 4), Muse images, MiMo, DSv4 Vision-Exp N-layout (CSF archived) | L (per tower M) | F | each after its family LLM | no | frontier |
+| P5 | Video input (Gemma 4 frames, Qwen3-VL 2 fps, `kConv3d`) | L | F | after P3b-1 | no | frontier |
+| P1b/P1c | Clef-Omni (Qwen3-Omni thinker + encoders) and Clef/Clef-Flash images; KEV | L | F, X | after P3b-1; ClefSeed | no | frontier |
+| P6a | Qwen3-TTS (talker + code2wav; shared with Omni's), voice cache, TTFA | L | F, X | after C7; PIPE | no | frontier |
+| P6b | Breeze-TTS-2 | L | F | after P6a (codec/depth decoder reuse **(inf)**) | no | frontier |
+| P6c | Kokoro-82M (misaki G2P native; espeak-ng fallback in the copyleft tier, D-080) | L | F | I1 cumsum/interp/LSTM; pickle import exists | copyleft module already allowed by D-080 | frontier |
+| P7a | Qwen-Image edits (`/v1/images/edits`, `/sdapi/v1/img2img`) | M-L | F | reference-image tower (P3b-1 family **(inf)**); ImgPin first so the image gate is citable | no | frontier |
+| P7b | Image batched waves (`n > 1` itself serves, C8-N); Ming-Image-0.1-Design composition (RGBA) | L | F, X | after P7a | no | frontier |
+| P8 | MiniMax H3 text/image-to-video on `/v1/videos` jobs; MP4 result spill (moved from MediaAPI) | L | F | after P5/P7 phase sharing | no (license informational, D-087) | frontier |
+| StoredImgSpec | Stored per-geometry image spec (with U8; carried from M3.6) | M | C, F | with P7a/P7b | no | frontier |
+| IC6 | Closeout: full all-models sweep (split across both Sparks), `cpu` preset build, `check:full`/`check:spark`, TensorFold re-pin, support matrix, M3.5 record | L | X (both hosts), W | everything | commit of record only (standing auth) | frontier orch, worker runs |
 
 ### Unserved inventory (2026-11-16)
 
@@ -163,7 +163,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | Llama 4 Scout NVFP4 | speed vs vLLM: 8K prefill 1722-1742 tok/s (-42%), C2 26.86 (-11%), C4 31.34 (-32%); 8K decode, C1 pass; one C4 request parts from solo (1.6 nats, I2); Appr. | F7 | F7d | shared NVFP4 MoE lowering |
 | Llama 4 Scout GGUF UD-Q4_K_XL | gates pass; Appr.; vision tower | F7, APPR (new), P3b-2 | none | approval slice |
 | Mistral Small 4 119B (GGUF Q4_K_XL, MXFP4_MOE, EXL3, EAGLE) | GGUF served (quality-gated, faster than llama.cpp v1.0.0); EXL3 2.03/3.03/4.03 quality-gated, not approved until speed passes (0.86-0.89x decode; prefill 0.37-0.40x, 2.03 now 0.69x after F8b vs ExLlamaV3) | F8 | F8 | EXL3 pack after D2f; EAGLE after P2c; Pixtral tower P3b-2 |
-| Kimi-Linear-48B Q8_0 | KDA kernel and serving | F6 | none | opus slice |
+| Kimi-Linear-48B Q8_0 | KDA kernel and serving | F6 | none | frontier slice |
 | Qwen3.5/3.6 (4B NVFP4 GGUF, 35B-A3B MLX; 9B, 27B not archived) | no real-weight comparison | Q35 (new) | none | F12 for MLX; download |
 | Qwen3.8-27B EXL3 4.0/3.0, FP8, NVFP4, MLX 4-bit | no gate, Appr. | F10a, F11c (new), F12 | none | D2f-3, F7d, F12 |
 | Qwen3.8 Flash Next FP4-Local, CSF-QAD, EXL3 3.05, Q3_K_XL | imported only; Appr. covers modelopt, mlx, IQ3_XXS | F14, D2f-3 | none | spark-b baselines |
@@ -208,11 +208,11 @@ host. Workstation: hostlocked `--gpu` discrete tests and light work only.
 
 | Lane | Builder | Timing host | Theme |
 | --- | --- | --- | --- |
-| A | opus | spark-b | DeepSeek/Qwen3.8 numerics and speculation; takes D3b when v0.10.0 ships |
-| B | opus | spark | GGML flash-attention chain and Gemma 4, then EXL3 |
-| C | opus (with sonnet executors) | both, short windows | LLM families and import |
-| D | opus | spark (functional) | C8 pipelines: towers, decision, TTS, image, video |
-| Filler | sonnet executors, spawned by the orchestrator | shared slots only | S pool below; gate and harness queues for A-D |
+| A | frontier | spark-b | DeepSeek/Qwen3.8 numerics and speculation; takes D3b when v0.10.0 ships |
+| B | frontier | spark | GGML flash-attention chain and Gemma 4, then EXL3 |
+| C | frontier (with worker executors) | both, short windows | LLM families and import |
+| D | frontier | spark (functional) | C8 pipelines: towers, decision, TTS, image, video |
+| Filler | worker executors, spawned by the orchestrator | shared slots only | S pool below; gate and harness queues for A-D |
 
 ## 3. Queues per lane (in order; → = hard edge)
 
@@ -222,7 +222,7 @@ host. Workstation: hostlocked `--gpu` discrete tests and light work only.
 3. S1 → S1b-1 → S1b-2 → S1b-3 → HDraft (history drafts beside a drafter, across turns and requests; needs S1b's acceptance profile). Do J1c first or in the same builder, since S1b-2 and J1c both change plan/graph keys (PLANKEY).
 4. T6a. It can run in Lane C if A is busy, but must land before step 5.
 5. SampSpec.
-6. P2a-d gate runs (sonnet), F14, F12 timing. These are fillers for spark-b's queue between A's gates.
+6. P2a-d gate runs (worker), F14, F12 timing. These are fillers for spark-b's queue between A's gates.
 7. **Pre-empt when GGML v0.10.0 ships:** D3b (prep in `llmp-wt/d3b`, base 57c3bc88; rebase onto current main) + G6/G6c → D3c → G6-crossovers → I2BI → CP-a.
 
 **Lane B (spark timing, after D5's Gemma gate)**
@@ -344,7 +344,7 @@ CT-1, ClefSeed copyright line, GLM-F5 `trailing_layers_key` and the q8_0-KV conf
 - QFmt coverage-by-format table update (orch)
 - List the old U7 worktrees (`llmp-m35-u7*`, `llmp-u7a-*`, the two prunable `/tmp` ones) for the owner, per rule 8
 
-Downloads and staging (sonnet; hostlock; never stage onto a host while it runs a timing gate):
+Downloads and staging (worker; hostlock; never stage onto a host while it runs a timing gate):
 - DL-types
 - GLM-4.7-Flash K-quant + MXFP4_MOE
 - gemma-4-26B MXFP4_MOE **(inf: not in the archive listing)**
@@ -414,9 +414,9 @@ timing-heavy XM slices run at once, so exclusive time stays available for gates.
 9. **Checkpoint failure handling.** If an IC fails, bisect across the slices since the previous IC before more land. Pausing merges must not pause builders; they keep working in their worktrees.
 10. **Ten-minute rule.** Long-context gates (G4 at 262K, P2a at 230K, F14) are needed now, so they run, each with its expected time and reason in its first log line. Batch them so one model load serves several rungs.
 
-## 6. Sonnet vs opus
+## 6. Worker vs frontier models
 
-**Sonnet (mechanical):**
+**Worker model (mechanical):**
 - downloads and staging
 - gate, harness and rerun queues (D2f-3, P2a-d, F12, Ornith/Muse C1-C12, AudioG spreads, Tripwire runs, G6-crossovers)
 - the ImgPin bisect
@@ -427,7 +427,7 @@ timing-heavy XM slices run at once, so exclusive time stays available for gates.
 - the DOCS drafts the orchestrator then edits
 - triage of Spark logs
 
-**Opus:**
+**Frontier model:**
 - every kernel slice (FA chain, D2f-1/2, F4a/c, CP-a/b, SplitNVFP4, G6, D3b, I2BI)
 - numerics and IR contracts (G4, G5)
 - scheduler and graph keys (S1, S1b, J1c, SampSpec, T6a, F4b)
@@ -440,6 +440,6 @@ timing-heavy XM slices run at once, so exclusive time stays available for gates.
 
 - **spark-b:** leave d3ai's queue alone.
 - **spark:** D5's shared work continues. Start Lane C's F11b build there (`--shared`, one slot) and Lane D's C7 (CPU).
-- **Orchestrator:** FamClose reviews (read-only); spawn one sonnet executor for DL-types, the GLM downloads and the U7 worktree list.
+- **Orchestrator:** FamClose reviews (read-only); spawn one worker executor for DL-types, the GLM downloads and the U7 worktree list.
 - **Lane B:** start G4's code and quality harness now (CPU and build only), and queue its first exclusive run after D5's Gemma gate on spark.
 - **Lane A:** write S1's lane-scratch sizing (CPU) while d3ai finishes; start G5 at IC-1.
