@@ -228,7 +228,11 @@ review → commit loop, the heavy path, the ground rules in brief.
      2026-11-15). All other GPU work, quality gates and dumps included, is
      `--gpu-functional --mem <measured peak>`; builds and tests `--shared`, as
      many as memory and spark-job's CPU budget admit (SchedFill); never a build
-     beside timing; size `--mem` from `spark-job report` peaks.
+     beside timing; size `--mem` from `spark-job report` peaks (spark-job
+     defaults it from the recorded peak). Timing windows (owner, 2026-11-21):
+     a slice folds all its timing arms into one `--gpu` job; spark-job runs
+     queued exclusive jobs back to back so a host drains rarely; at most 2
+     queued jobs per slice per host.
    - Workstation work runs under `hostlock shared --label "llmp: <what>"`,
      waiting its turn. When both Sparks are timing-bound, compile-only checks
      may run there (owner, 2026-11-12); the `cross` preset builds here and
@@ -244,9 +248,12 @@ review → commit loop, the heavy path, the ground rules in brief.
    Procedure: docs/workflow-reference.md ("Long runs on the Sparks"); hosts:
    docs/environment.md.
 10. **Checks once per slice, narrow, on both Sparks** (owner, 2026-10-21,
-    2026-10-26, 2026-11-04). Iterate on touched targets, targeted tests, the
-    shared `-LE 'models|timing'` set and touched areas' model tests; land after
-    those and the touched `gpu`/`models` tests pass on the merged tree.
+    2026-10-26, 2026-11-04, 2026-11-21). Iterate on touched targets, targeted
+    tests and touched areas' model tests; land after the touched `gpu`/`models`
+    tests pass on the merged tree. The shared `-LE 'models|timing'` set runs
+    once a slice, on the merged tree, only when the change reaches shared code
+    (components, planner, kernels, runtime, importer); otherwise at
+    checkpoints, never twice a slice.
     Re-import only changed artifacts; CPU-only tests run `--shared`. The full
     shared set runs every 3–5 slices or a wave's end; the all-models sweep and
     `cpu` build at closeout. Never hand off broken, read every `Skipped` with

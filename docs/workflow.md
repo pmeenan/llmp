@@ -125,15 +125,16 @@ every builder keeps in mind.
   artifact also runs `ApprovalsModels` on the Spark whose store holds every
   approved artifact; a re-import can move an approval's pinned inventory
   (2026-11-21: NORMW-2's and NORMW-3's misses).
-- **Check cadence (D-084).** Each slice is checked once, on its final state:
-  targeted tests, the shared `-LE 'models|timing'` set and only the `-L models -R`
-  areas it touched while iterating. A slice lands after its targeted tests and the
-  `gpu`/`models` tests of the touched areas pass on the merged tree; the full
-  shared set runs at integration checkpoints (every 3-5 slices) and milestone
-  closeout. The portability boundary check (`tools/llmp_boundaries.py`) is the
-  `smoke.boundaries` test, so it runs in that shared set every slice (it first
-  slipped past the per-slice checks, 88 problems by 2026-11-17); run it alone
-  while editing `src/`. CPU-only tests are `--shared` jobs; `models` with DeepSeek or Qwen3.8
+- **Check cadence (D-084; owner, 2026-11-21).** Each slice is checked once, on its
+  final merged tree: targeted tests and the `-L models -R` areas it touched. The
+  shared `-LE 'models|timing'` set runs once, on the merged tree, only for a slice
+  whose change reaches shared code (components, planner, kernels, runtime,
+  importer); docs, tools, tests-only and model-scoped slices skip it, and it never
+  runs twice a slice. The full shared set also runs at integration checkpoints
+  (every 3-5 slices) and milestone closeout. The portability boundary check
+  (`tools/llmp_boundaries.py`, the `smoke.boundaries` test) runs alone on every
+  slice before landing (it first slipped past the per-slice checks, 88 problems by
+  2026-11-17). CPU-only tests are `--shared` jobs; `models` with DeepSeek or Qwen3.8
   and `timing` tests take `--gpu`. Area-to-pattern table, the owner directions
   behind the cadence and focused optimization checks:
   [Ground rules](workflow-reference.md#ground-rules).
