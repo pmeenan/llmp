@@ -523,6 +523,7 @@ struct ExpandedPrefillBand {
   std::uint64_t kv_lora_rank = 0, qk_rope_dim = 0, qk_nope_dim = 0, v_dim = 0, heads = 0;
   std::uint32_t min_rows = 0;                // a segment's rows, at least
   std::uint32_t min_read = 0, max_read = 0;  // its read cells, inclusive
+  std::uint32_t max_rows = 0;                // its rows, at most (0: no bound)
 };
 // GB10 (sm_121), 2026-11-18 (README.md section 3: the default 4,096-row
 // chunk, prompts of 512 to 7,680 tokens, Mistral Small 4 MXFP4 GGUF on
@@ -565,12 +566,23 @@ constexpr ExpandedPrefillBand Glm47Gb10(std::uint32_t min_rows, std::uint32_t mi
           .min_read = min_read,
           .max_read = max_read};
 }
+// GLM32K's band (below): exactly 4,096 rows reading 8,192 to 32,768 cells.
+constexpr ExpandedPrefillBand Glm47Gb10Deep() {
+  ExpandedPrefillBand band = Glm47Gb10(4096, 8192, 32768);
+  band.max_rows = 4096;
+  return band;
+}
 // MLA-MHA2 (2026-11-18, both Mistral formats again, 6 runs an arm): 768 rows
 // won too (1.063 GGUF, 1.078 EXL3); 512 still does not (1.04).
+// GLM32K (2026-11-21, GLM-4.7-Flash Q8_0 and MXFP4_MOE, 3 runs an arm, README.md
+// section 3): with the FA2 port taking the expanded form's attention (XM2), 4,096-row chunks
+// reading 8,192 to 32,768 cells win too (the absorbed D576 kernel's 8,192 measured 1.00x
+// before it); deeper reads are unmeasured and stay absorbed.
 inline constexpr std::array kExpandedPrefill{
-    Mistral4Gb10(768, 768, 1023),   Mistral4Gb10(1024, 1024, 2047), Mistral4Gb10(2048, 2048, 4096),
-    Mistral4Gb10(3584, 4097, 7680), Glm47Gb10(512, 512, 1023),      Glm47Gb10(1024, 1024, 2048),
-    Glm47Gb10(4096, 4096, 4096),
+    Mistral4Gb10(768, 768, 1023),   Mistral4Gb10(1024, 1024, 2047),
+    Mistral4Gb10(2048, 2048, 4096), Mistral4Gb10(3584, 4097, 7680),
+    Glm47Gb10(512, 512, 1023),      Glm47Gb10(1024, 1024, 2048),
+    Glm47Gb10(4096, 4096, 4096),    Glm47Gb10Deep(),
 };
 
 // The transient bytes one head of the expanded form holds for `read` cells:
@@ -614,14 +626,24 @@ std::uint64_t ExpandedStepBytes(ir::Builder& b, const Dims& d, ir::TensorId k_b,
 
 // The bytes for `rows` the absorbed form holds and the expanded form does
 // not (rows x heads x F32): its latent query (kd), its latent attention
-// (vd) and that attention projected out by W_vb (v_dim), the bound the
-// expanded form's own bytes are held to. These are not all live at once:
-// the absorbed form's peak is max(2 kd, kd + vd) a row-head, so this bound
-// lets the expanded form's workspace reach up to (2 kd + v_dim) / max(...)
-// of it (1.17x at GLM-4.7-Flash's 576/512, 1.09x at Mistral Small 4's
-// 320/256): a coarse D-085 bound, not an exact no-growth one.
+// (vd) and that attention projected out by W_vb (v_dim), the unit of the
+// bound the expanded form's own bytes are held to (ExpandedBudget). These
+// are not all live at once: the absorbed form's peak is max(2 kd, kd + vd)
+// a row-head, so this lets the expanded form's workspace reach up to
+// (kd + vd + v_dim) / max(...) of it (1.17x at GLM-4.7-Flash's 576/512, 1.10x
+// at Mistral Small 4's 320/256), and ExpandedBudget's 1.5x about 1.75x and
+// 1.65x: a few hundred MB a 4,096-row step, which GLM32K measured at
+// 1.00-1.01x of main's whole-process peak (GLM's three GGUFs at 8K and 32K,
+// Mistral Small 4 at 4,096 and 7,680 tokens; D-085's memory check).
 std::uint64_t AbsorbedBytes(const Dims& d, std::uint64_t rows) {
   return rows * d.heads * (2 * d.kv_lora_rank + d.qk_rope_dim + d.v_dim) * 4;
+}
+// The bytes a segment's expanded form may hold: AbsorbedBytes times
+// kExpandedBudget (GLM32K: 1 kept the deepest 4,096-row chunks of a 32,768-token
+// GLM prompt absorbed and ran the others in one- or two-head groups).
+inline constexpr std::uint64_t kExpandedBudgetNum = 3, kExpandedBudgetDen = 2;
+std::uint64_t ExpandedBudget(const Dims& d, std::uint64_t rows) {
+  return AbsorbedBytes(d, rows) / kExpandedBudgetDen * kExpandedBudgetNum;
 }
 // The expanded form's bytes for a segment of `rows` attending `read` cells in
 // head groups of `group`: one group's transients (ExpandedHeadBytes), the
@@ -642,8 +664,9 @@ std::uint64_t ExpandedBytes(const Dims& d, std::uint64_t rows, std::uint64_t rea
 // and, measured, where a band of kExpandedPrefill holds its shape. Its
 // bytes (ExpandedBytes: the group's K/V transients, its whole query and
 // outputs, the step's kv_b copies) are bounded by those of the absorbed
-// form it replaces (AbsorbedBytes; within about 1.2x of that form's peak),
-// so the step's workspace stays near the form it replaces: the heads run in the largest group (a
+// form it replaces times 1.5 (ExpandedBudget; up to about 1.75x of that
+// form's peak transient, measured within D-085's memory check), so the
+// step's workspace stays near the form it replaces: the heads run in the largest group (a
 // divisor of heads) within that, the whole when it fits; none fitting keeps the absorbed form.
 std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const SegmentRows& seg,
                             std::uint64_t read, std::uint64_t step_bytes) {
@@ -659,11 +682,12 @@ std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const Segmen
       return e.arch == step.device_arch() && e.kv_lora_rank == d.kv_lora_rank &&
              e.qk_rope_dim == d.qk_rope_dim && e.qk_nope_dim == d.qk_nope_dim &&
              e.v_dim == d.v_dim && e.heads == d.heads && seg.rows >= e.min_rows &&
-             read >= e.min_read && read <= e.max_read;
+             (e.max_rows == 0 || seg.rows <= e.max_rows) && read >= e.min_read &&
+             read <= e.max_read;
     });
     if (band == kExpandedPrefill.end()) return 0;
   }
-  const std::uint64_t budget = AbsorbedBytes(d, seg.rows);
+  const std::uint64_t budget = ExpandedBudget(d, seg.rows);
   for (std::uint64_t g = d.heads; g >= 1; --g) {
     if (d.heads % g == 0 && ExpandedBytes(d, seg.rows, read, g, step_bytes) <= budget) return g;
   }
@@ -693,7 +717,7 @@ void BoundMixedStep(const Dims& d, const StepContext& step, const CellKey& cells
       // ExpandedGroup held each segment within its budget at its chosen
       // group; one head a group is not always smaller (its outputs are
       // joined), so a group past the budget does not fit (no underflow).
-      const std::uint64_t budget = AbsorbedBytes(d, rows);
+      const std::uint64_t budget = ExpandedBudget(d, rows);
       const std::uint64_t bytes =
           ExpandedBytes(d, rows, step.ReadCells(s, cells), g[s], step_bytes);
       if (bytes > budget) return false;
@@ -795,8 +819,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const std::uint64_t stride_batch = stride_row * rows;
         const format::Shape shape_nope = Shape({d.qk_nope_dim, d.heads, rows, 1});
         const format::Shape shape_rope = Shape({d.qk_rope_dim, d.heads, rows, 1});
+        // The query's nope columns stay a strided view: the absorbed
+        // product reads them through their strides (llama.cpp's deepseek2
+        // graph), and one concatenation writes the latent query
+        // [kv_lora + rope, heads, rows] (slice GLM32K).
         const ir::TensorId q_nope =
-            b.Cont(b.View(q_raw, shape_nope, {el, stride_head, stride_row, stride_batch}, 0));
+            b.View(q_raw, shape_nope, {el, stride_head, stride_row, stride_batch}, 0);
         const ir::TensorId q_rope = b.Cont(b.View(
             q_raw, shape_rope, {el, stride_head, stride_row, stride_batch}, d.qk_nope_dim * el));
         ir::TensorId q_rot = q_rope;
@@ -804,18 +832,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           q_rot = b.Rope(q_rope, f.step.Positions(), {}, MakeRopeParams(d));
         }
         if (any_absorbed) {
-          const ir::TensorId q_nope_3d = b.Cont(b.Permute(q_nope, {0, 2, 1, 3}));
-          const ir::TensorId q_abs = b.MatMul(w_kb, q_nope_3d);
-          const ir::TensorId q_rope_3d = b.Cont(b.Permute(q_rot, {0, 2, 1, 3}));
-          const ir::TensorId q_lat_3d = b.Concat(q_abs, q_rope_3d, 0);
-          q_lat = b.Cont(b.Permute(q_lat_3d, {0, 2, 1, 3}));
+          const ir::TensorId q_abs = b.MatMul(w_kb, b.Permute(q_nope, {0, 2, 1, 3}));
+          q_lat = b.Concat(b.Permute(q_abs, {0, 2, 1, 3}), q_rot, 0);
         }
-        if (any_expanded) q_full = b.Concat(q_nope, q_rot, 0);
+        if (any_expanded) q_full = b.Concat(b.Cont(q_nope), q_rot, 0);
       } else {
         const ir::TensorId q_nope = b.Reshape(q_raw, Shape({d.qk_nope_dim, d.heads, rows, 1}));
         if (any_absorbed) {
-          const ir::TensorId q_nope_3d = b.Cont(b.Permute(q_nope, {0, 2, 1, 3}));
-          const ir::TensorId q_abs = b.MatMul(w_kb, q_nope_3d);
+          const ir::TensorId q_abs = b.MatMul(w_kb, b.Permute(q_nope, {0, 2, 1, 3}));
           q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
         }
         if (any_expanded) q_full = q_nope;
@@ -940,8 +964,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // [v_dim x heads, rows] (only when segments of both forms join).
     const auto project_latent = [&](ir::TensorId att, std::uint64_t seg_rows) {
       const ir::TensorId att_4d = b.Reshape(att, Shape({vd, d.heads, seg_rows, 1}));
-      const ir::TensorId att_perm = b.Cont(b.Permute(att_4d, {0, 2, 1, 3}));
-      const ir::TensorId v_out = b.MatMul(w_vb, att_perm);
+      const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(att_4d, {0, 2, 1, 3}));
       const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
       return b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, seg_rows}));
     };
@@ -1015,8 +1038,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       v_flat = out;
     } else {
       const ir::TensorId out_4d = b.Reshape(out, Shape({vd, d.heads, rows, 1}));
-      const ir::TensorId out_perm = b.Cont(b.Permute(out_4d, {0, 2, 1, 3}));
-      const ir::TensorId v_out = b.MatMul(w_vb, out_perm);
+      // W_vb reads the attention's [vd, rows, heads] through its strides.
+      const ir::TensorId v_out = b.MatMul(w_vb, b.Permute(out_4d, {0, 2, 1, 3}));
       const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
       v_flat = b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, rows}));
     }

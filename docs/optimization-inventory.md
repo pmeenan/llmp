@@ -2084,6 +2084,21 @@ its GDN state is FP16 (recurrence 1.7 against 4.4 ms a step; F32 state is bandwi
 1.2 GB a step) and, on 3.0, its K2 products run as multi-GEMMs where native runs the upstream
 GEMV (2.9 ms). [Report](experiments/m35-q35c7/README.md)
 
+### MLA strided absorbed layout and GLM's deep expanded band — 2026-11-21 (GLM32K)
+
+`attention.mla`'s absorbed form now reads the query's nope columns and the attention output through
+their strides (W_kb and W_vb take Permute views; one concatenation writes the latent query), as
+llama.cpp's deepseek2 graph does: copies 1,538 -> 240 ms a GLM-4.7-Flash 32K prefill, bit-preserving,
+1.02x on Mistral Small 4 MXFP4 at 4,096 and 7,680 tokens. With the FA2 port under the expanded form
+(XM2), GLM's 4,096-row chunks reading 8,192-32,768 cells take the expanded form too (the absorbed D576
+kernel stays about 1.25x llama.cpp's per pair under D-134's F32 P·V), and the expanded byte budget is
+1.5x the absorbed form's (at 1x the deepest chunks stayed absorbed or ran one or two heads a group;
+whole-process peak within 1.01x of main). GB10, 3 runs an arm: 32K prefill 1.679x / 1.670x / 1.640x
+main on MXFP4_MOE / Q4_K_M / Q8_0 (1.491x / 1.587x / 1.697x llama.cpp v0.6.0), 8K 1.39-1.41x, decode
+unchanged. Measured and dropped: F16-decoded k_b/v_b with cuBLAS batched products for the absorbed
+chunks left (1,024 rows reading 9,216, 4,096 reading 36,864): 0.999x / 1.000x of strided MMQ.
+[Report](experiments/m35-glm32k/README.md)
+
 ### Expanded multi-head MLA prefill, chosen by measured cost — 2026-11-18 (MLA-MHA)
 
 `attention.mla` prefills a prompt segment in the expanded form (kv_b over the read cells' latents
@@ -2092,7 +2107,7 @@ into per-head K/V, then multi-head attention at K qk_nope + rope, V v_dim) where
 absorbed form elsewhere; decode stays absorbed. The expansion costs the read cells times the
 heads' kv_b columns a chunk, so it wins only from enough rows: on GB10 at the default 4,096-row
 chunk, Mistral Small 4 MXFP4 gains 1.08x at 1,024 tokens to 1.13x at 2,048-4,096 and 1.10x at 7,680,
-but only 1.04x at 512 (absorbed). EXL3 2.03 gains the same (1.09-1.14x at 1,024-7,680, 1.02x at 16,384: absorbed). GLM-4.7-Flash gains 1.08-1.16x at 512-2,048 and 4,096 (3,144 and 8,192 stay absorbed) after its quality re-gate against an FP32 truth passed (MLA-MHA2). The group-one MMA flash attention takes 32-row tiles where the mask ends inside a 64-row tile (cost about 7% against 64-row tiles), which doubled prefill at unaligned chunks (3,144 rows) that had fallen to cuBLAS + soft_max. The remaining gap to ExLlamaV3's prefill is the
+but only 1.04x at 512 (absorbed). EXL3 2.03 gains the same (1.09-1.14x at 1,024-7,680, 1.02x at 16,384: absorbed). GLM-4.7-Flash gains 1.08-1.16x at 512-2,048 and 4,096 (3,144 and 8,192 stay absorbed) after its quality re-gate against an FP32 truth passed (MLA-MHA2); GLM32K later extended it to 4,096-row chunks reading up to 32,768 cells. The group-one MMA flash attention takes 32-row tiles where the mask ends inside a 64-row tile (cost about 7% against 64-row tiles), which doubled prefill at unaligned chunks (3,144 rows) that had fallen to cuBLAS + soft_max. The remaining gap to ExLlamaV3's prefill is the
 D128 MMA's efficiency: GGML's MMA flash attention at K 128 / V 128 reaches about 15 TFLOP/s on GB10,
 so closing it needs an FA2-class prefill kernel. [Report](experiments/m35-mla-mha/README.md), [MLA-MHA2](experiments/m35-mla-mha2/README.md)
 

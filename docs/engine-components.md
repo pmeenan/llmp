@@ -1749,9 +1749,11 @@ fragment (`components_dsv4_test`):
   wherever eligible. The expanded form's bytes for a segment (`ExpandedBytes`:
   a head group's kv_b columns and K/V, the read latents in F32, the whole
   query, the per-head outputs, the step's decoded k_b/v_b copies) are held
-  to the absorbed form's query, latent attention and projected output
-  (`AbsorbedBytes`; up to about 1.2x of that form's peak, a coarse D-085
-  bound): the heads run in the largest group (a divisor of the heads)
+  to 1.5x the absorbed form's query, latent attention and projected output
+  (`ExpandedBudget` over `AbsorbedBytes`, slice GLM32K; up to about 1.75x of
+  that form's peak transient at GLM-4.7-Flash, 1.65x at Mistral Small 4, a
+  few hundred MB a 4,096-row step, measured at 1.00-1.01x of main's
+  whole-process peak, D-085's memory check): the heads run in the largest group (a divisor of the heads)
   within it; no group fitting keeps the absorbed form, and a step mixing
   both forms must also fit both queries (else one head a group, else all
   absorbed). Segments of both forms in one step project the

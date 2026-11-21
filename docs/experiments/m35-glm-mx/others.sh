@@ -18,7 +18,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 f1="$here/../m35-qwen38-27b"
 d="$HOME/.local/share/llmp"
-export LLMP_QG_DATA="$d/m35-glmmx" LLMP_QG_STORE="$d/artifacts"
+export LLMP_QG_DATA="${LLMP_QG_DATA:-$d/m35-glmmx}" LLMP_QG_STORE="$d/artifacts"
 family="${1:?FAMILY}" context=40960 depths=8192,32768
 case "$family" in
   mistral4) art=017caadcbf5c75b47c012fb2bec03438ce5bfa1855b46197766d27bcc8736689 ids="$d/m35-f8/ids1/ids.i32"

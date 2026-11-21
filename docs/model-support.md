@@ -2134,8 +2134,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   202K-context and llama.cpp's q8_0 decode are open.
 - **Other quantizations (slice GLM-F5, same `@0d32489e`):** `Q4_K_M` (artifact `9e694681…`) and `MXFP4_MOE`
   (`7553a485…`) are archived, imported and pass teacher-forced scores against llama.cpp v0.6.0 on bounds from its
-  own geometry variance (10 of 10 each; MXFP4_MOE's llama.cpp variance is wide, caveat in the report). Speed against llama.cpp v0.6.0 (C1; Q4_K_M medians of two): Q4_K_M prefill 1.11x/0.94x at 8K/32K, decode 1.01x/0.99x; MXFP4_MOE prefill (slice GLM-MX: GGML patch 0026 and MXFP4 k_b/v_b decode, medians of three) 1.049x/0.892x of llama.cpp at 8K/32K (1.275x/1.035x of the build before) (32K fails D-085; open: MLA layout plumbing, small-K k_b/v_b products), decode 1.00x/0.98x. **Not
-  served rows yet:** C1-C12, long context, memory, swap and approvals pins are open, and MXFP4_MOE's 32K prefill gap.
+  own geometry variance (10 of 10 each; MXFP4_MOE's llama.cpp variance is wide, caveat in the report). Speed against llama.cpp v0.6.0 (C1; Q4_K_M medians of two): Q4_K_M prefill 1.11x/0.94x at 8K/32K, decode 1.01x/0.99x; MXFP4_MOE prefill (slice GLM-MX: GGML patch 0026 and MXFP4 k_b/v_b decode, medians of three) 1.049x/0.892x of llama.cpp at 8K/32K (1.275x/1.035x of the build before) decode 1.00x/0.98x. After slice GLM32K (MLA strided absorbed layout, 4,096-row chunks reading 8,192-32,768
+  cells expanded; medians of three): prefill 1.476x/1.491x (MXFP4_MOE), 1.662x/1.587x (Q4_K_M), 1.874x/1.697x
+  (Q8_0) of llama.cpp at 8K/32K, decode 0.98-1.04x, C1/C2/C4 1.09x/1.03x/0.98x (MXFP4_MOE). **Not
+  served rows yet:** C1-C12, long context, memory, swap and approvals pins are open.
 - **Artifact:** v1 `47f677bbed711a27ca1aea91f7879ee30392dfb3bdef7fbb130f93afe070f829` by
   `llmp import`, pinned in `runtime/approvals.cc` (`glm-4.7-flash-q8_0`: context 202,752, 12 slots).
 - **Chat template:** `d63ad536…`, equal to `zai-org/GLM-4.7-Flash@7dd20894`'s (no divergence);

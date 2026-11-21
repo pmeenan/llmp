@@ -4899,7 +4899,9 @@ TEST(ComponentsTest, MlaExpandedPrefillMatchesReference) {
     };
     using H = std::vector<std::uint64_t>;
     EXPECT_EQ(key_heads(steps[0].shape), (H{4}));
-    EXPECT_EQ(key_heads(steps[1].shape), (H{2, 2}));
+    // Within ExpandedBudget (1.5x the absorbed form's bytes, GLM32K) the four heads run as one
+    // group.
+    EXPECT_EQ(key_heads(steps[1].shape), (H{4}));
     EXPECT_EQ(key_heads(steps[2].shape), (std::vector<std::uint64_t>{1}));
     EXPECT_EQ(key_heads(steps[3].shape), (std::vector<std::uint64_t>{1}));
     const std::array<std::uint64_t, 1> cells{768};
@@ -4909,8 +4911,17 @@ TEST(ComponentsTest, MlaExpandedPrefillMatchesReference) {
     const std::vector<Step> joined{
         {.shape = {.segments = {Seg(0, 256, 0, 256, 256), Seg(1, 8, 0, 256, 8)}}},
     };
-    EXPECT_EQ(key_heads(joined[0].shape), (H{1, 1, 1, 1, 1}));
+    EXPECT_EQ(key_heads(joined[0].shape), (H{4, 1}));
     Compare(*in, formats, cells, joined, kExpandedTolerance, kF16StateTolerance, {}, false,
+            expanded);
+    // A deeper read splits the heads into groups (two of two), checked against the reference.
+    const std::vector<Step> grouped{
+        {.shape = {.segments = {Seg(0, 256, 0, 256, 256)}}},
+        {.shape = {.segments = {Seg(0, 256, 256, 512, 256)}}},
+        {.shape = {.segments = {Seg(0, 256, 512, 768, 256)}}},
+    };
+    EXPECT_EQ(key_heads(grouped[2].shape), (H{2, 2}));
+    Compare(*in, formats, cells, grouped, kExpandedTolerance, kF16StateTolerance, {}, false,
             expanded);
   }
 }
@@ -4946,14 +4957,16 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
     formats[6] = Matrix(Encoding::kF32, u(m.kv_lora), u(m.heads * (m.nope + m.v)));
     formats[7] = Matrix(Encoding::kF32, u(m.heads * m.v), kWidth);
     formats[8] = Vector(kWidth);
-    const std::array<std::uint64_t, 1> cells{8192};
+    const std::array<std::uint64_t, 1> cells{40960};
     auto graph = BuildComponent(*in, shape, formats, cells,
                                 {.mla_prefill = MlaPrefill::kMeasured, .device_arch = arch});
     EXPECT_TRUE(graph.has_value()) << graph.error();
     if (!graph) return false;
     const ir::Graph& g = graph->step.graph;
     return std::ranges::any_of(g.nodes(), [&](const auto& node) {
-      return node.key == ir::Primitive(ir::Op::kAttention) && g.tensor(node.src[1]).ne(2) > 1;
+      // The expanded form's keys are qk_nope + rope wide, the absorbed form's latent + rope.
+      return node.key == ir::Primitive(ir::Op::kAttention) &&
+             g.tensor(node.src[1]).ne(0) == static_cast<std::uint64_t>(m.nope + m.rope);
     });
   };
   const auto from_start = [](std::uint32_t rows) {
@@ -4966,9 +4979,8 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   EXPECT_FALSE(expanded(mistral, from_start(2048), 86));
   EXPECT_FALSE(expanded(mistral, from_start(512), 121));
   EXPECT_FALSE(expanded(mistral, {.segments = {Seg(0, 1024, 3072, 4096, 1024)}}, 121));
-  EXPECT_FALSE(expanded(mistral, {.phase = planner::Phase::kDecode,
-                                  .segments = {Seg(0, 1, 2048, 2049, 1)}},
-                        121));
+  EXPECT_FALSE(expanded(
+      mistral, {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 2048, 2049, 1)}}, 121));
   // GLM-4.7-Flash's (expanded K 256 / V 256): 512 to 2,048 rows and 4,096 from the start;
   // 3,072 rows (1.04x at 3,144) stay absorbed.
   const Geometry glm{.heads = 20, .kv_lora = 512, .nope = 192, .rope = 64, .v = 256};
@@ -4978,6 +4990,14 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   EXPECT_FALSE(expanded(glm, from_start(3072), 121));
   EXPECT_FALSE(expanded(glm, from_start(256), 121));
   EXPECT_FALSE(expanded(glm, from_start(2048), 86));
+  // GLM32K: 4,096-row chunks reading 8,192 to 32,768 cells; shallower (after a cached prefix),
+  // deeper and wider ones stay absorbed.
+  EXPECT_TRUE(expanded(glm, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}, 121));
+  EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 4096, 1024, 5120, 4096)}}, 121));
+  EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 8192, 8192, 16384, 8192)}}, 121));
+  EXPECT_TRUE(expanded(glm, {.segments = {Seg(0, 4096, 28672, 32768, 4096)}}, 121));
+  EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 4096, 32768, 36864, 4096)}}, 121));
+  EXPECT_FALSE(expanded(glm, {.segments = {Seg(0, 2048, 28672, 30720, 2048)}}, 121));
 }
 
 TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {

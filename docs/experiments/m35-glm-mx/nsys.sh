@@ -34,7 +34,7 @@ WRAP
   chmod 700 "$wrapper"
   sha256sum "$runtime"
   python3 "$f1/native.py" serve --runtime "$wrapper" --store "$LLMP_QG_STORE" \
-    --artifact "$LLMP_QG_ARTIFACT" --out "$out/run" --slots 1 --context 40960 --chunk 4096 \
+    --artifact "$LLMP_QG_ARTIFACT" --out "$out/run" --slots 1 --context 40960 --chunk "${CHUNK:-4096}" \
     --alias "$LLMP_QG_ALIAS" -- \
     bash -c 'exec python3 "$0" "$@" --api llmp --base "$LLMP_BASE"' "$f1/bench.py" \
     "${bench[@]}" --out "$out/bench.json"

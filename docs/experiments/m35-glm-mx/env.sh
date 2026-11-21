@@ -11,8 +11,8 @@ case "$QUANT" in
   *) echo "unknown QUANT $QUANT" >&2; exit 2 ;;
 esac
 export LLMP_QG_ARTIFACT="${LLMP_QG_ARTIFACT:-$art}"
-export LLMP_QG_DATA="$HOME/.local/share/llmp/m35-glmmx"
-# The first 197,000 IDs of GLM-F5's corpus (../m35-glm-4-7-flash, `ids2/ids.i32`), copied here per host.
+export LLMP_QG_DATA="${LLMP_QG_DATA:-$HOME/.local/share/llmp/m35-glmmx}"
+# The IDs of GLM-F5's corpus (../m35-glm-4-7-flash, `ids2/ids.i32`), copied here per host.
 export LLMP_QG_IDS="$LLMP_QG_DATA/ids2/ids.i32"
 export LLMP_QG_MODELS="$HOME/.local/share/llmp/models/unsloth/GLM-4.7-Flash-GGUF@0d32489e"
 export LLMP_QG_MODEL_FILE="GLM-4.7-Flash-$QUANT.gguf"

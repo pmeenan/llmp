@@ -1,0 +1,27 @@
+{
+  "slice": "GLM32K",
+  "date": "2026-11-21",
+  "written_before": "every speed and quality run of this slice",
+  "harness": "../m35-glm-mx/speed.sh with LLMP_QG_DATA=~/.local/share/llmp/m35-glm32k (GLM-F5's method: bench.py speed --depths 8192,32768 --repeats 2 --warmup --gen-long 512; batch --cells 1,2,4; bands for one-off depths)",
+  "host": "spark (GB10), spark-job --gpu; Mistral Small 4 on spark-b",
+  "arms": {
+    "old": "refbuild of main a402bbb2",
+    "layout": "this tree with kDenseAbsorbed disabled (copies removed, the extended expanded band and 1.5x budget, k_b/v_b products as stored)",
+    "new": "this tree (copies removed, extended expanded band and 1.5x budget, k_b/v_b decoded to F16 for prompt steps in kDenseAbsorbed's bands)",
+    "llama": "llama.cpp v0.6.0 image c604ea4f (llama-server -fa on, F16 K/V, 512-row batch)"
+  },
+  "runs": "3 runs an arm, native arms alternated; a cell's value is the median of its runs",
+  "bounds": {
+    "parity": "new / llama >= 0.90 in every prefill and decode cell (D-085); the slice's goal is MXFP4_MOE 32K prefill",
+    "layout": "the copy removal is bit-preserving (the same products read the same values through strides); every cell >= 0.97x old (no-change band), decode cells within 0.90x",
+    "dense_products": "a speed-only feature (AGENTS.md rule 11): runs only where >= 1.05x the layout arm on prefill (8K, 32K and the one-off depths whose last chunk is absorbed), or a smaller gain with non-overlapping ranges over 3 runs an arm; a band that ties or loses is dropped, never extended to unmeasured shapes; decode does not reach it (prompt steps only); its cells are 9,216 tokens (last chunk 1,024 rows reading 9,216) and 36,864 tokens (last chunk 4,096 rows reading 36,864, past the expanded band), layout against new",
+    "quality": "bits change with the dense products: GLM-F5's quant-gate.sh compareall (4,096-row chunks, short and depth phases, all five llama.cpp v0.6.0 geometries) passes 10 of 10 on every GLM quant the band covers (MXFP4_MOE, Q4_K_M, Q8_0), with GLM-F5's bounds files",
+    "other_models": "Mistral Small 4 MXFP4 (spark-b, geometry outside kDenseAbsorbed: layout only) 4,096 and 7,680 tokens >= 0.97x old; DeepSeek V4 Flash does not build attention.mla (ds4 attention), not run",
+    "expanded_band": "written 2026-11-21 before any gate run (after one probe run an arm, forced-expanded against measured, at 1x budget: 1.22x/1.35x/1.17x at 8K/16K/32K): GLM's 4,096-row chunks reading 8,192-32,768 cells take the expanded form, a speed-only feature: new / old >= 1.05x at 8K and 32K prefill (or a smaller gain, non-overlapping ranges over 3 runs an arm) on MXFP4_MOE, Q8_0 and Q4_K_M, else the band is cut back",
+    "budget": "the 1.5x ExpandedBudget changes Mistral Small 4's head groups: its 4,096 and 7,680-token cells (others.sh, 3 runs an arm, old/new alternated) >= 0.97x old, else the budget is scoped to GLM's geometry; peak memory (bench.json peak_gib) within 1.1x of old on every measured cell (D-085)"
+  },
+  "early_stop": "fail_only",
+  "revisions": [
+    "2026-11-21 (before any gate result was read): the expanded band (4,096 rows, reads 8,192-32,768) and the 1.5x budget added after the probe; dense band scoped to the measured cells (1,024-4,096 rows, reads <= 36,864, Q8_0/MXFP4 k_b only) and the band's rows bounded to 4,096 after the adversarial review; this scoping changes no cell the gate runs measure"
+  ]
+}
