@@ -3,6 +3,9 @@
   "9f2cbb6187d90c51e8ccedf5e37791b54dfd5dc89178d8b536802240968edf8e": "9f2cbb6187d90c51e8ccedf5e37791b54dfd5dc89178d8b536802240968edf8e",
   "ccb6dc6571fa4a7811bc964a0f3ebfc28355d17a0d6a09de3d62aba23e5de734": "ccb6dc6571fa4a7811bc964a0f3ebfc28355d17a0d6a09de3d62aba23e5de734",
   "02f3dbc73236115bd195f6e5e993c8f6f73cf2bbd98191b87ad65e00306f5feb": "02f3dbc73236115bd195f6e5e993c8f6f73cf2bbd98191b87ad65e00306f5feb",
+  "1ec9e596c117d62129a7cf6189221adfa19d3a868d57845d0f8a4f8a84dd244b": "1ec9e596c117d62129a7cf6189221adfa19d3a868d57845d0f8a4f8a84dd244b",
+  "bd9085cb31aa5f2638eb346ca5e1c7ddaa38f80bb6d47fe6ba0a101eaaca574e": "bd9085cb31aa5f2638eb346ca5e1c7ddaa38f80bb6d47fe6ba0a101eaaca574e",
+  "d1d8b9d52f1b2b7cacbec2dabf9c0a7ccd874a22eb9db1d6a96af9e740b8e640": "d1d8b9d52f1b2b7cacbec2dabf9c0a7ccd874a22eb9db1d6a96af9e740b8e640",
   "86c33c0c49bdae66c9f9cfc1f689b03619176b6bf72858cc85c280597f6574dd": "86c33c0c49bdae66c9f9cfc1f689b03619176b6bf72858cc85c280597f6574dd",
   "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a": "951cb3a26afa055c2d29374a53ebdc70c3d299a84e4e24676ba4572920189f5a",
   "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07": "b1e4f09504a944d6ce496b5d932ecee2500ba63b401253c7bed2fde07b7e6c07",
@@ -145,7 +148,10 @@
   "95ca772efc47c6d89cc47cbf97ea010f9d9b9e576c602dcc333edd949efe1918": "mistral4-ud-q4_k_xl",
   "9f2cbb6187d90c51e8ccedf5e37791b54dfd5dc89178d8b536802240968edf8e": "llama4-scout-ud-q4_k_xl",
   "ccb6dc6571fa4a7811bc964a0f3ebfc28355d17a0d6a09de3d62aba23e5de734": "gemma26-exl3-2.54",
-  "02f3dbc73236115bd195f6e5e993c8f6f73cf2bbd98191b87ad65e00306f5feb": "gemma26-exl3-4.10"
+  "02f3dbc73236115bd195f6e5e993c8f6f73cf2bbd98191b87ad65e00306f5feb": "gemma26-exl3-4.10",
+  "1ec9e596c117d62129a7cf6189221adfa19d3a868d57845d0f8a4f8a84dd244b": "gemma31-exl3-4.00",
+  "bd9085cb31aa5f2638eb346ca5e1c7ddaa38f80bb6d47fe6ba0a101eaaca574e": "gemma31-exl3-3.00",
+  "d1d8b9d52f1b2b7cacbec2dabf9c0a7ccd874a22eb9db1d6a96af9e740b8e640": "gemma31-exl3-2.00"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }

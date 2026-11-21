@@ -1972,6 +1972,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;
         also the w4a16 compressed-tensors, MXFP4_MOE, QAT Q4_0 and BF16 rows of both models. Depends
         on D2f-2c/2d (EXL3 speed) and F7d (NVFP4 MoE).
+        **G4-31 status (2026-11-20, main `4fdb2bc7`, [report](experiments/m35-g4-31/README.md)):** all five 31B
+        EXL3 quants import. Quality against transformers BF16 in Gemma 4's turn (truth-spread bounds written first):
+        4.00, 3.00 and 2.00 bpw mul1 pass at 512-, 8- and 1-row chunks; 2.50 mul1 (hard 890-892 against 888) and
+        3.00 mcg (320 against 319 at 8 and 1 rows) miss only the hard-mismatch count by 2-4 rows, mean |dNLL| and PPL
+        inside. Speed against ExLlamaV3: 4.00 and 3.00 mul1 decode 0.954-1.168x (C1/C2/C4 after 1K, C1 after 8K), 8K
+        prefill 2.26-2.29x. Fresh-row re-gate (2026-11-21, [prereg-fresh](experiments/m35-g4-31/prereg-fresh.json)): 2.50 mul1
+        passes all statistics at all chunks, 3.00 mcg misses hard 318 > 316 at 8/1-row chunks; the 4.00 control missed PPL at
+        512-row chunks (0.204 > 0.1802), diagnosed as one document's FA2 prefill one-off at row ~506 (FA2 matches an FP32
+        recomputation to F16 rounding), the size of the truth's own eager/sdpa per-document spread. **Orchestrator ruling
+        (2026-11-21, rule 11):** not a native defect, results stand as measured, no bound edited. **Approved:** 4.00, 3.00 and
+        2.00 bpw mul1 (`approvals.cc`; speed 8K prefill 2.26-2.31x, decode 0.954-1.168x of ExLlamaV3). **Open (item not
+        ticked):** 2.50 mul1 and 3.00 mcg (speed passes: 0.963-1.081x decode; 2.50 C4 request 1 parts from solo at token 97,
+        agreement not an invariant): a larger pre-registered corpus (20+ documents so one document's implementation noise
+        averages out) with PPL and hard-row bounds including the truth's own eager-against-sdpa spread, written before
+        the run; and the NVFP4, w4a16-ct, QAT and BF16 rows of G4-NV.
       - [ ] **G4-12 Gemma 4 12B family** (`google/gemma-4-12B-it`, `unsloth/gemma-4-12b-it-GGUF@fc034cff`
         Q4_K_M/Q6_K/Q8_0/BF16, QAT Q4_0 and w4a16-ct, mmproj, MTP, `gemma-4-12B-it-assistant`):
         mapping, Q-gate against llama.cpp and transformers, vision tower (shared with Gemma 4), drafters

@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "D2f-2 -turn-text truth-spread bounds (prereg.json \"quality_phase1_truth_spread\" rule): max(ExLlamaV3 vs truth, ExLlamaV3 pairwise, eager vs sdpa truth) + ExLlamaV3's spread against the truth; mean|dNLL|/hard/PPL change: truth-eager vs truth-sdpa 0.0511/1/-0.062%; exl3-q20-c0-turn-text.jsonl 1.0163/1253/+22.704%, exl3-q20-c512-turn-text.jsonl 1.0154/1249/+22.488%, exl3-q20-c64-turn-text.jsonl 1.0156/1247/+22.543%, exl3-q20-c8-turn-text.jsonl 1.0154/1252/+22.533%; pairwise max 0.0097/0/0.176%",
+ "bounds": {
+  "expected_targets": 5115,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1259,
+  "max_abs_ppl_delta_pct": 22.9194,
+  "max_mean_abs_nll_diff": 1.018
+ }
+}

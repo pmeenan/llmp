@@ -1,0 +1,31 @@
+{
+ "format": "llmp-g431-prereg/1",
+ "name": "G4-31: Gemma 4 31B EXL3 (turboderp/gemma-4-31b-it-exl3) on main 4fdb2bc7",
+ "written": "2026-11-20, before any import, ExLlamaV3 dump or native dump of this slice",
+ "main": "4fdb2bc7a7a39f5b017c73fc33bc52dfc4f913d9 (refbuild 786596874c070aca on spark, spark-native); no code change in this slice, XM2d (FA2 D256) is pending and not measured",
+ "checkpoints": {
+  "q20": "37c1d76c7d1a43592f97078478948447e1f98cea (2.00 bpw mul1)",
+  "q25": "d72250d4ee4c0f348a788287dbba332be43931b7 (2.50 bpw mul1)",
+  "q30": "5b4652179c3b1ffc88d108e9181151f94f0bbb46 (3.00 bpw mul1)",
+  "m30": "d27c062bce9ded8a4468524d987826a048c98a91 (3.00 bpw mcg)",
+  "q40": "13e18523c7f3114b020544e4e5639e56c71d0c3a (4.00 bpw mul1)"
+ },
+ "order": "q40, q30, then q25, q20, m30; at least two quants complete, the rest listed with what is left",
+ "quality": {
+  "truth": "transformers BF16 (llmp-hf-reference:20261103) on google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475, sdpa (governing) and eager (the truth's own variance); the tokenizer.json of this checkpoint and both EXL3 families is byte-identical (cc8d3a0c...)",
+  "prompts": "D2f-2's quality_turn_format on this model's runtime IDs: five texts, each scored as Gemma 4's own model turn after <bos> and GEMMA4_TURN (the text rows only, run.sh q-turn-prompts, q-text)",
+  "reference": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) on the same files at four geometries: one uncached forward and cached forwards of 512, 64 and 8 tokens",
+  "rule": "D2f-2's truth-spread rule (truth_spread_bounds.py, bounds written before any native dump, never rewritten): per statistic (mean |dNLL|, hard mismatches at the 0.5-nat near-tie rule, PPL change) bound = max(ExLlamaV3 geometries vs truth, geometry pairs, eager vs sdpa truth) + (max - min over ExLlamaV3 geometries vs truth). Native at 512-, 8- and 1-row prefill chunks passes if every statistic is within its bound. Native against ExLlamaV3 directly is reported, not governing (rule 11)."
+ },
+ "speed": {
+  "comparator": "ExLlamaV3 v1.6.6 generator (D2f-2's exl3_speed.py, same IDs, F16 K/V, 3 repeats), same session",
+  "cells": "C1 prefill of 8,192 tokens (tok/s) and C1 decode after it (64 tokens); C1/C2/C4 decode after 1,024-token prompts (128 tokens); medians of 3 repeats after a warmup, page cache dropped before every native start (RE-057), exclusive",
+  "bound": "D-085: each cell within 1.10x of ExLlamaV3's time (ratio native/ExLlamaV3 >= 0.909). No speed feature is added by this slice."
+ },
+ "decision_tree": [
+  "Quality passes for a quant -> served claim for that quant (approvals.cc entry is the orchestrator's, APPR).",
+  "Quality fails while ExLlamaV3 passes its own spread -> a native defect: diff native against ExLlamaV3's 512 geometry row by row and per layer/op (rule 13); fix only a small shared cause with a test, else hand back with the diff and the quant stays open.",
+  "A speed cell outside 1.10x -> open item with its number; the per-kernel diff (D2f-1e census.py against exl3_ops.py) is recorded when a cell is outside, never a loosened bound.",
+  "Import refuses -> record the refusal and the checkpoint's detail; the quant stays open."
+ ]
+}

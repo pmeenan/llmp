@@ -1,0 +1,24 @@
+{
+ "format": "llmp-g431-prereg/1",
+ "name": "G4-31 fresh-rows re-gate: Gemma 4 31B EXL3 q25 (2.50 bpw mul1) and m30 (3.00 bpw mcg), q40 as control",
+ "written": "2026-11-20, before any fresh-row prompt file, truth dump, ExLlamaV3 dump or native dump existed; prereg.json and bounds-*-truthspread-turn-text.json are unchanged and their result stands (q25: 890-892 hard rows > 888; m30 n8/n1: 320 > 319, not passed on that corpus)",
+ "reason": "Orchestrator ruling (rule 11): the first gate's misses were 3 and 1 rows of 5,115 inside a bound whose own spread (ExLlamaV3's geometries differ by 3-4 rows) is of that size. A corpus-bound miss is neither waived nor re-bounded; the same rule is run on held-out rows and the result reported as measured.",
+ "main": "4fdb2bc7a7a39f5b017c73fc33bc52dfc4f913d9 (refbuild 786596874c070aca on spark, spark-native), the same runtime as the first gate; same artifacts in the shared store (q25 d72250d4, m30 d27c062b, q40 13e18523)",
+ "rows": {
+  "source": "the same 27,978 runtime IDs of m3-reference-corpus.txt (ids.i32, Gemma 4 runtime tokenizer) as the first gate",
+  "documents": "five documents of <bos> + 1,023 IDs at offsets 4,096, 8,192, 12,288, 16,384 and 20,480 (run.sh q-fresh-prompts), disjoint from the first gate's 0 (F16's document), 2,048, 6,144, 10,240 and 14,336 (nothing shared, 1,025+ IDs of gap)",
+  "format": "D2f-2's quality_turn_format unchanged (turn_prompts.py without --short): <bos>, GEMMA4_TURN, the text; text rows only, 5 x 1,023 = 5,115 scored rows, the same size as the first gate"
+ },
+ "quality": {
+  "truth": "transformers BF16 sdpa (governing) and eager (its own variance) on google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475, llmp-hf-reference:20261103, run on the fresh rows",
+  "reference": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) at four geometries (c0, c512, c64, c8) on the fresh rows, per quant",
+  "bounds": "truth_spread_bounds.py unchanged, run per quant on the fresh rows before any native dump and never rewritten (bounds-QUANT-truthspread-turn-text-fresh.json): per statistic bound = max(ExLlamaV3 vs truth, ExLlamaV3 pairwise, eager vs sdpa truth) + (max - min of ExLlamaV3 geometries vs truth), i.e. ExLlamaV3's own cross-geometry spread on these rows. Same rule for mean |dNLL|, hard mismatches (0.5-nat near tie) and PPL change as the first gate.",
+  "native": "llmp-runtime of main 4fdb2bc7 at 512-, 8- and 1-row prefill chunks, one slot; passes a quant if every statistic of every chunk is within its bound (the first gate's criterion).",
+  "quants": "q25 and m30 (the open items) and q40 (control: it passed the first gate; a control miss would mean the fresh rows or this procedure, not the quant, is the variable)."
+ },
+ "decision_tree": [
+  "Every statistic within its bound at all three chunks -> the quant passes quality on the fresh rows; with the first gate's corpus miss recorded beside it (both results stay in the record).",
+  "Any statistic over its bound -> fail as measured; the quant stays an open item with numbers (never 'not served' as final). No bound is changed and no second fresh set is drawn to pick a winner.",
+  "Control q40 fails -> the procedure is suspect; no verdict on q25/m30 until diagnosed."
+ ]
+}

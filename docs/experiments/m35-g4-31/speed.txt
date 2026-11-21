@@ -1,0 +1,30 @@
+== q40
+8K prefill tok/s native 818.37 [817.58-826.70]  exl3 361.51 [347.67-372.32]  ratio 2.264
+decode after 8K native 12.11 [11.93-12.11]  exl3 12.30 [12.28-12.30]  ratio 0.984
+C1 decode after 1K: native 12.51 (greedy_ok True)  exl3 12.72 [12.70-12.73]  ratio 0.983
+C2 decode after 1K: native 23.45 (greedy_ok True)  exl3 23.91 [23.88-23.92]  ratio 0.981
+C4 decode after 1K: native 42.30 (greedy_ok True)  exl3 44.35 [44.32-44.49]  ratio 0.954
+== q30
+8K prefill tok/s native 817.36 [813.10-817.41]  exl3 357.24 [350.83-367.16]  ratio 2.288
+decode after 8K native 14.85 [14.85-14.96]  exl3 12.88 [12.87-12.88]  ratio 1.153
+C1 decode after 1K: native 15.58 (greedy_ok True)  exl3 13.33 [13.31-13.35]  ratio 1.168
+C2 decode after 1K: native 28.59 (greedy_ok True)  exl3 25.83 [25.82-25.85]  ratio 1.107
+C4 decode after 1K: native 50.80 (greedy_ok True)  exl3 52.63 [52.61-52.67]  ratio 0.965
+== q25
+8K prefill tok/s native 819.36 [817.98-823.13]  exl3 361.57 [354.82-376.42]  ratio 2.266
+decode after 8K native 16.31 [16.28-16.51]  exl3 15.31 [15.28-15.32]  ratio 1.066
+C1 decode after 1K: native 17.08 (greedy_ok True)  exl3 15.87 [15.85-15.88]  ratio 1.076
+C2 decode after 1K: native 31.30 (greedy_ok True)  exl3 28.95 [28.93-29.02]  ratio 1.081
+C4 decode after 1K: native 55.19 (greedy_ok False)  exl3 55.08 [55.04-55.12]  ratio 1.002
+== q20
+8K prefill tok/s native 820.36 [818.72-822.89]  exl3 357.59 [352.29-361.16]  ratio 2.294
+decode after 8K native 18.64 [18.47-18.65]  exl3 18.91 [18.83-18.93]  ratio 0.986
+C1 decode after 1K: native 19.65 (greedy_ok True)  exl3 19.71 [19.52-19.80]  ratio 0.997
+C2 decode after 1K: native 35.51 (greedy_ok True)  exl3 34.39 [34.34-34.39]  ratio 1.033
+C4 decode after 1K: native 61.12 (greedy_ok True)  exl3 58.55 [58.51-58.81]  ratio 1.044
+== m30
+8K prefill tok/s native 814.90 [814.23-818.15]  exl3 352.68 [347.17-355.66]  ratio 2.311
+decode after 8K native 14.92 [14.83-14.93]  exl3 15.08 [15.06-15.10]  ratio 0.990
+C1 decode after 1K: native 15.48 (greedy_ok True)  exl3 15.75 [15.74-15.76]  ratio 0.983
+C2 decode after 1K: native 28.52 (greedy_ok True)  exl3 29.57 [29.53-29.61]  ratio 0.965
+C4 decode after 1K: native 50.77 (greedy_ok True)  exl3 52.69 [52.62-52.76]  ratio 0.963
