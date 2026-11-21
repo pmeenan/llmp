@@ -294,14 +294,15 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(de::DecoderId::kCount); ++i) {
     if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
   }
-  // + 2: the affine prefill GEMMs (split and act-order, F11-2a); + 4 their
+  // + 3: the prefill dequant GEMMs (affine split and act-order, F11-2a; GGML
+  // NVFP4, Q35PF); + 4 the affine
   // vector and vector_glu tiles by rows (DevThresh); + 3 the block-FP8
   // prefill GEMM and its fused GLU and residual forms where the build has it
   // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1); + 8 the NVFP4
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
   // FP4 input); + 3 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
   // prepared; the GLU form is built, not declared).
-  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 +
+  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 3 +
                                         4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0) +
                                         (de::fp4::Available() ? 3 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
@@ -345,11 +346,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto nvfp4_source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(nvfp4_source);
   // Four decoders' vector, vector_glu, matrix and matrix_fma, two mixed GLUs,
+  // the GGML-blocks dequant GEMM (Q35PF),
   // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
   // input), and the declared-W4A4 GEMM's plain, residual and prepared
   // forms over scale atoms (NV4P; the GLU form is not declared), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 8U + (de::fp4::Available() ? 3U : 0U));
+            4U * 4U + 2U + 1U + 8U + (de::fp4::Available() ? 3U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 
@@ -478,6 +480,40 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
         << tiles;
   }
   EXPECT_EQ(de::Nvfp4VectorRows(86, std::uint64_t{1} << 30U), de::kMaxVectorRows);
+}
+
+// Q35PF: GGML NVFP4's dequant GEMM is gated off (its quality gate failed);
+// once re-gated it takes prefill rows on the GB10 only (the device it was
+// measured on) and never a tensor-scaled weight (the GEMM's sum applies no
+// tensor scale); the tiles keep the rest.
+TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGatedOffAndNeverTensorScaled) {
+  auto source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  const auto at = std::ranges::find(impls, "llmp.decode.dequant_gemm.nvfp4.ggml_nvfp4_blocks",
+                                    &ex::Implementation::name);
+  ASSERT_NE(at, impls.end());
+  ASSERT_NE(at->capability->accepts, nullptr);
+  const auto accepts = [&](std::uint32_t arch, bool tensor_scale) {
+    std::array<ex::OperandFormat, 2> operands{};
+    operands[0] = {.operand = 0,
+                   .encoding = fmt::Encoding::kNvfp4,
+                   .layout = fmt::Layout::kGgmlNvfp4Blocks,
+                   .ne = {2560, 9216, 1, 1}};
+    operands[0].params.tensor_scale = tensor_scale;
+    operands[1] = {.operand = 1, .ne = {2560, 4096, 1, 1}};
+    const ex::CapabilityQuery q{.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                                .operands = operands,
+                                .rows = 4096,
+                                .k = 2560,
+                                .n = 9216,
+                                .arch = arch};
+    return at->capability->accepts(q);
+  };
+  EXPECT_FALSE(accepts(121, false));  // gated off (Q35PF quality)
+  EXPECT_FALSE(accepts(121, true));
+  EXPECT_FALSE(accepts(86, false));
+  EXPECT_FALSE(accepts(0, false));
 }
 
 // F7c: the planner over the GB10's whole registry (the ggml family's

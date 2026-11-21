@@ -1026,15 +1026,18 @@ TEST_F(DecodeGpuTest, AffineClusterSplitMatchesTheUnsplitProduct) {
 // tile product's bound of the exact product, across a slice boundary (K 4096:
 // 8,192 rows a slice), for split and act-order weights; refused, with y
 // untouched, without a handle, with short scratch or a handle on another stream.
-TEST_F(DecodeGpuTest, AffineDequantGemmMatchesTheExactProduct) {
+TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
   cublasHandle_t blas = nullptr;
   ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
   ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
   struct Case {
     std::uint64_t k, n, first, outputs, rows;
   };
-  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+  for (const DecoderId id :
+       {DecoderId::kAffineSplit, DecoderId::kAffinePermuted, DecoderId::kNvfp4GgmlBlocks}) {
+    const bool ggml = id == DecoderId::kNvfp4GgmlBlocks;  // Q35PF: BF16 only, no tensor scale
     for (const bool f16 : {false, true}) {
+      if (ggml && f16) continue;
       for (const Case c :
            {Case{KFor(id), kN, kFirst, kOutputs, 17}, Case{KFor(id), kN, 0, kN, 64},
             Case{KFor(id), kN, 3, kN - 3, 200}, Case{4096, 8192 + 192, 64, 8192 + 100, 3}}) {
@@ -1042,9 +1045,29 @@ TEST_F(DecodeGpuTest, AffineDequantGemmMatchesTheExactProduct) {
             std::format("{} {} k {} n {} [{}, +{}) rows {}", decode::DecoderName(id),
                         f16 ? "f16" : "bf16", c.k, c.n, c.first, c.outputs, c.rows);
         SCOPED_TRACE(what);
-        HostWeight host = MakeWeight(id, c.k, c.n, 1, rng_, true, 2, 128, 128, true);
+        HostWeight host = MakeWeight(id, c.k, c.n, 1, rng_, !ggml, 2, 128, 128, true);
         host.format.params.f16_activations = f16;
         const auto w = Upload(host);
+        if (ggml && c.rows == 17) {
+          // A tensor-scaled GGML NVFP4 weight is refused (the GEMM applies none).
+          const auto scaled = Upload(MakeWeight(id, c.k, c.n, 1, rng_, true));
+          const Inputs xs = MakeInputs(c.rows, c.k, rng_);
+          const Buffer ys(c.rows * c.n * sizeof(float));
+          const std::uint64_t ns = decode::DequantGemmScratch(c.k, c.outputs, c.rows);
+          const Buffer ss(ns);
+          EXPECT_FALSE(decode::RunDequantGemm({.weight = scaled->weight(),
+                                               .first = c.first,
+                                               .outputs = c.outputs,
+                                               .x = xs.device->as<float>(),
+                                               .rows = c.rows,
+                                               .x_stride = xs.stride,
+                                               .y = ys.as<float>(),
+                                               .y_stride = c.n,
+                                               .scratch = ss.as<void>(),
+                                               .scratch_bytes = ns},
+                                              blas, nullptr)
+                           .has_value());
+        }
         const Inputs x = MakeInputs(c.rows, c.k, rng_);
         const std::uint64_t y_stride = c.outputs + 3;
         const std::vector<float> poison(c.rows * y_stride, std::numeric_limits<float>::quiet_NaN());
@@ -1075,7 +1098,7 @@ TEST_F(DecodeGpuTest, AffineDequantGemmMatchesTheExactProduct) {
         ASSERT_TRUE(ran.has_value()) << ran.error();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const std::vector<float> got = y.Get<float>();
-        const double tolerance = Tolerance(DecoderId::kAffineSplit, true, c.k);
+        const double tolerance = Tolerance(ggml ? id : DecoderId::kAffineSplit, true, c.k);
         const std::uint64_t slice = decode::DequantGemmSlice(c.k, c.outputs);
         for (std::uint64_t t = 0; t < c.rows; ++t) {
           for (std::uint64_t j = 0; j < c.outputs; ++j) {
@@ -2222,7 +2245,30 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
             }
           }
         }
-        if (!vector) continue;
+        if (!vector) {
+          // Q35PF: at 64-row tiles GroupedPipeKernel (form 2) and TileKernel
+          // (form 1) give the same bits for every output (the default picks
+          // by device and decoder, launch.h PipeTaken), whatever an expert's pairs.
+          if (p.rows_hint <= 16) continue;
+          std::vector<std::vector<float>> forms;
+          for (const std::uint8_t form : {std::uint8_t{1}, std::uint8_t{2}}) {
+            y.Fill(0);
+            auto f = p;
+            f.tile_form = form;
+            const auto r = decode::RunGrouped(f, nullptr);
+            ASSERT_TRUE(r.has_value()) << r.error();
+            forms.push_back(y.Get<float>());
+          }
+          ASSERT_EQ(forms[0].size(), forms[1].size());
+          for (std::size_t i = 0; i < forms[0].size(); ++i)
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(forms[0][i]),
+                      std::bit_cast<std::uint32_t>(forms[1][i]))
+                << "element " << i;
+          for (std::size_t i = 0; i < got.size(); ++i)
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(forms[1][i]), std::bit_cast<std::uint32_t>(got[i]))
+                << "default form, element " << i;
+          continue;
+        }
         // Each pair alone in its expert's worklist (one pair, one launch).
         for (std::uint64_t t = 0; t < tokens; ++t) {
           for (std::uint64_t s = 0; s < kUsed; ++s) {
@@ -2638,7 +2684,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
   const auto no_mma = static_cast<std::size_t>(
       std::ranges::count_if(kDecoders, [](DecoderId id) { return !decode::DecoderHasMma(id); }));
-  // One sealed Q8 I16 recipe; two affine prefill GEMMs (F11-2a); the affine
+  // One sealed Q8 I16 recipe; three prefill dequant GEMMs (F11-2a's affine
+  // split and act-order, Q35PF's GGML NVFP4); the affine
   // vector and vector_glu tiles by rows, split and act-order (DevThresh);
   // the block-FP8 prefill GEMM and its fused GLU and residual forms where
   // the build has it (FP8P, XM4), and its preparation and GEMM over
@@ -2651,7 +2698,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // None while Q35-C9's quality gate stands unmet (GroupedVectorRows returns 0).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 + 4 + 8 - no_mma + grouped_rows +
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 - no_mma + grouped_rows +
                                  (decode::fp8::Available() ? 5 : 0) +
                                  (decode::fp4::Available() ? 4 : 0));
   const auto registry = execution::Registry::Create(declared);
@@ -2717,7 +2764,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     if (bound->tmpl == decode::Template::kDequantGemm) {
-      EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
+      EXPECT_TRUE(decode::DecoderEncoding(bound->gate) == format::Encoding::kAffine ||
+                  bound->gate == decode::DecoderId::kNvfp4GgmlBlocks);
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
       EXPECT_FALSE(impl.capability->row_invariant);
     }

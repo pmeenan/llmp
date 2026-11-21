@@ -1,0 +1,21 @@
+{
+  "slice": "Q35PF",
+  "written": "2026-11-21, after the per-kernel censuses and the operator screens' first round, before any end-to-end gate or quality run of this tree",
+  "census": "census.sh, 8K prefill, main a402bbb2 (refbuild) against llama-server (q35-4b-nvfp4) and TensorFold (q36-35b-mlx), spark, job q35pf-census1",
+  "changes": {
+    "grouped_pipe": "GroupedPipeKernel: the decode module's grouped tiles at 64-row tiles (prefill), bit for bit TileKernel<D, 64, true, true> (unit-tested over every MMA decoder); speed only",
+    "nvfp4_ggml_dequant_gemm": "kDequantGemm declared for GGML's block_nvfp4 (weights decoded to BF16 once a slice, cuBLAS F32 compute) from kDequantGemmMinRows (512); changes the products' summation order (bits) on q35-4b-nvfp4 prefill"
+  },
+  "speed": {
+    "method": "gate.sh (m35-q35c9's, SPEED=1): 3 rounds, arms new / main (refbuild a402bbb2) / reference rotated by round, page cache dropped per arm, median [min-max] a cell; cells C1/C2/C4 (1,024-ID prompts, 128 tokens) and 8K prefill (3 repeats, median of 2-3)",
+    "keys": ["q35-4b-nvfp4 (llama-server)", "q36-35b-mlx (TensorFold)"],
+    "speed_feature_rule": "AGENTS.md rule 11: each changed cell (both keys' 8K prefill) new/main >= 1.05 with new's min above main's max, or 3 runs an arm with disjoint ranges for a smaller gain; no other cell (C1, C2, C4) of a touched key with new's median below main's min",
+    "others": "Qwen3.8-27B MLX 4-bit (q38-27b-mlx, 7a8d3e67, the affine dequant GEMM's template change) and Ornith 1.5 35B-A3B NVFP4 (e50b5176, grouped products) 8K prefill, 3 runs an arm new / main alternated: new's median not below main's min",
+    "d085_line": 0.909,
+    "early_stop": "fail_only"
+  },
+  "quality": {
+    "q36-35b-mlx": "bit-identical by construction: F17 depth and short native dumps (gate.sh native, chunk 512, F16 K/V) of new equal to main's row for row (same_dumps.py, 0 differing rows)",
+    "q35-4b-nvfp4": "bits change: F17 depth and short native dumps of new at chunk 512 and of main at chunks 512 and 2048 (main's own geometry spread), each compared with the BF16 truth (Qwen/Qwen3.5-4B@851bf6e8, truth-Qwen3.5-4B-PHASE.jsonl) by logits.py compare (near tie 0.5); pass when new's mean |dNLL|, hard mismatches and |PPL delta| are each <= the larger of main's two geometries' (no bound moved after a result)"
+  }
+}

@@ -168,14 +168,16 @@ Status RunVector(const Product& product, Stream stream);
 enum class MatrixPath : std::uint8_t { kMma, kFma };
 Status RunMatrix(const Product& product, MatrixPath path, Stream stream);
 
-// Prefill-sized affine products (F11-2a, Template::kDequantGemm): the input
-// rounded to F16 for a format with f16_activations, else BF16 (gathered by
+// Prefill-sized products of affine weights (F11-2a) and of GGML's block_nvfp4
+// (Q35PF, the GB10, no tensor scale; gated off in the planner)
+// (Template::kDequantGemm): the input rounded to F16 for a format with
+// f16_activations, else BF16 (gathered by
 // the input order first for act-order weights), then for each slice of at
 // most DequantGemmSlice output rows, that slice decoded to the same element
 // and one cuBLAS GEMM (F32 compute and output) into y. Scratch: the input's
 // rows · K elements (rounded up to 256 bytes), then one slice's. `blas` is the
 // step program's cuBLAS handle (kernels/ggml/cublas.h), bound to `stream`.
-// Affine weights only; refused, with nothing queued, as RunMatrix refuses.
+// Other weights are refused, with nothing queued, as RunMatrix refuses.
 inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{64} << 20U;
 // The rows from which the planner prefers it to the tile template
 // (implementations.cc), measured on the GB10 (docs/experiments/m35-f11-2a): the
@@ -341,6 +343,9 @@ struct GroupedProduct {
   // Tests and benchmarks: the vector form at a hint of 1 to 4 whatever the
   // decoder's screen and device.
   bool force_vector = false;
+  // Tests and benchmarks: the 64-row tile form (launch.h PipeTaken):
+  // 0 the device's choice, 1 TileKernel, 2 GroupedPipeKernel.
+  std::uint8_t tile_form = 0;
   void* scratch = nullptr;  // act-order experts: PermutedGroupedScratch bytes
   std::uint64_t scratch_bytes = 0;
 };

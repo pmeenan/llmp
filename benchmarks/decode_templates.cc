@@ -58,7 +58,8 @@
 //
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
-//   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles|nvfp4_ggml|grouped_vector]
+//   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles|nvfp4_ggml|grouped_vector|
+//   grouped_prefill|nvfp4_ggml_prefill]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -1102,6 +1103,105 @@ void GroupedVector(Bench& b) {
   }
 }
 
+// Q35PF: the grouped tiles at prefill (an 8K prompt's chunks), the 35B's
+// MLX affine 4-bit experts (group 64, BF16 scales and biases; gate or up K
+// 2048 N 512, down K 512 N 2048, 8 of 256) and a 128-expert MoE's: TileKernel
+// (form 1) against GroupedPipeKernel (form 2), which must match it bit for bit.
+void GroupedPrefill(Bench& b) {
+  struct Shape {
+    std::int64_t k, n;
+    std::int32_t experts, used;
+  };
+  std::mt19937 rng(31);
+  for (const Shape sh : {Shape{2048, 512, 256, 8}, Shape{512, 2048, 256, 8},
+                         Shape{2048, 1536, 128, 8}, Shape{768, 2048, 128, 8}}) {
+    format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, sh.k, sh.n);
+    f.params = format::EncodingParams{.bits = 4, .group = 64, .scale = format::AffineScale::kBF16};
+    std::vector<decode::Operand> operands;
+    for (std::int32_t e = 0; e < sh.experts; ++e) {
+      std::vector<decode::DevicePart> parts;
+      for (const auto& part : format::PartsOf(f).value().parts()) {
+        std::vector<std::uint8_t> bytes(part.bytes);
+        if (part.role == PartRole::kBlockScales || part.role == PartRole::kBiases) {
+          for (std::size_t j = 0; j + 1 < bytes.size(); j += 2) {
+            const auto h = static_cast<std::uint16_t>(0x3A00U + (rng() % 0x0100U));
+            std::memcpy(bytes.data() + j, &h, 2);
+          }
+        } else {
+          for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+        }
+        parts.push_back({.role = part.role, .address = b.Upload(bytes), .bytes = part.bytes});
+      }
+      operands.push_back(Ok(decode::OperandOf({.format = f, .parts = parts}), "expert operand"));
+    }
+    const decode::Operand* table = b.Upload(operands);
+    for (const std::int64_t tokens : {64, 256, 1024, 2048, 4096})
+    for (const bool skew : {false, true}) {
+      if (!b.RowsEnabled(tokens)) continue;
+      std::mt19937 r(static_cast<std::uint32_t>(tokens * 7));
+      std::vector<std::vector<std::int32_t>> by_expert(static_cast<std::size_t>(sh.experts));
+      // Uniform routing, or skewed: expert j drawn with weight 1 / (j + 4)
+      // (a few hot experts with several times the mean pairs).
+      std::vector<double> weight(static_cast<std::size_t>(sh.experts));
+      for (std::int32_t j = 0; j < sh.experts; ++j)
+        weight[static_cast<std::size_t>(j)] = skew ? 1.0 / (j + 4) : 1.0;
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        std::vector<double> left = weight;
+        for (std::int32_t u = 0; u < sh.used; ++u) {
+          std::discrete_distribution<std::int32_t> pick(left.begin(), left.end());
+          const std::int32_t j = pick(r);
+          left[static_cast<std::size_t>(j)] = 0.0;
+          by_expert[static_cast<std::size_t>(j)].push_back(static_cast<std::int32_t>((t * sh.used) + u));
+        }
+      }
+      std::vector<std::int32_t> offsets, pair_rows, pair_out;
+      for (std::int32_t e = 0; e < sh.experts; ++e) {
+        offsets.push_back(static_cast<std::int32_t>(pair_rows.size()));
+        for (const std::int32_t q : by_expert[static_cast<std::size_t>(e)]) {
+          pair_rows.push_back(q / sh.used);
+          pair_out.push_back(q);
+        }
+      }
+      offsets.push_back(static_cast<std::int32_t>(pair_rows.size()));
+      const auto* d_offsets = b.Upload(offsets);
+      const auto* d_rows = b.Upload(pair_rows);
+      const auto* d_out = b.Upload(pair_out);
+      float* x = b.Upload(Normal(static_cast<std::size_t>(sh.k * tokens), 3));
+      const auto y_rows = static_cast<std::uint64_t>(sh.used * tokens);
+      auto* y0 = Pointer<float>(b.Allocate(y_rows * static_cast<std::uint64_t>(sh.n) * 4));
+      auto* y1 = Pointer<float>(b.Allocate(y_rows * static_cast<std::uint64_t>(sh.n) * 4));
+      const auto arm = [&](std::uint8_t form) {
+        float* y = form == 2 ? y1 : y0;
+        return b.Ours([&, form, y](void* s, std::size_t) {
+          return decode::RunGrouped({.format = f,
+                                     .experts = table,
+                                     .experts_count = static_cast<std::uint64_t>(sh.experts),
+                                     .first = 0,
+                                     .outputs = static_cast<std::uint64_t>(sh.n),
+                                     .offsets = d_offsets,
+                                     .pair_rows = d_rows,
+                                     .pair_out = d_out,
+                                     .pairs = pair_rows.size(),
+                                     .x = x,
+                                     .x_rows = static_cast<std::uint64_t>(tokens),
+                                     .x_stride = static_cast<std::uint64_t>(sh.k),
+                                     .y = y,
+                                     .y_rows = y_rows,
+                                     .y_stride = static_cast<std::uint64_t>(sh.n),
+                                     .rows_hint = static_cast<std::uint64_t>(tokens),
+                                     .tile_form = form},
+                                    s);
+        });
+      };
+      b.Report("grouped_prefill",
+               std::format("affine4 g64 K{} N{}, {} of {} experts{}", sh.k, sh.n, sh.used,
+                           sh.experts, skew ? ", skewed" : ""),
+               tokens, {"tiles", "pipe"}, {arm(1), arm(2)}, y0, y1,
+               static_cast<std::size_t>(y_rows * static_cast<std::uint64_t>(sh.n)), 0.0);
+    }
+  }
+}
+
 // Q35-C9: the vector products over GGML's block_nvfp4 (a GGUF NVFP4
 // checkpoint's dense linears) at rows 1 to 4, Qwen3.5-4B's shapes and
 // Qwen3.8 27B's MLP: VectorKernel against VectorOutsKernel's forms
@@ -1142,6 +1242,67 @@ void Nvfp4Ggml(Bench& b) {
                                      .y_stride = static_cast<std::uint64_t>(n)},
                      s);
                })});
+    }
+  }
+}
+
+// Q35PF: GGML's block_nvfp4 at prefill rows (Qwen3.5-4B NVFP4 GGUF's dense
+// linears, 64 to 4,096 rows): the matrix tiles against the dequant GEMM (the
+// weight's slices decoded to BF16, then cuBLAS; F11-2a's path). Two weight
+// copies alternate; random codes, UE4M3 scales of 1.
+void Nvfp4GgmlPrefill(Bench& b) {
+  struct Shape {
+    std::int64_t k, n;
+  };
+  cublasHandle_t blas = nullptr;
+  if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) Die("cublasCreate");
+  const std::uint64_t ws = std::uint64_t{32} << 20U;
+  void* workspace = Pointer<void>(b.Allocate(ws));
+  if (cublasSetStream(blas, b.native()) != CUBLAS_STATUS_SUCCESS ||
+      cublasSetWorkspace(blas, workspace, ws) != CUBLAS_STATUS_SUCCESS)
+    Die("cublas stream and workspace");
+  std::mt19937 rng(37);
+  for (const Shape shape : {Shape{2560, 9216}, Shape{9216, 2560}, Shape{2560, 8192},
+                            Shape{4096, 2560}, Shape{2560, 4096}, Shape{2560, 1024}}) {
+    const std::int64_t k = shape.k, n = shape.n;
+    const auto f = Format(Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks, k, n);
+    const auto bytes = static_cast<std::uint64_t>(n * (k / 64) * 36);
+    std::vector<std::uint8_t> host(bytes);
+    for (std::uint64_t i = 0; i < bytes; ++i)
+      host[i] = (i % 36) < 4 ? std::uint8_t{0x38} : static_cast<std::uint8_t>(rng());
+    std::vector<std::array<decode::DevicePart, 1>> w(2);
+    for (auto& m : w)
+      m = {{{PartRole::kData, static_cast<const void*>(b.Upload(host)), bytes}}};
+    for (const std::int64_t rows : {256, 512, 1024, 2048, 4096}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      float* x = b.Upload(Normal(static_cast<std::size_t>(k * rows), 3));
+      auto* y0 = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      auto* y1 = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      const std::uint64_t scratch_bytes = decode::DequantGemmScratch(
+          static_cast<std::uint64_t>(k), static_cast<std::uint64_t>(n), r64);
+      void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+      const auto arm = [&](bool gemm) {
+        float* y = gemm ? y1 : y0;
+        return b.Ours([&, gemm, x, y, f](void* s, std::size_t r) -> Status {
+          const decode::Product p{.weight = {.format = f, .parts = std::span(w[r % w.size()])},
+                                  .first = 0,
+                                  .outputs = static_cast<std::uint64_t>(n),
+                                  .x = x,
+                                  .rows = r64,
+                                  .x_stride = static_cast<std::uint64_t>(k),
+                                  .y = y,
+                                  .y_stride = static_cast<std::uint64_t>(n),
+                                  .scratch = scratch,
+                                  .scratch_bytes = scratch_bytes};
+          return gemm ? decode::RunDequantGemm(p, blas, s)
+                      : decode::RunMatrix(p, decode::MatrixPath::kMma, s);
+        });
+      };
+      b.Report("nvfp4_ggml_prefill", std::format("nvfp4.ggml K{} N{}", k, n), rows,
+               {"llmp.decode.matrix.nvfp4.ggml_nvfp4_blocks",
+                "llmp.decode.dequant_gemm.nvfp4.ggml_nvfp4_blocks"},
+               {arm(false), arm(true)}, y0, y1, static_cast<std::size_t>(n * rows), 1e-5);
     }
   }
 }
@@ -3028,7 +3189,8 @@ int main(int argc, char** argv) {
       selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused" &&
       selected != "fp8_shared" && selected != "fp4_fused" && selected != "fp4_shared" &&
       selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles" &&
-      selected != "nvfp4_ggml" && selected != "grouped_vector")
+      selected != "nvfp4_ggml" && selected != "grouped_vector" &&
+      selected != "grouped_prefill" && selected != "nvfp4_ggml_prefill")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -3097,6 +3259,8 @@ int main(int argc, char** argv) {
   }
   if (selected == "nvfp4_ggml") Nvfp4Ggml(b);
   if (selected == "grouped_vector") GroupedVector(b);
+  if (selected == "grouped_prefill") GroupedPrefill(b);
+  if (selected == "nvfp4_ggml_prefill") Nvfp4GgmlPrefill(b);
   if (selected == "nvfp4_dense") {
     bool atoms_only = false;
     for (int i = 1; i < argc; ++i)

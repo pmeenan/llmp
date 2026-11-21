@@ -186,6 +186,23 @@ bool Accepts(const execution::CapabilityQuery& q) {
   }
   return true;
 }
+bool AcceptsProduct(const execution::CapabilityQuery& q);
+// kDequantGemm: the GEMM's output is the plain sum, so no tensor-scaled weight
+// (a GGML NVFP4 weight with one keeps the tiles, which apply it).
+// GGML NVFP4's form was measured on the GB10 only (Q35PF): elsewhere the tiles.
+// It is gated off (kGgmlNvfp4DequantGemm): Q35PF's pre-registered quality gate
+// on Qwen3.5-4B NVFP4 failed by a hair (depth mean |dNLL| 0.354737 against main's
+// 0.354621 at most, hard 970 against 963; 1.32x 8K prefill); the kernels,
+// bench and tests stay for the re-gate (docs/experiments/m35-q35pf).
+constexpr bool kGgmlNvfp4DequantGemm = false;
+bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
+  if (const auto* w = Operand(q, 0); w != nullptr) {
+    if (w->params.tensor_scale) return false;
+    if (w->layout == Layout::kGgmlNvfp4Blocks && (!kGgmlNvfp4DequantGemm || q.arch != 121))
+      return false;
+  }
+  return AcceptsProduct(q);
+}
 bool AcceptsProduct(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
   const bool glu = q.op == ir::Fused(ir::FusedKind::kMatMulGlu);
@@ -612,7 +629,7 @@ std::string TemplateText(Template t, std::string_view mma) {
       return std::format(
           "ConvertInputKernel (the input rounded to {0}, gathered by the input order for "
           "act-order weights) into the call's scratch, then per slice of at most {1} MiB of "
-          "{0} weight rows DequantRowsKernel (AffineSplit's F32 values rounded once) and one "
+          "{0} weight rows DequantRowsKernel (the decoder's F32 values rounded once) and one "
           "cublasGemmEx (CUBLAS_COMPUTE_32F, F32 output, the step program's cuBLAS handle, "
           "default math) into the output",
           mma, kDequantSliceBytes >> 20U);
@@ -806,8 +823,10 @@ const std::vector<Declared>& Table() {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
+        // Q35PF: GGML's block_nvfp4 too (declared; AcceptsDequantGemm gates it off);
+        // other decoders keep their own prefill products until screened.
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
-            id != DecoderId::kAffinePermuted)
+            id != DecoderId::kAffinePermuted && id != DecoderId::kNvfp4GgmlBlocks)
           continue;
         if ((static_cast<Template>(j) == Template::kFp8Gemm ||
              static_cast<Template>(j) == Template::kFp8GluGemm ||
@@ -918,6 +937,7 @@ Implementation Declaration(const Declared& d) {
       c.op = ir::Primitive(ir::Op::kMatMul);
       c.shape.min_rows = kDequantGemmMinRows;
       c.shape.max_rows = kMaxMatrixRows;
+      c.accepts = &AcceptsDequantGemm;
       c.device.min_arch = 80;
       c.device.needs = execution::kBf16Mma;
       c.expansion = execution::Expansion::kTransientWorkspace;

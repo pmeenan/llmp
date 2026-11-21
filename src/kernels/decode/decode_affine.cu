@@ -1585,7 +1585,7 @@ __global__ void __launch_bounds__(256) GatherPairsKernel(const GatherPairsArgs a
   }
 }
 
-template <class T>
+template <class T, class D>
 __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a) {
   const std::uint32_t segs = a.w.k / kSegment;
   const std::uint64_t total = static_cast<std::uint64_t>(a.rows) * segs;
@@ -1595,7 +1595,7 @@ __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a
     const auto r = static_cast<std::uint32_t>(i / segs);
     const auto seg = static_cast<std::uint32_t>(i % segs);
     Values v;
-    AffineSplit::Load(a.w, a.first + r, seg, v);
+    D::Load(a.w, a.first + r, seg, v);
     union {
       T h[kSegment];
       uint4 q[2];
@@ -1630,10 +1630,13 @@ Status LaunchDequantRows(const DequantRowsArgs& a, Stream stream) {
   const std::uint64_t total = static_cast<std::uint64_t>(a.rows) * (a.w.k / kSegment);
   const auto blocks = static_cast<unsigned>(std::min<std::uint64_t>((total + 255U) / 256U, 65535U));
   auto* s = static_cast<cudaStream_t>(stream);
-  if (a.f16) {
-    DequantRowsKernel<__half><<<blocks, 256, 0, s>>>(a);
+  if (a.decoder == DecoderId::kNvfp4GgmlBlocks) {
+    if (a.f16) return std::unexpected("dequant rows: GGML NVFP4 decodes to BF16 only");
+    DequantRowsKernel<__nv_bfloat16, Nvfp4GgmlBlocks><<<blocks, 256, 0, s>>>(a);
+  } else if (a.f16) {
+    DequantRowsKernel<__half, AffineSplit><<<blocks, 256, 0, s>>>(a);
   } else {
-    DequantRowsKernel<__nv_bfloat16><<<blocks, 256, 0, s>>>(a);
+    DequantRowsKernel<__nv_bfloat16, AffineSplit><<<blocks, 256, 0, s>>>(a);
   }
   return Launched("llmp.decode.dequant_rows");
 }

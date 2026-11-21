@@ -1005,6 +1005,204 @@ __global__ void __launch_bounds__(kTileThreads) TileKernel(const Args a) {
   }
 }
 
+// Q35PF: the grouped tiles at prefill (more than 16 pairs an expert hinted),
+// TileKernel<D, 64, true, true>'s arithmetic bit for bit:
+// the same BF16/F16 roundings of the input and of D::Load's values, the same
+// m16n8k16 MMAs over k in ascending steps of 16 into F32, the same row scale.
+// 128 outputs a block in eight warps (half the input re-reads), 64 pairs a
+// tile, an expert's tiles spread over gridDim.z blocks (so a hot expert's pairs
+// do not run in one block), fragments by ldmatrix, and the next k-step's input
+// and weight loaded into registers while the current one's MMAs run, in two
+// shared-memory stages (one barrier a step).
+inline constexpr int kPipeN = 128;
+inline constexpr int kPipeThreads = 256;
+
+__device__ __forceinline__ void LdMatrix4(std::uint32_t (&r)[4], const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const auto a = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(a));
+#else
+  (void)p;
+  r[0] = r[1] = r[2] = r[3] = 0;
+  __trap();
+#endif
+}
+
+// Two values rounded as FromFloat<T> rounds each, low half first.
+template <typename T>
+__device__ __forceinline__ std::uint32_t PackPair(float lo, float hi) {
+  const T l = FromFloat<T>(lo);
+  const T h = FromFloat<T>(hi);
+  return static_cast<std::uint32_t>(*reinterpret_cast<const std::uint16_t*>(&l)) |
+         (static_cast<std::uint32_t>(*reinterpret_cast<const std::uint16_t*>(&h)) << 16U);
+}
+
+template <class D>
+__global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) {
+  constexpr int BM = 64;
+  using T = typename D::Mma;
+  constexpr int kStride = kTileK + 8;  // 80 bytes a row: ldmatrix rows on distinct banks
+  __shared__ __align__(16) T as[2][BM * kStride];
+  __shared__ __align__(16) T bs[2][kPipeN * kStride];
+
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t n0 = blockIdx.x * kPipeN;
+  const std::uint32_t e = blockIdx.y;
+  const Operand w = a.experts[e];
+  if (w.k != a.w.k || w.rows != a.w.rows) {
+    return;  // not an operand of the product's format: its pairs are skipped
+  }
+  const std::int32_t lo = __ldg(a.offsets + e);
+  const std::int32_t hi = __ldg(a.offsets + e + 1);
+  const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
+  const std::uint32_t end =
+      hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
+  const std::uint32_t segs = w.k / kSegment;
+  const std::uint32_t steps = (w.k + kTileK - 1) / kTileK;
+
+  constexpr int kWarpsM = 2;
+  constexpr int kWm = BM / kWarpsM;             // 32 or 64
+  constexpr int kWn = kPipeN / (8 / kWarpsM);   // 32
+  constexpr int kMt = kWm / 16;
+  constexpr int kNt = kWn / 8;
+  constexpr int kAVec = (BM * kTileK / 4) / kPipeThreads;  // float4 a thread a step
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5U;
+  const std::uint32_t wm = warp % kWarpsM;
+  const std::uint32_t wn = warp / kWarpsM;
+  const std::uint32_t g = lane >> 2U;
+  const std::uint32_t q = lane & 3U;
+  // The weight segment this thread decodes each step: row br, segment bseg.
+  const std::uint32_t br = tid / 2;
+  const std::uint32_t bseg = tid % 2;
+  const std::uint32_t bn = n0 + br;
+  const bool b_live = bn < a.outputs;
+  const std::uint32_t b_row = a.first + (b_live ? bn : 0U);
+  // ldmatrix addresses (elements): A rows lane % 16 at k (lane / 16) * 8 of
+  // each 16-row tile; B rows (outputs) lane % 8 + 8 (lane / 16) at k
+  // ((lane / 8) % 2) * 8 of each pair of 8-output tiles.
+  const std::uint32_t a_ld = ((wm * kWm) + (lane & 15U)) * kStride + ((lane >> 4U) * 8U);
+  const std::uint32_t b_ld =
+      ((wn * kWn) + (lane & 7U) + ((lane >> 4U) * 8U)) * kStride + (((lane >> 3U) & 1U) * 8U);
+
+  for (std::uint32_t m0 = begin + (blockIdx.z * BM); m0 < end; m0 += gridDim.z * BM) {
+    // This tile's input rows a thread loads: fixed over k.
+    const float* xrow[kAVec];
+    std::uint32_t acol[kAVec];
+    std::uint32_t arow[kAVec];
+#pragma unroll
+    for (int i = 0; i < kAVec; ++i) {
+      const std::uint32_t idx = tid + (static_cast<std::uint32_t>(i) * kPipeThreads);
+      arow[i] = idx / (kTileK / 4);
+      acol[i] = (idx % (kTileK / 4)) * 4;
+      xrow[i] = nullptr;
+      const std::uint32_t m = m0 + arow[i];
+      if (m < end) {
+        const std::int32_t pr = __ldg(a.pair_rows + m);
+        if (pr >= 0 && static_cast<std::uint32_t>(pr) < a.x_rows) {
+          xrow[i] = a.x + (static_cast<std::uint64_t>(pr) * a.x_stride);
+        }
+      }
+    }
+    float4 av[kAVec];
+    Values bv;
+    auto load = [&](std::uint32_t k0) {
+#pragma unroll
+      for (int i = 0; i < kAVec; ++i) {
+        av[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (xrow[i] != nullptr && k0 + acol[i] < w.k) {
+          av[i] = __ldg(reinterpret_cast<const float4*>(xrow[i] + k0 + acol[i]));
+        }
+      }
+      const std::uint32_t seg = (k0 / kSegment) + bseg;
+      if (b_live && seg < segs) {
+        D::Load(w, b_row, seg, bv);
+      } else {
+#pragma unroll
+        for (int i = 0; i < static_cast<int>(kSegment); ++i) bv[i] = 0.0f;
+      }
+    };
+    // Each value rounded as TileKernel rounds it (FromFloat), stored packed:
+    // a row's 4 input values as 8 bytes, a segment's 16 weight values as 32.
+    auto store = [&](int stage) {
+#pragma unroll
+      for (int i = 0; i < kAVec; ++i) {
+        *reinterpret_cast<uint2*>(as[stage] + (arow[i] * kStride) + acol[i]) =
+            make_uint2(PackPair<T>(av[i].x, av[i].y), PackPair<T>(av[i].z, av[i].w));
+      }
+      auto* dst = reinterpret_cast<uint4*>(bs[stage] + (br * kStride) + (bseg * kSegment));
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        dst[h] = make_uint4(PackPair<T>(bv[(8 * h) + 0], bv[(8 * h) + 1]),
+                            PackPair<T>(bv[(8 * h) + 2], bv[(8 * h) + 3]),
+                            PackPair<T>(bv[(8 * h) + 4], bv[(8 * h) + 5]),
+                            PackPair<T>(bv[(8 * h) + 6], bv[(8 * h) + 7]));
+      }
+    };
+    float c[kMt][kNt][4];
+#pragma unroll
+    for (int i = 0; i < kMt; ++i)
+#pragma unroll
+      for (int j = 0; j < kNt; ++j)
+#pragma unroll
+        for (int l = 0; l < 4; ++l) c[i][j][l] = 0.0f;
+    load(0);
+    store(0);
+    __syncthreads();
+    for (std::uint32_t st = 0; st < steps; ++st) {
+      const int cur = static_cast<int>(st & 1U);
+      if (st + 1 < steps) load((st + 1) * kTileK);
+#pragma unroll
+      for (int kk = 0; kk < kTileK; kk += 16) {
+        std::uint32_t af[kMt][4];
+#pragma unroll
+        for (int mt = 0; mt < kMt; ++mt) {
+          LdMatrix4(af[mt], as[cur] + a_ld + (mt * 16 * kStride) + kk);
+        }
+#pragma unroll
+        for (int np = 0; np < kNt / 2; ++np) {
+          std::uint32_t bf[4];
+          LdMatrix4(bf, bs[cur] + b_ld + (np * 16 * kStride) + kk);
+#pragma unroll
+          for (int mt = 0; mt < kMt; ++mt) {
+            Mma<T>(c[mt][2 * np], af[mt], bf[0], bf[1]);
+            Mma<T>(c[mt][(2 * np) + 1], af[mt], bf[2], bf[3]);
+          }
+        }
+      }
+      if (st + 1 < steps) store(cur ^ 1);
+      __syncthreads();
+    }
+    auto put = [&](std::uint32_t r, std::uint32_t col, float value) {
+      const std::uint32_t m = m0 + r;
+      const std::uint32_t n = n0 + col;
+      if (m >= end || n >= a.outputs) return;
+      std::uint32_t out = m;
+      if (a.pair_out != nullptr) {
+        const std::int32_t po = __ldg(a.pair_out + m);
+        if (po < 0) return;
+        out = static_cast<std::uint32_t>(po);
+      }
+      if (out >= a.y_rows) return;
+      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = value * RowScale(w, a.first + n);
+    };
+#pragma unroll
+    for (int mt = 0; mt < kMt; ++mt) {
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) {
+        const std::uint32_t r = (wm * kWm) + (mt * 16) + g;
+        const std::uint32_t col = (wn * kWn) + (nt * 8) + (q * 2);
+        put(r, col, c[mt][nt][0]);
+        put(r, col + 1, c[mt][nt][1]);
+        put(r + 8, col, c[mt][nt][2]);
+        put(r + 8, col + 1, c[mt][nt][3]);
+      }
+    }
+  }
+}
+
 template <class D>
 __global__ void __launch_bounds__(128) RowsKernel(const Args a) {
   const std::uint32_t i = blockIdx.x;
@@ -1449,6 +1647,15 @@ Status LaunchGrouped(const Args& a, Stream stream) {
     if (a.rows == 1) return LaunchGroupedVectorForm<D, 1>(a, stream);
     if (a.rows == 2) return LaunchGroupedVectorForm<D, 2>(a, stream);
     if (a.rows <= 4) return LaunchGroupedVectorForm<D, 4>(a, stream);
+  }
+  if constexpr (!std::is_same_v<typename D::Mma, float>) {
+    if (a.tile_rows == 64 &&
+        PipeTaken(a.tile_form, std::is_same_v<D, AffineSplit>, VectorOutsDevice())) {
+      GroupedPipeKernel<D><<<dim3(Blocks(a.outputs, kPipeN), a.experts_count,
+                                  GroupedPipeSplit(a.pairs, a.experts_count)),
+                             kPipeThreads, 0, s>>>(a);
+      return Launched("llmp.decode.grouped");
+    }
   }
   const dim3 grid(Blocks(a.outputs, kTileN), a.experts_count);
   if (a.tile_rows == 16) {

@@ -481,8 +481,11 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const auto op = OperandOf(p.weight);
   if (!op) return std::unexpected(op.error());
   const DecoderId id = *DecoderOf(p.weight.format);
-  if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted)
-    return Refused("dequant gemm: affine weights only");
+  if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
+      id != DecoderId::kNvfp4GgmlBlocks)
+    return Refused("dequant gemm: affine or GGML NVFP4 weights only");
+  // The GEMM's output is the plain sum: no per-row tensor scale to apply.
+  if (op->tensor_scale != nullptr) return Refused("dequant gemm: a tensor-scaled weight");
   if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.first > op->rows ||
       p.outputs > op->rows - p.first)
     return Refused(std::format("dequant gemm: rows {} (1 to {}), outputs [{}, {}) of {}", p.rows,
@@ -525,7 +528,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
     return ok;
   for (std::uint64_t j = 0; j < p.outputs; j += slice) {
     const std::uint64_t n = std::min(slice, p.outputs - j);
-    if (auto ok = LaunchDequantRows({.w = *op,
+    if (auto ok = LaunchDequantRows({.decoder = id == DecoderId::kNvfp4GgmlBlocks
+                                                    ? DecoderId::kNvfp4GgmlBlocks
+                                                    : DecoderId::kAffineSplit,
+                                     .w = *op,
                                      .first = static_cast<std::uint32_t>(p.first + j),
                                      .rows = static_cast<std::uint32_t>(n),
                                      .out = w,
@@ -1082,7 +1088,11 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
                ? static_cast<std::uint32_t>(p.rows_hint)
                : 0U;
   a.grouped_vector = p.force_vector;
+  a.tile_form = p.tile_form;
   DecoderId use = *id;
+  // The pipe's screen (launch.h PipeTaken) covered AffineSplit's own experts:
+  // act-order experts, gathered then run as AffineSplit below, keep the tiles.
+  if (use == DecoderId::kAffinePermuted && a.tile_form == 0) a.tile_form = 1;
   if (use == DecoderId::kAffinePermuted) {
     // Each routed pair's input row gathered by its expert's order, then the
     // split product over those rows (pair p reads gathered row p).

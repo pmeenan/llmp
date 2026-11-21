@@ -28,6 +28,20 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-091: Two `mise run test` jobs on one tree race in CMake's configure  (2026-11-21, status: worked-around, slice Q35PF)
+
+- **Where:** spark-b, `spark-job --shared` (`-LE 'models|timing'`) beside `mise run test:models`
+  functional jobs on the same worktree (`build/spark-native`, already built).
+- **Observed:** every `mise run test` reconfigures before CTest, and two at once fail in configure
+  with `file failed to create symbolic link ... File exists` (libyuv's generated headers,
+  `lib/llmp/libswscale.so.10`, brotli and highway's `llmp/CMakeLists.txt`); the job ends rc 1
+  with no test run.
+- **Expected:** a configured, built tree to be safe for concurrent CTest runs.
+- **Impact / workaround:** one `mise run test` (or build) at a time per tree: chain the jobs
+  (`spark-job wait <previous>` as a step, or one functional job holding every models group of a
+  host) rather than queuing several that spark-job may admit side by side; models-split's
+  per-group functional jobs can collide with a shared set (seen) or with each other on one host.
+
 ## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: open (F32-truth gate built; two cells miss it), slices DSFAIL, DSF-2)
 
 - **Where:** `DecisionServingGpu` on GB10. XM2d (806357b5) gave masked D256 prompt attention

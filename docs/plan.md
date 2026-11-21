@@ -2011,6 +2011,23 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         grid fills 60% of 80 SMs (a head split would help).
         Open: BF16 gate products (FP8, BF16 checkpoints) need a new prereg that takes main's own chunk arms as
         the variance, then a re-gate (also unselected on sm_86).
+        *Q35PF (2026-11-21, [report](experiments/m35-q35pf/README.md)):* 8K prefill on both keys after a
+        per-kernel census against TensorFold and llama-server. `GroupedPipeKernel` (grouped 64-row tiles:
+        ldmatrix fragments, register prefetch into two shared-memory stages, packed stores, an expert's
+        tiles over grid z; bit for bit `TileKernel<D, 64, true, true>`, unit-tested over every MMA decoder)
+        runs MLX affine-split experts on the GB10 only (screened 1.08-1.45x, uniform and skewed routing;
+        act-order experts keep the tiles). Same-day, 3 rounds: Qwen3.6-35B-A3B MLX 8K prefill **1.336x
+        main** (3,645 vs 2,727 tok/s, disjoint; 0.48 of TensorFold, main 0.36), C1/C2/C4 1.004/1.007/1.003,
+        dumps identical to main's (0 differing rows); Qwen3.8-27B MLX and Ornith NVFP4 8K at main's speed
+        (1.003, 0.999). GGML NVFP4's `kDequantGemm` (BF16 decode + cuBLAS from 512 rows; Qwen3.5-4B 8K
+        1.321x main, 1.048 of llama-server) **failed its pre-registered quality bound** by a hair (depth
+        mean |dNLL| 0.354737 against main's max 0.354621, hard 970 against 963, PPL +8.489% against
+        +8.488%; short PPL +7.181% against +7.162%; llama-server's own depth distance 0.4397 / 1,333 /
+        +15.04%) and is gated off (`kGgmlNvfp4DequantGemm`; kernel, bench and tests kept). Open: **4B
+        dequant GEMM re-gate** (a bound from main's spread over more geometries, preregistered first);
+        the fused grouped gate+up with the SwiGLU in the epilogue; BF16 input converted once per shared
+        input (~180 ms of 2.9 s); BF16 expert outputs into the combine (changes bits); llama-server's
+        W4A4 (FP4 activations) only as a per-alias quality trade; act-order experts on the pipe (screen first).
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

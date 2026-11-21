@@ -10,6 +10,7 @@
 #ifndef LLMP_KERNELS_DECODE_LAUNCH_H_
 #define LLMP_KERNELS_DECODE_LAUNCH_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -32,7 +33,7 @@ enum class Template : std::uint8_t {
   kVectorI16,           // explicit block32 signed16 activation recipe, caller-owned scratch
   kPrepareI16,          // explicit graph activation, one launch
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
-  kDequantGemm,         // affine prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a)
+  kDequantGemm,         // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4, Q35PF)
   kFp8Gemm,             // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
   kFp8GluGemm,          // the same over a GLU's output, quantized as computed (XM4)
   kFp8GemmAdd,          // the same plus a residual in the epilogue (XM4)
@@ -83,6 +84,27 @@ constexpr std::uint32_t GroupedVectorRows(DecoderId /*decoder*/, std::uint32_t /
   return 0;
 }
 
+// Whether a grouped product at 64-row tiles (more than 16 pairs an expert
+// hinted) runs GroupedPipeKernel, bit for bit TileKernel's sums (Q35PF):
+// form 0 the device's choice, 1 the tiles, 2 the pipe.
+// Form 0 takes it for the decoders whose grouped prefill was screened
+// (decode_templates --case grouped_prefill: affine split, Qwen3.6-35B-A3B's
+// MLX experts; AffineSplit exactly, not its F16 form nor act-order experts,
+// which RunGrouped keeps on the tiles), on the GB10; the rest
+// keep the tiles.
+constexpr bool PipeTaken(std::uint8_t form, bool screened_decoder, bool screened_device) {
+  return form == 2 || (form == 0 && screened_device && screened_decoder);
+}
+// GroupedPipeKernel's blocks an expert's 64-pair tiles spread over (grid z):
+// four times the mean tiles an expert (pairs / experts / 64), 1 to 32, so an
+// expert with up to four times the mean pairs runs in one pass and the blocks
+// past an expert's tiles end at once.
+constexpr std::uint32_t GroupedPipeSplit(std::uint32_t pairs, std::uint32_t experts) {
+  if (experts == 0) return 1;
+  const std::uint64_t tiles = (4ULL * pairs + (64ULL * experts) - 1) / (64ULL * experts);
+  return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(tiles, 1, 32));
+}
+
 // The decode products' kernel for a weight the tensor-core form takes
 // (4-bit affine, F11-2b; affine_tiles.h): kAuto lets the weight's shape
 // decide (N, K, the format and the device, never the rows: the
@@ -127,6 +149,9 @@ struct Args {
   // kGrouped: GroupedVectorKernel at `rows` (1 to 4) whatever the decoder's
   // screen (tests and benchmarks only; GroupedProduct::force_vector).
   bool grouped_vector = false;
+  // kGrouped at 64-row tiles: GroupedPipeKernel (Q35PF) or TileKernel, by
+  // PipeTaken; tests and benchmarks force one (1 the tiles, 2 the pipe).
+  std::uint8_t tile_form = 0;
   // kRows: the ids, and a flag set when one is outside the weight.
   const std::int32_t* ids = nullptr;
   std::int32_t* bad = nullptr;
@@ -213,11 +238,13 @@ struct GatherPairsArgs {
 };
 Status LaunchGatherPairs(const GatherPairsArgs& args, Stream stream);
 
-// The affine prefill path (F11-2a, kDequantGemm): rows [first, first + rows)
-// of an affine weight (AffineSplit's values, in stored column order) decoded
-// to `out`, K values a row, as F16 (f16) or BF16, each one rounding of
-// AffineSplit::Load's F32 value.
+// The prefill dequant GEMM path (F11-2a, kDequantGemm): rows [first, first +
+// rows) of a weight (its decoder's values, in stored column order) decoded to
+// `out`, K values a row, as F16 (f16) or BF16, each one rounding of the
+// decoder's F32 value: AffineSplit (affine weights, F11-2a) or
+// Nvfp4GgmlBlocks (GGML's block_nvfp4, BF16 only; Q35PF).
 struct DequantRowsArgs {
+  DecoderId decoder = DecoderId::kAffineSplit;
   Operand w;
   std::uint32_t first = 0;
   std::uint32_t rows = 0;

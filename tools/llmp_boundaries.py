@@ -201,6 +201,13 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         384: "largest measured row count of the 64-row tile's half-SM grid band (XM5)",
         896: "seven 128-row tiles, below the measured swizzle-2 band (XM5)",
     },
+    # Q35PF: GroupedPipeKernel's shared-memory stages (64 or 128 rows of 40
+    # padded elements, kTileK + 8); its constexpr kStride also makes the
+    # tile kernel's equal 64 x 40 stage evaluable.
+    "src/kernels/decode/templates.cuh": {
+        2560: "shared-memory stage of 64 rows of kTileK + 8 elements (Q35PF)",
+        5120: "shared-memory stage of 128 rows of kTileK + 8 elements (Q35PF)",
+    },
     "src/kernels/ggml/fa2_prefill_kernels.cu": {102400: "100 KiB of shared memory a multiprocessor on sm_86 and sm_121 (the bands' devices), for the mask stage's occupancy check"},
     # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
     # infinities, the order-preserving sign flip, and codebook constants that
