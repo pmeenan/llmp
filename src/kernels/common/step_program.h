@@ -142,6 +142,11 @@ enum class InputKind : std::uint8_t {
   // segment's work (engine/model_runner.h SegmentWork::sample), a greedy
   // segment's rows at temperature 0.
   kSampleRows,
+  // I32 [read]: the positions a segment's read cells hold once its rows (or
+  // its sub-segment's, sub_first/sub_rows) are stored, -1 at an empty cell,
+  // staged for a reader other than a mask (components/step.h
+  // StepContext::CellPositionValues: attention.dense's relative bias).
+  kCellPositions,
 };
 
 // A state tensor's cells as an input indexes them (components/step.h

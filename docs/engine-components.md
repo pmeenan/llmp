@@ -2299,10 +2299,47 @@ F32-summed product (`router_f32`) over a quantized router lowers on its
 Q8_1-prepared input (the prepared MMVQ sums in F32, and GGML's own MMVQ/MMQ
 quantize the input to Q8_1 whatever the accumulation); a product with a
 hint stays out of the prepared group (planner/fusions.cc
-`VecQInputsMatch`). The
-attention options (q/k clips, log scaling, relative bias, per-row sinks,
-K/V short convolutions) are open; Inkling's output gate is
-`separate_output_gate` and its V norm `v_norm` as they are.
+`VecQInputsMatch`).
+Slice INK-3c adds Inkling's attention to `attention.dense` as parameters,
+each off by default (the default emission is unchanged): `q_scale` (a
+learned per-head scale of Q, role `q_scale` F32 [key_dim, heads], no
+rotation), `q_clip`/`k_clip` (each head's L2 clip x · min(1, c / (|x| +
+1e-6)), `EmitL2Clip`), `log_scaling_floor`/`log_scaling_alpha` (Q and the
+relative states times 1 + alpha · log(max((pos + 1) / floor, 1)) from the
+step's positions on the device, `EmitLogScale`), `kv_input_norms` (K and V
+read their own weighted RMS norms of the stream), `kv_conv` (a causal
+depthwise convolution of the K and V products, conv.short's emission with
+two more state tensors, `k_conv` and `v_conv`, each one fixed cell of the
+last taps - 1 products committed after a verify; `kv_conv_dynamic` adds
+each row's taps a KV head projected from the product's normed input,
+`kv_conv_residual`, `kv_conv_scale`), `relative_bias` (`rel` states of
+`rel_dim` a head, times `rel_scale`, clipped at `rel_clip`, log scaled,
+times `rel_proj` [rel_dim, rel_extent] into a table [distance, head, row]
+that `relative_bias` reads at the distances of the read cells' positions)
+and `row_sinks` (`sink_proj` of the normed input: one more softmax column
+of zero value per row and head). The bias and the row sinks run the
+explicit-scores attention (`EmitBiasedSegmentAttention`: scale · K·Q + bias
++ the mask's first rows, the sink column joined, an F32 softmax, then V);
+their cells' positions are a staged input any node may read
+(`StepContext::CellPositionValues`, `StepInput::values`, the kernel input
+`kCellPositions`: a mask's own positions stay derived or folded in), of
+each RingW sub-segment's cells when a window ring attends in parts. The
+scores' K·Q product reads the F16 cache under F32 accumulation; where the
+float launcher takes cuBLAS (Inkling's key_dim 128 over 256-padded reads
+takes MMVF or MMF at 16 rows or fewer; a key_dim of 16, as the catalog's
+RingW case, at 9 to 16 rows takes cuBLAS), the product widens its K
+operand as a prefill's does (a rounded-index score's decomposition too). D-108's decode-shape refusal of widening
+(`execution::Expansion::kDenseF32Accumulation`) governs weights only: a
+state operand (`OperandSource::kState`, planner `BindingOf`: a state leaf
+or a view of one) is no weight. A
+component commits only when its contract holds state rolled back by
+commit, so `attention.dense` without `kv_conv` builds no commit fragment.
+Inkling's output gate is `separate_output_gate` and its V norm `v_norm` as
+they are. Open for INK-4: the checkpoint mapping (its dynamic
+convolution's lag-major static taps reversed into conv order and
+`rel_logits_proj.proj` transposed at import), a residual-free output and
+the three input streams the block attention residuals give, and heads
+splits of the convolutions (the new head roles declare theirs).
 
 **Since slice 4b (D-118)** serving reads v1 artifacts only, and no family
 has code outside its mapping data: the per-family profiles, binders and

@@ -1434,6 +1434,30 @@ ir::TensorId StepContext::HeldPositions(std::size_t segment, const CellKey& cell
   return held;
 }
 
+ir::TensorId StepContext::CellPositionValues(std::size_t segment, const CellKey& cells,
+                                             std::uint32_t sub_first, std::uint32_t sub_rows) {
+  const std::uint64_t read = ReadCells(segment, cells);
+  const std::uint64_t first = ReadFirst(segment, cells);
+  const auto key = std::tuple{segment, cells, sub_first, sub_rows};
+  if (const auto at = cell_position_values_.find(key); at != cell_position_values_.end())
+    return at->second;
+  const auto context = b_.context();
+  b_.SetComponent(kFrameworkComponent);
+  b_.SetOwner(static_cast<std::uint8_t>(segment));
+  const ir::TensorId held =
+      Input(InputKind::kCellPositions, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({read})), cells, read,
+            std::format("held.values.{}.{}{}{}+{}", segment, cells.capacity,
+                        cells.ring ? ".ring" : "", sub_first, sub_rows));
+  inputs_.back().first = first;
+  inputs_.back().sub_first = sub_first;
+  inputs_.back().sub_rows = sub_rows;
+  inputs_.back().values = true;
+  b_.SetContext(context);
+  cell_position_values_.emplace(key, held);
+  return held;
+}
+
 std::expected<ir::TensorId, std::string> StepContext::VisibleCells(std::size_t segment,
                                                                    const CellKey& cells,
                                                                    std::uint64_t read,
@@ -2730,7 +2754,12 @@ std::expected<StepGraph, std::string> BuildCommit(const spec::ModelSpec& spec, s
     for (const Instance& in : instances->layers[l]) {
       if (in.def->state == nullptr) continue;
       const model::StateContract contract = in.def->state(in);
-      if (in.def->commit != nullptr) {
+      // A component commits only state that rolls back by commit (an
+      // attention.dense's K/V convolution histories; its caches truncate).
+      if (in.def->commit != nullptr &&
+          std::ranges::any_of(contract.tensors, [](const model::StateTensorContract& t) {
+            return t.rollback == model::Rollback::kCommit;
+          })) {
         std::vector<std::uint64_t> cells;
         std::vector<std::size_t> items;
         for (std::size_t t = 0; t < contract.tensors.size(); ++t) {

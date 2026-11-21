@@ -377,6 +377,72 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("value_dim", I(64)), P("window", I(0))},
       {}, {256, 256}, Seg(0, 3, 0, 256, 3));
 
+  // 2x. attention.dense v1 with Inkling 2's extras (INK-3c): no rotation,
+  // explicit scores (the scale on them), Q's learned scale and L2 clip, K's
+  // clip, K/V input norms, the K/V short convolutions over random
+  // histories, the relative bias by distance, per-row sinks, V's norm and
+  // the sigmoid gate. A sliding layer (static convolutions, a window ring
+  // past its first wrap) and a full layer (dynamic convolutions, log
+  // scaling at a floor of 8), a prefill, a decode and two owners joined.
+  const auto inkling = [](bool full) {
+    std::vector<Param> p{
+        P("eps", R(1e-6)),
+        P("explicit_scores", B(true)),
+        P("heads", I(4)),
+        P("k_clip", R(2.0)),
+        P("key_dim", I(16)),
+        P("kv_conv", I(4)),
+        P("kv_conv_residual", B(true)),
+        P("kv_conv_scale", R(full ? 1.0 / 3.0 : 1.0 / std::sqrt(5.0))),
+        P("kv_heads", I(2)),
+        P("kv_input_norms", B(true)),
+        P("placement", N("pre")),
+        P("q_clip", R(2.0)),
+        P("q_scale", B(true)),
+        P("rel_clip", R(1.5)),
+        P("rel_dim", I(4)),
+        P("rel_extent", I(full ? 16 : 8)),
+        P("relative_bias", B(true)),
+        P("rope_base", R(10000.0)),
+        P("rope_dims", I(0)),
+        P("rope_scale", R(1.0)),
+        P("rotation", N("none")),
+        P("row_sinks", B(true)),
+        P("scale", R(0.25)),
+        P("scale_scores", B(true)),
+        P("separate_output_gate", B(true)),
+        P("softcap", R(0.0)),
+        P("v_norm", B(true)),
+        P("value_dim", I(16)),
+        P("window", I(full ? 0 : 8)),
+    };
+    if (full) {
+      p.push_back(P("kv_conv_dynamic", B(true)));
+      p.push_back(P("log_scaling_alpha", R(0.1)));
+      p.push_back(P("log_scaling_floor", R(8.0)));
+    }
+    return p;
+  };
+  for (const bool full : {false, true}) {
+    // A ring of 16 cells for the window of 8 (past 20: wrapped).
+    // Rings hold whole 256-cell pads (the device mask's): a sliding layer's
+    // ring of 256 past 300 positions (wrapped) for its window of 8.
+    const std::vector<std::uint64_t> cells{256, 256, 1, 1};
+    const std::uint32_t at = full ? 20 : 300;
+    add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096}, inkling(full), {},
+        cells, Seg(0, 5, at, at + 256, 5), {}, {}, true);
+    add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096}, inkling(full), {},
+        cells, Seg(0, 1, at + 10, at + 256, 1), {}, {}, true, planner::Phase::kDecode);
+    add_joined("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096}, inkling(full),
+               {}, cells, {Seg(0, 3, at + 1, at + 256, 3), Seg(1, 2, 0, 256, 2)}, {}, {}, true);
+    // A wrapped ring's prefill past its slack: RingW sub-segments, each over
+    // its own cells' positions.
+    if (!full) {
+      add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096}, inkling(full), {},
+          cells, Seg(0, 260, 300, 1024, 260), {}, {}, true);
+    }
+  }
+
   // 3. attention.gdn v1
   add("attention.gdn", 1, Site::kLayer,
       {.width = 64, .context = 4096, .streams = 4, .folds = GdnFolds()},

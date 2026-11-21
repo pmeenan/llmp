@@ -88,7 +88,9 @@ enum class Expansion : std::uint8_t {
   kNone,
   kTransientWorkspace,
   // Float product groups may widen F16/BF16 weights when F32 precision is
-  // explicitly requested. Default-precision and F32 weights do not widen.
+  // explicitly requested. Default-precision and F32 weights do not widen,
+  // nor does a state operand (OperandSource::kState: a K/V cache read
+  // widened as a prefill's product widens it, not a weight).
   kDenseF32Accumulation,
 };
 
@@ -232,6 +234,9 @@ enum class OperandSource : std::uint8_t {
   // A bound weight's bytes, whole and unchanged: the weight itself, or a
   // reshape of all of it (a stored table regrouped).
   kWholeWeight,
+  // A request's state or a view of it (a K/V cache read): never a weight's
+  // bytes, so D-108's read-each-weight-once rule does not govern it.
+  kState,
 };
 // A whole weight as it is stored (kWholeWeight's): its rank and matrices.
 // Four bytes, in OperandFormat's padding; its extents are the operand's

@@ -86,6 +86,15 @@ constexpr ParamSpec Flag(std::string_view name) {
           .fallback = 0.0};
 }
 
+constexpr ParamSpec OptionalReal(std::string_view name) {
+  return {.name = name,
+          .type = ParamType::kReal,
+          .required = false,
+          .least = 0.0,
+          .most = 1e9,
+          .fallback = 0.0};
+}
+
 constexpr ParamSpec OptionalInt(std::string_view name, double most) {
   return {.name = name,
           .type = ParamType::kInt,
@@ -297,6 +306,50 @@ constexpr auto kParams = WithCommon(std::array{
               .least = -1,
               .most = 4095,
               .fallback = -1},
+    // Inkling 2's attention extras (transformers PR #51050
+    // modeling_inkling2_loop.py), each off by default. Q times a learned
+    // per-head scale (role q_scale, F32 [key_dim, heads]; no rotation),
+    // then each head's L2 clip x · min(1, c / (|x| + 1e-6)) at `q_clip`;
+    // K's clip at `k_clip` (0: none).
+    Flag("q_scale"),
+    OptionalReal("q_clip"),
+    OptionalReal("k_clip"),
+    // Q and the relative states times 1 + alpha · log(max((pos + 1) /
+    // floor, 1)) (0: none), after their clips.
+    OptionalReal("log_scaling_floor"),
+    OptionalReal("log_scaling_alpha"),
+    // K and V products read their own RMS norms of the stream (roles
+    // k_input_norm, v_input_norm); Q, the gate, sinks and relative states
+    // the layer's norm.
+    Flag("kv_input_norms"),
+    // A causal depthwise convolution of the K and V products over their
+    // last kv_conv - 1 rows (state k_conv, v_conv, committed after a
+    // verify as conv.short's): taps (0: none) of roles k_conv, v_conv (F32
+    // [taps, width], tap j of channel c reads row t - taps + 1 + j);
+    // `kv_conv_dynamic` adds per-row taps projected from the product's
+    // normed input (roles k_conv_proj, v_conv_proj: [lag, kv head], lag 0
+    // the row itself) shared by a head's channels; the residual
+    // (`kv_conv_residual`) and the output scale `kv_conv_scale`.
+    OptionalInt("kv_conv", 64),
+    Flag("kv_conv_dynamic"),
+    Flag("kv_conv_residual"),
+    ParamSpec{.name = "kv_conv_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1e-30,
+              .most = 1e6,
+              .fallback = 1.0},
+    // A learned relative-position bias by query-to-cell distance in [0,
+    // rel_extent): relative states (role rel, rel_dim a head) times rel_scale,
+    // clipped at rel_clip (0: none), log scaled, times rel_proj [rel_dim,
+    // rel_extent]; explicit scores only.
+    Flag("relative_bias"),
+    OptionalInt("rel_dim", 1024),
+    OptionalInt("rel_extent", 1 << 20),
+    OptionalReal("rel_clip"),
+    // A per-row sink logit a head (role sink_proj of the normed input): one
+    // more softmax column of zero value; explicit scores only.
+    Flag("row_sinks"),
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -330,6 +383,17 @@ enum : std::uint16_t {
   kHiddenNorm,
   kConvBase,
   kConvProj,
+  kQScale,
+  kKInputNorm,
+  kVInputNorm,
+  kKConv,
+  kVConv,
+  kKConvProj,
+  kVConvProj,
+  kRel,
+  kRelScale,
+  kRelProj,
+  kSinkProj,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm",
@@ -368,6 +432,23 @@ constexpr std::array kRoles{
                .derived = kZeroCenteredNorm},
     WeightRole{.name = "conv_base", .encodings = kF32Only, .small_parameter = true},
     WeightRole{.name = "conv_proj"},
+    WeightRole{.name = "q_scale", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "k_input_norm",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
+    WeightRole{.name = "v_input_norm",
+               .encodings = kNormEncodings,
+               .f32_read = true,
+               .derived = kZeroCenteredNorm},
+    WeightRole{.name = "k_conv", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "v_conv", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "k_conv_proj"},
+    WeightRole{.name = "v_conv_proj"},
+    WeightRole{.name = "rel"},
+    WeightRole{.name = "rel_scale", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "rel_proj", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "sink_proj"},
 };
 
 // The largest power of two, 64 to 512, dividing `dim` (0 if none):
@@ -388,6 +469,11 @@ struct Dims {
   bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
   bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate, padded_v;
   bool chunked_attention, attn_temp_tuning, hidden_norm, injected;
+  // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
+  bool q_scale, kv_input_norms, kv_conv_dynamic, kv_conv_residual, relative_bias, row_sinks;
+  float q_clip, k_clip, log_floor, log_alpha, kv_conv_scale, rel_clip;
+  std::uint32_t kv_conv, rel_dim, rel_extent;
+  [[nodiscard]] bool log_scaling() const { return log_floor > 0.0F; }
   // A block-quantized cache of 16 levels (Q4_0) stores Hadamard-rotated keys
   // and values (attention_core.h EmitHadamardRows): rot_k values of each
   // head at a time (the largest power of two dividing key_dim, 64 to 512;
@@ -446,6 +532,7 @@ Dims DimsOf(const Instance& in) {
     for (std::size_t i = 0; i < s.size() && i < rope_sections.size(); ++i)
       rope_sections.at(i) = static_cast<std::uint32_t>(s[i]);
   }
+  const bool dense = !borrowed && in.def->kind == "attention.dense";
   return {.kv_encoding = kv_enc,
           .width = in.stage.width,
           .heads = static_cast<std::uint64_t>(p.Int("heads")),
@@ -489,6 +576,21 @@ Dims DimsOf(const Instance& in) {
           .attn_temp_tuning = p.Flag("attn_temp_tuning"),
           .hidden_norm = !borrowed && p.Flag("hidden_norm"),
           .injected = !borrowed && p.Name("cache") == "injected",
+          .q_scale = dense && p.Flag("q_scale"),
+          .kv_input_norms = dense && p.Flag("kv_input_norms"),
+          .kv_conv_dynamic = dense && p.Flag("kv_conv_dynamic"),
+          .kv_conv_residual = dense && p.Flag("kv_conv_residual"),
+          .relative_bias = dense && p.Flag("relative_bias"),
+          .row_sinks = dense && p.Flag("row_sinks"),
+          .q_clip = dense ? F32(p.Real("q_clip")) : 0.0F,
+          .k_clip = dense ? F32(p.Real("k_clip")) : 0.0F,
+          .log_floor = dense ? F32(p.Real("log_scaling_floor")) : 0.0F,
+          .log_alpha = dense ? F32(p.Real("log_scaling_alpha")) : 0.0F,
+          .kv_conv_scale = dense ? F32(p.Real("kv_conv_scale")) : 1.0F,
+          .rel_clip = dense ? F32(p.Real("rel_clip")) : 0.0F,
+          .kv_conv = dense ? static_cast<std::uint32_t>(p.Int("kv_conv")) : 0U,
+          .rel_dim = dense ? static_cast<std::uint32_t>(p.Int("rel_dim")) : 0U,
+          .rel_extent = dense ? static_cast<std::uint32_t>(p.Int("rel_extent")) : 0U,
           .kv_rotate = kv_enc == Encoding::kQ4_0,
           .rot_k = RotationBlock(static_cast<std::uint64_t>(p.Int("key_dim"))),
           .rot_v = 64,
@@ -671,10 +773,51 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
       (d.borrowed || d.stateless || d.parallel || d.hidden_norm || d.bare || d.qkv_fused)) {
     return std::unexpected("a dynamic convolution wraps owned pre- or sandwich-normed attention");
   }
+  const bool extras = d.q_scale || d.q_clip > 0.0F || d.k_clip > 0.0F || d.log_scaling() ||
+                      d.kv_input_norms || d.kv_conv != 0 || d.relative_bias || d.row_sinks;
+  if (extras && (d.borrowed || d.shared || d.stateless || d.injected || d.qkv_fused || d.kv_tie ||
+                 d.padded_v || d.hidden_norm || d.conv.enabled() || d.parallel || d.output_gate ||
+                 d.kv_rotate))
+    return std::unexpected(
+        "q/k clips, log scaling, K/V input norms and convolutions, relative bias and row sinks "
+        "need owned cached attention of separate Q/K/V products");
+  if (d.q_scale && d.rope_dims != 0)
+    return std::unexpected("a learned per-head q_scale is defined without a rotation");
+  if (d.log_scaling() != (d.log_alpha > 0.0F))
+    return std::unexpected("log scaling takes log_scaling_floor and log_scaling_alpha together");
+  if (d.kv_conv == 1 ||
+      ((d.kv_conv_dynamic || d.kv_conv_residual || in.params.Given("kv_conv_scale")) &&
+       d.kv_conv == 0))
+    return std::unexpected("a K/V convolution has at least 2 taps (kv_conv), its options with it");
+  if (d.relative_bias != (d.rel_dim != 0 && d.rel_extent != 0) ||
+      (d.rel_clip > 0.0F && !d.relative_bias))
+    return std::unexpected("relative_bias takes rel_dim and rel_extent (and rel_clip) together");
+  if ((d.relative_bias || d.row_sinks) && (!d.explicit_scores || d.sinks || d.softcap != 0.0F))
+    return std::unexpected(
+        "a relative bias or row sinks need explicit scores, without head sinks or a softcap");
   const std::uint64_t qkv_in = d.hidden_norm ? (2 * d.width) : d.width;
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
   std::vector<RoleShape> out;
+  if (d.q_scale) out.push_back(Role(kQScale, {d.kd, d.heads}));
+  if (d.kv_input_norms) {
+    out.push_back(Role(kKInputNorm, {d.width}));
+    out.push_back(Role(kVInputNorm, {d.width}));
+  }
+  if (d.kv_conv != 0) {
+    out.push_back(Role(kKConv, {d.kv_conv, d.kv_heads * d.kd}));
+    out.push_back(Role(kVConv, {d.kv_conv, d.kv_heads * d.vd}));
+    if (d.kv_conv_dynamic) {
+      out.push_back(Role(kKConvProj, {d.width, d.kv_heads * d.kv_conv}));
+      out.push_back(Role(kVConvProj, {d.width, d.kv_heads * d.kv_conv}));
+    }
+  }
+  if (d.relative_bias) {
+    out.push_back(Role(kRel, {d.width, d.heads * d.rel_dim}));
+    out.push_back(Role(kRelScale, {d.rel_dim, d.heads}));
+    out.push_back(Role(kRelProj, {d.rel_dim, d.rel_extent}));
+  }
+  if (d.row_sinks) out.push_back(Role(kSinkProj, {d.width, d.heads}));
   if (d.conv.enabled()) {
     out.push_back(Role(kConvBase, {d.width, d.conv.taps, 2}));
     out.push_back(Role(kConvProj, {d.width, d.conv.coefficients()}));
@@ -768,6 +911,20 @@ model::StateContract State(const Instance& in) {
   model::StateContract c{
       .tensors = {Kv("k", d.kv_heads * d.kd, d.window, d.kv_encoding, d.chunked_attention),
                   Kv("v", d.kv_heads * d.vd, d.window, d.kv_encoding, d.chunked_attention)}};
+  // The K and V convolutions' histories: one fixed cell each, the last
+  // kv_conv - 1 product rows (time fastest), committed after a verify.
+  if (d.kv_conv != 0) {
+    for (const auto& [name, width] :
+         {std::pair{"k_conv", d.kv_heads * d.kd}, std::pair{"v_conv", d.kv_heads * d.vd}}) {
+      c.tensors.push_back({.name = name,
+                           .kind = model::StateKind::kConvolution,
+                           .encoding = Encoding::kF32,
+                           .cell_bytes = (d.kv_conv - 1) * width * 4,
+                           .cells = model::CellRule::kFixed,
+                           .fixed_cells = 1,
+                           .rollback = model::Rollback::kCommit});
+    }
+  }
   if (d.borrowed) {
     // The target's tensors of these names in its layer: read, never written.
     for (auto& t : c.tensors) {
@@ -813,6 +970,13 @@ constexpr std::array kHeadRoles{
     RoleSplit{.role = kRopeFreqsShort, .dim = 0xFF},
     RoleSplit{.role = kRopeFreqsLong, .dim = 0xFF},
     RoleSplit{.role = kHiddenNorm, .dim = 0xFF},
+    RoleSplit{.role = kQScale, .dim = 1},
+    RoleSplit{.role = kKInputNorm, .dim = 0xFF},
+    RoleSplit{.role = kVInputNorm, .dim = 0xFF},
+    RoleSplit{.role = kRel, .dim = 1},
+    RoleSplit{.role = kRelScale, .dim = 1},
+    RoleSplit{.role = kRelProj, .dim = 0xFF},
+    RoleSplit{.role = kSinkProj, .dim = 1},
 };
 constexpr std::array kHeadState{StateSplit{.tensor = 0, .dim = 0},
                                 StateSplit{.tensor = 1, .dim = 0}};
@@ -886,13 +1050,110 @@ CellKey CellsOf(const Fragment& f, std::size_t tensor) {
           .sub_segments = d.window != 0 && !d.chunked_attention && !d.borrowed && !d.shared};
 }
 
+// The K or V convolution's history of rows [n, width, 1] of an owner: the
+// input's last kv_conv - 1 rows, stored to its fixed cell.
+void StoreConvHistory(Fragment& f, const Dims& d, std::size_t s, std::size_t tensor,
+                      std::uint64_t width, ir::TensorId input) {
+  ir::Builder& b = f.b;
+  const ir::TensorDesc it = Desc(b, input);
+  const std::uint64_t hist = d.kv_conv - 1;
+  const ir::TensorId tail =
+      b.View(input, Shape({hist, width, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+             (it.ne(0) - hist) * it.nb[0]);
+  b.CacheStore(f.State(s, tensor), b.Reshape(b.Cont(tail), Shape({hist * width, 1})),
+               f.step.StateRow());
+}
+
+// The K or V product's causal convolution (Dims::kv_conv; conv.short's
+// emission per owner): the history (state `tensor`) and the owner's rows,
+// the static taps (SsmConv), with kv_conv_dynamic each row's own taps a
+// head (`coefficients`, F32 [kv_conv, heads, rows]: lag 0 the row itself)
+// over its head's channels, the residual and the scale. A verify saves its
+// rows (`what`) for the commit and stores no history.
+ir::TensorId EmitKvConv(Fragment& f, const Dims& d, ir::TensorId product, std::uint64_t heads,
+                        std::uint64_t dim, ir::TensorId taps, ir::TensorId coefficients,
+                        std::size_t tensor, std::string_view what) {
+  ir::Builder& b = f.b;
+  const std::uint64_t width = heads * dim;
+  const std::uint64_t rows = f.step.rows();
+  const std::uint64_t hist = d.kv_conv - 1;
+  const auto segments = f.step.segments();
+  const bool verify = f.step.phase() == planner::Phase::kVerify;
+  const auto rows_of = [&](ir::TensorId t, std::size_t s, std::uint64_t ne0, std::uint64_t ne1) {
+    if (segments.size() == 1) return t;
+    const ir::TensorDesc td = Desc(b, t);
+    const format::Shape shape = Shape({ne0, ne1, segments[s].rows});
+    return b.View(t, shape, ViewStrides(td.nb[0], td.nb[1], td.nb[2], shape),
+                  segments[s].first_row * td.nb[2]);
+  };
+  std::vector<ir::TensorId> history(segments.size());
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    history[s] = b.Reshape(f.State(s, tensor), Shape({hist, width, 1}));
+    b.SetJoined();
+  }
+  const ir::TensorId x_heads = b.Reshape(product, Shape({width, 1, rows}));
+  std::vector<ir::TensorId> outputs;
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    const std::uint64_t n = segments[s].rows;
+    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    const ir::TensorId mine = b.Reshape(rows_of(x_heads, s, width, 1), Shape({width, n, 1}));
+    if (seg_verify) {
+      f.step.Save(f.instance, what, b.Reshape(b.Cont(mine), Shape({width, n})),
+                  static_cast<std::uint8_t>(s));
+    }
+    const ir::TensorId input = b.Concat(history[s], b.Cont(b.Transpose(mine)), 0);
+    if (!seg_verify) StoreConvHistory(f, d, s, tensor, width, input);
+    ir::TensorId y = b.SsmConv(input, taps);  // [width, n, 1]
+    if (coefficients.valid()) {
+      // Each lag's rows [dim, heads, n] of the input (time second) times
+      // that lag's per-row, per-head tap.
+      const ir::TensorId by_time = b.Cont(b.Transpose(input));  // [width, hist + n, 1]
+      const ir::TensorDesc bt = Desc(b, by_time);
+      const ir::TensorId mine_c = rows_of(coefficients, s, d.kv_conv, heads);
+      const ir::TensorDesc cd = Desc(b, mine_c);
+      ir::TensorId acc = b.Reshape(y, Shape({dim, heads, n}));
+      for (std::uint32_t lag = 0; lag < d.kv_conv; ++lag) {
+        const format::Shape xs = Shape({dim, heads, n});
+        const ir::TensorId lagged =
+            b.View(by_time, xs, ViewStrides(bt.nb[0], dim * bt.nb[0], bt.nb[1], xs),
+                   (hist - lag) * bt.nb[1]);
+        const format::Shape cs = Shape({1, heads, n});
+        const ir::TensorId tap =
+            b.Cont(b.View(mine_c, cs, ViewStrides(cd.nb[0], cd.nb[1], cd.nb[2], cs),
+                          std::uint64_t{lag} * cd.nb[0]));
+        acc = b.Add(acc, b.Mul(b.Cont(lagged), tap));
+      }
+      y = b.Reshape(acc, Shape({width, n, 1}));
+    }
+    if (d.kv_conv_residual) y = b.Add(y, mine);
+    if (d.kv_conv_scale != 1.0F) y = b.Scale(y, d.kv_conv_scale);
+    outputs.push_back(y);
+    b.SetJoined();
+  }
+  ir::TensorId out = outputs.front();
+  for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 1);
+  return b.Reshape(out, Shape({width, rows}));
+}
+
+// A head's L2 clip and the rows' log scaling of [dim, heads, rows] (Dims
+// q_clip / rel_clip, log_scaling_floor).
+ir::TensorId EmitClipAndLogScale(Fragment& f, const Dims& d, ir::TensorId t, float clip) {
+  ir::Builder& b = f.b;
+  if (clip > 0.0F) t = EmitL2Clip(b, t, clip);
+  if (d.log_scaling())
+    t = b.Mul(t, EmitLogScale(b, f.step.Positions(), f.step.rows(), d.log_floor, d.log_alpha));
+  return t;
+}
+
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::Builder& b = f.b;
   const Dims d = DimsOf(f.instance);
   F32Parameters<kRoles.size()> parameters(f);
   const auto w = [&](std::uint16_t role) {
     return role == kNorm || role == kPostNorm || role == kQNorm || role == kKNorm ||
-                   role == kHiddenNorm
+                   role == kHiddenNorm || role == kKInputNorm || role == kVInputNorm
                ? parameters.Norm(role)
                : f.Weight(role);
   };
@@ -1007,6 +1268,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId norm_in =
       d.layer_norm ? b.LayerNorm(norm_src, d.eps) : b.RmsNorm(norm_src, d.eps);
   ir::TensorId normalized = b.Mul(norm_in, NormScale(b, w(kNorm)));
+  // K's and V's own input norms (kv_input_norms), else the layer's.
+  ir::TensorId k_input{};
+  ir::TensorId v_input{};
+  if (d.kv_input_norms) {
+    const auto input_norm = [&](std::uint16_t role) {
+      return b.Mul(d.layer_norm ? b.LayerNorm(x, d.eps) : b.RmsNorm(x, d.eps),
+                   NormScale(b, w(role)));
+    };
+    k_input = input_norm(kKInputNorm);
+    v_input = input_norm(kVInputNorm);
+  }
   // conv.dynamic's coefficients from the normed input, and its side 0 of it
   // (what Q, K and V read).
   ir::TensorId conv_coefficients{};
@@ -1020,11 +1292,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId normed_hid = b.Mul(hid_in, NormScale(b, w(kHiddenNorm)));
     normalized = b.Concat(normalized, normed_hid, 0);
   }
-  const auto projection = [&](std::uint16_t role, std::uint16_t bias) {
-    ir::TensorId product = b.MatMul(w(role), normalized);
+  const auto projection = [&](std::uint16_t role, std::uint16_t bias,
+                              ir::TensorId input = ir::TensorId{}) {
+    ir::TensorId product = b.MatMul(w(role), input.valid() ? input : normalized);
     if (d.qkv_bias) product = b.Add(product, w(bias));
     return product;
   };
+  if (!k_input.valid()) k_input = normalized;
+  if (!v_input.valid()) v_input = normalized;
   ir::RopeParams rope = Rotation(f.instance, d);
   ir::TensorId positions{};
   if (MultiSection(d)) {
@@ -1128,6 +1403,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
     q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{});
+    if (d.q_scale) q = b.Mul(q, w(kQScale));
+    q = EmitClipAndLogScale(f, d, q, d.q_clip);
     if (!d.scale_scores && d.scale != 1.0F) q = b.Scale(q, d.scale);
     if (d.attn_temp_tuning && d.rope_dims == 0 && d.attn_temp_floor_scale > 0.0F &&
         d.attn_temp_scale > 0.0F && rows > 0) {
@@ -1172,8 +1449,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId v{};
   if (!d.borrowed && !d.shared) {
     if (!d.qkv_fused) {
-      v_product = projection(d.kv_tie ? kK : kV, kVBias);
-      k_product = d.kv_tie ? v_product : projection(kK, kKBias);
+      v_product = projection(d.kv_tie ? kK : kV, kVBias, v_input);
+      k_product = d.kv_tie ? v_product : projection(kK, kKBias, k_input);
+    }
+    if (d.kv_conv != 0) {
+      const auto coefficients = [&](std::uint16_t role, ir::TensorId input) {
+        if (!d.kv_conv_dynamic) return ir::TensorId{};
+        return b.Reshape(b.MatMul(w(role), input), Shape({d.kv_conv, d.kv_heads, rows}));
+      };
+      k_product = EmitKvConv(f, d, k_product, d.kv_heads, d.kd, w(kKConv),
+                             coefficients(kKConvProj, k_input), 2, "k");
+      v_product = EmitKvConv(f, d, v_product, d.kv_heads, d.vd, w(kVConv),
+                             coefficients(kVConvProj, v_input), 3, "v");
     }
     v = d.padded_v ? EmitInterleavedHeadSlice(b, v_product, d.vd, d.kd, d.kv_heads, rows, 0)
                    : b.Reshape(v_product, Shape({d.vd, d.kv_heads, rows}));
@@ -1182,6 +1469,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.kv_rotate) v = EmitHadamardRows(b, f.step, v, d.rot_v);
     k = b.Reshape(k_product, Shape({d.kd, d.kv_heads, rows}));
     k = emit_norm_rope(k, d.kv_heads, d.qk_norm ? w(kKNorm) : ir::TensorId{});
+    if (d.k_clip > 0.0F) k = EmitL2Clip(b, k, d.k_clip);
     if (d.kv_rotate) k = EmitHadamardRows(b, f.step, k, d.rot_k);
   }
 
@@ -1191,6 +1479,47 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId v_rows{};
   const CellKey cells = CellsOf(f, 0);
   const ir::TensorId sinks = d.sinks && f.stream_needed ? w(kSinks) : ir::TensorId{};
+  // The relative bias's table, F32 [rel_extent, heads, rows] (each row's
+  // relative states, scaled, clipped and log scaled, times rel_proj), and
+  // the rows' sink logits, F32 [heads, rows].
+  ir::TensorId rel_table{};
+  ir::TensorId row_sink_logits{};
+  if (f.stream_needed && d.relative_bias) {
+    ir::TensorId states =
+        b.Reshape(b.MatMul(w(kRel), normalized), Shape({d.rel_dim, d.heads, rows}));
+    states = EmitClipAndLogScale(f, d, b.Mul(states, w(kRelScale)), d.rel_clip);
+    rel_table =
+        b.Reshape(b.MatMul(w(kRelProj), b.Reshape(states, Shape({d.rel_dim, d.heads * rows}))),
+                  Shape({d.rel_extent, d.heads, rows}));
+  }
+  if (f.stream_needed && d.row_sinks) row_sink_logits = b.MatMul(w(kSinkProj), normalized);
+  // A segment's (or a RingW sub-segment's: sub_rows its rows) attention
+  // with the relative bias at its rows' distances to the cells' positions
+  // and its rows' sinks (EmitBiasedSegmentAttention).
+  const auto biased = [&](std::size_t s, const SegmentRows& part, std::uint32_t sub_first,
+                          std::uint32_t sub_rows, ir::TensorId queries, ir::TensorId keys,
+                          ir::TensorId values, ir::TensorId mask, float scale) {
+    // The part's rows (axis `axis`) of a tensor of the step's rows.
+    const auto part_of = [&](ir::TensorId t, format::Shape shape, std::size_t axis) {
+      const ir::TensorDesc td = Desc(b, t);
+      if (td.ne(axis) == part.rows) return t;
+      const auto& nb = td.nb;
+      return b.Cont(b.View(t, shape, ViewStrides(nb[0], nb[1], nb[2], shape),
+                           std::uint64_t{part.first_row} * nb[axis]));
+    };
+    ir::TensorId bias{};
+    if (rel_table.valid()) {
+      const ir::TensorId table = part_of(rel_table, Shape({d.rel_extent, d.heads, part.rows}), 2);
+      const ir::TensorId q_pos = part_of(f.step.Positions(), Shape({part.rows}), 0);
+      bias = b.RelativeBias(table, q_pos, f.step.CellPositionValues(s, cells, sub_first, sub_rows));
+    }
+    const ir::TensorId part_sinks = row_sink_logits.valid()
+                                        ? part_of(row_sink_logits, Shape({d.heads, part.rows}), 1)
+                                        : ir::TensorId{};
+    return EmitBiasedSegmentAttention(b, queries, keys, values, mask, bias, part_sinks, scale, d.vd,
+                                      d.heads, part.rows);
+  };
+  const bool biased_scores = rel_table.valid() || row_sink_logits.valid();
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
     const SegmentRows& seg = f.step.segments()[s];
@@ -1251,9 +1580,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         part_rows.rows = r;
         part_rows.past = seg.past + a;
         part_rows.outputs = 0;
-        outputs.push_back(EmitSegmentAttention(
-            b, EmitSegmentQueries(b, q, d.kd, d.heads, part_rows), keys, values, *mask, sinks,
-            sub_params, d.vd, d.heads, r, d.explicit_scores));
+        const ir::TensorId part_queries = EmitSegmentQueries(b, q, d.kd, d.heads, part_rows);
+        outputs.push_back(
+            biased_scores ? biased(s, part_rows, a, r, part_queries, keys, values, *mask, sub_scale)
+                          : EmitSegmentAttention(b, part_queries, keys, values, *mask, sinks,
+                                                 sub_params, d.vd, d.heads, r, d.explicit_scores));
         b.SetJoined();
       }
       continue;
@@ -1332,8 +1663,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       continue;
     }
     const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
-    outputs.push_back(EmitSegmentAttention(b, queries, keys, values, *mask, sinks, attn_params,
-                                           d.vd, d.heads, seg.rows, d.explicit_scores));
+    outputs.push_back(biased_scores ? biased(s, seg, 0, 0, queries, keys, values, *mask, scale)
+                                    : EmitSegmentAttention(b, queries, keys, values, *mask, sinks,
+                                                           attn_params, d.vd, d.heads, seg.rows,
+                                                           d.explicit_scores));
     b.SetJoined();
   }
   if (!f.stream_needed) return FragmentOut{.stream = x};
@@ -1367,6 +1700,29 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       d.layer_norm ? b.LayerNorm(projected, d.post_eps) : b.RmsNorm(projected, d.post_eps);
   const ir::TensorId normed = b.Mul(post_norm, w(kPostNorm));
   return FragmentOut{.stream = b.Add(normed, narrowed(x))};
+}
+
+// A verify's kept rows into the K and V convolutions' histories (conv.short's
+// commit): the old history, then the rows the verify saved.
+std::expected<void, std::string> Commit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Dims d = DimsOf(f.instance);
+  if (d.kv_conv == 0) return {};
+  const auto segments = f.step.segments();
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    const std::uint64_t n = segments[s].rows;
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    for (const auto& [tensor, width, what] :
+         {std::tuple{std::size_t{2}, d.kv_heads * d.kd, std::string_view{"k"}},
+          std::tuple{std::size_t{3}, d.kv_heads * d.vd, std::string_view{"v"}}}) {
+      const ir::TensorId history = b.Reshape(f.State(s, tensor), Shape({d.kv_conv - 1, width, 1}));
+      const ir::TensorId kept =
+          b.Reshape(f.step.Saved(f.instance, what, s, width), Shape({width, n, 1}));
+      StoreConvHistory(f, d, s, tensor, width, b.Concat(history, b.Cont(b.Transpose(kept)), 0));
+    }
+    b.SetJoined();
+  }
+  return {};
 }
 
 // An injected cache's injection (a block drafter's, DFlash2's: llama.cpp's
@@ -1456,12 +1812,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
       return std::unexpected("stateless attention reference: positions are not exact int32 values");
     }
   } else if (io.stream.size() != width * rows || io.state.size() != io.segments.size() ||
-             io.state_cells.size() != (d.stateless ? 0U : 2U)) {
+             io.state_cells.size() != (d.stateless      ? 0U
+                                       : d.kv_conv != 0 ? 4U
+                                                        : 2U)) {
     return std::unexpected("attention reference: stream or state of another shape");
   }
   std::array<std::vector<float>, kRoles.size()> adjusted;
   if (in.params.Flag("norm_zero_centered")) {
-    for (const auto role : {kNorm, kPostNorm, kQNorm, kKNorm, kHiddenNorm}) {
+    for (const auto role :
+         {kNorm, kPostNorm, kQNorm, kKNorm, kHiddenNorm, kKInputNorm, kVInputNorm}) {
       if (d.bare && role == kNorm) continue;
       if (role < io.weights.size() && !io.weights.at(role).empty()) {
         adjusted[role] = io.weights.at(role);
@@ -1512,6 +1871,17 @@ std::expected<void, std::string> Reference(RefIO& io) {
     normalized =
         DynamicConvSide(d.conv, io.segments, normalized, conv_coefficients, weight(kConvBase), 0);
   }
+  // K's and V's own input norms (kv_input_norms), else the layer's.
+  std::vector<double> k_input;
+  std::vector<double> v_input;
+  if (d.kv_input_norms) {
+    k_input = io.stream;
+    v_input = io.stream;
+    (d.layer_norm ? LayerRows : RmsRows)(k_input, width, d.eps, weight(kKInputNorm));
+    (d.layer_norm ? LayerRows : RmsRows)(v_input, width, d.eps, weight(kVInputNorm));
+  }
+  const std::vector<double>& k_in = d.kv_input_norms ? k_input : normalized;
+  const std::vector<double>& v_in = d.kv_input_norms ? v_input : normalized;
   const std::uint64_t qkv_in = d.hidden_norm ? (2 * width) : width;
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   const std::uint64_t q_cols = d.heads * q_stride;
@@ -1536,9 +1906,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
   } else {
     qg = Product(weight(kQ), qkv_in, q_cols, normalized);
     if (!d.borrowed && !d.shared) {
-      k = Product(weight(kK), qkv_in, k_cols, normalized);
+      k = Product(weight(kK), qkv_in, k_cols, k_in);
       const std::uint64_t v_proj_cols = d.padded_v ? k_cols : v_cols;
-      v = d.kv_tie ? k : Product(weight(kV), qkv_in, v_proj_cols, normalized);
+      v = d.kv_tie ? k : Product(weight(kV), qkv_in, v_proj_cols, v_in);
     }
   }
   const auto bias = [&](std::vector<double>& values, std::uint16_t role) {
@@ -1567,6 +1937,54 @@ std::expected<void, std::string> Reference(RefIO& io) {
       bias(k, kKBias);
       bias(v, kVBias);
     }
+    // The K and V convolutions (Emit's EmitKvConv) over each segment's
+    // history (state 2 and 3, [kv_conv - 1, width] time fastest).
+    const auto convolve = [&](std::vector<double>& values, std::uint64_t dim,
+                              std::uint16_t taps_role, std::uint16_t proj_role,
+                              const std::vector<double>& input, std::size_t tensor) {
+      const std::uint64_t cw = d.kv_heads * dim;
+      const std::uint64_t kernel = d.kv_conv;
+      const std::uint64_t hist = kernel - 1;
+      const std::span<const float> taps = weight(taps_role);
+      const std::vector<double> coeff =
+          d.kv_conv_dynamic ? Product(weight(proj_role), width, d.kv_heads * kernel, input)
+                            : std::vector<double>{};
+      std::vector<double> out(values.size());
+      std::uint64_t first = 0;
+      for (std::size_t si = 0; si < io.segments.size(); ++si) {
+        const RefSegment& seg = io.segments[si];
+        auto& history = io.state[si].at(tensor);
+        const auto at = [&](std::uint64_t c, std::uint64_t t) {
+          return t < hist ? history[(c * hist) + t] : values[((first + t - hist) * cw) + c];
+        };
+        for (std::uint64_t t = 0; t < seg.rows; ++t) {
+          for (std::uint64_t c = 0; c < cw; ++c) {
+            double sum = 0.0;
+            for (std::uint64_t j = 0; j < kernel; ++j)
+              sum += static_cast<double>(taps[(c * kernel) + j]) * at(c, t + j);
+            if (!coeff.empty()) {
+              const std::uint64_t h = c / dim;
+              for (std::uint64_t lag = 0; lag < kernel; ++lag)
+                sum += coeff[((first + t) * d.kv_heads * kernel) + (h * kernel) + lag] *
+                       at(c, t + hist - lag);
+            }
+            if (d.kv_conv_residual) sum += values[((first + t) * cw) + c];
+            out[((first + t) * cw) + c] = sum * static_cast<double>(d.kv_conv_scale);
+          }
+        }
+        std::vector<double> next(hist * cw);
+        for (std::uint64_t c = 0; c < cw; ++c)
+          for (std::uint64_t j = 0; j < hist; ++j)
+            next[(c * hist) + j] = Stored(Encoding::kF32, at(c, seg.rows + j));
+        history = std::move(next);
+        first += seg.rows;
+      }
+      values = std::move(out);
+    };
+    if (d.kv_conv != 0) {
+      convolve(k, d.kd, kKConv, kKConvProj, k_in, 2);
+      convolve(v, d.vd, kVConv, kVConvProj, v_in, 3);
+    }
     if (d.padded_v) {
       std::vector<double> sliced(rows * v_cols);
       for (std::uint64_t r = 0; r < rows; ++r) {
@@ -1590,6 +2008,52 @@ std::expected<void, std::string> Reference(RefIO& io) {
     (d.layer_norm ? LayerRows : RmsRows)(q, d.kd, d.eps, qw);
     if (!d.borrowed && !d.shared) (d.layer_norm ? LayerRows : RmsRows)(k, d.kd, d.eps, kw);
   }
+  // Inkling 2's extras, row by row at its position: Q's learned scale (no
+  // rotation), Q's and K's clips and the log scaling (a rotation keeps a
+  // head's norm, so before it is the same), the relative bias's table
+  // ([rows][heads][rel_extent]) and the rows' sink logits ([rows][heads]).
+  std::vector<std::int64_t> row_pos(rows, 0);
+  {
+    std::uint64_t r0 = 0;
+    for (const RefSegment& seg : io.segments) {
+      for (std::uint64_t i = 0; i < seg.rows && r0 + i < rows; ++i)
+        row_pos[r0 + i] = static_cast<std::int64_t>(seg.past + i);
+      r0 += seg.rows;
+    }
+  }
+  const auto clip_and_log = [&](std::vector<double>& values, std::uint64_t dim, double clip) {
+    if (clip > 0.0) L2ClipRef(values, dim, clip);
+    if (!d.log_scaling()) return;
+    const std::uint64_t per_row = values.size() / rows;
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      const double tau = LogScaleRef(row_pos[r], d.log_floor, d.log_alpha);
+      for (std::uint64_t i = 0; i < per_row; ++i) values[(r * per_row) + i] *= tau;
+    }
+  };
+  if (d.q_scale) {
+    const auto qs = weight(kQScale);
+    for (std::size_t i = 0; i < q.size(); ++i) q[i] *= qs[i % (d.heads * d.kd)];
+  }
+  if (d.q_scale || d.q_clip > 0.0F || d.log_scaling()) clip_and_log(q, d.kd, d.q_clip);
+  if (d.k_clip > 0.0F && !k.empty()) L2ClipRef(k, d.kd, d.k_clip);
+  std::vector<double> rel_table;
+  if (d.relative_bias) {
+    std::vector<double> states = Product(weight(kRel), width, d.heads * d.rel_dim, normalized);
+    const auto rs = weight(kRelScale);
+    for (std::size_t i = 0; i < states.size(); ++i) states[i] *= rs[i % (d.heads * d.rel_dim)];
+    clip_and_log(states, d.rel_dim, d.rel_clip);
+    const auto proj = weight(kRelProj);  // [rel_dim, rel_extent]: (i, e) at e * rel_dim + i
+    rel_table.assign(rows * d.heads * d.rel_extent, 0.0);
+    for (std::uint64_t rh = 0; rh < rows * d.heads; ++rh)
+      for (std::uint64_t e = 0; e < d.rel_extent; ++e) {
+        double sum = 0.0;
+        for (std::uint64_t i = 0; i < d.rel_dim; ++i)
+          sum += states[(rh * d.rel_dim) + i] * static_cast<double>(proj[(e * d.rel_dim) + i]);
+        rel_table[(rh * d.rel_extent) + e] = sum;
+      }
+  }
+  const std::vector<double> row_sink_logits =
+      d.row_sinks ? Product(weight(kSinkProj), width, d.heads, normalized) : std::vector<double>{};
   const ir::RopeParams rope = Rotation(in, d);
   std::vector<double> attended(rows * d.heads * d.vd, 0.0);
   if (explicit_stateless) {
@@ -1813,11 +2277,22 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const std::uint64_t read =
           d.injected ? capacity : std::min<std::uint64_t>(capacity, seg.read_cells);
       std::vector<std::uint8_t> visible(read);
+      std::vector<double> cell_bias(d.relative_bias ? d.heads * read : 0);
       for (std::uint64_t i = part; i < part_end; ++i) {
         const std::uint64_t r = first + i;
         const auto p = static_cast<std::int64_t>(seg.past + i);
         for (std::uint64_t c = 0; c < read; ++c) {
           std::int64_t held = -1;
+          const auto bias_at = [&](std::int64_t cell_pos) {
+            if (!d.relative_bias) return;
+            const std::int64_t dist = p - cell_pos;
+            for (std::uint64_t h = 0; h < d.heads; ++h)
+              cell_bias[(h * read) + c] =
+                  cell_pos >= 0 && dist >= 0 && dist < std::int64_t{d.rel_extent}
+                      ? rel_table[(((r * d.heads) + h) * d.rel_extent) +
+                                  static_cast<std::uint64_t>(dist)]
+                      : 0.0;
+          };
           if (c < end) {
             held = ring ? static_cast<std::int64_t>(c + (((end - 1 - c) / capacity) * capacity))
                         : static_cast<std::int64_t>(c);
@@ -1837,12 +2312,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
                       (held <= p ? in_win : d.injected && held < static_cast<std::int64_t>(end))
                   ? 1U
                   : 0U;
+          bias_at(held);
         }
         AttendCacheRow(
             std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), kc, vc, read, visible,
             d.heads, d.kv_heads, d.kd, d.vd, !d.scale_scores ? static_cast<double>(d.scale) : 1.0,
             d.scale_scores ? static_cast<double>(d.scale) : 1.0, static_cast<double>(d.softcap),
-            sinks, std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd));
+            sinks, std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd), cell_bias,
+            d.row_sinks ? std::span<const double>(row_sink_logits).subspan(r * d.heads, d.heads)
+                        : std::span<const double>{});
         if (d.kv_rotate) {
           HadamardRowsRef(std::span(attended).subspan(r * d.heads * d.vd, d.heads * d.vd), d.rot_v);
         }
@@ -2093,7 +2571,7 @@ const ComponentDef& AttentionDense() {
       .numerical = kNumericalSites,
       .shapes = Shapes,
       .state = State,
-      .max_state_tensors = 2,
+      .max_state_tensors = 4,
 
       .batching = nullptr,
       .splits = kSplits,
@@ -2102,6 +2580,8 @@ const ComponentDef& AttentionDense() {
       .spatial = &kAttentionDenseSpatial,
       .emit = Emit,
       .reference = Reference,
+      .commit = Commit,
+      .max_commit_saves = 2,
       .inject = Inject,
       .shape_parameters = ShapeParameters,
       .shape_geometry = ShapeGeometryOf,

@@ -406,6 +406,10 @@ struct StepInput {
   // positions once its rows are stored; a mask reads its rows.
   std::uint32_t sub_first = 0;
   std::uint32_t sub_rows = 0;
+  // kCellPositions staged as values (StepContext::CellPositionValues: read
+  // by more than masks, e.g. attention.dense's relative bias); false: read
+  // only by masks, which derive (device) or fold in (host) them.
+  bool values = false;
 };
 
 struct SegmentRows {
@@ -517,6 +521,11 @@ class StepContext {
   // Segment s's read cells' positions for tensors of `cells` (the input
   // its masks read): I32 [ReadCells].
   ir::TensorId HeldPositions(std::size_t segment, const CellKey& cells);
+  // The same positions as a staged input any node may read (StepInput::
+  // values), of a sub-segment's cells once its rows are stored (RingW:
+  // sub_rows 0, the whole segment): I32 [ReadCells].
+  ir::TensorId CellPositionValues(std::size_t segment, const CellKey& cells,
+                                  std::uint32_t sub_first = 0, std::uint32_t sub_rows = 0);
   // Exact visible prefix of zero-based positions-basis block cells. The logical
   // capacity excludes padded/dummy cells; read is the actual scored width.
   std::expected<ir::TensorId, std::string> VisibleCells(std::size_t segment, const CellKey& cells,
@@ -630,6 +639,8 @@ class StepContext {
       sub_masks_;
   std::map<std::pair<std::size_t, CellKey>, ir::TensorId> output_cells_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t>, ir::TensorId> cell_positions_;
+  std::map<std::tuple<std::size_t, CellKey, std::uint32_t, std::uint32_t>, ir::TensorId>
+      cell_position_values_;
   std::map<std::pair<std::size_t, MaskKey>, ir::TensorId> masks_;
   // Component-declared host-computed inputs by (spec, segment, cells).
   std::map<std::tuple<HostInputSpec, std::size_t, CellKey>, ir::TensorId> host_inputs_;

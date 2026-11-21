@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -24,10 +25,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "base/json.h"
@@ -681,6 +685,300 @@ TEST_F(InklingGoldenGpuTest, UnpaddedHeadMatchesTheFp32Truth) {
       .time = {}};
   RunCatalogTokenGpuCase(tc, false, nullptr, &fixture);
   EXPECT_TRUE(checked);
+}
+
+// One attention case (attn0: layer 0, sliding; attn5, attn5far: layer 5,
+// full) through attention.dense with Inkling 2's extras on: the step's 4
+// rows after `past` prior rows, the prior K/V (after their convolutions and
+// norms, as the cache holds them) in the cache and the last 3 K/V products
+// in the convolutions' histories. The output (the gated o_proj's, before
+// the PR's post-attention convolution: the stream less its input), the
+// step's stored K and V and the histories each gated.
+struct AttentionGolden {
+  std::string name;
+  std::uint32_t layer = 0;
+  bool full = false;
+  std::uint32_t past = 0;
+  bool tail = false;        // the dump's step rows are `*_tail` tensors
+  std::uint64_t cells = 0;  // the cache's cells (a ring of them on a sliding layer)
+  // Timing (LLMP_INK3_TIMING=1) instead of the gate: the step's first
+  // `rows` rows, Inkling's explicit scores with the bias and row sinks, or
+  // (`flash`) the same layer's fused attention without them; the best of 5 x
+  // 200 eager replays into `cost` (microseconds).
+  bool timing = false;
+  bool flash = false;
+  std::uint32_t rows = 4;
+  double* cost = nullptr;
+};
+void RunAttentionGolden(const std::filesystem::path& dir, const AttentionGolden& g) {
+  constexpr std::uint64_t kHeads = 24;
+  constexpr std::uint64_t kKvHeads = 8;
+  constexpr std::uint64_t kDim = 128;
+  constexpr std::uint64_t kKv = kKvHeads * kDim;
+  const std::uint32_t kRows = g.rows;
+  const auto case_dir = dir / g.name;
+  const std::string pre = std::format("model.llm.layers.{}.", g.layer);
+  const auto weight = [&](std::string_view name) {
+    return ReadF32(dir / "weights" / (pre + std::string(name) + ".f32"));
+  };
+  // The step's rows of a [T, ...] dump (or its tail dump).
+  // (`name` its truth, `name`_bf16 the BF16 run's: `name`_tail{,_bf16}).
+  const auto step_rows = [&](std::string_view name, std::size_t row) {
+    std::string file(name);
+    if (g.tail) {
+      const auto bf16 = file.find("_bf16");
+      file = bf16 == std::string::npos ? file + "_tail" : file.insert(bf16, "_tail");
+      return ReadF32(case_dir / (file + ".f32"), 0, kRows * row);
+    }
+    return ReadF32(case_dir / (file + ".f32"), g.past * row, kRows * row);
+  };
+  const std::vector<float> x = step_rows("h_in", kWidth);
+  const std::vector<float> out = step_rows("out", kWidth);
+  const std::vector<float> out_bf16 = step_rows("out_bf16", kWidth);
+  const std::vector<float> k_truth = step_rows("k", kKv);
+  const std::vector<float> v_truth = step_rows("v", kKv);
+  const std::vector<float> k_bf16 = step_rows("k_bf16", kKv);
+  const std::vector<float> v_bf16 = step_rows("v_bf16", kKv);
+  ASSERT_EQ(x.size(), kRows * kWidth) << g.name;
+  ASSERT_EQ(out.size(), kRows * kWidth) << g.name;
+  ASSERT_EQ(k_truth.size(), kRows * kKv) << g.name;
+  ASSERT_EQ(k_bf16.size(), kRows * kKv) << g.name;
+
+  std::vector<spec::Param> params{
+      P("eps", R(1e-6)),
+      P("heads", I(kHeads)),
+      P("k_clip", R(22.627416997969522)),
+      P("key_dim", I(kDim)),
+      P("kv_conv", I(4)),
+      P("kv_conv_residual", B(true)),
+      P("kv_conv_scale", R(g.full ? 1.0 / 3.0 : 1.0 / std::sqrt(5.0))),
+      P("kv_heads", I(kKvHeads)),
+      P("placement", N("pre")),
+      P("q_clip", R(22.627416997969522)),
+      P("q_scale", B(true)),
+      P("rope_base", R(10000.0)),
+      P("rope_dims", I(0)),
+      P("rope_scale", R(1.0)),
+      P("rotation", N("none")),
+      P("scale", R(1.0 / std::sqrt(128.0))),
+      P("scale_scores", B(true)),
+      P("separate_output_gate", B(true)),
+      P("softcap", R(0.0)),
+      P("v_norm", B(true)),
+      P("value_dim", I(kDim)),
+      P("window", I(g.full ? 0 : 1024)),
+  };
+  if (!g.flash) {
+    for (auto& p : std::vector<spec::Param>{P("explicit_scores", B(true)), P("rel_clip", R(8.0)),
+                                            P("rel_dim", I(16)), P("rel_extent", I(1024)),
+                                            P("relative_bias", B(true)), P("row_sinks", B(true))})
+      params.push_back(std::move(p));
+  }
+  if (g.full) {
+    params.push_back(P("kv_conv_dynamic", B(true)));
+    params.push_back(P("kv_input_norms", B(true)));
+    params.push_back(P("log_scaling_alpha", R(0.1)));
+    params.push_back(P("log_scaling_floor", R(8192.0)));
+  }
+  // The read cells at the runtime's read alignment (256: the wave
+  // composer's read_align, the device mask's cell pad), within the cache.
+  const auto read = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(g.cells, (std::uint64_t{g.past} + kRows + 255) / 256 * 256));
+  const CatalogTokenCase tc = F32Case(
+      "attention.dense", std::move(params), {.width = kWidth, .context = 1 << 20}, Site::kLayer,
+      {g.cells, g.cells, 1, 1}, Seg(0, kRows, g.past, read, kRows), planner::Phase::kPrefill);
+  auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const ComponentDef& def = *in->def;
+
+  // Our layouts of the checkpoint's tensors: a Linear's [out, in] rows are
+  // our [in, out]; rel_proj [rel_dim, extent] is transposed; a dynamic
+  // convolution's static taps [lag, channel] become [channel, tap] with tap
+  // j = kernel - 1 - lag (the static convolution's order).
+  const auto conv_taps = [&](std::string_view which) {
+    if (!g.full) return weight(std::string(which) + "_sconv.weight");
+    const auto lag_major = weight(std::string(which) + "_sconv.static_w");
+    std::vector<float> taps(lag_major.size());
+    for (std::uint64_t c = 0; c < kKv; ++c)
+      for (std::uint64_t j = 0; j < 4; ++j) taps[(c * 4) + j] = lag_major[((3 - j) * kKv) + c];
+    return taps;
+  };
+  const auto role_values = [&](std::string_view role) -> std::vector<float> {
+    if (role == "norm") return weight(g.full ? "q_input_norm.weight" : "attn_norm.weight");
+    if (role == "k_input_norm") return weight("k_input_norm.weight");
+    if (role == "v_input_norm") return weight("v_input_norm.weight");
+    if (role == "q") return weight("attn.wq_du.weight");
+    if (role == "k") return weight("attn.wk_dv.weight");
+    if (role == "v") return weight("attn.wv_dv.weight");
+    if (role == "output") return weight("attn.wo_ud.weight");
+    if (role == "gate") return weight("attn.gate_attn.weight");
+    if (role == "sink_proj") return weight("attn.attn_sink_proj.weight");
+    if (role == "rel") return weight("attn.wr_du.weight");
+    if (role == "rel_scale") return weight("attn.rel_l2_clip.scale");
+    if (role == "q_scale") return weight("attn.q_l2_clip.scale");
+    if (role == "k_conv") return conv_taps("attn.k");
+    if (role == "v_conv") return conv_taps("attn.v");
+    if (role == "k_conv_proj") return weight("attn.k_sconv.weight_proj");
+    if (role == "v_conv_proj") return weight("attn.v_sconv.weight_proj");
+    if (role == "rel_proj") {
+      const auto proj = weight("attn.rel_logits_proj.proj");  // [16, 1024]
+      std::vector<float> t(proj.size());
+      for (std::uint64_t i = 0; i < 16; ++i)
+        for (std::uint64_t e = 0; e < 1024; ++e) t[(e * 16) + i] = proj[(i * 1024) + e];
+      return t;
+    }
+    ADD_FAILURE() << "no dump for role " << role;
+    return {};
+  };
+  const std::vector<float> k_cache = ReadF32(case_dir / "k_cache.f32");
+  const std::vector<float> v_cache = ReadF32(case_dir / "v_cache.f32");
+  const std::vector<float> k_hist = ReadF32(case_dir / "k_hist.f32");  // [3][1024]
+  const std::vector<float> v_hist = ReadF32(case_dir / "v_hist.f32");
+  ASSERT_EQ(k_cache.size(), std::size_t{g.past} * kKv);
+  ASSERT_EQ(k_hist.size(), 3 * kKv);
+  // The kept products (the histories after the step): rows past + 1 .. past + 3.
+  const std::vector<float> k_lin = step_rows("k_lin", kKv);
+  const std::vector<float> v_lin = step_rows("v_lin", kKv);
+  const auto cell_of = [&](std::uint64_t pos) { return g.full ? pos : pos % g.cells; };
+  int checked = 0;
+  TokenFixture fixture{
+      .weight = [&](std::uint16_t role,
+                    const format::TensorFormat&) { return role_values(def.roles[role].name); },
+      .input = [&](InputKind kind,
+                   std::size_t) { return kind == InputKind::kStream ? x : std::vector<float>{}; },
+      .state =
+          [&](const StepState& st, std::size_t elements) {
+            std::vector<float> values(elements, 0.0F);
+            if (st.ref.tensor < 2) {
+              const auto& cache = st.ref.tensor == 0 ? k_cache : v_cache;
+              for (std::uint64_t pos = 0; pos < g.past; ++pos)
+                std::copy_n(cache.data() + (pos * kKv), kKv, values.data() + (cell_of(pos) * kKv));
+              return values;
+            }
+            const auto& hist = st.ref.tensor == 2 ? k_hist : v_hist;
+            for (std::uint64_t c = 0; c < kKv; ++c)
+              for (std::uint64_t j = 0; j < 3; ++j) values[(c * 3) + j] = hist[(j * kKv) + c];
+            return values;
+          },
+      .check =
+          [&](std::string_view what, std::span<const float> got, std::span<const double> want) {
+            if (g.timing) return;
+            if (what == "stream") {
+              ++checked;
+              std::vector<float> got_out(got.size());
+              std::vector<double> want_out(want.size());
+              for (std::size_t i = 0; i < got.size(); ++i) {
+                got_out[i] = got[i] - x[i];
+                want_out[i] = want[i] - static_cast<double>(x[i]);
+              }
+              Gate(g.name + " out", out, out_bf16, got_out, want_out);
+              return;
+            }
+            const auto stored = [&](std::span<const float> truth, std::span<const float> bf16,
+                                    std::string_view label) {
+              ++checked;
+              std::vector<float> got_rows(kRows * kKv);
+              std::vector<double> want_rows(kRows * kKv);
+              for (std::uint64_t r = 0; r < kRows; ++r) {
+                const std::uint64_t cell = cell_of(g.past + r);
+                std::copy_n(got.data() + (cell * kKv), kKv, got_rows.data() + (r * kKv));
+                std::copy_n(want.data() + (cell * kKv), kKv, want_rows.data() + (r * kKv));
+              }
+              Gate(std::format("{} {}", g.name, label), truth, bf16, got_rows, want_rows);
+            };
+            if (what == "state 0") return stored(k_truth, k_bf16, "stored k");
+            if (what == "state 1") return stored(v_truth, v_bf16, "stored v");
+            if ((what == "state 2" || what == "state 3") && !k_lin.empty()) {
+              // The history: the step's last 3 products, time fastest.
+              ++checked;
+              const auto& lin = what == "state 2" ? k_lin : v_lin;
+              std::vector<float> truth(3 * kKv);
+              for (std::uint64_t c = 0; c < kKv; ++c)
+                for (std::uint64_t j = 0; j < 3; ++j) truth[(c * 3) + j] = lin[((1 + j) * kKv) + c];
+              const auto bf16_lin = step_rows(what == "state 2" ? "k_lin_bf16" : "v_lin_bf16", kKv);
+              std::vector<float> bound(3 * kKv);
+              for (std::uint64_t c = 0; c < kKv; ++c)
+                for (std::uint64_t j = 0; j < 3; ++j)
+                  bound[(c * 3) + j] = bf16_lin[((1 + j) * kKv) + c];
+              Gate(std::format("{} {} history", g.name, what), truth, bound, got, want);
+            }
+          },
+      .parts = {},
+      .decoders = false,
+      .time = {}};
+  if (g.timing) {
+    fixture.time = [&](const std::function<double(int)>& replay) {
+      (void)replay(20);
+      double best = replay(200);
+      for (int i = 0; i < 4; ++i) best = std::min(best, replay(200));
+      *g.cost = best;
+    };
+  }
+  std::vector<std::string> implementations;
+  RunCatalogTokenGpuCase(tc, false, &implementations, &fixture);
+  if (g.timing) {
+    std::string list;
+    for (const auto& name : implementations) list += name + " ";
+    std::printf("ink3c-cost %s rows %u %s: %s\n", g.name.c_str(), kRows,
+                g.flash ? "flash" : "biased", list.c_str());
+    return;
+  }
+  EXPECT_EQ(checked, k_lin.empty() ? 3 : 5) << g.name;
+}
+
+// The explicit-scores attention the relative bias and row sinks need
+// against the same layer's fused (flash) attention without them, a step of
+// 1 and of 4 rows over 1100 (attn0, attn5) and 9000 (attn5far) prior rows.
+TEST_F(InklingGoldenGpuTest, BiasedAttentionStepCostAgainstFlash) {
+  const char* timing = std::getenv("LLMP_INK3_TIMING");  // NOLINT(concurrency-mt-unsafe)
+  if (timing == nullptr || timing[0] != '1') GTEST_SKIP() << "LLMP_INK3_TIMING=1 measures";
+  for (const auto& [name, layer, full, past, tail, cells] :
+       {std::tuple{"attn0", 0U, false, 1100U, false, std::uint64_t{1280}},
+        std::tuple{"attn5", 5U, true, 1100U, false, std::uint64_t{1280}},
+        std::tuple{"attn5far", 5U, true, 9000U, true, std::uint64_t{9216}}}) {
+    for (const std::uint32_t rows : {1U, 4U}) {
+      std::array<double, 2> cost{};
+      for (const bool flash : {false, true}) {
+        RunAttentionGolden(dir_, {.name = name,
+                                  .layer = layer,
+                                  .full = full,
+                                  .past = past,
+                                  .tail = tail,
+                                  .cells = cells,
+                                  .timing = true,
+                                  .flash = flash,
+                                  .rows = rows,
+                                  .cost = &cost[flash ? 1 : 0]});
+      }
+      std::printf("ink3c-cost %s rows %u: biased %.1f us, flash %.1f us, ratio %.3f\n", name, rows,
+                  cost[0], cost[1], cost[1] > 0.0 ? cost[0] / cost[1] : 0.0);
+    }
+  }
+}
+
+// Layer 0 (sliding, window 1024, static K/V convolutions): 1100 prior rows
+// in a ring of 1280 cells (whole 256-cell pads, as the device mask takes).
+TEST_F(InklingGoldenGpuTest, SlidingAttentionMatchesTheFp32Truth) {
+  RunAttentionGolden(
+      dir_,
+      {.name = "attn0", .layer = 0, .full = false, .past = 1100, .tail = false, .cells = 1280});
+}
+
+// Layer 5 (full: dynamic K/V convolutions, K/V input norms, log scaling
+// inactive below position 8191): 1100 prior rows; its 1,280 read cells a
+// prefix of a cache of 2,048.
+TEST_F(InklingGoldenGpuTest, FullAttentionMatchesTheFp32Truth) {
+  RunAttentionGolden(
+      dir_,
+      {.name = "attn5", .layer = 5, .full = true, .past = 1100, .tail = false, .cells = 2048});
+}
+
+// Layer 5 at 9000 prior rows: log scaling active, relative bias zero past
+// distance 1023.
+TEST_F(InklingGoldenGpuTest, FarFullAttentionMatchesTheFp32Truth) {
+  RunAttentionGolden(
+      dir_,
+      {.name = "attn5far", .layer = 5, .full = true, .past = 9000, .tail = true, .cells = 9216});
 }
 
 }  // namespace

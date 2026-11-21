@@ -3702,7 +3702,9 @@ bool AcceptsGroupedVecQ(const ex::CapabilityQuery& q) {
   // bytes, whatever the table's own extents). Known for a graph's node; a
   // descriptor-only query (a matcher's) is decided again when its node is
   // selected.
-  if (w->binding.source == ex::OperandSource::kOther) return false;
+  if (w->binding.source == ex::OperandSource::kOther ||
+      w->binding.source == ex::OperandSource::kState)
+    return false;
   if (w->binding.source == ex::OperandSource::kWholeWeight) {
     const auto& stored = w->binding.stored;
     if (stored.expert_array || stored.rank != 2 || stored.stacked != 1) return false;

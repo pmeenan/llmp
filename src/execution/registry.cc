@@ -256,6 +256,7 @@ bool Expands(const Capability& c, const CapabilityQuery& q) {
     const auto weight = std::ranges::find(q.operands, std::uint8_t{0}, &OperandFormat::operand);
     expands =
         product.accumulate == ir::Accumulate::kF32 && weight != q.operands.end() &&
+        weight->binding.source != OperandSource::kState &&
         (weight->encoding == format::Encoding::kF16 || weight->encoding == format::Encoding::kBF16);
   }
   return expands && (!c.expands || c.expands(q));

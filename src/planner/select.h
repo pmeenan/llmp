@@ -96,7 +96,8 @@ bool LaunchesNothing(ir::OpKey key);
 
 // What an operand of `graph` is, for a capability (execution::
 // OperandBinding): a whole bound weight (the weight leaf, or a reshape of
-// all of it) or something else (invalid: something else).
+// all of it), a request's state or a view of it, or something else
+// (invalid: something else).
 execution::OperandBinding BindingOf(const ir::Graph& graph, ir::TensorId operand);
 
 // Immutable root-allocation guarantees. The callback sees the actual graph

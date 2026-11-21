@@ -488,6 +488,9 @@ execution::OperandBinding BindingOf(const ir::Graph& graph, ir::TensorId operand
     if (producer.nsrc != 1 || !producer.src[0].valid()) return other;
     whole = producer.src[0];
   }
+  // A request's state, or a view of it (a K/V cache read).
+  if (graph.node(graph.producer(graph.root(operand))).key == ir::Primitive(Op::kState))
+    return {.source = execution::OperandSource::kState};
   const ir::TensorDesc& weight = graph.tensor(whole);
   const auto* ref = std::get_if<ir::WeightRef>(&weight.binding);
   if (ref == nullptr || weight.is_view() ||

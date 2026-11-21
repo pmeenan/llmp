@@ -1206,6 +1206,25 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         slot.read = input.read;
         break;
       case co::InputKind::kCellPositions:
+        if (input.values) {
+          // Staged values (StepContext::CellPositionValues) any node reads.
+          slot.kind = InputKind::kCellPositions;
+          slot.cells = {.capacity = input.cells.capacity,
+                        .ring = input.cells.ring,
+                        .frozen = input.cells.frozen,
+                        .fixed = input.cells.fixed,
+                        .block = input.cells.block,
+                        .per_row = input.cells.per_row,
+                        .first_row = input.cells.first_row,
+                        .positions = input.cells.positions,
+                        .recent = input.cells.recent,
+                        .chunk = input.cells.chunk};
+          slot.read = input.read;
+          slot.first = input.first;
+          slot.sub_first = input.sub_first;
+          slot.sub_rows = input.sub_rows;
+          break;
+        }
         // Read only by masks, which derive (device) or fold in (host) them.
         if (!MaskOnly(out)) return Refused("cells' positions read by more than a mask");
         return nullptr;

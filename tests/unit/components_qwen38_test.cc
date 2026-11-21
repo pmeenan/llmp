@@ -832,6 +832,136 @@ TEST(ShortConvCommitTest, AVerifysCommitLeavesTheHistoryItsKeptRowsWould) {
   EXPECT_NE(committed.state, start.state);
 }
 
+// attention.dense's K and V convolutions (Inkling 2's, INK-3c) through a
+// verify and its commit, as conv.short's: a verify writes neither history
+// (tensors 2 and 3, k_conv and v_conv) and saves its K and V products; the
+// commit of the first 2 and all 3 rows from those saves leaves both
+// histories a plain step of the kept rows would, bit for bit. Static and
+// dynamic convolutions.
+TEST(ShortConvCommitTest, AttentionKvConvCommitLeavesTheHistoriesItsKeptRowsWould) {
+  for (const bool dynamic : {false, true}) {
+    SCOPED_TRACE(dynamic ? "dynamic" : "static");
+    std::vector<Param> params{P("eps", R(1e-6)),
+                              P("heads", I(4)),
+                              P("key_dim", I(16)),
+                              P("kv_conv", I(4)),
+                              P("kv_conv_residual", B(true)),
+                              P("kv_conv_scale", R(0.5)),
+                              P("kv_heads", I(2)),
+                              P("placement", N("pre")),
+                              P("rope_base", R(10000.0)),
+                              P("rope_dims", I(0)),
+                              P("rope_scale", R(1.0)),
+                              P("rotation", N("none")),
+                              P("scale", R(0.25)),
+                              P("softcap", R(0.0)),
+                              P("value_dim", I(16)),
+                              P("window", I(0))};
+    if (dynamic) params.push_back(P("kv_conv_dynamic", B(true)));
+    const ComponentRef ref = C("attention.dense", std::move(params));
+    const StageFacts facts{.width = kWidth, .context = 4096};
+    auto attn = MakeInstance(ref, facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(attn.has_value()) << attn.error();
+    const auto shapes = attn->def->shapes(*attn);
+    ASSERT_TRUE(shapes.has_value()) << shapes.error();
+    std::vector<format::TensorFormat> formats(attn->def->roles.size(),
+                                              ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
+    for (const RoleShape& r : *shapes) {
+      format::Shape sh;
+      sh.rank = r.rank;
+      for (std::uint8_t d = 0; d < r.rank; ++d) sh.ne[d] = r.ne[d];
+      formats[r.role] = ir::Dense(Encoding::kF32, sh);
+    }
+    std::mt19937 rng(13);
+    std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+    std::vector<std::vector<std::byte>> weights(formats.size());
+    for (std::size_t r = 0; r < formats.size(); ++r) {
+      std::vector<float> v(ir::Elements(formats[r].shape));
+      for (float& x : v) x = 0.3F * u(rng);
+      weights[r].resize(v.size() * 4);
+      ASSERT_TRUE(ref::EncodeRows(formats[r], 0, 0, v, weights[r]));
+    }
+    const std::array<std::uint64_t, 4> cells{256, 256, 1, 1};
+    const auto build = [&](const planner::StepShape& shape) {
+      auto g = BuildComponent(*attn, shape, formats, cells);
+      if (!g) {
+        std::fprintf(stderr, "attention.dense build: %s\n", g.error().c_str());
+        std::abort();  // a test fixture failure, never a moved-from error
+      }
+      return std::move(*g);
+    };
+    const auto random_rows = [&](std::uint32_t rows) {
+      std::vector<float> v(kWidth * rows);
+      for (float& x : v) x = 2.0F * u(rng);
+      return v;
+    };
+    // The histories (tensors 2 and 3) of a run's state.
+    const auto histories = [](const Ran& ran) {
+      std::map<std::pair<std::uint16_t, std::uint8_t>, std::vector<std::byte>> out;
+      for (const auto& [key, bytes] : ran.state)
+        if (key.first == 2 || key.first == 3) out[key] = bytes;
+      return out;
+    };
+    const planner::StepShape prefill{.segments = {Seg(0, 6, 0, 256, 1), Seg(1, 2, 0, 256, 1)}};
+    const auto first = build(prefill);
+    const Ran start = RunStep(first.step, prefill, {}, weights, first.weights, random_rows(8));
+    ASSERT_EQ(histories(start).size(), 4U);  // two histories, two owners
+    const planner::StepShape verify{.phase = planner::Phase::kVerify,
+                                    .segments = {Seg(0, 4, 6, 256, 4), Seg(1, 3, 2, 256, 3)}};
+    const auto checked = build(verify);
+    std::size_t verified_histories = 0;
+    for (const StepState& st : checked.step.state) {
+      if (st.ref.tensor != 2 && st.ref.tensor != 3) continue;
+      ++verified_histories;
+      EXPECT_TRUE(st.read);
+      EXPECT_FALSE(st.written);
+    }
+    EXPECT_EQ(verified_histories, 4U);
+    EXPECT_EQ(checked.step.saves.size(), 2U * 2U);  // the K and V products, a segment
+    const std::vector<float> rows = random_rows(7);
+    const Ran verified = RunStep(checked.step, verify, start.state, weights, checked.weights, rows);
+    EXPECT_EQ(histories(verified), histories(start));
+
+    spec::ModelSpec spec{.stages = {{.name = "target",
+                                     .embedding = C("embedding.token", {}),
+                                     .stream = {.width = kWidth},
+                                     .layers = {{.components = {ref}}}}}};
+    const auto layout = StageLayout(spec, 0, 64, 8);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const planner::StepShape kept{.segments = {Seg(0, 2, 6, 256, 0), Seg(1, 3, 2, 256, 0)}};
+    auto commit = BuildCommit(spec, 0, kept, {.state = &*layout});
+    ASSERT_TRUE(commit.has_value()) << commit.error();
+    // It writes both histories of both owners, and never the K/V cache.
+    std::size_t written = 0;
+    for (const StepState& st : commit->state) {
+      const bool history = st.ref.tensor == 2 || st.ref.tensor == 3;
+      EXPECT_EQ(st.written, history) << st.ref.tensor;
+      written += st.written ? 1U : 0U;
+    }
+    EXPECT_EQ(written, 4U);
+    const auto instances = InstancesOf(spec, 0);
+    ASSERT_TRUE(instances.has_value());
+    const std::uint16_t component = instances->layers[0][0].index;
+    std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>> saved;
+    for (const auto& [key, values] : verified.saves) {
+      const auto& [lone, what, segment] = key;
+      EXPECT_EQ(lone, attn->index);
+      EXPECT_TRUE(what == "k" || what == "v") << what;
+      const std::uint32_t keep = kept.segments.at(segment).rows;
+      saved[{component, what, segment}] = std::vector<float>(
+          values.begin(), values.begin() + static_cast<std::ptrdiff_t>(2 * 16 * keep));
+    }
+    const Ran committed = RunStep(*commit, kept, start.state, weights, {}, {}, saved);
+    const planner::StepShape plain{.segments = {Seg(0, 2, 6, 256, 2), Seg(1, 3, 2, 256, 3)}};
+    const auto direct = build(plain);
+    std::vector<float> kept_rows(rows.begin(), rows.begin() + (2 * kWidth));
+    kept_rows.insert(kept_rows.end(), rows.begin() + (4 * kWidth), rows.end());
+    const Ran want = RunStep(direct.step, plain, start.state, weights, direct.weights, kept_rows);
+    EXPECT_EQ(histories(committed), histories(want));
+    EXPECT_NE(histories(committed), histories(start));
+  }
+}
+
 // ---------------------------------------------------------------- QSA
 
 ComponentRef Qsa(std::string indexer, std::int64_t budget = 8) {

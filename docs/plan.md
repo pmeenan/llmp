@@ -1760,6 +1760,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       `ffn.moe`'s softcapped SwiGLU, and `inkling_golden_gpu_test`: sconv0, embed and the unpadded
       head pass on GPU and CPU reference, moe0 on the CPU reference (no F32 routed products on
       GGML). Open (INK-3b): the NVFP4 experts and the MoE's GPU gate, the attention options.
+      *INK-3b/3c (2026-11-21, [report](experiments/m35-ink3/README.md)):* the NVFP4 experts'
+      MoE gated on GPU; Inkling's attention in `attention.dense` (Q scale, Q/K L2 clips, log
+      scaling, K/V input norms, static/dynamic K/V convolutions committed after a verify, the
+      relative bias, row sinks; explicit-scores path, off by default): attn0, attn5, attn5far
+      pass on GPU and CPU reference far inside the BF16 bound; default path bit-identical to main
+      on Gemma 2/3/4; D-108's decode-shape widening refusal now governs weights only (a cache
+      operand binds `OperandSource::kState`). Open (INK-4): the mapping, message gates, block
+      attention residuals, a fused biased attention (the explicit path's F32 scores), the model
+      gate against vLLM, C1/C2/C4, the drafter.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# INK-3: Inkling 2 attention extras, short convolutions, MoE parameters (in progress)
+# INK-3: Inkling 2 attention extras, short convolutions, MoE parameters (INK-3a to INK-3c done)
 
 Slice INK-3 of the INK plan item (docs/plan.md). State on 2026-11-21: the goldens, the IR
 pieces and INK-3a's components (`conv.short`, `embedding.token`'s weighted norm, `ffn.moe`'s
@@ -141,17 +141,83 @@ the block, within the run-to-run spread at R 2 (where the order flips): no plan 
 softcapped GLU (the GLU kind carrying both caps) is the paper cut to take when Inkling's serving
 decode is measured end to end (INK-4).
 
-## Open (the rest of INK-3)
+## INK-3c: Inkling's attention in `attention.dense` (2026-11-21)
 
-The `attention.dense` options, gated on attn0, attn5 and attn5far by the same runner. Present
-already: the sigmoid output gate from the normed input (`separate_output_gate`), V's unweighted
-RMS norm (`v_norm`), explicit scores. To add, generic and behind spec parameters: a per-head
-learned q scale with the L2 clip `x · min(1, c / (|x| + 1e-6))` (c = 22.627 for q, 8 for the
-relative states), the K clip without scale, log scaling `1 + 0.1 log(max((pos + 1) / 8192, 1))` of
-q and of the relative states on full layers (F32 positions), separate k/v input convolutions
-(static `(conv(x) + x) / sqrt(5)` on sliding layers; dynamic `(sum_lag (static_w[lag] +
-weight_proj(x_in)[head, lag]) x[t - lag] + x) / 3` on full layers) with a per-visit history
-committed after a verify (as `conv.short`), the relative bias in the explicit-scores path
-(`wr_du`, scale, clip, `@ proj [16, 1024]`, `relative_bias` with the table permuted to [distance,
-head, row]; a padded mask's first R rows viewed before broadcasting), and per-row sinks
-(`sink_proj(x)`) as an extra score column.
+Every feature is a parameter of `attention.dense`, off by default (docs/engine-components.md,
+"Slice INK-3c"): `q_scale`, `q_clip`, `k_clip`, `log_scaling_floor`/`_alpha`, `kv_input_norms`,
+`kv_conv` (`_dynamic`, `_residual`, `_scale`; state `k_conv`, `v_conv`, committed after a
+verify), `relative_bias` (`rel_dim`, `rel_extent`, `rel_clip`), `row_sinks`; the gate is
+`separate_output_gate`, V's norm `v_norm`. The bias and the row sinks need the explicit-scores
+path (`EmitBiasedSegmentAttention`); the bias reads the read cells' positions as a staged input
+(`StepContext::CellPositionValues`, the kernel input `kCellPositions`), since a mask's own
+positions are derived on the device and never staged.
+
+Gates (`inkling_golden_gpu_test`, the runner above; 4 step rows after the prior rows, the
+prior K/V in the cache and the last 3 K/V products in the histories; layouts: the dynamic
+convolution's lag-major `static_w` reversed into conv order, `rel_logits_proj.proj` transposed).
+Distances to the FP32 truth (max-rel / RMS-rel), the bound the BF16 run's on the same rows:
+
+| Case | Output | GPU | CPU reference | BF16 bound |
+| --- | --- | --- | --- | --- |
+| attn0 (sliding, P 1100) | out | open: refused at planning (below) | | 1.09e-2 / 6.96e-3 |
+| attn5 (full, P 1100) | out | 1.81e-4 / 2.03e-4 | 1.42e-4 / 1.58e-4 | 6.21e-3 / 8.29e-3 |
+| attn5 | stored K / V | 2.97e-4 / 2.06e-4, 2.72e-4 / 2.08e-4 | same | 3.81e-3 / 2.92e-3, 3.25e-3 / 3.11e-3 |
+| attn5 | K / V histories | 4.7e-7 / 3.7e-7, 2.2e-7 / 3.9e-7 | 4.2e-7 / 3.6e-7, 2.1e-7 / 3.7e-7 | 2.22e-3 / 2.14e-3, 2.68e-3 / 2.17e-3 |
+| attn5far (full, P 9000, log scaling on) | out | 1.82e-4 / 1.69e-4 | 1.07e-4 / 1.36e-4 | 7.77e-3 / 8.35e-3 |
+| attn5far | stored K / V | 3.19e-4 / 2.05e-4, 3.46e-4 / 2.13e-4 | same | 3.74e-3 / 3.10e-3, 3.03e-3 / 3.16e-3 |
+
+attn5 and attn5far pass (spark-b, 2026-11-21). Two planning refusals are closed. attn0's
+was the fixture's: it read 1,104 unpadded cells, where the runtime reads at its 256-cell read
+alignment (the device mask takes whole 256-cell pads); every case now reads the padded cells
+(attn0 1,280 of a 1,280-cell ring, attn5 1,280 of a 2,048-cell cache, attn5far 9,216). The
+catalog's RingW case (`mul_mat f16[16,256,2] f32[16,12,4]`) was the planner's: the float
+launcher takes cuBLAS there (key_dim 16: no MMF; 12 rows: no MMVF), which widens the F16 K
+read, and D-108's decode-shape refusal of a widening product applied to it although a cache
+is no weight. The refusal now governs weights only: a state operand binds
+`OperandSource::kState` (docs/engine-components.md). The stored K/V distances are the F16
+cache's rounding. The catalog holds synthetic cases of both layer kinds (a prefill, a decode,
+two owners joined, a wrapped ring's RingW sub-segments) against the CPU reference on every
+encoding. The K/V convolutions' verify and commit: `ShortConvCommitTest.
+AttentionKvConvCommitLeavesTheHistoriesItsKeptRowsWould` (a verify writes neither history;
+the commit of its kept rows equals a plain step of them bit for bit, static and dynamic).
+
+Default path: with every new parameter off, the served logits of Gemma 2 and 3
+(`unit.ComponentsModelsGpu`) and Gemma 4 26B and 31B (`unit.ComponentsGemma4ModelsGpu`) are
+bit-identical to main's (FNV-1a of each step's logits, both trees on spark-b, 2026-11-21). With
+the new parameters `attention.dense` declares more than 64 parameters, past the importer's
+catalog budget (`import/normalize.cc`, a bound on its own work over compiled definitions, not
+source content); the budget is now twice a spec's `kMaxParams` and 64 roles.
+
+Cost of the explicit-scores path against the same layer's fused (flash) attention without the
+bias and row sinks (`BiasedAttentionStepCostAgainstFlash`, LLMP_INK3_TIMING=1, `--gpu` on
+spark-b, 2026-11-21; best of 5 x 200 eager replays of the whole component step, each replay's
+input staging timed apart and subtracted, as serving stages every step's inputs: a replay
+without them read stale cells and faulted in the history's `set_rows`):
+
+| Case | Rows | Explicit (us) | Flash (us) | Ratio |
+| --- | --- | --- | --- | --- |
+| attn0 (1,280 cells) | 1 / 4 | 615.4 / 694.0 | 497.8 / 569.6 | 1.24 / 1.22 |
+| attn5 (1,280 of 2,048 cells) | 1 / 4 | 687.1 / 793.4 | 568.7 / 672.4 | 1.21 / 1.18 |
+| attn5far (9,216 cells) | 1 / 4 | 1,177.9 / 1,373.6 | 704.9 / 811.5 | 1.67 / 1.69 |
+
+The flash arm computes less (no bias, no sinks), so the ratio bounds what a fused biased
+attention can win, growing with the cells. The explicit path holds F32 [cells, rows, heads]
+scores (and their bias, masked and joined copies): 1.8 GB each at 9,216 cells x 2,048 rows x
+24 heads, so its prefill chunk is bound by memory. Admission accounts for it: the setup measures
+every chunk shape at its widest read (`past` = context - rows, runtime/component_domain.cc) and
+the workspace it plans is charged before the model is admitted, so a chunk that does not fit is
+refused, not run. The chunk rows themselves come from `prefill_chunk` (4,096 by default), not
+from that memory; the Inkling mapping (INK-4) names its own chunk (as Gemma 4's does) or, better,
+a fused biased attention removes the quadratic buffers.
+
+## Open (INK-4)
+
+The Inkling mapping (official NVFP4 + MXFP8 checkpoint first): its reader names (the experts'
+`w13_weight`, `_amax`, `_outer_scale_denominator`), the import relayouts INK-3's layouts need
+(w13's de-interleave, the dynamic convolution's lag-major static taps reversed into conv order,
+`rel_logits_proj.proj` transposed); the message gates and block attention residuals (the three
+attention input streams, an attention output without its residual add before the
+post-attention convolution); the full model against the vLLM reference (INK-1), batched at
+C1/C2/C4, with the DSpark drafter; heads splits of the K/V convolutions (M4). A fused attention with the
+relative bias and row sinks (the explicit path costs 1.2-1.7x the flash attention without them,
+and its F32 scores bound the prefill chunk); the Inkling mapping's `prefill_chunk` until then.

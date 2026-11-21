@@ -32,6 +32,7 @@
 #include "import/sampling_defaults.h"
 #include "import/stage_recipe.h"
 #include "import/transforms.h"
+#include "spec/spec.h"
 #include "spec/stored.h"
 
 namespace llmp::import {
@@ -1082,7 +1083,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
                Rule::kBounds);
   for (const auto& slot : m.slots) {
     const auto* def = components::Find(slot.kind, slot.version);
-    if (!def || def->params.size() > 64 || def->roles.size() > 32)
+    // The compiled catalog's own definitions, not source content: a bound on
+    // the work below (a spec gives at most spec::kMaxParams of the declared
+    // parameters; attention.dense declares more since INK-3c).
+    if (!def || def->params.size() > 2 * spec::kMaxParams || def->roles.size() > 64)
       return Bad("component catalog exceeds normalization budget", ItemKind::kNone, kNoItem,
                  Rule::kUnsupported);
     if ((def->state != nullptr) != (def->max_state_tensors != 0))

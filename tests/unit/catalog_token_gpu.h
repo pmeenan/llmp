@@ -599,7 +599,7 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
         input.kind == InputKind::kCarry || input.kind == InputKind::kSide) {
       input.kind = InputKind::kFeatures;
     }
-    if (input.kind != InputKind::kCellPositions) {
+    if (input.kind != InputKind::kCellPositions || input.values) {
       staged.push_back(input.tensor);
     }
   }
@@ -713,13 +713,34 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
       << tc.ref.kind << " (" << tc.label << "): " << gpu_ran.error().detail;
   env.Finish();
   if (fixture != nullptr && fixture->time) {
+    // Each replay stages its inputs again, as serving stages every step's
+    // (a plan may place an input where a later step's temporaries go, so a
+    // replay without them reads stale cells); the staging alone is timed
+    // and subtracted.
+    const auto stage = [&] {
+      for (const kn::InputSlot& slot : lowered->inputs)
+        mem.Upload(slot.device_address, input_bytes.at(slot.tensor.v));
+    };
     fixture->time([&](int n) {
-      const auto start = std::chrono::steady_clock::now();
-      for (int i = 0; i < n; ++i) EXPECT_TRUE(bound->Run(env.launch()).has_value());
+      using Clock = std::chrono::steady_clock;
       env.Finish();
-      const std::chrono::duration<double, std::micro> took =
-          std::chrono::steady_clock::now() - start;
-      return took.count() / std::max(n, 1);
+      const auto staged = Clock::now();
+      for (int i = 0; i < n; ++i) stage();
+      env.Finish();
+      const auto start = Clock::now();
+      for (int i = 0; i < n; ++i) {
+        stage();
+        auto again = bound->Run(env.launch());
+        if (!again) {
+          ADD_FAILURE() << tc.ref.kind << " (" << tc.label << ") replay " << i << ": "
+                        << again.error().detail;
+          return 0.0;
+        }
+      }
+      env.Finish();
+      const std::chrono::duration<double, std::micro> took = Clock::now() - start;
+      const std::chrono::duration<double, std::micro> staging = start - staged;
+      return std::max(0.0, took.count() - staging.count()) / std::max(n, 1);
     });
   }
 

@@ -83,6 +83,26 @@ ir::TensorId EmitSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::Tens
                                   const ir::AttnParams& params, std::uint64_t vd,
                                   std::uint64_t heads, std::uint64_t seg_rows,
                                   bool explicit_scores = false);
+// The explicit-scores attention with a per-cell additive bias and per-row
+// sinks (Inkling 2's relative bias and sink_proj logits): logits = scale ·
+// K·Q + bias + mask (mask F16 or F32 [cells, >= rows], its first rows
+// viewed), F32 [cells, rows, heads] each; with `row_sinks` (F32 [heads,
+// rows]) one more logit column per row and head of zero value, then an F32
+// softmax and the probabilities' product with V. `bias` or `row_sinks` may
+// be absent (invalid), not both.
+ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::TensorId keys,
+                                        ir::TensorId values, ir::TensorId mask, ir::TensorId bias,
+                                        ir::TensorId row_sinks, float scale, std::uint64_t vd,
+                                        std::uint64_t heads, std::uint64_t seg_rows);
+// Each `dim` values of x (F32 [dim, ...]) scaled to at most an L2 norm of
+// `threshold`: x · min(1, threshold / (|x| + 1e-6)) (Inkling 2's L2 clip).
+ir::TensorId EmitL2Clip(ir::Builder& b, ir::TensorId x, float threshold);
+// F32 [1, 1, rows]: 1 + alpha · log(max((pos + 1) / floor, 1)) of the
+// rows' positions (I32 [rows]), in F32 (Inkling 2's log scaling).
+ir::TensorId EmitLogScale(ir::Builder& b, ir::TensorId positions, std::uint64_t rows, float floor,
+                          float alpha);
+void L2ClipRef(std::span<double> values, std::uint64_t dim, double threshold);
+double LogScaleRef(std::int64_t position, double floor, double alpha);
 
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs);
 // The orthonormal Hadamard rotation of every `n` consecutive values of `t`
@@ -110,7 +130,8 @@ void AttendCacheRow(std::span<const double> q_row, std::span<const double> kc,
                     std::span<const std::uint8_t> visible, std::uint64_t heads,
                     std::uint64_t kv_heads, std::uint64_t kd, std::uint64_t vd, double q_scale,
                     double score_scale, double softcap, std::span<const float> sinks,
-                    std::span<double> out_row);
+                    std::span<double> out_row, std::span<const double> bias = {},
+                    std::span<const double> row_sinks = {});
 
 void AttendGatheredCellsRow(
     std::span<const double> q_row,

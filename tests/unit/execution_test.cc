@@ -616,6 +616,11 @@ TEST(CapabilityTest, DenseExpansionFollowsRequestedPrecisionAndWeightEncoding) {
   operands[0].encoding = Encoding::kBF16;
   query.rows = 17;
   EXPECT_EQ(ex::Candidates(*registry, query).size(), 1U);
+  // A state operand (a K/V cache read) is no weight: its widening is the
+  // product's own, at any rows (INK-3c's explicit scores over a ring).
+  query.rows = 1;
+  operands[0].binding.source = ex::OperandSource::kState;
+  EXPECT_EQ(ex::Candidates(*registry, query).size(), 1U);
 }
 
 TEST(CapabilityTest, AutomaticFusionRequiresEvidenceWithoutHidingDirectOperations) {

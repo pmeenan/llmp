@@ -2265,7 +2265,15 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
   rotate.params.insert(rotate.params.end(), defaults.begin(), defaults.end());
   const auto* definition = Find(rotate.kind, rotate.version);
   ASSERT_NE(definition, nullptr);
-  ASSERT_EQ(rotate.params.size(), definition->params.size());
+  // Every parameter given explicitly but INK-3c's Inkling extras (off by
+  // default): attention.dense declares more than a spec may give
+  // (spec::kMaxParams).
+  ASSERT_LE(rotate.params.size(), spec::kMaxParams);
+  ASSERT_EQ(rotate.params.size(), definition->params.size() - 15);
+  for (const auto& given : rotate.params)
+    EXPECT_TRUE(std::ranges::any_of(definition->params, [&](const auto& declared) {
+      return declared.name == given.name;
+    })) << given.name;
   spec::Layer layer;
   layer.components.push_back(std::move(rotate));
   stage.layers.push_back(std::move(layer));

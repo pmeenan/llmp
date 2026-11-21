@@ -149,6 +149,9 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
     case kn::InputKind::kVisibleCells:
       input.kind = co::InputKind::kVisibleCells;
       break;
+    case kn::InputKind::kCellPositions:
+      input.kind = co::InputKind::kCellPositions;
+      break;
     case kn::InputKind::kHostComputed:
       if (in.host == nullptr) return Error("a host-computed input lacks its definition");
       input.kind = co::InputKind::kHostComputed;

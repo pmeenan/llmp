@@ -167,6 +167,73 @@ ir::TensorId EmitSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::Tens
   return b.Reshape(attention, Shape({vd * heads, seg_rows}));
 }
 
+ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::TensorId keys,
+                                        ir::TensorId values, ir::TensorId mask, ir::TensorId bias,
+                                        ir::TensorId row_sinks, float scale, std::uint64_t vd,
+                                        std::uint64_t heads, std::uint64_t seg_rows) {
+  ir::TensorId logits = b.MatMul(keys, queries, {.accumulate = ir::Accumulate::kF32});
+  const std::uint64_t cells = b.tensor(logits).ne(0);
+  if (scale != 1.0F) logits = b.Scale(logits, scale);
+  // The mask's first rows (a padded mask has Pad(rows, 32)), broadcast
+  // over the heads.
+  const ir::TensorDesc md = Desc(b, mask);
+  const format::Shape mask_shape = Shape({cells, seg_rows});
+  ir::TensorId rows_mask =
+      md.ne(1) == seg_rows
+          ? mask
+          : b.View(mask, mask_shape, ViewStrides(md.nb[0], md.nb[1], 0, mask_shape), 0);
+  if (md.format.encoding != Encoding::kF32) rows_mask = b.Convert(rows_mask, Encoding::kF32);
+  logits = b.Add(logits, bias.valid() ? b.Add(bias, rows_mask) : rows_mask);
+  ir::TensorId probabilities{};
+  if (row_sinks.valid()) {
+    // [heads, rows] to a [1, rows, heads] column after the cells'.
+    const ir::TensorId column =
+        b.Reshape(b.Cont(b.Transpose(row_sinks)), Shape({1, seg_rows, heads}));
+    const ir::TensorId joined = b.Concat(logits, column, 0);
+    const ir::TensorId all = b.SoftMax(joined, {}, {}, {.scale = 1.0F});
+    const ir::TensorDesc ad = Desc(b, all);
+    const format::Shape shape = Shape({cells, seg_rows, heads});
+    probabilities = b.Cont(b.View(all, shape, ViewStrides(ad.nb[0], ad.nb[1], ad.nb[2], shape), 0));
+  } else {
+    probabilities = b.SoftMax(logits, {}, {}, {.scale = 1.0F});
+  }
+  const auto transposed = b.Cont(b.Transpose(values));
+  const auto product = b.MatMul(transposed, probabilities);
+  const ir::TensorId attention = b.Cont(b.Permute(product, {0, 2, 1, 3}));
+  return b.Reshape(attention, Shape({vd * heads, seg_rows}));
+}
+
+ir::TensorId EmitL2Clip(ir::Builder& b, ir::TensorId x, float threshold) {
+  // x / max(1, (|x| + 1e-6) / threshold): the PR's x · min(1, threshold /
+  // (|x| + 1e-6)) up to F32 rounding.
+  const ir::TensorId norm = b.Unary(b.SumRows(b.Mul(x, x)), ir::UnaryFn::kSqrt);
+  const ir::TensorId over = b.Clamp(b.Scale(norm, 1.0F / threshold, 1e-6F / threshold), 1.0F,
+                                    std::numeric_limits<float>::max());
+  return b.Div(x, over);
+}
+
+ir::TensorId EmitLogScale(ir::Builder& b, ir::TensorId positions, std::uint64_t rows, float floor,
+                          float alpha) {
+  const ir::TensorId pos = b.Convert(positions, Encoding::kF32);
+  const ir::TensorId ratio =
+      b.Clamp(b.Scale(pos, 1.0F / floor, 1.0F / floor), 1.0F, std::numeric_limits<float>::max());
+  const ir::TensorId tau = b.Scale(b.Unary(ratio, ir::UnaryFn::kLog), alpha, 1.0F);
+  return b.Reshape(tau, Shape({1, 1, rows}));
+}
+
+void L2ClipRef(std::span<double> values, std::uint64_t dim, double threshold) {
+  for (std::size_t first = 0; first + dim <= values.size(); first += dim) {
+    double sum = 0.0;
+    for (std::uint64_t i = 0; i < dim; ++i) sum += values[first + i] * values[first + i];
+    const double factor = std::min(1.0, threshold / (std::sqrt(sum) + 1e-6));
+    for (std::uint64_t i = 0; i < dim; ++i) values[first + i] *= factor;
+  }
+}
+
+double LogScaleRef(std::int64_t position, double floor, double alpha) {
+  return 1.0 + alpha * std::log(std::max((static_cast<double>(position) + 1.0) / floor, 1.0));
+}
+
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs) {
   ir::TensorId joined = outputs.front();
   for (std::size_t s = 1; s < outputs.size(); ++s) {
@@ -233,14 +300,19 @@ void AttendCacheRow(std::span<const double> q_row, std::span<const double> kc,
                     std::span<const std::uint8_t> visible, std::uint64_t heads,
                     std::uint64_t kv_heads, std::uint64_t kd, std::uint64_t vd, double q_scale,
                     double score_scale, double softcap, std::span<const float> sinks,
-                    std::span<double> out_row) {
+                    std::span<double> out_row, std::span<const double> bias,
+                    std::span<const double> row_sinks) {
   const std::uint64_t group = heads / kv_heads;
   std::vector<double> score(read_cells);
   for (std::uint64_t h = 0; h < heads; ++h) {
     const std::uint64_t kh = h / group;
     const double* qh = &q_row[h * kd];
-    double top =
-        sinks.empty() ? -std::numeric_limits<double>::infinity() : static_cast<double>(sinks[h]);
+    // A row's own sink logit (row_sinks) or the head's (sinks).
+    const bool sunk = !row_sinks.empty() || !sinks.empty();
+    const double sink = !row_sinks.empty() ? row_sinks[h]
+                        : !sinks.empty()   ? static_cast<double>(sinks[h])
+                                           : 0.0;
+    double top = sunk ? sink : -std::numeric_limits<double>::infinity();
     for (std::uint64_t c = 0; c < read_cells; ++c) {
       if (!visible[c]) {
         score[c] = -std::numeric_limits<double>::infinity();
@@ -252,10 +324,11 @@ void AttendCacheRow(std::span<const double> q_row, std::span<const double> kc,
       }
       dot *= score_scale;
       if (softcap > 0.0) dot = softcap * std::tanh(dot / softcap);
+      if (!bias.empty()) dot += bias[(h * read_cells) + c];
       score[c] = dot;
       top = std::max(top, dot);
     }
-    double sum = sinks.empty() ? 0.0 : std::exp(static_cast<double>(sinks[h]) - top);
+    double sum = sunk ? std::exp(sink - top) : 0.0;
     for (double& sc : score) {
       sc = std::isinf(sc) ? 0.0 : std::exp(sc - top);
       sum += sc;

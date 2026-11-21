@@ -639,9 +639,10 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   // external saved rows, so receive no arena alignment guarantee.
   std::vector<ir::TensorId> staged, aligned_staged;
   for (const components::StepInput& input : step->inputs) {
-    if (input.kind != components::InputKind::kCellPositions) staged.push_back(input.tensor);
-    if (input.kind != components::InputKind::kCellPositions &&
-        input.kind != components::InputKind::kCommitRows)
+    // Cell positions a node other than a mask reads are staged values.
+    const bool held = input.kind == components::InputKind::kCellPositions && !input.values;
+    if (!held) staged.push_back(input.tensor);
+    if (!held && input.kind != components::InputKind::kCommitRows)
       aligned_staged.push_back(input.tensor);
   }
   planner::LaneTags lane_tags;

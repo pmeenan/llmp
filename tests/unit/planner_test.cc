@@ -1377,7 +1377,8 @@ TEST(PlannerPatternTest, LaunchesNothingIsTheStructuralRows) {
 }
 
 // A capability is told what an operand of a graph is: a whole bound weight
-// (the leaf, or a reshape of all of it) or something else.
+// (the leaf, or a reshape of all of it), state or a view of it (a K/V cache
+// read), or something else.
 TEST(PlannerSelectionTest, OperandBindingsNameWholeWeightsOnly) {
   ir::Builder b;
   const format::TensorFormat q8{
@@ -1392,7 +1393,16 @@ TEST(PlannerSelectionTest, OperandBindingsNameWholeWeightsOnly) {
   b.Output(b.MatMul(part, input));
   b.Output(b.Scale(reshaped_input, 2.0F));
   b.Output(b.MatMul(grouped, b.Input(F32({64, 2, 3}))));
+  const format::TensorFormat f16_cache = ir::Dense(Encoding::kF16, ir::ShapeOf({64, 8}));
+  const TensorId cache = b.State(f16_cache, {.tensor = 0});
+  const TensorId cells =
+      b.Permute(b.View(cache, ir::ShapeOf({16, 4, 8}),
+                       ir::NaturalStrides(ir::Dense(Encoding::kF16, ir::ShapeOf({16, 4, 8}))), 0),
+                {0, 2, 1, 3});
+  b.Output(b.MatMul(cells, b.Input(F32({16, 3, 4}))));
   const ir::Graph g = Finish(b);
+  for (const TensorId state : {cache, cells})
+    EXPECT_EQ(BindingOf(g, state).source, ex::OperandSource::kState);
   for (const TensorId whole : {leaf, grouped}) {
     const auto binding = BindingOf(g, whole);
     EXPECT_EQ(binding.source, ex::OperandSource::kWholeWeight);
@@ -6156,10 +6166,9 @@ TEST(PlannerPatternCoverageTest, GdnChunkGateFoldsTheGatedNormIntoTheRecurrence)
       const TensorId state = b.State(F32({d * d * hv, 1}), ir::StateRef{.tensor = 1});
       const ir::GdnChunkParams cp{
           .conv = {.eps = 1e-6F, .scale = 0.5F, .qk_channels = 2 * hk * d, .head = d}};
-      const ir::Outputs ran =
-          b.Fused(FusedKind::kGdnChunk,
-                  std::array{r, history, w, gate, beta, b.Reshape(state, ir::ShapeOf({d, d, hv, 1}))},
-                  cp);
+      const ir::Outputs ran = b.Fused(
+          FusedKind::kGdnChunk,
+          std::array{r, history, w, gate, beta, b.Reshape(state, ir::ShapeOf({d, d, hv, 1}))}, cp);
       const TensorId next = b.Fused(FusedKind::kGdnHistory, std::array{r, TensorId{}},
                                     ir::GdnHistoryParams{.taps = 3})[0];
       b.CacheStore(history, next, idx);
@@ -6255,17 +6264,16 @@ TEST(PlannerPatternCoverageTest, GdnGateProductsTakeBothProductsOfOneInput) {
     alpha = b.Add(alpha, dt);
     alpha = b.Unary(alpha, ir::UnaryFn::kSoftplus);
     alpha = b.Reshape(b.Mul(alpha, a), ir::ShapeOf({1, 4, 3, 1}));
-    const auto beta = b.Unary(b.Reshape(b.MatMul(wb, mutation == 1 ? other : x),
-                                        ir::ShapeOf({1, 4, 3, 1})),
-                              ir::UnaryFn::kSigmoid);
+    const auto beta =
+        b.Unary(b.Reshape(b.MatMul(wb, mutation == 1 ? other : x), ir::ShapeOf({1, 4, 3, 1})),
+                ir::UnaryFn::kSigmoid);
     b.Output(alpha);
     b.Output(beta);
     auto graph = Finish(b);
     StepShape shape;
     shape.phase = Phase::kPrefill;
     CheckRegisteredRewrite("gdn_gate_products", graph, registry, mutation == 0, &shape);
-    if (mutation == 0)
-      CheckMatcherRewrites("gdn_gate_products", graph, registry, nullptr, &shape);
+    if (mutation == 0) CheckMatcherRewrites("gdn_gate_products", graph, registry, nullptr, &shape);
   }
 }
 
@@ -7295,7 +7303,8 @@ TEST(PlannerPatternCoverageTest, SharedFp4RequiresMultipleUnwrittenPreparedCandi
   EXPECT_EQ(count(mixed, "t.prepare"), 1);
   EXPECT_EQ(count(mixed, "t.prepared"), 2);
   const SelectionView view(registry, kDevice, policy, false, false);
-  for (const auto [fp4, rows] : {std::pair{1U, std::uint64_t{64}}, std::pair{2U, std::uint64_t{kMinRows - 1}}}) {
+  for (const auto [fp4, rows] :
+       {std::pair{1U, std::uint64_t{64}}, std::pair{2U, std::uint64_t{kMinRows - 1}}}) {
     const auto negative = graph(fp4, rows, false);
     const MatchContext context(negative, view);
     for (std::uint32_t i = 0; i < negative.nodes().size(); ++i)

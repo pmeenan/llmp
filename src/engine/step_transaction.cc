@@ -1076,6 +1076,7 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
       case kn::InputKind::kMask:
       case kn::InputKind::kMaskF32:
       case kn::InputKind::kVisibleCells:
+      case kn::InputKind::kCellPositions:
       case kn::InputKind::kHostComputed:
       case kn::InputKind::kHadamard:
         // A fixed tensor's cell, and a verify's whole step's rows, are
