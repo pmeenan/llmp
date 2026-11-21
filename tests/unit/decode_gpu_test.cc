@@ -2735,8 +2735,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // prepared rows (XM1); the NVFP4 integer products, vector and
   // vector_glu by split and scale atoms by int8 and FP4 input (XM8c); the
   // NVFP4 W4A4 GEMM, its GLU and residual forms, its preparation and its
-  // GEMM over prepared rows where the build has it (NV4P; its GLU form is
-  // built, not declared); the grouped vector form by rows of each decoder
+  // GEMM over prepared rows where the build has it (NV4P; its GLU form
+  // declared since nv4bias); the grouped vector form by rows of each decoder
   // launch.h GroupedVectorRows screened (Q35-C9: affine.split).
   const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
@@ -2744,7 +2744,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // Q35FUSE: the fused grouped GLU, declared for affine split only (+1).
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 + 1 - no_mma + grouped_rows +
                                  (decode::fp8::Available() ? 5 : 0) +
-                                 (decode::fp4::Available() ? 4 : 0));
+                                 (decode::fp4::Available() ? 5 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -2775,9 +2775,11 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       EXPECT_EQ(bound->gate, DecoderId::kNvfp4Atoms);
       EXPECT_EQ(impl.capability->device.min_arch, 121U);
       EXPECT_FALSE(impl.capability->row_invariant);
-      EXPECT_NE(bound->tmpl, decode::Template::kFp4GluGemm);
       if (bound->tmpl == decode::Template::kFp4GemmAdd) {
         EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp4AddMinRows);
+      }
+      if (bound->tmpl == decode::Template::kFp4GluGemm) {
+        EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp4GluMinRows);
       }
     }
     EXPECT_EQ(impl.capability->expansion,

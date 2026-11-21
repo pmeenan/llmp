@@ -266,9 +266,19 @@ Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
 // GEMM then ggml.add on every measured shape (1.13x to 1.43x, ranges
 // disjoint; Qwen3.8-27B's and Llama 3.3 70B's o_proj, GB10,
 // benchmarks/decode_templates --case fp4_fused, docs/experiments/m35-nv4p).
-// The GLU form (fp4_glu_gemm) is not declared: 0.87 to 0.99 times the
-// separate GLU, GEMM and add from 256 rows up on both down projections.
 inline constexpr std::uint32_t kFp4AddMinRows = 512;
+// The GLU form (fp4_glu_gemm, with its residual) from here, at an input row
+// of fp4::kOnePassMinK to kOnePassMaxK values (implementations.cc
+// AcceptsFp4GluGemm): where its quantization reads each GLU value once
+// (fp4_quant.cu QuantizeRowsOnePass, slice nv4bias) it ran 1.10x to 1.55x
+// the separate ggml.swiglu, llmp.nvfp4.gemm.cutlass and ggml.add from 128
+// to 8,192 rows on both measured down projections (Qwen3.8-27B K 17,408,
+// Llama 3.3 70B K 28,672; ranges disjoint; 1.049x at 64 rows on the 27B's),
+// GB10, benchmarks/decode_templates --case fp4_fused, docs/experiments/
+// m35-nv4bias. Before the one-pass quantization it ran 0.87x to 0.99x from
+// 256 rows (NV4P; 0.92x to 1.03x in this slice's screen of main) and was
+// not declared.
+inline constexpr std::uint32_t kFp4GluMinRows = 128;
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                              bool residual = false, bool prepared = false);
 // Whether a product of this weight, slice and output fits the GEMM.

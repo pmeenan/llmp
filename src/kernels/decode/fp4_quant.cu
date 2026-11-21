@@ -286,6 +286,69 @@ __global__ void __launch_bounds__(kThreads)
 #endif
 }
 
+// QuantizeRowsKernel in one read of the source (nv4bias): each thread holds
+// kPer of the row's 16-value blocks (block b = threadIdx.x + j · blockDim.x)
+// in registers, so the row max and the blocks' codes come from one load of
+// each value (a GLU source computes each value once). The same values, the
+// same order-free max and the same QuantizeBlock: the same bits as
+// QuantizeRowsKernel (Fp4GemmTest). blockDim.x · kPer >= k / 16, a whole
+// number of warps, at most kOnePassThreads.
+constexpr unsigned kOnePassThreads = 512;
+template <class Src, int kPer>
+__global__ void __launch_bounds__(kOnePassThreads)
+    QuantizeRowsOnePass(Src src, int rows, const float* __restrict__ tensor_scale,
+                        std::uint8_t* __restrict__ codes, std::uint8_t* __restrict__ scales,
+                        float* __restrict__ out, int k) {
+#if defined(LLMP_FP4_DEVICE)
+  __shared__ float warp_amax[32];
+  const int t = static_cast<int>(blockIdx.x);
+  const int nblocks = k / kSub;
+  const auto blocks = static_cast<std::uint64_t>(nblocks);
+  if (t >= rows) {
+    if (threadIdx.x == 0) {
+      out[t] = 0.0f;
+    }
+    for (int b = static_cast<int>(threadIdx.x); b < nblocks; b += blockDim.x) {
+      scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] = 0;
+    }
+    return;
+  }
+  float vals[kPer][kSub];
+  float amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kPer; ++j) {
+    const int b = static_cast<int>(threadIdx.x) + (j * static_cast<int>(blockDim.x));
+    if (b < nblocks) {
+#pragma unroll
+      for (int i = 0; i < kSub; i += 4) {
+        const float4 v = src.Load(t, (b * kSub) + i);
+        vals[j][i] = v.x;
+        vals[j][i + 1] = v.y;
+        vals[j][i + 2] = v.z;
+        vals[j][i + 3] = v.w;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+      }
+    }
+  }
+  const float row_scale = RowScale(amax, warp_amax);
+  const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  if (threadIdx.x == 0) {
+    out[t] = tensor_scale != nullptr ? row_scale * *tensor_scale : row_scale;
+  }
+#pragma unroll
+  for (int j = 0; j < kPer; ++j) {
+    const int b = static_cast<int>(threadIdx.x) + (j * static_cast<int>(blockDim.x));
+    if (b < nblocks) {
+      uint2 c;
+      const std::uint8_t scale = QuantizeBlock(vals[j], inv, c);
+      *reinterpret_cast<uint2*>(codes + (static_cast<std::int64_t>(t) * (k / 2)) + (b * 8)) = c;
+      scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] =
+          scale;
+    }
+  }
+#endif
+}
+
 __global__ void AlphaKernel(const float* __restrict__ row_scales,
                             const float* __restrict__ tensor_scale, std::uint32_t padded,
                             float* __restrict__ alpha) {
@@ -298,9 +361,34 @@ bool Fits(std::uint32_t rows, std::uint64_t k) {
          PaddedRows(rows) <= 0x7FFFFFFFULL;
 }
 
+template <class Src, int kPer>
+int LaunchOnePass(const Src& src, std::uint32_t rows, std::uint32_t k, const float* tensor_scale,
+                  void* codes, void* scales, float* out, void* stream) {
+  const std::uint32_t nblocks = k / kBlock;
+  const std::uint32_t threads = ((((nblocks + kPer - 1) / kPer) + 31U) / 32U) * 32U;
+  QuantizeRowsOnePass<Src, kPer>
+      <<<static_cast<unsigned>(PaddedRows(rows)), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+          src, static_cast<int>(rows), tensor_scale, static_cast<std::uint8_t*>(codes),
+          static_cast<std::uint8_t*>(scales), out, static_cast<int>(k));
+  return static_cast<int>(cudaPeekAtLastError());
+}
+
+// kOnePassMaxPer blocks a thread at most (k up to 512 · 4 · 16 = 32,768, the
+// values within the 128 registers kOnePassThreads leaves a thread): past it
+// the two-pass kernel.
+constexpr std::uint32_t kOnePassMaxPer = 4;
+static_assert(kOnePassThreads * kOnePassMaxPer * kBlock == kOnePassMaxK);
+
 template <class Src>
 int Launch(const Src& src, std::uint32_t rows, std::uint32_t k, const float* tensor_scale,
            void* codes, void* scales, float* out, void* stream) {
+  const std::uint32_t nblocks = k / kBlock;
+  // One pass only over the measured long rows (fp4_gemm.h kOnePassMinK):
+  // at shorter k a row's second read hits the cache and the two-pass
+  // kernel's 128-thread rows ran faster.
+  if (k >= kOnePassMinK && nblocks <= kOnePassThreads * kOnePassMaxPer)
+    return LaunchOnePass<Src, kOnePassMaxPer>(src, rows, k, tensor_scale, codes, scales, out,
+                                              stream);
   QuantizeRowsKernel<Src>
       <<<static_cast<unsigned>(PaddedRows(rows)), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
           src, static_cast<int>(rows), tensor_scale, static_cast<std::uint8_t*>(codes),

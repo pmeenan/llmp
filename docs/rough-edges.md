@@ -28,6 +28,21 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-093: A W4A4 model's PPL moves with the prefill chunk more than a reference-spread PPL bound allows  (2026-11-21, status: open (owner ruled 2026-11-21: re-gate on a multi-geometry rule, slice NV4-REGATE), slice nv4bias)
+
+- **Where:** Qwen3.8-27B NVFP4 (W4A4 MLP and head, W8A8 attention/GDN) against the BF16 truth, F10a's truth-spread
+  bounds; spark, main `f189cab3`.
+- **Observed:** native's depth PPL change is +2.96% to +3.67% over eight chunk sizes (64-1,024) with no step at any
+  kernel-path threshold, and vLLM's own short-set PPL spans +2.23% to +4.05% over its runs; geometries that pick the
+  same arithmetic give byte-identical dumps (384 = 512 rows). Accumulation-order changes flip activation-quantization
+  roundings, so mean |dNLL| between two geometries (0.15-0.18) is as large as the distance to the truth.
+- **Expected:** a quality bound whose PPL allowance covers the measured geometry noise.
+- **Impact:** a PPL bound built from a reference's two or three geometries (two of vLLM's are bit-identical) is
+  narrower than one geometry's sampling noise (block-bootstrap SE about 0.35 points on 9,215 targets), so a gate at
+  one chunk size passes or fails by draw; "n512 is biased" looked like a large-M defect and cost a sweep.
+- **Workaround:** sweep native over several chunk sizes before debugging a chunk-size PPL gap; judge the mean.
+- **Links:** [nv4bias](experiments/m35-nv4bias/README.md), [F10a](experiments/m35-f10a/README.md).
+
 ## RE-092: A stage lease over an inactive model's weights failed as "no lease: image stage failed"  (2026-11-21, status: fixed, slice AUDIO-3)
 
 Spark `spark-b`, `spark-native`. `MediaMixedGpu` called `VisionLlm::Encode` on a model

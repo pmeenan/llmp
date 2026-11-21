@@ -1,0 +1,20 @@
+# nv4bias chunk sweep: native depth dumps (main f189cab3, artifact 16271518) vs the sdpa BF16 truth; pair.py: mean dNLL, PPL change, block-256 bootstrap SE; spark 2026-11-21
+c64 586b5d81efd8dd5b n 9215 mean dNLL +0.0292 (PPL +2.965%) naive SE 0.0035 block256 SE 0.0042 -> z 6.94; mean|d| 0.1998
+c128 8da347dd5b7bcff7 n 9215 mean dNLL +0.0328 (PPL +3.335%) naive SE 0.0034 block256 SE 0.0037 -> z 8.84; mean|d| 0.2005
+c192 1996765b5dc4148f n 9215 mean dNLL +0.0342 (PPL +3.478%) naive SE 0.0035 block256 SE 0.0036 -> z 9.46; mean|d| 0.2007
+c256 0844a113b64b01c6 n 9215 mean dNLL +0.0306 (PPL +3.106%) naive SE 0.0034 block256 SE 0.0038 -> z 7.95; mean|d| 0.1954
+c384 848e9919a28bbd60 n 9215 mean dNLL +0.0360 (PPL +3.667%) naive SE 0.0035 block256 SE 0.0036 -> z 9.89; mean|d| 0.2008
+c512 848e9919a28bbd60 n 9215 mean dNLL +0.0360 (PPL +3.667%) naive SE 0.0035 block256 SE 0.0036 -> z 9.89; mean|d| 0.2008
+c768 6f9120cadfdb0a69 n 9215 mean dNLL +0.0317 (PPL +3.220%) naive SE 0.0034 block256 SE 0.0037 -> z 8.46; mean|d| 0.1998
+c1024 845d108ab1787b85 n 9215 mean dNLL +0.0291 (PPL +2.957%) naive SE 0.0034 block256 SE 0.0031 -> z 9.29; mean|d| 0.2001
+# short-set (first 1,023 targets) of each
+sw-depth-c64 1023 short-like PPL +2.404% mean|d| 0.1711
+sw-depth-c128 1023 short-like PPL +2.546% mean|d| 0.1801
+sw-depth-c192 1023 short-like PPL +2.031% mean|d| 0.1756
+sw-depth-c256 1023 short-like PPL +2.168% mean|d| 0.1733
+sw-depth-c384 1023 short-like PPL +3.152% mean|d| 0.1738
+sw-depth-c512 1023 short-like PPL +3.152% mean|d| 0.1738
+sw-depth-c768 1023 short-like PPL +2.599% mean|d| 0.1766
+sw-depth-c1024 1023 short-like PPL +1.755% mean|d| 0.1756
+reference-q38-27b-nvfp4-depth.jsonl 1023 short-like PPL +2.772% mean|d| 0.1797
+reference-q38-27b-nvfp4-depth-b256.jsonl 1023 short-like PPL +4.047% mean|d| 0.1850

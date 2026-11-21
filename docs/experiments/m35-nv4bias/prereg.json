@@ -1,0 +1,9 @@
+{
+ "format": "llmp-nv4bias-prereg/1",
+ "name": "nv4bias: NVFP4 chunk-size PPL bias diagnosis; one-pass FP4 input quantization (GLU folded)",
+ "written": "2026-11-21, after the chunk sweep (diagnosis) and before any speed screen of the one-pass kernel",
+ "base": "main f189cab3",
+ "quality": "F10a's prereg, bounds files and gate unchanged (docs/experiments/m35-f10a); a speed change must leave every dump bit-identical to main's at chunks 512 and 64 (same kernels' bits, Fp4GemmTest), else it is re-gated under F10a's bounds",
+ "operator_screen": "llmp_decode_templates --case fp4_fused --only qwen27.down / llama70.down, spark, spark-job --gpu, the harness's 7 ABBA batches of 64 launches a cell, rows 64-8192; outputs must be equal (rel RMS 0). A form is declared from the smallest row count from which it is >= 1.05x the separate operations with disjoint ranges at every larger measured count on both shapes; otherwise it stays undeclared",
+ "end_to_end": "Qwen3.8-27B NVFP4 8K prefill and C1/C2/C4 (m35-nv4p speed.sh harness), 3 rounds alternated new/main, page cache dropped per arm, --gpu: prefill >= 1.05x with disjoint ranges (AGENTS.md rule 11 speed-only feature; or the paper-cut rule: the operator >= 1.05x and no end-to-end cell regressing), every decode cell's new median >= main's minimum less main's range"
+}

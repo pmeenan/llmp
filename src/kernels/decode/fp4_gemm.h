@@ -91,6 +91,14 @@ struct RowsLayout {
 // error code (0: queued).
 int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
              const float* tensor_scale, void* codes, void* scales, float* out, void* stream);
+// The k from which and to which Quantize and GluQuantize read their input
+// in one pass (fp4_quant.cu QuantizeRowsOnePass, slice nv4bias): measured
+// faster than the two-pass kernel at K 17,408 and 28,672 and slower at K
+// 5,120 to 8,192 (0.80x to 0.93x from 128 rows; docs/experiments/
+// m35-nv4bias), so the two-pass kernel keeps every other k; the declared
+// forms' policy (implementations.cc) keys on the range.
+inline constexpr std::uint32_t kOnePassMinK = 16384;
+inline constexpr std::uint32_t kOnePassMaxK = 32768;
 // Quantize of x = glu(gate, up), each value GGML's CUDA GLU's (fp8_gemm.h
 // GluQuantize's forms, compiled as GGML compiles them) and never stored.
 int GluQuantize(fp8::GluForm form, float limit, float alpha, const float* gate,

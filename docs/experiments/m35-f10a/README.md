@@ -45,7 +45,9 @@ hard 27 / 335, PPL -0.78 / -0.68 points (vLLM's pairwise: 0.160 / 0.202, 28 / 39
 +0.12 / +0.06 (vLLM 0.055 / 0.067, 1 / 12, 0.69 / 0.09). The NVFP4 PPL, however, moves 0.7 points with the chunk, four
 times vLLM's: n512 is the farther geometry on both sets and n64 is inside the bound. A lead for the open item (not
 diagnosed here): n512 takes the large-M NVFP4 paths (the CUTLASS FP4 GEMM and, from 512 rows, the fused residual, NV4P) where
-n64 takes the self-quantizing form; the PPL bias would then be the activation quantization of one of them.
+n64 takes the self-quantizing form; the PPL bias would then be the activation quantization of one of them. *Follow-up (nv4bias, [report](../m35-nv4bias/README.md)):*
+not so; across eight chunk sizes native's PPL scatters without a step at any path threshold, and n512 is one draw of
+that geometry noise (a bound narrower than the noise, not a native defect).
 
 ## Speed (3 rounds, arms alternated, page cache dropped per arm, `--gpu`; native / reference, medians)
 

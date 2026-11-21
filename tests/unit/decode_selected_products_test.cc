@@ -300,13 +300,13 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // prefill GEMM and its fused GLU and residual forms where the build has it
   // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1); + 8 the NVFP4
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
-  // FP4 input); + 3 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
-  // prepared; the GLU form is built, not declared).
+  // FP4 input); + 4 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
+  // prepared; nv4bias: the GLU form).
   ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 3 +
                                         4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0) +
-                                        (de::fp4::Available() ? 3 : 0));
+                                        (de::fp4::Available() ? 4 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
-  EXPECT_FALSE((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"));
+  EXPECT_EQ((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.prepared_fp4_gemm.nvfp4.scale_atoms"),
             de::fp4::Available());
@@ -348,10 +348,10 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // Four decoders' vector, vector_glu, matrix and matrix_fma, two mixed GLUs,
   // the GGML-blocks dequant GEMM (Q35PF),
   // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
-  // input), and the declared-W4A4 GEMM's plain, residual and prepared
-  // forms over scale atoms (NV4P; the GLU form is not declared), where the build has it.
+  // input), and the declared-W4A4 GEMM's plain, residual, prepared and GLU
+  // forms over scale atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 1U + 8U + (de::fp4::Available() ? 3U : 0U));
+            4U * 4U + 2U + 1U + 8U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 

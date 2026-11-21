@@ -284,12 +284,9 @@ bool BitEqual(const std::vector<float>& a, const std::vector<float>& b) {
 
 TEST_F(Fp4GemmTest, DeclaredForSm121Only) {
   const auto all = decode::Implementations();
-  // The GLU form is built, not declared (kFp4AddMinRows: slower from 256 rows).
-  EXPECT_EQ(std::ranges::count(all, "llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms",
-                               &llmp::execution::Implementation::name),
-            0);
   for (const std::string_view name :
        {"llmp.decode.fp4_gemm.nvfp4.scale_atoms", "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms",
+        "llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms",
         "llmp.decode.prepare_fp4_rows.nvfp4.scale_atoms",
         "llmp.decode.prepared_fp4_gemm.nvfp4.scale_atoms"}) {
     SCOPED_TRACE(name);
@@ -302,6 +299,8 @@ TEST_F(Fp4GemmTest, DeclaredForSm121Only) {
     EXPECT_FALSE(c.row_invariant);
     if (name.find("add") != std::string_view::npos)
       EXPECT_EQ(c.shape.min_rows, decode::kFp4AddMinRows);
+    if (name.find("glu") != std::string_view::npos)
+      EXPECT_EQ(c.shape.min_rows, decode::kFp4GluMinRows);
     const auto arch = static_cast<std::uint32_t>(Arch());
     EXPECT_EQ(arch >= c.device.min_arch && arch <= c.device.max_arch, arch == 121U)
         << "admits sm_" << arch;
@@ -309,8 +308,10 @@ TEST_F(Fp4GemmTest, DeclaredForSm121Only) {
 }
 
 // The forms that quantize their own input give way to llmp.nvfp4.gemm.cutlass
-// at an input row of 16,384 or more from 256 rows (the operator screen's
-// long-K losses).
+// at an input row of 16,384 or more where the operator screens measured them
+// slower: the plain form from 256 to 511 rows (nv4bias) and from 256 rows
+// past fp4::kOnePassMaxK, the residual form from 256 rows (NV4P; unmeasured
+// at long K since); the GLU form only past fp4::kOnePassMaxK.
 bool Accepts(std::string_view name, std::uint64_t k, std::uint64_t rows) {
   const auto all = decode::Implementations();
 
@@ -346,7 +347,20 @@ TEST_F(Fp4GemmTest, LongInputsFromRowsGiveWayToTheGgmlGemm) {
   EXPECT_TRUE(accepts(kPlain, 8192, 8192));
   EXPECT_TRUE(accepts(kPlain, 17408, 255));
   EXPECT_FALSE(accepts(kPlain, 17408, 256));
-  EXPECT_FALSE(accepts(kPlain, 28672, 8192));
+  EXPECT_FALSE(accepts(kPlain, 17408, 511));
+  EXPECT_TRUE(accepts(kPlain, 17408, 512));
+  EXPECT_TRUE(accepts(kPlain, 28672, 8192));
+  // Past fp4::kOnePassMaxK the two-pass quantization: the whole rule again,
+  // and no GLU form (measured only over the one-pass quantization).
+  EXPECT_TRUE(accepts(kPlain, 32768, 8192));
+  EXPECT_FALSE(accepts(kPlain, 32832, 8192));
+  EXPECT_TRUE(accepts(kPlain, 36864, 255));
+  constexpr std::string_view kGlu = "llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms";
+  EXPECT_TRUE(accepts(kGlu, 17408, 256));
+  EXPECT_TRUE(accepts(kGlu, 16384, 128));
+  EXPECT_FALSE(accepts(kGlu, 16320, 8192));  // the two-pass quantization's K
+  EXPECT_TRUE(accepts(kGlu, 32768, 8192));
+  EXPECT_FALSE(accepts(kGlu, 32832, 512));
   // The residual form gives way alike (it declares from kFp4AddMinRows rows).
   constexpr std::string_view kAdd = "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms";
   EXPECT_TRUE(accepts(kAdd, 8192, 8192));
@@ -355,15 +369,18 @@ TEST_F(Fp4GemmTest, LongInputsFromRowsGiveWayToTheGgmlGemm) {
 }
 
 // The exact boundary: K 16,320 (the largest multiple of 64 below 16,384) is
-// the FP4 GEMM's, 16,384 is handed off, for both forms from 256 rows.
+// the FP4 GEMM's, 16,384 is handed off (the plain form from 256 to 511 rows,
+// the residual form from 256).
 TEST_F(Fp4GemmTest, LongKBoundaryIsSixteenThousandThreeHundredEightyFour) {
   if (!fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
   for (const std::string_view name :
        {"llmp.decode.fp4_gemm.nvfp4.scale_atoms", "llmp.decode.fp4_gemm_add.nvfp4.scale_atoms"}) {
     SCOPED_TRACE(name);
-    EXPECT_TRUE(Accepts(name, 16320, 8192));
-    EXPECT_FALSE(Accepts(name, 16384, 8192));
+    EXPECT_TRUE(Accepts(name, 16320, 300));
+    EXPECT_FALSE(Accepts(name, 16384, 300));
   }
+  EXPECT_FALSE(Accepts("llmp.decode.fp4_gemm_add.nvfp4.scale_atoms", 16384, 8192));
+  EXPECT_TRUE(Accepts("llmp.decode.fp4_gemm.nvfp4.scale_atoms", 16384, 8192));
   constexpr std::string_view kPlain = "llmp.decode.fp4_gemm.nvfp4.scale_atoms";
   EXPECT_TRUE(Accepts(kPlain, 16320, 256));
   EXPECT_FALSE(Accepts(kPlain, 16384, 256));
@@ -373,8 +390,11 @@ TEST_F(Fp4GemmTest, LongKBoundaryIsSixteenThousandThreeHundredEightyFour) {
 struct Case {
   std::uint64_t k, n, rows, x_stride;
 };
-constexpr std::array kCases = {Case{1024, 512, 33, 1024}, Case{5120, 1024, 300, 5184},
-                               Case{17408, 768, 129, 17408}, Case{256, 128, 4097, 256}};
+// K covers the two-pass quantization below 16,384 and past 32,768 and the
+// one-pass kernel between (fp4_quant.cu).
+constexpr std::array kCases = {Case{1024, 512, 33, 1024},   Case{5120, 1024, 300, 5184},
+                               Case{12288, 256, 65, 12288}, Case{17408, 768, 129, 17408},
+                               Case{36864, 128, 7, 36864},  Case{256, 128, 4097, 256}};
 
 TEST_F(Fp4GemmTest, PlainResidualAndPreparedAreTheGgmlGemm) {
   if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
@@ -460,7 +480,8 @@ TEST_F(Fp4GemmTest, ResidualAliasingTheOutputIsRefused) {
 TEST_F(Fp4GemmTest, GluFormIsGgmlGluThenTheGemm) {
   if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
   std::mt19937 rng(53);
-  for (const Case cs : {Case{1024, 256, 37, 1024}, Case{17408, 512, 130, 17408}}) {
+  for (const Case cs : {Case{1024, 256, 37, 1024}, Case{12288, 128, 9, 12288},
+                        Case{17408, 512, 130, 17408}, Case{36864, 128, 5, 36864}}) {
     const DeviceWeight w = Weight(cs.k, cs.n, 1, rng);
     const std::size_t xn = cs.k * cs.rows, yn = cs.n * cs.rows;
     const float* gate = Upload(Values(xn, rng));

@@ -1947,6 +1947,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         n512-versus-n64 PPL bias (activation quantization of the large-M FP4 paths); FP8 prefill 0.883 to 0.909
         (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill (GLU F32 round trip
         0.47 s, quantization 0.32 s) and C4; MLX prefill and decode (no census yet).
+        Open: a ruling or pre-registered fresh-row/larger-corpus re-gate for the EXL3 PPL margins; the NVFP4
+        PPL rule (see nv4bias); FP8 prefill 0.883 to 0.909
+        (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill and C4; MLX prefill
+        and decode (no census yet).
+        *nv4bias (2026-11-21, [report](experiments/m35-nv4bias/README.md)):* the NVFP4 n512/n64 PPL gap is no
+        defect: eight chunk sizes scatter +2.96% to +3.67% (depth) with no step at any path threshold (1,024 rows,
+        every large-M path, is the closest; 384 and 512 rows give byte-identical dumps), mean 3.25% against vLLM's
+        3.27%/3.24%, and vLLM's own short-set PPL spans +2.23% to +4.05%; the PPL bound (vLLM's spread from two
+        bit-identical geometries plus one) is narrower than either engine's geometry noise, so NVFP4 quality needs a
+        pre-registered ruling on the rule (e.g. a multi-geometry native mean), not a kernel fix; F10a's verdict
+        stands. Speed: the one-pass long-K FP4 quantization and the GLU form (from 128 rows) make 8K prefill 1.114x
+        main (about 0.66 of vLLM), bits unchanged; C4 0.87 open.
         *Q35-C7 (2026-11-18, [report](experiments/m35-q35c7/README.md)):* ExLlamaV3's own census
         at C4 (spark-b): its products match native's on 4.0 (61.9 against 62.2 ms a step) and its
         GDN recurrence takes 1.7 ms against native's 4.4 because it stores the state in FP16

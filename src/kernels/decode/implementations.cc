@@ -295,19 +295,46 @@ bool AcceptsFp8Gemm(const execution::CapabilityQuery& q) {
 }
 // NV4P: the forms that quantize their own input (fp4_gemm, fp4_gemm_add) give
 // way to llmp.nvfp4.gemm.cutlass, the same GEMM over the same bits, at a long
-// input row from kFp4LongKRows rows: there its input quantization measured
-// slower than that GEMM's (fp4_quant.cu; operator screen, docs/experiments/
-// m35-nv4p: plain 0.91-0.97x at K 17,408 and 28,672 from 256 to 8,192 rows,
-// ties or wins at K 5,120 to 8,192 at every row and below 256 rows at every
-// K). By the input's length and rows only; the prepared form (one
-// quantization for sibling products) is not limited.
+// input row from kFp4LongKRows rows, where their input quantization measured
+// slower than that GEMM's (docs/experiments/m35-nv4p: plain 0.91-0.97x at K
+// 17,408 and 28,672 from 256 to 8,192 rows). Since the quantization reads
+// each value once (fp4_quant.cu QuantizeRowsOnePass, slice nv4bias) the plain
+// form runs 1.08x to 1.22x that GEMM from 512 rows on both measured long-K
+// shapes (ranges disjoint) and still loses at 256 on K 17,408 (0.989x), so
+// it gives way only from kFp4LongKRows to kFp4LongKUntil
+// (docs/experiments/m35-nv4bias), and from kFp4LongKRows past
+// fp4::kOnePassMaxK (the two-pass quantization NV4P measured). The residual
+// form keeps the whole rule (unmeasured at long K without a GLU); the GLU
+// form (AcceptsFp4GluGemm) is measured faster at every row from
+// kFp4GluMinRows over the one-pass quantization's K (fp4::kOnePassMinK to
+// kOnePassMaxK) and is not declared at any other K; the prepared form
+// (one quantization for sibling products) is not limited. By the input's
+// length and rows only.
 constexpr std::uint64_t kFp4LongK = 16384;
 constexpr std::uint64_t kFp4LongKRows = 256;
+constexpr std::uint64_t kFp4LongKUntil = 512;
+std::uint64_t Fp4QueryK(const execution::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  return w != nullptr && w->ne[0] != 0 ? w->ne[0] : q.k;
+}
 bool AcceptsFp4Gemm(const execution::CapabilityQuery& q) {
   if (!AcceptsDeclaredGemm<&AcceptsFp4Plain>(q)) return false;
-  const auto* w = Operand(q, 0);
-  const std::uint64_t k = w != nullptr && w->ne[0] != 0 ? w->ne[0] : q.k;
-  return !(k >= kFp4LongK && q.rows >= kFp4LongKRows);
+  // Past fp4::kOnePassMaxK the quantization is the two-pass kernel the
+  // NV4P screen measured slower from kFp4LongKRows: the whole rule there.
+  const std::uint64_t k = Fp4QueryK(q);
+  return !(k >= kFp4LongK && q.rows >= kFp4LongKRows &&
+           (q.rows < kFp4LongKUntil || k > fp4::kOnePassMaxK));
+}
+bool AcceptsFp4GemmAdd(const execution::CapabilityQuery& q) {
+  if (!AcceptsDeclaredGemm<&AcceptsFp4Plain>(q)) return false;
+  return !(Fp4QueryK(q) >= kFp4LongK && q.rows >= kFp4LongKRows);
+}
+bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
+  // Measured only over the one-pass quantization; the two-pass GLU form ran
+  // 0.87x to 0.99x the separate operations (NV4P).
+  const std::uint64_t k = Fp4QueryK(q);
+  return AcceptsDeclaredGemm<&AcceptsFp4Plain>(q) && k >= fp4::kOnePassMinK &&
+         k <= fp4::kOnePassMaxK;
 }
 bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
   if (!AcceptsProduct(q)) return false;
@@ -786,8 +813,9 @@ Declared Declare(const Bound& b) {
                   "warp an output row over each expert's pairs with F32 inputs "
                   "(GroupedVectorKernel), else the tiles, so not row-invariant",
                   GroupedVectorRows(b.gate, 2048))
-            : std::string("; the tensor-core form by the device's measured table at this row "
-                          "count (affine_tiles.h), so not row-invariant");
+            : std::string(
+                  "; the tensor-core form by the device's measured table at this row "
+                  "count (affine_tiles.h), so not row-invariant");
   }
   if (b.w4a8) {
     d.variant += *b.w4a8 == W4A8Input::kInt8
@@ -889,10 +917,6 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kPreparedFp8Gemm) &&
             (id != DecoderId::kFp8ScaledSplit || !fp8::Available()))
           continue;
-        // NV4P: the GLU form is built and bit-checked, not declared: slower
-        // than the separate GLU and GEMM from 256 rows up (kFp4AddMinRows,
-        // products.h), so no row count selects it.
-        if (static_cast<Template>(j) == Template::kFp4GluGemm) continue;
         // Q35FUSE: the fused grouped GLU, declared for the screened decoder
         // only (AcceptsGroupedGlu: GroupedGluScreened); RunGroupedGlu takes
         // any MMA decoder but act-order for a screen to declare it.
@@ -916,8 +940,7 @@ const std::vector<Declared>& Table() {
         if ((DecoderEncoding(id) == Encoding::kAffine &&
              (static_cast<Template>(j) == Template::kVector ||
               static_cast<Template>(j) == Template::kVectorGlu)) ||
-            (static_cast<Template>(j) == Template::kGrouped &&
-             GroupedVectorRows(id, 2048) != 0))
+            (static_cast<Template>(j) == Template::kGrouped && GroupedVectorRows(id, 2048) != 0))
           t.push_back(
               Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id, .by_rows = true}));
       }
@@ -1078,22 +1101,24 @@ Implementation Declaration(const Declared& d) {
       // arithmetic of llmp.nvfp4.gemm.cutlass (which it outranks), from that
       // GEMM's measured band (AcceptsFp4Plain); the residual form, bit-equal to
       // the separate GEMM and add, from kFp4AddMinRows (measured, products.h,
-      // docs/experiments/m35-nv4p operator screen); prepare and prepared split the plain form at
-      // its quantization, so that the products of one input share one.
-      // CUTLASS's tile does not depend on the rows, but its swizzle does
-      // past 4,096 rows: not row-invariant (verify plans keep the vector
-      // kernels). sm_121a's FP4 MMA only.
+      // docs/experiments/m35-nv4p operator screen); the GLU form (with or
+      // without the residual) from kFp4GluMinRows (nv4bias); prepare and prepared split the plain
+      // form at its quantization, so that the products of one input share one. CUTLASS's tile does
+      // not depend on the rows, but its swizzle does past 4,096 rows: not row-invariant (verify
+      // plans keep the vector kernels). sm_121a's FP4 MMA only.
       switch (d.bound.tmpl) {
         case Template::kFp4Gemm:
           c.op = ir::Primitive(ir::Op::kMatMul);
           c.accepts = &AcceptsFp4Gemm;
           break;
         case Template::kFp4GluGemm:
+          c.op = operation = ir::Fused(ir::FusedKind::kGluMatMul);
+          c.accepts = &AcceptsFp4GluGemm;
+          c.shape.min_rows = kFp4GluMinRows;
+          break;
         case Template::kFp4GemmAdd:
-          c.op = operation = d.bound.tmpl == Template::kFp4GluGemm
-                                 ? ir::Fused(ir::FusedKind::kGluMatMul)
-                                 : ir::Fused(ir::FusedKind::kMatMulAdd);
-          c.accepts = &AcceptsFp4Gemm;
+          c.op = operation = ir::Fused(ir::FusedKind::kMatMulAdd);
+          c.accepts = &AcceptsFp4GemmAdd;
           c.shape.min_rows = kFp4AddMinRows;
           break;
         case Template::kPrepareFp4Rows:
