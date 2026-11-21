@@ -19,7 +19,9 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -53,6 +55,7 @@
 #include "spec/mappings/rules.h"
 #include "spec/stage_recipe.h"
 #include "spec_fixtures.h"
+#include "state_layouts.h"
 
 namespace llmp::spec {
 namespace {
@@ -584,6 +587,214 @@ TEST(MappingTest, SourceIntervalsDeriveAndValidateExplicitLayerSchedules) {
   values.pop_back();
   values.back().value = std::int64_t{0};
   EXPECT_FALSE(Synthesize(mapping, test_support::Gemma2Source(), values));
+}
+
+// A looped stage (D-141): stored layers [6, 12) of a 26-layer checkpoint
+// run three passes, 38 visits. Each visit is a stage layer with its own
+// state that binds its stored layer's tensors, the same tensors every pass.
+TEST(MappingTest, LayerScheduleUnrollsLoopedLayersOverSharedWeights) {
+  auto mapping = mappings::Gemma2Mapping();
+  mapping.schedule = {.loop_start_key = "loop.core_start",
+                      .loop_end_key = "loop.core_end",
+                      .passes_key = "loop.num_passes"};
+  ASSERT_TRUE(ValidateMapping(mapping));
+  const auto source = test_support::Gemma2Source();
+  auto values = *fam::Gemma2Values(fam::Gemma2_2B());
+  auto flat = Synthesize(mapping, source, values);
+  ASSERT_TRUE(flat) << flat.error();  // no loop keys: the identity schedule
+  const auto& stored = flat->stages.front().layers;
+  ASSERT_EQ(stored.size(), 26U);
+  auto looped_values = values;
+  looped_values.push_back({"gemma2.loop.core_start", std::int64_t{6}});
+  looped_values.push_back({"gemma2.loop.core_end", std::int64_t{12}});
+  looped_values.push_back({"gemma2.loop.num_passes", std::int64_t{3}});
+  auto looped = Synthesize(mapping, source, looped_values);
+  ASSERT_TRUE(looped) << looped.error();
+  const auto& visits = looped->stages.front().layers;
+  ASSERT_EQ(visits.size(), 26U + 2U * 6U);
+  std::vector<std::uint32_t> layer_of;
+  for (std::uint32_t l = 0; l < 6; ++l) layer_of.push_back(l);
+  for (int pass = 0; pass < 3; ++pass)
+    for (std::uint32_t l = 6; l < 12; ++l) layer_of.push_back(l);
+  for (std::uint32_t l = 12; l < 26; ++l) layer_of.push_back(l);
+  ASSERT_EQ(layer_of.size(), visits.size());
+  // Every visit is its stored layer: the same components, parameters and
+  // tensors (weights bound once: a binding names a tensor, not a visit).
+  for (std::size_t v = 0; v < visits.size(); ++v) EXPECT_EQ(visits[v], stored[layer_of[v]]) << v;
+  // The tensors are the checkpoint's, each bound at least once.
+  ASSERT_TRUE(components::ValidateSpec(*looped, source.tensors));
+  // The state is per visit: each stage layer its own K and V.
+  const auto flat_layout = test_support::StageLayoutUniform(*flat, 0, 4096, 16, 256);
+  const auto layout = test_support::StageLayoutUniform(*looped, 0, 4096, 16, 256);
+  ASSERT_TRUE(flat_layout && layout);
+  std::vector<std::size_t> per_visit(visits.size(), 0);
+  std::set<std::pair<std::uint64_t, std::uint64_t>> ranges;
+  for (const auto& item : layout->items) {
+    ASSERT_LT(item.layer, visits.size());
+    ++per_visit[item.layer];
+    EXPECT_TRUE(ranges.emplace(item.offset, item.bytes).second) << "visits share state bytes";
+  }
+  for (std::size_t v = 0; v < visits.size(); ++v) EXPECT_EQ(per_visit[v], 2U) << v;
+  EXPECT_EQ(layout->items.size(), flat_layout->items.size() + 2U * 6U * 2U);
+
+  // The general form: a list of each visit's stored layer.
+  auto listed = mapping;
+  listed.schedule = {.visits_key = "loop.visits"};
+  ASSERT_TRUE(ValidateMapping(listed));
+  auto listed_values = values;
+  std::vector<std::int64_t> list(layer_of.begin(), layer_of.end());
+  listed_values.push_back({"gemma2.loop.visits", list});
+  auto by_list = Synthesize(listed, source, listed_values);
+  ASSERT_TRUE(by_list) << by_list.error();
+  EXPECT_EQ(by_list->stages.front().layers, visits);
+}
+
+// The pass and visit as data: a slot only from a later pass (a looped
+// layer's message gate), and a parameter that is the visit's pass.
+TEST(MappingTest, LayerSchedulePassesGateSlotsAndParameters) {
+  auto base = mappings::Gemma2Mapping();
+  std::vector<SlotRule> slots(base.slots.begin(), base.slots.end());
+  slots.push_back({.slot = "message", .site = Site::kLayer, .kind = "norm.rms", .from_pass = 1});
+  std::vector<TensorRule> tensors(base.tensors.begin(), base.tensors.end());
+  tensors.push_back(
+      {.pattern = "blk.{layer}.message_norm.weight", .slot = "message", .role = "weight"});
+  std::vector<ParamRule> params(base.params.begin(), base.params.end());
+  params.push_back({.slot = "message",
+                    .param = "pass",
+                    .transform = Transform::kIndex,
+                    .value = {.text = "pass"}});
+  params.push_back({.slot = "message",
+                    .param = "visit",
+                    .transform = Transform::kIndex,
+                    .value = {.text = "visit"}});
+  params.push_back({.slot = "message",
+                    .param = "stored",
+                    .transform = Transform::kIndex,
+                    .value = {.text = "layer"}});
+  params.push_back({.slot = "message",
+                    .param = "passes",
+                    .transform = Transform::kIndex,
+                    .value = {.text = "passes"}});
+  auto mapping = base;
+  mapping.slots = slots;
+  mapping.tensors = tensors;
+  mapping.params = params;
+  mapping.schedule = {.loop_start_key = "loop.core_start",
+                      .loop_end_key = "loop.core_end",
+                      .passes_key = "loop.num_passes"};
+  ASSERT_TRUE(ValidateMapping(mapping)) << ValidateMapping(mapping).error();
+  auto source = test_support::Gemma2Source();
+  const auto norm =
+      std::ranges::find(source.tensors, "blk.0.attn_norm.weight", &SourceTensor::name);
+  ASSERT_NE(norm, source.tensors.end());
+  const auto format = norm->format;
+  for (std::uint32_t l = 6; l < 12; ++l)
+    source.tensors.push_back(
+        {.name = std::format("blk.{}.message_norm.weight", l), .format = format});
+  auto values = *fam::Gemma2Values(fam::Gemma2_2B());
+  values.push_back({"gemma2.loop.core_start", std::int64_t{6}});
+  values.push_back({"gemma2.loop.core_end", std::int64_t{12}});
+  values.push_back({"gemma2.loop.num_passes", std::int64_t{3}});
+  auto model = Synthesize(mapping, source, values);
+  ASSERT_TRUE(model) << model.error();
+  const auto& layers = model->stages.front().layers;
+  ASSERT_EQ(layers.size(), 38U);
+  for (std::uint32_t v = 0; v < layers.size(); ++v) {
+    const auto message = std::ranges::find_if(layers[v].components, [](const ComponentRef& c) {
+      return c.weights.size() == 1 && c.weights[0].tensor.ends_with(".message_norm.weight");
+    });
+    const bool looped = v >= 6 && v < 24;
+    const std::int64_t pass = looped ? (v - 6) / 6 : 0;
+    ASSERT_EQ(message != layers[v].components.end(), pass >= 1) << v;
+    if (pass == 0) continue;
+    const std::int64_t stored = 6 + (v - 6) % 6;
+    EXPECT_EQ(std::get<std::int64_t>(message->Find("pass")->value), pass);
+    EXPECT_EQ(std::get<std::int64_t>(message->Find("visit")->value), std::int64_t{v});
+    EXPECT_EQ(std::get<std::int64_t>(message->Find("stored")->value), stored);
+    EXPECT_EQ(std::get<std::int64_t>(message->Find("passes")->value), 3);
+    ASSERT_EQ(message->weights.size(), 1U);
+    EXPECT_EQ(message->weights[0].tensor, std::format("blk.{}.message_norm.weight", stored));
+  }
+  // A later pass's tensor at a stored layer outside the loop has no visit
+  // that reads it: refused, not dropped.
+  auto stray = source;
+  stray.tensors.push_back({.name = "blk.2.message_norm.weight", .format = format});
+  EXPECT_FALSE(Synthesize(mapping, stray, values));
+  // A pass or an index needs a schedule, a layer slot and an index name.
+  auto unscheduled = mapping;
+  unscheduled.schedule = {};
+  EXPECT_FALSE(ValidateMapping(unscheduled));
+  auto bad_index = params;
+  bad_index.back().value.text = "token";
+  auto bad = mapping;
+  bad.params = bad_index;
+  EXPECT_FALSE(ValidateMapping(bad));
+  bad_index.back() = {.slot = "embedding",
+                      .param = "pass",
+                      .transform = Transform::kIndex,
+                      .value = {.text = "pass"}};
+  bad.params = bad_index;
+  EXPECT_FALSE(ValidateMapping(bad));
+}
+
+// A schedule that is not one: refused at the mapping or the source.
+TEST(MappingTest, InconsistentLayerSchedulesAreRefused) {
+  auto mapping = mappings::Gemma2Mapping();
+  mapping.schedule = {.loop_start_key = "loop.core_start",
+                      .loop_end_key = "loop.core_end",
+                      .passes_key = "loop.num_passes",
+                      .visits_key = "loop.visits"};
+  ASSERT_TRUE(ValidateMapping(mapping));
+  // A loop without all its keys, or a key twice, or the layer count's.
+  auto partial = mapping;
+  partial.schedule.passes_key = {};
+  EXPECT_FALSE(ValidateMapping(partial));
+  auto twice = mapping;
+  twice.schedule.loop_end_key = "loop.core_start";
+  EXPECT_FALSE(ValidateMapping(twice));
+  auto count = mapping;
+  count.schedule.visits_key = mapping.layer_count_key;
+  EXPECT_FALSE(ValidateMapping(count));
+
+  const auto source = test_support::Gemma2Source();
+  const auto values = *fam::Gemma2Values(fam::Gemma2_2B());
+  const auto with = [&](std::vector<SourceValue> extra) {
+    auto v = values;
+    for (auto& e : extra) {
+      e.key = std::format("gemma2.{}", e.key);
+      v.push_back(std::move(e));
+    }
+    return Synthesize(mapping, source, v);
+  };
+  const auto loop = [](std::int64_t start, std::int64_t end, std::int64_t passes) {
+    return std::vector<SourceValue>{
+        {"loop.core_start", start}, {"loop.core_end", end}, {"loop.num_passes", passes}};
+  };
+  EXPECT_TRUE(with(loop(6, 12, 3)));
+  EXPECT_TRUE(with(loop(0, 26, 1)));     // one pass: the identity
+  EXPECT_FALSE(with(loop(12, 6, 3)));    // ends before it starts
+  EXPECT_FALSE(with(loop(6, 6, 3)));     // no layer
+  EXPECT_FALSE(with(loop(6, 27, 3)));    // past the stored layers
+  EXPECT_FALSE(with(loop(-1, 12, 3)));   // before them
+  EXPECT_FALSE(with(loop(6, 12, 0)));    // no pass
+  EXPECT_FALSE(with(loop(0, 26, 200)));  // past kMaxLayers visits
+  EXPECT_FALSE(with({{"loop.core_start", std::int64_t{6}}, {"loop.num_passes", std::int64_t{3}}}));
+  EXPECT_FALSE(with({{"loop.core_start", 6.0},
+                     {"loop.core_end", std::int64_t{12}},
+                     {"loop.num_passes", std::int64_t{3}}}));  // not an integer
+  std::vector<std::int64_t> all(26);
+  std::iota(all.begin(), all.end(), 0);
+  EXPECT_TRUE(with({{"loop.visits", all}}));
+  auto unvisited = all;
+  unvisited.erase(unvisited.begin() + 4);
+  EXPECT_FALSE(with({{"loop.visits", unvisited}}));  // stored layer 4 read by nothing
+  auto past = all;
+  past.push_back(26);
+  EXPECT_FALSE(with({{"loop.visits", past}}));
+  EXPECT_FALSE(with({{"loop.visits", std::vector<std::int64_t>{}}}));
+  auto both = loop(6, 12, 3);
+  both.push_back({"loop.visits", all});
+  EXPECT_FALSE(with(both));  // a list beside a loop
 }
 
 TEST(MappingTest, ExplicitFlagsSupplyTheScheduleWhenIntervalIsAbsent) {

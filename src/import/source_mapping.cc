@@ -121,6 +121,10 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
   if (matches(m.layer_count_key)) add(kInteger);
   if (matches(m.source_layers_key)) add(kInteger);
   if (matches(m.trailing_layers_key)) add(kInteger);
+  if (matches(m.schedule.loop_start_key) || matches(m.schedule.loop_end_key) ||
+      matches(m.schedule.passes_key))
+    add(kInteger);
+  if (matches(m.schedule.visits_key)) add(kIntegers);
   if (matches(m.context_key)) add(kInteger);
   if (matches(m.softcap_key)) add(kInteger | kReal);
   if (matches(m.layer_type_key)) add(kIntegers | kText);
@@ -194,7 +198,9 @@ bool NullMeansAbsent(const spec::Mapping& m, std::string_view key, bool allow_un
   };
   if ((m.draft && (matches(m.draft->depth_key) || matches(m.draft->fill_key))) ||
       matches(m.context_key) || matches(m.layer_type_key) || matches(m.layer_type_interval_key) ||
-      matches(m.layer_flags_key))
+      matches(m.layer_flags_key) || matches(m.schedule.loop_start_key) ||
+      matches(m.schedule.loop_end_key) || matches(m.schedule.passes_key) ||
+      matches(m.schedule.visits_key))
     return false;
   const auto overlap = [](std::string_view a, std::string_view b) {
     return a.empty() || b.empty() ||
@@ -451,10 +457,18 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       (!m.trailing_layers_key.empty() &&
        !spec::IsSourceKey(spec::CanonicalKey(m, m.trailing_layers_key))))
     return Invalid();
+  // A layer schedule (D-141) is extended vocabulary, of source keys.
+  for (const std::string_view k : {m.schedule.loop_start_key, m.schedule.loop_end_key,
+                                   m.schedule.passes_key, m.schedule.visits_key})
+    if (!k.empty() && (!table.extended_components || !spec::IsSourceKey(spec::CanonicalKey(m, k))))
+      return Invalid();
+  for (const auto& p : m.params)
+    if (!table.extended_components && p.transform == spec::Transform::kIndex) return Invalid();
   for (const auto& slot : m.slots)
     if (!table.extended_components &&
-        (!slot.count_key.empty() || slot.per_layer || !slot.layers_key.empty() ||
-         slot.site == spec::Site::kSide || slot.site == spec::Site::kMixing))
+        (slot.from_pass != 0 || !slot.count_key.empty() || slot.per_layer ||
+         !slot.layers_key.empty() || slot.site == spec::Site::kSide ||
+         slot.site == spec::Site::kMixing))
       return Invalid();
   for (const auto& p : m.params)
     if ((p.per_layer && p.type != spec::ValueType::kInt &&
@@ -593,6 +607,9 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         (!m.trailing_layers_key.empty() && matches_aux(m.trailing_layers_key)) ||
         (!m.layer_flags_key.empty() && matches_aux(m.layer_flags_key)))
       return Invalid();
+    for (const std::string_view k : {m.schedule.loop_start_key, m.schedule.loop_end_key,
+                                     m.schedule.passes_key, m.schedule.visits_key})
+      if (!k.empty() && matches_aux(k)) return Invalid();
     for (const auto& rule : m.layer_values)
       if (matches_aux(rule.key) || matches_aux(rule.equals_key)) return Invalid();
     for (const auto& slot : m.slots)

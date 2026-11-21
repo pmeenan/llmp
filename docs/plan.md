@@ -1722,6 +1722,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       repeat bit-identical, cross-geometry spread mean abs dNLL ~0.12 (depth: ~110 hard of 9,215);
       speed 8K prefill 2832 tok/s plain / 2774 DSpark, C1/C2/C4 35.9/54.4/45.9 plain and
       117.6/57.9/73.4 DSpark; dumps kept on `spark-b:~/.local/share/llmp/references/m35-ink/`.
+      *INK-2 (2026-11-20, [report](experiments/m35-ink2/README.md), D-141):* the mapping layer
+      schedules layer visits (`LayerSchedule`: a loop's start/end/passes keys or a visit list;
+      `SlotRule::from_pass`; `Transform::kIndex` for `visit`/`pass`), unrolling a looped stage into
+      one stage layer a visit over shared stored tensors with per-visit state (synthetic tests; no
+      Inkling mapping until its components exist). From transformers PR #51050: the inter-pass
+      message is a same-token graph value (passes 2-3 restart from the pre-loop state), the
+      `attn_res` and cross-pass queries are per stored layer, tap 48 is the post-final-norm output.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

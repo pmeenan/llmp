@@ -39,6 +39,58 @@ one Spark and on two.
 
 ---
 
+## D-141: Architecture mappings schedule layer visits; a looped transformer unrolls into one stage layer a visit over shared stored layers  (2026-11-20, status: decided by the orchestrator for slice INK-2, owner review pending; extends D-109's mapping vocabulary and D-107's one engine of shared components)
+
+**Decision.** A mapping may declare a layer schedule (`spec::LayerSchedule`):
+the source's loop keys (first looped stored layer, the stored layer past the
+last, the passes) or a list of each visit's stored layer. Synthesis unrolls
+it: the spec's stage has one layer per visit (Inkling 2 Mini: 24 stored
+layers, layers 6-17 three times, 48 visits), each binding its stored layer's
+tensors by name. Tensor patterns, slot layer sets, layer types and per-layer
+values are read at the stored layer; `visit`, `pass` and their counts are
+indices parameters may read, and a slot may start at a later pass. No change
+to the spec or artifact schema, nor to serving: a visit is an ordinary stage
+layer, so state (`StateRef`) is per visit, weights (`WeightRef` to the named
+resource) are shared, and the catalog charges an extent once (invariant 5).
+The importer's writer keeps a tensor several visits bind in its first visit's
+layer group (two stage layers are visits of one stored layer when one's bound
+tensors include the other's), so a looped expert array keeps its unique layer
+group instead of being refused or demoted to the global group; head-ordering
+folds permute a shared output once.
+
+**Why.** D-109 makes architectures declarative mappings; before this the
+mapping layer used one layer count for source matching and stage layers, so
+a looped checkpoint's later visits read as absent from the source. The
+alternatives were worse: a loop construct in the spec or graph IR (a new
+control-flow form every planner, lowering and partitioner pass would need,
+for a fixed count known at import), a per-family synthesizer (D-107 forbids
+Inkling-only code), or duplicating tensors at import (bulk weights would
+double in the artifact and in memory, against D-008's one weight set per
+model). Unrolling keeps every existing mechanism: per-layer state and
+rollback, taps by layer (DSpark's `target_layer_ids` 5, 23, 41 and 48 are
+visit indices), and the pager's
+extent identity (INK-1's step-3 check). The list form covers any other
+fixed schedule (Nanbeige 4.2-style repeated blocks, llama.cpp PR #25994)
+without new vocabulary.
+
+**Consequences.** Validation refuses an inconsistent schedule (partial loop
+keys, empty or out-of-range loop, no pass, more than `kMaxLayers` visits, a
+list beside a loop, a stored layer no visit reads). Compiled plans and state
+grow with visits (48/24 for Inkling); the partitioner must later cut loops at
+stored-layer granularity (M4). A scheduled target supplies a drafter no
+`llmp.target.last_layer.*` facts (stage layers are visits, not the type
+pattern's layers), and a scheduled mapping may not use `kLastOfTypeBefore`
+(its result is a stored layer, not the stage layer a KV-sharing component
+reads). Serving's step builder bounds a stage at 1,024 layers
+(`kMaxStageLayers`), below the mapping's 4,096 visits: a schedule past it
+synthesizes but is refused at serving. Inter-pass data flow (Inkling's restart from the pre-loop
+stream, messages from the previous pass) is the components' and the graph's,
+not the schedule's.
+
+**Reopen if** a model needs a data-dependent loop count (the
+`TML-d24-varloop-research` sibling: per-run passes) or the unrolled plan size
+measures as a real cost; then a loop form in the IR is reconsidered.
+
 ## D-140: GPU fat binaries are compressed with `nvcc --compress-mode size`  (2026-11-17, status: accepted, slice FatbinCompress; owner, 2026-11-17: "Smaller binaries would be good if there's no runtime impact and minimal startup impact" and "we want to keep model swaps fast"; complements D-139)
 
 **Decision.** `LLMP_CUDA_COMPRESS_MODE` (cmake/toolchains/sdk.cmake) defaults to

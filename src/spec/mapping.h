@@ -131,6 +131,10 @@ struct SlotRule {
   // base (0 or 1). The primary selector always uses zero-based indices.
   std::string_view layers_alias{};
   std::uint8_t alias_index_base = 0;
+  // kLayer, under a layer schedule (LayerSchedule): present at a visit only
+  // from this pass of its stored layer on (a looped layer's message gates,
+  // which read the previous pass and so are absent from its first).
+  std::uint16_t from_pass = 0;
 };
 
 struct TensorRule {
@@ -187,6 +191,10 @@ enum class Transform : std::uint8_t {
   // layer's own type (a KV-shared layer's source: Gemma 4's
   // num_kv_shared_layers, llama.cpp's n_layer_kv_from_start).
   kLastOfTypeBefore,
+  // No key, kInt, a layer slot's: the index `value.text` names of the
+  // layer the parameter is read at (kScheduleIndices: the stored layer, the
+  // visit, its pass and their counts), a looped layer's pass as data.
+  kIndex,
 };
 
 // A rule's constant (when it has no key) or a requirement's value.
@@ -237,6 +245,36 @@ struct ParamRule {
   std::string_view when_key{};
   std::string_view when_value{};
   std::optional<std::int64_t> when_int{};
+};
+
+// The indices a layer slot's parameter may read (Transform::kIndex, the
+// value language's "layer"/"layers"): the stored layer and the stored
+// layers' count, the visit (the stage layer) and the visits' count, the
+// visit's pass (how many earlier visits read its stored layer) and its
+// stored layer's visits' count.
+inline constexpr std::array<std::string_view, 6> kScheduleIndices{"layer",  "layers", "visit",
+                                                                  "visits", "pass",   "passes"};
+
+// A stage whose layers visit the stored layers by a schedule (D-141): a
+// looped transformer's stored layers [start, end) run `passes` times
+// (Inkling 2's loop_config core_start, core_end, num_passes), or a source
+// list names each visit's stored layer. Each visit is a stage layer of its
+// own (its own state: StateRef by stage layer) whose components bind its
+// stored layer's tensors (the same resources every visit: WeightRef names
+// a tensor, the catalog charges an extent once); its patterns and
+// per-layer values read the stored layer. A source stating none of the
+// keys has the identity schedule. Every stored layer is visited; a schedule
+// past kMaxLayers visits, or outside the stored layers, is refused.
+struct LayerSchedule {
+  std::string_view loop_start_key{};  // the loop's first stored layer
+  std::string_view loop_end_key{};    // the stored layer past its last
+  std::string_view passes_key{};      // its passes (at least 1)
+  // Or a list of each visit's stored layer (exclusive with the loop's keys).
+  std::string_view visits_key{};
+  bool Empty() const {
+    return loop_start_key.empty() && loop_end_key.empty() && passes_key.empty() &&
+           visits_key.empty();
+  }
 };
 
 struct FoldRule {
@@ -775,6 +813,8 @@ struct Mapping {
   std::span<const TensorPresenceRequirement> tensor_presence{};
   std::span<const SemanticTensorRule> semantic_tensors{};
   std::span<const SourceDialect> dialects{};
+  // The stage's layer schedule over its stored layers (identity when empty).
+  LayerSchedule schedule{};
 };
 
 // Invocation-local interpretation. It owns only the resolved rule arrays;

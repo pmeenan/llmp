@@ -2243,6 +2243,31 @@ installed artifacts (`components_dsv4_models_test`: UD-Q2_K_XL
 specs equal the unit fixture's, the layouts are today's, and every step
 kind builds, the injection writing every drafter layer's ring.
 
+Inkling 2 (slice INK-2, D-141) adds a layer schedule (`Mapping::schedule`,
+`LayerSchedule`): a stage's layers are visits of its stored layers, either a
+loop (`loop_start_key`, `loop_end_key`, `passes_key`: the stored layers
+[start, end) run that many passes between the prelude and the coda) or a
+source list of each visit's stored layer (`visits_key`); a source stating
+none has the identity schedule. Tensor patterns, `layers_key`/`count_key`
+sets, layer types and per-layer values stay in stored layers; each visit is
+a stage layer whose components bind its stored layer's tensors, so the
+visits of one layer share their resources (a `WeightRef` per visit resolves
+to one resource; the catalog charges its extents once) and each has its own
+state (`StateRef` by stage layer). The pass is data: a layer slot may start
+at a later pass (`SlotRule::from_pass`: a loop's message gates, absent from
+the first pass), and a parameter may be the visit's index
+(`Transform::kIndex` over `layer`, `layers`, `visit`, `visits`, `pass`,
+`passes`). Refused: a partial loop, a loop of no layer or past the stored
+layers, no pass, more than `kMaxLayers` visits, a list beside a loop, a
+stored layer no visit reads, a later pass's tensor at a layer with no such
+pass, `kLastOfTypeBefore` in a scheduled mapping. Drafter taps
+(`ReadRule::layers_key`) and the spec's layers count visits; a scheduled
+target gives a drafter no `llmp.target.last_layer.*` facts. The importer's
+writer keeps a tensor several visits bind in the first visit's layer group,
+and a head-ordering fold permutes it once. The schedule only unrolls: a pass restarting from the pre-loop
+stream, and the previous pass's messages, are the components' and the
+graph's (open in [m35-ink2](experiments/m35-ink2/README.md)).
+
 **Since slice 4b (D-118)** serving reads v1 artifacts only, and no family
 has code outside its mapping data: the per-family profiles, binders and
 `*V0Values`, `SynthesizeV0`, `SourceOfV0` and `ComposeDrafterV0` are

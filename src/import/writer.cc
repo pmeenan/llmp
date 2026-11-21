@@ -766,11 +766,33 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   if (!ValidatePublicationSpec(plan.spec(), tensors))
     return Bad("publication spec does not bind canonical tensors", Rule::kConfig);
   std::map<std::string, GroupKey, std::less<>> owners;
+  // Each stage layer's bound tensors, sorted (filled for the stage bound).
+  std::vector<std::vector<std::string_view>> layer_tensors;
+  // The stage binding now, and the stage that first bound each tensor (the
+  // visit rule compares layers of one stage only).
+  std::size_t binding_stage = 0;
+  std::map<std::string_view, std::size_t> first_stage;
+  // Two stage layers that are visits of one stored layer (D-141): one's
+  // tensors include the other's (a later pass adds its own gates).
+  const auto visits_of_one = [&](std::uint32_t a, std::uint32_t b) {
+    if (a >= layer_tensors.size() || b >= layer_tensors.size()) return false;
+    const auto& x = layer_tensors[a];
+    const auto& y = layer_tensors[b];
+    return !x.empty() && !y.empty() && (std::ranges::includes(x, y) || std::ranges::includes(y, x));
+  };
   const auto bind = [&](const spec::ComponentRef& component, GroupKey key) {
     for (const auto& w : component.weights) {
       if (is_drafter && !w.stage.empty()) continue;
       auto [it, inserted] = owners.try_emplace(w.tensor, key);
+      if (inserted) first_stage.try_emplace(it->first, binding_stage);
       if (!inserted && it->second != key) {
+        // A looped layer's tensors stay in its first visit's layer group.
+        const auto first = first_stage.find(it->first);
+        if (key.order == 2 && it->second.order == 2 && first != first_stage.end() &&
+            first->second == binding_stage && visits_of_one(key.layer, it->second.layer)) {
+          it->second.layer = std::min(it->second.layer, key.layer);
+          continue;
+        }
         // A tied embedding remains a row table; other shared weights are global.
         if (key.order == 0 || it->second.order == 0)
           it->second = {0, 0};
@@ -794,6 +816,16 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   }
   for (const auto& stage : stages_to_bind) {
     if (!plan.groups.empty()) break;
+    binding_stage = static_cast<std::size_t>(&stage - stages_to_bind.data());
+    layer_tensors.assign(stage.layers.size(), {});
+    for (std::size_t i = 0; i < stage.layers.size(); ++i) {
+      for (const auto& c : stage.layers[i].components)
+        for (const auto& w : c.weights)
+          if (!(is_drafter && !w.stage.empty())) layer_tensors[i].push_back(w.tensor);
+      std::ranges::sort(layer_tensors[i]);
+      const auto [first, last] = std::ranges::unique(layer_tensors[i]);
+      layer_tensors[i].erase(first, last);
+    }
     if (stage.embedding) bind(*stage.embedding, {0, 0});
     if (stage.stream.mixing) bind(*stage.stream.mixing, {1, 0});
     for (std::size_t i = 0; i < stage.side.size(); ++i) {

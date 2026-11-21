@@ -206,10 +206,20 @@ const ParamValue* FindValue(const Mapping& m, const Values& values, std::string_
 
 // Where a per-layer rule reads: the layer and the stage's layer count.
 struct LayerAt {
-  std::uint32_t layer = 0;
-  std::uint32_t layers = 0;
-  // Each layer's type letter (empty: unknown).
+  std::uint32_t layer = 0;   // the stored layer
+  std::uint32_t layers = 0;  // the stored layers
+  // Each stored layer's type letter (empty: unknown).
   std::string_view types{};
+  // Under a layer schedule (Mapping::schedule): the visit (the stage layer),
+  // the visits, the visit's pass of its stored layer and that layer's
+  // visits. Without one, the visit is the layer and every pass the first.
+  std::uint32_t visit = 0;
+  std::uint32_t visits = 0;
+  std::uint32_t pass = 0;
+  std::uint32_t passes = 1;
+  // Whether it is read at a visit (a layer slot's component); otherwise
+  // "visit", "pass" and "passes" are unbound.
+  bool at_visit = false;
 };
 
 // The environment a mapping's rules read (expr.h): the source's values by
@@ -229,6 +239,11 @@ class RuleEnv final : public Env {
   std::optional<std::uint64_t> Index(std::string_view name) const override {
     if (name == "layer") return layer_.layer;
     if (name == "layers") return layer_.layers;
+    if (name == "visits") return layer_.visits;
+    if (!layer_.at_visit) return std::nullopt;
+    if (name == "visit") return layer_.visit;
+    if (name == "pass") return layer_.pass;
+    if (name == "passes") return layer_.passes;
     return std::nullopt;
   }
   std::expected<std::optional<TensorDims>, std::string> Tensor(
@@ -310,6 +325,7 @@ class LoweredRule {
       case Transform::kQuotientRoot:
       case Transform::kPlus:
       case Transform::kLastOfTypeBefore:
+      case Transform::kIndex:
         break;
     }
     return Unary(ExprKind::kFinite, x);
@@ -332,6 +348,11 @@ class LoweredRule {
     }
     gate_ = gate;
 
+    // An index of the layer it is read at (Transform::kIndex).
+    if (r.transform == Transform::kIndex) {
+      value_ = Add({.kind = ExprKind::kIndex, .name = r.value.text});
+      return;
+    }
     // A tensor's presence (a flag) or an extent (an integer).
     if (!r.tensor.empty()) {
       value_ =
@@ -692,14 +713,33 @@ std::expected<std::uint64_t, std::string> Count(const ParamValue* v, std::string
 class Synthesis {
  public:
   Synthesis(const Mapping& m, const Source& s, const Values& v, std::uint32_t layers,
-            std::string_view target_stage, std::string types, std::span<const std::string> folds)
+            std::string_view target_stage, std::string types, std::span<const std::string> folds,
+            std::vector<std::uint32_t> visits)
       : m_(m),
         source_(s),
         values_(v),
         layers_(layers),
         target_stage_(target_stage),
         folds_(folds),
-        types_(std::move(types)) {}
+        types_(std::move(types)),
+        visits_(std::move(visits)),
+        passes_(layers, 0) {
+    // Each visit's pass: the visits of its stored layer before it.
+    pass_.reserve(visits_.size());
+    for (const std::uint32_t stored : visits_) pass_.push_back(passes_.at(stored)++);
+  }
+
+  // The stage's layers (visits), each visit's stored layer and pass.
+  std::uint32_t Visits() const { return static_cast<std::uint32_t>(visits_.size()); }
+  std::uint32_t StoredLayer(std::uint32_t visit) const { return visits_.at(visit); }
+  std::uint32_t Pass(std::uint32_t visit) const { return pass_.at(visit); }
+  // The visits of a stored layer.
+  std::vector<std::uint32_t> VisitsOf(std::uint32_t stored) const {
+    std::vector<std::uint32_t> out;
+    for (std::uint32_t v = 0; v < Visits(); ++v)
+      if (visits_[v] == stored) out.push_back(v);
+    return out;
+  }
 
   // The slots the source has, by their gates, and the layers a slot with a
   // layers or count key is at.
@@ -794,6 +834,8 @@ class Synthesis {
     if (!Applies(s.layer_types, Type(il)) || !Present(s.slot)) {
       return false;
     }
+    // A slot from a later pass is at a stored layer with a visit of it.
+    if (s.site == Site::kLayer && s.from_pass >= passes_.at(il)) return false;
     const auto found = at_.find(s.slot);
     return (s.layers_key.empty() && s.count_key.empty()) ||
            (found != at_.end() && found->second.contains(il));
@@ -951,12 +993,22 @@ class Synthesis {
 
   char Type(std::uint32_t layer) const { return types_.at(layer % types_.size()); }
 
-  // The component of a slot at a layer (0 for the others).
-  std::expected<ComponentRef, std::string> Component(const SlotRule& slot, std::uint32_t layer) {
+  // The component of a slot at a stored layer (0 for the others), at a
+  // visit of it (a layer slot's).
+  std::expected<ComponentRef, std::string> Component(
+      const SlotRule& slot, std::uint32_t layer,
+      std::optional<std::uint32_t> visit = std::nullopt) {
     ComponentRef c{.kind = std::string(slot.kind), .version = slot.version};
     const bool layered = slot.site == Site::kLayer;
     const char type = layered ? Type(layer) : char{0};
-    const LayerAt at{.layer = layer, .layers = layers_, .types = types_};
+    const LayerAt at{.layer = layer,
+                     .layers = layers_,
+                     .types = types_,
+                     .visit = visit.value_or(0),
+                     .visits = Visits(),
+                     .pass = visit ? Pass(*visit) : 0,
+                     .passes = visit ? passes_.at(layer) : 1,
+                     .at_visit = visit.has_value()};
     std::set<std::string_view> seen;
     for (const ParamRule& r : m_.params) {
       if (r.slot != slot.slot || (type != 0 && !Applies(r.layer_types, type)) ||
@@ -1052,7 +1104,10 @@ class Synthesis {
   std::map<std::pair<std::size_t, std::uint32_t>, std::string> bound_;  // (rule, layer)
   std::map<std::string, std::vector<const SourceTensor*>, std::less<>> companions_;
   std::span<const std::string> folds_;
-  std::string types_;  // a letter a layer, or the mapping's repeating pattern
+  std::string types_;                  // a letter a layer, or the mapping's repeating pattern
+  std::vector<std::uint32_t> visits_;  // each visit's stored layer
+  std::vector<std::uint32_t> passes_;  // each stored layer's visits
+  std::vector<std::uint32_t> pass_;    // each visit's pass
 };
 
 std::expected<std::uint64_t, std::string> Count(const ParamValue* v, std::string_view where,
@@ -1063,6 +1118,74 @@ std::expected<std::uint64_t, std::string> Count(const ParamValue* v, std::string
     return Refuse(where, std::format("not an integer from {} to {}", least, most));
   }
   return static_cast<std::uint64_t>(*i);
+}
+
+// Each visit's stored layer (Mapping::schedule, LayerSchedule): a loop's
+// prelude, its passes over [start, end) and its coda; a source list's; or,
+// when the source states none of the keys, each stored layer once. Every
+// stored layer is visited, at most kMaxLayers visits.
+std::expected<std::vector<std::uint32_t>, std::string> Visits(const Mapping& m,
+                                                              const Values& values,
+                                                              std::uint64_t layers) {
+  const LayerSchedule& schedule = m.schedule;
+  const auto find = [&](std::string_view key) -> const ParamValue* {
+    return key.empty() ? nullptr : FindValue(m, values, key);
+  };
+  const ParamValue* list = find(schedule.visits_key);
+  const ParamValue* start = find(schedule.loop_start_key);
+  const ParamValue* end = find(schedule.loop_end_key);
+  const ParamValue* passes = find(schedule.passes_key);
+  const bool loop = start != nullptr || end != nullptr || passes != nullptr;
+  std::vector<std::uint32_t> visits;
+  if (list != nullptr && loop) {
+    return Refuse(schedule.visits_key, "a visit list beside a loop's keys");
+  }
+  if (list != nullptr) {
+    const auto* is = std::get_if<std::vector<std::int64_t>>(list);
+    if (is == nullptr || is->empty() || is->size() > kMaxLayers) {
+      return Refuse(schedule.visits_key,
+                    std::format("not a list of 1 to {} stored layers", kMaxLayers));
+    }
+    for (const std::int64_t l : *is) {
+      if (l < 0 || static_cast<std::uint64_t>(l) >= layers) {
+        return Refuse(schedule.visits_key,
+                      std::format("a visit of layer {} past the {} stored layers", l, layers));
+      }
+      visits.push_back(static_cast<std::uint32_t>(l));
+    }
+  } else if (loop) {
+    if (start == nullptr || end == nullptr || passes == nullptr) {
+      return Refuse(schedule.passes_key, "a loop without its start, end and passes");
+    }
+    const auto first = Count(start, schedule.loop_start_key, 0, layers);
+    const auto past = Count(end, schedule.loop_end_key, 0, layers);
+    const auto n = Count(passes, schedule.passes_key, 1, kMaxLayers);
+    if (!first || !past || !n) {
+      return std::unexpected(!first ? first.error() : !past ? past.error() : n.error());
+    }
+    if (*first >= *past) {
+      return Refuse(schedule.loop_end_key,
+                    std::format("a loop [{}, {}) of no stored layer", *first, *past));
+    }
+    if (layers + (*n - 1) * (*past - *first) > kMaxLayers) {
+      return Refuse(schedule.passes_key, std::format("more than {} visits", kMaxLayers));
+    }
+    for (std::uint64_t l = 0; l < *first; ++l) visits.push_back(static_cast<std::uint32_t>(l));
+    for (std::uint64_t p = 0; p < *n; ++p)
+      for (std::uint64_t l = *first; l < *past; ++l)
+        visits.push_back(static_cast<std::uint32_t>(l));
+    for (std::uint64_t l = *past; l < layers; ++l) visits.push_back(static_cast<std::uint32_t>(l));
+  } else {
+    for (std::uint64_t l = 0; l < layers; ++l) visits.push_back(static_cast<std::uint32_t>(l));
+  }
+  std::vector<bool> seen(layers, false);
+  for (const std::uint32_t l : visits) seen[l] = true;
+  if (const auto unvisited = std::ranges::find(seen, false); unvisited != seen.end()) {
+    return Refuse(schedule.visits_key.empty() ? schedule.passes_key : schedule.visits_key,
+                  std::format("stored layer {} is visited by no stage layer",
+                              std::distance(seen.begin(), unvisited)));
+  }
+  return visits;
 }
 
 // Each layer's type: by the layer type key's values (layer_type_key), or
@@ -1285,8 +1408,10 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
     if (!f.imported && f.container == source.container &&
         !std::ranges::contains(effective_folds, f.fold))
       effective_folds.emplace_back(f.fold);
+  auto visits = Visits(mapping, by_key, *layers);
+  if (!visits) return std::unexpected(visits.error());
   Synthesis syn(mapping, source, by_key, static_cast<std::uint32_t>(*layers), target_stage,
-                std::move(*types), effective_folds);
+                std::move(*types), effective_folds, std::move(*visits));
   if (auto ok = syn.Gate(); !ok) {
     return std::unexpected(ok.error());
   }
@@ -1359,17 +1484,19 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
     if (s.site != Site::kSide || !syn.Present(s.slot)) {
       continue;
     }
+    // The stage layers that read it: every visit of a stored layer it is at.
     const auto& at = syn.Layers(s.slot);
     if (s.per_layer) {
-      // A side input a layer, of that layer's tensors.
+      // A side input a stored layer, of that layer's tensors.
       for (const std::uint32_t il : at) {
         auto c = syn.Component(s, il);
         if (!c) {
           return std::unexpected(
               std::format("side input {} of layer {}: {}", s.slot, il, c.error()));
         }
-        stage.side.push_back(
-            {.name = std::format("{}_{}", s.slot, il), .source = std::move(*c), .layers = {il}});
+        stage.side.push_back({.name = std::format("{}_{}", s.slot, il),
+                              .source = std::move(*c),
+                              .layers = syn.VisitsOf(il)});
       }
       continue;
     }
@@ -1377,20 +1504,27 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
     if (!c) {
       return std::unexpected(std::format("side input {}: {}", s.slot, c.error()));
     }
+    std::vector<std::uint32_t> readers;
+    for (std::uint32_t v = 0; v < syn.Visits(); ++v)
+      if (at.contains(syn.StoredLayer(v))) readers.push_back(v);
     stage.side.push_back(
-        {.name = std::string(s.slot), .source = std::move(*c), .layers = {at.begin(), at.end()}});
+        {.name = std::string(s.slot), .source = std::move(*c), .layers = std::move(readers)});
   }
-  stage.layers.resize(*layers);
-  for (std::uint32_t il = 0; il < *layers; ++il) {
+  // A stage layer a visit: its stored layer's components at its pass.
+  stage.layers.resize(syn.Visits());
+  for (std::uint32_t visit = 0; visit < syn.Visits(); ++visit) {
+    const std::uint32_t il = syn.StoredLayer(visit);
     for (const SlotRule& s : mapping.slots) {
-      if (s.site != Site::kLayer || !syn.At(s, il)) {
+      if (s.site != Site::kLayer || !syn.At(s, il) || syn.Pass(visit) < s.from_pass) {
         continue;
       }
-      auto c = syn.Component(s, il);
+      auto c = syn.Component(s, il, visit);
       if (!c) {
-        return std::unexpected(std::format("layer {}: {}", il, c.error()));
+        return std::unexpected(
+            visit == il ? std::format("layer {}: {}", visit, c.error())
+                        : std::format("layer {} (stored layer {}): {}", visit, il, c.error()));
       }
-      stage.layers[il].components.push_back(std::move(*c));
+      stage.layers[visit].components.push_back(std::move(*c));
     }
   }
   auto final_norm = syn.Only(Site::kFinalNorm);
@@ -1776,6 +1910,10 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   m.layer_count_key = key(m.layer_count_key);
   m.source_layers_key = key(m.source_layers_key);
   m.trailing_layers_key = key(m.trailing_layers_key);
+  m.schedule.loop_start_key = key(m.schedule.loop_start_key);
+  m.schedule.loop_end_key = key(m.schedule.loop_end_key);
+  m.schedule.passes_key = key(m.schedule.passes_key);
+  m.schedule.visits_key = key(m.schedule.visits_key);
   m.context_key = key(m.context_key);
   m.softcap_key = key(m.softcap_key);
   m.folds = d->folds;
@@ -2122,6 +2260,10 @@ std::vector<std::string> SourceKeys(const Mapping& m) {
   add(m.layer_count_key);
   add(m.source_layers_key);
   add(m.trailing_layers_key);
+  add(m.schedule.loop_start_key);
+  add(m.schedule.loop_end_key);
+  add(m.schedule.passes_key);
+  add(m.schedule.visits_key);
   add(m.context_key);
   add(m.softcap_key);
   add(m.layer_type_key);
@@ -2233,6 +2375,27 @@ Status ValidateMapping(const Mapping& m) {
       (!IsText(m.trailing_layers_key) || m.trailing_layers_key == m.layer_count_key ||
        !m.source_layers_key.empty()))
     return Refuse(where, "an invalid trailing layer count key");
+  // A layer schedule: a loop's three keys, or none, and its list key; each
+  // distinct from the others and from the layer count's.
+  {
+    const LayerSchedule& sc = m.schedule;
+    const std::array keys{sc.loop_start_key, sc.loop_end_key, sc.passes_key, sc.visits_key};
+    const bool loop =
+        !sc.loop_start_key.empty() || !sc.loop_end_key.empty() || !sc.passes_key.empty();
+    const bool whole =
+        !sc.loop_start_key.empty() && !sc.loop_end_key.empty() && !sc.passes_key.empty();
+    bool distinct = true;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i].empty()) continue;
+      distinct = distinct && IsText(keys[i]) && keys[i] != m.layer_count_key &&
+                 keys[i] != m.source_layers_key && keys[i] != m.trailing_layers_key;
+      for (std::size_t j = i + 1; j < keys.size(); ++j) distinct = distinct && keys[i] != keys[j];
+    }
+    if ((loop && !whole) || !distinct)
+      return Refuse(where,
+                    "an invalid layer schedule (a loop's start, end and passes keys, or a "
+                    "visit list key, each distinct)");
+  }
   if (!m.source_key_prefix.empty() &&
       (!m.source_key_prefix.ends_with('.') ||
        !IsText(m.source_key_prefix.substr(0, m.source_key_prefix.size() - 1))))
@@ -2396,6 +2559,9 @@ Status ValidateMapping(const Mapping& m) {
     if ((!s.gate.empty() && !IsText(s.gate)) || (s.gate.empty() && s.gate_absent)) {
       return Refuse(at, "an invalid gate");
     }
+    if (s.from_pass != 0 && (s.site != Site::kLayer || m.schedule.Empty())) {
+      return Refuse(at, "a pass off a layer slot, or in a mapping without a layer schedule");
+    }
     // An embedding, final norm or output is a checkpoint's only one: a
     // second of the site is the alternative of the first's gate.
     if (s.site != Site::kLayer && s.site != Site::kSide) {
@@ -2483,6 +2649,16 @@ Status ValidateMapping(const Mapping& m) {
   }
   for (const ParamRule& r : m.params) {
     const std::string at = std::format("{} parameter {}.{}", where, r.slot, r.param);
+    if (r.transform == Transform::kIndex) {
+      const SlotRule* indexed = r.slot.empty() ? nullptr : FindSlot(m, r.slot);
+      if (!std::ranges::contains(kScheduleIndices, r.value.text) || indexed == nullptr ||
+          indexed->site != Site::kLayer || r.type != ValueType::kInt || !r.key.empty() ||
+          !r.numerator_key.empty() || !r.divisor_key.empty() || !r.tensor.empty() || r.per_layer ||
+          !r.when_key.empty() || !r.unless_fold.empty() || !IsName(r.param) ||
+          !TypesWithin(r.layer_types, m))
+        return Refuse(at, "an index that is not a layer slot's integer layer, visit or pass");
+      continue;
+    }
     if (static_cast<std::uint8_t>(r.type) > static_cast<std::uint8_t>(ValueType::kInts) ||
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
         static_cast<std::uint8_t>(r.transform) >
@@ -2490,6 +2666,9 @@ Status ValidateMapping(const Mapping& m) {
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
          r.transform != Transform::kPlus && r.transform != Transform::kLastOfTypeBefore &&
          r.type != ValueType::kReal) ||
+        // Its result is a stored layer, which under a schedule is not the
+        // stage layer a KV-sharing component reads (D-141).
+        (r.transform == Transform::kLastOfTypeBefore && !m.schedule.Empty()) ||
         (r.transform == Transform::kLastOfTypeBefore &&
          (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
           !r.numerator_key.empty() || r.per_layer)) ||
@@ -2746,8 +2925,11 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
   // the composition has not).
   std::vector<SourceValue> facts;
   const auto layers = static_cast<std::uint32_t>(head.layers.size());
-  for (const char t :
-       target_mapping.layer_type_key.empty() ? target_mapping.layer_types : std::string_view{}) {
+  // A scheduled target's stage layers are visits, not its pattern's layers:
+  // no facts (a drafter rule reading one refuses).
+  for (const char t : target_mapping.layer_type_key.empty() && target_mapping.schedule.Empty()
+                          ? target_mapping.layer_types
+                          : std::string_view{}) {
     const std::string key = std::format("{}{}", kTargetLastLayer, t);
     if (std::ranges::contains(facts, key, &SourceValue::key)) {
       continue;

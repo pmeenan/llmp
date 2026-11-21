@@ -788,6 +788,9 @@ std::expected<std::vector<std::uint32_t>, Error> OrderHeads(const spec::Stage& s
         if (!HeadPermutationPlan::Permutable(source_format)) return changed;
       }
     }
+  // An output once, though several stage layers bind it (a looped stored
+  // layer's visits, D-141).
+  std::set<std::uint32_t> selected;
   for (const auto& layer : stage.layers)
     for (const auto& ref : layer.components) {
       const auto* def = components::Find(ref.kind, ref.version);
@@ -802,7 +805,6 @@ std::expected<std::vector<std::uint32_t>, Error> OrderHeads(const spec::Stage& s
       const auto keys = integer(geometry.keys), values = integer(geometry.values),
                  dim = integer(geometry.width);
       if (keys == 0 || values == 0 || dim == 0) return Bad("head ordering geometry is absent");
-      std::set<std::uint32_t> selected;
       for (const auto& w : ref.weights) {
         const auto role = components::RoleIndex(*def, w.role);
         if (!role || def->roles[*role].ordering_fold != fold) continue;

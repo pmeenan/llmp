@@ -9,8 +9,10 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -172,6 +174,37 @@ TEST_F(ComponentBindingsTest, StartupPaysSourceOnlyDraftersWithoutAdmittingSpecL
     EXPECT_EQ(catalog.OccupancyOf(domain).Total().value(), paid_bytes);
   }
   EXPECT_EQ(catalog.OccupancyOf(domain).Total().value(), 0U);
+}
+
+// A looped stage's visits (D-141) bind one stored tensor from several
+// stage layers: every visit's weight ref resolves to the one resource, so
+// its extents are cataloged and charged once.
+TEST_F(ComponentBindingsTest, LayerVisitsOfOneStoredTensorShareItsResource) {
+  auto model = Tiny();
+  const auto visit = model.stages[0].layers[0];
+  model.stages[0].layers = {visit, visit, visit};
+  auto artifact = Open(Plan(std::move(model)));
+  ASSERT_TRUE(artifact) << Failed(artifact, &llmp::artifact::Error::ToString).value_or("");
+  auto payment = Pay(*artifact);
+  ASSERT_TRUE(payment);
+  auto bindings = rt::ReadStoredComponents(*artifact, std::move(*payment));
+  ASSERT_TRUE(bindings) << Failed(bindings).value_or("");
+  // Two resources (the table, aliased as the head, and the norm); the three
+  // visits' norm refs all name the norm's.
+  std::set<std::uint32_t> resources;
+  std::map<std::uint32_t, std::size_t> refs_of;
+  for (const auto& [key, place] : bindings->places) {
+    resources.insert(place.index);
+    ++refs_of[place.index];
+  }
+  EXPECT_EQ(resources.size(), 2U);
+  const bool norm_thrice =
+      std::ranges::any_of(refs_of, [](const auto& entry) { return entry.second == 3U; });
+  EXPECT_TRUE(norm_thrice);
+  std::set<std::uint32_t> visited_layers;
+  for (const auto& [key, place] : bindings->places) visited_layers.insert(key.first.layer);
+  EXPECT_TRUE(visited_layers.contains(1U) && visited_layers.contains(2U));
+  ASSERT_EQ(bindings->model.stages[0].layers.size(), 3U);
 }
 
 TEST_F(ComponentBindingsTest, NativeFormatsAliasesAndHeadRowsAdmitWithoutAnImportMapping) {
