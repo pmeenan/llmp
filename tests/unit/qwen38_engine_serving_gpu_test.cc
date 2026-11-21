@@ -207,10 +207,10 @@ struct FixtureFile {
 constexpr std::array kFixtureFiles{
     FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/index.json",
-                8243777ULL, "8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
+                8243777ULL, "aa7f6edbbc45ffc1d1090e47b9415bc83b8fd698d7c0dfb768a5f0963264f96d"},
     FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/manifest.json",
-                69190ULL, "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"},
+                69190ULL, "93adfbe3efa0c3ecca931efea0f356e3678c445798cf5c940f43ac4f6af02593"},
     FixtureFile{kModelOpt,
                 "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},

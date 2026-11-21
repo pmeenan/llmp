@@ -605,7 +605,7 @@ en::Status SetUp(Lifetime& life) {
                           "3d39c0923f2418aaefd4aa2cebe7dbe09bfac67ea7a238d5ea44103012dabc58"}},
            std::tuple{"index.json", std::uint64_t{8243777},
                       std::string_view{
-                          "8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"}},
+                          "aa7f6edbbc45ffc1d1090e47b9415bc83b8fd698d7c0dfb768a5f0963264f96d"}},
            std::tuple{"meta/config.json", std::uint64_t{109897},
                       std::string_view{
                           "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"}}}) {

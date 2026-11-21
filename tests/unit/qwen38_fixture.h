@@ -323,7 +323,8 @@ struct NativeModelOptFixture {
 };
 
 // The native ModelOpt target as its importer publishes it: relaid-out
-// experts, folded norms and A.
+// experts, folded norms and A, and the GDN norm scale and dt bias widened
+// BF16 to F32 at import (NORMW-3/6).
 inline NativeModelOptFixture NativeModelOpt() {
   using format::Encoding;
   using format::Layout;
@@ -382,7 +383,7 @@ inline NativeModelOptFixture NativeModelOpt() {
   for (std::uint32_t l = 0; l < 48; ++l)
     if (l % 4 != 3) dense(std::format("blk.{}.ssm_conv1d.weight", l), Encoding::kBF16, {4, 10240});
   for (std::uint32_t l = 0; l < 48; ++l)
-    if (l % 4 != 3) dense(std::format("blk.{}.ssm_dt.bias", l), Encoding::kBF16, {48});
+    if (l % 4 != 3) dense(std::format("blk.{}.ssm_dt.bias", l), Encoding::kF32, {48});
   for (std::uint32_t l = 0; l < 48; ++l)
     if (l % 4 != 3) mxfp8(std::format("blk.{}.ssm_alpha", l), 2560, 48);
   for (std::uint32_t l = 0; l < 48; ++l)
@@ -392,7 +393,7 @@ inline NativeModelOptFixture NativeModelOpt() {
   for (std::uint32_t l = 0; l < 48; ++l)
     if (l % 4 != 3) mxfp8(std::format("blk.{}.attn_gate", l), 2560, 6144);
   for (std::uint32_t l = 0; l < 48; ++l)
-    if (l % 4 != 3) dense(std::format("blk.{}.ssm_norm.weight", l), Encoding::kBF16, {128});
+    if (l % 4 != 3) dense(std::format("blk.{}.ssm_norm.weight", l), Encoding::kF32, {128});
   for (std::uint32_t l = 0; l < 48; ++l)
     if (l % 4 != 3) mxfp8(std::format("blk.{}.ssm_out", l), 6144, 2560);
   for (std::uint32_t l = 0; l < 48; ++l)

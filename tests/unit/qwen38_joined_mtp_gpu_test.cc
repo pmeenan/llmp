@@ -305,10 +305,10 @@ en::Status SetUp(Lifetime& life) {
   for (const auto& [id, index_bytes, index_hash, manifest_bytes, manifest_hash] : std::array{
            std::tuple{
                kTarget, 8243777ULL,
-               std::string_view{"8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
+               std::string_view{"aa7f6edbbc45ffc1d1090e47b9415bc83b8fd698d7c0dfb768a5f0963264f96d"},
                69190ULL,
                std::string_view{
-                   "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"}},
+                   "93adfbe3efa0c3ecca931efea0f356e3678c445798cf5c940f43ac4f6af02593"}},
            std::tuple{
                kDrafter, 159859ULL,
                std::string_view{"c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},
