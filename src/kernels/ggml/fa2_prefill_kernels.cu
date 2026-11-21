@@ -58,11 +58,14 @@ constexpr std::uint32_t BandEntry(int lo, int hi) {
 // mixed (anything else: its values are read and added).
 template <int kBlockM, int kBlockN>
 __global__ void __launch_bounds__(256)
-    ClassifyTiles(const half* __restrict__ mask, std::int64_t mask_row, int rows, int n_blocks,
-                  std::uint32_t* __restrict__ classes) {
+    ClassifyTiles(const half* __restrict__ mask, std::int64_t mask_row, std::int64_t mask_image,
+                  int rows, int n_blocks, std::uint32_t* __restrict__ classes) {
   static_assert(kBlockM <= 128 && kBlockN <= 128, "diagonals fit a signed byte");
   const int nb = blockIdx.x;
   const int mb = blockIdx.y;
+  // An image's mask plane and its own classes (grid z: the images).
+  mask += static_cast<std::int64_t>(blockIdx.z) * mask_image;
+  classes += static_cast<std::int64_t>(blockIdx.z) * gridDim.y * n_blocks;
   const int r_end = min(kBlockM, rows - mb * kBlockM);
   constexpr int kVectors = kBlockN / 8;
   int finite = 0;
@@ -207,9 +210,14 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   const int m_block = gridDim.x - 1 - blockIdx.x;
   const int bidh = blockIdx.y;
   const int n_blocks = p.cells / kBlockN;
-  const std::uint32_t* cls = kMasked && p.classes != nullptr
-                                 ? p.classes + static_cast<std::int64_t>(m_block) * n_blocks
-                                 : nullptr;
+  // Grid z: the images, each its own queries, keys, values, mask plane,
+  // classes and output at the images' strides.
+  const auto image = static_cast<std::int64_t>(blockIdx.z);
+  const std::uint32_t* cls =
+      kMasked && p.classes != nullptr
+          ? p.classes + ((p.mask_image != 0 ? image : 0) * gridDim.x + m_block) *
+                            static_cast<std::int64_t>(n_blocks)
+          : nullptr;
   const auto klass = [&](int n) { return cls != nullptr ? cls[n] & 0xFFU : kOpen; };
   const auto hidden = [&](int n) { return klass(n) == kHidden; };
   // The key tiles any row of this query tile sees lie in [n_min, n]; the
@@ -237,7 +245,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     }
   }
 
-  float* o = p.o + bidh * p.o_head;
+  float* o = p.o + image * p.o_image + bidh * p.o_head;
   const int row0 = m_block * kBlockM;
 
   typename KT::TiledMma tiled_mma;
@@ -269,13 +277,13 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   Tensor sVtNoSwizzle = make_tensor(sV.data().get(), typename KT::SmemLayoutVtransposedNoSwizzle{});
 
   const int kv_head = bidh / (p.heads / p.kv_heads);
-  Tensor mK = make_tensor(
-      make_gmem_ptr(const_cast<Element*>(static_cast<const Element*>(p.k)) + kv_head * p.k_head),
-      make_shape(p.cells, Int<kHeadDim>{}), make_stride(p.k_row, _1{}));
+  Tensor mK = make_tensor(make_gmem_ptr(const_cast<Element*>(static_cast<const Element*>(p.k)) +
+                                        image * p.k_image + kv_head * p.k_head),
+                          make_shape(p.cells, Int<kHeadDim>{}), make_stride(p.k_row, _1{}));
   Tensor gK = local_tile(mK, Shape<Int<kBlockN>, Int<kHeadDim>>{}, make_coord(_, 0));
-  Tensor mV = make_tensor(
-      make_gmem_ptr(const_cast<Element*>(static_cast<const Element*>(p.v)) + kv_head * p.v_head),
-      make_shape(p.cells, Int<kHeadDim>{}), make_stride(p.v_row, _1{}));
+  Tensor mV = make_tensor(make_gmem_ptr(const_cast<Element*>(static_cast<const Element*>(p.v)) +
+                                        image * p.v_image + kv_head * p.v_head),
+                          make_shape(p.cells, Int<kHeadDim>{}), make_stride(p.v_row, _1{}));
   Tensor gV = local_tile(mV, Shape<Int<kBlockN>, Int<kHeadDim>>{}, make_coord(_, 0));
 
   typename KT::GmemTiledCopyQKV gmem_tiled_copy_QKV;
@@ -309,7 +317,8 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   // 128-row tiles stage a mixed tile's mask in shared memory, copied with
   // its K tile (one cp.async group) and read conflict-free (rows padded by 8
   // halves); 64-row tiles read it into registers (below).
-  const half* mask = static_cast<const half*>(p.mask);
+  const half* mask =
+      static_cast<const half*>(p.mask) + (p.mask != nullptr ? image * p.mask_image : 0);
   half* s_mask = reinterpret_cast<half*>(smem_ + KT::kSmemSize);
   const auto stage_mask = [&](int tile_n) {
     if constexpr (kMaskSmem) {
@@ -342,7 +351,7 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   // Eight values a thread a step: FA2's swizzle keeps each aligned run of 8
   // columns contiguous (one 16-byte store), as its own 128-bit Q copies need.
   {
-    const float* q = p.q + bidh * p.q_head;
+    const float* q = p.q + image * p.q_image + bidh * p.q_head;
     static_assert(kHeadDim % 8 == 0);
 #pragma unroll 4
     for (int i = tidx; i < kBlockM * (kHeadDim / 8); i += kNThreads) {
@@ -558,11 +567,13 @@ void Queue(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + KT::kBlockM - 1) / KT::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
     ClassifyTiles<KT::kBlockM, KT::kBlockN>
-        <<<dim3(static_cast<unsigned>(args.cells / KT::kBlockN), static_cast<unsigned>(m_blocks)),
-           256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.rows,
-                             args.cells / KT::kBlockN, args.classes);
+        <<<dim3(static_cast<unsigned>(args.cells / KT::kBlockN), static_cast<unsigned>(m_blocks),
+                static_cast<unsigned>(args.mask_image != 0 ? args.images : 1)),
+           256, 0, stream>>>(static_cast<const half*>(args.mask), args.mask_row, args.mask_image,
+                             args.rows, args.cells / KT::kBlockN, args.classes);
   }
-  const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads));
+  const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
+                  static_cast<unsigned>(args.images));
   if (args.classes != nullptr) {
     Forward<KT, true><<<grid, KT::kNThreads, SmemBytes<KT>(), stream>>>(args);
   } else {
@@ -610,10 +621,11 @@ Tile TileFor(int d, int cc, int sms, int rows, int heads, bool masked) {
   return tile;
 }
 
-std::size_t TileClassBytes(const Tile& tile, int rows, int cells) {
+std::size_t TileClassBytes(const Tile& tile, int rows, int cells, int images) {
   if (tile.block_m == 0) return 0;
   return static_cast<std::size_t>((rows + tile.block_m - 1) / tile.block_m) *
-         static_cast<std::size_t>(cells / tile.block_n) * sizeof(std::uint32_t);
+         static_cast<std::size_t>(cells / tile.block_n) * static_cast<std::size_t>(images) *
+         sizeof(std::uint32_t);
 }
 
 bool Prepare(int d, int cc) {

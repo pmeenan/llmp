@@ -618,8 +618,26 @@ __global__ void __launch_bounds__(kF16Threads, 1)
                                    void* __restrict__ out, int q_rows, int kv_rows,
                                    int padded_kv_cols, int heads, int heads_k, float scale,
                                    const WeightT* __restrict__ q_weight,
-                                   const float* __restrict__ freqs, float q_eps) {
+                                   const float* __restrict__ freqs, float q_eps,
+                                   std::int64_t mask_plane) {
   extern __shared__ __align__(128) unsigned char smem[];
+  // Several images (blockIdx.z): each image's rows (q_rows of them) after
+  // the last's, attending its own keys under its own mask plane.
+  {
+    const auto image = static_cast<std::int64_t>(blockIdx.z);
+    const std::int64_t q_at = image * q_rows * heads * kF16D;
+    const std::int64_t kv_at = image * kv_rows * heads_k * kF16D;
+    q += q_at;
+    k += kv_at;
+    v += kv_at;
+    mask += image * mask_plane;
+    if (freqs != nullptr) freqs += image * q_rows * kF16D;
+    if constexpr (kOutIsBf16) {
+      out = static_cast<nv_bfloat16*>(out) + q_at;
+    } else {
+      out = static_cast<float*>(out) + q_at;
+    }
+  }
   const std::uint32_t base = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
   const auto k_smem = [&](int stage) { return base + (stage * kF16TileBytes); };
   const auto v_smem = [&](int stage) { return base + ((kStages + stage) * kF16TileBytes); };
@@ -891,12 +909,16 @@ __global__ void __launch_bounds__(kF16Threads, 1)
 // element): -inf past the mask's columns and rows. With `mark` (a square
 // mask: its columns are the attention's keys, so no key is padding), a row
 // the mask leaves whole is -0 then zeros (the attention reads the -0 as "no
-// mask"); otherwise the zeros alone.
+// mask"); otherwise the zeros alone. Each plane (blockIdx.y, `plane_pitch`
+// floats apart in the source) its own.
 __global__ void PackAttentionMaskWholeKernel(const float* __restrict__ src, half* __restrict__ dst,
                                              std::int64_t real_cols, std::int64_t real_rows,
-                                             std::int64_t padded_cols, std::size_t pitch,
-                                             bool mark) {
+                                             std::int64_t padded_cols, std::size_t pitch, bool mark,
+                                             std::size_t plane_pitch) {
   const std::int64_t row = blockIdx.x;
+  const auto plane = static_cast<std::int64_t>(blockIdx.y);
+  src += static_cast<std::size_t>(plane) * plane_pitch;
+  dst += plane * padded_cols * static_cast<std::int64_t>(gridDim.x);
   half* row_dst = dst + padded_cols * row;
   if (row >= real_rows) {
     for (std::int64_t col = threadIdx.x; col < padded_cols; col += 256)
@@ -927,9 +949,11 @@ std::expected<void, KernelFailure> RunAttentionMaskPack(LaunchContext& launch, g
   if (auto checked = CheckAttentionMaskPack(node); !checked) return checked;
   const ggml_tensor* mask = node->src[0];
   return launch.Run(base::Bytes(0), [node, mask](ggml_backend_cuda_context& context) {
-    PackAttentionMaskWholeKernel<<<static_cast<unsigned>(node->ne[1]), 256, 0, context.stream()>>>(
+    const dim3 grid(static_cast<unsigned>(node->ne[1]), static_cast<unsigned>(node->ne[3]));
+    PackAttentionMaskWholeKernel<<<grid, 256, 0, context.stream()>>>(
         static_cast<const float*>(mask->data), static_cast<half*>(node->data), mask->ne[0],
-        mask->ne[1], node->ne[0], mask->nb[1] / sizeof(float), mask->ne[0] == mask->ne[1]);
+        mask->ne[1], node->ne[0], mask->nb[1] / sizeof(float), mask->ne[0] == mask->ne[1],
+        mask->nb[3] / sizeof(float));
     CUDA_CHECK(cudaGetLastError());
   });
 }
@@ -955,11 +979,16 @@ std::expected<void, KernelFailure> RunQkAttention(LaunchContext& launch, ggml_te
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* q = node->src[0];
     const ggml_tensor* k = node->src[2];
-    const int rows = static_cast<int>(q->ne[1]);
+    // Several images (CheckQkAttention): the mask's planes, each image's
+    // rows the query's rows over them.
+    const ggml_tensor* packed = node->src[4];
+    const auto images = static_cast<int>(packed->ne[3]);
+    const int rows = static_cast<int>(q->ne[1] / images);
     const int heads = static_cast<int>(q->ne[0] / kF16D);
     const int heads_k = static_cast<int>(k->ne[0] / kF16D);
     const dim3 grid(static_cast<unsigned>((rows + kF16Br - 1) / kF16Br),
-                    static_cast<unsigned>(heads));
+                    static_cast<unsigned>(heads), static_cast<unsigned>(images));
+    const auto plane = static_cast<std::int64_t>(packed->nb[3] / sizeof(half));
     const auto smem = static_cast<std::size_t>(SmemForF16(kF16Depth));
     const auto* qb = static_cast<const nv_bfloat16*>(q->data);
     const auto* kb = static_cast<const nv_bfloat16*>(k->data);
@@ -976,12 +1005,12 @@ std::expected<void, KernelFailure> RunQkAttention(LaunchContext& launch, ggml_te
         FlashForwardBf16RowMajorKernel<kF16Depth, true, true, WeightT>
             <<<grid, kF16Threads, smem, context.stream()>>>(qb, kb, vb, mask, node->data, rows,
                                                             rows, cells, heads, heads_k, scale, wq,
-                                                            table, eps);
+                                                            table, eps, plane);
       } else {
         FlashForwardBf16RowMajorKernel<kF16Depth, false, true, WeightT>
             <<<grid, kF16Threads, smem, context.stream()>>>(qb, kb, vb, mask, node->data, rows,
                                                             rows, cells, heads, heads_k, scale, wq,
-                                                            table, eps);
+                                                            table, eps, plane);
       }
     };
     if (node->src[1]->type == GGML_TYPE_F32)

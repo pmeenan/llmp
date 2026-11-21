@@ -290,6 +290,26 @@ TEST(IrLayoutTest, IdentityRepeatComposesWithASplitBroadcast) {
   }
 }
 
+// An image batch's conditioning (slice IMGB): a split broadcast repeated
+// over the images, read as channel rows of every image's rows. The repeat
+// of the cheap split stays cheap (made where read, in the rows' order):
+// no copy.
+TEST(IrLayoutTest, RepeatedSplitBroadcastStaysCheap) {
+  ir::Builder b;
+  const auto side = [&](std::uint64_t rows) {
+    const auto x = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({1, 8})));
+    return b.Repeat(x, ir::ShapeOf({rows, 8}));
+  };
+  const auto joined = b.Concat(side(3), side(2), 0);
+  const auto images =
+      b.Reshape(b.Repeat(joined, ir::ShapeOf({5, 8, 3})), ir::ShapeOf({1, 5, 8, 3}));
+  const auto rows = b.Reshape(b.Cont(b.Permute(images, {1, 2, 0, 3})), ir::ShapeOf({8, 15}));
+  b.Output(b.LayerNorm(rows, 1e-6F));
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << Failed(graph, &ir::VerifyError::detail).value_or("");
+  ExpectSunkExact(*graph, &PlainFill, 0, "repeated split broadcast");
+}
+
 TEST(IrLayoutTest, DecoderSinksExactly) {
   auto profile = ::llmp::test_support::QwenImageProfile().vae;
   profile.z_dim = 16;

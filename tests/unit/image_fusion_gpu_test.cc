@@ -139,25 +139,42 @@ mo::ImageDenoiserProfile SmallDenoiser(std::uint32_t heads, std::uint32_t mlp,
   return p;
 }
 
-// Flow inputs: text rows, latent, sinusoid, positions, mask, dt.
+// Flow inputs: text rows, latent, sinusoid, positions, mask, dt. With
+// several images (an image batch on the images axis), image n's own text
+// is n rows shorter (at least one), its padding rows attending only
+// themselves and hidden from every other row (the batch's masks): each
+// image's mask plane differs.
 void FlowInputs(const co::SpatialGraph& graph, std::uint32_t text, std::uint32_t grid,
-                std::vector<std::vector<float>>& inputs, std::uint64_t seed) {
+                std::vector<std::vector<float>>& inputs, std::uint64_t seed,
+                std::uint32_t images = 1) {
   Draw draw{seed};
   const std::uint32_t rows = text + grid * grid;
+  const std::size_t total = std::size_t{rows} * images;
   for (const auto id : graph.graph().inputs()) {
     const auto& format = graph.graph().tensor(id).format;
     std::uint64_t count = 1;
     for (std::size_t d = 0; d < format.shape.rank; ++d) count *= format.shape.ne[d];
     std::vector<float> values(count);
+    const auto own = [&](std::uint32_t n) { return std::max<std::uint32_t>(text - n, 1); };
     if (format.encoding == fm::Encoding::kI32) {
-      for (std::uint32_t r = 0; r < rows; ++r) {
-        const auto position = mo::ImageDenoiserPosition(text, grid, grid, r);
-        for (std::uint32_t a = 0; a < 3; ++a)
-          values[r + std::size_t{rows} * a] = static_cast<float>(position[a]);
+      for (std::uint32_t n = 0; n < images; ++n)
+        for (std::uint32_t r = 0; r < rows; ++r) {
+          const auto t = own(n);
+          const auto row = r < t ? r : r < text ? t - 1 : t + (r - text);
+          const auto position = mo::ImageDenoiserPosition(t, grid, grid, row);
+          for (std::uint32_t a = 0; a < 3; ++a)
+            values[std::size_t{n} * rows + r + total * a] = static_cast<float>(position[a]);
+        }
+    } else if (count == std::uint64_t{rows} * rows * images) {
+      for (std::uint32_t n = 0; n < images; ++n) {
+        const auto t = own(n);
+        float* plane = values.data() + std::size_t{rows} * rows * n;
+        for (std::uint32_t q = 0; q < rows; ++q)
+          for (std::uint32_t k = 0; k < rows; ++k) {
+            const bool hidden = q < t ? k > q : q < text ? k != q : (k >= t && k < text);
+            if (hidden) plane[k + std::size_t{rows} * q] = -INFINITY;
+          }
       }
-    } else if (count == std::uint64_t{rows} * rows) {
-      for (std::uint32_t q = 0; q < text; ++q)
-        for (std::uint32_t k = q + 1; k < rows; ++k) values[k + std::size_t{rows} * q] = -INFINITY;
     } else if (count == 1) {
       values[0] = -0.05F;
     } else {
@@ -187,6 +204,7 @@ struct FlowShape {
   // The q/k and text norm scales stored F32, as the importer widens them
   // (WeightRole::f32_read; NORMW-4's 65 DiT tensors), the rest BF16.
   bool f32_norms = false;
+  std::uint32_t images = 1;  // an image batch on the images axis
 };
 // The image's fused implementations, each in some case's plan (a gated
 // residual alone, kGatedResidualSplitName, is not: every flow joins each
@@ -605,11 +623,12 @@ class ImageFusionGpu : public ::testing::Test {
           t.format = ir::Dense(fm::Encoding::kF32, t.format.shape);
     const std::array<std::span<const co::BoundTensor>, 1> tables{tensors};
     const std::uint32_t rows = shape.text + image_rows;
-    const std::array owners{co::SpatialOwner{0, {1, shape.text, profile.context, 1}}};
-    const std::array ports{co::SpatialInput{0, 0, {1, image_rows, profile.in_channels, 1}},
+    const std::uint64_t images = shape.images;
+    const std::array owners{co::SpatialOwner{0, {1, shape.text, profile.context, images}}};
+    const std::array ports{co::SpatialInput{0, 0, {1, image_rows, profile.in_channels, images}},
                            co::SpatialInput{0, 1, {1, 2, profile.timestep_dim, 1}},
-                           co::SpatialInput{0, 2, {rows, 3, 1, 1}, fm::Encoding::kI32},
-                           co::SpatialInput{0, 3, {rows, rows, 1, 1}},
+                           co::SpatialInput{0, 2, {rows * images, 3, 1, 1}, fm::Encoding::kI32},
+                           co::SpatialInput{0, 3, {rows, rows, 1, images}},
                            co::SpatialInput{0, 4, {1, 1, 1, 1}}};
     auto graph = co::BuildSpatialStep(mapped->spec, tables, owners, Unbounded(),
                                       {.links = mapped->links,
@@ -620,7 +639,7 @@ class ImageFusionGpu : public ::testing::Test {
     EXPECT_TRUE(graph) << Failed(graph).value_or("");
     if (!graph) return nullptr;
     c.graph.emplace(std::move(*graph));
-    FlowInputs(*c.graph, shape.text, shape.grid, c.inputs, 7);
+    FlowInputs(*c.graph, shape.text, shape.grid, c.inputs, 7, shape.images);
     Prepare(c, 11);
     if (HasFatalFailure()) return nullptr;
     return &c;
@@ -813,6 +832,46 @@ TEST_F(ImageFusionGpu, FlowsAndDecoderMatchTheOracle) {
     EXPECT_TRUE(std::ranges::any_of(cases, [&](const auto& c) {
       return !c->name.ends_with("_primitive") && c->plan.contains(std::string(implementation));
     })) << implementation;
+}
+
+// An image batch (slice IMGB): two and three images on the images axis of
+// one owner, each with its own mask plane, take the single image's fusions
+// (no attention, softmax or unfused modulation left) and match the oracle.
+// Width 256 (two heads) at two and three images, and the source's width
+// (thirty-two heads, the 4096-wide modulation kernels) at two; at two images
+// also with the importer-widened F32 norm scales (NORMW-4/5: the query norm
+// weight F32 in the fused attention over images).
+TEST_F(ImageFusionGpu, ImageBatchTakesTheFusionsAndMatchesTheOracle) {
+  for (const auto [heads, images, f32_norms] : std::array<std::array<std::uint32_t, 3>, 5>{
+           {{2, 2, 0}, {2, 3, 0}, {32, 2, 0}, {2, 2, 1}, {32, 2, 1}}}) {
+    const auto name =
+        std::format("batch{}_w{}{}", images, heads * 128, f32_norms != 0 ? "_f32_norms" : "");
+    Case* c = FlowCase({.name = name,
+                        .heads = heads,
+                        .mlp = heads == 2 ? 512U : 1024U,
+                        .text = 8,
+                        .grid = 6,
+                        .f32_norms = f32_norms != 0,
+                        .images = images});
+    ASSERT_NE(c, nullptr);
+    ASSERT_FALSE(HasFatalFailure());
+    for (const auto implementation :
+         {kg::kQkAttentionName, kg::kAttentionMaskPackName, kg::kRopeTableName,
+          kg::kNormRopeSectionsName, kg::kSwiGluBf16Name, kg::kLayerNormModulateSplitName,
+          kg::kGatedResidualModulateSplitName})
+      EXPECT_TRUE(c->plan.contains(std::string(implementation))) << name << ": " << implementation;
+    for (const auto& [implementation, steps] : c->plan) {
+      EXPECT_EQ(implementation.find("soft_max"), std::string::npos)
+          << name << ": " << implementation;
+      EXPECT_NE(implementation, kg::kAttentionF32) << name;
+      // Nor an unfused layer norm or repeated conditioning (the single
+      // image's plan has neither).
+      EXPECT_NE(implementation, "ggml.norm") << name;
+      EXPECT_NE(implementation, "ggml.repeat") << name;
+    }
+    Check(*c, 5e-3);
+    ASSERT_FALSE(HasFatalFailure());
+  }
 }
 
 // Width 256 (two heads): where the run-time path's split broadcast and

@@ -2330,11 +2330,23 @@ struct ImageInput {
 class Image : public Served {
  public:
   bool llm() const override { return false; }
-  // Called outside the request lease; before activation/execution for a request's first image, and after it for the next images of an n-image request. Legacy
-  // adapters may retain their registered-request restriction.
+  // Called outside the request lease, before activation/execution or after
+  // a completed generation. Legacy adapters may retain their
+  // registered-request restriction.
   virtual Status PrepareRequest(const ImageInput&) {
     return std::unexpected("this image adapter cannot replace its registered request");
   }
+  // A batch of images generated as one (slice IMGB): each its own prompt,
+  // seed or noise and output, one size and step count, at most
+  // batch_capacity(); its denoising steps run every member at once, and
+  // Finish's hash is each member's pixels' SHA-256 in order, comma-separated.
+  // One input is PrepareRequest.
+  virtual Status PrepareBatch(std::span<const ImageInput> inputs) {
+    if (inputs.size() == 1) return PrepareRequest(inputs.front());
+    return std::unexpected("this image adapter generates one image at a time");
+  }
+  // The most images one batch takes (its graphs' owners).
+  virtual std::size_t batch_capacity() const { return 1; }
   // Encode and the first denoising step (the swap table's endpoint); its
   // noise prediction's SHA-256.
   virtual Status FirstOutput(std::string& sha) = 0;
@@ -2757,6 +2769,7 @@ class Server {
   bool HasActiveNonStateWork() const;
   void TouchActivity() noexcept { last_activity_ = Clock::now(); }
   bool AnyResidentState();
+  const ServingOptions& serving_options() const { return options_; }
 
  private:
   struct Activation;

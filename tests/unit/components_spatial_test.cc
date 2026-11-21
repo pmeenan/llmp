@@ -2086,6 +2086,104 @@ TEST(SpatialComponentsTest, ConditionedBlockConsumesBothCarriesAndOwnerLocalType
   }
 }
 
+// Slice IMGB: two images on the images axis of one owner (an image batch)
+// are each their own block: every product and norm spans both images' rows,
+// each image attends only its own rows under its own mask plane, and the
+// modulation repeats over the images. Each image equals the independent
+// block oracle of that image alone.
+TEST(SpatialComponentsTest, ImagesAxisBatchesBlocksWithEachImageAttendingItself) {
+  auto p = ::llmp::test_support::QwenImageProfile().denoiser;
+  p.blocks = 1;
+  p.width = 16;
+  p.heads = 2;
+  p.head_dim = 8;
+  p.mlp = 48;
+  p.timestep_dim = 4;
+  p.rope_axes = {2, 2, 4};
+  const auto source = model::DenoiserTensors(p, ::llmp::test_support::QwenImageNames().denoiser);
+  auto mapped = ::llmp::test_support::QwenImageBlockGraph(WithDenoiser(p), 2);
+  ASSERT_TRUE(mapped) << Failed(mapped).value_or("");
+  const auto tensors = BlockTensors(source);
+  const std::array<std::span<const BoundTensor>, 1> tables{tensors};
+  constexpr std::uint64_t kRows = 6, kImages = 2;
+  const std::array owners{SpatialOwner{0, {1, kRows, 16, kImages}}};
+  const std::vector<SpatialInput> ports{{0, 0, {1, 2, p.timestep_dim, 1}},
+                                        {0, 1, {kRows * kImages, 3, 1, 1}, format::Encoding::kI32},
+                                        {0, 2, {kRows, kRows, 1, kImages}}};
+  Budget budget;
+  auto graph =
+      BuildSpatialStep(mapped->spec, tables, owners, budget.Payment(),
+                       {.links = mapped->links, .exports = mapped->exports, .inputs = ports});
+  ASSERT_TRUE(graph) << Failed(graph).value_or("");
+  ASSERT_EQ(graph->graph().inputs().size(), 4U);
+  ASSERT_EQ(graph->graph().outputs().size(), 2U);
+  auto exec = ref::Executor::Create(graph->graph());
+  ASSERT_TRUE(exec) << Failed(exec, &ref::ExecFailure::detail).value_or("");
+  BlockWeights weights;
+  for (const auto& weight : graph->weights()) {
+    const auto& format = graph->graph().tensor(weight.tensor).format;
+    std::size_t n = 1;
+    for (auto extent : format.shape.ne) n *= extent;
+    auto& data = weights[weight.parts[0].first];
+    data.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+      data[i] =
+          format.shape.rank == 1
+              ? 1.0F + static_cast<float>(i % 3) / 16
+              : static_cast<float>(static_cast<int>((i * 13 + weights.size() * 7) % 23) - 11) / 64;
+    ASSERT_TRUE(exec->BindValues(weight.tensor, data));
+  }
+  std::vector<float> stream, sinusoid(2 * p.timestep_dim), mask;
+  std::vector<std::int64_t> positions(3 * kRows * kImages);
+  for (std::size_t i = 0; i < sinusoid.size(); ++i) sinusoid[i] = static_cast<float>(i) / 8;
+  std::array<std::array<std::vector<double>, 2>, kImages> expected;
+  for (std::uint64_t n = 0; n < kImages; ++n) {
+    // Image 1's text prefix is one row shorter: its second row is padding,
+    // seen only by itself.
+    const std::uint64_t text = n == 0 ? 2 : 1;
+    std::vector<float> x(kRows * p.width), m(kRows * kRows, 0.0F);
+    std::vector<std::int64_t> pos(3 * kRows);
+    for (std::size_t i = 0; i < x.size(); ++i)
+      x[i] = static_cast<float>(static_cast<int>((i * 7 + n * 5) % 19) - 9) / 8;
+    for (std::uint64_t row = 0; row < kRows; ++row) {
+      pos[row] = static_cast<std::int64_t>(row + n);
+      pos[kRows + row] = static_cast<std::int64_t>(row / 2) - 1;
+      pos[2 * kRows + row] = static_cast<std::int64_t>(row % 2) - 1;
+      for (std::uint64_t key = 0; key < kRows; ++key) {
+        const bool hidden = row < text ? key > row
+                            : row < 2  ? key != row
+                                       : (key >= text && key < 2);
+        m[key + kRows * row] = hidden ? -std::numeric_limits<float>::infinity() : 0.0F;
+      }
+    }
+    stream.insert(stream.end(), x.begin(), x.end());
+    mask.insert(mask.end(), m.begin(), m.end());
+    for (std::uint64_t axis = 0; axis < 3; ++axis)
+      for (std::uint64_t row = 0; row < kRows; ++row)
+        positions[n * kRows + row + kRows * kImages * axis] = pos[row + kRows * axis];
+    const std::vector<double> xd(x.begin(), x.end()), t(sinusoid.begin(), sinusoid.end()),
+        pd(pos.begin(), pos.end()), md(m.begin(), m.end());
+    expected[n] = BlockOracle(p, kRows, xd, t, pd, md, weights);
+  }
+  ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], stream));
+  ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[1], sinusoid));
+  ASSERT_TRUE(exec->BindInts(graph->graph().inputs()[2], positions));
+  ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[3], mask));
+  ASSERT_TRUE(exec->Run());
+  for (std::size_t branch = 0; branch < 2; ++branch) {
+    auto actual = exec->Values(graph->graph().outputs()[branch]);
+    ASSERT_TRUE(actual);
+    const auto plane = expected[0][branch].size();
+    // The final scale (branch 1) is the step's, every image's alike.
+    const std::uint64_t planes = branch == 0 ? kImages : 1;
+    ASSERT_EQ(actual->size(), plane * planes) << "branch " << branch;
+    for (std::uint64_t n = 0; n < planes; ++n)
+      for (std::size_t i = 0; i < plane; ++i)
+        EXPECT_NEAR((*actual)[n * plane + i], expected[n][branch][i], 2e-5)
+            << "image " << n << " branch " << branch << " at " << i;
+  }
+}
+
 TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePositionFormula) {
   const auto& p = ::llmp::test_support::QwenImageProfile().denoiser;
   spec::Stage stage{.name = "rotation", .role = spec::StageRole::kDenoiser, .artifact = 0};

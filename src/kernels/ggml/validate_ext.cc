@@ -1712,11 +1712,10 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
   if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
     return Rejected("F32 Q, F16 K and V, into F32");
   }
-  if (sinks != nullptr &&
-      (!Bound(sinks) || !IsF32(sinks) || sinks->ne[0] != q->ne[2] ||
-       ggml_nelements(sinks) != q->ne[2] || sinks->nb[0] != sizeof(float) ||
-       !Aligned(sinks, sizeof(float)) || !AllSane({sinks}) || !AllCurrent({sinks}) ||
-       !Disjoint(node, sinks, false))) {
+  if (sinks != nullptr && (!Bound(sinks) || !IsF32(sinks) || sinks->ne[0] != q->ne[2] ||
+                           ggml_nelements(sinks) != q->ne[2] || sinks->nb[0] != sizeof(float) ||
+                           !Aligned(sinks, sizeof(float)) || !AllSane({sinks}) ||
+                           !AllCurrent({sinks}) || !Disjoint(node, sinks, false))) {
     return Rejected("sinks: one current F32 a query head");
   }
   if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
@@ -1733,10 +1732,13 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
     return Rejected("flash attention on an empty or unmeasurable tensor");
   }
   if ((k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[3] != v->ne[3]) || k->ne[2] <= 0 ||
-      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || node->ne[0] != head ||
-      node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != 1) {
+      q->ne[2] % k->ne[2] != 0 || q->ne[3] < 1 || k->ne[3] != q->ne[3] || node->ne[0] != head ||
+      node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != q->ne[3]) {
+    // Several images (ne[3], slice IMGB): independent attentions, image i's
+    // queries over image i's keys (no broadcast of K/V over images).
     return Rejected("multi-head attention whose shapes do not follow ggml_flash_attn_ext's");
   }
+  if (q->ne[3] > 65535) return Rejected("FA2 prefill beyond its grid's z extent");
   if (k->ne[1] % 128 != 0) {
     return Rejected("FA2 prefill reads whole 128-cell key tiles");
   }
@@ -1760,7 +1762,8 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
     if (!Bound(mask) || mask->type != GGML_TYPE_F16 || !AllSane({mask}) || !AllCurrent({mask}) ||
         mask->nb[0] != sizeof(ggml_fp16_t) || !Aligned(mask, 16) || mask->nb[1] % 16 != 0 ||
         mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
-        mask->ne[3] != 1 || !Disjoint(node, mask, false))
+        (mask->ne[3] != 1 && (mask->ne[3] != q->ne[3] || mask->nb[3] % 16 != 0)) ||
+        !Disjoint(node, mask, false))
       return Rejected("FA2 prefill needs a current disjoint F16 mask at 16-byte rows");
   }
   if (!AllCurrent(operands)) {

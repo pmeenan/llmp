@@ -334,6 +334,10 @@ struct Fragment {
   bool narrow = false;
   bool narrowed = false;
   bool spatial_layout = false;
+  // A spatial fragment's images (SpatialShape::images): its stream's rows
+  // are that many images' rows, image after image. Row-local arithmetic
+  // ignores it; a stateless attention attends within each image.
+  std::uint64_t spatial_images = 1;
   // An output head's rows past which no greedy choice reads: its
   // tokenizer's vocabulary where the head is wider (RE-050;
   // StepOptions::vocabulary), so a padding row never wins; 0: every row.

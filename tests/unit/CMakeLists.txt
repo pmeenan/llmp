@@ -224,7 +224,7 @@ llmp_gtest(voice_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.
-add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc)
+add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc image_wave_policy_test.cc)
 target_link_libraries(api_test PRIVATE llmp_runtime llmp_spec llmp_json llmp_test_audio)
 # DocIn-2b: the PDF routes' end-to-end tests run the real llmp-pdf when the
 # pdf module is built (they skip otherwise: read a Skipped result, RE-053).

@@ -166,6 +166,11 @@ struct ServingOptions {
   // gates. Absent from configuration; the service sets it from
   // LLMP_DIAGNOSTIC_SKIP_TURN_CHECKPOINTS=1, as its test hooks.
   bool diagnostic_skip_turn_checkpoints = false;
+  // A measurement diagnostic (slice IMGB): the most images an image batch
+  // takes (1: one image at a time, the sequential arm); 0 leaves the
+  // pipeline's own capacity. Absent from configuration; the service sets it
+  // from LLMP_DIAGNOSTIC_IMAGE_BATCH.
+  std::uint32_t diagnostic_image_batch = 0;
   // A test diagnostic (slice P3a): every LLM set up for injected rows
   // (ComponentBuildOptions::injected_prompts), so Branch::BeginMediaPrompt
   // takes an encoder's rows; the chat route does not read it.

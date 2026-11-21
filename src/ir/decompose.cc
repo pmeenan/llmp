@@ -1193,14 +1193,16 @@ Outputs DecomposeSplitModulate(D& d, const ParamBytes& params) {
     }
     side = f32(d.s(gated ? 2 : 1));
   } else {
+    // Rows [C, R] or several images' [C, R, N]: each image's rows split
+    // alike (an image batch's conditioning, repeated over its images).
     const TensorDesc& x = d.t(d.s(0));
-    const std::uint64_t cols = x.ne(0), rows = x.ne(1);
+    const std::uint64_t cols = x.ne(0), rows = x.ne(1), images = x.ne(2);
     const TensorId a = d.s(gated ? 2 : 1), bv = d.s(gated ? 3 : 2);
-    if (!d.check(x.shape().rank <= 2 && p.split <= rows &&
+    if (!d.check(x.shape().rank <= 3 && p.split <= rows &&
                      d.t(a).shape().ne == ShapeOf({cols}).ne &&
                      d.t(bv).shape().ne == ShapeOf({cols}).ne &&
                      (!gated || d.t(d.s(1)).shape().ne == x.shape().ne),
-                 GraphError::kShape, "rows [C, R] and two [C] vectors split within R"))
+                 GraphError::kShape, "rows [C, R, N] and two [C] vectors split within R"))
       return {};
     const auto rows_of = [&](TensorId v, std::uint64_t n) {
       return b.Repeat(b.Reshape(d.Packed(v), ShapeOf({cols, 1})), ShapeOf({cols, n}));
@@ -1208,6 +1210,7 @@ Outputs DecomposeSplitModulate(D& d, const ParamBytes& params) {
     side = p.split == 0      ? rows_of(bv, rows)
            : p.split == rows ? rows_of(a, rows)
                              : b.Concat(rows_of(a, p.split), rows_of(bv, rows - p.split), 1);
+    if (images > 1) side = b.Repeat(side, ShapeOf({cols, rows, images}));
   }
   if (gated) {
     return One(b.Add(f32(d.s(0)), b.Mul(f32(d.s(1)), b.Unary(side, UnaryFn::kTanh))));
@@ -1219,17 +1222,21 @@ Outputs DecomposeAttentionMaskPack(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(1, 1)) return {};
   const auto p = Get<MaskPackParams>(params);
+  // A plane each image's: [C, R, 1, N], each padded alike.
   const TensorDesc& m = d.t(d.s(0));
-  const std::uint64_t cols = m.ne(0), rows = m.ne(1);
-  if (!d.check(m.shape().rank <= 2 && p.cells >= cols && p.rows >= rows, GraphError::kShape,
-               "a mask [C, R] padded to at least its extents"))
+  const std::uint64_t cols = m.ne(0), rows = m.ne(1), planes = m.ne(3);
+  if (!d.check(m.ne(2) == 1 && p.cells >= cols && p.rows >= rows, GraphError::kShape,
+               "a mask [C, R, 1, N] padded to at least its extents"))
     return {};
+  const auto fill = [&](std::uint64_t c, std::uint64_t r) {
+    return planes == 1 ? ShapeOf({c, r}) : ShapeOf({c, r, 1, planes});
+  };
   TensorId out = b.Convert(d.s(0), format::Encoding::kF16);
   const float inf = -std::numeric_limits<float>::infinity();
   if (p.cells > cols)
-    out = b.Concat(out, b.Fill(ShapeOf({p.cells - cols, rows}), inf, format::Encoding::kF16), 0);
+    out = b.Concat(out, b.Fill(fill(p.cells - cols, rows), inf, format::Encoding::kF16), 0);
   if (p.rows > rows)
-    out = b.Concat(out, b.Fill(ShapeOf({p.cells, p.rows - rows}), inf, format::Encoding::kF16), 1);
+    out = b.Concat(out, b.Fill(fill(p.cells, p.rows - rows), inf, format::Encoding::kF16), 1);
   return One(out);
 }
 
@@ -1268,36 +1275,50 @@ Outputs DecomposeQkAttention(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(6, 6)) return {};
   const auto p = Get<QkAttentionParams>(params);
+  // Several images: the mask's planes (N), the rows [N · R] image after
+  // image, each image's queries over its own keys and mask plane.
   const TensorDesc& q = d.t(d.s(0));
   const TensorDesc& k = d.t(d.s(2));
   const TensorDesc& table = d.t(d.s(5));
-  const std::uint64_t dim = 2 * table.ne(1), rows = q.ne(1);
-  if (!d.check(dim != 0 && q.ne(0) % dim == 0 && k.ne(0) % dim == 0 && k.ne(1) == rows &&
+  const TensorDesc& planes = d.t(d.s(4));
+  const std::uint64_t dim = 2 * table.ne(1), total = q.ne(1), images = planes.ne(3);
+  const std::uint64_t rows = images != 0 ? total / images : 0;
+  if (!d.check(dim != 0 && q.ne(0) % dim == 0 && k.ne(0) % dim == 0 && k.ne(1) == total &&
                    d.t(d.s(3)).shape().ne == k.shape().ne && table.ne(0) == 2 &&
-                   table.ne(2) == rows && (q.ne(0) / dim) % (k.ne(0) / dim) == 0 &&
-                   d.t(d.s(4)).ne(0) >= rows && d.t(d.s(4)).ne(1) >= rows,
-               GraphError::kShape, "q, k, v heads of the table's width over one set of rows"))
+                   table.ne(2) == total && (q.ne(0) / dim) % (k.ne(0) / dim) == 0 && images != 0 &&
+                   total % images == 0 && planes.ne(2) == 1 && planes.ne(0) >= rows &&
+                   planes.ne(1) >= rows,
+               GraphError::kShape, "q, k, v heads of the table's width over each image's rows"))
     return {};
   const std::uint64_t heads = q.ne(0) / dim, kv_heads = k.ne(0) / dim;
+  // [dim, heads, N · R] to the attention's [dim, R, heads, N].
+  const auto per_image = [&](TensorId t, std::uint64_t h) {
+    if (images == 1) return b.Permute(t, {0, 2, 1, 3});
+    return b.Permute(b.Reshape(t, ShapeOf({dim, h, rows, images})), {0, 2, 1, 3});
+  };
   TensorId w = d.s(1);
   if (d.t(w).format.encoding != format::Encoding::kF32) w = b.Convert(w, format::Encoding::kF32);
   TensorId qh =
-      b.Mul(b.RmsNorm(b.Reshape(d.Packed(d.s(0)), ShapeOf({dim, heads, rows})), p.eps), w);
+      b.Mul(b.RmsNorm(b.Reshape(d.Packed(d.s(0)), ShapeOf({dim, heads, total})), p.eps), w);
   qh = b.Rope(qh, d.s(5), {},
               {.mode = RopeMode::kNormal, .table = true, .dims = static_cast<std::uint32_t>(dim)});
-  const TensorId qa = b.Cont(b.Permute(qh, {0, 2, 1, 3}));
+  const TensorId qa = b.Cont(per_image(qh, heads));
   const TensorId ka =
-      b.Cont(b.Permute(b.Reshape(d.Packed(d.s(2)), ShapeOf({dim, kv_heads, rows})), {0, 2, 1, 3}));
+      b.Cont(per_image(b.Reshape(d.Packed(d.s(2)), ShapeOf({dim, kv_heads, total})), kv_heads));
   const TensorId va =
-      b.Permute(b.Reshape(d.Packed(d.s(3)), ShapeOf({dim, kv_heads, rows})), {0, 2, 1, 3});
+      per_image(b.Reshape(d.Packed(d.s(3)), ShapeOf({dim, kv_heads, total})), kv_heads);
   const TensorId masks = d.Packed(d.s(4));
   const TensorDesc packed = d.t(masks);
   const std::uint64_t unit = UnitBytes(packed.format);
-  const TensorId mask = b.View(
-      masks, ShapeOf({rows, rows}),
-      {unit, unit * packed.ne(0), unit * packed.ne(0) * rows, unit * packed.ne(0) * rows}, 0);
+  const std::uint64_t plane = unit * packed.ne(0) * packed.ne(1);
+  const TensorId mask = images == 1 ? b.View(masks, ShapeOf({rows, rows}),
+                                             {unit, unit * packed.ne(0), unit * packed.ne(0) * rows,
+                                              unit * packed.ne(0) * rows},
+                                             0)
+                                    : b.View(masks, ShapeOf({rows, rows, 1, images}),
+                                             {unit, unit * packed.ne(0), plane, plane}, 0);
   const TensorId out = b.Attention(qa, ka, va, mask, {}, {.scale = p.scale});
-  return One(b.Reshape(out, ShapeOf({dim * heads, rows})));
+  return One(b.Reshape(out, ShapeOf({dim * heads, total})));
 }
 
 Outputs DecomposeMatMulGlu(D& d, const ParamBytes& params) {

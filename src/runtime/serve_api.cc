@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -199,6 +200,16 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
   if (const char* skip = std::getenv("LLMP_DIAGNOSTIC_SKIP_TURN_CHECKPOINTS");
       skip != nullptr && std::string_view(skip) == "1") {
     serving.diagnostic_skip_turn_checkpoints = true;
+  }
+  // The image batching measurement's arms (ServingOptions::diagnostic_
+  // image_batch; a diagnostic, never in configuration).
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+  if (const char* cap = std::getenv("LLMP_DIAGNOSTIC_IMAGE_BATCH"); cap != nullptr) {
+    std::uint32_t value = 0;
+    const std::string_view text(cap);
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size())
+      serving.diagnostic_image_batch = value;
   }
   // The drafter calibration screen's records (ServingOptions::
   // diagnostic_draft_calibration; a diagnostic, never in configuration).

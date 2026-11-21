@@ -1562,11 +1562,22 @@ live LLM step graph) and the remaining open M3.5 items close:
         seed, a seed reproducible; the n = 1 path is the one `image_generation_gpu_test` gates
         against the reference fixture). Seeds above INT64_MAX do not round-trip through the
         int64 seed parsers (open, with the image wave).
+      - *IMGB (2026-11-21, [report](experiments/m35-image-batching/README.md); not landed):*
+        concurrent image requests and one request's `n` images denoise as one wave (images
+        axis of the denoiser, port views, padded prompts, halving on room); every batched
+        image within its solo bound (43.9-51.5 dB), the single image's pixels unchanged.
+        Round 2 (census): the 512² decoder ran GGML's direct convolution (the tiled one was
+        admitted for the 1024² shapes only; now any one-image 3×3 shape in the screened envelope on the GB10): 512²
+        2.40× on the BF16-norm artifacts (0.2559 images/s), 2.14× main and 0.229 images/s (1.30× diffusers) on the F32-norm ones installed since NORMW-4/5, whose per-step cost at 512² is about 14% higher (183 against about 160 ms; IMGB and main step alike); the wave lost the denoiser's fused
+        attention and split modulation (both now take the images axis). The wave wins 1.05×
+        only at 1024² n = 4 (1.06×); elsewhere 0.81-1.03× (compute-bound from 512²), so a
+        measured policy (`image_wave_policy.h`) runs waves only where they win.
+      - *Open (IMGB follow-up):* Qwen-Image 512² per-step cost on the F32-norm artifacts (183 ms against about 160 ms on the BF16 ones; main shows the same 184 ms, so NORMW-4/5, not IMGB; NORMW-4/5 timed 1024² only): find the kernel that costs more at one image and fix it in the component.
       - *Open (everything below refuses with `400` today, no stand-in output):* Qwen-Image
         edits (`/v1/images/edits`, `/sdapi/v1/img2img`: a VAE encoder stage and edit
-        conditioning; the checkpoint's edit path needs a reference check first); an image
-        wave that runs concurrent requests (and one request's `n` images) as one batch
-        instead of in turn (rule 11); Ming-Image-0.1-Design composition (P7b); video
+        conditioning; the checkpoint's edit path needs a reference check first); the image
+        wave's speed (IMGB: wins only at 1024² n = 4; the 512² forced wave's 0.81-0.98× loss is
+        undiagnosed; the policy keeps those sizes in turn); Ming-Image-0.1-Design composition (P7b); video
         generation (MiniMax-H3, LTX-2.5: no component, mapping or `kVideo` runner;
         `GenerateVideo`); speech models other than Qwen3-TTS 0.6B CustomVoice (Breeze-TTS-2,
         Kokoro, Qwen3-TTS 1.7B/VoiceDesign/Base) and reference-audio voice cloning (the speaker

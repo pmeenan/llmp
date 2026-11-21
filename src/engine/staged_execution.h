@@ -31,6 +31,13 @@ struct StagedPort {
   // its contents what that writer's completed job left. A port is external,
   // initial or an earlier stage's output, exactly one of them.
   bool external = false;
+  // A view of another port's bytes from `view_offset` on (its own format's
+  // extent, within that port): no memory of its own, never external or
+  // initial. A batch's members read and write their own part of one port
+  // through views (an image batch's per-member text rows and latents, slice
+  // IMGB). Reading a view needs its port or the view written before.
+  std::optional<std::uint32_t> view_of{};
+  std::uint64_t view_offset = 0;
 };
 struct StagedProgram {
   std::shared_ptr<const components::SpatialGraph> graph;
@@ -54,6 +61,11 @@ struct StagedProgram {
   // host in output order at 256-byte offsets (a batched stage's one output
   // an owner, each request's own result). `finish` then reads them all.
   bool observe_all = false;
+  // The pipeline stage this program is a run of, where it differs from its
+  // place in the geometry (an image batch's several text stages, slice
+  // IMGB): its plans' active stage, which its weights' and numerical
+  // grants' stage must name. None: its place.
+  std::optional<std::uint16_t> pipeline_stage{};
 };
 struct StagedInvocation {
   std::uint32_t stage = 0;

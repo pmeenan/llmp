@@ -43,18 +43,23 @@ std::expected<spec::ModelSpec, std::string> BindImageStage(const spec::ModelSpec
 
 std::expected<void, std::string> ValidateImageStageOutputs(
     spec::StageRole role, std::span<const components::SpatialOwner> outputs,
-    const model::ImageProfile& profile, ImageStageGeometry geometry) {
+    const model::ImageProfile& profile, ImageStageGeometry geometry, std::uint32_t images) {
   auto dimensions = ImageStageDimensionsOf(profile, geometry);
   if (!dimensions) return std::unexpected(dimensions.error());
   if (role != spec::StageRole::kDenoiser && role != spec::StageRole::kVae)
     return std::unexpected("image stage output contract requires a denoiser or VAE");
+  // A batch of `images`: the denoiser's latents are its one owner's images,
+  // the decoder decodes each as an owner of its own.
+  const bool denoiser = role == spec::StageRole::kDenoiser;
   const auto expected =
-      role == spec::StageRole::kDenoiser
-          ? components::SpatialShape{1, dimensions->rows, profile.vae.z_dim, 1}
+      denoiser
+          ? components::SpatialShape{1, dimensions->rows, profile.vae.z_dim, images}
           : components::SpatialShape{geometry.width, geometry.height, profile.vae.out_channels, 1};
-  const auto ports = role == spec::StageRole::kDenoiser ? 2U : 1U;
-  if (outputs.size() != ports || std::ranges::any_of(outputs, [&](const auto& output) {
-        return output.owner != 0 || output.shape != expected;
+  const auto ports = denoiser ? 2U : images;
+  std::uint32_t at = 0;
+  if (images == 0 || outputs.size() != ports ||
+      std::ranges::any_of(outputs, [&](const auto& output) {
+        return output.owner != (denoiser ? 0U : at++) || output.shape != expected;
       }))
     return std::unexpected(
         "stored image topology output differs from the requested stage geometry");

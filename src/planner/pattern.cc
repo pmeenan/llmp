@@ -687,17 +687,28 @@ std::optional<Match> QkAttentionMatch(const MatchContext& c, NodeId anchor) {
   }
   const ir::Node& qr = c.node(plan->q_rot);
   const auto rope = qr.Params<ir::RopeSectionsParams>();
+  // Several images (q [D, R, H, N], an image batch's): each image's rows
+  // its own attention under its own mask plane ([R, R, 1, N]), the heads'
+  // rows [N · R] image after image (the products' and positions' rows).
   const ir::TensorDesc& mask = c.tensor(a.src[3]);
-  const std::uint64_t rows = c.tensor(a.src[0]).ne(1);
-  if (mask.format.encoding != format::Encoding::kF32 || mask.ne(0) != rows || mask.ne(1) != rows)
+  const ir::TensorDesc& qd = c.tensor(a.src[0]);
+  const std::uint64_t rows = qd.ne(1), images = qd.ne(3);
+  if (mask.format.encoding != format::Encoding::kF32 || mask.ne(0) != rows || mask.ne(1) != rows ||
+      mask.ne(2) != 1 || mask.ne(3) != images || c.tensor(a.src[1]).ne(3) != images ||
+      c.tensor(a.src[2]).ne(3) != images || c.tensor(a.src[1]).ne(1) != rows ||
+      std::ranges::any_of(plan->products, [&](NodeId p) {
+        return c.tensor(c.node(p).out[0]).ne(1) != rows * images;
+      }))
     return std::nullopt;
   const ir::MaskPackParams mp{.cells = static_cast<std::uint32_t>((rows + 255) / 256 * 256),
                               .rows = static_cast<std::uint32_t>(rows)};
   ir::TensorDesc packed;
-  packed.format = ir::Dense(format::Encoding::kF16, ir::ShapeOf({mp.cells, mp.rows}));
+  packed.format =
+      ir::Dense(format::Encoding::kF16, images == 1 ? ir::ShapeOf({mp.cells, mp.rows})
+                                                    : ir::ShapeOf({mp.cells, mp.rows, 1, images}));
   packed.nb = ir::NaturalStrides(packed.format);
   ir::TensorDesc table;
-  table.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, head_dim / 2, rows}));
+  table.format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, head_dim / 2, rows * images}));
   table.nb = ir::NaturalStrides(table.format);
   {
     const std::array<const ir::TensorDesc*, 1> src{&mask};
@@ -828,12 +839,62 @@ void QkAttentionRewrite(RewriteContext& c, const Match& m, std::size_t index) {
 // one over all). The image's blocks share their conditioning rows: the
 // match takes the rows' nodes only where `reader` alone reads them (else
 // they stay for their other readers, and the fused node reads the vectors).
+//
+// Several images (an image batch): the rows [C, R · N] of N images, each
+// image's R rows split alike, are a reshape of the split [C, R] repeated
+// over the images ([C, R, N]); or the [C, R, N] repeat itself. The fused
+// nodes then read rows [C, R, N] (`period` R, `images` N).
 struct SplitSide {
   std::vector<NodeId> nodes;
   TensorId a{}, b{};
   std::uint32_t split = 0;
+  std::uint64_t period = 0, images = 1;  // rows per image, images
 };
+std::optional<SplitSide> SplitRowsOf(const MatchContext& c, TensorId v, NodeId reader);
 std::optional<SplitSide> SplitSideOf(const MatchContext& c, TensorId v, NodeId reader) {
+  const ir::Graph& g = c.graph();
+  const ir::TensorDesc& vd = c.tensor(v);
+  if (c.external(v)) return std::nullopt;
+  // [C, R, N]: the repeat over the images of a split [C, R].
+  const auto images = [&](TensorId u, NodeId u_reader) -> std::optional<SplitSide> {
+    const ir::TensorDesc& ud = c.tensor(u);
+    const NodeId at = g.producer(u);
+    const ir::Node& r = c.node(at);
+    if (c.external(u) || ud.shape().rank != 3 || ud.ne(2) < 2 || r.key != Prim(Op::kRepeat) ||
+        c.tensor(r.src[0]).shape().ne != ir::ShapeOf({ud.ne(0), ud.ne(1)}).ne)
+      return std::nullopt;
+    auto side = SplitRowsOf(c, r.src[0], at);
+    if (!side) return std::nullopt;
+    side->period = ud.ne(1);
+    side->images = ud.ne(2);
+    // Taken whole where nothing else reads the repeat.
+    if (c.OnlyReader(u) == u_reader && !c.taken(at)) {
+      side->nodes.push_back(at);
+    } else {
+      side->nodes.clear();
+    }
+    return side;
+  };
+  if (vd.shape().rank == 3) return images(v, reader);
+  const NodeId at = g.producer(v);
+  const ir::Node& n = c.node(at);
+  if (vd.shape().rank <= 2 && n.key == Prim(Op::kReshape)) {
+    const ir::TensorDesc& ud = c.tensor(n.src[0]);
+    if (ud.shape().rank == 3 && ud.ne(0) == vd.ne(0) && ud.ne(1) * ud.ne(2) == vd.ne(1)) {
+      auto side = images(n.src[0], at);
+      if (!side) return std::nullopt;
+      if (!side->nodes.empty() && c.OnlyReader(v) == reader && !c.taken(at)) {
+        side->nodes.push_back(at);
+      } else {
+        side->nodes.clear();
+      }
+      return side;
+    }
+  }
+  return SplitRowsOf(c, v, reader);
+}
+// One image's: rows [C, R].
+std::optional<SplitSide> SplitRowsOf(const MatchContext& c, TensorId v, NodeId reader) {
   const ir::Graph& g = c.graph();
   const ir::TensorDesc& vd = c.tensor(v);
   if (vd.shape().rank > 2 || c.external(v)) return std::nullopt;
@@ -873,6 +934,7 @@ std::optional<SplitSide> SplitSideOf(const MatchContext& c, TensorId v, NodeId r
   } else {
     return std::nullopt;
   }
+  side.period = rows;
   // Taken whole where nothing else reads them.
   bool owned = c.OnlyReader(v) == reader;
   for (std::size_t k = 1; k < chain_size && owned; ++k) owned = c.OnlyReader(chain[k].second) == at;
@@ -923,6 +985,11 @@ bool OnlyBf16Products(const MatchContext& c, TensorId t) {
 
 struct SplitModulatePlan final : MatchDetail {
   bool bf16 = false;  // recorded in BF16 (OnlyBf16Products)
+  // Several images' rows [C, R · N] modulated as [C, R, N] (SplitSide):
+  // the input reshaped to them where it is not already (a reshape of them
+  // the match takes reads them), the result reshaped back.
+  std::optional<format::Shape> images;
+  bool reshape_input = false;
 };
 
 // split_modulate: a layer norm times one plus a conditioning split between
@@ -944,7 +1011,7 @@ std::optional<Match> SplitModulateMatch(const MatchContext& c, NodeId anchor) {
     const auto sp = scale.Params<ir::ScaleParams>();
     if (sp.scale != 1.0F || sp.bias != 1.0F) continue;
     const ir::TensorDesc& x = c.tensor(norm.src[0]);
-    if (x.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(x) || x.shape().rank > 2 ||
+    if (x.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(x) || x.shape().rank > 3 ||
         c.tensor(m.out[0]).shape().ne != x.shape().ne)
       continue;
     const auto side = SplitSideOf(c, scale.src[0], sc);
@@ -954,23 +1021,56 @@ std::optional<Match> SplitModulateMatch(const MatchContext& c, NodeId anchor) {
     nodes.push_back(ln);
     nodes.push_back(sc);
     nodes.insert(nodes.end(), side->nodes.begin(), side->nodes.end());
+    auto plan = std::make_shared<SplitModulatePlan>();
+    TensorId input = norm.src[0];
+    ir::TensorDesc rows = x;
+    if (side->images > 1) {
+      // Several images: the norm's rows as [C, R, N].
+      const format::Shape shape = ir::ShapeOf({x.ne(0), side->period, side->images});
+      if (x.ne(0) * x.ne(1) * x.ne(2) != x.ne(0) * side->period * side->images) continue;
+      if (x.shape().ne != shape.ne) {
+        plan->images = shape;
+        const NodeId rn = c.graph().producer(input);
+        const ir::Node& r = c.node(rn);
+        if (r.key == Prim(Op::kReshape) && c.tensor(r.src[0]).shape().ne == shape.ne &&
+            c.tensor(r.src[0]).format.encoding == format::Encoding::kF32 &&
+            ir::IsContiguous(c.tensor(r.src[0]))) {
+          input = r.src[0];
+          if (c.OnlyReader(norm.src[0]) == ln && !c.taken(rn) && !c.external(norm.src[0]))
+            nodes.push_back(rn);
+        } else {
+          plan->reshape_input = true;
+        }
+        rows.format.shape = shape;
+        rows.nb = ir::NaturalStrides(rows.format);
+        rows.view_of = {};
+        rows.view_offset = 0;
+      }
+    } else if (x.shape().rank > 2) {
+      continue;
+    }
     std::ranges::sort(nodes);
     const ir::SplitModulateParams params{.eps = norm.Params<ir::NormParams>().eps,
                                          .split = side->split};
     Match match;
     match.nodes = std::move(nodes);
-    match.sources.push_back(norm.src[0]);
+    match.sources.push_back(input);
     match.sources.push_back(side->a);
     match.sources.push_back(side->b);
     match.params = ir::ToBytes(params);
-    auto plan = std::make_shared<SplitModulatePlan>();
     ir::TensorDesc out = c.tensor(m.out[0]);
     if (OnlyBf16Products(c, m.out[0])) {
       plan->bf16 = true;
       out.format.encoding = format::Encoding::kBF16;
       out.nb = ir::NaturalStrides(out.format);
     }
-    std::array<const ir::TensorDesc*, 3> src{&x, &c.tensor(side->a), &c.tensor(side->b)};
+    if (plan->images) {
+      out.format.shape = *plan->images;
+      out.nb = ir::NaturalStrides(out.format);
+      out.view_of = {};
+      out.view_offset = 0;
+    }
+    std::array<const ir::TensorDesc*, 3> src{&rows, &c.tensor(side->a), &c.tensor(side->b)};
     const std::array<const ir::TensorDesc*, 1> o{&out};
     if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kLayerNormModulateSplit), src, o,
                                   match.params))
@@ -990,11 +1090,14 @@ void SplitModulateRewrite(RewriteContext& c, const Match& m, std::size_t index) 
   ContextOf(c, last);
   std::array<TensorId, ir::kMaxSources> sources{};
   for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
+  if (plan.reshape_input) sources[0] = c.builder().Reshape(sources[0], *plan.images);
   const std::array encodings{plan.bf16 ? format::Encoding::kBF16 : format::Encoding::kF32};
   const ir::Outputs outs =
       c.builder().FusedBytes(FusedKind::kLayerNormModulateSplit,
                              std::span(sources).first(m.sources.size()), m.params, encodings);
-  c.Set(last.out[0], outs[0]);
+  c.Set(last.out[0], plan.images
+                         ? c.builder().Reshape(outs[0], c.original().tensor(last.out[0]).shape())
+                         : outs[0]);
 }
 
 // split_gated_residual: carry + branch · tanh of a conditioning split
@@ -1017,12 +1120,17 @@ std::optional<Match> SplitGatedResidualMatch(const MatchContext& c, NodeId ancho
         continue;
       const ir::TensorDesc& cd = c.tensor(carry);
       const ir::TensorDesc& bd = c.tensor(branch);
-      if (cd.format.encoding != format::Encoding::kF32 || cd.shape().rank > 2 ||
+      if (cd.format.encoding != format::Encoding::kF32 || cd.shape().rank > 3 ||
           !ir::IsContiguous(cd) || !ir::IsContiguous(bd) || bd.shape().ne != cd.shape().ne ||
           c.tensor(add.out[0]).shape().ne != cd.shape().ne)
         continue;
       const auto side = SplitSideOf(c, tanh.src[0], tn);
-      if (!side) continue;
+      // Several images' rows: [C, R, N], as the side's.
+      if (!side ||
+          (cd.shape().rank == 3 &&
+           cd.shape().ne != ir::ShapeOf({cd.ne(0), side->period, side->images}).ne) ||
+          (cd.shape().rank <= 2 && side->images != 1))
+        continue;
       std::vector<NodeId> nodes;
       nodes.push_back(anchor);
       nodes.push_back(mn);
@@ -1500,8 +1608,8 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
       return false;
     const std::array<const ir::TensorDesc*, 3> src{&c.tensor(product.src[0]), &xd, &payload};
     const std::array<const ir::TensorDesc*, 1> out{&c.tensor(product.out[0])};
-    const auto prepared = c.view().NextCandidate(ir::Fused(K.prepared), src,
-                                                 out, product.params, std::nullopt);
+    const auto prepared =
+        c.view().NextCandidate(ir::Fused(K.prepared), src, out, product.params, std::nullopt);
     // Only where the product would have taken that GEMM with its own
     // quantization: its first candidate one of the same build with the same
     // device needs (the quantizing form), never one a measurement put first
@@ -1516,8 +1624,7 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
            a.capability->device.min_arch == b.capability->device.min_arch;
   };
   const std::array<const ir::TensorDesc*, 1> xs{&xd}, po{&payload};
-  if (!HasCandidateNoAllocation(c, ir::Fused(K.prepare), xs, po))
-    return std::nullopt;
+  if (!HasCandidateNoAllocation(c, ir::Fused(K.prepare), xs, po)) return std::nullopt;
   if (!products(anchor)) return std::nullopt;
   Match match;
   match.nodes.push_back(anchor);
@@ -1543,8 +1650,7 @@ void SharedRowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
     c.local()[0] = c.builder().Fused(K.prepare, source)[0];
   }
   const std::array source{c.Map(product.src[0]), c.Map(product.src[1]), c.local()[0]};
-  c.Set(product.out[0],
-        c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);
+  c.Set(product.out[0], c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);
 }
 
 // bf16_branch (round 1): the product of a BF16 weight whose result only a
@@ -3023,7 +3129,7 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &SharedRowsRewrite<kSharedFp8>,
             .round = 2},
-        Pattern{.name = "shared_fp4_inputs",
+    Pattern{.name = "shared_fp4_inputs",
             .result = ir::Fused(FusedKind::kPreparedFp4Product),
             .anchors = kProductAnchors,
             .match = &SharedRowsMatch<kSharedFp4>,

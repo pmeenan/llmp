@@ -1502,6 +1502,39 @@ skips the inputs the stage declares invariant within a generation
 the plan's prologue that only they feed (planner/plan.h
 `PlanOptions::invariant`).
 
+Image requests batch (slice IMGB, rule 11;
+[report](experiments/m35-image-batching/README.md)). The dispatcher joins the
+queued `/v1/images/generations` and `/sdapi/v1/txt2img` requests to one
+model, as it does decisions and speech, and `NodeBackend::GenerateImagesBatch`
+runs their images (image `i` of an `n`-image request the image of seed
+base + `i`) in waves of one output size and step count, up to
+`Image::batch_capacity` (16, the typed graph's owners) and what the node's
+memory admits: a wave whose geometry (or run) is refused for room runs again
+as halves. A wave is one geometry (`EngineImage::PrepareBatch`,
+`ComponentImageGenerationGeometry` over the members): a text stage for each
+distinct drop with a member an owner, each member's prompt padded to the
+wave's longest with its last token (the encoder is causal, so its own rows are
+unchanged); the denoiser with the members on its one owner's images axis (one
+product a weight a step for the whole wave; each image attends only its own
+rows under its own mask plane, its padding rows hidden from the others and
+attending only themselves); the decoder with a member an owner. Each member's
+text rows and latent are views of the wave's ports (`StagedPort::view_of`).
+One image is exactly the single image's geometry and numerics. Each member is
+admitted with the batch's work, the model swaps in once, a member refused
+alone is answered alone (`400` before any of its images ran), and one
+cancelled before or while its wave runs is answered `499` while the wave goes
+on for the others. A wave is a speed feature, so it runs only where it wins
+(AGENTS.md rule 11; `runtime/image_wave_policy.h`): the node measures its
+waves' cost an image-step by model, output size and step count, runs a new
+key's images one at a time until the single image has two samples, then
+tries the wave its queue offers (twice), and keeps a wave of k images only
+where it costs at most 1/1.05 of the single image; once a wave loses at a
+key, no other width is explored there. On the GB10 the Qwen-Image denoiser
+is compute-bound from 512² (IMGB: waves 0.81-1.0× of one image at a time),
+so the policy runs those images in turn. `LLMP_DIAGNOSTIC_IMAGE_BATCH=N` (a
+measurement diagnostic, never configuration) forces waves of up to N
+images; 1 is the sequential path.
+
 ## Turns
 
 An LLM holds one default conversation branch: the tokens its state has seen. A turn's

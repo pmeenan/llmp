@@ -461,6 +461,7 @@ std::expected<SpatialValue, std::string> EmitSpatialStream(SpatialFragment& f,
                 .stream = stream,
                 .weight = [&](std::uint16_t role) { return f.weights[role]; },
                 .spatial_layout = true,
+                .spatial_images = f.shape.images,
                 .carry = carry,
                 .side = [side, mask_carry](
                             std::string_view name) { return name == "mask" ? mask_carry : side; }};
@@ -821,6 +822,52 @@ std::expected<void, std::string> RunSpatialStreamReference(SpatialRefIO& io, boo
                    : std::vector<double>(io.auxiliary.begin(), io.auxiliary.end());
   if (auto result = io.instance.def->reference(ref); !result) return result;
   io.output = channel_rows ? FromChannelRows(ref.stream, *out) : std::move(ref.stream);
+  return {};
+}
+
+std::expected<void, std::string> RunPerImageReference(
+    SpatialRefIO& io, const std::function<std::expected<void, std::string>(SpatialRefIO&)>& run) {
+  const auto images = io.shape.images;
+  if (images <= 1) return run(io);
+  SpatialShape one = io.shape;
+  one.images = 1;
+  const auto elements = SpatialElements(one);
+  if (!elements || io.input.size() != *elements * images)
+    return std::unexpected("per-image reference input extent");
+  const auto plane =
+      [&](std::span<const double> values, std::optional<SpatialShape> shape, std::uint64_t n,
+          std::optional<SpatialShape>& own) -> std::expected<std::span<const double>, std::string> {
+    own = shape;
+    if (!shape || shape->images != images) return values;
+    own->images = 1;
+    const auto size = SpatialElements(*own);
+    if (!size || values.size() != *size * images)
+      return std::unexpected("per-image reference operand extent");
+    return values.subspan(static_cast<std::size_t>(n * *size), static_cast<std::size_t>(*size));
+  };
+  std::vector<double> out;
+  for (std::uint64_t n = 0; n < images; ++n) {
+    std::optional<SpatialShape> aux_shape, carry_shape;
+    auto aux = plane(io.auxiliary, io.auxiliary_shape, n, aux_shape);
+    auto carry = plane(io.carry, io.carry_shape, n, carry_shape);
+    if (!aux || !carry) return std::unexpected(!aux ? aux.error() : carry.error());
+    SpatialRefIO sub{
+        .instance = io.instance,
+        .shape = one,
+        .input = io.input.subspan(static_cast<std::size_t>(n * *elements),
+                                  static_cast<std::size_t>(*elements)),
+        .kernel = io.kernel,
+        .bias = io.bias,
+        .auxiliary = *aux,
+        .auxiliary_shape = aux_shape,
+        .carry = *carry,
+        .carry_shape = carry_shape,
+        .weights = io.weights,
+    };
+    if (auto ran = run(sub); !ran) return ran;
+    out.insert(out.end(), sub.output.begin(), sub.output.end());
+  }
+  io.output = std::move(out);
   return {};
 }
 

@@ -36,6 +36,14 @@ struct Args {
   std::int64_t k_row = 0, k_head = 0, v_row = 0, v_head = 0;
   std::int64_t mask_row = 0;
   std::int64_t o_row = 0, o_head = 0;
+  // Several independent attentions of one geometry (grid z; an image batch,
+  // slice IMGB): image i reads Q, K, V and the mask and writes O at i times
+  // these strides (in each one's elements; a mask stride 0 shares one plane)
+  // and, with a plane an image, classifies into its own TileClassBytes /
+  // images of `classes`; a shared plane (mask_image 0) is classified once.
+  // TileClassBytes takes the mask's planes, never the images.
+  std::int64_t q_image = 0, k_image = 0, v_image = 0, mask_image = 0, o_image = 0;
+  int images = 1;
   int rows = 0, cells = 0, heads = 0, kv_heads = 0;
   float scale = 0;
   // `classes` already holds this mask's classification at this tile geometry
@@ -58,8 +66,8 @@ struct Tile {
 // holds against `sms`).
 Tile TileFor(int d, int cc, int sms, int rows, int heads, bool masked);
 
-// Scratch the mask classification needs (one word a tile pair).
-std::size_t TileClassBytes(const Tile& tile, int rows, int cells);
+// Scratch the mask classification needs (one word a tile pair an image).
+std::size_t TileClassBytes(const Tile& tile, int rows, int cells, int images);
 
 // Raises the kernel's dynamic shared memory limit on the current device.
 bool Prepare(int d, int cc);

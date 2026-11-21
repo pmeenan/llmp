@@ -384,12 +384,13 @@ struct ScopedKey {
   const ggml_tensor* source = nullptr;  // the input's storage root
   // What the derived bytes depend on besides the input's contents, in the
   // operation's own terms.
-  std::array<std::int64_t, 6> shape{};
+  std::array<std::int64_t, 8> shape{};
   std::uint64_t bytes = 0;
   bool operator==(const ScopedKey&) const = default;
 };
 // An FA2 node's mask classification: its mask's storage root, the mask view's
-// offset and row stride, the query rows, the cells and the tile geometry
+// offset and row stride, the query rows, the cells, the tile geometry and
+// an image batch's mask planes and their stride
 // (fa2_prefill.h TileFor). None for a node without a mask.
 std::optional<ScopedKey> FlashAttnFa2Scoped(const LaunchContext& launch, const ggml_tensor* node);
 // Prompt rows below this keep GGML's kernels: the shortest chunk the measured

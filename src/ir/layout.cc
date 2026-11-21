@@ -139,7 +139,16 @@ class Sinker {
   // adding or dropping extents of one). A modulation's conditioning rows
   // are one: made where read, they never fix a layout.
   struct Cheap {
-    enum class Kind : std::uint8_t { kRepeat, kConcat, kMap, kAxes } kind = Kind::kRepeat;
+    // kRepeatCheap: a repeat of a cheap value (child a) along its axes of
+    // extent one (an image batch's conditioning rows, repeated over its
+    // images).
+    enum class Kind : std::uint8_t {
+      kRepeat,
+      kRepeatCheap,
+      kConcat,
+      kMap,
+      kAxes
+    } kind = Kind::kRepeat;
     Ne ne{};
     TensorId small{};  // kRepeat: packed, of extents small_ne (1 where repeated)
     Ne small_ne{};
@@ -824,6 +833,13 @@ std::optional<std::uint32_t> Sinker::CheapOf(const ir::Node& n) {
       // side of a split broadcast must compose with its repeated sibling.
       for (std::size_t d = 0; d < 4; ++d)
         if (sne[d] != ne[d] && sne[d] != 1) return std::nullopt;  // repeats of 1 only
+      if (const auto a = cheap(src)) {
+        // A cheap value repeated stays one: made where read, in its
+        // reader's order, then repeated.
+        c.kind = Cheap::Kind::kRepeatCheap;
+        c.a = *a;
+        break;
+      }
       const auto small = Materialize(src, true);
       if (!small) return std::nullopt;
       c.kind = Cheap::Kind::kRepeat;
@@ -916,6 +932,18 @@ TensorId Sinker::EmitCheap(std::uint32_t i, const Axes& order) {
       }
       if (NeOf(b_.tensor(small)) != p.ne) small = b_.Reshape(small, ShapeOfNe(p.ne));
       out = p.ne == shape ? small : b_.Repeat(small, ShapeOfNe(shape));
+      break;
+    }
+    case Cheap::Kind::kRepeatCheap: {
+      // The child in the order (its own extents), repeated along the axes
+      // it has of extent one.
+      const Ne child = cheap_.at(c.a).ne;
+      const TensorId a = EmitCheap(c.a, Restricted(order, child));
+      if (!a.valid()) return {};
+      Ne s{};
+      for (std::size_t k = 0; k < 4; ++k) s[k] = child[order[k]];
+      const TensorId in_order = NeOf(b_.tensor(a)) == s ? a : b_.Reshape(a, ShapeOfNe(s));
+      out = s == shape ? in_order : b_.Repeat(in_order, ShapeOfNe(shape));
       break;
     }
     case Cheap::Kind::kConcat: {

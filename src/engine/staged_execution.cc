@@ -168,7 +168,8 @@ struct StagedExecution::State {
     const auto& backend = model->parts.backend->owner->backend();
     auto policy = model->parts.policy;
     policy.numerical = parts.stages.at(stage).numerical;
-    policy.active_stage = static_cast<std::uint16_t>(stage);
+    policy.active_stage =
+        parts.stages.at(stage).pipeline_stage.value_or(static_cast<std::uint16_t>(stage));
     return en::BuildComponentProgram(
         io, backend, policy, Addresses(stage, measuring),
         {.staged = std::vector(io.inputs.begin(), io.inputs.end()),
@@ -261,6 +262,12 @@ struct StagedExecution::State {
     }
     return copies;
   }
+  // A port's device address: its own mapping, or its viewed port's at the
+  // view's offset.
+  std::uint64_t PortBase(std::uint32_t port) const {
+    const auto& p = parts.request.ports[port];
+    return p.view_of ? ports[*p.view_of]->base + p.view_offset : ports[port]->base;
+  }
   // The device ports a stage reads, copied in after its host inputs; a
   // warm run's invariant ones are in place already.
   bool PortsIn(std::size_t stage, const kn::StepProgram& program, providers::NativeStream stream,
@@ -269,8 +276,8 @@ struct StagedExecution::State {
     for (std::size_t i = 0; i < descriptor.inputs.size(); ++i) {
       if (!descriptor.inputs[i] || (warm && program.inputs()[i].invariant)) continue;
       if (!providers::CopyAsync(stream, Pointer(program.inputs()[i].device_address),
-                                Pointer(ports[*descriptor.inputs[i]]->base),
-                                program.inputs()[i].bytes, providers::CopyKind::kDeviceToDevice)
+                                Pointer(PortBase(*descriptor.inputs[i])), program.inputs()[i].bytes,
+                                providers::CopyKind::kDeviceToDevice)
                .ok())
         return false;
     }
@@ -312,6 +319,24 @@ struct StagedExecution::State {
         return Error("image initial port encoding or length differs");
       if (port.external && !port.initial.empty())
         return Error("an external port has host initial bytes");
+      if (port.view_of) {
+        const auto viewed = *port.view_of;
+        const auto whole = viewed < request.ports.size()
+                               ? Bytes(request.ports[viewed].format)
+                               : std::expected<std::uint64_t, std::string>(std::unexpected("none"));
+        if (viewed >= request.ports.size() || request.ports[viewed].view_of ||
+            request.ports[viewed].external || port.external || !port.initial.empty() || !whole ||
+            port.view_offset > *whole || *bytes > *whole - port.view_offset)
+          return Error("an image port view lies outside the port it views");
+        // Views of one port never overlap (their writes cover it once).
+        for (const auto& other : request.ports) {
+          if (&other == &port || other.view_of != port.view_of) continue;
+          const auto other_bytes = Bytes(other.format);
+          if (!other_bytes || (other.view_offset < port.view_offset + *bytes &&
+                               port.view_offset < other.view_offset + *other_bytes))
+            return Error("image port views of one port overlap");
+        }
+      }
       initialized.push_back(!port.initial.empty() || port.external);
       if (!port.initial.empty() &&
           (*bytes > UINT64_MAX - 255 ||
@@ -324,7 +349,10 @@ struct StagedExecution::State {
       for (const auto& input_port : stage.inputs) {
         if (!input_port && !request.fill)
           return Error("image request lacks a required input callback");
-        if (input_port && (*input_port >= initialized.size() || !initialized[*input_port]))
+        if (input_port &&
+            (*input_port >= initialized.size() ||
+             !(initialized[*input_port] || (request.ports[*input_port].view_of &&
+                                            initialized[*request.ports[*input_port].view_of]))))
           return Error("image sequence reads an unwritten port");
       }
       for (const auto& output_port : stage.outputs)
@@ -334,6 +362,14 @@ struct StagedExecution::State {
           if (request.ports[*output_port].external)
             return Error("a stage writes an external port its writer owns");
           initialized[*output_port] = true;
+          // A port its views cover whole, once each is written, is written.
+          if (const auto viewed = request.ports[*output_port].view_of) {
+            std::uint64_t covered = 0;
+            for (std::size_t v = 0; v < request.ports.size(); ++v)
+              if (request.ports[v].view_of == viewed && initialized[v])
+                covered += *Bytes(request.ports[v].format);
+            if (covered == *Bytes(request.ports[*viewed].format)) initialized[*viewed] = true;
+          }
         }
     }
     return initial_bytes;
@@ -515,6 +551,10 @@ Status StagedExecution::PrepareState(State& s, bool* over_budget) {
   for (const auto& port : s.parts.request.ports) {
     const auto bytes = Bytes(port.format);
     if (!bytes) return Error(bytes.error());
+    if (port.view_of) {
+      s.ports.emplace_back();  // its viewed port's memory
+      continue;
+    }
     auto& mapped = s.ports.emplace_back(std::make_unique<en::Mapped>());
     if (auto r = s.memory.Map(*mapped, "image typed carry", *bytes, catalog::MemoryClass::kRuntime,
                               over_budget);
@@ -868,7 +908,7 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
       // job. It is not a DeviceToHost RunCopy and is never replayed separately.
       for (std::size_t i = 0; i < descriptor.outputs.size(); ++i) {
         if (!descriptor.outputs[i]) continue;
-        if (!providers::CopyAsync(native, Pointer(live.ports[*descriptor.outputs[i]]->base),
+        if (!providers::CopyAsync(native, Pointer(live.PortBase(*descriptor.outputs[i])),
                                   Pointer(actual.outputs()[i].device_address),
                                   actual.outputs()[i].bytes, providers::CopyKind::kDeviceToDevice)
                  .ok()) {
@@ -1023,7 +1063,9 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
   for (std::size_t i = 0; i < request.ports.size(); ++i)
     if (request.ports[i].format != current.ports[i].format ||
         request.ports[i].owner != current.ports[i].owner ||
-        request.ports[i].external != current.ports[i].external)
+        request.ports[i].external != current.ports[i].external ||
+        request.ports[i].view_of != current.ports[i].view_of ||
+        request.ports[i].view_offset != current.ports[i].view_offset)
       return Error("image request changed a retained typed port");
   auto initial = s.Request(request);
   if (!initial || *initial > s.input_bytes)

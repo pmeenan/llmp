@@ -33,6 +33,6 @@ std::expected<spec::ModelSpec, std::string> BindImageStage(const spec::ModelSpec
 // stored topology whose upsampling differs from its family profile.
 std::expected<void, std::string> ValidateImageStageOutputs(
     spec::StageRole role, std::span<const components::SpatialOwner> outputs,
-    const model::ImageProfile& profile, ImageStageGeometry geometry);
+    const model::ImageProfile& profile, ImageStageGeometry geometry, std::uint32_t images = 1);
 }  // namespace llmp::runtime
 #endif  // LLMP_RUNTIME_IMAGE_STAGE_H_

@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -16,6 +18,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "base/work_pulse.h"
+#include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/voice.h"
 
@@ -819,46 +822,98 @@ struct TempDirRemover {
     if (!path.empty()) std::filesystem::remove_all(path, ec);
   }
 };
-}  // namespace
 
-std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImages(
-    const api::ImageGenerationRequest& request, api::Exchange& exchange) {
-  server_.TouchActivity();
-  Served* m = server_.Find(request.model);
-  if (m == nullptr) {
-    return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
-  }
+// The refusal of an image request this node's model `m` cannot generate.
+std::optional<api::Error> ImageRequestRefusal(const api::ImageGenerationRequest& request,
+                                              Served* m) {
+  if (m == nullptr) return Failure(404, "The model does not exist", "model_not_found", "model");
   if (m->llm()) {
-    return std::unexpected(Failure(
-        400, "The requested model is a text language model, not an image generation pipeline",
-        "invalid_model_type", "model"));
+    return Failure(400,
+                   "The requested model is a text language model, not an image generation pipeline",
+                   "invalid_model_type", "model");
   }
   // A composite pipeline (decision, speech, video, embedding) is no image
   // generation pipeline either.
   if (dynamic_cast<Image*>(m) == nullptr) {
-    return std::unexpected(Failure(400, "The requested model is not an image generation pipeline",
-                                   "invalid_model_type", "model"));
+    return Failure(400, "The requested model is not an image generation pipeline",
+                   "invalid_model_type", "model");
   }
   if (request.is_edit || !request.reference_images.empty() || request.mask_image.has_value()) {
-    return std::unexpected(
-        Failure(400, "image editing is not supported by this image generation pipeline",
-                "image_edit_unsupported", "image"));
+    return Failure(400, "image editing is not supported by this image generation pipeline",
+                   "image_edit_unsupported", "image");
   }
   if (request.negative_prompt.has_value() && !request.negative_prompt->empty()) {
-    return std::unexpected(
-        Failure(400, "negative_prompt is not supported by this unguided image generation pipeline",
-                "unsupported_negative_prompt", "negative_prompt"));
+    return Failure(400,
+                   "negative_prompt is not supported by this unguided image generation pipeline",
+                   "unsupported_negative_prompt", "negative_prompt");
   }
   if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
       (request.has_guidance_scale && request.guidance_scale != 1.0f)) {
-    return std::unexpected(
-        Failure(400, "guidance_scale is not supported by this unguided image generation pipeline",
-                "unsupported_guidance_scale", "guidance_scale"));
+    return Failure(400,
+                   "guidance_scale is not supported by this unguided image generation pipeline",
+                   "unsupported_guidance_scale", "guidance_scale");
   }
-  if (!exchange.Continue()) {
-    return std::unexpected(
-        Failure(499, "image generation cancelled before execution", "cancelled"));
+  return std::nullopt;
+}
+}  // namespace
+
+std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImages(
+    const api::ImageGenerationRequest& request, api::Exchange& exchange) {
+  const std::array requests{&request};
+  const std::array exchanges{&exchange};
+  auto out = GenerateImagesBatch(requests, exchanges);
+  return std::move(out.front());
+}
+
+std::size_t NodeBackend::ImageBatchCapacity(std::string_view model) {
+  auto* image = dynamic_cast<Image*>(server_.Find(model));
+  return image != nullptr ? ImageWaveCapacity(*image) : 1;
+}
+
+std::size_t NodeBackend::ImageWaveCapacity(const Image& image) const {
+  const auto own = std::max<std::size_t>(image.batch_capacity(), 1);
+  const auto cap = server_.serving_options().diagnostic_image_batch;
+  return cap == 0 ? own : std::min<std::size_t>(own, cap);
+}
+
+// Image requests to one model batch (rule 11, slice IMGB): every member's
+// images (image i of an n-image request the single image of seed base + i,
+// the SD WebUI convention) join waves of one output size and step count, as
+// many as the pipeline takes in one batch (Image::batch_capacity) and its
+// memory admits: a wave whose geometry is refused for room runs as two
+// halves. Each wave's denoising steps run all its images at once, each with
+// its own prompt, seed and output. A member refused alone is answered alone
+// (its own 400; a bad member never fails its peers); one cancelled before or
+// while its wave runs is answered 499 and the wave goes on while any member
+// waits. The model swaps in once.
+std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::GenerateImagesBatch(
+    std::span<const api::ImageGenerationRequest* const> requests,
+    std::span<api::Exchange* const> exchanges) {
+  using Result = std::expected<api::ImageGenerationResult, api::Error>;
+  std::vector<Result> out(requests.size(), std::unexpected(Failure(500, "not run")));
+  server_.TouchActivity();
+  if (requests.empty()) return out;
+  Served* m = server_.Find(requests.front()->model);
+  const std::size_t members = requests.size();
+  std::vector<bool> live(members, false);
+  for (std::size_t i = 0; i < members; ++i) {
+    // A member naming another model is its own batch.
+    if (requests[i]->model != requests.front()->model) {
+      const std::array one{requests[i]};
+      const std::array ex{exchanges[i]};
+      out[i] = std::move(GenerateImagesBatch(one, ex).front());
+      continue;
+    }
+    if (auto refused = ImageRequestRefusal(*requests[i], m)) {
+      out[i] = std::unexpected(std::move(*refused));
+    } else if (!exchanges[i]->Continue()) {
+      out[i] =
+          std::unexpected(Failure(499, "image generation cancelled before execution", "cancelled"));
+    } else {
+      live[i] = true;
+    }
   }
+  if (std::ranges::none_of(live, std::identity{})) return out;
   auto& image = static_cast<Image&>(*m);
 
   std::filesystem::path temp_dir = config_.storage.spill;
@@ -867,34 +922,62 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
   }
   std::random_device rd;
   std::mt19937_64 gen(rd());
-  std::filesystem::path temp_output_dir = temp_dir / std::format("llmp-image-{:016x}", gen());
-  TempDirRemover remover{.path = temp_output_dir};
-
-  const std::uint64_t base_seed = request.seed.has_value() ? *request.seed : RandomSeed();
-  const std::uint32_t count = std::max<std::uint32_t>(request.n, 1U);
-  // Image i of an n-image request is the single image of seed base + i (the
-  // SD WebUI convention); each is its own full denoising run, so image i
-  // equals an n = 1 request with that seed.
-  const auto image_seed = [&](std::uint32_t i) { return base_seed + i; };
-
-  const auto prepare = [&](std::uint32_t index) -> std::optional<api::Error> {
-    ImageInput input{
-        .prompt = request.prompt,
-        .width = request.adjusted_width,
-        .height = request.adjusted_height,
-        .steps = request.num_inference_steps,
-        .seed = image_seed(index),
-        .output = temp_output_dir,
-    };
-    if (auto prepared = image.PrepareRequest(input); !prepared) {
-      return Failure(400, "image request preparation failed: " + prepared.error(),
-                     "invalid_image_request");
-    }
-    return std::nullopt;
+  const auto temp_base = std::format("llmp-image-{:016x}", gen());
+  // One image of a member: its seed and its own output directory.
+  struct Job {
+    std::size_t member = 0;
+    std::uint32_t index = 0;
+    std::uint64_t seed = 0;
+    std::filesystem::path output;
   };
-  // The prepared request is abandoned unless its Finish completed; image 0
-  // is prepared before the swap, so a request the pipeline refuses costs
-  // none.
+  std::vector<Job> jobs;
+  std::deque<TempDirRemover> removers;
+  std::vector<std::uint64_t> base_seeds(members, 0);
+  for (std::size_t i = 0; i < members; ++i) {
+    if (!live[i]) continue;
+    base_seeds[i] = requests[i]->seed.has_value() ? *requests[i]->seed : RandomSeed();
+    const std::uint32_t count = std::max<std::uint32_t>(requests[i]->n, 1U);
+    for (std::uint32_t index = 0; index < count; ++index) {
+      auto output = temp_dir / std::format("{}-{}", temp_base, jobs.size());
+      removers.push_back({.path = output});
+      jobs.push_back(
+          {.member = i, .index = index, .seed = base_seeds[i] + index, .output = output});
+    }
+  }
+  const auto& key_of = [&](const Job& job) {
+    const auto& r = *requests[job.member];
+    return std::array{r.adjusted_width, r.adjusted_height, r.num_inference_steps};
+  };
+  // Waves: the jobs still waiting of one size and step count, in order, at
+  // most `capacity` of them.
+  std::size_t capacity = ImageWaveCapacity(image);
+  std::vector<bool> done(jobs.size(), false);
+  // Without the measurement diagnostic's cap, a wave takes as many images as
+  // its size's measured costs say win (ImageWavePolicy).
+  const bool measured_waves = server_.serving_options().diagnostic_image_batch == 0;
+  const auto wave_key = [&](const auto& r) {
+    return ImageWavePolicy::Key{.model = std::string(m->name()),
+                                .width = r.adjusted_width,
+                                .height = r.adjusted_height,
+                                .steps = r.num_inference_steps};
+  };
+  const auto next_wave = [&]() {
+    std::vector<std::size_t> wave;
+    for (std::size_t j = 0; j < jobs.size(); ++j) {
+      if (done[j] || !live[jobs[j].member]) continue;
+      if (!wave.empty() && key_of(jobs[j]) != key_of(jobs[wave.front()])) continue;
+      wave.push_back(j);
+    }
+    std::size_t take = std::min(wave.size(), capacity);
+    if (measured_waves && !wave.empty()) {
+      const auto& first = *requests[jobs[wave.front()].member];
+      take = wave_policy_.Choose(wave_key(first), wave.size(), capacity);
+    }
+    wave.resize(take);
+    return wave;
+  };
+  std::vector<bool> ran_any(members, false);
+  // The prepared batch is abandoned unless its Finish completed.
   struct AbandonPreparedImage {
     Image& image;
     bool prepared = false;
@@ -904,64 +987,159 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
       }
     }
   } abandon_image{.image = image};
-  if (auto refused = prepare(0)) return std::unexpected(std::move(*refused));
-  abandon_image.prepared = true;
+  // Prepares `wave` (outside the lease): its refusal for room halves the
+  // waves; any other refusal of a several-image wave tries its images one
+  // at a time, and a refused single image is its member's: 400 before any
+  // of its images ran, 500 after (the pipeline's state, not the client's).
+  const auto prepare = [&](std::vector<std::size_t>& wave) -> bool {
+    while (!wave.empty()) {
+      std::vector<ImageInput> inputs;
+      inputs.reserve(wave.size());
+      for (const auto j : wave) {
+        const auto& r = *requests[jobs[j].member];
+        inputs.push_back({.prompt = r.prompt,
+                          .width = r.adjusted_width,
+                          .height = r.adjusted_height,
+                          .steps = r.num_inference_steps,
+                          .seed = jobs[j].seed,
+                          .output = jobs[j].output});
+      }
+      auto* engine = dynamic_cast<EngineImage*>(&image);
+      if (engine != nullptr) engine->ClearCapacityRefusal();
+      auto prepared = image.PrepareBatch(inputs);
+      if (prepared) {
+        abandon_image.prepared = true;
+        return true;
+      }
+      if (wave.size() > 1) {
+        // Room: every later wave halves. Anything else: this wave's first
+        // image alone, to find whose it is (later waves keep the capacity).
+        if (engine != nullptr && engine->capacity_refused()) capacity = (wave.size() + 1) / 2;
+        wave.resize(std::min(wave.size(), engine != nullptr && engine->capacity_refused()
+                                              ? capacity
+                                              : std::size_t{1}));
+        continue;
+      }
+      auto& member = jobs[wave.front()].member;
+      out[member] = std::unexpected(Failure(ran_any[member] ? 500 : 400,
+                                            "image request preparation failed: " + prepared.error(),
+                                            "invalid_image_request"));
+      live[member] = false;
+      return false;
+    }
+    return false;
+  };
+  auto wave = next_wave();
+  while (!wave.empty() && !prepare(wave)) wave = next_wave();
+  if (wave.empty()) return out;
 
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
     swap_bytes = m->weight_read_bytes();
-    if (auto* out = server_.resident(); out != nullptr && out->llm()) {
-      swap_bytes += static_cast<Llm&>(*out).state_snapshot_bytes();
+    if (auto* resident = server_.resident(); resident != nullptr && resident->llm()) {
+      swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
     }
   }
-  const auto prompt_work =
-      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((request.prompt.size() / 4U) + 1U));
-  const auto step_scale = std::max<std::uint32_t>(
-      1U, (request.adjusted_width * request.adjusted_height) / (256U * 256U));
-  const auto step_work = std::max<std::uint32_t>(1U, request.num_inference_steps) * step_scale;
-  if (!exchange.Admit({.prompt_tokens = prompt_work * count,
-                       .max_tokens = step_work * count,
-                       .swap_bytes = swap_bytes,
-                       .floors = {}})) {
-    return std::unexpected(Failure(499, "image generation cancelled at admission", "cancelled"));
+  const auto prompt_work_of = [&](std::size_t i) {
+    return std::max<std::uint32_t>(
+        1U, static_cast<std::uint32_t>((requests[i]->prompt.size() / 4U) + 1U));
+  };
+  const auto step_scale_of = [&](std::size_t i) {
+    return std::max<std::uint32_t>(
+        1U, (requests[i]->adjusted_width * requests[i]->adjusted_height) / (256U * 256U));
+  };
+  // Each member is admitted with the batch's whole work: its images finish
+  // with their wave, the waves one after another.
+  std::uint64_t prompt_total = 0, step_total = 0;
+  for (const auto& job : jobs) {
+    if (!live[job.member]) continue;
+    prompt_total += prompt_work_of(job.member);
+    step_total +=
+        std::uint64_t{std::max<std::uint32_t>(1U, requests[job.member]->num_inference_steps)} *
+        step_scale_of(job.member);
   }
-  if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
-    return std::unexpected(
-        Failure(499, "image generation cancelled before model swap", "cancelled"));
+  const auto clamp32 = [](std::uint64_t v) {
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(v, UINT32_MAX));
+  };
+  for (std::size_t i = 0; i < members; ++i) {
+    if (!live[i]) continue;
+    if (!exchanges[i]->Admit({.prompt_tokens = clamp32(prompt_total),
+                              .max_tokens = clamp32(step_total),
+                              .swap_bytes = swap_bytes,
+                              .floors = {}})) {
+      out[i] =
+          std::unexpected(Failure(499, "image generation cancelled at admission", "cancelled"));
+      live[i] = false;
+    }
+  }
+  const auto any_live = [&]() { return std::ranges::any_of(live, std::identity{}); };
+  if (!any_live()) return out;
+  if (server_.resident() != m) {
+    for (std::size_t i = 0; i < members; ++i) {
+      if (live[i] && !exchanges[i]->Next(Phase::kSwap, swap_bytes)) {
+        out[i] = std::unexpected(
+            Failure(499, "image generation cancelled before model swap", "cancelled"));
+        live[i] = false;
+      }
+    }
+    if (!any_live()) return out;
   }
   if (auto refused = ActivateFor(image, "the image model"); refused) {
-    return std::unexpected(std::move(*refused));
+    for (std::size_t i = 0; i < members; ++i)
+      if (live[i]) out[i] = std::unexpected(*refused);
+    return out;
   }
-  if (!exchange.Continue()) {
-    return std::unexpected(
-        Failure(499, "image generation cancelled after model swap", "cancelled"));
-  }
-
-  const std::uintmax_t expected_rgba_bytes =
-      static_cast<std::uintmax_t>(request.adjusted_width) * request.adjusted_height * 4;
-  MemoryCharge image_charge;
-  api::ImageGenerationResult res;
-  for (std::uint32_t index = 0; index < count; ++index) {
-    if (index > 0) {
-      if (auto refused = prepare(index)) {
-        // Not the client's request (image 0 took it): the pipeline's state.
-        refused->status = 500;
-        return std::unexpected(std::move(*refused));
-      }
-      abandon_image.prepared = true;
+  for (std::size_t i = 0; i < members; ++i) {
+    if (live[i] && !exchanges[i]->Continue()) {
+      out[i] =
+          std::unexpected(Failure(499, "image generation cancelled after model swap", "cancelled"));
+      live[i] = false;
     }
+  }
 
+  std::vector<api::ImageGenerationResult> results(members);
+  std::deque<MemoryCharge> charges(members);
+  bool first_wave = true;
+  while (any_live()) {
+    if (!first_wave) {
+      wave = next_wave();
+      while (!wave.empty() && !prepare(wave)) wave = next_wave();
+      if (wave.empty()) break;
+    }
+    first_wave = false;
+    // The members this wave serves, each once.
+    std::vector<std::size_t> in_wave;
+    for (const auto j : wave)
+      if (std::ranges::find(in_wave, jobs[j].member) == in_wave.end())
+        in_wave.push_back(jobs[j].member);
+    const auto cancel = [&](std::size_t i) {
+      out[i] =
+          std::unexpected(Failure(499, "image generation cancelled during execution", "cancelled"));
+      live[i] = false;
+    };
+    const auto wave_live = [&]() {
+      return std::ranges::any_of(in_wave, [&](std::size_t i) { return live[i]; });
+    };
     std::string step_sha;
     std::string pixels_sha;
     bool cancelled_in_flight = false;
+    const auto wave_start = std::chrono::steady_clock::now();
     auto ran = server_.InRequest(image, [&]() -> Status {
-      if (!exchange.Next(Phase::kPrefill, prompt_work) || !exchange.Continue()) {
+      for (const auto i : in_wave)
+        if (live[i] &&
+            (!exchanges[i]->Next(Phase::kPrefill, prompt_work_of(i)) || !exchanges[i]->Continue()))
+          cancel(i);
+      if (!wave_live()) {
         cancelled_in_flight = true;
         return std::unexpected("cancelled");
       }
       if (auto r = image.FirstOutput(step_sha); !r) return r;
       return image.Finish(pixels_sha, [&]() -> bool {
-        if (!exchange.Next(Phase::kDecode, step_scale) || !exchange.Continue()) {
+        for (const auto i : in_wave)
+          if (live[i] &&
+              (!exchanges[i]->Next(Phase::kDecode, step_scale_of(i)) || !exchanges[i]->Continue()))
+            cancel(i);
+        if (!wave_live()) {
           cancelled_in_flight = true;
           return false;
         }
@@ -970,68 +1148,118 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
     });
     if (!ran) {
       if (server_.node().TakeHangCancelled()) {
-        return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+        const auto recovered = RecoverFromHang(*m, std::format("{}'s request", m->name()));
+        for (std::size_t i = 0; i < members; ++i)
+          if (live[i]) out[i] = std::unexpected(recovered);
+        return out;
       }
-      if (cancelled_in_flight) {
-        return std::unexpected(
-            Failure(499, "image generation cancelled during execution", "cancelled"));
+      // The stopped wave's generation ends here, so the next wave prepares
+      // from an idle boundary.
+      (void)image.Abandon();
+      abandon_image.prepared = false;
+      // A several-image wave refused room while it ran: its images go again
+      // in halves.
+      auto* engine = dynamic_cast<EngineImage*>(&image);
+      if (!cancelled_in_flight && wave.size() > 1 && engine != nullptr &&
+          engine->capacity_refused()) {
+        capacity = (wave.size() + 1) / 2;
+        continue;
       }
-      return std::unexpected(Failure(500, "image generation failed: " + ran.error()));
+      for (const auto j : wave) done[j] = true;
+      if (cancelled_in_flight) continue;  // every member of the wave is answered 499
+      for (const auto i : in_wave) {
+        if (!live[i]) continue;
+        out[i] = std::unexpected(Failure(500, "image generation failed: " + ran.error()));
+        live[i] = false;
+      }
+      continue;
     }
     abandon_image.prepared = false;
-
-    const std::filesystem::path rgba_path = temp_output_dir / "image.rgba8";
-    std::error_code ec;
-    if (!std::filesystem::exists(rgba_path, ec) ||
-        std::filesystem::file_size(rgba_path, ec) != expected_rgba_bytes) {
-      return std::unexpected(
-          Failure(500, "image generation pipeline did not produce expected RGBA8 output",
-                  "image_output_missing"));
-    }
-    // The raw, decoded and encoded copies of this image (the earlier images
-    // of the request stay charged as their encoded text).
-    const std::uint64_t image_host_bytes = static_cast<std::uint64_t>(expected_rgba_bytes) * 3;
-    MemoryCharge working;
-    if (!working.Add(*memory_, image_host_bytes)) {
-      return std::unexpected(
-          api::MemoryRefusal(*memory_, image_host_bytes, "image output encoding"));
-    }
-    std::vector<std::uint8_t> rgba_bytes;
     {
-      std::ifstream file(rgba_path, std::ios::binary);
-      rgba_bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      // The wave's measured cost an image-step, for later waves of its size.
+      const auto& first = *requests[jobs[wave.front()].member];
+      const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - wave_start).count();
+      const double steps = std::max<std::uint32_t>(first.num_inference_steps, 1U);
+      wave_policy_.Record(wave_key(first), wave.size(),
+                          seconds / (steps * static_cast<double>(wave.size())));
     }
-    // Each image's output is its own: a stale file is never served again.
-    std::filesystem::remove(rgba_path, ec);
-    if (rgba_bytes.size() != expected_rgba_bytes) {
-      return std::unexpected(
-          Failure(500, "failed to read complete RGBA8 image output", "image_output_truncated"));
+
+    for (const auto j : wave) {
+      done[j] = true;
+      const auto& job = jobs[j];
+      const auto i = job.member;
+      if (!live[i]) continue;
+      ran_any[i] = true;
+      const auto& request = *requests[i];
+      const std::uintmax_t expected_rgba_bytes =
+          static_cast<std::uintmax_t>(request.adjusted_width) * request.adjusted_height * 4;
+      const auto fail = [&](api::Error error) {
+        out[i] = std::unexpected(std::move(error));
+        live[i] = false;
+      };
+      const std::filesystem::path rgba_path = job.output / "image.rgba8";
+      std::error_code ec;
+      if (!std::filesystem::exists(rgba_path, ec) ||
+          std::filesystem::file_size(rgba_path, ec) != expected_rgba_bytes) {
+        fail(Failure(500, "image generation pipeline did not produce expected RGBA8 output",
+                     "image_output_missing"));
+        continue;
+      }
+      // The raw, decoded and encoded copies of this image (the member's
+      // earlier images stay charged as their encoded text).
+      const std::uint64_t image_host_bytes = static_cast<std::uint64_t>(expected_rgba_bytes) * 3;
+      MemoryCharge working;
+      if (!working.Add(*memory_, image_host_bytes)) {
+        fail(api::MemoryRefusal(*memory_, image_host_bytes, "image output encoding"));
+        continue;
+      }
+      std::vector<std::uint8_t> rgba_bytes;
+      {
+        std::ifstream file(rgba_path, std::ios::binary);
+        rgba_bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      }
+      // Each image's output is its own: a stale file is never served again.
+      std::filesystem::remove(rgba_path, ec);
+      if (rgba_bytes.size() != expected_rgba_bytes) {
+        fail(Failure(500, "failed to read complete RGBA8 image output", "image_output_truncated"));
+        continue;
+      }
+      auto encoded_png = api::EncodeImageAsBase64Png(rgba_bytes, request.adjusted_width,
+                                                     request.adjusted_height, 4);
+      if (!encoded_png) {
+        fail(encoded_png.error());
+        continue;
+      }
+      const std::uint64_t resp_json_bytes = 256 + encoded_png->size() * 2;
+      if (!charges[i].Add(*memory_, resp_json_bytes)) {
+        fail(api::MemoryRefusal(*memory_, charges[i].bytes() + resp_json_bytes, "image response"));
+        continue;
+      }
+      results[i].b64_images.push_back(std::move(*encoded_png));
+      results[i].seeds.push_back(job.seed);
     }
-    auto encoded_png =
-        api::EncodeImageAsBase64Png(rgba_bytes, request.adjusted_width, request.adjusted_height, 4);
-    if (!encoded_png) {
-      return std::unexpected(encoded_png.error());
-    }
-    const std::uint64_t resp_json_bytes = 256 + encoded_png->size() * 2;
-    if (!image_charge.Add(*memory_, resp_json_bytes)) {
-      return std::unexpected(api::MemoryRefusal(
-          *memory_, image_charge.bytes() + resp_json_bytes, "image response"));
-    }
-    res.b64_images.push_back(std::move(*encoded_png));
-    res.seeds.push_back(image_seed(index));
   }
 
-  res.created = static_cast<std::int64_t>(std::time(nullptr));
-  res.width = request.adjusted_width;
-  res.height = request.adjusted_height;
-  res.seed = base_seed;
-  res.size_adjusted = request.size_adjusted;
-  res.size_adjustment_log = request.size_adjustment_log;
-  if (ladder_ != nullptr) {
+  bool served = false;
+  for (std::size_t i = 0; i < members; ++i) {
+    if (!live[i]) continue;
+    auto& res = results[i];
+    const auto& request = *requests[i];
+    res.created = static_cast<std::int64_t>(std::time(nullptr));
+    res.width = request.adjusted_width;
+    res.height = request.adjusted_height;
+    res.seed = base_seeds[i];
+    res.size_adjusted = request.size_adjusted;
+    res.size_adjustment_log = request.size_adjustment_log;
+    out[i] = std::move(res);
+    served = true;
+  }
+  if (served && ladder_ != nullptr) {
     ladder_->Served(m->name());
   }
   server_.TouchActivity();
-  return res;
+  return out;
 }
 
 std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpeech(

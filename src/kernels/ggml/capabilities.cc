@@ -1013,15 +1013,17 @@ bool AcceptsInvariantBf16Product(const ex::CapabilityQuery& q) {
          w->binding.source == ex::OperandSource::kWholeWeight && !w->memory->is_view &&
          x->ne[2] == 1 && x->ne[3] == 1 && GemvBf16VectorExtents(w->ne[0], x->ne[1]);
 }
-// llmp.image.attention_mask_pack's (CheckAttentionMaskPack's bounds).
+// llmp.image.attention_mask_pack's (CheckAttentionMaskPack's bounds): a
+// plane each image's ([C, R, 1, N]).
 bool AcceptsMaskPack(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MaskPackParams>(q);
   const auto* mask = Operand(q, 0);
   const auto* out = Operand(q, ex::kOutputOperand);
   return Built(q) && p && mask && out && mask->memory && mask->memory->nb[0] == 4 &&
-         mask->ne[2] == 1 && mask->ne[3] == 1 && p->cells % 256 == 0 && p->cells >= mask->ne[0] &&
+         mask->memory->nb[3] % 4 == 0 && mask->ne[2] == 1 && mask->ne[3] >= 1 &&
+         mask->ne[3] <= 65535 && p->cells % 256 == 0 && p->cells >= mask->ne[0] &&
          p->rows >= mask->ne[1] && p->rows <= 65535ULL * 1024 && PackedOf(out, 2) &&
-         out->ne == ir::ShapeOf({p->cells, p->rows}).ne;
+         out->ne == ir::ShapeOf({p->cells, p->rows, 1, mask->ne[3]}).ne;
 }
 // llmp.image.rope_table's (CheckRopeTable's bounds).
 bool AcceptsRopeTable(const ex::CapabilityQuery& q) {
@@ -1057,16 +1059,21 @@ bool AcceptsQkAttention(const ex::CapabilityQuery& q) {
       !PackedOf(mask, 2) || !PackedOf(table, 4) || out == nullptr ||
       !PackedOf(out, out->encoding == Encoding::kF32 ? 4 : 2))
     return false;
-  const std::uint64_t rows = qs->ne[1];
-  return qs->ne[0] % 128 == 0 && k->ne[0] % 128 == 0 && k->ne == v->ne && k->ne[1] == rows &&
+  // Several images: the mask's planes, each image's rows the query's over
+  // them.
+  const std::uint64_t total = qs->ne[1], images = mask->ne[3];
+  if (images == 0 || images > 65535 || total % images != 0) return false;
+  const std::uint64_t rows = total / images;
+  return qs->ne[0] % 128 == 0 && k->ne[0] % 128 == 0 && k->ne == v->ne && k->ne[1] == total &&
          qs->ne[2] == 1 && qs->ne[3] == 1 && k->ne[2] == 1 && k->ne[3] == 1 &&
          (qs->ne[0] / 128) % (k->ne[0] / 128) == 0 && w->ne == ir::ShapeOf({128}).ne &&
-         table->ne == ir::ShapeOf({2, 64, rows}).ne && mask->ne[0] >= (rows + 255) / 256 * 256 &&
-         mask->ne[1] >= rows && mask->ne[2] == 1 && mask->ne[3] == 1 && out->ne == qs->ne &&
-         rows <= static_cast<std::uint64_t>(INT32_MAX);
+         table->ne == ir::ShapeOf({2, 64, total}).ne && mask->ne[0] >= (rows + 255) / 256 * 256 &&
+         mask->ne[1] >= rows && mask->ne[2] == 1 && out->ne == qs->ne &&
+         total <= static_cast<std::uint64_t>(INT32_MAX);
 }
 // llmp.image.layer_norm_modulate_split's and gated_residual_split's
-// (their checks' bounds): packed rows [C, R] and [C] vectors.
+// (their checks' bounds): packed rows [C, R] (or several images' [C, R,
+// N], each image's split alike) and [C] vectors.
 bool AcceptsSplitRows(const ex::CapabilityQuery& q, bool gated) {
   const auto p = ParamsOf<ir::SplitModulateParams>(q);
   const auto* x = Operand(q, 0);
@@ -1074,14 +1081,15 @@ bool AcceptsSplitRows(const ex::CapabilityQuery& q, bool gated) {
   if (!Built(q) || !p || x == nullptr || out == nullptr ||
       !PackedOf(x, x->encoding == Encoding::kF32 ? 4 : 2) ||
       !PackedOf(out, out->encoding == Encoding::kF32 ? 4 : 2) || x->ne != out->ne ||
-      x->ne[2] != 1 || x->ne[3] != 1 || p->split > x->ne[1] || x->ne[0] > 65536 ||
-      x->ne[1] > static_cast<std::uint64_t>(INT32_MAX) || !std::isfinite(p->eps) || p->eps < 0.0F)
+      x->ne[3] != 1 || p->split > x->ne[1] || x->ne[0] > 65536 ||
+      x->ne[1] * x->ne[2] > static_cast<std::uint64_t>(INT32_MAX) || !std::isfinite(p->eps) ||
+      p->eps < 0.0F)
     return false;
   if (gated) {
     const auto* branch = Operand(q, 1);
     if (branch == nullptr || branch->ne != x->ne ||
         !PackedOf(branch, branch->encoding == Encoding::kF32 ? 4 : 2) ||
-        x->ne[0] * x->ne[1] > static_cast<std::uint64_t>(INT32_MAX))
+        x->ne[0] * x->ne[1] * x->ne[2] > static_cast<std::uint64_t>(INT32_MAX))
       return false;
   }
   for (std::uint8_t i = gated ? 2 : 1; i < (gated ? 4 : 3); ++i) {
@@ -3875,8 +3883,14 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
   if (k > static_cast<std::uint64_t>(INT32_MAX) ||
       round(4 * x->ne[0] * k) + 2 * round(4 * x->ne[0] * w->ne[3]) > kConv2dTileBudget)
     return false;
-  if (q.arch == 121 && x->ne[3] == 1 &&
-      IsQualifiedSpatialTiledShape(x->ne[0], x->ne[1], w->ne[2], w->ne[3]))
+  // On the GB10, one image whose shape lies within the measured envelope:
+  // at least 64 x 64 pixels, 64 input and 4 output channels (the smallest of
+  // each the qualification screened; slice IMGB: the exact 1024² shape list
+  // it replaces left the 512² decoder on the direct convolution, 250-290 ms
+  // a call against the tiled GEMM's few ms). Smaller convolutions and other
+  // devices take it where tuned (unmeasured).
+  if (q.arch == 121 && x->ne[3] == 1 && x->ne[0] * x->ne[1] >= 4096 && w->ne[2] >= 64 &&
+      w->ne[3] >= 4)
     return true;
   // Preserve the existing explicit owned-tuning path for diagnostic or later
   // qualification shapes; it still passes every physical check above.

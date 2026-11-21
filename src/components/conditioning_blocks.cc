@@ -95,7 +95,9 @@ std::expected<FragmentOut, std::string> SelectTokenEmit(Fragment& f) {
   const auto quarter = static_cast<std::uint64_t>(f.instance.params.Int("quarter"));
   const auto auxiliary_elements = a.ne(0) * a.ne(1);
   const auto selected_rows = spatial ? a.ne(1) : (auxiliary_elements == quarters * c ? 1U : 2U);
-  if ((spatial && (x.ne(0) != 1 || x.ne(3) != 1 || a.ne(0) != 1 || (a.ne(1) != 1 && a.ne(1) != 2) ||
+  // A spatial stream of several images: each image's rows (ne(1)) select.
+  const auto images = spatial ? x.ne(3) : 1;
+  if ((spatial && (x.ne(0) != 1 || images == 0 || a.ne(0) != 1 || (a.ne(1) != 1 && a.ne(1) != 2) ||
                    a.ne(2) != quarters * c || a.ne(3) != 1)) ||
       (!spatial && (x.shape().rank > 2 || (auxiliary_elements != quarters * c &&
                                            auxiliary_elements < 2 * quarters * c))) ||
@@ -112,6 +114,9 @@ std::expected<FragmentOut, std::string> SelectTokenEmit(Fragment& f) {
                       : prefix == 0      ? select(0, rows)
                       : prefix == rows ? select(1, rows)
                                        : f.b.Concat(select(1, prefix), select(0, rows - prefix), 0);
+  if (spatial && images > 1)
+    return FragmentOut{.stream = f.b.Reshape(f.b.Repeat(values, ir::ShapeOf({rows, c, images})),
+                                             ir::ShapeOf({1, rows, c, images}))};
   return FragmentOut{.stream = spatial ? f.b.Reshape(values, ir::ShapeOf({1, rows, c, 1}))
                                        : f.b.Cont(f.b.Transpose(values))};
 }
@@ -391,7 +396,9 @@ std::expected<SpatialShape, std::string> ConditionSpatialShape(
     const Instance& instance, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
-  if (shape.width != 1 || shape.images != 1 || !auxiliary || auxiliary->width != 1 ||
+  // Several images (an image batch) each select their own rows' values:
+  // the prefix is every image's.
+  if (shape.width != 1 || shape.images == 0 || !auxiliary || auxiliary->width != 1 ||
       (auxiliary->height != 1 && auxiliary->height != 2) ||
       auxiliary->channels !=
           static_cast<std::uint64_t>(instance.params.Int("quarters")) * shape.channels ||
@@ -480,9 +487,14 @@ std::expected<void, std::string> ConcatSpatialReference(SpatialRefIO& io) {
   io.output = FromChannelRows(ref.stream, out_planes);
   return {};
 }
+std::expected<void, std::string> ConditionSpatialReference(SpatialRefIO& io) {
+  return RunPerImageReference(io, [](SpatialRefIO& one) -> std::expected<void, std::string> {
+    return RunSpatialStreamReference<>(one);
+  });
+}
 const SpatialOps kConditionRowsSpatial{.infer_shape = ConditionSpatialShape,
                                        .emit = EmitSpatialStream<>,
-                                       .reference = RunSpatialStreamReference<>,
+                                       .reference = ConditionSpatialReference,
                                        .max_nodes = 8};
 const SpatialOps kConcatSpatial{.infer_shape = ConcatSpatialShape,
                                 .emit = EmitSpatialStream<>,

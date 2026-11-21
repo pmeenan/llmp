@@ -64,6 +64,7 @@ Status EngineImage::Setup() {
   execution_ = std::move(*owner);
   execution_->SetPlanReportSink(plan_report_sink_);
   prepare_request_ = std::move(parts->prepare_request);
+  prepare_batch_ = std::move(parts->prepare_batch);
   layout_ = parts->request.layout;
   // The node's executor outlives this frontend. Copy the observer, never this.
   parts->log = log_observer();
@@ -81,6 +82,22 @@ Status EngineImage::PrepareRequest(const ImageInput& input) {
   if (auto* request = std::get_if<ImageRequest>(&*candidate))
     return ReplaceRequest(std::move(*request));
   return ReplaceGeometry(std::move(std::get<ImageGeometry>(*candidate)));
+}
+Status EngineImage::PrepareBatch(std::span<const ImageInput> inputs) {
+  if (inputs.size() == 1) return PrepareRequest(inputs.front());
+  if (!execution_) return std::unexpected("image preparation before setup");
+  if (auto idle = execution_->CheckRequestBoundary(); !idle) return idle;
+  if (!prepare_batch_ || inputs.empty() || inputs.size() > batch_capacity())
+    return std::unexpected("image source takes no batch of this size");
+  if (const auto installed = execution_->request_layout()) layout_ = *installed;
+  auto candidate = prepare_batch_(inputs, layout_);
+  if (!candidate) return std::unexpected(candidate.error());
+  if (auto* request = std::get_if<ImageRequest>(&*candidate))
+    return ReplaceRequest(std::move(*request));
+  return ReplaceGeometry(std::move(std::get<ImageGeometry>(*candidate)));
+}
+std::size_t EngineImage::batch_capacity() const {
+  return prepare_batch_ ? components::kMaxSpatialOwners : 1;
 }
 Status EngineImage::ReplaceRequest(ImageRequest request) {
   if (!execution_) return std::unexpected("image replacement before setup");

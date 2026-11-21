@@ -1284,7 +1284,14 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
 - **Generation:** text to image only; no guidance, no condition images.
   The initial latents come from a file (diffusers' for its seed); there is
   no native seeded generator yet. The runtime serves one prompt a
-  process, fixed at setup.
+  process, fixed at setup. (Stale since the serving path: requests carry
+  their own prompt, size, steps and seed; see C8-N.) Since slice IMGB
+  concurrent requests and an `n`-image request denoise as one wave, each
+  image within its solo image's bound (43.9-51.5 dB); a wave runs only
+  where the node's measured costs show a 1.05× win (on the GB10, 1024²
+  single-prompt waves 1.06×; elsewhere 0.81-1.03×, so in turn), and 512²
+  decodes with the tiled convolution (0.229 images/s on the F32-norm artifacts, 1.30× diffusers BF16; 0.256 on the earlier BF16-norm ones;
+  [IMGB](experiments/m35-image-batching/README.md)).
 - **U8 evidence (2026-10-23):** the pinned BF16 composition completed the
   full 1024×1024, 40-step frozen-pixel comparison on Spark A; an imported
   Q4_K_M composition completed the registered 512×512, two-step request twice

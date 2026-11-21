@@ -13,6 +13,7 @@
 #include "execution/sampling.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/engine_vision.h"
+#include "runtime/image_wave_policy.h"
 #include "runtime/media_worker.h"
 #include "runtime/prefill.h"
 #include "runtime/service_request.h"
@@ -260,6 +261,13 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   std::expected<api::ImageGenerationResult, api::Error> GenerateImages(
       const api::ImageGenerationRequest& request, api::Exchange& exchange) override;
+  std::size_t ImageBatchCapacity(std::string_view model) override;
+  // The most images one wave of `image` takes (its batch capacity, under the
+  // measurement diagnostic's cap).
+  std::size_t ImageWaveCapacity(const Image& image) const;
+  std::vector<std::expected<api::ImageGenerationResult, api::Error>> GenerateImagesBatch(
+      std::span<const api::ImageGenerationRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override;
 
   std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
       const api::AudioSpeechRequest& request, api::Exchange& exchange) override;
@@ -289,6 +297,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
  private:
   Status AdvancePrefillWave();
+
+  // Image waves' measured costs by output size (GenerateImagesBatch).
+  ImageWavePolicy wave_policy_;
 
   std::uint64_t SwapBytes(Llm& model) const;
 

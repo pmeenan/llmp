@@ -141,14 +141,15 @@ __global__ void __launch_bounds__(256)
                                     const float* __restrict__ side_vec0,
                                     const float* __restrict__ side_vec1, int side_split_row,
                                     float* __restrict__ dst_rows,
-                                    nv_bfloat16* __restrict__ dst_bf16, int rows, float eps) {
+                                    nv_bfloat16* __restrict__ dst_bf16, int rows, float eps,
+                                    int period) {
   __shared__ float shared[9];
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int tid = threadIdx.x;
   const std::size_t row_off = static_cast<std::size_t>(row) * 4096;
   const float* s_vec =
-      (side_vec0 != nullptr) ? (row < side_split_row ? side_vec0 : side_vec1) : nullptr;
+      (side_vec0 != nullptr) ? (row % period < side_split_row ? side_vec0 : side_vec1) : nullptr;
 
   float reg_x[4][4];
   float sum = 0.0f;
@@ -224,7 +225,7 @@ __global__ void LayerNormModulateRowsKernel(const float* __restrict__ x_in,
                                             const float* __restrict__ side_vec1, int side_split_row,
                                             float* __restrict__ dst_rows,
                                             nv_bfloat16* __restrict__ dst_bf16, int cols, int rows,
-                                            float eps) {
+                                            float eps, int period) {
   extern __shared__ float s_x[];
   __shared__ float shared[9];
   const int row = blockIdx.x;
@@ -233,7 +234,7 @@ __global__ void LayerNormModulateRowsKernel(const float* __restrict__ x_in,
   nv_bfloat16* dst_b =
       dst_bf16 != nullptr ? (dst_bf16 + static_cast<std::size_t>(row) * cols) : nullptr;
   const float* s_vec =
-      (side_vec0 != nullptr) ? (row < side_split_row ? side_vec0 : side_vec1) : nullptr;
+      (side_vec0 != nullptr) ? (row % period < side_split_row ? side_vec0 : side_vec1) : nullptr;
   const bool cache_x = (cols <= 8192);
   float sum = 0.0f;
   for (int c = threadIdx.x; c < cols; c += 256) {
@@ -270,16 +271,17 @@ __global__ void __launch_bounds__(256) GatedResidualLayerNormModulateRows4096Ker
     const float* __restrict__ gate_vec1, int gate_split_row, void* __restrict__ residual_out,
     const float* __restrict__ side_whc, const float* __restrict__ side_vec0,
     const float* __restrict__ side_vec1, int side_split_row, float* __restrict__ norm_dst_rows,
-    nv_bfloat16* __restrict__ dst_bf16, int rows, float eps) {
+    nv_bfloat16* __restrict__ dst_bf16, int rows, float eps, int period) {
   __shared__ float shared[9];
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int tid = threadIdx.x;
   const std::size_t row_off = static_cast<std::size_t>(row) * 4096;
+  const int image_row = row % period;
   const float* g_vec =
-      (gate_vec0 != nullptr) ? (row < gate_split_row ? gate_vec0 : gate_vec1) : nullptr;
+      (gate_vec0 != nullptr) ? (image_row < gate_split_row ? gate_vec0 : gate_vec1) : nullptr;
   const float* s_vec =
-      (side_vec0 != nullptr) ? (row < side_split_row ? side_vec0 : side_vec1) : nullptr;
+      (side_vec0 != nullptr) ? (image_row < side_split_row ? side_vec0 : side_vec1) : nullptr;
 
   float reg_u[4][4];
   float sum = 0.0f;
@@ -394,11 +396,12 @@ __global__ void GatedResidualLayerNormModulateRowsKernel(
     const float* __restrict__ gate_vec1, int gate_split_row, void* __restrict__ residual_out,
     const float* __restrict__ side_whc, const float* __restrict__ side_vec0,
     const float* __restrict__ side_vec1, int side_split_row, float* __restrict__ norm_dst_rows,
-    nv_bfloat16* __restrict__ dst_bf16, int cols, int rows, float eps) {
+    nv_bfloat16* __restrict__ dst_bf16, int cols, int rows, float eps, int period) {
   extern __shared__ float s_x[];
   __shared__ float shared[9];
   const int row = blockIdx.x;
   if (row >= rows) return;
+  const int image_row = row % period;
   const std::size_t row_off = static_cast<std::size_t>(row) * cols;
   float* u_row = kOutIsBf16 ? nullptr : static_cast<float*>(residual_out) + row_off;
   nv_bfloat16* u_row_bf16 =
@@ -406,9 +409,9 @@ __global__ void GatedResidualLayerNormModulateRowsKernel(
   float* dst = norm_dst_rows != nullptr ? (norm_dst_rows + row_off) : nullptr;
   nv_bfloat16* dst_b = dst_bf16 != nullptr ? (dst_bf16 + row_off) : nullptr;
   const float* g_vec =
-      (gate_vec0 != nullptr) ? (row < gate_split_row ? gate_vec0 : gate_vec1) : nullptr;
+      (gate_vec0 != nullptr) ? (image_row < gate_split_row ? gate_vec0 : gate_vec1) : nullptr;
   const float* s_vec =
-      (side_vec0 != nullptr) ? (row < side_split_row ? side_vec0 : side_vec1) : nullptr;
+      (side_vec0 != nullptr) ? (image_row < side_split_row ? side_vec0 : side_vec1) : nullptr;
   const bool cache_x = (cols <= 8192);
 
   float sum = 0.0f;
@@ -594,19 +597,20 @@ __global__ void RmsNormMulRope3dKernel(const void* __restrict__ x_in, bool x_is_
   }
 }
 
-// llmp.image.gated_residual_split: an element a thread over rows [C, R]:
-// carry + branch · tanh(gate of its row's range).
+// llmp.image.gated_residual_split: an element a thread over rows [C, R]
+// (each image's, `period` rows, of [C, R, N]): carry + branch · tanh(gate
+// of its row's range).
 template <bool kBranchBf16, bool kCarryBf16>
 __global__ void GatedResidualSplitKernel(const void* __restrict__ carry,
                                          const void* __restrict__ branch,
                                          const float* __restrict__ a, const float* __restrict__ b,
                                          int split, float* __restrict__ out, int cols,
-                                         std::int64_t n) {
+                                         std::int64_t n, int period) {
   const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int c = static_cast<int>(i % cols);
   const std::int64_t row = i / cols;
-  const float g = row < split ? a[c] : b[c];
+  const float g = row % period < split ? a[c] : b[c];
   const float x = kBranchBf16 ? __bfloat162float(static_cast<const nv_bfloat16*>(branch)[i])
                               : static_cast<const float*>(branch)[i];
   const float y = kCarryBf16 ? __bfloat162float(static_cast<const nv_bfloat16*>(carry)[i])
@@ -1145,8 +1149,10 @@ std::expected<void, KernelFailure> RunLayerNormModulateSplit(LaunchContext& laun
     const ggml_tensor* x = node->src[0];
     const auto* a = static_cast<const float*>(node->src[1]->data);
     const auto* b = static_cast<const float*>(node->src[2]->data);
+    // Rows [C, R] or each image's of [C, R, N] (CheckLayerNormModulateSplit).
     const int cols = static_cast<int>(x->ne[0]);
-    const int rows = static_cast<int>(x->ne[1]);
+    const int period = static_cast<int>(x->ne[1]);
+    const int rows = static_cast<int>(x->ne[1] * x->ne[2]);
     const int split = LlmpOpInt(node, 1);
     const float eps = LlmpOpFloat(node, 0);
     const bool bf16 = node->type == GGML_TYPE_BF16;
@@ -1156,13 +1162,13 @@ std::expected<void, KernelFailure> RunLayerNormModulateSplit(LaunchContext& laun
     if (cols == kModulateRowWidth && Aligned16({x->data, a, b}) &&
         reinterpret_cast<std::uintptr_t>(node->data) % (bf16 ? 8 : 16) == 0) {
       LayerNormModulateRows4096Kernel<false>
-          <<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(x->data, nullptr, a, b, split,
-                                                                      dst_f32, dst_bf16, rows, eps);
+          <<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+              x->data, nullptr, a, b, split, dst_f32, dst_bf16, rows, eps, period);
     } else {
       const std::size_t smem = cols <= 8192 ? static_cast<std::size_t>(cols) * sizeof(float) : 0U;
       LayerNormModulateRowsKernel<<<static_cast<unsigned>(rows), 256, smem, context.stream()>>>(
           static_cast<const float*>(x->data), nullptr, a, b, split, dst_f32, dst_bf16, cols, rows,
-          eps);
+          eps, period);
     }
     CUDA_CHECK(cudaGetLastError());
   });
@@ -1177,11 +1183,12 @@ std::expected<void, KernelFailure> RunGatedResidualSplit(LaunchContext& launch, 
     const auto* b = static_cast<const float*>(node->src[3]->data);
     const std::int64_t n = ggml_nelements(node);
     const int cols = static_cast<int>(carry->ne[0]);
+    const int period = static_cast<int>(carry->ne[1]);
     const int split = LlmpOpInt(node, 1);
     const auto blocks = static_cast<unsigned>((n + 255) / 256);
     const auto launch_with = [&]<bool kBranch, bool kCarry>() {
       GatedResidualSplitKernel<kBranch, kCarry><<<blocks, 256, 0, context.stream()>>>(
-          carry->data, branch->data, a, b, split, static_cast<float*>(node->data), cols, n);
+          carry->data, branch->data, a, b, split, static_cast<float*>(node->data), cols, n, period);
     };
     const bool branch_bf16 = branch->type == GGML_TYPE_BF16;
     const bool carry_bf16 = carry->type == GGML_TYPE_BF16;
@@ -1210,7 +1217,8 @@ std::expected<void, KernelFailure> RunGatedResidualModulateSplit(LaunchContext& 
     const auto* ma = static_cast<const float*>(modulated->src[1]->data);
     const auto* mb = static_cast<const float*>(modulated->src[2]->data);
     const int cols = static_cast<int>(carry->ne[0]);
-    const int rows = static_cast<int>(carry->ne[1]);
+    const int period = static_cast<int>(carry->ne[1]);
+    const int rows = static_cast<int>(carry->ne[1] * carry->ne[2]);
     const int split = LlmpOpInt(residual, 1);
     const float eps = LlmpOpFloat(modulated, 0);
     const bool bf16 = modulated->type == GGML_TYPE_BF16;
@@ -1233,12 +1241,12 @@ std::expected<void, KernelFailure> RunGatedResidualModulateSplit(LaunchContext& 
         GatedResidualLayerNormModulateRows4096Kernel<kBranch, kCarry, kOut>
             <<<grid, 256, 0, context.stream()>>>(carry->data, branch->data, nullptr, ga, gb, split,
                                                  residual->data, nullptr, ma, mb, split, dst_f32,
-                                                 dst_bf16, rows, eps);
+                                                 dst_bf16, rows, eps, period);
       } else {
         GatedResidualLayerNormModulateRowsKernel<kBranch, kCarry, kOut>
             <<<grid, 256, smem, context.stream()>>>(carry->data, branch->data, nullptr, ga, gb,
                                                     split, residual->data, nullptr, ma, mb, split,
-                                                    dst_f32, dst_bf16, cols, rows, eps);
+                                                    dst_f32, dst_bf16, cols, rows, eps, period);
       }
     };
     const auto with_out = [&]<bool kBranch, bool kCarry>() {

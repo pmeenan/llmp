@@ -43,6 +43,11 @@ struct EngineImageParts : engine::StagedExecutionParts {
   std::function<std::expected<std::variant<ImageRequest, ImageGeometry>, std::string>(
       const ImageInput&, const base::Sha256Digest&)>
       prepare_request;
+  // A batch's request or geometry (Image::PrepareBatch); none: one image a
+  // generation.
+  std::function<std::expected<std::variant<ImageRequest, ImageGeometry>, std::string>(
+      std::span<const ImageInput>, const base::Sha256Digest&)>
+      prepare_batch;
 };
 
 using EngineImageBuild =
@@ -95,11 +100,16 @@ class EngineImage final : public Image {
   // Before the first launch or after completed Finish, without a request lease.
   // Content replacement preserves maps; geometry uses measured admission.
   Status PrepareRequest(const ImageInput& input) override;
+  Status PrepareBatch(std::span<const ImageInput> inputs) override;
+  std::size_t batch_capacity() const override;
   Status ReplaceRequest(ImageRequest request);
   Status ReplaceGeometry(ImageGeometry geometry);
   // Whether the last ReplaceGeometry (or run) was refused for room, and a
   // refused geometry's shortfall (engine::StagedExecution's).
   bool capacity_refused() const { return execution_ && execution_->capacity_refused(); }
+  void ClearCapacityRefusal() {
+    if (execution_) execution_->ClearCapacityRefusal();
+  }
   std::uint64_t refused_geometry_bytes() const {
     return execution_ ? execution_->refused_geometry_bytes() : 0;
   }
@@ -117,6 +127,9 @@ class EngineImage final : public Image {
   std::function<std::expected<std::variant<ImageRequest, ImageGeometry>, std::string>(
       const ImageInput&, const base::Sha256Digest&)>
       prepare_request_;
+  std::function<std::expected<std::variant<ImageRequest, ImageGeometry>, std::string>(
+      std::span<const ImageInput>, const base::Sha256Digest&)>
+      prepare_batch_;
   base::Sha256Digest layout_{};
 };
 

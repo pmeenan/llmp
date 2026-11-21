@@ -519,9 +519,10 @@ LLMP_FUSED(kSpatialChannelNorm, "spatial_channel_norm", sizeof(SpatialNormParams
 LLMP_FUSED(kRmsNormMulRopeSections, "rms_norm_mul_rope_sections", sizeof(RopeSectionsParams), 3, 5,
            InferFused, ValidateRopeSections, kFixed, kWhole, true, DecomposeRmsNormMulRopeSections,
            kDecomposition, 0, -1, -1)
-// (mask F32 [C, R]): MaskPackParams: the mask in F16, padded with -inf to
-// [cells, rows] (cells >= C, rows >= R): an attention's mask prepared
-// once for every attention of a step that reads it. (An implementation
+// (mask F32 [C, R] or [C, R, 1, N]): MaskPackParams: the mask in F16,
+// padded with -inf to [cells, rows] (cells >= C, rows >= R), each of its N
+// planes (an image batch's, one each image) alike: an attention's mask
+// prepared once for every attention of a step that reads it. (An implementation
 // may mark a square mask's whole rows, -0 at their first column, for an
 // attention whose keys are exactly its columns: kQkAttention's.)
 LLMP_FUSED(kAttentionMaskPack, "attention_mask_pack", sizeof(MaskPackParams), 1, 1, InferFused,
@@ -533,23 +534,27 @@ LLMP_FUSED(kAttentionMaskPack, "attention_mask_pack", sizeof(MaskPackParams), 1,
 LLMP_FUSED(kRopeTable, "rope_table", sizeof(RopeSectionsParams), 1, 3, InferFused,
            ValidateRopeSections, kFixed, kWhole, true, DecomposeRopeTable, kDecomposition, 0, -1,
            -1)
-// (q [D · H, R], wq [D], k [D · Hk, R], v [D · Hk, R], mask [cells, >= R],
-// table F32 [2, D / 2, R]): QkAttentionParams: attention of q's heads,
-// each RMS-normed (eps), times wq and rotated by the table (normal
-// pairs), over k's and v's heads (head h reads h / (H / Hk)) and the
-// mask's first R rows and columns, scaled: [D · H, R], each row's heads
-// in order (the channel rows a projection reads).
+// (q [D · H, N · R], wq [D], k [D · Hk, N · R], v [D · Hk, N · R], mask
+// [cells, >= R, 1, N], table F32 [2, D / 2, N · R]): QkAttentionParams:
+// N images (the mask's planes; one: rows [R]), their rows image after
+// image: each image's attention of q's heads, each RMS-normed (eps), times
+// wq and rotated by the table (normal pairs), over its own rows of k's and
+// v's heads (head h reads h / (H / Hk)) and its mask plane's first R rows
+// and columns, scaled: [D · H, N · R], each row's heads in order (the
+// channel rows a projection reads).
 LLMP_FUSED(kQkAttention, "qk_attention", sizeof(QkAttentionParams), 6, 6, InferFused, ValidateNone,
            kFixed, kWhole, true, DecomposeQkAttention, kDecomposition, 0, -1, -1)
 // (x [C, R], s [C]) or (x [C, R], a [C], b [C]): SplitModulateParams:
 // LayerNorm(x) · (1 + s), where s is unsplit (2 sources) or row r is a
-// where r < split, else b (3 sources).
+// where r < split, else b (3 sources). x may be N images' rows [C, R, N],
+// each image's rows split alike (an image batch's).
 LLMP_FUSED(kLayerNormModulateSplit, "layer_norm_modulate_split", sizeof(SplitModulateParams), 2, 3,
            InferFused, ValidateNone, kFixed, kWhole, true, DecomposeSplitModulate<false>,
            kDecomposition, 0, -1, -1)
 // (carry [C, R], branch [C, R], g [C]) or (carry [C, R], branch [C, R],
 // a [C], b [C]): SplitModulateParams (eps unused): carry + branch · tanh(g),
-// where g is unsplit (3 sources) or row r is a where r < split, else b.
+// where g is unsplit (3 sources) or row r is a where r < split, else b
+// (carry and branch may be N images' rows [C, R, N], split alike).
 LLMP_FUSED(kGatedResidualSplit, "gated_residual_split", sizeof(SplitModulateParams), 3, 4,
            InferFused, ValidateSplitModulate, kFixed, kWhole, true, DecomposeSplitModulate<true>,
            kDecomposition, 0, -1, -1)

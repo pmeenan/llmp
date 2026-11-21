@@ -120,6 +120,76 @@ base::Sha256Digest RequestLayoutDigest(const spec::ImageMapping& mapping,
   layout.Update(std::as_bytes(std::span(shape)));
   return layout.Finish();
 }
+// A batch of images denoised as one (slice IMGB): its members' geometries
+// (one output size, step count and latent rows), the batch's text rows (its
+// longest member's) and its text stages (one for each distinct drop, the
+// members with it its owners, in order of first appearance). A shorter
+// member's prompt is padded to the batch's text rows with its last token:
+// the text encoder is causal, so its own rows are unchanged, and in the
+// denoiser its padding rows are hidden from every other row and attend only
+// themselves.
+struct BatchGeometry {
+  struct TextGroup {
+    std::uint32_t prompt_rows = 0, drop = 0;
+    std::vector<std::uint32_t> members;
+  };
+  std::vector<RequestGeometry> members;
+  std::vector<std::uint32_t> drops;
+  std::vector<TextGroup> groups;
+  std::uint32_t text_rows = 0, joint = 0;
+  std::uint32_t images() const { return static_cast<std::uint32_t>(members.size()); }
+};
+std::expected<BatchGeometry, std::string> BatchOf(std::span<const ImageGenerationRequest> sources,
+                                                  const ModelSettings& settings,
+                                                  const md::ImageProfile& profile) {
+  if (sources.empty() || sources.size() > co::kMaxSpatialOwners)
+    return Error("an image batch takes one to sixteen images");
+  BatchGeometry b;
+  for (const auto& source : sources) {
+    auto r = RequestOf(source, settings, profile);
+    if (!r) return Error(r.error());
+    if (!b.members.empty() &&
+        (r->width != b.members.front().width || r->height != b.members.front().height ||
+         r->steps != b.members.front().steps || r->rows != b.members.front().rows))
+      return Error("an image batch's images differ in size or steps");
+    b.text_rows = std::max(b.text_rows, r->text_rows);
+    b.drops.push_back(source.drop);
+    b.members.push_back(*r);
+  }
+  for (std::uint32_t member = 0; member < b.images(); ++member) {
+    const auto drop = b.drops[member];
+    if (drop > INT32_MAX - b.text_rows) return Error("an image batch's prompt rows overflow");
+    const auto prompt_rows = b.text_rows + drop;
+    auto group = std::ranges::find_if(b.groups, [&](const BatchGeometry::TextGroup& g) {
+      return g.prompt_rows == prompt_rows && g.drop == drop;
+    });
+    if (group == b.groups.end()) group = b.groups.insert(b.groups.end(), {prompt_rows, drop, {}});
+    group->members.push_back(member);
+  }
+  if (b.members.front().rows > UINT32_MAX - b.text_rows)
+    return Error("an image batch's joint rows overflow");
+  b.joint = b.text_rows + b.members.front().rows;
+  return b;
+}
+base::Sha256Digest BatchLayoutDigest(const spec::ImageMapping& mapping, const BatchGeometry& b) {
+  // One image keeps its own layout (the single image's geometry).
+  if (b.images() == 1) return RequestLayoutDigest(mapping, b.members.front(), b.drops.front());
+  base::Sha256 layout;
+  layout.Update("llmp-image-batch-layout-v1");
+  layout.Update(mapping.architecture);
+  for (const auto& input : mapping.host_inputs) {
+    const std::array<std::uint32_t, 3> facts{input.stage, input.slot,
+                                             static_cast<std::uint32_t>(input.value)};
+    layout.Update(std::as_bytes(std::span(facts)));
+  }
+  const std::array shape{b.members.front().width, b.members.front().height, b.images()};
+  layout.Update(std::as_bytes(std::span(shape)));
+  for (std::uint32_t i = 0; i < b.images(); ++i) {
+    const std::array member{b.members[i].prompt_rows, b.drops[i]};
+    layout.Update(std::as_bytes(std::span(member)));
+  }
+  return layout.Finish();
+}
 }  // namespace
 struct ImageGenerationModel {
   Paid paid;
@@ -136,12 +206,16 @@ struct ImageGenerationModel {
   std::unique_ptr<kernels::DeviceBackend> backend;
 };
 namespace {
+// A geometry's staged stages: an image batch's text stages (one each
+// distinct prompt length), then the denoiser and the decoder; `roles` each
+// one's pipeline stage (0 text, 1 denoiser, 2 decoder), whose weights it reads.
 struct ImageGeometryOwner {
   Paid paid;
   std::shared_ptr<ImageGenerationModel> model;
-  std::array<std::map<ir::WeightRef, std::uint32_t>, 3> resources;
-  std::array<std::shared_ptr<const co::SpatialGraph>, 3> graphs;
-  std::array<std::uint64_t, 3> compiler_memo_bytes{};
+  std::vector<std::uint16_t> roles;
+  std::vector<std::map<ir::WeightRef, std::uint32_t>> resources;
+  std::vector<std::shared_ptr<const co::SpatialGraph>> graphs;
+  std::vector<std::uint64_t> compiler_memo_bytes;
 };
 
 // Two complete owner/return representations, doubled vector capacities for
@@ -334,16 +408,15 @@ Status Fill(const ImageRequestOwner& held, const ImageInvocation& invocation, st
 }
 }  // namespace
 
-std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
+namespace {
+// One member of a request: its paid owner, prompt, noise and schedule (the
+// single image's request owner, as before batching).
+std::expected<std::shared_ptr<ImageRequestOwner>, std::string> MemberOwner(
     const std::shared_ptr<const ImageFamily>& family, ImageGenerationRequest&& source,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    const RequestGeometry& geometry, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
-  if (!family || !family->mapping) return Error("image request has no admitted family");
   const auto& p = family->profile;
-  if (!source.keep || !construction) return Error("image request lacks its paid caller owner");
-  auto request = RequestOf(source, settings, p);
-  if (!request) return Error(request.error());
-  const auto geometry = *request;
+  if (!source.keep) return Error("image request lacks its paid caller owner");
   for (auto id : source.prompt)
     if (id < 0 || static_cast<std::uint32_t>(id) >= p.text.vocab)
       return Error("image text input ID lies outside the actual source vocabulary");
@@ -359,73 +432,283 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
   held->family = family;
   held->source = std::move(source);
   held->request = geometry;
-  const auto image_rows = geometry.rows, text_rows = geometry.text_rows;
-  const auto channels = p.vae.z_dim;
-  auto schedule = md::ImageSchedulerSigmas(p.scheduler, geometry.steps, image_rows);
+  auto schedule = md::ImageSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows);
   if (!schedule) return Error(schedule.error());
   held->sigmas = std::move(schedule->sigmas);
   held->timesteps = std::move(schedule->timesteps);
+  held->pixels.resize(geometry.pixels * 4);
+  return held;
+}
+// A batch's members and geometry, for its fills and its finish.
+struct ImageBatchOwner {
+  Paid paid;
+  BatchGeometry geometry;
+  std::vector<std::shared_ptr<ImageRequestOwner>> members;
+};
+constexpr std::uint64_t kBatchOwnerBytes = 2 * sizeof(ImageBatchOwner) + 4096;
+// The batch's joint positions (I32 [images · joint, 3], each axis every
+// image's rows) and masks (F32 [joint, joint, 1, images]): a member's text
+// rows attend their earlier text rows, its padding rows only themselves,
+// its latent rows every text and latent row but the padding. One image is
+// the single image's (Fill).
+Status FillBatchJoint(const ImageBatchOwner& batch, spec::ImageInputValue value,
+                      std::uint32_t iteration, std::span<std::byte> bytes) {
+  const auto& g = batch.geometry;
+  const std::uint64_t images = g.images(), joint = g.joint, text = g.text_rows;
+  const auto put = [&]<typename T>(std::size_t at, T v) {
+    std::memcpy(bytes.data() + at * sizeof(T), &v, sizeof(T));
+  };
+  const auto& request = batch.members.front()->request;
+  if (value == spec::ImageInputValue::kJointPositions) {
+    const std::uint64_t total = images * joint;
+    if (bytes.size() != 3 * total * 4) return Error("image batch positions extent differs");
+    for (std::uint64_t n = 0; n < images; ++n) {
+      const auto own = batch.members[n]->request.text_rows;
+      for (std::uint64_t r = 0; r < joint; ++r) {
+        // A padding row takes its member's last text row's place.
+        const auto row = r < own ? r : r < text ? own - 1 : own + (r - text);
+        const auto positions = md::ImageDenoiserPosition(
+            own, request.grid_height, request.grid_width, static_cast<std::uint32_t>(row));
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+          put(n * joint + r + total * axis, positions[axis]);
+      }
+    }
+    return {};
+  }
+  if (bytes.size() != joint * joint * images * 4) return Error("image batch mask extent differs");
+  // The masks hold for the generation (invariant): a later step's run that
+  // finds them in place keeps them.
+  if (iteration > 0 && text >= 1 && joint >= 2) {
+    float v0 = 1.0F, v1 = 0.0F, vlast = 1.0F;
+    std::memcpy(&v0, bytes.data(), sizeof(float));
+    std::memcpy(&v1, bytes.data() + sizeof(float), sizeof(float));
+    std::memcpy(&vlast, bytes.data() + bytes.size() - sizeof(float), sizeof(float));
+    if (v0 == 0.0F && std::isinf(v1) && v1 < 0.0F && vlast == 0.0F) return {};
+  }
+  std::memset(bytes.data(), 0, bytes.size());
+  for (std::uint64_t n = 0; n < images; ++n) {
+    const std::uint64_t own = batch.members[n]->request.text_rows;
+    const std::size_t plane = joint * joint * n;
+    for (std::uint64_t q = 0; q < joint; ++q)
+      for (std::uint64_t k = 0; k < joint; ++k) {
+        const bool hidden = q < own ? k > q : q < text ? k != q : (k >= own && k < text);
+        if (hidden) put(plane + k + joint * q, -INFINITY);
+      }
+  }
+  return {};
+}
+// The batch's typed graph port of a staged stage's slot: its pipeline stage
+// (text, denoiser, decoder) and its owner's local slot.
+struct BatchSlot {
+  std::uint32_t role = 0, owner = 0, slot = 0;
+};
+}  // namespace
+
+std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
+    const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
+    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    en::PagedNode* construction_node, std::uint64_t construction_cap) {
+  if (!family || !family->mapping) return Error("image request has no admitted family");
+  const auto& p = family->profile;
+  if (!construction) return Error("image request lacks its paid caller owner");
+  auto checked = BatchOf(sources, settings, p);
+  if (!checked) return Error(checked.error());
+  if (!ChargeExecutionMetadata(construction, kBatchOwnerBytes, construction_node, construction_cap))
+    return Error("image batch owner is unpaid");
+  auto batch = std::make_shared<ImageBatchOwner>();
+  batch->paid.allowance = construction;
+  batch->paid.bytes = kBatchOwnerBytes;
+  batch->paid.node = construction_node;
+  batch->paid.cap = construction_cap;
+  batch->geometry = std::move(*checked);
+  const auto& g = batch->geometry;
+  const std::uint32_t images = g.images();
+  const auto groups = static_cast<std::uint32_t>(g.groups.size());
+  for (std::uint32_t i = 0; i < images; ++i) {
+    auto member = MemberOwner(family, std::move(sources[i]), g.members[i], construction,
+                              construction_node, construction_cap);
+    if (!member) return Error(member.error());
+    // Its prompt padded to the batch's text rows (BatchGeometry).
+    auto& prompt = (*member)->source.prompt;
+    const std::size_t padded = std::size_t{g.text_rows} + g.drops[i];
+    if (prompt.size() < padded) {
+      if (prompt.empty() ||
+          !(*member)->paid.Add(2 * (padded - prompt.size()) * sizeof(std::int32_t)))
+        return Error("image batch prompt padding is unpaid");
+      prompt.resize(padded, prompt.back());
+    }
+    batch->members.push_back(std::move(*member));
+  }
+  const auto& first = *batch->members.front();
+  const auto image_rows = g.members.front().rows;
+  const auto channels = p.vae.z_dim;
   ImageRequest out;
-  out.keep = held;
-  out.layout = RequestLayoutDigest(*family->mapping, geometry, held->source.drop);
+  out.keep = batch;
+  out.layout = BatchLayoutDigest(*family->mapping, g);
   base::Sha256 identity;
   identity.Update(base::ToHex(out.layout));
-  identity.Update(std::as_bytes(std::span(held->source.prompt)));
-  identity.Update(std::as_bytes(std::span(held->source.noise)));
-  identity.Update(std::as_bytes(std::span(held->sigmas)));
-  identity.Update(std::as_bytes(std::span(held->timesteps)));
+  for (const auto& member : batch->members) {
+    identity.Update(std::as_bytes(std::span(member->source.prompt)));
+    identity.Update(std::as_bytes(std::span(member->source.noise)));
+  }
+  identity.Update(std::as_bytes(std::span(first.sigmas)));
+  identity.Update(std::as_bytes(std::span(first.timesteps)));
   out.identity = identity.Finish();
+  // Port 0: the text rows (a batch's every member's, each its text rows);
+  // port 1: the latents, member after member.
+  // A batch's members write and read their own parts through views: ports
+  // 2.. the members' text rows, then their latents.
   out.ports.push_back(
-      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, text_rows, p.text.width, 1})), 0, {}});
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, p.text.width, images})),
+       0,
+       {}});
   auto& latent = out.ports.emplace_back(ImagePort{
-      ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, 1})), 0, {}});
-  latent.initial.resize(geometry.latent_elements * sizeof(float));
-  for (std::size_t row = 0; row < image_rows; ++row)
-    for (std::size_t c = 0; c < channels; ++c) {
-      const auto value = md::FromBf16(held->source.noise[row * channels + c]);
-      if (!std::isfinite(value)) return Error("image source noise is not finite");
-      std::memcpy(latent.initial.data() + (row + std::size_t{image_rows} * c) * 4, &value, 4);
-    }
-  out.sequence.reserve(std::size_t{geometry.steps} + 2);
-  out.sequence.push_back({0, 0});
-  for (std::uint32_t iteration = 0; iteration < geometry.steps; ++iteration)
-    out.sequence.push_back({1, iteration});
-  out.sequence.push_back({2, 0});
-  out.first_output = 1;
-  out.fill = [held](const ImageInvocation& invocation, std::size_t slot,
-                    std::span<std::byte> bytes) { return Fill(*held, invocation, slot, bytes); };
-  // Interleaved pixel bytes are in the request-sized construction payment;
-  // no BF16 intermediate cast is imposed.
-  held->pixels.resize(geometry.pixels * 4);
-  out.finish = [held](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
-    if (bytes.size() != held->pixels.size() * sizeof(float))
-      return Error("image final output extent differs");
-    const auto pixels = static_cast<std::size_t>(held->request.pixels);
-    for (std::size_t c = 0; c < 4; ++c)
-      for (std::size_t i = 0; i < pixels; ++i) {
-        float value = 0;
-        std::memcpy(&value, bytes.data() + (c * pixels + i) * 4, 4);
-        if (!std::isfinite(value)) return Error("image decoded output is not finite");
-        const float scaled = (std::clamp(value, -1.F, 1.F) * .5F + .5F) * 255.F;
-        const auto lo = static_cast<unsigned>(std::floor(scaled));
-        const auto rounded =
-            lo + static_cast<unsigned>(scaled - static_cast<float>(lo) > .5F ||
-                                       (scaled - static_cast<float>(lo) == .5F && lo % 2));
-        held->pixels[i * 4 + c] = static_cast<std::byte>(rounded);
+      ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, images})), 0, {}});
+  const std::uint64_t latent_elements = std::uint64_t{image_rows} * channels;
+  latent.initial.resize(latent_elements * images * sizeof(float));
+  for (std::uint32_t n = 0; n < images; ++n) {
+    const auto& noise = batch->members[n]->source.noise;
+    for (std::size_t row = 0; row < image_rows; ++row)
+      for (std::size_t c = 0; c < channels; ++c) {
+        const auto value = md::FromBf16(noise[row * channels + c]);
+        if (!std::isfinite(value)) return Error("image source noise is not finite");
+        std::memcpy(
+            latent.initial.data() + (n * latent_elements + row + std::size_t{image_rows} * c) * 4,
+            &value, 4);
       }
-    if (!held->source.output.empty()) {
-      auto directory = platform::OpenPrivateDirectory(-1, held->source.output.c_str());
-      if (!directory) return Error("image output directory: " + std::to_string(directory.error()));
-      const artifact::FileDescriptor output_directory(*directory);
-      const std::string_view rgba(reinterpret_cast<const char*>(held->pixels.data()),
-                                  held->pixels.size());
-      if (auto written = platform::ReplacePrivateFile(output_directory.get(), "image.rgba8", rgba);
-          !written)
-        return Error("image output write: " + std::to_string(written.error()));
+  }
+  if (images > 1) {
+    // A member's text view is the owner of its text stage it is.
+    for (std::uint32_t n = 0; n < images; ++n) {
+      std::uint8_t owner = 0;
+      for (const auto& group : g.groups) {
+        const auto at = std::ranges::find(group.members, n);
+        if (at != group.members.end())
+          owner = static_cast<std::uint8_t>(at - group.members.begin());
+      }
+      out.ports.push_back(
+          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, g.text_rows, p.text.width, 1})),
+           owner,
+           {},
+           false,
+           0U,
+           std::uint64_t{n} * g.text_rows * p.text.width * sizeof(float)});
     }
-    return base::ToHex(base::Sha256().Update(held->pixels).Finish());
+    for (std::uint32_t n = 0; n < images; ++n)
+      out.ports.push_back(
+          {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, image_rows, channels, 1})),
+           static_cast<std::uint8_t>(n),
+           {},
+           false,
+           1U,
+           n * latent_elements * sizeof(float)});
+  }
+  const auto steps = g.members.front().steps;
+  out.sequence.reserve(std::size_t{steps} + groups + 1);
+  for (std::uint32_t t = 0; t < groups; ++t) out.sequence.push_back({t, 0});
+  for (std::uint32_t iteration = 0; iteration < steps; ++iteration)
+    out.sequence.push_back({groups, iteration});
+  out.sequence.push_back({groups + 1, 0});
+  out.first_output = groups;
+  // A staged stage's slot as its pipeline stage's: the text stages' owners
+  // take three ports each, the decoder's two; the denoiser has one owner.
+  const auto slot_of = [batch](std::uint32_t stage, std::size_t slot) -> BatchSlot {
+    const auto groups = static_cast<std::uint32_t>(batch->geometry.groups.size());
+    if (stage < groups) {
+      const auto owner = static_cast<std::uint32_t>(slot / 3);
+      return {0, batch->geometry.groups[stage].members.at(owner),
+              static_cast<std::uint32_t>(slot % 3)};
+    }
+    if (stage == groups) return {1, 0, static_cast<std::uint32_t>(slot)};
+    return {2, static_cast<std::uint32_t>(slot / 2), static_cast<std::uint32_t>(slot % 2)};
+  };
+  out.fill = [batch, slot_of](const ImageInvocation& invocation, std::size_t slot,
+                              std::span<std::byte> bytes) -> Status {
+    const auto at = slot_of(invocation.stage, slot);
+    if (at.owner >= batch->members.size()) return Error("image batch slot names no member");
+    const auto& member = *batch->members[at.owner];
+    if (batch->geometry.images() > 1 && at.role == 1) {
+      const auto& inputs = member.family->mapping->host_inputs;
+      const auto source = std::ranges::find_if(inputs, [&](const spec::ImageHostInput& input) {
+        return input.stage == 1 && input.slot == at.slot;
+      });
+      if (source != inputs.end() && (source->value == spec::ImageInputValue::kJointPositions ||
+                                     source->value == spec::ImageInputValue::kJointMask))
+        return FillBatchJoint(*batch, source->value, invocation.iteration, bytes);
+    }
+    return Fill(member, {at.role, invocation.iteration}, at.slot, bytes);
+  };
+  // Interleaved pixel bytes are in each member's request-sized construction
+  // payment; no BF16 intermediate cast is imposed. A batch's decoder
+  // observes each member's image at 256-byte offsets, member after member.
+  out.finish =
+      [batch](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+    const auto images = batch->geometry.images();
+    const auto decoded = batch->members.front()->pixels.size() * sizeof(float);
+    const auto stride = (decoded + 255) / 256 * 256;
+    if (images == 1 ? bytes.size() != decoded : bytes.size() < stride * (images - 1) + decoded)
+      return Error("image final output extent differs");
+    // One member's pixels and its output file; a member that fails here
+    // writes no file (its request answers so), its peers go on.
+    const auto deliver =
+        [&](ImageRequestOwner& held,
+            std::span<const std::byte> image) -> std::expected<std::string, std::string> {
+      const auto pixels = static_cast<std::size_t>(held.request.pixels);
+      for (std::size_t c = 0; c < 4; ++c)
+        for (std::size_t i = 0; i < pixels; ++i) {
+          float value = 0;
+          std::memcpy(&value, image.data() + (c * pixels + i) * 4, 4);
+          if (!std::isfinite(value)) return Error("image decoded output is not finite");
+          const float scaled = (std::clamp(value, -1.F, 1.F) * .5F + .5F) * 255.F;
+          const auto lo = static_cast<unsigned>(std::floor(scaled));
+          const auto rounded =
+              lo + static_cast<unsigned>(scaled - static_cast<float>(lo) > .5F ||
+                                         (scaled - static_cast<float>(lo) == .5F && lo % 2));
+          held.pixels[i * 4 + c] = static_cast<std::byte>(rounded);
+        }
+      if (!held.source.output.empty()) {
+        auto directory = platform::OpenPrivateDirectory(-1, held.source.output.c_str());
+        if (!directory)
+          return Error("image output directory: " + std::to_string(directory.error()));
+        const artifact::FileDescriptor output_directory(*directory);
+        const std::string_view rgba(reinterpret_cast<const char*>(held.pixels.data()),
+                                    held.pixels.size());
+        if (auto written =
+                platform::ReplacePrivateFile(output_directory.get(), "image.rgba8", rgba);
+            !written)
+          return Error("image output write: " + std::to_string(written.error()));
+      }
+      return base::ToHex(base::Sha256().Update(held.pixels).Finish());
+    };
+    // One image's hash; a batch's, each member's in order ("-" for a member
+    // that failed). The batch fails only when every member did.
+    std::string shas, failure;
+    std::uint32_t delivered = 0;
+    for (std::uint32_t n = 0; n < images; ++n) {
+      auto sha = deliver(*batch->members[n], bytes.subspan(n * stride, decoded));
+      if (n > 0) shas += ',';
+      if (sha) {
+        shas += *sha;
+        ++delivered;
+      } else {
+        shas += '-';
+        failure = sha.error();
+      }
+    }
+    if (delivered == 0) return Error(failure);
+    return shas;
   };
   return out;
+}
+
+std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
+    const std::shared_ptr<const ImageFamily>& family, ImageGenerationRequest&& source,
+    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    en::PagedNode* construction_node, std::uint64_t construction_cap) {
+  std::vector<ImageGenerationRequest> one;
+  one.push_back(std::move(source));
+  return ComponentImageGenerationRequest(family, std::move(one), settings, std::move(construction),
+                                         construction_node, construction_cap);
 }
 
 namespace {
@@ -479,21 +762,30 @@ std::expected<std::shared_ptr<const ImageFamily>, std::string> ReadImageFamily(
 }
 
 std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
-    const std::shared_ptr<ImageGenerationSource>& source, ImageGenerationRequest&& request_source,
-    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+    const std::shared_ptr<ImageGenerationSource>& source,
+    std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
+    std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
   auto model = source ? source->prepared.lock() : nullptr;
   if (!model || !construction || !model->family)
     return Error("image geometry requires the retained model source");
   const auto& p = model->family->profile;
-  auto checked = RequestOf(request_source, settings, p);
+  auto checked = BatchOf(request_sources, settings, p);
   if (!checked) return Error(checked.error());
-  const auto geometry = *checked;
-  const auto drop = request_source.drop;
-  const auto image_rows = geometry.rows, prompt_rows = geometry.prompt_rows;
+  const auto batch = std::move(*checked);
+  const auto images = batch.images();
+  const auto groups = static_cast<std::uint32_t>(batch.groups.size());
+  const auto stage_count = groups + 2;
+  const auto image_rows = batch.members.front().rows;
   const auto channels = p.vae.z_dim;
-  auto geometry_bytes = SourceTextMappingBytes(p) + 2 * sizeof(ImageGeometryOwner) +
-                        2 * sizeof(ImageGeometry) + 6 * sizeof(ImageStage) + 4096;
-  if (__builtin_add_overflow(geometry_bytes, model->stored_spec_bytes, &geometry_bytes))
+  const auto width = batch.members.front().width, height = batch.members.front().height;
+  // Each text stage's mapping and every stage's retained descriptors.
+  std::uint64_t geometry_bytes = 0;
+  if (__builtin_mul_overflow(SourceTextMappingBytes(p), std::uint64_t{groups}, &geometry_bytes) ||
+      __builtin_add_overflow(geometry_bytes,
+                             2 * sizeof(ImageGeometryOwner) + 2 * sizeof(ImageGeometry) +
+                                 2 * stage_count * (sizeof(ImageStage) + 256) + 4096,
+                             &geometry_bytes) ||
+      __builtin_add_overflow(geometry_bytes, model->stored_spec_bytes, &geometry_bytes))
     return Error("stored image geometry copy allowance overflows");
   if (!ChargeExecutionMetadata(construction, geometry_bytes, source->construction_node,
                                source->construction_cap))
@@ -505,78 +797,113 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
   held->paid.cap = source->construction_cap;
   held->model = model;
   auto prepared_request = ComponentImageGenerationRequest(
-      model->family, std::move(request_source), settings, construction, source->construction_node,
+      model->family, std::move(request_sources), settings, construction, source->construction_node,
       source->construction_cap);
   if (!prepared_request) return Error(prepared_request.error());
   const auto& source_tensors = model->source_tensors;
-  const auto text_rows = geometry.text_rows;
-  auto text_mapping = spec::ImageTextSpec(p.text, prompt_rows, drop, source_tensors[0]);
-  if (!text_mapping) return Error(text_mapping.error());
-  const ImageStageGeometry stage_geometry{geometry.width, geometry.height, prompt_rows, drop};
-  std::array<std::expected<spec::ModelSpec, std::string>, 3> mappings{
-      std::move(text_mapping->spec), BindImageStage(model->stored_specs[1], p, stage_geometry),
-      BindImageStage(model->stored_specs[2], p, stage_geometry)};
-  const std::array<co::SpatialShape, 3> primary{co::SpatialShape{1, prompt_rows, 1, 1},
-                                                {1, text_rows, p.text.width, 1},
-                                                {1, image_rows, channels, 1}};
-  const auto joint = text_rows + image_rows;
-  const std::array<std::vector<co::SpatialInput>, 3> inputs{
-      std::vector{co::SpatialInput{0, 0, {prompt_rows, 1, 1, 1}, format::Encoding::kI32},
-                  co::SpatialInput{0, 1, {prompt_rows, prompt_rows, 1, 1}}},
-      std::vector{co::SpatialInput{0, 0, {1, image_rows, channels, 1}},
-                  co::SpatialInput{0, 1, {1, 2, p.denoiser.timestep_dim, 1}},
-                  co::SpatialInput{0, 2, {joint, 3, 1, 1}, format::Encoding::kI32},
-                  co::SpatialInput{0, 3, {joint, joint, 1, 1}},
-                  co::SpatialInput{0, 4, {1, 1, 1, 1}}},
-      std::vector{co::SpatialInput{0, 0, {1, 2, channels, 1}}}};
-  for (std::size_t i = 0; i < 3; ++i) {
-    if (!mappings[i]) return Error(mappings[i].error());
+  // The denoiser and decoder bind the batch's text rows (its longest
+  // member's prompt less that member's drop).
+  const auto drop = batch.drops.front();
+  const ImageStageGeometry stage_geometry{width, height, batch.text_rows + drop, drop};
+  const auto joint = batch.joint;
+  struct Planned {
+    std::uint16_t role = 0;
+    std::expected<spec::ModelSpec, std::string> mapping;
+    std::vector<co::SpatialOwner> owners;
+    std::vector<co::SpatialInput> inputs;
+  };
+  std::vector<Planned> planned;
+  planned.reserve(stage_count);
+  for (const auto& group : batch.groups) {
+    const auto prompt_rows = group.prompt_rows;
+    auto text_mapping = spec::ImageTextSpec(p.text, prompt_rows, group.drop, source_tensors[0]);
+    if (!text_mapping) return Error(text_mapping.error());
+    Planned text{.role = 0, .mapping = std::move(text_mapping->spec), .owners = {}, .inputs = {}};
+    for (std::size_t o = 0; o < group.members.size(); ++o) {
+      const auto owner = static_cast<std::uint8_t>(o);
+      text.owners.push_back({owner, {1, prompt_rows, 1, 1}});
+      text.inputs.push_back({owner, 0, {prompt_rows, 1, 1, 1}, format::Encoding::kI32});
+      text.inputs.push_back({owner, 1, {prompt_rows, prompt_rows, 1, 1}});
+    }
+    planned.push_back(std::move(text));
+  }
+  {
+    Planned flow{.role = 1,
+                 .mapping = BindImageStage(model->stored_specs[1], p, stage_geometry),
+                 .owners = {},
+                 .inputs = {}};
+    flow.owners.push_back({0, {1, batch.text_rows, p.text.width, images}});
+    flow.inputs = {
+        co::SpatialInput{0, 0, {1, image_rows, channels, images}},
+        co::SpatialInput{0, 1, {1, 2, p.denoiser.timestep_dim, 1}},
+        co::SpatialInput{0, 2, {std::uint64_t{joint} * images, 3, 1, 1}, format::Encoding::kI32},
+        co::SpatialInput{0, 3, {joint, joint, 1, images}}, co::SpatialInput{0, 4, {1, 1, 1, 1}}};
+    planned.push_back(std::move(flow));
+    Planned vae{.role = 2,
+                .mapping = BindImageStage(model->stored_specs[2], p, stage_geometry),
+                .owners = {},
+                .inputs = {}};
+    for (std::uint32_t n = 0; n < images; ++n) {
+      const auto owner = static_cast<std::uint8_t>(n);
+      vae.owners.push_back({owner, {1, image_rows, channels, 1}});
+      vae.inputs.push_back({owner, 0, {1, 2, channels, 1}});
+    }
+    planned.push_back(std::move(vae));
+  }
+  held->roles.resize(stage_count);
+  held->resources.resize(stage_count);
+  held->graphs.resize(stage_count);
+  held->compiler_memo_bytes.resize(stage_count);
+  for (std::size_t i = 0; i < stage_count; ++i) {
+    auto& stage = planned[i];
+    const auto role = stage.role;
+    held->roles[i] = role;
+    if (!stage.mapping) return Error(stage.mapping.error());
     std::size_t ports = 0;
-    if (__builtin_add_overflow(inputs[i].size(), std::size_t{1}, &ports))
+    if (__builtin_add_overflow(stage.inputs.size(), stage.owners.size(), &ports))
       return Error("image compiler port inventory overflows");
-    auto compiler = CompilerBound(*mappings[i], source_tensors[i].size(), ports);
+    auto compiler = CompilerBound(*stage.mapping, source_tensors[role].size(), ports);
     if (!compiler) return Error(compiler.error());
     // Compilation is serial on the model owner. Retained old/candidate graph
     // descriptors each have their own BuildSpatialStep payment; this common
     // two-program compiler scratch ceiling is held once at its high-water.
-    if (compiler->bytes > model->compiler_limits[i]) {
-      if (!model->paid.Add(compiler->bytes - model->compiler_limits[i]))
+    if (compiler->bytes > model->compiler_limits[role]) {
+      if (!model->paid.Add(compiler->bytes - model->compiler_limits[role]))
         return Error("image complete compiler owners are not prepaid");
-      model->compiler_limits[i] = compiler->bytes;
+      model->compiler_limits[role] = compiler->bytes;
     }
     held->compiler_memo_bytes[i] = compiler->memo;
     ir::InferenceScope inference(compiler->memo);
-    const std::array<std::span<const co::BoundTensor>, 1> tables{model->tables[i]};
-    const std::array owners{co::SpatialOwner{0, primary[i]}};
+    const std::array<std::span<const co::BoundTensor>, 1> tables{model->tables[role]};
     auto graph = co::BuildSpatialStep(
-        *mappings[i], tables, owners,
+        *stage.mapping, tables, stage.owners,
         {[construction, source](std::uint64_t bytes) {
            return ChargeExecutionMetadata(construction, bytes, source->construction_node,
                                           source->construction_cap);
          },
          [construction](std::uint64_t bytes) { construction->Release(bytes); }},
-        {.links = mappings[i]->stages[0].links,
+        {.links = stage.mapping->stages[0].links,
          .reference_buffers = false,
-         .input_encoding = i == 0 ? format::Encoding::kI32 : format::Encoding::kF32,
-         .exports = mappings[i]->stages[0].exports,
-         .inputs = inputs[i],
+         .input_encoding = role == 0 ? format::Encoding::kI32 : format::Encoding::kF32,
+         .exports = stage.mapping->stages[0].exports,
+         .inputs = stage.inputs,
          .sink_layouts = SinksLayouts(model->policy),
-         .stage = static_cast<std::uint16_t>(i)});
+         .stage = role});
     if (!graph) return Error(std::format("image stage {}: {}", i, graph.error()));
-    if (i != 0) {
-      auto valid = ValidateImageStageOutputs(mappings[i]->stages[0].role, graph->outputs(), p,
-                                             stage_geometry);
+    if (role != 0) {
+      auto valid = ValidateImageStageOutputs(stage.mapping->stages[0].role, graph->outputs(), p,
+                                             stage_geometry, images);
       if (!valid) return Error(valid.error());
     }
     for (const auto& weight : graph->weights()) {
       if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
         return Error("image source part contract changed");
       auto found =
-          std::ranges::find(source_tensors[i], weight.parts[0].first, &md::ImageTensor::name);
-      if (found == source_tensors[i].end())
+          std::ranges::find(source_tensors[role], weight.parts[0].first, &md::ImageTensor::name);
+      if (found == source_tensors[role].end())
         return Error("image graph names an unbound source role");
-      const auto index = static_cast<std::size_t>(found - source_tensors[i].begin());
-      held->resources[i].emplace(weight.ref, model->resource_ids[i][index]);
+      const auto index = static_cast<std::size_t>(found - source_tensors[role].begin());
+      held->resources[i].emplace(weight.ref, model->resource_ids[role][index]);
     }
     held->graphs[i] = std::make_shared<co::SpatialGraph>(std::move(*graph));
   }
@@ -586,29 +913,44 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
   identity.Update(source->composition->id());
   for (const auto& graph : held->graphs) identity.Update(base::ToHex(graph->graph().Digest()));
   out.request = std::move(*prepared_request);
-  for (std::size_t i = 0; i < 3; ++i) {
+  // Ports (ComponentImageGenerationRequest): 0 the text rows, 1 the
+  // latents, then a batch's members' text views and latent views.
+  const auto text_view = [&](std::uint32_t member) -> std::uint32_t {
+    return images == 1 ? 0U : 2U + member;
+  };
+  const auto latent_view = [&](std::uint32_t member) -> std::uint32_t {
+    return images == 1 ? 1U : 2U + images + member;
+  };
+  for (std::size_t i = 0; i < stage_count; ++i) {
+    const auto role = held->roles[i];
     ImageStage stage;
     stage.graph = held->graphs[i];
     stage.compiler_memo_bytes = held->compiler_memo_bytes[i];
-    auto numerical =
-        AdmittedImageNumerics(model->family->spec, *source->composition, stage.graph->graph(),
-                              *mappings[i], static_cast<std::uint16_t>(i), model->backend->device(),
-                              model->backend->Backend().ConstructionFunding());
+    auto numerical = AdmittedImageNumerics(
+        model->family->spec, *source->composition, stage.graph->graph(), *planned[i].mapping, role,
+        model->backend->device(), model->backend->Backend().ConstructionFunding());
     if (!numerical) return Error(numerical.error());
     stage.numerical = std::move(*numerical);
-    stage.weights = static_cast<std::uint16_t>(i);
-    stage.addresses.weight = [held, i](const ir::WeightRef& ref, format::PartRole part) {
+    stage.weights = role;
+    if (i != role) stage.pipeline_stage = role;
+    stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
       const auto at = held->resources[i].find(ref);
       return part == format::PartRole::kData && at != held->resources[i].end()
-                 ? held->model->weights[i]->resource_address(at->second)
+                 ? held->model->weights[role]->resource_address(at->second)
                  : std::uint64_t{0};
     };
     stage.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
-    if (i == 0) {
-      stage.inputs = {{}, {}, {}};
-      stage.outputs = {0};
+    std::size_t per_owner = 0;
+    if (role == 0) {
+      const auto& members = batch.groups[i].members;
+      per_owner = 3;
+      for (std::size_t o = 0; o < members.size(); ++o) {
+        stage.inputs.insert(stage.inputs.end(), {{}, {}, {}});
+        stage.outputs.push_back(text_view(members[o]));
+      }
     }
-    if (i == 1) {
+    if (role == 1) {
+      per_owner = 6;
       stage.observation = 1;
       stage.inputs = {0, 1, {}, {}, {}, {}};
       stage.outputs = {{}, 1};
@@ -617,26 +959,41 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
       // generation's steps.
       stage.invariant = {0, 3, 4};
     }
-    if (i == 2) {
-      stage.inputs = {1, {}};
-      stage.outputs = {{}};
+    if (role == 2) {
+      per_owner = 2;
+      for (std::uint32_t n = 0; n < images; ++n) {
+        stage.inputs.push_back(latent_view(n));
+        stage.inputs.push_back(std::nullopt);
+        stage.outputs.push_back(std::nullopt);
+      }
+      // A batch's decoder: each member's image, observed in order.
+      stage.observe_all = images > 1;
     }
-    for (std::size_t slot = 0; slot < stage.inputs.size(); ++slot) {
+    for (std::size_t slot = 0; slot < per_owner; ++slot) {
       const auto count = std::ranges::count_if(model->family->mapping->host_inputs,
                                                [&](const spec::ImageHostInput& input) {
-                                                 return input.stage == i && input.slot == slot;
+                                                 return input.stage == role && input.slot == slot;
                                                });
       if (count != (stage.inputs[slot] ? 0 : 1))
         return Error("image mapping host inputs differ from actual typed graph ports");
     }
     for (const auto& input : model->family->mapping->host_inputs)
-      if (input.stage == i && input.slot >= stage.inputs.size())
+      if (input.stage == role && input.slot >= per_owner)
         return Error("image mapping host input names no typed graph port");
     if (stage.numerical) identity.Update(std::as_bytes(std::span(stage.numerical->digest())));
     out.stages.push_back(std::move(stage));
   }
   out.identity = identity.Finish();
   return out;
+}
+
+std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
+    const std::shared_ptr<ImageGenerationSource>& source, ImageGenerationRequest&& request_source,
+    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+  std::vector<ImageGenerationRequest> one;
+  one.push_back(std::move(request_source));
+  return ComponentImageGenerationGeometry(source, std::move(one), settings,
+                                          std::move(construction));
 }
 
 EngineImageBuild ComponentImageGenerationBuild(
@@ -1055,6 +1412,35 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
         return std::variant<ImageRequest, ImageGeometry>(std::move(*content));
       }
       auto geometry = ComponentImageGenerationGeometry(source, std::move(*request), next_settings,
+                                                       construction);
+      if (!geometry) return Error(geometry.error());
+      return std::variant<ImageRequest, ImageGeometry>(std::move(*geometry));
+    };
+    parts->prepare_batch = [retained, source, construction = *allowance](
+                               std::span<const ImageInput> inputs, const base::Sha256Digest& layout)
+        -> std::expected<std::variant<ImageRequest, ImageGeometry>, std::string> {
+      std::vector<ImageGenerationRequest> requests;
+      requests.reserve(inputs.size());
+      ModelSettings batch_settings;
+      for (const auto& input : inputs) {
+        ModelSettings next_settings;
+        auto request = ReadImageInput(retained, input, next_settings);
+        if (!request) return Error(request.error());
+        if (requests.empty()) batch_settings = next_settings;
+        if (next_settings.image_steps.value != batch_settings.image_steps.value)
+          return Error("an image batch's images differ in their step count");
+        requests.push_back(std::move(*request));
+      }
+      auto checked = BatchOf(requests, batch_settings, retained->family->profile);
+      if (!checked) return Error(checked.error());
+      if (BatchLayoutDigest(*retained->family->mapping, *checked) == layout) {
+        auto content =
+            ComponentImageGenerationRequest(retained->family, std::move(requests), batch_settings,
+                                            construction, retained->paid.node, retained->paid.cap);
+        if (!content) return Error(content.error());
+        return std::variant<ImageRequest, ImageGeometry>(std::move(*content));
+      }
+      auto geometry = ComponentImageGenerationGeometry(source, std::move(requests), batch_settings,
                                                        construction);
       if (!geometry) return Error(geometry.error());
       return std::variant<ImageRequest, ImageGeometry>(std::move(*geometry));

@@ -359,14 +359,16 @@ std::expected<SpatialShape, std::string> GluSpatialShape(const Instance& instanc
                                                          std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
-  if (auxiliary || shape.width != 1 || shape.images != 1 ||
+  // Row-local: several images' rows are rows (an image batch).
+  if (auxiliary || shape.width != 1 || shape.images == 0 ||
       shape.channels != instance.stage.width || !instance.def->shapes(instance))
     return std::unexpected("spatial FFN GLU input or parameters differ");
   return shape;
 }
 
 std::uint64_t GluSpatialTemporaries(const Instance& instance, SpatialShape shape) {
-  return 3ULL * shape.height * static_cast<std::uint64_t>(instance.params.Int("hidden"));
+  return 3ULL * shape.height * shape.images *
+         static_cast<std::uint64_t>(instance.params.Int("hidden"));
 }
 const SpatialOps kFfnGluSpatial{.infer_shape = GluSpatialShape,
                                 .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,

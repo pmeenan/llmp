@@ -907,9 +907,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const std::uint8_t axes = (d.rope_axes[1] != 0 || d.rope_axes[2] != 0) ? 3U : 1U;
     const ir::TensorId pos_src =
         f.Side("positions").valid() ? f.Side("positions") : f.step.Positions(axes);
-    if (!mask.valid() || !pos_src.valid() || b.tensor(mask).format.encoding != Encoding::kF32 ||
-        b.tensor(mask).ne(0) != rows || b.tensor(mask).ne(1) != rows ||
-        b.tensor(pos_src).format.encoding != Encoding::kI32 ||
+    // A spatial stream of several images (an image batch, slice IMGB): its
+    // rows image after image, each image's queries attending its own keys
+    // under its own mask plane (F32 [joint, joint, 1, images]); positions
+    // and every product span all the rows.
+    const std::uint64_t images =
+        f.spatial_layout ? std::max<std::uint64_t>(f.spatial_images, 1) : 1;
+    const std::uint64_t joint = rows / images;
+    if (rows % images != 0 || !mask.valid() || !pos_src.valid() ||
+        b.tensor(mask).format.encoding != Encoding::kF32 || b.tensor(mask).ne(0) != joint ||
+        b.tensor(mask).ne(1) != joint || b.tensor(mask).ne(2) != 1 ||
+        b.tensor(mask).ne(3) != images || b.tensor(pos_src).format.encoding != Encoding::kI32 ||
         b.tensor(pos_src).ne(0) * b.tensor(pos_src).ne(1) != axes * rows) {
       return std::unexpected("stateless attention requires positions and a square F32 mask");
     }
@@ -959,9 +967,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
     if (d.v_norm) v = b.RmsNorm(v, d.eps);
     ir::TensorId k = rotate(k_product, d.kv_heads, kKNorm);
-    const ir::TensorId queries = b.Cont(b.Permute(q, {0, 2, 1, 3}));
-    const ir::TensorId keys = b.Cont(b.Permute(k, {0, 2, 1, 3}));
-    const ir::TensorId values = b.Permute(v, {0, 2, 1, 3});
+    // [dim, heads, rows] to the attention's [dim, rows, heads, images].
+    const auto per_image = [&](ir::TensorId t, std::uint64_t dim, std::uint64_t heads) {
+      if (images == 1) return b.Permute(t, {0, 2, 1, 3});
+      return b.Permute(b.Reshape(t, Shape({dim, heads, joint, images})), {0, 2, 1, 3});
+    };
+    const ir::TensorId queries = b.Cont(per_image(q, d.kd, d.heads));
+    const ir::TensorId keys = b.Cont(per_image(k, d.kd, d.kv_heads));
+    const ir::TensorId values = per_image(v, d.vd, d.kv_heads);
     const float scale = d.scale_scores ? d.scale : 1.0F;
     const ir::TensorId sinks = d.sinks ? w(kSinks) : ir::TensorId{};
     const ir::TensorId attention =
@@ -1871,30 +1884,71 @@ std::expected<SpatialShape, std::string> DenseSpatialShape(const Instance& insta
     return std::unexpected("spatial dimensions exceed representable storage");
   const auto axes =
       (instance.params.Int("rope_axis1") != 0 || instance.params.Int("rope_axis2") != 0) ? 3U : 1U;
+  // Several images (an image batch): each image's rows attend among
+  // themselves; positions are every image's rows', image after image.
+  std::uint64_t position_rows = 0;
   if (!instance.params.Flag("stateless") || !instance.def->shapes(instance) || shape.width != 1 ||
-      shape.images != 1 || shape.channels != instance.stage.width || !auxiliary ||
-      *auxiliary != SpatialShape{shape.height, axes, 1, 1} ||
+      shape.images == 0 || shape.channels != instance.stage.width || !auxiliary ||
+      __builtin_mul_overflow(shape.height, shape.images, &position_rows) ||
+      *auxiliary != SpatialShape{position_rows, axes, 1, 1} ||
       !SpatialElements({shape.height, shape.height,
-                        static_cast<std::uint64_t>(instance.params.Int("heads")), 1}))
+                        static_cast<std::uint64_t>(instance.params.Int("heads")), shape.images}))
     return std::unexpected("spatial attention input or position geometry differs");
   return shape;
 }
 
 std::uint64_t DenseSpatialTemporaries(const Instance& instance, SpatialShape shape) {
-  return shape.height * shape.height * static_cast<std::uint64_t>(instance.params.Int("heads")) +
+  return shape.height * shape.height * static_cast<std::uint64_t>(instance.params.Int("heads")) *
+             shape.images +
          6ULL * *SpatialElements(shape);
 }
-SpatialShape DenseSpatialCarry(SpatialShape shape) { return {shape.height, shape.height, 1, 1}; }
+SpatialShape DenseSpatialCarry(SpatialShape shape) {
+  return {shape.height, shape.height, 1, shape.images};
+}
 bool DenseSpatialStateless(const spec::ComponentRef& ref) {
   return std::ranges::any_of(ref.params, [](const spec::Param& p) {
     return p.name == "stateless" && std::holds_alternative<bool>(p.value) &&
            std::get<bool>(p.value);
   });
 }
+// Several images attend image by image: each image's positions (its rows
+// of every axis) and its mask plane.
+std::expected<void, std::string> DenseSpatialReference(SpatialRefIO& io) {
+  const auto images = io.shape.images;
+  if (images <= 1) return RunSpatialStreamReference<>(io);
+  const auto joint = io.shape.height;
+  if (!io.auxiliary_shape || io.auxiliary_shape->height == 0 ||
+      io.auxiliary.size() != joint * images * io.auxiliary_shape->height)
+    return std::unexpected("stateless attention reference: positions of another shape");
+  // Positions [images · joint, axes] as planes [joint, axes, 1, images].
+  const auto axes = io.auxiliary_shape->height;
+  std::vector<double> planar(io.auxiliary.size());
+  for (std::uint64_t n = 0; n < images; ++n)
+    for (std::uint64_t a = 0; a < axes; ++a)
+      for (std::uint64_t r = 0; r < joint; ++r)
+        planar[r + joint * (a + axes * n)] = io.auxiliary[n * joint + r + joint * images * a];
+  SpatialRefIO planes{.instance = io.instance,
+                      .shape = io.shape,
+                      .input = io.input,
+                      .kernel = io.kernel,
+                      .bias = io.bias,
+                      .auxiliary = planar,
+                      .auxiliary_shape = SpatialShape{joint, axes, 1, images},
+                      .carry = io.carry,
+                      .carry_shape = io.carry_shape,
+                      .weights = io.weights};
+  auto ran =
+      RunPerImageReference(planes, [](SpatialRefIO& one) -> std::expected<void, std::string> {
+        return RunSpatialStreamReference<>(one);
+      });
+  if (!ran) return ran;
+  io.output = std::move(planes.output);
+  return {};
+}
 const SpatialOps kAttentionDenseSpatial{
     .infer_shape = DenseSpatialShape,
     .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
-    .reference = RunSpatialStreamReference<>,
+    .reference = DenseSpatialReference,
     .max_nodes = 64,
     .temporary_values = DenseSpatialTemporaries,
     .auxiliary_encoding = format::Encoding::kI32,

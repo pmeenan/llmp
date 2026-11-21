@@ -435,6 +435,23 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  // How many image requests to `model` one GenerateImagesBatch takes (1:
+  // none are joined).
+  virtual std::size_t ImageBatchCapacity(std::string_view model) {
+    (void)model;
+    return 1;
+  }
+  // Several image requests to one model (each with its exchange) as one
+  // batch: each member's result, in order. By default each alone.
+  virtual std::vector<std::expected<ImageGenerationResult, Error>> GenerateImagesBatch(
+      std::span<const ImageGenerationRequest* const> requests,
+      std::span<Exchange* const> exchanges) {
+    std::vector<std::expected<ImageGenerationResult, Error>> out;
+    out.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i)
+      out.push_back(GenerateImages(*requests[i], *exchanges[i]));
+    return out;
+  }
   // How many speech requests to `model` one SynthesizeSpeechBatch takes (1:
   // none are joined).
   virtual std::size_t SpeechBatchCapacity(std::string_view model) {
@@ -647,7 +664,7 @@ class Server {
     std::shared_ptr<CooperativeBackend::Prepared> prepared;
     std::optional<OutputText> text;
     Usage usage{};
-    std::string reasoning;  // a non-streaming response's text so far
+    std::string reasoning;             // a non-streaming response's text so far
     std::vector<TokenLogprob> scores;  // its content tokens' scores (T6a-4)
     std::uint64_t score_bytes = 0;
     std::string content;

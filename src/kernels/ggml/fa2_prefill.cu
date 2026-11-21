@@ -30,6 +30,13 @@ constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)
 // GGML's compute capability (100 * major + 10 * minor) as major * 10 + minor.
 int Capability(int device) { return ggml_cuda_info().devices[device].cc / 10; }
 
+// The mask planes a node classifies: one an image of a batch whose mask has
+// a plane an image (slice IMGB), else the one plane every image shares.
+int MaskPlanes(const ggml_tensor* node) {
+  return node->src[3] != nullptr && node->src[3]->ne[3] > 1 ? static_cast<int>(node->src[3]->ne[3])
+                                                            : 1;
+}
+
 std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* node) {
   if (auto checked = CheckFlashAttnFa2(node); !checked) return std::unexpected(checked.error());
   const int cc = Capability(device);
@@ -153,8 +160,9 @@ std::expected<std::uint64_t, KernelFailure> PlanFlashAttnFa2(const LaunchContext
     return detail::Rejected("FA2 prefill shared memory limit");
   }
   if (node->src[3] == nullptr) return 0;
-  const auto bytes = static_cast<std::uint64_t>(fa2::TileClassBytes(
-      *tile, static_cast<int>(node->src[0]->ne[1]), static_cast<int>(node->src[1]->ne[1])));
+  const auto bytes = static_cast<std::uint64_t>(
+      fa2::TileClassBytes(*tile, static_cast<int>(node->src[0]->ne[1]),
+                          static_cast<int>(node->src[1]->ne[1]), MaskPlanes(node)));
   return (bytes + kBlock - 1) / kBlock * kBlock;
 }
 
@@ -165,12 +173,15 @@ std::optional<ScopedKey> FlashAttnFa2Scoped(const LaunchContext& launch, const g
   if (!tile) return std::nullopt;
   const int rows = static_cast<int>(node->src[0]->ne[1]);
   const int cells = static_cast<int>(node->src[1]->ne[1]);
-  // ggml_view_* keeps the root as view_src and the offset from it.
+  const int planes = MaskPlanes(node);
+  // ggml_view_* keeps the root as view_src and the offset from it; an image
+  // batch's planes (their count and stride) are part of the classification.
   return ScopedKey{
       .source = mask->view_src != nullptr ? mask->view_src : mask,
       .shape = {static_cast<std::int64_t>(mask->view_src != nullptr ? mask->view_offs : 0),
-                static_cast<std::int64_t>(mask->nb[1]), rows, cells, tile->block_m, tile->block_n},
-      .bytes = fa2::TileClassBytes(*tile, rows, cells)};
+                static_cast<std::int64_t>(mask->nb[1]), rows, cells, tile->block_m, tile->block_n,
+                planes, planes > 1 ? static_cast<std::int64_t>(mask->nb[3]) : 0},
+      .bytes = fa2::TileClassBytes(*tile, rows, cells, planes)};
 }
 
 std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tensor* node) {
@@ -217,6 +228,16 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     args.mask_row = mask != nullptr ? static_cast<std::int64_t>(mask->nb[1] / sizeof(half)) : 0;
     args.o_head = static_cast<std::int64_t>(node->nb[1] / sizeof(float));
     args.o_row = static_cast<std::int64_t>(node->nb[2] / sizeof(float));
+    // An image batch (q ne[3]): each image its own attention; a mask of one
+    // plane serves every image (classified once, stride 0).
+    args.images = static_cast<int>(q->ne[3]);
+    args.q_image = static_cast<std::int64_t>(q->nb[3] / sizeof(float));
+    args.k_image = static_cast<std::int64_t>(k->nb[3] / sizeof(half));
+    args.v_image = static_cast<std::int64_t>(v->nb[3] / sizeof(half));
+    args.o_image = static_cast<std::int64_t>(node->nb[3] / sizeof(float));
+    args.mask_image = mask != nullptr && mask->ne[3] > 1
+                          ? static_cast<std::int64_t>(mask->nb[3] / sizeof(half))
+                          : 0;
     args.rows = static_cast<int>(q->ne[1]);
     args.cells = static_cast<int>(k->ne[1]);
     args.heads = static_cast<int>(q->ne[2]);

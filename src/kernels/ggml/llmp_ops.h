@@ -999,9 +999,10 @@ std::expected<void, KernelFailure> CheckSwiGluBf16(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSwiGluBf16(LaunchContext& launch, ggml_tensor* node);
 
 // An attention mask packed once for a step's attentions (ir FusedKind::
-// kAttentionMaskPack), as llmp.image.attention_mask_pack: `mask` F32 [C, R]
-// (elements packed) into F16 [cells, rows] (cells a multiple of 256 at
-// least C, rows at least R), -inf past the mask, a row the mask leaves
+// kAttentionMaskPack), as llmp.image.attention_mask_pack: `mask` F32 [C, R,
+// 1, N] (elements packed; N planes, an image batch's) into F16 [cells,
+// rows, 1, N] (cells a multiple of 256 at least C, rows at least R), each
+// plane alike, -inf past the mask, a row the mask leaves
 // whole (all zero) marked by -0 at its first element for the attention to
 // skip (ops_ext.h's kernels; attention_f32.h QkAttention).
 ggml_tensor* AttentionMaskPack(ggml_context* context, ggml_tensor* mask, std::int64_t cells,
@@ -1024,10 +1025,13 @@ std::expected<void, KernelFailure> RunRopeTable(LaunchContext& launch, ggml_tens
 
 // Attention of RMS-normed, table-rotated queries over packed BF16 rows (ir
 // FusedKind::kQkAttention), as llmp.image.qk_attention: `q` BF16 [128 · H,
-// R], `wq` BF16 or F32 [128] (an importer-widened norm scale), `k` and `v` BF16 [128 · Hk, R] (H a
-// multiple of Hk), `mask` a packed F16 [cells, >= R] (AttentionMaskPack's, cells at least R rounded
-// up to 256), `table` F32 [2, 64, R] (RopeTable's), into F32 or BF16 (`type`) [128 · H, R]
-// (attention_f32.cu's row-major BF16 kernel with the query's norm and rotation in it).
+// N · R], `wq` BF16 or F32 [128] (an importer-widened norm scale), `k` and
+// `v` BF16 [128 · Hk, N · R] (H a multiple of Hk), `mask` a packed F16
+// [cells, >= R, 1, N] (AttentionMaskPack's, cells at least R rounded up to
+// 256), `table` F32 [2, 64, N · R] (RopeTable's), into F32 or BF16 (`type`)
+// [128 · H, N · R]: N images (the mask's planes), each image's rows its own
+// attention under its own plane (attention_f32.cu's row-major BF16 kernel,
+// an image a grid z, with the query's norm and rotation in it).
 ggml_tensor* QkAttention(ggml_context* context, ggml_tensor* q, ggml_tensor* wq, ggml_tensor* k,
                          ggml_tensor* v, ggml_tensor* mask, ggml_tensor* table, float eps,
                          float scale, ggml_type type);
@@ -1035,9 +1039,10 @@ std::expected<void, KernelFailure> CheckQkAttention(const ggml_tensor* node);
 
 // A layer norm modulated by one of two rows' vectors (ir FusedKind::
 // kLayerNormModulateSplit), as llmp.image.layer_norm_modulate_split: each
-// row r of packed F32 `x` [C, R] layer-normed (eps) times 1 + (`a` where r
-// < split, else `b`), packed F32 [C], into packed F32 or BF16 (`type`)
-// [C, R] (ops_ext.cu's rows modulation kernels).
+// row r of packed F32 `x` [C, R] (or each image's of [C, R, N]) layer-normed
+// (eps) times 1 + (`a` where r < split, else `b`), packed F32 [C], into
+// packed F32 or BF16 (`type`) of x's shape (ops_ext.cu's rows modulation
+// kernels).
 ggml_tensor* LayerNormModulateSplit(ggml_context* context, ggml_tensor* x, ggml_tensor* a,
                                     ggml_tensor* b, float eps, std::int64_t split, ggml_type type);
 std::expected<void, KernelFailure> CheckLayerNormModulateSplit(const ggml_tensor* node);
@@ -1045,9 +1050,9 @@ std::expected<void, KernelFailure> RunLayerNormModulateSplit(LaunchContext& laun
                                                              ggml_tensor* node);
 // A gated residual by one of two rows' gates (ir FusedKind::
 // kGatedResidualSplit), as llmp.image.gated_residual_split: packed F32 or
-// BF16 `carry` [C, R] + `branch` (packed F32 or BF16 [C, R]) · tanh(`a`
-// where row r < split, else `b`), into packed F32 [C, R] (`type`: or BF16,
-// only joined, below).
+// BF16 `carry` [C, R] (or N images' [C, R, N]) + `branch` (packed F32 or
+// BF16 of its shape) · tanh(`a` where row r of its image < split, else
+// `b`), into packed F32 of its shape (`type`: or BF16, only joined, below).
 ggml_tensor* GatedResidualSplit(ggml_context* context, ggml_tensor* carry, ggml_tensor* branch,
                                 ggml_tensor* a, ggml_tensor* b, std::int64_t split,
                                 ggml_type type = GGML_TYPE_F32);

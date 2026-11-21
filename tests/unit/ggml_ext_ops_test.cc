@@ -3957,6 +3957,121 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillKeepsBatchedSequencesApart) {
   }
 }
 
+// IMGB: an image batch's attention (ggml_flash_attn_ext's ne[3]: one
+// independent attention an image, slice IMGB's spatial images axis), each
+// image under its own mask plane (F16 [cells, rows, 1, images]: a padded
+// prompt's hidden text rows differ by image) or one plane all images share.
+// Every image matches its own FP64 reference, and an image's output is
+// bit-identical whatever another image's queries, keys and values hold.
+TEST_F(GgmlExtOpsTest, Fa2PrefillRunsImagesApart) {
+  struct Case {
+    std::int64_t head, heads, kv_heads, rows, cells, images;
+    bool planes;  // a mask plane an image (else one shared plane)
+  };
+  const std::array<Case, 4> cases = {{
+      {128, 6, 6, 300, 384, 3, true},
+      {128, 4, 4, 130, 256, 2, false},
+      {64, 8, 2, 200, 256, 4, true},
+      {256, 4, 4, 140, 256, 2, true},
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const Case& t : cases) {
+    SCOPED_TRACE(std::format("D{} heads {}/{} rows {} cells {} images {} planes {}", t.head,
+                             t.heads, t.kv_heads, t.rows, t.cells, t.images, t.planes));
+    const std::int64_t d = t.head;
+    const std::int64_t mask_rows = (t.rows + 31) / 32 * 32;
+    const std::int64_t planes = t.planes ? t.images : 1;
+    // Image i hides its last 20 * i cells from its rows below them (a
+    // shorter prompt's padding) and its rows see cells up to row + 64.
+    std::vector<float> maskf(n(t.cells * mask_rows * planes),
+                             -std::numeric_limits<float>::infinity());
+    for (std::int64_t i = 0; i < planes; ++i)
+      for (std::int64_t r = 0; r < t.rows; ++r)
+        for (std::int64_t x = 0; x < t.cells; ++x)
+          if (x < t.cells - (20 * i) && x <= r + 64)
+            maskf[n((((i * mask_rows) + r) * t.cells) + x)] = 0.0F;
+    const std::vector<ggml_fp16_t> mask16 = Halves(maskf);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    const std::int64_t q_image = d * t.heads * t.rows;
+    const std::int64_t kv_image = d * t.kv_heads * t.cells;
+    std::array<std::vector<float>, 2> outputs;
+    for (const std::uint64_t peer : {0U, 1U}) {
+      // Image 0's values fixed; the others' from their own seed, larger in the second run.
+      std::vector<float> q = Normal(601, n(q_image * t.images));
+      std::vector<float> kf = Normal(602, n(kv_image * t.images));
+      std::vector<float> vf = Normal(603, n(kv_image * t.images));
+      const float sigma = peer == 0 ? 1.0F : 4.0F;
+      const std::vector<float> pq = Normal(701 + peer, q.size(), sigma);
+      const std::vector<float> pk = Normal(702 + peer, kf.size(), sigma);
+      std::copy(pq.begin() + q_image, pq.end(), q.begin() + q_image);
+      std::copy(pk.begin() + kv_image, pk.end(), kf.begin() + kv_image);
+      std::copy(pk.begin() + kv_image, pk.end(), vf.begin() + kv_image);
+      const std::vector<ggml_fp16_t> k16 = Halves(kf);
+      const std::vector<ggml_fp16_t> v16 = Halves(vf);
+      ggml_tensor* tq = ggml_permute(
+          c(), Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, t.heads, t.rows, t.images), q), 0, 2,
+          1, 3);
+      ggml_tensor* tk = ggml_permute(
+          c(), Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, t.kv_heads, t.cells, t.images), k16),
+          0, 2, 1, 3);
+      ggml_tensor* tv = ggml_permute(
+          c(), Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, t.kv_heads, t.cells, t.images), v16),
+          0, 2, 1, 3);
+      ggml_tensor* tm =
+          Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, t.cells, mask_rows, 1, planes), mask16);
+      ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
+      ggml_prec_set_acc(node, GGML_PREC_F32);
+      Place(node);
+      for (ggml_tensor* view : {tq, tk, tv}) view->data = view->view_src->data;
+      const auto checked = kg::CheckFlashAttnFa2(node);
+      ASSERT_TRUE(checked.has_value()) << checked.error().detail;
+      const auto plan = kg::PlanFlashAttnFa2(launch(), node);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      Launched(kg::FlashAttnFa2(launch(), node), "FA2 prefill attention");
+      outputs[peer] = Download(node);  // [d, heads, rows, images]
+      std::vector<double> want(outputs[peer].size());
+      std::vector<double> logits(n(t.cells));
+      for (std::int64_t i = 0; i < t.images; ++i) {
+        const std::int64_t plane = t.planes ? i : 0;
+        for (std::int64_t h = 0; h < t.heads; ++h) {
+          const std::int64_t kvh = h / (t.heads / t.kv_heads);
+          for (std::int64_t r = 0; r < t.rows; ++r) {
+            double max = -std::numeric_limits<double>::infinity();
+            for (std::int64_t x = 0; x < t.cells; ++x) {
+              logits[n(x)] = -std::numeric_limits<double>::infinity();
+              if (maskf[n((((plane * mask_rows) + r) * t.cells) + x)] != 0.0F) continue;
+              double dot = 0.0;
+              for (std::int64_t j = 0; j < d; ++j)
+                dot +=
+                    static_cast<double>(q[n((i * q_image) + (((r * t.heads) + h) * d) + j)]) *
+                    ggml_fp16_to_fp32(k16[n((i * kv_image) + (((x * t.kv_heads) + kvh) * d) + j)]);
+              logits[n(x)] = dot * scale;
+              max = std::max(max, logits[n(x)]);
+            }
+            double sum = 0.0;
+            std::vector<double> out(n(d));
+            for (std::int64_t x = 0; x < t.cells; ++x) {
+              if (logits[n(x)] == -std::numeric_limits<double>::infinity()) continue;
+              const double p = std::exp(logits[n(x)] - max);
+              sum += p;
+              for (std::int64_t j = 0; j < d; ++j)
+                out[n(j)] += p * ggml_fp16_to_fp32(
+                                     v16[n((i * kv_image) + (((x * t.kv_heads) + kvh) * d) + j)]);
+            }
+            for (std::int64_t j = 0; j < d; ++j)
+              want[n((i * q_image) + (((r * t.heads) + h) * d) + j)] = out[n(j)] / sum;
+          }
+        }
+      }
+      ExpectNmse(outputs[peer], want, kFlashAttnNmse, "FA2 prefill attention over images");
+    }
+    std::int64_t leaked = 0;
+    for (std::int64_t j = 0; j < q_image; ++j)
+      leaked += static_cast<std::int64_t>(outputs[0][n(j)] != outputs[1][n(j)]);
+    EXPECT_EQ(leaked, 0) << "image 0 values that changed with the other images'";
+  }
+}
+
 // XM2c: FA2 nodes on one mask share its tile classification for a run
 // (executor.h PlanStepScoped): two masks interleaved as Gemma's local and
 // global layers are, and a third read once. The shared run, and a captured

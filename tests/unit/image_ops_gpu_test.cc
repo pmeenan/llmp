@@ -506,6 +506,291 @@ TEST_F(ImageOpsGpu, QkAttentionMatchesItsDecomposition) {
   check_rows.operator()<264>();
 }
 
+double WorstRelative(std::span<const float> got, std::span<const float> want, double floor);
+
+// Several images (an image batch, slice IMGB): q, k, v and the table over
+// N images' rows image after image, the mask a plane each image's, each
+// plane its own (a text prefix of its own length, its padding rows seeing
+// only themselves). The packed planes are each the single plane's packing,
+// each image's attention bit for bit the single image's run on that
+// image's rows alone (no row sees another image's), and the run matches
+// the batch's decomposition, with a BF16 or an F32 (importer-widened) query
+// norm weight.
+TEST_F(ImageOpsGpu, QkAttentionOverImagesIsEachImagesAttention) {
+  constexpr std::int64_t kD = 128, kH = 4, kHk = 2, kText = 9;
+  const auto bf16 = [](std::vector<float>& v, std::vector<std::uint16_t>& bits) {
+    for (float& x : v) {
+      bits.push_back(Bf16(x));
+      x = std::bit_cast<float>(std::uint32_t{bits.back()} << 16U);
+    }
+  };
+  const std::array<std::uint32_t, 3> dims{16, 56, 56};
+  const ir::RopeSectionsParams rope{
+      .eps = 0.0F, .base = 10000.0F, .mode = ir::RopeMode::kNormal, .sections = 3, .dims = dims};
+  const ir::QkAttentionParams params{.eps = 1e-6F, .scale = 1.0F / std::sqrt(128.0F)};
+  for (const auto [rows, images] :
+       std::array<std::array<std::int64_t, 2>, 3>{{{17, 2}, {77, 3}, {264, 2}}}) {
+    SCOPED_TRACE(std::format("rows {} images {}", rows, images));
+    const std::int64_t total = rows * images;
+    const auto cells = static_cast<std::uint32_t>((rows + 255) / 256 * 256);
+    const auto z = [](std::int64_t x) { return static_cast<std::size_t>(x); };
+    std::vector<float> q = Normal(61, z(kD * kH * total)), k = Normal(62, z(kD * kHk * total)),
+                       v = Normal(63, z(kD * kHk * total)), w = Normal(64, kD);
+    // The query norm's weight also as F32 (an importer-widened scale): its
+    // unrounded values, read as stored.
+    const std::vector<float> w_wide = w;
+    std::vector<std::uint16_t> qb, kb, vb, wb;
+    bf16(q, qb);
+    bf16(k, kb);
+    bf16(v, vb);
+    bf16(w, wb);
+    std::vector<float> mask(static_cast<std::size_t>(rows * rows * images), 0.0F);
+    for (std::int64_t n = 0; n < images; ++n) {
+      const std::int64_t own = kText - 2 * n;
+      float* plane = mask.data() + rows * rows * n;
+      for (std::int64_t r = 0; r < rows; ++r)
+        for (std::int64_t c = 0; c < rows; ++c) {
+          const bool hidden = r < own ? c > r : r < kText ? c != r : (c >= own && c < kText);
+          if (hidden) plane[c + rows * r] = -INFINITY;
+        }
+    }
+    std::vector<std::vector<std::int32_t>> positions(3);
+    for (std::size_t a = 0; a < 3; ++a)
+      for (std::int64_t r = 0; r < total; ++r)
+        positions[a].push_back(
+            static_cast<std::int32_t>((r * static_cast<std::int64_t>(a + 1) + r / rows) % 31));
+    const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
+    for (const int form : {0, 1, 2, 3}) {
+      const bool bf16_out = (form & 1) != 0, wide_weight = (form & 2) != 0;
+      SCOPED_TRACE(std::format("{} out, {} weight", bf16_out ? "BF16" : "F32",
+                               wide_weight ? "F32" : "BF16"));
+      ir::Builder b;
+      const auto in = [&](Encoding e, std::initializer_list<std::uint64_t> ne) {
+        return b.Input(ir::Dense(e, ir::ShapeOf(ne)));
+      };
+      const ir::TensorId tq = in(Encoding::kBF16, {u(kD * kH), u(total)});
+      const ir::TensorId tw = in(wide_weight ? Encoding::kF32 : Encoding::kBF16, {u(kD)});
+      const ir::TensorId tk = in(Encoding::kBF16, {u(kD * kHk), u(total)});
+      const ir::TensorId tv = in(Encoding::kBF16, {u(kD * kHk), u(total)});
+      const ir::TensorId tm = in(Encoding::kF32, {u(rows), u(rows), 1, u(images)});
+      std::vector<ir::TensorId> tp;
+      for (std::size_t a = 0; a < 3; ++a) tp.push_back(in(Encoding::kI32, {u(total)}));
+      const ir::MaskPackParams mp{.cells = cells, .rows = static_cast<std::uint32_t>(rows)};
+      const ir::TensorId packed = b.Fused(ir::FusedKind::kAttentionMaskPack, std::array{tm}, mp)[0];
+      const ir::TensorId table = b.Fused(ir::FusedKind::kRopeTable, tp, rope)[0];
+      const std::array encodings{bf16_out ? Encoding::kBF16 : Encoding::kF32};
+      const ir::TensorId out =
+          b.Fused(ir::FusedKind::kQkAttention, std::array{tq, tw, tk, tv, packed, table}, params,
+                  encodings)[0];
+      b.Output(out);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      ASSERT_EQ(graph->tensor(packed).format.shape.ne,
+                ir::ShapeOf({cells, u(rows), 1, u(images)}).ne);
+      auto exec = ref::Executor::Create(*graph);
+      ASSERT_TRUE(exec) << exec.error().detail;
+      ASSERT_TRUE(exec->BindValues(tq, q));
+      ASSERT_TRUE(exec->BindValues(tw, wide_weight ? w_wide : w));
+      ASSERT_TRUE(exec->BindValues(tk, k));
+      ASSERT_TRUE(exec->BindValues(tv, v));
+      ASSERT_TRUE(exec->BindValues(tm, mask));
+      for (std::size_t a = 0; a < 3; ++a) {
+        const std::vector<std::int64_t> wide(positions[a].begin(), positions[a].end());
+        ASSERT_TRUE(exec->BindInts(tp[a], wide));
+      }
+      ASSERT_TRUE(exec->Run());
+      const auto want = exec->Values(out);
+      ASSERT_TRUE(want);
+
+      const ggml_type out_type = bf16_out ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+      // The batch, then each image alone on its own rows.
+      const auto run =
+          [&](std::int64_t first, std::int64_t count,
+              std::int64_t planes) -> std::pair<std::vector<float>, std::vector<float>> {
+        ggml_context* c = arena_->context();
+        const auto slice = [&](const auto& all, std::int64_t width) {
+          using T = typename std::decay_t<decltype(all)>::value_type;
+          return std::vector<T>(all.begin() + first * width, all.begin() + (first + count) * width);
+        };
+        const std::int64_t r = count / planes;
+        ggml_tensor* gq =
+            Place(ggml_new_tensor_2d(c, GGML_TYPE_BF16, kD * kH, count), slice(qb, kD * kH));
+        ggml_tensor* gw = wide_weight ? Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, kD), w_wide)
+                                      : Place(ggml_new_tensor_1d(c, GGML_TYPE_BF16, kD), wb);
+        ggml_tensor* gk =
+            Place(ggml_new_tensor_2d(c, GGML_TYPE_BF16, kD * kHk, count), slice(kb, kD * kHk));
+        ggml_tensor* gv =
+            Place(ggml_new_tensor_2d(c, GGML_TYPE_BF16, kD * kHk, count), slice(vb, kD * kHk));
+        ggml_tensor* gm = Place(
+            ggml_new_tensor_4d(c, GGML_TYPE_F32, r, r, 1, planes),
+            std::vector<float>(mask.begin() + (first / rows) * rows * rows,
+                               mask.begin() + (first / rows) * rows * rows + planes * rows * rows));
+        std::vector<ggml_tensor*> gpos;
+        for (const auto& p : positions)
+          gpos.push_back(Place(ggml_new_tensor_1d(c, GGML_TYPE_I32, count), slice(p, 1)));
+        ggml_tensor* gpacked = Place(kg::AttentionMaskPack(c, gm, cells, r), std::vector<float>{});
+        EXPECT_EQ(gpacked->ne[3], planes);
+        ggml_tensor* gtable = Place(kg::RopeTable(c, gpos, dims, 10000.0F), std::vector<float>{});
+        ggml_tensor* node = Place(
+            kg::QkAttention(c, gq, gw, gk, gv, gpacked, gtable, params.eps, params.scale, out_type),
+            std::vector<float>{});
+        EXPECT_TRUE(kg::RunAttentionMaskPack(*launch_, gpacked));
+        EXPECT_TRUE(kg::RunRopeTable(*launch_, gtable));
+        auto ran = kg::RunQkAttention(*launch_, node);
+        EXPECT_TRUE(ran) << (ran ? "" : ran.error().detail);
+        return {Read(node), Read(gpacked)};
+      };
+      const auto [got, got_packed] = run(0, total, images);
+      ASSERT_FALSE(HasFailure());
+      ASSERT_EQ(got.size(), want->size());
+      double err = 0, norm = 0;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i]));
+        ASSERT_TRUE(std::isfinite((*want)[i]));
+        const double d = static_cast<double>(got[i]) - (*want)[i];
+        err += d * d;
+        norm += static_cast<double>((*want)[i]) * (*want)[i];
+      }
+      // As the single image's bound (QkAttentionMatchesItsDecomposition).
+      EXPECT_LE(std::sqrt(err / norm), 1.5e-2);
+      const std::size_t per_image = got.size() / static_cast<std::size_t>(images);
+      const std::size_t per_plane = got_packed.size() / static_cast<std::size_t>(images);
+      for (std::int64_t n = 0; n < images; ++n) {
+        SCOPED_TRACE(std::format("image {}", n));
+        const auto [alone, alone_packed] = run(n * rows, rows, 1);
+        ASSERT_FALSE(HasFailure());
+        ASSERT_EQ(alone.size(), per_image);
+        ASSERT_EQ(alone_packed.size(), per_plane);
+        for (std::size_t i = 0; i < per_plane; ++i)
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(alone_packed[i]),
+                    std::bit_cast<std::uint32_t>(got_packed[z(n) * per_plane + i]))
+              << "packed " << i;
+        for (std::size_t i = 0; i < per_image; ++i)
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(alone[i]),
+                    std::bit_cast<std::uint32_t>(got[z(n) * per_image + i]))
+              << "at " << i;
+      }
+    }
+  }
+}
+
+// The split modulations over several images' rows [C, R, N] (an image
+// batch's): each image's rows split alike, against an FP64 evaluation of
+// the definition per row (row r of each image takes a where r < split).
+TEST_F(ImageOpsGpu, SplitModulationsOverImagesSplitEachImage) {
+  constexpr float kEps = 1e-6F;
+  for (const auto [cols, rows, images, split] : std::array<std::array<std::int64_t, 4>, 4>{
+           {{256, 44, 2, 8}, {4096, 17, 3, 5}, {320, 9, 3, 0}, {4096, 77, 2, 77}}}) {
+    SCOPED_TRACE(std::format("C {} R {} N {} split {}", cols, rows, images, split));
+    const std::int64_t total = rows * images;
+    const std::vector<float> x = Normal(71, static_cast<std::size_t>(cols * total));
+    const std::vector<float> branch = Normal(72, static_cast<std::size_t>(cols * total));
+    const std::vector<float> a = Normal(73, static_cast<std::size_t>(cols));
+    const std::vector<float> bv = Normal(74, static_cast<std::size_t>(cols));
+    const auto side = [&](std::int64_t row, std::size_t col) {
+      return static_cast<double>(row % rows < split ? a[col] : bv[col]);
+    };
+    // FP64: the gated sum, the modulation of x and of the sum (joined).
+    std::vector<float> want_gated(x.size()), want_mod(x.size()), want_joined(x.size());
+    const auto modulate = [&](const std::vector<double>& in, std::int64_t row, auto&& put) {
+      double mean = 0, var = 0;
+      for (std::int64_t c = 0; c < cols; ++c) mean += in[static_cast<std::size_t>(c)];
+      mean /= static_cast<double>(cols);
+      for (std::int64_t c = 0; c < cols; ++c) {
+        const double d = in[static_cast<std::size_t>(c)] - mean;
+        var += d * d;
+      }
+      const double inv = 1.0 / std::sqrt(var / static_cast<double>(cols) + kEps);
+      for (std::int64_t c = 0; c < cols; ++c)
+        put(c, (in[static_cast<std::size_t>(c)] - mean) * inv *
+                   (1.0 + side(row, static_cast<std::size_t>(c))));
+    };
+    for (std::int64_t row = 0; row < total; ++row) {
+      std::vector<double> xr(static_cast<std::size_t>(cols)), sr(xr.size());
+      for (std::int64_t c = 0; c < cols; ++c) {
+        const auto i = static_cast<std::size_t>(row * cols + c);
+        xr[static_cast<std::size_t>(c)] = x[i];
+        sr[static_cast<std::size_t>(c)] =
+            x[i] + branch[i] * std::tanh(side(row, static_cast<std::size_t>(c)));
+        want_gated[i] = static_cast<float>(sr[static_cast<std::size_t>(c)]);
+      }
+      modulate(xr, row, [&](std::int64_t c, double v) {
+        want_mod[static_cast<std::size_t>(row * cols + c)] = static_cast<float>(v);
+      });
+      modulate(sr, row, [&](std::int64_t c, double v) {
+        want_joined[static_cast<std::size_t>(row * cols + c)] = static_cast<float>(v);
+      });
+    }
+    // The decomposition (the reference executor's) is the same definition.
+    const auto u = [](std::int64_t v) { return static_cast<std::uint64_t>(v); };
+    {
+      ir::Builder b;
+      const auto rows3 = ir::ShapeOf({u(cols), u(rows), u(images)});
+      const ir::TensorId tx = b.Input(ir::Dense(Encoding::kF32, rows3));
+      const ir::TensorId tr = b.Input(ir::Dense(Encoding::kF32, rows3));
+      const ir::TensorId ta = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({u(cols)})));
+      const ir::TensorId tb = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({u(cols)})));
+      const ir::SplitModulateParams mp{.eps = kEps, .split = static_cast<std::uint32_t>(split)};
+      const ir::Outputs joined = b.Fused(ir::FusedKind::kGatedResidualModulateSplit,
+                                         std::array{tx, tr, ta, tb, ta, tb}, mp);
+      const ir::TensorId mod =
+          b.Fused(ir::FusedKind::kLayerNormModulateSplit, std::array{tx, ta, tb}, mp)[0];
+      b.Output(joined[0]);
+      b.Output(joined[1]);
+      b.Output(mod);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      auto exec = ref::Executor::Create(*graph);
+      ASSERT_TRUE(exec) << exec.error().detail;
+      ASSERT_TRUE(exec->BindValues(tx, x));
+      ASSERT_TRUE(exec->BindValues(tr, branch));
+      ASSERT_TRUE(exec->BindValues(ta, a));
+      ASSERT_TRUE(exec->BindValues(tb, bv));
+      ASSERT_TRUE(exec->Run());
+      EXPECT_LE(WorstRelative(exec->Values(joined[0]).value(), want_gated, 1.0), 1e-5);
+      EXPECT_LE(WorstRelative(exec->Values(joined[1]).value(), want_joined, 1.0), 1e-4);
+      EXPECT_LE(WorstRelative(exec->Values(mod).value(), want_mod, 1.0), 1e-4);
+    }
+    ggml_context* c = arena_->context();
+    const auto rows3 = [&](ggml_type t, const std::vector<float>& values) {
+      return Place(ggml_new_tensor_3d(c, t, cols, rows, images), values);
+    };
+    ggml_tensor* ga = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, cols), a);
+    ggml_tensor* gb = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, cols), bv);
+    for (const ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+      SCOPED_TRACE(type == GGML_TYPE_F32 ? "F32" : "BF16");
+      ggml_tensor* gx = rows3(GGML_TYPE_F32, x);
+      ggml_tensor* node =
+          Place(kg::LayerNormModulateSplit(c, gx, ga, gb, kEps, split, type), std::vector<float>{});
+      ASSERT_TRUE(kg::CheckLayerNormModulateSplit(node));
+      auto ran = kg::RunLayerNormModulateSplit(*launch_, node);
+      ASSERT_TRUE(ran) << ran.error().detail;
+      EXPECT_LE(WorstRelative(Read(node), want_mod, 1.0), type == GGML_TYPE_F32 ? 1e-4 : 8e-3);
+      ggml_tensor* gr = rows3(GGML_TYPE_F32, branch);
+      ggml_tensor* gated =
+          Place(kg::GatedResidualSplit(c, rows3(GGML_TYPE_F32, x), gr, ga, gb, split),
+                std::vector<float>{});
+      ASSERT_TRUE(kg::CheckGatedResidualSplit(gated));
+      ran = kg::RunGatedResidualSplit(*launch_, gated);
+      ASSERT_TRUE(ran) << ran.error().detail;
+      EXPECT_LE(WorstRelative(Read(gated), want_gated, 1.0), 1e-4);
+      ggml_tensor* residual =
+          Place(kg::GatedResidualSplit(c, rows3(GGML_TYPE_F32, x), rows3(GGML_TYPE_F32, branch), ga,
+                                       gb, split, GGML_TYPE_F32),
+                std::vector<float>{});
+      ggml_tensor* modulated = Place(
+          kg::LayerNormModulateSplit(c, residual, ga, gb, kEps, split, type), std::vector<float>{});
+      kg::MarkJoined(modulated);
+      ASSERT_TRUE(kg::CheckGatedResidualModulateSplit(residual, modulated));
+      ran = kg::RunGatedResidualModulateSplit(*launch_, residual, modulated);
+      ASSERT_TRUE(ran) << ran.error().detail;
+      EXPECT_LE(WorstRelative(Read(residual), want_gated, 1.0), 1e-4);
+      EXPECT_LE(WorstRelative(Read(modulated), want_joined, 1.0),
+                type == GGML_TYPE_F32 ? 1e-4 : 8e-3);
+    }
+  }
+}
+
 // The worst relative error of `got` against `want`, by the larger
 // magnitude, at least `floor`.
 double WorstRelative(std::span<const float> got, std::span<const float> want, double floor) {

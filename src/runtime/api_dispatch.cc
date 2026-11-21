@@ -130,7 +130,6 @@ void Server::Respond(Pending& pending, int status, std::string_view content_type
 void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake) {
   const auto started = Clock::now();
   Channel& channel = *pending.channel;
-  const auto& desc = server_detail::DescribeRoute(pending.route);
   std::optional<std::string> recovered;
   bool gone = false;
   {
@@ -227,17 +226,61 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   if (pending.image_gen) {
-    Stream stream(*this, pending, wake_fd, on_wake, started);
-    auto result = backend_.GenerateImages(*pending.image_gen, stream);
-    const int status = result ? 200 : result.error().status;
-    std::string body = result
-                           ? (desc.is_sd_webui ? FormatSdWebUiResponse(*pending.image_gen, *result)
-                                               : FormatImageGenerationResponse(*result))
-                           : ErrorJson(result.error());
-    Respond(pending, status, server_detail::kJson, std::move(body));
-    Log(std::format("request {}: {} {} ({}), {} images, {:.3f} s", channel.id,
-                    pending.image_gen->model, status, desc.is_sd_webui ? "sdapi" : "images",
-                    result ? result->b64_images.size() : 0, Seconds(Clock::now() - started)));
+    // Image requests to one model batch (rule 11, slice IMGB), as decisions
+    // do: the queued requests to this request's model join it, up to what
+    // the backend joins in one batch; the backend runs their images in waves.
+    std::deque<Pending> peers;
+    const auto capacity = backend_.ImageBatchCapacity(pending.image_gen->model);
+    std::vector<std::optional<std::string>> peer_recovered;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+        if (at->image_gen && at->image_gen->model == pending.image_gen->model &&
+            !at->channel->gone) {
+          at->channel->queued = false;
+          running_.push_back(at->channel);
+          at->started = Clock::now();
+          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+          peers.push_back(std::move(*at));
+          at = queue_.erase(at);
+        } else {
+          ++at;
+        }
+      }
+    }
+    for (auto& one : peer_recovered) Recovered(one);
+    std::vector<Pending*> members{&pending};
+    for (auto& peer : peers) members.push_back(&peer);
+    std::deque<Stream> streams;
+    std::vector<const ImageGenerationRequest*> requests;
+    std::vector<Exchange*> exchanges;
+    std::vector<Clock::time_point> starts;
+    for (auto* member : members) {
+      starts.push_back(member->started.value_or(started));
+      streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      requests.push_back(&*member->image_gen);
+      exchanges.push_back(&streams.back());
+    }
+    auto results = backend_.GenerateImagesBatch(requests, exchanges);
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      auto& member = *members[i];
+      const auto& member_desc = server_detail::DescribeRoute(member.route);
+      auto result =
+          i < results.size()
+              ? std::move(results[i])
+              : std::expected<ImageGenerationResult, Error>(std::unexpected(server_detail::Refusal(
+                    500, "the image batch returned no result", "server_error")));
+      const int status = result ? 200 : result.error().status;
+      std::string body =
+          result ? (member_desc.is_sd_webui ? FormatSdWebUiResponse(*member.image_gen, *result)
+                                            : FormatImageGenerationResponse(*result))
+                 : ErrorJson(result.error());
+      Respond(member, status, server_detail::kJson, std::move(body));
+      Log(std::format("request {}: {} {} ({}, a batch of {}), {} images, {:.3f} s",
+                      member.channel->id, member.image_gen->model, status,
+                      member_desc.is_sd_webui ? "sdapi" : "images", members.size(),
+                      result ? result->b64_images.size() : 0, Seconds(Clock::now() - starts[i])));
+    }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;

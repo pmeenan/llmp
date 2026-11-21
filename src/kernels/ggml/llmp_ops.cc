@@ -1352,19 +1352,22 @@ std::expected<NormRopeSectionsArgs, KernelFailure> CheckNormRopeSections(const g
 
 ggml_tensor* AttentionMaskPack(ggml_context* context, ggml_tensor* mask, std::int64_t cells,
                                std::int64_t rows) {
-  return Custom(context, GGML_TYPE_F16, {cells, rows, 1, 1}, {mask}, kTagAttentionMaskPack.data());
+  return Custom(context, GGML_TYPE_F16, {cells, rows, 1, mask->ne[3]}, {mask},
+                kTagAttentionMaskPack.data());
 }
 
 std::expected<void, KernelFailure> CheckAttentionMaskPack(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kAttentionMaskPack, 1); !checked) return checked;
   const ggml_tensor* mask = node->src[0];
-  // A block a packed row, 256 threads over its columns.
-  if (!IsF32(mask) || node->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
-      node->ne[2] != 1 || node->ne[3] != 1 || node->ne[0] < mask->ne[0] || node->ne[0] % 256 != 0 ||
+  // A block a packed row of a plane (one each image's: [C, R, 1, N]), 256
+  // threads over its columns.
+  if (!IsF32(mask) || node->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] < 1 ||
+      mask->ne[3] > 65535 || node->ne[2] != 1 || node->ne[3] != mask->ne[3] ||
+      mask->nb[3] % sizeof(float) != 0 || node->ne[0] < mask->ne[0] || node->ne[0] % 256 != 0 ||
       node->ne[1] < mask->ne[1] || mask->ne[0] <= 0 || mask->ne[1] <= 0 ||
       node->ne[1] > 65535 * 1024 || std::cmp_greater(node->ne[0], kInt32Max) ||
       mask->nb[0] != sizeof(float) || !Aligned(mask, sizeof(float)) || !Aligned(node, 16)) {
-    return Rejected("an F32 [C, R] mask into F16 [a multiple of 256 >= C, >= R]");
+    return Rejected("an F32 [C, R, 1, N] mask into F16 [a multiple of 256 >= C, >= R, 1, N]");
   }
   if (!Packed(node) || AnyEmpty({node, mask}) || !AllSane({node, mask}) ||
       !AllCurrent({node, mask}) || !Disjoint(node, mask, false))
@@ -1440,33 +1443,36 @@ std::expected<void, KernelFailure> CheckQkAttention(const ggml_tensor* node) {
   const ggml_tensor* v = node->src[3];
   const ggml_tensor* mask = node->src[4];
   const ggml_tensor* table = node->src[5];
-  const std::int64_t rows = q->ne[1];
+  // Several images: the mask's planes (N), each image's R rows the
+  // query's rows [N · R] over them.
+  const std::int64_t total = q->ne[1], images = mask->ne[3];
+  const std::int64_t rows = images > 0 ? total / images : 0;
   const auto bf16 = [](const ggml_tensor* t) { return t->type == GGML_TYPE_BF16; };
   // FlashForwardBf16RowMajorKernel: D 128, a block of 128 query rows a
-  // head, its keys in tiles of 64 the mask's columns cover.
+  // head (and image), its keys in tiles of 64 the mask's columns cover.
   const bool wide_weight = IsF32(wq);
   if (!bf16(q) || (!bf16(wq) && !wide_weight) || !bf16(k) || !bf16(v) ||
       mask->type != GGML_TYPE_F16 || !IsF32(table) ||
       (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16) || q->ne[0] % 128 != 0 ||
-      k->ne[0] % 128 != 0 || !ggml_are_same_shape(k, v) || k->ne[1] != rows || q->ne[2] != 1 ||
+      k->ne[0] % 128 != 0 || !ggml_are_same_shape(k, v) || k->ne[1] != total || q->ne[2] != 1 ||
       q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || (q->ne[0] / 128) % (k->ne[0] / 128) != 0 ||
-      q->ne[0] / 128 > 65535 || !Shaped(wq, 128, 1, 1) || !Shaped(table, 2, 64, rows) ||
+      q->ne[0] / 128 > 65535 || !Shaped(wq, 128, 1, 1) || !Shaped(table, 2, 64, total) ||
+      images < 1 || images > 65535 || total % images != 0 ||
       mask->ne[0] < ((rows + 255) / 256) * 256 || mask->ne[1] < rows || mask->ne[2] != 1 ||
-      mask->ne[3] != 1 || !ggml_are_same_shape(node, q) || rows <= 0 ||
-      std::cmp_greater(rows, kInt32Max) || !std::isfinite(LlmpOpFloat(node, 0)) ||
-      !(LlmpOpFloat(node, 0) >= 0.0f) || !std::isfinite(LlmpOpFloat(node, 1)) || !Aligned(q, 16) ||
-      !Aligned(k, 16) || !Aligned(v, 16) || !Aligned(wq, wide_weight ? 8 : 4) ||
-      !Aligned(mask, 16) || !Aligned(table, 8) || !Aligned(node, 16))
+      !ggml_are_same_shape(node, q) || rows <= 0 || std::cmp_greater(total, kInt32Max) ||
+      !std::isfinite(LlmpOpFloat(node, 0)) || !(LlmpOpFloat(node, 0) >= 0.0f) ||
+      !std::isfinite(LlmpOpFloat(node, 1)) || !Aligned(q, 16) || !Aligned(k, 16) ||
+      !Aligned(v, 16) || !Aligned(wq, wide_weight ? 8 : 4) || !Aligned(mask, 16) ||
+      !Aligned(table, 8) || !Aligned(node, 16))
     return Rejected(
-        "BF16 q [128 H, R], k and v [128 Hk, R], a BF16 or F32 [128] weight, a packed F16 mask and "
-        "an F32 "
-        "[2, 64, R] table into F32 or BF16 [128 H, R]");
+        "BF16 q [128 H, N R], k and v [128 Hk, N R], a BF16 or F32 [128] weight, a packed F16 "
+        "mask [cells, >= R, 1, N] and an F32 [2, 64, N R] table into F32 or BF16 [128 H, N R]");
   return CheckDense(node, {q, wq, k, v, mask, table});
 }
 
 ggml_tensor* LayerNormModulateSplit(ggml_context* context, ggml_tensor* x, ggml_tensor* a,
                                     ggml_tensor* b, float eps, std::int64_t split, ggml_type type) {
-  ggml_tensor* node = Custom(context, type, {x->ne[0], x->ne[1], 1, 1}, {x, a, b},
+  ggml_tensor* node = Custom(context, type, {x->ne[0], x->ne[1], x->ne[2], 1}, {x, a, b},
                              kTagLayerNormModulateSplit.data());
   const auto at = static_cast<std::int32_t>(split);
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &eps, sizeof(eps));
@@ -1483,17 +1489,18 @@ std::expected<void, KernelFailure> CheckModulateOperands(const ggml_tensor* node
   const ggml_tensor* x = node->src[0];
   const ggml_tensor* a = node->src[1];
   const ggml_tensor* b = node->src[2];
-  const std::int64_t cols = x->ne[0], rows = x->ne[1];
+  // Rows [C, R] or several images' [C, R, N], each image's split alike.
+  const std::int64_t cols = x->ne[0], rows = x->ne[1], images = x->ne[2];
   const std::int32_t split = LlmpOpInt(node, 1);
   const float eps = LlmpOpFloat(node, 0);
   // A row a block of 256 threads; up to 8192 values cached in shared memory.
   if (!(IsF32(x) || (joined && x->type == GGML_TYPE_BF16)) || !Vector(a, cols) ||
       !Vector(b, cols) || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16) ||
-      x->ne[2] != 1 || x->ne[3] != 1 || !ggml_are_same_shape(node, x) || cols <= 0 ||
-      cols > 65536 || rows <= 0 || std::cmp_greater(rows, kInt32Max) || split < 0 || split > rows ||
+      images <= 0 || x->ne[3] != 1 || !ggml_are_same_shape(node, x) || cols <= 0 || cols > 65536 ||
+      rows <= 0 || std::cmp_greater(rows * images, kInt32Max) || split < 0 || split > rows ||
       !std::isfinite(eps) || !(eps >= 0.0f) || !Aligned(x, IsF32(x) ? 4 : 2) || !Aligned(a, 4) ||
       !Aligned(b, 4) || !Aligned(node, 4))
-    return Rejected("F32 rows [C, R], two F32 [C] vectors split within R, into F32 or BF16");
+    return Rejected("F32 rows [C, R, N], two F32 [C] vectors split within R, into F32 or BF16");
   return CheckDense(node, {x, a, b});
 }
 }  // namespace
@@ -1505,7 +1512,7 @@ std::expected<void, KernelFailure> CheckLayerNormModulateSplit(const ggml_tensor
 ggml_tensor* GatedResidualSplit(ggml_context* context, ggml_tensor* carry, ggml_tensor* branch,
                                 ggml_tensor* a, ggml_tensor* b, std::int64_t split,
                                 ggml_type type) {
-  ggml_tensor* node = Custom(context, type, {carry->ne[0], carry->ne[1], 1, 1},
+  ggml_tensor* node = Custom(context, type, {carry->ne[0], carry->ne[1], carry->ne[2], 1},
                              {carry, branch, a, b}, kTagGatedResidualSplit.data());
   const auto at = static_cast<std::int32_t>(split);
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 4, &at, sizeof(at));
@@ -1522,7 +1529,8 @@ std::expected<void, KernelFailure> CheckGatedOperands(const ggml_tensor* node, b
   const ggml_tensor* branch = node->src[1];
   const ggml_tensor* a = node->src[2];
   const ggml_tensor* b = node->src[3];
-  const std::int64_t cols = carry->ne[0], rows = carry->ne[1];
+  // Rows [C, R] or several images' [C, R, N], each image's split alike.
+  const std::int64_t cols = carry->ne[0], rows = carry->ne[1], images = carry->ne[2];
   const std::int32_t split = LlmpOpInt(node, 1);
   const auto float_type = [](const ggml_tensor* t) {
     return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16;
@@ -1530,11 +1538,11 @@ std::expected<void, KernelFailure> CheckGatedOperands(const ggml_tensor* node, b
   if (!float_type(carry) || !float_type(branch) ||
       !(IsF32(node) || (bf16_sum && node->type == GGML_TYPE_BF16)) || !Vector(a, cols) ||
       !Vector(b, cols) || !ggml_are_same_shape(carry, branch) ||
-      !ggml_are_same_shape(node, carry) || carry->ne[2] != 1 || carry->ne[3] != 1 || cols <= 0 ||
-      rows <= 0 || std::cmp_greater(cols * rows, kInt32Max) || split < 0 || split > rows ||
+      !ggml_are_same_shape(node, carry) || images <= 0 || carry->ne[3] != 1 || cols <= 0 ||
+      rows <= 0 || std::cmp_greater(cols * rows * images, kInt32Max) || split < 0 || split > rows ||
       !Aligned(carry, 2) || !Aligned(branch, 2) || !Aligned(a, 4) || !Aligned(b, 4) ||
       !Aligned(node, 2))
-    return Rejected("F32 or BF16 rows [C, R] and branch, two F32 [C] gates into F32");
+    return Rejected("F32 or BF16 rows [C, R, N] and branch, two F32 [C] gates into F32");
   if (!Packed(node) || AnyEmpty({node, carry, branch, a, b}) ||
       !AllSane({node, carry, branch, a, b}) || !AllCurrent({node, carry, branch, a, b}) ||
       !Disjoint(node, carry, carry->type == node->type) || !Disjoint(node, branch, false) ||

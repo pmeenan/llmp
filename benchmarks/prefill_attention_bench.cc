@@ -281,7 +281,7 @@ void Run(Fixture& f, const Shape& s, int repeats) {
       const kg::fa2::Tile tile =
           kg::fa2::TileFor(s.d, Capability(), Multiprocessors(), s.rows, s.hq, true);
       auto* classes = static_cast<std::uint32_t*>(
-          f.Allocate(std::max<std::size_t>(1, kg::fa2::TileClassBytes(tile, s.rows, s.cells))));
+          f.Allocate(std::max<std::size_t>(1, kg::fa2::TileClassBytes(tile, s.rows, s.cells, 1))));
       kg::fa2::Args a;
       a.q = static_cast<const float*>(q->data);
       a.k = k->data;
