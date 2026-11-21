@@ -1,0 +1,13 @@
+{
+ "clef-q4_k_m": {
+  "basis": "slice DSF-2 (RE-090), G4's formula (m35-p1-clef-decision-clef-gguf-q4-k-m/bounds-f32.json), written after the previous-tile arm and before the arm it governs: per compared case c, max(D_base(c), |L - T|(c)) + s_T. T = clef-q4_k_m-f32/golden/f32-truth.json (llama.cpp v0.6.0, -fa off -ctk f32 -ctv f32, Clef-Q4_K_M.gguf with mmproj-Clef-BF16.gguf); s_T = 0 (its -np 4 compositions equal it); |L - T| = llama.cpp's fa-on answer from T (0 0.000513371; 1 0.000286903; 2 0.00142949; 3 0.0161963; 4 0.0237673); D_base = the previous tile's worst |p - T| over solo and the four batches of ClefImagesQ4KmAgainstLlamaCpp (job dsf2-base3 on spark-b: this tree with LLMP_DIAGNOSTIC_FA2_PREFILL=off, i.e. before XM2d's D256 64x32 tile; 0 0.0012683; 1 0.000621206; 2 0.00143076; 3 0.0154653; 4 0.0361208; values as printed). Applied only where an answer leaves its llama.cpp bound.",
+  "probability_abs": 0.0361208,
+  "per_case_abs": {
+   "0": 0.0012683,
+   "1": 0.000621206,
+   "2": 0.00143076,
+   "3": 0.0161963,
+   "4": 0.0361208
+  }
+ }
+}

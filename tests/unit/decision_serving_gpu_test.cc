@@ -403,8 +403,13 @@ class DecisionServingGpu : public ::testing::Test {
       EXPECT_EQ(matched, compared) << "the cases llama.cpp references";
       // An arm with an f32/ golden must load it: a missing or broken truth
       // fails rather than falling back to a looser rule.
-      if (fs::exists(gd::DefaultPaths().experiments / std::string(gguf) / "f32")) {
-        auto f32 = gd::LoadJson(std::string(gguf) + "/f32", "f32-truth.json");
+      // The text arms keep it in their own f32/ golden; an image arm (already
+      // experiment/arm) in the sibling arm `<arm>-f32` (a golden name nests
+      // one level).
+      const std::string f32_arm =
+          std::string(gguf) + (gguf.contains('/') ? "-f32" : "/f32");
+      if (fs::exists(gd::DefaultPaths().experiments / f32_arm)) {
+        auto f32 = gd::LoadJson(f32_arm, "f32-truth.json");
         ASSERT_TRUE(f32) << f32.error();
         const auto probabilities = *f32->root().find("probabilities");
         for (const std::size_t c : matched) {
@@ -493,6 +498,27 @@ class DecisionServingGpu : public ::testing::Test {
                      std::string_view what) {
     const double d = WorstOf(got, cases_[c].truth);
     if (d <= bound) return true;
+    if (!cases_[c].f32.empty()) {
+      // Slice DSF-2 (RE-090; the text path's rule, slice G4's prereg-verify.json
+      // amendment 8): an answer outside its llama.cpp bound is judged against
+      // the F32-accumulating truth on the same weights (llama.cpp, flash
+      // attention off, an F32 K/V cache), within the per-case bound written
+      // from the previous arithmetic's own distance, llama.cpp's and the
+      // truth's spread (bounds-f32.json). llama.cpp's distance is the
+      // diagnostic printed here.
+      const auto f32_bounds = LoadBounds(f32_experiment_, f32_key_, "bounds-f32.json");
+      if (!f32_bounds) {
+        ADD_FAILURE() << f32_bounds.error();
+        return false;
+      }
+      const double mine = WorstOf(got, cases_[c].f32);
+      std::printf(
+          "%s case %zu: outside llama.cpp's bound (%.6g > %.6g); against the F32 truth %.6g "
+          "(bound %.6g): %s\n",
+          std::string(what).c_str(), c, d, bound, mine, f32_bounds->ProbabilityOf(c),
+          mine <= f32_bounds->ProbabilityOf(c) ? "within, passes" : "outside, fails");
+      return mine <= f32_bounds->ProbabilityOf(c);
+    }
     if (cases_[c].upstream.empty()) return false;
     if (upstream_is_reference_) {
       // The truth is the better-founded run (P1c's float32-tower truth);
@@ -948,6 +974,8 @@ class DecisionServingGpu : public ::testing::Test {
   // state outlives a request; solo timing printed.
   void RunImages(std::string_view experiment, std::string_view bounds_key,
                  std::string_view bounds_file) {
+    f32_experiment_ = std::string(experiment);
+    f32_key_ = std::string(bounds_key);
     auto bounds = LoadBounds(experiment, bounds_key, bounds_file);
     ASSERT_TRUE(bounds) << bounds.error();
     ASSERT_GT(bounds->probability, 0);
@@ -1032,6 +1060,10 @@ class DecisionServingGpu : public ::testing::Test {
         for (const double p : cases_[c].truth[q]) std::printf(" %.5f", p);
         std::printf("\n");
       }
+      if (!cases_[c].f32.empty())
+        std::printf("case %zu solo: |p - f32 truth| %.6g (llama.cpp's %.6g)\n", c,
+                    WorstOf(out->front(), cases_[c].f32),
+                    WorstBetween(cases_[c].truth, cases_[c].f32));
       if (cases_[c].truth.empty()) {
         ADD_FAILURE() << "case " << c << " has no reference";
       } else if (c + 1 == cases_.size()) {
@@ -1074,6 +1106,9 @@ class DecisionServingGpu : public ::testing::Test {
             "batch {%zu,%zu,%zu,%zu} case %zu: |p - truth| %.6g (bound %.6g), |p - solo| %.6g\n",
             batch[0], batch[1], batch[2], batch[3], c, q, bounds->ProbabilityOf(c),
             Worst((*out)[i], solo[c]));
+        if (!cases_[c].f32.empty())
+          std::printf("batch {%zu,%zu,%zu,%zu} case %zu: |p - f32 truth| %.6g\n", batch[0],
+                      batch[1], batch[2], batch[3], c, WorstOf((*out)[i], cases_[c].f32));
         const bool passes = PassesQuality(c, (*out)[i], bounds->ProbabilityOf(c), "batched");
         if (c + 1 != cases_.size())  // the text-only control: a diagnostic (above)
           EXPECT_TRUE(passes) << "case " << c << " in a batch";
@@ -1087,6 +1122,8 @@ class DecisionServingGpu : public ::testing::Test {
   }
 
   bool twin_ = false;
+  // RunImages's bounds-f32.json (PassesQuality's F32-truth arm).
+  std::string f32_experiment_, f32_key_;
   std::string encoder_;  // P1c: the token stage's encoder (a v1 name)
   fs::path scratch_;
   cfg::NodeConfig config_;

@@ -251,7 +251,9 @@ def f32truth(args):
         out, generator="tools/reference/clef_gguf_golden.py", command=args.command,
         image=LL_IMAGE, source_pin=LL_PIN,
         checkpoints=[golden_files.archive_files(args.hf_root, args.repo, [args.file])],
-        outputs=["f32-truth.json"], inputs={"requests": gguf_requests()})
+        outputs=["f32-truth.json"],
+        inputs={"requests": clef_decision_golden.IMAGE_REQUESTS if args.images
+                else gguf_requests()})
 
 
 def main():
@@ -260,6 +262,7 @@ def main():
         for flag in ("--hf-root", "--repo", "--file", "--out-dir", "--golden", "--command"):
             parser.add_argument(flag, required=True)
         parser.add_argument("--compared", type=int, nargs="+", required=True)
+        parser.add_argument("--images", default="")  # slice DSF-2: the image set's truth
         f32truth(parser.parse_args(sys.argv[2:]))
         return
     if len(sys.argv) > 1 and sys.argv[1] == "batched":

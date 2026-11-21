@@ -58,10 +58,13 @@ if [ -n "${MMPROJ:-}" ]; then
   media_mount="-v $inputs:/inputs:ro"
   compared="0 1 2 3 4"
   pack_images="--images $inputs"
+  # The image set has five requests (0-4): the compositions its native test runs
+  # (slice DSF-2; the text set's reach request 5).
+  BATCHES="0,1,2,3:3,2,1,0:4,0,1,2:2,1,0,4"
 fi
 # The compositions slice J1's native test runs (request indices), and two
 # that put each compared request beside a peer.
-BATCHES="0,1:1,0:1,2,3,4:4,3,2,1:2,4,1,3:0,4:0,5:5,1,2,3"
+: "${BATCHES:=0,1:1,0:1,2,3,4:4,3,2,1:2,4,1,3:0,4:0,5:5,1,2,3}"
 run() {  # NAME LABEL [--no-cache-prompt] [--batched] FLAGS...  (-np 1 -c 16384 unless NP/CTX)
   local name="$1" label="$2" client=""
   shift 2
@@ -109,8 +112,8 @@ if [ $# -gt 0 ]; then
   if [ "${ran[*]}" = "f32 f32np4" ]; then
     python3 -I -B "$here/clef_gguf_golden.py" f32truth --hf-root /mnt/llm/checkpoints/hf \
       --repo "$repo" --file "$file" --out-dir "$out" \
-      --golden "${GOLDEN:?GOLDEN=the arm clef_gguf_golden.json}" --compared $compared \
-      --command "GOLDEN=... tools/reference/clef_gguf_golden.sh $repo $file OUT f32 f32np4"
+      --golden "${GOLDEN:?GOLDEN=the arm clef_gguf_golden.json}" --compared $compared $pack_images \
+      --command "${MMPROJ:+MMPROJ=$MMPROJ }GOLDEN=... tools/reference/clef_gguf_golden.sh $repo $file OUT f32 f32np4"
     exit 0
   fi
   [ ${#ran[@]} -gt 0 ] || exit 1

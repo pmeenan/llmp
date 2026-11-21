@@ -28,7 +28,7 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
-## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: open (re-gate owed), slice DSFAIL)
+## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: open (F32-truth gate built; two cells miss it), slices DSFAIL, DSF-2)
 
 - **Where:** `DecisionServingGpu` on GB10. XM2d (806357b5) gave masked D256 prompt attention
   the 64 x 32 tile (`K256w`) when the grid holds more 64-row tiles than the device has
@@ -52,6 +52,17 @@ Newest first. RE-numbers are never reused.
   F32 truth (`clef_gguf_golden.sh ... f32 f32np4`, plus `MMPROJ=` for images). Those truths, and
   bounds from G4's formula, are owed for Clef-Flash Q8_0 (text) and Clef Q4_K_M (images). The
   image path also needs the F32 branch that the text path already has.
+- **DSF-2 (2026-11-21):** the truths and gates exist: `m35-p1-clef-decision-gguf-q8-0/f32/` and
+  `m35-p1c-clef-images/clef-q4_k_m-f32/` (llama.cpp v0.6.0, `-fa off`, F32 K/V; the image set's
+  compositions added to `clef_gguf_golden.sh`), `bounds-f32.json` in each (max(D_base, |L - T|),
+  D_base from this tree with `LLMP_DIAGNOSTIC_FA2_PREFILL=off`), and the image test's F32
+  branch. `DecisionServingGpu` with XM2d's tile (jobs dsf2-base/-base3, dsf2-final): 13 of 15
+  tests pass. `ClefFlashQ80AgainstLlamaCpp` fails against the F32 truth in case 1, batch of 2:
+  0.00377 against 0.00334 (previous tile; llama.cpp's own 0.00166). `ClefImagesQ4KmAgainstLlamaCpp`
+  fails case 0, solo and batch {3,2,1,0}: 0.00147 against 0.00127 (previous tile; llama.cpp's
+  0.00051). Every other cell is within (the new tile is closer to the truth in several, e.g. image
+  case 0 in {0,1,2,3} 0.00013 against 0.0012). These are real misses of 0.0004 and 0.0002 in
+  probability, not hidden by the bound; the tile (or the bounds' evidence) is still to be decided.
 
 ## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (open)  (2026-11-20, status: partly fixed, slices NORMW-2, NORMW-3)
 
