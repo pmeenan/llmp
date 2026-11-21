@@ -2071,6 +2071,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         C1/C2/C4 unchanged. Open: the fused grouped gate+up with the SwiGLU in the epilogue; BF16 input converted once per shared
         input (~180 ms of 2.9 s); BF16 expert outputs into the combine (changes bits); llama-server's
         W4A4 (FP4 activations) only as a per-alias quality trade; act-order experts on the pipe (screen first).
+        *Q35FUSE (2026-11-21, [report](experiments/m35-q35fuse/README.md)):* `grouped_glu` fuses a routed
+        gate and up of one input and their SwiGLU into `fused.mul_mat_id_glu`, run by the resident grouped
+        source as `GroupedPipeKernel<D, true>` (64 gate + 64 up outputs a block, each sum the pipe's, GGML's
+        fast-math SwiGLU in the epilogue; affine split on the GB10, screened 1.15-1.46x over the two pipes
+        alone). Same-day, 3 rounds: 35B MLX 8K prefill **1.071x main** (3,901 vs 3,640 tok/s, disjoint;
+        0.513 of TensorFold), C1/C2/C4 0.996/1.006/1.002, dumps identical to main's; Ornith NVFP4 at main's
+        speed. Open: BF16 input once per shared input (dense converts 180 ms of 2,280), the routed products
+        themselves (fused 637 + down 361 ms against TensorFold's 235 + 144), the GLU output in BF16 for the
+        down product, BF16 expert outputs (changes bits), the fused GLU screened on NVFP4 and other decoders.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;

@@ -2267,6 +2267,49 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
           for (std::size_t i = 0; i < got.size(); ++i)
             ASSERT_EQ(std::bit_cast<std::uint32_t>(forms[1][i]), std::bit_cast<std::uint32_t>(got[i]))
                 << "default form, element " << i;
+          // Q35FUSE: the fused grouped GLU over this gate and an up table (the
+          // same experts, each slot the next expert's), against the two
+          // products' outputs and SwiGLU (GGML's fast-math exp and division:
+          // a few ulps of the exact value); rows past the outputs untouched.
+          if (!decode::DecoderHasMma(id) || id == DecoderId::kAffinePermuted ||
+              p.rows_hint < decode::kGroupedGluMinRows)
+            continue;
+          std::vector<decode::Operand> up_ops(kExperts);
+          for (std::uint64_t e = 0; e < kExperts; ++e) up_ops[e] = operands[(e + 1) % kExperts];
+          const Buffer up_table(up_ops);
+          y.Fill(0);
+          auto u = p;
+          u.experts = up_table.as<decode::Operand>();
+          u.tile_form = 2;
+          const auto ur = decode::RunGrouped(u, nullptr);
+          ASSERT_TRUE(ur.has_value()) << ur.error();
+          const std::vector<float> ups = y.Get<float>();
+          y.Fill(0x7f);
+          auto f = p;
+          f.up_experts = up_table.as<decode::Operand>();
+          f.up_format = p.format;
+          const auto fr = decode::RunGroupedGlu(f, nullptr);
+          ASSERT_TRUE(fr.has_value()) << fr.error();
+          const std::vector<float> fused = y.Get<float>();
+          const std::vector<float> fill = [&] {
+            y.Fill(0x7f);
+            return y.Get<float>();
+          }();
+          for (std::uint64_t r = 0; r < y_rows; ++r) {
+            for (std::uint64_t j = 0; j < y_stride; ++j) {
+              const std::size_t i = (r * y_stride) + j;
+              if (j >= kOutputs) {
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(fused[i]),
+                          std::bit_cast<std::uint32_t>(fill[i]))
+                    << "row " << r << " column " << j << " past the outputs";
+                continue;
+              }
+              const double g = got[i];
+              const double want = g / (1.0 + std::exp(-g)) * ups[i];
+              ASSERT_LE(std::abs(fused[i] - want), (1e-5 * std::abs(want)) + 1e-30)
+                  << "row " << r << " output " << j << " gate " << g << " up " << ups[i];
+            }
+          }
           continue;
         }
         // Each pair alone in its expert's worklist (one pair, one launch).
@@ -2698,7 +2741,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // One: affine.split's `.rows` form (Q35-C9b admitted it after its quality re-gate).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 - no_mma + grouped_rows +
+  // Q35FUSE: the fused grouped GLU, declared for affine split only (+1).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 + 1 - no_mma + grouped_rows +
                                  (decode::fp8::Available() ? 5 : 0) +
                                  (decode::fp4::Available() ? 4 : 0));
   const auto registry = execution::Registry::Create(declared);

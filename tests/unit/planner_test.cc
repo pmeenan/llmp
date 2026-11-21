@@ -407,6 +407,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"rms_norm_rope_tail", kNotWired},
     {"prepared_head_gate", kNotWired},
     {"vecq_glu", kNotWired},
+    {"grouped_glu", kNotWired},
     {"bf16_inputs", kNotWired},
     {"vecq_inputs", kNotWired},
 };
@@ -7115,6 +7116,52 @@ TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallyS
 // weight): one prepare_fp8_rows, each product a prepared_fp8_product at its
 // place. Decode rows, other formats, a lone product, a write between and a
 // product a round-0 fusion took (product_add) keep their own.
+// Q35FUSE: grouped_glu takes a routed gate and up of one reshaped F32 input
+// and the same IDs, read only by their GLU, where a mul_mat_id_glu
+// candidate takes the rows; otherwise every node keeps its own.
+TEST(PlannerPatternCoverageTest, GroupedGluTakesOnlyBothRoutedProductsOfOneInput) {
+  auto fused = Any(ir::Fused(FusedKind::kMatMulIdGlu));
+  fused.shape.min_rows = 17;
+  const auto registry =
+      Registry({Fake("t.id", Any(ir::Primitive(Op::kMatMulId))),
+                Fake("t.glu", Any(ir::Primitive(Op::kGlu))), Fake("t.fused", fused)});
+  struct Shape {
+    std::uint64_t rows = 64;
+    bool other_input = false, other_ids = false, gate_read = false;
+  };
+  const auto graph = [](Shape g) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(F32({64, g.rows}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, g.rows})));
+    const auto ids2 = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, g.rows})));
+    const auto in = b.Reshape(x, ir::ShapeOf({64, 1, g.rows}));
+    const auto in2 = b.Reshape(b.Input(F32({64, g.rows})), ir::ShapeOf({64, 1, g.rows}));
+    const format::TensorFormat f{.encoding = Encoding::kF16,
+                                 .layout = Layout::kDense,
+                                 .stacked = 1,
+                                 .shape = ir::ShapeOf({64, 32, 4})};
+    const auto gate = b.MatMulId(b.Weight(f, W(0)), in, ids);
+    const auto up =
+        b.MatMulId(b.Weight(f, W(1)), g.other_input ? in2 : in, g.other_ids ? ids2 : ids);
+    b.Output(b.Glu(gate, up, {}));
+    if (g.gate_read) b.Output(gate);
+    return Finish(b);
+  };
+  const Policy policy;
+  const auto planned = PlanOf(graph({}), registry, policy);
+  EXPECT_EQ(std::ranges::count(Patterns(planned), "grouped_glu"), 1);
+  EXPECT_EQ(std::ranges::count(Names(planned, registry), "t.fused"), 1);
+  EXPECT_EQ(std::ranges::count(Names(planned, registry), "t.glu"), 0);
+  for (const Shape negative : {Shape{.rows = 16}, Shape{.other_input = true},
+                               Shape{.other_ids = true}, Shape{.gate_read = true}}) {
+    const auto kept = PlanOf(graph(negative), registry, policy);
+    EXPECT_EQ(std::ranges::count(Patterns(kept), "grouped_glu"), 0);
+    EXPECT_EQ(std::ranges::count(Names(kept, registry), "t.fused"), 0);
+    EXPECT_EQ(std::ranges::count(Names(kept, registry), "t.id"), 2);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandidates) {
   constexpr std::uint32_t kMinRows = 32;
   const auto fp8_weight = +[](const ex::CapabilityQuery& q) {
@@ -7409,6 +7456,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"vecq_glu",
        "PlannerPatternTest.QuantizedGluAuthenticatesBothProductsAndPreparedCompoundOperands",
        "PlannerPatternTest.QuantizedGluAuthenticatesBothProductsAndPreparedCompoundOperands"},
+      {"grouped_glu", "PlannerPatternCoverageTest.GroupedGluTakesOnlyBothRoutedProductsOfOneInput",
+       "PlannerPatternCoverageTest.GroupedGluTakesOnlyBothRoutedProductsOfOneInput"},
       {"mxfp8_inputs", "PlannerPatternCoverageTest.Mxfp8InputsRequireEncodedWeightsAndPreparation",
        "PlannerPatternCoverageTest.Mxfp8InputsRequireEncodedWeightsAndPreparation"},
       {"hc_fold_inputs", "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding",

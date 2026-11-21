@@ -49,16 +49,26 @@ struct Geometry {
   std::uint64_t used = 0, tokens = 0, lanes = 0, ids_bytes = 0, x_bytes = 0, y_bytes = 0;
   // The bound declaration's `.rows` form (Q35-C9): the vector form at few tokens.
   bool by_rows = false;
+  // fused.mul_mat_id_glu's input (Q35FUSE): x [W, T], one row a token (a
+  // MatMulId's is [W, lanes, T]).
+  bool flat_x = false;
 };
-std::expected<Geometry, Failure> Shape(const ir::Node& n, std::span<const SelectedOperand> inputs,
-                                       std::span<const SelectedOperand> outputs) {
-  if (n.key != ir::Primitive(ir::Op::kMatMulId) || n.nsrc != 3 || n.nout != 1 ||
-      inputs.size() != 3 || outputs.size() != 1)
-    return Reject("grouped selection needs one primitive MatMulId");
-  const auto& w = inputs[0];
-  const auto& x = inputs[1];
-  const auto& ids = inputs[2];
-  const auto& y = outputs[0];
+// One product's geometry: w [W, N, E], x [W, lanes, T] (flat_x: [W, T]),
+// ids [U, T], y [N, U, T].
+std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const SelectedOperand& x_in,
+                                         const SelectedOperand& ids, const SelectedOperand& y,
+                                         bool flat_x) {
+  SelectedOperand x = x_in;
+  if (flat_x) {
+    // Seen as [W, 1, T] (the reshape a MatMulId reads), the same bytes.
+    if (x.desc.ne(2) != 1 || x.desc.ne(3) != 1) return Reject("grouped GLU input is not [W, T]");
+    auto& ne = x.desc.format.shape.ne;
+    ne[2] = ne[1];
+    ne[1] = 1;
+    if (x.desc.format.shape.rank < 3) x.desc.format.shape.rank = 3;
+    x.desc.nb[3] = x.desc.nb[1] * ne[2];
+    x.desc.nb[2] = x.desc.nb[1];
+  }
   const auto& f = w.desc.format;
   if (!w.expert_weight || !w.expert_weight->expert_array || !DecoderOf(f) || !format::Validate(f) ||
       w.desc.ne(3) != 1 || x.desc.ne(0) != f.shape.ne[0] ||
@@ -98,7 +108,8 @@ std::expected<Geometry, Failure> Shape(const ir::Node& n, std::span<const Select
              .y = y.tensor,
              .used = ids.desc.ne(0),
              .tokens = ids.desc.ne(1),
-             .lanes = x.desc.ne(1)};
+             .lanes = x.desc.ne(1),
+             .flat_x = flat_x};
   if (!g.ids) return Reject("missing grouped IDs descriptor");
   const auto ids_facts = g.ids.facts();
   for (std::size_t d = 0; d != g.ids_nb.size(); ++d) {
@@ -127,6 +138,13 @@ std::expected<Geometry, Failure> Shape(const ir::Node& n, std::span<const Select
     g.nb[p] = facts.nb;
   }
   return g;
+}
+std::expected<Geometry, Failure> Shape(const ir::Node& n, std::span<const SelectedOperand> inputs,
+                                       std::span<const SelectedOperand> outputs) {
+  if (n.key != ir::Primitive(ir::Op::kMatMulId) || n.nsrc != 3 || n.nout != 1 ||
+      inputs.size() != 3 || outputs.size() != 1)
+    return Reject("grouped selection needs one primitive MatMulId");
+  return ShapeOf(inputs[0], inputs[1], inputs[2], outputs[0], false);
 }
 std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Parts(
     const Geometry& g) {
@@ -172,8 +190,8 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
       ids.ne[1] != static_cast<std::int64_t>(g.tokens) || ids.ne[2] != 1 || ids.ne[3] != 1 ||
       x.type != StorageType::kF32 || y.type != StorageType::kF32 ||
       x.ne[0] != static_cast<std::int64_t>(g.format.shape.ne[0]) ||
-      x.ne[1] != static_cast<std::int64_t>(g.lanes) ||
-      x.ne[2] != static_cast<std::int64_t>(g.tokens) || x.ne[3] != 1 ||
+      x.ne[1] != static_cast<std::int64_t>(g.flat_x ? g.tokens : g.lanes) ||
+      x.ne[2] != static_cast<std::int64_t>(g.flat_x ? 1 : g.tokens) || x.ne[3] != 1 ||
       y.ne[0] != static_cast<std::int64_t>(g.format.shape.ne[1]) ||
       y.ne[1] != static_cast<std::int64_t>(g.used) ||
       y.ne[2] != static_cast<std::int64_t>(g.tokens) || y.ne[3] != 1 || x.bytes != g.x_bytes ||
@@ -420,6 +438,53 @@ ResidentScratch ScratchOf(const Geometry& g) {
   }
   return s;
 }
+// The resident experts' table: expert 0's operand and each part's pitch
+// (every expert at one pitch a part from expert 0's, all of one geometry).
+struct ExpertTable {
+  Operand first{};
+  std::uint64_t data = 0, scales = 0, tensor_scale = 0, biases = 0, input_order = 0;
+};
+std::expected<ExpertTable, Failure> TableOf(const Geometry& g) {
+  const auto parts = Parts(g);
+  if (!parts) return std::unexpected(parts.error());
+  // Every expert's operand, checked, then expert 0's and each pointer's
+  // pitch, which the device preparation moves by.
+  const std::uint64_t experts = g.format.shape.ne[2];
+  if (experts == 0 || experts > kMaxResidentExperts)
+    return Reject("resident grouped experts outside the preparation's bound");
+  std::vector<Operand> table(experts);
+  if (!BindGroupedInto(g.format, std::span(*parts).first(g.count), table))
+    return Reject("resident grouped part geometry is inconsistent");
+  const auto at = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p); };
+  const auto pitch = [&](auto member) -> std::optional<std::uint64_t> {
+    const auto first = at(table[0].*member);
+    const std::uint64_t step = experts > 1 ? at(table[1].*member) - first : 0;
+    for (std::uint64_t e = 0; e != experts; ++e)
+      if (at(table[e].*member) != (first == 0 ? 0 : first + e * step)) return std::nullopt;
+    return step;
+  };
+  const auto data = pitch(&Operand::data);
+  const auto scales = pitch(&Operand::scales);
+  const auto tensor_scale = pitch(&Operand::tensor_scale);
+  const auto biases = pitch(&Operand::biases);
+  const auto input_order = pitch(&Operand::input_order);  // kAffinePermuted's, else null
+  if (!data || !scales || !tensor_scale || !biases || !input_order)
+    return Reject("resident grouped experts are not at one pitch a part");
+  // Every expert's geometry the first's (its pointers checked above).
+  const auto same = [](const Operand& a, const Operand& b) {
+    return a.k == b.k && a.rows == b.rows && a.rows_per_scale == b.rows_per_scale &&
+           a.row_bytes == b.row_bytes && a.scale_row_bytes == b.scale_row_bytes &&
+           a.group == b.group && a.bits == b.bits && a.scale_type == b.scale_type;
+  };
+  for (std::uint64_t e = 0; e != experts; ++e)
+    if (!same(table[e], table[0])) return Reject("resident grouped experts differ in geometry");
+  return ExpertTable{.first = table[0],
+                     .data = *data,
+                     .scales = *scales,
+                     .tensor_scale = *tensor_scale,
+                     .biases = *biases,
+                     .input_order = *input_order};
+}
 class ResidentRuntime final : public SelectedLaunch {
  public:
   ResidentRuntime(const SelectedSource* owner, providers::NativeStream stream)
@@ -505,46 +570,16 @@ class ResidentCall final : public SelectedCall {
         DecoderOf(g.format) != native->gate || workspace.base == 0 || workspace.base % 256 ||
         workspace.bytes < scratch.bytes)
       return Reject("resident grouped selection lacks its declaration or its scratch");
-    const auto parts = Parts(g);
-    if (!parts) return std::unexpected(parts.error());
-    // Every expert's operand, checked, then expert 0's and each pointer's
-    // pitch, which the device preparation moves by.
+    const auto t = TableOf(g);
+    if (!t) return std::unexpected(t.error());
     const std::uint64_t experts = g.format.shape.ne[2];
-    if (experts == 0 || experts > kMaxResidentExperts)
-      return Reject("resident grouped experts outside the preparation's bound");
-    std::vector<Operand> table(experts);
-    if (!BindGroupedInto(g.format, std::span(*parts).first(g.count), table))
-      return Reject("resident grouped part geometry is inconsistent");
-    const auto at = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p); };
-    const auto pitch = [&](auto member) -> std::optional<std::uint64_t> {
-      const auto first = at(table[0].*member);
-      const std::uint64_t step = experts > 1 ? at(table[1].*member) - first : 0;
-      for (std::uint64_t e = 0; e != experts; ++e)
-        if (at(table[e].*member) != (first == 0 ? 0 : first + e * step)) return std::nullopt;
-      return step;
-    };
-    const auto data = pitch(&Operand::data);
-    const auto scales = pitch(&Operand::scales);
-    const auto tensor_scale = pitch(&Operand::tensor_scale);
-    const auto biases = pitch(&Operand::biases);
-    const auto input_order = pitch(&Operand::input_order);  // kAffinePermuted's, else null
-    if (!data || !scales || !tensor_scale || !biases || !input_order)
-      return Reject("resident grouped experts are not at one pitch a part");
-    // Every expert's geometry the first's (its pointers checked above).
-    const auto same = [](const Operand& a, const Operand& b) {
-      return a.k == b.k && a.rows == b.rows && a.rows_per_scale == b.rows_per_scale &&
-             a.row_bytes == b.row_bytes && a.scale_row_bytes == b.scale_row_bytes &&
-             a.group == b.group && a.bits == b.bits && a.scale_type == b.scale_type;
-    };
-    for (std::uint64_t e = 0; e != experts; ++e)
-      if (!same(table[e], table[0])) return Reject("resident grouped experts differ in geometry");
     ResidentRoute route{
-        .first = table[0],
-        .data_pitch = *data,
-        .scales_pitch = *scales,
-        .tensor_scale_pitch = *tensor_scale,
-        .biases_pitch = *biases,
-        .input_order_pitch = *input_order,
+        .first = t->first,
+        .data_pitch = t->data,
+        .scales_pitch = t->scales,
+        .tensor_scale_pitch = t->tensor_scale,
+        .biases_pitch = t->biases,
+        .input_order_pitch = t->input_order,
         .experts = static_cast<std::uint32_t>(experts),
         .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
         .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
@@ -573,6 +608,157 @@ class ResidentCall final : public SelectedCall {
   Geometry geometry_;
   base::Sha256Digest identity_;
 };
+// ------------------------------------------- resident experts, fused GLU
+//
+// fused.mul_mat_id_glu at prefill rows (Template::kGroupedGlu, Q35FUSE): the
+// gate and up weights' resident experts over one device route (the
+// preparation compacts both tables slot for slot), then RunGroupedGlu into
+// y [F, U, T]. Act-order experts are not taken (their products gather the
+// input by each expert's order first).
+struct GluGeometry {
+  Geometry gate, up;
+  std::uint8_t glu = 0;
+};
+class ResidentGluBoundCall final : public BoundSelectedCall {
+ public:
+  ResidentGluBoundCall(ResidentRuntime& r, GluGeometry g, ResidentRoute route,
+                       Operand* up_descriptors)
+      : runtime_(r), geometry_(std::move(g)), route_(route), up_(up_descriptors) {}
+  std::expected<void, Failure> Run(providers::NativeStream stream) const override {
+    const auto& g = geometry_.gate;
+    if (runtime_.failed || stream.handle != runtime_.stream().handle)
+      return Reject("resident grouped GLU runtime or stream differs");
+    if (auto parts = Parts(g); !parts) return std::unexpected(parts.error());
+    if (auto parts = Parts(geometry_.up); !parts) return std::unexpected(parts.error());
+    const auto fail = [&](std::string detail) -> std::expected<void, Failure> {
+      runtime_.failed = true;
+      return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = detail});
+    };
+    if (auto prepared = PrepareResidentRoute(route_, stream.handle); !prepared)
+      return fail(prepared.error());
+    auto one = g.format;
+    one.shape.rank = 2;
+    one.shape.ne[2] = 1;
+    const auto result = RunGroupedGlu({.format = one,
+                                       .experts = route_.descriptors,
+                                       .experts_count = route_.groups,
+                                       .first = 0,
+                                       .outputs = g.format.shape.ne[1],
+                                       .offsets = route_.offsets,
+                                       .pair_rows = route_.pair_rows,
+                                       .pair_out = route_.pair_out,
+                                       .pairs = g.tokens * g.used,
+                                       .x = static_cast<const float*>(DataOf(g.x)),
+                                       .x_rows = g.tokens * g.lanes,
+                                       .x_stride = g.format.shape.ne[0],
+                                       .y = static_cast<float*>(DataOf(g.y)),
+                                       .y_rows = g.tokens * g.used,
+                                       .y_stride = g.format.shape.ne[1],
+                                       .rows_hint = g.tokens,
+                                       .up_experts = up_,
+                                       .up_format = one,
+                                       .glu = geometry_.glu},
+                                      stream.handle);
+    if (!result) return fail(result.error());
+    return {};
+  }
+
+ private:
+  ResidentRuntime& runtime_;
+  GluGeometry geometry_;
+  ResidentRoute route_;
+  Operand* up_ = nullptr;
+};
+class ResidentGluCall final : public SelectedCall {
+ public:
+  ResidentGluCall(const SelectedSource* owner, GluGeometry geometry, base::Sha256Digest identity)
+      : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity) {}
+  // ScratchOf's regions, then the up weight's compact descriptors.
+  std::uint64_t up_offset() const { return ScratchOf(geometry_.gate).bytes; }
+  std::uint64_t scratch_bytes() const override {
+    return up_offset() + Align256(ScratchOf(geometry_.gate).groups * sizeof(Operand));
+  }
+  std::uint64_t host_bytes() const override {
+    return 8192 + (2 * geometry_.gate.format.shape.ne[2] * sizeof(Operand));
+  }
+  std::uint64_t launches() const override { return 2; }
+  std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
+      const execution::Implementation& implementation, SelectedLaunch& launch,
+      SelectedWorkspace workspace) const override {
+    const auto native = decode::Bind(implementation);
+    const auto& g = geometry_.gate;
+    const auto scratch = ScratchOf(g);
+    if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
+        !native || native->tmpl != Template::kGroupedGlu || DecoderOf(g.format) != native->gate ||
+        workspace.base == 0 || workspace.base % 256 || workspace.bytes < scratch_bytes() ||
+        scratch.gather_bytes != 0)
+      return Reject("resident grouped GLU selection lacks its declaration or its scratch");
+    const auto t = TableOf(g);
+    if (!t) return std::unexpected(t.error());
+    const auto u = TableOf(geometry_.up);
+    if (!u) return std::unexpected(u.error());
+    const std::uint64_t experts = g.format.shape.ne[2];
+    if (geometry_.up.format.shape.ne[2] != experts)
+      return Reject("resident grouped GLU weights differ in experts");
+    auto* up = reinterpret_cast<Operand*>(workspace.base + up_offset());
+    ResidentRoute route{
+        .first = t->first,
+        .data_pitch = t->data,
+        .scales_pitch = t->scales,
+        .tensor_scale_pitch = t->tensor_scale,
+        .biases_pitch = t->biases,
+        .input_order_pitch = t->input_order,
+        .experts = static_cast<std::uint32_t>(experts),
+        .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
+        .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
+        .used = static_cast<std::uint32_t>(g.used),
+        .tokens = static_cast<std::uint32_t>(g.tokens),
+        .per_slot_input = false,
+        .groups = static_cast<std::uint32_t>(scratch.groups),
+        .descriptors = reinterpret_cast<Operand*>(workspace.base),
+        .offsets = reinterpret_cast<std::int32_t*>(workspace.base + scratch.offsets),
+        .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + scratch.rows),
+        .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + scratch.out),
+        .y = static_cast<float*>(DataOf(g.y)),
+        .y_stride = g.format.shape.ne[1],
+        .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1]),
+        .second_descriptors = up,
+        .second_first = u->first,
+        .second_data_pitch = u->data,
+        .second_scales_pitch = u->scales,
+        .second_tensor_scale_pitch = u->tensor_scale,
+        .second_biases_pitch = u->biases,
+        .second_input_order_pitch = u->input_order};
+    if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
+    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
+                                                  geometry_, route, up);
+  }
+
+ private:
+  GluGeometry geometry_;
+  base::Sha256Digest identity_;
+};
+// (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T]) -> y [F, U, T].
+std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
+                                             std::span<const SelectedOperand> inputs,
+                                             std::span<const SelectedOperand> outputs) {
+  if (n.key != ir::Fused(ir::FusedKind::kMatMulIdGlu) || n.nsrc != 4 || n.nout != 1 ||
+      inputs.size() != 4 || outputs.size() != 1)
+    return Reject("grouped GLU selection needs one fused mul_mat_id_glu");
+  const auto p = n.Params<ir::MoeExpertsParams>();
+  if (p.glu.kind != ir::GluKind::kSwiGlu || p.glu.swapped || p.scale_input ||
+      p.hidden != inputs[0].desc.ne(1))
+    return Reject("grouped GLU takes an unswapped SwiGLU over the gate's outputs");
+  auto gate = ShapeOf(inputs[0], inputs[2], inputs[3], outputs[0], true);
+  if (!gate) return std::unexpected(gate.error());
+  auto up = ShapeOf(inputs[1], inputs[2], inputs[3], outputs[0], true);
+  if (!up) return std::unexpected(up.error());
+  if (!(gate->format == up->format) || DecoderOf(gate->format) == DecoderId::kAffinePermuted)
+    return Reject("grouped GLU gate and up differ in format, or are act-order");
+  return GluGeometry{.gate = std::move(*gate),
+                     .up = std::move(*up),
+                     .glu = static_cast<std::uint8_t>(p.glu.kind)};
+}
 class ResidentSource final : public SelectedSource {
  public:
   explicit ResidentSource(std::vector<execution::Implementation> implementations)
@@ -581,7 +767,7 @@ class ResidentSource final : public SelectedSource {
     hash.Update("llmp-native-split-resident-group-v1");
     hash.Update(
         "direct-weight-parts;device-route-worklist;compact-active-experts;"
-        "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4");
+        "pitched-stacked-experts;token-or-original-slot;affine-and-nvfp4;fused-swiglu-pair");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));
@@ -607,6 +793,15 @@ class ResidentSource final : public SelectedSource {
     if (at == implementations_.end() ||
         execution::IdentityOf(implementation) != execution::IdentityOf(*at))
       return Reject("foreign resident grouped declaration");
+    if (const auto bound = decode::Bind(implementation);
+        bound && bound->tmpl == Template::kGroupedGlu) {
+      auto geometry = GluShape(node, inputs, outputs);
+      if (!geometry) return std::unexpected(geometry.error());
+      if (DecoderOf(geometry->gate.format) != bound->gate)
+        return Reject("resident grouped GLU implementation and weight encoding differ");
+      return std::make_unique<ResidentGluCall>(this, std::move(*geometry),
+                                               execution::IdentityOf(implementation));
+    }
     auto geometry = Shape(node, inputs, outputs);
     if (!geometry) return std::unexpected(geometry.error());
     if (!CheckGroupedFormat(implementation, geometry->format))
@@ -628,12 +823,14 @@ class ResidentSource final : public SelectedSource {
   std::vector<execution::Implementation> implementations_;
   base::Sha256Digest identity_{};
 };
+// The grouped declarations; with `glu`, the fused GLU's too (the resident
+// source's only: the routed source has no two-weight worklist).
 std::vector<execution::Implementation> GroupedImplementations(
-    std::optional<format::Encoding> encoding) {
+    std::optional<format::Encoding> encoding, bool glu = false) {
   std::vector<execution::Implementation> matched;
   for (const auto& impl : decode::Implementations()) {
     const auto bound = decode::Bind(impl);
-    if (bound && bound->tmpl == Template::kGrouped &&
+    if (bound && (bound->tmpl == Template::kGrouped || (glu && bound->tmpl == Template::kGroupedGlu)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding))
       matched.push_back(impl);
   }
@@ -648,7 +845,7 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Group
 }
 std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string>
 ResidentGroupedSelectedSource(std::optional<format::Encoding> encoding) {
-  auto matched = GroupedImplementations(encoding);
+  auto matched = GroupedImplementations(encoding, true);
   if (matched.empty()) return std::unexpected("native split grouped implementation missing");
   return std::make_shared<ResidentSource>(std::move(matched));
 }

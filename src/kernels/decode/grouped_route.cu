@@ -15,6 +15,19 @@ constexpr unsigned kThreads = 512;
 __device__ const std::uint8_t* Moved(const std::uint8_t* p, std::uint64_t pitch, std::uint32_t e) {
   return p == nullptr ? nullptr : p + (static_cast<std::uint64_t>(e) * pitch);
 }
+// Expert e's operand: `first` with each part pointer moved e times its pitch.
+__device__ Operand MovedOperand(Operand d, std::uint64_t data, std::uint64_t scales,
+                                std::uint64_t tensor_scale, std::uint64_t biases,
+                                std::uint64_t input_order, std::uint32_t e) {
+  d.data = Moved(d.data, data, e);
+  d.scales = Moved(d.scales, scales, e);
+  d.tensor_scale = reinterpret_cast<const float*>(
+      Moved(reinterpret_cast<const std::uint8_t*>(d.tensor_scale), tensor_scale, e));
+  d.biases = Moved(d.biases, biases, e);
+  d.input_order = reinterpret_cast<const std::uint32_t*>(
+      Moved(reinterpret_cast<const std::uint8_t*>(d.input_order), input_order, e));
+  return d;
+}
 
 __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
   __shared__ std::int32_t count[kMaxResidentExperts];
@@ -64,15 +77,13 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     slot[e] = static_cast<std::int16_t>(c);
     cursor[e] = at;
     r.offsets[c] = at;
-    Operand d = r.first;
-    d.data = Moved(d.data, r.data_pitch, e);
-    d.scales = Moved(d.scales, r.scales_pitch, e);
-    d.tensor_scale = reinterpret_cast<const float*>(
-        Moved(reinterpret_cast<const std::uint8_t*>(d.tensor_scale), r.tensor_scale_pitch, e));
-    d.biases = Moved(d.biases, r.biases_pitch, e);
-    d.input_order = reinterpret_cast<const std::uint32_t*>(
-        Moved(reinterpret_cast<const std::uint8_t*>(d.input_order), r.input_order_pitch, e));
-    r.descriptors[c] = d;
+    r.descriptors[c] = MovedOperand(r.first, r.data_pitch, r.scales_pitch, r.tensor_scale_pitch,
+                                    r.biases_pitch, r.input_order_pitch, e);
+    if (r.second_descriptors != nullptr)
+      r.second_descriptors[c] =
+          MovedOperand(r.second_first, r.second_data_pitch, r.second_scales_pitch,
+                       r.second_tensor_scale_pitch, r.second_biases_pitch,
+                       r.second_input_order_pitch, e);
     at += count[e];
     ++c;
   }
@@ -81,6 +92,7 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
   for (std::uint32_t g = used_groups + threadIdx.x; g < r.groups; g += blockDim.x) {
     r.offsets[g] = total;
     r.descriptors[g] = Operand{};
+    if (r.second_descriptors != nullptr) r.second_descriptors[g] = Operand{};
   }
   if (threadIdx.x == 0) r.offsets[r.groups] = total;
   __syncthreads();

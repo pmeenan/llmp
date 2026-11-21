@@ -2038,6 +2038,20 @@ End to end at 8K (n=9): Gemma 4 26B-A4B 1.002x, Qwen3.8-27B 1.003x, Gemma 4 31B 
 cut: attention is a small share of these prefills. [m35-xm2d](experiments/m35-xm2d/README.md).
 
 ### Pipelined grouped prefill tiles (landed) and GGML NVFP4's dequant GEMM (landed by Q35-DQ) — 2026-11-21 (Q35PF, Q35-DQ)
+### Fused grouped gate+up SwiGLU at prefill (landed) — 2026-11-21 (Q35FUSE)
+
+Planner pattern `grouped_glu` -> `fused.mul_mat_id_glu` on the resident grouped source:
+`GroupedPipeKernel<D, true>` puts 64 gate and the same 64 up outputs in a block (interleaved by warp
+column, so each thread holds both sums of an output), each sum the grouped pipe's bit for bit, and stores
+GGML's CUDA SwiGLU under `-use_fast_math` (inline PTX of nvcc's own instructions); one route preparation
+fills both weights' expert tables. Operator 1.15-1.46x over the two pipes alone (the GLU pass not
+counted), 64-4,096 tokens, uniform and skewed (spark-b); 35B MLX 8K census gate/up+GLU 787 -> 637 ms,
+8K prefill 1.071x main, dumps identical. Declared for affine split on the GB10 only (other decoders
+unscreened; act-order refused). Not tried: BF16 input once for the dense dequant GEMMs (180 ms of
+2,280), the GLU output in BF16 for the down product, larger row tiles or a cp.async code stage
+(TensorFold's fused kernel: 235 ms). [m35-q35fuse](experiments/m35-q35fuse/README.md).
+
+### Pipelined grouped prefill tiles (landed) and GGML NVFP4's dequant GEMM (gated off) — 2026-11-21 (Q35PF)
 
 Census at 8K (nsys, spark): the 35B's MLX routed experts cost 1,777 ms of a 2,946 ms prefill on
 `TileKernel<AffineSplit, 64, grouped>` (TensorFold's fused gate+up SwiGLU kernel: 379 ms); the 4B's
@@ -2053,6 +2067,9 @@ the BF16 truth by 1e-4 mean |dNLL| while staying far closer than llama-server; Q
 main's own spread over seven chunk sizes (fresh rows, bound = worst + spread): inside every bound, now
 on (8K 1.327x main, 1.048 of llama-server). [m35-q35dq](experiments/m35-q35dq/README.md). Not tried: the fused gate+up+SwiGLU epilogue (TensorFold's main lever), BF16
 input converted once per shared input. [m35-q35pf](experiments/m35-q35pf/README.md).
+the BF16 truth by 1e-4 mean |dNLL| while staying far closer than llama-server; gated off pending a
+wider-variance re-gate. The fused gate+up+SwiGLU epilogue landed in Q35FUSE (the section above); not
+tried: BF16 input converted once per shared input. [m35-q35pf](experiments/m35-q35pf/README.md).
 
 ### GGML NVFP4 output rows (landed) and the grouped vector expert product (gated off) — 2026-11-20 (Q35-C9)
 

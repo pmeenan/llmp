@@ -1134,6 +1134,61 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   return LauncherFor(use, Template::kGrouped)(a, stream);
 }
 
+Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
+  const auto id = DecoderOf(p.format);
+  const auto up = DecoderOf(p.up_format);
+  if (!id || !up || *id != *up || !DecoderHasMma(*id) || *id == DecoderId::kAffinePermuted)
+    return Refused("grouped glu: gate and up of one MMA decoder (not act-order)");
+  if (auto valid = format::Validate(p.format); !valid)
+    return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
+  if (auto valid = format::Validate(p.up_format); !valid)
+    return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
+  if (!(p.format == p.up_format))
+    return Refused("grouped glu: the gate and up formats differ");
+  if (p.glu != 0 || p.rows_hint < kGroupedGluMinRows || p.up_experts == nullptr ||
+      !Aligned(p.up_experts, alignof(Operand)))
+    return Refused(std::format("grouped glu: SwiGLU from {} rows with an up table",
+                               kGroupedGluMinRows));
+  const std::uint64_t k = p.format.shape.ne[0];
+  const std::uint64_t n = p.format.shape.ne[1];
+  if (k % Row(*id).k_multiple != 0 || k >= kMaxK || n >= kMaxRows)
+    return Refused(std::format("grouped glu: K {} must be a multiple of {} below 2^30", k,
+                               Row(*id).k_multiple));
+  if (p.experts == nullptr || !Aligned(p.experts, alignof(Operand)) || p.offsets == nullptr ||
+      p.pair_rows == nullptr || p.experts_count == 0 || p.experts_count > kMaxGridY ||
+      p.outputs == 0 || p.first > n || p.outputs > n - p.first || p.pairs > kMaxRows ||
+      p.x_rows > kMaxRows || p.y_rows > kMaxRows)
+    return Refused(std::format("grouped glu: {} experts (1 to 65535), outputs [{}, {}) of {}, "
+                               "{} pairs",
+                               p.experts_count, p.first, p.first + p.outputs, n, p.pairs));
+  if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) return ok;
+  Args a;
+  a.w.k = a.w2.k = static_cast<std::uint32_t>(k);
+  a.w.rows = a.w2.rows = static_cast<std::uint32_t>(n);
+  if (p.format.encoding == Encoding::kAffine && p.format.params.f16_activations)
+    a.w.scale_type = kAffineF16Tiles;  // the launcher's tile element, as RunGrouped's
+  a.experts = p.experts;
+  a.experts2 = p.up_experts;
+  a.first = a.first2 = static_cast<std::uint32_t>(p.first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.x = p.x;
+  a.x_stride = p.x_stride;
+  a.y = p.y;
+  a.y_stride = p.y_stride;
+  a.offsets = p.offsets;
+  a.pair_rows = p.pair_rows;
+  a.pair_out = p.pair_out;
+  a.experts_count = static_cast<std::uint32_t>(p.experts_count);
+  a.pairs = static_cast<std::uint32_t>(p.pairs);
+  a.x_rows = static_cast<std::uint32_t>(p.x_rows);
+  a.y_rows = static_cast<std::uint32_t>(p.y_rows);
+  a.tile_rows = 64;
+  a.glu = p.glu;
+  const auto launch = LauncherFor(*id, Template::kGroupedGlu);
+  if (launch == nullptr) return Refused("grouped glu: the decoder has no GLU pipe");
+  return launch(a, stream);
+}
+
 Status RunRows(const RowsGather& g, Stream stream) {
   const auto op = OperandOf(g.weight);
   if (!op) {

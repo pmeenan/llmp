@@ -36,6 +36,10 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
   return (a.w.scale_type & kAffineF16Tiles) != 0 ? LaunchGrouped<AffineSplitF16>(a, stream)
                                                  : LaunchGrouped<AffineSplit>(a, stream);
 }
+Status LaunchAffineGroupedGlu(const Args& a, Stream stream) {
+  return (a.w.scale_type & kAffineF16Tiles) != 0 ? LaunchGroupedGlu<AffineSplitF16>(a, stream)
+                                                 : LaunchGroupedGlu<AffineSplit>(a, stream);
+}
 // ------------------------------------------------ the affine vector products
 //
 // F11-2b: 4-bit affine weights (groups of 32, 64 or a multiple of 128) at
@@ -1538,6 +1542,7 @@ constexpr DecoderKernels AffineSplitKernels() {
   k.by_template[static_cast<int>(Template::kMatrix)] = &LaunchAffineMatrix<true>;
   k.by_template[static_cast<int>(Template::kMatrixFma)] = &LaunchAffineMatrix<false>;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchAffineGrouped;
+  k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchAffineGroupedGlu;
   return k;
 }
 constexpr DecoderKernels kAffine = AffineSplitKernels();

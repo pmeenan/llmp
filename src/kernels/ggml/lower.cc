@@ -2470,6 +2470,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       }
     }
     if ((n.key == ir::Primitive(Op::kMatMulId) && i == 2) ||
+        (n.key == ir::Fused(FusedKind::kMatMulIdGlu) && i == 3) ||
         (n.key == ir::Fused(FusedKind::kRoutedExperts) && i == 4)) {
       const auto producer = p_.producer(tensor);
       const auto& route = p_.node(producer);
@@ -2518,6 +2519,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       }
     }
     if (((n.key == ir::Primitive(Op::kMatMulId) && i == 0) ||
+         (n.key == ir::Fused(FusedKind::kMatMulIdGlu) && i < 2) ||
          (n.key == ir::Fused(FusedKind::kRoutedExperts) && i < 3)) &&
         p_.node(p_.producer(tensor)).key == ir::Primitive(Op::kWeight) &&
         p_.root(tensor) == tensor) {

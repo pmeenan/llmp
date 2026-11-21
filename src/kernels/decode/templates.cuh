@@ -1039,7 +1039,32 @@ __device__ __forceinline__ std::uint32_t PackPair(float lo, float hi) {
          (static_cast<std::uint32_t>(*reinterpret_cast<const std::uint16_t*>(&h)) << 16U);
 }
 
-template <class D>
+// GGML's CUDA SwiGLU of one value pair as its unary.cu compiles it under
+// -use_fast_math (ggml_cuda_op_silu_single(g) * u: x / (1 + expf(-x)) * u),
+// instruction for instruction: the PTX nvcc emits for that expression with
+// -use_fast_math on sm_121 (mul.ftz by -log2(e), ex2.approx.ftz, add.ftz,
+// div.approx.ftz, mul.ftz), so a fused epilogue stores the GLU's own values
+// (Q35FUSE: the model's dumps equal main's row for row; the unit test bounds
+// it against the exact SwiGLU only).
+__device__ __forceinline__ float GgmlFastSwiGlu(float g, float u) {
+  float t, e, d, s, y;
+  asm("mul.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g));
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+  asm("add.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
+  asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(s) : "f"(g), "f"(d));
+  asm("mul.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(s), "f"(u));
+  return y;
+}
+
+// kGlu (Template::kGroupedGlu, Q35FUSE): each block's 128 weight rows are 64
+// gate outputs and the same 64 up outputs (a.experts2, from a.first2),
+// interleaved by warp column: of each warp's 32 rows the first 16 are gate
+// outputs n0 + 16 wn + [0, 16) and the last 16 the same up outputs, so a
+// thread's gate sum c[mt][nt] and up sum c[mt][nt + 2] are one output's.
+// Each sum is the product kernel's own (the same rows, k steps and MMA
+// order), scaled as its product stores it; the epilogue stores
+// GgmlFastSwiGlu of the pair, the separate GLU's value.
+template <class D, bool kGlu = false>
 __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) {
   constexpr int BM = 64;
   using T = typename D::Mma;
@@ -1048,11 +1073,16 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
   __shared__ __align__(16) T bs[2][kPipeN * kStride];
 
   const std::uint32_t tid = threadIdx.x;
-  const std::uint32_t n0 = blockIdx.x * kPipeN;
+  const std::uint32_t n0 = blockIdx.x * (kGlu ? kPipeN / 2 : kPipeN);
   const std::uint32_t e = blockIdx.y;
   const Operand w = a.experts[e];
   if (w.k != a.w.k || w.rows != a.w.rows) {
     return;  // not an operand of the product's format: its pairs are skipped
+  }
+  Operand w2{};
+  if constexpr (kGlu) {
+    w2 = a.experts2[e];
+    if (w2.k != a.w2.k || w2.rows != a.w2.rows) return;
   }
   const std::int32_t lo = __ldg(a.offsets + e);
   const std::int32_t hi = __ldg(a.offsets + e + 1);
@@ -1077,9 +1107,12 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
   // The weight segment this thread decodes each step: row br, segment bseg.
   const std::uint32_t br = tid / 2;
   const std::uint32_t bseg = tid % 2;
-  const std::uint32_t bn = n0 + br;
+  // kGlu: row br is warp column br / 32's output 16 (br / 32) + br % 16, of
+  // the up weight in the column's second half.
+  const bool b_up = kGlu && (br & 16U) != 0;
+  const std::uint32_t bn = kGlu ? n0 + ((br / 32U) * 16U) + (br & 15U) : n0 + br;
   const bool b_live = bn < a.outputs;
-  const std::uint32_t b_row = a.first + (b_live ? bn : 0U);
+  const std::uint32_t b_row = (b_up ? a.first2 : a.first) + (b_live ? bn : 0U);
   // ldmatrix addresses (elements): A rows lane % 16 at k (lane / 16) * 8 of
   // each 16-row tile; B rows (outputs) lane % 8 + 8 (lane / 16) at k
   // ((lane / 8) % 2) * 8 of each pair of 8-output tiles.
@@ -1118,7 +1151,7 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
       }
       const std::uint32_t seg = (k0 / kSegment) + bseg;
       if (b_live && seg < segs) {
-        D::Load(w, b_row, seg, bv);
+        D::Load(b_up ? w2 : w, b_row, seg, bv);
       } else {
 #pragma unroll
         for (int i = 0; i < static_cast<int>(kSegment); ++i) bv[i] = 0.0f;
@@ -1188,16 +1221,46 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
       if (out >= a.y_rows) return;
       a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = value * RowScale(w, a.first + n);
     };
+    // kGlu: output n's gate sum gs and up sum us, each scaled as its product
+    // stores it, then the GLU.
+    auto put_glu = [&](std::uint32_t r, std::uint32_t col, float gs, float us) {
+      const std::uint32_t m = m0 + r;
+      const std::uint32_t n = n0 + col;
+      if (m >= end || n >= a.outputs) return;
+      std::uint32_t out = m;
+      if (a.pair_out != nullptr) {
+        const std::int32_t po = __ldg(a.pair_out + m);
+        if (po < 0) return;
+        out = static_cast<std::uint32_t>(po);
+      }
+      if (out >= a.y_rows) return;
+      a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] =
+          GgmlFastSwiGlu(gs * RowScale(w, a.first + n), us * RowScale(w2, a.first2 + n));
+    };
 #pragma unroll
     for (int mt = 0; mt < kMt; ++mt) {
+      if constexpr (kGlu) {
 #pragma unroll
-      for (int nt = 0; nt < kNt; ++nt) {
-        const std::uint32_t r = (wm * kWm) + (mt * 16) + g;
-        const std::uint32_t col = (wn * kWn) + (nt * 8) + (q * 2);
-        put(r, col, c[mt][nt][0]);
-        put(r, col + 1, c[mt][nt][1]);
-        put(r + 8, col, c[mt][nt][2]);
-        put(r + 8, col + 1, c[mt][nt][3]);
+        for (int nt = 0; nt < kNt / 2; ++nt) {
+          const std::uint32_t r = (wm * kWm) + (mt * 16) + g;
+          const std::uint32_t col = (wn * (kWn / 2)) + (nt * 8) + (q * 2);
+          const auto& cg = c[mt][nt];
+          const auto& cu = c[mt][nt + (kNt / 2)];
+          put_glu(r, col, cg[0], cu[0]);
+          put_glu(r, col + 1, cg[1], cu[1]);
+          put_glu(r + 8, col, cg[2], cu[2]);
+          put_glu(r + 8, col + 1, cg[3], cu[3]);
+        }
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          const std::uint32_t r = (wm * kWm) + (mt * 16) + g;
+          const std::uint32_t col = (wn * kWn) + (nt * 8) + (q * 2);
+          put(r, col, c[mt][nt][0]);
+          put(r, col + 1, c[mt][nt][1]);
+          put(r + 8, col, c[mt][nt][2]);
+          put(r + 8, col + 1, c[mt][nt][3]);
+        }
       }
     }
   }
@@ -1668,6 +1731,26 @@ Status LaunchGrouped(const Args& a, Stream stream) {
   return Launched("llmp.decode.grouped");
 }
 
+// kGroupedGlu (Q35FUSE): the pipe's GLU form at 64-row tiles, a block per 64
+// outputs, expert and grid-z split (GroupedPipeSplit). The planner declares it
+// from kGroupedGluMinRows tokens (products.h); fewer rows and the F32-FMA
+// decoders are refused, with nothing queued.
+template <class D>
+Status LaunchGroupedGlu(const Args& a, Stream stream) {
+  if constexpr (std::is_same_v<typename D::Mma, float>) {
+    (void)a;
+    (void)stream;
+    return std::unexpected("grouped glu: the decoder has no MMA form");
+  } else {
+    if (a.tile_rows != 64 || a.experts2 == nullptr || a.glu != 0)
+      return std::unexpected("grouped glu: 64-row tiles, an up table and a SwiGLU only");
+    GroupedPipeKernel<D, true><<<dim3(Blocks(a.outputs, kPipeN / 2), a.experts_count,
+                                      GroupedPipeSplit(a.pairs, a.experts_count)),
+                                 kPipeThreads, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    return Launched("llmp.decode.grouped_glu");
+  }
+}
+
 template <class D>
 Status LaunchRows(const Args& a, Stream stream) {
   RowsKernel<D><<<a.rows, 128, 0, static_cast<cudaStream_t>(stream)>>>(a);
@@ -1686,6 +1769,9 @@ constexpr DecoderKernels KernelsOf() {
   }
   k.by_template[static_cast<int>(Template::kMatrixFma)] = &LaunchMatrix<D, false>;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchGrouped<D>;
+  if constexpr (!std::is_same_v<typename D::Mma, float>) {
+    k.by_template[static_cast<int>(Template::kGroupedGlu)] = &LaunchGroupedGlu<D>;
+  }
   k.by_template[static_cast<int>(Template::kRows)] = &LaunchRows<D>;
   return k;
 }

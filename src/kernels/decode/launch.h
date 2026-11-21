@@ -44,6 +44,7 @@ enum class Template : std::uint8_t {
   kFp4GemmAdd,          // the same plus a residual in the epilogue (NV4P)
   kPrepareFp4Rows,      // kFp4Gemm's input quantization alone, shared by sibling products (NV4P)
   kPreparedFp4Gemm,     // kFp4Gemm's GEMM over prepared rows (NV4P)
+  kGroupedGlu,          // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
   kCount
 };
 
@@ -124,6 +125,7 @@ struct Args {
   Operand w;
   Operand w2;                        // a GLU's up weight
   const Operand* experts = nullptr;  // kGrouped: a device array, one per expert
+  const Operand* experts2 = nullptr;  // kGroupedGlu: the up weight's, slot for slot
   std::uint32_t first = 0;           // the weight's first output row
   std::uint32_t first2 = 0;          // a GLU's up weight's
   std::uint32_t outputs = 0;         // output rows (N) computed
@@ -153,7 +155,7 @@ struct Args {
   // kRows: the ids, and a flag set when one is outside the weight.
   const std::int32_t* ids = nullptr;
   std::int32_t* bad = nullptr;
-  // kVectorGlu: ir::GluKind's value and kSwiGluClamp's limit.
+  // kVectorGlu and kGroupedGlu: ir::GluKind's value and kSwiGluClamp's limit.
   std::uint8_t glu = 0;
   float limit = 0.0f;
   // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.

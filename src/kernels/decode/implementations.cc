@@ -95,7 +95,8 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
     {"vector",   "vector_glu",   "matrix",       "matrix_fma",           "grouped",
      "rows",     "vector_i16",   "prepare_i16",  "prepared_i16_product", "dequant_gemm",
      "fp8_gemm", "fp8_glu_gemm", "fp8_gemm_add", "prepare_fp8_rows",     "prepared_fp8_gemm",
-     "fp4_gemm", "fp4_glu_gemm", "fp4_gemm_add", "prepare_fp4_rows",     "prepared_fp4_gemm"};
+     "fp4_gemm", "fp4_glu_gemm", "fp4_gemm_add", "prepare_fp4_rows",     "prepared_fp4_gemm",
+     "grouped_glu"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -167,7 +168,8 @@ bool Accepts(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch) || q.k >= (1ULL << 30) || q.n >= (1ULL << 31)) return false;
   for (const auto& o : q.operands) {
     if (o.operand < (q.op == ir::Fused(ir::FusedKind::kMatMulGlu) ? 2 : 1) &&
-        q.op != ir::Primitive(ir::Op::kMatMulId) && !WeightReadable(o))
+        q.op != ir::Primitive(ir::Op::kMatMulId) &&
+        q.op != ir::Fused(ir::FusedKind::kMatMulIdGlu) && !WeightReadable(o))
       return false;
     if (o.encoding == Encoding::kAffine && o.params.bits != 0 &&
         !((o.params.bits == 4 || o.params.bits == 8) &&
@@ -562,6 +564,46 @@ bool AcceptsGrouped(const execution::CapabilityQuery& q) {
   return !out || out->ne[0] == 0 ||
          out->ne == std::array{w->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
 }
+// Where the fused grouped GLU was screened faster than the grouped products
+// and their GLU (decode_templates --case grouped_glu): affine split's BF16 form
+// (Qwen3.6-35B-A3B's MLX experts; the pipe's own screen, launch.h PipeTaken) on
+// the GB10. Other decoders and devices keep the separate products.
+bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
+  return arch == 121 && w.encoding == DecoderEncoding(DecoderId::kAffineSplit) &&
+         w.layout == DecoderLayout(DecoderId::kAffineSplit) && !w.params.f16_activations;
+}
+// fused.mul_mat_id_glu (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T])
+// -> [F, U, T] (Q35FUSE): one format for both weights, an unswapped SwiGLU,
+// the grouped product's geometry, and only where screened (GroupedGluTaken).
+bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
+  if (!Accepts(q)) return false;
+  ir::MoeExpertsParams p{};
+  if (q.params.size() < sizeof(p)) return false;
+  std::memcpy(&p, q.params.data(), sizeof(p));
+  if (p.glu.kind != ir::GluKind::kSwiGlu || p.glu.swapped || p.scale_input) return false;
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  const auto* x = Operand(q, 2);
+  const auto* ids = Operand(q, 3);
+  const auto* out = Operand(q, execution::kOutputOperand);
+  if (!gate || !up || !x || !ids) return false;
+  if (!GroupedGluScreened(*gate, q.arch)) return false;
+  if (!gate->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
+  if ((gate->memory && gate->memory->is_view) || (up->memory && up->memory->is_view)) return false;
+  if (up->encoding != gate->encoding || up->layout != gate->layout || up->ne != gate->ne ||
+      p.hidden != gate->ne[1])
+    return false;
+  if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+      ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != gate->ne[0] || x->ne[1] != ids->ne[1] ||
+      !Packed(*x, 4))
+    return false;
+  if (!GroupedRouteBound({gate->ne[2], ids->ne[0], ids->ne[1], 1})) return false;
+  if (ids->memory && (ids->memory->nb[0] != 4 || ids->memory->nb[1] % 4 ||
+                      ids->memory->nb[1] / 4 < ids->ne[0] || ids->memory->nb[1] / 4 > INT32_MAX))
+    return false;
+  return !out || out->ne[0] == 0 ||
+         out->ne == std::array{gate->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}};
+}
 template <DecoderId Gate, DecoderId Up>
 bool AcceptsMixed(const execution::CapabilityQuery& q) {
   if (!AcceptsVector(q)) return false;
@@ -621,6 +663,14 @@ std::string TemplateText(Template t, std::string_view mma) {
           "gathered from the input and scattered to the output, each expert's operand from a "
           "device array",
           mma == "f32" ? "F32 fmaf in k order" : std::format("{} mma.sync", mma));
+    case Template::kGroupedGlu:
+      return std::format(
+          "GroupedPipeKernel<D, glu>: the grouped pipe ({} mma.sync, 64-row tiles, ldmatrix, two "
+          "shared-memory stages, an expert's tiles over grid z) over a gate and an up weight, 64 "
+          "outputs of each a block interleaved by warp column, each sum the grouped product's "
+          "bit for bit, then GGML's CUDA SwiGLU under -use_fast_math of the pair (inline PTX) "
+          "into the output; the resident worklist compacts both weights' experts slot for slot",
+          mma);
     case Template::kRows:
       return "RowsKernel<D>: a block of 128 threads per id, segments decoded to F32 times the "
              "tensor scale; an id outside the matrix writes zeros and sets the flag";
@@ -694,7 +744,7 @@ struct Declared {
   std::string name;
   std::string splits;  // the implementation a split form divides (Capability::splits)
   std::string variant;
-  std::array<OperandRule, 3> rules{};
+  std::array<OperandRule, 4> rules{};
   std::size_t rule_count = 0;
 };
 
@@ -809,6 +859,11 @@ Declared Declare(const Bound& b) {
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kI32), {}};
       d.rule_count = 2;
       break;
+    case Template::kGroupedGlu:
+      d.rules = {WeightRule(0, b.gate), WeightRule(1, b.gate), DenseRule(2, kF32),
+                 DenseRule(3, kI32)};
+      d.rule_count = 4;
+      break;
     case Template::kCount:
       break;
   }
@@ -838,6 +893,11 @@ const std::vector<Declared>& Table() {
         // than the separate GLU and GEMM from 256 rows up (kFp4AddMinRows,
         // products.h), so no row count selects it.
         if (static_cast<Template>(j) == Template::kFp4GluGemm) continue;
+        // Q35FUSE: the fused grouped GLU, declared for the screened decoder
+        // only (AcceptsGroupedGlu: GroupedGluScreened); RunGroupedGlu takes
+        // any MMA decoder but act-order for a screen to declare it.
+        if (static_cast<Template>(j) == Template::kGroupedGlu && id != DecoderId::kAffineSplit)
+          continue;
         if ((static_cast<Template>(j) == Template::kFp4Gemm ||
              static_cast<Template>(j) == Template::kFp4GluGemm ||
              static_cast<Template>(j) == Template::kFp4GemmAdd ||
@@ -1079,6 +1139,14 @@ Implementation Declaration(const Declared& d) {
         c.device.needs = execution::kBf16Mma;
       }
       operation = llmp::ir::Primitive(llmp::ir::Op::kMatMulId);
+      break;
+    case Template::kGroupedGlu:
+      c.op = ir::Fused(ir::FusedKind::kMatMulIdGlu);
+      c.accepts = &AcceptsGroupedGlu;
+      c.shape.min_rows = kGroupedGluMinRows;
+      c.device.min_arch = 80;
+      c.device.needs = execution::kBf16Mma;
+      operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdGlu);
       break;
     case Template::kRows:
       c.op = ir::Primitive(ir::Op::kGetRows);

@@ -59,7 +59,7 @@
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
 //   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles|nvfp4_ggml|grouped_vector|
-//   grouped_prefill|nvfp4_ggml_prefill]
+//   grouped_prefill|grouped_glu|nvfp4_ggml_prefill]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -1107,14 +1107,21 @@ void GroupedVector(Bench& b) {
 // MLX affine 4-bit experts (group 64, BF16 scales and biases; gate or up K
 // 2048 N 512, down K 512 N 2048, 8 of 256) and a 128-expert MoE's: TileKernel
 // (form 1) against GroupedPipeKernel (form 2), which must match it bit for bit.
-void GroupedPrefill(Bench& b) {
+//
+// Q35FUSE (glu): the fused grouped GLU (RunGroupedGlu, one pipe over gate and
+// up with the SwiGLU in its epilogue) against the gate and up pipes alone
+// (form 2; the separate GLU's own pass not counted), at the gate/up shapes.
+void GroupedPrefill(Bench& b, bool glu = false) {
   struct Shape {
     std::int64_t k, n;
     std::int32_t experts, used;
   };
   std::mt19937 rng(31);
-  for (const Shape sh : {Shape{2048, 512, 256, 8}, Shape{512, 2048, 256, 8},
-                         Shape{2048, 1536, 128, 8}, Shape{768, 2048, 128, 8}}) {
+  const std::vector<Shape> shapes =
+      glu ? std::vector<Shape>{{2048, 512, 256, 8}, {2048, 768, 128, 8}, {4096, 1536, 128, 8}}
+          : std::vector<Shape>{{2048, 512, 256, 8}, {512, 2048, 256, 8}, {2048, 1536, 128, 8},
+                               {768, 2048, 128, 8}};
+  for (const Shape sh : shapes) {
     format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, sh.k, sh.n);
     f.params = format::EncodingParams{.bits = 4, .group = 64, .scale = format::AffineScale::kBF16};
     std::vector<decode::Operand> operands;
@@ -1193,6 +1200,50 @@ void GroupedPrefill(Bench& b) {
                                     s);
         });
       };
+      if (glu) {
+        auto* yu = Pointer<float>(b.Allocate(y_rows * static_cast<std::uint64_t>(sh.n) * 4));
+        const decode::GroupedProduct base{.format = f,
+                                          .experts = table,
+                                          .experts_count = static_cast<std::uint64_t>(sh.experts),
+                                          .first = 0,
+                                          .outputs = static_cast<std::uint64_t>(sh.n),
+                                          .offsets = d_offsets,
+                                          .pair_rows = d_rows,
+                                          .pair_out = d_out,
+                                          .pairs = pair_rows.size(),
+                                          .x = x,
+                                          .x_rows = static_cast<std::uint64_t>(tokens),
+                                          .x_stride = static_cast<std::uint64_t>(sh.k),
+                                          .y = y0,
+                                          .y_rows = y_rows,
+                                          .y_stride = static_cast<std::uint64_t>(sh.n),
+                                          .rows_hint = static_cast<std::uint64_t>(tokens),
+                                          .tile_form = 2};
+        // The up weight: each slot the next expert's (other bytes, one table).
+        std::vector<decode::Operand> up_ops(operands.size());
+        for (std::size_t e = 0; e < operands.size(); ++e)
+          up_ops[e] = operands[(e + 1) % operands.size()];
+        const decode::Operand* up_table = b.Upload(up_ops);
+        const auto separate = b.Ours([&, base, up_table, yu](void* s, std::size_t) -> Status {
+          if (auto r = decode::RunGrouped(base, s); !r) return r;
+          auto u = base;
+          u.experts = up_table;
+          u.y = yu;
+          return decode::RunGrouped(u, s);
+        });
+        const auto fused = b.Ours([&, base, up_table](void* s, std::size_t) {
+          auto g = base;
+          g.y = y1;
+          g.up_experts = up_table;
+          g.up_format = f;
+          return decode::RunGroupedGlu(g, s);
+        });
+        b.Report("grouped_glu",
+                 std::format("affine4 g64 K{} N{}, {} of {} experts{}", sh.k, sh.n, sh.used,
+                             sh.experts, skew ? ", skewed" : ""),
+                 tokens, {"gate+up pipes", "fused glu"}, {separate, fused}, y0, y1, 0, 0.0);
+        continue;
+      }
       b.Report("grouped_prefill",
                std::format("affine4 g64 K{} N{}, {} of {} experts{}", sh.k, sh.n, sh.used,
                            sh.experts, skew ? ", skewed" : ""),
@@ -3190,7 +3241,8 @@ int main(int argc, char** argv) {
       selected != "fp8_shared" && selected != "fp4_fused" && selected != "fp4_shared" &&
       selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles" &&
       selected != "nvfp4_ggml" && selected != "grouped_vector" &&
-      selected != "grouped_prefill" && selected != "nvfp4_ggml_prefill")
+      selected != "grouped_prefill" && selected != "grouped_glu" &&
+      selected != "nvfp4_ggml_prefill")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -3260,6 +3312,7 @@ int main(int argc, char** argv) {
   if (selected == "nvfp4_ggml") Nvfp4Ggml(b);
   if (selected == "grouped_vector") GroupedVector(b);
   if (selected == "grouped_prefill") GroupedPrefill(b);
+  if (selected == "grouped_glu") GroupedPrefill(b, true);
   if (selected == "nvfp4_ggml_prefill") Nvfp4GgmlPrefill(b);
   if (selected == "nvfp4_dense") {
     bool atoms_only = false;

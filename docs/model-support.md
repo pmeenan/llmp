@@ -2061,7 +2061,8 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     main, grouped pipe tiles on the GB10; dumps unchanged), C1/C2/C4 0.77/1.08/0.72. The 4B's
     GGML NVFP4 dequant GEMM failed Q35PF's narrow quality bound, then passed Q35-DQ's re-gate on
     main's own spread (fresh rows, BF16 truth) and is on: 4B 8K prefill 1.327x main, 1.048 of
-    llama-server (D-085 met); C1/C2/C4 1.09/1.13/1.04 of llama-server.
+    llama-server (D-085 met); C1/C2/C4 1.09/1.13/1.04 of llama-server. Q35FUSE (2026-11-21): the fused grouped
+    gate+up SwiGLU, 35B 8K prefill 0.513 of TensorFold (1.071x main; dumps unchanged).
 - **Not archived:** Qwen3.5-9B and Qwen3.6-27B base weights (their archived finetunes, Clef-Flash
   and Bonsai, have their own rows); Qwen3.5-27B and Qwen3.5-35B-A3B are not in the catalog.
 - **Status:** imported and quality-gated as above; **not approved** (speed below D-085 and the

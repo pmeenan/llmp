@@ -52,6 +52,16 @@ struct ResidentRoute {
   float* y = nullptr;
   std::uint64_t y_stride = 0;
   std::uint32_t y_outputs = 0;
+  // A second weight over the same route (fused.mul_mat_id_glu's up, Q35FUSE):
+  // slot c's descriptor at second_descriptors[c], expert e's operand made as
+  // the first weight's from second_first and the second pitches; null: none.
+  Operand* second_descriptors = nullptr;
+  Operand second_first{};
+  std::uint64_t second_data_pitch = 0;
+  std::uint64_t second_scales_pitch = 0;
+  std::uint64_t second_tensor_scale_pitch = 0;
+  std::uint64_t second_biases_pitch = 0;
+  std::uint64_t second_input_order_pitch = 0;
 };
 
 // Queues the preparation on `stream`; refuses, with nothing queued, sizes the

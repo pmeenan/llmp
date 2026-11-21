@@ -682,3 +682,49 @@ TEST(DecodeSelectedGrouped, Fp8ScaledGroupedLowering) {
 }
 
 }  // namespace
+
+namespace {
+// Q35FUSE: a routed gate and up of one input and their SwiGLU plan as one
+// fused.mul_mat_id_glu on the resident grouped source at prefill rows on the
+// GB10 (affine split, the screened form), and stay separate at decode rows.
+TEST(DecodeSelectedGrouped, RoutedGluFusesAtPrefillRowsOnly) {
+  auto source = de::ResidentGroupedSelectedSource();
+  ASSERT_TRUE(source);
+  auto implementations = kg::Implementations();
+  const auto native = (*source)->Implementations();
+  implementations.insert(implementations.end(), native.begin(), native.end());
+  auto registry = ex::Registry::Create(implementations);
+  ASSERT_TRUE(registry) << registry.error().detail;
+  constexpr ir::WeightRef kUp{.stage = 0, .component = 2, .role = 9, .expert_array = true};
+  for (const std::uint64_t tokens : {std::uint64_t{4}, std::uint64_t{16}, std::uint64_t{17}, std::uint64_t{64}}) {
+    SCOPED_TRACE(tokens);
+    ir::Builder builder;
+    const fmt::TensorFormat format{
+        .encoding = fmt::Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = fmt::AffineScale::kBF16},
+        .layout = fmt::Layout::kSplit,
+        .stacked = 1,
+        .shape = ir::ShapeOf({128, 64, 8})};
+    const auto gate = builder.Weight(format, kWeight);
+    const auto up = builder.Weight(format, kUp);
+    const auto x = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({128, tokens})));
+    const auto logits = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({8, tokens})));
+    const auto route = builder.Route(logits, {}, {}, {},
+                                     ir::RouteParams{.normalize = true, .experts = 8, .used = 2});
+    const auto in = builder.Reshape(x, ir::ShapeOf({128, 1, tokens}));
+    const auto g = builder.MatMulId(gate, in, route[0]);
+    const auto u = builder.MatMulId(up, in, route[0]);
+    builder.Output(builder.Glu(g, u, {}));
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+    auto plan = pl::Plan(std::move(*graph), *registry, device, {},
+                         {.written = kg::WrittenBytes, .within = kg::WithinRoot});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const bool fused = std::ranges::any_of(plan->steps, [&](const auto& s) {
+      return registry->at(s.implementation).name == "llmp.decode.grouped_glu.affine.split";
+    });
+    EXPECT_EQ(fused, tokens >= 17);
+  }
+}
+}  // namespace

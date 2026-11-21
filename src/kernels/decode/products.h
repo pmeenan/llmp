@@ -348,8 +348,24 @@ struct GroupedProduct {
   std::uint8_t tile_form = 0;
   void* scratch = nullptr;  // act-order experts: PermutedGroupedScratch bytes
   std::uint64_t scratch_bytes = 0;
+  // RunGroupedGlu: the up weight's experts (slot for slot with `experts`, of
+  // up_format, the gate's decoder and shape) and the GLU (ir::GluKind).
+  const Operand* up_experts = nullptr;
+  format::TensorFormat up_format{};
+  std::uint8_t glu = 0;
 };
 Status RunGrouped(const GroupedProduct& product, Stream stream);
+
+// fused.mul_mat_id_glu at prefill rows (Template::kGroupedGlu, Q35FUSE):
+// y[pair] = glu(gate[e] · x[row], up[e] · x[row]) for each pair of the
+// worklist, in one GroupedPipeKernel<D, true> over both weights; each sum
+// is RunGrouped's pipe's bit for bit and the GLU GGML's CUDA SwiGLU under
+// -use_fast_math (templates.cuh GgmlFastSwiGlu), so the output equals the
+// separate products and GGML GLU. SwiGLU, MMA decoders other than act-order
+// ones, and at least kGroupedGluMinRows tokens (rows_hint) only; otherwise
+// refused with nothing queued.
+inline constexpr std::uint64_t kGroupedGluMinRows = 17;  // the pipe's 64-row tiles
+Status RunGroupedGlu(const GroupedProduct& product, Stream stream);
 
 // out[i, :] = W[ids[i], :] as F32 (times its tensor scale), for i <
 // count; ids are a device I32 array. An id outside the matrix writes zeros

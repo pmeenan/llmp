@@ -3781,6 +3781,60 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
   return match;
 }
 
+// grouped_glu (Q35FUSE): routed experts' gate and up products of one input
+// and their GLU as fused.mul_mat_id_glu over the unprepared F32 input, where
+// an implementation takes it (the decode module's fused grouped pipe at
+// prefill rows: each sum the grouped product's, the GLU GGML's own formula,
+// so no numerical change). After vecq_glu, whose quantized decode form wins
+// where both apply.
+std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kGlu) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& gl = c.node(anchor);
+  if (gl.nsrc != 2 || !gl.src[1].valid()) return std::nullopt;
+  const NodeId pg = Made(c, gl.src[0]);
+  const NodeId pu = Made(c, gl.src[1]);
+  if (!Is(c, pg, Op::kMatMulId) || !Is(c, pu, Op::kMatMulId) || c.taken(pg) || c.taken(pu) ||
+      Only(c, gl.src[0]) != anchor || Only(c, gl.src[1]) != anchor)
+    return std::nullopt;
+  const ir::Node& gn = c.node(pg);
+  const ir::Node& un = c.node(pu);
+  const auto default_product = [](const ir::Node& node) {
+    const auto params = node.Params<ir::ProductParams>();
+    return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
+           params.arithmetic == ir::ProductArithmetic::kImplementation;
+  };
+  if (!default_product(gn) || !default_product(un)) return std::nullopt;
+  // A measured incumbent keeps its products (as vecq_glu's routed form).
+  if (RoutedMeasuredIncumbent(c, gn) || RoutedMeasuredIncumbent(c, un)) return std::nullopt;
+  if (gn.src[1] != un.src[1] || gn.src[2] != un.src[2] ||
+      !(c.tensor(gn.src[0]).format == c.tensor(un.src[0]).format))
+    return std::nullopt;
+  const NodeId reshape = Made(c, gn.src[1]);
+  if (!Is(c, reshape, Op::kReshape) || c.taken(reshape)) return std::nullopt;
+  const TensorId x = c.node(reshape).src[0];
+  const ir::TensorDesc& xd = c.tensor(x);
+  if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1) return std::nullopt;
+  for (const NodeId rd : c.readers(c.node(reshape).out[0]))
+    if (rd != pg && rd != pu) return std::nullopt;
+  Building b(c);
+  if (!b.Add({pg, pu, anchor}) || !b.Add(reshape)) return std::nullopt;
+  const std::array<TensorId, 1> outs = {gl.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+  const ir::MoeExpertsParams params{.glu = gl.Params<ir::GluParams>(),
+                                    .hidden = static_cast<std::uint32_t>(c.tensor(gn.out[0]).ne(0))};
+  const std::array<TensorId, 4> s = {gn.src[0], un.src[0], x, gn.src[2]};
+  const auto sd = Descs(c, s);
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) return std::nullopt;
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(anchor));
+    const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3])};
+    r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
 // ----------------------------------------------------------------- round 1
 
 // hc_fold_inputs: a fold's prepared and rounded rows (kHcFold's outputs 1
