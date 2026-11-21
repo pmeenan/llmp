@@ -3623,7 +3623,7 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
     Mask mask;
     bool sinks;
   };
-  const std::array<Case, 25> cases = {{
+  const std::array<Case, 29> cases = {{
       {64, 8, 1, 300, 640, Mask::kChunked, false},
       {128, 8, 2, 300, 640, Mask::kChunked, true},
       {256, 6, 1, 200, 512, Mask::kChunked, false},
@@ -3660,6 +3660,12 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
       {256, 16, 2, 384, 768, Mask::kGap, false},
       {256, 16, 4, 384, 512, Mask::kHiddenTile, true},
       {256, 16, 2, 384, 768, Mask::kBlock, true},
+      // Query rows that end inside the last 64-row tile on the 64 x 32 tile
+      // (a decision record's 390 to 646 rows; slice DSFAIL).
+      {256, 16, 2, 390, 512, Mask::kCausal, false},
+      {256, 8, 2, 646, 768, Mask::kCausal, true},
+      {256, 16, 4, 607, 640, Mask::kBlock, false},
+      {256, 16, 2, 455, 768, Mask::kGap, false},
   }};
   constexpr std::size_t kFirstWide = 18;
   int sms = 0, major = 0, minor = 0;

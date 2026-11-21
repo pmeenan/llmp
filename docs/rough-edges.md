@@ -28,6 +28,33 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: open (re-gate owed), slice DSFAIL)
+
+- **Where:** `DecisionServingGpu` on GB10. XM2d (806357b5) gave masked D256 prompt attention
+  the 64 x 32 tile (`K256w`) when the grid holds more 64-row tiles than the device has
+  multiprocessors. On Clef that is every record of about 385 rows or more (cases 1 and 3 of
+  the text set, 0 to 3 of the image set). Shorter records stayed bit-identical.
+- **Observed:** `ClefFlashQ80AgainstLlamaCpp` (case 1 in the batch {0,1}: 0.00543 from llama.cpp
+  against a bound of 0.00423, and 0.00527 from upstream against llama.cpp's 0.00061) and
+  `ClefImagesQ4KmAgainstLlamaCpp` (case 0: 0.00132 against 0.00118, and 0.00376 from upstream
+  against llama.cpp's 0.00244) fail. Forcing the 64 x 64 tile on main passes both (an A/B in one
+  tree). At the operator level, `K256w` is no worse: its NMSE against FP64 is 0.4-1.4% lower than
+  64 x 64's on all 11 wide cases of `Fa2PrefillMatchesTheReference`, including 4 new ones whose
+  rows end inside a tile (3.4-7.5e-8). On the one arm with a same-weights F32 truth (Clef Q4_K_M,
+  G4's `f32/`), `K256w` is closer to that truth in 8 of 12 changed cells (mean 0.0052 against
+  0.0061). On Clef-Flash Q8_0 it is farther from upstream's BF16 decision in 9 of 12 cells
+  (case 3: 0.009 against 0.003, which is still closer than llama.cpp's 0.0098).
+- **Cause:** rounding at the 1e-9 NMSE level, which these decisions amplify to 0.003-0.006 in
+  probability. The text and image bounds are llama.cpp's own spread. The fallback compares the
+  answer with upstream's BF16 decision, which uses other weights, so it cannot rank changes this
+  small.
+- **Rule:** before adjusting a Clef GGUF arm for a kernel change, compare it with a same-weights
+  F32 truth (`clef_gguf_golden.sh ... f32 f32np4`, plus `MMPROJ=` for images). Those truths, and
+  bounds from G4's formula, are owed for Clef-Flash Q8_0 (text) and Clef Q4_K_M (images). The
+  image path also needs the F32 branch that the text path already has.
+
+## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (open)  (2026-11-20, status: partly fixed, slices NORMW-2, NORMW-3)
+
 ## RE-089: `Exl3SelectedTest.CapturedDecodeCallsReplayEqualToEagerAndLeaveTheLockAreaZero` hangs when another process holds the GPU  (2026-11-21, status: open, slices NORMW-4, NORMW-5)
 
 Environment: `spark-b` (GB10), spark-native builds of the NORMW-4 tree and of main `8500dcf9` plus NORMW-5 (no EXL3 or
