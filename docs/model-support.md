@@ -2015,7 +2015,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   (re-imported untagged under the same ID `d79f7cff…`, one copy; content `440d1d7b…` since NORMW-Q27 (2026-11-20): its 48 `ssm_norm` and 48 `ssm_dt.bias` widen to F32 at import, logits byte-identical, 8K prefill and C1/C2/C4 0.995-1.003x, [report](experiments/m35-normw-q27/README.md); the owner made the declared W8A8 the default 2026-11-18, and
   `fp8_activation_encoding = "bf16"` keeps W8A16) and prefills on the W8A8 FP8 GEMM: 8K prefill 1,494 tok/s,
   0.682 of vLLM (was 0.14), C4 0.920; quality passes F17's vLLM bounds. Not approved: prefill
-  misses D-085.
+  misses D-085. Slice F10a/F11c (2026-11-21, [report](experiments/m35-f10a/README.md)) re-gated all five forms against
+  pre-registered truth-spread bounds and 3-round same-day speed on main `f5849342`; none is approved: EXL3 4.0 and 3.0 pass
+  every speed cell (8K prefill 1.10x/1.32x ExLlamaV3, C4 0.919/0.909) and miss only the PPL change at 512-row chunks (+0.0015
+  to +0.013 points over the bound); FP8 misses 8K prefill (0.883 of vLLM); NVFP4 misses PPL at 512-row chunks, 8K prefill (0.599)
+  and C4 (0.876); MLX misses hard rows and PPL against TensorFold's own distance and every speed cell.
 
 ## Ornith 1.5 35B-A3B
 

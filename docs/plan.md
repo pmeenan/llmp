@@ -1898,6 +1898,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         1.08-1.76x). FP8 8K prefill 1,488 -> 1,644 tok/s (1.105x main, 0.748 of vLLM's 2,199;
         busy 5,297 -> 4,865 ms), C1/C2/C4 unchanged. Open: FP8 prefill to 0.909 (quantization
         shared per input, XM1; GDN prefill) and the GGUF GLU into `quantize_mmq_q8_1`.
+        *F10a/F11c re-gate (2026-11-21, [report](experiments/m35-f10a/README.md)):* every artifact on main
+        `f5849342`, quality against pre-registered truth-spread bounds (BF16 truth sdpa and eager, the
+        references' three geometries, native at 512- and 64-row chunks) and speed over 3 alternated rounds.
+        Nothing approved. EXL3 4.0/3.0 pass every speed cell (8K prefill 1.100/1.315, C1-C4 0.962-1.105,
+        3.0 C4 0.9093 on the line, 4.0 C4 0.919) and every quality statistic except PPL change at 512-row chunks
+        (+0.007 and +0.0015 points over the bound on 4.0 short/depth; 3.0 depth +0.009/+0.013 over, both
+        chunks): ExLlamaV3's own distance plus its spread leaves 0.003-0.03 points. FP8 passes quality at 512
+        rows (64-row chunks: hard 2 against a bound of 1 on short) and misses 8K prefill (0.883; C4 0.920). NVFP4
+        misses PPL at 512 rows (+0.34/+0.22 points; 64-row chunks pass: native's own chunk spread is 0.7 points of
+        PPL, four times vLLM's) and speed (8K prefill 0.599, C4 0.876). MLX misses quality (hard +6/+19, PPL
+        +0.06/+0.02 over TensorFold's own distance) and every speed cell (prefill 0.716, C1/C2/C4 0.86/0.85/0.83).
+        Open: a ruling or pre-registered fresh-row/larger-corpus re-gate for the EXL3 PPL margins; the NVFP4
+        n512-versus-n64 PPL bias (activation quantization of the large-M FP4 paths); FP8 prefill 0.883 to 0.909
+        (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill (GLU F32 round trip
+        0.47 s, quantization 0.32 s) and C4; MLX prefill and decode (no census yet).
         *Q35-C7 (2026-11-18, [report](experiments/m35-q35c7/README.md)):* ExLlamaV3's own census
         at C4 (spark-b): its products match native's on 4.0 (61.9 against 62.2 ms a step) and its
         GDN recurrence takes 1.7 ms against native's 4.4 because it stores the state in FP16

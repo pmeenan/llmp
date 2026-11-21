@@ -1,0 +1,34 @@
+13551 kernels, 6 segments, prefill segments [0, 2, 4] (busy ms [4100.2, 4091.9, 4096.6]); census of segment 4
+prefill: wall 4160.88 ms, busy 4096.58 ms, kernels 2974
+       ms     n   us avg  grid / block  name
+ 1194.870   252   4741.5  32x136x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm12
+  966.655   252   3835.9  32x40x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm120
+  355.453   126   2821.1  69632x1x1/256x1x1  void llmp::kernels::decode::fp8::<unnamed>::GluQuantizeKernel<(llmp::kernels::decode::fp8::GluForm)0>(const float *, unsigned long, const float *, unsigned long, uns
+  271.799    96   2831.2  32x80x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm120
+  243.119    96   2532.5  48x1x1/256x1x1  void llmp::kernels::ggml::<unnamed>::GdnChunkedKernel<(int)8, (int)1, (int)1>(llmp::kernels::ggml::<unnamed>::ChunkArgs)
+  184.099   254    724.8  4096x1x1/1024x1x1  void rms_norm_f32<(int)1024, (int)4, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, l
+  158.608    96   1652.2  32x48x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm120
+  158.172    31   5102.3  64x24x1/128x1x1  void llmp_fa2::<unnamed>::Forward<llmp_fa2::Flash_fwd_kernel_traits<(int)256, (int)64, (int)32, (int)4, (bool)1, (bool)1, cutlass::half_t, llmp_fa2::Flash_kernel_trait
+  120.501   254    474.4  20480x1x1/256x1x1  llmp::kernels::decode::fp8::<unnamed>::QuantizeKernel(const float *, unsigned int, unsigned long, unsigned int, unsigned char *, float *)
+  104.432    31   3368.8  32x96x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm120
+   72.373   127    569.9  24576x1x1/256x1x1  llmp::kernels::decode::fp8::<unnamed>::QuantizeKernel(const float *, unsigned int, unsigned long, unsigned int, unsigned char *, float *)
+   52.588    96    547.8  81920x1x1/256x1x1  llmp::kernels::ggml::<unnamed>::Bf16Kernel(const float *, __nv_bfloat16 *, long)
+   41.418    31   1336.1  98304x1x1/128x1x1  void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uin
+   39.885   192    207.7  256x1x3/128x1x1  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x1_tn_align8>(T1::Params)
+   28.689    31    925.4  98304x1x1/1x256x1  void rope_neox<(bool)1, (bool)0, float, float>(const T3 *, T4 *, int, int, int, int, int, int, int, int, int, int, int, const int *, float, float, float, rope_corr_d
+   27.458    31    885.7  24x4096x1/128x1x1  void rms_norm_f32<(int)128, (int)1, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, lo
+   27.286    31    880.2  98304x1x1/256x1x1  void unary_op_kernel<&op_sigmoid, float>(const T2 *, T2 *, int)
+   19.500    64    304.7  8x32x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm120T
+   11.575     1  11575.1  248320x1x1/256x1x1  void mul_mat_vec_f<__nv_bfloat16, float, (int)1, (int)256, (bool)0, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, 
+    3.964    32    123.9  4x4096x1/128x1x1  void rms_norm_f32<(int)128, (int)1, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, lon
+    3.957    32    123.7  16384x1x1/256x1x1  void k_set_rows<float, long, __half>(const T1 *, const T2 *, T3 *, long, long, long, long, long, long, long, long, long, long, long, long, long, long, uint3, uint3, 
+    2.887    32     90.2  16384x1x1/1x256x1  void rope_neox<(bool)1, (bool)0, float, __half>(const T3 *, T4 *, int, int, int, int, int, int, int, int, int, int, int, const int *, float, float, float, rope_corr_
+    1.552     1   1552.0  32x40x1/384x1x1  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gemm::collective::CollectiveMma<cutlass::gemm::MainloopSm120
+    1.142    96     11.9  3072x1x1/256x1x1  void k_set_rows<float, long, float>(const T1 *, const T2 *, T3 *, long, long, long, long, long, long, long, long, long, long, long, long, long, long, uint3, uint3, ui
+    0.978     2    488.8  4096x20x1/256x1x1  void k_get_rows_float<__nv_bfloat16, float>(const T1 *, const int *, T2 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned lo
+    0.800     2    400.1  2176x1x1/256x1x1  void llmp::kernels::decode::VectorKernel<llmp::kernels::decode::Fp8ScaledSplit, (int)1, llmp::kernels::decode::OrdinaryVectorSchedule, (bool)0>(llmp::kernels::decode:
+    0.457     1    457.3  640x1x1/256x1x1  void llmp::kernels::decode::VectorKernel<llmp::kernels::decode::Fp8ScaledSplit, (int)1, llmp::kernels::decode::OrdinaryVectorSchedule, (bool)1>(llmp::kernels::decode::
+class gemm                      2915.472 ms
+class quant                      549.585 ms
+class other                      388.889 ms
+class gdn                        243.311 ms

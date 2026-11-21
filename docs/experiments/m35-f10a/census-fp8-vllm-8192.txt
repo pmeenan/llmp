@@ -1,0 +1,35 @@
+24190 kernels, 6 segments, prefill segments [1, 4] (busy ms [2549.3, 1300.3]); census of segment 4
+prefill: wall 1317.12 ms, busy 1300.31 ms, kernels 3176
+       ms     n   us avg  grid / block  name
+  281.753    64   4402.4  16x272x1/384x1x1  void cutlass::device_kernel<vllm::cutlass_3x_gemm_fp8_blockwise<cutlass::bfloat16_t, (int)1, (int)128, (int)128, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cut
+  221.915   128   1733.7  16x40x1/384x1x1  void cutlass::device_kernel<vllm::cutlass_3x_gemm_fp8_blockwise<cutlass::bfloat16_t, (int)1, (int)128, (int)128, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute
+   91.523    48   1906.7  16x128x1/384x1x1  void cutlass::device_kernel<vllm::cutlass_3x_gemm_fp8_blockwise<cutlass::bfloat16_t, (int)1, (int)128, (int)128, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cut
+   86.165   258    334.0  40960x1x1/128x1x1  void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_inter
+   73.589    16   4599.3  32x1x24/128x1x1  void flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<(int)256, (int)64, (int)64, (int)4, (bool)0, (bool)0, cutlass::bfloat16_t, Flash_kernel_traits<(int)256, (
+   70.865   257    275.7  10240x1x1/128x1x1  void at::native::vectorized_elementwise_kernel<(int)4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(float) (instance 1)], std::array<char
+   70.423   128    550.2  10240x1x1/128x1x1  void at::native::vectorized_elementwise_kernel<(int)4, at::native::CUDAFunctor_add<float>, std::array<char *, (unsigned long)3>, (bool)0>(int, T2, T3)
+   67.346   257    262.0  20480x1x1/128x1x1  void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (
+   56.323    64    880.0  2048x1x1/1024x1x1  void vllm::act_and_mul_kernel<c10::BFloat16, __nv_bfloat162, &vllm::silu_kernel<c10::BFloat16>, &vllm::packed_silu_kernel<__nv_bfloat162>, (bool)1, (bool)1, (bool)0,
+   46.443   129    360.0  10240x1x1/128x1x1  void at::native::vectorized_elementwise_kernel<(int)4, void at::native::<unnamed>::pow_tensor_scalar_kernel_impl<float, float>(at::TensorIteratorBase &, T2)::[lambda
+   29.634    64    463.0  8704x1x1/256x1x1  void per_token_group_quant_8bit_register_kernel<c10::BFloat16, c10::Float8_e4m3fn, (bool)1, (bool)0, (int)128>(const T1 *, void *, float *, long, float, float, float,
+   27.310    16   1706.9  16x112x1/384x1x1  void cutlass::device_kernel<vllm::cutlass_3x_gemm_fp8_blockwise<cutlass::bfloat16_t, (int)1, (int)128, (int)128, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cut
+   22.204   129    172.1  128x1x1/32x16x1  void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<float, at::native::MeanOps<float, float, float, float>, unsigned int, float, (int)4, (int)4>>(T3)
+   20.518    48    427.5  256x40x1/128x1x1  _causal_conv1d_fwd_kernel
+   19.110    48    398.1  128x64x1/128x1x1  _fused_post_conv_kernel
+   15.939    48    332.1  24576x1x1/32x1x1  layer_norm_fwd_kernel
+   15.798    48    329.1  48x1x1/384x1x1  kernel_cutlass_kernel_flashinfergdn_kernelsdelta_rule_dsldelta_rule_sm120_FullyFusedDeltaRuleSm120_object_at__tensorptrf32gmemalign16o1_tensorptrf32gmemalign16o1_CopyAt
+   15.407     1  15406.9  31040x1x1/16x8x1  std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, (bool)0, (bool)1, (bool)1, (bool)0, (int)7, (boo
+   14.305   128    111.8  2560x1x1/256x1x1  void per_token_group_quant_8bit_register_kernel<c10::BFloat16, c10::Float8_e4m3fn, (bool)1, (bool)0, (int)128>(const T1 *, void *, float *, long, float, float, float,
+   11.233    48    234.0  24576x1x1/128x1x1  void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(
+    9.688    64    151.4  3072x1x1/256x1x1  void per_token_group_quant_8bit_register_kernel<c10::BFloat16, c10::Float8_e4m3fn, (bool)1, (bool)0, (int)128>(const T1 *, void *, float *, long, float, float, float,
+    7.974    16    498.4  2048x28x1/128x1x1  _fused_qk_rmsnorm_rope_gate_kernel
+    5.919    48    123.3  256x1x5/128x1x1  void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x1_tn_align8>(T1::Params)
+    5.396    16    337.2  12288x1x1/128x1x1  void at::native::vectorized_elementwise_kernel<(int)4, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor
+    3.560    48     74.2  12288x1x1/128x1x1  void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>, (bool)0>(int, T2, T3)
+    3.269    16    204.3  12288x1x1/128x1x1  void at::native::vectorized_elementwise_kernel<(int)4, at::native::sigmoid_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lamb
+    1.552    48     32.3  1536x1x1/128x1x1  void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)4>>(at::T
+class gemm                       733.216 ms
+class other                      492.096 ms
+class quant                       53.627 ms
+class gdn                         20.518 ms
+class attention                    0.974 ms

@@ -1,0 +1,25 @@
+{
+ "format": "llmp-f10a-prereg/1",
+ "name": "F10a/F11c: Qwen3.8-27B EXL3 4.0/3.0, FP8, NVFP4 and MLX 4-bit on main f5849342",
+ "written": "2026-11-21, before any eager truth dump, bounds file or native dump of this slice",
+ "main": "f5849342 (spark-native build of this worktree, no code change before the gates)",
+ "keys": "m35-f17-qwen35/keys.sh: q38-27b-exl3-4 (132ed6a0), q38-27b-exl3-3 (1eb70d53), q38-27b-fp8 (d79f7cff, content 440d1d7b), q38-27b-nvfp4 (16271518), q38-27b-mlx (7a8d3e67): the shared-store artifacts as they are",
+ "quality": {
+  "truth": "transformers BF16 (llmp-hf-reference:20261103) on Qwen/Qwen3.8-27B@37561816, sdpa-default (F17's truth dumps, governing) and eager (this slice's truth-eager dumps: the truth's own implementation variance)",
+  "prompts": "F17's short (first 1,024 corpus IDs, 1,023 targets) and depth (first 9,216 IDs, 9,215 targets) sets, the same prompt files (sha256 e563211f..., b718d77c...)",
+  "reference": "F17's same-format reference dumps, three geometries each, on the same prompts: ExLlamaV3 v1.6.6 (uncached, chunk 512, chunk 64), vLLM v0.33.0 (max-num-batched-tokens 8192, 1024, 256; BF16 K/V), TensorFold cb2ebf05 (chunk 512, 128, 32). Reused, not re-dumped: the references did not change",
+  "rule": "truth_spread_bounds.py (G4-31's, D2f-2's rule), per key and phase and per statistic (mean |dNLL|, hard mismatches at the 0.5-nat near-tie rule, |PPL change|): bound = max(reference geometries vs the sdpa truth, geometry pairs, eager vs sdpa truth) + (max - min over the reference geometries vs the sdpa truth). Bounds files bounds-KEY-PHASE-truthspread.json are written before any native dump of this slice and never rewritten. Native at 512-row prefill chunks (governing) and 64-row chunks (spread), F16 K/V, slots 1, passes if every statistic is within its bound at both. Native against the reference directly is reported, not governing (AGENTS.md rule 11)",
+  "decision_tree": [
+   "Every statistic within its bound at both geometries, short and depth -> quality passes for that key.",
+   "A miss -> first diff native chunk 64 against 512 (native's own variance); a defect found is fixed only if small and shared, else the key stays open with the numbers; the bound is never edited after the fact."
+  ]
+ },
+ "speed": {
+  "comparator": "ExLlamaV3 v1.6.6 generator (exl3_speed.py, F16 K/V, 3 measured repeats a call) for EXL3 4.0/3.0; vLLM v0.33.0 server (BF16 K/V, no prefix cache, max-num-seqs 4) for FP8 and NVFP4; TensorFold cb2ebf05 server (--no-drafts, no prompt cache, parallel 4) for MLX 4-bit",
+  "cells": "8,192-ID prefill tok/s and C1 decode tok/s after it; C1/C2/C4 aggregate decode tok/s after 1,024-ID prompts, 128 tokens",
+  "method": "3 rounds, arms alternated by round (native first in odd rounds), the page cache dropped for the arm's files before every arm (RE-057), --gpu exclusive, staged checkpoints; native's 8K cell is 3 repeats after a warm-up request, each round; the verdict per cell is the median over rounds (and repeats) of native over the median of the reference",
+  "bound": "D-085: native/reference >= 0.909 on every cell (the 1.05x speed-only rule does not apply: nothing here is a speed-only feature)",
+  "census": "a key with a cell below 0.909 gets a per-kernel census of native against its reference (q35c4 run.sh nsys-c / nsys-vllm-c / nsys-exl3-c) pointing at the gap; no kernel fix in this slice"
+ },
+ "approval": "a key that passes quality and every speed cell gets its approvals.cc entry (G4-31's 8500dcf9 pattern), v1-ids.json and a model-support.md row, and ApprovalsModels runs on spark-b; a key that misses stays an open plan item with its numbers"
+}

@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F10a short truth-spread bounds (prereg.json \"quality_phase1_truth_spread\" rule): max(ExLlamaV3 vs truth, ExLlamaV3 pairwise, eager vs sdpa truth) + ExLlamaV3's spread against the truth; mean|dNLL|/hard/PPL change: truth-eager vs truth-sdpa 0.0204/0/-0.083%; reference-q38-27b-fp8-short.jsonl 0.0630/0/-0.346%, reference-q38-27b-fp8-short-b1024.jsonl 0.0630/0/-0.346%, reference-q38-27b-fp8-short-b256.jsonl 0.0578/0/+0.337%; pairwise max 0.0549/1/0.685%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1,
+  "max_abs_ppl_delta_pct": 0.6952,
+  "max_mean_abs_nll_diff": 0.069
+ }
+}

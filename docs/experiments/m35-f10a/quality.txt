@@ -1,0 +1,31 @@
+# native vs the sdpa BF16 truth (mean |dNLL| / hard / PPL change %) under the pre-registered truth-spread bounds; spark (exl3-4, fp8, nvfp4, mlx) and spark-b (exl3-3), main f5849342
+q38-27b-exl3-4-depth-c64     0.1048/62/+0.634  bound 0.106/68/0.6405 PASS 
+q38-27b-exl3-4-depth         0.1049/64/+0.642  bound 0.106/68/0.6405 FAIL 
+q38-27b-exl3-4-short-c64     0.0841/8/+0.836  bound 0.085/8/0.862 PASS 
+q38-27b-exl3-4-short         0.0842/8/+0.869  bound 0.085/8/0.862 FAIL 
+q38-27b-fp8-depth-c64        0.0724/11/+0.260  bound 0.077/20/0.3133 PASS 
+q38-27b-fp8-depth            0.0716/15/+0.196  bound 0.077/20/0.3133 PASS 
+q38-27b-fp8-short-c64        0.0580/2/-0.235  bound 0.069/1/0.6952 FAIL 
+q38-27b-fp8-short            0.0574/0/-0.350  bound 0.069/1/0.6952 PASS 
+q38-27b-mlx-depth-c64        0.2331/509/+4.206  bound 0.235/494/4.1599 FAIL 
+q38-27b-mlx-depth            0.2331/513/+4.183  bound 0.235/494/4.1599 FAIL 
+q38-27b-mlx-short-c64        0.1941/31/+3.508  bound 0.196/26/3.4332 FAIL 
+q38-27b-mlx-short            0.1942/32/+3.495  bound 0.196/26/3.4332 FAIL 
+q38-27b-nvfp4-depth-c64      0.1998/401/+2.965  bound 0.214/442/3.4501 PASS 
+q38-27b-nvfp4-depth          0.2008/382/+3.667  bound 0.214/442/3.4501 FAIL 
+q38-27b-nvfp4-short-c64      0.1692/35/+2.358  bound 0.188/44/2.8222 PASS 
+q38-27b-nvfp4-short          0.1738/33/+3.161  bound 0.188/44/2.8222 FAIL 
+q38-27b-exl3-3-depth-c64     0.2068/379/+3.619  bound 0.207/380/3.6064 FAIL 
+q38-27b-exl3-3-depth         0.2067/378/+3.615  bound 0.207/380/3.6064 FAIL 
+q38-27b-exl3-3-short-c64     0.1722/32/+1.872  bound 0.174/32/1.892 PASS 
+q38-27b-exl3-3-short         0.1723/32/+1.851  bound 0.174/32/1.892 PASS 
+
+# native chunk 64 against native chunk 512 (mean |dNLL| / hard / PPL change %)
+natvar-exl3-4-short.json 0.0017 0 -0.033
+natvar-exl3-4-depth.json 0.002 0 -0.008
+natvar-fp8-short.json 0.0519 0 0.115
+natvar-fp8-depth.json 0.06 5 0.063
+natvar-nvfp4-short.json 0.1493 27 -0.779
+natvar-nvfp4-depth.json 0.1807 335 -0.678
+natvar-mlx-short.json 0.0044 0 0.012
+natvar-mlx-depth.json 0.0058 0 0.022
