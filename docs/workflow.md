@@ -119,7 +119,12 @@ every builder keeps in mind.
   row "served" without an executed independent-reference comparison or recorded
   speed measurement; never loosen a bound; reviewers verify against code,
   checkpoints and actual job logs. Read the `Skipped` lines of a CTest summary
-  (RE-053).
+  (RE-053): a `models` test that skips because its checkpoint or artifact is not
+  on that host has not run. A slice that changes the importer runs `-L models -R
+  Import` on the Spark that stages the real checkpoints, and one that re-imports an
+  artifact also runs `ApprovalsModels` on the Spark whose store holds every
+  approved artifact; a re-import can move an approval's pinned inventory
+  (2026-11-21: NORMW-2's and NORMW-3's misses).
 - **Check cadence (D-084).** Each slice is checked once, on its final state:
   targeted tests, the shared `-LE 'models|timing'` set and only the `-L models -R`
   areas it touched while iterating. A slice lands after its targeted tests and the
