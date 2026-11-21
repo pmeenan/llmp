@@ -96,8 +96,13 @@ norm weight, so with an F32 scale the whole match failed and the DiT ran the pri
 in NORMW-5: the kernel reads an F32 or BF16 weight; the re-import is bit-identical at the pixel pin and 0.97x old's
 time, installed on both Sparks ([NORMW-4/5](experiments/m35-normw-4/README.md)). Lesson: a widened operand must be
 admitted by every fused kernel that read the narrow one; the census's lost fused kernel names the rule. Still open:
-the LLM re-imports. Artifacts the scan lists as plain BF16 that are LLM safetensors (Qwen2,
-gpt-oss BF16, Gemma 4, Llama 4) most likely only predate NV4P-GLIM; a re-import shows. Links:
+the LLM re-imports. NORMW-6 (2026-11-21, [report](experiments/m35-normw-6/README.md)) did them: the LLM safetensors the scan
+listed (gpt-oss BF16, Llama 4 Scout, clef, MLX) only predated NV4P-GLIM, and their re-imports widen 48-257 resources each
+with byte-identical logits and no speed change. One exception: Gemma 4 E4B QAT `0cf9d0bd` (320 widened, including
+`layer_output_scale` and the PLE norms) changes its logits slightly (mean |dNLL| 0.0167 over 1,023 positions, 5 argmax
+flips, mean NLL equal) at 1.02x prefill and 1.003-1.008x decode, so an F32 scale is not always numerically neutral: a
+kernel that reads the scale narrower or fuses it differs. Compared with transformers on the same checkpoint the new import is no closer than the old (mean |dNLL| 0.0591 against 0.0582), so it is not installed; which resource moves the logits is not bisected.
+The Qwen3.8 Flash Next imports need `--metadata-mib 16384` (the 4 GiB default metadata budget refuses 1,597-resource MoE). Links:
 [NORMW-2](experiments/m35-normw-2/README.md#why-the-other-candidates-did-not-change),
 [NORMW-3](experiments/m35-normw-3/README.md).
 

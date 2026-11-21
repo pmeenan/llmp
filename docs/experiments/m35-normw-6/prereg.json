@@ -1,0 +1,30 @@
+{
+ "slice": "NORMW-6 (M3.5): re-import the remaining non-EXL3 artifacts that still carry BF16 norm scales so the import widens them to F32 (WeightRole::f32_read, RE-086/RE-088)",
+ "written": "2026-11-21, before any speed bound was evaluated (identity dumps of the first two artifacts were already taken; they have no bounds). Importer and runtime: main a402bbb2 (committed, includes NORMW-4/5), worktree m35/normw6, built on each Spark by job n6-build; both arms of every comparison run that one runtime.",
+ "scope": "scan_norms.py over both shared stores (NORMW-3's script) lists plain BF16/F16 norm resources; EXL3 artifacts and everything already widened are skipped. Candidates: Gemma 4 E4B QAT w4a16 compressed-tensors 0cf9d0bd, Qwen3.8-27B MLX 7a8d3e67, Qwen3.6-35B-A3B MLX 27d99644, Llama 4 Scout NVFP4 c646a9c3, gpt-oss-120b 176167b2, Cloudflare clef 39375ccf and clef-flash 538d5b31 (and their joint heads), Qwen3.8 Flash Next NVFP4 3d39c092 / fcd26f3d and MLX ca723508, the Qwen3.8-27B DFlash2 drafter 890f2e57, the Qwen-Image Q4_K_M DiT a9bce5c4.",
+ "expectation": "stable IDs unchanged; per artifact only f32_read tensors (norm scales, router biases, GDN dt_bias and ssm_norm) change bf16 -> f32 (bytes x2); every other resource's format and size is equal (index_diff.py).",
+ "quality": {
+  "claim": "bit-identical logits: BF16 -> F32 widening is exact and the reading kernels already read F32 through the convert",
+  "protocol": "NORMW-3's ident.sh: runtime-tokenized head of the M3 reference corpus, first 1,024 IDs, chunk 512, 1 slot, context 10,240, top-20, one dump per arm on one runtime, compared as bytes",
+  "bound": "0 differing bytes",
+  "if_not_identical": "do not replace; find the differing resource by index diff; replace only if the model's independent comparison bound passes and the new output is no farther from the reference than the old (rule 11)"
+ },
+ "speed": {
+  "scope": "8K prefill (median of repeats 2-3 a round) and C1 (and C2/C4 reported), 3 rounds, arms old/new alternated, page cache dropped per arm, --gpu",
+  "protocol": "NORMW-3's speed.sh (4 slots, context 16,384, chunk by the model's policy) and summarize.py",
+  "bounds": "each cell's new median >= old min over rounds less old's range (max - min); cells whose old range exceeds 2% of its median are not comparable and rerun once with the order flipped. Not a speed feature: no 1.05x requirement.",
+  "slower": "a re-import slower than its bound is not installed; the nsys census (RE-086, RE-088) names the lost fused kernel; its capability rule is reported or fixed generically with a test and an opus review"
+ },
+ "decision_tree": {
+  "identical and every cell within bound": "replace the old artifact in every shared store that holds it, under the same stable ID",
+  "identical, a cell below its bound": "re-run that cell once (order flipped); if it persists, do not replace and record the cell",
+  "not identical": "do not replace; quality check above"
+ },
+ "e4b_qat_truth": {
+  "written": "2026-11-21, before any HF reference dump of google/gemma-4-E4B-it-qat-w4a16-ct was taken (the old/new native dumps already exist and differ)",
+  "why": "the re-import of 0cf9d0bd is not byte-identical (mean |dNLL| 0.0167, 5 argmax flips); decision_tree 'not identical' asks for a comparison against an independent reference",
+  "truth": "transformers 5.22.1 in llmp-quant-reference:20261104 (compressed-tensors installed), google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa loaded from the staged checkpoint, BF16 (primary) and FP32 (secondary), same prompts-short.json the native dumps scored (1,023 targets), logits.py compare with near_tie 0.5, old and new native dumps each as the candidate",
+  "rule": "install the new artifact only if, against the HF BF16 dump, new is closer or equal to the truth than old on all three: mean |dNLL| (new <= old), hard mismatches (new <= old) and |PPL delta %| (new <= old). Any axis worse for new: not installed, old stays. The FP32 dump is reported and, if it disagrees with BF16 on the verdict, is stated, but does not decide.",
+  "bisect": "cheap, recorded as evidence only: which widened resource group (layer_output_scale, per-layer norm scales, q/k norms, per_layer_proj_norm/output_norm) changes the logits"
+ }
+}
