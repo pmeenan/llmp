@@ -1,0 +1,24 @@
+{
+  "slice": "XM2d (plan item XM2): the FA2 port's remaining gap at D256 on GB10, then D128 grouped on sm_86",
+  "written": "2026-11-20, before any timing of this slice",
+  "comparators": {
+    "operator": "the port on main (bd226fbf) in the same bench binary build, same job; vLLM's FA2 (ref_attention.sh) as the reference ceiling",
+    "end_to_end": "main's refbuild of the tip this tree is rebased onto, spark-native both arms"
+  },
+  "operator": {
+    "harness": "benchmarks/prefill_attention_bench.cc fa2-llmp and fa2-fwd arms, shapes.txt, 7 samples a run, 3 runs an arm, arms alternated",
+    "rule": "a kernel change runs where every measured cell of its band is >= 1.05x main's port (median) or a smaller gain whose ranges are disjoint in all 3 runs; a cell where it is slower than main's port beyond main's run-to-run range withdraws it there (policy or kernel keeps main's path)",
+    "band_rule": "a (head dim, ratio, rows) cell enters the FA2 band where every measured chunk is >= 1.05x GGML's selected kernel in both runs (XM2b's rule, unchanged)"
+  },
+  "end_to_end": {
+    "harness": "docs/experiments/m35-xm2c/speed.sh: fresh one-slot server after a dropped page cache, 8,192-token prompt, 3 alternated runs an arm x 3 repeats (n=9), prefill tok/s; C1/C2/C4 decode-window figures where the family's gate records them",
+    "families": "Gemma 4 26B-A4B (D256 local), Qwen3.8-27B (D256 by 6), gpt-oss-120b (D64, SWA 128), Llama 3.3 70B NVFP4 (D128 by 8); Gemma 4 31B if staged",
+    "failure": "a family whose median is below main's minimum fails; a paper cut (operator >= 1.05x, disjoint) lands with no family below main's minimum"
+  },
+  "quality": "GgmlExtOpsTest.Fa2PrefillMatchesTheReference against FP64 within kFlashAttnNmse (5e-4), unchanged bound; the visible-tile search is exact (same tiles visited), so outputs are bit-identical where only the search changes",
+  "decision_tree": {
+    "operator passes, e2e no regression": "land; record both levels",
+    "operator passes on GB10, fails on sm_86": "keep the kernel change only where measured (it changes no arithmetic, so a slower device would mean measurement noise: rerun once, then restrict)",
+    "operator below 1.05x everywhere": "do not land the change; record the per-kernel diff as open"
+  }
+}

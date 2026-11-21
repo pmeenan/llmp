@@ -9,7 +9,9 @@
 // ending at the last cell (bottom-right causal), WINDOW 0 for full causal, -1 for no mask (every
 // cell visible), SINKS 1 for per-head F32 sinks; the mask is an F16 [cells, rows padded to 32]
 // plane as the framework builds it; LAYERS (XM2c), the step's nodes on that mask, adds the
-// fa2-layers (each classifies) and fa2-shared (the first classifies) arms, per node. F32 Q, F16
+// fa2-layers (each classifies) and fa2-shared (the first classifies) arms, per node. The fa2
+// arms take the tile the product would (XM2d: D256's by the grid against this device's
+// multiprocessors, fa2::TileFor). F32 Q, F16
 // K/V, F32 accumulation. Median of N samples after two warmups, each after a 512 MiB L2-displacing
 // write; prints `name,llmp,median,min,max,tflops,kernel` where TFLOP/s count only the visible (row,
 // cell) pairs (QK and PV), as ref_attention.py does. Synthetic operands; correctness is the
@@ -72,6 +74,12 @@ int Capability() {
   cudaDeviceProp prop{};
   Check(cudaGetDeviceProperties(&prop, 0));
   return prop.major * 10 + prop.minor;
+}
+
+int Multiprocessors() {
+  cudaDeviceProp prop{};
+  Check(cudaGetDeviceProperties(&prop, 0));
+  return prop.multiProcessorCount;
 }
 
 double VisiblePairs(const Shape& s) {
@@ -270,7 +278,8 @@ void Run(Fixture& f, const Shape& s, int repeats) {
     // The attention alone, its mask classification computed once beforehand
     // (XM2b: what a classification shared by a step's layers leaves).
     if (m != nullptr) {
-      const kg::fa2::Tile tile = kg::fa2::TileFor(s.d, Capability());
+      const kg::fa2::Tile tile =
+          kg::fa2::TileFor(s.d, Capability(), Multiprocessors(), s.rows, s.hq, true);
       auto* classes = static_cast<std::uint32_t*>(
           f.Allocate(std::max<std::size_t>(1, kg::fa2::TileClassBytes(tile, s.rows, s.cells))));
       kg::fa2::Args a;
@@ -296,9 +305,11 @@ void Run(Fixture& f, const Shape& s, int repeats) {
       a.kv_heads = s.hkv;
       a.scale = 1.0f / std::sqrt(static_cast<float>(s.d));
       const int cc = Capability();
-      if (!kg::fa2::Launch(a, s.d, cc, f.native())) std::abort();
+      const int sms = Multiprocessors();
+      if (!kg::fa2::Launch(a, s.d, cc, sms, f.native())) std::abort();
       a.classes_ready = true;
-      const auto w = f.Measure(repeats, [&] { return kg::fa2::Launch(a, s.d, cc, f.native()); });
+      const auto w =
+          f.Measure(repeats, [&] { return kg::fa2::Launch(a, s.d, cc, sms, f.native()); });
       if (w[0] >= 0) {
         std::println("{},fa2-fwd,{:.4f},{:.4f},{:.4f},{:.2f},fa2", s.name, w[0], w[1], w[2],
                      flops / w[0] / 1e9);
@@ -310,7 +321,7 @@ void Run(Fixture& f, const Shape& s, int repeats) {
         const auto layered = [&](bool shared) {
           return f.MeasureLayers(repeats, s.layers, [&](int layer) {
             a.classes_ready = shared && layer != 0;
-            return kg::fa2::Launch(a, s.d, cc, f.native());
+            return kg::fa2::Launch(a, s.d, cc, sms, f.native());
           });
         };
         const auto per_layer = layered(false);

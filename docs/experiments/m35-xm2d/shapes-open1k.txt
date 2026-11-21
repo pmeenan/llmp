@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# name D DV HQ HKV ROWS CELLS WINDOW SINKS: D256 without a mask (WINDOW -1)
+d256r1-1k-open 256 256 24 24 1024 1024 -1 0

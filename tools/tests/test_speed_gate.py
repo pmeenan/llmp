@@ -1074,6 +1074,24 @@ class Sample(unittest.TestCase):
         self.assertNotIn("logprobs", bodies[1])
         self.assertIn("sample_seed", gate.ARM_KEYS)
 
+    def test_a_mixed_cell_samples_only_its_odd_indexed_requests(self):
+        bodies = []
+
+        def stream(port, body, barrier, raw=None):
+            bodies.append(body)
+            return {"error": "stop here"}
+
+        family = gate.dataclasses.replace(gate.FAMILIES["llama32"], sample_seed=7,
+                                          sample_mix=True)
+        with unittest.mock.patch.object(gate, "stream_chat", side_effect=stream):
+            gate.run_cell(1, family, "line\n" * 4000, 3, 4)
+        by_seed = sorted(bodies, key=lambda b: b.get("seed", -1))
+        self.assertEqual([b["temperature"] for b in by_seed], [0, 0, 1, 1])
+        self.assertEqual([b["seed"] for b in by_seed[2:]], [11, 13])
+        # A mixed run is another workload: its spec differs from an unmixed one's.
+        spec = gate.dataclasses.asdict(gate.FAMILIES["llama32"])
+        self.assertNotEqual(gate.run_spec(dict(spec, sample_mix=True)), gate.run_spec(spec))
+
     def test_a_sampled_run_keeps_its_family_constants_and_one_seed(self):
         spec = gate.dataclasses.asdict(gate.FAMILIES["llama32"])
         self.assertEqual(gate.run_spec(dict(spec, sample_seed=1)), gate.run_spec(spec))

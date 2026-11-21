@@ -244,6 +244,16 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       and 1.00-1.21x on sm_86. End to end at 8K this is a paper cut: gpt-oss 1.011x, Gemma 4
       26B 1.002x, Qwen3.8-27B 1.001x, Llama 3.3 70B NVFP4 1.004x over both gates (inside main's run range); none
       regresses.
+      **XM2d (2026-11-20; [report](experiments/m35-xm2d/README.md))**: D256's gap to vLLM's
+      FA2: masked grids with more 64-row tiles than multiprocessors take a 64 x 32 tile with Q in
+      registers and K over Q's shared memory (FA2's traits), two blocks a multiprocessor, and
+      find their visible key tiles by warp ballot; other tiles stay PTX-identical to main (the
+      ballot measured 0.98-0.995x there). Attention 1.03-1.37x on GB10 (Qwen3.8-27B 8K 82-86
+      vs FA2 88; Gemma local 67 vs 69-71) and 1.04-1.21x on sm_86. End to end at 8K a paper cut: Gemma 4 26B 1.002x, Qwen3.8-27B 1.003x,
+      Gemma 4 31B 1.001x (n=9, none below main's range); gpt-oss and Llama run main's PTX.
+      D128 grouped on sm_86 closed by measurement: both the port and GGML sit at the RTX 3080
+      Ti's F32-accumulate tensor peak (port 1.05x at by 8 4K, 0.98x at 32/4 and by 4), so no
+      band change. Open: FlashInfer as the next comparator.
       Found beside XM2 and closed by TD1 (2026-11-19): four `GgmlExtOps` tests failed on the
       workstation RTX 3080 Ti (sm_86) because they asserted GB10 device policy (D2R
       selection, the vector D256 selector from Ada, a 48-SM split) as invariants; they now
@@ -1119,7 +1129,14 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **I2 batch invariance**: engine GEMMs are not batch-invariant (cuBLAS
       split-K, MMQ stream-k); a per-alias batch-invariant mode (D-108/D-085);
       F4's gpt-oss C4 divergence may share the cause (run its contamination check
-      first).
+      first). *Composition, not a leak (owner, 2026-11-20, option 1;
+      [RE-087](rough-edges.md)):* a peer's history drafts turn the owner's plain
+      step into a verify, so Gemma 4 26B's greedy owner flipped a near-tie with its
+      peer's content while every op was byte-identical at a fixed wave (slice
+      MOELEAK). `HistoryRowsGemmaGpu` now claims content independence at a fixed
+      wave kind and composition only. Slice XLEAK's verify fill for device-sampled
+      peers was not taken (llama32 C2 decode 1.38x, closed nothing;
+      [report](experiments/m35-xleak/README.md)); full invariance is this mode.
 - [ ] **P2a drafters**: Q8_0/BF16 MTP drafters have only the short gate and C1
       (depth gate, greedy equality, C2/C4 unrun; no plain control at 230K).
 - [ ] **EAGLE-3 follow-ups**: `norm_before_fc` precedence, `target_layers` sort
@@ -1907,7 +1924,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         owners before the norm, so batched prefill waves get no gain) and `GdnChunkGateMatch` declines when
         a `kPrepare` reads the norm through reshapes (Q8_1 and similar keep the unfused norm); both fusions
         select on the wave's total rows, so a request's arithmetic depends on wave composition (reproducible
-        at a fixed one; slice XLEAK fixes composition dependence in general: Open item in the report). F16
+        at a fixed one; composition dependence is I2-class by the owner's 2026-11-20 ruling, RE-087). F16
         gate products re-screened against GGML's own F16 path: 2.09-2.85x at 1,024-8,192 rows, threshold
         unchanged. Preregistered bisection (prereg-4) not done; the chunk-4,096 cells are the substitute
         evidence (report, "Preregistration deviations").

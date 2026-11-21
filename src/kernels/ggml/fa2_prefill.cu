@@ -36,7 +36,10 @@ std::expected<fa2::Tile, KernelFailure> TileOf(int device, const ggml_tensor* no
   if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) || cc < 80) {
     return detail::Rejected("FA2 prefill needs an NVIDIA Ampere-or-later device");
   }
-  const fa2::Tile tile = fa2::TileFor(static_cast<int>(node->src[0]->ne[0]), cc);
+  const fa2::Tile tile =
+      fa2::TileFor(static_cast<int>(node->src[0]->ne[0]), cc, ggml_cuda_info().devices[device].nsm,
+                   static_cast<int>(node->src[0]->ne[1]), static_cast<int>(node->src[0]->ne[2]),
+                   node->src[3] != nullptr);
   if (tile.block_m == 0 || node->src[1]->ne[1] % tile.block_n != 0) {
     return detail::Rejected("no FA2 prefill tile for this head size and device");
   }
@@ -219,8 +222,8 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     args.heads = static_cast<int>(q->ne[2]);
     args.kv_heads = static_cast<int>(k->ne[2]);
     args.scale = detail::ParamF32(node, 0);
-    const bool queued =
-        fa2::Launch(args, static_cast<int>(q->ne[0]), Capability(context.device), context.stream());
+    const bool queued = fa2::Launch(args, static_cast<int>(q->ne[0]), Capability(context.device),
+                                    ggml_cuda_info().devices[context.device].nsm, context.stream());
     GGML_ASSERT(queued);
     CUDA_CHECK(cudaGetLastError());
   });

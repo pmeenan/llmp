@@ -2005,6 +2005,25 @@ bandwidth-bound and small beside D128/D256 compute, so dense full-attention mode
 Plans with selected-source calls bind those calls below the region; lane, prologue and
 cross-segment steps keep their own. [m35-xm2c](experiments/m35-xm2c/README.md).
 
+### FA2 D256: two blocks a multiprocessor and a ballot tile search — 2026-11-20 (XM2d)
+
+At D256 the port ran FA2's 64 x 64 tile, one 64 KiB block a multiprocessor, at 76-82 TFLOP/s on
+GB10 against vLLM's FA2 at 88. Dropping the F32 Q reads or the output writes (diagnostic arms)
+gave +20-22% on Gemma's local layers: the blocks run in lockstep, so those transfers serialize
+with the products. FA2's own `Is_Q_in_regs` + `Share_Q_K_smem` traits at 64 x 32 (32 KiB,
+`__launch_bounds__(128, 2)`) put two blocks on a multiprocessor so one block's transfers overlap
+the other's products. It runs only on masked nodes whose grid holds more 64-row tiles than the
+device has multiprocessors (unmasked, 1,024 rows measured 1.01x on GB10): with fewer, the narrower tile's extra steps cost 0.95x on sm_86. That tile also
+finds each query tile's visible key tiles by warp ballot, one load per 32 classes, instead of one
+dependent load per hidden tile above a causal diagonal or below a window. On D64, D128 and D256's
+64 x 64 tile the ballot measured 0.98-0.995x, so those kernels stay PTX-identical to main.
+Operator (median ratio against main, 3 alternated runs): GB10 1.03-1.37x (Gemma local 8K 1.32-1.37x,
+Qwen3.8-27B 1.06-1.15x, GLM MLA 1.07x); sm_86 1.04-1.21x. Limits: ptxas is fragile on the
+two-block tile: without the minimum-blocks bound its masked instance spilled 6 KB. Check
+`-Xptxas -v` after any edit. Mask prefetch to registers is off for Q-in-registers tiles.
+End to end at 8K (n=9): Gemma 4 26B-A4B 1.002x, Qwen3.8-27B 1.003x, Gemma 4 31B 1.001x, a paper
+cut: attention is a small share of these prefills. [m35-xm2d](experiments/m35-xm2d/README.md).
+
 ### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
 
 `attention.gdn`'s `state_encoding = "f16"` (per-alias `recurrent_state_encoding`) stores the

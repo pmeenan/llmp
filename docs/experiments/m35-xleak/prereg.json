@@ -1,0 +1,43 @@
+{
+  "slice": "XLEAK",
+  "written": "2026-11-20, before any timed run",
+  "question": "Does filling a device-verified sampled unit's verify to the verify width (Llm::FillsVerifyFor) slow decode or prefill of any cell?",
+  "kind": "correctness fix (AGENTS.md rule 11): the cost gate is the coarse D-085 band, not a speed-only 1.05x win",
+  "arms": {
+    "old": "refbuild of main eb270379 (spark-native llmp-runtime)",
+    "new": "this tree on eb270379 (spark-native llmp-runtime)"
+  },
+  "protocol": "tools/speed_gate.py run --sample 1 --cells 1,2,4 (every request samples at temperature 1, seed 1 + prompt index, so the device-verify SampSpec path runs); families' default v1 configuration both arms; gemma3 has two slots so its cells are 1,2; one primed session per model on spark under spark-job --gpu, runs ordered old,new,new,old,old,new (3 per arm); page cache dropped for the artifact before each server start (RE-057)",
+  "models": [
+    "gemma26",
+    "llama32 (Q8_0)",
+    "qwen25 (qwen2-fp16)",
+    "gemma3"
+  ],
+  "metrics": [
+    "decode_tok_s",
+    "prefill_s",
+    "wall_tok_s"
+  ],
+  "statistic": "per cell and metric, ratio of the three-run means, slowdown positive = new slower",
+  "bounds": {
+    "pass": "every cell and metric slowdown <= 1.10x (D-085)",
+    "note": "a slowdown above 1.05x and up to 1.10x is recorded, not a failure",
+    "different_tokens": "sampled arms may generate different token totals; if a wall_tok_s cell differs only because totals differ, judge it in wall seconds (HDraft-b precedent) and say so"
+  },
+  "decision_tree": {
+    "all_within_bound": "land the fill; record the table",
+    "a_cell_above_1.10x": "rerun that model with 3 more runs per arm; if it holds, report the cell with numbers and do not land without the orchestrator's ruling",
+    "llama32_beyond_8192_past": "HDraft-b's rule 3 (full fill within 8,192 past positions, next power of two beyond) is unchanged by this fix; speed_gate's 8K-class prompts keep every cell within 8,192 past, so one extra llama32 cell set at a 32,768 context with prompts of about 24K tokens (C1,C2,C4, 3 runs per arm) checks the bit_ceil side"
+  },
+  "amendment_after_first_gate": "Written after the full-fill arm's gate (spark-b, 3 runs per arm): the decode-window metric of all-sampled C2 cells was 1.04-1.21x slower (gemma26 C2 1.208, llama32 C2 1.160, qwen25 C4 1.104, gemma3 C2 1.041) while wall_tok_s stayed within 1.039 (AGENTS.md rule 11, owner 2026-11-16: judge a decode-window failure on whole-run wall throughput). A variant fills a sampled unit only when a greedy unit shares the wave (the case the fill exists for); its bound and cells are the original's. Both arms are recorded in README.md.",
+  "addendum_mixed_wave": {
+    "written": "2026-11-20, before any mixed-wave timed run",
+    "question": "Does the fill slow a wave that holds a greedy and a device-sampled unit (the case the fill runs in)? The first gate used --sample 1 everywhere, so it never ran.",
+    "protocol": "tools/speed_gate.py run --sample 1 --sample-mix --cells 2,4 (odd-indexed request of a cell samples at temperature 1, seed 1 + prompt index; the others are greedy: C2 one of each, C4 two of each); models gemma26 and llama32; old = refbuild of main eb270379, new = this tree, both spark-native on spark-b; 3 runs per arm ordered old,new,new,old,old,new under spark-job --gpu; page cache dropped before each start",
+    "bounds": {
+      "pass": "every cell slowdown <= 1.10x on decode_tok_s (D-085)",
+      "if_decode_fails": "judge on wall_tok_s per AGENTS.md rule 11 (owner 2026-11-16); if both fail, report and do not narrow further"
+    }
+  }
+}

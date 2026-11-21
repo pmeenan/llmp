@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# name D DV HQ HKV ROWS CELLS WINDOW SINKS (benchmarks/prefill_attention_bench.cc; XM2's served shapes)
+d256r4-1k       256 256 16 4 1024 3072 0 0
+d256r2-256      256 256 16 8 256 2304 0 0

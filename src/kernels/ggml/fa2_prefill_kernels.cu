@@ -136,6 +136,34 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// The visible key tiles of one query tile's row of classes lie in
+// [x, y] (y -1: none). A warp reads 32 classes a load and a ballot takes the
+// highest (then the lowest) visible one, so a run of hidden tiles above a
+// causal diagonal or below a window costs one load per 32 tiles rather than
+// one dependent load each. Out of line: inlined, it tipped ptxas into
+// spilling the D256 kernel's accumulators. Every thread of a warp calls it.
+__device__ __noinline__ int2 VisibleRange(const std::uint32_t* __restrict__ cls, int n_blocks) {
+  const int lane = static_cast<int>(threadIdx.x % 32);
+  const auto visible = [&](int i) { return (cls[i] & 0xFFU) != kHidden; };
+  int hi = -1;
+  for (int base = n_blocks - 1; base >= 0; base -= 32) {
+    const unsigned seen = __ballot_sync(0xFFFFFFFFU, base - lane >= 0 && visible(base - lane));
+    if (seen != 0U) {
+      hi = base - (__ffs(static_cast<int>(seen)) - 1);
+      break;
+    }
+  }
+  int lo = 0;
+  for (int base = 0; base <= hi; base += 32) {
+    const unsigned seen = __ballot_sync(0xFFFFFFFFU, base + lane <= hi && visible(base + lane));
+    if (seen != 0U) {
+      lo = base + __ffs(static_cast<int>(seen)) - 1;
+      break;
+    }
+  }
+  return make_int2(lo, hi);
+}
+
 // Shared memory a multiprocessor holds on the devices the bands cover (sm_86
 // and GB10's sm_121: 100 KiB, 1 KiB of it reserved a resident block). Another
 // device entering the bands should query cudaDevAttrMaxSharedMemoryPerMultiprocessor.
@@ -163,7 +191,8 @@ constexpr int SmemBytes() {
 // kMasked false: a node without a mask (every cell visible), its instance
 // free of the mask paths' code and live values.
 template <typename KT, bool kMasked>
-__global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__ Args p) {
+__global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
+    Forward(const __grid_constant__ Args p) {
   using Element = typename KT::Element;
   constexpr int kBlockM = KT::kBlockM;
   constexpr int kBlockN = KT::kBlockN;
@@ -183,6 +212,30 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
                                  : nullptr;
   const auto klass = [&](int n) { return cls != nullptr ? cls[n] & 0xFFU : kOpen; };
   const auto hidden = [&](int n) { return klass(n) == kHidden; };
+  // The key tiles any row of this query tile sees lie in [n_min, n]; the
+  // loop's own search (for hidden tiles between) stops at n_min. Only the
+  // two-block D256 tile searches so: on the others the ballot measured
+  // 0.98-0.995x of the serial search (D64 and D128 on GB10, D256's 64 x 64 on
+  // sm_86; docs/experiments/m35-xm2d), so they keep main's code unchanged.
+  // (A runtime zero bound, even a constant one, moved ptxas's D128 register
+  // allocation: the others compare against a literal.)
+  constexpr bool kRange = KT::Is_Q_in_regs;
+  int n = n_blocks - 1;
+  int n_min = 0;
+  const auto lowest = [&] {
+    if constexpr (kRange) {
+      return n_min;
+    } else {
+      return 0;
+    }
+  };
+  if constexpr (kRange) {
+    if (cls != nullptr) {
+      const int2 range = VisibleRange(cls, n_blocks);
+      n = range.y;
+      n_min = range.x;
+    }
+  }
 
   float* o = p.o + bidh * p.o_head;
   const int row0 = m_block * kBlockM;
@@ -194,8 +247,9 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
   Tensor taccOcO = thr_mma.partition_C(caccO);
   clear(acc_o);
 
-  int n = n_blocks - 1;
-  while (n >= 0 && hidden(n)) --n;
+  if constexpr (!kRange) {
+    while (n >= 0 && hidden(n)) --n;
+  }
   if (n < 0) {  // every cell hidden from every row of the tile: zeros (patch 0007's convention)
 #pragma unroll
     for (int i = 0; i < size(acc_o); ++i) {
@@ -207,7 +261,9 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
 
   Tensor sQ =
       make_tensor(make_smem_ptr(reinterpret_cast<Element*>(smem_)), typename KT::SmemLayoutQ{});
-  Tensor sK = make_tensor(sQ.data() + size(sQ), typename KT::SmemLayoutKV{});
+  // Share_Q_K_smem: Q moves to registers before the first K copy overwrites it.
+  Tensor sK =
+      make_tensor(sQ.data() + (KT::Share_Q_K_smem ? 0 : size(sQ)), typename KT::SmemLayoutKV{});
   Tensor sV = make_tensor(sK.data() + size(sK), typename KT::SmemLayoutKV{});
   Tensor sVt = make_tensor(sV.data(), typename KT::SmemLayoutVtransposed{});
   Tensor sVtNoSwizzle = make_tensor(sV.data().get(), typename KT::SmemLayoutVtransposedNoSwizzle{});
@@ -273,10 +329,13 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
       }
     }
   };
-  FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
-      gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
-  stage_mask(n);
-  cute::cp_async_fence();
+  const auto copy_first_k = [&] {
+    FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
+        gmem_tiled_copy_QKV, tKgK(_, _, _, n), tKsK, tKVcKV, tKVpKV);
+    stage_mask(n);
+    cute::cp_async_fence();
+  };
+  if constexpr (!KT::Share_Q_K_smem) copy_first_k();
 
   // Q: F32 rows rounded to F16 into the swizzled tile; rows past the end are zero.
   // Converted while the first K tile (and its mask) copies in.
@@ -302,6 +361,13 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
       *reinterpret_cast<uint4*>(&sQ(m, d)) = *reinterpret_cast<const uint4*>(packed);
     }
   }
+  if constexpr (KT::Is_Q_in_regs) {
+    __syncthreads();
+    Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
+    cute::copy(smem_tiled_copy_Q, tSsQ, tSrQ_copy_view);
+    __syncthreads();
+  }
+  if constexpr (KT::Share_Q_K_smem) copy_first_k();
 
   FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
   const float inv_scale = 1.0f / p.scale;
@@ -323,7 +389,7 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
     // The next visible tile and this one's class, read before the product so the
     // loads' latency hides behind it rather than stalling the next K copy.
     int next = n - 1;
-    while (next >= 0 && hidden(next)) --next;
+    while (next >= lowest() && hidden(next)) --next;
     const std::uint32_t entry = kEdge && cls != nullptr ? cls[n] : kOpen;
     const bool mixed = kEdge && (entry & 0xFFU) == kMixed;
     const bool band = kEdge && (entry & 0xFFU) == kBand;
@@ -332,7 +398,8 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
     // otherwise from global memory, into registers before the product on
     // 64-row tiles (16 a thread) so their latency hides behind it, after it
     // on 128-row ones (whose 32 or 64 would spill).
-    constexpr bool kPrefetch = !kMaskSmem && decltype(size(acc_s))::value <= 32;
+    constexpr bool kPrefetch =
+        !kMaskSmem && !KT::Is_Q_in_regs && decltype(size(acc_s))::value <= 32;
     [[maybe_unused]] const half* tile = mask + n * kBlockN;
     const auto bias_at = [&](int i) {
       const int r = get<0>(taccScS(i));
@@ -352,9 +419,9 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
       }
     }
 
-    FLASH_NAMESPACE::gemm</*A_in_regs=*/false>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma,
-                                               smem_tiled_copy_Q, smem_tiled_copy_K,
-                                               smem_thr_copy_Q, smem_thr_copy_K);
+    FLASH_NAMESPACE::gemm</*A_in_regs=*/KT::Is_Q_in_regs>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma,
+                                                          smem_tiled_copy_Q, smem_tiled_copy_K,
+                                                          smem_thr_copy_Q, smem_thr_copy_K);
     if (band) {  // visible exactly where lo <= column - row <= hi (the mask's zeros)
       // FA2's local mask over the tile's own coordinates: as many key as query
       // positions (no offset), the window lo below and hi above the diagonal.
@@ -382,7 +449,7 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
 
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
-    if (next >= 0) {
+    if (next >= lowest()) {
       FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
           gmem_tiled_copy_QKV, tKgK(_, _, _, next), tKsK, tKVcKV, tKVpKV);
       stage_mask(next);
@@ -411,7 +478,7 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
     return next;
   };
   n = step(cute::true_type{});
-  while (n >= 0) {
+  while (n >= lowest()) {
     n = klass(n) == kOpen ? step(cute::false_type{}) : step(cute::true_type{});
   }
 
@@ -449,13 +516,21 @@ __global__ void __launch_bounds__(KT::kNThreads) Forward(const __grid_constant__
 // FA2's forward tiles (flash_fwd_launch_template.h run_mha_fwd_hdim*): sm8x
 // (8.6, 8.9) takes its square 64 x 64 causal tile at 96 and 128; elsewhere 128 x 64.
 // At 256 the 128-row tile needs 128 KiB of shared memory, more than these
-// devices' 99 KiB: 64 x 64 (its own fallback).
+// devices' 99 KiB: 64 x 64 (its own fallback), one block a multiprocessor.
+// XM2d: a masked grid of more 64-row tiles than multiprocessors (Wide) takes 64 x 32 with Q
+// in registers and K over Q's shared memory (FA2's Share_Q_K_smem traits):
+// 32 KiB a block, two a multiprocessor, so one block's F32 Q reads and output
+// writes overlap the other's products; it alone also finds its visible key
+// tiles by ballot (VisibleRange). 1.03-1.37x on GB10, 1.04-1.21x on sm_86
+// (docs/experiments/m35-xm2d); with fewer tiles than multiprocessors the extra
+// steps of the narrower tile cost more (0.95x on sm_86), so 64 x 64 stays.
 using K64 = Flash_fwd_kernel_traits<64, 128, 128, 4, false, false, cutlass::half_t>;
 using K96 = Flash_fwd_kernel_traits<96, 128, 64, 4, false, false, cutlass::half_t>;
 using K96s = Flash_fwd_kernel_traits<96, 64, 64, 4, false, false, cutlass::half_t>;
 using K128 = Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::half_t>;
 using K128s = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::half_t>;
 using K256 = Flash_fwd_kernel_traits<256, 64, 64, 4, false, false, cutlass::half_t>;
+using K256w = Flash_fwd_kernel_traits<256, 64, 32, 4, true, true, cutlass::half_t>;
 
 bool Sm8x(int cc) { return cc > 80 && cc < 90; }
 
@@ -495,8 +570,15 @@ void Queue(const Args& args, cudaStream_t stream) {
   }
 }
 
+// D256's two-block tile: a masked node (prompt attention) whose grid holds
+// more 64-row tiles than the device has multiprocessors. Unmasked it measured
+// 1.01x at 1,024 rows on GB10 (overlapping), so those keep 64 x 64.
+bool Wide(int d, int sms, int rows, int heads, bool masked) {
+  return d == 256 && masked && static_cast<std::int64_t>((rows + 63) / 64) * heads > sms;
+}
+
 template <typename F>
-bool Dispatch(int d, int cc, F&& f) {
+bool Dispatch(int d, int cc, bool wide, F&& f) {
   switch (d) {
     case 64:
       f.template operator()<K64>();
@@ -508,7 +590,7 @@ bool Dispatch(int d, int cc, F&& f) {
       Sm8x(cc) ? f.template operator()<K128s>() : f.template operator()<K128>();
       return true;
     case 256:
-      f.template operator()<K256>();
+      wide ? f.template operator()<K256w>() : f.template operator()<K256>();
       return true;
     default:
       return false;
@@ -520,10 +602,11 @@ bool Dispatch(int d, int cc, F&& f) {
 
 namespace llmp::kernels::ggml::fa2 {
 
-Tile TileFor(int d, int cc) {
+Tile TileFor(int d, int cc, int sms, int rows, int heads, bool masked) {
   Tile tile;
   if (cc < 80) return tile;
-  llmp_fa2::Dispatch(d, cc, [&]<typename KT>() { tile = llmp_fa2::TileOf<KT>(); });
+  llmp_fa2::Dispatch(d, cc, llmp_fa2::Wide(d, sms, rows, heads, masked),
+                     [&]<typename KT>() { tile = llmp_fa2::TileOf<KT>(); });
   return tile;
 }
 
@@ -536,13 +619,20 @@ std::size_t TileClassBytes(const Tile& tile, int rows, int cells) {
 bool Prepare(int d, int cc) {
   bool ok = false;
   if (cc < 80) return false;
-  llmp_fa2::Dispatch(d, cc, [&]<typename KT>() { ok = llmp_fa2::Raise<KT>(); });
+  ok = true;  // both of D256's tiles (the others dispatch one tile twice)
+  for (const bool wide : {false, true}) {
+    bool raised = false;
+    llmp_fa2::Dispatch(d, cc, wide, [&]<typename KT>() { raised = llmp_fa2::Raise<KT>(); });
+    ok = ok && raised;
+  }
   return ok;
 }
 
-bool Launch(const Args& args, int d, int cc, cudaStream_t stream) {
+bool Launch(const Args& args, int d, int cc, int sms, cudaStream_t stream) {
   if (cc < 80) return false;
-  return llmp_fa2::Dispatch(d, cc, [&]<typename KT>() { llmp_fa2::Queue<KT>(args, stream); });
+  return llmp_fa2::Dispatch(d, cc,
+                            llmp_fa2::Wide(d, sms, args.rows, args.heads, args.mask != nullptr),
+                            [&]<typename KT>() { llmp_fa2::Queue<KT>(args, stream); });
 }
 
 }  // namespace llmp::kernels::ggml::fa2

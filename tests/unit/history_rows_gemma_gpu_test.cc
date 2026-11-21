@@ -15,15 +15,23 @@
 // clock and the exact invariants below would not be at a fixed composition
 // (RE-080). In draft-verify waves the sampled peer may also speculate on its
 // own history copies (SampSpec-1; Gemma 4's peers do), so its verify rows
-// follow its content; the owner's rows are held bit-identical across that
-// too, as they were before. Then:
-// - content independence: the greedy owner's tokens and every logits row are
+// follow its content, and so does each wave's kind: a wave where either unit
+// proposes is a verify, and the other unit rides it with its anchor alone
+// (`RunPreparedGenerationWave`). Plan forms are keyed by a wave's total rows
+// and engine GEMMs are not batch-invariant (plan.md I2), so the owner's
+// arithmetic follows the wave's kind and composition, a composition channel,
+// not a leak (RE-087; owner ruling 2026-11-20). What is claimed, and held:
+// - content independence at a fixed wave kind and composition: while every
+//   wave so far had the same rows from each unit (each unit's drafts, so
+//   verify or plain), the greedy owner's tokens and logits rows are
 //   bit-identical when the peer's prompt content and seed change at the same
-//   length;
-// - reproducibility: the same pair run again gives bit-identical tokens and
-//   rows for both owners;
+//   length; after the first wave whose composition differs, nothing is
+//   claimed (plain waves never differ, so there it is the whole output);
+// - reproducibility: the same pair run again gives the same waves and
+//   bit-identical tokens and rows for both owners;
 // both with the rows kept (the host-choice path) and, for the tokens, with
-// none kept (the device-verify path the chat route serves).
+// none kept (the device-verify path the chat route serves). Full invariance
+// across compositions is I2's per-alias batch-invariant mode, off by default.
 //
 // The token IDs are slice VQ's (docs/experiments/m35-vq-verify-equivalence,
 // golden/batch_sensitivity.json: docs/vision.md by Gemma 3's GGUF tokenizer;
@@ -68,7 +76,22 @@ struct Owners {
   std::array<std::vector<std::int32_t>, 2> tokens;
   std::array<std::vector<std::vector<float>>, 2> rows;
   std::uint64_t drafted = 0, accepted = 0, peer_drafted = 0;
+  // Each wave's composition: the rows each unit drafted in it (a wave where
+  // either drafted is a verify), and the owner's tokens after it.
+  std::vector<std::array<std::uint64_t, 2>> waves;
+  std::vector<std::size_t> owner_tokens;
 };
+
+// The greedy owner's tokens committed before the first wave whose
+// composition differs between `a` and `b` (all of them when none differs):
+// the span content independence is claimed over.
+std::size_t SameCompositionTokens(const Owners& a, const Owners& b) {
+  const std::size_t n = std::min(a.waves.size(), b.waves.size());
+  std::size_t w = 0;
+  while (w < n && a.waves[w] == b.waves[w]) ++w;
+  if (w == a.waves.size() && w == b.waves.size()) return a.tokens[0].size();
+  return w == 0 ? 1 : std::min(a.owner_tokens[w - 1], b.owner_tokens[w - 1]);
+}
 
 bool SameRows(const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b) {
   if (a.size() != b.size()) return false;
@@ -204,7 +227,10 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
         return std::unexpected("the sampled peer ended before the greedy owner");
       std::array<rt::Llm::GenerationSession*, 2> work{sessions.generation[0].get(),
                                                       sessions.generation[1].get()};
+      const std::array<std::uint64_t, 2> before{output[0].drafted, output[1].drafted};
       if (auto r = model->RunGenerationWave(work); !r) return r;
+      out.waves.push_back({output[0].drafted - before[0], output[1].drafted - before[1]});
+      out.owner_tokens.push_back(output[0].tokens.size());
     }
     sessions.generation[1]->Cancel();
     for (std::uint32_t id = 0; id < 2; ++id) {
@@ -247,10 +273,22 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
       }
       // The peer differed in content.
       EXPECT_NE(a.tokens[1], b.tokens[1]);
-      // Content independence at a fixed composition.
-      EXPECT_EQ(a.tokens[0], b.tokens[0]);
-      EXPECT_TRUE(SameRows(a.rows[0], b.rows[0]));
+      // Content independence at a fixed wave kind and composition: the owner's
+      // output up to the first wave whose composition differs (the prefill's
+      // token at least; plain waves never differ, so all of it).
+      const std::size_t same = SameCompositionTokens(a, b);
+      if (!speculative) EXPECT_EQ(same, a.tokens[0].size());
+      ASSERT_GE(same, 1U);
+      ASSERT_LE(same, std::min(a.tokens[0].size(), b.tokens[0].size()));
+      const auto prefix = [same](const auto& v) {
+        return std::vector(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(same));
+      };
+      EXPECT_EQ(prefix(a.tokens[0]), prefix(b.tokens[0]));
+      if (rows) EXPECT_TRUE(SameRows(prefix(a.rows[0]), prefix(b.rows[0])));
+      RecordProperty(rows ? "same_composition_rows" : "same_composition_tokens",
+                     static_cast<int>(same));
       // Bit-reproducible at a fixed composition, for both owners.
+      EXPECT_EQ(a.waves, again.waves);
       EXPECT_EQ(a.tokens[0], again.tokens[0]);
       EXPECT_EQ(a.tokens[1], again.tokens[1]);
       EXPECT_TRUE(SameRows(a.rows[0], again.rows[0]));

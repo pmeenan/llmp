@@ -46,6 +46,42 @@ gpt-oss BF16, Gemma 4, Llama 4) most likely only predate NV4P-GLIM; a re-import 
 [NORMW-2](experiments/m35-normw-2/README.md#why-the-other-candidates-did-not-change),
 [NORMW-3](experiments/m35-normw-3/README.md).
 
+## RE-087: A peer's speculation changes the owner's wave kind, so a greedy owner's tokens can follow its peer's content at a near-tie: a composition channel, not a leak  (2026-11-20, status: wontfix (owner ruling: I2-class), slices XM2d, XLEAK, MOELEAK)
+
+Spark (GB10), XM2d tree on `add026bc`, `HistoryRowsGemmaGpu.AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma26`
+(Gemma 4 26B-A4B, `wave_form = "speculative"`, "tokens only"). Observed: the greedy owner's tokens
+differed when only the sampled peer's prompt content and seed changed; main passed, and so did this
+tree with `LLMP_DIAGNOSTIC_FA2_PREFILL=off`. XM2d's `K256w` tile rounds the owner's 750-row prompt
+attention differently from the 64 x 64 tile (NMSE 2-8e-10), which moved the trajectory onto a
+0.18-logit top-2 gap at step 44 that flipped.
+
+Cause (slice MOELEAK, a scratch repro test that hashed every op's owner rows): at a fixed wave the
+owner is byte-identical across peer content, all 1,058 op hashes including `mul_mat_id.mmq`, on
+Gemma 4 26B and gpt-oss-120b, also across the peer's prompt length (cell tiles 64-512), and with a
+device-greedy owner beside a device-sampled peer (the chat route's device-verify wave). What differs
+is the wave's kind: a drafterless wave is a verify when any unit's history proposes, and
+`Llm::RunPreparedGenerationWave` (`src/runtime/llm_execution.cc`) then promotes the non-proposing units into it with
+their anchor alone. So the owner's step at position 771 ran as row 0 of a 16-row verify (filled
+8 + 8) in one run and as a plain 2-row decode in the other. Plan forms are keyed by a wave's total
+rows and engine GEMMs are not batch-invariant (plan.md I2), so the forms round differently: logits
+differ by up to 0.179. The dense Gemmas share the dependence without a near-tie; llama.cpp and vLLM
+are not invariant to batch composition either.
+
+Ruling (owner, 2026-11-20, option 1; with the 2026-11-13 ruling that timing and composition channels
+are fine and content extraction is not): this is I2-class composition dependence, not a leak. The
+test now claims what the project rule claims: an owner's output is bit-identical across peer
+content at a fixed wave kind and composition. It records each wave's per-unit drafts and compares
+the owner's tokens and rows only up to the first wave whose composition differs (all of them in
+plain waves); reproducibility still requires the same waves and bit-identical output. Full
+invariance stays I2's per-alias batch-invariant mode, off by default.
+
+Not taken (slice XLEAK, [report](experiments/m35-xleak/README.md)): filling a device-sampled unit's
+verify to the verify width beside a greedy unit (`Llm::FillsVerifyFor`) fixed only one composition
+key, cost llama32 C2 decode 1.38x (wall 1.13x) in mixed greedy and sampled waves, and did not close
+this case, since it never made a plain step a verify. Lesson: a divergence that follows only a
+peer's content is a composition key first; compare the wave kinds and rows of the two runs before
+hunting a data path.
+
 ## RE-086: A re-import A/B also compares every other encoding the importer changed since the old import: Muse's "W8A8 decode cost" was 209 per-step BF16 norm converts  (2026-11-20, status: fixed, slice NV4P-GLIM)
 
 NV4P-GLIM's first gate blamed a 0.4% C2 decode loss on the W8A8 declaration (the opt-out arm

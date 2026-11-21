@@ -486,7 +486,7 @@ norm scales) is not gated here. `tests/unit/ggml_lower_qwen38_test.cc`
   (`kGdnChunkGateRows`, `kGdnGateProductsRows`), so a request's arithmetic
   (rounding of the sum of squares and the products) depends on what else is
   in the wave. That is reproducible at a fixed composition; composition
-  dependence in general is slice XLEAK's (see Open).
+  dependence in general is I2-class, not a leak (owner, 2026-11-20; RE-087).
 
 ## Open
 
@@ -503,9 +503,10 @@ norm scales) is not gated here. `tests/unit/ggml_lower_qwen38_test.cc`
   memory the pairs already use.
 - **Composition dependence.** gdn_chunk_gate and gdn_gate_products select on
   the wave's total rows, so a request's arithmetic varies with wave
-  composition (reproducible at a fixed one). Slice XLEAK is fixing
-  composition dependence in general (slice XLEAK; not in docs/plan.md yet); revisit these two
-  selections when it lands.
+  composition (reproducible at a fixed one). By the owner's 2026-11-20 ruling
+  (RE-087) that is I2-class composition dependence, not a leak; slice XLEAK's
+  general fix was not taken. Revisit these two selections with plan.md I2's
+  batch-invariant mode.
 - **BF16 gate products** (FP8 checkpoints) are declined (part 4's FP8
   depth |PPL delta| cell): a new prereg that takes main's own chunk arms
   (chunks 64, 512, 2,048, 4,096, repeated) as the variance, then a

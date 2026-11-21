@@ -224,6 +224,10 @@ class Family:
     # logits to the host and the runtime pays its host outputs (G3; the chat
     # route takes no logprobs); both arms of a comparison must ask the same.
     sample_seed: int | None = None
+    # With `run --sample SEED --sample-mix`, only the odd-indexed request of a
+    # cell samples (a mixed greedy and sampled wave: C2 one of each, C4 two of
+    # each); the rest stay greedy.
+    sample_mix: bool = False
 
 
 # The v1 imports of every family (the `artifacts` store, D-118), by
@@ -885,7 +889,7 @@ def run_cell(port: int, family: Family, corpus: str, first: int, width: int) -> 
                 "temperature": 0, "max_tokens": family.max_tokens,
                 "messages": [{"role": "user",
                               "content": prompt(corpus, first + i, family.prompt_chars)}]}
-        if family.sample_seed is not None:
+        if family.sample_seed is not None and (not family.sample_mix or i % 2 == 1):
             body.update(temperature=1, seed=family.sample_seed + first + i)
         results[i] = stream_chat(port, body, barrier)
 
@@ -1016,7 +1020,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "sample", None) is not None:
         if family.kind != "llm":
             raise SystemExit("--sample takes an LLM family")
-        family = dataclasses.replace(family, sample_seed=args.sample)
+        family = dataclasses.replace(family, sample_seed=args.sample,
+                                     sample_mix=bool(getattr(args, "sample_mix", False)))
+    elif getattr(args, "sample_mix", False):
+        raise SystemExit("--sample-mix needs --sample")
     pixels_pin = image_pixels_pin(family, args.label, args.image_pixels_sha256)
     out = pathlib.Path(args.out).resolve()
     share = pathlib.Path(args.share).expanduser().resolve()
@@ -1045,7 +1052,7 @@ def cmd_run(args: argparse.Namespace) -> int:
               "config_template": template,
               "config_sha256": hashlib.sha256(template.encode()).hexdigest(),
               "runtime_env": runtime_env,
-              "sample_seed": family.sample_seed,
+              "sample_seed": family.sample_seed, "sample_mix": family.sample_mix,
               "image_pixels_sha256": pixels_pin,
               "family_spec": dataclasses.asdict(family), "facts": host_facts(), "error": None}
     began = time.monotonic()
@@ -1203,7 +1210,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
                 + (f" --image-pixels-sha256 {pins[label]}" if given[label] is not None else "")
                 + "".join(f" --runtime-env {k}={v}" for k, v in env.items())
                 + (f" --sample {args.sample}" if getattr(args, "sample", None) is not None
-                   else ""))
+                   else "")
+                + (" --sample-mix" if getattr(args, "sample_mix", False) else ""))
 
     texts = []
     for mine in sessions:
@@ -1763,6 +1771,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--sample", type=int, metavar="SEED",
                            help="every request samples with SEED plus its prompt's index, "
                            "so the runtime returns logits to the host")
+            p.add_argument("--sample-mix", action="store_true",
+                           help="with --sample, only each cell's odd-indexed request samples "
+                           "(a mixed greedy and sampled wave)")
             p.add_argument("--keep-data", action="store_true")
     p = sub.add_parser("plan")
     p.add_argument("--family", required=True, choices=sorted(FAMILIES))
@@ -1784,6 +1795,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--first", type=int, default=1)
     p.add_argument("--sample", type=int, metavar="SEED",
                    help="both arms' requests sample with SEED plus the prompt's index")
+    p.add_argument("--sample-mix", action="store_true",
+                   help="with --sample, only each cell's odd-indexed request samples")
     p.add_argument("--job-runs", type=int,
                    help="measured runs a job (session) at most, each job after its priming run")
     p.add_argument("--steps", help="write each job's steps to PREFIX-NN.steps")

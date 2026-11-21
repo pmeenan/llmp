@@ -52,7 +52,11 @@ struct Tile {
   int threads = 0;
   std::size_t shared_bytes = 0;
 };
-Tile TileFor(int d, int cc);
+// The tile for head size `d` on a device of capability `cc` with `sms`
+// multiprocessors, for `rows` query rows of `heads` heads, `masked` when the
+// node has a mask (masked D256 picks its tile by how many 64-row tiles the grid
+// holds against `sms`).
+Tile TileFor(int d, int cc, int sms, int rows, int heads, bool masked);
 
 // Scratch the mask classification needs (one word a tile pair).
 std::size_t TileClassBytes(const Tile& tile, int rows, int cells);
@@ -60,9 +64,10 @@ std::size_t TileClassBytes(const Tile& tile, int rows, int cells);
 // Raises the kernel's dynamic shared memory limit on the current device.
 bool Prepare(int d, int cc);
 
-// Queues the classification (with a mask) and the attention on `stream`.
-// Returns false (queueing nothing) for a head size or device with no tile.
-bool Launch(const Args& args, int d, int cc, cudaStream_t stream);
+// Queues the classification (with a mask) and the attention on `stream`, at
+// TileFor(d, cc, sms, args.rows, args.heads, args.mask != nullptr). Returns false (queueing
+// nothing) for a head size or device with no tile.
+bool Launch(const Args& args, int d, int cc, int sms, cudaStream_t stream);
 
 }  // namespace llmp::kernels::ggml::fa2
 

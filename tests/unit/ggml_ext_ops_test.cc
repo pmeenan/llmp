@@ -60,6 +60,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "kernels/ggml/executor.h"
+#include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
@@ -3622,7 +3623,7 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
     Mask mask;
     bool sinks;
   };
-  const std::array<Case, 18> cases = {{
+  const std::array<Case, 25> cases = {{
       {64, 8, 1, 300, 640, Mask::kChunked, false},
       {128, 8, 2, 300, 640, Mask::kChunked, true},
       {256, 6, 1, 200, 512, Mask::kChunked, false},
@@ -3643,12 +3644,47 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
       {256, 4, 2, 150, 512, Mask::kCausal, false},
       {256, 6, 1, 90, 384, Mask::kBlock, true},
       {256, 4, 4, 65, 256, Mask::kWindow, false},
+      // XM2d (from kFirstWide): D256 with more 64-row tiles than multiprocessors (88 or 96
+      // here, against GB10's 48 and the RTX 3080 Ti's 80) takes the two-block 64 x 32 tile
+      // with Q in registers and the ballot search; with fewer, 64 x 64 (the cases above).
+      // More than 32 hidden key tiles above a query tile's last visible one (a first chunk's
+      // causal mask over 44 key tiles) and below its first (a window at the end of 4,096
+      // cells): the ballot's scans cross a 32-tile boundary on both sides. Then hidden key
+      // tiles between the first and last visible (kGap), query tiles with nothing visible
+      // (kHiddenTile: the zero exit) and finite biases read without the mask prefetch
+      // (kBlock). Cells stay whole 128-cell tiles (CheckFlashAttnFa2).
+      {256, 4, 2, 1408, 1408, Mask::kCausal, false},
+      {256, 16, 4, 384, 4096, Mask::kWindow, true},
+      {256, 16, 2, 384, 1024, Mask::kCausal, false},
+      {256, 16, 4, 384, 1024, Mask::kChunked, true},
+      {256, 16, 2, 384, 768, Mask::kGap, false},
+      {256, 16, 4, 384, 512, Mask::kHiddenTile, true},
+      {256, 16, 2, 384, 768, Mask::kBlock, true},
   }};
+  constexpr std::size_t kFirstWide = 18;
+  int sms = 0, major = 0, minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
   const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
   constexpr std::int64_t kWindow = 160;
-  for (const Case t : cases) {
+  for (std::size_t index = 0; index < cases.size(); ++index) {
+    const Case t = cases[index];
     SCOPED_TRACE(std::format("D{} heads {}/{} rows {} cells {} mask {} sinks {}", t.head, t.heads,
                              t.kv_heads, t.rows, t.cells, static_cast<int>(t.mask), t.sinks));
+    if (index >= kFirstWide) {
+      // The cases exist for the 64 x 32 tile: on a device with too many
+      // multiprocessors for it they would test 64 x 64 again, so they are skipped.
+      const int block_n =
+          kg::fa2::TileFor(static_cast<int>(t.head), (10 * major) + minor, sms,
+                           static_cast<int>(t.rows), static_cast<int>(t.heads), true)
+              .block_n;
+      if (sms > 80) {
+        if (block_n != 32) continue;
+      } else {
+        ASSERT_EQ(block_n, 32);
+      }
+    }
     const std::int64_t d = t.head;
     const std::int64_t mask_rows = (t.rows + 31) / 32 * 32;
     const std::int64_t past = t.cells - t.rows;
@@ -3769,6 +3805,149 @@ TEST_F(GgmlExtOpsTest, Fa2PrefillMatchesTheReference) {
         for (std::int64_t j = 0; j < d * t.heads; ++j)
           EXPECT_EQ(got[n((r * t.heads * d) + j)], 0.0F) << "row " << r;
     }
+  }
+}
+
+// XM2d: two sequences batched into one prompt node, as a two-request wave's
+// chunk is: a block-diagonal causal mask, each sequence's rows seeing only its
+// own cells (history then its rows). D256 with more 64-row tiles than
+// multiprocessors takes the two-block 64 x 32 tile (all five layouts on GB10's
+// 48; the last four on the RTX 3080 Ti's 80, asserted). Both sequences match the FP64
+// reference, and the owner's output is bit-identical whatever the peer's rows
+// and cells hold (no cross-request leak). Layouts: the sequences' rows and
+// cells meeting on a tile edge or inside a tile, the owner first or second.
+TEST_F(GgmlExtOpsTest, Fa2PrefillKeepsBatchedSequencesApart) {
+  constexpr std::int64_t d = 256, heads = 16, kv_heads = 8;
+  struct Layout {
+    std::int64_t owner_rows, peer_rows, owner_past, peer_past;
+    bool owner_first;
+  };
+  const std::array<Layout, 5> layouts = {{
+      {128, 128, 300, 84, true},   // 2 x 128 rows: the rows meet on a tile edge
+      {200, 184, 400, 112, true},  // rows and cells meet inside tiles
+      {150, 234, 250, 6, false},   // the owner's rows and cells second
+      {256, 256, 96, 416, true},   // the owner's cells end on a 32-cell edge
+      {750, 0, 0, 18, true},       // one prompt, stale cells past its end (Gemma 4 26B's)
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  int sms = 0, major = 0, minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  for (std::size_t index = 0; index < layouts.size(); ++index) {
+    const Layout l = layouts[index];
+    const std::int64_t rows = l.owner_rows + l.peer_rows;
+    // The tile these layouts exist for (the comment above's devices).
+    if (sms <= 48 || (sms <= 80 && index > 0))
+      ASSERT_EQ(kg::fa2::TileFor(static_cast<int>(d), (10 * major) + minor, sms,
+                                 static_cast<int>(rows), static_cast<int>(heads), true)
+                    .block_n,
+                32);
+    const std::int64_t owner_cells = l.owner_past + l.owner_rows;
+    const std::int64_t cells = owner_cells + l.peer_past + l.peer_rows;
+    SCOPED_TRACE(std::format("owner {}+{} peer {}+{} owner first {}", l.owner_past, l.owner_rows,
+                             l.peer_past, l.peer_rows, l.owner_first));
+    ASSERT_EQ(cells % 64, 0);
+    const std::int64_t mask_rows = (rows + 31) / 32 * 32;
+    const auto owner_row = [&](std::int64_t r) {
+      return l.owner_first ? r < l.owner_rows : r >= l.peer_rows;
+    };
+    const auto owner_cell = [&](std::int64_t x) {
+      return l.owner_first ? x < owner_cells : x >= cells - owner_cells;
+    };
+    // A row's and a cell's position within its own sequence.
+    const auto row_pos = [&](std::int64_t r) {
+      const bool owner = owner_row(r);
+      const std::int64_t first = owner == l.owner_first ? 0 : (owner ? l.peer_rows : l.owner_rows);
+      return (owner ? l.owner_past : l.peer_past) + r - first;
+    };
+    const auto cell_pos = [&](std::int64_t x) {
+      const bool owner = owner_cell(x);
+      return owner == l.owner_first ? x : x - (owner ? cells - owner_cells : owner_cells);
+    };
+    std::vector<float> maskf(n(cells * mask_rows), -std::numeric_limits<float>::infinity());
+    for (std::int64_t r = 0; r < rows; ++r)
+      for (std::int64_t x = 0; x < cells; ++x)
+        if (owner_row(r) == owner_cell(x) && cell_pos(x) <= row_pos(r))
+          maskf[n((r * cells) + x)] = 0.0F;
+    const std::vector<ggml_fp16_t> mask16 = Halves(maskf);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    std::array<std::vector<float>, 2> outputs;
+    for (const std::uint64_t peer : {0U, 1U}) {
+      // The owner's values fixed; the peer's from its own seed, larger in the second run.
+      std::vector<float> q = Normal(401, n(d * heads * rows));
+      std::vector<float> kf = Normal(402, n(d * cells * kv_heads));
+      std::vector<float> vf = Normal(403, n(d * cells * kv_heads));
+      const float sigma = peer == 0 ? 1.0F : 4.0F;
+      const std::vector<float> pq = Normal(501 + peer, q.size(), sigma);
+      const std::vector<float> pk = Normal(502 + peer, kf.size(), sigma);
+      const std::vector<float> pv = Normal(503 + peer, vf.size(), sigma);
+      const std::int64_t q_run = heads * d;
+      const std::int64_t kv_run = kv_heads * d;
+      for (std::int64_t r = 0; r < rows; ++r)
+        if (!owner_row(r)) std::copy_n(pq.begin() + (r * q_run), q_run, q.begin() + (r * q_run));
+      for (std::int64_t x = 0; x < cells; ++x)
+        if (!owner_cell(x)) {
+          std::copy_n(pk.begin() + (x * kv_run), kv_run, kf.begin() + (x * kv_run));
+          std::copy_n(pv.begin() + (x * kv_run), kv_run, vf.begin() + (x * kv_run));
+        }
+      const std::vector<ggml_fp16_t> k16 = Halves(kf);
+      const std::vector<ggml_fp16_t> v16 = Halves(vf);
+      ggml_tensor* tq0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, rows), q);
+      ggml_tensor* tq = ggml_permute(c(), tq0, 0, 2, 1, 3);
+      ggml_tensor* tk0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, cells), k16);
+      ggml_tensor* tk = ggml_permute(c(), tk0, 0, 2, 1, 3);
+      ggml_tensor* tv0 = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, kv_heads, cells), v16);
+      ggml_tensor* tv = ggml_permute(c(), tv0, 0, 2, 1, 3);
+      ggml_tensor* tm = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, cells, mask_rows), mask16);
+      ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
+      ggml_prec_set_acc(node, GGML_PREC_F32);
+      Place(node);
+      for (ggml_tensor* view : {tq, tk, tv}) view->data = view->view_src->data;
+      ASSERT_TRUE(kg::CheckFlashAttnFa2(node).has_value());
+      const auto plan = kg::PlanFlashAttnFa2(launch(), node);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      Launched(kg::FlashAttnFa2(launch(), node), "FA2 prefill attention");
+      outputs[peer] = Download(node);
+      // FP64 reference over the F16 K and V, both sequences.
+      std::vector<double> want(n(d * heads * rows));
+      std::vector<double> logits(n(cells));
+      for (std::int64_t h = 0; h < heads; ++h) {
+        const std::int64_t kvh = h / (heads / kv_heads);
+        for (std::int64_t r = 0; r < rows; ++r) {
+          double max = -std::numeric_limits<double>::infinity();
+          for (std::int64_t cell = 0; cell < cells; ++cell) {
+            logits[n(cell)] = -std::numeric_limits<double>::infinity();
+            if (maskf[n((r * cells) + cell)] != 0.0F) continue;
+            double dot = 0.0;
+            for (std::int64_t j = 0; j < d; ++j)
+              dot += static_cast<double>(q[n((((r * heads) + h) * d) + j)]) *
+                     ggml_fp16_to_fp32(k16[n((((cell * kv_heads) + kvh) * d) + j)]);
+            logits[n(cell)] = dot * scale;
+            max = std::max(max, logits[n(cell)]);
+          }
+          double sum = 0.0;
+          std::vector<double> out(n(d));
+          for (std::int64_t cell = 0; cell < cells; ++cell) {
+            if (logits[n(cell)] == -std::numeric_limits<double>::infinity()) continue;
+            const double p = std::exp(logits[n(cell)] - max);
+            sum += p;
+            for (std::int64_t j = 0; j < d; ++j)
+              out[n(j)] += p * ggml_fp16_to_fp32(v16[n((((cell * kv_heads) + kvh) * d) + j)]);
+          }
+          for (std::int64_t j = 0; j < d; ++j)
+            want[n((((r * heads) + h) * d) + j)] = out[n(j)] / sum;
+        }
+      }
+      ExpectNmse(outputs[peer], want, kFlashAttnNmse, "FA2 prefill attention");
+    }
+    std::int64_t leaked = 0;
+    for (std::int64_t r = 0; r < rows; ++r)
+      if (owner_row(r))
+        for (std::int64_t j = 0; j < heads * d; ++j)
+          leaked += static_cast<std::int64_t>(outputs[0][n((r * heads * d) + j)] !=
+                                              outputs[1][n((r * heads * d) + j)]);
+    EXPECT_EQ(leaked, 0) << "owner values that changed with the peer's";
   }
 }
 
