@@ -47,6 +47,8 @@ struct Geometry {
   TensorRef x{};
   TensorRef y{};
   std::uint64_t used = 0, tokens = 0, lanes = 0, ids_bytes = 0, x_bytes = 0, y_bytes = 0;
+  // The bound declaration's `.rows` form (Q35-C9): the vector form at few tokens.
+  bool by_rows = false;
 };
 std::expected<Geometry, Failure> Shape(const ir::Node& n, std::span<const SelectedOperand> inputs,
                                        std::span<const SelectedOperand> outputs) {
@@ -253,6 +255,7 @@ class BoundCall final : public BoundSelectedCall {
          .y_rows = g.tokens * g.used,
          .y_stride = g.format.shape.ne[1],
          .rows_hint = g.tokens,
+         .by_rows = g.by_rows,
          .scratch = reinterpret_cast<void*>(workspace_.base),
          .scratch_bytes = workspace_.bytes},
         stream.handle);
@@ -326,7 +329,10 @@ class Call final : public SelectedCall {
         (workspace.base == 0 || workspace.base % 16 || workspace.bytes < scratch_bytes()))
       return Reject("act-order grouped product scratch is absent, misaligned or short");
     if (auto parts = Parts(geometry_); !parts) return std::unexpected(parts.error());
-    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, place_, workspace);
+    Geometry g = geometry_;
+    g.by_rows = native->by_rows;
+    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), std::move(g), place_,
+                                       workspace);
   }
 
  private:
@@ -461,6 +467,7 @@ class ResidentBoundCall final : public BoundSelectedCall {
                                     .y_rows = g.tokens * g.used,
                                     .y_stride = g.format.shape.ne[1],
                                     .rows_hint = g.tokens,
+                                    .by_rows = g.by_rows,
                                     .scratch = gather_,
                                     .scratch_bytes = gather_bytes_},
                                    stream.handle);
@@ -554,8 +561,10 @@ class ResidentCall final : public SelectedCall {
         .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1])};
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("resident grouped input is neither a row a token nor a row a slot");
+    Geometry bound = g;
+    bound.by_rows = native->by_rows;
     return std::make_unique<ResidentBoundCall>(
-        static_cast<ResidentRuntime&>(launch), g, route,
+        static_cast<ResidentRuntime&>(launch), std::move(bound), route,
         scratch.gather_bytes ? reinterpret_cast<void*>(workspace.base + scratch.gather) : nullptr,
         scratch.gather_bytes);
   }

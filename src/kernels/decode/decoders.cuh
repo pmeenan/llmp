@@ -235,12 +235,25 @@ struct Nvfp4GgmlBlocks {
     const float s = Ue4m3(Byte(block + sub));
     const auto* c = reinterpret_cast<const std::uint32_t*>(block + 4 + (sub * 8U));
     const std::uint32_t w[2] = {__ldg(c), __ldg(c + 1)};
+#if defined(LLMP_PRECISION_E2M1_CVT)
+    // Fp4Pairs' exact F16 products (the same F32 bits as E2m1(code) * s),
+    // byte j's pair landing at j and j + 8 (Q35-C9).
+    const __half2 s2 = __float2half2_rn(s);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float2 f =
+          __half22float2(__hmul2(precision::E2m1x2((w[j / 4] >> (8 * (j % 4))) & 0xFFU), s2));
+      v[j] = f.x;
+      v[j + 8] = f.y;
+    }
+#else
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const std::uint32_t b = (w[j / 4] >> (8 * (j % 4))) & 0xFFU;
       v[j] = E2m1(b & 15U) * s;
       v[j + 8] = E2m1(b >> 4U) * s;
     }
+#endif
   }
 };
 

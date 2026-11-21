@@ -67,6 +67,7 @@
 #include "kernels/decode/grouped_route.h"
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/launch.h"
 #include "kernels/decode/nvfp4_w4a8.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_grouped.h"
@@ -2178,36 +2179,74 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
       const Buffer d_offsets(offsets);
       const Buffer d_rows(pair_rows);
       const Buffer d_out(pair_out);
-      const decode::GroupedProduct p{.format = experts[0]->format,
-                                     .experts = table.as<decode::Operand>(),
-                                     .experts_count = kExperts,
-                                     .first = kFirst,
-                                     .outputs = kOutputs,
-                                     .offsets = d_offsets.as<std::int32_t>(),
-                                     .pair_rows = d_rows.as<std::int32_t>(),
-                                     .pair_out = d_out.as<std::int32_t>(),
-                                     .pairs = pair_rows.size(),
-                                     .x = x.device->as<float>(),
-                                     .x_rows = tokens,
-                                     .x_stride = x.stride,
-                                     .y = y.as<float>(),
-                                     .y_rows = y_rows,
-                                     .y_stride = y_stride,
-                                     .rows_hint = pair_rows.size() / kExperts,
-                                     .scratch = experts[0]->scratch_ptr(),
-                                     .scratch_bytes = experts[0]->scratch_bytes};
-      const auto ran = decode::RunGrouped(p, nullptr);
-      ASSERT_TRUE(ran.has_value()) << ran.error();
-      const std::vector<float> got = y.Get<float>();
-      const double tolerance = Tolerance(id, true, k);
-      for (std::uint64_t t = 0; t < tokens; ++t) {
-        for (std::uint64_t s = 0; s < kUsed; ++s) {
-          const DeviceWeight& w = *experts[routes[t][s]];
-          for (std::uint64_t j = 0; j < kOutputs; ++j) {
-            const Dot d = DotOf(w.row(0, kFirst + j), x.row(t), k);
-            const double value = got[(((t * kUsed) + s) * y_stride) + j];
-            ASSERT_LE(std::abs(value - d.sum), Bound(d, tolerance))
-                << "token " << t << " slot " << s << " output " << j;
+      // The tiles, then (Q35-C9) the vector form at up to 4 tokens: the
+      // vector products' F32 tolerance, and each pair's outputs equal to its
+      // expert's own vector product over its row alone (a pair's sums never
+      // depend on its expert's other pairs).
+      for (const bool vector : {false, true}) {
+        if (vector && tokens > 4) continue;
+        SCOPED_TRACE(vector ? "vector form" : "tiles");
+        y.Fill(0);
+        const decode::GroupedProduct p{
+            .format = experts[0]->format,
+            .experts = table.as<decode::Operand>(),
+            .experts_count = kExperts,
+            .first = kFirst,
+            .outputs = kOutputs,
+            .offsets = d_offsets.as<std::int32_t>(),
+            .pair_rows = d_rows.as<std::int32_t>(),
+            .pair_out = d_out.as<std::int32_t>(),
+            .pairs = pair_rows.size(),
+            .x = x.device->as<float>(),
+            .x_rows = tokens,
+            .x_stride = x.stride,
+            .y = y.as<float>(),
+            .y_rows = y_rows,
+            .y_stride = y_stride,
+            .rows_hint = vector ? tokens : pair_rows.size() / kExperts,
+            .force_vector = vector,
+            .scratch = experts[0]->scratch_ptr(),
+            .scratch_bytes = experts[0]->scratch_bytes};
+        const auto ran = decode::RunGrouped(p, nullptr);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        const std::vector<float> got = y.Get<float>();
+        const double tolerance = Tolerance(id, !vector, k);
+        for (std::uint64_t t = 0; t < tokens; ++t) {
+          for (std::uint64_t s = 0; s < kUsed; ++s) {
+            const DeviceWeight& w = *experts[routes[t][s]];
+            for (std::uint64_t j = 0; j < kOutputs; ++j) {
+              const Dot d = DotOf(w.row(0, kFirst + j), x.row(t), k);
+              const double value = got[(((t * kUsed) + s) * y_stride) + j];
+              ASSERT_LE(std::abs(value - d.sum), Bound(d, tolerance))
+                  << "token " << t << " slot " << s << " output " << j;
+            }
+          }
+        }
+        if (!vector) continue;
+        // Each pair alone in its expert's worklist (one pair, one launch).
+        for (std::uint64_t t = 0; t < tokens; ++t) {
+          for (std::uint64_t s = 0; s < kUsed; ++s) {
+            const std::uint64_t e = routes[t][s];
+            std::vector<std::int32_t> one_offsets(kExperts + 1, 0);
+            for (std::uint64_t f = e + 1; f <= kExperts; ++f) one_offsets[f] = 1;
+            const Buffer o_offsets(one_offsets);
+            const Buffer o_rows(std::vector<std::int32_t>{static_cast<std::int32_t>(t)});
+            const Buffer o_out(std::vector<std::int32_t>{0});
+            const Buffer alone(y_stride * sizeof(float));
+            auto q = p;
+            q.offsets = o_offsets.as<std::int32_t>();
+            q.pair_rows = o_rows.as<std::int32_t>();
+            q.pair_out = o_out.as<std::int32_t>();
+            q.pairs = 1;
+            q.y = alone.as<float>();
+            q.y_rows = 1;
+            q.rows_hint = 1;
+            const auto one = decode::RunGrouped(q, nullptr);
+            ASSERT_TRUE(one.has_value()) << one.error();
+            const std::vector<float> want = alone.Get<float>();
+            for (std::uint64_t j = 0; j < kOutputs; ++j)
+              ASSERT_EQ(got[(((t * kUsed) + s) * y_stride) + j], want[j])
+                  << "token " << t << " slot " << s << " output " << j;
           }
         }
       }
@@ -2607,8 +2646,12 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // vector_glu by split and scale atoms by int8 and FP4 input (XM8c); the
   // NVFP4 W4A4 GEMM, its GLU and residual forms, its preparation and its
   // GEMM over prepared rows where the build has it (NV4P; its GLU form is
-  // built, not declared).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 + 4 + 8 - no_mma +
+  // built, not declared); the grouped vector form by rows of each decoder
+  // launch.h GroupedVectorRows screened (Q35-C9: affine.split).
+  const auto grouped_rows = static_cast<std::size_t>(std::ranges::count_if(
+      kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
+  // None while Q35-C9's quality gate stands unmet (GroupedVectorRows returns 0).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 + 4 + 8 - no_mma + grouped_rows +
                                  (decode::fp8::Available() ? 5 : 0) +
                                  (decode::fp4::Available() ? 4 : 0));
   const auto registry = execution::Registry::Create(declared);
@@ -2660,12 +2703,17 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       EXPECT_EQ(impl.capability->device.min_arch, 121U);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
-    // The tiles by rows (DevThresh): affine vector templates only, never
-    // in a D-092 verify plan.
+    // The tiles by rows (DevThresh): affine vector templates only, and the
+    // grouped vector form (Q35-C9) of a screened decoder; never in a D-092
+    // verify plan.
     if (bound->by_rows) {
-      EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
-      EXPECT_TRUE(bound->tmpl == decode::Template::kVector ||
-                  bound->tmpl == decode::Template::kVectorGlu);
+      if (bound->tmpl == decode::Template::kGrouped) {
+        EXPECT_NE(decode::GroupedVectorRows(bound->gate, 2048U), 0U);
+      } else {
+        EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
+        EXPECT_TRUE(bound->tmpl == decode::Template::kVector ||
+                    bound->tmpl == decode::Template::kVectorGlu);
+      }
       EXPECT_FALSE(impl.capability->row_invariant);
     }
     if (bound->tmpl == decode::Template::kDequantGemm) {

@@ -2037,6 +2037,23 @@ two-block tile: without the minimum-blocks bound its masked instance spilled 6 K
 End to end at 8K (n=9): Gemma 4 26B-A4B 1.002x, Qwen3.8-27B 1.003x, Gemma 4 31B 1.001x, a paper
 cut: attention is a small share of these prefills. [m35-xm2d](experiments/m35-xm2d/README.md).
 
+### GGML NVFP4 output rows (landed) and the grouped vector expert product (gated off) — 2026-11-20 (Q35-C9)
+
+Two decode-module changes for C4. `Nvfp4GgmlBlocks::Load` takes the hardware E2M1 pair conversion
+(bit-identical; the arithmetic decode cost 10 instructions an element), and `VectorOutsOf<Nvfp4GgmlBlocks>`
+takes {4 outs, depth 1} below K 8,192 and {4, 2} from it (operator screen on spark-b, 4 rows: 1.36-1.79x;
+2 rows no form reached 1.05x on every shape, so 2 rows and 1/3 rows are unchanged). MLX MoE experts at 1-4
+tokens each hold one or two pairs, so a 16-row tile computes 1-2 rows and stages the weight through shared
+memory (107-134 GB/s): `GroupedVectorKernel` gives a warp an output row of an expert over its pairs with F32
+inputs. Screened 1.09-1.46x at K 2,048 (gate/up), 0.28-0.79x at K 512/768 (down; a lane gets one segment and
+the bench's worklist covers all experts), so only K 2,048 takes it (equality, no wider band). Census at C4: 4B step 23.5 ->
+19.7 ms (gate/up 108.7 -> 79.6 us, down 142.0 -> 61.7 us a launch; llama.cpp 63.6/50.1); 35B 31.4 -> 26.6 ms.
+Gate (3 rounds, new/main): 4B C1/C2/C4/8K 1.023/1.022/1.183/1.011 (4B C4 1.037 of llama-server). The
+grouped form's 35B C1/C2/C4 1.324/1.211/1.177x failed the pre-registered quality gate against the BF16
+truth (mean |dNLL| +0.0003 depth, +0.0001 short; short PPL delta +2.896% vs +2.630%), so
+`GroupedVectorRows` admits nothing and the 35B is main's; a re-gate needs a bound from main's own
+cross-geometry spread on fresh rows, pre-registered. 8K prefill is untouched (GGML NVFP4 0.79, MLX MoE 0.36). [Report](experiments/m35-q35c9/README.md)
+
 ### FP16 GDN recurrent state, a per-alias mode — 2026-11-19 (Q35-C8)
 
 `attention.gdn`'s `state_encoding = "f16"` (per-alias `recurrent_state_encoding`) stores the

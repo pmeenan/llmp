@@ -1907,6 +1907,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         disjoint); 8K prefill 1.015x on FP8 and 1.009x on EXL3 4.0 against
         main d9d91f90 (disjoint; part 1's BF16 kernel was 1.026x and 1.015x but failed one quality cell), a
         paper cut; C1/C2/C4 within or above main's ranges.
+        *Q35-C9 (2026-11-20, [report](experiments/m35-q35c9/README.md)):* C4 on the two keys' remaining
+        product gaps. GGML NVFP4 decodes E2M1 with the hardware pair conversion (bit-identical) and
+        takes `VectorOutsKernel` at 4 rows ({4,1} below K 8,192, {4,2} from it; 1.36-1.79x per
+        product). Same-day, 3 rounds, new/main: Qwen3.5-4B NVFP4 C4 1.183 (198.9 vs 168.1 tok/s;
+        1.037 of llama-server, past D-085's 0.909), C1/C2 1.023/1.022, 8K prefill 1.011, disjoint.
+        The MLX MoE `GroupedVectorKernel` (F32 inputs, 1-4 tokens, affine split at K 2,048;
+        35B C1/C2/C4 1.32/1.21/1.18x) **failed its pre-registered quality gate** (new <= main on
+        mean |dNLL| and |PPL delta| against F17's BF16 truth: depth 0.344493 vs 0.344224, short
+        0.316330 vs 0.316211 and PPL +2.896% vs +2.630%) and is gated off
+        (`GroupedVectorRows` returns 0; kernel, tests and bench kept). Open: **35B grouped
+        vector re-gate** (needs a bound from main's own measured cross-geometry spread on
+        fresh rows, pre-registered before the run), GGML NVFP4 at 2-3 rows, 8K prefill (GGML
+        NVFP4 0.79, MLX MoE 0.36), the 35B C4 gap (main 0.70 of TensorFold).
         *X3K2 (2026-11-20, [report](experiments/m35-x3k2/README.md)):* ExLlamaV3's own kernel census
         corrects Q35-C7: its K2 products also run upstream's GEMV and cost what native's cost; the 3.0
         product gap is the K3 tile (ExLlamaV3's autotuner takes 16x16x512, `DefaultGemmPlan` took

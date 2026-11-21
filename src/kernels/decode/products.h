@@ -314,7 +314,12 @@ Status RunVectorGlu(const GluProduct& product, Stream stream);
 // pair_rows and pair_out are device I32 arrays; the device skips an expert
 // whose operand's K or N is not the format's, a pair past `pairs`, and one
 // naming a row past x_rows or y_rows. `rows_hint`, the pairs
-// an expert is expected to have, picks the tile (16 or 64 rows).
+// an expert is expected to have, picks the tile (16 or 64 rows); with
+// `by_rows` (the `.rows` declaration, not row-invariant), a hint the
+// decoder's screen measured faster runs the vector form instead
+// (launch.h GroupedVectorRows) (Q35-C9: a warp
+// an output row over the expert's pairs, F32 inputs; each pair's sums then
+// differ from the tiles' BF16 or F16 ones in their last bits).
 struct GroupedProduct {
   format::TensorFormat format{};
   const Operand* experts = nullptr;
@@ -332,6 +337,10 @@ struct GroupedProduct {
   std::uint64_t y_rows = 0;
   std::uint64_t y_stride = 0;
   std::uint64_t rows_hint = 0;
+  bool by_rows = false;
+  // Tests and benchmarks: the vector form at a hint of 1 to 4 whatever the
+  // decoder's screen and device.
+  bool force_vector = false;
   void* scratch = nullptr;  // act-order experts: PermutedGroupedScratch bytes
   std::uint64_t scratch_bytes = 0;
 };

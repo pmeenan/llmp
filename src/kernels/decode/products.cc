@@ -1077,6 +1077,11 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   a.x_rows = static_cast<std::uint32_t>(p.x_rows);
   a.y_rows = static_cast<std::uint32_t>(p.y_rows);
   a.tile_rows = p.rows_hint > 16 ? 64 : 16;
+  // The launcher takes the vector form at a hint its decoder's screen chose.
+  a.rows = (p.by_rows || p.force_vector) && p.rows_hint <= 4
+               ? static_cast<std::uint32_t>(p.rows_hint)
+               : 0U;
+  a.grouped_vector = p.force_vector;
   DecoderId use = *id;
   if (use == DecoderId::kAffinePermuted) {
     // Each routed pair's input row gathered by its expert's order, then the

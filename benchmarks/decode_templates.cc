@@ -58,7 +58,7 @@
 //
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense|
-//   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles]
+//   fp8_gemm|fp8_fused|fp8_shared|fp4_fused|fp4_shared|nvfp4_w4a8|fp8_tiles|nvfp4_ggml|grouped_vector]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //   [--inputs (affine_decode: only each block's own input against the
@@ -997,6 +997,151 @@ void OneBit(Bench& b, bool rectangular) {
       }
       b.Report("onebit", std::format("{} K{} N{}", decode::DecoderName(decoder), k, n), rows, names,
                arms);
+    }
+  }
+}
+
+// Q35-C9: an expert worklist at decode, 1 to 16 tokens of 8 of 256
+// experts (Qwen3.6-35B-A3B's routing), MLX affine 4-bit (group 64, BF16
+// scales and biases): gate or up K 2048 N 512 and down K 512 N 2048, and a
+// 128-expert MoE's K 2048 N 1536 and K 768 N 2048. The tiles against the
+// `.rows` vector form (GroupedVectorKernel, forced at 1 to 4 tokens). Every
+// expert's own weight, so the routed experts stream cold; 8 routings rotate.
+void GroupedVector(Bench& b) {
+  struct Shape {
+    std::int64_t k, n;
+    std::int32_t experts, used;
+  };
+  std::mt19937 rng(29);
+  for (const Shape sh : {Shape{2048, 512, 256, 8}, Shape{512, 2048, 256, 8},
+                         Shape{2048, 1536, 128, 8}, Shape{768, 2048, 128, 8}}) {
+    format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, sh.k, sh.n);
+    f.params = format::EncodingParams{.bits = 4, .group = 64, .scale = format::AffineScale::kBF16};
+    std::vector<decode::Operand> operands;
+    for (std::int32_t e = 0; e < sh.experts; ++e) {
+      std::vector<decode::DevicePart> parts;
+      for (const auto& part : format::PartsOf(f).value().parts()) {
+        std::vector<std::uint8_t> bytes(part.bytes);
+        if (part.role == PartRole::kBlockScales || part.role == PartRole::kBiases) {
+          for (std::size_t j = 0; j + 1 < bytes.size(); j += 2) {
+            const auto h = static_cast<std::uint16_t>(0x3A00U + (rng() % 0x0100U));
+            std::memcpy(bytes.data() + j, &h, 2);
+          }
+        } else {
+          for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+        }
+        parts.push_back({.role = part.role, .address = b.Upload(bytes), .bytes = part.bytes});
+      }
+      operands.push_back(Ok(decode::OperandOf({.format = f, .parts = parts}), "expert operand"));
+    }
+    const decode::Operand* table = b.Upload(operands);
+    for (const std::int64_t tokens : {1, 2, 3, 4, 8, 16}) {
+      if (!b.RowsEnabled(tokens)) continue;
+      std::vector<Routing> routings;
+      for (std::uint32_t i = 0; i < 8; ++i) {
+        std::mt19937 r(static_cast<std::uint32_t>(tokens * 100) + i);
+        std::vector<std::int32_t> ids;
+        for (std::int64_t t = 0; t < tokens; ++t) {
+          std::vector<std::int32_t> all(static_cast<std::size_t>(sh.experts));
+          for (std::int32_t j = 0; j < sh.experts; ++j) all[static_cast<std::size_t>(j)] = j;
+          std::shuffle(all.begin(), all.end(), r);
+          ids.insert(ids.end(), all.begin(), all.begin() + sh.used);
+        }
+        std::vector<std::int32_t> offsets, pair_rows, pair_out;
+        for (std::int32_t e = 0; e < sh.experts; ++e) {
+          offsets.push_back(static_cast<std::int32_t>(pair_rows.size()));
+          for (std::size_t q = 0; q < ids.size(); ++q) {
+            if (ids[q] == e) {
+              pair_rows.push_back(static_cast<std::int32_t>(q / static_cast<std::size_t>(sh.used)));
+              pair_out.push_back(static_cast<std::int32_t>(q));
+            }
+          }
+        }
+        offsets.push_back(static_cast<std::int32_t>(pair_rows.size()));
+        routings.push_back({.ids = b.Upload(ids),
+                            .offsets = b.Upload(offsets),
+                            .pair_rows = b.Upload(pair_rows),
+                            .pair_out = b.Upload(pair_out),
+                            .pairs = pair_rows.size()});
+      }
+      float* x = b.Upload(Normal(static_cast<std::size_t>(sh.k * tokens), 3));
+      const auto y_rows = static_cast<std::uint64_t>(sh.used * tokens);
+      auto* y0 = Pointer<float>(b.Allocate(y_rows * static_cast<std::uint64_t>(sh.n) * 4));
+      auto* y1 = Pointer<float>(b.Allocate(y_rows * static_cast<std::uint64_t>(sh.n) * 4));
+      const auto arm = [&](bool by_rows) {
+        float* y = by_rows ? y1 : y0;
+        return b.Ours([&, by_rows, y](void* s, std::size_t r) {
+          const Routing& route = routings[r % routings.size()];
+          return decode::RunGrouped({.format = f,
+                                     .experts = table,
+                                     .experts_count = static_cast<std::uint64_t>(sh.experts),
+                                     .first = 0,
+                                     .outputs = static_cast<std::uint64_t>(sh.n),
+                                     .offsets = route.offsets,
+                                     .pair_rows = route.pair_rows,
+                                     .pair_out = route.pair_out,
+                                     .pairs = route.pairs,
+                                     .x = x,
+                                     .x_rows = static_cast<std::uint64_t>(tokens),
+                                     .x_stride = static_cast<std::uint64_t>(sh.k),
+                                     .y = y,
+                                     .y_rows = y_rows,
+                                     .y_stride = static_cast<std::uint64_t>(sh.n),
+                                     .rows_hint = static_cast<std::uint64_t>(tokens),
+                                     .force_vector = by_rows},
+                                    s);
+        });
+      };
+      // BF16-rounded inputs in the tiles against F32 in the vector form.
+      b.Report("grouped_vector",
+               std::format("affine4 g64 K{} N{}, {} of {} experts", sh.k, sh.n, sh.used,
+                           sh.experts),
+               tokens, {"llmp.decode.grouped.affine.split", "llmp.decode.grouped.affine.split.rows"},
+               {arm(false), arm(true)}, y0, y1, static_cast<std::size_t>(y_rows * static_cast<std::uint64_t>(sh.n)), 0.02);
+    }
+  }
+}
+
+// Q35-C9: the vector products over GGML's block_nvfp4 (a GGUF NVFP4
+// checkpoint's dense linears) at rows 1 to 4, Qwen3.5-4B's shapes and
+// Qwen3.8 27B's MLP: VectorKernel against VectorOutsKernel's forms
+// (VectorOutsOf). Eight weight copies rotate so the weights stream cold;
+// random codes, UE4M3 scales of 1.
+void Nvfp4Ggml(Bench& b) {
+  struct Shape {
+    std::int64_t k, n;
+  };
+  for (const Shape shape : {Shape{2560, 9216}, Shape{9216, 2560}, Shape{2560, 8192},
+                            Shape{4096, 2560}, Shape{2560, 4096}, Shape{2560, 1024},
+                            Shape{5120, 17408}, Shape{17408, 5120}}) {
+    const std::int64_t k = shape.k, n = shape.n;
+    const auto bytes = static_cast<std::uint64_t>(n * (k / 64) * 36);
+    std::mt19937 rng(static_cast<std::uint32_t>(k + n));
+    std::vector<std::uint8_t> host(bytes);
+    for (std::uint64_t i = 0; i < bytes; ++i)
+      host[i] = (i % 36) < 4 ? std::uint8_t{0x38} : static_cast<std::uint8_t>(rng());
+    std::vector<std::array<decode::DevicePart, 1>> w(8);
+    for (auto& m : w)
+      m = {{{PartRole::kData, static_cast<const void*>(b.Upload(host)), bytes}}};
+    for (const std::int64_t rows : {1, 2, 3, 4}) {
+      if (!b.RowsEnabled(rows)) continue;
+      float* x = b.Upload(Normal(static_cast<std::size_t>(k * rows), 3));
+      auto* y = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      const auto f = Format(Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks, k, n);
+      b.Report("nvfp4_ggml", std::format("nvfp4.ggml K{} N{}", k, n), rows,
+               {"llmp.decode.vector.nvfp4.ggml_nvfp4_blocks"},
+               {b.Ours([&, x, y, f](void* s, std::size_t r) {
+                 return decode::RunVector(
+                     decode::Product{.weight = {.format = f, .parts = std::span(w[r % w.size()])},
+                                     .first = 0,
+                                     .outputs = static_cast<std::uint64_t>(n),
+                                     .x = x,
+                                     .rows = static_cast<std::uint64_t>(rows),
+                                     .x_stride = static_cast<std::uint64_t>(k),
+                                     .y = y,
+                                     .y_stride = static_cast<std::uint64_t>(n)},
+                     s);
+               })});
     }
   }
 }
@@ -2882,7 +3027,8 @@ int main(int argc, char** argv) {
       selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
       selected != "nvfp4_dense" && selected != "fp8_gemm" && selected != "fp8_fused" &&
       selected != "fp8_shared" && selected != "fp4_fused" && selected != "fp4_shared" &&
-      selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles")
+      selected != "fp4_parts" && selected != "nvfp4_w4a8" && selected != "fp8_tiles" &&
+      selected != "nvfp4_ggml" && selected != "grouped_vector")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -2949,6 +3095,8 @@ int main(int argc, char** argv) {
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
     Fp8Shared(b, only);
   }
+  if (selected == "nvfp4_ggml") Nvfp4Ggml(b);
+  if (selected == "grouped_vector") GroupedVector(b);
   if (selected == "nvfp4_dense") {
     bool atoms_only = false;
     for (int i = 1; i < argc; ++i)

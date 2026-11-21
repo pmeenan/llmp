@@ -630,6 +630,87 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
   }
 }
 
+// An expert worklist at decode (Q35-C9): each expert has at most the step's
+// few tokens as pairs, where TileKernel's 16-row tile computes one or two
+// rows of BF16 inputs and re-stages the weight through shared memory.
+// Here a warp computes one output row of one expert (grid y) for up to
+// `Cols` of its pairs at a time from one read of the weight's segment, with
+// VectorKernel's arithmetic: F32 inputs (each pair's row of x, gathered),
+// segments in k order a lane, WarpSum, the row scale. A pair's sums depend
+// on its own row only, never on its expert's other pairs.
+template <class D, int Cols>
+__global__ void __launch_bounds__(kVectorWarps * 32) GroupedVectorKernel(const Args a) {
+  const std::uint32_t e = blockIdx.y;
+  const Operand w = a.experts[e];
+  if (w.k != a.w.k || w.rows != a.w.rows) {
+    return;  // not an operand of the product's format: its pairs are skipped
+  }
+  const std::int32_t lo = __ldg(a.offsets + e);
+  const std::int32_t hi = __ldg(a.offsets + e + 1);
+  const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
+  const std::uint32_t end =
+      hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
+  const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
+  if (begin >= end || n >= a.outputs) {
+    return;
+  }
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t row = a.first + n;
+  const std::uint32_t segs = w.k / kSegment;
+  const float scale = RowScale(w, row);
+  for (std::uint32_t m0 = begin; m0 < end; m0 += static_cast<std::uint32_t>(Cols)) {
+    // Each pair's input row, or none (past the expert's pairs, or a row
+    // past x_rows): warp-uniform, so every lane takes the same branches.
+    const float* xp[Cols];
+    bool live[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
+      const std::int32_t pr = m < end ? __ldg(a.pair_rows + m) : -1;
+      live[t] = pr >= 0 && static_cast<std::uint32_t>(pr) < a.x_rows;
+      xp[t] = live[t] ? a.x + (static_cast<std::uint64_t>(pr) * a.x_stride) : a.x;
+    }
+    float acc[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) acc[t] = 0.0f;
+    for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
+      Values v;
+      D::Load(w, row, seg, v);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (live[t]) {
+          const auto* x4 = reinterpret_cast<const float4*>(xp[t] + (seg * kSegment));
+          float s = acc[t];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const float4 x = __ldg(x4 + q);
+            s = fmaf(v[4 * q], x.x, s);
+            s = fmaf(v[(4 * q) + 1], x.y, s);
+            s = fmaf(v[(4 * q) + 2], x.z, s);
+            s = fmaf(v[(4 * q) + 3], x.w, s);
+          }
+          acc[t] = s;
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (!live[t]) continue;
+      const float s = WarpSum(acc[t]);
+      const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
+      std::uint32_t out = m;
+      if (a.pair_out != nullptr) {
+        const std::int32_t po = __ldg(a.pair_out + m);
+        if (po < 0) continue;
+        out = static_cast<std::uint32_t>(po);
+      }
+      if (lane == 0 && out < a.y_rows) {
+        a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = s * scale;
+      }
+    }
+  }
+}
+
 template <class DG, class DU, int Cols>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorGluKernel(const Args a) {
   const std::uint32_t lane = threadIdx.x & 31U;
@@ -1017,7 +1098,8 @@ Status LaunchVectorForm(const Args& a, Stream stream) {
 // cells take it: exactly 2 or 4 input rows (3 rows, through Cols 4, was not
 // screened), at least kVectorOutsMinBlocks blocks (the narrowest screened
 // winner had 160: N 5,120 at 4 rows a warp) and on sm_121 (the GB10);
-// unmeasured decoders and devices keep VectorKernel.
+// unmeasured decoders and devices keep VectorKernel. Q35-C9 added GGML's
+// block_nvfp4 (docs/experiments/m35-q35c9/README.md).
 struct VectorOutsForm {
   int outs = 1;
   int depth = 0;
@@ -1031,6 +1113,10 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{4, 1};
   } else if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
     if (cols == 4 && !long_k) return {2, 1};
+  } else if constexpr (std::is_same_v<D, Nvfp4GgmlBlocks>) {
+    // Q35-C9 (GGUF NVFP4, Qwen3.5-4B's and Qwen3.8 27B's shapes): 4 rows
+    // 1.36-1.61x short, 1.47-1.79x long; 2 rows had no 1.05x form.
+    if (cols == 4) return long_k ? VectorOutsForm{4, 2} : VectorOutsForm{4, 1};
   }
   return {};
 }
@@ -1330,9 +1416,40 @@ Status LaunchMatrix(const Args& a, Stream stream) {
   return Launched(kMma ? "llmp.decode.matrix" : "llmp.decode.matrix_fma");
 }
 
+// launch.h GroupedVectorRows for a decoder that names its DecoderId (kId),
+// else 0 (the tiles).
+template <class D, class = void>
+struct HasDecoderId : std::false_type {};
+template <class D>
+struct HasDecoderId<D, std::void_t<decltype(D::kId)>> : std::true_type {};
+template <class D>
+constexpr std::uint32_t GroupedVectorRowsOf(std::uint32_t k) {
+  if constexpr (HasDecoderId<D>::value) {
+    return GroupedVectorRows(D::kId, k);
+  } else {
+    return 0;
+  }
+}
+
+// GroupedVectorKernel's launch: rows (the pairs an expert may have) 1 to 4.
+template <class D, int Cols>
+Status LaunchGroupedVectorForm(const Args& a, Stream stream) {
+  GroupedVectorKernel<D, Cols>
+      <<<dim3(Blocks(a.outputs, kVectorWarps), a.experts_count), kVectorWarps * 32, 0,
+         static_cast<cudaStream_t>(stream)>>>(a);
+  return Launched("llmp.decode.grouped");
+}
+
 template <class D>
 Status LaunchGrouped(const Args& a, Stream stream) {
   auto* s = static_cast<cudaStream_t>(stream);
+  // a.rows: a `.rows` declaration's hint (products.cc RunGrouped), else 0.
+  if (a.rows >= 1 && a.rows <= 4 &&
+      (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) {
+    if (a.rows == 1) return LaunchGroupedVectorForm<D, 1>(a, stream);
+    if (a.rows == 2) return LaunchGroupedVectorForm<D, 2>(a, stream);
+    if (a.rows <= 4) return LaunchGroupedVectorForm<D, 4>(a, stream);
+  }
   const dim3 grid(Blocks(a.outputs, kTileN), a.experts_count);
   if (a.tile_rows == 16) {
     TileKernel<D, 16, !std::is_same_v<typename D::Mma, float>, true>

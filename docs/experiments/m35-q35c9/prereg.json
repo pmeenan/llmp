@@ -1,0 +1,19 @@
+{
+  "slice": "Q35-C9",
+  "written": "2026-11-20, before the operator screen and before any end-to-end gate run",
+  "baseline": "job q35-base (spark, main f47dfef8): q35-4b-nvfp4 C1/C2/C4 73.99/132.29/168.71 vs llama-server 67.41/115.20/193.07, 8K prefill 4044 vs 5112; q36-35b-mlx C1/C2/C4 61.77/91.68/129.83 vs TensorFold 82.14/84.93/184.81, 8K prefill 2721 vs 7525 (one run an arm)",
+  "screen": {
+    "tool": "llmp_decode_templates --case nvfp4_ggml (forms forced per run by a temporary LLMP_DIAGNOSTIC_VECTOR_OUTS switch, not landed) and --case grouped_vector",
+    "rule": "a form is taken for a decoder, input-row count and K band only where its median is at least 1.05 times the incumbent's (VectorKernel, or the tiles) on every screened shape of that band with at least kVectorOutsMinBlocks blocks; the grouped vector form only at token counts where every screened shape is at least 1.05x the tiles"
+  },
+  "speed": {
+    "method": "gate.sh: 3 rounds, arms new / main (refbuild f47dfef8) / reference rotated by round, page cache dropped per arm, median per cell",
+    "d085_line": 0.909,
+    "speed_feature_rule": "AGENTS.md rule 11: each changed cell new/main >= 1.05 (or >= 3 runs an arm with disjoint ranges for a smaller gain); no cell (C1, C2, C4, 8K prefill) of a touched key below main's range",
+    "early_stop": "fail_only"
+  },
+  "quality": {
+    "bit_identical_paths": "the GGML NVFP4 decoder's hardware E2M1 conversion and VectorOutsKernel keep every row's bits (unit-tested); checked end to end by F17's chunk-4 dump equal to main's on q35-4b-nvfp4",
+    "grouped_vector": "changes the MoE expert products' bits (F32 inputs instead of BF16 tiles): q36-35b-mlx short and depth at F17's geometries against F17's TensorFold bounds and the BF16 truth re-gate (truth_verdict.py), each metric no worse than main's distance to the truth by more than the reference's measured self-pair spread"
+  }
+}

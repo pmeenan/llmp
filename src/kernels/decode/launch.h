@@ -68,6 +68,21 @@ constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t arch, std::uint64_t output
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 
+// The largest pairs-an-expert hint (the step's tokens) at which a grouped
+// product's `.rows` declaration (not row-invariant) runs GroupedVectorKernel
+// (templates.cuh) over `decoder` at reduction length `k` on the GB10, 0 for none (the tiles): Q35-C9's
+// screen (llmp_decode_templates --case grouped_vector), a decoder only where
+// every screened shape ran at least 1.05 times the tiles.
+// Unscreened decoders keep the tiles and declare no `.rows` grouped form.
+constexpr std::uint32_t GroupedVectorRows(DecoderId /*decoder*/, std::uint32_t /*k*/) {
+  // Admits nothing: MLX affine (Qwen3.6-35B-A3B's experts) at K 2048 ran 1.09-1.46x
+  // the tiles at 1 to 4 tokens, 35B C1/C2/C4 1.32/1.21/1.18x, but failed the
+  // pre-registered quality gate (new <= main on mean |dNLL| and short |PPL delta|,
+  // docs/experiments/m35-q35c9/README.md), so the tiles stay. The kernel and its
+  // forced-vector tests remain; a re-gate admits a (decoder, k) here.
+  return 0;
+}
+
 // The decode products' kernel for a weight the tensor-core form takes
 // (4-bit affine, F11-2b; affine_tiles.h): kAuto lets the weight's shape
 // decide (N, K, the format and the device, never the rows: the
@@ -109,6 +124,9 @@ struct Args {
   std::uint32_t x_rows = 0;
   std::uint32_t y_rows = 0;
   std::uint32_t tile_rows = 0;  // kMatrix and kGrouped: 16 or 64
+  // kGrouped: GroupedVectorKernel at `rows` (1 to 4) whatever the decoder's
+  // screen (tests and benchmarks only; GroupedProduct::force_vector).
+  bool grouped_vector = false;
   // kRows: the ids, and a flag set when one is outside the weight.
   const std::int32_t* ids = nullptr;
   std::int32_t* bad = nullptr;
