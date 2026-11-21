@@ -48,7 +48,9 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "ir/graph.h"
+#include "kernels/common/selected_operation.h"
 #include "kernels/common/step_program.h"
+#include "kernels/decode/selected_source.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
@@ -220,6 +222,20 @@ class CatalogGpuEnvironment {
   StreamId stream() const { return stream_; }
   kg::LaunchContext& launch() { return *launch_; }
   const ex::Registry& registry() const { return *registry_; }
+  // GGML's implementations and the build's resident decoder sources
+  // (TokenFixture::decoders), with their launch on the stream, made once.
+  const ex::Registry& decoder_registry() {
+    MakeDecoders();
+    return *decoder_registry_;
+  }
+  const kernels::SelectedSource* decoder_source() {
+    MakeDecoders();
+    return decoder_source_.get();
+  }
+  kernels::SelectedLaunch* decoder_launch() {
+    MakeDecoders();
+    return decoder_launch_.get();
+  }
 
   void Finish() {
     const auto fence = execution_->Record(stream_).value();
@@ -261,6 +277,7 @@ class CatalogGpuEnvironment {
         (void)execution_->Release(*fence);
       }
     }
+    decoder_launch_.reset();
     launch_.reset();
     cublas_.reset();
     if (cublas_ptr_ != nullptr) (void)cudaFree(cublas_ptr_);
@@ -268,8 +285,21 @@ class CatalogGpuEnvironment {
     if (execution_) (void)execution_->DestroyStream(stream_);
   }
 
+  void MakeDecoders() {
+    if (decoder_registry_) return;
+    decoder_source_ = kernels::decode::DecodeResidentSelectedSource().value();
+    auto all = kg::Implementations();
+    const auto native = decoder_source_->Implementations();
+    all.insert(all.end(), native.begin(), native.end());
+    decoder_registry_ = std::make_unique<ex::Registry>(ex::Registry::Create(all).value());
+    decoder_launch_ = std::move(decoder_source_->Launch(0, *execution_, stream_, {}).value());
+  }
+
   std::unique_ptr<DeviceExecution> execution_;
   StreamId stream_{};
+  std::shared_ptr<const kernels::SelectedSource> decoder_source_;
+  std::unique_ptr<ex::Registry> decoder_registry_;
+  std::unique_ptr<kernels::SelectedLaunch> decoder_launch_;
   void* pool_ptr_ = nullptr;
   void* cublas_ptr_ = nullptr;
   std::unique_ptr<kg::CublasHandle> cublas_;
@@ -289,6 +319,19 @@ struct TokenFixture {
   std::function<void(std::string_view what, std::span<const float> got,
                      std::span<const double> want)>
       check;
+  // A role's stored parts as given (a multi-part encoding: NVFP4's codes,
+  // block scales and tensor scales), in place of `weight`'s values encoded
+  // by the harness; the CPU reference reads them decoded.
+  std::function<std::vector<std::pair<format::PartRole, std::vector<std::byte>>>(
+      std::uint16_t role, const format::TensorFormat& format)>
+      parts;
+  // Lower with the build's resident decoder sources beside GGML's
+  // implementations (kernels/decode: the split NVFP4 and affine products,
+  // grouped routed experts included), as a serving backend lends them.
+  bool decoders = false;
+  // Given the bound step's replay (`n` runs, then a fence: microseconds a
+  // run), after the checked run: a step-cost measurement.
+  std::function<void(const std::function<double(int n)>& replay)> time;
 };
 
 // `implementations` (when given) receives the lowered plan's selected
@@ -311,8 +354,43 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
   io.weights.resize(in->def->roles.size());
   io.weight_shapes.resize(in->def->roles.size());
   std::vector<std::vector<std::byte>> encoded(in->def->roles.size());
+  // Roles given as stored parts (TokenFixture::parts): each part's bytes.
+  std::map<std::uint16_t, std::vector<std::pair<format::PartRole, std::vector<std::byte>>>>
+      given_parts;
+  const auto views_of = [&](std::uint16_t role) {
+    std::vector<ref::PartView> views;
+    if (const auto it = given_parts.find(role); it != given_parts.end()) {
+      for (const auto& [part, bytes] : it->second) views.push_back({.role = part, .bytes = bytes});
+    } else {
+      views.push_back({.role = format::PartRole::kData, .bytes = encoded[role]});
+    }
+    return views;
+  };
   for (const RoleShape& r : *shapes) {
     const auto& f = tc.formats[r.role];
+    if (fixture != nullptr && fixture->parts) {
+      if (auto stored = fixture->parts(r.role, f); !stored.empty()) {
+        const auto list = format::PartsOf(f);
+        ASSERT_TRUE(list.has_value());
+        ASSERT_EQ(stored.size(), list->size()) << tc.ref.kind << ": role " << r.role;
+        for (const auto& [part, bytes] : stored) {
+          const auto want = list->Find(part);
+          ASSERT_TRUE(want.has_value()) << tc.ref.kind << ": role " << r.role;
+          ASSERT_EQ(bytes.size(), want->bytes) << tc.ref.kind << ": role " << r.role;
+        }
+        given_parts[r.role] = std::move(stored);
+        const std::vector<ref::PartView> views = views_of(r.role);
+        io.weights[r.role].resize(ir::Elements(f.shape));
+        const std::uint64_t matrices = format::Matrices(f);
+        const std::size_t per = io.weights[r.role].size() / matrices;
+        for (std::uint64_t m = 0; m < matrices; ++m) {
+          ASSERT_TRUE(ref::DecodeRows(f, views, m, 0, f.shape.ne[1],
+                                      std::span(io.weights[r.role]).subspan(m * per, per)));
+        }
+        io.weight_shapes[r.role] = f.shape;
+        continue;
+      }
+    }
     std::vector<float> v(ir::Elements(f.shape));
     const bool norm = f.shape.rank == 1;
     const auto range = tc.ranges.find(r.role);
@@ -364,13 +442,45 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
   auto exec = ref::Executor::Create(graph->step.graph);
   ASSERT_TRUE(exec.has_value()) << tc.ref.kind << " (" << tc.label << "): " << exec.error().detail;
 
-  std::map<ir::WeightRef, std::uint64_t> weight_addrs;
+  std::map<std::pair<ir::WeightRef, format::PartRole>, std::uint64_t> weight_addrs;
   for (const StepWeight& w : graph->step.weights) {
-    const ref::PartView part{.role = format::PartRole::kData, .bytes = encoded[w.ref.role]};
-    ASSERT_TRUE(exec->Bind(w.tensor, std::span(&part, 1)));
-    const std::uint64_t addr = mem.Allocate(encoded[w.ref.role].size() + 4096);
-    mem.Upload(addr, encoded[w.ref.role]);
-    weight_addrs[w.ref] = addr;
+    const std::vector<ref::PartView> views = views_of(w.ref.role);
+    ASSERT_TRUE(exec->Bind(w.tensor, views));
+    for (const ref::PartView& part : views) {
+      const std::uint64_t addr = mem.Allocate(part.bytes.size() + 4096);
+      mem.Upload(addr, part.bytes);
+      weight_addrs[{w.ref, part.role}] = addr;
+    }
+  }
+  // An expert array's parts, each its experts' packed extents one after
+  // another, as an opened artifact's slice binding names them (serving's
+  // Addresses::expert_part): by stage and part name. Given stored parts
+  // only (TokenFixture::parts, the experts packed at one pitch); a synthetic
+  // case's encoded table binds no slices.
+  std::map<std::pair<std::uint16_t, std::string>, kn::ExpertPartBinding> expert_parts;
+  for (const StepWeight& w : graph->step.weights) {
+    if (!w.ref.expert_array || !given_parts.contains(w.ref.role)) continue;
+    const auto& f = graph->step.graph.tensor(w.tensor).format;
+    auto one = f;
+    one.shape.rank = 2;
+    one.shape.ne[2] = one.shape.ne[3] = 1;
+    const auto extents = format::PartsOf(one);
+    ASSERT_TRUE(extents.has_value());
+    const std::uint64_t matrices = format::Matrices(f);
+    const std::vector<ref::PartView> views = views_of(w.ref.role);
+    for (const auto& [name, role] : w.parts) {
+      const auto view = std::ranges::find(views, role, &ref::PartView::role);
+      const auto extent = extents->Find(role);
+      ASSERT_TRUE(view != views.end() && extent.has_value() && matrices > 0);
+      const std::uint64_t bytes = view->bytes.size();
+      ASSERT_EQ(bytes % matrices, 0U);
+      ASSERT_GE(bytes / matrices, extent->readable);
+      expert_parts[{w.ref.stage, name}] = {.address = weight_addrs.at({w.ref, role}),
+                                           .bytes = bytes,
+                                           .pitch = bytes / matrices,
+                                           .format = one,
+                                           .role = role};
+    }
   }
 
   std::map<ir::StateRef, std::pair<std::uint64_t, std::size_t>> state_addrs;
@@ -494,7 +604,14 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
     }
   }
 
-  auto plan = pl::Plan(step.graph.Clone(), env.registry(), {.device_class = "sm_121", .arch = 121},
+  const bool decoders = fixture != nullptr && fixture->decoders;
+  const ex::Registry& registry = decoders ? env.decoder_registry() : env.registry();
+  const kg::LowerOptions lower_options{.selected_source =
+                                           decoders ? env.decoder_source() : nullptr};
+  auto plan = pl::Plan(step.graph.Clone(), registry,
+                       {.device_class = "sm_121",
+                        .arch = 121,
+                        .features = decoders ? std::uint32_t{ex::kBf16Mma} : 0U},
                        pl::Policy{},
                        {.staged = staged,
                         .written = kg::WrittenBytes,
@@ -505,8 +622,8 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
   ASSERT_TRUE(plan.has_value()) << tc.ref.kind << " (" << tc.label << "): " << plan.error().detail;
 
   kn::Addresses measure_addrs;
-  measure_addrs.weight = [&](const ir::WeightRef& ref, format::PartRole) -> std::uint64_t {
-    const auto it = weight_addrs.find(ref);
+  measure_addrs.weight = [&](const ir::WeightRef& ref, format::PartRole role) -> std::uint64_t {
+    const auto it = weight_addrs.find({ref, role});
     return it != weight_addrs.end() ? it->second : 0;
   };
   measure_addrs.state = [&](const ir::StateRef& ref) -> std::uint64_t {
@@ -518,11 +635,19 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
   measure_addrs.activation_alignment = 256;
   measure_addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
   measure_addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+  if (!expert_parts.empty()) {
+    measure_addrs.expert_part = [&](std::uint16_t stage,
+                                    std::string_view name) -> std::optional<kn::ExpertPartBinding> {
+      const auto it = expert_parts.find({stage, std::string(name)});
+      if (it == expert_parts.end()) return std::nullopt;
+      return it->second;
+    };
+  }
 
   const auto choices = kg::DeviceChoicesOf(env.launch());
   auto measured = kg::LowerStep(
       {*plan, step, tc.shape, measure_addrs, static_cast<std::uint32_t>(tc.stage.context)},
-      env.registry(), choices);
+      registry, choices, lower_options);
   ASSERT_TRUE(measured.has_value())
       << tc.ref.kind << " (" << tc.label << "): " << measured.error().detail;
 
@@ -534,8 +659,8 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
   bound_addrs.activation_bytes = act_bytes;
 
   auto lowered = kg::LowerStep(
-      {*plan, step, tc.shape, bound_addrs, static_cast<std::uint32_t>(tc.stage.context)},
-      env.registry(), choices);
+      {*plan, step, tc.shape, bound_addrs, static_cast<std::uint32_t>(tc.stage.context)}, registry,
+      choices, lower_options);
   ASSERT_TRUE(lowered.has_value())
       << tc.ref.kind << " (" << tc.label << "): " << lowered.error().detail;
   if (implementations != nullptr) {
@@ -577,13 +702,26 @@ inline void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = 
     mem.Upload(slot.device_address, it->second);
   }
 
-  auto bound = kg::BoundGraph::Bind(env.registry(), lowered->plan);
+  auto bound = decoders ? kg::BoundGraph::Bind(
+                              registry, lowered->plan, lowered->selected, env.decoder_launch(),
+                              {env.launch().workspace().base, env.launch().scratch_size(0).value()})
+                        : kg::BoundGraph::Bind(registry, lowered->plan);
   ASSERT_TRUE(bound.has_value()) << tc.ref.kind << " (" << tc.label
                                  << "): " << bound.error().detail;
   auto gpu_ran = bound->Run(env.launch());
   ASSERT_TRUE(gpu_ran.has_value())
       << tc.ref.kind << " (" << tc.label << "): " << gpu_ran.error().detail;
   env.Finish();
+  if (fixture != nullptr && fixture->time) {
+    fixture->time([&](int n) {
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < n; ++i) EXPECT_TRUE(bound->Run(env.launch()).has_value());
+      env.Finish();
+      const std::chrono::duration<double, std::micro> took =
+          std::chrono::steady_clock::now() - start;
+      return took.count() / std::max(n, 1);
+    });
+  }
 
   const auto find_kept = [&](ir::TensorId t) -> const ggml_tensor* {
     if (!t.valid()) return nullptr;

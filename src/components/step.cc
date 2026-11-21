@@ -2784,12 +2784,32 @@ std::expected<ComponentGraph, std::string> BuildComponent(
   // form of the component added, unused).
   if (formats.size() > in.def->roles.size()) return Refused("a format for no role");
   std::vector<bool> used(in.def->roles.size(), false);
+  // A role's parts as its format stores them: the role's name for one data
+  // part, "<role>.<part>" for each of a multi-part encoding's.
+  const auto parts_of = [&](std::uint16_t role) {
+    std::vector<std::pair<std::string, format::PartRole>> named;
+    const auto list = format::PartsOf(formats[role]);
+    const std::string name(in.def->roles[role].name);
+    if (!list || (list->size() == 1 && (*list)[0].role == format::PartRole::kData)) {
+      named.emplace_back(name, format::PartRole::kData);
+      return named;
+    }
+    for (const auto& part : list->parts())
+      named.emplace_back(std::format("{}.{}", name, format::PartRoleName(part.role)), part.role);
+    return named;
+  };
+  // A routed-expert role's table of every expert (rank 3): an expert array,
+  // as a serving binding marks it (spec WeightBinding::experts).
+  const auto experts_of = [&](std::uint16_t role) {
+    return in.def->roles[role].import_transform.expert != ExpertProjection::kNone &&
+           formats[role].shape.rank >= 3;
+  };
   for (const RoleShape& r : *shapes) {
     if (r.role >= formats.size()) return Refused("a format for every role it uses");
-    const RoleFormat f{
-        .format = formats[r.role],
-        .parts = {{std::format("{}", in.def->roles[r.role].name), format::PartRole::kData}},
-        .stage = {}};
+    const RoleFormat f{.format = formats[r.role],
+                       .parts = parts_of(r.role),
+                       .stage = {},
+                       .experts = experts_of(r.role)};
     if (auto checked = CheckRole(in, r, f); !checked) return std::unexpected(checked.error());
     used[r.role] = true;
   }
@@ -2857,9 +2877,8 @@ std::expected<ComponentGraph, std::string> BuildComponent(
              .weight = [&](std::uint16_t role) -> ir::TensorId {
                base::Check(role < used.size() && used[role], "a fragment uses its roles");
                if (!weights[role].valid()) {
-                 weights[role] =
-                     sb.Weight(in, role, formats[role],
-                               {{std::string(in.def->roles[role].name), format::PartRole::kData}});
+                 weights[role] = sb.Weight(in, role, formats[role], parts_of(role), std::nullopt,
+                                           experts_of(role));
                }
                return weights[role];
              },

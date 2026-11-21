@@ -2284,9 +2284,23 @@ them on the real weights through the catalog's GPU harness
 (`tests/unit/catalog_token_gpu.h`, whose `TokenFixture` gives weights,
 inputs and state and takes the outputs) against the goldens' FP32 truth.
 GGML's routed products take quantized experts only, so the MoE's F32 golden
-gates its CPU reference alone until the NVFP4 experts load. The attention
-options (q/k clips, log scaling, relative bias, sinks, output gate, K/V
-short convolutions) are open (INK-3b).
+gates its CPU reference alone. The checkpoint's own NVFP4 experts fit our split NVFP4 as stored
+(E2M1 codes low nibble first, UE4M3 block scales, the per-expert
+`amax / outer_scale_denominator` as the F32 tensor scale, w13's
+interleaved gate/up rows de-interleaved: decoded bit-exact against the
+PR's dequantization, INK-3b), and the block over them passes its gate on
+the GPU through the build's resident decoder sources (whole expert arrays,
+`llmp.decode.grouped.nvfp4.split`; the catalog harness binds each expert
+part as serving's `Addresses::expert_part` does, and `BuildComponent` marks
+a rank-3 routed-expert role an expert array). An
+F32-summed product (`router_f32`) over a quantized router lowers on its
+Q8_1-prepared input (the prepared MMVQ sums in F32, and GGML's own MMVQ/MMQ
+quantize the input to Q8_1 whatever the accumulation); a product with a
+hint stays out of the prepared group (planner/fusions.cc
+`VecQInputsMatch`). The
+attention options (q/k clips, log scaling, relative bias, per-row sinks,
+K/V short convolutions) are open; Inkling's output gate is
+`separate_output_gate` and its V norm `v_norm` as they are.
 
 **Since slice 4b (D-118)** serving reads v1 artifacts only, and no family
 has code outside its mapping data: the per-family profiles, binders and

@@ -78,7 +78,8 @@ the same rows:
 | sconv0, rows 0..63 from an empty history | 0 / 0 | 8.7e-8 / 4.4e-8 | 4.47e-3 / 2.20e-3 |
 | embed (64 ids, embed_norm weighted) | 1.01e-7 / 4.4e-8 | 1.12e-7 / 7.3e-8 | 2.70e-3 / 1.63e-3 |
 | head (4 rows, 200,058 unpadded rows, softcap 30) | 7.1e-6 / 3.2e-6 | 2.3e-7 / 1.4e-7 | 2.64e-3 / 2.19e-3 |
-| moe0 (64 rows, F32 router + bias, route scale 8) | not run | 1.74e-7 / 1.81e-7 | 3.99e-3 / 3.91e-3 |
+| moe0 (64 rows, F32 router + bias, route scale 8; F32 experts) | not run | 1.74e-7 / 1.81e-7 | 3.99e-3 / 3.91e-3 |
+| moe0 over the checkpoint's NVFP4 experts (INK-3b) | 1.44e-3 / 1.82e-3 | 1.74e-7 / 1.81e-7 | 3.99e-3 / 3.91e-3 |
 
 All pass (workstation RTX 3080 Ti, native build; spark-b: see the hand-back). The head is
 `head.linear` with `rows` 200,058 over the padded table and the stage softcap 30: no new code.
@@ -86,13 +87,71 @@ The MoE's GPU arm waits for the checkpoint's NVFP4 experts: GGML's routed produc
 quantized experts only (capabilities.cc `kQuantExperts`), and the dump's experts are the PR's
 F32 dequantization. Found on the way: an F32-accumulated (`router_f32`) router product over a
 quantized router weight refuses to lower ("a Q8_1 product input that is no preparation",
-kernels/ggml/lower.cc); Inkling's router is F32, so the catalog case runs without the flag.
+kernels/ggml/lower.cc); INK-3a ran the catalog case without the flag, INK-3b fixes it (below).
+
+## INK-3b: the MoE's NVFP4 experts on the GPU (2026-11-21)
+
+The checkpoint's routed experts (`w13_weight` U8 [128, 2304, 1152], `w13_weight_scale` F8_E4M3
+[128, 2304, 144], `w13_weight_amax` F32 [128], `w13_weight_outer_scale_denominator` F32 [1]; `w2`
+alike) are output-major rows of K / 2 code bytes and K / 16 block scales. Our split NVFP4
+(`Layout::kSplit`, codes, UE4M3 block scales, an F32 tensor scale a stack and matrix) holds them as
+stored, with w13's interleaved rows de-interleaved (gate rows, then up rows: the component's
+stacked convention, an import row relayout as `AffinePackKind::kDeinterleaveRows`) and the tensor
+scale `amax[e] / 2688` (one F32 division, as the PR's). No decoder change: the reference decoder
+(`kernels/reference/decode.cc`, low nibble first) gives **0 of 679,477,248 (w13) and 0 of
+339,738,624 (w2) values different** from the PR's own dequantization (the dump's F32 experts,
+`Inkling2LoopDequantizeExperts` + `Interleave`). The reader binding of these names (`w13_weight`,
+`_amax`, `_outer_scale_denominator`) is the Inkling mapping's (INK-4): today's stacked ModelOpt
+reader takes `gate_up_proj`/`down_proj` with `_weight_scale_2`.
+
+`inkling_golden_gpu_test` reads them from the staged checkpoint ($LLMP_INK_CHECKPOINT, else
+`<models>/models/thinkingmachines/Inkling-2-Mini@ed40e7da`) and runs moe0 through the catalog
+harness lowered with the build's resident decoder sources (`TokenFixture::decoders`: GGML's
+implementations plus `DecodeResidentSelectedSource`, as a serving backend lends them; multi-part
+weights through `TokenFixture::parts`). **Gated (spark-b, 2026-11-21): passes**, 1.44e-3 / 1.82e-3 against the BF16
+run's 3.99e-3 / 3.91e-3 (`SoftcappedMoeOverNvfp4ExpertsMatchesTheFp32Truth`; both products
+`llmp.decode.grouped.nvfp4.split`). The CPU reference over the same experts is 1.7e-7: the GPU's
+distance is the grouped kernel's own arithmetic (its tile kernel's narrowed MMA operands,
+templates.cuh `TileKernel` over the decoder's non-F32 `Mma`), within the reference's precision
+spread. Two harness gaps closed on the way: a
+routed-expert role (rank 3) is now an expert array in `components::BuildComponent`, as a serving
+binding marks it (`spec::WeightBinding::experts`), so the grouped selection sees its expert
+weight; and the harness binds each expert part as serving's `Addresses::expert_part` does (its
+experts packed at one pitch). The resident grouped call carries no route, so `BoundGraph::Run`
+suffices: no routed funder or segmented run. The decoder's bit-exact check is its own test
+(`Nvfp4ExpertsDecodeToThePrsDequantizationBitForBit`).
+
+Also: `components::BuildComponent` binds every part a role's format stores (it bound one data
+part); a Q8_1-prepared product lowers under an F32 accumulation (`router_f32`; kernels/ggml/lower.cc,
+whose prepared MMVQ sums in F32: GGML's own MMVQ/MMQ over a quantized weight quantizes the input
+to Q8_1 whatever the requested accumulation, so the router's arithmetic is unchanged), and a
+product with a hint stays out of the prepared group (planner/fusions.cc `VecQInputsMatch`); so the
+catalog's Inkling MoE case now runs `router_f32` over every router encoding (Q8_0, Q4_0 included)
+on the GPU; `ShortConvCommitTest.AVerifysCommitLeavesTheHistoryItsKeptRowsWould`
+(components_qwen38_test.cc): a two-owner verify writes no history, and its commit of the kept rows
+leaves the history a plain step of those rows does, bit for bit.
+
+Step cost of the softcapped SwiGLU from primitives (one layer-0 MoE step, NVFP4 experts, R
+one-row owners; `SoftcappedMoeStepCostAgainstPlainSwiGlu`, LLMP_INK3_TIMING=1, spark-b `--gpu` job
+`ink3c-cost`, 2026-11-21; best of 5 x 200 eager replays, not captured): softcapped against plain
+SwiGLU 342.6 / 322.7 us at R 1 (1.061x), 324.5 / 335.3 (0.968x) at R 2, 353.6 / 347.1 (1.019x) at
+R 4, 379.1 / 372.4 (1.018x) at R 8. Both arms run the same two `llmp.decode.grouped.nvfp4.split`
+products; the softcapped arm replaces `ggml.swiglu` with 11 elementwise launches. At most 6% of
+the block, within the run-to-run spread at R 2 (where the order flips): no plan item now; a fused
+softcapped GLU (the GLU kind carrying both caps) is the paper cut to take when Inkling's serving
+decode is measured end to end (INK-4).
 
 ## Open (the rest of INK-3)
 
-INK-3b: the MoE's NVFP4 experts (the checkpoint's `E2M1 · E4M3 block scale · amax[e] / 2688`
-against our NVFP4 decoders, gate/up interleave) and their GPU gate; `attention.dense` options (q scale and L2 clip, K clip, log scaling of q and
-relative states, relative bias over `relative_bias` in an explicit-scores attention, per-row
-sink projection as an extra score column, sigmoid output gate from the normed input, static and
-dynamic K/V short convolution with per-visit history state and verify commit, separate k/v input
-norms, no residual), gated on attn0, attn5 and attn5far by the same runner.
+The `attention.dense` options, gated on attn0, attn5 and attn5far by the same runner. Present
+already: the sigmoid output gate from the normed input (`separate_output_gate`), V's unweighted
+RMS norm (`v_norm`), explicit scores. To add, generic and behind spec parameters: a per-head
+learned q scale with the L2 clip `x · min(1, c / (|x| + 1e-6))` (c = 22.627 for q, 8 for the
+relative states), the K clip without scale, log scaling `1 + 0.1 log(max((pos + 1) / 8192, 1))` of
+q and of the relative states on full layers (F32 positions), separate k/v input convolutions
+(static `(conv(x) + x) / sqrt(5)` on sliding layers; dynamic `(sum_lag (static_w[lag] +
+weight_proj(x_in)[head, lag]) x[t - lag] + x) / 3` on full layers) with a per-visit history
+committed after a verify (as `conv.short`), the relative bias in the explicit-scores path
+(`wr_du`, scale, clip, `@ proj [16, 1024]`, `relative_bias` with the table permuted to [distance,
+head, row]; a padded mask's first R rows viewed before broadcasting), and per-row sinks
+(`sink_proj(x)`) as an extra score column.

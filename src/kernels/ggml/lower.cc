@@ -1785,10 +1785,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       const ir::TensorDesc& x = graph.tensor(n.src[1]);
       if (x.format.encoding == Encoding::kQ8_1) {
         // A prepared input (planner prepared_inputs): the prepared product
-        // reads both forms (shared_q8.h).
+        // reads both forms (shared_q8.h). It sums in F32, so an F32
+        // accumulation (router_f32) is its own; a hint is not.
         const ir::Node& prep = graph.node(graph.producer(graph.root(n.src[1])));
-        if (prep.key != ir::Primitive(Op::kPrepare) || p.accumulate != ir::Accumulate::kDefault ||
-            p.hint != ir::ProductHint::kNone) {
+        if (prep.key != ir::Primitive(Op::kPrepare) || p.hint != ir::ProductHint::kNone) {
           return Refused("a Q8_1 product input that is no preparation");
         }
         ggml_tensor* raw = resolve(prep.src[0]);

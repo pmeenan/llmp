@@ -402,8 +402,8 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
         {P("kernel", I(4)), P("residual", B(true)), P("scale", R(1.0 / std::sqrt(5.0)))}, {}, {1},
         decode ? Seg(0, 1, 7, 256, 1) : Seg(0, 5, 3, 256, 5), {}, {}, true, phase);
   }
-  add_joined("conv.short", 1, Site::kLayer, {.width = 64, .context = 4096}, {P("kernel", I(3))},
-             {}, {1}, {Seg(0, 3, 2, 256, 3), Seg(1, 2, 0, 256, 2)}, {}, {}, true);
+  add_joined("conv.short", 1, Site::kLayer, {.width = 64, .context = 4096}, {P("kernel", I(3))}, {},
+             {1}, {Seg(0, 3, 2, 256, 3), Seg(1, 2, 0, 256, 2)}, {}, {}, true);
 
   // attention.kda v1
   add("attention.kda", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 4},
@@ -481,8 +481,7 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {}, {}, Seg(0, 3, 0, 256, 3), {4, 0, 9});
   // 12b. Its rows RMS-normed by a learned weight (Inkling 2's embed_norm).
   add("embedding.token", 1, Site::kEmbedding, {.width = 64, .context = 4096},
-      {P("norm_eps", R(1e-6)), P("norm_weight", B(true))}, {}, {}, Seg(0, 3, 0, 256, 3),
-      {4, 0, 9});
+      {P("norm_eps", R(1e-6)), P("norm_weight", B(true))}, {}, {}, Seg(0, 3, 0, 256, 3), {4, 0, 9});
 
   // 13. ffn.glu v1
   add("ffn.glu", 1, Site::kLayer, {.width = 64, .context = 4096},
@@ -511,14 +510,14 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {}, {}, Seg(0, 3, 0, 256, 3), {}, {{12, {0.5F, 0.5F}}});
   // 14b. Inkling 2's layer: the F32 sigmoid router with its bias, the
   // selected weights normalized and scaled, the softcapped SwiGLU (softcaps
-  // small enough to saturate here). Without router_f32: an F32-accumulated
-  // product over a quantized router refuses to lower (its Q8_1-prepared
-  // input); the golden (inkling_golden_gpu_test) runs it over the F32 router.
+  // small enough to saturate here), the router F32-summed (router_f32) over
+  // every router encoding: a quantized router's product sums its Q8_1-prepared
+  // input in F32 (kernels/ggml/lower.cc, the prepared MMVQ).
   add("ffn.moe", 1, Site::kLayer, {.width = 64, .context = 4096},
       {P("activation", N("silu_softcap")), P("eps", R(1e-6)), P("expert_hidden", I(32)),
        P("experts", I(8)), P("gate_softcap", R(0.5)), P("normalize", B(true)),
        P("placement", N("none")), P("route_scale", R(8.0)), P("router", N("sigmoid_topk")),
-       P("router_bias", B(true)), P("router_input", N("stream")),
+       P("router_bias", B(true)), P("router_f32", B(true)), P("router_input", N("stream")),
        P("stacked", B(true)), P("up_softcap", R(0.8)), P("used", I(3))},
       {}, {}, Seg(0, 3, 0, 256, 3));
 

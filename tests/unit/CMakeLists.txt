@@ -1713,7 +1713,7 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(components_catalog_gpu_test PRIVATE llmp_components llmp_planner
                                                             llmp_reference_kernels llmp_ggml_kernels
-                                                            llmp_cuda_device_memory)
+                                                            llmp_decode_selected llmp_cuda_device_memory)
   llmp_gpu_gtest(components_catalog_gpu_test)
 
   # The media operations (I1) planned, lowered and run on the GPU, as built
@@ -1746,7 +1746,7 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(inkling_golden_gpu_test PRIVATE llmp_components llmp_planner
                                                         llmp_reference_kernels llmp_ggml_kernels
-                                                        llmp_cuda_device_memory)
+                                                        llmp_decode_selected llmp_cuda_device_memory)
   llmp_gpu_gtest(inkling_golden_gpu_test MODELS)
 
   # The same rotation on the GPU (planned, lowered, run) against the same

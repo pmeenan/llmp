@@ -30,6 +30,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <format>
@@ -747,6 +749,87 @@ TEST(ComponentsQwen38Test, AVerifysCommitLeavesTheStateItsKeptRowsWould) {
 
 TEST(ComponentsQwen38Test, AVerifysCommitInGroupedValueHeadOrderLeavesItsKeptRowsState) {
   VerifyCommitLeavesTheStateItsKeptRowsWould(GroupedFolds());
+}
+
+// conv.short (Inkling 2's short convolutions) through a verify and its
+// commit, as attention.gdn's: a prefill of two owners, a verify of 4 and 3
+// rows that writes no state and saves its rows, then the commit of the
+// first 2 and all 3 from those saves; the history equals a plain step of
+// the kept rows bit for bit.
+TEST(ShortConvCommitTest, AVerifysCommitLeavesTheHistoryItsKeptRowsWould) {
+  const StageFacts facts{.width = kWidth, .context = 4096};
+  const ComponentRef ref =
+      C("conv.short", {P("kernel", I(4)), P("residual", B(true)), P("scale", R(0.5))});
+  auto conv = MakeInstance(ref, facts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(conv.has_value()) << conv.error();
+  const std::vector<format::TensorFormat> formats{
+      ir::Dense(Encoding::kF32, ir::ShapeOf({4, kWidth}))};
+  std::mt19937 rng(11);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  std::vector<float> taps(4 * kWidth);
+  for (float& x : taps) x = 0.5F * u(rng);
+  std::vector<std::vector<std::byte>> weights(1, std::vector<std::byte>(taps.size() * 4));
+  ASSERT_TRUE(ref::EncodeRows(formats[0], 0, 0, taps, weights[0]));
+  const std::array<std::uint64_t, 1> cells{1};
+  const auto build = [&](const planner::StepShape& shape) {
+    auto g = BuildComponent(*conv, shape, formats, cells);
+    if (!g) {
+      std::fprintf(stderr, "conv.short build: %s\n", g.error().c_str());
+      std::abort();  // a test fixture failure, never a moved-from error
+    }
+    return std::move(*g);
+  };
+  const auto random_rows = [&](std::uint32_t rows) {
+    std::vector<float> v(kWidth * rows);
+    for (float& x : v) x = 2.0F * u(rng);
+    return v;
+  };
+  const planner::StepShape prefill{.segments = {Seg(0, 6, 0, 256, 1), Seg(1, 2, 0, 256, 1)}};
+  const auto first = build(prefill);
+  const Ran start = RunStep(first.step, prefill, {}, weights, first.weights, random_rows(8));
+  const planner::StepShape verify{.phase = planner::Phase::kVerify,
+                                  .segments = {Seg(0, 4, 6, 256, 4), Seg(1, 3, 2, 256, 3)}};
+  const auto checked = build(verify);
+  for (const StepState& st : checked.step.state) {
+    EXPECT_TRUE(st.read);
+    EXPECT_FALSE(st.written);
+  }
+  EXPECT_EQ(checked.step.saves.size(), 2U);  // the rows, a segment
+  const std::vector<float> rows = random_rows(7);
+  const Ran verified = RunStep(checked.step, verify, start.state, weights, checked.weights, rows);
+  EXPECT_EQ(verified.state, start.state);
+
+  spec::ModelSpec spec{.stages = {{.name = "target",
+                                   .embedding = C("embedding.token", {}),
+                                   .stream = {.width = kWidth},
+                                   .layers = {{.components = {ref}}}}}};
+  const auto layout = StageLayout(spec, 0, 64, 8);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  const planner::StepShape kept{.segments = {Seg(0, 2, 6, 256, 0), Seg(1, 3, 2, 256, 0)}};
+  auto commit = BuildCommit(spec, 0, kept, {.state = &*layout});
+  ASSERT_TRUE(commit.has_value()) << commit.error();
+  ASSERT_EQ(commit->state.size(), 2U);
+  for (const StepState& st : commit->state) EXPECT_TRUE(st.written);
+  const auto instances = InstancesOf(spec, 0);
+  ASSERT_TRUE(instances.has_value());
+  const std::uint16_t component = instances->layers[0][0].index;
+  std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>, std::vector<float>> saved;
+  for (const auto& [key, values] : verified.saves) {
+    const auto& [lone, what, segment] = key;
+    EXPECT_EQ(lone, conv->index);
+    EXPECT_EQ(what, "x");
+    const std::uint32_t keep = kept.segments.at(segment).rows;
+    saved[{component, what, segment}] = std::vector<float>(
+        values.begin(), values.begin() + static_cast<std::ptrdiff_t>(kWidth * keep));
+  }
+  const Ran committed = RunStep(*commit, kept, start.state, weights, {}, {}, saved);
+  const planner::StepShape plain{.segments = {Seg(0, 2, 6, 256, 2), Seg(1, 3, 2, 256, 3)}};
+  const auto direct = build(plain);
+  std::vector<float> kept_rows(rows.begin(), rows.begin() + (2 * kWidth));
+  kept_rows.insert(kept_rows.end(), rows.begin() + (4 * kWidth), rows.end());
+  const Ran want = RunStep(direct.step, plain, start.state, weights, direct.weights, kept_rows);
+  EXPECT_EQ(committed.state, want.state);
+  EXPECT_NE(committed.state, start.state);
 }
 
 // ---------------------------------------------------------------- QSA

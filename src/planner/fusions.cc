@@ -4043,6 +4043,13 @@ std::optional<Match> VecQInputsMatch(const MatchContext& c, NodeId anchor) {
   }
   const auto takes = [&](const ir::Node& q) {
     if (input(q) != x) return false;
+    // A product with a hint (a Hadamard operand) is no prepared product's.
+    // An F32 accumulation (ffn.moe's router_f32) is: the prepared product
+    // sums its Q8_1 blocks in F32, as GGML's own MMVQ/MMQ over a quantized
+    // weight does whatever the requested accumulation (both quantize the
+    // input to Q8_1 first), so preparing it once changes no arithmetic.
+    if (q.key == Prim(Op::kMatMul) && q.Params<ir::ProductParams>().hint != ir::ProductHint::kNone)
+      return false;
     const TensorId w = q.src[0];
     return c.producer(w).key == Prim(Op::kWeight) &&
            c.tensor(w).format.layout == format::Layout::kGgmlBlocks &&
