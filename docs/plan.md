@@ -1662,6 +1662,25 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
 - [x] **Isolate row 29 prompt/serial geometry with one** same-conditioned 1565-ID native/BF16 TensorFold frontier, complete finite heads and authenticated consumers/retirement. [Record](m35-record.md#plan-entry-isolate-row-29-promptserial-geometry-with-one).
 - [x] **Implement and qualify an optional same-47,172-ID** Q4_1 selected MTP head, including odd-prefix scalar/joined OneToken capture/replay, proposals/confidence, initialized state and protected-peer restore. [Record](m35-record.md#plan-entry-implement-and-qualify-an-optional-same-47172-id).
 - [x] **Selected draft-head performance limitation:** Re-measured on `spark` under the M3.5 shared component engine in bookended ABBA runs across C1, C2, and C4 (results, Spike 62). [Record](m35-record.md#plan-entry-selected-draft-head-performance-limitation).
+- [ ] **INK Inkling 2 Mini** (owner, 2026-11-20; `thinkingmachines/Inkling-2-Mini`, released
+      2026-11-20, Apache-2.0 with a linked acceptable-use policy; D-087: weight licenses never block).
+      26.4B total / 3.4B active MoE (128 routed experts, top-8, softcapped SwiGLU), text and image in
+      (ViT, 23 layers), 1M context, tiktoken vocabulary 201,024, `reasoning_effort` chat template.
+      Novel for the engine: a **looped transformer** (layers 6-17 run 3 times with shared weights, 48
+      layer visits, fixed count; each pass restarts from the pre-loop state and takes rank-64 F32
+      "message" gates from the previous pass on q, k, v and the MLP input; per-visit KV and
+      short-conv state), block attention-residuals (each layer mixes earlier blocks' outputs), learned
+      relative-position logits, dynamic K/V convolution on the global layers, QK L2-clip and log
+      scaling, and a DSpark drafter reading visits 5, 23, 41 and 48. Formats: the official NVFP4 +
+      MXFP8 ModelOpt checkpoint, GGUF (unsloth UD-Q4_K_XL / Q8_K_XL, ggml-org IQ4_NL / Q8_0), MLX
+      4-bit. References: transformers PR #51050 (unmerged), vLLM >= 0.35.0 (Spark recipe, context
+      capped at 262,144), Unsloth's llama.cpp fork. Steps: (1) archive the official checkpoint and
+      the GGUF (rule 14); (2) a vLLM reference run on a Spark (quality truth and speed comparator);
+      (3) check that the pager and the artifact format accept one weight set referenced by several
+      layer visits (D-008); (4) the new components, IR ops and mapping vocabulary through the shared
+      skeleton (D-107), official NVFP4/MXFP8 first, then GGUF, then MLX, each gated on quality and
+      speed (rule 11), batched at C1/C2/C4, with the drafter. The `TML-d24-varloop-research`
+      sibling (per-run loop count) is not in scope.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).
