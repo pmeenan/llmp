@@ -11,6 +11,7 @@
 
 #include "components/component.h"
 #include "import/parameter_folds.h"
+#include "import/transforms.h"
 #include "spec/spec.h"
 
 namespace llmp::import {
@@ -224,6 +225,39 @@ TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
       // A role read as F32 only takes F32 (the widened copy).
       if (role.f32_read) EXPECT_TRUE(std::ranges::contains(role.encodings, Encoding::kF32));
     }
+}
+
+// RE-088: a head-permuted vector widens with its permutation kept (the route
+// reorders the BF16 source and widens it in one step), a permuted one past the
+// buffered bound or a permuted matrix does not.
+TEST(ImportParameterFoldsTest, WidensAPermutedVectorUpToTheRouteBound) {
+  spec::Stage stage;
+  stage.layers.push_back({.components = {Ref("attention.gdn", {{"a_log", false}},
+                                             {{"dt_bias", "blk.0.ssm_dt.bias"}})}});
+
+  const auto run = [&](std::uint64_t heads, std::uint64_t keys, bool permute) {
+    auto o = Dense("blk.0.ssm_dt.bias", heads);
+    if (permute) {
+      auto plan = HeadPermutationPlan::Make(o.format, HeadAxis::kColumns, keys, heads, 1);
+      EXPECT_TRUE(plan) << plan.error().ToString();
+      o.permutation = std::move(*plan);
+    }
+    std::vector<TensorAssembly> outputs{std::move(o)};
+    std::vector<Tensor> sources{{.name = "blk.0.ssm_dt.bias", .format = outputs[0].format}};
+    auto widened = WidenUndeclaredParameters(stage, sources, outputs);
+    EXPECT_TRUE(widened);
+    return std::pair{widened ? widened->size() : 0U, std::move(outputs[0])};
+  };
+  auto [n, out] = run(48, 16, true);
+  EXPECT_EQ(n, 1U);
+  EXPECT_EQ(out.format.encoding, Encoding::kF32);
+  EXPECT_EQ(out.fold, ScalarFold::kIdentity);
+  ASSERT_TRUE(out.permutation);
+  EXPECT_EQ(out.permutation->format().encoding, Encoding::kBF16);  // the source it reorders
+  auto [big, kept] = run(16384, 16, true);
+  EXPECT_EQ(big, 0U);
+  EXPECT_EQ(kept.format.encoding, Encoding::kBF16);
+  EXPECT_EQ(run(48, 16, false).first, 1U);
 }
 
 }  // namespace

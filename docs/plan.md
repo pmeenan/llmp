@@ -1754,12 +1754,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           (NORMW-Q27, 2026-11-20, [report](experiments/m35-normw-q27/README.md): logits byte-identical, speed within
           range, 48/96 converts gone); Llama 3.3 70B NVFP4, AWQ, GPTQ and compressed-tensors re-imported
           (NORMW-2, 2026-11-20, [report](experiments/m35-normw-2/README.md): 161 norms each, dumps byte-identical,
-          NVFP4 and AWQ speed within bounds). Open: the importer gate that skips widening for plain BF16 stages and
-          permuted tensors (RE-088: the Qwen-Image text encoder re-imported identically, so Qwen2, Qwen-Image,
-          gpt-oss BF16 wait for the fix); re-import the rest of the report's list that does widen (Gemma 4, Muse HF,
-          Qwen3.8-27B MLX, Llama 4, Flash Next, ...), each gated; EXL3 artifacts (Mistral Medium 3.5 `c6936380`,
-          `40f14dee`, `b322f515` 145 each, Muse HF `04198a39` 209) were out of NORMW-2's scope; widening
-          reshaped/permuted parameters (HF conv taps, GDN tiled heads) is not done.
+          NVFP4 and AWQ speed within bounds). NORMW-3 (2026-11-20, [report](experiments/m35-normw-3/README.md)): head-permuted vectors widen (Qwen3.8-27B NVFP4 `ssm_dt.bias`, 48, logits byte-identical, speed 0.995-1.001x). Open: the image-pipeline component planner (`PlanComponent`, not `normalize.cc`) never widens, so Qwen-Image's text encoder (144) and DiT (65) need a widening route there (RE-088); re-import the rest of the report's list that does widen (Gemma 4, Muse HF, Qwen2, gpt-oss BF16, Qwen3.8-27B MLX, Llama 4, Flash Next, ...), each gated; EXL3 artifacts (Mistral Medium 3.5 `c6936380`, `40f14dee`, `b322f515` 145 each, Muse HF `04198a39` 209) were out of scope; widening rank-2 reshaped/permuted parameters (HF and GDN conv taps) is not done.
         *FP8P (2026-11-18, [report](experiments/m35-fp8p/README.md)):* block-FP8 prefill now runs
         the checkpoint's declared W8A8 (`fp8_inputs` at import; input quantized per row and 128-group,
         CUTLASS SM120 blockwise FP8 GEMM, `llmp.decode.fp8_gemm`, GB10 from 32 rows; D-130 amendment,

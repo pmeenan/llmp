@@ -52,11 +52,18 @@ bool Foldable(const TensorAssembly& out) {
          out.parts[0].kind == PartAssemblyKind::kCopy && out.parts[0].sources.size() == 1;
 }
 
+// The most elements a permuted fold buffers whole (PartRoutePlan::PermuteFold).
+constexpr std::uint64_t kMaxPermutedFoldElements = 8192;
+
 // Whether an output may widen: a whole dense BF16 or F16 tensor of one
-// copied source, not otherwise transformed (its roles' small_parameter
-// marker, not its size, says it is a per-channel parameter).
+// copied source, not otherwise transformed except by a head permutation of
+// at most kMaxPermutedFoldElements (the route reorders the BF16 source and
+// widens it in one step; RE-088). Its roles' small_parameter marker, not
+// its size, says it is a per-channel parameter.
 bool Widenable(const TensorAssembly& out) {
-  return !out.fold && !out.relayout_from && !out.permutation &&
+  return !out.fold && !out.relayout_from &&
+         (!out.permutation ||
+          (out.format.shape.rank == 1 && out.format.shape.ne[0] <= kMaxPermutedFoldElements)) &&
          (out.format.encoding == format::Encoding::kBF16 ||
           out.format.encoding == format::Encoding::kF16) &&
          out.format.layout == format::Layout::kDense && out.format.stacked == 1 &&
