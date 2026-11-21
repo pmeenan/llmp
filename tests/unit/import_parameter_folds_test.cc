@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -166,6 +167,64 @@ TEST(ImportParameterFoldsTest, AFoldCoversAllItsTensorsOrNone) {
   }
 }
 
+// The attention's per-dimension scale (attn.softplus_scale, a derived role of
+// attention.relative): folded when the flag is on and the mapping allows the
+// fold, left to the graph otherwise; the receipt names every governed tensor.
+TEST(ImportParameterFoldsTest, SoftplusScaleFoldHonorsTheMappingsAllowedFolds) {
+  const auto make = [](bool flag) {
+    Case c;
+    c.stage.layers.push_back(
+        {.components = {Ref("attention.relative", {{"softplus_scale", flag}},
+                            {{"query_scale", "a.0.per_dim_scale"}})}});
+    c.stage.layers.push_back(
+        {.components = {Ref("attention.relative", {{"softplus_scale", flag}},
+                            {{"query_scale", "a.1.per_dim_scale"}})}});
+    c.outputs = {Dense("a.0.per_dim_scale", 128), Dense("a.1.per_dim_scale", 128)};
+    return c;
+  };
+  const std::array<std::string_view, 1> allowed{"attn.softplus_scale"};
+  const std::array<std::string_view, 1> other{"norm.plus_one"};
+  {
+    auto c = make(true);
+    auto applied = FoldDerivedParameters(c.stage, c.outputs, allowed);
+    ASSERT_TRUE(applied) << applied.error().ToString();
+    ASSERT_EQ(applied->size(), 1U);
+    EXPECT_EQ(applied->front().fold, "attn.softplus_scale");
+    EXPECT_EQ(applied->front().outputs, (std::vector<std::uint32_t>{0, 1}));
+    for (const auto& o : c.outputs) {
+      EXPECT_EQ(o.fold, ScalarFold::kSoftplus);
+      EXPECT_EQ(o.format.encoding, Encoding::kF32);
+    }
+  }
+  {  // a mapping that does not list the fold keeps the scale raw, run-time
+    auto c = make(true);
+    auto applied = FoldDerivedParameters(c.stage, c.outputs, other);
+    ASSERT_TRUE(applied);
+    EXPECT_TRUE(applied->empty());
+    EXPECT_FALSE(c.outputs[0].fold);
+  }
+  {  // the flag off: the role holds softplus already
+    auto c = make(false);
+    auto applied = FoldDerivedParameters(c.stage, c.outputs, allowed);
+    ASSERT_TRUE(applied);
+    EXPECT_TRUE(applied->empty());
+  }
+}
+
+// The safetensors depthwise kernel [channels, 1, taps] is the role's
+// [taps, channels] taps without its unit axis, and its BF16 widens exactly.
+TEST(ImportParameterFoldsTest, DepthwiseKernelRoleSqueezesTheUnitAxisAndWidens) {
+  const components::ComponentDef* def = nullptr;
+  for (const components::ComponentDef* d : components::Catalog())
+    if (d->kind == "conv.depthwise") def = d;
+  ASSERT_NE(def, nullptr);
+  const auto role = components::RoleIndex(*def, "kernel");
+  ASSERT_TRUE(role.has_value());
+  EXPECT_EQ(def->roles[*role].import_transform.squeeze_rank, 3);
+  EXPECT_EQ(def->roles[*role].import_transform.squeeze_axes, 0b010U);
+  EXPECT_TRUE(def->roles[*role].small_parameter);
+}
+
 // The importer widens to F32 only what a role marks as a small parameter
 // (WeightRole::small_parameter) stored in an encoding the role does not
 // declare: BF16 attention biases and sinks do; a conv.spatial kernel (F16,
@@ -215,13 +274,14 @@ TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
   EXPECT_EQ(outputs[4].format.encoding, Encoding::kF16);
   EXPECT_FALSE(outputs[3].fold);
   // The marker sits on small parameters only: never on a role without a
-  // declared encoding (a bulk weight) or on a spatial kernel.
+  // declared encoding (a bulk weight) or on a spatial kernel (conv.depthwise's
+  // [taps, channels] kernel is a per-channel tap vector, as conv.short's weight).
   for (const components::ComponentDef* def : components::Catalog())
     for (const auto& role : def->roles) {
       if (!role.small_parameter && !role.f32_read) continue;
       SCOPED_TRACE(std::string(def->kind) + "." + std::string(role.name));
       EXPECT_FALSE(role.encodings.empty());
-      EXPECT_NE(role.name, "kernel");
+      if (def->kind != "conv.depthwise") EXPECT_NE(role.name, "kernel");
       // A role read as F32 only takes F32 (the widened copy).
       if (role.f32_read) EXPECT_TRUE(std::ranges::contains(role.encodings, Encoding::kF32));
     }

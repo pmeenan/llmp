@@ -147,11 +147,24 @@ double F16Double(std::uint16_t bits) noexcept {
   return std::bit_cast<double>(encoded);
 }
 
+namespace {
+// The folds that compute one value from one: 1 + w, -exp(w) and softplus
+// (log(1 + exp(w)), the stable form max(w, 0) + log1p(exp(-|w|)); binary64,
+// then rounded once to F32).
+double FoldedValue(ScalarFold fold, double value) {
+  if (fold == ScalarFold::kNormPlusOne) return value + 1.0;
+  if (fold == ScalarFold::kSoftplus)
+    return std::max(value, 0.0) + std::log1p(std::exp(-std::abs(value)));
+  return -std::exp(value);
+}
+}  // namespace
+
 std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_encoding,
                                       std::span<const std::byte> input,
                                       std::span<std::byte> output) {
   if (fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
-      fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal) {
+      fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal &&
+      fold != ScalarFold::kSoftplus) {
     return Refuse("unknown scalar fold");
   }
   const std::size_t elem_size =
@@ -218,7 +231,7 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
         return (bits | 0x00400000U) ^ (fold == ScalarFold::kANegExp ? 0x80000000U : 0U);
       }
       const double value = Bf16Double(bits);
-      const double result = fold == ScalarFold::kNormPlusOne ? value + 1.0 : -std::exp(value);
+      const double result = FoldedValue(fold, value);
       return F32Bits(result);
     }
     if (source_encoding == format::Encoding::kF16) {
@@ -232,7 +245,7 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
                (fold == ScalarFold::kANegExp ? 0x80000000U : 0U);
       }
       const double value = F16Double(bits);
-      const double result = fold == ScalarFold::kNormPlusOne ? value + 1.0 : -std::exp(value);
+      const double result = FoldedValue(fold, value);
       return F32Bits(result);
     }
     const auto bits = std::to_integer<std::uint32_t>(input[offset]) |
@@ -243,7 +256,7 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
       return (bits | 0x00400000U) ^ (fold == ScalarFold::kANegExp ? 0x80000000U : 0U);
     }
     const double value = F32Double(bits);
-    const double result = fold == ScalarFold::kNormPlusOne ? value + 1.0 : -std::exp(value);
+    const double result = FoldedValue(fold, value);
     return F32Bits(result);
   };
 

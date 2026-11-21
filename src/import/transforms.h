@@ -18,7 +18,7 @@
 
 namespace llmp::import {
 
-enum class ScalarFold : std::uint8_t { kNormPlusOne, kANegExp, kIdentity, kReciprocal };
+enum class ScalarFold : std::uint8_t { kNormPlusOne, kANegExp, kIdentity, kReciprocal, kSoftplus };
 
 // Little-endian BF16/F16/F32 -> F32. Uses binary64 arithmetic then integer
 // nearest-even F32 encoding, without hardware F32 flush-to-zero on conversion.

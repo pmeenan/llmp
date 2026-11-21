@@ -11,6 +11,7 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -283,7 +284,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
     std::span<const std::string_view> ignored, const spec::ModelSpec& spec,
     std::vector<ComponentGroup> groups, std::span<const std::string_view> ignored_prefixes,
     std::span<const spec::RecipeExpansion::Tensor> recipe_inventory,
-    std::span<const components::SpatialBuildOptions::Borrowed> lent) {
+    std::span<const components::SpatialBuildOptions::Borrowed> lent,
+    std::span<const std::string_view> import_folds) {
   if (comp.container != "safetensors" && comp.container != "gguf")
     return Bad("image component uses an unsupported source container", Rule::kContainer);
   struct PhysicalExtent {
@@ -379,11 +381,41 @@ std::expected<ComponentPlan, Error> PlanComponent(
   routes.reserve(expected_tensors.size());
   std::uint64_t payload = 0;
 
+  // The roles' declared squeezes, by the tensors they bind.
+  std::map<std::string_view, components::ImportTransform, std::less<>> squeezes;
+  for (const auto& stage : spec.stages)
+    for (const auto& layer : stage.layers)
+      for (const auto& ref : layer.components) {
+        const auto* def = components::Find(ref.kind, ref.version);
+        if (def == nullptr) continue;
+        for (const auto& w : ref.weights) {
+          const auto role = components::RoleIndex(*def, w.role);
+          if (role && def->roles[*role].import_transform.squeeze_rank != 0 && w.stage.empty())
+            squeezes.emplace(w.tensor, def->roles[*role].import_transform);
+        }
+      }
+  std::vector<std::pair<std::string_view, std::size_t>> squeezed;
   for (const auto& need : expected_tensors) {
     const auto source = source_names.find(need.name);
     const Tensor* found = source == source_names.end() ? nullptr : source->second;
     if (!found) return Bad("a component lacks a tensor its mapping names");
-    const auto shape = found->format.shape;
+    auto shape = found->format.shape;
+    // A role's declared squeeze (components::ImportTransform): a source of
+    // one more rank than the role's, one unit axis among the role's, is the
+    // same bytes without it (HF's depthwise taps [channels, 1, taps]).
+    if (shape.rank == need.shape.size() + 1 && squeezes.contains(need.name)) {
+      const auto& t = squeezes.at(need.name);
+      std::optional<std::size_t> axis;
+      for (std::size_t d = 0; d < shape.rank && !axis; ++d)
+        if (shape.rank == t.squeeze_rank && ((t.squeeze_axes >> d) & 1U) != 0 && shape.ne[d] == 1)
+          axis = d;
+      if (axis && found->format.layout == format::Layout::kDense) {
+        for (std::size_t d = *axis; d + 1 < format::kMaxDims; ++d) shape.ne[d] = shape.ne[d + 1];
+        shape.ne[format::kMaxDims - 1] = 1;
+        --shape.rank;
+        squeezed.emplace_back(need.name, *axis);
+      }
+    }
     if (shape.rank != need.shape.size())
       return Bad("a component tensor's rank is not its family's");
     for (std::size_t d = 0; d < need.shape.size(); ++d)
@@ -408,11 +440,20 @@ std::expected<ComponentPlan, Error> PlanComponent(
       return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
     }
   }
+  // The effective spec: the given one, or (when the importer folds a derived
+  // parameter) a copy whose stage carries the fold and whose components'
+  // governing flags are cleared.
+  spec::ModelSpec folded_spec;
+  bool folded = false;
+  std::vector<PlannedPartFold> planned_folds;
   // Per-channel parameters every role of which reads them as F32 only (norm
   // scales: components::WeightRole::f32_read) widen once here, exactly, as the
   // LLM route's WidenUndeclaredParameters does, instead of converting at every
   // step (RE-088). The working set is one TensorAssembly per canonical tensor,
-  // paid by ImagePipelineBound (kWidenWorkBytes a tensor).
+  // paid by ImagePipelineBound (kWidenWorkBytes a tensor). A parameter a
+  // component derives from its stored value (a role's DerivedValue: a
+  // relative attention's softplus scale) is folded here first, at the route,
+  // and recorded (FoldDerivedParameters; the stage carries the fold).
   {
     std::vector<TensorAssembly> outputs;
     outputs.reserve(canonical.tensors.size());
@@ -422,21 +463,71 @@ std::expected<ComponentPlan, Error> PlanComponent(
                          .parts = {{.part = format::PartRole::kData,
                                     .kind = PartAssemblyKind::kCopy,
                                     .sources = {routes[i].source_tensor}}}});
+    std::vector<AppliedParameterFold> applied;
+    for (const auto& stage : spec.stages) {
+      if (import_folds.empty()) break;
+      auto more = FoldDerivedParameters(stage, outputs, import_folds);
+      if (!more) return std::unexpected(more.error());
+      applied.insert(applied.end(), std::make_move_iterator(more->begin()),
+                     std::make_move_iterator(more->end()));
+    }
     std::vector<std::uint32_t> widened;
     for (const auto& stage : spec.stages) {
       auto more = WidenUndeclaredParameters(stage, comp.tensors, outputs);
       if (!more) return std::unexpected(more.error());
       widened.insert(widened.end(), more->begin(), more->end());
     }
+    for (const auto& a : applied) {
+      for (const std::uint32_t o : a.outputs) widened.push_back(o);
+      canonical.folds.push_back(a.fold);
+      planned_folds.push_back({a.fold, a.outputs});
+    }
     for (const std::uint32_t o : widened) {
       const auto parts = format::PartsOf(outputs[o].format);
       const auto data = parts ? parts->Find(format::PartRole::kData) : std::nullopt;
       if (!data) return Bad("a widened component tensor has no data part");
       routes[o].source_encoding = canonical.tensors[o].format.encoding;
-      routes[o].fold = ScalarFold::kIdentity;
+      routes[o].fold = outputs[o].fold.value_or(ScalarFold::kIdentity);
       routes[o].readable = data->readable;
       canonical.tensors[o].format = outputs[o].format;
     }
+    if (!applied.empty()) {
+      std::ranges::sort(canonical.folds);
+      folded_spec = spec;
+      folded = true;
+      for (auto& stage : folded_spec.stages) {
+        for (auto& layer : stage.layers)
+          for (auto& ref : layer.components) {
+            const auto* def = components::Find(ref.kind, ref.version);
+            if (def == nullptr) return Bad("a folded component is absent from the catalog");
+            for (const auto& w : ref.weights) {
+              const auto role = components::RoleIndex(*def, w.role);
+              if (!role) continue;
+              const auto& derived = def->roles[*role].derived;
+              if (derived.fold.empty() || std::ranges::none_of(applied, [&](const auto& a) {
+                    return a.fold == derived.fold;
+                  }))
+                continue;
+              for (auto& p : ref.params)
+                if (p.name == derived.flag) p.value = false;
+            }
+          }
+        for (const auto& a : applied) stage.folds.push_back(a.fold);
+        std::ranges::sort(stage.folds);
+        stage.folds.erase(std::unique(stage.folds.begin(), stage.folds.end()), stage.folds.end());
+      }
+      spec::Canonicalize(folded_spec);
+    }
+  }
+  const spec::ModelSpec& effective = folded ? folded_spec : spec;
+  // The squeezed tensors' canonical shapes, after any widening (which
+  // compares the source's own).
+  for (const auto& [name, axis] : squeezed) {
+    const auto at = std::ranges::find(canonical.tensors, name, &spec::SourceTensor::name);
+    auto& shape = at->format.shape;
+    for (std::size_t e = axis; e + 1 < format::kMaxDims; ++e) shape.ne[e] = shape.ne[e + 1];
+    shape.ne[format::kMaxDims - 1] = 1;
+    --shape.rank;
   }
   std::set<std::pair<std::string_view, format::PartRole>> checked_source_shapes;
   for (const auto& contract : recipe_inventory) {
@@ -456,13 +547,13 @@ std::expected<ComponentPlan, Error> PlanComponent(
   // A typed stage's borrowed bindings (a decision head's lexical rows)
   // validate against the lending stage's tensors (components::WithBorrowed).
   if (!lent.empty()) {
-    auto view = components::WithBorrowed(spec, canonical.tensors, lent);
+    auto view = components::WithBorrowed(effective, canonical.tensors, lent);
     if (!view) return Bad("a component's borrowed binding names no lent row table");
     if (auto valid = components::ValidateSpec(view->spec, view->tensors,
                                               components::ValidationPurpose::kImport);
         !valid)
       return Bad("a component's spec does not bind its own and lent tensors");
-  } else if (auto valid = components::ValidateSpec(spec, canonical.tensors,
+  } else if (auto valid = components::ValidateSpec(effective, canonical.tensors,
                                                    components::ValidationPurpose::kImport);
              !valid) {
     return Bad("a component's spec does not bind its tensors");
@@ -470,10 +561,11 @@ std::expected<ComponentPlan, Error> PlanComponent(
   return ComponentPlan{
       .checkpoint = comp,
       .canonical = std::move(canonical),
-      .spec = spec,
+      .spec = effective,
       .routes = std::move(routes),
       .payload_bytes = payload,
       .groups = std::move(groups),
+      .folds = std::move(planned_folds),
   };
 }
 
@@ -549,9 +641,15 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
   std::vector<std::string_view> consumed(mapping.ignored_tensors.begin(),
                                          mapping.ignored_tensors.end());
   for (const auto& name : expanded->value_tensors) consumed.push_back(name);
+  // The folds the mapping has the importer apply to this source's container
+  // (FoldRule::imported): a role's derived value stored in place of the raw
+  // one, recorded in the artifact.
+  std::vector<std::string_view> import_folds;
+  for (const auto& rule : mapping.folds)
+    if (rule.imported && rule.container == component.container) import_folds.push_back(rule.fold);
   auto plan = image_pipeline_detail::PlanComponent(
       component, tensors, consumed, component_spec, std::move(groups),
-      mapping.ignored_tensor_prefixes, expanded->tensors);
+      mapping.ignored_tensor_prefixes, expanded->tensors, {}, import_folds);
   if (!plan) return std::unexpected(plan.error());
   plan->mapping_architecture = std::string(mapping.architecture);
   plan->mapping_version = mapping.version;

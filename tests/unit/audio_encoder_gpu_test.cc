@@ -96,7 +96,9 @@ class AudioEncoderGpu : public ::testing::Test {
     ASSERT_TRUE(mtmd) << mtmd.error();
     auto checkpoint = mtmd->checkpoint(kGgufRepo);
     ASSERT_TRUE(checkpoint) << checkpoint.error();
-    mmproj_ = (*checkpoint)->dir / kMmproj;
+    auto tower = au::TowerSource((*checkpoint)->dir / kMmproj);
+    ASSERT_TRUE(tower) << tower.error();
+    mmproj_ = *tower;
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
     const fs::path root = base != nullptr ? base : ::testing::TempDir();
     std::error_code error;

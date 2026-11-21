@@ -1833,6 +1833,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     plan.spec_ = std::move(component->spec);
     plan.routes_ = std::move(component->routes);
     plan.groups_ = std::move(component->groups);
+    plan.planned_folds_ = std::move(component->folds);
     plan.source_ = std::move(source);
     std::vector<std::uint32_t> physical(plan.source_.files.size());
     std::iota(physical.begin(), physical.end(), 0U);

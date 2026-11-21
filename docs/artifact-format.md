@@ -1055,7 +1055,8 @@ accepted; artifacts must use the canonical identity above. What changes:
 
 **Folds and relayouts.** A `fold` record names a fold catalog entry
 (spec.h's `Folds()`: `norm.plus_one`, `ssm.a_neg_exp`,
-`gdn.value_heads_tiled`, and N3's additions; dot-separated
+`gdn.value_heads_tiled`, `attn.softplus_scale` (log(1 + exp(w)) of a
+Gemma 4 audio tower's `per_dim_scale`, binary64 and rounded once to F32), and N3's additions; dot-separated
 `[a-z][a-z0-9_]*` words, at most 64 characters) and the tensors the
 importer applied it to. A `source-fold` has the same keys and records a fold
 already present in the source, established by the selected import dialect. Each

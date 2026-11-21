@@ -416,6 +416,15 @@ std::uint64_t PublicationWorkspaceBytes(const PublicationView& plan) {
   return plan.parts != nullptr ? std::max(kFoldWorkspace, plan.parts->route_workspace_bytes())
                                : kFoldWorkspace;
 }
+// The same elements in the same order (a role's squeeze drops a unit axis).
+bool SameElements(const format::Shape& a, const format::Shape& b) {
+  std::uint64_t x = 1, y = 1;
+  for (std::size_t d = 0; d < a.rank; ++d)
+    if (__builtin_mul_overflow(x, a.ne[d], &x)) return false;
+  for (std::size_t d = 0; d < b.rank; ++d)
+    if (__builtin_mul_overflow(y, b.ne[d], &y)) return false;
+  return x == y;
+}
 std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout) {
   const auto& source = plan.source();
   const auto& tensors = plan.canonical().tensors;
@@ -503,6 +512,29 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     if (binding.size() != required)
       return Bad("part publication omits an output part", Rule::kConfig);
   }
+  if (!plan.parts) {
+    // A route-copy publication's folds (a configured spatial component's):
+    // each fold's outputs are canonical tensor indices.
+    std::set<std::string_view> fold_names;
+    for (const auto& receipt : plan.planned_folds) {
+      if (!spec::FindFold(receipt.fold) || !fold_names.insert(receipt.fold).second ||
+          receipt.outputs.empty())
+        return Bad("publication fold name or duplicate", Rule::kConfig);
+      for (const auto& stage : plan.spec().stages)
+        if (!std::ranges::contains(stage.folds, receipt.fold))
+          return Bad("publication fold absent from stage", Rule::kConfig);
+      artifact::AppliedFold fold{.name = receipt.fold, .tensors = {}};
+      std::set<std::uint32_t> folded_outputs;
+      for (const auto output : receipt.outputs) {
+        if (output >= tensors.size() || !folded_outputs.insert(output).second ||
+            tensors[output].part != format::PartRole::kData)
+          return Bad("publication fold output index or duplicate", Rule::kConfig);
+        fold.tensors.push_back(tensors[output].name);
+      }
+      std::ranges::sort(fold.tensors);
+      layout.folds.push_back(std::move(fold));
+    }
+  }
   layout.workspace.resize(static_cast<std::size_t>(PublicationWorkspaceBytes(plan)));
   layout.copies.reserve(plan.members());
   const auto add = [&](std::uint32_t si, std::uint32_t ti, Extent extent, std::uint64_t destination,
@@ -543,7 +575,7 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
             out.experts || route.extent.bytes % elem != 0 ||
             route.source_tensor >= source.tensors.size() ||
             source.tensors[route.source_tensor].format.encoding != route.source_encoding ||
-            !(source.tensors[route.source_tensor].format.shape == out.format.shape))
+            !SameElements(source.tensors[route.source_tensor].format.shape, out.format.shape))
           return Bad("copy publication fold route is not a dense F32 tensor", Rule::kConfig);
         checked =
             PartRoutePlan::Fold(*route.fold, route.extent.bytes / elem, route.source_encoding);
@@ -1681,6 +1713,7 @@ std::expected<WriteResult, Error> WriteArtifact(const ComponentPlan& plan,
                   .model_spec = plan.spec,
                   .payload = plan.payload_bytes,
                   .copy_routes = plan.routes,
+                  .planned_folds = plan.folds,
                   .groups = plan.groups,
                   .mapping_architecture = plan.mapping_architecture,
                   .mapping_version = plan.mapping_version},

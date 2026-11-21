@@ -27,6 +27,9 @@ struct ComponentPlan {
   std::uint64_t payload_bytes = 0;
   // Each canonical tensor's group, in its order; empty: as the spec binds it.
   std::vector<ComponentGroup> groups{};
+  // The folds the importer applied at the routes (spec.h's catalog), each
+  // with the canonical tensors it folded (indices into `canonical.tensors`).
+  std::vector<PlannedPartFold> folds{};
   // The mapping that planned it (an image pipeline's, or a configured
   // spatial component's) and its version, recorded in the manifest's
   // importer (and compared by image component reuse); empty: none.

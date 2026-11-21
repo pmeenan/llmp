@@ -2118,8 +2118,8 @@ reciprocal square root) and constants, tried in order per layer type,
 ratio rules deriving parameters from two keys (`ParamRule::FromRatio` and
 `FromOrRatio` over `numerator_key` and `divisor_key`),
 requirements on source values, and folds from a fixed catalog
-(`norm.plus_one`, `ssm.a_neg_exp`, `gdn.value_heads_tiled`, and the importer's
-`mla.kv_b_split`, below) asserted per source container; a stage's folds are its source container's with the
+(`norm.plus_one`, `ssm.a_neg_exp`, `gdn.value_heads_tiled`, `attn.softplus_scale`,
+and the importer's `mla.kv_b_split`, below) asserted per source container; a stage's folds are its source container's with the
 folds its importer recorded (`Source::folds`). Mappings are validated like untrusted input.
 Synthesis binds every source tensor to exactly one rule and every
 required role to a tensor, and resolves every parameter. The native
@@ -4375,7 +4375,20 @@ D-107), imported from a GGUF mmproj with `llmp import MMPROJ --component
 audio` by the `clip_audio` mapping (`spec/mappings/audio_conformer.cc`,
 llama.cpp's `clip` architecture read for its audio tower; the vision tower
 beside it is another component and is left out). Its projector type selects
-the topology; only `gemma4a` is mapped and any other is refused.
+the topology; only `gemma4a` is mapped and any other is refused. The same
+tower imports from Gemma 4's own safetensors release (`llmp import DIR
+--component audio`, the `AudioGemma4Mapping`, AUDIO-2): the two source
+dialects share one recipe body (`audio_conformer_recipe.inc`) and differ in
+tensor and key names. Two conventions differ from the mmproj and are the
+importer's: `attention.relative`'s `query_scale` role derives
+`softplus(per_dim_scale)` (flag `softplus_scale`, fold `attn.softplus_scale`:
+binary64, one rounding to F32, recorded as a `fold` over the twelve scales; the
+stage carries the fold and the flag is cleared), and `conv.depthwise`'s
+`kernel` role squeezes the checkpoint's `[channels, 1, taps]` unit axis (the
+role's import transform) and widens BF16 exactly to F32 (a small parameter); the subsampling `conv.spatial` kernels stay BF16 and the bias-free convolution reads them through an exact convert to F32.
+A flag set with no fold leaves softplus to the graph; the fold and the flag
+together are refused. The safetensors recipe applies only to the attention the
+component computes (chunks of 12, no right context, SiLU); any other refuses.
 
 - **The input contract is `audio.input`** (`components/audio_blocks.cc`):
   the reference feature extractor's front end as parameters (rate, frame,

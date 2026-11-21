@@ -11,6 +11,8 @@
 namespace llmp::spec::mappings {
 
 const Mapping& AudioClipMapping();
+// Gemma 4's safetensors release's audio tower (model.audio_tower.*).
+const Mapping& AudioGemma4Mapping();
 
 }  // namespace llmp::spec::mappings
 

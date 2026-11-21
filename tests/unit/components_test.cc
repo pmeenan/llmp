@@ -4018,7 +4018,7 @@ TEST(ComponentCatalogTest, ImportTransformsAreConsistentWithTheirComponents) {
   }
   EXPECT_EQ(ordered, 8U);  // GDN's tiled roles
   EXPECT_EQ(experts, 4U);  // a MoE's gate, up, down and source-stacked gate_up
-  EXPECT_EQ(squeezed, 9U);  // conv.short's weight among them
+  EXPECT_EQ(squeezed, 10U);  // conv.short's weight and conv.depthwise's kernel among them
   EXPECT_GE(tables, 5U);
   EXPECT_EQ(ImportTransformOf("ffn.moe", 1, "no-such-role"), nullptr);
   EXPECT_EQ(ImportTransformOf("no.such", 1, "table"), nullptr);

@@ -49,6 +49,7 @@
 #include "artifact/layout.h"
 #include "base/json.h"
 #include "base/sha256.h"
+#include "cli/import.h"
 #include "components/step.h"
 #include "expected_error.h"
 #include "format/encoding.h"
@@ -1714,6 +1715,142 @@ TEST_F(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     ASSERT_TRUE(doc.has_value());
     EXPECT_TRUE(doc->root().is_object());
   }
+}
+
+// Gemma 4 E4B's safetensors audio tower (`--component audio`): every tensor
+// the artifact stores is the checkpoint's value, the depthwise taps and BF16
+// norms widened exactly to F32, and `per_dim_scale` softplus'd once (the
+// attn.softplus_scale fold, recorded) as llama.cpp's mmproj converter stores it.
+// The truth is the checkpoint's own bytes, and softplus computed in long
+// double; the mmproj comparison and the encoder's gate against transformers
+// are docs/experiments/m35-p4-audio's.
+class ImportAudioModelsTest : public testing::Test {};
+
+float Bf16Value(const std::byte* p) {
+  std::uint16_t bits = 0;
+  std::memcpy(&bits, p, 2);
+  return std::bit_cast<float>(std::uint32_t{bits} << 16U);
+}
+
+TEST_F(ImportAudioModelsTest, Gemma4SafetensorsTowerStoresTheCheckpointsValues) {
+  const std::filesystem::path path = Models() / "models/google/gemma-4-E4B-it@ee0ef602";
+  LLMP_SKIP_UNLESS_STAGED(path);
+  const auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+  {
+    // The plan's digests, which an approval pins.
+    const auto bound = NormalizationBound(*checkpoint, {.component = "audio"});
+    ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+    const auto plan = Normalize(*checkpoint, {bound->metadata_bytes, bound->work_units}, nullptr,
+                                {.component = "audio"});
+    ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+    ReportNormalized("gemma-4-e4b-it-audio-safetensors", *plan);
+  }
+  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const std::filesystem::path scratch =
+      base != nullptr ? std::filesystem::path(base) : std::filesystem::path(testing::TempDir());
+  std::string root = (scratch / "import-audio-XXXXXX").string();
+  ASSERT_NE(mkdtemp(root.data()), nullptr);
+  const std::filesystem::path store = std::filesystem::path(root) / "store";
+  std::filesystem::create_directory(store);
+  ASSERT_EQ(chmod(store.c_str(), 0700), 0);
+  const std::string source = path.string(), store_arg = store.string();
+  const std::array<std::string_view, 5> args{source, "--store", store_arg, "--component", "audio"};
+  std::FILE* out = std::tmpfile();
+  std::FILE* err = std::tmpfile();
+  ASSERT_TRUE(out != nullptr && err != nullptr);
+  const int rc = cli::Import(args, out, err);
+  const auto read_all = [](std::FILE* f) {
+    std::string text;
+    std::rewind(f);
+    std::array<char, 4096> buffer{};
+    while (const auto n = std::fread(buffer.data(), 1, buffer.size(), f))
+      text.append(buffer.data(), n);
+    return text;
+  };
+  ASSERT_EQ(rc, 0) << read_all(err);
+  const std::string printed = read_all(out);
+  std::fclose(out);
+  std::fclose(err);
+  const auto space = printed.find(' ');
+  ASSERT_NE(space, std::string::npos) << printed;
+  const std::string id = printed.substr(space + 1, 64);
+  auto opened = artifact::Artifact::Open(store / id);
+  ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+  const artifact::Artifact& a = *opened;
+  for (const auto& source_file : a.sources())
+    std::printf("source %s %s %llu\n", source_file.name.c_str(),
+                base::ToHex(source_file.sha256).c_str(),
+                static_cast<unsigned long long>(source_file.bytes.value()));
+  std::printf("artifact %s architecture %s container %s resources %zu\n", id.c_str(),
+              a.model().architecture.c_str(), a.model().container.c_str(), a.resources().size());
+  // One recorded fold over the twelve blocks' scales, nothing else.
+  ASSERT_EQ(a.folds().size(), 1U);
+  EXPECT_EQ(a.folds()[0].name, "attn.softplus_scale");
+  EXPECT_EQ(a.folds()[0].tensors.size(), 12U);
+  EXPECT_TRUE(a.source_folds().empty());
+  const auto stored_spec = spec::StoredSpec(a);
+  ASSERT_TRUE(stored_spec.has_value()) << stored_spec.error();
+  ASSERT_EQ(stored_spec->stages.size(), 1U);
+  EXPECT_EQ(stored_spec->stages[0].folds, std::vector<std::string>{"attn.softplus_scale"});
+
+  const auto bytes_of = [&](const artifact::Placement& p) {
+    const artifact::Group& g = a.groups()[p.group];
+    const artifact::Shard& shard = a.shards()[g.shard];
+    std::ifstream in(store / id / shard.path, std::ios::binary);
+    in.seekg(static_cast<std::streamoff>(shard.data_offset.value() + g.offset.value() +
+                                         p.offset.value()));
+    std::vector<std::byte> bytes(p.bytes.value());
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    EXPECT_TRUE(in.good());
+    return bytes;
+  };
+  std::size_t folded = 0, widened = 0, copied = 0, squeezed = 0;
+  for (std::uint32_t r = 0; r < a.resources().size(); ++r) {
+    const artifact::Resource& resource = a.resources()[r];
+    const Tensor* from = checkpoint->FindTensor(resource.name);
+    ASSERT_NE(from, nullptr) << resource.name;
+    ASSERT_TRUE(resource.format.has_value());
+    const auto stored = bytes_of(a.ResourcePlacement(r).value());
+    std::vector<std::byte> source_bytes(from->extent.bytes);
+    ASSERT_TRUE(checkpoint->Read(from->extent, 0, source_bytes).has_value()) << resource.name;
+    const bool per_dim = resource.name.ends_with(".self_attn.per_dim_scale");
+    if (resource.format->encoding == format::Encoding::kF32 &&
+        from->format.encoding == format::Encoding::kBF16) {
+      ASSERT_EQ(stored.size(), source_bytes.size() * 2) << resource.name;
+      for (std::size_t i = 0; i < source_bytes.size() / 2; ++i) {
+        float got = 0;
+        std::memcpy(&got, stored.data() + i * 4, 4);
+        const float value = Bf16Value(source_bytes.data() + i * 2);
+        if (per_dim) {
+          const long double x = value;
+          const long double truth = std::max(x, 0.0L) + std::log1pl(std::exp(-std::fabs(x)));
+          const auto want = static_cast<float>(truth);
+          // One rounding to F32 of the exact value, up to its last place.
+          EXPECT_LE(std::fabs(got - want), std::ldexp(std::fabs(want), -22))
+              << resource.name << ' ' << i;
+        } else {
+          EXPECT_EQ(got, value) << resource.name << ' ' << i;
+        }
+      }
+      folded += per_dim ? 1U : 0U;
+      widened += per_dim ? 0U : 1U;
+      squeezed += resource.name.ends_with(".depthwise_conv1d.weight") ? 1U : 0U;
+    } else {
+      EXPECT_FALSE(per_dim) << resource.name;
+      EXPECT_EQ(stored, source_bytes) << resource.name;
+      ++copied;
+    }
+  }
+  // 12 scales, the 12 depthwise taps and the 12 x 6 + 2 norms, the output
+  // bias and the three clamp-free tensors widened; the matrices copied.
+  EXPECT_EQ(folded, 12U);
+  EXPECT_EQ(squeezed, 12U);
+  EXPECT_GT(widened, 12U);
+  EXPECT_GT(copied, 100U);
+  RecordProperty("resources", static_cast<int>(a.resources().size()));
+  std::error_code error;
+  std::filesystem::remove_all(root, error);
 }
 
 }  // namespace

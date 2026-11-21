@@ -1848,6 +1848,32 @@ constexpr Approval Gemma4Vision(std::string_view name, std::span<const SourceRec
 constexpr std::array kGemma4E4bAudioSources{SourceReceipt{
     "mmproj-BF16.gguf", "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
     991552320ULL}};
+// The same tower imported from Gemma 4 E4B's own safetensors release (the
+// AudioGemma4Mapping, slice AUDIO-2): `per_dim_scale` folded to softplus at
+// import (attn.softplus_scale over the twelve blocks' scales), the depthwise
+// taps squeezed and the BF16 norms and taps widened to F32. Its encoder gate
+// passed against transformers within the same BF16 spread
+// (docs/experiments/m35-p4-audio, "The safetensors audio tower").
+constexpr std::array kGemma4E4bAudioSafetensorsSources{
+    SourceReceipt{"chat_template.jinja",
+                  "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5", 18569ULL},
+    SourceReceipt{"config.json",
+                  "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4", 5145ULL},
+    SourceReceipt{"generation_config.json",
+                  "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de", 208ULL},
+    SourceReceipt{"model.safetensors",
+                  "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+                  15992595884ULL},
+    SourceReceipt{"processor_config.json",
+                  "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c", 1689ULL},
+    SourceReceipt{"tokenizer.json",
+                  "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f", 32169626ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633", 3082ULL}};
+constexpr std::array<std::string_view, 1> kGemma4AudioFolds{"attn.softplus_scale"};
+constexpr std::array kGemma4AudioFoldTensors{
+    ApprovedTransform{"attn.softplus_scale", 12,
+                      "60eec3022c2600c82685e01b813270d21c50a99a00dbfd553fce206bc47e6a32"}};
 // Qwen3.8-27B's Qwen3-VL tower (the clip mapping's qwen3vl_merger
 // projector, slice P3b-1b): its rows within twice llama.cpp mtmd's own
 // encoder spread on four images, the discriminating control outside
@@ -1932,6 +1958,17 @@ constexpr std::array kEncoderApprovals{
              .tensors = 272,
              .inventory = "2da5ebf58c4bda7ad9701203235157280265cfb7acc8a254bee1de4b471864d7",
              .spec = "c68c36737a11c3f8f1e2e3f637d2ce4792939e4b216cda6433eff5d252da33d2",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "gemma-4-e4b-it-audio-safetensors",
+             .label = "Gemma4Audio",
+             .architecture = "gemma4",
+             .container = "safetensors",
+             .folds = kGemma4AudioFolds,
+             .sources = kGemma4E4bAudioSafetensorsSources,
+             .fold_tensors = kGemma4AudioFoldTensors,
+             .tensors = 272,
+             .inventory = "d01dbdf8d6242fcffac0adef8de5cf646e5b579901c6e6e2a6ef900853d639a1",
+             .spec = "ea040fe91748976faf72d702478398cedd6a4b42770752197e793f80697aa424",
              .policy = ApprovedPolicy::kNone},
 };
 }  // namespace

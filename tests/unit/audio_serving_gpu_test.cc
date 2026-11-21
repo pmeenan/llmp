@@ -170,7 +170,9 @@ class AudioServingGpu : public ::testing::Test {
       g_unavailable = "no staged checkpoint " + std::string(kRepo) + ": " + checkpoint.error();
       return;
     }
-    auto encoder = Import((*checkpoint)->dir / "mmproj-BF16.gguf", true);
+    auto tower = au::TowerSource((*checkpoint)->dir / "mmproj-BF16.gguf");
+    if (!tower) return;
+    auto encoder = Import(*tower, true);
     auto llm = Import((*checkpoint)->dir / "gemma-4-E4B-it-Q8_0.gguf", false);
     if (!encoder || !llm) {
       std::fprintf(stderr, "import failed: %s %s\n", encoder ? "" : encoder.error().c_str(),

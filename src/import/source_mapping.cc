@@ -366,7 +366,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         !table.tensor_aliases.empty() || !table.key_aliases.empty() ||
         !table.requirements.empty() || !table.lists.empty() || !table.semantic_tensors.empty() ||
         !table.shapes.empty() || !table.row_indices.empty() || !table.tensor_presence.empty() ||
-        !table.folds.empty() || !table.policies.empty() || !table.reads.empty() ||
+        !table.policies.empty() || !table.reads.empty() ||
         table.draft != nullptr || table.companion != nullptr ||
         table.pipeline != spec::PipelineKind::kImage || table.role != table.stage_recipe->role ||
         table.stage != table.stage_recipe->name || table.ignored_tensor_prefixes.size() > 8)

@@ -1763,6 +1763,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::DeepSeek2Mapping(),      &mappings::Mistral4Mapping(),
       &mappings::QwenImageVaeMapping(),   &mappings::MingTransformerMapping(),
       &mappings::VisionClipMapping(),     &mappings::AudioClipMapping(),
+      &mappings::AudioGemma4Mapping(),
       &mappings::NemotronHMapping(),      &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),          &mappings::Llama4Mapping(),
       &mappings::MuseGlimmerMapping(),    &mappings::Eagle3Mapping(),
@@ -2337,7 +2338,7 @@ Status ValidateMapping(const Mapping& m) {
         !m.context_key.empty() || !m.softcap_key.empty() || !m.layer_types.empty() ||
         !m.layer_type_key.empty() || !m.layer_type_interval_key.empty() ||
         !m.layer_type_codes.empty() || !m.layer_flags_key.empty() || !m.slots.empty() ||
-        !m.tensors.empty() || !m.params.empty() || !m.folds.empty() || !m.reads.empty() ||
+        !m.tensors.empty() || !m.params.empty() || !m.reads.empty() ||
         !m.policies.empty() || m.serving != nullptr || m.draft != nullptr ||
         m.companion != nullptr || !m.key_prefix.empty() || m.unprefixed_keys ||
         !m.tensor_prefix.empty() || !m.source_key_prefix.empty() || !m.layer_count_key.empty() ||
@@ -2357,6 +2358,9 @@ Status ValidateMapping(const Mapping& m) {
         return Refuse(where, "invalid configuration key classification in spatial mapping");
     for (const auto key : m.null_semantics)
       if (!IsText(key)) return Refuse(where, "invalid null key in spatial mapping");
+    for (const auto& fold : m.folds)
+      if (!FindFold(fold.fold) || !IsName(fold.container))
+        return Refuse(where, "invalid fold rule in spatial mapping");
     for (const auto pattern : m.ignored_tensors)
       if (!IsPattern(pattern, pattern.find(kLayerField) != std::string_view::npos))
         return Refuse(where, "invalid ignored tensor pattern in spatial mapping");

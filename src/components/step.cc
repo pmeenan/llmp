@@ -3272,7 +3272,8 @@ std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& mod
       const auto at = tensors.find(name);
       if (at == tensors.end() || (!at->second->storage.empty() && at->second->storage != name))
         return Refused("preprocessing receipt does not name canonical tensor storage");
-      if (!receipt.source && (receipt.name == "norm.plus_one" || receipt.name == "ssm.a_neg_exp") &&
+      if (!receipt.source && (receipt.name == "norm.plus_one" || receipt.name == "ssm.a_neg_exp" ||
+           receipt.name == "attn.softplus_scale") &&
           (at->second->format.encoding != format::Encoding::kF32 ||
            at->second->part != format::PartRole::kData))
         return Refused("native scalar fold does not carry its F32 data part");

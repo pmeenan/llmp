@@ -512,7 +512,9 @@ TEST(SpatialComponentsTest, ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding) {
   ASSERT_FALSE(tall);
   EXPECT_NE(Failed(tall).value_or("").find("at most 3 rows"), std::string::npos)
       << Failed(tall).value_or("");
-  // An F32 kernel builds; a BF16 one is refused at emission.
+  // An F32 kernel builds; a BF16 one (Gemma 4's safetensors audio
+  // subsampling) builds too, through an exact convert to F32; any other
+  // encoding is refused at emission.
   Budget budget;  // outlives each graph it pays for
   const auto build = [&](format::Encoding encoding) {
     spec::Stage stage{.name = "vit", .role = spec::StageRole::kVae, .artifact = 0};
@@ -531,9 +533,11 @@ TEST(SpatialComponentsTest, ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding) {
   auto f32 = build(format::Encoding::kF32);
   EXPECT_TRUE(f32) << Failed(f32).value_or("");
   auto bf16 = build(format::Encoding::kBF16);
-  ASSERT_FALSE(bf16);
-  EXPECT_NE(Failed(bf16).value_or("").find("of an F32 kernel"), std::string::npos)
-      << Failed(bf16).value_or("");
+  EXPECT_TRUE(bf16) << Failed(bf16).value_or("");
+  auto f16 = build(format::Encoding::kF16);
+  ASSERT_FALSE(f16);
+  EXPECT_NE(Failed(f16).value_or("").find("of an F32 kernel"), std::string::npos)
+      << Failed(f16).value_or("");
 }
 
 TEST(SpatialComponentsTest, ExpandedSpatialFragmentsFitTheirBuildSpatialStepNodeBounds) {

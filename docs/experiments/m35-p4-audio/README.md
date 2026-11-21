@@ -591,17 +591,152 @@ is loose by design, not close. The shared `-LE 'models|timing'` set was not run 
 its queued job timed out in the spark queue before starting, and the slice changes only this
 `models` test, reference tooling and docs.
 
+## The safetensors audio tower (AUDIO-2)
+
+Gemma 4 E4B's audio tower imports from the release's own safetensors
+(`google/gemma-4-E4B-it@ee0ef602`, `model.audio_tower.*` and
+`model.embed_audio.*`) with `llmp import SOURCE --component audio`, beside the
+mmproj's path. The two are the same recipe body
+([`audio_conformer_recipe.inc`](../../../src/spec/mappings/audio_conformer_recipe.inc)),
+each source dialect naming its own tensors and keys (`AudioClipMapping`, GGUF;
+`AudioGemma4Mapping`, safetensors).
+
+- **What differs from the mmproj, tensor for tensor.** All 752 tensors of the
+  release's tower were compared with the mmproj's (a script over both files'
+  headers and bytes, 2026-11-21): the matrices, norms, convolution kernels, the
+  output projection, its bias, the embedder and the clamp scalars are the same
+  values (the mmproj holds the BF16 ones widened to F32 where it says F32).
+  Three conventions differ: `per_dim_scale` is the raw parameter (the mmproj has
+  `softplus(per_dim_scale)`: maximum difference 1.5e-8, F32's rounding); the
+  depthwise taps are `[channels, 1, taps]` (the mmproj's `[channels, taps]`);
+  and the norm names the mmproj swaps (`conv_norm`/`norm_conv`, llama.cpp's own
+  comment) are HF's.
+- **The fold.** `attn.softplus_scale` (spec catalog; `FoldRule` of the
+  safetensors mapping, `imported`) is a role's derived value
+  (`attention.relative`'s `query_scale`, flag `softplus_scale`): the importer
+  routes `per_dim_scale` through `softplus` once, in binary64 with one rounding
+  to F32 (`max(x, 0) + log1p(exp(-|x|))`), stores it F32, records the fold
+  (artifact `fold` transformation over the twelve tensors; the stage carries it;
+  the recipe's flag is cleared) and leaves the GGUF's already-converted values
+  alone (no fold recorded there: that artifact is unchanged). A raw scale left
+  to the graph (flag set, no fold) computes `softplus` on device; both set is an
+  error. The fold is tested on sixteen words against Python's `math`
+  (`ImportTransformsTest.SoftplusMatchesPythonOnBf16Words`), and the fold's
+  role-level application and allowed-fold filter by
+  `ImportParameterFoldsTest.SoftplusScaleFoldHonorsTheMappingsAllowedFolds` (CPU).
+  A differing attention (another chunk size, a right context or activation)
+  refuses at import because the recipe's condition is false, not for a
+  projector type.
+- **The convolution layout.** `conv.depthwise`'s `kernel` role declares the
+  squeeze of a unit axis (`ImportTransform::squeeze_*`, the role's, never the
+  architecture's) and is a small parameter: HF's `[C, 1, K]` BF16 is stored
+  `[C, K]` F32 (the same bytes, widened exactly), as every f32_read parameter is.
+- **Geometry.** `config.json`'s `audio_config` where it states it (width, blocks,
+  heads, `rms_norm_eps`, the residual weight, the soft cap, the attention's left
+  context); the tensors where not (the feed-forward width, the projected width
+  and the 128 mel bins, which two stride-2 convolutions tie to the folded
+  width). The recipe is this tower only when the attention is exactly the one it
+  computes (`attention_chunk_size` 12, `attention_context_right` 0, SiLU): any
+  other refuses at import.
+- **Import test** (`ImportAudioModelsTest.Gemma4SafetensorsTowerStoresTheCheckpointsValues`,
+  a `models` test): every stored tensor is the checkpoint's bytes, or its exact
+  widening, or (the scales) `softplus` of it in long double to within F32's
+  last place; one recorded fold over twelve tensors, none in the source folds.
+
+### Gate
+
+The gates are AUDIO-G's and the bounds the same, pre-registered earlier and
+unchanged (`bounds-p4.json` sha256 `f556d767...`, `bounds-p4b4.json` sha256
+`66b69583...`): the tests take the tower from the safetensors artifact when
+`LLMP_AUDIO_TOWER=safetensors` (`tests/support/audio_golden.h`), the decoder and
+the truth unchanged. Artifact `9e722ce4...955d` (spec `ea040fe9...a424`,
+inventory `d01dbdf8...39a1`, 272 tensors, container `safetensors`,
+architecture `gemma4`; sources `google/gemma-4-E4B-it@ee0ef602`: `config.json`,
+`model.safetensors` 15,992,595,884 bytes, tokenizer, template and processor
+files), imported with `llmp import SOURCE --component audio` from the pinned
+NAS checkpoint on `spark-b` (2026-11-21, spark-native, this tree).
+
+- **Encoder** (`AudioEncoderGpu.TowerMatchesTransformersWithinItsPrecisionSpread`,
+  `spark-b`, `--gpu-functional`): the tower against transformers' F32 rows, every
+  window inside its bound, the host path and the resampled path included. Rel RMS
+  / least cosine (bound): lights 0.0020 / 1.0000 (0.0079 / 0.9998), library
+  0.0024 / 0.9999 (0.0331 / 0.9401), forecast 0.0023 / 0.9998 (0.0171 / 0.9781),
+  garden 0.0141 / 0.9571 (0.0313 / 0.8019), garden + forecast's second window
+  0.0022 / 1.0000 (0.0094 / 0.9987); resampled lights 0.0204 / 0.9937 (0.0213 /
+  0.9932), resampled library 0.0631 / 0.8295 (0.0645 / 0.8272). The
+  tower's weights are the mmproj's (740 of 752 tensors equal, the 12 scales within
+  3.6e-8), so the rows are expected to be the GGUF tower's; no row-for-row
+  comparison with it was run.
+  `AWindowDoesNotDependOnItsBatchPeer` passes.
+- **Pooled scores** (`SpreadClipScoresWithinThePooledSpread`, 12 clips, both
+  prompts): mean |dNLL| 0.00016-0.00339 (short, bound 0.01759) and 0.00039-0.00483
+  (card, bound 0.03838) a clip, top-1 agreement at or above its bound on every clip,
+  0 tokens differing from the solo run on every clip.
+- **Corpus WER** (`SpreadClipTranscriptsCorpusWerWithinTransformersArms`):
+  short prompt 0.0290 (8 of 276 words, bound 0.0326), card prompt 0.0435 (12 of
+  276, bound 0.0471): the same counts as AUDIO-G's run with the GGUF tower.
+- **Approval** `gemma-4-e4b-it-audio-safetensors` (`src/runtime/approvals.cc`):
+  the artifact's inventory, spec, the seven source receipts and the fold record
+  (`attn.softplus_scale` over 12 tensors, digest `60eec302...`);
+  `AudioEncoderGpu.TheImportedTowerIsTheApprovedOne` and `ApprovalsModels` pass.
+- **Not a gate result, found on the way.** The first native run failed before any
+  bound was read: `conv.spatial` without a bias took only an F32 kernel and the
+  checkpoint's subsampling kernels are BF16 (the mmproj's F32 are the same values
+  widened), so the tower refused to build. The component now widens a BF16 bias-free
+  kernel with an exact convert (a few KiB; the artifact is unchanged).
+  The first corpus-WER run, at `--mem 40G`, stopped at "diagnostic budget cap exceeds the
+  ordinary dynamic budget" (a sizing of the job, not of the test; AUDIO-G's `--mem 60G`
+  runs it) and was rerun at 60G.
+
 ## Not done
 
-- **Multi-sample precision spreads:** done, see below (AUDIO-G).
-- **Audio beside images in one model.** E4B's vision tower is not built,
-  so no single model takes both; audio prompts batch with text prompts
-  (open, not started in AUDIO-G).
+- **Multi-sample precision spreads:** done (AUDIO-G).
+- **The safetensors audio tower:** done (AUDIO-2, above), for E4B. E2B's tower
+  (`google/gemma-4-E2B-it`) maps the same way and is not staged or gated here
+  (no E2B reference run).
+- **Audio beside images in one model.** Not started in code: it needs E4B's
+  vision tower (below) and a model with two typed encoders. See "Audio beside
+  images" below for what the survey found.
 - **FLAC, MP3 and Ogg decoding.** No permissive decoder is admitted to the
   source lock yet; these containers are refused honestly.
-- **The safetensors audio tower.** Only the mmproj is mapped. The
-  safetensors tower needs `softplus(per_dim_scale)` folded at import and
-  its convolution layout.
 - **E4B's vision tower.** It is needed for images on E4B (and audio beside
   images in one model). Its clamps now have a home (`projection.spatial`),
   but it lacks `std_bias`/`std_scale`, and its recipe is not written.
+
+### Audio beside images (AUDIO-2 survey, not implemented)
+
+Nothing of this is built. What the survey found, for the slice that builds it:
+
+- **E4B's vision tower is two things away from the 26B/31B recipe**
+  (`vision_siglip.cc`, `gemma4v`). The release's `vision_config` has
+  `standardize: false` (no `std_bias`/`std_scale`: the recipe's standardize
+  step must be conditional on the tensors) and every linear is clipped
+  (`use_clipped_linears`; 16 blocks of Q/K/V/O/gate/up/down, each with the four
+  clamp scalars, the audio tower's mechanism: `T()` parameters on
+  `projection.spatial`). Its text decoder has `use_bidirectional_attention:
+  null`, so its image rows attend causally in the LLM (`span_layers` `none`),
+  not the 26B/31B's `windowed`; a GGUF mmproj states neither, so the safetensors
+  release (as for the audio tower) is the source that says it. Measured:
+  `llmp import mmproj-BF16.gguf --component vision` on the E4B mmproj refuses at
+  its first clamp scalar ("a component tensor its image mapping neither reads
+  nor leaves out"), on the workstation's `cpu` build.
+- **No reference exists yet for E4B images.** `tools/reference/vision_hf_gemma4_golden.py`
+  has run for the 26B/31B releases; the tower's gate is its F32 against its BF16
+  (the truth's own spread), as the audio tower's was.
+- **A model with two encoders is the larger change.** `ModelEntry::encoder`
+  (`config/node_config.h`), `VisionLlm`'s one `VisionEncoderBuild`/`VisionContract`
+  (`runtime/engine_vision.h`), `ComponentVisionEncoderBuild` and its two call
+  sites (`serving.cc`, `component_build_pipeline.cc`), the chat parts' routing
+  and refusals (`service_request.*`, `service_backend.cc`, `api_dispatch.cc`,
+  `api_stream.cc`) and the media keys and spans in `BeginMediaPrompt` all assume
+  one media kind a model. A prompt with both needs: both towers' stages loaded
+  and typed-executed per request, each clip's and image's rows keyed and spanned
+  in prompt order (image rows beside audio rows in one history), the
+  per-layer-input side rows (`media_token`) for both kinds, and the media
+  report carrying both `llmp.images` and `llmp.audio`. Anything it cannot
+  compute stays a 400 (an audio part to a model without the audio stage, an
+  image part to one without the image stage: already so).
+- **The gate** is a request with one image and one clip, teacher-forced against
+  transformers on real weights (F32 truth, BF16 spread by the AUDIO-G rule on
+  new samples), plus the exact invariants (no cross-request leak at a fixed
+  composition, a part's rows byte-identical beside either peer).

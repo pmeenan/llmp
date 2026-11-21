@@ -236,6 +236,11 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
   const auto ci = static_cast<std::uint64_t>(f.instance.params.Int("in_channels"));
   const auto co = static_cast<std::uint64_t>(f.instance.params.Int("out_channels"));
+  // A BF16 kernel (Gemma 4's safetensors audio subsampling convolutions,
+  // the mmproj's F32 widened exactly) is read as F32: the products below
+  // view it so (a few KiB; the convert is exact).
+  if (b.tensor(kernel).format.encoding == format::Encoding::kBF16)
+    kernel = b.Convert(kernel, format::Encoding::kF32);
   if (f.shape.images != 1 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
     return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
   if (params.stride != k || params.padding != 0 || ci * 8 + 4 > kConvMaxNodes ||
@@ -497,8 +502,7 @@ std::expected<std::uint64_t, std::string> MetadataBound(
   if (stage.name.size() > 256 || stage.layers.empty() || stage.layers.size() > kComponents ||
       stage.embedding || !stage.side.empty() || stage.stream.mixing || stage.stream.streams != 1 ||
       stage.heads.output || stage.heads.final_norm || !stage.heads.mtp.empty() ||
-      stage.heads.softcap || !stage.reads.empty() || !stage.taps.empty() || !stage.folds.empty() ||
-      stage.context != 0)
+      stage.heads.softcap || !stage.reads.empty() || !stage.taps.empty() || stage.context != 0)
     return std::unexpected("spatial compilation requires a bounded stateless component graph");
   std::size_t components = 0, source_count = 0, primitive_count = 0;
   std::uint64_t parameter_bytes = 0;

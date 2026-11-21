@@ -52,7 +52,8 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Permute(const HeadPermutation
 std::expected<PartRoutePlan, Error> PartRoutePlan::Fold(ScalarFold fold, std::uint64_t elements,
                                                         format::Encoding source_encoding) {
   if ((fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
-       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal) ||
+       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal &&
+       fold != ScalarFold::kSoftplus) ||
       elements == 0 ||
       (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
        source_encoding != format::Encoding::kF32) ||
@@ -73,7 +74,8 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteFold(const HeadPermuta
   if (!out) return out;
   const auto enc = plan.format().encoding;
   if ((fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
-       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal) ||
+       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal &&
+       fold != ScalarFold::kSoftplus) ||
       (enc != format::Encoding::kBF16 && enc != format::Encoding::kF16 &&
        enc != format::Encoding::kF32))
     return Bad("a permuted fold needs a small whole BF16/F16/F32 part");

@@ -2316,8 +2316,9 @@ llmp_gtest(import_normalize_test TEST_PREFIX unit. PROPERTIES LABELS unit
 # components, the MLX checkpoint decoded against Qwen3.8's native one, the
 # EXL3 fixtures against their v1 imports.
 add_executable(import_models_test import_models_test.cc)
-target_link_libraries(import_models_test PRIVATE llmp_import llmp_spec llmp_model llmp_artifact
-                                                 llmp_reference_kernels llmp_test_v1_frozen)
+target_link_libraries(import_models_test PRIVATE llmp_cli llmp_import llmp_spec llmp_model
+                                                 llmp_artifact llmp_reference_kernels
+                                                 llmp_test_v1_frozen)
 llmp_gtest(import_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 
 add_executable(image_reuse_test image_reuse_test.cc)

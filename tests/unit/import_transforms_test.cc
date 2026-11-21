@@ -64,6 +64,39 @@ TEST(ImportTransformsTest, HistoricalScalarValuesAndSpecials) {
   }
 }
 
+TEST(ImportTransformsTest, SoftplusMatchesPythonOnBf16Words) {
+  // log(1 + exp(x)) as Python's math (binary64: max(x, 0) + log1p(exp(-|x|)),
+  // infinities by their limits), rounded once to F32, on Python 3.14 on the
+  // workstation, 2026-11-21: the attn.softplus_scale fold's reference
+  // (Gemma 4's audio per_dim_scale; llama.cpp's converter computes the same
+  // function in F32).
+  struct Sample {
+    std::uint16_t source;
+    std::uint32_t softplus;
+  };
+  constexpr std::array samples = {
+      Sample{0x0000, 0x3F317218}, Sample{0x8000, 0x3F317218}, Sample{0x3F80, 0x3FA818F5},
+      Sample{0xBF80, 0x3EA063D6}, Sample{0xC14E, 0x362BE28D}, Sample{0x41A0, 0x41A00000},
+      Sample{0x41F0, 0x41F00000}, Sample{0xC1F0, 0x29D2B706}, Sample{0x3F00, 0x3F795D1C},
+      Sample{0xBF00, 0x3EF2BA38}, Sample{0x7F80, 0x7F800000}, Sample{0xFF80, 0x00000000},
+      Sample{0x0001, 0x3F317218}, Sample{0x4200, 0x42000000}, Sample{0xC2C8, 0x0000001B},
+      Sample{0x3C23, 0x3F32B8E8},
+  };
+  for (const Sample& s : samples) {
+    std::array<std::byte, 4> out{};
+    ASSERT_TRUE(FoldBf16(ScalarFold::kSoftplus, Bf16(s.source), out).has_value());
+    EXPECT_EQ(Bits(out), s.softplus) << s.source;
+  }
+  // F32 and F16 sources reach the same values (-12.875 is exact in both).
+  const std::array<std::byte, 4> f32{std::byte{0}, std::byte{0}, std::byte{0x4E}, std::byte{0xC1}};
+  std::array<std::byte, 4> out{};
+  ASSERT_TRUE(FoldScalar(ScalarFold::kSoftplus, Encoding::kF32, f32, out).has_value());
+  EXPECT_EQ(Bits(out), 0x362BE28DU);
+  const std::array<std::byte, 2> f16{std::byte{0x70}, std::byte{0xCA}};  // -12.875 as F16
+  ASSERT_TRUE(FoldScalar(ScalarFold::kSoftplus, Encoding::kF16, f16, out).has_value());
+  EXPECT_EQ(Bits(out), 0x362BE28DU);
+}
+
 TEST(ImportTransformsTest, EveryBf16WordMatchesHistoricalReference) {
   // Each independently generated historical table is 65,536 five-byte
   // records in BF16-word order: tag 0 + F32 little-endian bytes, or tag 1

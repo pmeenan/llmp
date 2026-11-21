@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -97,6 +98,23 @@ inline std::expected<golden::TensorGolden, std::string> Standing(std::string_vie
     return std::unexpected(
         std::format("{} is not the committed {}", standing.string(), committed.string()));
   return golden::LoadSafetensors(paths, experiment, file);
+}
+// Where the audio tower is imported from: the unsloth mmproj (`mmproj`, the
+// archived GGUF's directory) or, with LLMP_AUDIO_TOWER=safetensors, Gemma 4's
+// own release (the HF truth's checkpoint, imported with --component audio:
+// per_dim_scale softplus'd by the importer's fold, slice AUDIO-2).
+inline bool TowerFromSafetensors() {
+  const char* tower = std::getenv("LLMP_AUDIO_TOWER");  // NOLINT(concurrency-mt-unsafe)
+  return tower != nullptr && std::string_view(tower) == "safetensors";
+}
+inline std::expected<std::filesystem::path, std::string> TowerSource(
+    const std::filesystem::path& mmproj) {
+  if (!TowerFromSafetensors()) return mmproj;
+  auto hf = Standing("m35-p4-audio-hf", "audio_hf.safetensors");
+  if (!hf) return std::unexpected(hf.error());
+  auto checkpoint = hf->checkpoint("google/gemma-4-E4B-it");
+  if (!checkpoint) return std::unexpected(checkpoint.error());
+  return (*checkpoint)->dir;
 }
 inline std::expected<std::vector<float>, std::string> Floats(const golden::TensorGolden& g,
                                                              std::string_view name) {

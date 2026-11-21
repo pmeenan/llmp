@@ -64,7 +64,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
     std::span<const std::string_view> ignored, const spec::ModelSpec& spec,
     std::vector<ComponentGroup> groups, std::span<const std::string_view> ignored_prefixes = {},
     std::span<const spec::RecipeExpansion::Tensor> recipe_inventory = {},
-    std::span<const components::SpatialBuildOptions::Borrowed> lent = {});
+    std::span<const components::SpatialBuildOptions::Borrowed> lent = {},
+    std::span<const std::string_view> import_folds = {});
 }  // namespace image_pipeline_detail
 }  // namespace llmp::import
 

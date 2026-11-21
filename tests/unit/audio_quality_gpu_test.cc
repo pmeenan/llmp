@@ -219,7 +219,9 @@ class AudioQualityGpu : public ::testing::Test {
     auto checkpoint = mtmd->checkpoint(kRepo);
     if (!checkpoint) return;
     const fs::path dir = (*checkpoint)->dir;
-    auto encoder = Import(dir / "mmproj-BF16.gguf", true);
+    auto tower = au::TowerSource(dir / "mmproj-BF16.gguf");
+    if (!tower) return;
+    auto encoder = Import(*tower, true);
     auto bf16 = Import(dir / "gemma-4-E4B-it-BF16.gguf", false);
     auto q8 = Import(dir / "gemma-4-E4B-it-Q8_0.gguf", false);
     if (!encoder || !bf16 || !q8) return;
@@ -828,7 +830,8 @@ TEST_F(AudioQualityGpu, ResampledScoresWithinTransformersOwnSpreadOnOurResamplin
         // samples (this input left out of its own pool).
         auto pooled = Bounds("bounds-p4b4.json");
         ASSERT_TRUE(pooled) << pooled.error();
-        const auto samples = *pooled->root().find("prompts")->find(prompt)->find("pool")->find("samples");
+        const auto samples =
+            *pooled->root().find("prompts")->find(prompt)->find("pool")->find("samples");
         double largest = -1;
         for (std::size_t k = 0; k < samples.size(); ++k)
           if (samples.at(k).find("input")->string() == file)
@@ -873,18 +876,18 @@ TEST_F(AudioQualityGpu, SpreadClipScoresWithinThePooledSpread) {
       SCOPED_TRACE(std::format("{} {}", prompt, name));
       const auto bound = *per.find("bounds")->find(name);
       const auto own = *per.find("clips")->find(name);
-      const std::string bytes = au::ReadBytes(au::Experiment() / "inputs" / "spread" / (name + ".wav"));
-      auto scored = Score(Answered(Turn(bytes, std::string_view(prompt) == "card"),
-                                   Truth(name, "spread")),
-                          *golden, prompt, i, false);
+      const std::string bytes =
+          au::ReadBytes(au::Experiment() / "inputs" / "spread" / (name + ".wav"));
+      auto scored =
+          Score(Answered(Turn(bytes, std::string_view(prompt) == "card"), Truth(name, "spread")),
+                *golden, prompt, i, false);
       ASSERT_TRUE(scored) << scored.error();
       sum += scored->mean;
       std::printf(
           "%s %s: %u scored, mean |dnll| %.5f (own spread %.5f, bound %.5f), top-1 agree %u "
           "(bound %.0f), %zu tokens differ\n",
           prompt, name.c_str(), scored->n, scored->mean, Number(own, "spread"),
-          Number(bound, "mean_abs_nll"), scored->agree, Number(bound, "min_agree"),
-          scored->differ);
+          Number(bound, "mean_abs_nll"), scored->agree, Number(bound, "min_agree"), scored->differ);
       EXPECT_EQ(scored->differ, 0U) << "the rendering differs from transformers'";
       EXPECT_LE(scored->mean, Number(bound, "mean_abs_nll"));
       EXPECT_GE(scored->agree, Number(bound, "min_agree"));

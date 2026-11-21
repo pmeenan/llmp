@@ -20,6 +20,7 @@
 #include <expected>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "import/error.h"
@@ -47,8 +48,11 @@ struct AppliedParameterFold {
 // records the applied folds in its source's folds (which the mapping's
 // ParamRule::unless_fold reads) and in the artifact. Refused for a derived
 // role whose fold this importer cannot compute.
+// `allowed`, when not empty, limits it to those folds (a spatial mapping's
+// FoldRules); a derived role of another fold stays run-time.
 std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
-    const spec::Stage& stage, std::vector<TensorAssembly>& outputs);
+    const spec::Stage& stage, std::vector<TensorAssembly>& outputs,
+    std::span<const std::string_view> allowed = {});
 
 // Widens to F32 (ScalarFold::kIdentity, exact) every parameter of `stage`
 // whose roles all carry components::WeightRole::small_parameter (biases,

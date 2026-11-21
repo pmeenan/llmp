@@ -28,7 +28,9 @@
 // - attention.relative: the conformer's local self-attention with relative
 //   positions (HF Gemma4AudioAttention, Transformer-XL's terms): over the
 //   value's QKV channels, the queries scaled by `query_scale` and the
-//   learned per-dimension scale (the GGUF stores softplus(per_dim_scale)),
+//   learned per-dimension scale (the GGUF stores softplus(per_dim_scale); a
+//   safetensors release's raw one is folded at import, attn.softplus_scale,
+//   or run through softplus in the graph by the softplus_scale flag),
 //   the keys by `key_scale`; the scores q · k plus q · r(p - c), r the
 //   sinusoidal table of distances `window` .. 0 (timescales to
 //   `timescale`, sin then cos) through the learned relative projection;
@@ -212,7 +214,13 @@ const SpatialOps kHalves{HalvesShape, HalvesEmit, HalvesReference, 8};
 // ------------------------------------------------------------- conv.depthwise
 
 constexpr std::array kDepthwiseParams{Int("channels", 1, 65536), Int("kernel", 1, 64)};
-constexpr std::array kDepthwiseRoles{WeightRole{.name = "kernel", .encodings = kF32Only}};
+// The taps [channels, taps]; a safetensors release's [channels, 1, taps]
+// drops its unit axis (the same bytes), and its BF16 widens exactly to F32.
+constexpr std::array kDepthwiseRoles{
+    WeightRole{.name = "kernel",
+               .encodings = kF32Only,
+               .small_parameter = true,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b010}}};
 std::expected<std::vector<RoleShape>, std::string> DepthwiseRoles(const Instance& in) {
   if (in.site != Site::kLayer) return std::unexpected("a depthwise convolution requires a layer");
   return std::vector{Role(0, {U(in, "kernel"), U(in, "channels")})};
@@ -275,12 +283,25 @@ constexpr std::array kRelativeParams{
     Real("query_scale", 1.0e-9, 1.0e9),
     Real("key_scale", 1.0e-9, 1.0e9),
     Real("timescale", 1.0, 1.0e12),
+    // The per-dimension scale role holds the checkpoint's raw per_dim_scale:
+    // the graph applies softplus to it (HF's own form). Unset: the role
+    // holds softplus(per_dim_scale) already, from a converter (llama.cpp's
+    // mmproj) or the importer's attn.softplus_scale fold, which a stage that
+    // carries it leaves unset.
+    ParamSpec{.name = "softplus_scale",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
 };
 // The relative projection [width, width] (a linear: ne {in, out}) and the
 // per-dimension query scale [head width].
 constexpr std::array kRelativeRoles{
     WeightRole{.name = "relative"},
-    WeightRole{.name = "query_scale", .encodings = kNormEncodings},
+    WeightRole{.name = "query_scale",
+               .encodings = kNormEncodings,
+               .derived = {.flag = "softplus_scale", .fold = "attn.softplus_scale"}},
 };
 std::expected<std::vector<RoleShape>, std::string> RelativeRoles(const Instance& in) {
   const auto width = U(in, "channels"), heads = U(in, "heads");
@@ -291,6 +312,11 @@ std::expected<std::vector<RoleShape>, std::string> RelativeRoles(const Instance&
 std::expected<SpatialShape, std::string> RelativeShape(const Instance& in, SpatialShape s,
                                                        std::optional<SpatialShape> auxiliary) {
   const auto heads = U(in, "heads");
+  if (in.params.Flag("softplus_scale") &&
+      std::ranges::find(in.stage.folds, "attn.softplus_scale") != in.stage.folds.end())
+    return std::unexpected(
+        "a raw per-dimension scale (softplus_scale) and the attn.softplus_scale fold are "
+        "exclusive");
   if (auxiliary || !SpatialElements(s) || s.height != 1 || s.images != 1 ||
       s.channels != 3 * U(in, "channels") || (s.channels / 3) % heads != 0 ||
       (s.channels / 3) % 2 != 0 || !SpatialElements({s.width, s.width, heads, 1}) ||
@@ -322,7 +348,9 @@ std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
   const auto heads_of = [&](std::uint64_t block) {
     return b.View(x, ir::ShapeOf({t, d, heads}), strides, block * t * width * 4);
   };
-  const auto per_dim = b.Reshape(NormScale(b, f.weights[1]), ir::ShapeOf({d, 1, 1}));
+  auto scale = NormScale(b, f.weights[1]);
+  if (f.instance.params.Flag("softplus_scale")) scale = b.Unary(scale, ir::UnaryFn::kSoftplus);
+  const auto per_dim = b.Reshape(scale, ir::ShapeOf({d, 1, 1}));
   const auto q = b.Mul(b.Scale(b.Cont(b.Permute(heads_of(0), {1, 0, 2, 3})),
                                static_cast<float>(f.instance.params.Real("query_scale"))),
                        per_dim);
@@ -397,7 +425,11 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
   const std::uint64_t t = out->width, width = out->channels, heads = U(io.instance, "heads");
   const std::uint64_t d = width / heads, window = U(io.instance, "window");
   const auto& relw = w[0];
-  const auto& per_dim = w[1];
+  auto per_dim = w[1];
+  if (io.instance.params.Flag("softplus_scale"))
+    for (auto& value : per_dim)
+      value = static_cast<float>(std::max<double>(value, 0.0) +
+                                 std::log1p(std::exp(-std::abs(static_cast<double>(value)))));
   if (relw.size() != width * width || per_dim.size() != d)
     return std::unexpected("a relative attention reference's weights differ");
   const double qs = io.instance.params.Real("query_scale");

@@ -249,8 +249,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       decision_backbone = args[i + 1];
     } else if (args[i] == "--speech-codec" && speech_codec.empty()) {
       speech_codec = args[i + 1];
-    } else if (args[i] == "--variant" && variant.empty() &&
-               artifact::schema::IsName(args[i + 1]) && args[i + 1].size() <= 64) {
+    } else if (args[i] == "--variant" && variant.empty() && artifact::schema::IsName(args[i + 1]) &&
+               args[i + 1].size() <= 64) {
       variant = args[i + 1];
     } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
@@ -394,6 +394,9 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       [&](const import::Checkpoint& checkpoint) -> std::expected<void, import::Error> {
     for (const auto& skipped : checkpoint.skipped) warn(skipped.name, skipped.reason);
     for (const auto& skipped : checkpoint.skipped_tensors) warn(skipped.name, skipped.reason);
+    // `--component` imports a stage of its own (its mapping names what it
+    // leaves out); the architecture's text mapping has nothing to say.
+    if (!component.empty()) return {};
     auto selected = resolve_mapping(checkpoint);
     if (!selected) return std::unexpected(selected.error());
     if (!*selected) return {};
@@ -568,13 +571,12 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       if (!identities) return Failure(err, identities.error());
       component_expected = std::move(*identities);
     }
-    auto result =
-        import::WriteArtifact(*plan, {.store = store,
-                                      .lock = held_lock(),
-                                      .build = build,
-                                      .expected = component_expected,
-                                      .metadata_bytes = metadata - bound->metadata_bytes,
-                                      .variant = std::string(variant)});
+    auto result = import::WriteArtifact(*plan, {.store = store,
+                                                .lock = held_lock(),
+                                                .build = build,
+                                                .expected = component_expected,
+                                                .metadata_bytes = metadata - bound->metadata_bytes,
+                                                .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, *spatial_source, false, true);
   }
@@ -645,7 +647,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                                             .build = build,
                                             .expected = component_expected[i],
                                             .metadata_bytes = metadata - bound->metadata_bytes,
-                                      .variant = std::string(variant)});
+                                            .variant = std::string(variant)});
       if (!result) return Failure(err, result.error());
       published_components.push_back({
           .role = comp_plan.checkpoint.role,
@@ -689,13 +691,12 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       if (!identities) return Failure(err, identities.error());
       component_expected = std::move(*identities);
     }
-    auto result =
-        import::WriteArtifact(*plan, {.store = store,
-                                      .lock = held_lock(),
-                                      .build = build,
-                                      .expected = component_expected,
-                                      .metadata_bytes = metadata - bound->metadata_bytes,
-                                      .variant = std::string(variant)});
+    auto result = import::WriteArtifact(*plan, {.store = store,
+                                                .lock = held_lock(),
+                                                .build = build,
+                                                .expected = component_expected,
+                                                .metadata_bytes = metadata - bound->metadata_bytes,
+                                                .variant = std::string(variant)});
     if (!result) return Failure(err, result.error());
     return finish(*result, *input, false, true);
   }

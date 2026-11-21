@@ -26,6 +26,7 @@ std::unexpected<Error> Bad(std::string_view why) {
 std::optional<ScalarFold> ScalarOf(std::string_view fold) {
   if (fold == "norm.plus_one") return ScalarFold::kNormPlusOne;
   if (fold == "ssm.a_neg_exp") return ScalarFold::kANegExp;
+  if (fold == "attn.softplus_scale") return ScalarFold::kSoftplus;
   return std::nullopt;
 }
 
@@ -158,7 +159,8 @@ std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
 }
 
 std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
-    const spec::Stage& stage, std::vector<TensorAssembly>& outputs) {
+    const spec::Stage& stage, std::vector<TensorAssembly>& outputs,
+    std::span<const std::string_view> allowed) {
   std::map<std::string_view, std::uint32_t> by_name;
   for (std::uint32_t i = 0; i < outputs.size(); ++i) by_name.emplace(outputs[i].name, i);
   // Per fold: the outputs it governs, and whether it can cover them all.
@@ -177,7 +179,8 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
       const auto role = components::RoleIndex(*def, w.role);
       if (!role) return Bad("a parameter fold's spec binds a role its component lacks");
       const components::DerivedValue& derived = def->roles[*role].derived;
-      const bool derives = !derived.fold.empty() && FlagSet(ref, derived.flag);
+      const bool derives = !derived.fold.empty() && FlagSet(ref, derived.flag) &&
+                           (allowed.empty() || std::ranges::contains(allowed, derived.fold));
       bound.emplace_back(w.tensor, derives ? derived.fold : std::string_view{});
       if (!derived.fold.empty() && !derives) {
         // A role that could derive the fold but whose flag is off (a model whose block norms
