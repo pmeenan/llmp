@@ -1,0 +1,417 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Clef-Flash-Q8_0.gguf",
+     "sha256": "d7c352faf1bdd9ea24d0b9347e8eb1eb4bbadeff6c02383bf750215a74f2f1f1",
+     "size": 9657260192
+    }
+   ],
+   "repo": "ggml-org/Clef-Flash-GGUF",
+   "revision": "4a192915ef971886004b5b13294f2b4c7a7fc39d"
+  }
+ ],
+ "command": "GOLDEN=... tools/reference/clef_gguf_golden.sh ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d Clef-Flash-Q8_0.gguf OUT f32 f32np4",
+ "date": "2026-11-21T22:06:54Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/clef_gguf_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "requests": [
+   {
+    "model": "clef",
+    "questions": {
+     "delayed": {
+      "instructions": "Is the delivery at risk of being late?",
+      "type": "noul"
+     }
+    },
+    "state": "Supplier: the pallet of 200 sensor boards left the depot a day late and the customs form lists the wrong tariff code, so the shipment may sit at the border over the weekend; our assembly line needs them Monday."
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "mentions_software": {
+      "instructions": "Does the review mention software?",
+      "type": "noul"
+     },
+     "sentiment": {
+      "criteria": {
+       "mixed": "Clearly both favourable and unfavourable.",
+       "negative": "Mostly unfavourable.",
+       "positive": "Mostly favourable."
+      },
+      "instructions": "Overall sentiment of the review.",
+      "type": "choice"
+     }
+    },
+    "state": "Honestly the headphones sound warm and the fit is comfortable for long flights, but the case feels flimsy and the app keeps forgetting my equaliser preset, which is annoying for the money."
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "quality": {
+      "criteria": [
+       "wrong",
+       "mostly wrong",
+       "partly right",
+       "mostly right",
+       "fully correct"
+      ],
+      "instructions": "How correct is the answer?",
+      "type": "score"
+     }
+    },
+    "state": {
+     "answer": "Saturn has the most confirmed moons, well over a hundred of them.",
+     "grader": {
+      "strict": false,
+      "version": 3.1
+     },
+     "question": "Which planet has the most moons in the solar system?"
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "dominant_topic": {
+      "criteria": {
+       "account": "Logins, passwords or permissions.",
+       "billing": "Invoices, payments or refunds.",
+       "hardware": "Physical devices and peripherals.",
+       "network": "Connectivity, VPN, Wi-Fi or DNS."
+      },
+      "instructions": "What do most tickets concern?",
+      "type": "choice"
+     },
+     "enterprise_heavy": {
+      "instructions": "Are most tickets from enterprise customers?",
+      "type": "noul"
+     },
+     "urgency": {
+      "criteria": [
+       "relaxed",
+       "steady",
+       "pressing",
+       "critical"
+      ],
+      "instructions": "How urgent is the queue overall?",
+      "type": "score"
+     }
+    },
+    "state": {
+     "queue": "front line",
+     "tickets": [
+      {
+       "age_hours": 1,
+       "id": 7000,
+       "subject": "Printer jams on every second page",
+       "tier": "standard"
+      },
+      {
+       "age_hours": 4,
+       "id": 7001,
+       "subject": "Cannot reset my password after the lockout",
+       "tier": "enterprise"
+      },
+      {
+       "age_hours": 7,
+       "id": 7002,
+       "subject": "Invoice 5521 shows the wrong VAT rate",
+       "tier": "standard"
+      },
+      {
+       "age_hours": 10,
+       "id": 7003,
+       "subject": "Laptop fan is loud and the case is hot",
+       "tier": "standard"
+      },
+      {
+       "age_hours": 13,
+       "id": 7004,
+       "subject": "SSO login loops back to the sign-in page",
+       "tier": "enterprise"
+      },
+      {
+       "age_hours": 16,
+       "id": 7005,
+       "subject": "Refund for the cancelled seat licences",
+       "tier": "enterprise"
+      },
+      {
+       "age_hours": 19,
+       "id": 7006,
+       "subject": "Wi-Fi drops in the east meeting room",
+       "tier": "standard"
+      },
+      {
+       "age_hours": 22,
+       "id": 7007,
+       "subject": "Docking station does not charge the laptop",
+       "tier": "standard"
+      },
+      {
+       "age_hours": 25,
+       "id": 7008,
+       "subject": "Two-factor codes arrive ten minutes late",
+       "tier": "enterprise"
+      },
+      {
+       "age_hours": 28,
+       "id": 7009,
+       "subject": "Quarterly statement is missing page three",
+       "tier": "standard"
+      },
+      {
+       "age_hours": 31,
+       "id": 7010,
+       "subject": "VPN client crashes on resume from sleep",
+       "tier": "enterprise"
+      },
+      {
+       "age_hours": 34,
+       "id": 7011,
+       "subject": "Monitor flickers when the lid is closed",
+       "tier": "standard"
+      }
+     ]
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "backlog": {
+      "criteria": [
+       "none",
+       "small",
+       "moderate",
+       "large"
+      ],
+      "instructions": "How large is the backlog of unshipped orders?",
+      "type": "score"
+     },
+     "busiest_item": {
+      "criteria": {
+       "bakery": "Bread and pastry.",
+       "bookshop": "Books.",
+       "clinic": "Medical supplies.",
+       "garage": "Car parts.",
+       "market": "Fresh produce.",
+       "rail": "Rail passes."
+      },
+      "instructions": "Which item is ordered most?",
+      "type": "choice"
+     },
+     "rush": {
+      "instructions": "Is any order marked as a rush?",
+      "type": "noul"
+     }
+    },
+    "state": {
+     "orders": [
+      {
+       "item": "rail",
+       "order": 3107,
+       "qty": 6,
+       "status": "shipped"
+      },
+      {
+       "item": "clinic",
+       "order": 3114,
+       "qty": 2,
+       "status": "waiting"
+      },
+      {
+       "item": "bookshop",
+       "order": 3121,
+       "qty": 7,
+       "status": "rush"
+      },
+      {
+       "item": "garage",
+       "order": 3128,
+       "qty": 3,
+       "status": "packed"
+      },
+      {
+       "item": "market",
+       "order": 3135,
+       "qty": 8,
+       "status": "shipped"
+      },
+      {
+       "item": "bakery",
+       "order": 3142,
+       "qty": 4,
+       "status": "waiting"
+      },
+      {
+       "item": "rail",
+       "order": 3149,
+       "qty": 9,
+       "status": "rush"
+      },
+      {
+       "item": "clinic",
+       "order": 3156,
+       "qty": 5,
+       "status": "packed"
+      },
+      {
+       "item": "bookshop",
+       "order": 3163,
+       "qty": 1,
+       "status": "shipped"
+      },
+      {
+       "item": "garage",
+       "order": 3170,
+       "qty": 6,
+       "status": "waiting"
+      },
+      {
+       "item": "market",
+       "order": 3177,
+       "qty": 2,
+       "status": "rush"
+      },
+      {
+       "item": "bakery",
+       "order": 3184,
+       "qty": 7,
+       "status": "packed"
+      },
+      {
+       "item": "rail",
+       "order": 3191,
+       "qty": 3,
+       "status": "shipped"
+      },
+      {
+       "item": "clinic",
+       "order": 3198,
+       "qty": 8,
+       "status": "waiting"
+      },
+      {
+       "item": "bookshop",
+       "order": 3205,
+       "qty": 4,
+       "status": "rush"
+      },
+      {
+       "item": "garage",
+       "order": 3212,
+       "qty": 9,
+       "status": "packed"
+      },
+      {
+       "item": "market",
+       "order": 3219,
+       "qty": 5,
+       "status": "shipped"
+      },
+      {
+       "item": "bakery",
+       "order": 3226,
+       "qty": 1,
+       "status": "waiting"
+      },
+      {
+       "item": "rail",
+       "order": 3233,
+       "qty": 6,
+       "status": "rush"
+      },
+      {
+       "item": "clinic",
+       "order": 3240,
+       "qty": 2,
+       "status": "packed"
+      },
+      {
+       "item": "bookshop",
+       "order": 3247,
+       "qty": 7,
+       "status": "shipped"
+      },
+      {
+       "item": "garage",
+       "order": 3254,
+       "qty": 3,
+       "status": "waiting"
+      },
+      {
+       "item": "market",
+       "order": 3261,
+       "qty": 8,
+       "status": "rush"
+      },
+      {
+       "item": "bakery",
+       "order": 3268,
+       "qty": 4,
+       "status": "packed"
+      },
+      {
+       "item": "rail",
+       "order": 3275,
+       "qty": 9,
+       "status": "shipped"
+      },
+      {
+       "item": "clinic",
+       "order": 3282,
+       "qty": 5,
+       "status": "waiting"
+      },
+      {
+       "item": "bookshop",
+       "order": 3289,
+       "qty": 1,
+       "status": "rush"
+      },
+      {
+       "item": "garage",
+       "order": 3296,
+       "qty": 6,
+       "status": "packed"
+      },
+      {
+       "item": "market",
+       "order": 3303,
+       "qty": 2,
+       "status": "shipped"
+      },
+      {
+       "item": "bakery",
+       "order": 3310,
+       "qty": 7,
+       "status": "waiting"
+      }
+     ],
+     "warehouse": "north"
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "is_farewell": {
+      "instructions": "is_farewell",
+      "type": "noul"
+     }
+    },
+    "state": "thanks"
+   }
+  ]
+ },
+ "outputs": {
+  "f32-truth.json": {
+   "bytes": 1701,
+   "sha256": "897b2366ef4251758f12f3538310808c50ab3ca913fad313e25b0c2d21b4b701"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

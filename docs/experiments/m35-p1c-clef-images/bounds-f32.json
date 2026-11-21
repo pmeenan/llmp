@@ -1,13 +1,65 @@
 {
  "clef-q4_k_m": {
-  "basis": "slice DSF-2 (RE-090), G4's formula (m35-p1-clef-decision-clef-gguf-q4-k-m/bounds-f32.json), written after the previous-tile arm and before the arm it governs: per compared case c, max(D_base(c), |L - T|(c)) + s_T. T = clef-q4_k_m-f32/golden/f32-truth.json (llama.cpp v0.6.0, -fa off -ctk f32 -ctv f32, Clef-Q4_K_M.gguf with mmproj-Clef-BF16.gguf); s_T = 0 (its -np 4 compositions equal it); |L - T| = llama.cpp's fa-on answer from T (0 0.000513371; 1 0.000286903; 2 0.00142949; 3 0.0161963; 4 0.0237673); D_base = the previous tile's worst |p - T| over solo and the four batches of ClefImagesQ4KmAgainstLlamaCpp (job dsf2-base3 on spark-b: this tree with LLMP_DIAGNOSTIC_FA2_PREFILL=off, i.e. before XM2d's D256 64x32 tile; 0 0.0012683; 1 0.000621206; 2 0.00143076; 3 0.0154653; 4 0.0361208; values as printed). Applied only where an answer leaves its llama.cpp bound.",
-  "probability_abs": 0.0361208,
+  "basis": "slice DSF-3 (RE-090; owner ruling 2026-11-21) replacing DSF-2's max(D_base, |L - T|) + s_T: the same rule as the fresh records' (m35-dsf3-fresh/prereg.json) on these records, per case c, bound = D(c) + S(c), D the largest |p - T| and S the largest option difference between any two answers over the comparison arms tile64 (LLMP_DIAGNOSTIC_FA2_TILE=64x64) and ggml (LLMP_DIAGNOSTIC_FA2_PREFILL=off), solo and the four batches of ClefImagesQ4KmAgainstLlamaCpp (spark-b job dsf3-arms); T = clef-q4_k_m-f32/golden/f32-truth.json (DSF-2). The default arm is not an input. Applied only where an answer leaves its llama.cpp bound.",
+  "components": {
+   "0": {
+    "D": 0.0012683042,
+    "D_by_arm": {
+     "ggml": 0.0012683042,
+     "tile64": 0.000868897539
+    },
+    "S": 0.0013353936336251149,
+    "bound": 0.0026036978336251146,
+    "cells": 10
+   },
+   "1": {
+    "D": 0.000621205631,
+    "D_by_arm": {
+     "ggml": 0.000621205631,
+     "tile64": 0.000560443545
+    },
+    "S": 0.000353726043303082,
+    "bound": 0.000974931674303082,
+    "cells": 10
+   },
+   "2": {
+    "D": 0.00143075529,
+    "D_by_arm": {
+     "ggml": 0.00143075529,
+     "tile64": 0.00139928273
+    },
+    "S": 0.0006380228025546497,
+    "bound": 0.00206877809255465,
+    "cells": 10
+   },
+   "3": {
+    "D": 0.015465333,
+    "D_by_arm": {
+     "ggml": 0.015465333,
+     "tile64": 0.0143634825
+    },
+    "S": 0.003487817446677255,
+    "bound": 0.018953150446677253,
+    "cells": 6
+   },
+   "4": {
+    "D": 0.0361208372,
+    "D_by_arm": {
+     "ggml": 0.0361208372,
+     "tile64": 0.0361208372
+    },
+    "S": 0.013722612260120282,
+    "bound": 0.04984344946012028,
+    "cells": 6
+   }
+  },
   "per_case_abs": {
-   "0": 0.0012683,
-   "1": 0.000621206,
-   "2": 0.00143076,
-   "3": 0.0161963,
-   "4": 0.0361208
-  }
+   "0": 0.0026036978336251146,
+   "1": 0.000974931674303082,
+   "2": 0.00206877809255465,
+   "3": 0.018953150446677253,
+   "4": 0.04984344946012028
+  },
+  "probability_abs": 0.04984344946012028
  }
 }

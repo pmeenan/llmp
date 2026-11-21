@@ -37,6 +37,106 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clef_decision_golden  # noqa: E402  (its REQUESTS)
 
 
+# Slice DSF-3 (RE-090): fresh records, none used by DSFAIL or DSF-2, for the
+# native path's implementation spread (the same record shapes as the golden's
+# REQUESTS and IMAGE_REQUESTS: long enough that D256 prompt attention takes
+# XM2d's 64 x 32 tile, and compositions of the same sizes).
+_FRESH_ORDERS = [{"order": 3100 + 7 * d, "item": ["bakery", "rail", "clinic", "bookshop", "garage",
+                                                    "market"][d % 6],
+                  "qty": 1 + (d * 5) % 9, "status": ["packed", "shipped", "waiting", "rush"][d % 4]}
+                 for d in range(1, 31)]
+_FRESH_TICKETS = [{"id": 7000 + i, "subject": s, "tier": t, "age_hours": 3 * i + 1}
+                  for i, (s, t) in enumerate([
+                      ("Printer jams on every second page", "standard"),
+                      ("Cannot reset my password after the lockout", "enterprise"),
+                      ("Invoice 5521 shows the wrong VAT rate", "standard"),
+                      ("Laptop fan is loud and the case is hot", "standard"),
+                      ("SSO login loops back to the sign-in page", "enterprise"),
+                      ("Refund for the cancelled seat licences", "enterprise"),
+                      ("Wi-Fi drops in the east meeting room", "standard"),
+                      ("Docking station does not charge the laptop", "standard"),
+                      ("Two-factor codes arrive ten minutes late", "enterprise"),
+                      ("Quarterly statement is missing page three", "standard"),
+                      ("VPN client crashes on resume from sleep", "enterprise"),
+                      ("Monitor flickers when the lid is closed", "standard")])]
+FRESH_REQUESTS = [
+    {"model": "clef", "state": "Supplier: the pallet of 200 sensor boards left the depot a day late and "
+                               "the customs form lists the wrong tariff code, so the shipment may sit "
+                               "at the border over the weekend; our assembly line needs them Monday.",
+     "questions": {"delayed": {"type": "noul", "instructions": "Is the delivery at risk of being late?"}}},
+    {"model": "clef", "state": "Honestly the headphones sound warm and the fit is comfortable for long "
+                               "flights, but the case feels flimsy and the app keeps forgetting my "
+                               "equaliser preset, which is annoying for the money.",
+     "questions": {
+         "sentiment": {"type": "choice", "instructions": "Overall sentiment of the review.",
+                       "criteria": {"positive": "Mostly favourable.",
+                                    "negative": "Mostly unfavourable.",
+                                    "mixed": "Clearly both favourable and unfavourable."}},
+         "mentions_software": {"type": "noul", "instructions": "Does the review mention software?"}}},
+    {"model": "clef",
+     "state": {"question": "Which planet has the most moons in the solar system?",
+               "answer": "Saturn has the most confirmed moons, well over a hundred of them.",
+               "grader": {"strict": False, "version": 3.1}},
+     "questions": {"quality": {"type": "score", "instructions": "How correct is the answer?",
+                               "criteria": ["wrong", "mostly wrong", "partly right",
+                                            "mostly right", "fully correct"]}}},
+    {"model": "clef", "state": {"tickets": _FRESH_TICKETS, "queue": "front line"},
+     "questions": {
+         "dominant_topic": {"type": "choice", "instructions": "What do most tickets concern?",
+                            "criteria": {"network": "Connectivity, VPN, Wi-Fi or DNS.",
+                                         "billing": "Invoices, payments or refunds.",
+                                         "account": "Logins, passwords or permissions.",
+                                         "hardware": "Physical devices and peripherals."}},
+         "urgency": {"type": "score", "instructions": "How urgent is the queue overall?",
+                     "criteria": ["relaxed", "steady", "pressing", "critical"]},
+         "enterprise_heavy": {"type": "noul", "instructions": "Are most tickets from enterprise customers?"}}},
+    {"model": "clef", "state": {"orders": _FRESH_ORDERS, "warehouse": "north"},
+     "questions": {
+         "busiest_item": {"type": "choice", "instructions": "Which item is ordered most?",
+                          "criteria": {"bakery": "Bread and pastry.", "rail": "Rail passes.",
+                                       "clinic": "Medical supplies.", "bookshop": "Books.",
+                                       "garage": "Car parts.", "market": "Fresh produce."}},
+         "backlog": {"type": "score", "instructions": "How large is the backlog of unshipped orders?",
+                     "criteria": ["none", "small", "moderate", "large"]},
+         "rush": {"type": "noul", "instructions": "Is any order marked as a rush?"}}},
+    {"model": "clef", "state": "thanks", "questions": {"is_farewell": {"type": "noul"}}},
+]
+
+FRESH_IMAGE_REQUESTS = [
+    {"model": "clef", "images": ["photo-a.png"],
+     "state": "A photograph submitted with an insurance claim for a damaged item.",
+     "questions": {
+         "usable": {"type": "noul", "instructions": "Is the picture clear enough to assess?"},
+         "style": {"type": "choice", "instructions": "What kind of picture is this?",
+                   "criteria": {"photo": "A photograph.", "diagram": "A drawn diagram.",
+                                "pattern": "A test pattern.", "text": "A page of text."}}}},
+    {"model": "clef", "images": ["wide-a.png", "shapes-a.png"],
+     "state": {"task": "pick the sharper image", "source": "catalogue"},
+     "questions": {
+         "first_sharper": {"type": "noul", "instructions": "Is the first image the sharper one?"},
+         "detail": {"type": "score", "instructions": "How much detail does the second image hold?",
+                    "criteria": ["none", "little", "moderate", "rich"]}}},
+    {"model": "clef", "images": ["tall-a.png", "photo-a.png", "shapes-a.png"],
+     "state": "Three attachments from one message.",
+     "questions": {
+         "all_same": {"type": "noul", "instructions": "Do the three images show the same thing?"},
+         "count": {"type": "score", "instructions": "How many of them contain shapes?",
+                   "criteria": ["none", "one", "two", "three"]}}},
+    {"model": "clef", "images": ["shapes-a.png", "wide-a.png", "tall-a.png"],
+     "state": {"gallery": "demo", "order": "as uploaded"},
+     "questions": {
+         "dominant": {"type": "choice", "instructions": "Which layout dominates the gallery?",
+                      "criteria": {"portrait": "Taller than wide.", "landscape": "Wider than tall.",
+                                   "square": "About equal sides."}},
+         "colourful": {"type": "noul", "instructions": "Is the gallery colourful?"}}},
+    {"model": "clef", "state": "A display test card with a few coloured shapes on a plain background.",
+     "questions": {
+         "mentions_shapes": {"type": "noul", "instructions": "Does the text mention shapes?"},
+         "background": {"type": "choice", "instructions": "What is the background?",
+                        "criteria": {"white": "White.", "black": "Black.", "grey": "Grey."}}}},
+]
+
+
 def sorted_keys(value):
     """The same JSON value with every object's keys in sorted order."""
     if isinstance(value, dict):
@@ -46,7 +146,7 @@ def sorted_keys(value):
     return value
 
 
-def gguf_requests(images=None):
+def gguf_requests(images=None, fresh=False):
     """The upstream golden's requests as llama.cpp can take them, each the
     same upstream record: a question without instructions states its ID (what
     upstream falls back to; llama.cpp refuses a question without them), and a
@@ -55,7 +155,10 @@ def gguf_requests(images=None):
     image file a base64 PNG data URL."""
     import base64
     out = []
-    source = clef_decision_golden.IMAGE_REQUESTS if images else clef_decision_golden.REQUESTS
+    if fresh:  # slice DSF-3's records
+        source = FRESH_IMAGE_REQUESTS if images else FRESH_REQUESTS
+    else:
+        source = clef_decision_golden.IMAGE_REQUESTS if images else clef_decision_golden.REQUESTS
     for request in source:
         request = json.loads(json.dumps(request))
         if "images" in request:
@@ -90,6 +193,13 @@ def probabilities(question, answer):
     return [answer["probabilities"][str(i)] for i in range(len(question["criteria"]))]
 
 
+def source_requests(images, fresh):
+    """The request list a run used (the golden's, or slice DSF-3's fresh records)."""
+    if fresh:
+        return FRESH_IMAGE_REQUESTS if images else FRESH_REQUESTS
+    return clef_decision_golden.IMAGE_REQUESTS if images else clef_decision_golden.REQUESTS
+
+
 LL_IMAGE = ("llmp-llamacpp-reference:20261103@sha256:"
             "026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b")
 LL_PIN = "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
@@ -115,11 +225,11 @@ def pack(args):
         image=LL_IMAGE, source_pin=LL_PIN,
         checkpoints=[golden.archive_files(args.hf_root, args.repo,
                                          [args.file] + ([args.mmproj] if args.mmproj else []))],
-        outputs=[name], inputs={"requests": clef_decision_golden.IMAGE_REQUESTS
-                                if args.images else gguf_requests(),
+        outputs=[name], inputs={"requests": source_requests(args.images, args.fresh)
+                                if args.images else gguf_requests(fresh=args.fresh),
                                 **({"images": {n: golden.sha256_file(Path(args.images) / n)
                                                for n in sorted({i for r in
-                                                                clef_decision_golden.IMAGE_REQUESTS
+                                                                source_requests(True, args.fresh)
                                                                 for i in r.get("images", [])})}}
                                    if args.images else {})})
 
@@ -252,8 +362,8 @@ def f32truth(args):
         image=LL_IMAGE, source_pin=LL_PIN,
         checkpoints=[golden_files.archive_files(args.hf_root, args.repo, [args.file])],
         outputs=["f32-truth.json"],
-        inputs={"requests": clef_decision_golden.IMAGE_REQUESTS if args.images
-                else gguf_requests()})
+        inputs={"requests": source_requests(args.images, args.fresh) if args.images
+                else gguf_requests(fresh=args.fresh)})
 
 
 def main():
@@ -263,7 +373,20 @@ def main():
             parser.add_argument(flag, required=True)
         parser.add_argument("--compared", type=int, nargs="+", required=True)
         parser.add_argument("--images", default="")  # slice DSF-2: the image set's truth
+        parser.add_argument("--fresh", action="store_true")  # slice DSF-3: the fresh records
         f32truth(parser.parse_args(sys.argv[2:]))
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "requests":
+        # Slice DSF-3: the fresh records as the native test sends them (questions in the
+        # order asked, each image a file name of the inputs directory), standard library only.
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", required=True)
+        parser.add_argument("--images", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        Path(args.out).write_text(json.dumps(
+            [dict(r, state=sorted_keys(r["state"]) if not isinstance(r["state"], str) else r["state"])
+             for r in (json.loads(json.dumps(x)) for x in source_requests(args.images, True))],
+            indent=1) + "\n")
         return
     if len(sys.argv) > 1 and sys.argv[1] == "batched":
         parser = argparse.ArgumentParser()
@@ -284,6 +407,7 @@ def main():
         for flag in ("--hf-root", "--repo", "--file", "--out-dir", "--command"):
             parser.add_argument(flag, required=True)
         parser.add_argument("--images", default="")
+        parser.add_argument("--fresh", action="store_true")  # slice DSF-3: the fresh records
         parser.add_argument("--mmproj", default="",
                             help="the mmproj the server ran (its archive hash recorded)")
         pack(parser.parse_args(sys.argv[2:]))
@@ -300,6 +424,8 @@ def main():
     parser.add_argument("--batch-repeats", type=int, default=3)
     parser.add_argument("--images", default="",
                         help="IMAGE_REQUESTS with their files from this directory (slice P1c)")
+    parser.add_argument("--fresh", action="store_true",
+                        help="slice DSF-3's fresh records (FRESH_REQUESTS, FRESH_IMAGE_REQUESTS)")
     args = parser.parse_args()
     for _ in range(540):  # the server up within 9 minutes (a 27B GGUF read from the NAS), or it failed
         try:
@@ -308,7 +434,7 @@ def main():
         except Exception:  # noqa: BLE001 - waiting for the server
             time.sleep(1)
     cases, requests = [], []
-    for request in gguf_requests(args.images or None):
+    for request in gguf_requests(args.images or None, args.fresh):
         if args.no_cache_prompt:
             request = dict(request, cache_prompt=False)
         post(args.port, request)  # warm
@@ -318,7 +444,7 @@ def main():
         requests.append(request)
         stored = request
         if "images" in request:  # the files' names, not their data URLs
-            stored = dict(request, images=clef_decision_golden.IMAGE_REQUESTS[len(cases)]["images"])
+            stored = dict(request, images=source_requests(True, args.fresh)[len(cases)]["images"])
         cases.append({"request": stored, "response": response, "seconds": seconds,
                       "probabilities": [probabilities(request["questions"][q], a)
                                         for q, a in response["answers"].items()]})

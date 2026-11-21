@@ -1,0 +1,139 @@
+{
+ "clef-q4_k_m": {
+  "basis": "slice DSF-3 (RE-090; owner ruling 2026-11-21), the prereg m35-dsf3-fresh/prereg.json (same rule; T = clef-q4_k_m-f32/golden/f32-truth.json; the mmproj-Clef-BF16.gguf tower). Written before the default arm ran on any fresh record; arm logs: spark-b job dsf3-arms (tile64, ggml).",
+  "components": {
+   "0": {
+    "D": 0.00835748822,
+    "D_by_arm": {
+     "ggml": 0.00786492946,
+     "tile64": 0.00835748822
+    },
+    "S": 0.006693656085083946,
+    "bound": 0.015051144305083947,
+    "cells": 10
+   },
+   "1": {
+    "D": 0.0271279832,
+    "D_by_arm": {
+     "ggml": 0.0171550665,
+     "tile64": 0.0271279832
+    },
+    "S": 0.023364322263448922,
+    "bound": 0.05049230546344892,
+    "cells": 10
+   },
+   "2": {
+    "D": 0.0125946266,
+    "D_by_arm": {
+     "ggml": 0.0125946266,
+     "tile64": 0.00352891959
+    },
+    "S": 0.01527301909970824,
+    "bound": 0.02786764569970824,
+    "cells": 10
+   },
+   "3": {
+    "D": 0.012949947,
+    "D_by_arm": {
+     "ggml": 0.0129151646,
+     "tile64": 0.012949947
+    },
+    "S": 0.015824002005847826,
+    "bound": 0.028773949005847826,
+    "cells": 6
+   },
+   "4": {
+    "D": 0.0192096262,
+    "D_by_arm": {
+     "ggml": 0.0192096262,
+     "tile64": 0.0192096262
+    },
+    "S": 0.019815247130181568,
+    "bound": 0.039024873330181564,
+    "cells": 6
+   }
+  },
+  "per_case_abs": {
+   "0": 0.015051144305083947,
+   "1": 0.05049230546344892,
+   "2": 0.02786764569970824,
+   "3": 0.028773949005847826,
+   "4": 0.039024873330181564
+  },
+  "probability_abs": 0.05049230546344892
+ },
+ "flash-q8_0": {
+  "basis": "slice DSF-3 (RE-090; owner ruling 2026-11-21), the prereg m35-dsf3-fresh/prereg.json (rule: per record c, bound = D(c) + S(c); D = the largest |p - T| and S the largest option difference between any two answers, over the comparison arms tile64 (LLMP_DIAGNOSTIC_FA2_TILE=64x64) and ggml (LLMP_DIAGNOSTIC_FA2_PREFILL=off), solo and every composition; T = flash-q8_0-f32/golden/f32-truth.json). Written before the default arm ran on any fresh record; arm logs: spark-b jobs dsf3-arms2 (fresh text; the first text set, void, in dsf3-arms).",
+  "components": {
+   "0": {
+    "D": 0.0003061854,
+    "D_by_arm": {
+     "ggml": 0.0003061854,
+     "tile64": 0.0003061854
+    },
+    "S": 0.0005140917689425914,
+    "bound": 0.0008202771689425914,
+    "cells": 10
+   },
+   "1": {
+    "D": 0.00215526024,
+    "D_by_arm": {
+     "ggml": 0.00127432568,
+     "tile64": 0.00215526024
+    },
+    "S": 0.0030091014387991777,
+    "bound": 0.005164361678799178,
+    "cells": 14
+   },
+   "2": {
+    "D": 0.0157556089,
+    "D_by_arm": {
+     "ggml": 0.0157556089,
+     "tile64": 0.0157556089
+    },
+    "S": 0.026411962975341485,
+    "bound": 0.04216757187534148,
+    "cells": 10
+   },
+   "3": {
+    "D": 0.0064372402,
+    "D_by_arm": {
+     "ggml": 0.0064372402,
+     "tile64": 0.00559351017
+    },
+    "S": 0.007313074504486705,
+    "bound": 0.013750314704486705,
+    "cells": 10
+   },
+   "4": {
+    "D": 0.0103926201,
+    "D_by_arm": {
+     "ggml": 0.00835921362,
+     "tile64": 0.0103926201
+    },
+    "S": 0.014387560548832612,
+    "bound": 0.02478018064883261,
+    "cells": 10
+   },
+   "5": {
+    "D": 0.00112734082,
+    "D_by_arm": {
+     "ggml": 0.00112734082,
+     "tile64": 0.00112734082
+    },
+    "S": 0.000448333164459018,
+    "bound": 0.001575673984459018,
+    "cells": 6
+   }
+  },
+  "per_case_abs": {
+   "0": 0.0008202771689425914,
+   "1": 0.005164361678799178,
+   "2": 0.04216757187534148,
+   "3": 0.013750314704486705,
+   "4": 0.02478018064883261,
+   "5": 0.001575673984459018
+  },
+  "probability_abs": 0.04216757187534148
+ }
+}

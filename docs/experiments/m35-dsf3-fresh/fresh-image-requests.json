@@ -1,0 +1,123 @@
+[
+ {
+  "model": "clef",
+  "images": [
+   "photo-a.png"
+  ],
+  "state": "A photograph submitted with an insurance claim for a damaged item.",
+  "questions": {
+   "usable": {
+    "type": "noul",
+    "instructions": "Is the picture clear enough to assess?"
+   },
+   "style": {
+    "type": "choice",
+    "instructions": "What kind of picture is this?",
+    "criteria": {
+     "photo": "A photograph.",
+     "diagram": "A drawn diagram.",
+     "pattern": "A test pattern.",
+     "text": "A page of text."
+    }
+   }
+  }
+ },
+ {
+  "model": "clef",
+  "images": [
+   "wide-a.png",
+   "shapes-a.png"
+  ],
+  "state": {
+   "source": "catalogue",
+   "task": "pick the sharper image"
+  },
+  "questions": {
+   "first_sharper": {
+    "type": "noul",
+    "instructions": "Is the first image the sharper one?"
+   },
+   "detail": {
+    "type": "score",
+    "instructions": "How much detail does the second image hold?",
+    "criteria": [
+     "none",
+     "little",
+     "moderate",
+     "rich"
+    ]
+   }
+  }
+ },
+ {
+  "model": "clef",
+  "images": [
+   "tall-a.png",
+   "photo-a.png",
+   "shapes-a.png"
+  ],
+  "state": "Three attachments from one message.",
+  "questions": {
+   "all_same": {
+    "type": "noul",
+    "instructions": "Do the three images show the same thing?"
+   },
+   "count": {
+    "type": "score",
+    "instructions": "How many of them contain shapes?",
+    "criteria": [
+     "none",
+     "one",
+     "two",
+     "three"
+    ]
+   }
+  }
+ },
+ {
+  "model": "clef",
+  "images": [
+   "shapes-a.png",
+   "wide-a.png",
+   "tall-a.png"
+  ],
+  "state": {
+   "gallery": "demo",
+   "order": "as uploaded"
+  },
+  "questions": {
+   "dominant": {
+    "type": "choice",
+    "instructions": "Which layout dominates the gallery?",
+    "criteria": {
+     "portrait": "Taller than wide.",
+     "landscape": "Wider than tall.",
+     "square": "About equal sides."
+    }
+   },
+   "colourful": {
+    "type": "noul",
+    "instructions": "Is the gallery colourful?"
+   }
+  }
+ },
+ {
+  "model": "clef",
+  "state": "A display test card with a few coloured shapes on a plain background.",
+  "questions": {
+   "mentions_shapes": {
+    "type": "noul",
+    "instructions": "Does the text mention shapes?"
+   },
+   "background": {
+    "type": "choice",
+    "instructions": "What is the background?",
+    "criteria": {
+     "white": "White.",
+     "black": "Black.",
+     "grey": "Grey."
+    }
+   }
+  }
+ }
+]

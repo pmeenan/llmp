@@ -1,0 +1,164 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Clef-Q4_K_M.gguf",
+     "sha256": "bd9b8ae24c5752a2bb5e2733d5168340d5f04457e02b8bf0d1bc9285ec3d4f61",
+     "size": 19232219200
+    },
+    {
+     "path": "mmproj-Clef-BF16.gguf",
+     "sha256": "2a3e89934a6dbd7d4c53868cd810b89c50095dd324f846d62f4e8c779547e234",
+     "size": 931146304
+    }
+   ],
+   "repo": "ggml-org/Clef-GGUF",
+   "revision": "63840a1a68cb7084c88610cffc328509356b04cb"
+  }
+ ],
+ "command": "MMPROJ=mmproj-Clef-BF16.gguf tools/reference/clef_gguf_golden.sh ggml-org/Clef-GGUF@63840a1a68cb7084c88610cffc328509356b04cb Clef-Q4_K_M.gguf OUT",
+ "date": "2026-11-21T21:12:40Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/clef_gguf_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "images": {
+   "photo-a.png": "905acbb7bdb8ab599f9aa9ea38c26b82443d485103658107519ab4985a52368f",
+   "shapes-a.png": "7bc5c203990ec26a2c55528ee5031296adb98f7802207284bfefc73a2ad6c70c",
+   "tall-a.png": "e973cde9d29f84a67295415b757ec5faecf5462cd3df33b01fa50680bba61958",
+   "wide-a.png": "306acc1b382d1b413716c07d6ff54a8d35a6c194760d8b60d417da0bd30dbce9"
+  },
+  "requests": [
+   {
+    "images": [
+     "photo-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "style": {
+      "criteria": {
+       "diagram": "A drawn diagram.",
+       "pattern": "A test pattern.",
+       "photo": "A photograph.",
+       "text": "A page of text."
+      },
+      "instructions": "What kind of picture is this?",
+      "type": "choice"
+     },
+     "usable": {
+      "instructions": "Is the picture clear enough to assess?",
+      "type": "noul"
+     }
+    },
+    "state": "A photograph submitted with an insurance claim for a damaged item."
+   },
+   {
+    "images": [
+     "wide-a.png",
+     "shapes-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "detail": {
+      "criteria": [
+       "none",
+       "little",
+       "moderate",
+       "rich"
+      ],
+      "instructions": "How much detail does the second image hold?",
+      "type": "score"
+     },
+     "first_sharper": {
+      "instructions": "Is the first image the sharper one?",
+      "type": "noul"
+     }
+    },
+    "state": {
+     "source": "catalogue",
+     "task": "pick the sharper image"
+    }
+   },
+   {
+    "images": [
+     "tall-a.png",
+     "photo-a.png",
+     "shapes-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "all_same": {
+      "instructions": "Do the three images show the same thing?",
+      "type": "noul"
+     },
+     "count": {
+      "criteria": [
+       "none",
+       "one",
+       "two",
+       "three"
+      ],
+      "instructions": "How many of them contain shapes?",
+      "type": "score"
+     }
+    },
+    "state": "Three attachments from one message."
+   },
+   {
+    "images": [
+     "shapes-a.png",
+     "wide-a.png",
+     "tall-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "colourful": {
+      "instructions": "Is the gallery colourful?",
+      "type": "noul"
+     },
+     "dominant": {
+      "criteria": {
+       "landscape": "Wider than tall.",
+       "portrait": "Taller than wide.",
+       "square": "About equal sides."
+      },
+      "instructions": "Which layout dominates the gallery?",
+      "type": "choice"
+     }
+    },
+    "state": {
+     "gallery": "demo",
+     "order": "as uploaded"
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "background": {
+      "criteria": {
+       "black": "Black.",
+       "grey": "Grey.",
+       "white": "White."
+      },
+      "instructions": "What is the background?",
+      "type": "choice"
+     },
+     "mentions_shapes": {
+      "instructions": "Does the text mention shapes?",
+      "type": "noul"
+     }
+    },
+    "state": "A display test card with a few coloured shapes on a plain background."
+   }
+  ]
+ },
+ "outputs": {
+  "clef_gguf_golden.json": {
+   "bytes": 14379,
+   "sha256": "715c17e63de671dbf03074e80ddddab5037558255018f7c915cb5ebc45c30844"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

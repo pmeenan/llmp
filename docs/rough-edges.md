@@ -42,7 +42,7 @@ Newest first. RE-numbers are never reused.
   host) rather than queuing several that spark-job may admit side by side; models-split's
   per-group functional jobs can collide with a shared set (seen) or with each other on one host.
 
-## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: open (F32-truth gate built; two cells miss it), slices DSFAIL, DSF-2)
+## RE-090: An attention tile as accurate as its predecessor moves Clef GGUF decisions past their llama.cpp-agreement bounds  (2026-11-21, status: closed by an implementation-spread gate, slices DSFAIL, DSF-2, DSF-3)
 
 - **Where:** `DecisionServingGpu` on GB10. XM2d (806357b5) gave masked D256 prompt attention
   the 64 x 32 tile (`K256w`) when the grid holds more 64-row tiles than the device has
@@ -77,6 +77,21 @@ Newest first. RE-numbers are never reused.
   0.00051). Every other cell is within (the new tile is closer to the truth in several, e.g. image
   case 0 in {0,1,2,3} 0.00013 against 0.0012). These are real misses of 0.0004 and 0.0002 in
   probability, not hidden by the bound; the tile (or the bounds' evidence) is still to be decided.
+- **DSF-3 (2026-11-21, owner ruling: re-gate on implementation spread; [experiment](experiments/m35-dsf3-fresh/README.md)):**
+  DSF-2's bounds took the F32 truth to be deterministic, so they never sampled how far equally accurate
+  implementations of the same operation land from each other (the new tile is closer to FP64, yet these
+  decisions amplify 1e-9 rounding to 1e-3). Pre-registered before any native run
+  (`m35-dsf3-fresh/prereg.json`): per record, bound = D + S over two comparison arms, the old 64 x 64 tile
+  (`LLMP_DIAGNOSTIC_FA2_TILE=64x64`, new) and GGML's kernels (`LLMP_DIAGNOSTIC_FA2_PREFILL=off`; DSF-2 had
+  called this arm "the previous tile"; it is a third implementation), D the largest |p - T| and S the largest
+  difference between any two answers, solo and in every composition; the default arm is never an input. On
+  fresh records (six Clef-Flash Q8_0 texts, five Clef Q4_K_M image records, none used before; native token
+  counts equal llama.cpp's; one text record replaced before any bound, amendment 1) the default's every cell is
+  within its bound (largest share 0.71; text 3 is 0.00029 above the larger arm). On the old records the same
+  rule gives bounds 0.00866 (the 0.00377 cell) and 0.0026 (the 0.00147 cell): both pass, so the two misses
+  are inside the implementation spread, not a quality loss. `bounds-f32.json` of both old arms now holds that
+  rule's bounds; `DecisionServingGpu` gates the fresh records too. Lesson: a truth that is deterministic
+  does not bound a kernel's rounding sensitivity; bound by the spread of equally accurate arms.
 
 ## RE-088: Import-time norm widening skips head-permuted tensors (fixed) and the image-pipeline component planner (open)  (2026-11-20, status: partly fixed, slices NORMW-2, NORMW-3)
 

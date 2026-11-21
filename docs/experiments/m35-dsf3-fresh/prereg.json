@@ -1,0 +1,43 @@
+{
+ "format": "llmp-dsf3-prereg/1",
+ "written": "2026-11-21, before any native run of the fresh records or of the arms (only llama.cpp v0.6.0's own runs had run: jobs dsf3-ref-flash and dsf3-ref-clef on spark-b). Owner ruling 2026-11-21: re-gate RE-090's two Clef decision misses on implementation spread.",
+ "tree": "main be90a5361a70599f9bb01c5e55200b73646074ba plus this slice's working tree (worktree m35/dsf3): LLMP_DIAGNOSTIC_FA2_TILE=64x64 (fa2_prefill_kernels.cu, checked in runtime/commands.cc) and the DSF3-CELL prints and fresh tests of tests/unit/decision_serving_gpu_test.cc",
+ "why": "DSF-2's bounds-f32.json (max(old-tile distance, llama.cpp distance) + 0) took the F32 truth to be deterministic, so they never sampled the native path's own sensitivity to equally accurate rounding: XM2d's D256 64 x 32 tile (806357b5) is closer to FP64 in NMSE than the 64 x 64 tile (0.4-1.4%), yet these decisions amplify 1e-9 rounding to about 1e-3 in probability (RE-090). A bound for an implementation must include how far equally accurate implementations of the same operation land from each other.",
+ "records": "tools/reference/clef_gguf_golden.py FRESH_REQUESTS (6 text records: tokens 191, 274, 223, 705, 1558, 144) and FRESH_IMAGE_REQUESTS (5 records: 565, 825, 885, 995 and the text-only 236 tokens), none used by DSFAIL or DSF-2 (their requests are REQUESTS and IMAGE_REQUESTS); sent as fresh-text-requests.json and fresh-image-requests.json (questions in the order asked); images are files of ../m35-p3b1-tower/inputs. Records of 385 rows or more take XM2d's tile: text cases 3 and 4, image cases 0-3.",
+ "arms": {
+  "flash-q8_0": "Clef-Flash-Q8_0.gguf (ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d), the text records, truth T = flash-q8_0-f32/golden/f32-truth.json (llama.cpp v0.6.0, -fa off -ctk f32 -ctv f32, -np 1; its -np 4 compositions equal it: own_spread 0.0)",
+  "clef-q4_k_m": "Clef-Q4_K_M.gguf with mmproj-Clef-BF16.gguf (ggml-org/Clef-GGUF@63840a1a68cb7084c88610cffc328509356b04cb), the image records, truth T = clef-q4_k_m-f32/golden/f32-truth.json (same flags; own_spread 0.0)"
+ },
+ "truth_files_sha256": {
+  "flash-q8_0-f32/golden/f32-truth.json": "897b2366ef4251758f12f3538310808c50ab3ca913fad313e25b0c2d21b4b701",
+  "clef-q4_k_m-f32/golden/f32-truth.json": "cf97943bf89f560cedbcc92cdbea4e7aa220b58c61220d39d86f35d277510ec3",
+  "flash-q8_0/golden/clef_gguf_golden.json": "83732da2c86eff70dd7f2b15d7840e59afd6c6c80d1c1576686ed969bce5e22b",
+  "clef-q4_k_m/golden/clef_gguf_golden.json": "715c17e63de671dbf03074e80ddddab5037558255018f7c915cb5ebc45c30844",
+  "fresh-text-requests.json": "b65be4d25e931fcff469153fd02193cd4622c8906a070388ccbd4d139a66d472",
+  "fresh-image-requests.json": "e726d01f4c61176ffef968fac26116cb1041d71b16853a32a0324d0d90495b3a"
+ },
+ "comparison_arms": {
+  "tile64": "this tree with LLMP_DIAGNOSTIC_FA2_TILE=64x64: the 64 x 64 D256 FA2 tile everywhere, i.e. XM2d's predecessor (the arm DSFAIL called 'forcing the 64 x 64 tile')",
+  "ggml": "this tree with LLMP_DIAGNOSTIC_FA2_PREFILL=off: no FA2 prefill, GGML's own flash kernels (the separate path DSF-2 mislabelled 'the previous tile')"
+ },
+ "judged_arm": "default: this tree, no variables (XM2d's 64 x 32 tile where the grid holds more 64-row tiles than SMs). It is not an input of any bound and does not run on the fresh records until bounds-spread.json is written.",
+ "cells": "per arm and record: solo, and every composition the arm's test runs (text: {0,1} {1,0} {1,2,3,4} {4,3,2,1} {2,4,1,3} {0,4} {0,5} {5,1,2,3}; images: {0,1,2,3} {3,2,1,0} {4,0,1,2} {2,1,0,4}); each answer of the record in the composition is a cell. Printed in full by the test (DSF3-CELL lines).",
+ "bound_rule": "per record c, bound(c) = D(c) + S(c) (tools/reference/clef_spread_bounds.py). D(c) = the largest per-option |p - T| over every cell of the two comparison arms. S(c) = the largest per-option |p - q| between any two cells of the two comparison arms on the record (both arms, solo and every composition): how far equally accurate implementations of the operation land from each other. The spread is added to the truth distance as G4's --truth-additive does. No floor, no factor, no llama.cpp term; the F32 truth's own composition spread is 0. llama.cpp's own distance from T (DSF3-RECORD llama_dL) is printed as a diagnostic only.",
+ "gate": "default arm, every cell (solo and each composition) of every fresh record: largest per-option |p - T| at most bound(c); each record's native token count equals llama.cpp's (the identity its response states). A record outside its bound is a real quality miss of the default tile and is reported with its numbers, with nothing else changed.",
+ "old_records": "the old records (DSFAIL, DSF-2: REQUESTS, IMAGE_REQUESTS) are re-run in the comparison arms and the default for the record, not as the gate (the DSF3-CELL lines of the existing F32-branch tests): their misses 0.00377 (Clef-Flash Q8_0 case 1 in a batch of 2) and 0.00147 (Clef Q4_K_M case 0, solo and {3,2,1,0}) are reported against the spread bound the same rule gives them.",
+ "amendment_if_needed": "none registered. A change to this rule after a run is a post-run amendment and is disclosed as one.",
+ "amendment_1": {
+  "written": "2026-11-21, after the comparison arms' first native run (jobs dsf3-arms: tile64 and ggml on the old records, the fresh image records and the first fresh text set) and BEFORE any run of the replacement text record and before any bound was written or the default arm ran on any fresh record",
+  "change": "the fresh text record 4 (a 40-entry ledger with decimal amounts and boolean flags, 1,558 tokens by llama.cpp) is replaced by an order list of ints and strings only (FRESH_REQUESTS[4], about 986 tokens by llama.cpp); the text truths were regenerated (jobs dsf3-ref-flash2) and the tokens table above reads 191, 274, 223, 705, 986, 144 (long records: cases 3 and 4)",
+  "reason": "the native record of the ledger had 1,578 tokens against llama.cpp's 1,558 (the test's token-count identity check): decimal and boolean JSON values render differently there, the same reason the old set leaves its ledger (case 4) out of kGgufCompared. A truth of a different record cannot judge the answer. Nothing else changed: the rule, arms, cells and gate are as registered; the old arms' numbers for the replaced record were not used.",
+  "image_records": "unchanged: all five native token counts equal llama.cpp's (565, 825, 885, 995, 236) in both arms"
+ },
+ "tokens_text": [
+  191,
+  274,
+  223,
+  705,
+  986,
+  144
+ ]
+}

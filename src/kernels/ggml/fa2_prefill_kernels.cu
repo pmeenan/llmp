@@ -28,6 +28,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 
 #define FLASH_NAMESPACE llmp_fa2
 #include "kernels/ggml/fa2_kernel_traits.h"
@@ -584,8 +586,21 @@ void Queue(const Args& args, cudaStream_t stream) {
 // D256's two-block tile: a masked node (prompt attention) whose grid holds
 // more 64-row tiles than the device has multiprocessors. Unmasked it measured
 // 1.01x at 1,024 rows on GB10 (overlapping), so those keep 64 x 64.
+// LLMP_DIAGNOSTIC_FA2_TILE (runtime/commands.cc checks it at start): `wide64x64`
+// keeps D256's 64 x 64 tile everywhere (the arm before XM2d, equally accurate: slice
+// DSF-3's implementation-spread arm), `measured` (the default) the rule above.
+bool NarrowOnly() {
+  static const bool narrow = [] {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): once, before this process's first plan
+    const char* text = std::getenv("LLMP_DIAGNOSTIC_FA2_TILE");
+    return text != nullptr && std::string_view(text) == "64x64";
+  }();
+  return narrow;
+}
+
 bool Wide(int d, int sms, int rows, int heads, bool masked) {
-  return d == 256 && masked && static_cast<std::int64_t>((rows + 63) / 64) * heads > sms;
+  return d == 256 && masked && !NarrowOnly() &&
+         static_cast<std::int64_t>((rows + 63) / 64) * heads > sms;
 }
 
 template <typename F>

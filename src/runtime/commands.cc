@@ -136,6 +136,12 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
     if (*fa2 != "off" && *fa2 != "measured" && *fa2 != "on")
       return Error("LLMP_DIAGNOSTIC_FA2_PREFILL is off, measured (the default) or on");
   }
+  // XM2d's D256 64 x 32 prompt tile for a matched A/B (fa2_prefill_kernels.cu reads
+  // it): the measured rule (the default) or 64x64 everywhere (slice DSF-3's arm).
+  if (const auto tile = value("LLMP_DIAGNOSTIC_FA2_TILE")) {
+    if (*tile != "measured" && *tile != "64x64")
+      return Error("LLMP_DIAGNOSTIC_FA2_TILE is measured (the default) or 64x64");
+  }
   // XM2c's step-scoped buffers (one mask's FA2 tile classes shared by its
   // layers) for a matched A/B (executor.cc reads it): off or on (the default).
   if (const auto scoped = value("LLMP_DIAGNOSTIC_STEP_SCOPED")) {

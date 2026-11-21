@@ -326,6 +326,10 @@ class DecisionServingGpu : public ::testing::Test {
     auto active = server_->Activate(*decision_, in);
     ASSERT_TRUE(active) << active.error();
 
+    if (!fresh_.set.empty()) {
+      LoadFresh();
+      return;
+    }
     auto doc = gd::LoadJson(golden_dir, "clef_decision_golden.json");
     ASSERT_TRUE(doc) << doc.error();
     const auto cases = doc->root().find("cases");
@@ -406,8 +410,7 @@ class DecisionServingGpu : public ::testing::Test {
       // The text arms keep it in their own f32/ golden; an image arm (already
       // experiment/arm) in the sibling arm `<arm>-f32` (a golden name nests
       // one level).
-      const std::string f32_arm =
-          std::string(gguf) + (gguf.contains('/') ? "-f32" : "/f32");
+      const std::string f32_arm = std::string(gguf) + (gguf.contains('/') ? "-f32" : "/f32");
       if (fs::exists(gd::DefaultPaths().experiments / f32_arm)) {
         auto f32 = gd::LoadJson(f32_arm, "f32-truth.json");
         ASSERT_TRUE(f32) << f32.error();
@@ -490,6 +493,33 @@ class DecisionServingGpu : public ::testing::Test {
         worst = std::max(worst, std::abs(a[q][o] - b[q][o]));
     return worst;
   }
+  // Slice DSF-3 (RE-090): one cell's answers in full, for the implementation-spread
+  // bounds (tools/reference/clef_spread_bounds.py reads these lines from a job's log):
+  // `arm` names the native implementation arm (LLMP_DSF3_ARM; the default tile when
+  // unset), `cell` the composition.
+  void PrintCell(std::string_view set, std::string_view cell, std::size_t c,
+                 const rt::api::SystemOneResult& got) const {
+    const char* arm = std::getenv("LLMP_DSF3_ARM");  // NOLINT(concurrency-mt-unsafe)
+    std::printf("DSF3-CELL set=%s arm=%s cell=%s case=%zu dT=%.9g p=", std::string(set).c_str(),
+                arm != nullptr ? arm : "default", std::string(cell).c_str(), c,
+                WorstOf(got, cases_[c].f32));
+    for (const auto& answer : got.answers) {
+      for (const double p : answer.probabilities) std::printf("%.17g,", p);
+      std::printf(";");
+    }
+    std::printf("\n");
+  }
+  static std::string CellName(std::span<const std::size_t> batch) {
+    std::string name = batch.size() == 1 ? "solo" : "batch";
+    if (batch.size() > 1) {
+      name += '{';
+      for (std::size_t i = 0; i < batch.size(); ++i)
+        name += (i > 0 ? "," : "") + std::to_string(batch[i]);
+      name += '}';
+    }
+    return name;
+  }
+
   // The owner's rule (2026-11-13, AGENTS.md rule 11): an answer outside the
   // reference's bound still passes when it is at least as close to the truth
   // arm (upstream's own answers, where the reference is another engine) as
@@ -503,9 +533,10 @@ class DecisionServingGpu : public ::testing::Test {
       // amendment 8): an answer outside its llama.cpp bound is judged against
       // the F32-accumulating truth on the same weights (llama.cpp, flash
       // attention off, an F32 K/V cache), within the per-case bound written
-      // from the previous arithmetic's own distance, llama.cpp's and the
-      // truth's spread (bounds-f32.json). llama.cpp's distance is the
-      // diagnostic printed here.
+      // from the native path's implementation spread (slice DSF-3, owner
+      // ruling 2026-11-21: bounds-f32.json, the distance from the truth plus
+      // the spread of the old 64 x 64 tile's and GGML's kernels, m35-dsf3-fresh/
+      // prereg.json). llama.cpp's distance is the diagnostic printed here.
       const auto f32_bounds = LoadBounds(f32_experiment_, f32_key_, "bounds-f32.json");
       if (!f32_bounds) {
         ADD_FAILURE() << f32_bounds.error();
@@ -706,9 +737,11 @@ class DecisionServingGpu : public ::testing::Test {
         std::printf("case %zu solo: |p - upstream| %.6g, llama.cpp's %.6g\n", c,
                     WorstOf(out->front(), cases_[c].upstream),
                     WorstBetween(cases_[c].truth, cases_[c].upstream));
-      if (!cases_[c].f32.empty())
+      if (!cases_[c].f32.empty()) {
         std::printf("case %zu solo: |p - f32 truth| %.6g\n", c,
                     WorstOf(out->front(), cases_[c].f32));
+        PrintCell(experiment, "solo", c, out->front());
+      }
       solo.push_back(std::move(out->front()));
     }
     std::printf("solo worst |p - truth| %.6g (bound %.6g)\n", worst, bounds->probability);
@@ -751,17 +784,19 @@ class DecisionServingGpu : public ::testing::Test {
             std::printf("case %zu in a batch of %zu: |p - upstream| %.6g, llama.cpp's %.6g\n", c,
                         batch.size(), WorstOf((*out)[i], cases_[c].upstream),
                         WorstBetween(cases_[c].truth, cases_[c].upstream));
-          if (!cases_[c].f32.empty())
+          if (!cases_[c].f32.empty()) {
             std::printf("case %zu in a batch of %zu: |p - f32 truth| %.6g\n", c, batch.size(),
                         WorstOf((*out)[i], cases_[c].f32));
+            PrintCell(experiment, CellName(batch), c, (*out)[i]);
+          }
           if (q > bound && !cases_[c].f32.empty()) {
             // Closer to truth passes (AGENTS.md rule 11; slice G4,
             // prereg-verify.json amendment 8, made after the run): an answer
             // outside its bound against llama.cpp (whose flash attention
             // accumulates P.V in F16) is judged against the F32-accumulating
-            // truth on the same weights, within the per-case bound recorded
-            // from main's F16 arithmetic, llama.cpp's own distance from that
-            // truth and the truth's composition spread (bounds-f32.json).
+            // truth on the same weights, within the per-case bound of the
+            // native path's implementation spread (slice DSF-3, owner ruling
+            // 2026-11-21; bounds-f32.json, m35-dsf3-fresh/prereg.json).
             const auto f32_bounds = LoadBounds(experiment, "clef-gguf-f32", "bounds-f32.json");
             ASSERT_TRUE(f32_bounds) << f32_bounds.error();
             EXPECT_LE(WorstOf((*out)[i], cases_[c].f32), f32_bounds->ProbabilityOf(c))
@@ -1060,10 +1095,12 @@ class DecisionServingGpu : public ::testing::Test {
         for (const double p : cases_[c].truth[q]) std::printf(" %.5f", p);
         std::printf("\n");
       }
-      if (!cases_[c].f32.empty())
+      if (!cases_[c].f32.empty()) {
         std::printf("case %zu solo: |p - f32 truth| %.6g (llama.cpp's %.6g)\n", c,
                     WorstOf(out->front(), cases_[c].f32),
                     WorstBetween(cases_[c].truth, cases_[c].f32));
+        PrintCell(bounds_key, "solo", c, out->front());
+      }
       if (cases_[c].truth.empty()) {
         ADD_FAILURE() << "case " << c << " has no reference";
       } else if (c + 1 == cases_.size()) {
@@ -1106,9 +1143,11 @@ class DecisionServingGpu : public ::testing::Test {
             "batch {%zu,%zu,%zu,%zu} case %zu: |p - truth| %.6g (bound %.6g), |p - solo| %.6g\n",
             batch[0], batch[1], batch[2], batch[3], c, q, bounds->ProbabilityOf(c),
             Worst((*out)[i], solo[c]));
-        if (!cases_[c].f32.empty())
+        if (!cases_[c].f32.empty()) {
           std::printf("batch {%zu,%zu,%zu,%zu} case %zu: |p - f32 truth| %.6g\n", batch[0],
                       batch[1], batch[2], batch[3], c, WorstOf((*out)[i], cases_[c].f32));
+          PrintCell(bounds_key, CellName(batch), c, (*out)[i]);
+        }
         const bool passes = PassesQuality(c, (*out)[i], bounds->ProbabilityOf(c), "batched");
         if (c + 1 != cases_.size())  // the text-only control: a diagnostic (above)
           EXPECT_TRUE(passes) << "case " << c << " in a batch";
@@ -1121,6 +1160,142 @@ class DecisionServingGpu : public ::testing::Test {
     EXPECT_TRUE(BitEqual(a->front(), b->front())) << "case 0 not reproducible";
   }
 
+  // Slice DSF-3 (RE-090): the fresh records (tools/reference/clef_gguf_golden.py's
+  // FRESH_REQUESTS / FRESH_IMAGE_REQUESTS, none used by DSFAIL or DSF-2), their requests as
+  // sent (`requests`), llama.cpp's answers (`set`/golden) and the same-weights F32 truth
+  // (`set`-f32/golden). The record has no upstream golden: the identity checked is llama.cpp's
+  // token count (its response's usage), as the other GGUF arms' compared cases.
+  struct FreshSet {
+    std::string set;       // m35-dsf3-fresh/<arm>
+    std::string requests;  // the requests file beside it
+  };
+  void LoadFresh() {
+    const auto root = gd::DefaultPaths().experiments / "m35-dsf3-fresh";
+    std::ifstream in(root / fresh_.requests);
+    ASSERT_TRUE(in) << "no fresh requests " << (root / fresh_.requests);
+    std::stringstream text;
+    text << in.rdbuf();
+    const std::string bytes = text.str();
+    auto requests = json::Parse(bytes);
+    ASSERT_TRUE(requests);
+    ll_ = gd::LoadJson(fresh_.set, "clef_gguf_golden.json");
+    ASSERT_TRUE(ll_) << ll_.error();
+    auto f32 = gd::LoadJson(fresh_.set + "-f32", "f32-truth.json");
+    ASSERT_TRUE(f32) << f32.error();
+    const auto answered = *ll_->root().find("fa_on")->find("cases");
+    const auto truth = *f32->root().find("probabilities");
+    ASSERT_EQ(answered.size(), requests->root().size());
+    for (std::size_t c = 0; c < requests->root().size(); ++c) {
+      Case k;
+      const auto request = requests->root().at(c);
+      k.body = FreshBody(request);
+      fresh_tokens_.push_back(static_cast<std::size_t>(
+          answered.at(c).find("response")->find("usage")->find("input_tokens")->int64().value()));
+      const auto llama = *answered.at(c).find("probabilities");
+      for (std::size_t q = 0; q < llama.size(); ++q) {
+        auto& t = k.truth.emplace_back();
+        for (std::size_t o = 0; o < llama.at(q).size(); ++o)
+          t.push_back(llama.at(q).at(o).float64().value());
+      }
+      const auto rows = truth.find(std::to_string(c));
+      ASSERT_TRUE(rows) << "the F32 truth lacks case " << c;
+      ASSERT_EQ(rows->size(), k.truth.size()) << "case " << c;
+      for (std::size_t q = 0; q < rows->size(); ++q) {
+        auto& t = k.f32.emplace_back();
+        for (std::size_t o = 0; o < rows->at(q).size(); ++o)
+          t.push_back(rows->at(q).at(o).float64().value());
+      }
+      cases_.push_back(std::move(k));
+    }
+    for (const auto& k : cases_) {
+      auto parsed = rt::api::ParseSystemOneRequest(k.body);
+      ASSERT_TRUE(parsed) << parsed.error().message;
+      requests_.push_back(std::move(*parsed));
+    }
+  }
+  // A fresh request as sent: its members in file order (questions in the order asked),
+  // each image a data URL of its file.
+  static std::string FreshBody(json::Value request) {
+    std::string body = "{";
+    for (std::size_t m = 0; m < request.size(); ++m) {
+      if (m > 0) body += ',';
+      json::AppendQuoted(request.key(m), body);
+      body += ':';
+      if (request.key(m) == "images") {
+        const auto names = request.member(m);
+        body += '[';
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          std::ifstream in(ImageInputs() / std::string(names.at(i).string()), std::ios::binary);
+          const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                                std::istreambuf_iterator<char>());
+          if (i > 0) body += ',';
+          body += "\"data:image/png;base64," + llmp::runtime::api::Base64Encode(bytes) + '"';
+        }
+        body += ']';
+        continue;
+      }
+      json::AppendValue(request.member(m), body);
+    }
+    return body + "}";
+  }
+
+  // Each fresh record alone and in the compositions the arm's own test runs, against the
+  // same-weights F32 truth: every cell within bounds-spread.json's per-case bound (written
+  // from the comparison arms' implementation spread before the default's run; the DSF-3
+  // prereg), or with LLMP_DSF3_ARM set (an arm run that writes those bounds) printed only.
+  // llama.cpp's distance from the truth is printed as a diagnostic.
+  void RunFresh(std::string_view key, const std::vector<std::vector<std::size_t>>& batches) {
+    const bool arm_run = std::getenv("LLMP_DSF3_ARM") != nullptr;  // NOLINT(concurrency-mt-unsafe)
+    std::expected<Bounds, std::string> bounds = std::unexpected("arm run");
+    if (!arm_run) {
+      bounds = LoadBounds("m35-dsf3-fresh", key, "bounds-spread.json");
+      ASSERT_TRUE(bounds) << bounds.error();
+    }
+    const bool images = !requests_.empty() && !requests_.front().images.empty();
+    for (std::size_t c = 0; c < cases_.size(); ++c) {
+      std::size_t tokens = 0;
+      if (images) {
+        auto prepared = decision_->Prepare(requests_[c]);
+        ASSERT_TRUE(prepared) << "case " << c << ": " << prepared.error().message;
+        tokens = prepared->record.tokens.size();
+      } else {
+        const auto* form =
+            llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
+        ASSERT_NE(form, nullptr);
+        auto record = rt::EncodeDecisionRecord(decision_->token()->tokenizer(), *form, requests_[c],
+                                               1U << 20U);
+        ASSERT_TRUE(record) << record.error().message;
+        tokens = record->tokens.size();
+      }
+      EXPECT_EQ(tokens, fresh_tokens_[c]) << "case " << c
+                                          << ": the record's token count differs "
+                                             "from llama.cpp's";
+      std::printf("DSF3-RECORD set=%s case=%zu tokens=%zu llama_dL=%.9g\n",
+                  std::string(key).c_str(), c, tokens,
+                  WorstBetween(cases_[c].truth, cases_[c].f32));
+    }
+    std::vector<std::vector<std::size_t>> cells;
+    for (std::size_t c = 0; c < cases_.size(); ++c) cells.push_back({c});
+    for (const auto& batch : batches) cells.push_back(batch);
+    for (const auto& cell : cells) {
+      if (cell.size() > decision_->batch_capacity()) continue;
+      (void)Decide(cell);  // warm: the geometry and its plans
+      auto out = Decide(cell);
+      ASSERT_TRUE(out) << out.error();
+      for (std::size_t i = 0; i < cell.size(); ++i) {
+        const std::size_t c = cell[i];
+        PrintCell(key, CellName(cell), c, (*out)[i]);
+        if (arm_run) continue;
+        const double d = WorstOf((*out)[i], cases_[c].f32);
+        EXPECT_LE(d, bounds->ProbabilityOf(c))
+            << "case " << c << " in " << CellName(cell) << " against the F32 truth (llama.cpp's "
+            << WorstBetween(cases_[c].truth, cases_[c].f32) << ")";
+      }
+    }
+  }
+
+  FreshSet fresh_;
+  std::vector<std::size_t> fresh_tokens_;
   bool twin_ = false;
   // RunImages's bounds-f32.json (PassesQuality's F32-truth arm).
   std::string f32_experiment_, f32_key_;
@@ -1361,6 +1536,27 @@ TEST_F(DecisionServingGpu, ClefImagesQ80AgainstLlamaCpp) {
   Open(kP1cClefQ8, kImagesClef, "bf16", "m35-p1c-clef-images/clef-q8_0", kImagesCompared);
   if (HasFatalFailure()) return;
   RunImages(kImages, "clef-q8_0", "bounds.json");
+}
+
+// Slice DSF-3 (RE-090; owner ruling 2026-11-21): the two arms DSF-2's F32 truths left
+// outside their bounds, gated on the native path's implementation spread over fresh records
+// (docs/experiments/m35-dsf3-fresh/README.md): every cell of the default arm within the
+// per-case bound written from the old tile's and GGML's kernels' distances and spread
+// before it ran.
+TEST_F(DecisionServingGpu, ClefFlashQ80FreshRecordsAgainstF32Truth) {
+  fresh_ = {"m35-dsf3-fresh/flash-q8_0", "fresh-text-requests.json"};
+  Open(kP1cFlashQ8, "", "");
+  if (HasFatalFailure()) return;
+  RunFresh(
+      "flash-q8_0",
+      {{0, 1}, {1, 0}, {1, 2, 3, 4}, {4, 3, 2, 1}, {2, 4, 1, 3}, {0, 4}, {0, 5}, {5, 1, 2, 3}});
+}
+TEST_F(DecisionServingGpu, ClefImagesQ4KmFreshRecordsAgainstF32Truth) {
+  encoder_ = "clef-vision";
+  fresh_ = {"m35-dsf3-fresh/clef-q4_k_m", "fresh-image-requests.json"};
+  Open(kP1cClefQ4, "", "");
+  if (HasFatalFailure()) return;
+  RunFresh("clef-q4_k_m", {{0, 1, 2, 3}, {3, 2, 1, 0}, {4, 0, 1, 2}, {2, 1, 0, 4}});
 }
 
 // P1c's owed check: Clef-Flash Q8_0's text-only record (the images

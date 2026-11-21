@@ -254,13 +254,17 @@ follows the conflict notes in [m35-schedule.md](m35-schedule.md).
       D128 grouped on sm_86 closed by measurement: both the port and GGML sit at the RTX 3080
       Ti's F32-accumulate tensor peak (port 1.05x at by 8 4K, 0.98x at 32/4 and by 4), so no
       band change. Open: FlashInfer as the next comparator.
-      **DSF-2 (2026-11-21, [RE-090](rough-edges.md); not landed, two quality misses open)**:
+      **DSF-2 (2026-11-21, [RE-090](rough-edges.md); two quality misses, closed by DSF-3 below)**:
       XM2d's 64 x 32 tile moved Clef GGUF decisions past llama.cpp-agreement bounds. Same-weights
       F32 truths (Clef-Flash Q8_0 text, Clef Q4_K_M images) and `bounds-f32.json` for both
-      (G4's formula, from the pre-tile arm, `LLMP_DIAGNOSTIC_FA2_PREFILL=off`) now gate those
+      (G4's formula, from the pre-tile arm, `LLMP_DIAGNOSTIC_FA2_PREFILL=off`; replaced by DSF-3's spread bounds below) gated those
       arms, and the image test has the F32 branch. Against them the new tile misses by
-      0.0004 (text case 1, batch of 2) and 0.0002 (image case 0, solo and {3,2,1,0}); owed:
-      a decision on the tile for these cases (or a bound re-derived from a second truth).
+      0.0004 (text case 1, batch of 2) and 0.0002 (image case 0, solo and {3,2,1,0}).
+      **DSF-3 (2026-11-21, owner ruling; closed)**: re-gated on implementation spread. Bounds are
+      D + S over the old 64 x 64 tile and GGML's kernels (`LLMP_DIAGNOSTIC_FA2_TILE=64x64`,
+      `LLMP_DIAGNOSTIC_FA2_PREFILL=off`) on fresh records, pre-registered
+      ([experiment](experiments/m35-dsf3-fresh/README.md)); XM2d's tile is within them on every fresh
+      cell and on the two old misses (0.00377 of 0.00866, 0.00147 of 0.0026).
       Found beside XM2 and closed by TD1 (2026-11-19): four `GgmlExtOps` tests failed on the
       workstation RTX 3080 Ti (sm_86) because they asserted GB10 device policy (D2R
       selection, the vector D256 selector from Ada, a 48-SM split) as invariants; they now

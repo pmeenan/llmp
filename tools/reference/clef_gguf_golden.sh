@@ -35,6 +35,9 @@
 #                                           then -np 4 with the J1 compositions; then
 #                                           the `f32truth` step (OUT/f32-truth.json,
 #                                           against GOLDEN=the arm's clef_gguf_golden.json)
+#   FRESH=1 clef_gguf_golden.sh ...         slice DSF-3: the fresh records (clef_gguf_golden.py's
+#                                           FRESH_REQUESTS, or with MMPROJ= its FRESH_IMAGE_REQUESTS),
+#                                           every request compared, the same compositions
 #   MMPROJ=FILE clef_gguf_golden.sh REPO@REV FILE OUT [VARIANT...]
 #                                           slice P1c: the IMAGE_REQUESTS (files of
 #                                           docs/experiments/m35-p3b1-tower/inputs,
@@ -51,12 +54,13 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
 mkdir -p "$out"
 inputs="$(cd "$here/../../docs/experiments/m35-p3b1-tower/inputs" && pwd)"
-media="" media_client="" media_mount="" compared="0 1 2 3 5" pack_images=""
+media="" media_client="" media_mount="" compared="0 1 2 3 5" pack_images="" fresh=""
+if [ -n "${FRESH:-}" ]; then fresh="--fresh"; compared="0 1 2 3 4 5"; fi
 if [ -n "${MMPROJ:-}" ]; then
   media="--mmproj /model/$MMPROJ"
   media_client="--images /inputs"
   media_mount="-v $inputs:/inputs:ro"
-  compared="0 1 2 3 4"
+  compared="0 1 2 3 4"  # the fresh image records too (five)
   pack_images="--images $inputs"
   # The image set has five requests (0-4): the compositions its native test runs
   # (slice DSF-2; the text set's reach request 5).
@@ -77,7 +81,7 @@ run() {  # NAME LABEL [--no-cache-prompt] [--batched] FLAGS...  (-np 1 -c 16384 
       cd /app && LD_LIBRARY_PATH=/app ./llama serve -m /model/$file $media --host 127.0.0.1 \
         --port 8099 -np ${NP:-1} -c ${CTX:-16384} $* > /out/server-$name.log 2>&1 &
       python3 -I -B /gen/clef_gguf_golden.py --port 8099 --label '$label' --out /out/$name.json \
-        $client $media_client
+        $client $media_client $fresh
       status=\$?; kill %1; exit \$status"
 }
 if [ $# -gt 0 ]; then
@@ -112,7 +116,7 @@ if [ $# -gt 0 ]; then
   if [ "${ran[*]}" = "f32 f32np4" ]; then
     python3 -I -B "$here/clef_gguf_golden.py" f32truth --hf-root /mnt/llm/checkpoints/hf \
       --repo "$repo" --file "$file" --out-dir "$out" \
-      --golden "${GOLDEN:?GOLDEN=the arm clef_gguf_golden.json}" --compared $compared $pack_images \
+      --golden "${GOLDEN:?GOLDEN=the arm clef_gguf_golden.json}" --compared $compared $pack_images $fresh \
       --command "${MMPROJ:+MMPROJ=$MMPROJ }GOLDEN=... tools/reference/clef_gguf_golden.sh $repo $file OUT f32 f32np4"
     exit 0
   fi
@@ -125,5 +129,5 @@ for fa in on off; do
   run "fa-$fa" "fa $fa" -ngl 999 -fa "$fa" -b 16384 -ub 16384
 done
 python3 -I -B "$here/clef_gguf_golden.py" pack --hf-root /mnt/llm/checkpoints/hf --repo "$repo" \
-  --file "$file" --out-dir "$out" $pack_images ${MMPROJ:+--mmproj "$MMPROJ"} \
+  --file "$file" --out-dir "$out" $pack_images $fresh ${MMPROJ:+--mmproj "$MMPROJ"} \
   --command "${MMPROJ:+MMPROJ=$MMPROJ }tools/reference/clef_gguf_golden.sh $repo $file OUT"
