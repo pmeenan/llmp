@@ -45,7 +45,9 @@
 #   audio_gemma4_golden.sh pack-mtmd OUT LABEL=NAME...    the mtmd rows' golden
 #   audio_gemma4_golden.sh pack-hft OUT LABEL=NAME...     hf-transcribe runs' golden (P4b);
 #                                                         pack-hft2 the card-prompt runs', pack-hft3
-#                                                         the re-gate's runs on our resampling
+#                                                         the re-gate's runs on our resampling,
+#                                                         pack-hft4 the multi-sample spread's arms
+#                                                         (hf-spread runs; labels <prompt>.<arm>)
 #
 # Goldens land in OUT/golden/<what>/; copy each provenance.json into
 # docs/experiments/m35-p4-audio/golden/<what>/ and keep the golden itself on
@@ -94,6 +96,23 @@ case "$mode" in
     mkdir -p "$out"
     docker_run "$tts_id" "$out/clips" -v "$archive/$kokoro_repo:/kokoro:ro" -- \
       clips --kokoro /kokoro --out-dir /out | tee "$out/clips.log"
+    ;;
+  spread-clips)
+    # The multi-sample spread's twelve clips (SPREAD_CLIPS): copy OUT/spread-clips/*.wav (16 kHz)
+    # and transcripts.json into docs/experiments/m35-p4-audio/inputs/spread/.
+    mkdir -p "$out"
+    docker_run "$tts_id" "$out/spread-clips" -v "$archive/$kokoro_repo:/kokoro:ro" -- \
+      clips --kokoro /kokoro --out-dir /out --set spread | tee "$out/spread-clips.log"
+    ;;
+  hf-spread)
+    # One arm of the spread (hf-transcribe on the twelve spread clips): NAME DTYPE ATTN PROMPT.
+    name="${3:?NAME}" dtype="${4:?DTYPE}" attn="${5:?ATTN}" instruction="${6:?short|card}"
+    args=()
+    for i in 01 02 03 04 05 06 07 08 09 10 11 12; do args+=("/inputs/spread/sp$i.wav"); done
+    docker_run "$hf_id" "$out/runs/$name" -v "$archive/$hf_repo:/hf:ro" -- hf-transcribe \
+      --model-dir /hf --out-dir /out --device cuda --dtype "$dtype" --attn "$attn" \
+      --transcripts /inputs/spread/transcripts.json --instruction "$instruction" \
+      --input "${args[@]}" | tail -n 1
     ;;
   resample)
     name="${3:?NAME}"
@@ -221,7 +240,7 @@ print(m.CARD_ASR, end="")' "$here/audio_gemma4_golden.py")<__media__>"
       --encoder-flash-attn "$fa" --encoder-gpu "$gpu" > "$run_dir/settings.json"
     tail -n 1 "$run_dir/settings.json"
     ;;
-  pack-hf|pack-mtmd|pack-resample|pack-hft|pack-hft2|pack-hft3)
+  pack-hf|pack-mtmd|pack-resample|pack-hft|pack-hft2|pack-hft3|pack-hft4)
     what="${mode#pack-}"
     shift 2
     golden_dir="$out/golden/$what"
@@ -238,12 +257,17 @@ print(m.CARD_ASR, end="")' "$here/audio_gemma4_golden.py")<__media__>"
           ckpt=(--repo "$hf_repo" --files config.json processor_config.json model.safetensors
                 --verify config.json processor_config.json)
           ins=("${clips[@]/#/\/inputs\/}") ;;
-      hft|hft2|hft3) image="$hf_image" pin="transformers==5.22.1 (llmp-hf-reference:20261103): models/gemma4 Gemma4ForConditionalGeneration, Gemma4Processor"
+      hft|hft2|hft3|hft4) image="$hf_image" pin="transformers==5.22.1 (llmp-hf-reference:20261103): models/gemma4 Gemma4ForConditionalGeneration, Gemma4Processor"
            ckpt=(--repo "$hf_repo" --files config.json processor_config.json model.safetensors
                  tokenizer.json tokenizer_config.json chat_template.jinja
                  --verify config.json processor_config.json tokenizer.json tokenizer_config.json
                  chat_template.jinja)
-           ins=("${clips[@]/#/\/inputs\/}" /inputs/transcripts.json) ;;
+           ins=("${clips[@]/#/\/inputs\/}" /inputs/transcripts.json)
+           repo_dir=docs/experiments/m35-p4-audio/inputs
+           if [[ "$what" == hft4 ]]; then  # the multi-sample spread's twelve clips
+             ins=(/inputs/spread/sp{01..12}.wav /inputs/spread/transcripts.json)
+             repo_dir=docs/experiments/m35-p4-audio/inputs/spread
+           fi ;;
       mtmd) image="$ll_image" pin="$ll_pin"
             ckpt=(--repo "$gguf_repo" --files "$gguf_model" "$gguf_mmproj")
             ins=("${clips[@]/#/\/inputs\/}") ;;
@@ -260,7 +284,7 @@ print(m.CARD_ASR, end="")' "$here/audio_gemma4_golden.py")<__media__>"
       -v "$out/runs:/runs:ro" -v "$golden_dir:/out" "${hf_mount[@]}" --entrypoint python3 "$hf_id" \
       -I -B /gen/audio_gemma4_golden.py pack "${runs[@]}" --out-dir /out \
       --golden "audio_$what.safetensors" --image "$image" --source-pin "$pin" "${ckpt[@]}" \
-      --inputs "${ins[@]}" --command "tools/reference/audio_gemma4_golden.sh $mode OUT $*"
+      --inputs "${ins[@]}" --inputs-repo-dir "${repo_dir:-docs/experiments/m35-p4-audio/inputs}" --command "tools/reference/audio_gemma4_golden.sh $mode OUT $*"
     ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

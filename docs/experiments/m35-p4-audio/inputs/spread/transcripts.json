@@ -1,0 +1,90 @@
+{
+ "clips": [
+  {
+   "name": "sp01",
+   "samples_16k": 79600,
+   "seconds_24k": 4.975,
+   "text": "The train to the coast leaves from platform four at a quarter past seven.",
+   "voice": "af_bella"
+  },
+  {
+   "name": "sp02",
+   "samples_16k": 94800,
+   "seconds_24k": 5.925,
+   "text": "Please remember to bring your passport and two recent photographs when you come to collect the permit.",
+   "voice": "am_adam"
+  },
+  {
+   "name": "sp03",
+   "samples_16k": 181600,
+   "seconds_24k": 11.35,
+   "text": "Add two cups of flour, a pinch of salt and one teaspoon of baking powder, then stir until the batter is smooth.",
+   "voice": "af_nicole"
+  },
+  {
+   "name": "sp04",
+   "samples_16k": 138000,
+   "seconds_24k": 8.625,
+   "text": "The committee met on Tuesday and agreed to postpone the vote until the budget figures have been checked by an independent auditor.",
+   "voice": "am_michael"
+  },
+  {
+   "name": "sp05",
+   "samples_16k": 104800,
+   "seconds_24k": 6.55,
+   "text": "My sister lives in a small town near the mountains, and every winter she sends us a box of apples.",
+   "voice": "af_sarah"
+  },
+  {
+   "name": "sp06",
+   "samples_16k": 95600,
+   "seconds_24k": 5.975,
+   "text": "Turn left at the second traffic light, drive past the old mill, and the entrance is the blue gate on your right.",
+   "voice": "am_eric"
+  },
+  {
+   "name": "sp07",
+   "samples_16k": 212000,
+   "seconds_24k": 13.25,
+   "text": "In nineteen ninety eight the museum moved into a former warehouse, which had been empty for almost thirty years. The new galleries opened to the public that autumn, and more than forty thousand people visited in the first month alone.",
+   "voice": "af_sky"
+  },
+  {
+   "name": "sp08",
+   "samples_16k": 81600,
+   "seconds_24k": 5.1,
+   "text": "He said the package would arrive on Friday, but it showed up on Wednesday instead.",
+   "voice": "am_puck"
+  },
+  {
+   "name": "sp09",
+   "samples_16k": 206400,
+   "seconds_24k": 12.9,
+   "text": "A clear night is the best time to look for the planets. Jupiter rises in the east soon after sunset, and Saturn follows a few hours later, so with a pair of binoculars and a little patience you can see both before midnight.",
+   "voice": "af_alloy"
+  },
+  {
+   "name": "sp10",
+   "samples_16k": 84000,
+   "seconds_24k": 5.25,
+   "text": "Thank you for calling. Our office is closed today, but you can leave a message after the tone.",
+   "voice": "am_liam"
+  },
+  {
+   "name": "sp11",
+   "samples_16k": 124000,
+   "seconds_24k": 7.75,
+   "text": "The new bridge is almost four hundred meters long and carries two lanes of traffic, a cycle path and a footway across the river.",
+   "voice": "af_nova"
+  },
+  {
+   "name": "sp12",
+   "samples_16k": 102000,
+   "seconds_24k": 6.375,
+   "text": "When the storm finally passed, the villagers walked down to the harbor and found that every boat had survived.",
+   "voice": "am_onyx"
+  }
+ ],
+ "model": "hexgrad/Kokoro-82M",
+ "voice": "per clip"
+}

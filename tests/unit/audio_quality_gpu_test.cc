@@ -191,8 +191,8 @@ const std::vector<Input>& Inputs() {
 // first two pre-registrations' score bounds there (their bound held no
 // resampler variance); those tests print their numbers.
 bool Resampled(const Input& input) { return input.file.find("k.wav") != std::string::npos; }
-std::string Truth(std::string_view name) {
-  auto doc = json::Parse(au::ReadBytes(au::Experiment() / "inputs" / "transcripts.json"));
+std::string Truth(std::string_view name, std::string_view dir = "") {
+  auto doc = json::Parse(au::ReadBytes(au::Experiment() / "inputs" / dir / "transcripts.json"));
   if (!doc) return {};
   const auto clips = *doc->root().find("clips");
   for (std::size_t i = 0; i < clips.size(); ++i)
@@ -824,10 +824,118 @@ TEST_F(AudioQualityGpu, ResampledScoresWithinTransformersOwnSpreadOnOurResamplin
                     Number(soxr, "mean_abs_nll"));
         EXPECT_LE(against->mean, Number(soxr, "mean_abs_nll"));
         EXPECT_GE(against->agree, Number(soxr, "min_agree"));
+        // And the pooled spread (bounds-p4b4.json): the largest of the other 21
+        // samples (this input left out of its own pool).
+        auto pooled = Bounds("bounds-p4b4.json");
+        ASSERT_TRUE(pooled) << pooled.error();
+        const auto samples = *pooled->root().find("prompts")->find(prompt)->find("pool")->find("samples");
+        double largest = -1;
+        for (std::size_t k = 0; k < samples.size(); ++k)
+          if (samples.at(k).find("input")->string() == file)
+            largest = Number(samples.at(k), "loo_max");
+        ASSERT_GE(largest, 0) << "the pool lacks the input";
+        std::printf("  pooled spread, the other samples' largest: %.5f\n", largest);
+        EXPECT_LE(scored->mean, std::max(largest, Number(bound, "mean_abs_nll")));
         continue;
       }
       EXPECT_LE(scored->mean, Number(bound, "mean_abs_nll"));
     }
+  }
+}
+
+// bounds-p4b4.json (the plan's "Audio gates": multi-sample precision spreads)
+// -------------------------------------------------------------------------
+// Twelve more clips (inputs/spread/, twelve Kokoro voices), both prompts. A
+// clip's bound is the larger of its own BF16-vs-F32 spread and the pool's
+// largest over 22 samples (these twelve, the four 16 kHz clips and the six
+// resampled inputs); top-1 agreement at least the smaller of its own BF16
+// count and the pool's lowest fraction; WER as a corpus. See the file's rule.
+const std::array<const char*, 12> kSpreadClips{"sp01", "sp02", "sp03", "sp04", "sp05", "sp06",
+                                               "sp07", "sp08", "sp09", "sp10", "sp11", "sp12"};
+
+TEST_F(AudioQualityGpu, SpreadClipScoresWithinThePooledSpread) {
+  ASSERT_FALSE(g_bf16.empty()) << "the suite's imports failed";
+  auto bounds = Bounds("bounds-p4b4.json");
+  ASSERT_TRUE(bounds) << bounds.error();
+  auto golden = au::Standing("m35-p4-audio-hft4", "audio_hft4.safetensors");
+  ASSERT_TRUE(golden) << golden.error();
+  ASSERT_NO_FATAL_FAILURE(Start(g_bf16));
+  rt::SwapParts parts;
+  ASSERT_TRUE(server_->Activate(*model_, parts));
+  for (const char* prompt : {"short", "card"}) {
+    const auto per = *bounds->root().find("prompts")->find(prompt);
+    const auto pool = *per.find("pool");
+    std::printf("%s prompt: pool of %.0f samples, mean %.5f, sd %.5f, largest %.5f\n", prompt,
+                Number(pool, "n"), Number(pool, "mean"), Number(pool, "sd"), Number(pool, "max"));
+    double sum = 0;
+    for (std::size_t i = 0; i < kSpreadClips.size(); ++i) {
+      const std::string name = kSpreadClips[i];
+      SCOPED_TRACE(std::format("{} {}", prompt, name));
+      const auto bound = *per.find("bounds")->find(name);
+      const auto own = *per.find("clips")->find(name);
+      const std::string bytes = au::ReadBytes(au::Experiment() / "inputs" / "spread" / (name + ".wav"));
+      auto scored = Score(Answered(Turn(bytes, std::string_view(prompt) == "card"),
+                                   Truth(name, "spread")),
+                          *golden, prompt, i, false);
+      ASSERT_TRUE(scored) << scored.error();
+      sum += scored->mean;
+      std::printf(
+          "%s %s: %u scored, mean |dnll| %.5f (own spread %.5f, bound %.5f), top-1 agree %u "
+          "(bound %.0f), %zu tokens differ\n",
+          prompt, name.c_str(), scored->n, scored->mean, Number(own, "spread"),
+          Number(bound, "mean_abs_nll"), scored->agree, Number(bound, "min_agree"),
+          scored->differ);
+      EXPECT_EQ(scored->differ, 0U) << "the rendering differs from transformers'";
+      EXPECT_LE(scored->mean, Number(bound, "mean_abs_nll"));
+      EXPECT_GE(scored->agree, Number(bound, "min_agree"));
+    }
+    std::printf("%s prompt: mean over the clips %.5f (pool mean %.5f)\n", prompt,
+                sum / kSpreadClips.size(), Number(pool, "mean"));
+  }
+}
+
+// The same clips' transcripts through the cohort (the Q8_0 decoder served),
+// as one corpus WER per prompt against transformers' arms' largest.
+TEST_F(AudioQualityGpu, SpreadClipTranscriptsCorpusWerWithinTransformersArms) {
+  ASSERT_FALSE(g_q8.empty()) << "the suite's imports failed";
+  auto bounds = Bounds("bounds-p4b4.json");
+  ASSERT_TRUE(bounds) << bounds.error();
+  ASSERT_NO_FATAL_FAILURE(Start(g_q8));
+  rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
+  for (const char* prompt : {"short", "card"}) {
+    const bool card = std::string_view(prompt) == "card";
+    const auto wer = *bounds->root().find("prompts")->find(prompt)->find("wer");
+    std::size_t errors = 0, total = 0;
+    for (const char* name : kSpreadClips) {
+      SCOPED_TRACE(std::format("{} {}", prompt, name));
+      const std::string file = std::format("spread/{}.wav", name);
+      std::string text;
+      if (card) {
+        const auto request = Transcription(file);
+        text = Cohort(backend, {&request})[0];
+      } else {
+        const std::string bytes = au::ReadBytes(au::Experiment() / "inputs" / file);
+        rt::api::ChatRequest request;
+        request.model = "e4b";
+        request.temperature = 0;
+        request.sent = rt::api::ChatRequest::kSentTemperature;
+        request.enable_thinking = false;
+        request.messages.push_back({.role = rt::api::Role::kUser,
+                                    .content = chat::Content(Turn(bytes, false)),
+                                    .reasoning = std::nullopt});
+        text = Cohort(backend, {&request})[0];
+      }
+      const std::string truth = Truth(name, "spread");
+      const auto reference = Words(truth).size();
+      const auto clip_wer = Wer(text, truth);
+      errors += static_cast<std::size_t>(std::lround(clip_wer * static_cast<double>(reference)));
+      total += reference;
+      std::printf("%s %s: WER %.4f: [%s]\n", prompt, name, clip_wer, text.c_str());
+    }
+    const double corpus = static_cast<double>(errors) / static_cast<double>(total);
+    std::printf("%s prompt: corpus WER %.4f (%zu of %zu words; bound %.4f)\n", prompt, corpus,
+                errors, total, Number(wer, "bound_corpus_wer"));
+    EXPECT_LE(corpus, Number(wer, "bound_corpus_wer"));
   }
 }
 

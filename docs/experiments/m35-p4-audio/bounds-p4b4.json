@@ -1,0 +1,904 @@
+{
+ "format": "llmp-p4b4-bounds/1",
+ "prompts": {
+  "card": {
+   "bounds": {
+    "sp01": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 13
+    },
+    "sp02": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 15
+    },
+    "sp03": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 21
+    },
+    "sp04": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 19
+    },
+    "sp05": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 18
+    },
+    "sp06": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 21
+    },
+    "sp07": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 35
+    },
+    "sp08": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 14
+    },
+    "sp09": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 38
+    },
+    "sp10": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 17
+    },
+    "sp11": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 22
+    },
+    "sp12": {
+     "mean_abs_nll": 0.03838435046759565,
+     "min_agree": 17
+    }
+   },
+   "clips": {
+    "sp01": {
+     "bf16_agree": 15,
+     "bf16_repeat": 0.0,
+     "f32_agree": 15,
+     "f32_eager_vs_sdpa": 1.130546890305081e-06,
+     "f32_repeat": 0.0,
+     "positions": 17,
+     "spread": 0.03838435046759565,
+     "spreads": [
+      0.020962836945069365,
+      0.020962836945069365,
+      0.03838435046759565
+     ]
+    },
+    "sp02": {
+     "bf16_agree": 19,
+     "bf16_repeat": 0.0,
+     "f32_agree": 19,
+     "f32_eager_vs_sdpa": 1.129815220481521e-06,
+     "f32_repeat": 0.0,
+     "positions": 20,
+     "spread": 0.011894312128850587,
+     "spreads": [
+      0.011894312128850587,
+      0.011894312128850587,
+      0.0006886231893408412
+     ]
+    },
+    "sp03": {
+     "bf16_agree": 21,
+     "bf16_repeat": 0.0,
+     "f32_agree": 21,
+     "f32_eager_vs_sdpa": 1.320153957999822e-06,
+     "f32_repeat": 0.0,
+     "positions": 27,
+     "spread": 0.020843958968417613,
+     "spreads": [
+      0.017655669259448052,
+      0.017655669259448052,
+      0.020843958968417613
+     ]
+    },
+    "sp04": {
+     "bf16_agree": 24,
+     "bf16_repeat": 0.0,
+     "f32_agree": 24,
+     "f32_eager_vs_sdpa": 4.015944638612248e-07,
+     "f32_repeat": 0.0,
+     "positions": 25,
+     "spread": 0.003193618495665707,
+     "spreads": [
+      0.0006516517164388815,
+      0.0006516517164388815,
+      0.003193618495665707
+     ]
+    },
+    "sp05": {
+     "bf16_agree": 22,
+     "bf16_repeat": 0.0,
+     "f32_agree": 22,
+     "f32_eager_vs_sdpa": 7.299467151630812e-07,
+     "f32_repeat": 0.0,
+     "positions": 24,
+     "spread": 0.0025768128003878545,
+     "spreads": [
+      0.0025768128003878545,
+      0.0025768128003878545,
+      0.001989321425065644
+     ]
+    },
+    "sp06": {
+     "bf16_agree": 26,
+     "bf16_repeat": 0.0,
+     "f32_agree": 26,
+     "f32_eager_vs_sdpa": 1.1225714623725466e-06,
+     "f32_repeat": 0.0,
+     "positions": 27,
+     "spread": 0.008220323806262761,
+     "spreads": [
+      0.008220323806262761,
+      0.008220323806262761,
+      0.004858250654953245
+     ]
+    },
+    "sp07": {
+     "bf16_agree": 41,
+     "bf16_repeat": 0.0,
+     "f32_agree": 41,
+     "f32_eager_vs_sdpa": 7.982173365062033e-07,
+     "f32_repeat": 0.0,
+     "positions": 46,
+     "spread": 0.016749694190150596,
+     "spreads": [
+      0.010654897531618574,
+      0.010654897531618574,
+      0.016749694190150596
+     ]
+    },
+    "sp08": {
+     "bf16_agree": 18,
+     "bf16_repeat": 0.0,
+     "f32_agree": 18,
+     "f32_eager_vs_sdpa": 4.631555680122648e-07,
+     "f32_repeat": 0.0,
+     "positions": 19,
+     "spread": 0.004084188024577556,
+     "spreads": [
+      0.0035436213774043554,
+      0.0035436213774043554,
+      0.004084188024577556
+     ]
+    },
+    "sp09": {
+     "bf16_agree": 47,
+     "bf16_repeat": 0.0,
+     "f32_agree": 46,
+     "f32_eager_vs_sdpa": 4.0385716935249024e-07,
+     "f32_repeat": 0.0,
+     "positions": 49,
+     "spread": 0.006306716027370858,
+     "spreads": [
+      0.002712290336612024,
+      0.002712290336612024,
+      0.006306716027370858
+     ]
+    },
+    "sp10": {
+     "bf16_agree": 22,
+     "bf16_repeat": 0.0,
+     "f32_agree": 22,
+     "f32_eager_vs_sdpa": 3.028767463270857e-07,
+     "f32_repeat": 0.0,
+     "positions": 23,
+     "spread": 0.00909629884428804,
+     "spreads": [
+      0.006816741782901406,
+      0.006816741782901406,
+      0.00909629884428804
+     ]
+    },
+    "sp11": {
+     "bf16_agree": 27,
+     "bf16_repeat": 0.0,
+     "f32_agree": 27,
+     "f32_eager_vs_sdpa": 4.221049456662867e-07,
+     "f32_repeat": 0.0,
+     "positions": 29,
+     "spread": 0.008508896995471856,
+     "spreads": [
+      0.006288119505847428,
+      0.006288119505847428,
+      0.008508896995471856
+     ]
+    },
+    "sp12": {
+     "bf16_agree": 20,
+     "bf16_repeat": 0.0,
+     "f32_agree": 20,
+     "f32_eager_vs_sdpa": 1.5846352580207055e-06,
+     "f32_repeat": 0.0,
+     "positions": 23,
+     "spread": 0.01756668928756684,
+     "spreads": [
+      0.01756668928756684,
+      0.01756668928756684,
+      0.013755100186523593
+     ]
+    }
+   },
+   "pool": {
+    "max": 0.03838435046759565,
+    "mean": 0.009890062641085405,
+    "min_agree_fraction": 0.7777777777777778,
+    "n": 22,
+    "samples": [
+     {
+      "bf16_agree": 15,
+      "input": "sp01",
+      "loo_max": 0.020843958968417613,
+      "positions": 17,
+      "spread": 0.03838435046759565
+     },
+     {
+      "bf16_agree": 19,
+      "input": "sp02",
+      "loo_max": 0.03838435046759565,
+      "positions": 20,
+      "spread": 0.011894312128850587
+     },
+     {
+      "bf16_agree": 21,
+      "input": "sp03",
+      "loo_max": 0.03838435046759565,
+      "positions": 27,
+      "spread": 0.020843958968417613
+     },
+     {
+      "bf16_agree": 24,
+      "input": "sp04",
+      "loo_max": 0.03838435046759565,
+      "positions": 25,
+      "spread": 0.003193618495665707
+     },
+     {
+      "bf16_agree": 22,
+      "input": "sp05",
+      "loo_max": 0.03838435046759565,
+      "positions": 24,
+      "spread": 0.0025768128003878545
+     },
+     {
+      "bf16_agree": 26,
+      "input": "sp06",
+      "loo_max": 0.03838435046759565,
+      "positions": 27,
+      "spread": 0.008220323806262761
+     },
+     {
+      "bf16_agree": 41,
+      "input": "sp07",
+      "loo_max": 0.03838435046759565,
+      "positions": 46,
+      "spread": 0.016749694190150596
+     },
+     {
+      "bf16_agree": 18,
+      "input": "sp08",
+      "loo_max": 0.03838435046759565,
+      "positions": 19,
+      "spread": 0.004084188024577556
+     },
+     {
+      "bf16_agree": 47,
+      "input": "sp09",
+      "loo_max": 0.03838435046759565,
+      "positions": 49,
+      "spread": 0.006306716027370858
+     },
+     {
+      "bf16_agree": 22,
+      "input": "sp10",
+      "loo_max": 0.03838435046759565,
+      "positions": 23,
+      "spread": 0.00909629884428804
+     },
+     {
+      "bf16_agree": 27,
+      "input": "sp11",
+      "loo_max": 0.03838435046759565,
+      "positions": 29,
+      "spread": 0.008508896995471856
+     },
+     {
+      "bf16_agree": 20,
+      "input": "sp12",
+      "loo_max": 0.03838435046759565,
+      "positions": 23,
+      "spread": 0.01756668928756684
+     },
+     {
+      "bf16_agree": 47,
+      "input": "forecast.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 52,
+      "spread": 0.01056890525360429
+     },
+     {
+      "bf16_agree": 102,
+      "input": "garden.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 105,
+      "spread": 0.0019561627456892135
+     },
+     {
+      "bf16_agree": 29,
+      "input": "library.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 32,
+      "spread": 0.011251554509336603
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 15,
+      "spread": 0.007728756220825837
+     },
+     {
+      "bf16_agree": 29,
+      "input": "library.24k.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 32,
+      "spread": 0.010740051932024137
+     },
+     {
+      "bf16_agree": 29,
+      "input": "library.44k.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 32,
+      "spread": 0.0025282884168014697
+     },
+     {
+      "bf16_agree": 29,
+      "input": "library.48k.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 32,
+      "spread": 0.01315266010400552
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.24k.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 15,
+      "spread": 0.004698584188487063
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.44k.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 15,
+      "spread": 0.0040745307381808175
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.48k.wav",
+      "loo_max": 0.03838435046759565,
+      "positions": 15,
+      "spread": 0.0034560239583180546
+     }
+    ],
+    "sd": 0.008251345190798154
+   },
+   "wer": {
+    "arms": {
+     "bf16e.r1": {
+      "errors": 12,
+      "wer": 0.043478260869565216,
+      "words": 276
+     },
+     "bf16e.r2": {
+      "errors": 12,
+      "wer": 0.043478260869565216,
+      "words": 276
+     },
+     "bf16s.r1": {
+      "errors": 12,
+      "wer": 0.043478260869565216,
+      "words": 276
+     },
+     "f32e.r1": {
+      "errors": 12,
+      "wer": 0.043478260869565216,
+      "words": 276
+     },
+     "f32e.r2": {
+      "errors": 12,
+      "wer": 0.043478260869565216,
+      "words": 276
+     },
+     "f32s.r1": {
+      "errors": 12,
+      "wer": 0.043478260869565216,
+      "words": 276
+     }
+    },
+    "bound_corpus_wer": 0.04710144927536232,
+    "f32_transcripts": {
+     "sp01": "The train to the coast leaves from platform 4 at a quarter past 7.",
+     "sp02": "Please remember to bring your passport and two recent photographs when you come to collect the permit.",
+     "sp03": "add 2 cups of flour a pinch of salt and 1 teaspoon of baking powder then stir until the batter is smooth",
+     "sp04": "The committee met on Tuesday and agreed to postpone the vote until the budget figures have been checked by an independent auditor.",
+     "sp05": "My sister lives in a small town near the mountains and every winter she sends us a box of apples.",
+     "sp06": "Turn left at the second traffic light, drive past the old mill, and the entrance is the blue gate on your right.",
+     "sp07": "In 1998, the museum moved into a former warehouse, which had been empty for almost 30 years. The new galleries opened to the public that autumn, and more than 40,000 people visited in the first month alone.",
+     "sp08": "He said the package would arrive on Friday, but it showed up on Wednesday instead.",
+     "sp09": "A clear night is the best time to look for the planets. Jupiter rises in the east soon after sunset and Saturn follows a few hours later. So with a pair of binoculars and a little patience you can see both before midnight.",
+     "sp10": "Thank you for calling. Our office is closed today, but you can leave a message after the tone.",
+     "sp11": "The new bridge is almost 400 meters long and carries two lanes of traffic, a cycle path and a footway across the river.",
+     "sp12": "when the storm finally passed the villagers walked down to the harbor and found that every boat had survived"
+    },
+    "max_corpus_wer": 0.043478260869565216,
+    "per_clip_f32": {
+     "sp01": 2,
+     "sp02": 0,
+     "sp03": 2,
+     "sp04": 0,
+     "sp05": 0,
+     "sp06": 0,
+     "sp07": 6,
+     "sp08": 0,
+     "sp09": 0,
+     "sp10": 0,
+     "sp11": 2,
+     "sp12": 0
+    }
+   }
+  },
+  "short": {
+   "bounds": {
+    "sp01": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 15
+    },
+    "sp02": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 17
+    },
+    "sp03": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 24
+    },
+    "sp04": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 22
+    },
+    "sp05": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 21
+    },
+    "sp06": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 24
+    },
+    "sp07": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 40
+    },
+    "sp08": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 16
+    },
+    "sp09": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 43
+    },
+    "sp10": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 20
+    },
+    "sp11": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 25
+    },
+    "sp12": {
+     "mean_abs_nll": 0.017594534212865505,
+     "min_agree": 20
+    }
+   },
+   "clips": {
+    "sp01": {
+     "bf16_agree": 16,
+     "bf16_repeat": 0.0,
+     "f32_agree": 16,
+     "f32_eager_vs_sdpa": 8.538952869554884e-07,
+     "f32_repeat": 0.0,
+     "positions": 17,
+     "spread": 0.0024329187749982223,
+     "spreads": [
+      0.0024329187749982223,
+      0.0024329187749982223,
+      0.0023872298641469765
+     ]
+    },
+    "sp02": {
+     "bf16_agree": 19,
+     "bf16_repeat": 0.0,
+     "f32_agree": 19,
+     "f32_eager_vs_sdpa": 5.856100366356852e-07,
+     "f32_repeat": 0.0,
+     "positions": 20,
+     "spread": 0.005887368017571717,
+     "spreads": [
+      0.00523325735507916,
+      0.00523325735507916,
+      0.005887368017571717
+     ]
+    },
+    "sp03": {
+     "bf16_agree": 24,
+     "bf16_repeat": 0.0,
+     "f32_agree": 24,
+     "f32_eager_vs_sdpa": 5.31455042691948e-07,
+     "f32_repeat": 0.0,
+     "positions": 27,
+     "spread": 0.011728236707564973,
+     "spreads": [
+      0.008036470387185558,
+      0.008036470387185558,
+      0.011728236707564973
+     ]
+    },
+    "sp04": {
+     "bf16_agree": 24,
+     "bf16_repeat": 0.0,
+     "f32_agree": 24,
+     "f32_eager_vs_sdpa": 1.408890266229242e-06,
+     "f32_repeat": 0.0,
+     "positions": 25,
+     "spread": 0.007342626621137466,
+     "spreads": [
+      0.007342626621137466,
+      0.007342626621137466,
+      0.0024386070949347165
+     ]
+    },
+    "sp05": {
+     "bf16_agree": 23,
+     "bf16_repeat": 0.0,
+     "f32_agree": 23,
+     "f32_eager_vs_sdpa": 5.424957584228583e-07,
+     "f32_repeat": 0.0,
+     "positions": 24,
+     "spread": 0.004927970993854788,
+     "spreads": [
+      0.004927970993854788,
+      0.004927970993854788,
+      0.002271650663992623
+     ]
+    },
+    "sp06": {
+     "bf16_agree": 26,
+     "bf16_repeat": 0.0,
+     "f32_agree": 26,
+     "f32_eager_vs_sdpa": 6.459080510793774e-07,
+     "f32_repeat": 0.0,
+     "positions": 27,
+     "spread": 0.005998573365625772,
+     "spreads": [
+      0.003772221974935645,
+      0.003772221974935645,
+      0.005998573365625772
+     ]
+    },
+    "sp07": {
+     "bf16_agree": 42,
+     "bf16_repeat": 0.0,
+     "f32_agree": 42,
+     "f32_eager_vs_sdpa": 1.1403457433664338e-06,
+     "f32_repeat": 0.0,
+     "positions": 46,
+     "spread": 0.0051685675885958125,
+     "spreads": [
+      0.0051685675885958125,
+      0.0051685675885958125,
+      0.00417103563594085
+     ]
+    },
+    "sp08": {
+     "bf16_agree": 18,
+     "bf16_repeat": 0.0,
+     "f32_agree": 18,
+     "f32_eager_vs_sdpa": 9.480861089558742e-08,
+     "f32_repeat": 0.0,
+     "positions": 19,
+     "spread": 0.017594534212865505,
+     "spreads": [
+      0.00898222240222769,
+      0.00898222240222769,
+      0.017594534212865505
+     ]
+    },
+    "sp09": {
+     "bf16_agree": 46,
+     "bf16_repeat": 0.0,
+     "f32_agree": 47,
+     "f32_eager_vs_sdpa": 3.353121274735498e-07,
+     "f32_repeat": 0.0,
+     "positions": 49,
+     "spread": 0.016544418480541456,
+     "spreads": [
+      0.013403659986440589,
+      0.013403659986440589,
+      0.016544418480541456
+     ]
+    },
+    "sp10": {
+     "bf16_agree": 22,
+     "bf16_repeat": 0.0,
+     "f32_agree": 22,
+     "f32_eager_vs_sdpa": 5.27005336181893e-07,
+     "f32_repeat": 0.0,
+     "positions": 23,
+     "spread": 0.004736193905919434,
+     "spreads": [
+      0.004184435967801998,
+      0.004184435967801998,
+      0.004736193905919434
+     ]
+    },
+    "sp11": {
+     "bf16_agree": 27,
+     "bf16_repeat": 0.0,
+     "f32_agree": 27,
+     "f32_eager_vs_sdpa": 2.8973208216842564e-07,
+     "f32_repeat": 0.0,
+     "positions": 29,
+     "spread": 0.014707895371938503,
+     "spreads": [
+      0.006453467555044544,
+      0.006453467555044544,
+      0.014707895371938503
+     ]
+    },
+    "sp12": {
+     "bf16_agree": 22,
+     "bf16_repeat": 0.0,
+     "f32_agree": 22,
+     "f32_eager_vs_sdpa": 1.2583370930078466e-06,
+     "f32_repeat": 0.0,
+     "positions": 23,
+     "spread": 0.007561770267787293,
+     "spreads": [
+      0.007561770267787293,
+      0.007561770267787293,
+      0.005759472186422087
+     ]
+    }
+   },
+   "pool": {
+    "max": 0.017594534212865505,
+    "mean": 0.008191281994697487,
+    "min_agree_fraction": 0.8888888888888888,
+    "n": 22,
+    "samples": [
+     {
+      "bf16_agree": 16,
+      "input": "sp01",
+      "loo_max": 0.017594534212865505,
+      "positions": 17,
+      "spread": 0.0024329187749982223
+     },
+     {
+      "bf16_agree": 19,
+      "input": "sp02",
+      "loo_max": 0.017594534212865505,
+      "positions": 20,
+      "spread": 0.005887368017571717
+     },
+     {
+      "bf16_agree": 24,
+      "input": "sp03",
+      "loo_max": 0.017594534212865505,
+      "positions": 27,
+      "spread": 0.011728236707564973
+     },
+     {
+      "bf16_agree": 24,
+      "input": "sp04",
+      "loo_max": 0.017594534212865505,
+      "positions": 25,
+      "spread": 0.007342626621137466
+     },
+     {
+      "bf16_agree": 23,
+      "input": "sp05",
+      "loo_max": 0.017594534212865505,
+      "positions": 24,
+      "spread": 0.004927970993854788
+     },
+     {
+      "bf16_agree": 26,
+      "input": "sp06",
+      "loo_max": 0.017594534212865505,
+      "positions": 27,
+      "spread": 0.005998573365625772
+     },
+     {
+      "bf16_agree": 42,
+      "input": "sp07",
+      "loo_max": 0.017594534212865505,
+      "positions": 46,
+      "spread": 0.0051685675885958125
+     },
+     {
+      "bf16_agree": 18,
+      "input": "sp08",
+      "loo_max": 0.01729238251774855,
+      "positions": 19,
+      "spread": 0.017594534212865505
+     },
+     {
+      "bf16_agree": 46,
+      "input": "sp09",
+      "loo_max": 0.017594534212865505,
+      "positions": 49,
+      "spread": 0.016544418480541456
+     },
+     {
+      "bf16_agree": 22,
+      "input": "sp10",
+      "loo_max": 0.017594534212865505,
+      "positions": 23,
+      "spread": 0.004736193905919434
+     },
+     {
+      "bf16_agree": 27,
+      "input": "sp11",
+      "loo_max": 0.017594534212865505,
+      "positions": 29,
+      "spread": 0.014707895371938503
+     },
+     {
+      "bf16_agree": 22,
+      "input": "sp12",
+      "loo_max": 0.017594534212865505,
+      "positions": 23,
+      "spread": 0.007561770267787293
+     },
+     {
+      "bf16_agree": 47,
+      "input": "forecast.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 52,
+      "spread": 0.0061982703688940695
+     },
+     {
+      "bf16_agree": 102,
+      "input": "garden.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 105,
+      "spread": 0.0012399311871671066
+     },
+     {
+      "bf16_agree": 30,
+      "input": "library.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 32,
+      "spread": 0.008205477037073312
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 15,
+      "spread": 0.010430598332005167
+     },
+     {
+      "bf16_agree": 30,
+      "input": "library.24k.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 32,
+      "spread": 0.002925675624309044
+     },
+     {
+      "bf16_agree": 30,
+      "input": "library.44k.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 32,
+      "spread": 0.005562753533850765
+     },
+     {
+      "bf16_agree": 30,
+      "input": "library.48k.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 32,
+      "spread": 0.007479616031190942
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.24k.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 15,
+      "spread": 0.011692951271006093
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.44k.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 15,
+      "spread": 0.01729238251774855
+     },
+     {
+      "bf16_agree": 14,
+      "input": "lights.48k.wav",
+      "loo_max": 0.017594534212865505,
+      "positions": 15,
+      "spread": 0.004549473671698731
+     }
+    ],
+    "sd": 0.004830912627198077
+   },
+   "wer": {
+    "arms": {
+     "bf16e.r1": {
+      "errors": 8,
+      "wer": 0.028985507246376812,
+      "words": 276
+     },
+     "bf16e.r2": {
+      "errors": 8,
+      "wer": 0.028985507246376812,
+      "words": 276
+     },
+     "bf16s.r1": {
+      "errors": 8,
+      "wer": 0.028985507246376812,
+      "words": 276
+     },
+     "f32e.r1": {
+      "errors": 8,
+      "wer": 0.028985507246376812,
+      "words": 276
+     },
+     "f32e.r2": {
+      "errors": 8,
+      "wer": 0.028985507246376812,
+      "words": 276
+     },
+     "f32s.r1": {
+      "errors": 8,
+      "wer": 0.028985507246376812,
+      "words": 276
+     }
+    },
+    "bound_corpus_wer": 0.03260869565217391,
+    "f32_transcripts": {
+     "sp01": "The train to the coast leaves from platform four at a quarter past seven.",
+     "sp02": "Please remember to bring your passport and two recent photographs when you come to collect the permit.",
+     "sp03": "Add two cups of flour, a pinch of salt, and one teaspoon of baking powder. Then stir until the batter is smooth.",
+     "sp04": "The committee met on Tuesday and agreed to postpone the vote until the budget figures have been checked by an independent auditor.",
+     "sp05": "My sister lives in a small town near the mountains, and every winter she sends us a box of apples.",
+     "sp06": "Turn left at the second traffic light, drive past the old mill, and the entrance is the blue gate on your right.",
+     "sp07": "In 1998, the museum moved into a former warehouse, which had been empty for almost 30 years. The new galleries opened to the public that autumn, and more than 40,000 people visited in the first month alone.",
+     "sp08": "He said the package would arrive on Friday, but it showed up on Wednesday instead.",
+     "sp09": "A clear night is the best time to look for the planets. Jupiter rises in the east soon after sunset, and Saturn follows a few hours later. So with a pair of binoculars and a little patience, you can see both before midnight.",
+     "sp10": "Thank you for calling. Our office is closed today, but you can leave a message after the tone.",
+     "sp11": "The new bridge is almost 400 meters long and carries two lanes of traffic, a cycle path and a footway across the river.",
+     "sp12": "When the storm finally passed, the villagers walked down to the harbor and found that every boat had survived."
+    },
+    "max_corpus_wer": 0.028985507246376812,
+    "per_clip_f32": {
+     "sp01": 0,
+     "sp02": 0,
+     "sp03": 0,
+     "sp04": 0,
+     "sp05": 0,
+     "sp06": 0,
+     "sp07": 6,
+     "sp08": 0,
+     "sp09": 0,
+     "sp10": 0,
+     "sp11": 2,
+     "sp12": 0
+    }
+   }
+  }
+ },
+ "rule": "Why: the earlier audio score gates took each input's bound from one BF16 run\nof transformers on that input alone. One sample is a poor estimate of a\nspread: the accepted exception (card prompt, library at 44.1 kHz, bound\n0.00253 against its siblings' 0.0107 and 0.0132) failed on exactly that.\nThis file estimates the spread from many samples instead:\n\n- twelve more clips (inputs/spread/: twelve Kokoro voices, 4 to 13 s), each\n  scored by transformers in F32 (eager attention; the truth) and in BF16, by\n  two attention kernels (eager, sdpa) and the eager arms twice, on both\n  prompts (`short`, P4b's first; `card`, the model card's);\n- the pool: those twelve clips' spreads, the four 16 kHz clips' (bounds-p4b.json\n  for `short`, bounds-p4b2.json for `card`) and the six resampled inputs'\n  (bounds-p4b3-measured.json, `a`): 22 samples a prompt.\n\nA sample's spread is the mean |\u0394 log-prob| of the ground-truth answer's tokens,\nteacher-forced, between BF16 and F32 (the worst of the new clips' BF16 arms).\nRule, applied to any input of that prompt:\n\n- mean |\u0394nll| at most the larger of the input's own spread and the largest\n  of the OTHER 21 samples (leave-one-out: an input never sets its own\n  bound's pool; review finding). The pool is not 22 independent draws (the\n  resampled inputs share two base clips), so this is a conservative-by-\n  construction extreme, not a stated probability;\n- top-1 agreement (the ground-truth token is the argmax) at least the smaller\n  of the input's own BF16 count and floor(positions x the pool's lowest BF16\n  agreement fraction);\n- WER, the new clips as a corpus (all errors over all reference words): at\n  most the largest corpus error count of transformers' arms (F32 and BF16,\n  both kernels) plus one word (the served Q8_0 decoder is not one of the\n  arms; the arms were identical, so they carry no variance); each clip's\n  own WER is printed.\n\nAlso recorded, as the truth's own variance and sanity checks (not bounds):\nthe repeated eager runs' distance (0 when the stack is deterministic), and\nthe distance between the eager and sdpa F32 runs."
+}

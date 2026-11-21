@@ -1,0 +1,294 @@
+{
+ "card": {
+  "attn": "eager",
+  "clips": [
+   {
+    "audio_first": 71,
+    "audio_rows": 125,
+    "clip": "sp01.wav",
+    "ids": 219,
+    "prompt": 202,
+    "samples": 79600,
+    "scored": 17,
+    "transcript": "The train to the coast leaves from platform 4 at a quarter past 7.",
+    "truth_name": "sp01"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 148,
+    "clip": "sp02.wav",
+    "ids": 245,
+    "prompt": 225,
+    "samples": 94800,
+    "scored": 20,
+    "transcript": "Please remember to bring your passport and two recent photographs when you come to collect the permit.",
+    "truth_name": "sp02"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 284,
+    "clip": "sp03.wav",
+    "ids": 388,
+    "prompt": 361,
+    "samples": 181600,
+    "scored": 27,
+    "transcript": "add 2 cups of flour a pinch of salt and 1 teaspoon of baking powder then stir until the batter is smooth",
+    "truth_name": "sp03"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 216,
+    "clip": "sp04.wav",
+    "ids": 318,
+    "prompt": 293,
+    "samples": 138000,
+    "scored": 25,
+    "transcript": "The committee met on Tuesday and agreed to postpone the vote until the budget figures have been checked by an independent auditor.",
+    "truth_name": "sp04"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 164,
+    "clip": "sp05.wav",
+    "ids": 265,
+    "prompt": 241,
+    "samples": 104800,
+    "scored": 24,
+    "transcript": "My sister lives in a small town near the mountains and every winter she sends us a box of apples.",
+    "truth_name": "sp05"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 150,
+    "clip": "sp06.wav",
+    "ids": 254,
+    "prompt": 227,
+    "samples": 95600,
+    "scored": 27,
+    "transcript": "Turn left at the second traffic light, drive past the old mill, and the entrance is the blue gate on your right.",
+    "truth_name": "sp06"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 331,
+    "clip": "sp07.wav",
+    "ids": 454,
+    "prompt": 408,
+    "samples": 212000,
+    "scored": 46,
+    "transcript": "In 1998, the museum moved into a former warehouse, which had been empty for almost 30 years. The new galleries opened to the public that autumn, and more than 40,000 people visited in the first month alone.",
+    "truth_name": "sp07"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 128,
+    "clip": "sp08.wav",
+    "ids": 224,
+    "prompt": 205,
+    "samples": 81600,
+    "scored": 19,
+    "transcript": "He said the package would arrive on Friday, but it showed up on Wednesday instead.",
+    "truth_name": "sp08"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 323,
+    "clip": "sp09.wav",
+    "ids": 449,
+    "prompt": 400,
+    "samples": 206400,
+    "scored": 49,
+    "transcript": "A clear night is the best time to look for the planets. Jupiter rises in the east soon after sunset and Saturn follows a few hours later. So with a pair of binoculars and a little patience you can see both before midnight.",
+    "truth_name": "sp09"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 131,
+    "clip": "sp10.wav",
+    "ids": 231,
+    "prompt": 208,
+    "samples": 84000,
+    "scored": 23,
+    "transcript": "Thank you for calling. Our office is closed today, but you can leave a message after the tone.",
+    "truth_name": "sp10"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 194,
+    "clip": "sp11.wav",
+    "ids": 300,
+    "prompt": 271,
+    "samples": 124000,
+    "scored": 29,
+    "transcript": "The new bridge is almost 400 meters long and carries two lanes of traffic, a cycle path and a footway across the river.",
+    "truth_name": "sp11"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 160,
+    "clip": "sp12.wav",
+    "ids": 260,
+    "prompt": 237,
+    "samples": 102000,
+    "scored": 23,
+    "transcript": "when the storm finally passed the villagers walked down to the harbor and found that every boat had survived",
+    "truth_name": "sp12"
+   }
+  ],
+  "device": "cuda",
+  "dtype": "float32",
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "history": null,
+  "instruction": "Transcribe the following speech segment in its original language. Follow these specific instructions for formatting the answer:\n* Only output the transcription, with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.",
+  "instruction_first": true,
+  "mode": "hf-transcribe",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1"
+ },
+ "short": {
+  "attn": "eager",
+  "clips": [
+   {
+    "audio_first": 5,
+    "audio_rows": 125,
+    "clip": "sp01.wav",
+    "ids": 158,
+    "prompt": 141,
+    "samples": 79600,
+    "scored": 17,
+    "transcript": "The train to the coast leaves from platform four at a quarter past seven.",
+    "truth_name": "sp01"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 148,
+    "clip": "sp02.wav",
+    "ids": 184,
+    "prompt": 164,
+    "samples": 94800,
+    "scored": 20,
+    "transcript": "Please remember to bring your passport and two recent photographs when you come to collect the permit.",
+    "truth_name": "sp02"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 284,
+    "clip": "sp03.wav",
+    "ids": 327,
+    "prompt": 300,
+    "samples": 181600,
+    "scored": 27,
+    "transcript": "Add two cups of flour, a pinch of salt, and one teaspoon of baking powder. Then stir until the batter is smooth.",
+    "truth_name": "sp03"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 216,
+    "clip": "sp04.wav",
+    "ids": 257,
+    "prompt": 232,
+    "samples": 138000,
+    "scored": 25,
+    "transcript": "The committee met on Tuesday and agreed to postpone the vote until the budget figures have been checked by an independent auditor.",
+    "truth_name": "sp04"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 164,
+    "clip": "sp05.wav",
+    "ids": 204,
+    "prompt": 180,
+    "samples": 104800,
+    "scored": 24,
+    "transcript": "My sister lives in a small town near the mountains, and every winter she sends us a box of apples.",
+    "truth_name": "sp05"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 150,
+    "clip": "sp06.wav",
+    "ids": 193,
+    "prompt": 166,
+    "samples": 95600,
+    "scored": 27,
+    "transcript": "Turn left at the second traffic light, drive past the old mill, and the entrance is the blue gate on your right.",
+    "truth_name": "sp06"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 331,
+    "clip": "sp07.wav",
+    "ids": 393,
+    "prompt": 347,
+    "samples": 212000,
+    "scored": 46,
+    "transcript": "In 1998, the museum moved into a former warehouse, which had been empty for almost 30 years. The new galleries opened to the public that autumn, and more than 40,000 people visited in the first month alone.",
+    "truth_name": "sp07"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 128,
+    "clip": "sp08.wav",
+    "ids": 163,
+    "prompt": 144,
+    "samples": 81600,
+    "scored": 19,
+    "transcript": "He said the package would arrive on Friday, but it showed up on Wednesday instead.",
+    "truth_name": "sp08"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 323,
+    "clip": "sp09.wav",
+    "ids": 388,
+    "prompt": 339,
+    "samples": 206400,
+    "scored": 49,
+    "transcript": "A clear night is the best time to look for the planets. Jupiter rises in the east soon after sunset, and Saturn follows a few hours later. So with a pair of binoculars and a little patience, you can see both before midnight.",
+    "truth_name": "sp09"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 131,
+    "clip": "sp10.wav",
+    "ids": 170,
+    "prompt": 147,
+    "samples": 84000,
+    "scored": 23,
+    "transcript": "Thank you for calling. Our office is closed today, but you can leave a message after the tone.",
+    "truth_name": "sp10"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 194,
+    "clip": "sp11.wav",
+    "ids": 239,
+    "prompt": 210,
+    "samples": 124000,
+    "scored": 29,
+    "transcript": "The new bridge is almost 400 meters long and carries two lanes of traffic, a cycle path and a footway across the river.",
+    "truth_name": "sp11"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 160,
+    "clip": "sp12.wav",
+    "ids": 199,
+    "prompt": 176,
+    "samples": 102000,
+    "scored": 23,
+    "transcript": "When the storm finally passed, the villagers walked down to the harbor and found that every boat had survived.",
+    "truth_name": "sp12"
+   }
+  ],
+  "device": "cuda",
+  "dtype": "float32",
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "history": null,
+  "instruction": "Transcribe this audio.",
+  "instruction_first": false,
+  "mode": "hf-transcribe",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1"
+ }
+}

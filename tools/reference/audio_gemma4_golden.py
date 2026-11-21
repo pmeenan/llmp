@@ -97,6 +97,39 @@ CLIPS = [
                "the sunflowers should go on the left or the right of the gate."),
 ]
 
+# The multi-sample precision spread's clips (the plan's "Audio gates" item): twelve
+# more, each in its own Kokoro voice, texts of 4 to 16 s that differ in
+# vocabulary (numbers, names, long and short sentences). Ground truth is the text.
+SPREAD_CLIPS = [
+    ("sp01", "af_bella", "The train to the coast leaves from platform four at a quarter past seven."),
+    ("sp02", "am_adam", "Please remember to bring your passport and two recent photographs when "
+                        "you come to collect the permit."),
+    ("sp03", "af_nicole", "Add two cups of flour, a pinch of salt and one teaspoon of baking "
+                          "powder, then stir until the batter is smooth."),
+    ("sp04", "am_michael", "The committee met on Tuesday and agreed to postpone the vote until "
+                           "the budget figures have been checked by an independent auditor."),
+    ("sp05", "af_sarah", "My sister lives in a small town near the mountains, and every winter "
+                         "she sends us a box of apples."),
+    ("sp06", "am_eric", "Turn left at the second traffic light, drive past the old mill, and "
+                        "the entrance is the blue gate on your right."),
+    ("sp07", "af_sky", "In nineteen ninety eight the museum moved into a former warehouse, "
+                       "which had been empty for almost thirty years. The new galleries opened "
+                       "to the public that autumn, and more than forty thousand people visited "
+                       "in the first month alone."),
+    ("sp08", "am_puck", "He said the package would arrive on Friday, but it showed up on "
+                        "Wednesday instead."),
+    ("sp09", "af_alloy", "A clear night is the best time to look for the planets. Jupiter rises "
+                         "in the east soon after sunset, and Saturn follows a few hours later, "
+                         "so with a pair of binoculars and a little patience you can see both "
+                         "before midnight."),
+    ("sp10", "am_liam", "Thank you for calling. Our office is closed today, but you can leave a "
+                        "message after the tone."),
+    ("sp11", "af_nova", "The new bridge is almost four hundred meters long and carries two "
+                        "lanes of traffic, a cycle path and a footway across the river."),
+    ("sp12", "am_onyx", "When the storm finally passed, the villagers walked down to the harbor "
+                        "and found that every boat had survived."),
+]
+
 # Synthetic resampler inputs: (name, rate, seconds, kind).
 SIGNALS = [
     ("sweep8k", 8000, 2.0, "sweep"),
@@ -129,8 +162,11 @@ def run_clips(args) -> int:
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     records = []
-    for name, text in CLIPS:
-        chunks = [r.audio for r in pipeline(text, voice=str(path / "voices" / "af_heart.pt"))]
+    clips = [(n, "af_heart", t) for n, t in CLIPS]
+    if args.set == "spread":
+        clips = SPREAD_CLIPS
+    for name, voice, text in clips:
+        chunks = [r.audio for r in pipeline(text, voice=str(path / "voices" / f"{voice}.pt"))]
         audio = torch.cat(chunks).cpu().numpy().astype(np.float64)
         peak = float(np.abs(audio).max())
         if peak > 0.95:  # headroom for the 16-bit files
@@ -140,10 +176,11 @@ def run_clips(args) -> int:
         pcm = np.frombuffer((out / f"{name}.24k.wav").read_bytes()[44:], dtype="<i2")
         down = soxr.resample(pcm.astype(np.float64) / 32768.0, 24000, RATE, quality="VHQ")
         write_wav16(out / f"{name}.wav", down, RATE)
-        records.append({"name": name, "text": text, "seconds_24k": len(pcm) / 24000,
+        records.append({"name": name, "voice": voice, "text": text,
+                        "seconds_24k": len(pcm) / 24000,
                         "samples_16k": int(len(down))})
     (out / "transcripts.json").write_text(json.dumps(
-        {"voice": "af_heart", "model": "hexgrad/Kokoro-82M", "clips": records},
+        {"voice": "af_heart" if args.set == "base" else "per clip", "model": "hexgrad/Kokoro-82M", "clips": records},
         indent=1, sort_keys=True) + "\n")
     print(json.dumps(records))
     return 0
@@ -415,8 +452,10 @@ def run_hf_transcribe(args) -> int:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     processor = AutoProcessor.from_pretrained(model_dir)
+    # sdpa applies to the text decoder only: the audio tower has no sdpa path.
+    attn = "eager" if args.attn == "eager" else {"": "eager", "text_config": "sdpa"}
     model = Gemma4ForConditionalGeneration.from_pretrained(
-        model_dir, torch_dtype=kind, attn_implementation="eager").to(args.device).eval()
+        model_dir, torch_dtype=kind, attn_implementation=attn).to(args.device).eval()
     truths = {}
     if args.transcripts:
         for clip in json.loads(Path(args.transcripts).read_text())["clips"]:
@@ -486,7 +525,8 @@ def run_hf_transcribe(args) -> int:
         print(json.dumps(record), flush=True)
     settings = {"generator": "tools/reference/audio_gemma4_golden.py", "mode": "hf-transcribe",
                 "transformers": transformers.__version__, "torch": torch.__version__,
-                "device": args.device, "dtype": args.dtype, "instruction": instruction,
+                "device": args.device, "dtype": args.dtype, "attn": args.attn,
+                "instruction": instruction,
                 "instruction_first": args.instruction == "card",
                 "history": Path(args.history).name if args.history else None, "clips": records}
     (out / "settings.json").write_text(json.dumps(settings, sort_keys=True) + "\n")
@@ -588,6 +628,8 @@ def main() -> int:
     p.add_argument("--kokoro", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--set", default="base", choices=["base", "spread"],
+                   help="base: the four af_heart clips; spread: SPREAD_CLIPS, twelve voices")
     p = sub.add_parser("resample")
     p.add_argument("--input", nargs="*", default=[])
     p.add_argument("--out-dir", required=True)
@@ -601,6 +643,8 @@ def main() -> int:
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
     p.add_argument("--transcripts", default="")
+    p.add_argument("--attn", default="eager", choices=["eager", "sdpa"],
+                   help="the text decoder's attention kernel (the spread's second arm is sdpa; the audio tower stays eager)")
     p.add_argument("--instruction", default="short", choices=["short", "card"],
                    help="short: P4b's first 'Transcribe this audio.' after the clip; card: the "
                         "model card's ASR prompt before it")

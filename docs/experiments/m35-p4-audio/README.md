@@ -522,13 +522,81 @@ low-entropy answer positions (15 to 105 an input), and they are tight. A
 failure has to be read for whether it measured agreement or quality
 before anything is refused (rule 11).
 
+## Multi-sample precision spreads (AUDIO-G)
+
+The accepted exception's lesson: one BF16 run on one clip is a poor
+estimate of a precision spread (library at 44.1 kHz, card prompt: 0.00253
+beside its siblings' 0.0107 and 0.0132). [`bounds-p4b4.json`](bounds-p4b4.json),
+by [`bounds_p4b4.py`](bounds_p4b4.py) from transformers alone before any
+native run (rule in the file), estimates it from many samples.
+
+- **Clips.** Twelve more ([`inputs/spread/`](inputs/spread/): `sp01`..`sp12`,
+  Kokoro voices `af_bella`, `am_adam`, `af_nicole`, `am_michael`, `af_sarah`,
+  `am_eric`, `af_sky`, `am_puck`, `af_alloy`, `am_liam`, `af_nova`, `am_onyx`;
+  4 to 13 s; 17 to 49 scored positions each). Generator `spread-clips`.
+- **Arms** (`hf-spread`, both prompts, `spg-*` runs): F32 eager (the truth)
+  twice, F32 with sdpa text attention, BF16 eager twice, BF16 sdpa. The audio
+  tower has no sdpa path in transformers 5.22.1, so sdpa is the decoder's
+  only. Golden: [`../m35-p4-audio-hft4/golden/`](../m35-p4-audio-hft4/golden/)
+  (`pack-hft4`; the tensors stay on the Sparks).
+- **Repeats and kernels.** Every repeated run is byte-for-byte equal (distance
+  0), and eager and sdpa agree to 0.00000 on all 24 cases: this stack adds no
+  run-to-run or attention-kernel variance. The spread is BF16-vs-F32 alone.
+- **Measured spreads** (mean |Δ log-prob| of the answer, BF16 against F32):
+
+  | Prompt | New clips (12) | Pool (22) mean / sd / largest |
+  | --- | --- | --- |
+  | short | 0.0024 to 0.0176 | 0.0082 / 0.0048 / 0.0176 |
+  | card | 0.0026 to 0.0384 | 0.0099 / 0.0083 / 0.0384 |
+
+  The pool adds the four 16 kHz clips (`bounds-p4b.json`, `bounds-p4b2.json`)
+  and the six resampled inputs (`bounds-p4b3-measured.json`). Within one
+  prompt the spread varies 5x to 15x between clips: single-clip bounds were
+  too tight about as often as chance allows.
+- **Rule.** Score bound: the larger of the input's own spread and the largest
+  of the other 21 samples (leave-one-out; the pool is not 22 independent draws,
+  the resampled inputs share two base clips, so it is a conservative extreme,
+  not a probability). Top-1 agreement: at least the smaller of its own BF16
+  count and the floor of positions times the pool's lowest fraction (0.89
+  short, 0.78 card: loose by design, the score bound carries the power). WER:
+  the twelve clips as a corpus, at most the arms' largest error count plus one
+  word (corpus WER 8 of 276 short, 12 of 276 card in every arm; the card's
+  digits against the spelled truth are most of them).
+- **Review.** A sonnet review found the own-spread term vacuous when the
+  clip is in its own pool (fixed: leave-one-out), the WER gate with no margin
+  for the served Q8_0 decoder (fixed: +1 word) and the accepted-exception
+  assertion circular (fixed: it uses the input's leave-one-out largest).
+- **Native gates** (`AudioQualityGpu.SpreadClipScoresWithinThePooledSpread`,
+  `.SpreadClipTranscriptsCorpusWerWithinTransformersArms`, and a pooled
+  assertion in the accepted case): see "Native results" below.
+
+### Native results (AUDIO-G, 2026-11-20)
+
+Job `audiog-q2` on `spark` (`--gpu-functional --mem 60G`, spark-native, this tree; bounds
+`bounds-p4b4.json` sha256 `f138b984…`, pre-registered before the run). Every case passes; no
+pre-registered number was changed.
+
+| Gate | short prompt | card prompt |
+| --- | --- | --- |
+| Mean \|dNLL\| per clip (12 clips) | 0.00018-0.00358, bound 0.01759 | 0.00010-0.00304, bound 0.03838 |
+| Top-1 agreement | every clip at or above its bound (sp03 at the bound, 24/24) | every clip at or above (sp03 at the bound, 21/21) |
+| Tokens differing from the solo run | 0 on every clip | 0 on every clip |
+| Corpus WER (276 words) | 0.0290 (8 words), bound 0.0326 | 0.0435 (12 words), bound 0.0471 |
+
+`SpreadClipScoresWithinThePooledSpread` and `SpreadClipTranscriptsCorpusWerWithinTransformersArms`
+passed, as did the earlier bounds files' cases in the same run. Native WER equals the transformers
+arms' word errors (digits against spelled-out truth). As noted above, most clips share one score
+bound because one outlier clip sets the pool maximum; native sits 5-100x under it, so the gate
+is loose by design, not close. The shared `-LE 'models|timing'` set was not run for this slice:
+its queued job timed out in the spark queue before starting, and the slice changes only this
+`models` test, reference tooling and docs.
+
 ## Not done
 
-- **Multi-sample precision spreads.** A future audio gate's precision
-  bound should pool more than one sample (across rates, for example),
-  pre-registered: the accepted exception's lesson.
+- **Multi-sample precision spreads:** done, see below (AUDIO-G).
 - **Audio beside images in one model.** E4B's vision tower is not built,
-  so no single model takes both; audio prompts batch with text prompts.
+  so no single model takes both; audio prompts batch with text prompts
+  (open, not started in AUDIO-G).
 - **FLAC, MP3 and Ogg decoding.** No permissive decoder is admitted to the
   source lock yet; these containers are refused honestly.
 - **The safetensors audio tower.** Only the mmproj is mapped. The

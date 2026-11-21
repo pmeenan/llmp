@@ -715,9 +715,11 @@ D1, D2 and T9 landed; details in the audit above):
       ends inside a span, so within a process `RunPrefill`'s start-inside refusal is unreachable;
       `AFirstRowKeyCollisionBetweenSpansReusesNothing` forces the collision. A conversation restored from a previous process can still collide at 2^-31 and is refused.)
 - [x] **N3** plan each audio clip once per request (not per consumer); done when a request with one clip plans its windows once, checked in a test. (fill3: `ChatPrompt::audio_plans`; `AudioServingGpu.AClipIsPlannedOncePerRequest`.) [Record](m35-record.md#plan-entry-n3).
-- [ ] **Audio gates**: multi-sample precision spreads (several clips, repeated
-      runs) for future audio gates in place of the single-clip spreads; also
-      audio beside images in one model and the safetensors audio tower.
+- [ ] **Audio gates**: multi-sample precision spreads done (AUDIO-G:
+      [`bounds-p4b4.json`](experiments/m35-p4-audio/README.md#multi-sample-precision-spreads-audio-g):
+      twelve more clips, both prompts, a 22-sample pool); open: audio beside
+      images in one model (needs E4B's vision tower) and the safetensors audio
+      tower.
 - [ ] **I3 leftovers**: N5 done (fill3: `PrefillHint`/`PrefillStage` carry
       `embeds`/`spans`, so `Predict`'s future media chunks plan as their own
       shapes), N6 done (fill3: `BeginMediaPrompt` pays the session's
