@@ -1,0 +1,24 @@
+{
+ "format": "llmp-regate2-prereg/1",
+ "name": "REGATE-2: Qwen3.8-27B EXL3 4.0 bpw (113cf7ab) and 3.0 bpw (86b95530) on a 20-document corpus, G4-31's large-corpus rule",
+ "written": "2026-11-21, before any ID file, prompt file, truth dump, ExLlamaV3 dump or native dump of this slice existed",
+ "reason": "F10a/F11c (docs/experiments/m35-f10a/README.md): EXL3 4.0 and 3.0 passed every speed cell against ExLlamaV3 and missed only PPL, by 0.0015-0.013 points, on a bound whose truth eager-vs-sdpa spread entered only as one candidate for the max. G4-31's large-corpus re-gate (prereg-large.json) is the pre-registered remedy: 20 documents so one document's noise averages out, and the truth's own spread added to the hard-row and PPL bounds. Result reported as measured; no bound is edited after a dump; no second corpus is drawn to pick a winner.",
+ "main": "f189cab3 (this worktree's parent; refbuild spark-native llmp-runtime and llmp, no code change before the dumps). Artifacts: the shared-store imports as they are (F10a keys.sh: q38-27b-exl3-4 132ed6a0, q38-27b-exl3-3 1eb70d53), the same files on spark and spark-b",
+ "rows": {
+  "source": "F17's Q-gate corpus IDs (m35-f17/ids/ids.i32, sha256 f9b22d93eb798d1ba00d3e61dc59a793df6cadc4bb111ac9138fe4e8a13e603b, llama.cpp v0.6.0 tokenization of m3-reference-corpus.txt with the Qwen3.8-27B GGUF; 40,000 IDs); F17/F10a used only IDs 0..9,215 (short: the first 1,024, depth: the first 9,216)",
+  "documents": "twenty documents of the config's bos_token_id (248044, <|endoftext|>; the tokenizer's bos_token is null, so this is the id Qwen3.8's config names as BOS and the document separator) followed by 1,023 corpus IDs at offsets 10,240 + 1,024 k, k = 0..19 (10,240 .. 29,696; the last ends at ID 30,718). Disjoint from every ID F17/F10a scored (all < 9,216); no earlier gate used a leading BOS, so the first position is new even for the same text",
+  "format": "1,024 IDs a document, 1,023 scored targets: 20 x 1,023 = 20,460 scored rows (logits.py prompts, llmp-logit-prompts/1); raw IDs, no chat template, as F10a"
+ },
+ "quality": {
+  "truth": "transformers BF16 (llmp-hf-reference:20261103) on Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 (the revision F10a and F17 used), sdpa-default (governing) and eager (its own variance, measured on the same rows)",
+  "reference": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) on the staged turboderp/Qwen3.8-27B-exl3 revisions, at F17's three geometries per quant on the same rows: c0 (one uncached forward), c512 and c64 (cached forwards of 512 and 64 tokens)",
+  "bounds": "docs/experiments/m35-g4-31/truth_spread_bounds.py --truth-additive, run per quant on the 20-document dumps before any native dump and never rewritten (bounds-KEY-truthspread.json). With E_g the ExLlamaV3 geometries against the sdpa truth, P every ordered pair of them, T the eager truth against the sdpa truth and S = max(E) - min(E): mean |dNLL| bound = max(E, P, T) + S; hard-row bound = max(E, P) + T + S; |PPL change| bound = max(E, P) + T + S (T added, not a candidate for the max). Rounding: hard rows up to an integer, PPL to 1e-4, mean to 1e-3 (unchanged from G4-31)",
+  "native": "llmp-runtime of main f189cab3 at 512-, 64- and 1-row prefill chunks, one slot, F16 K/V (F10a's native.py serve and logits.py openai path); a quant passes if every statistic (mean |dNLL|, hard mismatches at the 0.5-nat near-tie rule, |PPL change|) of every chunk is within its bound. 512 and 64 always run; the 1-row chunk (G4-31's third geometry) runs for each quant too and governs when run",
+  "reported_not_governing": "per-geometry statistics of native and ExLlamaV3 against the truth, the eager truth against the sdpa truth, native against ExLlamaV3 c0 (diagnosis only)"
+ },
+ "decision_tree": [
+  "Every statistic within its bound at every native chunk -> the quant passes quality. Speed already passes (F10a speed.txt: every cell against ExLlamaV3 on main f5849342; 3.0 C4 on the line at 0.9093); no speed rerun unless the tree's engine code changes before approval. The approval entry is added: container exl3, architecture as the artifact reports, envelope from F10a's measured cells.",
+  "Any statistic over its bound -> fail as measured; the quant stays an open item with numbers. No bound is changed and no second corpus drawn.",
+  "The truth's own dumps disagree with each other by more than the ExLlamaV3 geometries' whole bound -> reported (the bound is then the truth's spread plus ExLlamaV3's), not a procedure failure."
+ ]
+}

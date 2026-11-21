@@ -2020,6 +2020,14 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   every speed cell (8K prefill 1.10x/1.32x ExLlamaV3, C4 0.919/0.909) and miss only the PPL change at 512-row chunks (+0.0015
   to +0.013 points over the bound); FP8 misses 8K prefill (0.883 of vLLM); NVFP4 misses PPL at 512-row chunks, 8K prefill (0.599)
   and C4 (0.876); MLX misses hard rows and PPL against TensorFold's own distance and every speed cell.
+  **EXL3 4.0 and 3.0 bpw approved (slice REGATE-2, 2026-11-21, [report](experiments/m35-regate2/README.md), main `f189cab3`):** the
+  re-gate on 20 fresh documents (`<|endoftext|>` + 1,023 corpus IDs, 20,460 rows, disjoint from F17/F10a's; bounds with the
+  truth's eager-against-sdpa spread added to the hard-row and PPL bounds, written before any dump) passes every statistic at
+  512-, 64- and 1-row chunks: 4.0 0.1570-0.1572 / 323-326 / +2.46..+2.51% against 0.160 / 350 / 2.8983% (ExLlamaV3
+  0.1568-0.1581 / 323-336 / +2.37..+2.53%), 3.0 0.3071 / 1,811-1,818 / +2.93..+2.95% against 0.308 / 1,830 / 3.397% (ExLlamaV3
+  0.3064-0.3067 / 1,815-1,822 / +3.03..+3.11%). With F10a's speed (8K prefill 1.10x/1.32x, C1/C2/C4 0.919-1.105x, 3.0 C4 0.9093)
+  they are approved in `runtime/approvals.cc` as `qwen3.8-27b-exl3-4.0bpw` (artifact `132ed6a0...`) and `-3.0bpw` (`1eb70d53...`),
+  envelope 8,192 context and four owners. FP8, NVFP4 and MLX stay open as above.
 
 ## Ornith 1.5 35B-A3B
 

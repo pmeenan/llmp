@@ -319,6 +319,60 @@ constexpr std::array kLlama4ScoutUdQ4kxlSources{
                   12350410688ULL},
 };
 
+// Qwen3.8-27B EXL3 (REGATE-2): turboderp/Qwen3.8-27B-exl3 4.0 bpw (@113cf7ab) and 3.0 bpw
+// (@86b95530), approved on the 20-document large-corpus gate
+// (docs/experiments/m35-regate2/prereg.json).
+constexpr std::array<std::string_view, 2> kQwen38DenseTrellisFolds{"norm.plus_one",
+                                                                   "ssm.a_neg_exp"};
+constexpr std::array kQwen38DenseTrellisBpw400Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", 8952ULL},
+    SourceReceipt{"config.json", "dab9abc478e1b1b928ef354f27a26fc90e8191a4a3ce5f3d19aa21558216b267",
+                  4621ULL},
+    SourceReceipt{"generation_config.json",
+                  "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e", 202ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "b1e7fcc53a2bb211460ebb65e329cdb7a5af8bd819dcbcd89e06f0ccc041e590",
+                  8471336006ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "c6d72f51b0cd99510239b264fef37bc26c950e6843f35421ce4830d4f87f8c05",
+                  8389473789ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "c3111b8308db5396b1eed054967cf7dfbfc2508764f8813aebbaaf4a05860bc2", 238664ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"tokenizer.json",
+                  "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3", 12809320ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27", 17928ULL},
+    SourceReceipt{"video_preprocessor_config.json",
+                  "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
+};
+constexpr std::array kQwen38DenseTrellisBpw300Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", 8952ULL},
+    SourceReceipt{"config.json", "e68254eece79aa86e2b00fb9c241e849337b7a8e60b15eb460e3bc417b8cb2f3",
+                  4621ULL},
+    SourceReceipt{"generation_config.json",
+                  "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e", 202ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "904c0498d25d8ed5833ac7b706a8d6a8f3de5fa9521a126008e073cdd05aab3c",
+                  8583387025ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "afc0542979688c6cbc01787d13458203799f15ad298e1529d20a8bae328fc306",
+                  4864963106ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "eda5c9e2d21d830bf5d0f0566a066eaffe899aaeb105d70897bd0283d4ce3820", 238664ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"tokenizer.json",
+                  "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3", 12809320ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27", 17928ULL},
+    SourceReceipt{"video_preprocessor_config.json",
+                  "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
+};
+
 constexpr std::array kQwen2Fp16Sources{
     SourceReceipt{"qwen2.5-0.5b-instruct-fp16.gguf",
                   "8e0ae26000627ed62de0e78e41860af70094558b9d2913385c842a6aa06cf3fc",
@@ -933,6 +987,9 @@ constexpr std::uint32_t kGemma426bTrellisOwners = 4;
 // Gemma 4 31B EXL3's measured envelope (C4 decode, 8,192-token prefill; G4-31).
 constexpr std::uint32_t kGemma431TrellisContext = 8192;
 constexpr std::uint32_t kGemma431TrellisOwners = 4;
+// Qwen3.8-27B EXL3's measured envelope (C4 decode, 8,192-token prefill; F10a, REGATE-2).
+constexpr std::uint32_t kQwen38DenseTrellisContext = 8192;
+constexpr std::uint32_t kQwen38DenseTrellisOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1053,6 +1110,34 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
              .max_slots = kGemma431TrellisOwners},
+    // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
+    // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
+    // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
+    // chunks (docs/experiments/m35-regate2); speed against ExLlamaV3 v1.6.6 inside D-085 on every
+    // cell (F10a: 8K prefill 1.10x / 1.32x, C1/C2/C4 decode 0.92-1.11x; 3.0 C4 0.9093); envelope
+    // C4 at 8,192 context as measured.
+    Approval{.name = "qwen3.8-27b-exl3-4.0bpw",
+             .label = "Qwen3.8 27B EXL3 4.0",
+             .architecture = "qwen3_5",
+             .container = "exl3",
+             .folds = kQwen38DenseTrellisFolds,
+             .sources = kQwen38DenseTrellisBpw400Sources,
+             .tensors = 2054,
+             .inventory = "25925d4566f029c689e2a5041fa00f7d7be99bcf6fbdbbeaee6962fe971f9f1f",
+             .spec = "24c44bd6ac7ec19b998096d2e3048cb95a25bb86047fa4432a22b4d930da13be",
+             .max_context = kQwen38DenseTrellisContext,
+             .max_slots = kQwen38DenseTrellisOwners},
+    Approval{.name = "qwen3.8-27b-exl3-3.0bpw",
+             .label = "Qwen3.8 27B EXL3 3.0",
+             .architecture = "qwen3_5",
+             .container = "exl3",
+             .folds = kQwen38DenseTrellisFolds,
+             .sources = kQwen38DenseTrellisBpw300Sources,
+             .tensors = 2054,
+             .inventory = "f47f105c004abcfefb3dafb91b90781550d39d17fc6829e4147fb3bb6c4c5a6a",
+             .spec = "24c44bd6ac7ec19b998096d2e3048cb95a25bb86047fa4432a22b4d930da13be",
+             .max_context = kQwen38DenseTrellisContext,
+             .max_slots = kQwen38DenseTrellisOwners},
     // Gemma 4 31B EXL3 2.50 bpw mul1 and 3.00 bpw mcg: the first two gates' misses (1-3 of
     // 5,115 hard rows against the truth-spread bounds) stand on their corpora; on the
     // 20-document large-corpus re-gate (20,460 rows, the truth's eager-against-sdpa spread added

@@ -1918,7 +1918,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         misses PPL at 512 rows (+0.34/+0.22 points; 64-row chunks pass: native's own chunk spread is 0.7 points of
         PPL, four times vLLM's) and speed (8K prefill 0.599, C4 0.876). MLX misses quality (hard +6/+19, PPL
         +0.06/+0.02 over TensorFold's own distance) and every speed cell (prefill 0.716, C1/C2/C4 0.86/0.85/0.83).
-        Open: a ruling or pre-registered fresh-row/larger-corpus re-gate for the EXL3 PPL margins; the NVFP4
+        *REGATE-2 (2026-11-21, [report](experiments/m35-regate2/README.md), main `f189cab3`):* EXL3 4.0 and 3.0 re-gated on 20
+        fresh documents (20,460 rows, truth eager-against-sdpa spread added to the hard-row and PPL bounds, pre-registered before
+        any dump): **both pass every statistic at 512-, 64- and 1-row chunks** (4.0 0.1570-0.1572 / 323-326 / +2.46..+2.51% against
+        0.160 / 350 / 2.8983%; 3.0 0.3071 / 1,811-1,818 / +2.93..+2.95% against 0.308 / 1,830 / 3.397%) and are **approved**
+        (`qwen3.8-27b-exl3-4.0bpw`, `-3.0bpw`; speed per F10a above). FP8, NVFP4 and MLX stay open.
+        Open: the NVFP4
         n512-versus-n64 PPL bias (activation quantization of the large-M FP4 paths); FP8 prefill 0.883 to 0.909
         (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill (GLU F32 round trip
         0.47 s, quantization 0.32 s) and C4; MLX prefill and decode (no census yet).
