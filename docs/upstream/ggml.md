@@ -19,8 +19,9 @@
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
   0006-0019 rebased onto b12318, 0004 dropped, 0020 and 0021 added (D3b,
   [report](../experiments/m35-d3b-ggml-mmq/README.md)), 0022 added (G4: F32 P·V
-  accumulators, RE-068), 0023 (GGML_MAX_SRC), 0024 (Q4_0 key dot, KVQ4) and 0025 (vector attention skips
-  hidden cells, D2f-1d). The llama.cpp reference images the quality gates
+  accumulators, RE-068), 0023 (GGML_MAX_SRC), 0024 (Q4_0 key dot, KVQ4), 0025 (vector attention skips
+  hidden cells, D2f-1d) and 0026 (whole tiles for causal prompt chunks of MLA's one-stage
+  D576/512 kernel at `ncols2 == 4` on GB10, GLM-MX). The llama.cpp reference images the quality gates
   use as truth retain their registered pins: most use `v0.6.0`; the D3a
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references
@@ -1647,6 +1648,28 @@ already gets F32 compute, by upcasting the weights).
   the maximum and adds 0 × V, so the result is bit-identical.
 - **Links:** `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch`,
   [m35-d2f1d](../experiments/m35-d2f1d/README.md).
+
+## Stream-K flash attention ignores the mask scan for one-stage kernels (patch 0026; candidate)
+
+- **Status:** llmpalooza patch, scoped to its measured win; measure the other one-stage kernels and
+  add a causal-mask hint before proposing.
+- **Found:** 2026-11-20 (slice GLM-MX), pin b12318.
+- **Problem:** `launch_fattn` (`fattn-common.cuh`) splits stream-K work over the whole KV rectangle
+  before the mask scan; on a DGX Spark it prefers whole tiles only for two-stage (async preload)
+  kernels. MLA's D576/512 and the other one-stage kernels (`nstages < 2`: D512, D320/256, every
+  `ncols2 == 1` kernel) take a causal 4,096-row chunk's full rectangle time (GLM-4.7-Flash: 15.5 /
+  30.8 ms a layer for the first two chunks, ratio 1:2, not the visible 1:3).
+- **Change:** patch 0026 takes whole tiles for D576/512 at `ncols2 == 4` (GLM-4.7-Flash's 20-head
+  group) when 4 rows >= cells, at least two waves and the causal visible share at most the waves'
+  efficiency. GLM-4.7-Flash MXFP4_MOE 8K prefill 1.275x (32K 1.035x, 3 runs an arm, disjoint). The first, wider rule gave Mistral Small 4's
+  expanded (`ncols2 == 1`) prefill whole tiles at 1.000x, so `ncols2 == 1` keeps stream-K; D512,
+  D320/256 and D576 at `ncols2 == 16` were not measured and keep it too.
+- **Residual (mask-blindness):** the host cannot see the mask, only that the scan runs; a mask
+  hiding less than a causal one (bidirectional media spans, none) could pay up to 1/efficiency
+  (1.33x at 75%). An upstream version wants a causal hint from the graph (or the scan's own KV_max
+  totals) before widening.
+- **Links:** `third_party/patches/ggml/0026-llmp-fattn-whole-tiles-sync.patch`,
+  [m35-glm-mx](../experiments/m35-glm-mx/README.md).
 
 ## llama.cpp: Mistral 4 GGUFs omit the Llama 4 query scale, and deepseek2 forces mscale^2
 

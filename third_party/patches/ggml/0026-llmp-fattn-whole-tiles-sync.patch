@@ -1,0 +1,46 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1213,14 +1213,41 @@
+     if (stream_k) {
+         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
+         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && async_kv_preload && scan_mask;
++#if defined(GGML_LLMP)
++        // llmp: the same holds for MLA's absorbed D576/512 kernel at ncols2 == 4 (GLM-4.7-Flash's
++        // 20-head group on GB10), which has no two-stage K/V preload (nstages < 2). A causal chunk of
++        // R rows ending at the last of C cells hides R*R/2 of its R*C pairs (R <= C); stream-K gives
++        // every block an equal share of the whole rectangle, so the kernel takes the rectangle's
++        // time, while whole tiles end each tile at its KV_max and take the visible share's time over
++        // the waves' efficiency. Taken on GB10 when the mask scan runs, the chunk would hide at least
++        // 1/8 of its pairs (4 R >= C), there are at least two waves of tiles (one wave waits for its
++        // longest tile) and the visible share is at most the efficiency. The host cannot see the
++        // mask: one that hides less than a causal one could pay up to 1/efficiency.
++        // Scoped to the measured win (slice GLM-MX: GLM-4.7-Flash MXFP4_MOE 8K prefill): the
++        // other kernels without the preload keep stream-K until measured (D512, D320/256, D576 at
++        // other ncols2), and ncols2 == 1 (MHA, MLA's expanded form) took whole tiles without a gain
++        // (Mistral Small 4's expanded prefill 1.000x at 4,096 and 7,680 rows): a speed-only path
++        // runs only where it wins.
++        const bool sync_causal_chunk = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK &&
++            Q->ne[0] == 576 && DV == 512 && ncols2 == 4 && !async_kv_preload && scan_mask &&
++            int64_t(Q->ne[1])*4 >= n_kv_cols;
++        const int64_t sync_rows  = std::min<int64_t>(Q->ne[1], n_kv_cols);
++        const int sync_visible_permille = n_kv_cols > 0 ? int(1000 - (500*sync_rows)/n_kv_cols) : 1000;
++#endif
+ 
+-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
++        auto should_use_stream_k = [=](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
+             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+ 
+             if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
+                 return false;
+             }
++#if defined(GGML_LLMP)
++            if (sync_causal_chunk && tiles_nwaves >= 2 && tiles_efficiency_percent >= 75 &&
++                    sync_visible_permille <= 10*tiles_efficiency_percent) {
++                return false;
++            }
++#endif
+             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                 return true;
+             }

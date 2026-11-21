@@ -390,10 +390,11 @@ constexpr std::array<Rule, 3> kBf16Product = {
 constexpr std::array<Rule, 2> kFloatConvert = {
     {{.operand = 0, .encodings = kFloatsI32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32F16I32, .layouts = kDense}}};
-// A Q8_0 or Q4_0 cache's cells decoded to F16 (kv_quant.h kKvDecodeF16Name).
-constexpr std::array kKvBlocks = {Encoding::kQ8_0, Encoding::kQ4_0};
+// A Q8_0 or Q4_0 cache's cells, or a Q8_0, Q4_0 or MXFP4 weight (MLA's split
+// kv_b), decoded to F16 (kv_quant.h kKvDecodeF16Name).
+constexpr std::array kDecodeBlocks = {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kMxfp4};
 constexpr std::array<Rule, 2> kKvDecode = {
-    {{.operand = 0, .encodings = kKvBlocks, .layouts = kGgml},
+    {{.operand = 0, .encodings = kDecodeBlocks, .layouts = kGgml},
      {.operand = kOut, .encodings = kF16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kToBf16 = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -1645,10 +1646,13 @@ bool AcceptsKvDecode(const ex::CapabilityQuery& q) {
   if (!Built(q) || from == nullptr || to == nullptr || from->ne != to->ne || !from->memory ||
       !to->memory || from->ne[0] == 0 || from->ne[0] % 32 != 0)
     return false;
-  const std::uint64_t block = format::Info(from->encoding).block_bytes;
+  // GGML's block bytes (MXFP4's EncodingInfo carries them in .ggml only).
+  const std::uint64_t block = format::BlockBytes(from->encoding).value_or(0);
   const auto& source = *from->memory;
+  // block_q8_0 and block_q4_0 begin with an F16 scale, block_mxfp4 with a byte.
+  const std::uint64_t alignment = from->encoding == Encoding::kMxfp4 ? 1 : 2;
   if (block == 0 || source.view_offset % block != 0 ||
-      (source.root_alignment != 0 && source.root_alignment < 2))
+      (source.root_alignment != 0 && source.root_alignment < alignment))
     return false;
   std::uint64_t stride = from->ne[0] / 32 * block, count = from->ne[0];
   for (std::size_t d = 1; d < 4; ++d) {
@@ -4955,8 +4959,8 @@ const std::array kEntries = {
         "counts"},
     Entry{kBf16Name, Cap(P(Op::kConvert), kToBf16, &AcceptsAny, true), kBuilt},
     Entry{kKvDecodeF16Name, Cap(P(Op::kConvert), kKvDecode, &AcceptsKvDecode, true),
-          "; selectable for the build's SASS architectures: contiguous Q8_0 or Q4_0 rows of whole "
-          "blocks into packed F16"},
+          "; selectable for the build's SASS architectures: contiguous Q8_0, Q4_0 or MXFP4 rows of "
+          "whole blocks into packed F16"},
     Entry{kNvfp4RowsName, Cap(P(Op::kGetRows), kNvfp4Table, &AcceptsNvfp4Rows, true, {}, 2),
           kBuilt},
     Entry{kQRowsName, Cap(P(Op::kGetRows), kQRowsTable, &AcceptsQRows, true, {}, 2),

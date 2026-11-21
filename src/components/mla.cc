@@ -584,12 +584,13 @@ std::uint64_t ExpandedHeadBytes(const Dims& d, std::uint64_t read) {
 
 // Whether kv_b can be expanded over cells: merged kv_b is dense (the
 // latent form requires it already); split k_b (read transposed) and v_b
-// (read a head group at a time) are dense or GGML Q8_0/Q4_0 blocks, which
-// are decoded to F16 first (a weight-sized pass a step).
+// (read a head group at a time) are dense or GGML Q8_0/Q4_0/MXFP4 blocks,
+// which are decoded to F16 first (a weight-sized pass a step).
 bool DenseOrDecodable(ir::Builder& b, ir::TensorId t) {
   const auto& f = b.tensor(t).format;
   if (ir::UnitBytes(f) != 0 && ir::UnitElements(f) == 1) return true;
-  return (f.encoding == format::Encoding::kQ8_0 || f.encoding == format::Encoding::kQ4_0) &&
+  return (f.encoding == format::Encoding::kQ8_0 || f.encoding == format::Encoding::kQ4_0 ||
+          f.encoding == format::Encoding::kMxfp4) &&
          f.layout == format::Layout::kGgmlBlocks && f.shape.ne[0] % 32 == 0;
 }
 bool Expandable(ir::Builder& b, const Dims& d, ir::TensorId k_b, ir::TensorId v_b) {

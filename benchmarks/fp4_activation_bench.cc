@@ -91,6 +91,7 @@ struct Shape {
   std::int64_t used;     // experts per token
   bool broadcast;        // one activation row per token (gate, up)
   ggml_type type = GGML_TYPE_MXFP4;
+  std::int64_t heads = 0;  // a dense product batched over this many heads (MLA's k_b, v_b)
 };
 
 constexpr std::array kShapes = {
@@ -102,13 +103,20 @@ constexpr std::array kShapes = {
     Shape{"qwen3.8-27b", "q8_0-up", 5120, 17408, 0, 0, false, GGML_TYPE_Q8_0},
     Shape{"gemma-4-26b", "q4_k-gate", 2816, 704, 128, 8, true, GGML_TYPE_Q4_K},
     Shape{"gemma-4-26b", "q8_0-down", 704, 2816, 128, 8, false, GGML_TYPE_Q8_0},
+    // Slice GLM-MX (docs/experiments/m35-glm-mx/): GLM-4.7-Flash MXFP4_MOE's routed experts
+    // (K 2,048, N 1,536 gate and up; K 1,536, N 2,048 down; 64 experts, 4 per token) and its
+    // MXFP4 MLA k_b / v_b (20 heads, batched: K 192, N 512 and K 512, N 256).
+    Shape{"glm-4.7-flash", "gate_up", 2048, 1536, 64, 4, true},
+    Shape{"glm-4.7-flash", "down", 1536, 2048, 64, 4, false},
+    Shape{"glm-4.7-flash", "k_b", 192, 512, 0, 0, false, GGML_TYPE_MXFP4, 20},
+    Shape{"glm-4.7-flash", "v_b", 512, 256, 0, 0, false, GGML_TYPE_MXFP4, 20},
 };
 
 // The largest activation and destination row over the shapes, in values.
 constexpr std::int64_t MaxOver(bool activation) {
   std::int64_t most = 0;
   for (const Shape& s : kShapes) {
-    const std::int64_t slots = s.experts == 0 ? 1 : s.used;
+    const std::int64_t slots = s.experts == 0 ? std::max<std::int64_t>(s.heads, 1) : s.used;
     most = std::max(most, activation ? s.inner * (s.broadcast ? 1 : slots) : s.out * slots);
   }
   return most;
@@ -276,7 +284,7 @@ float Quantile(std::vector<float> values, double q) {
 }
 
 void Run(Bench& b, const Shape& s, const std::vector<std::int64_t>& rows, int samples) {
-  const std::int64_t experts = std::max<std::int64_t>(s.experts, 1);
+  const std::int64_t experts = std::max({s.experts, s.heads, std::int64_t{1}});
   const auto weights = Weights(s.type, s.inner, s.out * experts);
   // A row padding's worth of readable bytes past the last row (the tile
   // kernel reads whole 512-value steps of K = 2,880's last block).
@@ -286,13 +294,16 @@ void Run(Bench& b, const Shape& s, const std::vector<std::int64_t>& rows, int sa
   for (const std::int64_t m : rows) {
     auto arena = kg::TensorArena::Create(64).value();
     auto* c = arena.context();
-    ggml_tensor* wt = s.experts == 0 ? ggml_new_tensor_2d(c, s.type, s.inner, s.out)
-                                     : ggml_new_tensor_3d(c, s.type, s.inner, s.out, s.experts);
+    ggml_tensor* wt = s.experts == 0 && s.heads == 0
+                          ? ggml_new_tensor_2d(c, s.type, s.inner, s.out)
+                          : ggml_new_tensor_3d(c, s.type, s.inner, s.out, experts);
     kg::TensorArena::Bind(wt, reinterpret_cast<std::uintptr_t>(w));
     kg::MarkRowPaddingReadable(wt);
     ggml_tensor* xt = nullptr;
     ggml_tensor* idt = nullptr;
-    if (s.experts == 0) {
+    if (s.heads != 0) {
+      xt = ggml_new_tensor_3d(c, GGML_TYPE_F32, s.inner, m, s.heads);
+    } else if (s.experts == 0) {
       xt = ggml_new_tensor_2d(c, GGML_TYPE_F32, s.inner, m);
     } else {
       xt = ggml_new_tensor_3d(c, GGML_TYPE_F32, s.inner, s.broadcast ? 1 : s.used, m);
@@ -327,7 +338,8 @@ void Run(Bench& b, const Shape& s, const std::vector<std::int64_t>& rows, int sa
       arms.emplace_back([&b, node] { Check(kg::MulMatQ(b.launch(), node)); });
     }
     const auto all = b.Measure(arms, samples);
-    const double slots = s.experts == 0 ? 1.0 : static_cast<double>(s.used);
+    const double slots =
+        static_cast<double>(s.experts == 0 ? std::max<std::int64_t>(s.heads, 1) : s.used);
     const double flop = 2.0 * static_cast<double>(s.inner) * static_cast<double>(s.out) *
                         static_cast<double>(m) * slots;
     for (std::size_t i = 0; i < arms.size(); ++i) {

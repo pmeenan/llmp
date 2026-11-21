@@ -1107,8 +1107,18 @@ D1, D2 and T9 landed; details in the audit above):
       llama.cpp v0.6.0 (10 of 10 comparisons each). *fill1:* trailing key on `DeepSeek2Mapping`
       (`GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk`). Open: router-id export (a
       step output through StepGraph, planner and engine: not small), 202K-context q8_0 run,
-      q8_0 decode speed against llama.cpp's q8_0 (own cost: decode 0.90x/0.73x of F16 KV at 8K/32K), MXFP4_MOE prefill 0.82x/0.86x of llama.cpp at 8K/32K (per-op diff; Q4_K_M is within D-085), the quants' C1-C12, long-context, memory and
+      q8_0 decode speed against llama.cpp's q8_0 (own cost: decode 0.90x/0.73x of F16 KV at 8K/32K), MXFP4_MOE prefill (GLM-MX below; Q4_K_M is within D-085), the quants' C1-C12, long-context, memory and
       swap rows, and their approvals pins.
+      *GLM-MX (2026-11-20, [report](experiments/m35-glm-mx/README.md)):* MXFP4_MOE prefill was
+      attention, not expert products: stream-K ignored the mask scan for MLA's one-stage kernel. GGML
+      patch 0026 gives D576/512 at `ncols2 == 4` whole tiles on GB10 causal chunks, and MXFP4 k_b/v_b
+      decode to F16 so MXFP4 chunks reach the expanded bands (re-measured, 1.20-1.42x absorbed, kept):
+      MXFP4_MOE 8K prefill 1.275x main (1.049x llama.cpp), 32K 1.035x, decode and C1/C2/C4 unchanged. Open: **32K prefill 0.892x of llama.cpp (fails D-085)**: MLA's
+      permute/cont/concat plumbing and the small-K k_b/v_b products; a causal-mask hint for 0026 (the
+      host cannot see the mask) and its other one-stage kernels (D512: Gemma 4 26B measured 1.024x/1.008x
+      under the first rule, DeepSeek V4 1.000x; D320/256; D576 at `ncols2 == 16`); the GLM MXFP4 BF16
+      quality gate. Note: the C4 greedy batch-against-solo cross-check flips at token 64 under the first
+      rule (agreement, not an invariant; the quality gate passes).
 - [ ] **Ornith/F2**: NVFP4 qualified on quality (F2q) and re-imported with W8A8 and F32 norms
       (NV4P-ORN, 2026-11-20; W8A8 default accepted by the owner (2026-11-20)): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
       against 7,507 tok/s); against the BF16 truth W8A8 is farther than W8A16 (98 against 81 hard,

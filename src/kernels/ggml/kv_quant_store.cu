@@ -15,6 +15,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/device/float_formats.cuh"
 #include "kernels/ggml/kv_quant.cuh"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/launch.h"
@@ -107,7 +108,7 @@ std::expected<void, KernelFailure> Launch(LaunchContext& launch,
 
 namespace {
 
-// A thread per pair of a block's values j and j + 16 (one Q4_0 byte's two
+// A thread per pair of a block's values j and j + 16 (one Q4_0 or MXFP4 byte's two
 // codes): sixteen consecutive threads write sixteen consecutive halves
 // twice. d * q is exact in F32 (an F16 scale times a code of at most 8
 // bits); __float2half_rn rounds it once.
@@ -121,7 +122,16 @@ __global__ void KvDecodeF16Kernel(const char* __restrict__ source, __half* __res
   const std::uint32_t block = t / 16;
   const std::uint32_t j = t % 16;
   __half* y = out + (std::uint64_t{block} * 32);
-  if constexpr (kType == GGML_TYPE_Q4_0) {
+  if constexpr (kType == GGML_TYPE_MXFP4) {
+    // An E8M0 scale (NaN for 0xFF, 2^(e - 127) otherwise, the reference's E8m0ToF32) times
+    // each E2M1 code's value (codes j and j + 16 in byte j's low and high nibbles), exact in
+    // F32 but for scales whose product is below F16's range (zero either way).
+    const auto* b = reinterpret_cast<const block_mxfp4*>(source) + block;
+    const float scale = precision::E8m0(b->e);
+    const std::uint32_t q = b->qs[j];
+    y[j] = __float2half_rn(__fmul_rn(precision::E2m1(q & 0x0FU), scale));
+    y[j + 16] = __float2half_rn(__fmul_rn(precision::E2m1(q >> 4U), scale));
+  } else if constexpr (kType == GGML_TYPE_Q4_0) {
     const auto* b = reinterpret_cast<const block_q4_0*>(source) + block;
     const float d = __half2float(b->d);
     const int q = b->qs[j];
@@ -148,7 +158,9 @@ std::expected<void, KernelFailure> KvDecodeF16(LaunchContext& launch, ggml_tenso
     const std::uint32_t blocks = (pairs + kThreads - 1) / kThreads;
     const auto* x = static_cast<const char*>(source->data);
     auto* y = static_cast<__half*>(node->src[1]->data);
-    if (source->type == GGML_TYPE_Q4_0) {
+    if (source->type == GGML_TYPE_MXFP4) {
+      KvDecodeF16Kernel<GGML_TYPE_MXFP4><<<blocks, kThreads, 0, context.stream()>>>(x, y, pairs);
+    } else if (source->type == GGML_TYPE_Q4_0) {
       KvDecodeF16Kernel<GGML_TYPE_Q4_0><<<blocks, kThreads, 0, context.stream()>>>(x, y, pairs);
     } else {
       KvDecodeF16Kernel<GGML_TYPE_Q8_0><<<blocks, kThreads, 0, context.stream()>>>(x, y, pairs);

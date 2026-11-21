@@ -56,12 +56,15 @@
 //       differs so has an F16 zero scale (of either sign) on both sides, so
 //       it decodes to zeros either way (kv_quant_gpu_test checks it).
 //   llmp.kv_decode.f16            {cpy}             KvDecodeF16
-//       A contiguous Q8_0 or Q4_0 tensor (a cache's read cells) decoded
+//       A contiguous Q8_0 or Q4_0 tensor (a cache's read cells), or a Q8_0,
+//       Q4_0 or MXFP4 weight (attention.mla's split k_b and v_b, its
+//       expanded prompt form), decoded
 //       into a packed F16 tensor of its shape, for attention of several
 //       query rows over F16 K and V (the transient conversion upstream's
 //       launch_fattn makes for its tensor-core kernel, need_f16_K/V, here a
 //       graph tensor the plan sizes and charges). Each value is d * q
-//       (Q4_0: d * (q - 8)), exact in F32, rounded once to F16, the
+//       (Q4_0: d * (q - 8); MXFP4: E2M1(q) * 2^(e - 127), NaN for e = 0xFF,
+//       as the reference's E8m0ToF32), exact in F32, rounded once to F16, the
 //       arithmetic of GGML's to_fp16 converters (convert.cu
 //       dequantize_block); kv_quant_gpu_test checks it value for value
 //       against the reference executor's decode (EncodeRows' inverse).

@@ -1,0 +1,26 @@
+{
+  "slice": "GLM-MX",
+  "date": "2026-11-20",
+  "written_before": "every speed run of this slice",
+  "harness": "speed.sh (GLM-F5's method: bench.py speed --depths 8192,32768 --repeats 2 --warmup --gen-long 512; batch --cells 1,2,4)",
+  "host": "spark-b (GB10), spark-job --gpu",
+  "arms": {
+    "old": "refbuild of main 81d810bd",
+    "new": "this tree",
+    "llama": "llama.cpp v0.6.0 image c604ea4f (llama-server -fa on, F16 K/V, 512-row batch)"
+  },
+  "runs": "native arms alternated old/new, 2 jobs an arm at least, 3 when a gain is below 1.10x; a cell's value is the median of its runs",
+  "bounds": {
+    "parity": "new / llama >= 0.90 in every cell (D-085)",
+    "speed_feature": "the whole-tile attention launch (patch 0026) runs only where it is >= 1.05x old on prefill, or a smaller gain with 3 runs an arm and non-overlapping ranges (AGENTS.md rule 11); any prefill cell below 0.97x old fails",
+    "neutral": "decode cells (C1 8K/32K slope, C2, C4) within 0.90x of old (D-085 band)",
+    "other_models": "written 2026-11-20 before their runs: others.sh, 3 runs an arm alternated new/old, Mistral Small 4 MXFP4 (D320/256, spark-b), Gemma 4 26B-A4B (D512 global, spark), DeepSeek V4 Flash (D512 dense, spark), gpt-oss-120b MXFP4 (D64 sinks, two-stage: no-change control, spark). A cell's value is the median of its runs. Pass: every prefill cell >= 0.97x old (no-change band for the control and for cells where 0026 keeps stream-K); a cell where 0026 takes whole tiles must be >= 1.05x old, or a smaller gain with non-overlapping per-run ranges, else the policy is scoped to exclude it (rule 11). Decode within 0.90x.",
+    "expanded_bands": "written 2026-11-20 before the band runs: this tree, LLMP_DIAGNOSTIC_MLA_PREFILL=absorbed against the default policy (measured), 3 runs an arm alternated, one-chunk prompts of 1,024, 2,048, 4,096 tokens (and 7,680 for Mistral Small 4), GLM-4.7-Flash Q8_0 and MXFP4_MOE on spark, Mistral Small 4 MXFP4 on spark-b. A band stays where the expanded form is >= 1.05x absorbed on the median of the runs, or a smaller gain with non-overlapping ranges (the speed-feature rule); a band where it loses or ties is dropped, never extended to shapes not measured"
+  },
+  "early_stop": "fail_only",
+  "revisions": [
+    "2026-11-20 (builder 2, before sp3): patch 0026 restricted after the adversarial review to >= 2 waves of tiles and a causal visible share <= the waves' efficiency (both only narrow the 4 R >= C rule); glmmx-sp2 re-queued as glmmx-sp3 on that build, no result of the first rule's sp2 was read",
+    "2026-11-20 (builder 3, before any Mistral Small 4 result): its artifact serves contexts 512 to 8,192, so glmmx-ot-b and glmmx-bands-b refused to start (context 40,960); others.sh runs it at context 8,192 and its other_models cells at 4,096 and 7,680 tokens (the bands' depths unchanged); bounds unchanged",
+    "2026-11-20 (builder 4, before sp5 and the scoped Mistral runs): Mistral Small 4's expanded prefill (ncols2 == 1) took whole tiles at 1.000x / 1.001x (no win), and the adversarial review found D512, D320/256 and D576 at ncols2 16 unmeasured, so patch 0026 is scoped to the measured cell (D576/512 at ncols2 == 4, GLM-4.7-Flash); glmmx-sp5 (GLM 8K/32K new/old, 3 runs an arm alternated) and glmmx-ot-b3 (Mistral Small 4 new/old, 3 runs an arm; now a no-change control, >= 0.97x) run on that build; bounds unchanged. The unscoped glmmx-ot-a2 and glmmx-bands-a results (queued before) stay evidence for the unscoped rule only; glmmx-sp5 also runs an `abs` arm (this build, LLMP_DIAGNOSTIC_MLA_PREFILL=absorbed, 3 runs alternated): for 8K/32K prompts it is the build without the Glm47Gb10(4096) band, so the band rule (expanded >= 1.05x absorbed, or a smaller disjoint gain) applies to new against abs there as well as to glmmx-bands-a's one-chunk cells"
+  ]
+}

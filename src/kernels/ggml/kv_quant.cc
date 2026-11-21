@@ -44,11 +44,11 @@ constexpr std::int64_t kBlockValues = 32;  // QK8_0 and QK4_0
 constexpr std::int64_t kKqStride = 256;    // FATTN_KQ_STRIDE
 
 // Every stride from the second dimension on a whole number of blocks, the
-// base at the blocks' 2-byte alignment (block_q8_0 and block_q4_0 begin
-// with their F16 scale).
+// base at the blocks' alignment (block_q8_0 and block_q4_0 begin with their
+// F16 scale: 2 bytes; block_mxfp4 with its E8M0 byte: 1).
 bool BlockStrides(const ggml_tensor* tensor) {
   const std::uint64_t block = ggml_type_size(tensor->type);
-  if (tensor->nb[0] != block || !Aligned(tensor, 2)) {
+  if (tensor->nb[0] != block || !Aligned(tensor, tensor->type == GGML_TYPE_MXFP4 ? 1 : 2)) {
     return false;
   }
   for (int i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -225,9 +225,9 @@ std::expected<void, KernelFailure> CheckKvDecodeF16(const ggml_tensor* node) {
   // ggml_cpy's result is a view of its destination, src[1].
   const ggml_tensor* source = node->src[0];
   const ggml_tensor* destination = node->src[1];
-  if (!KvQuantType(source->type) || destination->type != GGML_TYPE_F16 ||
-      node->type != GGML_TYPE_F16) {
-    return Rejected("a block decode reads Q8_0 or Q4_0 into F16");
+  if ((!KvQuantType(source->type) && source->type != GGML_TYPE_MXFP4) ||
+      destination->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F16) {
+    return Rejected("a block decode reads Q8_0, Q4_0 or MXFP4 into F16");
   }
   const auto count = detail::Product({source->ne[0], source->ne[1], source->ne[2], source->ne[3]});
   if (!count || *count > static_cast<std::uint64_t>(kInt32Max)) {

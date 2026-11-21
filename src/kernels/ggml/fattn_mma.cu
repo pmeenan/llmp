@@ -317,8 +317,11 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
     return Rejected(
         "flash attention beyond the pinned 32-bit iteration/advance/efficiency arithmetic");
   }
-  // Match the pinned launch_fattn whole-tile preference on GB10, including
-  // its actual two-stage nonsparse kernel and mask scan.
+  // The pinned launch_fattn's whole-tile preference on GB10 for its two-stage
+  // nonsparse kernel and mask scan. Patch 0026 also takes whole tiles for
+  // MLA's one-stage D576/512 at ncols2 4 on a causal chunk (4 rows >= cells);
+  // this plan keeps the two-stage rule, so it may reserve stream-K blocks and
+  // fixup scratch the launch then leaves unused (never fewer than it uses).
   const std::int64_t max_blocks = static_cast<std::int64_t>(shape->blocks_per_sm) * device.nsm;
   const std::int64_t waves = (ntiles_dst + max_blocks - 1) / max_blocks;
   const auto efficiency = 100 * ntiles_dst / (max_blocks * waves);
@@ -473,6 +476,9 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   const std::int64_t max_blocks = static_cast<std::int64_t>(shape->blocks_per_sm) * device.nsm;
   const std::int64_t waves = (ntiles_dst + max_blocks - 1) / max_blocks;
   const auto efficiency = 100 * ntiles_dst / (max_blocks * waves);
+  // Patch 0026's whole tiles (MLA's one-stage D576/512 at ncols2 4 on a
+  // causal chunk) are not mirrored: this plan may reserve stream-K blocks and
+  // fixup scratch the launch leaves unused (never fewer than it uses).
   const bool prefer_whole_tiles =
       cc == GGML_CUDA_CC_DGX_SPARK && shape->async_kv_preload && plan.mask_prepass;
   const bool stream_k =

@@ -231,9 +231,13 @@
         {
           "path": "patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch",
           "sha256": "b1701b38f4288381928597c133580bc24d2408f5cf3738ae1f53db15bad883b4"
+        },
+        {
+          "path": "patches/ggml/0026-llmp-fattn-whole-tiles-sync.patch",
+          "sha256": "6f2fd858a5ca1bdb99f8e716c426b3755cf42dcf408ecff9dc37041600249d06"
         }
       ],
-      "tree_sha256": "2b6b6f41a2e91bf7c6d4cddfa3912a6c2065723ac83f7b94099a355130b6791a",
+      "tree_sha256": "ef6b12599b3c183e4b041a42faf0e88b42a900ee9e40149bcca0b879a2f7e722",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

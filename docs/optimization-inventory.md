@@ -1625,6 +1625,19 @@ Adopted as MXFP4's default (D-130 amended).
 - **NVFP4.** No atom takes E4M3 scales per 16 with 8-bit activations.
 - [Report](experiments/m35-g6a-mxfp8-mma/README.md).
 
+### Whole flash-attention tiles for one-stage kernels' causal chunks — 2026-11-20 (GLM-MX)
+
+GGML's stream-K split ignores the mask scan, so a causal 4,096-row chunk takes its full rectangle's
+time; upstream prefers whole tiles on a DGX Spark only for two-stage kernels. GLM-4.7-Flash MXFP4_MOE
+(nsys, 8K): attention 2,158 ms against llama.cpp's 1,281 was the whole prefill gap; expert MMQ at
+4,096 rows was already 0.37 of llama.cpp's 512-row total. Patch 0026 gives MLA's one-stage D576/512
+at `ncols2 == 4` whole tiles when 4 rows >= cells: 8K prefill 1.275x, 32K 1.035x (disjoint) (3 runs an arm). Limits: on
+`ncols2 == 1` (Mistral Small 4's expanded prefill) whole tiles measured 1.000x, so it keeps stream-K;
+D512, D320/256 and D576 at `ncols2 == 16` are unmeasured and keep it; 32K stays 0.89x of llama.cpp
+(MLA layout copies and small-K k_b/v_b products, not attention). MXFP4 k_b/v_b now decode to F16, so
+GLM MXFP4's chunks reach the expanded bands (1.25-1.42x absorbed, re-measured with the patch)
+([report](experiments/m35-glm-mx/README.md)).
+
 ### Expert MMQ products in one-expert column groups — 2026-11-06 (G6b)
 
 GGML patch 0016 extends K1's column groups to expert (`ids`) products on

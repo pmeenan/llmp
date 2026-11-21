@@ -254,6 +254,9 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchC
   const std::int64_t max_blocks = static_cast<std::int64_t>(shape->blocks_per_sm) * device.nsm;
   const std::int64_t waves = (ntiles_dst + max_blocks - 1) / max_blocks;
   const auto efficiency = 100 * ntiles_dst / (max_blocks * waves);
+  // Patch 0026's whole tiles (MLA's one-stage D576/512 at ncols2 4 on a
+  // causal chunk) are not mirrored: this plan may reserve stream-K blocks and
+  // fixup scratch the launch leaves unused (never fewer than it uses).
   const bool prefer_whole_tiles =
       cc == GGML_CUDA_CC_DGX_SPARK && shape->async_kv_preload && plan.mask_prepass;
   const bool stream_k =
