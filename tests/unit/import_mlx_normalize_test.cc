@@ -373,7 +373,14 @@ TEST(ImportMlxNormalizeModelsTest,
   EXPECT_EQ(plan->planned_folds()[2].outputs.size(), 36U);
   EXPECT_EQ(plan->canonical().folds,
             (std::vector<std::string>{"gdn.value_heads_tiled", "norm.plus_one", "ssm.a_neg_exp"}));
+  // Beyond the derived folds, the import widens (identity, BF16 -> F32) every
+  // f32_read per-channel parameter no fold covers (WidenUndeclaredParameters):
+  // the 36 GDN layers' gated-norm weights `ssm_norm.weight` (128 elements),
+  // and, since NORMW-3 (RE-088), their head-permuted `ssm_dt.bias` vectors
+  // (rank 1, at most 8,192 elements, reordered and widened in one step).
   std::size_t folded_members = 0;
+  std::size_t widened_norm = 0;
+  std::size_t widened_dt_bias = 0;
   for (const auto& member : plan->parts().members()) {
     const auto& output = plan->parts().outputs()[member.output];
     const bool folded =
@@ -381,8 +388,17 @@ TEST(ImportMlxNormalizeModelsTest,
         plan->parts().source().tensors[member.source].format.encoding == Encoding::kBF16;
     EXPECT_EQ(member.route.output_bytes(), member.route.input_bytes() * (folded ? 2 : 1));
     folded_members += folded ? 1 : 0;
+    if (folded) {
+      EXPECT_EQ(output.format.shape.rank, 1U) << output.name;
+      const std::string_view name = output.name;
+      widened_norm += name.ends_with(".ssm_norm.weight") ? 1 : 0;
+      widened_dt_bias += name.ends_with(".ssm_dt.bias") ? 1 : 0;
+    }
   }
-  EXPECT_EQ(folded_members, 148U + 36U);
+  EXPECT_EQ(widened_norm, 36U);
+  EXPECT_EQ(widened_dt_bias, 36U);
+  // 148 norm.plus_one + 36 ssm.a_neg_exp + 36 ssm_norm + 36 ssm_dt.bias.
+  EXPECT_EQ(folded_members, 148U + 36U + 36U + 36U);
   // Source provenance retains config.json's dialect; the artifact uses the
   // mapping's canonical architecture.
   EXPECT_EQ(plan->parts().source().architecture, "qwen4_exp");

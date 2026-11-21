@@ -46,6 +46,10 @@ gpt-oss BF16, Gemma 4, Llama 4) most likely only predate NV4P-GLIM; a re-import 
 [NORMW-2](experiments/m35-normw-2/README.md#why-the-other-candidates-did-not-change),
 [NORMW-3](experiments/m35-normw-3/README.md).
 
+Follow-up (MLXFIX): NORMW-3 also widens the 36 head-permuted `ssm_dt.bias` on the Qwen3.8 MLX import (beside the 36
+unpermuted `ssm_norm.weight` the undeclared-parameter widening takes), so `ImportMlxNormalizeModelsTest` counts
+148 + 36 + 36 + 36 widened members now; test updated.
+
 ## RE-087: A peer's speculation changes the owner's wave kind, so a greedy owner's tokens can follow its peer's content at a near-tie: a composition channel, not a leak  (2026-11-20, status: wontfix (owner ruling: I2-class), slices XM2d, XLEAK, MOELEAK)
 
 Spark (GB10), XM2d tree on `add026bc`, `HistoryRowsGemmaGpu.AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma26`
