@@ -1,0 +1,28 @@
+{
+ "slice": "Q35-DQ",
+ "written": "2026-11-21, before any fresh-row prompt file, truth dump, main dump or new dump of this slice existed; the Q35PF prereg.json and its result (dequant GEMM gated off) stand",
+ "reason": "Q35PF's quality bound for the GGML NVFP4 dequant GEMM was main's two geometries (c512, c2048) only; new missed it by a hair (depth mean |dNLL| 0.354737 against 0.354621, hard 970 against 963, short PPL +7.181% against +7.162%) inside main's own unmeasured spread. This gate measures main's spread over nine runs (seven geometries, repeats) on fresh rows and bounds new by main's worst plus that spread, as Q35-C9b did (m35-q35c9/prereg-regate.json).",
+ "main": "main 0b53347e (refbuild on spark, spark-native), kGgmlNvfp4DequantGemm false",
+ "new": "main's tree plus one change: implementations.cc kGgmlNvfp4DequantGemm = true (GB10 only; the GGML NVFP4 weight decoded to BF16 a slice at a time, then cuBLAS, from 512 product rows); everything else identical",
+ "model": "q35-4b-nvfp4: FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF@fb9f8b9e, shared-store artifact d73a66cd... (m35-f17 keys.sh, one slot, F16 K/V); truth Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a BF16 in transformers (llmp-hf-reference, --attn default), F17's truth recipe, a new dump on these rows",
+ "rows": {
+  "source": "m35-f17 ids.i32 (sha256 f9b22d93..., the Q-gate corpus IDs, no BOS, 40,000 IDs). F17's 4B rows are IDs 0..9,215 (short = first 1,024, depth = first 9,216); Q35PF used the same rows; Q35-C9b (a different model) used 10,240..22,527",
+  "documents": "twelve documents of 1,024 IDs at offsets 24,576 + 1,024 k, k = 0..11 (24,576..36,863): disjoint from every row of F17, Q35PF and Q35-C9b; 12 x 1,023 = 12,276 scored targets"
+ },
+ "main_spread": {
+  "runs": "main (refbuild) at prefill chunks 2048 (x2), 768, 512 (x2), 64, 8, 4 and 1 rows (nine runs; the form under test runs from 512 rows of a chunk, so 2048, 768 (768 + 256 rows) and 512 are main's geometries that match new's active ones, 64..1 its small ones)",
+  "statistics": "against the truth, per run: mean |dNLL|, hard mismatches (near tie 0.5), |PPL delta %|, by tools/reference/logits.py compare",
+  "bound": "per statistic: bound = max over main's runs + (max - min over main's runs); rounding as the G4-31 gates (mean up at 1e-4, hard up to an integer, PPL up at 1e-4). Written to bounds-main-spread.json by regate.sh before any new dump is read"
+ },
+ "new_runs": "new at chunks 2048 (x2), 768, 512 (x2) (the dequant GEMM active) and 64 and 4 (below 512 rows: controls that must equal main's c64 and c4 bit for bit); the same fresh rows",
+ "pass": "every statistic of every new run <= its bound, and the controls equal main's",
+ "decision_tree": [
+  "Pass -> kGgmlNvfp4DequantGemm = true; 8K prefill and C1/C2/C4 re-timed new / main / llama-server (3 runs per arm, --gpu, rounds rotated, page cache dropped per arm) under Q35PF's speed rule: 8K prefill new/main >= 1.05 with new's min above main's max; no C1/C2/C4 median below main's min; otherwise the flag stays off. Neighbours that run GGML NVFP4 products (any other GGUF with block_nvfp4 weights in the stores) must not regress (new's median not below main's min); none in the archive means none to check, stated.",
+  "Fail -> kGgmlNvfp4DequantGemm stays false, the numbers are recorded as the verdict; no bound is changed and no second fresh set is drawn.",
+  "A control (new c64 or c4) differs from main's -> a defect in the change or the procedure; no verdict until diagnosed."
+ ],
+ "speed_bounds_before_the_run": {
+  "reference": "llama-server (F17's speed.sh reference arm), 3 rounds; Q35PF measured new/main 1.321 (new 5,329 [5,318-5,348], main 4,034 [4,015-4,048]) and C1/C2/C4 1.000/1.000/1.005 of main",
+  "pass": "8K prefill new/main >= 1.05 and new min > main max; C1/C2/C4 new median >= main min; D-085 line 0.909 of llama-server met by 8K prefill (expected ~1.05)"
+ }
+}

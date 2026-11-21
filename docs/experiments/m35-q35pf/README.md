@@ -8,7 +8,8 @@ Slice Q35PF (M3.5, 2026-11-21), plan item Q35's 8K prefill gap: Qwen3.5-4B NVFP4
 (`q36-35b-mlx`, 0.36 of TensorFold). Bounds and rules: [prereg.json](prereg.json), written
 before any gate or quality run; it predates restricting both changes to the GB10 (recorded
 here, no bound changed). **Status: grouped pipe landed (35B 8K prefill 1.336x main); GGML NVFP4
-dequant GEMM gated off (1.321x on the 4B, failed its quality bound by a hair).**
+dequant GEMM gated off here (1.321x on the 4B, failed its quality bound by a hair) and switched on by the
+[Q35-DQ re-gate](../m35-q35dq/README.md).**
 
 ## Census (rule 13: what each engine runs at 8K)
 
@@ -131,7 +132,7 @@ speed (only its expert-free dense products changed).
 
 ## Open
 
-- **GGML NVFP4 dequant GEMM re-gate** (1.32x 8K prefill on Qwen3.5-4B NVFP4, 1.048 of
+- **GGML NVFP4 dequant GEMM re-gate (done by [Q35-DQ](../m35-q35dq/README.md): passed, on)** (1.32x 8K prefill on Qwen3.5-4B NVFP4, 1.048 of
   llama-server): needs a quality bound from main's measured spread over more geometries (chunks
   64-4,096 or a second seed of rows), preregistered before the run; then flip
   `kGgmlNvfp4DequantGemm`. Off the GB10 it stays off until screened there.

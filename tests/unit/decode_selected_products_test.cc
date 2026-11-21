@@ -482,11 +482,11 @@ TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
   EXPECT_EQ(de::Nvfp4VectorRows(86, std::uint64_t{1} << 30U), de::kMaxVectorRows);
 }
 
-// Q35PF: GGML NVFP4's dequant GEMM is gated off (its quality gate failed);
-// once re-gated it takes prefill rows on the GB10 only (the device it was
-// measured on) and never a tensor-scaled weight (the GEMM's sum applies no
-// tensor scale); the tiles keep the rest.
-TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGatedOffAndNeverTensorScaled) {
+// Q35PF/Q35-DQ: GGML NVFP4's dequant GEMM (re-gated on main's own spread, on) takes
+// prefill rows on the GB10 only (the device it was measured on) and never a
+// tensor-scaled weight (the GEMM's sum applies no tensor scale); the tiles keep
+// the rest.
+TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled) {
   auto source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(source);
   const auto impls = (*source)->Implementations();
@@ -510,7 +510,7 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGatedOffAndNeverTensorScaled)
                                 .arch = arch};
     return at->capability->accepts(q);
   };
-  EXPECT_FALSE(accepts(121, false));  // gated off (Q35PF quality)
+  EXPECT_TRUE(accepts(121, false));  // Q35-DQ re-gate
   EXPECT_FALSE(accepts(121, true));
   EXPECT_FALSE(accepts(86, false));
   EXPECT_FALSE(accepts(0, false));

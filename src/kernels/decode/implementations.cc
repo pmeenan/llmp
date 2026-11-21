@@ -190,11 +190,10 @@ bool AcceptsProduct(const execution::CapabilityQuery& q);
 // kDequantGemm: the GEMM's output is the plain sum, so no tensor-scaled weight
 // (a GGML NVFP4 weight with one keeps the tiles, which apply it).
 // GGML NVFP4's form was measured on the GB10 only (Q35PF): elsewhere the tiles.
-// It is gated off (kGgmlNvfp4DequantGemm): Q35PF's pre-registered quality gate
-// on Qwen3.5-4B NVFP4 failed by a hair (depth mean |dNLL| 0.354737 against main's
-// 0.354621 at most, hard 970 against 963; 1.32x 8K prefill); the kernels,
-// bench and tests stay for the re-gate (docs/experiments/m35-q35pf).
-constexpr bool kGgmlNvfp4DequantGemm = false;
+// Q35PF's pre-registered quality gate on Qwen3.5-4B NVFP4 first gated it off (a hair
+// over main's c512/c2048 distances); the Q35-DQ re-gate (docs/experiments/m35-q35dq)
+// bounds it by main's own spread over nine runs on fresh rows (kGgmlNvfp4DequantGemm).
+constexpr bool kGgmlNvfp4DequantGemm = true;
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   if (const auto* w = Operand(q, 0); w != nullptr) {
     if (w->params.tensor_scale) return false;

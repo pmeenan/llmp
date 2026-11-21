@@ -2037,7 +2037,7 @@ two-block tile: without the minimum-blocks bound its masked instance spilled 6 K
 End to end at 8K (n=9): Gemma 4 26B-A4B 1.002x, Qwen3.8-27B 1.003x, Gemma 4 31B 1.001x, a paper
 cut: attention is a small share of these prefills. [m35-xm2d](experiments/m35-xm2d/README.md).
 
-### Pipelined grouped prefill tiles (landed) and GGML NVFP4's dequant GEMM (gated off) — 2026-11-21 (Q35PF)
+### Pipelined grouped prefill tiles (landed) and GGML NVFP4's dequant GEMM (landed by Q35-DQ) — 2026-11-21 (Q35PF, Q35-DQ)
 
 Census at 8K (nsys, spark): the 35B's MLX routed experts cost 1,777 ms of a 2,946 ms prefill on
 `TileKernel<AffineSplit, 64, grouped>` (TensorFold's fused gate+up SwiGLU kernel: 379 ms); the 4B's
@@ -2049,8 +2049,9 @@ skewed routing (spark-b); 35B 8K 1.336x main, MLX affine split on the GB10 only 
 other decoders unscreened). A dense pipe form on GGML NVFP4 measured 0.62-1.24x and was dropped for
 F11-2a's dequant GEMM (BF16 decode + cuBLAS): 1.04-1.70x from 512 rows (loses at 256), 4B 8K 1.321x
 main, but its different summation order failed a narrow quality bound (main's c512/c2048 spread) on
-the BF16 truth by 1e-4 mean |dNLL| while staying far closer than llama-server; gated off pending a
-wider-variance re-gate. Not tried: the fused gate+up+SwiGLU epilogue (TensorFold's main lever), BF16
+the BF16 truth by 1e-4 mean |dNLL| while staying far closer than llama-server; Q35-DQ re-gated it on
+main's own spread over seven chunk sizes (fresh rows, bound = worst + spread): inside every bound, now
+on (8K 1.327x main, 1.048 of llama-server). [m35-q35dq](experiments/m35-q35dq/README.md). Not tried: the fused gate+up+SwiGLU epilogue (TensorFold's main lever), BF16
 input converted once per shared input. [m35-q35pf](experiments/m35-q35pf/README.md).
 
 ### GGML NVFP4 output rows (landed) and the grouped vector expert product (gated off) — 2026-11-20 (Q35-C9)

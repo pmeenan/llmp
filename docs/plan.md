@@ -2058,9 +2058,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         1.321x main, 1.048 of llama-server) **failed its pre-registered quality bound** by a hair (depth
         mean |dNLL| 0.354737 against main's max 0.354621, hard 970 against 963, PPL +8.489% against
         +8.488%; short PPL +7.181% against +7.162%; llama-server's own depth distance 0.4397 / 1,333 /
-        +15.04%) and is gated off (`kGgmlNvfp4DequantGemm`; kernel, bench and tests kept). Open: **4B
-        dequant GEMM re-gate** (a bound from main's spread over more geometries, preregistered first);
-        the fused grouped gate+up with the SwiGLU in the epilogue; BF16 input converted once per shared
+        +15.04%) and was gated off (`kGgmlNvfp4DequantGemm`). *Q35-DQ (2026-11-21, [report](experiments/m35-q35dq/README.md)):*
+        re-gated on main's own spread (nine main runs over seven chunk sizes on 12 fresh documents,
+        bound = worst + spread, truth BF16 Qwen3.5-4B): all seven new runs inside every bound (new
+        mean |dNLL| 0.34098-0.34128 against main's 0.34099-0.34128, bound 0.3416; hard 1,208-1,216,
+        bound 1,224; controls bit-identical), so the flag is **on**: 4B NVFP4 GGUF 8K prefill **1.327x
+        main** (5,300 vs 3,993 tok/s, six runs an arm, disjoint), **1.048 of llama-server** (D-085 met),
+        C1/C2/C4 unchanged. Open: the fused grouped gate+up with the SwiGLU in the epilogue; BF16 input converted once per shared
         input (~180 ms of 2.9 s); BF16 expert outputs into the combine (changes bits); llama-server's
         W4A4 (FP4 activations) only as a per-alias quality trade; act-order experts on the pipe (screen first).
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)

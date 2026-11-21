@@ -1,0 +1,240 @@
+{
+ "first": {
+  "main_c1": {
+   "median": 74.28,
+   "min": 73.83,
+   "max": 74.65,
+   "n": 3
+  },
+  "main_c2": {
+   "median": 132.97,
+   "min": 131.85,
+   "max": 133.3,
+   "n": 3
+  },
+  "main_c4": {
+   "median": 198.14,
+   "min": 197.9,
+   "max": 198.86,
+   "n": 3
+  },
+  "main_prefill": {
+   "median": 4023.65,
+   "min": 3997.4,
+   "max": 4030.2,
+   "n": 3
+  },
+  "new_c1": {
+   "median": 74.25,
+   "min": 73.94,
+   "max": 74.26,
+   "n": 3
+  },
+  "new_c2": {
+   "median": 131.18,
+   "min": 131.12,
+   "max": 132.71,
+   "n": 3
+  },
+  "new_c4": {
+   "median": 197.85,
+   "min": 195.52,
+   "max": 198.81,
+   "n": 3
+  },
+  "new_prefill": {
+   "median": 5299.36,
+   "min": 5295.63,
+   "max": 5319.74,
+   "n": 3
+  },
+  "ref_c1": {
+   "median": 68.29,
+   "min": 66.47,
+   "max": 68.66,
+   "n": 3
+  },
+  "ref_c2": {
+   "median": 117.43,
+   "min": 116.13,
+   "max": 121.2,
+   "n": 3
+  },
+  "ref_c4": {
+   "median": 189.84,
+   "min": 185.34,
+   "max": 192.23,
+   "n": 3
+  },
+  "ref_prefill": {
+   "median": 5063.08,
+   "min": 5054.73,
+   "max": 5097.24,
+   "n": 3
+  },
+  "prefill_new_over_ref": 1.047,
+  "prefill_new_over_main": 1.317,
+  "c1_new_over_ref": 1.087,
+  "c1_new_over_main": 1.0,
+  "c2_new_over_ref": 1.117,
+  "c2_new_over_main": 0.987,
+  "c4_new_over_ref": 1.042,
+  "c4_new_over_main": 0.999
+ },
+ "second": {
+  "main_c1": {
+   "median": 74.65,
+   "min": 74.29,
+   "max": 75.19,
+   "n": 3
+  },
+  "main_c2": {
+   "median": 132.03,
+   "min": 131.67,
+   "max": 133.73,
+   "n": 3
+  },
+  "main_c4": {
+   "median": 197.36,
+   "min": 196.46,
+   "max": 198.66,
+   "n": 3
+  },
+  "main_prefill": {
+   "median": 3974.9,
+   "min": 3964.89,
+   "max": 3989.14,
+   "n": 3
+  },
+  "new_c1": {
+   "median": 74.72,
+   "min": 74.12,
+   "max": 74.82,
+   "n": 3
+  },
+  "new_c2": {
+   "median": 132.4,
+   "min": 131.58,
+   "max": 133.88,
+   "n": 3
+  },
+  "new_c4": {
+   "median": 197.8,
+   "min": 197.47,
+   "max": 198.87,
+   "n": 3
+  },
+  "new_prefill": {
+   "median": 5299.97,
+   "min": 5268.92,
+   "max": 5344.22,
+   "n": 3
+  },
+  "ref_c1": {
+   "median": 67.16,
+   "min": 65.78,
+   "max": 69.59,
+   "n": 3
+  },
+  "ref_c2": {
+   "median": 115.88,
+   "min": 114.42,
+   "max": 120.44,
+   "n": 3
+  },
+  "ref_c4": {
+   "median": 190.5,
+   "min": 188.25,
+   "max": 195.53,
+   "n": 3
+  },
+  "ref_prefill": {
+   "median": 5030.43,
+   "min": 4995.86,
+   "max": 5068.7,
+   "n": 3
+  },
+  "prefill_new_over_ref": 1.054,
+  "prefill_new_over_main": 1.333,
+  "c1_new_over_ref": 1.113,
+  "c1_new_over_main": 1.001,
+  "c2_new_over_ref": 1.143,
+  "c2_new_over_main": 1.003,
+  "c4_new_over_ref": 1.038,
+  "c4_new_over_main": 1.002
+ },
+ "pooled_6_runs": {
+  "main_c1": {
+   "median": 74.47,
+   "min": 73.83,
+   "max": 75.19,
+   "n": 6
+  },
+  "main_c2": {
+   "median": 132.5,
+   "min": 131.67,
+   "max": 133.73,
+   "n": 6
+  },
+  "main_c4": {
+   "median": 198.02,
+   "min": 196.46,
+   "max": 198.86,
+   "n": 6
+  },
+  "main_prefill": {
+   "median": 3993.27,
+   "min": 3964.89,
+   "max": 4030.2,
+   "n": 6
+  },
+  "new_c1": {
+   "median": 74.25,
+   "min": 73.94,
+   "max": 74.82,
+   "n": 6
+  },
+  "new_c2": {
+   "median": 131.99,
+   "min": 131.12,
+   "max": 133.88,
+   "n": 6
+  },
+  "new_c4": {
+   "median": 197.82,
+   "min": 195.52,
+   "max": 198.87,
+   "n": 6
+  },
+  "new_prefill": {
+   "median": 5299.67,
+   "min": 5268.92,
+   "max": 5344.22,
+   "n": 6
+  },
+  "ref_c1": {
+   "median": 67.72,
+   "min": 65.78,
+   "max": 69.59,
+   "n": 6
+  },
+  "ref_c2": {
+   "median": 116.78,
+   "min": 114.42,
+   "max": 121.2,
+   "n": 6
+  },
+  "ref_c4": {
+   "median": 190.17,
+   "min": 185.34,
+   "max": 195.53,
+   "n": 6
+  },
+  "ref_prefill": {
+   "median": 5058.9,
+   "min": 4995.86,
+   "max": 5097.24,
+   "n": 6
+  }
+ }
+}
