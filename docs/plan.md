@@ -1700,6 +1700,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       skeleton (D-107), official NVFP4/MXFP8 first, then GGUF, then MLX, each gated on quality and
       speed (rule 11), batched at C1/C2/C4, with the drafter. The `TML-d24-varloop-research`
       sibling (per-run loop count) is not in scope.
+      *INK-1 (2026-11-20, [report](experiments/m35-ink/README.md)):* step 1 done: archived
+      `thinkingmachines/Inkling-2-Mini@ed40e7da` (20.2 GB, with `mtp.safetensors`) and
+      `unsloth/Inkling-2-Mini-GGUF@ea0c79b2` (UD-Q4_K_XL, UD-Q8_K_XL, DSpark Q8_0/BF16, mmproj).
+      Step 3 done by code reading: one weight set referenced by several visits already works at
+      the pager and artifact level (extents are `{artifact, group, chunk}`, charged once; one
+      lease per request; per-layer state and taps follow an unrolled 48-layer spec); the changes
+      are a mapping layer schedule (`spec/mapping.cc`), new components (message gates, block
+      attention residuals, attention extras, short convolutions) and per-visit expert routing
+      union. Step 2 done except the Unsloth llama.cpp fork (open): vLLM image `vllm-ink`; reference
+      repeat bit-identical, cross-geometry spread mean abs dNLL ~0.12 (depth: ~110 hard of 9,215);
+      speed 8K prefill 2832 tok/s plain / 2774 DSpark, C1/C2/C4 35.9/54.4/45.9 plain and
+      117.6/57.9/73.4 DSpark; dumps kept on `spark-b:~/.local/share/llmp/references/m35-ink/`.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).
