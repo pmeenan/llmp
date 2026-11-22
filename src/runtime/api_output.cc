@@ -27,7 +27,8 @@ namespace json = base::json;
 using detail::Quoted;
 
 std::string_view FinishName(Finish finish) {
-  return finish == Finish::kStop ? "stop" : finish == Finish::kToolCalls ? "tool_calls" : "length";
+  if (finish == Finish::kStop) return "stop";
+  return finish == Finish::kToolCalls ? "tool_calls" : "length";
 }
 
 std::string UsageJson(const Usage& u) {
@@ -72,14 +73,14 @@ void AppendChatLogprobEntries(std::span<const TokenLogprob> scores, std::string&
     if (i != 0) out += ',';
     out += "{\"token\":";
     json::AppendQuoted(row.token, out);
-    out += std::format(",\"logprob\":{:.17g},\"bytes\":", row.logprob.value_or(0));
+    out += std::format(R"(,"logprob":{:.17g},"bytes":)", row.logprob.value_or(0));
     AppendBytes(row.raw, out);
     out += ",\"top_logprobs\":[";
     for (std::size_t j = 0; j < row.top.size(); ++j) {
       if (j != 0) out += ',';
       out += "{\"token\":";
       json::AppendQuoted(row.top[j].token, out);
-      out += std::format(",\"logprob\":{:.17g},\"bytes\":", row.top[j].logprob);
+      out += std::format(R"(,"logprob":{:.17g},"bytes":)", row.top[j].logprob);
       AppendBytes(row.top[j].raw, out);
       out += '}';
     }
@@ -115,10 +116,11 @@ std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_
     if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
     for (const char ch : value) {
       const auto c = static_cast<unsigned char>(ch);
-      const std::size_t width =
-          c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' ? 2
-          : c < 0x20                                                                             ? 6
-                     : 1;
+      const std::size_t width = [&]() -> std::size_t {
+        if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f')
+          return 2;
+        return c < 0x20 ? 6 : 1;
+      }();
       if (__builtin_add_overflow(bytes, width, &bytes)) return false;
     }
     return true;
@@ -148,14 +150,17 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            std::span<const std::string> images,
                            const std::vector<TokenLogprob>* logprobs) {
   const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images, logprobs);
-  base::Check(bound.has_value(), "completion serialization exceeds addressable storage");
+  if (!bound) {
+    base::Check(false, "completion serialization exceeds addressable storage");
+    return {};
+  }
   std::string out;
   out.reserve(*bound + usage.llmp.size() + 16);
   out = "{\"id\":";
   json::AppendQuoted(id, out);
-  out += std::format(",\"object\":\"chat.completion\",\"created\":{},\"model\":", created);
+  out += std::format(R"(,"object":"chat.completion","created":{},"model":)", created);
   json::AppendQuoted(model, out);
-  out += ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+  out += R"(,"choices":[{"index":0,"message":{"role":"assistant","content":)";
   // A reply of tool calls alone has no content (null, as OpenAI sends it);
   // the fixed allowance in CompletionJsonBytes covers the two extra bytes.
   if (content.empty() && !calls.empty())
@@ -172,7 +177,7 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
       if (i != 0) out += ',';
       out += "{\"id\":";
       json::AppendQuoted(calls[i].id, out);
-      out += ",\"type\":\"function\",\"function\":{\"name\":";
+      out += R"(,"type":"function","function":{"name":)";
       json::AppendQuoted(calls[i].name, out);
       out += ",\"arguments\":";
       json::AppendQuoted(calls[i].input_json, out);
@@ -184,7 +189,7 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
     out += ",\"images\":[";
     for (std::size_t i = 0; i < images.size(); ++i) {
       if (i != 0) out += ',';
-      out += "{\"type\":\"image_url\",\"image_url\":{\"url\":";
+      out += R"({"type":"image_url","image_url":{"url":)";
       json::AppendQuoted(images[i], out);
       out += "}}";
     }
@@ -197,11 +202,11 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
     // Content tokens only: no reasoning's, no tool call's (T6a-4).
     out += "{\"content\":[";
     AppendChatLogprobEntries(*logprobs, out);
-    out += "],\"refusal\":null}";
+    out += R"(],"refusal":null})";
   }
-  out += ",\"finish_reason\":\"";
+  out += R"(,"finish_reason":")";
   out += FinishName(finish);
-  out += "\"}],\"usage\":";
+  out += R"("}],"usage":)";
   out += UsageJson(usage);
   out += '}';
   AppendLlmp(out, usage.llmp);
@@ -220,10 +225,11 @@ std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_vie
     if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
     for (const char ch : value) {
       const auto c = static_cast<unsigned char>(ch);
-      const std::size_t width =
-          c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' ? 2
-          : c < 0x20                                                                             ? 6
-                     : 1;
+      const std::size_t width = [&]() -> std::size_t {
+        if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f')
+          return 2;
+        return c < 0x20 ? 6 : 1;
+      }();
       if (__builtin_add_overflow(bytes, width, &bytes)) return false;
     }
     return true;
@@ -246,24 +252,27 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
                         std::optional<std::string_view> reasoning,
                         std::optional<std::string_view> stop_sequence) {
   const auto bound = MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence);
-  base::Check(bound.has_value(), "message serialization exceeds addressable storage");
+  if (!bound) {
+    base::Check(false, "message serialization exceeds addressable storage");
+    return {};
+  }
   std::string out;
   out.reserve(*bound + usage.llmp.size() + 16);
   out = "{\"id\":";
   json::AppendQuoted(id, out);
-  out += ",\"type\":\"message\",\"role\":\"assistant\",\"model\":";
+  out += R"(,"type":"message","role":"assistant","model":)";
   json::AppendQuoted(model, out);
   out += ",\"content\":[";
   bool first_block = true;
   if (reasoning && !reasoning->empty()) {
-    out += "{\"type\":\"thinking\",\"thinking\":";
+    out += R"({"type":"thinking","thinking":)";
     json::AppendQuoted(*reasoning, out);
     out += '}';
     first_block = false;
   }
   if (!content.empty()) {
     if (!first_block) out += ',';
-    out += "{\"type\":\"text\",\"text\":";
+    out += R"({"type":"text","text":)";
     json::AppendQuoted(content, out);
     out += '}';
     first_block = false;
@@ -271,7 +280,7 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
   for (const auto& call : calls) {
     if (!first_block) out += ',';
     first_block = false;
-    out += "{\"type\":\"tool_use\",\"id\":";
+    out += R"({"type":"tool_use","id":)";
     json::AppendQuoted(call.id, out);
     out += ",\"name\":";
     json::AppendQuoted(call.name, out);
@@ -284,11 +293,12 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
     out += '}';
   }
   out += "],\"stop_reason\":";
-  const std::string_view reason = (finish == Finish::kToolCalls || !calls.empty()) ? "tool_use"
-                                  : finish == Finish::kLength                      ? "max_tokens"
-                                  : (finish == Finish::kStopSequence || stop_sequence.has_value())
-                                      ? "stop_sequence"
-                                      : "end_turn";
+  const std::string_view reason = [&]() -> std::string_view {
+    if (finish == Finish::kToolCalls || !calls.empty()) return "tool_use";
+    if (finish == Finish::kLength) return "max_tokens";
+    if (finish == Finish::kStopSequence || stop_sequence.has_value()) return "stop_sequence";
+    return "end_turn";
+  }();
   json::AppendQuoted(reason, out);
   out += ",\"stop_sequence\":";
   if (stop_sequence.has_value()) {
@@ -481,7 +491,7 @@ std::string ImageChunkJson(std::string_view id, std::int64_t created, std::strin
   std::string images_json = "{\"images\":[";
   for (std::size_t i = 0; i < images.size(); ++i) {
     if (i != 0) images_json += ',';
-    images_json += "{\"type\":\"image_url\",\"image_url\":{\"url\":";
+    images_json += R"({"type":"image_url","image_url":{"url":)";
     json::AppendQuoted(images[i], images_json);
     images_json += "}}";
   }
@@ -515,9 +525,8 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
   } else if (model.speech) {
     // A served speech pipeline (P6a-2g): text in, audio out, on
     // /v1/audio/speech.
-    extra =
-        R"(,"architecture":{"input_modalities":["text"],"output_modalities":["audio"]},)"
-        R"("llmp":{"speech":true})";
+    extra = R"(,"architecture":{"input_modalities":["text"],"output_modalities":["audio"]},)"
+            R"("llmp":{"speech":true})";
   }
   return std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp"{}}})",
                      Quoted(model.name), created, extra);
@@ -532,18 +541,18 @@ std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t create
 }
 
 std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created) {
-  std::time_t t = static_cast<std::time_t>(created);
+  auto t = static_cast<std::time_t>(created);
   std::tm tm{};
   gmtime_r(&t, &tm);
-  char buf[32];
-  const std::size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
-  const std::string_view rfc3339(buf, n);
+  std::array<char, 32> buf{};
+  const std::size_t n = std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  const std::string_view rfc3339(buf.data(), n);
 
   std::string out;
   out.reserve(256 + model.name.size() + model.display_name.size() + model.description.size());
   out = "{\"id\":";
   json::AppendQuoted(model.name, out);
-  out += ",\"type\":\"model\",\"display_name\":";
+  out += R"(,"type":"model","display_name":)";
   json::AppendQuoted(model.display_name.empty() ? model.name : model.display_name, out);
   if (!model.description.empty()) {
     out += ",\"description\":";

@@ -36,6 +36,9 @@ struct LlmBuildParts {
   // The decoding mode, with its drafters when the model has any (they
   // draft only with the speculation setting on); kPlain otherwise.
   engine::DecodingMode mode;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   // Optional existing counted wave-form policy. Unset preserves the source
   // recipe: every speculative session uses its declared drafter schedule.
   std::optional<execution::AdaptiveWaveMode> wave_mode{};
@@ -89,6 +92,7 @@ struct LlmBuildParts {
   // after the parts factory returns and must enter startup loan retirement.
   std::shared_ptr<engine::ExecutionMetadataAllowance> execution_metadata{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Makes a model's parts from its settings: the component engine's
 // composer in serving (the spec, components, planner and lowering), a fake

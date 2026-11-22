@@ -35,10 +35,10 @@ std::expected<std::uint64_t, std::string> ComponentAdmissionBytes(
   // pre-counts and reserves its vector once, and copies strings directly.
   constexpr std::size_t shortest_borrowed =
       sizeof(R"({"part":"data","role":"x","stage":"x","tensor":"x"})") - 1;
-  static_assert(shortest_borrowed * (3 * (32 + sizeof(std::int64_t)) + 16) >=
-                (format::PartList::kMax + 1) *
-                        (sizeof(spec::WeightBinding) + 3 * (spec::kMaxText + 1)) +
-                    2 * sizeof(std::vector<spec::WeightBinding>));
+  static_assert(
+      shortest_borrowed * ((3 * (32 + sizeof(std::int64_t))) + 16) >=
+      ((format::PartList::kMax + 1) * (sizeof(spec::WeightBinding) + (3 * (spec::kMaxText + 1)))) +
+          (2 * sizeof(std::vector<spec::WeightBinding>)));
   std::uint64_t objects = 0;
   bool quoted = false;
   for (const char c : text.value_or(std::string_view{})) {
@@ -67,15 +67,15 @@ std::expected<std::uint64_t, std::string> ComponentAdmissionBytes(
     return !__builtin_mul_overflow(count, unit, &size) &&
            !__builtin_add_overflow(bytes, size, &bytes) && bytes <= SIZE_MAX;
   };
-  if (!add(text ? text->size() : 0, 3 * (32 + sizeof(std::int64_t)) + 16) ||
-      !add(objects, 8 * record + 4 * defaults))
+  if (!add(text ? text->size() : 0, (3 * (32 + sizeof(std::int64_t))) + 16) ||
+      !add(objects, (8 * record) + (4 * defaults)))
     return Refuse("stored binding spec inventory overflows");
   std::uint64_t tensors = 0;
   const auto tensor = [&](std::string_view name) {
     if (++tensors > spec::kMaxSourceTensors) return false;
-    return add(1, 4 * sizeof(spec::SourceTensor) + 4 * sizeof(components::WeightBindingView) +
-                      4 * sizeof(ComponentWeightPlaces::value_type) +
-                      4 * sizeof(engine::RunnerConfig::RowTable) + 256) &&
+    return add(1, (4 * sizeof(spec::SourceTensor)) + (4 * sizeof(components::WeightBindingView)) +
+                      (4 * sizeof(ComponentWeightPlaces::value_type)) +
+                      (4 * sizeof(engine::RunnerConfig::RowTable)) + 256) &&
            add(name.size() + 1, 8);
   };
   for (const auto& r : artifact.resources())
@@ -88,10 +88,10 @@ std::expected<std::uint64_t, std::string> ComponentAdmissionBytes(
   // name sets/maps alongside that projection, and tied aliases retain storage names.
   for (auto receipts : {artifact.folds(), artifact.source_folds()})
     for (const auto& fold : receipts) {
-      if (!add(1, 4 * sizeof(spec::FoldReceipt) + 128) || !add(fold.name.size() + 1, 8))
+      if (!add(1, (4 * sizeof(spec::FoldReceipt)) + 128) || !add(fold.name.size() + 1, 8))
         return Refuse("stored binding fold inventory overflows");
       for (const auto& name : fold.tensors)
-        if (!add(1, 8 * sizeof(std::string) + 256) || !add(name.size() + 1, 8))
+        if (!add(1, (8 * sizeof(std::string)) + 256) || !add(name.size() + 1, 8))
           return Refuse("stored binding fold tensor inventory overflows");
     }
   if (!add(artifact.model().architecture.size() + artifact.model().container.size() + 2, 8) ||

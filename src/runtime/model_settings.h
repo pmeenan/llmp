@@ -108,6 +108,7 @@ inline constexpr std::string_view kThinkEnd = "</think>";
 
 // What a model's artifacts say, read before the model is constructed
 // (ReadArtifactFacts), including the bound spec identity for shared serving.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 struct ArtifactFacts {
   // Every distinct key dimension (head size) of the target's attention
   // components, ascending (empty where it has none): the verify kernel
@@ -132,9 +133,13 @@ struct ArtifactFacts {
   std::string recurrent_state_encoding;
   // Actual spec/artifact identities for current component serving. No parsed
   // model is retained. Legacy facts leave these absent.
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   std::optional<base::Sha256Digest> target_spec{};
   std::optional<base::Sha256Digest> composed_spec{};
   std::optional<std::uint32_t> composed_draft_vocab{};
+  // NOLINTEND(readability-redundant-member-init)
   std::string composed_spec_error;  // ignored when speculation is disabled
   // The target's approval (runtime/approvals.h), by its source identity:
   // its envelope's policy rules and label; null for an unapproved source.
@@ -249,6 +254,9 @@ std::expected<std::string, std::string> ReadRegularFile(const std::filesystem::p
 // admitting them a second time.
 struct OpenedModelArtifacts {
   OpenedModelArtifacts() = default;
+  ~OpenedModelArtifacts() = default;
+  OpenedModelArtifacts(const OpenedModelArtifacts&) = delete;
+  OpenedModelArtifacts& operator=(const OpenedModelArtifacts&) = delete;
   OpenedModelArtifacts(OpenedModelArtifacts&&) noexcept = default;
   OpenedModelArtifacts& operator=(OpenedModelArtifacts&&) = delete;
   // First: release only after every retained artifact/admission field dies.
@@ -339,6 +347,7 @@ struct ModelSettings {
   bool drafter = false;
   bool drafter_mtp = false;
   // Chosen before calibration from the unchanged speculation setting.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::optional<base::Sha256Digest> bound_spec{};
 
   // Every LLM.

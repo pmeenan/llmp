@@ -183,10 +183,12 @@ StreamEncoder::Status StreamEncoder::ToolInput(const StreamIdentity& identity,
     // The only accepted invalid suffix is a valid but incomplete character.
     const std::string_view suffix = std::string_view(joined).substr(*invalid);
     const auto lead = static_cast<unsigned char>(suffix[0]);
-    const std::size_t width = lead >= 0xc2 && lead <= 0xdf   ? 2U
-                              : lead >= 0xe0 && lead <= 0xef ? 3U
-                              : lead >= 0xf0 && lead <= 0xf4 ? 4U
-                                                             : 0U;
+    const std::size_t width = [&]() -> std::size_t {
+      if (lead >= 0xc2 && lead <= 0xdf) return 2U;
+      if (lead >= 0xe0 && lead <= 0xef) return 3U;
+      if (lead >= 0xf0 && lead <= 0xf4) return 4U;
+      return 0U;
+    }();
     if (width == 0 || suffix.size() >= width ||
         !std::ranges::all_of(suffix.substr(1),
                              [](unsigned char c) { return c >= 0x80 && c <= 0xbf; }) ||
@@ -262,11 +264,12 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     }
     sink("data: [DONE]\n\n");
   } else {
-    const std::string_view reason =
-        stop == StreamStop::kToolUse                                       ? "tool_use"
-        : stop == StreamStop::kLength                                      ? "max_tokens"
-        : (stop == StreamStop::kStopSequence || stop_sequence.has_value()) ? "stop_sequence"
-                                                                           : "end_turn";
+    const std::string_view reason = [&]() -> std::string_view {
+      if (stop == StreamStop::kToolUse) return "tool_use";
+      if (stop == StreamStop::kLength) return "max_tokens";
+      if (stop == StreamStop::kStopSequence || stop_sequence.has_value()) return "stop_sequence";
+      return "end_turn";
+    }();
     const std::string stop_seq_json = stop_sequence.has_value() ? Quote(*stop_sequence) : "null";
     std::string delta = std::format(
         R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
@@ -297,14 +300,16 @@ std::string StreamEncoder::ErrorBody(const Error& error) const {
   if (route_ == StreamRoute::kChatCompletions) {
     return ErrorJson(error);
   }
-  const std::string_view type = error.status == 401   ? "authentication_error"
-                                : error.status == 403 ? "permission_error"
-                                : error.status == 404 ? "not_found_error"
-                                : error.status == 413 ? "request_too_large"
-                                : error.status == 429 ? "rate_limit_error"
-                                : error.status == 503 ? "overloaded_error"
-                                : error.status >= 500 ? "api_error"
-                                                      : "invalid_request_error";
+  const std::string_view type = [&]() -> std::string_view {
+    if (error.status == 401) return "authentication_error";
+    if (error.status == 403) return "permission_error";
+    if (error.status == 404) return "not_found_error";
+    if (error.status == 413) return "request_too_large";
+    if (error.status == 429) return "rate_limit_error";
+    if (error.status == 503) return "overloaded_error";
+    if (error.status >= 500) return "api_error";
+    return "invalid_request_error";
+  }();
   return std::format(R"({{"type":"error","error":{{"type":{},"message":{}}}}})", Quote(type),
                      Quote(error.message));
 }

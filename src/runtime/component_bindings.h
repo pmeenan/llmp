@@ -40,10 +40,13 @@ std::expected<std::uint64_t, std::string> StoredBindingBytes(const artifact::Art
 class StoredBindingPayment {
  public:
   static std::expected<std::unique_ptr<StoredBindingPayment>, std::string> Create(
-      const artifact::Artifact&, std::shared_ptr<engine::ExecutionMetadataAllowance>);
+      const artifact::Artifact& artifact,
+      std::shared_ptr<engine::ExecutionMetadataAllowance> allowance);
   ~StoredBindingPayment();
   StoredBindingPayment(const StoredBindingPayment&) = delete;
   StoredBindingPayment& operator=(const StoredBindingPayment&) = delete;
+  StoredBindingPayment(StoredBindingPayment&&) = delete;
+  StoredBindingPayment& operator=(StoredBindingPayment&&) = delete;
   bool Names(const artifact::Artifact& artifact) const;
 
  private:
@@ -57,6 +60,9 @@ class StoredBindingPayment {
 struct StoredComponentBindings {
   explicit StoredComponentBindings(std::unique_ptr<StoredBindingPayment> admitted)
       : payment(std::move(admitted)) {}
+  ~StoredComponentBindings() = default;
+  StoredComponentBindings(const StoredComponentBindings&) = delete;
+  StoredComponentBindings& operator=(const StoredComponentBindings&) = delete;
   StoredComponentBindings(StoredComponentBindings&&) = default;
   // Memberwise assignment would refund the old payment before replacing its
   // still-live payload. Transfer this complete owner by move construction.
@@ -71,7 +77,7 @@ struct StoredComponentBindings {
 };
 // Generic source validity only; does not approve any serving policy/envelope.
 std::expected<StoredComponentBindings, std::string> ReadStoredComponents(
-    const artifact::Artifact&, std::unique_ptr<StoredBindingPayment> payment,
+    const artifact::Artifact& artifact, std::unique_ptr<StoredBindingPayment> payment,
     std::optional<std::pair<spec::ModelSpec, spec::Source>> pre_read = std::nullopt);
 }  // namespace llmp::runtime
 #endif  // LLMP_RUNTIME_COMPONENT_BINDINGS_H_

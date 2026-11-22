@@ -218,7 +218,7 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           auto lvl = val.int64();
           // A count, not descriptions (no level list is made of it): any
           // positive 32-bit count; what serves it reads the criteria.
-          if (lvl && *lvl >= 1 && *lvl <= UINT32_MAX) {
+          if (lvl && *lvl >= 1 && std::cmp_less_equal(*lvl, UINT32_MAX)) {
             q.levels = static_cast<std::uint32_t>(*lvl);
           } else {
             return Bad("levels must be a positive integer", "levels");
@@ -302,11 +302,12 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           json::AppendValue(opt_val, q.option_json.emplace_back());
         }
       } else {
-        const auto& arr_node =
-            options_node
-                ? options_node
-                : (criteria_node && criteria_node->is_array() ? criteria_node : std::nullopt);
-        if (!arr_node || !arr_node->is_array()) {
+        const json::Value* arr_node = [&]() -> const json::Value* {
+          if (options_node) return &*options_node;
+          if (criteria_node && criteria_node->is_array()) return &*criteria_node;
+          return nullptr;
+        }();
+        if (arr_node == nullptr || !arr_node->is_array()) {
           return Bad("choice question requires an options array or criteria object", "options");
         }
         const std::size_t num_opts = arr_node->size();
@@ -377,13 +378,13 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       } else if (criteria_node && !criteria_node->is_array()) {
         return Bad("score question criteria must be a string or an array", "criteria");
       }
-      const auto& list_node =
-          legend_node
-              ? legend_node
-              : (options_node
-                     ? options_node
-                     : (criteria_node && criteria_node->is_array() ? criteria_node : std::nullopt));
-      if (list_node) {
+      const json::Value* list_node = [&]() -> const json::Value* {
+        if (legend_node) return &*legend_node;
+        if (options_node) return &*options_node;
+        if (criteria_node && criteria_node->is_array()) return &*criteria_node;
+        return nullptr;
+      }();
+      if (list_node != nullptr) {
         if (!list_node->is_array()) {
           return Bad("score legend/options must be an array", "legend");
         }
@@ -439,9 +440,7 @@ SystemOneAnswer EvaluateSystemOneQuestion(const SystemOneQuestion& question,
 
   double max_logit = -std::numeric_limits<double>::infinity();
   for (double x : option_logits) {
-    if (x > max_logit) {
-      max_logit = x;
-    }
+    max_logit = std::max(max_logit, x);
   }
 
   double sum_exp = 0.0;
@@ -537,7 +536,7 @@ SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request) {
       prompt.text += q.id;
     }
     const std::size_t q_end = prompt.text.size();
-    prompt.question_spans.push_back({q_start, q_end});
+    prompt.question_spans.emplace_back(q_start, q_end);
 
     std::vector<std::pair<std::size_t, std::size_t>> opt_spans;
     for (const std::string& opt : q.options) {
@@ -545,7 +544,7 @@ SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request) {
       const std::size_t opt_start = prompt.text.size();
       prompt.text += opt;
       const std::size_t opt_end = prompt.text.size();
-      opt_spans.push_back({opt_start, opt_end});
+      opt_spans.emplace_back(opt_start, opt_end);
     }
     prompt.option_spans.push_back(std::move(opt_spans));
   }

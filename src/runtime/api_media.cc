@@ -4,11 +4,11 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -32,8 +32,8 @@ using detail::ChargeParser;
 using detail::Ignored;
 
 std::string FormatSrtTimestamp(double seconds) {
-  auto total_ms = static_cast<std::int64_t>(std::round(seconds * 1000.0));
-  if (total_ms < 0) total_ms = 0;
+  const auto total_ms =
+      std::max<std::int64_t>(static_cast<std::int64_t>(std::round(seconds * 1000.0)), 0);
   int ms = static_cast<int>(total_ms % 1000);
   std::int64_t total_s = total_ms / 1000;
   int s = static_cast<int>(total_s % 60);
@@ -44,8 +44,8 @@ std::string FormatSrtTimestamp(double seconds) {
 }
 
 std::string FormatVttTimestamp(double seconds) {
-  auto total_ms = static_cast<std::int64_t>(std::round(seconds * 1000.0));
-  if (total_ms < 0) total_ms = 0;
+  const auto total_ms =
+      std::max<std::int64_t>(static_cast<std::int64_t>(std::round(seconds * 1000.0)), 0);
   int ms = static_cast<int>(total_ms % 1000);
   std::int64_t total_s = total_ms / 1000;
   int s = static_cast<int>(total_s % 60);
@@ -324,7 +324,7 @@ std::expected<std::string, Error> EncodeImageAsBase64Png(std::span<const std::ui
 
 std::string FormatImageGenerationResponse(const ImageGenerationResult& result) {
   std::string out;
-  out.reserve(256 + result.b64_images.size() * 1024);
+  out.reserve(256 + (result.b64_images.size() * 1024));
   out += "{\"created\":";
   out += std::to_string(result.created);
   out += ",\"data\":[";
@@ -402,7 +402,7 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
         return Bad("width must be an integer", "width");
       }
       auto val = v.int64();
-      if (!val || *val <= 0 || *val > static_cast<std::int64_t>(UINT32_MAX)) {
+      if (!val || *val <= 0 || std::cmp_greater(*val, UINT32_MAX)) {
         return Bad("width must be a positive integer", "width");
       }
       width = static_cast<std::uint32_t>(*val);
@@ -411,7 +411,7 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
         return Bad("height must be an integer", "height");
       }
       auto val = v.int64();
-      if (!val || *val <= 0 || *val > static_cast<std::int64_t>(UINT32_MAX)) {
+      if (!val || *val <= 0 || std::cmp_greater(*val, UINT32_MAX)) {
         return Bad("height must be a positive integer", "height");
       }
       height = static_cast<std::uint32_t>(*val);
@@ -611,12 +611,12 @@ std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
   } else {
     params += "\"\"";
   }
-  const auto actual_seed = res.seed ? *res.seed : req.seed;
+  const auto actual_seed = res.seed ? res.seed : req.seed;
   // Z-Image / FLUX pipelines run at fixed guidance scale 1.0; report the
   // effective scale rather than echoing an unapplied cfg_scale.
   constexpr float kEffectiveCfgScale = 1.0f;
   params += std::format(
-      ",\"width\":{},\"height\":{},\"steps\":{},\"cfg_scale\":{:.1f},\"seed\":{},\"batch_size\":{}",
+      R"(,"width":{},"height":{},"steps":{},"cfg_scale":{:.1f},"seed":{},"batch_size":{})",
       res.width != 0 ? res.width : req.adjusted_width,
       res.height != 0 ? res.height : req.adjusted_height, req.num_inference_steps,
       kEffectiveCfgScale, actual_seed ? static_cast<std::int64_t>(*actual_seed) : -1, req.n);
@@ -678,7 +678,7 @@ std::string FormatSdModelsJson(std::span<const ModelInfo> models) {
     json::AppendQuoted(m.name, out);
     out += ",\"model_name\":";
     json::AppendQuoted(m.name, out);
-    out += ",\"hash\":null,\"sha256\":null,\"filename\":";
+    out += R"(,"hash":null,"sha256":null,"filename":)";
     json::AppendQuoted(m.name, out);
     out += ",\"config\":null}";
   }
@@ -863,23 +863,28 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
     } else if (key == "temperature" || key == "top_p" || key == "repetition_penalty") {
       if (v.is_null()) continue;
       auto val = v.float64();
-      const bool ok = val && std::isfinite(*val) &&
-                      (key == "temperature"   ? *val >= 0.0 && *val <= 2.0
-                       : key == "top_p"       ? *val > 0.0 && *val <= 1.0
-                                              : *val > 0.0 && *val <= 10.0);
-      if (!ok) {
+      const bool in_range = [&] {
+        if (!val || !std::isfinite(*val)) return false;
+        if (key == "temperature") return *val >= 0.0 && *val <= 2.0;
+        if (key == "top_p") return *val > 0.0 && *val <= 1.0;
+        return *val > 0.0 && *val <= 10.0;
+      }();
+      if (!in_range) {
         return Bad(std::format("{} is out of range (temperature [0, 2], top_p (0, 1], "
                                "repetition_penalty (0, 10])",
                                key),
                    std::string(key));
       }
-      (key == "temperature" ? request.temperature
-       : key == "top_p"     ? request.top_p
-                            : request.repetition_penalty) = static_cast<float>(*val);
+      auto& target = [&]() -> std::optional<float>& {
+        if (key == "temperature") return request.temperature;
+        if (key == "top_p") return request.top_p;
+        return request.repetition_penalty;
+      }();
+      target = static_cast<float>(*val);
     } else if (key == "top_k") {
       if (v.is_null()) continue;
       auto val = v.int64();
-      if (!val || *val < 0 || *val > std::numeric_limits<std::uint32_t>::max()) {
+      if (!val || *val < 0 || std::cmp_greater(*val, std::numeric_limits<std::uint32_t>::max())) {
         return Bad("top_k must be a non-negative integer", "top_k");
       }
       request.top_k = static_cast<std::uint32_t>(*val);
@@ -933,8 +938,8 @@ ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
   // The client's prompt (a vocabulary or style hint) as its own text,
   // before the clip; no phrasing of ours around it.
   if (request.prompt && !request.prompt->empty())
-    parts.push_back(chat::TextPart{.text = *request.prompt});
-  parts.push_back(chat::AudioPart{
+    parts.emplace_back(chat::TextPart{.text = *request.prompt});
+  parts.emplace_back(chat::AudioPart{
       .media_type = "audio/wav", .source = {}, .format = "wav", .bytes = request.audio});
   chat.messages.push_back(
       {.role = Role::kUser, .content = chat::Content(std::move(parts)), .reasoning = {}});
@@ -986,22 +991,21 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
   }
   if (req.response_format == "verbose_json") {
     // The language only as the client stated it: the model reports none.
-    std::string body = "{\"task\":\"transcribe\",\"language\":";
+    std::string body = R"({"task":"transcribe","language":)";
     if (res.language.empty()) {
       body += "null";
     } else {
       json::AppendQuoted(res.language, body);
     }
     const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
-    body += std::format(",\"duration\":{:.2f},\"text\":", duration);
+    body += std::format(R"(,"duration":{:.2f},"text":)", duration);
     json::AppendQuoted(res.text, body);
-    body += ",\"segments\":[";
+    body += R"(,"segments":[)";
     for (std::size_t i = 0; i < res.segments.size(); ++i) {
       if (i != 0) body += ',';
       const auto& seg = res.segments[i];
-      body +=
-          std::format("{{\"id\":{},\"seek\":{},\"start\":{:.2f},\"end\":{:.2f},\"text\":", seg.id,
-                      seg.seek, seg.start, seg.end);
+      body += std::format(R"({{"id":{},"seek":{},"start":{:.2f},"end":{:.2f},"text":)", seg.id,
+                          seg.seek, seg.start, seg.end);
       json::AppendQuoted(seg.text, body);
       body += std::format(
           ",\"tokens\":[],\"temperature\":{:.1f},\"avg_logprob\":{:.4f},\"compression_ratio\":{:."
@@ -1049,7 +1053,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     return s;
   };
 
-  if (content_type.find("multipart/form-data") != std::string_view::npos) {
+  if (content_type.contains("multipart/form-data")) {
     std::string_view boundary;
     {
       auto semi = content_type.find(';');
@@ -1334,7 +1338,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       if (!file_node->is_string() || file_node->string().empty()) {
         return Bad("file must be a non-empty string", "file");
       }
-      const std::uint64_t b64_upper_bound = (file_node->string().size() * 3) / 4 + 64;
+      const std::uint64_t b64_upper_bound = ((file_node->string().size() * 3) / 4) + 64;
       if (auto err = ChargeParser(memory, req_charge, b64_upper_bound, "audio file")) {
         return std::unexpected(*err);
       }
@@ -1388,10 +1392,9 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   req.duration_seconds = inspect_res->duration_seconds();
   req.ignored = std::move(ignored_fields);
 
-  const std::uint64_t json_parse_bytes =
-      content_type.find("multipart/form-data") != std::string_view::npos
-          ? 0
-          : std::uint64_t{json::ParseWorkingBytes(body)};
+  const std::uint64_t json_parse_bytes = content_type.contains("multipart/form-data")
+                                             ? 0
+                                             : std::uint64_t{json::ParseWorkingBytes(body)};
   if (const std::uint64_t total_bytes = json_parse_bytes + RequestBytes(req);
       total_bytes > req_charge.bytes()) {
     if (auto err = ChargeParser(memory, req_charge, total_bytes - req_charge.bytes(),
@@ -1487,7 +1490,7 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
       if (!val || *val <= 0.0 || *val > 60.0) {
         return Bad("seconds must be a positive number up to 60.0", "seconds");
       }
-      seconds_val = *val;
+      seconds_val = val;
     } else if (key == "fps") {
       if (!v.is_integer()) {
         return Bad("fps must be an integer", "fps");

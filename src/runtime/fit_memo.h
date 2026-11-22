@@ -70,7 +70,7 @@ class FitMemo {
  private:
   struct Entry {
     Fit fit{};
-    Clock::time_point used{};
+    Clock::time_point used;
   };
   struct KeyHash {
     std::size_t operator()(const Key& key) const noexcept {

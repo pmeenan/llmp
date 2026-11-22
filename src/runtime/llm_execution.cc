@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <print>
 #include <tuple>
 #include <utility>
 
@@ -136,7 +137,7 @@ Status Llm::Setup() {
   branch_depth_ = parts->branch_depth;
   if (branch_depth_) depth_cost_ratio_ = settings_.depth_cost_ratio.value;
   drafter_specs_ = parts->mode.drafters;
-  wave_mode_ = std::move(parts->wave_mode);
+  wave_mode_ = parts->wave_mode;
   // A recorded (or configured) steady greedy plain wave's time: probes are
   // charged from the service's first, before its own plain waves are timed.
   plain_wave_seconds_ = {};
@@ -225,7 +226,7 @@ Status Llm::Setup() {
   prefill_.chunk_rows = PrefillRows(max_rows_, max_rows_);
   auto composer = en::WaveComposer::For(caps_, runner_->slots());
   if (!composer) return Error(std::format("model {}: {}", name_, composer.error()));
-  composer_.emplace(std::move(*composer));
+  auto& comp = composer_.emplace(std::move(*composer));
   // A plain step's policy reads back the head rows of refused device choices.
   auto plain_policy = Policy();
   plain_policy.propose = {};
@@ -237,12 +238,12 @@ Status Llm::Setup() {
   plain_policy.history_probe = {};
   plain_policy.kept_probe = {};
   auto plain = en::DecodingOrchestrator::Make(
-      *runner_, *composer_, {.kind = en::DecodingMode::Kind::kPlain}, std::move(plain_policy));
+      *runner_, comp, {.kind = en::DecodingMode::Kind::kPlain}, std::move(plain_policy));
   if (!plain) return Error(std::format("model {}: {}", name_, plain.error()));
   plain_.emplace(std::move(*plain));
   if (speculate) {
     auto speculative =
-        en::DecodingOrchestrator::Make(*runner_, *composer_, std::move(parts->mode), Policy());
+        en::DecodingOrchestrator::Make(*runner_, comp, std::move(parts->mode), Policy());
     if (!speculative) return Error(std::format("model {}: {}", name_, speculative.error()));
     speculative_.emplace(std::move(*speculative));
   }
@@ -273,9 +274,9 @@ std::uint64_t Llm::host_input_bytes() const {
   // draft rows' logits bound ((verify_rows - 1) × vocabulary).
   const std::uint64_t draft_rows = (speculate_ && verify_rows_ > 1) ? (verify_rows_ - 1) : 0;
   const std::uint64_t candidate_factor = speculate_ ? 4 : 2;
-  const std::uint64_t heap =
-      std::uint64_t{slots_} * logit_width_ *
-      ((2 + draft_rows) * sizeof(float) + candidate_factor * sizeof(execution::SamplingCandidate));
+  const std::uint64_t heap = std::uint64_t{slots_} * logit_width_ *
+                             (((2 + draft_rows) * sizeof(float)) +
+                              (candidate_factor * sizeof(execution::SamplingCandidate)));
   return (runner_ ? runner_->host_input_bytes() : 0) + heap;
 }
 std::uint64_t Llm::plan_floor_bytes() const { return runner_ ? runner_->plan_floor_bytes() : 0; }
@@ -402,7 +403,7 @@ void Llm::Defaults(chat::Conversation& conversation) const {
   if (!chat_.thinking) {
     conversation.enable_thinking = false;
   } else if (chat_.default_thinking) {
-    conversation.enable_thinking = *chat_.default_thinking;
+    conversation.enable_thinking = chat_.default_thinking;
   }
 }
 
@@ -697,12 +698,24 @@ en::DecodingPolicy Llm::Policy() {
     }
     struct ProposalLoopRollback {
       std::vector<DraftProposalMeta>& proposals;
-      std::vector<float>* logits_scratch;
+      std::vector<float>* logits_scratch = nullptr;
       std::vector<float>& confidences;
-      std::size_t initial_proposals;
-      std::size_t initial_logits;
-      std::size_t initial_confidences;
+      std::size_t initial_proposals = 0;
+      std::size_t initial_logits = 0;
+      std::size_t initial_confidences = 0;
       bool committed = false;
+      ProposalLoopRollback(std::vector<DraftProposalMeta>& p, std::vector<float>* ls,
+                           std::vector<float>& c, std::size_t ip, std::size_t il, std::size_t ic)
+          : proposals(p),
+            logits_scratch(ls),
+            confidences(c),
+            initial_proposals(ip),
+            initial_logits(il),
+            initial_confidences(ic) {}
+      ProposalLoopRollback(const ProposalLoopRollback&) = delete;
+      ProposalLoopRollback& operator=(const ProposalLoopRollback&) = delete;
+      ProposalLoopRollback(ProposalLoopRollback&&) = delete;
+      ProposalLoopRollback& operator=(ProposalLoopRollback&&) = delete;
       ~ProposalLoopRollback() {
         if (!committed) {
           proposals.resize(initial_proposals);
@@ -713,12 +726,12 @@ en::DecodingPolicy Llm::Policy() {
         }
       }
     } rollback_guard{
-        .proposals = slot_proposals,
-        .logits_scratch = b ? &(*b)->draft_logits_scratch_ : nullptr,
-        .confidences = draft_confidences_.at(slot),
-        .initial_proposals = slot_proposals.size(),
-        .initial_logits = b ? (*b)->draft_logits_scratch_.size() : 0,
-        .initial_confidences = draft_confidences_.at(slot).size(),
+        slot_proposals,
+        b ? &(*b)->draft_logits_scratch_ : nullptr,
+        draft_confidences_.at(slot),
+        slot_proposals.size(),
+        b ? (*b)->draft_logits_scratch_.size() : 0,
+        draft_confidences_.at(slot).size(),
     };
     const std::size_t max_rows = rows;
     {
@@ -856,6 +869,11 @@ en::DecodingPolicy Llm::Policy() {
     struct ClearDraftProposalsGuard {
       Llm& self;
       std::uint32_t slot;
+      ClearDraftProposalsGuard(Llm& s, std::uint32_t sl) : self(s), slot(sl) {}
+      ClearDraftProposalsGuard(const ClearDraftProposalsGuard&) = delete;
+      ClearDraftProposalsGuard& operator=(const ClearDraftProposalsGuard&) = delete;
+      ClearDraftProposalsGuard(ClearDraftProposalsGuard&&) = delete;
+      ClearDraftProposalsGuard& operator=(ClearDraftProposalsGuard&&) = delete;
       ~ClearDraftProposalsGuard() {
         self.draft_proposals_.at(slot).clear();
         self.draft_confidences_.at(slot).clear();
@@ -1035,7 +1053,7 @@ en::DecodingPolicy Llm::Policy() {
         }))
       return std::nullopt;
     std::optional<std::uint32_t> refused;
-    (void)DeviceVerdict(**branch, tokens, chosen, nullptr, &refused);
+    std::ignore = DeviceVerdict(**branch, tokens, chosen, nullptr, &refused);
     return refused;
   };
   policy.read = [this](std::uint32_t slot, std::uint32_t row,
@@ -1061,7 +1079,7 @@ en::DecodingPolicy Llm::Policy() {
     policy.kept_probe = [this](std::uint32_t slot, std::size_t drafter, std::uint32_t depth,
                                std::uint32_t kept, bool complete) {
       if (slot < history_probes_.size())
-        std::fprintf(history_probe_.get(), "u %u %zu %u %u %d\n", history_probes_[slot].length,
+        std::println(history_probe_.get(), "u {} {} {} {} {}", history_probes_[slot].length,
                      drafter, depth, kept, complete ? 1 : 0);
     };
     policy.history_probe = [this](std::uint32_t slot, std::span<const std::int32_t> history) {
@@ -1076,7 +1094,7 @@ en::DecodingPolicy Llm::Policy() {
                history[p.at + right] == p.tokens[right])
           ++right;
         const bool settled = right == p.tokens.size() || p.at + right < history.size();
-        if (settled) std::fprintf(history_probe_.get(), "h %zu %zu\n", p.tokens.size(), right);
+        if (settled) std::println(history_probe_.get(), "h {} {}", p.tokens.size(), right);
         return settled;
       });
       probe.index.Sync(history);
@@ -1433,7 +1451,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     const bool owner_sampled = owner_device && sampling(*unit.branch);
     verify_tokens_.at(slot) = owner_device;
     verify_sampled_.at(slot) = owner_sampled;
-    if (owner_sampled)
+    if (owner_sampled && unit.branch->sampling_)
       sample_rows[u] = execution::PackSampleRow(*unit.branch->sampling_,
                                                 {.seed = unit.branch->seed_, .stream = 0});
     want_rows_.at(slot) = unit.step.need_logits;
@@ -1470,14 +1488,21 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   struct DraftReadbackGuard {
     en::ModelRunner* runner;
     bool active;
+    DraftReadbackGuard(en::ModelRunner* r, bool a) : runner(r), active(a) {}
+    DraftReadbackGuard(const DraftReadbackGuard&) = delete;
+    DraftReadbackGuard& operator=(const DraftReadbackGuard&) = delete;
+    DraftReadbackGuard(DraftReadbackGuard&&) = delete;
+    DraftReadbackGuard& operator=(DraftReadbackGuard&&) = delete;
     ~DraftReadbackGuard() {
       if (active && runner != nullptr) en::SetDraftLogitsReadback(runner, false);
     }
   } draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled};
   speculative_wave_width_ = static_cast<std::uint32_t>(units.size());
   ++speculative_waves_;
+  if (!speculative_) return;
   const en::DecodeReport report = speculative_->Step(work);
-  std::uint32_t complete = 0, committed = 0;
+  std::uint32_t complete = 0;
+  std::uint32_t committed = 0;
   for (std::size_t i = 0; i < units.size(); ++i) {
     PreparedGeneration& unit = units[i];
     const en::DecodeOutcome& out = report.outcomes[i];
@@ -1571,9 +1596,12 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     }
   }
   if (std::ranges::any_of(prepared, [](const auto& unit) { return unit.step.forced; })) {
-    std::array<PreparedGeneration, kMaxBranches> known{}, ordinary{};
-    std::array<std::size_t, kMaxBranches> ki{}, oi{};
-    std::size_t nk = 0, no = 0;
+    std::array<PreparedGeneration, kMaxBranches> known{};
+    std::array<PreparedGeneration, kMaxBranches> ordinary{};
+    std::array<std::size_t, kMaxBranches> ki{};
+    std::array<std::size_t, kMaxBranches> oi{};
+    std::size_t nk = 0;
+    std::size_t no = 0;
     for (std::size_t i = 0; i < prepared.size(); ++i) {
       if (!prepared[i].step.forced) {
         oi[no] = i;
@@ -1849,7 +1877,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   if (prepared.empty()) return {};
   if (auto built = Built(); !built) return built;
   constexpr std::uint64_t kAllocatorMetadata = 64;
-  std::uint64_t bytes = 0, peer_bytes = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t peer_bytes = 0;
   if (__builtin_mul_overflow(
           std::uint64_t{prepared.size()},
           std::uint64_t{sizeof(en::PrefillUnit) + sizeof(std::size_t) + sizeof(en::PromptCatchUp)},
@@ -1874,7 +1903,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   for (const auto& unit : prepared)
     if (unit.session && unit.session->hidden())
       hidden_writes += std::max<std::size_t>(1, unit.session->select_.size());
-  auto writes_payment = node_ref_.PrepayHost(hidden_writes * sizeof(en::HiddenWrite) + 64);
+  auto writes_payment = node_ref_.PrepayHost((hidden_writes * sizeof(en::HiddenWrite)) + 64);
   if (!writes_payment) {
     for (auto& unit : prepared) {
       if (unit.branch) MarkCapacityRefused(*unit.branch, true);
@@ -1893,9 +1922,10 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       media_parts += unit.session->injected_.size() + unit.session->media_spans_.size();
   // Paid only when a unit has them: plain prompts pay nothing new.
   auto media_payment =
-      media_parts == 0 ? decltype(node_ref_.PrepayHost(0)){}
-                       : node_ref_.PrepayHost(
-                             media_parts * (sizeof(en::InjectedRows) + sizeof(en::RowSpan)) + 128);
+      media_parts == 0
+          ? decltype(node_ref_.PrepayHost(0)){}
+          : node_ref_.PrepayHost((media_parts * (sizeof(en::InjectedRows) + sizeof(en::RowSpan))) +
+                                 128);
   if (!media_payment) {
     for (auto& unit : prepared) {
       if (unit.branch) MarkCapacityRefused(*unit.branch, true);
@@ -1949,7 +1979,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     }
     // A media prompt's chunk: its injected rows and spans in its rows, and
     // the caller's placeholder tokens (the history keeps the media keys).
-    const std::size_t first_injected = injected.size(), first_span = spans.size();
+    const std::size_t first_injected = injected.size();
+    const std::size_t first_span = spans.size();
     if (media) {
       const auto& session = *unit.session;
       en::SpansWithin(std::span<const en::InjectedRows>(session.injected_), unit.past, unit.rows,
@@ -1964,16 +1995,18 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       for (const en::RowSpan& s : session.media_spans_) {
         const std::uint64_t end = std::uint64_t{s.first} + s.rows;
         if (end > unit.past && s.first < std::uint64_t{unit.past} + unit.rows &&
-            (s.first < unit.past || end > std::uint64_t{unit.past} + unit.rows))
+            (s.first < unit.past || end > std::uint64_t{unit.past} + unit.rows)) {
           cut = true;
-        // RingW: nor may a span inside the chunk cross the end of a
-        // sub-segment of a sub-segmented window ring (PlanRows ends the
-        // chunk before one): refused for this unit, not the whole step.
-        else if (end > unit.past && s.first < std::uint64_t{unit.past} + unit.rows) {
-          const std::uint64_t first = s.first - unit.past, last = end - 1 - unit.past;
+        } else if (end > unit.past && s.first < std::uint64_t{unit.past} + unit.rows) {
+          // RingW: nor may a span inside the chunk cross the end of a
+          // sub-segment of a sub-segmented window ring (PlanRows ends the
+          // chunk before one): refused for this unit, not the whole step.
+          const std::uint64_t first = s.first - unit.past;
+          const std::uint64_t last = end - 1 - unit.past;
           if (std::ranges::any_of(ring_sub_rows_,
-                                  [&](std::uint32_t sub) { return first / sub != last / sub; }))
+                                  [&](std::uint32_t sub) { return first / sub != last / sub; })) {
             cut = true;
+          }
         }
       }
       if (cut) {
@@ -2016,17 +2049,21 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
         unit.session->MediaShape(after, next.after_rows, next.after_embeds, next.after_spans);
       }
     }
+    const auto phase = [&] {
+      if (scoring) return pl::Phase::kScore;
+      return unit.generation ? pl::Phase::kDecode : pl::Phase::kPrefill;
+    }();
+    const auto outputs = [&]() -> std::uint32_t {
+      if ((scoring || hidden) && !hidden_logits) return unit.want_head ? unit.rows : 0U;
+      return unit.want_head ? 1U : 0U;
+    }();
     units.push_back(
         {.current = {.slot = Slot(*unit.branch),
                      .stage = 0,
-                     .phase = scoring           ? pl::Phase::kScore
-                              : unit.generation ? pl::Phase::kDecode
-                                                : pl::Phase::kPrefill,
+                     .phase = phase,
                      .past = unit.past,
                      .rows = unit.rows,
-                     .outputs = (scoring || hidden) && !hidden_logits
-                                    ? (unit.want_head ? unit.rows : 0U)
-                                    : (unit.want_head ? 1U : 0U),
+                     .outputs = outputs,
                      .want_head = unit.want_head,
                      .greedy = unit.chosen != nullptr || unit.device_scored,
                      .sampled = unit.device_scored,
@@ -2258,10 +2295,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
         continue;
       }
       if (scoring)
-        unit.scored = {.bytes = outcome.outputs,
-                       .first = unit.past,
-                       .rows = unit.rows,
-                       .width = static_cast<std::uint32_t>(logit_width_)};
+        unit.scored = {
+            .bytes = outcome.outputs, .first = unit.past, .rows = unit.rows, .width = logit_width_};
       auto row = LogitsRow(outcome.outputs, expected_rows - 1);
       if (!row) {
         unit.result = Error(row.error());
@@ -2275,7 +2310,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   }
   // Each drafter that keeps prompt rows of its own writes them now, while
   // the target's tap still holds their features.
-  if (!drafted_prompts.empty()) speculative_->CatchUpPrompt(drafted_prompts);
+  if (!drafted_prompts.empty() && speculative_) speculative_->CatchUpPrompt(drafted_prompts);
   // Every prompt dispatch: its steps, the chunks they ran and their rows
   // (alone and joined alike; the report's view of how prompts joined).
   counts_.prefill_steps += report.steps;
@@ -2304,9 +2339,12 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     // Certain causal spans have their own semantic rows (and possibly genuine
     // all-row scores). Keep those owners together in the common decoder;
     // ordinary mixed prompt/decode owners retain their existing joined wave.
-    std::array<PreparedGeneration, kMaxBranches> certain{}, ordinary{};
-    std::array<std::size_t, kMaxBranches> ci{}, oi{};
-    std::size_t nc = 0, no = 0;
+    std::array<PreparedGeneration, kMaxBranches> certain{};
+    std::array<PreparedGeneration, kMaxBranches> ordinary{};
+    std::array<std::size_t, kMaxBranches> ci{};
+    std::array<std::size_t, kMaxBranches> oi{};
+    std::size_t nc = 0;
+    std::size_t no = 0;
     for (std::size_t i = 0; i < generations.size(); ++i) {
       if (generations[i].step.forced) {
         ci[nc] = i;
@@ -2374,9 +2412,9 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       }
     const auto result = RunPrefill(prepared);
     for (std::size_t i = 0; i < count; ++i) {
-      if (source[i] < prompts.size())
+      if (source[i] < prompts.size()) {
         prompts[source[i]] = std::move(prepared[i]);
-      else {
+      } else {
         auto& unit = generations[source[i] - prompts.size()];
         unit.result = std::move(prepared[i].result);
         unit.anchor_processed = !unit.result && prepared[i].retired;
@@ -2460,8 +2498,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     combined_histories.reserve(total_count);
 
     // 1. Prompts
-    for (std::size_t i = 0; i < prompts.size(); ++i) {
-      auto& p = prompts[i];
+    for (auto& p : prompts) {
       const bool scoring = p.session && p.session->scoring();
       combined_pending.push_back({
           .slot = Slot(*p.branch),
@@ -2469,7 +2506,10 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
           .phase = pl::Phase::kPrefill,
           .past = p.past,
           .rows = p.rows,
-          .outputs = scoring ? p.rows : (p.want_head ? 1U : 0U),
+          .outputs = [&]() -> std::uint32_t {
+            if (scoring) return p.rows;
+            return p.want_head ? 1U : 0U;
+          }(),
           .want_head = p.want_head,
           .greedy = false,
           .row_invariant = false,
@@ -2575,10 +2615,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
           continue;
         }
         if (scoring)
-          p.scored = {.bytes = outcome.outputs,
-                      .first = p.past,
-                      .rows = p.rows,
-                      .width = static_cast<std::uint32_t>(logit_width_)};
+          p.scored = {
+              .bytes = outcome.outputs, .first = p.past, .rows = p.rows, .width = logit_width_};
         auto row = LogitsRow(outcome.outputs, expected_rows - 1);
         if (!row) {
           p.result = Error(row.error());
@@ -2650,15 +2688,22 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   struct WaveDraftReadbackGuard {
     en::ModelRunner* runner;
     bool active;
+    WaveDraftReadbackGuard(en::ModelRunner* r, bool a) : runner(r), active(a) {}
+    WaveDraftReadbackGuard(const WaveDraftReadbackGuard&) = delete;
+    WaveDraftReadbackGuard& operator=(const WaveDraftReadbackGuard&) = delete;
+    WaveDraftReadbackGuard(WaveDraftReadbackGuard&&) = delete;
+    WaveDraftReadbackGuard& operator=(WaveDraftReadbackGuard&&) = delete;
     ~WaveDraftReadbackGuard() {
       if (active && runner != nullptr) en::SetDraftLogitsReadback(runner, false);
     }
   } wave_draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled_wave};
+  if (!speculative_) return Error("speculative engine unavailable");
   const en::DecodeReport report = speculative_->Step(spec_work, verify_runner);
   if (!verify_ran && (!prompts.empty() || spec_indices.size() < generations.size())) {
     (void)verify_runner({}, {}, {});
   }
-  std::uint32_t complete = 0, committed = 0;
+  std::uint32_t complete = 0;
+  std::uint32_t committed = 0;
   for (std::size_t k = 0; k < spec_work.size(); ++k) {
     PreparedGeneration& unit = generations[spec_indices[k]];
     const en::DecodeOutcome& out = report.outcomes[k];
@@ -2719,7 +2764,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       }
     }
   }
-  if (!drafted_prompts.empty()) speculative_->CatchUpPrompt(drafted_prompts);
+  if (!drafted_prompts.empty() && speculative_) speculative_->CatchUpPrompt(drafted_prompts);
 
   if (mixed_wave_steps > 0) {
     ++counts_.joined_causal_steps;
@@ -3003,10 +3048,12 @@ Status Llm::PrepareDecodeStateFor(Branch& branch, std::uint32_t pos, std::uint32
   }
   // A verify's rows (the anchor and every proposal) at most, within the
   // context: the decoding orchestrator never takes more.
-  const std::uint32_t rows =
-      certain_rows != 0 ? certain_rows + 1
-      : speculative     ? std::max<std::uint32_t>(std::min({left, verify_rows_, context_ - pos}), 1)
-                        : 1;
+  const std::uint32_t rows = [&]() -> std::uint32_t {
+    if (certain_rows != 0) return certain_rows + 1;
+    if (speculative)
+      return std::max<std::uint32_t>(std::min({left, verify_rows_, context_ - pos}), 1);
+    return 1;
+  }();
   return runner_->slots().ReserveStateThrough(slot, pos + rows);
 }
 

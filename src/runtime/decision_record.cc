@@ -28,7 +28,7 @@ std::unexpected<api::Error> Bad(std::string message, std::string param = "questi
 // Python's json.encoder with ensure_ascii=False: '"', '\\', and the C0
 // controls (\b \f \n \r \t by name, the rest \u00XX).
 void AppendPythonString(std::string_view s, std::string& out) {
-  constexpr char kHex[] = "0123456789abcdef";
+  constexpr std::string_view kHex = "0123456789abcdef";
   out += '"';
   for (const char ch : s) {
     const auto c = static_cast<unsigned char>(ch);
@@ -80,7 +80,7 @@ std::string PythonFloat(double v) {
   if (negative) sci.erase(0, 1);
   const auto e = sci.find('e');
   std::string digits = sci.substr(0, e);
-  digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
+  std::erase(digits, '.');
   const int exponent = std::stoi(sci.substr(e + 1));
   std::string out = negative ? "-" : "";
   if (exponent >= -4 && exponent < 16) {
@@ -255,9 +255,11 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
     spans.span.first = static_cast<std::uint32_t>(schema.size());
     // upstream: None or "" means the question's ID (the parser's
     // prompt/question/text aliases are not upstream's and are not read).
-    std::string instructions = q.instructions_json ? Rendered(*q.instructions_json).value_or(q.id)
-                               : q.instructions && !q.instructions->empty() ? *q.instructions
-                                                                            : q.id;
+    std::string instructions = [&] {
+      if (q.instructions_json) return Rendered(*q.instructions_json).value_or(q.id);
+      if (q.instructions && !q.instructions->empty()) return *q.instructions;
+      return q.id;
+    }();
     append(instructions, schema);
     spans.span.second = static_cast<std::uint32_t>(schema.size());
     append(form.options, schema);
@@ -269,9 +271,9 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
       append(std::format("{}{}{}", form.option, o + 1, form.option_colon), schema);
       const auto first = static_cast<std::uint32_t>(schema.size());
       std::string semantics = "{";
-      if (opts[o].second) {
+      if (const auto& desc = opts[o].second) {
         semantics += "\"description\":";
-        semantics += *opts[o].second;
+        semantics += *desc;
         semantics += ',';
       }
       semantics += "\"option_id\":";
@@ -287,7 +289,9 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
       return Bad(std::format("{}: its instruction tokenizes to nothing", q.id));
     record.spans.push_back(std::move(spans));
   }
-  std::vector<std::int32_t> prefix, suffix, state;
+  std::vector<std::int32_t> prefix;
+  std::vector<std::int32_t> suffix;
+  std::vector<std::int32_t> state;
   append(form.prefix, prefix);
   append(form.suffix, suffix);
   // upstream's _encode_media: after the prefix, each image's placeholder
@@ -297,19 +301,19 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
   if (!image_rows.empty()) {
     if (form.media_begin.empty())
       return Bad("this decision model's record takes no images", "images");
-    std::vector<std::int32_t> begin, end;
+    std::vector<std::int32_t> begin;
+    std::vector<std::int32_t> end;
     append(form.media_begin, begin);
     append(form.media_end, end);
     if (failed) return std::unexpected(std::move(*failed));
-    if (begin.size() != 1)
-      return Bad("the record's image placeholder is not one token", "images");
+    if (begin.size() != 1) return Bad("the record's image placeholder is not one token", "images");
     for (const std::uint32_t rows : image_rows) {
       if (rows == 0) return Bad("an image takes no rows", "images");
       // At most the record's length: bounded before its rows are written.
       if (prefix.size() + begin.size() + end.size() + rows > max_length)
-        return Bad(std::format("an image's {} rows exceed the record's {} tokens", rows,
-                               max_length),
-                   "images");
+        return Bad(
+            std::format("an image's {} rows exceed the record's {} tokens", rows, max_length),
+            "images");
       prefix.insert(prefix.end(), begin.begin(), begin.end());
       record.media_first.push_back(static_cast<std::uint32_t>(prefix.size()));
       record.media_rows.push_back(rows);
@@ -389,17 +393,19 @@ api::SystemOneResult DecisionAnswers(const api::SystemOneRequest& request,
         // confidence.md, as llama.cpp v0.6.0's /v1/systemone reports it):
         // max(0, 1 - sum p_i |i - m| / MAD_unif), m the likeliest level and
         // MAD_unif = (1/n) sum |i - (n - 1)/2|.
-        double mean = 0, spread = 0, uniform_mad = 0;
+        double mean = 0;
+        double spread = 0;
+        double uniform_mad = 0;
         const auto mode = static_cast<double>(top);
         for (std::size_t i = 0; i < n; ++i) {
           const auto level = static_cast<double>(i);
           mean += level * a.probabilities[i];
           spread += a.probabilities[i] * std::abs(level - mode);
-          uniform_mad += std::abs(level - (static_cast<double>(n) - 1.0) / 2.0);
+          uniform_mad += std::abs(level - ((static_cast<double>(n) - 1.0) / 2.0));
         }
         uniform_mad /= static_cast<double>(n);
         a.score_value = mean;
-        a.confidence = uniform_mad > 0 ? std::max(0.0, 1.0 - spread / uniform_mad) : 1.0;
+        a.confidence = uniform_mad > 0 ? std::max(0.0, 1.0 - (spread / uniform_mad)) : 1.0;
         a.legend = request.questions[q].options;
         break;
       }
@@ -421,7 +427,7 @@ std::string DecisionJson(std::string_view model, const api::SystemOneRequest& re
     const auto& q = request.questions[i];
     if (i > 0) out += ',';
     json::AppendQuoted(a.question_id, out);
-    out += ":{\"type\":\"";
+    out += R"(:{"type":")";
     out += TypeName(a.type);
     out += '"';
     const auto probabilities = [&](const std::vector<std::string>& keys) {
@@ -456,7 +462,7 @@ std::string DecisionJson(std::string_view model, const api::SystemOneRequest& re
         break;
       }
       case api::SystemOneQuestionType::kScore: {
-        out += std::format(",\"score\":{},\"confidence\":{}", a.score_value.value_or(0.0),
+        out += std::format(R"(,"score":{},"confidence":{})", a.score_value.value_or(0.0),
                            a.confidence);
         std::vector<std::string> levels;
         out += ",\"legend\":{";
@@ -476,7 +482,7 @@ std::string DecisionJson(std::string_view model, const api::SystemOneRequest& re
     }
     out += '}';
   }
-  out += std::format("}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{}}}}}",
+  out += std::format(R"(}},"usage":{{"input_tokens":{},"output_tokens":{}}}}})",
                      result.usage.prompt_tokens, result.usage.completion_tokens);
   return out;
 }

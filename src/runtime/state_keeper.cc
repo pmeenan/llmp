@@ -143,7 +143,8 @@ std::string VerifyKeptFile(int dir, const std::string& name, const kept::FileId&
     return std::format("{} is not the file its record was made for", name);
   }
   for (std::size_t i = 0; i < hashed.size(); ++i) {
-    if (!hashed[i] || *hashed[i] != digests[i]) {
+    const auto& digest = hashed[i];
+    if (!digest || *digest != digests[i]) {
       return std::format("{} does not hold what its record says (its digests differ)", name);
     }
   }

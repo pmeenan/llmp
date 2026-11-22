@@ -17,6 +17,11 @@ namespace llmp::runtime {
 namespace {
 using engine::support::Error;
 struct ConstructionCharge {
+  ConstructionCharge() = default;
+  ConstructionCharge(const ConstructionCharge&) = delete;
+  ConstructionCharge& operator=(const ConstructionCharge&) = delete;
+  ConstructionCharge(ConstructionCharge&&) = delete;
+  ConstructionCharge& operator=(ConstructionCharge&&) = delete;
   std::shared_ptr<engine::ExecutionMetadataAllowance> allowance;
   std::uint64_t bytes = 0;
   ~ConstructionCharge() { allowance->Release(bytes); }
@@ -246,10 +251,14 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     std::span<const model::Batching> batching, std::uint32_t slots,
     const engine::DecodingMode& mode,
     const std::shared_ptr<engine::ExecutionMetadataAllowance>& allowance,
-    std::function<bool(std::uint64_t)> charge_metadata) {
+    const std::function<bool(std::uint64_t)>& charge_metadata) {
   const bool composed = model_spec.stages.size() > 1;
   const bool history = !composed && mode.history_depth != 0;
-  std::uint64_t verify = composed ? 1 : history ? 1 + std::uint64_t{mode.history_depth} : 0;
+  std::uint64_t verify = [&]() -> std::uint64_t {
+    if (composed) return 1;
+    if (history) return 1 + std::uint64_t{mode.history_depth};
+    return 0;
+  }();
   for (const auto& draft : mode.drafters) {
     if (mode.combine == engine::DecodingMode::Drafters::kCascade)
       verify += draft.max_depth;
@@ -258,15 +267,20 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     if (verify > UINT32_MAX) return Error("serving verify row bound overflows");
   }
   const auto verify_rows = static_cast<std::uint32_t>(verify);
+  const bool mode_ok = [&] {
+    if (composed) {
+      return mode.kind == engine::DecodingMode::Kind::kSpeculative && verify_rows != 0 &&
+             mode.drafters.size() == layouts.size() - 1;
+    }
+    if (history) {
+      return mode.kind == engine::DecodingMode::Kind::kSpeculative && mode.drafters.empty();
+    }
+    return mode.kind == engine::DecodingMode::Kind::kPlain && mode.drafters.empty();
+  }();
   if (model_spec.pipeline != spec::PipelineKind::kLlm || model_spec.stages.empty() ||
       model_spec.stages.size() > std::uint64_t{UINT16_MAX} + 1 ||
       model_spec.stages.size() != layouts.size() || batching.size() != layouts.size() ||
-      slots == 0 || slots > engine::kMaxRequestSlots ||
-      (composed  ? mode.kind != engine::DecodingMode::Kind::kSpeculative || verify_rows == 0 ||
-                       mode.drafters.size() != layouts.size() - 1
-       : history ? mode.kind != engine::DecodingMode::Kind::kSpeculative || !mode.drafters.empty()
-                 : mode.kind != engine::DecodingMode::Kind::kPlain || !mode.drafters.empty()) ||
-      !allowance)
+      slots == 0 || slots > engine::kMaxRequestSlots || !mode_ok || !allowance)
     return Error("a serving domain needs its complete state and owner envelope");
   std::uint64_t bytes = sizeof(DerivedDomain) + sizeof(ConstructionCharge) + 512;
   for (std::size_t i = 0; i < layouts.size(); ++i) {
@@ -288,7 +302,8 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     // Input vectors, canonical domain, the retained shared owner and the
     // maximum temporary moved representation; no graph or tensor payload.
     const auto stage_bytes = sizeof(engine::NumericalStage) + stage.name.size() + 1 +
-                             6 * sizeof(engine::NumericalUse) + 5 * sizeof(engine::NumericalPhase);
+                             (6 * sizeof(engine::NumericalUse)) +
+                             (5 * sizeof(engine::NumericalPhase));
     std::uint64_t copy_bytes = 0;
     if (__builtin_mul_overflow(std::uint64_t{4}, static_cast<std::uint64_t>(stage_bytes),
                                &copy_bytes) ||
@@ -312,7 +327,11 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     if (composed || history) {
       stage.uses.push_back(engine::NumericalUse::kSpeculative);
     }
-    stage.phases.reserve(i == 0 ? (composed || history ? 5 : 3) : 1);
+    const std::size_t phase_reserve = [&]() -> std::size_t {
+      if (i != 0) return 1;
+      return (composed || history) ? 5 : 3;
+    }();
+    stage.phases.reserve(phase_reserve);
     const auto add = [&](planner::Phase phase, std::uint32_t rows) {
       if (batching[i].max_segment_rows != 0) rows = std::min(rows, batching[i].max_segment_rows);
       const auto owners = std::min(slots, batching[i].max_segments);

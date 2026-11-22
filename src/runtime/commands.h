@@ -72,6 +72,7 @@ struct Turn {
 };
 
 // What every serving command shares.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 struct ServingOptions {
   // Decode plainly even where a model has a drafter.
   bool plain = false;
@@ -81,6 +82,9 @@ struct ServingOptions {
   bool diagnostic_mixed_causal = false, diagnostic_mixed_outputs = false;
   // Internal default-off experiment, only with the paid shared service route.
   bool diagnostic_capture_first_verify = false;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   // Internal: a drafter stage's planning policy in place of its mapping's
   // (ComponentBuildOptions::drafter_policy), absent from CLI/TOML/HTTP.
   std::optional<std::string> diagnostic_drafter_policy{};
@@ -104,6 +108,7 @@ struct ServingOptions {
   // wrap (true) or each window in its own (false), in place of its spec's
   // audio.input `wrap`. Absent from CLI/TOML/HTTP.
   std::optional<bool> diagnostic_audio_wrap_clip{};
+  // NOLINTEND(readability-redundant-member-init)
   // Internal prepared-image migration route, absent from CLI/TOML/HTTP. Each
   // owner was paid on this Server's stopped node; legacy defaults are unchanged.
   std::vector<std::shared_ptr<const PreparedImageGeneration>> diagnostic_prepared_images;

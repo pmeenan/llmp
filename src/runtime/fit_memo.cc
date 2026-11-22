@@ -16,14 +16,14 @@
 namespace llmp::runtime {
 
 FitMemo::~FitMemo() {
-  const std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   entries_.clear();
   SettleLocked();
 }
 
 std::optional<FitMemo::Fit> FitMemo::Recall(const Key& key, Clock::duration retention,
                                             Clock::time_point now) {
-  const std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   const auto it = entries_.find(key);
   if (it == entries_.end()) return std::nullopt;
   if (now - it->second.used > retention) {
@@ -37,7 +37,7 @@ std::optional<FitMemo::Fit> FitMemo::Recall(const Key& key, Clock::duration rete
 
 void FitMemo::Remember(const Key& key, Fit fit, Clock::duration retention,
                        const std::shared_ptr<RequestMemory>& pool, Clock::time_point now) {
-  const std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   if (!pool_ && pool) pool_ = pool;
   entries_.insert_or_assign(key, Entry{.fit = fit, .used = now});
   // Entries past the retention swept whenever the memo has doubled since
@@ -53,12 +53,12 @@ void FitMemo::Remember(const Key& key, Fit fit, Clock::duration retention,
 }
 
 std::size_t FitMemo::size() const {
-  const std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return entries_.size();
 }
 
 std::uint64_t FitMemo::charged() const {
-  const std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return charged_;
 }
 

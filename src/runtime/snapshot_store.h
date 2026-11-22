@@ -35,6 +35,7 @@ struct SnapshotControl;
 class StateSnapshot {
  public:
   StateSnapshot() = default;
+  ~StateSnapshot() = default;
   StateSnapshot(StateSnapshot&&) noexcept = default;
   StateSnapshot& operator=(StateSnapshot&&) noexcept = default;
   StateSnapshot(const StateSnapshot&) = delete;

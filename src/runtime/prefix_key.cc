@@ -27,11 +27,10 @@ base::Xxh3Digest ComputeConditioningDigest(const std::vector<ConditioningInput>&
       matching.push_back(&c);
     }
   }
-  std::sort(matching.begin(), matching.end(),
-            [](const ConditioningInput* a, const ConditioningInput* b) {
-              if (a->position != b->position) return a->position < b->position;
-              return a->digest < b->digest;
-            });
+  std::ranges::sort(matching, [](const ConditioningInput* a, const ConditioningInput* b) {
+    if (a->position != b->position) return a->position < b->position;
+    return a->digest < b->digest;
+  });
   base::Xxh3 h;
   h.Update("llmp.prefix.cond.v1");
   const auto cond_count = static_cast<std::uint64_t>(matching.size());
@@ -80,11 +79,10 @@ std::vector<base::Xxh3Digest> ComputePrefixBlockChain(const PrefixDomain& domain
         matching.push_back(&c);
       }
     }
-    std::sort(matching.begin(), matching.end(),
-              [](const ConditioningInput* x, const ConditioningInput* y) {
-                if (x->position != y->position) return x->position < y->position;
-                return x->digest < y->digest;
-              });
+    std::ranges::sort(matching, [](const ConditioningInput* x, const ConditioningInput* y) {
+      if (x->position != y->position) return x->position < y->position;
+      return x->digest < y->digest;
+    });
     const auto cond_count = static_cast<std::uint64_t>(matching.size());
     h.Update(std::as_bytes(std::span(&cond_count, 1)));
     for (const auto* c : matching) {
@@ -128,7 +126,7 @@ PrefixEndpointKey ComputePrefixEndpointKey(const PrefixDomain& domain,
     key.block_index = b;
     key.parent_digest = (b == 0) ? key.domain_digest : block_digests[b - 1];
     key.tail_count = static_cast<std::uint8_t>(r);
-    std::copy_n(tokens.data() + b * kPrefixBlockTokens, r, key.tail_tokens.begin());
+    std::copy_n(tokens.data() + (b * kPrefixBlockTokens), r, key.tail_tokens.begin());
     std::fill(key.tail_tokens.begin() + static_cast<std::ptrdiff_t>(r), key.tail_tokens.end(), 0);
     key.tail_conditioning_digest =
         ComputeConditioningDigest(domain.conditioning, b * kPrefixBlockTokens, r);
@@ -223,7 +221,7 @@ std::optional<PrefixLookupHit> PrefixBucketTable::LookupLongest(
       } else {
         if (entry.key.block_index == b) {
           const std::size_t tail_count = entry.key.tail_count;
-          if (b * kPrefixBlockTokens + tail_count <= prompt_tokens.size()) {
+          if ((b * kPrefixBlockTokens) + tail_count <= prompt_tokens.size()) {
             const auto prompt_tail = prompt_tokens.subspan(b * kPrefixBlockTokens, tail_count);
             if (std::equal(prompt_tail.begin(), prompt_tail.end(), entry.key.tail_tokens.begin())) {
               const auto prompt_tail_cond = ComputeConditioningDigest(
@@ -292,7 +290,7 @@ std::optional<PrefixLookupHit> PrefixBucketTable::FindLongest(
         }
       } else if (entry.key.block_index == b) {
         const std::size_t tail_count = entry.key.tail_count;
-        if (b * kPrefixBlockTokens + tail_count <= prompt_tokens.size()) {
+        if ((b * kPrefixBlockTokens) + tail_count <= prompt_tokens.size()) {
           const auto prompt_tail = prompt_tokens.subspan(b * kPrefixBlockTokens, tail_count);
           if (std::equal(prompt_tail.begin(), prompt_tail.end(), entry.key.tail_tokens.begin())) {
             const auto prompt_tail_cond =
@@ -349,7 +347,7 @@ std::size_t PrefixBucketTable::Size() const noexcept {
 void PrefixBucketTable::Clear() noexcept { buckets_.clear(); }
 
 TransferAcquire SharedPrefixTransfers::Acquire(const base::Xxh3Digest& endpoint_digest) {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   auto it = in_flight_.find(endpoint_digest);
   if (it == in_flight_.end()) {
     const std::uint64_t id = ++next_ticket_id_;
@@ -372,7 +370,7 @@ TransferAcquire SharedPrefixTransfers::Acquire(const base::Xxh3Digest& endpoint_
 
 bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded,
                                      std::optional<std::uint32_t> source_slot) {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   auto it = tickets_.find(ticket_id);
   if (it == tickets_.end() || it->second.completed) {
     return false;
@@ -390,7 +388,7 @@ bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded,
 
 bool SharedPrefixTransfers::Join(std::uint64_t ticket_id,
                                  std::optional<std::uint32_t>* source_slot_out) {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   auto it = tickets_.find(ticket_id);
   if (it == tickets_.end() || it->second.waiters == 0) {
     return false;
@@ -422,7 +420,7 @@ bool SharedPrefixTransfers::Join(std::uint64_t ticket_id,
 }
 
 void SharedPrefixTransfers::ReleaseFollower(std::uint64_t ticket_id) noexcept {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   auto it = tickets_.find(ticket_id);
   if (it == tickets_.end()) {
     return;
@@ -436,17 +434,17 @@ void SharedPrefixTransfers::ReleaseFollower(std::uint64_t ticket_id) noexcept {
 }
 
 std::size_t SharedPrefixTransfers::ActiveTransfers() const noexcept {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return in_flight_.size();
 }
 
 bool SharedPrefixTransfers::HasPendingWaiters() const noexcept {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return !in_flight_.empty() || !tickets_.empty();
 }
 
 std::size_t SharedPrefixTransfers::WaitersOn(std::uint64_t ticket_id) const noexcept {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   auto it = tickets_.find(ticket_id);
   if (it == tickets_.end()) {
     return 0;
@@ -494,7 +492,7 @@ std::expected<std::vector<MessagePrefixBoundary>, std::string> DiscoverMessagePr
         boundaries.push_back(MessagePrefixBoundary{
             .message_count = m,
             .token_count = prefix_tokens.size(),
-            .key = std::move(key),
+            .key = key,
         });
       }
     }

@@ -24,16 +24,23 @@ enum class NumericalPipeline : std::uint8_t { kLlm, kImage, kEncoder };
 // component's declared site joins a record only when the record's scope lists
 // the site's component and role; a record with no scope grants nothing, so a
 // semantic's evidence never transfers to a component or role it does not list.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct NumericalEvidenceScope {
   std::string_view component;
   std::span<const std::string_view> roles{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A product weight's exact dimensions, K (its input width) by N.
 struct NumericalEvidenceShape {
   std::uint64_t k = 0, n = 0;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ComponentNumericalEvidence {
   ir::NumericalChange change;
   std::string_view semantic, report, digest;
@@ -64,6 +71,7 @@ struct ComponentNumericalEvidence {
   // on one of them); empty: any shape of the scoped sites.
   std::span<const NumericalEvidenceShape> weight_shapes{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::span<const ComponentNumericalEvidence> ComponentNumericalEvidenceTable();
 bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t head_dim);

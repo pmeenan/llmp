@@ -101,9 +101,8 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
           } else if (value == "high") {
             detail = chat::ImageDetail::kHigh;
           } else if (value != "auto") {
-            return Bad(
-                std::format("{}.image_url.detail must be \"auto\", \"low\" or \"high\"", where),
-                where + ".image_url.detail");
+            return Bad(std::format(R"({}.image_url.detail must be "auto", "low" or "high")", where),
+                       where + ".image_url.detail");
           }
         }
       } else if (img && img->is_string()) {
@@ -113,7 +112,7 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
         return Bad(std::format("{}.type is {}: this route takes text only", where, Quoted(ptype)),
                    where + ".type", "unsupported_content_type");
       }
-      const std::uint64_t b64_bound = (url_sv.size() * 3) / 4 + 64;
+      const std::uint64_t b64_bound = ((url_sv.size() * 3) / 4) + 64;
       if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
         return std::unexpected(MemoryRefusal(*memory, b64_bound, "image content part"));
       }
@@ -160,18 +159,17 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       }
       {
         const std::string_view fd = data->string();
-        const bool is_uri =
-            fd.size() > 5 && (fd.substr(0, 5) == "data:" || fd.substr(0, 5) == "DATA:");
+        const bool is_uri = fd.size() > 5 && (fd.starts_with("data:") || fd.starts_with("DATA:"));
         const auto comma = fd.find(',');
-        if (is_uri && (comma == std::string_view::npos ||
-                       fd.substr(0, comma).find(";base64") == std::string_view::npos)) {
+        if (is_uri &&
+            (comma == std::string_view::npos || !fd.substr(0, comma).contains(";base64"))) {
           return Bad(where + ".file.file_data must be base64 (a data URI with ;base64)",
                      where + ".file.file_data");
         }
       }
       // The decoded bytes are charged once, the framed text as the string it
       // is (below).
-      const std::uint64_t bound = (data->string().size() * 3) / 4 + 64;
+      const std::uint64_t bound = ((data->string().size() * 3) / 4) + 64;
       if (memory != nullptr && !charge.Add(*memory, bound)) {
         return std::unexpected(MemoryRefusal(*memory, bound, "file content part"));
       }
@@ -226,7 +224,7 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
         return Bad(std::format("{}.type is {}: this route takes text only", where, Quoted(ptype)),
                    where + ".type", "unsupported_content_type");
       }
-      const std::uint64_t b64_bound = (data_sv.size() * 3) / 4 + 64;
+      const std::uint64_t b64_bound = ((data_sv.size() * 3) / 4) + 64;
       if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
         return std::unexpected(MemoryRefusal(*memory, b64_bound, "audio content part"));
       }
@@ -258,7 +256,7 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       if (url_sv.empty()) {
         return Bad(std::format("{}.video_url has no url", where), where + ".video_url");
       }
-      const std::uint64_t b64_bound = (url_sv.size() * 3) / 4 + 64;
+      const std::uint64_t b64_bound = ((url_sv.size() * 3) / 4) + 64;
       if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
         return std::unexpected(MemoryRefusal(*memory, b64_bound, "video content part"));
       }
@@ -402,18 +400,18 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
       if (!v.is_string()) return Bad(where + " must be a string", where);
       if (out.reasoning) return Bad(at + " has both reasoning and reasoning_content", where);
       out.reasoning = std::string(v.string());
-    } else if (assistant && (key == "tool_calls" || key == "function_call")) {
-      // Decode together below, independent of object-member order.
+    } else if (assistant && ((key == "tool_calls" || key == "function_call") ||
+                             (key == "annotations" && v.is_array()) ||
+                             ((key == "refusal" || key == "audio") && v.is_null()))) {
+      // tool_calls/function_call are decoded together below, independent of object-member order.
       continue;
-    } else if (assistant && ((key == "annotations" && v.is_array()) ||
-                             ((key == "refusal" || key == "audio") && v.is_null())))
-      continue;
-    else if (assistant && key == "refusal")
+    } else if (assistant && key == "refusal") {
       return Bad(where + ": send a refusal as content", where);
-    else if (assistant && key == "audio")
+    } else if (assistant && key == "audio") {
       return Bad(where + ": audio is not supported by this route", where);
-    else
+    } else {
       ignored.Add("messages[].", key);
+    }
   }
   if (!assistant && !has_content) return Bad(at + ".content is required", at + ".content");
   if (out.role == Role::kTool) {
@@ -423,8 +421,9 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
           result.text += tp->text;
         }
       }
-    } else if (out.content.text())
+    } else if (out.content.text()) {
       result.text = *out.content.text();
+    }
     if (memory != nullptr && !charge.Add(*memory, sizeof(chat::MessagePart)))
       return std::unexpected(MemoryRefusal(*memory, sizeof(chat::MessagePart), "tool result"));
     std::vector<chat::MessagePart> parts;
@@ -438,7 +437,10 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
     const bool has_legacy = legacy && !legacy->is_null();
     if (has_modern && !modern->is_array())
       return Bad(at + ".tool_calls must be an array", at + ".tool_calls");
-    const std::size_t count = has_modern ? modern->size() : (has_legacy ? 1 : 0);
+    const std::size_t count = [&]() -> std::size_t {
+      if (has_modern) return modern->size();
+      return has_legacy ? 1 : 0;
+    }();
     if (has_legacy && has_modern && count != 1)
       return Bad(at + " has conflicting tool_calls and function_call", at + ".function_call");
     if (!has_content && count == 0) return Bad(at + ".content is required", at + ".content");
@@ -446,8 +448,10 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
     // exactly as explicit null, while validating every call below.
     null_content = null_content || !has_content;
     const auto* old = out.content.parts();
-    const std::size_t text_count =
-        old ? old->size() : (!null_content && out.content.text() ? 1 : 0);
+    const std::size_t text_count = [&]() -> std::size_t {
+      if (old != nullptr) return old->size();
+      return (!null_content && out.content.text()) ? 1 : 0;
+    }();
     const std::uint64_t bytes = (count + text_count) * sizeof(chat::MessagePart);
     if (count && memory != nullptr && !charge.Add(*memory, bytes))
       return std::unexpected(MemoryRefusal(*memory, bytes, "assistant tool calls"));
@@ -464,8 +468,15 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
     for (std::size_t i = 0; i < count; ++i) {
       const auto where =
           has_modern ? std::format("{}.tool_calls[{}]", at, i) : at + ".function_call";
-      auto call =
-          ParseCall(has_modern ? modern->at(i) : *legacy, !has_modern, where, ignored, memory);
+      auto call = [&]() -> std::expected<chat::ToolUsePart, Error> {
+        if (modern && !modern->is_null()) {
+          return ParseCall(modern->at(i), false, where, ignored, memory);
+        }
+        if (legacy) {
+          return ParseCall(*legacy, true, where, ignored, memory);
+        }
+        return Bad("missing function_call", at + ".function_call");
+      }();
       if (!call) return std::unexpected(call.error());
       if (has_legacy && has_modern) {
         auto old_call = ParseCall(*legacy, true, at + ".function_call", ignored, memory);
@@ -476,7 +487,8 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
                                    json::ParseWorkingBytes(old_call->input_json);
         if (memory != nullptr && !comparison.Add(*memory, compare_bytes))
           return std::unexpected(MemoryRefusal(*memory, compare_bytes, "tool call comparison"));
-        auto a = json::Parse(call->input_json), b = json::Parse(old_call->input_json);
+        auto a = json::Parse(call->input_json);
+        auto b = json::Parse(old_call->input_json);
         if (call->name != old_call->name || !a || !b || !SameJson(a->root(), b->root()))
           return Bad(at + " has conflicting tool_calls and function_call", at + ".function_call");
       }
@@ -496,7 +508,8 @@ std::expected<chat::ToolChoice, Error> ParseToolChoice(json::Value v, bool legac
     if (v.string() == "required") return chat::ToolChoice{chat::ToolChoiceKind::kRequired, {}};
   } else if (v.is_object()) {
     if (!legacy) {
-      auto type = v.find("type"), function = v.find("function");
+      auto type = v.find("type");
+      auto function = v.find("function");
       if (!type || !type->is_string() || type->string() != "function" || !function ||
           !function->is_object())
         return Bad("tool_choice must select a function", field);
@@ -531,7 +544,8 @@ std::expected<std::vector<chat::ToolDefinition>, Error> ParseDefinitions(json::V
     const auto where = std::format("{}[{}]", field, i);
     if (!definition.is_object()) return Bad(where + " must be an object", field);
     if (!legacy) {
-      auto type = definition.find("type"), function = definition.find("function");
+      auto type = definition.find("type");
+      auto function = definition.find("function");
       if (!type || !type->is_string() || type->string() != "function" || !function ||
           !function->is_object())
         return Bad(where + " must contain a function definition", field);
@@ -564,8 +578,9 @@ std::expected<std::vector<chat::ToolDefinition>, Error> ParseDefinitions(json::V
       } else if (key == "strict") {
         if (!value.is_bool()) return Bad(where + ".strict must be a boolean", field);
         parsed.strict = value.boolean();
-      } else
+      } else {
         ignored.Add(legacy ? "functions[]." : "tools[].function.", key);
+      }
     }
     out.push_back(std::move(parsed));
   }
@@ -576,21 +591,29 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
                                                                     Ignored& ignored,
                                                                     RequestMemory* memory,
                                                                     MemoryCharge& charge) {
-  auto tools = root.find("tools"), functions = root.find("functions");
-  auto modern_choice = root.find("tool_choice"), legacy_choice = root.find("function_call");
+  auto tools = root.find("tools");
+  auto functions = root.find("functions");
+  auto modern_choice = root.find("tool_choice");
+  auto legacy_choice = root.find("function_call");
   auto parallel = root.find("parallel_tool_calls");
-  const auto present = [](const std::optional<json::Value>& v) { return v && !v->is_null(); };
-  if (!present(tools) && !present(functions) && !present(modern_choice) &&
-      !present(legacy_choice) && !present(parallel))
+  const bool has_tools = tools && !tools->is_null();
+  const bool has_functions = functions && !functions->is_null();
+  const bool has_modern_choice = modern_choice && !modern_choice->is_null();
+  const bool has_legacy_choice = legacy_choice && !legacy_choice->is_null();
+  const bool has_parallel = parallel && !parallel->is_null();
+  if (!has_tools && !has_functions && !has_modern_choice && !has_legacy_choice && !has_parallel)
     return std::shared_ptr<const ToolOptions>();
   std::vector<chat::ToolDefinition> definitions;
-  if (present(tools) || present(functions)) {
-    auto parsed = ParseDefinitions(present(tools) ? *tools : *functions, !present(tools), ignored,
-                                   memory, charge);
+  if (tools && !tools->is_null()) {
+    auto parsed = ParseDefinitions(*tools, false, ignored, memory, charge);
+    if (!parsed) return std::unexpected(parsed.error());
+    definitions = std::move(*parsed);
+  } else if (functions && !functions->is_null()) {
+    auto parsed = ParseDefinitions(*functions, true, ignored, memory, charge);
     if (!parsed) return std::unexpected(parsed.error());
     definitions = std::move(*parsed);
   }
-  if (present(tools) && present(functions)) {
+  if (tools && !tools->is_null() && functions && !functions->is_null()) {
     auto legacy = ParseDefinitions(*functions, true, ignored, memory, charge);
     if (!legacy) return std::unexpected(legacy.error());
     if (definitions.size() != legacy->size())
@@ -614,20 +637,24 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
                          json::ParseWorkingBytes(other->parameters_json);
       if (memory != nullptr && !comparison.Add(*memory, bytes))
         return std::unexpected(MemoryRefusal(*memory, bytes, "tool definition comparison"));
-      auto a = json::Parse(definition.parameters_json), b = json::Parse(other->parameters_json);
+      auto a = json::Parse(definition.parameters_json);
+      auto b = json::Parse(other->parameters_json);
       if (!a || !b || !SameJson(a->root(), b->root()))
         return Bad("tools and functions conflict", "functions");
     }
   }
   chat::ToolChoice choice{
       definitions.empty() ? chat::ToolChoiceKind::kNone : chat::ToolChoiceKind::kAuto, {}};
-  if (present(modern_choice) || present(legacy_choice)) {
-    auto parsed = ParseToolChoice(present(modern_choice) ? *modern_choice : *legacy_choice,
-                                  !present(modern_choice), ignored);
+  if (modern_choice && !modern_choice->is_null()) {
+    auto parsed = ParseToolChoice(*modern_choice, false, ignored);
+    if (!parsed) return std::unexpected(parsed.error());
+    choice = std::move(*parsed);
+  } else if (legacy_choice && !legacy_choice->is_null()) {
+    auto parsed = ParseToolChoice(*legacy_choice, true, ignored);
     if (!parsed) return std::unexpected(parsed.error());
     choice = std::move(*parsed);
   }
-  if (present(modern_choice) && present(legacy_choice)) {
+  if (modern_choice && !modern_choice->is_null() && legacy_choice && !legacy_choice->is_null()) {
     auto parsed = ParseToolChoice(*legacy_choice, true, ignored);
     if (!parsed) return std::unexpected(parsed.error());
     if (choice.kind != parsed->kind || choice.name != parsed->name)
@@ -637,7 +664,7 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
   // required or named choice still needs its definitions).
   if (definitions.empty() && choice.kind == chat::ToolChoiceKind::kAuto)
     choice.kind = chat::ToolChoiceKind::kNone;
-  if (present(parallel) && !parallel->is_bool())
+  if (parallel && !parallel->is_null() && !parallel->is_bool())
     return Bad("parallel_tool_calls must be a boolean", "parallel_tool_calls");
   const auto bound = chat::ToolRequestBytes(definitions);
   if (!bound || *bound > std::numeric_limits<std::uint64_t>::max() - sizeof(ToolOptions) -
@@ -652,11 +679,16 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
                             .max_depth = kMaxJsonDepth,
                             .max_values = *bound,
                             .max_string_bytes = *bound};
-  auto request = chat::ToolRequest::Create(definitions, std::move(choice),
-                                           !present(parallel) || parallel->boolean(), limits);
-  if (!request)
-    return Bad(request.error(),
-               present(tools) ? "tools" : (present(functions) ? "functions" : "tool_choice"));
+  auto request =
+      chat::ToolRequest::Create(definitions, std::move(choice),
+                                !parallel || parallel->is_null() || parallel->boolean(), limits);
+  if (!request) {
+    const char* const param = [&]() -> const char* {
+      if (has_tools) return "tools";
+      return has_functions ? "functions" : "tool_choice";
+    }();
+    return Bad(request.error(), param);
+  }
   return std::make_shared<const ToolOptions>(ToolOptions{std::move(*request), std::move(owned)});
 }
 

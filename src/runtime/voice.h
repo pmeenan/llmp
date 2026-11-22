@@ -64,7 +64,12 @@ inline constexpr std::uint32_t kDefaultReferenceCodebooks = 16;
 // concurrently for different references.
 class SpeakerEncoder {
  public:
+  SpeakerEncoder() = default;
   virtual ~SpeakerEncoder() = default;
+  SpeakerEncoder(const SpeakerEncoder&) = delete;
+  SpeakerEncoder& operator=(const SpeakerEncoder&) = delete;
+  SpeakerEncoder(SpeakerEncoder&&) = delete;
+  SpeakerEncoder& operator=(SpeakerEncoder&&) = delete;
   // What determines its arithmetic (its artifact's digest and version):
   // part of every voice key it computes.
   virtual std::string identity() const = 0;
@@ -78,7 +83,12 @@ class SpeakerEncoder {
 // may be called concurrently for different references.
 class ReferenceCodecEncoder {
  public:
+  ReferenceCodecEncoder() = default;
   virtual ~ReferenceCodecEncoder() = default;
+  ReferenceCodecEncoder(const ReferenceCodecEncoder&) = delete;
+  ReferenceCodecEncoder& operator=(const ReferenceCodecEncoder&) = delete;
+  ReferenceCodecEncoder(ReferenceCodecEncoder&&) = delete;
+  ReferenceCodecEncoder& operator=(ReferenceCodecEncoder&&) = delete;
   virtual std::string identity() const = 0;
   virtual std::uint32_t sample_rate() const = 0;
   virtual std::uint32_t codebooks() const { return kDefaultReferenceCodebooks; }

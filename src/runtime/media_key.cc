@@ -58,7 +58,7 @@ void MediaKeyRegistry::Fill(const base::Sha256Digest& digest, std::span<std::int
   if (out.empty()) return;
   base::Check(out.size() <= UINT32_MAX, "a media span's rows exceed 32 bits");
   const auto rows = static_cast<std::uint32_t>(out.size());
-  std::uint32_t salt;
+  std::uint32_t salt = 0;
   {
     const std::scoped_lock lock(mutex_);
     salt = SaltOf(digest, rows);
@@ -68,7 +68,7 @@ void MediaKeyRegistry::Fill(const base::Sha256Digest& digest, std::span<std::int
 
 std::int32_t MediaKeyRegistry::Key(const base::Sha256Digest& digest, std::uint32_t rows,
                                    std::uint32_t row) {
-  std::uint32_t salt;
+  std::uint32_t salt = 0;
   {
     const std::scoped_lock lock(mutex_);
     salt = SaltOf(digest, rows);

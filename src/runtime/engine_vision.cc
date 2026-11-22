@@ -113,9 +113,13 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
     const auto* name = std::get_if<std::string>(&p->value);
     if (name == nullptr || (*name != "all" && *name != "windowed" && *name != "none"))
       return Error("image.input's span_layers is not all, windowed or none");
-    out.spans = *name == "windowed" ? VisionSpans::kWindowed
-                : *name == "none"   ? VisionSpans::kNone
-                                    : VisionSpans::kAll;
+    if (*name == "windowed") {
+      out.spans = VisionSpans::kWindowed;
+    } else if (*name == "none") {
+      out.spans = VisionSpans::kNone;
+    } else {
+      out.spans = VisionSpans::kAll;
+    }
   }
   if (const spec::Param* p = first.Find("video_frames"); p != nullptr) {
     const auto* n = std::get_if<std::int64_t>(&p->value);
@@ -241,8 +245,8 @@ std::expected<AudioPlan, std::string> PlanAudio(const VisionContract& contract,
     plan.samples = header->frames;
   } else {
     unsigned __int128 product = static_cast<unsigned __int128>(header->frames) * mel.rate;
-    plan.samples =
-        static_cast<std::uint64_t>(product / header->rate + (product % header->rate != 0 ? 1 : 0));
+    plan.samples = static_cast<std::uint64_t>((product / header->rate) +
+                                              (product % header->rate != 0 ? 1 : 0));
   }
   const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
   const auto windows = chat::AudioWindows(plan.samples, mel);
@@ -427,7 +431,8 @@ Status VisionLlm::Setup() {
   // bidirectional: the LLM's layers take one rule for all of them
   // (windowed_spans).
   std::uint32_t most_rows = 0;
-  bool windowed = false, all = false;
+  bool windowed = false;
+  bool all = false;
   for (std::size_t i = 0; i < built.size(); ++i) {
     const auto& contract = built[i].contract;
     for (std::size_t j = 0; j < i; ++j)
@@ -668,7 +673,8 @@ std::vector<catalog::ExtentId> VisionLlm::weights() const {
   const auto typed = encoder_weights();
   out.insert(out.end(), typed.begin(), typed.end());
   std::ranges::sort(out);
-  out.erase(std::unique(out.begin(), out.end()), out.end());
+  const auto [first, last] = std::ranges::unique(out);
+  out.erase(first, last);
   return out;
 }
 std::uint64_t VisionLlm::weight_read_bytes() const {
@@ -914,7 +920,7 @@ std::uint32_t VisionLlm::HalfOf(const VisionContract& contract) const {
 // (which would allocate and register beneath the lease). A dynamic
 // geometry's image of another size is refused under a lease
 // (geometry_refused: its caller ends the lease and encodes it again).
-std::size_t VisionLlm::encode_capacity() const { return 1; }
+std::size_t VisionLlm::encode_capacity() { return 1; }
 
 std::vector<catalog::ExtentId> VisionLlm::encoder_weights() const {
   std::vector<catalog::ExtentId> out;
@@ -925,7 +931,8 @@ std::vector<catalog::ExtentId> VisionLlm::encoder_weights() const {
   }
   if (halves_.size() > 1) {
     std::ranges::sort(out);
-    out.erase(std::unique(out.begin(), out.end()), out.end());
+    const auto [first, last] = std::ranges::unique(out);
+    out.erase(first, last);
   }
   return out;
 }
@@ -1038,7 +1045,7 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     std::vector<float> row_major(output.values.size());
     for (std::uint64_t r = 0; r < rows; ++r)
       for (std::uint64_t c = 0; c < width; ++c)
-        row_major[r * width + c] = output.values[r + rows * c];
+        row_major[(r * width) + c] = output.values[r + (rows * c)];
     out.push_back(std::move(row_major));
     const auto tower = Nanoseconds(std::chrono::steady_clock::now() - tower_start);
     tower_ns_ += tower;

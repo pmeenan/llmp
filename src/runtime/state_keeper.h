@@ -171,6 +171,7 @@ class StateKeeper {
  private:
   struct Job {
     Job() = default;
+    ~Job() = default;
     Job(std::size_t owner, std::uint64_t version, kept::Record value, MemoryCharge charge)
         : model(owner), sequence(version), tokens(std::move(charge)), record(std::move(value)) {}
     Job(const Job&) = delete;

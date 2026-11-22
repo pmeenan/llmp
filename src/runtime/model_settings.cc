@@ -54,8 +54,14 @@ std::unexpected<std::string> Error(std::string what) { return std::unexpected(st
 std::string HeadSizes(std::span<const std::uint32_t> heads) {
   if (heads.empty()) return "none";
   std::string out;
-  for (std::size_t i = 0; i < heads.size(); ++i)
-    out += std::format("{}{}", i == 0 ? "" : i + 1 == heads.size() ? " and " : ", ", heads[i]);
+  for (std::size_t i = 0; i < heads.size(); ++i) {
+    const std::string_view sep = [&]() -> std::string_view {
+      if (i == 0) return "";
+      if (i + 1 == heads.size()) return " and ";
+      return ", ";
+    }();
+    out += std::format("{}{}", sep, heads[i]);
+  }
   return out;
 }
 
@@ -580,7 +586,7 @@ std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelE
     ArtifactFacts pipeline;
     pipeline.composition = true;
     pipeline.pipeline = spec::PipelineKind::kImage;
-    auto composition = artifact::OpenComposition(store / *entry.composition, *entry.composition);
+    auto composition = artifact::OpenComposition(store / *entry.composition, entry.composition);
     if (!composition) return pipeline;
     if (const auto json = composition->spec_json()) {
       auto stored = spec::FromJson(*json);
@@ -686,7 +692,7 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
         Keeps(target, "tokenizer_config.json")) {
       std::array<std::string, 3> text;
       for (std::size_t i = 0;
-           const auto file : {"vocab.json", "merges.txt", "tokenizer_config.json"}) {
+           const auto* const file : {"vocab.json", "merges.txt", "tokenizer_config.json"}) {
         auto meta = target.ReadMetadata(file);
         if (!meta) return Error(std::format("{}: {}", file, meta.error().ToString()));
         text.at(i++) = std::move(*meta);
@@ -728,7 +734,7 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
   }
   assets.chat_template = std::move(*text);
   if (!assets.chat_template) {
-    for (const auto name : {"chat_template.json", "tokenizer_config.json"}) {
+    for (const auto* const name : {"chat_template.json", "tokenizer_config.json"}) {
       auto kept_json = kept(name);
       if (!kept_json) return std::unexpected(kept_json.error());
       if (!*kept_json) continue;
@@ -737,9 +743,9 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
       const auto root = parsed->root();
       const auto value = root.is_object() ? root.find("chat_template") : std::optional(root);
       if (!value) continue;
-      if (value->is_string())
+      if (value->is_string()) {
         assets.chat_template = std::string(value->string());
-      else if (value->is_array()) {
+      } else if (value->is_array()) {
         // Transformers can store several named templates; select its default.
         for (std::size_t i = 0; i < value->size(); ++i) {
           const auto item = value->at(i);
@@ -941,12 +947,17 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       reason = drafter_fp4 ? "explicit: Q8_1 activations for every stage, the drafter's included"
                            : "explicit: FP4 weights' activations at Q8_1";
     } else {
-      reason = !facts.target_fp4_weights ? "the target holds no FP4 weights"
-               : facts.target_mxfp4_weights
-                   ? "the target's MXFP4 weights' activations at MXFP8 (block-scaled MMA) and "
-                     "any NVFP4 weights' at Q8_1, on FP4 tensor cores (D-130, G6a)"
-                   : "the target's NVFP4 weights' activations at Q8_1 (D-130; MXFP8 reaches "
-                     "MXFP4 weights only)";
+      if (!facts.target_fp4_weights) {
+        reason = "the target holds no FP4 weights";
+      } else if (facts.target_mxfp4_weights) {
+        reason =
+            "the target's MXFP4 weights' activations at MXFP8 (block-scaled MMA) and any NVFP4 "
+            "weights' at Q8_1, on FP4 tensor cores (D-130, G6a)";
+      } else {
+        reason =
+            "the target's NVFP4 weights' activations at Q8_1 (D-130; MXFP8 reaches MXFP4 weights "
+            "only)";
+      }
       if (drafter_fp4)
         reason +=
             "; the drafter's at FP4 (W4A4) on FP4 tensor cores, its default (D-130; set \"q8_1\" "
@@ -988,20 +999,28 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   // state layout's real bounds cap any chunk at Setup.
   const bool deep = recipe.deep_context != 0 && context > recipe.deep_context;
   const bool own_rows = recipe.prefill_rows != 0;
-  const std::uint32_t rows = deep       ? recipe.deep_prefill_rows
-                             : own_rows ? recipe.prefill_rows
-                                        : spec::kDefaultServingRecipe.prefill_rows;
-  s.prefill_chunk = Pick<std::uint32_t>(
-      U32(entry.Integer("prefill_chunk")), basis("prefill_chunk"), cal.prefill_chunk, cal.basis, {},
-      {}, rows,
-      own_rows && bounded ? std::format("bounded {} runner envelope; uncalibrated", recipe.family)
-      : deep              ? std::format("measured on a GB10 (above {} tokens: the mask's memory)",
-                                        Grouped(recipe.deep_context))
-      : own_rows
-          ? std::string("measured on a GB10")
-          : std::format("the engine's default, measured on a GB10{}",
-                        bounded ? std::format(" (outside a qualified {} envelope)", recipe.family)
-                                : std::string()));
+  const std::uint32_t rows = [&] {
+    if (deep) return recipe.deep_prefill_rows;
+    if (own_rows) return recipe.prefill_rows;
+    return spec::kDefaultServingRecipe.prefill_rows;
+  }();
+  const std::string prefill_reason = [&] {
+    if (own_rows && bounded) {
+      return std::format("bounded {} runner envelope; uncalibrated", recipe.family);
+    }
+    if (deep) {
+      return std::format("measured on a GB10 (above {} tokens: the mask's memory)",
+                         Grouped(recipe.deep_context));
+    }
+    if (own_rows) {
+      return std::string("measured on a GB10");
+    }
+    return std::format(
+        "the engine's default, measured on a GB10{}",
+        bounded ? std::format(" (outside a qualified {} envelope)", recipe.family) : std::string());
+  }();
+  s.prefill_chunk = Pick<std::uint32_t>(U32(entry.Integer("prefill_chunk")), basis("prefill_chunk"),
+                                        cal.prefill_chunk, cal.basis, {}, {}, rows, prefill_reason);
   s.max_slots = Pick<std::uint32_t>(
       U32(entry.Integer("max_slots")), basis("max_slots"), cal.max_slots, cal.basis, {}, {},
       kDefaultSlots,
@@ -1333,9 +1352,11 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
           "decodes bit for bit (Gemma 3 4B, Gemma 4 26B-A4B and 31B GGUF stores), and this {} {} "
           "store is not",
           arch, facts.container));
-    const std::uint32_t verify_rows = has_drafter                 ? s.draft_rows.value + 1
-                                      : s.history_rows.value != 0 ? s.history_rows.value + 1
-                                                                  : 0U;
+    const std::uint32_t verify_rows = [&]() -> std::uint32_t {
+      if (has_drafter) return s.draft_rows.value + 1;
+      if (s.history_rows.value != 0) return s.history_rows.value + 1;
+      return 0U;
+    }();
     if (verify_rows == 0)
       return Error("exact_verify needs speculation (a drafter or history_rows)");
     if (verify_rows > kExactVerifyRows)

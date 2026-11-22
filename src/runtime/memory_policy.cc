@@ -14,9 +14,11 @@ namespace llmp::runtime {
 MemoryPolicy ChooseMemoryPolicy(const config::MemoryConfig& memory, bool unified) {
   MemoryPolicy policy;
   policy.configured = memory.mode.set;
-  policy.mode = memory.mode.set ? memory.mode.value
-                : unified       ? config::MemoryMode::kDedicated
-                                : config::MemoryMode::kShared;
+  if (memory.mode.set) {
+    policy.mode = memory.mode.value;
+  } else {
+    policy.mode = unified ? config::MemoryMode::kDedicated : config::MemoryMode::kShared;
+  }
   const bool shared = policy.mode == config::MemoryMode::kShared;
   policy.pool = !shared;
   policy.pageable_workspace = shared;

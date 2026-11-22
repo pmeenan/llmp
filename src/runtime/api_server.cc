@@ -131,11 +131,6 @@ bool PeerIsLoopback(const sockaddr_storage& peer) {
 }
 
 }  // namespace server_detail
-using server_detail::PeerIsLoopback;
-using server_detail::Readable;
-using server_detail::Refusal;
-using server_detail::Release;
-using server_detail::RequestId;
 using server_detail::Seconds;
 using server_detail::Stalled;
 using server_detail::Unresponsive;

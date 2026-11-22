@@ -346,7 +346,7 @@ std::vector<TokenReclaimGroup> GroupTokenReclaim(std::span<const std::uint64_t> 
     return groups;
   }
   const auto rounded = [quantum](std::uint64_t bytes) {
-    return bytes / quantum + (bytes % quantum != 0 ? 1U : 0U);
+    return (bytes / quantum) + (bytes % quantum != 0 ? 1U : 0U);
   };
   const std::uint64_t charged = rounded(used);
   for (std::size_t i = 0; i < capacities.size(); ++i) {

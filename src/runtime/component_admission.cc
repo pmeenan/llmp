@@ -188,7 +188,8 @@ std::expected<void, std::string> ReadPlaced(const artifact::Artifact& artifact,
       return std::unexpected("a direct read passes its shard");
     if (auto read = platform::TransferDirectFile(file->get(), at, window, false); !read)
       return std::unexpected(std::format("a direct read failed: errno {}", read.error()));
-    const auto first = std::max(at, begin), last = std::min(at + window.size(), end);
+    const auto first = std::max(at, begin);
+    const auto last = std::min(at + window.size(), end);
     if (auto taken = each(first - begin, std::span(window).subspan(first - at, last - first));
         !taken)
       return taken;
@@ -429,7 +430,9 @@ PreparedDrafterComposition::Make(const artifact::Artifact& target,
     return Refused(checked.error());
   out->numerical_semantic_ = canonical->Digest();
   out->model_ = std::move(*canonical);
-  const auto& drafting = *out->model_.stages.back().drafting;
+  const auto& last_stage = out->model_.stages.back();
+  if (!last_stage.drafting) return Refused("composed drafter stage has no drafting spec");
+  const auto& drafting = *last_stage.drafting;
   if (const auto* block = std::get_if<spec::BlockDraft>(&drafting);
       block && std::cmp_greater_equal(block->fill_token, vocabulary))
     return Refused("block fill token is outside the actual target vocabulary");
@@ -788,11 +791,13 @@ std::expected<base::Sha256Digest, std::string> NumericalDigest(std::string_view 
   if (hex.size() != digest.size() * 2) return Refused("numerical evidence has no SHA-256 identity");
   for (std::size_t i = 0; i < digest.size(); ++i) {
     const auto digit = [](char c) -> int {
-      return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+      if (c >= '0' && c <= '9') return c - '0';
+      return (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : -1;
     };
-    const auto high = digit(hex[2 * i]), low = digit(hex[2 * i + 1]);
+    const auto high = digit(hex[2 * i]);
+    const auto low = digit(hex[(2 * i) + 1]);
     if (high < 0 || low < 0) return Refused("numerical evidence identity is not canonical SHA-256");
-    digest[i] = static_cast<std::uint8_t>(high * 16 + low);
+    digest[i] = static_cast<std::uint8_t>((high * 16) + low);
   }
   return digest;
 }
@@ -819,6 +824,11 @@ base::Sha256Digest ImageCompositionIdentity(const artifact::Composition& composi
 }
 
 struct NumericalPayment {
+  NumericalPayment() = default;
+  NumericalPayment(const NumericalPayment&) = delete;
+  NumericalPayment& operator=(const NumericalPayment&) = delete;
+  NumericalPayment(NumericalPayment&&) = delete;
+  NumericalPayment& operator=(NumericalPayment&&) = delete;
   std::shared_ptr<const kernels::ConstructionFunder> funder;
   std::uint64_t bytes = 0;
   ~NumericalPayment() {
@@ -872,7 +882,8 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
                       e.max_n, e.weight_role, !e.incumbent_recipe, e.evidence, e.arch,
                       e.exact_shape, e.exact_dimensions, e.source, e.semantic);
   });
-  entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+  const auto [first, last] = std::ranges::unique(entries);
+  entries.erase(first, last);
   return planner::NumericalQualifications::Bind(std::move(entries), source, semantic,
                                                 std::move(payment));
 }
@@ -883,7 +894,7 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                  std::span<const artifact::Source> origins,
                  const base::Sha256Digest& admitted_semantic, const spec::Envelope& envelope,
                  std::uint16_t active_stage, const planner::DeviceFacts& device,
-                 std::shared_ptr<const kernels::ConstructionFunder> funder) {
+                 const std::shared_ptr<const kernels::ConstructionFunder>& funder) {
   // Origins bind a grant to the active source; historical approval membership
   // supplies neither permission nor a numerical default.
   if (!OriginsWellFormed(origins) || model.stages.empty() ||
@@ -977,7 +988,8 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                     }
                   }
                   const auto& shape = tensor->format.shape;
-                  std::uint64_t k = 0, n = 0;
+                  std::uint64_t k = 0;
+                  std::uint64_t n = 0;
                   std::uint16_t role = *ordinal;
                   if (anchor == ir::Primitive(ir::Op::kRmsNorm)) {
                     if (shape.rank != 1 || instance.stage.streams == 0 ||
@@ -1148,7 +1160,7 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
 AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition& composition,
                       const ir::Graph& graph, const spec::ModelSpec& stage_spec,
                       std::uint16_t stage, const planner::DeviceFacts& device,
-                      std::shared_ptr<const kernels::ConstructionFunder> funder) {
+                      const std::shared_ptr<const kernels::ConstructionFunder>& funder) {
   if (!OriginsWellFormed(composition.sources()))
     return Refused("image numerical evidence has no valid active source identity");
   return TypedStageNumerics(NumericalPipeline::kImage, ImageCompositionIdentity(composition),
@@ -1159,7 +1171,7 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
 AdmittedTypedNumerics(const base::Sha256Digest& source, const ir::Graph& graph,
                       const spec::ModelSpec& stage_spec, std::uint16_t stage,
                       const planner::DeviceFacts& device,
-                      std::shared_ptr<const kernels::ConstructionFunder> funder) {
+                      const std::shared_ptr<const kernels::ConstructionFunder>& funder) {
   if (source == base::Sha256Digest{})
     return Refused("typed numerical evidence has no active source identity");
   base::Sha256 hash;

@@ -41,9 +41,7 @@ VoiceError Failed(std::string message) {
 }
 
 bool AllFinite(std::span<const float> values) {
-  for (const float v : values)
-    if (!std::isfinite(v)) return false;
-  return true;
+  return std::ranges::all_of(values, [](float v) { return std::isfinite(v); });
 }
 
 std::expected<std::vector<float>, VoiceError> At(const VoiceReference& reference,
@@ -90,19 +88,29 @@ std::optional<VoiceError> RefusalOf(bool speaker, bool codec, const CloningNeeds
 
 api::Error VoiceFailure(const VoiceError& error) {
   const bool server = error.kind == VoiceError::Kind::kFailed;
+  const auto code = [&]() -> std::string {
+    switch (error.kind) {
+      case VoiceError::Kind::kUnsupported:
+        return "unsupported_parameter";
+      case VoiceError::Kind::kMissing:
+        return "invalid_request";
+      case VoiceError::Kind::kInvalid:
+        return "invalid_media";
+      case VoiceError::Kind::kFailed:
+        return {};
+    }
+    return {};
+  }();
   return api::Error{.status = server ? 500 : 400,
                     .type = server ? "server_error" : "invalid_request_error",
                     .message = error.message,
                     .param = server ? std::string{} : error.param,
-                    .code = error.kind == VoiceError::Kind::kUnsupported ? "unsupported_parameter"
-                            : error.kind == VoiceError::Kind::kMissing   ? "invalid_request"
-                            : error.kind == VoiceError::Kind::kInvalid   ? "invalid_media"
-                                                                         : std::string{}};
+                    .code = code};
 }
 
 void VoiceCache::SetEncoders(std::shared_ptr<SpeakerEncoder> speaker,
                              std::shared_ptr<ReferenceCodecEncoder> codec, CloningNeeds needs) {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   speaker_ = std::move(speaker);
   codec_ = std::move(codec);
   needs_ = needs;
@@ -115,7 +123,7 @@ void VoiceCache::SetEncoders(std::shared_ptr<SpeakerEncoder> speaker,
 bool VoiceCache::CanClone(bool with_text) const { return !Refusal(with_text).has_value(); }
 
 std::optional<VoiceError> VoiceCache::Refusal(bool with_text) const {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return RefusalOf(speaker_ != nullptr, codec_ != nullptr, needs_, with_text);
 }
 
@@ -126,7 +134,7 @@ std::expected<std::shared_ptr<const ClonedVoice>, VoiceError> VoiceCache::Resolv
   CloningNeeds needs;
   std::uint64_t generation = 0;
   {
-    std::lock_guard lock(mutex_);
+    const std::scoped_lock lock(mutex_);
     speaker = speaker_;
     codec = codec_;
     needs = needs_;
@@ -173,7 +181,7 @@ std::expected<std::shared_ptr<const ClonedVoice>, VoiceError> VoiceCache::Resolv
   const Key key = hash.Finish();
 
   {
-    std::lock_guard lock(mutex_);
+    const std::scoped_lock lock(mutex_);
     if (generation == generation_) {
       if (auto it = entries_.find(key); it != entries_.end()) {
         recency_.splice(recency_.begin(), recency_, it->second.use);
@@ -223,11 +231,11 @@ std::expected<std::shared_ptr<const ClonedVoice>, VoiceError> VoiceCache::Resolv
   }
   voice->text = std::string(reference.text);
 
-  const std::uint64_t held = sizeof(ClonedVoice) + voice->embedding.capacity() * sizeof(float) +
-                             voice->codes.capacity() * sizeof(std::int32_t) +
+  const std::uint64_t held = sizeof(ClonedVoice) + (voice->embedding.capacity() * sizeof(float)) +
+                             (voice->codes.capacity() * sizeof(std::int32_t)) +
                              voice->text.capacity();
   std::shared_ptr<const ClonedVoice> result = std::move(voice);
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   // Encoders bound since this started computed nothing for the new ones.
   if (generation != generation_) return result;
   if (auto it = entries_.find(key); it != entries_.end()) {
@@ -241,17 +249,17 @@ std::expected<std::shared_ptr<const ClonedVoice>, VoiceError> VoiceCache::Resolv
 }
 
 std::uint64_t VoiceCache::bytes() const {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return bytes_;
 }
 
 std::size_t VoiceCache::size() const {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   return entries_.size();
 }
 
 std::uint64_t VoiceCache::Trim(std::uint64_t keep) {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   std::uint64_t freed = 0;
   while (bytes_ > keep && !recency_.empty()) {
     auto it = entries_.find(recency_.back());
@@ -264,7 +272,7 @@ std::uint64_t VoiceCache::Trim(std::uint64_t keep) {
 }
 
 void VoiceCache::Clear() {
-  std::lock_guard lock(mutex_);
+  const std::scoped_lock lock(mutex_);
   entries_.clear();
   recency_.clear();
   bytes_ = 0;

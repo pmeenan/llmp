@@ -37,7 +37,8 @@ constexpr std::uint64_t kTokenEncoderCandidate = std::uint64_t{1} << 63U;
 
 void Unique(std::vector<catalog::ExtentId>& ids) {
   std::ranges::sort(ids);
-  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  const auto [first, last] = std::ranges::unique(ids);
+  ids.erase(first, last);
 }
 void Append(std::vector<catalog::ExtentId>& ids, const catalog::Closure& closure) {
   for (const auto& [extent, generation] : closure.extents) ids.push_back(extent);
@@ -193,7 +194,7 @@ Status CheckCodeBounds(std::span<const std::byte> bytes, const components::Spati
     std::int32_t code = 0;
     std::memcpy(&code, bytes.data() + at, sizeof(code));
     const auto bound = codes.index_entries[i % codes.codebooks];
-    if (bound != 0 && (code < 0 || static_cast<std::uint64_t>(code) >= bound))
+    if (bound != 0 && (code < 0 || std::cmp_greater_equal(code, bound)))
       return Error(std::format("{}: code {} of codebook {} is outside its codebook ({} entries)",
                                what, code, i % codes.codebooks, bound));
   }
@@ -272,6 +273,11 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
   // the payment charged.
   struct TrimAtEnd {
     const PipelineTypedSource& source;
+    explicit TrimAtEnd(const PipelineTypedSource& s) : source(s) {}
+    TrimAtEnd(const TrimAtEnd&) = delete;
+    TrimAtEnd& operator=(const TrimAtEnd&) = delete;
+    TrimAtEnd(TrimAtEnd&&) = delete;
+    TrimAtEnd& operator=(TrimAtEnd&&) = delete;
     ~TrimAtEnd() {
       if (source.trim) std::ignore = source.trim();
     }
@@ -305,10 +311,11 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     std::vector<components::SpatialOwner> shapes;
     for (std::size_t i = 0; i < n; ++i) {
       if (owners[i].rows == 0) return Error("a typed owner takes no rows");
-      if (owners[i].shape && (!CodesEdge(edge.kind) ||
-                              components::SpatialElements(*owners[i].shape) !=
-                                  std::optional<std::uint64_t>(std::uint64_t{owners[i].rows} *
-                                                               first.stages.front().stream.width)))
+      if (const auto& shape = owners[i].shape;
+          shape && (!CodesEdge(edge.kind) ||
+                    components::SpatialElements(*shape) !=
+                        std::optional<std::uint64_t>(std::uint64_t{owners[i].rows} *
+                                                     first.stages.front().stream.width)))
         return Error("a typed owner's shape is not its rows' (a request or codes edge's)");
       shapes.push_back(
           {static_cast<std::uint8_t>(i),
@@ -317,11 +324,13 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     const bool tap = head && edge.kind == spec::PipelineEdgeKind::kTap;
     // A request edge's input takes its first component's encoding (a
     // codec's I32 codes); a tokens edge's is its tokens.
-    const auto encoding = !head                                          ? format::Encoding::kF32
-                          : edge.kind == spec::PipelineEdgeKind::kTokens ? format::Encoding::kI32
-                          : edge.kind == spec::PipelineEdgeKind::kRequest
-                              ? components::SpatialStageInputEncoding(stage)
-                              : format::Encoding::kF32;
+    const auto encoding = [&] {
+      if (!head) return format::Encoding::kF32;
+      if (edge.kind == spec::PipelineEdgeKind::kTokens) return format::Encoding::kI32;
+      if (edge.kind == spec::PipelineEdgeKind::kRequest)
+        return components::SpatialStageInputEncoding(stage);
+      return format::Encoding::kF32;
+    }();
     const std::array<std::span<const components::BoundTensor>, 1> tables{source->tables[t]};
     auto graph = components::BuildSpatialStep(
         stage, tables, shapes, {source->charge, source->release},
@@ -344,7 +353,7 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
       if (graph->outputs()[i].owner != static_cast<std::uint8_t>(i))
         return Error(std::format("typed stage {}'s ports are not in owner order", t));
       for (std::size_t k = 0; k < per_owner; ++k)
-        if (graph->inputs()[i * per_owner + k].owner != static_cast<std::uint8_t>(i))
+        if (graph->inputs()[(i * per_owner) + k].owner != static_cast<std::uint8_t>(i))
           return Error(std::format("typed stage {}'s ports are not in owner order", t));
     }
     auto& names = held->names.emplace_back();
@@ -378,7 +387,7 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
 // its predecessor's outputs carry), the whole sequence and its finish.
 std::expected<engine::StagedRequest, std::string> TypedRequest(
     const std::shared_ptr<TypedGeometryOwner>& held, std::span<const PipelineOwner> owners,
-    EnginePipelineTyped::Results results) {
+    const EnginePipelineTyped::Results& results) {
   const auto& source = *held->source;
   const auto n = owners.size();
   if (n == 0 || held->graphs.empty() ||
@@ -392,7 +401,7 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
     const auto per_owner = graph.inputs().size() / n;
     for (std::size_t i = 0; i < n; ++i)
       for (std::size_t k = 0; k < per_owner; ++k) {
-        engine::StagedPort port{.format = graph.tensor(graph.inputs()[i * per_owner + k]).format,
+        engine::StagedPort port{.format = graph.tensor(graph.inputs()[(i * per_owner) + k]).format,
                                 .owner = static_cast<std::uint8_t>(i),
                                 .initial = {},
                                 .external = false};
@@ -451,7 +460,7 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
 
 std::expected<engine::StagedGeometry, std::string> TypedGeometry(
     const std::shared_ptr<TypedGeometryOwner>& held, std::span<const PipelineOwner> owners,
-    EnginePipelineTyped::Results results) {
+    const EnginePipelineTyped::Results& results) {
   const auto& source = *held->source;
   const auto n = owners.size();
   const auto last = held->graphs.size() - 1;
@@ -469,11 +478,14 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
     const auto global = held->first_stage + t;  // the stage's index in the source
     program.weights =
         source.weights.empty() ? static_cast<std::uint16_t>(global) : source.weights[global];
-    for (std::uint32_t k = base[t]; k < base[t + 1]; ++k) program.inputs.push_back(k);
-    for (std::size_t i = 0; i < n; ++i)
-      program.outputs.push_back(
-          t == last ? std::nullopt
-                    : std::optional<std::uint32_t>(base[t + 1] + static_cast<std::uint32_t>(i)));
+    for (std::uint32_t k = base[t]; k < base[t + 1]; ++k) program.inputs.emplace_back(k);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (t == last) {
+        program.outputs.emplace_back(std::nullopt);
+      } else {
+        program.outputs.emplace_back(base[t + 1] + static_cast<std::uint32_t>(i));
+      }
+    }
     program.observe_all = t == last;
     program.addresses.weight = [held, t, global](const ir::WeightRef& ref, format::PartRole part) {
       const auto& names = held->names[t];
@@ -487,7 +499,7 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
     program.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
     out.stages.push_back(std::move(program));
   }
-  auto request = TypedRequest(held, owners, std::move(results));
+  auto request = TypedRequest(held, owners, results);
   if (!request) return Error(request.error());
   out.request = std::move(*request);
   return out;
@@ -495,7 +507,7 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
 
 }  // namespace
 
-void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
+void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
                        EnginePipelineTyped& out) {
   // The last geometry's graphs, so a batch of its layout compiles nothing:
   // only its request (ports, staged bytes, finish) is made again.
@@ -508,24 +520,24 @@ void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
     return TypedLayout(owners, *source);
   };
   out.batch_geometry = [source, last](std::span<const PipelineOwner> owners,
-                                      EnginePipelineTyped::Results results)
+                                      const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedGeometry, std::string> {
     if (auto ok = CheckOwnerCodes(*source, owners, last->codes); !ok) return Error(ok.error());
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
-    auto geometry = TypedGeometry(*held, owners, std::move(results));
+    auto geometry = TypedGeometry(*held, owners, results);
     if (geometry) last->held = *held;
     return geometry;
   };
   out.batch_request = [source, last](std::span<const PipelineOwner> owners,
-                                     EnginePipelineTyped::Results results)
+                                     const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedRequest, std::string> {
     if (auto ok = CheckOwnerCodes(*source, owners, last->codes); !ok) return Error(ok.error());
     if (last->held && last->held->layout == TypedLayout(owners, *source))
-      return TypedRequest(last->held, owners, std::move(results));
+      return TypedRequest(last->held, owners, results);
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
-    return TypedRequest(*held, owners, std::move(results));
+    return TypedRequest(*held, owners, results);
   };
 }
 
@@ -762,7 +774,8 @@ std::string EnginePipeline::allocation_report() const {
 // The union of both halves' closures: what a load of the pipeline holds,
 // and what a request on its stream protects.
 Status EnginePipeline::RefreshClosures() {
-  std::vector<catalog::ExtentId> all, request;
+  std::vector<catalog::ExtentId> all;
+  std::vector<catalog::ExtentId> request;
   Append(all, typed_->everything());
   Append(request, typed_->everything());
   if (token_) {
@@ -1025,6 +1038,7 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
         auto zeroed = node_.Job(
             request_closure_,
             [tail, bytes](providers::NativeStream native) {
+              // NOLINTNEXTLINE(performance-no-int-to-ptr)
               return providers::FillAsync(native, reinterpret_cast<void*>(tail), 0,
                                           static_cast<std::size_t>(bytes))
                              .ok()
@@ -1038,7 +1052,7 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
       exports.push_back({.branch = branches[i],
                          .tokens = inputs[i].tokens,
                          .rows = inputs[i].rows,
-                         .port = std::move(*port),
+                         .port = *port,
                          .media = i < media.size() ? std::span<const Llm::PromptMedia>(media[i])
                                                    : std::span<const Llm::PromptMedia>(),
                          .side = inputs[i].side});
@@ -1065,7 +1079,8 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
   const auto finish = [](Llm::GenerationSession* session) {
     if (!session) return;
     if (!session->done()) session->Cancel();
-    (void)session->Finish();
+    if (auto finished = session->Finish(); !finished) {
+    }
     delete session;
   };
   std::vector<std::unique_ptr<Llm::GenerationSession, decltype(finish)>> sessions;
@@ -1359,15 +1374,17 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
   std::vector<FrameOutput> out(n);
   const auto stage_frame = [&] {
     for (std::size_t i = 0; i < n; ++i) {
-      std::memcpy(bytes[0].data() + (i * sizeof(std::int32_t)), &codes[i][0], sizeof(std::int32_t));
+      std::memcpy(bytes[0].data() + (i * sizeof(std::int32_t)), codes[i].data(),
+                  sizeof(std::int32_t));
       for (std::uint32_t g = 0; g + 1 < groups; ++g) {
         const auto row = FrameCodeRow(inputs[i].choice, out[i].frames, g + 1);
-        std::memcpy(bytes[1].data() + ((g * n) + i) * sizeof(row), row.data(), sizeof(row));
+        std::memcpy(bytes[1].data() + (((g * n) + i) * sizeof(row)), row.data(), sizeof(row));
       }
     }
   };
   const auto reached = [&] {
     std::vector<std::uint64_t> frames;
+    frames.reserve(out.size());
     for (const auto& o : out) frames.push_back(o.frames);
     return frames;
   };
@@ -1390,7 +1407,8 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
     std::vector<std::size_t> of;
     for (std::size_t i = 0; i < n; ++i) {
       if (!active[i]) continue;
-      std::vector<std::int32_t> side, token;
+      std::vector<std::int32_t> side;
+      std::vector<std::int32_t> token;
       if (!first) {
         side = rules.row(codes[i], inputs[i].trailing, out[i].frames - 1);
         token = {codes[i][0]};
@@ -1400,7 +1418,8 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
                        : branches[i]->BeginSideStep(token, side, taps[i], false);
       if (!begun) {
         auto finished = FinishPrompts(sessions, Error(begun.error()));
-        (void)node_.EndRequest(stream);
+        if (auto ended = node_.EndRequest(stream); !ended) {
+        }
         return finished;
       }
       sessions.push_back(std::move(*begun));
@@ -1513,7 +1532,7 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
       // the code at channel vocab, its status (0, or 1 + the
       // SamplingError) after it.
       const auto& values = results_->front().values;
-      if (values.size() % chosen_rows != 0 || values.size() / chosen_rows < 3)
+      if (chosen_rows == 0 || values.size() % chosen_rows != 0 || values.size() / chosen_rows < 3)
         return fail("the typed stage returned no codes of a frame");
       const std::size_t vocab = (values.size() / chosen_rows) - 2;
       for (std::size_t i = 0; i < n; ++i) {
@@ -1572,7 +1591,8 @@ std::expected<std::vector<std::vector<float>>, std::string> EnginePipeline::Deco
   if (groups == 0) return Error("a frame has codes");
   if (node_.InRequest(paged().stream())) return Error("a decode opens its own request leases");
   // upstream's Qwen3TTSTokenizerV2Decoder.chunked_decode defaults.
-  constexpr std::uint32_t kChunk = 300, kContext = 25;
+  constexpr std::uint32_t kChunk = 300;
+  constexpr std::uint32_t kContext = 25;
   struct Piece {
     std::size_t request = 0;
     CodecChunk chunk;
@@ -1706,10 +1726,10 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
   for (std::size_t i = 0; i < shapes.size(); ++i) {
     auto fitted = chat::FitSizeOf(shapes[i].width, shapes[i].height, contract.input);
     if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
-    const std::uint64_t each = (std::uint64_t{fitted->width} * fitted->height * 3 +
-                                std::uint64_t{image_rows[i]} * contract.width) *
-                                   sizeof(float) +
-                               sizeof(VisionImage);
+    const std::uint64_t each = (((((std::uint64_t{fitted->width} * fitted->height) * 3) +
+                                  (std::uint64_t{image_rows[i]} * contract.width)) *
+                                 sizeof(float)) +
+                                sizeof(VisionImage));
     if (__builtin_add_overflow(held, each, &held))
       return std::unexpected(
           DecisionFailure(413, "the request's images exceed memory", "invalid_request_error"));
@@ -1752,6 +1772,7 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Dec
     prepared.push_back(std::move(*one));
   }
   std::vector<const Prepared*> views;
+  views.reserve(prepared.size());
   for (const auto& one : prepared) views.push_back(&one);
   return Decide(requests, views, go_on);
 }

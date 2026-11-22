@@ -44,11 +44,10 @@ std::expected<chat::ImageInputSpec, std::string> VisionInputOf(const spec::Stage
   auto height = Int(c, "height", 0, true);
   auto filter_name = Name(c, "filter");
   auto pad_name = Name(c, "pad");
-  if (!width || !height || !filter_name || !pad_name)
-    return std::unexpected(!width         ? width.error()
-                           : !height      ? height.error()
-                           : !filter_name ? filter_name.error()
-                                          : pad_name.error());
+  if (!width) return std::unexpected(width.error());
+  if (!height) return std::unexpected(height.error());
+  if (!filter_name) return std::unexpected(filter_name.error());
+  if (!pad_name) return std::unexpected(pad_name.error());
   auto filter = chat::ResizeFilterNamed(*filter_name);
   auto pad = chat::ResizePadNamed(*pad_name);
   if (!filter) return std::unexpected(filter.error());
@@ -73,7 +72,7 @@ std::expected<chat::ImageInputSpec, std::string> VisionInputOf(const spec::Stage
       (out.width % out.align != 0 || out.height % out.align != 0 ||
        (out.max_pixels != 0 && std::uint64_t{out.width} * out.height > out.max_pixels)))
     return std::unexpected("image.input's first geometry is not one of its dynamic ones");
-  constexpr std::string_view kPad[3] = {"pad_r", "pad_g", "pad_b"};
+  constexpr std::array<std::string_view, 3> kPad = {"pad_r", "pad_g", "pad_b"};
   for (std::size_t i = 0; i < 3; ++i) {
     auto v = Int(c, kPad[i], 0, false);
     if (!v || *v < 0 || *v > 255) return std::unexpected("image.input's pad color is out of range");

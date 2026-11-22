@@ -245,6 +245,7 @@ struct Usage {
   std::uint32_t cached_tokens = 0;  // the prompt's tokens the conversation state already held
   // The response's `llmp` object's members, JSON (D-062's one top-level
   // extension object; P3a-3c's "images": each image's fit). Empty: none.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string llmp{};
 };
 
@@ -481,6 +482,8 @@ class VideoJobStore {
   ~VideoJobStore();
   VideoJobStore(const VideoJobStore&) = delete;
   VideoJobStore& operator=(const VideoJobStore&) = delete;
+  VideoJobStore(VideoJobStore&&) = delete;
+  VideoJobStore& operator=(VideoJobStore&&) = delete;
 
   void set_max_stored_jobs(std::size_t max_jobs);
   std::size_t max_stored_jobs() const noexcept;
@@ -666,6 +669,11 @@ std::expected<void, Error> AppendDocumentParts(std::vector<chat::DocumentPart> p
 // Their charge follows the allocation until its last owner releases it.
 class PromptTokens {
  public:
+  PromptTokens() = default;
+  ~PromptTokens() = default;
+  PromptTokens(const PromptTokens&) = delete;
+  PromptTokens& operator=(const PromptTokens&) = delete;
+  PromptTokens(PromptTokens&&) = delete;
   PromptTokens& operator=(PromptTokens&&) = delete;
   static std::expected<std::shared_ptr<const PromptTokens>, Error> Hold(
       std::vector<std::int32_t> tokens, RequestMemory& memory);
@@ -715,6 +723,9 @@ inline Finish FinishReason(bool text_stopped, bool generation_stopped, std::uint
   return tool_calls != 0 ? Finish::kToolCalls : Finish::kStop;
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct TokenLogprob {
   struct Ranked {
     std::int32_t id = 0;
@@ -734,6 +745,7 @@ struct TokenLogprob {
   std::string raw = {};
   std::size_t text_bytes = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 struct LiteralResult {
   std::string prompt_text;
   std::vector<TokenLogprob> logprobs;
@@ -749,10 +761,12 @@ void AppendLlmp(std::string& json, std::string_view members);
 // numeric/envelope fields. No quoted payload or tool-list copies are built.
 // `logprobs` (T6a-4): the request asked for them, these the content tokens'
 // (an empty list is still `{"content":[]}`); null: `"logprobs":null`.
-std::optional<std::size_t> CompletionJsonBytes(
-    std::string_view id, std::string_view model, std::string_view content,
-    std::optional<std::string_view> reasoning, std::span<const chat::ToolUsePart> calls = {},
-    std::span<const std::string> images = {}, const std::vector<TokenLogprob>* logprobs = nullptr);
+std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,
+                                               std::string_view content,
+                                               std::optional<std::string_view> reasoning,
+                                               std::span<const chat::ToolUsePart> calls = {},
+                                               std::span<const std::string> images = {},
+                                               const std::vector<TokenLogprob>* logprobs = nullptr);
 // The scored tokens as `choices[].logprobs.content` entries (token, logprob,
 // bytes, top_logprobs; the top lists as the rows hold them), comma-joined
 // without the array's brackets, and the bytes that takes at most.
@@ -808,8 +822,12 @@ struct ModelInfo {
   // (runtime/intake_limits.h RenderBytes; 0: unknown): a request whose text
   // is longer is refused before it is queued (D-102).
   std::uint64_t render_bytes = 0;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   std::string display_name = {};
   std::string description = {};
+  // NOLINTEND(readability-redundant-member-init)
   bool image = false;          // true: an image generation pipeline
   bool audio = false;          // true: a chat model that takes audio (P4)
   bool speech = false;         // true: a speech synthesis pipeline
@@ -882,7 +900,7 @@ class OutputText {
   // tokens not yet released with their text, each with its first byte's place.
   std::size_t fed_ = 0;
   struct Placed {
-    std::size_t start;
+    std::size_t start = 0;
     TokenLogprob score;
   };
   std::vector<Placed> placed_;

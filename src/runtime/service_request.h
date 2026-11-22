@@ -85,6 +85,9 @@ struct ChatPrompt {
   bool may_reason = false;  // ChatRenderOptions::may_reason
   std::shared_ptr<ChatTools> tools;
   std::shared_ptr<ChatOutputMemory> output_charge;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   std::vector<chat::ValidatedMediaItem> validated_media = {};
   // The request memory validated_media's decoded audio holds (slice P4b).
   std::shared_ptr<MemoryCharge> media_charge = {};
@@ -103,6 +106,7 @@ struct ChatPrompt {
   // (api::Completion::remember_fits); unset without such images.
   api::RememberFits remember_fits = {};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A vision LLM's request (D-129): `rendered`'s images (validated_media,
 // their rows at media_first) decoded and fitted on the host within

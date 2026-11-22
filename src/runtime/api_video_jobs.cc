@@ -64,15 +64,11 @@ bool IsValidVideoJobId(std::string_view id) {
   if (id.empty() || id.size() > 128) {
     return false;
   }
-  for (const char ch : id) {
+  return std::ranges::all_of(id, [](char ch) {
     const auto c = static_cast<unsigned char>(ch);
-    const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                       c == '_' || c == '-';
-    if (!valid) {
-      return false;
-    }
-  }
-  return true;
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           c == '-';
+  });
 }
 
 std::string FormatVideoJobStatus(const VideoJobStatus& status) {
@@ -192,7 +188,7 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest re
   };
   MemoryCharge meta;
   if (RequestMemory* pool = charge.pool(); pool != nullptr) {
-    const std::uint64_t meta_bytes = sizeof(Entry) + id.capacity() * 2 + status.model.capacity();
+    const std::uint64_t meta_bytes = sizeof(Entry) + (id.capacity() * 2) + status.model.capacity();
     if (!meta.Add(*pool, meta_bytes)) {
       --next_id_;
       return std::unexpected(Error{.status = 503,
@@ -236,7 +232,7 @@ std::shared_ptr<const VideoJobRequest> VideoJobStore::GetJobRequest(std::string_
   if (it == jobs_.end() || !it->second.request) {
     return nullptr;
   }
-  return std::shared_ptr<const VideoJobRequest>(it->second.request, &it->second.request->request);
+  return {it->second.request, &it->second.request->request};
 }
 
 bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,

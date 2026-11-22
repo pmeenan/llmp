@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <utility>
@@ -198,6 +199,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Exchange*> exchanges;
     std::vector<Clock::time_point> starts;
     for (auto* member : members) {
+      if (!member->systemone) continue;
       starts.push_back(member->started.value_or(started));
       streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
       requests.push_back(&*member->systemone);
@@ -206,6 +208,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     auto results = backend_.DecideBatch(requests, exchanges);
     for (std::size_t i = 0; i < members.size(); ++i) {
       auto& member = *members[i];
+      if (!member.systemone) continue;
       const auto result =
           i < results.size()
               ? std::move(results[i])
@@ -256,6 +259,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Exchange*> exchanges;
     std::vector<Clock::time_point> starts;
     for (auto* member : members) {
+      if (!member->image_gen) continue;
       starts.push_back(member->started.value_or(started));
       streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
       requests.push_back(&*member->image_gen);
@@ -264,6 +268,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     auto results = backend_.GenerateImagesBatch(requests, exchanges);
     for (std::size_t i = 0; i < members.size(); ++i) {
       auto& member = *members[i];
+      if (!member.image_gen) continue;
       const auto& member_desc = server_detail::DescribeRoute(member.route);
       auto result =
           i < results.size()
@@ -271,10 +276,13 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
               : std::expected<ImageGenerationResult, Error>(std::unexpected(server_detail::Refusal(
                     500, "the image batch returned no result", "server_error")));
       const int status = result ? 200 : result.error().status;
-      std::string body =
-          result ? (member_desc.is_sd_webui ? FormatSdWebUiResponse(*member.image_gen, *result)
-                                            : FormatImageGenerationResponse(*result))
-                 : ErrorJson(result.error());
+      std::string body;
+      if (result) {
+        body = member_desc.is_sd_webui ? FormatSdWebUiResponse(*member.image_gen, *result)
+                                       : FormatImageGenerationResponse(*result);
+      } else {
+        body = ErrorJson(result.error());
+      }
       Respond(member, status, server_detail::kJson, std::move(body));
       Log(std::format("request {}: {} {} ({}, a batch of {}), {} images, {:.3f} s",
                       member.channel->id, member.image_gen->model, status,
@@ -315,6 +323,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::vector<Exchange*> exchanges;
     std::vector<Clock::time_point> starts;
     for (auto* member : members) {
+      if (!member->audio_speech) continue;
       starts.push_back(member->started.value_or(started));
       streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
       requests.push_back(&*member->audio_speech);
@@ -323,6 +332,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     auto results = backend_.SynthesizeSpeechBatch(requests, exchanges);
     for (std::size_t i = 0; i < members.size(); ++i) {
       auto& member = *members[i];
+      if (!member.audio_speech) continue;
       auto result = i < results.size()
                         ? std::move(results[i])
                         : std::expected<std::vector<std::uint8_t>, Error>(
@@ -377,7 +387,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   if (pending.route == Route::kVideoJob) {
-    const std::int64_t now_s = static_cast<std::int64_t>(std::time(nullptr));
+    const auto now_s = static_cast<std::int64_t>(std::time(nullptr));
     if (!video_jobs_.StartJob(pending.video_job_id, now_s)) {
       {
         const std::scoped_lock lock(mutex_);
@@ -402,7 +412,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     }
     Stream stream(*this, pending, wake_fd, on_wake, started);
     auto result = backend_.GenerateVideo(*job_req, stream);
-    const std::int64_t end_s = static_cast<std::int64_t>(std::time(nullptr));
+    const auto end_s = static_cast<std::int64_t>(std::time(nullptr));
     {
       const std::scoped_lock lock(mutex_);
       blocked_ = false;
@@ -429,11 +439,11 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
   if (pending.route == Route::kChatImage) {
     Stream stream(*this, pending, wake_fd, on_wake, started);
     std::string prompt;
-    for (auto it = pending.request.messages.rbegin(); it != pending.request.messages.rend(); ++it) {
-      if (it->role == Role::kUser) {
-        if (it->content.text().has_value()) {
-          prompt = *it->content.text();
-        } else if (const auto* parts = it->content.parts()) {
+    for (const auto& message : std::views::reverse(pending.request.messages)) {
+      if (message.role == Role::kUser) {
+        if (message.content.text().has_value()) {
+          prompt = *message.content.text();
+        } else if (const auto* parts = message.content.parts()) {
           for (const auto& part : *parts) {
             if (const auto* tp = std::get_if<chat::TextPart>(&part)) {
               prompt += tp->text;
@@ -1039,9 +1049,11 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       fatal = advanced.error().empty() ? "the cooperative backend unit failed" : advanced.error();
     }
     if (advanced) {
-      policy.UnitCompleted(Clock::now(), next->phase == Phase::kSwap ? Policy::Unit::kSwap
-                                         : next->advances_request    ? Policy::Unit::kProgress
-                                                                     : Policy::Unit::kReadiness);
+      const auto unit = [&] {
+        if (next->phase == Phase::kSwap) return Policy::Unit::kSwap;
+        return next->advances_request ? Policy::Unit::kProgress : Policy::Unit::kReadiness;
+      }();
+      policy.UnitCompleted(Clock::now(), unit);
     }
   }
   if (!suspended.empty()) {

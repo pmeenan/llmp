@@ -304,7 +304,7 @@ struct Server::Channel {
     if (!head_sent) {
       PutHead(200, "text/event-stream", std::nullopt);
     }
-    Encoded(encoder.Start(identity(), usage, sink()));
+    Encoded(encoder.Start(identity(), std::move(usage), sink()));
   }
   void PutText(StreamText kind, std::string_view text, std::string_view scores = {}) {
     if (!ended) {
@@ -314,12 +314,20 @@ struct Server::Channel {
   void PutFinish(Finish finish, const Usage& usage, bool include_usage,
                  std::optional<std::string_view> stop_sequence = std::nullopt) {
     if (!ended) {
-      Encoded(encoder.End(identity(),
-                          finish == Finish::kStop           ? StreamStop::kStop
-                          : finish == Finish::kStopSequence ? StreamStop::kStopSequence
-                          : finish == Finish::kToolCalls    ? StreamStop::kToolUse
-                                                            : StreamStop::kLength,
-                          usage, include_usage, sink(), stop_sequence));
+      const auto stop = [&] {
+        switch (finish) {
+          case Finish::kStop:
+            return StreamStop::kStop;
+          case Finish::kStopSequence:
+            return StreamStop::kStopSequence;
+          case Finish::kToolCalls:
+            return StreamStop::kToolUse;
+          case Finish::kLength:
+            return StreamStop::kLength;
+        }
+        return StreamStop::kLength;
+      }();
+      Encoded(encoder.End(identity(), stop, usage, include_usage, sink(), stop_sequence));
     }
     if (!ended) {
       PutEnd();
@@ -396,16 +404,14 @@ struct Server::Connection {
   bool dead = false;
 
   std::size_t wbuf_size() const {
-    return !wbuf.empty()       ? wbuf.size()
-           : !raw_wbuf.empty() ? raw_wbuf.size()
-           : shared_raw_wbuf   ? shared_raw_wbuf->size()
-                               : 0;
+    if (!wbuf.empty()) return wbuf.size();
+    if (!raw_wbuf.empty()) return raw_wbuf.size();
+    return shared_raw_wbuf ? shared_raw_wbuf->size() : 0;
   }
   const char* wbuf_data() const {
-    return !wbuf.empty()       ? wbuf.data()
-           : !raw_wbuf.empty() ? reinterpret_cast<const char*>(raw_wbuf.data())
-           : shared_raw_wbuf   ? reinterpret_cast<const char*>(shared_raw_wbuf->data())
-                               : nullptr;
+    if (!wbuf.empty()) return wbuf.data();
+    if (!raw_wbuf.empty()) return reinterpret_cast<const char*>(raw_wbuf.data());
+    return shared_raw_wbuf ? reinterpret_cast<const char*>(shared_raw_wbuf->data()) : nullptr;
   }
   bool pending_output() const { return woff < wbuf_size(); }
 };
@@ -555,13 +561,15 @@ struct Server::Parse {
       return !parsed && parsed.error().code == "request_memory_busy" && may_wait && memory.grows();
     };
     if (parsed) {
-      const std::uint64_t bytes = video_job             ? RequestBytes(*video_job)
-                                  : audio_transcription ? RequestBytes(*audio_transcription)
-                                  : image_gen           ? RequestBytes(*image_gen)
-                                  : audio_speech        ? RequestBytes(*audio_speech)
-                                  : systemone           ? RequestBytes(*systemone)
-                                  : literal             ? RequestBytes(*literal)
-                                                        : RequestBytes(*parsed);
+      const std::uint64_t bytes = [&] {
+        if (video_job) return RequestBytes(*video_job);
+        if (audio_transcription) return RequestBytes(*audio_transcription);
+        if (image_gen) return RequestBytes(*image_gen);
+        if (audio_speech) return RequestBytes(*audio_speech);
+        if (systemone) return RequestBytes(*systemone);
+        if (literal) return RequestBytes(*literal);
+        return RequestBytes(*parsed);
+      }();
       if (!request_charge.Add(memory, bytes)) {
         parsed = std::unexpected(MemoryRefusal(memory, bytes, "the parsed request"));
         literal.reset();
@@ -666,7 +674,7 @@ class Server::Stream final : public Exchange {
   Floors floors_;
   OutputText text_;
   Usage usage_;
-  std::string reasoning_;  // a non-streaming response's text so far
+  std::string reasoning_;             // a non-streaming response's text so far
   std::vector<TokenLogprob> scores_;  // its content tokens' scores (T6a-4)
   std::uint64_t score_bytes_ = 0;     // what they hold, charged with the text
   std::string content_;

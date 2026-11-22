@@ -79,7 +79,11 @@ struct VisionContract {
   // The text before and after an image's rows (image.input's media_begin
   // and media_end: the reference processor's, e.g. llama.cpp mtmd's), each
   // the text of one of the LLM's control tokens.
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   std::string begin{}, end{};
+  // NOLINTEND(readability-redundant-member-init)
   // The encoder's rows an image (its output's width x height): every
   // image's for a fixed geometry; for a dynamic one (input.align) the most
   // any image takes (its largest geometry's), each image's own given by
@@ -88,6 +92,7 @@ struct VisionContract {
   std::uint32_t width = 0;  // a row's values (its output's channels)
   VisionSpans spans = VisionSpans::kAll;
   // The encoder's stage alone (its shapes: EncoderRowsOf).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::shared_ptr<const spec::ModelSpec> stage{};
   // The encoder's identity: its artifact, its input contract, its output.
   base::Sha256Digest identity{};
@@ -150,6 +155,7 @@ chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::ui
 // clip (its log-mel features: planes [bins, frames, 1], width the bins,
 // height the frames, channels 1).
 struct VisionImage {
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<float> planes{};  // F32 [width * height, channels] (chat::PreprocessImage)
   std::uint32_t pixels = 0;
   std::uint32_t channels = 3;
@@ -194,6 +200,7 @@ struct AudioSpan {
 struct AudioPlan {
   chat::AudioHeader header{};
   std::uint64_t samples = 0;  // at the encoder's rate
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<AudioSpan> spans{};
 };
 std::expected<AudioPlan, std::string> PlanAudio(const VisionContract& contract,
@@ -306,7 +313,7 @@ class VisionLlm final : public Llm {
   std::expected<std::uint32_t, std::string> RowsOf(std::uint32_t width, std::uint32_t height,
                                                    std::uint64_t most = 0) const;
   // The images one encoder invocation takes: one (encode_capacity, .cc).
-  std::size_t encode_capacity() const;
+  static std::size_t encode_capacity();
   // Each image's rows, F32 [rows, width] row-major, in order, one invocation
   // an image: over its own request lease on the stream, or, while the LLM's
   // request is open there (a cohort's), beneath it with the LLM's request
@@ -351,7 +358,7 @@ class VisionLlm final : public Llm {
   // domain, refreshed when a half's geometry changes; the union with the
   // LLM's closure is made again whenever the LLM's changed.
   struct TypedExtent {
-    catalog::ExtentId extent{};
+    catalog::ExtentId extent;
     std::uint64_t generation = 0;
     std::map<catalog::DomainId, base::Bytes> bytes;
   };

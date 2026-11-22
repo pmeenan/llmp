@@ -214,14 +214,14 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   branch.prompt_session_ = session.get();
   if (!ReserveTokens(branch, session->tokens_, session->tokens_charge_, tokens.size())) {
     session->Cancel();
-    (void)session->Finish();
+    std::ignore = session->Finish();
     return Error("native prompt history exceeds the execution budget");
   }
   session->tokens_.assign(tokens.begin(), tokens.end());
   if (!side.empty()) {
     if (!ReserveTokens(branch, session->side_, session->side_charge_, side.size())) {
       session->Cancel();
-      (void)session->Finish();
+      std::ignore = session->Finish();
       return Error("native prompt side rows exceed the execution budget");
     }
     session->side_.assign(side.begin(), side.end());
@@ -262,7 +262,7 @@ void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
   device_first_ = !resume_ && !scoring_ && !hidden_ && model_.device_greedy_ &&
                   !model_.PaddedHead() && options.max_tokens != 0 && !options.keep_logits &&
                   !options.on_logits && !options.tool_sampling &&
-                  !(options.sampling && options.sampling->temperature > 0);
+                  (!options.sampling || !(options.sampling->temperature > 0));
 }
 
 std::expected<std::unique_ptr<Llm::GenerationSession>, std::string>
@@ -290,7 +290,7 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
   Unit unit{.phase = phase_};
   if (phase_ == Phase::kChunk) {
     const auto at = static_cast<std::uint32_t>(branch_.history_.size());
-    std::uint32_t end = static_cast<std::uint32_t>(tokens_.size());
+    auto end = static_cast<std::uint32_t>(tokens_.size());
     if (prefix_checkpoint_pending_) {
       end = prefix_boundary_;
     } else if (checkpoint_pending_) {
@@ -328,9 +328,8 @@ void Llm::PromptSession::NextPhase() {
   const auto at = branch_.history_.size();
   if (scoring_ && !branch_.score_rows_.bytes.empty()) {
     phase_ = Phase::kScores;
-  } else if (prefix_checkpoint_pending_ && at == prefix_boundary_) {
-    phase_ = Phase::kCheckpoint;
-  } else if (checkpoint_pending_ && at == stable_boundary_) {
+  } else if ((prefix_checkpoint_pending_ && at == prefix_boundary_) ||
+             (checkpoint_pending_ && at == stable_boundary_)) {
     phase_ = Phase::kCheckpoint;
   } else if (at < tokens_.size()) {
     phase_ = Phase::kChunk;
@@ -363,7 +362,8 @@ bool Llm::PromptSession::CanJoin(const PromptSession& peer) const {
   if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.drafted_ ||
       hidden_ != peer.hidden_ || hidden_logits_ != peer.hidden_logits_)
     return false;
-  const auto a = NextUnit(), b = peer.NextUnit();
+  const auto a = NextUnit();
+  const auto b = peer.NextUnit();
   return a && b && a->phase == Phase::kChunk && b->phase == Phase::kChunk &&
          model_.CompatiblePrefill(static_cast<std::uint32_t>(branch_.history_.size()), a->rows,
                                   static_cast<std::uint32_t>(peer.branch_.history_.size()), b->rows,
@@ -391,13 +391,17 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
     const auto at = static_cast<std::uint32_t>(peer->tokens_.size()) - remaining;
     // Reuse is a hint until its ordinary unit actually settles. A cache
     // miss may change this geometry; CanJoin checks the resulting chunks.
-    const auto end = next->phase == Phase::kReuse && peer->prefix_checkpoint_pending_ &&
-                             peer->prefix_boundary_ > at
-                         ? peer->prefix_boundary_
-                         : (next->phase == Phase::kReuse && peer->checkpoint_pending_ &&
-                                    peer->stable_boundary_ > at
-                                ? peer->stable_boundary_
-                                : static_cast<std::uint32_t>(peer->tokens_.size()));
+    const auto end = [&] {
+      if (next->phase == Phase::kReuse && peer->prefix_checkpoint_pending_ &&
+          peer->prefix_boundary_ > at) {
+        return peer->prefix_boundary_;
+      }
+      if (next->phase == Phase::kReuse && peer->checkpoint_pending_ &&
+          peer->stable_boundary_ > at) {
+        return peer->stable_boundary_;
+      }
+      return static_cast<std::uint32_t>(peer->tokens_.size());
+    }();
     const auto rows = peer->PlanRows(at, end, peer->model_.max_rows_);
     const bool want_head = at + rows == peer->tokens_.size();
     if (anchor.model_.CompatiblePrefill(static_cast<std::uint32_t>(anchor.branch_.history_.size()),
@@ -409,7 +413,7 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
 
 PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const {
   PrefillHint hint;
-  std::uint32_t boundary = static_cast<std::uint32_t>(tokens_.size());
+  auto boundary = static_cast<std::uint32_t>(tokens_.size());
   if (prefix_checkpoint_pending_) {
     boundary = prefix_boundary_;
   } else if (checkpoint_pending_) {
@@ -555,6 +559,11 @@ Status Llm::RunPromptWave(std::span<PromptSession* const> sessions,
   // The HTTP driver may Finish/Cancel/BeginGeneration only after this returns.
   struct CompletedWave {
     std::span<PromptSession* const> sessions;
+    explicit CompletedWave(std::span<PromptSession* const> s) : sessions(s) {}
+    CompletedWave(const CompletedWave&) = delete;
+    CompletedWave& operator=(const CompletedWave&) = delete;
+    CompletedWave(CompletedWave&&) = delete;
+    CompletedWave& operator=(CompletedWave&&) = delete;
     ~CompletedWave() {
       for (auto* session : sessions) session->advancing_ = false;
     }
@@ -570,7 +579,7 @@ Status Llm::RunPromptWave(std::span<PromptSession* const> sessions,
     for (auto* session : sessions) {
       session->unit_result_ = Error(error);
       session->branch_.needs_clear_ = true;
-      (void)session->Fail(error);
+      std::ignore = session->Fail(error);
     }
   };
   const auto started = Clock::now();
@@ -928,7 +937,7 @@ Status Llm::ScorePrompt(Branch& branch, std::span<const std::int32_t> tokens,
         continue;
       }
       branch.capacity_refused_ = true;
-      (void)session.Fail(std::move(advanced.error()));
+      std::ignore = session.Fail(std::move(advanced.error()));
     }
     break;
   }

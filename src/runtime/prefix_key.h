@@ -157,7 +157,7 @@ class SharedPrefixTransfers {
     bool completed = false;
     bool succeeded = false;
     bool failed = false;
-    std::optional<std::uint32_t> source_slot{};
+    std::optional<std::uint32_t> source_slot;
   };
 
   struct Xxh3DigestHash {

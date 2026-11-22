@@ -221,7 +221,7 @@ std::uint64_t RequestBytes(const ChatRequest& request) {
 std::expected<std::shared_ptr<const PromptTokens>, Error> PromptTokens::Hold(
     std::vector<std::int32_t> tokens, RequestMemory& memory) {
   auto held = std::make_shared<PromptTokens>();
-  const std::uint64_t bytes = sizeof(PromptTokens) + tokens.capacity() * sizeof(std::int32_t);
+  const std::uint64_t bytes = sizeof(PromptTokens) + (tokens.capacity() * sizeof(std::int32_t));
   if (!held->charge_.Add(memory, bytes)) {
     return std::unexpected(MemoryRefusal(memory, bytes, "the prepared prompt tokens"));
   }
@@ -261,7 +261,7 @@ std::uint64_t RequestBytes(const SystemOneRequest& request) {
     for (const std::string& desc : q.option_descriptions) {
       bytes += desc.capacity();
     }
-    if (q.instructions_json) bytes += q.instructions_json->capacity();
+    if (const auto& json = q.instructions_json) bytes += json->capacity();
     bytes += q.option_json.capacity() * sizeof(std::string);
     for (const std::string& text : q.option_json) bytes += text.capacity();
     bytes += q.true_json.capacity() + q.false_json.capacity();

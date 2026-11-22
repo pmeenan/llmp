@@ -49,6 +49,11 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
   }
   struct PromptBoundary {
     std::span<PromptSession* const> sessions;
+    explicit PromptBoundary(std::span<PromptSession* const> s) : sessions(s) {}
+    PromptBoundary(const PromptBoundary&) = delete;
+    PromptBoundary& operator=(const PromptBoundary&) = delete;
+    PromptBoundary(PromptBoundary&&) = delete;
+    PromptBoundary& operator=(PromptBoundary&&) = delete;
     ~PromptBoundary() {
       for (auto* session : sessions) session->advancing_ = false;
     }
@@ -63,13 +68,13 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
       if (session->done()) continue;
       session->unit_result_ = Error(error);
       session->branch_.needs_clear_ = true;
-      (void)session->Fail(error);
+      std::ignore = session->Fail(error);
     }
     for (auto* session : generations) {
       if (session->done() || session->finished_) continue;
-      if (session->prepared_)
-        (void)session->FailStep(error);
-      else {
+      if (session->prepared_) {
+        std::ignore = session->FailStep(error);
+      } else {
         session->ran_ = Error(error);
         session->refusal_.clear();
         session->failed_prefix_valid_ = false;
@@ -81,7 +86,8 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
   // by the canonical complete-batch execution path.
   std::array<PreparedPrefill, kMaxBranches> prompt_storage{};
   std::array<PreparedGeneration, kMaxBranches> generation_storage{};
-  std::size_t pcount = 0, gcount = 0;
+  std::size_t pcount = 0;
+  std::size_t gcount = 0;
   for (std::size_t i = 0; i < prompts.size(); ++i) {
     auto& session = *prompts[i];
     CheckIdleGeneration(session.branch_, &session);
@@ -178,18 +184,18 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
   }
   for (auto& unit : prepared_generations) {
     if (!unit.result)
-      (void)(unit.anchor_processed
-                 ? unit.session->FailAfterAnchor(unit.result.error())
-                 : unit.session->FailStep(unit.result.error(), unit.failed_prefix_valid));
+      std::ignore = (unit.anchor_processed
+                         ? unit.session->FailAfterAnchor(unit.result.error())
+                         : unit.session->FailStep(unit.result.error(), unit.failed_prefix_valid));
     else if (unit.step.forced)
-      (void)unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits));
+      std::ignore = unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits));
     else if (unit.step.speculative)
-      (void)unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
-                                           unit.drafted, unit.filler_kept);
+      std::ignore = unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
+                                                   unit.drafted, unit.filler_kept);
     else if (unit.chosen)
-      (void)unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores));
+      std::ignore = unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores));
     else
-      (void)unit.session->ApplyPlain(std::move(unit.row));
+      std::ignore = unit.session->ApplyPlain(std::move(unit.row));
     if (!GenerationCohortUsable()) {
       fail("mixed causal publication lost its cohort");
       return Error("mixed causal publication lost its cohort");

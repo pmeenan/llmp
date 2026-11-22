@@ -18,7 +18,7 @@ std::expected<std::span<const std::byte>, std::string> CheckedImageNoise(const I
         "image noise buffer needs paid BF16 row/channel bytes of the exact extent");
   for (std::size_t i = 0; i < elements; ++i) {
     std::uint16_t value = 0;
-    std::memcpy(&value, noise.bytes.data() + i * sizeof(value), sizeof(value));
+    std::memcpy(&value, noise.bytes.data() + (i * sizeof(value)), sizeof(value));
     if ((value & 0x7F80U) == 0x7F80U) return std::unexpected("image source noise is not finite");
   }
   return std::span<const std::byte>(noise.bytes.data(), noise.bytes.size());

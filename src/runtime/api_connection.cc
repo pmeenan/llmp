@@ -689,7 +689,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   if (request.path.starts_with("/v1/videos/")) {
     std::string_view rest = std::string_view(request.path).substr(11);
-    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
     if (rest.ends_with("/content")) {
       if (request.method != "GET") {
         Refuse(c, Refusal(405, "use GET"), {"Allow: GET"});
@@ -790,7 +790,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
            parse->body, std::string_view("pdf"),
            [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; })
            .empty() ||
-      parse->body.find("\\u") != std::string::npos;
+      parse->body.contains("\\u");
   // A large body is parsed on the parse thread, so this thread goes on
   // serving every other connection (TakeParsed hands it back); so is one
   // the request memory cannot take now, which waits there for it.
@@ -836,6 +836,8 @@ void Server::ParseLoop(const std::stop_token& stop) {
     ~PulseReset() { base::SetThreadPulse(nullptr); }
     PulseReset(const PulseReset&) = delete;
     PulseReset& operator=(const PulseReset&) = delete;
+    PulseReset(PulseReset&&) = delete;
+    PulseReset& operator=(PulseReset&&) = delete;
   } const scoped_pulse(&parse_pulse);
   // Parses the request memory cannot take now are set aside, so the bodies
   // behind them go on, and tried again only when what may let them fit
@@ -1039,12 +1041,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, parsed.error());
     return;
   }
-  const auto& ignored_names = audio_transcription ? audio_transcription->ignored
-                              : image_gen         ? image_gen->ignored
-                              : audio_speech      ? audio_speech->ignored
-                              : video_job         ? video_job->ignored
-                              : systemone         ? systemone->ignored
-                                                  : parsed->ignored;
+  const auto& ignored_names = [&]() -> const std::vector<std::string>& {
+    if (audio_transcription) return audio_transcription->ignored;
+    if (image_gen) return image_gen->ignored;
+    if (audio_speech) return audio_speech->ignored;
+    if (video_job) return video_job->ignored;
+    if (systemone) return systemone->ignored;
+    return parsed->ignored;
+  }();
   for (const std::string& name :
        ignored_.Record(ignored_names, static_cast<std::int64_t>(std::time(nullptr)))) {
     Log(
@@ -1105,9 +1109,11 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if ((route == Route::kAudioSpeech && !model->speech) ||
       (route == Route::kAudioTranscription && !model->transcription) ||
       (route == Route::kSystemOne && !model->decision)) {
-    const std::string_view kind = route == Route::kAudioSpeech          ? "speech synthesis"
-                                  : route == Route::kAudioTranscription ? "audio transcription"
-                                                                        : "schema decision";
+    const std::string_view kind = [&]() -> std::string_view {
+      if (route == Route::kAudioSpeech) return "speech synthesis";
+      if (route == Route::kAudioTranscription) return "audio transcription";
+      return "schema decision";
+    }();
     Error error = Refusal(400, std::format("The requested model is not a {} pipeline", kind),
                           "invalid_model_type");
     error.param = "model";
@@ -1124,9 +1130,11 @@ void Server::OnParsed(Connection& c, Parse& parse) {
           if ((std::holds_alternative<chat::ImagePart>(p) && !model->vision) ||
               (std::holds_alternative<chat::AudioPart>(p) && !model->audio) ||
               (std::holds_alternative<chat::VideoPart>(p) && !model->vision)) {
-            const std::string_view kind = std::holds_alternative<chat::ImagePart>(p)   ? "image"
-                                          : std::holds_alternative<chat::AudioPart>(p) ? "audio"
-                                                                                       : "video";
+            const std::string_view kind = [&]() -> std::string_view {
+              if (std::holds_alternative<chat::ImagePart>(p)) return "image";
+              if (std::holds_alternative<chat::AudioPart>(p)) return "audio";
+              return "video";
+            }();
             Error error = Refusal(
                 400,
                 std::format("the conversation cannot be rendered: {} content requires a multimodal "
@@ -1159,20 +1167,17 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if ((desc.requires_text_model || systemone) &&
       ((model->render_bytes != 0 && text > model->render_bytes) ||
        (literal && model->context != 0 && literal->token_ids.size() > model->context))) {
+    const std::string_view subject = [&]() -> std::string_view {
+      if (systemone) return "state";
+      return literal ? "prompt" : "messages";
+    }();
     Error error = Refusal(
         400,
         std::format("This model's maximum context length is {} tokens. However, your {} resulted "
                     "in more than {} tokens. Please reduce the length of the {}.",
-                    model->context,
-                    systemone ? "state"
-                    : literal ? "prompt"
-                              : "messages",
-                    model->context,
-                    systemone ? "state"
-                    : literal ? "prompt"
-                              : "messages"),
+                    model->context, subject, model->context, subject),
         "context_length_exceeded");
-    error.param = systemone ? "state" : literal ? "prompt" : "messages";
+    error.param = std::string(subject);
     Refuse(c, error);
     return;
   }

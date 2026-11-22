@@ -32,6 +32,9 @@ struct Mapping;
 
 namespace llmp::runtime {
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 // A source file's receipt: its name, SHA-256 (lower-case hex) and bytes.
 struct SourceReceipt {
   std::string_view name{};
@@ -119,6 +122,7 @@ struct ImageApproval {
   std::string_view spec{};
   std::span<const Approval> components{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::span<const ImageApproval> ImageApprovals();
 

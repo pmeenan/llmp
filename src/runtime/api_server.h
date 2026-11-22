@@ -184,7 +184,10 @@ class Exchange {
     (void)scores;
     return Content(text);
   }
-  virtual bool ToolCall(const chat::ToolUsePart&) { return false; }
+  virtual bool ToolCall(const chat::ToolUsePart& part) {
+    (void)part;
+    return false;
+  }
   virtual bool Stopped() const { return false; }
   // Between steps that produced no text.
   virtual bool Continue() = 0;
@@ -223,6 +226,9 @@ class Yielded {
 using RememberFits = std::function<void(const std::array<std::uint8_t, 32>& reply,
                                         const std::shared_ptr<RequestMemory>& pool)>;
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Completion {
   std::uint32_t completion_tokens = 0;  // generated, a stop token included
   std::uint32_t cached_tokens = 0;      // the prompt's tokens the state already held
@@ -239,6 +245,7 @@ struct Completion {
   // delivered (RememberFits).
   RememberFits remember_fits{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Optional native cooperative execution on the node's one driver. Start
 // creates host-owned request state; Advance performs one declared unit and
@@ -411,6 +418,7 @@ class Backend {
   virtual std::vector<std::expected<SystemOneResult, Error>> DecideBatch(
       std::span<const SystemOneRequest* const> requests, std::span<Exchange* const> exchanges) {
     std::vector<std::expected<SystemOneResult, Error>> out;
+    out.reserve(requests.size());
     for (std::size_t i = 0; i < requests.size(); ++i)
       out.push_back(Decide(*requests[i], *exchanges[i]));
     return out;
@@ -463,6 +471,7 @@ class Backend {
   virtual std::vector<std::expected<std::vector<std::uint8_t>, Error>> SynthesizeSpeechBatch(
       std::span<const AudioSpeechRequest* const> requests, std::span<Exchange* const> exchanges) {
     std::vector<std::expected<std::vector<std::uint8_t>, Error>> out;
+    out.reserve(requests.size());
     for (std::size_t i = 0; i < requests.size(); ++i)
       out.push_back(SynthesizeSpeech(*requests[i], *exchanges[i]));
     return out;

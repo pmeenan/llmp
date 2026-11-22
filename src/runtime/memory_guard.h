@@ -112,8 +112,8 @@ class StartupReaderLoan {
                     const std::shared_ptr<const std::byte>& lifetime)
       : catalog_(&catalog), domain_(domain), extent_(extent), bytes_(bytes), lifetime_(lifetime) {}
   const catalog::Catalog* catalog_ = nullptr;
-  catalog::DomainId domain_{};
-  catalog::ExtentId extent_{};
+  catalog::DomainId domain_;
+  catalog::ExtentId extent_;
   std::uint64_t bytes_ = 0;
   std::weak_ptr<const std::byte> lifetime_;
 };
@@ -149,6 +149,8 @@ class StartupArtifactPayment {
   ~StartupArtifactPayment();
   StartupArtifactPayment(const StartupArtifactPayment&) = delete;
   StartupArtifactPayment& operator=(const StartupArtifactPayment&) = delete;
+  StartupArtifactPayment(StartupArtifactPayment&&) = delete;
+  StartupArtifactPayment& operator=(StartupArtifactPayment&&) = delete;
   std::uint64_t bytes() const { return bytes_; }
   StartupReaderLoan reader_loan() const {
     return reader_ ? StartupReaderLoan(*catalog_, domain_, extent_, bytes_, lifetime_)

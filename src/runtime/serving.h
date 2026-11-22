@@ -127,6 +127,9 @@ struct EncodedText {
   MemoryCharge charge;
   std::vector<std::int32_t> tokens;
   EncodedText() = default;
+  ~EncodedText() = default;
+  EncodedText(const EncodedText&) = delete;
+  EncodedText& operator=(const EncodedText&) = delete;
   EncodedText(EncodedText&&) = default;
   EncodedText& operator=(EncodedText&&) = delete;
 };
@@ -234,6 +237,7 @@ struct SwapParts {
   // Declaration order keeps the payment alive until the owned storage is
   // destroyed. Scheduler work may independently retain the same paid receipt.
   std::shared_ptr<scheduler::EvictionReceipt> receipt_;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   std::unique_ptr<char[]> names_;
 
  public:
@@ -335,9 +339,11 @@ class Served {
   virtual std::string plan_report() const { return {}; }
   // Optional debug records, once per successfully installed paid cache entry.
   // A disabled sink emits nothing. Cached details remain available on demand.
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
   virtual void set_plan_report_sink(kernels::PlanRecordSink /*sink*/) {}
   // Told of every graph its runner records, with the host's memory before
   // it (RE-057); the serving log's.
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
   virtual void set_recording_observer(engine::RecordingObserver /*observer*/) {}
   virtual void ReportPlans(const kernels::PlanRecordSink& /*sink*/) const {}
   // Why a model that batches concurrent requests serves this artifact one
@@ -442,6 +448,7 @@ bool CompleteContinuationRows(std::span<const float> last, const Generation& ref
 
 struct GenerateOptions {
   std::uint32_t max_tokens = 256;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::int32_t> extra_stops = {};  // route-only controls; borrowed through Finish
   bool stop = true;                                // end at the model's stop tokens
   bool keep_logits = false;                        // every token's logits in Generation::logits
@@ -474,6 +481,7 @@ struct GenerateOptions {
   // are these, in order, in place of the model's choices, so a decode's
   // rows (keep_logits) score a known continuation; ordinary steps only (no
   // tool sampling or drafts). Borrowed through Finish.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::span<const std::int32_t> teacher = {};
 };
 
@@ -587,6 +595,7 @@ class Llm : public Served {
   // refuses and every other ignores.
   struct PromptMedia {
     std::uint32_t first = 0, rows = 0;
+    // NOLINTNEXTLINE(readability-redundant-member-init)
     std::span<const float> values{};
     base::Sha256Digest digest{};
     bool bidirectional = true;
@@ -745,9 +754,9 @@ class Llm : public Served {
     // set_capacity_reclaim): the state usable at its completed prefix.
     bool capacity_refused() const { return capacity_refused_; }
     std::uint64_t sampling_scratch_bytes() const {
-      return (scratch_.capacity() + draft_scratch_.capacity()) *
-                 sizeof(execution::SamplingCandidate) +
-             draft_logits_scratch_.capacity() * sizeof(float);
+      return ((scratch_.capacity() + draft_scratch_.capacity()) *
+              sizeof(execution::SamplingCandidate)) +
+             (draft_logits_scratch_.capacity() * sizeof(float));
     }
 
    private:
@@ -818,7 +827,7 @@ class Llm : public Served {
     // every prompt sets it, from the whole prompt, so it covers whatever
     // prefix the prompt reused. Host metadata, paid (rotary_payment_).
     std::vector<engine::RotaryGrid> rotary_;
-    engine::HostPayment rotary_payment_{};
+    engine::HostPayment rotary_payment_;
     void ReleaseRotary() {
       rotary_ = {};
       rotary_payment_ = {};
@@ -1006,6 +1015,7 @@ class Llm : public Served {
     // adopt[i]'s files as its record names them (a stage each), which the
     // start checked: each slot's reopen uses only those (a stage without
     // one starts fresh, and Adopt then refuses the slot).
+    // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<std::vector<kept::FileId>> files{};
   };
   void set_kept(Kept kept);
@@ -1023,7 +1033,7 @@ class Llm : public Served {
   // The record's format version this model writes and reads (kept_record.h
   // kVersion: one spill file a stage). A record of another version is
   // refused and discarded.
-  std::uint32_t KeptVersion() const { return kept::kVersion; }
+  static std::uint32_t KeptVersion() { return kept::kVersion; }
   // What the runner keeps of a slot, for its record's checks at adoption:
   // its regions' bytes in their files and their layouts' bytes (a region a
   // stage).
@@ -1135,8 +1145,8 @@ class Llm : public Served {
   void TakeWaveCosts(const Calibration& measured) {
     if (!wave_mode_) return;
     for (std::size_t w = 0; w < measured.wave_costs.size(); ++w)
-      if (measured.wave_costs[w])
-        wave_mode_->Calibrate(static_cast<std::uint32_t>(w + 1), *measured.wave_costs[w]);
+      if (const auto& cost = measured.wave_costs[w])
+        wave_mode_->Calibrate(static_cast<std::uint32_t>(w + 1), *cost);
   }
   // The reasoning markers as tokens (settings' reasoning_start and
   // reasoning_end: "<think>" and "</think>" where the vocabulary has them).
@@ -1365,12 +1375,12 @@ class Llm : public Served {
     const bool resume_;
     const bool scoring_;
     const std::function<bool(std::int32_t, std::span<const float>)> on_row_;
-    std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores_{};
+    std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores_;
     std::uint32_t device_top_ = 0;  // ScoreOnDevice's top (at least 1), 0: host rows
     bool final_row_ = true;
     // A hidden prompt's selection (prompt rows), port and published rows.
     bool hidden_ = false;
-    std::vector<engine::RowSpan> select_{};
+    std::vector<engine::RowSpan> select_;
     engine::HiddenPort port_{};
     std::uint64_t published_ = 0;
     // A media prompt's injected rows and bidirectional spans (prompt
@@ -1378,16 +1388,16 @@ class Llm : public Served {
     // media keys the history keeps; these the caller's placeholders).
     // Their host metadata, paid before they grow (BeginMediaPrompt); declared
     // first so the vectors are freed before the refund.
-    engine::HostPayment media_payment_{};
-    std::vector<engine::InjectedRows> injected_{};
-    std::vector<engine::RowSpan> media_spans_{};
+    engine::HostPayment media_payment_;
+    std::vector<engine::InjectedRows> injected_;
+    std::vector<engine::RowSpan> media_spans_;
     MemoryCharge step_tokens_charge_;
-    std::vector<std::int32_t> step_tokens_{};
+    std::vector<std::int32_t> step_tokens_;
     // A side prompt's IDs (Branch::BeginSidePrompt), side_heads_ a row,
     // from prompt row side_first_ (a side step's: the history before it
     // has none here).
     MemoryCharge side_charge_;
-    std::vector<std::int32_t> side_{};
+    std::vector<std::int32_t> side_;
     std::uint32_t side_heads_ = 0;
     std::uint32_t side_first_ = 0;
     // A side step's (BeginSideStep): the head and final norm on its last
@@ -1407,8 +1417,8 @@ class Llm : public Served {
     Phase phase_ = Phase::kReuse;
     Status ran_;
     Status unit_result_;
-    std::optional<std::uint32_t> continuation_rows_{};
-    std::optional<bool> continuation_sampling_{};
+    std::optional<std::uint32_t> continuation_rows_;
+    std::optional<bool> continuation_sampling_;
     bool checkpoint_pending_ = false;
     bool prefix_checkpoint_pending_ = false;
     bool complete_ = false;
@@ -1467,6 +1477,7 @@ class Llm : public Served {
       std::uint32_t left = 0;
       bool speculative = false;
       bool need_logits = false;
+      // NOLINTNEXTLINE(readability-redundant-member-init)
       std::span<const std::int32_t> certain{};
       bool forced = false;
       // With need_logits for on_logits alone: the top count its plain step
@@ -1572,7 +1583,7 @@ class Llm : public Served {
   // still run), for the caller to retry or end (GenerationSession::PrepareStep).
   Status RunGenerationWave(std::span<GenerationSession* const> sessions,
                            bool defer_capacity = false);
-  bool supports_generation_waves() const { return true; }
+  static bool supports_generation_waves() { return true; }
   // Immutable live-owner bound after runner setup. Native branch identifiers
   // may be sparse; capacity limits simultaneous owners, not their slot IDs.
   std::size_t generation_wave_capacity() const;
@@ -1673,7 +1684,8 @@ class Llm : public Served {
     // was published.
     std::optional<std::int32_t> chosen;
     // With chosen: its row's scores from the device's record (Step::device_top).
-    std::optional<execution::TokenScores> scores{};
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::optional<execution::TokenScores> scores = {};
   };
   // Greedy output with no caller of its rows, including a policy-selected
   // plain wave whose sessions still apply speculative results, whose tool
@@ -1714,7 +1726,7 @@ class Llm : public Served {
   bool DeviceSampledVerify(const Branch& branch, bool need_logits, std::size_t wave = 0) const;
   // A device sampler record's token (execution::SampleRecord), or its
   // refusal as the host sampler's error.
-  std::expected<std::int32_t, std::string> RecordToken(std::span<const std::byte> record) const;
+  std::expected<std::int32_t, std::string> RecordToken(std::span<const std::byte> bytes) const;
 
  public:
   // Whether this build's plain decode draws a sampled owner's token on the
@@ -1820,7 +1832,8 @@ class Llm : public Served {
     // A scoring chunk scored on the device (PromptSession::DeviceScores):
     // each output row's sampler words, and its records in `scored`.
     bool device_scored = false;
-    std::vector<std::int32_t> sample{};
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::vector<std::int32_t> sample = {};
   };
   Status RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
                                std::span<PreparedGeneration> generations);
@@ -1950,9 +1963,8 @@ class Llm : public Served {
   // `next` is the token in its place.
   bool sampling(const Branch& branch) const;
 
-  std::expected<std::span<const float>, std::string> ConstrainedRow(Branch& branch,
-                                                                    std::span<const float> row,
-                                                                    chat::ToolSampling* constraint);
+  static std::expected<std::span<const float>, std::string> ConstrainedRow(
+      Branch& branch, std::span<const float> row, chat::ToolSampling* constraint);
   // A constrained choice that judges only the row's leading tokens where
   // that is exact (nullopt: mask the whole row). Greedy takes the row's
   // argmax when the constraint allows it; top-k draws from the k best allowed
@@ -1966,8 +1978,8 @@ class Llm : public Served {
   // The k best tokens of `row` the constraint allows, compacted in ID order
   // into the branch's constrained_logits_ (their IDs in lazy_ids_); false
   // when too many leading tokens would have to be judged, or none is allowed.
-  bool LeadingAllowed(Branch& branch, std::span<const float> row, const chat::ToolSampling& mask,
-                      std::size_t k);
+  static bool LeadingAllowed(Branch& branch, std::span<const float> row,
+                             const chat::ToolSampling& mask, std::size_t k);
   std::expected<std::int32_t, std::string> Choose(Branch& branch, std::span<const float> row,
                                                   std::uint64_t position,
                                                   chat::ToolSampling* constraint = nullptr);
@@ -2007,7 +2019,7 @@ class Llm : public Served {
   StartupReaderLoan chat_reader_;
   // One reusable node-lifetime high-water pool, with a separate live asset
   // charge. Payload members below die before their charge returns to the pool.
-  std::shared_ptr<engine::ExecutionMetadataAllowance> chat_startup_{};
+  std::shared_ptr<engine::ExecutionMetadataAllowance> chat_startup_;
   std::unique_ptr<serving_support::Paid> chat_charge_;
   std::unique_ptr<tokenizer::Tokenizer> tokenizer_;
   std::optional<chat::ChatTemplate> template_;
@@ -2023,7 +2035,6 @@ class Llm : public Served {
   CalibrationSamples calibration_samples_;
   CalibrationRecord calibration_record_;
 
- private:
   // Whether a cleared branch's next prompt starts a new conversation (its
   // draft schedule restarts: ResetDecodingFor) or continues this one and is
   // prefilled again from its start: a prompt that extends the branch's
@@ -2081,7 +2092,6 @@ class Llm : public Served {
   bool CapacityRefused(const Branch& branch) const;
   bool ReclaimFor(const Branch& branch);
 
- private:
   std::uint32_t StepTokenBoundFor(const Branch& branch, std::uint32_t left, bool speculative) const;
 
   bool ReserveTokens(Branch& branch, std::vector<std::int32_t>& tokens, MemoryCharge& charge,
@@ -2090,7 +2100,6 @@ class Llm : public Served {
   void PublishTokens(Branch& branch, std::vector<std::int32_t>& tokens, MemoryCharge& charge,
                      std::size_t size);
 
- private:
   RequestMemory local_token_memory_{std::numeric_limits<std::uint64_t>::max()};
   RequestMemory* token_memory_ = &local_token_memory_;
   Branch default_branch_;
@@ -2105,7 +2114,6 @@ class Llm : public Served {
   Status RestoreSpilled(Branch& branch, bool& refused);
   Status Spill(Branch& branch, bool set_aside);
 
- private:
   std::filesystem::path checkpoint_directory_;
   Kept kept_;
   std::string artifact_content_;
@@ -2125,7 +2133,6 @@ class Llm : public Served {
     }
   }
 
- private:
   // One prompt chunk a unit, run as one wave (RunWave): each unit's result
   // its own.
   Status RunPrefill(std::span<PreparedPrefill> prepared);
@@ -2184,9 +2191,9 @@ class Llm : public Served {
   // Declared before the runner, so it outlives it (LlmBuildParts::keep).
   std::shared_ptr<void> keep_;
   std::uint64_t startup_host_bytes_ = 0;
-  std::shared_ptr<engine::ExecutionMetadataAllowance> execution_metadata_{};
+  std::shared_ptr<engine::ExecutionMetadataAllowance> execution_metadata_;
   engine::RunnerOwner runner_;
-  std::optional<base::Sha256Digest> execution_identity_{};
+  std::optional<base::Sha256Digest> execution_identity_;
   std::optional<engine::WaveComposer> composer_;
   std::optional<engine::DecodingOrchestrator> plain_;
   std::optional<engine::DecodingOrchestrator> speculative_;
@@ -2263,7 +2270,7 @@ class Llm : public Served {
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
   std::unique_ptr<execution::DraftCalibrationLog> draft_calibration_;
   struct CloseFile {
-    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+    void operator()(std::FILE* file) const noexcept { (void)std::fclose(file); }
   };
   std::unique_ptr<std::FILE, CloseFile> history_probe_;
   // The probe's own index a slot (uncharged: a diagnostic), its last
@@ -2302,8 +2309,8 @@ class Llm : public Served {
   bool head_rows_ = false;
   std::array<std::optional<HeadRow>, kMaxBranches> read_rows_{};
   Counts counts_;
-  kernels::PlanRecordSink plan_report_sink_{};
-  engine::RecordingObserver recording_observer_{};
+  kernels::PlanRecordSink plan_report_sink_;
+  engine::RecordingObserver recording_observer_;
 };
 
 // Buffer input owns its payment and exact encoded bytes, independently of the
@@ -2316,6 +2323,9 @@ struct ImageNoise {
 };
 // One serial image request. Zero dimensions/steps keep the model settings;
 // absent buffer/path keeps the configured seed input. No count accumulation.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ImageInput {
   std::string_view prompt;
   std::uint32_t width = 0, height = 0, steps = 0;
@@ -2325,6 +2335,7 @@ struct ImageInput {
   // Explicit quality/export observer only. Empty leaves timing unobserved.
   std::filesystem::path output{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // An image pipeline (its serving adapter: engine_image.h).
 class Image : public Served {
@@ -2333,7 +2344,8 @@ class Image : public Served {
   // Called outside the request lease, before activation/execution or after
   // a completed generation. Legacy adapters may retain their
   // registered-request restriction.
-  virtual Status PrepareRequest(const ImageInput&) {
+  virtual Status PrepareRequest(const ImageInput& input) {
+    (void)input;
     return std::unexpected("this image adapter cannot replace its registered request");
   }
   // A batch of images generated as one (slice IMGB): each its own prompt,
@@ -2352,9 +2364,11 @@ class Image : public Served {
   virtual Status FirstOutput(std::string& sha) = 0;
   // The remaining steps and the decoder; the RGBA pixels' SHA-256.
   virtual Status Finish(std::string& sha) = 0;
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
   virtual Status Finish(std::string& sha, std::function<bool()> should_continue) {
     if (should_continue && !should_continue()) {
-      (void)Abandon();
+      if (auto abandoned = Abandon(); !abandoned) {
+      }
       return std::unexpected("cancelled");
     }
     return Finish(sha);
@@ -2394,6 +2408,7 @@ struct IdleStateRates {
   // Whether a spill of so many bytes fits the budget, and what the spilled
   // conversations it deletes then cost (Server::SpillRoomSeconds); unset,
   // any spill within spill_budget fits at no further cost.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<std::optional<double>(const Llm::Branch& branch, std::uint64_t bytes)> spill_room =
       {};
 };
@@ -2455,6 +2470,7 @@ bool RoomFor(std::uint64_t needed, std::optional<std::uint64_t> free,
              const std::function<std::uint64_t(std::uint64_t)>& reclaim);
 
 // The node with the configured models on it.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class Server {
   friend struct ServerTestAccess;
 

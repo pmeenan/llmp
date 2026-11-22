@@ -388,7 +388,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
       }
     } else if (key == "system") {
       if (v.is_string()) {
-        system_texts.push_back(std::string(v.string()));
+        system_texts.emplace_back(v.string());
       } else if (v.is_array()) {
         bool strip_first = false;
         if (v.size() > 0 && v.at(0).is_object()) {
@@ -419,7 +419,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
               ignored.Add("system[].", skey);
             }
           }
-          system_texts.push_back(std::string(text->string()));
+          system_texts.emplace_back(text->string());
         }
       } else if (!v.is_null()) {
         return Bad("system must be a string or an array of text blocks", "system");
@@ -486,7 +486,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 if (!text || !text->is_string()) {
                   return Bad(bat + ".text must be a string", "messages");
                 }
-                parts.push_back(chat::TextPart{.text = std::string(text->string())});
+                parts.emplace_back(chat::TextPart{.text = std::string(text->string())});
               } else if (btype == "tool_use") {
                 auto tid = block.find("id");
                 if (!tid || !tid->is_string() || tid->string().empty()) {
@@ -502,9 +502,9 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 }
                 std::string input_json;
                 AppendJson(*tinput, input_json);
-                parts.push_back(chat::ToolUsePart{.id = std::string(tid->string()),
-                                                  .name = std::string(tname->string()),
-                                                  .input_json = std::move(input_json)});
+                parts.emplace_back(chat::ToolUsePart{.id = std::string(tid->string()),
+                                                     .name = std::string(tname->string()),
+                                                     .input_json = std::move(input_json)});
               } else if (btype == "thinking") {
                 auto thinking = block.find("thinking");
                 if (!thinking || !thinking->is_string()) {
@@ -562,7 +562,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 if (!text || !text->is_string()) {
                   return Bad(bat + ".text must be a string", "messages");
                 }
-                user_text_parts.push_back(chat::TextPart{.text = std::string(text->string())});
+                user_text_parts.emplace_back(chat::TextPart{.text = std::string(text->string())});
               } else if (btype == "image") {
                 auto source = block.find("source");
                 if (!source || !source->is_object()) {
@@ -579,7 +579,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                     smime && smime->is_string() && !smime->string().empty()) {
                   default_mime = std::string(smime->string());
                 }
-                const std::uint64_t b64_bound = (sdata->string().size() * 3) / 4 + 64;
+                const std::uint64_t b64_bound = ((sdata->string().size() * 3) / 4) + 64;
                 if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
                   return std::unexpected(
                       MemoryRefusal(*memory, b64_bound, "user image content block"));
@@ -591,8 +591,8 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 }
                 std::string media_type = std::move(parsed->media_type);
                 parsed = std::expected<chat::ParsedMediaSource, std::string>();
-                user_text_parts.push_back(chat::ImagePart{.media_type = std::move(media_type),
-                                                          .source = std::string(sdata->string())});
+                user_text_parts.emplace_back(chat::ImagePart{
+                    .media_type = std::move(media_type), .source = std::string(sdata->string())});
               } else if (btype == "document") {
                 // DocIn-1: a plain-text document is framed text of this turn
                 // (chat/document_intake.h); PDF and the rest refuse.
@@ -724,7 +724,8 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
         request.enable_thinking = true;
         if (auto budget = v.find("budget_tokens"); budget && !budget->is_null()) {
           const auto bval = budget->int64();
-          if (!budget->is_integer() || !bval || *bval < 1 || *bval > kMaxTokensCeiling) {
+          if (!budget->is_integer() || !bval || *bval < 1 ||
+              std::cmp_greater(*bval, kMaxTokensCeiling)) {
             return Bad("thinking.budget_tokens must be a positive integer", "thinking");
           }
           request.thinking_budget_tokens = static_cast<std::uint32_t>(*bval);
@@ -792,11 +793,9 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
           return Bad(std::format("output_config.{} is not supported", okey), "output_config");
         }
       }
-    } else if (key == "tools" || key == "tool_choice") {
-      // Handled together below
-    } else if (key == "metadata" || key == "cache_control" || key == "service_tier" ||
-               key == "container") {
-      // Recognized advisory fields; ignored
+    } else if (key == "tools" || key == "tool_choice" || key == "metadata" ||
+               key == "cache_control" || key == "service_tier" || key == "container") {
+      // tools/tool_choice are handled together below; the rest are recognized advisory fields.
     } else if (std::ranges::find(kMessagesKnown, key) == kMessagesKnown.end()) {
       ignored.Add({}, key);
     }

@@ -103,11 +103,15 @@ struct ComponentAdmission {
   spec::Source source;
   const Approval* approval = nullptr;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ComponentDrafterAdmission {
   std::optional<spec::ModelSpec> model{};
   spec::Source source;
   const Approval* approval = nullptr;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Immutable structure prepared from admitted sources. The canonical numerical
 // identity precedes vocabulary narrowing; the effective model is pre-KV. A
@@ -241,6 +245,9 @@ std::expected<ImageAdmission, std::string> ReadImageAdmission(
 //     section 4, needs the spatial compiler's borrowed roles: refused until
 //     they exist), and the stage alone (artifact 0, no reads) validated
 //     against its component's tensors (components::ValidateSpec).
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct PipelineAdmission {
   spec::ModelSpec spec{};  // the composition's
   spec::PipelineStages stages{};
@@ -253,6 +260,7 @@ struct PipelineAdmission {
   std::vector<spec::ModelSpec> typed{};
   std::vector<std::uint32_t> typed_components{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
     const artifact::Composition& composition,
     std::span<const artifact::Artifact* const> components);
@@ -268,7 +276,7 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                  std::span<const artifact::Source> origins,
                  const base::Sha256Digest& admitted_semantic, const spec::Envelope& envelope,
                  std::uint16_t active_stage, const planner::DeviceFacts& device,
-                 std::shared_ptr<const kernels::ConstructionFunder> funder);
+                 const std::shared_ptr<const kernels::ConstructionFunder>& funder);
 // Serving boundary: declared owners supply the authoritative device facts and
 // existing construction payer. Mutable token fields cannot replace either.
 std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>
@@ -283,7 +291,7 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
 AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition& composition,
                       const ir::Graph& graph, const spec::ModelSpec& stage_spec,
                       std::uint16_t stage, const planner::DeviceFacts& device,
-                      std::shared_ptr<const kernels::ConstructionFunder> funder);
+                      const std::shared_ptr<const kernels::ConstructionFunder>& funder);
 // The same join for a typed stage compiled alone from its own artifact (a
 // vision or audio encoder tower): `source` is that stage's source identity
 // (the typed build's plan key), `stage_spec` the stage alone as its kImage
@@ -292,7 +300,7 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
 AdmittedTypedNumerics(const base::Sha256Digest& source, const ir::Graph& graph,
                       const spec::ModelSpec& stage_spec, std::uint16_t stage,
                       const planner::DeviceFacts& device,
-                      std::shared_ptr<const kernels::ConstructionFunder> funder);
+                      const std::shared_ptr<const kernels::ConstructionFunder>& funder);
 // The approval's planning policy rule for an envelope (its mapping's first
 // rule whose gate, by the approval's gates, and envelope hold; null: none).
 std::expected<const spec::PolicyRule*, std::string> ApprovedRule(const Approval& approval,

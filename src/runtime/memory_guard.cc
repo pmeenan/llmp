@@ -77,26 +77,26 @@ std::expected<std::uint64_t, std::string> StartupBootstrapBytes(std::uint64_t al
   // The entry term includes the complete rejected-input growth inventory;
   // strings copied into it are separately bounded by the document bytes.
   constexpr std::uint64_t documents = a::kMaxManifestBytes + a::kMaxIndexBytes + a::kMaxSpecBytes;
-  constexpr std::uint64_t artifact_open = 3 * canonical + 8 * documents + 4096 * a::kMaxEntries +
-                                          3 * (a::kMaxShardHeader + a::kFileAlignment) +
-                                          1536 * a::kMaxDirectoryEntries;
+  constexpr std::uint64_t artifact_open =
+      (3 * canonical) + (8 * documents) + (4096 * a::kMaxEntries) +
+      (3 * (a::kMaxShardHeader + a::kFileAlignment)) + (1536 * a::kMaxDirectoryEntries);
   constexpr base::json::Limits json;
   // General JSON node/kid/pending (20/value), duplicate-key string_view
   // scratch (16/value), copied text, input and bounded metadata source views.
   constexpr std::uint64_t metadata =
-      36 * json.max_values + 4 * a::kMaxMetadataTotal + json.max_string_bytes;
+      (36 * json.max_values) + (4 * a::kMaxMetadataTotal) + json.max_string_bytes;
   // One fact pass may have both opened artifacts. Retained artifact/spec/source
   // owners transfer to their own StartupArtifactPayment before the next pass.
   // Settings retained for all
   // aliases are paid independently of transient parser reuse (including names,
   // calibration fields and their canonical/digest scratch).
-  constexpr std::uint64_t fixed = 2 * artifact_open + 2 * metadata;
+  constexpr std::uint64_t fixed = (2 * artifact_open) + (2 * metadata);
   // Retained settings/calibration, their copies and formatting, and the pending
   // alias/shared-owner vector allocated before each artifact-specific payment.
   // Parser scratch is in metadata; configured strings are paid separately.
   constexpr std::uint64_t per_alias =
-      16 * (kMaxCalibrationBytes + sizeof(ModelSettings) + sizeof(Calibration)) +
-      4 * (sizeof(OpenedModelArtifacts) + sizeof(std::shared_ptr<OpenedModelArtifacts>) + 64);
+      (16 * (kMaxCalibrationBytes + sizeof(ModelSettings) + sizeof(Calibration))) +
+      (4 * (sizeof(OpenedModelArtifacts) + sizeof(std::shared_ptr<OpenedModelArtifacts>) + 64));
   constexpr std::uint64_t alignment = a::kChunkBytes;
   // The loan is one workspace that startup's phases take in turn, on the
   // serialized construction owner: the fact passes (every alias's artifacts
@@ -109,7 +109,8 @@ std::expected<std::uint64_t, std::string> StartupBootstrapBytes(std::uint64_t al
   // throughout (settings, configured text) is beside either.
   auto chat = ChatReaderBytes();
   if (!chat) return std::unexpected(chat.error());
-  std::uint64_t bytes = 0, configured = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t configured = 0;
   if (aliases == 0 || __builtin_mul_overflow(configuration_bytes, std::uint64_t{16}, &configured) ||
       __builtin_mul_overflow(aliases, per_alias, &bytes) ||
       __builtin_add_overflow(bytes, configured, &bytes) ||
@@ -129,7 +130,7 @@ std::expected<std::uint64_t, std::string> ChatReaderBytes() {
   // Input, parsed text and copied token/merge/regex/template strings coexist;
   // config can be parsed while the tokenizer source and spec remain live.
   constexpr std::uint64_t json_work = (36 + 256) * json.max_values;
-  constexpr std::uint64_t text = 16 * input + 4 * json.max_string_bytes;
+  constexpr std::uint64_t text = (16 * input) + (4 * json.max_string_bytes);
   // HF config may resize a sparse ID up to kMaxVocabulary before rejecting it.
   // SentencePiece vector growth and HF config's sorted text->ID index coexist
   // with strings, kinds, scores and five bit vectors: 3x old/new capacities.
@@ -142,7 +143,7 @@ std::expected<std::uint64_t, std::string> ChatReaderBytes() {
   // converted views and token/merge owners coexist, including rejected inputs.
   constexpr std::uint64_t arrays =
       3 * std::min<std::uint64_t>(tokenizer::kMaxGgufArray, input / 8) *
-      (sizeof(std::string_view) + 2 * sizeof(std::string) + sizeof(float) + 2);
+      (sizeof(std::string_view) + (2 * sizeof(std::string)) + sizeof(float) + 2);
   constexpr std::uint64_t keys = 3 * tokenizer::kMaxGgufKeys * (sizeof(base::gguf::KeyValue) + 128);
   std::uint64_t bytes = 4096;
   for (const auto term : {json_work, text, vocabulary, arrays, keys})

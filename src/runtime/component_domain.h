@@ -30,7 +30,7 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     std::span<const model::Batching> batching, std::uint32_t slots,
     const engine::DecodingMode& mode,
     const std::shared_ptr<engine::ExecutionMetadataAllowance>& allowance,
-    std::function<bool(std::uint64_t)> charge = {});
+    const std::function<bool(std::uint64_t)>& charge = {});
 
 // Setup measures the real scalar/joined scheduling frontiers. An explicit
 // diagnostic supplies its own additional shapes within its explicit domain;

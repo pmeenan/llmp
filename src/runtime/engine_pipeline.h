@@ -67,6 +67,9 @@ namespace llmp::runtime {
 // One request of a composite pipeline.
 struct VisionImage;
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct PipelineInput {
   std::vector<std::int32_t> tokens{};  // the token stage's prompt (none for video)
   // The prompt's side row IDs, each row's together (a token stage whose
@@ -292,7 +295,8 @@ struct PipelineTypedSource {
 // every typed stage's own index).
 inline constexpr std::uint16_t kLentStage = 0x4000;
 // The typed build's layout, request and geometry over `source`.
-void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source, EnginePipelineTyped& out);
+void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
+                       EnginePipelineTyped& out);
 
 // The token stage's half of a tap edge (the I2/I4 port contract): each
 // request's prompt run as a prefill-only hidden program on its branch, the
@@ -337,6 +341,7 @@ struct EnginePipelineParts {
   // keeps none): its waveform's rate (EngineSpeech).
   std::string codec_config{};
 };
+// NOLINTEND(readability-redundant-member-init)
 using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
 
 // The generic runner: Served for every composite kind. llm() is false: the
@@ -515,7 +520,7 @@ class EnginePipeline : public Served {
   std::uint32_t per_owner_ = 1;  // the installed first stage's ports an owner
   bool bound_ = false;
   FrameCounters frame_counters_{};
-  FrameHook frame_hook_{};
+  FrameHook frame_hook_;
 };
 
 // The thin per-kind adapters. Each only names its kind: the stage graph,
@@ -542,8 +547,12 @@ class EngineDecision final : public EnginePipeline {
     // Its images fitted on the host (slice P1c; the record's media rows'
     // order), and what they and their encoded rows hold of the request
     // memory until the batch ends.
+    // NOLINTBEGIN(readability-redundant-member-init)
+    // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers
+    // in includers.
     std::vector<std::shared_ptr<const VisionImage>> images{};
     std::shared_ptr<const MemoryCharge> charge{};  // shared by its copies
+    // NOLINTEND(readability-redundant-member-init)
   };
   // A request with images needs a token stage with an encoder (`encoder =`
   // on the composition's entry): each image's rows from its header first

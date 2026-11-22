@@ -49,7 +49,8 @@ std::expected<void, std::string> ApplyServiceDiagnostics(
     std::optional<std::string_view> node_cap,
     std::optional<std::string_view> capture_first_verify) {
   if (!startup_bytes && !node_cap && !capture_first_verify) return {};
-  std::uint64_t bytes = 0, cap = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t cap = 0;
   constexpr std::uint64_t extent = std::uint64_t{2} << 20U;
   const bool automatic = startup_bytes && *startup_bytes == "auto";
   if ((capture_first_verify && *capture_first_verify != "1") || !startup_bytes || !node_cap ||

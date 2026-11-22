@@ -394,7 +394,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
     }
     constexpr std::uint64_t kAllocationMetadata = 64;
     auto paid = model_.node_ref_.PrepayHost(
-        std::uint64_t{media.size()} * sizeof(engine::RotaryGrid) + kAllocationMetadata);
+        (std::uint64_t{media.size()} * sizeof(engine::RotaryGrid)) + kAllocationMetadata);
     if (!paid) return Error(std::string(kMediaMetadataRefusal));
     rotary_paid = std::move(*paid);
     rotary.reserve(media.size());
@@ -411,7 +411,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   if (!model_.ReserveTokens(*this, session.step_tokens_, session.step_tokens_charge_,
                             tokens.size())) {
     session.Cancel();
-    (void)session.Finish();
+    std::ignore = session.Finish();
     return Error("native prompt tokens exceed the execution budget");
   }
   session.step_tokens_.assign(tokens.begin(), tokens.end());
@@ -419,11 +419,11 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   // they exist, sized exactly (reserved below) so the payment covers them.
   constexpr std::uint64_t kAllocationMetadata = 64;
   auto media_paid = model_.node_ref_.PrepayHost(
-      std::uint64_t{media.size()} * (sizeof(engine::InjectedRows) + sizeof(engine::RowSpan)) +
-      2 * kAllocationMetadata);
+      (std::uint64_t{media.size()} * (sizeof(engine::InjectedRows) + sizeof(engine::RowSpan))) +
+      (2 * kAllocationMetadata));
   if (!media_paid) {
     session.Cancel();
-    (void)session.Finish();
+    std::ignore = session.Finish();
     return Error(std::string(kMediaMetadataRefusal));
   }
   session.media_payment_ = std::move(*media_paid);
@@ -523,7 +523,9 @@ std::expected<EncodedText, std::string> Llm::EncodeText(std::string_view text,
                                          .add_bos_eos = true,
                                          .max_bytes = text.size(),
                                          .max_tokens = static_cast<std::size_t>(output)};
-  std::uint64_t capacity = 0, output_bytes = 0, need = 0;
+  std::uint64_t capacity = 0;
+  std::uint64_t output_bytes = 0;
+  std::uint64_t need = 0;
   const auto working = tokenizer_->WorkingBytes(text);
   if (__builtin_add_overflow(output, std::uint64_t{1}, &capacity) || capacity > ids.max_size() ||
       __builtin_mul_overflow(capacity, std::uint64_t{sizeof(tokenizer::TokenId)}, &output_bytes) ||
@@ -599,7 +601,8 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
     return Error(rendered.error().ToString());
   }
   if (options.reasoning != nullptr || options.may_reason != nullptr) {
-    bool reasoning = false, may_reason = false;
+    bool reasoning = false;
+    bool may_reason = false;
     const auto* format = template_->tool_calls();
     if (format != nullptr && !format->reasoning_begin.empty()) {
       for (const auto& boundary : rendered->boundaries) {
@@ -622,7 +625,9 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
   if (options.memory != nullptr) {
     const auto output = std::min<std::uint64_t>(
         tokenizer_->OutputTokensBound(rendered->text.size()), options.max_tokens);
-    std::uint64_t need = 0, output_bytes = 0, span_bytes = 0;
+    std::uint64_t need = 0;
+    std::uint64_t output_bytes = 0;
+    std::uint64_t span_bytes = 0;
     if (__builtin_mul_overflow(output, std::uint64_t{2 * sizeof(tokenizer::TokenId)},
                                &output_bytes) ||
         __builtin_mul_overflow(static_cast<std::uint64_t>(rendered->specials.size()),
@@ -722,7 +727,9 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
           const auto prefix_text = rendered->text.substr(0, boundary.offset);
           const auto output = std::min<std::uint64_t>(
               tokenizer_->OutputTokensBound(prefix_text.size()), options.max_tokens);
-          std::uint64_t need = 0, output_bytes = 0, span_bytes = 0;
+          std::uint64_t need = 0;
+          std::uint64_t output_bytes = 0;
+          std::uint64_t span_bytes = 0;
           if (__builtin_mul_overflow(output, std::uint64_t{2 * sizeof(tokenizer::TokenId)},
                                      &output_bytes) ||
               __builtin_mul_overflow(static_cast<std::uint64_t>(prefix_specials.size()),
@@ -743,7 +750,7 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
                    .max_tokens = options.max_tokens},
                   prefix_ids, nullptr);
               pr) {
-            if (0 < prefix_ids.size() && prefix_ids.size() < ids.size() &&
+            if (!prefix_ids.empty() && prefix_ids.size() < ids.size() &&
                 CommonPrefix(prefix_ids, ids) == prefix_ids.size()) {
               *options.prefix_boundary = static_cast<std::uint32_t>(prefix_ids.size());
               resolved = true;
@@ -1063,7 +1070,7 @@ Status Llm::UseTemplate(std::string_view text) {
   stops_.swap(candidate->stops);
   longest_token_ = candidate->longest;
   render_bytes_ = candidate->render_bytes;
-  ReportChatTemplate(name_, *template_);
+  if (template_) ReportChatTemplate(name_, *template_);
   return {};
 }
 
@@ -1118,7 +1125,7 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
     const std::uint64_t nodes = std::min<std::uint64_t>(template_size + 1, limits.max_nodes);
     constexpr std::uint64_t kProbeScratchBytes = std::uint64_t{32} << 20U;
     // AST/source/probe plus candidate ownership and stop-token vector growth.
-    const std::uint64_t template_bytes = 2048 * nodes + 4 * template_size + kProbeScratchBytes +
+    const std::uint64_t template_bytes = (2048 * nodes) + (4 * template_size) + kProbeScratchBytes +
                                          sizeof(ChatCandidate) + sizeof(serving_support::Paid) +
                                          4096;
     if (__builtin_add_overflow(*bytes, template_bytes, &*bytes))
@@ -1128,7 +1135,7 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
     std::uint64_t reasoning = 1024;
     if (__builtin_add_overflow(reasoning, entry.name.size(), &reasoning))
       return Error("chat reasoning payment overflows");
-    for (const auto key : {"reasoning_start", "reasoning_end", "chat_template_kwargs"}) {
+    for (const auto* const key : {"reasoning_start", "reasoning_end", "chat_template_kwargs"}) {
       const auto setting = entry.overrides.find(key);
       if (setting == entry.overrides.end()) continue;
       const auto* text = std::get_if<std::string>(&setting->second);
@@ -1193,7 +1200,7 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
   swap(settings_.reasoning_start, candidate.reasoning.start);
   swap(settings_.reasoning_end, candidate.reasoning.end);
   if (template_) {
-    ReportChatTemplate(name_, *template_);
+    if (template_) ReportChatTemplate(name_, *template_);
   }
   return {};
 }
@@ -1389,8 +1396,10 @@ void Llm::KeepBranch(Branch& branch) {
   r.slot = BranchIndex(branch);
   for (std::size_t f = 0; f < lives.size(); ++f) {
     const engine::LiveState& live = *lives[f];
+    const auto& spill_id = live.spill_identity();
+    if (!spill_id) return;
     kept::StateFile file{.name = kept::StateFileName(r.slot, static_cast<std::uint32_t>(f)),
-                         .id = KeptId(*live.spill_identity()),
+                         .id = KeptId(*spill_id),
                          .bytes = 0};
     for (std::size_t i = 0; i < live.regions(); ++i) {
       r.regions.push_back(live.mapped_bytes(i));
@@ -1482,8 +1491,12 @@ Status Llm::Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_char
     return refused("its spill files are not this model's");
   }
   for (std::size_t f = 0; f < lives.size(); ++f) {
-    if (lives[f] == nullptr || !lives[f]->spill_identity() ||
-        KeptId(*lives[f]->spill_identity()) != record.files[f].id) {
+    if (lives[f] == nullptr) {
+      return refused(
+          std::format("its spill file {} is not the one its record names", record.files[f].name));
+    }
+    const auto& spill_id = lives[f]->spill_identity();
+    if (!spill_id || KeptId(*spill_id) != record.files[f].id) {
       return refused(
           std::format("its spill file {} is not the one its record names", record.files[f].name));
     }
@@ -1825,6 +1838,11 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
   base::Check(branch.checkpoint_capture_bytes_ == 0, "a checkpoint capture is already under way");
   struct CaptureCapacity {
     std::uint64_t& bytes;
+    explicit CaptureCapacity(std::uint64_t& b) : bytes(b) {}
+    CaptureCapacity(const CaptureCapacity&) = delete;
+    CaptureCapacity& operator=(const CaptureCapacity&) = delete;
+    CaptureCapacity(CaptureCapacity&&) = delete;
+    CaptureCapacity& operator=(CaptureCapacity&&) = delete;
     ~CaptureCapacity() { bytes = 0; }
   } capacity{branch.checkpoint_capture_bytes_};
   capacity.bytes = file_bytes;
@@ -2106,7 +2124,6 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               return Clear(branch, prompt, conversation);
             }
           }
-          bool transfer_ok = false;
           const std::uint32_t my_slot = Slot(branch);
           Llm& self = *this;
           struct TransferGuard {
@@ -2117,7 +2134,20 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             std::uint32_t slot;
             bool is_leader;
             bool joined_follower;
-            bool& ok;
+            bool ok = false;
+            TransferGuard(Llm& m, SharedPrefixTransfers& t, std::uint64_t tid, std::uint64_t h,
+                          std::uint32_t s, bool leader, bool follower)
+                : model(m),
+                  transfers(t),
+                  ticket_id(tid),
+                  handle(h),
+                  slot(s),
+                  is_leader(leader),
+                  joined_follower(follower) {}
+            TransferGuard(const TransferGuard&) = delete;
+            TransferGuard& operator=(const TransferGuard&) = delete;
+            TransferGuard(TransferGuard&&) = delete;
+            TransferGuard& operator=(TransferGuard&&) = delete;
             ~TransferGuard() {
               if (is_leader) {
                 if (ok) {
@@ -2137,7 +2167,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               }
             }
           } guard{self,    prefix_transfers_, ticket.ticket_id, target_handle,
-                  my_slot, ticket.is_leader,  joined_follower,  transfer_ok};
+                  my_slot, ticket.is_leader,  joined_follower};
 
           auto cur_it = std::ranges::find_if(
               shared_prefix_checkpoints_,
@@ -2158,7 +2188,6 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             reused = position;
             branch.last_reuse_ = "shared prefix";
             branch.history_used_ = now;
-            transfer_ok = true;
             return {};
           }
 
@@ -2185,7 +2214,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           std::optional<std::uint32_t> source_slot{};
           if (!ticket.is_leader && leader_slot.has_value() && *leader_slot != my_slot &&
               *leader_slot < branch_count_) {
-            source_slot = *leader_slot;
+            source_slot = leader_slot;
           } else {
             for (std::uint32_t s = 0; s < branch_count_; ++s) {
               if (s == my_slot) continue;
@@ -2229,6 +2258,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                   ok = true;
                 }
               }
+              PeerSelectionGuard(const PeerSelectionGuard&) = delete;
+              PeerSelectionGuard& operator=(const PeerSelectionGuard&) = delete;
+              PeerSelectionGuard(PeerSelectionGuard&&) = delete;
+              PeerSelectionGuard& operator=(PeerSelectionGuard&&) = delete;
               ~PeerSelectionGuard() {
                 if (changed && runner != nullptr) {
                   std::ignore = runner->slots().SelectSlots(original_slots);
@@ -2258,13 +2291,15 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                     }
                   }
                 }
+                SlotCopyStaging(const SlotCopyStaging&) = delete;
+                SlotCopyStaging& operator=(const SlotCopyStaging&) = delete;
+                SlotCopyStaging(SlotCopyStaging&&) = delete;
+                SlotCopyStaging& operator=(SlotCopyStaging&&) = delete;
                 ~SlotCopyStaging() {
                   if (base == nullptr) return;
                   if (reserved) {
                     node.ReturnStaging(base, proven);
-                  } else if (!proven) {
-                    node.KeepPinned(base);
-                  } else if (!node.FreePinned(base)) {
+                  } else if (!proven || !node.FreePinned(base)) {
                     node.KeepPinned(base);
                   }
                 }
@@ -2374,7 +2409,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           branch.last_reuse_ = "shared prefix";
           branch.needs_clear_ = false;
           branch.history_used_ = now;
-          transfer_ok = true;
+          if (ticket.is_leader) guard.ok = true;
           return {};
         }
       }
@@ -2432,6 +2467,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             ok = true;
           }
         }
+        PeerSelectionGuard(const PeerSelectionGuard&) = delete;
+        PeerSelectionGuard& operator=(const PeerSelectionGuard&) = delete;
+        PeerSelectionGuard(PeerSelectionGuard&&) = delete;
+        PeerSelectionGuard& operator=(PeerSelectionGuard&&) = delete;
         ~PeerSelectionGuard() {
           if (changed && runner != nullptr) {
             std::ignore = runner->slots().SelectSlots(original_slots);
@@ -2462,13 +2501,15 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 }
               }
             }
+            SlotCopyStaging(const SlotCopyStaging&) = delete;
+            SlotCopyStaging& operator=(const SlotCopyStaging&) = delete;
+            SlotCopyStaging(SlotCopyStaging&&) = delete;
+            SlotCopyStaging& operator=(SlotCopyStaging&&) = delete;
             ~SlotCopyStaging() {
               if (base == nullptr) return;
               if (reserved) {
                 node.ReturnStaging(base, proven);
-              } else if (!proven) {
-                node.KeepPinned(base);
-              } else if (!node.FreePinned(base)) {
+              } else if (!proven || !node.FreePinned(base)) {
                 node.KeepPinned(base);
               }
             }
@@ -2594,6 +2635,11 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_
               "a shared prefix checkpoint capture is already under way");
   struct CaptureCapacity {
     std::uint64_t& bytes;
+    explicit CaptureCapacity(std::uint64_t& b) : bytes(b) {}
+    CaptureCapacity(const CaptureCapacity&) = delete;
+    CaptureCapacity& operator=(const CaptureCapacity&) = delete;
+    CaptureCapacity(CaptureCapacity&&) = delete;
+    CaptureCapacity& operator=(CaptureCapacity&&) = delete;
     ~CaptureCapacity() { bytes = 0; }
   } capacity{shared_prefix_capture_bytes_};
   capacity.bytes = file_bytes;

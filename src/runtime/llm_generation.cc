@@ -46,7 +46,6 @@
 
 namespace llmp::runtime {
 namespace {
-using llm_detail::HistoryFundingGuard;
 using serving_support::Error;
 using serving_support::Seconds;
 }  // namespace
@@ -178,10 +177,11 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
     options_.tool_sampling->Budget(options_.max_tokens, model_.context_ - branch_.history_.size());
   base::Check(options_.teacher.empty() || !options_.tool_sampling,
               "a teacher-forced generation with tool sampling");
-  auto first = !options_.teacher.empty()
-                   ? std::expected<std::int32_t, std::string>(options_.teacher[0])
-               : chosen ? std::expected<std::int32_t, std::string>(*chosen)
-                        : model_.Choose(branch_, last, branch_.history_.size());
+  auto first = [&]() -> std::expected<std::int32_t, std::string> {
+    if (!options_.teacher.empty()) return options_.teacher[0];
+    if (chosen) return *chosen;
+    return model_.Choose(branch_, last, branch_.history_.size());
+  }();
   if (!first) {
     return std::unexpected(first.error());
   }
@@ -258,9 +258,10 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
   // it reserves a verify's tokens and state as a proposing step does.
   const bool verify_rows =
       speculative || (certain_rows_ == 0 && !need_logits && model_.FillsVerifyFor(branch_));
-  const auto step_tokens = certain_rows_ != 0 ? static_cast<std::uint32_t>(certain_rows_ + 1)
-                           : verify_rows      ? model_.StepTokenBoundFor(branch_, left_, true)
-                                              : 1U;
+  const auto step_tokens = [&]() -> std::uint32_t {
+    if (certain_rows_ != 0) return static_cast<std::uint32_t>(certain_rows_ + 1);
+    return verify_rows ? model_.StepTokenBoundFor(branch_, left_, true) : 1U;
+  }();
   if (options_.prepare_output && !options_.prepare_output(step_tokens)) {
     out_.cancelled = true;
     return std::unexpected("generation output preparation cancelled");
@@ -464,6 +465,10 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
   // batch is not an independently completed peer until this method returns.
   struct Publishing {
     explicit Publishing(bool& flag) : active(flag) { active = true; }
+    Publishing(const Publishing&) = delete;
+    Publishing& operator=(const Publishing&) = delete;
+    Publishing(Publishing&&) = delete;
+    Publishing& operator=(Publishing&&) = delete;
     ~Publishing() { active = false; }
     bool& active;
   } publication(publishing_);
@@ -592,9 +597,11 @@ Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
     auto token = unit.chosen ? std::expected<std::int32_t, std::string>(*unit.chosen)
                              : model_.Choose(branch_, unit.row, std::uint64_t{step->position} + 1);
     if (!token) return FailAfterAnchor(token.error());
-    model_.wave_mode_->Observe(1, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
-    model_.wave_mode_->Shaped(1, execution::AdaptiveWaveMode::Mode::kPlain,
-                              model_.PlansUsedSince(plan_mark), members, sampled);
+    if (model_.wave_mode_) {
+      model_.wave_mode_->Observe(1, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
+      model_.wave_mode_->Shaped(1, execution::AdaptiveWaveMode::Mode::kPlain,
+                                model_.PlansUsedSince(plan_mark), members, sampled);
+    }
     ++model_.wave_forms_[1].lone_plain;
     model_.calibration_samples_.DecodeStep(step->position, 1.0, Seconds(Clock::now() - started));
     std::vector<std::vector<float>> logits;
@@ -722,9 +729,13 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
     std::uint32_t at = std::numeric_limits<std::uint32_t>::max();
     for (const PreparedGeneration& unit : prepared) {
       if (unit.result) {
-        tokens += unit.step.forced        ? unit.step.certain.size() + 1
-                  : unit.step.speculative ? unit.kept.size()
-                                          : 1;
+        if (unit.step.forced) {
+          tokens += unit.step.certain.size() + 1;
+        } else if (unit.step.speculative) {
+          tokens += unit.kept.size();
+        } else {
+          tokens += 1;
+        }
       }
       at = std::min(at, unit.step.position);
     }
@@ -741,13 +752,16 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
     } else {
       // Apply owns any ordinary sampling/callback error on this session.
       // Completed peers still receive their results in branch order.
-      (void)(unit.step.forced
-                 ? unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits))
-             : unit.step.speculative
-                 ? unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
-                                                  unit.drafted, unit.filler_kept)
-             : unit.chosen ? unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores))
-                           : unit.session->ApplyPlain(std::move(unit.row)));
+      if (unit.step.forced) {
+        std::ignore = unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits));
+      } else if (unit.step.speculative) {
+        std::ignore = unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
+                                                     unit.drafted, unit.filler_kept);
+      } else if (unit.chosen) {
+        std::ignore = unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores));
+      } else {
+        std::ignore = unit.session->ApplyPlain(std::move(unit.row));
+      }
     }
     if (!GenerationCohortUsable()) {
       const std::string error = "the native generation cohort became unusable";

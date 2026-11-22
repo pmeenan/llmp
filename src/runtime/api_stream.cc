@@ -109,9 +109,9 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
   const std::uint64_t identity = channel_.id.size() + channel_.model.size() + 32;
   constexpr std::uint64_t framing = 2048;  // three SSE/HTTP envelopes and JSON fields
   const std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
-  if (payload > (maximum - framing) / 24 || identity > (maximum - framing - payload * 24) / 48)
+  if (payload > (maximum - framing) / 24 || identity > (maximum - framing - (payload * 24)) / 48)
     return false;
-  const std::uint64_t wire = framing + payload * 24 + identity * 48;
+  const std::uint64_t wire = framing + (payload * 24) + (identity * 48);
   MemoryCharge scratch;
   const auto refuse = [&]() {
     const auto error = MemoryRefusal(*server_.memory_, wire, "the tool-call response");
@@ -129,7 +129,7 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
                               ? std::max<std::size_t>(1, tool_calls_.capacity() * 2)
                               : tool_calls_.capacity();
     const auto growth = (capacity - tool_calls_.capacity()) * sizeof(chat::ToolUsePart);
-    const auto retained = tool_charge_.bytes() + growth + 2 * (id.size() + payload + 3);
+    const auto retained = tool_charge_.bytes() + growth + (2 * (id.size() + payload + 3));
     MemoryCharge replacement;
     if (!replacement.Add(*server_.memory_, retained, true)) return refuse();
     tool_calls_.reserve(capacity);

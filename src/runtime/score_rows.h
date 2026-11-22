@@ -28,7 +28,7 @@ struct ScoreRows {
   }
   std::span<const float> row(std::uint32_t index) const {
     base::Check(valid() && index < rows, "score row belongs to its immutable paid batch");
-    return {reinterpret_cast<const float*>(bytes.data()) + std::size_t{index} * width, width};
+    return {reinterpret_cast<const float*>(bytes.data()) + (std::size_t{index} * width), width};
   }
   void ClearRows() {
     const auto frontier = published;

@@ -213,10 +213,12 @@ CalibrationRead ParseCalibration(std::string_view text, const CalibrationKey& ke
     const auto bad = [&] { return Refused(std::format("\"{}\" is out of its range", name)); };
     if (name == "wave_costs" || name == "probe_charges" || name == "wave_kept" ||
         name == "plain_wave_ms") {
-      auto& by_width = name == "wave_costs"      ? c.wave_costs
-                       : name == "probe_charges" ? c.probe_charges
-                       : name == "wave_kept"     ? c.wave_kept
-                                                 : c.plain_wave_ms;
+      auto& by_width = [&]() -> auto& {
+        if (name == "wave_costs") return c.wave_costs;
+        if (name == "probe_charges") return c.probe_charges;
+        if (name == "wave_kept") return c.wave_kept;
+        return c.plain_wave_ms;
+      }();
       if (!v.is_array() || v.size() == 0 || v.size() > by_width.size()) {
         return bad();
       }
@@ -434,7 +436,8 @@ std::optional<double> CalibrationSamples::SettleWave(std::uint32_t width, double
   const std::vector<double>& verify = verify_waves_[w];
   const std::vector<double>& plain = plain_waves_[w];
   const auto ratio = [&](const std::vector<double>& base) -> std::optional<double> {
-    const auto v = Median(verify), p = Median(base);
+    const auto v = Median(verify);
+    const auto p = Median(base);
     if (!v || !p || !(*p > 0) || *v / *p > 1000) return std::nullopt;
     return *v / *p;
   };
@@ -470,7 +473,8 @@ std::optional<double> CalibrationSamples::SettleWave(std::uint32_t width, double
   if (!cost && verify.size() >= kFewSamples && kept > 0) {
     const auto [v_least, v_most] = std::ranges::minmax(verify);
     const auto few = [&](const std::vector<double>& base) -> std::optional<double> {
-      const auto v = FewMedian(verify), p = FewMedian(base);
+      const auto v = FewMedian(verify);
+      const auto p = FewMedian(base);
       if (!v || !p || !(*p > 0) || *v / *p > 1000) return std::nullopt;
       return *v / *p;
     };
@@ -601,8 +605,9 @@ std::optional<Calibration> CalibrationSamples::Take(const Calibration& known) {
   for (std::size_t w = 0; w < c.wave_costs.size(); ++w) {
     // This service's own measurement (kSamples of each form) replaces a
     // recorded cost it differs from by more than kRecordedDrift.
-    if (c.wave_costs[w] && measured_[w] &&
-        std::abs(settled_[w] - *c.wave_costs[w]) > kRecordedDrift * *c.wave_costs[w]) {
+    if (const auto recorded = c.wave_costs[w];
+        recorded && measured_[w] &&
+        std::abs(settled_[w] - *recorded) > kRecordedDrift * *recorded) {
       c.wave_costs[w] = settled_[w];
       changed = true;
       continue;
@@ -641,10 +646,11 @@ std::optional<Calibration> CalibrationSamples::Take(const Calibration& known) {
   for (std::size_t w = 0; w < c.probe_charges.size(); ++w) {
     // The service's own full measurement, where the record has none or one
     // more than kRecordedDrift away (within the key's range).
-    if (!charges_[w]) continue;
-    const double charge = std::min(*charges_[w], kMostProbeCharge);
-    if (!c.probe_charges[w] ||
-        std::abs(charge - *c.probe_charges[w]) > kRecordedDrift * *c.probe_charges[w]) {
+    const auto own_charge = charges_[w];
+    if (!own_charge) continue;
+    const double charge = std::min(*own_charge, kMostProbeCharge);
+    if (const auto recorded = c.probe_charges[w];
+        !recorded || std::abs(charge - *recorded) > kRecordedDrift * *recorded) {
       c.probe_charges[w] = charge;
       changed = true;
     }

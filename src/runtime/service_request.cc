@@ -79,6 +79,7 @@ std::optional<api::Error> FundToolOutput(ChatTools& tools, std::size_t open, boo
   return api::MemoryRefusal(*tools.memory, need, "the generated tool call");
 }
 
+namespace {
 // Client tool names reach the model's output grammar and, in named mode, a
 // forced span: each must be text the tokenizer encodes as itself.
 std::optional<api::Error> AdmitToolNames(const chat::ToolRequest& request,
@@ -101,6 +102,7 @@ std::optional<api::Error> AdmitToolNames(const chat::ToolRequest& request,
   }
   return std::nullopt;
 }
+}  // namespace
 
 std::uint64_t RandomSeed() {
   std::uint64_t seed = 0;
@@ -158,7 +160,7 @@ bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
     }
   }
   const std::string alt_effort = (effort == "low") ? "high" : "low";
-  auto probe_once = [&](chat::Conversation base_probe) {
+  auto probe_once = [&](const chat::Conversation& base_probe) {
     chat::Conversation effort_probe = base_probe;
     effort_probe.reasoning_effort = std::string(effort);
     auto baseline = model.RenderChat(base_probe);
@@ -261,6 +263,7 @@ bool RewritesLaterSystemCached(const Llm& model) {
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatRequest& request,
                                                   api::Exchange& exchange, RequestMemory& memory) {
   const std::uint32_t usable = model.usable_context();
@@ -368,7 +371,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     return std::unexpected(std::move(*refused));
   }
   if (request.enable_thinking.has_value()) {
-    conversation.enable_thinking = *request.enable_thinking;
+    conversation.enable_thinking = request.enable_thinking;
   }
   conversation.max_render_bytes = static_cast<std::size_t>(render.output);
   conversation.max_live_bytes = static_cast<std::size_t>(render.live);
@@ -380,10 +383,12 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
                   "unsupported_parameter", "output_config"));
     }
   } else if (request.thinking_budget_tokens) {
-    const std::string_view derived = *request.thinking_budget_tokens <= 2048    ? "low"
-                                     : *request.thinking_budget_tokens <= 8192  ? "medium"
-                                     : *request.thinking_budget_tokens <= 32768 ? "high"
-                                                                                : "xhigh";
+    const std::string_view derived = [&]() -> std::string_view {
+      if (*request.thinking_budget_tokens <= 2048) return "low";
+      if (*request.thinking_budget_tokens <= 8192) return "medium";
+      if (*request.thinking_budget_tokens <= 32768) return "high";
+      return "xhigh";
+    }();
     if (SupportsReasoningEffortCached(model, derived)) {
       conversation.reasoning_effort = std::string(derived);
     }
@@ -523,9 +528,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       // frames' count the model's own sampling (below), not a token
       // estimate.
       {
-        std::uint64_t lo = 0, hi = std::uint64_t{65536} * 65536;
+        std::uint64_t lo = 0;
+        std::uint64_t hi = std::uint64_t{65536} * 65536;
         while (lo < hi) {
-          const std::uint64_t mid = lo + (hi - lo + 1) / 2;
+          const std::uint64_t mid = lo + ((hi - lo + 1) / 2);
           const auto side = static_cast<std::uint32_t>(std::min<std::uint64_t>(
               65536, static_cast<std::uint64_t>(std::sqrt(static_cast<double>(mid)))));
           if (chat::media::VideoDecodePeakBytes(side, side) <= avail)
@@ -565,7 +571,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
           for (const auto& p : *parts) {
             if (const auto* a = std::get_if<chat::AudioPart>(&p);
                 a != nullptr && a->bytes == nullptr)
-              decoded += a->source.size() / 4 * 3 + 3;
+              decoded += ((a->source.size() / 4) * 3) + 3;
           }
         }
       }
@@ -619,8 +625,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         // The decode's peak: its mono samples, the resampled ones and one
         // window's features.
         const std::uint64_t peak =
-            (plan->header.frames + plan->samples) * sizeof(float) +
-            std::uint64_t{audio_contract->audio_input.max_frames} * mel.bins * sizeof(float);
+            ((plan->header.frames + plan->samples) * sizeof(float)) +
+            ((std::uint64_t{audio_contract->audio_input.max_frames} * mel.bins) * sizeof(float));
         if (peak > avail)
           return std::unexpected(api::MemoryRefusal(memory, peak, "decoding an audio clip"));
         for (const auto& span : plan->spans) media_render.rows.push_back(span.rows);
@@ -753,7 +759,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         span_of[i + 1] = span_of[i] + (i < media_render.spans.size() ? media_render.spans[i] : 1);
     };
     respan();
-    std::vector<std::size_t> fresh, fresh_videos;  // the new images and videos, by index
+    std::vector<std::size_t> fresh;  // the new images and videos, by index
+    std::vector<std::size_t> fresh_videos;
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (i >= fit_kept.size() || fit_kept[i]) continue;
       if (items[i].kind == chat::MediaKind::kVideo)
@@ -802,9 +809,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         return std::nullopt;
       };
       // The most frames that fit: a binary search over 1..the spec's.
-      std::uint32_t lo = 1, hi = image_contract->video.frames;
+      std::uint32_t lo = 1;
+      std::uint32_t hi = image_contract->video.frames;
       while (lo < hi) {
-        const std::uint32_t mid = lo + (hi - lo + 1) / 2;
+        const std::uint32_t mid = lo + ((hi - lo + 1) / 2);
         if (auto refused = resample(mid)) return std::unexpected(*refused);
         if (still_over())
           hi = mid - 1;
@@ -918,10 +926,12 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
                             .end = model.tokenizer().Find(own ? w.end : media_render.end),
                             .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
                             .part = part};
-        const std::size_t count =
-            media_render.spans.empty()
-                ? (media_render.part_wraps.empty() ? media_render.rows.size() : 1)
-                : (part < media_render.spans.size() ? media_render.spans[part] : 0);
+        const std::size_t count = [&]() -> std::size_t {
+          if (media_render.spans.empty()) {
+            return media_render.part_wraps.empty() ? media_render.rows.size() : 1;
+          }
+          return part < media_render.spans.size() ? media_render.spans[part] : 0;
+        }();
         for (std::size_t k = 0; k < count; ++k) span_wraps.push_back(wrap);
       }
     }
@@ -931,7 +941,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       return std::unexpected(
           Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
     for (std::size_t i = 0; i < media_first.size(); ++i) {
-      const std::uint64_t first = media_first[i], rows = media_render.rows[i];
+      const std::uint64_t first = media_first[i];
+      const std::uint64_t rows = media_render.rows[i];
       const auto& begin = span_wraps[i].begin;
       const auto& end = span_wraps[i].end;
       // In one wrap around a clip (MediaRender::wrap_clip), a window's rows
@@ -1001,7 +1012,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       }
       result.media_fit = "\"images\":[";
       std::string videos;
-      std::size_t span = 0, image = 0;
+      std::size_t span = 0;
+      std::size_t image = 0;
       for (std::size_t i = 0; i < conversation.validated_media.size(); ++i) {
         const auto& item = conversation.validated_media[i];
         if (item.kind == chat::MediaKind::kAudio) {
@@ -1146,7 +1158,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   // independently of whether this request declares tools.
   MemoryCharge output_charge;
   const std::uint64_t output_bytes = sizeof(ChatOutput::State) + sizeof(ChatOutputMemory) + 128 +
-                                     model.tokenizer().longest_token_bytes() * 4;
+                                     (model.tokenizer().longest_token_bytes() * 4);
   if (!output_charge.Add(memory, output_bytes))
     return std::unexpected(
         api::MemoryRefusal(memory, output_bytes, "the generated output continuation"));
@@ -1182,7 +1194,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     // The constrained row's scratch, the forced-span planner and the empty
     // output state; nothing here scales with max_tokens.
     const auto planner = model.tokenizer().ForcedSpanBytes(
-        model.tokenizer().longest_token_bytes() + request.tools->request.NameBytes() * 6 +
+        model.tokenizer().longest_token_bytes() + (request.tools->request.NameBytes() * 6) +
         format.block_begin.size() + format.call_begin.size() + format.name_end.size() +
         format.name_key.size() + 8);
     const auto open = chat::ToolOutputBytes(format, 0);
@@ -1267,13 +1279,13 @@ bool ChatOutput::Text(std::string_view text) {
 
 chat::ToolInterpreter::Flow ChatOutput::Send(chat::ToolEvent event) {
   bool go = true;
-  if (const auto* text = std::get_if<chat::TextPart>(&event))
+  if (const auto* text = std::get_if<chat::TextPart>(&event)) {
     go = Text(text->text);
-  else if (const auto* call = std::get_if<chat::ToolUsePart>(&event))
+  } else if (const auto* call = std::get_if<chat::ToolUsePart>(&event)) {
     go = exchange_.ToolCall(*call);
-  else if (std::holds_alternative<chat::ToolReasoningBegin>(event))
+  } else if (std::holds_alternative<chat::ToolReasoningBegin>(event)) {
     state_->thinking = true;  // the model opened reasoning itself
-  else {
+  } else {
     state_->thinking = false;
     go = exchange_.Reasoning({});
   }
@@ -1370,6 +1382,10 @@ bool ChatOutput::PrepareUnit(std::uint32_t tokens) {
     std::size_t open = 0;
     // Invalid input bytes can each decode to a three-byte replacement. Include
     // the decoder's held UTF-8 tail beside this unit's new bytes.
+    if (!state_->parser) {
+      state_->error = Failure(500, "tool parser is uninitialized", "tool_output_invalid");
+      return false;
+    }
     if (__builtin_mul_overflow(std::size_t{tokens} + 4, longest, &incoming) ||
         __builtin_mul_overflow(incoming, std::size_t{3}, &incoming) ||
         __builtin_add_overflow(state_->parser->buffered(), incoming, &open)) {
@@ -1448,6 +1464,10 @@ bool ChatOutput::Drain() {
         state_->error = Failure(500, "generated token could not be decoded", "tool_output_invalid");
         return false;
       }
+      if (!state_->parser) {
+        state_->error = Failure(500, "tool parser is uninitialized", "tool_output_invalid");
+        return false;
+      }
       if (auto refused =
               FundToolOutput(*state_->tools, state_->parser->buffered() + piece.size())) {
         state_->error = std::move(refused);
@@ -1517,8 +1537,9 @@ bool ChatOutput::Finish(bool stopped) {
           Failure(500, "the generated tool call could not be interpreted: " + status.error(),
                   "tool_output_invalid");
     if (state_->parser->paused()) return false;
-  } else if (!rest.empty() && !Text(rest))
+  } else if (!rest.empty() && !Text(rest)) {
     return false;
+  }
   state_->finished = true;
   return !state_->error;
 }
@@ -1538,7 +1559,7 @@ std::expected<std::shared_ptr<ChatResume>, api::Error> KeepContinuation(
   const std::uint64_t ids = prompt.tokens().size() + generation.tokens.size() +
                             (generation.tokens.empty() ? 0 : generation.tokens.size() - 1);
   MemoryCharge charge;
-  const std::uint64_t bytes = sizeof(ChatResume) + ids * sizeof(std::int32_t);
+  const std::uint64_t bytes = sizeof(ChatResume) + (ids * sizeof(std::int32_t));
   if (!charge.Add(memory, bytes)) {
     return std::unexpected(api::MemoryRefusal(memory, bytes, "the request continuation"));
   }
@@ -1564,11 +1585,13 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
     return api::MemoryRefusal(memory, plan->held,
                               only_audio ? "the request's audio" : "the request's images");
   MemoryCharge decode;
-  if (!decode.Add(memory, plan->peak))
-    return api::MemoryRefusal(memory, plan->peak,
-                              plan->videos != 0 ? "decoding a video"
-                              : only_audio      ? "decoding audio"
-                                                : "decoding an image");
+  if (!decode.Add(memory, plan->peak)) {
+    const std::string_view what = [&]() -> std::string_view {
+      if (plan->videos != 0) return "decoding a video";
+      return only_audio ? "decoding audio" : "decoding an image";
+    }();
+    return api::MemoryRefusal(memory, plan->peak, what);
+  }
   return FitPlannedImages(model, rendered, *plan, images, rows, media, cancelled);
 }
 
@@ -1599,8 +1622,8 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
       const AudioPlan* clip_plan = rendered.audio_plans[clip++].get();
       // Its windows' features and rows, and its decode's peak.
       for (const auto& span : clip_plan->spans) {
-        const std::uint64_t each = (std::uint64_t{span.frames} * audio->audio_input.mel.bins +
-                                    std::uint64_t{span.rows} * audio->width) *
+        const std::uint64_t each = ((std::uint64_t{span.frames} * audio->audio_input.mel.bins) +
+                                    (std::uint64_t{span.rows} * audio->width)) *
                                    sizeof(float);
         if (__builtin_add_overflow(plan.held, each, &plan.held))
           return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's audio"));
@@ -1625,7 +1648,7 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
         return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
       const std::uint64_t pixels = std::uint64_t{sampling->frame.width} * sampling->frame.height;
       std::uint64_t each =
-          (pixels * 3 + std::uint64_t{sampling->rows} * contract.width) * sizeof(float);
+          ((pixels * 3) + (std::uint64_t{sampling->rows} * contract.width)) * sizeof(float);
       if (__builtin_mul_overflow(each, sampling->indices.size(), &each) ||
           __builtin_add_overflow(plan.held, each, &plan.held))
         return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's videos"));
@@ -1648,7 +1671,7 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
           Failure(400, !fitted ? fitted.error() : image_rows.error(), "invalid_media", "messages"));
     const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
     const std::uint64_t each =
-        (pixels * 3 + std::uint64_t{*image_rows} * contract.width) * sizeof(float);
+        ((pixels * 3) + (std::uint64_t{*image_rows} * contract.width)) * sizeof(float);
     if (__builtin_add_overflow(plan.held, each, &plan.held))
       return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's images"));
     // Its decode planned from the header (chat/image_decode.h), and its
