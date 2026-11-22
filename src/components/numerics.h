@@ -22,6 +22,9 @@ struct Instance;
 
 // A semantic choice or flag, checked against the component's parameter domain.
 // Conditions are ANDed; different alternatives use separate site declarations.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct NumericalCondition {
   std::string_view parameter;
   std::string_view choice{};
@@ -45,6 +48,7 @@ struct NumericalSite {
   // the declared anchor itself. Keeps origin ownership in the component.
   std::span<const ir::OpKey> origins{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Validates compiled declarations against their component's parameter and
 // role domains. Called during ordinary instance construction, before shapes.

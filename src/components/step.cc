@@ -300,8 +300,8 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
   for (const planner::Segment& s : shape.segments) {
     if (s.origin_phase &&
         (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || shape.row_invariant ||
-         !((*s.origin_phase == planner::Phase::kDecode && s.rows == 1) ||
-           (*s.origin_phase == planner::Phase::kVerify && s.outputs == s.rows && s.want_head))))
+         ((*s.origin_phase != planner::Phase::kDecode || s.rows != 1) &&
+          (*s.origin_phase != planner::Phase::kVerify || s.outputs != s.rows || !s.want_head))))
       return Refused("mixed causal origin requires an ordinary target decode or verify segment");
     any_origin = any_origin || s.origin_phase.has_value();
     any_primary = any_primary || !s.origin_phase.has_value();
@@ -420,10 +420,14 @@ std::expected<void, std::string> CheckCells(const SegmentRows& s, const CellKey&
 
 // Where a stage's bindings find a tensor: its own artifact's tensors, or
 // for a binding that names another stage, that stage's artifact's.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct TensorTables {
   std::span<const BoundTensor> own{};
   std::map<std::string, std::span<const BoundTensor>, std::less<>> stages{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The instance's role leaves from its bindings and the bound tensors.
 struct RoleFormat {
@@ -464,9 +468,10 @@ std::expected<std::vector<std::optional<RoleFormat>>, std::string> RoleFormats(
     slot->parts.emplace_back(w.tensor, w.part);
   }
   for (std::size_t r = 0; r < out.size(); ++r) {
-    if (!out[r]) continue;
+    auto& slot = out[r];
+    if (!slot) continue;
     const auto& transform = in.def->roles[r].import_transform;
-    auto& fmt = out[r]->format;
+    auto& fmt = slot->format;
     if (transform.squeeze_rank != 0 && fmt.shape.rank == transform.squeeze_rank &&
         fmt.layout == format::Layout::kDense) {
       for (std::size_t d = 0; d < fmt.shape.rank; ++d) {
@@ -506,7 +511,7 @@ std::expected<void, std::string> CheckRole(
   }
   const format::Shape& s = f.format.shape;
   if (in.def->kind == "head.linear" && role.name == "weight" &&
-      static_cast<std::uint64_t>(in.params.Int("rows")) > s.ne[1]) {
+      std::cmp_greater(in.params.Int("rows"), s.ne[1])) {
     return Refused("head.linear rows exceed the weight's vocabulary");
   }
   bool same = s.rank == r.rank || (r.rank == 2 && r.ne.at(1) == 1 && s.rank == 1) ||
@@ -665,12 +670,17 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
       return t.contract.target_writes &&
              (t.instance == nullptr || t.instance->def->inject == nullptr);
     });
-    const bool injected = stages[si].embedding && stages[si].embedding->def->inject != nullptr;
+    const auto& emb = stages[si].embedding;
+    const bool injected = emb && emb->def->inject != nullptr;
     const bool anchored = std::holds_alternative<spec::AnchoredDraft>(*s.drafting);
     const bool block = std::holds_alternative<spec::BlockDraft>(*s.drafting);
-    if (anchored ? (!borrowed || !features || injected)
-        : block  ? (borrowed || features || !injected)
-                 : (borrowed || !features || injected))
+    bool mismatch = borrowed || !features || injected;
+    if (anchored) {
+      mismatch = !borrowed || !features || injected;
+    } else if (block) {
+      mismatch = borrowed || features || !injected;
+    }
+    if (mismatch)
       return Refused(std::format(
           "stage {} drafting protocol disagrees with its state/taps/injection", s.name));
   }
@@ -723,7 +733,8 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
     // its name (the injection reads the taps its embedding names).
     if (c.target_writes && t.instance != nullptr && t.instance->def->inject != nullptr &&
         t.instance->site == Site::kLayer) {
-      if (!stages[si].embedding || stages[si].embedding->def->inject == nullptr) {
+      const auto& emb = stages[si].embedding;
+      if (!emb || emb->def->inject == nullptr) {
         return Refused(at + ": injected state of a drafter whose embedding injects nothing");
       }
       continue;
@@ -745,8 +756,8 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
   // layer's tap point gives (not the final norm's: an injection runs
   // whether or not the target's step has a head).
   std::vector<std::string> injected;
-  if (stages[si].embedding && stages[si].embedding->def->inject != nullptr) {
-    const Instance& e = *stages[si].embedding;
+  if (const auto& emb = stages[si].embedding; emb && emb->def->inject != nullptr) {
+    const Instance& e = *emb;
     if (e.def->inject_reads == nullptr || e.def->inject_rows == nullptr) {
       return Refused(std::format("stage {}: an injection without its reads or rows", s.name));
     }
@@ -808,7 +819,7 @@ void EmitHadamard(std::uint64_t n, Emit emit) {
   const float value = 1.0F / std::sqrt(static_cast<float>(n));
   for (std::uint64_t i = 0; i < n; ++i)
     for (std::uint64_t j = 0; j < n; ++j)
-      emit(i * n + j, std::popcount(i & j) % 2 == 0 ? value : -value);
+      emit((i * n) + j, std::popcount(i & j) % 2 == 0 ? value : -value);
 }
 }  // namespace
 std::vector<float> HadamardValues(std::uint64_t n) {
@@ -817,12 +828,13 @@ std::vector<float> HadamardValues(std::uint64_t n) {
   return out;
 }
 std::expected<void, std::string> WriteHadamard(std::uint64_t n, std::span<std::byte> into) {
-  std::uint64_t values = 0, bytes = 0;
+  std::uint64_t values = 0;
+  std::uint64_t bytes = 0;
   if (__builtin_mul_overflow(n, n, &values) ||
       __builtin_mul_overflow(values, std::uint64_t{sizeof(float)}, &bytes) || bytes != into.size())
     return std::unexpected("a Hadamard input's size");
   EmitHadamard(n, [&](std::uint64_t index, float value) {
-    std::memcpy(into.data() + index * sizeof(float), &value, sizeof(float));
+    std::memcpy(into.data() + (index * sizeof(float)), &value, sizeof(float));
   });
   return {};
 }
@@ -1116,9 +1128,10 @@ std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec
     }
     return true;
   };
-  std::uint32_t low = 0, high = std::min(context, requested);
+  std::uint32_t low = 0;
+  std::uint32_t high = std::min(context, requested);
   while (low < high) {
-    const auto middle = high - (high - low) / 2;
+    const auto middle = high - ((high - low) / 2);
     if (fits(middle))
       low = middle;
     else
@@ -1621,8 +1634,8 @@ std::expected<void, std::string> StepContext::DeclareMasks(std::span<const MaskK
   // Bidirectional spans (q_end) are host masks of a plain or windowed
   // causal kind: an exact-rows mask (a kernel that builds its own causal
   // rows from positions) or a chunked window would drop or misplace them.
-  for (std::size_t s = 0; s < segments_.size(); ++s) {
-    if (!segments_[s].spans) continue;
+  for (const SegmentRows& seg : segments_) {
+    if (!seg.spans) continue;
     for (const MaskKey& key : masks)
       if (SpansSee(key) && (key.exact || key.chunked))
         return std::unexpected(
@@ -1675,14 +1688,14 @@ ir::TensorId StepContext::HostInput(const HostInputSpec& spec, std::size_t segme
   const auto key = std::tuple{spec, static_cast<std::size_t>(seg), cells};
   if (const auto at = host_inputs_.find(key); at != host_inputs_.end()) return at->second;
   const std::uint64_t count = spec.def->count(spec, segments_, seg, cells);
-  const std::string label =
-      seg == ir::kJoinedSegment
-          ? std::format("{}.{}", spec.def->name, spec.ratio)
-          : (cells.capacity != 0
-                 ? (spec.ratio != 0 ? std::format("{}.{}.{}.{}", spec.def->name, seg, spec.ratio,
-                                                  cells.capacity)
-                                    : std::format("{}.{}.{}", spec.def->name, seg, cells.capacity))
-                 : std::format("{}.{}.{}", spec.def->name, seg, spec.ratio));
+  const std::string label = [&] {
+    if (seg == ir::kJoinedSegment) return std::format("{}.{}", spec.def->name, spec.ratio);
+    if (cells.capacity == 0) return std::format("{}.{}.{}", spec.def->name, seg, spec.ratio);
+    if (spec.ratio != 0) {
+      return std::format("{}.{}.{}.{}", spec.def->name, seg, spec.ratio, cells.capacity);
+    }
+    return std::format("{}.{}.{}", spec.def->name, seg, cells.capacity);
+  }();
   const ir::TensorId id =
       Input(InputKind::kHostComputed, seg, ir::Dense(spec.def->encoding, ir::ShapeOf({count})),
             cells, 0, label);
@@ -2047,7 +2060,8 @@ std::expected<void, std::string> CheckStateWrites(const ir::Graph& g,
                                                   std::span<const ir::TensorId> tensors,
                                                   std::uint16_t stage) {
   const auto mapped = [&](ir::TensorId t) {
-    return tensors.empty() ? t : (t.v < tensors.size() ? tensors[t.v] : ir::TensorId{});
+    if (tensors.empty()) return t;
+    return t.v < tensors.size() ? tensors[t.v] : ir::TensorId{};
   };
   for (const ir::Node& n : g.nodes()) {
     std::expected<void, std::string> allowed;
@@ -2516,7 +2530,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   carry_needed = instances->output && instances->output->def->kind == "head.linear" &&
                  instances->output->params.Flag("confidence");
   ir::TensorId logits{};
-  ir::TensorId greedy{}, sampled{};
+  ir::TensorId greedy{};
+  ir::TensorId sampled{};
   ir::TensorId features{};
   ir::TensorId confidence{};
   ir::TensorId hidden_rows{};
@@ -3019,8 +3034,8 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
       if (segment.rows == 0) return Refused("visible counts of no rows");
       for (std::uint32_t row = 0; row < segment.rows; ++row) {
         out.push_back(
-            static_cast<std::int64_t>(std::min((std::uint64_t{segment.past} + row + 1) / c.block,
-                                               std::min(input.visible_capacity, input.read))));
+            static_cast<std::int64_t>(std::min({(std::uint64_t{segment.past} + row + 1) / c.block,
+                                                input.visible_capacity, input.read})));
       }
       return out.Finish();
     }
@@ -3193,18 +3208,19 @@ std::expected<void, std::string> VisitWeightBindings(
             in->def->kind == "head.linear" && in->def->roles[role].name == "weight"
                 ? static_cast<std::uint64_t>(in->params.Int("rows"))
                 : 0;
-        const WeightBindingView binding{
-            .ref = *ref,
-            .artifact = spec.stages[ref->stage].artifact,
-            .format = f->format,
-            .parts = f->parts,
-            .rows_per_token = rows ? in->def->side_count(*in) : 0,
-            .head_rows = in->site == Site::kOutput && in->def->roles[role].name == "weight"
-                             ? (selected_rows ? selected_rows : f->format.shape.ne[1])
-                             : 0,
-            .use_stage = stage,
-            .use_component = in->index,
-            .use_role = static_cast<std::uint16_t>(role)};
+        std::uint64_t head_rows = 0;
+        if (in->site == Site::kOutput && in->def->roles[role].name == "weight") {
+          head_rows = selected_rows ? selected_rows : f->format.shape.ne[1];
+        }
+        const WeightBindingView binding{.ref = *ref,
+                                        .artifact = spec.stages[ref->stage].artifact,
+                                        .format = f->format,
+                                        .parts = f->parts,
+                                        .rows_per_token = rows ? in->def->side_count(*in) : 0,
+                                        .head_rows = head_rows,
+                                        .use_stage = stage,
+                                        .use_component = in->index,
+                                        .use_role = static_cast<std::uint16_t>(role)};
         if (auto result = visitor(binding); !result) return result;
       }
     }
@@ -3240,6 +3256,7 @@ std::expected<std::vector<std::string>, std::string> FoldTensors(const spec::Mod
     });
   if (!error.empty()) return Refused(std::move(error));
   std::vector<std::string> out;
+  out.reserve(names.size());
   for (auto name : names) out.emplace_back(name);
   return out;
 }
@@ -3276,7 +3293,8 @@ std::expected<void, std::string> ValidateFoldReceipts(const spec::ModelSpec& mod
       const auto at = tensors.find(name);
       if (at == tensors.end() || (!at->second->storage.empty() && at->second->storage != name))
         return Refused("preprocessing receipt does not name canonical tensor storage");
-      if (!receipt.source && (receipt.name == "norm.plus_one" || receipt.name == "ssm.a_neg_exp" ||
+      if (!receipt.source &&
+          (receipt.name == "norm.plus_one" || receipt.name == "ssm.a_neg_exp" ||
            receipt.name == "attn.softplus_scale") &&
           (at->second->format.encoding != format::Encoding::kF32 ||
            at->second->part != format::PartRole::kData))

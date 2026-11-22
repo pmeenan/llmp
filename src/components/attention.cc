@@ -476,36 +476,41 @@ constexpr std::uint32_t RotationBlock(std::uint64_t dim) {
 }
 
 struct Dims {
-  Encoding kv_encoding;
-  std::uint64_t width, heads, kv_heads, kd, vd, rope_dims, rope_offset;
-  std::uint32_t window, rotated_dims;
-  bool sandwich, bare, qk_norm, qk_norm_unweighted, neox, freqs, kv_tie, v_norm, borrowed,
-      stateless, shared;
-  bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
-  bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate, padded_v;
-  bool chunked_attention, attn_temp_tuning, hidden_norm, injected;
+  Encoding kv_encoding = Encoding::kF16;
+  std::uint64_t width = 0, heads = 0, kv_heads = 0, kd = 0, vd = 0, rope_dims = 0, rope_offset = 0;
+  std::uint32_t window = 0, rotated_dims = 0;
+  bool sandwich = false, bare = false, qk_norm = false, qk_norm_unweighted = false, neox = false,
+       freqs = false, kv_tie = false, v_norm = false, borrowed = false, stateless = false,
+       shared = false;
+  bool qkv_bias = false, scale_scores = false, explicit_scores = false, sinks = false,
+       output_gate = false, yarn_enabled = false, llama3_rope = false;
+  bool parallel = false, longrope = false, qkv_fused = false, layer_norm = false,
+       output_bias = false, separate_output_gate = false, padded_v = false;
+  bool chunked_attention = false, attn_temp_tuning = false, hidden_norm = false, injected = false;
   // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
-  bool q_scale, kv_input_norms, normed, kv_streams, kv_conv_dynamic, kv_conv_residual,
-      relative_bias, row_sinks;
-  float q_clip, k_clip, log_floor, log_alpha, kv_conv_scale, rel_clip;
-  std::uint32_t kv_conv, rel_dim, rel_extent;
+  bool q_scale = false, kv_input_norms = false, normed = false, kv_streams = false,
+       kv_conv_dynamic = false, kv_conv_residual = false, relative_bias = false, row_sinks = false;
+  float q_clip = 0.0F, k_clip = 0.0F, log_floor = 0.0F, log_alpha = 0.0F, kv_conv_scale = 0.0F,
+        rel_clip = 0.0F;
+  std::uint32_t kv_conv = 0, rel_dim = 0, rel_extent = 0;
   [[nodiscard]] bool log_scaling() const { return log_floor > 0.0F; }
   // A block-quantized cache of 16 levels (Q4_0) stores Hadamard-rotated keys
   // and values (attention_core.h EmitHadamardRows): rot_k values of each
   // head at a time (the largest power of two dividing key_dim, 64 to 512;
   // the queries rotate alike), rot_v (64) of each value head (the output
   // rotates back). Q8_0's 255 levels track F16 unrotated (KVQ4's gates).
-  bool kv_rotate;
-  std::uint32_t rot_k, rot_v;
-  std::uint64_t cells;
-  DynamicConv conv;
+  bool kv_rotate = false;
+  std::uint32_t rot_k = 0, rot_v = 0;
+  std::uint64_t cells = 0;
+  DynamicConv conv{};
   std::array<std::uint64_t, 3> rope_axes{};
   std::array<std::uint32_t, 4> rope_sections{};  // all 0: one section
-  std::uint32_t target_layer;
-  std::uint32_t kv_layer;
-  float eps, post_eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor,
-      attn_factor, value_scale, attn_temp_floor_scale, attn_temp_scale;
-  YarnParams yarn;
+  std::uint32_t target_layer = 0;
+  std::uint32_t kv_layer = 0;
+  float eps = 0.0F, post_eps = 0.0F, scale = 0.0F, softcap = 0.0F, base = 0.0F, freq_scale = 0.0F,
+        low_freq_factor = 0.0F, high_freq_factor = 0.0F, attn_factor = 0.0F, value_scale = 0.0F,
+        attn_temp_floor_scale = 0.0F, attn_temp_scale = 0.0F;
+  YarnParams yarn{};
 };
 // Whether its rotation is multi-section (rope_sections given).
 bool MultiSection(const Dims& d) {
@@ -524,18 +529,20 @@ Dims DimsOf(const Instance& in) {
                                                      : std::array<std::uint64_t, 3>{a0, a1, a2};
   const bool llama3_rope = p.Flag("llama3_rope");
   const bool yarn_enabled = !llama3_rope && (p.Flag("yarn") || p.Real("rope_factor") > 1.0);
-  const float yarn_factor = p.Given("rope_factor")
-                                ? F32(p.Real("rope_factor"))
-                                : ((p.Flag("yarn") || llama3_rope) && p.Real("rope_scale") < 1.0
-                                       ? F32(1.0 / p.Real("rope_scale"))
-                                       : F32(p.Real("rope_factor")));
+  float yarn_factor = F32(p.Real("rope_factor"));
+  if (!p.Given("rope_factor") && (p.Flag("yarn") || llama3_rope) && p.Real("rope_scale") < 1.0) {
+    yarn_factor = F32(1.0 / p.Real("rope_scale"));
+  }
   const std::uint32_t yarn_ctx = p.Given("yarn_context")
                                      ? static_cast<std::uint32_t>(p.Int("yarn_context"))
                                      : in.stage.context;
   const auto enc_name = p.Name("kv_encoding");
-  const Encoding kv_enc = enc_name == "q8_0"   ? Encoding::kQ8_0
-                          : enc_name == "q4_0" ? Encoding::kQ4_0
-                                               : Encoding::kF16;
+  Encoding kv_enc = Encoding::kF16;
+  if (enc_name == "q8_0") {
+    kv_enc = Encoding::kQ8_0;
+  } else if (enc_name == "q4_0") {
+    kv_enc = Encoding::kQ4_0;
+  }
   const bool parallel = !borrowed && p.Flag("parallel");
   const bool longrope = !borrowed && p.Flag("longrope");
   const bool qkv_fused = !borrowed && p.Flag("qkv_fused");
@@ -848,7 +855,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.separate_output_gate) out.push_back(Role(kGate, {d.width, d.heads * d.vd}));
   if (d.qkv_fused) {
     out.push_back(
-        Role(kQkv, {d.width, d.heads * q_stride + d.kv_heads * d.kd + d.kv_heads * d.vd}));
+        Role(kQkv, {d.width, (d.heads * q_stride) + (d.kv_heads * d.kd) + (d.kv_heads * d.vd)}));
   } else {
     out.push_back(Role(kQ, {qkv_in, d.heads * q_stride}));
   }
@@ -1018,8 +1025,8 @@ ir::RopeParams Rotation(const Instance& in, const Dims& d) {
     float attn_factor = d.attn_factor;
     if (attn_factor <= 0.0F) {
       if (d.yarn.factor > 1.0F && d.yarn.context > 0) {
-        attn_factor = std::sqrt(1.0F + std::log(d.yarn.factor) /
-                                           std::log(static_cast<float>(d.yarn.context)));
+        attn_factor = std::sqrt(
+            1.0F + (std::log(d.yarn.factor) / std::log(static_cast<float>(d.yarn.context))));
       } else {
         attn_factor = 1.0F;
       }
@@ -1419,7 +1426,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     k_product = b.Cont(
         b.View(qkv, shape_k, ViewStrides(4, qkvd.nb[1], 0, shape_k), d.heads * q_stride * 4));
     v_product = b.Cont(b.View(qkv, shape_v, ViewStrides(4, qkvd.nb[1], 0, shape_v),
-                              (d.heads * q_stride + d.kv_heads * d.kd) * 4));
+                              ((d.heads * q_stride) + (d.kv_heads * d.kd)) * 4));
   }
   if (f.stream_needed) {
     if (!d.qkv_fused) q_full = projection(kQ, kQBias);
@@ -1434,11 +1441,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       std::vector<float> row_scales(rows, 1.0F);
       for (const SegmentRows& seg : f.step.segments()) {
         for (std::uint32_t i = 0; i < seg.rows; ++i) {
-          const double pos = static_cast<double>(std::uint64_t{seg.past} + i);
+          const auto pos = static_cast<double>(std::uint64_t{seg.past} + i);
           const double bucket =
               std::floor((pos + 1.0) / static_cast<double>(d.attn_temp_floor_scale));
           row_scales[seg.first_row + i] = static_cast<float>(
-              std::log(bucket + 1.0) * static_cast<double>(d.attn_temp_scale) + 1.0);
+              (std::log(bucket + 1.0) * static_cast<double>(d.attn_temp_scale)) + 1.0);
         }
       }
       const bool uniform =
@@ -1835,11 +1842,17 @@ std::expected<void, std::string> Reference(RefIO& io) {
         })) {
       return std::unexpected("stateless attention reference: positions are not exact int32 values");
     }
-  } else if (io.stream.size() != width * rows || io.state.size() != io.segments.size() ||
-             io.state_cells.size() != (d.stateless      ? 0U
-                                       : d.kv_conv != 0 ? 4U
-                                                        : 2U)) {
-    return std::unexpected("attention reference: stream or state of another shape");
+  } else {
+    std::size_t expected_state_cells = 2U;
+    if (d.stateless) {
+      expected_state_cells = 0U;
+    } else if (d.kv_conv != 0) {
+      expected_state_cells = 4U;
+    }
+    if (io.stream.size() != width * rows || io.state.size() != io.segments.size() ||
+        io.state_cells.size() != expected_state_cells) {
+      return std::unexpected("attention reference: stream or state of another shape");
+    }
   }
   std::array<std::vector<float>, kRoles.size()> adjusted;
   if (in.params.Flag("norm_zero_centered")) {
@@ -2051,7 +2064,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
   const auto clip_and_log = [&](std::vector<double>& values, std::uint64_t dim, double clip) {
     if (clip > 0.0) L2ClipRef(values, dim, clip);
-    if (!d.log_scaling()) return;
+    if (!d.log_scaling() || rows == 0) return;
     const std::uint64_t per_row = values.size() / rows;
     for (std::uint64_t r = 0; r < rows; ++r) {
       const double tau = LogScaleRef(row_pos[r], d.log_floor, d.log_alpha);
@@ -2066,9 +2079,13 @@ std::expected<void, std::string> Reference(RefIO& io) {
   if (d.k_clip > 0.0F && !k.empty()) L2ClipRef(k, d.kd, d.k_clip);
   std::vector<double> rel_table;
   if (d.relative_bias) {
-    std::vector<double> states = Product(weight(kRel), width, d.heads * d.rel_dim, normalized);
+    if (d.heads == 0 || d.rel_dim == 0) {
+      return std::unexpected("attention reference: zero relative bias dimensions");
+    }
+    const std::uint64_t rel_stride = d.heads * d.rel_dim;
+    std::vector<double> states = Product(weight(kRel), width, rel_stride, normalized);
     const auto rs = weight(kRelScale);
-    for (std::size_t i = 0; i < states.size(); ++i) states[i] *= rs[i % (d.heads * d.rel_dim)];
+    for (std::size_t i = 0; i < states.size(); ++i) states[i] *= rs[i % rel_stride];
     clip_and_log(states, d.rel_dim, d.rel_clip);
     const auto proj = weight(kRelProj);  // [rel_dim, rel_extent]: (i, e) at e * rel_dim + i
     rel_table.assign(rows * d.heads * d.rel_extent, 0.0);
@@ -2096,7 +2113,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
         for (std::size_t axis = 0; axis < d.rope_axes.size(); ++axis) {
           const std::uint64_t axis_dims = d.rope_axes[axis];
           if (axis_dims == 0) continue;
-          const std::int64_t pos = pos_at(r + rows * axis);
+          const std::int64_t pos = pos_at(r + (rows * axis));
           ir::RopeParams rp = rope;
           rp.dims = static_cast<std::uint32_t>(axis_dims);
           rp.offset = static_cast<std::uint32_t>(offset);
@@ -2118,7 +2135,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (std::uint64_t r = 0; r < rows; ++r) {
       for (std::uint64_t h = 0; h < d.heads; ++h) {
         const std::uint64_t kh = h / group;
-        const double* qh = &q[(r * d.heads + h) * d.kd];
+        const double* qh = &q[((r * d.heads) + h) * d.kd];
         const double sink_logit = (d.sinks && !sinks.empty())
                                       ? static_cast<double>(sinks[h])
                                       : -std::numeric_limits<double>::infinity();
@@ -2131,7 +2148,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
           }
           double dot = 0.0;
           for (std::uint64_t j = 0; j < d.kd; ++j) {
-            dot += qh[j] * score_mult * k[(c * d.kv_heads + kh) * d.kd + j];
+            dot += qh[j] * score_mult * k[(((c * d.kv_heads) + kh) * d.kd) + j];
           }
           if (d.softcap > 0.0F) dot = d.softcap * std::tanh(dot / d.softcap);
           dot += mask;
@@ -2143,13 +2160,13 @@ std::expected<void, std::string> Reference(RefIO& io) {
           sc = std::isinf(sc) ? 0.0 : std::exp(sc - top);
           sum += sc;
         }
-        double* out = &attended[(r * d.heads + h) * d.vd];
+        double* out = &attended[((r * d.heads) + h) * d.vd];
         if (sum == 0.0) continue;
         for (std::uint64_t c = 0; c < rows; ++c) {
           if (score[c] == 0.0) continue;
           const double pc = score[c] / sum;
           for (std::uint64_t j = 0; j < d.vd; ++j) {
-            out[j] += pc * v[(c * d.kv_heads + kh) * d.vd + j];
+            out[j] += pc * v[(((c * d.kv_heads) + kh) * d.vd) + j];
           }
         }
       }
@@ -2187,8 +2204,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
     }
     const double bucket =
         std::floor((static_cast<double>(pos) + 1.0) / static_cast<double>(d.attn_temp_floor_scale));
-    const double temp_scale = static_cast<double>(
-        static_cast<float>(std::log(bucket + 1.0) * static_cast<double>(d.attn_temp_scale) + 1.0));
+    const auto temp_scale = static_cast<double>(static_cast<float>(
+        (std::log(bucket + 1.0) * static_cast<double>(d.attn_temp_scale)) + 1.0));
     auto row_q = std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd);
     for (double& val : row_q) val *= temp_scale;
   };
@@ -2336,10 +2353,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
           // these arithmetic held positions (c < end above); the device mask
           // bounds it explicitly (engine/step_inputs.cc).
           visible[c] =
-              held >= 0 &&
-                      (held <= p ? in_win : d.injected && held < static_cast<std::int64_t>(end))
-                  ? 1U
-                  : 0U;
+              held >= 0 && (held <= p ? in_win : d.injected && std::cmp_less(held, end)) ? 1U : 0U;
           bias_at(held);
         }
         AttendCacheRow(
@@ -2408,9 +2422,9 @@ std::expected<SpatialShape, std::string> DenseSpatialShape(const Instance& insta
 }
 
 std::uint64_t DenseSpatialTemporaries(const Instance& instance, SpatialShape shape) {
-  return shape.height * shape.height * static_cast<std::uint64_t>(instance.params.Int("heads")) *
-             shape.images +
-         6ULL * *SpatialElements(shape);
+  return (shape.height * shape.height * static_cast<std::uint64_t>(instance.params.Int("heads")) *
+          shape.images) +
+         (6ULL * SpatialElements(shape).value_or(0));
 }
 SpatialShape DenseSpatialCarry(SpatialShape shape) {
   return {shape.height, shape.height, 1, shape.images};
@@ -2436,7 +2450,8 @@ std::expected<void, std::string> DenseSpatialReference(SpatialRefIO& io) {
   for (std::uint64_t n = 0; n < images; ++n)
     for (std::uint64_t a = 0; a < axes; ++a)
       for (std::uint64_t r = 0; r < joint; ++r)
-        planar[r + joint * (a + axes * n)] = io.auxiliary[n * joint + r + joint * images * a];
+        planar[r + (joint * (a + (axes * n)))] =
+            io.auxiliary[(n * joint) + r + (joint * images * a)];
   SpatialRefIO planes{.instance = io.instance,
                       .shape = io.shape,
                       .input = io.input,

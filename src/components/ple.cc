@@ -153,8 +153,8 @@ std::expected<void, std::string> NgramRows(const Instance& in,
     // The predecessor s positions back; missing (before the sequence) or
     // an EOS cuts everything at or before it, which then reads as EOS.
     const bool missing = s > position;
-    const std::int64_t t = missing ? -1 : history[position - s];
-    cut = cut || t < 0 || static_cast<std::uint64_t>(t) == eos;
+    const std::int64_t t = missing ? -1 : history[static_cast<std::size_t>(position - s)];
+    cut = cut || t < 0 || std::cmp_equal(t, eos);
     ctx[s] = cut ? eos : static_cast<std::uint64_t>(t);
   }
   for (std::uint32_t n = 2; n <= n_gram; ++n) {
@@ -278,6 +278,9 @@ std::expected<FragmentOut, std::string> PleEmit(Fragment& f) {
     return std::unexpected("an n-gram block without its input");
   const std::uint64_t rows = f.step.rows();
   const std::uint64_t hw = d.hw();
+  if (hw == 0) {
+    return std::unexpected("ple reference: zero hidden width");
+  }
   const std::uint64_t hist = d.history();
   const auto segments = f.step.segments();
   const bool one = segments.size() == 1;
@@ -365,6 +368,9 @@ std::expected<void, std::string> PleCommit(Fragment& f) {
   const Instance& in = f.instance;
   const PleDims d = PleDimsOf(in);
   const std::uint64_t hw = d.hw();
+  if (hw == 0) {
+    return std::unexpected("ple reference: zero hidden width");
+  }
   const std::uint64_t hist = d.history();
   const auto segments = f.step.segments();
   for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -388,6 +394,9 @@ std::expected<void, std::string> PleReference(RefIO& io) {
   const Instance& in = *io.instance;
   const PleDims d = PleDimsOf(in);
   const std::uint64_t hw = d.hw();
+  if (hw == 0) {
+    return std::unexpected("ple reference: zero hidden width");
+  }
   const std::uint64_t hist = d.history();
   const std::uint64_t rows = io.rows();
   const std::uint64_t side = rows == 0 ? 0 : io.side.size() / rows;
@@ -421,7 +430,12 @@ std::expected<void, std::string> PleReference(RefIO& io) {
         dot += key[at] * query[at];
       }
       dot /= std::sqrt(static_cast<double>(d.width));
-      const double sgn = dot > 0.0 ? 1.0 : (dot < 0.0 ? -1.0 : 0.0);
+      double sgn = 0.0;
+      if (dot > 0.0) {
+        sgn = 1.0;
+      } else if (dot < 0.0) {
+        sgn = -1.0;
+      }
       const double gate =
           1.0 / (1.0 + std::exp(-(sgn * std::sqrt(std::max(std::fabs(dot), 1e-6)))));
       for (std::uint64_t i = 0; i < d.width; ++i) {

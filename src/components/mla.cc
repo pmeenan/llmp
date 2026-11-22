@@ -269,7 +269,7 @@ bool IsLatentCache(const Dims& d) {
 float AttentionScale(const Dims& d) {
   float scale = 1.0F / std::sqrt(static_cast<float>(d.qk_dim()));
   if (!d.plain_softmax && d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
-    const float mscale = 0.1F * d.yarn_log_multiplier * std::log(d.rope_factor) + 1.0F;
+    const float mscale = (0.1F * d.yarn_log_multiplier * std::log(d.rope_factor)) + 1.0F;
     scale *= (mscale * mscale);
   }
   return scale;
@@ -278,8 +278,8 @@ float AttentionScale(const Dims& d) {
 double AttentionScoreScale(const Dims& d) {
   double scale = 1.0 / std::sqrt(static_cast<double>(d.qk_dim()));
   if (!d.plain_softmax && d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
-    const double mscale = 0.1 * static_cast<double>(d.yarn_log_multiplier) *
-                              std::log(static_cast<double>(d.rope_factor)) +
+    const double mscale = (0.1 * static_cast<double>(d.yarn_log_multiplier) *
+                           std::log(static_cast<double>(d.rope_factor))) +
                           1.0;
     scale *= (mscale * mscale);
   }
@@ -292,8 +292,9 @@ bool TemperatureScaled(const Dims& d) { return d.attn_temp_scale > 0.0F && d.att
 // get_llama_4_attn_scale, computed in double and rounded once to F32.
 float QueryTemperature(const Dims& d, std::uint64_t pos) {
   if (!TemperatureScaled(d)) return 1.0F;
-  const double bucket = static_cast<double>(pos / d.attn_temp_length);
-  return static_cast<float>(1.0 + static_cast<double>(d.attn_temp_scale) * std::log1p(bucket));
+  const std::uint64_t bucket = pos / d.attn_temp_length;
+  return static_cast<float>(
+      1.0 + (static_cast<double>(d.attn_temp_scale) * std::log1p(static_cast<double>(bucket))));
 }
 
 // A segment's query temperature when all its rows share one (a decode row, or
@@ -591,7 +592,7 @@ inline constexpr std::array kExpandedPrefill{
 // rotary key's repeat (F32).
 std::uint64_t ExpandedHeadBytes(const Dims& d, std::uint64_t read) {
   const std::uint64_t columns = (d.qk_nope_dim + d.v_dim) * 4 * (d.split_kv_b ? 1 : 2);
-  return read * (columns + d.qk_dim() * 6 + d.v_dim * 2 + d.qk_rope_dim * 4);
+  return read * (columns + (d.qk_dim() * 6) + (d.v_dim * 2) + (d.qk_rope_dim * 4));
 }
 
 // Whether kv_b can be expanded over cells: merged kv_b is dense (the
@@ -636,7 +637,7 @@ std::uint64_t ExpandedStepBytes(ir::Builder& b, const Dims& d, ir::TensorId k_b,
 // 1.00-1.01x of main's whole-process peak (GLM's three GGUFs at 8K and 32K,
 // Mistral Small 4 at 4,096 and 7,680 tokens; D-085's memory check).
 std::uint64_t AbsorbedBytes(const Dims& d, std::uint64_t rows) {
-  return rows * d.heads * (2 * d.kv_lora_rank + d.qk_rope_dim + d.v_dim) * 4;
+  return rows * d.heads * ((2 * d.kv_lora_rank) + d.qk_rope_dim + d.v_dim) * 4;
 }
 // The bytes a segment's expanded form may hold: AbsorbedBytes times
 // kExpandedBudget (GLM32K: 1 kept the deepest 4,096-row chunks of a 32,768-token
@@ -678,13 +679,14 @@ std::uint64_t ExpandedGroup(const Dims& d, const StepContext& step, const Segmen
   };
   if (!prompt(step.phase()) || (seg.origin_phase && !prompt(*seg.origin_phase))) return 0;
   if (step.mla_prefill() == MlaPrefill::kMeasured) {
-    const auto band = std::ranges::find_if(kExpandedPrefill, [&](const ExpandedPrefillBand& e) {
-      return e.arch == step.device_arch() && e.kv_lora_rank == d.kv_lora_rank &&
-             e.qk_rope_dim == d.qk_rope_dim && e.qk_nope_dim == d.qk_nope_dim &&
-             e.v_dim == d.v_dim && e.heads == d.heads && seg.rows >= e.min_rows &&
-             (e.max_rows == 0 || seg.rows <= e.max_rows) && read >= e.min_read &&
-             read <= e.max_read;
-    });
+    const auto* const band =
+        std::ranges::find_if(kExpandedPrefill, [&](const ExpandedPrefillBand& e) {
+          return e.arch == step.device_arch() && e.kv_lora_rank == d.kv_lora_rank &&
+                 e.qk_rope_dim == d.qk_rope_dim && e.qk_nope_dim == d.qk_nope_dim &&
+                 e.v_dim == d.v_dim && e.heads == d.heads && seg.rows >= e.min_rows &&
+                 (e.max_rows == 0 || seg.rows <= e.max_rows) && read >= e.min_read &&
+                 read <= e.max_read;
+        });
     if (band == kExpandedPrefill.end()) return 0;
   }
   const std::uint64_t budget = ExpandedBudget(d, seg.rows);
@@ -1224,10 +1226,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> k_r_all(d.qk_rope_dim * rows);
   for (std::uint64_t r = 0; r < rows; ++r) {
     for (std::uint64_t i = 0; i < d.kv_lora_rank; ++i) {
-      c_kv[r * d.kv_lora_rank + i] = kva[r * d.kv_a_width + i];
+      c_kv[(r * d.kv_lora_rank) + i] = kva[(r * d.kv_a_width) + i];
     }
     for (std::uint64_t i = 0; i < d.qk_rope_dim; ++i) {
-      k_r_all[r * d.qk_rope_dim + i] = kva[r * d.kv_a_width + d.kv_lora_rank + i];
+      k_r_all[(r * d.qk_rope_dim) + i] = kva[(r * d.kv_a_width) + d.kv_lora_rank + i];
     }
   }
   RmsRows(c_kv, d.kv_lora_rank, d.eps, weight(kKvANorm));
@@ -1249,10 +1251,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
         float* kb_h = &synth_kb[h * d.kv_lora_rank * d.qk_nope_dim];
         for (std::uint64_t k_idx = 0; k_idx < d.qk_nope_dim; ++k_idx) {
           for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
-            kb_h[j * d.qk_nope_dim + k_idx] = kvb_h[k_idx * d.kv_lora_rank + j];
+            kb_h[(j * d.qk_nope_dim) + k_idx] = kvb_h[(k_idx * d.kv_lora_rank) + j];
           }
         }
-        std::copy_n(kvb_h + d.qk_nope_dim * d.kv_lora_rank, d.v_dim * d.kv_lora_rank,
+        std::copy_n(kvb_h + (d.qk_nope_dim * d.kv_lora_rank), d.v_dim * d.kv_lora_rank,
                     &synth_vb[h * d.v_dim * d.kv_lora_rank]);
       }
     }
@@ -1265,11 +1267,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
     std::vector<double> k_lat(rows * kd, 0.0);
 
     std::uint64_t cur_row = 0;
-    for (std::size_t si = 0; si < io.segments.size(); ++si) {
-      const RefSegment& seg = io.segments[si];
+    for (const RefSegment& seg : io.segments) {
       for (std::uint64_t t = 0; t < seg.rows; ++t) {
         const std::uint64_t r = cur_row + t;
-        const std::int64_t pos = static_cast<std::int64_t>(seg.past + t);
+        const auto pos = static_cast<std::int64_t>(seg.past + t);
 
         std::vector<double> k_r_token(d.qk_rope_dim);
         if (d.qk_rope_dim > 0) {
@@ -1281,12 +1282,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
         std::copy_n(&c_kv[r * d.kv_lora_rank], d.kv_lora_rank, &k_lat[r * kd]);
         if (d.qk_rope_dim > 0) {
-          std::copy_n(k_r_token.begin(), d.qk_rope_dim, &k_lat[r * kd + d.kv_lora_rank]);
+          std::copy_n(k_r_token.begin(), d.qk_rope_dim, &k_lat[(r * kd) + d.kv_lora_rank]);
         }
 
         for (std::uint64_t h = 0; h < d.heads; ++h) {
-          const double* q_nope_src = &q_raw[r * d.heads * qk_dim + h * qk_dim];
-          double* q_dst = &q_lat[r * d.heads * kd + h * kd];
+          const double* q_nope_src = &q_raw[(r * d.heads * qk_dim) + (h * qk_dim)];
+          double* q_dst = &q_lat[(r * d.heads * kd) + (h * kd)];
           const float* kb_h = &w_kb[h * (d.kv_lora_rank * d.qk_nope_dim)];
           for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
             const float* kb_row = &kb_h[j * d.qk_nope_dim];
@@ -1327,8 +1328,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const std::uint64_t r = cur_row + t;
         const std::uint64_t read_cells = seg.past + t + 1;
         std::vector<std::uint8_t> visible(read_cells, 1);
-        std::span<const double> q_row(q_lat.data() + r * d.heads * kd, d.heads * kd);
-        std::span<double> out_row(attended.data() + r * d.heads * vd, d.heads * vd);
+        std::span<const double> q_row(q_lat.data() + (r * d.heads * kd), d.heads * kd);
+        std::span<double> out_row(attended.data() + (r * d.heads * vd), d.heads * vd);
         std::vector<double> v_cache_view(read_cells * vd);
         for (std::uint64_t c = 0; c < read_cells; ++c) {
           std::copy_n(&k_cache[c * kd], vd, &v_cache_view[c * vd]);
@@ -1342,8 +1343,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
     std::vector<double> v_flat(rows * d.heads * d.v_dim, 0.0);
     for (std::uint64_t r = 0; r < rows; ++r) {
       for (std::uint64_t h = 0; h < d.heads; ++h) {
-        const double* att_h = &attended[r * d.heads * vd + h * vd];
-        double* v_dst = &v_flat[r * d.heads * d.v_dim + h * d.v_dim];
+        const double* att_h = &attended[(r * d.heads * vd) + (h * vd)];
+        double* v_dst = &v_flat[(r * d.heads * d.v_dim) + (h * d.v_dim)];
         const float* vb_h = &w_vb[h * (d.v_dim * d.kv_lora_rank)];
         for (std::uint64_t m = 0; m < d.v_dim; ++m) {
           const float* vb_row = &vb_h[m * d.kv_lora_rank];
@@ -1380,11 +1381,11 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const float* kb_h = &w_kb[h * d.kv_lora_rank * d.qk_nope_dim];
       for (std::uint64_t k_idx = 0; k_idx < d.qk_nope_dim; ++k_idx) {
         for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
-          kvb_h[k_idx * d.kv_lora_rank + j] = kb_h[j * d.qk_nope_dim + k_idx];
+          kvb_h[(k_idx * d.kv_lora_rank) + j] = kb_h[(j * d.qk_nope_dim) + k_idx];
         }
       }
       std::copy_n(&w_vb[h * d.v_dim * d.kv_lora_rank], d.v_dim * d.kv_lora_rank,
-                  kvb_h + d.qk_nope_dim * d.kv_lora_rank);
+                  kvb_h + (d.qk_nope_dim * d.kv_lora_rank));
     }
   }
   const std::span<const float> w_kvb =
@@ -1397,11 +1398,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> v(rows * d.heads * d.v_dim);
 
   std::uint64_t cur_row = 0;
-  for (std::size_t si = 0; si < io.segments.size(); ++si) {
-    const RefSegment& seg = io.segments[si];
+  for (const RefSegment& seg : io.segments) {
     for (std::uint64_t t = 0; t < seg.rows; ++t) {
       const std::uint64_t r = cur_row + t;
-      const std::int64_t pos = static_cast<std::int64_t>(seg.past + t);
+      const auto pos = static_cast<std::int64_t>(seg.past + t);
 
       std::vector<double> k_r_token(d.qk_rope_dim);
       if (d.qk_rope_dim > 0) {
@@ -1412,8 +1412,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
       }
 
       for (std::uint64_t h = 0; h < d.heads; ++h) {
-        const double* q_src = &q_raw[r * d.heads * qk_dim + h * qk_dim];
-        double* q_dst = &q[r * d.heads * qk_dim + h * qk_dim];
+        const double* q_src = &q_raw[(r * d.heads * qk_dim) + (h * qk_dim)];
+        double* q_dst = &q[(r * d.heads * qk_dim) + (h * qk_dim)];
         std::copy_n(q_src, d.qk_nope_dim, q_dst);
         if (d.qk_rope_dim > 0) {
           std::vector<double> q_rope_token(d.qk_rope_dim);
@@ -1425,9 +1425,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
         }
 
         const std::uint64_t kv_dim = d.qk_nope_dim + d.v_dim;
-        const double* kv_src = &kv_b[r * d.heads * kv_dim + h * kv_dim];
-        double* k_dst = &k[r * d.heads * qk_dim + h * qk_dim];
-        double* v_dst = &v[r * d.heads * d.v_dim + h * d.v_dim];
+        const double* kv_src = &kv_b[(r * d.heads * kv_dim) + (h * kv_dim)];
+        double* k_dst = &k[(r * d.heads * qk_dim) + (h * qk_dim)];
+        double* v_dst = &v[(r * d.heads * d.v_dim) + (h * d.v_dim)];
         std::copy_n(kv_src, d.qk_nope_dim, k_dst);
         if (d.qk_rope_dim > 0) {
           std::copy_n(k_r_token.begin(), d.qk_rope_dim, k_dst + d.qk_nope_dim);
@@ -1459,8 +1459,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const std::uint64_t r = cur_row + t;
       const std::uint64_t read_cells = seg.past + t + 1;
       std::vector<std::uint8_t> visible(read_cells, 1);
-      std::span<const double> q_row(q.data() + r * d.heads * qk_dim, d.heads * qk_dim);
-      std::span<double> out_row(attended.data() + r * d.heads * d.v_dim, d.heads * d.v_dim);
+      std::span<const double> q_row(q.data() + (r * d.heads * qk_dim), d.heads * qk_dim);
+      std::span<double> out_row(attended.data() + (r * d.heads * d.v_dim), d.heads * d.v_dim);
       AttendCacheRow(q_row, k_cache, v_cache, read_cells, visible, d.heads, d.heads, qk_dim,
                      d.v_dim, 1.0, score_scale * QueryTemperature(d, seg.past + t), 0.0, {},
                      out_row);
@@ -1505,8 +1505,8 @@ void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t p
   const std::uint64_t first = std::uint64_t{past} / length;
   const std::uint64_t last = (std::uint64_t{past} + rows - 1) / length;
   if (first == last) {
-    out.push_back(
-        model::ShapeParameterFact{.value = first << 1U, .next = (first + 1) * length - (rows - 1)});
+    out.push_back(model::ShapeParameterFact{.value = first << 1U,
+                                            .next = ((first + 1) * length) - (rows - 1)});
   } else {
     out.push_back(model::ShapeParameterFact{.value = (std::uint64_t{past} << 1U) | 1ULL,
                                             .next = std::uint64_t{past} + 1ULL});

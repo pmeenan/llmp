@@ -231,7 +231,7 @@ void L2ClipRef(std::span<double> values, std::uint64_t dim, double threshold) {
 }
 
 double LogScaleRef(std::int64_t position, double floor, double alpha) {
-  return 1.0 + alpha * std::log(std::max((static_cast<double>(position) + 1.0) / floor, 1.0));
+  return 1.0 + (alpha * std::log(std::max((static_cast<double>(position) + 1.0) / floor, 1.0)));
 }
 
 ir::TensorId JoinSegmentOutputs(ir::Builder& b, std::span<const ir::TensorId> outputs) {
@@ -309,9 +309,12 @@ void AttendCacheRow(std::span<const double> q_row, std::span<const double> kc,
     const double* qh = &q_row[h * kd];
     // A row's own sink logit (row_sinks) or the head's (sinks).
     const bool sunk = !row_sinks.empty() || !sinks.empty();
-    const double sink = !row_sinks.empty() ? row_sinks[h]
-                        : !sinks.empty()   ? static_cast<double>(sinks[h])
-                                           : 0.0;
+    double sink = 0.0;
+    if (!row_sinks.empty()) {
+      sink = row_sinks[h];
+    } else if (!sinks.empty()) {
+      sink = static_cast<double>(sinks[h]);
+    }
     double top = sunk ? sink : -std::numeric_limits<double>::infinity();
     for (std::uint64_t c = 0; c < read_cells; ++c) {
       if (!visible[c]) {

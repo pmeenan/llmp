@@ -222,8 +222,9 @@ std::expected<SpatialValue, std::string> InputEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> InputReference(SpatialRefIO& io) {
   auto shape = InputShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
-      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!shape || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("an image input reference's operands differ");
   const std::uint64_t plane = shape->width * shape->height;
   io.output.resize(io.input.size());
@@ -354,21 +355,20 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
     return std::unexpected("a position table's corners apply to a resized (side) table only");
   if (const auto side = Side(in); side != 0) {
     if (TwoAxes(in) || auxiliary || !SpatialElements(shape) || shape.images != 1 ||
-        side * side != positions ||
-        shape.channels != static_cast<std::uint64_t>(in.params.Int("channels")) ||
+        side * side != positions || std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
         shape.width > 65536 || shape.height > 65536)
       return std::unexpected("a resized position table's geometry does not hold the value's");
     return shape;
   }
   if (TwoAxes(in)) {
     if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
-        shape.channels != static_cast<std::uint64_t>(in.params.Int("channels")) ||
-        shape.width > positions || shape.height > positions)
+        std::cmp_not_equal(shape.channels, in.params.Int("channels")) || shape.width > positions ||
+        shape.height > positions)
       return std::unexpected("a two-axis position table's geometry does not hold the value's");
     return shape;
   }
   if (auxiliary || !SpatialElements(shape) ||
-      shape.channels != static_cast<std::uint64_t>(in.params.Int("channels")) ||
+      std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
       shape.width * shape.height * shape.images != positions)
     return std::unexpected("a position table's geometry is not the value's");
   return shape;
@@ -384,7 +384,9 @@ std::expected<SpatialValue, std::string> ResizedPositionEmit(SpatialFragment& f)
   if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
     return std::unexpected("a resized position table's operands differ");
   auto& b = f.builder;
-  const std::uint64_t w = shape->width, h = shape->height, c = shape->channels;
+  const std::uint64_t w = shape->width;
+  const std::uint64_t h = shape->height;
+  const std::uint64_t c = shape->channels;
   const std::uint64_t side = Side(f.instance);
   const auto iota = IotaF32(b, std::max({side, w, h}));
   const auto table = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({c, side, side}));
@@ -409,7 +411,9 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
   if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
     return std::unexpected("a two-axis position table's operands differ");
   auto& b = f.builder;
-  const std::uint64_t w = shape->width, h = shape->height, c = shape->channels;
+  const std::uint64_t w = shape->width;
+  const std::uint64_t h = shape->height;
+  const std::uint64_t c = shape->channels;
   const auto positions = static_cast<std::uint64_t>(f.instance.params.Int("positions"));
   const auto table = f.weights[0];
   const auto& format = b.tensor(table).format;
@@ -426,15 +430,20 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
   return SpatialValue{b.Add(b.Add(b.Cont(f.input), x), y), *shape};
 }
 std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
+  const auto table_of = [&] {
+    if (!io.kernel.empty()) return io.kernel;
+    if (io.weights.size() == 1) return io.weights[0];
+    return std::span<const float>{};
+  };
   if (const auto side = Side(io.instance); side != 0) {
     auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
-    const auto table = !io.kernel.empty()
-                           ? io.kernel
-                           : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
-    if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.carry.empty() ||
-        !io.auxiliary.empty())
+    const auto table = table_of();
+    const auto elems = SpatialElements(io.shape);
+    if (!shape || !elems || io.input.size() != *elems || !io.carry.empty() || !io.auxiliary.empty())
       return std::unexpected("a resized position table reference's operands differ");
-    const std::uint64_t w = shape->width, h = shape->height, c = shape->channels;
+    const std::uint64_t w = shape->width;
+    const std::uint64_t h = shape->height;
+    const std::uint64_t c = shape->channels;
     if (table.size() != c * side * side)
       return std::unexpected("a resized position table reference's table differs");
     io.output.resize(io.input.size());
@@ -447,23 +456,23 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
             if (wy == 0) continue;
             for (std::uint64_t i = 0; i < side; ++i) {
               const double wx = CornerWeight(i, x, side, w, HalfPixel(io.instance));
-              if (wx != 0) sum += wx * wy * table[ch + c * (i + side * j)];
+              if (wx != 0) sum += wx * wy * table[ch + (c * (i + (side * j)))];
             }
           }
-          const auto at = x + w * (y + h * ch);
+          const auto at = x + (w * (y + (h * ch)));
           io.output[at] = io.input[at] + sum;
         }
     return {};
   }
   if (!TwoAxes(io.instance)) return RunSpatialStreamReference<>(io);
   auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
-  const auto table = !io.kernel.empty()
-                         ? io.kernel
-                         : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
-  if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.carry.empty() ||
-      !io.auxiliary.empty())
+  const auto table = table_of();
+  const auto elems = SpatialElements(io.shape);
+  if (!shape || !elems || io.input.size() != *elems || !io.carry.empty() || !io.auxiliary.empty())
     return std::unexpected("a two-axis position table reference's operands differ");
-  const std::uint64_t w = shape->width, h = shape->height, c = shape->channels;
+  const std::uint64_t w = shape->width;
+  const std::uint64_t h = shape->height;
+  const std::uint64_t c = shape->channels;
   const auto positions = static_cast<std::uint64_t>(io.instance.params.Int("positions"));
   if (table.size() != c * positions * 2)
     return std::unexpected("a two-axis position table reference's table differs");
@@ -471,8 +480,8 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
   for (std::uint64_t ch = 0; ch < c; ++ch)
     for (std::uint64_t y = 0; y < h; ++y)
       for (std::uint64_t x = 0; x < w; ++x) {
-        const auto at = x + w * (y + h * ch);
-        io.output[at] = io.input[at] + table[ch + c * x] + table[ch + c * (y + positions)];
+        const auto at = x + (w * (y + (h * ch)));
+        io.output[at] = io.input[at] + table[ch + (c * x)] + table[ch + (c * (y + positions))];
       }
   return {};
 }
@@ -509,14 +518,17 @@ std::expected<SpatialValue, std::string> PoolEmit(SpatialFragment& f) {
     return std::unexpected("an average pool's operands differ");
   auto& b = f.builder;
   const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
-  const std::uint64_t w = f.shape.width, h = f.shape.height, c = f.shape.channels;
+  const std::uint64_t w = f.shape.width;
+  const std::uint64_t h = f.shape.height;
+  const std::uint64_t c = f.shape.channels;
   // The k strided views along x summed, then along y, then the average
   // (elementwise adds over views: no reduction op in a stateless graph).
   // Each view keeps a unit step in its first dimension: one column of k
   // (dx) over [k, w / k, h, c], then one row of k (dy) over [w / k, k,
   // h / k, c].
   const auto x = b.Cont(f.input);
-  const std::uint64_t wk = w / k, hk = h / k;
+  const std::uint64_t wk = w / k;
+  const std::uint64_t hk = h / k;
   ir::TensorId across{};
   for (std::uint64_t dx = 0; dx < k; ++dx) {
     const auto v = b.View(x, ir::ShapeOf({1, wk, h, c}), {4, k * 4, w * 4, w * h * 4}, dx * 4);
@@ -534,20 +546,23 @@ std::expected<SpatialValue, std::string> PoolEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> PoolReference(SpatialRefIO& io) {
   auto out = PoolShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+  const auto in_elems = SpatialElements(io.shape);
+  const auto out_elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !in_elems || !out_elems || io.input.size() != *in_elems || !io.kernel.empty() ||
       !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("an average pool reference's operands differ");
   const auto k = static_cast<std::uint64_t>(io.instance.params.Int("kernel"));
-  const std::uint64_t w = io.shape.width, h = io.shape.height;
-  io.output.assign(static_cast<std::size_t>(*SpatialElements(*out)), 0.0);
+  const std::uint64_t w = io.shape.width;
+  const std::uint64_t h = io.shape.height;
+  io.output.assign(static_cast<std::size_t>(*out_elems), 0.0);
   for (std::uint64_t ch = 0; ch < io.shape.channels; ++ch)
     for (std::uint64_t y = 0; y < out->height; ++y)
       for (std::uint64_t x = 0; x < out->width; ++x) {
         double sum = 0;
         for (std::uint64_t dy = 0; dy < k; ++dy)
           for (std::uint64_t dx = 0; dx < k; ++dx)
-            sum += io.input[(x * k + dx) + w * ((y * k + dy) + h * ch)];
-        io.output[x + out->width * (y + out->height * ch)] = sum / static_cast<double>(k * k);
+            sum += io.input[((x * k) + dx) + (w * (((y * k) + dy) + (h * ch)))];
+        io.output[x + (out->width * (y + (out->height * ch)))] = sum / static_cast<double>(k * k);
       }
   return {};
 }
@@ -595,7 +610,8 @@ std::expected<SpatialValue, std::string> MergeEmit(SpatialFragment& f) {
   const std::uint64_t w = column ? f.shape.height : f.shape.width;
   const std::uint64_t h = column ? f.shape.width : f.shape.height;
   const std::uint64_t c = f.shape.channels;
-  const std::uint64_t wk = w / k, hk = h / k;
+  const std::uint64_t wk = w / k;
+  const std::uint64_t hk = h / k;
   const auto x = column ? b.Cont(b.Permute(f.input, {1, 0, 2, 3})) : b.Cont(f.input);
   ir::TensorId merged{};
   for (std::uint64_t dy = 0; dy < k; ++dy) {
@@ -615,21 +631,25 @@ std::expected<SpatialValue, std::string> MergeEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> MergeReference(SpatialRefIO& io) {
   auto out = MergeShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+  const auto in_elems = SpatialElements(io.shape);
+  const auto out_elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !in_elems || !out_elems || io.input.size() != *in_elems || !io.kernel.empty() ||
       !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a spatial merge reference's operands differ");
   const auto k = static_cast<std::uint64_t>(io.instance.params.Int("kernel"));
-  const std::uint64_t w = io.shape.width, h = io.shape.height, c = io.shape.channels;
-  io.output.assign(static_cast<std::size_t>(*SpatialElements(*out)), 0.0);
+  const std::uint64_t w = io.shape.width;
+  const std::uint64_t h = io.shape.height;
+  const std::uint64_t c = io.shape.channels;
+  io.output.assign(static_cast<std::size_t>(*out_elems), 0.0);
   for (std::uint64_t y = 0; y < out->height; ++y)
     for (std::uint64_t x = 0; x < out->width; ++x)
       for (std::uint64_t dy = 0; dy < k; ++dy)
         for (std::uint64_t dx = 0; dx < k; ++dx)
           for (std::uint64_t ch = 0; ch < c; ++ch) {
             const std::uint64_t channel =
-                ((ColumnOrder(io.instance) ? dx * k + dy : dy * k + dx) * c) + ch;
-            io.output[x + out->width * (y + out->height * channel)] =
-                io.input[(x * k + dx) + w * ((y * k + dy) + h * ch)];
+                ((ColumnOrder(io.instance) ? (dx * k) + dy : (dy * k) + dx) * c) + ch;
+            io.output[x + (out->width * (y + (out->height * channel)))] =
+                io.input[((x * k) + dx) + (w * (((y * k) + dy) + (h * ch)))];
           }
   return {};
 }
@@ -719,7 +739,9 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   if (!shape || !f.weights.empty() || f.auxiliary || f.carry)
     return std::unexpected("an axial rotation's operands differ");
   auto& b = f.builder;
-  const std::uint64_t w = shape->width, h = shape->height, n = w * h;
+  const std::uint64_t w = shape->width;
+  const std::uint64_t h = shape->height;
+  const std::uint64_t n = w * h;
   const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
   const std::uint64_t rotated = RotatedChannels(f.instance, shape->channels);
   const std::uint64_t d = rotated / heads / (f.instance.params.Flag("qkv") ? 2 : 1);
@@ -771,14 +793,18 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
 // double.
 std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
   auto shape = RopeShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
-      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!shape || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("an axial rotation reference's operands differ");
-  const std::uint64_t w = shape->width, n = w * shape->height;
+  const std::uint64_t w = shape->width;
+  const std::uint64_t n = w * shape->height;
   const auto rotated = RotatedChannels(io.instance, shape->channels);
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads")) *
                      (io.instance.params.Flag("qkv") ? 2 : 1);
-  const std::uint64_t d = rotated / heads, dims = d / 2, pairs = dims / 2;
+  const std::uint64_t d = rotated / heads;
+  const std::uint64_t dims = d / 2;
+  const std::uint64_t pairs = dims / 2;
   const auto base = static_cast<float>(io.instance.params.Real("base"));
   io.output.assign(io.input.begin(), io.input.end());
   if (SequenceLayout(io.instance)) {
@@ -788,15 +814,16 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
     const auto blocks = static_cast<std::uint64_t>(io.instance.params.Int("blocks"));
     for (std::uint64_t t = 0; t < n; ++t)
       for (std::uint64_t head = 0; head < heads; ++head) {
-        float theta = static_cast<float>(blocks == 0 ? t : t / (n / blocks));
+        auto theta = static_cast<float>(blocks == 0 ? t : t / (n / blocks));
         for (std::uint64_t i = 0; i < half; ++i, theta *= step) {
           const double c = std::cos(static_cast<double>(theta));
           const double s = std::sin(static_cast<double>(theta));
-          const auto a = t + n * (head * d + i);
-          const auto bb = t + n * (head * d + i + half);
-          const double x0 = io.input[a], x1 = io.input[bb];
-          io.output[a] = x0 * c - x1 * s;
-          io.output[bb] = x0 * s + x1 * c;
+          const auto a = t + (n * ((head * d) + i));
+          const auto bb = t + (n * ((head * d) + i + half));
+          const double x0 = io.input[a];
+          const double x1 = io.input[bb];
+          io.output[a] = (x0 * c) - (x1 * s);
+          io.output[bb] = (x0 * s) + (x1 * c);
         }
       }
     return {};
@@ -808,15 +835,16 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
     for (std::uint64_t t = 0; t < n; ++t)
       for (std::uint64_t head = 0; head < heads; ++head)
         for (std::uint64_t axis = 0; axis < 2; ++axis) {
-          float theta = static_cast<float>(axis == 0 ? t / w : t % w);
+          auto theta = static_cast<float>(axis == 0 ? t / w : t % w);
           for (std::uint64_t i = 0; i < pairs; ++i, theta *= step) {
             const double c = std::cos(static_cast<double>(theta));
             const double s = std::sin(static_cast<double>(theta));
-            const auto a = t + n * (head * d + axis * pairs + i);
-            const auto bb = t + n * (head * d + axis * pairs + i + dims);
-            const double x0 = io.input[a], x1 = io.input[bb];
-            io.output[a] = x0 * c - x1 * s;
-            io.output[bb] = x0 * s + x1 * c;
+            const auto a = t + (n * ((head * d) + (axis * pairs) + i));
+            const auto bb = t + (n * ((head * d) + (axis * pairs) + i + dims));
+            const double x0 = io.input[a];
+            const double x1 = io.input[bb];
+            io.output[a] = (x0 * c) - (x1 * s);
+            io.output[bb] = (x0 * s) + (x1 * c);
           }
         }
     return {};
@@ -831,11 +859,12 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
         for (std::uint64_t i = 0; i < pairs; ++i, theta *= step) {
           const double c = std::cos(static_cast<double>(theta));
           const double s = std::sin(static_cast<double>(theta));
-          const auto a = t + n * (head * d + axis * dims + i);
-          const auto bb = t + n * (head * d + axis * dims + i + pairs);
-          const double x0 = io.input[a], x1 = io.input[bb];
-          io.output[a] = x0 * c - x1 * s;
-          io.output[bb] = x0 * s + x1 * c;
+          const auto a = t + (n * ((head * d) + (axis * dims) + i));
+          const auto bb = t + (n * ((head * d) + (axis * dims) + i + pairs));
+          const double x0 = io.input[a];
+          const double x1 = io.input[bb];
+          io.output[a] = (x0 * c) - (x1 * s);
+          io.output[bb] = (x0 * s) + (x1 * c);
         }
       }
   return {};
@@ -857,7 +886,7 @@ bool GeluQuick(const Instance& in) { return in.params.Name("activation") == "gel
 constexpr std::array kGluParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kGluActivations}};
 
-std::expected<SpatialShape, std::string> GluShape(const Instance&, SpatialShape shape,
+std::expected<SpatialShape, std::string> GluShape(const Instance& /*in*/, SpatialShape shape,
                                                   std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape) || !auxiliary || *auxiliary != shape)
     return std::unexpected("a gated activation's gate and up values differ");
@@ -865,17 +894,18 @@ std::expected<SpatialShape, std::string> GluShape(const Instance&, SpatialShape 
 }
 ir::GluKind GluKindOf(const Instance& in) {
   const auto a = in.params.Name("activation");
-  return a == "gelu_tanh"  ? ir::GluKind::kGeGluTanh
-         : a == "gelu_erf" ? ir::GluKind::kGeGluErf
-                           : ir::GluKind::kSwiGlu;
+  if (a == "gelu_tanh") return ir::GluKind::kGeGluTanh;
+  if (a == "gelu_erf") return ir::GluKind::kGeGluErf;
+  return ir::GluKind::kSwiGlu;
 }
 std::expected<SpatialValue, std::string> GluEmit(SpatialFragment& f) {
   auto shape =
       GluShape(f.instance, f.shape, f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!shape || !f.weights.empty() || f.carry)
+  if (!shape || !f.auxiliary || !f.weights.empty() || f.carry)
     return std::unexpected("a gated activation's operands differ");
   auto& b = f.builder;
-  const auto gate = b.Cont(f.input), up = b.Cont(f.auxiliary->tensor);
+  const auto gate = b.Cont(f.input);
+  const auto up = b.Cont(f.auxiliary->tensor);
   if (GeluQuick(f.instance)) {
     const auto sigmoid = b.Unary(b.Scale(gate, kGeluQuickCoefficient), ir::UnaryFn::kSigmoid);
     return SpatialValue{b.Mul(b.Mul(gate, sigmoid), up), *shape};
@@ -884,9 +914,9 @@ std::expected<SpatialValue, std::string> GluEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> GluReference(SpatialRefIO& io) {
   auto shape = GluShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *SpatialElements(io.shape) ||
-      io.auxiliary.size() != io.input.size() || !io.kernel.empty() || !io.bias.empty() ||
-      !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!shape || !elems || io.input.size() != *elems || io.auxiliary.size() != io.input.size() ||
+      !io.kernel.empty() || !io.bias.empty() || !io.carry.empty())
     return std::unexpected("a gated activation reference's operands differ");
   const auto kind = GluKindOf(io.instance);
   io.output.resize(io.input.size());
@@ -896,7 +926,7 @@ std::expected<void, std::string> GluReference(SpatialRefIO& io) {
     if (GeluQuick(io.instance))
       a = g / (1 + std::exp(-double{kGeluQuickCoefficient} * g));
     else if (kind == ir::GluKind::kGeGluTanh)
-      a = 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+      a = 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + (0.044715 * g * g * g))));
     else if (kind == ir::GluKind::kGeGluErf)
       a = 0.5 * g * (1 + std::erf(g / std::numbers::sqrt2));
     else
@@ -922,7 +952,7 @@ std::expected<std::vector<RoleShape>, std::string> StandardizeRoles(const Instan
 std::expected<SpatialShape, std::string> StandardizeShape(const Instance& in, SpatialShape shape,
                                                           std::optional<SpatialShape> auxiliary) {
   if (auxiliary || !SpatialElements(shape) ||
-      shape.channels != static_cast<std::uint64_t>(in.params.Int("channels")))
+      std::cmp_not_equal(shape.channels, in.params.Int("channels")))
     return std::unexpected("a standardization's channels are not the value's");
   return shape;
 }
@@ -938,8 +968,8 @@ std::expected<SpatialValue, std::string> StandardizeEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> StandardizeReference(SpatialRefIO& io) {
   auto shape = StandardizeShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.auxiliary.empty() ||
-      !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!shape || !elems || io.input.size() != *elems || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a standardization reference's operands differ");
   // The weights by role (shift, scale): bound ones (io.weights, by their
   // bindings), or the two roles in role order as kernel and bias.

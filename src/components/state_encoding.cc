@@ -20,7 +20,7 @@ namespace {
 // Two serial dense parameter copies (candidate + checked Params), each bounded
 // by the catalog's scalar-only dense schema. No weight or model copy.
 constexpr std::uint64_t kValidationBytes =
-    2 * spec::kMaxParams * (sizeof(spec::Param) + 2 * (spec::kMaxText + 1)) + 4096;
+    (2 * spec::kMaxParams * (sizeof(spec::Param) + (2 * (spec::kMaxText + 1)))) + 4096;
 
 void SetEncoding(spec::ComponentRef& component, std::string_view name) {
   const auto at = std::ranges::lower_bound(component.params, std::string_view("kv_encoding"), {},
@@ -108,7 +108,7 @@ std::expected<std::uint64_t, std::string> KvCacheEncodingBytes(const spec::Model
               return std::unexpected("KV parameter inventory exceeds the catalog bound");
             // Current vector and its replacement can coexist during reserve; copied
             // scalar parameter strings are in the fixed serial validation allowance.
-            const auto added = (component.params.size() + 1) * sizeof(spec::Param) + 512;
+            const auto added = ((component.params.size() + 1) * sizeof(spec::Param)) + 512;
             if (__builtin_add_overflow(bytes, added, &bytes))
               return std::unexpected("KV parameter payment overflows");
           }
@@ -231,9 +231,12 @@ std::expected<std::uint64_t, std::string> RecurrentStateEncodingBytes(
 
 std::expected<void, std::string> ApplyRecurrentStateEncoding(spec::ModelSpec& model,
                                                              format::Encoding encoding) {
-  const std::string_view name = encoding == format::Encoding::kF16   ? "f16"
-                                : encoding == format::Encoding::kF32 ? "f32"
-                                                                     : "";
+  std::string_view name;
+  if (encoding == format::Encoding::kF16) {
+    name = "f16";
+  } else if (encoding == format::Encoding::kF32) {
+    name = "f32";
+  }
   if (name.empty()) return std::unexpected("unknown recurrent state encoding");
   for (auto& stage : model.stages) {
     std::expected<void, std::string> result;

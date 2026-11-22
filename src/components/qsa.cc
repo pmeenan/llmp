@@ -526,7 +526,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
 double Bf16(double x) {
   // The nearest BF16 (ties to even) of the F32 value.
-  const float f = static_cast<float>(x);
+  const auto f = static_cast<float>(x);
   std::uint32_t u = 0;
   std::memcpy(&u, &f, 4);
   if ((u & 0x7F800000U) != 0x7F800000U) {

@@ -37,26 +37,37 @@ std::expected<SpatialValue, std::string> ActivationElementwiseEmit(SpatialFragme
   if (!out || !f.weights.empty() || f.carry)
     return std::unexpected("elementwise activation operands differ");
   const auto activation = f.instance.params.Name("activation");
-  const auto value = activation == "hardtanh"   ? f.builder.Clamp(f.input, -1.0F, 1.0F)
-                     : activation == "relu"     ? f.builder.Unary(f.input, ir::UnaryFn::kRelu)
-                     : activation == "gelu_erf" ? f.builder.Unary(f.input, ir::UnaryFn::kGeluErf)
-                                                : f.builder.Unary(f.input, ir::UnaryFn::kSilu);
+  ir::TensorId value;
+  if (activation == "hardtanh") {
+    value = f.builder.Clamp(f.input, -1.0F, 1.0F);
+  } else if (activation == "relu") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kRelu);
+  } else if (activation == "gelu_erf") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kGeluErf);
+  } else {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kSilu);
+  }
   return SpatialValue{value, *out};
 }
 std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io) {
   auto out = ActivationElementwiseShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(*out) || !io.auxiliary.empty() ||
-      !io.kernel.empty() || !io.bias.empty() || !io.carry.empty())
+  const auto elems = out ? SpatialElements(*out) : std::nullopt;
+  if (!out || !elems || io.input.size() != *elems || !io.auxiliary.empty() || !io.kernel.empty() ||
+      !io.bias.empty() || !io.carry.empty())
     return std::unexpected("elementwise activation reference operands differ");
   io.output.resize(io.input.size());
   const auto activation = io.instance.params.Name("activation");
   for (std::size_t i = 0; i < io.input.size(); ++i) {
     const auto x = static_cast<float>(io.input[i]);
-    io.output[i] = activation == "hardtanh" ? std::clamp(x, -1.0F, 1.0F)
-                   : activation == "relu"   ? std::max(x, 0.0F)
-                   : activation == "gelu_erf"
-                       ? static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)))
-                       : static_cast<float>(x / (1.0F + std::exp(-x)));
+    if (activation == "hardtanh") {
+      io.output[i] = std::clamp(x, -1.0F, 1.0F);
+    } else if (activation == "relu") {
+      io.output[i] = std::max(x, 0.0F);
+    } else if (activation == "gelu_erf") {
+      io.output[i] = static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)));
+    } else {
+      io.output[i] = static_cast<float>(x / (1.0F + std::exp(-x)));
+    }
   }
   return {};
 }
@@ -94,7 +105,10 @@ std::expected<FragmentOut, std::string> SelectTokenEmit(Fragment& f) {
   const auto prefix = static_cast<std::uint64_t>(f.instance.params.Int("prefix_rows"));
   const auto quarter = static_cast<std::uint64_t>(f.instance.params.Int("quarter"));
   const auto auxiliary_elements = a.ne(0) * a.ne(1);
-  const auto selected_rows = spatial ? a.ne(1) : (auxiliary_elements == quarters * c ? 1U : 2U);
+  std::uint64_t selected_rows = (auxiliary_elements == quarters * c) ? 1U : 2U;
+  if (spatial) {
+    selected_rows = a.ne(1);
+  }
   // A spatial stream of several images: each image's rows (ne(1)) select.
   const auto images = spatial ? x.ne(3) : 1;
   if ((spatial && (x.ne(0) != 1 || images == 0 || a.ne(0) != 1 || (a.ne(1) != 1 && a.ne(1) != 2) ||
@@ -107,13 +121,14 @@ std::expected<FragmentOut, std::string> SelectTokenEmit(Fragment& f) {
   const std::array<std::uint64_t, 4> stride{4, channel_stride, channel_stride * c,
                                             channel_stride * c};
   const auto select = [&](std::uint64_t row, std::uint64_t count) {
-    auto v = f.b.View(aux, ir::ShapeOf({1, c}), stride, (selected_rows * quarter * c + row) * 4);
+    auto v = f.b.View(aux, ir::ShapeOf({1, c}), stride, ((selected_rows * quarter * c) + row) * 4);
     return f.b.Repeat(f.b.Cont(v), ir::ShapeOf({count, c}));
   };
-  const auto values = selected_rows == 1 ? select(0, rows)
-                      : prefix == 0      ? select(0, rows)
-                      : prefix == rows ? select(1, rows)
-                                       : f.b.Concat(select(1, prefix), select(0, rows - prefix), 0);
+  const auto values = [&] {
+    if (selected_rows == 1 || prefix == 0) return select(0, rows);
+    if (prefix == rows) return select(1, rows);
+    return f.b.Concat(select(1, prefix), select(0, rows - prefix), 0);
+  }();
   if (spatial && images > 1)
     return FragmentOut{.stream = f.b.Reshape(f.b.Repeat(values, ir::ShapeOf({rows, c, images})),
                                              ir::ShapeOf({1, rows, c, images}))};
@@ -136,9 +151,9 @@ std::expected<void, std::string> SelectTokenReference(RefIO& io) {
     return std::unexpected("conditioning row reference extents");
   for (std::uint64_t row = 0; row < rows; ++row)
     for (std::uint64_t channel = 0; channel < c; ++channel)
-      io.stream[row * c + channel] =
-          selected_rows == 1 ? aux[quarter * c + channel]
-                             : aux[2 * (quarter * c + channel) + (row < prefix ? 1U : 0U)];
+      io.stream[(row * c) + channel] =
+          selected_rows == 1 ? aux[(quarter * c) + channel]
+                             : aux[(2 * ((quarter * c) + channel)) + (row < prefix ? 1U : 0U)];
   return {};
 }
 constexpr std::array kConcatParams{ParamSpec{.name = "axis",
@@ -186,13 +201,14 @@ std::expected<void, std::string> ConcatTokenReference(RefIO& io) {
   }
   if (io.stream.size() % rows != 0 || aux.size() % rows != 0)
     return std::unexpected("channel concatenation reference extents");
-  const auto a = io.stream.size() / rows, b = aux.size() / rows;
+  const auto a = io.stream.size() / rows;
+  const auto b = aux.size() / rows;
   std::vector<double> out(io.stream.size() + aux.size());
   for (std::size_t r = 0; r < rows; ++r) {
     std::ranges::copy(std::span(io.stream).subspan(r * a, a),
                       out.begin() + static_cast<std::ptrdiff_t>(r * (a + b)));
     std::ranges::copy(std::span(aux).subspan(r * b, b),
-                      out.begin() + static_cast<std::ptrdiff_t>(r * (a + b) + a));
+                      out.begin() + static_cast<std::ptrdiff_t>((r * (a + b)) + a));
   }
   io.stream = std::move(out);
   return {};
@@ -237,7 +253,7 @@ std::expected<FragmentOut, std::string> SliceTokenEmit(Fragment& f) {
   const auto [start, rows] = *sliced;
   if (start >= in_rows || rows > in_rows - start ||
       (f.instance.params.Int("input_rows") != 0 &&
-       static_cast<std::uint64_t>(f.instance.params.Int("input_rows")) != in_rows))
+       std::cmp_not_equal(f.instance.params.Int("input_rows"), in_rows)))
     return std::unexpected("spatial row slice lies outside its input");
   if (spatial) {
     const auto view =
@@ -260,7 +276,7 @@ std::expected<void, std::string> SliceTokenReference(RefIO& io) {
   if (in_rows == 0 || io.stream.empty() || io.stream.size() % in_rows != 0 || !io.weights.empty() ||
       start >= in_rows || rows > in_rows - start ||
       (in.params.Int("input_rows") != 0 &&
-       static_cast<std::uint64_t>(in.params.Int("input_rows")) != in_rows))
+       std::cmp_not_equal(in.params.Int("input_rows"), in_rows)))
     return std::unexpected("spatial row slice reference extents");
   const auto width = io.stream.size() / in_rows;
   std::vector<double> out(static_cast<std::size_t>(width * rows));
@@ -288,7 +304,7 @@ std::expected<void, std::string> ScaledTokenReference(RefIO& io) {
     return std::unexpected("scaled residual reference operands differ");
   const auto width = io.stream.size() / std::max<std::size_t>(1, io.rows());
   for (std::size_t i = 0; i < io.stream.size(); ++i)
-    io.stream[i] = io.carry[i] + (scale.size() == 1 ? scale[0] : scale[i / width]) * io.stream[i];
+    io.stream[i] = io.carry[i] + ((scale.size() == 1 ? scale[0] : scale[i / width]) * io.stream[i]);
   return {};
 }
 constexpr std::array kReshapeParams{
@@ -298,7 +314,9 @@ std::expected<SpatialShape, std::string> ReshapeShape(const Instance& in, Spatia
                                                       std::optional<SpatialShape> auxiliary) {
   const SpatialShape out{static_cast<std::uint64_t>(in.params.Int("width")),
                          static_cast<std::uint64_t>(in.params.Int("height")), x.channels, x.images};
-  if (auxiliary || !Count(x) || !Count(out) || *Count(x) != *Count(out))
+  const auto x_elems = Count(x);
+  const auto out_elems = Count(out);
+  if (auxiliary || !x_elems || !out_elems || *x_elems != *out_elems)
     return std::unexpected("spatial reshape must retain complete typed storage");
   return out;
 }
@@ -313,13 +331,14 @@ std::expected<SpatialValue, std::string> ReshapeEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> ReshapeReference(SpatialRefIO& io) {
   auto out = ReshapeShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *Count(*out) || !io.kernel.empty() || !io.bias.empty() ||
-      !io.auxiliary.empty() || !io.carry.empty())
+  const auto out_elems = out ? Count(*out) : std::nullopt;
+  if (!out || !out_elems || io.input.size() != *out_elems || !io.kernel.empty() ||
+      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("spatial reshape reference operands differ");
   io.output.assign(io.input.begin(), io.input.end());
   return {};
 }
-std::expected<SpatialShape, std::string> AffineShape(const Instance&, SpatialShape x,
+std::expected<SpatialShape, std::string> AffineShape(const Instance& /*in*/, SpatialShape x,
                                                      std::optional<SpatialShape> auxiliary) {
   if (!Count(x) || auxiliary != SpatialShape{1, 2, x.channels, 1})
     return std::unexpected("channel affine requires one scale and bias per channel");
@@ -328,7 +347,7 @@ std::expected<SpatialShape, std::string> AffineShape(const Instance&, SpatialSha
 std::expected<SpatialValue, std::string> AffineEmit(SpatialFragment& f) {
   auto out = AffineShape(f.instance, f.shape,
                          f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!out || !f.weights.empty() || f.carry)
+  if (!out || !f.auxiliary || !f.weights.empty() || f.carry)
     return std::unexpected("channel affine operands differ");
   const auto shape = ir::ShapeOf({1, 1, out->channels, 1});
   const std::array<std::uint64_t, 4> strides{4, 4, 8, 8 * out->channels};
@@ -338,14 +357,16 @@ std::expected<SpatialValue, std::string> AffineEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> AffineReference(SpatialRefIO& io) {
   auto out = AffineShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *Count(*out) || io.auxiliary.size() != 2 * out->channels ||
-      !io.kernel.empty() || !io.bias.empty() || !io.carry.empty())
+  const auto out_elems = out ? Count(*out) : std::nullopt;
+  if (!out || !out_elems || io.input.size() != *out_elems ||
+      io.auxiliary.size() != 2 * out->channels || !io.kernel.empty() || !io.bias.empty() ||
+      !io.carry.empty())
     return std::unexpected("channel affine reference operands differ");
   io.output.resize(io.input.size());
   const auto pixels = out->width * out->height;
   for (std::size_t i = 0; i < io.input.size(); ++i) {
     const auto channel = (i / pixels) % out->channels;
-    io.output[i] = io.input[i] * io.auxiliary[2 * channel] + io.auxiliary[2 * channel + 1];
+    io.output[i] = (io.input[i] * io.auxiliary[2 * channel]) + io.auxiliary[(2 * channel) + 1];
   }
   return {};
 }
@@ -378,14 +399,15 @@ std::expected<SpatialValue, std::string> AffineScalarEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> AffineScalarReference(SpatialRefIO& io) {
   auto out = AffineScalarShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *Count(*out) || !io.auxiliary.empty() || !io.kernel.empty() ||
-      !io.bias.empty() || !io.carry.empty())
+  const auto out_elems = out ? Count(*out) : std::nullopt;
+  if (!out || !out_elems || io.input.size() != *out_elems || !io.auxiliary.empty() ||
+      !io.kernel.empty() || !io.bias.empty() || !io.carry.empty())
     return std::unexpected("scalar affine reference operands differ");
   const auto scale = static_cast<float>(io.instance.params.Real("scale"));
   const auto bias = static_cast<float>(io.instance.params.Real("bias"));
   io.output.resize(io.input.size());
   for (std::size_t i = 0; i < io.input.size(); ++i)
-    io.output[i] = static_cast<float>(static_cast<float>(io.input[i]) * scale + bias);
+    io.output[i] = static_cast<float>((static_cast<float>(io.input[i]) * scale) + bias);
   return {};
 }
 const SpatialOps kReshape{ReshapeShape, ReshapeEmit, ReshapeReference, 1};
@@ -403,8 +425,8 @@ std::expected<SpatialShape, std::string> ConditionSpatialShape(
       auxiliary->channels !=
           static_cast<std::uint64_t>(instance.params.Int("quarters")) * shape.channels ||
       auxiliary->images != 1 ||
-      static_cast<std::uint64_t>(instance.params.Int("prefix_rows")) > shape.height ||
-      instance.params.Int("quarter") >= instance.params.Int("quarters"))
+      std::cmp_greater(instance.params.Int("prefix_rows"), shape.height) ||
+      std::cmp_greater_equal(instance.params.Int("quarter"), instance.params.Int("quarters")))
     return std::unexpected("conditioning row selection geometry differs");
   return shape;
 }
@@ -440,13 +462,14 @@ std::expected<SpatialShape, std::string> SliceSpatialShape(const Instance& insta
   const auto [start, rows] = *sliced;
   if (auxiliary || start >= shape.height || rows > shape.height - start ||
       (instance.params.Int("input_rows") != 0 &&
-       static_cast<std::uint64_t>(instance.params.Int("input_rows")) != shape.height))
+       std::cmp_not_equal(instance.params.Int("input_rows"), shape.height)))
     return std::unexpected("spatial row slice lies outside its input");
   shape.height = rows;
   return shape;
 }
 
-std::expected<SpatialShape, std::string> ScaledSpatialShape(const Instance&, SpatialShape shape,
+std::expected<SpatialShape, std::string> ScaledSpatialShape(const Instance& /*in*/,
+                                                            SpatialShape shape,
                                                             std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
@@ -475,6 +498,7 @@ std::expected<void, std::string> ConcatSpatialReference(SpatialRefIO& io) {
   if (!out) return std::unexpected(out.error());
   RefIO ref{.instance = &io.instance};
 
+  if (!io.auxiliary_shape) return std::unexpected("concat reference requires auxiliary shape");
   const SpatialShape in_planes{io.shape.width, io.shape.height, io.shape.channels * io.shape.images,
                                1};
   const SpatialShape aux_planes{io.auxiliary_shape->width, io.auxiliary_shape->height,

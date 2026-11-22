@@ -26,11 +26,15 @@ namespace llmp::components {
 // One question of an encoded record: its type (0 noul, 1 choice, 2 score),
 // its instruction's token span and each option's, [first, end) in prompt
 // rows.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct DecisionQuestion {
   std::uint8_t type = 0;
   std::pair<std::uint32_t, std::uint32_t> span{0, 0};
   std::vector<std::pair<std::uint32_t, std::uint32_t>> options{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A head geometry's counts: rows, questions, options and option tokens.
 struct DecisionGeometry {

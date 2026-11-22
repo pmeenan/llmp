@@ -266,9 +266,12 @@ Dims DimsOf(const Instance& in) {
           .ih = static_cast<std::uint64_t>(p.Int("indexer_heads")),
           .idim = static_cast<std::uint64_t>(p.Int("index_dim")),
           .top_k = static_cast<std::uint64_t>(p.Int("top_k")),
-          .cache = cache == "full"       ? Cache::kFull
-                   : cache == "injected" ? Cache::kInjected
-                                         : Cache::kRing,
+          .cache =
+              [&] {
+                if (cache == "full") return Cache::kFull;
+                if (cache == "injected") return Cache::kInjected;
+                return Cache::kRing;
+              }(),
           .cells = static_cast<std::uint64_t>(p.Int("cells")),
           .eps = F32(p.Real("eps")),
           .base = F32(p.Real("rope_base")),
@@ -389,11 +392,11 @@ model::StateContract State(const Instance& in) {
                            .target_writes = true});
       break;
   }
-  const auto compressor = [&](std::string name, model::StateKind kind, std::uint64_t dim) {
+  const auto compressor = [&](std::string_view name, model::StateKind kind, std::uint64_t dim) {
     const Encoding enc = kind == model::StateKind::kCompressed ? d.kv_encoding : Encoding::kF16;
     const auto bytes = model::CellBytes(enc, dim);
     base::Check(bytes.has_value(), "a cell of any width");
-    c.tensors.push_back({.name = name,
+    c.tensors.push_back({.name = std::string(name),
                          .kind = kind,
                          .encoding = enc,
                          .cell_bytes = *bytes,
@@ -407,7 +410,7 @@ model::StateContract State(const Instance& in) {
                          .bank_with_previous = kind == model::StateKind::kCompressed});
     const std::uint64_t coff = kind == model::StateKind::kIndex ? 2 : Coff(d);
     for (const char* part : {"_kv", "_score"}) {
-      c.tensors.push_back({.name = name + part,
+      c.tensors.push_back({.name = std::string(name) + part,
                            .kind = model::StateKind::kCompressor,
                            .encoding = Encoding::kF32,
                            .cell_bytes = coff * dim * 4,
@@ -471,10 +474,11 @@ class Emitter {
     const std::uint64_t cap = Desc(b_, f_.State(s, tensor)).ne(1);
     switch (tensor) {
       case kWindowKv:
-        return d_.cache == Cache::kFull ? CellKey{.capacity = cap}
-               : d_.cache == Cache::kInjected
-                   ? CellKey{.capacity = cap, .ring = true, .recent = true}
-                   : CellKey{.capacity = cap, .ring = true};
+        if (d_.cache == Cache::kFull) return CellKey{.capacity = cap};
+        if (d_.cache == Cache::kInjected) {
+          return CellKey{.capacity = cap, .ring = true, .recent = true};
+        }
+        return CellKey{.capacity = cap, .ring = true};
       case kCompressed:
       case kIndex:
         return {.capacity = cap,
@@ -1082,7 +1086,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
   const std::uint64_t w = d.width;
   const std::uint64_t rows = io.rows();
-  const std::size_t tensors = d.ratio == 0 ? 1 : (d.indexer ? 7 : 4);
+  std::size_t tensors = 1;
+  if (d.ratio != 0) {
+    tensors = d.indexer ? 7 : 4;
+  }
   if (io.stream.size() != w * rows || io.state.size() != io.segments.size() ||
       io.state_cells.size() != tensors) {
     return std::unexpected("mqa reference: a stream or state of another shape");
@@ -1111,7 +1118,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> kv = Product(weight(kKv), w, d.d, in_stream);
   RmsRows(kv, d.d, d.eps, weight(kKvNorm));
   const std::uint64_t coff = Coff(d);
-  std::vector<double> ckv, cscore, ikv, iscore, iq, iw;
+  std::vector<double> ckv;
+  std::vector<double> cscore;
+  std::vector<double> ikv;
+  std::vector<double> iscore;
+  std::vector<double> iq;
+  std::vector<double> iw;
   const auto projections = [&](std::uint16_t kv_role, std::uint16_t gate_role,
                                std::uint16_t ape_role, std::uint64_t width,
                                std::vector<double>& kv_out, std::vector<double>& score_out) {
@@ -1271,8 +1283,6 @@ std::expected<void, std::string> Reference(RefIO& io) {
   return {};
 }
 
-}  // namespace
-
 // ShapeParameters' geometry (ComponentDef::shape_geometry): word 0 the
 // compression ratio (0: none), 1 whether its blocks overlap.
 ShapeGeometry ShapeGeometryOf(const Instance& in) {
@@ -1303,6 +1313,8 @@ std::expected<void, std::string> AdmitOptions(const Instance& in, const StepOpti
   }
   return {};
 }
+
+}  // namespace
 
 const ComponentDef& AttentionMqa() {
   static constexpr std::array kNumericalProductRoles{
@@ -1388,12 +1400,13 @@ model::ShapeParameterFact CompressedReadParameter(std::uint64_t end, std::uint32
   const auto align = std::uint64_t{std::max(cell_pad, 1U)};
   const auto blocks = end / ratio;
   // Division/remainder avoids overflow in the ceiling calculation.
-  const auto groups = blocks / align + (blocks % align != 0 ? 1U : 0U);
+  const auto groups = (blocks / align) + (blocks % align != 0 ? 1U : 0U);
   std::uint64_t rounded = 0;
   if (__builtin_mul_overflow(groups, align, &rounded))
     return {.value = UINT64_MAX};  // Outside every uint32 execution coordinate.
   model::ShapeParameterFact result{.value = std::max(align, rounded)};
-  std::uint64_t next_blocks = 0, next_end = 0;
+  std::uint64_t next_blocks = 0;
+  std::uint64_t next_end = 0;
   if (!__builtin_add_overflow(result.value, std::uint64_t{1}, &next_blocks) &&
       !__builtin_mul_overflow(next_blocks, std::uint64_t{ratio}, &next_end))
     result.next = next_end;
@@ -1415,14 +1428,14 @@ std::expected<void, std::string> EmitCompressor(std::uint32_t rows, std::uint32_
   if (ratio == 0 || rows == 0 || ring < std::uint64_t{ratio} * (overlap ? 2 : 1) || cache == 0)
     return std::unexpected<std::string>("not a compressor's geometry");
   const std::uint64_t end = std::uint64_t{past} + rows;
-  const auto completed = end / ratio - past / ratio;
+  const auto completed = (end / ratio) - (past / ratio);
   const auto want = CompressorBlocks(rows, past, ratio, overlap);
   const bool dummy = completed + 1 == want;
   if (!dummy && completed != want)
     return std::unexpected<std::string>("a compressor's blocks are not its plan's");
-  if (completed && (end / ratio - 1) >= cache)
+  if (completed && ((end / ratio) - 1) >= cache)
     return std::unexpected<std::string>(
-        std::format("block {} past a {}-cell cache", end / ratio - 1, cache));
+        std::format("block {} past a {}-cell cache", (end / ratio) - 1, cache));
   if (dummy && end / ratio >= cache)
     return std::unexpected<std::string>("the dummy block would overwrite a visible cell");
   const auto source = [&](std::int64_t pos) -> std::int64_t {
@@ -1458,8 +1471,8 @@ std::expected<void, std::string> EmitCompressor(std::uint32_t rows, std::uint32_
   return {};
 }
 
-std::uint64_t CountAllRows(const HostInputSpec&, std::span<const SegmentRows> segments,
-                           std::uint8_t, const CellKey&) {
+std::uint64_t CountAllRows(const HostInputSpec& /*spec*/, std::span<const SegmentRows> segments,
+                           std::uint8_t /*segment*/, const CellKey& /*cells*/) {
   std::uint64_t rows = 0;
   for (const SegmentRows& s : segments) rows += s.rows;
   return rows;
@@ -1476,7 +1489,7 @@ std::expected<void, std::string> EmitPhases(const StepInput& input, const planne
   return out.Finish();
 }
 
-std::uint64_t CountKept(const HostInputSpec&, std::span<const SegmentRows> segments,
+std::uint64_t CountKept(const HostInputSpec& /*spec*/, std::span<const SegmentRows> segments,
                         std::uint8_t segment, const CellKey& cells) {
   return std::min<std::uint64_t>(segments[segment].rows, cells.capacity);
 }
@@ -1511,7 +1524,7 @@ std::expected<void, std::string> EmitKeptCells(const StepInput& input,
 }
 
 std::uint64_t CountPoolReads(const HostInputSpec& spec, std::span<const SegmentRows> segments,
-                             std::uint8_t segment, const CellKey&) {
+                             std::uint8_t segment, const CellKey& /*cells*/) {
   const SegmentRows& seg = segments[segment];
   return std::uint64_t{spec.ratio} *
          CompressorBlocks(seg.rows, seg.past, spec.ratio, spec.overlap) * (spec.overlap ? 2 : 1);
@@ -1528,7 +1541,7 @@ std::expected<void, std::string> EmitPoolReads(const StepInput& input,
 
 std::uint64_t CountCompressorBlocks(const HostInputSpec& spec,
                                     std::span<const SegmentRows> segments, std::uint8_t segment,
-                                    const CellKey&) {
+                                    const CellKey& /*cells*/) {
   const SegmentRows& seg = segments[segment];
   return CompressorBlocks(seg.rows, seg.past, spec.ratio, spec.overlap);
 }

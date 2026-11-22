@@ -142,7 +142,7 @@ std::expected<void, std::string> SideRowsOf(const Instance& in,
   return {};
 }
 
-std::uint64_t SideCount(const Instance&) { return 1; }
+std::uint64_t SideCount(const Instance& /*in*/) { return 1; }
 
 // io.stream: the embedding's stream in, the side input out; io.side_rows the
 // table rows (the tokens).
@@ -169,8 +169,7 @@ std::expected<void, std::string> SideReference(RefIO& io) {
       return std::unexpected("per-layer input reference: a row past the table");
     }
     for (std::uint64_t i = 0; i < d.values(); ++i) {
-      const double row =
-          static_cast<double>(table[(static_cast<std::uint64_t>(t) * d.values()) + i]);
+      const auto row = static_cast<double>(table[(static_cast<std::uint64_t>(t) * d.values()) + i]);
       out[(r * d.values()) + i] =
           (projected[(r * d.values()) + i] + (row * table_scale)) * input_scale;
     }
@@ -202,7 +201,7 @@ std::string_view BlockInput(const Instance& in) { return in.params.Name("input")
 std::expected<std::vector<RoleShape>, std::string> BlockShapes(const Instance& in) {
   const auto row = static_cast<std::uint64_t>(in.params.Int("row"));
   if (in.stage.streams != 1) return std::unexpected("a per-layer block in a stage of streams");
-  if (in.layer >= static_cast<std::uint64_t>(in.params.Int("layers"))) {
+  if (static_cast<std::int64_t>(in.layer) >= in.params.Int("layers")) {
     return std::unexpected("a per-layer block past its side input's slices");
   }
   return std::vector<RoleShape>{Role(kGate, {in.stage.width, row}),

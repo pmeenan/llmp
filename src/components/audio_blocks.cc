@@ -128,8 +128,9 @@ std::expected<SpatialValue, std::string> InputEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> InputReference(SpatialRefIO& io) {
   auto shape = InputShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
-      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!shape || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("an audio input reference's operands differ");
   io.output.assign(io.input.begin(), io.input.end());
   return {};
@@ -138,7 +139,7 @@ const SpatialOps kInput{InputShape, InputEmit, InputReference, 1};
 
 // -------------------------------------------------------------- fold.channels
 
-std::expected<SpatialShape, std::string> FoldShape(const Instance&, SpatialShape s,
+std::expected<SpatialShape, std::string> FoldShape(const Instance& /*in*/, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary) {
   if (auxiliary || !SpatialElements(s) || s.images != 1)
     return std::unexpected("a channel fold takes one value");
@@ -157,8 +158,9 @@ std::expected<SpatialValue, std::string> FoldEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> FoldReference(SpatialRefIO& io) {
   auto out = FoldShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
-      !io.auxiliary.empty() || !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!out || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.auxiliary.empty() ||
+      !io.carry.empty())
     return std::unexpected("a channel fold reference's operands differ");
   const auto [w, h, c, n] = io.shape;
   (void)n;
@@ -166,7 +168,7 @@ std::expected<void, std::string> FoldReference(SpatialRefIO& io) {
   for (std::uint64_t y = 0; y < h; ++y)
     for (std::uint64_t x = 0; x < w; ++x)
       for (std::uint64_t k = 0; k < c; ++k)
-        io.output[y + h * (x * c + k)] = io.input[x + w * (y + h * k)];
+        io.output[y + (h * ((x * c) + k))] = io.input[x + (w * (y + (h * k)))];
   return {};
 }
 // Permute, cont, reshape, transpose, cont, reshape.
@@ -177,7 +179,7 @@ const SpatialOps kFold{FoldShape, FoldEmit, FoldReference, 6};
 constexpr std::array<std::string_view, 1> kHalvesActivations{"sigmoid"};
 constexpr std::array kHalvesParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kHalvesActivations}};
-std::expected<SpatialShape, std::string> HalvesShape(const Instance&, SpatialShape s,
+std::expected<SpatialShape, std::string> HalvesShape(const Instance& /*in*/, SpatialShape s,
                                                      std::optional<SpatialShape> auxiliary) {
   if (auxiliary || !SpatialElements(s) || s.images != 1 || s.channels % 2 != 0)
     return std::unexpected("a halves GLU takes one value of an even channel count");
@@ -189,7 +191,8 @@ std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
   if (!out || !f.weights.empty() || f.auxiliary || f.carry)
     return std::unexpected("a halves GLU's operands differ");
   auto& b = f.builder;
-  const std::uint64_t plane = out->width * out->height, half = plane * out->channels;
+  const std::uint64_t plane = out->width * out->height;
+  const std::uint64_t half = plane * out->channels;
   const auto x = b.Cont(f.input);
   const auto shape = ir::ShapeOf({out->width, out->height, out->channels, 1});
   const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, half * 4};
@@ -199,8 +202,9 @@ std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
   auto out = HalvesShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
-      !io.auxiliary.empty() || !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!out || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.auxiliary.empty() ||
+      !io.carry.empty())
     return std::unexpected("a halves GLU reference's operands differ");
   const std::size_t half = io.input.size() / 2;
   io.output.resize(half);
@@ -237,7 +241,9 @@ std::expected<SpatialValue, std::string> DepthwiseEmit(SpatialFragment& f) {
   if (!out || f.weights.size() != 1 || f.auxiliary || f.carry)
     return std::unexpected("a depthwise convolution's operands differ");
   auto& b = f.builder;
-  const std::uint64_t t = out->width, c = out->channels, k = U(f.instance, "kernel");
+  const std::uint64_t t = out->width;
+  const std::uint64_t c = out->channels;
+  const std::uint64_t k = U(f.instance, "kernel");
   // kSsmConv: sx [k - 1 + t, c], the kernel [k, c]: [c, t].
   auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, c, 1}));
   if (k > 1) {
@@ -254,7 +260,9 @@ std::expected<void, std::string> DepthwiseReference(SpatialRefIO& io) {
   auto out = DepthwiseShape(io.instance, io.shape, io.auxiliary_shape);
   auto ref = PrepareSpatialReference(io);
   if (!out || !ref || ref->weights.size() != 1) return std::unexpected("a depthwise reference");
-  const std::uint64_t t = out->width, c = out->channels, k = U(io.instance, "kernel");
+  const std::uint64_t t = out->width;
+  const std::uint64_t c = out->channels;
+  const std::uint64_t k = U(io.instance, "kernel");
   const auto& w = ref->weights[0];
   if (w.size() != k * c) return std::unexpected("a depthwise reference's kernel differs");
   io.output.assign(io.input.size(), 0.0);
@@ -263,9 +271,9 @@ std::expected<void, std::string> DepthwiseReference(SpatialRefIO& io) {
       double sum = 0;
       for (std::uint64_t j = 0; j < k; ++j) {
         const auto at = static_cast<std::int64_t>(p + j) - static_cast<std::int64_t>(k - 1);
-        if (at >= 0) sum += io.input[static_cast<std::uint64_t>(at) + t * ch] * w[j + k * ch];
+        if (at >= 0) sum += io.input[static_cast<std::uint64_t>(at) + (t * ch)] * w[j + (k * ch)];
       }
-      io.output[p + t * ch] = sum;
+      io.output[p + (t * ch)] = sum;
     }
   return {};
 }
@@ -304,7 +312,8 @@ constexpr std::array kRelativeRoles{
                .derived = {.flag = "softplus_scale", .fold = "attn.softplus_scale"}},
 };
 std::expected<std::vector<RoleShape>, std::string> RelativeRoles(const Instance& in) {
-  const auto width = U(in, "channels"), heads = U(in, "heads");
+  const auto width = U(in, "channels");
+  const auto heads = U(in, "heads");
   if (in.site != Site::kLayer || width % heads != 0)
     return std::unexpected("a relative attention requires a layer and whole heads");
   return std::vector{Role(0, {width, width}), Role(1, {width / heads})};
@@ -340,8 +349,12 @@ std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
   if (!out || f.weights.size() != 2 || f.auxiliary || f.carry)
     return std::unexpected("a relative attention's operands differ");
   auto& b = f.builder;
-  const std::uint64_t t = out->width, width = out->channels, heads = U(f.instance, "heads");
-  const std::uint64_t d = width / heads, window = U(f.instance, "window"), r = window + 1;
+  const std::uint64_t t = out->width;
+  const std::uint64_t width = out->channels;
+  const std::uint64_t heads = U(f.instance, "heads");
+  const std::uint64_t d = width / heads;
+  const std::uint64_t window = U(f.instance, "window");
+  const std::uint64_t r = window + 1;
   const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, 3 * width}));
   // A block of channels as [d, t, heads] (a head's dimension contiguous).
   const std::array<std::uint64_t, 4> strides{4, t * 4, t * d * 4, t * width * 4};
@@ -401,8 +414,9 @@ std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
   if (t > seen) u = b.Concat(b.Fill(ir::ShapeOf({t - seen}), kHidden), u, 0);
   u = b.Concat(u, b.Fill(ir::ShapeOf({t}), kHidden), 0);
   const auto rows_u = b.Repeat(b.Reshape(u, ir::ShapeOf({2 * t, 1})), ir::ShapeOf({2 * t, t}));
-  const auto mask = b.Cont(b.View(rows_u, ir::ShapeOf({t, t}),
-                                  {4, (2 * t - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
+  const auto mask =
+      b.Cont(b.View(rows_u, ir::ShapeOf({t, t}),
+                    {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
   const auto probabilities = b.SoftMax(capped, mask, {}, {});
   const auto attended = b.MatMul(v, probabilities);  // [d, queries, heads]
   return SpatialValue{
@@ -419,11 +433,15 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
     if (!ref) return std::unexpected(ref.error());
     w = std::move(ref->weights);
   }
-  if (!out || w.size() != 2 || io.input.size() != *SpatialElements(io.shape) ||
-      !io.auxiliary.empty() || !io.carry.empty())
+  const auto elems = SpatialElements(io.shape);
+  if (!out || !elems || w.size() != 2 || io.input.size() != *elems || !io.auxiliary.empty() ||
+      !io.carry.empty())
     return std::unexpected("a relative attention reference's operands differ");
-  const std::uint64_t t = out->width, width = out->channels, heads = U(io.instance, "heads");
-  const std::uint64_t d = width / heads, window = U(io.instance, "window");
+  const std::uint64_t t = out->width;
+  const std::uint64_t width = out->channels;
+  const std::uint64_t heads = U(io.instance, "heads");
+  const std::uint64_t d = width / heads;
+  const std::uint64_t window = U(io.instance, "window");
   const auto& relw = w[0];
   auto per_dim = w[1];
   if (io.instance.params.Flag("softplus_scale"))
@@ -436,7 +454,7 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
   const double ks = io.instance.params.Real("key_scale");
   const double cap = io.instance.params.Real("softcap");
   const auto at = [&](std::uint64_t block, std::uint64_t p, std::uint64_t channel) {
-    return io.input[p + t * (block * width + channel)];
+    return io.input[p + (t * ((block * width) + channel))];
   };
   // The table: distance m's [width] row, through the projection.
   const std::uint64_t timescales = width / 2;
@@ -452,8 +470,8 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
     }
     for (std::uint64_t o = 0; o < width; ++o) {
       double sum = 0;
-      for (std::uint64_t i = 0; i < width; ++i) sum += relw[i + width * o] * e[i];
-      rel[m * width + o] = sum;
+      for (std::uint64_t i = 0; i < width; ++i) sum += relw[i + (width * o)] * e[i];
+      rel[(m * width) + o] = sum;
     }
   }
   io.output.assign(t * width, 0.0);
@@ -461,12 +479,12 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
   for (std::uint64_t h = 0; h < heads; ++h)
     for (std::uint64_t p = 0; p < t; ++p) {
       const std::uint64_t first = p + 1 >= window ? p + 1 - window : 0;
-      double best = -INFINITY;
+      double best = -static_cast<double>(INFINITY);
       for (std::uint64_t c = first; c <= p; ++c) {
         double s = 0;
         for (std::uint64_t i = 0; i < d; ++i) {
-          const double qv = at(0, p, h * d + i) * qs * per_dim[i];
-          s += qv * (at(1, c, h * d + i) * ks + rel[(p - c) * width + h * d + i]);
+          const double qv = at(0, p, (h * d) + i) * qs * per_dim[i];
+          s += qv * ((at(1, c, (h * d) + i) * ks) + rel[((p - c) * width) + (h * d) + i]);
         }
         score[c] = cap * std::tanh(s / cap);
         best = std::max(best, score[c]);
@@ -475,8 +493,8 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
       for (std::uint64_t c = first; c <= p; ++c) total += (score[c] = std::exp(score[c] - best));
       for (std::uint64_t i = 0; i < d; ++i) {
         double sum = 0;
-        for (std::uint64_t c = first; c <= p; ++c) sum += score[c] / total * at(2, c, h * d + i);
-        io.output[p + t * (h * d + i)] = sum;
+        for (std::uint64_t c = first; c <= p; ++c) sum += score[c] / total * at(2, c, (h * d) + i);
+        io.output[p + (t * ((h * d) + i))] = sum;
       }
     }
   return {};
@@ -484,7 +502,7 @@ std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
 // The scores' copies (content, shifted, capped, probabilities) and the
 // padded terms, a head each.
 std::uint64_t RelativeTemporaries(const Instance& in, SpatialShape s) {
-  return (5 * s.width + U(in, "window") + 1) * s.width * U(in, "heads");
+  return ((5 * s.width) + U(in, "window") + 1) * s.width * U(in, "heads");
 }
 const SpatialOps kRelative{.infer_shape = RelativeShape,
                            .emit = RelativeEmit,

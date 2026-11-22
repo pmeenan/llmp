@@ -48,7 +48,7 @@ format::TensorFormat Format(SpatialShape s, format::Encoding encoding = format::
 }
 std::uint64_t Index(SpatialShape s, std::uint64_t x, std::uint64_t y, std::uint64_t c,
                     std::uint64_t n) {
-  return x + s.width * (y + s.height * (c + s.channels * n));
+  return x + (s.width * (y + (s.height * (c + (s.channels * n)))));
 }
 
 // A 2-D convolution, or (temporal_kernel above 0) the first frame of a
@@ -136,8 +136,8 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     // encoding is checked at emission (a role's encodings are its
     // definition's).
     const bool patches = in.params.Int("stride") == in.params.Int("kernel") &&
-                         in.params.Int("padding") == 0 && ci * 8 + 4 <= kConvMaxNodes;
-    if (!patches && k * 9 + 5 > kConvMaxNodes)
+                         in.params.Int("padding") == 0 && (ci * 8) + 4 <= kConvMaxNodes;
+    if (!patches && (k * 9) + 5 > kConvMaxNodes)
       return std::unexpected(std::format(
           "a convolution without a bias has a kernel of at most {} rows", (kConvMaxNodes - 5) / 9));
     return std::vector{defs::Role(0, {k, k, ci, co})};
@@ -151,13 +151,14 @@ std::expected<std::vector<RoleShape>, std::string> UpRoles(const Instance& in) {
 std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary = {}) {
   if (auxiliary) return std::unexpected("spatial convolution has no auxiliary input");
-  if (!Values(s) || s.channels != static_cast<std::uint64_t>(in.params.Int("in_channels")))
+  if (!Values(s) || std::cmp_not_equal(s.channels, in.params.Int("in_channels")))
     return std::unexpected("spatial convolution input channels or dimensions differ");
   const auto k = static_cast<std::uint64_t>(in.params.Int("kernel"));
   const auto pad = static_cast<std::uint64_t>(in.params.Int("padding"));
   const auto stride = static_cast<std::uint64_t>(in.params.Int("stride"));
   if (stride == 0) return std::unexpected("spatial convolution stride must be positive");
-  std::uint64_t w = 0, h = 0;
+  std::uint64_t w = 0;
+  std::uint64_t h = 0;
   if (__builtin_add_overflow(s.width, 2 * pad, &w) ||
       __builtin_add_overflow(s.height, 2 * pad, &h) || w < k || h < k)
     return std::unexpected("spatial convolution padding or kernel is invalid");
@@ -215,7 +216,10 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
     const auto ci = static_cast<std::uint64_t>(f.instance.params.Int("in_channels"));
     const auto co = static_cast<std::uint64_t>(f.instance.params.Int("out_channels"));
-    std::uint64_t plane = 0, frame = 0, kernel_stride = 0, offset = 0;
+    std::uint64_t plane = 0;
+    std::uint64_t frame = 0;
+    std::uint64_t kernel_stride = 0;
+    std::uint64_t offset = 0;
     if (__builtin_mul_overflow(k, k, &plane) || __builtin_mul_overflow(plane, taps, &frame) ||
         __builtin_mul_overflow(frame, elem, &frame) ||
         __builtin_mul_overflow(frame, ci, &kernel_stride) ||
@@ -243,15 +247,18 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     kernel = b.Convert(kernel, format::Encoding::kF32);
   if (f.shape.images != 1 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
     return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
-  if (params.stride != k || params.padding != 0 || ci * 8 + 4 > kConvMaxNodes ||
+  if (params.stride != k || params.padding != 0 || (ci * 8) + 4 > kConvMaxNodes ||
       f.shape.width % k != 0 || f.shape.height % k != 0) {
     // im2col a kernel row: the padded input's taps of row ky for every
     // output position, [kx, ci, px, py] (a strided view: kx and the output
     // column step by 1 and the stride, the output row by stride rows), times
     // that row's kernel [kx, ci, co], the rows' products summed.
-    const std::uint64_t pad = params.padding, stride = params.stride;
-    const std::uint64_t wp = f.shape.width + 2 * pad, hp = f.shape.height + 2 * pad;
-    const std::uint64_t pw = out->width, ph = out->height;
+    const std::uint64_t pad = params.padding;
+    const std::uint64_t stride = params.stride;
+    const std::uint64_t wp = f.shape.width + (2 * pad);
+    const std::uint64_t hp = f.shape.height + (2 * pad);
+    const std::uint64_t pw = out->width;
+    const std::uint64_t ph = out->height;
     auto x = b.Cont(f.input);
     if (pad != 0) {
       ir::PadParams p{};
@@ -274,7 +281,8 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     }
     return SpatialValue{b.Reshape(b.Cont(b.Transpose(sum)), ir::ShapeOf({pw, ph, co, 1})), *out};
   }
-  const std::uint64_t pw = f.shape.width / k, ph = f.shape.height / k;
+  const std::uint64_t pw = f.shape.width / k;
+  const std::uint64_t ph = f.shape.height / k;
   const std::uint64_t plane = f.shape.width * f.shape.height;
   const auto x = b.Cont(f.input);
   ir::TensorId sum{};
@@ -304,7 +312,8 @@ std::expected<SpatialValue, std::string> UpEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   // Weights bound by role (a stored instance's), else the kernel and bias.
-  std::vector<float> bound_kernel, bound_bias;
+  std::vector<float> bound_kernel;
+  std::vector<float> bound_bias;
   if (io.kernel.empty() && !io.weights.empty()) {
     auto bound = PrepareSpatialReference(io);
     if (!bound) return std::unexpected(bound.error());
@@ -350,13 +359,13 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
           for (std::uint64_t ci = 0; ci < io.shape.channels; ++ci)
             for (std::uint64_t ky = 0; ky < k; ++ky)
               for (std::uint64_t kx = 0; kx < k; ++kx) {
-                const auto ix = static_cast<std::int64_t>(x * stride + kx) - pad;
-                const auto iy = static_cast<std::int64_t>(y * stride + ky) - pad;
-                if (ix < 0 || iy < 0 || static_cast<std::uint64_t>(ix) >= io.shape.width ||
-                    static_cast<std::uint64_t>(iy) >= io.shape.height)
+                const auto ix = static_cast<std::int64_t>((x * stride) + kx) - pad;
+                const auto iy = static_cast<std::int64_t>((y * stride) + ky) - pad;
+                if (ix < 0 || iy < 0 || std::cmp_greater_equal(ix, io.shape.width) ||
+                    std::cmp_greater_equal(iy, io.shape.height))
                   continue;
                 const auto weight =
-                    kx + k * (ky + k * ((taps - 1) + taps * (ci + io.shape.channels * c)));
+                    kx + (k * (ky + (k * ((taps - 1) + (taps * (ci + (io.shape.channels * c)))))));
                 value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
                                         static_cast<std::uint64_t>(iy), ci, n)] *
                          io.kernel[weight];
@@ -421,7 +430,7 @@ std::vector<double> ToChannelRows(std::span<const double> whcn, SpatialShape s) 
   for (std::uint64_t n = 0; n < s.images; ++n)
     for (std::uint64_t p = 0; p < pixels; ++p)
       for (std::uint64_t c = 0; c < s.channels; ++c)
-        out[c + s.channels * (p + pixels * n)] = whcn[p + pixels * (c + s.channels * n)];
+        out[c + (s.channels * (p + (pixels * n)))] = whcn[p + (pixels * (c + (s.channels * n)))];
   return out;
 }
 std::vector<double> FromChannelRows(std::span<const double> rows, SpatialShape s) {
@@ -430,7 +439,7 @@ std::vector<double> FromChannelRows(std::span<const double> rows, SpatialShape s
   for (std::uint64_t n = 0; n < s.images; ++n)
     for (std::uint64_t p = 0; p < pixels; ++p)
       for (std::uint64_t c = 0; c < s.channels; ++c)
-        out[p + pixels * (c + s.channels * n)] = rows[c + s.channels * (p + pixels * n)];
+        out[p + (pixels * (c + (s.channels * n)))] = rows[c + (s.channels * (p + (pixels * n)))];
   return out;
 }
 
@@ -458,8 +467,12 @@ std::expected<SpatialValue, std::string> EmitSpatialStream(SpatialFragment& f,
                                   : f.auxiliary->tensor;
   }
   const ir::TensorId mask_carry = f.carry ? f.carry->tensor : ir::TensorId{};
-  const ir::TensorId carry =
-      f.carry ? f.carry->tensor : (f.auxiliary ? f.auxiliary->tensor : ir::TensorId{});
+  ir::TensorId carry;
+  if (f.carry) {
+    carry = f.carry->tensor;
+  } else if (f.auxiliary) {
+    carry = f.auxiliary->tensor;
+  }
   Fragment frag{.b = f.builder,
                 .instance = f.instance,
                 .step = ctx,
@@ -504,7 +517,9 @@ std::expected<std::uint64_t, std::string> MetadataBound(
       stage.heads.output || stage.heads.final_norm || !stage.heads.mtp.empty() ||
       stage.heads.softcap || !stage.reads.empty() || !stage.taps.empty() || stage.context != 0)
     return std::unexpected("spatial compilation requires a bounded stateless component graph");
-  std::size_t components = 0, source_count = 0, primitive_count = 0;
+  std::size_t components = 0;
+  std::size_t source_count = 0;
+  std::size_t primitive_count = 0;
   std::uint64_t parameter_bytes = 0;
   for (const auto& layer : stage.layers) {
     if (layer.components.empty() || layer.components.size() > kComponents - components)
@@ -526,7 +541,9 @@ std::expected<std::uint64_t, std::string> MetadataBound(
       // old and grown vector storage during reallocation; charging their
       // string payloads too covers the temporary typed/default value.
       for (const auto& param : def->params) {
-        std::uint64_t name_bytes = 0, names = 0, value_bytes = kParameterChars + 1;
+        std::uint64_t name_bytes = 0;
+        std::uint64_t names = 0;
+        std::uint64_t value_bytes = kParameterChars + 1;
         if (__builtin_add_overflow(std::uint64_t{param.name.size()}, std::uint64_t{1},
                                    &name_bytes) ||
             __builtin_mul_overflow(name_bytes, std::uint64_t{2}, &names))
@@ -534,7 +551,7 @@ std::expected<std::uint64_t, std::string> MetadataBound(
         // A list of integers (image.input's wrap text, its UTF-8 bytes):
         // at most kParameterInts of them.
         if (param.type == ParamType::kInts)
-          value_bytes = std::max(value_bytes, kParameterInts * sizeof(std::int64_t) + 1);
+          value_bytes = std::max(value_bytes, (kParameterInts * sizeof(std::int64_t)) + 1);
         if (param.type == ParamType::kName && !param.choices.empty()) {
           std::uint64_t fallback_bytes = 0;
           if (__builtin_add_overflow(std::uint64_t{param.choices.front().size()}, std::uint64_t{1},
@@ -545,7 +562,7 @@ std::expected<std::uint64_t, std::string> MetadataBound(
         std::uint64_t entry = sizeof(spec::Param) + sizeof(std::string);
         if (__builtin_add_overflow(entry, names, &entry) ||
             __builtin_add_overflow(entry, value_bytes, &entry) ||
-            __builtin_mul_overflow(entry, std::uint64_t{2 * 3}, &entry) ||
+            __builtin_mul_overflow(entry, std::uint64_t{6}, &entry) ||
             __builtin_add_overflow(parameter_bytes, entry, &parameter_bytes))
           return std::unexpected("spatial parameter metadata overflows");
       }
@@ -554,10 +571,10 @@ std::expected<std::uint64_t, std::string> MetadataBound(
             (!std::holds_alternative<std::int64_t>(param.value) &&
              !std::holds_alternative<double>(param.value) &&
              !std::holds_alternative<bool>(param.value) &&
-             !(std::holds_alternative<std::string>(param.value) &&
-               std::get<std::string>(param.value).size() <= kParameterChars) &&
-             !(std::holds_alternative<std::vector<std::int64_t>>(param.value) &&
-               std::get<std::vector<std::int64_t>>(param.value).size() <= kParameterInts)))
+             (!std::holds_alternative<std::string>(param.value) ||
+              std::get<std::string>(param.value).size() > kParameterChars) &&
+             (!std::holds_alternative<std::vector<std::int64_t>>(param.value) ||
+              std::get<std::vector<std::int64_t>>(param.value).size() > kParameterInts)))
           return std::unexpected(
               "spatial parameters are bounded scalar numbers, flags, names or integer lists");
       for (const auto& weight : ref.weights)
@@ -617,9 +634,9 @@ std::expected<std::uint64_t, std::string> MetadataBound(
   for (const auto& owner : owners) {
     const auto count = std::ranges::count(options.inputs, owner.owner, &SpatialInput::owner);
     for (const auto& link : options.links)
-      if ((link.input_port && *link.input_port >= count) ||
-          (link.auxiliary_port && *link.auxiliary_port >= count) ||
-          (link.carry_port && *link.carry_port >= count))
+      if ((link.input_port && std::cmp_greater_equal(*link.input_port, count)) ||
+          (link.auxiliary_port && std::cmp_greater_equal(*link.auxiliary_port, count)) ||
+          (link.carry_port && std::cmp_greater_equal(*link.carry_port, count)))
         return std::unexpected("spatial edge references an absent owner-local input port");
   }
   // Bounded roles/component, one input/owner and the declared primitive limit/component/owner.
@@ -627,13 +644,14 @@ std::expected<std::uint64_t, std::string> MetadataBound(
   // 4KiB per source/component covers bounded names and visitor copies;
   // normalized parameter ownership is charged from the schema separately.
   static_assert(sizeof(ir::Node) <= 256 && sizeof(ir::TensorDesc) <= 256);
-  const auto nodes = owners.size() * (primitive_count + 1) + options.inputs.size() + 2 * components;
+  const auto nodes =
+      (owners.size() * (primitive_count + 1)) + options.inputs.size() + (2 * components);
   // Explicit outputs add owned port/shape lists and graph output retention.
   // Layout sinking makes the graph again: at most a node's own copy, a
   // view, a permute and a Cont at each of its places.
   std::uint64_t metadata =
-      4096ULL * ((options.sink_layouts ? 6 : 2) * nodes + source_count + 4 * components + 16 +
-                 owners.size() * options.exports.size() + 2 * options.inputs.size());
+      4096ULL * (((options.sink_layouts ? 6 : 2) * nodes) + source_count + (4 * components) + 16 +
+                 (owners.size() * options.exports.size()) + (2 * options.inputs.size()));
   if (__builtin_add_overflow(metadata, parameter_bytes, &metadata))
     return std::unexpected("spatial compiler metadata overflows");
   return metadata;
@@ -644,6 +662,8 @@ struct PaymentOwner {
   PaymentOwner(SpatialPayment value, std::uint64_t paid) : calls(std::move(value)), bytes(paid) {}
   PaymentOwner(const PaymentOwner&) = delete;
   PaymentOwner& operator=(const PaymentOwner&) = delete;
+  PaymentOwner(PaymentOwner&&) = delete;
+  PaymentOwner& operator=(PaymentOwner&&) = delete;
   ~PaymentOwner() { calls.release(bytes); }
   bool Add(std::uint64_t n) {
     if (n > UINT64_MAX - bytes || !calls.charge(n)) return false;
@@ -851,7 +871,8 @@ std::expected<void, std::string> RunPerImageReference(
   };
   std::vector<double> out;
   for (std::uint64_t n = 0; n < images; ++n) {
-    std::optional<SpatialShape> aux_shape, carry_shape;
+    std::optional<SpatialShape> aux_shape;
+    std::optional<SpatialShape> carry_shape;
     auto aux = plane(io.auxiliary, io.auxiliary_shape, n, aux_shape);
     auto carry = plane(io.carry, io.carry_shape, n, carry_shape);
     if (!aux || !carry) return std::unexpected(!aux ? aux.error() : carry.error());
@@ -929,9 +950,10 @@ format::Encoding SpatialStageInputEncoding(const spec::ModelSpec& spec) {
   std::size_t j = 0;
   for (const auto& layer : instances->layers)
     for (const auto& instance : layer) {
-      const auto link = stage.links.empty()
-                            ? SpatialLink{static_cast<std::uint16_t>(j), {}}
-                            : (j < stage.links.size() ? stage.links[j] : SpatialLink{});
+      SpatialLink link{static_cast<std::uint16_t>(j), {}};
+      if (!stage.links.empty()) {
+        link = j < stage.links.size() ? stage.links[j] : SpatialLink{};
+      }
       ++j;
       if (instance.def == nullptr || instance.def->spatial == nullptr) continue;
       if (!link.input_port && link.input == 0) return InputSpatialEncoding(*instance.def);
@@ -950,9 +972,10 @@ std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& s
   std::size_t j = 0;
   for (const auto& layer : instances->layers)
     for (const auto& instance : layer) {
-      const auto link = stage.links.empty()
-                            ? SpatialLink{static_cast<std::uint16_t>(j), {}}
-                            : (j < stage.links.size() ? stage.links[j] : SpatialLink{});
+      SpatialLink link{static_cast<std::uint16_t>(j), {}};
+      if (!stage.links.empty()) {
+        link = j < stage.links.size() ? stage.links[j] : SpatialLink{};
+      }
       ++j;
       if (instance.def == nullptr || instance.def->kind != "lookup.codebook" || link.input_port ||
           link.input != 0)
@@ -1145,24 +1168,36 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       const auto& def = *instance->def;
       const auto source_shape =
           link.input_port ? ports[*link.input_port]->shape : inferred[link.input];
-      const auto source_encoding =
-          link.input_port ? ports[*link.input_port]->encoding
-                          : (link.input == 0 ? options.input_encoding : format::Encoding::kF32);
-      const auto auxiliary =
-          link.auxiliary_port
-              ? std::optional(ports[*link.auxiliary_port]->shape)
-              : (link.auxiliary ? std::optional(inferred[*link.auxiliary]) : std::nullopt);
-      const auto auxiliary_encoding =
-          link.auxiliary_port ? ports[*link.auxiliary_port]->encoding
-                              : (link.auxiliary && *link.auxiliary == 0 ? options.input_encoding
-                                                                        : format::Encoding::kF32);
-      const auto carry = link.carry_port
-                             ? std::optional(ports[*link.carry_port]->shape)
-                             : (link.carry ? std::optional(inferred[*link.carry]) : std::nullopt);
-      const auto carry_encoding =
-          link.carry_port
-              ? ports[*link.carry_port]->encoding
-              : (link.carry && *link.carry == 0 ? options.input_encoding : format::Encoding::kF32);
+      format::Encoding source_encoding = format::Encoding::kF32;
+      if (link.input_port) {
+        source_encoding = ports[*link.input_port]->encoding;
+      } else if (link.input == 0) {
+        source_encoding = options.input_encoding;
+      }
+      std::optional<SpatialShape> auxiliary;
+      if (link.auxiliary_port) {
+        auxiliary = ports[*link.auxiliary_port]->shape;
+      } else if (link.auxiliary) {
+        auxiliary = inferred[*link.auxiliary];
+      }
+      format::Encoding auxiliary_encoding = format::Encoding::kF32;
+      if (link.auxiliary_port) {
+        auxiliary_encoding = ports[*link.auxiliary_port]->encoding;
+      } else if (link.auxiliary && *link.auxiliary == 0) {
+        auxiliary_encoding = options.input_encoding;
+      }
+      std::optional<SpatialShape> carry;
+      if (link.carry_port) {
+        carry = ports[*link.carry_port]->shape;
+      } else if (link.carry) {
+        carry = inferred[*link.carry];
+      }
+      format::Encoding carry_encoding = format::Encoding::kF32;
+      if (link.carry_port) {
+        carry_encoding = ports[*link.carry_port]->encoding;
+      } else if (link.carry && *link.carry == 0) {
+        carry_encoding = options.input_encoding;
+      }
       auto typed = InferSpatialOutput(
           *instance, {.shape = source_shape, .encoding = source_encoding},
           auxiliary
@@ -1226,7 +1261,7 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
   std::size_t primitive_count = 0;
   for (const auto* instance : chain) primitive_count += MaxSpatialNodes(*instance->def);
   // Token rows add their transpose and reshape an owner.
-  const auto max_nodes = owners.size() * (primitive_count + (options.token_rows ? 4 : 1)) +
+  const auto max_nodes = (owners.size() * (primitive_count + (options.token_rows ? 4 : 1))) +
                          options.inputs.size() + roles.size();
   ir::Builder builder(max_nodes);
   std::vector<StepWeight> weights;
@@ -1259,9 +1294,13 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
     for (const auto& link : options.links) {
       parameters.push_back(link.input_port ? *link.input_port + 1U : 0U);
       parameters.push_back(link.auxiliary_port ? *link.auxiliary_port + 1U : 0U);
-      parameters.push_back(link.carry_port
-                               ? ((static_cast<std::uint64_t>(*link.carry_port) + 1U) << 32U)
-                               : (link.carry ? *link.carry + 1U : 0U));
+      std::uint64_t carry_param = 0;
+      if (link.carry_port) {
+        carry_param = (static_cast<std::uint64_t>(*link.carry_port) + 1U) << 32U;
+      } else if (link.carry) {
+        carry_param = *link.carry + 1U;
+      }
+      parameters.push_back(carry_param);
     }
   }
   std::vector<SpatialOwner> input_ports;
@@ -1291,7 +1330,8 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
     } else {
       input = builder.Input(Format(shape, options.input_encoding));
     }
-    std::vector<SpatialValue> produced{{input, shape}}, ports;
+    std::vector<SpatialValue> produced{{input, shape}};
+    std::vector<SpatialValue> ports;
     input_ports.push_back(owner);
     for (const auto& port : options.inputs)
       if (port.owner == owner.owner) {
@@ -1307,17 +1347,25 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       for (const auto& role : roles)
         if (role.component == instance->index) selected.at(role.role) = role.tensor;
       const auto& source = link.input_port ? ports[*link.input_port] : produced[link.input];
-      SpatialFragment fragment{
-          builder,
-          *instance,
-          source.tensor,
-          source.shape,
-          std::span(selected).first(instance->def->roles.size()),
-          link.auxiliary_port
-              ? std::optional(ports[*link.auxiliary_port])
-              : (link.auxiliary ? std::optional(produced[*link.auxiliary]) : std::nullopt),
-          link.carry_port ? std::optional(ports[*link.carry_port])
-                          : (link.carry ? std::optional(produced[*link.carry]) : std::nullopt)};
+      std::optional<SpatialValue> aux_val;
+      if (link.auxiliary_port) {
+        aux_val = ports[*link.auxiliary_port];
+      } else if (link.auxiliary) {
+        aux_val = produced[*link.auxiliary];
+      }
+      std::optional<SpatialValue> carry_val;
+      if (link.carry_port) {
+        carry_val = ports[*link.carry_port];
+      } else if (link.carry) {
+        carry_val = produced[*link.carry];
+      }
+      SpatialFragment fragment{builder,
+                               *instance,
+                               source.tensor,
+                               source.shape,
+                               std::span(selected).first(instance->def->roles.size()),
+                               aux_val,
+                               carry_val};
       auto emitted = EmitSpatialFragment(fragment);
       if (!emitted) return std::unexpected(emitted.error());
       input = emitted->tensor;

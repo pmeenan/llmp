@@ -114,7 +114,7 @@ struct Dims {
   bool a_log = false;
   bool conv_bias = false;
   std::uint64_t d_inner() const { return heads * head_dim; }
-  std::uint64_t conv_ch() const { return d_inner() + 2 * groups * state_size; }
+  std::uint64_t conv_ch() const { return d_inner() + (2 * groups * state_size); }
   std::uint64_t total_in_proj() const { return d_inner() + conv_ch() + heads; }
 };
 
@@ -279,7 +279,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
              (d_inner + conv_ch) * el);
 
   ir::TensorId dt = b.Unary(b.Add(dt_raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
-  const float eff_dt_max = d.dt_max > 0.0F ? d.dt_max : (d.dt_min > 0.0F ? 1.0e30F : 0.0F);
+  float eff_dt_max = 0.0F;
+  if (d.dt_max > 0.0F) {
+    eff_dt_max = d.dt_max;
+  } else if (d.dt_min > 0.0F) {
+    eff_dt_max = 1.0e30F;
+  }
   if (eff_dt_max > d.dt_min && eff_dt_max > 0.0F) {
     dt = b.Clamp(dt, d.dt_min, eff_dt_max);
   }
@@ -326,7 +331,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
     const ir::TensorId c_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
                                       {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-                                      (d_inner + d.groups * d.state_size) * el);
+                                      (d_inner + (d.groups * d.state_size)) * el);
 
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
@@ -419,7 +424,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
                {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
     const ir::TensorId c_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
                                       {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-                                      (d_inner + d.groups * d.state_size) * el);
+                                      (d_inner + (d.groups * d.state_size)) * el);
 
     const ir::TensorId dt_saved = f.step.Saved(in, "dt", s, d.heads);
     const ir::TensorId dt_heads = b.Reshape(dt_saved, Shape({1, d.heads, n, 1}));
@@ -480,8 +485,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> dt_raw(rows * d.heads);
   for (std::uint64_t r = 0; r < rows; ++r) {
     std::copy_n(&proj[r * tot], d_inner, &z[r * d_inner]);
-    std::copy_n(&proj[r * tot + d_inner], conv_ch, &xbc[r * conv_ch]);
-    std::copy_n(&proj[r * tot + d_inner + conv_ch], d.heads, &dt_raw[r * d.heads]);
+    std::copy_n(&proj[(r * tot) + d_inner], conv_ch, &xbc[r * conv_ch]);
+    std::copy_n(&proj[(r * tot) + d_inner + conv_ch], d.heads, &dt_raw[r * d.heads]);
   }
 
   const auto conv_w = weight(kConv);
@@ -525,9 +530,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
       // Slices from conv: x_ssm [head_dim, heads], b_ssm [state_size, groups], c_ssm [state_size,
       // groups]
-      const double* x_ssm = &conv[0];
+      const double* x_ssm = conv.data();
       const double* b_ssm = &conv[d_inner];
-      const double* c_ssm = &conv[d_inner + d.groups * d.state_size];
+      const double* c_ssm = &conv[d_inner + (d.groups * d.state_size)];
 
       for (std::uint64_t h = 0; h < d.heads; ++h) {
         const std::uint64_t gh = h / (d.heads / d.groups);
@@ -537,9 +542,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
         double dt_val =
             Softplus(dt_raw[(r * d.heads) + h] + static_cast<double>(weight(kDtBias)[h]));
-        const double eff_dt_max = d.dt_max > 0.0F
-                                      ? static_cast<double>(d.dt_max)
-                                      : (d.dt_min > 0.0F ? static_cast<double>(1.0e30F) : 0.0);
+        double eff_dt_max = 0.0;
+        if (d.dt_max > 0.0F) {
+          eff_dt_max = static_cast<double>(d.dt_max);
+        } else if (d.dt_min > 0.0F) {
+          eff_dt_max = static_cast<double>(1.0e30F);
+        }
         if (eff_dt_max > static_cast<double>(d.dt_min) && eff_dt_max > 0.0) {
           dt_val = std::clamp(dt_val, static_cast<double>(d.dt_min), eff_dt_max);
         }
@@ -562,7 +570,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
           double a_out = 0.0;
           for (std::uint64_t i = 0; i < d.state_size; ++i)
             a_out += s[i + (d.state_size * c)] * q[i];
-          o[c] = a_out + v[c] * d_mult;
+          o[c] = a_out + (v[c] * d_mult);
         }
       }
     }

@@ -203,7 +203,7 @@ std::expected<void, std::string> NormReference(RefIO& io) {
 constexpr std::array kScaleRoles{
     WeightRole{.name = "weight", .encodings = kNormEncodings, .f32_read = true}};
 
-std::expected<std::vector<RoleShape>, std::string> ScaleShapes(const Instance&) {
+std::expected<std::vector<RoleShape>, std::string> ScaleShapes(const Instance& /*in*/) {
   return std::vector<RoleShape>{Role(0, {1})};
 }
 
@@ -842,7 +842,8 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
         k > vocab)
       return std::unexpected("head reference: a candidate selector's tables");
     const std::vector<double> gates = Product(hidden, width, rank, selected);
-    std::uint64_t row0 = 0, col = 0;
+    std::uint64_t row0 = 0;
+    std::uint64_t col = 0;
     std::vector<std::size_t> order(vocab);
     for (const RefSegment& s : io.segments) {
       if (s.outputs == 0) {
@@ -852,10 +853,10 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
       if (s.outputs >= s.rows) return std::unexpected("head reference: a selector's anchor row");
       std::int64_t prev = io.tokens.at(row0);
       for (std::uint32_t i = 0; i < s.outputs; ++i, ++col) {
-        if (prev < 0 || static_cast<std::uint64_t>(prev) >= vocab)
+        if (prev < 0 || std::cmp_greater_equal(prev, vocab))
           return std::unexpected("head reference: a selector token past the vocabulary");
         const std::span<const double> row = std::span(io.logits).subspan(col * vocab, vocab);
-        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::ranges::iota(order, std::size_t{0});
         std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k),
                           order.end(), [&](std::size_t a, std::size_t b) {
                             return row[a] > row[b] || (row[a] == row[b] && a < b);
@@ -908,7 +909,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     for (const RefSegment& s : io.segments) {
       std::int64_t prev = io.tokens.at(r);
       for (std::uint32_t i = 0; i < s.rows; ++i, ++r) {
-        if (prev < 0 || static_cast<std::uint64_t>(prev) >= vocab) {
+        if (prev < 0 || std::cmp_greater_equal(prev, vocab)) {
           return std::unexpected("head reference: a Markov token past the vocabulary");
         }
         if (conf) {
@@ -985,9 +986,12 @@ std::expected<void, std::string> EmbeddingSpatialReference(SpatialRefIO& io) {
   if (!out) return std::unexpected(out.error());
   RefIO ref{.instance = &io.instance};
 
-  const auto table = !io.kernel.empty()
-                         ? io.kernel
-                         : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
+  std::span<const float> table;
+  if (!io.kernel.empty()) {
+    table = io.kernel;
+  } else if (io.weights.size() == 1) {
+    table = io.weights[0];
+  }
   if (table.size() < out->channels || table.size() % out->channels != 0)
     return std::unexpected("spatial embedding reference table differs");
   const auto vocab = table.size() / out->channels;

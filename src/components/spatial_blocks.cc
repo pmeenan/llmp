@@ -55,7 +55,8 @@ std::expected<SpatialShape, std::string> DupShape(const Instance& in, SpatialSha
 std::expected<SpatialValue, std::string> DupEmit(SpatialFragment& f) {
   auto shape =
       DupShape(f.instance, f.shape, f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!shape || !f.weights.empty()) return std::unexpected("duplicate-up residual operands differ");
+  if (!shape || !f.auxiliary || !f.weights.empty())
+    return std::unexpected("duplicate-up residual operands differ");
   const std::array inputs{f.input, f.auxiliary->tensor};
   const ir::DupUpParams params{.factor_t =
                                    static_cast<std::uint32_t>(f.instance.params.Int("factor_t"))};
@@ -63,8 +64,10 @@ std::expected<SpatialValue, std::string> DupEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> DupReference(SpatialRefIO& io) {
   auto shape = DupShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *Count(*shape) ||
-      io.auxiliary.size() != *Count(*io.auxiliary_shape) || !io.kernel.empty() || !io.bias.empty())
+  const auto shape_elems = shape ? Count(*shape) : std::nullopt;
+  const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::nullopt;
+  if (!shape || !shape_elems || !aux_elems || io.input.size() != *shape_elems ||
+      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty())
     return std::unexpected("duplicate-up residual reference sizes differ");
   const auto sc = *io.auxiliary_shape;
   const auto ft = static_cast<std::uint64_t>(io.instance.params.Int("factor_t"));
@@ -73,10 +76,11 @@ std::expected<void, std::string> DupReference(SpatialRefIO& io) {
   for (std::uint64_t c = 0; c < shape->channels; ++c)
     for (std::uint64_t y = 0; y < shape->height; ++y)
       for (std::uint64_t x = 0; x < shape->width; ++x) {
-        const auto index = x + shape->width * (y + shape->height * c);
-        const auto source_channel = (((c * ft + ft - 1) * 2 + y % 2) * 2 + x % 2) / repeats;
-        out[index] =
-            io.input[index] + io.auxiliary[x / 2 + sc.width * (y / 2 + sc.height * source_channel)];
+        const auto index = x + (shape->width * (y + (shape->height * c)));
+        const auto source_channel =
+            ((((((c * ft) + ft - 1) * 2) + (y % 2)) * 2) + (x % 2)) / repeats;
+        out[index] = io.input[index] +
+                     io.auxiliary[(x / 2) + (sc.width * ((y / 2) + (sc.height * source_channel)))];
       }
   io.output = std::move(out);
   return {};
@@ -131,7 +135,7 @@ std::expected<SpatialShape, std::string> AttentionShape(const Instance& in, Spat
   const auto pixels = x.width * x.height;
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   const auto kv = KvHeads(in);
-  const auto total_heads = heads + 2 * kv;
+  const auto total_heads = heads + (2 * kv);
   const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
   const auto keys = blocks == 0 ? pixels : blocks;
   if (!Count(x) || x.images != 1 || heads % kv || x.channels % total_heads ||
@@ -147,13 +151,15 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
                               f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
   if (!shape || !f.weights.empty() || f.carry)
     return std::unexpected("spatial attention operands differ");
-  const auto pixels = shape->width * shape->height, channels = shape->channels;
-  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads")),
-             dim = channels / heads;
-  const auto kv = KvHeads(f.instance), kv_channels = kv * dim;
-  const auto src = f.builder.Reshape(f.input, ir::ShapeOf({pixels, channels + 2 * kv_channels}));
+  const auto pixels = shape->width * shape->height;
+  const auto channels = shape->channels;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto dim = channels / heads;
+  const auto kv = KvHeads(f.instance);
+  const auto kv_channels = kv * dim;
+  const auto src = f.builder.Reshape(f.input, ir::ShapeOf({pixels, channels + (2 * kv_channels)}));
   const std::array<std::uint64_t, 4> strides{4, pixels * 4, pixels * dim * 4,
-                                             pixels * (channels + 2 * kv_channels) * 4};
+                                             pixels * (channels + (2 * kv_channels)) * 4};
   if (const auto steps = static_cast<std::uint64_t>(f.instance.params.Int("blocks")); steps != 0) {
     // F sequences of `steps` rows, row f + F j: each operand viewed
     // [F, steps, dim, heads] and permuted to [dim, steps, heads, F] (its
@@ -197,36 +203,41 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
   auto shape = AttentionShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!shape || io.input.size() != *Count(io.shape) ||
-      io.auxiliary.size() != (io.auxiliary_shape ? *Count(*io.auxiliary_shape) : 0) ||
-      !io.kernel.empty() || !io.bias.empty() || !io.carry.empty())
+  const auto in_elems = Count(io.shape);
+  const auto aux_elems =
+      io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::optional<std::uint64_t>{0};
+  if (!shape || !in_elems || !aux_elems || io.input.size() != *in_elems ||
+      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.carry.empty())
     return std::unexpected("spatial attention reference sizes differ");
-  const auto pixels = shape->width * shape->height, channels = shape->channels;
-  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads")),
-             dim = channels / heads;
-  const auto kv = KvHeads(io.instance), kv_channels = kv * dim;
+  const auto pixels = shape->width * shape->height;
+  const auto channels = shape->channels;
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto dim = channels / heads;
+  const auto kv = KvHeads(io.instance);
+  const auto kv_channels = kv * dim;
   const double scale = AttentionScale(io.instance, dim);
   // With `blocks`, a query sees only its own sequence's keys (key % F ==
   // query % F), its mask entry [key step, query step].
   const auto steps = static_cast<std::uint64_t>(io.instance.params.Int("blocks"));
   const auto frames = steps == 0 ? 1 : pixels / steps;
   constexpr double kUnseen = -std::numeric_limits<double>::infinity();
-  std::vector<double> out(static_cast<std::size_t>(pixels * channels)),
-      row(static_cast<std::size_t>(pixels));
+  std::vector<double> out(static_cast<std::size_t>(pixels * channels));
+  std::vector<double> row(static_cast<std::size_t>(pixels));
   for (std::uint64_t head = 0; head < heads; ++head)
     for (std::uint64_t query = 0; query < pixels; ++query) {
       for (std::uint64_t key = 0; key < pixels; ++key) {
         double dot = 0;
         for (std::uint64_t channel = 0; channel < dim; ++channel)
-          dot += io.input[query + pixels * (head * dim + channel)] *
-                 io.input[key + pixels * (channels + (head / (heads / kv)) * dim + channel)];
+          dot += io.input[query + (pixels * ((head * dim) + channel))] *
+                 io.input[key + (pixels * (channels + ((head / (heads / kv)) * dim) + channel))];
         const auto mask_at =
-            steps == 0 ? key + pixels * query : key / frames + steps * (query / frames);
+            steps == 0 ? key + (pixels * query) : (key / frames) + (steps * (query / frames));
         row[key] = steps != 0 && key % frames != query % frames
                        ? kUnseen
-                       : dot * scale + (io.auxiliary.empty() ? 0 : io.auxiliary[mask_at]);
+                       : (dot * scale) + (io.auxiliary.empty() ? 0 : io.auxiliary[mask_at]);
       }
-      const double max = *std::max_element(row.begin(), row.end());
+      const double max = *std::ranges::max_element(row);
       if (!std::isfinite(max))
         return std::unexpected("attention reference has no finite visible key");
       double sum = 0;
@@ -237,10 +248,10 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
       for (std::uint64_t channel = 0; channel < dim; ++channel) {
         double value = 0;
         for (std::uint64_t key = 0; key < pixels; ++key)
-          value +=
-              (row[key] / sum) * io.input[key + pixels * (channels + kv_channels +
-                                                          (head / (heads / kv)) * dim + channel)];
-        out[query + pixels * (head * dim + channel)] = value;
+          value += (row[key] / sum) *
+                   io.input[key + (pixels * (channels + kv_channels +
+                                             ((head / (heads / kv)) * dim) + channel))];
+        out[query + (pixels * ((head * dim) + channel))] = value;
       }
     }
   io.output = std::move(out);
@@ -374,7 +385,7 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
   const auto in_c = static_cast<std::uint64_t>(in.params.Int("in_channels"));
   const auto out_c = static_cast<std::uint64_t>(in.params.Int("out_channels"));
   if ((in.params.Flag("silu") && in.params.Flag("gelu")) || io.rows() == 0 ||
-      io.stream.size() != in_c * io.rows() || io.weights.size() < 1 || io.weights.size() > 2 ||
+      io.stream.size() != in_c * io.rows() || io.weights.empty() || io.weights.size() > 2 ||
       io.weights[0].size() != in_c * out_c)
     return std::unexpected("spatial projection reference source extents differ");
   if (ProjectionHasBias(in) && (io.weights.size() != 2 || io.weights[1].size() != out_c))
@@ -388,15 +399,15 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
     for (std::uint64_t c = 0; c < out_c; ++c) {
       double value = 0;
       for (std::uint64_t k = 0; k < in_c; ++k)
-        value += std::clamp<double>(io.stream[r * in_c + k], in_lo, in_hi) *
-                 io.weights[0][in.params.Flag("transposed") ? c + out_c * k : k + in_c * c];
+        value += std::clamp<double>(io.stream[(r * in_c) + k], in_lo, in_hi) *
+                 io.weights[0][in.params.Flag("transposed") ? c + (out_c * k) : k + (in_c * c)];
       if (ProjectionHasBias(in)) value += io.weights[1][c];
       value = std::clamp<double>(value, out_lo, out_hi);
       if (in.params.Flag("silu")) value /= 1 + std::exp(-value);
       if (in.params.Flag("gelu"))
-        value *=
-            0.5 * (1 + std::tanh(0.7978845608028654 * (value + 0.044715 * value * value * value)));
-      output[r * out_c + c] = value;
+        value *= 0.5 *
+                 (1 + std::tanh(0.7978845608028654 * (value + (0.044715 * value * value * value))));
+      output[(r * out_c) + c] = value;
     }
   io.stream = std::move(output);
   return {};
@@ -419,7 +430,7 @@ std::expected<SpatialShape, std::string> ProjectionSpatialShape(
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
   if (auxiliary || (instance.params.Flag("silu") && instance.params.Flag("gelu")) ||
-      shape.channels != static_cast<std::uint64_t>(instance.params.Int("in_channels")))
+      std::cmp_not_equal(shape.channels, instance.params.Int("in_channels")))
     return std::unexpected("spatial projection input channels or auxiliary differ");
   shape.channels = static_cast<std::uint64_t>(instance.params.Int("out_channels"));
   if (!SpatialElements(shape))
@@ -428,7 +439,7 @@ std::expected<SpatialShape, std::string> ProjectionSpatialShape(
 }
 
 std::expected<SpatialShape, std::string> ResidualSpatialShape(
-    const Instance&, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
+    const Instance& /*in*/, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
   if (!auxiliary || *auxiliary != shape)

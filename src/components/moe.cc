@@ -173,7 +173,7 @@ RoutedRef RouterReference(std::span<const double> x, std::uint64_t width,
       double top = -std::numeric_limits<double>::infinity();
       for (std::uint32_t e = 0; e < p.experts; ++e) {
         const double val = row[e] + (bias.empty() ? 0.0 : static_cast<double>(bias[e]));
-        if (val > top) top = val;
+        top = std::max(val, top);
       }
       double sum = 0.0;
       for (std::uint32_t e = 0; e < p.experts; ++e) {
@@ -198,7 +198,7 @@ RoutedRef RouterReference(std::span<const double> x, std::uint64_t width,
                                      ? 0.0
                                      : static_cast<double>(bias[e]));
     }
-    std::iota(order.begin(), order.end(), 0U);
+    std::ranges::iota(order, 0U);
     if (p.kind == ir::RouteKind::kHash) {
       for (std::uint32_t u = 0; u < p.used; ++u) {
         order[u] = static_cast<std::uint32_t>(ids[(t * p.used) + u]);
@@ -346,8 +346,9 @@ std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef&
         }
       } else {
         for (std::uint64_t j = 0; j < f; ++j) {
-          const std::size_t grow = p.stacked ? (e * 2 * f) + j : (e * f) + j;
-          const std::size_t urow = p.stacked ? (e * 2 * f) + f + j : (e * f) + j;
+          const auto es = static_cast<std::size_t>(e);
+          const std::size_t grow = p.stacked ? (es * 2 * f) + j : (es * f) + j;
+          const std::size_t urow = p.stacked ? (es * 2 * f) + f + j : (es * f) + j;
           const std::span<const float> ug = p.stacked ? gate : up;
           double sg = 0.0;
           double su = 0.0;
@@ -651,10 +652,12 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.used > d.experts) return std::unexpected("more experts used than there are");
   const bool has_clamp = d.kind == ir::GluKind::kSwiGluClamp || d.swiglu_oai;
-  const bool valid_limits =
-      d.kind == ir::GluKind::kSwiGluClamp
-          ? (d.hidden > 0 ? (d.limit > 0.0F && d.shared_limit > 0.0F) : (d.limit > 0.0F))
-          : (d.swiglu_oai ? (d.limit > 0.0F && !in.params.Given("shared_limit")) : false);
+  bool valid_limits = false;
+  if (d.kind == ir::GluKind::kSwiGluClamp) {
+    valid_limits = d.hidden > 0 ? (d.limit > 0.0F && d.shared_limit > 0.0F) : (d.limit > 0.0F);
+  } else if (d.swiglu_oai) {
+    valid_limits = d.limit > 0.0F && !in.params.Given("shared_limit");
+  }
   if (has_clamp != valid_limits ||
       (!has_clamp && (in.params.Given("limit") || in.params.Given("shared_limit")))) {
     return std::unexpected("a clamped SwiGLU's limits, both above zero, and only its");
@@ -809,15 +812,23 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       hashed);
   const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : in;
   const ir::TensorId expert_in = d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in;
-  const ir::TensorId expert_gate =
-      d.stacked ? w(kGateUpExperts) : (d.ungated ? ir::TensorId{} : w(kGateExperts));
+  ir::TensorId expert_gate;
+  if (d.stacked) {
+    expert_gate = w(kGateUpExperts);
+  } else if (!d.ungated) {
+    expert_gate = w(kGateExperts);
+  }
   const ir::TensorId expert_up = d.stacked ? ir::TensorId{} : w(kUpExperts);
+  ir::TensorId expert_scale;
+  if (d.expert_scales && d.down_scale) {
+    expert_scale = b.Mul(w(kExpertScale), w(kDownScale));
+  } else if (d.expert_scales) {
+    expert_scale = w(kExpertScale);
+  } else if (d.down_scale) {
+    expert_scale = w(kDownScale);
+  }
   const ir::TensorId reduced_raw = moe::EmitExperts(
-      b, expert_in, routed, expert_gate, expert_up, w(kDownExperts),
-      d.expert_scales && d.down_scale ? b.Mul(w(kExpertScale), w(kDownScale))
-      : d.expert_scales               ? w(kExpertScale)
-      : d.down_scale                  ? w(kDownScale)
-                                      : ir::TensorId{},
+      b, expert_in, routed, expert_gate, expert_up, w(kDownExperts), expert_scale,
       {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
        .hidden = d.expert_hidden,
        .stacked = d.stacked,
@@ -922,8 +933,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
   };
   if (d.route == ir::RouteKind::kHash && (io.side_ids.size() != d.used * io.rows() ||
                                           !std::ranges::all_of(io.side_ids, [&](std::int64_t id) {
-                                            return id >= 0 &&
-                                                   static_cast<std::uint64_t>(id) < d.experts;
+                                            return id >= 0 && std::cmp_less(id, d.experts);
                                           }))) {
     return std::unexpected("moe reference: a hash router's ids, each below the experts");
   }
@@ -961,31 +971,39 @@ std::expected<void, std::string> Reference(RefIO& io) {
     latent_in_buf = defs::Product(w(kLatentIn), d.width, d.latent_dim, routed_in);
     expert_in = latent_in_buf;
   }
-  const std::span<const float> expert_gate =
-      d.stacked ? w(kGateUpExperts) : (d.ungated ? std::span<const float>{} : w(kGateExperts));
+  std::span<const float> expert_gate;
+  if (d.stacked) {
+    expert_gate = w(kGateUpExperts);
+  } else if (!d.ungated) {
+    expert_gate = w(kGateExperts);
+  }
   const std::span<const float> expert_up = d.stacked ? std::span<const float>{} : w(kUpExperts);
-  std::vector<double> reduced_raw =
-      moe::ExpertsReference(expert_in, routed, expert_gate, expert_up, w(kDownExperts),
-                            d.expert_scales && d.down_scale ? std::span<const float>(combined_scale)
-                            : d.expert_scales               ? w(kExpertScale)
-                            : d.down_scale                  ? w(kDownScale)
-                                                            : std::span<const float>{},
-                            {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
-                             .hidden = d.expert_hidden,
-                             .stacked = d.stacked,
-                             .kind = d.kind,
-                             .limit = d.limit,
-                             .ungated = d.ungated,
-                             .relu2 = d.relu2,
-                             .scale_expert_input = d.scale_expert_input,
-                             .swiglu_oai = d.swiglu_oai,
-                             .gate_softcap = d.gate_softcap,
-                             .up_softcap = d.up_softcap},
-                            d.gate_scale ? w(kGateScale) : std::span<const float>{},
-                            d.up_scale ? w(kUpScale) : std::span<const float>{},
-                            d.expert_bias ? w(kGateExpertsBias) : std::span<const float>{},
-                            d.expert_bias ? w(kUpExpertsBias) : std::span<const float>{},
-                            d.expert_bias ? w(kDownExpertsBias) : std::span<const float>{});
+  std::span<const float> expert_scale;
+  if (d.expert_scales && d.down_scale) {
+    expert_scale = combined_scale;
+  } else if (d.expert_scales) {
+    expert_scale = w(kExpertScale);
+  } else if (d.down_scale) {
+    expert_scale = w(kDownScale);
+  }
+  std::vector<double> reduced_raw = moe::ExpertsReference(
+      expert_in, routed, expert_gate, expert_up, w(kDownExperts), expert_scale,
+      {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
+       .hidden = d.expert_hidden,
+       .stacked = d.stacked,
+       .kind = d.kind,
+       .limit = d.limit,
+       .ungated = d.ungated,
+       .relu2 = d.relu2,
+       .scale_expert_input = d.scale_expert_input,
+       .swiglu_oai = d.swiglu_oai,
+       .gate_softcap = d.gate_softcap,
+       .up_softcap = d.up_softcap},
+      d.gate_scale ? w(kGateScale) : std::span<const float>{},
+      d.up_scale ? w(kUpScale) : std::span<const float>{},
+      d.expert_bias ? w(kGateExpertsBias) : std::span<const float>{},
+      d.expert_bias ? w(kUpExpertsBias) : std::span<const float>{},
+      d.expert_bias ? w(kDownExpertsBias) : std::span<const float>{});
   std::vector<double> reduced =
       d.latent_dim > 0 ? defs::Product(w(kLatentOut), d.latent_dim, d.width, reduced_raw)
                        : std::move(reduced_raw);
@@ -1075,7 +1093,8 @@ std::expected<FragmentOut, std::string> HashEmit(Fragment& f) {
 }
 
 // A row's lookup: its token.
-std::expected<void, std::string> HashRows(const Instance&, std::span<const std::int32_t> history,
+std::expected<void, std::string> HashRows(const Instance& /*in*/,
+                                          std::span<const std::int32_t> history,
                                           std::uint32_t position, std::span<std::int32_t> out) {
   if (position >= history.size() || out.size() != 1) {
     return std::unexpected("a token-hash row past the history, or of another count");
@@ -1084,7 +1103,7 @@ std::expected<void, std::string> HashRows(const Instance&, std::span<const std::
   return {};
 }
 
-std::uint64_t HashCount(const Instance&) { return 1; }
+std::uint64_t HashCount(const Instance& /*in*/) { return 1; }
 
 std::expected<void, std::string> HashReference(RefIO& io) {
   const Instance& in = *io.instance;

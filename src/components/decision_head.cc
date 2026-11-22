@@ -113,7 +113,8 @@ ir::TensorId Columns(ir::Builder& b, ir::TensorId x, std::uint64_t rows, std::ui
 ir::TensorId Pooled(ir::Builder& b, ir::TensorId x, ir::TensorId m) {
   return b.MatMul(b.Cont(b.Transpose(x)), m);
 }
-std::expected<Shape4, std::string> NoTwo(const Instance&, Shape4, std::optional<Shape4>) {
+std::expected<Shape4, std::string> NoTwo(const Instance& /*in*/, Shape4 /*x*/,
+                                         std::optional<Shape4> /*aux*/) {
   return Refuse("this component reads three operands");
 }
 
@@ -137,14 +138,15 @@ Vec LayerRowsRef(std::span<const double> x, std::uint64_t d, std::span<const flo
                  std::span<const float> bias, double eps) {
   Vec out(x.size());
   for (std::size_t n = 0; n < x.size() / d; ++n) {
-    double mean = 0, var = 0;
-    for (std::uint64_t i = 0; i < d; ++i) mean += x[n * d + i];
+    double mean = 0;
+    double var = 0;
+    for (std::uint64_t i = 0; i < d; ++i) mean += x[(n * d) + i];
     mean /= static_cast<double>(d);
-    for (std::uint64_t i = 0; i < d; ++i) var += (x[n * d + i] - mean) * (x[n * d + i] - mean);
+    for (std::uint64_t i = 0; i < d; ++i) var += (x[(n * d) + i] - mean) * (x[(n * d) + i] - mean);
     var /= static_cast<double>(d);
     const double inv = 1.0 / std::sqrt(var + eps);
     for (std::uint64_t i = 0; i < d; ++i)
-      out[n * d + i] = (x[n * d + i] - mean) * inv * scale[i] + bias[i];
+      out[(n * d) + i] = ((x[(n * d) + i] - mean) * inv * scale[i]) + bias[i];
   }
   return out;
 }
@@ -156,36 +158,38 @@ Vec LinearRef(std::span<const double> x, std::uint64_t in, std::uint64_t out,
   for (std::size_t c = 0; c < n; ++c)
     for (std::uint64_t o = 0; o < out; ++o) {
       double acc = bias.empty() ? 0.0 : bias[o];
-      for (std::uint64_t i = 0; i < in; ++i) acc += w[o * in + i] * x[c * in + i];
-      y[c * out + o] = acc;
+      for (std::uint64_t i = 0; i < in; ++i) acc += w[(o * in) + i] * x[(c * in) + i];
+      y[(c * out) + o] = acc;
     }
   return y;
 }
-double Gelu(double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); }
+double Gelu(double x) { return 0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)); }
 // Multi-head attention of queries [w, nq] over keys/values [w, nk] (already
 // projected), keys masked by `mask` (additive, nk; empty: none).
 Vec AttendRef(std::span<const double> q, std::span<const double> k, std::span<const double> v,
               std::uint64_t w, std::uint64_t heads, std::span<const double> mask) {
-  const std::size_t nq = q.size() / w, nk = k.size() / w;
+  const std::size_t nq = q.size() / w;
+  const std::size_t nk = k.size() / w;
   const std::uint64_t dim = w / heads;
   const double scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim)));
-  Vec out(w * nq), score(nk);
+  Vec out(w * nq);
+  Vec score(nk);
   for (std::uint64_t h = 0; h < heads; ++h)
     for (std::size_t i = 0; i < nq; ++i) {
-      double best = -INFINITY;
+      double best = -static_cast<double>(INFINITY);
       for (std::size_t j = 0; j < nk; ++j) {
         double dot = 0;
         for (std::uint64_t c = 0; c < dim; ++c)
-          dot += q[i * w + h * dim + c] * k[j * w + h * dim + c];
-        score[j] = dot * scale + (mask.empty() ? 0.0 : mask[j]);
+          dot += q[(i * w) + (h * dim) + c] * k[(j * w) + (h * dim) + c];
+        score[j] = (dot * scale) + (mask.empty() ? 0.0 : mask[j]);
         best = std::max(best, score[j]);
       }
       double sum = 0;
       for (std::size_t j = 0; j < nk; ++j) sum += score[j] = std::exp(score[j] - best);
       for (std::uint64_t c = 0; c < dim; ++c) {
         double acc = 0;
-        for (std::size_t j = 0; j < nk; ++j) acc += score[j] * v[j * w + h * dim + c];
-        out[i * w + h * dim + c] = acc / sum;
+        for (std::size_t j = 0; j < nk; ++j) acc += score[j] * v[(j * w) + (h * dim) + c];
+        out[(i * w) + (h * dim) + c] = acc / sum;
       }
     }
   return out;
@@ -194,9 +198,9 @@ Vec L2Columns(std::span<const double> x, std::uint64_t d, double eps) {
   Vec out(x.begin(), x.end());
   for (std::size_t n = 0; n < x.size() / d; ++n) {
     double sq = 0;
-    for (std::uint64_t i = 0; i < d; ++i) sq += x[n * d + i] * x[n * d + i];
+    for (std::uint64_t i = 0; i < d; ++i) sq += x[(n * d) + i] * x[(n * d) + i];
     const double inv = 1.0 / std::max(std::sqrt(sq), eps);
-    for (std::uint64_t i = 0; i < d; ++i) out[n * d + i] *= inv;
+    for (std::uint64_t i = 0; i < d; ++i) out[(n * d) + i] *= inv;
   }
   return out;
 }
@@ -308,7 +312,7 @@ std::expected<void, std::string> NormReference(SpatialRefIO& io) {
     // {1, T, w, 1}: x[t + T c] -> [w, T].
     const auto t = io.shape.height;
     for (std::uint64_t r = 0; r < t; ++r)
-      for (std::uint64_t c = 0; c < w; ++c) x[r * w + c] = io.input[r + t * c];
+      for (std::uint64_t c = 0; c < w; ++c) x[(r * w) + c] = io.input[r + (t * c)];
   }
   io.output = LayerRowsRef(x, w, *scale, *bias, F32(io.instance.params.Real("eps")));
   return {};
@@ -360,10 +364,11 @@ const SpatialOps kLinear{
 
 // ----------------------------------------------------------- pool.matrix
 
-std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance&) {
+std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& /*in*/) {
   return std::vector<RoleShape>{};
 }
-std::expected<Shape4, std::string> PoolShape(const Instance&, Shape4 x, std::optional<Shape4> m) {
+std::expected<Shape4, std::string> PoolShape(const Instance& /*in*/, Shape4 x,
+                                             std::optional<Shape4> m) {
   if (!Rows(x) || !m || !Rows(*m) || m->width != x.height)
     return Refuse("pool.matrix pools rows [d, n] by a matrix [n, k]");
   return Shape4{x.width, m->height, 1, 1};
@@ -377,13 +382,16 @@ std::expected<SpatialValue, std::string> PoolEmit(SpatialFragment& f) {
 std::expected<void, std::string> PoolReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
   if (!out) return std::unexpected(out.error());
-  const auto d = io.shape.width, n = io.shape.height, k = io.auxiliary_shape->height;
+  if (!io.auxiliary_shape) return Refuse("pool.matrix needs its matrix");
+  const auto d = io.shape.width;
+  const auto n = io.shape.height;
+  const auto k = io.auxiliary_shape->height;
   io.output.assign(d * k, 0.0);
   for (std::uint64_t c = 0; c < k; ++c)
     for (std::uint64_t r = 0; r < n; ++r) {
-      const double m = io.auxiliary[c * n + r];
+      const double m = io.auxiliary[(c * n) + r];
       if (m == 0.0) continue;
-      for (std::uint64_t i = 0; i < d; ++i) io.output[c * d + i] += m * io.input[r * d + i];
+      for (std::uint64_t i = 0; i < d; ++i) io.output[(c * d) + i] += m * io.input[(r * d) + i];
     }
   return {};
 }
@@ -470,7 +478,8 @@ constexpr std::array kQueryParams{Int("hidden"), Int("width")};
 constexpr std::array kQueryRoles{WeightRole{.name = "context"}, WeightRole{.name = "lexical"},
                                  WeightRole{.name = "question"}};
 std::expected<std::vector<RoleShape>, std::string> QueryShapes(const Instance& in) {
-  const auto h = P(in, "hidden"), w = P(in, "width");
+  const auto h = P(in, "hidden");
+  const auto w = P(in, "width");
   return std::vector{Role(0, {h, w}), Role(1, {h, w}), Role(2, {h, w})};
 }
 // The questions of a pooled value of `columns` beside `options` options.
@@ -496,7 +505,9 @@ std::expected<SpatialValue, std::string> QueryEmit(SpatialFragment& f) {
   auto& b = f.builder;
   const auto h = P(f.instance, "hidden");
   const auto o = f.auxiliary->shape.height;
-  const auto q = *QuestionsOf(f.shape.height, o);
+  const auto q_opt = QuestionsOf(f.shape.height, o);
+  if (!q_opt) return Refuse("decision.option_query questions differ");
+  const auto q = *q_opt;
   const auto questions = Linear(b, b.Cont(Columns(b, f.input, h, 0, q)), f.weights[2]);
   const auto context = Linear(b, b.Cont(Columns(b, f.input, h, q, o)), f.weights[0]);
   const auto lexical = Linear(b, f.auxiliary->tensor, f.weights[1]);
@@ -504,11 +515,18 @@ std::expected<SpatialValue, std::string> QueryEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> QueryReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
-  auto ctx = RoleValues(io, 0), lex = RoleValues(io, 1), qw = RoleValues(io, 2);
-  if (!out || !ctx || !lex || !qw) return Refuse("decision.option_query reference differs");
-  const auto h = P(io.instance, "hidden"), w = P(io.instance, "width");
+  auto ctx = RoleValues(io, 0);
+  auto lex = RoleValues(io, 1);
+  auto qw = RoleValues(io, 2);
+  if (!out || !io.auxiliary_shape || !ctx || !lex || !qw) {
+    return Refuse("decision.option_query reference differs");
+  }
+  const auto h = P(io.instance, "hidden");
+  const auto w = P(io.instance, "width");
   const auto o = io.auxiliary_shape->height;
-  const auto q = *QuestionsOf(io.shape.height, o);
+  const auto q_opt = QuestionsOf(io.shape.height, o);
+  if (!q_opt) return Refuse("decision.option_query questions differ");
+  const auto q = *q_opt;
   auto ids = Ids(io.carry, q);
   if (!ids) return std::unexpected(ids.error());
   const auto in = std::span(io.input);
@@ -578,9 +596,16 @@ ir::TensorId VectorPart(ir::Builder& b, ir::TensorId v, std::uint64_t first, std
 ir::TensorId Attend(SpatialFragment& f, std::uint16_t base, ir::TensorId query, std::uint64_t nq,
                     ir::TensorId keys, std::uint64_t nk, ir::TensorId key_mask) {
   auto& b = f.builder;
-  const auto w = P(f.instance, "width"), heads = P(f.instance, "heads"), dim = w / heads;
+  const auto w = P(f.instance, "width");
+  const auto heads = P(f.instance, "heads");
+  const auto dim = w / heads;
   const auto weight = [&](std::uint16_t r) { return f.weights[base + r]; };
-  ir::TensorId wq, wk, wv, bq, bk, bv;
+  ir::TensorId wq;
+  ir::TensorId wk;
+  ir::TensorId wv;
+  ir::TensorId bq;
+  ir::TensorId bk;
+  ir::TensorId bv;
   if (f.instance.params.Flag("packed")) {
     wq = MatrixRows(b, weight(kQkv), 0, w);
     wk = MatrixRows(b, weight(kQkv), w, w);
@@ -610,25 +635,33 @@ std::expected<Vec, std::string> AttendReference(const SpatialRefIO& io, std::uin
                                                 std::span<const double> query,
                                                 std::span<const double> keys,
                                                 std::span<const double> mask) {
-  const auto w = P(io.instance, "width"), heads = P(io.instance, "heads");
-  Vec q, k, v;
+  const auto w = P(io.instance, "width");
+  const auto heads = P(io.instance, "heads");
+  Vec q;
+  Vec k;
+  Vec v;
   if (io.instance.params.Flag("packed")) {
-    auto m = RoleValues(io, base + kQkv), bias = RoleValues(io, base + kQkvBias);
+    auto m = RoleValues(io, base + kQkv);
+    auto bias = RoleValues(io, base + kQkvBias);
     if (!m || !bias) return Refuse("decision attention reference roles differ");
     q = LinearRef(query, w, w, m->subspan(0, w * w), bias->subspan(0, w));
     k = LinearRef(keys, w, w, m->subspan(w * w, w * w), bias->subspan(w, w));
     v = LinearRef(keys, w, w, m->subspan(2 * w * w, w * w), bias->subspan(2 * w, w));
   } else {
-    auto mq = RoleValues(io, base + kQ), mk = RoleValues(io, base + kK),
-         mv = RoleValues(io, base + kV), bq = RoleValues(io, base + kQBias),
-         bk = RoleValues(io, base + kKBias), bv = RoleValues(io, base + kVBias);
+    auto mq = RoleValues(io, base + kQ);
+    auto mk = RoleValues(io, base + kK);
+    auto mv = RoleValues(io, base + kV);
+    auto bq = RoleValues(io, base + kQBias);
+    auto bk = RoleValues(io, base + kKBias);
+    auto bv = RoleValues(io, base + kVBias);
     if (!mq || !mk || !mv || !bq || !bk || !bv)
       return Refuse("decision attention reference roles differ");
     q = LinearRef(query, w, w, *mq, *bq);
     k = LinearRef(keys, w, w, *mk, *bk);
     v = LinearRef(keys, w, w, *mv, *bv);
   }
-  auto mo = RoleValues(io, base + kOut), bo = RoleValues(io, base + kOutBias);
+  auto mo = RoleValues(io, base + kOut);
+  auto bo = RoleValues(io, base + kOutBias);
   if (!mo || !bo) return Refuse("decision attention reference roles differ");
   return LinearRef(AttendRef(q, k, v, w, heads, mask), w, w, *mo, *bo);
 }
@@ -649,16 +682,16 @@ constexpr std::array kCrossParams{Int("width"),
 enum CrossRole : std::uint16_t {
   kCrossAttention = 0,  // kAttentionRoles of them
   kQueryNorm = kAttentionRoles,
-  kQueryNormBias,
-  kMemoryNorm,
-  kMemoryNormBias,
-  kFfnNorm,
-  kFfnNormBias,
-  kUp,
-  kUpBias,
-  kDown,
-  kDownBias,
-  kCrossRoles
+  kQueryNormBias = kAttentionRoles + 1,
+  kMemoryNorm = kAttentionRoles + 2,
+  kMemoryNormBias = kAttentionRoles + 3,
+  kFfnNorm = kAttentionRoles + 4,
+  kFfnNormBias = kAttentionRoles + 5,
+  kUp = kAttentionRoles + 6,
+  kUpBias = kAttentionRoles + 7,
+  kDown = kAttentionRoles + 8,
+  kDownBias = kAttentionRoles + 9,
+  kCrossRoles = kAttentionRoles + 10
 };
 constexpr std::array<WeightRole, kCrossRoles> kCrossRoleTable{
     WeightRole{.name = "qkv"},
@@ -684,7 +717,8 @@ constexpr std::array<WeightRole, kCrossRoles> kCrossRoleTable{
 };
 std::expected<std::vector<RoleShape>, std::string> CrossShapes(const Instance& in) {
   if (!HeadsDivide(in)) return Refuse("decision.cross_block heads do not divide its width");
-  const auto w = P(in, "width"), ff = P(in, "feedforward");
+  const auto w = P(in, "width");
+  const auto ff = P(in, "feedforward");
   std::vector<RoleShape> out;
   AttentionShapes(in, kCrossAttention, out);
   for (const auto r : {kQueryNorm, kQueryNormBias, kFfnNorm, kFfnNormBias, kDownBias})
@@ -723,7 +757,8 @@ std::expected<SpatialValue, std::string> CrossEmit(SpatialFragment& f) {
   if (!out) return std::unexpected(out.error());
   auto& b = f.builder;
   const float eps = F32(f.instance.params.Real("eps"));
-  const auto n = f.shape.height, t = f.auxiliary->shape.height;
+  const auto n = f.shape.height;
+  const auto t = f.auxiliary->shape.height;
   const auto query = Affine(b, f.input, f.weights[kQueryNorm], f.weights[kQueryNormBias], eps);
   const auto memory =
       f.instance.params.Flag("memory_norm")
@@ -736,9 +771,14 @@ std::expected<SpatialValue, std::string> CrossEmit(SpatialFragment& f) {
 std::expected<Vec, std::string> FeedForwardReference(const SpatialRefIO& io, Vec x,
                                                      std::uint16_t norm, std::uint16_t up,
                                                      std::uint16_t down) {
-  const auto w = P(io.instance, "width"), ff = P(io.instance, "feedforward");
-  auto g = RoleValues(io, norm), gb = RoleValues(io, norm + 1), mu = RoleValues(io, up),
-       bu = RoleValues(io, up + 1), md = RoleValues(io, down), bd = RoleValues(io, down + 1);
+  const auto w = P(io.instance, "width");
+  const auto ff = P(io.instance, "feedforward");
+  auto g = RoleValues(io, norm);
+  auto gb = RoleValues(io, norm + 1);
+  auto mu = RoleValues(io, up);
+  auto bu = RoleValues(io, up + 1);
+  auto md = RoleValues(io, down);
+  auto bd = RoleValues(io, down + 1);
   if (!g || !gb || !mu || !bu || !md || !bd) return Refuse("decision feed-forward roles differ");
   auto h =
       LinearRef(LayerRowsRef(x, w, *g, *gb, F32(io.instance.params.Real("eps"))), w, ff, *mu, *bu);
@@ -752,12 +792,14 @@ std::expected<void, std::string> CrossReference(SpatialRefIO& io) {
   if (!out) return std::unexpected(out.error());
   const auto w = P(io.instance, "width");
   const double eps = F32(io.instance.params.Real("eps"));
-  auto g = RoleValues(io, kQueryNorm), gb = RoleValues(io, kQueryNormBias);
+  auto g = RoleValues(io, kQueryNorm);
+  auto gb = RoleValues(io, kQueryNormBias);
   if (!g || !gb) return Refuse("decision.cross_block reference roles differ");
   const auto query = LayerRowsRef(io.input, w, *g, *gb, eps);
   Vec memory(io.auxiliary.begin(), io.auxiliary.end());
   if (io.instance.params.Flag("memory_norm")) {
-    auto m = RoleValues(io, kMemoryNorm), mb = RoleValues(io, kMemoryNormBias);
+    auto m = RoleValues(io, kMemoryNorm);
+    auto mb = RoleValues(io, kMemoryNormBias);
     if (!m || !mb) return Refuse("decision.cross_block reference roles differ");
     memory = LayerRowsRef(memory, w, *m, *mb, eps);
   }
@@ -785,8 +827,8 @@ constexpr std::array kSelfParams{Int("width"), Int("heads"), Eps(), OptionalFlag
 enum SelfRole : std::uint16_t {
   kSelfAttention = 0,
   kNorm = kAttentionRoles,
-  kNormBias,
-  kSelfRoles
+  kNormBias = kAttentionRoles + 1,
+  kSelfRoles = kAttentionRoles + 2
 };
 constexpr std::array<WeightRole, kSelfRoles> kSelfRoleTable{
     WeightRole{.name = "qkv"},
@@ -830,7 +872,8 @@ std::expected<SpatialValue, std::string> SelfEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> SelfReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
-  auto g = RoleValues(io, kNorm), gb = RoleValues(io, kNormBias);
+  auto g = RoleValues(io, kNorm);
+  auto gb = RoleValues(io, kNormBias);
   if (!out || !g || !gb) return Refuse("decision.self_block reference differs");
   const auto x =
       LayerRowsRef(io.input, P(io.instance, "width"), *g, *gb, F32(io.instance.params.Real("eps")));
@@ -859,7 +902,8 @@ constexpr std::array kSummaryRoles{
     WeightRole{.name = "global"}, WeightRole{.name = "norm", .encodings = kNormEncodings},
     WeightRole{.name = "norm_bias", .encodings = kNormEncodings}, WeightRole{.name = "question"}};
 std::expected<std::vector<RoleShape>, std::string> SummaryShapes(const Instance& in) {
-  const auto h = P(in, "hidden"), w = P(in, "width");
+  const auto h = P(in, "hidden");
+  const auto w = P(in, "width");
   return std::vector{Role(0, {h, w}), Role(1, {w}), Role(2, {w}), Role(3, {h, w})};
 }
 std::expected<Shape4, std::string> SummaryShape(const Instance& in, Shape4 routed,
@@ -877,8 +921,10 @@ std::expected<SpatialValue, std::string> SummaryEmit(SpatialFragment& f) {
   auto out = SummaryShape(f.instance, f.shape, f.auxiliary->shape, f.carry->shape);
   if (!out) return std::unexpected(out.error());
   auto& b = f.builder;
-  const auto h = P(f.instance, "hidden"), w = P(f.instance, "width");
-  const auto o = f.shape.height, q = f.carry->shape.height;
+  const auto h = P(f.instance, "hidden");
+  const auto w = P(f.instance, "width");
+  const auto o = f.shape.height;
+  const auto q = f.carry->shape.height;
   const auto base = Linear(b, b.Cont(Columns(b, f.auxiliary->tensor, h, 0, q)), f.weights[3]);
   // scores[o, q] = option o · field q, softmax over each field's options.
   const auto scores = b.MatMul(f.input, base);
@@ -893,35 +939,42 @@ std::expected<SpatialValue, std::string> SummaryEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> SummaryReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
-  auto gw = RoleValues(io, 0), g = RoleValues(io, 1), gb = RoleValues(io, 2),
-       qw = RoleValues(io, 3);
-  if (!out || !gw || !g || !gb || !qw) return Refuse("decision.summary reference differs");
-  const auto h = P(io.instance, "hidden"), w = P(io.instance, "width");
-  const auto o = io.shape.height, q = io.carry_shape->height;
+  auto gw = RoleValues(io, 0);
+  auto g = RoleValues(io, 1);
+  auto gb = RoleValues(io, 2);
+  auto qw = RoleValues(io, 3);
+  if (!out || !io.carry_shape || !gw || !g || !gb || !qw) {
+    return Refuse("decision.summary reference differs");
+  }
+  const auto h = P(io.instance, "hidden");
+  const auto w = P(io.instance, "width");
+  const auto o = io.shape.height;
+  const auto q = io.carry_shape->height;
   const auto pooled = std::span(io.auxiliary);
   const auto base = LinearRef(pooled.subspan(0, h * q), h, w, *qw);
   const auto global = LinearRef(pooled.subspan(h * (q + o), h), h, w, *gw);
   const double scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(w)));
-  Vec summary(w * q, 0.0), weight(o);
+  Vec summary(w * q, 0.0);
+  Vec weight(o);
   for (std::uint64_t field = 0; field < q; ++field) {
-    double best = -INFINITY;
+    double best = -static_cast<double>(INFINITY);
     for (std::uint64_t opt = 0; opt < o; ++opt) {
       double dot = 0;
-      for (std::uint64_t i = 0; i < w; ++i) dot += io.input[opt * w + i] * base[field * w + i];
-      weight[opt] = dot * scale + io.carry[field * o + opt];
+      for (std::uint64_t i = 0; i < w; ++i) dot += io.input[(opt * w) + i] * base[(field * w) + i];
+      weight[opt] = (dot * scale) + io.carry[(field * o) + opt];
       best = std::max(best, weight[opt]);
     }
     double sum = 0;
     for (auto& v : weight) sum += v = std::exp(v - best);
     for (std::uint64_t opt = 0; opt < o; ++opt)
       for (std::uint64_t i = 0; i < w; ++i)
-        summary[field * w + i] += weight[opt] / sum * io.input[opt * w + i];
+        summary[(field * w) + i] += weight[opt] / sum * io.input[(opt * w) + i];
   }
   const auto normalized = LayerRowsRef(summary, w, *g, *gb, F32(io.instance.params.Real("eps")));
   io.output.resize(w * q);
   for (std::uint64_t field = 0; field < q; ++field)
     for (std::uint64_t i = 0; i < w; ++i)
-      io.output[field * w + i] = base[field * w + i] + normalized[field * w + i] + global[i];
+      io.output[(field * w) + i] = base[(field * w) + i] + normalized[(field * w) + i] + global[i];
   return {};
 }
 const SpatialOps kSummary{.infer_shape = NoTwo,
@@ -989,7 +1042,9 @@ std::expected<SpatialValue, std::string> PriorEmit(SpatialFragment& f) {
   auto& b = f.builder;
   const auto h = P(f.instance, "hidden");
   const auto o = f.shape.height;
-  const auto q = *QuestionsOf(f.auxiliary->shape.height, o);
+  const auto q_opt = QuestionsOf(f.auxiliary->shape.height, o);
+  if (!q_opt) return Refuse("decision.prior questions differ");
+  const auto q = *q_opt;
   const auto questions = Columns(b, f.auxiliary->tensor, h, 0, q);
   const auto global = Columns(b, f.auxiliary->tensor, h, q + o, 1);
   const auto anchors = b.L2Norm(b.Add(b.Cont(questions), b.Cont(global)), 1e-12F);
@@ -1001,16 +1056,20 @@ std::expected<SpatialValue, std::string> PriorEmit(SpatialFragment& f) {
 std::expected<void, std::string> PriorReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
   auto scale = RoleValues(io, 0);
-  if (!out || !scale || scale->empty()) return Refuse("decision.prior reference differs");
+  if (!out || !io.auxiliary_shape || !scale || scale->empty()) {
+    return Refuse("decision.prior reference differs");
+  }
   const auto h = P(io.instance, "hidden");
   const auto o = io.shape.height;
-  const auto q = *QuestionsOf(io.auxiliary_shape->height, o);
+  const auto q_opt = QuestionsOf(io.auxiliary_shape->height, o);
+  if (!q_opt) return Refuse("decision.prior questions differ");
+  const auto q = *q_opt;
   auto ids = Ids(io.carry, q);
   if (!ids) return std::unexpected(ids.error());
   Vec anchors(h * q);
   for (std::uint64_t field = 0; field < q; ++field)
     for (std::uint64_t i = 0; i < h; ++i)
-      anchors[field * h + i] = io.auxiliary[field * h + i] + io.auxiliary[(q + o) * h + i];
+      anchors[(field * h) + i] = io.auxiliary[(field * h) + i] + io.auxiliary[((q + o) * h) + i];
   anchors = L2Columns(anchors, h, 1e-12);
   const auto lexical = L2Columns(io.input, h, 1e-12);
   const double factor = ScalarRef(io, *scale, false);
@@ -1018,7 +1077,7 @@ std::expected<void, std::string> PriorReference(SpatialRefIO& io) {
   for (std::uint64_t opt = 0; opt < o; ++opt) {
     double dot = 0;
     for (std::uint64_t i = 0; i < h; ++i)
-      dot += lexical[opt * h + i] * anchors[static_cast<std::uint64_t>((*ids)[opt]) * h + i];
+      dot += lexical[(opt * h) + i] * anchors[(static_cast<std::uint64_t>((*ids)[opt]) * h) + i];
     io.output[opt] = factor * dot;
   }
   return {};
@@ -1084,12 +1143,14 @@ std::expected<SpatialValue, std::string> ScoreEmit(SpatialFragment& f) {
 std::expected<void, std::string> ScoreReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
   std::array<std::span<const float>, 9> r{};
-  for (std::uint16_t i = 0; i < r.size(); ++i) {
-    auto v = RoleValues(io, i);
+  for (std::size_t i = 0; i < r.size(); ++i) {
+    auto v = RoleValues(io, static_cast<std::uint16_t>(i));
     if (!v) return std::unexpected(v.error());
     r[i] = *v;
   }
-  if (!out || r[4].empty()) return Refuse("decision.score reference differs");
+  if (!out || !io.auxiliary_shape || r[4].empty()) {
+    return Refuse("decision.score reference differs");
+  }
   const auto w = P(io.instance, "width");
   const double eps = F32(io.instance.params.Real("eps"));
   const auto o = io.auxiliary_shape->height;
@@ -1097,15 +1158,17 @@ std::expected<void, std::string> ScoreReference(SpatialRefIO& io) {
   if (!ids) return std::unexpected(ids.error());
   const auto field = Gather(LayerRowsRef(io.input, w, r[0], r[1], eps), w, *ids);
   const auto option = LayerRowsRef(io.auxiliary, w, r[2], r[3], eps);
-  const auto fn = L2Columns(field, w, 1e-8), on = L2Columns(option, w, 1e-8);
+  const auto fn = L2Columns(field, w, 1e-8);
+  const auto on = L2Columns(option, w, 1e-8);
   Vec features(4 * w * o);
   for (std::uint64_t c = 0; c < o; ++c)
     for (std::uint64_t i = 0; i < w; ++i) {
-      const double a = field[c * w + i], b2 = option[c * w + i];
-      features[c * 4 * w + i] = a;
-      features[c * 4 * w + w + i] = b2;
-      features[c * 4 * w + 2 * w + i] = a * b2;
-      features[c * 4 * w + 3 * w + i] = std::abs(a - b2);
+      const double a = field[(c * w) + i];
+      const double b2 = option[(c * w) + i];
+      features[(c * 4 * w) + i] = a;
+      features[(c * 4 * w) + w + i] = b2;
+      features[(c * 4 * w) + (2 * w) + i] = a * b2;
+      features[(c * 4 * w) + (3 * w) + i] = std::abs(a - b2);
     }
   auto hidden = LinearRef(features, 4 * w, w, r[5], r[6]);
   for (auto& v : hidden) v = Gelu(v);
@@ -1114,8 +1177,8 @@ std::expected<void, std::string> ScoreReference(SpatialRefIO& io) {
   io.output.resize(o);
   for (std::uint64_t c = 0; c < o; ++c) {
     double cosine = 0;
-    for (std::uint64_t i = 0; i < w; ++i) cosine += fn[c * w + i] * on[c * w + i];
-    io.output[c] = factor * cosine + residual[c];
+    for (std::uint64_t i = 0; i < w; ++i) cosine += fn[(c * w) + i] * on[(c * w) + i];
+    io.output[c] = (factor * cosine) + residual[c];
   }
   return {};
 }
@@ -1135,7 +1198,7 @@ constexpr std::array kLogitParams{kFolded, kIndex};
 std::expected<std::vector<RoleShape>, std::string> LogitShapes(const Instance& in) {
   return std::vector{ScalarRole(in, 0)};
 }
-std::expected<Shape4, std::string> LogitShape(const Instance&, Shape4 joint,
+std::expected<Shape4, std::string> LogitShape(const Instance& /*in*/, Shape4 joint,
                                               std::optional<Shape4> prior) {
   if (!Rows(joint) || joint.width != 1 || !prior || *prior != joint)
     return Refuse("decision.logits reads joint and prior logits [1, O]");
@@ -1159,7 +1222,7 @@ std::expected<void, std::string> LogitReference(SpatialRefIO& io) {
   const double g = ScalarRef(io, *gate, true);
   io.output.resize(io.input.size());
   for (std::size_t i = 0; i < io.input.size(); ++i)
-    io.output[i] = io.auxiliary[i] + g * io.input[i];
+    io.output[i] = io.auxiliary[i] + (g * io.input[i]);
   return {};
 }
 const SpatialOps kLogits{
@@ -1266,7 +1329,10 @@ namespace llmp::components {
 namespace {
 using spec::DecisionPort;
 SpatialShape PortShape(DecisionPort port, const DecisionGeometry& g) {
-  const std::uint64_t t = g.rows, q = g.questions, o = g.options, l = g.tokens;
+  const std::uint64_t t = g.rows;
+  const std::uint64_t q = g.questions;
+  const std::uint64_t o = g.options;
+  const std::uint64_t l = g.tokens;
   switch (port) {
     case DecisionPort::kPool:
       return {t, q + o + 1, 1, 1};
@@ -1311,7 +1377,8 @@ std::expected<DecisionGeometry, std::string> DecisionNeeds(
   };
   if (prompt_rows == 0 || questions.empty())
     return std::unexpected("a decision record needs rows and questions");
-  std::uint64_t options = 0, tokens = 0;
+  std::uint64_t options = 0;
+  std::uint64_t tokens = 0;
   for (const auto& q : questions) {
     if (q.type > 2 || !within(q.span) || q.options.empty())
       return std::unexpected("a decision question's type, span or options are invalid");
@@ -1348,17 +1415,26 @@ std::expected<DecisionInputs, std::string> MakeDecisionInputs(
   if (!need) return std::unexpected(need.error());
   if (prompt.size() > UINT32_MAX || !g.Holds(*need))
     return std::unexpected("a decision geometry smaller than its record");
-  const std::uint64_t t = g.rows, q = g.questions, o = g.options, l = g.tokens;
+  const std::uint64_t t = g.rows;
+  const std::uint64_t q = g.questions;
+  const std::uint64_t o = g.options;
+  const std::uint64_t l = g.tokens;
   const std::uint64_t s = q + o + 1;
   constexpr float kHidden = -std::numeric_limits<float>::infinity();
-  std::vector<float> pool(t * s, 0.0F), lexical_pool(l * o, 0.0F), row_mask(t, kHidden),
-      field_mask(q, kHidden), summary(o * q, kHidden);
-  std::vector<std::int32_t> ids(l, 0), option_field(o, 0), types(q, 0);
+  std::vector<float> pool(t * s, 0.0F);
+  std::vector<float> lexical_pool(l * o, 0.0F);
+  std::vector<float> row_mask(t, kHidden);
+  std::vector<float> field_mask(q, kHidden);
+  std::vector<float> summary(o * q, kHidden);
+  std::vector<std::int32_t> ids(l, 0);
+  std::vector<std::int32_t> option_field(o, 0);
+  std::vector<std::int32_t> types(q, 0);
   const auto mean = [&](std::uint64_t column, std::pair<std::uint32_t, std::uint32_t> span) {
     const float weight = 1.0F / static_cast<float>(span.second - span.first);
-    for (auto r = span.first; r < span.second; ++r) pool[column * t + r] = weight;
+    for (auto r = span.first; r < span.second; ++r) pool[(column * t) + r] = weight;
   };
-  std::uint64_t option = 0, token = 0;
+  std::uint64_t option = 0;
+  std::uint64_t token = 0;
   for (std::uint64_t field = 0; field < questions.size(); ++field) {
     const auto& question = questions[field];
     mean(field, question.span);
@@ -1367,11 +1443,11 @@ std::expected<DecisionInputs, std::string> MakeDecisionInputs(
     for (const auto& span : question.options) {
       mean(q + option, span);
       option_field[option] = static_cast<std::int32_t>(field);
-      summary[field * o + option] = 0.0F;
+      summary[(field * o) + option] = 0.0F;
       const float weight = 1.0F / static_cast<float>(span.second - span.first);
       for (auto r = span.first; r < span.second; ++r, ++token) {
         ids[token] = prompt[r];
-        lexical_pool[option * l + token] = weight;
+        lexical_pool[(option * l) + token] = weight;
       }
       ++option;
     }
@@ -1379,7 +1455,7 @@ std::expected<DecisionInputs, std::string> MakeDecisionInputs(
   // A padding field reads the first option (any finite summary; nothing of
   // the record reads it).
   for (std::uint64_t field = questions.size(); field < q; ++field) summary[field * o] = 0.0F;
-  pool[(s - 1) * t + (prompt.size() - 1)] = 1.0F;
+  pool[((s - 1) * t) + (prompt.size() - 1)] = 1.0F;
   for (std::uint64_t r = 0; r < prompt.size(); ++r) row_mask[r] = 0.0F;
   DecisionInputs out;
   out.ports = DecisionPortShapes(g, owner);

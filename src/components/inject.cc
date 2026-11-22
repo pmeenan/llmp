@@ -60,8 +60,10 @@ constexpr std::array kRoles{
 std::uint64_t Taps(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("taps")); }
 
 std::vector<std::string> Reads(const Instance& in) {
+  const std::uint64_t taps = Taps(in);
   std::vector<std::string> out;
-  for (std::uint64_t i = 0; i < Taps(in); ++i) {
+  out.reserve(taps);
+  for (std::uint64_t i = 0; i < taps; ++i) {
     out.push_back(std::format("{}_{}", in.params.Name("tap"), i));
   }
   return out;
@@ -272,7 +274,7 @@ std::expected<void, std::string> EagleReference(RefIO& io) {
     const auto bias = io.weights.at(kEagleFcBias);
     for (std::uint64_t r = 0; r < rows; ++r) {
       for (std::uint64_t c = 0; c < w; ++c) {
-        h[r * w + c] += static_cast<double>(bias[c]);
+        h[(r * w) + c] += static_cast<double>(bias[c]);
       }
     }
   }

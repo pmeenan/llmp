@@ -393,8 +393,7 @@ CT-1, ClefSeed copyright line, GLM-F5 `trailing_layers_key` and the q8_0-KV conf
   (orchestrator-owned) and touches the importer's auxiliary tokenizer keys: an IMP/MAP-G4 slice, not a filler.
 - EAGLE3-f vocab check: waits for an archived `d2t` checkpoint or a pinned upstream read.
 - CT-3 tidy, one module per filler, only in modules no builder is touching. Done: catalog, config, format
-  (FILL5; `ids.h`, `node_config.h`), pdf and speech (FILL6), chat (FILL7), cli (FILL8), tokenizer (FILL9), providers (FILL10; `cuda/` not in the cpu database, untidied), memory (FILL11; already clean, no change), model, platform, scheduler and base (FILL12), artifact (FILL-ARTIFACT; 14 findings across 6 files), engine (FILL-ENGINE; 410 findings across 54 files), spec (FILL-SPEC; 448 findings across 22 files), runtime (FILL-RUNTIME; 631 findings across 60 files), ir and execution (FILL-IR-EXEC; 147 findings across 22 files). Left: the modules by size: kernels
-  and the rest.
+  (FILL5; `ids.h`, `node_config.h`), pdf and speech (FILL6), chat (FILL7), cli (FILL8), tokenizer (FILL9), providers (FILL10; `cuda/` not in the cpu database, untidied), memory (FILL11; already clean, no change), model, platform, scheduler and base (FILL12), artifact (FILL-ARTIFACT; 14 findings across 6 files), engine (FILL-ENGINE; 410 findings across 54 files), spec (FILL-SPEC; 448 findings across 22 files), runtime (FILL-RUNTIME; 631 findings across 60 files), ir and execution (FILL-IR-EXEC; 147 findings across 22 files), components (FILL-COMPONENTS; 686 findings across 32 files). Left: the modules by size: kernels, planner, import.
 - KVQ4 config parsing half: not a filler (the `q4_0` choice must reach `attention.cc`, `state_encoding.cc` and
   the settings together; the GGML KV kernels already take Q4_0). Run it as the KVQ4 slice.
 - QFmt coverage-by-format table update (orch)

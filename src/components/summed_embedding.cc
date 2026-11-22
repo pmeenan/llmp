@@ -149,9 +149,9 @@ std::expected<std::vector<RoleShape>, std::string> SumShapes(const Instance& in)
 }
 
 ir::TensorId Activate(ir::Builder& b, ir::TensorId x, std::string_view activation) {
-  return activation == "relu"       ? b.Unary(x, ir::UnaryFn::kRelu)
-         : activation == "gelu_erf" ? b.Unary(x, ir::UnaryFn::kGeluErf)
-                                    : b.Unary(x, ir::UnaryFn::kSilu);
+  if (activation == "relu") return b.Unary(x, ir::UnaryFn::kRelu);
+  if (activation == "gelu_erf") return b.Unary(x, ir::UnaryFn::kGeluErf);
+  return b.Unary(x, ir::UnaryFn::kSilu);
 }
 
 std::expected<FragmentOut, std::string> SumEmit(Fragment& f) {
@@ -210,9 +210,9 @@ std::expected<FragmentOut, std::string> SumEmit(Fragment& f) {
 }
 
 double ActivateRef(double x, std::string_view activation) {
-  return activation == "relu"       ? std::max(x, 0.0)
-         : activation == "gelu_erf" ? 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)))
-                                    : Silu(x);
+  if (activation == "relu") return std::max(x, 0.0);
+  if (activation == "gelu_erf") return 0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2));
+  return Silu(x);
 }
 
 std::expected<void, std::string> SumReference(RefIO& io) {
@@ -239,10 +239,11 @@ std::expected<void, std::string> SumReference(RefIO& io) {
     }
     const std::uint64_t stack = Stack(in);
     if (stack > 0) {
+      if (width == 0) return std::unexpected("embedding.sum reference: zero width");
       const auto& w = io.weights.at(kStack);
       const std::uint64_t vocab = w.size() / (width * stack);
       for (std::uint64_t k = 0; k < stack; ++k) {
-        if (id[1 + k] >= static_cast<std::int64_t>(vocab)) {
+        if (std::cmp_greater_equal(id[1 + k], vocab)) {
           return std::unexpected("embedding.sum reference: an id past its stacked table");
         }
         const std::span<const float> table(w.data() + (k * vocab * width), vocab * width);
@@ -289,10 +290,13 @@ std::expected<void, std::string> SumCheck(const Instance& in, std::span<const st
   if (ids.size() % n != 0) return std::unexpected("embedding.sum: ids of another count");
   for (std::size_t i = 0; i < ids.size(); ++i) {
     const std::uint64_t j = i % n;
-    const std::uint64_t bound = j == 0                        ? Rows(in, "table_rows")
-                                : Projected(in) && j == n - 1 ? Rows(in, "text_rows")
-                                                              : Rows(in, "stack_rows");
-    if (ids[i] >= 0 && static_cast<std::uint64_t>(ids[i]) >= bound) {
+    std::uint64_t bound = Rows(in, "stack_rows");
+    if (j == 0) {
+      bound = Rows(in, "table_rows");
+    } else if (Projected(in) && j == n - 1) {
+      bound = Rows(in, "text_rows");
+    }
+    if (ids[i] >= 0 && std::cmp_greater_equal(ids[i], bound)) {
       return std::unexpected("embedding.sum: an id past its table");
     }
   }

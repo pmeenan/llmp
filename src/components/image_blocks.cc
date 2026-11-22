@@ -126,7 +126,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (std::size_t c = 0; c < width; ++c) {
       const bool round_bf16 = io.instance->params.Flag("round_bf16");
       const auto round = [](double x) {
-        float f = static_cast<float>(x);
+        auto f = static_cast<float>(x);
         std::uint32_t bits = 0;
         std::memcpy(&bits, &f, sizeof(bits));
         bits += 0x7FFFU + ((bits >> 16U) & 1U);
@@ -273,7 +273,7 @@ void AdaptiveScalar(std::vector<double>& output, std::span<const double> side, s
       const double d = output[row + c] - mean;
       variance += d * d;
     }
-    const double denominator = std::sqrt(variance / static_cast<double>(width) + eps);
+    const double denominator = std::sqrt((variance / static_cast<double>(width)) + eps);
     for (std::size_t c = 0; c < width; ++c)
       output[row + c] = (output[row + c] - mean) / denominator * (1.0 + side[row + c]);
   }
@@ -290,7 +290,7 @@ std::expected<void, std::string> GatedReference(RefIO& io) {
   if (!RefRows(io) || io.carry.size() != io.stream.size())
     return std::unexpected("gated residual reference: branch, gate or saved shape");
   for (std::size_t i = 0; i < io.stream.size(); ++i)
-    io.stream[i] = io.carry[i] + std::tanh(io.side[i]) * io.stream[i];
+    io.stream[i] = io.carry[i] + (std::tanh(io.side[i]) * io.stream[i]);
   return {};
 }
 

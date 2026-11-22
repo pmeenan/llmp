@@ -68,6 +68,9 @@ class StepContext;
 enum class ParamType : std::uint8_t { kInt, kReal, kBool, kName, kInts, kReals };
 std::string_view ParamTypeName(ParamType type);
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ParamSpec {
   std::string_view name{};
   ParamType type = ParamType::kInt;
@@ -82,6 +85,7 @@ struct ParamSpec {
   // An absent optional number's or flag's value (a flag: nonzero is true).
   double fallback = 0.0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A component instance's parameters, validated against its definition:
 // every parameter the definition lists, absent optional ones at their
@@ -119,6 +123,9 @@ class Params {
 enum class Site : std::uint8_t { kEmbedding, kLayer, kFinalNorm, kOutput, kSide, kMixing };
 
 // What a component reads of its stage besides its own parameters.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct StageFacts {
   std::uint64_t width = 0;          // the residual stream's
   std::uint32_t context = 0;        // the trained context (a rotation's original context)
@@ -130,6 +137,7 @@ struct StageFacts {
   // (spec.h HoldingStage).
   std::span<const std::string> folds{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // An instance's position-independent facts for its shape parameters
 // (ComponentDef::shape_geometry), in the component's own encoding.
@@ -155,6 +163,9 @@ struct Instance {
 // -exp(A)): the flag, and the fold (spec.h's catalog) by which an importer
 // stores the derived value instead, in F32 (D-108 as amended); a stage that
 // carries the fold leaves the flag unset. Empty: the role derives nothing.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct DerivedValue {
   std::string_view flag{};
   std::string_view fold{};
@@ -252,6 +263,7 @@ struct HeadOrdering {
   // no fold (import/normalize.cc OrderHeads).
   bool source_order_runs = false;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A role in use for an instance and the logical shape its parameters
 // imply; an extent of 0 is free (a vocabulary the parameters do not name).
@@ -281,6 +293,9 @@ struct StateSplit {
 
 // What a split's traffic depends on: the instance, its roles' bound shapes
 // (by role; a role not in use has rank 0), and the step.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct SplitStep {
   const Instance* instance = nullptr;
   std::span<const format::Shape> weights{};
@@ -305,6 +320,7 @@ struct SplitOption {
   std::span<const RoleSplit> weights{};
   std::span<const StateSplit> state{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // ---------------------------------------------------------------- fragments
 
@@ -314,6 +330,9 @@ struct SplitOption {
 // leaves by segment and contract tensor. `stream_needed` is false when nothing
 // reads its output stream (a state-only step's last layer): a stateful
 // component then emits only its state writes, a stateless one nothing.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Fragment {
   ir::Builder& b;
   const Instance& instance;
@@ -393,6 +412,7 @@ struct FragmentOut {
   // streams after gathering them): what follows reads only those rows.
   bool narrowed = false;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // ---------------------------------------------------------------- reference
 
@@ -414,6 +434,9 @@ struct RefSegment {
 // (empty where not in use), with their shapes. State is per segment and contract tensor: every
 // cell's values, `state_cells[tensor]` cells, read and written in the
 // contract's encoding (each value stored rounded to it).
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct RefIO {
   const Instance* instance = nullptr;
   std::vector<RefSegment> segments{};
@@ -457,6 +480,7 @@ struct RefIO {
     return n;
   }
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A stored weight as load-time admission reads it from an artifact
 // (runtime/component_admission.h CheckStoredTables): its role, its stored
@@ -498,6 +522,9 @@ struct MaskUse {
   std::uint32_t selection_above = 0;  // selection exists only above these read cells
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ComponentDef {
   std::string_view kind{};  // "attention.dense"
   std::uint16_t version = 1;
@@ -543,6 +570,7 @@ struct ComponentDef {
   // The limits it places on a step's joins; null: none of its own.
   model::Batching (*batching)(const Instance& instance) = nullptr;
   std::span<const SplitOption> splits{};
+  // NOLINTEND(readability-redundant-member-init)
   // Masks it reads: made once per step and segment before the first layer
   // (StepContext::Mask).
   std::vector<MaskUse> (*masks)(const Instance& instance) = nullptr;

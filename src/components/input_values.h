@@ -42,13 +42,13 @@ class InputValueSink {
           return;
         }
         const auto narrow = static_cast<std::int32_t>(value);
-        std::memcpy(into_.data() + count_ * width_, &narrow, width_);
+        std::memcpy(into_.data() + (count_ * width_), &narrow, width_);
       } else {
-        std::memcpy(into_.data() + count_ * width_, &value, width_);
+        std::memcpy(into_.data() + (count_ * width_), &value, width_);
       }
-    } else if (vector_)
+    } else if (vector_) {
       vector_->push_back(value);
-    else if (emit_ && !emit_(context_, count_, value)) {
+    } else if (emit_ && !emit_(context_, count_, value)) {
       good_ = false;
       return;
     }
@@ -58,7 +58,7 @@ class InputValueSink {
     if (!good_ || (fixed_ && !padded_ && count_ != into_.size() / width_))
       return std::unexpected("input values exceed their exact typed/count storage");
     if (fixed_ && padded_ && count_ * width_ < into_.size())
-      std::memset(into_.data() + count_ * width_, 0, into_.size() - count_ * width_);
+      std::memset(into_.data() + (count_ * width_), 0, into_.size() - (count_ * width_));
     return {};
   }
   std::size_t size() const { return count_; }

@@ -206,7 +206,7 @@ std::expected<model::StateLayoutDerived, std::string> StageLayout(const spec::Mo
 // The largest requested prompt chunk whose declared mask planes fit signed
 // int32 strides (RE-037), from this spec's actual state contracts and geometry.
 // No architecture names, checkpoint context caps or preferred chunk sizes.
-std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec& spec,
+std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec& model,
                                                            std::size_t stage, std::uint32_t context,
                                                            std::uint32_t requested,
                                                            bool rounded_selection = false);
@@ -304,6 +304,9 @@ struct HostInputSpec {
   bool overlap = false;
   auto operator<=>(const HostInputSpec&) const = default;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct HostInputDef {
   std::string_view name{};
   format::Encoding encoding = format::Encoding::kI32;
@@ -315,6 +318,7 @@ struct HostInputDef {
   std::expected<void, std::string> (*emit)(const StepInput& input, const planner::StepShape& shape,
                                            InputValueSink& out) = nullptr;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 const HostInputDef& CompressorPhasesInput();
 const HostInputDef& CompressorKeptRowsInput();
@@ -382,6 +386,9 @@ enum class InputKind : std::uint8_t {
   // temperature 0).
   kSampleRows,
 };
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct StepInput {
   ir::TensorId tensor{};
   InputKind kind = InputKind::kTokens;
@@ -424,6 +431,7 @@ struct SegmentRows {
   bool spans = false;    // planner::Segment::spans
   bool sampled = false;  // planner::Segment::sampled
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A verify's save for its commit (components whose state rolls back by
 // commit: Rollback::kCommit): a component's per-row values, F32 [width,
@@ -655,6 +663,9 @@ class StepContext {
 
 // --------------------------------------------------------------- the step
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Bindings {
   // The stage's artifact's tensors.
   std::span<const BoundTensor> tensors{};
@@ -668,6 +679,7 @@ struct Bindings {
   // binding names in another stage's artifact.
   std::span<const std::span<const BoundTensor>> artifacts{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct StepWeight {
   ir::TensorId tensor{};
@@ -692,6 +704,9 @@ struct StepState {
   bool written = false;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct StepGraph {
   ir::Graph graph;
   std::vector<StepInput> inputs;
@@ -713,6 +728,7 @@ struct StepGraph {
   std::vector<CommitSave> saves{};
   std::vector<ir::TensorId> owner_products{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Refuses a step that stores into a borrowed tensor, or (`stage` writing
 // another stage's tensor) into one that is not a tap it writes: every
@@ -863,7 +879,7 @@ std::expected<planner::Segment, std::string> SubSegment(const planner::Segment& 
 std::expected<void, std::string> EmitInputValues(const StepInput& input,
                                                  const planner::StepShape& shape,
                                                  std::span<const std::int32_t> tokens,
-                                                 InputValueSink& into);
+                                                 InputValueSink& out);
 std::expected<std::vector<std::int64_t>, std::string> InputValues(
     const StepInput& input, const planner::StepShape& shape, std::span<const std::int32_t> tokens);
 

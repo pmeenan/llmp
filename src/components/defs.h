@@ -243,7 +243,7 @@ inline float F32(double x) { return static_cast<float>(x); }
 
 // An F16's value nearest to `x` (ties to even; overflow to infinity).
 inline double RoundF16(double x) {
-  const float f = static_cast<float>(x);
+  const auto f = static_cast<float>(x);
   std::uint32_t u = 0;
   std::memcpy(&u, &f, 4);
   const std::uint32_t sign = (u >> 16U) & 0x8000U;
@@ -323,6 +323,7 @@ inline void LayerRows(std::span<double> x, std::size_t n, double eps, std::span<
 // out[rows][n] = Σ_k w[n][k] · x[rows][k]: a [k, n] weight times [k, rows].
 inline std::vector<double> Product(std::span<const float> w, std::size_t k, std::size_t n,
                                    std::span<const double> x) {
+  if (k == 0) return {};
   const std::size_t rows = x.size() / k;
   std::vector<double> out(rows * n);
   for (std::size_t r = 0; r < rows; ++r) {

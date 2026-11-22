@@ -114,7 +114,9 @@ ir::TensorId Slot(ir::Builder& b, ir::TensorId r, std::uint64_t slot) {
 ir::TensorId WriteSlots(ir::Builder& b, ir::TensorId r,
                         std::span<const std::pair<std::uint64_t, ir::TensorId>> writes) {
   const ir::TensorDesc d = Desc(b, r);
-  const std::uint64_t w = d.ne(0), streams = d.ne(1), rows = d.ne(2);
+  const std::uint64_t w = d.ne(0);
+  const std::uint64_t streams = d.ne(1);
+  const std::uint64_t rows = d.ne(2);
   const auto written = [&](std::uint64_t s) -> ir::TensorId {
     ir::TensorId v{};
     for (const auto& [slot, value] : writes)
@@ -168,7 +170,8 @@ std::vector<std::vector<double>> MixReference(std::span<const std::vector<double
                                               std::uint64_t w, std::uint64_t rows, double eps) {
   std::vector<std::vector<double>> out(q, std::vector<double>(rows * w));
   const std::size_t n = entries.size();
-  std::vector<double> u(n * w), p(n);
+  std::vector<double> u(n * w);
+  std::vector<double> p(n);
   for (std::uint64_t t = 0; t < rows; ++t) {
     for (std::size_t i = 0; i < n; ++i) {
       double ss = 0.0;
@@ -177,7 +180,7 @@ std::vector<std::vector<double>> MixReference(std::span<const std::vector<double
       for (std::uint64_t c = 0; c < w; ++c) u[(i * w) + c] = entries[i][(t * w) + c] * inv;
     }
     for (std::uint64_t k = 0; k < q; ++k) {
-      double top = -INFINITY;
+      double top = -static_cast<double>(INFINITY);
       for (std::size_t i = 0; i < n; ++i) {
         double s = 0.0;
         for (std::uint64_t c = 0; c < w; ++c)
@@ -228,7 +231,8 @@ std::expected<FragmentOut, std::string> StreamsEmit(Fragment& f) {
 }
 
 std::expected<void, std::string> StreamsReference(RefIO& io) {
-  const std::uint64_t w = io.instance->stage.width, s = io.instance->stage.streams;
+  const std::uint64_t w = io.instance->stage.width;
+  const std::uint64_t s = io.instance->stage.streams;
   const std::uint64_t rows = io.rows();
   if (io.stream.size() != w * rows) return std::unexpected("residual.blocks reference: a stream");
   io.residual.assign(w * s * rows, 0.0);
@@ -359,7 +363,8 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
   std::vector<std::pair<std::uint64_t, ir::TensorId>> writes;
   ir::TensorId partial = f.stream;
   if (d.restart) {
-    const std::uint64_t pre = d.Pre(), messages = d.Messages();
+    const std::uint64_t pre = d.Pre();
+    const std::uint64_t messages = d.Messages();
     for (std::uint64_t i = 0; i + 1 < messages; ++i)
       writes.emplace_back(d.blocks + 1 + i, Slot(b, f.residual, pre + 1 + i));
     writes.emplace_back(d.blocks + messages, f.stream);
@@ -383,11 +388,14 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
 
 std::expected<void, std::string> MixReferenceFn(RefIO& io) {
   const MixDims d = MixDimsOf(*io.instance);
-  const std::uint64_t w = d.width, s = d.streams, rows = io.rows();
+  const std::uint64_t w = d.width;
+  const std::uint64_t s = d.streams;
+  const std::uint64_t rows = io.rows();
   if (io.stream.size() != w * rows || io.residual.size() != w * s * rows)
     return std::unexpected("block.mix reference: a stream or streams of another shape");
   const auto mix = [&](std::uint64_t n, std::span<const double> partial) {
     std::vector<std::vector<double>> entries;
+    entries.reserve(n + 1);
     for (std::uint64_t i = 0; i < n; ++i)
       entries.push_back(SlotReference(io.residual, i, w, s, rows));
     entries.emplace_back(partial.begin(), partial.end());
@@ -417,7 +425,8 @@ std::expected<void, std::string> MixReferenceFn(RefIO& io) {
   std::vector<double> partial = io.stream;
   const std::vector<double> before = io.residual;
   if (d.restart) {
-    const std::uint64_t pre = d.Pre(), messages = d.Messages();
+    const std::uint64_t pre = d.Pre();
+    const std::uint64_t messages = d.Messages();
     for (std::uint64_t i = 0; i + 1 < messages; ++i)
       WriteSlotReference(io.residual, d.blocks + 1 + i,
                          SlotReference(before, pre + 1 + i, w, s, rows), w, s, rows);
@@ -434,6 +443,7 @@ std::expected<void, std::string> MixReferenceFn(RefIO& io) {
   // The mix reads the blocks as they were (a boundary's new one is the
   // partial, which the mix reads last).
   std::vector<std::vector<double>> entries;
+  entries.reserve(d.Read() + 1);
   for (std::uint64_t i = 0; i < d.Read(); ++i)
     entries.push_back(SlotReference(before, i, w, s, rows));
   entries.push_back(partial);
@@ -474,7 +484,8 @@ struct GateDims {
 };
 GateDims GateDimsOf(const Instance& in) {
   const Params& p = in.params;
-  const auto layer = p.Int("layer"), start = p.Int("loop_start");
+  const auto layer = p.Int("layer");
+  const auto start = p.Int("loop_start");
   return {.width = in.stage.width,
           .streams = in.stage.streams,
           .blocks = static_cast<std::uint64_t>(p.Int("blocks")),
@@ -500,7 +511,9 @@ std::expected<std::vector<RoleShape>, std::string> GateShapes(const Instance& in
 }
 
 ir::TensorId ValueOf(const Fragment& f, std::string_view name) {
-  return name == "carry" ? f.carry : name == "carry2" ? f.carry2 : f.stream;
+  if (name == "carry") return f.carry;
+  if (name == "carry2") return f.carry2;
+  return f.stream;
 }
 
 std::expected<FragmentOut, std::string> GateEmit(Fragment& f) {
@@ -536,16 +549,21 @@ std::expected<FragmentOut, std::string> GateEmit(Fragment& f) {
 
 std::expected<void, std::string> GateReference(RefIO& io) {
   const GateDims d = GateDimsOf(*io.instance);
-  const std::uint64_t w = d.width, s = d.streams, rows = io.rows();
-  std::vector<double>& x = d.input == "carry"    ? io.carry
-                           : d.input == "carry2" ? io.carry2
-                                                 : io.stream;
+  const std::uint64_t w = d.width;
+  const std::uint64_t s = d.streams;
+  const std::uint64_t rows = io.rows();
+  std::vector<double>& x = [&]() -> std::vector<double>& {
+    if (d.input == "carry") return io.carry;
+    if (d.input == "carry2") return io.carry2;
+    return io.stream;
+  }();
   if (x.size() != w * rows || io.residual.size() != w * s * rows)
     return std::unexpected("gate.message reference: its input or streams of another shape");
   const std::span<const float> table = io.weights.at(kQueries);
   if ((d.row + 1) * w > table.size())
     return std::unexpected("gate.message: a query row past its table");
   std::vector<std::vector<double>> entries;
+  entries.reserve(d.messages);
   for (std::uint64_t i = 0; i < d.messages; ++i)
     entries.push_back(SlotReference(io.residual, d.blocks + 1 + i, w, s, rows));
   const std::vector<double> m =
@@ -564,9 +582,11 @@ std::expected<void, std::string> GateReference(RefIO& io) {
   std::vector<double> out(w * rows);
   for (std::size_t i = 0; i < out.size(); ++i)
     out[i] = ((1.0 - std::tanh(forget[i])) * x[i]) + (std::tanh(gain[i]) * m[i]);
-  std::vector<double>& target = d.output == "carry"    ? io.carry
-                                : d.output == "carry2" ? io.carry2
-                                                       : io.stream;
+  std::vector<double>& target = [&]() -> std::vector<double>& {
+    if (d.output == "carry") return io.carry;
+    if (d.output == "carry2") return io.carry2;
+    return io.stream;
+  }();
   target = std::move(out);
   return {};
 }

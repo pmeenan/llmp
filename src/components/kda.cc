@@ -507,8 +507,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<double> qkv(rows * ch);
   for (std::uint64_t r = 0; r < rows; ++r) {
     std::copy_n(&q_proj[r * hd], hd, &qkv[r * ch]);
-    std::copy_n(&k_proj[r * hd], hd, &qkv[r * ch + hd]);
-    std::copy_n(&v_proj[r * hd], hd, &qkv[r * ch + 2 * hd]);
+    std::copy_n(&k_proj[r * hd], hd, &qkv[(r * ch) + hd]);
+    std::copy_n(&v_proj[r * hd], hd, &qkv[(r * ch) + (2 * hd)]);
   }
 
   // Decay projections: f_a -> f_b
@@ -524,9 +524,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::vector<float> conv_w(d.conv * ch);
   for (std::uint64_t c = 0; c < hd; ++c) {
     for (std::uint64_t j = 0; j < d.conv; ++j) {
-      conv_w[c * d.conv + j] = weight(kQConv)[c * d.conv + j];
-      conv_w[(hd + c) * d.conv + j] = weight(kKConv)[c * d.conv + j];
-      conv_w[(2 * hd + c) * d.conv + j] = weight(kVConv)[c * d.conv + j];
+      conv_w[(c * d.conv) + j] = weight(kQConv)[(c * d.conv) + j];
+      conv_w[((hd + c) * d.conv) + j] = weight(kKConv)[(c * d.conv) + j];
+      conv_w[(((2 * hd) + c) * d.conv) + j] = weight(kVConv)[(c * d.conv) + j];
     }
   }
 
@@ -584,8 +584,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
         double* s = &recurrent[h * d.head_dim * d.head_dim];
         for (std::uint64_t i = 0; i < d.head_dim; ++i) {
-          const double g_raw = alpha[(r * hd) + (h * d.head_dim + i)] +
-                               static_cast<double>(weight(kDtBias)[h * d.head_dim + i]);
+          const double g_raw = alpha[(r * hd) + ((h * d.head_dim) + i)] +
+                               static_cast<double>(weight(kDtBias)[(h * d.head_dim) + i]);
           const double g = d.gate_lower_bound < 0.0F
                                ? static_cast<double>(d.gate_lower_bound) * Sigmoid((-a_val) * g_raw)
                                : Softplus(g_raw) * a_val;

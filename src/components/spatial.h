@@ -55,6 +55,9 @@ struct SpatialValue {
 // Every edge points backward within the same owner. An absent link table
 // preserves the serial chain. Source composition retains this table.
 using SpatialLink = spec::GraphLink;
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct SpatialBuildOptions {
   std::span<const SpatialLink> links{};
   // Host reference copies are optional; real source/graph metadata is always paid.
@@ -114,15 +117,16 @@ struct SpatialRefIO {
   std::optional<SpatialShape> carry_shape{};
   std::span<const std::span<const float>> weights{};
 };
+// NOLINTEND(readability-redundant-member-init)
 struct SpatialOps {
   std::expected<SpatialShape, std::string> (*infer_shape)(const Instance&, SpatialShape,
-                                                          std::optional<SpatialShape>);
+                                                          std::optional<SpatialShape>) = nullptr;
   std::expected<SpatialShape, std::string> infer(const Instance& instance, SpatialShape shape,
                                                  std::optional<SpatialShape> auxiliary = {}) const {
     return infer_shape(instance, shape, auxiliary);
   }
-  std::expected<SpatialValue, std::string> (*emit)(SpatialFragment&);
-  std::expected<void, std::string> (*reference)(SpatialRefIO&);
+  std::expected<SpatialValue, std::string> (*emit)(SpatialFragment&) = nullptr;
+  std::expected<void, std::string> (*reference)(SpatialRefIO&) = nullptr;
   // Includes all emitted descriptors and primitive-decomposition temporaries.
   std::uint16_t max_nodes = 1;
   std::uint64_t (*temporary_values)(const Instance&, SpatialShape) = nullptr;
@@ -153,6 +157,7 @@ struct SpatialPayment {
 };
 class SpatialGraph {
  public:
+  ~SpatialGraph() = default;
   SpatialGraph(SpatialGraph&&) noexcept = default;
   SpatialGraph& operator=(SpatialGraph&&) = delete;
   SpatialGraph(const SpatialGraph&) = delete;
@@ -172,8 +177,8 @@ class SpatialGraph {
 
  private:
   friend std::expected<SpatialGraph, std::string> BuildSpatialStep(
-      const spec::ModelSpec&, std::span<const std::span<const BoundTensor>>,
-      std::span<const SpatialOwner>, SpatialPayment, SpatialBuildOptions);
+      const spec::ModelSpec& spec, std::span<const std::span<const BoundTensor>> tensors,
+      std::span<const SpatialOwner> owners, SpatialPayment payment, SpatialBuildOptions options);
   SpatialGraph(std::shared_ptr<const void> payment, ir::Graph graph,
                std::vector<StepWeight> weights, std::vector<SpatialOwner> inputs,
                std::vector<SpatialOwner> outputs, std::vector<std::uint64_t> parameters,
@@ -242,6 +247,9 @@ format::Encoding SpatialStageInputEncoding(const spec::ModelSpec& spec);
 // lookups'). Absent for any other stage. A request edge refuses codes
 // outside [0, entries) before they reach the graph (GetRows reads no
 // bounds).
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct SpatialCodesInput {
   std::uint64_t codebooks = 0;
   std::uint64_t entries = 0;
@@ -249,6 +257,7 @@ struct SpatialCodesInput {
   // where no lookup reads that index: a code there reaches no row read.
   std::vector<std::uint64_t> index_entries{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& spec);
 // The same for the codebook lookups reading typed port `port` (I32
 // [codebooks, rows]: the Qwen3-TTS code predictor's frame codes beside its
