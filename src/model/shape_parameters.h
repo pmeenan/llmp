@@ -16,21 +16,29 @@ namespace llmp::model {
 // A canonical geometry value and the first coordinate where that value changes.
 // Absence proves invariance over the addressable coordinate range. Providers
 // derive both from the same calculation used by graph construction.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ShapeParameterFact {
   std::uint64_t value = 0;
   std::optional<std::uint64_t> next{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // One canonical emitter supports a no-allocation count and an exact fixed-span
 // fill. It never grows storage. Neither operation grants state access.
 class ShapeParameterSink {
  public:
   enum class Error : std::uint8_t { kOverflow, kExtent };
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // includers.
   struct Observation {
     bool complete = true;
     std::optional<std::uint32_t> next{};
     std::uint64_t word = 0;
   };
+  // NOLINTEND(readability-redundant-member-init)
   static ShapeParameterSink Observe(std::uint32_t after, std::uint32_t through) {
     ShapeParameterSink sink;
     sink.observing_ = true;

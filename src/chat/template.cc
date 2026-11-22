@@ -533,7 +533,8 @@ std::optional<std::string> EndOfTurn(const jinja::Template& program, const Token
   if (at == std::string::npos) {
     return std::nullopt;
   }
-  std::string stop, first;
+  std::string stop;
+  std::string first;
   std::size_t next_offset = 0;
   for (const tokenizer::SpecialSpan& s : r->specials) {
     if (stop.empty()) {
