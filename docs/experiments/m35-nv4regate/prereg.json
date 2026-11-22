@@ -1,0 +1,28 @@
+{
+ "format": "llmp-nv4regate-prereg/1",
+ "name": "NV4-REGATE: Qwen3.8-27B NVFP4 (nvidia/Qwen3.8-27B-NVFP4@482ca0f3, artifact 16271518) and FP8 (Qwen/Qwen3.8-27B-FP8@017b9c7a, artifact d79f7cff) on a multi-geometry rule",
+ "written": "2026-11-21, before any truth, vLLM or native dump on these rows, any bound or any result of this slice",
+ "reason": "Owner ruling 2026-11-21 (option a). F10a's NVFP4 PPL bound came from vLLM's geometries (two of three bit-identical) and is narrower than one native geometry's sampling error: nv4bias measured native depth PPL against the BF16 truth at eight prefill chunks as +2.96..+3.67% (mean 3.25, sd 0.27), vLLM 3.24-3.27, with 384 and 512 rows byte-identical (no defect). FP8 missed 2 against 1 hard rows at 64-row chunks only. Both are re-gated on one rule that compares the native MEAN over its geometries, with a guard against an outlier geometry. The result is reported as measured; no bound is edited after a dump; no second corpus is drawn.",
+ "main": "af40717b (this worktree's parent), spark-native build of this tree with no code change. nv4bias's quality dumps are record-identical to main's, so its pending speed change does not alter these rows",
+ "rows": {
+  "source": "F17's Q-gate corpus IDs (m35-f17/ids/ids.i32, sha256 f9b22d93eb798d1ba00d3e61dc59a793df6cadc4bb111ac9138fe4e8a13e603b)",
+  "documents": "REGATE-2's twenty documents: the config's bos_token_id 248044 then 1,023 corpus IDs at offsets 10,240 + 1,024 k, k = 0..19 (prompts-large.json, sha256 c09d26f4fbc8d76dd9d89cad573ca87139374125f686d6c42aba28cf2b143826; same IDs as REGATE-2's file, whose sha 8cd1648d... differs only by the source note embedded in it; corrected before any dump). Disjoint from every ID F17, F10a and NV4-BIAS scored (all below 9,216); only REGATE-2 (EXL3 4.0/3.0) touched them, a different format; no NVFP4 or FP8 dump of these rows exists. 20 x 1,023 = 20,460 scored rows",
+  "scripts": "prompts.sh (sha256 a1a19166...) and rule.py (sha256 84bac029... when written; its native-duplicate check was changed to a row-level NLL equality before any rule result existed, because logits.compare refuses a native dump as reference: final sha256 3ac5fceb..., the rule itself unchanged), written before any dump; gate.sh and keys.sh are m35-f10a's (modes ref, native, truth, truth-eager with PHASE large)"
+ },
+ "truth": "transformers BF16 (llmp-hf-reference:20261103) on Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0, sdpa-default (governing) and eager (its own variance), both on these rows",
+ "reference": "vLLM v0.33.0 (F17's image and flags: BF16 K/V, no prefix cache, one request at a time, logprobs raw) on each quant's checkpoint, at --max-num-batched-tokens 8192, 512 and 256. Because a document has 1,024 tokens, 8192 and 1024 are the same geometry (F10a found them bit-identical), so 1024 is not run",
+ "native": "llmp-runtime of this tree (spark-native), one slot, F16 K/V, prefill chunks 64, 128, 256, 512, 768 and 1,024 rows (gate.sh native; 1,024 holds a whole document, so 2,048 is the same geometry). The artifacts are the shared-store imports as they are",
+ "rule": {
+  "metrics": "mean |dNLL|, hard mismatches (the 0.5-nat near-tie rule of logits.py compare) and |PPL change %|, each of a dump against the sdpa truth over the 20,460 targets; native's per-geometry |PPL change| is the absolute value of that geometry's signed change",
+  "terms": "W = the worst (max) of the reference's geometries; Sr = max - min over the reference's geometries; Sn = max - min over native's distinct geometries (a native geometry whose dump equals another's on every row counts once); T = the eager truth against the sdpa truth, the same metric",
+  "bound": "bound = W + max(Sr, Sn) + T; the governing native statistic is the MEAN over native's distinct geometries of the metric; pass requires mean <= bound for all three metrics",
+  "guard": "every single native geometry must satisfy metric <= W + 2 * max(Sr, Sn) for all three metrics (a guard against a real outlier; T is not part of it)",
+  "arithmetic": "unrounded floats; hard-row means are not rounded to integers; computed by rule.py after every dump exists, because Sn needs native's geometries (the formula, not a number, is what is registered here)",
+  "reported_not_governing": "per-geometry statistics of native and the reference, native against the reference directly, native's pairwise geometry distances"
+ },
+ "decision_tree": [
+  "Quant passes quality if rule.py says PASS (governing mean and guard, all three metrics). Otherwise it fails as measured and stays an open item with its numbers.",
+  "Approval needs quality AND speed: speed is D-085's 0.909 against vLLM on every cell (F10a speed.txt; nv4bias's 1.114x moved NVFP4 8K prefill to about 0.66). A quant whose quality passes but whose speed misses is NOT approved: the plan item stays open on speed with numbers. If both pass: approvals.cc entry (REGATE-2's pattern), v1-ids.json, model-support.md row, ApprovalsModels on spark-b.",
+  "No speed rerun is needed to record a miss that already stands (NVFP4 8K prefill 0.60-0.66, FP8 8K prefill 0.883); a speed rerun is only owed if quality passes and the standing numbers could have changed."
+ ]
+}

@@ -1943,6 +1943,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         any dump): **both pass every statistic at 512-, 64- and 1-row chunks** (4.0 0.1570-0.1572 / 323-326 / +2.46..+2.51% against
         0.160 / 350 / 2.8983%; 3.0 0.3071 / 1,811-1,818 / +2.93..+2.95% against 0.308 / 1,830 / 3.397%) and are **approved**
         (`qwen3.8-27b-exl3-4.0bpw`, `-3.0bpw`; speed per F10a above). FP8, NVFP4 and MLX stay open.
+        *NV4-REGATE (2026-11-21, [report](experiments/m35-nv4regate/README.md), main `af40717b`):* Qwen3.8-27B NVFP4 and FP8 re-gated on the
+        owner's pre-registered multi-geometry rule (native mean over six chunks within vLLM's worst + spread + truth spread; every
+        geometry within worst + 2 spread): **both pass quality** on 20 documents. Not approved: 8K prefill still misses D-085
+        (NVFP4 about 0.66, FP8 0.883), so both stay open on speed only.
         Open: the NVFP4
         n512-versus-n64 PPL bias (activation quantization of the large-M FP4 paths); FP8 prefill 0.883 to 0.909
         (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill (GLU F32 round trip
