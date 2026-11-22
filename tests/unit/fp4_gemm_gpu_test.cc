@@ -251,6 +251,9 @@ class Fp4GemmTest : public ::testing::Test {
       case ir::GluKind::kSwiGluSoftcap:
         ADD_FAILURE() << "FP4 GLU test helper does not cover kSwiGluSoftcap";
         return nullptr;
+      case ir::GluKind::kSigmoidMul:
+        ADD_FAILURE() << "sigmoid_mul is not tested on FP4";
+        return nullptr;
     }
     auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
     Bound(node, out);

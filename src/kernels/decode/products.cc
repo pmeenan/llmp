@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -646,13 +647,53 @@ Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
   return {};
 }
 
+Status RunRmsNormFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
+                            const float* weight, float eps, std::uint64_t k, void* payload,
+                            std::uint64_t payload_bytes, float* normed, Stream stream) {
+  const std::uint64_t need = ir::Fp8PreparedBytes(k, rows);
+  if (!fp8::Available() || need == 0 || rows > kMaxMatrixRows || !(eps > 0.0F) ||
+      !std::isfinite(eps))
+    return Refused(std::format(
+        "rms_norm fp8 prepare: needs sm_121a, positive finite eps, K a multiple of 128 below 2^30 "
+        "and 1 to {} rows (K {}, rows {})",
+        kMaxMatrixRows, k, rows));
+  if (x == nullptr || weight == nullptr || payload == nullptr || payload_bytes < need ||
+      reinterpret_cast<std::uintptr_t>(payload) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(weight) % 16 != 0 || (rows > 1 && x_stride < k) ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 != 0 || x_stride % 4 != 0 ||
+      (normed != nullptr && reinterpret_cast<std::uintptr_t>(normed) % 16 != 0))
+    return Refused(std::format(
+        "rms_norm fp8 prepare: 16-byte aligned x (float4 stride), weight, payload ({} bytes) and "
+        "optional normed output",
+        need));
+  const std::uint64_t x_bytes = ((rows - 1) * x_stride + k) * 4;
+  const std::uint64_t w_bytes = k * 4;
+  if (!Apart(x, x_bytes, payload, need) || !Apart(weight, w_bytes, payload, need))
+    return Refused("rms_norm fp8 prepare: the payload overlaps x or weight");
+  if (normed != nullptr) {
+    const std::uint64_t n_bytes = rows * k * 4;
+    if (!Apart(x, x_bytes, normed, n_bytes) || !Apart(weight, w_bytes, normed, n_bytes) ||
+        !Apart(payload, need, normed, n_bytes))
+      return Refused("rms_norm fp8 prepare: normed output overlaps x, weight or payload");
+  }
+  auto* base = static_cast<std::byte*>(payload);
+  if (const int e = fp8::RmsNormQuantize(x, x_stride, weight, eps, static_cast<std::uint32_t>(rows),
+                                         static_cast<std::uint32_t>(k), base,
+                                         reinterpret_cast<float*>(base + Round256(rows * k)),
+                                         normed, stream);
+      e != 0)
+    return std::unexpected(std::format("rms_norm fp8 prepare: CUDA error {}", e));
+  return {};
+}
+
 namespace {
 static_assert(
     static_cast<int>(fp8::GluForm::kSwiGlu) == static_cast<int>(ir::GluKind::kSwiGlu) &&
     static_cast<int>(fp8::GluForm::kGeGluErf) == static_cast<int>(ir::GluKind::kGeGluErf) &&
     static_cast<int>(fp8::GluForm::kGeGluTanh) == static_cast<int>(ir::GluKind::kGeGluTanh) &&
     static_cast<int>(fp8::GluForm::kSwiGluClamp) == static_cast<int>(ir::GluKind::kSwiGluClamp) &&
-    static_cast<int>(fp8::GluForm::kSwiGluOai) == static_cast<int>(ir::GluKind::kSwiGluOai));
+    static_cast<int>(fp8::GluForm::kSwiGluOai) == static_cast<int>(ir::GluKind::kSwiGluOai) &&
+    static_cast<int>(fp8::GluForm::kSigmoidMul) == static_cast<int>(ir::GluKind::kSigmoidMul));
 }  // namespace
 
 Status RunFp8Gemm(const Product& p, Stream stream) {
@@ -679,7 +720,7 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     if (auto ok = CheckRows(p.up, p.rows, p.up_stride, op->k, p.y, p.y_stride, p.outputs); !ok)
       return ok;
     if (p.glu.swapped ||
-        static_cast<std::uint8_t>(p.glu.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai))
+        static_cast<std::uint8_t>(p.glu.kind) > static_cast<std::uint8_t>(ir::GluKind::kSigmoidMul))
       return Refused("fp8 gemm: the GLU of two sources, of a known kind");
     if (!Apart(p.up, span(p.up_stride, op->k), p.y, span(p.y_stride, p.outputs)))
       return Refused("fp8 gemm: the GLU's up overlaps the output");

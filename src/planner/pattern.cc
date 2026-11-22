@@ -1611,11 +1611,10 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
     const auto prepared =
         c.view().NextCandidate(ir::Fused(K.prepared), src, out, product.params, std::nullopt);
     // Only where the product would have taken that GEMM with its own
-    // quantization: its first candidate one of the same build with the same
-    // device needs (the quantizing form), never one a measurement put first
-    // (another implementation's bits stay its own).
+    // quantization: its first candidate (including any measured winner) must be
+    // the exact implementation `prepared` splits, same build and device needs.
     const auto incumbent = c.view().NextCandidate(c.graph(), product, product.key, std::nullopt);
-    if (!prepared || !incumbent || c.view().MeasuredIncumbent(c.graph(), product)) return false;
+    if (!prepared || !incumbent) return false;
     const auto& a = c.view().registry().at(*prepared);
     const auto& b = c.view().registry().at(*incumbent);
     return a.capability && b.capability && !a.capability->splits.empty() &&
@@ -1651,6 +1650,90 @@ void SharedRowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   }
   const std::array source{c.Map(product.src[0]), c.Map(product.src[1]), c.local()[0]};
   c.Set(product.out[0], c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);
+}
+
+// rms_norm_prepare_fp8 (round 3): fuse fused.rms_norm_mul(x, w) +
+// fused.prepare_fp8_rows(y) into one launch. When y has no reader besides
+// prepare_fp8_rows and prepared_fp8_product (and is not a graph output, and x
+// stays unwritten until the last product), elide y and point the products'
+// raw-x dependency at x; otherwise emit both payload and normed F32 rows.
+std::optional<Match> RmsNormPrepareFp8Match(const MatchContext& c, NodeId anchor) {
+  const auto& prep = c.node(anchor);
+  if (prep.key != ir::Fused(FusedKind::kPrepareFp8Rows) || c.taken(anchor) || prep.nsrc != 1)
+    return std::nullopt;
+  const TensorId y = prep.src[0];
+  const NodeId norm_id = c.graph().producer(y);
+  if (!norm_id.valid() || c.taken(norm_id)) return std::nullopt;
+  const auto& norm = c.node(norm_id);
+  if (norm.key != ir::Fused(FusedKind::kRmsNormMul) || norm.nsrc != 2 || norm.out[0] != y)
+    return std::nullopt;
+  const TensorId x = norm.src[0], w = norm.src[1];
+  const auto& xd = c.tensor(x);
+  const auto& wd = c.tensor(w);
+  if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
+      xd.ne(2) != 1 || xd.ne(3) != 1 || ir::Fp8PreparedBytes(xd.ne(0), xd.ne(1)) == 0 ||
+      wd.format.encoding != format::Encoding::kF32 || wd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(wd) || wd.shape().ne != ir::ShapeOf({xd.ne(0)}).ne)
+    return std::nullopt;
+  for (std::uint32_t i = norm_id.v + 1; i < anchor.v; ++i) {
+    bool clash = false;
+    ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+      if (root == c.graph().root(x) || root == c.graph().root(w) || root == c.graph().root(y))
+        clash = true;
+    });
+    if (clash) return std::nullopt;
+  }
+  const TensorId payload = prep.out[0];
+  bool emit_norm = c.external(y);
+  NodeId last_reader = anchor;
+  for (const auto reader : c.readers(y)) {
+    if (reader > last_reader) last_reader = reader;
+    if (reader == anchor) continue;
+    const auto& rn = c.node(reader);
+    if (rn.key != ir::Fused(FusedKind::kPreparedFp8Product) || rn.nsrc != 3 || rn.src[1] != y ||
+        rn.src[2] != payload) {
+      emit_norm = true;
+    }
+  }
+  if (!emit_norm) {
+    for (std::uint32_t i = norm_id.v + 1; i < last_reader.v; ++i) {
+      bool x_written = false;
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+        if (root == c.graph().root(x)) x_written = true;
+      });
+      if (x_written) {
+        emit_norm = true;
+        break;
+      }
+    }
+  }
+  const ir::NormPrepareParams params{.eps = norm.Params<ir::NormParams>().eps,
+                                     .emit_norm = emit_norm};
+  const std::array<const ir::TensorDesc*, 2> src{&xd, &wd};
+  const std::array<const ir::TensorDesc*, 2> out2{&c.tensor(payload), &c.tensor(y)};
+  const auto out = std::span(out2).first(emit_norm ? 2U : 1U);
+  if (!c.view().NextCandidate(ir::Fused(FusedKind::kRmsNormPrepareFp8), src, out,
+                              ir::ToBytes(params), std::nullopt))
+    return std::nullopt;
+  Match m;
+  m.nodes = {norm_id, anchor};
+  m.sources = {x, w};
+  m.params = ir::ToBytes(params);
+  return m;
+}
+
+void RmsNormPrepareFp8Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  if (index != 0) return;
+  const auto& norm = c.original().node(m.nodes[0]);
+  const auto& prep = c.original().node(m.nodes[1]);
+  ContextOf(c, norm);
+  ir::NormPrepareParams params{};
+  std::memcpy(&params, m.params.data(), sizeof(params));
+  const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1])};
+  const auto outs =
+      c.builder().FusedBytes(FusedKind::kRmsNormPrepareFp8, source, m.params, {});
+  c.Set(prep.out[0], outs[0]);
+  c.Set(norm.out[0], params.emit_norm ? outs[1] : c.Map(m.sources[0]));
 }
 
 // bf16_branch (round 1): the product of a BF16 weight whose result only a
@@ -1971,9 +2054,10 @@ std::optional<ResidualAdd> ResidualOf(const MatchContext& c, TensorId product) {
   return ResidualAdd{.add = *next, .b = b};
 }
 
-// glu_product (XM4): a product whose input is a GLU of two sources read
-// only by it, w · glu(gate, up), and the sole same-shape add after it when
-// an implementation takes that too. The anchor is the product.
+// glu_product (XM4): a product whose input is a GLU of two sources (or
+// mul(up, sigmoid(gate)), the gated output projection) read only by it,
+// w · glu(gate, up), and the sole same-shape add after it when an
+// implementation takes that too. The anchor is the product.
 std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& p = c.node(anchor);
   if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p) || !p.src[1].valid())
@@ -1981,22 +2065,56 @@ std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
   const NodeId glu = c.graph().producer(p.src[1]);
   if (!glu.valid() || c.taken(glu)) return std::nullopt;
   const ir::Node& g = c.node(glu);
-  if (g.key != Prim(Op::kGlu) || g.nsrc != 2 || !g.src[0].valid() || !g.src[1].valid() ||
-      g.src[0] == g.src[1] || g.out[0] != p.src[1] || c.OnlyReader(g.out[0]) != anchor ||
-      c.graph().root(g.src[0]) == c.graph().root(g.src[1]))  // views of one buffer: overlap
+  if (g.nsrc != 2 || !g.src[0].valid() || !g.src[1].valid() || g.src[0] == g.src[1] ||
+      g.out[0] != p.src[1] || c.OnlyReader(g.out[0]) != anchor)
     return std::nullopt;
-  const auto params = g.Params<ir::GluParams>();
-  if (params.swapped) return std::nullopt;
+  TensorId gate{}, up{};
+  ir::GluParams params{};
+  std::vector<NodeId> prefix;
+  if (g.key == Prim(Op::kGlu)) {
+    params = g.Params<ir::GluParams>();
+    if (params.swapped) return std::nullopt;
+    gate = g.src[0];
+    up = g.src[1];
+    prefix = {glu};
+  } else if (g.key == Prim(Op::kMul)) {
+    // Mul(up, Unary(gate, kSigmoid)) in either operand order.
+    NodeId sig{};
+    for (std::size_t side = 0; side < 2U; ++side) {
+      const TensorId s = g.src[side];
+      const NodeId prod = c.graph().producer(s);
+      if (prod.valid() && !c.taken(prod) && c.node(prod).key == Prim(Op::kUnary) &&
+          c.node(prod).Params<ir::UnaryParams>().fn == ir::UnaryFn::kSigmoid &&
+          c.OnlyReader(s) == glu) {
+        sig = prod;
+        gate = c.node(prod).src[0];
+        up = g.src[1U - side];
+        break;
+      }
+    }
+    if (!sig.valid() || !gate.valid() || !up.valid() ||
+        !SameShape(c.tensor(gate), c.tensor(up)) || !SameShape(c.tensor(g.out[0]), c.tensor(up)))
+      return std::nullopt;
+    params = ir::GluParams{.kind = ir::GluKind::kSigmoidMul};
+    prefix = {sig, glu};
+  } else {
+    return std::nullopt;
+  }
+  if (c.graph().root(gate) == c.graph().root(up))  // views of one buffer: overlap
+    return std::nullopt;
   if (const auto residual = ResidualOf(c, p.out[0])) {
-    const std::array nodes{glu, anchor, residual->add};
-    const std::array sources{p.src[0], g.src[0], g.src[1], residual->b};
+    auto nodes = prefix;
+    nodes.push_back(anchor);
+    nodes.push_back(residual->add);
+    const std::array sources{p.src[0], gate, up, residual->b};
     if (auto m = Fusion(c, nodes, sources, params);
         m && Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources,
                          c.node(residual->add).outputs(), m->params))
       return m;
   }
-  const std::array nodes{glu, anchor};
-  const std::array sources{p.src[0], g.src[0], g.src[1]};
+  auto nodes = prefix;
+  nodes.push_back(anchor);
+  const std::array sources{p.src[0], gate, up};
   auto m = Fusion(c, nodes, sources, params);
   if (!m || !Implemented(c, ir::Fused(FusedKind::kGluMatMul), m->sources, p.outputs(), m->params))
     return std::nullopt;
@@ -3142,6 +3260,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &SharedRowsRewrite<kSharedFp4>,
             .round = 2},
+    Pattern{.name = "rms_norm_prepare_fp8",
+            .result = ir::Fused(FusedKind::kRmsNormPrepareFp8),
+            .anchors = kFusedAnchors,
+            .match = &RmsNormPrepareFp8Match,
+            .own_checks = true,
+            .rewrite = &RmsNormPrepareFp8Rewrite,
+            .round = 3},
     Pattern{.name = "block32_i16_product",
             .result = ir::Primitive(Op::kMatMul),
             .anchors = kProductAnchors,
@@ -3829,8 +3954,9 @@ std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
     const StepShape* shape, StateSpans state_spans, std::span<const NodeId> preserve) {
   auto current = ApplyRoundDropping(graph, view, shape, state_spans, 0, preserve, table);
   if (!current) return current;
-  // Round2 consumes explicit arithmetic sealed and qualified by round1.
-  for (std::uint8_t round = 1; round <= 2; ++round) {
+  // Round 2 consumes explicit arithmetic sealed and qualified by round 1;
+  // round 3 fuses rms_norm_mul into round 2's prepare_fp8_rows.
+  for (std::uint8_t round = 1; round <= 3; ++round) {
     if (std::ranges::none_of(table, [&](const Pattern& p) {
           return p.kind == PatternKind::kRewrite && p.round == round &&
                  !Disabled(view.policy(), p.name);
@@ -3842,10 +3968,10 @@ std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
     for (std::uint32_t i = 0; i < current->from.size(); ++i)
       if (std::ranges::contains(preserve, current->from[i])) next_preserve.push_back(NodeId{i});
     auto next = ApplyRoundDropping(current->graph, next_view, shape, state_spans, round,
-                                   next_preserve, table, /*discarded_unless_changed=*/round == 2);
+                                   next_preserve, table, /*discarded_unless_changed=*/round >= 2);
     if (!next) return next;
     // Avoid changing the old graph/seals/provenance for a no-match final pass.
-    if (round == 2 && next->applied.empty() && next->missing_numerical.empty() &&
+    if (round >= 2 && next->applied.empty() && next->missing_numerical.empty() &&
         next->dropped.empty())
       continue;
     current = ComposeRewritten(std::move(*current), std::move(*next));

@@ -39,6 +39,7 @@ enum class Template : std::uint8_t {
   kFp8GemmAdd,          // the same plus a residual in the epilogue (XM4)
   kPrepareFp8Rows,      // kFp8Gemm's input quantization alone, shared by sibling products (XM1)
   kPreparedFp8Gemm,     // kFp8Gemm's GEMM over prepared rows (XM1)
+  kRmsNormPrepareFp8,   // rms_norm_mul + prepare_fp8_rows in one launch (FP8-PREFILL)
   kFp4Gemm,             // declared-W4A4 NVFP4 prefill: NVFP4 input, CUTLASS FP4 MMA (NV4P)
   kFp4GluGemm,          // the same over a GLU's output, quantized as computed (NV4P)
   kFp4GemmAdd,          // the same plus a residual in the epilogue (NV4P)

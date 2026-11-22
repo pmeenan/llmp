@@ -434,6 +434,8 @@ int GluQuantize(fp8::GluForm form, float limit, float alpha, const float* gate,
     case fp8::GluForm::kSwiGluOai:
       return LaunchGlu<fp8::GluForm::kSwiGluOai>(limit, alpha, gate, gate_stride, up, up_stride,
                                                  rows, k, tensor_scale, codes, scales, out, stream);
+    default:
+      break;
   }
   return static_cast<int>(cudaErrorInvalidValue);
 }

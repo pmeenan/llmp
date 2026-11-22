@@ -274,6 +274,8 @@ double Glu(const ir::GluParams& p, double g, double u) {
       const double cu = static_cast<double>(p.up_limit);
       return cg * std::tanh(g / cg) / (1.0 + std::exp(-g)) * cu * std::tanh(u / cu);
     }
+    case ir::GluKind::kSigmoidMul:
+      return (1.0 / (1.0 + std::exp(-g))) * u;
   }
   return 0.0;
 }

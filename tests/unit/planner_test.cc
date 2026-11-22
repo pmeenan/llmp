@@ -394,6 +394,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_i16_inputs", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
+    {"rms_norm_prepare_fp8", kNotWired},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -7264,6 +7265,97 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
   EXPECT_EQ(count(added, "t.add"), 1);
   EXPECT_EQ(count(added, "t.prepare"), 1);
   EXPECT_EQ(count(added, "t.prepared"), 2);
+  // XM1 review follow-up: a measured rank putting the split GEMM itself first
+  // still shares; a measured rank putting another implementation first refuses.
+  {
+    Policy measured_self = policy;
+    measured_self.ranks = {{.device_class = kDevice.device_class,
+                            .implementation = "t.gemm",
+                            .rank = 0}};
+    const auto self_plan = PlanOf(graph({.fp8 = 2}), registry, measured_self);
+    EXPECT_EQ(count(self_plan, "t.prepare"), 1);
+    EXPECT_EQ(count(self_plan, "t.prepared"), 2);
+
+    Policy measured_other = policy;
+    measured_other.ranks = {{.device_class = kDevice.device_class,
+                             .implementation = "t.product",
+                             .rank = 0}};
+    const auto other_plan = PlanOf(graph({.fp8 = 2}), registry, measured_other);
+    EXPECT_EQ(count(other_plan, "t.prepare"), 0);
+    EXPECT_EQ(count(other_plan, "t.prepared"), 0);
+    EXPECT_EQ(count(other_plan, "t.product"), 2);
+  }
+  // Round-3 rms_norm_prepare_fp8: 1-output when only FP8 siblings read the
+  // norm, 2-output when another reader also needs the normed F32 rows.
+  {
+    auto norm_prep = Any(ir::Fused(FusedKind::kRmsNormPrepareFp8));
+    norm_prep.shape.min_rows = kMinRows;
+    const auto norm_reg = Registry(
+        {Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+         Fake("t.prepare", prepare), Fake("t.prepared", prepared),
+         Fake("t.rms_norm_mul", Any(ir::Fused(FusedKind::kRmsNormMul))),
+         Fake("t.norm_prep", norm_prep)});
+    const auto make_norm_graph = [](bool extra_reader) {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto x = b.Input(F32({256, 64}));
+      const auto nw = b.Input(F32({256}));
+      const auto y = b.Mul(b.RmsNorm(x, 1e-6f), nw);
+      format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                             .layout = Layout::kSplit,
+                             .stacked = 1,
+                             .shape = ir::ShapeOf({256, 128})};
+      f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+      f.params.fp8_inputs = true;
+      b.Output(b.MatMul(b.Weight(f, W(0)), y));
+      b.Output(b.MatMul(b.Weight(f, W(1)), y));
+      if (extra_reader) {
+        format::TensorFormat q8{.encoding = Encoding::kQ8_0,
+                                .layout = Layout::kGgmlBlocks,
+                                .stacked = 1,
+                                .shape = ir::ShapeOf({256, 128})};
+        b.Output(b.MatMul(b.Weight(q8, W(2)), y));
+      }
+      return Finish(b);
+    };
+    const auto one_out = PlanOf(make_norm_graph(false), norm_reg, policy);
+    EXPECT_EQ(std::ranges::count(Names(one_out, norm_reg), "t.norm_prep"), 1);
+    EXPECT_EQ(std::ranges::count(Names(one_out, norm_reg), "t.prepare"), 0);
+    EXPECT_EQ(std::ranges::count(Names(one_out, norm_reg), "t.rms_norm_mul"), 0);
+    EXPECT_EQ(std::ranges::count(Names(one_out, norm_reg), "t.prepared"), 2);
+    const auto two_out = PlanOf(make_norm_graph(true), norm_reg, policy);
+    EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.norm_prep"), 1);
+    EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.prepare"), 0);
+    EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.rms_norm_mul"), 0);
+    EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.prepared"), 2);
+    EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.product"), 1);
+  }
+  // glu_product also matches Mul(up, Unary(gate, kSigmoid)) [+ residual].
+  {
+    const auto sig_reg = Registry(
+        {Fake("t.product", Any(ir::Primitive(Op::kMatMul))),
+         Fake("t.unary", Any(ir::Primitive(Op::kUnary))),
+         Fake("t.mul", Any(ir::Primitive(Op::kMul))),
+         Fake("t.add", Any(ir::Primitive(Op::kAdd))),
+         Fake("t.glu_mm", Any(ir::Fused(FusedKind::kGluMatMul)))});
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto att = b.Input(F32({256, 64}));
+    const auto gate = b.Input(F32({256, 64}));
+    const auto res = b.Input(F32({128, 64}));
+    format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                           .layout = Layout::kSplit,
+                           .stacked = 1,
+                           .shape = ir::ShapeOf({256, 128})};
+    f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+    f.params.fp8_inputs = true;
+    const auto gated = b.Mul(att, b.Unary(gate, ir::UnaryFn::kSigmoid));
+    b.Output(b.Add(res, b.MatMul(b.Weight(f, W(0)), gated)));
+    const auto sig_plan = PlanOf(Finish(b), sig_reg, policy);
+    EXPECT_EQ(std::ranges::count(Names(sig_plan, sig_reg), "t.glu_mm"), 1);
+    EXPECT_EQ(std::ranges::count(Names(sig_plan, sig_reg), "t.unary"), 0);
+    EXPECT_EQ(std::ranges::count(Names(sig_plan, sig_reg), "t.mul"), 0);
+  }
   // Refusals: decode rows, one product, other inputs, other formats, a write
   // between: no prepare, every product its own.
   const SelectionView view(registry, kDevice, policy, false, false);
@@ -7379,6 +7471,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"shared_fp4_inputs",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
+      {"rms_norm_prepare_fp8",
+       "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
       {"block32_i16_product",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority"},

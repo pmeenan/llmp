@@ -32,6 +32,9 @@
 #include "expected_error.h"
 #include "format/tensor_format.h"
 #include "ir/builder.h"
+#include "kernels/decode/fp8_gemm.h"
+#include "kernels/decode/products.h"
+#include "kernels/decode/selected_fp8_rows.h"
 #include "planner/policy.h"
 #include "platform/host_probe.h"
 #include "providers/device_runtime.h"
@@ -399,5 +402,312 @@ TEST(SharedFp8InputsGpuTest, SharedAndSeparateQuantizationsGiveByteIdenticalOutp
     const auto retired = life->Retire();
     ASSERT_TRUE(retired) << Failed(retired).value_or("");
   }
+}
+
+// Direct Lower/Launch/Bind/Run GPU unit test for selected_fp8_rows (XM1
+// follow-up) and RmsNormPrepareFp8 (both 1-output and 2-output, bit-identical
+// to rms_norm_mul + prepare_fp8_rows), plus SigmoidMul into fp8_glu_gemm.
+TEST(SharedFp8InputsGpuTest, RmsNormPrepareAndSigmoidMulAreBitIdenticalEndToEnd) {
+  if (Arch() != 121) GTEST_SKIP() << "the block-FP8 GEMM is sm_121a's";
+  for (const std::uint64_t rows : {std::uint64_t{33}, std::uint64_t{1024}}) {
+    SCOPED_TRACE(std::format("rows {}", rows));
+    std::unique_ptr<Lifetime, Retire> life(new Lifetime);
+    life->rows = rows;
+    auto available = llmp::platform::AvailableMemoryBytes();
+    ASSERT_TRUE(available && *available >= 8ULL * 1024 * kMiB);
+    ASSERT_TRUE(life->node.Open());
+    life->opened = true;
+    life->node.SetHostFloor(0);
+    auto paid = en::ExecutionMetadataAllowance::Admit(life->node.catalog(), life->node.domain(),
+                                                      kMetadata, *available, 6ULL << 30U);
+    ASSERT_TRUE(paid);
+    life->paid = *paid;
+    ASSERT_TRUE(life->paid->Charge(kConstruction - 16 * kMiB));
+    std::mt19937 rng(127);
+    life->x = Values(kK * rows, rng);
+    const std::vector<float> norm_w = Values(kK, rng);
+    const std::vector<float> attn_gate = Values(kK * rows, rng);
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto x = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({kK, rows})));
+      const auto nw = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({kK})));
+      const auto ag = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({kK, rows})));
+      const std::array<std::uint64_t, 5> n{1024, 256, 1024, 2048, 2048};
+      std::vector<ir::TensorId> tensors;
+      for (std::size_t i = 0; i < n.size(); ++i) {
+        Weight w;
+        w.format = Fp8Format(n[i]);
+        w.ref = ir::WeightRef{.layer = static_cast<std::uint16_t>(i)};
+        const auto parts = fm::PartsOf(w.format);
+        ASSERT_TRUE(parts);
+        for (const auto& e : parts->parts()) {
+          std::vector<std::uint8_t> bytes(e.bytes);
+          if (e.role == fm::PartRole::kBlockScales) {
+            for (std::size_t j = 0; j + 3 < bytes.size(); j += 4) {
+              const float v = 1e-3F * static_cast<float>(1 + (rng() % 64));
+              std::memcpy(bytes.data() + j, &v, 4);
+            }
+          } else {
+            for (auto& v : bytes) {
+              v = static_cast<std::uint8_t>(rng());
+              if ((v & 0x7FU) == 0x7FU) v = static_cast<std::uint8_t>(v & 0xFEU);
+            }
+          }
+          w.parts.emplace_back(e.role, std::move(bytes));
+        }
+        tensors.push_back(b.Weight(w.format, w.ref));
+        life->weights.push_back(std::move(w));
+      }
+      // 2-output rms_norm_prepare_fp8: y1 is read by q, k (FP8) and also as a
+      // graph output (simulating a non-FP8 reader like GDN in_proj_a/b).
+      const auto y1 = b.Mul(b.RmsNorm(x, 1e-6F), nw);
+      const auto q = b.MatMul(tensors[0], y1);
+      const auto k = b.MatMul(tensors[1], y1);
+      b.Output(y1);
+      b.Output(k);
+      // SigmoidMul + o_proj + residual -> fp8_glu_gemm from 1024 rows.
+      const auto gated = b.Mul(q, b.Unary(ag, ir::UnaryFn::kSigmoid));
+      const auto o = b.Add(x, b.MatMul(tensors[2], gated));
+      // 1-output rms_norm_prepare_fp8: y2 is read ONLY by gate and up.
+      const auto y2 = b.Mul(b.RmsNorm(o, 1e-6F), nw);
+      const auto gate = b.MatMul(tensors[3], y2);
+      const auto up = b.MatMul(tensors[4], y2);
+      b.Output(b.Glu(gate, up, ir::GluParams{}));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+      for (std::size_t i = 0; i < n.size(); ++i) {
+        co::StepWeight w{.tensor = tensors[i], .ref = life->weights[i].ref, .parts = {}};
+        for (const auto& [role, bytes] : life->weights[i].parts)
+          w.parts.emplace_back(std::string(fm::PartRoleName(role)), role);
+        step.weights.push_back(std::move(w));
+      }
+      life->step.emplace(std::move(step));
+    }
+    ASSERT_TRUE(life->kernels.Create());
+    ASSERT_TRUE(life->kernels->FundConstruction(
+        [paid = life->paid](std::uint64_t n) { return paid->Charge(n); },
+        [paid = life->paid](std::uint64_t n) { paid->Release(n); }));
+    ASSERT_TRUE(life->kernels->Declare(
+        std::span<const llmp::execution::TunedShape>{},
+        [p = life->paid](auto n) { return p->Charge(n); },
+        [p = life->paid](auto n) { p->Release(n); }));
+    ASSERT_TRUE(life->kernels.Bind("rms_norm_prepare_fp8"));
+    const auto owned = life->kernels->Backend();
+    ASSERT_TRUE(owned.owner && owned.owner->Ready());
+    const auto& table = owned.owner->backend();
+    std::array<pl::Policy, 2> policies;
+    for (auto& policy : policies) policy.products.declared_fp8_inputs = true;
+    policies[1].disabled = {"rms_norm_prepare_fp8", "glu_product"};
+    for (auto& policy : policies) pl::Canonicalize(policy);
+    const auto io = co::GraphIO(*life->step);
+    for (bool measuring : {true, false}) {
+      if (!measuring) {
+        ASSERT_TRUE(
+            life->node.MapWorkspace(kActivation + 2 * kGuard + kWeights, kPool + 2 * kGuard));
+        auto launch = life->kernels->Launch({life->node.pool().base + kGuard, Bytes(0)});
+        ASSERT_TRUE(launch);
+        life->launch = std::move(*launch);
+      }
+      for (std::size_t i = 0; i < 2; ++i) {
+        auto program = en::BuildComponentProgram(
+            io, table, policies[i], Addresses(*life, measuring),
+            {.staged = std::vector(io.inputs.begin(), io.inputs.end()),
+             .written = table.written,
+             .within = table.within,
+             .alignment_staged = std::vector(io.inputs.begin(), io.inputs.end())});
+        ASSERT_TRUE(program) << program.error();
+        if (!measuring) {
+          (*program)->ConstructionPaid();
+          life->arms[i].program = std::move(*program);
+        }
+      }
+    }
+    life->launch.reset();
+    ASSERT_TRUE(life->kernels.Rebind());
+    auto launch = life->kernels->Launch({life->node.pool().base + kGuard, Bytes(kPool)});
+    ASSERT_TRUE(launch);
+    life->launch = std::move(*launch);
+    for (auto& arm : life->arms) {
+      ASSERT_TRUE(arm.program->Bind(*life->launch));
+      arm.names = Names(*arm.program);
+    }
+    EXPECT_EQ(Count(life->arms[0].names, "rms_norm_prepare_fp8"), 2U);
+    EXPECT_EQ(Count(life->arms[0].names, "prepare_fp8_rows"), 0U);
+    EXPECT_EQ(Count(life->arms[1].names, "rms_norm_prepare_fp8"), 0U);
+    EXPECT_EQ(Count(life->arms[1].names, "prepare_fp8_rows"), 2U);
+    if (rows >= 1024) {
+      EXPECT_EQ(Count(life->arms[0].names, "fp8_glu_gemm"), 1U);
+      EXPECT_EQ(Count(life->arms[1].names, "fp8_glu_gemm"), 0U);
+    }
+    auto pinned = life->kernels.Pinned(kPinned);
+    ASSERT_TRUE(pinned);
+    life->host = static_cast<std::byte*>(*pinned);
+    life->step_runs.SetStaging(life->host, 16 * kMiB);
+    life->step_runs.SetLaunch(life->launch.get());
+    ASSERT_TRUE(life->node.Start(Bytes(kDomain)));
+    auto extents = life->kernels.extents();
+    for (const auto& more : {life->node.activations().extents, life->node.pool().extents})
+      extents.insert(extents.end(), more.begin(), more.end());
+    auto closure = life->node.catalog().ClosureOfExtents(extents);
+    ASSERT_TRUE(closure);
+    life->closure = std::move(*closure);
+    life->node.Run();
+    auto ran = life->node.WithRequest(0, life->closure, "rms_norm_prepare_fp8", [&]() -> en::Status {
+      if (auto r = UploadWeights(*life); !r) return r;
+      for (auto& arm : life->arms) {
+        const auto& program = *arm.program;
+        std::uint64_t total = 0;
+        for (const auto& o : program.outputs()) total += o.bytes;
+        auto staged = life->step_runs.Stage(
+            program.inputs(),
+            [&](std::size_t slot, std::span<std::byte> out) -> en::Status {
+              const std::vector<float>* src =
+                  slot == 0 ? &life->x : (slot == 1 ? &norm_w : &attn_gate);
+              if (out.size() != src->size() * 4) return Error("input port size");
+              std::memcpy(out.data(), src->data(), out.size());
+              return {};
+            },
+            0);
+        if (!staged) return Error(staged.error());
+        std::vector<en::RunCopy> outputs;
+        std::uint64_t offset = 0;
+        for (const auto& o : program.outputs()) {
+          outputs.push_back(
+              {en::support::Address(life->host + kOutputOffset + offset), o.device_address,
+               o.bytes});
+          offset += o.bytes;
+        }
+        std::memset(life->host + kOutputOffset, 0x5a, total);
+        en::StepQueued queued;
+        auto done = life->node.Job(
+            life->closure,
+            [&](llmp::providers::NativeStream native) {
+              queued = life->step_runs.Queue(arm.runs, *staged, {}, program, outputs,
+                                            arm.runs.CaptureDue(true), life->stats, native);
+              if (queued.result) return sc::JobResult::kQueued;
+              return queued.before || queued.result.error().error == kn::StepError::kUnknown
+                         ? sc::JobResult::kUnknown
+                         : sc::JobResult::kNotStarted;
+            },
+            "rms_norm_prepare_fp8", 0);
+        if (!done) return done;
+        if (!queued.result) return Error(queued.result.error().detail);
+        arm.output.resize(total / 4);
+        std::memcpy(arm.output.data(), life->host + kOutputOffset, total);
+      }
+      return {};
+    });
+    ASSERT_TRUE(ran) << Failed(ran).value_or("");
+    const auto& a = life->arms[0].output;
+    const auto& b = life->arms[1].output;
+    ASSERT_FALSE(a.empty());
+    ASSERT_EQ(a.size(), b.size());
+    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * 4), 0)
+        << "rms_norm_prepare_fp8 / sigmoid_mul outputs differ";
+    EXPECT_TRUE(std::ranges::all_of(a, [](float f) { return std::isfinite(f); }));
+    EXPECT_TRUE(std::ranges::any_of(a, [](float f) { return f != 0.F; }));
+    const auto retired = life->Retire();
+    ASSERT_TRUE(retired) << Failed(retired).value_or("");
+  }
+}
+
+TEST(SharedFp8InputsGpuTest, DirectSelectedFp8RowsLowerBindRunAndRejectsBadShapes) {
+  if (Arch() != 121) GTEST_SKIP() << "the block-FP8 GEMM is sm_121a's";
+  auto src_res = kn::decode::Fp8RowsPrepareSelectedSource();
+  ASSERT_TRUE(src_res) << src_res.error();
+  auto source = *src_res;
+  const auto impls = source->Implementations();
+  ASSERT_EQ(impls.size(), 1U);
+  EXPECT_TRUE(source->Owns(impls[0].name));
+  EXPECT_TRUE(source->ExecutionIdentity().has_value());
+
+  constexpr std::uint64_t kRows = 64;
+  constexpr std::uint64_t kPayload = ir::Fp8PreparedBytes(kK, kRows);
+  ir::Builder b;
+  const auto x_id = b.Input(ir::Dense(fm::Encoding::kF32, ir::ShapeOf({kK, kRows})));
+  const auto p_id = b.Fused(ir::FusedKind::kPrepareFp8Rows, std::array{x_id})[0];
+  b.Output(p_id);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph);
+  const auto& prep_node = graph->node(graph->producer(p_id));
+
+  std::mt19937 rng(2026);
+  const auto host_x = Values(kK * kRows, rng);
+  void *d_x = nullptr, *d_p = nullptr, *d_ref = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_x, host_x.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_p, kPayload), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_ref, kPayload), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_x, host_x.data(), host_x.size() * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_p, 0xA5, kPayload), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_ref, 0x5A, kPayload), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  kn::TensorFacts xf{
+      .type = kn::StorageType::kF32,
+      .ne = {static_cast<std::int64_t>(kK), static_cast<std::int64_t>(kRows), 1, 1},
+      .nb = {4, kK * 4, kK * kRows * 4, kK * kRows * 4},
+      .data = d_x,
+      .bytes = kK * kRows * 4,
+      .contiguous = true,
+      .current = true,
+      .extent = kK * kRows * 4};
+  kn::TensorFacts pf{
+      .type = kn::StorageType::kI8,
+      .ne = {static_cast<std::int64_t>(kPayload), 1, 1, 1},
+      .nb = {1, kPayload, kPayload, kPayload},
+      .data = d_p,
+      .bytes = kPayload,
+      .contiguous = true,
+      .current = true,
+      .extent = kPayload};
+  const auto read_facts = +[](const void* h) { return *static_cast<const kn::TensorFacts*>(h); };
+  kn::TensorRef x_ref(&xf, read_facts);
+  kn::TensorRef p_ref(&pf, read_facts);
+  const std::array<kn::SelectedOperand, 1> ins{
+      kn::SelectedOperand{.desc = graph->tensor(x_id), .tensor = x_ref, .parts = {}}};
+  const std::array<kn::SelectedOperand, 1> outs{
+      kn::SelectedOperand{.desc = graph->tensor(p_id), .tensor = p_ref, .parts = {}}};
+
+  auto call = source->Lower(impls[0], prep_node, ins, outs);
+  ASSERT_TRUE(call) << call.error().detail;
+  EXPECT_EQ((*call)->scratch_bytes(), 0U);
+  EXPECT_EQ((*call)->launches(), 1U);
+
+  auto dev = llmp::providers::OpenDevice(0);
+  ASSERT_TRUE(dev);
+  auto& exec = *dev->execution;
+  auto stream = exec.CreateStream();
+  ASSERT_TRUE(stream);
+  auto launch = source->Launch(0, exec, *stream, {});
+  ASSERT_TRUE(launch) << launch.error().detail;
+  auto bound = (*call)->Bind(impls[0], **launch, {});
+  ASSERT_TRUE(bound) << bound.error().detail;
+  auto native = exec.Submission(*stream);
+  ASSERT_TRUE(native);
+  ASSERT_TRUE((*bound)->Run(*native));
+  ASSERT_TRUE(kn::decode::RunFp8Prepare(static_cast<const float*>(d_x), kRows, kK, kK, d_ref,
+                                        kPayload, native->handle));
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native->handle)), cudaSuccess);
+
+  std::vector<std::uint8_t> got(kPayload), want(kPayload);
+  ASSERT_EQ(cudaMemcpy(got.data(), d_p, kPayload, cudaMemcpyDeviceToHost), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(want.data(), d_ref, kPayload, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(std::memcmp(got.data(), want.data(), kPayload), 0);
+
+  // Refusal: unaligned payload pointer rejected at Bind/Run.
+  pf.data = static_cast<std::byte*>(d_p) + 1;
+  EXPECT_FALSE((*call)->Bind(impls[0], **launch, {}).has_value());
+  EXPECT_FALSE((*bound)->Run(*native).has_value());
+  pf.data = d_p;
+
+  // Refusal: wrong arity rejected at Lower.
+  EXPECT_FALSE(source->Lower(impls[0], prep_node, {}, outs).has_value());
+
+  cudaFree(d_ref);
+  cudaFree(d_p);
+  cudaFree(d_x);
 }
 }  // namespace

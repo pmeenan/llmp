@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -93,11 +94,12 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 }};
 
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
-    {"vector",   "vector_glu",   "matrix",       "matrix_fma",           "grouped",
-     "rows",     "vector_i16",   "prepare_i16",  "prepared_i16_product", "dequant_gemm",
-     "fp8_gemm", "fp8_glu_gemm", "fp8_gemm_add", "prepare_fp8_rows",     "prepared_fp8_gemm",
-     "fp4_gemm", "fp4_glu_gemm", "fp4_gemm_add", "prepare_fp4_rows",     "prepared_fp4_gemm",
-     "grouped_glu"};
+    {"vector",   "vector_glu",         "matrix",       "matrix_fma",       "grouped",
+     "rows",     "vector_i16",         "prepare_i16",  "prepared_i16_product",
+     "dequant_gemm",                   "fp8_gemm",     "fp8_glu_gemm",     "fp8_gemm_add",
+     "prepare_fp8_rows",               "prepared_fp8_gemm",
+     "rms_norm_prepare_fp8",           "fp4_gemm",     "fp4_glu_gemm",     "fp4_gemm_add",
+     "prepare_fp4_rows",               "prepared_fp4_gemm",                "grouped_glu"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -299,8 +301,9 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
       if (q.params.size() < sizeof(ir::GluParams)) return false;
       ir::GluParams p{};
       std::memcpy(&p, q.params.data(), sizeof(p));
-      if (p.swapped ||
-          static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai))
+      const auto max_kind = Plain == &AcceptsFp8Plain ? ir::GluKind::kSigmoidMul
+                                                      : ir::GluKind::kSwiGluOai;
+      if (p.swapped || static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(max_kind))
         return false;
       product.params = {};
     }
@@ -464,6 +467,32 @@ constexpr std::uint64_t Fp4Payload(std::uint64_t k, std::uint64_t rows) {
 }
 bool AcceptsPrepareFp8Rows(const execution::CapabilityQuery& q) {
   return AcceptsPrepareRows<&Fp8Payload, &execution::kDeclaredFp8Inputs>(q);
+}
+bool AcceptsRmsNormPrepareFp8(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch) || ir::Fp8PreparedBytes(q.k, q.rows) == 0 || !q.policy.options ||
+      !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+    return false;
+  if (!q.params.empty()) {
+    if (q.params.size() < sizeof(ir::NormPrepareParams)) return false;
+    ir::NormPrepareParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (!(p.eps > 0.0F) || !std::isfinite(p.eps)) return false;
+  }
+  const auto* x = Operand(q, 0);
+  const auto* w = Operand(q, 1);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  if (x == nullptr || x->ne[0] == 0) return true;  // shape-only query
+  if (x->ne != std::array{q.k, q.rows, std::uint64_t{1}, std::uint64_t{1}} ||
+      x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x))
+    return false;
+  if (w != nullptr && w->ne[0] != 0 &&
+      (w->encoding != Encoding::kF32 || w->layout != Layout::kDense || !Packed(*w, 4) ||
+       w->ne != std::array{q.k, std::uint64_t{1}, std::uint64_t{1}, std::uint64_t{1}}))
+    return false;
+  return y == nullptr || y->ne[0] == 0 ||
+         (y->encoding == Encoding::kU8 && y->layout == Layout::kDense && Packed(*y, 1) &&
+          y->ne == std::array{ir::Fp8PreparedBytes(q.k, q.rows), std::uint64_t{1},
+                              std::uint64_t{1}, std::uint64_t{1}});
 }
 bool AcceptsPreparedFp8(const execution::CapabilityQuery& q) {
   return AcceptsPreparedRows<&AcceptsFp8Plain, &Fp8Payload>(q);
@@ -761,6 +790,10 @@ std::string TemplateText(Template t, std::string_view mma) {
       return "fp8_gemm's CUTLASS GEMM over the payload of prepare_fp8_rows (the same codes and "
              "scales fp8_gemm quantizes into its scratch, so the same sums bit for bit); raw x a "
              "read dependency only; scratch CUTLASS's workspace";
+    case Template::kRmsNormPrepareFp8:
+      return "RmsNormQuantizeKernel (GGML rms_norm_f32 reduction order and weight multiply fused "
+             "with QuantizeKernel into the U8 prepared payload and optional F32 normed rows, "
+             "bit-identical to rms_norm_mul + prepare_fp8_rows)";
     case Template::kFp4Gemm:
       return "QuantizeRowsKernel (the input per row to NVFP4: row scale max |x| / (6 x 448), each "
              "16 values' E4M3 scale searched as GGML's quantize_mmq_nvfp4, -use_fast_math as "
@@ -808,9 +841,11 @@ Declared Declare(const Bound& b) {
   d.bound = b;
   d.name = ImplementationName(b);
   if (b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm ||
-      b.tmpl == Template::kPrepareFp4Rows || b.tmpl == Template::kPreparedFp4Gemm) {
+      b.tmpl == Template::kRmsNormPrepareFp8 || b.tmpl == Template::kPrepareFp4Rows ||
+      b.tmpl == Template::kPreparedFp4Gemm) {
     Bound whole = b;
-    whole.tmpl = b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm
+    whole.tmpl = b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm ||
+                         b.tmpl == Template::kRmsNormPrepareFp8
                      ? Template::kFp8Gemm
                      : Template::kFp4Gemm;
     d.splits = ImplementationName(whole);
@@ -896,6 +931,10 @@ Declared Declare(const Bound& b) {
       d.rules = {DenseRule(0, kF32), {}, {}};
       d.rule_count = 1;
       break;
+    case Template::kRmsNormPrepareFp8:
+      d.rules = {DenseRule(0, kF32), DenseRule(1, kF32), {}};
+      d.rule_count = 2;
+      break;
     case Template::kPreparedFp8Gemm:
     case Template::kPreparedFp4Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kU8)};
@@ -952,7 +991,8 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kFp8GluGemm ||
              static_cast<Template>(j) == Template::kFp8GemmAdd ||
              static_cast<Template>(j) == Template::kPrepareFp8Rows ||
-             static_cast<Template>(j) == Template::kPreparedFp8Gemm) &&
+             static_cast<Template>(j) == Template::kPreparedFp8Gemm ||
+             static_cast<Template>(j) == Template::kRmsNormPrepareFp8) &&
             (id != DecoderId::kFp8ScaledSplit || !fp8::Available()))
           continue;
         // Q35FUSE: the fused grouped GLU, declared for the screened decoder
@@ -1108,6 +1148,7 @@ Implementation Declaration(const Declared& d) {
       break;
     case Template::kPrepareFp8Rows:
     case Template::kPreparedFp8Gemm:
+    case Template::kRmsNormPrepareFp8:
       // XM1: kFp8Gemm split at its quantization, so that the products of one
       // input share one (the same kernels on the same values: the same
       // sums bit for bit, fp8_glu_gpu_test); the same capability as
@@ -1115,6 +1156,9 @@ Implementation Declaration(const Declared& d) {
       if (d.bound.tmpl == Template::kPrepareFp8Rows) {
         c.op = operation = ir::Fused(ir::FusedKind::kPrepareFp8Rows);
         c.accepts = &AcceptsPrepareFp8Rows;
+      } else if (d.bound.tmpl == Template::kRmsNormPrepareFp8) {
+        c.op = operation = ir::Fused(ir::FusedKind::kRmsNormPrepareFp8);
+        c.accepts = &AcceptsRmsNormPrepareFp8;
       } else {
         c.op = operation = ir::Fused(ir::FusedKind::kPreparedFp8Product);
         c.accepts = &AcceptsPreparedFp8;

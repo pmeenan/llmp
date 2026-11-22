@@ -1602,7 +1602,8 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
                   static_cast<FusedKind>(k) != FusedKind::kPrepareFp8Rows &&
                   static_cast<FusedKind>(k) != FusedKind::kPreparedFp8Product &&
                   static_cast<FusedKind>(k) != FusedKind::kPrepareFp4Rows &&
-                  static_cast<FusedKind>(k) != FusedKind::kPreparedFp4Product)
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedFp4Product &&
+                  static_cast<FusedKind>(k) != FusedKind::kRmsNormPrepareFp8)
         << k;
   }
   EXPECT_FALSE(HasDecomposition(Fused(FusedKind::kNone)));
@@ -2228,10 +2229,29 @@ TEST(IrFp8Rows, PreparedRowsHaveExactSchemaAndNoSurrogateDecomposition) {
     b.Fused(FusedKind::kPrepareFp8Rows, std::array{b.Input(F32({192, 3}))});
     EXPECT_FALSE(b.ok()) << "K off the 128-value group";
   }
-  for (const auto kind : {FusedKind::kPrepareFp8Rows, FusedKind::kPreparedFp8Product}) {
+  for (const auto kind :
+       {FusedKind::kPrepareFp8Rows, FusedKind::kPreparedFp8Product, FusedKind::kRmsNormPrepareFp8}) {
     EXPECT_FALSE(HasDecomposition(Fused(kind)));
     ASSERT_NE(Traits(Fused(kind)), nullptr);
     EXPECT_EQ(Traits(Fused(kind))->reference, ReferencePath::kNone);
+  }
+  {
+    Builder b;
+    const auto x = b.Input(F32({256, 3}));
+    const auto w = b.Input(F32({256}));
+    const auto o1 = b.Fused(FusedKind::kRmsNormPrepareFp8, std::array{x, w},
+                            NormPrepareParams{.eps = 1e-6f, .emit_norm = false});
+    EXPECT_EQ(o1.n, 1U);
+    EXPECT_EQ(b.tensor(o1[0]).format.encoding, Encoding::kU8);
+    const auto o2 = b.Fused(FusedKind::kRmsNormPrepareFp8, std::array{x, w},
+                            NormPrepareParams{.eps = 1e-6f, .emit_norm = true});
+    EXPECT_EQ(o2.n, 2U);
+    EXPECT_EQ(b.tensor(o2[0]).format.encoding, Encoding::kU8);
+    EXPECT_EQ(b.tensor(o2[1]).format.encoding, Encoding::kF32);
+    EXPECT_EQ(b.tensor(o2[1]).shape().ne, ShapeOf({256, 3}).ne);
+    b.Output(o1[0]);
+    b.Output(o2[1]);
+    EXPECT_TRUE(std::move(b).Finish());
   }
 }
 

@@ -311,6 +311,7 @@ std::optional<VecQGlu> VecQGluKind(ir::GluKind kind) {
     case ir::GluKind::kGeGluErf:
     case ir::GluKind::kSwiGluOai:
     case ir::GluKind::kSwiGluSoftcap:
+    case ir::GluKind::kSigmoidMul:
       return std::nullopt;
   }
   return std::nullopt;
@@ -1989,6 +1990,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           return SwiGluSoftcap(c_, s[0], s[1], p.limit, p.up_limit);
         case ir::GluKind::kGeGluErf:
           return ggml_glu_split(c_, s[0], s[1], GGML_GLU_OP_GEGLU_ERF);
+        case ir::GluKind::kSigmoidMul:
+          return Refused("sigmoid_mul is only valid on fused glu_mul_mat");
       }
       return Refused("an unknown GLU");
     }
@@ -2461,7 +2464,8 @@ std::optional<TensorId> Lowering::WholeWeightReshape(TensorId tensor) const {
 
 std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::Node& n) {
   const bool paired = n.key == ir::Fused(FusedKind::kPreparedProducts) && n.nout == 2;
-  if ((!paired && n.nout != 1) || n.nsrc > GGML_MAX_SRC)
+  const bool dual_norm = n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) && n.nout == 2;
+  if ((!paired && !dual_norm && n.nout != 1) || n.nsrc > GGML_MAX_SRC)
     return Refused("unsupported selected-source output count");
   const auto& implementation = registry_.at(impl_of_.at(id.v));
   std::vector<SelectedOperand> inputs;
@@ -2601,8 +2605,18 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
   for (std::size_t i = 0; i < dependencies.size(); ++i) marker->src[i] = dependencies[i];
   std::vector<SelectedOperand> outputs;
   for (std::size_t i = 0; i < n.nout; ++i) {
-    ggml_tensor* tensor =
-        paired ? ggml_view_2d(c_, marker, ne[0], ne[1], desc.nb[1], i * desc.nb[2]) : marker;
+    ggml_tensor* tensor = marker;
+    if (paired) {
+      tensor = ggml_view_2d(c_, marker, ne[0], ne[1], desc.nb[1], i * desc.nb[2]);
+    } else if (dual_norm && i == 1) {
+      const auto& d1 = p_.tensor(n.out[1]);
+      const auto t1 = TypeOf(d1.format.encoding);
+      if (!t1 || d1.format.layout != format::Layout::kDense || !ir::IsContiguous(d1))
+        return Refused("unsupported selected-source second output");
+      std::array<std::int64_t, 4> ne1{};
+      for (std::size_t d = 0; d < 4; ++d) ne1[d] = static_cast<std::int64_t>(d1.ne(d));
+      tensor = ggml_new_tensor(c_, *t1, std::max<int>(1, d1.shape().rank), ne1.data());
+    }
     outputs.push_back(
         {.id = n.out[i], .desc = p_.tensor(n.out[i]), .tensor = Ref(tensor), .parts = {}});
   }
@@ -6645,6 +6659,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       // NV4P's shared NVFP4 quantization likewise.
       if (n.key == ir::Fused(FusedKind::kPrepareFp8Rows) ||
           n.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+          n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) ||
           n.key == ir::Fused(FusedKind::kPrepareFp4Rows) ||
           n.key == ir::Fused(FusedKind::kPreparedFp4Product)) {
         const auto selected = planned_implementation(graph, n);

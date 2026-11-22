@@ -1376,7 +1376,15 @@ Outputs DecomposeGluMatMul(D& d, const ParamBytes& params) {
   }
   const auto p = Get<GluParams>(params);
   if (!d.check(!p.swapped, GraphError::kShape, "glu_mul_mat's GLU reads two sources")) return {};
-  const TensorId y = b.MatMul(d.s(0), b.Glu(d.s(1), d.s(2), p));
+  TensorId gated;
+  if (p.kind == GluKind::kSigmoidMul) {
+    if (!d.check(p.limit == 0.0f, GraphError::kParams, "sigmoid_mul takes no clamp limit"))
+      return {};
+    gated = b.Mul(d.s(2), b.Unary(d.s(1), UnaryFn::kSigmoid));
+  } else {
+    gated = b.Glu(d.s(1), d.s(2), p);
+  }
+  const TensorId y = b.MatMul(d.s(0), gated);
   return One(d.s(3).valid() ? b.Add(y, d.s(3)) : y);
 }
 

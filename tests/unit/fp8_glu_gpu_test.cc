@@ -182,6 +182,9 @@ class Fp8GluTest : public ::testing::Test {
       case ir::GluKind::kSwiGluSoftcap:
         ADD_FAILURE() << "FP8 GLU test helper does not cover kSwiGluSoftcap";
         return nullptr;
+      case ir::GluKind::kSigmoidMul:
+        ADD_FAILURE() << "sigmoid_mul is tested via Mul(up, Sigmoid(gate))";
+        return nullptr;
     }
     auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
     Bound(node, out);

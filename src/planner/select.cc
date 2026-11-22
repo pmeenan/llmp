@@ -375,6 +375,7 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
                                           .k = s0->ne(0),
                                           .n = (s0->ne(0) / 32) * ir::kI16PreparedBlockBytes};
       case FusedKind::kPrepareFp8Rows:
+      case FusedKind::kRmsNormPrepareFp8:
         return s0 == nullptr ? QueryShape{}
                              : QueryShape{.rows = s0->ne(1),
                                           .k = s0->ne(0),

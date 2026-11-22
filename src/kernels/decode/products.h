@@ -247,6 +247,12 @@ Status RunFp8Gemm(const Product& product, Stream stream);
 // from x. Refused, with nothing queued, otherwise.
 Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
                      void* payload, std::uint64_t payload_bytes, Stream stream);
+// Fused rms_norm(x, eps) * weight + RunFp8Prepare into `payload` (and, when
+// `normed` is non-null, contiguous F32 [k, rows] normed output). Bit-identical
+// to GGML rms_norm_f32 + RunFp8Prepare.
+Status RunRmsNormFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
+                            const float* weight, float eps, std::uint64_t k, void* payload,
+                            std::uint64_t payload_bytes, float* normed, Stream stream);
 
 // Prefill-sized NVFP4 products of a weight whose checkpoint declares FP4
 // activations (format::EncodingParams::fp4_inputs with its tensor scale, in

@@ -15,4 +15,8 @@ std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp8RowsPrepare
 // RunFp4Prepare), the declared-W4A4 NVFP4 rows every prepared_fp4_product of
 // the input reads.
 std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp4RowsPrepareSelectedSource();
+// Fused rms_norm_mul + prepare_fp8_rows (Template::kRmsNormPrepareFp8,
+// products.h RunRmsNormFp8Prepare).
+std::expected<std::shared_ptr<const SelectedSource>, std::string>
+RmsNormFp8PrepareSelectedSource();
 }  // namespace llmp::kernels::decode

@@ -634,3 +634,10 @@ LLMP_FUSED(kPrepareFp4Rows, "prepare_fp4_rows", 0, 1, 1, InferPrepareFp4Rows, Va
 LLMP_FUSED(kPreparedFp4Product, "prepared_fp4_product", sizeof(ProductParams), 3, 3,
            InferPreparedFp4Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone, 0,
            -1, -1)
+// (x F32 dense [K, rows], w F32 dense [K]): NormPrepareParams: rms_norm(x, eps)
+// * w quantized per row and 128-value group to block-FP8 prepared rows
+// (payload U8 dense [Fp8PreparedBytes(K, rows)]). When emit_norm is set, a
+// second output records the F32 normed rows [K, rows] for non-FP8 readers.
+LLMP_FUSED(kRmsNormPrepareFp8, "rms_norm_prepare_fp8", sizeof(NormPrepareParams), 2, 2,
+           InferRmsNormPrepareFp8, ValidateNormPrepare, kFixed, kWhole, false, NoDecomposition,
+           kNone, 0, -1, -1)

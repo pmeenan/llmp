@@ -85,10 +85,25 @@ int FillScaleGrid(const float* scales, std::uint64_t per, std::uint64_t first,
 // tensor, then Quantize. The forms are ir::GluKind's, in its order
 // (products.cc checks). Gate and up rows at their pitches in floats,
 // 16-byte aligned.
-enum class GluForm : std::uint8_t { kSwiGlu, kGeGluErf, kGeGluTanh, kSwiGluClamp, kSwiGluOai };
+enum class GluForm : std::uint8_t {
+  kSwiGlu,
+  kGeGluErf,
+  kGeGluTanh,
+  kSwiGluClamp,
+  kSwiGluOai,
+  kSigmoidMul = 6,  // matches ir::GluKind::kSigmoidMul (5 is kSwiGluSoftcap)
+};
 int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
                 std::uint64_t gate_stride, const float* up, std::uint64_t up_stride,
                 std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream);
+
+// Fused rms_norm(x, eps) * weight into Quantize's E4M3 codes and scales (and,
+// when normed is non-null, the F32 normed rows [k, rows] contiguous). Reduces
+// each row in GGML's rms_norm_f32 float4/scalar order (-use_fast_math) so the
+// codes, scales and normed rows are bit-identical to rms_norm_f32 + Quantize.
+int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
+                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, float* normed,
+                    void* stream);
 
 }  // namespace llmp::kernels::decode::fp8
 

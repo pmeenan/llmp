@@ -49,6 +49,9 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
     auto prep = Fp8RowsPrepareSelectedSource();
     if (!prep) return std::unexpected(prep.error());
     sources.push_back(std::move(*prep));
+    auto norm_prep = RmsNormFp8PrepareSelectedSource();
+    if (!norm_prep) return std::unexpected(norm_prep.error());
+    sources.push_back(std::move(*norm_prep));
   }
   // NV4P: declared-W4A4 NVFP4 rows likewise.
   if ((!encoding || *encoding == format::Encoding::kNvfp4) && fp4::Available()) {

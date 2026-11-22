@@ -304,8 +304,10 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     };
     if (glu) {
       g.glu = node.Params<ir::GluParams>();
-      if (g.glu.swapped || static_cast<std::uint8_t>(g.glu.kind) >
-                               static_cast<std::uint8_t>(ir::GluKind::kSwiGluOai))
+      const auto max_kind = tmpl == Template::kFp8GluGemm ? ir::GluKind::kSigmoidMul
+                                                          : ir::GluKind::kSwiGluOai;
+      if (g.glu.swapped ||
+          static_cast<std::uint8_t>(g.glu.kind) > static_cast<std::uint8_t>(max_kind))
         return Reject("selected FP8 GLU GEMM requires a GLU of two sources");
       if (auto ok = extra(inputs[2], x.desc, g.up); !ok) return std::unexpected(ok.error());
     }

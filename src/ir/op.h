@@ -416,6 +416,15 @@ struct NormParams {
   float eps = 0.0f;
 };
 
+// Fused rms_norm_mul + prepare_fp8_rows: emit_norm records the F32 normed rows
+// as a second output when other readers beside prepared FP8 products need them.
+struct NormPrepareParams {
+  float eps = 0.0f;
+  bool emit_norm = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+static_assert(sizeof(NormPrepareParams) == 8);
+
 // Semantic output activation, preserved by fusion and primitive decomposition.
 enum class NormGateFn : std::uint32_t { kSigmoid, kSilu };
 struct NormGateParams {
@@ -545,7 +554,9 @@ struct UnaryParams {
 };
 
 // kGeGluErf is GGML's GEGLU_ERF; kGeGluTanh is GGML's GEGLU (ggml_geglu_split,
-// every Gemma FFN). The typed GluParams distinguish the arithmetic.
+// every Gemma FFN). kSigmoidMul (sigmoid(gate) * up) is fused.glu_mul_mat's
+// gated output projection (not primitive Op::kGlu). The typed GluParams
+// distinguish the arithmetic.
 enum class GluKind : std::uint8_t {
   kSwiGlu,
   kGeGluErf,
@@ -553,6 +564,7 @@ enum class GluKind : std::uint8_t {
   kSwiGluClamp,
   kSwiGluOai,
   kSwiGluSoftcap,
+  kSigmoidMul,
 };
 // kSwiGluOai's sigmoid gain (OpenAI's gpt-oss, ggml_swiglu_oai's alpha).
 inline constexpr float kSwiGluOaiAlpha = 1.702f;

@@ -27,6 +27,7 @@ constexpr float kEps = 1e-10F;
 
 // GGML's formulas (unary.cuh, unary.cu), verbatim.
 __device__ __forceinline__ float SiluSingle(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float SigmoidSingle(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ float GeluSingle(float x) {
   const float GELU_COEF_A = 0.044715f;                               // NOLINT
@@ -69,8 +70,10 @@ __device__ __forceinline__ float Glu(float gate, float up, float limit, float al
     return GeluErf(gate) * up;
   } else if constexpr (F == GluForm::kSwiGluClamp) {
     return SwigluClampSingle(gate, up, limit);
-  } else {
+  } else if constexpr (F == GluForm::kSwiGluOai) {
     return SwigluOaiSingle(gate, up, alpha, limit);
+  } else {
+    return SigmoidSingle(gate) * up;
   }
 }
 
@@ -152,8 +155,143 @@ int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
       Launch<GluForm::kSwiGluOai>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
                                   limit, alpha, codes, scales);
       break;
+    case GluForm::kSigmoidMul:
+      Launch<GluForm::kSigmoidMul>(b, kBlock, s, gate, gate_stride, up, up_stride, rows, groups,
+                                   limit, alpha, codes, scales);
+      break;
     default:
       return static_cast<int>(cudaErrorInvalidValue);
+  }
+  return static_cast<int>(cudaPeekAtLastError());
+}
+
+namespace {
+
+constexpr int kNormThreads = 1024;
+
+// GGML's rms_norm_f32 reduction order (norm.cu at llama.cpp v0.9.0; same
+// rules as kernels/ggml/rms_norm_order.cuh, duplicated locally to keep
+// kernels/decode independent of kernels/ggml).
+struct NormOrder {
+  int block = 0;
+  int vpt = 0;
+  bool vec = false;
+};
+
+__host__ __device__ constexpr NormOrder NormOrderOf(std::uint32_t n) {
+  const std::uint32_t n4 = n / 4U;
+  if (n4 <= 32U) return {32, 1, true};
+  if (n4 <= 128U) return {128, 1, true};
+  if (n4 <= 256U) return {256, 1, true};
+  if (n4 <= 512U) return {512, 1, true};
+  if (n4 <= 1024U) return {1024, 1, true};
+  if (n4 <= 4096U) return {1024, 4, true};
+  return {1024, 1, false};
+}
+
+__device__ __forceinline__ float WarpSum(float x) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xFFFFFFFFU, x, o);
+  return x;
+}
+
+__device__ float RowScale(const float* __restrict__ x, std::uint32_t n, float eps, float* shared,
+                          NormOrder order) {
+  const int tid = static_cast<int>(threadIdx.x);
+  float tmp = 0.0f;
+  if (tid < order.block) {
+    if (order.vec) {
+      const auto* x4 = reinterpret_cast<const float4*>(x);
+      const std::uint32_t n4 = n / 4U;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const std::uint32_t i = static_cast<std::uint32_t>(tid + k * order.block);
+        if (k < order.vpt && i < n4) {
+          const float4 v = x4[i];
+          tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+      }
+    } else {
+      for (std::uint32_t col = static_cast<std::uint32_t>(tid); col < n;
+           col += static_cast<std::uint32_t>(order.block)) {
+        const float xi = x[col];
+        tmp += xi * xi;
+      }
+    }
+  }
+  tmp = WarpSum(tmp);
+  if (tid % 32 == 0) shared[tid / 32] = tmp;
+  __syncthreads();
+  tmp = WarpSum(shared[tid % 32]);
+  __syncthreads();
+  const float inverse = 1.0f / static_cast<float>(n);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  constexpr bool kSeparateAddOneFloat4 = true;
+#else
+  constexpr bool kSeparateAddOneFloat4 = false;
+#endif
+  return rsqrtf(kSeparateAddOneFloat4 && order.vec && order.vpt == 1
+                    ? __fadd_rn(__fmul_rn(tmp, inverse), eps)
+                    : __fmaf_rn(tmp, inverse, eps));
+}
+
+template <bool kEmitNorm>
+__global__ void __launch_bounds__(kNormThreads)
+    RmsNormQuantizeKernel(const float* __restrict__ x, std::uint64_t x_stride,
+                          const float* __restrict__ weight, float eps, std::uint32_t rows,
+                          std::uint32_t groups, std::uint8_t* __restrict__ codes,
+                          float* __restrict__ scales, float* __restrict__ normed, NormOrder order) {
+  __shared__ float shared[32];
+  const std::uint64_t row = blockIdx.x;
+  if (row >= rows) return;
+  const std::uint32_t k = groups * kGroup;
+  const float* xr = x + row * x_stride;
+  const float scale = RowScale(xr, k, eps, shared, order);
+  const std::uint32_t warp = threadIdx.x / 32U;
+  const std::uint32_t lane = threadIdx.x % 32U;
+  const std::uint64_t row_off = row * k;
+  for (std::uint32_t group = warp; group < groups; group += 32U) {
+    const std::uint64_t col = static_cast<std::uint64_t>(group) * kGroup + lane * 4U;
+    const float4 vx = *reinterpret_cast<const float4*>(xr + col);
+    const float4 vw = *reinterpret_cast<const float4*>(weight + col);
+    const float4 v = make_float4(scale * vx.x * vw.x, scale * vx.y * vw.y, scale * vx.z * vw.z,
+                                 scale * vx.w * vw.w);
+    if constexpr (kEmitNorm) {
+      *reinterpret_cast<float4*>(normed + row_off + col) = v;
+    }
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, o));
+    const float s = __fdiv_rn(fmaxf(m, kEps), kE4m3Max);
+    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
+        make_float2(__fdiv_rn(v.x, s), __fdiv_rn(v.y, s)), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(
+        make_float2(__fdiv_rn(v.z, s), __fdiv_rn(v.w, s)), __NV_SATFINITE, __NV_E4M3);
+    const std::uint32_t word =
+        static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16U);
+    *reinterpret_cast<std::uint32_t*>(codes + row_off + col) = word;
+    if (lane == 0) scales[static_cast<std::uint64_t>(group) * rows + row] = s;
+  }
+}
+
+}  // namespace
+
+int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
+                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, float* normed,
+                    void* stream) {
+  if (rows == 0 || k == 0 || k % kGroup != 0 || rows > 0x7FFFFFFFU)
+    return static_cast<int>(cudaErrorInvalidValue);
+  const std::uint32_t groups = k / kGroup;
+  const NormOrder order = NormOrderOf(k);
+  auto* s = static_cast<cudaStream_t>(stream);
+  if (normed != nullptr) {
+    RmsNormQuantizeKernel<true><<<rows, kNormThreads, 0, s>>>(
+        x, x_stride, weight, eps, rows, groups, static_cast<std::uint8_t*>(codes), scales, normed,
+        order);
+  } else {
+    RmsNormQuantizeKernel<false><<<rows, kNormThreads, 0, s>>>(
+        x, x_stride, weight, eps, rows, groups, static_cast<std::uint8_t*>(codes), scales, nullptr,
+        order);
   }
   return static_cast<int>(cudaPeekAtLastError());
 }

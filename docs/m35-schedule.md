@@ -29,9 +29,9 @@ per-test ctest timeouts, RE-089 fixed (sjtune).
 1. Inkling 2 Mini: speed vs vLLM (INK-5 closed all 52 fallbacks + fused softcapped SwiGLU/block.mix:
    8K 474 tok/s vs vLLM 2,832; C1/C2/C4 24.1/31.1/41.0 vs 35.9/54.4/45.9); next: NVFP4 MoE W4A4
    grouped GEMM in prefill, fused biased flash attention, DSpark drafter, vision tower, GGUF/MLX.
-2. Qwen3.8-27B NVFP4 and FP8: quality passed (NV4-REGATE); approval waits on
-   speed (8K ~0.66x and 0.883x of vLLM; NVFP4 C4 0.876x). MLX misses quality
-   and speed (F10a).
+2. Qwen3.8-27B NVFP4 and FP8: quality passed (NV4-REGATE); **FP8 passed speed in FP8-PREFILL
+   (8K 0.931x, C4 0.919x vLLM — ready for approval)**; NVFP4 waits on speed (8K ~0.66x, C4 0.876x).
+   MLX misses quality and speed (F10a).
 3. Qwen3.6-35B MLX 8K prefill 0.683x TensorFold (5,108 tok/s after Q35-MLX-PF2):
    BF16 input into `AffineGroupedPipeKernel`, BF16 GLU output into down, BF16 expert outputs (quality gate).
 4. GLM MXFP4/Q4_K_M/Q8_0: C4 decode ~0.98x llama.cpp; router-id export;

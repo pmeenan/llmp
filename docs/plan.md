@@ -1973,10 +1973,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         owner's pre-registered multi-geometry rule (native mean over six chunks within vLLM's worst + spread + truth spread; every
         geometry within worst + 2 spread): **both pass quality** on 20 documents. Not approved: 8K prefill still misses D-085
         (NVFP4 about 0.66, FP8 0.883), so both stay open on speed only.
-        Open: the NVFP4
-        n512-versus-n64 PPL bias (activation quantization of the large-M FP4 paths); FP8 prefill 0.883 to 0.909
-        (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill (GLU F32 round trip
-        0.47 s, quantization 0.32 s) and C4; MLX prefill and decode (no census yet).
+        *FP8-PREFILL (2026-11-21, [report](experiments/m35-fp8pf2/README.md)):* XM1 `MeasuredIncumbent`
+      fix in `SharedRowsMatch`, fused 1-/2-output `rms_norm_prepare_fp8` (`RmsNormQuantizeKernel`),
+      `kSigmoidMul` in `fp8_glu_gemm`, and direct `selected_fp8_rows` GPU unit test (bit-identical,
+      `memcmp == 0`). 3 rotating rounds vs `vLLM v0.33.0` (`spark`, `fp8pf-gate3`/`fp8pf-gate3-r3`):
+      **Qwen3.8-27B FP8 8K prefill 1,946 -> 2,049 tok/s (1.053x main, 0.931x vLLM, PASS)**; 8K
+      decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x vLLM (all PASS, `greedy_ok: true`). **FP8 now
+      passes both quality (NV4-REGATE) and speed (D-085), ready for approval.** NVFP4 8K prefill
+      (~0.66x) and C4 (0.876x) and MLX stay open.
         Open: a ruling or pre-registered fresh-row/larger-corpus re-gate for the EXL3 PPL margins; the NVFP4
         PPL rule (see nv4bias); FP8 prefill 0.883 to 0.909
         (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill and C4; MLX prefill
