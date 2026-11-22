@@ -54,6 +54,9 @@ inline constexpr std::size_t kMaxRanks = 4096;
 inline constexpr std::uint32_t kMaxDecodeRowsBound = 65536;
 inline constexpr std::size_t kMaxStepRules = 256;
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 // A measured rank of an implementation on a device class (lower first).
 struct ClassRank {
   std::string device_class{};  // the DeviceFacts class it was measured on ("sm_121")
@@ -80,6 +83,7 @@ struct StepRule {
   std::uint32_t value = 0;  // a bound's (1 to 65,536)
   bool operator==(const StepRule&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Independent product policies, each subject to backend shape/device/liveness
 // checks. The capability-safe, bit-identical schedule products are default-on
@@ -180,6 +184,9 @@ class NumericalQualifications {
 };
 std::expected<std::uint64_t, std::string> NumericalQualificationBytes(std::size_t count);
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Policy {
   // Explicit enables, ascending and unique. Enabling an already-default
   // pattern is idempotent; an explicit disable may not name the same pattern.
@@ -216,6 +223,7 @@ struct Policy {
   std::uint16_t injected_stage = UINT16_MAX;
   bool operator==(const Policy&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Whether `pattern` is off under the policy: disabled, or opt-in and not
 // enabled.

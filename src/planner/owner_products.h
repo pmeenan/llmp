@@ -57,8 +57,8 @@ class OwnerProducts {
 
  private:
   friend std::expected<OwnerProducts, std::string> ProveOwnerProducts(
-      const ir::Graph&, std::span<const components::StepInput>,
-      std::span<const components::SegmentRows>, std::span<const ir::TensorId>);
+      const ir::Graph& graph, std::span<const components::StepInput> inputs,
+      std::span<const components::SegmentRows> segments, std::span<const ir::TensorId> requests);
   base::Sha256Digest graph_{};
   base::Sha256Digest digest_{};
   std::vector<OwnerProduct> products_;

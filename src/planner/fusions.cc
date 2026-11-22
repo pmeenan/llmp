@@ -293,7 +293,8 @@ class Building {
     // patterns' order check. Conservatively reject an intervening access
     // that could change a cached read or observe a moved write.
     const ir::Graph& g = c_.graph();
-    std::set<TensorId> reads, writes;
+    std::set<TensorId> reads;
+    std::set<TensorId> writes;
     const auto written = [&](const ir::Node& n, auto&& f) { ir::ForEachWrite(g, n, f); };
     for (const NodeId id : nodes_) {
       const ir::Node& n = g.node(id);
@@ -319,7 +320,7 @@ class Building {
       detail->at.at(static_cast<std::size_t>(at - nodes_.begin())) = id;
     }
     static_assert(!std::is_lvalue_reference_v<Emit>, "Finish consumes its callable");
-    detail->emit = std::move(emit);
+    detail->emit = std::forward<Emit>(emit);
     std::vector<TensorId> owned_sources(sources.begin(), sources.end());
     return Match{.nodes = std::move(nodes_),
                  .sources = std::move(owned_sources),
@@ -502,15 +503,16 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
     if (c.taken(r)) {
       return std::nullopt;
     }
-    const ir::Node& rn = c.node(r);
-    if (rn.key == Prim(Op::kMul) && rn.src[0] == xn) {
+    const ir::Node& reader_node = c.node(r);
+    if (reader_node.key == Prim(Op::kMul) && reader_node.src[0] == xn) {
       m.g = r;
       continue;
     }
-    if (rn.key != Prim(Op::kMatMul) || rn.src[1] != xn || !Weight(c, rn.src[0])) {
+    if (reader_node.key != Prim(Op::kMatMul) || reader_node.src[1] != xn ||
+        !Weight(c, reader_node.src[0])) {
       return std::nullopt;
     }
-    const auto s = OnlyOf(c, rn.out[0], Op::kScale);
+    const auto s = OnlyOf(c, reader_node.out[0], Op::kScale);
     if (!s) {
       return std::nullopt;
     }
@@ -519,7 +521,7 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
       m.d = r;
       m.s1 = *s;
       m.u1 = *u;
-    } else if (!m.inject.valid() && c.tensor(rn.out[0]).ne(0) == m.hc) {
+    } else if (!m.inject.valid() && c.tensor(reader_node.out[0]).ne(0) == m.hc) {
       m.inject = r;
     } else {
       return std::nullopt;
@@ -571,7 +573,7 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
   for (std::size_t h = 0; h < views.size(); ++h) {
     const ir::TensorDesc& vd = c.tensor(c.node(views[h]).out[0]);
     if (vd.shape().ne != ir::ShapeOf({m.width, m.rows}).ne ||
-        vd.view_offset != shaped.view_offset + h * shaped.nb[1] || vd.nb[0] != shaped.nb[0] ||
+        vd.view_offset != shaped.view_offset + (h * shaped.nb[1]) || vd.nb[0] != shaped.nb[0] ||
         vd.nb[1] != shaped.nb[2]) {
       return std::nullopt;
     }
@@ -597,7 +599,7 @@ std::optional<Mix> MixAt(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   m.s2 = *s2;
-  const ir::ScaleParams fold_scale = c.node(*s2).Params<ir::ScaleParams>();
+  const auto fold_scale = c.node(*s2).Params<ir::ScaleParams>();
   if (fold_scale.scale != 1.0F / static_cast<float>(m.hc) || fold_scale.bias != 0.0F) {
     return std::nullopt;
   }
@@ -713,7 +715,8 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
     const auto high = DenseDesc(Encoding::kBF16, {hw, columns});
     const std::array down_sources{&c.tensor(m.w_down), &input};
     const std::array up_sources{&c.tensor(m.w_up), &activated};
-    const std::array down_outputs{&low}, up_outputs{&high};
+    const std::array down_outputs{&low};
+    const std::array up_outputs{&high};
     const std::array down_bindings{BindingOf(c.graph(), m.w_down), execution::OperandBinding{}};
     const std::array up_bindings{BindingOf(c.graph(), m.w_up), execution::OperandBinding{}};
     if (!c.view().HasRowInvariantCandidate(Prim(Op::kMatMul), down_sources, down_outputs,
@@ -776,6 +779,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   Mix mm = std::move(*mix);
+  const NodeId m1 = mm.m1;
   const std::optional<Combine> cm = combine;
   auto pulled = b.TakePulled();
   auto emit = [mm = std::move(mm), cm, pulled = std::move(pulled), prep_params, lo_params, fold, x](
@@ -809,7 +813,7 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
     // Its prepared and rounded rows stand for nothing of the original graph
     // yet; hc_fold_inputs (round 1) gives them their readers.
   };
-  return b.Finish({{mm.m1, 0}}, std::move(emit));
+  return b.Finish({{m1, 0}}, std::move(emit));
 }
 
 // hc_mix: a mix as GGML-form checkpoints' fused graph runs it (llmp.hc.norm
@@ -852,6 +856,8 @@ std::optional<Match> HcMixMatch(const MatchContext& c, NodeId anchor) {
     }
   }
   Mix mm = std::move(*mix);
+  const NodeId m1 = mm.m1;
+  const NodeId s2 = mm.s2;
   auto emit = [mm = std::move(mm), norm, fold](RewriteContext& r, int id) {
     const ir::Graph& g = r.original();
     ir::Builder& b = r.builder();
@@ -865,7 +871,7 @@ std::optional<Match> HcMixMatch(const MatchContext& c, NodeId anchor) {
     const std::array<TensorId, 3> s = {r.Map(mm.x), r.Map(mm.w_norm), r.Map(g.node(mm.p).out[0])};
     r.Set(g.node(mm.s2).out[0], b.Fused(FusedKind::kHcFold, s, fold)[0]);
   };
-  return b.Finish({{mm.m1, 0}, {mm.s2, 1}}, std::move(emit));
+  return b.Finish({{m1, 0}, {s2, 1}}, std::move(emit));
 }
 
 // hc_combine: a combine no mix took (before a block that reads the streams
@@ -1151,7 +1157,7 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
   const std::uint64_t hk = qd.ne(1);
   const float eps = c.node(qk[0].norm).Params<ir::NormParams>().eps;
   const float scale = ScaleOf(c, qk[0].scale);
-  if (head == 0 || hk == 0 || 2 * head * hk >= ch || (ch - 2 * head * hk) % head != 0) {
+  if (head == 0 || hk == 0 || 2 * head * hk >= ch || (ch - (2 * head * hk)) % head != 0) {
     return std::nullopt;
   }
   for (std::size_t i = 0; i < qk.size(); ++i) {
@@ -1164,7 +1170,7 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
   }
   const ir::TensorDesc& vd = c.tensor(c.node(v).out[0]);
-  if (vd.shape().ne != ir::ShapeOf({head, (ch - 2 * head * hk) / head, n, 1}).ne ||
+  if (vd.shape().ne != ir::ShapeOf({head, (ch - (2 * head * hk)) / head, n, 1}).ne ||
       vd.view_offset != 2 * head * hk * 4 || vd.nb[0] != 4 || vd.nb[1] != head * 4 ||
       vd.nb[2] != ch * 4)
     return std::nullopt;
@@ -1201,7 +1207,7 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
         first_cat.Params<ir::ConcatParams>().dim != 0 || first_cat.src[0] != c.node(rq[0]).out[0] ||
         first_cat.src[1] != c.node(rq[1]).out[0] || last_cat.Params<ir::ConcatParams>().dim != 0 ||
         last_cat.src[0] != first_cat.out[0] || last_cat.src[1] != c.node(*cv).out[0] ||
-        vrows.shape().ne != ir::ShapeOf({ch - 2 * head * hk, n}).ne ||
+        vrows.shape().ne != ir::ShapeOf({ch - (2 * head * hk), n}).ne ||
         vrows.view_offset != 2 * head * hk * 4 || vrows.nb[0] != 4 || vrows.nb[1] != ch * 4 ||
         c.tensor(last_cat.out[0]).shape().ne != ir::ShapeOf({ch, n}).ne)
       return std::nullopt;
@@ -1272,7 +1278,11 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
     const std::uint64_t e = 4;
     for (std::size_t i = 0; i < 3; ++i) {
       const ir::TensorDesc& od = g.tensor(g.node(q_k_v[i]).out[0]);
-      const std::uint64_t first = i == 0 ? 0 : (i == 1 ? hk * head : 2 * hk * head);
+      const std::uint64_t first = [&] -> std::uint64_t {
+        if (i == 0) return 0;
+        if (i == 1) return hk * head;
+        return 2 * hk * head;
+      }();
       r.Set(g.node(q_k_v[i]).out[0],
             b.View(out, od.shape(), {e, head * e, ch * e, ch * n * e}, first * e));
     }
@@ -1287,6 +1297,7 @@ std::optional<Match> GdnConvMatch(const MatchContext& c, NodeId anchor) {
 // Emit): alpha's product reshaped, plus dt_bias, softplus, times A,
 // reshaped; and beta's, the next sigmoid of a reshaped product of the same
 // input.
+namespace {
 struct GatesChain {
   NodeId alpha, ra, sp, ma, rg, beta, rb, sb;
   TensorId dt, a;
@@ -1339,6 +1350,7 @@ std::optional<GatesChain> ParseGates(const MatchContext& c, NodeId anchor) {
   }
   return std::nullopt;
 }
+}  // namespace
 
 // gdn_gates: a verify's gates (the decay's log and beta) as llmp.gdn.gates
 // over the alpha and beta products, at beta's place.
@@ -1569,9 +1581,14 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     TensorId history, state, attn;
   };
   std::vector<Owner> chain(owners);
-  TensorId w{}, idx{}, gate{}, beta{};
+  TensorId w{};
+  TensorId idx{};
+  TensorId gate{};
+  TensorId beta{};
   ir::GdnConvParams params{};
-  std::uint64_t head = 0, hk = 0, hv = 0;
+  std::uint64_t head = 0;
+  std::uint64_t hk = 0;
+  std::uint64_t hv = 0;
   int grouped = -1;
   const auto only = [&](TensorId t) -> NodeId {
     const auto r = Only(c, t);
@@ -1607,7 +1624,8 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     const TensorId rows = c.node(reshape).out[0];
     if (c.tensor(rows).shape().ne != ir::ShapeOf({ch, n}).ne || c.kept(rows) || c.external(rows))
       return std::nullopt;
-    NodeId conv{}, hist{};
+    NodeId conv{};
+    NodeId hist{};
     for (const NodeId r : c.readers(rows)) {
       if (fused(r, FusedKind::kGdnConv) && !conv.valid() && c.node(r).src[0] == rows) {
         conv = r;
@@ -1628,7 +1646,8 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
     if (o == 0) {
       w = cv.src[2];
       params = cp;
-    } else if (cv.src[2] != w || std::memcmp(&cp, &params, sizeof(cp)) != 0) {
+    } else if (cv.src[2] != w || cp.eps != params.eps || cp.scale != params.scale ||
+               cp.qk_channels != params.qk_channels || cp.head != params.head) {
       return std::nullopt;
     }
     // The history: its next value stored over it (the decode's).
@@ -1655,7 +1674,12 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
       const std::array<std::uint64_t, 4> nb{4, head * 4, ch * 4, ch * n * 4};
       if (vd.ne(0) != head || vd.ne(2) != n || vd.ne(3) != 1 || vd.nb != nb) return std::nullopt;
       const std::uint64_t at = vd.view_offset / 4;
-      const std::size_t which = at == 0 ? 0 : (at == hk * head ? 1 : (at == 2 * hk * head ? 2 : 3));
+      const std::size_t which = [&] -> std::size_t {
+        if (at == 0) return 0;
+        if (at == hk * head) return 1;
+        if (at == 2 * hk * head) return 2;
+        return 3;
+      }();
       if (which == 3 || qkv[which].valid() || vd.view_offset % 4 != 0) return std::nullopt;
       if (which < 2 && vd.ne(1) != hk) return std::nullopt;
       if (which == 2) {
@@ -1665,7 +1689,7 @@ std::optional<Match> GdnOwnersMatch(const MatchContext& c, NodeId anchor) {
       qkv[which] = r;
     }
     if (!qkv[0].valid() || !qkv[1].valid() || !qkv[2].valid() || head != cp.head ||
-        2 * hk * head != cp.qk_channels || ch != (2 * hk + hv) * head || hv % hk != 0 ||
+        2 * hk * head != cp.qk_channels || ch != ((2 * hk) + hv) * head || hv % hk != 0 ||
         !b.Add({qkv[0], qkv[1], qkv[2]}))
       return std::nullopt;
     // The recurrence: q and k directly (tiled) or repeated (key-grouped).
@@ -1894,7 +1918,12 @@ std::optional<Match> GdnChunkMatch(const MatchContext& c, NodeId anchor) {
         vd.view_offset % 4 != 0)
       return std::nullopt;
     const std::uint64_t at = vd.view_offset / 4;
-    const std::size_t which = at == 0 ? 0 : (at == hk * head ? 1 : (at == 2 * hk * head ? 2 : 3));
+    const std::size_t which = [&] -> std::size_t {
+      if (at == 0) return 0;
+      if (at == hk * head) return 1;
+      if (at == 2 * hk * head) return 2;
+      return 3;
+    }();
     if (which == 3 || qkv[which].valid() || vd.ne(1) != (which < 2 ? hk : hv)) return std::nullopt;
     qkv[which] = r;
   }
@@ -3508,7 +3537,8 @@ std::optional<Match> PreparedInputs(
     const MatchContext& c, NodeId anchor, TensorId x, const ir::TensorDesc& prepared, Takes&& takes,
     Encoding encoding, format::Layout layout,
     ir::ProductArithmetic arithmetic = ir::ProductArithmetic::kImplementation) {
-  std::vector<NodeId> products, unqualified;
+  std::vector<NodeId> products;
+  std::vector<NodeId> unqualified;
   const auto change = encoding == Encoding::kMxfp8 ? NumericalChange::kMxfp8ProductInput
                                                    : NumericalChange::kQ8VectorReduction;
   for (const NodeId r : c.readers(x)) {
@@ -3540,7 +3570,13 @@ std::optional<Match> PreparedInputs(
     std::array<const ir::TensorDesc*, ir::kMaxSources> s{};
     for (std::size_t i = 0; i < q.nsrc; ++i) {
       const TensorId t = q.src.at(i);
-      s[i] = t == x ? &prepared : (t.valid() ? &c.tensor(t) : nullptr);
+      if (t == x) {
+        s[i] = &prepared;
+      } else if (t.valid()) {
+        s[i] = &c.tensor(t);
+      } else {
+        s[i] = nullptr;
+      }
     }
     std::array<const ir::TensorDesc*, ir::kMaxOutputs> o{};
     for (std::size_t i = 0; i < q.nout; ++i) o[i] = &c.tensor(q.out[i]);
@@ -3597,6 +3633,7 @@ std::optional<Match> PreparedInputs(
     for (std::size_t i = 0; i < q.nout; ++i) r.Set(q.out.at(i), out[i]);
   };
   std::vector<std::pair<NodeId, int>> places;
+  places.reserve(products.size());
   for (std::size_t i = 0; i < products.size(); ++i) {
     places.emplace_back(products[i], static_cast<int>(i));
   }
@@ -3820,8 +3857,9 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
   if (!b.Add({pg, pu, anchor}) || !b.Add(reshape)) return std::nullopt;
   const std::array<TensorId, 1> outs = {gl.out[0]};
   if (!b.Closed(outs)) return std::nullopt;
-  const ir::MoeExpertsParams params{.glu = gl.Params<ir::GluParams>(),
-                                    .hidden = static_cast<std::uint32_t>(c.tensor(gn.out[0]).ne(0))};
+  const ir::MoeExpertsParams params{
+      .glu = gl.Params<ir::GluParams>(),
+      .hidden = static_cast<std::uint32_t>(c.tensor(gn.out[0]).ne(0))};
   const std::array<TensorId, 4> s = {gn.src[0], un.src[0], x, gn.src[2]};
   const auto sd = Descs(c, s);
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
@@ -3983,6 +4021,7 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
     r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
   };
   std::vector<std::pair<NodeId, int>> places;
+  places.reserve(products.size());
   for (std::size_t i = 0; i < products.size(); ++i)
     places.emplace_back(products[i], static_cast<int>(i));
   auto match = b.Finish(places, std::move(emit), {x});
@@ -4193,9 +4232,9 @@ std::optional<GroupedProduct> GroupedProductOf(const ir::Graph& g, NodeId produc
       input.format.encoding != Encoding::kF32 || !ir::IsContiguous(input) ||
       input.ne(0) != grouped.ne(0) || input.ne(1) != grouped.ne(2) || input.ne(3) != 1 ||
       packed.ne(3) != 1 ||
-      !((packed.ne(0) == original.ne(1) && packed.ne(1) == input.ne(2) && packed.ne(2) == 1) ||
-        (packed.ne(0) == grouped.ne(1) && packed.ne(1) == grouped.ne(2) &&
-         packed.ne(2) == input.ne(2))) ||
+      ((packed.ne(0) != original.ne(1) || packed.ne(1) != input.ne(2) || packed.ne(2) != 1) &&
+       (packed.ne(0) != grouped.ne(1) || packed.ne(1) != grouped.ne(2) ||
+        packed.ne(2) != input.ne(2))) ||
       product.component != g.node(weight_id).component ||
       product.component != g.node(made(leaf)).component ||
       product.component != g.node(input_id).component || product.component != output.component ||
@@ -4326,6 +4365,9 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
     return std::nullopt;
   }
   enum class Kind : std::uint8_t { kF32Out, kF16Widen, kBiasedF16 };
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializer stays: removing it broke
+  // -Werror=missing-designated-field-initializers below.
   struct Item {
     NodeId matmul{};
     Kind kind = Kind::kF32Out;
@@ -4333,6 +4375,7 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
     bool store_f16 = false;
     std::vector<NodeId> shaped{};
   };
+  // NOLINTEND(readability-redundant-member-init)
   std::vector<Item> items;
   for (const NodeId r : c.readers(x)) {
     if (r < anchor || c.taken(r) ||
@@ -4420,12 +4463,10 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
             std::array<const ir::TensorDesc*, 1>{&out_f16}, q.params) &&
         Has(c, Prim(Op::kConvert), std::array<const ir::TensorDesc*, 1>{&out_f16},
             std::array<const ir::TensorDesc*, 1>{&out_f32}, {});
-    if (!c.external(q.out[0]) && can_f32) {
+    if (can_f32 && (!c.external(q.out[0]) || !can_f16)) {
       items.push_back({.matmul = r, .kind = Kind::kF32Out});
     } else if (can_f16) {
       items.push_back({.matmul = r, .kind = Kind::kF16Widen});
-    } else if (can_f32) {
-      items.push_back({.matmul = r, .kind = Kind::kF32Out});
     }
   }
   if (items.empty() || items.front().matmul != anchor) {
@@ -4467,6 +4508,7 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
     }
   }
   std::vector<std::pair<NodeId, int>> places;
+  places.reserve(actions.size());
   for (std::size_t i = 0; i < actions.size(); ++i) {
     places.emplace_back(actions[i].node, static_cast<int>(i));
   }

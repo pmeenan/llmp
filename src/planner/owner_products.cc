@@ -222,7 +222,8 @@ std::expected<OwnerProducts, std::string> ProveOwnerProducts(const ir::Graph& gr
       const auto& s = segments[i];
       const std::uint64_t first = s.first_row * factor;
       const std::uint64_t count = s.rows * factor;
-      std::uint64_t offset = 0, bytes = 0;
+      std::uint64_t offset = 0;
+      std::uint64_t bytes = 0;
       if (__builtin_mul_overflow(first, x.nb[1], &offset) ||
           __builtin_mul_overflow(count, x.nb[1], &bytes))
         return std::unexpected("owner products: byte range overflow");
@@ -305,8 +306,8 @@ std::expected<OwnerRewritten, std::string> SplitOwnerProducts(const ir::Graph& g
         a.made.push_back(ir::NodeId{static_cast<std::uint32_t>(j)});
       applied.push_back(std::move(a));
     }
-    if (!b.ok())
-      return std::unexpected(std::format("owner rewrite at {}: {}", i, b.error()->detail));
+    if (const auto& err = b.error())
+      return std::unexpected(std::format("owner rewrite at {}: {}", i, err->detail));
     from.resize(b.node_count(), id);
   }
   for (auto t : graph.outputs()) b.Output(copy.Map(t));

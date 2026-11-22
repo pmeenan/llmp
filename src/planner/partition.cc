@@ -81,8 +81,8 @@ class Net {
       memory_.push_back(d.memory);
     }
     for (const Link& l : t.links) {
-      const std::size_t a = *Slot(l.a);
-      const std::size_t b = *Slot(l.b);
+      const std::size_t a = Slot(l.a).value_or(0);
+      const std::size_t b = Slot(l.b).value_or(0);
       links_[(a * n_) + b] = l;
       links_[(b * n_) + a] = l;
     }
@@ -203,6 +203,9 @@ format::TensorFormat Local(format::TensorFormat f, std::uint8_t dim, std::uint32
   return f;
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// designated-initializer expressions below.
 struct WeightUse {
   std::string name{};
   std::uint16_t role = 0;
@@ -241,6 +244,7 @@ struct Info {
   std::uint64_t side_bytes = 0;  // a side source's output bytes per row
   std::map<std::pair<std::uint32_t, std::uint8_t>, ComponentWork> work{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // With `state`, its state's bytes for the workload too.
 std::expected<Info, std::string> InfoOf(const StageModel& m, const Instance& in, const Workload& w,
@@ -332,19 +336,16 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     const format::TensorFormat local = Local(w->format, rs.dim, g);
     if (!format::Validate(local) || !format::PartsOf(local)) return false;
   }
-  for (const components::StateSplit& ss : o.state) {
-    if (ss.tensor >= info.values.size() || (ss.dim != 0 && ss.dim != 2) ||
-        info.values[ss.tensor] == 0 || info.values[ss.tensor] % g != 0) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(o.state, [&](const components::StateSplit& ss) {
+    return ss.tensor < info.values.size() && (ss.dim == 0 || ss.dim == 2) &&
+           info.values[ss.tensor] != 0 && info.values[ss.tensor] % g == 0;
+  });
 }
 
 // A part of a tensor a device holds: whole (parts 1) or part `part` of
 // `parts` along `dim`.
 struct Held {
-  std::string name{};
+  std::string name;
   std::uint8_t dim = 0;
   std::uint32_t parts = 1;
   std::uint32_t part = 0;
@@ -508,13 +509,13 @@ const SplitOption* OptionOf(const Info& info, std::uint8_t choice) {
 
 // Every instance's Info, by ordinal.
 struct Infos {
-  std::vector<Info> all{};
-  std::optional<std::size_t> embedding{};
-  std::vector<std::size_t> side{};
-  std::optional<std::size_t> mixing{};
-  std::optional<std::size_t> final_norm{};
-  std::optional<std::size_t> output{};
-  std::vector<std::vector<std::size_t>> layers{};
+  std::vector<Info> all;
+  std::optional<std::size_t> embedding;
+  std::vector<std::size_t> side;
+  std::optional<std::size_t> mixing;
+  std::optional<std::size_t> final_norm;
+  std::optional<std::size_t> output;
+  std::vector<std::vector<std::size_t>> layers;
 };
 
 std::expected<Infos, std::string> InfosOf(const StageModel& m, const Workload& w,
@@ -680,7 +681,7 @@ std::expected<std::vector<WorkTerm>, std::string> WorkOf(const ir::Graph& graph,
       const auto& tensor = graph.tensor(id);
       auto bytes = FormatBytes(tensor.format);
       if (!bytes) return std::unexpected(bytes.error());
-      double reads = static_cast<double>(*bytes);
+      auto reads = static_cast<double>(*bytes);
       if (op == Op::kGetRows && si == 0) {
         // Only selected rows are read; repeated ids may reuse them, but reuse
         // is not assumed. Batch products, in contrast, reuse a matrix once.
@@ -876,9 +877,9 @@ std::expected<void, std::string> PrepareWork(const StageModel& model, Infos& inf
 // where a split fits. The same choice search serves configured pipelines and
 // the global DP. A cost lower bound prunes only provably no-better suffixes.
 struct RangeChoice {
-  std::vector<std::size_t> ids{};
-  std::vector<std::uint8_t> choices{};
-  std::vector<std::uint64_t> memory{};
+  std::vector<std::size_t> ids;
+  std::vector<std::uint8_t> choices;
+  std::vector<std::uint64_t> memory;
   double cost = kInf;
 };
 std::expected<RangeChoice, std::string> ChooseRange(const Net& net, const Workload& workload,
@@ -1073,6 +1074,7 @@ Traffic ModelTraffic(const StageModel& model, const Assignment& a, std::uint32_t
   if (!infos) return {.bytes = 0, .seconds = kInf};
   const auto slots = [&](const std::vector<std::uint32_t>& ids) {
     std::vector<std::size_t> out;
+    out.reserve(ids.size());
     for (const std::uint32_t id : ids) out.push_back(net.Slot(id).value_or(0));
     return out;
   };
@@ -1116,7 +1118,8 @@ std::expected<Assignment, std::string> AssignPipeline(const StageModel& model,
                                                       const Workload& workload,
                                                       const Pipeline& pipeline) {
   if (auto v = Validate(topology); !v) return std::unexpected(v.error());
-  if (!(workload.decode_share >= 0.0 && workload.decode_share <= 1.0)) {
+  if (!std::isfinite(workload.decode_share) || workload.decode_share < 0.0 ||
+      workload.decode_share > 1.0) {
     return Refused("a decode share outside [0, 1]");
   }
   const Net net(topology);
@@ -1206,6 +1209,7 @@ std::expected<Assignment, std::string> AssignPipeline(const StageModel& model,
     for (const auto& info : infos->all) {
       const auto* placement = a.Find(info.in->index);
       std::vector<std::size_t> group;
+      group.reserve(placement->devices.size());
       for (const auto id : placement->devices) group.push_back(*net.Slot(id));
       if (workload.decode_share < 1)
         *a.prefill_execution_seconds += ExecutionSeconds(net, info, placement->option, group, 0);
@@ -1213,8 +1217,8 @@ std::expected<Assignment, std::string> AssignPipeline(const StageModel& model,
         *a.decode_execution_seconds += ExecutionSeconds(net, info, placement->option, group, 1);
     }
     a.modelled_seconds_per_step +=
-        (1 - workload.decode_share) * a.prefill_execution_seconds.value_or(0) +
-        workload.decode_share * a.decode_execution_seconds.value_or(0);
+        ((1 - workload.decode_share) * a.prefill_execution_seconds.value_or(0)) +
+        (workload.decode_share * a.decode_execution_seconds.value_or(0));
   }
   a.modelled_bytes_per_step =
       (workload.decode_share * static_cast<double>(a.decode.bytes)) +
@@ -1344,7 +1348,7 @@ class Search {
 
   struct StateKey {
     std::uint64_t pipeline = 0;
-    std::vector<std::uint32_t> side{};
+    std::vector<std::uint32_t> side;
     bool operator==(const StateKey&) const = default;
   };
   struct StateHash {
@@ -1363,10 +1367,14 @@ class Search {
                                [&](std::uint32_t layer) { return layer >= begin && layer < end; });
   }
 
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // designated-initializer expressions below.
   struct Group {
     std::vector<std::size_t> slots{};
     std::map<std::pair<std::uint32_t, std::uint32_t>, RangeChoice> ranges{};
   };
+  // NOLINTEND(readability-redundant-member-init)
   Group& GroupOf(std::uint32_t mask) {
     if (const auto at = groups_.find(mask); at != groups_.end()) return at->second;
     return groups_.emplace(mask, Group{.slots = Ordered(mask)}).first->second;
@@ -1495,7 +1503,8 @@ class Search {
 std::expected<Assignment, std::string> Assign(const StageModel& model, const Topology& topology,
                                               const Workload& workload) {
   if (auto v = Validate(topology); !v) return std::unexpected(v.error());
-  if (!(workload.decode_share >= 0.0 && workload.decode_share <= 1.0)) {
+  if (!std::isfinite(workload.decode_share) || workload.decode_share < 0.0 ||
+      workload.decode_share > 1.0) {
     return Refused("a decode share outside [0, 1]");
   }
   auto infos = InfosOf(model, workload);
@@ -1625,9 +1634,9 @@ std::optional<std::uint8_t> ReshapedDim(const format::Shape& from, std::uint8_t 
 // lay as it reads it, and a view's local description.
 struct Rule {
   Lay out{};
-  std::optional<Lay> out1{};
+  std::optional<Lay> out1;
   std::array<Lay, ir::kMaxSources> want{};
-  std::optional<ir::TensorDesc> desc{};
+  std::optional<ir::TensorDesc> desc;
   Lay Out(std::size_t i) const { return i == 1 && out1 ? *out1 : out; }
 };
 
@@ -1649,15 +1658,19 @@ class Partitioner {
 
  private:
   struct Where {
-    std::vector<std::size_t> slots{};
+    std::vector<std::size_t> slots;
     Lay lay{};
-    std::vector<TensorId> local{};  // by rank
+    std::vector<TensorId> local;  // by rank
   };
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // designated-initializer expressions below.
   struct Place {
     const ComponentPlacement* p = nullptr;
     std::vector<std::size_t> slots{};
     const SplitOption* option = nullptr;
   };
+  // NOLINTEND(readability-redundant-member-init)
   struct LeafAt {
     TensorId local{};
     Lay lay{};
@@ -1751,9 +1764,11 @@ void Partitioner::Context(ir::Builder& b, const ir::Node& node) const {
 }
 
 std::expected<void, std::string> Partitioner::Ok(std::size_t slot, const ir::Node& node) const {
-  if (b_[slot].ok()) return {};
-  return Refused(std::format("device {}: {} does not verify: {}", net_.Id(slot),
-                             ir::OpKeyName(node.key), b_[slot].error()->detail));
+  if (const auto& err = b_[slot].error()) {
+    return Refused(std::format("device {}: {} does not verify: {}", net_.Id(slot),
+                               ir::OpKeyName(node.key), err->detail));
+  }
+  return {};
 }
 
 Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place) const {
@@ -2036,9 +2051,8 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       } else if (full_a && split(b, 0)) {
         r.want[0] = SplitAt(0);
         r.out = kPartial;
-      } else if (full_a && split(b, 1)) {
-        r.out = b;
-      } else if (full_a && b.kind == LayKind::kSplit && b.dim >= 2 && shape(0).ne.at(b.dim) == 1) {
+      } else if (full_a && (split(b, 1) || (b.kind == LayKind::kSplit && b.dim >= 2 &&
+                                            shape(0).ne.at(b.dim) == 1))) {
         r.out = b;
       } else if (a.kind == LayKind::kSplit && a.dim >= 2 && a == b) {
         r.out = a;
@@ -2054,7 +2068,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       if (split(as, 2)) {
         // Experts placed whole: each device its own experts' slots.
         const auto experts = static_cast<std::uint32_t>(shape(0).ne[2]);
-        if (b.kind != LayKind::kFull && !(b.kind == LayKind::kExperts && b.experts == experts)) {
+        if (b.kind != LayKind::kFull && (b.kind != LayKind::kExperts || b.experts != experts)) {
           return std::nullopt;
         }
         r.out = {.kind = LayKind::kExperts, .dim = 0, .experts = experts};
@@ -2104,7 +2118,7 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       if (node.Params<ir::AttnParams>().max_bias > 0.0F) return std::nullopt;
       if (!split(cur.at(0), 2)) return std::nullopt;
       for (std::size_t i = 1; i < 3; ++i) {
-        if (!split(cur.at(i), 2) && !(cur.at(i).kind == LayKind::kFull && shape(i).ne[2] == 1)) {
+        if (!split(cur.at(i), 2) && (cur.at(i).kind != LayKind::kFull || shape(i).ne[2] != 1)) {
           return std::nullopt;
         }
       }
@@ -2215,7 +2229,9 @@ std::expected<TensorId, std::string> Partitioner::Leaf(TensorId src, std::size_t
 }
 
 std::expected<std::vector<TensorId>, std::string> Partitioner::MakeFull(TensorId t) {
-  Where& w = *placed_[t.v];
+  auto& placed = placed_[t.v];
+  if (!placed) return Refused(std::format("{} is not placed", g_.name(t)));
+  Where& w = *placed;
   const ir::TensorDesc& desc = g_.tensor(t);
   const ir::Node& prod = Producer(t);
   if (w.lay.kind == LayKind::kFull) return w.local;
@@ -2277,8 +2293,9 @@ std::expected<TensorId, std::string> Partitioner::FullOn(TensorId t, std::size_t
     for (std::size_t i = 0; i < prod.nout; ++i) full_[{prod.out.at(i).v, slot}] = outs[i];
     return full_.at({t.v, slot});
   }
-  if (!placed_[t.v]) return Refused(std::format("{} is read before it is made", g_.name(t)));
-  const std::vector<std::size_t> slots = placed_[t.v]->slots;
+  const auto& placed = placed_[t.v];
+  if (!placed) return Refused(std::format("{} is read before it is made", g_.name(t)));
+  const std::vector<std::size_t> slots = placed->slots;
   const auto rank = std::ranges::find(slots, slot);
   auto whole = MakeFull(t);
   if (!whole) return std::unexpected(whole.error());
@@ -2384,7 +2401,7 @@ std::expected<TensorId, std::string> Partitioner::LocalIds(TensorId ids, std::si
   values.local = table;
   constants_[slot].push_back(std::move(values));
   const TensorId local = b.Reshape(b.GetRows(table, flat), ir::ShapeOf({used, tokens}));
-  if (!b.ok()) return Refused(std::format("expert ids: {}", b.error()->detail));
+  if (const auto& err = b.error()) return Refused(std::format("expert ids: {}", err->detail));
   ids_.emplace(key, local);
   return local;
 }
@@ -2410,7 +2427,7 @@ std::expected<std::pair<TensorId, TensorId>, std::string> Partitioner::ExpertMas
   const auto rows =
       b.Repeat(b.Reshape(table, ir::ShapeOf({1, experts, 1})), ir::ShapeOf({1, experts, tokens}));
   const auto selected = b.GetRows(rows, *original);
-  if (!b.ok()) return Refused(std::format("expert ownership: {}", b.error()->detail));
+  if (const auto& err = b.error()) return Refused(std::format("expert ownership: {}", err->detail));
   return std::pair{table, selected};
 }
 

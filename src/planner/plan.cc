@@ -110,8 +110,8 @@ std::expected<ir::Graph, ir::VerifyError> ExpandNodes(
         rc.Set(node.out.at(k), outs[k]);
       }
     }
-    if (!b.ok()) {
-      ir::VerifyError e = *b.error();
+    if (const auto& err = b.error()) {
+      ir::VerifyError e = *err;
       e.node = i;
       return std::unexpected(std::move(e));
     }
@@ -307,7 +307,8 @@ std::vector<NodeId> Repeats(const ir::Graph& graph, const std::vector<bool>& aut
         a.batch != b.batch)
       return false;
     for (std::size_t k = 0; k < a.nsrc; ++k) {
-      const TensorId x = a.src[k], y = b.src[k];
+      const TensorId x = a.src[k];
+      const TensorId y = b.src[k];
       if (x.valid() != y.valid() || (x.valid() && canon[x.v] != canon[y.v])) return false;
     }
     for (std::size_t k = 0; k < a.nout; ++k) {
@@ -353,9 +354,10 @@ struct Selection {
 };
 
 Selected One(const execution::Registry& registry, NodeId id, std::size_t implementation) {
+  const auto& cap = registry.at(implementation).capability;
   return Selected{.nodes = {id},
                   .implementation = implementation,
-                  .group = registry.at(implementation).capability->group};
+                  .group = cap ? cap->group : std::string_view{}};
 }
 
 Selection Select(const ir::Graph& graph, const SelectionView& view,
@@ -381,9 +383,10 @@ Selection Select(const ir::Graph& graph, const SelectionView& view,
         continue;
       }
       // Each member keeps its own selection, for a run of one (lanes.h).
+      const auto& impl_cap = registry.at(m->implementation).capability;
       Selected step{.nodes = m->nodes,
                     .implementation = m->implementation,
-                    .group = registry.at(m->implementation).capability->group,
+                    .group = impl_cap ? impl_cap->group : std::string_view{},
                     .batch = p.name};
       bool singles = true;
       for (const NodeId member : m->nodes) {
@@ -394,7 +397,8 @@ Selection Select(const ir::Graph& graph, const SelectionView& view,
           break;
         }
         step.singles.push_back(own.front());
-        step.single_groups.push_back(registry.at(own.front()).capability->group);
+        const auto& single_cap = registry.at(own.front()).capability;
+        step.single_groups.push_back(single_cap ? single_cap->group : std::string_view{});
       }
       if (!singles) {
         continue;
@@ -887,7 +891,9 @@ std::expected<std::uint64_t, std::string> PlanReportInventory::Layout(
   const auto array = [&]<class T>(std::size_t count) -> std::span<T> {
     static_assert(std::is_trivially_destructible_v<T>);
     static_assert(alignof(T) <= alignof(std::max_align_t));
-    std::uint64_t aligned = 0, bytes = 0, end = 0;
+    std::uint64_t aligned = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t end = 0;
     if (__builtin_add_overflow(at, static_cast<std::uint64_t>(alignof(T) - 1), &aligned) ||
         __builtin_mul_overflow(static_cast<std::uint64_t>(count),
                                static_cast<std::uint64_t>(sizeof(T)), &bytes)) {
@@ -1091,9 +1097,11 @@ void StreamNumericalProofs(const base::json::Stream& out, std::span<const Numeri
     out.Raw(R"(,"exact_dimensions":)");
     out.Boolean(grant.exact_dimensions);
     out.Raw(R"(,"status":)");
-    out.Quoted(proof.candidate          ? "UNQUALIFIED_CANDIDATE"
-               : grant.incumbent_recipe ? "ACCEPTED_INCUMBENT_RECIPE"
-                                        : "MEASURED_SAME_QUALITY");
+    out.Quoted([&] -> std::string_view {
+      if (proof.candidate) return "UNQUALIFIED_CANDIDATE";
+      if (grant.incumbent_recipe) return "ACCEPTED_INCUMBENT_RECIPE";
+      return "MEASURED_SAME_QUALITY";
+    }());
     out.Raw(R"(,"change":)");
     out.Quoted(NumericalChangeName(grant.change));
     out.Raw(R"(,"evidence":")");
@@ -1104,16 +1112,16 @@ void StreamNumericalProofs(const base::json::Stream& out, std::span<const Numeri
     out.Hex(grant.semantic);
     const auto& observed = proof.observed;
     out.Raw(R"(","observed":{"status":)");
-    out.Quoted(!observed.weight                      ? "NO_WEIGHT_REF"
-               : observed.active_stage == UINT16_MAX ? "ACTIVE_STAGE_UNAVAILABLE"
-               : observed.weight->component != grant.component ||
-                       observed.weight->stage != grant.stage
-                   ? "FOREIGN_STAGE_OR_COMPONENT"
-               : observed.weight->stage != observed.active_stage
-                   // Another stage's weight qualified by that stage's own
-                   // facts (a drafter's injection in its target's steps).
-                   ? "BOUND_INJECTED_STAGE_WEIGHT_REF"
-                   : "BOUND_WEIGHT_REF");
+    out.Quoted([&] -> std::string_view {
+      if (!observed.weight) return "NO_WEIGHT_REF";
+      if (observed.active_stage == UINT16_MAX) return "ACTIVE_STAGE_UNAVAILABLE";
+      if (observed.weight->component != grant.component || observed.weight->stage != grant.stage)
+        return "FOREIGN_STAGE_OR_COMPONENT";
+      // Another stage's weight qualified by that stage's own
+      // facts (a drafter's injection in its target's steps).
+      if (observed.weight->stage != observed.active_stage) return "BOUND_INJECTED_STAGE_WEIGHT_REF";
+      return "BOUND_WEIGHT_REF";
+    }());
     out.Raw(R"(,"source_status":)");
     out.Quoted(observed.bound_model != base::Sha256Digest{} &&
                        observed.model_spec != base::Sha256Digest{}
@@ -1267,9 +1275,11 @@ void PlanReportInventory::Stream(const PlanReportSink& sink) const {
     out.Number(pattern.made);
     if (pattern.numerical_change) {
       out.Raw(R"(,"numerical_status":)");
-      out.Quoted(pattern.numerical_candidate   ? "UNQUALIFIED_CANDIDATE"
-                 : pattern.numerical_incumbent ? "ACCEPTED_INCUMBENT_RECIPE"
-                                               : "MEASURED_SAME_QUALITY");
+      out.Quoted([&] -> std::string_view {
+        if (pattern.numerical_candidate) return "UNQUALIFIED_CANDIDATE";
+        if (pattern.numerical_incumbent) return "ACCEPTED_INCUMBENT_RECIPE";
+        return "MEASURED_SAME_QUALITY";
+      }());
       out.Raw(R"(,"numerical_change":)");
       out.Quoted(NumericalChangeName(*pattern.numerical_change));
       out.Raw(R"(,"numerical_evidence":")");
@@ -1407,9 +1417,11 @@ void StreamPlanReport(const StepPlan& plan, const execution::Registry& registry,
     out.Number(applied.made.size());
     if (applied.numerical_change) {
       out.Raw(R"(,"numerical_status":)");
-      out.Quoted(applied.numerical_candidate   ? "UNQUALIFIED_CANDIDATE"
-                 : applied.numerical_incumbent ? "ACCEPTED_INCUMBENT_RECIPE"
-                                               : "MEASURED_SAME_QUALITY");
+      out.Quoted([&] -> std::string_view {
+        if (applied.numerical_candidate) return "UNQUALIFIED_CANDIDATE";
+        if (applied.numerical_incumbent) return "ACCEPTED_INCUMBENT_RECIPE";
+        return "MEASURED_SAME_QUALITY";
+      }());
       out.Raw(R"(,"numerical_change":)");
       out.Quoted(NumericalChangeName(*applied.numerical_change));
       out.Raw(R"(,"numerical_evidence":")");

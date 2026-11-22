@@ -41,6 +41,9 @@ namespace llmp::planner {
 
 // What the planner knows of the device a plan runs on, as its provider
 // and tuning record report it.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct DeviceFacts {
   // The measured ranks' key (Policy::ranks): one class a measurement holds
   // for, such as "sm_121".
@@ -56,6 +59,7 @@ struct DeviceFacts {
   // after measured ranks. Names are exact owned declarations, not prefixes.
   std::vector<std::string> preferred{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A source/backend's immutable copy of device facts, including the strings
 // TunedShape normally borrows. Bound is allocation-free; Create requires the
@@ -128,12 +132,16 @@ RootAlignment ForwardRootAlignments(const ir::Graph& before, const ir::Graph& af
 // Actual arena-base guarantee and the placement contract that will fund it.
 // Independent roots (including mapped staged leaves) get gcd(base, offset).
 // Contained outputs remain unknown; no inner-offset contract is implied.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ActivationAlignment {
   std::uint64_t base = 0;
   std::uint64_t offset = 256;
   std::optional<std::vector<ir::TensorId>> staged{};
   std::function<ir::TensorId(const ir::Graph&, ir::TensorId)> within{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The registry, the device and the policy, as a pattern or selection asks
 // them about a node that exists or would.
@@ -203,7 +211,7 @@ class SelectionView {
   // measured_ranks.h's routed MMVQ cells): a rewrite that would move the
   // node to another implementation leaves it where a measurement put it.
   bool MeasuredIncumbent(const ir::Graph& graph, const ir::Node& node) const;
-  QueryShape Shape(const ir::Graph& graph, const ir::Node& node, ir::OpKey key) const;
+  static QueryShape Shape(const ir::Graph& graph, const ir::Node& node, ir::OpKey key);
   ir::ProductArithmetic IncumbentArithmetic(const ir::Graph& graph, const ir::Node& node) const;
   // A compound GLU changes two independent product contracts. Its operands
   // are priced/qualified as primitive products, each with its own weight role.
@@ -247,20 +255,24 @@ class SelectionView {
       bool state_span, std::span<const std::uint64_t> alignments,
       std::span<const execution::OperandBinding> bindings, bool automatic_fusion = false,
       const QueryInspector& inspect = {}, bool* has_candidate = nullptr,
-      std::optional<std::size_t>* next_after = nullptr, std::size_t* check_implementation = nullptr,
-      bool* is_candidate = nullptr, bool require_row_invariant = false) const;
+      std::optional<std::size_t>* next_after = nullptr,
+      const std::size_t* check_implementation = nullptr, bool* is_candidate = nullptr,
+      bool require_row_invariant = false) const;
   const execution::Registry& registry_;
   const DeviceFacts& device_;
   const Policy& policy_;
   bool row_invariant_ = false;
   bool capturable_ = false;
-  StateSpans state_spans_{};
-  RootAlignment root_alignment_{};
-  ActivationAlignment activation_{};
+  StateSpans state_spans_;
+  RootAlignment root_alignment_;
+  ActivationAlignment activation_;
   std::vector<execution::MeasuredRank> ranks_;
   std::vector<std::string_view> enabled_options_;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 // One step of a plan: an implementation over one node, or over a batch of
 // consecutive nodes of one operation (a batch pattern's, pattern.h).
 struct Selected {
@@ -278,6 +290,7 @@ struct Selected {
   std::uint8_t lane = 0;
   bool operator==(const Selected&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 }  // namespace llmp::planner
 

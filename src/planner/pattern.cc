@@ -203,7 +203,8 @@ std::optional<NormMul> NormMulAt(const MatchContext& c, NodeId anchor) {
 }
 
 template <typename P>
-Match Fusion(std::vector<NodeId> nodes, std::vector<TensorId> sources, const P& params) {
+Match Fusion(std::vector<NodeId> nodes,  // NOLINT(performance-unnecessary-value-param)
+             std::vector<TensorId> sources, const P& params) {
   return Match{.nodes = std::move(nodes),
                .sources = Trimmed(std::move(sources)),
                .params = ir::ToBytes(params)};
@@ -266,7 +267,8 @@ std::optional<Match> NormRopeSectionsMatch(const MatchContext& c, NodeId anchor)
   const ir::Graph& g = c.graph();
   const ir::TensorDesc& xd = c.tensor(nm->x);
   if (xd.format.encoding != format::Encoding::kF32) return std::nullopt;
-  const std::uint64_t dim = xd.ne(0), rows = xd.ne(2);
+  const std::uint64_t dim = xd.ne(0);
+  const std::uint64_t rows = xd.ne(2);
   // The fused parameter holds four sections. Each can add one Rope and one
   // packed-position Cont, with an optional weight Convert.
   std::vector<NodeId> nodes;
@@ -443,7 +445,8 @@ std::optional<Match> Bf16GluMatch(const MatchContext& c, NodeId anchor) {
   for (const NodeId n : nodes) {
     const ir::Node& q = c.node(n);
     if (q.key != Prim(Op::kMatMul)) continue;
-    const ir::TensorDesc x = bf16(c.tensor(q.src[1])), out = bf16(c.tensor(q.out[0]));
+    const ir::TensorDesc x = bf16(c.tensor(q.src[1]));
+    const ir::TensorDesc out = bf16(c.tensor(q.out[0]));
     const std::array<const ir::TensorDesc*, 2> src{&c.tensor(q.src[0]), &x};
     const std::array<const ir::TensorDesc*, 1> o{&out};
     if (!HasCandidateNoAllocation(c, q.key, src, o, q.params)) return std::nullopt;
@@ -452,8 +455,9 @@ std::optional<Match> Bf16GluMatch(const MatchContext& c, NodeId anchor) {
     if (!HasCandidateNoAllocation(c, Prim(Op::kConvert), xs, xo)) return std::nullopt;
   }
   {
-    const ir::TensorDesc gate = bf16(c.tensor(glu.src[0])), up = bf16(c.tensor(glu.src[1])),
-                         out = bf16(c.tensor(glu.out[0]));
+    const ir::TensorDesc gate = bf16(c.tensor(glu.src[0]));
+    const ir::TensorDesc up = bf16(c.tensor(glu.src[1]));
+    const ir::TensorDesc out = bf16(c.tensor(glu.out[0]));
     const std::array<const ir::TensorDesc*, 2> src{&gate, &up};
     const std::array<const ir::TensorDesc*, 1> o{&out};
     if (!HasCandidateNoAllocation(c, glu.key, src, o, glu.params)) return std::nullopt;
@@ -614,8 +618,7 @@ std::optional<Match> QkAttentionMatch(const MatchContext& c, NodeId anchor) {
       return std::nullopt;
     nodes.push_back(perm);
     auto under = Unreshaped(c, pn.src[0], perm, nodes);
-    if (!under) return std::nullopt;
-    return *under;
+    return under;
   };
   const std::uint64_t head_dim = c.tensor(a.src[0]).ne(0);
   if (head_dim == 0 || head_dim % 2 != 0 || c.tensor(a.src[1]).ne(0) != head_dim ||
@@ -670,14 +673,16 @@ std::optional<Match> QkAttentionMatch(const MatchContext& c, NodeId anchor) {
   };
   for (const NodeId n : plan->products) {
     const ir::Node& q = c.node(n);
-    const ir::TensorDesc x = bf16(c.tensor(q.src[1])), out = bf16(c.tensor(q.out[0]));
+    const ir::TensorDesc x = bf16(c.tensor(q.src[1]));
+    const ir::TensorDesc out = bf16(c.tensor(q.out[0]));
     const std::array<const ir::TensorDesc*, 2> src{&c.tensor(q.src[0]), &x};
     const std::array<const ir::TensorDesc*, 1> o{&out};
     if (!HasCandidateNoAllocation(c, q.key, src, o, q.params)) return std::nullopt;
   }
   const ir::Node& kr = c.node(plan->k_rot);
   {
-    const ir::TensorDesc x = bf16(c.tensor(kr.src[0])), out = bf16(c.tensor(kr.out[0]));
+    const ir::TensorDesc x = bf16(c.tensor(kr.src[0]));
+    const ir::TensorDesc out = bf16(c.tensor(kr.out[0]));
     std::array<const ir::TensorDesc*, ir::kMaxSources> src{};
     src[0] = &x;
     for (std::size_t i = 1; i < kr.nsrc; ++i) src[i] = &c.tensor(kr.src[i]);
@@ -692,7 +697,8 @@ std::optional<Match> QkAttentionMatch(const MatchContext& c, NodeId anchor) {
   // rows [N · R] image after image (the products' and positions' rows).
   const ir::TensorDesc& mask = c.tensor(a.src[3]);
   const ir::TensorDesc& qd = c.tensor(a.src[0]);
-  const std::uint64_t rows = qd.ne(1), images = qd.ne(3);
+  const std::uint64_t rows = qd.ne(1);
+  const std::uint64_t images = qd.ne(3);
   if (mask.format.encoding != format::Encoding::kF32 || mask.ne(0) != rows || mask.ne(1) != rows ||
       mask.ne(2) != 1 || mask.ne(3) != images || c.tensor(a.src[1]).ne(3) != images ||
       c.tensor(a.src[2]).ne(3) != images || c.tensor(a.src[1]).ne(1) != rows ||
@@ -898,7 +904,8 @@ std::optional<SplitSide> SplitRowsOf(const MatchContext& c, TensorId v, NodeId r
   const ir::Graph& g = c.graph();
   const ir::TensorDesc& vd = c.tensor(v);
   if (vd.shape().rank > 2 || c.external(v)) return std::nullopt;
-  const std::uint64_t cols = vd.ne(0), rows = vd.ne(1);
+  const std::uint64_t cols = vd.ne(0);
+  const std::uint64_t rows = vd.ne(1);
   // A [C] vector (or [C, 1]) repeated over n rows: its source. Layout
   // sinking removes an identity repeat for a one-row side; that vector
   // is already the complete side and its producer must remain intact.
@@ -1000,7 +1007,8 @@ std::optional<Match> SplitModulateMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& m = c.node(anchor);
   if (m.key != Prim(Op::kMul) || c.taken(anchor)) return std::nullopt;
   for (std::size_t i = 0; i < 2; ++i) {
-    const TensorId l = m.src[i], sv = m.src[1 - i];
+    const TensorId l = m.src[i];
+    const TensorId sv = m.src[1 - i];
     const NodeId ln = c.graph().producer(l);
     const NodeId sc = c.graph().producer(sv);
     const ir::Node& norm = c.node(ln);
@@ -1030,14 +1038,14 @@ std::optional<Match> SplitModulateMatch(const MatchContext& c, NodeId anchor) {
       if (x.ne(0) * x.ne(1) * x.ne(2) != x.ne(0) * side->period * side->images) continue;
       if (x.shape().ne != shape.ne) {
         plan->images = shape;
-        const NodeId rn = c.graph().producer(input);
-        const ir::Node& r = c.node(rn);
+        const NodeId reshape_node = c.graph().producer(input);
+        const ir::Node& r = c.node(reshape_node);
         if (r.key == Prim(Op::kReshape) && c.tensor(r.src[0]).shape().ne == shape.ne &&
             c.tensor(r.src[0]).format.encoding == format::Encoding::kF32 &&
             ir::IsContiguous(c.tensor(r.src[0]))) {
           input = r.src[0];
-          if (c.OnlyReader(norm.src[0]) == ln && !c.taken(rn) && !c.external(norm.src[0]))
-            nodes.push_back(rn);
+          if (c.OnlyReader(norm.src[0]) == ln && !c.taken(reshape_node) && !c.external(norm.src[0]))
+            nodes.push_back(reshape_node);
         } else {
           plan->reshape_input = true;
         }
@@ -1090,7 +1098,7 @@ void SplitModulateRewrite(RewriteContext& c, const Match& m, std::size_t index) 
   ContextOf(c, last);
   std::array<TensorId, ir::kMaxSources> sources{};
   for (std::size_t i = 0; i < m.sources.size(); ++i) sources[i] = c.Map(m.sources[i]);
-  if (plan.reshape_input) sources[0] = c.builder().Reshape(sources[0], *plan.images);
+  if (plan.reshape_input && plan.images) sources[0] = c.builder().Reshape(sources[0], *plan.images);
   const std::array encodings{plan.bf16 ? format::Encoding::kBF16 : format::Encoding::kF32};
   const ir::Outputs outs =
       c.builder().FusedBytes(FusedKind::kLayerNormModulateSplit,
@@ -1107,12 +1115,14 @@ std::optional<Match> SplitGatedResidualMatch(const MatchContext& c, NodeId ancho
   if (add.key != Prim(Op::kAdd) || c.taken(anchor)) return std::nullopt;
   const ir::Graph& g = c.graph();
   for (std::size_t i = 0; i < 2; ++i) {
-    const TensorId carry = add.src[i], mt = add.src[1 - i];
+    const TensorId carry = add.src[i];
+    const TensorId mt = add.src[1 - i];
     const NodeId mn = g.producer(mt);
     const ir::Node& mul = c.node(mn);
     if (mul.key != Prim(Op::kMul) || c.taken(mn) || c.OnlyReader(mt) != anchor) continue;
     for (std::size_t j = 0; j < 2; ++j) {
-      const TensorId branch = mul.src[j], tt = mul.src[1 - j];
+      const TensorId branch = mul.src[j];
+      const TensorId tt = mul.src[1 - j];
       const NodeId tn = g.producer(tt);
       const ir::Node& tanh = c.node(tn);
       if (tanh.key != Prim(Op::kUnary) || c.taken(tn) || c.OnlyReader(tt) != mn ||
@@ -1167,7 +1177,8 @@ std::optional<Match> SplitGatedResidualMatch(const MatchContext& c, NodeId ancho
 struct SplitResidualPlan final : MatchDetail {
   bool bf16_sum = false;
   // A range: its first row and row count (rows == 0: the whole sum).
-  std::uint64_t first = 0, rows = 0;
+  std::uint64_t first = 0;
+  std::uint64_t rows = 0;
 };
 // The descriptor of rows [first, first + rows) of the contiguous [C, R]
 // `whole`, as a view.
@@ -1206,7 +1217,8 @@ std::optional<Match> SplitGatedResidualModulateMatch(const MatchContext& c, Node
   const auto gp = g.Params<ir::SplitModulateParams>();
   const auto mp = m.Params<ir::SplitModulateParams>();
   const ir::TensorDesc& sum = c.tensor(g.out[0]);
-  std::uint64_t first = 0, rows = 0;
+  std::uint64_t first = 0;
+  std::uint64_t rows = 0;
   if (between_count != 0) {
     // One view of whole rows of the packed sum; a copy only of all of it.
     // The modulation of the range alone is the step's (a view of every
@@ -1267,7 +1279,13 @@ std::optional<Match> SplitGatedResidualModulateMatch(const MatchContext& c, Node
       std::array<const ir::TensorDesc*, ir::kMaxOutputs> out{};
       for (std::size_t i = 0; i < n.nsrc; ++i) {
         const TensorId t = n.src[i];
-        src[i] = !t.valid() ? nullptr : t == m.out[0] ? &range : &c.tensor(t);
+        if (!t.valid()) {
+          src[i] = nullptr;
+        } else if (t == m.out[0]) {
+          src[i] = &range;
+        } else {
+          src[i] = &c.tensor(t);
+        }
       }
       for (std::size_t i = 0; i < n.nout; ++i) out[i] = &c.tensor(n.out[i]);
       if (!HasCandidateNoAllocation(c, n.key, std::span(src).first(n.nsrc),
@@ -1377,7 +1395,7 @@ std::optional<Match> I16ProductMatch(const MatchContext& c, NodeId anchor) {
   match.nodes.push_back(anchor);
   return match;
 }
-void I16ProductRewrite(RewriteContext& c, const Match& m, std::size_t) {
+void I16ProductRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
   const auto& p = c.original().node(m.nodes.front());
   ContextOf(c, p);
   auto params = p.Params<ir::ProductParams>();
@@ -1436,7 +1454,7 @@ std::optional<Match> Tf32ProductMatch(const MatchContext& c, NodeId anchor) {
   match.nodes.push_back(anchor);
   return match;
 }
-void Tf32ProductRewrite(RewriteContext& c, const Match& m, std::size_t) {
+void Tf32ProductRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
   const auto& p = c.original().node(m.nodes.front());
   ContextOf(c, p);
   auto params = p.Params<ir::ProductParams>();
@@ -1479,9 +1497,11 @@ std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anc
     return t.format.encoding == format::Encoding::kF32 && t.format.layout == format::Layout::kDense;
   };
   if (!f32(q) || !f32(k) || !f32(v) || !f32(y)) return std::nullopt;
-  const auto k16 = F16Operand(k), v16 = F16Operand(v);
+  const auto k16 = F16Operand(k);
+  const auto v16 = F16Operand(v);
   for (const auto& [from, to] : {std::pair{&k, &k16}, std::pair{&v, &v16}}) {
-    const std::array<const ir::TensorDesc*, 1> src{from}, out{to};
+    const std::array<const ir::TensorDesc*, 1> src{from};
+    const std::array<const ir::TensorDesc*, 1> out{to};
     if (!HasCandidateNoAllocation(c, Prim(Op::kConvert), src, out)) return std::nullopt;
   }
   // The flash kernels accumulate in F32; the primitive's default leaves the
@@ -1495,7 +1515,7 @@ std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anc
   match.nodes.push_back(anchor);
   return match;
 }
-void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t) {
+void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
   const auto& a = c.original().node(m.nodes.front());
   ContextOf(c, a);
   auto params = a.Params<ir::AttnParams>();
@@ -1522,7 +1542,8 @@ std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
   payload.format = ir::Dense(format::Encoding::kU8,
                              ir::ShapeOf({(xd.ne(0) / 32) * ir::kI16PreparedBlockBytes, xd.ne(1)}));
   payload.nb = ir::NaturalStrides(payload.format);
-  const std::array<const ir::TensorDesc*, 1> xs{&xd}, po{&payload};
+  const std::array<const ir::TensorDesc*, 1> xs{&xd};
+  const std::array<const ir::TensorDesc*, 1> po{&payload};
   if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPrepareI16), xs, po)) return std::nullopt;
   Match match;
   for (const auto reader : c.readers(x)) {
@@ -1622,7 +1643,8 @@ std::optional<Match> SharedRowsMatch(const MatchContext& c, NodeId anchor) {
            a.build == b.build && a.capability->device.needs == b.capability->device.needs &&
            a.capability->device.min_arch == b.capability->device.min_arch;
   };
-  const std::array<const ir::TensorDesc*, 1> xs{&xd}, po{&payload};
+  const std::array<const ir::TensorDesc*, 1> xs{&xd};
+  const std::array<const ir::TensorDesc*, 1> po{&payload};
   if (!HasCandidateNoAllocation(c, ir::Fused(K.prepare), xs, po)) return std::nullopt;
   if (!products(anchor)) return std::nullopt;
   Match match;
@@ -1667,7 +1689,8 @@ std::optional<Match> RmsNormPrepareFp8Match(const MatchContext& c, NodeId anchor
   const auto& norm = c.node(norm_id);
   if (norm.key != ir::Fused(FusedKind::kRmsNormMul) || norm.nsrc != 2 || norm.out[0] != y)
     return std::nullopt;
-  const TensorId x = norm.src[0], w = norm.src[1];
+  const TensorId x = norm.src[0];
+  const TensorId w = norm.src[1];
   const auto& xd = c.tensor(x);
   const auto& wd = c.tensor(w);
   if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
@@ -1689,9 +1712,9 @@ std::optional<Match> RmsNormPrepareFp8Match(const MatchContext& c, NodeId anchor
   for (const auto reader : c.readers(y)) {
     if (reader > last_reader) last_reader = reader;
     if (reader == anchor) continue;
-    const auto& rn = c.node(reader);
-    if (rn.key != ir::Fused(FusedKind::kPreparedFp8Product) || rn.nsrc != 3 || rn.src[1] != y ||
-        rn.src[2] != payload) {
+    const auto& reader_node = c.node(reader);
+    if (reader_node.key != ir::Fused(FusedKind::kPreparedFp8Product) || reader_node.nsrc != 3 ||
+        reader_node.src[1] != y || reader_node.src[2] != payload) {
       emit_norm = true;
     }
   }
@@ -1730,8 +1753,7 @@ void RmsNormPrepareFp8Rewrite(RewriteContext& c, const Match& m, std::size_t ind
   ir::NormPrepareParams params{};
   std::memcpy(&params, m.params.data(), sizeof(params));
   const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1])};
-  const auto outs =
-      c.builder().FusedBytes(FusedKind::kRmsNormPrepareFp8, source, m.params, {});
+  const auto outs = c.builder().FusedBytes(FusedKind::kRmsNormPrepareFp8, source, m.params, {});
   c.Set(prep.out[0], outs[0]);
   c.Set(norm.out[0], params.emit_norm ? outs[1] : c.Map(m.sources[0]));
 }
@@ -1762,7 +1784,8 @@ std::optional<Match> Bf16BranchMatch(const MatchContext& c, NodeId anchor) {
     d.view_offset = 0;
     return d;
   };
-  const ir::TensorDesc xb = in_bf16(x), out = in_bf16(c.tensor(branch));
+  const ir::TensorDesc xb = in_bf16(x);
+  const ir::TensorDesc out = in_bf16(c.tensor(branch));
   const std::array<const ir::TensorDesc*, 2> src{&w, &xb};
   const std::array<const ir::TensorDesc*, 1> o{&out};
   if (!HasCandidateNoAllocation(c, p.key, src, o, p.params)) return std::nullopt;
@@ -1779,7 +1802,7 @@ std::optional<Match> Bf16BranchMatch(const MatchContext& c, NodeId anchor) {
 }
 
 // The product again, from its input in BF16, into BF16.
-void Bf16BranchRewrite(RewriteContext& c, const Match& m, std::size_t) {
+void Bf16BranchRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
   const ir::Node& p = c.original().node(m.nodes.front());
   ContextOf(c, p);
   ir::Builder& b = c.builder();
@@ -1825,7 +1848,11 @@ std::optional<Match> SpatialChannelNormMatch(const MatchContext& c, NodeId ancho
   const auto mul = Next(c, scaled);
   if (!mul || c.node(*mul).key != Prim(Op::kMul)) return std::nullopt;
   const ir::Node& m = c.node(*mul);
-  const TensorId gamma = m.src[0] == scaled ? m.src[1] : m.src[1] == scaled ? m.src[0] : TensorId{};
+  const TensorId gamma = [&] {
+    if (m.src[0] == scaled) return m.src[1];
+    if (m.src[1] == scaled) return m.src[0];
+    return TensorId{};
+  }();
   // Ranks are canonical (trailing ones drop): gamma is [C] by its extents.
   if (!gamma.valid() || c.tensor(gamma).shape().ne != ir::ShapeOf({xd.ne(2)}).ne ||
       !SameShape(c.tensor(m.out[0]), c.tensor(scaled)))
@@ -1879,9 +1906,11 @@ std::optional<Match> NormMulAddMatch(const MatchContext& c, NodeId anchor) {
   if (a.key != Prim(Op::kAdd)) {
     return std::nullopt;
   }
-  const TensorId residual = a.src[0] == product   ? a.src[1]
-                            : a.src[1] == product ? a.src[0]
-                                                  : TensorId{};
+  const TensorId residual = [&] {
+    if (a.src[0] == product) return a.src[1];
+    if (a.src[1] == product) return a.src[0];
+    return TensorId{};
+  }();
   if (!residual.valid() || residual == product ||
       !SameShape(c.tensor(residual), c.tensor(product)) ||
       !SameShape(c.tensor(a.out[0]), c.tensor(product))) {
@@ -2068,7 +2097,8 @@ std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
   if (g.nsrc != 2 || !g.src[0].valid() || !g.src[1].valid() || g.src[0] == g.src[1] ||
       g.out[0] != p.src[1] || c.OnlyReader(g.out[0]) != anchor)
     return std::nullopt;
-  TensorId gate{}, up{};
+  TensorId gate{};
+  TensorId up{};
   ir::GluParams params{};
   std::vector<NodeId> prefix;
   if (g.key == Prim(Op::kGlu)) {
@@ -2092,8 +2122,8 @@ std::optional<Match> GluProductMatch(const MatchContext& c, NodeId anchor) {
         break;
       }
     }
-    if (!sig.valid() || !gate.valid() || !up.valid() ||
-        !SameShape(c.tensor(gate), c.tensor(up)) || !SameShape(c.tensor(g.out[0]), c.tensor(up)))
+    if (!sig.valid() || !gate.valid() || !up.valid() || !SameShape(c.tensor(gate), c.tensor(up)) ||
+        !SameShape(c.tensor(g.out[0]), c.tensor(up)))
       return std::nullopt;
     params = ir::GluParams{.kind = ir::GluKind::kSigmoidMul};
     prefix = {sig, glu};
@@ -2516,8 +2546,8 @@ bool OwnerNodesImplemented(const MatchContext& c, const OwnerPlan& plan, bool bo
       std::array<ir::TensorDesc, ir::kMaxSources> descs{};
       std::array<const ir::TensorDesc*, ir::kMaxSources> sources{};
       std::size_t descriptor_count = 0;
-      const auto add = [&](ir::TensorDesc desc) {
-        descs[descriptor_count] = std::move(desc);
+      const auto add = [&](const ir::TensorDesc& desc) {
+        descs[descriptor_count] = desc;
         sources[descriptor_count] = &descs[descriptor_count];
         ++descriptor_count;
       };
@@ -2611,13 +2641,18 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     // attention's parameters (each layer its own head sizes).
     const ir::Node& a0 = c.node(first->attention);
     const auto attn = a0.Params<ir::AttnParams>();
+    const auto same_attn = [](const ir::AttnParams& lhs, const ir::AttnParams& rhs) {
+      return lhs.scale == rhs.scale && lhs.softcap == rhs.softcap && lhs.max_bias == rhs.max_bias &&
+             lhs.window == rhs.window && lhs.sinks == rhs.sinks &&
+             lhs.accumulate == rhs.accumulate && lhs.sparse_any == rhs.sparse_any &&
+             lhs.reserved == rhs.reserved && lhs.n_kv_max == rhs.n_kv_max;
+    };
     if (plan->owners == 0) {
       plan->owners = n;
       plan->rows = first->query_rows;
       plan->heads = q.ne(1);
       plan->attn = attn;
-    } else if (plan->owners != n || plan->heads != q.ne(1) ||
-               std::memcmp(&plan->attn, a0.params.data(), sizeof(attn)) != 0) {
+    } else if (plan->owners != n || plan->heads != q.ne(1) || !same_attn(plan->attn, attn)) {
       return std::nullopt;
     }
     OwnerPlan::Layer layer;
@@ -2637,7 +2672,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
       if (o.query_rows != plan->rows || k.ne(0) != layer.kd || v.ne(0) != layer.vd ||
           k.ne(1) != layer.kv_heads || v.ne(1) != layer.kv_heads || k.ne(2) != mask.ne(0) ||
           v.ne(2) != mask.ne(0) ||
-          std::memcmp(&plan->attn, c.node(o.attention).params.data(), sizeof(attn)) != 0) {
+          !same_attn(plan->attn, c.node(o.attention).Params<ir::AttnParams>())) {
         return std::nullopt;
       }
       layer.k.push_back(o.k);
@@ -2723,7 +2758,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     padded = true;
   }
   using Dims = std::pair<std::uint64_t, std::uint64_t>;  // head size, KV heads
-  if (plan->kinds.size() != 0 && n > std::numeric_limits<std::size_t>::max() / plan->kinds.size())
+  if (!plan->kinds.empty() && n > std::numeric_limits<std::size_t>::max() / plan->kinds.size())
     return std::nullopt;
   const std::size_t tails_count = plan->kinds.size() * n;
   std::vector<std::vector<std::pair<Dims, int>>> tails;
@@ -3567,7 +3602,7 @@ ir::Outputs RewriteContext::Copy(const ir::Node& node) {
 std::span<const Pattern> Patterns() { return kPatterns; }
 
 const Pattern* FindPattern(std::string_view name) {
-  const auto at = std::ranges::find(kPatterns, name, &Pattern::name);
+  const auto* const at = std::ranges::find(kPatterns, name, &Pattern::name);
   return at == kPatterns.end() ? nullptr : &*at;
 }
 
@@ -3619,7 +3654,7 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
     const Pattern* pattern = nullptr;
     NodeId anchor{};
     Match match;
-    std::vector<NumericalProof> numerical{};
+    std::vector<NumericalProof> numerical;
   };
   MatchContext context(graph, view, shape, state_spans);
   std::vector<Found> found;
@@ -3746,7 +3781,7 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
                                                                                    : Op::kMatMulId)
                       : recipient.key;
             }
-            numerical.push_back(std::move(proof));
+            numerical.push_back(proof);
           }
         }
         if (!authorized) continue;
@@ -3944,14 +3979,14 @@ std::expected<Rewritten, ir::VerifyError> ApplyRoundDropping(
 std::expected<Rewritten, ir::VerifyError> ApplyPatterns(const ir::Graph& graph,
                                                         const SelectionView& view,
                                                         const StepShape* shape,
-                                                        StateSpans state_spans,
+                                                        const StateSpans& state_spans,
                                                         std::span<const NodeId> preserve) {
   return ApplyPatternTable(kPatterns, graph, view, shape, state_spans, preserve);
 }
 
 std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
     std::span<const Pattern> table, const ir::Graph& graph, const SelectionView& view,
-    const StepShape* shape, StateSpans state_spans, std::span<const NodeId> preserve) {
+    const StepShape* shape, const StateSpans& state_spans, std::span<const NodeId> preserve) {
   auto current = ApplyRoundDropping(graph, view, shape, state_spans, 0, preserve, table);
   if (!current) return current;
   // Round 2 consumes explicit arithmetic sealed and qualified by round 1;

@@ -122,7 +122,7 @@ std::vector<std::string_view> Words(std::string_view line) {
 
 std::expected<std::uint64_t, std::string> NumericalQualificationBytes(std::size_t count) {
   // One immutable object/control block and its exact-sized entries allocation.
-  constexpr std::uint64_t control = sizeof(NumericalQualifications) + 3 * 64;
+  constexpr std::uint64_t control = sizeof(NumericalQualifications) + (std::uint64_t{3} * 64);
   std::uint64_t bytes = 0;
   if (__builtin_mul_overflow(static_cast<std::uint64_t>(count),
                              static_cast<std::uint64_t>(sizeof(NumericalQualification)), &bytes) ||
@@ -400,12 +400,12 @@ std::expected<Policy, std::string> ParsePolicy(std::string_view text) {
       if (!n) return std::unexpected(n.error());
       policy.products.compact_expert_min_rows = *n;
     } else if (w.size() == 2 && w[0] == "product") {
-      const auto found =
+      const auto* const found =
           std::ranges::find_if(kProducts, [&](const auto& p) { return p.name == w[1]; });
       if (found == kProducts.end() || found->default_on) return Error("unknown product policy");
       policy.products.*(found->member) = true;
     } else if (w.size() == 2 && w[0] == "no_product") {
-      const auto found =
+      const auto* const found =
           std::ranges::find_if(kProducts, [&](const auto& p) { return p.name == w[1]; });
       if (found == kProducts.end() || !found->default_on) return Error("unknown product policy");
       policy.products.*(found->member) = false;

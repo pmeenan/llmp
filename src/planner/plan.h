@@ -67,6 +67,9 @@ struct PlanFailure {
   std::string detail;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct PlanOptions {
   // A D-092 verify's plan: every implementation row-invariant (also the
   // policy's row_invariant).
@@ -166,6 +169,7 @@ struct StepPlan {
   std::vector<ir::TensorId> invariant{};
   std::vector<std::uint32_t> prologue{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // On-demand JSON-lines diagnostics of the actual plan, in execution order.
 // Includes identities and shapes, never tensor names, constants, input values,
@@ -204,12 +208,16 @@ class PlanReportInventory {
     base::Sha256Digest identity{};
     unsigned rung = 0, expansion = 0;
   };
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // aggregate initialization.
   struct Node {
     ir::NodeId id;
     ir::OpKey key;
     std::optional<ir::ProductArithmetic> arithmetic{};
     std::uint16_t component = 0;
-    std::span<ir::TensorId> sources{}, outputs{};
+    std::span<ir::TensorId> sources{};
+    std::span<ir::TensorId> outputs{};
   };
   struct Selection {
     std::size_t implementation = 0;
@@ -226,6 +234,7 @@ class PlanReportInventory {
     bool numerical_incumbent = false;
     std::span<NumericalProof> numerical_proofs{};
   };
+  // NOLINTEND(readability-redundant-member-init)
   struct Activation {
     ir::TensorId root;
     ir::NodeId producer;
@@ -236,7 +245,8 @@ class PlanReportInventory {
   };
   base::Sha256Digest primitive_{}, graph_{}, policy_{}, registry_{};
   std::uint64_t activation_bytes_ = 0, storage_bytes_ = 0;
-  std::unique_ptr<std::byte[]> storage_;
+  // Owned raw byte buffer allocated with new (std::nothrow) std::byte[].
+  std::unique_ptr<std::byte[]> storage_;  // NOLINT(modernize-avoid-c-arrays)
   std::span<Implementation> implementations_;
   std::span<Selection> selections_;
   std::span<PatternRecord> patterns_;

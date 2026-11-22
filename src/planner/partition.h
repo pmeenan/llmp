@@ -105,6 +105,9 @@ struct OperationRate {
   double units_per_s = 0;
   bool operator==(const OperationRate&) const = default;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct DevicePerformance {
   double memory_bytes_per_s = 0;
   std::vector<OperationRate> rates{};
@@ -300,6 +303,7 @@ struct Partitioned {
   std::vector<PlacedTensor> kept{};
   Traffic traffic{};  // its collectives', as ModelTraffic counts them
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The primitive graph's per-device graphs under `assignment`; refused for
 // a fused node or a collective in it, a node of a component the

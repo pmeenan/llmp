@@ -86,7 +86,8 @@ std::expected<Fit, std::string> FitIntervals(std::span<const Interval> intervals
   // sorting those costs more than the scan, which walks every placed
   // interval below the result (measured on Qwen3.8's plans, F16).
   constexpr std::int64_t kShort = 32;
-  std::int64_t low = intervals.front().first, high = intervals.front().last;
+  std::int64_t low = intervals.front().first;
+  std::int64_t high = intervals.front().last;
   std::uint64_t steps = 0;
   bool ordered = true;
   for (const Interval& v : intervals) {
@@ -98,7 +99,7 @@ std::expected<Fit, std::string> FitIntervals(std::span<const Interval> intervals
   }
   const std::uint64_t span = static_cast<std::uint64_t>(high) - static_cast<std::uint64_t>(low);
   const auto count = static_cast<std::uint64_t>(intervals.size());
-  if (!ordered || steps > 16 * count || span > 4 * count + 1024) {
+  if (!ordered || steps > 16 * count || span > (4 * count) + 1024) {
     // The scan: every placed interval in offset order, past each whose
     // steps meet this one's, until one starts beyond the candidate's end.
     struct Placed {
@@ -128,7 +129,8 @@ std::expected<Fit, std::string> FitIntervals(std::span<const Interval> intervals
                                     static_cast<std::uint64_t>(low));
   };
   std::vector<std::vector<std::uint32_t>> starting(static_cast<std::size_t>(span) + 1);
-  std::vector<std::uint32_t> longer, met;
+  std::vector<std::uint32_t> longer;
+  std::vector<std::uint32_t> met;
   std::vector<std::uint64_t> ends;
   ends.reserve(intervals.size());
   for (std::size_t i = 0; i < intervals.size(); ++i) {
@@ -348,7 +350,7 @@ std::expected<Placement, std::string> PlaceActivations(
     return placement;
   }
   std::vector<std::size_t> order(lives.size());
-  std::iota(order.begin(), order.end(), std::size_t{0});
+  std::ranges::iota(order, std::size_t{0});
   std::ranges::stable_sort(
       order, [&](std::size_t a, std::size_t b) { return lives[a].bytes > lives[b].bytes; });
   Placement placement{.alignment = alignment};

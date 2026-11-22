@@ -38,11 +38,15 @@
 
 namespace llmp::planner {
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Placement {
   std::vector<std::pair<ir::TensorId, std::uint64_t>> offsets{};  // root, offset
   std::uint64_t extent = 0;
   std::uint64_t alignment = 256;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The bytes a root tensor spans (its strides' reach, or its parts').
 std::expected<std::uint64_t, std::string> RootBytes(const ir::TensorDesc& tensor);
@@ -81,10 +85,14 @@ struct Interval {
   std::int64_t last = 0;
   std::uint64_t bytes = 0;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Fit {
   std::vector<std::uint64_t> offsets{};
   std::uint64_t extent = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<Fit, std::string> FitIntervals(std::span<const Interval> intervals);
 
 // `alignment` is a power of two.

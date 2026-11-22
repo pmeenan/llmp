@@ -47,7 +47,7 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
                              sizeof(execution::TunedShape) + sizeof(std::string) + overhead,
                              &entries) ||
       !add(entries) || !add(facts.device_model.size() + 1) || !add(facts.device_class.size()) ||
-      !add(1 + 4 * overhead))
+      !add(1 + (4 * overhead)))
     return std::unexpected("owned device facts byte bound overflows");
   for (std::size_t i = 0; i < facts.tuned.size(); ++i) {
     const auto& tune = facts.tuned[i];
@@ -115,6 +115,9 @@ using ir::FusedKind;
 using ir::Op;
 
 bool Leaf(ir::Op op) { return op == Op::kInput || op == Op::kWeight || op == Op::kState; }
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// designated-initializer assignments below.
 struct RootIdentity {
   ir::TensorId id{};
   ir::Binding binding{};
@@ -127,6 +130,7 @@ struct RootIdentity {
   std::uint8_t segment = ir::kJoinedSegment;
   bool operator==(const RootIdentity&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 class RootCursor {
  public:
   bool Next(const ir::Graph& graph, RootIdentity& entry) {
@@ -151,9 +155,9 @@ class RootCursor {
                .format = desc.format,
                .nb = desc.nb,
                .segment = desc.segment};
-      if (!leaf)
+      if (!leaf) {
         entry.computation = computation_;
-      else if (std::holds_alternative<std::monostate>(desc.binding)) {
+      } else if (std::holds_alternative<std::monostate>(desc.binding)) {
         const auto inputs = graph.inputs();
         const auto it = std::ranges::find(inputs, id);
         entry.input = static_cast<std::uint32_t>(it - inputs.begin());
@@ -187,8 +191,10 @@ bool RootSealMatches(const ir::Graph& graph, std::span<const RootIdentity> seal)
 }
 
 bool RootSealsEqual(const ir::Graph& a, const ir::Graph& b) {
-  RootCursor left, right;
-  RootIdentity x, y;
+  RootCursor left;
+  RootCursor right;
+  RootIdentity x;
+  RootIdentity y;
   for (;;) {
     const bool has_x = left.Next(a, x);
     const bool has_y = right.Next(b, y);
@@ -284,7 +290,8 @@ bool SameLeaf(const ir::Graph& before, ir::TensorId a, const ir::Graph& after, i
       x.role != y.role || x.format != y.format || x.nb != y.nb || x.segment != y.segment)
     return false;
   if (xo == Op::kInput) {
-    const auto ai = before.inputs(), bi = after.inputs();
+    const auto ai = before.inputs();
+    const auto bi = after.inputs();
     return std::ranges::find(ai, a) - ai.begin() == std::ranges::find(bi, b) - bi.begin();
   }
   return true;
@@ -312,7 +319,8 @@ RootAlignment ForwardRootAlignments(const ir::Graph& before, const ir::Graph& af
     if (t.valid() && t.v < uses.size()) ++uses[t.v];
   std::vector<RootAlignmentFact> mapped;
   for (std::uint32_t i = 0; i < tensors.size(); ++i) {
-    const ir::TensorId old{i}, next = tensors[i];
+    const ir::TensorId old{i};
+    const ir::TensorId next = tensors[i];
     if (!next.valid() || next.v >= after.tensor_count() || uses[next.v] != 1 ||
         before.tensor(old).is_view() || after.tensor(next).is_view())
       continue;
@@ -357,7 +365,6 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
   if (key.op == Op::kFused) {
     switch (key.fused) {
       case FusedKind::kMatMulGlu:
-        return Product(s0, At(sources, 2));
       case FusedKind::kMatMulIdGlu:
       case FusedKind::kMoeExperts:
         return Product(s0, At(sources, 2));
@@ -431,7 +438,8 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
     case Op::kConv2d: {
       const auto* output = At(outputs, 0);
       if (s0 == nullptr || output == nullptr) return {};
-      std::uint64_t rows = 0, k = 0;
+      std::uint64_t rows = 0;
+      std::uint64_t k = 0;
       if (__builtin_mul_overflow(output->ne(0), output->ne(1), &rows) ||
           __builtin_mul_overflow(rows, output->ne(3), &rows) ||
           __builtin_mul_overflow(s0->ne(0), s0->ne(1), &k) ||
@@ -623,7 +631,7 @@ std::vector<std::size_t> SelectionView::ForOperands(
     bool state_span, std::span<const std::uint64_t> alignments,
     std::span<const execution::OperandBinding> bindings, bool automatic_fusion,
     const QueryInspector& inspect, bool* has_candidate, std::optional<std::size_t>* next_after,
-    std::size_t* check_implementation, bool* is_candidate, bool require_row_invariant) const {
+    const std::size_t* check_implementation, bool* is_candidate, bool require_row_invariant) const {
   const auto clear_cursor = [&] {
     if (next_after != nullptr) next_after->reset();
   };
@@ -774,7 +782,7 @@ bool SelectionView::MeasuredIncumbent(const ir::Graph& graph, const ir::Node& no
   });
   return measured;
 }
-QueryShape SelectionView::Shape(const ir::Graph& graph, const ir::Node& node, ir::OpKey key) const {
+QueryShape SelectionView::Shape(const ir::Graph& graph, const ir::Node& node, ir::OpKey key) {
   std::array<const ir::TensorDesc*, ir::kMaxSources> sources{};
   std::array<const ir::TensorDesc*, ir::kMaxOutputs> outputs{};
   for (std::size_t i = 0; i < node.nsrc; ++i) {

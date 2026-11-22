@@ -289,7 +289,7 @@ class MatchContext {
   const ir::Graph& graph_;
   RewriteSelectionView view_;
   const StepShape* shape_ = nullptr;
-  StateSpans state_spans_{};
+  StateSpans state_spans_;
   std::vector<std::vector<ir::NodeId>> readers_;  // by tensor
   std::vector<bool> external_;                    // by root tensor
   std::vector<bool> kept_;                        // by tensor: returned or kept itself
@@ -308,6 +308,9 @@ struct MatchDetail {
   virtual ~MatchDetail() = default;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Match {
   // The primitive nodes it replaces (a rewrite) or joins (a batch), in
   // node order.
@@ -326,6 +329,7 @@ struct Match {
   std::vector<ir::NodeId> numerical_sites{};
   std::vector<ir::NodeId> unqualified_sites{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Rebuilding a graph with matches replaced: the original graph's tensors
 // as the new graph has them, and per match a few tensors of its own (a
@@ -370,8 +374,8 @@ class RewriteContext {
   ir::Builder& builder_;
   std::vector<ir::TensorId>& map_;
   const SelectionView* view_ = nullptr;
-  std::vector<ir::TensorId> local_{};
-  std::map<SharedTensorKey, ir::TensorId> shared_{};
+  std::vector<ir::TensorId> local_;
+  std::map<SharedTensorKey, ir::TensorId> shared_;
 };
 
 // kComposite: the selection may take an implementation of its composite
@@ -380,6 +384,9 @@ class RewriteContext {
 // reads; it rewrites nothing itself.
 enum class PatternKind : std::uint8_t { kRewrite, kBatch, kComposite, kOption };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Pattern {
   std::string_view name{};
   std::uint16_t version = 1;
@@ -407,6 +414,7 @@ struct Pattern {
   // 1 round 0's result; round2 consumes individually sealed/qualified products.
   std::uint8_t round = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The table, in its fixed order.
 std::span<const Pattern> Patterns();
@@ -426,6 +434,9 @@ base::Sha256Digest PatternsDigest(const Policy& policy);
 // identity is spec::BoundDigest (whole actual artifact composition); model_spec
 // is the actual semantic ModelSpec digest. Zero means unavailable, independent
 // of a candidate's deliberately zero grant identities.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct NumericalObservation {
   std::uint16_t active_stage = UINT16_MAX;
   std::optional<ir::WeightRef> weight{};
@@ -484,6 +495,7 @@ struct Rewritten {
   std::vector<MissingNumericalQualification> missing_numerical{};
   std::vector<DroppedRewrite> dropped{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The enabled rewrite patterns applied over `graph` (see the header), for
 // a step of `shape` where it is given. A match whose rewrite fails is
@@ -493,13 +505,13 @@ struct Rewritten {
 std::expected<Rewritten, ir::VerifyError> ApplyPatterns(const ir::Graph& graph,
                                                         const SelectionView& view,
                                                         const StepShape* shape = nullptr,
-                                                        StateSpans state_spans = {},
+                                                        const StateSpans& state_spans = {},
                                                         std::span<const ir::NodeId> preserve = {});
 // ApplyPatterns with `table`'s rewrites in place of the built-in table's
 // (a test's own patterns).
 std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
     std::span<const Pattern> table, const ir::Graph& graph, const SelectionView& view,
-    const StepShape* shape = nullptr, StateSpans state_spans = {},
+    const StepShape* shape = nullptr, const StateSpans& state_spans = {},
     std::span<const ir::NodeId> preserve = {});
 
 // The batch a batch pattern makes at `anchor` of `graph`, where it matches
