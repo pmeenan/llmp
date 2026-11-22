@@ -90,6 +90,12 @@ std::expected<AudioInput, std::string> AudioInputOf(const spec::Stage& stage) {
     if (flag == nullptr) return std::unexpected("audio.input's transcribe_before is not a flag");
     out.transcribe_before = *flag;
   }
+  if (const spec::Param* p = c.Find("style")) {
+    const auto* name = std::get_if<std::string>(&p->value);
+    if (name == nullptr || (*name != "gemma4" && *name != "whisper"))
+      return std::unexpected("audio.input's style is not gemma4 or whisper");
+    out.mel.style = *name == "whisper" ? chat::MelStyle::kWhisper : chat::MelStyle::kGemma4;
+  }
   if (auto ok = chat::ValidateMelSpec(out.mel); !ok) return std::unexpected(ok.error());
   if (chat::MelFrames(out.mel.window, out.mel) > out.max_frames)
     return std::unexpected("audio.input's window holds more frames than its max_frames");

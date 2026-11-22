@@ -173,6 +173,89 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
   if (!composition) return Failure(err, composition.error());
   return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
 }
+
+// A Whisper checkpoint: its encoder (`--component encoder`) and decoder
+// (`--component decoder`), each imported as a component artifact, composed as a
+// two-stage speech pipeline (slice WH).
+int ImportWhisper(const std::filesystem::path& source, const std::filesystem::path& store,
+                  std::uint64_t metadata, std::string_view variant, std::FILE* out,
+                  std::FILE* err) {
+  const std::string source_text = source.string();
+  const std::string store_text = store.string();
+  const std::string mib = std::to_string(metadata >> 20U);
+  struct Part {
+    std::string_view role, component;
+    std::string id;
+  };
+  std::array<Part, 2> parts{Part{"encoder", "encoder", {}}, Part{"decoder", "decoder", {}}};
+  for (auto& part : parts) {
+    std::vector<std::string_view> args{source_text, "--store",     store_text,    "--metadata-mib",
+                                       mib,         "--component", part.component};
+    if (!variant.empty()) {
+      args.emplace_back("--variant");
+      args.push_back(variant);
+    }
+    std::unique_ptr<std::FILE, CloseFile> printed(std::tmpfile());
+    if (!printed) return Failure(err, {.rule = import::Rule::kIo, .reason = "no temporary file"});
+    if (const int code = Import(args, printed.get(), err); code != 0) return code;
+    const std::string text = ReadBack(printed.get());
+    const auto space = text.rfind(' ');
+    if (space == std::string::npos || text.size() < space + 65)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} import printed no artifact", part.role)});
+    part.id = text.substr(space + 1, 64);
+    if (!Print(out, text)) return kExitFailure;
+  }
+  std::vector<spec::Stage> stages;
+  std::vector<std::string> architectures;
+  for (const auto& part : parts) {
+    auto opened = artifact::Artifact::Open(store / part.id);
+    if (!opened || opened->id() != part.id)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} artifact does not reopen", part.role)});
+    auto model = spec::StoredSpec(*opened);
+    if (!model || model->stages.size() != 1)
+      return Failure(err,
+                     {.rule = import::Rule::kUnsupported,
+                      .reason = std::format("the {} artifact holds no one-stage spec", part.role)});
+    stages.push_back(std::move(model->stages.front()));
+    architectures.push_back(opened->model().architecture);
+  }
+  // Components in sorted role order (decoder 0, encoder 1); stages in pipeline
+  // order (encoder 0 -> artifact 1, decoder 1 -> artifact 0).
+  spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech, .stages = {}};
+  stages[0].name = "encoder";
+  stages[0].artifact = 1;
+  stages[1].name = "decoder";
+  stages[1].artifact = 0;
+  composed.stages = std::move(stages);
+  spec::Canonicalize(composed);
+  if (auto valid = spec::Validate(composed); !valid)
+    return Failure(err, {.rule = import::Rule::kUnsupported,
+                         .reason = "the whisper composition's spec: " + valid.error()});
+  if (auto graph = spec::PipelineStagesOf(composed); !graph)
+    return Failure(err, {.rule = import::Rule::kUnsupported,
+                         .reason = "the whisper composition's stages: " + graph.error()});
+  const auto& info = base::GetBuildInfo();
+  const std::string build =
+      info.commit.empty() ? "unknown" : std::string(info.commit) + (info.modified ? ".dirty" : "");
+  auto composition = import::WriteComposition({
+      .store = store,
+      .lock = nullptr,
+      .build = build,
+      .architecture = "WhisperForConditionalGeneration",
+      .components = {{.role = "decoder", .artifact = parts[1].id, .architecture = architectures[1]},
+                     {.role = "encoder",
+                      .artifact = parts[0].id,
+                      .architecture = architectures[0]}},
+      .files = {},
+      .expected = {},
+      .spec = std::move(composed),
+      .variant = std::string(variant),
+  });
+  if (!composition) return Failure(err, composition.error());
+  return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
+}
 }  // namespace
 int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
   const auto usage = [&]() {
@@ -581,6 +664,10 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     return finish(*result, *spatial_source, false, true);
   }
   if (target && (input->container == "safetensors" || input->container == "mlx")) return usage();
+  if (input->container == "safetensors" && input->architecture == "whisper") {
+    if (target || !reuse.empty()) return usage();
+    return ImportWhisper(source, store, metadata, variant, out, err);
+  }
   if (import::IsImagePipeline(*input)) {
     if (target) return usage();
     for (const auto& [role, id] : reuse) {

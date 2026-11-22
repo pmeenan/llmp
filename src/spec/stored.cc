@@ -549,7 +549,13 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
         break;
     }
   }
-  const bool needs_token = spec.pipeline != PipelineKind::kVideo;
+  // A speech encoder-decoder pipeline (Whisper, slice WH): two typed encoder
+  // stages (audio encoder + autoregressive decoder), no token stage.
+  const bool speech_enc_dec = spec.pipeline == PipelineKind::kSpeech && !out.token &&
+                              out.typed.size() == 2 &&
+                              spec.stages[out.typed[0]].role == StageRole::kEncoder &&
+                              spec.stages[out.typed[1]].role == StageRole::kEncoder;
+  const bool needs_token = spec.pipeline != PipelineKind::kVideo && !speech_enc_dec;
   if (needs_token && (!out.token || *out.token != 0))
     return Refuse(kWhere, std::format("a {} pipeline's one token stage must come first",
                                       PipelineName(spec.pipeline)));
@@ -562,8 +568,11 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
     if (s.reads.size() > 1) return Refuse(at, "a typed stage reads at most one other stage");
     PipelineEdge edge{.to = index};
     if (s.reads.empty()) {
-      if (spec.pipeline == PipelineKind::kSpeech &&
-          (t == 0 || out.edges.back().kind == PipelineEdgeKind::kTap)) {
+      if (speech_enc_dec) {
+        edge.kind = PipelineEdgeKind::kRequest;
+        edge.from = index;
+      } else if (spec.pipeline == PipelineKind::kSpeech &&
+                 (t == 0 || out.edges.back().kind == PipelineEdgeKind::kTap)) {
         // A speech pipeline's frame loop (its talker's tap into the code
         // predictor, P6a-2g): the next stage (the codec) takes the frames'
         // codes, I32 [codebooks, frames], not the predictor's logits.

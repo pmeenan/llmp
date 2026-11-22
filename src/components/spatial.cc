@@ -1210,9 +1210,11 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       inferred.push_back(shape);
       if (__builtin_add_overflow(values, *Values(shape), &values))
         return std::unexpected("spatial reference inventory overflows");
-      const std::uint64_t temp = def.spatial->temporary_values
-                                     ? def.spatial->temporary_values(*instance, source_shape)
-                                     : 0ULL;
+      const std::uint64_t temp =
+          def.spatial->temporary_values_aux
+              ? def.spatial->temporary_values_aux(*instance, source_shape, auxiliary)
+          : def.spatial->temporary_values ? def.spatial->temporary_values(*instance, source_shape)
+                                          : 0ULL;
       if (__builtin_add_overflow(values, temp, &values))
         return std::unexpected("spatial reference temporary inventory overflows");
     }

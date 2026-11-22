@@ -87,6 +87,7 @@ std::expected<std::vector<float>, std::string> Resample(std::span<const float> s
                                                         std::uint32_t from, std::uint32_t to);
 
 // The log-mel front end (a stored audio.input contract's parameters).
+enum class MelStyle : std::uint8_t { kGemma4, kWhisper };
 struct MelSpec {
   std::uint32_t rate = 16000;
   std::uint32_t bins = 128;
@@ -96,6 +97,7 @@ struct MelSpec {
   double min_hz = 0.0, max_hz = 8000.0;
   double mel_floor = 1e-3;
   std::uint64_t window = 480000;  // samples an encoder window (0: one window)
+  MelStyle style = MelStyle::kGemma4;
 };
 std::expected<void, std::string> ValidateMelSpec(const MelSpec& spec);
 

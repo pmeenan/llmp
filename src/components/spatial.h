@@ -130,6 +130,8 @@ struct SpatialOps {
   // Includes all emitted descriptors and primitive-decomposition temporaries.
   std::uint16_t max_nodes = 1;
   std::uint64_t (*temporary_values)(const Instance&, SpatialShape) = nullptr;
+  std::uint64_t (*temporary_values_aux)(const Instance&, SpatialShape,
+                                        std::optional<SpatialShape>) = nullptr;
   format::Encoding input_encoding = format::Encoding::kF32;
   format::Encoding auxiliary_encoding = format::Encoding::kF32;
   bool needs_carry = false;

@@ -46,6 +46,7 @@
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_siglip.h"
+#include "spec/mappings/whisper.h"
 #include "spec/names.h"
 #include "spec/spec.h"
 #include "spec/stage_recipe.h"
@@ -1805,7 +1806,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Dflash2GgufMapping(),     &mappings::Dflash2HfMapping(),
       &mappings::Qwen35MtpMapping(),       &mappings::Qwen3TtsCodecMapping(),
       &mappings::Qwen3TtsTalkerMapping(),  &mappings::Qwen3TtsPredictorMapping(),
-      &mappings::InklingMapping()};
+      &mappings::InklingMapping(),         &mappings::WhisperEncoderMapping(),
+      &mappings::WhisperDecoderMapping()};
   return all;
 }
 

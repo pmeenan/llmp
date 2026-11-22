@@ -623,7 +623,8 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
   auto expanded =
       ExpandStageRecipe(*mapping.stage_recipe, family, metadata_bytes, component.metadata,
                         component.tensors, component.container, &read_value);
-  if (!expanded) return Bad("cannot expand configured spatial component recipe");
+  if (!expanded)
+    return Bad("cannot expand configured spatial component recipe: " + expanded.error());
   std::vector<model::ImageTensor> tensors;
   std::vector<ComponentGroup> groups;
   tensors.reserve(expanded->tensors.size());

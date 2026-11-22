@@ -283,6 +283,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       std::span<const api::AudioSpeechRequest* const> requests,
       std::span<api::Exchange* const> exchanges) override;
 
+  std::size_t TranscriptionBatchCapacity(std::string_view model) override;
+  std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> TranscribeAudioBatch(
+      std::span<const api::AudioTranscriptionRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override;
   std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
       const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override;
 

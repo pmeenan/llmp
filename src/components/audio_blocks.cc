@@ -79,6 +79,7 @@ std::uint64_t U(const Instance& in, std::string_view name) {
 // ---------------------------------------------------------------- audio.input
 
 constexpr std::array<std::string_view, 2> kWraps{"window", "clip"};
+constexpr std::array<std::string_view, 2> kStyles{"gemma4", "whisper"};
 constexpr std::array kInputParams{
     Int("bins", 1, 4096),
     Int("rate", 1, 1 << 20),
@@ -110,9 +111,21 @@ constexpr std::array kInputParams{
     // How a clip's windows are wrapped in a prompt: each in its own
     // media_begin/media_end, or the clip's windows back to back in one.
     ParamSpec{.name = "wrap", .type = ParamType::kName, .required = false, .choices = kWraps},
+    // Log-mel front-end style: "gemma4" (default: [bins, frames, 1]) or
+    // "whisper" (Slaney power log10 norm: [frames, 1, bins]).
+    ParamSpec{.name = "style", .type = ParamType::kName, .required = false, .choices = kStyles},
 };
 std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialShape shape,
                                                     std::optional<SpatialShape> auxiliary) {
+  if (in.params.Name("style") == "whisper") {
+    if (auxiliary || !SpatialElements(shape) || shape.channels != U(in, "bins") ||
+        shape.height != 1 || shape.images != 1 || shape.width == 0 ||
+        shape.width > U(in, "max_frames"))
+      return std::unexpected(
+          "a whisper audio input is one window's log-mel features, F32 [frames, 1, bins], at most "
+          "its window's frames");
+    return shape;
+  }
   if (auxiliary || !SpatialElements(shape) || shape.width != U(in, "bins") || shape.channels != 1 ||
       shape.images != 1 || shape.height == 0 || shape.height > U(in, "max_frames"))
     return std::unexpected(

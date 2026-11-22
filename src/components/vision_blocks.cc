@@ -273,10 +273,14 @@ constexpr std::array kPositionParams{
               .type = ParamType::kName,
               .required = false,
               .choices = kPositionCorners},
+    // Allow inputs shorter than `positions` (1-axis decoder tables: slice the
+    // first width * height * images rows of the table).
+    ParamSpec{.name = "slice", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 constexpr std::array kPositionRoles{WeightRole{.name = "table", .encodings = kNormEncodings}};
 
 bool TwoAxes(const Instance& in) { return in.params.Int("axes") == 2; }
+bool SliceTable(const Instance& in) { return in.params.Flag("slice"); }
 std::uint64_t Side(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("side")); }
 bool HalfPixel(const Instance& in) { return in.params.Name("corners") == "half_pixel"; }
 // Output o's source position in a table of `side` resized to n.
@@ -367,9 +371,11 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
       return std::unexpected("a two-axis position table's geometry does not hold the value's");
     return shape;
   }
+  const auto pixels = shape.width * shape.height * shape.images;
+  const bool length_ok =
+      SliceTable(in) ? (pixels > 0 && pixels <= positions) : (pixels == positions);
   if (auxiliary || !SpatialElements(shape) ||
-      std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
-      shape.width * shape.height * shape.images != positions)
+      std::cmp_not_equal(shape.channels, in.params.Int("channels")) || !length_ok)
     return std::unexpected("a position table's geometry is not the value's");
   return shape;
 }
@@ -406,7 +412,27 @@ std::expected<SpatialValue, std::string> ResizedPositionEmit(SpatialFragment& f)
 }
 std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f) {
   if (Side(f.instance) != 0) return ResizedPositionEmit(f);
-  if (!TwoAxes(f.instance)) return EmitSpatialStream<SpatialStreamLayout::kChannelRows>(f);
+  if (!TwoAxes(f.instance) && !SliceTable(f.instance))
+    return EmitSpatialStream<SpatialStreamLayout::kChannelRows>(f);
+  if (!TwoAxes(f.instance) && SliceTable(f.instance)) {
+    auto shape = PositionShape(f.instance, f.shape, std::nullopt);
+    if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
+      return std::unexpected("a sliced position table's operands differ");
+    auto& b = f.builder;
+    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t c = shape->channels;
+    const auto table = f.weights[0];
+    const auto& fmt = b.tensor(table).format;
+    const std::uint64_t e = format::Info(fmt.encoding).element_bits / 8;
+    if (fmt.layout != format::Layout::kDense || format::Info(fmt.encoding).quantized || e == 0)
+      return std::unexpected("a sliced position table is not dense");
+    const auto view =
+        b.View(table, ir::ShapeOf({c, pixels}), {e, c * e, c * pixels * e, c * pixels * e}, 0);
+    const auto sliced = NormScale(b, b.Cont(b.Transpose(view)));  // [pixels, c]
+    const auto planes =
+        b.Reshape(sliced, ir::ShapeOf({shape->width, shape->height, c, shape->images}));
+    return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
+  }
   auto shape = PositionShape(f.instance, f.shape, std::nullopt);
   if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
     return std::unexpected("a two-axis position table's operands differ");
@@ -464,7 +490,24 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
         }
     return {};
   }
-  if (!TwoAxes(io.instance)) return RunSpatialStreamReference<>(io);
+  if (!TwoAxes(io.instance) && !SliceTable(io.instance)) return RunSpatialStreamReference<>(io);
+  if (!TwoAxes(io.instance) && SliceTable(io.instance)) {
+    auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
+    const auto table = table_of();
+    const auto elems = SpatialElements(io.shape);
+    if (!shape || !elems || io.input.size() != *elems || !io.carry.empty() || !io.auxiliary.empty())
+      return std::unexpected("a sliced position table reference's operands differ");
+    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t c = shape->channels;
+    const auto positions = static_cast<std::uint64_t>(io.instance.params.Int("positions"));
+    if (table.size() != c * positions)
+      return std::unexpected("a sliced position table reference's table differs");
+    io.output.resize(io.input.size());
+    for (std::uint64_t ch = 0; ch < c; ++ch)
+      for (std::uint64_t p = 0; p < pixels; ++p)
+        io.output[p + (pixels * ch)] = io.input[p + (pixels * ch)] + table[ch + (c * p)];
+    return {};
+  }
   auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
   const auto table = table_of();
   const auto elems = SpatialElements(io.shape);

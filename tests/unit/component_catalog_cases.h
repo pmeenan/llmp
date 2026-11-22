@@ -1375,6 +1375,38 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
 
+  codec_case("conv.sequence",
+             {P("in_channels", I(4)), P("out_channels", I(2)), P("kernel", I(3)), P("stride", I(2)),
+              P("padding", I(1)), P("bias", B(true))},
+             {{.role = "kernel", .tensor = "k"}, {.role = "bias", .tensor = "b"}}, {6, 1, 4, 1},
+             {f32("k", {3, 4, 2}), f32("b", {2})});
+  recipes.push_back({
+      .kind = "attention.cross",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("attention.cross", 1, {P("heads", I(2)), P("kv_heads", I(2))}),
+          .owner = SpatialOwner{0, {3, 1, 16, 1}},
+          .inputs = {SpatialInput{0, 0, {5, 1, 32, 1}}},
+          .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "gather.sequence",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "i32-index",
+          .ref = MakeRef("gather.sequence", 1, {}),
+          .owner = SpatialOwner{0, {4, 1, 3, 1}},
+          .inputs = {SpatialInput{0, 0, {2, 1, 1, 1}, Encoding::kI32}},
+          .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+          .tensors = {},
+          .general = true,
+          .port_values = {{1.0, 3.0}},
+      }},
+  });
+
   return recipes;
 }
 

@@ -713,7 +713,7 @@ TensorId TapProduct(D& d, TensorId tap, TensorId rows) {
   Builder& b = d.b();
   const ProductParams f32{.accumulate = Accumulate::kF32};
   const TensorDesc rt = d.t(rows);
-  if (rt.ne(3) == 1) {
+  if (rt.ne(3) == 1 && d.t(tap).format.encoding == format::Encoding::kF32) {
     const TensorId y = b.MatMul(rows, tap, f32);  // [T, OC/g, g, 1]
     if (!b.ok()) return {};
     const TensorDesc yt = d.t(y);

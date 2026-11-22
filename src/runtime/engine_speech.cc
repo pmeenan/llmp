@@ -12,11 +12,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <format>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,9 +28,12 @@
 #include <vector>
 
 #include "base/json.h"
+#include "chat/audio.h"
 #include "chat/speech_prompt.h"
+#include "execution/sampling.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/service_request.h"
+#include "tokenizer/hf.h"
 #include "tokenizer/tokenizer.h"
 
 namespace llmp::runtime {
@@ -108,12 +114,16 @@ std::expected<GenerationDefaults, std::string> ReadGeneration(std::string_view t
 
 Status EngineSpeech::Setup() {
   serves_ = false;
+  serves_transcription_ = false;
   if (auto set = EnginePipeline::Setup(); !set) return set;
   const auto refuse = [this](std::string why) -> Status {
     why_not_ = std::move(why);
     return {};  // the pipeline serves nothing on the route; its setup stands
   };
-  if (token() == nullptr) return refuse("the composition has no talker (token stage)");
+  if (token() == nullptr) {
+    if (audio_input_ && audio_input_->mel.style == chat::MelStyle::kWhisper) return SetupWhisper();
+    return refuse("the composition has no talker (token stage)");
+  }
   if (!decodes_frames())
     return refuse("the composition has no code predictor and codec after its talker");
   if (token_config_.empty()) return refuse("the talker's artifact keeps no config.json");
@@ -304,6 +314,654 @@ std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::Synthe
   auto frames = RunFrames(batch, rules_, go_on);
   if (!frames) return std::unexpected(frames.error());
   return DecodeFrames(*frames, rules_.groups, go_on);
+}
+
+// ------------------------------------------------------------------ Whisper
+
+Status EngineSpeech::SetupWhisper() {
+  const auto refuse = [this](std::string why) -> Status {
+    why_not_ = std::move(why);
+    return {};
+  };
+  if (token_config_.empty()) return refuse("the decoder artifact keeps no config.json");
+  if (decoder_tokenizer_.empty()) return refuse("the decoder artifact keeps no tokenizer.json");
+
+  WhisperControls ctrl;
+  {
+    auto doc = base::json::Parse(token_config_);
+    if (!doc || !doc->root().is_object()) return refuse("whisper config.json is not a JSON object");
+    const auto root = doc->root();
+    const auto u32 = [&](std::string_view k, std::uint32_t& into) {
+      if (const auto v = root.find(k); v && v->int64() && *v->int64() > 0)
+        into = static_cast<std::uint32_t>(*v->int64());
+    };
+    const auto i32 = [&](std::string_view k, std::int32_t& into) {
+      if (const auto v = root.find(k); v && v->int64() && *v->int64() >= 0)
+        into = static_cast<std::int32_t>(*v->int64());
+    };
+    u32("max_source_positions", ctrl.max_source_positions);
+    u32("max_target_positions", ctrl.max_target_positions);
+    u32("d_model", ctrl.d_model);
+    u32("vocab_size", ctrl.vocab_size);
+    i32("decoder_start_token_id", ctrl.decoder_start_token_id);
+    i32("eos_token_id", ctrl.eos_token_id);
+  }
+  if (!token_generation_.empty()) {
+    auto doc = base::json::Parse(token_generation_);
+    if (!doc || !doc->root().is_object())
+      return refuse("whisper generation_config.json is not a JSON object");
+    const auto root = doc->root();
+    const auto i32 = [&](std::string_view k, std::int32_t& into) {
+      if (const auto v = root.find(k); v && v->int64() && *v->int64() >= 0)
+        into = static_cast<std::int32_t>(*v->int64());
+    };
+    i32("decoder_start_token_id", ctrl.decoder_start_token_id);
+    i32("eos_token_id", ctrl.eos_token_id);
+    i32("no_timestamps_token_id", ctrl.no_timestamps_token_id);
+    i32("prev_sot_token_id", ctrl.prev_sot_token_id);
+    if (const auto tasks = root.find("task_to_id"); tasks && tasks->is_object()) {
+      if (const auto tr = tasks->find("transcribe"); tr && tr->int64() && *tr->int64() >= 0)
+        ctrl.transcribe_token_id = static_cast<std::int32_t>(*tr->int64());
+    }
+    if (const auto langs = root.find("lang_to_id"); langs && langs->is_object()) {
+      for (std::size_t i = 0; i < langs->size(); ++i) {
+        const auto k = langs->key(i);
+        const auto v = langs->member(i);
+        if (v.int64() && *v.int64() >= 0)
+          ctrl.lang_to_id.emplace(std::string(k), static_cast<std::int32_t>(*v.int64()));
+      }
+    }
+    const auto read_list = [&](std::string_view key, std::vector<std::int32_t>& into) {
+      if (const auto arr = root.find(key); arr && arr->is_array()) {
+        into.clear();
+        for (std::size_t i = 0; i < arr->size(); ++i) {
+          const auto v = arr->at(i);
+          if (v.int64() && *v.int64() >= 0) into.push_back(static_cast<std::int32_t>(*v.int64()));
+        }
+      }
+    };
+    read_list("suppress_tokens", ctrl.suppress_tokens);
+    read_list("begin_suppress_tokens", ctrl.begin_suppress_tokens);
+  }
+  auto spec = tokenizer::ReadHfTokenizer(decoder_tokenizer_);
+  if (!spec) return refuse("whisper tokenizer.json: " + spec.error().ToString());
+  // Whisper's tokenizer.json stores an empty unused slot (id 50256: "") between
+  // the GPT-2 base vocabulary and added special tokens; mark empty slots unused.
+  for (std::size_t i = 0; i < spec->tokens.size(); ++i) {
+    if (spec->tokens[i].empty()) {
+      if (i < spec->kinds.size()) spec->kinds[i] = tokenizer::TokenKind::kUnused;
+      if (i < spec->model_tokens.size()) spec->model_tokens[i] = false;
+      if (i < spec->added_tokens.size()) spec->added_tokens[i] = false;
+    }
+  }
+  auto tok = tokenizer::Tokenizer::Create(std::move(*spec));
+  if (!tok) return refuse("whisper tokenizer create: " + tok.error().ToString());
+  whisper_ = std::move(ctrl);
+  whisper_tokenizer_ = std::make_unique<tokenizer::Tokenizer>(std::move(*tok));
+  serves_transcription_ = true;
+  why_not_.clear();
+  return {};
+}
+
+namespace {
+
+std::uint32_t WhisperBucket(std::uint32_t len, std::uint32_t max_pos) {
+  constexpr std::array<std::uint32_t, 5> kBuckets{32, 64, 128, 256, 448};
+  for (const std::uint32_t b : kBuckets) {
+    if (len <= b) return std::min(b, max_pos);
+  }
+  return max_pos;
+}
+
+std::string TrimAscii(std::string_view s) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+  return std::string(s);
+}
+
+std::int32_t ArgMaxLogit(std::span<const float> logits) {
+  std::int32_t best = 0;
+  float best_v = -std::numeric_limits<float>::infinity();
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    if (logits[i] > best_v) {
+      best_v = logits[i];
+      best = static_cast<std::int32_t>(i);
+    }
+  }
+  return best;
+}
+
+api::Error CancelledError(std::string message) {
+  api::Error e;
+  e.status = 499;
+  e.type = "cancelled";
+  e.message = std::move(message);
+  e.code = "cancelled";
+  return e;
+}
+
+api::Error ServerError(std::string message) {
+  api::Error e;
+  e.status = 500;
+  e.type = "server_error";
+  e.message = std::move(message);
+  e.code = "server_error";
+  return e;
+}
+
+}  // namespace
+
+std::expected<api::AudioTranscriptionResult, api::Error> EngineSpeech::Transcribe(
+    const api::AudioTranscriptionRequest& request, const std::function<bool()>& go_on,
+    RequestMemory* memory) {
+  const std::array<const api::AudioTranscriptionRequest*, 1> batch{&request};
+  std::vector<std::function<bool()>> go_ons;
+  if (go_on) go_ons.push_back(go_on);
+  auto results = TranscribeBatch(batch, go_ons, memory);
+  if (results.empty()) return std::unexpected(ServerError("transcription returned no result"));
+  return std::move(results.front());
+}
+
+std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpeech::TranscribeBatch(
+    std::span<const api::AudioTranscriptionRequest* const> requests,
+    std::span<const std::function<bool()>> go_ons, RequestMemory* memory) {
+  std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> out;
+  out.reserve(requests.size());
+  if (requests.empty()) return out;
+  if (!serves_transcription_ || !whisper_ || !whisper_tokenizer_ || !audio_input_) {
+    const auto err =
+        Refusal(std::format("model '{}' does not serve audio transcription: {}", name(), why_not_),
+                "model", "invalid_model_type");
+    for (std::size_t r = 0; r < requests.size(); ++r) out.push_back(std::unexpected(err));
+    return out;
+  }
+  const auto& ctrl = *whisper_;
+  const auto& mel = audio_input_->mel;
+  const std::uint32_t max_frames = audio_input_->max_frames;
+  for (std::size_t r = 0; r < requests.size(); ++r)
+    out.emplace_back(api::AudioTranscriptionResult{});
+
+  const auto is_live = [&](std::size_t r) -> bool {
+    if (r < go_ons.size() && go_ons[r]) return go_ons[r]();
+    return true;
+  };
+
+  struct RequestState {
+    bool active = false;
+    std::vector<float> resampled{};
+    MemoryCharge charge{};
+    std::optional<std::int32_t> forced_lang{};
+    std::vector<std::int32_t> prompt_tokens{};
+    float temperature = 0.0F;
+    std::uint64_t seed = 0;
+    std::size_t remaining_windows = 0;
+  };
+  struct WindowDesc {
+    std::size_t req_index = 0;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+  };
+
+  std::vector<RequestState> reqs(requests.size());
+  std::vector<WindowDesc> window_descs;
+
+  // 1. Validate, decode, resample, and charge each request independently so one
+  // invalid, over-budget, or cancelled request never fails healthy peers.
+  for (std::size_t r = 0; r < requests.size(); ++r) {
+    if (!is_live(r)) {
+      out[r] = std::unexpected(CancelledError("transcription cancelled before decode"));
+      continue;
+    }
+    const auto& req = *requests[r];
+    if (req.audio == nullptr || req.audio->empty()) {
+      out[r] = std::unexpected(Refusal("the audio file is missing", "file", "invalid_media"));
+      continue;
+    }
+    std::optional<std::int32_t> forced_lang;
+    std::string normalized_lang;
+    if (req.language && !req.language->empty()) {
+      std::string key = Lower(*req.language);
+      if (!key.starts_with("<|")) key = "<|" + key + "|>";
+      const auto it = ctrl.lang_to_id.find(key);
+      if (it == ctrl.lang_to_id.end()) {
+        out[r] = std::unexpected(
+            Refusal(std::format("unsupported language '{}'", *req.language), "language"));
+        continue;
+      }
+      forced_lang = it->second;
+      normalized_lang = key.size() > 4 ? key.substr(2, key.size() - 4) : key;
+    }
+    std::vector<std::int32_t> prompt_ids;
+    if (req.prompt && !req.prompt->empty()) {
+      std::vector<tokenizer::TokenId> encoded;
+      if (auto ok = whisper_tokenizer_->Encode(*req.prompt, {}, encoded); !ok) {
+        out[r] = std::unexpected(
+            Refusal("prompt does not tokenize: " + ok.error().ToString(), "prompt"));
+        continue;
+      }
+      const std::size_t max_prompt = ctrl.max_target_positions / 2;
+      if (encoded.size() > max_prompt)
+        encoded.erase(encoded.begin(),
+                      encoded.begin() + static_cast<std::ptrdiff_t>(encoded.size() - max_prompt));
+      prompt_ids.assign(encoded.begin(), encoded.end());
+    }
+
+    const std::function<bool()> decode_cancelled = [&] { return !is_live(r); };
+    std::uint64_t inspect_bound = 0;
+    if (memory != nullptr) {
+      const std::uint64_t free_bytes =
+          memory->capacity() > memory->used() ? memory->capacity() - memory->used() : 0;
+      inspect_bound = std::max<std::uint64_t>(free_bytes / sizeof(float), 1);
+    }
+    // Inspect WAV header with no decode allocation; compressed clips bound count_only.
+    auto header = chat::InspectAudio(*req.audio, 0, 0, &decode_cancelled);
+    if (!header) {
+      if (!is_live(r)) {
+        out[r] = std::unexpected(CancelledError("transcription cancelled during decode"));
+      } else {
+        out[r] = std::unexpected(Refusal(header.error(), "file", "invalid_media"));
+      }
+      continue;
+    }
+    const std::uint64_t decoded_bytes = header->frames * sizeof(float);
+    if (memory != nullptr &&
+        (header->frames > inspect_bound || !reqs[r].charge.Add(*memory, decoded_bytes))) {
+      out[r] = std::unexpected(api::MemoryRefusal(*memory, decoded_bytes, "decoded audio"));
+      continue;
+    }
+    auto decoded = chat::DecodeAudio(*req.audio, header->frames, &decode_cancelled);
+    if (!decoded) {
+      reqs[r].charge = {};
+      if (!is_live(r)) {
+        out[r] = std::unexpected(CancelledError("transcription cancelled during decode"));
+      } else {
+        out[r] = std::unexpected(Refusal(decoded.error(), "file", "invalid_media"));
+      }
+      continue;
+    }
+    const double duration =
+        static_cast<double>(decoded->header.frames) / static_cast<double>(decoded->header.rate);
+    const std::uint64_t est_resampled_samples =
+        decoded->header.rate == mel.rate
+            ? decoded->mono.size()
+            : ((static_cast<std::uint64_t>(decoded->mono.size()) * mel.rate) +
+               decoded->header.rate - 1) /
+                  decoded->header.rate;
+    const std::uint64_t resampled_bytes = est_resampled_samples * sizeof(float);
+    if (memory != nullptr && decoded->header.rate != mel.rate &&
+        !reqs[r].charge.Add(*memory, resampled_bytes)) {
+      reqs[r].charge = {};
+      out[r] = std::unexpected(api::MemoryRefusal(*memory, resampled_bytes, "resampled audio"));
+      continue;
+    }
+    auto resampled = chat::Resample(decoded->mono, decoded->header.rate, mel.rate);
+    if (!resampled) {
+      reqs[r].charge = {};
+      out[r] = std::unexpected(Refusal(resampled.error(), "file", "invalid_media"));
+      continue;
+    }
+    // Release decoded PCM and keep only the resampled PCM charged.
+    decoded->mono.clear();
+    decoded->mono.shrink_to_fit();
+    if (memory != nullptr) {
+      reqs[r].charge = {};
+      const std::uint64_t actual_bytes =
+          static_cast<std::uint64_t>(resampled->size()) * sizeof(float);
+      if (!reqs[r].charge.Add(*memory, actual_bytes)) {
+        out[r] = std::unexpected(api::MemoryRefusal(*memory, actual_bytes, "resampled audio"));
+        continue;
+      }
+    }
+
+    const auto spans = chat::AudioWindows(resampled->size(), mel);
+    reqs[r].active = true;
+    reqs[r].resampled = std::move(*resampled);
+    reqs[r].forced_lang = forced_lang;
+    reqs[r].prompt_tokens = std::move(prompt_ids);
+    reqs[r].temperature = static_cast<float>(req.temperature);
+    reqs[r].seed = service_detail::RandomSeed();
+    reqs[r].remaining_windows = spans.size();
+    out[r]->language = std::move(normalized_lang);
+    out[r]->duration = duration;
+    for (const auto& span : spans) {
+      window_descs.push_back({.req_index = r, .start = span.start, .end = span.end});
+    }
+  }
+
+  if (window_descs.empty()) return out;
+
+  // Build suppression masks once.
+  std::vector<bool> suppress(ctrl.vocab_size, false);
+  for (const auto id : ctrl.suppress_tokens)
+    if (id >= 0 && std::cmp_less(id, ctrl.vocab_size))
+      suppress[static_cast<std::size_t>(id)] = true;
+  std::vector<bool> begin_suppress(ctrl.vocab_size, false);
+  for (const auto id : ctrl.begin_suppress_tokens)
+    if (id >= 0 && std::cmp_less(id, ctrl.vocab_size))
+      begin_suppress[static_cast<std::size_t>(id)] = true;
+
+  const auto fail_request = [&](std::size_t r, api::Error err) {
+    if (!reqs[r].active) return;
+    reqs[r].active = false;
+    reqs[r].resampled.clear();
+    reqs[r].resampled.shrink_to_fit();
+    reqs[r].charge = {};
+    out[r] = std::unexpected(std::move(err));
+  };
+
+  // 2. Stream windows in bounded chunks of at most kMaxSpatialOwners through
+  // mel -> Segment 0 encode -> Segment 1 decode -> token decode so at most
+  // kMaxSpatialOwners encoder outputs (~7.68 MB each) exist simultaneously.
+  const std::size_t max_owners = components::kMaxSpatialOwners;
+  const std::uint64_t mel_bytes_per_win =
+      static_cast<std::uint64_t>(max_frames) * mel.bins * sizeof(float);
+  const std::uint64_t enc_bytes_per_win =
+      static_cast<std::uint64_t>(ctrl.max_source_positions) * ctrl.d_model * sizeof(float);
+  std::vector<execution::SamplingCandidate> candidates;
+  std::vector<float> scratch;
+
+  for (std::size_t first = 0; first < window_descs.size(); first += max_owners) {
+    const std::size_t end = std::min(window_descs.size(), first + max_owners);
+    struct ChunkWindow {
+      std::size_t req_index = 0;
+      std::vector<float> mel_features{};
+      // Port 0: encoder output bytes (moved once, never copied per decode step);
+      // Port 1: 4-byte select_pos updated in place each step.
+      std::array<std::vector<std::byte>, 2> port_bytes{};
+      std::optional<std::int32_t> forced_lang{};
+      std::vector<std::int32_t> tokens{};
+      std::size_t prefix_len = 0;
+      bool done = false;
+    };
+    std::vector<ChunkWindow> chunk;
+    chunk.reserve(end - first);
+    MemoryCharge chunk_charge;
+
+    for (std::size_t wi = first; wi < end; ++wi) {
+      const auto& wd = window_descs[wi];
+      const std::size_t r = wd.req_index;
+      if (!reqs[r].active) continue;
+      if (!is_live(r)) {
+        fail_request(r, CancelledError("transcription cancelled during execution"));
+        continue;
+      }
+      if (memory != nullptr && !chunk_charge.Add(*memory, mel_bytes_per_win + enc_bytes_per_win)) {
+        fail_request(r, api::MemoryRefusal(*memory, mel_bytes_per_win + enc_bytes_per_win,
+                                           "whisper window buffers"));
+        continue;
+      }
+      const auto slice = std::span<const float>(reqs[r].resampled)
+                             .subspan(static_cast<std::size_t>(wd.start),
+                                      static_cast<std::size_t>(wd.end - wd.start));
+      auto feats = chat::LogMelFeatures(slice, mel);
+      if (!feats) {
+        fail_request(r, Refusal(feats.error(), "file", "invalid_media"));
+        continue;
+      }
+      ChunkWindow cw;
+      cw.req_index = r;
+      cw.mel_features = std::move(*feats);
+      cw.forced_lang = reqs[r].forced_lang;
+      chunk.push_back(std::move(cw));
+      if (reqs[r].remaining_windows > 0 && --reqs[r].remaining_windows == 0) {
+        reqs[r].resampled.clear();
+        reqs[r].resampled.shrink_to_fit();
+        reqs[r].charge = {};
+      }
+    }
+    if (chunk.empty()) continue;
+
+    const auto chunk_go_on = [&]() -> bool {
+      return std::ranges::any_of(chunk, [&](const ChunkWindow& cw) {
+        return reqs[cw.req_index].active && is_live(cw.req_index);
+      });
+    };
+
+    // Segment 0: Whisper Encoder over this chunk.
+    {
+      std::vector<PipelineOwner> owners(chunk.size());
+      for (std::size_t k = 0; k < chunk.size(); ++k) {
+        owners[k] = {
+            .rows = max_frames,
+            .staged = std::as_bytes(std::span<const float>(chunk[k].mel_features)),
+            .shape = components::SpatialShape{max_frames, 1, mel.bins, 1},
+            .segment = 0,
+        };
+      }
+      auto encoded = RunSegment(owners, chunk_go_on);
+      for (auto& cw : chunk) {
+        cw.mel_features.clear();
+        cw.mel_features.shrink_to_fit();
+      }
+      if (!encoded) {
+        for (const auto& cw : chunk) {
+          const std::size_t r = cw.req_index;
+          if (!is_live(r))
+            fail_request(r, CancelledError("transcription cancelled during encoding"));
+          else
+            fail_request(r, ServerError("whisper encoder failed: " + encoded.error()));
+        }
+        continue;
+      }
+      for (std::size_t k = 0; k < chunk.size(); ++k) {
+        const auto bytes = std::as_bytes(std::span<const float>((*encoded)[k].values));
+        chunk[k].port_bytes[0].assign(bytes.begin(), bytes.end());
+        chunk[k].port_bytes[1].resize(sizeof(std::int32_t));
+      }
+    }
+
+    const auto run_decoder_step = [&](std::span<const std::size_t> active)
+        -> std::expected<std::vector<PipelineOutput>, std::string> {
+      std::uint32_t max_len = 1;
+      for (const std::size_t idx : active)
+        max_len = std::max(max_len, static_cast<std::uint32_t>(chunk[idx].tokens.size()));
+      const std::uint32_t bucket = WhisperBucket(max_len, ctrl.max_target_positions);
+
+      const std::size_t n = active.size();
+      std::vector<std::vector<std::int32_t>> padded_tokens(n);
+      std::vector<std::array<components::SpatialInput, 2>> port_specs(n);
+      std::vector<PipelineOwner> owners(n);
+
+      for (std::size_t k = 0; k < n; ++k) {
+        auto& cw = chunk[active[k]];
+        padded_tokens[k].assign(bucket, ctrl.eos_token_id);
+        std::copy(cw.tokens.begin(), cw.tokens.end(), padded_tokens[k].begin());
+        const auto select_pos = static_cast<std::int32_t>(cw.tokens.size() - 1);
+        std::memcpy(cw.port_bytes[1].data(), &select_pos, sizeof(std::int32_t));
+        port_specs[k] = {
+            components::SpatialInput{
+                .owner = 0,
+                .slot = 0,
+                .shape = {ctrl.max_source_positions, 1, ctrl.d_model, 1},
+                .encoding = format::Encoding::kF32,
+            },
+            components::SpatialInput{
+                .owner = 0,
+                .slot = 1,
+                .shape = {1, 1, 1, 1},
+                .encoding = format::Encoding::kI32,
+            },
+        };
+        owners[k] = {
+            .rows = bucket,
+            .staged = std::as_bytes(std::span<const std::int32_t>(padded_tokens[k])),
+            .shape = components::SpatialShape{1, bucket, 1, 1},
+            .ports = port_specs[k],
+            .port_bytes = cw.port_bytes,
+            .segment = 1,
+        };
+      }
+      const auto active_go_on = [&]() -> bool {
+        return std::ranges::any_of(active, [&](std::size_t idx) {
+          const std::size_t r = chunk[idx].req_index;
+          return reqs[r].active && is_live(r);
+        });
+      };
+      return RunSegment(owners, active_go_on);
+    };
+
+    // Optional language detection for chunk windows without a forced language.
+    std::vector<std::size_t> detect_indices;
+    for (std::size_t k = 0; k < chunk.size(); ++k) {
+      const std::size_t r = chunk[k].req_index;
+      if (!reqs[r].active) continue;
+      if (!is_live(r)) {
+        fail_request(r, CancelledError("transcription cancelled before language detection"));
+        continue;
+      }
+      if (!chunk[k].forced_lang && !ctrl.lang_to_id.empty()) {
+        chunk[k].tokens = {ctrl.decoder_start_token_id};
+        detect_indices.push_back(k);
+      }
+    }
+    if (!detect_indices.empty()) {
+      auto det = run_decoder_step(detect_indices);
+      if (!det) {
+        for (const std::size_t k : detect_indices) {
+          const std::size_t r = chunk[k].req_index;
+          if (!is_live(r))
+            fail_request(r, CancelledError("transcription cancelled during language detection"));
+          else
+            fail_request(r, ServerError("whisper decoder failed: " + det.error()));
+        }
+      } else {
+        for (std::size_t i = 0; i < detect_indices.size(); ++i) {
+          auto& cw = chunk[detect_indices[i]];
+          const auto& logits = (*det)[i].values;
+          std::int32_t best_lang = ctrl.lang_to_id.begin()->second;
+          std::string best_code;
+          float best_score = -std::numeric_limits<float>::infinity();
+          for (const auto& [tag, id] : ctrl.lang_to_id) {
+            if (id >= 0 && std::cmp_less(id, logits.size()) &&
+                logits[static_cast<std::size_t>(id)] > best_score) {
+              best_score = logits[static_cast<std::size_t>(id)];
+              best_lang = id;
+              best_code = tag;
+            }
+          }
+          cw.forced_lang = best_lang;
+          if (reqs[cw.req_index].active && out[cw.req_index]->language.empty() &&
+              best_code.size() > 4) {
+            out[cw.req_index]->language = best_code.substr(2, best_code.size() - 4);
+          }
+        }
+      }
+    }
+
+    // Initialize full decoder prefix for every live window in this chunk.
+    for (auto& cw : chunk) {
+      const std::size_t r = cw.req_index;
+      if (!reqs[r].active) {
+        cw.done = true;
+        continue;
+      }
+      cw.tokens.clear();
+      if (!reqs[r].prompt_tokens.empty()) {
+        cw.tokens.push_back(ctrl.prev_sot_token_id);
+        cw.tokens.insert(cw.tokens.end(), reqs[r].prompt_tokens.begin(),
+                         reqs[r].prompt_tokens.end());
+      }
+      cw.tokens.push_back(ctrl.decoder_start_token_id);
+      if (cw.forced_lang) cw.tokens.push_back(*cw.forced_lang);
+      cw.tokens.push_back(ctrl.transcribe_token_id);
+      cw.tokens.push_back(ctrl.no_timestamps_token_id);
+      cw.prefix_len = cw.tokens.size();
+    }
+
+    // Autoregressive decoding loop for this chunk.
+    for (;;) {
+      std::vector<std::size_t> active;
+      for (std::size_t k = 0; k < chunk.size(); ++k) {
+        if (chunk[k].done) continue;
+        const std::size_t r = chunk[k].req_index;
+        if (!reqs[r].active) {
+          chunk[k].done = true;
+          continue;
+        }
+        if (!is_live(r)) {
+          fail_request(r, CancelledError("transcription cancelled during decoding"));
+          chunk[k].done = true;
+          continue;
+        }
+        active.push_back(k);
+      }
+      if (active.empty()) break;
+
+      auto step = run_decoder_step(active);
+      if (!step) {
+        for (const std::size_t k : active) {
+          const std::size_t r = chunk[k].req_index;
+          if (!is_live(r))
+            fail_request(r, CancelledError("transcription cancelled during decoding"));
+          else
+            fail_request(r, ServerError("whisper decoder failed: " + step.error()));
+          chunk[k].done = true;
+        }
+        break;
+      }
+
+      for (std::size_t i = 0; i < active.size(); ++i) {
+        auto& cw = chunk[active[i]];
+        const std::size_t r = cw.req_index;
+        const auto& raw = (*step)[i].values;
+        if (raw.size() < ctrl.vocab_size) {
+          fail_request(r, ServerError("whisper decoder logits shorter than vocab_size"));
+          cw.done = true;
+          continue;
+        }
+        scratch.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(ctrl.vocab_size));
+        const bool is_first = cw.tokens.size() == cw.prefix_len;
+        for (std::size_t id = 0; id < ctrl.vocab_size; ++id) {
+          if (suppress[id] || (is_first && begin_suppress[id]) ||
+              static_cast<std::int32_t>(id) > ctrl.no_timestamps_token_id) {
+            scratch[id] = -std::numeric_limits<float>::infinity();
+          }
+        }
+        std::int32_t next = 0;
+        if (reqs[r].temperature > 0.0F) {
+          execution::SamplingParams sp{.temperature = reqs[r].temperature};
+          const auto key =
+              execution::SamplingKey(reqs[r].seed, 0, static_cast<std::uint64_t>(cw.tokens.size()));
+          auto drawn = execution::Sample(scratch, sp, key, candidates);
+          next = drawn ? *drawn : ArgMaxLogit(scratch);
+        } else {
+          next = ArgMaxLogit(scratch);
+        }
+        if (next == ctrl.eos_token_id) {
+          cw.done = true;
+        } else {
+          cw.tokens.push_back(next);
+          if (cw.tokens.size() >= ctrl.max_target_positions) cw.done = true;
+        }
+      }
+    }
+
+    // Decode tokens for finished windows in this chunk into each request's text.
+    for (const auto& cw : chunk) {
+      const std::size_t r = cw.req_index;
+      if (!reqs[r].active) continue;
+      std::vector<tokenizer::TokenId> gen;
+      for (std::size_t i = cw.prefix_len; i < cw.tokens.size(); ++i) {
+        const auto id = static_cast<tokenizer::TokenId>(cw.tokens[i]);
+        if (id >= 0 && id < static_cast<tokenizer::TokenId>(ctrl.eos_token_id)) gen.push_back(id);
+      }
+      std::string piece;
+      if (!gen.empty()) {
+        std::string decoded;
+        if (auto ok = whisper_tokenizer_->Decode(gen, {}, decoded); !ok) {
+          fail_request(r, ServerError("whisper token decode failed: " + ok.error().ToString()));
+          continue;
+        }
+        piece = TrimAscii(decoded);
+      }
+      if (!piece.empty()) {
+        if (!out[r]->text.empty()) out[r]->text.push_back(' ');
+        out[r]->text.append(piece);
+      }
+    }
+  }
+
+  return out;
 }
 
 }  // namespace llmp::runtime

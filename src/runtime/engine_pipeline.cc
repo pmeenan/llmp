@@ -699,6 +699,9 @@ Status EnginePipeline::SetupOnce() {
   token_config_ = std::move(parts->token_config);
   token_generation_ = std::move(parts->token_generation);
   codec_config_ = std::move(parts->codec_config);
+  decoder_tokenizer_ = std::move(parts->decoder_tokenizer);
+  decoder_tokenizer_config_ = std::move(parts->decoder_tokenizer_config);
+  audio_input_ = std::move(parts->audio_input);
   if (token_) {
     // Every request's branch is cleared after its token work: nothing is
     // a conversation to checkpoint.
@@ -1653,6 +1656,24 @@ std::expected<std::vector<std::vector<float>>, std::string> EnginePipeline::Deco
   ++frame_counters_.decodes;
   frame_counters_.decode_seconds +=
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  return out;
+}
+
+std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunSegment(
+    std::span<const PipelineOwner> owners, const std::function<bool()>& go_on) {
+  if (!bound_ || !typed_) return Error("pipeline is not bound");
+  if (owners.empty() || owners.size() > components::kMaxSpatialOwners)
+    return Error("a typed segment batch takes 1 to kMaxSpatialOwners owners");
+  if (node_.InRequest(paged().stream())) return Error("a segment run opens its own request leases");
+  typed_->ClearCapacityRefusal();
+  if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
+  results_->assign(owners.size(), {});
+  std::string digest;
+  typed_->ClearCapacityRefusal();
+  if (auto ran = typed_->Run(digest, go_on); !ran) return Error(ran.error());
+  if (results_->size() != owners.size()) return Error("the segment returned another batch size");
+  std::vector<PipelineOutput> out = std::move(*results_);
+  results_->clear();
   return out;
 }
 

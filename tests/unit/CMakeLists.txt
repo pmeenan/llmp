@@ -625,6 +625,13 @@ if(LLMP_CUDA)
                                                           llmp_chat llmp_test_golden)
   llmp_gpu_gtest(qwen3_tts_speech_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Whisper-large-v3-turbo end to end on /v1/audio/transcriptions (slice WH).
+  add_executable(whisper_gpu_test whisper_gpu_test.cc)
+  target_include_directories(whisper_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(whisper_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                 llmp_test_golden)
+  llmp_gpu_gtest(whisper_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
   target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
@@ -1415,6 +1422,11 @@ llmp_gtest(composition_test TEST_PREFIX unit.
 add_executable(audio_pipeline_test audio_pipeline_test.cc)
 target_link_libraries(audio_pipeline_test PRIVATE llmp_test_audio)
 llmp_gtest(audio_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(whisper_test whisper_test.cc)
+target_link_libraries(whisper_test PRIVATE llmp_chat llmp_components llmp_import
+                                           llmp_reference_kernels llmp_spec)
+llmp_gtest(whisper_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(image_pipeline_test image_pipeline_test.cc)
 target_link_libraries(image_pipeline_test PRIVATE llmp_model)

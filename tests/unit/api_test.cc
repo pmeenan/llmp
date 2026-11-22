@@ -3387,6 +3387,26 @@ class FakeBackend final : public api::Backend {
     return res;
   }
 
+  std::size_t TranscriptionBatchCapacity(std::string_view model) override {
+    (void)model;
+    return transcription_capacity.load();
+  }
+  std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> TranscribeAudioBatch(
+      std::span<const api::AudioTranscriptionRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override {
+    {
+      const std::scoped_lock lock(batch_mutex);
+      transcription_batches.push_back(requests.size());
+    }
+    transcribe_entered.store(true);
+    while (hold_transcribe.load() && !release_transcribe.load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return api::Backend::TranscribeAudioBatch(requests, exchanges);
+  }
+  std::atomic<std::size_t> transcription_capacity{1};
+  std::atomic<bool> hold_transcribe{false}, release_transcribe{false}, transcribe_entered{false};
+  std::vector<std::size_t> transcription_batches;
+
   std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
       const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override {
     (void)exchange;
@@ -7499,6 +7519,40 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
   EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(0), {"end"}).float64().value(), 30.0, 0.01);
   EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(1), {"start"}).float64().value(), 30.0, 0.01);
   EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(1), {"end"}).float64().value(), 35.0, 0.01);
+}
+
+TEST_F(ServerTest, AudioTranscriptionsBatchConcurrentRequests) {
+  backend_.transcription_capacity.store(4);
+  backend_.hold_transcribe.store(true);
+
+  std::vector<float> samples_1s(16000, 0.05f);
+  auto wav_1s = llmp::base::EncodeWavPcm16(samples_1s, 16000, 1);
+  ASSERT_TRUE(wav_1s.has_value());
+  const std::string body = std::format(
+      R"({{"model":"whisper","file":"data:audio/wav;base64,{}","response_format":"json"}})",
+      api::Base64Encode(*wav_1s));
+
+  std::string raw_a, raw_b, raw_c;
+  std::thread t_a([&] { raw_a = Exchange(PostPath("/v1/audio/transcriptions", body)); });
+  while (!backend_.transcribe_entered.load())
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  std::thread t_b([&] { raw_b = Exchange(PostPath("/v1/audio/transcriptions", body)); });
+  std::thread t_c([&] { raw_c = Exchange(PostPath("/v1/audio/transcriptions", body)); });
+  // Wait briefly so t_b and t_c queue behind the in-flight first batch.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  backend_.release_transcribe.store(true);
+  t_a.join();
+  t_b.join();
+  t_c.join();
+
+  EXPECT_THAT(raw_a, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(raw_b, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(raw_c, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 3U);
+  const std::scoped_lock lock(backend_.batch_mutex);
+  ASSERT_GE(backend_.transcription_batches.size(), 2U);
+  EXPECT_EQ(backend_.transcription_batches[0], 1U);
+  EXPECT_EQ(backend_.transcription_batches[1], 2U);
 }
 
 TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {

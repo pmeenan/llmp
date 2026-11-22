@@ -73,6 +73,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
         models.back().embedding = true;
         models.back().context = emb->max_input_tokens();
       }
+      models.back().transcription = speech != nullptr && speech->serves_transcription();
     }
   }
   return models;
@@ -1637,18 +1638,104 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   return out;
 }
 
+std::size_t NodeBackend::TranscriptionBatchCapacity(std::string_view model) {
+  auto* speech = dynamic_cast<EngineSpeech*>(server_.Find(model));
+  return speech != nullptr && speech->serves_transcription() ? components::kMaxSpatialOwners : 1;
+}
+
+std::vector<std::expected<api::AudioTranscriptionResult, api::Error>>
+NodeBackend::TranscribeAudioBatch(std::span<const api::AudioTranscriptionRequest* const> requests,
+                                  std::span<api::Exchange* const> exchanges) {
+  std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> out(
+      requests.size(), std::unexpected(Failure(500, "transcription did not run", "server_error")));
+  if (requests.empty()) return out;
+  server_.TouchActivity();
+  auto* model = server_.Find(requests.front()->model);
+  auto* speech = dynamic_cast<EngineSpeech*>(model);
+  if (speech != nullptr && speech->serves_transcription()) {
+    std::uint64_t swap_bytes = 0;
+    if (server_.resident() != model) {
+      swap_bytes = model->weight_read_bytes();
+      if (auto* resident = server_.resident(); resident != nullptr && resident->llm())
+        swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
+    }
+    std::vector<std::size_t> live;
+    live.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      if (exchanges[i]->Admit(
+              {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = {}})) {
+        live.push_back(i);
+      } else {
+        out[i] = std::unexpected(Failure(499, "transcription cancelled at admission", "cancelled"));
+      }
+    }
+    const auto drop_cancelled = [&](std::string_view when) {
+      std::erase_if(live, [&](std::size_t i) {
+        if (base::Pulse() && exchanges[i]->Continue()) return false;
+        out[i] = std::unexpected(
+            Failure(499, std::format("transcription cancelled {}", when), "cancelled"));
+        return true;
+      });
+    };
+    if (live.empty()) return out;
+    if (server_.resident() != model) {
+      for (const auto i : live) (void)exchanges[i]->Next(Phase::kSwap, swap_bytes);
+      drop_cancelled("before model swap");
+      if (live.empty()) return out;
+    }
+    if (auto refused = ActivateFor(*model, "the transcription model"); refused) {
+      for (const auto i : live) out[i] = std::unexpected(*refused);
+      return out;
+    }
+    for (const auto i : live) (void)exchanges[i]->Next(Phase::kPrefill, 1);
+    drop_cancelled("after model swap");
+    if (live.empty()) return out;
+
+    std::vector<const api::AudioTranscriptionRequest*> batch_reqs;
+    std::vector<std::function<bool()>> go_ons;
+    batch_reqs.reserve(live.size());
+    go_ons.reserve(live.size());
+    for (const auto i : live) {
+      batch_reqs.push_back(requests[i]);
+      go_ons.push_back([ex = exchanges[i]] { return base::Pulse() && ex->Continue(); });
+    }
+    auto res = speech->TranscribeBatch(batch_reqs, go_ons, memory_.get());
+    std::optional<api::Error> hung;
+    if (server_.node().TakeHangCancelled())
+      hung = RecoverFromHang(*model, std::format("{}'s transcription request", model->name()));
+    for (std::size_t k = 0; k < live.size(); ++k) {
+      const std::size_t i = live[k];
+      if (!res[k] && hung && exchanges[i]->Continue()) {
+        out[i] = std::unexpected(*hung);
+      } else {
+        out[i] = std::move(res[k]);
+      }
+    }
+    server_.TouchActivity();
+    return out;
+  }
+  for (std::size_t i = 0; i < requests.size(); ++i)
+    out[i] = TranscribeAudio(*requests[i], *exchanges[i]);
+  return out;
+}
+
 std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::TranscribeAudio(
     const api::AudioTranscriptionRequest& request, api::Exchange& exchange) {
-  (void)exchange;
   server_.TouchActivity();
-  if (server_.Find(request.model) == nullptr) {
+  auto* model = server_.Find(request.model);
+  if (model == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+  }
+  if (auto* speech = dynamic_cast<EngineSpeech*>(model);
+      speech != nullptr && speech->serves_transcription()) {
+    const std::array<const api::AudioTranscriptionRequest*, 1> reqs{&request};
+    const std::array<api::Exchange*, 1> exs{&exchange};
+    return std::move(TranscribeAudioBatch(reqs, exs).front());
   }
   // An audio LLM (P4) transcribes as a chat completion: the clip, then the
   // instruction, in one user turn, its answer the transcript. The clip is
   // decoded, resampled and split as a chat clip is (the `llmp.audio`
   // report, in the result's `llmp`).
-  auto* model = server_.Find(request.model);
   const auto* vision = dynamic_cast<const VisionLlm*>(model);
   if (vision == nullptr || vision->audio() == nullptr)
     return std::unexpected(

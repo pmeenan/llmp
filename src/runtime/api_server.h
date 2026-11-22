@@ -508,6 +508,16 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::size_t TranscriptionBatchCapacity(std::string_view /*model*/) { return 1; }
+  virtual std::vector<std::expected<AudioTranscriptionResult, Error>> TranscribeAudioBatch(
+      std::span<const AudioTranscriptionRequest* const> requests,
+      std::span<Exchange* const> exchanges) {
+    std::vector<std::expected<AudioTranscriptionResult, Error>> out;
+    out.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i)
+      out.push_back(TranscribeAudio(*requests[i], *exchanges[i]));
+    return out;
+  }
   virtual std::expected<AudioTranscriptionResult, Error> TranscribeAudio(
       const AudioTranscriptionRequest& request, Exchange& exchange) {
     (void)request;

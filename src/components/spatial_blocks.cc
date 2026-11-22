@@ -425,6 +425,139 @@ std::uint64_t AttentionTemporaries(const Instance& in, SpatialShape shape) {
 }
 const SpatialOps kAttention{AttentionShape, AttentionEmit, AttentionReference, 24,
                             AttentionTemporaries};
+
+// ------------------------------------------------------------ attention.cross
+
+constexpr std::array kCrossAttentionParams{
+    ParamSpec{.name = "heads",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 65536,
+              .fallback = 1},
+    ParamSpec{.name = "kv_heads",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
+              .fallback = 0},
+    ParamSpec{.name = "scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0e6,
+              .fallback = 0.0},
+};
+std::expected<SpatialShape, std::string> CrossAttentionShape(const Instance& in, SpatialShape q,
+                                                             std::optional<SpatialShape> kv_opt) {
+  if (!Count(q) || !kv_opt || !Count(*kv_opt) || q.images != 1 || kv_opt->images != 1)
+    return std::unexpected("cross attention requires Q and KV spatial operands");
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  const auto kv = KvHeads(in);
+  if (heads % kv != 0 || q.channels % heads != 0)
+    return std::unexpected("cross attention channels are not divisible by heads");
+  const auto dim = q.channels / heads;
+  if (kv_opt->channels != 2 * kv * dim)
+    return std::unexpected("cross attention KV channels must be 2 * kv_heads * head_dim");
+  const auto nq = q.width * q.height;
+  const auto nk = kv_opt->width * kv_opt->height;
+  if (!SpatialElements({nk, nq, heads, 1}))
+    return std::unexpected("cross attention score matrix exceeds spatial bounds");
+  return q;
+}
+std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) {
+  auto shape = CrossAttentionShape(f.instance, f.shape,
+                                   f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!shape || !f.weights.empty() || !f.auxiliary || f.carry)
+    return std::unexpected("cross attention operands differ");
+  auto& b = f.builder;
+  const auto nq = shape->width * shape->height;
+  const auto nk = f.auxiliary->shape.width * f.auxiliary->shape.height;
+  const auto channels = shape->channels;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto dim = channels / heads;
+  const auto kv = KvHeads(f.instance);
+  const auto kv_channels = kv * dim;
+
+  const auto q_src = b.Reshape(b.Cont(f.input), ir::ShapeOf({nq, channels}));
+  const std::array<std::uint64_t, 4> q_strides{4, nq * 4, nq * dim * 4, nq * channels * 4};
+  const auto q = b.Cont(b.Transpose(b.View(q_src, ir::ShapeOf({nq, dim, heads}), q_strides, 0)));
+
+  const auto kv_src = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({nk, 2 * kv_channels}));
+  const std::array<std::uint64_t, 4> kv_strides{4, nk * 4, nk * dim * 4, nk * 2 * kv_channels * 4};
+  const auto kv_plane = ir::ShapeOf({nk, dim, kv});
+  const auto k = b.Cont(b.Transpose(b.View(kv_src, kv_plane, kv_strides, 0)));
+  const auto v = b.Transpose(b.View(kv_src, kv_plane, kv_strides, nk * kv_channels * 4));
+
+  const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
+  const auto result = b.Attention(q, k, v, ir::TensorId{}, {}, params);
+  const auto channels_rows = b.Reshape(result, ir::ShapeOf({channels, nq}));
+  return SpatialValue{
+      b.Cont(b.Transpose(channels_rows), ir::ShapeOf({shape->width, shape->height, channels, 1})),
+      *shape};
+}
+std::expected<void, std::string> CrossAttentionReference(SpatialRefIO& io) {
+  auto shape = CrossAttentionShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto in_elems = Count(io.shape);
+  const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::nullopt;
+  if (!shape || !in_elems || !aux_elems || io.input.size() != *in_elems ||
+      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.carry.empty())
+    return std::unexpected("cross attention reference operands differ");
+  const auto nq = shape->width * shape->height;
+  const auto nk = io.auxiliary_shape->width * io.auxiliary_shape->height;
+  const auto channels = shape->channels;
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto dim = channels / heads;
+  const auto kv = KvHeads(io.instance);
+  const auto kv_channels = kv * dim;
+  const double scale = AttentionScale(io.instance, dim);
+  std::vector<double> out(static_cast<std::size_t>(nq * channels));
+  std::vector<double> row(static_cast<std::size_t>(nk));
+  for (std::uint64_t head = 0; head < heads; ++head) {
+    const std::uint64_t kv_head = head / (heads / kv);
+    for (std::uint64_t qi = 0; qi < nq; ++qi) {
+      for (std::uint64_t ki = 0; ki < nk; ++ki) {
+        double dot = 0.0;
+        for (std::uint64_t d = 0; d < dim; ++d)
+          dot += io.input[qi + (nq * ((head * dim) + d))] *
+                 io.auxiliary[ki + (nk * ((kv_head * dim) + d))];
+        row[ki] = dot * scale;
+      }
+      const double max_v = *std::ranges::max_element(row);
+      double sum = 0.0;
+      for (auto& val : row) {
+        val = std::exp(val - max_v);
+        sum += val;
+      }
+      for (std::uint64_t d = 0; d < dim; ++d) {
+        double acc = 0.0;
+        for (std::uint64_t ki = 0; ki < nk; ++ki)
+          acc += (row[ki] / sum) * io.auxiliary[ki + (nk * (kv_channels + (kv_head * dim) + d))];
+        out[qi + (nq * ((head * dim) + d))] = acc;
+      }
+    }
+  }
+  io.output = std::move(out);
+  return {};
+}
+std::uint64_t CrossAttentionTemporaries(const Instance& in, SpatialShape q,
+                                        std::optional<SpatialShape> kv_opt) {
+  if (!kv_opt) return 0;
+  const auto nq = q.width * q.height;
+  const auto nk = kv_opt->width * kv_opt->height;
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  if (nk != 0 && nq > std::numeric_limits<std::uint64_t>::max() / nk / heads)
+    return std::numeric_limits<std::uint64_t>::max();
+  return nk * nq * heads;
+}
+const SpatialOps kCrossAttention{
+    .infer_shape = CrossAttentionShape,
+    .emit = CrossAttentionEmit,
+    .reference = CrossAttentionReference,
+    .max_nodes = 24,
+    .temporary_values_aux = CrossAttentionTemporaries,
+};
 std::expected<SpatialShape, std::string> ProjectionSpatialShape(
     const Instance& instance, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
@@ -507,6 +640,21 @@ const ComponentDef& AttentionSpatial() {
                                 .numerical = kNumericalSites,
                                 .shapes = NoRoles,
                                 .spatial = &kAttention};
+  return def;
+}
+const ComponentDef& AttentionCross() {
+  static constexpr std::array kF32Activations{format::Encoding::kF32};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "attention.f16_operands",
+                    .change = ir::NumericalChange::kF16AttentionOperands,
+                    .anchors = numerics::kAttentionAnchors,
+                    .encodings = kF32Activations},
+  };
+  static const ComponentDef def{.kind = "attention.cross",
+                                .params = kCrossAttentionParams,
+                                .numerical = kNumericalSites,
+                                .shapes = NoRoles,
+                                .spatial = &kCrossAttention};
   return def;
 }
 }  // namespace llmp::components::defs

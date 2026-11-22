@@ -16,7 +16,8 @@ add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc image_spatial.
                              mappings/qwen_image.cc mappings/qwen_image_vae.cc
                              mappings/ming_transformer.cc mappings/vision_siglip.cc mappings/audio_conformer.cc
                              mappings/qwen3_tts_codec.cc mappings/qwen3_tts.cc
-                             mappings/qwen3_tts_predictor.cc mappings/inkling.cc)
+                             mappings/qwen3_tts_predictor.cc mappings/inkling.cc
+                             mappings/whisper.cc)
 target_include_directories(llmp_spec PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_spec PUBLIC llmp_format llmp_base PRIVATE llmp_artifact llmp_model
                                                                     llmp_warnings)

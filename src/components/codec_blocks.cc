@@ -714,7 +714,172 @@ std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
 // then reshapes, repeats, the sum and its cont.
 const SpatialOps kMask{MaskShape, MaskEmit, MaskReference, 32};
 
+// -------------------------------------------------------------------- conv.1d
+
+constexpr std::array kConv1dParams{Int("in_channels", 1, 65536),
+                                   Int("out_channels", 1, 65536),
+                                   Int("kernel", 1, 64),
+                                   OptionalInt("stride", 1, 64, 1),
+                                   OptionalInt("padding", 0, 64, 0),
+                                   OptionalInt("dilation", 1, 64, 1),
+                                   OptionalInt("groups", 1, 65536, 1),
+                                   OptionalFlag("bias")};
+bool Conv1dGeometry(const Instance& in) {
+  const auto ic = U(in, "in_channels");
+  const auto oc = U(in, "out_channels");
+  const auto g = U(in, "groups");
+  return g > 0 && ic % g == 0 && oc % g == 0;
+}
+std::expected<std::vector<RoleShape>, std::string> Conv1dRoles(const Instance& in) {
+  if (in.site != Site::kLayer || !Conv1dGeometry(in))
+    return std::unexpected("conv.1d requires a layer and channels divisible by groups");
+  std::vector roles{
+      Role(0, {U(in, "kernel"), U(in, "in_channels") / U(in, "groups"), U(in, "out_channels")})};
+  if (in.params.Flag("bias")) roles.push_back(Role(1, {U(in, "out_channels")}));
+  return roles;
+}
+std::expected<SpatialShape, std::string> Conv1dShape(const Instance& in, SpatialShape s,
+                                                     std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !Sequence(s, U(in, "in_channels")) || !Conv1dGeometry(in))
+    return std::unexpected("conv.1d reads a sequence [T, 1, in_channels]");
+  const auto k = U(in, "kernel");
+  const auto stride = U(in, "stride");
+  const auto pad = U(in, "padding");
+  const auto dilation = U(in, "dilation");
+  const auto eff_k = ((k - 1) * dilation) + 1;
+  if (s.width + (2 * pad) < eff_k)
+    return std::unexpected("conv.1d input is shorter than its effective kernel");
+  const auto out_t = ((s.width + (2 * pad) - eff_k) / stride) + 1;
+  const auto oc = U(in, "out_channels");
+  if (!SpatialElements({out_t, 1, oc, 1}))
+    return std::unexpected("conv.1d output exceeds spatial bounds");
+  return SpatialShape{out_t, 1, oc, 1};
+}
+std::expected<SpatialValue, std::string> Conv1dEmit(SpatialFragment& f) {
+  auto out = Conv1dShape(f.instance, f.shape, std::nullopt);
+  const bool bias = f.instance.params.Flag("bias");
+  if (!out || f.weights.size() != 2 || !f.weights[0].valid() || f.weights[1].valid() != bias ||
+      f.auxiliary || f.carry)
+    return std::unexpected("conv.1d operands differ");
+  auto& b = f.builder;
+  const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({f.shape.width, f.shape.channels, 1}));
+  const auto y = b.Conv1d(f.weights[0], x, bias ? F32(b, f.weights[1]) : ir::TensorId{},
+                          {.stride = static_cast<std::uint32_t>(U(f.instance, "stride")),
+                           .padding = static_cast<std::uint32_t>(U(f.instance, "padding")),
+                           .dilation = static_cast<std::uint32_t>(U(f.instance, "dilation")),
+                           .groups = static_cast<std::uint32_t>(U(f.instance, "groups"))});
+  return SpatialValue{b.Reshape(y, ir::ShapeOf({out->width, 1, out->channels, 1})), *out};
+}
+std::expected<void, std::string> Conv1dReference(SpatialRefIO& io) {
+  auto out = Conv1dShape(io.instance, io.shape, io.auxiliary_shape);
+  auto w = RoleWeights(io);
+  const bool has_bias = io.instance.params.Flag("bias");
+  if (!out || !w || w->size() != 2 || SpatialElements(io.shape) != io.input.size() ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("conv.1d reference operands differ");
+  const auto t = io.shape.width;
+  const auto t_out = out->width;
+  const auto k = U(io.instance, "kernel");
+  const auto stride = U(io.instance, "stride");
+  const auto pad = U(io.instance, "padding");
+  const auto d = U(io.instance, "dilation");
+  const auto g = U(io.instance, "groups");
+  const auto ic = io.shape.channels;
+  const auto oc = out->channels;
+  const auto icg = ic / g;
+  const auto ocg = oc / g;
+  const auto& kernel = (*w)[0];
+  const auto& bias = (*w)[1];
+  if (kernel.size() != k * icg * oc || bias.size() != (has_bias ? oc : 0))
+    return std::unexpected("conv.1d reference weights differ");
+  io.output.assign(t_out * oc, 0.0);
+  for (std::uint64_t o = 0; o < oc; ++o) {
+    const std::uint64_t first = (o / ocg) * icg;
+    for (std::uint64_t p = 0; p < t_out; ++p) {
+      double sum = has_bias ? bias[o] : 0.0;
+      for (std::uint64_t c = 0; c < icg; ++c)
+        for (std::uint64_t j = 0; j < k; ++j) {
+          const auto at =
+              static_cast<std::int64_t>((p * stride) + (j * d)) - static_cast<std::int64_t>(pad);
+          if (at >= 0 && std::cmp_less(at, t))
+            sum += io.input[static_cast<std::uint64_t>(at) + (t * (first + c))] *
+                   kernel[j + (k * (c + (icg * o)))];
+        }
+      io.output[p + (t_out * o)] = sum;
+    }
+  }
+  return {};
+}
+constexpr std::uint16_t kConv1dNodes = 8;
+
+// ------------------------------------------------------------ gather.sequence
+
+std::expected<SpatialShape, std::string> GatherSeqShape(const Instance& /*in*/, SpatialShape s,
+                                                        std::optional<SpatialShape> auxiliary) {
+  if (!Sequence(s, 0) || !auxiliary || !SpatialElements(*auxiliary) || auxiliary->height != 1 ||
+      auxiliary->channels != 1 || auxiliary->images != 1 || auxiliary->width == 0)
+    return std::unexpected("gather.sequence reads a sequence [T, 1, C] and I32 indices [N, 1, 1]");
+  return SpatialShape{auxiliary->width, 1, s.channels, 1};
+}
+std::expected<SpatialValue, std::string> GatherSeqEmit(SpatialFragment& f) {
+  auto out = GatherSeqShape(f.instance, f.shape,
+                            f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty() || !f.auxiliary || f.carry)
+    return std::unexpected("gather.sequence operands differ");
+  auto& b = f.builder;
+  const auto t = f.shape.width;
+  const auto c = f.shape.channels;
+  const auto n = out->width;
+  // [t, 1, c, 1] -> [t, c] -> transpose [c, t] -> GetRows([c, t], ids [n]) -> [c, n]
+  // -> transpose [n, c] -> [n, 1, c, 1].
+  const auto ct = b.Cont(b.Transpose(b.Reshape(b.Cont(f.input), ir::ShapeOf({t, c}))));
+  const auto ids = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({n}));
+  const auto gathered = b.GetRows(ct, ids);
+  return SpatialValue{b.Reshape(b.Cont(b.Transpose(gathered)), ir::ShapeOf({n, 1, c, 1})), *out};
+}
+std::expected<void, std::string> GatherSeqReference(SpatialRefIO& io) {
+  auto out = GatherSeqShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || SpatialElements(io.shape) != io.input.size() || !io.weights.empty() ||
+      io.auxiliary.size() != out->width || !io.carry.empty())
+    return std::unexpected("gather.sequence reference operands differ");
+  const auto t = io.shape.width;
+  const auto c = io.shape.channels;
+  const auto n = out->width;
+  io.output.assign(n * c, 0.0);
+  for (std::uint64_t i = 0; i < n; ++i) {
+    const auto idx = static_cast<std::int64_t>(io.auxiliary[i]);
+    if (idx < 0 || std::cmp_greater_equal(idx, t))
+      return std::unexpected("gather.sequence index out of bounds");
+    for (std::uint64_t ch = 0; ch < c; ++ch)
+      io.output[i + (n * ch)] = io.input[static_cast<std::uint64_t>(idx) + (t * ch)];
+  }
+  return {};
+}
+const SpatialOps kGatherSeq{.infer_shape = GatherSeqShape,
+                            .emit = GatherSeqEmit,
+                            .reference = GatherSeqReference,
+                            .max_nodes = 10,
+                            .auxiliary_encoding = format::Encoding::kI32};
+
 }  // namespace
+
+const ComponentDef& Conv1d() {
+  static const SpatialOps ops{.infer_shape = Conv1dShape,
+                              .emit = Conv1dEmit,
+                              .reference = Conv1dReference,
+                              .max_nodes = kConv1dNodes};
+  static const ComponentDef def{.kind = "conv.sequence",
+                                .params = kConv1dParams,
+                                .roles = kConvRoles,
+                                .shapes = Conv1dRoles,
+                                .spatial = &ops};
+  return def;
+}
+const ComponentDef& GatherSequence() {
+  static const ComponentDef def{
+      .kind = "gather.sequence", .shapes = NoRoles, .spatial = &kGatherSeq};
+  return def;
+}
 
 const ComponentDef& LookupCodebook() {
   static const ComponentDef def{.kind = "lookup.codebook",

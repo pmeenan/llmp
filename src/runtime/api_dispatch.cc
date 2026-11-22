@@ -421,25 +421,68 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   if (pending.audio_transcription) {
-    Stream stream(*this, pending, wake_fd, on_wake, started);
-    auto result = backend_.TranscribeAudio(*pending.audio_transcription, stream);
-    int status = 200;
-    std::string content_type;
-    std::string body;
-    if (result) {
-      auto [type, payload] =
-          FormatAudioTranscriptionResponse(*pending.audio_transcription, *result);
-      content_type = std::move(type);
-      body = std::move(payload);
-    } else {
-      status = result.error().status;
-      content_type = server_detail::kJson;
-      body = ErrorJson(result.error());
+    std::deque<Pending> peers;
+    const auto capacity = backend_.TranscriptionBatchCapacity(pending.audio_transcription->model);
+    std::vector<std::optional<std::string>> peer_recovered;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+        if (at->audio_transcription &&
+            at->audio_transcription->model == pending.audio_transcription->model &&
+            !at->channel->gone) {
+          at->channel->queued = false;
+          running_.push_back(at->channel);
+          at->started = Clock::now();
+          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+          peers.push_back(std::move(*at));
+          at = queue_.erase(at);
+        } else {
+          ++at;
+        }
+      }
     }
-    Respond(pending, status, content_type, std::move(body));
-    Log(std::format("request {}: {} {} (transcription), {} characters, {:.3f} s", channel.id,
-                    pending.audio_transcription->model, status, result ? result->text.size() : 0,
-                    Seconds(Clock::now() - started)));
+    for (auto& one : peer_recovered) Recovered(one);
+    std::vector<Pending*> members{&pending};
+    for (auto& peer : peers) members.push_back(&peer);
+    std::deque<Stream> streams;
+    std::vector<const AudioTranscriptionRequest*> requests;
+    std::vector<Exchange*> exchanges;
+    std::vector<Clock::time_point> starts;
+    for (auto* member : members) {
+      if (!member->audio_transcription) continue;
+      starts.push_back(member->started.value_or(started));
+      streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      requests.push_back(&*member->audio_transcription);
+      exchanges.push_back(&streams.back());
+    }
+    auto results = backend_.TranscribeAudioBatch(requests, exchanges);
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      auto& member = *members[i];
+      if (!member.audio_transcription) continue;
+      auto result =
+          i < results.size()
+              ? std::move(results[i])
+              : std::expected<AudioTranscriptionResult, Error>(
+                    std::unexpected(server_detail::Refusal(
+                        500, "the transcription batch returned no result", "server_error")));
+      int status = 200;
+      std::string content_type;
+      std::string body;
+      if (result) {
+        auto [type, payload] =
+            FormatAudioTranscriptionResponse(*member.audio_transcription, *result);
+        content_type = std::move(type);
+        body = std::move(payload);
+      } else {
+        status = result.error().status;
+        content_type = server_detail::kJson;
+        body = ErrorJson(result.error());
+      }
+      Respond(member, status, content_type, std::move(body));
+      Log(std::format("request {}: {} {} (transcription, a batch of {}), {} characters, {:.3f} s",
+                      member.channel->id, member.audio_transcription->model, status, members.size(),
+                      result ? result->text.size() : 0, Seconds(Clock::now() - starts[i])));
+    }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;

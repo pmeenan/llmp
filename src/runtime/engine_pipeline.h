@@ -57,10 +57,12 @@
 #include "execution/sampling.h"
 #include "planner/policy.h"
 #include "runtime/api.h"
+#include "runtime/audio_input.h"
 #include "runtime/decision_record.h"
 #include "runtime/serving.h"
 #include "runtime/voice.h"
 #include "spec/stored.h"
+#include "tokenizer/tokenizer.h"
 
 namespace llmp::runtime {
 
@@ -340,6 +342,10 @@ struct EnginePipelineParts {
   // A speech composition's codec artifact's kept config.json (empty when it
   // keeps none): its waveform's rate (EngineSpeech).
   std::string codec_config{};
+  // A Whisper encoder-decoder speech composition's kept tokenizer files and
+  // encoder audio.input contract (slice WH; EngineSpeech).
+  std::string decoder_tokenizer{}, decoder_tokenizer_config{};
+  std::optional<AudioInput> audio_input{};
 };
 // NOLINTEND(readability-redundant-member-init)
 using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
@@ -474,8 +480,14 @@ class EnginePipeline : public Served {
   void set_frame_hook(FrameHook hook) { frame_hook_ = std::move(hook); }
 
  protected:
+  // Runs one typed segment (owners[].segment) over a batch of 1..kMaxSpatialOwners
+  // owners, installing/reusing its geometry and returning each owner's output.
+  std::expected<std::vector<PipelineOutput>, std::string> RunSegment(
+      std::span<const PipelineOwner> owners, const std::function<bool()>& go_on = {});
   std::function<void(std::string_view)> log_;
   std::string token_config_, token_generation_, codec_config_;  // EnginePipelineParts'
+  std::string decoder_tokenizer_, decoder_tokenizer_config_;
+  std::optional<AudioInput> audio_input_;
 
  private:
   Status SetupOnce();
@@ -599,6 +611,8 @@ class EngineSpeech final : public EnginePipeline {
   // Whether the route is served (the talker's controls read and a codec
   // after its frame loop); `why_not` names what is missing otherwise.
   bool serves() const { return serves_; }
+  // Whether /v1/audio/transcriptions is served (Whisper encoder-decoder, WH).
+  bool serves_transcription() const { return serves_transcription_; }
   const std::string& why_not() const { return why_not_; }
   // The model's speakers (lowercase), the request's `voice`.
   std::vector<std::string> speakers() const;
@@ -611,14 +625,41 @@ class EngineSpeech final : public EnginePipeline {
   // `go_on` is checked between units (a cancel).
   std::expected<std::vector<std::vector<float>>, std::string> Synthesize(
       std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on = {});
+  // Whisper transcription over a batch of /v1/audio/transcriptions requests
+  // (slice WH): batched encoder + autoregressive decoder over 30 s windows,
+  // with per-request error/cancel isolation and RequestMemory accounting.
+  std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> TranscribeBatch(
+      std::span<const api::AudioTranscriptionRequest* const> requests,
+      std::span<const std::function<bool()>> go_ons = {}, RequestMemory* memory = nullptr);
+  std::expected<api::AudioTranscriptionResult, api::Error> Transcribe(
+      const api::AudioTranscriptionRequest& request, const std::function<bool()>& go_on = {},
+      RequestMemory* memory = nullptr);
   const FrameRules& rules() const { return rules_; }
   const FrameChoice& defaults() const { return defaults_; }
 
  private:
+  struct WhisperControls {
+    std::int32_t decoder_start_token_id = 50258;
+    std::int32_t eos_token_id = 50257;
+    std::int32_t no_timestamps_token_id = 50364;
+    std::int32_t prev_sot_token_id = 50362;
+    std::int32_t transcribe_token_id = 50360;
+    std::uint32_t max_source_positions = 1500;
+    std::uint32_t max_target_positions = 448;
+    std::uint32_t d_model = 1280;
+    std::uint32_t vocab_size = 51866;
+    std::map<std::string, std::int32_t, std::less<>> lang_to_id{};
+    std::vector<std::int32_t> suppress_tokens{};
+    std::vector<std::int32_t> begin_suppress_tokens{};
+  };
+  Status SetupWhisper();
   VoiceCache voices_;
   bool serves_ = false;
+  bool serves_transcription_ = false;
   std::string why_not_ = "the model is not set up";
   std::optional<chat::Qwen3TtsControls> controls_;
+  std::optional<WhisperControls> whisper_;
+  std::unique_ptr<tokenizer::Tokenizer> whisper_tokenizer_;
   FrameRules rules_{};
   FrameChoice defaults_{};
   execution::SamplingParams stated_code0_{}, stated_codes_{};

@@ -80,8 +80,9 @@ std::expected<std::uint32_t, std::string> InitialRows(const spec::PipelineEdge& 
     if (values > UINT32_MAX) return Error("a codec's first geometry exceeds a typed owner's rows");
     return static_cast<std::uint32_t>(values);
   }
-  // An audio input's first geometry: one whole window's features (P4).
+  // An audio input's first geometry: one whole window's features (P4 / WH).
   if (auto audio = AudioInputOf(first.stages.front())) {
+    if (audio->mel.style == chat::MelStyle::kWhisper) return audio->max_frames;
     const std::uint64_t values = std::uint64_t{audio->mel.bins} * audio->max_frames;
     if (values > UINT32_MAX) return Error("an audio input's window exceeds a typed owner's rows");
     return static_cast<std::uint32_t>(values);
@@ -143,6 +144,25 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
     // ignored, on a pipeline without one.
     if (!entry.encoders.empty() && !admission->token_component)
       return Error("a composition without a token stage takes no encoder");
+    if (!admission->token_component && admission->stages.kind == spec::PipelineKind::kSpeech &&
+        !admission->typed.empty()) {
+      // A Whisper encoder-decoder speech composition (slice WH): its encoder's
+      // audio.input contract and its decoder artifact's config, generation
+      // controls and tokenizer metadata.
+      if (auto audio = AudioInputOf(admission->typed.front().stages.front()))
+        parts.audio_input = std::move(*audio);
+      for (std::size_t k = 0; k < composition->components().size(); ++k) {
+        if (composition->components()[k].role != "decoder") continue;
+        const auto& dec = *artifacts[k];
+        for (const auto& [name, into] : std::array<std::pair<std::string_view, std::string*>, 4>{
+                 {{"config.json", &parts.token_config},
+                  {"generation_config.json", &parts.token_generation},
+                  {"tokenizer.json", &parts.decoder_tokenizer},
+                  {"tokenizer_config.json", &parts.decoder_tokenizer_config}}})
+          if (auto read = ReadKept(dec, name, "the decoder", *into); !read)
+            return Error(read.error());
+      }
+    }
     if (admission->token_component) {
       // The LLM its component artifact serves, as an alias of that
       // artifact with this entry's overrides would be.
@@ -371,10 +391,12 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
             image && image->align != 0)
           shape = components::SpatialShape{image->width, image->height,
                                            source->stages.front().stages.front().stream.width, 1};
-        // An audio input's first geometry is its planes [bins, frames, 1]
-        // (P4); every window of fewer frames is its own owner shape.
+        // An audio input's first geometry is its planes [bins, frames, 1] (P4)
+        // or [frames, 1, bins] for Whisper (WH).
         if (auto audio = AudioInputOf(source->stages.front().stages.front()))
-          shape = components::SpatialShape{audio->mel.bins, audio->max_frames, 1, 1};
+          shape = audio->mel.style == chat::MelStyle::kWhisper
+                      ? components::SpatialShape{audio->max_frames, 1, audio->mel.bins, 1}
+                      : components::SpatialShape{audio->mel.bins, audio->max_frames, 1, 1};
         // A codec's [codebooks, frames] (P6a-1).
         if (auto codes = components::SpatialStageCodesInput(source->stages.front()))
           shape = components::SpatialShape{codes->codebooks, kCodecFrames, 1, 1};
