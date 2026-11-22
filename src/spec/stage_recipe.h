@@ -36,6 +36,9 @@ struct RecipeSpatialOperand {
   format::Encoding encoding = format::Encoding::kF32;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct RecipeParam {
   std::string_view name{};
   RecipeValue value{};
@@ -145,6 +148,7 @@ struct StageRecipe {
   // If exports are empty, this describes the final component output.
   std::span<const RecipeSpatialShape> expected_outputs{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct RecipeExpansion {
   Stage stage;

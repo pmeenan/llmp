@@ -422,7 +422,8 @@ constexpr Mapping kMapping{
 // split, the experts unscaled, the n-gram hash's constants in the metadata;
 // no rule of a role the form lacks (kGgufAbsent), of another part or unbound.
 struct RoleRef {
-  std::string_view slot{}, role{};
+  std::string_view slot;
+  std::string_view role;
 };
 constexpr std::array kGgufAbsent{RoleRef{"attention", "indexer_qk"}, RoleRef{"moe", "gate_scale"},
                                  RoleRef{"moe", "up_scale"}, RoleRef{"moe", "down_scale"}};

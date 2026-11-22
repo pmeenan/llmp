@@ -19,12 +19,12 @@
 
 namespace llmp::spec {
 
-std::optional<std::uint64_t> Env::Index(std::string_view) const { return std::nullopt; }
-std::expected<std::optional<TensorDims>, std::string> Env::Tensor(std::string_view) const {
+std::optional<std::uint64_t> Env::Index(std::string_view /*name*/) const { return std::nullopt; }
+std::expected<std::optional<TensorDims>, std::string> Env::Tensor(std::string_view /*name*/) const {
   return std::optional<TensorDims>();
 }
-bool Env::Fold(std::string_view) const { return false; }
-std::optional<char> Env::LayerType(std::uint64_t) const { return std::nullopt; }
+bool Env::Fold(std::string_view /*name*/) const { return false; }
+std::optional<char> Env::LayerType(std::uint64_t /*layer*/) const { return std::nullopt; }
 
 Datum View(const ParamValue& value) {
   return std::visit(
@@ -124,9 +124,18 @@ bool Same(const Value& a, const Value& b) {
     return y && *x == *y;
   }
   if (const auto* x = Flag(a)) return Flag(b) && *x == *Flag(b);
-  if (const auto x = Text(a)) return Text(b) && *x == *Text(b);
-  if (const auto x = Ints(a)) return Ints(b) && std::ranges::equal(*x, *Ints(b));
-  if (const auto x = Reals(a)) return Reals(b) && std::ranges::equal(*x, *Reals(b));
+  if (const auto x = Text(a)) {
+    const auto y = Text(b);
+    return y && *x == *y;
+  }
+  if (const auto x = Ints(a)) {
+    const auto y = Ints(b);
+    return y && std::ranges::equal(*x, *y);
+  }
+  if (const auto x = Reals(a)) {
+    const auto y = Reals(b);
+    return y && std::ranges::equal(*x, *y);
+  }
   return false;
 }
 
@@ -368,7 +377,7 @@ class Evaluator {
         const auto layer = env_.Index("layer");
         const auto layers = env_.Index("layers");
         if (bound == nullptr || !layer || !layers || *bound < 0 ||
-            static_cast<std::uint64_t>(*bound) > *layers)
+            std::cmp_greater(*bound, *layers))
           return Bad("a layer bound that is not an integer within the layers");
         const auto type = env_.LayerType(*layer);
         if (!type) return Bad("a layer's type the environment does not know");
@@ -564,8 +573,11 @@ class Evaluator {
       if (*x % *y != 0) return Bad("ratio is not an integer");
       return Value(*x / *y);
     }
-    const double n = *Number(a);
-    const double d = *Number(b);
+    const auto n_opt = Number(a);
+    const auto d_opt = Number(b);
+    if (!n_opt || !d_opt) return Bad("not a number");
+    const double n = *n_opt;
+    const double d = *d_opt;
     if (!product && d == 0.0) return Bad("division by zero");
     const double q = product ? n * d : n / d;
     if (!std::isfinite(q) || std::floor(q) != q ||
@@ -635,7 +647,9 @@ std::expected<void, std::string> VisitExpr(
 std::expected<void, std::string> CheckExpr(const Expr& expr) {
   return VisitExpr(expr, [](const Expr& e) -> std::expected<void, std::string> {
     const auto arity = ArityOf(e.kind);
-    const bool l = e.left != nullptr, r = e.right != nullptr, a = e.alternate != nullptr;
+    const bool l = e.left != nullptr;
+    const bool r = e.right != nullptr;
+    const bool a = e.alternate != nullptr;
     switch (arity) {
       case Arity::kLeaf:
         if (l || r || a) return Bad("literal recipe expression has child pointers");
@@ -667,16 +681,17 @@ std::expected<void, std::string> CheckExpr(const Expr& expr) {
 
 bool ReadsEnvironment(const Expr& expr) {
   bool reads = false;
-  (void)VisitExpr(expr, [&](const Expr& e) -> std::expected<void, std::string> {
-    reads = reads || e.kind == ExprKind::kValue || e.kind == ExprKind::kIndex ||
-            e.kind == ExprKind::kTemplate || e.kind == ExprKind::kTensorPresent ||
-            e.kind == ExprKind::kTensorRank || e.kind == ExprKind::kTensorDim ||
-            e.kind == ExprKind::kFold || e.kind == ExprKind::kPerLayer ||
-            e.kind == ExprKind::kLastOfType ||
-            ((e.kind == ExprKind::kElement || e.kind == ExprKind::kElementReverse) &&
-             !e.index_name.empty());
-    return {};
-  });
+  [[maybe_unused]] const auto visited =
+      VisitExpr(expr, [&](const Expr& e) -> std::expected<void, std::string> {
+        reads = reads || e.kind == ExprKind::kValue || e.kind == ExprKind::kIndex ||
+                e.kind == ExprKind::kTemplate || e.kind == ExprKind::kTensorPresent ||
+                e.kind == ExprKind::kTensorRank || e.kind == ExprKind::kTensorDim ||
+                e.kind == ExprKind::kFold || e.kind == ExprKind::kPerLayer ||
+                e.kind == ExprKind::kLastOfType ||
+                ((e.kind == ExprKind::kElement || e.kind == ExprKind::kElementReverse) &&
+                 !e.index_name.empty());
+        return {};
+      });
   return reads;
 }
 

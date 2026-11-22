@@ -8,6 +8,9 @@ namespace llmp::spec {
 // Stored stage topology. Value zero is an owner's input; component i produces
 // value i+1. Complete backward edges are copied into the compiled graph's
 // source-owned plan parameters.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct GraphLink {
   std::uint16_t input = 0;
   std::optional<std::uint16_t> auxiliary{};
@@ -21,5 +24,6 @@ struct GraphLink {
   std::optional<std::uint16_t> carry_port{};
   bool operator==(const GraphLink&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 }  // namespace llmp::spec
 #endif  // LLMP_SPEC_GRAPH_LINKS_H_

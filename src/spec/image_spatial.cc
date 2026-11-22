@@ -29,16 +29,16 @@ const model::ImageTensor& TextGlobalOf(std::span<const model::ImageTensor> tenso
 }
 std::expected<std::uint64_t, std::string> TextBound(const model::ImageTextProfile& p,
                                                     std::uint64_t tensors) {
-  const auto components = std::uint64_t{p.layers} * 2 + 2;
+  const auto components = (std::uint64_t{p.layers} * 2) + 2;
   if (!p.layers || components > kMaxComponents || tensors > 4096 ||
-      std::uint64_t{p.layers} * kTextTensors + 1 > tensors)
+      (std::uint64_t{p.layers} * kTextTensors) + 1 > tensors)
     return std::unexpected("text mapping exceeds component/source representation");
-  return 4096 * components + 1024 * tensors + 65536;
+  return (4096 * components) + (1024 * tensors) + 65536;
 }
 }  // namespace
 
 std::expected<std::uint64_t, std::string> ImageTextSpecBound(const model::ImageTextProfile& p) {
-  return TextBound(p, std::uint64_t{p.layers} * kTextTensors +
+  return TextBound(p, (std::uint64_t{p.layers} * kTextTensors) +
                           static_cast<std::size_t>(model::TextGlobal::kCount));
 }
 std::expected<std::uint64_t, std::string> ImageTextSpecBound(
@@ -65,7 +65,7 @@ std::expected<SpatialComposition, std::string> ImageTextSpec(
   // Every required source is validated before any generated component
   // copies: the list's roles in order, their encodings and shapes.
   const auto required = model::TextEncoderTensors(p, {});
-  if (required.size() != std::uint64_t{p.layers} * kTextTensors + 1 ||
+  if (required.size() != (std::uint64_t{p.layers} * kTextTensors) + 1 ||
       tensors.size() != required.size())
     return std::unexpected("text source role inventory differs");
   for (std::size_t i = 0; i < required.size(); ++i)

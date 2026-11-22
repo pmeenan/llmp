@@ -99,7 +99,6 @@ std::optional<format::PartRole> PartByName(std::string_view name) {
 using names::Digit;
 using names::IsKind;
 using names::IsName;
-using names::Lower;
 
 // A tensor name: printable ASCII without space, '"' or '\\'.
 bool IsTensor(std::string_view s) {
@@ -114,7 +113,7 @@ bool Finite(double v) { return std::isfinite(v); }
 
 // A real a spec may hold: finite and not -0, which compares equal to 0 but
 // writes "-0", so one spec would have two encodings and two digests.
-bool IsReal(double v) { return Finite(v) && !(v == 0.0 && std::signbit(v)); }
+bool IsReal(double v) { return Finite(v) && (v != 0.0 || !std::signbit(v)); }
 
 // std::to_chars' shortest round-trip form.
 std::string RealText(double v) {
@@ -125,7 +124,7 @@ std::string RealText(double v) {
 
 // A real's text: it parses whole, IsReal holds and it is RealText's form.
 std::optional<double> ParseReal(std::string_view s) {
-  if (s.empty() || !(Digit(s.front()) || s.front() == '-')) {
+  if (s.empty() || (!Digit(s.front()) && s.front() != '-')) {
     return std::nullopt;
   }
   double v = 0.0;
@@ -466,12 +465,17 @@ Status Keys(json::Value v, std::string_view where, std::initializer_list<std::st
   return {};
 }
 
-json::Value Member(json::Value v, std::string_view key) { return *v.find(key); }
+json::Value Member(json::Value v, std::string_view key) {
+  if (const auto m = v.find(key)) {
+    return *m;
+  }
+  return v;
+}
 
 std::expected<std::uint64_t, std::string> Unsigned(json::Value v, std::string_view where,
                                                    std::uint64_t most) {
   const std::optional<std::int64_t> i = v.integer();
-  if (!v.is_integer() || !i || *i < 0 || static_cast<std::uint64_t>(*i) > most) {
+  if (!v.is_integer() || !i || *i < 0 || std::cmp_greater(*i, most)) {
     return Refuse(where, std::format("not an integer from 0 to {}", most));
   }
   return static_cast<std::uint64_t>(*i);
@@ -551,11 +555,14 @@ std::expected<ParamValue, std::string> ReadValue(json::Value v, const std::strin
   }
 }
 
+// NOLINTBEGIN(bugprone-macro-parentheses)
+// `var` is a variable identifier in a declaration.
 #define LLMP_SPEC_TRY(var, expr)                    \
   auto var = (expr);                                \
-  if (!var) {                                       \
+  if (!(var)) {                                     \
     return std::unexpected(std::move(var).error()); \
   }
+// NOLINTEND(bugprone-macro-parentheses)
 
 std::expected<ComponentRef, std::string> ReadComponent(json::Value v, const std::string& where) {
   if (auto k = Keys(v, where, {"kind", "params", "version", "weights"}); !k) {
@@ -858,7 +865,7 @@ std::expected<Stage, std::string> ReadStage(json::Value v, const std::string& wh
     if (!r) {
       return Refuse(hd + ".softcap", "not a finite real in its shortest round-trip form");
     }
-    s.heads.softcap = *r;
+    s.heads.softcap = r;
   }
   LLMP_SPEC_TRY(mtp, Array(Member(heads, "mtp"), hd + ".mtp", kMaxNamed));
   for (std::size_t i = 0; i < mtp->size(); ++i) {
@@ -1056,7 +1063,7 @@ Status CheckStage(const ModelSpec& spec, const Stage& s, const std::string& wher
       return Refuse(at, "layers not ascending or past the stage's");
     }
   }
-  if (s.heads.softcap && !(Finite(*s.heads.softcap) && *s.heads.softcap > 0.0)) {
+  if (s.heads.softcap && (!Finite(*s.heads.softcap) || *s.heads.softcap <= 0.0)) {
     return Refuse(where + ".heads.softcap", "not a finite value above zero");
   }
   if (components > kMaxComponents) {
@@ -1201,7 +1208,7 @@ const Param* ComponentRef::Find(std::string_view name) const {
 std::span<const FoldInfo> Folds() { return kFolds; }
 
 const FoldInfo* FindFold(std::string_view name) {
-  const auto found = std::ranges::find(kFolds, name, &FoldInfo::name);
+  const auto* const found = std::ranges::find(kFolds, name, &FoldInfo::name);
   return found == kFolds.end() ? nullptr : &*found;
 }
 
@@ -1264,7 +1271,8 @@ std::expected<ModelSpec, std::string> BindStageScalars(const ModelSpec& spec,
     }
   auto bound = spec;
   for (auto& stage : bound.stages) {
-    std::size_t id = 0, binding_at = 0;
+    std::size_t id = 0;
+    std::size_t binding_at = 0;
     for (auto& layer : stage.layers)
       for (auto& component : layer.components) {
         ++id;

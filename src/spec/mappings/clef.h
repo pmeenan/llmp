@@ -38,7 +38,7 @@ struct ClefHeadFacts {
   // or llama.cpp's GGUF conversion (decision.*, dec.blk.*, token_types.*).
   enum class Naming : std::uint8_t { kTorch, kGguf } naming = Naming::kTorch;
   // The backbone's output-head tensor the lexical rows read, and its stage.
-  std::string lexical_tensor{};
+  std::string lexical_tensor;
   std::string backbone_stage = "backbone";
 };
 

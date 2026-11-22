@@ -25,7 +25,10 @@
 
 namespace llmp::spec::mappings {
 
-// A tensor's GGUF and transformers spellings (empty: the container has none).
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers. A tensor's GGUF and transformers spellings (empty: the container has
+// none).
 struct TensorName {
   std::string_view gguf{};
   std::string_view hf{};
@@ -235,6 +238,7 @@ struct TrellisMatrix {
   TensorName name{};
   std::string_view slot{}, role{};
 };
+// NOLINTEND(readability-redundant-member-init)
 // The names a table of trellis-quantized matrices binds: each matrix's
 // parts, in kTrellisParts' order, then its older marker spelling.
 template <std::size_t N>

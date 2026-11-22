@@ -9,9 +9,7 @@
 // (A_*). Not a header: no include guard.
 
 // ------------------------------------------------------------ the input
-std::vector<std::int64_t> Utf8(std::string_view text) {
-  return std::vector<std::int64_t>(text.begin(), text.end());
-}
+std::vector<std::int64_t> Utf8(std::string_view text) { return {text.begin(), text.end()}; }
 const RecipeValue kBeginText{.literal = Utf8("<|audio>")};
 const RecipeValue kEndText{.literal = Utf8("<audio|>")};
 // The model card's ASR prompt (google/gemma-4-E4B-it README, "Audio";

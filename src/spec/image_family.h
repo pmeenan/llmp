@@ -54,6 +54,9 @@ inline constexpr std::string_view kImageVaeKind = "image.vae_decoder";
 // A component of the pipeline: its composition role (model_index.json's),
 // its stored stage, and the architectures (a config.json's model_type or
 // _class_name) it accepts, the first the one its approval records.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct ImageComponentRule {
   std::string_view role{};
   std::string_view stage{};
@@ -189,6 +192,7 @@ struct ImageComponentSource {
   std::string_view architecture{};
   std::span<const SourceValue> values{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<ModelSpec, std::string> SynthesizeImageFamily(
     const ImageMapping& mapping, std::span<const ImageComponentSource> components,
     std::span<const ImageSource> files);

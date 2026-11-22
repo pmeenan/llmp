@@ -114,6 +114,9 @@ enum class ExprKind : std::uint8_t {
   kFlagText,
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct Expr {
   ExprKind kind = ExprKind::kLiteral;
   ParamValue literal = std::int64_t{};
@@ -125,6 +128,7 @@ struct Expr {
   const Expr* alternate = nullptr;
   std::span<const std::string_view> names{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 inline constexpr std::size_t kMaxExprDepth = kMaxParams;
 
@@ -141,6 +145,7 @@ struct TensorDims {
 
 class Env {
  public:
+  Env() = default;
   virtual ~Env() = default;
   // The named value; monostate where absent; an error where the name is
   // ambiguous or its value of a type the language does not hold.
@@ -150,6 +155,12 @@ class Env {
   virtual bool Fold(std::string_view name) const;
   // A layer's type letter (the mapping's layer types); none when unknown.
   virtual std::optional<char> LayerType(std::uint64_t layer) const;
+
+ protected:
+  Env(const Env&) = default;
+  Env& operator=(const Env&) = default;
+  Env(Env&&) = default;
+  Env& operator=(Env&&) = default;
 };
 
 // A whole evaluation: strict refuses an absent value where one is read
@@ -191,7 +202,7 @@ bool ReadsEnvironment(const Expr& expr);
 // other entries, slice P6a-1's `decoder.decoder.{block+1}`). Absent for a
 // malformed key (empty name, an offset not 1 to 99).
 struct TemplateKey {
-  std::string_view index{};
+  std::string_view index;
   std::uint64_t offset = 0;
 };
 constexpr std::optional<TemplateKey> ParseTemplateKey(std::string_view key) {
@@ -206,7 +217,7 @@ constexpr std::optional<TemplateKey> ParseTemplateKey(std::string_view key) {
   std::uint64_t offset = 0;
   for (const char c : digits) {
     if (c < '0' || c > '9') return std::nullopt;
-    offset = offset * 10 + static_cast<std::uint64_t>(c - '0');
+    offset = (offset * 10) + static_cast<std::uint64_t>(c - '0');
   }
   return TemplateKey{key.substr(0, plus), offset};
 }

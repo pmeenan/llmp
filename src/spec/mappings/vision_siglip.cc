@@ -131,9 +131,7 @@ constexpr auto kOne = I(1);
 // The text around an image's rows in a prompt, llama.cpp mtmd's
 // (tools/mtmd/mtmd.cpp, PROJECTOR_TYPE_GEMMA3): <start_of_image> (the
 // image's rows) <end_of_image>, as UTF-8 bytes (a spec string is a name).
-std::vector<std::int64_t> Utf8(std::string_view text) {
-  return std::vector<std::int64_t>(text.begin(), text.end());
-}
+std::vector<std::int64_t> Utf8(std::string_view text) { return {text.begin(), text.end()}; }
 const RecipeValue kBeginText{.literal = Utf8("<start_of_image>")};
 const RecipeValue kEndText{.literal = Utf8("<end_of_image>")};
 const std::array kInputP{P("width", kImageSize),
@@ -564,12 +562,11 @@ const std::array kGemma4Steps{
 // allows 8 to 4096, but the GB10's attention products refuse past about
 // 2,896 cells (an image's scores, patches^2 x heads, address past int32:
 // GGML's mul_mat stride bound) and 2,304 (a 1536-pixel square, 4.8 s) is
-// the largest measured to encode, docs/experiments/m35-p3b1-tower), the pixels normalized by the file's mean and std, 16x16 patches
-// convolved by the two kernels of the temporal patch of 2 (an image's
-// frame twice: one convolution by their sum) plus the bias, the learned
-// 48 x 48 position table resized bilinearly with aligned corners, then
-// `block_count` pre-LayerNorm blocks (a fused, biased Q/K/V projection; Q
-// and K rotated by GGML's VISION rule at base 10000, each head's first
+// the largest measured to encode, docs/experiments/m35-p3b1-tower), the pixels normalized by the
+// file's mean and std, 16x16 patches convolved by the two kernels of the temporal patch of 2 (an
+// image's frame twice: one convolution by their sum) plus the bias, the learned 48 x 48 position
+// table resized bilinearly with aligned corners, then `block_count` pre-LayerNorm blocks (a fused,
+// biased Q/K/V projection; Q and K rotated by GGML's VISION rule at base 10000, each head's first
 // quarter of pairs by the patch's row and the next by its column; full
 // bidirectional attention at 1/sqrt(head); the biased output projection
 // and the residual; LayerNorm, a biased GELU-tanh MLP, the residual), the

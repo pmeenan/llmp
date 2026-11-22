@@ -73,7 +73,8 @@ struct Names {
 
 std::expected<Stage, std::string> ClefHeadStage(const ClefHeadFacts& facts, std::string_view name,
                                                 std::string_view tap) {
-  const auto h = facts.hidden, w = facts.width;
+  const auto h = facts.hidden;
+  const auto w = facts.width;
   if (h == 0 || w == 0 || facts.heads == 0 || w % facts.heads != 0 || facts.feedforward == 0 ||
       facts.routing_layers == 0 || facts.layers == 0 || facts.routing_layers > 64 ||
       facts.layers > 64 || facts.lexical_tensor.empty() || facts.backbone_stage.empty() ||

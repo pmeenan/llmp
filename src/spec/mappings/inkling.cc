@@ -94,6 +94,9 @@ constexpr std::array kSlots = {
 
 // A message gate's controller (controllers.<name>: down [64, 4608], forget
 // and gain [2304, 64]) and its shared query table.
+// NOLINTBEGIN(bugprone-macro-parentheses)
+// N is a string literal concatenated with adjacent literals; S and T are designated initializer
+// values.
 #define LLMP_INKLING_GATE(S, N, T)                                                               \
   TensorRule{.pattern = T, .slot = S, .role = "queries"},                                        \
       TensorRule{                                                                                \
@@ -103,6 +106,7 @@ constexpr std::array kSlots = {
                  .role = "forget"},                                                              \
       TensorRule{                                                                                \
           .pattern = "layers.{layer}.controllers." N ".gain_weight", .slot = S, .role = "gain"}
+// NOLINTEND(bugprone-macro-parentheses)
 
 constexpr std::string_view kQueries = "middle_cycle_cross_pass_queries";
 constexpr std::string_view kW13Scale = "layers.{layer}.mlp.experts.w13.weight_scale_2";

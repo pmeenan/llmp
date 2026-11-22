@@ -394,7 +394,7 @@ const std::array kContextNodes{RecipeNode{.name = "context.attn.norm1.{block}",
                                           .auxiliary = Link("context.attn.residual.{block}"),
                                           .has_auxiliary = true}};
 const std::array<RecipeStep, 8> kContextSteps{
-    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kContextNodes[0]},
+    RecipeStep{.kind = RecipeStep::Kind::kNode, .node = kContextNodes.data()},
     RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kContextNodes[1]},
     RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kContextNodes[2]},
     RecipeStep{.kind = RecipeStep::Kind::kNode, .node = &kContextNodes[3]},

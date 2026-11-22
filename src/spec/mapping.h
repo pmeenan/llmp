@@ -98,6 +98,9 @@ inline constexpr std::string_view kShardField = "{shard}";
 // mixing (spec.h ResidualStream).
 enum class Site : std::uint8_t { kEmbedding, kLayer, kFinalNorm, kOutput, kSide, kMixing };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct SlotRule {
   std::string_view slot{};  // a name, unique in the mapping
   Site site = Site::kLayer;
@@ -686,6 +689,8 @@ struct TensorPartOverride {
 struct ContextCause {
   std::string_view kind{}, param{}, present{}, text{};
 };
+// NOLINTBEGIN(clang-analyzer-optin.performance.Padding)
+// Field order matches designated initializers across mappings/*.cc (-Werror=reorder-init-list).
 struct SourceDialect {
   std::string_view architecture{}, container{};
   // Optional execution-name translation for source subarchitectures. The
@@ -740,6 +745,7 @@ struct SourceDialect {
   std::span<const ValueRule> draft_values{};
   std::span<const ContextCause> context_causes{};
 };
+// NOLINTEND(clang-analyzer-optin.performance.Padding)
 
 struct Mapping {
   std::string_view architecture{};  // the checkpoint's (GGUF general.architecture)
@@ -848,6 +854,7 @@ struct Mapping {
 // the arrays' addresses; copying could leave spans pointing into another owner.
 struct ResolvedMapping {
   explicit ResolvedMapping(const Mapping& canonical) : mapping(canonical) {}
+  ~ResolvedMapping() = default;
   ResolvedMapping(ResolvedMapping&&) = default;
   ResolvedMapping& operator=(ResolvedMapping&&) = default;
   ResolvedMapping(const ResolvedMapping&) = delete;
@@ -868,16 +875,15 @@ std::optional<std::string_view> StageContextCause(const Mapping& mapping,
                                                   std::string_view source_architecture,
                                                   std::string_view container,
                                                   const ModelSpec& model);
-std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& mapping,
+std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& canonical,
                                                                  std::string_view architecture,
                                                                  std::string_view container);
 std::span<const FoldRule> SourceFolds(const Mapping& mapping, std::string_view architecture,
                                       std::string_view container);
 
 constexpr std::string_view KeyPrefix(const Mapping& mapping) {
-  return mapping.unprefixed_keys
-             ? std::string_view{}
-             : (mapping.key_prefix.empty() ? mapping.architecture : mapping.key_prefix);
+  if (mapping.unprefixed_keys) return {};
+  return mapping.key_prefix.empty() ? mapping.architecture : mapping.key_prefix;
 }
 
 constexpr std::string_view UnprefixedKey(const Mapping& mapping, std::string_view key) {
@@ -1053,9 +1059,10 @@ std::expected<std::uint32_t, std::string> Vocabulary(const ModelSpec& model, con
 struct PolicyContext {
   std::string_view architecture{}, container{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Retained policy facts derive from components, never architecture names.
-std::vector<SourceValue> PolicyGates(const Mapping& mapping, const ModelSpec& spec,
+std::vector<SourceValue> PolicyGates(const Mapping& mapping, const ModelSpec& model,
                                      std::string_view container,
                                      std::string_view architecture = {});
 std::expected<std::span<const PolicyRule>, std::string> PolicyRules(const Mapping& mapping,
@@ -1063,7 +1070,7 @@ std::expected<std::span<const PolicyRule>, std::string> PolicyRules(const Mappin
 std::expected<std::vector<SourceValue>, std::string> ExtractValues(const Mapping& mapping,
                                                                    const ModelSpec& target,
                                                                    const Source& target_source,
-                                                                   const Source& drafter);
+                                                                   const Source& source);
 
 // The serving envelope a policy is chosen for: the stage's context and the
 // owners it serves (0: unknown; an envelope-bounded rule then never holds).

@@ -34,6 +34,9 @@ enum class Type : std::uint8_t { kInt, kReal, kInts, kReals };
 
 // A family parameter: its kind, name and type; a number's (and each list
 // member's) range, and a list's length range.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct Schema {
   std::string_view kind{};
   std::string_view param{};
@@ -44,6 +47,7 @@ struct Schema {
   std::size_t longest = 0;
   bool positive = false;  // a real above 0 (`least` 0)
 };
+// NOLINTEND(readability-redundant-member-init)
 
 constexpr double kBig = 1e12;
 constexpr double kWide = static_cast<double>(std::uint32_t{1} << 24U);
@@ -170,29 +174,34 @@ float ToFloat(double d) {
 // A stage's stream width: its family's (the first kind's).
 std::uint64_t WidthOf(const Stage& stage, const model::ImageProfile& p) {
   const auto& kind = stage.layers.front().components.front().kind;
-  return kind == kImageTextKind   ? p.text.width
-         : kind == kImageFlowKind ? p.denoiser.width
-                                  : p.vae.z_dim;
+  if (kind == kImageTextKind) return p.text.width;
+  if (kind == kImageFlowKind) return p.denoiser.width;
+  return p.vae.z_dim;
 }
 
 std::string_view WhereOf(const ImageParamRule& r) {
-  return !r.role.empty() ? r.role : (!r.file.empty() ? r.file : std::string_view("a constant"));
+  if (!r.role.empty()) return r.role;
+  if (!r.file.empty()) return r.file;
+  return "a constant";
 }
 
 // The first source key a rule's value reads (for a refusal's text).
 std::string_view FirstKey(const Expr& value) {
   std::string_view key;
-  (void)VisitExpr(value, [&](const Expr& e) -> std::expected<void, std::string> {
-    if (key.empty() && e.kind == ExprKind::kValue) key = e.name;
-    return {};
-  });
+  [[maybe_unused]] const auto visited =
+      VisitExpr(value, [&](const Expr& e) -> std::expected<void, std::string> {
+        if (key.empty() && e.kind == ExprKind::kValue) key = e.name;
+        return {};
+      });
   return key;
 }
 
 // An environment without values (a constant's).
 class NoValues final : public Env {
  public:
-  std::expected<Datum, std::string> Value(std::string_view) const override { return Datum(); }
+  std::expected<Datum, std::string> Value(std::string_view /*name*/) const override {
+    return Datum();
+  }
 };
 
 std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
@@ -296,7 +305,7 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
           std::format("{}.{}: one rule exactly where its kind is used", s.kind, s.param));
   }
   for (const auto& r : m.params) {
-    const auto schema = std::ranges::find_if(
+    const auto* const schema = std::ranges::find_if(
         kSchema, [&](const auto& s) { return s.kind == r.kind && s.param == r.param; });
     if (schema == kSchema.end()) return Refused(std::format("{}.{}: unknown", r.kind, r.param));
     if (auto shaped = CheckExpr(r.value); !shaped)
@@ -307,10 +316,12 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
       return Refused(
           std::format("{}.{}: a key of one role or file, or a constant", r.kind, r.param));
     std::string_view bad_key;
-    (void)VisitExpr(r.value, [&](const Expr& e) -> std::expected<void, std::string> {
-      if (e.kind == ExprKind::kValue && !IsSourceKey(e.name) && bad_key.empty()) bad_key = e.name;
-      return {};
-    });
+    [[maybe_unused]] const auto visited =
+        VisitExpr(r.value, [&](const Expr& e) -> std::expected<void, std::string> {
+          if (e.kind == ExprKind::kValue && !IsSourceKey(e.name) && bad_key.empty())
+            bad_key = e.name;
+          return {};
+        });
     if (!bad_key.empty()) return Refused(std::format("{}: not a source key", bad_key));
     if (!r.role.empty() && !std::ranges::contains(m.components, r.role, &ImageComponentRule::role))
       return Refused(std::format("{}.{}: no component {}", r.kind, r.param, r.role));
@@ -331,7 +342,7 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
   }
   const auto& n = m.names;
   const auto present = [](std::string_view v) { return !v.empty(); };
-  const auto field = [](std::string_view v) { return v.find("{layer}") != std::string_view::npos; };
+  const auto field = [](std::string_view v) { return v.contains("{layer}"); };
   if (!present(n.text.embedding) || !std::ranges::all_of(n.text.layer, field) ||
       !std::ranges::all_of(n.denoiser.globals, present) ||
       !std::ranges::all_of(n.denoiser.block, field) ||
@@ -386,15 +397,15 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
       rule->text.back() != '\n')
     return Refused("a serving rule's planning policy of printable lines");
   // Canonical policy text opens with max_decode_rows (planner::ParsePolicy).
-  if (rule->text.find("\nproduct fp4_activations\n") != std::string_view::npos)
+  if (rule->text.contains("\nproduct fp4_activations\n"))
     return Refused("a serving rule enabling the lossy FP4 activations (D-130)");
-  if (rule->text.find("\nproduct declared_fp8_inputs\n") != std::string_view::npos)
+  if (rule->text.contains("\nproduct declared_fp8_inputs\n"))
     return Refused("a serving rule enabling declared FP8 inputs (FP8P)");
-  if (rule->text.find("\nproduct mxfp8_activations\n") != std::string_view::npos)
+  if (rule->text.contains("\nproduct mxfp8_activations\n"))
     return Refused("a serving rule enabling MXFP8 activations (G6a)");
-  if (rule->text.find("\nproduct nvfp4_int8_activations\n") != std::string_view::npos)
+  if (rule->text.contains("\nproduct nvfp4_int8_activations\n"))
     return Refused("a serving rule enabling NVFP4 int8 activations (XM8c)");
-  if (rule->text.find("\nproduct declared_fp4_decode\n") != std::string_view::npos)
+  if (rule->text.contains("\nproduct declared_fp4_decode\n"))
     return Refused("a serving rule enabling declared FP4 decode (XM8c)");
   return {};
 }
@@ -481,7 +492,7 @@ std::expected<ModelSpec, std::string> SynthesizeImageFamily(
           return Refused(std::format("{}.{}: {}: {}", kind, s.param, WhereOf(*r), value.error()));
         if (!*value)
           return Refused(std::format("{}.{}: {} has no {}", kind, s.param, WhereOf(*r), key));
-        const std::optional<ParamValue> typed = Typed(s, **value);
+        std::optional<ParamValue> typed = Typed(s, **value);
         if (!typed)
           return Refused(std::format("{}.{}: {} of another type or out of range", kind, s.param,
                                      key.empty() ? std::string_view("its constant") : key));
@@ -538,7 +549,10 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
   const auto reals = [](const ComponentRef& ref, std::string_view name) {
     return std::get<std::vector<double>>(ref.Find(name)->value);
   };
-  bool text = false, flow = false, schedule = false, vae = false;
+  bool text = false;
+  bool flow = false;
+  bool schedule = false;
+  bool vae = false;
   for (std::size_t i = 0; i < spec.stages.size(); ++i) {
     const Stage& stage = spec.stages[i];
     const auto& rule = mapping.components[i];

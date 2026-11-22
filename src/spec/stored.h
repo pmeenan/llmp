@@ -121,6 +121,9 @@ enum class PipelineEdgeKind : std::uint8_t {
   kRequest,
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct PipelineEdge {
   std::uint16_t from = 0;  // the producing stage (kTap, kTokens, kCarry); `to` for kRequest
   std::uint16_t to = 0;    // the typed stage it feeds
@@ -142,6 +145,7 @@ struct PipelineStages {
   std::vector<PipelineEdge> edges{};        // edges[i] feeds typed[i]
   bool operator==(const PipelineStages&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The stage graph of a composite pipeline's validated spec (Validate's
 // rules first), or why it is not one. A stage of role target is a token

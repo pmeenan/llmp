@@ -151,7 +151,7 @@ std::optional<std::uint32_t> MatchRule(const TensorRule& rule, std::string_view 
   const auto at = Match(rule.pattern, name, kMaxLayers);
   if (!at) return std::nullopt;
   const std::int64_t layer = std::int64_t{*at} - rule.layer_offset;
-  if (layer < 0 || layer >= layers) return std::nullopt;
+  if (layer < 0 || std::cmp_greater_equal(layer, layers)) return std::nullopt;
   return static_cast<std::uint32_t>(layer);
 }
 
@@ -224,6 +224,9 @@ const ParamValue* FindValue(const Mapping& m, const Values& values, std::string_
 }
 
 // Where a per-layer rule reads: the layer and the stage's layer count.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct LayerAt {
   std::uint32_t layer = 0;   // the stored layer
   std::uint32_t layers = 0;  // the stored layers
@@ -240,6 +243,7 @@ struct LayerAt {
   // "visit", "pass" and "passes" are unbound.
   bool at_visit = false;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The environment a mapping's rules read (expr.h): the source's values by
 // key or its canonical spelling, the layer a parameter is read for ("layer",
@@ -302,6 +306,9 @@ class LoweredRule {
   }
   LoweredRule(const LoweredRule&) = delete;
   LoweredRule& operator=(const LoweredRule&) = delete;
+  LoweredRule(LoweredRule&&) = delete;
+  LoweredRule& operator=(LoweredRule&&) = delete;
+  ~LoweredRule() = default;
 
   const Expr* gate() const { return gate_; }
   const Expr& value() const { return *value_; }
@@ -355,10 +362,13 @@ class LoweredRule {
     const Expr* gate = nullptr;
     if (!r.when_key.empty()) {
       const Expr* key = Add({.kind = ExprKind::kValue, .name = r.when_key});
-      gate = r.when_int             ? Binary(ExprKind::kEqual, key, Add({.literal = *r.when_int}))
-             : r.when_value.empty() ? Unary(ExprKind::kNot, Unary(ExprKind::kPresent, key))
-                                    : Binary(ExprKind::kEqual, key,
-                                             Add({.kind = ExprKind::kText, .name = r.when_value}));
+      if (r.when_int) {
+        gate = Binary(ExprKind::kEqual, key, Add({.literal = *r.when_int}));
+      } else if (r.when_value.empty()) {
+        gate = Unary(ExprKind::kNot, Unary(ExprKind::kPresent, key));
+      } else {
+        gate = Binary(ExprKind::kEqual, key, Add({.kind = ExprKind::kText, .name = r.when_value}));
+      }
     }
     if (!r.unless_fold.empty()) {
       const Expr* fold =
@@ -374,19 +384,21 @@ class LoweredRule {
     }
     // A tensor's presence (a flag) or an extent (an integer).
     if (!r.tensor.empty()) {
-      value_ =
-          r.type == ValueType::kInt
-              ? Add({.kind = ExprKind::kTensorDim, .name = r.tensor, .fixed_index = r.tensor_axis})
-          : r.tensor_absent
-              // Set true where the tensor is absent (FromTensorAbsent).
-              ? Add({.kind = ExprKind::kSelect,
-                     .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
-                     .right = Add({.kind = ExprKind::kAbsent}),
-                     .alternate = Add({.literal = true})})
-              : Add({.kind = ExprKind::kSelect,
-                     .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
-                     .right = Add({.literal = true}),
-                     .alternate = Add({.kind = ExprKind::kAbsent})});
+      if (r.type == ValueType::kInt) {
+        value_ =
+            Add({.kind = ExprKind::kTensorDim, .name = r.tensor, .fixed_index = r.tensor_axis});
+      } else if (r.tensor_absent) {
+        // Set true where the tensor is absent (FromTensorAbsent).
+        value_ = Add({.kind = ExprKind::kSelect,
+                      .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
+                      .right = Add({.kind = ExprKind::kAbsent}),
+                      .alternate = Add({.literal = true})});
+      } else {
+        value_ = Add({.kind = ExprKind::kSelect,
+                      .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
+                      .right = Add({.literal = true}),
+                      .alternate = Add({.kind = ExprKind::kAbsent})});
+      }
       return;
     }
     const bool keyed = !constant && !r.key.empty();
@@ -493,12 +505,14 @@ class LoweredRule {
 // Where a rule's error is: its parameter, and the key it reads.
 std::string RuleWhere(std::string_view where, const ParamRule& r) {
   if (!r.key.empty()) return std::format("{} (from {})", where, r.key);
-  if (!r.numerator_key.empty())
-    return std::format("{} (from {} {} {})", where, r.numerator_key,
-                       r.transform == Transform::kProduct        ? "*"
-                       : r.transform == Transform::kQuotientRoot ? "/ sqrt"
-                                                                 : "/",
-                       r.divisor_key);
+  if (!r.numerator_key.empty()) {
+    const std::string_view op = [&] {
+      if (r.transform == Transform::kProduct) return "*";
+      if (r.transform == Transform::kQuotientRoot) return "/ sqrt";
+      return "/";
+    }();
+    return std::format("{} (from {} {} {})", where, r.numerator_key, op, r.divisor_key);
+  }
   return std::string(where);
 }
 
@@ -709,7 +723,8 @@ std::expected<std::set<std::uint32_t>, std::string> LayersOf(const Mapping& m, s
       if (alternate.size() != list.size())
         return Refuse(alias, "alternate layer selector disagrees");
       for (std::size_t i = 0; i < list.size(); ++i)
-        if (alternate[i] < alias_base || alternate[i] - alias_base != list[i])
+        if (std::cmp_less(alternate[i], alias_base) ||
+            alternate[i] - static_cast<std::int64_t>(alias_base) != list[i])
           return Refuse(alias, "alternate layer selector disagrees");
     }
   }
@@ -718,7 +733,7 @@ std::expected<std::set<std::uint32_t>, std::string> LayersOf(const Mapping& m, s
       if (l < 1) return Refuse(key, "layer index is below its declared origin");
       --l;
     }
-    if (l < 0 || l >= static_cast<std::int64_t>(layers)) {
+    if (l < 0 || std::cmp_greater_equal(l, layers)) {
       return Refuse(key, std::format("a layer {} past the {} layers", l, layers));
     }
     out.insert(static_cast<std::uint32_t>(l));
@@ -1068,8 +1083,8 @@ class Synthesis {
           return Refuse(Expand(rule.pattern, layer),
                         std::format("absent, and so is its fallback {}", tensor));
         }
-      } else if (rule.optional || (rule.layer_offset < 0 &&
-                                   layer < static_cast<std::uint32_t>(-rule.layer_offset))) {
+      } else if (rule.optional ||
+                 (rule.layer_offset < 0 && std::cmp_less(layer, -rule.layer_offset))) {
         continue;  // optional, or a layer before the pattern's first
       } else {
         return Refuse(ExpandRule(rule, layer), "absent from the source");
@@ -1133,8 +1148,7 @@ class Synthesis {
 std::expected<std::uint64_t, std::string> Count(const ParamValue* v, std::string_view where,
                                                 std::uint64_t least, std::uint64_t most) {
   const auto* i = v != nullptr ? std::get_if<std::int64_t>(v) : nullptr;
-  if (i == nullptr || *i < 0 || static_cast<std::uint64_t>(*i) < least ||
-      static_cast<std::uint64_t>(*i) > most) {
+  if (i == nullptr || *i < 0 || std::cmp_less(*i, least) || std::cmp_greater(*i, most)) {
     return Refuse(where, std::format("not an integer from {} to {}", least, most));
   }
   return static_cast<std::uint64_t>(*i);
@@ -1167,7 +1181,7 @@ std::expected<std::vector<std::uint32_t>, std::string> Visits(const Mapping& m,
                     std::format("not a list of 1 to {} stored layers", kMaxLayers));
     }
     for (const std::int64_t l : *is) {
-      if (l < 0 || static_cast<std::uint64_t>(l) >= layers) {
+      if (l < 0 || std::cmp_greater_equal(l, layers)) {
         return Refuse(schedule.visits_key,
                       std::format("a visit of layer {} past the {} stored layers", l, layers));
       }
@@ -1180,14 +1194,14 @@ std::expected<std::vector<std::uint32_t>, std::string> Visits(const Mapping& m,
     const auto first = Count(start, schedule.loop_start_key, 0, layers);
     const auto past = Count(end, schedule.loop_end_key, 0, layers);
     const auto n = Count(passes, schedule.passes_key, 1, kMaxLayers);
-    if (!first || !past || !n) {
-      return std::unexpected(!first ? first.error() : !past ? past.error() : n.error());
-    }
+    if (!first) return std::unexpected(first.error());
+    if (!past) return std::unexpected(past.error());
+    if (!n) return std::unexpected(n.error());
     if (*first >= *past) {
       return Refuse(schedule.loop_end_key,
                     std::format("a loop [{}, {}) of no stored layer", *first, *past));
     }
-    if (layers + (*n - 1) * (*past - *first) > kMaxLayers) {
+    if (layers + ((*n - 1) * (*past - *first)) > kMaxLayers) {
       return Refuse(schedule.passes_key, std::format("more than {} visits", kMaxLayers));
     }
     for (std::uint64_t l = 0; l < *first; ++l) visits.push_back(static_cast<std::uint32_t>(l));
@@ -1466,9 +1480,9 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   }
   auto width = count(kStreamSlot, "width", 1, kMaxWidth, 0);
   auto streams = count(kStreamSlot, "streams", 1, kMaxStreams, 1);
-  if (!context || !width || !streams) {
-    return std::unexpected(!context ? context.error() : (!width ? width.error() : streams.error()));
-  }
+  if (!context) return std::unexpected(context.error());
+  if (!width) return std::unexpected(width.error());
+  if (!streams) return std::unexpected(streams.error());
   stage.context = static_cast<std::uint32_t>(*context);
   stage.stream.width = *width;
   stage.stream.streams = static_cast<std::uint32_t>(*streams);
@@ -1770,27 +1784,44 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 }
 
 std::span<const Mapping* const> Mappings() {
-  static const std::array all = {
-      &mappings::Gemma2Mapping(),         &mappings::Gemma3Mapping(),
-      &mappings::Gemma4Mapping(),         &mappings::Gemma4AssistantMapping(),
-      &mappings::Qwen38Mapping(),         &mappings::Qwen38MtpMapping(),
-      &mappings::Dsv4Mapping(),           &mappings::DsparkMapping(),
-      &mappings::Qwen2Mapping(),          &mappings::Qwen35Mapping(),
-      &mappings::Qwen35MoeGgufMapping(),  &mappings::ClefBackboneMapping(),
-      &mappings::LlamaMapping(),          &mappings::MistralMapping(),
-      &mappings::Phi3Mapping(),           &mappings::CommandRMapping(),
-      &mappings::Cohere2Mapping(),        &mappings::KimiLinearMapping(),
-      &mappings::DeepSeek2Mapping(),      &mappings::Mistral4Mapping(),
-      &mappings::QwenImageVaeMapping(),   &mappings::MingTransformerMapping(),
-      &mappings::VisionClipMapping(),     &mappings::AudioClipMapping(),
-      &mappings::AudioGemma4Mapping(),
-      &mappings::NemotronHMapping(),      &mappings::GptOssMapping(),
-      &mappings::Mimo2Mapping(),          &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping(),    &mappings::Eagle3Mapping(),
-      &mappings::Dflash2GgufMapping(),    &mappings::Dflash2HfMapping(),
-      &mappings::Qwen35MtpMapping(),      &mappings::Qwen3TtsCodecMapping(),
-      &mappings::Qwen3TtsTalkerMapping(), &mappings::Qwen3TtsPredictorMapping(),
-      &mappings::InklingMapping()};
+  static const std::array all = {&mappings::Gemma2Mapping(),
+                                 &mappings::Gemma3Mapping(),
+                                 &mappings::Gemma4Mapping(),
+                                 &mappings::Gemma4AssistantMapping(),
+                                 &mappings::Qwen38Mapping(),
+                                 &mappings::Qwen38MtpMapping(),
+                                 &mappings::Dsv4Mapping(),
+                                 &mappings::DsparkMapping(),
+                                 &mappings::Qwen2Mapping(),
+                                 &mappings::Qwen35Mapping(),
+                                 &mappings::Qwen35MoeGgufMapping(),
+                                 &mappings::ClefBackboneMapping(),
+                                 &mappings::LlamaMapping(),
+                                 &mappings::MistralMapping(),
+                                 &mappings::Phi3Mapping(),
+                                 &mappings::CommandRMapping(),
+                                 &mappings::Cohere2Mapping(),
+                                 &mappings::KimiLinearMapping(),
+                                 &mappings::DeepSeek2Mapping(),
+                                 &mappings::Mistral4Mapping(),
+                                 &mappings::QwenImageVaeMapping(),
+                                 &mappings::MingTransformerMapping(),
+                                 &mappings::VisionClipMapping(),
+                                 &mappings::AudioClipMapping(),
+                                 &mappings::AudioGemma4Mapping(),
+                                 &mappings::NemotronHMapping(),
+                                 &mappings::GptOssMapping(),
+                                 &mappings::Mimo2Mapping(),
+                                 &mappings::Llama4Mapping(),
+                                 &mappings::MuseGlimmerMapping(),
+                                 &mappings::Eagle3Mapping(),
+                                 &mappings::Dflash2GgufMapping(),
+                                 &mappings::Dflash2HfMapping(),
+                                 &mappings::Qwen35MtpMapping(),
+                                 &mappings::Qwen3TtsCodecMapping(),
+                                 &mappings::Qwen3TtsTalkerMapping(),
+                                 &mappings::Qwen3TtsPredictorMapping(),
+                                 &mappings::InklingMapping()};
   return all;
 }
 
@@ -1952,19 +1983,17 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   m.tensor_presence = d->tensor_presence;
   m.policies = d->policies.empty() ? canonical.policies : d->policies;
   m.gates = d->gates.empty() ? canonical.gates : d->gates;
-  m.lists =
-      d->explicit_source_semantics ? d->lists : (d->lists.empty() ? canonical.lists : d->lists);
+  const auto pick = [](bool explicit_flag, auto field, auto fallback) {
+    if (explicit_flag) return field;
+    return field.empty() ? fallback : field;
+  };
+  m.lists = pick(d->explicit_source_semantics, d->lists, canonical.lists);
   m.encodings = d->encodings.empty() ? canonical.encodings : d->encodings;
   m.extended_components = d->extended_components.value_or(canonical.extended_components);
-  m.shapes =
-      d->explicit_source_semantics ? d->shapes : (d->shapes.empty() ? canonical.shapes : d->shapes);
-  m.row_indices = d->explicit_source_semantics
-                      ? d->row_indices
-                      : (d->row_indices.empty() ? canonical.row_indices : d->row_indices);
+  m.shapes = pick(d->explicit_source_semantics, d->shapes, canonical.shapes);
+  m.row_indices = pick(d->explicit_source_semantics, d->row_indices, canonical.row_indices);
   m.semantic_tensors =
-      d->explicit_source_semantics
-          ? d->semantic_tensors
-          : (d->semantic_tensors.empty() ? canonical.semantic_tensors : d->semantic_tensors);
+      pick(d->explicit_source_semantics, d->semantic_tensors, canonical.semantic_tensors);
   if (!d->slots.empty()) out.slots.assign(canonical.slots.begin(), canonical.slots.end());
   for (const auto& override : d->slots) {
     if (std::ranges::count_if(d->slots,
@@ -1985,7 +2014,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   if (!out.slots.empty()) {
     m.slots = out.slots;
   }
-  if (d->draft_values.size() != 0) {
+  if (!d->draft_values.empty()) {
     if (canonical.draft == nullptr) return Refuse(architecture, "draft values on a non-drafter");
     out.drafts.push_back(*canonical.draft);
     out.drafts.back().values = d->draft_values;
@@ -2001,7 +2030,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
       if (!identity)
         return Refuse(architecture, "source parameter table adds a noncanonical identity");
     }
-  } else
+  } else {
     for (auto p : canonical.params) {
       std::optional<std::size_t> selected;
       for (std::size_t i = 0; i < d->overrides.size(); ++i) {
@@ -2028,6 +2057,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
         out.params.push_back(p);
       }
     }
+  }
   if (!d->complete_params && std::ranges::contains(used, false))
     return Refuse(architecture, "source override has no canonical parameter");
   if (!d->complete_params) out.params.insert(out.params.end(), d->params.begin(), d->params.end());
@@ -2359,11 +2389,11 @@ Status ValidateMapping(const Mapping& m) {
         !m.context_key.empty() || !m.softcap_key.empty() || !m.layer_types.empty() ||
         !m.layer_type_key.empty() || !m.layer_type_interval_key.empty() ||
         !m.layer_type_codes.empty() || !m.layer_flags_key.empty() || !m.slots.empty() ||
-        !m.tensors.empty() || !m.params.empty() || !m.reads.empty() ||
-        !m.policies.empty() || m.serving != nullptr || m.draft != nullptr ||
-        m.companion != nullptr || !m.key_prefix.empty() || m.unprefixed_keys ||
-        !m.tensor_prefix.empty() || !m.source_key_prefix.empty() || !m.layer_count_key.empty() ||
-        !m.gates.empty() || !m.tensor_aliases.empty() || !m.key_aliases.empty() ||
+        !m.tensors.empty() || !m.params.empty() || !m.reads.empty() || !m.policies.empty() ||
+        m.serving != nullptr || m.draft != nullptr || m.companion != nullptr ||
+        !m.key_prefix.empty() || m.unprefixed_keys || !m.tensor_prefix.empty() ||
+        !m.source_key_prefix.empty() || !m.layer_count_key.empty() || !m.gates.empty() ||
+        !m.tensor_aliases.empty() || !m.key_aliases.empty() ||
         m.auxiliary.size() > kMaxMappingRules || !m.requirements.empty() || !m.lists.empty() ||
         !m.encodings.empty() || m.extended_components || !m.shapes.empty() ||
         !m.row_indices.empty() || !m.semantic.empty() ||
@@ -2383,7 +2413,7 @@ Status ValidateMapping(const Mapping& m) {
       if (!FindFold(fold.fold) || !IsName(fold.container))
         return Refuse(where, "invalid fold rule in spatial mapping");
     for (const auto pattern : m.ignored_tensors)
-      if (!IsPattern(pattern, pattern.find(kLayerField) != std::string_view::npos))
+      if (!IsPattern(pattern, pattern.contains(kLayerField)))
         return Refuse(where, "invalid ignored tensor pattern in spatial mapping");
     for (const auto prefix : m.ignored_tensor_prefixes)
       if (!IsText(prefix)) return Refuse(where, "invalid ignored tensor prefix in spatial mapping");
@@ -2520,28 +2550,28 @@ Status ValidateMapping(const Mapping& m) {
     // fp4_activation_encoding setting enables them (AGENTS.md rule 11, D-130).
     // Policy text is canonical (planner::ParsePolicy refuses any other), and
     // canonical text opens with max_decode_rows, so the choice is a later line.
-    if (p.text.find("\nproduct fp4_activations\n") != std::string_view::npos) {
+    if (p.text.contains("\nproduct fp4_activations\n")) {
       return Refuse(where, "a policy enabling the lossy FP4 activations");
     }
     // A checkpoint's declared W4A4 (D-130's carve-out) is the artifact's
     // per-linear fact (the runtime sets it), never a mapping's choice.
-    if (p.text.find("\nproduct declared_fp4_inputs\n") != std::string_view::npos) {
+    if (p.text.contains("\nproduct declared_fp4_inputs\n")) {
       return Refuse(where, "a policy enabling declared FP4 inputs");
     }
     // So is a block-FP8 checkpoint's declared W8A8 (FP8P).
-    if (p.text.find("\nproduct declared_fp8_inputs\n") != std::string_view::npos) {
+    if (p.text.contains("\nproduct declared_fp8_inputs\n")) {
       return Refuse(where, "a policy enabling declared FP8 inputs");
     }
     // MXFP8 activations (G6a) are likewise the alias's choice.
-    if (p.text.find("\nproduct mxfp8_activations\n") != std::string_view::npos) {
+    if (p.text.contains("\nproduct mxfp8_activations\n")) {
       return Refuse(where, "a policy enabling MXFP8 activations");
     }
     // As are NVFP4 weights' lossy int8 decode activations (XM8c).
-    if (p.text.find("\nproduct nvfp4_int8_activations\n") != std::string_view::npos) {
+    if (p.text.contains("\nproduct nvfp4_int8_activations\n")) {
       return Refuse(where, "a policy enabling NVFP4 int8 activations");
     }
     // And a declared-W4A4 checkpoint's FP4 decode products (XM8c).
-    if (p.text.find("\nproduct declared_fp4_decode\n") != std::string_view::npos) {
+    if (p.text.contains("\nproduct declared_fp4_decode\n")) {
       return Refuse(where, "a policy enabling declared FP4 decode");
     }
   }
@@ -2615,9 +2645,10 @@ Status ValidateMapping(const Mapping& m) {
     const bool layered = slot->site == Site::kLayer;
     // A layer slot's pattern may name a shared tensor (no layer field); a
     // per-layer side input's names its layer's.
-    const bool valid = layered           ? IsPattern(t.pattern, true) || IsPattern(t.pattern, false)
-                       : slot->per_layer ? IsPattern(t.pattern, true)
-                                         : IsPattern(t.pattern, false);
+    const bool valid = [&] {
+      if (layered) return IsPattern(t.pattern, true) || IsPattern(t.pattern, false);
+      return IsPattern(t.pattern, slot->per_layer);
+    }();
     // A pattern twice only in two slots of which a checkpoint has one; a
     // target's tensor names its target's checkpoint, not the source's.
     auto& names = t.target ? target_patterns : patterns;
@@ -2841,14 +2872,11 @@ std::expected<ModelSpec, std::string> Synthesize(const Mapping& mapping, const S
   if (mapping.companion != nullptr) {
     const std::string stage_prefix = std::format("{}.", mapping.companion->stage);
     const auto matches_rules = [](std::span<const TensorRule> rules, std::string_view name) {
-      for (const TensorRule& rule : rules) {
-        if (rule.target) continue;
-        if (Match(rule.pattern, name, kMaxLayers).has_value() ||
-            (!rule.fallback.empty() && Match(rule.fallback, name, kMaxLayers).has_value())) {
-          return true;
-        }
-      }
-      return false;
+      return std::ranges::any_of(rules, [&](const TensorRule& rule) {
+        if (rule.target) return false;
+        return Match(rule.pattern, name, kMaxLayers).has_value() ||
+               (!rule.fallback.empty() && Match(rule.fallback, name, kMaxLayers).has_value());
+      });
     };
     const bool has_prefixed_companion =
         std::ranges::any_of(source.tensors, [&](const SourceTensor& t) {

@@ -57,6 +57,9 @@ constexpr std::array<T, (N + ...)> Concat(const std::array<T, N>&... parts) {
 
 // A tensor rule's edit: of the rules of `slot` and `role` (and `part` when
 // engaged), dropped, or with the fields given replaced.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct TensorEdit {
   std::string_view slot{}, role{};
   std::optional<format::PartRole> part{};
@@ -90,6 +93,7 @@ struct ParamEdit {
   std::optional<bool> optional{};
   std::optional<ParamRule> then{};
 };
+// NOLINTEND(readability-redundant-member-init)
 constexpr bool EditApplies(const ParamEdit& edit, const ParamRule& rule) {
   return !edit.param.empty() && (edit.slot.empty() || edit.slot == rule.slot) &&
          edit.param == rule.param && (!edit.key || *edit.key == rule.key);

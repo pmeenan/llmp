@@ -307,12 +307,13 @@ std::expected<void, std::string> ConfigureComposedDraftVocabulary(ModelSpec& mod
                                                                   std::uint32_t rows) {
   if (rows == 0 || model.stages.size() != 2 || model.stages.back().role != StageRole::kDrafter)
     return Refuse("draft vocabulary", "requires a positive extent and one composed drafter");
-  if (!model.stages.back().drafting ||
-      !std::holds_alternative<MtpDraft>(*model.stages.back().drafting))
+  auto& stage = model.stages.back();
+  if (!stage.drafting || !std::holds_alternative<MtpDraft>(*stage.drafting))
     return Refuse("draft vocabulary", "only MTP configures an output prefix");
-  auto output = DrafterOutput(model.stages.back());
+  auto output = DrafterOutput(stage);
   if (!output) return std::unexpected(output.error());
-  auto& c = *model.stages.back().heads.output;
+  if (!stage.heads.output) return Refuse("draft vocabulary", "drafter output head missing");
+  auto& c = *stage.heads.output;
   const auto it = std::ranges::find(c.params, "rows", &Param::name);
   if (it != c.params.end()) {
     it->value = static_cast<std::int64_t>(rows);
@@ -326,17 +327,21 @@ std::expected<void, std::string> ConfigureComposedDraftVocabulary(ModelSpec& mod
 std::expected<void, std::string> ConfigureComposedConfidenceHead(ModelSpec& model,
                                                                  std::string_view tensor) {
   constexpr std::string_view kWhere = "confidence head";
-  if (model.stages.size() != 2 || model.stages.back().role != StageRole::kDrafter ||
-      !model.stages.back().drafting ||
-      !std::holds_alternative<BlockDraft>(*model.stages.back().drafting)) {
+  if (model.stages.size() != 2) {
+    return Refuse(kWhere, "requires two stages and a composed Block drafter");
+  }
+  auto& stage = model.stages.back();
+  if (stage.role != StageRole::kDrafter || !stage.drafting ||
+      !std::holds_alternative<BlockDraft>(*stage.drafting)) {
     return Refuse(kWhere, "requires two stages and a composed Block drafter");
   }
   if (tensor.empty()) {
     return Refuse(kWhere, "tensor name cannot be empty");
   }
-  auto output = DrafterOutput(model.stages.back());
+  auto output = DrafterOutput(stage);
   if (!output) return std::unexpected(output.error());
-  auto& c = *model.stages.back().heads.output;
+  if (!stage.heads.output) return Refuse(kWhere, "drafter output head missing");
+  auto& c = *stage.heads.output;
   const auto it = std::ranges::find(c.params, "confidence", &Param::name);
   if (it != c.params.end()) {
     it->value = true;
@@ -481,12 +486,13 @@ std::expected<Source, std::string> SourceOf(const artifact::Artifact& artifact) 
     if (!r.format) {
       return Refuse(r.name, "no tensor format");  // every v1 resource has one
     }
+    const auto& format = *r.format;
     for (const std::string& role : r.roles) {
       if (s.tensors.size() >= kMaxSourceTensors) {
         return Refuse("source", std::format("more than {} tensors", kMaxSourceTensors));
       }
       s.tensors.push_back({.name = role,
-                           .format = *r.format,
+                           .format = format,
                            .part = r.part,
                            .experts = false,
                            .storage = role == r.name ? std::string{} : r.name});
@@ -556,19 +562,17 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
     if (s.reads.size() > 1) return Refuse(at, "a typed stage reads at most one other stage");
     PipelineEdge edge{.to = index};
     if (s.reads.empty()) {
-      if (t > 0 && spec.pipeline == PipelineKind::kSpeech &&
-          out.edges.back().kind == PipelineEdgeKind::kTap) {
+      if (spec.pipeline == PipelineKind::kSpeech &&
+          (t == 0 || out.edges.back().kind == PipelineEdgeKind::kTap)) {
         // A speech pipeline's frame loop (its talker's tap into the code
         // predictor, P6a-2g): the next stage (the codec) takes the frames'
         // codes, I32 [codebooks, frames], not the predictor's logits.
+        if (!out.token) return Refuse(at, "speech pipeline has no token stage");
         edge.kind = PipelineEdgeKind::kTokens;
         edge.from = *out.token;
       } else if (t > 0) {
         edge.kind = PipelineEdgeKind::kCarry;
         edge.from = out.typed[t - 1];
-      } else if (spec.pipeline == PipelineKind::kSpeech) {
-        edge.kind = PipelineEdgeKind::kTokens;
-        edge.from = *out.token;
       } else if (spec.pipeline == PipelineKind::kVideo && !out.token) {
         edge.kind = PipelineEdgeKind::kRequest;
         edge.from = index;

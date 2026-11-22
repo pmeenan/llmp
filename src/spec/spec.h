@@ -98,6 +98,9 @@ std::string_view ReadKindName(ReadKind kind);
 using ParamValue = std::variant<std::int64_t, double, bool, std::string, std::vector<std::int64_t>,
                                 std::vector<double>>;
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them triggers -Werror=missing-field-initializers
+// in designated initializers.
 struct Param {
   std::string name{};
   ParamValue value{};
@@ -302,6 +305,7 @@ struct FoldInfo {
   std::string_view name{};
   std::string_view meaning{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::span<const FoldInfo> Folds();
 const FoldInfo* FindFold(std::string_view name);
 
