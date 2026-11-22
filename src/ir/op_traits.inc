@@ -448,13 +448,13 @@ LLMP_FUSED(kBlockSparseAttention, "block_sparse_attention", sizeof(BlockSparseAt
 LLMP_FUSED(kMoeRouter, "moe_router", sizeof(RouteParams), 3, 3, InferFused, ValidateFlag1Reserved2,
            kFixed, kWhole, true, DecomposeMoeRouter, kDecomposition, 0, -1, -1)
 // (gate_up [W, 2F, E], down [F, W, E], x [W, T], ids [U, T], weights [U,
-// T], shared [W, T], gate? [1, T], s_gate [E], s_up [E], s_down [E]):
+// T], shared? [W, T], gate? [1, T], s_gate [E], s_up [E], s_down [E]):
 // MoeExpertsParams: the routed experts (gate_up's halves, each by its
 // expert's scale, the GLU, down) reduced with s_down and the weights,
-// plus shared · sigmoid(gate) (shared alone without a gate): kMoeCombine
-// over them. With scale_input, the weights scale each slot's input
-// instead (x · w, repeated a slot) and the reduce sums unweighted.
-LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 6, 10, InferFused,
+// optionally plus shared · sigmoid(gate) (shared alone without a gate):
+// kMoeCombine over them. With scale_input, the weights scale each slot's
+// input instead (x · w, repeated a slot) and the reduce sums unweighted.
+LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 5, 10, InferFused,
            ValidateMoeExperts, kFixed, kWhole, true, DecomposeMoeExperts, kDecomposition, 0, -1, -1)
 // (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T]): MoeExpertsParams:
 // glu(gate[ids] · x, up[ids] · x), [F, U, T].
@@ -587,10 +587,10 @@ LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFix
 // layer is two nodes concatenated on axis 0.
 LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kFixed, kWhole, true,
            DecomposeLstm, kDecomposition, 0, -1, -1)
-// (entries [W, N, R], queries [W, Q]): BlockMixParams: each entry's unweighted
-// RMS norm u_i (eps), softmax over i of q · u_i / sqrt(W), and Σ_i p_i u_i:
-// [W, Q, R] F32.
-LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 2, InferFused, ValidateBlockMix,
+// (entries [W, N, R], queries [W, Q], partial? [W, R]): BlockMixParams: each
+// entry's unweighted RMS norm u_i (eps), softmax over i of q · u_i / sqrt(W),
+// and Σ_i p_i u_i (including optional appended partial): [W, Q, R] F32.
+LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 3, InferFused, ValidateBlockMix,
            kFixed, kWhole, true, DecomposeBlockMix, kDecomposition, 0, -1, -1)
 // (q [D, R, H], k [D, C, Hk], v [Dv, C, Hk], mask [C, >= R], rel_table? [E, H, R],
 // q_pos? [R], cell_pos? [C], row_sinks? [H, R]): BiasedAttnParams: F32 [Dv, H, R],

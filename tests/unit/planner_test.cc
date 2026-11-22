@@ -6464,10 +6464,12 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeInputScaledRoutingAndAnUngatedSha
   const auto registry = Registry({Fake("test.moe", Any(ir::Fused(FusedKind::kMoeExperts)))});
   for (unsigned mutation = 0; mutation != 8; ++mutation) {
     SCOPED_TRACE(mutation);
-    // Mutations 0, 3, 6, 7 match: the input-scaled ungated form, its tied
-    // scale chain, its gated form, and the ungated form without input
-    // scaling.
-    const bool matches = mutation == 0 || mutation == 3 || mutation == 6 || mutation == 7;
+    // Mutations 0, 2, 3, 4, 6, 7 match: 0/3/6/7 with a shared expert (0 input-scaled
+    // ungated, 3 tied scale chain, 6 gated, 7 ungated without input scaling), and
+    // 2/4 as shared-less routed experts without consuming the residual add or another
+    // component's product. Mutations 1 and 5 (bad scale_input reduce weights) never match.
+    const bool has_shared = mutation == 0 || mutation == 3 || mutation == 6 || mutation == 7;
+    const bool matches = has_shared || mutation == 2 || mutation == 4;
     const bool scale_input = mutation != 7;
     const bool gated = mutation == 6;
     ir::Builder b;
@@ -6531,6 +6533,7 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeInputScaledRoutingAndAnUngatedSha
     const auto params = fused->Params<ir::MoeExpertsParams>();
     EXPECT_EQ(params.scale_input, scale_input);
     EXPECT_EQ(params.hidden, 5U);
+    EXPECT_EQ(fused->source(5).valid(), has_shared);
     EXPECT_EQ(fused->source(6).valid(), gated);
     EXPECT_EQ(rewritten->graph.tensor(fused->src[4]).ne(0), 2U);
     // The tied scale is one source twice.

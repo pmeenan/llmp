@@ -433,16 +433,23 @@ std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source) 
   // Only ModelOpt's W4A4 algorithms declare (NVFP4, or a MIXED_PRECISION
   // checkpoint, whose NVFP4 layers write input_scale and whose W4A16 ones
   // do not); a W4A16_NVFP4 checkpoint's stray input_scale declares nothing.
-  if (source.quantization != "modelopt NVFP4" && source.quantization != "modelopt MIXED_PRECISION")
+  if (source.quantization != "modelopt NVFP4" &&
+      source.quantization != "modelopt MIXED_PRECISION" &&
+      source.quantization != "modelopt PARAMETER_GROUPS")
     return declared;
   // A linear's `<name>.input_scale` declares `<name>.weight`; a stacked
   // expert projection's `<m>.<p>_input_scale` (Llama 4's
   // `experts.gate_up_proj_input_scale`) declares `<m>.<p>` and
   // `<m>.<p>.weight`, the name the ModelOpt reader gives its codes
-  // (hf_quant.cc binds a stacked table as `<m>.<p>.weight`).
+  // (hf_quant.cc binds a stacked table as `<m>.<p>.weight`). A parameter-group
+  // tensor whose `required_activation_quantization` declared `nvfp4_e2m1`
+  // already carries `format.params.fp4_inputs`.
   constexpr std::string_view kInputScale = ".input_scale";
   constexpr std::string_view kStackedInputScale = "_input_scale";
   for (const Tensor& t : source.tensors) {
+    if (t.format.encoding == format::Encoding::kNvfp4 && t.format.params.fp4_inputs) {
+      declared.insert(t.name);
+    }
     if (t.name.size() > kInputScale.size() && t.name.ends_with(kInputScale)) {
       declared.insert(t.name.substr(0, t.name.size() - kInputScale.size()) + ".weight");
     } else if (t.name.size() > kStackedInputScale.size() && t.name.ends_with(kStackedInputScale)) {

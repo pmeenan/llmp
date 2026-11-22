@@ -876,7 +876,7 @@ Outputs Lstm(D& d, const LstmParams& p) {
 Outputs DecomposeLstm(D& d, const ParamBytes& params) { return Lstm(d, Get<LstmParams>(params)); }
 
 Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
-  if (!d.need(2, 2)) {
+  if (!d.need(2, 3)) {
     return {};
   }
   const auto p = Get<BlockMixParams>(params);
@@ -894,14 +894,27 @@ Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
                GraphError::kShape, "block_mix expects entries [W, N, R] and queries [W, Q]")) {
     return {};
   }
-  const TensorId u = b.RmsNorm(entries, p.eps);
-  const TensorId flat = b.Reshape(u, S(w, n * rows));
+  TensorId all = d.Packed(entries);
+  std::uint64_t total_n = n;
+  if (d.count() == 3 && d.s(2).valid()) {
+    const TensorDesc& pd = d.t(d.s(2));
+    if (!d.check(pd.ne(0) == w && pd.ne(1) == rows && pd.ne(2) == 1 && pd.ne(3) == 1,
+                 GraphError::kShape, "block_mix partial expects [W, R]")) {
+      return {};
+    }
+    const TensorId last = b.Reshape(d.Packed(d.s(2)), S(w, 1, rows));
+    all = b.Concat(all, last, 1);
+    total_n = n + 1;
+  }
+  const TensorId u = b.RmsNorm(all, p.eps);
+  const TensorId flat = b.Reshape(u, S(w, total_n * rows));
   const TensorId qf = qd.format.encoding == format::Encoding::kF32
                           ? queries
                           : b.Convert(queries, format::Encoding::kF32);
   const TensorId scores =
-      q == 1 ? b.Reshape(b.MatMul(flat, qf), S(n, 1, rows))
-             : b.Cont(b.Permute(b.Reshape(b.MatMul(queries, flat), S(q, n, rows)), {1, 0, 2, 3}));
+      q == 1 ? b.Reshape(b.MatMul(flat, qf), S(total_n, 1, rows))
+             : b.Cont(b.Permute(b.Reshape(b.MatMul(queries, flat), S(q, total_n, rows)),
+                                {1, 0, 2, 3}));
   const TensorId probs =
       b.SoftMax(scores, {}, {}, SoftMaxParams{.scale = 1.0f / std::sqrt(static_cast<float>(w))});
   return One(b.MatMul(b.Cont(b.Transpose(u)), probs));
@@ -1638,7 +1651,7 @@ Outputs DecomposeMoeRouter(D& d, const ParamBytes& params) {
 
 Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(6, 10)) {
+  if (!d.need(5, 10)) {
     return {};
   }
   const auto p = Get<MoeExpertsParams>(params);
@@ -1672,6 +1685,13 @@ Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
   }
   const TensorId down = b.MatMulId(d.s(1), b.Glu(gate, up, p.glu), d.s(3));
   const TensorId routed = b.ExpertReduce(down, weights, d.s(3), d.s(9));
+  if (!d.s(5).valid()) {
+    if (!d.check(!d.s(6).valid(), GraphError::kShape,
+                 "a shared expert gate requires a shared expert")) {
+      return {};
+    }
+    return One(routed);
+  }
   // An ungated shared expert (no gate logit) adds as it is.
   const TensorId shared =
       d.s(6).valid() ? b.Mul(d.s(5), b.Unary(d.s(6), UnaryFn::kSigmoid)) : d.s(5);

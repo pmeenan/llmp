@@ -5912,7 +5912,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kBlockMix: {
       const auto p = n.Params<ir::BlockMixParams>();
-      ggml_tensor* t = BlockMix(c_, src(0), src(1), p.eps);
+      ggml_tensor* partial = n.nsrc >= 3 && n.src[2].valid() ? src(2) : nullptr;
+      ggml_tensor* t = BlockMix(c_, src(0), src(1), p.eps, partial);
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "block mix"); !valid) return valid;
       Node(t, id);
       set(0, t);
@@ -6057,6 +6058,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       // added as it is.
       ggml_tensor* slot_weights = p.scale_input ? weights : nullptr;
       ggml_tensor* sum_weights = p.scale_input ? nullptr : weights;
+      ggml_tensor* shared = n.source(5).valid() ? src(5) : nullptr;
+      ggml_tensor* shared_gate = n.source(6).valid() ? src(6) : nullptr;
+      if (shared == nullptr && shared_gate != nullptr) {
+        return Refused("a shared expert gate requires a shared expert");
+      }
+      const float gate_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.limit : 0.0f;
+      const float up_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : 0.0f;
       std::vector<ggml_tensor*> inner;
       ggml_tensor* t = nullptr;
       if (nt <= kMoeGemvWaveTokens) {
@@ -6064,20 +6072,21 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(x, id);
         ggml_tensor* act = MoeGemvSwiglu(c_, experts, x, src(3), f, src(7), src(8),
                                          moe::ExpertLayout::gate_up_codes(),
-                                         layout.gate_up_scales(), slot_weights);
+                                         layout.gate_up_scales(), slot_weights, gate_cap, up_cap);
         ggml_tensor* down = MoeGemv(c_, experts, act, src(3), width, 0, width, layout.down_codes(),
                                     layout.down_scales());
-        t = MoeCombine(c_, down, src(3), src(9), sum_weights, src(5), src(6));
+        t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
         inner = {act, down};
       } else {
         ggml_tensor* route = MoeRoute(c_, src(3), e);
         ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
         ggml_tensor* d1 = MoeGemm(c_, a1, route, experts, 2 * f, moe::ExpertLayout::gate_up_codes(),
                                   layout.gate_up_scales());
-        ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights);
+        ggml_tensor* a2 =
+            MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights, gate_cap, up_cap);
         ggml_tensor* d2 =
             MoeGemm(c_, a2, route, experts, width, layout.down_codes(), layout.down_scales());
-        t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, src(5), src(6));
+        t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, shared, shared_gate);
         inner = {route, a1, d1, a2, d2};
       }
       for (ggml_tensor* x : inner) Node(x, id);
@@ -7288,8 +7297,9 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     ggml_tensor* ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, used, nt);
     ggml_tensor* scale = ggml_new_tensor_1d(c, GGML_TYPE_F32, e);
     ggml_tensor* weights = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, used, nt);
-    ggml_tensor* shared = ggml_new_tensor_2d(c, GGML_TYPE_F32, width, nt);
-    ggml_tensor* gate = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nt);
+    ggml_tensor* shared =
+        n.source(5).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, width, nt) : nullptr;
+    ggml_tensor* gate = n.source(6).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nt) : nullptr;
     if (nt <= kMoeGemvWaveTokens) {
       ggml_tensor* x3 = ggml_reshape_3d(c, x, width, 1, nt);
       ggml_tensor* act = MoeGemvSwiglu(c, experts, x3, ids, f, scale, scale,

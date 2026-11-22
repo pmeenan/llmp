@@ -133,7 +133,9 @@ __device__ __forceinline__ float WarpSum32(float v) {
 // weighted sum over entries in one output pass.
 __global__ void __launch_bounds__(256)
     BlockMixKernel(const float* __restrict__ entries, const float* __restrict__ queries,
-                   float* __restrict__ out, int w, int n, int q, float eps) {
+                   const float* __restrict__ partial, float* __restrict__ out, int w,
+                   int n_entries, int total_n, int q, std::int64_t e_s1, std::int64_t e_s2,
+                   float eps) {
   __shared__ float warp_ss[8][16];
   __shared__ float warp_dot[8][4][16];
   __shared__ float w_eff[4][16];
@@ -144,19 +146,23 @@ __global__ void __launch_bounds__(256)
   const std::int64_t r = blockIdx.x;
   const float inv_w = 1.0f / static_cast<float>(w);
   const float inv_sqrt_w = rsqrtf(static_cast<float>(w));
-  const float* row_entries = entries + (r * n) * w;
-  const bool vec4 =
-      ((w & 3) == 0) &&
-      (((reinterpret_cast<std::uintptr_t>(entries) | reinterpret_cast<std::uintptr_t>(queries) |
-         reinterpret_cast<std::uintptr_t>(out)) &
-        15U) == 0);
+  const float* row_entries = entries + r * e_s2;
+  const float* row_partial = partial != nullptr ? partial + r * w : nullptr;
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(entries) | reinterpret_cast<std::uintptr_t>(queries) |
+      reinterpret_cast<std::uintptr_t>(out) |
+      (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial) : 0U);
+  const bool vec4 = ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) &&
+                    ((align_mask & 15U) == 0);
 
   if (vec4) {
     const int w4 = w >> 2;
+    const std::int64_t e_s1_4 = e_s1 >> 2;
     const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    const auto* row_p4 = reinterpret_cast<const float4*>(row_partial);
     const auto* q4 = reinterpret_cast<const float4*>(queries);
-    for (int i = 0; i < n; ++i) {
-      const float4* ei = row_e4 + static_cast<std::int64_t>(i) * w4;
+    for (int i = 0; i < total_n; ++i) {
+      const float4* ei = i < n_entries ? row_e4 + static_cast<std::int64_t>(i) * e_s1_4 : row_p4;
       float ss = 0.0f;
       float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (int c = tid; c < w4; c += 256) {
@@ -175,8 +181,9 @@ __global__ void __launch_bounds__(256)
       }
     }
   } else {
-    for (int i = 0; i < n; ++i) {
-      const float* ei = row_entries + static_cast<std::int64_t>(i) * w;
+    for (int i = 0; i < total_n; ++i) {
+      const float* ei = i < n_entries ? row_entries + static_cast<std::int64_t>(i) * e_s1
+                                      : row_partial;
       float ss = 0.0f;
       float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (std::int64_t c = tid; c < w; c += 256) {
@@ -198,7 +205,7 @@ __global__ void __launch_bounds__(256)
 
   if (tid == 0) {
     float inv_rms[16];
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < total_n; ++i) {
       float total_ss = 0.0f;
       for (int wp = 0; wp < 8; ++wp) total_ss += warp_ss[wp][i];
       inv_rms[i] = rsqrtf(total_ss * inv_w + eps);
@@ -206,19 +213,19 @@ __global__ void __launch_bounds__(256)
     for (int k = 0; k < q; ++k) {
       float scores[16];
       float m = -INFINITY;
-      for (int i = 0; i < n; ++i) {
+      for (int i = 0; i < total_n; ++i) {
         float total_dot = 0.0f;
         for (int wp = 0; wp < 8; ++wp) total_dot += warp_dot[wp][k][i];
         scores[i] = (total_dot * inv_rms[i]) * inv_sqrt_w;
         m = fmaxf(m, scores[i]);
       }
       float sum = 0.0f;
-      for (int i = 0; i < n; ++i) {
+      for (int i = 0; i < total_n; ++i) {
         scores[i] = expf(scores[i] - m);
         sum += scores[i];
       }
       const float inv_sum = 1.0f / sum;
-      for (int i = 0; i < n; ++i) {
+      for (int i = 0; i < total_n; ++i) {
         w_eff[k][i] = (scores[i] * inv_sum) * inv_rms[i];
       }
     }
@@ -228,13 +235,16 @@ __global__ void __launch_bounds__(256)
   float* row_out = out + (r * q) * w;
   if (vec4) {
     const int w4 = w >> 2;
+    const std::int64_t e_s1_4 = e_s1 >> 2;
     const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    const auto* row_p4 = reinterpret_cast<const float4*>(row_partial);
     auto* row_o4 = reinterpret_cast<float4*>(row_out);
     for (int c = tid; c < w4; c += 256) {
       float4 acc[4] = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f),
                        make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-      for (int i = 0; i < n; ++i) {
-        const float4 x = row_e4[static_cast<std::int64_t>(i) * w4 + c];
+      for (int i = 0; i < total_n; ++i) {
+        const float4 x =
+            i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c];
         for (int k = 0; k < q; ++k) {
           const float wf = w_eff[k][i];
           acc[k].x += wf * x.x;
@@ -250,8 +260,9 @@ __global__ void __launch_bounds__(256)
   } else {
     for (std::int64_t c = tid; c < w; c += 256) {
       float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      for (int i = 0; i < n; ++i) {
-        const float x = row_entries[static_cast<std::int64_t>(i) * w + c];
+      for (int i = 0; i < total_n; ++i) {
+        const float x =
+            i < n_entries ? row_entries[static_cast<std::int64_t>(i) * e_s1 + c] : row_partial[c];
         for (int k = 0; k < q; ++k) {
           acc[k] += w_eff[k][i] * x;
         }
@@ -2142,14 +2153,19 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* entries = node->src[0];
     const ggml_tensor* queries = node->src[1];
+    const ggml_tensor* partial = node->src[2];
     const int w = static_cast<int>(entries->ne[0]);
-    const int n = static_cast<int>(entries->ne[1]);
+    const int n_entries = static_cast<int>(entries->ne[1]);
+    const int total_n = n_entries + (partial != nullptr ? 1 : 0);
     const int rows = static_cast<int>(entries->ne[2]);
     const int q = static_cast<int>(queries->ne[1]);
     const float eps = LlmpOpFloat(node, 0);
     BlockMixKernel<<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
         static_cast<const float*>(entries->data), static_cast<const float*>(queries->data),
-        static_cast<float*>(node->data), w, n, q, eps);
+        partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
+        static_cast<float*>(node->data), w, n_entries, total_n, q,
+        static_cast<std::int64_t>(entries->nb[1] / sizeof(float)),
+        static_cast<std::int64_t>(entries->nb[2] / sizeof(float)), eps);
   });
 }
 

@@ -1885,8 +1885,8 @@ TEST(IrTest, MoeExpertsScaleInputIsMoeExpertsFlagAlone) {
   const auto accepted = infer(FusedKind::kMoeExperts, 16, std::byte{1});
   ASSERT_FALSE(accepted);
   EXPECT_NE(accepted.error().error, GraphError::kParams) << accepted.error().detail;
-  // The gate logit (source 6) is optional: six sources suffice.
-  EXPECT_EQ(Traits(Fused(FusedKind::kMoeExperts))->required_sources, 6U);
+  // The shared expert (source 5) and gate logit (source 6) are optional: five sources suffice.
+  EXPECT_EQ(Traits(Fused(FusedKind::kMoeExperts))->required_sources, 5U);
 }
 
 // A plan constant given its content digests by it: the partitioner's

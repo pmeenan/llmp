@@ -1828,8 +1828,9 @@ Status LaunchGrouped(const Args& a, Stream stream) {
     if (a.rows <= 4) return LaunchGroupedVectorForm<D, 4>(a, stream);
   }
   if constexpr (!std::is_same_v<typename D::Mma, float>) {
-    if (a.tile_rows == 64 &&
-        PipeTaken(a.tile_form, std::is_same_v<D, AffineSplit>, VectorOutsDevice())) {
+    constexpr bool kScreenedPipe = std::is_same_v<D, AffineSplit> ||
+                                   std::is_same_v<D, Mxfp8Split> || std::is_same_v<D, Mxfp8Atoms>;
+    if (a.tile_rows == 64 && PipeTaken(a.tile_form, kScreenedPipe, VectorOutsDevice())) {
       GroupedPipeKernel<D><<<dim3(Blocks(a.outputs, kPipeN), a.experts_count,
                                   GroupedPipeSplit(a.pairs, a.experts_count)),
                              kPipeThreads, 0, s>>>(a);

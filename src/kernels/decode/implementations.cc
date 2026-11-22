@@ -905,9 +905,10 @@ Declared Declare(const Bound& b) {
     d.variant +=
         b.tmpl == Template::kGrouped
             ? std::format(
-                  "; at most {} tokens on sm_121 in launch.h GroupedVectorRows' K 2048 screen, a "
-                  "warp an output row over each expert's pairs with F32 inputs "
-                  "(GroupedVectorKernel), else the tiles, so not row-invariant",
+                  "; at most {} tokens on sm_121 in launch.h GroupedVectorRows (AffineSplit at K "
+                  "2048; Mxfp8Split and Mxfp8Atoms at any K), a warp an output row over each "
+                  "expert's pairs with F32 inputs (GroupedVectorKernel), else the tiles, so not "
+                  "row-invariant",
                   GroupedVectorRows(b.gate, 2048))
             : std::string(
                   "; the tensor-core form by the device's measured table at this row "

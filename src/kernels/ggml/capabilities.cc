@@ -1698,17 +1698,27 @@ bool AcceptsBlockMix(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::BlockMixParams>(q);
   const auto* entries = Operand(q, 0);
   const auto* queries = Operand(q, 1);
+  const auto* partial = Operand(q, 2);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !p || !entries || !queries || !out || !(p->eps > 0.0F) || !std::isfinite(p->eps))
     return false;
   const std::uint64_t w = entries->ne[0], n = entries->ne[1], rows = entries->ne[2];
+  const std::uint64_t total_n = n + (partial != nullptr ? 1U : 0U);
   const std::uint64_t qn = queries->ne[1];
   using Ne = std::array<std::uint64_t, 4>;
-  if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX) || n == 0 || n > 16 || qn == 0 ||
+  if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX) || n == 0 || total_n > 16 || qn == 0 ||
       qn > 4 || rows == 0 || rows > 65535 || entries->ne[3] != 1 ||
       queries->ne != Ne{w, qn, 1, 1} || out->ne != Ne{w, qn, rows, 1})
     return false;
-  return (!entries->memory || PackedOf(entries, 4)) && (!queries->memory || PackedOf(queries, 4)) &&
+  if (partial != nullptr && (partial->encoding != Encoding::kF32 ||
+                             partial->layout != Layout::kDense || partial->ne != Ne{w, rows, 1, 1}))
+    return false;
+  if (entries->memory &&
+      (entries->memory->nb[0] != 4 || entries->memory->nb[1] % 4 != 0 ||
+       entries->memory->nb[2] % 4 != 0 || entries->memory->nb[1] < w * 4))
+    return false;
+  return (!queries->memory || PackedOf(queries, 4)) &&
+         (!partial || !partial->memory || PackedOf(partial, 4)) &&
          (!out->memory || PackedOf(out, 4));
 }
 
@@ -3758,9 +3768,15 @@ bool AcceptsMoeRouter(const ex::CapabilityQuery& q) {
 // W4A16 products.
 bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
-  if (!Built(q) || q.arch != kCutlassArch || !p || p->glu.kind != ir::GluKind::kSwiGlu ||
+  if (!Built(q) || q.arch != kCutlassArch || !p ||
+      (p->glu.kind != ir::GluKind::kSwiGlu && p->glu.kind != ir::GluKind::kSwiGluSoftcap) ||
       p->glu.swapped || !Has(q, 7) || !Has(q, 8) || !Has(q, 9))
     return false;
+  if (p->glu.kind == ir::GluKind::kSwiGluSoftcap &&
+      (!std::isfinite(p->glu.limit) || !(p->glu.limit > 0.0F) ||
+       !std::isfinite(p->glu.up_limit) || !(p->glu.up_limit > 0.0F)))
+    return false;
+  if (!Has(q, 5) && Has(q, 6)) return false;
   if (!p->scale_input && Has(q, 6)) return true;
   // Per linear: both expert tables' checkpoint declared them W4A4 (their
   // formats' fp4_inputs), and the stage's policy names it.

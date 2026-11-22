@@ -3242,19 +3242,18 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const auto sum = SharedSumAt(c, anchor, true);
-  if (!sum) {
-    return std::nullopt;
-  }
   Building b(c);
   // A scale tied to both gate and up may share one gathered chain (Add
   // takes a node once).
   if (!b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu, gl, mi2,
-              gd->rs, gd->rp, gd->gr, anchor, sum->add}) ||
+              gd->rs, gd->rp, gd->gr, anchor}) ||
       (scale_input && !b.Add({rp, rw, in, fill})) ||
-      (sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
+      (sum && !b.Add(sum->add)) ||
+      (sum && sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
     return std::nullopt;
   }
-  const std::array<TensorId, 1> outs = {c.node(sum->add).out[0]};
+  const NodeId out_node = sum ? sum->add : anchor;
+  const std::array<TensorId, 1> outs = {c.node(out_node).out[0]};
   if (!b.Closed(outs)) {
     return std::nullopt;
   }
@@ -3264,21 +3263,30 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
       .hidden = static_cast<std::uint32_t>(c.tensor(c.node(v1).out[0]).ne(0)),
       .scale_input = scale_input};
   const std::array<TensorId, 10> s = {
-      c.node(mi1).src[0], c.node(mi2).src[0], x,         ids,       weights,
-      sum->shared,        sum->logit,         gg->scale, gu->scale, gd->scale};
+      c.node(mi1).src[0],
+      c.node(mi2).src[0],
+      x,
+      ids,
+      weights,
+      sum ? sum->shared : TensorId{},
+      sum ? sum->logit : TensorId{},
+      gg->scale,
+      gu->scale,
+      gd->scale};
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!Has(c, ir::Fused(FusedKind::kMoeExperts), Descs(c, s), o, ir::ToBytes(params))) {
     return std::nullopt;
   }
-  const NodeId add = sum->add;
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
-    ContextOf(r, g.node(add));
+    ContextOf(r, g.node(out_node));
     std::array<TensorId, 10> src{};
-    for (std::size_t i = 0; i < s.size(); ++i) src.at(i) = r.Map(s.at(i));
-    r.Set(g.node(add).out[0], r.builder().Fused(FusedKind::kMoeExperts, src, params)[0]);
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      src.at(i) = s.at(i).valid() ? r.Map(s.at(i)) : TensorId{};
+    }
+    r.Set(g.node(out_node).out[0], r.builder().Fused(FusedKind::kMoeExperts, src, params)[0]);
   };
-  return b.Finish({{add, 0}}, std::move(emit));
+  return b.Finish({{out_node, 0}}, std::move(emit));
 }
 
 // routed_experts: separate gate and up products of the routed experts, their

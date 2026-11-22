@@ -437,7 +437,8 @@ __device__ __forceinline__ float Sigmoid(float x) { return 1.0f / (1.0f + expf(-
 __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g_in,
                                 const float* __restrict__ gate_scale,
                                 const float* __restrict__ up_scale,
-                                const float* __restrict__ slot_weights, Route r, Quantized out) {
+                                const float* __restrict__ slot_weights, float gate_cap,
+                                float up_cap, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
   extern __shared__ float act[];
   __shared__ float warp_amax[32];
@@ -463,10 +464,20 @@ __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float
   const float gs = gate_scale[e];
   const float us = up_scale[e];
   const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
-  for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
-    const float gate = (__bfloat162float(dr[i]) * g) * gs;
-    const float up = (__bfloat162float(dr[f + i]) * g) * us;
-    act[i] = Silu(gate) * up;
+  if (gate_cap > 0.0f) {
+    const float inv_gc = 1.0f / gate_cap;
+    const float inv_uc = 1.0f / up_cap;
+    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
+      const float gate = (__bfloat162float(dr[i]) * g) * gs;
+      const float up = (__bfloat162float(dr[f + i]) * g) * us;
+      act[i] = (gate_cap * tanhf(gate * inv_gc) * Sigmoid(gate)) * (up_cap * tanhf(up * inv_uc));
+    }
+  } else {
+    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
+      const float gate = (__bfloat162float(dr[i]) * g) * gs;
+      const float up = (__bfloat162float(dr[f + i]) * g) * us;
+      act[i] = Silu(gate) * up;
+    }
   }
   __syncthreads();
   const float row_scale = BlockAmax(act, f, warp_amax);
@@ -523,10 +534,13 @@ __global__ void CombineSorted(const __nv_bfloat16* __restrict__ d, const float* 
                                  __fmul_rn((v.z * gj) * ds, w), __fmul_rn((v.w * gj) * ds, w));
     acc = j == 0 ? e : make_float4(acc.x + e.x, acc.y + e.y, acc.z + e.z, acc.w + e.w);
   }
-  const float sg = shared_gate != nullptr ? Sigmoid(shared_gate[t]) : 1.0f;
-  const float4 s = shared[i];
-  dst[i] = make_float4(acc.x + __fmul_rn(s.x, sg), acc.y + __fmul_rn(s.y, sg),
-                       acc.z + __fmul_rn(s.z, sg), acc.w + __fmul_rn(s.w, sg));
+  if (shared != nullptr) {
+    const float sg = shared_gate != nullptr ? Sigmoid(shared_gate[t]) : 1.0f;
+    const float4 s = shared[i];
+    acc = make_float4(acc.x + __fmul_rn(s.x, sg), acc.y + __fmul_rn(s.y, sg),
+                      acc.z + __fmul_rn(s.z, sg), acc.w + __fmul_rn(s.w, sg));
+  }
+  dst[i] = acc;
 }
 
 // ------------------------------------------------------------------ decode
@@ -552,6 +566,8 @@ struct GemvArgs {
   // routing's, each slot's gate and up sums times its weight (the 8-bit
   // quantization of x is scale-invariant per block, up to rounding).
   const float* slot_weights;
+  float gate_cap;
+  float up_cap;
   float* y;
 };
 
@@ -563,7 +579,12 @@ __device__ __forceinline__ float GemvSwiglu(const GemvArgs& a, int slot, int e, 
     gate *= w;
     up *= w;
   }
-  return Silu(gate * a.gate_scale[e]) * (up * a.up_scale[e]);
+  const float g = gate * a.gate_scale[e];
+  const float u = up * a.up_scale[e];
+  if (a.gate_cap > 0.0f) {
+    return (a.gate_cap * tanhf(g / a.gate_cap) * Sigmoid(g)) * (a.up_cap * tanhf(u / a.up_cap));
+  }
+  return Silu(g) * u;
 }
 
 constexpr int kGemvRows = 8;  // weight rows a warp computes, reusing its x
@@ -1180,7 +1201,8 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
         static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
         static_cast<const float*>(node->src[3]->data),
         static_cast<const float*>(node->src[4]->data),
-        node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr, r, out);
+        node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr,
+        LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), r, out);
   });
 }
 
@@ -1195,17 +1217,18 @@ std::expected<void, KernelFailure> RunMoeCombineSorted(LaunchContext& launch, gg
         .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
         .experts = static_cast<std::uint64_t>(r.experts)};
     const Quantized a = QuantizedOf(node->src[1]->data, in);
-    // Unweighted or ungated (LlmpOpInt 3, 4): those slots left out.
+    // Unweighted, ungated or shared-less (LlmpOpInt 3, 4, 5): those slots
+    // left out.
     int at = 4;
     const ggml_tensor* weights = LlmpOpInt(node, 3) == 1 ? nullptr : node->src[at++];
-    const ggml_tensor* shared = node->src[at++];
+    const ggml_tensor* shared = LlmpOpInt(node, 5) == 1 ? nullptr : node->src[at++];
     const ggml_tensor* gate = LlmpOpInt(node, 4) == 1 ? nullptr : node->src[at];
     const std::int64_t total4 = ggml_nelements(node) / 4;
     CombineSorted<<<Blocks(total4, 256), 256, 0, context.stream()>>>(
         static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
         static_cast<const float*>(node->src[3]->data),
         weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
-        static_cast<const float4*>(shared->data),
+        shared != nullptr ? static_cast<const float4*>(shared->data) : nullptr,
         gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
         static_cast<float4*>(node->data), r, static_cast<int>(node->ne[0] / 4), total4);
   });
@@ -1240,6 +1263,8 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
                      .slot_weights = glu && node->src[5] != nullptr
                                          ? static_cast<const float*>(node->src[5]->data)
                                          : nullptr,
+                     .gate_cap = glu ? LlmpOpFloat(node, 4) : 0.0f,
+                     .up_cap = glu ? LlmpOpFloat(node, 5) : 0.0f,
                      .y = static_cast<float*>(node->data)};
     const int outputs = glu ? kGemvOutputs<true> : kGemvOutputs<false>;
     const std::int64_t per_block = 8LL * outputs;

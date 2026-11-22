@@ -568,13 +568,14 @@ ggml_tensor* MoeGlu(ggml_context* context, ggml_tensor* gate, ggml_tensor* up, g
 ggml_tensor* MoeCombine(ggml_context* context, ggml_tensor* down, ggml_tensor* ids,
                         ggml_tensor* down_scale, ggml_tensor* weights, ggml_tensor* shared,
                         ggml_tensor* shared_gate) {
-  if (weights == nullptr || shared_gate == nullptr) {
-    // Unweighted (LlmpOpInt 1) or ungated (2): those slots left out too.
+  if (weights == nullptr || shared == nullptr || shared_gate == nullptr) {
+    // Unweighted (LlmpOpInt 1), ungated (2) or shared-less (3): those slots
+    // left out too.
     return WithInts(
         CustomPresent(context, GGML_TYPE_F32, {down->ne[0], down->ne[2], 1, 1},
                       {down, ids, down_scale, weights, shared, shared_gate}, kTagMoeCombine.data()),
         {down_scale == nullptr ? 1 : 0, weights == nullptr ? 1 : 0,
-         shared_gate == nullptr ? 1 : 0});
+         shared_gate == nullptr ? 1 : 0, shared == nullptr ? 1 : 0});
   }
   if (down_scale == nullptr) {
     // Unscaled (LlmpOpInt(node, 0) == 1): the scale's slot left out.
@@ -952,25 +953,32 @@ ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
 
 ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                             ggml_tensor* route, ggml_tensor* gate_scale, ggml_tensor* up_scale,
-                            ggml_tensor* slot_weights) {
+                            ggml_tensor* slot_weights, float gate_cap, float up_cap) {
   const RouteExtents r = ExtentsOf(route);
   const std::int64_t f = d->ne[0] / 2;
-  return WithInts(
+  ggml_tensor* node = WithInts(
       CustomPresent(context, GGML_TYPE_I8, {QuantBytes(r, f), 1, 1, 1},
                     {d, a, route, gate_scale, up_scale, slot_weights}, kTagMoeGluQuantize.data()),
       {r.experts, r.used, r.tokens, f});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (4 * sizeof(float)),
+              &gate_cap, sizeof(gate_cap));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (5 * sizeof(float)), &up_cap,
+              sizeof(up_cap));
+  return node;
 }
 
 ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                               ggml_tensor* route, ggml_tensor* down_scale, ggml_tensor* weights,
                               ggml_tensor* shared, ggml_tensor* shared_gate) {
   const RouteExtents r = ExtentsOf(route);
-  // Unweighted (LlmpOpInt 3) or ungated (4): those slots left out.
+  // Unweighted (LlmpOpInt 3), ungated (4) or shared-less (5): those slots
+  // left out.
   return WithInts(
       CustomPresent(context, GGML_TYPE_F32, {d->ne[0], r.tokens, 1, 1},
                     {d, a, route, down_scale, weights, shared, shared_gate},
                     kTagMoeCombineSorted.data()),
-      {r.experts, r.used, r.tokens, weights == nullptr ? 1 : 0, shared_gate == nullptr ? 1 : 0});
+      {r.experts, r.used, r.tokens, weights == nullptr ? 1 : 0, shared_gate == nullptr ? 1 : 0,
+       shared == nullptr ? 1 : 0});
 }
 
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
@@ -985,12 +993,18 @@ ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x
 ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
                            ggml_tensor* ids, std::int64_t f, ggml_tensor* gate_scale,
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
-                           std::uint64_t scales_offset, ggml_tensor* slot_weights) {
-  return WithInts(
+                           std::uint64_t scales_offset, ggml_tensor* slot_weights, float gate_cap,
+                           float up_cap) {
+  ggml_tensor* node = WithInts(
       CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
                     {weights, x, ids, gate_scale, up_scale, slot_weights}, kTagMoeGemv.data()),
       {0, 2 * f, static_cast<std::int64_t>(codes_offset),
        static_cast<std::int64_t>(scales_offset)});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (4 * sizeof(float)),
+              &gate_cap, sizeof(gate_cap));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (5 * sizeof(float)), &up_cap,
+              sizeof(up_cap));
+  return node;
 }
 
 bool IsMoeGemvSwiglu(const ggml_tensor* node) { return node != nullptr && node->src[3] != nullptr; }
@@ -2083,12 +2097,17 @@ std::expected<void, KernelFailure> CheckMoeGlu(const ggml_tensor* node) {
 
 std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node) {
   // Unscaled (a GGUF checkpoint's experts), unweighted (input-scaled
-  // routing's unit weights) or ungated (a shared expert without a gate):
-  // those slots left out.
+  // routing's unit weights), ungated (a shared expert without a gate) or
+  // shared-less: those slots left out.
   const bool unscaled = node != nullptr && LlmpOpInt(node, 0) == 1;
   const bool unweighted = node != nullptr && LlmpOpInt(node, 1) == 1;
   const bool ungated = node != nullptr && LlmpOpInt(node, 2) == 1;
-  const int count = 6 - (unscaled ? 1 : 0) - (unweighted ? 1 : 0) - (ungated ? 1 : 0);
+  const bool noshared = node != nullptr && LlmpOpInt(node, 3) == 1;
+  if (noshared && !ungated) {
+    return Rejected("a shared expert gate requires a shared expert");
+  }
+  const int count =
+      6 - (unscaled ? 1 : 0) - (unweighted ? 1 : 0) - (ungated ? 1 : 0) - (noshared ? 1 : 0);
   if (auto checked = CheckCustom(node, LlmpOp::kMoeCombine, count); !checked) {
     return checked;
   }
@@ -2097,7 +2116,7 @@ std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node) {
   const ggml_tensor* ids = node->src[1];
   const ggml_tensor* down_scale = unscaled ? nullptr : node->src[at++];
   const ggml_tensor* weights = unweighted ? nullptr : node->src[at++];
-  const ggml_tensor* shared = node->src[at++];
+  const ggml_tensor* shared = noshared ? nullptr : node->src[at++];
   const ggml_tensor* shared_gate = ungated ? nullptr : node->src[at];
   const std::int64_t width = down->ne[0];
   const std::int64_t used = down->ne[1];
@@ -2110,24 +2129,25 @@ std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node) {
   const bool bf16_down = down->type == GGML_TYPE_BF16;
   if (!IsF32(node) || (!bf16_down && !IsF32(down)) || down->ne[3] != 1 ||
       !ExpertIds(ids, used, t) ||
-      (weights != nullptr && (!IsF32(weights) || !Shaped(weights, 1, used, t))) || !IsF32(shared) ||
-      !Shaped(shared, width, t, 1) ||
+      (weights != nullptr && (!IsF32(weights) || !Shaped(weights, 1, used, t))) ||
+      (shared != nullptr && (!IsF32(shared) || !Shaped(shared, width, t, 1))) ||
       (shared_gate != nullptr && (!IsF32(shared_gate) || !Shaped(shared_gate, 1, t, 1))) ||
       !Shaped(node, width, t, 1)) {
     return Rejected(
-        "F32/BF16 products [width, used, t], ids [used, t], weights [1, used, t], a shared product "
-        "[width, t] and its gate [1, t]");
+        "F32/BF16 products [width, used, t], ids [used, t], weights [1, used, t], optional shared "
+        "product [width, t] and its gate [1, t]");
   }
   if (width % 4 != 0 || !Aligned(node, 16) || !Aligned(down, bf16_down ? 8 : 16) ||
-      !Aligned(shared, 16) || (weights != nullptr && !Aligned(weights, sizeof(float))) ||
+      (shared != nullptr && !Aligned(shared, 16)) ||
+      (weights != nullptr && !Aligned(weights, sizeof(float))) ||
       (shared_gate != nullptr && !Aligned(shared_gate, sizeof(float))) ||
       std::cmp_greater(ggml_nelements(node) / 4, kInt32Max)) {
     return Rejected("rows of whole float4s, 16-byte aligned (8-byte for BF16 down), within grid");
   }
-  if (auto dense = CheckDense(node, {down, shared}, ids); !dense) {
+  if (auto dense = CheckDense(node, {down}, ids); !dense) {
     return dense;
   }
-  for (const ggml_tensor* optional : {down_scale, weights, shared_gate}) {
+  for (const ggml_tensor* optional : {down_scale, weights, shared, shared_gate}) {
     if (optional == nullptr) continue;
     if (auto dense = CheckDense(node, {optional}); !dense) {
       return dense;
@@ -2264,12 +2284,18 @@ std::expected<void, KernelFailure> CheckMoeGluQuantize(const ggml_tensor* node) 
   // The kernel stages a row's f activations in dynamic shared memory, within
   // the default 48 KiB beside its 32 warp maxima (no attribute is raised).
   constexpr std::int64_t kMostF = ((48 * 1024) - (32 * 4)) / 4 / 64 * 64;
-  if (!SaneExtents(r) || !IsRoute(node->src[2], r) || f <= 0 || f % 64 != 0 || f > kMostF ||
-      d->type != GGML_TYPE_BF16 || !Shaped(d, 2 * f, r.slots(), 1) || !Aligned(d, 16) ||
-      LlmpOpOf(a) != LlmpOp::kMoeQuantize || !IsQuantized(a, node->src[2], r, LlmpOpInt(a, 3)) ||
-      !Vector(node->src[3], r.experts) || !Vector(node->src[4], r.experts) ||
-      !Aligned(node->src[3], sizeof(float)) || !Aligned(node->src[4], sizeof(float)) ||
-      node->type != GGML_TYPE_I8 || !Shaped(node, QuantBytes(r, f), 1, 1) || !Aligned(node, 16)) {
+  const float gate_cap = LlmpOpFloat(node, 4);
+  const float up_cap = LlmpOpFloat(node, 5);
+  const bool valid_caps = (gate_cap == 0.0f && up_cap == 0.0f) ||
+                          (std::isfinite(gate_cap) && gate_cap > 0.0f && std::isfinite(up_cap) &&
+                           up_cap > 0.0f);
+  if (!valid_caps || !SaneExtents(r) || !IsRoute(node->src[2], r) || f <= 0 || f % 64 != 0 ||
+      f > kMostF || d->type != GGML_TYPE_BF16 || !Shaped(d, 2 * f, r.slots(), 1) ||
+      !Aligned(d, 16) || LlmpOpOf(a) != LlmpOp::kMoeQuantize ||
+      !IsQuantized(a, node->src[2], r, LlmpOpInt(a, 3)) || !Vector(node->src[3], r.experts) ||
+      !Vector(node->src[4], r.experts) || !Aligned(node->src[3], sizeof(float)) ||
+      !Aligned(node->src[4], sizeof(float)) || node->type != GGML_TYPE_I8 ||
+      !Shaped(node, QuantBytes(r, f), 1, 1) || !Aligned(node, 16)) {
     return Rejected(
         "BF16 gate and up products [2f, slots], their input's quantization, F32 scales "
         "[experts], into the route's quantized rows of f");
@@ -2285,12 +2311,17 @@ std::expected<void, KernelFailure> CheckMoeGluQuantize(const ggml_tensor* node) 
 }
 
 std::expected<void, KernelFailure> CheckMoeCombineSorted(const ggml_tensor* node) {
-  // Unweighted (input-scaled routing's unit weights) or ungated (a shared
-  // expert without a gate): those slots left out.
+  // Unweighted (input-scaled routing's unit weights), ungated (a shared
+  // expert without a gate) or shared-less: those slots left out.
   const bool unweighted = node != nullptr && LlmpOpInt(node, 3) == 1;
   const bool ungated = node != nullptr && LlmpOpInt(node, 4) == 1;
+  const bool noshared = node != nullptr && LlmpOpInt(node, 5) == 1;
+  if (noshared && !ungated) {
+    return Rejected("a shared expert gate requires a shared expert");
+  }
   if (auto checked = CheckCustom(node, LlmpOp::kMoeCombineSorted,
-                                 7 - (unweighted ? 1 : 0) - (ungated ? 1 : 0));
+                                 7 - (unweighted ? 1 : 0) - (ungated ? 1 : 0) -
+                                     (noshared ? 1 : 0));
       !checked) {
     return checked;
   }
@@ -2299,7 +2330,7 @@ std::expected<void, KernelFailure> CheckMoeCombineSorted(const ggml_tensor* node
   const ggml_tensor* a = node->src[1];
   int at = 4;
   const ggml_tensor* weights = unweighted ? nullptr : node->src[at++];
-  const ggml_tensor* shared = node->src[at++];
+  const ggml_tensor* shared = noshared ? nullptr : node->src[at++];
   const ggml_tensor* shared_gate = ungated ? nullptr : node->src[at];
   const std::int64_t width = d->ne[0];
   if (!SaneExtents(r) || !IsRoute(node->src[2], r) || width <= 0 || width % 4 != 0 ||
@@ -2308,19 +2339,20 @@ std::expected<void, KernelFailure> CheckMoeCombineSorted(const ggml_tensor* node
       !Vector(node->src[3], r.experts) || !Aligned(node->src[3], sizeof(float)) ||
       (weights != nullptr && (!IsF32(weights) || !Shaped(weights, 1, r.used, r.tokens) ||
                               !Aligned(weights, sizeof(float)))) ||
-      !IsF32(shared) || !Shaped(shared, width, r.tokens, 1) || !Aligned(shared, 16) ||
+      (shared != nullptr && (!IsF32(shared) || !Shaped(shared, width, r.tokens, 1) ||
+                             !Aligned(shared, 16))) ||
       (shared_gate != nullptr && (!IsF32(shared_gate) || !Shaped(shared_gate, 1, r.tokens, 1) ||
                                   !Aligned(shared_gate, sizeof(float)))) ||
       !IsF32(node) || !Shaped(node, width, r.tokens, 1) || !Aligned(node, 16) ||
       std::cmp_greater(ggml_nelements(node) / 4, kInt32Max)) {
     return Rejected(
         "BF16 down products [w, slots], their input's quantization, F32 scales [experts], "
-        "weights [1, used, t], a shared product [w, t] and its gate [1, t]");
+        "weights [1, used, t], optional shared product [w, t] and its gate [1, t]");
   }
-  if (auto dense = CheckDense(node, {d, a, node->src[2], node->src[3], shared}); !dense) {
+  if (auto dense = CheckDense(node, {d, a, node->src[2], node->src[3]}); !dense) {
     return dense;
   }
-  for (const ggml_tensor* optional : {weights, shared_gate}) {
+  for (const ggml_tensor* optional : {weights, shared, shared_gate}) {
     if (optional == nullptr) continue;
     if (auto dense = CheckDense(node, {optional}); !dense) {
       return dense;
@@ -2361,8 +2393,14 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
   }
   const ggml_tensor* gate_scale = node->src[3];
   const ggml_tensor* up_scale = node->src[4];
-  if (row0 != 0 || rows != 2 * n || !Vector(gate_scale, w->ne[1]) || !Vector(up_scale, w->ne[1]) ||
-      !Aligned(gate_scale, sizeof(float)) || !Aligned(up_scale, sizeof(float))) {
+  const float gate_cap = LlmpOpFloat(node, 4);
+  const float up_cap = LlmpOpFloat(node, 5);
+  const bool valid_caps = (gate_cap == 0.0f && up_cap == 0.0f) ||
+                          (std::isfinite(gate_cap) && gate_cap > 0.0f && std::isfinite(up_cap) &&
+                           up_cap > 0.0f);
+  if (!valid_caps || row0 != 0 || rows != 2 * n || !Vector(gate_scale, w->ne[1]) ||
+      !Vector(up_scale, w->ne[1]) || !Aligned(gate_scale, sizeof(float)) ||
+      !Aligned(up_scale, sizeof(float))) {
     return Rejected("the SwiGLU form: gate rows then as many up rows, F32 scales [experts]");
   }
   if (!weighted) {
@@ -4766,31 +4804,46 @@ std::expected<void, KernelFailure> CheckSwiGluSoftcap(const ggml_tensor* node) {
 }
 
 ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* queries,
-                      float eps) {
-  auto* node = Custom(context, GGML_TYPE_F32, {entries->ne[0], queries->ne[1], entries->ne[2], 1},
-                      {entries, queries}, kTagBlockMix.data());
+                      float eps, ggml_tensor* partial) {
+  auto* node =
+      partial != nullptr
+          ? Custom(context, GGML_TYPE_F32, {entries->ne[0], queries->ne[1], entries->ne[2], 1},
+                   {entries, queries, partial}, kTagBlockMix.data())
+          : Custom(context, GGML_TYPE_F32, {entries->ne[0], queries->ne[1], entries->ne[2], 1},
+                   {entries, queries}, kTagBlockMix.data());
   return WithFloat(node, 0, eps);
 }
 
 std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node) {
-  if (auto checked = CheckCustom(node, LlmpOp::kBlockMix, 2); !checked) return checked;
+  const bool has_partial = node != nullptr && node->src[2] != nullptr;
+  if (auto checked = CheckCustom(node, LlmpOp::kBlockMix, has_partial ? 3 : 2); !checked)
+    return checked;
   const ggml_tensor* entries = node->src[0];
   const ggml_tensor* queries = node->src[1];
+  const ggml_tensor* partial = has_partial ? node->src[2] : nullptr;
   const float eps = LlmpOpFloat(node, 0);
   if (AnyEmpty({node, entries, queries}) || !AllSane({node, entries, queries}) ||
-      !AllCurrent({node, entries, queries}))
+      !AllCurrent({node, entries, queries}) ||
+      (partial != nullptr && (AnyEmpty({partial}) || !AllSane({partial}) || !AllCurrent({partial}))))
     return Rejected("empty, unmeasurable or stale block mix");
   const auto w = entries->ne[0];
   const auto n = entries->ne[1];
+  const auto total_n = n + (partial != nullptr ? 1 : 0);
   const auto rows = entries->ne[2];
   const auto q = queries->ne[1];
-  if (!IsF32(entries) || !IsF32(queries) || !IsF32(node) || !Packed(entries) || !Packed(queries) ||
+  if (!IsF32(entries) || !IsF32(queries) || !IsF32(node) || entries->nb[0] != sizeof(float) ||
+      entries->nb[1] % sizeof(float) != 0 || entries->nb[2] % sizeof(float) != 0 ||
+      entries->nb[1] < static_cast<std::size_t>(w) * sizeof(float) || !Packed(queries) ||
       !Packed(node) || !Aligned(entries, 4) || !Aligned(queries, 4) || !Aligned(node, 4) ||
       entries->ne[3] != 1 || !Shaped(queries, w, q, 1) || !Shaped(node, w, q, rows) || w < 1 ||
-      w > INT32_MAX || n < 1 || n > 16 || q < 1 || q > 4 || rows < 1 || rows > 65535 ||
-      !std::isfinite(eps) || eps <= 0.0F)
-    return Rejected("packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]");
-  if (!Disjoint(node, entries, false) || !Disjoint(node, queries, false))
+      w > INT32_MAX || n < 1 || total_n > 16 || q < 1 || q > 4 || rows < 1 || rows > 65535 ||
+      !std::isfinite(eps) || eps <= 0.0F ||
+      (partial != nullptr &&
+       (!IsF32(partial) || !Packed(partial) || !Aligned(partial, 4) ||
+        !Shaped(partial, w, rows, 1))))
+    return Rejected("F32 entries [W, 1..16, 1..65535], queries [W, 1..4] and optional partial");
+  if (!Disjoint(node, entries, false) || !Disjoint(node, queries, false) ||
+      (partial != nullptr && !Disjoint(node, partial, false)))
     return Rejected("block mix output overlaps an operand");
   return {};
 }

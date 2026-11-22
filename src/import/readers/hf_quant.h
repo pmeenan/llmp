@@ -74,6 +74,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -116,6 +117,9 @@ struct Quantization {
                                                  // W4A8_MXFP4_FP8 or MIXED_PRECISION
   std::optional<QuantScheme> scheme{};           // a single algorithm's
   std::map<std::string, QuantScheme> layers{};   // MIXED_PRECISION's modules
+  // Parameter-group tensors whose required_activation_quantization declares
+  // NVFP4 (e.g. Inkling 2's per-token nvfp4_e2m1), recorded as fp4_inputs.
+  std::set<std::string> fp4_inputs{};
   std::vector<std::string> exclude{};            // a single algorithm's exclusions
   std::uint32_t block_rows = 0, block_cols = 0;  // HF fine-grained FP8 only
   // HF fine-grained FP8: `activation_scheme` "dynamic" (or absent, which

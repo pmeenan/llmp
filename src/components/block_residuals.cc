@@ -141,9 +141,14 @@ ir::TensorId WriteSlots(ir::Builder& b, ir::TensorId r,
   return out;
 }
 
-// The mixes [width, queries, rows] of entries [width, entries, rows] by
-// the queries [width, queries].
-ir::TensorId Mix(ir::Builder& b, ir::TensorId entries, ir::TensorId queries, float eps) {
+// The mixes [width, queries, rows] of entries [width, entries, rows] (and
+// optional appended partial [width, rows]) by the queries [width, queries].
+ir::TensorId Mix(ir::Builder& b, ir::TensorId entries, ir::TensorId queries, float eps,
+                 ir::TensorId partial = {}) {
+  if (partial.valid()) {
+    const std::array<ir::TensorId, 3> sources{entries, queries, partial};
+    return b.Fused(ir::FusedKind::kBlockMix, sources, ir::BlockMixParams{.eps = eps}).ids[0];
+  }
   const std::array<ir::TensorId, 2> sources{entries, queries};
   return b.Fused(ir::FusedKind::kBlockMix, sources, ir::BlockMixParams{.eps = eps}).ids[0];
 }
@@ -152,15 +157,21 @@ ir::TensorId Mix(ir::Builder& b, ir::TensorId entries, ir::TensorId queries, flo
 ir::TensorId MixOf(ir::Builder& b, ir::TensorId mixes, std::uint64_t query) {
   const ir::TensorDesc d = Desc(b, mixes);
   const format::Shape shape = Shape({d.ne(0), d.ne(2)});
+  if (d.ne(1) == 1 && query == 0) {
+    return b.Reshape(mixes, shape);
+  }
   return b.Cont(b.View(mixes, shape, ViewStrides(d.nb[0], d.nb[2], d.nb[2] * d.ne(2), shape),
                        query * d.nb[1]));
 }
 
-// The entries: slots [0, n) and a [width, rows] partial.
-ir::TensorId Entries(ir::Builder& b, ir::TensorId r, std::uint64_t n, ir::TensorId partial) {
-  const ir::TensorDesc d = Desc(b, r);
-  const ir::TensorId last = b.Reshape(partial, Shape({d.ne(0), 1, d.ne(2)}));
-  return n == 0 ? last : b.Concat(b.Cont(Slots(b, r, 0, n)), last, 1);
+// Mix of slots [0, n) of r and a [width, rows] partial without copying.
+ir::TensorId MixWithPartial(ir::Builder& b, ir::TensorId r, std::uint64_t n, ir::TensorId partial,
+                            ir::TensorId queries, float eps) {
+  if (n == 0) {
+    const ir::TensorDesc d = Desc(b, r);
+    return Mix(b, b.Reshape(partial, Shape({d.ne(0), 1, d.ne(2)})), queries, eps);
+  }
+  return Mix(b, Slots(b, r, 0, n), queries, eps, partial);
 }
 
 // The reference's mix: entries [rows][entries][width] by queries
@@ -348,7 +359,7 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
   }
   if (d.point == "output") {
     const ir::TensorId mix =
-        MixOf(b, Mix(b, Entries(b, f.residual, d.Read(), f.stream), queries(), d.eps), 0);
+        MixOf(b, MixWithPartial(b, f.residual, d.Read(), f.stream, queries(), d.eps), 0);
     F32Parameters<kMixRoles.size()> parameters(f);
     return FragmentOut{.stream = b.Mul(b.RmsNorm(mix, d.norm_eps), parameters.Get(kNorm))};
   }
@@ -356,7 +367,7 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
     const ir::TensorId partial = Slot(b, f.residual, d.blocks);
     const ir::TensorId r = Boundary(d.layer, d.block_layers) ? f.stream : b.Add(partial, f.stream);
     const ir::TensorId mix =
-        MixOf(b, Mix(b, Entries(b, f.residual, d.Read(), r), queries(), d.eps), 0);
+        MixOf(b, MixWithPartial(b, f.residual, d.Read(), r, queries(), d.eps), 0);
     return FragmentOut{.stream = mix, .carry = r};
   }
   // The attention input.
@@ -378,7 +389,7 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
     return FragmentOut{
         .stream = partial, .residual = residual, .carry = partial, .carry2 = partial};
   }
-  const ir::TensorId mixes = Mix(b, Entries(b, f.residual, d.Read(), partial), queries(), d.eps);
+  const ir::TensorId mixes = MixWithPartial(b, f.residual, d.Read(), partial, queries(), d.eps);
   const ir::TensorId q = MixOf(b, mixes, 0);
   return FragmentOut{.stream = q,
                      .residual = residual,
@@ -528,9 +539,9 @@ std::expected<FragmentOut, std::string> GateEmit(Fragment& f) {
   if (d.row >= td.ne(1)) return std::unexpected("gate.message: a query row past its table");
   const format::Shape qs = Shape({w, 1});
   const ir::TensorId query =
-      b.Cont(b.View(table, qs, ViewStrides(td.nb[0], td.nb[1], td.nb[1], qs), d.row * td.nb[1]));
+      b.View(table, qs, ViewStrides(td.nb[0], td.nb[1], td.nb[1], qs), d.row * td.nb[1]);
   const ir::TensorId message =
-      MixOf(b, Mix(b, b.Cont(Slots(b, f.residual, d.blocks + 1, d.messages)), query, d.eps), 0);
+      MixOf(b, Mix(b, Slots(b, f.residual, d.blocks + 1, d.messages), query, d.eps), 0);
   F32Parameters<kGateRoles.size()> parameters(f);
   const ir::TensorId down =
       b.MatMul(f.Weight(kDown), b.Concat(b.RmsNorm(x, d.eps), b.RmsNorm(message, d.eps), 0));

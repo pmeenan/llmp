@@ -81,7 +81,11 @@ constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   // MLX affine (Qwen3.6-35B-A3B's experts) at K 2048: 1.09-1.46x the tiles at 1 to 4
   // tokens (the down products, K 512 and 768, lose and keep the tiles); admitted by the
   // Q35-C9b quality re-gate (docs/experiments/m35-q35c9/README.md).
-  return decoder == DecoderId::kAffineSplit && k == 2048 ? 4U : 0U;
+  if (decoder == DecoderId::kAffineSplit && k == 2048) return 4U;
+  // MXFP8 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
+  // warp-per-row F32 vector kernel avoids 16-row BF16 MMA tile padding.
+  if (decoder == DecoderId::kMxfp8Split || decoder == DecoderId::kMxfp8Atoms) return 4U;
+  return 0U;
 }
 
 // Whether a grouped product at 64-row tiles (more than 16 pairs an expert

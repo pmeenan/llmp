@@ -225,10 +225,12 @@ ggml_tensor* SwiGluSoftcap(ggml_context* context, ggml_tensor* gate, ggml_tensor
 std::expected<void, KernelFailure> CheckSwiGluSoftcap(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSwiGluSoftcap(LaunchContext& launch, ggml_tensor* node);
 
-// llmp.block.mix (ir kBlockMix): entries F32 [W, N, R], queries F32 [W, Q]
-// into packed F32 [W, Q, R]: unweighted RMS norm (eps) of each entry,
-// softmax over N of q · u / sqrt(W), and Σ_i p_i u_i.
-ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* queries, float eps);
+// llmp.block.mix (ir kBlockMix): entries F32 [W, N, R] (strided dim 1/2
+// allowed), queries F32 [W, Q], optional partial F32 [W, R] into packed F32
+// [W, Q, R]: unweighted RMS norm (eps) of each entry, softmax over N of
+// q · u / sqrt(W), and Σ_i p_i u_i.
+ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* queries, float eps,
+                      ggml_tensor* partial = nullptr);
 std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tensor* node);
 
@@ -768,8 +770,9 @@ ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
 // rounding).
 ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                             ggml_tensor* route, ggml_tensor* gate_scale, ggml_tensor* up_scale,
-                            ggml_tensor* slot_weights = nullptr);
-// `weights` or `shared_gate` null: as MoeCombine's.
+                            ggml_tensor* slot_weights = nullptr, float gate_cap = 0.0f,
+                            float up_cap = 0.0f);
+// `weights`, `shared` or `shared_gate` null: as MoeCombine's.
 ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                               ggml_tensor* route, ggml_tensor* down_scale, ggml_tensor* weights,
                               ggml_tensor* shared, ggml_tensor* shared_gate);
@@ -777,13 +780,15 @@ ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
                      std::uint64_t codes_offset, std::uint64_t scales_offset);
 // llmp.moe.gemv's SwiGLU form over a block of 2 · f rows (gate rows,
-// then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]), F32
-// [f, used, t]. With `slot_weights` F32 [1, used, t], gate and up are
-// each times the slot's weight first (as MoeGluQuantize's).
+// then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]) (or
+// softcapped SwiGLU when gate_cap > 0), F32 [f, used, t]. With
+// `slot_weights` F32 [1, used, t], gate and up are each times the slot's
+// weight first (as MoeGluQuantize's).
 ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
                            ggml_tensor* ids, std::int64_t f, ggml_tensor* gate_scale,
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
-                           std::uint64_t scales_offset, ggml_tensor* slot_weights = nullptr);
+                           std::uint64_t scales_offset, ggml_tensor* slot_weights = nullptr,
+                           float gate_cap = 0.0f, float up_cap = 0.0f);
 // Whether a llmp.moe.gemv node is the SwiGLU form.
 bool IsMoeGemvSwiglu(const ggml_tensor* node);
 // The most tokens a graph's own llmp.moe.gemv takes (past them, the

@@ -1413,10 +1413,12 @@ TEST(GgmlLowerQwen38Test, MoeExpertsTakeTheNewFormsOnlyWhereDeclared) {
   ASSERT_TRUE(at.has_value());
   const auto accepts = registry.at(*at).capability->accepts;
   ASSERT_NE(accepts, nullptr);
-  const auto query = [&](bool scale_input, bool gate_logit, bool option, bool gate_up_declared,
-                         bool down_declared) {
+  const auto query = [&](bool scale_input, bool has_shared, bool gate_logit, bool option,
+                         bool gate_up_declared, bool down_declared,
+                         ir::GluParams glu = {.kind = ir::GluKind::kSwiGlu}) {
     std::vector<ex::OperandFormat> operands;
     for (std::uint8_t i = 0; i < 10; ++i) {
+      if (i == 5 && !has_shared) continue;
       if (i == 6 && !gate_logit) continue;
       ex::OperandFormat o{.operand = i};
       if (i < 2) {
@@ -1426,8 +1428,7 @@ TEST(GgmlLowerQwen38Test, MoeExpertsTakeTheNewFormsOnlyWhereDeclared) {
       }
       operands.push_back(o);
     }
-    const ir::MoeExpertsParams params{
-        .glu = {.kind = ir::GluKind::kSwiGlu}, .hidden = 256, .scale_input = scale_input};
+    const ir::MoeExpertsParams params{.glu = glu, .hidden = 256, .scale_input = scale_input};
     const std::array<std::string_view, 1> named{ex::kDeclaredFp4Inputs};
     ex::CapabilityQuery q{.op = ir::Fused(ir::FusedKind::kMoeExperts),
                           .operands = operands,
@@ -1438,16 +1439,26 @@ TEST(GgmlLowerQwen38Test, MoeExpertsTakeTheNewFormsOnlyWhereDeclared) {
     return accepts(q);
   };
   // Qwen3.8's form: as before, declared or not.
-  EXPECT_TRUE(query(false, true, false, false, false));
-  EXPECT_TRUE(query(false, true, true, true, true));
-  for (const auto [scale_input, gate_logit] :
-       {std::pair{true, true}, std::pair{false, false}, std::pair{true, false}}) {
-    EXPECT_TRUE(query(scale_input, gate_logit, true, true, true));
-    EXPECT_FALSE(query(scale_input, gate_logit, false, true, true));
-    EXPECT_FALSE(query(scale_input, gate_logit, true, false, true));
-    EXPECT_FALSE(query(scale_input, gate_logit, true, true, false));
-    EXPECT_FALSE(query(scale_input, gate_logit, false, false, false));
+  EXPECT_TRUE(query(false, true, true, false, false, false));
+  EXPECT_TRUE(query(false, true, true, true, true, true));
+  // Shared-gate without shared expert is always refused.
+  EXPECT_FALSE(query(false, false, true, true, true, true));
+  for (const auto [scale_input, has_shared, gate_logit] :
+       {std::tuple{true, true, true}, std::tuple{false, true, false}, std::tuple{true, true, false},
+        std::tuple{false, false, false}, std::tuple{true, false, false}}) {
+    EXPECT_TRUE(query(scale_input, has_shared, gate_logit, true, true, true));
+    EXPECT_FALSE(query(scale_input, has_shared, gate_logit, false, true, true));
+    EXPECT_FALSE(query(scale_input, has_shared, gate_logit, true, false, true));
+    EXPECT_FALSE(query(scale_input, has_shared, gate_logit, true, true, false));
+    EXPECT_FALSE(query(scale_input, has_shared, gate_logit, false, false, false));
   }
+  // Shared-less softcapped SwiGLU also obeys declared_fp4_inputs + fp4_inputs.
+  const ir::GluParams softcap{
+      .kind = ir::GluKind::kSwiGluSoftcap, .limit = 7.0F, .up_limit = 7.0F};
+  EXPECT_TRUE(query(false, false, false, true, true, true, softcap));
+  EXPECT_FALSE(query(false, false, false, false, true, true, softcap));
+  EXPECT_FALSE(query(false, false, false, true, false, true, softcap));
+  EXPECT_FALSE(query(false, false, false, true, true, false, softcap));
 }
 
 TEST(GgmlLowerQwen38Test, ConvertCapabilityChecksScalarStridesAndSignedAddressBounds) {

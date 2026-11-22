@@ -193,6 +193,7 @@ std::expected<Quantization, Error> ParameterGroups(json::Value object) {
           named.size() + tensors->size() > kMaxQuantizedLayers)
         return Refuse(Rule::kConfig, "a parameter group without a compute dtype or tensor list");
       std::optional<QuantScheme> scheme;
+      bool declared_fp4 = false;
       if (*compute == "nvfp4") {
         const auto block = group.find("weight_block_shape");
         if (StringMember(group, "weight_scale_format") != "amax_denominator" || !block ||
@@ -202,6 +203,10 @@ std::expected<Quantization, Error> ParameterGroups(json::Value object) {
                         "an NVFP4 parameter group other than 1 x 16 blocks over an amax "
                         "denominator");
         scheme = QuantScheme::kNvfp4;
+        if (const auto act_q = group.find("required_activation_quantization");
+            act_q && act_q->is_object() && StringMember(*act_q, "format") == "nvfp4_e2m1") {
+          declared_fp4 = true;
+        }
       } else if (*compute == "mxfp8") {
         scheme = QuantScheme::kMxfp8;
       } else if (StringMember(group, "weight_transform") != "cast") {
@@ -214,6 +219,7 @@ std::expected<Quantization, Error> ParameterGroups(json::Value object) {
         if (!named.insert(name.string()).second)
           return Refuse(Rule::kConfig, "a tensor in two parameter groups");
         if (scheme) q.layers.emplace(std::string(name.string()), *scheme);
+        if (declared_fp4) q.fp4_inputs.emplace(name.string());
       }
     }
   }
@@ -1279,6 +1285,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                              .layout = format::Layout::kSplit,
                              .shape = {.ne = {K, N, E, 1}, .rank = 3}};
       f.params.tensor_scale = nvfp4;
+      f.params.fp4_inputs = nvfp4 && q.fp4_inputs.contains(listed);
       const auto parts = format::PartsOf(f);
       if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
           parts->Find(PartRole::kBlockScales)->bytes != sc.extent.bytes)
