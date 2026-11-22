@@ -2041,7 +2041,14 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   0.1568-0.1581 / 323-336 / +2.37..+2.53%), 3.0 0.3071 / 1,811-1,818 / +2.93..+2.95% against 0.308 / 1,830 / 3.397% (ExLlamaV3
   0.3064-0.3067 / 1,815-1,822 / +3.03..+3.11%). With F10a's speed (8K prefill 1.10x/1.32x, C1/C2/C4 0.919-1.105x, 3.0 C4 0.9093)
   they are approved in `runtime/approvals.cc` as `qwen3.8-27b-exl3-4.0bpw` (artifact `132ed6a0...`) and `-3.0bpw` (`1eb70d53...`),
-  envelope 8,192 context and four owners. FP8, NVFP4 and MLX stay open as above.
+  envelope 8,192 context and four owners. **FP8 approved (NV4-REGATE + FP8-PREFILL, 2026-11-22,
+  [NV4-REGATE](experiments/m35-nv4regate/README.md), [FP8-PREFILL](experiments/m35-fp8pf2/README.md)):**
+  `Qwen/Qwen3.8-27B-FP8@017b9c7a` (`d79f7cff...`, content `440d1d7b...`) passes the 20-document multi-geometry
+  quality gate against transformers BF16 sdpa and vLLM v0.33.0 (mean |dNLL| 0.1163 against 0.1617, hard rows
+  172.7 against 209, |PPL %| 0.295 against 1.933) and every D-085 speed cell against vLLM v0.33.0
+  (8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x, bit-identical to `main`); approved in
+  `runtime/approvals.cc` as `qwen3.8-27b-fp8`, envelope 8,192 context and four owners. NVFP4 (passes NV4-REGATE
+  quality; speed open) and MLX stay open as above.
 
 ## Ornith 1.5 35B-A3B
 
