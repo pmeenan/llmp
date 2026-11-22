@@ -4978,6 +4978,8 @@ TEST(ComponentsTest, MlaMeasuredPrefillFollowsTheTable) {
   const Geometry mistral{.heads = 32, .kv_lora = 256, .nope = 64, .rope = 64, .v = 128};
   EXPECT_TRUE(expanded(mistral, from_start(2048), 121));
   EXPECT_TRUE(expanded(mistral, from_start(768), 121));
+  EXPECT_TRUE(expanded(mistral, {.segments = {Seg(0, 4096, 4096, 8192, 4096)}}, 121));
+  EXPECT_FALSE(expanded(mistral, {.segments = {Seg(0, 4096, 8192, 12288, 4096)}}, 121));
   EXPECT_FALSE(expanded(mistral, from_start(2048), 86));
   EXPECT_FALSE(expanded(mistral, from_start(512), 121));
   EXPECT_FALSE(expanded(mistral, {.segments = {Seg(0, 1024, 3072, 4096, 1024)}}, 121));

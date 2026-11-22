@@ -579,9 +579,13 @@ constexpr ExpandedPrefillBand Glm47Gb10Deep() {
 // section 3): with the FA2 port taking the expanded form's attention (XM2), 4,096-row chunks
 // reading 8,192 to 32,768 cells win too (the absorbed D576 kernel's 8,192 measured 1.00x
 // before it); deeper reads are unmeasured and stay absorbed.
+// F8-EXL3-SPEED (2026-11-22, Mistral Small 4 EXL3 2.03/3.03/4.03 bpw on spark and
+// spark-b): extending the 4,097..7,680 band's upper read bound to 8,192 covers the
+// second 4,096-row chunk of an 8,192-token prompt (g = 16 within ExpandedBudget);
+// deeper reads remain absorbed until measured.
 inline constexpr std::array kExpandedPrefill{
     Mistral4Gb10(768, 768, 1023),   Mistral4Gb10(1024, 1024, 2047),
-    Mistral4Gb10(2048, 2048, 4096), Mistral4Gb10(3584, 4097, 7680),
+    Mistral4Gb10(2048, 2048, 4096), Mistral4Gb10(3584, 4097, 8192),
     Glm47Gb10(512, 512, 1023),      Glm47Gb10(1024, 1024, 2048),
     Glm47Gb10(4096, 4096, 4096),    Glm47Gb10Deep(),
 };
