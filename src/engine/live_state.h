@@ -275,6 +275,7 @@ class LiveState {
   // ------------------------------------------------------------- the guard
 
   bool quarantined() const { return quarantined_; }
+  bool preparation_active() const { return preparation_ != nullptr; }
   void Quarantine() { quarantined_ = true; }
   // A spilled state that a cohort's fault quarantined in passing (D-102's
   // hang recovery): usable again when nothing could have touched it, every

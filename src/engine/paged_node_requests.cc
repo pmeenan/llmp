@@ -293,7 +293,7 @@ sc::DeviceJob PagedNode::Timed(sc::DeviceJob job, std::uint32_t stream, Timing& 
 }
 
 void PagedNode::Note(std::uint32_t stream, std::chrono::steady_clock::time_point called,
-                     const Timing& timing) {
+                     const Timing& timing, std::optional<double> device_ms) {
   if (stream >= times_.size()) {
     return;
   }
@@ -309,12 +309,16 @@ void PagedNode::Note(std::uint32_t stream, std::chrono::steady_clock::time_point
     t.job += seconds(timing.queued - timing.started);
     t.after += seconds(now - timing.queued);
     // The job's fence has completed, so both marks have.
-    if (const auto ms =
-            providers::ElapsedMilliseconds(events_[stream].first, events_[stream].second);
-        ms) {
+    if (device_ms) {
+      t.device += *device_ms / 1e3;
+    } else if (const auto ms =
+                   providers::ElapsedMilliseconds(events_[stream].first, events_[stream].second);
+               ms) {
       t.device += static_cast<double>(*ms) / 1e3;
+      (void)providers::TakeLastError();
+    } else {
+      (void)providers::TakeLastError();
     }
-    (void)providers::TakeLastError();
   }
 }
 
@@ -417,7 +421,12 @@ Status PagedNode::BeginRequest(std::uint32_t stream, const catalog::Closure& clo
 
 Status PagedNode::RefreshRequest(std::uint32_t stream, const catalog::Closure& closure) {
   const auto open = requests_.find(stream);
-  if (open == requests_.end() || open->second->closure.extents == closure.extents) {
+  if (open == requests_.end()) {
+    return {};
+  }
+  if ((closure.revision != 0 && closure.revision == open->second->closure.revision) ||
+      open->second->closure.extents == closure.extents) {
+    if (closure.revision != 0) open->second->closure.revision = closure.revision;
     return {};
   }
   const std::string what = open->second->what;
@@ -613,6 +622,7 @@ Status PagedNode::CloseRequestExtension(const RequestExtension& extension) {
     std::erase_if(open.closure.extents, [&](const auto& entry) {
       return std::ranges::binary_search(data.additions, entry);
     });
+    open.closure.revision = 0;
     if (open.closure.extents.empty())
       open.closure.bytes_by_domain.clear();
     else
@@ -711,7 +721,11 @@ Status PagedNode::TryRefreshRequest(std::uint32_t stream, const catalog::Closure
   auto valid = CallMetadata([&]() { return CheckReplacementClosure(catalog_, domain_, closure); },
                             "checking replacement request authority");
   if (!valid) return valid;
-  if (open.closure.extents == closure.extents) return {};
+  if ((closure.revision != 0 && closure.revision == open.closure.revision) ||
+      open.closure.extents == closure.extents) {
+    if (closure.revision != 0) open.closure.revision = closure.revision;
+    return {};
+  }
   // The three new vectors (driver closure, catalog lease and Held), the
   // closure's domain-map nodes, and named allocation headers.
   // Old capacities remain paid until the successful replacement destroys them.
@@ -785,7 +799,10 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
   // Within the request's lease, exactly: the same entries, or each an
   // extent it holds at the contents it recorded (a whole model's closure
   // compares equal at a fraction of the search's cost).
-  if (closure.extents != open.closure.extents &&
+  const bool same_closure =
+      (closure.revision != 0 && closure.revision == open.closure.revision) ||
+      closure.extents == open.closure.extents;
+  if (!same_closure &&
       !std::ranges::all_of(closure.extents, [&open](const auto& extent) {
         return std::ranges::binary_search(open.closure.extents, extent);
       })) {
@@ -1106,10 +1123,12 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   // its span there, rather than when it was seen (a sleep may overshoot,
   // and nothing else wakes the driver).
   std::chrono::steady_clock::duration ended = std::chrono::steady_clock::now() - called;
+  std::optional<double> device_ms;
   if (timing.ran && stream < events_.size()) {
     if (const auto ms =
             providers::ElapsedMilliseconds(events_[stream].first, events_[stream].second);
         ms) {
+      device_ms = static_cast<double>(*ms);
       ended = std::min(ended, (timing.started - called) +
                                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double, std::milli>(*ms)));
@@ -1126,7 +1145,7 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
     hang_cancelled_ = true;
     ++hang_cancels_;
   }
-  Note(stream, called, timing);
+  Note(stream, called, timing, device_ms);
   switch (result) {
     case sc::JobResult::kQueued:
       return {};

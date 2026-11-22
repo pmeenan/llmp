@@ -263,6 +263,7 @@ Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool
       },
       "preparing grown workspace closures");
   if (!built) return built;
+  candidate.execution.revision = catalog::Closure::NextRevision();
   if (node_.InRequest(stream_)) {
     bool capacity = false;
     if (auto admitted = node_.TryRefreshRequest(stream_, candidate.execution, &capacity);
@@ -532,6 +533,7 @@ Status SlotLifecycle::RefreshClosures(SlotMask protect) {
         everything_ = std::move(closures->everything);
         fence_ = std::move(closures->fence);
         execution_ = std::move(closures->execution);
+        execution_.revision = catalog::Closure::NextRevision();
         for (Slot& slot : slots_) slot.fence = std::move(closures->slot_fences[slot.index]);
         return {};
       },
@@ -566,7 +568,15 @@ Status SlotLifecycle::KeepFor(const Slot& slot, catalog::Closure& keep) {
       "describing a slot's protected state");
 }
 
+void SlotLifecycle::InvalidateReserved(Slot& slot) {
+  for (Stage& stage : slot.stages) {
+    stage.reserved_through = 0;
+    stage.reserved_align = 0;
+  }
+}
+
 void SlotLifecycle::Quarantine(Slot& slot) {
+  InvalidateReserved(slot);
   for (Stage& stage : slot.stages) {
     stage.live->Quarantine();
   }
@@ -587,6 +597,7 @@ void SlotLifecycle::CheckFailedJob() {
 }
 
 Status SlotLifecycle::ResetSlot(Slot& slot) {
+  InvalidateReserved(slot);
   slot.spilled = false;
   slot.positions = 0;
   slot.state_refused = false;
@@ -673,6 +684,7 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
   if (auto others = RefreshClosures(cohort_.active() & ~(SlotMask{1} << index)); !others) {
     return others;
   }
+  InvalidateReserved(slot);
   Status cleared;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
     if (options_.stages[s].layout.bytes == 0) continue;
@@ -700,6 +712,7 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
   // Outside the stream's lease, which keeps protecting every active state;
   // the catalog refuses the discard if anything still holds or operates on
   // this state's extents (LiveState::DiscardGrowingState).
+  InvalidateReserved(slot);
   Status cleared;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
     if (options_.stages[s].layout.bytes == 0) continue;
@@ -764,6 +777,7 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
   // (its peers stay protected); then written back and released. A restore
   // or commit a verify still owes stays owed: its snapshot is runtime
   // memory, not spilled.
+  InvalidateReserved(slot);
   slot.spilled = true;
   if (auto refreshed = RefreshClosures(); !refreshed) {
     slot.spilled = false;
@@ -876,13 +890,38 @@ Status SlotLifecycle::ReserveStateThrough(std::uint32_t index, std::uint32_t pos
   Slot& slot = **found;
   if (stage >= options_.stages.size()) return Refuse(std::format("no stage {}", stage));
   if (slot.restoring) return Refuse("restore must complete before state growth");
-  const std::vector<std::size_t> grown = GrownBy(stage);
-  if (verify_pending(index) ||
-      std::ranges::any_of(grown, [&](std::size_t s) { return slot.stages[s].borrows != 0; })) {
+  const auto grows = [&](std::size_t s) { return stage == 0 || s == stage; };
+  if (verify_pending(index)) {
     return Refuse("state cannot grow while borrowed or while a verify awaits its Accept");
+  }
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    if (grows(s) && slot.stages[s].borrows != 0) {
+      return Refuse("state cannot grow while borrowed or while a verify awaits its Accept");
+    }
   }
   slot.state_refused = false;
   if (auto active = CheckActive(index); !active) return active;
+  // Fast path: every grown stage already proved backing through at least
+  // `positions` at this alignment (and no async preparation or quarantine is
+  // pending), so `UsedThrough` + `LiveState::Use` would allocate and return
+  // false.
+  if (positions <= options_.stages[stage].layout.context) {
+    bool already_reserved = true;
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      if (!grows(s)) continue;
+      const std::uint32_t align = s == stage && read_align != 0 ? read_align : this->read_align(s);
+      const model::StateLayoutDerived& layout = options_.stages[s].layout;
+      const std::uint32_t pos = s == stage ? positions : std::min(positions, layout.context);
+      const Stage& st = slot.stages[s];
+      if (st.live->quarantined() || st.live->preparation_active() || st.reserved_align == 0 ||
+          st.reserved_align != align || pos > st.reserved_through) {
+        already_reserved = false;
+        break;
+      }
+    }
+    if (already_reserved) return {};
+  }
+  const std::vector<std::size_t> grown = GrownBy(stage);
   // The step's stage at its reads' alignment; any other stage it writes at
   // its own, through its own context at most.
   std::vector<std::vector<Range>> ranges(slot.stages.size());
@@ -930,6 +969,18 @@ Status SlotLifecycle::ReserveStateThrough(std::uint32_t index, std::uint32_t pos
     // healthy may be retried once leased state is freed.
     slot.state_refused = over_budget && Usable(slot);
     return failed;
+  }
+  for (const std::size_t s : grown) {
+    const std::uint32_t align = s == stage && read_align != 0 ? read_align : this->read_align(s);
+    const model::StateLayoutDerived& layout = options_.stages[s].layout;
+    const std::uint32_t pos = s == stage ? positions : std::min(positions, layout.context);
+    Stage& st = slot.stages[s];
+    if (st.reserved_align == align) {
+      st.reserved_through = std::max(st.reserved_through, pos);
+    } else {
+      st.reserved_align = align;
+      st.reserved_through = pos;
+    }
   }
   return {};
 }
@@ -1107,6 +1158,7 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   if (!slot.state_refused && options_.invalidate) options_.invalidate(index);
   if (!slot.state_refused && options_.content_changed) options_.content_changed(index);
   if (prepared) {
+    InvalidateReserved(slot);
     for (Stage& stage : slot.stages) stage.track.Lost();
     for (std::size_t s = 0; s < slot.stages.size() && prepared; ++s) {
       prepared = slot.stages[s].live->Retain(node_, OfStage(footprint, s));
@@ -1270,6 +1322,7 @@ Status SlotLifecycle::Adopt(std::uint32_t index, std::uint32_t positions,
     slot.stages[s].track.Lost();
   }
   // Spilled, outside every closure, until Restore reads it from the files.
+  InvalidateReserved(slot);
   slot.spilled = true;
   slot.positions = positions;
   if (options_.invalidate) options_.invalidate(index);

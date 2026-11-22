@@ -42,6 +42,7 @@
 #define LLMP_CATALOG_CATALOG_H_
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <map>
@@ -227,6 +228,14 @@ struct Range {
 struct Closure {
   std::vector<std::pair<ExtentId, std::uint64_t>> extents;  // sorted by extent, unique
   std::map<DomainId, Bytes> bytes_by_domain;
+  // Optional monotonic revision stamped by an owner that never mutates
+  // `extents` in place after stamping (0 = unversioned, compare `extents`).
+  std::uint64_t revision = 0;
+
+  static std::uint64_t NextRevision() {
+    static std::atomic<std::uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
 };
 
 class Catalog {

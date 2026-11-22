@@ -24,23 +24,12 @@ scheduler::BatchCandidate MakeCohortCandidate(const WorkFrame& frame, std::uint6
   group_hasher.Update(std::as_bytes(std::span(&spec_flag, 1)));
   const std::uint64_t comp_group = group_hasher.Finish64();
 
-  std::uint64_t prefix_hash = 0;
-  std::uint32_t prefix_tokens = 0;
-  const std::size_t p_bound =
-      std::min<std::size_t>(frame.rendered.prefix_boundary, frame.rendered.tokens().size());
-  if (p_bound > 0) {
-    base::Xxh3 p_hasher;
-    p_hasher.Update(std::as_bytes(std::span(frame.rendered.tokens().data(), p_bound)));
-    prefix_hash = p_hasher.Finish64();
-    if (prefix_hash == 0) prefix_hash = 1;
-    prefix_tokens = static_cast<std::uint32_t>(p_bound);
-  }
   return scheduler::BatchCandidate{
       .id = id,
       .admitted = frame.admitted,
       .compatibility_group = comp_group,
-      .prefix_hash = prefix_hash,
-      .prefix_tokens = prefix_tokens,
+      .prefix_hash = frame.cached_prefix_hash,
+      .prefix_tokens = frame.cached_prefix_tokens,
       .memory_bytes = std::max<std::uint64_t>(mem_bytes, 1ULL),
       .waited_seconds = frame.waited_seconds,
   };

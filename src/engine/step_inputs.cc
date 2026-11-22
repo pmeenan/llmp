@@ -4,6 +4,7 @@
 #include "engine/step_inputs.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -211,11 +212,21 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
         return Error("a mask's slot does not hold its cells and rows");
       constexpr std::uint16_t hidden_half = 0xFC00;
       constexpr float hidden_float = -std::numeric_limits<float>::infinity();
-      for (std::size_t i = 0; i < out.size(); i += element_bytes) {
-        if (element_bytes == sizeof(float))
-          std::memcpy(out.data() + i, &hidden_float, sizeof(hidden_float));
-        else
-          std::memcpy(out.data() + i, &hidden_half, sizeof(hidden_half));
+      if ((reinterpret_cast<std::uintptr_t>(out.data()) % element_bytes) == 0) {
+        if (element_bytes == sizeof(float)) {
+          std::fill_n(reinterpret_cast<float*>(out.data()), out.size() / sizeof(float),
+                      hidden_float);
+        } else {
+          std::fill_n(reinterpret_cast<std::uint16_t*>(out.data()),
+                      out.size() / sizeof(std::uint16_t), hidden_half);
+        }
+      } else {
+        for (std::size_t i = 0; i < out.size(); i += element_bytes) {
+          if (element_bytes == sizeof(float))
+            std::memcpy(out.data() + i, &hidden_float, sizeof(hidden_float));
+          else
+            std::memcpy(out.data() + i, &hidden_half, sizeof(hidden_half));
+        }
       }
       if (in.bidirectional) {
         const std::uint64_t cols = std::min<std::uint64_t>(in.read, segment.rows);
@@ -235,6 +246,39 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
       }
       if (!in.spans && !spans.empty()) return Error("spans for a mask without them");
       if (!SortedSpans(spans, segment.rows)) return Error("spans are not sorted spans of the rows");
+      // Single-row decode fast path: linear or ring KV cache with no spans,
+      // blocks, chunked windows or look-ahead reduces to 1 or 2 contiguous
+      // zero-filled cell intervals, avoiding `in.read` per-cell callbacks.
+      if (segment.rows == 1 && spans.empty() && !in.ahead && !in.chunked && in.cells.block == 0 &&
+          in.first == 0 && !in.cells.frozen && in.cells.capacity != 0 &&
+          (!in.cells.ring || in.read <= in.cells.capacity)) {
+        const auto zero_span = [&](std::uint64_t lo, std::uint64_t hi_excl) {
+          if (lo < hi_excl) {
+            std::memset(out.data() + (lo * element_bytes), 0,
+                        static_cast<std::size_t>((hi_excl - lo) * element_bytes));
+          }
+        };
+        const std::uint64_t end = std::uint64_t{segment.past} + 1;
+        const std::uint64_t cap = in.cells.capacity;
+        const std::uint64_t hi_excl = std::min<std::uint64_t>(end, in.read);
+        if (!in.cells.ring || end <= cap) {
+          const std::uint64_t lo =
+              (in.window == 0 || segment.past < in.window) ? 0 : (segment.past - in.window + 1);
+          zero_span(lo, hi_excl);
+        } else if (in.window == 0 || in.window >= cap) {
+          zero_span(0, hi_excl);
+        } else {
+          const std::uint64_t end_cell = segment.past % cap;
+          const std::uint64_t start_cell = (segment.past - in.window + 1) % cap;
+          if (start_cell <= end_cell) {
+            zero_span(start_cell, std::min<std::uint64_t>(end_cell + 1, in.read));
+          } else {
+            zero_span(0, std::min<std::uint64_t>(end_cell + 1, in.read));
+            zero_span(start_cell, in.read);
+          }
+        }
+        return {};
+      }
       // Each row's last seen row (its span's last, or its own): a table
       // only for a mask with spans, so other masks stage as before.
       std::vector<std::uint32_t> last;

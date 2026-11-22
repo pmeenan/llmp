@@ -278,6 +278,54 @@ TEST_F(RequestExtensionTest, ReverseRemovesOnlyPrivateAdditionsAndKeepsPermanent
   }
 }
 
+TEST_F(RequestExtensionTest, CloseRequestExtensionClearsClosureRevision) {
+  for (const bool direct : {false, true}) {
+    SCOPED_TRACE(direct);
+    Start(direct);
+    ASSERT_FALSE(HasFatalFailure());
+    auto prepared = node_->PrepareRequestExtension(0, private_);
+    ASSERT_TRUE(prepared) << llmp::test_support::Failed(prepared).value_or("");
+    ASSERT_TRUE(node_->ApplyRequestExtension(*prepared));
+    // Stamp a non-zero revision on the union closure and install it into the
+    // open request via TryRefreshRequest (missing == 0 fast path).
+    llmp::catalog::Closure combined = permanent_;
+    combined.extents.insert(combined.extents.end(), private_.extents.begin(),
+                            private_.extents.end());
+    std::ranges::sort(combined.extents);
+    combined.bytes_by_domain.begin()->second =
+        llmp::base::Bytes(permanent_.bytes_by_domain.begin()->second.value() +
+                          private_.bytes_by_domain.begin()->second.value());
+    combined.revision = llmp::catalog::Closure::NextRevision();
+    ASSERT_TRUE(node_->TryRefreshRequest(0, combined));
+    unsigned callbacks = 0;
+    const auto job = [&](pr::NativeStream) {
+      ++callbacks;
+      return sc::JobResult::kQueued;
+    };
+    ASSERT_TRUE(node_->Job(combined, job, "stamped union runs while extension is active", 0));
+    EXPECT_EQ(callbacks, 1U);
+    // Closing the extension erases `private_` from `open.closure.extents` in
+    // place and must clear `open.closure.revision` so `combined` (still holding
+    // the old non-zero revision) cannot bypass lease verification in Step or
+    // short-circuit TryRefreshRequest.
+    ASSERT_TRUE(node_->CloseRequestExtension(*prepared));
+    for (const auto& [extent, generation] : private_.extents) {
+      (void)generation;
+      EXPECT_EQ(node_->catalog().Describe(extent)->leases, 0U);
+    }
+    EXPECT_FALSE(node_->Job(combined, job, "stale revision must not run unleased extents", 0));
+    EXPECT_EQ(callbacks, 1U);
+    ASSERT_TRUE(node_->TryRefreshRequest(0, combined));
+    for (const auto& [extent, generation] : private_.extents) {
+      (void)generation;
+      EXPECT_GT(node_->catalog().Describe(extent)->leases, 0U);
+    }
+    ASSERT_TRUE(node_->Job(combined, job, "re-acquired union runs after refresh", 0));
+    EXPECT_EQ(callbacks, 2U);
+    Stop();
+  }
+}
+
 TEST_F(RequestExtensionTest, CapacityRefusalOfPreparedForwardKeepsOriginalAuthorityAndPayment) {
   for (const bool direct : {false, true}) {
     SCOPED_TRACE(direct);

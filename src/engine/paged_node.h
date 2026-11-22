@@ -1198,7 +1198,7 @@ class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
   // `job`, timed into `timing` and between the stream's events.
   scheduler::DeviceJob Timed(scheduler::DeviceJob job, std::uint32_t stream, Timing& timing);
   void Note(std::uint32_t stream, std::chrono::steady_clock::time_point called,
-            const Timing& timing);
+            const Timing& timing, std::optional<double> device_ms = std::nullopt);
   Status Step(std::uint32_t stream, OpenRequest& open, const catalog::Closure& closure,
               scheduler::DeviceJob job, std::string_view what,
               const std::function<void()>& meanwhile, JobReport* report);

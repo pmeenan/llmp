@@ -5375,4 +5375,60 @@ TEST(ComputedMaskTest, FloatAndHalfShareVisibilityAndRejectWrongExtents) {
   }
 }
 
+TEST(ComputedMaskTest, SingleRowDecodeFastPathMatchesCellPositions) {
+  constexpr std::uint16_t kHiddenHalf = 0xFC00;
+  const float kHiddenFloat = -std::numeric_limits<float>::infinity();
+  for (const bool ring : {false, true}) {
+    for (const std::uint64_t cap : {8ULL, 16ULL}) {
+      for (const std::uint32_t read : {4U, 8U, 16U}) {
+        if (ring && read > cap) continue;
+        for (const std::uint32_t window : {0U, 1U, 3U, 8U, 12U, 16U}) {
+          for (const std::uint32_t past : {0U, 1U, 3U, 7U, 8U, 9U, 15U, 16U, 23U, 31U}) {
+            const pl::StepShape shape{
+                .segments = {{.rows = 1, .past = past, .read_cells = read, .outputs = 1}}};
+            for (const std::uint32_t mask_rows : {1U, 2U}) {
+              const kn::InputSlot half_slot{.segment = 0,
+                                            .kind = kn::InputKind::kMask,
+                                            .cells = {.capacity = cap, .ring = ring},
+                                            .read = read,
+                                            .window = window,
+                                            .mask_rows = mask_rows};
+              std::vector<std::uint16_t> half(std::size_t{read} * mask_rows, 1U);
+              ASSERT_TRUE(en::step_inputs::WriteComputed(
+                  half_slot, shape, std::as_writable_bytes(std::span(half))));
+              kn::InputSlot float_slot = half_slot;
+              float_slot.kind = kn::InputKind::kMaskF32;
+              std::vector<float> full(std::size_t{read} * mask_rows, 1.0F);
+              ASSERT_TRUE(en::step_inputs::WriteComputed(
+                  float_slot, shape, std::as_writable_bytes(std::span(full))));
+              const std::uint64_t end = std::uint64_t{past} + 1;
+              for (std::uint32_t r = 0; r < mask_rows; ++r) {
+                for (std::uint64_t c = 0; c < read; ++c) {
+                  bool expected_seen = false;
+                  if (r == 0 && c < end) {
+                    const std::int64_t pos =
+                        ring ? static_cast<std::int64_t>(c + (((end - 1 - c) / cap) * cap))
+                             : static_cast<std::int64_t>(c);
+                    const bool in_win = window == 0 || (std::int64_t{past} - pos < window);
+                    expected_seen = pos >= 0 && pos <= std::int64_t{past} && in_win;
+                  }
+                  const std::size_t idx = (r * read) + c;
+                  EXPECT_EQ(half[idx], expected_seen ? 0U : kHiddenHalf)
+                      << "ring=" << ring << " cap=" << cap << " read=" << read
+                      << " window=" << window << " past=" << past << " r=" << r << " c=" << c;
+                  if (expected_seen) {
+                    EXPECT_EQ(full[idx], 0.0F);
+                  } else {
+                    EXPECT_EQ(full[idx], kHiddenFloat);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

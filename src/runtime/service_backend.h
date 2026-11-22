@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "base/check.h"
+#include "base/xxh3.h"
 #include "execution/sampling.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/engine_vision.h"
@@ -41,6 +42,15 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
           output(model, exchange, this->rendered.reasoning, this->rendered.tools,
                  this->rendered.output_charge),
           literal(std::move(literal)) {
+      const std::size_t p_bound = std::min<std::size_t>(this->rendered.prefix_boundary,
+                                                        this->rendered.tokens().size());
+      if (p_bound > 0) {
+        base::Xxh3 p_hasher;
+        p_hasher.Update(std::as_bytes(std::span(this->rendered.tokens().data(), p_bound)));
+        cached_prefix_hash = p_hasher.Finish64();
+        if (cached_prefix_hash == 0) cached_prefix_hash = 1;
+        cached_prefix_tokens = static_cast<std::uint32_t>(p_bound);
+      }
       options.max_tokens = this->rendered.max_tokens;
       options.stop = this->literal == nullptr || !request.ignore_eos;
       if (this->rendered.tools) options.tool_sampling = this->rendered.tools->sampling;
@@ -158,6 +168,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     const ChatPrompt rendered;
     const Floors floors;
     const std::uint64_t swap_bytes;
+    std::uint64_t cached_prefix_hash = 0;
+    std::uint32_t cached_prefix_tokens = 0;
     ChatOutput output;
     std::shared_ptr<api::LiteralOutput> literal;
     GenerateOptions options;

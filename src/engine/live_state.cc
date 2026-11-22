@@ -516,8 +516,13 @@ std::vector<LiveState::Range> LiveState::used_ranges() const {
 
 std::uint64_t LiveState::used_bytes() const {
   std::uint64_t total = 0;
-  for (const Range& r : used_ranges()) {
-    total += r.bytes;
+  for (const Region& r : regions_) {
+    for (std::size_t i = 0; i < r.used.size(); ++i) {
+      const std::uint64_t offset = i * kExtent;
+      if (r.used[i] != 0 && offset < r.bytes) {
+        total += std::min(kExtent, r.bytes - offset);
+      }
+    }
   }
   return total;
 }

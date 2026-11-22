@@ -460,6 +460,8 @@ class SlotLifecycle {
     std::unique_ptr<LiveState> live;
     SpillTrack track;
     std::uint32_t borrows = 0;  // includes guards reserved behind an owed prefix
+    std::uint32_t reserved_through = 0;
+    std::uint32_t reserved_align = 0;
     struct OrderedBorrow {
       std::uint64_t identity = 0, prefix_epoch = 0;
       std::uint32_t positions = 0, past = 0, rows = 0;
@@ -492,6 +494,7 @@ class SlotLifecycle {
   // while one stage grows beside another's fresh extents.
   Status KeepFor(const Slot& slot, catalog::Closure& keep);
   static void Quarantine(Slot& slot);
+  static void InvalidateReserved(Slot& slot);
   static Status ResetSlot(Slot& slot);
   std::unexpected<std::string> Refuse(std::string_view what) const;
   bool Usable(const Slot& slot) const;
