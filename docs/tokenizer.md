@@ -739,7 +739,10 @@ text that is no token.
 
 For an interpreted template, the stop tokens are the control token it
 places after an assistant message's content (rendering a two-message
-probe), and the tokenizer's EOS. That is a heuristic for one-channel
+probe; adjacent control tokens join into one stop only where the join is
+itself one control token, else the first ends the turn: Inkling 2's
+`<|content_model_end_sampling|><|end_message|>` stops at the first, its
+EOS), and the tokenizer's EOS. That is a heuristic for one-channel
 formats: a format whose turns end in more than one way, or that also
 closes channels inside a turn (harmony's `<|call|>`, `<|return|>` and
 `<|end|>`), needs its family's own stop rules before it serves; those are

@@ -225,6 +225,64 @@ TEST(ImportParameterFoldsTest, DepthwiseKernelRoleSqueezesTheUnitAxisAndWidens) 
   EXPECT_TRUE(def->roles[*role].small_parameter);
 }
 
+// attention.dense's convolution taps (k_conv, v_conv: F32-only small
+// parameters) squeeze a converter's [channels, 1, kernel] as conv.short's
+// weight does, and a squeezed BF16 copy widens once at import (the same
+// elements, in order); an f32_read role's squeezed copy (mamba2's conv)
+// keeps its encoding and its per-step convert.
+TEST(ImportParameterFoldsTest, SqueezedConvTapsAnF32OnlyRoleRefusesWidenAtImport) {
+  const components::ComponentDef* attention = components::Find("attention.dense", 1);
+  ASSERT_NE(attention, nullptr);
+  for (const auto name : {"k_conv", "v_conv"}) {
+    const auto role = components::RoleIndex(*attention, name);
+    ASSERT_TRUE(role);
+    EXPECT_EQ(attention->roles[*role].import_transform.squeeze_rank, 3);
+    EXPECT_EQ(attention->roles[*role].import_transform.squeeze_axes, 0b011U);
+  }
+  spec::Stage stage;
+  stage.layers.push_back(
+      {.components = {
+           Ref("attention.dense", {},
+               {{"k_conv", "blk.0.attn_k_conv.weight"}, {"v_conv", "blk.0.attn_v_conv.weight"}}),
+           Ref("attention.mamba2", {}, {{"conv", "blk.0.ssm_conv1d.weight"}})}});
+  const auto squeezed = [](std::string name, std::uint64_t kernel, std::uint64_t channels) {
+    return TensorAssembly{
+        .name = std::move(name),
+        .format = {.encoding = Encoding::kBF16,
+                   .layout = format::Layout::kDense,
+                   .shape = {.ne = {kernel, channels, 1, 1}, .rank = 2}},
+        .parts = {{.part = PartRole::kData, .kind = PartAssemblyKind::kDenseReshape}}};
+  };
+  std::vector<TensorAssembly> outputs{squeezed("blk.0.attn_k_conv.weight", 4, 1024),
+                                      squeezed("blk.0.attn_v_conv.weight", 4, 1024),
+                                      squeezed("blk.0.ssm_conv1d.weight", 4, 256)};
+  std::vector<Tensor> sources;
+  for (std::uint32_t i = 0; i < outputs.size(); ++i) {
+    outputs[i].parts[0].sources = {i};
+    auto f = outputs[i].format;
+    f.shape = {.ne = {f.shape.ne[0], 1, f.shape.ne[1], 1}, .rank = 3};  // [C, 1, K]
+    sources.push_back({.name = outputs[i].name, .format = f});
+  }
+  auto widened = WidenUndeclaredParameters(stage, sources, outputs);
+  ASSERT_TRUE(widened) << widened.error().ToString();
+  EXPECT_EQ(*widened, (std::vector<std::uint32_t>{0, 1}));
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(outputs[i].format.encoding, Encoding::kF32);
+    EXPECT_EQ(outputs[i].fold, ScalarFold::kIdentity);
+    EXPECT_EQ(outputs[i].parts[0].kind, PartAssemblyKind::kDenseReshape);
+  }
+  EXPECT_EQ(outputs[2].format.encoding, Encoding::kBF16);
+  EXPECT_FALSE(outputs[2].fold);
+  // A transposed table (already F32, TensorAssembly::transpose) never widens again.
+  std::vector<TensorAssembly> table{squeezed("blk.0.attn_k_conv.weight", 4, 1024)};
+  table[0].parts[0] = {.part = PartRole::kData, .kind = PartAssemblyKind::kCopy, .sources = {0}};
+  table[0].transpose = DenseTranspose{.rows = 4, .cols = 1024, .reversed = true};
+  std::vector<Tensor> table_source{{.name = table[0].name, .format = table[0].format}};
+  widened = WidenUndeclaredParameters(stage, table_source, table);
+  ASSERT_TRUE(widened);
+  EXPECT_TRUE(widened->empty());
+}
+
 // The importer widens to F32 only what a role marks as a small parameter
 // (WeightRole::small_parameter) stored in an encoding the role does not
 // declare: BF16 attention biases and sinks do; a conv.spatial kernel (F16,

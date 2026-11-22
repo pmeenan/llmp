@@ -448,8 +448,16 @@ constexpr std::array kRoles{
                .encodings = kNormEncodings,
                .f32_read = true,
                .derived = kZeroCenteredNorm},
-    WeightRole{.name = "k_conv", .encodings = kF32Only, .small_parameter = true},
-    WeightRole{.name = "v_conv", .encodings = kF32Only, .small_parameter = true},
+    // A converter's [channels, 1, kernel] convolution: the unit axis
+    // dropped (conv.short's), then widened to F32 once at import.
+    WeightRole{.name = "k_conv",
+               .encodings = kF32Only,
+               .small_parameter = true,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b011}},
+    WeightRole{.name = "v_conv",
+               .encodings = kF32Only,
+               .small_parameter = true,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b011}},
     WeightRole{.name = "k_conv_proj"},
     WeightRole{.name = "v_conv_proj"},
     WeightRole{.name = "rel"},

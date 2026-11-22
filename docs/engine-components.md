@@ -2356,7 +2356,37 @@ layer's carries), `ffn.moe` placement `normed`; `TensorRule::layer_offset`;
 the ModelOpt parameter-group reader with the checkpoint's NVFP4/MXFP8
 experts (w13 relaid out per expert, `AffinePackKind::kDeinterleavePlanes`;
 the tensor scale amax / denominator, `ScalarFold::kDivide`). Defaults are
-unchanged. Open: the Inkling mapping, its two small relayouts, the model gate.
+unchanged. The mapping, its relayouts and the model gate are INK-4b's (below).
+
+Slice INK-4b adds the Inkling mapping (`spec/mappings/inkling.cc`,
+architecture `inkling2_loop`, safetensors only: `model.llm.` tensors,
+`text_config` keys, `model.visual.` ignored; `mtp.safetensors` is not in
+the index, so the target never reads it). A stored layer's slots, in the
+PR's order: `block.mix` attention (three queries on the full layers),
+`gate.message` K (carry), V (carry2) and Q (stream) from the second pass,
+`attention.dense` normed with `kv_streams`, `conv.short`, `block.mix` mlp,
+`gate.message` mlp, `ffn.moe` normed, `conv.short`, `block.mix` add; 7
+streams (`residual.blocks`), the final norm `block.mix` output; the D-141
+loop gives 48 visits. `TensorRule::relayout` (`SourceRelayout::kTranspose`,
+`kTransposeReversed`) declares a small dense parameter's stored convention,
+widened to F32 and transposed at import (`rel_logits_proj.proj`, the full
+layers' lag-major `static_w`); `ValidateMapping` refuses one on an expert,
+unbound or target rule. One stage-level table two layer slots read (the
+message queries, which the Q and MLP gates index by row) may be named by
+both slots' rules. The stacked w13's NVFP4 tensor-scale vector scales its
+gate and up rows (`gate_scale`, and `up_scale` by fallback).
+`inkling_mapping_test` synthesizes the spec through the importer's planning
+from a header-only fixture of the checkpoint's tensor table and config. A de-interleaved NVFP4 gate/up table
+(`AffinePackKind::kDeinterleavePlanes`) now writes its block scales in the
+scale atoms its layout declares (RE-094: they were row-ordered, and every
+NVFP4 gate/up product ran with permuted scales). The real checkpoint
+imports (spark-b `f447ea0a…`) and passes the full-model gate against vLLM
+on quality (rule 11: closer to the PR's F32 truth than vLLM on every axis;
+[m35-ink4](experiments/m35-ink4/README.md)). `inkling_visit_gpu_test`
+(`gpu;models`, opt-in by `LLMP_INK_VISIT_*`) cuts a stored spec to its
+first visits or components and compares the stream with the PR's hidden
+states. Open: speed against vLLM, the DSpark drafter, a fused biased
+attention, the vision tower, the GGUF and MLX formats (plan.md INK).
 
 **Since slice 4b (D-118)** serving reads v1 artifacts only, and no family
 has code outside its mapping data: the per-family profiles, binders and

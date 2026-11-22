@@ -28,6 +28,12 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-094: A de-interleaved NVFP4 gate/up table's block scales were written in row order under a scale-atom layout  (2026-11-21, status: fixed, slice INK-4b)
+Environment: the ModelOpt parameter-group reader (INK-4a) relays out an interleaved w13 with `AffinePackKind::kDeinterleavePlanes`; the expert relayout then declares the stacked table `scale_atoms`.
+Observed: `indexed_parts.cc` set `scale_atoms` only on `kTransposePlanes` packs, so the de-interleave route wrote plain row-ordered block scales that the grouped GEMM read as 128 x 4 atoms: every NVFP4 gate/up product ran with permuted scales. Coherent greedy text, but Inkling's teacher-forced NLL 0.24 nats from the truth (2.5x vLLM's), flat from position 1. INK-3b's MoE gate missed it because its golden test relays out the checkpoint itself, not through the importer.
+Expected / fix: the de-interleave route writes each 256-row group's two 128-row bands as atoms (`ImportRouteTest.DeinterleavePlanesWritesBlockScalesInScaleAtoms`).
+Impact / lesson: a component gate on host-relaid weights does not cover the importer's layout; check imported artifact bytes against the checkpoint (numpy) before a full-model gate. Found by per-visit and per-component cuts (`inkling_visit_gpu_test`, docs/experiments/m35-ink4/README.md).
+
 ## RE-093: A W4A4 model's PPL moves with the prefill chunk more than a reference-spread PPL bound allows  (2026-11-21, status: open (owner ruled 2026-11-21: re-gate on a multi-geometry rule, slice NV4-REGATE), slice nv4bias)
 
 - **Where:** Qwen3.8-27B NVFP4 (W4A4 MLP and head, W8A8 attention/GDN) against the BF16 truth, F10a's truth-spread

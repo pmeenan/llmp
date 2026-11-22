@@ -2186,6 +2186,16 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(hidden_export_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+  # INK-4b diagnosis: the Inkling artifact's stream after its first k visits
+  # against the PR's captured hidden states (docs/experiments/m35-ink4/
+  # README.md "INK-4b"; skipped without LLMP_INK_VISIT_*).
+  add_executable(inkling_visit_gpu_test inkling_visit_gpu_test.cc)
+  target_link_libraries(inkling_visit_gpu_test PRIVATE llmp_engine llmp_ggml_kernels llmp_runtime
+                                                        llmp_runner_kernels llmp_components
+                                                        llmp_spec llmp_artifact llmp_json)
+  llmp_gpu_gtest(inkling_visit_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
   # I3: injected rows (an image's encoder rows, bidirectional) in Gemma 3
   # 4B QAT's prefill against llama.cpp's mtmd (golden docs/experiments/
   # m35-i3-embedding-injection/golden, generator tools/reference/
@@ -2386,3 +2396,9 @@ llmp_gtest(m35_qualification_test TEST_PREFIX unit.
 # Archived GGUF tensors against ggml's own decoder: needs the model archive (`models`).
 gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "*RealWeightsTest.*" PROPERTIES LABELS "unit\;models")
+
+# The Inkling 2 loop mapping (slice INK-4b) over a header-only fixture of
+# Inkling-2-Mini's tensor table and config: the importer's planning to a spec.
+add_executable(inkling_mapping_test inkling_mapping_test.cc)
+target_link_libraries(inkling_mapping_test PRIVATE llmp_import llmp_spec llmp_components llmp_model llmp_artifact llmp_json)
+llmp_gtest(inkling_mapping_test TEST_PREFIX unit. PROPERTIES LABELS unit)

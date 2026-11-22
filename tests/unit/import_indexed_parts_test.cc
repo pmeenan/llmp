@@ -411,6 +411,111 @@ TEST(ImportIndexedPartsTest, Bf16SingletonReshapeAndAllMxfp8PartsSharePermutatio
   }
 }
 
+// The exact F32 bits of a BF16 or F32 source element (FoldScalar kIdentity).
+std::uint32_t Widened(Encoding encoding, std::span<const std::byte> bytes, std::size_t i) {
+  if (encoding == Encoding::kBF16)
+    return (std::to_integer<std::uint32_t>(bytes[2 * i]) |
+            (std::to_integer<std::uint32_t>(bytes[(2 * i) + 1]) << 8U))
+           << 16U;
+  std::uint32_t bits = 0;
+  for (unsigned b = 0; b < 4; ++b)
+    bits |= std::to_integer<std::uint32_t>(bytes[(4 * i) + b]) << (8 * b);
+  return bits;
+}
+void AppendWord(std::vector<std::byte>& out, std::uint32_t bits) {
+  for (unsigned b = 0; b < 4; ++b) out.push_back(static_cast<std::byte>((bits >> (8 * b)) & 0xFFU));
+}
+
+// A mapping-declared transpose (spec::SourceRelayout): a [R, C] source (ne
+// {C, R}) into its F32 widening transposed (ne {R, C}), rows in order or
+// reversed; and a squeezed source widened in place (a kDenseReshape under
+// kIdentity). Only these shapes and transforms are accepted.
+TEST(ImportIndexedPartsTest, TransposedAndSqueezedSmallTablesWidenBitExactly) {
+  constexpr std::uint64_t kRows = 3, kCols = 5;
+  for (const auto encoding : {Encoding::kBF16, Encoding::kF32})
+    for (const bool reversed : {false, true}) {
+      Fixture f;
+      const auto id = f.Add("table", Fmt(encoding, {kCols, kRows}), PartRole::kData, 7);
+      f.outputs.push_back(
+          {.name = "table",
+           .format = Fmt(Encoding::kF32, {kRows, kCols}),
+           .parts = {{.part = PartRole::kData, .kind = PartAssemblyKind::kCopy, .sources = {id}}},
+           .fold = ScalarFold::kIdentity,
+           .transpose = DenseTranspose{.rows = kRows, .cols = kCols, .reversed = reversed}});
+      Payloads expected;
+      auto& bytes = expected[{0, PartRole::kData}];
+      for (std::uint64_t c = 0; c < kCols; ++c)
+        for (std::uint64_t r = 0; r < kRows; ++r)
+          AppendWord(
+              bytes,
+              Widened(encoding, f.payloads[id],
+                      static_cast<std::size_t>(((reversed ? kRows - 1 - r : r) * kCols) + c)));
+      auto plan = f.Build();
+      ASSERT_TRUE(plan) << plan.error().ToString();
+      ASSERT_EQ(plan->members().size(), 1U);
+      EXPECT_EQ(plan->members()[0].route.transpose(),
+                (DenseTranspose{.rows = kRows, .cols = kCols, .reversed = reversed}));
+      Reconstruct(*plan, f, expected);
+    }
+  {
+    // A [C, 1, K] BF16 convolution squeezed to {K, C} and widened in order.
+    Fixture f;
+    const auto id = f.Add("conv", Fmt(Encoding::kBF16, {4, 1, 6}), PartRole::kData, 3);
+    f.outputs.push_back({.name = "conv",
+                         .format = Fmt(Encoding::kF32, {4, 6}),
+                         .parts = {{.part = PartRole::kData,
+                                    .kind = PartAssemblyKind::kDenseReshape,
+                                    .sources = {id}}},
+                         .fold = ScalarFold::kIdentity});
+    Payloads expected;
+    for (std::size_t i = 0; i < 24; ++i)
+      AppendWord(expected[{0, PartRole::kData}], Widened(Encoding::kBF16, f.payloads[id], i));
+    auto plan = f.Build();
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    Reconstruct(*plan, f, expected);
+    // Only the identity widens a reshape.
+    f.outputs[0].fold = ScalarFold::kNormPlusOne;
+    EXPECT_FALSE(f.Build());
+  }
+  // Refused: no identity fold, an unswapped or wrong shape, a rank-3, a
+  // non-float source, a reshape, more than 2^18 elements, a permutation.
+  const auto refuses = [](auto edit, std::initializer_list<std::uint64_t> source_dims = {5, 3},
+                          Encoding encoding = Encoding::kBF16) {
+    Fixture f;
+    const auto id = f.Add("table", Fmt(encoding, source_dims), PartRole::kData, 1);
+    TensorAssembly out{
+        .name = "table",
+        .format = Fmt(Encoding::kF32, {3, 5}),
+        .parts = {{.part = PartRole::kData, .kind = PartAssemblyKind::kCopy, .sources = {id}}},
+        .fold = ScalarFold::kIdentity,
+        .transpose = DenseTranspose{.rows = 3, .cols = 5}};
+    edit(out);
+    f.outputs.push_back(std::move(out));
+    return !f.Build().has_value();
+  };
+  const auto none = [](TensorAssembly&) {};
+  EXPECT_FALSE(refuses(none));
+  EXPECT_TRUE(refuses([](TensorAssembly& o) { o.fold.reset(); }));
+  EXPECT_TRUE(refuses([](TensorAssembly& o) { o.fold = ScalarFold::kNormPlusOne; }));
+  EXPECT_TRUE(refuses(none, {3, 5}));  // the source is not the output transposed
+  EXPECT_TRUE(refuses([](TensorAssembly& o) { o.transpose->rows = 5; }));
+  EXPECT_TRUE(refuses(none, {5, 3, 1}));
+  EXPECT_TRUE(refuses(none, {5, 3}, Encoding::kI32));
+  EXPECT_TRUE(
+      refuses([](TensorAssembly& o) { o.parts[0].kind = PartAssemblyKind::kDenseReshape; }));
+  EXPECT_TRUE(refuses(
+      [](TensorAssembly& o) {
+        o.format.shape.ne = {512, 513, 1, 1};
+        o.transpose = DenseTranspose{.rows = 512, .cols = 513};
+      },
+      {513, 512}));
+  EXPECT_TRUE(refuses([](TensorAssembly& o) {
+    auto permutation = HeadPermutationPlan::Make(o.format, HeadAxis::kRows, 1, 5, 1);
+    ASSERT_TRUE(permutation);
+    o.permutation = *permutation;
+  }));
+}
+
 TEST(ImportIndexedPartsTest, Fp8ReshapePreservesScaleAxesDespiteEqualPartSizes) {
   for (const bool preserve_axes : {false, true}) {
     Fixture f;

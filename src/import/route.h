@@ -34,6 +34,16 @@ struct KvbSplitGeometry {
   bool operator==(const KvbSplitGeometry&) const = default;
 };
 
+// A small dense table's transpose (spec::SourceRelayout): the source holds
+// `rows` rows of `cols` elements (element (r, c) at r * cols + c) and the
+// output element c * rows + r is source (r, c), or (reversed) source
+// (rows - 1 - r, c), widened exactly to F32.
+struct DenseTranspose {
+  std::uint64_t rows = 0, cols = 0;
+  bool reversed = false;
+  bool operator==(const DenseTranspose&) const = default;
+};
+
 struct CsfExecution {
   std::shared_ptr<const std::vector<std::uint32_t>> exceptions{};
   std::uint64_t rows = 0;
@@ -98,6 +108,10 @@ class PartRouteExecution {
   std::array<std::byte, 4> carry_{};
   std::uint8_t carried_ = 0;
   bool failed_ = false, busy_ = false;
+  // A transposing fold's (TransposeFold): 1 in row order, 2 rows reversed;
+  // its rows in lane_ and its columns in row_bytes_ (a strided route's
+  // otherwise; stride_ stays 0). One byte, so a cursor stays its size.
+  std::uint8_t transpose_ = 0;
   std::uint32_t repeat_ = 0;  // a broadcast route's copies of its 4 bytes
 };
 
@@ -121,6 +135,12 @@ class PartRoutePlan {
   // the reorder).
   static std::expected<PartRoutePlan, Error> PermuteFold(const HeadPermutationPlan& plan,
                                                          format::PartRole part, ScalarFold fold);
+  // A small dense table transposed (DenseTranspose) and widened exactly to
+  // F32 (FoldScalar kIdentity; a kBF16, kF16 or kF32 source of at most
+  // 262,144 elements): each element is widened to its transposed place in
+  // the workspace (the whole output), which is emitted once complete.
+  static std::expected<PartRoutePlan, Error> TransposeFold(const DenseTranspose& transpose,
+                                                           format::Encoding source_encoding);
   // A matrix's row-major one-byte block scales (`rows` rows of `blocks`)
   // into the scale atoms of format::Layout::kScaleAtoms, losslessly and at
   // the same size: rows whole atoms (a multiple of 128) and blocks a
@@ -167,13 +187,15 @@ class PartRoutePlan {
   std::uint64_t lane() const { return lane_; }
   // A kv_b split route: its source also feeds the other output of the pair.
   const std::optional<KvbSplitGeometry>& kvb_split() const { return kvb_; }
+  // A transposing route's geometry (TransposeFold); nullopt for the others.
+  const std::optional<DenseTranspose>& transpose() const { return transpose_; }
   // No allocation: caller owns/funds workspace and keeps it alive through
   // execution. A fold needs >=4 bytes and uses at most 64 KiB; a permuted
   // fold its input and output (4 * 16 KiB = 64 KiB); a scale-atom
   // route two bands (256 * blocks bytes) and keeps a partial band there between
   // Consume calls; a permuted scale-atom route needs the whole scale plane
-  // plus one band. No other route may use the workspace until it finishes (the writer streams one
-  // route at a time); other routes 0.
+  // plus one band; a transposing fold its whole output. No other route may use the workspace until
+  // it finishes (the writer streams one route at a time); other routes 0.
   std::expected<PartRouteExecution, Error> Start(std::span<std::byte> workspace = {}) const;
   // The least workspace Start accepts (above).
   std::uint64_t workspace_bytes() const;
@@ -198,6 +220,7 @@ class PartRoutePlan {
   std::uint64_t repeat_ = 0;
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
   std::optional<KvbSplitGeometry> kvb_{};
+  std::optional<DenseTranspose> transpose_{};
   bool is_csf_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
   bool csf_scale_atoms_ = false;

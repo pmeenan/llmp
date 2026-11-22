@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -420,6 +421,71 @@ TEST(ImportRouteTest, PermutedFoldsFoldEachHeadIntoItsPlace) {
   }
   EXPECT_FALSE(
       PartRoutePlan::PermuteFold(*permutation, PartRole::kData, static_cast<ScalarFold>(255)));
+}
+
+// spec::SourceRelayout's transposes, bit for bit: a [R, C] source's element
+// (r, c) lands at c * R + r (kTranspose) or, rows reversed, source (R - 1 - r,
+// c) at c * R + r (kTransposeReversed), each widened exactly to F32; at
+// Inkling 2's shapes (rel_logits_proj [16, 1024], a static convolution's
+// lag-major [4, 1024]) and a small odd one, across fragment boundaries.
+TEST(ImportRouteTest, TransposeFoldsPlaceEachWidenedElementBitExactly) {
+  for (const auto encoding : {Encoding::kBF16, Encoding::kF16, Encoding::kF32})
+    for (const auto [rows, cols] :
+         {std::pair<std::uint64_t, std::uint64_t>{3, 5}, {16, 1024}, {4, 1024}})
+      for (const bool reversed : {false, true}) {
+        const std::uint64_t n = rows * cols;
+        const unsigned elem = encoding == Encoding::kF32 ? 4 : 2;
+        std::vector<std::byte> source(n * elem);
+        std::vector<std::uint32_t> widened(n);
+        for (std::uint64_t i = 0; i < n; ++i) {
+          // Finite values of every sign and magnitude (F16: an exact F32 via
+          // its own 2^-24 grid; small normal and subnormal ones).
+          std::uint32_t bits = 0, stored = 0;
+          if (encoding == Encoding::kBF16) {
+            stored = static_cast<std::uint32_t>(((i * 7919U) & 0x7F7FU) | ((i & 1U) << 15U));
+            bits = stored << 16U;
+          } else if (encoding == Encoding::kF16) {
+            stored = static_cast<std::uint32_t>(((i * 31U) & 0x03FFU) | ((i % 3U) << 10U) |
+                                                ((i & 1U) << 15U));
+            const float value = static_cast<float>(F16Double(static_cast<std::uint16_t>(stored)));
+            bits = std::bit_cast<std::uint32_t>(value);
+          } else {
+            stored = bits = static_cast<std::uint32_t>(i * 2654435761U) & 0xBF7FFFFFU;
+          }
+          for (unsigned b = 0; b < elem; ++b)
+            source[(i * elem) + b] = static_cast<std::byte>((stored >> (8U * b)) & 0xFFU);
+          widened[i] = bits;
+        }
+        std::vector<std::byte> expected(n * 4);
+        for (std::uint64_t c = 0; c < cols; ++c)
+          for (std::uint64_t r = 0; r < rows; ++r) {
+            const std::uint64_t from = ((reversed ? rows - 1 - r : r) * cols) + c;
+            for (unsigned b = 0; b < 4; ++b)
+              expected[((c * rows + r) * 4) + b] =
+                  static_cast<std::byte>((widened[from] >> (8U * b)) & 0xFFU);
+          }
+        auto plan = PartRoutePlan::TransposeFold({.rows = rows, .cols = cols, .reversed = reversed},
+                                                 encoding);
+        ASSERT_TRUE(plan);
+        EXPECT_EQ(plan->input_bytes(), n * elem);
+        EXPECT_EQ(plan->output_bytes(), n * 4);
+        EXPECT_EQ(plan->workspace_bytes(), n * 4);
+        ASSERT_TRUE(plan->transpose());
+        std::vector<std::byte> workspace(n * 4);
+        EXPECT_FALSE(plan->Start(std::span(workspace).first(workspace.size() - 1)));
+        for (const std::size_t chunk : {std::size_t{1}, std::size_t{3}, std::size_t{4096}})
+          Check(*plan, source, expected, chunk, workspace);
+      }
+  // Only a small whole BF16/F16/F32 table: none empty, above 2^18 elements,
+  // overflowing or quantized.
+  EXPECT_FALSE(PartRoutePlan::TransposeFold({.rows = 0, .cols = 4}, Encoding::kBF16));
+  EXPECT_FALSE(PartRoutePlan::TransposeFold({.rows = 4, .cols = 0}, Encoding::kBF16));
+  EXPECT_TRUE(PartRoutePlan::TransposeFold({.rows = 256, .cols = 1024}, Encoding::kF32));
+  EXPECT_FALSE(PartRoutePlan::TransposeFold({.rows = 257, .cols = 1024}, Encoding::kF32));
+  EXPECT_FALSE(PartRoutePlan::TransposeFold(
+      {.rows = std::uint64_t{1} << 40U, .cols = std::uint64_t{1} << 40U}, Encoding::kF32));
+  EXPECT_FALSE(PartRoutePlan::TransposeFold({.rows = 4, .cols = 16}, Encoding::kNvfp4));
+  EXPECT_FALSE(PartRoutePlan::TransposeFold({.rows = 4, .cols = 16}, Encoding::kI32));
 }
 
 TEST(ImportRouteTest, RejectsGeometryWorkspaceAndNoncontiguousInputBeforeSink) {
@@ -1260,6 +1326,53 @@ TEST(ImportRouteTest, DeinterleavePlanesSplitsEachPlanesRowPairs) {
   EXPECT_FALSE(make(std::uint64_t{1} << 30, std::uint64_t{1} << 20, std::uint64_t{1} << 20));
   EXPECT_FALSE(make(1, std::numeric_limits<std::uint64_t>::max() / 2 + 1, 1, 2));
 }
+// Block scales de-interleaved into a table relaid into scale atoms (INK-4b:
+// Inkling's NVFP4 gate/up w13): each plane's de-interleaved rows land in
+// 128-row atoms (format::ScaleAtomOffset), at the plane's rows, for any
+// chunking; planes of other than whole atoms are refused. Pins the bug the
+// INK-4b diagnosis found (docs/experiments/m35-ink4/README.md): the scales
+// were written in row order under a scale_atoms layout.
+TEST(ImportRouteTest, DeinterleavePlanesWritesBlockScalesInScaleAtoms) {
+  const auto make = [](std::uint64_t k, std::uint64_t n, std::uint64_t planes,
+                       std::uint8_t scale_bytes = 1) {
+    return PartRoutePlan::AffineUnpack({.kind = AffinePackKind::kDeinterleavePlanes,
+                                        .k = k,
+                                        .n = n,
+                                        .scale_bytes = scale_bytes,
+                                        .planes = planes,
+                                        .scale_atoms = true});
+  };
+  for (const auto& [k, n, planes] :
+       std::vector<std::array<std::uint64_t, 3>>{{128, 4, 1}, {256, 8, 2}, {384, 12, 2}}) {
+    SCOPED_TRACE(std::format("{} {} {}", k, n, planes));
+    auto plan = make(k, n, planes);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    EXPECT_EQ(plan->input_bytes(), planes * 2 * k * n);
+    EXPECT_EQ(plan->output_bytes(), plan->input_bytes());
+    std::vector<std::byte> in(static_cast<std::size_t>(plan->input_bytes()));
+    for (std::size_t i = 0; i < in.size(); ++i) in[i] = static_cast<std::byte>((i * 53 + 7) % 251);
+    // The de-interleaved rows, then each row's scales at their atom offsets
+    // (a 128-row band's atoms are contiguous from the band's first row).
+    std::vector<std::byte> rows(in.size()), want(in.size());
+    for (std::uint64_t p = 0; p < planes; ++p)
+      for (std::uint64_t r = 0; r < 2 * k; ++r) {
+        const std::uint64_t dst = p * 2 * k + (r % 2) * k + r / 2;
+        std::memcpy(rows.data() + dst * n, in.data() + (p * 2 * k + r) * n, n);
+      }
+    for (std::uint64_t r = 0; r < planes * 2 * k; ++r)
+      for (std::uint64_t b = 0; b < n; ++b) {
+        const std::uint64_t band = r / format::kScaleAtomRows;
+        want[band * format::kScaleAtomRows * n +
+             format::ScaleAtomOffset(r % format::kScaleAtomRows, b, n)] = rows[r * n + b];
+      }
+    for (const std::size_t chunk : {std::size_t{1}, std::size_t{5}, std::size_t{700}, in.size()})
+      Check(*plan, in, want, chunk);
+  }
+  EXPECT_FALSE(make(64, 4, 1));   // a plane of half an atom
+  EXPECT_FALSE(make(128, 6, 1));  // scales not whole atom columns
+  EXPECT_FALSE(make(128, 4, 1, 2));
+}
+
 // A merged kv_b (heads x [nope K rows, v V rows] of lora elements) split into
 // k_b (each head's K block transposed, lora x nope) and v_b (each head's V
 // rows): the elements only move, for 2- and 4-byte elements and any chunking.

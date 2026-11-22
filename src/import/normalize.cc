@@ -614,6 +614,50 @@ const spec::SemanticTensorRule* SemanticTensor(const spec::Mapping& m, std::stri
   });
   return found == m.semantic_tensors.end() ? nullptr : &*found;
 }
+// The relayout its mapping rules declare for an assembled output's stored
+// convention (spec::SourceRelayout), applied: one small dense rank-2 BF16,
+// F16 or F32 source becomes its exact F32 widening transposed (fold
+// kIdentity, TensorAssembly::transpose). Every rule naming the tensor
+// declares the same relayout; anything the relayout cannot describe is
+// refused, never copied as stored.
+std::expected<void, Error> SourceRelayoutOf(const spec::Mapping& table, TensorAssembly& out,
+                                            std::span<const Tensor> sources, std::uint32_t layers) {
+  std::optional<spec::SourceRelayout> declared;
+  bool special = false;
+  for (const auto& r : table.tensors) {
+    if (r.target || !nd::Match(r.pattern, out.name, layers)) continue;
+    if (declared && *declared != r.relayout)
+      return Bad("mapping rules disagree on a tensor's source relayout", Rule::kConfig);
+    declared = r.relayout;
+    special = special || r.experts || r.unbound;
+  }
+  if (!declared || *declared == spec::SourceRelayout::kNone) return {};
+  if (special) return Bad("a source relayout on an expert or unbound rule", Rule::kConfig);
+  constexpr std::uint64_t kMaxElements = std::uint64_t{1} << 18U;  // 1 MiB as F32
+  auto& f = out.format;
+  const Tensor* t = out.parts.size() == 1 && out.parts[0].sources.size() == 1 &&
+                            out.parts[0].sources[0] < sources.size()
+                        ? &sources[out.parts[0].sources[0]]
+                        : nullptr;
+  if (t == nullptr || out.parts[0].kind != PartAssemblyKind::kCopy ||
+      out.parts[0].part != format::PartRole::kData || out.non_expert_3d || out.fold ||
+      out.permutation || out.relayout_from || out.kv_split ||
+      (f.encoding != format::Encoding::kBF16 && f.encoding != format::Encoding::kF16 &&
+       f.encoding != format::Encoding::kF32) ||
+      f.layout != format::Layout::kDense || f.stacked != 1 || f.shape.rank != 2 ||
+      f.params != format::EncodingParams{} || f.shape.ne[0] == 0 || f.shape.ne[1] == 0 ||
+      f.shape.ne[0] > kMaxElements / f.shape.ne[1] || t->scalar_storage || t->scalar_fold ||
+      t->csf || t->affine_pack || t->experts)
+    return Bad("a source relayout of a tensor that is not one small dense rank-2 table",
+               Rule::kUnsupported);
+  out.transpose = DenseTranspose{.rows = f.shape.ne[1],
+                                 .cols = f.shape.ne[0],
+                                 .reversed = *declared == spec::SourceRelayout::kTransposeReversed};
+  std::swap(f.shape.ne[0], f.shape.ne[1]);
+  f.encoding = format::Encoding::kF32;
+  out.fold = ScalarFold::kIdentity;
+  return {};
+}
 struct AssemblyInventory {
   std::vector<TensorAssembly> outputs{};
   std::vector<SourceDisposition> dispositions{};
@@ -758,8 +802,24 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
         for (auto& part : out.parts) part.kind = PartAssemblyKind::kDenseReshape;
       }
     }
+    if (auto relaid = SourceRelayoutOf(table, out, source.tensors, layers); !relaid)
+      return std::unexpected(relaid.error());
     inventory.outputs.push_back(std::move(out));
   }
+  // A divisor (Tensor::divisor) only a dividend the import keeps reads: one
+  // whose every dividend is ignored (a target's experts beside a drafter's
+  // own file) is ignored with them, never kept unread nor consumed as 1.
+  std::vector<bool> read(source.tensors.size(), false);
+  for (std::uint32_t ti = 0; ti < source.tensors.size(); ++ti) {
+    const auto& tensor = source.tensors[ti];
+    if (tensor.scalar_fold == ScalarFold::kDivide && tensor.scalar_divisor_tensor &&
+        *tensor.scalar_divisor_tensor < read.size() &&
+        inventory.dispositions[ti].kind != SourceDispositionKind::kAuxiliary)
+      read[*tensor.scalar_divisor_tensor] = true;
+  }
+  for (std::uint32_t ti = 0; ti < source.tensors.size(); ++ti)
+    if (source.tensors[ti].divisor && !read[ti])
+      inventory.dispositions[ti] = {SourceDispositionKind::kAuxiliary, 1};
   return inventory;
 }
 // The head-ordering folds of a stage's components (components::
@@ -2160,6 +2220,12 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         TailIgnored(table, tensor.name, cost->layers, cost->ignored_tail))
       continue;
     if (!name) return Bad("tensor mapping changed after preflight", ItemKind::kTensor, i);
+    // A declared source relayout is the assembled path's (SourceRelayoutOf).
+    if (std::ranges::any_of(table.tensors, [&](const spec::TensorRule& r) {
+          return r.pattern == name->pattern && r.relayout != spec::SourceRelayout::kNone;
+        }))
+      return Bad("a source relayout in a container the importer does not assemble",
+                 ItemKind::kTensor, i, Rule::kUnsupported);
     plan.canonical_.tensors.push_back({.name = Expand(*name),
                                        .format = tensor.format,
                                        .part = tensor.part,
@@ -2362,7 +2428,11 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   std::set<std::size_t> recorded_divisors;
   for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
     auto& tensor = plan.source_.tensors[ti];
-    if (tensor.scalar_fold != ScalarFold::kDivide) continue;
+    // An ignored dividend reads no divisor (Assemble ignores the divisor
+    // with it).
+    if (tensor.scalar_fold != ScalarFold::kDivide ||
+        (assembled && assembled->dispositions[ti].kind == SourceDispositionKind::kAuxiliary))
+      continue;
     if (!tensor.scalar_divisor_tensor || *tensor.scalar_divisor_tensor >= input.tensors.size())
       return Bad("a scalar division without its divisor tensor");
     const std::size_t di = *tensor.scalar_divisor_tensor;

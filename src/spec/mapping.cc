@@ -33,6 +33,7 @@
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
+#include "spec/mappings/inkling.h"
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
@@ -1788,7 +1789,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::MuseGlimmerMapping(),    &mappings::Eagle3Mapping(),
       &mappings::Dflash2GgufMapping(),    &mappings::Dflash2HfMapping(),
       &mappings::Qwen35MtpMapping(),      &mappings::Qwen3TtsCodecMapping(),
-      &mappings::Qwen3TtsTalkerMapping(), &mappings::Qwen3TtsPredictorMapping()};
+      &mappings::Qwen3TtsTalkerMapping(), &mappings::Qwen3TtsPredictorMapping(),
+      &mappings::InklingMapping()};
   return all;
 }
 
@@ -2627,6 +2629,13 @@ Status ValidateMapping(const Mapping& m) {
       if (prior == slot && Layered(t.pattern) && !prior_types.empty() && !t.layer_types.empty() &&
           std::ranges::none_of(prior_types, [&](char c) { return t.layer_types.contains(c); }))
         return true;
+      // One stage-level table two layer slots of every layer type read (a
+      // looped layer's message queries, which its Q and MLP gates index by
+      // row): each slot binds it (Synthesis's shared tables, `also`).
+      if (prior != slot && prior->site == Site::kLayer && slot->site == Site::kLayer &&
+          prior->layer_types.empty() && slot->layer_types.empty() && !Layered(t.pattern) &&
+          !t.target && t.fallback.empty() && !t.unbound)
+        return true;
       if (!Exclusive(*prior, *slot)) return false;
       if (prior->site == Site::kLayer && slot->site == Site::kLayer &&
           !prior->layer_types.empty() && !slot->layer_types.empty() && !Layered(t.pattern)) {
@@ -2654,6 +2663,25 @@ Status ValidateMapping(const Mapping& m) {
     if (t.target && (!drafter || !t.fallback.empty() || t.optional)) {
       return Refuse(at, "a target's tensor in a target's mapping, or with a fallback");
     }
+    // A source relayout is one small dense parameter's (SourceRelayout):
+    // never an expert array's, an unbound tensor's or a target's.
+    if (t.relayout != SourceRelayout::kNone &&
+        (t.experts || t.unbound || t.target ||
+         static_cast<std::uint8_t>(t.relayout) >
+             static_cast<std::uint8_t>(SourceRelayout::kTransposeReversed))) {
+      return Refuse(at, "a source relayout on an expert, unbound or target tensor");
+    }
+    // A relayout follows its tensor: never a fallback's (the role would read
+    // another rule's tensor as stored), never a tensor another rule reads as
+    // its fallback, and every rule naming the tensor declares the same one.
+    if (t.relayout != SourceRelayout::kNone && !t.fallback.empty())
+      return Refuse(at, "a source relayout on a rule with a fallback");
+    if (std::ranges::any_of(m.tensors, [&](const TensorRule& o) {
+          return &o != &t && o.target == t.target &&
+                 ((o.pattern == t.pattern && o.relayout != t.relayout) ||
+                  (t.relayout != SourceRelayout::kNone && o.fallback == t.pattern));
+        }))
+      return Refuse(at, "rules naming one tensor disagree on its source relayout");
     if (t.unbound) {
       // A tensor accounted for, bound to no role.
       if (!t.role.empty() || t.target || !t.fallback.empty() || t.any_part) {

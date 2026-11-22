@@ -1,0 +1,109 @@
+{
+ "format": "llmp-ink4b-prereg/1",
+ "slice": "INK-4b",
+ "written": "2026-11-21",
+ "written_before": "any native Inkling logit dump",
+ "rule": "native (llmp-runtime, teacher-forced prompt_logprobs top-20, the same prompts files byte for byte) against vLLM's --max-num-batched-tokens 8192 dump; each bound is the worst value over vLLM's three cross-geometry pairs (1024 vs 8192, 256 vs 8192, 1024 vs 256) of the same metric, read from the compare reports below (llmp-logit-compare/1, tools/reference/logits.py, near_tie 0.5 as in those reports); PASS needs every bound on both sets; never changed after a native run",
+ "checkpoint": "thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7",
+ "near_tie": 0.5,
+ "sets": {
+  "short": {
+   "reference": "spark-b:~/.local/share/llmp/references/m35-ink/reference-ink-short.jsonl",
+   "reference_sha256": "5ff93ec69c9dbaf051c1ec31da49f3f26359286494eff91037aab372d3596686",
+   "prompts": "spark-b:~/.local/share/llmp/references/m35-ink/prompts-short.json",
+   "prompts_sha256": "99768138fc826ef8b99f5fdfdcec207d6f611a11fb6c9b032f9b5d72dd89bc7e",
+   "vllm_pairs": {
+    "1024 vs 8192": {
+     "path": "spark-b:~/.local/share/llmp/references/m35-ink/cmp-short-b1024-base.json",
+     "sha256": "60ed996d4e217a90576b17b4963e7099017a821ea9d983f349e09006c29025e2",
+     "abs_ppl_delta_pct": 0.0,
+     "mean_abs_nll_diff": 0.0,
+     "max_abs_nll_diff": 0.0,
+     "hard_mismatches": 0,
+     "top1_agreement": 1.0,
+     "topk_overlap": 1.0
+    },
+    "256 vs 8192": {
+     "path": "spark-b:~/.local/share/llmp/references/m35-ink/cmp-short-b256-base.json",
+     "sha256": "b8a3edd299567e99874600516e506fa1b14095ef72dbfc2f52dca3b6ffe635d9",
+     "abs_ppl_delta_pct": 1.7684877748822547,
+     "mean_abs_nll_diff": 0.11986426584684867,
+     "max_abs_nll_diff": 2.3623783588409424,
+     "hard_mismatches": 9,
+     "top1_agreement": 0.9364613880742912,
+     "topk_overlap": 0.9125122189638349
+    },
+    "1024 vs 256": {
+     "path": "spark-b:~/.local/share/llmp/references/m35-ink/cmp-short-b1024-b256.json",
+     "sha256": "89727426f8e972753390bbf30c50339475435ba0ad3c1204a4423c591ec7d235",
+     "abs_ppl_delta_pct": 1.800326325863133,
+     "mean_abs_nll_diff": 0.11986426584684867,
+     "max_abs_nll_diff": 2.3623783588409424,
+     "hard_mismatches": 9,
+     "top1_agreement": 0.9364613880742912,
+     "topk_overlap": 0.9125122189638349
+    }
+   },
+   "bounds": {
+    "expected_targets": 1023,
+    "near_tie": 0.5,
+    "max_abs_ppl_delta_pct": 1.800326325863133,
+    "max_mean_abs_nll_diff": 0.11986426584684867,
+    "max_abs_nll_diff": 2.3623783588409424,
+    "max_hard_mismatches": 9,
+    "min_top1_agreement": 0.9364613880742912,
+    "min_topk_overlap": 0.9125122189638349
+   },
+   "bounds_file": "docs/experiments/m35-ink4/ink4b-bounds-short.json"
+  },
+  "depth": {
+   "reference": "spark-b:~/.local/share/llmp/references/m35-ink/reference-ink-depth.jsonl",
+   "reference_sha256": "a586f298e5192d4e7807edfbe822e89dbb648d042b7c3ab5728e440152f13496",
+   "prompts": "spark-b:~/.local/share/llmp/references/m35-ink/prompts-depth.json",
+   "prompts_sha256": "05e1b9f9118e1548efeffa07f5da3223d3a8f61049836a8d07ade68098e9c106",
+   "vllm_pairs": {
+    "1024 vs 8192": {
+     "path": "spark-b:~/.local/share/llmp/references/m35-ink/cmp-depth-b1024-base.json",
+     "sha256": "da791d8b19ae1be1bbb8836df64b4adc03e72253cd63dc6977561c8187e45382",
+     "abs_ppl_delta_pct": 0.5207336338861834,
+     "mean_abs_nll_diff": 0.11931566206775861,
+     "max_abs_nll_diff": 2.6506268978118896,
+     "hard_mismatches": 109,
+     "top1_agreement": 0.9362995116657623,
+     "topk_overlap": 0.9120998372218554
+    },
+    "256 vs 8192": {
+     "path": "spark-b:~/.local/share/llmp/references/m35-ink/cmp-depth-b256-base.json",
+     "sha256": "0d51a0ef4d5b8284b3e9b69285e8e6815cc6e71e66a46255b0028175c5eb253b",
+     "abs_ppl_delta_pct": 0.3418408269767248,
+     "mean_abs_nll_diff": 0.12405120304313995,
+     "max_abs_nll_diff": 2.639619827270508,
+     "hard_mismatches": 111,
+     "top1_agreement": 0.9342376559956592,
+     "topk_overlap": 0.9120510037980954
+    },
+    "1024 vs 256": {
+     "path": "spark-b:~/.local/share/llmp/references/m35-ink/cmp-depth-b1024-b256.json",
+     "sha256": "c152dfd5315bd28f2d0e9e352552c2d902a2faba8200b9e7f26706338991ccee",
+     "abs_ppl_delta_pct": 0.17828336159182445,
+     "mean_abs_nll_diff": 0.12331164484348245,
+     "max_abs_nll_diff": 2.3623783588409424,
+     "hard_mismatches": 113,
+     "top1_agreement": 0.9372761801410744,
+     "topk_overlap": 0.9126749864350945
+    }
+   },
+   "bounds": {
+    "expected_targets": 9215,
+    "near_tie": 0.5,
+    "max_abs_ppl_delta_pct": 0.5207336338861834,
+    "max_mean_abs_nll_diff": 0.12405120304313995,
+    "max_abs_nll_diff": 2.6506268978118896,
+    "max_hard_mismatches": 113,
+    "min_top1_agreement": 0.9342376559956592,
+    "min_topk_overlap": 0.9120510037980954
+   },
+   "bounds_file": "docs/experiments/m35-ink4/ink4b-bounds-depth.json"
+  }
+ }
+}

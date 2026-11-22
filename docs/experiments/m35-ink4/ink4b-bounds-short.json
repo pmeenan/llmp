@@ -1,0 +1,14 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "INK-4b short: worst of vLLM's three cross-geometry pairs (ink4b-gate-prereg.json)",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_abs_ppl_delta_pct": 1.800326325863133,
+  "max_mean_abs_nll_diff": 0.11986426584684867,
+  "max_abs_nll_diff": 2.3623783588409424,
+  "max_hard_mismatches": 9,
+  "min_top1_agreement": 0.9364613880742912,
+  "min_topk_overlap": 0.9125122189638349
+ }
+}

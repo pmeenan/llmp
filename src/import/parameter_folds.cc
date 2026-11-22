@@ -42,7 +42,7 @@ constexpr std::uint64_t kMaxFoldedBytes = std::uint64_t{1} << 20U;
 // Whether the output is a whole dense BF16, F16 or F32 vector of one copied source,
 // small enough to widen.
 bool Foldable(const TensorAssembly& out) {
-  return !out.fold && !out.relayout_from &&
+  return !out.fold && !out.relayout_from && !out.transpose &&
          (out.format.encoding == format::Encoding::kBF16 ||
           out.format.encoding == format::Encoding::kF16 ||
           out.format.encoding == format::Encoding::kF32) &&
@@ -60,9 +60,13 @@ constexpr std::uint64_t kMaxPermutedFoldElements = 8192;
 // copied source, not otherwise transformed except by a head permutation of
 // at most kMaxPermutedFoldElements (the route reorders the BF16 source and
 // widens it in one step; RE-088). Its roles' small_parameter marker, not
-// its size, says it is a per-channel parameter.
-bool Widenable(const TensorAssembly& out) {
-  return !out.fold && !out.relayout_from &&
+// its size, says it is a per-channel parameter. `reshaped`: a role's
+// declared squeeze of its source (kDenseReshape, unpermuted) widens too,
+// the same elements in the same order.
+bool Widenable(const TensorAssembly& out, bool reshaped) {
+  const bool squeezed = reshaped && !out.permutation && out.parts.size() == 1 &&
+                        out.parts[0].kind == PartAssemblyKind::kDenseReshape;
+  return !out.fold && !out.relayout_from && !out.transpose &&
          (!out.permutation ||
           (out.format.shape.rank == 1 && out.format.shape.ne[0] <= kMaxPermutedFoldElements)) &&
          (out.format.encoding == format::Encoding::kBF16 ||
@@ -70,7 +74,18 @@ bool Widenable(const TensorAssembly& out) {
          out.format.layout == format::Layout::kDense && out.format.stacked == 1 &&
          out.format.shape.rank >= 1 && out.parts.size() == 1 &&
          out.parts[0].part == format::PartRole::kData &&
-         out.parts[0].kind == PartAssemblyKind::kCopy && out.parts[0].sources.size() == 1;
+         (out.parts[0].kind == PartAssemblyKind::kCopy || squeezed) &&
+         out.parts[0].sources.size() == 1;
+}
+
+// The same element count (a squeeze drops a unit axis, nothing else).
+bool SameCount(const format::Shape& a, const format::Shape& b) {
+  std::uint64_t x = 1, y = 1;
+  for (std::size_t d = 0; d < a.rank; ++d)
+    if (__builtin_mul_overflow(x, a.ne[d], &x)) return false;
+  for (std::size_t d = 0; d < b.rank; ++d)
+    if (__builtin_mul_overflow(y, b.ne[d], &y)) return false;
+  return x == y;
 }
 
 // Every component instance of a stage, in its order.
@@ -145,11 +160,17 @@ std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
     bool fits = true;
     for (const std::uint64_t n : ne) fits = fits && !__builtin_mul_overflow(elements, n, &elements);
     const bool read_f32 = r.f32_read && fits && elements <= kMaxFoldedBytes / 4;
-    if (!((r.small && r.undeclared) || read_f32) || !r.f32 || !Widenable(outputs[o])) continue;
+    // A squeezed source widens only where its roles refuse its encoding (a
+    // conv tap an F32-only role reads); the f32_read ones keep their
+    // per-step convert (WeightRole::f32_read).
+    const bool refused = r.small && r.undeclared;
+    if (!(refused || read_f32) || !r.f32 || !Widenable(outputs[o], refused)) continue;
     const std::uint32_t si = outputs[o].parts[0].sources[0];
+    const bool squeezed = outputs[o].parts[0].kind == PartAssemblyKind::kDenseReshape;
     if (si >= sources.size() || sources[si].affine_pack || sources[si].csf ||
         sources[si].scalar_storage || sources[si].format.encoding != outputs[o].format.encoding ||
-        !(sources[si].format.shape == outputs[o].format.shape))
+        !(squeezed ? SameCount(sources[si].format.shape, outputs[o].format.shape)
+                   : sources[si].format.shape == outputs[o].format.shape))
       continue;
     outputs[o].fold = ScalarFold::kIdentity;
     outputs[o].format.encoding = format::Encoding::kF32;

@@ -742,4 +742,19 @@ TEST(ToolSpelling, ForcedOpenersMatchTheTemplatesRenderingOfTheCall) {
   }
 }
 
+// An assistant turn closed by two control tokens in a row (Inkling 2's
+// <|content_model_end_sampling|><|end_message|>) stops at the first, the
+// token the model samples; never their join, which no single token is.
+TEST(ChatTemplates, AdjacentControlTokensEndTheTurnAtTheFirst) {
+  chat::TokenFacts facts;
+  facts.control = {"<|start|>", "<|end_sampling|>", "<|end_message|>"};
+  auto t = chat::ChatTemplate::ForText(
+      "{% for m in messages %}<|start|>{{ m.role }}\n{{ m.content }}<|end_sampling|>"
+      "<|end_message|>{% endfor %}{% if add_generation_prompt %}<|start|>assistant\n{% endif %}",
+      facts);
+  ASSERT_TRUE(t.has_value()) << t.error();
+  ASSERT_EQ(t->how(), chat::ChatTemplate::How::kInterpreted);
+  EXPECT_EQ(t->stop(), (std::vector<std::string>{"<|end_sampling|>"}));
+}
+
 }  // namespace

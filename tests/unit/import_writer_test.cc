@@ -636,6 +636,124 @@ TEST_F(ImportWriterTest, HfFp8BlockWeightsPublishWithStoredFormatAndSpec) {
   EXPECT_TRUE(components::ValidateSpec(*stored, artifact_source->tensors));
 }
 
+// A mapping rule's declared source relayout (spec::SourceRelayout) through
+// the whole import: the safetensors o_proj [8, 8] F16 is published as its
+// exact F32 widening transposed (rows in order, or reversed), its format the
+// role's {8, 8} F32; the two layouts publish different content. A relayout
+// on a rule it cannot describe is refused, never copied as stored.
+TEST_F(ImportWriterTest, ADeclaredSourceRelayoutPublishesTheTransposedF32Table) {
+  const std::string o_proj = "model.layers.0.self_attn.o_proj.weight";
+  const auto entries = fixtures::TinyQwen2HfEntries();
+  auto shard = fixtures::Shard(entries);
+  std::uint64_t header = 0;
+  for (unsigned b = 0; b < 8; ++b) header |= std::to_integer<std::uint64_t>(shard[b]) << (8 * b);
+  std::uint64_t at = 8 + header;
+  std::vector<std::uint16_t> stored(64);
+  for (const auto& e : entries) {
+    if (e.name == o_proj)
+      for (std::size_t i = 0; i < stored.size(); ++i) {
+        // Finite F16s of both signs, every one distinct.
+        stored[i] = static_cast<std::uint16_t>((0x3000U + (i * 37U % 0x0C00U)) | ((i & 1U) << 15U));
+        shard[at + (2 * i)] = static_cast<std::byte>(stored[i] & 0xFFU);
+        shard[at + (2 * i) + 1] = static_cast<std::byte>(stored[i] >> 8U);
+      }
+    at += e.bytes;
+  }
+  const auto source = dir_ / "relayout-source";
+  Write(source / "config.json", fixtures::TinyQwen2HfConfig());
+  Write(source / "model.safetensors", shard);
+  const auto plan_with = [&](auto edit) -> std::expected<NormalizedPlan, Error> {
+    auto input = ReadCheckpoint(source);
+    if (!input) return std::unexpected(input.error());
+    const auto* mapping = FindImportMapping(input->container, input->architecture);
+    EXPECT_NE(mapping, nullptr);
+    if (mapping == nullptr) return std::unexpected(Error{});
+    auto resolved = spec::ResolveSourceMapping(*mapping, input->architecture, input->container);
+    EXPECT_TRUE(resolved);
+    if (!resolved) return std::unexpected(Error{});
+    std::vector<spec::TensorRule> rules(resolved->mapping.tensors.begin(),
+                                        resolved->mapping.tensors.end());
+    for (auto& rule : rules) edit(rule);
+    spec::Mapping table = resolved->mapping;
+    table.tensors = rules;
+    auto bound = normalization_detail::Bound(*input, table);
+    if (!bound) return std::unexpected(bound.error());
+    return normalization_detail::Build(std::move(*input), table,
+                                       {bound->metadata_bytes, bound->work_units});
+  };
+  std::set<std::string> contents;
+  for (const auto mode :
+       {spec::SourceRelayout::kTranspose, spec::SourceRelayout::kTransposeReversed}) {
+    const bool reversed = mode == spec::SourceRelayout::kTransposeReversed;
+    auto plan = plan_with([&](spec::TensorRule& rule) {
+      if (rule.slot == "attention" && rule.role == "output") rule.relayout = mode;
+    });
+    ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+    const auto out = std::ranges::find(plan->canonical().tensors, "blk.0.attn_output.weight",
+                                       &spec::SourceTensor::name);
+    ASSERT_NE(out, plan->canonical().tensors.end());
+    EXPECT_EQ(out->format.encoding, Encoding::kF32);
+    EXPECT_EQ(out->format.shape.rank, 2U);
+    const auto member = std::ranges::find_if(plan->parts().members(), [&](const auto& m) {
+      return plan->parts().outputs()[m.output].name == "blk.0.attn_output.weight";
+    });
+    ASSERT_NE(member, plan->parts().members().end());
+    EXPECT_EQ(member->route.transpose(),
+              (DenseTranspose{.rows = 8, .cols = 8, .reversed = reversed}));
+    auto written = WriteArtifact(*plan, Options(reversed ? "reversed-store" : "transpose-store"));
+    ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
+    contents.insert(written->content);
+    const auto opened = artifact::Artifact::Open(written->path);
+    ASSERT_TRUE(opened);
+    const auto inventory = spec::SourceOf(*opened);
+    ASSERT_TRUE(inventory);
+    const auto published = std::ranges::find(inventory->tensors, "blk.0.attn_output.weight",
+                                             &spec::SourceTensor::name);
+    ASSERT_NE(published, inventory->tensors.end());
+    EXPECT_EQ(published->format, out->format);
+    std::string bytes;
+    {
+      std::ifstream in(written->path / "data/00000.safetensors", std::ios::binary);
+      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    // out[c * 8 + r] = source (r, c), or (7 - r, c), each widened exactly.
+    std::string want;
+    for (std::size_t c = 0; c < 8; ++c)
+      for (std::size_t r = 0; r < 8; ++r) {
+        const auto bits = std::bit_cast<std::uint32_t>(
+            static_cast<float>(F16Double(stored[((reversed ? 7 - r : r) * 8) + c])));
+        want.append(reinterpret_cast<const char*>(&bits), sizeof(bits));
+      }
+    EXPECT_NE(bytes.find(want), std::string::npos) << (reversed ? "reversed" : "in order");
+  }
+  EXPECT_EQ(contents.size(), 2U);
+  // k_proj [4, 8] transposed is not its role's [8, 4]: the spec refuses it.
+  const auto k = plan_with([](spec::TensorRule& rule) {
+    if (rule.slot == "attention" && rule.role == "k")
+      rule.relayout = spec::SourceRelayout::kTranspose;
+  });
+  ASSERT_FALSE(k);
+  EXPECT_EQ(k.error().reason, "normalized tensors do not satisfy their components");
+  // A relayout on a vector (rank 1) is not a table's.
+  const auto bias = plan_with([](spec::TensorRule& rule) {
+    if (rule.slot == "attention" && rule.role == "q_bias")
+      rule.relayout = spec::SourceRelayout::kTranspose;
+  });
+  ASSERT_FALSE(bias);
+  EXPECT_EQ(bias.error().reason,
+            "a source relayout of a tensor that is not one small dense rank-2 table");
+  // Nor on an expert rule: the mapping itself is refused
+  // (spec::ValidateMapping), before any tensor is assembled.
+  const auto experts = plan_with([](spec::TensorRule& rule) {
+    if (rule.slot == "attention" && rule.role == "output") {
+      rule.relayout = spec::SourceRelayout::kTranspose;
+      rule.experts = true;
+    }
+  });
+  ASSERT_FALSE(experts);
+  EXPECT_EQ(experts.error().reason, "invalid or unsupported source normalization table");
+}
+
 TEST_F(ImportWriterTest, NestedSamplingDefaultsFillUnsetOuterValuesBeforeGenerationOverrides) {
   for (const auto [sample, override] :
        {std::pair{true, false}, std::pair{false, false}, std::pair{false, true}}) {

@@ -1789,6 +1789,29 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       squeeze for conv.short; a divisor kept without its dividend (the MTP file read alone) is
       refused at publication today; then real-weight import on spark-b, greedy, and the logits
       gate against vLLM's dumps.
+      *INK-4b (2026-11-21, [report](experiments/m35-ink4/README.md)):* the Inkling mapping
+      (`spec/mappings/inkling.cc`: `model.llm.` tensors, `model.visual.` ignored, the D-141 loop,
+      48 visits, 7 streams, layer types "lllllg" with `local_layer_ids` exact, prefill chunk 1,024
+      and 256 past 16K for the explicit scores), `TensorRule::relayout` (rel_proj transposed, the
+      full layers' lag-major `static_w` reversed into conv order, widened to F32), the k/v conv
+      taps' [C, 1, K] squeeze, the orphan divisor dropped with its dividends, and RE-094 (the
+      de-interleaved NVFP4 w13 block scales written in scale atoms). Imported on spark-b
+      (`f447ea0a…`, content `5d3f85d1…`, shared store, not approved); greedy coherent; the
+      pre-registered logits gate against vLLM passes on depth and 5 of 6 short metrics, the short
+      PPL failing toward the truth (native -0.47%, vLLM +2.07% against the PR's F32 run; closer to
+      the truth on every axis: quality-gated under rule 11). Open (next agent), each gated per rule
+      11: (a) **speed against vLLM** (INK-1's cells: 8K prefill 2832 tok/s, C1/C2/C4 35.9/54.4/45.9
+      plain; native greedy ran ~24 tok/s C1 with 52 primitive fallbacks in its plans), batched at
+      C1/C2/C4, then its `approvals.cc` entry and model-support row; (b) the **DSpark drafter**
+      (`mtp.safetensors`, taps at visits 5, 23, 41 and the post-final-norm 48: a `ReadRule` for
+      the post-norm point), against vLLM's DSpark cells 117.6/57.9/73.4; (c) a **fused biased
+      attention** (relative bias + row sinks; the explicit path costs 1.2-1.7x flash and its F32
+      scores bound the prefill chunk); (d) the **vision tower** (`model.visual.`, 23-layer ViT);
+      (e) the **GGUF** (unsloth UD-Q4_K_XL / UD-Q8_K_XL, archived) and **MLX** formats, each with
+      its own quality and speed gate; (f) the paper cuts measured so far: a fused softcapped GLU
+      (INK-3b, up to 6% of the MoE block), MXFP8 w13 kept `split` (w2 in atoms), a slot-write op
+      for per-layer block rewrites; the Unsloth llama.cpp fork reference (INK-1); per-visit expert
+      acquisition when experts page and the loop-aware partition cut (M4).
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

@@ -91,6 +91,23 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteFold(const HeadPermuta
   out->source_encoding_ = enc;
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::TransposeFold(const DenseTranspose& transpose,
+                                                                 format::Encoding source_encoding) {
+  constexpr std::uint64_t kMaxElements = std::uint64_t{1} << 18U;  // 1 MiB as F32
+  if (transpose.rows == 0 || transpose.cols == 0 || transpose.rows > kMaxElements ||
+      transpose.cols > kMaxElements / transpose.rows ||
+      (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
+       source_encoding != format::Encoding::kF32))
+    return Bad("a transposing fold needs a small whole BF16/F16/F32 table");
+  const std::uint64_t elements = transpose.rows * transpose.cols;
+  PartRoutePlan out;
+  out.input_bytes_ = elements * (source_encoding == format::Encoding::kF32 ? 4 : 2);
+  out.output_bytes_ = elements * 4;
+  out.fold_ = ScalarFold::kIdentity;
+  out.source_encoding_ = source_encoding;
+  out.transpose_ = transpose;
+  return out;
+}
 std::expected<PartRoutePlan, Error> PartRoutePlan::Broadcast(std::uint64_t count) {
   if (count == 0 || count > (std::uint64_t{1} << 16)) return Bad("a broadcast route's copy count");
   PartRoutePlan out;
@@ -237,6 +254,11 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     if (row_bytes / info.scale_bytes != info.n ||
         info.planes > std::numeric_limits<std::uint64_t>::max() / (2 * info.k) / row_bytes)
       return Bad("interleaved plane unpack overflows", Rule::kBounds);
+    // Block scales of a table relaid into scale atoms: each plane's rows
+    // whole 128-row atoms, the row's scales whole 4-scale atom columns.
+    if (info.scale_atoms && (info.scale_bytes != 1 || info.k % format::kScaleAtomRows != 0 ||
+                             info.n % format::kScaleAtomBlocks != 0))
+      return Bad("scale atoms need whole 128-row atoms of a multiple of 4 scales a row");
     PartRoutePlan out;
     out.affine_pack_ = info;
     out.row_bytes_ = row_bytes;
@@ -388,7 +410,13 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
   return out;
 }
 std::uint64_t PartRouteExecution::held_bytes() const {
-  if (!affine_unpack_ || affine_unpack_->info.kind != AffinePackKind::kTransposePlanes) return 0;
+  if (!affine_unpack_) return 0;
+  if (affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes) {
+    // Scale atoms: a group of 256 source rows (two planes' bands) and one
+    // band's atoms.
+    return affine_unpack_->info.scale_atoms ? 3 * format::kScaleAtomRows * row_bytes_ : 0;
+  }
+  if (affine_unpack_->info.kind != AffinePackKind::kTransposePlanes) return 0;
   const auto& pack = affine_unpack_->info;
   const std::uint64_t band_rows =
       pack.scale_atoms ? format::kScaleAtomRows
@@ -418,6 +446,7 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
     return (permutation_ ? input_bytes_ : format::kScaleAtomRows * atom_blocks_) +
            format::kScaleAtomRows * atom_blocks_;
   if (fold_ && permutation_) return input_bytes_ + output_bytes_;
+  if (transpose_) return output_bytes_;
   return fold_ ? 4 : 0;
 }
 std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
@@ -429,6 +458,8 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   if (fold_ && workspace.size() < 4) return Bad("scalar route workspace was not provided");
   if (fold_ && permutation_ && workspace.size() < input_bytes_ + output_bytes_)
     return Bad("permuted fold workspace was not provided");
+  if (transpose_ && workspace.size() < output_bytes_)
+    return Bad("transposing fold workspace was not provided");
   if (atom_blocks_ != 0 && workspace.size() < workspace_bytes())
     return Bad("scale-atom route workspace was not provided");
   if (kvb_ && workspace.size() < workspace_bytes())
@@ -445,6 +476,11 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.row_bytes_ = row_bytes_;
   out.stride_ = stride_;
   out.lane_ = lane_;
+  if (transpose_) {
+    out.transpose_ = transpose_->reversed ? 2 : 1;
+    out.lane_ = transpose_->rows;
+    out.row_bytes_ = transpose_->cols;
+  }
   out.source_encoding_ = source_encoding_;
   if (affine_pack_) {
     out.affine_unpack_ = std::make_unique<AffineUnpackExecution>(*affine_pack_);
@@ -462,7 +498,7 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     out.csf_->step_in = (out.csf_->step_rows / 16) * tile_bytes;
     out.csf_->step_out = out.csf_->step_rows * csf_cols_;
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
-  } else if (kvb_) {
+  } else if (kvb_ || transpose_) {
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
   } else {
     if (fold_) out.workspace_ = workspace.first(std::min<std::size_t>(workspace.size(), 65536));
@@ -497,6 +533,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   stride_ = other.stride_;
   lane_ = other.lane_;
   kvb_ = other.kvb_;
+  transpose_ = other.transpose_;
   csf_ = std::move(other.csf_);
   affine_unpack_ = std::move(other.affine_unpack_);
   workspace_ = other.workspace_;
@@ -608,6 +645,58 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       // p * 2k + (r % 2) * k + r / 2.
       const bool planes = affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes;
       const std::uint64_t half = affine_unpack_->info.k;
+      if (planes && affine_unpack_->info.scale_atoms) {
+        // Block scales into scale atoms: the de-interleaved rows of a group
+        // of 256 source rows (128 of each plane; 2 · half is a multiple of
+        // 256, so a group never straddles a plane pair) gathered into two
+        // 128-row bands, each swizzled (format::ScaleAtomOffset) and emitted
+        // at its plane's rows, whose atoms are one contiguous span.
+        auto& state = *affine_unpack_;
+        const std::uint64_t n = row_bytes_;
+        constexpr std::uint64_t kBand = format::kScaleAtomRows;
+        const std::uint64_t group_bytes = 2 * kBand * n;
+        if (!state.rows) {
+          state.rows =
+              std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(group_bytes));
+          state.atoms =
+              std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(kBand * n));
+        }
+        std::uint64_t pos = received_;
+        const std::uint64_t end = received_ + take;
+        while (pos < end) {
+          const std::uint64_t group = pos / group_bytes, in_group = pos % group_bytes;
+          const std::uint64_t step = std::min(end - pos, group_bytes - in_group);
+          for (std::uint64_t done = 0; done < step;) {
+            const std::uint64_t at = in_group + done;
+            const std::uint64_t local_row = at / n, in_row = at % n;
+            const std::uint64_t piece = std::min(step - done, n - in_row);
+            const std::uint64_t dst = ((((local_row & 1U) * kBand) + (local_row / 2)) * n) + in_row;
+            std::memcpy(state.rows.get() + dst,
+                        input.data() + static_cast<std::size_t>((pos - received_) + done),
+                        static_cast<std::size_t>(piece));
+            done += piece;
+          }
+          pos += step;
+          if (in_group + step != group_bytes) continue;
+          const std::uint64_t first = group * 2 * kBand;  // the group's first source row
+          const std::uint64_t pair = first / (2 * half), within = (first % (2 * half)) / 2;
+          for (std::uint64_t p = 0; p < 2; ++p) {
+            const std::byte* rows = state.rows.get() + (p * kBand * n);
+            std::byte* atoms = state.atoms.get();
+            for (std::uint64_t r = 0; r < kBand; ++r)
+              for (std::uint64_t b = 0; b < n; ++b)
+                atoms[format::ScaleAtomOffset(r, b, n)] = rows[(r * n) + b];
+            const std::uint64_t dst_row = (pair * 2 * half) + (p * half) + within;
+            if (auto ok = emit(dst_row * n, std::span(atoms, static_cast<std::size_t>(kBand * n)));
+                !ok)
+              return ok;
+            acknowledged_ += kBand * n;
+          }
+        }
+        received_ += take;
+        complete = true;
+        return {};
+      }
       std::array<std::byte, 65536> buf{};
       std::size_t buf_used = 0;
       std::uint64_t buf_dst = 0;
@@ -1028,6 +1117,42 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       received_ += count;
       acknowledged_ += count;
       input = input.subspan(count);
+    }
+    complete = true;
+    return {};
+  }
+  if (transpose_ != 0) {
+    // Each source element widened to its transposed place in the output
+    // (the workspace); a partial element waits in the carry. The whole
+    // output is emitted once the last element arrives.
+    const auto elem_size = (source_encoding_ == format::Encoding::kF32) ? 4U : 2U;
+    const struct {
+      std::uint64_t rows, cols;
+      bool reversed;
+    } t{.rows = lane_, .cols = row_bytes_, .reversed = transpose_ == 2};
+    while (!input.empty()) {
+      const auto take = std::min<std::size_t>(input.size(), elem_size - carried_);
+      std::memcpy(carry_.data() + carried_, input.data(), take);
+      carried_ = static_cast<std::uint8_t>(carried_ + take);
+      received_ += take;
+      input = input.subspan(take);
+      if (carried_ < elem_size) break;
+      carried_ = 0;
+      const std::uint64_t element = (received_ / elem_size) - 1;
+      const std::uint64_t r = element / t.cols, c = element % t.cols;
+      const std::uint64_t at = (c * t.rows) + (t.reversed ? t.rows - 1 - r : r);
+      if (auto ok = FoldScalar(ScalarFold::kIdentity, source_encoding_,
+                               std::span<const std::byte>(carry_).first(elem_size),
+                               workspace_.subspan(static_cast<std::size_t>(at * 4), 4));
+          !ok)
+        return ok;
+    }
+    if (received_ == input_bytes_) {
+      if (auto ok = emit(0, std::span<const std::byte>(workspace_)
+                                .first(static_cast<std::size_t>(output_bytes_)));
+          !ok)
+        return ok;
+      acknowledged_ = output_bytes_;
     }
     complete = true;
     return {};

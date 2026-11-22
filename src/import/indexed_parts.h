@@ -88,10 +88,18 @@ struct TensorAssembly {
   std::optional<HeadPermutationPlan> permutation{};
   // A scalar fold of one dense BF16 source into this dense F32 output of the
   // same shape (a single kCopy part; with a permutation, the reorder of its
-  // BF16 source, PartRoutePlan::PermuteFold): FoldBf16's exact conversion
+  // BF16 source, PartRoutePlan::PermuteFold; kIdentity also a kDenseReshape
+  // part, a role's squeeze of its source): FoldBf16's exact conversion
   // (PartRoutePlan::Fold). The importer that asks for it records the
   // applied fold (D-108 as amended, D-113).
   std::optional<ScalarFold> fold{};
+  // A mapping-declared transpose of one small dense BF16, F16 or F32 rank-2
+  // source (spec::SourceRelayout, at most 262,144 elements): with fold
+  // kIdentity, a single kCopy part into this dense F32 output of the
+  // transposed shape (the source's ne {cols, rows}, this output's {rows,
+  // cols}), PartRoutePlan::TransposeFold. Never permuted, relaid out or
+  // folded otherwise.
+  std::optional<DenseTranspose> transpose{};
   // A lossless relayout (D-108, D-113) from `relayout_from` (kSplit): a
   // kMatrices assembly in format::Layout::kScaleAtoms takes format.stacked
   // source matrices a slice, in order (gate then up), at the same bytes:

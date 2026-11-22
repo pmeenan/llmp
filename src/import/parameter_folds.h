@@ -68,7 +68,8 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
 // every step. It runs where the normalizer applies import folds (normalize.cc) and in the image
 // component planner (image_pipeline.cc PlanComponent, RE-088, as CopyRoute::fold); an import that
 // takes no fold there (EXL3 without part rules, GGUF, whose norms are F32) keeps its encodings.
-// Only whole dense BF16 or F16 tensors of one copied source qualify; a kernel or bulk weight
+// Only whole dense BF16 or F16 tensors of one copied source qualify (or, where a role refuses
+// the stored encoding, of one source its role's squeeze reshapes); a kernel or bulk weight
 // carries no marker and never widens. Not a catalog fold (the values are unchanged): the returned
 // outputs, in order, are those now F32. `sources` are the checkpoint's tensors the outputs' parts
 // name; a source read through a transform (a deinterleave, a scalar or CSF decode) is not widened.

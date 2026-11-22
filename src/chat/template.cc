@@ -533,12 +533,13 @@ std::optional<std::string> EndOfTurn(const jinja::Template& program, const Token
   if (at == std::string::npos) {
     return std::nullopt;
   }
-  std::string stop;
+  std::string stop, first;
   std::size_t next_offset = 0;
   for (const tokenizer::SpecialSpan& s : r->specials) {
     if (stop.empty()) {
       if (s.offset >= at + kProbe.size()) {
         stop = r->text.substr(s.offset, s.length);
+        first = stop;
         next_offset = s.offset + s.length;
       }
     } else if (s.offset == next_offset) {
@@ -548,10 +549,16 @@ std::optional<std::string> EndOfTurn(const jinja::Template& program, const Token
       break;
     }
   }
-  if (!stop.empty()) {
-    return stop;
-  }
-  return std::nullopt;
+  if (stop.empty()) return std::nullopt;
+  // Adjacent spans join into one stop only where the join is one control
+  // token; two control tokens in a row (Inkling 2's
+  // <|content_model_end_sampling|><|end_message|>) end the turn at the
+  // first, the token the model samples.
+  const auto control = [&](const std::string& s) {
+    return std::ranges::contains(tokens.control, s) || (tokens.eos && *tokens.eos == s);
+  };
+  if (stop != first && !control(stop) && control(first)) return first;
+  return stop;
 }
 
 }  // namespace

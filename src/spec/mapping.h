@@ -137,6 +137,23 @@ struct SlotRule {
   std::uint16_t from_pass = 0;
 };
 
+// A small dense tensor's stored convention, relaid out at import into its
+// role's (import/normalize.cc Assemble, import/route.h DenseTranspose). The
+// source is one rank-2 dense BF16, F16 or F32 tensor stored [R, C]
+// (safetensors order, outermost first: element (r, c) at r * C + c; our ne
+// {C, R}); the output is its exact F32 widening (ScalarFold::kIdentity's
+// contract), our ne {R, C}:
+//   kTranspose:         out[c * R + r] = src[r * C + c]
+//   kTransposeReversed: out[c * R + r] = src[(R - 1 - r) * C + c] (the rows
+//                       reversed, then transposed: a lag-major [lag, channel]
+//                       table as convolution taps, tap j = lag R - 1 - j).
+// At most 1 MiB as F32 (262,144 elements). Anything else (quantized, several
+// parts, a rank other than 2, stacked, larger; an expert or unbound rule;
+// a container the importer does not assemble) is refused, never copied as
+// stored; every rule naming the tensor declares the same relayout, and a
+// target rule (never matched against the drafter's source) none.
+enum class SourceRelayout : std::uint8_t { kNone, kTranspose, kTransposeReversed };
+
 struct TensorRule {
   // kLayerField at most once, and only in a kLayer slot's: a kLayer slot's
   // pattern without it names one tensor that every layer of the rule's
@@ -172,6 +189,9 @@ struct TensorRule {
   // layer i + 1: offset -1). A layer whose number falls outside the
   // pattern's binds none (an optional rule's).
   std::int8_t layer_offset = 0;
+  // The pattern's tensor's stored convention (SourceRelayout); kNone: the
+  // role's own.
+  SourceRelayout relayout = SourceRelayout::kNone;
 };
 
 // kInts: a list of integers (from a key only: a GGUF array, the n-gram

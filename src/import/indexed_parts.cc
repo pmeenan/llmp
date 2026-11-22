@@ -195,6 +195,21 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
          std::ranges::any_of(out.parts,
                              [](const auto& p) { return p.kind != PartAssemblyKind::kMatrices; })))
       return std::unexpected(Bad("invalid separate tensor-scale assembly"));
+    // A mapping-declared transpose: one small dense source widened into
+    // this F32 table of the transposed shape, by no other transform.
+    if (out.transpose &&
+        (out.fold != ScalarFold::kIdentity || out.permutation || out.relayout_from ||
+         out.kv_split || out.separate_tensor_scale || out.non_expert_3d || out.parts.size() != 1 ||
+         out.parts[0].part != format::PartRole::kData ||
+         out.parts[0].kind != PartAssemblyKind::kCopy || out.parts[0].sources.size() != 1 ||
+         out.format.encoding != format::Encoding::kF32 ||
+         out.format.layout != format::Layout::kDense || out.format.stacked != 1 ||
+         out.format.params != format::EncodingParams{} || out.format.shape.rank != 2 ||
+         out.transpose->rows == 0 || out.transpose->cols == 0 ||
+         out.format.shape.ne[0] != out.transpose->rows ||
+         out.format.shape.ne[1] != out.transpose->cols ||
+         out.transpose->rows * out.transpose->cols > (std::uint64_t{1} << 18U)))
+      return std::unexpected(Bad("invalid indexed transpose"));
     const auto basis = std::ranges::find_if(
         out.parts, [](const auto& p) { return p.part != format::PartRole::kTensorScale; });
     if (basis == out.parts.end())
@@ -297,9 +312,14 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           (out.permutation &&
            (kind != PartAssemblyKind::kCopy && kind != PartAssemblyKind::kDenseReshape)) ||
           (out.permutation && out.permutation->format() != permutation_format) ||
-          (out.fold && (kind != PartAssemblyKind::kCopy || out.parts.size() != 1 ||
-                        out.format.layout != format::Layout::kDense ||
-                        out.format.encoding != format::Encoding::kF32)))
+          // A widened squeezed parameter: the reshape's same elements, each
+          // widened in place (WidenUndeclaredParameters).
+          (out.fold &&
+           ((kind != PartAssemblyKind::kCopy &&
+             !(kind == PartAssemblyKind::kDenseReshape && *out.fold == ScalarFold::kIdentity &&
+               !out.permutation && !out.transpose)) ||
+            out.parts.size() != 1 || out.format.layout != format::Layout::kDense ||
+            out.format.encoding != format::Encoding::kF32)))
         return std::unexpected(Bad("invalid indexed assembly transform"));
       const bool kvb = kind == PartAssemblyKind::kKvbSplit;
       if (kvb != out.kv_split.has_value() ||
@@ -356,16 +376,25 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           return std::unexpected(Bad("indexed assembly changes part or encoding"));
         bool valid = false;
         switch (kind) {
-          case PartAssemblyKind::kCopy:
-            valid = out.fold ? (IsFoldSourceEncoding(t.format.encoding) &&
-                                out.format.encoding == format::Encoding::kF32 &&
-                                SameEncoding(as_output, out.format) &&
-                                t.format.layout == format::Layout::kDense &&
-                                as_output.shape == out.format.shape)
-                             : as_output == out.format;
+          case PartAssemblyKind::kCopy: {
+            // A transpose's source holds the output's shape transposed.
+            auto shape = out.format.shape;
+            if (out.transpose) std::swap(shape.ne[0], shape.ne[1]);
+            valid = out.fold
+                        ? (IsFoldSourceEncoding(t.format.encoding) &&
+                           out.format.encoding == format::Encoding::kF32 &&
+                           SameEncoding(as_output, out.format) &&
+                           t.format.layout == format::Layout::kDense && as_output.shape == shape &&
+                           (!out.transpose || (t.format.stacked == 1 && !t.scalar_storage &&
+                                               !t.csf && !t.affine_pack && !t.scalar_fold)))
+                        : as_output == out.format;
             break;
+          }
           case PartAssemblyKind::kDenseReshape:
-            valid = DenseReshape(t.format, out.format);
+            valid = out.fold ? (t.format.layout == format::Layout::kDense &&
+                                IsFoldSourceEncoding(t.format.encoding) && !t.scalar_storage &&
+                                !t.scalar_fold && DenseReshape(as_output, out.format))
+                             : DenseReshape(t.format, out.format);
             break;
           case PartAssemblyKind::kRows:
             if (out.format.layout == format::Layout::kPermutedSplit)
@@ -435,10 +464,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                               ? t.format.shape.ne[1] * t.format.shape.ne[2]
                                               : t.format.shape.ne[1];
         const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
-        // A transposed plane stack written in scale atoms where the table
-        // is relaid into them.
+        // A transposed or de-interleaved plane stack's block scales written
+        // in scale atoms where the table is relaid into them (its codes keep
+        // their rows: scale atoms' codes are split's).
         auto pack = t.affine_pack;
-        if (pack && pack->kind == AffinePackKind::kTransposePlanes && atoms)
+        if (pack && atoms && (pack->kind == AffinePackKind::kTransposePlanes ||
+                              pack->kind == AffinePackKind::kDeinterleavePlanes))
           pack->scale_atoms = true;
         // A narrower stored scale part's elements (a tensor scale's one, a
         // block-FP8 matrix's block scales), each widened to F32.
@@ -453,8 +484,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             (t.scalar_fold == ScalarFold::kDivide && !t.scalar_storage))
           return std::unexpected(Bad("a scalar division without its planned divisor"));
         auto route =
-            kvb      ? PartRoutePlan::KvbSplit(*out.kv_split)
-            : pack   ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
+            kvb             ? PartRoutePlan::KvbSplit(*out.kv_split)
+            : out.transpose ? PartRoutePlan::TransposeFold(*out.transpose, t.format.encoding)
+            : pack          ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
             : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
             : t.scalar_storage
                 ? PartRoutePlan::Fold(

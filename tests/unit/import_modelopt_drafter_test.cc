@@ -26,6 +26,7 @@
 #include "base/sha256.h"
 #include "components/step.h"
 #include "import/normalize.h"
+#include "import/writer.h"
 #include "qwen38_fixture.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
@@ -767,6 +768,58 @@ TEST(ImportModelOptDrafterTest, ADivisorReferenceFollowsTheKeptTensors) {
   plan = NormalizeDrafterFixture(dropped, std::nullopt, Paid(dropped, 0));
   ASSERT_FALSE(plan);
   EXPECT_EQ(plan.error().reason, "a drafter tensor references a source tensor it does not keep");
+}
+
+// A divisor only an ignored dividend reads (the target's NVFP4
+// parameter-group experts, amax and denominator, beside the drafter's own
+// file) is ignored with it: the drafter imports, the divisor is neither kept
+// unread nor consumed as 1, and the placement covers every kept source.
+TEST(ImportModelOptDrafterTest, ADivisorOnlyIgnoredDividendsReadIsDroppedWithThem) {
+  auto source = Source();
+  std::uint64_t at = std::uint64_t{6} << 30U;
+  const auto f32 = [&](std::string name, std::uint64_t elements) {
+    Tensor t{.name = std::move(name), .dtype = "F32", .dims = {elements}};
+    t.format = {.encoding = Encoding::kF32,
+                .layout = format::Layout::kDense,
+                .shape = {.ne = {elements, 1, 1, 1}, .rank = 1}};
+    t.extent = {.file = 2, .offset = at, .bytes = 4 * elements};
+    at += 4 * elements;
+    return t;
+  };
+  const std::string group = "model.language_model.layers.0.mlp.experts.w13_weight";
+  // As the reader binds it (hf_quant.cc): the stacked table's tensor-scale
+  // part, an F32 amax an expert, each divided at import.
+  Tensor amax = f32(group + "_amax", 512);
+  amax.format = {.encoding = Encoding::kNvfp4,
+                 .params = {.tensor_scale = true},
+                 .layout = format::Layout::kSplit,
+                 .shape = {.ne = {2560, 1280, 512, 1}, .rank = 3}};
+  amax.part = PartRole::kTensorScale;
+  amax.scalar_storage = Encoding::kF32;
+  amax.scalar_fold = ScalarFold::kDivide;
+  Tensor den = f32(group + "_outer_scale_denominator", 1);
+  den.divisor = true;
+  source.tensors.push_back(den);
+  amax.scalar_divisor_tensor = source.tensors.size() - 1;
+  source.tensors.push_back(amax);
+  auto plan = NormalizeDrafterFixture(source, std::nullopt, Paid(source, 0));
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  for (const auto& name : {group + "_amax", group + "_outer_scale_denominator"})
+    EXPECT_EQ(std::ranges::find(plan->parts().source().tensors, name, &Tensor::name),
+              plan->parts().source().tensors.end())
+        << name;
+  EXPECT_TRUE(std::ranges::none_of(plan->parts().source().tensors, &Tensor::divisor));
+  EXPECT_TRUE(std::ranges::none_of(plan->semantic(),
+                                   [](const SemanticReceipt& r) { return r.extent.bytes == 4; }));
+  // The same publication layout as the drafter without the target's pair.
+  auto alone = NormalizeDrafterFixture(Source(), std::nullopt, Paid(Source(), 0));
+  ASSERT_TRUE(alone);
+  const auto layout = publication_detail::InspectPlacement(*plan, std::uint64_t{8} << 30U);
+  ASSERT_TRUE(layout) << layout.error().ToString();
+  const auto expected = publication_detail::InspectPlacement(*alone, std::uint64_t{8} << 30U);
+  ASSERT_TRUE(expected);
+  EXPECT_EQ(layout->copies, expected->copies);
+  EXPECT_EQ(plan->semantic().size(), alone->semantic().size());
 }
 
 // Historical performance evidence identifies its list, while valid component
