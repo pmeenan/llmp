@@ -654,6 +654,13 @@ std::uint64_t TapCellBytes(const spec::Stage& source, spec::TapPoint point) {
   return streams * source.stream.width * 4;
 }
 
+// An embedding whose target-side injection projects joined taps into its own
+// target_writes kFeatures state tensor (e.g. embedding.eagle3), rather than
+// feeding layer-level injections (embedding.inject).
+bool EmbeddingProjectsTap(const Instance& e) {
+  return e.def->inject != nullptr && e.def->state != nullptr;
+}
+
 // The reads of a stage linked to its state contracts (ValidateSpec's rule).
 std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
                                             std::span<const StageInstances> stages,
@@ -668,10 +675,11 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
         mine, [](const ContractTensor& t) { return t.contract.borrowed_from_target; });
     const bool features = std::ranges::any_of(mine, [](const ContractTensor& t) {
       return t.contract.target_writes &&
-             (t.instance == nullptr || t.instance->def->inject == nullptr);
+             (t.instance == nullptr || t.instance->site != Site::kLayer ||
+              t.instance->def->inject == nullptr);
     });
     const auto& emb = stages[si].embedding;
-    const bool injected = emb && emb->def->inject != nullptr;
+    const bool injected = emb && emb->def->inject != nullptr && !EmbeddingProjectsTap(*emb);
     const bool anchored = std::holds_alternative<spec::AnchoredDraft>(*s.drafting);
     const bool block = std::holds_alternative<spec::BlockDraft>(*s.drafting);
     bool mismatch = borrowed || !features || injected;
@@ -734,8 +742,16 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
     if (c.target_writes && t.instance != nullptr && t.instance->def->inject != nullptr &&
         t.instance->site == Site::kLayer) {
       const auto& emb = stages[si].embedding;
-      if (!emb || emb->def->inject == nullptr) {
+      if (!emb || emb->def->inject == nullptr || EmbeddingProjectsTap(*emb)) {
         return Refused(at + ": injected state of a drafter whose embedding injects nothing");
+      }
+      continue;
+    }
+    if (c.target_writes && t.instance != nullptr && t.instance->site == Site::kEmbedding &&
+        EmbeddingProjectsTap(*t.instance)) {
+      if (c.kind != model::StateKind::kFeatures || c.encoding != format::Encoding::kF32 ||
+          c.cells != model::CellRule::kPerRow || c.cell_bytes != s.stream.width * 4) {
+        return Refused(at + ": projected tap state must be per-row F32 of the stage's width");
       }
       continue;
     }
@@ -758,7 +774,8 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
   std::vector<std::string> injected;
   if (const auto& emb = stages[si].embedding; emb && emb->def->inject != nullptr) {
     const Instance& e = *emb;
-    if (e.def->inject_reads == nullptr || e.def->inject_rows == nullptr) {
+    const bool projects_tap = EmbeddingProjectsTap(e);
+    if (e.def->inject_reads == nullptr || (!projects_tap && e.def->inject_rows == nullptr)) {
       return Refused(std::format("stage {}: an injection without its reads or rows", s.name));
     }
     injected = e.def->inject_reads(e);
@@ -780,10 +797,18 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
                                    s.name, name, target.name));
       }
     }
-    const bool writes = std::ranges::any_of(mine, [](const ContractTensor& t) {
-      return t.contract.target_writes && t.instance != nullptr &&
-             t.instance->def->inject != nullptr;
-    });
+    const bool writes =
+        projects_tap
+            ? std::ranges::any_of(mine,
+                                  [](const ContractTensor& t) {
+                                    return t.contract.target_writes && t.instance != nullptr &&
+                                           t.instance->site == Site::kEmbedding &&
+                                           t.contract.kind == model::StateKind::kFeatures;
+                                  })
+            : std::ranges::any_of(mine, [](const ContractTensor& t) {
+                return t.contract.target_writes && t.instance != nullptr &&
+                       t.instance->site == Site::kLayer && t.instance->def->inject != nullptr;
+              });
     if (!writes) return Refused(std::format("stage {} injects into no state", s.name));
   }
   // Every read used: a state read by a borrowed tensor, a tap read by a
@@ -2456,10 +2481,19 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // The head reads only its output rows: the stage's last component that
   // mixes rows narrows its output to them when it can (the Gemma builders'
   // narrow_final), and what follows it, row-local, runs at their width;
-  // unless the options keep every row (a policy without narrow_final).
-  const std::optional<std::pair<std::size_t, std::size_t>> narrow_at =
+  // unless the options keep every row (a policy without narrow_final) or a
+  // layer at or after the narrow point has a tap that needs every row.
+  std::optional<std::pair<std::size_t, std::size_t>> narrow_at =
       head && options.narrow && !row_final_tap ? NarrowPoint(*instances, hidden && !hidden_logits)
                                                : std::nullopt;
+  if (narrow_at) {
+    for (std::size_t l = narrow_at->first; l < instances->layers.size(); ++l) {
+      if (layer_tap(l)) {
+        narrow_at = std::nullopt;
+        break;
+      }
+    }
+  }
   bool narrowed = false;
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
     flow.carry = {};  // a layer's own
@@ -2600,7 +2634,14 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       if (sampled.valid()) sb.b().Output(sampled);
       if (ctx.sampled() && !sampled.valid())
         return Refused("a sampled step's head draws no records (only a plain head samples)");
-      if (features.valid()) sb.b().Output(features);
+      if (features.valid()) {
+        if (!narrowed && sb.b().tensor(features).ne(1) != ctx.outputs()) {
+          sb.b().SetComponent(kFrameworkComponent);
+          ctx.SetComponent(kFrameworkComponent);
+          features = sb.b().GetRows(features, ctx.OutputRows());
+        }
+        sb.b().Output(features);
+      }
       if (confidence.valid()) sb.b().Output(confidence);
       // A hidden_logits step's rows after its head's: the host outputs are
       // the logits, then the rows (the lowering's slot order).
@@ -2673,6 +2714,25 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     if (!input) return Refused(std::format("stage {} injection: {}", drafter.name, input.error()));
     if (!input->stream.valid()) {
       return Refused(std::format("stage {}'s injection made no input", drafter.name));
+    }
+    if (EmbeddingProjectsTap(e)) {
+      const model::StateContract contract = e.def->state(e);
+      bool wrote = false;
+      for (std::size_t t = 0; t < contract.tensors.size(); ++t) {
+        const model::StateTensorContract& c = contract.tensors[t];
+        if (!c.target_writes) continue;
+        const TapWrite tw{
+            .drafter = d,
+            .tensor = {.layer = 0, .index = static_cast<std::uint16_t>(t), .contract = c},
+            .tap = {}};
+        if (auto ok = write_tap(tw, input->stream, false); !ok) return std::unexpected(ok.error());
+        wrote = true;
+      }
+      if (!wrote) {
+        return Refused(
+            std::format("stage {}'s tap projection wrote no target_writes state", drafter.name));
+      }
+      continue;
     }
     const std::uint32_t kept_rows = e.def->inject_rows(e);
     for (std::size_t l = 0; l < inj.instances.layers.size(); ++l) {

@@ -93,10 +93,9 @@ constexpr std::array kEagle3Tensors = {
 
 // rope.scaling.type: absent, none or default leave the frequencies unscaled
 // (a factor beside them is ambiguous and refused); yarn reads the factor,
-// the original context and its two betas; any other type is refused by the
-// flag's string match, never run as YaRN. YaRN's `truncate` must be true:
-// the shared RoPE kernels round the correction range as ggml's
-// rope_yarn_corr_dims does, and have no unrounded form.
+// the original context, its two betas and `truncate` (unrounded when false,
+// carried through attention.dense's `yarn_truncate`); any other type is
+// refused by the flag's string match, never run as YaRN.
 #define LLMP_EAGLE3_YARN_KEY(PARAM, KEY, TYPE)                                                  \
   When(FromKey("attention", PARAM, KEY, TYPE, Transform::kNone, {}, true), "rope.scaling.type", \
        "yarn")
@@ -105,6 +104,7 @@ constexpr std::array kEagle3Params = {
     FromKey(kStageSlot, "context", kContext, kInt),
     FromKey(kStreamSlot, "width", kWidth, kInt),
     FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
     Int("embedding", "taps", 3),
     FromTensorDim("embedding", "feature_width", "eagle.fc.weight", 1),
     Flag("embedding", "has_table", true),
@@ -135,11 +135,10 @@ constexpr std::array kEagle3Params = {
     LLMP_EAGLE3_YARN_KEY("yarn_context", "rope.scaling.original_context_length", kInt),
     LLMP_EAGLE3_YARN_KEY("beta_fast", "rope.scaling.yarn_beta_fast", kReal),
     LLMP_EAGLE3_YARN_KEY("beta_slow", "rope.scaling.yarn_beta_slow", kReal),
+    LLMP_EAGLE3_YARN_KEY("yarn_truncate", "rope.scaling.truncate", kBool),
     When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", {}),
     When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", "none"),
     When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", "default"),
-    ParamRule{
-        .key = "rope.scaling.truncate", .type = kBool, .value = {.flag = true}, .optional = true},
     FromTensor("attention", "hidden_norm", "blk.{layer}.attn_hidden_norm.weight"),
     Flag("attention", "hidden_norm", false),
     FromTensor("attention", "qkv_bias", names::kAttnQBias.gguf),
@@ -151,7 +150,11 @@ constexpr std::array kEagle3Params = {
     Name("ffn", "activation", "silu"),
     PerLayer("ffn", "hidden", kFfn, kInt),
     FromKey("final_norm", "eps", kEps, kReal),
-    Flag("output", "gather", false),
+    // vLLM's LlamaModel.forward carries pre-norm hidden states across
+    // autoregressive draft steps (norm_output defaults to false).
+    Flag("final_norm", "features", true),
+    Flag("final_norm", "pre_norm_features", true),
+    Flag("output", "gather", true),
     Require("hidden_act", "silu", true),
     ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "mlp_bias", .type = kBool, .value = {.flag = false}, .optional = true},

@@ -533,7 +533,8 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
 
   // 7b. embedding.eagle3 v1
   add("embedding.eagle3", 1, Site::kEmbedding, {.width = 64, .context = 4096},
-      {P("eps", R(1e-6)), P("taps", I(3))}, {}, {}, Seg(0, 3, 0, 256, 3), {7, 1, 3});
+      {P("eps", R(1e-6)), P("tap", N("features")), P("taps", I(3))}, {}, {9}, Seg(0, 3, 0, 256, 3),
+      {7, 1, 3});
 
   // 8. embedding.inject v1
   add("embedding.inject", 1, Site::kEmbedding, {.width = 64, .context = 4096},

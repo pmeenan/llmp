@@ -23,6 +23,10 @@
 #include "import/normalize.h"
 #include "import/reader.h"
 #include "import/readers/safetensors.h"
+#include "ir/graph.h"
+#include "ir/op.h"
+#include "kernels/reference/exec.h"
+#include "model/state_contract.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
 
@@ -745,15 +749,11 @@ TEST(DrafterPipelineTest, ArchivedDFlash2AndLiLiCorrCheckpointsAreRefused) {
 }
 
 // EAGLE-3 composes onto a gpt-oss target (ComposeDrafter builds its drafter
-// stage "eagle3" with the MTP draft shape and the three target taps), and its
-// import then stops at the component contract: embedding.eagle3 declares no
-// target-written feature input, because the engine does not yet join three
-// taps into one feature input (the hidden-state export). So an EAGLE-3 import
-// refuses; it never produces an artifact the engine cannot run. The archived
-// drafter's YaRN `truncate: false` is refused first (the shared RoPE has no
-// unrounded form); the same checkpoint with truncate true reaches the
-// component contract, which is what fixes the composition as the stage.
-TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEngineContract) {
+// stage "eagle3" with the MTP draft shape, YaRN truncate:false honored, and
+// the three target taps projected by embedding.eagle3's target-side injection
+// into its per-row kFeatures state tensor). Both target and drafter stages
+// validate against the component contract and build valid step graphs.
+TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTarget) {
   if (!fs::exists(kGptOssEagle3) || !fs::exists(kGptOss120b)) {
     GTEST_SKIP() << "gpt-oss target or EAGLE-3 drafter not mounted";
   }
@@ -770,24 +770,46 @@ TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEn
   ASSERT_TRUE(drafter.has_value()) << drafter.error().ToString();
 
   auto as_archived = import::Normalize(*drafter, kLimits, &target, {.component = "eagle3"});
-  ASSERT_FALSE(as_archived.has_value());
-  EXPECT_EQ(as_archived.error().rule, import::Rule::kContainer);
-  EXPECT_EQ(as_archived.error().reason, "source profile requirement disagrees")
-      << as_archived.error().ToString();
-
-  import::Checkpoint truncated = *drafter;
-  SetMetadata(truncated, "rope_scaling.truncate", true);
-  auto plan = import::Normalize(truncated, kLimits, &target, {.component = "eagle3"});
-  ASSERT_FALSE(plan.has_value()) << "an EAGLE-3 artifact needs the engine's joined-tap input";
-  EXPECT_NE(plan.error().ToString().find("stage eagle3 drafting protocol disagrees"),
-            std::string::npos)
-      << plan.error().ToString();
+  ASSERT_TRUE(as_archived.has_value()) << as_archived.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                                  as_archived->canonical().tensors};
+  auto validated =
+      components::ValidateSpec(as_archived->spec(), tables, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(validated.has_value()) << validated.error();
+  ASSERT_EQ(as_archived->spec().stages.size(), 2U);
+  const spec::Stage& draft_stage = as_archived->spec().stages[1];
+  EXPECT_EQ(draft_stage.name, "eagle3");
+  ASSERT_TRUE(draft_stage.embedding.has_value());
+  EXPECT_EQ(draft_stage.embedding->kind, "embedding.eagle3");
+  const auto* emb_tap = draft_stage.embedding->Find("tap");
+  ASSERT_NE(emb_tap, nullptr);
+  EXPECT_EQ(std::get<std::string>(emb_tap->value), "features");
+  ASSERT_EQ(draft_stage.layers.size(), 1U);
+  const spec::ComponentRef& attn = draft_stage.layers[0].components[0];
+  EXPECT_EQ(attn.kind, "attention.dense");
+  const auto* yarn_flag = attn.Find("yarn");
+  ASSERT_NE(yarn_flag, nullptr);
+  EXPECT_TRUE(std::get<bool>(yarn_flag->value));
+  const auto* yarn_trunc = attn.Find("yarn_truncate");
+  ASSERT_NE(yarn_trunc, nullptr);
+  EXPECT_FALSE(std::get<bool>(yarn_trunc->value));
+  ASSERT_TRUE(draft_stage.heads.final_norm.has_value());
+  const auto* fn_feat = draft_stage.heads.final_norm->Find("features");
+  ASSERT_NE(fn_feat, nullptr);
+  EXPECT_TRUE(std::get<bool>(fn_feat->value));
+  const auto* fn_pre = draft_stage.heads.final_norm->Find("pre_norm_features");
+  ASSERT_NE(fn_pre, nullptr);
+  EXPECT_TRUE(std::get<bool>(fn_pre->value));
+  ASSERT_TRUE(draft_stage.heads.output.has_value());
+  const auto* out_gather = draft_stage.heads.output->Find("gather");
+  ASSERT_NE(out_gather, nullptr);
+  EXPECT_TRUE(std::get<bool>(out_gather->value));
 
   // norm_before_fc says whether `input_norm.weight` normalizes fc's input:
   // the stated flag, or eagle_config's repeat, contradicting the weight's
   // presence is refused, whichever rule would have come first.
   for (const std::string_view key : {"norm_before_fc", "eagle_config.norm_before_fc"}) {
-    import::Checkpoint contradicted = truncated;
+    import::Checkpoint contradicted = *drafter;
     SetMetadata(contradicted, std::string(key), false);
     auto refused = import::Normalize(contradicted, kLimits, &target, {.component = "eagle3"});
     ASSERT_FALSE(refused.has_value()) << key;
@@ -797,7 +819,7 @@ TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEn
     EXPECT_EQ(refused.error().item, import::kNoItem) << key;
   }
   {
-    import::Checkpoint unnormed = truncated;
+    import::Checkpoint unnormed = *drafter;
     std::erase_if(unnormed.tensors,
                   [](const import::Tensor& t) { return t.name == "input_norm.weight"; });
     auto refused = import::Normalize(unnormed, kLimits, &target, {.component = "eagle3"});
@@ -807,23 +829,24 @@ TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEn
     EXPECT_EQ(refused.error().kind, import::ItemKind::kNone);
     EXPECT_EQ(refused.error().item, import::kNoItem);
   }
-  // Flag false with no `input_norm.weight` agrees: presence passes and the import
-  // stops at the engine contract, as the archived form does.
+  // Flag false with no `input_norm.weight` agrees: composes and validates.
   {
-    import::Checkpoint plain = truncated;
+    import::Checkpoint plain = *drafter;
     std::erase_if(plain.tensors,
                   [](const import::Tensor& t) { return t.name == "input_norm.weight"; });
     SetMetadata(plain, "norm_before_fc", false);
     SetMetadata(plain, "eagle_config.norm_before_fc", false);
-    auto stopped = import::Normalize(plain, kLimits, &target, {.component = "eagle3"});
-    ASSERT_FALSE(stopped.has_value());
-    EXPECT_NE(stopped.error().ToString().find("stage eagle3 drafting protocol disagrees"),
-              std::string::npos)
-        << stopped.error().ToString();
+    auto plain_plan = import::Normalize(plain, kLimits, &target, {.component = "eagle3"});
+    ASSERT_TRUE(plain_plan.has_value()) << plain_plan.error().ToString();
+    const std::array<std::span<const spec::SourceTensor>, 2> plain_tables{
+        target_plan->canonical().tensors, plain_plan->canonical().tensors};
+    auto plain_ok = components::ValidateSpec(plain_plan->spec(), plain_tables,
+                                             components::ValidationPurpose::kImport);
+    EXPECT_TRUE(plain_ok.has_value()) << (plain_ok ? std::string() : plain_ok.error());
   }
   // A target-layer list out of order is ambiguous (references disagree): refused.
   {
-    import::Checkpoint reordered = truncated;
+    import::Checkpoint reordered = *drafter;
     SetMetadata(reordered, "eagle_aux_hidden_state_layer_ids",
                 std::vector<std::int64_t>{30, 24, 36});
     SetMetadata(reordered, "eagle_config.eagle_aux_hidden_state_layer_ids",
@@ -840,8 +863,8 @@ TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEn
 
   // TensorAlias::layer_zero: the torchspec spelling of the one layer
   // (`midlayer.*`, MiniMax's export) binds layer 0 exactly as `layers.0.*`
-  // does, so the renamed checkpoint reaches the same component contract.
-  import::Checkpoint midlayer = truncated;
+  // does, so the renamed checkpoint composes and validates.
+  import::Checkpoint midlayer = *drafter;
   std::size_t renamed = 0;
   for (auto& t : midlayer.tensors) {
     if (t.name.starts_with("layers.0.")) {
@@ -852,10 +875,12 @@ TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEn
   EXPECT_EQ(renamed, 10U);
   std::ranges::sort(midlayer.tensors, {}, &import::Tensor::name);
   auto renamed_plan = import::Normalize(midlayer, kLimits, &target, {.component = "eagle3"});
-  ASSERT_FALSE(renamed_plan.has_value());
-  EXPECT_NE(renamed_plan.error().ToString().find("stage eagle3 drafting protocol disagrees"),
-            std::string::npos)
-      << renamed_plan.error().ToString();
+  ASSERT_TRUE(renamed_plan.has_value()) << renamed_plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 2> renamed_tables{
+      target_plan->canonical().tensors, renamed_plan->canonical().tensors};
+  auto renamed_ok = components::ValidateSpec(renamed_plan->spec(), renamed_tables,
+                                             components::ValidationPurpose::kImport);
+  EXPECT_TRUE(renamed_ok.has_value()) << (renamed_ok ? std::string() : renamed_ok.error());
 
   // A part-suffixed name under a layer_zero alias (a quantized torchspec
   // export's `midlayer.*.weight_scale`) resolves through the part-suffix
@@ -914,6 +939,377 @@ TEST(DrafterPipelineTest, HiddenNormAttentionRefusesWithoutAWiredTokenEmbedding)
   auto without = in->def->reference(io);
   ASSERT_FALSE(without.has_value());
   EXPECT_NE(without.error().find("token embedding"), std::string::npos) << without.error();
+}
+
+// norm.rms with pre_norm_features=true emits the un-normalized input stream as
+// its carried feature (EAGLE-3's hidden_prenorm when norm_output=false), while
+// normalizing the stream forwarded to the vocabulary head.
+TEST(DrafterPipelineTest, NormRmsPreNormFeaturesParity) {
+  constexpr std::uint64_t kW = 8;
+  constexpr std::uint64_t kRows = 2;
+  spec::ComponentRef ref{.kind = "norm.rms", .version = 1};
+  ref.params = {{"eps", 1e-5}, {"features", true}, {"pre_norm_features", true}};
+  std::ranges::sort(ref.params, {}, &spec::Param::name);
+  auto in = components::MakeInstance(ref, {.width = kW, .context = 64},
+                                     components::Site::kFinalNorm, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+
+  components::RefIO io;
+  io.instance = &*in;
+  io.segments = {{.rows = kRows, .past = 0, .read_cells = 8, .outputs = kRows}};
+  io.stream = {1.0,  -2.0, 0.5, 3.0,  -1.5, 2.0,  -0.25, 0.75,
+               -0.5, 1.5,  2.5, -1.0, 0.25, -3.0, 1.0,   0.5};
+  const std::vector<double> expected_pre = io.stream;
+  io.weights = {{1.2F, 0.8F, 1.1F, 0.9F, 1.0F, 1.3F, 0.7F, 1.05F}};
+  ASSERT_TRUE(in->def->reference(io).has_value());
+  ASSERT_EQ(io.features_out.size(), expected_pre.size());
+  for (std::size_t i = 0; i < expected_pre.size(); ++i) {
+    EXPECT_DOUBLE_EQ(io.features_out[i], expected_pre[i]);
+    EXPECT_NE(io.stream[i], expected_pre[i]);
+  }
+
+  // pre_norm_features without features is refused.
+  spec::ComponentRef bad{.kind = "norm.rms", .version = 1};
+  bad.params = {{"eps", 1e-5}, {"features", false}, {"pre_norm_features", true}};
+  std::ranges::sort(bad.params, {}, &spec::Param::name);
+  auto bad_in = components::MakeInstance(bad, {.width = kW, .context = 64},
+                                         components::Site::kFinalNorm, 0, 1);
+  EXPECT_FALSE(bad_in.has_value());
+}
+
+// YaRN truncate:false in the reference executor matches exact FP64 unrounded
+// correction bounds (gpt-oss EAGLE-3 geometry: D=64, base=500000, factor=32,
+// orig_ctx=4096, beta_fast=32, beta_slow=1) and differs from truncate:true.
+TEST(DrafterPipelineTest, Eagle3YarnUnroundedRopeParity) {
+  constexpr std::uint32_t kDims = 64;
+  constexpr std::uint32_t kOrigCtx = 4096;
+  constexpr float kBase = 500000.0F;
+  constexpr float kFactor = 32.0F;
+  constexpr float kBetaFast = 32.0F;
+  constexpr float kBetaSlow = 1.0F;
+  constexpr std::int32_t kPos = 512;
+
+  const auto run = [&](bool unrounded) {
+    ir::Builder b;
+    const auto x_id = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kDims, 1, 1})), "x");
+    const auto p_id = b.Input(ir::Dense(format::Encoding::kI32, ir::ShapeOf({1})), "pos");
+    ir::RopeParams rp{.mode = ir::RopeMode::kNeox,
+                      .yarn_unrounded = unrounded,
+                      .dims = kDims,
+                      .original_context = kOrigCtx,
+                      .base = kBase,
+                      .scale = 1.0F / kFactor,
+                      .ext_factor = 1.0F,
+                      .attn_factor = 1.0F,
+                      .beta_fast = kBetaFast,
+                      .beta_slow = kBetaSlow};
+    const auto y_id = b.Rope(x_id, p_id, {}, rp);
+    b.Output(y_id);
+    auto graph = std::move(b).Finish();
+    EXPECT_TRUE(graph.has_value());
+    std::vector<float> x(kDims);
+    for (std::uint32_t i = 0; i < kDims; ++i) x[i] = 0.1F * static_cast<float>(i + 1) - 3.0F;
+    std::vector<std::int64_t> pos{kPos};
+    auto exec = kernels::reference::Executor::Create(*graph);
+    EXPECT_TRUE(exec.has_value());
+    EXPECT_TRUE(exec->BindValues(x_id, x).has_value());
+    EXPECT_TRUE(exec->BindInts(p_id, pos).has_value());
+    EXPECT_TRUE(exec->Run().has_value());
+    auto out = exec->Values(y_id);
+    EXPECT_TRUE(out.has_value());
+    return *out;
+  };
+
+  const std::vector<float> unrounded = run(true);
+  const std::vector<float> rounded = run(false);
+
+  // Compute exact FP64 unrounded YaRN NEOX rotation.
+  const double two_pi = 2.0 * 3.14159265358979323846;
+  const auto corr_dim = [&](double beta) {
+    return static_cast<double>(kDims) * std::log(static_cast<double>(kOrigCtx) / (beta * two_pi)) /
+           (2.0 * std::log(static_cast<double>(kBase)));
+  };
+  const double lo = std::max(0.0, corr_dim(kBetaFast));
+  const double hi = std::min(static_cast<double>(kDims - 1), corr_dim(kBetaSlow));
+  const double mscale = 0.1 * std::log(static_cast<double>(kFactor)) + 1.0;
+
+  std::vector<float> x(kDims);
+  for (std::uint32_t i = 0; i < kDims; ++i) x[i] = 0.1F * static_cast<float>(i + 1) - 3.0F;
+
+  double max_err = 0.0;
+  double max_diff_from_rounded = 0.0;
+  for (std::uint32_t i = 0; i < kDims / 2; ++i) {
+    const double theta_base =
+        std::pow(static_cast<double>(kBase), -2.0 * static_cast<double>(i) / kDims);
+    const double ramp =
+        std::clamp((static_cast<double>(i) - lo) / std::max(0.001, hi - lo), 0.0, 1.0);
+    const double freq = theta_base * (1.0 - ramp) + (theta_base / kFactor) * ramp;
+    const double angle = static_cast<double>(kPos) * freq;
+    const double c = std::cos(angle) * mscale;
+    const double s = std::sin(angle) * mscale;
+    const double x0 = x[i];
+    const double x1 = x[i + kDims / 2];
+    const double e0 = x0 * c - x1 * s;
+    const double e1 = x0 * s + x1 * c;
+    max_err = std::max(max_err, std::abs(static_cast<double>(unrounded[i]) - e0));
+    max_err = std::max(max_err, std::abs(static_cast<double>(unrounded[i + kDims / 2]) - e1));
+    max_diff_from_rounded =
+        std::max(max_diff_from_rounded, std::abs(static_cast<double>(unrounded[i] - rounded[i])));
+  }
+  EXPECT_LT(max_err, 1e-4);
+  EXPECT_GT(max_diff_from_rounded, 1e-3);
+}
+
+// Synthetic 4-layer target + 1-layer EAGLE-3 drafter: verifies ValidateSpec,
+// target step BuildStep (with narrow=true suppressed because the last layer is
+// tapped), and drafter step BuildStep (both catch-up rows=3/outputs=1 and
+// single-row decode rows=1/outputs=1) with joined-tap projection and
+// pre_norm_features.
+TEST(DrafterPipelineTest, Eagle3JoinedTapCompositionBuildsTargetAndDrafterSteps) {
+  constexpr std::uint64_t kW = 16;
+  constexpr std::uint64_t kFfn = 32;
+  constexpr std::uint64_t kVocab = 32;
+  constexpr std::uint32_t kCtx = 64;
+
+  const auto mk_param = [](std::string name, spec::ParamValue val) {
+    return spec::Param{.name = std::move(name), .value = std::move(val)};
+  };
+  const auto mk_weight = [](std::string role, std::string tensor, std::string stage = {}) {
+    return spec::WeightBinding{
+        .role = std::move(role), .tensor = std::move(tensor), .stage = std::move(stage)};
+  };
+  const auto sort_comp = [](spec::ComponentRef& c) {
+    std::ranges::sort(c.params, {}, &spec::Param::name);
+    std::ranges::sort(c.weights, {}, &spec::WeightBinding::role);
+  };
+
+  std::vector<spec::SourceTensor> target_tensors;
+  std::vector<spec::SourceTensor> draft_tensors;
+  const auto add_tensor = [](std::vector<spec::SourceTensor>& dst, std::string name,
+                             std::initializer_list<std::uint64_t> ne) {
+    format::Shape shape{};
+    shape.rank = static_cast<std::uint8_t>(ne.size());
+    std::size_t idx = 0;
+    for (std::uint64_t d : ne) shape.ne[idx++] = d;
+    dst.push_back(spec::SourceTensor{
+        .name = std::move(name),
+        .format = {.encoding = format::Encoding::kF32, .shape = shape},
+    });
+  };
+
+  // Target stage: 4 layers, tapped at layers 1, 2, 3 (including the last layer).
+  spec::Stage target_stage{.name = "target",
+                           .role = spec::StageRole::kTarget,
+                           .artifact = 0,
+                           .context = kCtx,
+                           .stream = {.streams = 1, .width = kW}};
+  add_tensor(target_tensors, "token_embd.weight", {kW, kVocab});
+  add_tensor(target_tensors, "output_norm.weight", {kW});
+  add_tensor(target_tensors, "output.weight", {kW, kVocab});
+  target_stage.embedding = spec::ComponentRef{.kind = "embedding.token",
+                                              .version = 1,
+                                              .weights = {mk_weight("table", "token_embd.weight")}};
+  sort_comp(*target_stage.embedding);
+  for (std::uint32_t l = 0; l < 4; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    add_tensor(target_tensors, p + "attn_norm.weight", {kW});
+    add_tensor(target_tensors, p + "attn_q.weight", {kW, kW});
+    add_tensor(target_tensors, p + "attn_k.weight", {kW, kW});
+    add_tensor(target_tensors, p + "attn_v.weight", {kW, kW});
+    add_tensor(target_tensors, p + "attn_output.weight", {kW, kW});
+    add_tensor(target_tensors, p + "ffn_norm.weight", {kW});
+    add_tensor(target_tensors, p + "ffn_gate.weight", {kW, kFfn});
+    add_tensor(target_tensors, p + "ffn_up.weight", {kW, kFfn});
+    add_tensor(target_tensors, p + "ffn_down.weight", {kFfn, kW});
+    spec::ComponentRef attn{
+        .kind = "attention.dense",
+        .version = 1,
+        .params = {mk_param("eps", 1e-5), mk_param("heads", std::int64_t{2}),
+                   mk_param("key_dim", std::int64_t{8}), mk_param("kv_heads", std::int64_t{2}),
+                   mk_param("placement", std::string("pre")), mk_param("rope_base", 10000.0),
+                   mk_param("rope_dims", std::int64_t{8}), mk_param("rope_scale", 1.0),
+                   mk_param("rotation", std::string("neox")), mk_param("scale", 0.35355339),
+                   mk_param("softcap", 0.0), mk_param("value_dim", std::int64_t{8}),
+                   mk_param("window", std::int64_t{0})},
+        .weights = {mk_weight("norm", p + "attn_norm.weight"), mk_weight("q", p + "attn_q.weight"),
+                    mk_weight("k", p + "attn_k.weight"), mk_weight("v", p + "attn_v.weight"),
+                    mk_weight("output", p + "attn_output.weight")}};
+    sort_comp(attn);
+    spec::ComponentRef ffn{
+        .kind = "ffn.glu",
+        .version = 1,
+        .params = {mk_param("activation", std::string("silu")), mk_param("eps", 1e-5),
+                   mk_param("hidden", std::int64_t{kFfn}),
+                   mk_param("placement", std::string("pre"))},
+        .weights = {mk_weight("norm", p + "ffn_norm.weight"),
+                    mk_weight("gate", p + "ffn_gate.weight"), mk_weight("up", p + "ffn_up.weight"),
+                    mk_weight("down", p + "ffn_down.weight")}};
+    sort_comp(ffn);
+    target_stage.layers.push_back({.components = {std::move(attn), std::move(ffn)}});
+  }
+  target_stage.heads.final_norm =
+      spec::ComponentRef{.kind = "norm.rms",
+                         .version = 1,
+                         .params = {mk_param("eps", 1e-5)},
+                         .weights = {mk_weight("weight", "output_norm.weight")}};
+  sort_comp(*target_stage.heads.final_norm);
+  target_stage.heads.output = spec::ComponentRef{.kind = "head.linear",
+                                                 .version = 1,
+                                                 .params = {mk_param("gather", true)},
+                                                 .weights = {mk_weight("weight", "output.weight")}};
+  sort_comp(*target_stage.heads.output);
+  target_stage.taps = {
+      {.name = "features_0", .layer = 1, .point = spec::TapPoint::kLayerOut},
+      {.name = "features_1", .layer = 2, .point = spec::TapPoint::kLayerOut},
+      {.name = "features_2", .layer = 3, .point = spec::TapPoint::kLayerOut},
+  };
+
+  // Drafter stage: 1 layer EAGLE-3 with YaRN truncate:false and joined taps.
+  spec::Stage draft_stage{
+      .name = "eagle3",
+      .role = spec::StageRole::kDrafter,
+      .artifact = 1,
+      .context = kCtx,
+      .drafting = spec::MtpDraft{},
+      .stream = {.streams = 1, .width = kW},
+      .reads = {{.stage = "target", .kind = spec::ReadKind::kTap, .name = "features_0"},
+                {.stage = "target", .kind = spec::ReadKind::kTap, .name = "features_1"},
+                {.stage = "target", .kind = spec::ReadKind::kTap, .name = "features_2"}}};
+  add_tensor(draft_tensors, "eagle.fc.weight", {3 * kW, kW});
+  add_tensor(draft_tensors, "eagle.input_norm.weight", {3 * kW});
+  add_tensor(draft_tensors, "blk.0.attn_norm.weight", {kW});
+  add_tensor(draft_tensors, "blk.0.attn_hidden_norm.weight", {kW});
+  add_tensor(draft_tensors, "blk.0.attn_q.weight", {2 * kW, kW});
+  add_tensor(draft_tensors, "blk.0.attn_k.weight", {2 * kW, kW});
+  add_tensor(draft_tensors, "blk.0.attn_v.weight", {2 * kW, kW});
+  add_tensor(draft_tensors, "blk.0.attn_output.weight", {kW, kW});
+  add_tensor(draft_tensors, "blk.0.ffn_norm.weight", {kW});
+  add_tensor(draft_tensors, "blk.0.ffn_gate.weight", {kW, kFfn});
+  add_tensor(draft_tensors, "blk.0.ffn_up.weight", {kW, kFfn});
+  add_tensor(draft_tensors, "blk.0.ffn_down.weight", {kFfn, kW});
+  add_tensor(draft_tensors, "output_norm.weight", {kW});
+  add_tensor(draft_tensors, "output.weight", {kW, kVocab});
+
+  draft_stage.embedding = spec::ComponentRef{
+      .kind = "embedding.eagle3",
+      .version = 1,
+      .params = {mk_param("eps", 1e-5), mk_param("feature_width", std::int64_t{3 * kW}),
+                 mk_param("has_table", true), mk_param("norm_before_fc", true),
+                 mk_param("tap", std::string("features")), mk_param("taps", std::int64_t{3})},
+      .weights = {mk_weight("table", "token_embd.weight", "target"),
+                  mk_weight("fc", "eagle.fc.weight"),
+                  mk_weight("input_norm", "eagle.input_norm.weight")}};
+  sort_comp(*draft_stage.embedding);
+
+  spec::ComponentRef d_attn{
+      .kind = "attention.dense",
+      .version = 1,
+      .params = {mk_param("beta_fast", 32.0),
+                 mk_param("beta_slow", 1.0),
+                 mk_param("eps", 1e-5),
+                 mk_param("heads", std::int64_t{2}),
+                 mk_param("hidden_norm", true),
+                 mk_param("key_dim", std::int64_t{8}),
+                 mk_param("kv_heads", std::int64_t{2}),
+                 mk_param("placement", std::string("pre")),
+                 mk_param("rope_base", 500000.0),
+                 mk_param("rope_dims", std::int64_t{8}),
+                 mk_param("rope_factor", 32.0),
+                 mk_param("rope_scale", 1.0),
+                 mk_param("rotation", std::string("neox")),
+                 mk_param("scale", 0.35355339),
+                 mk_param("softcap", 0.0),
+                 mk_param("value_dim", std::int64_t{8}),
+                 mk_param("window", std::int64_t{0}),
+                 mk_param("yarn", true),
+                 mk_param("yarn_context", std::int64_t{32}),
+                 mk_param("yarn_truncate", false)},
+      .weights = {mk_weight("norm", "blk.0.attn_norm.weight"),
+                  mk_weight("hidden_norm", "blk.0.attn_hidden_norm.weight"),
+                  mk_weight("q", "blk.0.attn_q.weight"), mk_weight("k", "blk.0.attn_k.weight"),
+                  mk_weight("v", "blk.0.attn_v.weight"),
+                  mk_weight("output", "blk.0.attn_output.weight")}};
+  sort_comp(d_attn);
+  spec::ComponentRef d_ffn{
+      .kind = "ffn.glu",
+      .version = 1,
+      .params = {mk_param("activation", std::string("silu")), mk_param("eps", 1e-5),
+                 mk_param("hidden", std::int64_t{kFfn}), mk_param("placement", std::string("pre"))},
+      .weights = {
+          mk_weight("norm", "blk.0.ffn_norm.weight"), mk_weight("gate", "blk.0.ffn_gate.weight"),
+          mk_weight("up", "blk.0.ffn_up.weight"), mk_weight("down", "blk.0.ffn_down.weight")}};
+  sort_comp(d_ffn);
+  draft_stage.layers.push_back({.components = {std::move(d_attn), std::move(d_ffn)}});
+  draft_stage.heads.final_norm =
+      spec::ComponentRef{.kind = "norm.rms",
+                         .version = 1,
+                         .params = {mk_param("eps", 1e-5), mk_param("features", true),
+                                    mk_param("pre_norm_features", true)},
+                         .weights = {mk_weight("weight", "output_norm.weight")}};
+  sort_comp(*draft_stage.heads.final_norm);
+  draft_stage.heads.output = spec::ComponentRef{.kind = "head.linear",
+                                                .version = 1,
+                                                .params = {mk_param("gather", true)},
+                                                .weights = {mk_weight("weight", "output.weight")}};
+  sort_comp(*draft_stage.heads.output);
+
+  spec::ModelSpec composed{.version = 1,
+                           .pipeline = spec::PipelineKind::kLlm,
+                           .stages = {std::move(target_stage), std::move(draft_stage)}};
+  spec::Canonicalize(composed);
+  ASSERT_TRUE(spec::Validate(composed).has_value());
+
+  std::ranges::sort(target_tensors, {}, &spec::SourceTensor::name);
+  std::ranges::sort(draft_tensors, {}, &spec::SourceTensor::name);
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{target_tensors, draft_tensors};
+  auto validated = components::ValidateSpec(composed, tables);
+  ASSERT_TRUE(validated.has_value()) << validated.error();
+
+  auto t_layout = components::StageLayout(composed, 0, kCtx, 8);
+  ASSERT_TRUE(t_layout.has_value()) << t_layout.error();
+  auto d_layout = components::StageLayout(composed, 1, kCtx, 8);
+  ASSERT_TRUE(d_layout.has_value()) << d_layout.error();
+  ASSERT_NE(model::FeatureTap(*d_layout), nullptr);
+
+  const std::array<const model::StateLayoutDerived*, 2> stage_layouts{&*t_layout, &*d_layout};
+  const components::Bindings target_bindings{
+      .tensors = target_tensors, .state = &*t_layout, .stages = stage_layouts, .artifacts = tables};
+  const components::Bindings draft_bindings{
+      .tensors = draft_tensors, .state = &*d_layout, .stages = stage_layouts, .artifacts = tables};
+
+  // Target step with narrow=true and 3 rows / 1 output: must succeed (narrowing
+  // suppressed because layer 3 is tapped) and write the drafter's kFeatures tap.
+  const planner::StepShape target_shape{
+      .stage = 0,
+      .phase = planner::Phase::kPrefill,
+      .segments = {{.slot = 0, .rows = 3, .past = 0, .read_cells = kCtx, .outputs = 1}}};
+  auto target_step =
+      components::BuildStep(composed, 0, target_shape, target_bindings, {.narrow = true});
+  ASSERT_TRUE(target_step.has_value()) << target_step.error();
+  EXPECT_TRUE(std::ranges::any_of(target_step->state, [](const components::StepState& st) {
+    return st.ref.stage == 1 && st.tap && st.written;
+  }));
+
+  // Drafter catch-up step (3 rows, 1 output) and single-row decode step (1 row, 1 output).
+  for (const std::uint32_t rows : {3U, 1U}) {
+    const planner::StepShape draft_shape{
+        .stage = 1,
+        .phase = planner::Phase::kDraft,
+        .segments = {{.slot = 0, .rows = rows, .past = 0, .read_cells = kCtx, .outputs = 1}}};
+    auto draft_step =
+        components::BuildStep(composed, 1, draft_shape, draft_bindings, {.narrow = true});
+    ASSERT_TRUE(draft_step.has_value()) << "rows=" << rows << ": " << draft_step.error();
+    EXPECT_TRUE(draft_step->features.valid());
+    EXPECT_EQ(draft_step->graph.tensor(draft_step->features).ne(1), 1U);
+    // Verify at least one RoPE op carries yarn_unrounded=true.
+    bool saw_unrounded = false;
+    for (const auto& node : draft_step->graph.nodes()) {
+      if (node.key.op == ir::Op::kRope && node.Params<ir::RopeParams>().yarn_unrounded) {
+        saw_unrounded = true;
+      }
+    }
+    EXPECT_TRUE(saw_unrounded);
+  }
 }
 
 }  // namespace

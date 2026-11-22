@@ -189,7 +189,7 @@ plan routes to the owner although rule 3 would not.
 | F14 | Qwen3.8 Flash Next FP4-Local (CSF importer done) | M | F, X | Qwen3.8 baselines (spark-b) | no | frontier |
 | F15 | Ripple-65B Preview | L | F, X | **external: merged llama.cpp #31692 / vLLM #65745 release**; re-pin "Preview" at bring-up | no | frontier |
 | MiMo | MiMo-V2.6-Flash-RL EXL3 2.27 bpw (+MTP, DFlash) | L | F, X | after D2f-2 (grouped mixed-width experts) | no | frontier |
-| P2c | EAGLE-3 for gpt-oss (YaRN `truncate:false`, joined-tap feature input) | M | F, X | after EAGLE3-f; D3c moves YaRN `truncate` (re-touch after D3b/D3c) | no | frontier |
+| P2c (done) | EAGLE-3 for gpt-oss (YaRN `truncate:false`, joined-tap feature input) | M | F, X | after EAGLE3-f; D3c moves YaRN `truncate` (re-touch after D3b/D3c) | no | frontier |
 | P2d | Ornith MTP head (blk.40), Muse assistant/DFlash, Gemma 4 MTP drafters | M each | F, X | SPEC | no | frontier |
 | A2 (done) | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | frontier |
 | QFmt | Quantization-formats umbrella: speed parity vs same-format refs per format; closes when CP, D2f, F11, F12, F14 report by format | rollup S | C | those slices | no | orch |

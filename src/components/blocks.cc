@@ -84,6 +84,14 @@ constexpr std::array kNormParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
+    // true: with `features`, emit the input stream before normalization
+    // (EAGLE-3's hidden_prenorm carry when norm_output is false).
+    ParamSpec{.name = "pre_norm_features",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
     // false: no learned scale (HF's RMSNorm with_scale=False, GGML's bare
     // ggml_rms_norm: Gemma 4's vision embedder's pre-projection norm); the
     // weight role is then absent.
@@ -114,6 +122,8 @@ std::uint64_t NormChannels(const Instance& in) {
 std::expected<std::vector<RoleShape>, std::string> NormShapes(const Instance& in) {
   if (NormOffsetContradictsFold(in))
     return std::unexpected("zero-centered norms contradict the norm.plus_one fold");
+  if (in.params.Flag("pre_norm_features") && !in.params.Flag("features"))
+    return std::unexpected("pre_norm_features requires features");
   const auto width = NormChannels(in);
   if (width == 0 || width > kMaxStreamWidth)
     return std::unexpected("norm channels exceed stream width bound");
@@ -135,6 +145,8 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
     return std::unexpected("norm stream width does not match configured channels");
   const float eps = F32(f.instance.params.Real("eps"));
   const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const bool emit_features = f.instance.params.Flag("features");
+  const bool pre_norm = f.instance.params.Flag("pre_norm_features");
   if (heads != 1) {
     // Each head's channels a row of their own: [width / heads, heads ·
     // rows], normalized (and scaled) there, the stream's shape again.
@@ -146,7 +158,7 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
         f.b.RmsNorm(f.b.Reshape(f.b.Cont(f.stream), ir::ShapeOf({group, heads * rows})), eps);
     if (f.instance.params.Flag("scaled")) out = f.b.Mul(out, NormScale(f.b, f.Weight(0)));
     FragmentOut result{.stream = f.b.Reshape(out, shape)};
-    if (f.instance.params.Flag("features")) result.features = result.stream;
+    if (emit_features) result.features = pre_norm ? f.stream : result.stream;
     return result;
   }
   const ir::TensorId normed = f.instance.params.Name("norm") == "layer"
@@ -154,13 +166,13 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
                                   : f.b.RmsNorm(f.stream, eps);
   if (!f.instance.params.Flag("scaled")) {
     FragmentOut out{.stream = normed};
-    if (f.instance.params.Flag("features")) out.features = out.stream;
+    if (emit_features) out.features = pre_norm ? f.stream : out.stream;
     return out;
   }
   ir::TensorId weight = NormScale(f.b, f.Weight(0));
   if (f.instance.params.Flag("norm_zero_centered")) weight = f.b.Scale(weight, 1.0F, 1.0F);
   FragmentOut out{.stream = f.b.Mul(normed, weight)};
-  if (f.instance.params.Flag("features")) out.features = out.stream;
+  if (emit_features) out.features = pre_norm ? f.stream : out.stream;
   return out;
 }
 
@@ -173,6 +185,9 @@ std::expected<void, std::string> NormReference(RefIO& io) {
       (scaled && io.weights.at(0).size() != width / heads)) {
     return std::unexpected("norm reference: a stream of another shape");
   }
+  const bool emit_features = in.params.Flag("features");
+  const bool pre_norm = in.params.Flag("pre_norm_features");
+  const std::vector<double> pre = emit_features && pre_norm ? io.stream : std::vector<double>{};
   if (heads != 1 || !scaled) {
     // Per head (rows of width / heads) or unweighted (RmsRows' empty w).
     if (in.params.Name("norm") == "layer" && heads != 1)
@@ -183,7 +198,7 @@ std::expected<void, std::string> NormReference(RefIO& io) {
     } else {
       RmsRows(io.stream, width / heads, F32(in.params.Real("eps")), w);
     }
-    if (in.params.Flag("features")) io.features_out = io.stream;
+    if (emit_features) io.features_out = pre_norm ? pre : io.stream;
     return {};
   }
   auto weight = io.weights.at(0);
@@ -194,7 +209,7 @@ std::expected<void, std::string> NormReference(RefIO& io) {
   } else {
     RmsRows(io.stream, width, F32(in.params.Real("eps")), weight);
   }
-  if (in.params.Flag("features")) io.features_out = io.stream;
+  if (emit_features) io.features_out = pre_norm ? pre : io.stream;
   return {};
 }
 

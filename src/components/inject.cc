@@ -152,6 +152,9 @@ constexpr std::array kEagleParams{
               .least = 1e-30,
               .most = 1e6,
               .fallback = 1.0},
+    // The taps its target-side projection reads: "<tap>_0" to "<tap>_<taps - 1>",
+    // and the name of its target_writes kFeatures state tensor.
+    ParamSpec{.name = "tap", .type = ParamType::kName},
     ParamSpec{.name = "taps",
               .type = ParamType::kInt,
               .required = false,
@@ -228,12 +231,51 @@ std::expected<std::vector<RoleShape>, std::string> EagleShapes(const Instance& i
   return out;
 }
 
-std::expected<FragmentOut, std::string> EagleEmit(Fragment& f) {
+std::vector<std::string> EagleReads(const Instance& in) {
+  const std::string_view tap = in.params.Name("tap");
+  const auto count = static_cast<std::uint64_t>(in.params.Int("taps"));
+  std::vector<std::string> out;
+  out.reserve(count);
+  for (std::uint64_t i = 0; i < count; ++i) {
+    out.push_back(std::format("{}_{}", tap, i));
+  }
+  return out;
+}
+
+model::StateContract EagleState(const Instance& in) {
+  return {.tensors = {{.name = std::string(in.params.Name("tap")),
+                       .kind = model::StateKind::kFeatures,
+                       .encoding = format::Encoding::kF32,
+                       .cell_bytes = in.stage.width * 4,
+                       .cells = model::CellRule::kPerRow,
+                       .row_carry = 1,
+                       .rollback = model::Rollback::kSnapshot,
+                       .target_writes = true}}};
+}
+
+// Target-side feature fusion (vLLM's combine_hidden_states): joins the target's
+// `taps` layer streams along dim 0, applies optional input_norm, projects by fc
+// (with optional fc_bias and norm_after_fc) into the drafter's stream width,
+// and writes the result into this embedding's target_writes kFeatures tensor.
+std::expected<FragmentOut, std::string> EagleInject(Fragment& f) {
   ir::Builder& b = f.b;
   const Instance& in = f.instance;
+  const std::vector<std::string> taps = EagleReads(in);
+  ir::TensorId feat{};
+  for (const std::string& name : taps) {
+    const ir::TensorId tap = f.Side(name);
+    if (!tap.valid()) {
+      return std::unexpected(std::format("the eagle3 feature tap {} is not made", name));
+    }
+    feat = feat.valid() ? b.Concat(feat, tap, 0) : tap;
+  }
   const std::uint64_t in_w = EagleFeatureWidth(in);
+  if (Desc(b, feat).ne(0) != in_w) {
+    return std::unexpected(
+        std::format("embedding.eagle3 joined tap width {} does not match feature_width {}",
+                    Desc(b, feat).ne(0), in_w));
+  }
   const float eps = F32(in.params.Real("eps"));
-  ir::TensorId feat = f.step.Features(in_w);
   if (in.params.Flag("norm_before_fc")) {
     feat = b.Mul(b.RmsNorm(feat, eps), NormScale(b, f.Weight(kEagleInputNorm)));
   }
@@ -244,9 +286,20 @@ std::expected<FragmentOut, std::string> EagleEmit(Fragment& f) {
   if (in.params.Flag("norm_after_fc")) {
     h = b.Mul(b.RmsNorm(h, eps), NormScale(b, f.Weight(kEagleNorm)));
   }
+  return FragmentOut{.stream = h};
+}
+
+// Drafter-side embedding (vLLM's LlamaModel.forward): reads the already-projected
+// [width, rows] feature input (from the target's EagleInject tap on pass 0, or
+// from the drafter's carried pre-norm hidden state on subsequent passes) and
+// looks up the token embedding table.
+std::expected<FragmentOut, std::string> EagleEmit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
   if (!in.params.Flag("has_table")) {
     return std::unexpected("embedding.eagle3 requires the token embedding table");
   }
+  ir::TensorId h = f.step.Features(in.stage.width);
   ir::TensorId tok = b.GetRows(f.Weight(kEagleTable), f.step.Tokens());
   const float scale = F32(in.params.Real("scale"));
   if (scale != 1.0F) tok = b.Scale(tok, scale);
@@ -259,27 +312,9 @@ std::expected<FragmentOut, std::string> EagleEmit(Fragment& f) {
 std::expected<void, std::string> EagleReference(RefIO& io) {
   const Instance& in = *io.instance;
   const std::uint64_t w = in.stage.width;
-  const std::uint64_t in_w = EagleFeatureWidth(in);
   const std::uint64_t rows = io.rows();
-  if (io.features.size() != in_w * rows) {
+  if (io.features.size() != w * rows) {
     return std::unexpected("embedding.eagle3 reference: features shape mismatch");
-  }
-  std::vector<double> feat = io.features;
-  const double eps = in.params.Real("eps");
-  if (in.params.Flag("norm_before_fc")) {
-    RmsRows(feat, in_w, eps, io.weights.at(kEagleInputNorm));
-  }
-  std::vector<double> h = Product(io.weights.at(kEagleFc), in_w, w, feat);
-  if (in.params.Flag("fc_bias")) {
-    const auto bias = io.weights.at(kEagleFcBias);
-    for (std::uint64_t r = 0; r < rows; ++r) {
-      for (std::uint64_t c = 0; c < w; ++c) {
-        h[(r * w) + c] += static_cast<double>(bias[c]);
-      }
-    }
-  }
-  if (in.params.Flag("norm_after_fc")) {
-    RmsRows(h, w, eps, io.weights.at(kEagleNorm));
   }
   if (!in.params.Flag("has_table")) {
     return std::unexpected("embedding.eagle3 reference: requires the token embedding table");
@@ -287,6 +322,7 @@ std::expected<void, std::string> EagleReference(RefIO& io) {
   if (io.tokens.size() != rows) {
     return std::unexpected("embedding.eagle3 reference: tokens count mismatch");
   }
+  std::vector<double> h = io.features;
   const std::span<const float> table = io.weights.at(kEagleTable);
   const double scale = F32(in.params.Real("scale"));
   std::vector<double> tok(w * rows, 0.0);
@@ -349,9 +385,13 @@ const ComponentDef& EmbeddingEagle3() {
       .params = kEagleParams,
       .roles = kEagleRoles,
       .shapes = EagleShapes,
+      .state = EagleState,
+      .max_state_tensors = 1,
 
       .emit = EagleEmit,
       .reference = EagleReference,
+      .inject = EagleInject,
+      .inject_reads = EagleReads,
   };
   return def;
 }
