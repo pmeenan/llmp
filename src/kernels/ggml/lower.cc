@@ -4021,6 +4021,14 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return kMxfp8SwizzleName;
       case LlmpOp::kMxfp8Gemm:
         return kMxfp8GemmName;
+      case LlmpOp::kMxfp8MoeQuantize:
+        return kMxfp8MoeQuantizeName;
+      case LlmpOp::kMxfp8MoeSwizzle:
+        return kMxfp8MoeSwizzleName;
+      case LlmpOp::kMxfp8MoeGemm:
+        return kMxfp8MoeGemmName;
+      case LlmpOp::kMxfp8MoeUnsort:
+        return kMxfp8MoeUnsortName;
       case LlmpOp::kNvfp4Gemm:
         return kNvfp4GemmName;
       case LlmpOp::kQsaTopK:
@@ -4723,6 +4731,14 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kLstmName;
     case FusedKind::kBlockMix:
       return Selected(id) == kBlockMixName;
+    case FusedKind::kWriteSlots:
+      return Selected(id) == kWriteSlotsName;
+    case FusedKind::kDualRmsNormConcat:
+      return Selected(id) == kDualRmsNormConcatName;
+    case FusedKind::kTanhGateMix:
+      return Selected(id) == kTanhGateMixName;
+    case FusedKind::kL2Clip:
+      return Selected(id) == kL2ClipName;
     case FusedKind::kBiasedAttention:
       return Selected(id) == kBiasedAttnName;
     case FusedKind::kRmsNormMulRope:
@@ -5122,6 +5138,35 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         OwnersAlone(t);
         made_.at(n.out[0].v) = t;
         Node(t, id);
+        return {};
+      }
+      if (impl == "llmp.mxfp8.matmul_id.cutlass") {
+        const ir::TensorDesc& w = p_.tensor(n.src[0]);
+        ggml_tensor* codes = Part(n.src[0], format::PartRole::kCodes);
+        ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
+        if (codes == nullptr || scales == nullptr) {
+          return Refused("MXFP8 grouped GEMM requires codes and block-scale expert parts");
+        }
+        const auto n_rows = static_cast<std::int64_t>(w.ne(1));
+        const auto k = static_cast<std::int64_t>(w.ne(0));
+        const auto experts = static_cast<std::int64_t>(w.ne(2));
+        ggml_tensor* route = MoeRoute(c_, src(2), experts);
+        ggml_tensor* a = Mxfp8MoeQuantize(c_, src(1), route);
+        const bool imported_atoms = w.format.layout == format::Layout::kScaleAtoms;
+        ggml_tensor* swizzled = imported_atoms ? scales : Mxfp8MoeSwizzle(c_, scales, n_rows, k);
+        ggml_tensor* d = Mxfp8MoeGemm(c_, a, route, codes, swizzled, n_rows);
+        ggml_tensor* t = Mxfp8MoeUnsort(c_, d, route);
+        std::vector<ggml_tensor*> inner{route, a};
+        if (!imported_atoms) inner.push_back(swizzled);
+        inner.push_back(d);
+        for (ggml_tensor* node_in : inner) Node(node_in, id);
+        Node(t, id);
+        made_.at(n.out[0].v) = t;
+        std::uint64_t at = Round(ggml_nbytes(t), 256);
+        for (ggml_tensor* node_in : inner) {
+          Inside(node_in, n.out[0], at);
+          at += Round(ggml_nbytes(node_in), 256);
+        }
         return {};
       }
       break;
@@ -6007,6 +6052,41 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kWriteSlots: {
+      const auto p = n.Params<ir::WriteSlotsParams>();
+      std::array<ggml_tensor*, 7> vals{};
+      for (std::uint8_t k = 0; k < p.count; ++k) vals.at(k) = src(1 + k);
+      ggml_tensor* t = WriteSlots(c_, src(0), std::span(vals).first(p.count),
+                                  std::span(p.slots).first(p.count));
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "write slots"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kDualRmsNormConcat: {
+      const auto p = n.Params<ir::NormParams>();
+      ggml_tensor* t = DualRmsNormConcat(c_, src(0), src(1), p.eps);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "dual rms norm concat"); !valid)
+        return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kTanhGateMix: {
+      ggml_tensor* t = TanhGateMix(c_, src(0), src(1), src(2), src(3));
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "tanh gate mix"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kL2Clip: {
+      const auto p = n.Params<ir::L2ClipParams>();
+      ggml_tensor* t = L2Clip(c_, src(0), p.threshold, p.eps);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "l2 clip"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kBiasedAttention: {
       const auto p = n.Params<ir::BiasedAttnParams>();
       auto opt = [&](std::size_t i) -> ggml_tensor* {
@@ -6676,6 +6756,18 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kBlockMix:
             valid = CheckBlockMix(node);
             break;
+          case LlmpOp::kWriteSlots:
+            valid = CheckWriteSlots(node);
+            break;
+          case LlmpOp::kDualRmsNormConcat:
+            valid = CheckDualRmsNormConcat(node);
+            break;
+          case LlmpOp::kTanhGateMix:
+            valid = CheckTanhGateMix(node);
+            break;
+          case LlmpOp::kL2Clip:
+            valid = CheckL2Clip(node);
+            break;
           case LlmpOp::kBiasedAttn:
             valid = CheckBiasedAttn(node);
             break;
@@ -6769,6 +6861,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
           n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kLstm) ||
           n.key == ir::Fused(FusedKind::kBlockMix) ||
+          n.key == ir::Fused(FusedKind::kWriteSlots) ||
+          n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
+          n.key == ir::Fused(FusedKind::kTanhGateMix) ||
+          n.key == ir::Fused(FusedKind::kL2Clip) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))
@@ -7434,6 +7530,28 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
             (w.format.layout == format::Layout::kScaleAtoms
                  ? 0
                  : Round(mxfp8::SwizzledScaleBytes(w.ne(1), w.ne(0)), 256));
+  } else if (n.key == ir::Primitive(Op::kMatMulId)) {
+    const ir::TensorDesc& w = graph.tensor(n.src[0]);
+    const ir::TensorDesc& idd = graph.tensor(n.src[2]);
+    const auto k = static_cast<std::int64_t>(w.ne(0));
+    const auto n_rows = static_cast<std::int64_t>(w.ne(1));
+    const auto experts = static_cast<std::int64_t>(w.ne(2));
+    const auto used = static_cast<std::int64_t>(idd.ne(0));
+    const auto tokens = static_cast<std::int64_t>(idd.ne(1));
+    const auto slots = used * tokens;
+    ggml_tensor* ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, used, tokens);
+    ggml_tensor* x = ggml_new_tensor_3d(c, GGML_TYPE_F32, k, 1, tokens);
+    ggml_tensor* route = MoeRoute(c, ids, experts);
+    ggml_tensor* a = Mxfp8MoeQuantize(c, x, route);
+    ggml_tensor* d = ggml_new_tensor_2d(c, GGML_TYPE_F32, n_rows, slots);
+    ggml_tensor* out = ggml_new_tensor_3d(c, GGML_TYPE_F32, n_rows, used, tokens);
+    add(out);
+    add(route);
+    add(a);
+    if (w.format.layout != format::Layout::kScaleAtoms) {
+      total += Round(mxfp8::SwizzledScaleBytes(w.ne(1), w.ne(0)) * w.ne(2), 256);
+    }
+    add(d);
   } else if (n.key == ir::Primitive(Op::kGatedDeltaNet)) {
     const ir::TensorDesc& q = graph.tensor(n.src[0]);
     const ir::TensorDesc& v = graph.tensor(n.src[2]);
@@ -7605,7 +7723,9 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         made.key == ir::Fused(FusedKind::kSsmScan) || made.key == ir::Fused(FusedKind::kGdnChunk) ||
         (made.key == ir::Primitive(Op::kMatMul) &&
          graph.tensor(made.src[0]).format.encoding == Encoding::kMxfp8 &&
-         ir::PreparedRows(graph.tensor(made.src[1]).format))) {
+         ir::PreparedRows(graph.tensor(made.src[1]).format)) ||
+        (made.key == ir::Primitive(Op::kMatMulId) &&
+         made.Params<ir::ProductParams>().arithmetic == ir::ProductArithmetic::kMxfp8F32)) {
       return KernelBytes(graph, made);
     }
   }

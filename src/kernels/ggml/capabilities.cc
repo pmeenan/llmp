@@ -378,6 +378,11 @@ constexpr std::array<Rule, 3> kMxfp8Gemm = {
     {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kMxfp8, .layouts = kAtoms},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kMxfp8Experts = {
+    {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 // A checkpoint-declared W4A4 dense product (llmp.nvfp4.gemm.cutlass): the
 // weight's NVFP4 parts with its tensor scale (scale atoms as stored, or
 // split scales into atoms per call), F32 input rows, F32 result.
@@ -557,6 +562,23 @@ constexpr std::array<Rule, 3> kUnscaledReduce = {
 constexpr std::array<Rule, 3> kBlockMixRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kWriteSlotsRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kDualRmsNormConcatRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kTanhGateMixRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 2> kL2ClipRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 5> kBiasedAttnRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -1720,6 +1742,69 @@ bool AcceptsBlockMix(const ex::CapabilityQuery& q) {
   return (!queries->memory || PackedOf(queries, 4)) &&
          (!partial || !partial->memory || PackedOf(partial, 4)) &&
          (!out->memory || PackedOf(out, 4));
+}
+
+bool AcceptsWriteSlots(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::WriteSlotsParams>(q);
+  const auto* r = Operand(q, 0);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !r || !out || p->count < 1 || p->count > 7) return false;
+  const std::uint64_t w = r->ne[0], streams = r->ne[1], rows = r->ne[2];
+  using Ne = std::array<std::uint64_t, 4>;
+  if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX) || streams == 0 || streams > 64 ||
+      rows == 0 || rows > 65535 || r->ne[3] != 1 || out->ne != Ne{w, streams, rows, 1})
+    return false;
+  if ((r->memory && !PackedOf(r, 4)) || (out->memory && !PackedOf(out, 4))) return false;
+  for (std::uint8_t k = 0; k < p->count; ++k) {
+    const auto* v = Operand(q, static_cast<std::uint8_t>(1 + k));
+    if (!v || p->slots.at(k) >= streams || v->encoding != Encoding::kF32 ||
+        v->layout != Layout::kDense || v->ne != Ne{w, rows, 1, 1} ||
+        (v->memory && !PackedOf(v, 4)))
+      return false;
+  }
+  return true;
+}
+
+bool AcceptsDualRmsNormConcat(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::NormParams>(q);
+  const auto* a = Operand(q, 0);
+  const auto* b = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !a || !b || !out || !(p->eps > 0.0F) || !std::isfinite(p->eps))
+    return false;
+  const std::uint64_t w = a->ne[0], rows = a->ne[1];
+  using Ne = std::array<std::uint64_t, 4>;
+  if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX / 2) || rows == 0 || rows > 65535 ||
+      a->ne != Ne{w, rows, 1, 1} || b->ne != Ne{w, rows, 1, 1} || out->ne != Ne{2 * w, rows, 1, 1})
+    return false;
+  return (!a->memory || PackedOf(a, 4)) && (!b->memory || PackedOf(b, 4)) &&
+         (!out->memory || PackedOf(out, 4));
+}
+
+bool AcceptsTanhGateMix(const ex::CapabilityQuery& q) {
+  const auto* x = Operand(q, 0);
+  const auto* m = Operand(q, 1);
+  const auto* f = Operand(q, 2);
+  const auto* g = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !x || !m || !f || !g || !out) return false;
+  if (x->ne != m->ne || x->ne != f->ne || x->ne != g->ne || x->ne != out->ne) return false;
+  for (const auto* op : {x, m, f, g, out}) {
+    if (op->memory && !PackedOf(op, 4)) return false;
+  }
+  return true;
+}
+
+bool AcceptsL2Clip(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::L2ClipParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !x || !out || !std::isfinite(p->threshold) || !(p->threshold > 0.0F) ||
+      !std::isfinite(p->eps) || p->eps < 0.0F)
+    return false;
+  if (x->ne[0] == 0 || x->ne[0] > static_cast<std::uint64_t>(INT32_MAX) || x->ne != out->ne)
+    return false;
+  return (!x->memory || PackedOf(x, 4)) && (!out->memory || PackedOf(out, 4));
 }
 
 bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
@@ -3786,6 +3871,38 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
          gate_up != nullptr && down != nullptr && gate_up->params.fp4_inputs &&
          down->params.fp4_inputs;
 }
+bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || q.arch != kCutlassArch ||
+      (q.features & (ex::kFp8Mma | ex::kBlockScaledMma)) !=
+          (ex::kFp8Mma | ex::kBlockScaledMma) ||
+      !p || p->arithmetic != ir::ProductArithmetic::kMxfp8F32 ||
+      p->hint != ir::ProductHint::kNone || !q.policy.options ||
+      !std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs) || !w || !x || !ids ||
+      !out)
+    return false;
+  if (w->binding.source == ex::OperandSource::kState ||
+      (w->binding.source == ex::OperandSource::kWholeWeight && !w->binding.stored.expert_array))
+    return false;
+  const std::uint64_t k = w->ne[0], n = w->ne[1], experts = w->ne[2];
+  const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
+  if (k == 0 || k % 128 != 0 || n == 0 || n % 4 != 0 || experts == 0 ||
+      experts > static_cast<std::uint64_t>(INT32_MAX) || w->ne[3] != 1 || used == 0 ||
+      tokens <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns) || ids->ne[2] != 1 ||
+      ids->ne[3] != 1 || x->ne[0] != k || (x->ne[1] != 1 && x->ne[1] != used) ||
+      x->ne[2] != tokens || x->ne[3] != 1 ||
+      out->ne != std::array<std::uint64_t, 4>{n, used, tokens, 1})
+    return false;
+  if ((x->memory && (!PackedOf(x, 4) || !KnownAligned(*x, 16))) ||
+      (out->memory && (!PackedOf(out, 4) || !KnownAligned(*out, 16))) ||
+      !ExpertIdsReadable(*ids, used, tokens))
+    return false;
+  return true;
+}
 bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GluParams>(q);
   if (!Built(q) || !p || p->kind != ir::GluKind::kSwiGlu || p->swapped || p->limit != 0.0F)
@@ -4722,6 +4839,11 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
     if (group == "ggml.mul_mat" && accepts == &AcceptsFloatProduct)
       result.product_arithmetic = &FloatProductArithmetic;
   }
+  if (op.op == Op::kMatMulId && accepts == &AcceptsMxfp8Experts) {
+    result.product_arithmetic = +[](const ex::CapabilityQuery&) {
+      return ir::ProductArithmetic::kMxfp8F32;
+    };
+  }
   return result;
 }
 
@@ -4758,6 +4880,7 @@ constexpr std::string_view kMulMatGroup = "ggml.mul_mat";
 // or a step named otherwise (Capability::launches).
 constexpr std::string_view kQsaAttentionName = "llmp.qsa.topk_attn";
 constexpr std::string_view kMoeExpertsName = "llmp.moe.experts.cutlass";
+constexpr std::string_view kMxfp8ExpertsName = "llmp.mxfp8.matmul_id.cutlass";
 constexpr std::string_view kVecQDenseName = "llmp.vecq.dense";
 constexpr std::string_view kVecQGluName = "llmp.vecq.glu";
 constexpr std::string_view kVecQExpertsName = "llmp.vecq.experts";
@@ -4794,6 +4917,9 @@ constexpr ex::Capability SpatialTiled() {
 }
 constexpr std::array<std::string_view, 2> kSpatialConvSteps = {"ggml.conv2d.f32", "ggml.add"};
 constexpr std::array<std::string_view, 2> kMxfp8GemmSteps = {kMxfp8SwizzleName, kMxfp8GemmName};
+constexpr std::array<std::string_view, 5> kMxfp8ExpertsSteps = {
+    kMoeRouteName, kMxfp8MoeQuantizeName, kMxfp8MoeSwizzleName, kMxfp8MoeGemmName,
+    kMxfp8MoeUnsortName};
 constexpr std::array<std::string_view, 2> kQsaAttentionSteps = {kQsaTopKName, kQsaAttnName};
 // A padded window's copy and concatenation, then the convolution.
 constexpr std::array<std::string_view, 3> kSsmConvSteps = {kContName, kConcatName, kSsmConvName};
@@ -4990,6 +5116,17 @@ const std::array kEntries = {
           "; F32 unscaled expert slots in ascending order, no contraction or scratch"},
     Entry{kBlockMixName, Cap(F(FusedKind::kBlockMix), kBlockMixRules, &AcceptsBlockMix, true),
           "; packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]"},
+    Entry{kWriteSlotsName, Cap(F(FusedKind::kWriteSlots), kWriteSlotsRules, &AcceptsWriteSlots, true),
+          "; packed F32 streams [W, 1..64, R] with 1..7 slot replacements in one pass"},
+    Entry{kDualRmsNormConcatName,
+          Cap(F(FusedKind::kDualRmsNormConcat), kDualRmsNormConcatRules, &AcceptsDualRmsNormConcat,
+              true),
+          "; fused unweighted RMS norm of two F32 [W, 1..65535] tensors concatenated on axis 0"},
+    Entry{kTanhGateMixName,
+          Cap(F(FusedKind::kTanhGateMix), kTanhGateMixRules, &AcceptsTanhGateMix, true),
+          "; fused (x - tanh(f) * x) + tanh(g) * m over matching packed F32 tensors"},
+    Entry{kL2ClipName, Cap(F(FusedKind::kL2Clip), kL2ClipRules, &AcceptsL2Clip, true),
+          "; fused warp-per-row L2 norm clip over packed F32 tensors"},
     Entry{kBiasedAttnName,
           Cap(F(FusedKind::kBiasedAttention), kBiasedAttnRules, &AcceptsBiasedAttn, true),
           "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},
@@ -5151,6 +5288,11 @@ const std::array kEntries = {
                                 kMxfp8GemmSteps),
                             ex::kFp8Mma | ex::kBlockScaledMma),
           "; selectable on sm_121 past 16 columns, K of whole 128-value rows"},
+    Entry{kMxfp8ExpertsName,
+          NativeBlockScaled(Cap(P(Op::kMatMulId), kMxfp8Experts, &AcceptsMxfp8Experts, false, {}, 4,
+                                {}, 0, kMxfp8ExpertsSteps),
+                            ex::kFp8Mma | ex::kBlockScaledMma),
+          "; selectable on sm_121 past 16 tokens for MXFP8 expert arrays, K % 128 == 0, N % 4 == 0"},
     Entry{kNvfp4GemmName,
           NativeBlockScaled(
               Cap(P(Op::kMatMul), kNvfp4Gemm, &AcceptsNvfp4Gemm, false, {}, 4, {.k_multiple = 64}),

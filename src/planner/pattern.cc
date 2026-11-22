@@ -1464,6 +1464,57 @@ void Tf32ProductRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/
   c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
 }
 
+// INK-8: MXFP8 routed-expert products (Op::kMatMulId) on sm_121 quantize their
+// F32 activations to MXFP8 E4M3 (W8A8) only when D-126 product.selected_mxfp8_input
+// is qualified and D-130 declared_fp8_inputs is active (honoring the alias's
+// fp8_activation_encoding = "bf16" opt-out).
+std::optional<Match> SelectedMxfp8ProductMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMulId) || p.nsrc != 3 || p.nout != 1 || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  if (!c.view().policy().products.declared_fp8_inputs) return std::nullopt;
+  auto params = p.Params<ir::ProductParams>();
+  if (params.arithmetic != ir::ProductArithmetic::kImplementation ||
+      params.hint != ir::ProductHint::kNone) {
+    return std::nullopt;
+  }
+  if (!c.view().Qualification(NumericalChange::kMxfp8ProductInput, c.graph(), p) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates,
+                             NumericalChange::kMxfp8ProductInput)) {
+    return std::nullopt;
+  }
+  const auto& w = c.tensor(p.src[0]);
+  const auto& x = c.tensor(p.src[1]);
+  const auto& ids = c.tensor(p.src[2]);
+  const auto& y = c.tensor(p.out[0]);
+  const auto* ref = std::get_if<ir::WeightRef>(&w.binding);
+  if (!ref || !ref->expert_array || w.format.encoding != format::Encoding::kMxfp8 ||
+      x.format.encoding != format::Encoding::kF32 ||
+      ids.format.encoding != format::Encoding::kI32 ||
+      y.format.encoding != format::Encoding::kF32) {
+    return std::nullopt;
+  }
+  params.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+  const std::array<const ir::TensorDesc*, 3> src{&w, &x, &ids};
+  const std::array<const ir::TensorDesc*, 1> out{&y};
+  if (!HasCandidateNoAllocation(c, p.key, src, out, std::as_bytes(std::span(&params, 1)))) {
+    return std::nullopt;
+  }
+  Match match;
+  match.nodes.push_back(anchor);
+  return match;
+}
+void SelectedMxfp8ProductRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
+  const auto& p = c.original().node(m.nodes.front());
+  ContextOf(c, p);
+  auto params = p.Params<ir::ProductParams>();
+  params.arithmetic = ir::ProductArithmetic::kMxfp8F32;
+  const std::array src{c.Map(p.src[0]), c.Map(p.src[1]), c.Map(p.src[2])};
+  const std::array out{c.original().tensor(p.out[0])};
+  c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
+}
+
 // VEncFA: a maskless F32 attention (the encoder towers' bidirectional
 // attention.spatial) reads its K and V rounded to F16, so a flash kernel
 // (F32 query, F16 K/V, F32 result) computes it instead of the quadratic
@@ -3521,6 +3572,13 @@ constexpr std::array kPatterns = {
             .match = &fusions::Mxfp8InputsMatch,
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
+            .numerical_change = NumericalChange::kMxfp8ProductInput},
+    Pattern{.name = "selected_mxfp8_inputs",
+            .result = ir::Primitive(Op::kMatMulId),
+            .anchors = kQuantProductAnchors,
+            .match = &SelectedMxfp8ProductMatch,
+            .own_checks = true,
+            .rewrite = &SelectedMxfp8ProductRewrite,
             .numerical_change = NumericalChange::kMxfp8ProductInput},
     // Round 1: over round 0's fused nodes.
     Pattern{.name = "hc_fold_inputs",

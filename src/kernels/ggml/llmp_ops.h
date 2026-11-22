@@ -109,6 +109,10 @@ enum class LlmpOp : std::uint8_t {
   kMoeQuantize,
   kMoeGemm,
   kMoeGluQuantize,
+  kMxfp8MoeQuantize,
+  kMxfp8MoeSwizzle,
+  kMxfp8MoeGemm,
+  kMxfp8MoeUnsort,
   kMoeCombineSorted,
   kMoeGemv,
   kGdnConv,
@@ -153,6 +157,10 @@ enum class LlmpOp : std::uint8_t {
   kRelativeBias,
   kSwiGluSoftcap,
   kBlockMix,
+  kWriteSlots,
+  kDualRmsNormConcat,
+  kTanhGateMix,
+  kL2Clip,
   kBiasedAttn,
   kSelect,
   kRoundedIndexScore,
@@ -233,6 +241,32 @@ ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* 
                       ggml_tensor* partial = nullptr);
 std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.write.slots (ir kWriteSlots): replace 1..7 slots of F32 [W, S, R] with
+// F32 [W, R] values in a single pass (last write wins on duplicate slots).
+ggml_tensor* WriteSlots(ggml_context* context, ggml_tensor* r,
+                        std::span<ggml_tensor* const> values,
+                        std::span<const std::uint8_t> slots);
+std::expected<void, KernelFailure> CheckWriteSlots(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.dual_rms_norm_concat (ir kDualRmsNormConcat): Concat(RmsNorm(a, eps),
+// RmsNorm(b, eps), 0) for F32 [W, R] -> packed F32 [2*W, R] in one pass.
+ggml_tensor* DualRmsNormConcat(ggml_context* context, ggml_tensor* a, ggml_tensor* b, float eps);
+std::expected<void, KernelFailure> CheckDualRmsNormConcat(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunDualRmsNormConcat(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.tanh_gate_mix (ir kTanhGateMix): (x - tanh(f) * x) + tanh(g) * m for
+// packed F32 operands of matching shape.
+ggml_tensor* TanhGateMix(ggml_context* context, ggml_tensor* x, ggml_tensor* m, ggml_tensor* f,
+                         ggml_tensor* g);
+std::expected<void, KernelFailure> CheckTanhGateMix(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunTanhGateMix(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.l2_clip (ir kL2Clip): per-row L2 norm clip along axis 0 for packed F32.
+ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, float eps);
+std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.attn.biased (ir kBiasedAttention): fused biased segment attention with
 // optional relative-position bias (rel_table F32 [E, H, R], q_pos I32 [R],
@@ -873,6 +907,28 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
                                                         const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeGemm(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml_tensor* node);
+
+// MXFP8 routed-expert grouped GEMM steps (Op::kMatMulId, sm_121a):
+// Mxfp8MoeQuantize quantizes F32 [k, 1|used, tokens] into sorted MXFP8 rows;
+// Mxfp8MoeSwizzle swizzles split [n*(k/32), experts] scales into atoms;
+// Mxfp8MoeGemm runs CUTLASS SM120 block-scaled MXFP8 grouped GEMM -> F32 [n, slots];
+// Mxfp8MoeUnsort scatters F32 [n, slots] -> F32 [n, used, tokens].
+ggml_tensor* Mxfp8MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* route);
+ggml_tensor* Mxfp8MoeSwizzle(ggml_context* context, ggml_tensor* scales, std::int64_t n,
+                             std::int64_t k);
+ggml_tensor* Mxfp8MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
+                          ggml_tensor* codes, ggml_tensor* scales, std::int64_t n);
+ggml_tensor* Mxfp8MoeUnsort(ggml_context* context, ggml_tensor* d, ggml_tensor* route);
+std::expected<void, KernelFailure> CheckMxfp8MoeQuantize(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMxfp8MoeSwizzle(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMxfp8MoeGemm(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMxfp8MoeUnsort(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemm(const LaunchContext& launch,
+                                                             const ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MoeQuantize(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MoeSwizzle(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MoeGemm(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MoeUnsort(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeCombineSorted(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor* node);
 

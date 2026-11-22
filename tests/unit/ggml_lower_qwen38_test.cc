@@ -4250,3 +4250,125 @@ TEST(GgmlLowerQwen38Test, GdnConvSsmConvStepAndNormGateCapabilitiesAndFallbacks)
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
   }
 }
+
+TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExactWrittenBytes) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+
+  const auto* cap = kg::CapabilityOf("llmp.mxfp8.matmul_id.cutlass");
+  ASSERT_NE(cap, nullptr);
+
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kN = 128;
+  constexpr std::uint64_t kExperts = 4;
+  constexpr std::uint64_t kUsed = 2;
+  constexpr std::uint64_t kTokens = 32;
+
+  std::array ops{
+      ex::OperandFormat{.operand = 0,
+                        .encoding = Encoding::kMxfp8,
+                        .layout = Layout::kSplit,
+                        .binding = ex::OperandBinding{
+                            .source = ex::OperandSource::kWholeWeight,
+                            .stored = {.expert_array = true}},
+                        .ne = {kK, kN, kExperts, 1}},
+      ex::OperandFormat{.operand = 1,
+                        .encoding = Encoding::kF32,
+                        .layout = Layout::kDense,
+                        .ne = {kK, 1, kTokens, 1}},
+      ex::OperandFormat{.operand = 2,
+                        .encoding = Encoding::kI32,
+                        .layout = Layout::kDense,
+                        .ne = {kUsed, kTokens, 1, 1}},
+      ex::OperandFormat{.operand = ex::kOutputOperand,
+                        .encoding = Encoding::kF32,
+                        .layout = Layout::kDense,
+                        .ne = {kN, kUsed, kTokens, 1}}};
+
+  const std::vector<std::string_view> declared_fp8{ex::kDeclaredFp8Inputs};
+  const std::vector<std::string_view> no_options{};
+  const auto mxfp8_params =
+      ir::ToBytes(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kMxfp8F32});
+  const auto default_params =
+      ir::ToBytes(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kImplementation});
+  const auto features = ex::kFp8Mma | ex::kBlockScaledMma;
+
+  // Admitted on GB10 with ProductArithmetic::kMxfp8F32 and declared_fp8_inputs.
+  const ex::CapabilityQuery admitted_q{
+      .op = ir::Primitive(ir::Op::kMatMulId),
+      .operands = ops,
+      .arch = kGb10,
+      .features = features,
+      .policy = ex::SelectionPolicy{.options = declared_fp8},
+      .params = mxfp8_params};
+  ASSERT_NE(cap->product_arithmetic, nullptr);
+  EXPECT_EQ(cap->product_arithmetic(admitted_q), ir::ProductArithmetic::kMxfp8F32);
+  EXPECT_TRUE(cap->accepts(admitted_q));
+
+  // Refused without ProductArithmetic::kMxfp8F32 (unqualified D-126 path).
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = ir::Primitive(ir::Op::kMatMulId),
+      .operands = ops,
+      .arch = kGb10,
+      .features = features,
+      .policy = ex::SelectionPolicy{.options = declared_fp8},
+      .params = default_params}));
+
+  // Refused when fp8_activation_encoding = "bf16" omits declared_fp8_inputs.
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = ir::Primitive(ir::Op::kMatMulId),
+      .operands = ops,
+      .arch = kGb10,
+      .features = features,
+      .policy = ex::SelectionPolicy{.options = no_options},
+      .params = mxfp8_params}));
+
+  // Refused on sm_86 even with kMxfp8F32 and declared_fp8_inputs.
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = ir::Primitive(ir::Op::kMatMulId),
+      .operands = ops,
+      .arch = 86,
+      .features = features,
+      .policy = ex::SelectionPolicy{.options = declared_fp8},
+      .params = mxfp8_params}));
+
+  // Refused when the weight is not an expert array.
+  auto non_expert_ops = ops;
+  non_expert_ops[0].binding.stored.expert_array = false;
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = ir::Primitive(ir::Op::kMatMulId),
+      .operands = non_expert_ops,
+      .arch = kGb10,
+      .features = features,
+      .policy = ex::SelectionPolicy{.options = declared_fp8},
+      .params = mxfp8_params}));
+
+  // WrittenBytes returns CUTLASS workspace bytes only for kMxfp8F32, and 0
+  // (so scratch sizing uses normal output bytes) for fallback kImplementation.
+  const auto build_mxfp8_matmul_id = [&](ir::ProductArithmetic arithmetic) {
+    ir::Builder b;
+    b.SetOwner(0);
+    llmp::format::TensorFormat wf{
+        .encoding = Encoding::kMxfp8,
+        .layout = Layout::kSplit,
+        .shape = ir::ShapeOf({kK, kN, kExperts, 1})};
+    const auto w = b.Weight(wf, ir::WeightRef{.role = 0, .expert_array = true});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kK, 1, kTokens, 1})));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kUsed, kTokens, 1, 1})));
+    const auto out =
+        b.MatMulId(w, x, ids, ir::ProductParams{.arithmetic = arithmetic});
+    b.Output(out);
+    auto g = std::move(b).Finish();
+    EXPECT_TRUE(g.has_value()) << g.error().detail;
+    return std::pair{std::move(*g), out};
+  };
+
+  const auto [fallback_graph, fallback_out] =
+      build_mxfp8_matmul_id(ir::ProductArithmetic::kImplementation);
+  EXPECT_EQ(kg::WrittenBytes(fallback_graph, fallback_out), 0U);
+
+  const auto [cutlass_graph, cutlass_out] =
+      build_mxfp8_matmul_id(ir::ProductArithmetic::kMxfp8F32);
+  const std::uint64_t out_bytes = kN * kUsed * kTokens * sizeof(float);
+  EXPECT_GT(kg::WrittenBytes(cutlass_graph, cutlass_out), out_bytes);
+}

@@ -403,6 +403,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_moe_down", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
     {"mxfp8_inputs", kElidesNothing},
+    {"selected_mxfp8_inputs", kElidesNothing},
     {"split_gated_residual_modulate", kElidesNothing},
     {"trellis_products", kElidesNothing},
     // Not yet harnessed (a follow-up): their positive controls plan with
@@ -6900,6 +6901,87 @@ TEST(PlannerPatternCoverageTest, I16ProductRequiresOrdinaryQ8ShapeAndExplicitNum
 }
 
 // G5: tf32_product seals a float product the graph computes in F32 (F32
+TEST(PlannerPatternCoverageTest, SelectedMxfp8InputsRequireAuthorityAndDeclaredFp8Inputs) {
+  static constexpr std::array kMxfp8Arr = {Encoding::kMxfp8};
+  static constexpr std::array kMxfp8Layouts = {Layout::kSplit, Layout::kScaleAtoms};
+  static constexpr std::array kI32Arr = {Encoding::kI32};
+  static constexpr std::array kRules = {
+      ex::OperandRule{.operand = 0, .encodings = kMxfp8Arr, .layouts = kMxfp8Layouts},
+      ex::OperandRule{.operand = 1, .encodings = kF32},
+      ex::OperandRule{.operand = 2, .encodings = kI32Arr}};
+  std::vector implementations{
+      Fake("t.experts", Any(ir::Primitive(Op::kMatMulId)), ir::Primitive(Op::kMatMulId))};
+  ex::Capability cutlass{.op = ir::Primitive(Op::kMatMulId), .operands = kRules};
+  cutlass.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kMxfp8F32; };
+  cutlass.accepts = +[](const ex::CapabilityQuery& q) {
+    ir::ProductParams params{};
+    if (q.params.size() < sizeof(params)) return false;
+    std::memcpy(&params, q.params.data(), sizeof(params));
+    return params.arithmetic == ir::ProductArithmetic::kMxfp8F32 && q.policy.options &&
+           std::ranges::contains(*q.policy.options, ex::kDeclaredFp8Inputs);
+  };
+  implementations.push_back(Fake("t.mxfp8_experts", cutlass, ir::Primitive(Op::kMatMulId)));
+  const auto registry = Registry(std::move(implementations));
+
+  const auto make_graph = [](Encoding weight_enc, bool expert_array) {
+    ir::Builder b;
+    b.SetOwner(0);
+    format::TensorFormat wf{
+        .encoding = weight_enc, .layout = Layout::kSplit, .shape = ir::ShapeOf({256, 128, 4})};
+    ir::WeightRef ref = W(0);
+    ref.expert_array = expert_array;
+    const auto w = b.Weight(wf, ref);
+    const auto x = b.Input(F32({256, 1, 32}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 32})));
+    b.Output(b.MatMulId(w, x, ids));
+    return Finish(b);
+  };
+  const auto positive = make_graph(Encoding::kMxfp8, true);
+
+  // Granted with D-126 authority + D-130 declared_fp8_inputs.
+  Policy granted;
+  granted.products.declared_fp8_inputs = true;
+  granted.numerical_candidates = {NumericalChange::kMxfp8ProductInput};
+  ASSERT_NO_FATAL_FAILURE(
+      CheckMatcherRewrites("selected_mxfp8_inputs", positive, registry, &granted));
+  const auto planned = PlanOf(positive.Clone(), registry, granted);
+  ASSERT_EQ(planned.applied.size(), 1U);
+  EXPECT_EQ(planned.applied[0].pattern, "selected_mxfp8_inputs");
+  EXPECT_TRUE(planned.applied[0].numerical_candidate);
+  EXPECT_EQ(Names(planned, registry), (std::vector<std::string>{"t.mxfp8_experts"}));
+
+  // Refused without D-126 authority (even with declared_fp8_inputs).
+  Policy no_auth;
+  no_auth.products.declared_fp8_inputs = true;
+  const auto ungranted = PlanOf(positive.Clone(), registry, no_auth);
+  EXPECT_TRUE(ungranted.applied.empty());
+  EXPECT_EQ(Names(ungranted, registry), (std::vector<std::string>{"t.experts"}));
+
+  // Refused with D-126 authority when fp8_activation_encoding = "bf16" opt-out clears
+  // declared_fp8_inputs.
+  Policy bf16_opt_out;
+  bf16_opt_out.products.declared_fp8_inputs = false;
+  bf16_opt_out.numerical_candidates = {NumericalChange::kMxfp8ProductInput};
+  const auto opted_out = PlanOf(positive.Clone(), registry, bf16_opt_out);
+  EXPECT_TRUE(opted_out.applied.empty());
+  EXPECT_EQ(Names(opted_out, registry), (std::vector<std::string>{"t.experts"}));
+
+  // Non-expert-array or non-MXFP8 weights do not match.
+  const auto pattern = FindPattern("selected_mxfp8_inputs");
+  ASSERT_NE(pattern, nullptr);
+  const SelectionView view(registry, kDevice, granted, false, false);
+  for (const auto& bad : std::array{make_graph(Encoding::kMxfp8, false),
+                                    make_graph(Encoding::kNvfp4, true)}) {
+    const MatchContext context(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i) {
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMulId)) {
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+      }
+    }
+  }
+}
+
 // weights, or F16/BF16 weights under F32 accumulation) as kTf32F32, only under
 // numerical authority and only where an implementation claims that arithmetic.
 TEST(PlannerPatternCoverageTest, Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority) {
@@ -7782,6 +7864,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.GroupedGluTakesOnlyBothRoutedProductsOfOneInput"},
       {"mxfp8_inputs", "PlannerPatternCoverageTest.Mxfp8InputsRequireEncodedWeightsAndPreparation",
        "PlannerPatternCoverageTest.Mxfp8InputsRequireEncodedWeightsAndPreparation"},
+      {"selected_mxfp8_inputs",
+       "PlannerPatternCoverageTest.SelectedMxfp8InputsRequireAuthorityAndDeclaredFp8Inputs",
+       "PlannerPatternCoverageTest.SelectedMxfp8InputsRequireAuthorityAndDeclaredFp8Inputs"},
       {"hc_fold_inputs", "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding",
        "PlannerPatternCoverageTest.FoldReadersReuseOnlyTheMatchingEncoding"},
       {"qk_attention", "PlannerPatternCoverageTest.QkAttentionKeepsMaskSemanticsAndProductReaders",

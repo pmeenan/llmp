@@ -40,6 +40,8 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/moe_layout.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
+#include "kernels/ggml/mxfp8_quant.cuh"
 #include "kernels/ggml/nvfp4_cutlass.h"
 #include "kernels/ggml/ops_ext.h"
 #include "vecdotq.cuh"
@@ -1362,6 +1364,236 @@ void ApplyMoeGemvDiagnosticEnvironment() {
       std::abort();
     }
     moe_gemv_major_tokens_override = tokens;
+  });
+}
+
+// ------------------------------------------------ MXFP8 routed-expert GEMM
+
+namespace {
+
+__global__ void Mxfp8MoeQuantizeBroadcastKernel(const float* __restrict__ x, Route r,
+                                                std::uint8_t* __restrict__ codes,
+                                                std::uint8_t* __restrict__ scales, int k) {
+  const int t = static_cast<int>(blockIdx.x);
+  const int blocks = k / 32;
+  const float* row = x + (static_cast<std::int64_t>(t) * k);
+  for (int b = static_cast<int>(threadIdx.x); b < blocks; b += blockDim.x) {
+    float4 v[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      v[i] = *reinterpret_cast<const float4*>(row + (b * 32) + (i * 4));
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)),
+                               fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+    }
+    const std::uint32_t sc = mxfp8::ScaleCode(amax);
+    const float inv = mxfp8::InverseScale(sc);
+    uint4 lo, hi;
+    lo.x = mxfp8::Pack4(v[0].x, v[0].y, v[0].z, v[0].w, inv);
+    lo.y = mxfp8::Pack4(v[1].x, v[1].y, v[1].z, v[1].w, inv);
+    lo.z = mxfp8::Pack4(v[2].x, v[2].y, v[2].z, v[2].w, inv);
+    lo.w = mxfp8::Pack4(v[3].x, v[3].y, v[3].z, v[3].w, inv);
+    hi.x = mxfp8::Pack4(v[4].x, v[4].y, v[4].z, v[4].w, inv);
+    hi.y = mxfp8::Pack4(v[5].x, v[5].y, v[5].z, v[5].w, inv);
+    hi.z = mxfp8::Pack4(v[6].x, v[6].y, v[6].z, v[6].w, inv);
+    hi.w = mxfp8::Pack4(v[7].x, v[7].y, v[7].z, v[7].w, inv);
+    for (int j = 0; j < r.used; ++j) {
+      const int p = r.position[(t * r.used) + j];
+      if (p < 0) continue;
+      auto* dst = reinterpret_cast<uint4*>(codes + (static_cast<std::int64_t>(p) * k) + (b * 32));
+      dst[0] = lo;
+      dst[1] = hi;
+      const int e = r.expert[p];
+      const auto scale_row = static_cast<std::uint64_t>(r.scale_rows[e] + (p - r.offsets[e]));
+      scales[moe::SfOffset(scale_row, static_cast<std::uint64_t>(b),
+                           static_cast<std::uint64_t>(blocks))] = static_cast<std::uint8_t>(sc);
+    }
+  }
+}
+
+__global__ void Mxfp8MoeQuantizePerSlotKernel(const float* __restrict__ x, Route r,
+                                              std::uint8_t* __restrict__ codes,
+                                              std::uint8_t* __restrict__ scales, int k) {
+  const int slot = static_cast<int>(blockIdx.x);
+  const int p = r.position[slot];
+  if (p < 0) return;
+  const int e = r.expert[p];
+  const int blocks = k / 32;
+  const float* row = x + (static_cast<std::int64_t>(slot) * k);
+  const auto scale_row = static_cast<std::uint64_t>(r.scale_rows[e] + (p - r.offsets[e]));
+  for (int b = static_cast<int>(threadIdx.x); b < blocks; b += blockDim.x) {
+    float4 v[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      v[i] = *reinterpret_cast<const float4*>(row + (b * 32) + (i * 4));
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)),
+                               fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+    }
+    const std::uint32_t sc = mxfp8::ScaleCode(amax);
+    const float inv = mxfp8::InverseScale(sc);
+    uint4 lo, hi;
+    lo.x = mxfp8::Pack4(v[0].x, v[0].y, v[0].z, v[0].w, inv);
+    lo.y = mxfp8::Pack4(v[1].x, v[1].y, v[1].z, v[1].w, inv);
+    lo.z = mxfp8::Pack4(v[2].x, v[2].y, v[2].z, v[2].w, inv);
+    lo.w = mxfp8::Pack4(v[3].x, v[3].y, v[3].z, v[3].w, inv);
+    hi.x = mxfp8::Pack4(v[4].x, v[4].y, v[4].z, v[4].w, inv);
+    hi.y = mxfp8::Pack4(v[5].x, v[5].y, v[5].z, v[5].w, inv);
+    hi.z = mxfp8::Pack4(v[6].x, v[6].y, v[6].z, v[6].w, inv);
+    hi.w = mxfp8::Pack4(v[7].x, v[7].y, v[7].z, v[7].w, inv);
+    auto* dst = reinterpret_cast<uint4*>(codes + (static_cast<std::int64_t>(p) * k) + (b * 32));
+    dst[0] = lo;
+    dst[1] = hi;
+    scales[moe::SfOffset(scale_row, static_cast<std::uint64_t>(b),
+                         static_cast<std::uint64_t>(blocks))] = static_cast<std::uint8_t>(sc);
+  }
+}
+
+__global__ void Mxfp8MoeSwizzleKernel(const std::uint8_t* __restrict__ src, std::size_t src_pitch,
+                                      std::uint8_t* __restrict__ dst, int n, int padded_n,
+                                      int blocks, int experts) {
+  const std::int64_t per_expert = static_cast<std::int64_t>(padded_n) * blocks;
+  const std::int64_t total = per_expert * experts;
+  const std::int64_t idx = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (idx >= total) return;
+  const std::int64_t e = idx / per_expert;
+  const std::int64_t rem = idx % per_expert;
+  const int row = static_cast<int>(rem / blocks);
+  const int b = static_cast<int>(rem % blocks);
+  const std::uint8_t val =
+      row < n ? src[(static_cast<std::size_t>(e) * src_pitch) +
+                    (static_cast<std::size_t>(row) * blocks) + b]
+              : std::uint8_t{0};
+  dst[(e * per_expert) +
+      static_cast<std::int64_t>(moe::SfOffset(static_cast<std::uint64_t>(row),
+                                              static_cast<std::uint64_t>(b),
+                                              static_cast<std::uint64_t>(blocks)))] = val;
+}
+
+__global__ void Mxfp8MoeUnsortKernel(const float4* __restrict__ d, Route r,
+                                     float4* __restrict__ out, int n4, std::int64_t total4) {
+  const std::int64_t idx = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (idx >= total4) return;
+  const int c = static_cast<int>(idx % n4);
+  const int slot = static_cast<int>(idx / n4);
+  const int p = r.position[slot];
+  out[idx] = p >= 0 ? d[(static_cast<std::int64_t>(p) * n4) + c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunMxfp8MoeQuantize(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckMxfp8MoeQuantize(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const Route r = RouteOf(node->src[1]);
+    const int k = LlmpOpInt(node, 3);
+    const mxfp8::GroupedRowsLayout q{
+        .k = static_cast<std::uint64_t>(k),
+        .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
+        .experts = static_cast<std::uint64_t>(r.experts)};
+    auto* base = static_cast<std::uint8_t*>(node->data);
+    auto* codes = base + q.codes();
+    auto* scales = base + q.scales();
+    (void)cudaMemsetAsync(scales, 0, q.scale_bytes(), context.stream());
+    const bool broadcast = node->src[0]->ne[1] == 1;
+    if (broadcast) {
+      Mxfp8MoeQuantizeBroadcastKernel<<<static_cast<unsigned>(r.tokens), 128, 0,
+                                        context.stream()>>>(
+          static_cast<const float*>(node->src[0]->data), r, codes, scales, k);
+    } else {
+      Mxfp8MoeQuantizePerSlotKernel<<<static_cast<unsigned>(r.used * r.tokens), 128, 0,
+                                      context.stream()>>>(
+          static_cast<const float*>(node->src[0]->data), r, codes, scales, k);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunMxfp8MoeSwizzle(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckMxfp8MoeSwizzle(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* scales = node->src[0];
+    const int n = LlmpOpInt(node, 0);
+    const int k = LlmpOpInt(node, 1);
+    const int padded_n = static_cast<int>(mxfp8::PaddedRows(static_cast<std::uint64_t>(n)));
+    const int blocks = k / 32;
+    const int experts = static_cast<int>(scales->ne[1]);
+    const std::int64_t total = static_cast<std::int64_t>(padded_n) * blocks * experts;
+    constexpr int threads = 256;
+    Mxfp8MoeSwizzleKernel<<<static_cast<unsigned>((total + threads - 1) / threads), threads, 0,
+                            context.stream()>>>(static_cast<const std::uint8_t*>(scales->data),
+                                                scales->nb[1],
+                                                static_cast<std::uint8_t*>(node->data), n, padded_n,
+                                                blocks, experts);
+  });
+}
+
+std::expected<std::uint64_t, KernelFailure> PlanMxfp8MoeGemm(const LaunchContext& launch,
+                                                             const ggml_tensor* node) {
+  if (auto checked = CheckMxfp8MoeGemm(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !mxfp8::GroupedGemmAvailable()) {
+    return Refused("the MXFP8 grouped GEMM runs on a compute capability 12.1 device only");
+  }
+  return static_cast<std::uint64_t>(mxfp8::GroupedGemmScratch(LlmpOpInt(node, 0), device.nsm));
+}
+
+std::expected<void, KernelFailure> RunMxfp8MoeGemm(LaunchContext& launch, ggml_tensor* node) {
+  auto scratch = PlanMxfp8MoeGemm(launch, node);
+  if (!scratch) return std::unexpected(scratch.error());
+  const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+  int status = 0;
+  auto ran = launch.Run(base::Bytes(*scratch), [&](ggml_backend_cuda_context& context) {
+    ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), *scratch);
+    const Route r = RouteOf(node->src[1]);
+    const int k = LlmpOpInt(node, 3);
+    const int n = LlmpOpInt(node, 4);
+    const mxfp8::GroupedRowsLayout q{
+        .k = static_cast<std::uint64_t>(k),
+        .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
+        .experts = static_cast<std::uint64_t>(r.experts)};
+    const auto* a = static_cast<const std::uint8_t*>(node->src[0]->data);
+    const ggml_tensor* codes = node->src[2];
+    const ggml_tensor* scales = node->src[3];
+    const mxfp8::GroupedGemm gemm{.groups = r.experts,
+                                  .n = n,
+                                  .k = k,
+                                  .offsets = r.offsets,
+                                  .sf_rows = r.scale_rows,
+                                  .a = a + q.codes(),
+                                  .a_scales = a + q.scales(),
+                                  .b = codes->data,
+                                  .b_stride = codes->nb[1],
+                                  .b_scales = scales->data,
+                                  .b_scales_stride = scales->nb[1],
+                                  .d = node->data,
+                                  .scratch = pool.get()};
+    status = mxfp8::RunGroupedGemm(gemm, sms, context.stream());
+    if (status < 0) {
+      const std::string what =
+          std::format("the CUTLASS MXFP8 grouped GEMM failed after queuing (status {})", -status - 1);
+      ggml_cuda_error("mxfp8::RunGroupedGemm", __func__, __FILE__, __LINE__, what.c_str());
+    }
+  });
+  if (!ran) return ran;
+  if (status > 0) {
+    return Refused(
+        std::format("CUTLASS refused the MXFP8 grouped GEMM (status {})", status - 1));
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> RunMxfp8MoeUnsort(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckMxfp8MoeUnsort(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const Route r = RouteOf(node->src[1]);
+    const int n4 = static_cast<int>(node->ne[0] / 4);
+    const std::int64_t total4 = static_cast<std::int64_t>(n4) * r.used * r.tokens;
+    constexpr int threads = 256;
+    Mxfp8MoeUnsortKernel<<<static_cast<unsigned>((total4 + threads - 1) / threads), threads, 0,
+                           context.stream()>>>(static_cast<const float4*>(node->src[0]->data), r,
+                                               static_cast<float4*>(node->data), n4, total4);
   });
 }
 

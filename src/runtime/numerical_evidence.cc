@@ -35,6 +35,11 @@ constexpr std::string_view kQ35Mlx3Digest =
 constexpr std::string_view kQ27Nv4Bf16Report = "docs/experiments/m35-q27-nv4-bf16/README.md";
 constexpr std::string_view kQ27Nv4Bf16Digest =
     "a6ce236e72d53f95602135bff1a867864006a19dc64ab42e049c710f87ee9851";
+// INK-8: CUTLASS SM120 block-scaled MXFP8 W8A8 grouped GEMM for routed experts
+// (docs/experiments/m35-ink8/README.md).
+constexpr std::string_view kInk8Report = "docs/experiments/m35-ink8/README.md";
+constexpr std::string_view kInk8Digest =
+    "fdb85a18a8ef8dc550e88c25e32b84e7ab0dc1eaeae937b2ef3b634d00dfe9c0";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -367,6 +372,18 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kPrepared,
                                .scope = kProductScope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,
+                               .semantic = "product.selected_mxfp8_input",
+                               .report = kInk8Report,
+                               .digest = kInk8Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kMxfp8,
+                               .scope = kSelectedScope,
                                .rows_per_owner = 4096,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kNvfp4ExpertIntermediates,

@@ -127,7 +127,8 @@ execution::Implementation Declare(std::string_view name, llmp::ir::OpKey operati
   const execution::Capability* capability = CapabilityOf(name);
   // The grouped GEMM and the MXFP8 product are CUTLASS's kernels: their
   // identities name that tree too.
-  const bool cutlass = name == kMoeGemmName || name == kMxfp8GemmName || name == kNvfp4GemmName;
+  const bool cutlass = name == kMoeGemmName || name == kMxfp8MoeGemmName ||
+                       name == kMxfp8GemmName || name == kNvfp4GemmName;
   const bool ds4 = name == kMulMatIdQ2D2r || name == kDsv4HcaTokentileName ||
                    name == kDsv4OutAName || name == kDsv4OutAFastPackName;
   std::string source = "ggml";

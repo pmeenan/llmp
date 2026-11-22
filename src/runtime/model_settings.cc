@@ -262,7 +262,7 @@ bool HoldsDeclaredFp4Matrices(const ja::Artifact& artifact) {
 
 bool HoldsDeclaredFp8Matrices(const ja::Artifact& artifact) {
   const auto declared = [](const std::optional<format::TensorFormat>& f) {
-    return f && f->params.fp8_inputs;
+    return f && (f->params.fp8_inputs || f->encoding == format::Encoding::kMxfp8);
   };
   return std::ranges::any_of(artifact.resources(),
                              [&](const ja::Resource& r) { return declared(r.format); }) ||

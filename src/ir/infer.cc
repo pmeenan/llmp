@@ -350,7 +350,7 @@ std::expected<void, VerifyError> CheckProduct(const Ctx& c, const TensorDesc& a)
   LLMP_TRY(Zero(c, 2, 2));
   LLMP_TRY(Zero(c, 5, 3));
   if (static_cast<std::uint8_t>(p.arithmetic) >
-      static_cast<std::uint8_t>(ProductArithmetic::kTf32F32))
+      static_cast<std::uint8_t>(ProductArithmetic::kMxfp8F32))
     return Fail(GraphError::kParams, c, "an unknown product arithmetic recipe");
   if (static_cast<std::uint8_t>(p.accumulate) > static_cast<std::uint8_t>(Accumulate::kF32) ||
       static_cast<std::uint8_t>(p.hint) > static_cast<std::uint8_t>(ProductHint::kHadamard)) {
@@ -1781,6 +1781,26 @@ Checked ValidateMoeParams(const Ctx& c) {
   return Zero(c, 16, 4);
 }
 Checked ValidateBlockMix(const Ctx& c) { return NormEps(c, c.params<BlockMixParams>().eps); }
+Checked ValidateWriteSlots(const Ctx& c) {
+  const auto p = c.params<WriteSlotsParams>();
+  if (p.count < 1 || p.count > p.slots.size()) {
+    return Fail(GraphError::kParams, c, "write_slots count must be 1..7");
+  }
+  for (std::size_t i = p.count; i < p.slots.size(); ++i) {
+    if (p.slots.at(i) != 0) {
+      return Fail(GraphError::kParams, c, "write_slots unused slot bytes must be zero");
+    }
+  }
+  return {};
+}
+Checked ValidateDualRmsNormConcat(const Ctx& c) { return NormEps(c, c.params<NormParams>().eps); }
+Checked ValidateL2Clip(const Ctx& c) {
+  const auto p = c.params<L2ClipParams>();
+  if (!Finite(p.threshold) || !(p.threshold > 0.0f) || !Finite(p.eps) || p.eps < 0.0f) {
+    return Fail(GraphError::kParams, c, "l2_clip requires positive threshold and non-negative eps");
+  }
+  return {};
+}
 Checked ValidateBiasedAttention(const Ctx& c) {
   const float scale = c.params<BiasedAttnParams>().scale;
   if (!Finite(scale) || !(scale > 0.0f)) {

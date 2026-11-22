@@ -15,12 +15,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "cute/tensor.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
+#include "cutlass/gemm/group_array_problem_shape.hpp"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
 #include "kernels/ggml/mxfp8_cutlass.h"
@@ -124,6 +126,119 @@ int RunOf(const Gemm& gemm, int sms, cudaStream_t stream) {
   return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
 }
 
+using GroupProblemShape = cutlass::gemm::GroupProblemShape<cute::Shape<int, int, int>>;
+using GroupElementD = float;
+constexpr int kGroupAlignD = 4;  // F32 elements: 16 bytes
+using GroupEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+    cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
+    cutlass::epilogue::collective::EpilogueTileAuto, float, float, void, LayoutD*, kGroupAlignD,
+    GroupElementD, LayoutD*, kGroupAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
+    cutlass::epilogue::fusion::LinearCombination<GroupElementD, float, void, float>>::CollectiveOp;
+using GroupMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+    cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, ElementA, LayoutA*, kAlignAB,
+    ElementB, LayoutB*, kAlignAB, float, Tile, Cluster,
+    cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
+        sizeof(typename GroupEpilogue::SharedStorage))>,
+    cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpong>::CollectiveOp;
+using GroupKernel =
+    cutlass::gemm::kernel::GemmUniversal<GroupProblemShape, GroupMainloop, GroupEpilogue>;
+using GroupGemmOp = cutlass::gemm::device::GemmUniversalAdapter<GroupKernel>;
+
+using GroupStrideA = typename GroupKernel::InternalStrideA;
+using GroupStrideB = typename GroupKernel::InternalStrideB;
+using GroupStrideD = typename GroupKernel::InternalStrideD;
+using GroupLayoutSFA = typename GroupKernel::CollectiveMainloop::InternalLayoutSFA;
+using GroupLayoutSFB = typename GroupKernel::CollectiveMainloop::InternalLayoutSFB;
+using GroupScaleConfig = typename GroupKernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
+using GroupElementSF = typename GroupKernel::CollectiveMainloop::ElementSF;
+using GroupShape3 = typename GroupProblemShape::UnderlyingProblemShape;
+
+struct GroupArrays {
+  GroupShape3* shapes;
+  const typename GroupGemmOp::ElementA** a;
+  const typename GroupGemmOp::ElementB** b;
+  const GroupElementSF** sfa;
+  const GroupElementSF** sfb;
+  GroupElementD** d;
+  GroupStrideA* stride_a;
+  GroupStrideB* stride_b;
+  GroupStrideD* stride_d;
+  GroupLayoutSFA* layout_sfa;
+  GroupLayoutSFB* layout_sfb;
+  std::size_t bytes;
+};
+
+constexpr std::size_t Round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+GroupArrays CarveGroupArrays(std::uintptr_t base, int groups) {
+  GroupArrays arrays{};
+  std::size_t used = 0;
+  const auto take = [&](auto*& into, std::size_t each) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): device scratch addresses
+    into = reinterpret_cast<std::remove_reference_t<decltype(into)>>(base + used);
+    used += Round256(each * static_cast<std::size_t>(groups));
+  };
+  take(arrays.shapes, sizeof(GroupShape3));
+  take(arrays.a, sizeof(void*));
+  take(arrays.b, sizeof(void*));
+  take(arrays.sfa, sizeof(void*));
+  take(arrays.sfb, sizeof(void*));
+  take(arrays.d, sizeof(void*));
+  take(arrays.stride_a, sizeof(GroupStrideA));
+  take(arrays.stride_b, sizeof(GroupStrideB));
+  take(arrays.stride_d, sizeof(GroupStrideD));
+  take(arrays.layout_sfa, sizeof(GroupLayoutSFA));
+  take(arrays.layout_sfb, sizeof(GroupLayoutSFB));
+  arrays.bytes = used;
+  return arrays;
+}
+
+__global__ void SetupMxfp8Groups(GroupArrays arrays, GroupedGemm gemm) {
+  const int e = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (e >= gemm.groups) return;
+  const int m = gemm.offsets[e + 1] - gemm.offsets[e];
+  const int n = gemm.n;
+  const int k = gemm.k;
+  arrays.shapes[e] = GroupShape3{m, n, k};
+  const auto* a = static_cast<const std::uint8_t*>(gemm.a);
+  const auto* sfa = static_cast<const std::uint8_t*>(gemm.a_scales);
+  const auto* b = static_cast<const std::uint8_t*>(gemm.b);
+  const auto* sfb = static_cast<const std::uint8_t*>(gemm.b_scales);
+  arrays.a[e] = reinterpret_cast<const typename GroupGemmOp::ElementA*>(
+      a + (static_cast<std::uint64_t>(gemm.offsets[e]) * static_cast<std::uint64_t>(k)));
+  arrays.sfa[e] = reinterpret_cast<const GroupElementSF*>(
+      sfa + (static_cast<std::uint64_t>(gemm.sf_rows[e]) * static_cast<std::uint64_t>(k / 32)));
+  arrays.b[e] = reinterpret_cast<const typename GroupGemmOp::ElementB*>(
+      b + (static_cast<std::uint64_t>(e) * gemm.b_stride));
+  arrays.sfb[e] = reinterpret_cast<const GroupElementSF*>(
+      sfb + (static_cast<std::uint64_t>(e) * gemm.b_scales_stride));
+  arrays.d[e] = static_cast<GroupElementD*>(gemm.d) +
+                (static_cast<std::uint64_t>(gemm.offsets[e]) * static_cast<std::uint64_t>(n));
+  arrays.stride_a[e] = cutlass::make_cute_packed_stride(GroupStrideA{}, {m, k, 1});
+  arrays.stride_b[e] = cutlass::make_cute_packed_stride(GroupStrideB{}, {n, k, 1});
+  arrays.stride_d[e] = cutlass::make_cute_packed_stride(GroupStrideD{}, {m, n, 1});
+  arrays.layout_sfa[e] = GroupScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, 1));
+  arrays.layout_sfb[e] = GroupScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1));
+}
+
+typename GroupGemmOp::Arguments GroupArgumentsOf(const GroupArrays& arrays, int groups, int sms) {
+  cutlass::KernelHardwareInfo hw;
+  hw.device_id = 0;
+  hw.sm_count = sms;
+  typename GroupGemmOp::Arguments arguments;
+  decltype(arguments.epilogue.thread) fusion;
+  fusion.alpha = 1.0f;
+  fusion.beta = 0.0f;
+  arguments = typename GroupGemmOp::Arguments{
+      cutlass::gemm::GemmUniversalMode::kGrouped,
+      {groups, arrays.shapes, nullptr},
+      {arrays.a, arrays.stride_a, arrays.b, arrays.stride_b, arrays.sfa, arrays.layout_sfa,
+       arrays.sfb, arrays.layout_sfb},
+      {fusion, nullptr, arrays.stride_d, arrays.d, arrays.stride_d},
+      hw};
+  return arguments;
+}
+
 }  // namespace
 
 bool Available() { return true; }
@@ -140,11 +255,46 @@ int Run(const Gemm& gemm, int sms, void* stream) {
                    : RunOf<float>(gemm, sms, cuda_stream);
 }
 
+bool GroupedGemmAvailable() { return true; }
+
+std::size_t GroupedGemmScratch(int groups, int sms) {
+  const GroupArrays arrays = CarveGroupArrays(0, groups);
+  const typename GroupGemmOp::Arguments arguments = GroupArgumentsOf(arrays, groups, sms);
+  return arrays.bytes + Round256(GroupGemmOp::get_workspace_size(arguments));
+}
+
+int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream) {
+  auto* cuda_stream = static_cast<cudaStream_t>(stream);
+  const GroupArrays arrays =
+      CarveGroupArrays(reinterpret_cast<std::uintptr_t>(gemm.scratch), gemm.groups);
+  const typename GroupGemmOp::Arguments arguments = GroupArgumentsOf(arrays, gemm.groups, sms);
+  GroupGemmOp op;
+  cutlass::Status status = op.can_implement(arguments);
+  if (status != cutlass::Status::kSuccess) {
+    return static_cast<int>(status) + 1;
+  }
+  constexpr int kThreads = 128;
+  SetupMxfp8Groups<<<static_cast<unsigned>((gemm.groups + kThreads - 1) / kThreads), kThreads, 0,
+                     cuda_stream>>>(arrays, gemm);
+  if (cudaGetLastError() != cudaSuccess) {
+    return -(static_cast<int>(cutlass::Status::kErrorInternal) + 1);
+  }
+  void* workspace = static_cast<char*>(gemm.scratch) + arrays.bytes;
+  status = op.initialize(arguments, workspace, cuda_stream);
+  if (status == cutlass::Status::kSuccess) {
+    status = op.run(cuda_stream);
+  }
+  return status == cutlass::Status::kSuccess ? 0 : -(static_cast<int>(status) + 1);
+}
+
 #else
 
 bool Available() { return false; }
 std::size_t Scratch(const Gemm& /*gemm*/, int /*sms*/) { return 0; }
 int Run(const Gemm& /*gemm*/, int /*sms*/, void* /*stream*/) { return 1; }
+bool GroupedGemmAvailable() { return false; }
+std::size_t GroupedGemmScratch(int /*groups*/, int /*sms*/) { return 0; }
+int RunGroupedGemm(const GroupedGemm& /*gemm*/, int /*sms*/, void* /*stream*/) { return 1; }
 
 #endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
 

@@ -182,12 +182,10 @@ ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir
 }
 
 ir::TensorId EmitL2Clip(ir::Builder& b, ir::TensorId x, float threshold) {
-  // x / max(1, (|x| + 1e-6) / threshold): the PR's x · min(1, threshold /
-  // (|x| + 1e-6)) up to F32 rounding.
-  const ir::TensorId norm = b.Unary(b.SumRows(b.Mul(x, x)), ir::UnaryFn::kSqrt);
-  const ir::TensorId over = b.Clamp(b.Scale(norm, 1.0F / threshold, 1e-6F / threshold), 1.0F,
-                                    std::numeric_limits<float>::max());
-  return b.Div(x, over);
+  const std::array<ir::TensorId, 1> sources{x};
+  return b.Fused(ir::FusedKind::kL2Clip, sources,
+                 ir::L2ClipParams{.threshold = threshold, .eps = 1e-6F})
+      .ids[0];
 }
 
 ir::TensorId EmitLogScale(ir::Builder& b, ir::TensorId positions, std::uint64_t rows, float floor,

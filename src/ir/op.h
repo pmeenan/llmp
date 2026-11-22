@@ -512,6 +512,8 @@ enum class ProductArithmetic : std::uint8_t {
   kBlock32I16F32,    // FP32 maxabs/32512, signed16 planes, fixed scalar DP4A reduction
   kTf32F32,          // a float product computed with both multiplicands rounded to TF32
                      // (cuBLAS's CUBLAS_COMPUTE_32F_FAST_TF32), F32 accumulation and output
+  kMxfp8F32,         // MXFP8 E4M3 activation quantization (1x32 E8M0 scales), F32 accumulation
+                     // and output (D-126 product.selected_mxfp8_input)
 };
 std::string_view ProductArithmeticName(ProductArithmetic arithmetic);
 struct ProductParams {
@@ -918,6 +920,21 @@ struct BiasedAttnParams {
   float scale = 1.0f;
 };
 
+// fused.write_slots's (op_traits.inc): replace `count` (1..7) slots of
+// streams [W, S, R] with [W, R] values in one pass (last write wins on
+// duplicate slot indices; unused entries in `slots` must be zero).
+struct WriteSlotsParams {
+  std::uint8_t count = 0;
+  std::array<std::uint8_t, 7> slots{};
+};
+
+// fused.l2_clip's (op_traits.inc): per-row L2 norm clip
+// x / max(1, (|x| + eps) / threshold) along axis 0.
+struct L2ClipParams {
+  float threshold = 0.0f;
+  float eps = 1e-6f;
+};
+
 // What a step input (a kInput leaf of Role::kInput) holds where a pass
 // reads it as more than its values: its parameters, which the graph's
 // digest includes (names it does not). kNone: nothing beyond its format.
@@ -961,7 +978,8 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
               kIsParams<InputParams> && kIsParams<Conv1dParams> &&
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
-              kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams>);
+              kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> &&
+              kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
@@ -981,6 +999,8 @@ static_assert(sizeof(AttnParams) == (4 * 4) + 4 + 4);
 static_assert(sizeof(GluParams) == 4 + 4 + 4);
 static_assert(sizeof(BlockMixParams) == 4);
 static_assert(sizeof(BiasedAttnParams) == 4);
+static_assert(sizeof(WriteSlotsParams) == 8);
+static_assert(sizeof(L2ClipParams) == 8);
 static_assert(sizeof(RouteParams) == 4 + (3 * 4));
 static_assert(sizeof(HcParams) == 4 + (5 * 4));
 static_assert(sizeof(PoolParams) == 4 + 4);

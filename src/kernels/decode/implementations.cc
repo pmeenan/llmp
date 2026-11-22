@@ -729,6 +729,11 @@ ir::ProductArithmetic AffineGroupedArithmetic(const execution::CapabilityQuery& 
 }
 bool AcceptsGrouped(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
+  if (q.params.size() >= sizeof(ir::ProductParams)) {
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.arithmetic == ir::ProductArithmetic::kMxfp8F32) return false;
+  }
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* ids = Operand(q, 2);

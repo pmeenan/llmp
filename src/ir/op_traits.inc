@@ -599,6 +599,20 @@ LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 3, InferFused, Val
 LLMP_FUSED(kBiasedAttention, "biased_attention", sizeof(BiasedAttnParams), 4, 8, InferFused,
            ValidateBiasedAttention, kFixed, kWhole, true, DecomposeBiasedAttention,
            kDecomposition, 0, -1, -1)
+// (r [W, S, R], v0 [W, R], ...): WriteSlotsParams: replace `count` (1..7)
+// slots of r with [W, R] values in one pass (last write wins): [W, S, R] F32.
+LLMP_FUSED(kWriteSlots, "write_slots", sizeof(WriteSlotsParams), 2, 8, InferFused,
+           ValidateWriteSlots, kFixed, kWhole, true, DecomposeWriteSlots, kDecomposition, 0, -1, -1)
+// (a [W, R], b [W, R]): NormParams: Concat(RmsNorm(a, eps), RmsNorm(b, eps), 0): [2*W, R] F32.
+LLMP_FUSED(kDualRmsNormConcat, "dual_rms_norm_concat", sizeof(NormParams), 2, 2, InferFused,
+           ValidateDualRmsNormConcat, kFixed, kWhole, true, DecomposeDualRmsNormConcat,
+           kDecomposition, 0, -1, -1)
+// (x [W, R], m [W, R], f [W, R], g [W, R]): (x - tanh(f) * x) + tanh(g) * m: [W, R] F32.
+LLMP_FUSED(kTanhGateMix, "tanh_gate_mix", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeTanhGateMix, kDecomposition, 0, -1, -1)
+// (x [D, ...]): L2ClipParams: x / max(1, (|x| + eps) / threshold) along axis 0: same shape F32.
+LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL2Clip, kFixed,
+           kWhole, true, DecomposeL2Clip, kDecomposition, 0, -1, -1)
 
 // Explicit block32 I16 activation representation. Prepare stores one 72-byte,
 // 8-aligned record per block: float d, uint32 zero padding, int32 hi[8], lo[8].

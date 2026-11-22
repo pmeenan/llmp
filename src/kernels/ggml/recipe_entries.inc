@@ -1016,6 +1016,28 @@ LLMP_GGML_RECIPE("llmp.mxfp8.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kM
                  1, ([](ConstNodes n) { return CheckMxfp8Gemm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8Gemm(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kMxfp8MoeQuantizeName, llmp::ir::Primitive(llmp::ir::Op::kPrepare),
+                 "Mxfp8MoeQuantizeKernel: quantizes F32 [k, 1|used, tokens] into sorted MXFP8 "
+                 "codes and swizzled E8M0 scales",
+                 1, ([](ConstNodes n) { return CheckMxfp8MoeQuantize(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeQuantize(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kMxfp8MoeSwizzleName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "Mxfp8MoeSwizzleKernel: swizzles split MXFP8 expert scales into CUTLASS scale atoms",
+                 1, ([](ConstNodes n) { return CheckMxfp8MoeSwizzle(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeSwizzle(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kMxfp8MoeGemmName, llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                 "CUTLASS 4.8.1 Sm120 block-scaled MXFP8 grouped GEMM, "
+                 "KernelPtrArrayTmaWarpSpecializedPingpong, tile 128x128x128, F32 epilogue",
+                 1, ([](ConstNodes n) { return CheckMxfp8MoeGemm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeGemm(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kMxfp8MoeUnsortName, llmp::ir::Primitive(llmp::ir::Op::kPermute),
+                 "Mxfp8MoeUnsortKernel: scatters sorted F32 [n, slots] to [n, used, tokens]", 1,
+                 ([](ConstNodes n) { return CheckMxfp8MoeUnsort(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMxfp8MoeUnsort(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.nvfp4.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "rows quantized to NVFP4 (row scale amax / (6 * 448), E4M3 block scales searched "
                  "as GGML's quantize_mmq_nvfp4), then CUTLASS 4.8.1 Sm120 block-scaled NVFP4 GEMM, "
@@ -1255,6 +1277,26 @@ LLMP_GGML_RECIPE(kBlockMixName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
                  "unweighted RMS norm + query softmax + weighted sum",
                  1, ([](ConstNodes n) { return CheckBlockMix(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBlockMix(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kWriteSlotsName, llmp::ir::Fused(llmp::ir::FusedKind::kWriteSlots),
+                 "single-pass float4-vectorized slot replacement into [W, S, R] residual streams",
+                 1, ([](ConstNodes n) { return CheckWriteSlots(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunWriteSlots(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kDualRmsNormConcatName, llmp::ir::Fused(llmp::ir::FusedKind::kDualRmsNormConcat),
+                 "fused unweighted RMS norm of two F32 [W, R] tensors concatenated on axis 0", 1,
+                 ([](ConstNodes n) { return CheckDualRmsNormConcat(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunDualRmsNormConcat(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kTanhGateMixName, llmp::ir::Fused(llmp::ir::FusedKind::kTanhGateMix),
+                 "fused float4-vectorized (x - tanh(f) * x) + tanh(g) * m message gate update", 1,
+                 ([](ConstNodes n) { return CheckTanhGateMix(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunTanhGateMix(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
+                 "fused warp-per-row L2 norm clip x / max(1, (|x| + eps) / threshold)", 1,
+                 ([](ConstNodes n) { return CheckL2Clip(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunL2Clip(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kBiasedAttention),
                  "fused biased segment attention (relative bias + row sinks): FA2 MMA prefill "

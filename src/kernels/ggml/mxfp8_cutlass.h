@@ -53,6 +53,37 @@ constexpr std::uint64_t SwizzledScaleBytes(std::uint64_t n, std::uint64_t k) {
   return PaddedRows(n) * (k / kBlock);
 }
 
+// Sorted routed-expert activations quantized to MXFP8 (llmp.mxfp8.moe.quantize):
+// `slots` rows of `k` E4M3 codes, then (256-byte aligned) swizzled E8M0 scales
+// for at most `slots + experts * 128` rows (each expert padded to 128 rows).
+struct GroupedRowsLayout {
+  std::uint64_t k = 0;
+  std::uint64_t slots = 0;
+  std::uint64_t experts = 0;
+  static constexpr std::uint64_t codes() { return 0; }
+  constexpr std::uint64_t scales() const { return ((slots * k) + 255) / 256 * 256; }
+  constexpr std::uint64_t scale_bytes() const {
+    return (slots + (experts * kAtomRows)) * (k / kBlock);
+  }
+  constexpr std::uint64_t bytes() const { return scales() + scale_bytes(); }
+};
+
+struct GroupedGemm {
+  int groups = 0;
+  int n = 0;
+  int k = 0;
+  const std::int32_t* offsets = nullptr;
+  const std::int32_t* sf_rows = nullptr;
+  const void* a = nullptr;         // codes, sorted slots x k E4M3
+  const void* a_scales = nullptr;  // swizzled E8M0
+  const void* b = nullptr;         // codes, groups x b_stride bytes
+  std::uint64_t b_stride = 0;
+  const void* b_scales = nullptr;  // swizzled E8M0, groups x b_scales_stride bytes
+  std::uint64_t b_scales_stride = 0;
+  void* d = nullptr;               // F32, sorted slots x n
+  void* scratch = nullptr;
+};
+
 struct Gemm {
   int m = 0;
   int n = 0;
@@ -77,6 +108,11 @@ std::size_t Scratch(const Gemm& gemm, int sms);
 // queued; or a negative -(status + 1) if initializing or running it failed,
 // after work may have been queued, which faults the caller's launch context.
 int Run(const Gemm& gemm, int sms, void* stream);
+
+// Routed-expert MXFP8 grouped GEMM (sm_121a only).
+bool GroupedGemmAvailable();
+std::size_t GroupedGemmScratch(int groups, int sms);
+int RunGroupedGemm(const GroupedGemm& gemm, int sms, void* stream);
 
 }  // namespace llmp::kernels::ggml::mxfp8
 

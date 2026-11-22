@@ -127,18 +127,28 @@ __device__ __forceinline__ float WarpSum32(float v) {
   return v;
 }
 
+struct BlockMixStaticSmem {
+  float warp_ss[8][16];
+  float warp_dot[8][4][16];
+  float w_eff[4][16];
+};
+
 // One 256-thread block per token row: computes unweighted RMS norms of all N
 // entries and their query dot products in one pass (float4 when W % 4 == 0),
 // a single block-wide reduction + softmax over N in shared memory, and the
-// weighted sum over entries in one output pass.
+// weighted sum over entries in one output pass. When `use_smem` is true, pass 1
+// caches the row's entries in dynamic shared memory so pass 2 reads them from
+// shared memory rather than a second global-memory pass.
 __global__ void __launch_bounds__(256)
     BlockMixKernel(const float* __restrict__ entries, const float* __restrict__ queries,
                    const float* __restrict__ partial, float* __restrict__ out, int w,
                    int n_entries, int total_n, int q, std::int64_t e_s1, std::int64_t e_s2,
-                   float eps) {
-  __shared__ float warp_ss[8][16];
-  __shared__ float warp_dot[8][4][16];
-  __shared__ float w_eff[4][16];
+                   float eps, bool use_smem) {
+  extern __shared__ float4 sh_e4[];
+  __shared__ BlockMixStaticSmem st;
+  auto& warp_ss = st.warp_ss;
+  auto& warp_dot = st.warp_dot;
+  auto& w_eff = st.w_eff;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -154,6 +164,7 @@ __global__ void __launch_bounds__(256)
       (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial) : 0U);
   const bool vec4 = ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) &&
                     ((align_mask & 15U) == 0);
+  const bool smem = use_smem && vec4;
 
   if (vec4) {
     const int w4 = w >> 2;
@@ -163,10 +174,12 @@ __global__ void __launch_bounds__(256)
     const auto* q4 = reinterpret_cast<const float4*>(queries);
     for (int i = 0; i < total_n; ++i) {
       const float4* ei = i < n_entries ? row_e4 + static_cast<std::int64_t>(i) * e_s1_4 : row_p4;
+      float4* sh_i = smem ? sh_e4 + static_cast<std::int64_t>(i) * w4 : nullptr;
       float ss = 0.0f;
       float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (int c = tid; c < w4; c += 256) {
         const float4 x = ei[c];
+        if (smem) sh_i[c] = x;
         ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
         for (int k = 0; k < q; ++k) {
           const float4 qv = q4[static_cast<std::int64_t>(k) * w4 + c];
@@ -244,7 +257,8 @@ __global__ void __launch_bounds__(256)
                        make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
       for (int i = 0; i < total_n; ++i) {
         const float4 x =
-            i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c];
+            smem ? sh_e4[static_cast<std::int64_t>(i) * w4 + c]
+                 : (i < n_entries ? row_e4[static_cast<std::int64_t>(i) * e_s1_4 + c] : row_p4[c]);
         for (int k = 0; k < q; ++k) {
           const float wf = w_eff[k][i];
           acc[k].x += wf * x.x;
@@ -2148,9 +2162,168 @@ std::expected<void, KernelFailure> RunSwiGluSoftcap(LaunchContext& launch, ggml_
   });
 }
 
+// Zero-local-memory slot writer: up to 7 replacement pointers passed as scalar
+// kernel arguments (constant memory, no stack/local array spill). Each block
+// handles one (slot, row) pair and loops over w4 with 256 threads.
+__global__ void __launch_bounds__(256)
+    WriteSlotsVec4Kernel2D(const float4* __restrict__ r, float4* __restrict__ out, int w4,
+                           int streams, int count, int s0, const float4* __restrict__ v0, int s1,
+                           const float4* __restrict__ v1, int s2, const float4* __restrict__ v2,
+                           int s3, const float4* __restrict__ v3, int s4,
+                           const float4* __restrict__ v4, int s5, const float4* __restrict__ v5,
+                           int s6, const float4* __restrict__ v6) {
+  const int s = static_cast<int>(blockIdx.x);
+  const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
+  const float4* src = nullptr;
+  if (count > 0 && s == s0) src = v0;
+  if (count > 1 && s == s1) src = v1;
+  if (count > 2 && s == s2) src = v2;
+  if (count > 3 && s == s3) src = v3;
+  if (count > 4 && s == s4) src = v4;
+  if (count > 5 && s == s5) src = v5;
+  if (count > 6 && s == s6) src = v6;
+  const std::int64_t dst_base = ((row * streams) + s) * w4;
+  const float4* in_row = src != nullptr ? (src + (row * w4)) : (r + dst_base);
+  float4* out_row = out + dst_base;
+  for (int c = static_cast<int>(threadIdx.x); c < w4; c += 256) {
+    out_row[c] = in_row[c];
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    WriteSlotsScalarKernel2D(const float* __restrict__ r, float* __restrict__ out, int w,
+                             int streams, int count, int s0, const float* __restrict__ v0, int s1,
+                             const float* __restrict__ v1, int s2, const float* __restrict__ v2,
+                             int s3, const float* __restrict__ v3, int s4,
+                             const float* __restrict__ v4, int s5, const float* __restrict__ v5,
+                             int s6, const float* __restrict__ v6) {
+  const int s = static_cast<int>(blockIdx.x);
+  const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
+  const float* src = nullptr;
+  if (count > 0 && s == s0) src = v0;
+  if (count > 1 && s == s1) src = v1;
+  if (count > 2 && s == s2) src = v2;
+  if (count > 3 && s == s3) src = v3;
+  if (count > 4 && s == s4) src = v4;
+  if (count > 5 && s == s5) src = v5;
+  if (count > 6 && s == s6) src = v6;
+  const std::int64_t dst_base = ((row * streams) + s) * w;
+  const float* in_row = src != nullptr ? (src + (row * w)) : (r + dst_base);
+  float* out_row = out + dst_base;
+  for (int c = static_cast<int>(threadIdx.x); c < w; c += 256) {
+    out_row[c] = in_row[c];
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    DualRmsNormConcatKernel(const float* __restrict__ a, const float* __restrict__ b,
+                            float* __restrict__ out, int w, float eps) {
+  __shared__ float warp_a[8];
+  __shared__ float warp_b[8];
+  __shared__ float inv_a;
+  __shared__ float inv_b;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const std::int64_t r = blockIdx.x;
+  const float* ra = a + r * w;
+  const float* rb = b + r * w;
+  float* ro = out + r * (2 * w);
+  const std::uintptr_t align_mask = reinterpret_cast<std::uintptr_t>(a) |
+                                    reinterpret_cast<std::uintptr_t>(b) |
+                                    reinterpret_cast<std::uintptr_t>(out);
+  const bool vec4 = ((w & 3) == 0) && ((align_mask & 15U) == 0);
+  float ss_a = 0.0f;
+  float ss_b = 0.0f;
+  if (vec4) {
+    const int w4 = w >> 2;
+    const auto* ra4 = reinterpret_cast<const float4*>(ra);
+    const auto* rb4 = reinterpret_cast<const float4*>(rb);
+    for (int c = tid; c < w4; c += 256) {
+      const float4 xa = ra4[c];
+      const float4 xb = rb4[c];
+      ss_a += xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w;
+      ss_b += xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
+    }
+  } else {
+    for (int c = tid; c < w; c += 256) {
+      const float xa = ra[c];
+      const float xb = rb[c];
+      ss_a += xa * xa;
+      ss_b += xb * xb;
+    }
+  }
+  ss_a = WarpSum32(ss_a);
+  ss_b = WarpSum32(ss_b);
+  if (lane == 0) {
+    warp_a[warp] = ss_a;
+    warp_b[warp] = ss_b;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float ta = 0.0f;
+    float tb = 0.0f;
+    for (int wp = 0; wp < 8; ++wp) {
+      ta += warp_a[wp];
+      tb += warp_b[wp];
+    }
+    const float inv_w = 1.0f / static_cast<float>(w);
+    inv_a = rsqrtf(ta * inv_w + eps);
+    inv_b = rsqrtf(tb * inv_w + eps);
+  }
+  __syncthreads();
+  const float sa = inv_a;
+  const float sb = inv_b;
+  if (vec4) {
+    const int w4 = w >> 2;
+    const auto* ra4 = reinterpret_cast<const float4*>(ra);
+    const auto* rb4 = reinterpret_cast<const float4*>(rb);
+    auto* ro4 = reinterpret_cast<float4*>(ro);
+    for (int c = tid; c < w4; c += 256) {
+      const float4 xa = ra4[c];
+      const float4 xb = rb4[c];
+      ro4[c] = make_float4(xa.x * sa, xa.y * sa, xa.z * sa, xa.w * sa);
+      ro4[w4 + c] = make_float4(xb.x * sb, xb.y * sb, xb.z * sb, xb.w * sb);
+    }
+  } else {
+    for (int c = tid; c < w; c += 256) {
+      ro[c] = ra[c] * sa;
+      ro[w + c] = rb[c] * sb;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    TanhGateMixVec4Kernel(const float4* __restrict__ x, const float4* __restrict__ m,
+                          const float4* __restrict__ f, const float4* __restrict__ g,
+                          float4* __restrict__ out, std::int64_t n4) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const float4 xv = x[i];
+  const float4 mv = m[i];
+  const float4 fv = f[i];
+  const float4 gv = g[i];
+  out[i] = make_float4((xv.x - tanhf(fv.x) * xv.x) + tanhf(gv.x) * mv.x,
+                       (xv.y - tanhf(fv.y) * xv.y) + tanhf(gv.y) * mv.y,
+                       (xv.z - tanhf(fv.z) * xv.z) + tanhf(gv.z) * mv.z,
+                       (xv.w - tanhf(fv.w) * xv.w) + tanhf(gv.w) * mv.w);
+}
+
+__global__ void __launch_bounds__(256)
+    TanhGateMixScalarKernel(const float* __restrict__ x, const float* __restrict__ m,
+                            const float* __restrict__ f, const float* __restrict__ g,
+                            float* __restrict__ out, std::int64_t n) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float xv = x[i];
+  out[i] = (xv - tanhf(f[i]) * xv) + tanhf(g[i]) * m[i];
+}
+
 std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckBlockMix(node); !checked) return checked;
-  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+  const std::size_t max_smem = ggml_cuda_info().devices[launch.device()].smpb;
+  return launch.Run(base::Bytes(0), [node, max_smem](ggml_backend_cuda_context& context) {
     const ggml_tensor* entries = node->src[0];
     const ggml_tensor* queries = node->src[1];
     const ggml_tensor* partial = node->src[2];
@@ -2160,12 +2333,165 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
     const int rows = static_cast<int>(entries->ne[2]);
     const int q = static_cast<int>(queries->ne[1]);
     const float eps = LlmpOpFloat(node, 0);
-    BlockMixKernel<<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+    const std::int64_t e_s1 = static_cast<std::int64_t>(entries->nb[1] / sizeof(float));
+    const std::int64_t e_s2 = static_cast<std::int64_t>(entries->nb[2] / sizeof(float));
+    const std::uintptr_t align_mask =
+        reinterpret_cast<std::uintptr_t>(entries->data) |
+        reinterpret_cast<std::uintptr_t>(queries->data) |
+        reinterpret_cast<std::uintptr_t>(node->data) |
+        (partial != nullptr ? reinterpret_cast<std::uintptr_t>(partial->data) : 0U);
+    const bool vec4 = ((w & 3) == 0) && ((e_s1 & 3) == 0) && ((e_s2 & 3) == 0) &&
+                      ((align_mask & 15U) == 0);
+    const std::size_t need_smem = static_cast<std::size_t>(total_n) * static_cast<std::size_t>(w) *
+                                  sizeof(float);
+    const bool use_smem = vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem;
+    const std::size_t smem_bytes = use_smem ? need_smem : 0U;
+    BlockMixKernel<<<static_cast<unsigned>(rows), 256, smem_bytes, context.stream()>>>(
         static_cast<const float*>(entries->data), static_cast<const float*>(queries->data),
         partial != nullptr ? static_cast<const float*>(partial->data) : nullptr,
-        static_cast<float*>(node->data), w, n_entries, total_n, q,
-        static_cast<std::int64_t>(entries->nb[1] / sizeof(float)),
-        static_cast<std::int64_t>(entries->nb[2] / sizeof(float)), eps);
+        static_cast<float*>(node->data), w, n_entries, total_n, q, e_s1, e_s2, eps, use_smem);
+  });
+}
+
+std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckWriteSlots(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* r = node->src[0];
+    const int count = LlmpOpInt(node, 0);
+    const int w = static_cast<int>(r->ne[0]);
+    const int streams = static_cast<int>(r->ne[1]);
+    const std::int64_t rows = r->ne[2];
+    int slots[7] = {-1, -1, -1, -1, -1, -1, -1};
+    const void* vals[7] = {};
+    std::uintptr_t align_mask =
+        reinterpret_cast<std::uintptr_t>(r->data) | reinterpret_cast<std::uintptr_t>(node->data);
+    for (int k = 0; k < count; ++k) {
+      vals[k] = node->src[1 + k]->data;
+      slots[k] = LlmpOpInt(node, 1 + k);
+      align_mask |= reinterpret_cast<std::uintptr_t>(vals[k]);
+    }
+    const dim3 grid(static_cast<unsigned>(streams), static_cast<unsigned>(rows));
+    if ((w & 3) == 0 && (align_mask & 15U) == 0) {
+      const int w4 = w >> 2;
+      WriteSlotsVec4Kernel2D<<<grid, 256, 0, context.stream()>>>(
+          static_cast<const float4*>(r->data), static_cast<float4*>(node->data), w4, streams, count,
+          slots[0], static_cast<const float4*>(vals[0]), slots[1],
+          static_cast<const float4*>(vals[1]), slots[2], static_cast<const float4*>(vals[2]),
+          slots[3], static_cast<const float4*>(vals[3]), slots[4],
+          static_cast<const float4*>(vals[4]), slots[5], static_cast<const float4*>(vals[5]),
+          slots[6], static_cast<const float4*>(vals[6]));
+    } else {
+      WriteSlotsScalarKernel2D<<<grid, 256, 0, context.stream()>>>(
+          static_cast<const float*>(r->data), static_cast<float*>(node->data), w, streams, count,
+          slots[0], static_cast<const float*>(vals[0]), slots[1],
+          static_cast<const float*>(vals[1]), slots[2], static_cast<const float*>(vals[2]),
+          slots[3], static_cast<const float*>(vals[3]), slots[4],
+          static_cast<const float*>(vals[4]), slots[5], static_cast<const float*>(vals[5]),
+          slots[6], static_cast<const float*>(vals[6]));
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunDualRmsNormConcat(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckDualRmsNormConcat(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* a = node->src[0];
+    const ggml_tensor* b = node->src[1];
+    const int w = static_cast<int>(a->ne[0]);
+    const int rows = static_cast<int>(a->ne[1]);
+    const float eps = LlmpOpFloat(node, 0);
+    DualRmsNormConcatKernel<<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+        static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+        static_cast<float*>(node->data), w, eps);
+  });
+}
+
+std::expected<void, KernelFailure> RunTanhGateMix(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckTanhGateMix(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* m = node->src[1];
+    const ggml_tensor* f = node->src[2];
+    const ggml_tensor* g = node->src[3];
+    const std::int64_t n = ggml_nelements(node);
+    const std::uintptr_t align_mask =
+        reinterpret_cast<std::uintptr_t>(x->data) | reinterpret_cast<std::uintptr_t>(m->data) |
+        reinterpret_cast<std::uintptr_t>(f->data) | reinterpret_cast<std::uintptr_t>(g->data) |
+        reinterpret_cast<std::uintptr_t>(node->data);
+    constexpr int threads = 256;
+    if ((n & 3) == 0 && (align_mask & 15U) == 0) {
+      const std::int64_t n4 = n >> 2;
+      TanhGateMixVec4Kernel<<<static_cast<unsigned>((n4 + threads - 1) / threads), threads, 0,
+                              context.stream()>>>(
+          static_cast<const float4*>(x->data), static_cast<const float4*>(m->data),
+          static_cast<const float4*>(f->data), static_cast<const float4*>(g->data),
+          static_cast<float4*>(node->data), n4);
+    } else {
+      TanhGateMixScalarKernel<<<static_cast<unsigned>((n + threads - 1) / threads), threads, 0,
+                                context.stream()>>>(
+          static_cast<const float*>(x->data), static_cast<const float*>(m->data),
+          static_cast<const float*>(f->data), static_cast<const float*>(g->data),
+          static_cast<float*>(node->data), n);
+    }
+  });
+}
+
+__global__ void __launch_bounds__(256)
+    L2ClipKernel(const float* __restrict__ x, float* __restrict__ out, int dim, std::int64_t rows,
+                 float threshold, float eps) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const std::int64_t row = (static_cast<std::int64_t>(blockIdx.x) * 8) + warp;
+  if (row >= rows) return;
+  const float* rx = x + (row * dim);
+  float* ro = out + (row * dim);
+  const std::uintptr_t align_mask =
+      reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(out);
+  const bool vec4 = ((dim & 3) == 0) && ((align_mask & 15U) == 0);
+  float ss = 0.0f;
+  if (vec4) {
+    const int d4 = dim >> 2;
+    const auto* rx4 = reinterpret_cast<const float4*>(rx);
+    for (int c = lane; c < d4; c += 32) {
+      const float4 v = rx4[c];
+      ss += (v.x * v.x) + (v.y * v.y) + (v.z * v.z) + (v.w * v.w);
+    }
+  } else {
+    for (int c = lane; c < dim; c += 32) {
+      const float v = rx[c];
+      ss += v * v;
+    }
+  }
+  ss = WarpSum32(ss);
+  const float over = fmaxf(1.0f, __fdiv_rn(sqrtf(ss) + eps, threshold));
+  const float inv = __fdiv_rn(1.0f, over);
+  if (vec4) {
+    const int d4 = dim >> 2;
+    const auto* rx4 = reinterpret_cast<const float4*>(rx);
+    auto* ro4 = reinterpret_cast<float4*>(ro);
+    for (int c = lane; c < d4; c += 32) {
+      const float4 v = rx4[c];
+      ro4[c] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+    }
+  } else {
+    for (int c = lane; c < dim; c += 32) {
+      ro[c] = rx[c] * inv;
+    }
+  }
+}
+
+std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckL2Clip(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const int dim = static_cast<int>(x->ne[0]);
+    const std::int64_t rows = ggml_nrows(x);
+    const float threshold = LlmpOpFloat(node, 0);
+    const float eps = LlmpOpFloat(node, 1);
+    L2ClipKernel<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<float*>(node->data), dim, rows, threshold,
+        eps);
   });
 }
 

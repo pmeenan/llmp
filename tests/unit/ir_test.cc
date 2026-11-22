@@ -2381,5 +2381,64 @@ TEST(IrTest, BiasedAttentionHasStrictContract) {
   }
 }
 
+TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
+  {
+    Builder b;
+    const auto r = b.Input(F32({16, 7, 4}));
+    const auto v0 = b.Input(F32({16, 4}));
+    const auto v1 = b.Input(F32({16, 4}));
+    WriteSlotsParams params{.count = 2};
+    params.slots[0] = 4;
+    params.slots[1] = 2;
+    const auto y = b.Fused(FusedKind::kWriteSlots, std::array{r, v0, v1}, params)[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 7, 4}).ne);
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kWriteSlots)));
+  }
+  {
+    Builder b;
+    WriteSlotsParams params{.count = 1};
+    params.slots[0] = 0;
+    params.slots[1] = 3;  // unused slot byte must be zero
+    b.Fused(FusedKind::kWriteSlots, std::array{b.Input(F32({16, 4, 2})), b.Input(F32({16, 2}))},
+            params);
+    EXPECT_FALSE(b.ok());
+  }
+  {
+    Builder b;
+    const auto a = b.Input(F32({16, 3}));
+    const auto c = b.Input(F32({16, 3}));
+    const auto y = b.Fused(FusedKind::kDualRmsNormConcat, std::array{a, c},
+                           NormParams{.eps = 1e-6f})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({32, 3}).ne);
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kDualRmsNormConcat)));
+  }
+  {
+    Builder b;
+    const auto x = b.Input(F32({16, 3}));
+    const auto m = b.Input(F32({16, 3}));
+    const auto f = b.Input(F32({16, 3}));
+    const auto g = b.Input(F32({16, 3}));
+    const auto y = b.Fused(FusedKind::kTanhGateMix, std::array{x, m, f, g})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 3}).ne);
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kTanhGateMix)));
+  }
+  {
+    Builder b;
+    const auto x = b.Input(F32({128, 24, 4}));
+    const auto y = b.Fused(FusedKind::kL2Clip, std::array{x},
+                           L2ClipParams{.threshold = 50.0f, .eps = 1e-6f})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({128, 24, 4}).ne);
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kL2Clip)));
+  }
+}
+
 }  // namespace
 }  // namespace llmp::ir

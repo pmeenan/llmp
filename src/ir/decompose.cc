@@ -920,6 +920,123 @@ Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
   return One(b.MatMul(b.Cont(b.Transpose(u)), probs));
 }
 
+Outputs DecomposeWriteSlots(D& d, const ParamBytes& params) {
+  if (!d.need(2, 8)) {
+    return {};
+  }
+  const auto p = Get<WriteSlotsParams>(params);
+  if (!d.check(p.count >= 1 && p.count <= p.slots.size() &&
+                   d.count() == static_cast<std::size_t>(p.count) + 1,
+               GraphError::kParams, "write_slots expects 1 + count operands")) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId r = d.s(0);
+  const TensorDesc& rd = d.t(r);
+  const std::uint64_t w = rd.ne(0);
+  const std::uint64_t streams = rd.ne(1);
+  const std::uint64_t rows = rd.ne(2);
+  if (!d.check(rd.ne(3) == 1 && w > 0 && streams > 0 && rows > 0 &&
+                   rd.format.encoding == format::Encoding::kF32,
+               GraphError::kShape, "write_slots expects F32 streams [W, S, R]")) {
+    return {};
+  }
+  for (std::uint8_t k = 0; k < p.count; ++k) {
+    const TensorDesc& vd = d.t(d.s(1 + k));
+    if (!d.check(p.slots.at(k) < streams && vd.ne(0) == w && vd.ne(1) == rows && vd.ne(2) == 1 &&
+                     vd.ne(3) == 1 && vd.format.encoding == format::Encoding::kF32,
+                 GraphError::kShape, "write_slots value must be F32 [W, R] at a valid slot")) {
+      return {};
+    }
+  }
+  const auto written = [&](std::uint64_t s) -> TensorId {
+    TensorId v{};
+    for (std::uint8_t k = 0; k < p.count; ++k) {
+      if (p.slots.at(k) == s) v = d.s(1 + k);
+    }
+    return v;
+  };
+  TensorId out{};
+  const auto append = [&](TensorId piece) {
+    out = out.valid() ? b.Concat(out, piece, 1) : piece;
+  };
+  for (std::uint64_t s = 0; s < streams;) {
+    if (const TensorId v = written(s); v.valid()) {
+      append(b.Reshape(d.Packed(v), S(w, 1, rows)));
+      ++s;
+      continue;
+    }
+    std::uint64_t end = s + 1;
+    while (end < streams && !written(end).valid()) ++end;
+    const format::Shape shape = S(w, end - s, rows);
+    const std::array<std::uint64_t, 4> nb{rd.nb[0], rd.nb[1], rd.nb[2], rd.nb[2] * rows};
+    append(b.Cont(b.View(r, shape, nb, s * rd.nb[1])));
+    s = end;
+  }
+  return One(out);
+}
+
+Outputs DecomposeDualRmsNormConcat(D& d, const ParamBytes& params) {
+  if (!d.need(2, 2)) {
+    return {};
+  }
+  const auto p = Get<NormParams>(params);
+  Builder& b = d.b();
+  const TensorId a = d.s(0);
+  const TensorId b_in = d.s(1);
+  const TensorDesc& ad = d.t(a);
+  const TensorDesc& bd = d.t(b_in);
+  if (!d.check(ad.ne(0) > 0 && ad.ne(1) > 0 && ad.ne(2) == 1 && ad.ne(3) == 1 &&
+                   ad.ne(0) == bd.ne(0) && ad.ne(1) == bd.ne(1) && bd.ne(2) == 1 && bd.ne(3) == 1 &&
+                   ad.format.encoding == format::Encoding::kF32 &&
+                   bd.format.encoding == format::Encoding::kF32,
+               GraphError::kShape, "dual_rms_norm_concat expects two F32 [W, R] tensors")) {
+    return {};
+  }
+  return One(b.Concat(b.RmsNorm(a, p.eps), b.RmsNorm(b_in, p.eps), 0));
+}
+
+Outputs DecomposeTanhGateMix(D& d, const ParamBytes& /*params*/) {
+  if (!d.need(4, 4)) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId x = d.s(0);
+  const TensorId m = d.s(1);
+  const TensorId f = d.s(2);
+  const TensorId g = d.s(3);
+  const TensorDesc& xd = d.t(x);
+  for (std::size_t i = 0; i < 4; ++i) {
+    const TensorDesc& sd = d.t(d.s(i));
+    if (!d.check(sd.format.encoding == format::Encoding::kF32 && sd.ne(0) == xd.ne(0) &&
+                     sd.ne(1) == xd.ne(1) && sd.ne(2) == xd.ne(2) && sd.ne(3) == xd.ne(3),
+                 GraphError::kShape, "tanh_gate_mix expects four matching F32 tensors")) {
+      return {};
+    }
+  }
+  const TensorId forget = b.Unary(f, UnaryFn::kTanh);
+  const TensorId gain = b.Unary(g, UnaryFn::kTanh);
+  return One(b.Add(b.Sub(x, b.Mul(forget, x)), b.Mul(gain, m)));
+}
+
+Outputs DecomposeL2Clip(D& d, const ParamBytes& params) {
+  if (!d.need(1, 1)) {
+    return {};
+  }
+  const auto p = Get<L2ClipParams>(params);
+  Builder& b = d.b();
+  const TensorId x = d.s(0);
+  const TensorDesc& xd = d.t(x);
+  if (!d.check(xd.format.encoding == format::Encoding::kF32 && xd.ne(0) > 0, GraphError::kShape,
+               "l2_clip expects an F32 tensor")) {
+    return {};
+  }
+  const TensorId norm = b.Unary(b.SumRows(b.Mul(x, x)), UnaryFn::kSqrt);
+  const TensorId over = b.Clamp(b.Scale(norm, 1.0F / p.threshold, p.eps / p.threshold), 1.0F,
+                                std::numeric_limits<float>::max());
+  return One(b.Div(x, over));
+}
+
 Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
   if (!d.need(4, 8)) {
     return {};

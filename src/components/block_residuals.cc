@@ -55,6 +55,7 @@
 // tanh(forget · d), G = tanh(gain · d), and its `output` is (1 - F) · x +
 // G · m.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -109,14 +110,26 @@ ir::TensorId Slot(ir::Builder& b, ir::TensorId r, std::uint64_t slot) {
   return b.Reshape(b.Cont(Slots(b, r, slot, 1)), Shape({d.ne(0), d.ne(2)}));
 }
 
-// The streams with some slots replaced by [width, rows] values, rebuilt by
-// concatenation in slot order.
+// The streams with some slots replaced by [width, rows] values.
 ir::TensorId WriteSlots(ir::Builder& b, ir::TensorId r,
                         std::span<const std::pair<std::uint64_t, ir::TensorId>> writes) {
   const ir::TensorDesc d = Desc(b, r);
   const std::uint64_t w = d.ne(0);
   const std::uint64_t streams = d.ne(1);
   const std::uint64_t rows = d.ne(2);
+  if (!writes.empty() && writes.size() <= 7 && streams <= 255 &&
+      std::ranges::all_of(writes, [&](const auto& wr) { return wr.first < streams; })) {
+    ir::WriteSlotsParams params{.count = static_cast<std::uint8_t>(writes.size())};
+    std::array<ir::TensorId, 8> sources{};
+    sources[0] = r;
+    for (std::size_t k = 0; k < writes.size(); ++k) {
+      params.slots.at(k) = static_cast<std::uint8_t>(writes[k].first);
+      sources.at(1 + k) = writes[k].second;
+    }
+    return b
+        .Fused(ir::FusedKind::kWriteSlots, std::span(sources).first(1 + writes.size()), params)
+        .ids[0];
+  }
   const auto written = [&](std::uint64_t s) -> ir::TensorId {
     ir::TensorId v{};
     for (const auto& [slot, value] : writes)
@@ -543,11 +556,14 @@ std::expected<FragmentOut, std::string> GateEmit(Fragment& f) {
   const ir::TensorId message =
       MixOf(b, Mix(b, Slots(b, f.residual, d.blocks + 1, d.messages), query, d.eps), 0);
   F32Parameters<kGateRoles.size()> parameters(f);
-  const ir::TensorId down =
-      b.MatMul(f.Weight(kDown), b.Concat(b.RmsNorm(x, d.eps), b.RmsNorm(message, d.eps), 0));
-  const ir::TensorId forget = b.Unary(b.MatMul(parameters.Get(kForget), down), ir::UnaryFn::kTanh);
-  const ir::TensorId gain = b.Unary(b.MatMul(parameters.Get(kGain), down), ir::UnaryFn::kTanh);
-  const ir::TensorId out = b.Add(b.Sub(x, b.Mul(forget, x)), b.Mul(gain, message));
+  const std::array<ir::TensorId, 2> norm_sources{x, message};
+  const ir::TensorId normed =
+      b.Fused(ir::FusedKind::kDualRmsNormConcat, norm_sources, ir::NormParams{.eps = d.eps}).ids[0];
+  const ir::TensorId down = b.MatMul(f.Weight(kDown), normed);
+  const ir::TensorId forget_raw = b.MatMul(parameters.Get(kForget), down);
+  const ir::TensorId gain_raw = b.MatMul(parameters.Get(kGain), down);
+  const std::array<ir::TensorId, 4> mix_sources{x, message, forget_raw, gain_raw};
+  const ir::TensorId out = b.Fused(ir::FusedKind::kTanhGateMix, mix_sources).ids[0];
   FragmentOut o;
   if (d.output == "carry")
     o.carry = out;
