@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F9b Q-gate, bonsai_q1, phase depth, from PrismML llama.cpp self-variance before any native run (prereg.json's rule over the 20 ordered pairs): worst hard 1, mean |dNLL| 0.01866, |PPL change| 0.1304%.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 3,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.024
+ }
+}

@@ -1,0 +1,43 @@
+{
+ "format": "llmp-f9b-qgate-prereg/1",
+ "name": "Bonsai-27B Q1_0 and Ternary-Bonsai-27B PQ2_0/Q2_0 teacher-forced logits & speed: native vs PrismML llama.cpp fork (prism-b12128-d7b2896) on the same GGUFs",
+ "written": "2026-11-22, before any reference or native model run of this slice",
+ "checkpoints": {
+  "bonsai_q1": "prism-ml/Bonsai-27B-gguf@f10afb355f104535e3e3e98cf7ab7795c72bd292, Bonsai-27B-Q1_0.gguf (3,803,452,480 bytes, sha256 17ef842e47450caeb8eaa3ebfbbab5d2f2278b62b79be107985fb69a2f819aa0; arch qwen35, 64 layers, 498 Q1_0 + 353 F32 tensors)",
+  "ternary_pq2": "prism-ml/Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d, Ternary-Bonsai-27B-PQ2_0.gguf (7,165,121,600 bytes, sha256 e4781999f1997ef97ce0c58d05750835acc999d18d83ee6489ba7ac7b14cb5f6; arch qwen35, 64 layers, 498 type-142 PQ2_0 + 353 F32 tensors)",
+  "ternary_q2": "prism-ml/Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d, Ternary-Bonsai-27B-Q2_0.gguf (7,165,121,600 bytes, sha256 868c11714cf8fe47f5ec9eeb2be0ab1a337112886f92ee0ede6b855c4fa31757; arch qwen35, 64 layers, 498 type-42 PQ2_0 + 353 F32 tensors; decoded identical to PQ2_0)"
+ },
+ "out_of_scope_f9c": "prism-ml/Ternary-Bonsai-2-27B-gguf@b072e1d3b35a0a630cece372c2127528e0994386 (Ternary-Bonsai-2-27B-PQ2_0.gguf and Ternary-Bonsai-2-27B-PTQ1_0.gguf) carry prism.hadamard.* metadata and remain explicitly refused with Rule::kUnsupported until slice F9c.",
+ "reference_image": "llmp-prism-cuda-reference:20261122 (tools/reference/images/images.json), PrismML-Eng/llama.cpp prism-b12128-d7b2896 (commit d7b28968306207fd176e7ff10796ccb6be607865, CUDA sm_121)",
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "each GGUF tokenizer's first IDs of the corpus, no BOS, no special tokens (via PrismML llama-server /tokenize)",
+ "phases": {
+  "short": {"ids": 1024, "targets": 1023, "note": "short-context hybrid linear+full attention"},
+  "depth": {"ids": 9216, "targets": 9215, "note": "multi-chunk prefill past 8,192 tokens across GDN linear state and full-attention KV"}
+ },
+ "governing_geometry": {
+  "reference": "512-row batches, flash attention on, F16 K/V, context 10,240 (llamacpp_logits default)",
+  "native": "512-row prefill chunks, F16 K/V, one slot, context 10,240"
+ },
+ "bound_derivation": {
+  "rule": "F5/F7/F9a rule, unchanged: before any native run, PrismML's llama.cpp scores each phase of each model at five geometries (8-, 64-, 512- and 2,048-row batches with flash attention on, 512-row batches with flash attention off). Over all 20 ordered pairs, per phase: max_hard_mismatches = max(1, 3 x the worst pair's hard mismatches); max_mean_abs_nll_diff = the worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; near_tie 0.5; max_abs_ppl_delta_pct = max(2.0, 2 x the worst pair's |PPL change| in percent). bounds-PHASE-MODEL.json are written from these numbers before the first native run and never edited; the governing job prints their SHA-256 first.",
+  "truth_note": "The reference is PrismML's llama.cpp fork (prism-b12128-d7b2896) on the same GGUF; no BF16 checkpoint is archived."
+ },
+ "decision_tree": {
+  "native passes all ten comparisons of a model": "that model's quality gate passes; go to speed and batching.",
+  "native fails agreement": "diagnose Q1_0 / PQ2_0 decode, embedding lookup, linear/full attention or Qwen3.5 mapping against PrismML's llama.cpp fork; fix generically in shared code, rerun; never loosen the bounds.",
+  "import or run refuses": "fix generically in shared importer/planner/kernels; never serve around it."
+ },
+ "concurrency": {
+  "cells": [1, 2, 4],
+  "prompt_ids": 1024,
+  "max_tokens": 128,
+  "greedy_rule": "each request's generated IDs equal its solo run's, or part first at a step whose solo top-1 minus top-2 log-probability margin is below 0.5 nats",
+  "speed_rule": "aggregate decode tok/s per cell against PrismML llama-server batched serving on the same Spark, medians, engines alternated; native >= reference / 1.10 (D-085, 0.909) or fail"
+ },
+ "speed": {
+  "rule": "prefill (8K) and decode tok/s (slope over 512 tokens at 8K depth) at C1/C2/C4 against PrismML llama-server on the same Spark, page cache dropped per arm, 3 repeats, arms alternated; each cell native >= reference / 1.10",
+  "on_miss": "diff per op and per kernel against PrismML llama.cpp; fix generically in shared kernels/planner or record open with the per-op breakdown"
+ },
+ "invariants": "no cross-request contamination (F5's contamination.py at 4 slots)"
+}
