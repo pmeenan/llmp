@@ -27,9 +27,9 @@
 int main(int argc, char** argv) {
   namespace mtp = llmp::test_support::mtp;
   umask(0077);
-  if (argc != 9) {
+  if (argc != 9 && argc != 10) {
     std::cerr << "usage: llmp_mtp_teacher_forced STORE TARGET DRAFTER IDS.i32 OUT.jsonl CHUNK "
-                 "TOPK CONTEXT\n";
+                 "TOPK CONTEXT [ARCHITECTURE]\n";
     return 2;
   }
   std::vector<std::int32_t> ids;
@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
   const mtp::Options options{.store = argv[1],
                              .target = argv[2],
                              .drafter = argv[3],
+                             .architecture = argc == 10 ? argv[9] : "qwen35",
                              .chunk = static_cast<std::uint32_t>(std::stoul(argv[6])),
                              .context = static_cast<std::uint32_t>(std::stoul(argv[8])),
                              .top_k = std::stoi(argv[7]),

@@ -1312,5 +1312,75 @@ TEST(DrafterPipelineTest, Eagle3JoinedTapCompositionBuildsTargetAndDrafterSteps)
   }
 }
 
+// Archived Ornith-1.5-35B-Q4_K_M.gguf carries both its 40-layer trunk
+// (blk.0..39) and its trailing NextN MoE MTP block (blk.40): verify native
+// import normalization, 2-stage composition onto the qwen35moe target, and
+// ValidateSpec + BuildStep for both target and drafter stages.
+TEST(DrafterPipelineTest, ArchivedOrnithMtpBlk40ComposesOntoOrnithTarget) {
+  const fs::path gguf =
+      "/mnt/llm/checkpoints/hf/ornith-ai/"
+      "Ornith-1.5-35B-A3B-GGUF@12393612fd4f730ff5aadc23e9b8f9648aa49ceb/"
+      "Ornith-1.5-35B-Q4_K_M.gguf";
+  std::error_code ec;
+  if (!fs::exists(gguf, ec)) {
+    GTEST_SKIP() << "Archived Ornith GGUF not present at " << gguf;
+  }
+
+  auto target_cp = import::ReadCheckpoint(gguf);
+  ASSERT_TRUE(target_cp) << target_cp.error().ToString();
+  EXPECT_EQ(target_cp->architecture, "qwen35moe");
+  auto target_bound = import::NormalizationBound(*target_cp);
+  ASSERT_TRUE(target_bound) << target_bound.error().ToString();
+  const import::Checkpoint mtp_cp = *target_cp;
+  auto target_plan = import::Normalize(std::move(*target_cp),
+                                       {target_bound->metadata_bytes, target_bound->work_units});
+  ASSERT_TRUE(target_plan) << target_plan.error().ToString();
+  EXPECT_EQ(target_plan->spec().stages[0].layers.size(), 40U);
+
+  const import::NormalizationTarget target{spec::FindMapping("qwen35moe"), target_plan->spec(),
+                                           target_plan->canonical()};
+  ASSERT_NE(target.mapping, nullptr);
+  const import::NormalizeOptions opts{.component = "mtp"};
+  auto mtp_bound = import::NormalizationBound(mtp_cp, {.component = "mtp"});
+  ASSERT_TRUE(mtp_bound) << mtp_bound.error().ToString();
+  auto mtp_plan =
+      import::Normalize(mtp_cp, {mtp_bound->metadata_bytes, mtp_bound->work_units}, &target, opts);
+  ASSERT_TRUE(mtp_plan) << mtp_plan.error().ToString();
+  EXPECT_EQ(mtp_plan->canonical().architecture, "qwen35moe-mtp");
+  // 20 blk.40 tensors + token_embd.weight + output.weight = 22 canonical tensors.
+  EXPECT_EQ(mtp_plan->canonical().tensors.size(), 22U);
+
+  const spec::ModelSpec& composed = mtp_plan->spec();
+  ASSERT_EQ(composed.stages.size(), 2U);
+  EXPECT_EQ(composed.stages[1].name, "mtp");
+  ASSERT_EQ(composed.stages[1].layers.size(), 1U);
+  EXPECT_EQ(composed.stages[1].layers[0].components[0].kind, "attention.dense");
+  EXPECT_EQ(composed.stages[1].layers[0].components[1].kind, "ffn.moe");
+
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                                  mtp_plan->canonical().tensors};
+  auto validated =
+      components::ValidateSpec(composed, tables, components::ValidationPurpose::kImport);
+  ASSERT_TRUE(validated) << validated.error();
+
+  auto t_layout = components::StageLayout(composed, 0, 4096, 1);
+  ASSERT_TRUE(t_layout) << t_layout.error();
+  auto d_layout = components::StageLayout(composed, 1, 4096, 1);
+  ASSERT_TRUE(d_layout) << d_layout.error();
+  const std::array<const model::StateLayoutDerived*, 2> stage_layouts{&*t_layout, &*d_layout};
+  const components::Bindings draft_bindings{.tensors = mtp_plan->canonical().tensors,
+                                            .state = &*d_layout,
+                                            .stages = stage_layouts,
+                                            .artifacts = tables};
+  const planner::StepShape draft_shape{
+      .stage = 1,
+      .phase = planner::Phase::kDraft,
+      .segments = {{.slot = 0, .rows = 1, .past = 1, .read_cells = 256, .outputs = 1}}};
+  auto draft_step = components::BuildStep(composed, 1, draft_shape, draft_bindings);
+  ASSERT_TRUE(draft_step) << draft_step.error();
+  EXPECT_TRUE(draft_step->features.valid());
+  EXPECT_TRUE(draft_step->logits.valid());
+}
+
 }  // namespace
 }  // namespace llmp::model

@@ -436,17 +436,36 @@ bool TailIgnored(const spec::Mapping& table, std::string_view name, std::uint32_
 // The one matcher (source_mapping.h IgnoredTensor), on the name and on its
 // source-prefix-stripped spelling.
 bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint32_t layers,
-                   std::uint32_t trailing = 0) {
+                   std::uint32_t trailing = 0, std::uint32_t layer_base = 0) {
   // A trailing layer the stage does not hold (spec::Mapping::trailing_layers_key):
   // every tensor under `blk.<n>.` with layers <= n < layers + trailing; one beyond
   // them is no layer of the source's own count and stays unmapped (refused).
   if (!table.trailing_layers_key.empty() && name.starts_with("blk.")) {
-    const auto digits = name.substr(4, name.find('.', 4) - 4);
-    std::uint32_t value = 0;
-    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
-    if (!digits.empty() && parsed.ec == std::errc{} &&
-        parsed.ptr == digits.data() + digits.size() && value >= layers && value - layers < trailing)
-      return true;
+    const auto dot = name.find('.', 4);
+    if (dot != std::string_view::npos && dot + 1 < name.size()) {
+      const auto digits = name.substr(4, dot - 4);
+      std::uint32_t value = 0;
+      const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+      if (!digits.empty() && parsed.ec == std::errc{} &&
+          parsed.ptr == digits.data() + digits.size() && (digits.size() == 1 || digits[0] != '0') &&
+          value >= layers && value - layers < trailing)
+        return true;
+    }
+  }
+  // A trunk layer before a trailing stage's own layers (spec::Mapping::source_layers_key):
+  // when a single GGUF holds both the trunk (`blk.0 .. blk.<layer_base - 1>`) and its
+  // trailing NextN block(s), importing the trailing stage ignores only the trunk blocks.
+  if (!table.source_layers_key.empty() && layer_base > 0 && name.starts_with("blk.")) {
+    const auto dot = name.find('.', 4);
+    if (dot != std::string_view::npos && dot + 1 < name.size()) {
+      const auto digits = name.substr(4, dot - 4);
+      std::uint32_t value = 0;
+      const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+      if (!digits.empty() && parsed.ec == std::errc{} &&
+          parsed.ptr == digits.data() + digits.size() && (digits.size() == 1 || digits[0] != '0') &&
+          value < layer_base)
+        return true;
+    }
   }
   const auto stripped = spec::StripSourceTensorPrefix(table, name);
   return import::IgnoredTensor(table.ignored_tensors, table.ignored_tensor_prefixes, name,
@@ -1663,7 +1682,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   }
   const auto ignored = std::ranges::count_if(s.tensors, [&](const Tensor& tensor) {
     return IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers),
-                         static_cast<std::uint32_t>(trailing_layers)) ||
+                         static_cast<std::uint32_t>(trailing_layers),
+                         static_cast<std::uint32_t>(layer_base)) ||
            TailIgnored(t, tensor.name, static_cast<std::uint32_t>(layers),
                        static_cast<std::uint32_t>(std::min(ignored_tail, layers)));
   });
@@ -1708,7 +1728,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
                              tensor.name.ends_with(".weight_g_idx") ||
                              tensor.name.ends_with(".weight_shape");
     if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers),
-                                static_cast<std::uint32_t>(trailing_layers))) ||
+                                static_cast<std::uint32_t>(trailing_layers),
+                                static_cast<std::uint32_t>(layer_base))) ||
         TailIgnored(t, tensor.name, static_cast<std::uint32_t>(layers),
                     static_cast<std::uint32_t>(std::min(ignored_tail, layers))) ||
         is_semantic) {
@@ -2276,7 +2297,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     tensor.dtype = format::Info(tensor.format.encoding).name;
     const auto name = TensorName(table, input.container, tensor.name, cost->layers,
                                  format::PartRole::kData, true, cost->layer_base);
-    if ((!name && IgnoredTensor(table, tensor.name, cost->layers, cost->trailing)) ||
+    if ((!name &&
+         IgnoredTensor(table, tensor.name, cost->layers, cost->trailing, cost->layer_base)) ||
         TailIgnored(table, tensor.name, cost->layers, cost->ignored_tail))
       continue;
     if (!name) return Bad("tensor mapping changed after preflight", ItemKind::kTensor, i);

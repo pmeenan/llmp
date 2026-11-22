@@ -119,6 +119,52 @@ inline engine::Status Score(engine::ModelRunner& runner, std::span<const std::in
   std::vector<double> row(vocab);
   std::vector<int> order(vocab);
   const auto n = static_cast<std::uint32_t>(ids.size());
+  if (!runner.slots().layout(1).borrowed.empty()) {
+    // A borrowed-state drafter (e.g., gemma4-assistant) attends over the
+    // target's committed KV at `past == committed`, so step the target one
+    // position at a time and score each draft row q against ids[q + 1].
+    if (auto r = runner.slots().ReserveStateThrough(0, n, kAlign); !r) return r;
+    const std::array<en::SegmentWork, 1> first_tok = {en::SegmentWork{.tokens = ids.subspan(0, 1)}};
+    auto init = runner.RunStep({.shape = Shape(0, pl::Phase::kPrefill, 0, 1, 0, o.context),
+                                .work = first_tok,
+                                .step_bytes = {},
+                                .advance = true,
+                                .ahead = {}});
+    if (!init) return en::support::Error(init.error().what);
+    for (std::uint32_t q = 1; q + 1 < n; ++q) {
+      {
+        auto b = runner.slots().Borrow(0, 0);
+        if (!b) return en::support::Error(b.error());
+        const std::array<en::SegmentWork, 1> draft = {
+            en::SegmentWork{.tokens = ids.subspan(q, 1),
+                            .feature = {.kind = en::FeatureFrom::Kind::kTap, .position = q - 1}}};
+        auto drew = runner.RunStep({.shape = Shape(1, pl::Phase::kDraft, q, 1, 1, o.context),
+                                    .work = draft,
+                                    .step_bytes = {},
+                                    .advance = false,
+                                    .ahead = {}});
+        if (!drew) return en::support::Error(drew.error().what);
+        if (drew->outputs.size() != 1)
+          return en::support::Error("a drafter step without its one owner's outputs");
+        const std::span<const std::byte> bytes = drew->outputs.front();
+        if (bytes.size() < std::size_t{vocab} * sizeof(float))
+          return en::support::Error("a drafter step's logits are not every row's");
+        const std::span<const float> logits{reinterpret_cast<const float*>(bytes.data()), vocab};
+        if (!std::ranges::all_of(logits, [](float v) { return std::isfinite(v); }))
+          return en::support::Error("a drafter row's logits are not finite");
+        out.push_back(Scores(logits, q + 1, ids[q + 1], o.top_k, row, order));
+      }
+      const std::array<en::SegmentWork, 1> step_tok = {
+          en::SegmentWork{.tokens = ids.subspan(q, 1)}};
+      auto ran = runner.RunStep({.shape = Shape(0, pl::Phase::kDecode, q, 1, 0, o.context),
+                                 .work = step_tok,
+                                 .step_bytes = {},
+                                 .advance = true,
+                                 .ahead = {}});
+      if (!ran) return en::support::Error(ran.error().what);
+    }
+    return {};
+  }
   for (std::uint32_t start = 0; start < n; start += o.chunk) {
     const std::uint32_t rows = std::min(o.chunk, n - start);
     if (auto r = runner.slots().ReserveStateThrough(0, start + rows, kAlign); !r) return r;

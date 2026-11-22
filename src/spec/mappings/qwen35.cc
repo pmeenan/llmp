@@ -689,10 +689,206 @@ constexpr Mapping kQwen35MoeGgufMapping = [] {
   m.auxiliary = kQwen35MoeAuxiliary;
   return m;
 }();
+
+// ---------------------------------------------------------- qwen35moe-mtp
+//
+// The routed-expert Qwen3.5/Ornith series' MTP drafter in llama.cpp's GGUF
+// conversion (`general.architecture = qwen35moe`, `nextn_predict_layers = 1`,
+// stored as the trailing block `blk.<block_count - 1>`, e.g., Ornith's
+// `blk.40` inside `Ornith-1.5-35B-Q4_K_M.gguf` or a standalone MTP GGUF):
+// identical to `qwen35-mtp` except its single NextN block uses `ffn.moe`
+// (routed experts + optional gated shared expert) instead of `ffn.glu`, and
+// composes onto a `qwen35moe` target.
+
+constexpr std::array<std::string_view, 1> kQwen35MoeMtpSourceArchitectures{"qwen35moe"};
+
+constexpr std::array kQwen35MoeMtpSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.mtp"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "moe", .site = Site::kLayer, .kind = "ffn.moe"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kQwen35MoeMtpTensors = {
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .any_part = true},
+    TensorRule{.pattern = "nextn.enorm.weight", .slot = "embedding", .role = "norm_embd"},
+    TensorRule{.pattern = "nextn.hnorm.weight", .slot = "embedding", .role = "norm_hidden"},
+    TensorRule{
+        .pattern = "nextn.eh_proj.weight", .slot = "embedding", .role = "fc", .any_part = true},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
+    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
+    TensorRule{.pattern = names::kAttnOutput.gguf,
+               .slot = "attention",
+               .role = "output",
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnNorm.gguf,
+               .slot = "moe",
+               .role = "norm",
+               .fallback = "blk.{layer}.post_attention_norm.weight"},
+    TensorRule{
+        .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
+    TensorRule{.pattern = names::kFfnGateInpShexp.gguf,
+               .slot = "moe",
+               .role = "shared_gate",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnGateShexp.gguf,
+               .slot = "moe",
+               .role = "gate",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnUpShexp.gguf,
+               .slot = "moe",
+               .role = "up",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnDownShexp.gguf,
+               .slot = "moe",
+               .role = "down",
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnGateUpExpsFused.gguf,
+               .slot = "moe",
+               .role = "gate_up_experts",
+               .experts = true,
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnGateExps.gguf,
+               .slot = "moe",
+               .role = "gate_experts",
+               .experts = true,
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnUpExps.gguf,
+               .slot = "moe",
+               .role = "up_experts",
+               .experts = true,
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnDownExps.gguf,
+               .slot = "moe",
+               .role = "down_experts",
+               .experts = true,
+               .optional = true,
+               .any_part = true},
+    TensorRule{.pattern = "nextn.shared_head_norm.weight", .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = names::kOutput.gguf,
+               .slot = "output",
+               .role = "weight",
+               .fallback = names::kTokenEmbd.gguf,
+               .any_part = true},
+};
+
+constexpr std::array kQwen35MoeMtpParams = {
+    FromKey(kStageSlot, "context", "context_length", kInt),
+    FromKey(kStreamSlot, "width", "embedding_length", kInt),
+    FromKey("embedding", "eps", kMtpEps, kReal),
+    Name("embedding", "tap", "features"),
+    Flag("embedding", "joined", true),
+    ZeroCenteredNorm("embedding"),
+    Name("attention", "placement", "pre"),
+    ZeroCenteredNorm("attention"),
+    FromKey("attention", "eps", kMtpEps, kReal),
+    FromKey("attention", "heads", "attention.head_count", kInt),
+    FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
+    FromOrRatio("attention", "key_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "value_dim", "attention.value_length", kInt),
+    FromOrRatio("attention", "value_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromOrRatio("attention", "scale", "attention.key_length", "embedding_length",
+                "attention.head_count", kReal, Transform::kRsqrt),
+    Int("attention", "window", 0),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", "rope.dimension_count", kInt),
+    FromProduct("attention", "rope_dims", "attention.key_length", "rope.partial_rotary_factor",
+                kInt),
+    FromOrRatio("attention", "rope_dims", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "rope_base", "rope.freq_base", kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Flag("attention", "output_gate", true),
+    Flag("attention", "scale_scores", true),
+    Flag("attention", "explicit_scores", false),
+    Name("moe", "placement", "pre"),
+    ZeroCenteredNorm("moe"),
+    FromKey("moe", "eps", kMtpEps, kReal),
+    Name("moe", "activation", "silu"),
+    FromKey("moe", "hidden", "expert_shared_feed_forward_length", kInt, Transform::kNone, {}, true),
+    FromKey("moe", "experts", "expert_count", kInt),
+    FromKey("moe", "used", "expert_used_count", kInt),
+    FromKey("moe", "expert_hidden", "expert_feed_forward_length", kInt),
+    Name("moe", "router", "softmax_topk"),
+    Name("moe", "router_input", "stream"),
+    Flag("moe", "normalize", true),
+    FromTensor("moe", "shared_gate", names::kFfnGateInpShexp.gguf),
+    Flag("moe", "shared_gate", false),
+    FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
+    Flag("moe", "stacked", false),
+    Flag("moe", "projection_scales", false),
+    Flag("moe", "gate_scale", false),
+    Flag("moe", "up_scale", false),
+    Flag("moe", "down_scale", false),
+    ZeroCenteredNorm("final_norm"),
+    FromKey("final_norm", "eps", kMtpEps, kReal),
+    Flag("final_norm", "features", true),
+    RequireInt("nextn_predict_layers", 1, false),
+};
+
+constexpr auto kQwen35MoeMtpAuxiliary =
+    Concat(kGgufAuxiliary,
+           std::array{
+               AuxiliaryNamespace{"qwen35moe.ssm.",
+                                  "the trunk's linear-attention layers (not the drafter's)"},
+               AuxiliaryNamespace{
+                   "qwen35moe.full_attention_interval",
+                   "the trunk's layer schedule (the drafter's one block is full attention)"},
+               AuxiliaryNamespace{
+                   "qwen35moe.attention.recurrent_layers",
+                   "the trunk's per-layer recurrence (the drafter's block is full attention)"},
+           });
+
+constexpr DraftRecipe kQwen35MoeMtpDraft{.shape = DraftRecipe::Shape::kMtp,
+                                         .target_architecture = "qwen35moe"};
+
+constexpr Mapping kQwen35MoeMtpMapping{
+    .architecture = "qwen35moe-mtp",
+    .source_architectures = kQwen35MoeMtpSourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "qwen35moe",
+    .layer_count_key = "nextn_predict_layers",
+    .source_layers_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "f",
+    .slots = kQwen35MoeMtpSlots,
+    .tensors = kQwen35MoeMtpTensors,
+    .params = kQwen35MoeMtpParams,
+    .folds = kQwen35MtpFolds,
+    .role = StageRole::kDrafter,
+    .stage = "mtp",
+    .reads = kQwen35MtpReads,
+    .policies = kDensePolicies,
+    .draft = &kQwen35MoeMtpDraft,
+    .containers = kGgufContainers,
+    .tensor_aliases = kQwen35MtpTensorAliases,
+    .auxiliary = kQwen35MoeMtpAuxiliary,
+    .lists = kQwen35Lists,
+    .extended_components = true,
+    .ignored_tensors = kQwen35MtpIgnored,
+};
 }  // namespace
 
 const Mapping& Qwen35MoeGgufMapping() { return kQwen35MoeGgufMapping; }
 const Mapping& Qwen35Mapping() { return kQwen35Mapping; }
 const Mapping& Qwen35MtpMapping() { return kQwen35MtpMapping; }
+const Mapping& Qwen35MoeMtpMapping() { return kQwen35MoeMtpMapping; }
 const Mapping& ClefBackboneMapping() { return kClefMapping; }
 }  // namespace llmp::spec::mappings

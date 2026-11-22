@@ -1804,10 +1804,10 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Mimo2Mapping(),           &mappings::Llama4Mapping(),
       &mappings::MuseGlimmerMapping(),     &mappings::Eagle3Mapping(),
       &mappings::Dflash2GgufMapping(),     &mappings::Dflash2HfMapping(),
-      &mappings::Qwen35MtpMapping(),       &mappings::Qwen3TtsCodecMapping(),
-      &mappings::Qwen3TtsTalkerMapping(),  &mappings::Qwen3TtsPredictorMapping(),
-      &mappings::InklingMapping(),         &mappings::WhisperEncoderMapping(),
-      &mappings::WhisperDecoderMapping()};
+      &mappings::Qwen35MtpMapping(),       &mappings::Qwen35MoeMtpMapping(),
+      &mappings::Qwen3TtsCodecMapping(),   &mappings::Qwen3TtsTalkerMapping(),
+      &mappings::Qwen3TtsPredictorMapping(), &mappings::InklingMapping(),
+      &mappings::WhisperEncoderMapping(),  &mappings::WhisperDecoderMapping()};
   return all;
 }
 

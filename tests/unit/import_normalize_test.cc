@@ -3759,5 +3759,125 @@ TEST(ImportNormalizeTest, PaddedExl3WidthsAndBiasesNormalizeAndRejectOverpadding
   EXPECT_FALSE(Normalize(bad_checkpoint, kFunded));
 }
 
+TEST(ImportNormalizeTest, Qwen35MoeMtpNormalizesTrailingNextNBlockFromCombinedGguf) {
+  // Combined qwen35moe GGUF (like Ornith-1.5-35B-Q4_K_M.gguf): 2 trunk layers
+  // (blk.0 linear, blk.1 full) + 1 trailing NextN MoE block (blk.2).
+  auto make_combined = []() {
+    Checkpoint s{.container = "gguf",
+                 .architecture = "qwen35moe",
+                 .files = {{.name = "ornith.gguf", .bytes = 0}}};
+    Value(s, "general.architecture", std::string("qwen35moe"));
+    Value(s, "qwen35moe.block_count", std::int64_t{3});
+    Value(s, "qwen35moe.nextn_predict_layers", std::int64_t{1});
+    Value(s, "qwen35moe.context_length", std::int64_t{4096});
+    Value(s, "qwen35moe.embedding_length", std::int64_t{64});
+    Value(s, "qwen35moe.attention.head_count", std::int64_t{4});
+    Value(s, "qwen35moe.attention.head_count_kv", std::int64_t{2});
+    Value(s, "qwen35moe.attention.key_length", std::int64_t{16});
+    Value(s, "qwen35moe.attention.value_length", std::int64_t{16});
+    Value(s, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6);
+    Value(s, "qwen35moe.rope.dimension_count", std::int64_t{16});
+    Value(s, "qwen35moe.rope.freq_base", 10000000.0);
+    Value(s, "qwen35moe.full_attention_interval", std::int64_t{2});
+    Value(s, "qwen35moe.ssm.conv_kernel", std::int64_t{4});
+    Value(s, "qwen35moe.ssm.state_size", std::int64_t{16});
+    Value(s, "qwen35moe.ssm.group_count", std::int64_t{2});
+    Value(s, "qwen35moe.ssm.time_step_rank", std::int64_t{4});
+    Value(s, "qwen35moe.ssm.inner_size", std::int64_t{64});
+    Value(s, "qwen35moe.expert_count", std::int64_t{4});
+    Value(s, "qwen35moe.expert_used_count", std::int64_t{2});
+    Value(s, "qwen35moe.expert_feed_forward_length", std::int64_t{32});
+    Value(s, "qwen35moe.expert_shared_feed_forward_length", std::int64_t{32});
+
+    const auto add_moe = [&](const std::string& p) {
+      AddTensor(s, p + "post_attention_norm.weight", {64});
+      AddTensor(s, p + "ffn_gate_inp.weight", {64, 4});
+      AddTensor(s, p + "ffn_gate_inp_shexp.weight", {64});
+      AddTensor(s, p + "ffn_gate_shexp.weight", {64, 32});
+      AddTensor(s, p + "ffn_up_shexp.weight", {64, 32});
+      AddTensor(s, p + "ffn_down_shexp.weight", {32, 64});
+      AddTensor(s, p + "ffn_gate_exps.weight", {64, 32, 4});
+      s.tensors.back().experts = true;
+      AddTensor(s, p + "ffn_up_exps.weight", {64, 32, 4});
+      s.tensors.back().experts = true;
+      AddTensor(s, p + "ffn_down_exps.weight", {32, 64, 4});
+      s.tensors.back().experts = true;
+    };
+    const auto add_full_attn = [&](const std::string& p) {
+      AddTensor(s, p + "attn_norm.weight", {64});
+      AddTensor(s, p + "attn_q.weight", {64, 128});
+      AddTensor(s, p + "attn_k.weight", {64, 32});
+      AddTensor(s, p + "attn_v.weight", {64, 32});
+      AddTensor(s, p + "attn_q_norm.weight", {16});
+      AddTensor(s, p + "attn_k_norm.weight", {16});
+      AddTensor(s, p + "attn_output.weight", {64, 64});
+    };
+
+    AddTensor(s, "token_embd.weight", {64, 32});
+    // Layer 0: linear attention + MoE
+    AddTensor(s, "blk.0.attn_norm.weight", {64});
+    AddTensor(s, "blk.0.attn_qkv.weight", {64, 128});
+    AddTensor(s, "blk.0.attn_gate.weight", {64, 64});
+    AddTensor(s, "blk.0.ssm_beta.weight", {64, 4});
+    AddTensor(s, "blk.0.ssm_alpha.weight", {64, 4});
+    AddTensor(s, "blk.0.ssm_dt.bias", {4});
+    AddTensor(s, "blk.0.ssm_a", {4});
+    AddTensor(s, "blk.0.ssm_conv1d.weight", {4, 128});
+    AddTensor(s, "blk.0.ssm_norm.weight", {16});
+    AddTensor(s, "blk.0.ssm_out.weight", {64, 64});
+    add_moe("blk.0.");
+    // Layer 1: full attention + MoE
+    add_full_attn("blk.1.");
+    add_moe("blk.1.");
+    // Layer 2: NextN MTP block (full attention + MoE + nextn.*)
+    AddTensor(s, "blk.2.nextn.enorm.weight", {64});
+    AddTensor(s, "blk.2.nextn.hnorm.weight", {64});
+    AddTensor(s, "blk.2.nextn.eh_proj.weight", {128, 64});
+    AddTensor(s, "blk.2.nextn.shared_head_norm.weight", {64});
+    add_full_attn("blk.2.");
+    add_moe("blk.2.");
+    AddTensor(s, "output_norm.weight", {64});
+    AddTensor(s, "output.weight", {64, 32});
+    return s;
+  };
+
+  auto target_plan = Normalize(make_combined(), kFunded);
+  ASSERT_TRUE(target_plan) << test_support::Failed(target_plan, &Error::ToString).value_or("");
+  EXPECT_EQ(target_plan->canonical().architecture, "qwen35moe");
+  ASSERT_EQ(target_plan->spec().stages.size(), 1U);
+  EXPECT_EQ(target_plan->spec().stages[0].layers.size(), 2U);
+
+  EXPECT_EQ(FindImportMapping("gguf", "qwen35moe", "mtp"), spec::FindMapping("qwen35moe-mtp"));
+  const NormalizationTarget target{spec::FindMapping("qwen35moe"), target_plan->spec(),
+                                   target_plan->canonical()};
+  auto mtp_plan = Normalize(make_combined(), kFunded, &target, {.component = "mtp"});
+  ASSERT_TRUE(mtp_plan) << test_support::Failed(mtp_plan, &Error::ToString).value_or("");
+  EXPECT_EQ(mtp_plan->canonical().architecture, "qwen35moe-mtp");
+  ASSERT_EQ(mtp_plan->spec().stages.size(), 2U);
+  const auto& draft = mtp_plan->spec().stages[1];
+  EXPECT_EQ(draft.name, "mtp");
+  ASSERT_TRUE(draft.drafting.has_value());
+  EXPECT_TRUE(std::holds_alternative<spec::MtpDraft>(*draft.drafting));
+  ASSERT_EQ(draft.layers.size(), 1U);
+  ASSERT_EQ(draft.layers[0].components.size(), 2U);
+  EXPECT_EQ(draft.layers[0].components[0].kind, "attention.dense");
+  EXPECT_EQ(draft.layers[0].components[1].kind, "ffn.moe");
+
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                                  mtp_plan->canonical().tensors};
+  auto valid =
+      components::ValidateSpec(mtp_plan->spec(), tables, components::ValidationPurpose::kImport);
+  EXPECT_TRUE(valid) << (valid ? "" : valid.error());
+
+  // Fail-closed: an unknown tensor in the NextN block (blk.2), past it (blk.3),
+  // or with non-canonical leading-zero layer index (blk.00) must be refused.
+  for (std::string_view bad_name :
+       {"blk.2.unknown.weight", "blk.3.attn_norm.weight", "blk.00.attn_norm.weight"}) {
+    Checkpoint bad = make_combined();
+    AddTensor(bad, std::string(bad_name), {64});
+    EXPECT_FALSE(Normalize(std::move(bad), kFunded, &target, {.component = "mtp"})) << bad_name;
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

@@ -1425,6 +1425,7 @@ TEST(MappingTest, Qwen35PromptsJoinUnder2048) {
                            Expected{&mappings::ClefBackboneMapping(), true},
                            Expected{&mappings::Qwen35MoeGgufMapping(), false},
                            Expected{&mappings::Qwen35MtpMapping(), false},
+                           Expected{&mappings::Qwen35MoeMtpMapping(), false},
                            Expected{&mappings::Qwen2Mapping(), false}}) {
     const Mapping* m = e.mapping;
     const std::vector<SourceValue> none;

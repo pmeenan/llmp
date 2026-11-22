@@ -23,6 +23,10 @@ const Mapping& Qwen35MoeGgufMapping();
 // stage "mtp"): one NextN block after the trunk's layers, composed onto a
 // qwen35 target (qwen35.cc).
 const Mapping& Qwen35MtpMapping();
+// The routed-expert series' MTP drafter from llama.cpp's GGUF (`qwen35moe`,
+// stage "mtp", e.g., Ornith's trailing `blk.40`): one NextN MoE block after
+// the trunk's layers, composed onto a qwen35moe target (qwen35.cc).
+const Mapping& Qwen35MoeMtpMapping();
 // llama.cpp's GGUF conversion of a Clef decision model (arch `clef`): its
 // Qwen3.5 backbone, by Qwen35Mapping's tables under the `clef.` keys; the
 // decision head (`decision.*`, `clef.decision.*`) is not this stage's.
