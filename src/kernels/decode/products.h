@@ -172,6 +172,12 @@ std::uint64_t AffineVectorScratch(const format::TensorFormat& format, std::uint6
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
 Status RunVector(const Product& product, Stream stream);
+// Decode-shaped (1 to 16 rows) with block-32 INT8 activation quantization into
+// caller scratch + dp4a (Q1_0 and PQ2_0; F9b-SPEED).
+struct GluProduct;
+std::uint64_t VectorQ8Scratch(std::uint64_t k, std::uint64_t rows);
+Status RunVectorQ8(const Product& product, Stream stream);
+Status RunVectorGluQ8(const GluProduct& product, Stream stream);
 
 enum class MatrixPath : std::uint8_t { kMma, kFma };
 Status RunMatrix(const Product& product, MatrixPath path, Stream stream);

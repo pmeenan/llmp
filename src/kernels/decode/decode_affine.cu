@@ -2352,6 +2352,9 @@ __global__ void __launch_bounds__(256) ConvertInputKernel(const ConvertInputArgs
 
 Status LaunchDequantRows(const DequantRowsArgs& a, Stream stream) {
   if (a.rows == 0 || a.w.k == 0) return {};
+  if (a.decoder == DecoderId::kQ1_0Blocks || a.decoder == DecoderId::kPq2_0Blocks) {
+    return LaunchDequantRowsIq1(a, stream);
+  }
   const std::uint64_t total = static_cast<std::uint64_t>(a.rows) * (a.w.k / kSegment);
   const auto blocks = static_cast<unsigned>(std::min<std::uint64_t>((total + 255U) / 256U, 65535U));
   auto* s = static_cast<cudaStream_t>(stream);

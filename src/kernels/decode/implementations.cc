@@ -116,7 +116,9 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "prepare_fp4_rows",
      "prepared_fp4_gemm",
      "rms_norm_prepare_fp4",
-     "grouped_glu"};
+     "grouped_glu",
+     "vector_q8",
+     "vector_glu_q8"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -603,6 +605,14 @@ bool AcceptsVector(const execution::CapabilityQuery& q) {
   return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
          q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]);
 }
+bool AcceptsVectorQ8(const execution::CapabilityQuery& q) {
+  if (!AcceptsVector(q)) return false;
+  const bool glu = q.op == ir::Fused(ir::FusedKind::kMatMulGlu);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, glu ? 2 : 1);
+  if (!w || !x || w->ne[0] == 0 || x->ne[0] == 0) return true;
+  return w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1;
+}
 // The NVFP4 integer products (nvfp4_w4a8.h, XM8c; Bound::w4a8) where their
 // input encoding is allowed and measured faster (llmp_decode_templates --case
 // nvfp4_w4a8 on the GB10, 8 cold weight copies, Llama 3.3 70B's, Llama 4
@@ -845,6 +855,14 @@ std::string TemplateText(Template t, std::string_view mma) {
     case Template::kVectorGlu:
       return "VectorGluKernel<gate, up, cols 1|2|4|8|16>: VectorKernel's sums of the gate's and "
              "the up's rows, each times its tensor scale, then ir::GluKind's GLU in F32";
+    case Template::kVectorQ8:
+      return "QuantizeQ8_1Kernel + VectorQ8Kernel<cols 1|2|4|8|16>: block-32 INT8 activation "
+             "quantization into caller-owned scratch with multi-output dp4a over Q1_0 / PQ2_0 "
+             "weights, scaled and summed in F32, row-invariant";
+    case Template::kVectorGluQ8:
+      return "QuantizeQ8_1Kernel + VectorGluQ8Kernel<cols 1|2|4|8|16>: fused gate+up "
+             "VectorQ8Kernel sharing one quantized INT8 activation scratch buffer, then "
+             "ir::GluKind's GLU in F32, row-invariant";
     case Template::kMatrix:
       return std::format(
           "TileKernel<D, 16|64 rows, mma>: 64 outputs by 16 or 64 rows a block of 128 threads, "
@@ -1019,6 +1037,7 @@ Declared Declare(const Bound& b) {
   }
   switch (b.tmpl) {
     case Template::kVector:
+    case Template::kVectorQ8:
     case Template::kVectorI16:
     case Template::kMatrix:
     case Template::kMatrixFma:
@@ -1073,6 +1092,7 @@ Declared Declare(const Bound& b) {
       d.rule_count = 3;
       break;
     case Template::kVectorGlu:
+    case Template::kVectorGluQ8:
       d.rules = {WeightRule(0, b.gate), WeightRule(1, b.up), DenseRule(2, kF32)};
       d.rule_count = 3;
       if (b.gate != b.up) {
@@ -1113,10 +1133,11 @@ const std::vector<Declared>& Table() {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
-        // Q35PF: GGML's block_nvfp4 too (declared; AcceptsDequantGemm gates it off);
+        // Q35PF: GGML's block_nvfp4 too; F9b-SPEED: Q1_0 and PQ2_0 (BF16);
         // other decoders keep their own prefill products until screened.
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
-            id != DecoderId::kAffinePermuted && id != DecoderId::kNvfp4GgmlBlocks)
+            id != DecoderId::kAffinePermuted && id != DecoderId::kNvfp4GgmlBlocks &&
+            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
         if ((static_cast<Template>(j) == Template::kFp8Gemm ||
              static_cast<Template>(j) == Template::kFp8GluGemm ||
@@ -1143,6 +1164,10 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kPrepareI16 ||
              static_cast<Template>(j) == Template::kPreparedI16Product) &&
             id != DecoderId::kQ8_0Blocks)
+          continue;
+        if ((static_cast<Template>(j) == Template::kVectorQ8 ||
+             static_cast<Template>(j) == Template::kVectorGluQ8) &&
+            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
         // An affine vector's tensor-core form by rows (DevThresh), and a
@@ -1186,6 +1211,12 @@ Implementation Declaration(const Declared& d) {
       c.accepts = &AcceptsVector;
       c.priority = 3;
       if (d.bound.gate == DecoderId::kQ8_0Blocks) c.priority_for = &Q8VectorPriority;
+      break;
+    case Template::kVectorQ8:
+      c.op = ir::Primitive(ir::Op::kMatMul);
+      c.shape.max_rows = kMaxVectorRows;
+      c.accepts = &AcceptsVectorQ8;
+      c.priority = 4;
       break;
     case Template::kVectorI16:
       c.op = ir::Primitive(ir::Op::kMatMul);
@@ -1375,6 +1406,14 @@ Implementation Declaration(const Declared& d) {
       c.fusion_needs_measurement = DecoderEncoding(d.bound.gate) != Encoding::kAffine;
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVector;
+      operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
+      break;
+    case Template::kVectorGluQ8:
+      c.op = ir::Fused(ir::FusedKind::kMatMulGlu);
+      c.fusion_needs_measurement = false;
+      c.shape.max_rows = kMaxVectorRows;
+      c.accepts = &AcceptsVectorQ8;
+      c.priority = 4;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
       break;
     case Template::kGrouped:

@@ -48,6 +48,8 @@ enum class Template : std::uint8_t {
   kPreparedFp4Gemm,    // kFp4Gemm's GEMM over prepared rows (NV4P)
   kRmsNormPrepareFp4,  // rms_norm_mul + prepare_fp4_rows in one launch (Q27-NV4-BF16)
   kGroupedGlu,  // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
+  kVectorQ8,    // decode-shaped (rows <= 16): block-32 INT8 dp4a over Q1_0 / PQ2_0 weights (F9b-SPEED)
+  kVectorGluQ8, // fused GLU form of kVectorQ8 (F9b-SPEED)
   kCount
 };
 
@@ -252,8 +254,9 @@ Status LaunchGatherPairs(const GatherPairsArgs& args, Stream stream);
 // The prefill dequant GEMM path (F11-2a, kDequantGemm): rows [first, first +
 // rows) of a weight (its decoder's values, in stored column order) decoded to
 // `out`, K values a row, as F16 (f16) or BF16, each one rounding of the
-// decoder's F32 value: AffineSplit (affine weights, F11-2a) or
-// Nvfp4GgmlBlocks (GGML's block_nvfp4, BF16 only; Q35PF).
+// decoder's F32 value: AffineSplit (affine weights, F11-2a),
+// Nvfp4GgmlBlocks (GGML's block_nvfp4, BF16 only; Q35PF), or
+// Q1_0Blocks / Pq2_0Blocks (BF16 in RunDequantGemm, F16/BF16 in LaunchDequantRowsIq1; F9b-SPEED).
 struct DequantRowsArgs {
   DecoderId decoder = DecoderId::kAffineSplit;
   Operand w;
@@ -263,6 +266,7 @@ struct DequantRowsArgs {
   bool f16 = false;
 };
 Status LaunchDequantRows(const DequantRowsArgs& args, Stream stream);
+Status LaunchDequantRowsIq1(const DequantRowsArgs& args, Stream stream);
 
 // The input's rows rounded to the same element: out[t, i] = x[t, order[i]]
 // (x[t, i] without an order; 0 where order[i] >= k), row t at out + t * k.

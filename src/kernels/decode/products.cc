@@ -423,6 +423,103 @@ Status RunVector(const Product& p, Stream stream) {
   return LauncherFor(id, Template::kVector)(a, stream);
 }
 
+std::uint64_t VectorQ8Scratch(std::uint64_t k, std::uint64_t rows) {
+  if (k == 0 || (k % 32U) != 0U || rows == 0) return 0;
+  const std::uint64_t qs = ((rows * k) + 255U) / 256U * 256U;
+  const std::uint64_t d8 = ((rows * (k / 32U) * 4U) + 255U) / 256U * 256U;
+  return qs + d8 + d8;
+}
+
+Status RunVectorQ8(const Product& p, Stream stream) {
+  const auto op = OperandOf(p.weight);
+  if (!op) return std::unexpected(op.error());
+  const DecoderId id = *DecoderOf(p.weight.format);
+  if (id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
+    return Refused("vector_q8: Q1_0 or PQ2_0 weights only");
+  if (p.rows == 0 || p.rows > kMaxVectorRows || p.outputs == 0 || p.first > op->rows ||
+      p.outputs > op->rows - p.first) {
+    return Refused(std::format("vector_q8: rows {} (1 to 16), outputs [{}, {}) of {}", p.rows,
+                               p.first, p.first + p.outputs, op->rows));
+  }
+  if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
+    return ok;
+  }
+  const std::uint64_t need = VectorQ8Scratch(op->k, p.rows);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
+                             p.rows * p.y_stride * 4);
+      !ok) {
+    return ok;
+  }
+  Args a;
+  a.w = *op;
+  a.first = static_cast<std::uint32_t>(p.first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.rows = static_cast<std::uint32_t>(p.rows);
+  a.x = p.x;
+  a.x_stride = p.x_stride;
+  a.y = p.y;
+  a.y_stride = p.y_stride;
+  a.prepared = p.scratch;
+  a.prepared_bytes = p.scratch_bytes;
+  return LauncherFor(id, Template::kVectorQ8)(a, stream);
+}
+
+Status RunVectorGluQ8(const GluProduct& p, Stream stream) {
+  const auto gate = OperandOf(p.gate);
+  if (!gate) return std::unexpected("gate: " + gate.error());
+  const auto up = OperandOf(p.up);
+  if (!up) return std::unexpected("up: " + up.error());
+  if (gate->k != up->k) {
+    return Refused(std::format("vector_glu_q8: gate's K {} and up's {} differ", gate->k, up->k));
+  }
+  const DecoderId g = *DecoderOf(p.gate.format);
+  const DecoderId u = *DecoderOf(p.up.format);
+  if (g != u || (g != DecoderId::kQ1_0Blocks && g != DecoderId::kPq2_0Blocks)) {
+    return Refused("vector_glu_q8: matching Q1_0 or PQ2_0 weights only");
+  }
+  if (p.rows == 0 || p.rows > kMaxVectorRows || p.outputs == 0 || p.gate_first > gate->rows ||
+      p.outputs > gate->rows - p.gate_first || p.up_first > up->rows ||
+      p.outputs > up->rows - p.up_first) {
+    return Refused(
+        std::format("vector_glu_q8: rows {} (1 to 16), outputs {} from gate row {} of {} "
+                    "and up row {} of {}",
+                    p.rows, p.outputs, p.gate_first, gate->rows, p.up_first, up->rows));
+  }
+  if (static_cast<std::uint8_t>(p.glu.kind) >
+      static_cast<std::uint8_t>(ir::GluKind::kSwiGluClamp)) {
+    return Refused("vector_glu_q8: unknown GLU");
+  }
+  if (p.glu.swapped) {
+    return Refused("vector_glu_q8: a swapped GLU is the caller's");
+  }
+  if (auto ok = CheckRows(p.x, p.rows, p.x_stride, gate->k, p.y, p.y_stride, p.outputs); !ok) {
+    return ok;
+  }
+  const std::uint64_t need = VectorQ8Scratch(gate->k, p.rows);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
+                             p.rows * p.y_stride * 4);
+      !ok) {
+    return ok;
+  }
+  Args a;
+  a.w = *gate;
+  a.w2 = *up;
+  a.first = static_cast<std::uint32_t>(p.gate_first);
+  a.first2 = static_cast<std::uint32_t>(p.up_first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.rows = static_cast<std::uint32_t>(p.rows);
+  a.x = p.x;
+  a.x2 = p.x;
+  a.x_stride = p.x_stride;
+  a.y = p.y;
+  a.y_stride = p.y_stride;
+  a.glu = static_cast<std::uint8_t>(p.glu.kind);
+  a.limit = p.glu.limit;
+  a.prepared = p.scratch;
+  a.prepared_bytes = p.scratch_bytes;
+  return LauncherFor(g, Template::kVectorGluQ8)(a, stream);
+}
+
 Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   const auto op = OperandOf(p.weight);
   if (!op) {
@@ -484,8 +581,9 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   if (!op) return std::unexpected(op.error());
   const DecoderId id = *DecoderOf(p.weight.format);
   if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
-      id != DecoderId::kNvfp4GgmlBlocks)
-    return Refused("dequant gemm: affine or GGML NVFP4 weights only");
+      id != DecoderId::kNvfp4GgmlBlocks && id != DecoderId::kQ1_0Blocks &&
+      id != DecoderId::kPq2_0Blocks)
+    return Refused("dequant gemm: affine, GGML NVFP4, Q1_0 or PQ2_0 weights only");
   // The GEMM's output is the plain sum: no per-row tensor scale to apply.
   if (op->tensor_scale != nullptr) return Refused("dequant gemm: a tensor-scaled weight");
   if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.first > op->rows ||
@@ -576,17 +674,20 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
         !ok)
       return ok;
   }
+  const DecoderId dequant_id =
+      (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kQ1_0Blocks ||
+       id == DecoderId::kPq2_0Blocks)
+          ? id
+          : DecoderId::kAffineSplit;
   for (std::uint64_t j = 0; j < p.outputs; j += slice) {
     const std::uint64_t n = std::min(slice, p.outputs - j);
-    if (auto ok = LaunchDequantRows(
-            {.decoder = id == DecoderId::kNvfp4GgmlBlocks ? DecoderId::kNvfp4GgmlBlocks
-                                                          : DecoderId::kAffineSplit,
-             .w = *op,
-             .first = static_cast<std::uint32_t>(p.first + j),
-             .rows = static_cast<std::uint32_t>(n),
-             .out = w,
-             .f16 = f16},
-            stream);
+    if (auto ok = LaunchDequantRows({.decoder = dequant_id,
+                                     .w = *op,
+                                     .first = static_cast<std::uint32_t>(p.first + j),
+                                     .rows = static_cast<std::uint32_t>(n),
+                                     .out = w,
+                                     .f16 = f16},
+                                    stream);
         !ok)
       return ok;
     if (auto ok = LaunchGemm({.blas = blas,

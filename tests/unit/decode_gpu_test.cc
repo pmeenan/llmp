@@ -1034,10 +1034,13 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
     std::uint64_t k, n, first, outputs, rows;
   };
   for (const DecoderId id :
-       {DecoderId::kAffineSplit, DecoderId::kAffinePermuted, DecoderId::kNvfp4GgmlBlocks}) {
+       {DecoderId::kAffineSplit, DecoderId::kAffinePermuted, DecoderId::kNvfp4GgmlBlocks,
+        DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
     const bool ggml = id == DecoderId::kNvfp4GgmlBlocks;  // Q35PF: BF16 only, no tensor scale
+    // F9b-SPEED: Q1_0 / PQ2_0 have no tensor scale and f16_activations is affine-only (BF16 only).
+    const bool iq1 = id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks;
     for (const bool f16 : {false, true}) {
-      if (ggml && f16) continue;
+      if ((ggml || iq1) && f16) continue;
       for (const Case c :
            {Case{KFor(id), kN, kFirst, kOutputs, 17}, Case{KFor(id), kN, 0, kN, 64},
             Case{KFor(id), kN, 3, kN - 3, 200}, Case{4096, 8192 + 192, 64, 8192 + 100, 3}}) {
@@ -1045,7 +1048,7 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
             std::format("{} {} k {} n {} [{}, +{}) rows {}", decode::DecoderName(id),
                         f16 ? "f16" : "bf16", c.k, c.n, c.first, c.outputs, c.rows);
         SCOPED_TRACE(what);
-        HostWeight host = MakeWeight(id, c.k, c.n, 1, rng_, !ggml, 2, 128, 128, true);
+        HostWeight host = MakeWeight(id, c.k, c.n, 1, rng_, !ggml && !iq1, 2, 128, 128, true);
         host.format.params.f16_activations = f16;
         const auto w = Upload(host);
         if (ggml && c.rows == 17) {
@@ -1098,7 +1101,8 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
         ASSERT_TRUE(ran.has_value()) << ran.error();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const std::vector<float> got = y.Get<float>();
-        const double tolerance = Tolerance(ggml ? id : DecoderId::kAffineSplit, true, c.k);
+        const double tolerance =
+            Tolerance(ggml ? id : DecoderId::kAffineSplit, true, c.k);
         const std::uint64_t slice = decode::DequantGemmSlice(c.k, c.outputs);
         for (std::uint64_t t = 0; t < c.rows; ++t) {
           for (std::uint64_t j = 0; j < c.outputs; ++j) {
@@ -2826,8 +2830,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // Q35FUSE: the fused grouped GLU, declared for affine split only (+1).
   // FP8-PREFILL: fused rms_norm + FP8 row prepare adds +1 when FP8 is available (6 total).
   // Q27-NV4-BF16: fused rms_norm + FP4 row prepare adds +1 when FP4 is available (6 total).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 + 1 - no_mma + grouped_rows +
-                                 (decode::fp8::Available() ? 6 : 0) +
+  // F9b-SPEED: Q1_0 and PQ2_0 prefill dequant GEMMs (+2 -> 5) and Q8 dp4a decode (+4).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 5 + 4 + 8 + 1 + 4 - no_mma +
+                                 grouped_rows + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
@@ -2895,7 +2900,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     }
     if (bound->tmpl == decode::Template::kDequantGemm) {
       EXPECT_TRUE(decode::DecoderEncoding(bound->gate) == format::Encoding::kAffine ||
-                  bound->gate == decode::DecoderId::kNvfp4GgmlBlocks);
+                  bound->gate == decode::DecoderId::kNvfp4GgmlBlocks ||
+                  bound->gate == decode::DecoderId::kQ1_0Blocks ||
+                  bound->gate == decode::DecoderId::kPq2_0Blocks);
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
       EXPECT_FALSE(impl.capability->row_invariant);
     }
@@ -5162,6 +5169,117 @@ TEST_F(DecodeGpuTest, Fp8GemmMatchesTheDeclaredW8A8Product) {
       }
       for (std::uint64_t j = c.outputs; j < y_stride; ++j)
         ASSERT_TRUE(std::isnan(got[(t * y_stride) + j])) << "wrote past the outputs";
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) {
+  struct ShapeCase {
+    std::uint64_t k;
+    std::uint64_t n;
+    std::uint64_t first;
+    std::uint64_t outputs;
+    std::vector<std::uint64_t> rows_list;
+  };
+  const std::vector<ShapeCase> cases = {
+      {.k = 256, .n = kN, .first = kFirst, .outputs = kOutputs, .rows_list = {1, 2, 3, 4, 5, 8, 9, 16}},
+      {.k = 1280, .n = kN, .first = kFirst, .outputs = kOutputs, .rows_list = {1, 2, 3, 4, 8, 16}},
+      // Exercise outputs > 128 and > 2048 so multi-output production instantiations execute.
+      {.k = 256, .n = 2100, .first = 16, .outputs = 2060, .rows_list = {1, 3, 5, 9}},
+  };
+  for (const DecoderId id : {DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
+    for (const auto& sc : cases) {
+      SCOPED_TRACE(std::format("{} K{} N{} out{}", decode::DecoderName(id), sc.k, sc.n, sc.outputs));
+      const auto w = Upload(MakeWeight(id, sc.k, sc.n, 1, rng_));
+      const auto up = Upload(MakeWeight(id, sc.k, sc.n, 1, rng_));
+      const Inputs x16 = MakeInputs(16, sc.k, rng_);
+      std::vector<float> row0_vec;
+      std::vector<float> row0_glu;
+      for (const std::uint64_t rows : sc.rows_list) {
+        const Buffer y(rows * sc.outputs * sizeof(float));
+        const std::uint64_t scratch_bytes = decode::VectorQ8Scratch(sc.k, rows);
+        const Buffer scratch(scratch_bytes);
+        const auto ok = decode::RunVectorQ8({.weight = w->weight(),
+                                             .first = sc.first,
+                                             .outputs = sc.outputs,
+                                             .x = x16.device->as<float>(),
+                                             .rows = rows,
+                                             .x_stride = x16.stride,
+                                             .y = y.as<float>(),
+                                             .y_stride = sc.outputs,
+                                             .scratch = scratch.as<void>(),
+                                             .scratch_bytes = scratch_bytes},
+                                            nullptr);
+        ASSERT_TRUE(ok.has_value()) << ok.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = y.Get<float>();
+        if (rows == 1) {
+          row0_vec.assign(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
+        } else {
+          for (std::uint64_t j = 0; j < sc.outputs; ++j) {
+            EXPECT_EQ(got[j], row0_vec[j]) << "row-invariance vector rows=" << rows << " j=" << j;
+          }
+        }
+        const Buffer yg(rows * sc.outputs * sizeof(float));
+        const auto okg = decode::RunVectorGluQ8({.gate = w->weight(),
+                                                 .gate_first = sc.first,
+                                                 .up = up->weight(),
+                                                 .up_first = sc.first,
+                                                 .outputs = sc.outputs,
+                                                 .glu = {.kind = ir::GluKind::kSwiGlu},
+                                                 .x = x16.device->as<float>(),
+                                                 .rows = rows,
+                                                 .x_stride = x16.stride,
+                                                 .y = yg.as<float>(),
+                                                 .y_stride = sc.outputs,
+                                                 .scratch = scratch.as<void>(),
+                                                 .scratch_bytes = scratch_bytes},
+                                                nullptr);
+        ASSERT_TRUE(okg.has_value()) << okg.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto gotg = yg.Get<float>();
+        if (rows == 1) {
+          row0_glu.assign(gotg.begin(), gotg.begin() + static_cast<std::ptrdiff_t>(sc.outputs));
+        } else {
+          for (std::uint64_t j = 0; j < sc.outputs; ++j) {
+            EXPECT_EQ(gotg[j], row0_glu[j]) << "row-invariance glu rows=" << rows << " j=" << j;
+          }
+        }
+        // Check both vector and fused SwiGLU outputs across all rows against FP64 block-32 INT8.
+        for (std::uint64_t t = 0; t < rows; ++t) {
+          std::vector<double> qx(sc.k);
+          for (std::uint64_t b = 0; b < sc.k / 32; ++b) {
+            float amax = 0.0f;
+            for (std::uint64_t i = 0; i < 32; ++i)
+              amax = std::max(amax, std::abs(x16.row(t)[(b * 32) + i]));
+            const float d8 = amax * (1.0f / 127.0f);
+            const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            for (std::uint64_t i = 0; i < 32; ++i)
+              qx[(b * 32) + i] = std::nearbyint(x16.row(t)[(b * 32) + i] * inv) * d8;
+          }
+          for (std::uint64_t j = 0; j < sc.outputs; ++j) {
+            double want_g = 0, mag_g = 0, want_u = 0, mag_u = 0;
+            const float* gr = w->row(0, sc.first + j);
+            const float* ur = up->row(0, sc.first + j);
+            for (std::uint64_t i = 0; i < sc.k; ++i) {
+              want_g += static_cast<double>(gr[i]) * qx[i];
+              mag_g += std::abs(static_cast<double>(gr[i]) * qx[i]);
+              want_u += static_cast<double>(ur[i]) * qx[i];
+              mag_u += std::abs(static_cast<double>(ur[i]) * qx[i]);
+            }
+            ASSERT_LE(std::abs(static_cast<double>(got[(t * sc.outputs) + j]) - want_g),
+                      (1e-4 * mag_g) + 1e-5);
+            const double silu_g = want_g / (1.0 + std::exp(-want_g));
+            const double want_glu = silu_g * want_u;
+            const double glu_bound =
+                (2e-4 * (mag_g * std::abs(want_u) + std::abs(silu_g) * mag_u + std::abs(want_glu))) +
+                1e-4;
+            ASSERT_LE(std::abs(static_cast<double>(gotg[(t * sc.outputs) + j]) - want_glu),
+                      glu_bound)
+                << "glu accuracy rows=" << rows << " t=" << t << " j=" << j;
+          }
+        }
+      }
     }
   }
 }
