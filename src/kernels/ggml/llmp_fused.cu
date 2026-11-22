@@ -320,7 +320,8 @@ __global__ void MoeGluKernel(const float4* __restrict__ gate, const float4* __re
 // (a product by the weight, the slots added in order). Without weights or
 // a shared gate (null: input-scaled routing, an ungated shared expert)
 // each is 1, an exact product.
-__global__ void MoeCombineKernel(const float4* __restrict__ down,
+template <bool kBf16Down>
+__global__ void MoeCombineKernel(const void* __restrict__ down_raw,
                                  const std::int32_t* __restrict__ ids,
                                  const float* __restrict__ down_scale,
                                  const float* __restrict__ weights,
@@ -337,7 +338,20 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
   float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (int j = 0; j < used; ++j) {
     const float w = weights != nullptr ? weights[(t * used) + j] : 1.0f;
-    const float4 d = down[(((t * used) + j) * width4) + c4];
+    const std::int64_t idx = (((t * used) + j) * width4) + c4;
+    float4 d;
+    if constexpr (kBf16Down) {
+      const uint2 raw = static_cast<const uint2*>(down_raw)[idx];
+      nv_bfloat162 p0;
+      nv_bfloat162 p1;
+      memcpy(&p0, &raw.x, sizeof(p0));
+      memcpy(&p1, &raw.y, sizeof(p1));
+      const float2 f0 = __bfloat1622float2(p0);
+      const float2 f1 = __bfloat1622float2(p1);
+      d = make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+      d = static_cast<const float4*>(down_raw)[idx];
+    }
     float4 e;
     if (down_scale == nullptr) {
       e = make_float4(__fmul_rn(d.x, w), __fmul_rn(d.y, w), __fmul_rn(d.z, w), __fmul_rn(d.w, w));
@@ -2086,15 +2100,27 @@ std::expected<void, KernelFailure> RunMoeCombine(LaunchContext& launch, ggml_ten
     const ggml_tensor* shared = node->src[at++];
     const ggml_tensor* gate = LlmpOpInt(node, 2) == 1 ? nullptr : node->src[at];
     const std::int64_t total4 = ggml_nelements(node) / 4;
-    MoeCombineKernel<<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
-        static_cast<const float4*>(down->data), static_cast<const std::int32_t*>(ids->data),
-        scale != nullptr ? static_cast<const float*>(scale->data) : nullptr,
-        weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
-        static_cast<const float4*>(shared->data),
-        gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
-        static_cast<float4*>(node->data), static_cast<int>(down->ne[0] / 4),
-        static_cast<int>(down->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
-        scale != nullptr ? static_cast<int>(scale->ne[0]) : 0, total4);
+    if (down->type == GGML_TYPE_BF16) {
+      MoeCombineKernel<true><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          down->data, static_cast<const std::int32_t*>(ids->data),
+          scale != nullptr ? static_cast<const float*>(scale->data) : nullptr,
+          weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
+          static_cast<const float4*>(shared->data),
+          gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
+          static_cast<float4*>(node->data), static_cast<int>(down->ne[0] / 4),
+          static_cast<int>(down->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+          scale != nullptr ? static_cast<int>(scale->ne[0]) : 0, total4);
+    } else {
+      MoeCombineKernel<false><<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          down->data, static_cast<const std::int32_t*>(ids->data),
+          scale != nullptr ? static_cast<const float*>(scale->data) : nullptr,
+          weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
+          static_cast<const float4*>(shared->data),
+          gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
+          static_cast<float4*>(node->data), static_cast<int>(down->ne[0] / 4),
+          static_cast<int>(down->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+          scale != nullptr ? static_cast<int>(scale->ne[0]) : 0, total4);
+    }
   });
 }
 

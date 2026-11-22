@@ -75,6 +75,7 @@ inline constexpr std::array kCarryAnchors{ir::Fused(ir::FusedKind::kLayerNormMod
 inline constexpr std::array kFloatEncodings{Encoding::kF32, Encoding::kF16, Encoding::kBF16};
 inline constexpr std::array kPreparedWeightEncodings{Encoding::kMxfp8, Encoding::kNvfp4};
 inline constexpr std::array kNvfp4Encoding{Encoding::kNvfp4};
+inline constexpr std::array kAffineEncoding{Encoding::kAffine};
 // Block-quantized weight encodings whose product consumes a block32 Q8 input.
 // Capability checks retain the individual implementation's narrower limits.
 inline constexpr std::array kBlockWeightEncodings{

@@ -2107,20 +2107,22 @@ std::expected<void, KernelFailure> CheckMoeCombine(const ggml_tensor* node) {
        !Aligned(down_scale, sizeof(float)))) {
     return Rejected("aligned F32 scales [experts]");
   }
-  if (!IsF32(node) || !IsF32(down) || down->ne[3] != 1 || !ExpertIds(ids, used, t) ||
+  const bool bf16_down = down->type == GGML_TYPE_BF16;
+  if (!IsF32(node) || (!bf16_down && !IsF32(down)) || down->ne[3] != 1 ||
+      !ExpertIds(ids, used, t) ||
       (weights != nullptr && (!IsF32(weights) || !Shaped(weights, 1, used, t))) || !IsF32(shared) ||
       !Shaped(shared, width, t, 1) ||
       (shared_gate != nullptr && (!IsF32(shared_gate) || !Shaped(shared_gate, 1, t, 1))) ||
       !Shaped(node, width, t, 1)) {
     return Rejected(
-        "F32 products [width, used, t], ids [used, t], weights [1, used, t], a shared product "
+        "F32/BF16 products [width, used, t], ids [used, t], weights [1, used, t], a shared product "
         "[width, t] and its gate [1, t]");
   }
-  if (width % 4 != 0 || !Aligned(node, 16) || !Aligned(down, 16) || !Aligned(shared, 16) ||
-      (weights != nullptr && !Aligned(weights, sizeof(float))) ||
+  if (width % 4 != 0 || !Aligned(node, 16) || !Aligned(down, bf16_down ? 8 : 16) ||
+      !Aligned(shared, 16) || (weights != nullptr && !Aligned(weights, sizeof(float))) ||
       (shared_gate != nullptr && !Aligned(shared_gate, sizeof(float))) ||
       std::cmp_greater(ggml_nelements(node) / 4, kInt32Max)) {
-    return Rejected("rows of whole float4s, 16-byte aligned, within the kernel's grid");
+    return Rejected("rows of whole float4s, 16-byte aligned (8-byte for BF16 down), within grid");
   }
   if (auto dense = CheckDense(node, {down, shared}, ids); !dense) {
     return dense;

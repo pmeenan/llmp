@@ -397,6 +397,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"rms_norm_prepare_fp8", kNotWired},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
+    {"bf16_moe_down", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
     {"mxfp8_inputs", kElidesNothing},
     {"split_gated_residual_modulate", kElidesNothing},
@@ -7455,6 +7456,67 @@ TEST(PlannerPatternCoverageTest, SharedFp4RequiresMultipleUnwrittenPreparedCandi
   }
 }
 
+TEST(PlannerPatternCoverageTest, Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly) {
+  static constexpr std::array kAffineEnc = {Encoding::kAffine};
+  static constexpr std::array kI32Enc = {Encoding::kI32};
+  static constexpr std::array kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
+  static constexpr std::array kIdRules = {
+      ex::OperandRule{.operand = 0, .encodings = kAffineEnc},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 2, .encodings = kI32Enc},
+  };
+  static constexpr std::array kCombineRules = {
+      ex::OperandRule{.operand = 0, .encodings = kF32OrBf16},
+  };
+  ex::Capability id_cap{.op = ir::Primitive(Op::kMatMulId), .operands = kIdRules};
+  id_cap.accepts = +[](const ex::CapabilityQuery& q) {
+    const auto out = std::ranges::find(q.operands, ex::kOutputOperand, &ex::OperandFormat::operand);
+    return out == q.operands.end() || out->encoding == Encoding::kF32 ||
+           (out->encoding == Encoding::kBF16 && q.rows >= 32);
+  };
+  ex::Capability combine_cap{.op = ir::Fused(FusedKind::kMoeCombine), .operands = kCombineRules};
+  const auto registry = Registry({Fake("t.id", id_cap), Fake("t.combine", combine_cap),
+                                  Fake("t.reduce", Any(ir::Primitive(Op::kExpertReduce))),
+                                  Fake("t.add", Any(ir::Primitive(Op::kAdd)))});
+  struct Shape {
+    std::uint64_t rows = 64;
+    bool down_read_elsewhere = false;
+  };
+  const auto graph = [](Shape g) {
+    ir::Builder b;
+    b.SetOwner(0);
+    format::TensorFormat w_fmt{
+        .encoding = Encoding::kAffine,
+        .params = {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16},
+        .layout = Layout::kSplit,
+        .stacked = 1,
+        .shape = ir::ShapeOf({64, 64, 4})};
+    const auto x = b.Input(ir::Dense(Encoding::kBF16, ir::ShapeOf({64, 2, g.rows})));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, g.rows})));
+    const auto weights = b.Input(F32({2, g.rows}));
+    const auto shared = b.Input(F32({64, g.rows}));
+    const auto down = b.MatMulId(b.Weight(w_fmt, W(0)), x, ids);
+    const auto reduce = b.ExpertReduce(down, weights, ids, {});
+    b.Output(b.Add(reduce, shared));
+    if (g.down_read_elsewhere) b.Output(down);
+    return Finish(b);
+  };
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kBf16ProductInputAndResult};
+  const auto planned = PlanOf(graph({}), registry, candidate);
+  EXPECT_EQ(std::ranges::count(Patterns(planned), "bf16_moe_down"), 1);
+  // Refusals: missing numerical authority, too few rows, or observable down product.
+  EXPECT_EQ(std::ranges::count(Patterns(PlanOf(graph({}), registry, Policy{})), "bf16_moe_down"),
+            0);
+  EXPECT_EQ(std::ranges::count(Patterns(PlanOf(graph({.rows = 4}), registry, candidate)),
+                               "bf16_moe_down"),
+            0);
+  EXPECT_EQ(std::ranges::count(
+                Patterns(PlanOf(graph({.down_read_elsewhere = true}), registry, candidate)),
+                "bf16_moe_down"),
+            0);
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;
@@ -7569,6 +7631,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.DefaultPreparationRequiresIncumbentFactsAndConstrainsFinalCompetitors"},
       {"bf16_rows", "PlannerPatternCoverageTest.Bf16RowsRequireOnlyPermittedConsumers",
        "PlannerPatternCoverageTest.Bf16RowsRequireOnlyPermittedConsumers"},
+      {"bf16_moe_down",
+       "PlannerPatternCoverageTest.Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly",
+       "PlannerPatternCoverageTest.Bf16MoeDownRequiresQualifiedAuthorityAndCombineOnly"},
       {"grouped_vecq", "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification",
        "PlannerPatternTest.GroupedVecQRequiresTheActualProductQualification"},
       {"vecq_inputs",

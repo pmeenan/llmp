@@ -52,6 +52,9 @@ struct Geometry {
   // fused.mul_mat_id_glu's input (Q35FUSE): x [W, T], one row a token (a
   // MatMulId's is [W, lanes, T]).
   bool flat_x = false;
+  // Q35-MLX-PF3: BF16 input/output rows for AffineGroupedPipeKernel.
+  bool x_bf16 = false;
+  bool y_bf16 = false;
 };
 // One product's geometry: w [W, N, E], x [W, lanes, T] (flat_x: [W, T]),
 // ids [U, T], y [N, U, T].
@@ -70,11 +73,16 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
     x.desc.nb[2] = x.desc.nb[1];
   }
   const auto& f = w.desc.format;
-  if (!w.expert_weight || !w.expert_weight->expert_array || !DecoderOf(f) || !format::Validate(f) ||
+  const auto dec = DecoderOf(f);
+  const bool x_bf16 =
+      x.desc.format.encoding == format::Encoding::kBF16 && dec == DecoderId::kAffineSplit;
+  const bool y_bf16 =
+      y.desc.format.encoding == format::Encoding::kBF16 && dec == DecoderId::kAffineSplit;
+  if (!w.expert_weight || !w.expert_weight->expert_array || !dec || !format::Validate(f) ||
       w.desc.ne(3) != 1 || x.desc.ne(0) != f.shape.ne[0] ||
-      y.desc.format.encoding != format::Encoding::kF32 ||
+      (!y_bf16 && y.desc.format.encoding != format::Encoding::kF32) ||
       y.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(y.desc) ||
-      x.desc.format.encoding != format::Encoding::kF32 ||
+      (!x_bf16 && x.desc.format.encoding != format::Encoding::kF32) ||
       x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
       ids.desc.format.encoding != format::Encoding::kI32 ||
       ids.desc.format.layout != format::Layout::kDense || ids.desc.nb[0] != sizeof(std::int32_t) ||
@@ -87,7 +95,7 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
       x.desc.ne(2) != ids.desc.ne(1) || !x.parts.empty() || !ids.parts.empty() ||
       !y.parts.empty() || w.parts.size() > format::PartList::kMax ||
       !GroupedRouteBound({f.shape.ne[2], ids.desc.ne(0), ids.desc.ne(1), x.desc.ne(1)}))
-    return Reject("grouped input lacks exact expert, original slot or F32 geometry");
+    return Reject("grouped input lacks exact expert, original slot or F32/BF16 geometry");
   auto one = f;
   one.shape.rank = 2;
   one.shape.ne[2] = 1;
@@ -109,7 +117,9 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
              .used = ids.desc.ne(0),
              .tokens = ids.desc.ne(1),
              .lanes = x.desc.ne(1),
-             .flat_x = flat_x};
+             .flat_x = flat_x,
+             .x_bf16 = x_bf16,
+             .y_bf16 = y_bf16};
   if (!g.ids) return Reject("missing grouped IDs descriptor");
   const auto ids_facts = g.ids.facts();
   for (std::size_t d = 0; d != g.ids_nb.size(); ++d) {
@@ -119,8 +129,8 @@ std::expected<Geometry, Failure> ShapeOf(const SelectedOperand& w, const Selecte
   if (__builtin_mul_overflow(g.tokens - 1, g.ids_nb[1], &g.ids_bytes) ||
       __builtin_add_overflow(g.ids_bytes, g.used * sizeof(std::int32_t), &g.ids_bytes))
     return Reject("grouped IDs source extent overflow");
-  g.x_bytes = 4;
-  g.y_bytes = 4;
+  g.x_bytes = x_bf16 ? 2 : 4;
+  g.y_bytes = y_bf16 ? 2 : 4;
   for (auto dimension : {f.shape.ne[0], g.tokens, g.lanes})
     if (__builtin_mul_overflow(g.x_bytes, dimension, &g.x_bytes))
       return Reject("grouped input extent overflow");
@@ -188,7 +198,9 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
     return Reject("grouped IDs source extent changed");
   if (ids.type != StorageType::kI32 || ids.ne[0] != static_cast<std::int64_t>(g.used) ||
       ids.ne[1] != static_cast<std::int64_t>(g.tokens) || ids.ne[2] != 1 || ids.ne[3] != 1 ||
-      x.type != StorageType::kF32 || y.type != StorageType::kF32 ||
+      x.type != (g.x_bf16 ? StorageType::kBF16 : StorageType::kF32) ||
+      y.type != (g.y_bf16 ? StorageType::kBF16 : StorageType::kF32) ||
+      (g.x_bf16 && (AddressOf(x) % 16) != 0) ||
       x.ne[0] != static_cast<std::int64_t>(g.format.shape.ne[0]) ||
       x.ne[1] != static_cast<std::int64_t>(g.flat_x ? g.tokens : g.lanes) ||
       x.ne[2] != static_cast<std::int64_t>(g.flat_x ? 1 : g.tokens) || x.ne[3] != 1 ||
@@ -266,10 +278,12 @@ class BoundCall final : public BoundSelectedCall {
          .pair_rows = reinterpret_cast<const std::int32_t*>(g.lanes == 1 ? b.tokens : b.slots),
          .pair_out = reinterpret_cast<const std::int32_t*>(b.slots),
          .pairs = g.tokens * g.used,
-         .x = static_cast<const float*>(DataOf(g.x)),
+         .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
+         .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
          .x_rows = g.tokens * g.lanes,
          .x_stride = g.format.shape.ne[0],
-         .y = static_cast<float*>(DataOf(g.y)),
+         .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
+         .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
          .y_rows = g.tokens * g.used,
          .y_stride = g.format.shape.ne[1],
          .rows_hint = g.tokens,
@@ -516,26 +530,29 @@ class ResidentBoundCall final : public BoundSelectedCall {
     auto one = g.format;
     one.shape.rank = 2;
     one.shape.ne[2] = 1;
-    const auto result = RunGrouped({.format = one,
-                                    .experts = route_.descriptors,
-                                    .experts_count = route_.groups,
-                                    .first = 0,
-                                    .outputs = g.format.shape.ne[1],
-                                    .offsets = route_.offsets,
-                                    .pair_rows = route_.pair_rows,
-                                    .pair_out = route_.pair_out,
-                                    .pairs = g.tokens * g.used,
-                                    .x = static_cast<const float*>(DataOf(g.x)),
-                                    .x_rows = g.tokens * g.lanes,
-                                    .x_stride = g.format.shape.ne[0],
-                                    .y = static_cast<float*>(DataOf(g.y)),
-                                    .y_rows = g.tokens * g.used,
-                                    .y_stride = g.format.shape.ne[1],
-                                    .rows_hint = g.tokens,
-                                    .by_rows = g.by_rows,
-                                    .scratch = gather_,
-                                    .scratch_bytes = gather_bytes_},
-                                   stream.handle);
+    const auto result =
+        RunGrouped({.format = one,
+                    .experts = route_.descriptors,
+                    .experts_count = route_.groups,
+                    .first = 0,
+                    .outputs = g.format.shape.ne[1],
+                    .offsets = route_.offsets,
+                    .pair_rows = route_.pair_rows,
+                    .pair_out = route_.pair_out,
+                    .pairs = g.tokens * g.used,
+                    .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
+                    .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
+                    .x_rows = g.tokens * g.lanes,
+                    .x_stride = g.format.shape.ne[0],
+                    .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
+                    .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
+                    .y_rows = g.tokens * g.used,
+                    .y_stride = g.format.shape.ne[1],
+                    .rows_hint = g.tokens,
+                    .by_rows = g.by_rows,
+                    .scratch = gather_,
+                    .scratch_bytes = gather_bytes_},
+                   stream.handle);
     if (!result) return fail(result.error());
     return {};
   }
@@ -591,7 +608,8 @@ class ResidentCall final : public SelectedCall {
         .offsets = reinterpret_cast<std::int32_t*>(workspace.base + scratch.offsets),
         .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + scratch.rows),
         .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + scratch.out),
-        .y = static_cast<float*>(DataOf(g.y)),
+        .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
+        .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
         .y_stride = g.format.shape.ne[1],
         .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1])};
     if (g.lanes != 1 && g.lanes != g.used)
@@ -639,26 +657,29 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
     auto one = g.format;
     one.shape.rank = 2;
     one.shape.ne[2] = 1;
-    const auto result = RunGroupedGlu({.format = one,
-                                       .experts = route_.descriptors,
-                                       .experts_count = route_.groups,
-                                       .first = 0,
-                                       .outputs = g.format.shape.ne[1],
-                                       .offsets = route_.offsets,
-                                       .pair_rows = route_.pair_rows,
-                                       .pair_out = route_.pair_out,
-                                       .pairs = g.tokens * g.used,
-                                       .x = static_cast<const float*>(DataOf(g.x)),
-                                       .x_rows = g.tokens * g.lanes,
-                                       .x_stride = g.format.shape.ne[0],
-                                       .y = static_cast<float*>(DataOf(g.y)),
-                                       .y_rows = g.tokens * g.used,
-                                       .y_stride = g.format.shape.ne[1],
-                                       .rows_hint = g.tokens,
-                                       .up_experts = up_,
-                                       .up_format = one,
-                                       .glu = geometry_.glu},
-                                      stream.handle);
+    const auto result =
+        RunGroupedGlu({.format = one,
+                       .experts = route_.descriptors,
+                       .experts_count = route_.groups,
+                       .first = 0,
+                       .outputs = g.format.shape.ne[1],
+                       .offsets = route_.offsets,
+                       .pair_rows = route_.pair_rows,
+                       .pair_out = route_.pair_out,
+                       .pairs = g.tokens * g.used,
+                       .x = g.x_bf16 ? nullptr : static_cast<const float*>(DataOf(g.x)),
+                       .x_bf16 = g.x_bf16 ? DataOf(g.x) : nullptr,
+                       .x_rows = g.tokens * g.lanes,
+                       .x_stride = g.format.shape.ne[0],
+                       .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
+                       .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
+                       .y_rows = g.tokens * g.used,
+                       .y_stride = g.format.shape.ne[1],
+                       .rows_hint = g.tokens,
+                       .up_experts = up_,
+                       .up_format = one,
+                       .glu = geometry_.glu},
+                      stream.handle);
     if (!result) return fail(result.error());
     return {};
   }
@@ -719,7 +740,8 @@ class ResidentGluCall final : public SelectedCall {
         .offsets = reinterpret_cast<std::int32_t*>(workspace.base + scratch.offsets),
         .pair_rows = reinterpret_cast<std::int32_t*>(workspace.base + scratch.rows),
         .pair_out = reinterpret_cast<std::int32_t*>(workspace.base + scratch.out),
-        .y = static_cast<float*>(DataOf(g.y)),
+        .y = g.y_bf16 ? nullptr : static_cast<float*>(DataOf(g.y)),
+        .y_bf16 = g.y_bf16 ? DataOf(g.y) : nullptr,
         .y_stride = g.format.shape.ne[1],
         .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1]),
         .second_descriptors = up,
@@ -730,8 +752,8 @@ class ResidentGluCall final : public SelectedCall {
         .second_biases_pitch = u->biases,
         .second_input_order_pitch = u->input_order};
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
-    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
-                                                  geometry_, route, up);
+    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch), geometry_,
+                                                  route, up);
   }
 
  private:
@@ -755,9 +777,8 @@ std::expected<GluGeometry, Failure> GluShape(const ir::Node& n,
   if (!up) return std::unexpected(up.error());
   if (!(gate->format == up->format) || DecoderOf(gate->format) == DecoderId::kAffinePermuted)
     return Reject("grouped GLU gate and up differ in format, or are act-order");
-  return GluGeometry{.gate = std::move(*gate),
-                     .up = std::move(*up),
-                     .glu = static_cast<std::uint8_t>(p.glu.kind)};
+  return GluGeometry{
+      .gate = std::move(*gate), .up = std::move(*up), .glu = static_cast<std::uint8_t>(p.glu.kind)};
 }
 class ResidentSource final : public SelectedSource {
  public:
@@ -830,7 +851,8 @@ std::vector<execution::Implementation> GroupedImplementations(
   std::vector<execution::Implementation> matched;
   for (const auto& impl : decode::Implementations()) {
     const auto bound = decode::Bind(impl);
-    if (bound && (bound->tmpl == Template::kGrouped || (glu && bound->tmpl == Template::kGroupedGlu)) &&
+    if (bound &&
+        (bound->tmpl == Template::kGrouped || (glu && bound->tmpl == Template::kGroupedGlu)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding))
       matched.push_back(impl);
   }

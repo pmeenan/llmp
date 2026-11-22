@@ -3863,6 +3863,51 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
   const std::array<TensorId, 4> s = {gn.src[0], un.src[0], x, gn.src[2]};
   const auto sd = Descs(c, s);
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  // Q35-MLX-PF3: if the GLU's only reader is a MatMulId (down) whose incumbent
+  // arithmetic rounds its input to BF16 and both sides accept BF16, emit BF16
+  // directly (bit-identical, halves intermediate [F, U, T] traffic).
+  if (const auto down_opt = OnlyOf(c, outs[0], Op::kMatMulId); down_opt) {
+    const ir::Node& dn = c.node(*down_opt);
+    if (dn.src[1] == outs[0] &&
+        c.view().IncumbentArithmetic(c.graph(), dn) == ir::ProductArithmetic::kBf16F32) {
+      ir::TensorDesc y_bf16 = c.tensor(outs[0]);
+      y_bf16.format.encoding = Encoding::kBF16;
+      y_bf16.nb = ir::NaturalStrides(y_bf16.format);
+      y_bf16.view_of = {};
+      y_bf16.view_offset = 0;
+      const std::array<const ir::TensorDesc*, 1> o_bf16 = {&y_bf16};
+      const std::array<const ir::TensorDesc*, 3> d_sd = {&c.tensor(dn.src[0]), &y_bf16,
+                                                         &c.tensor(dn.src[2])};
+      const std::array<const ir::TensorDesc*, 1> d_o = {&c.tensor(dn.out[0])};
+      if (Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o_bf16, ir::ToBytes(params)) &&
+          Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
+        Building bd(c);
+        const std::array<TensorId, 1> d_outs = {dn.out[0]};
+        if (bd.Add({pg, pu, anchor, reshape, *down_opt}) && bd.Closed(d_outs)) {
+          const NodeId down_id = *down_opt;
+          auto emit_bf16 = [anchor, down_id, s, params, y_bf16](RewriteContext& r, int id) {
+            const ir::Graph& g = r.original();
+            ir::Builder& bl = r.builder();
+            if (id == 0) {
+              ContextOf(r, g.node(anchor));
+              const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]),
+                                                   r.Map(s[3])};
+              const std::array<ir::TensorDesc, 1> req = {y_bf16};
+              r.local().assign(
+                  1, bl.Emit(ir::Fused(FusedKind::kMatMulIdGlu), ir::ToBytes(params), src, req)[0]);
+              return;
+            }
+            const ir::Node& q = g.node(down_id);
+            ContextOf(r, q);
+            const std::array<TensorId, 3> dsrc = {r.Map(q.src[0]), r.local()[0], r.Map(q.src[2])};
+            const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+            r.Set(q.out[0], bl.Emit(q.key, q.params, dsrc, req)[0]);
+          };
+          return bd.Finish({{anchor, 0}, {down_id, 1}}, std::move(emit_bf16));
+        }
+      }
+    }
+  }
   if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) return std::nullopt;
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
@@ -3943,10 +3988,18 @@ std::optional<Match> HcFoldInputsMatch(const MatchContext& c, NodeId anchor) {
 // A step's outputs (a head) and a fold's reader are separate contracts.
 std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& p = c.node(anchor);
-  if (p.key != Prim(Op::kMatMul) || c.taken(anchor)) {
+  if (c.taken(anchor)) {
     return std::nullopt;
   }
-  const TensorId x = p.src[1];
+  const auto input_of = [](const ir::Node& q) -> TensorId {
+    if (q.key == Prim(Op::kMatMul)) return q.src[1];
+    if (q.key == ir::Fused(FusedKind::kMatMulIdGlu)) return q.src[2];
+    return {};
+  };
+  const TensorId x = input_of(p);
+  if (!x.valid()) {
+    return std::nullopt;
+  }
   const ir::TensorDesc& xd = c.tensor(x);
   if (xd.format.encoding != Encoding::kF32 || xd.ne(2) != 1 || xd.ne(3) != 1) {
     return std::nullopt;
@@ -3957,8 +4010,15 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const auto bf16 = [&](const ir::Node& q) {
-    return q.key == Prim(Op::kMatMul) && q.src[1] == x &&
-           c.producer(q.src[0]).key == Prim(Op::kWeight) && !c.external(q.out[0]);
+    if (c.external(q.out[0])) return false;
+    if (q.key == Prim(Op::kMatMul)) {
+      return q.src[1] == x && c.producer(q.src[0]).key == Prim(Op::kWeight);
+    }
+    if (q.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
+      return q.src[2] == x && c.producer(q.src[0]).key == Prim(Op::kWeight) &&
+             c.producer(q.src[1]).key == Prim(Op::kWeight);
+    }
+    return false;
   };
   if (!bf16(p)) {
     return std::nullopt;
@@ -3976,21 +4036,29 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
     const ir::Node& q = c.node(r);
     if (!bf16(q) || c.view().IncumbentArithmetic(c.graph(), q) != ir::ProductArithmetic::kBf16F32)
       continue;
-    auto params = q.Params<ir::ProductParams>();
-    params.arithmetic = ir::ProductArithmetic::kBf16F32;
-    const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(q.src[0]), &rounded};
     const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(q.out[0])};
-    if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
+    if (q.key == Prim(Op::kMatMul)) {
+      auto params = q.Params<ir::ProductParams>();
+      params.arithmetic = ir::ProductArithmetic::kBf16F32;
+      const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(q.src[0]), &rounded};
+      if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
+    } else {
+      const std::array<const ir::TensorDesc*, 4> s = {&c.tensor(q.src[0]), &c.tensor(q.src[1]),
+                                                      &rounded, &c.tensor(q.src[3])};
+      if (c.view().HasCandidate(q.key, s, o, q.params)) products.push_back(r);
+    }
   }
   if (products.empty() || products.front() != anchor) {
     return std::nullopt;
   }
-  // A lone quantized product converts in its own scratch without adding a graph
-  // tensor; share only across sibling quantized products (BF16 weights keep
-  // their single-product conversion).
-  if (products.size() == 1 &&
-      c.tensor(c.node(products.front()).src[0]).format.encoding != Encoding::kBF16) {
-    return std::nullopt;
+  // A lone quantized dense product converts in its own scratch without adding a
+  // graph tensor; share across sibling products, dense BF16 weights, or a
+  // routed grouped GLU (which reads x across many experts and N-blocks).
+  if (products.size() == 1) {
+    const ir::Node& only = c.node(products.front());
+    if (only.key == Prim(Op::kMatMul) && c.tensor(only.src[0]).format.encoding != Encoding::kBF16) {
+      return std::nullopt;
+    }
   }
   {
     const std::array<const ir::TensorDesc*, 1> s = {&xd};
@@ -4014,11 +4082,17 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
       r.local().assign(
           1, b.tensor(mx).format.encoding == Encoding::kBF16 ? mx : b.Convert(mx, Encoding::kBF16));
     }
-    const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.local()[0]};
     const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
-    auto params = q.Params<ir::ProductParams>();
-    params.arithmetic = ir::ProductArithmetic::kBf16F32;
-    r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
+    if (q.key == Prim(Op::kMatMul)) {
+      const std::array<TensorId, 2> src = {r.Map(q.src[0]), r.local()[0]};
+      auto params = q.Params<ir::ProductParams>();
+      params.arithmetic = ir::ProductArithmetic::kBf16F32;
+      r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
+    } else {
+      const std::array<TensorId, 4> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.local()[0],
+                                           r.Map(q.src[3])};
+      r.Set(q.out[0], b.Emit(q.key, q.params, src, req)[0]);
+    }
   };
   std::vector<std::pair<NodeId, int>> places;
   places.reserve(products.size());
@@ -4115,6 +4189,73 @@ std::optional<Match> Bf16RowsMatch(const MatchContext& c, NodeId anchor) {
     r.Set(q.out[0], bl.View(src, qd.shape(), nb, offset));
   };
   auto match = b.Finish(places, std::move(emit));
+  return match;
+}
+
+// bf16_moe_down (Q35-MLX-PF3): a routed expert down product whose only reader
+// is kMoeCombine emits BF16 directly into combine, halving the [W, U, T]
+// intermediate traffic when both sides accept BF16 (prefill rows).
+std::optional<Match> Bf16MoeDownMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& comb = c.node(anchor);
+  if (comb.key != ir::Fused(FusedKind::kMoeCombine) || c.taken(anchor) || comb.nsrc < 4) {
+    return std::nullopt;
+  }
+  const TensorId down_t = comb.src[0];
+  if (!down_t.valid() || c.tensor(down_t).format.encoding != Encoding::kF32 ||
+      Only(c, down_t) != anchor) {
+    return std::nullopt;
+  }
+  const NodeId down_id = Made(c, down_t);
+  if (!Is(c, down_id, Op::kMatMulId) || c.taken(down_id)) {
+    return std::nullopt;
+  }
+  const ir::Node& dn = c.node(down_id);
+  ir::TensorDesc down_bf16 = c.tensor(down_t);
+  down_bf16.format.encoding = Encoding::kBF16;
+  down_bf16.nb = ir::NaturalStrides(down_bf16.format);
+  down_bf16.view_of = {};
+  down_bf16.view_offset = 0;
+  const std::array<const ir::TensorDesc*, 3> d_sd = {&c.tensor(dn.src[0]), &c.tensor(dn.src[1]),
+                                                     &c.tensor(dn.src[2])};
+  const std::array<const ir::TensorDesc*, 1> d_o = {&down_bf16};
+  if (!Has(c, Prim(Op::kMatMulId), d_sd, d_o, dn.params)) {
+    return std::nullopt;
+  }
+  std::array<const ir::TensorDesc*, ir::kMaxSources> c_sd{};
+  c_sd[0] = &down_bf16;
+  for (std::size_t i = 1; i < comb.nsrc; ++i) c_sd[i] = &c.tensor(comb.src[i]);
+  const std::array<const ir::TensorDesc*, 1> c_o = {&c.tensor(comb.out[0])};
+  if (!c.view().HasCandidate(comb.key, std::span(c_sd).first(comb.nsrc), c_o, comb.params)) {
+    return std::nullopt;
+  }
+  Building b(c);
+  const std::array<TensorId, 1> outs = {comb.out[0]};
+  if (!b.Add({down_id, anchor}) || !b.Closed(outs)) {
+    return std::nullopt;
+  }
+  auto emit = [down_id, anchor, down_bf16](RewriteContext& r, int id) {
+    const ir::Graph& g = r.original();
+    ir::Builder& bl = r.builder();
+    if (id == 0) {
+      const ir::Node& q = g.node(down_id);
+      ContextOf(r, q);
+      const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.Map(q.src[2])};
+      const std::array<ir::TensorDesc, 1> req = {down_bf16};
+      r.local().assign(1, bl.Emit(q.key, q.params, src, req)[0]);
+      return;
+    }
+    const ir::Node& q = g.node(anchor);
+    ContextOf(r, q);
+    std::array<TensorId, ir::kMaxSources> src{};
+    src[0] = r.local()[0];
+    for (std::size_t i = 1; i < q.nsrc; ++i) src[i] = r.Map(q.src[i]);
+    const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
+    r.Set(q.out[0], bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
+  };
+  auto match = b.Finish({{down_id, 0}, {anchor, 1}}, std::move(emit));
+  if (match) {
+    match->numerical_sites = {down_id};
+  }
   return match;
 }
 

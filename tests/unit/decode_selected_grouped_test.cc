@@ -696,7 +696,8 @@ TEST(DecodeSelectedGrouped, RoutedGluFusesAtPrefillRowsOnly) {
   auto registry = ex::Registry::Create(implementations);
   ASSERT_TRUE(registry) << registry.error().detail;
   constexpr ir::WeightRef kUp{.stage = 0, .component = 2, .role = 9, .expert_array = true};
-  for (const std::uint64_t tokens : {std::uint64_t{4}, std::uint64_t{16}, std::uint64_t{17}, std::uint64_t{64}}) {
+  for (const std::uint64_t tokens :
+       {std::uint64_t{4}, std::uint64_t{16}, std::uint64_t{17}, std::uint64_t{64}}) {
     SCOPED_TRACE(tokens);
     ir::Builder builder;
     const fmt::TensorFormat format{
@@ -725,6 +726,115 @@ TEST(DecodeSelectedGrouped, RoutedGluFusesAtPrefillRowsOnly) {
       return registry->at(s.implementation).name == "llmp.decode.grouped_glu.affine.split";
     });
     EXPECT_EQ(fused, tokens >= 17);
+  }
+}
+
+TEST(DecodeSelectedGrouped, RoutedAffinePrefillUsesBf16PipelineIntoCombine) {
+  auto source = de::ResidentGroupedSelectedSource();
+  ASSERT_TRUE(source);
+  auto implementations = kg::Implementations();
+  const auto native = (*source)->Implementations();
+  implementations.insert(implementations.end(), native.begin(), native.end());
+  auto registry = ex::Registry::Create(implementations);
+  ASSERT_TRUE(registry) << registry.error().detail;
+  constexpr ir::WeightRef kUp{.stage = 0, .component = 2, .role = 9, .expert_array = true};
+  constexpr ir::WeightRef kDown{.stage = 0, .component = 2, .role = 10, .expert_array = true};
+  for (const std::uint64_t tokens : {std::uint64_t{4}, std::uint64_t{64}}) {
+    for (const bool qualified : {false, true}) {
+      SCOPED_TRACE(std::format("tokens={} qualified={}", tokens, qualified));
+      ir::Builder builder;
+      builder.SetComponent(2);
+      const fmt::TensorFormat gate_fmt{
+          .encoding = fmt::Encoding::kAffine,
+          .params = {.bits = 4, .group = 64, .scale = fmt::AffineScale::kBF16},
+          .layout = fmt::Layout::kSplit,
+          .stacked = 1,
+          .shape = ir::ShapeOf({128, 64, 8})};
+      const fmt::TensorFormat down_fmt{
+          .encoding = fmt::Encoding::kAffine,
+          .params = {.bits = 4, .group = 64, .scale = fmt::AffineScale::kBF16},
+          .layout = fmt::Layout::kSplit,
+          .stacked = 1,
+          .shape = ir::ShapeOf({64, 128, 8})};
+      const auto gate = builder.Weight(gate_fmt, kWeight);
+      const auto up = builder.Weight(gate_fmt, kUp);
+      const auto down_w = builder.Weight(down_fmt, kDown);
+      const auto x = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({128, tokens})));
+      const auto logits = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({8, tokens})));
+      const auto shared = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({128, tokens})));
+      const auto sgate = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({1, tokens})));
+      const auto route = builder.Route(logits, {}, {}, {},
+                                       ir::RouteParams{.normalize = true, .experts = 8, .used = 2});
+      const auto in = builder.Reshape(x, ir::ShapeOf({128, 1, tokens}));
+      const auto g = builder.MatMulId(gate, in, route[0]);
+      const auto u = builder.MatMulId(up, in, route[0]);
+      const auto glu = builder.Glu(g, u, {});
+      const auto down = builder.MatMulId(down_w, glu, route[0]);
+      const auto red = builder.ExpertReduce(down, route[1], route[0], {});
+      const auto sg = builder.Unary(sgate, ir::UnaryFn::kSigmoid);
+      const auto ms = builder.Mul(shared, sg);
+      builder.Output(builder.Add(red, ms));
+      auto graph = std::move(builder).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+      pl::Policy policy{};
+      if (qualified) {
+        llmp::base::Sha256Digest evidence{};
+        evidence[0] = 1U;
+        llmp::base::Sha256Digest src_id{};
+        src_id[0] = 2U;
+        llmp::base::Sha256Digest sem_id{};
+        sem_id[0] = 3U;
+        const pl::NumericalQualification grant{
+            .change = ir::NumericalChange::kBf16ProductInputAndResult,
+            .evidence = evidence,
+            .source = src_id,
+            .semantic = sem_id,
+            .stage = 0,
+            .component = 2,
+            .anchor = ir::Primitive(ir::Op::kMatMulId),
+            .arch = 121,
+            .min_rows = 1,
+            .max_rows = 4096,
+            .max_k = 64,
+            .max_n = 128,
+            .weight_role = kDown.role};
+        auto bound = pl::NumericalQualifications::Bind(std::array{grant}, src_id, sem_id);
+        ASSERT_TRUE(bound) << bound.error();
+        policy.numerical = *bound;
+        policy.active_stage = 0;
+      }
+      auto plan = pl::Plan(std::move(*graph), *registry, device, policy,
+                           {.written = kg::WrittenBytes, .within = kg::WithinRoot});
+      ASSERT_TRUE(plan) << plan.error().detail;
+      bool glu_bf16_in = false;
+      bool glu_bf16_out = false;
+      bool down_bf16_in = false;
+      bool down_bf16_out = false;
+      bool combine_bf16_in = false;
+      for (const auto& step : plan->steps) {
+        if (step.nodes.empty()) continue;
+        const auto& node = plan->graph.node(step.nodes.front());
+        const auto& name = registry->at(step.implementation).name;
+        if (name == "llmp.decode.grouped_glu.affine.split") {
+          glu_bf16_in = plan->graph.tensor(node.src[2]).format.encoding == fmt::Encoding::kBF16;
+          glu_bf16_out = plan->graph.tensor(node.out[0]).format.encoding == fmt::Encoding::kBF16;
+        } else if (name.starts_with("llmp.decode.grouped.affine.split") &&
+                   node.key == ir::Primitive(ir::Op::kMatMulId) &&
+                   plan->graph.tensor(node.src[0]).ne(0) == 64) {
+          down_bf16_in = plan->graph.tensor(node.src[1]).format.encoding == fmt::Encoding::kBF16;
+          down_bf16_out = plan->graph.tensor(node.out[0]).format.encoding == fmt::Encoding::kBF16;
+        } else if (name == "llmp.moe.combine") {
+          combine_bf16_in = plan->graph.tensor(node.src[0]).format.encoding == fmt::Encoding::kBF16;
+        }
+      }
+      const bool expect_bf16 = tokens >= 17;
+      EXPECT_EQ(glu_bf16_in, expect_bf16);
+      EXPECT_EQ(glu_bf16_out, expect_bf16);
+      EXPECT_EQ(down_bf16_in, expect_bf16);
+      EXPECT_EQ(down_bf16_out, expect_bf16 && qualified);
+      EXPECT_EQ(combine_bf16_in, expect_bf16 && qualified);
+    }
   }
 }
 }  // namespace

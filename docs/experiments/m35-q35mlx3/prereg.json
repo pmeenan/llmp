@@ -1,0 +1,40 @@
+{
+  "slice": "Q35-MLX-PF3",
+  "date": "2026-11-22",
+  "base_commit": "1adb98dc",
+  "changes": [
+    "BF16 input (cp.async) and BF16 GLU output in AffineGroupedPipeKernel + shared BF16 input for kMatMulIdGlu (bit-identical)",
+    "BF16 expert down outputs into MoeCombineKernel at prefill rows >= 17 (rounds each expert's down projection to BF16 before weighted F32 combine; changes last bits)"
+  ],
+  "quality": {
+    "key": "q36-35b-mlx",
+    "phases": ["short", "depth"],
+    "chunk": 512,
+    "truth": {
+      "short": "truth-Qwen3.6-35B-A3B-short.jsonl",
+      "depth": "truth-Qwen3.6-35B-A3B-depth.jsonl"
+    },
+    "bounds_vs_main_same_chunk": {
+      "short": "docs/experiments/m35-f17-qwen35/bounds-q36-35b-mlx-short.json",
+      "depth": "docs/experiments/m35-f17-qwen35/bounds-q36-35b-mlx-depth.json"
+    },
+    "bounds_vs_truth": {
+      "note": "Against BF16 truth, new must not regress beyond main's measured distance + 0.002 mean_abs_nll_diff, +15 hard mismatches (near_tie 0.5), and +0.15 percentage points |ppl_delta_pct|; and must stay well inside TensorFold's distance to the same BF16 truth."
+    }
+  },
+  "speed": {
+    "host": "spark",
+    "rounds": 3,
+    "primary": {
+      "key": "q36-35b-mlx",
+      "cell": "8K prefill tok/s",
+      "pass": "median >= 1.05x main (1adb98dc) with disjoint [min, max] ranges; C1/C2/C4 medians >= main min"
+    },
+    "neighbour": {
+      "key": "qwen38-27b-mlx",
+      "artifact": "7a8d3e67",
+      "cell": "8K prefill tok/s",
+      "pass": "median >= main min (no regression)"
+    }
+  }
+}

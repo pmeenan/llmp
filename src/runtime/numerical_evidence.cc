@@ -23,6 +23,12 @@ constexpr std::array kBf16{Encoding::kBF16};
 constexpr std::array kMxfp8{Encoding::kMxfp8};
 constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
 constexpr std::array kNvfp4{Encoding::kNvfp4};
+constexpr std::array kAffine{Encoding::kAffine};
+// Q35-MLX-PF3: BF16 expert down outputs into MoeCombineKernel on sm_121
+// (docs/experiments/m35-q35mlx3/README.md).
+constexpr std::string_view kQ35Mlx3Report = "docs/experiments/m35-q35mlx3/README.md";
+constexpr std::string_view kQ35Mlx3Digest =
+    "1c0d140434877e04d5d3677f27e15e34533417e70f720286ddc3017ee9759450";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -344,6 +350,18 @@ constexpr std::array kEvidence{
                                .rows_per_owner = 4096,
                                .owners = 4,
                                .row_parameter = "used"},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.selected_bf16_result",
+                               .report = kQ35Mlx3Report,
+                               .digest = kQ35Mlx3Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kAffine,
+                               .scope = kNvfp4ExpertScope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.block32_q8",
                                .report = kVectorReport,

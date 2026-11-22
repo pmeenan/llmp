@@ -73,10 +73,10 @@ inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 
 // The largest pairs-an-expert hint (the step's tokens) at which a grouped
 // product's `.rows` declaration (not row-invariant) runs GroupedVectorKernel
-// (templates.cuh) over `decoder` at reduction length `k` on the GB10, 0 for none (the tiles): Q35-C9's
-// screen (llmp_decode_templates --case grouped_vector), a decoder only where
-// every screened shape ran at least 1.05 times the tiles.
-// Unscreened decoders keep the tiles and declare no `.rows` grouped form.
+// (templates.cuh) over `decoder` at reduction length `k` on the GB10, 0 for none (the tiles):
+// Q35-C9's screen (llmp_decode_templates --case grouped_vector), a decoder only where every
+// screened shape ran at least 1.05 times the tiles. Unscreened decoders keep the tiles and declare
+// no `.rows` grouped form.
 constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
   // MLX affine (Qwen3.6-35B-A3B's experts) at K 2048: 1.09-1.46x the tiles at 1 to 4
   // tokens (the down products, K 512 and 768, lose and keep the tiles); admitted by the
@@ -124,17 +124,21 @@ struct Args {
   // The weight (a GLU's gate); kGrouped: only its k and rows, the format's,
   // which each expert's operand must have.
   Operand w;
-  Operand w2;                        // a GLU's up weight
-  const Operand* experts = nullptr;  // kGrouped: a device array, one per expert
+  Operand w2;                         // a GLU's up weight
+  const Operand* experts = nullptr;   // kGrouped: a device array, one per expert
   const Operand* experts2 = nullptr;  // kGroupedGlu: the up weight's, slot for slot
-  std::uint32_t first = 0;           // the weight's first output row
-  std::uint32_t first2 = 0;          // a GLU's up weight's
-  std::uint32_t outputs = 0;         // output rows (N) computed
-  std::uint32_t rows = 0;            // input rows: tokens, or kRows' ids
+  std::uint32_t first = 0;            // the weight's first output row
+  std::uint32_t first2 = 0;           // a GLU's up weight's
+  std::uint32_t outputs = 0;          // output rows (N) computed
+  std::uint32_t rows = 0;             // input rows: tokens, or kRows' ids
   const float* x = nullptr;
-  std::uint64_t x_stride = 0;  // floats
+  const void* x_bf16 =
+      nullptr;                 // kGrouped/kGroupedGlu (Q35-MLX-PF3): BF16 rows (x_stride elements)
+  std::uint64_t x_stride = 0;  // elements (floats, or BF16s when x_bf16 != nullptr)
   float* y = nullptr;
-  std::uint64_t y_stride = 0;  // floats
+  void* y_bf16 =
+      nullptr;  // kGrouped/kGroupedGlu (Q35-MLX-PF3): BF16 output rows (y_stride elements)
+  std::uint64_t y_stride = 0;  // elements (floats, or BF16s when y_bf16 != nullptr)
   // kGrouped: expert e's pairs [offsets[e], offsets[e + 1]), each reading
   // row pair_rows[p] of x into row pair_out[p] (or p) of y; pairs at or
   // past `pairs`, and rows of x or y at or past x_rows or y_rows, are

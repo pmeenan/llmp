@@ -107,6 +107,8 @@ constexpr std::array kQuantizedNvfp4 = {Encoding::kNvfp4};
 
 using Rule = ex::OperandRule;
 constexpr std::array<Rule, 1> kF32In = {{{.operand = 0, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 1> kF32OrBf16In = {
+    {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense}}};
 // GGML's fill (CheckFill): F32 or F16 output only.
 constexpr std::array<Rule, 1> kFillRules = {
     {{.operand = ex::kOutputOperand, .encodings = kF32F16, .layouts = kDense}}};
@@ -4374,7 +4376,8 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!down || !ids || !weights || !shared || !shared_gate || !out) return false;
   if (q.operands.size() == 7 && !down_scale) return false;
-  if (down->encoding != Encoding::kF32 || down->layout != Layout::kDense ||
+  const bool bf16_down = down->encoding == Encoding::kBF16;
+  if ((!bf16_down && down->encoding != Encoding::kF32) || down->layout != Layout::kDense ||
       weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
       shared->encoding != Encoding::kF32 || shared->layout != Layout::kDense ||
       shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense ||
@@ -4393,11 +4396,11 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
       shared->ne != std::array<std::uint64_t, 4>{width, t, 1, 1} ||
       shared_gate->ne != std::array<std::uint64_t, 4>{1, t, 1, 1} || out->ne != shared->ne)
     return false;
-  if (!NativePacked(*down, 4) || !NativePacked(*weights, 4) || !NativePacked(*shared, 4) ||
-      !NativePacked(*shared_gate, 4) || !NativePacked(*out, 4))
+  if (!NativePacked(*down, bf16_down ? 2 : 4) || !NativePacked(*weights, 4) ||
+      !NativePacked(*shared, 4) || !NativePacked(*shared_gate, 4) || !NativePacked(*out, 4))
     return false;
-  if (!KnownAligned(*down, 16) || !KnownAligned(*shared, 16) || !KnownAligned(*out, 16) ||
-      !KnownAligned(*weights, 4) || !KnownAligned(*shared_gate, 4))
+  if (!KnownAligned(*down, bf16_down ? 8 : 16) || !KnownAligned(*shared, 16) ||
+      !KnownAligned(*out, 16) || !KnownAligned(*weights, 4) || !KnownAligned(*shared_gate, 4))
     return false;
   if (!ExpertIdsReadable(*ids, used, t)) return false;
   if (down_scale != nullptr) {
@@ -5273,7 +5276,7 @@ const std::array kEntries = {
     Entry{kDsv4CombineName,
           Cap(F(FusedKind::kMoeCombine), kSelectedCombineRules, &AcceptsSelectedCombine, true),
           "; packed ungated ordered-FMA combination, used 1..32, rows 1..8"},
-    Entry{kMoeCombineName, Cap(F(FusedKind::kMoeCombine), kF32In, &AcceptsGatedCombine, true),
+    Entry{kMoeCombineName, Cap(F(FusedKind::kMoeCombine), kF32OrBf16In, &AcceptsGatedCombine, true),
           kBuilt},
     Entry{"llmp.vecq.grouped",
           Cap(F(FusedKind::kGroupedMatMul), kGroupedVecQRules, &AcceptsGroupedVecQ, false, {}, 0,

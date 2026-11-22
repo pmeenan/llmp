@@ -185,9 +185,14 @@ bool Accepts(const execution::CapabilityQuery& q) {
     if (o.encoding == Encoding::kFp8Scaled &&
         (o.params.tensor_scale || (o.params.block_rows == 0) != (o.params.block_cols == 0)))
       return false;
-    if (o.operand >= execution::kOutputOperand &&
-        (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !Packed(o, 4)))
-      return false;
+    if (o.operand >= execution::kOutputOperand) {
+      const bool bf16_ok = (q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+                            q.op == ir::Primitive(ir::Op::kMatMulId)) &&
+                           o.encoding == Encoding::kBF16 && o.layout == Layout::kDense &&
+                           Packed(o, 2);
+      if (!bf16_ok && (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !Packed(o, 4)))
+        return false;
+    }
   }
   return true;
 }
@@ -630,16 +635,37 @@ bool AcceptsRows(const execution::CapabilityQuery& q) {
          (!out || out->ne[0] == 0 ||
           out->ne == std::array{w->ne[0], ids->ne[0], ids->ne[1], ids->ne[2]});
 }
+bool AffineGroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch) {
+  return arch == 121 && w.encoding == Encoding::kAffine && w.layout == Layout::kSplit &&
+         !w.params.f16_activations && !w.params.zero_point && w.params.bits == 4 &&
+         (w.params.group == 32 || (w.params.group >= 64 && (w.params.group % 64) == 0)) &&
+         (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
+}
+ir::ProductArithmetic AffineGroupedArithmetic(const execution::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  const auto* ids = Operand(
+      q, q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ? std::uint8_t{3} : std::uint8_t{2});
+  if (!w || !AffineGroupedPipeArch(*w, q.arch)) return ir::ProductArithmetic::kImplementation;
+  const std::uint64_t tokens = (ids && ids->ne[1] != 0) ? ids->ne[1] : q.rows;
+  if (tokens < kGroupedGluMinRows) return ir::ProductArithmetic::kImplementation;
+  return ir::ProductArithmetic::kBf16F32;
+}
 bool AcceptsGrouped(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* ids = Operand(q, 2);
   const auto* out = Operand(q, execution::kOutputOperand);
-  if (!w || !x || !ids || !w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
+  if (!w || !x || !ids) return true;
+  const bool bf16_x = x->encoding == Encoding::kBF16;
+  const bool bf16_out = out && out->encoding == Encoding::kBF16;
+  if ((bf16_x || bf16_out) && !AffineGroupedPipeArch(*w, q.arch)) return false;
+  if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if (w->memory && w->memory->is_view) return false;
+  if ((bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows) return false;
   if (w->ne[2] > 4096 || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
-      x->ne[0] != w->ne[0] || x->ne[2] != ids->ne[1] || ids->ne[0] % x->ne[1] || !Packed(*x, 4))
+      x->ne[0] != w->ne[0] || x->ne[2] != ids->ne[1] || ids->ne[0] % x->ne[1] ||
+      !Packed(*x, bf16_x ? 2 : 4))
     return false;
   if (!GroupedRouteBound({w->ne[2], ids->ne[0], ids->ne[1], x->ne[1]})) return false;
   if (ids->memory && (ids->memory->nb[0] != 4 || ids->memory->nb[1] % 4 ||
@@ -672,14 +698,21 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   const auto* out = Operand(q, execution::kOutputOperand);
   if (!gate || !up || !x || !ids) return false;
   if (!GroupedGluScreened(*gate, q.arch)) return false;
+  const bool bf16_x = x->encoding == Encoding::kBF16;
+  const bool bf16_out = out && out->encoding == Encoding::kBF16;
+  if ((bf16_x || bf16_out) && !AffineGroupedPipeArch(*gate, q.arch)) return false;
   if (!gate->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if ((gate->memory && gate->memory->is_view) || (up->memory && up->memory->is_view)) return false;
   if (up->encoding != gate->encoding || up->layout != gate->layout || up->ne != gate->ne ||
       p.hidden != gate->ne[1])
     return false;
-  if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
-      ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != gate->ne[0] || x->ne[1] != ids->ne[1] ||
-      !Packed(*x, 4))
+  if ((bf16_x || bf16_out) &&
+      (ids->ne[1] < kGroupedGluMinRows || up->params.bits != gate->params.bits ||
+       up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point))
+    return false;
+  if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 ||
+      ids->ne[3] != 1 || x->ne[0] != gate->ne[0] || x->ne[1] != ids->ne[1] ||
+      !Packed(*x, bf16_x ? 2 : 4))
     return false;
   if (!GroupedRouteBound({gate->ne[2], ids->ne[0], ids->ne[1], 1})) return false;
   if (ids->memory && (ids->memory->nb[0] != 4 || ids->memory->nb[1] % 4 ||
@@ -957,7 +990,11 @@ Declared Declare(const Bound& b) {
       }
       break;
     case Template::kGrouped:
-      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kI32)};
+      d.rules = {
+          WeightRule(0, b.gate),
+          DenseRule(1, b.gate == DecoderId::kAffineSplit ? std::span<const Encoding>(kF32OrBf16)
+                                                         : std::span<const Encoding>(kF32)),
+          DenseRule(2, kI32)};
       d.rule_count = 3;
       break;
     case Template::kRows:
@@ -965,8 +1002,11 @@ Declared Declare(const Bound& b) {
       d.rule_count = 2;
       break;
     case Template::kGroupedGlu:
-      d.rules = {WeightRule(0, b.gate), WeightRule(1, b.gate), DenseRule(2, kF32),
-                 DenseRule(3, kI32)};
+      d.rules = {
+          WeightRule(0, b.gate), WeightRule(1, b.gate),
+          DenseRule(2, b.gate == DecoderId::kAffineSplit ? std::span<const Encoding>(kF32OrBf16)
+                                                         : std::span<const Encoding>(kF32)),
+          DenseRule(3, kI32)};
       d.rule_count = 4;
       break;
     case Template::kCount:
@@ -1241,6 +1281,7 @@ Implementation Declaration(const Declared& d) {
     case Template::kGrouped:
       c.op = ir::Primitive(ir::Op::kMatMulId);
       c.accepts = &AcceptsGrouped;
+      if (d.bound.gate == DecoderId::kAffineSplit) c.product_arithmetic = &AffineGroupedArithmetic;
       if (DecoderHasMma(d.bound.gate)) {
         c.device.min_arch = 80;
         c.device.needs = execution::kBf16Mma;
@@ -1250,6 +1291,7 @@ Implementation Declaration(const Declared& d) {
     case Template::kGroupedGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulIdGlu);
       c.accepts = &AcceptsGroupedGlu;
+      if (d.bound.gate == DecoderId::kAffineSplit) c.product_arithmetic = &AffineGroupedArithmetic;
       c.shape.min_rows = kGroupedGluMinRows;
       c.device.min_arch = 80;
       c.device.needs = execution::kBf16Mma;

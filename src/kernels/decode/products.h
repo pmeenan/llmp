@@ -354,9 +354,13 @@ struct GroupedProduct {
   const std::int32_t* pair_out = nullptr;
   std::uint64_t pairs = 0;
   const float* x = nullptr;
+  const void* x_bf16 =
+      nullptr;  // Q35-MLX-PF3: BF16 input rows (16-byte aligned, x_stride % 8 == 0)
   std::uint64_t x_rows = 0;
   std::uint64_t x_stride = 0;
   float* y = nullptr;
+  void* y_bf16 =
+      nullptr;  // Q35-MLX-PF3: BF16 output rows (RunGrouped/RunGroupedGlu; 4-byte aligned)
   std::uint64_t y_rows = 0;
   std::uint64_t y_stride = 0;
   std::uint64_t rows_hint = 0;

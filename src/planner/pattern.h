@@ -62,6 +62,8 @@
 //                      rotation inside the attention)
 //   bf16_branch        qualified: a product of a BF16 weight only a split
 //                      residual adds, into BF16
+//   bf16_moe_down      qualified: a routed expert down product whose only
+//                      reader is fused.moe_combine, into BF16
 //   f16_attention_operands qualified: a maskless F32 attention (the encoder
 //                      towers' attention.spatial) with K and V converted to
 //                      F16, for a flash kernel (VEncFA)

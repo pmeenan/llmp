@@ -80,10 +80,9 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     r.descriptors[c] = MovedOperand(r.first, r.data_pitch, r.scales_pitch, r.tensor_scale_pitch,
                                     r.biases_pitch, r.input_order_pitch, e);
     if (r.second_descriptors != nullptr)
-      r.second_descriptors[c] =
-          MovedOperand(r.second_first, r.second_data_pitch, r.second_scales_pitch,
-                       r.second_tensor_scale_pitch, r.second_biases_pitch,
-                       r.second_input_order_pitch, e);
+      r.second_descriptors[c] = MovedOperand(r.second_first, r.second_data_pitch,
+                                             r.second_scales_pitch, r.second_tensor_scale_pitch,
+                                             r.second_biases_pitch, r.second_input_order_pitch, e);
     at += count[e];
     ++c;
   }
@@ -101,9 +100,14 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     const std::int32_t e = r.ids[(static_cast<std::uint64_t>(t) * r.ids_stride) + j];
     if (e < 0 || static_cast<std::uint32_t>(e) >= r.experts || slot[e] < 0) {
       // A dropped pair's output row reads as zeros, not stale values.
-      if (r.y != nullptr)
+      if (r.y != nullptr) {
         for (std::uint32_t i = 0; i < r.y_outputs; ++i)
           r.y[(static_cast<std::uint64_t>(p) * r.y_stride) + i] = 0.0F;
+      } else if (r.y_bf16 != nullptr) {
+        auto* const yb = static_cast<std::uint16_t*>(r.y_bf16);
+        for (std::uint32_t i = 0; i < r.y_outputs; ++i)
+          yb[(static_cast<std::uint64_t>(p) * r.y_stride) + i] = 0U;
+      }
       continue;
     }
     const std::int32_t at_pair = atomicAdd(&cursor[e], 1);
@@ -121,7 +125,7 @@ Status PrepareResidentRoute(const ResidentRoute& r, Stream stream) {
       r.groups > (pairs < r.experts ? pairs : r.experts) || r.ids == nullptr ||
       r.ids_stride < r.used || r.descriptors == nullptr || r.offsets == nullptr ||
       r.pair_rows == nullptr || r.pair_out == nullptr ||
-      (r.y != nullptr && r.y_stride < r.y_outputs))
+      ((r.y != nullptr || r.y_bf16 != nullptr) && r.y_stride < r.y_outputs))
     return std::unexpected(std::format("grouped route: {} experts, {} used of {} tokens, {} groups",
                                        r.experts, r.used, r.tokens, r.groups));
   RouteKernel<<<1, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(r);

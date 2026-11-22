@@ -505,8 +505,7 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   }
   const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input);
   const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);
-  const std::uint64_t x_span_bytes =
-      bf16_input ? (p.rows * op->k * 2) : (p.rows * p.x_stride * 4);
+  const std::uint64_t x_span_bytes = bf16_input ? (p.rows * op->k * 2) : (p.rows * p.x_stride * 4);
   if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, x_span, x_span_bytes, p.y,
                              p.rows * p.y_stride * 4);
       !ok)
@@ -544,15 +543,15 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   }
   for (std::uint64_t j = 0; j < p.outputs; j += slice) {
     const std::uint64_t n = std::min(slice, p.outputs - j);
-    if (auto ok = LaunchDequantRows({.decoder = id == DecoderId::kNvfp4GgmlBlocks
-                                                    ? DecoderId::kNvfp4GgmlBlocks
-                                                    : DecoderId::kAffineSplit,
-                                     .w = *op,
-                                     .first = static_cast<std::uint32_t>(p.first + j),
-                                     .rows = static_cast<std::uint32_t>(n),
-                                     .out = w,
-                                     .f16 = f16},
-                                    stream);
+    if (auto ok = LaunchDequantRows(
+            {.decoder = id == DecoderId::kNvfp4GgmlBlocks ? DecoderId::kNvfp4GgmlBlocks
+                                                          : DecoderId::kAffineSplit,
+             .w = *op,
+             .first = static_cast<std::uint32_t>(p.first + j),
+             .rows = static_cast<std::uint32_t>(n),
+             .out = w,
+             .f16 = f16},
+            stream);
         !ok)
       return ok;
     if (auto ok = LaunchGemm({.blas = blas,
@@ -577,8 +576,7 @@ constexpr std::uint64_t Round256(std::uint64_t b) { return (b + 255) / 256 * 256
 
 bool Fp8TensorScaled(const format::TensorFormat& f) {
   return f.encoding == Encoding::kFp8Scaled && f.stacked != 0 && f.shape.ne[1] % f.stacked == 0 &&
-         f.params.block_cols == f.shape.ne[0] &&
-         f.params.block_rows == f.shape.ne[1] / f.stacked &&
+         f.params.block_cols == f.shape.ne[0] && f.params.block_rows == f.shape.ne[1] / f.stacked &&
          (f.params.block_rows != fp8::kGroup || f.params.block_cols != fp8::kGroup);
 }
 
@@ -777,9 +775,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     scales = const_cast<float*>(p.prepared_scales);
   }
   // A tensor-scaled weight's grid, filled per call at the scratch's end.
-  float* grid = tensor_scaled ? reinterpret_cast<float*>(
-                                    base + need - Round256((p.outputs / fp8::kGroup) * grid_cols * 4))
-                              : nullptr;
+  float* grid = tensor_scaled
+                    ? reinterpret_cast<float*>(base + need -
+                                               Round256((p.outputs / fp8::kGroup) * grid_cols * 4))
+                    : nullptr;
   const fp8::Gemm gemm{
       .m = static_cast<int>(p.rows),
       .n = static_cast<int>(p.outputs),
@@ -787,9 +786,8 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
       .a = codes,
       .a_scales = scales,
       .b = op->data + p.first * op->k,
-      .b_scales = tensor_scaled
-                      ? grid
-                      : reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
+      .b_scales =
+          tensor_scaled ? grid : reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
       .d = p.y,
       .ldd = static_cast<std::int64_t>(p.y_stride),
       .workspace =
@@ -812,10 +810,10 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (const int e = quantized; e != 0)
     return std::unexpected(std::format("fp8 gemm: input quantization: CUDA error {}", e));
   if (tensor_scaled) {
-    if (const int e = fp8::FillScaleGrid(reinterpret_cast<const float*>(op->scales),
-                                         f.params.block_rows, p.first,
-                                         static_cast<std::uint32_t>(p.outputs / fp8::kGroup),
-                                         static_cast<std::uint32_t>(grid_cols), grid, stream);
+    if (const int e =
+            fp8::FillScaleGrid(reinterpret_cast<const float*>(op->scales), f.params.block_rows,
+                               p.first, static_cast<std::uint32_t>(p.outputs / fp8::kGroup),
+                               static_cast<std::uint32_t>(grid_cols), grid, stream);
         e != 0)
       return std::unexpected(std::format("fp8 gemm: scale grid: CUDA error {}", e));
   }
@@ -877,10 +875,10 @@ Status RunFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
   if (!Apart(x, ((rows - 1) * x_stride + k) * 4, payload, need))
     return Refused("fp4 prepare: the payload overlaps x");
   auto* base = static_cast<std::byte*>(payload);
-  if (const int e = fp4::Quantize(x, static_cast<std::uint32_t>(rows), x_stride,
-                                  static_cast<std::uint32_t>(k), nullptr, base + q.codes(),
-                                  base + q.scales(),
-                                  reinterpret_cast<float*>(base + q.row_scales()), stream);
+  if (const int e =
+          fp4::Quantize(x, static_cast<std::uint32_t>(rows), x_stride,
+                        static_cast<std::uint32_t>(k), nullptr, base + q.codes(), base + q.scales(),
+                        reinterpret_cast<float*>(base + q.row_scales()), stream);
       e != 0)
     return std::unexpected(std::format("fp4 prepare: CUDA error {}", e));
   return {};
@@ -890,8 +888,7 @@ Status RunFp4Gemm(const Product& p, Stream stream) {
   const auto op = OperandOf(p.weight);
   if (!op) return std::unexpected(op.error());
   const auto& f = p.weight.format;
-  if (!Fp4GemmFits(f, p.first, p.outputs) || op->tensor_scale == nullptr ||
-      op->rows_per_scale == 0)
+  if (!Fp4GemmFits(f, p.first, p.outputs) || op->tensor_scale == nullptr || op->rows_per_scale == 0)
     return Refused(std::format(
         "fp4 gemm: needs a declared-W4A4 NVFP4 weight in scale atoms with its tensor scale on "
         "sm_121a, K a multiple of 64, outputs a multiple of 4 from a 128-row atom within one "
@@ -1115,7 +1112,24 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
     return Refused(std::format("grouped: {} experts (1 to 65535), outputs [{}, {}) of {}, {} pairs",
                                p.experts_count, p.first, p.first + p.outputs, n, p.pairs));
   }
-  if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) {
+  const bool bf16_in = p.x_bf16 != nullptr;
+  const bool bf16_out = p.y_bf16 != nullptr;
+  if (bf16_in || bf16_out) {
+    if (*id != DecoderId::kAffineSplit)
+      return Refused("grouped: BF16 input/output requires affine.split");
+    if (bf16_in) {
+      if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
+        return Refused("grouped: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
+    } else if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride % 4 != 0 || p.x_stride < k) {
+      return Refused("grouped: F32 input must be 16-byte aligned with x_stride % 4 == 0");
+    }
+    if (bf16_out) {
+      if (p.y != nullptr || !Aligned(p.y_bf16, 4) || p.y_stride < p.outputs)
+        return Refused("grouped: BF16 output must be 4-byte aligned with y_stride >= outputs");
+    } else if (p.y == nullptr || p.y_stride < p.outputs) {
+      return Refused("grouped: F32 output is null or short");
+    }
+  } else if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
   Args a;
@@ -1134,8 +1148,10 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.x = p.x;
+  a.x_bf16 = p.x_bf16;
   a.x_stride = p.x_stride;
   a.y = p.y;
+  a.y_bf16 = p.y_bf16;
   a.y_stride = p.y_stride;
   a.offsets = p.offsets;
   a.pair_rows = p.pair_rows;
@@ -1205,12 +1221,11 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
     return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
   if (auto valid = format::Validate(p.up_format); !valid)
     return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
-  if (!(p.format == p.up_format))
-    return Refused("grouped glu: the gate and up formats differ");
+  if (!(p.format == p.up_format)) return Refused("grouped glu: the gate and up formats differ");
   if (p.glu != 0 || p.rows_hint < kGroupedGluMinRows || p.up_experts == nullptr ||
       !Aligned(p.up_experts, alignof(Operand)))
-    return Refused(std::format("grouped glu: SwiGLU from {} rows with an up table",
-                               kGroupedGluMinRows));
+    return Refused(
+        std::format("grouped glu: SwiGLU from {} rows with an up table", kGroupedGluMinRows));
   const std::uint64_t k = p.format.shape.ne[0];
   const std::uint64_t n = p.format.shape.ne[1];
   if (k % Row(*id).k_multiple != 0 || k >= kMaxK || n >= kMaxRows)
@@ -1220,10 +1235,30 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
       p.pair_rows == nullptr || p.experts_count == 0 || p.experts_count > kMaxGridY ||
       p.outputs == 0 || p.first > n || p.outputs > n - p.first || p.pairs > kMaxRows ||
       p.x_rows > kMaxRows || p.y_rows > kMaxRows)
-    return Refused(std::format("grouped glu: {} experts (1 to 65535), outputs [{}, {}) of {}, "
-                               "{} pairs",
-                               p.experts_count, p.first, p.first + p.outputs, n, p.pairs));
-  if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) return ok;
+    return Refused(
+        std::format("grouped glu: {} experts (1 to 65535), outputs [{}, {}) of {}, "
+                    "{} pairs",
+                    p.experts_count, p.first, p.first + p.outputs, n, p.pairs));
+  const bool bf16_in = p.x_bf16 != nullptr;
+  const bool bf16_out = p.y_bf16 != nullptr;
+  if (bf16_in || bf16_out) {
+    if (*id != DecoderId::kAffineSplit)
+      return Refused("grouped glu: BF16 input/output requires affine.split");
+    if (bf16_in) {
+      if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
+        return Refused("grouped glu: BF16 input must be 16-byte aligned with x_stride % 8 == 0");
+    } else if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride % 4 != 0 || p.x_stride < k) {
+      return Refused("grouped glu: F32 input must be 16-byte aligned with x_stride % 4 == 0");
+    }
+    if (bf16_out) {
+      if (p.y != nullptr || !Aligned(p.y_bf16, 4) || p.y_stride < p.outputs)
+        return Refused("grouped glu: BF16 output must be 4-byte aligned with y_stride >= outputs");
+    } else if (p.y == nullptr || p.y_stride < p.outputs) {
+      return Refused("grouped glu: F32 output is null or short");
+    }
+  } else if (auto ok = CheckRows(p.x, 2, p.x_stride, k, p.y, p.y_stride, p.outputs); !ok) {
+    return ok;
+  }
   Args a;
   a.w.k = a.w2.k = static_cast<std::uint32_t>(k);
   a.w.rows = a.w2.rows = static_cast<std::uint32_t>(n);
@@ -1245,8 +1280,10 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.first = a.first2 = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.x = p.x;
+  a.x_bf16 = p.x_bf16;
   a.x_stride = p.x_stride;
   a.y = p.y;
+  a.y_bf16 = p.y_bf16;
   a.y_stride = p.y_stride;
   a.offsets = p.offsets;
   a.pair_rows = p.pair_rows;

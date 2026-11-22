@@ -49,7 +49,9 @@ struct ResidentRoute {
   std::int32_t* pair_out = nullptr;   // [used * tokens]
   // The product's output: pair p's row at y + p · y_stride, its first
   // `y_outputs` values; null: dropped pairs' rows are left as they are.
+  // When `y_bf16` is set, `y` is null and `y_bf16` holds BF16 elements.
   float* y = nullptr;
+  void* y_bf16 = nullptr;
   std::uint64_t y_stride = 0;
   std::uint32_t y_outputs = 0;
   // A second weight over the same route (fused.mul_mat_id_glu's up, Q35FUSE):

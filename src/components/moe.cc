@@ -1249,6 +1249,11 @@ const ComponentDef& FfnMoe() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kTf32ProductRoles,
                     .encodings = numerics::kFloatEncodings},
+      NumericalSite{.semantic = "product.selected_bf16_result",
+                    .change = ir::NumericalChange::kBf16ProductInputAndResult,
+                    .anchors = numerics::kExpertAnchors,
+                    .roles = kNumericalReduceRoles,
+                    .encodings = numerics::kAffineEncoding},
   };
   static const ComponentDef def{
       .kind = "ffn.moe",
