@@ -243,6 +243,7 @@ std::expected<void, KernelFailure> FlashAttnFa2(LaunchContext& launch, ggml_tens
     args.heads = static_cast<int>(q->ne[2]);
     args.kv_heads = static_cast<int>(k->ne[2]);
     args.scale = detail::ParamF32(node, 0);
+    args.softcap = detail::ParamF32(node, 2);
     const bool queued = fa2::Launch(args, static_cast<int>(q->ne[0]), Capability(context.device),
                                     ggml_cuda_info().devices[context.device].nsm, context.stream());
     GGML_ASSERT(queued);

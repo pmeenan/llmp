@@ -168,6 +168,7 @@ enum class LlmpOp : std::uint8_t {
   kSpatialChannelNorm,
   kNormRopeSections,
   kSwiGluBf16,
+  kGeGluBf16,
   kAttentionMaskPack,
   kRopeTable,
   kQkAttention,
@@ -1142,6 +1143,14 @@ std::expected<void, KernelFailure> RunNormRopeSections(LaunchContext& launch, gg
 ggml_tensor* SwiGluBf16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up);
 std::expected<void, KernelFailure> CheckSwiGluBf16(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSwiGluBf16(LaunchContext& launch, ggml_tensor* node);
+
+// GeGLU (GELU-tanh) into BF16 (ir Op::kGlu kGeGluTanh recorded in BF16), as
+// llmp.geglu_bf16: gelu_tanh(gate) · up of packed `gate` and `up` of one
+// shape and float type (F32 or BF16), into packed BF16 of their shape,
+// disjoint from them (ops_ext.h GeGluToBf16).
+ggml_tensor* GeGluBf16(ggml_context* context, ggml_tensor* gate, ggml_tensor* up);
+std::expected<void, KernelFailure> CheckGeGluBf16(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGeGluBf16(LaunchContext& launch, ggml_tensor* node);
 
 // An attention mask packed once for a step's attentions (ir FusedKind::
 // kAttentionMaskPack), as llmp.image.attention_mask_pack: `mask` F32 [C, R,

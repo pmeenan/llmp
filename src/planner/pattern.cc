@@ -1880,6 +1880,159 @@ void RmsNormPrepareRewrite(RewriteContext& c, const Match& m, std::size_t index)
   }
 }
 
+// glu_bf16_out (round 2): a split F32 SwiGLU or GeGLU-tanh whose only reader is
+// Convert(F32 -> BF16) (typically inserted by round-1 bf16_inputs before a
+// BF16-weight down projection) fuses into a direct BF16-output GLU, avoiding
+// the F32 intermediate write and read while preserving exact RNE BF16 bits.
+struct GluBf16OutDetail final : MatchDetail {
+  NodeId glu_id{};
+  NodeId conv_id{};
+};
+
+std::optional<Match> GluBf16OutMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& glu = c.node(anchor);
+  if (glu.key != Prim(Op::kGlu) || c.taken(anchor) || glu.nsrc != 2 || !glu.src[1].valid() ||
+      c.external(glu.out[0]))
+    return std::nullopt;
+  const auto gp = glu.Params<ir::GluParams>();
+  if ((gp.kind != ir::GluKind::kSwiGlu && gp.kind != ir::GluKind::kGeGluTanh) || gp.swapped)
+    return std::nullopt;
+  const ir::TensorDesc& g0 = c.tensor(glu.src[0]);
+  const ir::TensorDesc& g1 = c.tensor(glu.src[1]);
+  const ir::TensorDesc& go = c.tensor(glu.out[0]);
+  if (g0.format.encoding != format::Encoding::kF32 ||
+      g1.format.encoding != format::Encoding::kF32 ||
+      go.format.encoding != format::Encoding::kF32 || !ir::IsContiguous(g0) ||
+      !ir::IsContiguous(g1) || !ir::IsContiguous(go))
+    return std::nullopt;
+  const auto conv_opt = c.OnlyReader(glu.out[0]);
+  if (!conv_opt || !conv_opt->valid() || c.taken(*conv_opt)) return std::nullopt;
+  const NodeId conv_id = *conv_opt;
+  const ir::Node& conv = c.node(conv_id);
+  if (conv.key != Prim(Op::kConvert) || conv.nsrc != 1 || conv.src[0] != glu.out[0])
+    return std::nullopt;
+  const ir::TensorDesc& co = c.tensor(conv.out[0]);
+  if (co.format.encoding != format::Encoding::kBF16 || !ir::IsContiguous(co)) return std::nullopt;
+  const std::array<const ir::TensorDesc*, 2> src{&g0, &g1};
+  const std::array<const ir::TensorDesc*, 1> out{&co};
+  if (!HasCandidateNoAllocation(c, glu.key, src, out, glu.params)) return std::nullopt;
+  auto detail = std::make_shared<GluBf16OutDetail>();
+  detail->glu_id = anchor;
+  detail->conv_id = conv_id;
+  Match m;
+  m.nodes = {anchor, conv_id};
+  std::ranges::sort(m.nodes);
+  m.detail = std::move(detail);
+  if (!KeepsOrder(c, m)) return std::nullopt;
+  return m;
+}
+
+void GluBf16OutRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& detail = static_cast<const GluBf16OutDetail&>(*m.detail);
+  const NodeId id = m.nodes.at(index);
+  if (id != detail.glu_id) return;
+  const ir::Graph& g = c.original();
+  const ir::Node& glu = g.node(detail.glu_id);
+  const ir::Node& conv = g.node(detail.conv_id);
+  ContextOf(c, glu);
+  const std::array<TensorId, 2> src{c.Map(glu.src[0]), c.Map(glu.src[1])};
+  const std::array<ir::TensorDesc, 1> req{g.tensor(conv.out[0])};
+  c.Set(conv.out[0], c.builder().Emit(glu.key, glu.params, src, req)[0]);
+}
+
+// bf16_dense_glu (round 3): when a BF16-output split SwiGLU/GeGLU-tanh (from
+// round-2 glu_bf16_out) reads F32 dense outputs of BF16-weight MatMuls that
+// only it reads, record gate and up directly in BF16 (halving MLP intermediate
+// traffic and using BF16-output cuBLAS GEMM + vectorized BF16 GLU).
+struct Bf16DenseGluDetail final : MatchDetail {
+  NodeId gate_id{};
+  NodeId up_id{};
+  NodeId anchor{};
+};
+
+std::optional<Match> Bf16DenseGluMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& glu = c.node(anchor);
+  if (glu.key != Prim(Op::kGlu) || c.taken(anchor) || glu.nsrc != 2 || !glu.src[1].valid())
+    return std::nullopt;
+  const auto gp = glu.Params<ir::GluParams>();
+  if ((gp.kind != ir::GluKind::kSwiGlu && gp.kind != ir::GluKind::kGeGluTanh) || gp.swapped ||
+      c.tensor(glu.out[0]).format.encoding != format::Encoding::kBF16)
+    return std::nullopt;
+  const TensorId gate = glu.src[0];
+  const TensorId up = glu.src[1];
+  if (gate == up || c.external(gate) || c.external(up) || c.OnlyReader(gate) != anchor ||
+      c.OnlyReader(up) != anchor)
+    return std::nullopt;
+  const auto& gd = c.tensor(gate);
+  const auto& ud = c.tensor(up);
+  if (gd.format.encoding != format::Encoding::kF32 ||
+      ud.format.encoding != format::Encoding::kF32 || gd.format.layout != format::Layout::kDense ||
+      ud.format.layout != format::Layout::kDense || !ir::IsContiguous(gd) ||
+      !ir::IsContiguous(ud) || gd.shape().ne != ud.shape().ne)
+    return std::nullopt;
+  const NodeId gate_id = c.graph().producer(gate);
+  const NodeId up_id = c.graph().producer(up);
+  if (!gate_id.valid() || !up_id.valid() || gate_id == up_id || c.taken(gate_id) || c.taken(up_id))
+    return std::nullopt;
+  const auto is_bf16_prod = [&](const ir::Node& n, TensorId out) {
+    return n.key == Prim(Op::kMatMul) && n.nout == 1 && n.out[0] == out &&
+           c.tensor(n.src[0]).format.encoding == format::Encoding::kBF16 &&
+           c.tensor(n.src[1]).format.encoding == format::Encoding::kBF16 &&
+           c.tensor(n.src[1]).ne(1) > 16;
+  };
+  const ir::Node& gn = c.node(gate_id);
+  const ir::Node& un = c.node(up_id);
+  if (!is_bf16_prod(gn, gate) || !is_bf16_prod(un, up)) return std::nullopt;
+  const auto as_bf16 = [](const ir::TensorDesc& d) {
+    ir::TensorDesc r = d;
+    r.format.encoding = format::Encoding::kBF16;
+    r.nb = ir::NaturalStrides(r.format);
+    r.view_of = {};
+    r.view_offset = 0;
+    return r;
+  };
+  const ir::TensorDesc g_bf16 = as_bf16(gd);
+  const ir::TensorDesc u_bf16 = as_bf16(ud);
+  const auto prod_ok = [&](const ir::Node& n, const ir::TensorDesc& out_bf16) {
+    const std::array<const ir::TensorDesc*, 2> src{&c.tensor(n.src[0]), &c.tensor(n.src[1])};
+    const std::array<const ir::TensorDesc*, 1> out{&out_bf16};
+    return HasCandidateNoAllocation(c, n.key, src, out, n.params);
+  };
+  if (!prod_ok(gn, g_bf16) || !prod_ok(un, u_bf16)) return std::nullopt;
+  const std::array<const ir::TensorDesc*, 2> gsrc{&g_bf16, &u_bf16};
+  const std::array<const ir::TensorDesc*, 1> gout{&c.tensor(glu.out[0])};
+  if (!HasCandidateNoAllocation(c, glu.key, gsrc, gout, glu.params)) return std::nullopt;
+  auto detail = std::make_shared<Bf16DenseGluDetail>();
+  detail->gate_id = gate_id;
+  detail->up_id = up_id;
+  detail->anchor = anchor;
+  Match m;
+  m.nodes = {gate_id, up_id, anchor};
+  std::ranges::sort(m.nodes);
+  m.numerical_sites = {gate_id, up_id};
+  m.detail = std::move(detail);
+  if (!KeepsOrder(c, m)) return std::nullopt;
+  return m;
+}
+
+void Bf16DenseGluRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& detail = static_cast<const Bf16DenseGluDetail&>(*m.detail);
+  const NodeId id = m.nodes.at(index);
+  const ir::Node& n = c.original().node(id);
+  ContextOf(c, n);
+  const std::array<TensorId, 2> src{c.Map(n.src[0]), c.Map(n.src[1])};
+  if (id == detail.gate_id || id == detail.up_id) {
+    ir::TensorDesc out = c.original().tensor(n.out[0]);
+    out.format.encoding = format::Encoding::kBF16;
+    out.nb = ir::NaturalStrides(out.format);
+    const std::array<ir::TensorDesc, 1> req{out};
+    c.Set(n.out[0], c.builder().Emit(n.key, n.params, src, req)[0]);
+  } else {
+    const std::array<ir::TensorDesc, 1> req{c.original().tensor(n.out[0])};
+    c.Set(n.out[0], c.builder().Emit(n.key, n.params, src, req)[0]);
+  }
+}
+
 // bf16_glu_inputs (round 3): when a fused.glu_mul_mat's gate and up are F32
 // dense outputs of products (MatMul or prepared_fp4_product) read only by it,
 // and both producers accept BF16 output while glu_mul_mat accepts BF16 gate
@@ -3650,6 +3803,14 @@ constexpr std::array kPatterns = {
             .rewrite = &Bf16GluInputsRewrite,
             .numerical_change = NumericalChange::kBf16ProductInputAndResult,
             .round = 3},
+    Pattern{.name = "bf16_dense_glu",
+            .result = ir::Primitive(Op::kGlu),
+            .anchors = kGluAnchors,
+            .match = &Bf16DenseGluMatch,
+            .own_checks = true,
+            .rewrite = &Bf16DenseGluRewrite,
+            .numerical_change = NumericalChange::kBf16ProductInputAndResult,
+            .round = 3},
     Pattern{.name = "bf16_fp8_rows",
             .result = ir::Fused(FusedKind::kPreparedFp8Product),
             .anchors = kProductAndFusedAnchors,
@@ -3706,6 +3867,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &fusions::Rewrite,
             .numerical_change = NumericalChange::kBf16ProductInputAndResult,
+            .round = 2},
+    Pattern{.name = "glu_bf16_out",
+            .result = ir::Primitive(Op::kGlu),
+            .anchors = kGluAnchors,
+            .match = &GluBf16OutMatch,
+            .own_checks = true,
+            .rewrite = &GluBf16OutRewrite,
             .round = 2},
     Pattern{.name = "bf16_moe_down",
             .result = ir::Fused(FusedKind::kMoeCombine),

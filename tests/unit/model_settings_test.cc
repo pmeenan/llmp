@@ -933,19 +933,27 @@ TEST(ModelSettings, UnpinnedGemma3ClampsMaxSlotsToOneAboveWideContext) {
   EXPECT_THAT(settings.max_slots.basis, HasSubstr("Gemma3 recipe's one owner above 4096 tokens"));
 }
 
-// Gemma 2 and 3 keep their own 128 rows, a retired runner's constant: the
-// basis must not claim a GB10 measurement (D2f-2d review).
-TEST(ModelSettings, Gemma2And3KeepTheirOwnRowsWithAnUncalibratedBasis) {
+// Gemma 2 and 3 use the engine's default prefill chunk (4,096 rows), not the
+// retired runner's 128; Gemma 3 drops to 2,048 above 32,768 tokens.
+TEST(ModelSettings, Gemma2And3UseEngineDefaultPrefillRows) {
   for (const auto* architecture : {"gemma2", "gemma3"}) {
     SCOPED_TRACE(architecture);
     auto facts = Facts(architecture);
     facts.trained_context = 8192;
     facts.trained_context_from = "stored context";
     const auto s = Resolved(Model("gemma"), facts);
-    EXPECT_EQ(s.prefill_chunk.value, 128U);
-    EXPECT_THAT(s.prefill_chunk.basis, HasSubstr("runner envelope; uncalibrated"));
-    EXPECT_THAT(s.prefill_chunk.basis, Not(HasSubstr("measured on a GB10")));
+    EXPECT_EQ(s.prefill_chunk.value, 4096U);
+    EXPECT_EQ(s.prefill_chunk.source, SettingSource::kFallback);
+    EXPECT_THAT(s.prefill_chunk.basis, HasSubstr("the engine's default"));
   }
+  auto deep_facts = Facts("gemma3");
+  deep_facts.context_ceiling = 131072;
+  deep_facts.trained_context = 131072;
+  deep_facts.trained_context_from = "stored context";
+  auto entry = Model("gemma3-deep");
+  entry.overrides["context"] = std::int64_t{65536};
+  const auto deep = Resolved(entry, deep_facts);
+  EXPECT_EQ(deep.prefill_chunk.value, 2048U);
 }
 
 TEST(ModelSettings, GemmaDefaultsKeepAnUncalibratedFourOwnerPreference) {

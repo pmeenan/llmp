@@ -1173,6 +1173,13 @@ bool AcceptsSwiGluBf16(const ex::CapabilityQuery& q) {
   return Glu(q, ir::GluKind::kSwiGlu) && gate && up && out && gate->encoding == up->encoding &&
          gate->ne == up->ne && out->ne == gate->ne;
 }
+bool AcceptsGeGluBf16(const ex::CapabilityQuery& q) {
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  return Glu(q, ir::GluKind::kGeGluTanh) && gate && up && out && gate->encoding == up->encoding &&
+         gate->ne == up->ne && out->ne == gate->ne;
+}
 bool AcceptsAttentionF32(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::AttnParams>(q);
   const auto* query = Operand(q, 0);
@@ -5213,6 +5220,9 @@ const std::array kEntries = {
     Entry{kSwiGluBf16Name, Cap(P(Op::kGlu), kSwiGluBf16Rules, &AcceptsSwiGluBf16, true),
           "; selectable for the build's SASS architectures: a split SwiGLU of F32 or BF16 "
           "operands of one shape into BF16"},
+    Entry{kGeGluBf16Name, Cap(P(Op::kGlu), kSwiGluBf16Rules, &AcceptsGeGluBf16, true),
+          "; selectable for the build's SASS architectures: a split GeGLU (GELU-tanh) of F32 or "
+          "BF16 operands of one shape into BF16"},
     Entry{"ggml.swiglu", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGlu, true),
           "; selectable for the build's SASS architectures: split SwiGLU, not swapped"},
     Entry{"ggml.swiglu_clamp", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluClamp, true),

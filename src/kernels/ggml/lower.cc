@@ -2035,14 +2035,23 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     case Op::kGlu: {
       const auto p = n.Params<ir::GluParams>();
       if (s[1] == nullptr || p.swapped) return Refused("a GLU of one source");
-      // Recorded in BF16: the plan's selected llmp.image.swiglu_bf16
-      // (SwiGLU only; D-053, as the convolutions).
+      // Recorded in BF16: the plan's selected llmp.image.swiglu_bf16 or
+      // llmp.geglu_bf16 (D-053).
       if (out.format.encoding == Encoding::kBF16) {
-        if (p.kind != ir::GluKind::kSwiGlu) return Refused("a BF16 GLU other than SwiGLU");
-        if (&graph != &p_ ||
-            Selected(NodeId{static_cast<std::uint32_t>(&n - p_.nodes().data())}) != kSwiGluBf16Name)
-          return Refused("a BF16 SwiGLU needs its selected llmp.image.swiglu_bf16");
-        return SwiGluBf16(c_, s[0], s[1]);
+        const auto selected =
+            &graph == &p_ ? Selected(NodeId{static_cast<std::uint32_t>(&n - p_.nodes().data())})
+                          : std::string_view{};
+        if (p.kind == ir::GluKind::kSwiGlu) {
+          if (selected != kSwiGluBf16Name)
+            return Refused("a BF16 SwiGLU needs its selected llmp.image.swiglu_bf16");
+          return SwiGluBf16(c_, s[0], s[1]);
+        }
+        if (p.kind == ir::GluKind::kGeGluTanh) {
+          if (selected != kGeGluBf16Name)
+            return Refused("a BF16 GeGLU needs its selected llmp.geglu_bf16");
+          return GeGluBf16(c_, s[0], s[1]);
+        }
+        return Refused("a BF16 GLU other than SwiGLU or GeGLU-tanh");
       }
       switch (p.kind) {
         case ir::GluKind::kGeGluTanh:

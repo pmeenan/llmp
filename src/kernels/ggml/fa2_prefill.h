@@ -46,6 +46,7 @@ struct Args {
   int images = 1;
   int rows = 0, cells = 0, heads = 0, kv_heads = 0;
   float scale = 0;
+  float softcap = 0;  // 0: disabled; > 0: softcap * tanh(score * scale / softcap)
   // `classes` already holds this mask's classification at this tile geometry
   // (an earlier launch on the same mask wrote it): the pre-pass is skipped.
   bool classes_ready = false;

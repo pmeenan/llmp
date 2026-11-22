@@ -1723,9 +1723,13 @@ std::expected<void, KernelFailure> CheckFlashAttnFa2(const ggml_tensor* node) {
                            !AllCurrent({sinks}) || !Disjoint(node, sinks, false))) {
     return Rejected("sinks: one current F32 a query head");
   }
-  if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
-      ParamF32(node, 2) != 0.0f || node->op_params[4] != 0) {
-    return Rejected("no ALiBi, no logit soft-capping and no sparse bound");
+  const float scale = ParamF32(node, 0);
+  const float softcap = ParamF32(node, 2);
+  if (!std::isfinite(scale) || scale <= 0 || ParamF32(node, 1) != 0.0f ||
+      !std::isfinite(softcap) || softcap < 0.0f ||
+      (softcap > 0.0f && (!std::isfinite(scale / softcap) || !std::isfinite(1.0f / softcap))) ||
+      node->op_params[4] != 0) {
+    return Rejected("no ALiBi, finite non-negative softcap, and no sparse bound");
   }
   const auto head = q->ne[0];
   if ((head != 64 && head != 96 && head != 128 && head != 256) || k->ne[0] != head ||

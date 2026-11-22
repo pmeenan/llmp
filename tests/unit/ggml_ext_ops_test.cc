@@ -11201,4 +11201,141 @@ TEST_F(GgmlExtOpsTest, FlashAttnCausalMaskHintMatchesReferenceForCausalAndNonCau
   }
 }
 
+TEST_F(GgmlExtOpsTest, GeGluBf16MatchesFp64AndGeGluThenBf16) {
+  auto gelu_tanh_f64 = [](double x) {
+    constexpr double kCoefA = 0.044715;
+    constexpr double kSqrt2OverPi = 0.79788456080286535587989211986876;
+    return 0.5 * x * (1.0 + std::tanh(kSqrt2OverPi * x * (1.0 + kCoefA * x * x)));
+  };
+  for (const std::int64_t n : {std::int64_t{1024}, std::int64_t{1027}}) {
+    SCOPED_TRACE(n);
+    std::vector<float> g_f32(static_cast<std::size_t>(n));
+    std::vector<float> u_f32(static_cast<std::size_t>(n));
+    std::vector<ggml_bf16_t> g_bf16(static_cast<std::size_t>(n));
+    std::vector<ggml_bf16_t> u_bf16(static_cast<std::size_t>(n));
+    for (std::int64_t i = 0; i < n; ++i) {
+      const float gv = static_cast<float>((i % 37) - 18) * 0.17f;
+      const float uv = static_cast<float>((i % 29) - 14) * 0.13f;
+      g_f32[static_cast<std::size_t>(i)] = gv;
+      u_f32[static_cast<std::size_t>(i)] = uv;
+      g_bf16[static_cast<std::size_t>(i)] = ggml_fp32_to_bf16(gv);
+      u_bf16[static_cast<std::size_t>(i)] = ggml_fp32_to_bf16(uv);
+    }
+    // F32 inputs: compare against ggml_geglu_split -> Bf16 and FP64 truth.
+    auto* g_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, n, 1), g_f32);
+    auto* u_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, n, 1), u_f32);
+    auto* fused = Place(kg::GeGluBf16(c(), g_dev, u_dev));
+    auto* sep_f32 = Place(ggml_geglu_split(c(), g_dev, u_dev));
+    auto* sep_bf16 = Place(kg::ToBf16(c(), sep_f32));
+    ASSERT_TRUE(kg::RunGeGluBf16(launch(), fused));
+    ASSERT_TRUE(kg::GeGlu(launch(), sep_f32));
+    ASSERT_TRUE(kg::RunBf16(launch(), sep_bf16));
+    const auto got_fused = Download<ggml_bf16_t>(fused);
+    const auto got_sep = Download<ggml_bf16_t>(sep_bf16);
+    for (std::size_t i = 0; i < got_fused.size(); ++i) {
+      const float fv = ggml_bf16_to_fp32(got_fused[i]);
+      const float sv = ggml_bf16_to_fp32(got_sep[i]);
+      const double want = gelu_tanh_f64(g_f32[i]) * u_f32[i];
+      EXPECT_LE(std::abs(fv - sv), std::max(1e-5f, std::abs(sv) * 1e-2f)) << "i=" << i;
+      EXPECT_LE(std::abs(static_cast<double>(fv) - want),
+                std::max(5e-3, std::abs(want) * 1e-2))
+          << "i=" << i;
+    }
+    // BF16 inputs (Vec8 when n % 8 == 0, scalar tail when odd).
+    auto* gb_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, n, 1), g_bf16);
+    auto* ub_dev = Place(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, n, 1), u_bf16);
+    auto* bf16_out = Place(kg::GeGluBf16(c(), gb_dev, ub_dev));
+    ASSERT_TRUE(kg::RunGeGluBf16(launch(), bf16_out));
+    const auto got_bf16 = Download<ggml_bf16_t>(bf16_out);
+    for (std::size_t i = 0; i < got_bf16.size(); ++i) {
+      const float fv = ggml_bf16_to_fp32(got_bf16[i]);
+      const double want =
+          gelu_tanh_f64(ggml_bf16_to_fp32(g_bf16[i])) * ggml_bf16_to_fp32(u_bf16[i]);
+      EXPECT_LE(std::abs(static_cast<double>(fv) - want),
+                std::max(5e-3, std::abs(want) * 1e-2))
+          << "i=" << i;
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, FlashAttnFa2SoftcapMatchesFp64) {
+  constexpr std::size_t d = 128;
+  constexpr std::size_t hq = 4;
+  constexpr std::size_t hkv = 2;
+  constexpr std::size_t rows = 128;
+  constexpr std::size_t cells = 256;
+  constexpr float scale = 1.0f / 12.0f;  // 1 / sqrt(144), Gemma 2 27B
+  constexpr float softcap = 50.0f;
+
+  std::vector<float> q_host(d * rows * hq);
+  std::vector<ggml_fp16_t> k_host(d * cells * hkv);
+  std::vector<ggml_fp16_t> v_host(d * cells * hkv);
+  for (std::size_t i = 0; i < q_host.size(); ++i)
+    q_host[i] = static_cast<float>((i * 17) % 23 - 11) * 0.15f;
+  for (std::size_t i = 0; i < k_host.size(); ++i)
+    k_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 13) % 19 - 9) * 0.15f);
+  for (std::size_t i = 0; i < v_host.size(); ++i)
+    v_host[i] = ggml_fp32_to_fp16(static_cast<float>((i * 11) % 17 - 8) * 0.12f);
+
+  const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+  const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+  std::vector<ggml_fp16_t> mask_host(cells * rows, neg_inf);
+  for (std::size_t r = 0; r < rows; ++r) {
+    for (std::size_t col = 0; col <= r + 128; ++col) {
+      mask_host[r * cells + col] = zero;
+    }
+  }
+
+  auto* q_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, rows, hq, 1), q_host);
+  auto* k_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), k_host);
+  auto* v_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, hkv, 1), v_host);
+  auto* m_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, rows, 1, 1), mask_host);
+  auto* out = Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, m_dev, scale, 0.0f, softcap));
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  ASSERT_TRUE(kg::FlashAttnFa2(launch(), out));
+  // Subnormal softcap whose reciprocal overflows must be rejected.
+  auto* bad = Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, m_dev, scale, 0.0f,
+                                        std::numeric_limits<float>::denorm_min()));
+  EXPECT_FALSE(kg::CheckFlashAttnFa2(bad));
+  const auto got = Download<float>(out);
+
+  for (const std::size_t row : {std::size_t{0}, std::size_t{19}, std::size_t{127}}) {
+    for (const std::size_t head : {std::size_t{0}, hq - 1}) {
+      const std::size_t kv_head = head / (hq / hkv);
+      std::vector<double> scores(cells, -std::numeric_limits<double>::infinity());
+      double mx = -std::numeric_limits<double>::infinity();
+      for (std::size_t col = 0; col < cells; ++col) {
+        const double mval = ggml_fp16_to_fp32(mask_host[row * cells + col]);
+        if (!std::isfinite(mval)) continue;
+        double dot = 0.0;
+        for (std::size_t i = 0; i < d; ++i) {
+          const double qv = q_host[(head * rows + row) * d + i];
+          const double kv = ggml_fp16_to_fp32(k_host[(kv_head * cells + col) * d + i]);
+          dot += qv * kv;
+        }
+        const double s = static_cast<double>(softcap) *
+                             std::tanh(dot * static_cast<double>(scale) / softcap) +
+                         mval;
+        scores[col] = s;
+        mx = std::max(mx, s);
+      }
+      double sum = 0.0;
+      for (double& s : scores) {
+        s = std::isfinite(s) ? std::exp(s - mx) : 0.0;
+        sum += s;
+      }
+      double max_err = 0.0;
+      for (std::size_t i = 0; i < d; ++i) {
+        double acc = 0.0;
+        for (std::size_t col = 0; col < cells; ++col) {
+          acc += (scores[col] / sum) * ggml_fp16_to_fp32(v_host[(kv_head * cells + col) * d + i]);
+        }
+        const float gv = got[(row * hq + head) * d + i];
+        max_err = std::max(max_err, std::abs(static_cast<double>(gv) - acc));
+      }
+      EXPECT_LT(max_err, 5e-3) << "row=" << row << " head=" << head;
+    }
+  }
+}
+
 }  // namespace

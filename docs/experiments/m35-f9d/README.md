@@ -76,3 +76,49 @@ Medians over all repeats of both rounds per arm; D-085 bound: `native / vLLM >= 
 | `gemma-3-27b-it` | C1 decode | 4.222 | 4.085 | 1.034x | **PASS** |
 | `gemma-3-27b-it` | C2 decode | 8.163 | 8.250 | 0.989x | **PASS** |
 | `gemma-3-27b-it` | C4 decode | 15.644 | 15.998 | 0.978x | **PASS** |
+
+## F9d-BF16-PREFILL (2026-11-22)
+
+Generic shared dense BF16 prefill optimizations (D-107, zero model-specific hacks) closing the ~3.3x prefill gap on `gemma-2-27b-it` and `gemma-3-27b-it`:
+
+1. **Engine-default prefill chunks (`src/spec/mappings/gemma2.cc`, `src/spec/mappings/gemma3.cc`):** Removed the retired M3 runner's `.prefill_rows = 128` override (which forced 60 full 54.5 GB weight passes per 8K prefill, capping throughput at ~420-440 tok/s) so both inherit `kDefaultServingRecipe.prefill_rows = 4096` (with `.deep_context = 32768, .deep_prefill_rows = 2048` on Gemma 3).
+2. **BF16-output GeGLU kernel and bit-identical `glu_bf16_out` fusion (`src/kernels/ggml/ops_ext.cu`, `src/kernels/ggml/llmp_ops.{h,cc}`, `src/kernels/ggml/capabilities.cc`, `src/kernels/ggml/lower.cc`, `src/planner/pattern.cc`):** Added `llmp.geglu_bf16` (GELU-tanh twin of `llmp.image.swiglu_bf16`, supporting F32 or BF16 inputs with vectorized `uint4` Vec8 path into BF16) and round-2 pattern `glu_bf16_out` fusing `Op::kGlu(F32, F32)->F32` + `Op::kConvert(F32->BF16)` into direct BF16 GLU output.
+3. **FA2 prefill logit softcap (`src/kernels/ggml/fa2_prefill.{h,cu}`, `src/kernels/ggml/fa2_prefill_kernels.cu`, `src/kernels/ggml/validate_ext.cc`):** Enabled finite non-negative `softcap` in `FlashAttnFa2` via `FLASH_NAMESPACE::apply_softcap`, moving Gemma 2 27B prefill attention (`softcap=50.0`) from `ggml.flash_attn_ext.mma_common` to `FlashAttnFa2`.
+4. **D-126 BF16 dense GLU intermediates (`bf16_dense_glu` in `src/planner/pattern.cc`, `src/runtime/numerical_evidence.cc`):** Round-3 pattern recording BF16-weight `gate` and `up` products directly in BF16 when feeding a BF16-output split SwiGLU/GeGLU-tanh at prefill rows (`rows > 16`), qualified via `NumericalChange::kBf16ProductInputAndResult` on `sm_121` (`NVIDIA GB10`, 48 SMs, `ffn.glu` `gate`/`up`, `Encoding::kBF16`, `rows_per_owner = 4096, owners = 4`).
+
+### Provenance & Jobs
+
+- **Host:** `spark` (`spark-c4e2`), build `f9dpf-build7` (`~/src/llmp-f9dpf`, `spark-native`).
+- **Store:** `~/.local/share/llmp/m35-f9d/store` (unchanged artifacts `06a4ca76...` and `208ef050...`).
+- **Quality & GB10 unit tests (`f9dpf-qg2`, `--gpu-functional --mem 65G --owner f9dpf`):**
+  - `ggml_ext_ops_test --gtest_filter="*GeGluBf16*:*FlashAttnFa2Softcap*"`: 2/2 PASS (333 ms).
+  - `planner_test --gtest_filter="*GluBf16Out*:*Bf16DenseGlu*:*EveryRegisteredMatcher*"`: 3/3 PASS (1 ms).
+  - Commands: `./docs/experiments/m35-f9d/gate.sh native {g2,g3} {short,depth} 4096` + `compare`.
+- **Speed (`f9dpf-speed2`, `--gpu` exclusive, `--owner f9dpf`):**
+  - Commands: `./docs/experiments/m35-f9d/gate.sh speed-arm native g2 f9dpf2` and `./docs/experiments/m35-f9d/gate.sh speed-arm native g3 f9dpf2` (page cache dropped per arm; compared against the matched F9d `vLLM v0.33.0` BF16 baselines `speed-{g2,g3}-vllm-b{1,2}`).
+
+### Quality (`f9dpf-qg2`, `prefill_chunk = 4096`, vs `transformers` BF16 `sdpa`)
+
+| Model | Phase | Targets | Baseline (`chunk=512`, mean \|dNLL\| / hard / PPL%) | F9d-BF16-PREFILL (`chunk=4096`, mean \|dNLL\| / hard / PPL%) |
+| --- | --- | ---: | --- | --- |
+| `gemma-2-27b-it` | short | 1,023 | 0.04820 / 0 / -0.2239% | 0.04852 / 0 / -0.2492% |
+| `gemma-2-27b-it` | depth | 8,190 | 0.05577 / 4 / -0.2212% | 0.05577 / 3 / -0.2392% |
+| `gemma-3-27b-it` | short | 1,023 | 0.02847 / 0 / -0.0162% | 0.02801 / 0 / -0.1255% (**PASS**) |
+| `gemma-3-27b-it` | depth | 9,215 | 0.02710 / 0 / -0.1724% | 0.02743 / 0 / -0.1836% |
+
+### Speed (`f9dpf-speed2`, `--gpu` exclusive, vs `vLLM v0.33.0` BF16)
+
+| Model | Cell | Baseline Native (tok/s) | New Native (tok/s) | vLLM (tok/s) | Ratio (new / vLLM) | Speedup vs Baseline | Verdict |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `gemma-2-27b-it` | 8K prefill (`7680`) | 418.16 | 1341.64 | 1382.04 | 0.971x | 3.21x | **PASS** |
+| `gemma-2-27b-it` | 1K C1 prefill (`1024`) | 435.78 | 1278.63 | 1344.35 | 0.951x | 2.93x | **PASS** |
+| `gemma-2-27b-it` | 8K decode (`7680` slope) | 4.055 | 4.056 | 3.296 | 1.230x | 1.00x | **PASS** |
+| `gemma-2-27b-it` | C1 decode | 4.185 | 4.186 | 3.406 | 1.229x | 1.00x | **PASS** |
+| `gemma-2-27b-it` | C2 decode | 8.107 | 8.083 | 8.097 | 0.998x | 1.00x | **PASS** |
+| `gemma-2-27b-it` | C4 decode | 15.689 | 15.625 | 15.789 | 0.990x | 1.00x | **PASS** |
+| `gemma-3-27b-it` | 8K prefill (`8192`) | 440.63 | 1322.67 | 1442.90 | 0.917x | 3.00x | **PASS** |
+| `gemma-3-27b-it` | 1K C1 prefill (`1024`) | 438.42 | 1194.29 | 1352.21 | 0.883x | 2.72x | near (0.883x) |
+| `gemma-3-27b-it` | 8K decode (`8192` slope) | 4.176 | 4.165 | 4.046 | 1.029x | 1.00x | **PASS** |
+| `gemma-3-27b-it` | C1 decode | 4.222 | 4.211 | 4.085 | 1.031x | 1.00x | **PASS** |
+| `gemma-3-27b-it` | C2 decode | 8.163 | 8.112 | 8.250 | 0.983x | 0.99x | **PASS** |
+| `gemma-3-27b-it` | C4 decode | 15.644 | 15.564 | 15.998 | 0.973x | 0.99x | **PASS** |

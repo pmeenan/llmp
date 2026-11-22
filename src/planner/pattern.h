@@ -49,6 +49,13 @@
 //   bf16_glu           qualified: an MLP's gate and up products of BF16 weights
 //                      into BF16 from their input converted once, the
 //                      SwiGLU into BF16, the down product from it
+//   glu_bf16_out       default (round 2): a split SwiGLU/GeGLU-tanh whose sole
+//                      reader is Convert(F32 -> BF16) fuses into a direct BF16
+//                      GLU output (bit-identical; eliminates the F32 GLU write)
+//   bf16_dense_glu     qualified (round 3): a BF16-output SwiGLU/GeGLU-tanh
+//                      whose F32 gate and up come from BF16-weight products
+//                      records gate and up directly in BF16 (halving MLP
+//                      intermediate traffic and accelerating cuBLAS BF16 GEMMs)
 //   (round 1, over round 0's results:)
 //   split_gated_residual_modulate default: a split residual and the split
 //                      modulation of its sum, one pass

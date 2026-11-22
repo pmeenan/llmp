@@ -35,6 +35,11 @@ constexpr std::string_view kQ35Mlx3Digest =
 constexpr std::string_view kQ27Nv4Bf16Report = "docs/experiments/m35-q27-nv4-bf16/README.md";
 constexpr std::string_view kQ27Nv4Bf16Digest =
     "a6ce236e72d53f95602135bff1a867864006a19dc64ab42e049c710f87ee9851";
+// F9d-BF16-PREFILL: BF16 dense gate/up outputs into GeGluBf16/SwiGluBf16 on sm_121
+// (docs/experiments/m35-f9d/README.md).
+constexpr std::string_view kF9dBf16PrefillReport = "docs/experiments/m35-f9d/README.md";
+constexpr std::string_view kF9dBf16PrefillDigest =
+    "3cbb50984d09d33fb317dbeeda3ead4875ffaf9e4400ff7b2aa6f63aff2c5565";
 // INK-8: CUTLASS SM120 block-scaled MXFP8 W8A8 grouped GEMM for routed experts
 // (docs/experiments/m35-ink8/README.md).
 constexpr std::string_view kInk8Report = "docs/experiments/m35-ink8/README.md";
@@ -359,6 +364,18 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kNvfp4,
+                               .scope = kGluBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.bf16_input_and_result",
+                               .report = kF9dBf16PrefillReport,
+                               .digest = kF9dBf16PrefillDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kBf16,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
                                .owners = 4},

@@ -19,7 +19,7 @@
 // - per-head sinks join each row's normalizer at the end (llama.cpp's
 //   arithmetic: the sink a logit of no value);
 // - output is F32 at any row and head stride, written from the accumulators;
-// - no dropout, ALiBi, softcap, split-KV, paging or LSE; K/V cells a whole
+// - no dropout, ALiBi, split-KV, paging or LSE; K/V cells a whole
 //   number of key tiles (the caller checks); query tiles run heaviest first.
 
 #include <cuda_fp16.h>
@@ -395,8 +395,11 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   if constexpr (KT::Share_Q_K_smem) copy_first_k();
 
   FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
-  const float inv_scale = 1.0f / p.scale;
-  const float scale_log2 = p.scale * static_cast<float>(M_LOG2E);
+  const bool has_softcap = p.softcap > 0.0f;
+  const float softcap_inv = has_softcap ? (p.scale / p.softcap) : 0.0f;
+  const float post_scale = has_softcap ? p.softcap : p.scale;
+  const float inv_scale = 1.0f / post_scale;
+  const float scale_log2 = post_scale * static_cast<float>(M_LOG2E);
 
   // One key tile. kEdge: the first tile, or a band or mixed one (the mask
   // applied, Check_inf); otherwise an open tile after the first, FA2's
@@ -455,6 +458,9 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     FLASH_NAMESPACE::gemm</*A_in_regs=*/KT::Is_Q_in_regs>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma,
                                                           smem_tiled_copy_Q, smem_tiled_copy_K,
                                                           smem_thr_copy_Q, smem_thr_copy_K);
+    if (has_softcap) {
+      FLASH_NAMESPACE::apply_softcap(acc_s, softcap_inv);
+    }
     if (band) {  // visible exactly where lo <= column - row <= hi (the mask's zeros)
       // FA2's local mask over the tile's own coordinates: as many key as query
       // positions (no offset), the window lo below and hi above the diagonal.

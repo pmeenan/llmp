@@ -288,6 +288,7 @@ inline constexpr std::string_view kHcLoName = "llmp.hc.lo";
 inline constexpr std::string_view kSpatialChannelNormName = "llmp.image.spatial_channel_norm";
 inline constexpr std::string_view kNormRopeSectionsName = "llmp.image.rms_norm_mul_rope_sections";
 inline constexpr std::string_view kSwiGluBf16Name = "llmp.image.swiglu_bf16";
+inline constexpr std::string_view kGeGluBf16Name = "llmp.geglu_bf16";
 inline constexpr std::string_view kGemmBf16LtName = "llmp.gemm.bf16_lt";
 inline constexpr std::string_view kAttentionMaskPackName = "llmp.image.attention_mask_pack";
 inline constexpr std::string_view kRopeTableName = "llmp.image.rope_table";

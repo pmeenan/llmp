@@ -399,6 +399,8 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_glu_inputs", kElidesNothing},
     {"bf16_fp8_rows", kElidesNothing},
     {"bf16_glu", kElidesNothing},
+    {"glu_bf16_out", kElidesNothing},
+    {"bf16_dense_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"bf16_moe_down", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -3872,6 +3874,129 @@ TEST(PlannerPatternTest, Bf16GluRecordsTheMlpInBf16) {
   EXPECT_TRUE(Patterns(NumericalPlanOf(graph({.f32_down = true}), r, on,
                                        {NumericalChange::kBf16SwiGluIntermediates}))
                   .empty());
+}
+
+TEST(PlannerPatternTest, GluBf16OutFusesSplitGluAndBf16Convert) {
+  static constexpr std::array kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
+  static constexpr std::array kBf16Only = {Encoding::kBF16};
+  static constexpr std::array kGluBf16Rules = {
+      ex::OperandRule{.operand = 0, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kBf16Only}};
+  std::vector<ex::Implementation> impls = Everything();
+  impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
+  impls.push_back(Fake("llmp.image.swiglu_bf16",
+                       ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                      .operands = kGluBf16Rules,
+                                      .accepts = [](const ex::CapabilityQuery& q) {
+                                        if (q.params.size() != sizeof(ir::GluParams)) return false;
+                                        ir::GluParams p{};
+                                        std::memcpy(&p, q.params.data(), sizeof(p));
+                                        return p.kind == ir::GluKind::kSwiGlu;
+                                      }}));
+  impls.push_back(Fake("llmp.geglu_bf16",
+                       ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                      .operands = kGluBf16Rules,
+                                      .accepts = [](const ex::CapabilityQuery& q) {
+                                        if (q.params.size() != sizeof(ir::GluParams)) return false;
+                                        ir::GluParams p{};
+                                        std::memcpy(&p, q.params.data(), sizeof(p));
+                                        return p.kind == ir::GluKind::kGeGluTanh;
+                                      }}));
+  const ex::Registry r = Registry(std::move(impls));
+  for (const ir::GluKind kind : {ir::GluKind::kSwiGlu, ir::GluKind::kGeGluTanh}) {
+    SCOPED_TRACE(kind == ir::GluKind::kSwiGlu ? "swiglu" : "geglu");
+    ir::Builder b;
+    const TensorId g = b.Input(F32({64, 32}));
+    const TensorId u = b.Input(F32({64, 32}));
+    const TensorId glu = b.Glu(g, u, ir::GluParams{.kind = kind});
+    const TensorId bf16 = b.Convert(glu, Encoding::kBF16);
+    b.Output(bf16);
+    const StepPlan p = PlanOf(Finish(b), r);
+    EXPECT_EQ(Patterns(p), std::vector<std::string_view>{"glu_bf16_out"});
+    std::size_t glus = 0, converts = 0;
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Primitive(Op::kGlu)) {
+        ++glus;
+        EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kBF16);
+      }
+      converts += n.key == ir::Primitive(Op::kConvert);
+    }
+    EXPECT_EQ(glus, 1U);
+    EXPECT_EQ(converts, 0U);
+  }
+  // Refusal: when the F32 GLU output has a second reader, do not elide it.
+  {
+    ir::Builder b;
+    const TensorId g = b.Input(F32({64, 32}));
+    const TensorId u = b.Input(F32({64, 32}));
+    const TensorId glu = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kGeGluTanh});
+    b.Output(b.Convert(glu, Encoding::kBF16));
+    b.Output(b.Scale(glu, 2.0F));
+    const StepPlan p = PlanOf(Finish(b), r);
+    EXPECT_TRUE(Patterns(p).empty());
+  }
+}
+
+TEST(PlannerPatternTest, Bf16DenseGluRecordsGateAndUpInBf16WhenQualified) {
+  static constexpr std::array kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
+  static constexpr std::array kBf16Only = {Encoding::kBF16};
+  static constexpr std::array kGluBf16Rules = {
+      ex::OperandRule{.operand = 0, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = 1, .encodings = kF32OrBf16},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kBf16Only}};
+  static constexpr std::array kBf16MatMulRules = {
+      ex::OperandRule{.operand = 0, .encodings = kBf16Only},
+      ex::OperandRule{.operand = 1, .encodings = kBf16Only},
+      ex::OperandRule{.operand = ex::kOutputOperand, .encodings = kF32OrBf16}};
+  std::vector<ex::Implementation> impls = Everything();
+  impls.push_back(Fake("t.convert", Any(ir::Primitive(Op::kConvert))));
+  impls.push_back(Fake("llmp.gemm.bf16",
+                       ex::Capability{.op = ir::Primitive(Op::kMatMul),
+                                      .operands = kBf16MatMulRules}));
+  impls.push_back(Fake("llmp.geglu_bf16",
+                       ex::Capability{.op = ir::Primitive(Op::kGlu),
+                                      .operands = kGluBf16Rules,
+                                      .accepts = [](const ex::CapabilityQuery& q) {
+                                        if (q.params.size() != sizeof(ir::GluParams)) return false;
+                                        ir::GluParams p{};
+                                        std::memcpy(&p, q.params.data(), sizeof(p));
+                                        return p.kind == ir::GluKind::kGeGluTanh;
+                                      }}));
+  const ex::Registry r = Registry(std::move(impls));
+  auto build_graph = [](std::uint64_t rows) {
+    ir::Builder b;
+    const TensorId wg = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({64, 128})), W(0));
+    const TensorId wu = b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({64, 128})), W(1));
+    const TensorId x = b.Input(ir::Dense(Encoding::kBF16, ir::ShapeOf({64, rows})));
+    const TensorId g = b.MatMul(wg, x);
+    const TensorId u = b.MatMul(wu, x);
+    const TensorId glu = b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kGeGluTanh});
+    b.Output(b.Convert(glu, Encoding::kBF16));
+    return Finish(b);
+  };
+  // Without D-126 numerical authority: glu_bf16_out fires, bf16_dense_glu stays blocked.
+  {
+    const StepPlan p = PlanOf(build_graph(32), r);
+    EXPECT_EQ(Patterns(p), std::vector<std::string_view>{"glu_bf16_out"});
+  }
+  // With D-126 numerical authority (rows > 16): both glu_bf16_out and bf16_dense_glu fire.
+  {
+    const StepPlan p =
+        NumericalPlanOf(build_graph(32), r, {}, {NumericalChange::kBf16ProductInputAndResult});
+    EXPECT_EQ(std::ranges::count(Patterns(p), "bf16_dense_glu"), 1);
+    for (const ir::Node& n : p.graph.nodes()) {
+      if (n.key == ir::Primitive(Op::kMatMul)) {
+        EXPECT_EQ(p.graph.tensor(n.out[0]).format.encoding, Encoding::kBF16);
+      }
+    }
+  }
+  // Refusal at decode rows (<= 16): bf16_dense_glu does not fire.
+  {
+    const StepPlan p =
+        NumericalPlanOf(build_graph(16), r, {}, {NumericalChange::kBf16ProductInputAndResult});
+    EXPECT_EQ(std::ranges::count(Patterns(p), "bf16_dense_glu"), 0);
+  }
 }
 
 TEST(PlannerPatternTest, SplitModulationAndGatedResidualFuseTheirConditioning) {
@@ -7780,6 +7905,12 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"bf16_glu_inputs",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
+      {"glu_bf16_out",
+       "PlannerPatternTest.GluBf16OutFusesSplitGluAndBf16Convert",
+       "PlannerPatternTest.GluBf16OutFusesSplitGluAndBf16Convert"},
+      {"bf16_dense_glu",
+       "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified",
+       "PlannerPatternTest.Bf16DenseGluRecordsGateAndUpInBf16WhenQualified"},
       {"bf16_fp8_rows",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},

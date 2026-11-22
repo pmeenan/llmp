@@ -656,6 +656,79 @@ __global__ void RopeTableKernel(const std::int32_t* __restrict__ pos0,
   }
 }
 
+__device__ __forceinline__ float GeluTanh(float x) {
+  constexpr float kCoefA = 0.044715f;
+  constexpr float kSqrt2OverPi = 0.79788456080286535587989211986876f;
+  return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * x * (1.0f + kCoefA * x * x)));
+}
+
+__global__ void GeGluToBf16Vec8Kernel(const uint4* __restrict__ gate, const uint4* __restrict__ up,
+                                      uint4* __restrict__ dst_bf16, std::int64_t chunks) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= chunks) return;
+  const uint4 g_vec = gate[idx];
+  const uint4 u_vec = up[idx];
+  const auto* g_pairs = reinterpret_cast<const nv_bfloat162*>(&g_vec);
+  const auto* u_pairs = reinterpret_cast<const nv_bfloat162*>(&u_vec);
+  uint4 out_vec;
+  auto* out_pairs = reinterpret_cast<nv_bfloat162*>(&out_vec);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 g2 = __bfloat1622float2(g_pairs[i]);
+    const float2 u2 = __bfloat1622float2(u_pairs[i]);
+    out_pairs[i] = __floats2bfloat162_rn(GeluTanh(g2.x) * u2.x, GeluTanh(g2.y) * u2.y);
+  }
+  dst_bf16[idx] = out_vec;
+}
+
+template <typename InT>
+__global__ void GeGluToBf16ScalarKernel(const InT* __restrict__ gate, const InT* __restrict__ up,
+                                        nv_bfloat16* __restrict__ dst_bf16, std::int64_t n) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float g0;
+  float u0;
+  if constexpr (std::is_same_v<InT, nv_bfloat16>) {
+    g0 = __bfloat162float(gate[i]);
+    u0 = __bfloat162float(up[i]);
+  } else {
+    g0 = gate[i];
+    u0 = up[i];
+  }
+  dst_bf16[i] = __float2bfloat16_rn(GeluTanh(g0) * u0);
+}
+
+template <typename InT>
+__global__ void GeGluToBf16Kernel(const InT* __restrict__ gate, const InT* __restrict__ up,
+                                  nv_bfloat16* __restrict__ dst_bf16, std::int64_t n) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::int64_t base = idx * 2;
+  if (base + 1 < n) {
+    float2 g2;
+    float2 u2;
+    if constexpr (std::is_same_v<InT, nv_bfloat16>) {
+      g2 = __bfloat1622float2(reinterpret_cast<const nv_bfloat162*>(gate)[idx]);
+      u2 = __bfloat1622float2(reinterpret_cast<const nv_bfloat162*>(up)[idx]);
+    } else {
+      g2 = reinterpret_cast<const float2*>(gate)[idx];
+      u2 = reinterpret_cast<const float2*>(up)[idx];
+    }
+    reinterpret_cast<nv_bfloat162*>(dst_bf16)[idx] =
+        __floats2bfloat162_rn(GeluTanh(g2.x) * u2.x, GeluTanh(g2.y) * u2.y);
+  } else if (base < n) {
+    float g0;
+    float u0;
+    if constexpr (std::is_same_v<InT, nv_bfloat16>) {
+      g0 = __bfloat162float(gate[base]);
+      u0 = __bfloat162float(up[base]);
+    } else {
+      g0 = gate[base];
+      u0 = up[base];
+    }
+    dst_bf16[base] = __float2bfloat16(GeluTanh(g0) * u0);
+  }
+}
+
 __global__ void SwiGluToBf16Vec8Kernel(const uint4* __restrict__ gate, const uint4* __restrict__ up,
                                        uint4* __restrict__ dst_bf16, std::int64_t chunks) {
   const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1333,6 +1406,12 @@ std::expected<void, KernelFailure> RunSwiGluBf16(LaunchContext& launch, ggml_ten
                       node->data);
 }
 
+std::expected<void, KernelFailure> RunGeGluBf16(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckGeGluBf16(node); !checked) return checked;
+  return GeGluToBf16(launch, node->src[0], node->src[1], node->src[0]->type == GGML_TYPE_BF16,
+                     node->data);
+}
+
 std::expected<void, KernelFailure> RunNormRopeSections(LaunchContext& launch, ggml_tensor* node) {
   const auto args = CheckNormRopeSections(node);
   if (!args) return std::unexpected(args.error());
@@ -1385,6 +1464,54 @@ std::expected<void, KernelFailure> SwiGluToBf16(LaunchContext& launch, const ggm
       } else {
         SwiGluToBf16Kernel<<<blocks, 256, 0, ctx.stream()>>>(
             static_cast<const float*>(g_raw), static_cast<const float*>(u_raw), out_ptr, n);
+      }
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> GeGluToBf16(LaunchContext& launch, const ggml_tensor* gate,
+                                               const ggml_tensor* up, bool bf16_inputs, void* dst) {
+  const std::int64_t n = ggml_nelements(gate);
+  const void* g_raw = gate->data;
+  const void* u_raw = up->data;
+  return launch.Run(base::Bytes(0), [=](ggml_backend_cuda_context& ctx) {
+    auto* out_ptr = static_cast<nv_bfloat16*>(dst);
+    if (bf16_inputs && (n % 8) == 0 && (reinterpret_cast<std::uintptr_t>(g_raw) % 16) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(u_raw) % 16) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(out_ptr) % 16) == 0) {
+      const std::int64_t chunks = n / 8;
+      const unsigned blocks = static_cast<unsigned>((chunks + 255) / 256);
+      GeGluToBf16Vec8Kernel<<<blocks, 256, 0, ctx.stream()>>>(
+          static_cast<const uint4*>(g_raw), static_cast<const uint4*>(u_raw),
+          reinterpret_cast<uint4*>(out_ptr), chunks);
+    } else {
+      const std::uintptr_t in_align = bf16_inputs ? alignof(nv_bfloat162) : alignof(float2);
+      const bool pair_aligned =
+          (reinterpret_cast<std::uintptr_t>(g_raw) % in_align) == 0 &&
+          (reinterpret_cast<std::uintptr_t>(u_raw) % in_align) == 0 &&
+          (reinterpret_cast<std::uintptr_t>(out_ptr) % alignof(nv_bfloat162)) == 0;
+      if (pair_aligned) {
+        const std::int64_t pairs = (n + 1) / 2;
+        const unsigned blocks = static_cast<unsigned>((pairs + 255) / 256);
+        if (bf16_inputs) {
+          GeGluToBf16Kernel<<<blocks, 256, 0, ctx.stream()>>>(
+              static_cast<const nv_bfloat16*>(g_raw), static_cast<const nv_bfloat16*>(u_raw),
+              out_ptr, n);
+        } else {
+          GeGluToBf16Kernel<<<blocks, 256, 0, ctx.stream()>>>(
+              static_cast<const float*>(g_raw), static_cast<const float*>(u_raw), out_ptr, n);
+        }
+      } else {
+        const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+        if (bf16_inputs) {
+          GeGluToBf16ScalarKernel<<<blocks, 256, 0, ctx.stream()>>>(
+              static_cast<const nv_bfloat16*>(g_raw), static_cast<const nv_bfloat16*>(u_raw),
+              out_ptr, n);
+        } else {
+          GeGluToBf16ScalarKernel<<<blocks, 256, 0, ctx.stream()>>>(
+              static_cast<const float*>(g_raw), static_cast<const float*>(u_raw), out_ptr, n);
+        }
       }
     }
     CUDA_CHECK(cudaGetLastError());

@@ -883,6 +883,12 @@ LLMP_GGML_RECIPE(kSwiGluBf16Name, llmp::ir::Primitive(llmp::ir::Op::kGlu),
                  1, ([](ConstNodes n) { return CheckSwiGluBf16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSwiGluBf16(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kGeGluBf16Name, llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "GeGluToBf16Kernel: gelu_tanh(gate) * up of F32 or BF16 operands into BF16, "
+                 "eight values a thread where aligned",
+                 1, ([](ConstNodes n) { return CheckGeGluBf16(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGeGluBf16(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gated_delta_net.columns", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
                  "GdnColumnsKernel<4>: gated_delta_net_cuda<128>'s per-column arithmetic, four "
                  "value columns a warp, four warps a block",
