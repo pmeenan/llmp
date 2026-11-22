@@ -259,7 +259,8 @@ new pin or source change.
 | [Muse Glimmer 30B GGUF](#muse-glimmer-30b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 131,072, 12 slots, prefill chunk 1,024; the checkpoint's and the GGUF's chat templates through the interpreter | passes its pre-registered bounds against llama.cpp v0.6.0 in all 10 comparisons (five reference geometries, short and depth); 8K/32K prefill +10.1%/+9.1% and decode +2.7%/+3.6%; C1–C12 medians +1.6%, +0.4%, −1.2%, −1.1%, −8.4%, greedy rule 0 breaks; memory 1.096×; 131K in 150.5 s against 162.8 s; swap 12/12 exact; NVFP4 (ModelOpt) and EXL3 (4.0 bpw) import and pass their short gates against vLLM (on the bound file's floor of 1 hard mismatch, the prose rule gives 0) and ExLlamaV3, with 8K prefill −65.7% and −76.7% (EXL3 decode −20.1%) recorded as failures |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (Qwen3.5-4B NVFP4 GGUF, Qwen3.6-35B-A3B MLX) | target | quality-gated (F17; 4B passes on BF16 truth, 35B depth hard mismatches open), not approved | speed below D-085 (8K prefill 35B 0.48 (Q35PF), 4B 1.048 (Q35-DQ); 35B C4 0.72; 4B C4 1.037 met, Q35-C9); plan.md Q35 |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
-| [Kimi Linear, GLM-4.7/5.1 (mapping spike)](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Kimi-Linear-48B-A3B-Instruct Q8_0](#kimi-linear-48b-a3b-instruct-q8_0-gguf) | target | Served (M3.5, on the shared engine): context 8,192, 4 slots (`kimi-linear-48b-a3b-instruct-q8_0`) | passes pre-registered 5-geometry self-variance bounds against `llama.cpp` v0.9.0 (`cd959bae b12110`) on short (1,023 targets, worst PPL +1.2172% ≤ 2.6685%, mean \|ΔNLL\| 0.08061 ≤ 0.108, hard 5 ≤ 15) and depth (9,215 targets, worst PPL +0.2136% ≤ 2.0000%, mean 0.07031 ≤ 0.090, hard 15 ≤ 39), and 4-slot contamination is clean; speed against `llama-server` v0.9.0 passes every cell: 8K prefill 1.809× (2,650.4 vs 1,464.7 tok/s), 8K decode 1.070× (56.59 vs 52.88), C1/C2/C4 1.033×/1.045×/1.072× ([bring-up](experiments/m35-f6-kimi/README.md), [speed](experiments/m35-f6-kimi/speed-opt.md)) |
+| [Kimi Linear, GLM-4.7/5.1 (mapping spike)](#kimi-linear-glm-47-and-mistral-small-4) | target | `Kimi-Linear-48B-A3B-Instruct Q8_0`, `GLM-4.7-Flash Q8_0` and `Mistral Small 4 119B` GGUFs served in their own sections; `THUDM/GLM-4.7-EXL3` and other Kimi/GLM quants remain Spec & Importer Only (M3.5; reference comparison open) | import-only for unserved quants (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Mistral Small 4 119B](#mistral-small-4-119b) MXFP4_MOE, UD-Q4_K_XL, EXL3 2.03/3.03/4.03 | target | GGUF served: quality-gated against llama.cpp, faster than llama.cpp v1.0.0 in every speed cell; EXL3 quality-gated against ExLlamaV3 (every cell passes) but slower (decode 0.86-0.89x, 2.03 decode 0.95-0.97x at C1/C2/C4 and C1 after 8,192 after D2f-2c's graph capture ([D2f-2c](experiments/m35-d2f2c/README.md)), prefill 0.37-0.40x, 2.03 0.69x after F8b's fused prefill MoE ([F8b](experiments/m35-f8b-exl3-speed/README.md)); open); the two GGUFs approved in `runtime/approvals.cc` (EXL3 not approved until its speed gate passes) (F8, [report](experiments/m35-f8-mistral-small-4/README.md)) | GGUF context 8,192 (no Llama 4 query scale stated) |
 | [Inkling 2 Mini](experiments/m35-ink4/README.md#ink-4b-the-full-model-logits-gate-against-vllm-2026-11-21-failed-on-an-nvfp4-scale-atom-import-bug-passes-after-its-fix) official NVFP4 + MXFP8 ModelOpt (`thinkingmachines/Inkling-2-Mini@ed40e7da`, text only) | target (candidate) | quality-gated, speed and drafter open: teacher-forced top-20 against vLLM within its cross-geometry spread on the depth set (9,215) and 5 of 6 short-set metrics; the short PPL is 0.47% below the PR's F32 truth where vLLM is 2.07% above it (closer to the truth on every axis, rule 11); published on spark-b `f447ea0a…` (content `5d3f85d1…`), not approved (INK-4b) | quality-gated; speed vs vLLM C1/C2/C4 and 8K, the DSpark drafter, the vision tower, GGUF and MLX open (plan.md INK) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Llama 4 Scout GGUF UD-Q4_K_XL approved (text; F7a, APPR); gpt-oss-120b, gpt-oss-20b and Muse Glimmer 30B served; the rest (MiMo-2, Qwen3-Next, LFM2, MiniMax, Tiny-Aya, other Scout and gpt-oss formats) spec and importer only (M3.5; reference comparison open) | Scout: quality against llama.cpp, speed above or within D-085 (section below); others import-only (swiglu_oai, separate output gate, expert/router bias) |
@@ -2144,16 +2145,46 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 
 ## Kimi Linear, GLM-4.7 and Mistral Small 4
 
-- **Architectures:** `kimi_linear`, `deepseek2` (GLM-4.7-Flash / GLM-5.1), and `mistral4`
+- **Architectures:** `kimi-linear` (`kimi_linear`), `deepseek2` (GLM-4.7-Flash / GLM-5.1), and `mistral4`
   (Mistral-Small-4-119B-2603).
-- **Checkpoints:** `moonshotai/Kimi-Linear-48B-A3B-Instruct-Q8_0`, `THUDM/GLM-4.7-Flash-Q8_0`,
-  `THUDM/GLM-4.7-EXL3`, and `mistralai/Mistral-Small-4-119B-2603-UD-Q4_K_XL`.
-- **Status (`Spec & Importer Only`):** Tested through native component reference execution, graph decomposition,
-  and declarative mapping synthesis; real-weight reference output comparisons remain open
+- **Checkpoints:** `moonshotai/Kimi-Linear-48B-A3B-Instruct-Q8_0` (now served and approved; see
+  [Kimi-Linear-48B-A3B-Instruct Q8_0 GGUF](#kimi-linear-48b-a3b-instruct-q8_0-gguf)),
+  `THUDM/GLM-4.7-Flash-Q8_0` (served; see [GLM-4.7-Flash Q8_0 GGUF](#glm-47-flash-q8_0-gguf)),
+  `THUDM/GLM-4.7-EXL3`, and `mistralai/Mistral-Small-4-119B-2603-UD-Q4_K_XL` (served; see
+  [Mistral Small 4 119B](#mistral-small-4-119b)).
+- **Status (`Spec & Importer Only` for remaining unserved variants):** Tested through native
+  component reference execution, graph decomposition, and declarative mapping synthesis; real-weight
+  reference output comparisons remain open for `THUDM/GLM-4.7-EXL3` and other unserved quants
   ([KDA/MLA report](experiments/m35-mla-kda-and-mamba2-components/README.md),
   [mappings report](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
   Supports Kimi Delta Attention (`attention.kda`), split `k_b`/`v_b` MLA projections
   (`attention.mla`), and unweighted QK-norm with YaRN RoPE scaling.
+
+## Kimi-Linear-48B-A3B-Instruct Q8_0 GGUF
+
+- **Architecture:** `kimi-linear` (`spec/mappings/mla.cc` `KimiLinearMapping`): 27 layers (20
+  `attention.kda` layers + 7 `attention.mla` NoPE split-`k_b`/`v_b` layers), layer 0 dense SwiGLU,
+  layers 1–26 256-expert top-8 sigmoid MoE + 1 shared expert; trained context 1,048,576.
+- **Checkpoint:** `bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe47`,
+  `moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00001-of-00002.gguf` (39,761,166,432 bytes, SHA-256
+  `8b9902c6072803a56f89ab515c363d433117b2ba601989565a3aa9c0836771bc`) and
+  `moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00002-of-00002.gguf` (12,487,220,000 bytes, SHA-256
+  `999d77a85f36d296c557e26a4a0ced2c628c6f1faed79ca3550442d7c02a45c5`).
+- **Artifact:** v1 `57050f35628147d13448707926b6eda13df9b039018cb2dc4cb75bb8dd63ac07`
+  (content `faad113f5a7a201e4531407930b25874a559db1b5f04ef99d2f2a359772dcaee`, 532 tensors, 78 expert
+  arrays, fold `ssm.a_neg_exp`) by `llmp import`, pinned in `runtime/approvals.cc`
+  (`kimi-linear-48b-a3b-instruct-q8_0`: context 8,192, 4 slots).
+- **Evidence ([bring-up](experiments/m35-f6-kimi/README.md), [speed](experiments/m35-f6-kimi/speed-opt.md)):**
+  teacher-forced scores against `llama.cpp` v0.9.0 (`cd959bae b12110`) pass all 5 pre-registered
+  self-variance geometries on both `short` (1,023 targets: worst PPL +1.2172% ≤ 2.6685%, mean |ΔNLL|
+  0.08061 ≤ 0.108, hard 5 ≤ 15) and `depth` (9,215 targets: worst PPL +0.2136% ≤ 2.0000%, mean
+  0.07031 ≤ 0.090, hard 15 ≤ 39); 4-slot contamination (`--slots 4 --context 4096 --chunk 4096`)
+  passes (4/4 identical across arrival orders and 4× same-prompt batch, `0.0` mean/max |ΔNLL| solo
+  vs batched). Speed against `llama-server` v0.9.0 (folded ABBA `--gpu` job with page cache dropped,
+  medians of 3) passes every cell: 8K prefill 2,650.4 vs 1,464.7 tok/s (1.809×), 8K-depth decode
+  56.59 vs 52.88 tok/s (1.070×), C1 57.48 vs 55.62 tok/s (1.033×, wall 1.089×), C2 74.91 vs 71.71
+  tok/s (1.045×, wall 1.118×), C4 90.97 vs 84.88 tok/s (1.072×, wall 1.144×), with `greedy_ok: true`
+  on all batch cells.
 
 ## GLM-4.7-Flash Q8_0 GGUF
 

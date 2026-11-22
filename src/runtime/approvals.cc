@@ -749,6 +749,20 @@ constexpr std::array kGlm47FlashQ8Sources{
                   31842799968ULL},
 };
 
+// bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe47 Q8_0
+// (F6-KIMI, docs/experiments/m35-f6-kimi): 20 KDA + 7 MLA NoPE layers, 256
+// routed experts + 1 shared expert, ssm.a_neg_exp folded at import, experts
+// sliced at import.
+constexpr std::array<std::string_view, 1> kKimiLinearFolds{"ssm.a_neg_exp"};
+constexpr std::array kKimiLinearSources{
+    SourceReceipt{"moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00001-of-00002.gguf",
+                  "8b9902c6072803a56f89ab515c363d433117b2ba601989565a3aa9c0836771bc",
+                  39761166432ULL},
+    SourceReceipt{"moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00002-of-00002.gguf",
+                  "999d77a85f36d296c557e26a4a0ced2c628c6f1faed79ca3550442d7c02a45c5",
+                  12487220000ULL},
+};
+
 // Mistral Small 4 119B (F8, docs/experiments/m35-f8-mistral-small-4): unsloth's GGUFs
 // (unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721, MXFP4_MOE and UD-Q4_K_XL, three shards
 // each) and turboderp's EXL3 exports (turboderp/Mistral-Small-4-119B-2603-exl3, 2.03 bpw
@@ -1123,6 +1137,10 @@ constexpr std::uint32_t kQwen38DenseFp8Owners = 4;
 // gpt-oss-20b MXFP4's measured envelope (C4 decode, 8,192-token prefill; GO-20B).
 constexpr std::uint32_t kGptOss20bMxfp4Context = 8192;
 constexpr std::uint32_t kGptOss20bMxfp4Owners = 4;
+// Kimi-Linear-48B-A3B-Instruct Q8_0's measured envelope (C4 decode, 8,192-token prefill;
+// F6-KIMI, F6-KIMI-SPEED).
+constexpr std::uint32_t kKimiLinearQ8Context = 8192;
+constexpr std::uint32_t kKimiLinearQ8Owners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1689,6 +1707,25 @@ constexpr std::array kApprovals{
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = 202752,
              .max_slots = 12},
+    // Kimi-Linear-48B-A3B-Instruct Q8_0 (F6-KIMI + F6-KIMI-SPEED,
+    // docs/experiments/m35-f6-kimi/README.md and speed-opt.md): quality against
+    // llama.cpp v0.9.0 (cd959bae b12110) on short (1,023 targets) and depth
+    // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds,
+    // and 4-slot contamination clean; speed against llama-server v0.9.0 passes
+    // every cell (8K prefill 1.809x, 8K decode 1.070x, C1/C2/C4
+    // 1.033x/1.045x/1.072x); envelope C4 at 8,192 context as measured.
+    Approval{.name = "kimi-linear-48b-a3b-instruct-q8_0",
+             .label = "Kimi-Linear 48B-A3B GGUF",
+             .architecture = "kimi-linear",
+             .container = "gguf",
+             .folds = kKimiLinearFolds,
+             .sources = kKimiLinearSources,
+             .tensors = 532,
+             .arrays = 78,
+             .inventory = "357665d2912665b6bf8c376d43ff44f16815df8ea818be35af6f7e12ca496e81",
+             .spec = "5e1eb72ed6a1340249b308c67103dd0f3af747cff3f820a3a55709bacdc404ca",
+             .max_context = kKimiLinearQ8Context,
+             .max_slots = kKimiLinearQ8Owners},
     // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
     // quant's Q-gate passed against llama.cpp (GGUF) or ExLlamaV3 v1.6.6 (EXL3) at short,
     // depth and long, and C4 contamination is clean (README section 3); 4 owners as

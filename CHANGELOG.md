@@ -11,6 +11,8 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- **Added:** Kimi-Linear-48B-A3B-Instruct Q8_0 (`bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe47`, artifact `57050f35…`, content `faad113f…`) approved in `runtime/approvals.cc` as `kimi-linear-48b-a3b-instruct-q8_0` (slice APPR-KIMI, envelope 8,192 context and four owners): passes the pre-registered 5-geometry quality gate against `llama.cpp` v0.9.0 on short and depth, 4-slot contamination, and every speed cell against `llama-server` v0.9.0 (8K prefill 1.809x, 8K decode 1.070x, C1/C2/C4 1.033x/1.045x/1.072x).
+
 - **Added:** gpt-oss-20b MXFP4 (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`, artifact `c6e2d930…`, content `657d934f…`) approved in `runtime/approvals.cc` as `gpt-oss-20b-mxfp4` (slice APPR-GO20B, envelope 8,192 context and four owners): passes the pre-registered 5-geometry quality gate against `llama.cpp` v0.6.0 on short and depth, and every speed cell against `llama-server` b11429 (8K prefill 1.158x, 8K decode 1.100x, C1/C2/C4 1.153x/1.216x/1.263x).
 
 - **Added:** Qwen3.8-27B FP8 (`Qwen/Qwen3.8-27B-FP8@017b9c7a`, artifact `d79f7cff…`, content `440d1d7b…`) approved in `runtime/approvals.cc` as `qwen3.8-27b-fp8` (slice APPR-Q27-FP8, envelope 8,192 context and four owners): passes the 20-document multi-geometry quality gate (NV4-REGATE) and every D-085 speed cell against vLLM v0.33.0 (FP8-PREFILL: 8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x).
