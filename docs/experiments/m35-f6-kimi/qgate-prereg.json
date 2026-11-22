@@ -1,0 +1,76 @@
+{
+ "format": "llmp-f6-kimi-qgate-prereg/1",
+ "name": "Kimi-Linear-48B-A3B-Instruct Q8_0 (kimi-linear: 20 KDA + 7 MLA NoPE layers, 256-expert top-8 sigmoid MoE + 1 shared) pre-registered quality and speed gate",
+ "written": "2026-11-22, after llama.cpp v0.9.0 5-geometry self-variance (job kimigate-ref) and before any native llmp-runtime Q-gate dump",
+ "checkpoint": "bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe47/moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00001-of-00002.gguf",
+ "artifact": "57050f35628147d13448707926b6eda13df9b039018cb2dc4cb75bb8dd63ac07",
+ "reference_image": "llmp-llamacpp-reference:20261107-v090@sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566 (llama.cpp v0.9.0 cd959bae b12110)",
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "prompts_sha256": {
+  "short": "42da2e7968d114540bd4ba39338dca4f2259f2de2042b8a59b8b951d1cf402c3",
+  "depth": "80ee88af0ecfb217d04b74676fee1e272839daee77074665bcee93f3c9678f84"
+ },
+ "phases": {
+  "short": {"ids": 1024, "targets": 1023},
+  "depth": {"ids": 9216, "targets": 9215}
+ },
+ "reference_geometries": [
+  {"tag": "512", "args": "--n-batch 512 --n-ubatch 512 --flash-attn on"},
+  {"tag": "b8", "args": "--n-batch 512 --n-ubatch 8 --flash-attn on"},
+  {"tag": "b64", "args": "--n-batch 512 --n-ubatch 64 --flash-attn on"},
+  {"tag": "b2048", "args": "--n-batch 2048 --n-ubatch 2048 --flash-attn on"},
+  {"tag": "faoff", "args": "--n-batch 512 --n-ubatch 512 --flash-attn off"}
+ ],
+ "reference_self_variance": {
+  "job": "kimigate-ref",
+  "short": {
+   "pairs": 20,
+   "targets": 1023,
+   "worst_hard_mismatches": 5,
+   "worst_mean_abs_nll_diff": 0.08595,
+   "worst_max_abs_nll_diff": 0.99325,
+   "worst_abs_ppl_delta_pct": 1.3342
+  },
+  "depth": {
+   "pairs": 20,
+   "targets": 9215,
+   "worst_hard_mismatches": 13,
+   "worst_mean_abs_nll_diff": 0.07145,
+   "worst_max_abs_nll_diff": 1.86241,
+   "worst_abs_ppl_delta_pct": 0.2068
+  }
+ },
+ "bound_rule": "F5/F7/F8 rule over all 20 ordered pairs of the 5 llama.cpp v0.9.0 geometries: max_hard_mismatches = max(3, 3 * worst_hard); max_mean_abs_nll_diff = max(0.02, ceil(worst_mean * 1.25 * 1000) / 1000); near_tie = 0.5; max_abs_ppl_delta_pct = max(2.0, round(2 * worst_abs_ppl_delta_pct, 4)). Native (chunk 512, F16 KV, 1 slot) must pass against all 5 reference geometries.",
+ "bounds": {
+  "short": {
+   "expected_targets": 1023,
+   "near_tie": 0.5,
+   "max_hard_mismatches": 15,
+   "max_abs_ppl_delta_pct": 2.6685,
+   "max_mean_abs_nll_diff": 0.108
+  },
+  "depth": {
+   "expected_targets": 9215,
+   "near_tie": 0.5,
+   "max_hard_mismatches": 39,
+   "max_abs_ppl_delta_pct": 2.0,
+   "max_mean_abs_nll_diff": 0.09
+  }
+ },
+ "contamination": {
+  "slots": 4,
+  "prompt_ids": 1024,
+  "gen_tokens": 128,
+  "rule": "identical greedy outputs across distinct arrival orders (0,1,2,3 vs 3,1,0,2) and 4x identical-prompt batch; solo vs batched teacher-forced mean |dNLL| within engine chunk-size variance"
+ },
+ "speed_gate": {
+  "comparator": "llama-server (llmp-llamacpp-reference:20261107-v090, -ngl 999 -fa on -ctk f16 -ctv f16)",
+  "prefill_depth": 8192,
+  "prefill_gen": 512,
+  "prefill_repeats": 3,
+  "batch_cells": [1, 2, 4],
+  "batch_prompt_ids": 1024,
+  "batch_gen": 128,
+  "rule": "alternated arms with page cache dropped; each cell native >= reference / 1.10 (D-085)"
+ }
+}

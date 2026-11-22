@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F6-KIMI Q-gate, Kimi-Linear-48B-A3B-Instruct Q8_0, phase short (1023 targets), from llama.cpp v0.9.0 5-geometry self-variance (kimigate-ref) before any native run: worst hard 5, worst mean |dNLL| 0.08595, worst |PPL change| 1.3342%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 15,
+  "max_abs_ppl_delta_pct": 2.6685,
+  "max_mean_abs_nll_diff": 0.108
+ }
+}
