@@ -3,6 +3,62 @@
 
 # M3.5 remaining-work schedule (2026-11-12)
 
+## Hand-off state (2026-11-21)
+
+The owner paused this orchestration run to hand M3.5 to another agent. State at
+hand-off: main at the commit that adds this section; every slice landed; no
+spark-job jobs running or queued; no slice worktrees open. 50 commits landed
+since `0ad8b5a3` (`git log 0ad8b5a3..`); plan.md entries carry each result.
+
+**Landed this run (highlights).** Inkling 2 Mini end to end through a
+quality gate (INK-1..INK-4b: D-141 layer schedule, attention.dense extensions,
+conv.short, block residuals, message gates, ModelOpt parameter-group experts;
+artifact `f447ea0a…` on spark-b, not approved). Gemma 4 E4B vision tower and
+image+audio in one model (AUDIO-3; typed encoder list), the E4B safetensors
+audio tower (AUDIO-2), multi-sample audio gates (AUDIO-G). Qwen-Image batching
+by measured cost, 512² decode 2.1x + 1.11x (IMGB, NORMW-7). F32 norm widening
+at import for every non-EXL3 artifact except Gemma 4 E4B QAT (NORMW-2..6).
+Approvals: Gemma 4 31B EXL3 (all five quants), Qwen3.8-27B EXL3 4.0/3.0, E4B
+audio and vision towers. Speed: GLM-4.7-Flash 32K 1.49x llama.cpp (GLM-MX,
+GLM32K), Qwen3.5/3.6 decode and prefill (Q35-C9, Q35PF, Q35-DQ, Q35FUSE),
+Ornith NVFP4 batched decode (ORN-DEC), Qwen3.8-27B NVFP4 prefill 1.11x
+(nv4bias). Tooling: spark-job peak-based `--mem`, timing windows, queue cap,
+per-test ctest timeouts, RE-089 fixed (sjtune).
+
+**Open items to take next (numbers in plan.md):**
+1. Inkling 2 Mini: speed vs vLLM (8K 2,832 tok/s; C1/C2/C4 35.9/54.4/45.9),
+   then approval; DSpark drafter (taps 5/23/41/48); fused biased attention
+   (explicit path 1.2-1.7x flash); vision tower; GGUF/MLX formats.
+2. Qwen3.8-27B NVFP4 and FP8: quality passed (NV4-REGATE); approval waits on
+   speed (8K ~0.66x and 0.883x of vLLM; NVFP4 C4 0.876x). MLX misses quality
+   and speed (F10a).
+3. Qwen3.6-35B MLX 8K prefill 0.51x TensorFold: routed down/gate+up kernels
+   (cp.async, larger tiles), BF16 input once, BF16 expert outputs (quality gate).
+4. GLM MXFP4/Q4_K_M/Q8_0: C4 decode ~0.98x llama.cpp; router-id export;
+   BF16 quality gate for MXFP4; GGML patch 0026's causal-mask hint.
+5. Gemma 4 E4B QAT w4a16 F32-norm re-import (slightly farther from truth;
+   bisect the widened tensor); DFlash2 drafter re-import; stale `fcd26f3d`.
+6. Carried open lists in plan.md (U9, C8/C9, families and formats, closeout).
+
+**Rulings in force from this run (owner, 2026-11-20/21):** XM2d option 1
+(peer independence only at a fixed wave kind; RE-087); Clef decisions gated on
+implementation spread (RE-090); multi-geometry PPL rule for chunk-noisy quants
+(RE-093); timing windows and one shared set per slice (AGENTS.md 9-10); model
+tiers instead of families (CLAUDE.md maps them for Claude Code). Re-gates that
+worked: fresh disjoint rows, bounds from the reference's and native's own
+measured spread plus the truth's eager-vs-sdpa spread, written before any dump.
+
+**Host and store state.**
+- spark-b's shared store holds every approved artifact (run `ApprovalsModels`
+  there); spark lacks four (`017caadc`, `95ca772e`, `9e722ce4`, `9f2cbb61`).
+  spark-b lacks Clef's BF16 backbone composition (BF16 Clef tests run on spark).
+- Kept staged on spark: Qwen3.8-27B MLX (MLX import test), DFlash2, Qwen3.6-35B
+  MLX, Gemma 4 31B EXL3 2.5/mcg; on spark-b: Inkling-2-Mini, E4B HF and GGUF.
+- Parked worktrees from before this run, unmerged, for the owner: `f17c`,
+  `g6c`, `importreplace`, `stableid` (spark also holds a 56 GB copy of
+  `stableid`). Small leftover scripts under `~/scratch` on both Sparks.
+- Four tests share RE-089's legacy-stream memset pattern, not yet audited.
+
 Sources: AGENTS.md (rules 9-13), docs/workflow-reference.md ("Keeping the pipeline full",
 check cadence, long runs), docs/plan.md M3.5 (lines 162-3535), docs/model-support.md,
 docs/m35-families.md, the NAS archive listing, `git worktree list`, and

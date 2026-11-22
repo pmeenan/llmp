@@ -398,6 +398,10 @@ the families in [model-support.md](docs/model-support.md).
 The M3 swap table passes (worst LLM swap 9.853 s vs 20 s); M3 speed gaps wait
 for M9 (owner, 2026-10-04); shipment tiers are owed before a package.
 
+The 2026-11-20/21 run (hand-off state: [schedule](docs/m35-schedule.md#hand-off-state-2026-11-21))
+added Inkling 2 Mini through a quality gate, Gemma 4 E4B image+audio, F32 norm
+widening at import, and Gemma 4 31B / Qwen3.8-27B EXL3 approvals.
+
 Open ([plan.md](docs/plan.md)): U7, U9, the remaining families and formats
 with per-format speed parity, vision towers, TTS, image edits, video
 generation, GGML v0.10.0 MMQ, DeepInfer/Flare items, then the milestone closeout checks. M4
