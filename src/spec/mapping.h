@@ -209,6 +209,8 @@ enum class Transform : std::uint8_t {
   kFloat32,
   kProduct,
   kDivideTenth,
+  // A real key's value multiplied by the rule's `value.real` (checked finite).
+  kScale,
   // A ratio's real quotient of the numerator key by the square root of the
   // divisor key (Muse Glimmer's query scale: qk_scale_factor / sqrt(head_dim)).
   kQuotientRoot,
@@ -274,6 +276,8 @@ struct ParamRule {
   std::string_view when_key{};
   std::string_view when_value{};
   std::optional<std::int64_t> when_int{};
+  // A rule that applies only at the named stored layer index (kLayer slots).
+  std::optional<std::uint32_t> when_layer{};
 };
 
 // The indices a layer slot's parameter may read (Transform::kIndex, the

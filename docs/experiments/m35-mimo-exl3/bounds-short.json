@@ -1,0 +1,11 @@
+{
+  "format": "llmp-logit-bounds/1",
+  "note": "MiMo-EXL3 pre-registered ExLlamaV3 pairwise bounds (short, c0/c512/c8): worst pair mean|dNLL|=0.117199, hard=17, |PPL delta|=1.9927%",
+  "bounds": {
+    "expected_targets": 1023,
+    "near_tie": 0.5,
+    "max_hard_mismatches": 51,
+    "max_mean_abs_nll_diff": 0.147,
+    "max_abs_ppl_delta_pct": 3.9854
+  }
+}

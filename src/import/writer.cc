@@ -1650,7 +1650,10 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
       !ok)
     return std::unexpected(ok.error());
   auto opened = artifact::Artifact::Open(job, {.expected_id = id, .expected_content = content});
-  if (!opened) return Bad("the produced artifact failed structural verification", Rule::kConfig);
+  if (!opened)
+    return std::unexpected(Error{.rule = Rule::kConfig,
+                                 .reason = "the produced artifact failed structural verification",
+                                 .detail = ErrorDetail(opened.error().ToString())});
   auto stored = spec::StoredSpec(*opened);
   if (!stored || *stored != plan.spec())
     return Bad("the produced artifact has an invalid embedded spec", Rule::kConfig);

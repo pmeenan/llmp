@@ -362,7 +362,6 @@ constexpr std::array kMimo2KeyAliases{
     KeyAlias{"hybrid_layer_pattern", "hybrid_layer_pattern"},
     KeyAlias{"attention_projection_layout", "attention_projection_layout"},
     KeyAlias{"attention_value_scale", "attention.value_scale"},
-    KeyAlias{"partial_rotary_factor", "rope.partial_factor"},
     KeyAlias{"sliding_window_size", "attention.sliding_window"},
     KeyAlias{"norm_topk_prob", "expert_weights_norm"},
     KeyAlias{"routed_scaling_factor", "expert_weights_scale"},
@@ -396,9 +395,6 @@ constexpr std::array kMimo2Params = {
     Flag("attention", "sinks", true, "s"),
     Flag("attention", "sinks", false, "f"),
     Name("attention", "rotation", "neox"),
-    FromKey("attention", "rope_partial_factor", "rope.partial_factor", kReal, Transform::kNone, {},
-            true),
-    Real("attention", "rope_partial_factor", 0.334),
     FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, {}, true),
     Int("attention", "rope_dims", 64),
     FromKey("attention", "rope_base", "rope.freq_base", kReal, Transform::kNone, "f"),
@@ -436,7 +432,7 @@ constexpr std::array kMimo2Params = {
 };
 
 constexpr auto kMimo2Auxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 16> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 17> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"add_full_attention_sink_bias", "sink bias presence"};
@@ -449,6 +445,7 @@ constexpr auto kMimo2Auxiliary = [] {
   out[next++] = AuxiliaryNamespace{"hybrid_block_size", "hybrid block size"};
   out[next++] = AuxiliaryNamespace{"moe_router_dtype", "router computation dtype"};
   out[next++] = AuxiliaryNamespace{"num_nextn_predict_layers", "MTP next-n prediction layer count"};
+  out[next++] = AuxiliaryNamespace{"partial_rotary_factor", "standard partial RoPE factor (rope_dims = 64)"};
   out[next++] = AuxiliaryNamespace{"processor_config.", "multimodal processor configuration"};
   out[next++] = AuxiliaryNamespace{"rope_parameters.", "rope parameter block"};
   out[next++] = AuxiliaryNamespace{"swa_head_dim", "swa head dimension"};
@@ -469,6 +466,104 @@ constexpr std::array<std::string_view, 3> kMimo2IgnoredPrefixes{
     "visual.",
     "model.mtp.",
     "mtp.",
+};
+
+// Trellis quantization (exllamav3/architecture/mimo_v2.py):
+//  1. Folds `attention_value_scale` (0.707) into `o_proj`'s trellis weights before
+//     quantization (`attn.o_proj.weight_scale = config.attention_value_scale`),
+//     so serving applies `value_scale = 1.0`.
+//  2. Scales layer 47's routed expert `up_proj` weights by `1/128` before
+//     quantization (`interm_div = 128.0 if idx == 47 else 1.0`) so intermediate
+//     activations stay within FP16 range, and compensates in the router with
+//     `routed_scaling_factor * 128.0` on layer 47.
+constexpr std::array kMimo2TrellisOverrides{
+    ParamOverride{.slot = "attention",
+                  .param = "value_scale",
+                  .rule = Real("attention", "value_scale", 1.0)},
+    ParamOverride{.slot = "moe",
+                  .param = "route_scale",
+                  .key = "expert_weights_scale",
+                  .rule = ParamRule{.slot = "moe",
+                                    .param = "route_scale",
+                                    .key = "expert_weights_scale",
+                                    .type = kReal,
+                                    .transform = Transform::kScale,
+                                    .value = {.real = 128.0},
+                                    .optional = true,
+                                    .when_layer = 47}},
+    ParamOverride{.slot = "moe",
+                  .param = "route_scale",
+                  .key = "",
+                  .rule = ParamRule{.slot = "moe",
+                                    .param = "route_scale",
+                                    .type = kReal,
+                                    .value = {.real = 128.0},
+                                    .when_layer = 47}},
+};
+
+constexpr std::array kMimo2TrellisDefaults{
+    FromKey("moe", "route_scale", "expert_weights_scale", kReal, Transform::kNone, {}, true),
+    Real("moe", "route_scale", 1.0),
+};
+
+constexpr auto kMimo2TrellisKeyAliases = [] {
+  std::array<KeyAlias, kMimo2KeyAliases.size() - 1> out{};
+  std::size_t next = 0;
+  for (const KeyAlias& alias : kMimo2KeyAliases) {
+    if (alias.source == "attention_value_scale") continue;
+    out[next++] = alias;
+  }
+  return out;
+}();
+
+constexpr auto kMimo2TrellisAuxiliary = [] {
+  std::array<AuxiliaryNamespace, kMimo2Auxiliary.size() + 1> out{};
+  std::ranges::copy(kMimo2Auxiliary, out.begin());
+  out[kMimo2Auxiliary.size()] =
+      AuxiliaryNamespace{"attention_value_scale", "folded into trellis o_proj weights"};
+  return out;
+}();
+
+constexpr SourceDialect Mimo2Dialect(std::string_view container,
+                                     std::string_view architecture = "mimo2",
+                                     std::string_view execution_architecture = {}) {
+  if (container == "exl3") {
+    return SourceDialect{
+        .architecture = architecture,
+        .container = container,
+        .execution_architecture = execution_architecture,
+        .overrides = kMimo2TrellisOverrides,
+        .defaults = kMimo2TrellisDefaults,
+        .tensor_aliases = kMimo2TensorAliases,
+        .key_aliases = kMimo2TrellisKeyAliases,
+        .auxiliary = kMimo2TrellisAuxiliary,
+        .null_semantics = kMimo2NullSemantics,
+        .ignored_tensor_prefixes = kMimo2IgnoredPrefixes,
+    };
+  }
+  return SourceDialect{
+      .architecture = architecture,
+      .container = container,
+      .execution_architecture = execution_architecture,
+      .tensor_aliases = kMimo2TensorAliases,
+      .key_aliases = kMimo2KeyAliases,
+      .auxiliary = kMimo2Auxiliary,
+      .null_semantics = kMimo2NullSemantics,
+      .ignored_tensor_prefixes = kMimo2IgnoredPrefixes,
+  };
+}
+
+constexpr std::array kMimo2Dialects{
+    Mimo2Dialect("gguf"),
+    Mimo2Dialect("safetensors"),
+    Mimo2Dialect("safetensors", "mimo_v2"),
+    Mimo2Dialect("safetensors", "MiMoV2ForCausalLM", "mimo2"),
+    Mimo2Dialect("exl3"),
+    Mimo2Dialect("exl3", "mimo_v2"),
+    Mimo2Dialect("exl3", "MiMoV2ForCausalLM", "mimo2"),
+    Mimo2Dialect("mlx"),
+    Mimo2Dialect("mlx", "mimo_v2"),
+    Mimo2Dialect("mlx", "MiMoV2ForCausalLM", "mimo2"),
 };
 
 // ============================================================================
@@ -1270,6 +1365,7 @@ const Mapping& Mimo2Mapping() {
       .extended_components = true,
       .null_semantics = kMimo2NullSemantics,
       .ignored_tensor_prefixes = kMimo2IgnoredPrefixes,
+      .dialects = kMimo2Dialects,
   };
   return mapping;
 }

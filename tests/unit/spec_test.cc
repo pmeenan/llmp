@@ -3746,8 +3746,168 @@ TEST(SpecTest, Mimo2RealCheckpointArchiveWhenPresent) {
   const Param* padded_v0 = plan->spec().stages[0].layers[0].components[0].Find("padded_v");
   ASSERT_NE(padded_v0, nullptr);
   EXPECT_TRUE(std::get<bool>(padded_v0->value));
+  // ExLlamaV3 folds attention_value_scale (0.707) into o_proj and scales layer 47's
+  // routed up_proj by 1/128 (interm_div = 128), compensated by route_scale = 128.
+  const Param* val_scale0 = plan->spec().stages[0].layers[0].components[0].Find("value_scale");
+  ASSERT_NE(val_scale0, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(val_scale0->value), 1.0);
+  // Standard partial RoPE: rope_dims = 64 with no Gemma-4-style rope_partial_factor double-scaling.
+  const Param* rope_dims0 = plan->spec().stages[0].layers[0].components[0].Find("rope_dims");
+  ASSERT_NE(rope_dims0, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(rope_dims0->value), 64);
+  EXPECT_EQ(plan->spec().stages[0].layers[0].components[0].Find("rope_partial_factor"), nullptr);
+  const Param* route_scale1 = plan->spec().stages[0].layers[1].components[1].Find("route_scale");
+  ASSERT_NE(route_scale1, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(route_scale1->value), 1.0);
+  const Param* route_scale47 = plan->spec().stages[0].layers[47].components[1].Find("route_scale");
+  ASSERT_NE(route_scale47, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(route_scale47->value), 128.0);
   const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
   ASSERT_TRUE(valid.has_value()) << valid.error();
+}
+
+TEST(SpecTest, Mimo2Exl3DialectOverridesAndWhenLayerValidation) {
+  const auto valid_mimo = ValidateMapping(mappings::Mimo2Mapping());
+  ASSERT_TRUE(valid_mimo.has_value()) << valid_mimo.error();
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool expert = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = expert});
+  };
+  constexpr std::uint32_t kLayers = 48;
+  spec::Source source{.architecture = "mimo2", .container = "exl3"};
+  add_tensor(source, "token_embd.weight", {256, 1024});
+  add_tensor(source, "output_norm.weight", {256});
+  add_tensor(source, "output.weight", {256, 1024});
+  std::vector<std::int64_t> hybrid(kLayers, 1);
+  hybrid[0] = 0;
+  hybrid[47] = 0;
+  std::vector<std::int64_t> moe_freq(kLayers, 1);
+  moe_freq[0] = 0;
+  for (std::uint32_t l = 0; l < kLayers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    add_tensor(source, p + "attn_norm.weight", {256});
+    add_tensor(source, p + "attn_q.weight", {256, 256});
+    add_tensor(source, p + "attn_k.weight", {256, 128});
+    add_tensor(source, p + "attn_v.weight", {256, 128});
+    add_tensor(source, p + "attn_output.weight", {256, 256});
+    if (hybrid[l] == 1) add_tensor(source, p + "attn_sinks.weight", {4});
+    add_tensor(source, p + "ffn_norm.weight", {256});
+    if (moe_freq[l] == 0) {
+      add_tensor(source, p + "ffn_gate.weight", {256, 128});
+      add_tensor(source, p + "ffn_up.weight", {256, 128});
+      add_tensor(source, p + "ffn_down.weight", {128, 256});
+    } else {
+      add_tensor(source, p + "ffn_gate_inp.weight", {256, 4});
+      add_tensor(source, p + "ffn_gate_inp.bias", {4});
+      add_tensor(source, p + "ffn_gate_exps.weight", {256, 128, 4}, true);
+      add_tensor(source, p + "ffn_up_exps.weight", {256, 128, 4}, true);
+      add_tensor(source, p + "ffn_down_exps.weight", {128, 256, 4}, true);
+    }
+  }
+  const std::vector<SourceValue> values{
+      {.key = "max_position_embeddings", .value = std::int64_t{4096}},
+      {.key = "hidden_size", .value = std::int64_t{256}},
+      {.key = "num_hidden_layers", .value = std::int64_t{kLayers}},
+      {.key = "hybrid_layer_pattern", .value = hybrid},
+      {.key = "moe_layer_freq", .value = moe_freq},
+      {.key = "num_attention_heads", .value = std::int64_t{4}},
+      {.key = "num_key_value_heads", .value = std::int64_t{2}},
+      {.key = "swa_num_key_value_heads", .value = std::int64_t{4}},
+      {.key = "head_dim", .value = std::int64_t{192}},
+      {.key = "v_head_dim", .value = std::int64_t{128}},
+      {.key = "attention_value_scale", .value = 0.707},
+      {.key = "layernorm_epsilon", .value = 1e-06},
+      {.key = "rope_theta", .value = 10000000.0},
+      {.key = "sliding_window", .value = std::int64_t{128}},
+      {.key = "intermediate_size", .value = std::int64_t{128}},
+      {.key = "n_routed_experts", .value = std::int64_t{4}},
+      {.key = "num_experts_per_tok", .value = std::int64_t{2}},
+      {.key = "moe_intermediate_size", .value = std::int64_t{128}},
+  };
+  const auto exl3_spec = Synthesize(mappings::Mimo2Mapping(), source, values);
+  ASSERT_TRUE(exl3_spec.has_value()) << exl3_spec.error();
+  ASSERT_EQ(exl3_spec->stages[0].layers.size(), kLayers);
+  for (std::uint32_t l = 0; l < kLayers; ++l) {
+    const Param* vs = exl3_spec->stages[0].layers[l].components[0].Find("value_scale");
+    ASSERT_NE(vs, nullptr);
+    EXPECT_DOUBLE_EQ(std::get<double>(vs->value), 1.0);
+    if (l > 0) {
+      const Param* rs = exl3_spec->stages[0].layers[l].components[1].Find("route_scale");
+      ASSERT_NE(rs, nullptr);
+      EXPECT_DOUBLE_EQ(std::get<double>(rs->value), l == 47 ? 128.0 : 1.0);
+    }
+  }
+
+  // Non-null routed_scaling_factor scales by 128 on layer 47 and stays unscaled elsewhere.
+  auto scaled_values = values;
+  scaled_values.push_back({.key = "routed_scaling_factor", .value = 1.5});
+  const auto exl3_scaled = Synthesize(mappings::Mimo2Mapping(), source, scaled_values);
+  ASSERT_TRUE(exl3_scaled.has_value()) << exl3_scaled.error();
+  const Param* scaled_rs1 = exl3_scaled->stages[0].layers[1].components[1].Find("route_scale");
+  ASSERT_NE(scaled_rs1, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(scaled_rs1->value), 1.5);
+  const Param* scaled_rs47 = exl3_scaled->stages[0].layers[47].components[1].Find("route_scale");
+  ASSERT_NE(scaled_rs47, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(scaled_rs47->value), 192.0);
+
+  // SupportsSource admits MiMoV2ForCausalLM across non-GGUF containers.
+  EXPECT_TRUE(SupportsSource(mappings::Mimo2Mapping(), "MiMoV2ForCausalLM", "safetensors"));
+  EXPECT_TRUE(SupportsSource(mappings::Mimo2Mapping(), "MiMoV2ForCausalLM", "exl3"));
+  EXPECT_TRUE(SupportsSource(mappings::Mimo2Mapping(), "MiMoV2ForCausalLM", "mlx"));
+
+  // Non-EXL3 container retains attention_value_scale = 0.707 and route_scale = 1.0 on layer 47.
+  source.container = "safetensors";
+  const auto sf_spec = Synthesize(mappings::Mimo2Mapping(), source, values);
+  ASSERT_TRUE(sf_spec.has_value()) << sf_spec.error();
+  const Param* sf_vs = sf_spec->stages[0].layers[0].components[0].Find("value_scale");
+  ASSERT_NE(sf_vs, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(sf_vs->value), 0.707);
+  const Param* sf_rs47 = sf_spec->stages[0].layers[47].components[1].Find("route_scale");
+  ASSERT_NE(sf_rs47, nullptr);
+  EXPECT_DOUBLE_EQ(std::get<double>(sf_rs47->value), 1.0);
+
+  // ValidateMapping rejects when_layer on a non-layer slot and on Transform::kIndex rules.
+  const std::array slots{
+      SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
+      SlotRule{.slot = "layer", .site = Site::kLayer, .kind = "norm.rms"},
+      SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+      SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+  };
+  const std::array bad_params{
+      ParamRule{.slot = "final_norm",
+                .param = "eps",
+                .type = ValueType::kReal,
+                .value = {.real = 1e-6},
+                .when_layer = 0},
+  };
+  Mapping bad_mapping{
+      .architecture = "bad_when_layer",
+      .layer_count_key = "block_count",
+      .layer_types = "a",
+      .slots = slots,
+      .params = bad_params,
+  };
+  const auto bad = ValidateMapping(bad_mapping);
+  EXPECT_FALSE(bad.has_value());
+
+  const std::array bad_index_params{
+      ParamRule{.slot = "layer",
+                .param = "pass",
+                .type = ValueType::kInt,
+                .transform = Transform::kIndex,
+                .value = {.text = "layer"},
+                .when_layer = 0},
+  };
+  Mapping bad_index_mapping{
+      .architecture = "bad_index_when_layer",
+      .layer_count_key = "block_count",
+      .layer_types = "a",
+      .slots = slots,
+      .params = bad_index_params,
+  };
+  EXPECT_FALSE(ValidateMapping(bad_index_mapping).has_value());
 }
 
 TEST(SpecTest, Mistral4GgufAndHfNormalizeYarnLogMultiplierToDimensionlessMscale) {

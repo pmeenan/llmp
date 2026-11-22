@@ -332,7 +332,7 @@ class LoweredRule {
     return Add({.kind = kind, .left = a, .right = b});
   }
   // A real's transform, then the real a parameter holds.
-  const Expr* Real(const Expr* x, Transform t) {
+  const Expr* Real(const Expr* x, Transform t, double factor = 1.0) {
     switch (t) {
       case Transform::kReciprocal:
         x = Unary(ExprKind::kReciprocal, x);
@@ -349,6 +349,9 @@ class LoweredRule {
       case Transform::kDivideTenth:
         x = Unary(ExprKind::kFloat32,
                   Binary(ExprKind::kRealDivide, x, Add({.literal = static_cast<double>(0.1F)})));
+        break;
+      case Transform::kScale:
+        x = Binary(ExprKind::kRealMultiply, x, Add({.literal = factor}));
         break;
       case Transform::kNone:
       case Transform::kProduct:
@@ -378,6 +381,11 @@ class LoweredRule {
       const Expr* fold =
           Unary(ExprKind::kNot, Add({.kind = ExprKind::kFold, .name = r.unless_fold}));
       gate = gate != nullptr ? Binary(ExprKind::kAnd, gate, fold) : fold;
+    }
+    if (r.when_layer) {
+      const Expr* eq = Binary(ExprKind::kEqual, Add({.kind = ExprKind::kIndex, .name = "layer"}),
+                              Add({.literal = static_cast<std::int64_t>(*r.when_layer)}));
+      gate = gate != nullptr ? Binary(ExprKind::kAnd, gate, eq) : eq;
     }
     gate_ = gate;
 
@@ -459,7 +467,7 @@ class LoweredRule {
               Binary(ExprKind::kSubtract, Add({.kind = ExprKind::kIndex, .name = "layers"}), x));
         break;
       case ValueType::kReal:
-        x = Real(Unary(ExprKind::kAsReal, x), r.transform);
+        x = Real(Unary(ExprKind::kAsReal, x), r.transform, r.value.real);
         break;
       case ValueType::kBool:
         if (!r.flag_text.empty()) {
@@ -499,7 +507,7 @@ class LoweredRule {
     value_ = from_ratio != nullptr ? Binary(ExprKind::kFirst, x, from_ratio) : x;
   }
 
-  std::array<Expr, 20> nodes_{};
+  std::array<Expr, 24> nodes_{};
   std::size_t used_ = 0;
   std::vector<std::string_view> accepted_;
   const Expr* gate_ = nullptr;
@@ -1341,7 +1349,7 @@ std::expected<void, std::string> CheckLayerValues(const Mapping& m, const Values
         if (fallback.slot == from.slot && fallback.param == from.param &&
             fallback.layer_types == from.layer_types && fallback.key.empty() &&
             fallback.numerator_key.empty() && fallback.tensor.empty() &&
-            fallback.when_key.empty() && fallback.type == ValueType::kReal) {
+            fallback.when_key.empty() && !fallback.when_layer && fallback.type == ValueType::kReal) {
           scalar = fallback.value.real;
           break;
         }
@@ -2750,7 +2758,7 @@ Status ValidateMapping(const Mapping& m) {
       if (!std::ranges::contains(kScheduleIndices, r.value.text) || indexed == nullptr ||
           indexed->site != Site::kLayer || r.type != ValueType::kInt || !r.key.empty() ||
           !r.numerator_key.empty() || !r.divisor_key.empty() || !r.tensor.empty() || r.per_layer ||
-          !r.when_key.empty() || !r.unless_fold.empty() || !IsName(r.param) ||
+          !r.when_key.empty() || !r.unless_fold.empty() || r.when_layer || !IsName(r.param) ||
           !TypesWithin(r.layer_types, m))
         return Refuse(at, "an index that is not a layer slot's integer layer, visit or pass");
       continue;
@@ -2771,6 +2779,9 @@ Status ValidateMapping(const Mapping& m) {
         (r.transform == Transform::kPlus &&
          (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
           !r.numerator_key.empty() || r.per_layer)) ||
+        (r.transform == Transform::kScale &&
+         (r.type != ValueType::kReal || r.slot.empty() || r.key.empty() ||
+          !r.numerator_key.empty() || !std::isfinite(r.value.real))) ||
         (r.transform == Transform::kQuotientRoot &&
          (r.numerator_key.empty() || !r.key.empty() || r.type != ValueType::kReal)) ||
         (r.transform == Transform::kProduct &&
@@ -2833,7 +2844,7 @@ Status ValidateMapping(const Mapping& m) {
       if (r.type == ValueType::kInts || r.key.empty() || !r.param.empty() ||
           !r.layer_types.empty() || !r.numerator_key.empty() || !r.divisor_key.empty() ||
           !r.tensor.empty() || r.transform != Transform::kNone || r.per_layer ||
-          !r.unless_fold.empty()) {
+          !r.unless_fold.empty() || r.when_layer) {
         return Refuse(at, "a requirement is a key and its value");
       }
       continue;
@@ -2842,7 +2853,8 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(at, "not a name");
     }
     if (IsPseudo(r.slot)) {
-      if (PseudoParam(r.slot, r.param) != r.type || !r.layer_types.empty() || r.per_layer) {
+      if (PseudoParam(r.slot, r.param) != r.type || !r.layer_types.empty() || r.per_layer ||
+          r.when_layer) {
         return Refuse(at, "not one of the pseudo-slot's parameters and types");
       }
       continue;
@@ -2853,6 +2865,9 @@ Status ValidateMapping(const Mapping& m) {
     }
     if (!r.layer_types.empty() && (slot->site != Site::kLayer || !TypesWithin(r.layer_types, m))) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
+    }
+    if (r.when_layer && slot->site != Site::kLayer) {
+      return Refuse(at, "layer index gate off a layer slot");
     }
     if (r.per_layer && (slot->site != Site::kLayer || r.key.empty() ||
                         (r.type != ValueType::kInt && r.type != ValueType::kReal))) {

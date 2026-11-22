@@ -1,0 +1,24 @@
+{
+  "format": "llmp-mimo-exl3-prereg/1",
+  "name": "MiMo-EXL3: MiMo-V2.6-Flash-RL EXL3 (benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83) quality & speed gate vs ExLlamaV3 v1.6.6",
+  "written": "2026-11-22, before any ExLlamaV3 reference dump or native logit dump of this slice",
+  "checkpoint": "benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5",
+  "reference_image": "llmp-exl3-reference:20261103@31246ea7c9a8 (ExLlamaV3 v1.6.6)",
+  "prompts": {
+    "source": "m3-reference-corpus.txt tokenized once by benthecarman/MiMo-V2.6-Flash-RL-exl3's tokenizer",
+    "short": "1 document x 1,024 tokens (1,023 scored targets)",
+    "depth": "1 document x 9,216 tokens (9,215 scored targets, if memory fits)"
+  },
+  "quality": {
+    "reference_geometries": ["c0 (uncached flash_attn_nc)", "c512 (cached 512-token chunks)", "c8 (cached 8-token chunks)"],
+    "native_geometries": ["512-row prefill chunks", "8-row prefill chunks", "1-row prefill chunks (short)"],
+    "governing_reference": "c512",
+    "bound_derivation": "Per phase, before any native dump, compute all 6 ordered pairs among ExLlamaV3 (c0, c512, c8) under logits.py compare (0.5-nat near-tie rule): max_hard_mismatches = max(1, 3 * worst_pair_hard_mismatches); max_mean_abs_nll_diff = max(0.005, ceil(1.25 * worst_pair_mean_abs_nll_diff, 3 decimals)); max_abs_ppl_delta_pct = max(2.0, 2.0 * worst_pair_abs_ppl_delta_pct). Bounds are written to bounds-{phase}.json before any native dump and never rewritten.",
+    "contamination": "4-slot concurrent batching (1K prompt, 128 generated tokens, bench.py batch --cells 1,2,4) must pass greedy_ok: true against solo top-2 logprobs (no cross-slot leak)"
+  },
+  "speed": {
+    "comparator": "ExLlamaV3 v1.6.6 generator (exl3_speed.py, same IDs, F16 K/V, 3 repeats), exclusive on spark",
+    "cells": "C1 prefill of 8,192 tokens (tok/s) and C1 decode after it (64 tokens); C1/C2/C4 decode after 1,024-token prompts (128 tokens); medians of 3 repeats after warmup, page cache dropped before each server start",
+    "bound": "D-085: each cell within 1.10x of ExLlamaV3 time (ratio native/ExLlamaV3 >= 0.909; concurrency cells may be judged on whole-run wall throughput when decode-window metric fails per AGENTS.md rule 11)"
+  }
+}

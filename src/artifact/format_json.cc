@@ -225,6 +225,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
     Quoted(out, name);
     out += ':';
   };
+  if (p.bits != 0) {
+    key("bits");
+    out += std::to_string(p.bits);
+  }
   if (p.block_cols != 0) {
     key("block_cols");
     out += std::to_string(p.block_cols);
@@ -232,10 +236,6 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.block_rows != 0) {
     key("block_rows");
     out += std::to_string(p.block_rows);
-  }
-  if (p.bits != 0) {
-    key("bits");
-    out += std::to_string(p.bits);
   }
   if (p.codebook != Codebook::kNone) {
     key("codebook");
@@ -257,13 +257,13 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
     key("group");
     out += std::to_string(p.group);
   }
-  if (p.k_bits != 0) {
-    key("k_bits");
-    out += std::to_string(p.k_bits);
-  }
   if (p.half_bit) {
     key("half_bit");
     out += "true";
+  }
+  if (p.k_bits != 0) {
+    key("k_bits");
+    out += std::to_string(p.k_bits);
   }
   if (p.scale != AffineScale::kNone) {
     key("scale");

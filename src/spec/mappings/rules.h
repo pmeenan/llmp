@@ -575,7 +575,7 @@ constexpr std::optional<ValueRule> Inverted(const ParamRule& rule,
                                             const std::array<SlotRule, S>& slots) {
   if (rule.key.empty() || rule.key.starts_with("llmp.") || !rule.numerator_key.empty() ||
       !rule.divisor_key.empty() || !rule.tensor.empty() || rule.transform != Transform::kNone ||
-      !rule.when_key.empty() || !rule.unless_fold.empty())
+      !rule.when_key.empty() || !rule.unless_fold.empty() || rule.when_layer)
     return std::nullopt;
   if (rule.slot == kStageSlot && rule.param == "context")
     return ValueRule{.key = rule.key, .origin = ValueOrigin::kContext};
