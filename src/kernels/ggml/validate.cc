@@ -1617,10 +1617,10 @@ static std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tenso
   const float scale = ParamF32(node, 0);
   const float softcap = ParamF32(node, 2);
   const bool cap_valid =
-      softcap == 0.0f ||
-      (head == 256 && softcap > 0.0f && softcap < std::numeric_limits<float>::infinity() &&
-       scale > 0.0f && scale < std::numeric_limits<float>::infinity() &&
-       scale / softcap < std::numeric_limits<float>::infinity());
+      softcap == 0.0f || ((head == 128 || head == 256) && softcap > 0.0f &&
+                          softcap < std::numeric_limits<float>::infinity() && scale > 0.0f &&
+                          scale < std::numeric_limits<float>::infinity() &&
+                          scale / softcap < std::numeric_limits<float>::infinity());
   if (!(scale > 0.0f) || !(scale < std::numeric_limits<float>::infinity()) ||
       ParamF32(node, 1) != 0.0f || !cap_valid || node->op_params[3] != GGML_PREC_F32) {
     return Rejected(

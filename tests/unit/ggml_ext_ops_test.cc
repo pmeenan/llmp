@@ -10448,6 +10448,72 @@ TEST_F(GgmlExtOpsTest, CommonOwnerAttentionTakesScoreScales) {
   RunScaledOwnerAttention(128, 64, 8, pair, 0.25F, "grouped");
 }
 
+TEST_F(GgmlExtOpsTest, D128SoftcapCommonAttentionMatchesFp64) {
+  // Gemma 2 27B (D128, 32 over 16, scale 1/12, softcap 50.0): vector decode (1 row)
+  // and MMA prefill (16 rows) via common attention.
+  constexpr std::size_t d = 128, heads = 32, kv = 16, cells = 256;
+  constexpr float scale = 1.0F / 12.0F, softcap = 50.0F;
+  for (const std::size_t rows : {1UZ, 16UZ}) {
+    SCOPED_TRACE(std::format("D128 softcap rows {}", rows));
+    const std::size_t mask_rows = (rows + 31) / 32 * 32;
+    const auto qdata = Normal(9400ULL + rows, d * rows * heads, 1.0F);
+    const auto kdata = Halves(Normal(9410ULL + rows, d * cells * kv, 1.0F));
+    const auto vdata = Halves(Normal(9420ULL + rows, d * cells * kv, 1.0F));
+    std::vector<ggml_fp16_t> mdata(cells * mask_rows, ggml_fp32_to_fp16(0.0F));
+    auto* q =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(d),
+                                 static_cast<std::int64_t>(rows), static_cast<std::int64_t>(heads)),
+              qdata);
+    auto* k =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(d),
+                                 static_cast<std::int64_t>(cells), static_cast<std::int64_t>(kv)),
+              kdata);
+    auto* v =
+        Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(d),
+                                 static_cast<std::int64_t>(cells), static_cast<std::int64_t>(kv)),
+              vdata);
+    auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, static_cast<std::int64_t>(cells),
+                                       static_cast<std::int64_t>(mask_rows)),
+                    mdata);
+    auto* node = Place(ggml_flash_attn_ext(c(), q, k, v, m, scale, 0.0F, softcap));
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (rows == 1) {
+      ASSERT_TRUE(kg::CheckFlashAttnVecCommon(node));
+      ASSERT_TRUE(kg::FlashAttnVecCommon(launch(), node));
+    } else {
+      ASSERT_TRUE(kg::CheckFlashAttnMmaCommon(node));
+      ASSERT_TRUE(kg::FlashAttnMmaCommon(launch(), node));
+    }
+    const auto got = Download(node);
+    double worst = 0.0;
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t h = 0; h < heads; ++h) {
+        const std::size_t kvh = h / (heads / kv);
+        std::vector<double> p(cells);
+        double top = -INFINITY;
+        for (std::size_t cell = 0; cell < cells; ++cell) {
+          double dot = 0.0;
+          for (std::size_t i = 0; i < d; ++i)
+            dot += static_cast<double>(qdata[(h * rows + r) * d + i]) *
+                   ggml_fp16_to_fp32(kdata[(kvh * cells + cell) * d + i]);
+          p[cell] = static_cast<double>(softcap) * std::tanh(dot * scale / softcap);
+          top = std::max(top, p[cell]);
+        }
+        double sum = 0.0;
+        for (double& x : p) sum += (x = std::exp(x - top));
+        for (std::size_t i = 0; i < d; ++i) {
+          double want = 0.0;
+          for (std::size_t cell = 0; cell < cells; ++cell)
+            want += p[cell] / sum * ggml_fp16_to_fp32(vdata[(kvh * cells + cell) * d + i]);
+          worst = std::max(worst, std::abs(got[(r * heads + h) * d + i] - want));
+        }
+      }
+    }
+    EXPECT_LE(worst, 2e-3);
+  }
+}
+
 TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
   // A score scale combines with no softcap (the MMA kernel caps after its
   // product, its queries unscaled), and is finite and positive.

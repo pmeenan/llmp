@@ -1632,11 +1632,15 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* no
        !Disjoint(node, sinks, false))) {
     return Rejected("sinks: one current F32 a query head, 8k query heads per KV head");
   }
-  if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
-      ParamF32(node, 2) != 0.0f || node->op_params[4] != 0) {
-    return Rejected("no ALiBi, no logit soft-capping and no sparse bound");
-  }
+  const float scale = ParamF32(node, 0);
+  const float softcap = ParamF32(node, 2);
   const auto head = q->ne[0];
+  const bool cap_valid = softcap == 0.0f || (head == 128 && std::isfinite(softcap) &&
+                                             softcap > 0.0f && std::isfinite(scale / softcap));
+  if (!std::isfinite(scale) || scale <= 0 || ParamF32(node, 1) != 0.0f || !cap_valid ||
+      node->op_params[4] != 0) {
+    return Rejected("no ALiBi, no sparse bound, and finite positive softcap at D128 only");
+  }
   const auto value_head = v->ne[0];
   if ((head != 64 && head != 72 && head != 80 && head != 96 && head != 112 && head != 128 &&
        head != 192 && head != 256) ||
@@ -1876,6 +1880,7 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node)
 
 std::expected<void, KernelFailure> CheckFlashAttnMma128(const ggml_tensor* node) {
   if (auto checked = CheckFlashAttnMmaCommon(node); !checked) return checked;
+  if (ParamF32(node, 2) != 0.0f) return Rejected("D128 MHA requires zero logit softcap");
   if (node->src[0]->ne[0] != 128 || node->src[0]->ne[2] != node->src[1]->ne[2])
     return Rejected("D128 MHA requires one query head per KV head");
   return {};

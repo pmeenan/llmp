@@ -1289,9 +1289,13 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
        q.k != 256) ||
       (q.k == 192 && !vector ? (q.n != 128 && q.n != 192) : q.n != q.k) || !p || !query || !key ||
       !value || (!mask && vector) || !AttentionSinks(q, !vector) || p->sparse_any ||
-      p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
-      p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) || p->scale <= 0)
+      p->n_kv_max != 0 || p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 ||
+      !std::isfinite(p->scale) || p->scale <= 0)
     return false;
+  const bool softcap_ok =
+      p->softcap == 0.0F || (q.k == 128 && std::isfinite(p->softcap) && p->softcap > 0.0F &&
+                             std::isfinite(p->scale / p->softcap));
+  if (!softcap_ok) return false;
   if (mask && key->ne[1] % 256 == 0 && query->ne[1] >= 1024) {
     // The upstream mask pre-pass reads whole query tiles. Vector uses two
     // rows. At one query head a KV head the plan takes the 32-row tile where

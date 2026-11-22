@@ -49,14 +49,19 @@ DECL_FATTN_MMA_F16_CASE(256, 256, 64, 1);
 
 namespace llmp::kernels::ggml::detail {
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
-                                                                   int device, int group) {
+                                                                   int device, int group,
+                                                                   bool softcap) {
+  if (softcap && head != 128) {
+    return std::unexpected(std::string("softcap common-head MMA is compiled at D=128 only"));
+  }
   if (group == 4) {
     if (head != value) return std::unexpected(std::string("no 4-group common-head MMA case"));
-    return FlashAttnMmaShapeGroup4(head, columns, device);
+    return FlashAttnMmaShapeGroup4(head, columns, device, softcap);
   }
   if (group == 8) {
-    if (head == 64 && value == 64 && columns == 8) return MmaShape<64, 8, false, 8>(device);
-    if (head == 128 && value == 128) return FlashAttnMmaShape128Group8(columns, device);
+    if (head == 64 && value == 64 && columns == 8 && !softcap)
+      return MmaShape<64, 8, false, 8>(device);
+    if (head == 128 && value == 128) return FlashAttnMmaShape128Group8(columns, device, softcap);
     return std::unexpected(std::string("no grouped common-head MMA specialization"));
   }
   switch (head) {
@@ -97,7 +102,7 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int
       if (columns == 32) return MmaShape<192, 32, false, 1, false, 128>(device);
       break;
     case 128:
-      return FlashAttnMmaShape128(columns, device);
+      return FlashAttnMmaShape128(columns, device, softcap);
     case 256:
       if (value == 256 && columns == 32) return MmaShape<256, 32, false, 1>(device);
       if (value == 256 && columns == 64) return MmaShape<256, 64, false, 1>(device);

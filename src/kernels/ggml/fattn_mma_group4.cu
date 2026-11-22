@@ -38,19 +38,19 @@ DECL_FATTN_MMA_F16_CASE(512, 512, 16, 4);
 
 namespace llmp::kernels::ggml::detail {
 namespace {
-template <int D>
+template <int D, bool kSoftcap = false>
 std::expected<MmaKernelShape, std::string> Shape(int columns, int device) {
   switch (columns) {
     case 2:
-      if constexpr (D != 64) return MmaShape<D, 2, false, 4>(device);
+      if constexpr (D != 64) return MmaShape<D, 2, false, 4, kSoftcap>(device);
       break;
     case 4:
-      if constexpr (D != 64) return MmaShape<D, 4, false, 4>(device);
+      if constexpr (D != 64) return MmaShape<D, 4, false, 4, kSoftcap>(device);
       break;
     case 8:
-      return MmaShape<D, 8, false, 4>(device);
+      return MmaShape<D, 8, false, 4, kSoftcap>(device);
     case 16:
-      return MmaShape<D, 16, false, 4>(device);
+      return MmaShape<D, 16, false, 4, kSoftcap>(device);
     default:
       break;
   }
@@ -77,16 +77,19 @@ MmaCase Case(int columns) {
 }  // namespace
 
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeGroup4(int head, int columns,
-                                                                   int device) {
+                                                                   int device, bool softcap) {
   switch (head) {
     case 64:
-      return Shape<64>(columns, device);
+      return softcap ? std::unexpected(std::string("no 4-group D=64 softcap MMA case"))
+                     : Shape<64>(columns, device);
     case 128:
-      return Shape<128>(columns, device);
+      return softcap ? Shape<128, true>(columns, device) : Shape<128, false>(columns, device);
     case 256:
-      return Shape<256>(columns, device);
+      return softcap ? std::unexpected(std::string("no 4-group D=256 softcap MMA case"))
+                     : Shape<256>(columns, device);
     case 512:
-      return Shape<512>(columns, device);
+      return softcap ? std::unexpected(std::string("no 4-group D=512 softcap MMA case"))
+                     : Shape<512>(columns, device);
     default:
       return std::unexpected(std::string("no 4-group MMA case for this head size"));
   }

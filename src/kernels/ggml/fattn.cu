@@ -72,7 +72,7 @@ static std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecHead(const La
                      threads, 0);
   };
   cudaError_t occupancy;
-  if constexpr (kHead == 256) {
+  if constexpr (kHead == 128 || kHead == 256) {
     float softcap = 0;
     std::memcpy(&softcap, node->op_params + 2, sizeof(softcap));
     occupancy =

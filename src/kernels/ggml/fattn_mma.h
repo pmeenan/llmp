@@ -59,22 +59,26 @@ MmaCase FlashAttnMmaCase512Q16(int columns);
 // Head dimension 128 without grouping (ncols2 1: multi-head attention, the
 // Qwen-Image denoiser's), for columns 8, 16, 32 or 64
 // (fattn_mma_d128.cu).
-std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128(int columns, int device);
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128(int columns, int device,
+                                                                bool softcap = false);
 MmaCase FlashAttnMmaCase128(int columns);
 // D128 with 8 query heads a tile (ncols2 8), for 1, 2, 4 or 8 query rows a head group.
-std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128Group8(int columns, int device);
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128Group8(int columns, int device,
+                                                                      bool softcap = false);
 MmaCase FlashAttnMmaCase128Group8(int columns);
 // Group-one common-head cases; 128 retains its existing four column tiles.
 // group: query heads a tile (1, or 8 at D64 and D128 for a GQA ratio of a multiple of 8).
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
-                                                                   int device, int group = 1);
+                                                                   int device, int group = 1,
+                                                                   bool softcap = false);
 MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group = 1);
 // Four query heads a tile (ncols2 4: a query-head group of 3 or 4) at D64
 // (columns 8, 16), D128, D256 and D512 (columns 2, 4, 8, 16), and the column
 // count upstream's switch_ncols1 picks for a query tile of `rows`
 // (fattn_mma_group4.cu).
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeGroup4(int head, int columns,
-                                                                   int device);
+                                                                   int device,
+                                                                   bool softcap = false);
 MmaCase FlashAttnMmaCaseGroup4(int head, int columns);
 int FlashAttnMmaColumnsGroup4(int head, long long rows, bool turing_only);
 // The absorbed-MLA cases (fattn_mma_mla.cu): head 576 and value 512, group

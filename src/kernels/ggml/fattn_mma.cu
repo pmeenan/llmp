@@ -439,8 +439,9 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
                                        mask->ne[1] < (q->ne[1] + 63) / 64 * 64) {
     plan.columns = 32;
   }
+  const bool softcap = ggml_get_op_params_f32(node, 2) != 0.0f;
   auto shape = detail::FlashAttnMmaShapeCommon(plan.head, static_cast<int>(node->src[2]->ne[0]),
-                                               plan.columns, launch.device(), plan.group);
+                                               plan.columns, launch.device(), plan.group, softcap);
   if (!shape) {
     return std::unexpected(KernelFailure{.error = KernelError::kUnknown, .detail = shape.error()});
   }

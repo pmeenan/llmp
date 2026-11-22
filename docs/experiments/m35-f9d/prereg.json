@@ -1,0 +1,38 @@
+{
+ "format": "llmp-f9d-prereg/1",
+ "name": "M3.5 F9d: Gemma 2 27B-it and Gemma 3 27B-it BF16 safetensors quality, contamination, and speed qualification",
+ "written": "2026-11-22, before any reference, truth, or native model run of this slice",
+ "checkpoints": {
+  "gemma2_27b": "google/gemma-2-27b-it@aaf20e6b9f4c0fcf043f6fb2a2068419086d77b0 (BF16 safetensors; Gemma2ForCausalLM; 46 layers, hidden 4608, intermediate 36864, 32 Q / 16 KV heads, head_dim 128, query_pre_attn_scalar 144, attn_logit_softcapping 50.0, final_logit_softcapping 30.0, sliding_window 4096, max_position_embeddings 8192)",
+  "gemma3_27b": "google/gemma-3-27b-it@005ad3404e59d6023443cb575daa05336842228a (BF16 safetensors; Gemma3ForConditionalGeneration / gemma3_text; 62 layers, hidden 5376, intermediate 21504, 32 Q / 16 KV heads, head_dim 128, query_pre_attn_scalar 168, sliding_window 1024, rope_scaling linear factor 8.0)"
+ },
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "Each checkpoint's own tokenizer via tools/reference/logits_hf.py --tokenize --ensure-bos in llmp-hf-reference:20261103 on m3-reference-corpus.txt.",
+ "phases": {
+  "short": {
+   "gemma2_27b": {"ids": 1024, "targets": 1023, "context": 8192},
+   "gemma3_27b": {"ids": 1024, "targets": 1023, "context": 10240}
+  },
+  "depth": {
+   "gemma2_27b": {"ids": 8191, "targets": 8190, "context": 8192, "note": "max_position_embeddings is 8192; 8191 IDs + 1 generated token fits in 8192"},
+   "gemma3_27b": {"ids": 9216, "targets": 9215, "context": 10240}
+  }
+ },
+ "quality": {
+  "truth": "transformers BF16 (llmp-hf-reference:20261103, tools/reference/logits_hf.py --dtype bfloat16): sdpa (governing) and eager (truth's own variance)",
+  "reference": "vLLM v0.33.0 (llmp-vllm-reference:20261103) in BF16 (--kv-cache-dtype bfloat16, --enforce-eager, --max-num-seqs 1, raw_logprobs) at max-num-batched-tokens 512, 1024, 2048 if supported for BF16 Gemma 2/3 27B",
+  "bounds_rule": "If vLLM runs all three geometries for a model/phase, bounds-MODEL-PHASE.json is derived by truth_spread_bounds.py (max(vLLM vs sdpa, vLLM pairwise, eager vs sdpa) + vLLM spread) before any native dump. If vLLM cannot run logits for a model/phase, bounds-MODEL-PHASE.json is derived from transformers eager vs sdpa: max_hard_mismatches = max(1, 3 * hard), max_mean_abs_nll_diff = max(0.02, ceil(1.25 * mean * 1000) / 1000), max_abs_ppl_delta_pct = max(1.0, round(2.0 * abs(ppl), 4)), near_tie = 0.5. Never edited after writing.",
+  "native": "llmp-runtime spark-native, 1 slot, F16 K/V, prefill chunk 512 (governing); compared against transformers sdpa truth with bounds-MODEL-PHASE.json (0.5-nat near-tie)."
+ },
+ "contamination": {
+  "tool": "docs/experiments/m35-glm-4-7-flash/contamination.py",
+  "config": "4 slots, 1,024-ID prompts, 128 greedy tokens, order permutation + same-prompt x4 + solo vs batched teacher-forced NLL"
+ },
+ "speed": {
+  "comparator": "vLLM v0.33.0 (llmp-vllm-reference:20261103, --kv-cache-dtype bfloat16, --no-enable-prefix-caching, --max-num-seqs 4)",
+  "protocol": "Folded ABBA (native, vllm, vllm, native) under spark-job --gpu (exclusive), page cache dropped per arm, 3 repeats + warmup for 8K prefill/decode, C1/C2/C4 at 1,024-ID prompts / 128 tokens.",
+  "gemma2_27b_depths": "7680 for 512-token --gen-long decode (7680 + 512 = 8192 fits max_position_embeddings 8192), context 8192",
+  "gemma3_27b_depths": "8192 for 512-token --gen-long decode, context 16384",
+  "bound": "D-085: native >= 0.909 * vllm per cell (median)"
+ }
+}

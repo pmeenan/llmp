@@ -32,31 +32,41 @@ DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8);
 
 namespace llmp::kernels::ggml::detail {
 
-std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128(int columns, int device) {
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128(int columns, int device,
+                                                                bool softcap) {
   switch (columns) {
     case 8:
-      return MmaShape<128, 8, false, 1>(device);
+      return softcap ? MmaShape<128, 8, false, 1, true>(device)
+                     : MmaShape<128, 8, false, 1, false>(device);
     case 16:
-      return MmaShape<128, 16, false, 1>(device);
+      return softcap ? MmaShape<128, 16, false, 1, true>(device)
+                     : MmaShape<128, 16, false, 1, false>(device);
     case 32:
-      return MmaShape<128, 32, false, 1>(device);
+      return softcap ? MmaShape<128, 32, false, 1, true>(device)
+                     : MmaShape<128, 32, false, 1, false>(device);
     case 64:
-      return MmaShape<128, 64, false, 1>(device);
+      return softcap ? MmaShape<128, 64, false, 1, true>(device)
+                     : MmaShape<128, 64, false, 1, false>(device);
     default:
       return std::unexpected(std::string("no D=128 MMA case for this column count"));
   }
 }
 
-std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128Group8(int columns, int device) {
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128Group8(int columns, int device,
+                                                                      bool softcap) {
   switch (columns) {
     case 1:
-      return MmaShape<128, 1, false, 8>(device);
+      return softcap ? MmaShape<128, 1, false, 8, true>(device)
+                     : MmaShape<128, 1, false, 8, false>(device);
     case 2:
-      return MmaShape<128, 2, false, 8>(device);
+      return softcap ? MmaShape<128, 2, false, 8, true>(device)
+                     : MmaShape<128, 2, false, 8, false>(device);
     case 4:
-      return MmaShape<128, 4, false, 8>(device);
+      return softcap ? MmaShape<128, 4, false, 8, true>(device)
+                     : MmaShape<128, 4, false, 8, false>(device);
     case 8:
-      return MmaShape<128, 8, false, 8>(device);
+      return softcap ? MmaShape<128, 8, false, 8, true>(device)
+                     : MmaShape<128, 8, false, 8, false>(device);
     default:
       return std::unexpected(std::string("no grouped D=128 MMA case for this column count"));
   }
