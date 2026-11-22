@@ -3920,7 +3920,6 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
   }
   const auto bf16 = [&](const ir::Node& q) {
     return q.key == Prim(Op::kMatMul) && q.src[1] == x &&
-           c.tensor(q.src[0]).format.encoding == Encoding::kBF16 &&
            c.producer(q.src[0]).key == Prim(Op::kWeight) && !c.external(q.out[0]);
   };
   if (!bf16(p)) {
@@ -3946,6 +3945,13 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
     if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
   }
   if (products.empty() || products.front() != anchor) {
+    return std::nullopt;
+  }
+  // A lone quantized product converts in its own scratch without adding a graph
+  // tensor; share only across sibling quantized products (BF16 weights keep
+  // their single-product conversion).
+  if (products.size() == 1 &&
+      c.tensor(c.node(products.front()).src[0]).format.encoding != Encoding::kBF16) {
     return std::nullopt;
   }
   {

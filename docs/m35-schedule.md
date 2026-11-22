@@ -32,8 +32,8 @@ per-test ctest timeouts, RE-089 fixed (sjtune).
 2. Qwen3.8-27B NVFP4 and FP8: quality passed (NV4-REGATE); approval waits on
    speed (8K ~0.66x and 0.883x of vLLM; NVFP4 C4 0.876x). MLX misses quality
    and speed (F10a).
-3. Qwen3.6-35B MLX 8K prefill 0.51x TensorFold: routed down/gate+up kernels
-   (cp.async, larger tiles), BF16 input once, BF16 expert outputs (quality gate).
+3. Qwen3.6-35B MLX 8K prefill 0.683x TensorFold (5,108 tok/s after Q35-MLX-PF2):
+   BF16 input into `AffineGroupedPipeKernel`, BF16 GLU output into down, BF16 expert outputs (quality gate).
 4. GLM MXFP4/Q4_K_M/Q8_0: C4 decode ~0.98x llama.cpp; router-id export;
    BF16 quality gate for MXFP4; GGML patch 0026's causal-mask hint.
 5. Gemma 4 E4B QAT w4a16 F32-norm re-import (slightly farther from truth;

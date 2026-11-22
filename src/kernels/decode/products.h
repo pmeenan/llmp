@@ -144,6 +144,10 @@ struct Product {
   // them instead of quantizing x (no `up`), x only checked.
   const void* prepared_codes = nullptr;
   const float* prepared_scales = nullptr;
+  // RunDequantGemm only (Q35-MLX-PF2): x's rows already rounded to BF16
+  // (contiguous [k, rows], 16-byte aligned; bf16_inputs); skips
+  // ConvertInputKernel and needs no input scratch.
+  const void* x_bf16 = nullptr;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -186,7 +190,8 @@ inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{64} << 20U;
 // down_proj are still 8-17% slower).
 inline constexpr std::uint32_t kDequantGemmMinRows = 512;
 std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs);
-std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows);
+std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
+                                 bool bf16_input = false);
 Status RunDequantGemm(const Product& product, void* blas, Stream stream);
 
 // Prefill-sized block-FP8 products of a weight whose checkpoint declares FP8

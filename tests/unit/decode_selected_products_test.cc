@@ -516,6 +516,75 @@ TEST(DecodeSelectedProducts, GgmlNvfp4DequantGemmIsGb10OnlyAndNeverTensorScaled)
   EXPECT_FALSE(accepts(0, false));
 }
 
+// Q35-MLX-PF2: bf16_inputs shares one BF16 conversion across sibling BF16-activation
+// kDequantGemm products at prefill rows (>= kDequantGemmMinRows), skips lone quantized
+// products, skips F16-activation weights, and skips below the dequant GEMM threshold.
+TEST(DecodeSelectedProducts, AffineDequantGemmSharesBf16InputAcrossSiblingProducts) {
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+
+  const auto run_plan = [&](std::uint64_t rows, int siblings,
+                            bool f16_activations) -> std::expected<pl::StepPlan, pl::PlanFailure> {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kAffine,
+                        .layout = fmt::Layout::kSplit,
+                        .stacked = 1,
+                        .shape = {.ne = {2048, 1024, 1, 1}, .rank = 2}};
+    w.params.bits = 4;
+    w.params.group = 64;
+    w.params.scale = fmt::AffineScale::kBF16;
+    w.params.f16_activations = f16_activations;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({2048, rows})));
+    // Keep product outputs non-external (bf16_inputs skips external outputs).
+    ir::TensorId acc{};
+    for (int i = 0; i < siblings; ++i) {
+      const auto weight = b.Weight(w, ir::WeightRef{.role = static_cast<std::uint16_t>(i)});
+      const auto y = b.MatMul(weight, x);
+      acc = i == 0 ? b.Scale(y, 1.0f) : b.Add(acc, y);
+    }
+    b.Output(acc);
+    auto g = std::move(b).Finish();
+    if (!g) return std::unexpected(pl::PlanFailure{.detail = g.error().detail});
+    pl::Policy policy;
+    pl::Canonicalize(policy);
+    return pl::Plan(std::move(*g), registry, gb10, policy);
+  };
+
+  // Two sibling BF16 affine products at 512 rows share one bf16_inputs conversion.
+  const auto shared = run_plan(de::kDequantGemmMinRows, 2, false);
+  ASSERT_TRUE(shared) << shared.error().detail;
+  EXPECT_TRUE(std::ranges::any_of(shared->applied,
+                                  [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+  int bf16_dequant = 0;
+  for (const auto& step : shared->steps) {
+    if (registry.at(step.implementation).name == "llmp.decode.dequant_gemm.affine.split")
+      ++bf16_dequant;
+  }
+  EXPECT_EQ(bf16_dequant, 2);
+
+  // Lone affine product converts in its own scratch (no bf16_inputs rewrite).
+  const auto lone = run_plan(de::kDequantGemmMinRows, 1, false);
+  ASSERT_TRUE(lone) << lone.error().detail;
+  EXPECT_FALSE(std::ranges::any_of(lone->applied,
+                                   [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+
+  // F16-activation affine weights never take bf16_inputs.
+  const auto f16 = run_plan(de::kDequantGemmMinRows, 2, true);
+  ASSERT_TRUE(f16) << f16.error().detail;
+  EXPECT_FALSE(std::ranges::any_of(f16->applied,
+                                   [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+
+  // Below kDequantGemmMinRows, tiles are incumbent so bf16_inputs does not fire.
+  const auto small = run_plan(64, 2, false);
+  ASSERT_TRUE(small) << small.error().detail;
+  EXPECT_FALSE(std::ranges::any_of(small->applied,
+                                   [](const auto& a) { return a.pattern == "bf16_inputs"; }));
+}
+
 // F7c: the planner over the GB10's whole registry (the ggml family's
 // declarations and the decode family) finds a product for every row count
 // of a dense NVFP4 weight in either layout, and the band edges move it

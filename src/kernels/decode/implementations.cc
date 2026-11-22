@@ -76,6 +76,7 @@ constexpr std::array<Layout, kDecoderCount> kLayouts = {
     Layout::kGgmlBlocks,   Layout::kGgmlBlocks,     Layout::kGgmlBlocks,      Layout::kGgmlBlocks,
     Layout::kPermutedSplit};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
+constexpr std::array<Encoding, 2> kF32OrBf16 = {Encoding::kF32, Encoding::kBF16};
 constexpr std::array<Encoding, 1> kU8 = {Encoding::kU8};
 constexpr std::array<Encoding, 1> kI32 = {Encoding::kI32};
 constexpr std::array<Layout, 1> kDense = {Layout::kDense};
@@ -196,11 +197,38 @@ bool AcceptsProduct(const execution::CapabilityQuery& q);
 // over main's c512/c2048 distances); the Q35-DQ re-gate (docs/experiments/m35-q35dq)
 // bounds it by main's own spread over nine runs on fresh rows (kGgmlNvfp4DequantGemm).
 constexpr bool kGgmlNvfp4DequantGemm = true;
+ir::ProductArithmetic DequantGemmArithmetic(const execution::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit)
+    return ir::ProductArithmetic::kImplementation;
+  return ir::ProductArithmetic::kBf16F32;
+}
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
-  if (const auto* w = Operand(q, 0); w != nullptr) {
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  if (w != nullptr) {
     if (w->params.tensor_scale) return false;
     if (w->layout == Layout::kGgmlNvfp4Blocks && (!kGgmlNvfp4DequantGemm || q.arch != 121))
       return false;
+  }
+  if (x != nullptr && x->encoding == Encoding::kBF16) {
+    if (!Accepts(q)) return false;
+    if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit) return false;
+    const auto* y = Operand(q, execution::kOutputOperand);
+    if (x->ne[0] == 0 || w->ne[0] == 0) return true;
+    if (!Packed(*x, 2) || x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3])
+      return false;
+    if (y && y->ne[0] && (y->ne != std::array{w->ne[1], x->ne[1], x->ne[2], x->ne[3]}))
+      return false;
+    if (q.params.size() >= sizeof(ir::ProductParams)) {
+      ir::ProductParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.hint != ir::ProductHint::kNone) return false;
+      if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
+          p.arithmetic != ir::ProductArithmetic::kBf16F32)
+        return false;
+    }
+    return true;
   }
   return AcceptsProduct(q);
 }
@@ -839,7 +867,17 @@ Declared Declare(const Bound& b) {
     case Template::kVectorI16:
     case Template::kMatrix:
     case Template::kMatrixFma:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
+      d.rule_count = 2;
+      break;
     case Template::kDequantGemm:
+      d.rules = {WeightRule(0, b.gate),
+                 DenseRule(1, b.gate == DecoderId::kAffinePermuted
+                                  ? std::span<const Encoding>(kF32)
+                                  : std::span<const Encoding>(kF32OrBf16)),
+                 {}};
+      d.rule_count = 2;
+      break;
     case Template::kFp8Gemm:
     case Template::kFp4Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
@@ -1020,6 +1058,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.min_rows = kDequantGemmMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.accepts = &AcceptsDequantGemm;
+      c.product_arithmetic = &DequantGemmArithmetic;
       c.device.min_arch = 80;
       c.device.needs = execution::kBf16Mma;
       c.expansion = execution::Expansion::kTransientWorkspace;

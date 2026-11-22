@@ -45,6 +45,7 @@ std::expected<void, Failure> CheckWeight(const SelectedOperand& w, WeightGeometr
 struct ActivationGeometry {
   TensorRef x{};
   TensorRef y{};
+  StorageType x_type = StorageType::kF32;
   std::uint64_t k = 0, outputs = 0, rows = 0, batches2 = 1, batches3 = 1;
   std::array<std::int64_t, 4> x_ne{}, y_ne{};
   std::array<std::uint64_t, 4> x_nb{}, y_nb{};
@@ -105,13 +106,23 @@ bool Matches(const ir::TensorDesc& desc, const TensorFacts& facts) {
   return true;
 }
 void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y) {
+  g.x_type = x.type;
   g.x_ne = x.ne;
   g.y_ne = y.ne;
   g.x_nb = x.nb;
   g.y_nb = y.nb;
-  std::array<std::uint64_t, 4> ne{};
-  for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(x.ne[d]);
-  g.x_bytes = ProductRowsExtent(ne, x.nb).value_or(UINT64_MAX);
+  if (x.type == StorageType::kBF16) {
+    g.x_bytes = sizeof(std::uint16_t);
+    for (const auto n : x.ne)
+      if (n <= 0 || __builtin_mul_overflow(g.x_bytes, static_cast<std::uint64_t>(n), &g.x_bytes)) {
+        g.x_bytes = UINT64_MAX;
+        break;
+      }
+  } else {
+    std::array<std::uint64_t, 4> ne{};
+    for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(x.ne[d]);
+    g.x_bytes = ProductRowsExtent(ne, x.nb).value_or(UINT64_MAX);
+  }
   g.y_bytes = sizeof(float);
   for (const auto n : y.ne)
     if (n <= 0 || __builtin_mul_overflow(g.y_bytes, static_cast<std::uint64_t>(n), &g.y_bytes)) {
@@ -124,7 +135,7 @@ void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y)
 std::optional<std::array<void*, 2>> CurrentActivations(const ActivationGeometry& g) {
   if (!g.x || !g.y) return std::nullopt;
   const auto x = g.x.facts(), y = g.y.facts();
-  if (!x.current || !y.current || !x.extent || !y.extent || x.type != StorageType::kF32 ||
+  if (!x.current || !y.current || !x.extent || !y.extent || x.type != g.x_type ||
       y.type != StorageType::kF32 || x.ne != g.x_ne || y.ne != g.y_ne || x.nb != g.x_nb ||
       y.nb != g.y_nb || *x.extent < g.x_bytes || x.bytes < g.x_bytes || *y.extent < g.y_bytes ||
       y.bytes < g.y_bytes || AddressOf(x) % 16 != 0 || AddressOf(y) % 4 != 0)
@@ -200,10 +211,19 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.k = g.weight.format.shape.ne[0];
   g.outputs = g.weight.format.shape.ne[1];
 
-  if (x.desc.format.encoding != format::Encoding::kF32 ||
-      x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) || !x.parts.empty() ||
-      x.desc.ne(0) != g.k)
+  const bool bf16_x = tmpl == Template::kDequantGemm &&
+                      x.desc.format.encoding == format::Encoding::kBF16 &&
+                      !g.weight.format.params.f16_activations &&
+                      DecoderOf(g.weight.format) != DecoderId::kAffinePermuted;
+  if (bf16_x) {
+    if (x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
+        !x.parts.empty() || x.desc.ne(0) != g.k)
+      return Reject("selected dequant GEMM BF16 input x must be contiguous BF16 matching K");
+  } else if (x.desc.format.encoding != format::Encoding::kF32 ||
+             x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) ||
+             !x.parts.empty() || x.desc.ne(0) != g.k) {
     return Reject("selected product input x must be contiguous F32 matching K");
+  }
 
   const std::uint64_t total_x_elems = ir::Elements(x.desc.shape());
   if (total_x_elems % g.k != 0)
@@ -237,6 +257,11 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
         g.k >= (1ULL << 30) || g.outputs >= (1ULL << 31) || g.batches2 != 1 || g.batches3 != 1 ||
         g.weight.format.shape.ne[2] != 1 || g.weight.format.shape.ne[3] != 1)
       return Reject("I16 product requires its explicit arithmetic and ordinary 2D Q8 geometry");
+  } else if (tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations &&
+             DecoderOf(g.weight.format) != DecoderId::kAffinePermuted) {
+    if (arithmetic != ir::ProductArithmetic::kImplementation &&
+        arithmetic != ir::ProductArithmetic::kBf16F32)
+      return Reject("dequant GEMM supports only implementation or BF16-F32 arithmetic");
   } else if (arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("ordinary decode product does not implement explicit I16 arithmetic");
   }
@@ -245,8 +270,9 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.y = y.tensor;
   if (!g.x || !g.y) return Reject("selected product activation physical geometry differs");
   const auto xf = g.x.facts(), yf = g.y.facts();
-  if (xf.type != StorageType::kF32 || yf.type != StorageType::kF32 || !yf.contiguous ||
-      static_cast<std::uint64_t>(xf.elements) != total_x_elems ||
+  const StorageType want_x_type = bf16_x ? StorageType::kBF16 : StorageType::kF32;
+  if (xf.type != want_x_type || (bf16_x && !xf.contiguous) || yf.type != StorageType::kF32 ||
+      !yf.contiguous || static_cast<std::uint64_t>(xf.elements) != total_x_elems ||
       static_cast<std::uint64_t>(yf.elements) != g.outputs * (total_x_elems / g.k))
     return Reject("selected product activation physical geometry differs");
 
@@ -473,18 +499,21 @@ class BoundCall final : public BoundSelectedCall {
         for (std::uint64_t b2 = 0; b2 < g.batches2; ++b2) {
           const auto offset = (b3 * g.batches2 + b2) * g.rows;
           const auto range = g.weight.Range(MatrixAt(g.weight, b2, b3, g.batches2, g.batches3));
+          const bool bf16_x = g.x_type == StorageType::kBF16;
+          const std::byte* x_ptr =
+              static_cast<const std::byte*>(x_data) + b2 * g.x_nb[2] + b3 * g.x_nb[3];
           Product p{
               .weight = {g.weight.stored_format, std::span(*parts).first(g.weight.count),
                          range.matrix},
               .first = range.first,
               .outputs = range.rows,
-              .x = reinterpret_cast<const float*>(static_cast<const std::byte*>(x_data) +
-                                                  b2 * g.x_nb[2] + b3 * g.x_nb[3]),
+              .x = bf16_x ? nullptr : reinterpret_cast<const float*>(x_ptr),
               .rows = g.rows,
-              .x_stride = g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
+              .x_stride = bf16_x ? g.k : (g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float)),
               .y = static_cast<float*>(y_data) + offset * g.outputs,
               .y_stride = g.outputs,
           };
+          if (bf16_x) p.x_bf16 = x_ptr;
           p.scratch = reinterpret_cast<void*>(workspace_.base);  // act-order gathers (D-133)
           p.scratch_bytes = workspace_.bytes;
           p.vector_path = vector_path_;
@@ -597,10 +626,10 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return (g->k / 32) * g->rows * sizeof(i16::I16Block);
-    // The prefill GEMM (F11-2a): the rounded input and one decoded slice.
+    // The prefill GEMM (F11-2a): the rounded input (unless already BF16) and one decoded slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm)
-      return DequantGemmScratch(g->k, g->outputs, g->rows);
+      return DequantGemmScratch(g->k, g->outputs, g->rows, g->x_type == StorageType::kBF16);
     // The block-FP8 prefill GEMM (FP8P): the quantized input, its scales and
     // CUTLASS's workspace.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp8Template(g->tmpl))
@@ -650,11 +679,12 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return 2;
-    // The input's conversion, then a decode and a GEMM per slice.
+    // The input's conversion (skipped for BF16 input), then a decode and a GEMM per slice.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm) {
       const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
-      return (1 + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
+      const std::uint64_t conv = g->x_type == StorageType::kBF16 ? 0U : 1U;
+      return (conv + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
     }
     // The input's quantization and the GEMM (prepared rows: the GEMM).
     // (NV4P's prepared rows: the alphas, then the GEMM.)

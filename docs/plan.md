@@ -2128,9 +2128,17 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         fast-math SwiGLU in the epilogue; affine split on the GB10, screened 1.15-1.46x over the two pipes
         alone). Same-day, 3 rounds: 35B MLX 8K prefill **1.071x main** (3,901 vs 3,640 tok/s, disjoint;
         0.513 of TensorFold), C1/C2/C4 0.996/1.006/1.002, dumps identical to main's; Ornith NVFP4 at main's
-        speed. Open: BF16 input once per shared input (dense converts 180 ms of 2,280), the routed products
-        themselves (fused 637 + down 361 ms against TensorFold's 235 + 144), the GLU output in BF16 for the
-        down product, BF16 expert outputs (changes bits), the fused GLU screened on NVFP4 and other decoders.
+        speed.
+        *Q35-MLX-PF2 (2026-11-21, [report](experiments/m35-q35mlx2/README.md)):* `AffineGroupedPipeKernel<kGlu>`
+        (`cp.async.cg` raw 4-bit codes into double-buffered 48B-strided smem, direct-from-smem decode into
+        MMA B registers, expert-major grid order) plus shared BF16 input conversion (`Bf16InputsMatch` +
+        `Product::x_bf16` + vectorized `ConvertInputKernel`) for sibling `kDequantGemm` products. Same-day,
+        3 rounds (`spark`): 35B MLX 8K prefill **1.331x main** (5,108 vs 3,838 tok/s, disjoint; **0.683 of
+        TensorFold**), C1/C2/C4 unchanged (0.991-0.997x), Qwen3.8-27B MLX 8K prefill **1.029x main** (1,059
+        vs 1,029 tok/s, disjoint); F17 short (1,023) and depth (9,215) dumps bit-identical (`max_abs: 0.0`).
+        Open: BF16 input into `AffineGroupedPipeKernel` (`cp.async` A directly) and BF16 GLU output into the
+        down product (bit-identical); BF16 expert outputs into combine (changes bits, quality gate); screen
+        `AffineGroupedPipeKernel` / `kGroupedGlu` on NVFP4 and act-order affine.
       - [ ] **G4-31 Gemma 4 31B EXL3** (`turboderp/gemma-4-31b-it-exl3`: 2.0, 2.5, 3.0, 3.0, 4.0 bpw)
         against ExLlamaV3 and transformers truth in Gemma 4's turn format; **G4-NV Gemma 4 NVFP4**
         (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`, `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`) against vLLM;
