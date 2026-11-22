@@ -218,7 +218,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | Model x format / feature | Missing (numbers) | Plan item | Active | Blocker |
 | --- | --- | --- | --- | --- |
 | Llama 4 Scout NVFP4 | speed vs vLLM: 8K prefill 1722-1742 tok/s (-42%), C2 26.86 (-11%), C4 31.34 (-32%); 8K decode, C1 pass; one C4 request parts from solo (1.6 nats, I2); Appr. | F7 | F7d | shared NVFP4 MoE lowering |
-| Llama 4 Scout GGUF UD-Q4_K_XL | gates pass; Appr.; vision tower | F7, APPR (new), P3b-2 | none | approval slice |
+| Llama 4 Scout GGUF UD-Q4_K_XL | vision tower (text approved in approvals.cc, 9f2cbb61, APPR) | F7, P3b-2 | none | vision tower |
 | Mistral Small 4 119B (GGUF Q4_K_XL, MXFP4_MOE, EXL3, EAGLE) | GGUF served (quality-gated, faster than llama.cpp v1.0.0); EXL3 2.03/3.03/4.03 quality-gated, not approved until speed passes (0.86-0.89x decode; prefill 0.37-0.40x, 2.03 now 0.69x after F8b vs ExLlamaV3) | F8 | F8 | EXL3 pack after D2f; EAGLE after P2c; Pixtral tower P3b-2 |
 | Kimi-Linear-48B Q8_0 | imports & runs greedy (46.52 tok/s, +0.797% PPL sanity, F6-KIMI); full Q-gate & speed gate open | F6 | none | full Q-gate + speed gate |
 | Qwen3.5/3.6 (4B NVFP4 GGUF, 35B-A3B MLX; 9B, 27B not archived) | no real-weight comparison | Q35 (new) | none | F12 for MLX; download |
@@ -254,7 +254,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | Q4_0 KV mode | not a setting | KVQ4 | KVQ4 | none |
 | Gemma mixed-ring long prefill, verify plans | ring/joint gaps; Gemma 4/3 verify not row-invariant | D2f-2d, VQ | RingW | FA group |
 | DSpark confidence head, drafter calibration, HDraft | open items | C9-rest, S1b, HDraft | SpeedPolicy-1 | SPEC |
-| Approvals reconciliation | Scout GGUF, Gemma 4 EXL3, Muse/Ornith NVFP4/EXL3, Llama 3.3 formats lack entries | APPR (new), C9-rest | none | per family |
+| Approvals reconciliation | Gemma 4 EXL3, Muse/Ornith NVFP4/EXL3, Llama 3.3 formats lack entries | APPR (new), C9-rest | none | per family |
 
 ## 2. Lanes
 
