@@ -2746,8 +2746,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       kDecoders, [](DecoderId id) { return decode::GroupedVectorRows(id, 2048U) != 0; }));
   // One: affine.split's `.rows` form (Q35-C9b admitted it after its quality re-gate).
   // Q35FUSE: the fused grouped GLU, declared for affine split only (+1).
+  // FP8-PREFILL: fused rms_norm + FP8 row prepare adds +1 when FP8 is available (6 total).
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 + 1 - no_mma + grouped_rows +
-                                 (decode::fp8::Available() ? 5 : 0) +
+                                 (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 5 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;

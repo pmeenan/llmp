@@ -1756,7 +1756,7 @@ TEST(GgmlLowerTest, BiasedRouteNativeChecksRejectInvalidPhysicalAndParameterCont
   route->src[2] = nullptr;
   ASSERT_TRUE(kg::CheckDsv4Route(route));
   for (const auto [index, value] :
-       std::array<std::pair<std::size_t, std::int32_t>, 4>{{{1, 2}, {2, 0}, {3, 0}, {4, 3}}}) {
+       std::array<std::pair<std::size_t, std::int32_t>, 4>{{{1, 2}, {2, 0}, {3, 0}, {4, 4}}}) {
     const auto original = route->op_params[8 + index];
     route->op_params[8 + index] = value;
     EXPECT_FALSE(kg::CheckDsv4Route(route));
