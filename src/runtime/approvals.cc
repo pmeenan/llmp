@@ -30,6 +30,7 @@
 #include "base/sha256.h"
 #include "spec/mapping.h"
 #include "spec/mappings/drafters.h"
+#include "spec/mappings/frontier.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/stored.h"
@@ -744,6 +745,51 @@ constexpr std::array kGptOss120bGgufSources{
                   63387346208ULL},
 };
 
+// turboderp/gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515 (GO-EXL3,
+// GO-EXL3-SPEED, docs/experiments/m35-go-exl3, m35-go-exl3-speed): 4.02 bpw EXL3
+// (mul1), 128-padded trellises (2,880 -> 2,944), companion F16 biases trimmed to
+// logical width at import; no folds.
+constexpr std::array kGptOss120bTrellisSources{
+    SourceReceipt{"chat_template.jinja",
+                  "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146", 16738ULL},
+    SourceReceipt{"config.json", "2d671d1a783b09b3f0dc30527ccd1ebcfba01c742dc324b44542c030e2f94eed",
+                  2701ULL},
+    SourceReceipt{"generation_config.json",
+                  "f9970ada892d2d1f72e3ed0a6535ccebadd11897318794ca671d8c7014c957da", 177ULL},
+    SourceReceipt{"model-00001-of-00008.safetensors",
+                  "0af6a243f801cffab0a61537a0f0607cc6d33af76e1e067dbb35fdaa7cc23f53",
+                  7927300486ULL},
+    SourceReceipt{"model-00002-of-00008.safetensors",
+                  "78dd35da552f83e97d237d1e00d0dd9e0b6bdaa2be16d16b0f5e70f1e73f4c51",
+                  8461289303ULL},
+    SourceReceipt{"model-00003-of-00008.safetensors",
+                  "9708a381c999545d04e964c52ae346fd671fde7fcdc239d76fccb543bc9153d8",
+                  8461297083ULL},
+    SourceReceipt{"model-00004-of-00008.safetensors",
+                  "54175dccfd14a2bc837a6cb04808a499cddea620758517e73ff5682ee6224707",
+                  8461299028ULL},
+    SourceReceipt{"model-00005-of-00008.safetensors",
+                  "b22c1a1e637a4c0463a2709ce86cc5aed6b615bdf29ab80377df4eee61e3f2a4",
+                  8461299028ULL},
+    SourceReceipt{"model-00006-of-00008.safetensors",
+                  "5d2f928a45654535eb1fe21d6f60727933e1a692c0f03d4a13159fcd7457d4e8",
+                  8461299028ULL},
+    SourceReceipt{"model-00007-of-00008.safetensors",
+                  "ad2ae9d43553e7ab8def3fb5d323396352f4739399c63e2cd5a88ec1fb1147f8",
+                  8461299028ULL},
+    SourceReceipt{"model-00008-of-00008.safetensors",
+                  "f14b05a1650cf26ba290e1465663788518098e108ca2037ef441ba95751f6e7c",
+                  3828934638ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "9baf08a3376c79d80e19e727b7e6e6efa011b48f9903ff2b2ba9119354625849", 6463104ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "dd5e191d20c12d2fee1da5bae14ca1db0f5f4215300af691f23cdee97120a293", 98ULL},
+    SourceReceipt{"tokenizer.json",
+                  "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3", 27868174ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "9279e942392b742d633c7adbb89ebe002c98399db8926a7af5125c726f404070", 4200ULL},
+};
+
 // ggml-org/gpt-oss-20b-GGUF@ef9b12f2ff56c69cf32153a02784e7a3c88bf524 (GO-20B,
 // docs/experiments/m35-go20b): MXFP4 experts, Q8_0 attention and head, F32
 // norms, biases, router and sinks; no folds, experts sliced at import.
@@ -1157,6 +1203,9 @@ constexpr std::uint32_t kKimiLinearQ8Owners = 4;
 // Gemma 4 12B-it GGUF's measured envelope (C4 decode, 8,192-token prefill; G4-12).
 constexpr std::uint32_t kGemma412bContext = 8192;
 constexpr std::uint32_t kGemma412bOwners = 4;
+// gpt-oss-120b EXL3's measured envelope (C4 decode, 8,192-token prefill; GO-EXL3-SPEED).
+constexpr std::uint32_t kGptOss120bTrellisContext = 8192;
+constexpr std::uint32_t kGptOss120bTrellisOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1708,6 +1757,26 @@ constexpr std::array kApprovals{
              .spec = "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78",
              .max_context = 131072,
              .max_slots = 12},
+    // gpt-oss-120b EXL3 4.02 bpw (GO-EXL3 + GO-EXL3-SPEED,
+    // docs/experiments/m35-go-exl3/README.md and m35-go-exl3-speed/README.md):
+    // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
+    // passes all 9 comparisons (native-c512/c8/c1 vs exl3-c512 governing and
+    // exl3-c0/c8, 4,092 targets) under pre-registered bounds.json; speed against
+    // ExLlamaV3 v1.6.6 passes every D-085 cell (8K prefill 1.607x, 8K decode 0.958x,
+    // 1K C1/C2/C4 0.992x/0.975x/0.960x, greedy_ok: true, CUDA graph capture);
+    // envelope C4 at 8,192 context as measured.
+    Approval{.name = "gpt-oss-120b-exl3",
+             .label = "gpt-oss 120B EXL3",
+             .architecture = "gpt-oss",
+             .container = "exl3",
+             .sources = kGptOss120bTrellisSources,
+             .tensors = 1014,
+             .arrays = 432,
+             .inventory = "c6863ef331da2162e9efcb85da8ffb573dd8255826dfbf19a0e19c2533728a13",
+             .spec = "25226cab410b645910bc6b7632dc9f4dadc213bdbe2d528ab8064e62fc749f21",
+             .max_context = kGptOss120bTrellisContext,
+             .max_slots = kGptOss120bTrellisOwners,
+             .mapping = &spec::mappings::GptOssMapping},
     // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
     // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;
