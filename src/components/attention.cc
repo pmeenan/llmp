@@ -683,12 +683,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     std::uint64_t pairs = 0;
     for (const auto s : d.rope_sections) pairs += s;
     if (in.params.Ints("rope_sections").size() < 3 || in.params.Ints("rope_sections").size() > 4 ||
-        2 * pairs != d.rope_dims || !d.neox || d.stateless || d.freqs || d.longrope ||
+        2 * pairs != d.rope_dims || !d.neox || d.freqs || d.longrope ||
         d.yarn_enabled || d.llama3_rope || d.rope_offset != 0 || d.rotated_dims != UINT32_MAX ||
         d.injected || d.rope_axes[1] != 0 || d.rope_axes[2] != 0)
       return std::unexpected(
-          "rope_sections (three or four, their pairs rope_dims) need a plain NEOX rotation of a "
-          "cached attention");
+          "rope_sections (three or four, their pairs rope_dims) need a plain NEOX rotation");
   }
   const bool quantized_kv = d.kv_encoding != Encoding::kF16;
   if (d.stateless && quantized_kv) {
@@ -1198,9 +1197,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if ((d.borrowed || d.stateless || d.shared) && !f.stream_needed) return FragmentOut{.stream = x};
   if (d.stateless &&
       (f.Side("mask").valid() || f.Side("positions").valid() || d.bare || d.rope_axes[1] != 0 ||
-       d.rope_axes[2] != 0 || f.instance.stage.context == 0)) {
+       d.rope_axes[2] != 0 || MultiSection(d) || f.instance.stage.context == 0)) {
     const ir::TensorId mask = f.Side("mask");
-    const std::uint8_t axes = (d.rope_axes[1] != 0 || d.rope_axes[2] != 0) ? 3U : 1U;
+    const bool multi_section = MultiSection(d);
+    const std::uint8_t axes =
+        multi_section ? 4U : ((d.rope_axes[1] != 0 || d.rope_axes[2] != 0) ? 3U : 1U);
     const ir::TensorId pos_src =
         f.Side("positions").valid() ? f.Side("positions") : f.step.Positions(axes);
     // A spatial stream of several images (an image batch, slice IMGB): its
@@ -1253,17 +1254,25 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const ir::TensorId qw = d.qk_norm ? w(norm_role) : ir::TensorId{};
         t = qw.valid() ? b.Mul(b.RmsNorm(t, d.eps), qw) : b.RmsNorm(t, d.eps);
       }
-      std::uint32_t offset = 0;
-      for (std::size_t axis = 0; axis < d.rope_axes.size(); ++axis) {
-        const auto dims = static_cast<std::uint32_t>(d.rope_axes[axis]);
-        if (dims == 0) continue;
-        const ir::TensorId pos = b.Cont(
-            b.View(pos_src, Shape({rows}), {4, rows * 4, rows * 4, rows * 4}, axis * rows * 4));
+      if (multi_section) {
+        const ir::TensorId pos = b.Reshape(pos_src, Shape({4 * rows}));
         ir::RopeParams rp = Rotation(f.instance, d);
-        rp.dims = dims;
-        rp.offset = offset;
+        rp.mode = ir::RopeMode::kInterleavedMulti;
+        rp.sections = d.rope_sections;
         t = b.Rope(t, pos, freqs, rp);
-        offset += dims;
+      } else {
+        std::uint32_t offset = 0;
+        for (std::size_t axis = 0; axis < d.rope_axes.size(); ++axis) {
+          const auto dims = static_cast<std::uint32_t>(d.rope_axes[axis]);
+          if (dims == 0) continue;
+          const ir::TensorId pos = b.Cont(
+              b.View(pos_src, Shape({rows}), {4, rows * 4, rows * 4, rows * 4}, axis * rows * 4));
+          ir::RopeParams rp = Rotation(f.instance, d);
+          rp.dims = dims;
+          rp.offset = offset;
+          t = b.Rope(t, pos, freqs, rp);
+          offset += dims;
+        }
       }
       return t;
     };
@@ -2455,8 +2464,12 @@ std::expected<SpatialShape, std::string> DenseSpatialShape(const Instance& insta
                                                            std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
-  const auto axes =
-      (instance.params.Int("rope_axis1") != 0 || instance.params.Int("rope_axis2") != 0) ? 3U : 1U;
+  const auto axes = !instance.params.Ints("rope_sections").empty()
+                        ? 4U
+                        : ((instance.params.Int("rope_axis1") != 0 ||
+                            instance.params.Int("rope_axis2") != 0)
+                               ? 3U
+                               : 1U);
   // Several images (an image batch): each image's rows attend among
   // themselves; positions are every image's rows', image after image.
   std::uint64_t position_rows = 0;

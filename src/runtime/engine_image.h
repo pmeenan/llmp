@@ -40,6 +40,7 @@ using ImageInvocation = engine::StagedInvocation;
 using ImageRequest = engine::StagedRequest;
 using ImageGeometry = engine::StagedGeometry;
 struct EngineImageParts : engine::StagedExecutionParts {
+  bool supports_edits = false;
   std::function<std::expected<std::variant<ImageRequest, ImageGeometry>, std::string>(
       const ImageInput&, const base::Sha256Digest&)>
       prepare_request;
@@ -102,6 +103,7 @@ class EngineImage final : public Image {
   Status PrepareRequest(const ImageInput& input) override;
   Status PrepareBatch(std::span<const ImageInput> inputs) override;
   std::size_t batch_capacity() const override;
+  bool supports_edits() const override { return supports_edits_; }
   Status ReplaceRequest(ImageRequest request);
   Status ReplaceGeometry(ImageGeometry geometry);
   // Whether the last ReplaceGeometry (or run) was refused for room, and a
@@ -131,6 +133,7 @@ class EngineImage final : public Image {
       std::span<const ImageInput>, const base::Sha256Digest&)>
       prepare_batch_;
   base::Sha256Digest layout_{};
+  bool supports_edits_ = false;
 };
 
 }  // namespace llmp::runtime

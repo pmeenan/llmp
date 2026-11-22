@@ -261,6 +261,93 @@ std::vector<ImageTensor> VaeDecoderTensors(const ImageVaeProfile& p, const Image
   return std::move(b.tensors_);
 }
 
+std::vector<ImageTensor> VaeEncoderTensors(const ImageVaeEncoderProfile& p) {
+  std::vector<ImageTensor> out;
+  const auto add_conv = [&](const std::string& prefix, std::uint32_t oc, std::uint32_t ic,
+                            std::uint32_t k) {
+    out.push_back({prefix + ".weight", "F32", {oc, ic, k, k}});
+    out.push_back({prefix + ".bias", "F32", {oc}});
+  };
+  const auto add_norm4 = [&](const std::string& name, std::uint32_t c) {
+    out.push_back({name, "F32", {c, 1, 1, 1}});
+  };
+  const auto add_resnet = [&](const std::string& prefix, std::uint32_t ic, std::uint32_t oc) {
+    add_norm4(prefix + ".norm1.gamma", ic);
+    add_conv(prefix + ".conv1", oc, ic, 3);
+    add_norm4(prefix + ".norm2.gamma", oc);
+    add_conv(prefix + ".conv2", oc, oc, 3);
+    if (ic != oc) add_conv(prefix + ".conv_shortcut", oc, ic, 1);
+  };
+  std::vector<std::uint32_t> dims;
+  dims.push_back(p.base);
+  for (std::uint32_t m : p.dim_mult) dims.push_back(p.base * m);
+  add_conv("encoder.conv_in", dims[0], p.in_channels, 3);
+  for (std::size_t i = 0; i < p.dim_mult.size(); ++i) {
+    std::uint32_t ic = dims[i];
+    const std::uint32_t oc = dims[i + 1];
+    for (std::uint32_t r = 0; r < p.res_blocks; ++r) {
+      add_resnet(std::format("encoder.down_blocks.{}.resnets.{}", i, r), ic, oc);
+      ic = oc;
+    }
+    if (i + 1 < p.dim_mult.size()) {
+      add_conv(std::format("encoder.down_blocks.{}.downsampler.resample.1", i), oc, oc, 3);
+    }
+  }
+  const std::uint32_t mid_c = dims.back();
+  add_resnet("encoder.mid_block.resnets.0", mid_c, mid_c);
+  out.push_back({"encoder.mid_block.attentions.0.norm.gamma", "F32", {mid_c, 1, 1}});
+  add_conv("encoder.mid_block.attentions.0.to_qkv", mid_c * 3, mid_c, 1);
+  add_conv("encoder.mid_block.attentions.0.proj", mid_c, mid_c, 1);
+  add_resnet("encoder.mid_block.resnets.1", mid_c, mid_c);
+  add_norm4("encoder.norm_out.gamma", mid_c);
+  add_conv("encoder.conv_out", p.z_dim * 2, mid_c, 3);
+  add_conv("quant_conv", p.z_dim * 2, p.z_dim * 2, 1);
+  return out;
+}
+
+std::vector<ImageTensor> VisionTowerTensors(const ImageVisionTowerProfile& p) {
+  std::vector<ImageTensor> out;
+  const std::uint64_t merged_w = std::uint64_t{p.width} * p.spatial_merge * p.spatial_merge;
+  // 5D [out, in, temporal, k, k] folded into 4D [out * in, temporal, k, k] by safetensors reader.
+  out.push_back({"model.visual.patch_embed.proj.weight",
+                 "BF16",
+                 {std::uint64_t{p.width} * p.in_channels, p.temporal_patch, p.patch_size,
+                  p.patch_size}});
+  out.push_back({"model.visual.patch_embed.proj.bias", "BF16", {p.width}});
+  out.push_back({"model.visual.pos_embed.weight", "BF16", {p.positions, p.width}});
+  for (std::uint32_t b = 0; b < p.depth; ++b) {
+    const auto pfx = std::format("model.visual.blocks.{}", b);
+    out.push_back({pfx + ".norm1.weight", "BF16", {p.width}});
+    out.push_back({pfx + ".norm1.bias", "BF16", {p.width}});
+    out.push_back({pfx + ".attn.qkv.weight", "BF16", {std::uint64_t{p.width} * 3, p.width}});
+    out.push_back({pfx + ".attn.qkv.bias", "BF16", {std::uint64_t{p.width} * 3}});
+    out.push_back({pfx + ".attn.proj.weight", "BF16", {p.width, p.width}});
+    out.push_back({pfx + ".attn.proj.bias", "BF16", {p.width}});
+    out.push_back({pfx + ".norm2.weight", "BF16", {p.width}});
+    out.push_back({pfx + ".norm2.bias", "BF16", {p.width}});
+    out.push_back({pfx + ".mlp.linear_fc1.weight", "BF16", {p.ffn, p.width}});
+    out.push_back({pfx + ".mlp.linear_fc1.bias", "BF16", {p.ffn}});
+    out.push_back({pfx + ".mlp.linear_fc2.weight", "BF16", {p.width, p.ffn}});
+    out.push_back({pfx + ".mlp.linear_fc2.bias", "BF16", {p.width}});
+  }
+  for (std::size_t ds = 0; ds < p.deepstack_layers.size(); ++ds) {
+    const auto pfx = std::format("model.visual.deepstack_merger_list.{}", ds);
+    out.push_back({pfx + ".norm.weight", "BF16", {merged_w}});
+    out.push_back({pfx + ".norm.bias", "BF16", {merged_w}});
+    out.push_back({pfx + ".linear_fc1.weight", "BF16", {merged_w, merged_w}});
+    out.push_back({pfx + ".linear_fc1.bias", "BF16", {merged_w}});
+    out.push_back({pfx + ".linear_fc2.weight", "BF16", {p.out_width, merged_w}});
+    out.push_back({pfx + ".linear_fc2.bias", "BF16", {p.out_width}});
+  }
+  out.push_back({"model.visual.merger.norm.weight", "BF16", {p.width}});
+  out.push_back({"model.visual.merger.norm.bias", "BF16", {p.width}});
+  out.push_back({"model.visual.merger.linear_fc1.weight", "BF16", {merged_w, merged_w}});
+  out.push_back({"model.visual.merger.linear_fc1.bias", "BF16", {merged_w}});
+  out.push_back({"model.visual.merger.linear_fc2.weight", "BF16", {p.out_width, merged_w}});
+  out.push_back({"model.visual.merger.linear_fc2.bias", "BF16", {p.out_width}});
+  return out;
+}
+
 std::vector<VaeStep> VaeDecoderPlan(const ImageVaeProfile& p, std::uint32_t height,
                                     std::uint32_t width) {
   // The steps name tensors by index; their names are not needed.
@@ -491,6 +578,121 @@ std::array<std::int32_t, 3> ImageDenoiserPosition(std::uint32_t text_rows, std::
       static_cast<std::int32_t>(text_rows),
       static_cast<std::int32_t>(image / width) - static_cast<std::int32_t>(height - (height / 2)),
       static_cast<std::int32_t>(image % width) - static_cast<std::int32_t>(width - (width / 2))};
+}
+
+std::pair<std::uint32_t, std::uint32_t> CalculateQwenImageDimensions(std::uint64_t target_area,
+                                                                     std::uint32_t src_width,
+                                                                     std::uint32_t src_height) {
+  if (src_width == 0 || src_height == 0 || target_area == 0) return {32U, 32U};
+  const double ratio = static_cast<double>(src_width) / static_cast<double>(src_height);
+  const double raw_w = std::sqrt(static_cast<double>(target_area) * ratio);
+  const double raw_h = raw_w / ratio;
+  const auto round32 = [](double v) -> std::uint32_t {
+    const auto rounded = static_cast<std::int64_t>(std::nearbyint(v / 32.0)) * 32;
+    return static_cast<std::uint32_t>(std::max<std::int64_t>(32, rounded));
+  };
+  return {round32(raw_w), round32(raw_h)};
+}
+
+std::vector<std::array<std::int32_t, 3>> ImageDenoiserEditPositions(
+    std::uint32_t text_rows, std::span<const ConditionImageLayout> conds,
+    std::uint32_t target_height, std::uint32_t target_width) {
+  std::vector<std::array<std::int32_t, 3>> out;
+  std::uint32_t cursor = 0;
+  std::int32_t position = 0;
+  const auto emit_text = [&](std::uint32_t count) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+      out.push_back({position, position, position});
+      ++position;
+    }
+  };
+  const auto emit_image = [&](std::uint32_t h, std::uint32_t w) {
+    const auto h0 = -static_cast<std::int32_t>(h - (h / 2));
+    const auto w0 = -static_cast<std::int32_t>(w - (w / 2));
+    for (std::uint32_t r = 0; r < h; ++r) {
+      for (std::uint32_t c = 0; c < w; ++c) {
+        out.push_back({position, h0 + static_cast<std::int32_t>(r),
+                       w0 + static_cast<std::int32_t>(c)});
+      }
+    }
+    position += static_cast<std::int32_t>(std::max(h, w));
+  };
+  for (const auto& cond : conds) {
+    if (cond.text_slot_start > cursor) {
+      emit_text(cond.text_slot_start - cursor);
+    }
+    emit_image(cond.latent_height, cond.latent_width);
+    cursor = cond.text_slot_start + cond.merged_tokens;
+  }
+  if (text_rows > cursor) {
+    emit_text(text_rows - cursor);
+  }
+  emit_image(target_height, target_width);
+  return out;
+}
+
+std::vector<float> ImageDenoiserEditMask(std::uint32_t text_rows,
+                                         std::span<const ConditionImageLayout> conds,
+                                         std::uint32_t target_height, std::uint32_t target_width) {
+  std::vector<std::int32_t> image_ids;
+  std::uint32_t cursor = 0;
+  std::int32_t next_block = 0;
+  for (const auto& cond : conds) {
+    if (cond.text_slot_start > cursor) {
+      image_ids.insert(image_ids.end(), cond.text_slot_start - cursor, -1);
+    }
+    image_ids.insert(image_ids.end(), std::size_t{cond.latent_height} * cond.latent_width,
+                     next_block++);
+    cursor = cond.text_slot_start + cond.merged_tokens;
+  }
+  if (text_rows > cursor) {
+    image_ids.insert(image_ids.end(), text_rows - cursor, -1);
+  }
+  image_ids.insert(image_ids.end(), std::size_t{target_height} * target_width, next_block);
+  const std::size_t joint = image_ids.size();
+  std::vector<float> mask(joint * joint, 0.0f);
+  for (std::size_t q = 0; q < joint; ++q) {
+    for (std::size_t k = q + 1; k < joint; ++k) {
+      const bool same_block = image_ids[q] >= 0 && image_ids[q] == image_ids[k];
+      if (!same_block) {
+        mask[(q * joint) + k] = -INFINITY;
+      }
+    }
+  }
+  return mask;
+}
+
+std::vector<std::array<std::int32_t, 4>> ImageTextEditMRoPEPositions(
+    std::uint32_t prompt_rows, std::span<const ConditionImageLayout> pre_drop_conds) {
+  std::vector<std::array<std::int32_t, 4>> out;
+  out.reserve(prompt_rows);
+  std::uint32_t cursor = 0;
+  std::int32_t position = 0;
+  const auto emit_text = [&](std::uint32_t count) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+      out.push_back({position, position, position, 0});
+      ++position;
+    }
+  };
+  for (const auto& cond : pre_drop_conds) {
+    if (cond.text_slot_start > cursor) {
+      emit_text(cond.text_slot_start - cursor);
+    }
+    const std::uint32_t mh = cond.latent_height / 2;
+    const std::uint32_t mw = cond.latent_width / 2;
+    for (std::uint32_t r = 0; r < mh; ++r) {
+      for (std::uint32_t c = 0; c < mw; ++c) {
+        out.push_back({position, position + static_cast<std::int32_t>(r),
+                       position + static_cast<std::int32_t>(c), 0});
+      }
+    }
+    position += static_cast<std::int32_t>(std::max<std::uint32_t>({1U, mh, mw}));
+    cursor = cond.text_slot_start + cond.merged_tokens;
+  }
+  if (prompt_rows > cursor) {
+    emit_text(prompt_rows - cursor);
+  }
+  return out;
 }
 
 std::vector<float> ImageDenoiserRotaryRect(const ImageDenoiserProfile& p, std::uint32_t text_rows,

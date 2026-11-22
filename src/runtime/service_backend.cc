@@ -1000,13 +1000,27 @@ std::optional<api::Error> ImageRequestRefusal(const api::ImageGenerationRequest&
   }
   // A composite pipeline (decision, speech, video, embedding) is no image
   // generation pipeline either.
-  if (dynamic_cast<Image*>(m) == nullptr) {
+  auto* img = dynamic_cast<Image*>(m);
+  if (img == nullptr) {
     return Failure(400, "The requested model is not an image generation pipeline",
                    "invalid_model_type", "model");
   }
   if (request.is_edit || !request.reference_images.empty() || request.mask_image.has_value()) {
-    return Failure(400, "image editing is not supported by this image generation pipeline",
-                   "image_edit_unsupported", "image");
+    if (!img->supports_edits()) {
+      return Failure(400, "image editing is not supported by this image generation pipeline",
+                     "image_edit_unsupported", "image");
+    }
+    if (request.mask_image.has_value()) {
+      return Failure(400, "mask inpainting is not supported by this image editing pipeline",
+                     "unsupported_mask", "mask");
+    }
+    if (request.reference_images.empty()) {
+      return Failure(400, "image is required for image edit", "invalid_image_request", "image");
+    }
+    if (request.reference_images.size() > 10) {
+      return Failure(400, "at most 10 reference images are supported for image edit",
+                     "invalid_image_request", "image");
+    }
   }
   if (request.negative_prompt.has_value() && !request.negative_prompt->empty()) {
     return Failure(400,
@@ -1131,13 +1145,25 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
     std::vector<std::size_t> wave;
     for (std::size_t j = 0; j < jobs.size(); ++j) {
       if (done[j] || !live[jobs[j].member]) continue;
-      if (!wave.empty() && key_of(jobs[j]) != key_of(jobs[wave.front()])) continue;
+      if (!wave.empty()) {
+        const auto& first_req = *requests[jobs[wave.front()].member];
+        const auto& cur_req = *requests[jobs[j].member];
+        if (first_req.is_edit || !first_req.reference_images.empty() || cur_req.is_edit ||
+            !cur_req.reference_images.empty()) {
+          continue;
+        }
+        if (key_of(jobs[j]) != key_of(jobs[wave.front()])) continue;
+      }
       wave.push_back(j);
     }
     std::size_t take = std::min(wave.size(), capacity);
-    if (measured_waves && !wave.empty()) {
+    if (!wave.empty()) {
       const auto& first = *requests[jobs[wave.front()].member];
-      take = wave_policy_.Choose(wave_key(first), wave.size(), capacity);
+      if (first.is_edit || !first.reference_images.empty()) {
+        take = 1;
+      } else if (measured_waves) {
+        take = wave_policy_.Choose(wave_key(first), wave.size(), capacity);
+      }
     }
     wave.resize(take);
     return wave;
@@ -1168,6 +1194,7 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
                           .height = r.adjusted_height,
                           .steps = r.num_inference_steps,
                           .seed = jobs[j].seed,
+                          .reference_images = r.reference_images,
                           .output = jobs[j].output});
       }
       auto* engine = dynamic_cast<EngineImage*>(&image);

@@ -8815,3 +8815,35 @@ TEST(MessagesRequest, ToolResultDocumentIsFramedNotDropped) {
   }
   EXPECT_TRUE(found);
 }
+
+TEST(ApiMediaRoutes, QwenImageEditPromptRendererAndSdImg2ImgIgnoredDenoisingStrength) {
+  auto p0 = llmp::chat::RenderQwenImageEditPrompt("a teapot", 0);
+  auto t2i = llmp::chat::RenderQwenImagePrompt("a teapot");
+  ASSERT_TRUE(p0.has_value());
+  ASSERT_TRUE(t2i.has_value());
+  EXPECT_EQ(p0->rendered.text, t2i->rendered.text);
+
+  auto p1 = llmp::chat::RenderQwenImageEditPrompt("change red to blue", 1);
+  ASSERT_TRUE(p1.has_value());
+  EXPECT_NE(p1->rendered.text.find("<image1><|vision_start|><|image_pad|><|vision_end|>change red to blue"),
+            std::string::npos);
+  EXPECT_EQ(p1->drop_span, 2U);
+
+  auto p2 = llmp::chat::RenderQwenImageEditPrompt("combine them", 2);
+  ASSERT_TRUE(p2.has_value());
+  EXPECT_NE(p2->rendered.text.find(
+                "<image1><|vision_start|><|image_pad|><|vision_end|> "
+                "<image2><|vision_start|><|image_pad|><|vision_end|>combine them"),
+            std::string::npos);
+
+  std::vector<std::uint8_t> rgb(16 * 16 * 3, 200);
+  auto png = llmp::model::EncodePng(rgb, 3, 16, 16);
+  ASSERT_TRUE(png.has_value());
+  const std::string body = std::format(
+      R"({{"init_images":["{}"],"prompt":"edit","denoising_strength":0.65,"width":256,"height":256}})",
+      api::Base64Encode(*png));
+  auto parsed = api::ParseSdWebUiRequest(body, nullptr, /*is_img2img=*/true, "image");
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_NEAR(parsed->denoising_strength, 0.65f, 1e-4f);
+  EXPECT_NE(std::ranges::find(parsed->ignored, "denoising_strength"), parsed->ignored.end());
+}

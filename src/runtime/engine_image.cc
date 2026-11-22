@@ -65,6 +65,7 @@ Status EngineImage::Setup() {
   execution_->SetPlanReportSink(plan_report_sink_);
   prepare_request_ = std::move(parts->prepare_request);
   prepare_batch_ = std::move(parts->prepare_batch);
+  supports_edits_ = parts->supports_edits;
   layout_ = parts->request.layout;
   // The node's executor outlives this frontend. Copy the observer, never this.
   parts->log = log_observer();

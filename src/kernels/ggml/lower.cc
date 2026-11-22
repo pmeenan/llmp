@@ -6934,8 +6934,11 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         if (&graph == &g_) return true;
         return planned_implementation(graph, n) == "ggml.add_id";
       }
-      if (n.key == ir::Fused(FusedKind::kRmsNormMulRope))
-        return planned_implementation(graph, n) == kGemmaNormRopeName;
+      if (n.key == ir::Fused(FusedKind::kRmsNormMulRope)) {
+        const auto selected = planned_implementation(graph, n);
+        return selected == kGemmaNormRopeName || selected == kQsaPrepName ||
+               selected == kQsaPrepStreamingName;
+      }
       if (n.key == ir::Fused(FusedKind::kRmsNormMulAdd))
         return planned_implementation(graph, n) == kGemmaNormAddName;
       // XM4's selected forms (fp8_gemm_add, fp8_glu_gemm): a planned

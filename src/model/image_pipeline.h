@@ -237,12 +237,38 @@ enum class DenoiserGlobal : std::uint8_t {
 
 // The component's tensor list: the text encoder's embedding table, then
 // each layer's TextTensor list; the denoiser's globals, then each block's
-// BlockTensor list; the VAE decoder's tensors in VaeDecoderPlan's order.
-// Each by its names (its mapping's).
+// BlockTensor list; the VAE decoder's tensors in VaeDecoderPlan's order;
+// the VAE encoder's tensors (AutoencoderKLQwenImage21); and the Qwen3-VL
+// vision tower's tensors (model.visual.*).
 std::vector<ImageTensor> TextEncoderTensors(const ImageTextProfile& p, const ImageTextNames& names);
 std::vector<ImageTensor> DenoiserTensors(const ImageDenoiserProfile& p,
                                          const ImageDenoiserNames& names);
 std::vector<ImageTensor> VaeDecoderTensors(const ImageVaeProfile& p, const ImageVaeNames& names);
+
+struct ImageVaeEncoderProfile {
+  std::uint32_t in_channels = 4;
+  std::uint32_t base = 96;
+  std::uint32_t z_dim = 64;
+  std::vector<std::uint32_t> dim_mult{1, 2, 4, 8, 8};
+  std::uint32_t res_blocks = 2;
+  std::vector<bool> temporal_downsample{false, true, true, true};
+};
+std::vector<ImageTensor> VaeEncoderTensors(const ImageVaeEncoderProfile& p);
+
+struct ImageVisionTowerProfile {
+  std::uint32_t depth = 27;
+  std::uint32_t width = 1152;
+  std::uint32_t heads = 16;
+  std::uint32_t ffn = 4304;
+  std::uint32_t in_channels = 3;
+  std::uint32_t patch_size = 16;
+  std::uint32_t spatial_merge = 2;
+  std::uint32_t temporal_patch = 2;
+  std::uint32_t positions = 2304;
+  std::uint32_t out_width = 4096;
+  std::vector<std::uint32_t> deepstack_layers{8, 16, 24};
+};
+std::vector<ImageTensor> VisionTowerTensors(const ImageVisionTowerProfile& p);
 
 // A resource as the binder sees it.
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -354,6 +380,44 @@ RotaryTables ImageTextRotary(const ImageTextProfile& p, std::uint32_t rows);
 // Odd axes use -ceil(extent/2), independently for height and width.
 std::array<std::int32_t, 3> ImageDenoiserPosition(std::uint32_t text_rows, std::uint32_t height,
                                                   std::uint32_t width, std::uint32_t row);
+
+// One condition image's placement in an edit prompt (QwenImage21Pipeline):
+// `text_slot_start` is the first <|image_pad|> token index (post-drop for
+// denoiser helpers, pre-drop for text encoder M-RoPE helpers), `merged_tokens`
+// is (latent_height / 2) * (latent_width / 2), and `latent_height`/`latent_width`
+// are the VAE-encoded latent grid dimensions (input_pixels / 16).
+struct ConditionImageLayout {
+  std::uint32_t text_slot_start = 0;
+  std::uint32_t merged_tokens = 0;
+  std::uint32_t latent_height = 0;
+  std::uint32_t latent_width = 0;
+};
+
+// diffusers' calculate_dimensions(target_area, src_width / src_height):
+// returns (width, height) rounded to multiples of 32 (at least 32 each).
+std::pair<std::uint32_t, std::uint32_t> CalculateQwenImageDimensions(std::uint64_t target_area,
+                                                                     std::uint32_t src_width,
+                                                                     std::uint32_t src_height);
+
+// QwenImage21Rope 3-axis [frame, height, width] coordinates for a joint
+// edit sequence with `conds` interleaved into `text_rows` (each merged token
+// expanded to 4 latent tokens) and a `target_height x target_width` target
+// image appended. When `conds` is empty, matches ImageDenoiserPosition.
+std::vector<std::array<std::int32_t, 3>> ImageDenoiserEditPositions(
+    std::uint32_t text_rows, std::span<const ConditionImageLayout> conds,
+    std::uint32_t target_height, std::uint32_t target_width);
+
+// Block-causal F32 attention mask [joint, joint] (row-major [q * joint + k])
+// for QwenImage21Transformer2DModel: 0.0f where (q >= k) or q and k lie in
+// the same image block, -INFINITY elsewhere.
+std::vector<float> ImageDenoiserEditMask(std::uint32_t text_rows,
+                                         std::span<const ConditionImageLayout> conds,
+                                         std::uint32_t target_height, std::uint32_t target_width);
+
+// Qwen3-VL 4-section [t, h, w, 0] interleaved M-RoPE coordinates for a
+// prompt of `prompt_rows` tokens containing `pre_drop_conds` vision spans.
+std::vector<std::array<std::int32_t, 4>> ImageTextEditMRoPEPositions(
+    std::uint32_t prompt_rows, std::span<const ConditionImageLayout> pre_drop_conds);
 
 // Complex rotary frequencies for a joint sequence of `text_rows` text
 // tokens then a rectangular `height x width` latent grid, using the

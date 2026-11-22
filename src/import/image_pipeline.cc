@@ -679,8 +679,24 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
         std::ranges::find(mapping.components, comp.role, &spec::ImageComponentRule::role);
     const auto parts =
         rule != mapping.components.end() ? spec::ImportOf(*rule) : spec::ComponentImport{};
+    const bool keep_vision =
+        rule != mapping.components.end() && TextEncoderRule(*rule) &&
+        std::ranges::any_of(comp.tensors, [](const Tensor& t) {
+          return t.name == "model.visual.patch_embed.proj.weight";
+        });
+    const bool keep_vae_enc =
+        rule != mapping.components.end() && rule->stage_role == spec::StageRole::kVae &&
+        (comp.architecture == "AutoencoderKLQwenImage21" ||
+         comp.architecture == "qwen_image_vae") &&
+        std::ranges::any_of(comp.tensors,
+                            [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
+        std::ranges::any_of(comp.tensors,
+                            [](const Tensor& t) { return t.name == "quant_conv.weight"; });
+    const std::span<const std::string_view> prefixes =
+        (keep_vision || keep_vae_enc) ? std::span<const std::string_view>{}
+                                      : parts.ignored_tensor_prefixes;
     for (const auto& t : comp.tensors) {
-      if (IgnoredTensor(parts.ignored_tensors, parts.ignored_tensor_prefixes, t.name)) continue;
+      if (IgnoredTensor(parts.ignored_tensors, prefixes, t.name)) continue;
       if (__builtin_add_overflow(total_payload, t.extent.bytes, &total_payload)) {
         return Bad("image pipeline payload exceeds 64-bit bounds", Rule::kBounds);
       }
@@ -912,12 +928,27 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
         !classified)
       return std::unexpected(classified.error());
     if (TextEncoderRule(rule)) {
-      const auto tensors = model::TextEncoderTensors(profile->text, mapping.names.text);
+      auto tensors = model::TextEncoderTensors(profile->text, mapping.names.text);
       auto text_spec = spec::ImageTextSpec(profile->text, 1, 0, tensors);
       if (!text_spec) return Bad("cannot build the text encoder's spec");
+      auto groups = TextEncoderGroups(tensors);
+      const bool has_vision = std::ranges::any_of(comp->tensors, [](const Tensor& t) {
+        return t.name == "model.visual.patch_embed.proj.weight";
+      });
+      std::span<const std::string_view> ignored_prefixes = parts.ignored_tensor_prefixes;
+      if (has_vision) {
+        auto vis = model::VisionTowerTensors(model::ImageVisionTowerProfile{});
+        groups.reserve(groups.size() + vis.size());
+        for (std::size_t i = 0; i < vis.size(); ++i) {
+          groups.push_back({.kind = ComponentGroup::Kind::kGlobal, .layer = 0});
+        }
+        tensors.insert(tensors.end(), std::make_move_iterator(vis.begin()),
+                       std::make_move_iterator(vis.end()));
+        ignored_prefixes = {};
+      }
       auto plan = image_pipeline_detail::PlanComponent(*comp, tensors, parts.ignored_tensors,
-                                                       text_spec->spec, TextEncoderGroups(tensors),
-                                                       parts.ignored_tensor_prefixes, {});
+                                                       text_spec->spec, std::move(groups),
+                                                       ignored_prefixes, {});
       if (!plan) return std::unexpected(plan.error());
       plan->mapping_architecture = std::string(mapping.architecture);
       plan->mapping_version = mapping.version;
@@ -947,13 +978,41 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
         group_kind = ComponentGroup::Kind::kLayer;
       groups.push_back({.kind = group_kind, .layer = tensor.layer});
     }
+    std::vector<std::string_view> ignored_tensors(parts.ignored_tensors.begin(),
+                                                  parts.ignored_tensors.end());
+    std::span<const std::string_view> ignored_prefixes = parts.ignored_tensor_prefixes;
+    if (rule.stage_role == spec::StageRole::kVae &&
+        (comp->architecture == "AutoencoderKLQwenImage21" ||
+         comp->architecture == "qwen_image_vae")) {
+      const bool has_enc =
+          std::ranges::any_of(comp->tensors,
+                              [](const Tensor& t) { return t.name == "encoder.conv_in.weight"; }) &&
+          std::ranges::any_of(comp->tensors,
+                              [](const Tensor& t) { return t.name == "quant_conv.weight"; });
+      if (has_enc) {
+        model::ImageVaeEncoderProfile enc_profile;
+        enc_profile.z_dim = profile->vae.z_dim;
+        enc_profile.dim_mult = profile->vae.dim_mult;
+        enc_profile.res_blocks = profile->vae.res_blocks;
+        auto enc = model::VaeEncoderTensors(enc_profile);
+        groups.reserve(groups.size() + enc.size());
+        for (std::size_t i = 0; i < enc.size(); ++i) {
+          groups.push_back({.kind = ComponentGroup::Kind::kGlobal, .layer = 0});
+        }
+        expected_tensors.insert(expected_tensors.end(), std::make_move_iterator(enc.begin()),
+                                std::make_move_iterator(enc.end()));
+        ignored_tensors.push_back("encoder.down_blocks.{layer}.downsampler.time_conv.weight");
+        ignored_tensors.push_back("encoder.down_blocks.{layer}.downsampler.time_conv.bias");
+        ignored_prefixes = {};
+      }
+    }
     std::vector<spec::RecipeExpansion::Tensor> recipe_inventory = std::move(expanded->tensors);
     spec::ModelSpec component_spec = {.pipeline = spec::PipelineKind::kImage,
                                       .stages = {std::move(expanded->stage)}};
     spec::Canonicalize(component_spec);
-    auto plan = image_pipeline_detail::PlanComponent(
-        *comp, expected_tensors, parts.ignored_tensors, component_spec, std::move(groups),
-        parts.ignored_tensor_prefixes, recipe_inventory);
+    auto plan = image_pipeline_detail::PlanComponent(*comp, expected_tensors, ignored_tensors,
+                                                     component_spec, std::move(groups),
+                                                     ignored_prefixes, recipe_inventory);
     if (!plan) return std::unexpected(plan.error());
     plan->mapping_architecture = std::string(mapping.architecture);
     plan->mapping_version = mapping.version;

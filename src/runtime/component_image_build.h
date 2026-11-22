@@ -37,6 +37,15 @@ std::expected<std::shared_ptr<const ImageFamily>, std::string> ReadImageFamily(
     const artifact::Composition& composition,
     std::span<const artifact::Artifact* const> components);
 
+// Preprocessed condition image for Qwen-Image-2.1 edits (M3.5 P7a).
+struct ConditionImageInput {
+  std::uint32_t width = 0, height = 0;  // resized pixels (multiple of 32)
+  std::uint32_t text_slot_start = 0;    // pre-drop <|image_pad|> start in prompt
+  std::uint32_t merged_tokens = 0;      // (height / 32) * (width / 32)
+  std::vector<float> vae_rgba{};        // F32 WHCN [width, height, 4] in [-1, 1]
+  std::vector<float> vision_rgb{};      // F32 WHCN [width, height, 3] in [-1, 1]
+};
+
 // Caller-paid content for one request. No artifacts, kernels or mappings are
 // reopened when preparing another request of the same layout.
 struct ImageGenerationRequest {
@@ -47,6 +56,7 @@ struct ImageGenerationRequest {
   std::vector<std::uint16_t> noise;  // source BF16 [row,channel] boundary
   std::shared_ptr<void> keep;        // caller's paid prompt/noise owner
   std::filesystem::path output{};    // explicit completed RGBA8 export, empty normally
+  std::vector<ConditionImageInput> condition_images{};
 };
 // Initial model source retains the paid artifact owner while its input content
 // moves to the independently owned first request. Setup consumes weights once.

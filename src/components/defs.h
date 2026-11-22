@@ -43,6 +43,7 @@ const ComponentDef& Conv2d();
 const ComponentDef& ProjectionSpatial();
 const ComponentDef& UpsampleNearest();
 const ComponentDef& ResidualSpatial();
+const ComponentDef& ResidualDownsample();
 const ComponentDef& ResidualUpsample();
 const ComponentDef& AttentionSpatial();
 const ComponentDef& AttentionCross();

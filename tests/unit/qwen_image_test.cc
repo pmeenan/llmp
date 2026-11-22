@@ -33,6 +33,7 @@
 #include "artifact_writer.h"
 #include "image_family.h"
 #include "image_published.h"
+#include "spec/image_spatial.h"
 #include "model/image_pipeline.h"
 
 namespace {
@@ -383,6 +384,96 @@ TEST(QwenImage, BindsV1Artifact) {
   EXPECT_FALSE(md::BindImageComponent(want, "toy_arch", *artifact_folds).has_value());
 
   std::filesystem::remove_all(store, error);
+}
+
+TEST(QwenImage, EditDimensionsPositionsMaskMRoPEAndSpecs) {
+  // 1. CalculateQwenImageDimensions
+  EXPECT_EQ(md::CalculateQwenImageDimensions(512ULL * 512, 256, 256), (std::pair{512U, 512U}));
+  EXPECT_EQ(md::CalculateQwenImageDimensions(1024ULL * 1024, 1920, 1080),
+            (std::pair{1376U, 768U}));
+  EXPECT_EQ(md::CalculateQwenImageDimensions(1024ULL * 1024, 1080, 1920),
+            (std::pair{768U, 1376U}));
+
+  // 2. Edit positions & block-causal mask: 0 conds == T2I
+  const auto t2i_pos = md::ImageDenoiserEditPositions(5, {}, 4, 4);
+  ASSERT_EQ(t2i_pos.size(), 5U + 16U);
+  for (std::uint32_t r = 0; r < t2i_pos.size(); ++r) {
+    EXPECT_EQ(t2i_pos[r], md::ImageDenoiserPosition(5, 4, 4, r));
+  }
+
+  // 3. Edit positions & block-causal mask with 2 adjacent condition images:
+  //    text_rows = 6: [text0 (2), img1_pad (1 -> 2x2=4 latents), img2_pad (1 -> 2x2=4 latents), text1 (2)]
+  //    plus target 2x2 = 4 latents -> joint = 2 + 4 + 4 + 2 + 4 = 16.
+  const std::array<md::ConditionImageLayout, 2> conds{
+      md::ConditionImageLayout{.text_slot_start = 2, .merged_tokens = 1, .latent_height = 2, .latent_width = 2},
+      md::ConditionImageLayout{.text_slot_start = 3, .merged_tokens = 1, .latent_height = 2, .latent_width = 2}};
+  const auto edit_pos = md::ImageDenoiserEditPositions(6, conds, 2, 2);
+  ASSERT_EQ(edit_pos.size(), 16U);
+  // Text0 at 0, 1: (0,0,0), (1,1,1)
+  EXPECT_EQ(edit_pos[0], (std::array<std::int32_t, 3>{0, 0, 0}));
+  EXPECT_EQ(edit_pos[1], (std::array<std::int32_t, 3>{1, 1, 1}));
+  // Cond1 at 2..5: frame=2, h/w in {-1, 0}
+  EXPECT_EQ(edit_pos[2], (std::array<std::int32_t, 3>{2, -1, -1}));
+  EXPECT_EQ(edit_pos[5], (std::array<std::int32_t, 3>{2, 0, 0}));
+  // Cond2 at 6..9: frame=2+max(2,2)=4
+  EXPECT_EQ(edit_pos[6], (std::array<std::int32_t, 3>{4, -1, -1}));
+  // Text1 at 10, 11: frame=4+2=6, 7
+  EXPECT_EQ(edit_pos[10], (std::array<std::int32_t, 3>{6, 6, 6}));
+  EXPECT_EQ(edit_pos[11], (std::array<std::int32_t, 3>{7, 7, 7}));
+  // Target at 12..15: frame=8
+  EXPECT_EQ(edit_pos[12], (std::array<std::int32_t, 3>{8, -1, -1}));
+
+  const auto mask = md::ImageDenoiserEditMask(6, conds, 2, 2);
+  ASSERT_EQ(mask.size(), 16U * 16U);
+  // Within cond1 (2..5): bidirectional (q=2 sees k=5).
+  EXPECT_EQ(mask[2 * 16 + 5], 0.0f);
+  // Across adjacent cond1 and cond2: causal only (q=2 does NOT see k=6; q=6 DOES see k=2).
+  EXPECT_TRUE(std::isinf(mask[2 * 16 + 6]) && mask[2 * 16 + 6] < 0.0f);
+  EXPECT_EQ(mask[6 * 16 + 2], 0.0f);
+  // Target (12..15) sees everything and is bidirectional internally.
+  EXPECT_EQ(mask[12 * 16 + 15], 0.0f);
+  EXPECT_EQ(mask[12 * 16 + 0], 0.0f);
+
+  // 4. Qwen3-VL 4-section M-RoPE positions
+  const std::array<md::ConditionImageLayout, 1> pre_cond{
+      md::ConditionImageLayout{.text_slot_start = 2, .merged_tokens = 4, .latent_height = 4, .latent_width = 4}};
+  const auto mrope = md::ImageTextEditMRoPEPositions(8, pre_cond);
+  ASSERT_EQ(mrope.size(), 8U);
+  EXPECT_EQ(mrope[1], (std::array<std::int32_t, 4>{1, 1, 1, 0}));
+  EXPECT_EQ(mrope[2], (std::array<std::int32_t, 4>{2, 2, 2, 0}));
+  EXPECT_EQ(mrope[3], (std::array<std::int32_t, 4>{2, 2, 3, 0}));
+  EXPECT_EQ(mrope[4], (std::array<std::int32_t, 4>{2, 3, 2, 0}));
+  EXPECT_EQ(mrope[5], (std::array<std::int32_t, 4>{2, 3, 3, 0}));
+  // Next text token after 2x2 merged grid advances by max(2, 2) = 2 -> position 4.
+  EXPECT_EQ(mrope[6], (std::array<std::int32_t, 4>{4, 4, 4, 0}));
+
+  // 5. Tensor counts match Qwen-Image-2.1 checkpoint (98 VAE encoder, 351 vision tower).
+  const auto vae_enc_tensors = md::VaeEncoderTensors(md::ImageVaeEncoderProfile{});
+  EXPECT_EQ(vae_enc_tensors.size(), 98U);
+  const auto vis_tensors = md::VisionTowerTensors(md::ImageVisionTowerProfile{});
+  EXPECT_EQ(vis_tensors.size(), 351U);
+
+  // 6. Spec builders validate cleanly.
+  const auto vae_enc_spec = llmp::spec::ImageVaeEncoderSpec(md::ImageVaeEncoderProfile{}, 16, 16);
+  ASSERT_TRUE(vae_enc_spec.has_value()) << vae_enc_spec.error();
+  EXPECT_EQ(vae_enc_spec->exports.size(), 1U);
+
+  const auto vis_spec = llmp::spec::ImageVisionTowerSpec(md::ImageVisionTowerProfile{}, 16, 16);
+  ASSERT_TRUE(vis_spec.has_value()) << vis_spec.error();
+  EXPECT_EQ(vis_spec->exports.size(), 4U);  // [vis_embeds, ds0, ds1, ds2]
+
+  const auto& family = llmp::test_support::QwenImage();
+  const auto text_tensors =
+      md::TextEncoderTensors(family.profile.text, family.mapping->names.text);
+  const auto text_edit_spec =
+      llmp::spec::ImageTextEditSpec(family.profile.text, 10, 2, text_tensors, pre_cond);
+  ASSERT_TRUE(text_edit_spec.has_value()) << text_edit_spec.error();
+  EXPECT_EQ(text_edit_spec->exports.size(), 1U);
+
+  const auto denoiser_edit_spec = llmp::spec::ImageDenoiserEditSpec(
+      family.profile.denoiser, family.mapping->names.denoiser, 6, conds, 16);
+  ASSERT_TRUE(denoiser_edit_spec.has_value()) << denoiser_edit_spec.error();
+  EXPECT_EQ(denoiser_edit_spec->exports.size(), 2U);
 }
 
 }  // namespace

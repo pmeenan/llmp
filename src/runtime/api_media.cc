@@ -500,6 +500,13 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
           return Bad("denoising_strength must be between 0.0 and 1.0", "denoising_strength");
         }
         request.denoising_strength = static_cast<float>(*val);
+        if (*val != 1.0) {
+          if (auto err =
+                  ChargeParser(memory, req_charge, sizeof(std::string) + key.size(), "ignored")) {
+            return std::unexpected(*err);
+          }
+          ignored.Add("", "denoising_strength");
+        }
       }
     } else {
       if (auto err =

@@ -413,6 +413,114 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
   return {};
 }
 const SpatialOps kDup{DupShape, DupEmit, DupReference, 24};
+
+// Exact dual of residual.upsample (QwenImage21AvgDown3D at T=1 + residual add):
+// averages 2x2 spatial tiles (when factor_s == 2) and, when factor_t == 2
+// (T=1 padded with one leading zero frame), interleaves zeros on even output
+// channels and the spatial average on odd output channels, then adds `input`.
+constexpr std::array kDownParams{
+    ParamSpec{.name = "factor_s",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 2,
+              .fallback = 2},
+    ParamSpec{.name = "factor_t",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 2,
+              .fallback = 1}};
+std::expected<SpatialShape, std::string> DownShape(const Instance& in, SpatialShape x,
+                                                   std::optional<SpatialShape> auxiliary) {
+  const auto fs = static_cast<std::uint64_t>(in.params.Int("factor_s"));
+  const auto ft = static_cast<std::uint64_t>(in.params.Int("factor_t"));
+  if (!Count(x) || !auxiliary || !Count(*auxiliary) || x.images != 1 || auxiliary->images != 1 ||
+      auxiliary->width != x.width * fs || auxiliary->height != x.height * fs ||
+      (auxiliary->channels * ft * fs * fs) % x.channels != 0)
+    return std::unexpected("average-down residual requires matching downsampled geometry");
+  const bool supported =
+      (fs == 1 && ft == 1 && x.channels == auxiliary->channels) ||
+      (fs == 2 && ft == 1 && x.channels == auxiliary->channels) ||
+      (fs == 2 && ft == 2 && x.channels == 2 * auxiliary->channels);
+  if (!supported)
+    return std::unexpected("average-down residual supports (1,1,1x), (2,1,1x), or (2,2,2x)");
+  return x;
+}
+std::expected<SpatialValue, std::string> DownEmit(SpatialFragment& f) {
+  auto shape = DownShape(f.instance, f.shape,
+                         f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!shape || !f.auxiliary || !f.weights.empty())
+    return std::unexpected("average-down residual operands differ");
+  auto& b = f.builder;
+  const auto fs = static_cast<std::uint64_t>(f.instance.params.Int("factor_s"));
+  const auto ft = static_cast<std::uint64_t>(f.instance.params.Int("factor_t"));
+  const auto sc = f.auxiliary->shape;
+  if (fs == 1 && ft == 1) {
+    return SpatialValue{b.Add(f.input, f.auxiliary->tensor), *shape};
+  }
+  const auto aux = b.Cont(f.auxiliary->tensor);
+  const auto w = sc.width;
+  const auto h = sc.height;
+  const auto c = sc.channels;
+  const auto ow = shape->width;
+  const auto oh = shape->height;
+  ir::TensorId across{};
+  for (std::uint64_t dx = 0; dx < 2; ++dx) {
+    const auto v = b.View(aux, ir::ShapeOf({1, ow, h, c}), {4, 8, w * 4, w * h * 4}, dx * 4);
+    const auto col = b.Reshape(b.Cont(v), ir::ShapeOf({ow, h, c, 1}));
+    across = dx == 0 ? col : b.Add(across, col);
+  }
+  ir::TensorId down{};
+  for (std::uint64_t dy = 0; dy < 2; ++dy) {
+    const auto v =
+        b.View(across, ir::ShapeOf({ow, 1, oh, c}), {4, ow * 4, ow * 8, ow * h * 4}, dy * ow * 4);
+    const auto row = b.Reshape(b.Cont(v), ir::ShapeOf({ow, oh, c, 1}));
+    down = dy == 0 ? row : b.Add(down, row);
+  }
+  ir::TensorId shortcut = b.Scale(down, 0.25F);
+  if (ft == 2) {
+    const auto pixels = ow * oh;
+    const auto zeros = b.Scale(shortcut, 0.0F);
+    const auto pair = b.Concat(b.Reshape(zeros, ir::ShapeOf({pixels, 1, c, 1})),
+                               b.Reshape(shortcut, ir::ShapeOf({pixels, 1, c, 1})), 1);
+    shortcut = b.Reshape(pair, ir::ShapeOf({ow, oh, shape->channels, 1}));
+  }
+  return SpatialValue{b.Add(f.input, shortcut), *shape};
+}
+std::expected<void, std::string> DownReference(SpatialRefIO& io) {
+  auto shape = DownShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto shape_elems = shape ? Count(*shape) : std::nullopt;
+  const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::nullopt;
+  if (!shape || !shape_elems || !aux_elems || io.input.size() != *shape_elems ||
+      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty())
+    return std::unexpected("average-down residual reference sizes differ");
+  const auto sc = *io.auxiliary_shape;
+  const auto fs = static_cast<std::uint64_t>(io.instance.params.Int("factor_s"));
+  const auto ft = static_cast<std::uint64_t>(io.instance.params.Int("factor_t"));
+  std::vector<double> out(io.input.size());
+  for (std::uint64_t c = 0; c < shape->channels; ++c)
+    for (std::uint64_t y = 0; y < shape->height; ++y)
+      for (std::uint64_t x = 0; x < shape->width; ++x) {
+        const auto index = x + (shape->width * (y + (shape->height * c)));
+        double s = 0.0;
+        if (fs == 1 && ft == 1) {
+          s = io.auxiliary[index];
+        } else if (ft == 2 && (c % 2) == 0) {
+          s = 0.0;
+        } else {
+          const auto src_c = ft == 2 ? (c / 2) : c;
+          for (std::uint64_t dy = 0; dy < fs; ++dy)
+            for (std::uint64_t dx = 0; dx < fs; ++dx)
+              s += io.auxiliary[(x * fs + dx) + (sc.width * ((y * fs + dy) + (sc.height * src_c)))];
+          s /= static_cast<double>(fs * fs);
+        }
+        out[index] = io.input[index] + s;
+      }
+  io.output = std::move(out);
+  return {};
+}
+const SpatialOps kDown{DownShape, DownEmit, DownReference, 28};
 std::uint64_t AttentionTemporaries(const Instance& in, SpatialShape shape) {
   // The scores: [keys, pixels] a head, keys a sequence's (`blocks`) or all.
   const auto pixels = shape.width * shape.height;
@@ -618,6 +726,11 @@ const ComponentDef& ResidualSpatial() {
                                 .spatial = &kResidualSpatial,
                                 .emit = AddTokenEmit,
                                 .reference = AddTokenReference};
+  return def;
+}
+const ComponentDef& ResidualDownsample() {
+  static const ComponentDef def{
+      .kind = "residual.downsample", .params = kDownParams, .shapes = NoRoles, .spatial = &kDown};
   return def;
 }
 const ComponentDef& ResidualUpsample() {

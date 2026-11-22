@@ -933,6 +933,20 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
 
+  // 35b. residual.downsample v1
+  recipes.push_back({
+      .kind = "residual.downsample",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("residual.downsample", 1, {P("factor_t", I(1))}),
+          .owner = SpatialOwner{0, {2, 2, 2, 1}},
+          .inputs = {SpatialInput{0, 0, {4, 4, 2, 1}}},
+          .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+          .tensors = {},
+      }},
+  });
+
   // 36. upsample.nearest v1
   recipes.push_back({
       .kind = "upsample.nearest",

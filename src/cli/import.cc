@@ -660,10 +660,20 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     auto selected = resolve_mapping(checkpoint);
     if (!selected) return std::unexpected(selected.error());
     if (!*selected) return {};
-    for (const auto prefix : (**selected).mapping.ignored_tensor_prefixes)
+    const bool retains_image_vae_encoder =
+        import::IsImagePipeline(*input) &&
+        (checkpoint.architecture == "AutoencoderKLQwenImage21" ||
+         checkpoint.architecture == "qwen_image_vae") &&
+        std::ranges::any_of(checkpoint.tensors,
+                            [](const auto& t) { return t.name == "encoder.conv_in.weight"; }) &&
+        std::ranges::any_of(checkpoint.tensors,
+                            [](const auto& t) { return t.name == "quant_conv.weight"; });
+    for (const auto prefix : (**selected).mapping.ignored_tensor_prefixes) {
+      if (retains_image_vae_encoder && (prefix == "encoder." || prefix == "quant_conv.")) continue;
       if (std::ranges::any_of(checkpoint.tensors,
                               [&](const auto& tensor) { return tensor.name.starts_with(prefix); }))
         warn(prefix, "component excluded by this text-only architecture mapping");
+    }
     return {};
   };
   if (auto warned = warn_skipped(*input); !warned) return Failure(err, warned.error());

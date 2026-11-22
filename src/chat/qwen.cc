@@ -298,6 +298,11 @@ constexpr std::string_view kImageAssistantRole = "assistant\n";
 constexpr std::size_t kImageFraming = (3 * kImStart.size()) + (2 * kImEnd.size()) +
                                       kImageSystemRole.size() + kImageUserRole.size() +
                                       kImageAssistantRole.size() + kImageSystem.size() + 2;
+constexpr std::string_view kVisionStart = "<|vision_start|>";
+constexpr std::string_view kImagePad = "<|image_pad|>";
+constexpr std::string_view kVisionEnd = "<|vision_end|>";
+// Per condition image: " <image10><|vision_start|><|image_pad|><|vision_end|>" (upper bound 64B).
+constexpr std::size_t kImageTagBound = 64;
 }  // namespace
 
 std::uint64_t ImagePromptBytesBound(std::size_t n) {
@@ -305,8 +310,24 @@ std::uint64_t ImagePromptBytesBound(std::size_t n) {
   return input > UINT64_MAX - kImageFraming ? UINT64_MAX : input + kImageFraming;
 }
 
+std::uint64_t ImageEditPromptBytesBound(std::size_t prompt_bytes, std::size_t image_count) {
+  const auto base = ImagePromptBytesBound(prompt_bytes);
+  if (base == UINT64_MAX) return UINT64_MAX;
+  std::uint64_t extra = 0;
+  if (__builtin_mul_overflow(std::uint64_t{image_count}, std::uint64_t{kImageTagBound}, &extra) ||
+      __builtin_add_overflow(base, extra, &extra)) {
+    return UINT64_MAX;
+  }
+  return extra;
+}
+
 std::expected<ImagePrompt, Error> RenderQwenImagePrompt(std::string_view prompt) {
-  const auto bound = ImagePromptBytesBound(prompt.size());
+  return RenderQwenImageEditPrompt(prompt, 0);
+}
+
+std::expected<ImagePrompt, Error> RenderQwenImageEditPrompt(std::string_view prompt,
+                                                            std::size_t image_count) {
+  const auto bound = ImageEditPromptBytesBound(prompt.size(), image_count);
   if (bound == UINT64_MAX || bound > SIZE_MAX)
     return Fail(Rule::kInvalid, "the image prompt's framing bound overflows");
   Writer w(static_cast<std::size_t>(bound));
@@ -318,6 +339,13 @@ std::expected<ImagePrompt, Error> RenderQwenImagePrompt(std::string_view prompt)
   w.Mark(BoundaryKind::kPrefixEnd);
   w.Special(kImStart);
   w.Text(kImageUserRole);
+  for (std::size_t i = 0; i < image_count; ++i) {
+    if (i > 0) w.Text(" ");
+    w.Text("<image" + std::to_string(i + 1) + ">");
+    w.Special(kVisionStart);
+    w.Special(kImagePad);
+    w.Special(kVisionEnd);
+  }
   w.Text(prompt.empty() ? std::string_view(" ") : prompt);
   w.Special(kImEnd);
   w.Text("\n");
@@ -335,6 +363,18 @@ ImagePromptRenderer FindImagePromptRenderer(std::string_view name) {
     ImagePromptRenderer render;
   };
   static constexpr std::array<Entry, 1> kRenderers{{{"qwen_image_2_1", &RenderQwenImagePrompt}}};
+  for (const auto& e : kRenderers)
+    if (e.name == name) return e.render;
+  return nullptr;
+}
+
+ImageEditPromptRenderer FindImageEditPromptRenderer(std::string_view name) {
+  struct Entry {
+    std::string_view name;
+    ImageEditPromptRenderer render;
+  };
+  static constexpr std::array<Entry, 1> kRenderers{
+      {{"qwen_image_2_1", &RenderQwenImageEditPrompt}}};
   for (const auto& e : kRenderers)
     if (e.name == name) return e.render;
   return nullptr;

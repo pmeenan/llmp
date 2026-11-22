@@ -4248,10 +4248,15 @@ TEST(ComponentsTest, DenseAttentionMultiSectionRotation) {
     }
     EXPECT_EQ(ropes, 2U);  // Q's and K's
   }
-  // Sections whose pairs are not the rotation's, of another count, or on a
-  // stateless attention are refused.
+  // Stateless attention also supports 4-section interleaved M-RoPE (e.g., Qwen3-VL text edit).
+  {
+    auto ok = MakeInstance(ref({4, 2, 2, 0}, true), kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+    EXPECT_TRUE(ok->def->shapes(*ok).has_value());
+  }
+  // Sections whose pairs are not the rotation's or of another count are refused.
   for (const auto& [sections, stateless] : std::vector<std::pair<std::vector<std::int64_t>, bool>>{
-           {{4, 2, 2, 1}, false}, {{8}, false}, {{4, 2, 2, 0}, true}}) {
+           {{4, 2, 2, 1}, false}, {{8}, false}, {{4, 2, 2, 1}, true}, {{8}, true}}) {
     auto bad = MakeInstance(ref(sections, stateless), kFacts, Site::kLayer, 0, 1);
     EXPECT_TRUE(!bad.has_value() || !bad->def->shapes(*bad).has_value());
   }
@@ -6082,6 +6087,155 @@ TEST(ComponentsTest, ADrafterCannotBorrowATargetTensorTheTargetShares) {
   EXPECT_NE(shared.error().find("not the tensor of that name of the stage it reads"),
             std::string::npos)
       << shared.error();
+}
+
+TEST(Components, ResidualDownsampleMatchesAvgDown3DReference) {
+  const ComponentDef* def = Find("residual.downsample", 1);
+  ASSERT_NE(def, nullptr);
+  ASSERT_NE(def->spatial, nullptr);
+  // Case 1: factor_s=2, factor_t=2, C_in=2 -> C_out=4 (even channels 0, odd channels 2x2 mean).
+  {
+    spec::ComponentRef ref{.kind = "residual.downsample",
+                           .version = 1,
+                           .params = {{"factor_s", std::int64_t{2}},
+                                      {"factor_t", std::int64_t{2}}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    const SpatialShape out_shape{2, 2, 4, 1};
+    const SpatialShape aux_shape{4, 4, 2, 1};
+    auto inferred = def->spatial->infer_shape(inst, out_shape, aux_shape);
+    ASSERT_TRUE(inferred.has_value()) << inferred.error();
+    EXPECT_EQ(*inferred, out_shape);
+    std::vector<double> in_vals(16, 1.0);
+    std::vector<double> aux_vals(32);
+    for (std::size_t i = 0; i < 32; ++i) aux_vals[i] = static_cast<double>(i + 1);
+    SpatialRefIO io{.instance = inst,
+                    .shape = out_shape,
+                    .input = in_vals,
+                    .auxiliary = aux_vals,
+                    .auxiliary_shape = aux_shape};
+    ASSERT_TRUE(def->spatial->reference(io).has_value());
+    ASSERT_EQ(io.output.size(), 16U);
+    // Even output channels (c=0, c=2): shortcut is 0, so output == input (1.0).
+    for (std::size_t p = 0; p < 4; ++p) {
+      EXPECT_DOUBLE_EQ(io.output[p], 1.0);
+      EXPECT_DOUBLE_EQ(io.output[8 + p], 1.0);
+    }
+    // Odd output channel c=1 at (0,0): mean of aux ch=0 at (0,0),(1,0),(0,1),(1,1) = (1+2+5+6)/4 = 3.5 -> +1 = 4.5.
+    EXPECT_DOUBLE_EQ(io.output[4], 4.5);
+  }
+  // Case 2: factor_s=2, factor_t=1, C_in=2 -> C_out=2.
+  {
+    spec::ComponentRef ref{.kind = "residual.downsample",
+                           .version = 1,
+                           .params = {{"factor_s", std::int64_t{2}},
+                                      {"factor_t", std::int64_t{1}}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    const SpatialShape out_shape{2, 2, 2, 1};
+    const SpatialShape aux_shape{4, 4, 2, 1};
+    std::vector<double> in_vals(8, 0.0);
+    std::vector<double> aux_vals(32, 4.0);
+    SpatialRefIO io{.instance = inst,
+                    .shape = out_shape,
+                    .input = in_vals,
+                    .auxiliary = aux_vals,
+                    .auxiliary_shape = aux_shape};
+    ASSERT_TRUE(def->spatial->reference(io).has_value());
+    for (double v : io.output) EXPECT_DOUBLE_EQ(v, 4.0);
+  }
+}
+
+TEST(Components, ConvSpatialSupportsAsymmetricPadAndTemporalSum) {
+  const ComponentDef* def = Find("conv.spatial", 1);
+  ASSERT_NE(def, nullptr);
+  ASSERT_NE(def->spatial, nullptr);
+  // Asymmetric right+bottom pad=1 with 3x3 stride=2: 4x4 -> 2x2.
+  {
+    spec::ComponentRef ref{.kind = "conv.spatial",
+                           .version = 1,
+                           .params = {{"in_channels", std::int64_t{1}},
+                                      {"out_channels", std::int64_t{1}},
+                                      {"kernel", std::int64_t{3}},
+                                      {"stride", std::int64_t{2}},
+                                      {"padding", std::int64_t{0}},
+                                      {"pad_right", std::int64_t{1}},
+                                      {"pad_bottom", std::int64_t{1}}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    auto shape = def->spatial->infer_shape(inst, SpatialShape{4, 4, 1, 1}, std::nullopt);
+    ASSERT_TRUE(shape.has_value()) << shape.error();
+    EXPECT_EQ(*shape, (SpatialShape{2, 2, 1, 1}));
+  }
+  // Temporal sum (taps=2) sums both temporal slices.
+  {
+    spec::ComponentRef ref{.kind = "conv.spatial",
+                           .version = 1,
+                           .params = {{"in_channels", std::int64_t{1}},
+                                      {"out_channels", std::int64_t{1}},
+                                      {"kernel", std::int64_t{2}},
+                                      {"stride", std::int64_t{2}},
+                                      {"padding", std::int64_t{0}},
+                                      {"temporal_kernel", std::int64_t{2}},
+                                      {"temporal_sum", true}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    std::vector<double> in_vals = {1.0, 1.0, 1.0, 1.0};
+    // Tap 0 = all 2.0, Tap 1 = all 3.0 -> sum per pixel = 5.0 * 4 = 20.0 + bias 1.0 = 21.0.
+    std::vector<float> kern = {2.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f, 3.0f, 3.0f};
+    std::vector<float> bias = {1.0f};
+    SpatialRefIO io{.instance = inst,
+                    .shape = SpatialShape{2, 2, 1, 1},
+                    .input = in_vals,
+                    .kernel = kern,
+                    .bias = bias};
+    ASSERT_TRUE(def->spatial->reference(io).has_value());
+    ASSERT_EQ(io.output.size(), 1U);
+    EXPECT_DOUBLE_EQ(io.output[0], 21.0);
+  }
+  // Bias-free conv.spatial rejects asymmetric pad_right / pad_bottom.
+  {
+    spec::ComponentRef ref{.kind = "conv.spatial",
+                           .version = 1,
+                           .params = {{"in_channels", std::int64_t{3}},
+                                      {"out_channels", std::int64_t{4}},
+                                      {"kernel", std::int64_t{3}},
+                                      {"stride", std::int64_t{2}},
+                                      {"padding", std::int64_t{0}},
+                                      {"pad_right", std::int64_t{1}},
+                                      {"pad_bottom", std::int64_t{1}}},
+                           .weights = {{.role = "kernel", .tensor = "w"}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    EXPECT_FALSE(def->shapes(inst).has_value());
+  }
+  // temporal_sum with temporal_kernel > 10 exceeds kConvMaxNodes (3*taps + 2 > 32) and is refused.
+  {
+    spec::ComponentRef ref{.kind = "conv.spatial",
+                           .version = 1,
+                           .params = {{"in_channels", std::int64_t{1}},
+                                      {"out_channels", std::int64_t{1}},
+                                      {"kernel", std::int64_t{2}},
+                                      {"stride", std::int64_t{2}},
+                                      {"padding", std::int64_t{0}},
+                                      {"temporal_kernel", std::int64_t{11}},
+                                      {"temporal_sum", true}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    EXPECT_FALSE(def->shapes(inst).has_value());
+  }
 }
 
 }  // namespace

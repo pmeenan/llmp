@@ -67,7 +67,11 @@ class ImageGenerationServing : public testing::Test {
   void SetUp() override {
     const fs::path installed = llmp::test_support::V1Store();
     std::error_code error;
-    const auto id = llmp::test_support::QwenImageComposition();
+    const char* override_id =
+        std::getenv("LLMP_TEST_QWEN_IMAGE_EDIT_COMPOSITION");  // NOLINT(concurrency-mt-unsafe)
+    const auto id = (override_id != nullptr && override_id[0] != '\0')
+                        ? std::string(override_id)
+                        : llmp::test_support::QwenImageComposition();
     ASSERT_FALSE(id.empty());
     ASSERT_TRUE(fs::is_directory(installed / id, error))
         << "no published Qwen-Image composition " << id << " in " << installed;
@@ -205,4 +209,86 @@ TEST_F(ImageGenerationServing, ConcurrentRequestsOfDifferentPromptsBatchAsOneWav
   ASSERT_TRUE(partial[2]) << partial[2].error().message;
   // Another composition: its images within the same bound of the first's.
   EXPECT_GE(Psnr(partial[0]->b64_images[0], batch[0]->b64_images[0]), kSoloDistanceDb);
+}
+
+TEST_F(ImageGenerationServing, EditRequestRunsOnRealWeightsAndHonorsRefusals) {
+  auto memory = std::make_shared<rt::RequestMemory>(1ULL << 30U, 1ULL << 30U);
+  rt::service_detail::NodeBackend backend(*server, config, memory, stderr);
+  auto* img = dynamic_cast<rt::Image*>(server->Find("image"));
+  ASSERT_NE(img, nullptr);
+
+  // Deterministic 256x256 RGB fixture matching docs/experiments/image-reference/measure.py:
+  // central 128x128 red square (220, 30, 30) on pale (240, 240, 240) background.
+  std::vector<std::uint8_t> rgb(256ULL * 256 * 3);
+  for (std::uint32_t y = 0; y < 256; ++y) {
+    for (std::uint32_t x = 0; x < 256; ++x) {
+      const bool red = (x >= 64 && x < 192 && y >= 64 && y < 192);
+      const std::size_t off = (std::size_t{y} * 256 + x) * 3;
+      rgb[off + 0] = red ? 220 : 240;
+      rgb[off + 1] = red ? 30 : 240;
+      rgb[off + 2] = red ? 30 : 240;
+    }
+  }
+  auto png = llmp::model::EncodePng(rgb, 3, 256, 256);
+  ASSERT_TRUE(png.has_value()) << png.error();
+
+  auto edit_req = Request("Change the red square to blue, preserve the pale background.", 1, 42);
+  edit_req.is_edit = true;
+  edit_req.reference_images.push_back(*png);
+
+  if (!img->supports_edits()) {
+    CountingExchange exchange;
+    auto refused = backend.GenerateImages(edit_req, exchange);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().status, 400);
+    EXPECT_EQ(refused.error().code, "image_edit_unsupported");
+    return;
+  }
+
+  // Mask inpainting is honestly refused with HTTP 400.
+  {
+    auto masked_req = edit_req;
+    masked_req.mask_image = *png;
+    CountingExchange exchange;
+    auto refused = backend.GenerateImages(masked_req, exchange);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().status, 400);
+    EXPECT_EQ(refused.error().code, "unsupported_mask");
+  }
+
+  // Cancellation before execution returns HTTP 499.
+  {
+    struct Cancelled final : CountingExchange {
+      bool Continue() override { return false; }
+    } cancelled;
+    auto res = backend.GenerateImages(edit_req, cancelled);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().status, 499);
+  }
+
+  // Real-weight edit execution: succeeds, decodes as valid 256x256 PNG, and is reproducible.
+  CountingExchange ex1;
+  auto res1 = backend.GenerateImages(edit_req, ex1);
+  ASSERT_TRUE(res1) << res1.error().message;
+  ASSERT_EQ(res1->b64_images.size(), 1U);
+  const auto decoded1 = llmp::base::Base64Decode(res1->b64_images[0]);
+  ASSERT_TRUE(decoded1.has_value());
+  const auto px1 = llmp::base::DecodePngRgb8(*decoded1);
+  ASSERT_TRUE(px1.has_value());
+  EXPECT_EQ(px1->width, 256U);
+  EXPECT_EQ(px1->height, 256U);
+
+  if (const char* out_path =
+          std::getenv("LLMP_TEST_EDIT_OUT");  // NOLINT(concurrency-mt-unsafe)
+      out_path != nullptr && out_path[0] != '\0') {
+    std::FILE* f = std::fopen(out_path, "wb");
+    ASSERT_NE(f, nullptr);
+    ASSERT_EQ(std::fwrite(decoded1->data(), 1, decoded1->size(), f), decoded1->size());
+    std::fclose(f);
+  }
+
+  CountingExchange ex2;
+  auto res2 = backend.GenerateImages(edit_req, ex2);
+  ASSERT_TRUE(res2) << res2.error().message;
+  EXPECT_EQ(res2->b64_images, res1->b64_images) << "edit generation is reproducible";
 }

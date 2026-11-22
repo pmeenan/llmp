@@ -1407,4 +1407,15 @@ TEST(EngineImageInputs, MissingWeightOwnerRefusesBeforeCleanupPublication) {
   EXPECT_TRUE(image.managed_extents().empty());
   EXPECT_TRUE(image.Release());
 }
+
+TEST(EngineImageInputs, SupportsEditsDefaultsFalseBeforeSetup) {
+  en::PagedNode node{{.slot_bytes = en::kPagedExtent}};
+  llmp::config::ModelEntry entry;
+  rt::EngineImage image(
+      node, entry, {}, 0,
+      [](const rt::ModelSettings&) -> std::expected<rt::EngineImageParts, std::string> {
+        return std::unexpected("stop before setup");
+      });
+  EXPECT_FALSE(image.supports_edits());
+}
 }  // namespace

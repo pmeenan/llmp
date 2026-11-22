@@ -2334,6 +2334,8 @@ struct ImageInput {
   std::optional<std::uint64_t> seed{};
   std::filesystem::path noise{};
   std::optional<ImageNoise> noise_buffer{};
+  // Optional encoded reference images (PNG/JPEG bytes) for image editing (P7a).
+  std::span<const std::vector<std::uint8_t>> reference_images{};
   // Explicit quality/export observer only. Empty leaves timing unobserved.
   std::filesystem::path output{};
 };
@@ -2361,6 +2363,8 @@ class Image : public Served {
   }
   // The most images one batch takes (its graphs' owners).
   virtual std::size_t batch_capacity() const { return 1; }
+  // Whether this pipeline can execute image-conditioned edit requests.
+  virtual bool supports_edits() const { return false; }
   // Encode and the first denoising step (the swap table's endpoint); its
   // noise prediction's SHA-256.
   virtual Status FirstOutput(std::string& sha) = 0;

@@ -637,10 +637,16 @@ struct ImagePrompt {
 // No escaping is performed. Saturates on overflow; fund output, tokenization
 // and span-token indexes before rendering. Every registered renderer honors it.
 std::uint64_t ImagePromptBytesBound(std::size_t n);
+std::uint64_t ImageEditPromptBytesBound(std::size_t prompt_bytes, std::size_t image_count);
 std::expected<ImagePrompt, Error> RenderQwenImagePrompt(std::string_view prompt);
+std::expected<ImagePrompt, Error> RenderQwenImageEditPrompt(std::string_view prompt,
+                                                            std::size_t image_count);
 
 using ImagePromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt);
+using ImageEditPromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt,
+                                                                      std::size_t image_count);
 ImagePromptRenderer FindImagePromptRenderer(std::string_view name);
+ImageEditPromptRenderer FindImageEditPromptRenderer(std::string_view name);
 
 // Python's str.strip(): the characters str.isspace() accepts, which
 // Jinja's `trim` removes.
