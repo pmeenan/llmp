@@ -262,7 +262,7 @@ new pin or source change.
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (Qwen3.5-4B NVFP4 GGUF, Qwen3.6-35B-A3B MLX) | target | quality-gated (F17; 4B passes on BF16 truth, 35B depth hard mismatches open), not approved | speed below D-085 (8K prefill 35B 0.48 (Q35PF), 4B 1.048 (Q35-DQ); 35B C4 0.72; 4B C4 1.037 met, Q35-C9); plan.md Q35 |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi-Linear-48B-A3B-Instruct Q8_0](#kimi-linear-48b-a3b-instruct-q8_0-gguf) | target | Served (M3.5, on the shared engine): context 8,192, 4 slots (`kimi-linear-48b-a3b-instruct-q8_0`) | passes pre-registered 5-geometry self-variance bounds against `llama.cpp` v0.9.0 (`cd959bae b12110`) on short (1,023 targets, worst PPL +1.2172% ≤ 2.6685%, mean \|ΔNLL\| 0.08061 ≤ 0.108, hard 5 ≤ 15) and depth (9,215 targets, worst PPL +0.2136% ≤ 2.0000%, mean 0.07031 ≤ 0.090, hard 15 ≤ 39), and 4-slot contamination is clean; speed against `llama-server` v0.9.0 passes every cell: 8K prefill 1.809× (2,650.4 vs 1,464.7 tok/s), 8K decode 1.070× (56.59 vs 52.88), C1/C2/C4 1.033×/1.045×/1.072× ([bring-up](experiments/m35-f6-kimi/README.md), [speed](experiments/m35-f6-kimi/speed-opt.md)) |
-| [Kimi Linear, GLM-4.7/5.1 (mapping spike)](#kimi-linear-glm-47-and-mistral-small-4) | target | `Kimi-Linear-48B-A3B-Instruct Q8_0`, `GLM-4.7-Flash Q8_0` and `Mistral Small 4 119B` GGUFs served in their own sections; `THUDM/GLM-4.7-EXL3` and other Kimi/GLM quants remain Spec & Importer Only (M3.5; reference comparison open) | import-only for unserved quants (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Kimi Linear, GLM-4.7/5.1 (mapping spike)](#kimi-linear-glm-47-and-mistral-small-4) | target | `Kimi-Linear-48B-A3B-Instruct Q8_0`, `GLM-4.7-Flash Q8_0` / `MXFP4_MOE` / `Q4_K_M` and `Mistral Small 4 119B` GGUFs served in their own sections; `THUDM/GLM-4.7-EXL3` and other Kimi/GLM quants remain Spec & Importer Only (M3.5; reference comparison open) | import-only for unserved quants (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Mistral Small 4 119B](#mistral-small-4-119b) MXFP4_MOE, UD-Q4_K_XL, EXL3 2.03/3.03/4.03 | target | GGUF served: quality-gated against llama.cpp, faster than llama.cpp v1.0.0 in every speed cell; EXL3 quality-gated against ExLlamaV3 (every cell passes) but slower (decode 0.86-0.89x, 2.03 decode 0.95-0.97x at C1/C2/C4 and C1 after 8,192 after D2f-2c's graph capture ([D2f-2c](experiments/m35-d2f2c/README.md)), prefill 0.37-0.40x, 2.03 0.69x after F8b's fused prefill MoE ([F8b](experiments/m35-f8b-exl3-speed/README.md)); open); the two GGUFs approved in `runtime/approvals.cc` (EXL3 not approved until its speed gate passes) (F8, [report](experiments/m35-f8-mistral-small-4/README.md)) | GGUF context 8,192 (no Llama 4 query scale stated) |
 | [Inkling 2 Mini](experiments/m35-ink4/README.md#ink-4b-the-full-model-logits-gate-against-vllm-2026-11-21-failed-on-an-nvfp4-scale-atom-import-bug-passes-after-its-fix) official NVFP4 + MXFP8 ModelOpt (`thinkingmachines/Inkling-2-Mini@ed40e7da`, text only) | target (candidate) | quality-gated, speed and drafter open: teacher-forced top-20 against vLLM within its cross-geometry spread on the depth set (9,215) and 5 of 6 short-set metrics; the short PPL is 0.47% below the PR's F32 truth where vLLM is 2.07% above it (closer to the truth on every axis, rule 11); published on spark-b `f447ea0a…` (content `5d3f85d1…`), not approved (INK-4b) | quality-gated; speed vs vLLM C1/C2/C4 and 8K, the DSpark drafter, the vision tower, GGUF and MLX open (plan.md INK) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Llama 4 Scout GGUF UD-Q4_K_XL approved (text; F7a, APPR); gpt-oss-120b (GGUF, EXL3), gpt-oss-20b (GGUF) and Muse Glimmer 30B (GGUF) served; the rest (MiMo-2, Qwen3-Next, LFM2, MiniMax, Tiny-Aya, other Scout and gpt-oss formats) spec and importer only (M3.5; reference comparison open) | Scout: quality against llama.cpp, speed above or within D-085 (section below); others import-only (swiglu_oai, separate output gate, expert/router bias) |
@@ -2242,7 +2242,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   scale 1.8, one shared expert); no rope scaling, trained context 202,752.
 - **Checkpoint:** `unsloth/GLM-4.7-Flash-GGUF@0d32489e`, `GLM-4.7-Flash-Q8_0.gguf`
   (31,842,799,968 bytes, SHA-256 `8c0922b03326932a40315ce92bbee01cc836ad18664268019143c898bdd7dd0b`).
-  The other 27 GGUF quantizations and `zai-org/GLM-4.7-Flash` (BF16) are **not archived and not run**.
+  The remaining 25 unarchived GGUF quantizations are **not archived and not run** (`zai-org/GLM-4.7-Flash@7dd20894` BF16 is archived as the quality-gate truth checkpoint).
   The file carries no NextN (MTP) block, so GLM's drafter has no source here; a GGUF that
   keeps one would import its trunk without it (`nextn_predict_layers`, the block holding a
   `nextn.*` tensor; slice fill1). `kv_cache_encoding = "q8_0"` serves (slice GLM-F5, per-alias
@@ -2250,12 +2250,23 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   tensor-core kernel; against llama.cpp's F16-KV truth it passes bounds from llama.cpp's own q8_0-KV cost
   in both phases ([report](experiments/m35-glm-f5/README.md)); q8_0 against F16 KV costs decode 0.90x/0.73x at 8K/32K and prefill 0.84x/0.97x;
   202K-context and llama.cpp's q8_0 decode are open.
-- **Other quantizations (slice GLM-F5, same `@0d32489e`):** `Q4_K_M` (artifact `9e694681…`) and `MXFP4_MOE`
-  (`7553a485…`) are archived, imported and pass teacher-forced scores against llama.cpp v0.6.0 on bounds from its
-  own geometry variance (10 of 10 each; MXFP4_MOE's llama.cpp variance is wide, caveat in the report). Speed against llama.cpp v0.6.0 (C1; Q4_K_M medians of two): Q4_K_M prefill 1.11x/0.94x at 8K/32K, decode 1.01x/0.99x; MXFP4_MOE prefill (slice GLM-MX: GGML patch 0026 and MXFP4 k_b/v_b decode, medians of three) 1.049x/0.892x of llama.cpp at 8K/32K (1.275x/1.035x of the build before) decode 1.00x/0.98x. After slice GLM32K (MLA strided absorbed layout, 4,096-row chunks reading 8,192-32,768
-  cells expanded; medians of three): prefill 1.476x/1.491x (MXFP4_MOE), 1.662x/1.587x (Q4_K_M), 1.874x/1.697x
-  (Q8_0) of llama.cpp at 8K/32K, decode 0.98-1.04x, C1/C2/C4 1.09x/1.03x/0.98x (MXFP4_MOE). **Not
-  served rows yet:** C1-C12, long context, memory, swap and approvals pins are open.
+- **Other quantizations (same `@0d32489e`; approved, APPR-GLM-MX, 2026-11-22,
+  [GLM-F5](experiments/m35-glm-f5/README.md), [GLM-MX](experiments/m35-glm-mx/README.md),
+  [GLM32K](experiments/m35-glm32k/README.md), [GLM-MX-QGATE](experiments/m35-glm-mx-qgate/README.md)):**
+  `MXFP4_MOE` (`7553a485…`, content `6a4e16d7…`, 16,968,499,296 bytes) and `Q4_K_M` (`9e694681…`,
+  content `04486f49…`, 18,312,339,808 bytes) are archived, imported, and pass both the 5-geometry
+  teacher-forced gate against `llama.cpp` v0.6.0 (10 of 10 each, GLM-F5/GLM32K) and the
+  pre-registered BF16 truth quality gate against `transformers==5.22.1` `bfloat16` `sdpa` on
+  `zai-org/GLM-4.7-Flash@7dd20894` (`short` 1,023 targets at `n512`/`n8`/`n1`, GLM-MX-QGATE):
+  `MXFP4_MOE` mean |ΔNLL| `0.3091`/`0.3083`/`0.3106` ≤ `0.511`, hard `79`/`85`/`77` ≤ `207`,
+  PPL `+5.56%`/`+5.92%`/`+6.27%` ≤ `14.76%`; `Q4_K_M` mean |ΔNLL| `0.2049`/`0.2013`/`0.2005` ≤ `0.216`,
+  hard `47`/`45`/`43` ≤ `72`, PPL `+2.55%`/`+2.67%`/`+2.29%` ≤ `3.72%`; 4-slot contamination passes
+  for both (4/4 identical across order permutations and 4× same-prompt batch, `0.0` mean/max |ΔNLL|
+  solo vs batched). Speed against `llama.cpp` v0.6.0 (GLM32K, medians of three): 8K/32K prefill
+  `1.476x`/`1.491x` (`MXFP4_MOE`) and `1.662x`/`1.587x` (`Q4_K_M`), 8K/32K decode `1.02x`/`0.98x`
+  (`MXFP4_MOE`) and `1.04x`/`1.01x` (`Q4_K_M`), `MXFP4_MOE` C1/C2/C4 `1.09x`/`1.03x`/`0.98x`;
+  approved in `runtime/approvals.cc` as `glm-4.7-flash-mxfp4_moe` and `glm-4.7-flash-q4_k_m`,
+  envelope 32,768 context and four owners.
 - **Artifact:** v1 `47f677bbed711a27ca1aea91f7879ee30392dfb3bdef7fbb130f93afe070f829` by
   `llmp import`, pinned in `runtime/approvals.cc` (`glm-4.7-flash-q8_0`: context 202,752, 12 slots).
 - **Chat template:** `d63ad536…`, equal to `zai-org/GLM-4.7-Flash@7dd20894`'s (no divergence);

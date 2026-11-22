@@ -840,6 +840,17 @@ constexpr std::array kGlm47FlashQ8Sources{
                   "8c0922b03326932a40315ce92bbee01cc836ad18664268019143c898bdd7dd0b",
                   31842799968ULL},
 };
+// unsloth/GLM-4.7-Flash-GGUF@0d32489e MXFP4_MOE and Q4_K_M (GLM-F5, GLM32K, GLM-MX-QGATE).
+constexpr std::array kGlm47FlashMxfp4Sources{
+    SourceReceipt{"GLM-4.7-Flash-MXFP4_MOE.gguf",
+                  "ecf4f3fd9448e45d01e1cacb54d9feaf308253d77e97893fac22b78bd9d04c4e",
+                  16968499296ULL},
+};
+constexpr std::array kGlm47FlashQ4kmSources{
+    SourceReceipt{"GLM-4.7-Flash-Q4_K_M.gguf",
+                  "29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174",
+                  18312339808ULL},
+};
 
 // bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe47 Q8_0
 // (F6-KIMI, docs/experiments/m35-f6-kimi): 20 KDA + 7 MLA NoPE layers, 256
@@ -1254,6 +1265,10 @@ constexpr std::uint32_t kGemma412bOwners = 4;
 // gpt-oss-120b EXL3's measured envelope (C4 decode, 8,192-token prefill; GO-EXL3-SPEED).
 constexpr std::uint32_t kGptOss120bTrellisContext = 8192;
 constexpr std::uint32_t kGptOss120bTrellisOwners = 4;
+// GLM-4.7-Flash MXFP4_MOE and Q4_K_M's measured envelope (C4 decode/contamination, 32K prefill &
+// decode; GLM32K, GLM-MX-QGATE).
+constexpr std::uint32_t kGlm47FlashQuantContext = 32768;
+constexpr std::uint32_t kGlm47FlashQuantOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1887,6 +1902,35 @@ constexpr std::array kApprovals{
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = 202752,
              .max_slots = 12},
+    // unsloth's GLM-4.7-Flash MXFP4_MOE and Q4_K_M GGUFs (GLM-F5, GLM32K, GLM-MX-QGATE):
+    // quality against transformers BF16 sdpa (zai-org/GLM-4.7-Flash@7dd20894) on short (1,023
+    // targets at n512/n8/n1) inside the pre-registered truth-spread bounds, 4-slot contamination
+    // 0.0 solo-vs-batched NLL drift (docs/experiments/m35-glm-mx-qgate/README.md), and speed
+    // against llama.cpp v0.6.0 passes every cell (8K/32K prefill 1.476x/1.491x MXFP4_MOE and
+    // 1.662x/1.587x Q4_K_M, 8K/32K decode 1.02x/0.98x and 1.04x/1.01x, MXFP4_MOE C1/C2/C4
+    // 1.09x/1.03x/0.98x; docs/experiments/m35-glm32k/README.md); envelope C4 at 32,768 context.
+    Approval{.name = "glm-4.7-flash-mxfp4_moe",
+             .label = "GLM-4.7-Flash GGUF",
+             .architecture = "deepseek2",
+             .container = "gguf",
+             .sources = kGlm47FlashMxfp4Sources,
+             .tensors = 844,
+             .arrays = 138,
+             .inventory = "115c2ec06f735a270c5624004867e445939d8c4b7edd48525b5b5031903c3ebf",
+             .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
+             .max_context = kGlm47FlashQuantContext,
+             .max_slots = kGlm47FlashQuantOwners},
+    Approval{.name = "glm-4.7-flash-q4_k_m",
+             .label = "GLM-4.7-Flash GGUF",
+             .architecture = "deepseek2",
+             .container = "gguf",
+             .sources = kGlm47FlashQ4kmSources,
+             .tensors = 844,
+             .arrays = 138,
+             .inventory = "04ebeb6114b734706ec4ff7db12ef208cea3d18dc0ce65768358cfd22e93370b",
+             .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
+             .max_context = kGlm47FlashQuantContext,
+             .max_slots = kGlm47FlashQuantOwners},
     // Kimi-Linear-48B-A3B-Instruct Q8_0 (F6-KIMI + F6-KIMI-SPEED,
     // docs/experiments/m35-f6-kimi/README.md and speed-opt.md): quality against
     // llama.cpp v0.9.0 (cd959bae b12110) on short (1,023 targets) and depth
