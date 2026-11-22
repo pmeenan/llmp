@@ -101,6 +101,19 @@ constexpr std::array kGemma4E2bQ8Sources{
                   5048352864ULL},
 };
 
+// Gemma 4 12B-it GGUF Q8_0 and Q4_K_M (G4-12, docs/experiments/m35-g4-12;
+// unsloth/gemma-4-12b-it-GGUF@fc034cff).
+constexpr std::array kGemma412bQ8Sources{
+    SourceReceipt{"gemma-4-12b-it-Q8_0.gguf",
+                  "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72",
+                  12669647680ULL},
+};
+constexpr std::array kGemma412bQ4kmSources{
+    SourceReceipt{"gemma-4-12b-it-Q4_K_M.gguf",
+                  "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+                  7121861440ULL},
+};
+
 constexpr std::array kGemma26AssistantSources{
     SourceReceipt{"mtp-gemma-4-26B-A4B-it.gguf",
                   "6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b", 461766816ULL},
@@ -1141,6 +1154,9 @@ constexpr std::uint32_t kGptOss20bMxfp4Owners = 4;
 // F6-KIMI, F6-KIMI-SPEED).
 constexpr std::uint32_t kKimiLinearQ8Context = 8192;
 constexpr std::uint32_t kKimiLinearQ8Owners = 4;
+// Gemma 4 12B-it GGUF's measured envelope (C4 decode, 8,192-token prefill; G4-12).
+constexpr std::uint32_t kGemma412bContext = 8192;
+constexpr std::uint32_t kGemma412bOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1445,6 +1461,34 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer},
+    // Gemma 4 12B-it GGUF Q8_0 and Q4_K_M (G4-12, docs/experiments/m35-g4-12/README.md):
+    // quality against llama.cpp v0.9.0 (cd959bae) on short (1,023 targets) and depth
+    // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds; 4-slot
+    // contamination 0.0 solo-vs-batched NLL drift; Q4_K_M speed against llama-server v0.9.0
+    // passes every cell (8K prefill 0.989x warm, 8K decode 1.81x-2.74x, C1/C2/C4
+    // 1.850x/1.581x/0.993x, wall 1.077x at C4); envelope C4 at 8,192 context as measured.
+    Approval{.name = "gemma-4-12b-it-q8_0",
+             .label = "Gemma4 12B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma412bQ8Sources,
+             .tensors = 667,
+             .inventory = "b56c928c3a1708998e0feca2c0e5bad021375ba757be3b96c3dc4cd2ed1abd95",
+             .spec = "2905d2e538605499ca7e1bb7740fa1eb2c10f10df5294d34cd109e7b6eb6d402",
+             .tied_output = true,
+             .max_context = kGemma412bContext,
+             .max_slots = kGemma412bOwners},
+    Approval{.name = "gemma-4-12b-it-q4_k_m",
+             .label = "Gemma4 12B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma412bQ4kmSources,
+             .tensors = 667,
+             .inventory = "e29c5c3e083211d745ce6ce630f69e0d6c2a7f314a32a9d6b57592434d2b1356",
+             .spec = "2905d2e538605499ca7e1bb7740fa1eb2c10f10df5294d34cd109e7b6eb6d402",
+             .tied_output = true,
+             .max_context = kGemma412bContext,
+             .max_slots = kGemma412bOwners},
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
