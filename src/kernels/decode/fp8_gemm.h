@@ -35,7 +35,7 @@ struct Gemm {
   const float* a_scales = nullptr;
   const void* b = nullptr;
   const float* b_scales = nullptr;
-  float* d = nullptr;
+  void* d = nullptr;
   std::int64_t ldd = 0;
   void* workspace = nullptr;  // Workspace() bytes, or null when that is 0
   const float* c = nullptr;   // the residual added in the epilogue, or none
@@ -48,6 +48,7 @@ struct Gemm {
   // fp8_gemm.cu); 1 (none), 2, 4 or 8 force it (benchmarks). The swizzle
   // only orders the tiles: bits are the same.
   int swizzle = 0;
+  bool bf16_out = false;  // when true, d is BF16 (n % 8 == 0, ldd % 8 == 0, c == nullptr)
 };
 
 // The tile rows a call of these sizes runs with when tile_m is 0, on the
@@ -57,7 +58,8 @@ int TileRows(int m, int n, int k);
 bool Available();
 // The CUTLASS workspace a call of these sizes takes on the current device
 // (0 or a multiple of 256), with or without the residual operand c.
-std::size_t Workspace(int m, int n, int k, bool residual = false, int tile_m = 0);
+std::size_t Workspace(int m, int n, int k, bool residual = false, int tile_m = 0,
+                      bool bf16_out = false);
 // Queues the GEMM on `stream` (a cudaStream_t): 0 on success; > 0 refused
 // with nothing queued (can_implement); < 0 a failure after queueing began.
 int Run(const Gemm& gemm, void* stream);
@@ -98,12 +100,13 @@ int GluQuantize(GluForm form, float limit, float alpha, const float* gate,
                 std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* stream);
 
 // Fused rms_norm(x, eps) * weight into Quantize's E4M3 codes and scales (and,
-// when normed is non-null, the F32 normed rows [k, rows] contiguous). Reduces
-// each row in GGML's rms_norm_f32 float4/scalar order (-use_fast_math) so the
-// codes, scales and normed rows are bit-identical to rms_norm_f32 + Quantize.
+// when normed is non-null, the normed rows [k, rows] contiguous in BF16 when
+// norm_bf16 is true, else F32). Reduces each row in GGML's rms_norm_f32
+// float4/scalar order (-use_fast_math) so the codes, scales and normed rows are
+// bit-identical to rms_norm_f32 + Quantize (+ ToBf16).
 int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
-                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, float* normed,
-                    void* stream);
+                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* normed,
+                    bool norm_bf16, void* stream);
 
 }  // namespace llmp::kernels::decode::fp8
 

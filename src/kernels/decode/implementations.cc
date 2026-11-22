@@ -94,12 +94,29 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 }};
 
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
-    {"vector",   "vector_glu",         "matrix",       "matrix_fma",       "grouped",
-     "rows",     "vector_i16",         "prepare_i16",  "prepared_i16_product",
-     "dequant_gemm",                   "fp8_gemm",     "fp8_glu_gemm",     "fp8_gemm_add",
-     "prepare_fp8_rows",               "prepared_fp8_gemm",
-     "rms_norm_prepare_fp8",           "fp4_gemm",     "fp4_glu_gemm",     "fp4_gemm_add",
-     "prepare_fp4_rows",               "prepared_fp4_gemm",                "grouped_glu"};
+    {"vector",
+     "vector_glu",
+     "matrix",
+     "matrix_fma",
+     "grouped",
+     "rows",
+     "vector_i16",
+     "prepare_i16",
+     "prepared_i16_product",
+     "dequant_gemm",
+     "fp8_gemm",
+     "fp8_glu_gemm",
+     "fp8_gemm_add",
+     "prepare_fp8_rows",
+     "prepared_fp8_gemm",
+     "rms_norm_prepare_fp8",
+     "fp4_gemm",
+     "fp4_glu_gemm",
+     "fp4_gemm_add",
+     "prepare_fp4_rows",
+     "prepared_fp4_gemm",
+     "rms_norm_prepare_fp4",
+     "grouped_glu"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -167,7 +184,7 @@ bool ProductRows(const execution::OperandFormat& o) {
   if (!o.memory || !o.ne[0]) return true;
   return ProductRowsExtent(o.ne, o.memory->nb).has_value();
 }
-bool Accepts(const execution::CapabilityQuery& q) {
+bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
   if (!CompiledFor(q.arch) || q.k >= (1ULL << 30) || q.n >= (1ULL << 31)) return false;
   for (const auto& o : q.operands) {
     if (o.operand < (q.op == ir::Fused(ir::FusedKind::kMatMulGlu) ? 2 : 1) &&
@@ -186,16 +203,21 @@ bool Accepts(const execution::CapabilityQuery& q) {
         (o.params.tensor_scale || (o.params.block_rows == 0) != (o.params.block_cols == 0)))
       return false;
     if (o.operand >= execution::kOutputOperand) {
-      const bool bf16_ok = (q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
-                            q.op == ir::Primitive(ir::Op::kMatMulId)) &&
-                           o.encoding == Encoding::kBF16 && o.layout == Layout::kDense &&
-                           Packed(o, 2);
-      if (!bf16_ok && (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !Packed(o, 4)))
-        return false;
+      const bool ok_f32 =
+          o.encoding == Encoding::kF32 && o.layout == Layout::kDense && Packed(o, 4);
+      const bool ok_bf16_grouped = (q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ||
+                                    q.op == ir::Primitive(ir::Op::kMatMulId)) &&
+                                   o.encoding == Encoding::kBF16 && o.layout == Layout::kDense &&
+                                   Packed(o, 2);
+      const bool ok_bf16_out = allow_bf16_out && o.encoding == Encoding::kBF16 &&
+                               o.layout == Layout::kDense && Packed(o, 2) &&
+                               (o.ne[0] == 0 || o.ne[0] % 8 == 0);
+      if (!ok_f32 && !ok_bf16_grouped && !ok_bf16_out) return false;
     }
   }
   return true;
 }
+bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out);
 bool AcceptsProduct(const execution::CapabilityQuery& q);
 // kDequantGemm: the GEMM's output is the plain sum, so no tensor-scaled weight
 // (a GGML NVFP4 weight with one keeps the tiles, which apply it).
@@ -239,8 +261,8 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   }
   return AcceptsProduct(q);
 }
-bool AcceptsProduct(const execution::CapabilityQuery& q) {
-  if (!Accepts(q)) return false;
+bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out) {
+  if (!Accepts(q, allow_bf16_out)) return false;
   const bool glu = q.op == ir::Fused(ir::FusedKind::kMatMulGlu);
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, glu ? 2 : 1);
@@ -265,6 +287,7 @@ bool AcceptsProduct(const execution::CapabilityQuery& q) {
   }
   return true;
 }
+bool AcceptsProduct(const execution::CapabilityQuery& q) { return AcceptsProductImpl(q, false); }
 // The block-FP8 prefill GEMM (FP8P): a weight whose checkpoint declares FP8
 // activations, in 128 x 128 blocks of whole-block projections, and a packed
 // output (products.h Fp8GemmFits; the query covers the whole weight).
@@ -306,8 +329,8 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
       if (q.params.size() < sizeof(ir::GluParams)) return false;
       ir::GluParams p{};
       std::memcpy(&p, q.params.data(), sizeof(p));
-      const auto max_kind = Plain == &AcceptsFp8Plain ? ir::GluKind::kSigmoidMul
-                                                      : ir::GluKind::kSwiGluOai;
+      const auto max_kind =
+          Plain == &AcceptsFp8Plain ? ir::GluKind::kSigmoidMul : ir::GluKind::kSwiGluOai;
       if (p.swapped || static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(max_kind))
         return false;
       product.params = {};
@@ -316,12 +339,39 @@ bool AcceptsDeclaredGemm(const execution::CapabilityQuery& q) {
     if (!glu && residual == nullptr) return false;
     const auto* gate = Operand(q, 1);
     const auto* y = Operand(q, execution::kOutputOperand);
-    const auto dense = [](const execution::OperandFormat& o) {
+    if ((residual || glu) && y && y->encoding == Encoding::kBF16) return false;
+    const auto dense_f32 = [](const execution::OperandFormat& o) {
       return o.encoding == Encoding::kF32 && o.layout == Layout::kDense && Packed(o, 4);
     };
-    if (glu && (up == nullptr || !dense(*up) || (gate && gate->ne[0] && up->ne != gate->ne)))
+    const auto dense_bf16 = [](const execution::OperandFormat& o) {
+      return o.encoding == Encoding::kBF16 && o.layout == Layout::kDense && Packed(o, 2) &&
+             (o.ne[0] == 0 || o.ne[0] % 8 == 0);
+    };
+    if (glu) {
+      const bool bf16_glu =
+          Plain == &AcceptsFp4Plain && gate != nullptr && gate->encoding == Encoding::kBF16;
+      if (bf16_glu) {
+        if (!dense_bf16(*gate) || up == nullptr || !dense_bf16(*up) ||
+            (gate->ne[0] && up->ne != gate->ne))
+          return false;
+        // Rewrite product's gate operand to F32 for Plain() shape checks.
+        for (std::size_t i = 0; i < count; ++i) {
+          if (operands[i].operand == 1) {
+            operands[i].encoding = Encoding::kF32;
+            if (operands[i].memory) {
+              operands[i].memory->nb[0] = 4;
+              operands[i].memory->nb[1] = operands[i].memory->nb[1] * 2;
+              operands[i].memory->nb[2] = operands[i].memory->nb[2] * 2;
+              operands[i].memory->nb[3] = operands[i].memory->nb[3] * 2;
+            }
+          }
+        }
+      } else if (up == nullptr || !dense_f32(*up) || (gate && gate->ne[0] && up->ne != gate->ne)) {
+        return false;
+      }
+    }
+    if (residual && (!dense_f32(*residual) || (y && y->ne[0] && residual->ne != y->ne)))
       return false;
-    if (residual && (!dense(*residual) || (y && y->ne[0] && residual->ne != y->ne))) return false;
     return Plain(product);
   }
   return Plain(q);
@@ -373,7 +423,7 @@ bool AcceptsFp4GluGemm(const execution::CapabilityQuery& q) {
          k <= fp4::kOnePassMaxK;
 }
 bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
-  if (!AcceptsProduct(q)) return false;
+  if (!AcceptsProductImpl(q, /*allow_bf16_out=*/true)) return false;
   // Only where the stage's policy names the checkpoint's declared W8A8
   // (ProductPolicy::declared_fp8_inputs: off for an alias at "bf16").
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
@@ -392,7 +442,7 @@ bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
 // llmp.nvfp4.gemm.cutlass ran from (nvfp4_gemm_band.h Nvfp4GemmMinRows): the
 // same arithmetic, so the same band.
 bool AcceptsFp4Plain(const execution::CapabilityQuery& q) {
-  if (!AcceptsProduct(q)) return false;
+  if (!AcceptsProductImpl(q, /*allow_bf16_out=*/true)) return false;
   if (!q.policy.options || !std::ranges::contains(*q.policy.options, execution::kDeclaredFp4Inputs))
     return false;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
@@ -473,19 +523,24 @@ constexpr std::uint64_t Fp4Payload(std::uint64_t k, std::uint64_t rows) {
 bool AcceptsPrepareFp8Rows(const execution::CapabilityQuery& q) {
   return AcceptsPrepareRows<&Fp8Payload, &execution::kDeclaredFp8Inputs>(q);
 }
-bool AcceptsRmsNormPrepareFp8(const execution::CapabilityQuery& q) {
-  if (!CompiledFor(q.arch) || ir::Fp8PreparedBytes(q.k, q.rows) == 0 || !q.policy.options ||
-      !std::ranges::contains(*q.policy.options, execution::kDeclaredFp8Inputs))
+template <std::uint64_t (*Bytes)(std::uint64_t, std::uint64_t), const std::string_view* Option,
+          std::uint64_t kMaxK = 0>
+bool AcceptsRmsNormPrepare(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch) || Bytes(q.k, q.rows) == 0 || (kMaxK != 0 && q.k > kMaxK) ||
+      !q.policy.options || !std::ranges::contains(*q.policy.options, *Option))
     return false;
+  bool norm_bf16 = false;
   if (!q.params.empty()) {
     if (q.params.size() < sizeof(ir::NormPrepareParams)) return false;
     ir::NormPrepareParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));
     if (!(p.eps > 0.0F) || !std::isfinite(p.eps)) return false;
+    norm_bf16 = p.norm_bf16;
   }
   const auto* x = Operand(q, 0);
   const auto* w = Operand(q, 1);
   const auto* y = Operand(q, execution::kOutputOperand);
+  const auto* n = Operand(q, execution::kOutputOperand + 1);
   if (x == nullptr || x->ne[0] == 0) return true;  // shape-only query
   if (x->ne != std::array{q.k, q.rows, std::uint64_t{1}, std::uint64_t{1}} ||
       x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !ProductRows(*x))
@@ -494,10 +549,25 @@ bool AcceptsRmsNormPrepareFp8(const execution::CapabilityQuery& q) {
       (w->encoding != Encoding::kF32 || w->layout != Layout::kDense || !Packed(*w, 4) ||
        w->ne != std::array{q.k, std::uint64_t{1}, std::uint64_t{1}, std::uint64_t{1}}))
     return false;
-  return y == nullptr || y->ne[0] == 0 ||
-         (y->encoding == Encoding::kU8 && y->layout == Layout::kDense && Packed(*y, 1) &&
-          y->ne == std::array{ir::Fp8PreparedBytes(q.k, q.rows), std::uint64_t{1},
-                              std::uint64_t{1}, std::uint64_t{1}});
+  if (y != nullptr && y->ne[0] != 0 &&
+      (y->encoding != Encoding::kU8 || y->layout != Layout::kDense || !Packed(*y, 1) ||
+       y->ne !=
+           std::array{Bytes(q.k, q.rows), std::uint64_t{1}, std::uint64_t{1}, std::uint64_t{1}}))
+    return false;
+  if (n != nullptr && n->ne[0] != 0) {
+    const Encoding want_enc = norm_bf16 ? Encoding::kBF16 : Encoding::kF32;
+    const std::uint64_t want_elem = norm_bf16 ? 2 : 4;
+    if (n->encoding != want_enc || n->layout != Layout::kDense || !Packed(*n, want_elem) ||
+        n->ne != x->ne)
+      return false;
+  }
+  return true;
+}
+bool AcceptsRmsNormPrepareFp8(const execution::CapabilityQuery& q) {
+  return AcceptsRmsNormPrepare<&Fp8Payload, &execution::kDeclaredFp8Inputs>(q);
+}
+bool AcceptsRmsNormPrepareFp4(const execution::CapabilityQuery& q) {
+  return AcceptsRmsNormPrepare<&Fp4Payload, &execution::kDeclaredFp4Inputs, fp4::kRmsNormMaxK>(q);
 }
 bool AcceptsPreparedFp8(const execution::CapabilityQuery& q) {
   return AcceptsPreparedRows<&AcceptsFp8Plain, &Fp8Payload>(q);
@@ -852,6 +922,10 @@ std::string TemplateText(Template t, std::string_view mma) {
              "into the call's scratch, then fp4_gemm's CUTLASS GEMM over the payload of "
              "prepare_fp4_rows (the same codes and scales, so the same sums bit for bit); raw x "
              "a read dependency only";
+    case Template::kRmsNormPrepareFp4:
+      return "RmsNormQuantizeFp4Kernel (GGML rms_norm_f32 reduction order and weight multiply "
+             "fused with NVFP4 QuantizeBlock into the U8 prepared payload and optional normed "
+             "rows, bit-identical to rms_norm_mul + prepare_fp4_rows)";
     case Template::kCount:
       break;
   }
@@ -875,7 +949,7 @@ Declared Declare(const Bound& b) {
   d.name = ImplementationName(b);
   if (b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm ||
       b.tmpl == Template::kRmsNormPrepareFp8 || b.tmpl == Template::kPrepareFp4Rows ||
-      b.tmpl == Template::kPreparedFp4Gemm) {
+      b.tmpl == Template::kPreparedFp4Gemm || b.tmpl == Template::kRmsNormPrepareFp4) {
     Bound whole = b;
     whole.tmpl = b.tmpl == Template::kPrepareFp8Rows || b.tmpl == Template::kPreparedFp8Gemm ||
                          b.tmpl == Template::kRmsNormPrepareFp8
@@ -954,10 +1028,13 @@ Declared Declare(const Bound& b) {
       break;
     case Template::kFp8GluGemm:
     case Template::kFp8GemmAdd:
-    case Template::kFp4GluGemm:
     case Template::kFp4GemmAdd:
       // (w, gate, up[, b]) and (w, x, b): AcceptsFp8Gemm checks the rest.
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kF32)};
+      d.rule_count = 3;
+      break;
+    case Template::kFp4GluGemm:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32OrBf16), DenseRule(2, kF32OrBf16)};
       d.rule_count = 3;
       break;
     case Template::kPrepareFp8Rows:
@@ -966,6 +1043,7 @@ Declared Declare(const Bound& b) {
       d.rule_count = 1;
       break;
     case Template::kRmsNormPrepareFp8:
+    case Template::kRmsNormPrepareFp4:
       d.rules = {DenseRule(0, kF32), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
@@ -1045,7 +1123,8 @@ const std::vector<Declared>& Table() {
              static_cast<Template>(j) == Template::kFp4GluGemm ||
              static_cast<Template>(j) == Template::kFp4GemmAdd ||
              static_cast<Template>(j) == Template::kPrepareFp4Rows ||
-             static_cast<Template>(j) == Template::kPreparedFp4Gemm) &&
+             static_cast<Template>(j) == Template::kPreparedFp4Gemm ||
+             static_cast<Template>(j) == Template::kRmsNormPrepareFp4) &&
             (id != DecoderId::kNvfp4Atoms || !fp4::Available()))
           continue;
         if ((static_cast<Template>(j) == Template::kVectorI16 ||
@@ -1221,6 +1300,7 @@ Implementation Declaration(const Declared& d) {
     case Template::kFp4GemmAdd:
     case Template::kPrepareFp4Rows:
     case Template::kPreparedFp4Gemm:
+    case Template::kRmsNormPrepareFp4:
       // NV4P: a checkpoint-declared W4A4 weight's own arithmetic, the
       // arithmetic of llmp.nvfp4.gemm.cutlass (which it outranks), from that
       // GEMM's measured band (AcceptsFp4Plain); the residual form, bit-equal to
@@ -1250,6 +1330,11 @@ Implementation Declaration(const Declared& d) {
           c.accepts = &AcceptsPrepareFp4Rows;
           c.splits = d.splits;
           break;
+        case Template::kRmsNormPrepareFp4:
+          c.op = operation = ir::Fused(ir::FusedKind::kRmsNormPrepareFp4);
+          c.accepts = &AcceptsRmsNormPrepareFp4;
+          c.splits = d.splits;
+          break;
         default:
           c.op = operation = ir::Fused(ir::FusedKind::kPreparedFp4Product);
           c.accepts = &AcceptsPreparedFp4;
@@ -1258,7 +1343,8 @@ Implementation Declaration(const Declared& d) {
       }
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp4::kKMultiple;
-      if (d.bound.tmpl != Template::kPrepareFp4Rows) {
+      if (d.bound.tmpl != Template::kPrepareFp4Rows &&
+          d.bound.tmpl != Template::kRmsNormPrepareFp4) {
         c.shape.n_multiple = 4;
       }
       c.device.min_arch = 121;

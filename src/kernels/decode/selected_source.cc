@@ -58,6 +58,9 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
     auto prep = Fp4RowsPrepareSelectedSource();
     if (!prep) return std::unexpected(prep.error());
     sources.push_back(std::move(*prep));
+    auto norm_prep = RmsNormFp4PrepareSelectedSource();
+    if (!norm_prep) return std::unexpected(norm_prep.error());
+    sources.push_back(std::move(*norm_prep));
   }
   if (sources.empty()) {
     return std::unexpected("no decode sources available for requested encoding");

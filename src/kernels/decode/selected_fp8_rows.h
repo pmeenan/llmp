@@ -17,6 +17,8 @@ std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp8RowsPrepare
 std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp4RowsPrepareSelectedSource();
 // Fused rms_norm_mul + prepare_fp8_rows (Template::kRmsNormPrepareFp8,
 // products.h RunRmsNormFp8Prepare).
-std::expected<std::shared_ptr<const SelectedSource>, std::string>
-RmsNormFp8PrepareSelectedSource();
+std::expected<std::shared_ptr<const SelectedSource>, std::string> RmsNormFp8PrepareSelectedSource();
+// Fused rms_norm_mul + prepare_fp4_rows (Template::kRmsNormPrepareFp4,
+// products.h RunRmsNormFp4Prepare).
+std::expected<std::shared_ptr<const SelectedSource>, std::string> RmsNormFp4PrepareSelectedSource();
 }  // namespace llmp::kernels::decode

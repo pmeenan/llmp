@@ -660,4 +660,147 @@ TEST_F(Fp4GemmTest, Fp8TensorScaledIsItsBlockGrid) {
   }
 }
 
+namespace {
+std::uint16_t FloatToBf16Rne(float x) {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &x, 4);
+  if ((u & 0x7FFFFFFFU) > 0x7F800000U) return static_cast<std::uint16_t>((u >> 16U) | 0x0040U);
+  const std::uint32_t rounding = 0x7FFFU + ((u >> 16U) & 1U);
+  return static_cast<std::uint16_t>((u + rounding) >> 16U);
+}
+float Bf16ToFloat(std::uint16_t b) {
+  const std::uint32_t u = static_cast<std::uint32_t>(b) << 16U;
+  float x = 0.0F;
+  std::memcpy(&x, &u, 4);
+  return x;
+}
+}  // namespace
+
+TEST_F(Fp4GemmTest, Bf16OutputAndBf16GluMatchF32Reference) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(73);
+  constexpr std::uint64_t k = 16384;
+  constexpr std::uint64_t n = 256;
+  constexpr std::uint64_t rows = 65;
+  const DeviceWeight w = Weight(k, n, 1, rng);
+  // 1. Plain FP4 GEMM BF16 output matches F32 output rounded to BF16 RNE.
+  {
+    const float* x = Upload(Values(k * rows, rng));
+    const std::uint64_t need_f32 = decode::Fp4GemmScratch(k, n, rows, false, false, false);
+    const std::uint64_t need_bf16 = decode::Fp4GemmScratch(k, n, rows, false, false, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(std::max(need_f32, need_bf16)));
+    float* y_f32 = reinterpret_cast<float*>(Allocate(n * rows * 4));
+    void* y_bf16 = reinterpret_cast<void*>(Allocate(n * rows * 2));
+    decode::Product pf{.weight = {.format = w.format, .parts = w.parts},
+                       .outputs = n,
+                       .x = x,
+                       .rows = rows,
+                       .x_stride = k,
+                       .y = y_f32,
+                       .y_stride = n,
+                       .scratch = scratch,
+                       .scratch_bytes = need_f32};
+    ASSERT_TRUE(decode::RunFp4Gemm(pf, nullptr).has_value());
+    decode::Product pb = pf;
+    pb.y = nullptr;
+    pb.y_bf16 = y_bf16;
+    pb.scratch_bytes = need_bf16;
+    ASSERT_TRUE(decode::RunFp4Gemm(pb, nullptr).has_value());
+    const auto got_f32 = Get<float>(y_f32, n * rows);
+    const auto got_bf16 =
+        Get<std::uint16_t>(reinterpret_cast<const std::uint16_t*>(y_bf16), n * rows);
+    for (std::size_t i = 0; i < got_f32.size(); ++i) {
+      EXPECT_EQ(got_bf16[i], FloatToBf16Rne(got_f32[i])) << "index " << i;
+    }
+  }
+  // 2. FP4 GLU GEMM over BF16 gate/up matches F32 GLU GEMM over the exact same
+  // BF16-rounded values bit-for-bit.
+  {
+    const auto gate_raw = Values(k * rows, rng);
+    const auto up_raw = Values(k * rows, rng);
+    std::vector<std::uint16_t> gate_b(gate_raw.size()), up_b(up_raw.size());
+    std::vector<float> gate_f(gate_raw.size()), up_f(up_raw.size());
+    for (std::size_t i = 0; i < gate_raw.size(); ++i) {
+      gate_b[i] = FloatToBf16Rne(gate_raw[i]);
+      up_b[i] = FloatToBf16Rne(up_raw[i]);
+      gate_f[i] = Bf16ToFloat(gate_b[i]);
+      up_f[i] = Bf16ToFloat(up_b[i]);
+    }
+    const float* d_gate_f = Upload(gate_f);
+    const float* d_up_f = Upload(up_f);
+    const std::uint16_t* d_gate_b = Upload(gate_b);
+    const std::uint16_t* d_up_b = Upload(up_b);
+    const float* d_res = Upload(Values(n * rows, rng));
+    const std::uint64_t need = decode::Fp4GemmScratch(k, n, rows, true);
+    void* scratch = reinterpret_cast<void*>(Allocate(need));
+    float* y_f32 = reinterpret_cast<float*>(Allocate(n * rows * 4));
+    float* y_bf16_in = reinterpret_cast<float*>(Allocate(n * rows * 4));
+    decode::Product pf{.weight = {.format = w.format, .parts = w.parts},
+                       .outputs = n,
+                       .x = d_gate_f,
+                       .rows = rows,
+                       .x_stride = k,
+                       .y = y_f32,
+                       .y_stride = n,
+                       .scratch = scratch,
+                       .scratch_bytes = need};
+    pf.up = d_up_f;
+    pf.up_stride = k;
+    pf.glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu};
+    pf.c = d_res;
+    pf.c_stride = n;
+    ASSERT_TRUE(decode::RunFp4Gemm(pf, nullptr).has_value());
+    decode::Product pb = pf;
+    pb.x = nullptr;
+    pb.up = nullptr;
+    pb.x_bf16 = d_gate_b;
+    pb.up_bf16 = d_up_b;
+    pb.y = y_bf16_in;
+    ASSERT_TRUE(decode::RunFp4Gemm(pb, nullptr).has_value());
+    EXPECT_TRUE(BitEqual(Get<float>(y_f32, n * rows), Get<float>(y_bf16_in, n * rows)));
+  }
+}
+
+TEST_F(Fp4GemmTest, RmsNormPrepareFp4MatchesSeparateNormAndPrepare) {
+  if (Arch() != 121 || !fp4::Available()) GTEST_SKIP() << "the FP4 GEMM is sm_121a's";
+  std::mt19937 rng(91);
+  for (const std::uint64_t k : {std::uint64_t{256}, std::uint64_t{5120}}) {
+    constexpr std::uint64_t rows = 33;
+    constexpr float eps = 1e-6F;
+    const auto x_host = Values(k * rows, rng);
+    const auto w_host = Values(k, rng);
+    const float* d_x = Upload(x_host);
+    const float* d_w = Upload(w_host);
+    const std::uint64_t p_bytes = ir::Fp4PreparedBytes(k, rows);
+    void* p_fused1 = reinterpret_cast<void*>(Allocate(p_bytes));
+    void* p_fused2 = reinterpret_cast<void*>(Allocate(p_bytes));
+    void* p_fused_bf16 = reinterpret_cast<void*>(Allocate(p_bytes));
+    void* p_sep = reinterpret_cast<void*>(Allocate(p_bytes));
+    float* normed_f32 = reinterpret_cast<float*>(Allocate(k * rows * 4));
+    std::uint16_t* normed_bf16 = reinterpret_cast<std::uint16_t*>(Allocate(k * rows * 2));
+    ASSERT_TRUE(decode::RunRmsNormFp4Prepare(d_x, rows, k, d_w, eps, k, p_fused1, p_bytes, nullptr,
+                                             false, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunRmsNormFp4Prepare(d_x, rows, k, d_w, eps, k, p_fused2, p_bytes,
+                                             normed_f32, false, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunRmsNormFp4Prepare(d_x, rows, k, d_w, eps, k, p_fused_bf16, p_bytes,
+                                             normed_bf16, true, nullptr)
+                    .has_value());
+    ASSERT_TRUE(decode::RunFp4Prepare(normed_f32, rows, k, k, p_sep, p_bytes, nullptr).has_value());
+    const auto b_fused1 = Get<std::uint8_t>(static_cast<const std::uint8_t*>(p_fused1), p_bytes);
+    const auto b_fused2 = Get<std::uint8_t>(static_cast<const std::uint8_t*>(p_fused2), p_bytes);
+    const auto b_bf16p = Get<std::uint8_t>(static_cast<const std::uint8_t*>(p_fused_bf16), p_bytes);
+    const auto b_sep = Get<std::uint8_t>(static_cast<const std::uint8_t*>(p_sep), p_bytes);
+    EXPECT_EQ(b_fused1, b_sep) << "1-output payload differs at k=" << k;
+    EXPECT_EQ(b_fused2, b_sep) << "2-output F32 payload differs at k=" << k;
+    EXPECT_EQ(b_bf16p, b_sep) << "2-output BF16 payload differs at k=" << k;
+    const auto nf = Get<float>(normed_f32, k * rows);
+    const auto nb = Get<std::uint16_t>(normed_bf16, k * rows);
+    for (std::size_t i = 0; i < nf.size(); ++i) {
+      EXPECT_EQ(nb[i], FloatToBf16Rne(nf[i])) << "normed BF16 mismatch at k=" << k << " i=" << i;
+    }
+  }
+}
+
 }  // namespace

@@ -24,11 +24,17 @@ constexpr std::array kMxfp8{Encoding::kMxfp8};
 constexpr std::array kPrepared{Encoding::kNvfp4, Encoding::kMxfp8};
 constexpr std::array kNvfp4{Encoding::kNvfp4};
 constexpr std::array kAffine{Encoding::kAffine};
+constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
 // Q35-MLX-PF3: BF16 expert down outputs into MoeCombineKernel on sm_121
 // (docs/experiments/m35-q35mlx3/README.md).
 constexpr std::string_view kQ35Mlx3Report = "docs/experiments/m35-q35mlx3/README.md";
 constexpr std::string_view kQ35Mlx3Digest =
     "1c0d140434877e04d5d3677f27e15e34533417e70f720286ddc3017ee9759450";
+// Q27-NV4-BF16: BF16 NVFP4 gate/up into GluQuantizeBf16 and BF16 FP8 GDN
+// qkv/gate into GdnChunkedKernel on sm_121 (docs/experiments/m35-q27-nv4-bf16/README.md).
+constexpr std::string_view kQ27Nv4Bf16Report = "docs/experiments/m35-q27-nv4-bf16/README.md";
+constexpr std::string_view kQ27Nv4Bf16Digest =
+    "a6ce236e72d53f95602135bff1a867864006a19dc64ab42e049c710f87ee9851";
 // The accepted reports' SHA-256 digests (each report's identity in a plan's
 // attributed evidence).
 constexpr std::string_view kNativeNumericalEvidence =
@@ -207,6 +213,8 @@ constexpr std::array kSelectedScope{Scope{"ffn.moe", Roles(kExperts)}};
 constexpr std::array kNvfp4ExpertScope{Scope{"ffn.moe", Roles(kDownExperts)}};
 constexpr std::array kHcNormScope{Scope{"hc.mix", Roles(kHcNorm)}};
 constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
+constexpr std::array<std::string_view, 2> kGluGateUp{"gate", "up"};
+constexpr std::array kGluBf16Scope{Scope{"ffn.glu", Roles(kGluGateUp)}};
 constexpr std::array<std::string_view, 1> kProjection{"weight"};
 constexpr std::array kImageProductScope{Scope{"attention.dense", Roles(kDenseProducts)},
                                         Scope{"ffn.glu", Roles(kGlu)},
@@ -323,6 +331,30 @@ constexpr std::array kEvidence{
                                .multiprocessors = 48,
                                .encodings = kMxfp8,
                                .scope = kGdnBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "gdn.product_bf16_intermediates",
+                               .report = kQ27Nv4Bf16Report,
+                               .digest = kQ27Nv4Bf16Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kFp8Scaled,
+                               .scope = kGdnBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.bf16_input_and_result",
+                               .report = kQ27Nv4Bf16Report,
+                               .digest = kQ27Nv4Bf16Digest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kNvfp4,
+                               .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,

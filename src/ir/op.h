@@ -422,12 +422,14 @@ struct NormParams {
   float eps = 0.0f;
 };
 
-// Fused rms_norm_mul + prepare_fp8_rows: emit_norm records the F32 normed rows
-// as a second output when other readers beside prepared FP8 products need them.
+// Fused rms_norm_mul + prepare_fp8_rows / prepare_fp4_rows: emit_norm records
+// the normed rows as a second output when other readers beside prepared
+// products need them (in BF16 when norm_bf16 is set, else F32).
 struct NormPrepareParams {
   float eps = 0.0f;
   bool emit_norm = false;
-  std::array<std::uint8_t, 3> reserved{};
+  bool norm_bf16 = false;
+  std::array<std::uint8_t, 2> reserved{};
 };
 static_assert(sizeof(NormPrepareParams) == 8);
 

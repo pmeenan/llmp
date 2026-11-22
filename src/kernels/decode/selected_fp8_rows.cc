@@ -138,8 +138,8 @@ class Source final : public SelectedSource {
     const auto at =
         std::ranges::find(implementations_, impl.name, &execution::Implementation::name);
     if (at == implementations_.end() || execution::IdentityOf(*at) != execution::IdentityOf(impl) ||
-        node.key != ir::Fused(kind_.op) || node.nsrc != 1 || node.nout != 1 ||
-        inputs.size() != 1 || outputs.size() != 1)
+        node.key != ir::Fused(kind_.op) || node.nsrc != 1 || node.nout != 1 || inputs.size() != 1 ||
+        outputs.size() != 1)
       return Reject("FP8 rows prepare declaration or operation differs");
     const auto& x = inputs[0];
     const auto& p = outputs[0];
@@ -149,9 +149,8 @@ class Source final : public SelectedSource {
     g.rows = x.desc.ne(1);
     if (x.desc.format.encoding != format::Encoding::kF32 ||
         x.desc.format.layout != format::Layout::kDense || !x.parts.empty() || !p.parts.empty() ||
-        !x.tensor || !p.tensor || kind_.bytes(g.k, g.rows) == 0 ||
-        g.rows > kMaxMatrixRows || x.desc.ne(2) != 1 || x.desc.ne(3) != 1 ||
-        p.desc.format.encoding != format::Encoding::kU8 ||
+        !x.tensor || !p.tensor || kind_.bytes(g.k, g.rows) == 0 || g.rows > kMaxMatrixRows ||
+        x.desc.ne(2) != 1 || x.desc.ne(3) != 1 || p.desc.format.encoding != format::Encoding::kU8 ||
         p.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(p.desc) ||
         p.desc.shape().ne != ir::ShapeOf({kind_.bytes(g.k, g.rows)}).ne)
       return Reject("FP8 rows prepare requires one batch of F32 rows and its exact byte schema");
@@ -200,13 +199,30 @@ std::expected<std::shared_ptr<const SelectedSource>, std::string> RowsPrepareSou
   return std::make_shared<Source>(kind, std::move(impls));
 }
 
+struct NormKind {
+  Template tmpl;
+  ir::FusedKind op;
+  std::uint64_t (*bytes)(std::uint64_t, std::uint64_t);
+  Status (*run)(const float*, std::uint64_t, std::uint64_t, const float*, float, std::uint64_t,
+                void*, std::uint64_t, void*, bool, Stream);
+  const char* identity;
+};
+constexpr NormKind kNormFp8{Template::kRmsNormPrepareFp8, ir::FusedKind::kRmsNormPrepareFp8,
+                            &Fp8Bytes, &RunRmsNormFp8Prepare,
+                            "rms-norm-fp8-rows-prepare-codes-scales256-opt-norm-bf16-v2"};
+constexpr NormKind kNormFp4{Template::kRmsNormPrepareFp4, ir::FusedKind::kRmsNormPrepareFp4,
+                            &Fp4Bytes, &RunRmsNormFp4Prepare,
+                            "rms-norm-fp4-rows-prepare-codes-atoms-rowscales256-opt-norm-bf16-v1"};
+
 struct NormGeometry {
+  const NormKind* kind = nullptr;
   TensorRef x, w, prepared, normed;
   std::array<std::int64_t, 4> x_ne{}, w_ne{}, p_ne{}, n_ne{};
   std::array<std::uint64_t, 4> x_nb{}, w_nb{}, p_nb{}, n_nb{};
   std::uint64_t k = 0, rows = 0, x_bytes = 0, w_bytes = 0, p_bytes = 0, n_bytes = 0;
   float eps = 0.0F;
   bool emit_norm = false;
+  bool norm_bf16 = false;
   bool Current() const {
     if (!x || !w || !prepared || (emit_norm && !normed)) return false;
     const auto a = x.facts(), wf = w.facts(), p = prepared.facts();
@@ -228,7 +244,8 @@ struct NormGeometry {
       return false;
     if (emit_norm) {
       const auto n = normed.facts();
-      if (!n.current || !n.extent || n.type != StorageType::kF32 || !n.contiguous || n.ne != n_ne ||
+      const StorageType want_type = norm_bf16 ? StorageType::kBF16 : StorageType::kF32;
+      if (!n.current || !n.extent || n.type != want_type || !n.contiguous || n.ne != n_ne ||
           n.nb != n_nb || n.bytes < n_bytes || *n.extent < n_bytes || !AddressOf(n) ||
           AddressOf(n) % 16 || n.bytes > UINT64_MAX - AddressOf(n))
         return false;
@@ -245,14 +262,13 @@ class NormBound final : public BoundSelectedCall {
   NormBound(Runtime& runtime, NormGeometry geometry) : runtime_(runtime), geometry_(geometry) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     if (runtime_.failed || stream.handle != runtime_.stream().handle || !geometry_.Current())
-      return Reject("rms_norm FP8 prepare stream or current bindings differ");
+      return Reject("rms_norm prepare stream or current bindings differ");
     const auto& g = geometry_;
-    auto status = RunRmsNormFp8Prepare(
+    auto status = g.kind->run(
         static_cast<const float*>(g.x.facts().data), g.rows,
-        g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
-        static_cast<const float*>(g.w.facts().data), g.eps, g.k, g.prepared.facts().data,
-        g.p_bytes, g.emit_norm ? static_cast<float*>(g.normed.facts().data) : nullptr,
-        stream.handle);
+        g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float), static_cast<const float*>(g.w.facts().data),
+        g.eps, g.k, g.prepared.facts().data, g.p_bytes,
+        g.emit_norm ? g.normed.facts().data : nullptr, g.norm_bf16, stream.handle);
     if (!status) {
       runtime_.failed = true;
       return std::unexpected(Failure{.error = KernelError::kUnknown, .detail = status.error()});
@@ -276,7 +292,7 @@ class NormCall final : public SelectedCall {
       SelectedWorkspace /*workspace*/) const override {
     if (launch.owner() != owner() || execution::IdentityOf(impl) != identity_ ||
         !geometry_.Current())
-      return Reject("rms_norm FP8 prepare identity or bindings differ");
+      return Reject("rms_norm prepare identity or bindings differ");
     return std::make_unique<NormBound>(static_cast<Runtime&>(launch), geometry_);
   }
 
@@ -286,10 +302,10 @@ class NormCall final : public SelectedCall {
 };
 class NormSource final : public SelectedSource {
  public:
-  explicit NormSource(std::vector<execution::Implementation> impls)
-      : implementations_(std::move(impls)) {
+  NormSource(const NormKind& kind, std::vector<execution::Implementation> impls)
+      : kind_(kind), implementations_(std::move(impls)) {
     base::Sha256 hash;
-    hash.Update("rms-norm-fp8-rows-prepare-codes-scales256-opt-norm-v1");
+    hash.Update(kind_.identity);
     for (const auto& impl : implementations_) {
       const auto identity = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(identity)));
@@ -312,24 +328,25 @@ class NormSource final : public SelectedSource {
     const auto at =
         std::ranges::find(implementations_, impl.name, &execution::Implementation::name);
     if (at == implementations_.end() || execution::IdentityOf(*at) != execution::IdentityOf(impl) ||
-        node.key != ir::Fused(ir::FusedKind::kRmsNormPrepareFp8) || node.nsrc != 2 ||
-        inputs.size() != 2)
-      return Reject("rms_norm FP8 prepare declaration or operation differs");
+        node.key != ir::Fused(kind_.op) || node.nsrc != 2 || inputs.size() != 2)
+      return Reject("rms_norm prepare declaration or operation differs");
     const auto params = node.Params<ir::NormPrepareParams>();
     const std::size_t want_out = params.emit_norm ? 2U : 1U;
     if (node.nout != want_out || outputs.size() != want_out)
-      return Reject("rms_norm FP8 prepare output count differs");
+      return Reject("rms_norm prepare output count differs");
     const auto& x = inputs[0];
     const auto& w = inputs[1];
     const auto& p = outputs[0];
     NormGeometry g;
+    g.kind = &kind_;
     g.k = x.desc.ne(0);
     g.rows = x.desc.ne(1);
     g.eps = params.eps;
     if (!(g.eps > 0.0F) || !std::isfinite(g.eps))
-      return Reject("rms_norm FP8 prepare requires positive finite eps");
+      return Reject("rms_norm prepare requires positive finite eps");
     g.emit_norm = params.emit_norm;
-    const std::uint64_t p_bytes = ir::Fp8PreparedBytes(g.k, g.rows);
+    g.norm_bf16 = params.norm_bf16;
+    const std::uint64_t p_bytes = kind_.bytes(g.k, g.rows);
     if (x.desc.format.encoding != format::Encoding::kF32 ||
         x.desc.format.layout != format::Layout::kDense || !x.parts.empty() || !w.parts.empty() ||
         !p.parts.empty() || !x.tensor || !w.tensor || !p.tensor || p_bytes == 0 ||
@@ -340,9 +357,9 @@ class NormSource final : public SelectedSource {
         p.desc.format.encoding != format::Encoding::kU8 ||
         p.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(p.desc) ||
         p.desc.shape().ne != ir::ShapeOf({p_bytes}).ne)
-      return Reject("rms_norm FP8 prepare requires F32 rows, 1D F32 weight and exact payload");
+      return Reject("rms_norm prepare requires F32 rows, 1D F32 weight and exact payload");
     const auto extent = ProductRowsExtent(x.desc.shape().ne, x.desc.nb);
-    if (!extent) return Reject("rms_norm FP8 prepare input pitch differs");
+    if (!extent) return Reject("rms_norm prepare input pitch differs");
     g.x = x.tensor;
     g.w = w.tensor;
     g.prepared = p.tensor;
@@ -361,17 +378,18 @@ class NormSource final : public SelectedSource {
     if (!match_desc(g.x.facts(), x.desc, g.x_ne, g.x_nb) ||
         !match_desc(g.w.facts(), w.desc, g.w_ne, g.w_nb) ||
         !match_desc(g.prepared.facts(), p.desc, g.p_ne, g.p_nb))
-      return Reject("rms_norm FP8 prepare physical descriptor differs");
+      return Reject("rms_norm prepare physical descriptor differs");
     if (g.emit_norm) {
       const auto& n = outputs[1];
-      if (!n.parts.empty() || !n.tensor || n.desc.format.encoding != format::Encoding::kF32 ||
+      const auto want_enc = g.norm_bf16 ? format::Encoding::kBF16 : format::Encoding::kF32;
+      if (!n.parts.empty() || !n.tensor || n.desc.format.encoding != want_enc ||
           n.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(n.desc) ||
           n.desc.shape().ne != x.desc.shape().ne)
-        return Reject("rms_norm FP8 prepare normed output must be contiguous F32 matching x");
+        return Reject("rms_norm prepare normed output must be contiguous matching x and encoding");
       g.normed = n.tensor;
-      g.n_bytes = g.rows * g.k * sizeof(float);
+      g.n_bytes = g.rows * g.k * (g.norm_bf16 ? 2 : 4);
       if (!match_desc(g.normed.facts(), n.desc, g.n_ne, g.n_nb))
-        return Reject("rms_norm FP8 prepare normed physical descriptor differs");
+        return Reject("rms_norm prepare normed physical descriptor differs");
     }
     return std::make_unique<NormCall>(this, g, execution::IdentityOf(impl));
   }
@@ -380,16 +398,27 @@ class NormSource final : public SelectedSource {
       SelectedWorkspace persistent) const override {
     const auto facts = providers::QueryDeviceFacts(device);
     if (!facts || !CompiledFor(facts->architecture / 10) || persistent.bytes)
-      return Reject("rms_norm FP8 prepare device or persistent workspace differs");
+      return Reject("rms_norm prepare device or persistent workspace differs");
     const auto native = execution.Submission(stream);
-    if (!native) return Reject("rms_norm FP8 prepare submission stream unavailable");
+    if (!native) return Reject("rms_norm prepare submission stream unavailable");
     return std::make_unique<Runtime>(this, *native);
   }
 
  private:
+  const NormKind& kind_;
   std::vector<execution::Implementation> implementations_;
   base::Sha256Digest identity_{};
 };
+std::expected<std::shared_ptr<const SelectedSource>, std::string> NormPrepareSource(
+    const NormKind& kind) {
+  std::vector<execution::Implementation> impls;
+  for (const auto& impl : decode::Implementations()) {
+    const auto bound = decode::Bind(impl);
+    if (bound && bound->tmpl == kind.tmpl) impls.push_back(impl);
+  }
+  if (impls.empty()) return std::unexpected("rms_norm prepare implementation missing");
+  return std::make_shared<NormSource>(kind, std::move(impls));
+}
 }  // namespace
 std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp8RowsPrepareSelectedSource() {
   return RowsPrepareSource(kFp8Rows);
@@ -399,12 +428,10 @@ std::expected<std::shared_ptr<const SelectedSource>, std::string> Fp4RowsPrepare
 }
 std::expected<std::shared_ptr<const SelectedSource>, std::string>
 RmsNormFp8PrepareSelectedSource() {
-  std::vector<execution::Implementation> impls;
-  for (const auto& impl : decode::Implementations()) {
-    const auto bound = decode::Bind(impl);
-    if (bound && bound->tmpl == Template::kRmsNormPrepareFp8) impls.push_back(impl);
-  }
-  if (impls.empty()) return std::unexpected("rms_norm fp8 prepare implementation missing");
-  return std::make_shared<NormSource>(std::move(impls));
+  return NormPrepareSource(kNormFp8);
+}
+std::expected<std::shared_ptr<const SelectedSource>, std::string>
+RmsNormFp4PrepareSelectedSource() {
+  return NormPrepareSource(kNormFp4);
 }
 }  // namespace llmp::kernels::decode

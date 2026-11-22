@@ -19,8 +19,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "cute/tensor.hpp"
+#include "cutlass/bfloat16.h"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/epilogue/thread/activation.h"
@@ -43,7 +45,6 @@ using LayoutD = cutlass::layout::RowMajor;
 using Tile = cute::Shape<cute::_128, cute::_128, cute::_256>;
 using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
 constexpr int kAlignAB = 32;  // FP4 elements: 16 bytes
-constexpr int kAlignD = 4;    // F32 elements: 16 bytes
 
 // D = alpha · acc (Plain: ElementC void, the source neither held in shared
 // memory nor read: nvfp4_cutlass.cu's kernel) or D = 1 · C + alpha · acc
@@ -55,15 +56,15 @@ constexpr int kAlignD = 4;    // F32 elements: 16 bytes
 // argument). A float source at beta 0 is not read either, but its epilogue
 // keeps three C stages in shared memory; the plain products take the
 // incumbent's configuration exactly.
-template <class ElementC, class Scheduler>
+template <class ElementC, class Scheduler, class ElementD = float>
 struct Config {
-  using Fusion =
-      cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<cutlass::epilogue::thread::Identity,
-                                                               float, float, float, float, float>;
+  static constexpr int kAlignD = std::is_same_v<ElementD, cutlass::bfloat16_t> ? 8 : 4;
+  using Fusion = cutlass::epilogue::fusion::PerRowLinCombPerRowBiasEltAct<
+      cutlass::epilogue::thread::Identity, ElementD, float, float, float, float>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, Tile, Cluster,
       cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignD,
-      float, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
+      ElementD, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
       Fusion>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassBlockScaledTensorOp, ElementAB, LayoutA, kAlignAB,
@@ -77,8 +78,9 @@ struct Config {
   using ScaleConfig = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
   using ElementSF = typename Kernel::CollectiveMainloop::ElementSF;
 };
-using Plain = Config<void, cutlass::gemm::PersistentScheduler>;
-using Residual = Config<float, void>;
+using Plain = Config<void, cutlass::gemm::PersistentScheduler, float>;
+using PlainBf16 = Config<void, cutlass::gemm::PersistentScheduler, cutlass::bfloat16_t>;
+using Residual = Config<float, void, float>;
 
 // The rows past which the tiles are swizzled in groups along N, so that a
 // wave's tiles share A and B rows in L2 (nvfp4_cutlass.cu's).
@@ -130,7 +132,11 @@ typename C::Op::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
        C::ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, 1)),
        static_cast<const ElementSF*>(g.b_scales),
        C::ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1))},
-      {{}, static_cast<const typename C::Op::ElementC*>(g.c), stride_c, g.d, stride_d}};
+      {{},
+       static_cast<const typename C::Op::ElementC*>(g.c),
+       stride_c,
+       static_cast<typename C::Op::ElementD*>(g.d),
+       stride_d}};
   auto& fusion = arguments.epilogue.thread;
   fusion.alpha_ptr = g.alpha;
   fusion.dAlpha = {bool(1), cute::_0{}, 0};  // a vector over m
@@ -164,27 +170,40 @@ int RunOf(const Gemm& g, const Device& dev, cudaStream_t stream) {
 
 bool Available() { return true; }
 
-std::size_t Workspace(int m, int n, int k, bool residual) {
+std::size_t Workspace(int m, int n, int k, bool residual, bool bf16_out) {
+  if (residual && bf16_out) return 0;
   const Device dev = DeviceOf();
   static const float kAny = 0.0F;
-  const Gemm g{.m = m, .n = n, .k = k, .ldd = n, .c = residual ? &kAny : nullptr, .ldc = n};
-  const std::size_t bytes = residual
-                                ? Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev))
-                                : Plain::Op::get_workspace_size(ArgumentsOf<Plain>(g, dev));
+  const Gemm g{.m = m,
+               .n = n,
+               .k = k,
+               .ldd = n,
+               .c = residual ? &kAny : nullptr,
+               .ldc = n,
+               .bf16_out = bf16_out};
+  const std::size_t bytes =
+      residual   ? Residual::Op::get_workspace_size(ArgumentsOf<Residual>(g, dev))
+      : bf16_out ? PlainBf16::Op::get_workspace_size(ArgumentsOf<PlainBf16>(g, dev))
+                 : Plain::Op::get_workspace_size(ArgumentsOf<Plain>(g, dev));
   return (bytes + 255) / 256 * 256;
 }
 
 int Run(const Gemm& gemm, void* stream) {
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
+  if (gemm.c != nullptr && gemm.bf16_out) return 1;
+  if (gemm.bf16_out && (gemm.n % 8 != 0 || gemm.ldd % 8 != 0)) return 1;
   auto* s = static_cast<cudaStream_t>(stream);
-  return gemm.c != nullptr ? RunOf<Residual>(gemm, dev, s) : RunOf<Plain>(gemm, dev, s);
+  if (gemm.c != nullptr) return RunOf<Residual>(gemm, dev, s);
+  return gemm.bf16_out ? RunOf<PlainBf16>(gemm, dev, s) : RunOf<Plain>(gemm, dev, s);
 }
 
 #else
 
 bool Available() { return false; }
-std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/) { return 0; }
+std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, bool /*bf16_out*/) {
+  return 0;
+}
 int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }
 
 #endif  // defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)

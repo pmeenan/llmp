@@ -54,17 +54,18 @@ struct Gemm {
   const void* b = nullptr;
   const void* b_scales = nullptr;
   const float* alpha = nullptr;
-  float* d = nullptr;
+  void* d = nullptr;
   std::int64_t ldd = 0;
   void* workspace = nullptr;  // Workspace() bytes, or null when that is 0
   const float* c = nullptr;   // the residual added in the epilogue, or none
   std::int64_t ldc = 0;
+  bool bf16_out = false;  // when true, d is BF16 (n % 8 == 0, ldd % 8 == 0, c == nullptr)
 };
 
 bool Available();
 // CUTLASS's workspace for a call of these sizes on the current device (0 or
 // a multiple of 256), with or without the residual operand c.
-std::size_t Workspace(int m, int n, int k, bool residual = false);
+std::size_t Workspace(int m, int n, int k, bool residual = false, bool bf16_out = false);
 // Queues the GEMM on `stream` (a cudaStream_t): 0 on success; > 0 refused
 // with nothing queued (can_implement); < 0 a failure after queueing began.
 int Run(const Gemm& gemm, void* stream);
@@ -105,6 +106,19 @@ int GluQuantize(fp8::GluForm form, float limit, float alpha, const float* gate,
                 std::uint64_t gate_stride, const float* up, std::uint64_t up_stride,
                 std::uint32_t rows, std::uint32_t k, const float* tensor_scale, void* codes,
                 void* scales, float* out, void* stream);
+// Same as GluQuantize over BF16 gate and up (16-byte aligned, strides in BF16 elements).
+int GluQuantizeBf16(fp8::GluForm form, float limit, float alpha, const void* gate,
+                    std::uint64_t gate_stride, const void* up, std::uint64_t up_stride,
+                    std::uint32_t rows, std::uint32_t k, const float* tensor_scale, void* codes,
+                    void* scales, float* out, void* stream);
+// Fused rms_norm(x, eps) * weight into Quantize's NVFP4 codes, scale atoms and
+// row scales (and optional normed output: F32 when norm_bf16 is false, BF16
+// when norm_bf16 is true). Bit-identical to GGML rms_norm_f32 + Quantize for
+// k <= kRmsNormMaxK.
+inline constexpr std::uint32_t kRmsNormMaxK = 16384;
+int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
+                    std::uint32_t rows, std::uint32_t k, void* codes, void* scales, float* out,
+                    void* normed, bool norm_bf16, void* stream);
 // alpha[t] = row_scales[t] · *tensor_scale for t < padded (prepared rows'
 // epilogue scales: the same product Quantize forms).
 int Alpha(const float* row_scales, const float* tensor_scale, std::uint32_t padded, float* alpha,

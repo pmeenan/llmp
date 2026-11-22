@@ -2214,26 +2214,25 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
         if (vector && tokens > 4) continue;
         SCOPED_TRACE(vector ? "vector form" : "tiles");
         y.Fill(0);
-        const decode::GroupedProduct p{
-            .format = experts[0]->format,
-            .experts = table.as<decode::Operand>(),
-            .experts_count = kExperts,
-            .first = kFirst,
-            .outputs = kOutputs,
-            .offsets = d_offsets.as<std::int32_t>(),
-            .pair_rows = d_rows.as<std::int32_t>(),
-            .pair_out = d_out.as<std::int32_t>(),
-            .pairs = pair_rows.size(),
-            .x = x.device->as<float>(),
-            .x_rows = tokens,
-            .x_stride = x.stride,
-            .y = y.as<float>(),
-            .y_rows = y_rows,
-            .y_stride = y_stride,
-            .rows_hint = vector ? tokens : pair_rows.size() / kExperts,
-            .force_vector = vector,
-            .scratch = experts[0]->scratch_ptr(),
-            .scratch_bytes = experts[0]->scratch_bytes};
+        const decode::GroupedProduct p{.format = experts[0]->format,
+                                       .experts = table.as<decode::Operand>(),
+                                       .experts_count = kExperts,
+                                       .first = kFirst,
+                                       .outputs = kOutputs,
+                                       .offsets = d_offsets.as<std::int32_t>(),
+                                       .pair_rows = d_rows.as<std::int32_t>(),
+                                       .pair_out = d_out.as<std::int32_t>(),
+                                       .pairs = pair_rows.size(),
+                                       .x = x.device->as<float>(),
+                                       .x_rows = tokens,
+                                       .x_stride = x.stride,
+                                       .y = y.as<float>(),
+                                       .y_rows = y_rows,
+                                       .y_stride = y_stride,
+                                       .rows_hint = vector ? tokens : pair_rows.size() / kExperts,
+                                       .force_vector = vector,
+                                       .scratch = experts[0]->scratch_ptr(),
+                                       .scratch_bytes = experts[0]->scratch_bytes};
         const auto ran = decode::RunGrouped(p, nullptr);
         ASSERT_TRUE(ran.has_value()) << ran.error();
         const std::vector<float> got = y.Get<float>();
@@ -2269,7 +2268,8 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
                       std::bit_cast<std::uint32_t>(forms[1][i]))
                 << "element " << i;
           for (std::size_t i = 0; i < got.size(); ++i)
-            ASSERT_EQ(std::bit_cast<std::uint32_t>(forms[1][i]), std::bit_cast<std::uint32_t>(got[i]))
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(forms[1][i]),
+                      std::bit_cast<std::uint32_t>(got[i]))
                 << "default form, element " << i;
           // Q35FUSE: the fused grouped GLU over this gate and an up table (the
           // same experts, each slot the next expert's), against the two
@@ -2747,9 +2747,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // One: affine.split's `.rows` form (Q35-C9b admitted it after its quality re-gate).
   // Q35FUSE: the fused grouped GLU, declared for affine split only (+1).
   // FP8-PREFILL: fused rms_norm + FP8 row prepare adds +1 when FP8 is available (6 total).
+  // Q27-NV4-BF16: fused rms_norm + FP4 row prepare adds +1 when FP4 is available (6 total).
   EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 3 + 4 + 8 + 1 - no_mma + grouped_rows +
                                  (decode::fp8::Available() ? 6 : 0) +
-                                 (decode::fp4::Available() ? 5 : 0));
+                                 (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -2775,7 +2776,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                           bound->tmpl == decode::Template::kFp4GluGemm ||
                           bound->tmpl == decode::Template::kFp4GemmAdd ||
                           bound->tmpl == decode::Template::kPreparedFp4Gemm;
-    const bool fp4_form = fp4_gemm || bound->tmpl == decode::Template::kPrepareFp4Rows;
+    const bool fp4_form = fp4_gemm || bound->tmpl == decode::Template::kPrepareFp4Rows ||
+                          bound->tmpl == decode::Template::kRmsNormPrepareFp4;
     if (fp4_form) {
       EXPECT_EQ(bound->gate, DecoderId::kNvfp4Atoms);
       EXPECT_EQ(impl.capability->device.min_arch, 121U);
@@ -2787,10 +2789,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
         EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp4GluMinRows);
       }
     }
-    EXPECT_EQ(impl.capability->expansion,
-              bound->tmpl == decode::Template::kDequantGemm || fp8_gemm
-                  ? execution::Expansion::kTransientWorkspace
-                  : execution::Expansion::kNone);
+    EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm || fp8_gemm
+                                              ? execution::Expansion::kTransientWorkspace
+                                              : execution::Expansion::kNone);
     if (fp8_gemm) {
       EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
       EXPECT_EQ(impl.capability->shape.min_rows,

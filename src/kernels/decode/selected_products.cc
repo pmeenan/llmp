@@ -46,15 +46,16 @@ struct ActivationGeometry {
   TensorRef x{};
   TensorRef y{};
   StorageType x_type = StorageType::kF32;
+  StorageType y_type = StorageType::kF32;
   std::uint64_t k = 0, outputs = 0, rows = 0, batches2 = 1, batches3 = 1;
   std::array<std::int64_t, 4> x_ne{}, y_ne{};
   std::array<std::uint64_t, 4> x_nb{}, y_nb{};
   std::uint64_t x_bytes = 0, y_bytes = 0;
 };
-// An extra F32 activation operand (XM4: a GLU's up, a residual) as
-// lowering saw it.
+// An extra activation operand (XM4: a GLU's up, a residual) as lowering saw it.
 struct ExtraActivation {
   TensorRef ref{};
+  StorageType type = StorageType::kF32;
   std::array<std::int64_t, 4> ne{};
   std::array<std::uint64_t, 4> nb{};
   std::uint64_t bytes = 0;
@@ -107,6 +108,7 @@ bool Matches(const ir::TensorDesc& desc, const TensorFacts& facts) {
 }
 void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y) {
   g.x_type = x.type;
+  g.y_type = y.type;
   g.x_ne = x.ne;
   g.y_ne = y.ne;
   g.x_nb = x.nb;
@@ -123,7 +125,7 @@ void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y)
     for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(x.ne[d]);
     g.x_bytes = ProductRowsExtent(ne, x.nb).value_or(UINT64_MAX);
   }
-  g.y_bytes = sizeof(float);
+  g.y_bytes = y.type == StorageType::kBF16 ? sizeof(std::uint16_t) : sizeof(float);
   for (const auto n : y.ne)
     if (n <= 0 || __builtin_mul_overflow(g.y_bytes, static_cast<std::uint64_t>(n), &g.y_bytes)) {
       g.y_bytes = UINT64_MAX;
@@ -135,10 +137,11 @@ void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y)
 std::optional<std::array<void*, 2>> CurrentActivations(const ActivationGeometry& g) {
   if (!g.x || !g.y) return std::nullopt;
   const auto x = g.x.facts(), y = g.y.facts();
+  const std::uint64_t y_align = g.y_type == StorageType::kBF16 ? 16U : 4U;
   if (!x.current || !y.current || !x.extent || !y.extent || x.type != g.x_type ||
-      y.type != StorageType::kF32 || x.ne != g.x_ne || y.ne != g.y_ne || x.nb != g.x_nb ||
-      y.nb != g.y_nb || *x.extent < g.x_bytes || x.bytes < g.x_bytes || *y.extent < g.y_bytes ||
-      y.bytes < g.y_bytes || AddressOf(x) % 16 != 0 || AddressOf(y) % 4 != 0)
+      y.type != g.y_type || x.ne != g.x_ne || y.ne != g.y_ne || x.nb != g.x_nb || y.nb != g.y_nb ||
+      *x.extent < g.x_bytes || x.bytes < g.x_bytes || *y.extent < g.y_bytes ||
+      y.bytes < g.y_bytes || AddressOf(x) % 16 != 0 || AddressOf(y) % y_align != 0)
     return std::nullopt;
   return std::array{x.data, y.data};
 }
@@ -211,14 +214,14 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.k = g.weight.format.shape.ne[0];
   g.outputs = g.weight.format.shape.ne[1];
 
-  const bool bf16_x = tmpl == Template::kDequantGemm &&
-                      x.desc.format.encoding == format::Encoding::kBF16 &&
-                      !g.weight.format.params.f16_activations &&
-                      DecoderOf(g.weight.format) != DecoderId::kAffinePermuted;
+  const bool bf16_x = ((tmpl == Template::kDequantGemm && !g.weight.format.params.f16_activations &&
+                        DecoderOf(g.weight.format) != DecoderId::kAffinePermuted) ||
+                       tmpl == Template::kFp4GluGemm) &&
+                      x.desc.format.encoding == format::Encoding::kBF16;
   if (bf16_x) {
     if (x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
-        !x.parts.empty() || x.desc.ne(0) != g.k)
-      return Reject("selected dequant GEMM BF16 input x must be contiguous BF16 matching K");
+        !x.parts.empty() || x.desc.ne(0) != g.k || (tmpl == Template::kFp4GluGemm && g.k % 8 != 0))
+      return Reject("selected product BF16 input x must be contiguous BF16 matching K");
   } else if (x.desc.format.encoding != format::Encoding::kF32 ||
              x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) ||
              !x.parts.empty() || x.desc.ne(0) != g.k) {
@@ -240,12 +243,15 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     if (g.rows < 1 || g.rows > kMaxMatrixRows) return Reject("matrix product rows out of range");
   }
 
-  if (y.desc.format.encoding != format::Encoding::kF32 ||
-      y.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(y.desc) ||
-      !y.parts.empty() ||
+  const bool bf16_y = (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
+                       tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
+                      y.desc.format.encoding == format::Encoding::kBF16;
+  if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
+      (bf16_y && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(y.desc) || !y.parts.empty() ||
       y.desc.shape().ne != ir::ShapeOf({g.outputs, g.rows, g.batches2, g.batches3}).ne ||
       ir::Elements(y.desc.shape()) != g.outputs * (total_x_elems / g.k))
-    return Reject("selected product output y must be contiguous F32 matching N and rows");
+    return Reject("selected product output y must be contiguous matching N, rows and encoding");
 
   const auto arithmetic = glu || add ? ir::ProductArithmetic::kImplementation
                                      : node.Params<ir::ProductParams>().arithmetic;
@@ -271,7 +277,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   if (!g.x || !g.y) return Reject("selected product activation physical geometry differs");
   const auto xf = g.x.facts(), yf = g.y.facts();
   const StorageType want_x_type = bf16_x ? StorageType::kBF16 : StorageType::kF32;
-  if (xf.type != want_x_type || (bf16_x && !xf.contiguous) || yf.type != StorageType::kF32 ||
+  const StorageType want_y_type = bf16_y ? StorageType::kBF16 : StorageType::kF32;
+  if (xf.type != want_x_type || (bf16_x && !xf.contiguous) || yf.type != want_y_type ||
       !yf.contiguous || static_cast<std::uint64_t>(xf.elements) != total_x_elems ||
       static_cast<std::uint64_t>(yf.elements) != g.outputs * (total_x_elems / g.k))
     return Reject("selected product activation physical geometry differs");
@@ -284,35 +291,45 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   if (glu || add) {
     if (g.batches2 != 1 || g.batches3 != 1)
       return Reject("selected FP8 GEMM fusions take one batch of rows");
-    // An F32 operand of the descriptor `like`'s shape, rows of whole float4s.
-    const auto extra = [&](const SelectedOperand& o, const ir::TensorDesc& like,
+    // An F32 (or BF16 for FP4 GLU) operand of `like`'s shape.
+    const auto extra = [&](const SelectedOperand& o, const ir::TensorDesc& like, bool allow_bf16,
                            ExtraActivation& out) -> std::expected<void, Failure> {
-      if (o.desc.format.encoding != format::Encoding::kF32 ||
+      const bool is_bf16 = allow_bf16 && o.desc.format.encoding == format::Encoding::kBF16;
+      if ((!is_bf16 && o.desc.format.encoding != format::Encoding::kF32) ||
           o.desc.format.layout != format::Layout::kDense || !o.parts.empty() || !o.tensor ||
-          o.desc.shape().ne != like.shape().ne || !InputRows(o.desc))
-        return Reject("selected FP8 GEMM operand must be F32 rows of its partner's shape");
+          o.desc.shape().ne != like.shape().ne ||
+          (is_bf16 ? !ir::IsContiguous(o.desc) : !InputRows(o.desc)))
+        return Reject("selected GEMM operand must match its partner's shape and encoding");
       out.ref = o.tensor;
+      out.type = is_bf16 ? StorageType::kBF16 : StorageType::kF32;
       const auto f = out.ref.facts();
-      if (f.type != StorageType::kF32 || !Matches(o.desc, f))
-        return Reject("selected FP8 GEMM operand physical geometry differs");
+      if (f.type != out.type || !Matches(o.desc, f))
+        return Reject("selected GEMM operand physical geometry differs");
       out.ne = f.ne;
       out.nb = f.nb;
-      std::array<std::uint64_t, 4> ne{};
-      for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(f.ne[d]);
-      out.bytes = ProductRowsExtent(ne, f.nb).value_or(UINT64_MAX);
+      if (is_bf16) {
+        out.bytes = ir::Elements(o.desc.shape()) * sizeof(std::uint16_t);
+      } else {
+        std::array<std::uint64_t, 4> ne{};
+        for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(f.ne[d]);
+        out.bytes = ProductRowsExtent(ne, f.nb).value_or(UINT64_MAX);
+      }
       return {};
     };
     if (glu) {
       g.glu = node.Params<ir::GluParams>();
-      const auto max_kind = tmpl == Template::kFp8GluGemm ? ir::GluKind::kSigmoidMul
-                                                          : ir::GluKind::kSwiGluOai;
+      const auto max_kind =
+          tmpl == Template::kFp8GluGemm ? ir::GluKind::kSigmoidMul : ir::GluKind::kSwiGluOai;
       if (g.glu.swapped ||
           static_cast<std::uint8_t>(g.glu.kind) > static_cast<std::uint8_t>(max_kind))
         return Reject("selected FP8 GLU GEMM requires a GLU of two sources");
-      if (auto ok = extra(inputs[2], x.desc, g.up); !ok) return std::unexpected(ok.error());
+      if (auto ok = extra(inputs[2], x.desc, bf16_x, g.up); !ok) return std::unexpected(ok.error());
+      if ((g.up.type == StorageType::kBF16) != bf16_x)
+        return Reject("selected FP4 GLU GEMM gate and up encodings must match");
     }
     if (add || inputs.size() == 4) {
-      if (auto ok = extra(inputs.back(), y.desc, g.c); !ok) return std::unexpected(ok.error());
+      if (auto ok = extra(inputs.back(), y.desc, false, g.c); !ok)
+        return std::unexpected(ok.error());
       if (g.c.nb[0] != sizeof(float) || g.c.nb[1] % 16 != 0)
         return Reject("selected FP8 GEMM residual rows must be packed float4s");
     }
@@ -446,17 +463,17 @@ std::expected<void, Failure> CurrentPrepared(const SingleGeometry& g) {
 
 // XM4's extra operands' addresses (null where absent), when their
 // descriptors are current and still those lowering saw.
-std::optional<std::array<const float*, 2>> CurrentExtras(const SingleGeometry& g) {
-  std::array<const float*, 2> out{};
+std::optional<std::array<const void*, 2>> CurrentExtras(const SingleGeometry& g) {
+  std::array<const void*, 2> out{};
   const std::array<const ExtraActivation*, 2> extras{&g.up, &g.c};
   for (std::size_t i = 0; i < 2; ++i) {
     const ExtraActivation& e = *extras[i];
     if (!e.ref) continue;
     const auto f = e.ref.facts();
-    if (!f.current || !f.extent || f.type != StorageType::kF32 || f.ne != e.ne || f.nb != e.nb ||
+    if (!f.current || !f.extent || f.type != e.type || f.ne != e.ne || f.nb != e.nb ||
         f.bytes < e.bytes || *f.extent < e.bytes || AddressOf(f) % 16 != 0)
       return std::nullopt;
-    out[i] = static_cast<const float*>(f.data);
+    out[i] = f.data;
   }
   return out;
 }
@@ -502,6 +519,7 @@ class BoundCall final : public BoundSelectedCall {
           const auto offset = (b3 * g.batches2 + b2) * g.rows;
           const auto range = g.weight.Range(MatrixAt(g.weight, b2, b3, g.batches2, g.batches3));
           const bool bf16_x = g.x_type == StorageType::kBF16;
+          const bool bf16_y = g.y_type == StorageType::kBF16;
           const std::byte* x_ptr =
               static_cast<const std::byte*>(x_data) + b2 * g.x_nb[2] + b3 * g.x_nb[3];
           Product p{
@@ -512,18 +530,24 @@ class BoundCall final : public BoundSelectedCall {
               .x = bf16_x ? nullptr : reinterpret_cast<const float*>(x_ptr),
               .rows = g.rows,
               .x_stride = bf16_x ? g.k : (g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float)),
-              .y = static_cast<float*>(y_data) + offset * g.outputs,
+              .y = bf16_y ? nullptr : static_cast<float*>(y_data) + offset * g.outputs,
               .y_stride = g.outputs,
           };
           if (bf16_x) p.x_bf16 = x_ptr;
+          if (bf16_y) p.y_bf16 = static_cast<std::byte*>(y_data) + offset * g.outputs * 2;
           p.scratch = reinterpret_cast<void*>(workspace_.base);  // act-order gathers (D-133)
           p.scratch_bytes = workspace_.bytes;
           p.vector_path = vector_path_;
           // XM4's one batch (ShapeSingle): the GLU's up and the residual.
-          p.up = (*extras)[0];
-          p.up_stride = g.up.ref ? (g.rows == 1 ? g.k : g.up.nb[1] / sizeof(float)) : 0;
+          if (g.up.ref && g.up.type == StorageType::kBF16) {
+            p.up_bf16 = (*extras)[0];
+            p.up_stride = g.k;
+          } else {
+            p.up = static_cast<const float*>((*extras)[0]);
+            p.up_stride = g.up.ref ? (g.rows == 1 ? g.k : g.up.nb[1] / sizeof(float)) : 0;
+          }
           p.glu = g.glu;
-          p.c = (*extras)[1];
+          p.c = static_cast<const float*>((*extras)[1]);
           p.c_stride = g.c.ref ? g.c.nb[1] / sizeof(float) : 0;
           if (g.tmpl == Template::kPreparedFp8Gemm) {  // XM1: one batch (ShapeSingle)
             const auto* payload = static_cast<const std::byte*>(g.prepared.facts().data);
@@ -637,12 +661,13 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp8Template(g->tmpl))
       return Fp8GemmScratch(g->k, g->outputs, g->rows, static_cast<bool>(g->c.ref),
                             g->tmpl == Template::kPreparedFp8Gemm,
-                            Fp8TensorScaled(g->weight.stored_format));
+                            Fp8TensorScaled(g->weight.stored_format),
+                            g->y_type == StorageType::kBF16);
     // NV4P's NVFP4 GEMM: the quantized rows and their alphas (prepared rows:
     // the alphas), then CUTLASS's workspace.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && Fp4Template(g->tmpl))
       return Fp4GemmScratch(g->k, g->outputs, g->rows, static_cast<bool>(g->c.ref),
-                            g->tmpl == Template::kPreparedFp4Gemm);
+                            g->tmpl == Template::kPreparedFp4Gemm, g->y_type == StorageType::kBF16);
     // Affine decode products: an act-order weight's input gathered by the
     // order (D-133), then the tensor-core form's prepared input (F11-2d),
     // reused by every batch in turn on the call's stream.

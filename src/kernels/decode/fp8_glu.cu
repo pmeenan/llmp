@@ -11,6 +11,7 @@
 // one GGML's GLU stores. The quantization is fp8_gemm.cu's QuantizeKernel,
 // its IEEE divisions written as __fdiv_rn so that fast math keeps them.
 
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -235,12 +236,12 @@ __device__ float RowScale(const float* __restrict__ x, std::uint32_t n, float ep
                     : __fmaf_rn(tmp, inverse, eps));
 }
 
-template <bool kEmitNorm>
+template <int kEmitMode>
 __global__ void __launch_bounds__(kNormThreads)
     RmsNormQuantizeKernel(const float* __restrict__ x, std::uint64_t x_stride,
                           const float* __restrict__ weight, float eps, std::uint32_t rows,
                           std::uint32_t groups, std::uint8_t* __restrict__ codes,
-                          float* __restrict__ scales, float* __restrict__ normed, NormOrder order) {
+                          float* __restrict__ scales, void* __restrict__ normed, NormOrder order) {
   __shared__ float shared[32];
   const std::uint64_t row = blockIdx.x;
   if (row >= rows) return;
@@ -256,8 +257,15 @@ __global__ void __launch_bounds__(kNormThreads)
     const float4 vw = *reinterpret_cast<const float4*>(weight + col);
     const float4 v = make_float4(scale * vx.x * vw.x, scale * vx.y * vw.y, scale * vx.z * vw.z,
                                  scale * vx.w * vw.w);
-    if constexpr (kEmitNorm) {
-      *reinterpret_cast<float4*>(normed + row_off + col) = v;
+    if constexpr (kEmitMode == 1) {
+      *reinterpret_cast<float4*>(static_cast<float*>(normed) + row_off + col) = v;
+    } else if constexpr (kEmitMode == 2) {
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+      const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+      auto* dst =
+          reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(normed) + row_off + col);
+      dst[0] = b0;
+      dst[1] = b1;
     }
     float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
@@ -277,21 +285,25 @@ __global__ void __launch_bounds__(kNormThreads)
 }  // namespace
 
 int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
-                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, float* normed,
-                    void* stream) {
+                    std::uint32_t rows, std::uint32_t k, void* codes, float* scales, void* normed,
+                    bool norm_bf16, void* stream) {
   if (rows == 0 || k == 0 || k % kGroup != 0 || rows > 0x7FFFFFFFU)
     return static_cast<int>(cudaErrorInvalidValue);
   const std::uint32_t groups = k / kGroup;
   const NormOrder order = NormOrderOf(k);
   auto* s = static_cast<cudaStream_t>(stream);
-  if (normed != nullptr) {
-    RmsNormQuantizeKernel<true><<<rows, kNormThreads, 0, s>>>(
-        x, x_stride, weight, eps, rows, groups, static_cast<std::uint8_t*>(codes), scales, normed,
-        order);
+  if (normed == nullptr) {
+    RmsNormQuantizeKernel<0><<<rows, kNormThreads, 0, s>>>(x, x_stride, weight, eps, rows, groups,
+                                                           static_cast<std::uint8_t*>(codes),
+                                                           scales, nullptr, order);
+  } else if (norm_bf16) {
+    RmsNormQuantizeKernel<2><<<rows, kNormThreads, 0, s>>>(x, x_stride, weight, eps, rows, groups,
+                                                           static_cast<std::uint8_t*>(codes),
+                                                           scales, normed, order);
   } else {
-    RmsNormQuantizeKernel<false><<<rows, kNormThreads, 0, s>>>(
-        x, x_stride, weight, eps, rows, groups, static_cast<std::uint8_t*>(codes), scales, nullptr,
-        order);
+    RmsNormQuantizeKernel<1><<<rows, kNormThreads, 0, s>>>(x, x_stride, weight, eps, rows, groups,
+                                                           static_cast<std::uint8_t*>(codes),
+                                                           scales, normed, order);
   }
   return static_cast<int>(cudaPeekAtLastError());
 }

@@ -144,10 +144,12 @@ struct Product {
   // them instead of quantizing x (no `up`), x only checked.
   const void* prepared_codes = nullptr;
   const float* prepared_scales = nullptr;
-  // RunDequantGemm only (Q35-MLX-PF2): x's rows already rounded to BF16
-  // (contiguous [k, rows], 16-byte aligned; bf16_inputs); skips
-  // ConvertInputKernel and needs no input scratch.
+  // RunDequantGemm (Q35-MLX-PF2) / RunFp4Gemm GLU (Q27-NV4-BF16): x's rows in
+  // BF16 (16-byte aligned). For RunFp4Gemm GLU, up_bf16 holds up in BF16.
+  // For RunFp4Gemm / RunFp8Gemm plain/prepared, y_bf16 holds BF16 output.
   const void* x_bf16 = nullptr;
+  const void* up_bf16 = nullptr;
+  void* y_bf16 = nullptr;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -230,7 +232,7 @@ inline constexpr std::uint32_t kFp8FusedMinRows = 1024;
 // `tensor_scaled` (NV4P, Fp8TensorScaled): the weight's scale grid too.
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                              bool residual = false, bool prepared = false,
-                             bool tensor_scaled = false);
+                             bool tensor_scaled = false, bool bf16_out = false);
 // NV4P: an fp8_scaled weight of one block a projection (ModelOpt's FP8: one
 // scale a matrix), which the GEMM reads as a 128 x 128 grid of that scale.
 bool Fp8TensorScaled(const format::TensorFormat& format);
@@ -248,11 +250,13 @@ Status RunFp8Gemm(const Product& product, Stream stream);
 Status RunFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
                      void* payload, std::uint64_t payload_bytes, Stream stream);
 // Fused rms_norm(x, eps) * weight + RunFp8Prepare into `payload` (and, when
-// `normed` is non-null, contiguous F32 [k, rows] normed output). Bit-identical
-// to GGML rms_norm_f32 + RunFp8Prepare.
+// `normed` is non-null, contiguous [k, rows] normed output in BF16 when
+// `norm_bf16` is true, else F32). Bit-identical to GGML rms_norm_f32 +
+// RunFp8Prepare (+ ToBf16).
 Status RunRmsNormFp8Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
                             const float* weight, float eps, std::uint64_t k, void* payload,
-                            std::uint64_t payload_bytes, float* normed, Stream stream);
+                            std::uint64_t payload_bytes, void* normed, bool norm_bf16,
+                            Stream stream);
 
 // Prefill-sized NVFP4 products of a weight whose checkpoint declares FP4
 // activations (format::EncodingParams::fp4_inputs with its tensor scale, in
@@ -291,7 +295,7 @@ inline constexpr std::uint32_t kFp4AddMinRows = 512;
 // not declared.
 inline constexpr std::uint32_t kFp4GluMinRows = 4;
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
-                             bool residual = false, bool prepared = false);
+                             bool residual = false, bool prepared = false, bool bf16_out = false);
 // Whether a product of this weight, slice and output fits the GEMM.
 bool Fp4GemmFits(const format::TensorFormat& format, std::uint64_t first, std::uint64_t outputs);
 Status RunFp4Gemm(const Product& product, Stream stream);
@@ -302,6 +306,14 @@ Status RunFp4Gemm(const Product& product, Stream stream);
 // 16-byte aligned, apart from x.
 Status RunFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride, std::uint64_t k,
                      void* payload, std::uint64_t payload_bytes, Stream stream);
+// Fused rms_norm(x, eps) * weight + RunFp4Prepare into `payload` (and, when
+// `normed` is non-null, contiguous [k, rows] normed output in BF16 when
+// `norm_bf16` is true, else F32). Bit-identical to GGML rms_norm_f32 +
+// RunFp4Prepare (+ ToBf16).
+Status RunRmsNormFp4Prepare(const float* x, std::uint64_t rows, std::uint64_t x_stride,
+                            const float* weight, float eps, std::uint64_t k, void* payload,
+                            std::uint64_t payload_bytes, void* normed, bool norm_bf16,
+                            Stream stream);
 
 // out[t, j] = glu(gate[t, j], up[t, j]) of the two products' rows
 // gate_first + j and up_first + j (one weight may be both, as a stacked

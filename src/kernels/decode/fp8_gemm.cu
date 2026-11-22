@@ -21,8 +21,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "cute/tensor.hpp"
+#include "cutlass/bfloat16.h"
 #include "cutlass/cutlass.h"
 #include "cutlass/detail/blockwise_scale_layout.hpp"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -114,7 +116,6 @@ using LayoutA = cutlass::layout::RowMajor;
 using LayoutB = cutlass::layout::ColumnMajor;
 using LayoutD = cutlass::layout::RowMajor;
 constexpr int kAlignAB = 16;
-constexpr int kAlignD = 4;
 using ScaleConfig = cutlass::detail::Sm120BlockwiseScaleConfig<1, 128, 128, cute::UMMA::Major::MN,
                                                                cute::UMMA::Major::K>;
 using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA());
@@ -123,14 +124,15 @@ using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
 // ElementC void: D = acc. ElementC float (XM4's residual): D = acc + C,
 // LinearCombination's alpha · acc + beta · C at alpha = beta = 1, one F32
 // rounding (1 · acc and 1 · C are exact), as the product then the add.
-template <class Tile, class Schedule, class ElementC = void>
+template <class Tile, class Schedule, class ElementC = void, class ElementD = float>
 struct Config {
+  static constexpr int kAlignD = std::is_same_v<ElementD, cutlass::bfloat16_t> ? 8 : 4;
   using Cluster = Shape<_1, _1, _1>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, Tile, Cluster,
       cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElementC, LayoutD, kAlignD,
-      float, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
-      cutlass::epilogue::fusion::LinearCombination<float, float, ElementC, float>>::CollectiveOp;
+      ElementD, LayoutD, kAlignD, cutlass::epilogue::collective::EpilogueScheduleAuto,
+      cutlass::epilogue::fusion::LinearCombination<ElementD, float, ElementC, float>>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, ElementAB,
       cute::tuple<LayoutA, LayoutSFA>, kAlignAB, ElementAB, cute::tuple<LayoutB, LayoutSFB>,
@@ -145,6 +147,11 @@ struct Config {
 using Wide = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto>;
 using Narrow =
     Config<Shape<_64, _128, _128>, cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120>;
+using WideBf16 = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto,
+                        void, cutlass::bfloat16_t>;
+using NarrowBf16 =
+    Config<Shape<_64, _128, _128>, cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120,
+           void, cutlass::bfloat16_t>;
 using WideC = Config<Shape<_128, _128, _128>, cutlass::gemm::collective::KernelScheduleAuto, float>;
 using NarrowC = Config<Shape<_64, _128, _128>,
                        cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120, float>;
@@ -218,8 +225,11 @@ typename C::Gemm::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
   mainloop.layout_SFB = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(g.m, g.n, g.k, 1));
   auto stride_c = cutlass::make_cute_packed_stride(typename Kernel::StrideC{}, {g.m, g.n, 1});
   cute::get<0>(stride_c) = g.ldc;
-  typename Kernel::EpilogueArguments epilogue{
-      {1.0F, g.c != nullptr ? 1.0F : 0.0F}, g.c, stride_c, g.d, stride_d};
+  typename Kernel::EpilogueArguments epilogue{{1.0F, g.c != nullptr ? 1.0F : 0.0F},
+                                              g.c,
+                                              stride_c,
+                                              static_cast<typename G::ElementD*>(g.d),
+                                              stride_d};
   typename G::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm, {g.m, g.n, g.k, 1}, mainloop, epilogue};
   arguments.hw_info.device_id = dev.id;
@@ -272,7 +282,8 @@ bool WideOf(const Gemm& g, const Device& dev) {
 
 int TileRows(int m, int n, int /*k*/) { return TileRowsOf(m, n, DeviceOf()); }
 
-std::size_t Workspace(int m, int n, int k, bool residual, int tile_m) {
+std::size_t Workspace(int m, int n, int k, bool residual, int tile_m, bool bf16_out) {
+  if (residual && bf16_out) return 0;
   const Device dev = DeviceOf();
   static const float kAny = 0.0F;
   const Gemm g{.m = m,
@@ -281,17 +292,21 @@ std::size_t Workspace(int m, int n, int k, bool residual, int tile_m) {
                .ldd = n,
                .c = residual ? &kAny : nullptr,
                .ldc = n,
-               .tile_m = tile_m};
+               .tile_m = tile_m,
+               .bf16_out = bf16_out};
   const bool wide = WideOf(g, dev);
-  const std::size_t bytes = residual
-                                ? (wide ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
-                                : (wide ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));
+  const std::size_t bytes =
+      residual   ? (wide ? WorkspaceOf<WideC>(g, dev) : WorkspaceOf<NarrowC>(g, dev))
+      : bf16_out ? (wide ? WorkspaceOf<WideBf16>(g, dev) : WorkspaceOf<NarrowBf16>(g, dev))
+                 : (wide ? WorkspaceOf<Wide>(g, dev) : WorkspaceOf<Narrow>(g, dev));
   return (bytes + 255) / 256 * 256;
 }
 
 int Run(const Gemm& gemm, void* stream) {
   const Device dev = DeviceOf();
   if (dev.sms <= 0) return 1;
+  if (gemm.c != nullptr && gemm.bf16_out) return 1;
+  if (gemm.bf16_out && (gemm.n % 8 != 0 || gemm.ldd % 8 != 0)) return 1;
   if ((gemm.tile_m != 0 && gemm.tile_m != 64 && gemm.tile_m != 128) ||
       (gemm.swizzle != 0 && gemm.swizzle != 1 && gemm.swizzle != 2 && gemm.swizzle != 4 &&
        gemm.swizzle != 8))
@@ -299,6 +314,7 @@ int Run(const Gemm& gemm, void* stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   const bool wide = WideOf(gemm, dev);
   if (gemm.c != nullptr) return wide ? RunOf<WideC>(gemm, dev, s) : RunOf<NarrowC>(gemm, dev, s);
+  if (gemm.bf16_out) return wide ? RunOf<WideBf16>(gemm, dev, s) : RunOf<NarrowBf16>(gemm, dev, s);
   return wide ? RunOf<Wide>(gemm, dev, s) : RunOf<Narrow>(gemm, dev, s);
 }
 
@@ -306,7 +322,8 @@ int Run(const Gemm& gemm, void* stream) {
 
 bool Available() { return false; }
 int TileRows(int /*m*/, int /*n*/, int /*k*/) { return 0; }
-std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, int /*tile_m*/) {
+std::size_t Workspace(int /*m*/, int /*n*/, int /*k*/, bool /*residual*/, int /*tile_m*/,
+                      bool /*bf16_out*/) {
   return 0;
 }
 int Run(const Gemm& /*gemm*/, void* /*stream*/) { return 1; }

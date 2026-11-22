@@ -14,6 +14,7 @@
 // sources twice (the row's max, then its blocks), as the separate GLU and
 // quantization would read the GLU's output.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -49,19 +50,16 @@ __device__ __forceinline__ std::uint8_t F32ToUe4m3(float x) {
 }
 
 // quantize.cu's nvfp4_native_scale_error: the squared error of a block
-// quantized at `scale`.
-__device__ __forceinline__ float ScaleError(const float vals[kSub], const float inv_col_scale,
+// quantized at `scale` over pre-scaled values `sv[k] = vals[k] * inv_col_scale`
+// and `av[k] = fabsf(sv[k])` (hoisted out of the 5-point loop; bit-identical).
+__device__ __forceinline__ float ScaleError(const float sv[kSub], const float av[kSub],
                                             const float inv_scale, const float scale) {
   const float scale_dequant = 2.0f * scale;
   float err = 0.0f;
 #pragma unroll
   for (int k = 0; k < kSub; k += 4) {
-    const float v0 = vals[k + 0] * inv_col_scale;
-    const float v1 = vals[k + 1] * inv_col_scale;
-    const float v2 = vals[k + 2] * inv_col_scale;
-    const float v3 = vals[k + 3] * inv_col_scale;
-    const __nv_fp4x4_e2m1 q(
-        make_float4(v0 * inv_scale, v1 * inv_scale, v2 * inv_scale, v3 * inv_scale));
+    const __nv_fp4x4_e2m1 q(make_float4(sv[k + 0] * inv_scale, sv[k + 1] * inv_scale,
+                                        sv[k + 2] * inv_scale, sv[k + 3] * inv_scale));
     const __nv_fp4x4_storage_t q_storage = q.__x;
     const auto q_lo = static_cast<__nv_fp4x2_storage_t>(q_storage);
     const auto q_hi = static_cast<__nv_fp4x2_storage_t>(q_storage >> 8U);
@@ -69,10 +67,10 @@ __device__ __forceinline__ float ScaleError(const float vals[kSub], const float 
     const __half2_raw hraw2_hi = __nv_cvt_fp4x2_to_halfraw2(q_hi, __NV_E2M1);
     const float2 dq_lo = __half22float2(static_cast<__half2>(hraw2_lo));
     const float2 dq_hi = __half22float2(static_cast<__half2>(hraw2_hi));
-    const float err0 = fabsf(v0) - fabsf(dq_lo.x) * scale_dequant;
-    const float err1 = fabsf(v1) - fabsf(dq_lo.y) * scale_dequant;
-    const float err2 = fabsf(v2) - fabsf(dq_hi.x) * scale_dequant;
-    const float err3 = fabsf(v3) - fabsf(dq_hi.y) * scale_dequant;
+    const float err0 = av[k + 0] - fabsf(dq_lo.x) * scale_dequant;
+    const float err1 = av[k + 1] - fabsf(dq_lo.y) * scale_dequant;
+    const float err2 = av[k + 2] - fabsf(dq_hi.x) * scale_dequant;
+    const float err3 = av[k + 3] - fabsf(dq_hi.y) * scale_dequant;
     err = fmaf(err0, err0, err);
     err = fmaf(err1, err1, err);
     err = fmaf(err2, err2, err);
@@ -86,16 +84,20 @@ __device__ __forceinline__ float ScaleError(const float vals[kSub], const float 
 // inverse scale.
 __device__ __forceinline__ std::uint8_t QuantizeBlock(const float vals[kSub], float inv_col_scale,
                                                       uint2& codes) {
+  float sv[kSub];
+  float av[kSub];
   float amax_sub = 0.0f;
 #pragma unroll
   for (int k = 0; k < kSub; ++k) {
-    amax_sub = fmaxf(amax_sub, fabsf(vals[k] * inv_col_scale));
+    sv[k] = vals[k] * inv_col_scale;
+    av[k] = fabsf(sv[k]);
+    amax_sub = fmaxf(amax_sub, av[k]);
   }
   constexpr int kOffsets[5] = {0, -1, 1, -2, 2};
   const int first = static_cast<int>(F32ToUe4m3(amax_sub / 6.0f));
   auto code = static_cast<std::uint8_t>(first);
   float scale = Ue4m3ToF32(code);
-  float best = ScaleError(vals, inv_col_scale, scale > 0.0f ? 0.5f / scale : 0.0f, scale);
+  float best = ScaleError(sv, av, scale > 0.0f ? 0.5f / scale : 0.0f, scale);
 #pragma unroll
   for (int i = 1; i < 5; ++i) {
     const int test = first + kOffsets[i];
@@ -103,8 +105,7 @@ __device__ __forceinline__ std::uint8_t QuantizeBlock(const float vals[kSub], fl
       continue;
     }
     const float test_scale = Ue4m3ToF32(static_cast<std::uint8_t>(test));
-    const float err =
-        ScaleError(vals, inv_col_scale, test_scale > 0.0f ? 0.5f / test_scale : 0.0f, test_scale);
+    const float err = ScaleError(sv, av, test_scale > 0.0f ? 0.5f / test_scale : 0.0f, test_scale);
     if (err < best) {
       best = err;
       code = static_cast<std::uint8_t>(test);
@@ -233,6 +234,179 @@ struct Gated {
 #endif
   }
 };
+
+template <fp8::GluForm F>
+struct GatedBf16 {
+  const __nv_bfloat16* gate;
+  std::uint64_t gate_stride;
+  const __nv_bfloat16* up;
+  std::uint64_t up_stride;
+  float limit;
+  float alpha;
+#if defined(LLMP_FP4_DEVICE)
+  __device__ __forceinline__ float One(float g, float u) const {
+    if constexpr (F == fp8::GluForm::kSwiGlu) {
+      return SiluSingle(g) * u;
+    } else if constexpr (F == fp8::GluForm::kGeGluTanh) {
+      return GeluSingle(g) * u;
+    } else if constexpr (F == fp8::GluForm::kGeGluErf) {
+      return GeluErf(g) * u;
+    } else if constexpr (F == fp8::GluForm::kSwiGluClamp) {
+      return SwigluClampSingle(g, u, limit);
+    } else {
+      return SwigluOaiSingle(g, u, alpha, limit);
+    }
+  }
+#endif
+  __device__ __forceinline__ float Value(int t, int i) const {
+#if defined(LLMP_FP4_DEVICE)
+    return One(__bfloat162float(gate[(static_cast<std::int64_t>(t) * gate_stride) + i]),
+               __bfloat162float(up[(static_cast<std::int64_t>(t) * up_stride) + i]));
+#else
+    return 0.0f;
+#endif
+  }
+  __device__ __forceinline__ float4 Load(int t, int i) const {
+#if defined(LLMP_FP4_DEVICE)
+    const auto* gp = reinterpret_cast<const __nv_bfloat162*>(
+        gate + (static_cast<std::int64_t>(t) * gate_stride) + i);
+    const auto* up_p = reinterpret_cast<const __nv_bfloat162*>(
+        up + (static_cast<std::int64_t>(t) * up_stride) + i);
+    const float2 g0 = __bfloat1622float2(gp[0]);
+    const float2 g1 = __bfloat1622float2(gp[1]);
+    const float2 u0 = __bfloat1622float2(up_p[0]);
+    const float2 u1 = __bfloat1622float2(up_p[1]);
+    return make_float4(One(g0.x, u0.x), One(g0.y, u0.y), One(g1.x, u1.x), One(g1.y, u1.y));
+#else
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
+  }
+};
+
+// GGML's rms_norm_f32 reduction order (identical to fp8_glu.cu NormOrderOf).
+constexpr int kNormThreads = 1024;
+struct NormOrder {
+  int block = 0;
+  int vpt = 0;
+  bool vec = false;
+};
+__host__ __device__ constexpr NormOrder NormOrderOf(std::uint32_t n) {
+  const std::uint32_t n4 = n / 4U;
+  if (n4 <= 32U) return {32, 1, true};
+  if (n4 <= 128U) return {128, 1, true};
+  if (n4 <= 256U) return {256, 1, true};
+  if (n4 <= 512U) return {512, 1, true};
+  if (n4 <= 1024U) return {1024, 1, true};
+  if (n4 <= 4096U) return {1024, 4, true};
+  return {1024, 1, false};
+}
+#if defined(LLMP_FP4_DEVICE)
+__device__ __forceinline__ float NormWarpSum(float x) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xFFFFFFFFU, x, o);
+  return x;
+}
+__device__ float NormRowScale(const float* __restrict__ x, std::uint32_t n, float eps,
+                              float* shared, NormOrder order) {
+  const int tid = static_cast<int>(threadIdx.x);
+  float tmp = 0.0f;
+  if (tid < order.block) {
+    if (order.vec) {
+      const auto* x4 = reinterpret_cast<const float4*>(x);
+      const std::uint32_t n4 = n / 4U;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const std::uint32_t i = static_cast<std::uint32_t>(tid + k * order.block);
+        if (k < order.vpt && i < n4) {
+          const float4 v = x4[i];
+          tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+      }
+    } else {
+      for (std::uint32_t col = static_cast<std::uint32_t>(tid); col < n;
+           col += static_cast<std::uint32_t>(order.block)) {
+        const float xi = x[col];
+        tmp += xi * xi;
+      }
+    }
+  }
+  tmp = NormWarpSum(tmp);
+  if (tid % 32 == 0) shared[tid / 32] = tmp;
+  __syncthreads();
+  tmp = NormWarpSum(shared[tid % 32]);
+  __syncthreads();
+  const float inverse = 1.0f / static_cast<float>(n);
+  return rsqrtf(order.vec && order.vpt == 1 ? __fadd_rn(__fmul_rn(tmp, inverse), eps)
+                                            : __fmaf_rn(tmp, inverse, eps));
+}
+#endif
+
+// Fused rms_norm(x, eps) * weight + NVFP4 quantization for k <= 16384
+// (nblocks <= 1024, so each active thread holds its single 16-value block in
+// registers across the row-amax reduction). Bit-identical to GGML
+// rms_norm_f32 + QuantizeRowsKernel (+ ToBf16).
+template <int kEmitMode>
+__global__ void __launch_bounds__(kNormThreads)
+    RmsNormQuantizeFp4Kernel(const float* __restrict__ x, std::uint64_t x_stride,
+                             const float* __restrict__ weight, float eps, int rows,
+                             std::uint8_t* __restrict__ codes, std::uint8_t* __restrict__ scales,
+                             float* __restrict__ out, void* __restrict__ normed, int k,
+                             NormOrder order) {
+#if defined(LLMP_FP4_DEVICE)
+  __shared__ float shared[32];
+  const int t = static_cast<int>(blockIdx.x);
+  const int nblocks = k / kSub;
+  const auto blocks = static_cast<std::uint64_t>(nblocks);
+  if (t >= rows) {
+    if (threadIdx.x == 0) out[t] = 0.0f;
+    for (int b = static_cast<int>(threadIdx.x); b < nblocks; b += blockDim.x) {
+      scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] = 0;
+    }
+    return;
+  }
+  const float* xr = x + (static_cast<std::int64_t>(t) * x_stride);
+  const float norm_scale = NormRowScale(xr, static_cast<std::uint32_t>(k), eps, shared, order);
+  const int b = static_cast<int>(threadIdx.x);
+  float vals[kSub];
+  float amax = 0.0f;
+  if (b < nblocks) {
+    const std::uint64_t row_off = static_cast<std::uint64_t>(t) * k;
+#pragma unroll
+    for (int i = 0; i < kSub; i += 4) {
+      const int col = (b * kSub) + i;
+      const float4 vx = *reinterpret_cast<const float4*>(xr + col);
+      const float4 vw = *reinterpret_cast<const float4*>(weight + col);
+      const float4 v = make_float4(norm_scale * vx.x * vw.x, norm_scale * vx.y * vw.y,
+                                   norm_scale * vx.z * vw.z, norm_scale * vx.w * vw.w);
+      vals[i] = v.x;
+      vals[i + 1] = v.y;
+      vals[i + 2] = v.z;
+      vals[i + 3] = v.w;
+      if constexpr (kEmitMode == 1) {
+        *reinterpret_cast<float4*>(static_cast<float*>(normed) + row_off + col) = v;
+      } else if constexpr (kEmitMode == 2) {
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+        auto* dst =
+            reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(normed) + row_off + col);
+        dst[0] = b0;
+        dst[1] = b1;
+      }
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+  }
+  const float row_scale = RowScale(amax, shared);
+  const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  if (threadIdx.x == 0) out[t] = row_scale;
+  if (b < nblocks) {
+    uint2 c;
+    const std::uint8_t scale = QuantizeBlock(vals, inv, c);
+    *reinterpret_cast<uint2*>(codes + (static_cast<std::int64_t>(t) * (k / 2)) + (b * 8)) = c;
+    scales[AtomOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b), blocks)] =
+        scale;
+  }
+#endif
+}
 
 // QuantizeDenseRows: one row a block (PaddedRows(rows) blocks), the row's
 // scale, then each 16 values quantized once into codes and atoms; out[t]
@@ -404,6 +578,15 @@ int LaunchGlu(float limit, float alpha, const float* gate, std::uint64_t gate_st
                 codes, scales, out, stream);
 }
 
+template <fp8::GluForm F>
+int LaunchGluBf16(float limit, float alpha, const void* gate, std::uint64_t gate_stride,
+                  const void* up, std::uint64_t up_stride, std::uint32_t rows, std::uint32_t k,
+                  const float* tensor_scale, void* codes, void* scales, float* out, void* stream) {
+  return Launch(GatedBf16<F>{static_cast<const __nv_bfloat16*>(gate), gate_stride,
+                             static_cast<const __nv_bfloat16*>(up), up_stride, limit, alpha},
+                rows, k, tensor_scale, codes, scales, out, stream);
+}
+
 }  // namespace
 
 int Quantize(const float* x, std::uint32_t rows, std::uint64_t x_stride, std::uint32_t k,
@@ -438,6 +621,61 @@ int GluQuantize(fp8::GluForm form, float limit, float alpha, const float* gate,
       break;
   }
   return static_cast<int>(cudaErrorInvalidValue);
+}
+
+int GluQuantizeBf16(fp8::GluForm form, float limit, float alpha, const void* gate,
+                    std::uint64_t gate_stride, const void* up, std::uint64_t up_stride,
+                    std::uint32_t rows, std::uint32_t k, const float* tensor_scale, void* codes,
+                    void* scales, float* out, void* stream) {
+  if (!Fits(rows, k)) return static_cast<int>(cudaErrorInvalidValue);
+  switch (form) {
+    case fp8::GluForm::kSwiGlu:
+      return LaunchGluBf16<fp8::GluForm::kSwiGlu>(limit, alpha, gate, gate_stride, up, up_stride,
+                                                  rows, k, tensor_scale, codes, scales, out,
+                                                  stream);
+    case fp8::GluForm::kGeGluErf:
+      return LaunchGluBf16<fp8::GluForm::kGeGluErf>(limit, alpha, gate, gate_stride, up, up_stride,
+                                                    rows, k, tensor_scale, codes, scales, out,
+                                                    stream);
+    case fp8::GluForm::kGeGluTanh:
+      return LaunchGluBf16<fp8::GluForm::kGeGluTanh>(limit, alpha, gate, gate_stride, up, up_stride,
+                                                     rows, k, tensor_scale, codes, scales, out,
+                                                     stream);
+    case fp8::GluForm::kSwiGluClamp:
+      return LaunchGluBf16<fp8::GluForm::kSwiGluClamp>(limit, alpha, gate, gate_stride, up,
+                                                       up_stride, rows, k, tensor_scale, codes,
+                                                       scales, out, stream);
+    case fp8::GluForm::kSwiGluOai:
+      return LaunchGluBf16<fp8::GluForm::kSwiGluOai>(limit, alpha, gate, gate_stride, up, up_stride,
+                                                     rows, k, tensor_scale, codes, scales, out,
+                                                     stream);
+    default:
+      break;
+  }
+  return static_cast<int>(cudaErrorInvalidValue);
+}
+
+int RmsNormQuantize(const float* x, std::uint64_t x_stride, const float* weight, float eps,
+                    std::uint32_t rows, std::uint32_t k, void* codes, void* scales, float* out,
+                    void* normed, bool norm_bf16, void* stream) {
+  if (!Fits(rows, k) || k > kRmsNormMaxK) return static_cast<int>(cudaErrorInvalidValue);
+  const NormOrder order = NormOrderOf(k);
+  const auto grid = static_cast<unsigned>(PaddedRows(rows));
+  auto* s = static_cast<cudaStream_t>(stream);
+  if (normed == nullptr) {
+    RmsNormQuantizeFp4Kernel<0><<<grid, kNormThreads, 0, s>>>(
+        x, x_stride, weight, eps, static_cast<int>(rows), static_cast<std::uint8_t*>(codes),
+        static_cast<std::uint8_t*>(scales), out, nullptr, static_cast<int>(k), order);
+  } else if (norm_bf16) {
+    RmsNormQuantizeFp4Kernel<2><<<grid, kNormThreads, 0, s>>>(
+        x, x_stride, weight, eps, static_cast<int>(rows), static_cast<std::uint8_t*>(codes),
+        static_cast<std::uint8_t*>(scales), out, normed, static_cast<int>(k), order);
+  } else {
+    RmsNormQuantizeFp4Kernel<1><<<grid, kNormThreads, 0, s>>>(
+        x, x_stride, weight, eps, static_cast<int>(rows), static_cast<std::uint8_t*>(codes),
+        static_cast<std::uint8_t*>(scales), out, normed, static_cast<int>(k), order);
+  }
+  return static_cast<int>(cudaPeekAtLastError());
 }
 
 int Alpha(const float* row_scales, const float* tensor_scale, std::uint32_t padded, float* alpha,

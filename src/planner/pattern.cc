@@ -1674,15 +1674,37 @@ void SharedRowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   c.Set(product.out[0], c.builder().FusedBytes(K.prepared, source, product.params, {})[0]);
 }
 
-// rms_norm_prepare_fp8 (round 3): fuse fused.rms_norm_mul(x, w) +
-// fused.prepare_fp8_rows(y) into one launch. When y has no reader besides
-// prepare_fp8_rows and prepared_fp8_product (and is not a graph output, and x
-// stays unwritten until the last product), elide y and point the products'
-// raw-x dependency at x; otherwise emit both payload and normed F32 rows.
-std::optional<Match> RmsNormPrepareFp8Match(const MatchContext& c, NodeId anchor) {
+// rms_norm_prepare_fp8 / rms_norm_prepare_fp4 (round 3): fuse
+// fused.rms_norm_mul(x, w) + fused.prepare_fp{8,4}_rows(y) into one launch.
+// When y has no reader besides prepare and prepared products (and is not a
+// graph output, and x stays unwritten until the last product), elide y and
+// point the products' raw-x dependency at x. When the only other reader is a
+// single Convert(y -> BF16) (and x stays unwritten until the last product),
+// fold that Convert into the second output as BF16 (emit_norm=true,
+// norm_bf16=true). Otherwise emit both payload and normed F32 rows.
+struct RmsNormPrepareKind {
+  FusedKind prepare;
+  FusedKind prepared;
+  FusedKind fused;
+  std::uint64_t (*bytes)(std::uint64_t, std::uint64_t);
+};
+constexpr RmsNormPrepareKind kNormPrepFp8{FusedKind::kPrepareFp8Rows,
+                                          FusedKind::kPreparedFp8Product,
+                                          FusedKind::kRmsNormPrepareFp8, &Fp8RowsBytes};
+constexpr RmsNormPrepareKind kNormPrepFp4{FusedKind::kPrepareFp4Rows,
+                                          FusedKind::kPreparedFp4Product,
+                                          FusedKind::kRmsNormPrepareFp4, &Fp4RowsBytes};
+
+struct RmsNormPrepareDetail final : MatchDetail {
+  NodeId norm_id{};
+  NodeId prep_id{};
+  NodeId bf16_conv_id{};
+};
+
+template <const RmsNormPrepareKind& K>
+std::optional<Match> RmsNormPrepareMatch(const MatchContext& c, NodeId anchor) {
   const auto& prep = c.node(anchor);
-  if (prep.key != ir::Fused(FusedKind::kPrepareFp8Rows) || c.taken(anchor) || prep.nsrc != 1)
-    return std::nullopt;
+  if (prep.key != ir::Fused(K.prepare) || c.taken(anchor) || prep.nsrc != 1) return std::nullopt;
   const TensorId y = prep.src[0];
   const NodeId norm_id = c.graph().producer(y);
   if (!norm_id.valid() || c.taken(norm_id)) return std::nullopt;
@@ -1694,7 +1716,7 @@ std::optional<Match> RmsNormPrepareFp8Match(const MatchContext& c, NodeId anchor
   const auto& xd = c.tensor(x);
   const auto& wd = c.tensor(w);
   if (xd.format.encoding != format::Encoding::kF32 || xd.format.layout != format::Layout::kDense ||
-      xd.ne(2) != 1 || xd.ne(3) != 1 || ir::Fp8PreparedBytes(xd.ne(0), xd.ne(1)) == 0 ||
+      xd.ne(2) != 1 || xd.ne(3) != 1 || K.bytes(xd.ne(0), xd.ne(1)) == 0 ||
       wd.format.encoding != format::Encoding::kF32 || wd.format.layout != format::Layout::kDense ||
       !ir::IsContiguous(wd) || wd.shape().ne != ir::ShapeOf({xd.ne(0)}).ne)
     return std::nullopt;
@@ -1709,53 +1731,305 @@ std::optional<Match> RmsNormPrepareFp8Match(const MatchContext& c, NodeId anchor
   const TensorId payload = prep.out[0];
   bool emit_norm = c.external(y);
   NodeId last_reader = anchor;
+  NodeId sole_bf16_conv{};
+  bool other_non_conv = false;
   for (const auto reader : c.readers(y)) {
     if (reader > last_reader) last_reader = reader;
     if (reader == anchor) continue;
     const auto& reader_node = c.node(reader);
-    if (reader_node.key != ir::Fused(FusedKind::kPreparedFp8Product) || reader_node.nsrc != 3 ||
-        reader_node.src[1] != y || reader_node.src[2] != payload) {
-      emit_norm = true;
+    if (reader_node.key == ir::Fused(K.prepared) && reader_node.nsrc == 3 &&
+        reader_node.src[1] == y && reader_node.src[2] == payload)
+      continue;
+    emit_norm = true;
+    if (!c.external(y) && !sole_bf16_conv.valid() && !c.taken(reader) &&
+        reader_node.key == Prim(Op::kConvert) && reader_node.nsrc == 1 && reader_node.nout == 1 &&
+        c.tensor(reader_node.out[0]).format.encoding == format::Encoding::kBF16 &&
+        c.tensor(reader_node.out[0]).format.layout == format::Layout::kDense &&
+        ir::IsContiguous(c.tensor(reader_node.out[0])) &&
+        c.tensor(reader_node.out[0]).shape().ne == xd.shape().ne) {
+      sole_bf16_conv = reader;
+    } else {
+      other_non_conv = true;
     }
   }
-  if (!emit_norm) {
-    for (std::uint32_t i = norm_id.v + 1; i < last_reader.v; ++i) {
-      bool x_written = false;
-      ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
-        if (root == c.graph().root(x)) x_written = true;
-      });
-      if (x_written) {
-        emit_norm = true;
-        break;
-      }
-    }
+  bool x_written = false;
+  for (std::uint32_t i = norm_id.v + 1; i < last_reader.v; ++i) {
+    ir::ForEachWrite(c.graph(), c.node(NodeId{i}), [&](TensorId root) {
+      if (root == c.graph().root(x)) x_written = true;
+    });
+    if (x_written) break;
   }
-  const ir::NormPrepareParams params{.eps = norm.Params<ir::NormParams>().eps,
-                                     .emit_norm = emit_norm};
+  if (!emit_norm && x_written) emit_norm = true;
+  bool norm_bf16 = false;
+  if (emit_norm && sole_bf16_conv.valid() && !other_non_conv && !x_written) {
+    // Verify no write clash on x or w before sole_bf16_conv (the norm runs at norm_id).
+    norm_bf16 = true;
+  }
+  const ir::NormPrepareParams params{
+      .eps = norm.Params<ir::NormParams>().eps, .emit_norm = emit_norm, .norm_bf16 = norm_bf16};
+  ir::TensorDesc norm_out = c.tensor(y);
+  if (norm_bf16) {
+    norm_out.format.encoding = format::Encoding::kBF16;
+    norm_out.nb = ir::NaturalStrides(norm_out.format);
+  }
   const std::array<const ir::TensorDesc*, 2> src{&xd, &wd};
-  const std::array<const ir::TensorDesc*, 2> out2{&c.tensor(payload), &c.tensor(y)};
+  const std::array<const ir::TensorDesc*, 2> out2{&c.tensor(payload), &norm_out};
   const auto out = std::span(out2).first(emit_norm ? 2U : 1U);
-  if (!c.view().NextCandidate(ir::Fused(FusedKind::kRmsNormPrepareFp8), src, out,
-                              ir::ToBytes(params), std::nullopt))
+  if (!c.view().NextCandidate(ir::Fused(K.fused), src, out, ir::ToBytes(params), std::nullopt))
     return std::nullopt;
+  auto detail = std::make_shared<RmsNormPrepareDetail>();
+  detail->norm_id = norm_id;
+  detail->prep_id = anchor;
+  if (norm_bf16) detail->bf16_conv_id = sole_bf16_conv;
   Match m;
   m.nodes = {norm_id, anchor};
+  if (norm_bf16) {
+    m.nodes.push_back(sole_bf16_conv);
+    std::ranges::sort(m.nodes);
+    if (!KeepsOrder(c, m)) {
+      // Fall back to keeping sole_bf16_conv separate.
+      const ir::NormPrepareParams f32_params{
+          .eps = norm.Params<ir::NormParams>().eps, .emit_norm = true, .norm_bf16 = false};
+      const std::array<const ir::TensorDesc*, 2> f32_out{&c.tensor(payload), &c.tensor(y)};
+      if (!c.view().NextCandidate(ir::Fused(K.fused), src, f32_out, ir::ToBytes(f32_params),
+                                  std::nullopt))
+        return std::nullopt;
+      detail->bf16_conv_id = {};
+      m.nodes = {norm_id, anchor};
+      m.sources = {x, w};
+      m.params = ir::ToBytes(f32_params);
+      m.detail = std::move(detail);
+      return m;
+    }
+  }
   m.sources = {x, w};
   m.params = ir::ToBytes(params);
+  m.detail = std::move(detail);
   return m;
 }
 
-void RmsNormPrepareFp8Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
+template <const RmsNormPrepareKind& K>
+void RmsNormPrepareRewrite(RewriteContext& c, const Match& m, std::size_t index) {
   if (index != 0) return;
-  const auto& norm = c.original().node(m.nodes[0]);
-  const auto& prep = c.original().node(m.nodes[1]);
+  const auto& detail = static_cast<const RmsNormPrepareDetail&>(*m.detail);
+  const auto& norm = c.original().node(detail.norm_id);
+  const auto& prep = c.original().node(detail.prep_id);
   ContextOf(c, norm);
   ir::NormPrepareParams params{};
   std::memcpy(&params, m.params.data(), sizeof(params));
   const std::array source{c.Map(m.sources[0]), c.Map(m.sources[1])};
-  const auto outs = c.builder().FusedBytes(FusedKind::kRmsNormPrepareFp8, source, m.params, {});
+  const auto outs = c.builder().FusedBytes(K.fused, source, m.params, {});
   c.Set(prep.out[0], outs[0]);
-  c.Set(norm.out[0], params.emit_norm ? outs[1] : c.Map(m.sources[0]));
+  if (params.emit_norm && params.norm_bf16) {
+    const auto& conv = c.original().node(detail.bf16_conv_id);
+    c.Set(conv.out[0], outs[1]);
+    c.Set(norm.out[0], c.Map(m.sources[0]));
+  } else {
+    c.Set(norm.out[0], params.emit_norm ? outs[1] : c.Map(m.sources[0]));
+  }
+}
+
+// bf16_glu_inputs (round 3): when a fused.glu_mul_mat's gate and up are F32
+// dense outputs of products (MatMul or prepared_fp4_product) read only by it,
+// and both producers accept BF16 output while glu_mul_mat accepts BF16 gate
+// and up, record gate and up in BF16 (halving MLP intermediate traffic).
+struct Bf16GluInputsDetail final : MatchDetail {
+  NodeId gate_id{};
+  NodeId up_id{};
+  NodeId anchor{};
+};
+
+std::optional<Match> Bf16GluInputsMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& glu_mm = c.node(anchor);
+  if (glu_mm.key != ir::Fused(FusedKind::kGluMatMul) || c.taken(anchor) ||
+      (glu_mm.nsrc != 3 && glu_mm.nsrc != 4))
+    return std::nullopt;
+  const TensorId gate = glu_mm.src[1];
+  const TensorId up = glu_mm.src[2];
+  if (!gate.valid() || !up.valid() || gate == up || c.external(gate) || c.external(up) ||
+      c.OnlyReader(gate) != anchor || c.OnlyReader(up) != anchor)
+    return std::nullopt;
+  const auto& gd = c.tensor(gate);
+  const auto& ud = c.tensor(up);
+  if (gd.format.encoding != format::Encoding::kF32 ||
+      ud.format.encoding != format::Encoding::kF32 || gd.format.layout != format::Layout::kDense ||
+      ud.format.layout != format::Layout::kDense || !ir::IsContiguous(gd) ||
+      !ir::IsContiguous(ud) || gd.ne(0) % 8 != 0 || gd.shape().ne != ud.shape().ne)
+    return std::nullopt;
+  const NodeId gate_id = c.graph().producer(gate);
+  const NodeId up_id = c.graph().producer(up);
+  if (!gate_id.valid() || !up_id.valid() || gate_id == up_id || c.taken(gate_id) || c.taken(up_id))
+    return std::nullopt;
+  const auto is_prod = [](const ir::Node& n, TensorId out) {
+    return (n.key == Prim(Op::kMatMul) || n.key == ir::Fused(FusedKind::kPreparedFp4Product)) &&
+           n.nout == 1 && n.out[0] == out;
+  };
+  const ir::Node& gn = c.node(gate_id);
+  const ir::Node& un = c.node(up_id);
+  if (!is_prod(gn, gate) || !is_prod(un, up)) return std::nullopt;
+  const auto as_bf16 = [](const ir::TensorDesc& d) {
+    ir::TensorDesc r = d;
+    r.format.encoding = format::Encoding::kBF16;
+    r.nb = ir::NaturalStrides(r.format);
+    r.view_of = {};
+    r.view_offset = 0;
+    return r;
+  };
+  const ir::TensorDesc g_bf16 = as_bf16(gd);
+  const ir::TensorDesc u_bf16 = as_bf16(ud);
+  const auto prod_ok = [&](const ir::Node& n, const ir::TensorDesc& out_bf16) {
+    std::array<const ir::TensorDesc*, ir::kMaxSources> src{};
+    for (std::size_t i = 0; i < n.nsrc; ++i) src[i] = &c.tensor(n.src[i]);
+    const std::array<const ir::TensorDesc*, 1> out{&out_bf16};
+    return HasCandidateNoAllocation(c, n.key, std::span(src).first(n.nsrc), out, n.params);
+  };
+  if (!prod_ok(gn, g_bf16) || !prod_ok(un, u_bf16)) return std::nullopt;
+  std::array<const ir::TensorDesc*, 4> gsrc{};
+  gsrc[0] = &c.tensor(glu_mm.src[0]);
+  gsrc[1] = &g_bf16;
+  gsrc[2] = &u_bf16;
+  if (glu_mm.nsrc == 4) gsrc[3] = &c.tensor(glu_mm.src[3]);
+  const std::array<const ir::TensorDesc*, 1> gout{&c.tensor(glu_mm.out[0])};
+  if (!HasCandidateNoAllocation(c, glu_mm.key, std::span(gsrc).first(glu_mm.nsrc), gout,
+                                glu_mm.params))
+    return std::nullopt;
+  auto detail = std::make_shared<Bf16GluInputsDetail>();
+  detail->gate_id = gate_id;
+  detail->up_id = up_id;
+  detail->anchor = anchor;
+  Match m;
+  m.nodes = {gate_id, up_id, anchor};
+  std::ranges::sort(m.nodes);
+  m.numerical_sites = {gate_id, up_id};
+  m.detail = std::move(detail);
+  if (!KeepsOrder(c, m)) return std::nullopt;
+  return m;
+}
+
+void Bf16GluInputsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& detail = static_cast<const Bf16GluInputsDetail&>(*m.detail);
+  const NodeId id = m.nodes.at(index);
+  const ir::Node& n = c.original().node(id);
+  ContextOf(c, n);
+  std::array<TensorId, ir::kMaxSources> src{};
+  for (std::size_t i = 0; i < n.nsrc; ++i) src[i] = c.Map(n.src[i]);
+  if (id == detail.gate_id || id == detail.up_id) {
+    ir::TensorDesc out = c.original().tensor(n.out[0]);
+    out.format.encoding = format::Encoding::kBF16;
+    out.nb = ir::NaturalStrides(out.format);
+    const std::array<ir::TensorDesc, 1> req{out};
+    c.Set(n.out[0], c.builder().Emit(n.key, n.params, std::span(src).first(n.nsrc), req)[0]);
+  } else {
+    c.Set(n.out[0], c.builder().FusedBytes(FusedKind::kGluMatMul, std::span(src).first(n.nsrc),
+                                           n.params, {})[0]);
+  }
+}
+
+// bf16_fp8_rows (round 3): a declared-FP8 product (prepared_fp8_product or
+// MatMul) whose F32 output is read only by GDN conv/history or norm_gate's
+// gate (through reshapes/views) records its output in BF16 directly.
+struct Bf16Fp8RowsDetail final : MatchDetail {
+  NodeId anchor{};
+  std::vector<NodeId> shaped;
+};
+
+std::optional<Match> Bf16Fp8RowsMatch(const MatchContext& c, NodeId anchor) {
+  const ir::Node& p = c.node(anchor);
+  if ((p.key != ir::Fused(FusedKind::kPreparedFp8Product) && p.key != Prim(Op::kMatMul)) ||
+      c.taken(anchor) || p.nout != 1)
+    return std::nullopt;
+  const ir::TensorDesc& pd = c.tensor(p.out[0]);
+  if (pd.format.encoding != format::Encoding::kF32 || pd.format.layout != format::Layout::kDense ||
+      !ir::IsContiguous(pd) || pd.ne(0) % 8 != 0)
+    return std::nullopt;
+  const auto& wd = c.tensor(p.src[0]);
+  if (wd.format.encoding != format::Encoding::kFp8Scaled || !wd.format.params.fp8_inputs)
+    return std::nullopt;
+  std::vector<TensorId> frontier;
+  std::vector<NodeId> shaped;
+  frontier.push_back(p.out[0]);
+  bool any = false;
+  while (!frontier.empty()) {
+    const TensorId t = frontier.back();
+    frontier.pop_back();
+    if (c.external(t)) return std::nullopt;
+    for (const NodeId r : c.readers(t)) {
+      const ir::Node& q = c.node(r);
+      auto only_slots = [&](auto... allowed) {
+        bool hit = false;
+        for (std::size_t i = 0; i < q.nsrc; ++i) {
+          if (q.src[i] != t) continue;
+          if (((i != static_cast<std::size_t>(allowed)) && ...)) return false;
+          hit = true;
+        }
+        return hit;
+      };
+      if (q.key == Prim(Op::kReshape) || q.key == Prim(Op::kView)) {
+        if (c.taken(r)) return std::nullopt;
+        shaped.push_back(r);
+        frontier.push_back(q.out[0]);
+      } else if (((q.key == ir::Fused(FusedKind::kGdnConv) ||
+                   q.key == ir::Fused(FusedKind::kGdnHistory)) &&
+                  only_slots(0)) ||
+                 (q.key == ir::Fused(FusedKind::kNormGate) && only_slots(2)) ||
+                 (q.key == ir::Fused(FusedKind::kGdnChunk) &&
+                  (q.nsrc >= 7 ? only_slots(0, 6) : only_slots(0)))) {
+        any = true;
+      } else {
+        return std::nullopt;
+      }
+    }
+  }
+  if (!any) return std::nullopt;
+  ir::TensorDesc out = pd;
+  out.format.encoding = format::Encoding::kBF16;
+  out.nb = ir::NaturalStrides(out.format);
+  std::array<const ir::TensorDesc*, ir::kMaxSources> src{};
+  for (std::size_t i = 0; i < p.nsrc; ++i) src[i] = &c.tensor(p.src[i]);
+  const std::array<const ir::TensorDesc*, 1> o{&out};
+  if (!HasCandidateNoAllocation(c, p.key, std::span(src).first(p.nsrc), o, p.params))
+    return std::nullopt;
+  std::ranges::sort(shaped);
+  auto detail = std::make_shared<Bf16Fp8RowsDetail>();
+  detail->anchor = anchor;
+  detail->shaped = shaped;
+  Match m;
+  m.nodes.push_back(anchor);
+  m.nodes.insert(m.nodes.end(), shaped.begin(), shaped.end());
+  std::ranges::sort(m.nodes);
+  m.detail = std::move(detail);
+  if (!KeepsOrder(c, m)) return std::nullopt;
+  return m;
+}
+
+void Bf16Fp8RowsRewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& detail = static_cast<const Bf16Fp8RowsDetail&>(*m.detail);
+  const NodeId id = m.nodes.at(index);
+  const ir::Node& q = c.original().node(id);
+  ContextOf(c, q);
+  ir::Builder& bl = c.builder();
+  if (id == detail.anchor) {
+    std::array<TensorId, ir::kMaxSources> src{};
+    for (std::size_t i = 0; i < q.nsrc; ++i) src[i] = c.Map(q.src[i]);
+    ir::TensorDesc out = c.original().tensor(q.out[0]);
+    out.format.encoding = format::Encoding::kBF16;
+    out.nb = ir::NaturalStrides(out.format);
+    const std::array<ir::TensorDesc, 1> req{out};
+    c.Set(q.out[0], bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
+    return;
+  }
+  const ir::TensorDesc& qd = c.original().tensor(q.out[0]);
+  const TensorId src = c.Map(q.src[0]);
+  if (q.key == Prim(Op::kReshape)) {
+    c.Set(q.out[0], bl.Reshape(src, qd.shape()));
+    return;
+  }
+  const ir::TensorDesc& sd = c.original().tensor(q.src[0]);
+  const std::uint64_t base = sd.is_view() ? sd.view_offset : 0;
+  std::array<std::uint64_t, 4> nb{};
+  for (std::size_t d = 0; d < 4; ++d) nb.at(d) = qd.nb.at(d) / 2;
+  const std::uint64_t offset = (qd.view_offset - base) / 2;
+  c.Set(q.out[0], bl.View(src, qd.shape(), nb, offset));
 }
 
 // bf16_branch (round 1): the product of a BF16 weight whose result only a
@@ -3037,6 +3311,7 @@ constexpr std::array kQuantProductAnchors = {Op::kMatMul, Op::kMatMulId, Op::kFu
 constexpr std::array kAttentionAnchors = {Op::kAttention};
 constexpr std::array kFusedAnchors = {Op::kFused};
 constexpr std::array kProductAnchors = {Op::kMatMul};
+constexpr std::array kProductAndFusedAnchors = {Op::kMatMul, Op::kFused};
 constexpr std::array kRopeAnchors = {Op::kRope};
 constexpr std::array kPoolAnchors = {Op::kPool};
 constexpr std::array kSelectedMaskAnchors = {Op::kSelectedMask};
@@ -3298,9 +3573,32 @@ constexpr std::array kPatterns = {
     Pattern{.name = "rms_norm_prepare_fp8",
             .result = ir::Fused(FusedKind::kRmsNormPrepareFp8),
             .anchors = kFusedAnchors,
-            .match = &RmsNormPrepareFp8Match,
+            .match = &RmsNormPrepareMatch<kNormPrepFp8>,
             .own_checks = true,
-            .rewrite = &RmsNormPrepareFp8Rewrite,
+            .rewrite = &RmsNormPrepareRewrite<kNormPrepFp8>,
+            .round = 3},
+    Pattern{.name = "rms_norm_prepare_fp4",
+            .result = ir::Fused(FusedKind::kRmsNormPrepareFp4),
+            .anchors = kFusedAnchors,
+            .match = &RmsNormPrepareMatch<kNormPrepFp4>,
+            .own_checks = true,
+            .rewrite = &RmsNormPrepareRewrite<kNormPrepFp4>,
+            .round = 3},
+    Pattern{.name = "bf16_glu_inputs",
+            .result = ir::Fused(FusedKind::kGluMatMul),
+            .anchors = kFusedAnchors,
+            .match = &Bf16GluInputsMatch,
+            .own_checks = true,
+            .rewrite = &Bf16GluInputsRewrite,
+            .numerical_change = NumericalChange::kBf16ProductInputAndResult,
+            .round = 3},
+    Pattern{.name = "bf16_fp8_rows",
+            .result = ir::Fused(FusedKind::kPreparedFp8Product),
+            .anchors = kProductAndFusedAnchors,
+            .match = &Bf16Fp8RowsMatch,
+            .own_checks = true,
+            .rewrite = &Bf16Fp8RowsRewrite,
+            .numerical_change = NumericalChange::kBf16ProductInputAndResult,
             .round = 3},
     Pattern{.name = "block32_i16_product",
             .result = ir::Primitive(Op::kMatMul),
@@ -3755,6 +4053,8 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
                                  .candidate = !grant.has_value()};
             const bool product = recipient.key == ir::Primitive(Op::kMatMul) ||
                                  recipient.key == ir::Primitive(Op::kMatMulId) ||
+                                 recipient.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+                                 recipient.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
                                  SelectionView::NumericalOperands(recipient) == 2;
             proof.observed.active_stage = view.policy().active_stage;
             if (product) {

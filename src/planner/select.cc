@@ -383,6 +383,7 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
                                           .n = (s0->ne(0) / 32) * ir::kI16PreparedBlockBytes};
       case FusedKind::kPrepareFp8Rows:
       case FusedKind::kRmsNormPrepareFp8:
+      case FusedKind::kRmsNormPrepareFp4:
         return s0 == nullptr ? QueryShape{}
                              : QueryShape{.rows = s0->ne(1),
                                           .k = s0->ne(0),
@@ -824,7 +825,10 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     return std::nullopt;
   QueryShape shape = Shape(graph, node, node.key);
   auto anchor = node.key;
-  if (node.key == ir::Fused(FusedKind::kPreparedI16Product)) anchor = ir::Primitive(Op::kMatMul);
+  if (node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
+      node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+      node.key == ir::Fused(FusedKind::kPreparedFp8Product))
+    anchor = ir::Primitive(Op::kMatMul);
   if (NumericalOperands(node) == 2) {
     // The fused output has no independent authority for its second product.
     // Project each product's actual K/N from that operand, with the shared
@@ -835,6 +839,8 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     shape.n = weight.ne(1);
   }
   const bool product_node = node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
+                            node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
+                            node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
                             node.key == ir::Primitive(Op::kMatMul) ||
                             node.key == ir::Primitive(Op::kMatMulId) ||
                             NumericalOperands(node) == 2;

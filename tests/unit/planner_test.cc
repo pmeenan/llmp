@@ -395,6 +395,9 @@ constexpr MutationExempt kMutationExempt[] = {
     {"shared_fp8_inputs", kElidesNothing},
     {"shared_fp4_inputs", kElidesNothing},
     {"rms_norm_prepare_fp8", kNotWired},
+    {"rms_norm_prepare_fp4", kNotWired},
+    {"bf16_glu_inputs", kElidesNothing},
+    {"bf16_fp8_rows", kElidesNothing},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"bf16_moe_down", kElidesNothing},
@@ -7372,6 +7375,31 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
     EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.rms_norm_mul"), 0);
     EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.prepared"), 2);
     EXPECT_EQ(std::ranges::count(Names(two_out, norm_reg), "t.product"), 1);
+    // When the only non-FP8 reader is Convert(y -> BF16), fold it into norm_bf16.
+    const auto bf16_reg = Registry(
+        {Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+         Fake("t.prepare", prepare), Fake("t.prepared", prepared),
+         Fake("t.rms_norm_mul", Any(ir::Fused(FusedKind::kRmsNormMul))),
+         Fake("t.norm_prep", norm_prep), Fake("t.convert", Any(ir::Primitive(Op::kConvert)))});
+    {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto x = b.Input(F32({256, 64}));
+      const auto nw = b.Input(F32({256}));
+      const auto y = b.Mul(b.RmsNorm(x, 1e-6f), nw);
+      format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                             .layout = Layout::kSplit,
+                             .stacked = 1,
+                             .shape = ir::ShapeOf({256, 128})};
+      f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+      f.params.fp8_inputs = true;
+      b.Output(b.MatMul(b.Weight(f, W(0)), y));
+      b.Output(b.MatMul(b.Weight(f, W(1)), y));
+      b.Output(b.Convert(y, Encoding::kBF16));
+      const auto folded = PlanOf(Finish(b), bf16_reg, policy);
+      EXPECT_EQ(std::ranges::count(Names(folded, bf16_reg), "t.norm_prep"), 1);
+      EXPECT_EQ(std::ranges::count(Names(folded, bf16_reg), "t.convert"), 0);
+    }
   }
   // glu_product also matches Mul(up, Unary(gate, kSigmoid)) [+ residual].
   {
@@ -7397,6 +7425,48 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
     EXPECT_EQ(std::ranges::count(Names(sig_plan, sig_reg), "t.glu_mm"), 1);
     EXPECT_EQ(std::ranges::count(Names(sig_plan, sig_reg), "t.unary"), 0);
     EXPECT_EQ(std::ranges::count(Names(sig_plan, sig_reg), "t.mul"), 0);
+  }
+  // Round-3 bf16_fp8_rows: requires kBf16ProductInputAndResult authority and
+  // only accepts permitted BF16 consumer slots (src[0] of kGdnHistory/kGdnConv).
+  {
+    const auto gdn_reg =
+        Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+                  Fake("t.hist", Any(ir::Fused(FusedKind::kGdnHistory)))});
+    const auto make_gdn = [&](bool wrong_slot) {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto x = b.Input(F32({256, 64}));
+      format::TensorFormat f{.encoding = Encoding::kFp8Scaled,
+                             .layout = Layout::kSplit,
+                             .stacked = 1,
+                             .shape = ir::ShapeOf({256, 128})};
+      f.params = format::EncodingParams{.block_rows = 128, .block_cols = 128};
+      f.params.fp8_inputs = true;
+      const auto p = b.MatMul(b.Weight(f, W(0)), x);
+      const ir::GdnHistoryParams hp{.taps = 3};
+      if (wrong_slot) {
+        const auto rows = b.Input(F32({128, 2}));
+        const auto h = b.Fused(FusedKind::kGdnHistory,
+                               std::array{rows, b.View(p, ir::ShapeOf({128, 3}),
+                                                       ir::NaturalStrides(F32({128, 3})), 0)},
+                               hp);
+        b.Output(h[0]);
+      } else {
+        const auto h = b.Fused(FusedKind::kGdnHistory, std::array{p, ir::TensorId{}}, hp);
+        b.Output(h[0]);
+      }
+      return Finish(b);
+    };
+    EXPECT_EQ(
+        std::ranges::count(Patterns(PlanOf(make_gdn(false), gdn_reg, policy)), "bf16_fp8_rows"), 0);
+    Policy bf16_policy = policy;
+    bf16_policy.numerical_candidates = {NumericalChange::kBf16ProductInputAndResult};
+    EXPECT_EQ(std::ranges::count(Patterns(PlanOf(make_gdn(false), gdn_reg, bf16_policy)),
+                                 "bf16_fp8_rows"),
+              1);
+    EXPECT_EQ(
+        std::ranges::count(Patterns(PlanOf(make_gdn(true), gdn_reg, bf16_policy)), "bf16_fp8_rows"),
+        0);
   }
   // Refusals: decode rows, one product, other inputs, other formats, a write
   // between: no prepare, every product its own.
@@ -7483,6 +7553,51 @@ TEST(PlannerPatternCoverageTest, SharedFp4RequiresMultipleUnwrittenPreparedCandi
   const auto mixed = PlanOf(graph(2, 64, true), registry, policy);
   EXPECT_EQ(count(mixed, "t.prepare"), 1);
   EXPECT_EQ(count(mixed, "t.prepared"), 2);
+  // Round-3 rms_norm_prepare_fp4 + bf16_glu_inputs over an NVFP4 MLP block.
+  {
+    auto norm_prep = Any(ir::Fused(FusedKind::kRmsNormPrepareFp4));
+    norm_prep.shape.min_rows = kMinRows;
+    auto glu_mm = Any(ir::Fused(FusedKind::kGluMatMul));
+    glu_mm.shape.min_rows = kMinRows;
+    const auto mlp_reg =
+        Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+                  Fake("t.prepare", prepare), Fake("t.prepared", prepared),
+                  Fake("t.rms_norm_mul", Any(ir::Fused(FusedKind::kRmsNormMul))),
+                  Fake("t.norm_prep", norm_prep), Fake("t.glu_mm", glu_mm)});
+    const auto make_mlp = [&]() {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto x = b.Input(F32({256, 64}));
+      const auto nw = b.Input(F32({256}));
+      const auto y = b.Mul(b.RmsNorm(x, 1e-6f), nw);
+      format::TensorFormat f_up{.encoding = Encoding::kNvfp4,
+                                .layout = Layout::kScaleAtoms,
+                                .stacked = 1,
+                                .shape = ir::ShapeOf({256, 128})};
+      f_up.params.tensor_scale = true;
+      f_up.params.fp4_inputs = true;
+      format::TensorFormat f_down = f_up;
+      f_down.shape = ir::ShapeOf({128, 256});
+      const auto g = b.MatMul(b.Weight(f_up, W(0)), y);
+      const auto u = b.MatMul(b.Weight(f_up, W(1)), y);
+      b.Output(b.MatMul(b.Weight(f_down, W(2)),
+                        b.Glu(g, u, ir::GluParams{.kind = ir::GluKind::kSwiGlu})));
+      return Finish(b);
+    };
+    // Without numerical authority, bit-identical rms_norm_prepare_fp4 fires
+    // while bf16_glu_inputs stays blocked (D-126).
+    const auto exact_plan = PlanOf(make_mlp(), mlp_reg, policy);
+    EXPECT_EQ(std::ranges::count(Names(exact_plan, mlp_reg), "t.norm_prep"), 1);
+    EXPECT_EQ(std::ranges::count(Names(exact_plan, mlp_reg), "t.prepared"), 2);
+    EXPECT_EQ(std::ranges::count(Names(exact_plan, mlp_reg), "t.glu_mm"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(exact_plan), "rms_norm_prepare_fp4"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(exact_plan), "bf16_glu_inputs"), 0);
+    Policy bf16_policy = policy;
+    bf16_policy.numerical_candidates = {NumericalChange::kBf16ProductInputAndResult};
+    const auto mlp_plan = PlanOf(make_mlp(), mlp_reg, bf16_policy);
+    EXPECT_EQ(std::ranges::count(Patterns(mlp_plan), "rms_norm_prepare_fp4"), 1);
+    EXPECT_EQ(std::ranges::count(Patterns(mlp_plan), "bf16_glu_inputs"), 1);
+  }
   const SelectionView view(registry, kDevice, policy, false, false);
   for (const auto [fp4, rows] :
        {std::pair{1U, std::uint64_t{64}}, std::pair{2U, std::uint64_t{kMinRows - 1}}}) {
@@ -7575,6 +7690,15 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
       {"rms_norm_prepare_fp8",
+       "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
+      {"rms_norm_prepare_fp4",
+       "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
+      {"bf16_glu_inputs",
+       "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates",
+       "PlannerPatternCoverageTest.SharedFp4RequiresMultipleUnwrittenPreparedCandidates"},
+      {"bf16_fp8_rows",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates",
        "PlannerPatternCoverageTest.SharedFp8RequiresMultipleUnwrittenPreparedCandidates"},
       {"block32_i16_product",

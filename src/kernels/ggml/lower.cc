@@ -2503,7 +2503,9 @@ std::optional<TensorId> Lowering::WholeWeightReshape(TensorId tensor) const {
 
 std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::Node& n) {
   const bool paired = n.key == ir::Fused(FusedKind::kPreparedProducts) && n.nout == 2;
-  const bool dual_norm = n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) && n.nout == 2;
+  const bool dual_norm = (n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) ||
+                          n.key == ir::Fused(FusedKind::kRmsNormPrepareFp4)) &&
+                         n.nout == 2;
   if ((!paired && !dual_norm && n.nout != 1) || n.nsrc > GGML_MAX_SRC)
     return Refused("unsupported selected-source output count");
   const auto& implementation = registry_.at(impl_of_.at(id.v));
@@ -6730,6 +6732,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kPrepareFp8Rows) ||
           n.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
           n.key == ir::Fused(FusedKind::kRmsNormPrepareFp8) ||
+          n.key == ir::Fused(FusedKind::kRmsNormPrepareFp4) ||
           n.key == ir::Fused(FusedKind::kPrepareFp4Rows) ||
           n.key == ir::Fused(FusedKind::kPreparedFp4Product)) {
         const auto selected = planned_implementation(graph, n);

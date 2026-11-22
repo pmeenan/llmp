@@ -759,8 +759,9 @@ Out InferRmsNormPrepareFp8(const Ctx& c) {
   const std::uint64_t bytes = Fp8PreparedBytes(x.ne(0), x.ne(1));
   LLMP_TRY(Want(x.format.encoding == Encoding::kF32 && x.format.layout == format::Layout::kDense &&
                     bytes != 0 && x.ne(2) == 1 && x.ne(3) == 1 &&
-                    w.format.encoding == Encoding::kF32 && w.format.layout == format::Layout::kDense &&
-                    IsContiguous(w) && w.shape().ne == S(x.ne(0)).ne,
+                    w.format.encoding == Encoding::kF32 &&
+                    w.format.layout == format::Layout::kDense && IsContiguous(w) &&
+                    w.shape().ne == S(x.ne(0)).ne,
                 c,
                 "rms_norm_prepare_fp8 requires one batch of F32 rows (K multiple of 128) and a "
                 "contiguous 1D F32 weight"));
@@ -769,7 +770,33 @@ Out InferRmsNormPrepareFp8(const Ctx& c) {
   r.float_result[0] = false;
   r.nout = 1;
   if (p.emit_norm) {
-    r.out[1] = Fresh(x.shape(), Encoding::kF32);
+    r.out[1] = Fresh(x.shape(), p.norm_bf16 ? Encoding::kBF16 : Encoding::kF32);
+    r.float_result[1] = true;
+    r.nout = 2;
+  }
+  return r;
+}
+Out InferRmsNormPrepareFp4(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  LLMP_TRY(FloatSrc(c, 1));
+  const auto& x = *c.src(0);
+  const auto& w = *c.src(1);
+  const auto p = c.params<NormPrepareParams>();
+  const std::uint64_t bytes = Fp4PreparedBytes(x.ne(0), x.ne(1));
+  LLMP_TRY(Want(x.format.encoding == Encoding::kF32 && x.format.layout == format::Layout::kDense &&
+                    bytes != 0 && x.ne(2) == 1 && x.ne(3) == 1 &&
+                    w.format.encoding == Encoding::kF32 &&
+                    w.format.layout == format::Layout::kDense && IsContiguous(w) &&
+                    w.shape().ne == S(x.ne(0)).ne,
+                c,
+                "rms_norm_prepare_fp4 requires one batch of F32 rows (K multiple of 64) and a "
+                "contiguous 1D F32 weight"));
+  Inferred r;
+  r.out[0] = Fresh(S(bytes), Encoding::kU8);
+  r.float_result[0] = false;
+  r.nout = 1;
+  if (p.emit_norm) {
+    r.out[1] = Fresh(x.shape(), p.norm_bf16 ? Encoding::kBF16 : Encoding::kF32);
     r.float_result[1] = true;
     r.nout = 2;
   }
@@ -1559,8 +1586,8 @@ Out InferSample(const Ctx& c) {
     return One(Fresh(S(kSampleRecordWords, logits.ne(1)), Encoding::kI32), false);
   }
   if (static_cast<std::uint8_t>(p.kind) > 1 || !Finite(p.temperature) || p.temperature < 0.0f ||
-      !Finite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f || !Finite(p.min_p) ||
-      p.min_p < 0.0f || p.min_p > 1.0f) {
+      !Finite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f || !Finite(p.min_p) || p.min_p < 0.0f ||
+      p.min_p > 1.0f) {
     return Fail(GraphError::kParams, c, "sampling parameters out of range");
   }
   if ((p.kind == SampleKind::kSeeded) != (keys != nullptr)) {
@@ -1666,8 +1693,13 @@ Checked ValidateHcFold(const Ctx& c) {
 }
 Checked ValidateNormPrepare(const Ctx& c) {
   LLMP_TRY(Bool(c, 4));
-  LLMP_TRY(Zero(c, 5, 3));
-  return NormEps(c, c.params<NormPrepareParams>().eps);
+  LLMP_TRY(Bool(c, 5));
+  LLMP_TRY(Zero(c, 6, 2));
+  const auto p = c.params<NormPrepareParams>();
+  if (p.norm_bf16 && !p.emit_norm) {
+    return Fail(GraphError::kParams, c, "norm_bf16 requires emit_norm");
+  }
+  return NormEps(c, p.eps);
 }
 Checked ValidateGdnStep(const Ctx& c) {
   LLMP_TRY(Bool(c, 0));
@@ -2164,7 +2196,8 @@ Out InferFused(const Ctx& c) {
                  FusedKind::kind == FusedKind::kPreparedFp8Product ||                     \
                  FusedKind::kind == FusedKind::kPrepareFp4Rows ||                         \
                  FusedKind::kind == FusedKind::kPreparedFp4Product ||                     \
-                 FusedKind::kind == FusedKind::kRmsNormPrepareFp8));
+                 FusedKind::kind == FusedKind::kRmsNormPrepareFp8 ||                      \
+                 FusedKind::kind == FusedKind::kRmsNormPrepareFp4));
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED
@@ -2218,7 +2251,8 @@ std::expected<Inferred, VerifyError> Infer(OpKey key,
   if (traits->reference != ReferencePath::kNone || key == Fused(FusedKind::kPrepareI16) ||
       key == Fused(FusedKind::kPreparedI16Product) || key == Fused(FusedKind::kPrepareFp8Rows) ||
       key == Fused(FusedKind::kPreparedFp8Product) || key == Fused(FusedKind::kPrepareFp4Rows) ||
-      key == Fused(FusedKind::kPreparedFp4Product) || key == Fused(FusedKind::kRmsNormPrepareFp8)) {
+      key == Fused(FusedKind::kPreparedFp4Product) || key == Fused(FusedKind::kRmsNormPrepareFp8) ||
+      key == Fused(FusedKind::kRmsNormPrepareFp4)) {
     LLMP_TRY(Arity(c, traits->required_sources, traits->max_sources));
   }
   const auto& dispatch = key.op == Op::kFused

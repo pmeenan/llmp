@@ -33,19 +33,21 @@ enum class Template : std::uint8_t {
   kVectorI16,           // explicit block32 signed16 activation recipe, caller-owned scratch
   kPrepareI16,          // explicit graph activation, one launch
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
-  kDequantGemm,         // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4, Q35PF)
-  kFp8Gemm,             // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
-  kFp8GluGemm,          // the same over a GLU's output, quantized as computed (XM4)
-  kFp8GemmAdd,          // the same plus a residual in the epilogue (XM4)
-  kPrepareFp8Rows,      // kFp8Gemm's input quantization alone, shared by sibling products (XM1)
-  kPreparedFp8Gemm,     // kFp8Gemm's GEMM over prepared rows (XM1)
-  kRmsNormPrepareFp8,   // rms_norm_mul + prepare_fp8_rows in one launch (FP8-PREFILL)
-  kFp4Gemm,             // declared-W4A4 NVFP4 prefill: NVFP4 input, CUTLASS FP4 MMA (NV4P)
-  kFp4GluGemm,          // the same over a GLU's output, quantized as computed (NV4P)
-  kFp4GemmAdd,          // the same plus a residual in the epilogue (NV4P)
-  kPrepareFp4Rows,      // kFp4Gemm's input quantization alone, shared by sibling products (NV4P)
-  kPreparedFp4Gemm,     // kFp4Gemm's GEMM over prepared rows (NV4P)
-  kGroupedGlu,          // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
+  kDequantGemm,      // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4,
+                     // Q35PF)
+  kFp8Gemm,          // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
+  kFp8GluGemm,       // the same over a GLU's output, quantized as computed (XM4)
+  kFp8GemmAdd,       // the same plus a residual in the epilogue (XM4)
+  kPrepareFp8Rows,   // kFp8Gemm's input quantization alone, shared by sibling products (XM1)
+  kPreparedFp8Gemm,  // kFp8Gemm's GEMM over prepared rows (XM1)
+  kRmsNormPrepareFp8,  // rms_norm_mul + prepare_fp8_rows in one launch (FP8-PREFILL)
+  kFp4Gemm,            // declared-W4A4 NVFP4 prefill: NVFP4 input, CUTLASS FP4 MMA (NV4P)
+  kFp4GluGemm,         // the same over a GLU's output, quantized as computed (NV4P)
+  kFp4GemmAdd,         // the same plus a residual in the epilogue (NV4P)
+  kPrepareFp4Rows,     // kFp4Gemm's input quantization alone, shared by sibling products (NV4P)
+  kPreparedFp4Gemm,    // kFp4Gemm's GEMM over prepared rows (NV4P)
+  kRmsNormPrepareFp4,  // rms_norm_mul + prepare_fp4_rows in one launch (Q27-NV4-BF16)
+  kGroupedGlu,  // kGrouped's pipe over a gate and an up weight, the GLU in its epilogue (Q35FUSE)
   kCount
 };
 

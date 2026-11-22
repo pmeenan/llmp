@@ -627,13 +627,17 @@ const ComponentDef& AttentionGdn() {
   // needs separately applicable evidence before those arithmetic rewrites.
   static constexpr std::array kSigmoidGate{
       NumericalCondition{.parameter = "output_gate", .choice = "sigmoid"}};
+  static constexpr std::array kSiluGate{
+      NumericalCondition{.parameter = "output_gate", .choice = "silu"}};
   static constexpr std::array kNumericalProductRoles{
       std::string_view{"qkv"}, std::string_view{"gate"}, std::string_view{"beta"},
       std::string_view{"alpha"}, std::string_view{"output"}};
   // These product results feed the convolution/history and output gate.
-  // The stored matrices are MXFP8; BF16 names their rounded results.
+  // The stored matrices are MXFP8 (sigmoid) or FP8 scaled (SiLU); BF16 names
+  // their rounded results.
   static constexpr std::array kBf16ResultRoles{std::string_view{"qkv"}, std::string_view{"gate"}};
   static constexpr std::array kBf16ResultWeights{format::Encoding::kMxfp8};
+  static constexpr std::array kBf16Fp8ResultWeights{format::Encoding::kFp8Scaled};
   static constexpr std::array<std::string_view, 2> kI16ProductRoles{"qkv", "gate"};
   // G5: the F32 products measured quality-neutral under TF32 multiplicands
   // (docs/experiments/m35-g5-tf32); the evidence names the roles and shapes.
@@ -657,6 +661,12 @@ const ComponentDef& AttentionGdn() {
                     .roles = kBf16ResultRoles,
                     .encodings = kBf16ResultWeights,
                     .when = kSigmoidGate},
+      NumericalSite{.semantic = "gdn.product_bf16_intermediates",
+                    .change = ir::NumericalChange::kBf16ProductInputAndResult,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kBf16ResultRoles,
+                    .encodings = kBf16Fp8ResultWeights,
+                    .when = kSiluGate},
       NumericalSite{.semantic = "product.block32_i16",
                     .change = ir::NumericalChange::kBlock32I16ProductInput,
                     .anchors = numerics::kProductAnchors,
