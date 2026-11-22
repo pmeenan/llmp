@@ -293,10 +293,12 @@ __device__ __forceinline__ uint4 Load16(const void* ptr) {
 }
 
 __device__ __forceinline__ void UnpackE4m3x4(std::uint32_t w, float s, float* out) {
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    out[i] = E4m3((w >> (8 * i)) & 0xFFU) * s;
-  }
+  const float2 lo = precision::E4m3x2(static_cast<std::uint16_t>(w & 0xFFFFU));
+  const float2 hi = precision::E4m3x2(static_cast<std::uint16_t>(w >> 16U));
+  out[0] = lo.x * s;
+  out[1] = lo.y * s;
+  out[2] = hi.x * s;
+  out[3] = hi.y * s;
 }
 
 // E4M3 codes [k, n] and F32 block scales [grid_cols, grid_rows, stacked]
@@ -312,8 +314,30 @@ struct Fp8ScaledSplit {
     const std::uint32_t per_projection = p.rows_per_scale;
     const std::uint32_t block_rows = p.scale_row_bytes;
     const std::uint32_t block_cols = p.pad;
-    const std::uint32_t projection = row / per_projection;
-    const std::uint32_t local_row = row % per_projection;
+    if (per_projection == block_rows && block_cols >= p.k) {
+      const std::uint32_t projection = row < per_projection ? 0U : (row / per_projection);
+      const float s = __ldg(reinterpret_cast<const float*>(p.scales) + projection);
+      UnpackE4m3x4(raw.x, s, &v[0]);
+      UnpackE4m3x4(raw.y, s, &v[4]);
+      UnpackE4m3x4(raw.z, s, &v[8]);
+      UnpackE4m3x4(raw.w, s, &v[12]);
+      return;
+    }
+    if (block_rows == 128U && block_cols == 128U && (per_projection & 127U) == 0U &&
+        (p.k & 127U) == 0U) {
+      const std::uint32_t grid_cols = p.k >> 7U;
+      const std::uint32_t grid_row = row >> 7U;
+      const float s =
+          __ldg(reinterpret_cast<const float*>(p.scales) +
+                (static_cast<std::uint64_t>(grid_row) * grid_cols) + ((seg * kSegment) >> 7U));
+      UnpackE4m3x4(raw.x, s, &v[0]);
+      UnpackE4m3x4(raw.y, s, &v[4]);
+      UnpackE4m3x4(raw.z, s, &v[8]);
+      UnpackE4m3x4(raw.w, s, &v[12]);
+      return;
+    }
+    const std::uint32_t projection = row < per_projection ? 0U : (row / per_projection);
+    const std::uint32_t local_row = row - (projection * per_projection);
     const std::uint32_t grid_rows =
         (per_projection / block_rows) + (per_projection % block_rows != 0U);
     const std::uint32_t grid_cols = (p.k / block_cols) + (p.k % block_cols != 0U);

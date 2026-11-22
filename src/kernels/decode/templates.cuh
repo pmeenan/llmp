@@ -553,7 +553,8 @@ template <class D, int Cols, int Outs, int Depth>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args a) {
   static_assert(Outs > 1 && Cols > 1 && Depth >= 1);
   const std::uint32_t lane = threadIdx.x & 31U;
-  const std::uint32_t n0 = ((blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U)) * Outs;
+  const std::uint32_t warps = blockDim.x >> 5U;
+  const std::uint32_t n0 = ((blockIdx.x * warps) + (threadIdx.x >> 5U)) * Outs;
   if (n0 >= a.outputs) {
     return;
   }
@@ -593,26 +594,127 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
     }
   };
   std::uint32_t seg = lane;
-  // Depth: a lane's next segments' weights loaded before any is summed (the
-  // pipelined form's), each row's sums still in k order.
-  if constexpr (Depth > 1) {
-    for (; seg + (32U * (Depth - 1)) < segs; seg += 32U * Depth) {
-      Values w[Depth][Outs];
+  if constexpr (std::is_same_v<D, Fp8ScaledSplit> && Depth == 1) {
+    // Low-register FP8 path: keep packed uint4 codes (16 regs for Outs=4
+    // instead of 64 floats) and unpack 4 values at a time per x float4 chunk,
+    // hoisting per-tensor / per-projection scales out of the k loop. Exact
+    // same fmaf sequence per (o, t), bit for bit.
+    const std::uint32_t per_projection = a.w.rows_per_scale;
+    const std::uint32_t block_rows = a.w.scale_row_bytes;
+    const std::uint32_t block_cols = a.w.pad;
+    const bool per_tensor = (per_projection == block_rows && block_cols >= a.w.k);
+    const bool block128 = (!per_tensor && block_rows == 128U && block_cols == 128U &&
+                           (per_projection & 127U) == 0U && (a.w.k & 127U) == 0U);
+    if (per_tensor || block128) {
+      float tensor_s[Outs];
+      if (per_tensor) {
 #pragma unroll
-      for (int u = 0; u < Depth; ++u) {
-#pragma unroll
-        for (int o = 0; o < Outs; ++o)
-          D::Load(a.w, row[o], seg + (32U * static_cast<std::uint32_t>(u)), w[u][o]);
+        for (int o = 0; o < Outs; ++o) {
+          const std::uint32_t proj = row[o] < per_projection ? 0U : (row[o] / per_projection);
+          tensor_s[o] = __ldg(reinterpret_cast<const float*>(a.w.scales) + proj);
+        }
       }
+      const std::uint32_t grid_cols = a.w.k >> 7U;
+      for (; seg < segs; seg += 32U) {
+        uint4 raw[Outs];
 #pragma unroll
-      for (int u = 0; u < Depth; ++u) accumulate(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
+        for (int o = 0; o < Outs; ++o) {
+          raw[o] = Load16(a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.k) +
+                          (static_cast<std::uint64_t>(seg) * kSegment));
+        }
+        float sc[Outs];
+        if (per_tensor) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) sc[o] = tensor_s[o];
+        } else {
+          const std::uint32_t col_blk = (seg * kSegment) >> 7U;
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            sc[o] = __ldg(reinterpret_cast<const float*>(a.w.scales) +
+                          (static_cast<std::uint64_t>(row[o] >> 7U) * grid_cols) + col_blk);
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          float4 xv[Cols];
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const auto* xp = reinterpret_cast<const float4*>(
+                  a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
+              xv[t] = __ldg(xp + q);
+            }
+          }
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const std::uint32_t word =
+                q == 0 ? raw[o].x : (q == 1 ? raw[o].y : (q == 2 ? raw[o].z : raw[o].w));
+            float w4[4];
+            UnpackE4m3x4(word, sc[o], w4);
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (static_cast<std::uint32_t>(t) < a.rows) {
+                float s = acc[o][t];
+                s = fmaf(w4[0], xv[t].x, s);
+                s = fmaf(w4[1], xv[t].y, s);
+                s = fmaf(w4[2], xv[t].z, s);
+                s = fmaf(w4[3], xv[t].w, s);
+                acc[o][t] = s;
+              }
+            }
+          }
+        }
+      }
+      seg = segs;
+    } else {
+      for (; seg < segs; seg += 32U) {
+        for (int o = 0; o < Outs; ++o) {
+          Values wo;
+          D::Load(a.w, row[o], seg, wo);
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (static_cast<std::uint32_t>(t) < a.rows) {
+              const auto* xp = reinterpret_cast<const float4*>(
+                  a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
+#pragma unroll
+              for (int q = 0; q < 4; ++q) {
+                const float4 x = __ldg(xp + q);
+                float s = acc[o][t];
+                s = fmaf(wo[4 * q], x.x, s);
+                s = fmaf(wo[(4 * q) + 1], x.y, s);
+                s = fmaf(wo[(4 * q) + 2], x.z, s);
+                s = fmaf(wo[(4 * q) + 3], x.w, s);
+                acc[o][t] = s;
+              }
+            }
+          }
+        }
+      }
+      seg = segs;
     }
-  }
-  for (; seg < segs; seg += 32U) {
-    Values w[Outs];
+  } else {
+    // Depth: a lane's next segments' weights loaded before any is summed (the
+    // pipelined form's), each row's sums still in k order.
+    if constexpr (Depth > 1) {
+      for (; seg + (32U * (Depth - 1)) < segs; seg += 32U * Depth) {
+        Values w[Depth][Outs];
 #pragma unroll
-    for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
-    accumulate(seg, w);
+        for (int u = 0; u < Depth; ++u) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o)
+            D::Load(a.w, row[o], seg + (32U * static_cast<std::uint32_t>(u)), w[u][o]);
+        }
+#pragma unroll
+        for (int u = 0; u < Depth; ++u)
+          accumulate(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
+      }
+    }
+    for (; seg < segs; seg += 32U) {
+      Values w[Outs];
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) D::Load(a.w, row[o], seg, w[o]);
+      accumulate(seg, w);
+    }
   }
 #pragma unroll
   for (int o = 0; o < Outs; ++o) {
@@ -1093,8 +1195,8 @@ __global__ void __launch_bounds__(kPipeThreads) GroupedPipeKernel(const Args a) 
   const std::uint32_t steps = (w.k + kTileK - 1) / kTileK;
 
   constexpr int kWarpsM = 2;
-  constexpr int kWm = BM / kWarpsM;             // 32 or 64
-  constexpr int kWn = kPipeN / (8 / kWarpsM);   // 32
+  constexpr int kWm = BM / kWarpsM;            // 32 or 64
+  constexpr int kWn = kPipeN / (8 / kWarpsM);  // 32
   constexpr int kMt = kWm / 16;
   constexpr int kNt = kWn / 8;
   constexpr int kAVec = (BM * kTileK / 4) / kPipeThreads;  // float4 a thread a step
@@ -1366,6 +1468,7 @@ struct VectorOutsForm {
   int depth = 0;
 };
 inline constexpr std::uint32_t kVectorOutsMinBlocks = 160;
+inline constexpr std::uint32_t kVectorOutsMinBlocksCols4 = 128;
 inline constexpr int kVectorOutsArch = 121;
 template <class D>
 constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
@@ -1373,7 +1476,7 @@ constexpr VectorOutsForm VectorOutsOf(int cols, bool long_k) {
     if (cols == 2) return {2, 2};
     if (cols == 4) return long_k ? VectorOutsForm{2, 2} : VectorOutsForm{4, 1};
   } else if constexpr (std::is_same_v<D, Fp8ScaledSplit>) {
-    if (cols == 4 && !long_k) return {2, 1};
+    if (cols == 4 && !long_k) return {4, 1};
   } else if constexpr (std::is_same_v<D, Nvfp4GgmlBlocks>) {
     // Q35-C9 (GGUF NVFP4, Qwen3.5-4B's and Qwen3.8 27B's shapes): 4 rows
     // 1.36-1.61x short, 1.47-1.79x long; 2 rows had no 1.05x form.
@@ -1400,11 +1503,23 @@ inline bool VectorOutsDevice() {
   return arch[device] == kVectorOutsArch;
 }
 
+template <int Cols>
+constexpr std::uint32_t VectorOutsWarps(std::uint32_t outputs) {
+  if constexpr (Cols == 4) {
+    // Narrow matrices (e.g. N=512..2048 at Outs=4) underfill 48 SMs at 8
+    // warps/block (16..64 blocks -> wave-tail imbalance). 2 warps/block for
+    // N <= 2048 and 4 warps/block above keep 64..512+ blocks with full
+    // warp-level occupancy.
+    return outputs <= 2048U ? 2U : 4U;
+  }
+  return kVectorWarps;
+}
+
 template <class D, int Cols, int Outs, int Depth>
 Status LaunchVectorOuts(const Args& a, Stream stream) {
+  const std::uint32_t warps = VectorOutsWarps<Cols>(a.outputs);
   VectorOutsKernel<D, Cols, Outs, Depth>
-      <<<Blocks(a.outputs, kVectorWarps * Outs), kVectorWarps * 32, 0,
-         static_cast<cudaStream_t>(stream)>>>(a);
+      <<<Blocks(a.outputs, warps * Outs), warps * 32U, 0, static_cast<cudaStream_t>(stream)>>>(a);
   return Launched("llmp.decode.vector_outs");
 }
 
@@ -1517,7 +1632,7 @@ inline constexpr int kStagedDepth = 2;
 // Below this many blocks (one wave or so) the staged form fetches one
 // segment ahead: at depth 2 the one-wave N 1,024 products measured 0.90x
 // the split vector, at depth 1 0.95x (round 5, rows 1).
-inline constexpr std::uint32_t kStagedDepth1Blocks = kVectorOutsMinBlocks;
+inline constexpr std::uint32_t kStagedDepth1Blocks = 160;
 inline constexpr std::uint32_t kStagedGluMaxRows = 4;
 
 template <int Cols, int Outs, int Regions, int Depth>
@@ -1607,10 +1722,12 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
   if constexpr (!Schedule::kProgrammatic && (Cols == 2 || Cols == 4)) {
     constexpr VectorOutsForm kShort = VectorOutsOf<D>(Cols, false);
     constexpr VectorOutsForm kLong = VectorOutsOf<D>(Cols, true);
+    constexpr std::uint32_t kMinBlocks =
+        Cols == 4 ? kVectorOutsMinBlocksCols4 : kVectorOutsMinBlocks;
     const auto wide = [&](int outs) {
+      const std::uint32_t warps = VectorOutsWarps<Cols>(a.outputs);
       return a.rows == static_cast<std::uint32_t>(Cols) &&
-             Blocks(a.outputs, kVectorWarps * static_cast<std::uint32_t>(outs)) >=
-                 kVectorOutsMinBlocks &&
+             Blocks(a.outputs, warps * static_cast<std::uint32_t>(outs)) >= kMinBlocks &&
              VectorOutsDevice();
     };
     if (a.w.k >= kPipelinedVectorK) {
@@ -1695,9 +1812,8 @@ constexpr std::uint32_t GroupedVectorRowsOf(std::uint32_t k) {
 // GroupedVectorKernel's launch: rows (the pairs an expert may have) 1 to 4.
 template <class D, int Cols>
 Status LaunchGroupedVectorForm(const Args& a, Stream stream) {
-  GroupedVectorKernel<D, Cols>
-      <<<dim3(Blocks(a.outputs, kVectorWarps), a.experts_count), kVectorWarps * 32, 0,
-         static_cast<cudaStream_t>(stream)>>>(a);
+  GroupedVectorKernel<D, Cols><<<dim3(Blocks(a.outputs, kVectorWarps), a.experts_count),
+                                 kVectorWarps * 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
   return Launched("llmp.decode.grouped");
 }
 
