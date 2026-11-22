@@ -112,6 +112,19 @@ class ExllamaV3Component(unittest.TestCase):
     UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_inst_{rate}.cu"
               for rate in ("k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "h1", "h2", "h3")]
     UNITS += ["llmp/llmp_exl3_moe.cu"]
+    # Grouped MoE prefill/decode instance units (patches 0010-0013).
+    UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_h{b}_cb2{suf}.cu"
+              for b in (1, 2, 3) for suf in ("", "_m32", "_m64")]
+    UNITS += ["exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb1.cu",
+              "exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb2.cu",
+              "exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb2_m32.cu",
+              "exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n128_cb2_m64.cu",
+              "exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n256_cb1.cu",
+              "exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k0_n256_cb2.cu"]
+    UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k{b}_cb1.cu"
+              for b in range(1, 9)]
+    UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_inst_k{b}_cb2{suf}.cu"
+              for b in range(1, 9) for suf in ("", "_m32", "_m64")]
     # Kept sources the instance unit includes rather than compiles on their own.
     INCLUDED_SOURCES = [EXT + "add.cu", EXT + "quant/hadamard.cu", EXT + "quant/reconstruct.cu"]
     # Upstream files the core component does not keep: the ATen host wrappers (llmpalooza's launchers
@@ -150,8 +163,8 @@ class ExllamaV3Component(unittest.TestCase):
     def test_keep_holds_the_gemv_kernel_but_no_host_wrapper(self):
         self.assertIn("LICENSE", self.keep)
         for path in self.keep:
-            if "moe" in path:  # only the upstream fused decode MoE (patch 0009)
-                self.assertTrue("moe_coop" in path or path.endswith("bits_k.cuh"), path)
+            if "moe" in path:  # upstream fused decode MoE (patch 0009) and grouped MoE (patches 0010-0013)
+                self.assertTrue("moe_coop" in path or "exl3_moe_" in path or path.endswith("bits_k.cuh"), path)
             self.assertNotIn("int8", path)
             if "gemv" in path:
                 self.assertEqual(path, self.EXT + "quant/exl3_gemv_kernel.cuh")

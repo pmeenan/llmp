@@ -134,7 +134,7 @@ plan routes to the owner although rule 3 would not.
 | --- | --- | --- | --- | --- | --- | --- |
 | VQ | D-092 row-invariant verify plans for Gemma 3 and Gemma 4 26B/31B; D256 vec attention for verify rows; measure DSv4 and Qwen3.8 MTP verify-vs-decode parity | M | F, X | `lower.cc` verify selection (FA-adjacent: after K2); SPEC | no | frontier |
 | J3 | Gemma 4 joined owners beyond 8,192 ctx / 4 slots; lift `owners_alone` where quality and speed hold | M | F, X | `gemma4.cc` (MAP-G4), after VQ | no | frontier |
-| F16-N | F16 N2-N4 (`CheckReads` borrow, `PleLandingBound` default, `FromTensorAbsent` overload); S5 is M4 | S | C | none | no | worker |
+| F16-N (done) | F16 N2-N4 (`CheckReads` borrow, `PleLandingBound` default, `FromTensorAbsent` overload); S5 is M4 | S | C | none | no | worker |
 | F16e-rest | E4B/E2B leftovers: ~~qat UD-Q2_K_XL~~ (approved 2026-11-14); w4a16 ct (imports since F11-1; gate vs vLLM owed, speed after F11-2b); E2B's other formats (after F16f); history speculation for PLE/KV-shared targets (S3g-style gate) | L (4×S-M) | F, X | IMP for F16b; after F16f | no | frontier; gate runs worker |
 | P4b-mt | Read the media token id from the checkpoint (not a mapping constant) | S | C, F | MAP-G4, IMP | no | worker + frontier review |
 | N2 | Full encoder-input identity for media-key reuse; `RunPrefill` backstop unreachable | S-M | C, F | MEDIA | no | frontier |
@@ -157,13 +157,13 @@ plan routes to the owner although rule 3 would not.
 | Muse-F3 | Dialect types a prefixed `text_config.layer_types` key; NVFP4/EXL3 C1-C12, swap, long ctx | S + M | C; F, X | key: IMP; runs after CP-b / D2f | no | worker |
 | I1-left | Negative `CheckMulMat` alignment test; MMVF 4-not-8 stride GPU test; iSTFT decomposed taps; `conv1d.direct` measure; `kConv3d` (with P5); cumsum/interp and LSTM `h_seq` (with P6c Kokoro) | S each | C, F | per pipeline | no | worker / frontier for kernels |
 | P2a-d | Qwen3.8-27B Q8_0/BF16 MTP: depth gate, greedy equality, C2/C4, plain control at 230K | M | X (long) | Qwen3.8 baselines (spark-b) | no | worker runs |
-| EAGLE3-f | `norm_before_fc` precedence, `target_layers` sort, drafter vs target vocab check, `as_llama` refusal reason | S | C | `spec/mappings/drafters.cc`; before P2c | no | worker |
+| EAGLE3-f (partial; `d2t` vocab waits) | `norm_before_fc` precedence, `target_layers` sort, `as_llama` refusal reason (done, fill1); drafter vs target `d2t` vocab check waits for archived `d2t` checkpoint or upstream read | S | C | `spec/mappings/drafters.cc`; before P2c | no | worker |
 | ImgPin | Bisect commit that moved `IMAGE_PIXELS_SHA256` (3b7770ca→93356574), record, update pin | S-M | F (image gen per bisect step) | PINS; **plan says owner decision** to update the pin | plan says owner | worker bisect, frontier judgment |
 | R0 | Hash-lock reference images (pip transitive deps, TTS apt); refresh baked driver copies; record espeak-ng (GPL, reference-only) under D-017 | S-M | C (docker builds on Spark `--shared`) | none | **yes: GPL tool record is a license entry** (confirm category) | worker |
 | ClefSeed | Clef rebuild seed recovery (with P1b); Alibaba copyright line on `tests/support/clef_head_oracle.*` (rule 12) | S | C | P1b | rule-12 judgment (agent) | worker |
 | ImpHelper | Share flattened-array parent classification (`image_pipeline.cc`, `normalize.cc`) | S | C | IMP (light) | no | worker |
 | CheckTiers | `mise run check`: format, headers, cross (workstation qemu lacks `/lib/ld-linux-aarch64.so.1`), tidy (~11.4K hits). Split: **CT-1** format+headers (S); **CT-2** qemu loader (S; may need a host package, **(inf)** possibly owner sudo); **CT-3** tidy by module (L, mechanical, many small slices) | M-L | C (W under hostlock) | touches many files: run CT-3 per module only where no builder is active | CT-2 maybe | worker |
-| Lint-rest | `x>=N && x<=N`, `(x^N)==0`, constexpr width fns, `std::array` sizes in `llmp_boundaries.py` | S | C | none | no | worker |
+| Lint-rest (done) | `x>=N && x<=N`, `(x^N)==0`, constexpr width fns, `std::array` sizes in `llmp_boundaries.py` | S | C | none | no | worker |
 | KVQ4 | `Q4_0` as a KV-cache encoding setting (carried from M3.6). **Done 2026-11-16 as a refusal:** choice, kernels (0024, `llmp.kv_decode.f16`) and plumbing landed; gate fails, `q4_0` refuses at setup; follow-up KVQ4-2 | S-M | C, F | config schema (public = heavy path) | no | frontier |
 | Clef-ctx | Explicit 262,144 context refuses at setup; Clef-Flash GGUF fixed ~11 ms a request | S + M | F, X | decision runner | no | frontier |
 | Tripwires | Run decode-against-prefill (KL/top-1/top-10, three-way noise floor) and sampler PIT/KS on every served family's real rollouts; declare bounds from measured baselines first | M | F (models) | after T6a for logprobs **(inf)**; no default changes | no | frontier designs bounds, worker runs |
