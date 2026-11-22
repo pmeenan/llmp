@@ -790,4 +790,94 @@ TEST_F(LlmServingTest, MessagePrefixAndReplyDivergenceBoundariesRoundTrip) {
   EXPECT_EQ(div->open_turn_tokens, open_ids.size());
 }
 
+TEST_F(LlmServingTest, SharedPrefixEligibilityIsDeterministicAcrossClearedAndRetainedCohorts) {
+  Start(false, false);
+
+  const auto prefix = Prompt(64, 5);
+  auto prompt_a = prefix;
+  const auto suffix_a = Prompt(96, 17);
+  prompt_a.insert(prompt_a.end(), suffix_a.begin(), suffix_a.end());
+
+  auto prompt_b = prefix;
+  const auto suffix_b = Prompt(96, 31);
+  prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
+
+  // Seed one shared-prefix checkpoint at 64 tokens.
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, /*stable_boundary=*/0, head, reused, {}, nullptr,
+                                        /*fresh=*/false, /*resume=*/false, /*prefix_boundary=*/64));
+  EXPECT_EQ(reused, 0U);
+  Close();
+  ASSERT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+  ASSERT_EQ(llm_->shared_prefix_reuses(), 0U);
+
+  // Repeated cohorts starting from cleared branches deterministically reuse the
+  // shared-prefix checkpoint on every cohort (cohorts 1, 2, 3), even while each
+  // branch also captures a longer turn checkpoint at 128 tokens.
+  for (int cohort = 1; cohort <= 3; ++cohort) {
+    Open({&BranchAt(0), &BranchAt(1)});
+    ASSERT_TRUE(BranchAt(0).Clear().has_value());
+    ASSERT_TRUE(BranchAt(1).Clear().has_value());
+    EXPECT_EQ(llm_->ReusableSharedPrefix(prompt_a), 64U);
+    EXPECT_EQ(llm_->ReusableSharedPrefix(prompt_b), 64U);
+    const std::uint64_t before = llm_->shared_prefix_reuses();
+    std::vector<float> ha, hb;
+    std::uint32_t ra = 0, rb = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, /*stable_boundary=*/128, ha, ra, {}, nullptr,
+                                          /*fresh=*/false, /*resume=*/false,
+                                          /*prefix_boundary=*/64));
+    ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_b, /*stable_boundary=*/128, hb, rb, {}, nullptr,
+                                          /*fresh=*/false, /*resume=*/false,
+                                          /*prefix_boundary=*/64));
+    EXPECT_EQ(ra, 64U) << "cohort " << cohort;
+    EXPECT_EQ(rb, 64U) << "cohort " << cohort;
+    EXPECT_EQ(llm_->shared_prefix_reuses() - before, 2U) << "cohort " << cohort;
+    Close();
+  }
+
+  // Without clearing branches, each branch retains its 128-token turn checkpoint,
+  // which is strictly longer than the 64-token shared-prefix checkpoint and takes
+  // precedence deterministically (0 shared-prefix reuses, 128 tokens reused).
+  {
+    Open({&BranchAt(0), &BranchAt(1)});
+    const std::uint64_t before = llm_->shared_prefix_reuses();
+    std::vector<float> ha, hb;
+    std::uint32_t ra = 0, rb = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, /*stable_boundary=*/128, ha, ra, {}, nullptr,
+                                          /*fresh=*/false, /*resume=*/false,
+                                          /*prefix_boundary=*/64));
+    ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_b, /*stable_boundary=*/128, hb, rb, {}, nullptr,
+                                          /*fresh=*/false, /*resume=*/false,
+                                          /*prefix_boundary=*/64));
+    EXPECT_EQ(ra, 128U);
+    EXPECT_EQ(rb, 128U);
+    EXPECT_EQ(llm_->shared_prefix_reuses() - before, 0U);
+    Close();
+  }
+
+  // Clearing branches again restores shared-prefix eligibility immediately.
+  {
+    Open({&BranchAt(0), &BranchAt(1)});
+    ASSERT_TRUE(BranchAt(0).Clear().has_value());
+    ASSERT_TRUE(BranchAt(1).Clear().has_value());
+    const std::uint64_t before = llm_->shared_prefix_reuses();
+    std::vector<float> ha, hb;
+    std::uint32_t ra = 0, rb = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, /*stable_boundary=*/128, ha, ra, {}, nullptr,
+                                          /*fresh=*/false, /*resume=*/false,
+                                          /*prefix_boundary=*/64));
+    ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_b, /*stable_boundary=*/128, hb, rb, {}, nullptr,
+                                          /*fresh=*/false, /*resume=*/false,
+                                          /*prefix_boundary=*/64));
+    EXPECT_EQ(ra, 64U);
+    EXPECT_EQ(rb, 64U);
+    EXPECT_EQ(llm_->shared_prefix_reuses() - before, 2U);
+    Close();
+  }
+
+  Stop();
+}
+
 }  // namespace

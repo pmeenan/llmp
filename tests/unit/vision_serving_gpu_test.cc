@@ -828,28 +828,32 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   // checkpoint (Llm::shared_prefix_checkpoints_) captured earlier under
   // another batch composition restores those rows with that composition's
   // bits, so a cohort that restores one answers otherwise than one that
-  // computes the rows in its joined wave (G1c: g1c-jM; why the checkpoint is
-  // not reused again after one cohort is backlog item T5). The repeat check
-  // therefore starts each run from cleared branches and no shared-prefix
-  // checkpoint, a fixed composition; the restored composition is printed
-  // here and judged on quality by AJoinedImagePromptScoresWithinTheBounds.
+  // computes the rows in its joined wave (G1c: g1c-jM). Starting from all
+  // branches cleared, every cohort deterministically reuses the retained
+  // shared-prefix checkpoint; without clearing branches, a subsequent cohort
+  // deterministically prefers the retained branches' longer turn checkpoints.
+  // The repeat check below therefore clears every branch and drops shared-prefix
+  // checkpoints for a fixed uncached composition, and also verifies repeated
+  // restored cohorts are deterministic.
   const auto drop_checkpoints = [&] {
     while (vision_->shared_prefix_checkpoints() > 0)
       (void)vision_->DropOldestSharedPrefixCheckpoint();
   };
   const auto clear = [&] {
-    auto c0 = vision_->branch(0);
-    auto c1 = vision_->branch(1);
-    EXPECT_TRUE(c0 && c1);
-    if (!c0 || !c1) return;
-    const std::array both{*c0, *c1};
-    EXPECT_TRUE(server_->SelectRequestBranches(*vision_, both));
-    EXPECT_TRUE((*c0)->Clear());
-    EXPECT_TRUE((*c1)->Clear());
+    std::vector<rt::Llm::Branch*> all;
+    all.reserve(vision_->branches());
+    for (std::size_t i = 0; i < vision_->branches(); ++i) {
+      auto b = vision_->branch(i);
+      EXPECT_TRUE(b) << (b ? "" : b.error());
+      if (!b) return;
+      all.push_back(*b);
+    }
+    EXPECT_TRUE(server_->SelectRequestBranches(*vision_, all));
+    for (auto* b : all) EXPECT_TRUE(b->Clear());
     EXPECT_TRUE(server_->EndRequestBranches(*vision_));
   };
-  const auto cohort = [&] {
-    clear();
+  const auto cohort = [&](bool clear_branches = true) {
+    if (clear_branches) clear();
     std::array<TestExchange, 2> exchanges;
     std::vector<std::unique_ptr<rt::api::CooperativeBackend::Work>> works;
     for (std::size_t i = 0; i < 2; ++i) {
@@ -895,14 +899,31 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
     }
     return std::pair{exchanges[0].content, exchanges[1].content};
   };
-  // With what the earlier requests left (printed, not gated).
-  const std::uint64_t reuses_before = vision_->shared_prefix_reuses();
-  const std::size_t checkpoints = vision_->shared_prefix_checkpoints();
-  const auto restored = cohort();
-  std::printf("cohort with %zu shared-prefix checkpoint(s), %llu reuse(s): image: %s\ntext: %s\n",
-              checkpoints,
-              static_cast<unsigned long long>(vision_->shared_prefix_reuses() - reuses_before),
-              restored.first.c_str(), restored.second.c_str());
+  // With what the earlier requests left: cleared cohorts deterministically
+  // reuse the shared-prefix checkpoint on every run; an uncleared cohort
+  // deterministically prefers the retained branches' longer turn checkpoints.
+  ASSERT_EQ(vision_->shared_prefix_checkpoints(), 1U);
+  const std::uint64_t reuses_before_1 = vision_->shared_prefix_reuses();
+  const auto restored_1 = cohort(/*clear_branches=*/true);
+  const std::uint64_t reused_1 = vision_->shared_prefix_reuses() - reuses_before_1;
+  EXPECT_EQ(reused_1, 2U);
+  const std::uint64_t reuses_before_2 = vision_->shared_prefix_reuses();
+  const auto restored_2 = cohort(/*clear_branches=*/true);
+  const std::uint64_t reused_2 = vision_->shared_prefix_reuses() - reuses_before_2;
+  EXPECT_EQ(reused_2, 2U);
+  EXPECT_EQ(restored_2, restored_1) << "two cleared restored cohorts answered two ways";
+  const std::uint64_t reuses_before_3 = vision_->shared_prefix_reuses();
+  const auto retained_3 = cohort(/*clear_branches=*/false);
+  const std::uint64_t reused_3 = vision_->shared_prefix_reuses() - reuses_before_3;
+  EXPECT_EQ(reused_3, 0U) << "longer retained turn checkpoints should beat the 1-token shared "
+                             "prefix";
+  std::printf(
+      "cohorts with 1 shared-prefix checkpoint: cleared reuse %llu/%llu, retained reuse %llu; "
+      "image: %s\ntext: %s\n",
+      static_cast<unsigned long long>(reused_1), static_cast<unsigned long long>(reused_2),
+      static_cast<unsigned long long>(reused_3), restored_1.first.c_str(),
+      restored_1.second.c_str());
+  (void)retained_3;
   // The repeat check at one fixed composition.
   drop_checkpoints();
   const auto first = cohort();

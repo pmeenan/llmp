@@ -2086,7 +2086,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
         const auto position = static_cast<std::uint32_t>(it->key.token_count);
         if (position < tokens.size() &&
             (prompt == nullptr || prompt->MediaSafePrefix(position) == position) &&
-            it->layout == KeptLayout() && CommonPrefix(it->tokens, tokens) == position) {
+            it->layout == KeptLayout() && it->tokens.size() == position &&
+            CommonPrefix(it->tokens, tokens) == position) {
           ++it->active_transfers;
           auto ticket = prefix_transfers_.Acquire(it->key.endpoint_digest);
           std::optional<std::uint32_t> leader_slot{};
@@ -2674,7 +2675,7 @@ std::uint64_t Llm::shared_prefix_reuses() const {
 }
 
 std::size_t Llm::ReusableSharedPrefix(std::span<const std::int32_t> tokens) const {
-  if (tokens.size() <= 1 || shared_prefix_checkpoints_.empty()) return 0;
+  if (turnless_ || tokens.size() <= 1 || shared_prefix_checkpoints_.empty()) return 0;
   const auto now = Clock::now();
   if (const auto hit = prefix_index_.FindLongest(PrefixDomainFor(), tokens, now, retention_)) {
     const auto it = std::ranges::find_if(

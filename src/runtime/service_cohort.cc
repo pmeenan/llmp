@@ -141,9 +141,10 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
   // reuse preference, never conversation identity or retention policy:
   // the branch whose state this prompt can actually reuse the most of
   // (Llm::ReusablePrefix: its live history continued, or a turn
-  // checkpoint inside the common prefix); with none, an empty branch,
-  // then the least recently used, so a new conversation does not
-  // discard an idle one's state while an empty branch is free.
+  // checkpoint inside the common prefix); with none, the lowest-index
+  // empty branch (independent of Clear() timestamps), then the least
+  // recently used idle branch, so a new conversation does not discard
+  // an idle one's state while an empty branch is free.
   std::size_t slot = cohort_.size();
   std::size_t best = 0;
   bool best_empty = false;
@@ -165,9 +166,9 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     const std::size_t reusable = literal != nullptr ? 0 : model.ReusablePrefix(**branch, wanted);
     const bool empty = !(*branch)->HasRetainedState();
     const Clock::time_point used = model.LastUsed(**branch);
-    const bool better =
-        slot == cohort_.size() || reusable > best ||
-        (reusable == best && ((empty && !best_empty) || (empty == best_empty && used < best_used)));
+    const bool better = slot == cohort_.size() || reusable > best ||
+                        (reusable == best &&
+                         ((empty && !best_empty) || (!empty && !best_empty && used < best_used)));
     if (better) {
       slot = i;
       best = reusable;
