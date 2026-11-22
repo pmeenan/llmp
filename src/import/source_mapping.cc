@@ -363,7 +363,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
        !std::ranges::all_of(table.containers, [](std::string_view c) { return c == "gguf"; })))
     return Invalid();
   if (table.stage_recipe != nullptr) {
-    if ((container != "gguf" && container != "safetensors" && container != "mlx") ||
+    if ((container != "gguf" && container != "safetensors" && container != "mlx" &&
+         container != "pytorch_zip") ||
         !std::ranges::contains(table.containers, container) || !spec::ValidateMapping(table) ||
         !table.slots.empty() || !table.tensors.empty() || !table.params.empty() ||
         !table.tensor_aliases.empty() || !table.key_aliases.empty() ||
@@ -372,7 +373,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         !table.policies.empty() || !table.reads.empty() || table.draft != nullptr ||
         table.companion != nullptr || table.pipeline != spec::PipelineKind::kImage ||
         table.role != table.stage_recipe->role || table.stage != table.stage_recipe->name ||
-        table.ignored_tensor_prefixes.size() > 8)
+        table.ignored_tensor_prefixes.size() > 16)
       return Invalid();
     for (const auto pattern : table.ignored_tensors)
       if (!nd::Pattern(pattern)) return Invalid();

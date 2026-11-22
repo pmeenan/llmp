@@ -47,6 +47,7 @@
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_siglip.h"
+#include "spec/mappings/kokoro.h"
 #include "spec/mappings/whisper.h"
 #include "spec/names.h"
 #include "spec/spec.h"
@@ -1809,6 +1810,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Qwen3TtsCodecMapping(),   &mappings::Qwen3TtsTalkerMapping(),
       &mappings::Qwen3TtsPredictorMapping(), &mappings::Qwen3TtsSpeakerMapping(),
       &mappings::InklingMapping(),
+      &mappings::KokoroPredictorMapping(), &mappings::KokoroAcousticMapping(),
+      &mappings::KokoroSourceMapping(),    &mappings::KokoroGeneratorMapping(),
       &mappings::WhisperEncoderMapping(),  &mappings::WhisperDecoderMapping()};
   return all;
 }
@@ -2406,7 +2409,7 @@ Status ValidateMapping(const Mapping& m) {
         !m.row_indices.empty() || !m.semantic.empty() ||
         m.null_semantics.size() > kMaxMappingRules || !m.tensor_presence.empty() ||
         !m.semantic_tensors.empty() || !m.dialects.empty() ||
-        m.ignored_tensors.size() > kMaxMappingRules || m.ignored_tensor_prefixes.size() > 8)
+        m.ignored_tensors.size() > kMaxMappingRules || m.ignored_tensor_prefixes.size() > 16)
       return Refuse(where,
                     "a configured spatial mapping needs one matching denoiser or VAE recipe");
     // Its config's keys the recipe does not read (import/image_pipeline.cc

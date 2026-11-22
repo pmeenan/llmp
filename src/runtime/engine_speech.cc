@@ -30,8 +30,10 @@
 
 #include "base/json.h"
 #include "chat/audio.h"
+#include "chat/kokoro_g2p.h"
 #include "chat/speech_prompt.h"
 #include "execution/sampling.h"
+#include "ir/signal.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/service_request.h"
 #include "tokenizer/hf.h"
@@ -153,6 +155,7 @@ Status EngineSpeech::Setup() {
     return {};  // the pipeline serves nothing on the route; its setup stands
   };
   if (token() == nullptr) {
+    if (architecture() == "KokoroModel") return SetupKokoro();
     if (audio_input_ && audio_input_->mel.style == chat::MelStyle::kWhisper) return SetupWhisper();
     return refuse("the composition has no talker (token stage)");
   }
@@ -253,6 +256,7 @@ std::expected<std::vector<float>, std::string> EngineSpeech::RunSpeakerEncoder(
 }
 
 std::vector<std::string> EngineSpeech::speakers() const {
+  if (kokoro_) return kokoro_voices_;
   std::vector<std::string> out;
   if (controls_)
     for (const auto& s : controls_->speakers) out.push_back(s.name);
@@ -261,7 +265,64 @@ std::vector<std::string> EngineSpeech::speakers() const {
 
 std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpeechRequest& request,
                                                             RequestMemory* memory) const {
-  if (!serves_ || !controls_)
+  if (!serves_)
+    return std::unexpected(
+        Refusal(std::format("model '{}' does not serve speech synthesis: {}", name(), why_not_),
+                "model", "invalid_model_type"));
+  if (kokoro_) {
+    if (request.stream)
+      return std::unexpected(
+          Refusal(std::format("model '{}' returns its waveform whole (stream false)", name()),
+                  "stream", "unsupported_parameter"));
+    if (request.instructions && !request.instructions->empty())
+      return std::unexpected(
+          Refusal(std::format("model '{}' does not support style instructions", name()),
+                  "instructions", "unsupported_parameter"));
+    if (auto refused = RefuseCloning(request, name(), &voices_))
+      return std::unexpected(std::move(*refused));
+    if (!std::isfinite(request.speed) || request.speed < 0.25F || request.speed > 4.0F)
+      return std::unexpected(
+          Refusal("speed must be a finite number between 0.25 and 4.0", "speed"));
+    std::string voice = Lower(request.voice);
+    if (voice.empty()) {
+      if (std::ranges::binary_search(kokoro_voices_, "af_heart")) {
+        voice = "af_heart";
+      } else if (!kokoro_voices_.empty()) {
+        voice = kokoro_voices_.front();
+      }
+    }
+    if (!std::ranges::binary_search(kokoro_voices_, voice)) {
+      std::string names;
+      for (std::size_t i = 0; i < std::min<std::size_t>(kokoro_voices_.size(), 10); ++i)
+        names += (names.empty() ? "" : ", ") + kokoro_voices_[i];
+      if (kokoro_voices_.size() > 10) names += ", ...";
+      return std::unexpected(
+          Refusal(std::format("voice '{}' is not one of model '{}''s voices ({})", request.voice,
+                              name(), names),
+                  "voice"));
+    }
+    const std::string_view lang = request.language ? std::string_view(*request.language) : "auto";
+    auto british = chat::KokoroSelectEnglishDialect(lang, voice);
+    if (!british) {
+      return std::unexpected(
+          Refusal(british.error(), request.language ? "language" : "voice",
+                  "unsupported_parameter"));
+    }
+    const std::string phonemes = chat::KokoroEnglishG2p(request.input, *british);
+    auto chunks = chat::KokoroChunkPhonemes(
+        phonemes, *kokoro_,
+        kokoro_->max_position_embeddings > 2 ? kokoro_->max_position_embeddings - 2 : 510);
+    if (!chunks) return std::unexpected(Refusal(chunks.error(), "input"));
+    FrameInput in;
+    in.tokens = chunks->front().input_ids;
+    in.max_frames = 1;
+    in.kokoro_chunks = std::move(*chunks);
+    in.kokoro_voice = std::move(voice);
+    in.speed = request.speed;
+    in.choice.seed = request.seed.value_or(service_detail::RandomSeed());
+    return in;
+  }
+  if (!controls_)
     return std::unexpected(
         Refusal(std::format("model '{}' does not serve speech synthesis: {}", name(), why_not_),
                 "model", "invalid_model_type"));
@@ -524,6 +585,7 @@ std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::Synthe
     std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on,
     RequestMemory* memory) {
   if (!serves_) return std::unexpected(why_not_);
+  if (kokoro_) return SynthesizeKokoro(inputs, go_on, memory);
   std::vector<FrameInput> batch;
   batch.reserve(inputs.size());
   for (const auto* input : inputs) batch.push_back(*input);
@@ -1183,6 +1245,354 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
   }
 
   return out;
+}
+
+// ------------------------------------------------------------------ Kokoro-82M
+
+Status EngineSpeech::SetupKokoro() {
+  const auto refuse = [this](std::string why) -> Status {
+    why_not_ = std::move(why);
+    return {};
+  };
+  if (token_config_.empty()) return refuse("the kokoro composition keeps no config.json");
+  if (stages().typed.size() != 4)
+    return refuse(std::format("kokoro expects 4 typed stages, got {}", stages().typed.size()));
+  if (kokoro_voices_.empty() || !kokoro_voice_loader_)
+    return refuse("the kokoro composition keeps no voice packs");
+  auto vocab = chat::ReadKokoroVocab(token_config_);
+  if (!vocab) return refuse(vocab.error());
+  kokoro_ = std::move(*vocab);
+  sample_rate_ = chat::kKokoroSampleRate;
+  serves_ = true;
+  why_not_.clear();
+  return {};
+}
+
+std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::SynthesizeKokoroBatch(
+    std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on,
+    RequestMemory* memory) {
+  const auto make_err = [](int status, std::string message, std::string_view type) {
+    return api::Error{.status = status,
+                      .type = std::string(type),
+                      .message = std::move(message),
+                      .param = {},
+                      .code = std::string(type)};
+  };
+  std::vector<std::expected<std::vector<float>, api::Error>> results(inputs.size());
+  if (!kokoro_ || !kokoro_voice_loader_) {
+    for (auto& slot : results)
+      slot = std::unexpected(make_err(500, "kokoro is not initialized", "server_error"));
+    return results;
+  }
+  const auto hann = chat::KokoroHannWindow(chat::kKokoroStftNfft);
+
+  for (std::size_t r = 0; r < inputs.size(); ++r) {
+    const FrameInput& item = *inputs[r];
+    const auto item_live = [&]() -> bool {
+      if (item.go_on && !item.go_on()) return false;
+      if (go_on && !go_on()) return false;
+      return true;
+    };
+    const auto cancel_err = [&]() {
+      return make_err(499, "speech cancelled during execution", "cancelled");
+    };
+    if (!item_live()) {
+      results[r] = std::unexpected(cancel_err());
+      continue;
+    }
+
+    // Load voice pack (cached per voice name).
+    const std::vector<float>* pack = nullptr;
+    {
+      const std::scoped_lock lock(kokoro_voice_mutex_);
+      auto it = kokoro_voice_cache_.find(item.kokoro_voice);
+      if (it == kokoro_voice_cache_.end()) {
+        auto loaded = kokoro_voice_loader_(item.kokoro_voice);
+        if (!loaded) {
+          results[r] = std::unexpected(make_err(500, loaded.error(), "server_error"));
+          continue;
+        }
+        it = kokoro_voice_cache_.emplace(item.kokoro_voice, std::move(*loaded)).first;
+      }
+      pack = &it->second;
+    }
+
+    std::vector<float> waveform;
+    MemoryCharge waveform_charge;
+    std::optional<api::Error> item_error;
+    for (std::size_t ci = 0; ci < item.kokoro_chunks.size(); ++ci) {
+      if (!item_live()) {
+        item_error = cancel_err();
+        break;
+      }
+      const auto& chunk = item.kokoro_chunks[ci];
+      const std::uint32_t t_len = static_cast<std::uint32_t>(chunk.input_ids.size());
+      if (t_len < 3 || chunk.phoneme_count == 0 ||
+          chunk.phoneme_count > chat::kKokoroVoiceRows) {
+        item_error = make_err(400, "invalid Kokoro phoneme chunk length", "invalid_request_error");
+        break;
+      }
+
+      const std::size_t row_off =
+          static_cast<std::size_t>(chunk.phoneme_count - 1) * chat::kKokoroStyleDim;
+      std::array<float, 128> s_dec{}, s_style{};
+      std::copy_n(pack->data() + row_off, 128, s_dec.begin());
+      std::copy_n(pack->data() + row_off + 128, 128, s_style.begin());
+
+      // Segment 0: Predictor (input_ids [1, T, 1, 1], port 0 = s_style [1, 1, 128, 1]).
+      std::vector<float> pred_out;
+      {
+        const std::array<components::SpatialInput, 1> port_specs{components::SpatialInput{
+            .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32}};
+        std::array<std::vector<std::byte>, 1> port_bytes;
+        const auto s_bytes = std::as_bytes(std::span<const float>(s_style));
+        port_bytes[0].assign(s_bytes.begin(), s_bytes.end());
+        const PipelineOwner owner{
+            .rows = t_len,
+            .staged = std::as_bytes(std::span<const std::int32_t>(chunk.input_ids)),
+            .shape = components::SpatialShape{1, t_len, 1, 1},
+            .ports = port_specs,
+            .port_bytes = port_bytes,
+            .segment = 0,
+        };
+        auto out0 = RunSegment(std::span(&owner, 1), item_live);
+        if (!out0) {
+          item_error = !item_live()
+                           ? cancel_err()
+                           : make_err(500, "kokoro predictor failed: " + out0.error(),
+                                      "server_error");
+          break;
+        }
+        pred_out = std::move(out0->front().values);
+      }
+      if (pred_out.size() != std::size_t{t_len} * 1202) {
+        item_error = make_err(500, "kokoro predictor output size mismatch", "server_error");
+        break;
+      }
+
+      // Compute durations and build aligned [en, asr] of shape [F, 1, 1152, 1].
+      std::vector<std::uint32_t> pred_dur(t_len, 1);
+      std::uint64_t total_frames = 0;
+      bool bad_dur = false;
+      for (std::uint32_t t = 0; t < t_len; ++t) {
+        double dur = 0.0;
+        for (std::uint32_t k = 0; k < 50; ++k) {
+          const double logit =
+              static_cast<double>(pred_out[(std::size_t{1152 + k} * t_len) + t]);
+          dur += 1.0 / (1.0 + std::exp(-logit));
+        }
+        dur /= static_cast<double>(item.speed);
+        if (!std::isfinite(dur) || dur > 65536.0) {
+          bad_dur = true;
+          break;
+        }
+        const auto d_int = static_cast<std::int64_t>(std::nearbyint(dur));
+        pred_dur[t] = static_cast<std::uint32_t>(std::max<std::int64_t>(1, d_int));
+        total_frames += pred_dur[t];
+      }
+      if (bad_dur || total_frames == 0 || total_frames > 65536) {
+        item_error = make_err(400, "kokoro predicted frame count out of bounds",
+                              "invalid_request_error");
+        break;
+      }
+      const auto f_len = static_cast<std::uint32_t>(total_frames);
+      const std::uint32_t f2_len = f_len * 2;
+      const std::uint32_t wav_len = f2_len * chat::kKokoroUpsampleScale;
+      const std::uint32_t stft_frames = (wav_len / chat::kKokoroStftHop) + 1;
+      const std::uint64_t istft_elems =
+          (std::uint64_t{2} * ((chat::kKokoroStftNfft / 2) + 1) * chat::kKokoroStftNfft) +
+          (std::uint64_t{chat::kKokoroStftNfft} * chat::kKokoroStftNfft) + wav_len;
+
+      // Account for all per-chunk host intermediates: en_asr, acoustic_out,
+      // sine_waves, har_source, ForwardStft padded, har, istft_packed, and
+      // generator port_bytes copies.
+      MemoryCharge chunk_charge;
+      const std::uint64_t host_bytes =
+          (std::uint64_t{f_len} * 1152 * sizeof(float)) +
+          (std::uint64_t{f2_len} * 513 * sizeof(float)) +
+          (std::uint64_t{wav_len} * chat::kKokoroHarmonics * sizeof(float)) +
+          (std::uint64_t{wav_len} * sizeof(float)) +
+          ((std::uint64_t{wav_len} + chat::kKokoroStftNfft) * sizeof(float)) +
+          (std::uint64_t{stft_frames} * 22 * sizeof(float) * 2) +
+          (istft_elems * sizeof(float) * 2) + (std::uint64_t{128} * sizeof(float) * 2);
+      if (memory != nullptr && !chunk_charge.Add(*memory, host_bytes)) {
+        item_error = api::MemoryRefusal(*memory, host_bytes, "kokoro synthesis chunk");
+        break;
+      }
+
+      std::vector<float> en_asr(std::size_t{f_len} * 1152, 0.0F);
+      for (std::uint32_t c = 0; c < 1152; ++c) {
+        float* dst = en_asr.data() + (std::size_t{c} * f_len);
+        const float* src = pred_out.data() + (std::size_t{c} * t_len);
+        std::size_t off = 0;
+        for (std::uint32_t t = 0; t < t_len; ++t) {
+          std::fill_n(dst + off, pred_dur[t], src[t]);
+          off += pred_dur[t];
+        }
+      }
+      pred_out.clear();
+      pred_out.shrink_to_fit();
+
+      if (!item_live()) {
+        item_error = cancel_err();
+        break;
+      }
+
+      // Segment 1: Acoustic (en_asr [F, 1, 1152, 1], port 0 = s_style, port 1 = s_dec).
+      std::vector<float> acoustic_out;
+      {
+        const std::array<components::SpatialInput, 2> port_specs{
+            components::SpatialInput{
+                .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
+            components::SpatialInput{
+                .owner = 0, .slot = 1, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
+        };
+        std::array<std::vector<std::byte>, 2> port_bytes;
+        const auto s0 = std::as_bytes(std::span<const float>(s_style));
+        const auto s1 = std::as_bytes(std::span<const float>(s_dec));
+        port_bytes[0].assign(s0.begin(), s0.end());
+        port_bytes[1].assign(s1.begin(), s1.end());
+        const PipelineOwner owner{
+            .rows = f_len,
+            .staged = std::as_bytes(std::span<const float>(en_asr)),
+            .shape = components::SpatialShape{f_len, 1, 1152, 1},
+            .ports = port_specs,
+            .port_bytes = port_bytes,
+            .segment = 1,
+        };
+        auto out1 = RunSegment(std::span(&owner, 1), item_live);
+        if (!out1) {
+          item_error = !item_live()
+                           ? cancel_err()
+                           : make_err(500, "kokoro acoustic stage failed: " + out1.error(),
+                                      "server_error");
+          break;
+        }
+        acoustic_out = std::move(out1->front().values);
+      }
+      if (acoustic_out.size() != std::size_t{f2_len} * 513) {
+        item_error = make_err(500, "kokoro acoustic output size mismatch", "server_error");
+        break;
+      }
+      if (!item_live()) {
+        item_error = cancel_err();
+        break;
+      }
+
+      const std::span<const float> dec_x(acoustic_out.data(), std::size_t{f2_len} * 512);
+      const std::span<const float> f0_pred(acoustic_out.data() + (std::size_t{f2_len} * 512),
+                                           f2_len);
+
+      // Host SineGen -> Segment 2 (source: m_source.l_linear + tanh).
+      const auto sine_waves =
+          chat::KokoroSineGen(f0_pred, item.choice.seed + ci, item.kokoro_zero_noise);
+      std::vector<float> har_source;
+      {
+        const PipelineOwner owner{
+            .rows = wav_len,
+            .staged = std::as_bytes(std::span<const float>(sine_waves)),
+            .shape = components::SpatialShape{wav_len, 1, chat::kKokoroHarmonics, 1},
+            .segment = 2,
+        };
+        auto out2 = RunSegment(std::span(&owner, 1), item_live);
+        if (!out2) {
+          item_error = !item_live()
+                           ? cancel_err()
+                           : make_err(500, "kokoro source stage failed: " + out2.error(),
+                                      "server_error");
+          break;
+        }
+        har_source = std::move(out2->front().values);
+      }
+      if (har_source.size() != wav_len) {
+        item_error = make_err(500, "kokoro source output size mismatch", "server_error");
+        break;
+      }
+      if (!item_live()) {
+        item_error = cancel_err();
+        break;
+      }
+
+      // Host forward STFT + packed iSTFT constants -> Segment 3 (generator).
+      const auto har = chat::KokoroForwardStft(har_source);
+      auto istft_c = ir::MakeIstftConstants(chat::kKokoroStftNfft, chat::kKokoroStftHop, hann,
+                                            stft_frames);
+      if (!istft_c) {
+        item_error = make_err(500, "kokoro istft constants: " + istft_c.error(), "server_error");
+        break;
+      }
+      std::vector<float> istft_packed;
+      istft_packed.reserve(istft_c->basis.size() + istft_c->overlap.size() +
+                           istft_c->envelope.size());
+      istft_packed.insert(istft_packed.end(), istft_c->basis.begin(), istft_c->basis.end());
+      istft_packed.insert(istft_packed.end(), istft_c->overlap.begin(), istft_c->overlap.end());
+      istft_packed.insert(istft_packed.end(), istft_c->envelope.begin(), istft_c->envelope.end());
+
+      {
+        const std::array<components::SpatialInput, 3> port_specs{
+            components::SpatialInput{
+                .owner = 0, .slot = 0, .shape = {1, 1, 128, 1}, .encoding = format::Encoding::kF32},
+            components::SpatialInput{.owner = 0,
+                                     .slot = 1,
+                                     .shape = {stft_frames, 1, 22, 1},
+                                     .encoding = format::Encoding::kF32},
+            components::SpatialInput{.owner = 0,
+                                     .slot = 2,
+                                     .shape = {istft_packed.size(), 1, 1, 1},
+                                     .encoding = format::Encoding::kF32},
+        };
+        std::array<std::vector<std::byte>, 3> port_bytes;
+        const auto s_b = std::as_bytes(std::span<const float>(s_dec));
+        const auto h_b = std::as_bytes(std::span<const float>(har));
+        const auto i_b = std::as_bytes(std::span<const float>(istft_packed));
+        port_bytes[0].assign(s_b.begin(), s_b.end());
+        port_bytes[1].assign(h_b.begin(), h_b.end());
+        port_bytes[2].assign(i_b.begin(), i_b.end());
+        const PipelineOwner owner{
+            .rows = f2_len,
+            .staged = std::as_bytes(dec_x),
+            .shape = components::SpatialShape{f2_len, 1, 512, 1},
+            .ports = port_specs,
+            .port_bytes = port_bytes,
+            .segment = 3,
+        };
+        auto out3 = RunSegment(std::span(&owner, 1), item_live);
+        if (!out3) {
+          item_error = !item_live()
+                           ? cancel_err()
+                           : make_err(500, "kokoro generator stage failed: " + out3.error(),
+                                      "server_error");
+          break;
+        }
+        const auto& wav = out3->front().values;
+        const std::uint64_t wav_bytes = std::uint64_t{wav.size()} * sizeof(float);
+        if (memory != nullptr && !waveform_charge.Add(*memory, wav_bytes)) {
+          item_error = api::MemoryRefusal(*memory, wav_bytes, "kokoro cumulative waveform");
+          break;
+        }
+        waveform.insert(waveform.end(), wav.begin(), wav.end());
+      }
+    }
+    if (item_error) {
+      results[r] = std::unexpected(std::move(*item_error));
+    } else {
+      results[r] = std::move(waveform);
+    }
+  }
+  return results;
+}
+
+std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::SynthesizeKokoro(
+    std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on,
+    RequestMemory* memory) {
+  auto per = SynthesizeKokoroBatch(inputs, go_on, memory);
+  std::vector<std::vector<float>> outputs;
+  outputs.reserve(per.size());
+  for (auto& slot : per) {
+    if (!slot) return std::unexpected(slot.error().message);
+    outputs.push_back(std::move(*slot));
+  }
+  return outputs;
 }
 
 }  // namespace llmp::runtime

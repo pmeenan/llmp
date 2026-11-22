@@ -146,21 +146,42 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       return Error("a composition without a token stage takes no encoder");
     if (!admission->token_component && admission->stages.kind == spec::PipelineKind::kSpeech &&
         !admission->typed.empty()) {
-      // A Whisper encoder-decoder speech composition (slice WH): its encoder's
-      // audio.input contract and its decoder artifact's config, generation
-      // controls and tokenizer metadata.
-      if (auto audio = AudioInputOf(admission->typed.front().stages.front()))
-        parts.audio_input = std::move(*audio);
-      for (std::size_t k = 0; k < composition->components().size(); ++k) {
-        if (composition->components()[k].role != "decoder") continue;
-        const auto& dec = *artifacts[k];
-        for (const auto& [name, into] : std::array<std::pair<std::string_view, std::string*>, 4>{
-                 {{"config.json", &parts.token_config},
-                  {"generation_config.json", &parts.token_generation},
-                  {"tokenizer.json", &parts.decoder_tokenizer},
-                  {"tokenizer_config.json", &parts.decoder_tokenizer_config}}})
-          if (auto read = ReadKept(dec, name, "the decoder", *into); !read)
-            return Error(read.error());
+      if (composition->architecture() == "KokoroModel") {
+        // Kokoro-82M speech composition (slice P6c): config.json and voices/*.pt
+        // are kept verbatim in the composition metadata.
+        const auto cfg = composition->Metadata("config.json");
+        if (!cfg) return Error("the kokoro composition keeps no config.json");
+        parts.token_config = std::string(*cfg);
+        for (const auto& src : composition->sources()) {
+          const std::string_view n = src.name;
+          if (n.starts_with("voices/") && n.ends_with(".pt") && n.size() > 10) {
+            parts.kokoro_voices.emplace_back(n.substr(7, n.size() - 10));
+          }
+        }
+        std::ranges::sort(parts.kokoro_voices);
+        parts.kokoro_voice_loader = [composition](std::string_view voice)
+            -> std::expected<std::vector<float>, std::string> {
+          const auto bytes = composition->Metadata(std::format("voices/{}.pt", voice));
+          if (!bytes) return std::unexpected(std::format("voice '{}' not found in composition", voice));
+          return chat::KokoroParseVoicePt(*bytes);
+        };
+      } else {
+        // A Whisper encoder-decoder speech composition (slice WH): its encoder's
+        // audio.input contract and its decoder artifact's config, generation
+        // controls and tokenizer metadata.
+        if (auto audio = AudioInputOf(admission->typed.front().stages.front()))
+          parts.audio_input = std::move(*audio);
+        for (std::size_t k = 0; k < composition->components().size(); ++k) {
+          if (composition->components()[k].role != "decoder") continue;
+          const auto& dec = *artifacts[k];
+          for (const auto& [name, into] : std::array<std::pair<std::string_view, std::string*>, 4>{
+                   {{"config.json", &parts.token_config},
+                    {"generation_config.json", &parts.token_generation},
+                    {"tokenizer.json", &parts.decoder_tokenizer},
+                    {"tokenizer_config.json", &parts.decoder_tokenizer_config}}})
+            if (auto read = ReadKept(dec, name, "the decoder", *into); !read)
+              return Error(read.error());
+        }
       }
     }
     if (admission->token_component) {
@@ -374,6 +395,12 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
             components::DecisionPortShapes({.rows = 1, .questions = 1, .options = 1, .tokens = 1});
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
+      } else if (composition->architecture() == "KokoroModel" && takes_ports) {
+        ports = {components::SpatialInput{.owner = 0,
+                                          .slot = 0,
+                                          .shape = {1, 1, 128, 1},
+                                          .encoding = format::Encoding::kF32}};
+        port_bytes.emplace_back(128 * 4);
       } else if (takes_ports) {
         // A tap stage whose port 0 is frame codes and port 1 their
         // sampling rows (the Qwen3-TTS code predictor's, P6a-2d, P6a-2h):

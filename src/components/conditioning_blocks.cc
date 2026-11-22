@@ -20,10 +20,17 @@ namespace {
 // hardtanh (Qwen-Image's VAE output, an audio codec's clamp to [-1, 1]),
 // silu, relu (Gemma 4's audio subsampling, slice P4) and gelu_erf (a codec's
 // ConvNeXt blocks, nn.GELU(), slice P6a-1).
-constexpr std::array<std::string_view, 6> kElementwiseActivations{"hardtanh", "silu", "relu",
-                                                                  "gelu_erf", "tanh", "sigmoid"};
+constexpr std::array<std::string_view, 10> kElementwiseActivations{
+    "hardtanh", "silu", "relu", "gelu_erf", "gelu_tanh", "tanh", "sigmoid", "leaky_relu", "exp",
+    "sin"};
 constexpr std::array kElementwiseActivationParams{
-    ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations}};
+    ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations},
+    ParamSpec{.name = "negative_slope",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = -10.0,
+              .most = 10.0,
+              .fallback = 0.01}};
 std::expected<SpatialShape, std::string> ActivationElementwiseShape(
     const Instance& in, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
   if (auxiliary || !SpatialElements(shape) ||
@@ -44,10 +51,21 @@ std::expected<SpatialValue, std::string> ActivationElementwiseEmit(SpatialFragme
     value = f.builder.Unary(f.input, ir::UnaryFn::kRelu);
   } else if (activation == "gelu_erf") {
     value = f.builder.Unary(f.input, ir::UnaryFn::kGeluErf);
+  } else if (activation == "gelu_tanh") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kGeluTanh);
   } else if (activation == "tanh") {
     value = f.builder.Unary(f.input, ir::UnaryFn::kTanh);
   } else if (activation == "sigmoid") {
     value = f.builder.Unary(f.input, ir::UnaryFn::kSigmoid);
+  } else if (activation == "leaky_relu") {
+    const auto slope = static_cast<float>(f.instance.params.Real("negative_slope"));
+    const auto pos = f.builder.Unary(f.input, ir::UnaryFn::kRelu);
+    const auto neg = f.builder.Sub(f.input, pos);
+    value = f.builder.Add(pos, f.builder.Scale(neg, slope));
+  } else if (activation == "exp") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kExp);
+  } else if (activation == "sin") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kSin);
   } else {
     value = f.builder.Unary(f.input, ir::UnaryFn::kSilu);
   }
@@ -61,6 +79,7 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
     return std::unexpected("elementwise activation reference operands differ");
   io.output.resize(io.input.size());
   const auto activation = io.instance.params.Name("activation");
+  const double slope = io.instance.params.Real("negative_slope");
   for (std::size_t i = 0; i < io.input.size(); ++i) {
     const auto x = static_cast<float>(io.input[i]);
     if (activation == "hardtanh") {
@@ -69,10 +88,21 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
       io.output[i] = std::max(x, 0.0F);
     } else if (activation == "gelu_erf") {
       io.output[i] = static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)));
+    } else if (activation == "gelu_tanh") {
+      constexpr double kSqrt2OverPi = 0.7978845608028654;
+      const double xd = static_cast<double>(x);
+      io.output[i] =
+          0.5 * xd * (1.0 + std::tanh(kSqrt2OverPi * (xd + (0.044715 * xd * xd * xd))));
     } else if (activation == "tanh") {
       io.output[i] = std::tanh(x);
     } else if (activation == "sigmoid") {
       io.output[i] = 1.0F / (1.0F + std::exp(-x));
+    } else if (activation == "leaky_relu") {
+      io.output[i] = x >= 0.0F ? static_cast<double>(x) : slope * static_cast<double>(x);
+    } else if (activation == "exp") {
+      io.output[i] = std::exp(static_cast<double>(x));
+    } else if (activation == "sin") {
+      io.output[i] = std::sin(static_cast<double>(x));
     } else {
       io.output[i] = static_cast<float>(x / (1.0F + std::exp(-x)));
     }
@@ -80,7 +110,7 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
   return {};
 }
 const SpatialOps kActivationElementwise{ActivationElementwiseShape, ActivationElementwiseEmit,
-                                        ActivationElementwiseReference, 1};
+                                        ActivationElementwiseReference, 6};
 
 std::optional<std::uint64_t> Count(SpatialShape s) { return SpatialElements(s); }
 std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {

@@ -471,11 +471,8 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
   if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
     return false;
   }
-  if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && node->ne[2] == 1 && node->ne[3] == 1 &&
-      src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
-      ggml_is_contiguous(node) && ggml_cuda_should_use_mmvf(src1, cc, warp_size, /*ne11=*/1)) {
-    return false;
-  }
+  // When src0->ne[1] == 1 and ne11 > MMVF_MAX_BATCH_SIZE, upstream uses a
+  // transposed vector product; ops.cu SelectMulMat routes it to cuBLAS here.
   // F32 weights never take MMF (TF32 MMA): ops.cu SelectMulMat.
   return src0->type == GGML_TYPE_F32 ||
          !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb,

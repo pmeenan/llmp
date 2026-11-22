@@ -24,6 +24,7 @@
 #include "cli/cli.h"
 #include "import/archive_input.h"
 #include "import/decision_pipeline.h"
+#include "import/files.h"
 #include "import/image_pipeline.h"
 #include "import/image_reuse.h"
 #include "import/normalize.h"
@@ -282,6 +283,149 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
                       .artifact = parts[0].id,
                       .architecture = architectures[0]}},
       .files = {},
+      .expected = {},
+      .spec = std::move(composed),
+      .variant = std::string(variant),
+  });
+  if (!composition) return Failure(err, composition.error());
+  return Print(out, Outcome(*composition, err)) ? 0 : kExitFailure;
+}
+
+// A Kokoro-82M checkpoint: predictor, acoustic, source and generator stages,
+// composed as a four-stage speech pipeline keeping config.json and voices/*.pt
+// verbatim in the composition (slice P6c).
+int ImportKokoro(const std::filesystem::path& source, const std::filesystem::path& store,
+                 std::uint64_t metadata, std::string_view variant, std::FILE* out,
+                 std::FILE* err) {
+  const std::string source_text = source.string();
+  const std::string store_text = store.string();
+  const std::string mib = std::to_string(metadata >> 20U);
+  struct Part {
+    std::string_view role, component;
+    std::string id;
+  };
+  // Pipeline order: predictor (0), acoustic (1), source (2), generator (3).
+  std::array<Part, 4> parts{Part{"predictor", "predictor", {}}, Part{"acoustic", "acoustic", {}},
+                            Part{"source", "source", {}}, Part{"generator", "generator", {}}};
+  for (auto& part : parts) {
+    std::vector<std::string_view> args{source_text, "--store",     store_text,    "--metadata-mib",
+                                       mib,         "--component", part.component};
+    if (!variant.empty()) {
+      args.emplace_back("--variant");
+      args.push_back(variant);
+    }
+    std::unique_ptr<std::FILE, CloseFile> printed(std::tmpfile());
+    if (!printed) return Failure(err, {.rule = import::Rule::kIo, .reason = "no temporary file"});
+    if (const int code = Import(args, printed.get(), err); code != 0) return code;
+    const std::string text = ReadBack(printed.get());
+    const auto space = text.rfind(' ');
+    if (space == std::string::npos || text.size() < space + 65)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} import printed no artifact", part.role)});
+    part.id = text.substr(space + 1, 64);
+    if (!Print(out, text)) return kExitFailure;
+  }
+  std::vector<spec::Stage> stages;
+  std::vector<std::string> architectures;
+  for (const auto& part : parts) {
+    auto opened = artifact::Artifact::Open(store / part.id);
+    if (!opened || opened->id() != part.id)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} artifact does not reopen", part.role)});
+    auto model = spec::StoredSpec(*opened);
+    if (!model || model->stages.size() != 1)
+      return Failure(err,
+                     {.rule = import::Rule::kUnsupported,
+                      .reason = std::format("the {} artifact holds no one-stage spec", part.role)});
+    stages.push_back(std::move(model->stages.front()));
+    architectures.push_back(opened->model().architecture);
+  }
+  // Components in sorted role order: acoustic (0), generator (1), predictor (2), source (3).
+  spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech, .stages = {}};
+  stages[0].name = "predictor";
+  stages[0].artifact = 2;
+  stages[1].name = "acoustic";
+  stages[1].artifact = 0;
+  stages[2].name = "source";
+  stages[2].artifact = 3;
+  stages[3].name = "generator";
+  stages[3].artifact = 1;
+  composed.stages = std::move(stages);
+  spec::Canonicalize(composed);
+  if (auto valid = spec::Validate(composed); !valid)
+    return Failure(err, {.rule = import::Rule::kUnsupported,
+                         .reason = "the kokoro composition's spec: " + valid.error()});
+  if (auto graph = spec::PipelineStagesOf(composed); !graph)
+    return Failure(err, {.rule = import::Rule::kUnsupported,
+                         .reason = "the kokoro composition's stages: " + graph.error()});
+
+  // Collect config.json and voices/*.pt as kept composition files, bounded by
+  // --metadata-mib and confined to `source`.
+  std::vector<import::SourceFile> kept_files;
+  std::uint64_t kept_bytes = 0;
+  const auto add_kept = [&](const std::filesystem::path& path,
+                            std::string name) -> std::expected<void, import::Error> {
+    if (!import::ResolvesInside(source, path)) {
+      return std::unexpected(
+          import::Error{.rule = import::Rule::kEscape,
+                        .reason = "kokoro metadata file resolves outside source directory"});
+    }
+    auto opened = import::OpenCheckpointFile(path, import::kNoItem);
+    if (!opened) return std::unexpected(opened.error());
+    std::uint64_t next_total = 0;
+    if (__builtin_add_overflow(kept_bytes, opened->bytes, &next_total) || next_total > metadata) {
+      return std::unexpected(
+          import::Error{.rule = import::Rule::kBounds,
+                        .reason = "kokoro kept metadata exceeds --metadata-mib budget"});
+    }
+    kept_bytes = next_total;
+    kept_files.push_back({
+        .name = std::move(name),
+        .path = path,
+        .bytes = opened->bytes,
+        .device = opened->device,
+        .inode = opened->inode,
+    });
+    return {};
+  };
+  if (auto ok = add_kept(source / "config.json", "config.json"); !ok)
+    return Failure(err, ok.error());
+  std::error_code ec;
+  const auto voices_dir = source / "voices";
+  if (std::filesystem::is_directory(voices_dir, ec) && !ec) {
+    std::vector<std::filesystem::path> voice_paths;
+    std::filesystem::directory_iterator v_it(voices_dir, ec);
+    if (ec) {
+      return Failure(err, {.rule = import::Rule::kIo,
+                           .reason = "cannot list kokoro voices directory"});
+    }
+    for (const auto& entry : v_it) {
+      std::error_code item_ec;
+      const bool regular = entry.is_regular_file(item_ec);
+      if (item_ec) continue;
+      if (regular && entry.path().extension() == ".pt") {
+        voice_paths.push_back(entry.path());
+      }
+    }
+    std::ranges::sort(voice_paths);
+    for (const auto& vp : voice_paths) {
+      if (auto ok = add_kept(vp, "voices/" + vp.filename().string()); !ok)
+        return Failure(err, ok.error());
+    }
+  }
+  const auto& info = base::GetBuildInfo();
+  const std::string build =
+      info.commit.empty() ? "unknown" : std::string(info.commit) + (info.modified ? ".dirty" : "");
+  auto composition = import::WriteComposition({
+      .store = store,
+      .lock = nullptr,
+      .build = build,
+      .architecture = "KokoroModel",
+      .components = {{.role = "acoustic", .artifact = parts[1].id, .architecture = architectures[1]},
+                     {.role = "generator", .artifact = parts[3].id, .architecture = architectures[3]},
+                     {.role = "predictor", .artifact = parts[0].id, .architecture = architectures[0]},
+                     {.role = "source", .artifact = parts[2].id, .architecture = architectures[2]}},
+      .files = std::move(kept_files),
       .expected = {},
       .spec = std::move(composed),
       .variant = std::string(variant),
@@ -700,6 +844,10 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   if (input->container == "safetensors" && input->architecture == "whisper") {
     if (target || !reuse.empty()) return usage();
     return ImportWhisper(source, store, metadata, variant, out, err);
+  }
+  if (input->container == "pytorch_zip" && input->architecture == "kokoro") {
+    if (target || !reuse.empty()) return usage();
+    return ImportKokoro(source, store, metadata, variant, out, err);
   }
   if (import::IsImagePipeline(*input)) {
     if (target) return usage();

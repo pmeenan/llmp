@@ -1053,9 +1053,15 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
             return Fail(Rule::kBounds, "tensor extent exceeds storage bounds", file_index);
           }
 
-          auto shape = format::ShapeOf(dims);
-          if (!shape) {
+          // GGML's innermost-first axis order (matching safetensors.cc), while
+          // t.dims keeps PyTorch's outermost-first order.
+          if (dims.size() > format::kMaxDims) {
             return Fail(Rule::kContainer, "invalid tensor dimensions for Shape", file_index);
+          }
+          format::Shape shape;
+          shape.rank = static_cast<std::uint8_t>(dims.size());
+          for (std::size_t d = 0; d < dims.size(); ++d) {
+            shape.ne[d] = dims[dims.size() - 1 - d];
           }
 
           const auto encoding = format::EncodingOfDtype(s_info.dtype);
@@ -1067,7 +1073,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           t.dtype = s_info.dtype;
           t.format.encoding = *encoding;
           t.format.layout = format::Layout::kDense;
-          t.format.shape = *shape;
+          t.format.shape = shape;
           t.part = format::PartRole::kData;
           t.extent.file = file_index;
           t.extent.offset = s_info.offset + (storage_offset * s_info.elem_bytes);
@@ -1224,8 +1230,9 @@ std::expected<Checkpoint, Error> ReadPytorchZipFile(const std::filesystem::path&
     return Fail(Rule::kContainer, "mmap failed for PyTorch zip archive", 0);
   }
 
-  auto res = ParsePytorchZip(
-      std::span<const std::byte>(static_cast<const std::byte*>(addr), opened->bytes), 0);
+  const auto span = std::span<const std::byte>(static_cast<const std::byte*>(addr), opened->bytes);
+  auto res = ParsePytorchZip(span, 0);
+  const auto digest = base::Sha256().Update(span).Finish();
   ::munmap(addr, opened->bytes);
 
   if (!res) {
@@ -1238,6 +1245,7 @@ std::expected<Checkpoint, Error> ReadPytorchZipFile(const std::filesystem::path&
       .bytes = opened->bytes,
       .device = opened->device,
       .inode = opened->inode,
+      .parsed = {.bytes = opened->bytes, .sha256 = digest},
   };
   return res;
 }
@@ -1245,8 +1253,15 @@ std::expected<Checkpoint, Error> ReadPytorchZipFile(const std::filesystem::path&
 std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path& directory) {
   std::error_code ec;
   std::vector<std::filesystem::path> pth_files;
-  for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".pth") {
+  std::filesystem::directory_iterator dir_it(directory, ec);
+  if (ec) {
+    return Fail(Rule::kIo, "cannot list Kokoro directory");
+  }
+  for (const auto& entry : dir_it) {
+    std::error_code item_ec;
+    const bool regular = entry.is_regular_file(item_ec);
+    if (item_ec) continue;
+    if (regular && entry.path().extension() == ".pth") {
       pth_files.push_back(entry.path());
     }
   }
@@ -1257,6 +1272,9 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
     return Fail(Rule::kShards, "multiple .pth model files found in Kokoro directory");
   }
   const std::filesystem::path& model_path = pth_files[0];
+  if (!ResolvesInside(directory, model_path)) {
+    return Fail(Rule::kEscape, "Kokoro .pth file resolves outside source directory");
+  }
 
   auto model_ckpt = ReadPytorchZipFile(model_path);
   if (!model_ckpt) {
@@ -1266,46 +1284,85 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
   Checkpoint c = std::move(*model_ckpt);
   c.architecture = "kokoro";
 
-  // Check for config.json to populate metadata and architecture
-  auto cfg_file = OpenCheckpointFileIfPresent(directory / "config.json", kNoItem);
-  if (cfg_file && *cfg_file) {
+  // Check for config.json to populate metadata and architecture (fail closed).
+  constexpr std::uint64_t kConfigMaxBytes = std::uint64_t{1024} * 1024;
+  const auto cfg_path = directory / "config.json";
+  auto cfg_file = OpenCheckpointFileIfPresent(cfg_path, kNoItem);
+  if (!cfg_file) {
+    return std::unexpected(cfg_file.error());
+  }
+  if (*cfg_file) {
+    if (!ResolvesInside(directory, cfg_path)) {
+      return Fail(Rule::kEscape, "Kokoro config.json resolves outside source directory");
+    }
+    if ((*cfg_file)->bytes > kConfigMaxBytes) {
+      return Fail(Rule::kBounds, "Kokoro config.json exceeds size limit");
+    }
     std::string text(static_cast<std::size_t>((*cfg_file)->bytes), '\0');
-    if (auto ok = ReadExactly((*cfg_file)->fd.get(), 0, std::as_writable_bytes(std::span(text)), 0);
-        ok) {
-      if (auto doc = json::Parse(text, json::Limits{.max_bytes = std::size_t{1024} * 1024,
-                                                    .max_depth = 16,
-                                                    .max_values = 1024});
-          doc && doc->root().is_object()) {
-        std::string model_type;
-        bool has_istftnet = false;
-        bool has_plbert = false;
-        for (std::size_t i = 0; i < doc->root().size(); ++i) {
-          const auto key = doc->root().key(i);
-          const auto val = doc->root().member(i);
-          if (key == "model_type" && val.is_string()) {
-            model_type = std::string(val.string());
-          } else if (key == "istftnet" && val.is_object()) {
-            has_istftnet = true;
-          } else if (key == "plbert" && val.is_object()) {
-            has_plbert = true;
-          }
-          if (const auto iv = val.int64()) {
-            c.metadata.push_back({.key = std::string(key), .value = *iv});
-          } else if (const auto fv = val.float64()) {
-            c.metadata.push_back({.key = std::string(key), .value = *fv});
-          } else if (val.is_string()) {
-            c.metadata.push_back({.key = std::string(key), .value = std::string(val.string())});
-          } else if (val.is_bool()) {
-            c.metadata.push_back({.key = std::string(key), .value = val.boolean()});
+    if (auto ok = ReadExactly((*cfg_file)->fd.get(), 0, std::as_writable_bytes(std::span(text)),
+                              kNoItem);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    auto doc = json::Parse(
+        text, json::Limits{.max_bytes = static_cast<std::size_t>(kConfigMaxBytes),
+                           .max_depth = 16,
+                           .max_values = 1024});
+    if (!doc || !doc->root().is_object()) {
+      return Fail(Rule::kConfig, "Kokoro config.json is malformed");
+    }
+    std::string model_type;
+    bool has_istftnet = false;
+    bool has_plbert = false;
+    const auto record_scalar = [&](const std::string& k, const json::Value& v) {
+      if (const auto iv = v.int64()) {
+        c.metadata.push_back({.key = k, .value = *iv});
+      } else if (const auto fv = v.float64()) {
+        c.metadata.push_back({.key = k, .value = *fv});
+      } else if (v.is_string()) {
+        c.metadata.push_back({.key = k, .value = std::string(v.string())});
+      } else if (v.is_bool()) {
+        c.metadata.push_back({.key = k, .value = v.boolean()});
+      } else if (v.is_array()) {
+        std::vector<std::int64_t> ints;
+        bool all_int = true;
+        for (std::size_t j = 0; j < v.size(); ++j) {
+          if (const auto elem = v.at(j).int64()) {
+            ints.push_back(*elem);
+          } else {
+            all_int = false;
+            break;
           }
         }
-        std::ranges::sort(c.metadata, {}, &MetaEntry::key);
-        if (!model_type.empty()) {
-          c.architecture = std::move(model_type);
-        } else if (has_istftnet && has_plbert) {
-          c.architecture = "kokoro";
+        if (all_int && !ints.empty()) {
+          c.metadata.push_back({.key = k, .value = std::move(ints)});
         }
       }
+    };
+    for (std::size_t i = 0; i < doc->root().size(); ++i) {
+      const auto key = doc->root().key(i);
+      const auto val = doc->root().member(i);
+      if (key == "model_type" && val.is_string()) {
+        model_type = std::string(val.string());
+      } else if (key == "istftnet" && val.is_object()) {
+        has_istftnet = true;
+        for (std::size_t j = 0; j < val.size(); ++j) {
+          record_scalar("istftnet." + std::string(val.key(j)), val.member(j));
+        }
+      } else if (key == "plbert" && val.is_object()) {
+        has_plbert = true;
+        for (std::size_t j = 0; j < val.size(); ++j) {
+          record_scalar("plbert." + std::string(val.key(j)), val.member(j));
+        }
+      } else {
+        record_scalar(std::string(key), val);
+      }
+    }
+    std::ranges::sort(c.metadata, {}, &MetaEntry::key);
+    if (!model_type.empty()) {
+      c.architecture = std::move(model_type);
+    } else if (has_istftnet && has_plbert) {
+      c.architecture = "kokoro";
     }
   }
 
@@ -1318,21 +1375,33 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
 
   // Scan voices/ subfolder if present
   const auto voices_dir = directory / "voices";
-  if (std::filesystem::is_directory(voices_dir, ec)) {
+  ec.clear();
+  if (std::filesystem::is_directory(voices_dir, ec) && !ec) {
     std::vector<std::filesystem::path> voice_paths;
-    for (const auto& entry : std::filesystem::directory_iterator(voices_dir, ec)) {
-      if (entry.is_regular_file() && entry.path().extension() == ".pt") {
+    std::filesystem::directory_iterator v_it(voices_dir, ec);
+    if (ec) {
+      return Fail(Rule::kIo, "cannot list Kokoro voices directory");
+    }
+    for (const auto& entry : v_it) {
+      std::error_code item_ec;
+      const bool regular = entry.is_regular_file(item_ec);
+      if (item_ec) continue;
+      if (regular && entry.path().extension() == ".pt") {
         voice_paths.push_back(entry.path());
       }
     }
     std::ranges::sort(voice_paths);
 
     for (const auto& vpath : voice_paths) {
+      if (!ResolvesInside(directory, vpath)) {
+        return Fail(Rule::kEscape, "Kokoro voice file resolves outside source directory");
+      }
       const auto v_file_idx = static_cast<std::uint32_t>(c.files.size());
       auto v_ckpt = ReadPytorchZipFile(vpath);
       if (!v_ckpt) {
         return std::unexpected(v_ckpt.error());
       }
+      v_ckpt->files[0].name = "voices/" + vpath.filename().string();
       c.files.push_back(std::move(v_ckpt->files[0]));
       const std::string voice_name = vpath.stem().string();
       for (auto& t : v_ckpt->tensors) {

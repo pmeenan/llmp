@@ -704,6 +704,8 @@ Status EnginePipeline::SetupOnce() {
   audio_input_ = std::move(parts->audio_input);
   speaker_audio_input_ = std::move(parts->speaker_audio_input);
   speaker_identity_ = std::move(parts->speaker_identity);
+  kokoro_voices_ = std::move(parts->kokoro_voices);
+  kokoro_voice_loader_ = std::move(parts->kokoro_voice_loader);
   if (token_) {
     // Every request's branch is cleared after its token work: nothing is
     // a conversation to checkpoint.

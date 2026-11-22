@@ -39,13 +39,16 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "catalog/catalog.h"
+#include "chat/kokoro_g2p.h"
 #include "chat/speech_prompt.h"
 #include "components/decision_head.h"
 #include "components/spatial.h"
@@ -196,6 +199,11 @@ struct FrameInput {
   // Whether its client still waits, checked between frames: a request it
   // ends stops generating (it leaves the batch with the frames it has).
   std::function<bool()> go_on{};
+  // Kokoro-82M prepared phoneme chunks, selected voice name, and speed (P6c).
+  std::vector<chat::KokoroPhonemeChunk> kokoro_chunks{};
+  std::string kokoro_voice{};
+  float speed = 1.0F;
+  bool kokoro_zero_noise = false;
 };
 struct FrameOutput {
   std::vector<std::int32_t> codes{};  // [frames, groups], a frame's together
@@ -360,6 +368,10 @@ struct EnginePipelineParts {
   // (P6a-Base; EngineSpeech).
   std::optional<AudioInput> speaker_audio_input{};
   std::string speaker_identity{};
+  // Kokoro-82M voice names and lazy voice-pack loader from composition metadata (P6c).
+  std::vector<std::string> kokoro_voices{};
+  std::function<std::expected<std::vector<float>, std::string>(std::string_view)>
+      kokoro_voice_loader{};
 };
 // NOLINTEND(readability-redundant-member-init)
 using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
@@ -504,6 +516,9 @@ class EnginePipeline : public Served {
   std::optional<AudioInput> audio_input_;
   std::optional<AudioInput> speaker_audio_input_;
   std::string speaker_identity_;
+  std::vector<std::string> kokoro_voices_;
+  std::function<std::expected<std::vector<float>, std::string>(std::string_view)>
+      kokoro_voice_loader_;
 
  private:
   Status SetupOnce();
@@ -627,6 +642,8 @@ class EngineSpeech final : public EnginePipeline {
   // Whether the route is served (the talker's controls read and a codec
   // after its frame loop); `why_not` names what is missing otherwise.
   bool serves() const { return serves_; }
+  // Whether this speech pipeline is a Kokoro-82M four-stage composition.
+  bool is_kokoro() const { return kokoro_.has_value(); }
   // Whether /v1/audio/transcriptions is served (Whisper encoder-decoder, WH).
   bool serves_transcription() const { return serves_transcription_; }
   const std::string& why_not() const { return why_not_; }
@@ -647,6 +664,11 @@ class EngineSpeech final : public EnginePipeline {
   // generated together, then decoded together; F32 samples a request.
   // `go_on` is checked between units (a cancel).
   std::expected<std::vector<std::vector<float>>, std::string> Synthesize(
+      std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on = {},
+      RequestMemory* memory = nullptr);
+  // Kokoro-82M batch synthesis with per-request error/499/503 isolation and
+  // cumulative RequestMemory accounting.
+  std::vector<std::expected<std::vector<float>, api::Error>> SynthesizeKokoroBatch(
       std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on = {},
       RequestMemory* memory = nullptr);
   // Run the bound speaker encoder (typed segment 2) on log-mel features
@@ -681,6 +703,10 @@ class EngineSpeech final : public EnginePipeline {
     std::vector<std::int32_t> begin_suppress_tokens{};
   };
   Status SetupWhisper();
+  Status SetupKokoro();
+  std::expected<std::vector<std::vector<float>>, std::string> SynthesizeKokoro(
+      std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on,
+      RequestMemory* memory);
   VoiceCache voices_;
   bool serves_ = false;
   bool serves_transcription_ = false;
@@ -688,6 +714,9 @@ class EngineSpeech final : public EnginePipeline {
   std::optional<chat::Qwen3TtsControls> controls_;
   std::optional<WhisperControls> whisper_;
   std::unique_ptr<tokenizer::Tokenizer> whisper_tokenizer_;
+  std::optional<chat::KokoroVocab> kokoro_;
+  std::mutex kokoro_voice_mutex_;
+  std::unordered_map<std::string, std::vector<float>> kokoro_voice_cache_;
   FrameRules rules_{};
   FrameChoice defaults_{};
   execution::SamplingParams stated_code0_{}, stated_codes_{};

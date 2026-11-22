@@ -549,13 +549,15 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
         break;
     }
   }
-  // A speech encoder-decoder pipeline (Whisper, slice WH): two typed encoder
-  // stages (audio encoder + autoregressive decoder), no token stage.
-  const bool speech_enc_dec = spec.pipeline == PipelineKind::kSpeech && !out.token &&
-                              out.typed.size() == 2 &&
-                              spec.stages[out.typed[0]].role == StageRole::kEncoder &&
-                              spec.stages[out.typed[1]].role == StageRole::kEncoder;
-  const bool needs_token = spec.pipeline != PipelineKind::kVideo && !speech_enc_dec;
+  // A typed-only speech pipeline (Whisper encoder-decoder, slice WH; Kokoro-82M
+  // multi-stage TTS, slice P6c): typed encoder stages driven directly by request
+  // edges, with no autoregressive LLM token stage.
+  const bool speech_typed_only =
+      spec.pipeline == PipelineKind::kSpeech && !out.token && !out.typed.empty() &&
+      std::ranges::all_of(out.typed, [&](std::uint16_t idx) {
+        return spec.stages[idx].role == StageRole::kEncoder;
+      });
+  const bool needs_token = spec.pipeline != PipelineKind::kVideo && !speech_typed_only;
   if (needs_token && (!out.token || *out.token != 0))
     return Refuse(kWhere, std::format("a {} pipeline's one token stage must come first",
                                       PipelineName(spec.pipeline)));
@@ -568,7 +570,7 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
     if (s.reads.size() > 1) return Refuse(at, "a typed stage reads at most one other stage");
     PipelineEdge edge{.to = index};
     if (s.reads.empty()) {
-      if (speech_enc_dec) {
+      if (speech_typed_only) {
         edge.kind = PipelineEdgeKind::kRequest;
         edge.from = index;
       } else if (spec.pipeline == PipelineKind::kSpeech &&

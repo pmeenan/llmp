@@ -75,7 +75,8 @@ constexpr std::string_view kUnclassifiedConfig =
 // A transformers-style config (safetensors, MLX, EXL3): its keys are refused
 // unless classified (the mapping's, or spec::HfProvenanceKeys).
 bool HfConfigSource(std::string_view container) {
-  return container == "safetensors" || container == "mlx" || container == "exl3";
+  return container == "safetensors" || container == "mlx" || container == "exl3" ||
+         container == "pytorch_zip";
 }
 // A source value stated as JSON null: what the source states as "no value".
 bool IsNull(const MetaValue* value) {
@@ -553,7 +554,9 @@ std::string WeightName(std::string_view name, format::PartRole part) {
   return std::string(name);
 }
 bool IndexedSource(const Checkpoint& source, const spec::Mapping& table) {
-  if (source.container == "safetensors" || source.container == "mlx") return true;
+  if (source.container == "safetensors" || source.container == "mlx" ||
+      source.container == "pytorch_zip")
+    return true;
   if (source.container == "exl3") {
     return std::ranges::any_of(table.tensors, &spec::TensorRule::any_part);
   }

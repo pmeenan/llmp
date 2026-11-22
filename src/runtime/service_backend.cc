@@ -1554,71 +1554,73 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
   };
-  auto audio = speech->Synthesize(batch, go_on, memory_.get());
-  // A token step refused for room (its talker state's growth, before
-  // dispatch): the node's reclaim order frees room for it to grow past
-  // where it stopped (frames_room_bytes: as much again as it held, since a
-  // rerun starts from frame 0 and one step's worth would buy one step) and
-  // the batch runs again from its start
-  // (its seeds fixed, the same frames), as a serial request's refused unit
-  // runs again (SerialReclaim). Relief short of the refused step itself, or
-  // still refused, every member waiting is answered 503 (a retry may fit;
-  // D-102: the room is the real resource, never a time or count cap).
-  // A rerun on which no member still waiting got further than before
-  // (frames_reached: the relief taken back by what the rerun rebuilt or
-  // another placement restored) stops: 503, never a spin of reruns.
-  std::optional<std::vector<std::uint64_t>> last_reached;
-  while (!audio && speech->frames_refused_bytes() > 0 && go_on()) {
-    const auto& reached = speech->frames_reached();
-    if (last_reached) {
-      bool further = false;
-      for (std::size_t k = 0; k < live.size(); ++k)
-        if (exchanges[live[k]]->Continue() && k < reached.size() && k < last_reached->size() &&
-            reached[k] > (*last_reached)[k])
-          further = true;
-      if (!further) {
-        Say(log_,
-            std::format("{}'s speech batch was refused again no further: no progress", m->name()));
-        break;
-      }
+  std::vector<std::expected<std::vector<float>, api::Error>> per_audio;
+  if (speech->is_kokoro()) {
+    per_audio = speech->SynthesizeKokoroBatch(batch, go_on, memory_.get());
+    if (server_.node().TakeHangCancelled()) {
+      const api::Error hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
+      for (const auto i : live) out[i] = std::unexpected(hung);
+      return out;
     }
-    last_reached = reached;
-    const std::uint64_t step =
-        std::max<std::uint64_t>(speech->frames_refused_bytes(), kExtentBytes);
-    const std::uint64_t needed = std::max<std::uint64_t>(speech->frames_room_bytes(), step);
-    const std::uint64_t relieved = server_.RelieveRefusedState(needed);
-    Say(log_, std::format("{}'s speech batch was refused for room: {} of {} bytes relieved{}",
-                          m->name(), relieved, needed, relieved < step ? "" : ", running again"));
-    if (relieved < step) break;
-    audio = speech->Synthesize(batch, go_on, memory_.get());
-  }
-  if (!audio) {
-    std::optional<api::Error> hung;
-    if (server_.node().TakeHangCancelled())
-      hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
-    const bool room = speech->frames_refused_bytes() > 0;
-    // A member that stopped waiting is answered as cancelled (the batch's
-    // own stop when none waits), the rest with the refusal or the fault.
-    for (const auto i : live)
-      out[i] = std::unexpected(
-          hung ? *hung
-          : !exchanges[i]->Continue()
-              ? Failure(499, "speech cancelled during execution", "cancelled")
-          : room ? Failure(503, "the speech batch was refused for room: " + audio.error(),
-                           "capacity_refused")
-                 : Failure(500, audio.error(), "server_error"));
-    return out;
+  } else {
+    auto audio = speech->Synthesize(batch, go_on, memory_.get());
+    std::optional<std::vector<std::uint64_t>> last_reached;
+    while (!audio && speech->frames_refused_bytes() > 0 && go_on()) {
+      const auto& reached = speech->frames_reached();
+      if (last_reached) {
+        bool further = false;
+        for (std::size_t k = 0; k < live.size(); ++k)
+          if (exchanges[live[k]]->Continue() && k < reached.size() && k < last_reached->size() &&
+              reached[k] > (*last_reached)[k])
+            further = true;
+        if (!further) {
+          Say(log_,
+              std::format("{}'s speech batch was refused again no further: no progress", m->name()));
+          break;
+        }
+      }
+      last_reached = reached;
+      const std::uint64_t step =
+          std::max<std::uint64_t>(speech->frames_refused_bytes(), kExtentBytes);
+      const std::uint64_t needed = std::max<std::uint64_t>(speech->frames_room_bytes(), step);
+      const std::uint64_t relieved = server_.RelieveRefusedState(needed);
+      Say(log_, std::format("{}'s speech batch was refused for room: {} of {} bytes relieved{}",
+                            m->name(), relieved, needed, relieved < step ? "" : ", running again"));
+      if (relieved < step) break;
+      audio = speech->Synthesize(batch, go_on, memory_.get());
+    }
+    if (!audio) {
+      std::optional<api::Error> hung;
+      if (server_.node().TakeHangCancelled())
+        hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
+      const bool room = speech->frames_refused_bytes() > 0;
+      for (const auto i : live)
+        out[i] = std::unexpected(
+            hung ? *hung
+            : !exchanges[i]->Continue()
+                ? Failure(499, "speech cancelled during execution", "cancelled")
+            : room ? Failure(503, "the speech batch was refused for room: " + audio.error(),
+                             "capacity_refused")
+                   : Failure(500, audio.error(), "server_error"));
+      return out;
+    }
+    per_audio.reserve(audio->size());
+    for (auto& samples : *audio) per_audio.emplace_back(std::move(samples));
   }
   // Held while the batch's audio is encoded (each member's waveform and its
   // encoding).
   std::vector<MemoryCharge> charges(live.size());
   for (std::size_t k = 0; k < live.size(); ++k) {
     const auto i = live[k];
+    if (!per_audio[k]) {
+      out[i] = std::unexpected(std::move(per_audio[k].error()));
+      continue;
+    }
     if (!exchanges[i]->Continue()) {
       out[i] = std::unexpected(Failure(499, "speech cancelled during execution", "cancelled"));
       continue;
     }
-    auto& samples = (*audio)[k];
+    auto& samples = *per_audio[k];
     // Its waveform and its encoding are host memory (D-102: a real
     // resource), charged while it is encoded or refused (503). The decoded
     // waveforms exist before the charge, and the encoding outlives it into

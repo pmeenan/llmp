@@ -248,7 +248,7 @@ constexpr bool IsLowerWordChar(char c) {
 // converter folds norms), so a container this build does not know is
 // refused rather than read as some other one (D-113's version rule).
 constexpr bool IsContainerName(std::string_view s) {
-  return s == "exl3" || s == "gguf" || s == "mlx" || s == "safetensors";
+  return s == "exl3" || s == "gguf" || s == "mlx" || s == "pytorch_zip" || s == "safetensors";
 }
 
 // Dot-separated words [a-z][a-z0-9_]*, 1-64 characters: v1's fold names,

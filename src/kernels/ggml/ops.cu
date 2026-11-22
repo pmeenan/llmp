@@ -256,12 +256,14 @@ std::expected<MulMatPath, KernelFailure> SelectMulMat(const LaunchContext& launc
   if (ggml_cuda_should_use_mmvf(src0, device.cc, device.warp_size, ne11)) {
     return MulMatPath::kVector;
   }
+  // Upstream swaps operands for a transposed vector product when ne01 == 1 and
+  // ne11 > MMVF_MAX_BATCH_SIZE; cuBLAS computes the F32 1 x K x N GEMM directly.
   if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && node->ne[2] == 1 && node->ne[3] == 1 &&
       src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
       ggml_is_contiguous(node) &&
       ggml_cuda_should_use_mmvf(src1, device.cc, device.warp_size,
                                 /*ne11=*/1)) {
-    return Rejected("upstream takes the transposed vector product, which is not implemented");
+    return MulMatPath::kCublas;
   }
   // Not for F32 weights, unlike upstream: MMF's F32 tiles run TF32 MMA on
   // raw F32 bits (mma.cuh, m16n8k8 .tf32), a precision trade that is off by

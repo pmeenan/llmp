@@ -639,6 +639,13 @@ if(LLMP_CUDA)
                                                  llmp_test_golden)
   llmp_gpu_gtest(whisper_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Kokoro-82M end to end on /v1/audio/speech (slice P6c).
+  add_executable(kokoro_gpu_test kokoro_gpu_test.cc)
+  target_include_directories(kokoro_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(kokoro_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                llmp_test_golden)
+  llmp_gpu_gtest(kokoro_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
   target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
@@ -741,6 +748,9 @@ llmp_gtest(tool_grammar_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(speech_prompt_test speech_prompt_test.cc)
 target_link_libraries(speech_prompt_test PRIVATE llmp_chat llmp_json llmp_base)
 llmp_gtest(speech_prompt_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_executable(kokoro_g2p_test kokoro_g2p_test.cc)
+target_link_libraries(kokoro_g2p_test PRIVATE llmp_chat llmp_json llmp_base)
+llmp_gtest(kokoro_g2p_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(speech_prompt_models_test speech_prompt_test.cc)
 target_compile_definitions(speech_prompt_models_test PRIVATE LLMP_SPEECH_PROMPT_MODELS)
 target_include_directories(speech_prompt_models_test PRIVATE "${PROJECT_SOURCE_DIR}/tests"

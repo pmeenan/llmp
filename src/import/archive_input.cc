@@ -215,6 +215,9 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
                                                   const std::set<std::string>& weights,
                                                   const Indexed& indexed = {}) {
   if (weights.empty()) return Bad("import source has no archived weights");
+  if (archive.variants.empty() && weights.size() == 1 && weights.begin()->ends_with(".pth")) {
+    return *weights.begin();
+  }
   std::optional<std::string> selected;
   for (const auto& variant : archive.variants) {
     std::set<std::string> members;
@@ -321,22 +324,33 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
       if (std::ranges::any_of(variant.files, [&](const auto& name) {
             return name.starts_with(prefix) &&
                    (!direct || name.find('/', prefix.size()) == std::string::npos) &&
-                   (name.ends_with(".gguf") || name.ends_with(".safetensors"));
+                   (name.ends_with(".gguf") || name.ends_with(".safetensors") ||
+                    name.ends_with(".pth"));
           }))
         candidates.push_back(&variant);
     }
     if (!candidates.empty()) break;
   }
+  if (candidates.empty() && archive.variants.empty()) {
+    std::size_t pth_count = 0;
+    for (const auto& [name, entry] : archive.files) {
+      if (entry.present && name.starts_with(prefix) &&
+          name.find('/', prefix.size()) == std::string::npos && name.ends_with(".pth")) {
+        ++pth_count;
+      }
+    }
+    if (pth_count == 1) return path;
+  }
   if (candidates.size() != 1)
     return Bad("selected archive directory has zero or multiple variants");
   std::vector<std::string_view> weights;
-  bool safetensors = false;
+  bool dir_weights = false;
   for (const auto& name : candidates.front()->files)
     if (name.ends_with(".gguf"))
       weights.push_back(name);
-    else if (name.ends_with(".safetensors"))
-      safetensors = true;
-  if (!weights.empty() && safetensors)
+    else if (name.ends_with(".safetensors") || name.ends_with(".pth"))
+      dir_weights = true;
+  if (!weights.empty() && dir_weights)
     return Bad("selected archive variant mixes independent weight containers");
   if (!weights.empty()) {
     std::ranges::sort(weights);
@@ -368,7 +382,8 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveIden
   std::set<std::string> weights;
   for (const auto& file : source.files) {
     auto path = Relative(archive, file);
-    if (path && (path->ends_with(".gguf") || path->ends_with(".safetensors"))) {
+    if (path &&
+        (path->ends_with(".gguf") || path->ends_with(".safetensors") || path->ends_with(".pth"))) {
       weights.insert(std::move(*path));
     }
   }
@@ -496,7 +511,7 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     source_names.insert(std::move(*relative));
   }
   std::erase_if(source_names, [](const auto& name) {
-    return !name.ends_with(".gguf") && !name.ends_with(".safetensors");
+    return !name.ends_with(".gguf") && !name.ends_with(".safetensors") && !name.ends_with(".pth");
   });
   Indexed indexes;
   if (auto added = AddIndexes(archive, source.files, indexes); !added)
@@ -516,7 +531,8 @@ std::expected<void, Error> RecordArchiveComponentImport(const ArchiveInput& arch
   for (const auto& file : source.files) {
     auto relative = Relative(archive, file);
     if (!relative) return std::unexpected(relative.error());
-    if (relative->ends_with(".gguf") || relative->ends_with(".safetensors"))
+    if (relative->ends_with(".gguf") || relative->ends_with(".safetensors") ||
+        relative->ends_with(".pth"))
       weights.insert(std::move(*relative));
   }
   std::size_t outside = 0;
@@ -567,12 +583,19 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
     for (const auto& file : comp.files) {
       auto relative = Relative(archive, file);
       if (!relative) return std::unexpected(relative.error());
-      if (relative->ends_with(".safetensors")) {
+      if (relative->ends_with(".safetensors") || relative->ends_with(".pth")) {
         source_names.insert(std::move(*relative));
       }
     }
     if (auto added = AddIndexes(archive, comp.files, indexes); !added)
       return std::unexpected(added.error());
+  }
+  if (source_names.empty()) {
+    for (const auto& file : source.files) {
+      auto relative = Relative(archive, file);
+      if (!relative) return std::unexpected(relative.error());
+      if (relative->ends_with(".pth")) source_names.insert(std::move(*relative));
+    }
   }
   auto variant = SelectedVariant(archive, source_names, indexes);
   if (!variant) return std::unexpected(variant.error());

@@ -29,6 +29,7 @@
 #include "format/encoding.h"
 #include "ir/builder.h"
 #include "ir/graph.h"
+#include "ir/signal.h"
 #include "kernels/reference/exec.h"
 #include "model/state_contract.h"
 #include "planner/step_shape.h"
@@ -1503,6 +1504,142 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
               },
           },
   });
+  recipes.push_back({
+      .kind = "broadcast.sequence",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "style-to-seq",
+          .ref = MakeRef("broadcast.sequence", 1, {}),
+          .owner = SpatialOwner{0, {1, 1, 4, 1}},
+          .inputs = {SpatialInput{0, 0, {5, 1, 3, 1}}},
+          .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+          .tensors = {},
+          .general = true,
+      }},
+  });
+  recipes.push_back({
+      .kind = "lstm.sequence",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "bidir-f32",
+                  .ref = MakeRef("lstm.sequence", 1,
+                                 {P("in_channels", I(6)), P("hidden", I(4)),
+                                  P("bidirectional", B(true))},
+                                 {{"weight_ih", "w_ih"},
+                                  {"weight_hh", "w_hh"},
+                                  {"bias_ih", "b_ih"},
+                                  {"bias_hh", "b_hh"},
+                                  {"weight_ih_reverse", "w_ih_r"},
+                                  {"weight_hh_reverse", "w_hh_r"},
+                                  {"bias_ih_reverse", "b_ih_r"},
+                                  {"bias_hh_reverse", "b_hh_r"}}),
+                  .owner = SpatialOwner{0, {5, 1, 6, 1}},
+                  .tensors = {BoundTensor{"w_ih", ir::Dense(Encoding::kF32, ir::ShapeOf({6, 16}))},
+                              BoundTensor{"w_hh", ir::Dense(Encoding::kF32, ir::ShapeOf({4, 16}))},
+                              BoundTensor{"b_ih", ir::Dense(Encoding::kF32, ir::ShapeOf({16}))},
+                              BoundTensor{"b_hh", ir::Dense(Encoding::kF32, ir::ShapeOf({16}))},
+                              BoundTensor{"w_ih_r", ir::Dense(Encoding::kF32, ir::ShapeOf({6, 16}))},
+                              BoundTensor{"w_hh_r", ir::Dense(Encoding::kF32, ir::ShapeOf({4, 16}))},
+                              BoundTensor{"b_ih_r", ir::Dense(Encoding::kF32, ir::ShapeOf({16}))},
+                              BoundTensor{"b_hh_r", ir::Dense(Encoding::kF32, ir::ShapeOf({16}))}},
+                  .general = true,
+              },
+          },
+  });
+  recipes.push_back({
+      .kind = "norm.adain",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "instance",
+                  .ref = MakeRef("norm.adain", 1,
+                                 {P("channels", I(4)), P("style_dim", I(3)),
+                                  P("mode", N("instance")), P("eps", R(1e-5))},
+                                 {{"weight", "w"}, {"bias", "b"}}),
+                  .owner = SpatialOwner{0, {6, 1, 4, 1}},
+                  .inputs = {SpatialInput{0, 0, {1, 1, 3, 1}}},
+                  .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                  .tensors = {BoundTensor{"w", ir::Dense(Encoding::kF32, ir::ShapeOf({3, 8}))},
+                              BoundTensor{"b", ir::Dense(Encoding::kF32, ir::ShapeOf({8}))}},
+                  .general = true,
+              },
+              CatalogSpatialCase{
+                  .label = "layer",
+                  .ref = MakeRef("norm.adain", 1,
+                                 {P("channels", I(4)), P("style_dim", I(3)),
+                                  P("mode", N("layer")), P("eps", R(1e-5))},
+                                 {{"weight", "w"}, {"bias", "b"}}),
+                  .owner = SpatialOwner{0, {6, 1, 4, 1}},
+                  .inputs = {SpatialInput{0, 0, {1, 1, 3, 1}}},
+                  .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                  .tensors = {BoundTensor{"w", ir::Dense(Encoding::kF32, ir::ShapeOf({3, 8}))},
+                              BoundTensor{"b", ir::Dense(Encoding::kF32, ir::ShapeOf({8}))}},
+                  .general = true,
+              },
+          },
+  });
+  recipes.push_back({
+      .kind = "pad.sequence",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "reflect-left",
+          .ref = MakeRef("pad.sequence", 1,
+                         {P("left", I(1)), P("right", I(0)), P("mode", N("reflect"))}),
+          .owner = SpatialOwner{0, {5, 1, 3, 1}},
+          .general = true,
+      }},
+  });
+  recipes.push_back({
+      .kind = "snake.alpha",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("snake.alpha", 1, {P("channels", I(4))}, {{"alpha", "a"}}),
+          .owner = SpatialOwner{0, {5, 1, 4, 1}},
+          .tensors = {BoundTensor{
+              "a", format::TensorFormat{.encoding = Encoding::kF32,
+                                        .layout = format::Layout::kDense,
+                                        .shape = format::Shape{.ne = {1, 4, 1, 1}, .rank = 3}}}},
+          .general = true,
+      }},
+  });
+  recipes.push_back({
+      .kind = "upsample.sequence",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "x2",
+          .ref = MakeRef("upsample.sequence", 1, {P("factor", I(2))}),
+          .owner = SpatialOwner{0, {4, 1, 3, 1}},
+          .general = true,
+      }},
+  });
+  {
+    std::vector<float> win(8, 1.0F);
+    auto c = ir::MakeIstftConstants(8, 2, win, 5);
+    std::vector<double> packed;
+    if (c) {
+      packed.insert(packed.end(), c->basis.begin(), c->basis.end());
+      packed.insert(packed.end(), c->overlap.begin(), c->overlap.end());
+      packed.insert(packed.end(), c->envelope.begin(), c->envelope.end());
+    }
+    recipes.push_back({
+        .kind = "signal.istft",
+        .version = 1,
+        .cases = {CatalogSpatialCase{
+            .label = "exp-sin",
+            .ref = MakeRef("signal.istft", 1,
+                           {P("n_fft", I(8)), P("hop", I(2)), P("mode", N("exp_sin"))}),
+            .owner = SpatialOwner{0, {5, 1, 10, 1}},
+            .inputs = {SpatialInput{0, 0, {packed.size(), 1, 1, 1}}},
+            .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+            .general = true,
+            .port_values = {std::move(packed)},
+        }},
+    });
+  }
   recipes.push_back({
       .kind = "slice.spatial",
       .version = 1,

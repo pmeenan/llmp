@@ -287,7 +287,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
     std::span<const spec::RecipeExpansion::Tensor> recipe_inventory,
     std::span<const components::SpatialBuildOptions::Borrowed> lent,
     std::span<const std::string_view> import_folds) {
-  if (comp.container != "safetensors" && comp.container != "gguf")
+  if (comp.container != "safetensors" && comp.container != "gguf" &&
+      comp.container != "pytorch_zip")
     return Bad("image component uses an unsupported source container", Rule::kContainer);
   struct PhysicalExtent {
     std::uint32_t file = 0;

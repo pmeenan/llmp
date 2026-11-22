@@ -110,8 +110,12 @@ const ComponentDef& GluHalves();
 const ComponentDef& ConvDepthwise();
 const ComponentDef& AttentionRelative();
 // Audio codec decoders (codec_blocks.cc).
+const ComponentDef& BroadcastSequence();
 const ComponentDef& LookupCodebook();
 const ComponentDef& LookupChosen();
+const ComponentDef& LstmSequence();
+const ComponentDef& NormAdain();
+const ComponentDef& PadSequence();
 const ComponentDef& SampleRows();
 const ComponentDef& Conv1d();
 const ComponentDef& ConvCausal();
@@ -120,9 +124,12 @@ const ComponentDef& ConvTranspose();
 const ComponentDef& GatherSequence();
 const ComponentDef& MulSpatial();
 const ComponentDef& PoolSequence();
+const ComponentDef& SignalIstft();
+const ComponentDef& SnakeAlpha();
 const ComponentDef& SnakeBeta();
 const ComponentDef& ScaleChannel();
 const ComponentDef& MaskCausal();
+const ComponentDef& UpsampleSequence();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

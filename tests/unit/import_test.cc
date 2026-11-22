@@ -4449,5 +4449,55 @@ TEST_F(ImportSafetensorsFilesTest, AnchoredRegexGroupSuffixArrayFlatteningAndKok
   }
 }
 
+TEST(PytorchZipTest, KokoroDirectoryRejectsSymlinkEscapeAndMalformedConfig) {
+  namespace fs = std::filesystem;
+  const auto pkl = MakeSyntheticPickle("model.w", {2, 3}, "0", 6);
+  std::vector<std::byte> data(6 * 4, std::byte{0});
+  const auto zip = MakeSyntheticZip({{"archive/data.pkl", pkl}, {"archive/data/0", data}});
+
+  std::string tmpl = (fs::temp_directory_path() / "llmp-kokoro-sec-XXXXXX").string();
+  ASSERT_NE(mkdtemp(tmpl.data()), nullptr);
+  const fs::path root = tmpl;
+  struct Cleanup {
+    fs::path p;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } cleanup{root};
+
+  const fs::path dir = root / "kokoro";
+  const fs::path outside = root / "outside.pt";
+  ASSERT_TRUE(fs::create_directory(dir));
+  ASSERT_TRUE(fs::create_directory(dir / "voices"));
+  const auto write_bin = [](const fs::path& p, const std::vector<std::byte>& b) {
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+  };
+  write_bin(dir / "kokoro-v1_0.pth", zip);
+  write_bin(outside, zip);
+
+  // 1. Malformed config.json fails closed (Rule::kConfig).
+  {
+    std::ofstream f(dir / "config.json");
+    f << "{not valid json";
+  }
+  auto bad_cfg = ReadKokoroDirectory(dir);
+  ASSERT_FALSE(bad_cfg.has_value());
+  EXPECT_EQ(bad_cfg.error().rule, Rule::kConfig);
+
+  // 2. Valid config.json + symlinked voices/escape.pt outside dir fails closed (Rule::kPath).
+  {
+    std::ofstream f(dir / "config.json");
+    f << R"({"plbert":{"hidden_size":768},"istftnet":{"gen_istft_n_fft":20}})";
+  }
+  std::error_code ec;
+  fs::create_symlink(outside, dir / "voices" / "escape.pt", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  auto bad_link = ReadKokoroDirectory(dir);
+  ASSERT_FALSE(bad_link.has_value());
+  EXPECT_EQ(bad_link.error().rule, Rule::kEscape);
+}
+
 }  // namespace
 }  // namespace llmp::import
