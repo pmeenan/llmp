@@ -702,6 +702,8 @@ Status EnginePipeline::SetupOnce() {
   decoder_tokenizer_ = std::move(parts->decoder_tokenizer);
   decoder_tokenizer_config_ = std::move(parts->decoder_tokenizer_config);
   audio_input_ = std::move(parts->audio_input);
+  speaker_audio_input_ = std::move(parts->speaker_audio_input);
+  speaker_identity_ = std::move(parts->speaker_identity);
   if (token_) {
     // Every request's branch is cleared after its token work: nothing is
     // a conversation to checkpoint.
@@ -1408,17 +1410,28 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
       return begun;
     std::vector<std::unique_ptr<Llm::PromptSession>> sessions;
     std::vector<std::size_t> of;
+    std::vector<std::array<Llm::PromptMedia, 1>> media_storage(n);
     for (std::size_t i = 0; i < n; ++i) {
       if (!active[i]) continue;
       std::vector<std::int32_t> side;
       std::vector<std::int32_t> token;
+      std::span<const Llm::PromptMedia> media;
+      if (first && inputs[i].speaker_row && !inputs[i].speaker_embedding.empty()) {
+        media_storage[i][0] = Llm::PromptMedia{
+            .first = *inputs[i].speaker_row,
+            .rows = 1,
+            .values = inputs[i].speaker_embedding,
+            .bidirectional = false,
+        };
+        media = media_storage[i];
+      }
       if (!first) {
         side = rules.row(codes[i], inputs[i].trailing, out[i].frames - 1);
         token = {codes[i][0]};
       }
-      auto begun = first
-                       ? branches[i]->BeginSideStep(inputs[i].tokens, inputs[i].side, taps[i], true)
-                       : branches[i]->BeginSideStep(token, side, taps[i], false);
+      auto begun =
+          first ? branches[i]->BeginSideStep(inputs[i].tokens, inputs[i].side, taps[i], true, media)
+                : branches[i]->BeginSideStep(token, side, taps[i], false);
       if (!begun) {
         auto finished = FinishPrompts(sessions, Error(begun.error()));
         if (auto ended = node_.EndRequest(stream); !ended) {

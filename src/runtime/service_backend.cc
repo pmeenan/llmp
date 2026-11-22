@@ -1491,7 +1491,7 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
       out[i] = std::unexpected(std::move(*refused));
       continue;
     }
-    auto one = speech->Prepare(*requests[i]);
+    auto one = speech->Prepare(*requests[i], memory_.get());
     if (!one) {
       out[i] = std::unexpected(one.error());
       continue;
@@ -1534,6 +1534,17 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   for (const auto i : live) (void)exchanges[i]->Next(Phase::kPrefill, bounded(rows));
   drop_cancelled("after model swap");
   if (live.empty()) return out;
+  // Resolve cloned voices per request on the active model so a failing,
+  // over-budget, or cancelled cloning request never fails healthy peers and
+  // preserves its own HTTP status (400 / 413 / 499 / 500).
+  std::erase_if(live, [&](std::size_t i) {
+    auto resolved = speech->ResolveVoice(
+        *prepared[i], [exchange = exchanges[i]] { return exchange->Continue(); }, memory_.get());
+    if (resolved) return false;
+    out[i] = std::unexpected(std::move(resolved.error()));
+    return true;
+  });
+  if (live.empty()) return out;
   std::vector<const FrameInput*> batch;
   for (const auto i : live) {
     // A member its client left stops generating between frames.
@@ -1543,7 +1554,7 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
   const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
   };
-  auto audio = speech->Synthesize(batch, go_on);
+  auto audio = speech->Synthesize(batch, go_on, memory_.get());
   // A token step refused for room (its talker state's growth, before
   // dispatch): the node's reclaim order frees room for it to grow past
   // where it stopped (frames_room_bytes: as much again as it held, since a
@@ -1579,7 +1590,7 @@ NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* cons
     Say(log_, std::format("{}'s speech batch was refused for room: {} of {} bytes relieved{}",
                           m->name(), relieved, needed, relieved < step ? "" : ", running again"));
     if (relieved < step) break;
-    audio = speech->Synthesize(batch, go_on);
+    audio = speech->Synthesize(batch, go_on, memory_.get());
   }
   if (!audio) {
     std::optional<api::Error> hung;

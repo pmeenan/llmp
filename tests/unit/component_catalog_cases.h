@@ -988,6 +988,22 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                   .links = {},
                   .tensors = {},
               },
+              CatalogSpatialCase{
+                  .label = "tanh",
+                  .ref = MakeRef("activation.elementwise", 1, {P("activation", N("tanh"))}),
+                  .owner = SpatialOwner{0, {3, 1, 2, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "sigmoid",
+                  .ref = MakeRef("activation.elementwise", 1, {P("activation", N("sigmoid"))}),
+                  .owner = SpatialOwner{0, {3, 1, 2, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
           },
   });
 
@@ -1375,11 +1391,130 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
 
-  codec_case("conv.sequence",
-             {P("in_channels", I(4)), P("out_channels", I(2)), P("kernel", I(3)), P("stride", I(2)),
-              P("padding", I(1)), P("bias", B(true))},
-             {{.role = "kernel", .tensor = "k"}, {.role = "bias", .tensor = "b"}}, {6, 1, 4, 1},
-             {f32("k", {3, 4, 2}), f32("b", {2})});
+  recipes.push_back({
+      .kind = "conv.sequence",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "f32",
+                  .ref = MakeRef("conv.sequence", 1,
+                                 {P("in_channels", I(4)), P("out_channels", I(2)), P("kernel", I(3)),
+                                  P("stride", I(2)), P("padding", I(1)), P("bias", B(true))},
+                                 {{.role = "kernel", .tensor = "k"},
+                                  {.role = "bias", .tensor = "b"}}),
+                  .owner = SpatialOwner{0, {6, 1, 4, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {f32("k", {3, 4, 2}), f32("b", {2})},
+              },
+              CatalogSpatialCase{
+                  .label = "reflect-dilated",
+                  .ref = MakeRef("conv.sequence", 1,
+                                 {P("in_channels", I(3)), P("out_channels", I(2)), P("kernel", I(3)),
+                                  P("padding", I(2)), P("dilation", I(2)), P("bias", B(true)),
+                                  P("reflect", B(true))},
+                                 {{.role = "kernel", .tensor = "k"},
+                                  {.role = "bias", .tensor = "b"}}),
+                  .owner = SpatialOwner{0, {6, 1, 3, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {f32("k", {3, 3, 2}), f32("b", {2})},
+              },
+              CatalogSpatialCase{
+                  .label = "pointwise-k1",
+                  .ref = MakeRef("conv.sequence", 1,
+                                 {P("in_channels", I(4)), P("out_channels", I(3)), P("kernel", I(1)),
+                                  P("bias", B(true))},
+                                 {{.role = "kernel", .tensor = "k"},
+                                  {.role = "bias", .tensor = "b"}}),
+                  .owner = SpatialOwner{0, {5, 1, 4, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {f32("k", {1, 4, 3}), f32("b", {3})},
+              },
+              CatalogSpatialCase{
+                  .label = "pointwise-k1-t1",
+                  .ref = MakeRef("conv.sequence", 1,
+                                 {P("in_channels", I(4)), P("out_channels", I(3)), P("kernel", I(1)),
+                                  P("bias", B(true))},
+                                 {{.role = "kernel", .tensor = "k"},
+                                  {.role = "bias", .tensor = "b"}}),
+                  .owner = SpatialOwner{0, {1, 1, 4, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {f32("k", {1, 4, 3}), f32("b", {3})},
+              },
+          },
+  });
+  recipes.push_back({
+      .kind = "pool.sequence",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "mean",
+                  .ref = MakeRef("pool.sequence", 1, {P("mode", N("mean"))}),
+                  .owner = SpatialOwner{0, {5, 1, 3, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "stats_concat",
+                  .ref = MakeRef("pool.sequence", 1,
+                                 {P("mode", N("stats_concat")), P("eps", R(1e-12))}),
+                  .owner = SpatialOwner{0, {5, 1, 3, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "attentive_stats",
+                  .ref = MakeRef("pool.sequence", 1,
+                                 {P("mode", N("attentive_stats")), P("eps", R(1e-12))}),
+                  .owner = SpatialOwner{0, {5, 1, 3, 1}},
+                  .inputs = {SpatialInput{0, 0, {5, 1, 3, 1}}},
+                  .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                  .tensors = {},
+              },
+          },
+  });
+  recipes.push_back({
+      .kind = "mul.spatial",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "same-shape",
+                  .ref = MakeRef("mul.spatial", 1, {}),
+                  .owner = SpatialOwner{0, {4, 1, 3, 1}},
+                  .inputs = {SpatialInput{0, 0, {4, 1, 3, 1}}},
+                  .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                  .tensors = {},
+              },
+              CatalogSpatialCase{
+                  .label = "broadcast",
+                  .ref = MakeRef("mul.spatial", 1, {}),
+                  .owner = SpatialOwner{0, {4, 1, 3, 1}},
+                  .inputs = {SpatialInput{0, 0, {1, 1, 3, 1}}},
+                  .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                  .tensors = {},
+              },
+          },
+  });
+  recipes.push_back({
+      .kind = "slice.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "axis2-channels",
+          .ref = MakeRef("slice.spatial", 1, {P("axis", I(2)), P("rows", I(2)), P("start", I(2))}),
+          .owner = SpatialOwner{0, {4, 1, 6, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
   recipes.push_back({
       .kind = "attention.cross",
       .version = 1,

@@ -92,9 +92,15 @@ std::expected<AudioInput, std::string> AudioInputOf(const spec::Stage& stage) {
   }
   if (const spec::Param* p = c.Find("style")) {
     const auto* name = std::get_if<std::string>(&p->value);
-    if (name == nullptr || (*name != "gemma4" && *name != "whisper"))
-      return std::unexpected("audio.input's style is not gemma4 or whisper");
-    out.mel.style = *name == "whisper" ? chat::MelStyle::kWhisper : chat::MelStyle::kGemma4;
+    if (name == nullptr ||
+        (*name != "gemma4" && *name != "whisper" && *name != "slaney_magnitude"))
+      return std::unexpected("audio.input's style is not gemma4, whisper or slaney_magnitude");
+    if (*name == "whisper")
+      out.mel.style = chat::MelStyle::kWhisper;
+    else if (*name == "slaney_magnitude")
+      out.mel.style = chat::MelStyle::kSlaneyMagnitude;
+    else
+      out.mel.style = chat::MelStyle::kGemma4;
   }
   if (auto ok = chat::ValidateMelSpec(out.mel); !ok) return std::unexpected(ok.error());
   if (chat::MelFrames(out.mel.window, out.mel) > out.max_frames)

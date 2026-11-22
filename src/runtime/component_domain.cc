@@ -161,6 +161,13 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                   add(0, planner::Phase::kPrefill, width, rows, 1, false, true, false, false, true);
               !result)
             return Error(result.error());
+      // A side step's prompt chunk with injected rows (P6a-Base voice cloning:
+      // speaker embedding added onto the prompt's speaker row).
+      if (side_steps && injected_prompts && !greedy && (width == 1 || batching.front().join_prefill))
+        if (auto result =
+                add(0, planner::Phase::kPrefill, width, chunk, 1, false, true, true, false, true);
+            !result)
+          return Error(result.error());
       // A hidden prompt with injected rows (a decision record's images,
       // P1c): both at once.
       if (hidden_prompts && injected_prompts && !greedy &&

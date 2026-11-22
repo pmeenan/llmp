@@ -118,6 +118,8 @@ const ComponentDef& ConvCausal();
 const ComponentDef& ConvShort();
 const ComponentDef& ConvTranspose();
 const ComponentDef& GatherSequence();
+const ComponentDef& MulSpatial();
+const ComponentDef& PoolSequence();
 const ComponentDef& SnakeBeta();
 const ComponentDef& ScaleChannel();
 const ComponentDef& MaskCausal();

@@ -207,6 +207,18 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       // (Branch::BeginSideStep) are measured at setup too.
       token_options.side_steps =
           token_options.hidden_prompts && admission->stages.kind == spec::PipelineKind::kSpeech;
+      // An optional speaker encoder stage (segment 2, P6a-Base): read its
+      // audio.input contract and enable injected rows on side-step prompts so
+      // cloned speaker embeddings can be injected onto the prompt's speaker row.
+      if (admission->stages.kind == spec::PipelineKind::kSpeech &&
+          admission->typed.size() >= 3) {
+        if (auto spk_audio = AudioInputOf(admission->typed[2].stages.front())) {
+          parts.speaker_audio_input = std::move(*spk_audio);
+          parts.speaker_identity = composition->id();
+          token_options.injected_prompts = true;
+          token_options.media_rows = std::max<std::uint32_t>(token_options.media_rows, 1U);
+        }
+      }
       if (!entry.encoders.empty()) {
         // A token stage with its vision encoder (slice P1c: a decision
         // record's images), served as D-129's vision LLM is: its prompts

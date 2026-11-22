@@ -179,6 +179,16 @@ struct FrameInput {
   std::vector<std::int32_t> tokens{};    // the prompt's rows' history tokens
   std::vector<std::int32_t> side{};      // their side IDs, each row's together
   std::vector<std::int32_t> trailing{};  // the text IDs a frame's row adds
+  // Optional cloned speaker row and embedding (P6a-Base): when speaker_row is
+  // set, speaker_embedding is added to that prompt row via PromptMedia.
+  std::optional<std::uint32_t> speaker_row{};
+  std::vector<float> speaker_embedding{};
+  // Decoded reference audio awaiting voice resolution on the active device
+  // (populated by EngineSpeech::Prepare, resolved by Synthesize via VoiceCache).
+  std::vector<float> reference_pcm{};
+  std::uint32_t reference_rate = 0;
+  std::string reference_text{};
+  std::shared_ptr<MemoryCharge> reference_charge{};
   // Frames at most (EOS earlier ends it): upstream's max_new_tokens less one
   // (its last code 0 gets no codes).
   std::uint32_t max_frames = 0;
@@ -346,6 +356,10 @@ struct EnginePipelineParts {
   // encoder audio.input contract (slice WH; EngineSpeech).
   std::string decoder_tokenizer{}, decoder_tokenizer_config{};
   std::optional<AudioInput> audio_input{};
+  // An optional speech speaker encoder's audio.input contract and identity
+  // (P6a-Base; EngineSpeech).
+  std::optional<AudioInput> speaker_audio_input{};
+  std::string speaker_identity{};
 };
 // NOLINTEND(readability-redundant-member-init)
 using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
@@ -488,6 +502,8 @@ class EnginePipeline : public Served {
   std::string token_config_, token_generation_, codec_config_;  // EnginePipelineParts'
   std::string decoder_tokenizer_, decoder_tokenizer_config_;
   std::optional<AudioInput> audio_input_;
+  std::optional<AudioInput> speaker_audio_input_;
+  std::string speaker_identity_;
 
  private:
   Status SetupOnce();
@@ -619,12 +635,24 @@ class EngineSpeech final : public EnginePipeline {
   // The waveform's rate: the codec's config.json output_sample_rate.
   std::uint32_t sample_rate() const { return sample_rate_; }
   // A request's frame input (its own refusal is a 400, before any batch).
-  std::expected<FrameInput, api::Error> Prepare(const api::AudioSpeechRequest& request) const;
+  std::expected<FrameInput, api::Error> Prepare(const api::AudioSpeechRequest& request,
+                                                RequestMemory* memory = nullptr) const;
+  // Resolve a prepared request's cloned voice on the active device (per-request
+  // error isolation: preserves 400 / 413 / 499 / 500 and leaves healthy batch
+  // peers untouched). No-op if the request has no pending reference_pcm.
+  std::expected<void, api::Error> ResolveVoice(FrameInput& input,
+                                               const std::function<bool()>& go_on = {},
+                                               RequestMemory* memory = nullptr);
   // A batch of prepared requests (at most batch_capacity()): their frames
   // generated together, then decoded together; F32 samples a request.
   // `go_on` is checked between units (a cancel).
   std::expected<std::vector<std::vector<float>>, std::string> Synthesize(
-      std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on = {});
+      std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on = {},
+      RequestMemory* memory = nullptr);
+  // Run the bound speaker encoder (typed segment 2) on log-mel features
+  // [frames, 1, bins, 1] and return the [enc_dim] speaker embedding.
+  std::expected<std::vector<float>, std::string> RunSpeakerEncoder(
+      std::span<const float> mel_features, std::uint32_t frames, std::uint32_t bins);
   // Whisper transcription over a batch of /v1/audio/transcriptions requests
   // (slice WH): batched encoder + autoregressive decoder over 30 s windows,
   // with per-request error/cancel isolation and RequestMemory accounting.

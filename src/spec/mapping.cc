@@ -43,6 +43,7 @@
 #include "spec/mappings/qwen3_tts.h"
 #include "spec/mappings/qwen3_tts_codec.h"
 #include "spec/mappings/qwen3_tts_predictor.h"
+#include "spec/mappings/qwen3_tts_speaker.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_siglip.h"
@@ -1806,7 +1807,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Dflash2GgufMapping(),     &mappings::Dflash2HfMapping(),
       &mappings::Qwen35MtpMapping(),       &mappings::Qwen35MoeMtpMapping(),
       &mappings::Qwen3TtsCodecMapping(),   &mappings::Qwen3TtsTalkerMapping(),
-      &mappings::Qwen3TtsPredictorMapping(), &mappings::InklingMapping(),
+      &mappings::Qwen3TtsPredictorMapping(), &mappings::Qwen3TtsSpeakerMapping(),
+      &mappings::InklingMapping(),
       &mappings::WhisperEncoderMapping(),  &mappings::WhisperDecoderMapping()};
   return all;
 }

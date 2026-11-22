@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,6 +53,8 @@ struct Qwen3TtsControls {
   // An instruction is taken (upstream's generate drops it for the 0.6B
   // checkpoints, tts_model_size "0b6": refused here, never ignored).
   bool instruct = true;
+  // tts_model_type: "custom_voice", "base", or "voice_design".
+  std::string model_type = "custom_voice";
   // Request languages: "auto" and the config's, but its dialects (which a
   // dialect speaker selects, as upstream's _validate_languages allows).
   // NOLINTNEXTLINE(readability-redundant-member-init)
@@ -75,6 +78,9 @@ struct SpeechPromptRequest {
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string_view speaker = {};       // a CustomVoice speaker, or empty
   std::string_view language = "auto";  // a config language, or "auto"
+  // Reserve a speaker-embedding slot row (code -1, text tts_pad) where the
+  // cloned speaker embedding is added via PromptMedia (P6a-Base).
+  bool cloned_speaker = false;
 };
 struct SpeechPrompt {
   // NOLINTNEXTLINE(readability-redundant-member-init)
@@ -83,6 +89,8 @@ struct SpeechPrompt {
   std::vector<std::int32_t> tokens = {};  // [rows]: each row's codebook-0 history token
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::int32_t> trailing = {};  // the frames' text IDs, tts_eos last
+  // Row index of the cloned speaker slot (when request.cloned_speaker is true).
+  std::optional<std::uint32_t> speaker_row = std::nullopt;
 };
 std::expected<SpeechPrompt, std::string> BuildQwen3TtsPrompt(const Qwen3TtsControls& controls,
                                                              const SpeechPromptRequest& request);

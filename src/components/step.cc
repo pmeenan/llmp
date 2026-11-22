@@ -2376,10 +2376,20 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       return Refused("injected rows need an F32 [width, rows] embedding stream");
     b.SetComponent(kFrameworkComponent);
     b.SetJoined();
-    ir::TensorId table = flow.stream;
-    for (std::size_t s = 0; s < ctx.segments().size(); ++s)
-      if (ctx.segments()[s].embeds) table = b.Concat(table, ctx.Embeds(s, width), 1);
-    flow.stream = b.GetRows(table, ctx.EmbedRows());
+    if (instances->embedding->def->side_caller) {
+      // Multi-codebook talker (embedding.sum): injected rows (e.g. a cloned
+      // speaker embedding) add to the row's own embedding (tts_pad_embed +
+      // speaker_embed); non-injected rows add 0.
+      ir::TensorId table = b.Scale(flow.stream, 0.0F);
+      for (std::size_t s = 0; s < ctx.segments().size(); ++s)
+        if (ctx.segments()[s].embeds) table = b.Concat(table, ctx.Embeds(s, width), 1);
+      flow.stream = b.Add(flow.stream, b.GetRows(table, ctx.EmbedRows()));
+    } else {
+      ir::TensorId table = flow.stream;
+      for (std::size_t s = 0; s < ctx.segments().size(); ++s)
+        if (ctx.segments()[s].embeds) table = b.Concat(table, ctx.Embeds(s, width), 1);
+      flow.stream = b.GetRows(table, ctx.EmbedRows());
+    }
   }
   // The side inputs, then the streams made from the embedding (unless it
   // made them itself: an MTP drafter's).

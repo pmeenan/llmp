@@ -625,6 +625,13 @@ if(LLMP_CUDA)
                                                           llmp_chat llmp_test_golden)
   llmp_gpu_gtest(qwen3_tts_speech_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Qwen3-TTS Base speaker encoder, voice cloning, and 1.7B variants (P6a-Base).
+  add_executable(qwen3_tts_base_gpu_test qwen3_tts_base_gpu_test.cc)
+  target_include_directories(qwen3_tts_base_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(qwen3_tts_base_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json
+                                                        llmp_chat llmp_test_golden)
+  llmp_gpu_gtest(qwen3_tts_base_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Whisper-large-v3-turbo end to end on /v1/audio/transcriptions (slice WH).
   add_executable(whisper_gpu_test whisper_gpu_test.cc)
   target_include_directories(whisper_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")

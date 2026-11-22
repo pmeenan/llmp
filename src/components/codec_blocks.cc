@@ -723,7 +723,8 @@ constexpr std::array kConv1dParams{Int("in_channels", 1, 65536),
                                    OptionalInt("padding", 0, 64, 0),
                                    OptionalInt("dilation", 1, 64, 1),
                                    OptionalInt("groups", 1, 65536, 1),
-                                   OptionalFlag("bias")};
+                                   OptionalFlag("bias"),
+                                   OptionalFlag("reflect")};
 bool Conv1dGeometry(const Instance& in) {
   const auto ic = U(in, "in_channels");
   const auto oc = U(in, "out_channels");
@@ -746,6 +747,9 @@ std::expected<SpatialShape, std::string> Conv1dShape(const Instance& in, Spatial
   const auto stride = U(in, "stride");
   const auto pad = U(in, "padding");
   const auto dilation = U(in, "dilation");
+  const bool reflect = in.params.Flag("reflect");
+  if (reflect && pad >= s.width)
+    return std::unexpected("conv.1d reflect padding must be shorter than the sequence");
   const auto eff_k = ((k - 1) * dilation) + 1;
   if (s.width + (2 * pad) < eff_k)
     return std::unexpected("conv.1d input is shorter than its effective kernel");
@@ -762,18 +766,54 @@ std::expected<SpatialValue, std::string> Conv1dEmit(SpatialFragment& f) {
       f.auxiliary || f.carry)
     return std::unexpected("conv.1d operands differ");
   auto& b = f.builder;
-  const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({f.shape.width, f.shape.channels, 1}));
-  const auto y = b.Conv1d(f.weights[0], x, bias ? F32(b, f.weights[1]) : ir::TensorId{},
-                          {.stride = static_cast<std::uint32_t>(U(f.instance, "stride")),
-                           .padding = static_cast<std::uint32_t>(U(f.instance, "padding")),
+  const auto k = U(f.instance, "kernel");
+  const auto stride = static_cast<std::uint32_t>(U(f.instance, "stride"));
+  const auto pad = static_cast<std::uint32_t>(U(f.instance, "padding"));
+  const auto groups = static_cast<std::uint32_t>(U(f.instance, "groups"));
+  const bool reflect = f.instance.params.Flag("reflect");
+  // Pointwise k=1, stride=1, pad=0, groups=1: direct MatMul(w [IC, OC], x [IC, T])
+  // keeps weights in their source encoding and avoids transposed-vector GEMV at T=1.
+  if (k == 1 && stride == 1 && pad == 0 && groups == 1) {
+    const auto t = f.shape.width;
+    const auto ic = f.shape.channels;
+    const auto oc = out->channels;
+    const auto w = b.Reshape(f.weights[0], ir::ShapeOf({ic, oc}));
+    auto x = b.Cont(f.input);
+    if (t == 1) {
+      x = b.Reshape(x, ir::ShapeOf({ic, 1}));
+    } else {
+      x = b.Cont(b.Transpose(b.Reshape(x, ir::ShapeOf({t, ic}))));
+    }
+    auto y = b.MatMul(w, x);
+    if (bias) y = b.Add(y, b.Reshape(F32(b, f.weights[1]), ir::ShapeOf({oc, 1})));
+    if (t == 1) {
+      return SpatialValue{b.Reshape(y, ir::ShapeOf({1, 1, oc, 1})), *out};
+    }
+    return SpatialValue{
+        b.Reshape(b.Cont(b.Transpose(y)), ir::ShapeOf({t, 1, oc, 1})), *out};
+  }
+  auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({f.shape.width, f.shape.channels, 1}));
+  std::uint32_t conv_pad = pad;
+  if (reflect && pad > 0) {
+    ir::PadParams p{};
+    p.mode = ir::PadMode::kReflect;
+    p.lo = {pad, 0, 0, 0};
+    p.hi = {pad, 0, 0, 0};
+    x = b.Pad(x, p);
+    conv_pad = 0;
+  }
+  const auto y = b.Conv1d(F32(b, f.weights[0]), x, bias ? F32(b, f.weights[1]) : ir::TensorId{},
+                          {.stride = stride,
+                           .padding = conv_pad,
                            .dilation = static_cast<std::uint32_t>(U(f.instance, "dilation")),
-                           .groups = static_cast<std::uint32_t>(U(f.instance, "groups"))});
+                           .groups = groups});
   return SpatialValue{b.Reshape(y, ir::ShapeOf({out->width, 1, out->channels, 1})), *out};
 }
 std::expected<void, std::string> Conv1dReference(SpatialRefIO& io) {
   auto out = Conv1dShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
   const bool has_bias = io.instance.params.Flag("bias");
+  const bool reflect = io.instance.params.Flag("reflect");
   if (!out || !w || w->size() != 2 || SpatialElements(io.shape) != io.input.size() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("conv.1d reference operands differ");
@@ -799,8 +839,12 @@ std::expected<void, std::string> Conv1dReference(SpatialRefIO& io) {
       double sum = has_bias ? bias[o] : 0.0;
       for (std::uint64_t c = 0; c < icg; ++c)
         for (std::uint64_t j = 0; j < k; ++j) {
-          const auto at =
+          auto at =
               static_cast<std::int64_t>((p * stride) + (j * d)) - static_cast<std::int64_t>(pad);
+          if (reflect) {
+            if (at < 0) at = -at;
+            if (std::cmp_greater_equal(at, t)) at = (2 * static_cast<std::int64_t>(t - 1)) - at;
+          }
           if (at >= 0 && std::cmp_less(at, t))
             sum += io.input[static_cast<std::uint64_t>(at) + (t * (first + c))] *
                    kernel[j + (k * (c + (icg * o)))];
@@ -810,7 +854,7 @@ std::expected<void, std::string> Conv1dReference(SpatialRefIO& io) {
   }
   return {};
 }
-constexpr std::uint16_t kConv1dNodes = 8;
+constexpr std::uint16_t kConv1dNodes = 12;
 
 // ------------------------------------------------------------ gather.sequence
 
@@ -861,7 +905,207 @@ const SpatialOps kGatherSeq{.infer_shape = GatherSeqShape,
                             .max_nodes = 10,
                             .auxiliary_encoding = format::Encoding::kI32};
 
+// -------------------------------------------------------------- pool.sequence
+// Temporal statistics pooling over a sequence [T, 1, C, 1]:
+//   - "mean":            [1, 1, C, 1] mean over T (Squeeze-Excitation).
+//   - "stats_concat":    [T, 1, 3*C, 1] [x, repeat(mean, T), repeat(std, T)]
+//                        (ECAPA-TDNN AttentiveStatisticsPooling context).
+//   - "attentive_stats": primary x [T, 1, C, 1] + auxiliary logits [T, 1, C, 1]
+//                        -> [1, 1, 2*C, 1] [weighted_mean, weighted_std] under
+//                        softmax(logits, dim=T).
+constexpr std::array<std::string_view, 3> kPoolModes{"mean", "stats_concat", "attentive_stats"};
+constexpr std::array kPoolSeqParams{
+    ParamSpec{.name = "mode", .type = ParamType::kName, .choices = kPoolModes},
+    ParamSpec{.name = "eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 1e-12},
+};
+std::expected<SpatialShape, std::string> PoolSeqShape(const Instance& in, SpatialShape s,
+                                                      std::optional<SpatialShape> auxiliary) {
+  if (!Sequence(s, 0)) return std::unexpected("pool.sequence reads a sequence [T, 1, C]");
+  const auto mode = in.params.Name("mode");
+  if (mode == "mean") {
+    if (auxiliary) return std::unexpected("pool.sequence mean takes no auxiliary");
+    return SpatialShape{1, 1, s.channels, 1};
+  }
+  if (mode == "stats_concat") {
+    if (auxiliary || !SpatialElements({s.width, 1, s.channels * 3, 1}))
+      return std::unexpected("pool.sequence stats_concat takes no auxiliary");
+    return SpatialShape{s.width, 1, s.channels * 3, 1};
+  }
+  if (mode == "attentive_stats") {
+    if (!auxiliary || *auxiliary != s || !SpatialElements({1, 1, s.channels * 2, 1}))
+      return std::unexpected("pool.sequence attentive_stats needs matching auxiliary logits");
+    return SpatialShape{1, 1, s.channels * 2, 1};
+  }
+  return std::unexpected("pool.sequence unknown mode");
+}
+std::expected<SpatialValue, std::string> PoolSeqEmit(SpatialFragment& f) {
+  auto out = PoolSeqShape(f.instance, f.shape,
+                          f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty() || f.carry)
+    return std::unexpected("pool.sequence operands differ");
+  auto& b = f.builder;
+  const auto t = f.shape.width;
+  const auto c = f.shape.channels;
+  const auto mode = f.instance.params.Name("mode");
+  const auto eps = static_cast<float>(f.instance.params.Real("eps"));
+  const auto x = b.Cont(f.input);
+  if (mode == "mean") {
+    return SpatialValue{b.Scale(b.SumRows(x), 1.0F / static_cast<float>(t)), *out};
+  }
+  if (mode == "stats_concat") {
+    const float inv_t = 1.0F / static_cast<float>(t);
+    const auto mean = b.Scale(b.SumRows(x), inv_t);
+    const auto diff = b.Sub(x, mean);
+    const auto var = b.Scale(b.SumRows(b.Mul(diff, diff)), inv_t);
+    const auto sd =
+        b.Unary(b.Clamp(var, eps, std::numeric_limits<float>::max()), ir::UnaryFn::kSqrt);
+    const auto rep_shape = ir::ShapeOf({t, 1, c, 1});
+    const auto mean_rep = b.Repeat(mean, rep_shape);
+    const auto sd_rep = b.Repeat(sd, rep_shape);
+    return SpatialValue{b.Concat(b.Concat(x, mean_rep, 2), sd_rep, 2), *out};
+  }
+  const auto w =
+      b.SoftMax(b.Cont(f.auxiliary->tensor), {}, {}, ir::SoftMaxParams{.scale = 1.0F});
+  const auto mean = b.SumRows(b.Mul(w, x));
+  const auto diff = b.Sub(x, mean);
+  const auto var = b.SumRows(b.Mul(w, b.Mul(diff, diff)));
+  const auto sd =
+      b.Unary(b.Clamp(var, eps, std::numeric_limits<float>::max()), ir::UnaryFn::kSqrt);
+  return SpatialValue{b.Concat(mean, sd, 2), *out};
+}
+std::expected<void, std::string> PoolSeqReference(SpatialRefIO& io) {
+  auto out = PoolSeqShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || SpatialElements(io.shape) != io.input.size() || !io.weights.empty() ||
+      !io.carry.empty())
+    return std::unexpected("pool.sequence reference operands differ");
+  const auto t = io.shape.width;
+  const auto c = io.shape.channels;
+  const auto mode = io.instance.params.Name("mode");
+  const double eps = static_cast<float>(io.instance.params.Real("eps"));
+  if (mode == "mean") {
+    io.output.assign(c, 0.0);
+    for (std::uint64_t ch = 0; ch < c; ++ch) {
+      double s = 0.0;
+      for (std::uint64_t i = 0; i < t; ++i) s += io.input[i + (t * ch)];
+      io.output[ch] = s / static_cast<double>(t);
+    }
+    return {};
+  }
+  if (mode == "stats_concat") {
+    io.output.assign(t * c * 3, 0.0);
+    for (std::uint64_t ch = 0; ch < c; ++ch) {
+      double m = 0.0;
+      for (std::uint64_t i = 0; i < t; ++i) m += io.input[i + (t * ch)];
+      m /= static_cast<double>(t);
+      double v = 0.0;
+      for (std::uint64_t i = 0; i < t; ++i) {
+        const double d = io.input[i + (t * ch)] - m;
+        v += d * d;
+      }
+      const double sd = std::sqrt(std::max(v / static_cast<double>(t), eps));
+      for (std::uint64_t i = 0; i < t; ++i) {
+        io.output[i + (t * ch)] = io.input[i + (t * ch)];
+        io.output[i + (t * (c + ch))] = m;
+        io.output[i + (t * ((2 * c) + ch))] = sd;
+      }
+    }
+    return {};
+  }
+  if (io.auxiliary.size() != io.input.size())
+    return std::unexpected("pool.sequence attentive_stats reference auxiliary size differs");
+  io.output.assign(c * 2, 0.0);
+  std::vector<double> w(t);
+  for (std::uint64_t ch = 0; ch < c; ++ch) {
+    double hi = -std::numeric_limits<double>::infinity();
+    for (std::uint64_t i = 0; i < t; ++i) hi = std::max(hi, io.auxiliary[i + (t * ch)]);
+    double denom = 0.0;
+    for (std::uint64_t i = 0; i < t; ++i) {
+      w[i] = std::exp(io.auxiliary[i + (t * ch)] - hi);
+      denom += w[i];
+    }
+    double m = 0.0;
+    for (std::uint64_t i = 0; i < t; ++i) {
+      w[i] /= denom;
+      m += w[i] * io.input[i + (t * ch)];
+    }
+    double v = 0.0;
+    for (std::uint64_t i = 0; i < t; ++i) {
+      const double d = io.input[i + (t * ch)] - m;
+      v += w[i] * d * d;
+    }
+    io.output[ch] = m;
+    io.output[c + ch] = std::sqrt(std::max(v, eps));
+  }
+  return {};
+}
+const SpatialOps kPoolSeq{.infer_shape = PoolSeqShape,
+                          .emit = PoolSeqEmit,
+                          .reference = PoolSeqReference,
+                          .max_nodes = 16};
+
+// ---------------------------------------------------------------- mul.spatial
+// Broadcast elementwise product a * b (b's dims divide a's: e.g. Squeeze-
+// Excitation [T, 1, C, 1] * [1, 1, C, 1]).
+std::expected<SpatialShape, std::string> MulSpatialShape(const Instance& /*in*/, SpatialShape a,
+                                                         std::optional<SpatialShape> b) {
+  if (!SpatialElements(a) || !b || !SpatialElements(*b) || a.width % b->width != 0 ||
+      a.height % b->height != 0 || a.channels % b->channels != 0 || a.images % b->images != 0)
+    return std::unexpected("mul.spatial requires broadcast-compatible auxiliary shape");
+  return a;
+}
+std::expected<SpatialValue, std::string> MulSpatialEmit(SpatialFragment& f) {
+  auto out = MulSpatialShape(f.instance, f.shape,
+                             f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!out || !f.weights.empty() || !f.auxiliary || f.carry)
+    return std::unexpected("mul.spatial operands differ");
+  return SpatialValue{f.builder.Mul(f.builder.Cont(f.input), f.builder.Cont(f.auxiliary->tensor)),
+                      *out};
+}
+std::expected<void, std::string> MulSpatialReference(SpatialRefIO& io) {
+  auto out = MulSpatialShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || SpatialElements(io.shape) != io.input.size() || !io.auxiliary_shape ||
+      SpatialElements(*io.auxiliary_shape) != io.auxiliary.size() || !io.weights.empty() ||
+      !io.carry.empty())
+    return std::unexpected("mul.spatial reference operands differ");
+  const auto& a = io.shape;
+  const auto& b = *io.auxiliary_shape;
+  io.output.resize(io.input.size());
+  for (std::uint64_t n = 0; n < a.images; ++n)
+    for (std::uint64_t c = 0; c < a.channels; ++c)
+      for (std::uint64_t h = 0; h < a.height; ++h)
+        for (std::uint64_t w = 0; w < a.width; ++w) {
+          const std::size_t ia =
+              static_cast<std::size_t>(w + (a.width * (h + (a.height * (c + (a.channels * n))))));
+          const std::size_t ib = static_cast<std::size_t>(
+              (w % b.width) +
+              (b.width * ((h % b.height) +
+                          (b.height * ((c % b.channels) + (b.channels * (n % b.images)))))));
+          io.output[ia] = io.input[ia] * io.auxiliary[ib];
+        }
+  return {};
+}
+const SpatialOps kMulSpatial{.infer_shape = MulSpatialShape,
+                             .emit = MulSpatialEmit,
+                             .reference = MulSpatialReference,
+                             .max_nodes = 4};
+
 }  // namespace
+
+const ComponentDef& PoolSequence() {
+  static const ComponentDef def{
+      .kind = "pool.sequence", .params = kPoolSeqParams, .shapes = NoRoles, .spatial = &kPoolSeq};
+  return def;
+}
+const ComponentDef& MulSpatial() {
+  static const ComponentDef def{
+      .kind = "mul.spatial", .shapes = NoRoles, .spatial = &kMulSpatial};
+  return def;
+}
 
 const ComponentDef& Conv1d() {
   static const SpatialOps ops{.infer_shape = Conv1dShape,

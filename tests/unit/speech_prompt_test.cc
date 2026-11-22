@@ -8,10 +8,12 @@
 // (the standing truth's rows, tools/reference/qwen3_tts_talker_golden.py
 // forced), and each frame's trailing text.
 
+#include "chat/audio.h"
 #include "chat/speech_prompt.h"
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -216,5 +218,85 @@ TEST(SpeechPromptModels, EveryClipsRowsAreUpstreams) {
   }
 }
 #endif
+
+TEST(SpeechPrompt, ClonedSpeakerSlotAndVoiceDesign) {
+  chat::Qwen3TtsControls c;
+  c.groups = 16;
+  c.codec_rows = 3072;
+  c.text_rows = 151936;
+  c.codec_pad = 2148;
+  c.codec_bos = 2149;
+  c.codec_eos = 2150;
+  c.codec_think = 2154;
+  c.codec_nothink = 2155;
+  c.codec_think_bos = 2156;
+  c.codec_think_eos = 2157;
+  c.tts_pad = 151671;
+  c.tts_bos = 151672;
+  c.tts_eos = 151673;
+  c.im_start = 151644;
+  c.im_end = 151645;
+  c.assistant = 77091;
+  c.languages = {{"english", 2050, -1}};
+  c.model_type = "base";
+
+  const std::vector<std::int32_t> assistant{
+      c.im_start, c.assistant, 198, 9707, 13, c.im_end, 198, c.im_start, c.assistant, 198};
+  auto cloned = chat::BuildQwen3TtsPrompt(
+      c, {.assistant = assistant, .language = "english", .cloned_speaker = true});
+  ASSERT_TRUE(cloned.has_value()) << cloned.error();
+  ASSERT_TRUE(cloned->speaker_row.has_value());
+  // 3 role rows + 4 think/lang rows -> speaker_row == 7.
+  EXPECT_EQ(*cloned->speaker_row, 7U);
+  const std::size_t width = c.groups + 1;
+  const std::size_t base = static_cast<std::size_t>(*cloned->speaker_row) * width;
+  EXPECT_EQ(cloned->side[base], -1);
+  EXPECT_EQ(cloned->side[base + c.groups], c.tts_pad);
+
+  // VoiceDesign has no speaker row at all.
+  c.model_type = "voice_design";
+  auto design = chat::BuildQwen3TtsPrompt(c, {.assistant = assistant, .language = "english"});
+  ASSERT_TRUE(design.has_value()) << design.error();
+  EXPECT_FALSE(design->speaker_row.has_value());
+  EXPECT_EQ(design->tokens.size() + 1, cloned->tokens.size());
+}
+
+TEST(SpeechPrompt, SlaneyMagnitudeLogMel) {
+  chat::MelSpec spec;
+  spec.rate = 24000;
+  spec.bins = 128;
+  spec.frame = 1024;
+  spec.hop = 256;
+  spec.fft = 1024;
+  spec.min_hz = 0.0;
+  spec.max_hz = 12000.0;
+  spec.mel_floor = 1e-5;
+  spec.window = 0;
+  spec.style = chat::MelStyle::kSlaneyMagnitude;
+
+  ASSERT_TRUE(chat::ValidateMelSpec(spec).has_value());
+  // 24000 samples -> 24000 / 256 = 93 frames.
+  EXPECT_EQ(chat::MelFrames(24000, spec), 93U);
+  std::vector<float> sine(24000, 0.0F);
+  for (std::size_t i = 0; i < sine.size(); ++i)
+    sine[i] = static_cast<float>(
+        0.5 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 24000.0));
+  auto mel = chat::LogMelFeatures(sine, spec);
+  ASSERT_TRUE(mel.has_value()) << mel.error();
+  EXPECT_EQ(mel->size(), 93U * 128U);
+  for (const float v : *mel) {
+    ASSERT_TRUE(std::isfinite(v));
+    ASSERT_GE(v, static_cast<float>(std::log(1e-5)) - 1e-4F);
+  }
+  // Too short for reflect padding (384 samples) is refused cleanly.
+  std::vector<float> tiny(100, 0.0F);
+  EXPECT_FALSE(chat::LogMelFeatures(tiny, spec).has_value());
+
+  // hop > fft must be rejected by ValidateMelSpec and LogMelFeatures (no unsigned underflow).
+  chat::MelSpec bad = spec;
+  bad.hop = bad.fft + 1;
+  EXPECT_FALSE(chat::ValidateMelSpec(bad).has_value());
+  EXPECT_FALSE(chat::LogMelFeatures(sine, bad).has_value());
+}
 
 }  // namespace

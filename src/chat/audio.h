@@ -87,7 +87,7 @@ std::expected<std::vector<float>, std::string> Resample(std::span<const float> s
                                                         std::uint32_t from, std::uint32_t to);
 
 // The log-mel front end (a stored audio.input contract's parameters).
-enum class MelStyle : std::uint8_t { kGemma4, kWhisper };
+enum class MelStyle : std::uint8_t { kGemma4, kWhisper, kSlaneyMagnitude };
 struct MelSpec {
   std::uint32_t rate = 16000;
   std::uint32_t bins = 128;

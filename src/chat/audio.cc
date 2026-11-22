@@ -388,6 +388,112 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
   return out;
 }
 
+// Compute Slaney-norm magnitude log-mel spectrogram matching Qwen3-TTS's
+// mel_spectrogram (qwen_tts/core/models/modeling_qwen3_tts.py): reflect-pad by
+// (n_fft - hop) / 2 on each side, periodic Hann window, onesided STFT
+// magnitude sqrt(|STFT|^2 + 1e-9), Slaney mel filterbank with area norm
+// 2 / (f_hi - f_lo), natural log(max(mel, mel_floor)).
+// Output layout: WHCN [frames, 1, bins, 1] (out[m * frames + t]).
+std::expected<std::vector<float>, std::string> SlaneyMagnitudeLogMel(
+    std::span<const float> samples, const MelSpec& spec) {
+  const std::size_t n_fft = spec.fft;
+  const std::size_t n_bins = (n_fft / 2) + 1;
+  if (spec.hop > n_fft) return Bad("slaney magnitude log-mel requires hop <= fft");
+  const std::size_t pad = (n_fft - spec.hop) / 2;
+  if (samples.size() <= pad)
+    return Bad(std::format("audio clip ({} samples) is too short for reflect padding ({})",
+                           samples.size(), pad));
+  const std::uint64_t frames = MelFrames(samples.size(), spec);
+  if (frames == 0) return std::vector<float>{};
+  std::size_t padded_size = 0;
+  std::size_t out_size = 0;
+  if (__builtin_add_overflow(samples.size(), 2 * pad, &padded_size) ||
+      frames > std::numeric_limits<std::size_t>::max() ||
+      __builtin_mul_overflow(static_cast<std::size_t>(spec.bins), static_cast<std::size_t>(frames),
+                             &out_size)) {
+    return Bad("slaney magnitude log-mel dimensions overflow");
+  }
+
+  std::vector<float> padded(padded_size, 0.0F);
+  for (std::size_t i = 0; i < pad; ++i) padded[i] = samples[pad - i];
+  std::copy(samples.begin(), samples.end(), padded.begin() + static_cast<std::ptrdiff_t>(pad));
+  for (std::size_t i = 0; i < pad; ++i)
+    padded[pad + samples.size() + i] = samples[samples.size() - 2 - i];
+
+  // Periodic Hann window (torch.hann_window(win_size)).
+  std::vector<double> window(spec.frame);
+  for (std::uint32_t i = 0; i < spec.frame; ++i)
+    window[i] = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi * i / spec.frame));
+
+  // Slaney mel filterbank with Slaney area normalization (2 / (f_hi - f_lo)).
+  const double mel_min = HzToMelSlaney(spec.min_hz);
+  const double mel_max = HzToMelSlaney(spec.max_hz);
+  std::vector<double> hz_pts(spec.bins + 2);
+  for (std::size_t i = 0; i < hz_pts.size(); ++i) {
+    const double m = mel_min + ((mel_max - mel_min) * static_cast<double>(i) /
+                                static_cast<double>(spec.bins + 1));
+    hz_pts[i] = MelToHzSlaney(m);
+  }
+  struct MelBin {
+    std::size_t first = 0;
+    std::vector<double> weights;
+  };
+  std::vector<MelBin> filters(spec.bins);
+  const double nyquist = static_cast<double>(spec.rate) / 2.0;
+  for (std::uint32_t m = 0; m < spec.bins; ++m) {
+    const double f_lo = hz_pts[m];
+    const double f_mid = hz_pts[m + 1];
+    const double f_hi = hz_pts[m + 2];
+    const double enorm = 2.0 / (f_hi - f_lo);
+    std::size_t first = n_bins;
+    std::size_t last = 0;
+    std::vector<double> row(n_bins, 0.0);
+    for (std::size_t k = 0; k < n_bins; ++k) {
+      const double f = nyquist * static_cast<double>(k) / static_cast<double>(n_bins - 1);
+      const double down = (f - f_lo) / (f_mid - f_lo);
+      const double up = (f_hi - f) / (f_hi - f_mid);
+      const double w = std::max(0.0, std::min(down, up)) * enorm;
+      if (w > 0.0) {
+        if (first == n_bins) first = k;
+        last = k + 1;
+        row[k] = w;
+      }
+    }
+    if (first < last) {
+      filters[m].first = first;
+      filters[m].weights.assign(row.begin() + static_cast<std::ptrdiff_t>(first),
+                                row.begin() + static_cast<std::ptrdiff_t>(last));
+    }
+  }
+
+  std::vector<std::complex<double>> twiddle(n_fft / 2);
+  for (std::size_t k = 0; k < twiddle.size(); ++k)
+    twiddle[k] = std::polar(1.0, -2.0 * std::numbers::pi * static_cast<double>(k) /
+                                     static_cast<double>(n_fft));
+
+  std::vector<std::complex<double>> buf(n_fft);
+  std::vector<double> mag(n_bins);
+  std::vector<float> out(out_size);
+  const std::size_t win_offset = (n_fft - spec.frame) / 2;
+
+  for (std::uint64_t t = 0; t < frames; ++t) {
+    const std::size_t start = static_cast<std::size_t>(t * spec.hop);
+    std::ranges::fill(buf, std::complex<double>{});
+    for (std::uint32_t i = 0; i < spec.frame; ++i)
+      buf[win_offset + i] = static_cast<double>(padded[start + i]) * window[i];
+    Fft(buf, twiddle);
+    for (std::size_t k = 0; k < n_bins; ++k) mag[k] = std::sqrt(std::norm(buf[k]) + 1e-9);
+    for (std::uint32_t m = 0; m < spec.bins; ++m) {
+      double mel = 0.0;
+      const auto& fb = filters[m];
+      for (std::size_t j = 0; j < fb.weights.size(); ++j) mel += fb.weights[j] * mag[fb.first + j];
+      out[(std::size_t{m} * static_cast<std::size_t>(frames)) + static_cast<std::size_t>(t)] =
+          static_cast<float>(std::log(std::max(mel, spec.mel_floor)));
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_t> bytes,
@@ -513,6 +619,8 @@ std::expected<void, std::string> ValidateMelSpec(const MelSpec& s) {
       !(s.max_hz > s.min_hz) || s.max_hz > s.rate / 2.0 || !(s.mel_floor > 0) ||
       (s.window != 0 && s.window < s.frame + 1))
     return Bad("a log-mel front end outside its bounds");
+  if (s.style == MelStyle::kSlaneyMagnitude && s.hop > s.fft)
+    return Bad("slaney magnitude log-mel requires hop <= fft");
   if (s.style == MelStyle::kWhisper) {
     // Bound 2D Cooley-Tukey twiddle tables: max(m_fac, n_fac) <= 1024 keeps
     // twiddle allocation <= 16 MiB and rejects large primes (e.g. 65521).
@@ -543,6 +651,12 @@ std::uint64_t MelFrames(std::uint64_t samples, const MelSpec& spec) {
     const std::uint64_t n = spec.window != 0 ? spec.window : samples;
     return spec.hop != 0 ? n / spec.hop : 0;
   }
+  if (spec.style == MelStyle::kSlaneyMagnitude) {
+    const std::uint64_t pad = spec.fft >= spec.hop ? (spec.fft - spec.hop) / 2 : 0;
+    const std::uint64_t padded = samples + (2 * pad);
+    if (padded < spec.fft || spec.hop == 0) return 0;
+    return ((padded - spec.fft) / spec.hop) + 1;
+  }
   const std::uint64_t padded = samples + (spec.frame / 2);
   if (padded < spec.frame + 1) return 0;
   return ((padded - (spec.frame + 1)) / spec.hop) + 1;
@@ -552,6 +666,7 @@ std::expected<std::vector<float>, std::string> LogMelFeatures(std::span<const fl
                                                               const MelSpec& spec) {
   if (auto ok = ValidateMelSpec(spec); !ok) return std::unexpected(ok.error());
   if (spec.style == MelStyle::kWhisper) return WhisperLogMel(samples, spec);
+  if (spec.style == MelStyle::kSlaneyMagnitude) return SlaneyMagnitudeLogMel(samples, spec);
   const std::uint64_t frames = MelFrames(samples.size(), spec);
   const std::size_t bins = (spec.fft / 2) + 1;
   const std::uint32_t nyquist = spec.rate / 2;

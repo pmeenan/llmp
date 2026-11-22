@@ -20,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -110,6 +111,37 @@ std::expected<GenerationDefaults, std::string> ReadGeneration(std::string_view t
   return out;
 }
 
+// Qwen3-TTS ECAPA-TDNN speaker encoder bound to EngineSpeech::voices_ (P6a-Base):
+// computes Slaney magnitude log-mel features on the host and runs typed segment 2
+// on the active device to produce the speaker embedding.
+class Qwen3TtsSpeakerEncoder final : public SpeakerEncoder {
+ public:
+  Qwen3TtsSpeakerEncoder(EngineSpeech& speech, AudioInput audio, std::string identity,
+                         std::uint32_t dim)
+      : speech_(speech), audio_(std::move(audio)), identity_(std::move(identity)), dim_(dim) {}
+  std::string identity() const override { return identity_; }
+  std::uint32_t sample_rate() const override { return audio_.mel.rate; }
+  std::uint32_t embedding_dim() const override { return dim_; }
+  std::expected<std::vector<float>, std::string> Embed(std::span<const float> pcm) override {
+    const std::uint64_t frames = chat::MelFrames(pcm.size(), audio_.mel);
+    if (frames == 0) return std::unexpected("reference audio is too short for log-mel features");
+    if (frames > audio_.max_frames)
+      return std::unexpected(std::format("reference audio ({} mel frames) exceeds max_frames ({})",
+                                         frames, audio_.max_frames));
+    auto mel = chat::LogMelFeatures(pcm, audio_.mel);
+    if (!mel) return std::unexpected(mel.error());
+    const std::scoped_lock lock(mutex_);
+    return speech_.RunSpeakerEncoder(*mel, static_cast<std::uint32_t>(frames), audio_.mel.bins);
+  }
+
+ private:
+  EngineSpeech& speech_;
+  AudioInput audio_;
+  std::string identity_;
+  std::uint32_t dim_ = 0;
+  std::mutex mutex_;
+};
+
 }  // namespace
 
 Status EngineSpeech::Setup() {
@@ -173,9 +205,51 @@ Status EngineSpeech::Setup() {
   if (generation->sub_sample) defaults_.codes = stated_codes_;
   defaults_.repetition_penalty = generation->repetition_penalty;
   max_new_tokens_ = generation->max_new_tokens;
+  // Bind the ECAPA-TDNN speaker encoder (typed segment 2) when present in the
+  // speech composition (P6a-Base).
+  voices_.SetEncoders({});
+  if (speaker_audio_input_ && stages().typed.size() >= 3) {
+    std::uint32_t enc_dim = 0;
+    if (auto doc = base::json::Parse(token_config_); doc && doc->root().is_object()) {
+      if (const auto spk = doc->root().find("speaker_encoder_config"); spk && spk->is_object()) {
+        if (const auto d = spk->find("enc_dim"); d && d->int64() && *d->int64() > 0 &&
+                                                 *d->int64() <= 65536) {
+          enc_dim = static_cast<std::uint32_t>(*d->int64());
+        }
+      }
+    }
+    if (enc_dim == 0)
+      return refuse("the talker's config.json states no valid speaker_encoder_config.enc_dim");
+    const std::uint64_t embed_bytes = token()->runner().embeds_row_bytes();
+    if (embed_bytes != std::uint64_t{enc_dim} * sizeof(float))
+      return refuse(std::format(
+          "speaker encoder dim ({}) does not match talker embedding width ({})", enc_dim,
+          embed_bytes / sizeof(float)));
+    auto encoder = std::make_shared<Qwen3TtsSpeakerEncoder>(
+        *this, *speaker_audio_input_,
+        std::format("qwen3-tts-speaker-ecapa/1:{}", speaker_identity_), enc_dim);
+    voices_.SetEncoders(std::move(encoder), {},
+                        CloningNeeds{.speaker = true, .codec = false, .transcript = false});
+  }
   serves_ = true;
   why_not_.clear();
   return {};
+}
+
+std::expected<std::vector<float>, std::string> EngineSpeech::RunSpeakerEncoder(
+    std::span<const float> mel_features, std::uint32_t frames, std::uint32_t bins) {
+  if (!speaker_audio_input_ || stages().typed.size() < 3)
+    return std::unexpected("the speech pipeline has no speaker encoder stage");
+  const PipelineOwner owner{
+      .rows = frames,
+      .staged = std::as_bytes(mel_features),
+      .shape = components::SpatialShape{frames, 1, bins, 1},
+      .segment = 2,
+  };
+  auto out = RunSegment(std::span(&owner, 1));
+  if (!out) return std::unexpected(out.error());
+  if (out->empty()) return std::unexpected("the speaker encoder returned no output");
+  return std::move(out->front().values);
 }
 
 std::vector<std::string> EngineSpeech::speakers() const {
@@ -185,8 +259,8 @@ std::vector<std::string> EngineSpeech::speakers() const {
   return out;
 }
 
-std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
-    const api::AudioSpeechRequest& request) const {
+std::expected<FrameInput, api::Error> EngineSpeech::Prepare(const api::AudioSpeechRequest& request,
+                                                            RequestMemory* memory) const {
   if (!serves_ || !controls_)
     return std::unexpected(
         Refusal(std::format("model '{}' does not serve speech synthesis: {}", name(), why_not_),
@@ -202,14 +276,87 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
     return std::unexpected(
         Refusal(std::format("model '{}' returns its waveform whole (stream false)", name()),
                 "stream", "unsupported_parameter"));
-  const std::string speaker = Lower(request.voice);
-  if (std::ranges::none_of(c.speakers, [&](const auto& s) { return s.name == speaker; })) {
-    std::string names;
-    for (const auto& s : c.speakers) names += (names.empty() ? "" : ", ") + s.name;
-    return std::unexpected(
-        Refusal(std::format("voice '{}' is not one of model '{}''s speakers ({})", request.voice,
-                            name(), names),
-                "voice"));
+  if (auto refused = RefuseCloning(request, name(), &voices_))
+    return std::unexpected(std::move(*refused));
+
+  const bool cloning = request.reference_audio.has_value();
+  std::vector<float> reference_pcm;
+  std::uint32_t reference_rate = 0;
+  std::shared_ptr<MemoryCharge> reference_charge;
+  std::string speaker;
+  if (cloning) {
+    std::uint64_t inspect_bound = 0;
+    if (memory != nullptr) {
+      const std::uint64_t free_bytes =
+          memory->capacity() > memory->used() ? memory->capacity() - memory->used() : 0;
+      inspect_bound = std::max<std::uint64_t>(free_bytes / sizeof(float), 1);
+    }
+    auto header = chat::InspectAudio(*request.reference_audio, 0.0, inspect_bound);
+    if (!header)
+      return std::unexpected(
+          Refusal(std::format("invalid reference_audio: {}", header.error()), "reference_audio",
+                  "invalid_media"));
+    if (memory != nullptr) {
+      if (header->frames > inspect_bound) {
+        const std::uint64_t needed =
+            header->frames > std::numeric_limits<std::uint64_t>::max() / sizeof(float)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : header->frames * sizeof(float);
+        return std::unexpected(api::MemoryRefusal(*memory, needed, "reference audio"));
+      }
+      const std::uint64_t decoded_bytes = header->frames * sizeof(float);
+      reference_charge = std::make_shared<MemoryCharge>();
+      if (!reference_charge->Add(*memory, decoded_bytes))
+        return std::unexpected(api::MemoryRefusal(*memory, decoded_bytes, "reference audio"));
+    }
+    auto decoded = chat::DecodeAudio(*request.reference_audio, header->frames);
+    if (!decoded)
+      return std::unexpected(
+          Refusal(std::format("invalid reference_audio: {}", decoded.error()), "reference_audio",
+                  "invalid_media"));
+    if (decoded->mono.empty())
+      return std::unexpected(
+          Refusal("reference_audio has no samples", "reference_audio", "invalid_media"));
+    if (speaker_audio_input_) {
+      const std::uint32_t target_rate = speaker_audio_input_->mel.rate;
+      const std::uint64_t est_samples =
+          decoded->header.rate == target_rate
+              ? decoded->mono.size()
+              : ((static_cast<std::uint64_t>(decoded->mono.size()) * target_rate) +
+                 decoded->header.rate - 1) /
+                    decoded->header.rate;
+      const std::uint64_t mel_frames = chat::MelFrames(est_samples, speaker_audio_input_->mel);
+      if (mel_frames == 0)
+        return std::unexpected(Refusal("reference_audio is too short for the speaker encoder",
+                                       "reference_audio", "invalid_media"));
+      if (mel_frames > speaker_audio_input_->max_frames)
+        return std::unexpected(Refusal(
+            std::format("reference_audio ({} mel frames) exceeds speaker encoder limit ({})",
+                        mel_frames, speaker_audio_input_->max_frames),
+            "reference_audio", "invalid_media"));
+    }
+    reference_pcm = std::move(decoded->mono);
+    reference_rate = decoded->header.rate;
+  } else if (c.model_type == "voice_design") {
+    // VoiceDesign checkpoints take no predefined speaker ID; natural-language
+    // instructions describe the desired voice.
+    speaker.clear();
+  } else if (c.speakers.empty()) {
+    return std::unexpected(Refusal(
+        std::format("model '{}' has no predefined speakers and requires reference_audio for voice "
+                    "cloning",
+                    name()),
+        "reference_audio", "invalid_request"));
+  } else {
+    speaker = Lower(request.voice);
+    if (std::ranges::none_of(c.speakers, [&](const auto& s) { return s.name == speaker; })) {
+      std::string names;
+      for (const auto& s : c.speakers) names += (names.empty() ? "" : ", ") + s.name;
+      return std::unexpected(
+          Refusal(std::format("voice '{}' is not one of model '{}''s speakers ({})", request.voice,
+                              name(), names),
+                  "voice"));
+    }
   }
   const auto* talker = token();
   const auto& tokenizer = talker->tokenizer();
@@ -258,8 +405,11 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
     }
   }
   const std::string language = request.language ? Lower(*request.language) : "auto";
-  auto prompt = chat::BuildQwen3TtsPrompt(
-      c, {.assistant = assistant, .instruct = instruct, .speaker = speaker, .language = language});
+  auto prompt = chat::BuildQwen3TtsPrompt(c, {.assistant = assistant,
+                                              .instruct = instruct,
+                                              .speaker = speaker,
+                                              .language = language,
+                                              .cloned_speaker = cloning});
   if (!prompt) {
     const auto& why = prompt.error();
     std::string param = "input";
@@ -274,6 +424,11 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
   in.tokens = std::move(prompt->tokens);
   in.side = std::move(prompt->side);
   in.trailing = std::move(prompt->trailing);
+  in.speaker_row = prompt->speaker_row;
+  in.reference_pcm = std::move(reference_pcm);
+  in.reference_rate = reference_rate;
+  if (request.reference_text) in.reference_text = *request.reference_text;
+  in.reference_charge = std::move(reference_charge);
   // upstream's max_new_tokens less one (its last code 0 gets no codes),
   // within the talker's context (the prompt and a row a frame).
   const std::uint64_t context = talker->usable_context();
@@ -305,12 +460,78 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
   return in;
 }
 
+std::expected<void, api::Error> EngineSpeech::ResolveVoice(FrameInput& input,
+                                                           const std::function<bool()>& go_on,
+                                                           RequestMemory* memory) {
+  if (input.reference_pcm.empty() || !input.speaker_embedding.empty()) return {};
+  if (go_on && !go_on()) {
+    return std::unexpected(api::Error{.status = 499,
+                                      .type = "cancelled",
+                                      .message = "speech cancelled before speaker encoding",
+                                      .param = {},
+                                      .code = "cancelled"});
+  }
+  MemoryCharge mel_charge;
+  if (memory != nullptr && speaker_audio_input_) {
+    const auto& mel = speaker_audio_input_->mel;
+    const std::uint64_t est_samples =
+        input.reference_rate == mel.rate
+            ? input.reference_pcm.size()
+            : ((static_cast<std::uint64_t>(input.reference_pcm.size()) * mel.rate) +
+               input.reference_rate - 1) /
+                  input.reference_rate;
+    const std::uint64_t pad = mel.fft >= mel.hop ? (mel.fft - mel.hop) / 2 : 0;
+    const std::uint64_t mel_frames = chat::MelFrames(est_samples, mel);
+    // Account for: resampled/copied PCM (chat::Resample always copies),
+    // SlaneyMagnitudeLogMel's reflect-padded buffer, and the log-mel output.
+    std::uint64_t padded_samples = 0;
+    std::uint64_t mel_elems = 0;
+    std::uint64_t total_floats = 0;
+    std::uint64_t temp_bytes = 0;
+    const bool overflow = __builtin_add_overflow(est_samples, 2 * pad, &padded_samples) ||
+                          __builtin_mul_overflow(mel_frames, std::uint64_t{mel.bins}, &mel_elems) ||
+                          __builtin_add_overflow(est_samples, padded_samples, &total_floats) ||
+                          __builtin_add_overflow(total_floats, mel_elems, &total_floats) ||
+                          __builtin_mul_overflow(total_floats, sizeof(float), &temp_bytes);
+    if (overflow) {
+      return std::unexpected(
+          api::MemoryRefusal(*memory, std::numeric_limits<std::uint64_t>::max(),
+                             "speaker encoder buffers"));
+    }
+    if (temp_bytes > 0 && !mel_charge.Add(*memory, temp_bytes)) {
+      return std::unexpected(api::MemoryRefusal(*memory, temp_bytes, "speaker encoder buffers"));
+    }
+  }
+  auto voice = voices_.Resolve({.pcm = input.reference_pcm,
+                                .sample_rate = input.reference_rate,
+                                .text = input.reference_text});
+  if (!voice) return std::unexpected(VoiceFailure(voice.error()));
+  if (go_on && !go_on()) {
+    return std::unexpected(api::Error{.status = 499,
+                                      .type = "cancelled",
+                                      .message = "speech cancelled during speaker encoding",
+                                      .param = {},
+                                      .code = "cancelled"});
+  }
+  input.speaker_embedding = (*voice)->embedding;
+  input.reference_pcm.clear();
+  input.reference_pcm.shrink_to_fit();
+  input.reference_charge.reset();
+  return {};
+}
+
 std::expected<std::vector<std::vector<float>>, std::string> EngineSpeech::Synthesize(
-    std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on) {
+    std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on,
+    RequestMemory* memory) {
   if (!serves_) return std::unexpected(why_not_);
   std::vector<FrameInput> batch;
   batch.reserve(inputs.size());
   for (const auto* input : inputs) batch.push_back(*input);
+  for (auto& item : batch) {
+    if (item.reference_pcm.empty() || !item.speaker_embedding.empty()) continue;
+    auto resolved = ResolveVoice(item, item.go_on ? item.go_on : go_on, memory);
+    if (!resolved) return std::unexpected(resolved.error().message);
+  }
   auto frames = RunFrames(batch, rules_, go_on);
   if (!frames) return std::unexpected(frames.error());
   return DecodeFrames(*frames, rules_.groups, go_on);

@@ -20,8 +20,8 @@ namespace {
 // hardtanh (Qwen-Image's VAE output, an audio codec's clamp to [-1, 1]),
 // silu, relu (Gemma 4's audio subsampling, slice P4) and gelu_erf (a codec's
 // ConvNeXt blocks, nn.GELU(), slice P6a-1).
-constexpr std::array<std::string_view, 4> kElementwiseActivations{"hardtanh", "silu", "relu",
-                                                                  "gelu_erf"};
+constexpr std::array<std::string_view, 6> kElementwiseActivations{"hardtanh", "silu", "relu",
+                                                                  "gelu_erf", "tanh", "sigmoid"};
 constexpr std::array kElementwiseActivationParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations}};
 std::expected<SpatialShape, std::string> ActivationElementwiseShape(
@@ -44,6 +44,10 @@ std::expected<SpatialValue, std::string> ActivationElementwiseEmit(SpatialFragme
     value = f.builder.Unary(f.input, ir::UnaryFn::kRelu);
   } else if (activation == "gelu_erf") {
     value = f.builder.Unary(f.input, ir::UnaryFn::kGeluErf);
+  } else if (activation == "tanh") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kTanh);
+  } else if (activation == "sigmoid") {
+    value = f.builder.Unary(f.input, ir::UnaryFn::kSigmoid);
   } else {
     value = f.builder.Unary(f.input, ir::UnaryFn::kSilu);
   }
@@ -65,6 +69,10 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
       io.output[i] = std::max(x, 0.0F);
     } else if (activation == "gelu_erf") {
       io.output[i] = static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)));
+    } else if (activation == "tanh") {
+      io.output[i] = std::tanh(x);
+    } else if (activation == "sigmoid") {
+      io.output[i] = 1.0F / (1.0F + std::exp(-x));
     } else {
       io.output[i] = static_cast<float>(x / (1.0F + std::exp(-x)));
     }
@@ -229,7 +237,14 @@ constexpr std::array kSliceParams{
               .required = false,
               .least = 0,
               .most = 65536,
-              .fallback = 0}};
+              .fallback = 0},
+    // Spatial axis to slice: 1 = rows (height, default), 2 = channels.
+    ParamSpec{.name = "axis",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 2,
+              .fallback = 1}};
 // The slice's first row and rows of `in_rows`, nullopt where the blocks do
 // not divide them.
 std::optional<std::pair<std::uint64_t, std::uint64_t>> SliceRows(const Instance& in,
@@ -247,6 +262,23 @@ std::expected<FragmentOut, std::string> SliceTokenEmit(Fragment& f) {
   if (!f.stream.valid()) return std::unexpected("spatial row slice operands");
   const bool spatial = f.spatial_layout || f.b.tensor(f.stream).shape().rank > 2;
   const auto& x = f.b.tensor(f.stream);
+  const auto axis = f.instance.params.Int("axis");
+  if (axis == 2) {
+    if (!spatial) return std::unexpected("channel slice requires spatial layout");
+    const auto in_ch = x.ne(2);
+    const auto sliced = SliceRows(f.instance, in_ch);
+    if (!sliced) return std::unexpected("spatial channel slice blocks do not divide its input");
+    const auto [start, count] = *sliced;
+    if (start >= in_ch || count > in_ch - start ||
+        (f.instance.params.Int("input_rows") != 0 &&
+         std::cmp_not_equal(f.instance.params.Int("input_rows"), in_ch)))
+      return std::unexpected("spatial channel slice lies outside its input");
+    const auto plane_bytes = 4 * x.ne(0) * x.ne(1);
+    const auto view =
+        f.b.View(f.stream, ir::ShapeOf({x.ne(0), x.ne(1), count, x.ne(3)}),
+                 {4, 4 * x.ne(0), plane_bytes, plane_bytes * in_ch}, start * plane_bytes);
+    return FragmentOut{.stream = f.b.Cont(view)};
+  }
   const auto in_rows = x.ne(1);
   const auto sliced = SliceRows(f.instance, in_rows);
   if (!sliced) return std::unexpected("spatial row slice blocks do not divide its input");
@@ -457,6 +489,17 @@ std::expected<SpatialShape, std::string> SliceSpatialShape(const Instance& insta
                                                            std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
+  if (instance.params.Int("axis") == 2) {
+    const auto sliced = SliceRows(instance, shape.channels);
+    if (!sliced) return std::unexpected("spatial channel slice blocks do not divide its input");
+    const auto [start, count] = *sliced;
+    if (auxiliary || start >= shape.channels || count > shape.channels - start ||
+        (instance.params.Int("input_rows") != 0 &&
+         std::cmp_not_equal(instance.params.Int("input_rows"), shape.channels)))
+      return std::unexpected("spatial channel slice lies outside its input");
+    shape.channels = count;
+    return shape;
+  }
   const auto sliced = SliceRows(instance, shape.height);
   if (!sliced) return std::unexpected("spatial row slice blocks do not divide its input");
   const auto [start, rows] = *sliced;
@@ -481,6 +524,20 @@ std::expected<SpatialShape, std::string> ScaledSpatialShape(const Instance& /*in
 std::expected<void, std::string> SliceSpatialReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
   if (!out) return std::unexpected(out.error());
+  if (io.instance.params.Int("axis") == 2) {
+    const auto sliced = SliceRows(io.instance, io.shape.channels);
+    if (!sliced) return std::unexpected("spatial channel slice reference blocks");
+    const auto [start, count] = *sliced;
+    const std::size_t plane = static_cast<std::size_t>(io.shape.width * io.shape.height);
+    const std::size_t in_img = plane * static_cast<std::size_t>(io.shape.channels);
+    const std::size_t out_img = plane * static_cast<std::size_t>(count);
+    io.output.resize(out_img * static_cast<std::size_t>(io.shape.images));
+    for (std::size_t n = 0; n < io.shape.images; ++n) {
+      std::copy_n(io.input.begin() + static_cast<std::ptrdiff_t>((n * in_img) + (start * plane)),
+                  out_img, io.output.begin() + static_cast<std::ptrdiff_t>(n * out_img));
+    }
+    return {};
+  }
   RefIO ref{.instance = &io.instance};
 
   const SpatialShape in_planes{1, io.shape.height,

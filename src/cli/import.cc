@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -90,9 +92,30 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     const std::string* from;
     std::string id;
   };
-  std::array<Part, 3> parts{Part{"talker", "", &source_text, {}},
-                            Part{"predictor", "predictor", &source_text, {}},
-                            Part{"codec", "codec", &codec_text, {}}};
+  // Detect an optional speaker encoder (Qwen3-TTS Base checkpoints carry
+  // speaker_encoder_config in config.json), bounded by --metadata-mib.
+  bool has_speaker_encoder = false;
+  if (const auto cfg_path = source / "config.json"; std::filesystem::is_regular_file(cfg_path)) {
+    std::error_code ec;
+    const auto cfg_size = std::filesystem::file_size(cfg_path, ec);
+    if (!ec && cfg_size > metadata)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("config.json ({} bytes) exceeds --metadata-mib ({})",
+                                                 cfg_size, metadata)});
+    if (!ec) {
+      std::ifstream cfg_in(cfg_path, std::ios::binary);
+      std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                           std::istreambuf_iterator<char>());
+      if (auto doc = base::json::Parse(cfg_text); doc && doc->root().is_object()) {
+        if (const auto spk = doc->root().find("speaker_encoder_config"); spk && spk->is_object())
+          has_speaker_encoder = true;
+      }
+    }
+  }
+  std::vector<Part> parts{Part{"talker", "", &source_text, {}},
+                          Part{"predictor", "predictor", &source_text, {}},
+                          Part{"codec", "codec", &codec_text, {}}};
+  if (has_speaker_encoder) parts.push_back(Part{"speaker_encoder", "speaker_encoder", &source_text, {}});
   for (auto& part : parts) {
     std::vector<std::string_view> args{*part.from, "--store", store_text, "--metadata-mib", mib};
     if (!variant.empty()) {
@@ -129,12 +152,13 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     stages.push_back(std::move(model->stages.front()));
     architectures.push_back(opened->model().architecture);
   }
-  // Components in role order (codec 0, predictor 1, talker 2); stages in
-  // the pipeline's (talker, predictor, codec).
+  // Components in sorted role order:
+  //   3-part: codec (0), predictor (1), talker (2)
+  //   4-part: codec (0), predictor (1), speaker_encoder (2), talker (3)
   spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech, .stages = {}};
   auto& talker = stages[0];
   talker.name = "talker";
-  talker.artifact = 2;
+  talker.artifact = has_speaker_encoder ? 3 : 2;
   talker.taps.push_back(
       spec::FeatureTap{.name = "hidden", .layer = 0, .point = spec::TapPoint::kPostFinalNorm});
   auto& predictor = stages[1];
@@ -144,6 +168,11 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
   auto& codec_stage = stages[2];
   codec_stage.name = "codec";
   codec_stage.artifact = 0;
+  if (has_speaker_encoder) {
+    auto& speaker_stage = stages[3];
+    speaker_stage.name = "speaker_encoder";
+    speaker_stage.artifact = 2;
+  }
   composed.stages = std::move(stages);
   spec::Canonicalize(composed);
   if (auto valid = spec::Validate(composed); !valid)
@@ -155,16 +184,20 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
   const auto& info = base::GetBuildInfo();
   const std::string build =
       info.commit.empty() ? "unknown" : std::string(info.commit) + (info.modified ? ".dirty" : "");
+  std::vector<artifact::CompositionComponent> components{
+      {.role = "codec", .artifact = parts[2].id, .architecture = architectures[2]},
+      {.role = "predictor", .artifact = parts[1].id, .architecture = architectures[1]}};
+  if (has_speaker_encoder) {
+    components.push_back(
+        {.role = "speaker_encoder", .artifact = parts[3].id, .architecture = architectures[3]});
+  }
+  components.push_back({.role = "talker", .artifact = parts[0].id, .architecture = architectures[0]});
   auto composition = import::WriteComposition({
       .store = store,
       .lock = nullptr,
       .build = build,
       .architecture = "Qwen3TTSSpeechPipeline",
-      .components = {{.role = "codec", .artifact = parts[2].id, .architecture = architectures[2]},
-                     {.role = "predictor",
-                      .artifact = parts[1].id,
-                      .architecture = architectures[1]},
-                     {.role = "talker", .artifact = parts[0].id, .architecture = architectures[0]}},
+      .components = std::move(components),
       .files = {},
       .expected = {},
       .spec = std::move(composed),

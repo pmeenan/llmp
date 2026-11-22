@@ -104,6 +104,8 @@ std::expected<Qwen3TtsControls, std::string> ReadQwen3TtsControls(std::string_vi
     if (auto ok = text(key, *into); !ok) return Error(ok.error());
   if (const auto size = At(root, {"tts_model_size"}); size && size->is_string())
     out.instruct = size->string() != "0b6";
+  if (const auto mtype = At(root, {"tts_model_type"}); mtype && mtype->is_string())
+    out.model_type = Lower(mtype->string());
   // The languages' and speakers' codes: objects of integers.
   const auto named =
       [&](std::string_view key,
@@ -175,7 +177,7 @@ std::expected<SpeechPrompt, std::string> BuildQwen3TtsPrompt(const Qwen3TtsContr
     language_code = found->code;
   }
   const Qwen3TtsControls::Named* speaker = nullptr;
-  if (!speaker_name.empty()) {
+  if (!request.cloned_speaker && !speaker_name.empty()) {
     speaker = Find(controls.speakers, speaker_name);
     if (speaker == nullptr)
       return Error(std::format("the voice '{}' is not the model's", speaker_name));
@@ -199,10 +201,19 @@ std::expected<SpeechPrompt, std::string> BuildQwen3TtsPrompt(const Qwen3TtsContr
              controls.codec_think_eos};
   else
     codec = {controls.codec_nothink, controls.codec_think_bos, controls.codec_think_eos};
-  if (speaker != nullptr) codec.push_back(speaker->code);
+  std::optional<std::size_t> cloned_idx;
+  if (request.cloned_speaker) {
+    cloned_idx = codec.size();
+    codec.push_back(-1);  // embedding.sum adds 0; speaker embedding is added via PromptMedia
+  } else if (speaker != nullptr) {
+    codec.push_back(speaker->code);
+  }
   codec.push_back(controls.codec_pad);
-  for (std::size_t i = 0; i < codec.size(); ++i)
-    row(codec[i], i + 1 < codec.size() ? controls.tts_pad : controls.tts_bos, codec[i]);
+  for (std::size_t i = 0; i < codec.size(); ++i) {
+    if (cloned_idx && i == *cloned_idx) out.speaker_row = static_cast<std::uint32_t>(out.tokens.size());
+    row(codec[i], i + 1 < codec.size() ? controls.tts_pad : controls.tts_bos,
+        codec[i] >= 0 ? codec[i] : controls.codec_pad);
+  }
   row(controls.codec_bos, ids[3], controls.codec_bos);
   out.trailing.assign(ids.begin() + 4, ids.end() - 5);
   out.trailing.push_back(controls.tts_eos);

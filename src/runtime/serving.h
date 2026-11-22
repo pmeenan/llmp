@@ -684,7 +684,7 @@ class Llm : public Served {
     // side IDs the branch does not keep. Joins other side steps only.
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginSideStep(
         std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
-        engine::HiddenPort port, bool start) &;
+        engine::HiddenPort port, bool start, std::span<const PromptMedia> media = {}) &;
     // Literal teacher forcing in resource-admitted batches, as ScorePrompt.
     // A new scorer clears history; a resumed scorer restores its completed
     // prefix and first publishes any undelivered retired rows. The first supplied token has

@@ -255,8 +255,10 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginSideStep(
     std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
-    engine::HiddenPort port, bool start) & {
+    engine::HiddenPort port, bool start, std::span<const PromptMedia> media) & {
   if (tokens.empty() || side.empty()) return Error("a side step needs its rows and their side IDs");
+  if (!media.empty() && !start)
+    return Error("a side step takes injected media rows on its prompt step only");
   // A continuation needs the history its earlier steps built: an emptied
   // one (cleared, forgotten, released) is refused, never restarted from
   // these rows alone.
@@ -277,6 +279,24 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
         std::format("a side step's port holds {} bytes, its row needs {}", port.bytes, row));
   if ((start ? 0 : history_.size()) + tokens.size() > model_.context_)
     return Error("a side step passes the context");
+  if (!media.empty()) {
+    const std::uint64_t embed_row = model_.runner_->embeds_row_bytes();
+    if (embed_row == 0 || embed_row % sizeof(float) != 0)
+      return Error("this talker was not set up for injected rows (no such shape was measured)");
+    const auto width = static_cast<std::size_t>(embed_row / sizeof(float));
+    std::uint64_t end = 0;
+    for (const PromptMedia& m : media) {
+      if (m.rows == 0 || m.first < end || std::uint64_t{m.first} + m.rows > tokens.size())
+        return Error("a side step's injected rows are not sorted, disjoint spans of its prompt");
+      if (m.bidirectional)
+        return Error("a side step takes causal injected rows only");
+      if (m.device != 0 ? !m.values.empty() || m.device_bytes != std::uint64_t{m.rows} * embed_row
+                        : m.values.size() != std::size_t{m.rows} * width)
+        return Error(std::format("{} injected rows need {} values of width {}, given {}", m.rows,
+                                 std::size_t{m.rows} * width, width, m.values.size()));
+      end = std::uint64_t{m.first} + m.rows;
+    }
+  }
   // Its prompt: the branch's history, then its rows (only those carry IDs).
   const auto kept = start ? 0U : static_cast<std::uint32_t>(history_.size());
   std::vector<std::int32_t> all;
@@ -287,6 +307,32 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
       model_.BeginPrompt(*this, all, 0, /*fresh=*/kept == 0, false, false, {}, 0, side, kept);
   if (!opened) return opened;
   auto& session = **opened;
+  if (!media.empty()) {
+    if (!model_.ReserveTokens(*this, session.step_tokens_, session.step_tokens_charge_,
+                              all.size())) {
+      session.Cancel();
+      std::ignore = session.Finish();
+      return Error("native prompt tokens exceed the execution budget");
+    }
+    session.step_tokens_.assign(all.begin(), all.end());
+    constexpr std::uint64_t kAllocationMetadata = 64;
+    auto media_paid = model_.node_ref_.PrepayHost(
+        (std::uint64_t{media.size()} * sizeof(engine::InjectedRows)) + kAllocationMetadata);
+    if (!media_paid) {
+      session.Cancel();
+      std::ignore = session.Finish();
+      return Error(std::string(kMediaMetadataRefusal));
+    }
+    session.media_payment_ = std::move(*media_paid);
+    session.injected_.reserve(media.size());
+    for (const PromptMedia& m : media) {
+      session.injected_.push_back({.first = m.first,
+                                   .rows = m.rows,
+                                   .values = m.values,
+                                   .device = m.device,
+                                   .device_bytes = m.device_bytes});
+    }
+  }
   session.hidden_ = true;
   session.hidden_logits_ = true;
   session.port_ = port;

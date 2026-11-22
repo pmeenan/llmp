@@ -579,6 +579,12 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
         if (!out.token) return Refuse(at, "speech pipeline has no token stage");
         edge.kind = PipelineEdgeKind::kTokens;
         edge.from = *out.token;
+      } else if (spec.pipeline == PipelineKind::kSpeech &&
+                 out.edges.back().kind == PipelineEdgeKind::kTokens) {
+        // An optional standalone speaker encoder after the codec (P6a-Base):
+        // reads log-mel features directly on a request edge.
+        edge.kind = PipelineEdgeKind::kRequest;
+        edge.from = index;
       } else if (t > 0) {
         edge.kind = PipelineEdgeKind::kCarry;
         edge.from = out.typed[t - 1];
