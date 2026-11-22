@@ -122,11 +122,71 @@ Notes:
 
 ## 6. Open items (remaining for full G4-12 closeout)
 
-- Full Q-gate against `transformers` BF16 truth (for BF16 safetensors, w4a16-ct, Q6_K, QAT Q4_0, and
-  Gemma 4 turn-format quality).
-- Depth phase (9,216 IDs) Q-gate and 4-slot cross-request contamination check.
+- Remaining `transformers` BF16 truth checks for `w4a16-ct`, `Q6_K`, and `QAT Q4_0` (turn-format
+  `transformers` BF16 truth checks for Q8_0, Q4_K_M, and BF16 safetensors are recorded in Section 9).
 - Unified vision embedder (`mmproj-BF16.gguf` `gemma4uv` / `model.vision_embedder.*`) mapping and
   runtime support.
 - MTP assistant drafter (`mtp-gemma-4-12b-it.gguf`, already imported and composed with Q8_0 as
   `3d28d6bb...`) throughput/acceptance gate through P2d.
+
+## 7. Depth phase Q-gate (`spark-b`, jobs `g412dep-ref-depth` & `g412dep-nat-depth2`)
+
+- Reference: `llmp-llamacpp-reference:20261107-v090` (`llama.cpp v0.9.0 cd959bae`, b12110),
+  depth phase (9,216 Gemma 4 corpus IDs, 9,215 scored targets; `prompts-depth.json` SHA-256
+  `cc6aae3edaea165e1de72724903919fc39fe5d732e32c2722c68fa370ba63518`).
+- `llama.cpp v0.9.0` 5-geometry self-variance on `gemma-4-12b-it-Q8_0.gguf` (20 ordered pairs):
+  `512` PPL `2902.9569` (NLL `7.97349`), `b8` `2857.5008`, `b64` `2980.3228`, `b2048` `3362.1717`,
+  `faoff` `3294.2803`; worst mean |ΔNLL| `0.61743`, worst hard mismatches `1,441`, worst |ΔPPL|
+  `17.6613%`.
+- Derived bounds ([`bounds-depth.json`](bounds-depth.json), SHA-256
+  `96228f37218af06a28e818af663fe0444c3dde05555aaacb76b5c3dbf75fa9ed`, written before any native run):
+  `max_mean_abs_nll_diff = 0.772`, `max_hard_mismatches = 4323`, `max_abs_ppl_delta_pct = 35.3225%`.
+- Native runtime binary (`~/src/llmp-g412dep/build/spark-native/src/runtime/llmp-runtime`,
+  job `g412dep-build2`) SHA-256: `290359b4cca7287f9519ac2210175adc9f2767ed15f938f9044cd950d2888b60`.
+- Candidate dumps:
+  - Q8_0 (`native-depth.jsonl` SHA-256 `373b5ffb384e68cb4c8eca77c80e441c034cba849e9fab902457964fb3acd6dc`):
+    PPL `2921.4646` (NLL `7.97984`).
+  - Q4_K_M (`native-depth.jsonl` SHA-256 `1a32fad6dcaf3db084df4fd4186eda036cde9fea16a58de0e13090279630c65c`):
+    PPL `5901.3258` (NLL `8.68293`) vs `llama.cpp` 512 PPL `5621.2639` (NLL `8.63431`).
+
+| Candidate | Reference geometry | Verdict | Mean \|ΔNLL\| | Hard mismatches | Near-tie | ΔPPL (%) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Q8_0 native (512-row) | `llama.cpp` 512 FA on | **PASS** | 0.50573 | 1,031 | 473 | +0.6375% |
+| Q8_0 native (512-row) | `llama.cpp` b8 FA on | **PASS** | 0.50886 | 981 | 476 | +2.2385% |
+| Q8_0 native (512-row) | `llama.cpp` b64 FA on | **PASS** | 0.55762 | 1,113 | 508 | -1.9749% |
+| Q8_0 native (512-row) | `llama.cpp` b2048 FA on | **PASS** | 0.55784 | 1,109 | 436 | -13.1078% |
+| Q8_0 native (512-row) | `llama.cpp` 512 FA off | **PASS** | 0.55499 | 1,149 | 452 | -11.3171% |
+| Q4_K_M native (512-row) | `llama.cpp` 512 FA on | **PASS** | 0.58798 | 1,196 | 419 | +4.9822% |
+
+## 8. 4-slot contamination check (`spark-b`, job `g412dep-nat-depth2`)
+
+Run via `docs/experiments/m35-glm-4-7-flash/contamination.py` (`--slots 4 --context 4096 --chunk 4096`):
+
+- **Q8_0 (`d4d7660f…`):**
+  - `same_prompt_identical`: **true** (`[true, true, true, true]`).
+  - `teacher_forced_solo_vs_batched`: **0.0** `mean_abs_nll_diff` and **0.0** `max_abs_nll_diff`
+    (`identical: true`) for all 4 prompts (`0..3`).
+  - `order` (`(0,1,2,3)` vs `(3,1,0,2)`): `[false, true, true, true]` (prompt 0 parted on raw
+    unformatted corpus tie, consistent with Section 5's `greedy_ok: false` on raw corpus prompts).
+- **Q4_K_M (`af98d2eb…`):**
+  - `same_prompt_identical`: **true** (`[true, true, true, true]`).
+  - `teacher_forced_solo_vs_batched`: **0.0** `mean_abs_nll_diff` and **0.0** `max_abs_nll_diff`
+    (`identical: true`) for all 4 prompts (`0..3`).
+  - `order` (`(0,1,2,3)` vs `(3,1,0,2)`): `[false, false, true, false]` (same raw-corpus tie
+    sensitivity; zero cross-request NLL drift).
+
+## 9. Turn-format `transformers` BF16 truth check (`spark-b`, jobs `g412dep-hf-turn4` & `g412dep-hf-turn5`)
+
+Informational quality check against `transformers` BF16 truth (`llmp-hf-reference:20261103`,
+`google/gemma-4-12B-it@707f0a3b`) in Gemma 4's own turn format (`GEMMA4_TURN`, 21-token prefix
++ 1,024 short corpus IDs, `--score-from 21`; `prompts-turn-short.json` SHA-256 `d29144bc…`,
+`truth-turn-short-bf16.jsonl` SHA-256 `dd4143b7…`, truth PPL `36.1167` / NLL `3.58676`):
+
+| Candidate | PPL | ΔPPL (%) | Mean \|ΔNLL\| | Hard mismatches | Near-tie | Top-1 | Top-20 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `llmp-runtime` BF16 safetensors (`517722f6…`) | 31.2832 | -13.3832% | 0.31792 | 56 | 37 | 90.92% | 83.88% |
+| `llmp-runtime` GGUF Q8_0 (`d4d7660f…`) | 31.3077 | -13.3152% | 0.39284 | 55 | 44 | 90.33% | 80.84% |
+| `llama.cpp v0.9.0` GGUF Q8_0 (512 FA on) | 31.8733 | -11.7492% | 0.35715 | 58 | 39 | 90.53% | 82.13% |
+| `llmp-runtime` GGUF Q4_K_M (`af98d2eb…`) | 49.1018 | +35.9531% | 0.85317 | 174 | 29 | 80.18% | 70.63% |
+| `llama.cpp v0.9.0` GGUF Q4_K_M (512 FA on) | 48.0171 | +32.9497% | 0.85088 | 169 | 31 | 80.47% | 70.58% |
 
