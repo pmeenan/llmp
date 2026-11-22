@@ -832,6 +832,66 @@ constexpr std::array kGptOss20bGgufSources{
                   12109566624ULL},
 };
 
+// benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5
+// (MIMO-EXL3, MIMO-EXL3-SPEED, docs/experiments/m35-mimo-exl3, m35-mimo-exl3-speed):
+// 2.27 bpw EXL3 (mul1 codebook, mixed 2.0/2.5/3.0/4.0/6.0 bpw), 48 layers (9 GA +
+// 39 SWA-128 with sinks), layer 0 dense + 47 MoE layers of 256 experts top-8; no folds,
+// experts sliced at import.
+constexpr std::array kMimoV26FlashRlTrellisSources{
+    SourceReceipt{"chat_template.jinja",
+                  "853650bee57bf95020373e4c928bd5a4b41b9915adf964a77711d2b49a291887", 3868ULL},
+    SourceReceipt{"config.json", "d43916d3b3c291dae7c32042680d24dda5e889ecd0332d554e3bcb912a0e5b98",
+                  10183ULL},
+    SourceReceipt{"generation_config.json",
+                  "eecf00d9701921271c904a916c425ba6db61bcd190902e200d0a322bfd5572dd", 195ULL},
+    SourceReceipt{"model-00001-of-00012.safetensors",
+                  "f452ed5b4a9b51eba34d260f4d098ee1ba28cc8dc4619d80586a25dffa985402",
+                  7591205314ULL},
+    SourceReceipt{"model-00002-of-00012.safetensors",
+                  "88b290a0be882bb82fe0182b25a16a5a99ae34c38c0c98ee0223cf686e386c00",
+                  8290843599ULL},
+    SourceReceipt{"model-00003-of-00012.safetensors",
+                  "55399c9202deb66018887364a192cc5307c42e9c281b87c5d8cb7487ecce4e7c",
+                  8290849784ULL},
+    SourceReceipt{"model-00004-of-00012.safetensors",
+                  "8381a4b8c6c88b96aca64fc72724bf872368e2826f351dc93742dedbbd41e6e3",
+                  8354240348ULL},
+    SourceReceipt{"model-00005-of-00012.safetensors",
+                  "1e366cdfa50babf9d0cd2f338d6a46d7215d37dddc2bdd9f372a17037a63c629",
+                  8351091302ULL},
+    SourceReceipt{"model-00006-of-00012.safetensors",
+                  "a18a901784a31b29624753f921e62a6d81c4d93af39d94323128a94d227bf5f0",
+                  8351091302ULL},
+    SourceReceipt{"model-00007-of-00012.safetensors",
+                  "91d22b62679b661757e7d2644249f3f0c4b5b4c7c16a158d2c93973690982e81",
+                  8351091302ULL},
+    SourceReceipt{"model-00008-of-00012.safetensors",
+                  "eb0641ab4dc62688ac2f696db9429ff564210fdb9804335cdee5efe424213269",
+                  6680242386ULL},
+    SourceReceipt{"model-00009-of-00012.safetensors",
+                  "0cda769af32e1dc5661b142e4a1ba264205d140c52237723ec596ef0a79e09be",
+                  8294005016ULL},
+    SourceReceipt{"model-00010-of-00012.safetensors",
+                  "c0f7c680e7beec75329acafc97478b8e208d95e0f55402a8f684be1ae2e81eef",
+                  8290855970ULL},
+    SourceReceipt{"model-00011-of-00012.safetensors",
+                  "87e5e49c1d404ec711dc96b1f582d1b12da9220d829a6f6f84c9cac92392607e",
+                  8290864253ULL},
+    SourceReceipt{"model-00012-of-00012.safetensors",
+                  "8dc386989f8db1fcafbb2c50fcd13c903e03b45ce127cba645e2173b58482087",
+                  2436681092ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "b76c950bc78ed285185de45d45970e85916262df33f66326de41247a034b2212",
+                  13548475ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "b269e51bdc1c53ef7c82522984378513f462869cf83c4c75ec3f98bd92aa7972", 350ULL},
+    SourceReceipt{"tokenizer.json",
+                  "ff15eb925890d6b71b5160de4b846fbd13178438ab463b38ecc953e8cd1dcb3e",
+                  11423823ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "413a7845f52943ccf4de0e5c838414507d16c44dbf573da9e20bc8902b384d06", 12150ULL},
+};
+
 // unsloth/GLM-4.7-Flash-GGUF@0d32489e Q8_0 (F5, docs/experiments/
 // m35-glm-4-7-flash): Q8_0 projections, embedding and head, F32 norms, router
 // and expert bias; no folds, no NextN block in the file.
@@ -1269,6 +1329,10 @@ constexpr std::uint32_t kGptOss120bTrellisOwners = 4;
 // decode; GLM32K, GLM-MX-QGATE).
 constexpr std::uint32_t kGlm47FlashQuantContext = 32768;
 constexpr std::uint32_t kGlm47FlashQuantOwners = 4;
+// MiMo-V2.6-Flash-RL EXL3's measured envelope (C4 decode/contamination, 8,192-token prefill &
+// decode; MIMO-EXL3, MIMO-EXL3-SPEED).
+constexpr std::uint32_t kMimoV26FlashRlTrellisContext = 8192;
+constexpr std::uint32_t kMimoV26FlashRlTrellisOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1859,6 +1923,28 @@ constexpr std::array kApprovals{
              .max_context = kGptOss120bTrellisContext,
              .max_slots = kGptOss120bTrellisOwners,
              .mapping = &spec::mappings::GptOssMapping},
+    // MiMo-V2.6-Flash-RL EXL3 2.27 bpw (MIMO-EXL3 + MIMO-EXL3-SPEED,
+    // docs/experiments/m35-mimo-exl3/README.md and m35-mimo-exl3-speed/README.md):
+    // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
+    // passes all 15 comparisons (short 9/9 and depth 6/6: native-c512/c8/c1 vs
+    // exl3-c512 governing and exl3-c0/c8) under pre-registered bounds-short.json
+    // and bounds-depth.json, and 4-slot contamination is clean (greedy_ok: true);
+    // speed against ExLlamaV3 v1.6.6 passes every D-085 cell and beats ExLlamaV3
+    // on wall time (8K prefill 1.150x, 8K decode 0.951x, 8K wall 1.108x, 1K
+    // C1/C2/C4 wall 1.039x/1.023x/1.027x, greedy_ok: true, CUDA graph capture);
+    // envelope C4 at 8,192 context as measured.
+    Approval{.name = "mimo-v2.6-flash-rl-exl3",
+             .label = "MiMo-V2.6-Flash-RL EXL3",
+             .architecture = "mimo2",
+             .container = "exl3",
+             .sources = kMimoV26FlashRlTrellisSources,
+             .tensors = 1579,
+             .arrays = 564,
+             .inventory = "9248c2c3a06b27855f6ed5acc06abebfcd7e27f9f3f62d4fa65e1f53bd3edf81",
+             .spec = "e83a84fbb87c5dcee85caec4126198c8b8b44a2c72fff8be0e7389d5aa24d78f",
+             .max_context = kMimoV26FlashRlTrellisContext,
+             .max_slots = kMimoV26FlashRlTrellisOwners,
+             .mapping = &spec::mappings::Mimo2Mapping},
     // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
     // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;

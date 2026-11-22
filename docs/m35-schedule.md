@@ -188,7 +188,7 @@ plan routes to the owner although rule 3 would not.
 | F13 | Nemotron 3.5 Super VL NVFP4 (+P2e LiLiCorr) | L | F, X | after F11's Nemotron and P3b tower work | no | frontier |
 | F14 | Qwen3.8 Flash Next FP4-Local (CSF importer done) | M | F, X | Qwen3.8 baselines (spark-b) | no | frontier |
 | F15 | Ripple-65B Preview | L | F, X | **external: merged llama.cpp #31692 / vLLM #65745 release**; re-pin "Preview" at bring-up | no | frontier |
-| MiMo | MiMo-V2.6-Flash-RL EXL3 2.27 bpw (+MTP, DFlash) | L | F, X | after D2f-2 (grouped mixed-width experts) | no | frontier |
+| MiMo (done; APPR-MIMO-EXL3) | MiMo-V2.6-Flash-RL EXL3 2.27 bpw (+MTP, DFlash) | L | F, X | after D2f-2 (grouped mixed-width experts); EXL3 2.27 bpw approved (15/15 Q-gate + all 8 speed cells PASS); MTP/DFlash drafters open | no | frontier |
 | P2c (done) | EAGLE-3 for gpt-oss (YaRN `truncate:false`, joined-tap feature input) | M | F, X | after EAGLE3-f; D3c moves YaRN `truncate` (re-touch after D3b/D3c) | no | frontier |
 | P2d | Ornith MTP head (blk.40), Muse assistant/DFlash, Gemma 4 MTP drafters | M each | F, X | SPEC | no | frontier |
 | A2 (done) | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | frontier |
@@ -240,7 +240,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | GLM-4.7-Flash MXFP4_MOE, Q4_K_M; q8_0 KV | quants unmeasured; q8_0 KV refused at planning | GLM/F5, KVQ4 | KVQ4 (Q4_0 only) | MLA latent q8_0 |
 | gpt-oss-120b EXL3; safetensors MXFP4; gpt-oss-20b | EXL3 refuses (2,880 padded to 2,944); safetensors prefill -58..62%, decode -11..13% vs vLLM; 20b unserved; C12 decode -11.5% | GO (new), CP-a | none | none |
 | EAGLE-3 drafters (gpt-oss, MiniMax, Mistral, North) | every import refuses (YaRN `truncate:false`, joined-tap input) | P2c, EAGLE3-f | none | D3c |
-| MiMo-V2.6-Flash-RL, Ripple-65B | mapping only / archived | MiMo, F15 | none | D2f-2; upstream release |
+| MiMo-V2.6-Flash-RL, Ripple-65B | MiMo-V2.6-Flash-RL EXL3 2.27 bpw approved (`mimo-v2.6-flash-rl-exl3`, `24ee7041…`); Ripple-65B archived | MiMo (done for EXL3), F15 | none | Ripple: upstream release |
 | MiniMax-M2.7, Laguna-S-2.1, Step-3.7-Flash, Ling-3.0-flash, North-Mini-Code, Mistral Medium 3.5, Mistral-7B, TriLM | no mapping or gate | FAM-OPT (new) | none | none |
 | GLM-5.3 Flash, DSv4.1 Flash EXL3, DSv4 Vision-Exp | need two Sparks | M4 | none | M4 |
 | Vision towers: Qwen3-VL for Ornith, Bonsai; Llama 4, Pixtral, Muse, MiMo, DSv4 | Qwen3.8-27B tower landed (3e539765); others missing | P3b-2 | none | each LLM |
