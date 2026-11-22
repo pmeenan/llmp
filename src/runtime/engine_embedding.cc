@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "runtime/engine_embedding.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "engine/model_runner.h"
+#include "planner/plan.h"
+#include "tokenizer/tokenizer.h"
+
+namespace llmp::runtime {
+namespace {
+
+api::Error EmbeddingError(int status, std::string message, std::string code = {},
+                          std::string param = {}) {
+  return {.status = status,
+          .type = status >= 500 ? "server_error" : "invalid_request_error",
+          .message = std::move(message),
+          .param = std::move(param),
+          .code = std::move(code)};
+}
+
+}  // namespace
+
+std::expected<std::vector<std::int32_t>, api::Error> EmbeddingModel::TokenizeInput(
+    std::string_view text) const {
+  if (!has_paged()) {
+    return std::unexpected(EmbeddingError(500, "embedding model is not set up", "server_error"));
+  }
+  if (text.empty()) {
+    return std::unexpected(
+        EmbeddingError(400, "input must not be empty", "invalid_input", "input"));
+  }
+  const std::uint32_t limit = max_input_tokens();
+  const tokenizer::EncodeOptions opts{.special = tokenizer::SpecialTokens::kUserDefinedOnly,
+                                      .add_bos_eos = true,
+                                      .max_tokens = limit};
+  std::vector<std::int32_t> tokens;
+  if (auto ok = tokenizer().Encode(text, opts, tokens); !ok) {
+    if (ok.error().rule == tokenizer::Rule::kOutputTooLarge) {
+      return std::unexpected(EmbeddingError(
+          400, std::format("input exceeds the model's context length of {} tokens", limit),
+          "context_length_exceeded", "input"));
+    }
+    return std::unexpected(
+        EmbeddingError(400, std::format("failed to tokenize input: {}", ok.error().ToString()),
+                       "invalid_input", "input"));
+  }
+  if (tokens.empty()) {
+    return std::unexpected(
+        EmbeddingError(400, "input tokenized to zero tokens", "invalid_input", "input"));
+  }
+  if (tokens.size() > limit) {
+    return std::unexpected(
+        EmbeddingError(400,
+                       std::format("input of {} tokens exceeds the model's context length of {}",
+                                   tokens.size(), limit),
+                       "context_length_exceeded", "input"));
+  }
+  return tokens;
+}
+
+std::expected<std::vector<float>, std::string> EmbeddingModel::PoolAndNormalize(
+    std::span<const float> token_embeddings, std::uint32_t rows, std::uint32_t dim,
+    std::optional<std::uint32_t> dimensions) {
+  if (rows == 0 || dim == 0) {
+    return std::unexpected("embedding pooling requires non-empty rows and width");
+  }
+  if (token_embeddings.size() < static_cast<std::size_t>(rows) * dim) {
+    return std::unexpected("embedding buffer smaller than rows * dim");
+  }
+  const std::uint32_t out_dim = dimensions.value_or(dim);
+  if (out_dim == 0 || out_dim > dim) {
+    return std::unexpected(std::format("requested dimensions {} outside [1, {}]", out_dim, dim));
+  }
+  std::vector<double> mean(out_dim, 0.0);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const float* row = token_embeddings.data() + (static_cast<std::size_t>(r) * dim);
+    for (std::uint32_t d = 0; d < out_dim; ++d) {
+      mean[d] += static_cast<double>(row[d]);
+    }
+  }
+  const double inv_rows = 1.0 / static_cast<double>(rows);
+  double sq_sum = 0.0;
+  for (std::uint32_t d = 0; d < out_dim; ++d) {
+    mean[d] *= inv_rows;
+    sq_sum += mean[d] * mean[d];
+  }
+  constexpr double kNormEps = 1e-12;
+  const double norm = std::max(std::sqrt(sq_sum), kNormEps);
+  const double inv_norm = 1.0 / norm;
+  std::vector<float> out(out_dim);
+  for (std::uint32_t d = 0; d < out_dim; ++d) {
+    out[d] = static_cast<float>(mean[d] * inv_norm);
+  }
+  return out;
+}
+
+std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::EmbedTokens(
+    std::span<const std::vector<std::int32_t>> sequences, std::optional<std::uint32_t> dimensions,
+    const std::function<bool()>& go_on) {
+  std::vector<std::optional<std::uint32_t>> per_seq(sequences.size(), dimensions);
+  return EmbedTokens(sequences, per_seq, go_on);
+}
+
+std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::EmbedTokens(
+    std::span<const std::vector<std::int32_t>> sequences,
+    std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
+    const std::function<bool()>& go_on) {
+  if (!has_paged()) {
+    return std::unexpected(
+        EmbeddingError(500, std::format("model {} is not set up", name()), "server_error"));
+  }
+  const std::uint32_t dim = embedding_dim();
+  if (dim == 0) {
+    return std::unexpected(
+        EmbeddingError(500, "embedding model has zero output width", "server_error"));
+  }
+  if (per_sequence_dimensions.size() != sequences.size()) {
+    return std::unexpected(EmbeddingError(
+        500, "per-sequence dimensions count does not match sequences count", "server_error"));
+  }
+  const std::uint32_t max_wave_rows = std::max<std::uint32_t>(max_input_tokens(), 1U);
+  for (std::size_t i = 0; i < sequences.size(); ++i) {
+    if (per_sequence_dimensions[i] &&
+        (*per_sequence_dimensions[i] == 0 || *per_sequence_dimensions[i] > dim)) {
+      return std::unexpected(EmbeddingError(400,
+                                            std::format("dimensions must be between 1 and {}", dim),
+                                            "invalid_dimensions", "dimensions"));
+    }
+    if (sequences[i].empty()) {
+      return std::unexpected(EmbeddingError(400, "empty token sequence", "invalid_input", "input"));
+    }
+    if (sequences[i].size() > max_wave_rows) {
+      return std::unexpected(
+          EmbeddingError(400,
+                         std::format("input of {} tokens exceeds the model's context length of {}",
+                                     sequences[i].size(), max_wave_rows),
+                         "context_length_exceeded", "input"));
+    }
+  }
+  std::vector<std::vector<float>> results(sequences.size());
+  if (sequences.empty()) return results;
+
+  const std::size_t max_slots = batch_capacity();
+
+  std::size_t next = 0;
+  while (next < sequences.size()) {
+    if (go_on && !go_on()) {
+      return std::unexpected(EmbeddingError(499, "embedding request cancelled", "cancelled"));
+    }
+    // Pack as many sequences as fit within max_slots and max_wave_rows (always at least 1).
+    std::size_t count = 0;
+    std::uint64_t wave_rows = 0;
+    while (next + count < sequences.size() && count < max_slots) {
+      const std::size_t len = sequences[next + count].size();
+      if (count > 0 && wave_rows + len > max_wave_rows) break;
+      wave_rows += len;
+      ++count;
+    }
+
+    engine::PagedNode* const node = paged_node();
+    const auto stream = paged().stream();
+    struct RequestGuard {
+      engine::PagedNode* node = nullptr;
+      std::uint32_t stream = 0;
+      bool opened = false;
+      ~RequestGuard() {
+        if (opened && node != nullptr && node->InRequest(stream)) {
+          std::ignore = node->EndRequest(stream);
+        }
+      }
+    } guard{node, stream, false};
+
+    std::vector<std::uint32_t> active_slots(count);
+    for (std::size_t s = 0; s < count; ++s) active_slots[s] = static_cast<std::uint32_t>(s);
+    if (auto selected = runner().slots().SelectSlots(active_slots); !selected) {
+      return std::unexpected(
+          EmbeddingError(500, std::format("failed to select embedding slots: {}", selected.error()),
+                         "server_error"));
+    }
+    if (node != nullptr) {
+      if (node->InRequest(stream)) {
+        if (auto refreshed = node->RefreshRequest(stream, request_closure()); !refreshed) {
+          return std::unexpected(EmbeddingError(
+              500, std::format("failed to refresh embedding request: {}", refreshed.error()),
+              "server_error"));
+        }
+      } else {
+        if (auto begun =
+                node->BeginRequest(stream, request_closure(), std::format("{} embedding", name()));
+            !begun) {
+          return std::unexpected(EmbeddingError(
+              500, std::format("failed to begin embedding request: {}", begun.error()),
+              "server_error"));
+        }
+        guard.opened = true;
+      }
+    }
+
+    planner::StepShape shape{};
+    shape.stage = 0;
+    shape.phase = planner::Phase::kPrefill;
+    shape.segments.reserve(count);
+    std::vector<engine::SegmentWork> work(count);
+
+    for (std::size_t s = 0; s < count; ++s) {
+      const auto slot = static_cast<std::uint32_t>(s);
+      const auto& seq = sequences[next + s];
+      const auto rows = static_cast<std::uint32_t>(seq.size());
+      shape.segments.push_back({.slot = static_cast<std::uint8_t>(slot),
+                                .rows = rows,
+                                .past = 0,
+                                .read_cells = rows,
+                                .outputs = rows,
+                                .want_head = true,
+                                .greedy = false});
+      work[s].tokens = seq;
+    }
+
+    const engine::StepRequest req{.shape = shape, .work = work, .advance = false, .ahead = {}};
+    auto ran = runner().RunStep(req);
+    if (!ran) {
+      return std::unexpected(EmbeddingError(
+          500, std::format("embedding forward pass failed: {}", ran.error().what), "server_error"));
+    }
+
+    for (std::size_t s = 0; s < count; ++s) {
+      const auto rows = static_cast<std::uint32_t>(sequences[next + s].size());
+      const engine::HostBuffer& buf = ran->outputs[s];
+      const std::size_t expected_bytes = static_cast<std::size_t>(rows) * dim * sizeof(float);
+      if (buf.size() < expected_bytes) {
+        return std::unexpected(
+            EmbeddingError(500,
+                           std::format("embedding output buffer too small: got {} bytes, need {}",
+                                       buf.size(), expected_bytes),
+                           "server_error"));
+      }
+      std::vector<float> floats(static_cast<std::size_t>(rows) * dim);
+      std::memcpy(floats.data(), buf.data(), expected_bytes);
+      auto pooled = PoolAndNormalize(floats, rows, dim, per_sequence_dimensions[next + s]);
+      if (!pooled) {
+        return std::unexpected(EmbeddingError(500, pooled.error(), "server_error"));
+      }
+      results[next + s] = std::move(*pooled);
+    }
+    next += count;
+  }
+  return results;
+}
+
+}  // namespace llmp::runtime

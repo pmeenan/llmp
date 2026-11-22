@@ -1607,6 +1607,8 @@ class Llm : public Served {
   // The runner, after Setup (the tests' and the report's view).
   const engine::ModelRunner& runner() const { return *runner_; }
   engine::ModelRunner& runner() { return *runner_; }
+  engine::PagedNode* paged_node() const { return node_; }
+  const model::Batching& batching_caps() const { return caps_; }
   // Units run so far: joined prefill steps and their rows, generation
   // waves of more than one owner, speculative units and what they drafted
   // and kept.

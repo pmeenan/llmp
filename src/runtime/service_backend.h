@@ -259,6 +259,13 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
       std::span<const api::SystemOneRequest* const> requests,
       std::span<api::Exchange* const> exchanges) override;
 
+  std::expected<api::EmbeddingResult, api::Error> Embed(const api::EmbeddingRequest& request,
+                                                        api::Exchange& exchange) override;
+  std::size_t EmbeddingBatchCapacity(std::string_view model) override;
+  std::vector<std::expected<api::EmbeddingResult, api::Error>> EmbedBatch(
+      std::span<const api::EmbeddingRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override;
+
   std::expected<api::ImageGenerationResult, api::Error> GenerateImages(
       const api::ImageGenerationRequest& request, api::Exchange& exchange) override;
   std::size_t ImageBatchCapacity(std::string_view model) override;

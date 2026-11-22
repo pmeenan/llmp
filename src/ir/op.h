@@ -98,6 +98,9 @@
 //       still p - c < window (or p's chunk): the rows of an injected span
 //       (an image's) see one another, as llama.cpp's non-causal ubatch with
 //       its sliding window on positions does (LLAMA_NON_CAUSAL_TYPE_ALL).
+//       kBidirectional (slice EMB): cell >= 0 and (window == 0 or
+//       |p - c| < window): a bidirectional encoder's rows see every position
+//       within their symmetric window (or every position when window == 0).
 //   kRelativeBias (table F32 [E, H, R], q_pos I32 [R], cell_pos I32 [C]):
 //       F32 [C, R, H] (added 2026-11-21, slice INK-3): out[c, r, h] =
 //       table[q_pos[r] - cell_pos[c], h, r] where cell_pos[c] >= 0 and 0 <=
@@ -476,7 +479,7 @@ struct RopeParams {
   std::uint32_t rotated_dims = UINT32_MAX;
 };
 
-enum class MaskKind : std::uint8_t { kCausal, kWindow, kBlock, kAhead };
+enum class MaskKind : std::uint8_t { kCausal, kWindow, kBlock, kAhead, kBidirectional };
 struct MaskParams {
   MaskKind kind = MaskKind::kCausal;
   // The mask has exactly the segment's rows (an attention that reads masks
@@ -485,8 +488,9 @@ struct MaskParams {
   bool exact_rows = false;
   bool chunked = false;
   std::array<std::uint8_t, 1> reserved{};
-  std::uint32_t window = 0;  // kWindow, kAhead: positions seen (kAhead: 0 for every one)
-  std::uint32_t block = 0;   // kBlock: positions a block
+  std::uint32_t window =
+      0;  // kWindow, kAhead, kBidirectional: positions seen (0: full for kAhead/kBidirectional)
+  std::uint32_t block = 0;  // kBlock: positions a block
 };
 
 // A product's accumulation (see the op set's products above).

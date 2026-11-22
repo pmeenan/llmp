@@ -2340,12 +2340,11 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   EXPECT_EQ(extended->top_p, 0.9F);
   EXPECT_EQ(extended->repetition_penalty, 1.05F);
   EXPECT_TRUE(extended->ignored.empty());
-  for (const auto* bad : {R"({"model":"m","input":"hi","temperature":-1})",
-                          R"({"model":"m","input":"hi","top_p":0})",
-                          R"({"model":"m","input":"hi","repetition_penalty":0})",
-                          R"({"model":"m","input":"hi","top_k":-2})",
-                          R"({"model":"m","input":"hi","seed":-1})",
-                          R"({"model":"m","input":"hi","language":""})"}) {
+  for (const auto* bad :
+       {R"({"model":"m","input":"hi","temperature":-1})", R"({"model":"m","input":"hi","top_p":0})",
+        R"({"model":"m","input":"hi","repetition_penalty":0})",
+        R"({"model":"m","input":"hi","top_k":-2})", R"({"model":"m","input":"hi","seed":-1})",
+        R"({"model":"m","input":"hi","language":""})"}) {
     auto refused = api::ParseAudioSpeechRequest(bad);
     EXPECT_FALSE(refused.has_value()) << bad;
   }
@@ -3025,7 +3024,14 @@ class FakeBackend final : public api::Backend {
              .context = 100,
              .render_bytes = 0,
              .display_name = {},
-             .description = {}}};
+             .description = {}},
+            {.name = "emb-gemma2",
+             .chat = false,
+             .context = 2048,
+             .render_bytes = 0,
+             .display_name = {},
+             .description = {},
+             .embedding = true}};
   }
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override {
     ++count_tokens_calls;
@@ -3284,6 +3290,42 @@ class FakeBackend final : public api::Backend {
   std::atomic<bool> hold_decide{false}, release_decide{false}, decide_entered{false};
   std::mutex batch_mutex;
   std::vector<std::size_t> decision_batches;
+
+  std::size_t EmbeddingBatchCapacity(std::string_view model) override {
+    (void)model;
+    return embedding_capacity.load();
+  }
+  std::vector<std::expected<api::EmbeddingResult, api::Error>> EmbedBatch(
+      std::span<const api::EmbeddingRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override {
+    {
+      const std::scoped_lock lock(batch_mutex);
+      embedding_batches.push_back(requests.size());
+    }
+    embed_entered.store(true);
+    while (hold_embed.load() && !release_embed.load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return api::Backend::EmbedBatch(requests, exchanges);
+  }
+  std::expected<api::EmbeddingResult, api::Error> Embed(const api::EmbeddingRequest& request,
+                                                        api::Exchange& exchange) override {
+    (void)exchange;
+    ++embed_calls;
+    const std::uint32_t dim = request.dimensions.value_or(4);
+    api::EmbeddingResult result;
+    result.model = request.model;
+    result.prompt_tokens = static_cast<std::uint32_t>(request.inputs.size() * 3);
+    for (std::size_t i = 0; i < request.inputs.size(); ++i) {
+      std::vector<float> vec(dim, 0.0F);
+      vec[0] = 1.0F;
+      result.embeddings.push_back(std::move(vec));
+    }
+    return result;
+  }
+  std::atomic<std::size_t> embedding_capacity{1};
+  std::atomic<std::size_t> embed_calls{0};
+  std::atomic<bool> hold_embed{false}, release_embed{false}, embed_entered{false};
+  std::vector<std::size_t> embedding_batches;
 
   std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
                                                          api::Exchange& exchange) override {
@@ -7936,6 +7978,79 @@ TEST_F(ServerTest, QueuedSystemOneDecisionsToOneModelRunAsOneBatch) {
   const std::scoped_lock lock(backend_.batch_mutex);
   EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{1, 3}));
   EXPECT_EQ(backend_.decide_calls.load(), 4U);
+}
+
+TEST_F(ServerTest, EmbeddingsRouteServesFloatBase64DimensionsBatchesAndRefusesWrongModel) {
+  // Single string, float format.
+  const std::string single =
+      Exchange(PostPath("/v1/embeddings", R"({"model":"emb-gemma2","input":"hello world"})"));
+  EXPECT_THAT(single, StartsWith("HTTP/1.1 200 OK\r\n")) << single;
+  EXPECT_THAT(single, HasSubstr(R"("object":"list")"));
+  EXPECT_THAT(single, HasSubstr(R"("object":"embedding")"));
+  EXPECT_THAT(single, HasSubstr(R"("prompt_tokens":3)"));
+
+  // Array + base64 + Matryoshka dimensions.
+  const std::string b64 = Exchange(PostPath(
+      "/v1/embeddings",
+      R"({"model":"emb-gemma2","input":["a","b"],"encoding_format":"base64","dimensions":2})"));
+  EXPECT_THAT(b64, StartsWith("HTTP/1.1 200 OK\r\n")) << b64;
+  EXPECT_THAT(b64, HasSubstr(R"("index":1)"));
+  EXPECT_THAT(b64, HasSubstr(R"("prompt_tokens":6)"));
+
+  // Chat model sent to /v1/embeddings -> 400 invalid_model_type.
+  const std::string wrong_on_emb =
+      Exchange(PostPath("/v1/embeddings", R"({"model":"alpha","input":"hi"})"));
+  EXPECT_THAT(wrong_on_emb, StartsWith("HTTP/1.1 400 Bad Request\r\n")) << wrong_on_emb;
+  EXPECT_THAT(wrong_on_emb, HasSubstr("invalid_model_type"));
+
+  // Embedding model sent to /v1/chat/completions -> 400 model_not_supported.
+  const std::string emb_on_chat =
+      Exchange(PostPath("/v1/chat/completions",
+                        R"({"model":"emb-gemma2","messages":[{"role":"user","content":"hi"}]})"));
+  EXPECT_THAT(emb_on_chat, StartsWith("HTTP/1.1 400 Bad Request\r\n")) << emb_on_chat;
+  EXPECT_THAT(emb_on_chat, HasSubstr("model_not_supported"));
+
+  // Unknown model -> 404.
+  const std::string unknown =
+      Exchange(PostPath("/v1/embeddings", R"({"model":"no-such","input":"hi"})"));
+  EXPECT_THAT(unknown, StartsWith("HTTP/1.1 404 Not Found\r\n")) << unknown;
+
+  // Concurrent requests with mixed Matryoshka dimensions batch via EmbedBatch,
+  // and each client receives its own requested embedding width.
+  {
+    const std::scoped_lock lock(backend_.batch_mutex);
+    backend_.embedding_batches.clear();
+  }
+  backend_.embed_calls.store(0);
+  backend_.embedding_capacity.store(4);
+  backend_.hold_embed.store(true);
+  const std::array<std::string, 4> bodies = {
+      R"({"model":"emb-gemma2","input":"concurrent","dimensions":2})",
+      R"({"model":"emb-gemma2","input":"concurrent","dimensions":3})",
+      R"({"model":"emb-gemma2","input":"concurrent"})",
+      R"({"model":"emb-gemma2","input":"concurrent","dimensions":1})",
+  };
+  const std::array<std::size_t, 4> expected_dims = {2, 3, 4, 1};
+  std::vector<std::string> raws(4);
+  std::vector<std::thread> clients;
+  clients.emplace_back([&] { raws[0] = Exchange(PostPath("/v1/embeddings", bodies[0])); });
+  while (!backend_.embed_entered.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  for (std::size_t i = 1; i < 4; ++i)
+    clients.emplace_back([&, i] { raws[i] = Exchange(PostPath("/v1/embeddings", bodies[i])); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  backend_.release_embed.store(true);
+  for (auto& client : clients) client.join();
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_THAT(raws[i], StartsWith("HTTP/1.1 200 OK\r\n")) << raws[i];
+    const auto sep = raws[i].find("\r\n\r\n");
+    ASSERT_NE(sep, std::string::npos);
+    auto doc = llmp::base::json::Parse(raws[i].substr(sep + 4));
+    ASSERT_TRUE(doc.has_value()) << raws[i];
+    EXPECT_EQ(doc->root().find("data")->at(0).find("embedding")->size(), expected_dims[i]);
+  }
+  const std::scoped_lock lock(backend_.batch_mutex);
+  EXPECT_EQ(backend_.embedding_batches, (std::vector<std::size_t>{1, 3}));
+  EXPECT_EQ(backend_.embed_calls.load(), 4U);
 }
 
 // OpenAI's image_url.detail (P3a-3c): auto, low or high, carried on the

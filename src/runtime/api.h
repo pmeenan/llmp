@@ -314,6 +314,30 @@ struct SystemOneResult {
   std::string model;
 };
 
+// ---------------------------------------------------------------- OpenAI /v1/embeddings (M3.5 EMB)
+
+enum class EmbeddingFormat : std::uint8_t { kFloat, kBase64 };
+
+struct EmbeddingRequest {
+  std::string model;
+  std::vector<std::string> inputs;
+  EmbeddingFormat encoding_format = EmbeddingFormat::kFloat;
+  std::optional<std::uint32_t> dimensions;
+  std::vector<std::string> ignored;
+};
+
+struct EmbeddingResult {
+  std::string model;
+  std::vector<std::vector<float>> embeddings;
+  std::uint32_t prompt_tokens = 0;
+};
+
+std::expected<EmbeddingRequest, Error> ParseEmbeddingRequest(std::string_view body,
+                                                             RequestMemory* memory = nullptr);
+std::uint64_t RequestBytes(const EmbeddingRequest& request);
+std::string EmbeddingJson(std::string_view model, const EmbeddingRequest& request,
+                          const EmbeddingResult& result);
+
 struct SystemOneRenderedPrompt {
   std::string text;
   std::pair<std::size_t, std::size_t> state_span{0, 0};
@@ -834,6 +858,7 @@ struct ModelInfo {
   bool transcription = false;  // true: an audio transcription pipeline
   bool video = false;          // true: a video generation pipeline
   bool decision = false;       // true: a schema decision (/v1/systemone) pipeline
+  bool embedding = false;      // true: an embedding (/v1/embeddings) pipeline
   bool vision = false;         // true: multimodal vision input supported
   bool tools = true;           // true: tool calling supported on chat route
   bool thinking = false;       // true: reasoning/thinking supported on chat route

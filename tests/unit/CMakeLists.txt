@@ -222,6 +222,12 @@ add_executable(voice_test voice_test.cc)
 target_link_libraries(voice_test PRIVATE llmp_runtime)
 llmp_gtest(voice_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# EmbeddingGemma-2 mapping, pooling/normalization, and /v1/embeddings API (EMB).
+add_executable(embedding_test embedding_test.cc)
+target_link_libraries(embedding_test PRIVATE llmp_runtime llmp_runtime_llm llmp_fake_device_backend
+                                             llmp_spec llmp_json)
+llmp_gtest(embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc image_wave_policy_test.cc)
@@ -572,6 +578,12 @@ if(LLMP_CUDA)
                                                        llmp_json llmp_test_golden
                                                        llmp_test_v1_frozen)
   llmp_gpu_gtest(audio_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # EmbeddingGemma-2 real-weight GPU import, batched execution & HF comparison (EMB).
+  add_executable(embedding_gemma2_gpu_test embedding_gemma2_gpu_test.cc)
+  target_include_directories(embedding_gemma2_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(embedding_gemma2_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json)
+  llmp_gpu_gtest(embedding_gemma2_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 4 E4B's audio tower on the GPU against HF transformers (P4): the
   # archived mmproj imported with --component audio, its stage run alone.

@@ -1182,6 +1182,9 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
           } else if (p.kind == ir::MaskKind::kAhead) {
             seen = cell >= 0 && (cell > pos || p.window == 0 ||
                                  pos - cell < static_cast<std::int64_t>(p.window));
+          } else if (p.kind == ir::MaskKind::kBidirectional) {
+            seen = cell >= 0 &&
+                   (p.window == 0 || std::abs(pos - cell) < static_cast<std::int64_t>(p.window));
           }
           r[Ix(on, c, row, 0, 0)] = seen ? 0.0 : -inf;
         }

@@ -58,9 +58,28 @@ constexpr std::array kSideParams{
     ParamSpec{.name = "row", .type = ParamType::kInt, .least = 1, .most = 1 << 16},
     ParamSpec{.name = "layers", .type = ParamType::kInt, .least = 1, .most = 4096},
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
-    ParamSpec{.name = "table_scale", .type = ParamType::kReal, .least = 1e-30, .most = 1e6},
+    ParamSpec{.name = "table_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1e-30,
+              .most = 1e6,
+              .fallback = 1.0},
     ParamSpec{.name = "projection_scale", .type = ParamType::kReal, .least = 1e-30, .most = 1e6},
-    ParamSpec{.name = "input_scale", .type = ParamType::kReal, .least = 1e-30, .most = 1e6},
+    ParamSpec{.name = "input_scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1e-30,
+              .most = 1e6,
+              .fallback = 1.0},
+    // Projection-only PLE (EmbeddingGemma 2: EmbeddingGemma2TextPLE): derived
+    // from the embedding stream alone, with no token-identity lookup table and
+    // no blending scale.
+    ParamSpec{.name = "projection_only",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
     // The table row an injected encoder row (a media row: its history key a
     // media key, Llm::MediaKey) reads: the pad token's, as HF transformers'
     // Gemma4Model replaces multimodal IDs with pad_token_id before the
@@ -82,20 +101,24 @@ constexpr std::array kSideRoles{
 
 struct SideDims {
   std::uint64_t width, row, layers;
+  bool projection_only = false;
   std::uint64_t values() const { return row * layers; }
 };
 SideDims SideDimsOf(const Instance& in) {
   return {.width = in.stage.width,
           .row = static_cast<std::uint64_t>(in.params.Int("row")),
-          .layers = static_cast<std::uint64_t>(in.params.Int("layers"))};
+          .layers = static_cast<std::uint64_t>(in.params.Int("layers")),
+          .projection_only = in.params.Flag("projection_only")};
 }
 
 std::expected<std::vector<RoleShape>, std::string> SideShapes(const Instance& in) {
   const SideDims d = SideDimsOf(in);
   if (in.stage.streams != 1) return std::unexpected("per-layer inputs in a stage of streams");
-  return std::vector<RoleShape>{Role(kTable, {d.values(), 0}),
-                                Role(kProjection, {d.width, d.values()}),
-                                Role(kProjectionNorm, {d.row})};
+  std::vector<RoleShape> out;
+  if (!d.projection_only) out.push_back(Role(kTable, {d.values(), 0}));
+  out.push_back(Role(kProjection, {d.width, d.values()}));
+  out.push_back(Role(kProjectionNorm, {d.row}));
+  return out;
 }
 
 std::expected<FragmentOut, std::string> SideEmit(Fragment& f) {
@@ -106,6 +129,15 @@ std::expected<FragmentOut, std::string> SideEmit(Fragment& f) {
   if (!f.stream.valid() || Desc(b, f.stream).ne(0) != d.width || Desc(b, f.stream).ne(1) != rows) {
     return std::unexpected("per-layer inputs without the embedding's stream of its rows");
   }
+  const float eps = F32(in.params.Real("eps"));
+  // The stream's projection, scaled, each slice normed.
+  ir::TensorId projected = b.MatMul(f.Weight(kProjection), f.stream);
+  projected = b.Scale(projected, F32(in.params.Real("projection_scale")));
+  projected = b.Reshape(projected, Shape({d.row, d.layers, rows}));
+  projected = b.Mul(b.RmsNorm(projected, eps), NormScale(b, f.Weight(kProjectionNorm)));
+  if (d.projection_only) {
+    return FragmentOut{.stream = b.Reshape(projected, Shape({d.values(), rows}))};
+  }
   const ir::TensorId table = f.Weight(kTable);
   if (Desc(b, table).ne(1) > static_cast<std::uint64_t>(kInt32)) {
     return std::unexpected("a per-layer table of more rows than a lookup indexes");
@@ -115,15 +147,9 @@ std::expected<FragmentOut, std::string> SideEmit(Fragment& f) {
     return std::unexpected(std::format("the per-layer media token {} is no row of the table's {}",
                                        media, Desc(b, table).ne(1)));
   }
-  const float eps = F32(in.params.Real("eps"));
   // The token's rows, scaled.
   ir::TensorId picked = b.GetRows(table, f.step.SideRows(in.index, 1));
   picked = b.Scale(picked, F32(in.params.Real("table_scale")));
-  // The stream's projection, scaled, each slice normed.
-  ir::TensorId projected = b.MatMul(f.Weight(kProjection), f.stream);
-  projected = b.Scale(projected, F32(in.params.Real("projection_scale")));
-  projected = b.Reshape(projected, Shape({d.row, d.layers, rows}));
-  projected = b.Mul(b.RmsNorm(projected, eps), NormScale(b, f.Weight(kProjectionNorm)));
   ir::TensorId sum = b.Add(projected, b.Reshape(picked, Shape({d.row, d.layers, rows})));
   sum = b.Scale(sum, F32(in.params.Real("input_scale")));
   return FragmentOut{.stream = b.Reshape(sum, Shape({d.values(), rows}))};
@@ -134,6 +160,10 @@ std::expected<FragmentOut, std::string> SideEmit(Fragment& f) {
 std::expected<void, std::string> SideRowsOf(const Instance& in,
                                             std::span<const std::int32_t> history,
                                             std::uint32_t position, std::span<std::int32_t> out) {
+  if (in.params.Flag("projection_only")) {
+    if (!out.empty()) return std::unexpected("projection-only per-layer takes no side rows");
+    return {};
+  }
   if (position >= history.size() || out.size() != 1 || history[position] == -1) {
     return std::unexpected("per-layer rows past the history, or of another count");
   }
@@ -142,7 +172,7 @@ std::expected<void, std::string> SideRowsOf(const Instance& in,
   return {};
 }
 
-std::uint64_t SideCount(const Instance& /*in*/) { return 1; }
+std::uint64_t SideCount(const Instance& in) { return in.params.Flag("projection_only") ? 0 : 1; }
 
 // io.stream: the embedding's stream in, the side input out; io.side_rows the
 // table rows (the tokens).
@@ -150,18 +180,25 @@ std::expected<void, std::string> SideReference(RefIO& io) {
   const Instance& in = *io.instance;
   const SideDims d = SideDimsOf(in);
   const std::uint64_t rows = io.rows();
-  const std::span<const float> table = io.weights.at(kTable);
-  if (io.side_rows.size() != rows || io.stream.size() != d.width * rows) {
-    return std::unexpected("per-layer input reference: its rows or stream");
+  if (io.stream.size() != d.width * rows) {
+    return std::unexpected("per-layer input reference: its stream");
   }
   const double eps = F32(in.params.Real("eps"));
-  const double table_scale = F32(in.params.Real("table_scale"));
   const double projection_scale = F32(in.params.Real("projection_scale"));
-  const double input_scale = F32(in.params.Real("input_scale"));
   std::vector<double> projected =
       Product(io.weights.at(kProjection), d.width, d.values(), io.stream);
   for (double& x : projected) x *= projection_scale;
   RmsRows(projected, d.row, eps, io.weights.at(kProjectionNorm));
+  if (d.projection_only) {
+    io.stream = std::move(projected);
+    return {};
+  }
+  const std::span<const float> table = io.weights.at(kTable);
+  if (io.side_rows.size() != rows) {
+    return std::unexpected("per-layer input reference: its rows");
+  }
+  const double table_scale = F32(in.params.Real("table_scale"));
+  const double input_scale = F32(in.params.Real("input_scale"));
   std::vector<double> out(d.values() * rows);
   for (std::uint64_t r = 0; r < rows; ++r) {
     const std::int64_t t = io.side_rows[r];

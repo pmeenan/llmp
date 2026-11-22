@@ -922,13 +922,13 @@ Out InferMaskBuild(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   LLMP_TRY(Bool(c, 2));
   LLMP_TRY(Zero(c, 3, 1));
-  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(MaskKind::kAhead) ||
+  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(MaskKind::kBidirectional) ||
       (p.kind == MaskKind::kWindow && p.window == 0) ||
       (p.chunked && p.kind != MaskKind::kWindow) ||
       ((p.kind == MaskKind::kCausal || p.kind == MaskKind::kBlock) && p.window != 0) ||
       (p.kind == MaskKind::kBlock) != (p.block != 0)) {
     return Fail(GraphError::kParams, c,
-                "a window for kWindow (kAhead's optional), a block for kBlock, only");
+                "a window for kWindow (kAhead/kBidirectional optional), a block for kBlock, only");
   }
   const TensorDesc& qp = *c.src(0);
   const TensorDesc& cp = *c.src(1);

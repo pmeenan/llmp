@@ -1408,7 +1408,7 @@ bool AcceptsMask(const ex::CapabilityQuery& q) {
   const auto m = ParamsOf<ir::MaskParams>(q);
   return Built(q) && m &&
          (m->kind == ir::MaskKind::kCausal || m->kind == ir::MaskKind::kWindow ||
-          m->kind == ir::MaskKind::kAhead);
+          m->kind == ir::MaskKind::kAhead || m->kind == ir::MaskKind::kBidirectional);
 }
 
 // CheckFlashAttnOwners' contract (fattn_owner.h), over the node's extents:

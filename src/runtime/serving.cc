@@ -55,6 +55,7 @@
 #include "runtime/component_build_pipeline.h"
 #include "runtime/component_build_vision.h"
 #include "runtime/component_image_build.h"
+#include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/engine_vision.h"
@@ -350,6 +351,29 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
                           entry.name, options_.diagnostic_confidence_budget));
         }
         models_.push_back(std::move(llm));
+        return {};
+      }
+      case spec::PipelineKind::kEmbedding: {
+        if (AutomaticStartup() && !compiler_)
+          compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
+        ComponentBuildOptions build_options{
+            .target_policy = options_.diagnostic_target_policy,
+            .prompts_alone = false,
+            .joined_prompt_rows = options_.diagnostic_joined_prompt_rows,
+            .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+            .shared_compiler = compiler_,
+            .prefill_lookahead = false,
+            .prepare_state = false,
+            .state_only_prefill = false,
+            .prepared = std::move(opened),
+            .chat_assets = true,
+            .chat_reader = startup_reader_,
+        };
+        auto emb = std::make_unique<EmbeddingModel>(
+            node_, entry, settings, roles_, index,
+            ComponentLlmBuild(node_, roles_.installed, entry, index, std::move(build_options)),
+            startup_reader_);
+        models_.push_back(std::move(emb));
         return {};
       }
       case spec::PipelineKind::kImage:

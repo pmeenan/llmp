@@ -572,13 +572,15 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   }
   if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
       request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
-      request.path != "/v1/systemone" && request.path != "/v1/images/generations" &&
-      request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
-      request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
-      request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
+      request.path != "/v1/systemone" && request.path != "/v1/embeddings" &&
+      request.path != "/v1/images/generations" && request.path != "/v1/images/edits" &&
+      request.path != "/v1/audio/speech" && request.path != "/v1/audio/transcriptions" &&
+      request.path != "/sdapi/v1/txt2img" && request.path != "/sdapi/v1/img2img" &&
+      request.path != "/v1/videos") {
     return refuse(Refusal(404,
                           "no such route; this runtime serves /v1/chat/completions, "
-                          "/v1/completions, /v1/messages, /v1/systemone, /v1/images/generations, "
+                          "/v1/completions, /v1/messages, /v1/systemone, /v1/embeddings, "
+                          "/v1/images/generations, "
                           "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
                           "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
@@ -1033,6 +1035,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   std::expected<ChatRequest, Error>& parsed = parse.parsed;
   std::optional<CompletionRequest>& literal = parse.literal;
   std::optional<SystemOneRequest>& systemone = parse.systemone;
+  std::optional<EmbeddingRequest>& embedding = parse.embedding;
   std::optional<ImageGenerationRequest>& image_gen = parse.image_gen;
   std::optional<AudioSpeechRequest>& audio_speech = parse.audio_speech;
   std::optional<AudioTranscriptionRequest>& audio_transcription = parse.audio_transcription;
@@ -1047,6 +1050,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     if (audio_speech) return audio_speech->ignored;
     if (video_job) return video_job->ignored;
     if (systemone) return systemone->ignored;
+    if (embedding) return embedding->ignored;
     return parsed->ignored;
   }();
   for (const std::string& name :
@@ -1108,10 +1112,12 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   // decision prompt is rendered for the context check below.
   if ((route == Route::kAudioSpeech && !model->speech) ||
       (route == Route::kAudioTranscription && !model->transcription) ||
-      (route == Route::kSystemOne && !model->decision)) {
+      (route == Route::kSystemOne && !model->decision) ||
+      (route == Route::kEmbeddings && !model->embedding)) {
     const std::string_view kind = [&]() -> std::string_view {
       if (route == Route::kAudioSpeech) return "speech synthesis";
       if (route == Route::kAudioTranscription) return "audio transcription";
+      if (route == Route::kEmbeddings) return "embedding";
       return "schema decision";
     }();
     Error error = Refusal(400, std::format("The requested model is not a {} pipeline", kind),
@@ -1295,6 +1301,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         pending.request = std::move(*parsed);
         pending.literal = std::move(literal);
         pending.systemone = std::move(systemone);
+        pending.embedding = std::move(embedding);
         pending.image_gen = std::move(image_gen);
         pending.audio_speech = std::move(audio_speech);
         pending.audio_transcription = std::move(audio_transcription);

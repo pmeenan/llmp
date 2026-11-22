@@ -228,6 +228,64 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
+  if (pending.embedding) {
+    // Embedding requests to one model batch (rule 11), as decisions do.
+    std::deque<Pending> peers;
+    const auto capacity = backend_.EmbeddingBatchCapacity(pending.embedding->model);
+    std::vector<std::optional<std::string>> peer_recovered;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+        if (at->embedding && at->embedding->model == pending.embedding->model &&
+            !at->channel->gone) {
+          at->channel->queued = false;
+          running_.push_back(at->channel);
+          at->started = Clock::now();
+          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+          peers.push_back(std::move(*at));
+          at = queue_.erase(at);
+        } else {
+          ++at;
+        }
+      }
+    }
+    for (auto& one : peer_recovered) Recovered(one);
+    std::vector<Pending*> members{&pending};
+    for (auto& peer : peers) members.push_back(&peer);
+    std::deque<Stream> streams;
+    std::vector<const EmbeddingRequest*> requests;
+    std::vector<Exchange*> exchanges;
+    std::vector<Clock::time_point> starts;
+    for (auto* member : members) {
+      if (!member->embedding) continue;
+      starts.push_back(member->started.value_or(started));
+      streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      requests.push_back(&*member->embedding);
+      exchanges.push_back(&streams.back());
+    }
+    auto results = backend_.EmbedBatch(requests, exchanges);
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      auto& member = *members[i];
+      if (!member.embedding) continue;
+      const auto result =
+          i < results.size()
+              ? std::move(results[i])
+              : std::expected<EmbeddingResult, Error>(std::unexpected(server_detail::Refusal(
+                    500, "the embedding batch returned no result", "server_error")));
+      const int status = result ? 200 : result.error().status;
+      std::string body =
+          result ? EmbeddingJson(result->model.empty() ? member.embedding->model : result->model,
+                                 *member.embedding, *result)
+                 : ErrorJson(result.error());
+      Respond(member, status, server_detail::kJson, std::move(body));
+      Log(std::format("request {}: {} {} (embeddings, a batch of {}), {} vectors, {:.3f} s",
+                      member.channel->id, member.embedding->model, status, members.size(),
+                      result ? result->embeddings.size() : 0, Seconds(Clock::now() - starts[i])));
+    }
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
   if (pending.image_gen) {
     // Image requests to one model batch (rule 11, slice IMGB), as decisions
     // do: the queued requests to this request's model join it, up to what

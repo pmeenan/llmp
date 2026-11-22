@@ -1170,7 +1170,9 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
   };
   candidate.think_start = find(candidate.reasoning.start.value);
   candidate.think_end = find(candidate.reasoning.end.value);
-  if (!assets->chat_template) {
+  if (settings_.pipeline == spec::PipelineKind::kEmbedding) {
+    // An embedding model keeps its tokenizer alone (no chat template).
+  } else if (!assets->chat_template) {
     // A turnless model (a speech talker) keeps its tokenizer alone.
     if (!turnless_)
       return Error(

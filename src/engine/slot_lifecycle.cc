@@ -92,7 +92,6 @@ Status SlotLifecycle::Setup() {
   }
   for (std::size_t s = 0; s < options_.stages.size(); ++s) {
     const StageState& stage = options_.stages[s];
-    if (stage.layout.bytes == 0) return Refuse(std::format("stage {} holds no state", stage.name));
     if (stage.read_align % 256 != 0) {
       return Refuse(std::format("stage {}'s read alignment is not of 256s", stage.name));
     }
@@ -117,11 +116,14 @@ Status SlotLifecycle::Setup() {
     slot.stages.resize(options_.stages.size());
     for (std::size_t s = 0; s < options_.stages.size(); ++s) {
       slot.stages[s].live = std::make_unique<LiveState>(options_.model);
-      if (auto added = slot.stages[s].live->AddGrowing(
-              node_, std::format("{} {} state slot {}", options_.model, options_.stages[s].name, i),
-              options_.stages[s].layout.bytes, owner_);
-          !added) {
-        return added;
+      if (options_.stages[s].layout.bytes != 0) {
+        if (auto added = slot.stages[s].live->AddGrowing(
+                node_,
+                std::format("{} {} state slot {}", options_.model, options_.stages[s].name, i),
+                options_.stages[s].layout.bytes, owner_);
+            !added) {
+          return added;
+        }
       }
     }
   }
@@ -158,6 +160,7 @@ Status SlotLifecycle::Register() {
   if (!setup_ || registered_ || released_) return Refuse("slot registration order");
   for (Slot& slot : slots_) {
     for (std::uint32_t s = 0; s < slot.stages.size(); ++s) {
+      if (options_.stages[s].layout.bytes == 0) continue;
       const LiveState::SpillPlace place =
           options_.spill_place
               ? options_.spill_place(slot.index, s)
@@ -655,6 +658,7 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
   std::vector<bool> keep(slot.stages.size(), false);
   if (!slot.spilled) {
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      if (options_.stages[s].layout.bytes == 0) continue;
       auto zeroed = slot.stages[s].live->ZeroForReuse(node_, slot.fence, stream_);
       if (!zeroed) {
         Quarantine(slot);
@@ -671,6 +675,7 @@ Status SlotLifecycle::Clear(std::uint32_t index) {
   }
   Status cleared;
   for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    if (options_.stages[s].layout.bytes == 0) continue;
     auto discarded = slot.stages[s].live->DiscardGrowingState(node_, keep[s]);
     if (!discarded && cleared) cleared = discarded;
   }
@@ -696,9 +701,10 @@ Status SlotLifecycle::ClearIdle(std::uint32_t index) {
   // the catalog refuses the discard if anything still holds or operates on
   // this state's extents (LiveState::DiscardGrowingState).
   Status cleared;
-  for (Stage& stage : slot.stages) {
-    auto discarded = stage.live->DiscardGrowingState(node_);
-    stage.track.Lost();
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    if (options_.stages[s].layout.bytes == 0) continue;
+    auto discarded = slot.stages[s].live->DiscardGrowingState(node_);
+    slot.stages[s].track.Lost();
     if (!discarded && cleared) cleared = discarded;
   }
   if (cleared) cleared = ResetSlot(slot);
@@ -1344,9 +1350,10 @@ std::expected<SlotMask, std::string> SlotLifecycle::RecoverInPlace(
     if (before_discard) before_discard(slot.index);
     if (options_.invalidate) options_.invalidate(slot.index);
     if (options_.content_changed) options_.content_changed(slot.index);
-    for (Stage& stage : slot.stages) {
-      auto cleared = stage.live->DiscardGrowingState(node_);
-      stage.track.Lost();
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      if (options_.stages[s].layout.bytes == 0) continue;
+      auto cleared = slot.stages[s].live->DiscardGrowingState(node_);
+      slot.stages[s].track.Lost();
       if (!cleared) {
         Fault();
         return Refuse(std::format("discarding slot {}'s state: {}", slot.index, cleared.error()));

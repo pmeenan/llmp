@@ -18,6 +18,7 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "base/work_pulse.h"
+#include "runtime/engine_embedding.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/voice.h"
@@ -67,6 +68,11 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       models.back().decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
       const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
       models.back().speech = speech != nullptr && speech->serves();
+      const auto* emb = m != nullptr ? dynamic_cast<const EmbeddingModel*>(m) : nullptr;
+      if (emb != nullptr) {
+        models.back().embedding = true;
+        models.back().context = emb->max_input_tokens();
+      }
     }
   }
   return models;
@@ -811,6 +817,164 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
                  ? Result(std::move((*decided)[k]))
                  : Result(std::unexpected(
                        Failure(499, "decision cancelled during execution", "cancelled")));
+  }
+  return out;
+}
+
+std::expected<api::EmbeddingResult, api::Error> NodeBackend::Embed(
+    const api::EmbeddingRequest& request, api::Exchange& exchange) {
+  const std::array requests{&request};
+  const std::array exchanges{&exchange};
+  auto out = EmbedBatch(requests, exchanges);
+  return std::move(out.front());
+}
+
+std::size_t NodeBackend::EmbeddingBatchCapacity(std::string_view model) {
+  auto* emb = dynamic_cast<EmbeddingModel*>(server_.Find(model));
+  return emb != nullptr ? std::max<std::size_t>(emb->batch_capacity(), 1) : 1;
+}
+
+std::vector<std::expected<api::EmbeddingResult, api::Error>> NodeBackend::EmbedBatch(
+    std::span<const api::EmbeddingRequest* const> requests,
+    std::span<api::Exchange* const> exchanges) {
+  using Result = std::expected<api::EmbeddingResult, api::Error>;
+  std::vector<Result> out(requests.size(), std::unexpected(Failure(500, "not run")));
+  server_.TouchActivity();
+  if (requests.empty()) return out;
+  const auto& model = requests.front()->model;
+  Served* m = server_.Find(model);
+  if (m == nullptr) {
+    for (auto& r : out)
+      r = std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+    return out;
+  }
+  auto* emb = dynamic_cast<EmbeddingModel*>(m);
+  if (emb == nullptr) {
+    for (auto& r : out)
+      r = std::unexpected(Failure(400, std::format("model '{}' does not support embeddings", model),
+                                  "invalid_model_type", "model"));
+    return out;
+  }
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (auto* resident = server_.resident(); resident != nullptr && resident->llm())
+      swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
+  }
+
+  struct PreparedReq {
+    std::vector<std::vector<std::int32_t>> sequences;
+    std::uint32_t prompt_tokens = 0;
+  };
+  std::vector<std::optional<PreparedReq>> prepared(requests.size());
+  std::vector<std::size_t> live;
+  std::uint64_t total_rows = 0;
+  const std::uint32_t dim = emb->embedding_dim();
+
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    if (requests[i]->model != model) {
+      out[i] = std::unexpected(Failure(500, "an embedding batch spans two models"));
+      continue;
+    }
+    if (requests[i]->dimensions &&
+        (*requests[i]->dimensions == 0 || *requests[i]->dimensions > dim)) {
+      out[i] = std::unexpected(Failure(400, std::format("dimensions must be between 1 and {}", dim),
+                                       "invalid_dimensions", "dimensions"));
+      continue;
+    }
+    PreparedReq p;
+    p.sequences.reserve(requests[i]->inputs.size());
+    std::optional<api::Error> err;
+    for (const std::string& text : requests[i]->inputs) {
+      auto toks = emb->TokenizeInput(text);
+      if (!toks) {
+        err = toks.error();
+        break;
+      }
+      p.prompt_tokens += static_cast<std::uint32_t>(toks->size());
+      p.sequences.push_back(std::move(*toks));
+    }
+    if (err) {
+      out[i] = std::unexpected(*err);
+      continue;
+    }
+    total_rows += p.prompt_tokens;
+    prepared[i] = std::move(p);
+    live.push_back(i);
+  }
+
+  const auto work = static_cast<std::uint32_t>(
+      std::clamp<std::uint64_t>(total_rows, 1, std::numeric_limits<std::uint32_t>::max()));
+  std::erase_if(live, [&](std::size_t i) {
+    if (exchanges[i]->Admit(
+            {.prompt_tokens = work, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = {}}))
+      return false;
+    out[i] = std::unexpected(Failure(499, "embedding cancelled at admission", "cancelled"));
+    return true;
+  });
+  const auto drop_cancelled = [&](std::string_view when) {
+    std::erase_if(live, [&](std::size_t i) {
+      if (exchanges[i]->Continue()) return false;
+      out[i] =
+          std::unexpected(Failure(499, std::format("embedding cancelled {}", when), "cancelled"));
+      return true;
+    });
+  };
+  if (live.empty()) return out;
+  if (server_.resident() != m) {
+    for (const auto i : live) (void)exchanges[i]->Next(Phase::kSwap, swap_bytes);
+    drop_cancelled("before model swap");
+    if (live.empty()) return out;
+  }
+  if (auto refused = ActivateFor(*m, "the embedding model"); refused) {
+    for (const auto i : live) out[i] = std::unexpected(*refused);
+    return out;
+  }
+  for (const auto i : live) (void)exchanges[i]->Next(Phase::kPrefill, work);
+  drop_cancelled("after model swap");
+  if (live.empty()) return out;
+
+  // Flatten all live requests' sequences into one combined batch on the GPU,
+  // carrying per-sequence Matryoshka `dimensions` so mixed-dimension concurrent
+  // requests execute in one batched wave and truncate/normalize per sequence.
+  std::vector<std::vector<std::int32_t>> all_seqs;
+  std::vector<std::optional<std::uint32_t>> all_dims;
+  std::vector<std::pair<std::size_t, std::size_t>> slices;
+  slices.reserve(live.size());
+  for (const auto i : live) {
+    const std::size_t start = all_seqs.size();
+    for (auto& seq : prepared[i]->sequences) {
+      all_seqs.push_back(std::move(seq));
+      all_dims.push_back(requests[i]->dimensions);
+    }
+    slices.emplace_back(start, all_seqs.size() - start);
+  }
+  const auto go_on = [&] {
+    return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
+  };
+  auto vectors = emb->EmbedTokens(all_seqs, all_dims, go_on);
+  if (!vectors) {
+    std::optional<api::Error> hung;
+    if (server_.node().TakeHangCancelled())
+      hung = RecoverFromHang(*m, std::format("{}'s embedding request", m->name()));
+    for (const auto i : live) out[i] = std::unexpected(hung ? *hung : vectors.error());
+    return out;
+  }
+  for (std::size_t k = 0; k < live.size(); ++k) {
+    const auto i = live[k];
+    if (!exchanges[i]->Continue()) {
+      out[i] = std::unexpected(Failure(499, "embedding cancelled during execution", "cancelled"));
+      continue;
+    }
+    api::EmbeddingResult res;
+    res.model = model;
+    res.prompt_tokens = prepared[i]->prompt_tokens;
+    const auto [start, count] = slices[k];
+    res.embeddings.reserve(count);
+    for (std::size_t j = 0; j < count; ++j) {
+      res.embeddings.push_back(std::move((*vectors)[start + j]));
+    }
+    out[i] = std::move(res);
   }
   return out;
 }

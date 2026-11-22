@@ -4,6 +4,7 @@
 #include "engine/step_inputs.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -213,6 +214,22 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
           std::memcpy(out.data() + i, &hidden_float, sizeof(hidden_float));
         else
           std::memcpy(out.data() + i, &hidden_half, sizeof(hidden_half));
+      }
+      if (in.bidirectional) {
+        const std::uint64_t cols = std::min<std::uint64_t>(in.read, segment.rows);
+        const std::uint32_t zero = 0;
+        for (std::uint32_t row = 0; row < segment.rows; ++row) {
+          for (std::uint64_t cell = 0; cell < cols; ++cell) {
+            const bool seen = in.window == 0 || std::abs(static_cast<std::int64_t>(row) -
+                                                         static_cast<std::int64_t>(cell)) <
+                                                    static_cast<std::int64_t>(in.window);
+            if (seen) {
+              std::memcpy(out.data() + (((std::uint64_t{row} * in.read) + cell) * element_bytes),
+                          &zero, element_bytes);
+            }
+          }
+        }
+        return {};
       }
       if (!in.spans && !spans.empty()) return Error("spans for a mask without them");
       if (!SortedSpans(spans, segment.rows)) return Error("spans are not sorted spans of the rows");

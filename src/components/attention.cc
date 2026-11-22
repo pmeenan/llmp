@@ -275,6 +275,9 @@ constexpr auto kParams = WithCommon(std::array{
     Flag("v_norm"),
     // Stateless self-attention over the step's own K and V rows under an explicit mask.
     Flag("stateless"),
+    // Bidirectional self-attention (requires stateless: every row sees every row
+    // in its segment, or within |q - k| <= window when window > 0).
+    Flag("bidirectional"),
     OptionalInt("rope_axis0", 512),
     OptionalInt("rope_axis1", 512),
     OptionalInt("rope_axis2", 512),
@@ -481,7 +484,7 @@ struct Dims {
   std::uint32_t window = 0, rotated_dims = 0;
   bool sandwich = false, bare = false, qk_norm = false, qk_norm_unweighted = false, neox = false,
        freqs = false, kv_tie = false, v_norm = false, borrowed = false, stateless = false,
-       shared = false;
+       bidirectional = false, shared = false;
   bool qkv_bias = false, scale_scores = false, explicit_scores = false, sinks = false,
        output_gate = false, yarn_enabled = false, llama3_rope = false;
   bool parallel = false, longrope = false, qkv_fused = false, layer_norm = false,
@@ -580,6 +583,7 @@ Dims DimsOf(const Instance& in) {
           .v_norm = !borrowed && !shared && p.Flag("v_norm"),
           .borrowed = borrowed,
           .stateless = !borrowed && p.Flag("stateless"),
+          .bidirectional = !borrowed && p.Flag("bidirectional"),
           .shared = shared,
           .qkv_bias = p.Flag("qkv_bias"),
           .scale_scores = p.Flag("scale_scores"),
@@ -659,6 +663,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("borrowed attention does not admit dense-only state or rope options");
   }
   if (d.bare && !d.stateless) return std::unexpected("bare placement requires stateless attention");
+  if (d.bidirectional && (!d.stateless || d.chunked_attention)) {
+    return std::unexpected("bidirectional attention requires stateless non-chunked attention");
+  }
   if (d.shared &&
       (in.params.Flag("stateless") || d.qkv_fused || d.qkv_bias || d.padded_v || d.injected ||
        d.conv.enabled() || d.hidden_norm || d.parallel || d.kv_layer >= in.layer)) {
@@ -1669,13 +1676,17 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
       const ir::TensorId keys = EmitSegmentQueries(b, k, d.kd, d.kv_heads, seg);
       const ir::TensorId values = EmitSegmentQueries(b, v, d.vd, d.kv_heads, seg);
+      const ir::MaskParams mask_params =
+          d.bidirectional ? ir::MaskParams{.kind = ir::MaskKind::kBidirectional,
+                                           .exact_rows = true,
+                                           .window = d.window != 0 ? d.window + 1 : 0U}
+                          : ir::MaskParams{.kind = d.window != 0 ? ir::MaskKind::kWindow
+                                                                 : ir::MaskKind::kCausal,
+                                           .exact_rows = true,
+                                           .chunked = d.chunked_attention,
+                                           .window = d.window};
       const ir::TensorId mask =
-          b.MaskBuild(seg_pos, seg_pos, seg.rows,
-                      {.kind = d.window != 0 ? ir::MaskKind::kWindow : ir::MaskKind::kCausal,
-                       .exact_rows = true,
-                       .chunked = d.chunked_attention,
-                       .window = d.window},
-                      Encoding::kF16);
+          b.MaskBuild(seg_pos, seg_pos, seg.rows, mask_params, Encoding::kF16);
       outputs.push_back(EmitSegmentAttention(b, queries, keys, values, mask, sinks, attn_params,
                                              d.vd, d.heads, seg.rows, d.explicit_scores));
       b.SetJoined();
@@ -2273,10 +2284,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const auto p_pos = static_cast<std::uint64_t>(seg.past + i);
         for (std::uint64_t c = 0; c < seg.rows; ++c) {
           const auto c_pos = static_cast<std::uint64_t>(seg.past + c);
-          const bool in_win =
-              d.window == 0 ||
-              (d.chunked_attention ? (p_pos / d.window) == (c_pos / d.window) : (i - c) < d.window);
-          visible[c] = c <= i && in_win ? 1U : 0U;
+          if (d.bidirectional) {
+            const std::uint64_t dist = i >= c ? (i - c) : (c - i);
+            visible[c] = (d.window == 0 || dist <= d.window) ? 1U : 0U;
+          } else {
+            const bool in_win =
+                d.window == 0 || (d.chunked_attention ? (p_pos / d.window) == (c_pos / d.window)
+                                                      : (i - c) < d.window);
+            visible[c] = c <= i && in_win ? 1U : 0U;
+          }
         }
         AttendCacheRow(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), seg_k, seg_v,
                        seg.rows, visible, d.heads, d.kv_heads, d.kd, d.vd,

@@ -29,6 +29,7 @@
 #include "spec/mappings/dense.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/dsv4.h"
+#include "spec/mappings/embedding_gemma2.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
@@ -1784,44 +1785,27 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 }
 
 std::span<const Mapping* const> Mappings() {
-  static const std::array all = {&mappings::Gemma2Mapping(),
-                                 &mappings::Gemma3Mapping(),
-                                 &mappings::Gemma4Mapping(),
-                                 &mappings::Gemma4AssistantMapping(),
-                                 &mappings::Qwen38Mapping(),
-                                 &mappings::Qwen38MtpMapping(),
-                                 &mappings::Dsv4Mapping(),
-                                 &mappings::DsparkMapping(),
-                                 &mappings::Qwen2Mapping(),
-                                 &mappings::Qwen35Mapping(),
-                                 &mappings::Qwen35MoeGgufMapping(),
-                                 &mappings::ClefBackboneMapping(),
-                                 &mappings::LlamaMapping(),
-                                 &mappings::MistralMapping(),
-                                 &mappings::Phi3Mapping(),
-                                 &mappings::CommandRMapping(),
-                                 &mappings::Cohere2Mapping(),
-                                 &mappings::KimiLinearMapping(),
-                                 &mappings::DeepSeek2Mapping(),
-                                 &mappings::Mistral4Mapping(),
-                                 &mappings::QwenImageVaeMapping(),
-                                 &mappings::MingTransformerMapping(),
-                                 &mappings::VisionClipMapping(),
-                                 &mappings::AudioClipMapping(),
-                                 &mappings::AudioGemma4Mapping(),
-                                 &mappings::NemotronHMapping(),
-                                 &mappings::GptOssMapping(),
-                                 &mappings::Mimo2Mapping(),
-                                 &mappings::Llama4Mapping(),
-                                 &mappings::MuseGlimmerMapping(),
-                                 &mappings::Eagle3Mapping(),
-                                 &mappings::Dflash2GgufMapping(),
-                                 &mappings::Dflash2HfMapping(),
-                                 &mappings::Qwen35MtpMapping(),
-                                 &mappings::Qwen3TtsCodecMapping(),
-                                 &mappings::Qwen3TtsTalkerMapping(),
-                                 &mappings::Qwen3TtsPredictorMapping(),
-                                 &mappings::InklingMapping()};
+  static const std::array all = {
+      &mappings::Gemma2Mapping(),          &mappings::Gemma3Mapping(),
+      &mappings::Gemma4Mapping(),          &mappings::Gemma4AssistantMapping(),
+      &mappings::EmbeddingGemma2Mapping(), &mappings::Qwen38Mapping(),
+      &mappings::Qwen38MtpMapping(),       &mappings::Dsv4Mapping(),
+      &mappings::DsparkMapping(),          &mappings::Qwen2Mapping(),
+      &mappings::Qwen35Mapping(),          &mappings::Qwen35MoeGgufMapping(),
+      &mappings::ClefBackboneMapping(),    &mappings::LlamaMapping(),
+      &mappings::MistralMapping(),         &mappings::Phi3Mapping(),
+      &mappings::CommandRMapping(),        &mappings::Cohere2Mapping(),
+      &mappings::KimiLinearMapping(),      &mappings::DeepSeek2Mapping(),
+      &mappings::Mistral4Mapping(),        &mappings::QwenImageVaeMapping(),
+      &mappings::MingTransformerMapping(), &mappings::VisionClipMapping(),
+      &mappings::AudioClipMapping(),       &mappings::AudioGemma4Mapping(),
+      &mappings::NemotronHMapping(),       &mappings::GptOssMapping(),
+      &mappings::Mimo2Mapping(),           &mappings::Llama4Mapping(),
+      &mappings::MuseGlimmerMapping(),     &mappings::Eagle3Mapping(),
+      &mappings::Dflash2GgufMapping(),     &mappings::Dflash2HfMapping(),
+      &mappings::Qwen35MtpMapping(),       &mappings::Qwen3TtsCodecMapping(),
+      &mappings::Qwen3TtsTalkerMapping(),  &mappings::Qwen3TtsPredictorMapping(),
+      &mappings::InklingMapping()};
   return all;
 }
 
@@ -2172,10 +2156,29 @@ std::vector<SourceValue> PolicyGates(const Mapping& mapping, const ModelSpec& mo
 }
 
 std::expected<std::uint32_t, std::string> Vocabulary(const ModelSpec& model, const Source& source) {
-  if (model.stages.empty() || !model.stages.front().heads.output)
-    return Refuse("vocabulary", "target has no output head");
+  if (model.stages.empty()) return Refuse("vocabulary", "model has no target stage");
+  const Stage& target = model.stages.front();
+  // An embedding model's output head projects to embedding_dim (e.g. 768),
+  // not the token vocabulary; its token vocabulary is its embedding table's rows.
+  if (model.pipeline == PipelineKind::kEmbedding) {
+    if (!target.embedding) return Refuse("vocabulary", "embedding target has no token embedding");
+    std::optional<std::uint32_t> rows;
+    for (const WeightBinding& w : target.embedding->weights) {
+      if (w.role != "table" || !w.stage.empty()) continue;
+      const auto tensor = std::ranges::find(source.tensors, w.tensor, &SourceTensor::name);
+      if (tensor == source.tensors.end() || tensor->format.shape.rank != 2 ||
+          tensor->format.shape.ne[1] == 0 || tensor->format.shape.ne[1] > kMaxWidth)
+        return Refuse("vocabulary", "embedding table lacks a bounded matrix");
+      const auto count = static_cast<std::uint32_t>(tensor->format.shape.ne[1]);
+      if (rows && *rows != count) return Refuse("vocabulary", "embedding parts disagree on rows");
+      rows = count;
+    }
+    if (!rows) return Refuse("vocabulary", "embedding table has no weight binding");
+    return *rows;
+  }
+  if (!target.heads.output) return Refuse("vocabulary", "target has no output head");
   std::optional<std::uint32_t> rows;
-  for (const WeightBinding& w : model.stages.front().heads.output->weights) {
+  for (const WeightBinding& w : target.heads.output->weights) {
     if (w.role != "weight" || !w.stage.empty()) continue;
     const auto tensor = std::ranges::find(source.tensors, w.tensor, &SourceTensor::name);
     if (tensor == source.tensors.end() || tensor->format.shape.rank != 2 ||

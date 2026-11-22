@@ -72,7 +72,7 @@ struct RouteDescriptor {
   bool is_image_edit;
 };
 
-inline constexpr std::array<RouteDescriptor, 13> kRouteDescriptors = {{
+inline constexpr std::array<RouteDescriptor, 14> kRouteDescriptors = {{
     {.route = Route::kChat,
      .id_prefix = "chatcmpl-",
      .stream_route = StreamRoute::kChatCompletions,
@@ -191,6 +191,15 @@ inline constexpr std::array<RouteDescriptor, 13> kRouteDescriptors = {{
      .allows_stream = false,
      .is_sd_webui = false,
      .is_image_edit = false},
+    {.route = Route::kEmbeddings,
+     .id_prefix = "emb-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
 }};
 
 static_assert(
@@ -221,6 +230,7 @@ constexpr std::optional<Route> ClassifyPostRoute(std::string_view path) {
   if (path == "/v1/audio/speech") return Route::kAudioSpeech;
   if (path == "/v1/audio/transcriptions") return Route::kAudioTranscription;
   if (path == "/v1/videos") return Route::kVideoJob;
+  if (path == "/v1/embeddings") return Route::kEmbeddings;
   return std::nullopt;
 }
 }  // namespace server_detail
@@ -431,6 +441,7 @@ struct Server::Parse {
   std::expected<ChatRequest, Error> parsed;
   std::optional<CompletionRequest> literal;
   std::optional<SystemOneRequest> systemone;
+  std::optional<EmbeddingRequest> embedding;
   std::optional<ImageGenerationRequest> image_gen;
   std::optional<AudioSpeechRequest> audio_speech;
   std::optional<AudioTranscriptionRequest> audio_transcription;
@@ -532,6 +543,18 @@ struct Server::Parse {
         }
         break;
       }
+      case Route::kEmbeddings: {
+        auto raw = ParseEmbeddingRequest(body, &memory);
+        if (raw) {
+          embedding = std::move(*raw);
+          ChatRequest req;
+          req.model = embedding->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
+      }
       case Route::kCompletion: {
         auto raw = ParseCompletionRequest(body, &memory);
         if (raw) {
@@ -567,6 +590,7 @@ struct Server::Parse {
         if (image_gen) return RequestBytes(*image_gen);
         if (audio_speech) return RequestBytes(*audio_speech);
         if (systemone) return RequestBytes(*systemone);
+        if (embedding) return RequestBytes(*embedding);
         if (literal) return RequestBytes(*literal);
         return RequestBytes(*parsed);
       }();
@@ -574,6 +598,7 @@ struct Server::Parse {
         parsed = std::unexpected(MemoryRefusal(memory, bytes, "the parsed request"));
         literal.reset();
         systemone.reset();
+        embedding.reset();
         image_gen.reset();
         audio_speech.reset();
         audio_transcription.reset();
@@ -583,6 +608,7 @@ struct Server::Parse {
     if (busy()) {
       literal.reset();
       systemone.reset();
+      embedding.reset();
       image_gen.reset();
       audio_speech.reset();
       audio_transcription.reset();

@@ -38,7 +38,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain,
     std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
-    bool injected_prompts, bool device_sampling, bool side_steps) {
+    bool injected_prompts, bool device_sampling, bool side_steps, bool all_outputs) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -139,7 +139,9 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     for (const bool greedy : {false, true}) {
       if (greedy && !device_tokens) continue;
       if (width == 1 || batching.front().join_prefill)
-        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, greedy); !result)
+        if (auto result =
+                add(0, planner::Phase::kPrefill, width, chunk, all_outputs ? chunk : 1U, greedy);
+            !result)
           return Error(result.error());
       // A prompt chunk with injected rows and spans (I3).
       if (injected_prompts && (width == 1 || batching.front().join_prefill))
@@ -277,8 +279,9 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     }
     return mode.kind == engine::DecodingMode::Kind::kPlain && mode.drafters.empty();
   }();
-  if (model_spec.pipeline != spec::PipelineKind::kLlm || model_spec.stages.empty() ||
-      model_spec.stages.size() > std::uint64_t{UINT16_MAX} + 1 ||
+  if ((model_spec.pipeline != spec::PipelineKind::kLlm &&
+       model_spec.pipeline != spec::PipelineKind::kEmbedding) ||
+      model_spec.stages.empty() || model_spec.stages.size() > std::uint64_t{UINT16_MAX} + 1 ||
       model_spec.stages.size() != layouts.size() || batching.size() != layouts.size() ||
       slots == 0 || slots > engine::kMaxRequestSlots || !mode_ok || !allowance)
     return Error("a serving domain needs its complete state and owner envelope");

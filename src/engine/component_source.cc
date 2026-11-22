@@ -242,7 +242,10 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
                   "a component with shape parameters declares their geometry");
       source->shaped_.push_back({.def = in.def, .geometry = in.def->shape_geometry(in)});
     }
-    if (in.def->side_rows != nullptr) source->side_.push_back(in);
+    if (in.def->side_rows != nullptr &&
+        (in.def->side_count == nullptr || in.def->side_count(in) > 0)) {
+      source->side_.push_back(in);
+    }
   };
   if (instances->embedding) add(*instances->embedding);
   for (const auto& in : instances->side) add(in);

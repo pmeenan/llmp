@@ -822,7 +822,8 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
       }
     }
     if (options_.device_masks && n.key == ir::Primitive(Op::kMaskBuild) &&
-        n.Params<ir::MaskParams>().exact_rows && !n.source(2).valid()) {
+        n.Params<ir::MaskParams>().exact_rows &&
+        n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional && !n.source(2).valid()) {
       const auto mp = n.Params<ir::MaskParams>();
       const co::StepInput* held = input(n.src[1]);
       const ir::TensorDesc& out = p_.tensor(n.out[0]);
@@ -1657,7 +1658,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
                                                           const Resolve& resolve) {
   const auto p = n.Params<ir::MaskParams>();
   if (p.kind != ir::MaskKind::kCausal && p.kind != ir::MaskKind::kWindow &&
-      p.kind != ir::MaskKind::kAhead)
+      p.kind != ir::MaskKind::kAhead && p.kind != ir::MaskKind::kBidirectional)
     return Refused("a block mask");
   const ir::TensorDesc& out = graph.tensor(n.out[0]);
   const ir::TensorDesc& rows = graph.tensor(n.src[0]);
@@ -1665,6 +1666,26 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
     return Refused("a mask not in F16 or F32");
   const bool f32 = out.format.encoding == Encoding::kF32;
   const ggml_type mask_type = f32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+  // A stateless bidirectional mask (e.g., an embedding encoder's self-attention)
+  // reads the segment's own positions directly, with no KV cache cell input.
+  if (p.kind == ir::MaskKind::kBidirectional) {
+    if (out.segment == ir::kJoinedSegment) {
+      return Refused("a bidirectional mask names no segment owner");
+    }
+    std::array<std::int64_t, 4> ne{static_cast<std::int64_t>(out.ne(0)),
+                                   static_cast<std::int64_t>(out.ne(1)), 1, 1};
+    ggml_tensor* t = ggml_new_tensor(c_, mask_type, 2, ne.data());
+    const InputSlot slot{.tensor = &graph == &p_ ? primitive_.at(n.out[0].v) : n.out[0],
+                         .segment = out.segment,
+                         .kind = f32 ? InputKind::kMaskF32 : InputKind::kMask,
+                         .read = out.ne(0),
+                         .window = p.window,
+                         .mask_rows = static_cast<std::uint32_t>(out.ne(1)),
+                         .bidirectional = true};
+    input_leaves_.emplace_back(t, slot);
+    out_.leaves.push_back({.tensor = t, .primitive = slot.tensor});
+    return t;
+  }
   // The cells' positions input names the segment and its cells.
   const TensorId cells_tensor = &graph == &p_ ? primitive_.at(n.src[1].v) : n.src[1];
   const auto held = inputs_.find(cells_tensor.v);
@@ -4061,30 +4082,43 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return found != inputs_.end() && found->second->kind == kind ? found->second : nullptr;
     };
     const auto* positions = typed(position_root, co::InputKind::kPositions);
-    const auto* cells = typed(cell_root, co::InputKind::kCellPositions);
-    if (!positions || !cells || positions->segment != ir::kJoinedSegment ||
-        cells->segment >= in_.token->shape.segments.size())
-      return false;
-    const auto segment = cells->segment;
-    // A spans mask's last seen positions: its segment's typed input.
-    // A sub-segment's mask (RingW: StepContext::SubMask) reads its rows'
-    // positions, and span ends, from its first row.
-    const std::uint32_t seg_rows = in_.token->shape.segments[segment].rows;
-    if (cells->sub_rows != 0 &&
-        (cells->sub_first >= seg_rows || cells->sub_rows > seg_rows - cells->sub_first))
-      return false;
-    const std::uint64_t mask_rows = cells->sub_rows != 0 ? cells->sub_rows : seg_rows;
-    if (node.nsrc == 3) {
-      const auto ends_root = p_.root(node.src[2]);
-      const auto* ends = typed(ends_root, co::InputKind::kSpanEnds);
-      if (!ends || ends->segment != segment) return false;
-      const auto& e = p_.tensor(node.src[2]);
-      if (cells->sub_rows == 0 ? node.src[2] != ends_root
-                               : (e.shape().ne != ir::ShapeOf({mask_rows}).ne ||
-                                  e.view_offset != std::uint64_t{cells->sub_first} * 4))
+    const auto mp = node.Params<ir::MaskParams>();
+    std::uint8_t segment = ir::kJoinedSegment;
+    std::uint64_t mask_rows = 0;
+    std::uint64_t first = 0;
+    if (mp.kind == ir::MaskKind::kBidirectional) {
+      if (!positions || positions->segment != ir::kJoinedSegment || node.nsrc != 2 ||
+          cell_root != position_root)
         return false;
+      segment = p_.tensor(node.out[0]).segment;
+      if (segment >= in_.token->shape.segments.size()) return false;
+      mask_rows = in_.token->shape.segments[segment].rows;
+    } else {
+      const auto* cells = typed(cell_root, co::InputKind::kCellPositions);
+      if (!positions || !cells || positions->segment != ir::kJoinedSegment ||
+          cells->segment >= in_.token->shape.segments.size())
+        return false;
+      segment = cells->segment;
+      // A spans mask's last seen positions: its segment's typed input.
+      // A sub-segment's mask (RingW: StepContext::SubMask) reads its rows'
+      // positions, and span ends, from its first row.
+      const std::uint32_t seg_rows = in_.token->shape.segments[segment].rows;
+      if (cells->sub_rows != 0 &&
+          (cells->sub_first >= seg_rows || cells->sub_rows > seg_rows - cells->sub_first))
+        return false;
+      mask_rows = cells->sub_rows != 0 ? cells->sub_rows : seg_rows;
+      if (node.nsrc == 3) {
+        const auto ends_root = p_.root(node.src[2]);
+        const auto* ends = typed(ends_root, co::InputKind::kSpanEnds);
+        if (!ends || ends->segment != segment) return false;
+        const auto& e = p_.tensor(node.src[2]);
+        if (cells->sub_rows == 0 ? node.src[2] != ends_root
+                                 : (e.shape().ne != ir::ShapeOf({mask_rows}).ne ||
+                                    e.view_offset != std::uint64_t{cells->sub_first} * 4))
+          return false;
+      }
+      first = cells->sub_first;
     }
-    std::uint64_t first = cells->sub_first;
     for (std::size_t k = 0; k < segment; ++k) first += in_.token->shape.segments[k].rows;
     const auto& rows = p_.tensor(node.src[0]);
     const std::uint64_t joined_rows = in_.token->shape.rows();
@@ -4723,7 +4757,9 @@ void Lowering::Needed() {
       // Stage the exact mask's proved equivalent positions, which may be
       // the original plain root rather than a replicated input.
       if (n.key == ir::Primitive(Op::kMaskBuild) && i == 0 &&
-          n.Params<ir::MaskParams>().exact_rows && options_.device_masks && !n.source(2).valid()) {
+          n.Params<ir::MaskParams>().exact_rows &&
+          n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional &&
+          options_.device_masks && !n.source(2).valid()) {
         need(exact_mask_positions_.at(n.out[0].v));
         continue;
       }
@@ -4794,8 +4830,9 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
         }
         if (n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && (j == 3 || j == 4)) continue;
         if (n.key == ir::Primitive(Op::kMaskBuild) && j == 0 &&
-            n.Params<ir::MaskParams>().exact_rows && options_.device_masks &&
-            !n.source(2).valid()) {
+            n.Params<ir::MaskParams>().exact_rows &&
+            n.Params<ir::MaskParams>().kind != ir::MaskKind::kBidirectional &&
+            options_.device_masks && !n.source(2).valid()) {
           reads.push_back(exact_mask_positions_.at(n.out[0].v));
           continue;
         }

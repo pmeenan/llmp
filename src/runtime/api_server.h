@@ -433,6 +433,28 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::size_t EmbeddingBatchCapacity(std::string_view model) {
+    (void)model;
+    return 1;
+  }
+  virtual std::vector<std::expected<EmbeddingResult, Error>> EmbedBatch(
+      std::span<const EmbeddingRequest* const> requests, std::span<Exchange* const> exchanges) {
+    std::vector<std::expected<EmbeddingResult, Error>> out;
+    out.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i)
+      out.push_back(Embed(*requests[i], *exchanges[i]));
+    return out;
+  }
+  virtual std::expected<EmbeddingResult, Error> Embed(const EmbeddingRequest& request,
+                                                      Exchange& exchange) {
+    (void)request;
+    (void)exchange;
+    return std::unexpected(Error{.status = 501,
+                                 .type = "not_implemented_error",
+                                 .message = "embedding models are unavailable",
+                                 .param = {},
+                                 .code = {}});
+  }
   virtual std::expected<ImageGenerationResult, Error> GenerateImages(
       const ImageGenerationRequest& request, Exchange& exchange) {
     (void)request;
@@ -609,6 +631,7 @@ enum class Route : std::uint8_t {
   kAudioSpeech,
   kAudioTranscription,
   kVideoJob,
+  kEmbeddings,
 };
 
 class Server {
@@ -661,6 +684,7 @@ class Server {
     ChatRequest request;
     std::optional<CompletionRequest> literal;
     std::optional<SystemOneRequest> systemone;
+    std::optional<EmbeddingRequest> embedding;
     std::optional<ImageGenerationRequest> image_gen;
     std::optional<AudioSpeechRequest> audio_speech;
     std::optional<AudioTranscriptionRequest> audio_transcription;

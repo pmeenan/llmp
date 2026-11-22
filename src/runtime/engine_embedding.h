@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Serving adapter for standalone text embedding models (PipelineKind::kEmbedding,
+// e.g. Google's EmbeddingGemma 2): runs on the shared ModelRunner via Llm's
+// paged-node lifecycle, overrides llm() to false so chat/completion routes
+// refuse it, and serves batched /v1/embeddings with mean pooling, optional
+// Matryoshka dimension truncation, and L2 normalization.
+
+#ifndef LLMP_RUNTIME_ENGINE_EMBEDDING_H_
+#define LLMP_RUNTIME_ENGINE_EMBEDDING_H_
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "runtime/api.h"
+#include "runtime/serving.h"
+
+namespace llmp::runtime {
+
+class EmbeddingModel final : public Llm {
+ public:
+  using Llm::Llm;
+
+  bool llm() const override { return false; }
+
+  std::uint32_t embedding_dim() const { return logit_width(); }
+  std::uint32_t max_input_tokens() const {
+    const std::uint32_t ctx = usable_context();
+    const std::uint32_t rows = max_rows();
+    if (rows == 0) return ctx;
+    return ctx == 0 ? rows : std::min(ctx, rows);
+  }
+  std::size_t batch_capacity() const {
+    const std::size_t slots = branches();
+    const std::size_t segs = batching_caps().max_segments;
+    if (slots == 0 && segs == 0) return 1U;
+    if (slots == 0) return segs;
+    if (segs == 0) return slots;
+    return std::max<std::size_t>(std::min(slots, segs), 1U);
+  }
+
+  // Tokenize one text input with BOS and EOS (matching EmbeddingGemma 2's
+  // AutoTokenizer default add_special_tokens=True). Refuses empty or
+  // over-context (> max_input_tokens()) inputs with 400.
+  std::expected<std::vector<std::int32_t>, api::Error> TokenizeInput(std::string_view text) const;
+
+  // Mean-pool, optionally truncate to `dimensions` (Matryoshka), and L2-normalize
+  // (eps = 1e-12) one sequence's projected token embeddings [rows * dim].
+  static std::expected<std::vector<float>, std::string> PoolAndNormalize(
+      std::span<const float> token_embeddings, std::uint32_t rows, std::uint32_t dim,
+      std::optional<std::uint32_t> dimensions = std::nullopt);
+
+  // Run a batch of tokenized inputs on the shared ModelRunner in waves bounded
+  // by batch_capacity() and max_input_tokens(), applying per-sequence Matryoshka
+  // truncation and L2 normalization after each wave.
+  std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(
+      std::span<const std::vector<std::int32_t>> sequences,
+      std::span<const std::optional<std::uint32_t>> per_sequence_dimensions,
+      const std::function<bool()>& go_on = {});
+
+  // Convenience overload when every sequence shares the same `dimensions`.
+  std::expected<std::vector<std::vector<float>>, api::Error> EmbedTokens(
+      std::span<const std::vector<std::int32_t>> sequences,
+      std::optional<std::uint32_t> dimensions = std::nullopt,
+      const std::function<bool()>& go_on = {});
+};
+
+}  // namespace llmp::runtime
+
+#endif  // LLMP_RUNTIME_ENGINE_EMBEDDING_H_

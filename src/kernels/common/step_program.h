@@ -198,6 +198,9 @@ struct InputSlot {
   std::uint64_t ring = 0;
   // A block drafter's mask also sees later rows of its current block.
   bool ahead = false;
+  // A stateless bidirectional encoder mask (ir::MaskKind::kBidirectional):
+  // sees every row in the segment within |row - cell| < window (or all if 0).
+  bool bidirectional = false;
   bool chunked = false;
   // A mask whose rows see up to their bidirectional spans' ends (the
   // segment's work names them; ir/op.h kMaskBuild's q_end).

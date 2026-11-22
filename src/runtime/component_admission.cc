@@ -357,9 +357,10 @@ std::expected<void, std::string> CheckComponentAdmission(
   if (!artifact::schema::IsContainerName(source.container))
     return Refused("source container is not in the artifact schema");
   if (!OriginsWellFormed(origins)) return Refused("source origins are empty or duplicate");
-  if (model.pipeline != spec::PipelineKind::kLlm || model.stages.size() != 1 ||
-      model.stages[0].role != spec::StageRole::kTarget || model.stages[0].artifact != 0 ||
-      model.stages[0].context == 0)
+  if ((model.pipeline != spec::PipelineKind::kLlm &&
+       model.pipeline != spec::PipelineKind::kEmbedding) ||
+      model.stages.size() != 1 || model.stages[0].role != spec::StageRole::kTarget ||
+      model.stages[0].artifact != 0 || model.stages[0].context == 0)
     return Refused("the stored pipeline is not a standalone target");
   if (source.tensors.empty() ||
       std::ranges::any_of(source.tensors, [](const auto& t) { return !Admissible(t); }))

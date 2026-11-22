@@ -17,7 +17,7 @@
 # state_keeper.h, D-105) and the vision models' fit memo (fit_memo.h), all
 # vendor-free.
 add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc
-                api_chat.cc api_messages.cc api_systemone.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
+                api_chat.cc api_messages.cc api_systemone.cc api_embeddings.cc decision_record.cc api_media.cc api_video_jobs.cc api_output.cc
                 api_server.cc api_connection.cc api_stream.cc api_dispatch.cc stream_encoder.cc approvals.cc binding.cc fit_memo.cc media_worker.cc
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
@@ -35,7 +35,7 @@ target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp
 # (serving.h, engine_image.h; D-107), in every build profile: they name
 # no kernel library and link no device backend, so the tests run them on
 # the fake one.
-add_library(llmp_runtime_llm STATIC llm.cc media_key.cc service_request.cc llm_prompt.cc llm_generation.cc llm_mixed.cc llm_policy.cc command_support.cc component_domain.cc llm_execution.cc reclaim_policy.cc engine_image.cc engine_pipeline.cc engine_speech.cc engine_vision.cc snapshot_store.cc component_bindings.cc)
+add_library(llmp_runtime_llm STATIC llm.cc media_key.cc service_request.cc llm_prompt.cc llm_generation.cc llm_mixed.cc llm_policy.cc command_support.cc component_domain.cc llm_execution.cc reclaim_policy.cc engine_embedding.cc engine_image.cc engine_pipeline.cc engine_speech.cc engine_vision.cc snapshot_store.cc component_bindings.cc)
 target_include_directories(llmp_runtime_llm PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp_sampling
                                                 llmp_chat llmp_tokenizer llmp_spec llmp_components
