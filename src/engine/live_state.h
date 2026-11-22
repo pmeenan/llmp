@@ -205,6 +205,9 @@ class LiveState {
   // A name that cannot be given a file leaves the state an unnamed one in
   // `directory` (spill_identity() none, spill_note() saying why), or
   // refuses without one.
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // callers using designated initializers.
   struct SpillPlace {
     std::filesystem::path directory;
     int dir = -1;
@@ -212,6 +215,7 @@ class LiveState {
     bool keep = false;
     std::optional<platform::FileIdentity> expect{};
   };
+  // NOLINTEND(readability-redundant-member-init)
   // After the node's Start: each extent's write-back place in the spill
   // file, region by region.
   Status RegisterSpill(PagedNode& node, const std::filesystem::path& directory);

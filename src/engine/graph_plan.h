@@ -62,7 +62,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> LowerComponent
 std::expected<std::unique_ptr<kernels::StepProgram>, std::string> BuildComponentProgram(
     const GraphBuildIO& io, const kernels::StepBackend& backend, const planner::Policy& policy,
     const kernels::Addresses& addresses, planner::PlanOptions options,
-    std::optional<kernels::TokenLowerInput> token = std::nullopt,
+    const std::optional<kernels::TokenLowerInput>& token = std::nullopt,
     const kernels::ProgramValidator& validate = {},
     std::shared_ptr<const kernels::BackendOwner> report_owner = {},
     const kernels::ExecutionResources* resources = nullptr);

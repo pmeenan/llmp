@@ -106,6 +106,7 @@ Status SlotLifecycle::Setup() {
     }
   }
   std::vector<model::StateLayoutDerived> layouts;
+  layouts.reserve(options_.stages.size());
   for (const StageState& stage : options_.stages) layouts.push_back(stage.layout);
   kept_layout_id_ = model::KeptLayoutId(options_.spec, layouts);
   cohort_.set_slots(options_.slots);
@@ -145,8 +146,8 @@ Status SlotLifecycle::SealExecutionIdentity(const std::optional<base::Sha256Dige
     // ownership is fixed stack SHA state, with no second string allocation.
     constexpr std::string_view hex = "0123456789abcdef";
     for (std::size_t i = 0; i < digest.size(); ++i) {
-      kept_layout_id_[prefix.size() + 2 * i] = hex[digest[i] / 16U];
-      kept_layout_id_[prefix.size() + 2 * i + 1] = hex[digest[i] % 16U];
+      kept_layout_id_[prefix.size() + (2 * i)] = hex[digest[i] / 16U];
+      kept_layout_id_[prefix.size() + (2 * i) + 1] = hex[digest[i] % 16U];
     }
   }
   execution_sealed_ = true;
@@ -205,7 +206,10 @@ Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool
   // include geometrically grown temporary vectors, closure extent/generation
   // pairs, domain-map nodes and allocation headers. State reservations bound
   // initialized extents without allocating a temporary extent list.
-  std::uint64_t shared = 0, states = 0, bytes = 0, state_bytes = 0;
+  std::uint64_t shared = 0;
+  std::uint64_t states = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t state_bytes = 0;
   if (__builtin_add_overflow(std::uint64_t{shared_.size()}, std::uint64_t{additional.size()},
                              &shared))
     return Refuse("shared growth inventory overflows");
@@ -218,7 +222,7 @@ Status SlotLifecycle::TryExtendShared(std::span<const ExtentId> additional, bool
   // Eight shared and sixteen state extent/generation units cover simultaneous
   // candidate/output inventories plus the temporary lists in Cohort::Build.
   constexpr auto unit = sizeof(decltype(catalog::Closure::extents)::value_type);
-  constexpr std::uint64_t metadata = (2 * kMaxRequestSlots + 24) * 256;
+  constexpr std::uint64_t metadata = ((2 * kMaxRequestSlots) + 24) * 256;
   if (__builtin_mul_overflow(shared, std::uint64_t{8 * unit}, &bytes) ||
       __builtin_mul_overflow(states, std::uint64_t{16 * unit}, &state_bytes) ||
       __builtin_add_overflow(bytes, state_bytes, &bytes) ||
@@ -340,6 +344,7 @@ std::vector<LiveState*> SlotLifecycle::AllStates() {
 
 std::vector<LiveState*> SlotLifecycle::StatesOf(Slot& slot) {
   std::vector<LiveState*> all;
+  all.reserve(slot.stages.size());
   for (Stage& stage : slot.stages) all.push_back(stage.live.get());
   return all;
 }
@@ -389,7 +394,7 @@ bool SlotLifecycle::adopted(std::uint32_t slot) const {
 bool SlotLifecycle::restoring(std::uint32_t slot) const {
   return slots_.at(slot).restoring.has_value();
 }
-bool SlotLifecycle::Borrowed(const Slot& slot) const {
+bool SlotLifecycle::Borrowed(const Slot& slot) {
   return std::ranges::any_of(slot.stages, [](const Stage& s) { return s.borrows != 0; });
 }
 bool SlotLifecycle::borrowed(std::uint32_t slot) const { return Borrowed(slots_.at(slot)); }
@@ -422,7 +427,7 @@ std::vector<std::size_t> SlotLifecycle::GrownBy(std::size_t stage) const {
 bool SlotLifecycle::owed(std::uint32_t slot) const {
   return std::ranges::any_of(slots_.at(slot).stages, [](const Stage& s) { return s.live->owed(); });
 }
-bool SlotLifecycle::Settled(const Slot& slot) const {
+bool SlotLifecycle::Settled(const Slot& slot) {
   return std::ranges::none_of(
       slot.stages, [](const Stage& s) { return s.live->owed() || s.live->verify_rows() != 0; });
 }
@@ -1431,9 +1436,11 @@ std::expected<void, std::string> SlotLifecycle::CheckResidency(
   for (const Slot& slot : slots_) {
     // A checkpoint restore in progress may leave a spilled slot's state
     // partly in place: only the contents rule applies to it then.
-    const auto residency = !slot.spilled || slot.restoring ? LiveState::Residency::kActive
-                           : just_spilled == slot.index    ? LiveState::Residency::kJustSpilled
-                                                           : LiveState::Residency::kSpilled;
+    const auto residency = [&]() {
+      if (!slot.spilled || slot.restoring) return LiveState::Residency::kActive;
+      return just_spilled == slot.index ? LiveState::Residency::kJustSpilled
+                                        : LiveState::Residency::kSpilled;
+    }();
     for (std::size_t stage = 0; stage < slot.stages.size(); ++stage) {
       const LiveState* live = slot.stages[stage].live.get();
       if (live == nullptr) continue;  // before setup
@@ -1692,8 +1699,12 @@ Status SlotLifecycle::Settle(std::uint32_t index) {
 Status SlotLifecycle::FlushOwed(std::span<const std::uint32_t> indices, std::string_view boundary) {
   constexpr auto kOwners = std::numeric_limits<SlotMask>::digits;
   if (indices.size() > kOwners) return Refuse("owed flush exceeds its cohort mask capacity");
-  std::array<std::uint32_t, kOwners> pending{}, completed{}, partial{};
-  std::size_t pending_count = 0, completed_count = 0, partial_count = 0;
+  std::array<std::uint32_t, kOwners> pending{};
+  std::array<std::uint32_t, kOwners> completed{};
+  std::array<std::uint32_t, kOwners> partial{};
+  std::size_t pending_count = 0;
+  std::size_t completed_count = 0;
+  std::size_t partial_count = 0;
   for (std::size_t i = 0; i < indices.size(); ++i) {
     const auto index = indices[i];
     if (std::ranges::find(indices.first(i), index) != indices.first(i).end())
@@ -1717,9 +1728,10 @@ Status SlotLifecycle::FlushOwed(std::span<const std::uint32_t> indices, std::str
           if (!queued.result) {
             if (queued.wrote || queued.result.error().unknown) partial[partial_count++] = index;
             failure = queued.result.error().detail;
-            return queued.result.error().unknown ? sc::JobResult::kUnknown
-                   : wrote                       ? sc::JobResult::kFailed
-                                                 : sc::JobResult::kNotStarted;
+            return [&]() {
+              if (queued.result.error().unknown) return sc::JobResult::kUnknown;
+              return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+            }();
           }
           completed[completed_count++] = index;
         }
@@ -1732,7 +1744,8 @@ Status SlotLifecycle::FlushOwed(std::span<const std::uint32_t> indices, std::str
       CompleteOwed(std::span(completed).first(completed_count), retired, retirement);
   if (partial_count != 0) {
     const auto owners = std::span(partial).first(partial_count);
-    (void)CompleteOwed(owners, false, CopyRetirement::kUnproven);
+    [[maybe_unused]] const auto completed_owed =
+        CompleteOwed(owners, false, CopyRetirement::kUnproven);
     QuarantineOwners(owners);
   }
   if (!posted || !failure.empty() || !published) {

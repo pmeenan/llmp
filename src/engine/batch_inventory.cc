@@ -51,7 +51,8 @@ std::expected<PromptBatchInventory, kn::ResourceFailure> PromptBatchInventory::P
   }
   // Scratch capacity follows the actual simultaneous owner count. Composition
   // and all copies below reuse it; no stage/context-sized speculative loops.
-  std::uint64_t scratch_bytes = 0, one_segments = 0;
+  std::uint64_t scratch_bytes = 0;
+  std::uint64_t one_segments = 0;
   if (__builtin_mul_overflow(std::uint64_t{target.size()}, std::uint64_t{sizeof(pl::Segment)},
                              &one_segments) ||
       !AddStorage(scratch_bytes, target.size(),
@@ -92,7 +93,8 @@ std::expected<PromptBatchInventory, kn::ResourceFailure> PromptBatchInventory::P
     if (auto accepted = wave(); !accepted) return accepted;
     return {};
   };
-  std::uint64_t shapes = 0, segments = 0;
+  std::uint64_t shapes = 0;
+  std::uint64_t segments = 0;
   const auto counted = emit([&](const pl::StepShape& shape, bool) -> Status {
     if (__builtin_add_overflow(shapes, std::uint64_t{1}, &shapes) ||
         __builtin_add_overflow(segments, std::uint64_t{shape.segments.size()}, &segments))

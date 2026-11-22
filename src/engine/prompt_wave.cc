@@ -19,7 +19,7 @@ WaveReport RunPromptWave(ModelRunner& runner, const WaveComposer& composer,
                          const AheadFor& ahead, const WaveReadback& readback) {
   // Qualify every actual request phase before any state effect.
   for (const auto& request : pending) {
-    NumericalUse use;
+    NumericalUse use{};
     switch (request.phase) {
       case pl::Phase::kPrefill:
         use = NumericalUse::kPrompt;

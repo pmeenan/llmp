@@ -140,7 +140,11 @@ struct DrafterSpec {
   // validates the complete table against the holding artifact and vocabulary
   // before publishing this immutable owner. Absent/empty means ordinary rows.
   // Device-token outputs have already applied it and must not be mapped twice.
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // callers using designated initializers.
   std::shared_ptr<const std::vector<std::int32_t>> head_ids{};
+  // NOLINTEND(readability-redundant-member-init)
   // Actual emitted F32 row width, independently of whether its IDs are
   // selected or an ordinary prefix. Zero preserves the ordinary full head.
   std::uint32_t head_rows = 0;
@@ -156,6 +160,9 @@ std::expected<std::int32_t, std::string> DrafterHeadToken(const DrafterSpec& dra
                                                           std::uint32_t row,
                                                           std::uint32_t target_vocabulary);
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct DecodingMode {
   enum class Kind : std::uint8_t { kPlain, kSampled, kScored, kSpeculative, kBlockDiffusion };
   enum class Drafters : std::uint8_t { kCascade, kAlternatives };
@@ -235,6 +242,7 @@ struct Verdict {
   std::uint32_t keep = 1;
   std::vector<std::int32_t> tokens{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct DecodingPolicy {
   // A drafter step's proposals from its segment's own outputs: at most
@@ -302,6 +310,9 @@ struct DecodingPolicy {
       read;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 // One drafter's part of a slot's unit.
 struct DraftRun {
   std::size_t drafter = 0;
@@ -332,6 +343,7 @@ struct DecodeOutcome {
   std::uint32_t segment = 0, first_row = 0, first_output = 0;
   RunPath path = RunPath::kEager;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct DecodeReport {
   std::vector<DecodeOutcome> outcomes;  // by work
@@ -382,7 +394,7 @@ class DecodingOrchestrator {
                                                     std::span<const SegmentWork> segments,
                                                     const WaveReadback& readback)>;
   // One unit for each work's slot.
-  DecodeReport Step(std::span<const DecodeWork> work, VerifyWaveRunner verify_runner = {});
+  DecodeReport Step(std::span<const DecodeWork> work, const VerifyWaveRunner& verify_runner = {});
 
   // A slot's drafters' state now matches its committed positions (after a
   // prefill, a clear, a restore): each catch-up starts there.
@@ -410,7 +422,8 @@ class DecodingOrchestrator {
                        DecodingPolicy policy);
   // One plain (or sampled, or scored: `scored`) step a slot.
   DecodeReport Single(std::span<const DecodeWork> work, bool scored, bool greedy);
-  DecodeReport Speculate(std::span<const DecodeWork> work, VerifyWaveRunner verify_runner = {});
+  DecodeReport Speculate(std::span<const DecodeWork> work,
+                         const VerifyWaveRunner& verify_runner = {});
   DecodeReport Certain(std::span<const DecodeWork> work);
   // The policy's head-row readbacks for `pending`, by its slots.
   WaveReadback Readback(std::span<const PendingWork> pending) const;

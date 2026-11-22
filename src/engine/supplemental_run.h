@@ -24,7 +24,7 @@ namespace llmp::engine {
 class SupplementalCapacity {
  public:
   SupplementalCapacity() = default;
-  explicit operator bool() const { return bool(keep_); }
+  explicit operator bool() const { return static_cast<bool>(keep_); }
 
  private:
   friend class SupplementalRun;
@@ -62,6 +62,8 @@ class SupplementalRun {
       const SupplementalCapacity& capacity = {});
   SupplementalRun(const SupplementalRun&) = delete;
   SupplementalRun& operator=(const SupplementalRun&) = delete;
+  SupplementalRun(SupplementalRun&&) = delete;
+  SupplementalRun& operator=(SupplementalRun&&) = delete;
   ~SupplementalRun();
 
   scheduler::ProgramDone& done();

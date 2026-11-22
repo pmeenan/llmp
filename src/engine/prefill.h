@@ -62,6 +62,9 @@ struct PrefillOptions {
 
 // One prompt's work: the tokens not yet prefilled, after its slot's
 // positions.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct PromptWork {
   std::uint32_t slot = 0;
   // A prefill advances its slot's positions: the target's (a drafter's
@@ -106,6 +109,7 @@ struct PromptWork {
   std::span<const InjectedRows> injected{};
   std::span<const RowSpan> spans{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Whether a prompt's injected rows and spans are sorted spans of its
 // tokens, its spans each fit `chunk_rows` rows and none crosses its
@@ -121,6 +125,9 @@ bool ValidSelection(const PromptWork& prompt);
 
 // Production input: an exact chunk and the session's actual next geometry.
 // Histories/tokens are borrowed only for the synchronous StepPrepared call.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct PrefillUnit {
   PendingWork current;
   SegmentWork work;
@@ -173,6 +180,7 @@ struct PrefillOutcome {
   std::uint32_t published = 0;
   std::uint64_t published_first = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 class PrefillReport {
  public:
@@ -185,8 +193,9 @@ class PrefillReport {
     Swap(replacement);
     return *this;
   }
+  ~PrefillReport() = default;
   std::span<const PrefillOutcome> outcomes() const { return outcomes_; }
-  std::optional<StepRefusal> refusal{};  // required dispatch metadata refused before work
+  std::optional<StepRefusal> refusal;  // required dispatch metadata refused before work
   std::uint32_t steps = 0;
   std::uint32_t prediction_refused = 0;
 

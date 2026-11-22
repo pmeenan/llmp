@@ -467,7 +467,8 @@ std::expected<std::size_t, std::string> PagedWeights::ExtentsTouching(
   // order. Derive ordinals from that existing geometry, never from ExtentIds.
   // Release/retry/partial Reserve can leave old arrays: require the complete
   // current reservation and each touched page, otherwise use the original scan.
-  std::uint64_t complete_bytes = 0, range_end = 0;
+  std::uint64_t complete_bytes = 0;
+  std::uint64_t range_end = 0;
   if (reservation_.valid() && host_bytes_ == 0 && !sources_.empty() && bytes_ != 0 &&
       !__builtin_mul_overflow(static_cast<std::uint64_t>(sources_.size()), kExtent,
                               &complete_bytes) &&

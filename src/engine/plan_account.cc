@@ -29,13 +29,13 @@ thread_local std::uint32_t step_depth = 0;
 thread_local std::uint64_t step_start = kNoStep;
 
 void RegisterStep(std::uint64_t start) {
-  std::lock_guard<std::mutex> lock(active_mutex);
+  std::scoped_lock lock(active_mutex);
   active_steps.push_back(start);
 }
 
 void UnregisterStep(std::uint64_t start) {
-  std::lock_guard<std::mutex> lock(active_mutex);
-  auto it = std::find(active_steps.begin(), active_steps.end(), start);
+  std::scoped_lock lock(active_mutex);
+  auto it = std::ranges::find(active_steps, start);
   if (it != active_steps.end()) {
     active_steps.erase(it);
   }
@@ -57,9 +57,9 @@ PlanStep::~PlanStep() {
 }
 
 std::uint64_t PlanStepStart() {
-  std::lock_guard<std::mutex> lock(active_mutex);
+  std::scoped_lock lock(active_mutex);
   if (active_steps.empty()) return kNoStep;
-  return *std::min_element(active_steps.begin(), active_steps.end());
+  return *std::ranges::min_element(active_steps);
 }
 
 void CollectPlans(std::span<PlanCacheBase* const> caches, std::uint32_t owner, bool running,

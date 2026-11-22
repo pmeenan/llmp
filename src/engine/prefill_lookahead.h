@@ -111,6 +111,8 @@ class PrefillLookahead {
   }
   PrefillLookahead(const PrefillLookahead&) = delete;
   PrefillLookahead& operator=(const PrefillLookahead&) = delete;
+  PrefillLookahead(PrefillLookahead&&) = delete;
+  PrefillLookahead& operator=(PrefillLookahead&&) = delete;
   ~PrefillLookahead() { Abandon(); }
 
   std::uint64_t allowance() const { return allowance_; }
@@ -218,8 +220,10 @@ class PrefillLookaheadGroup {
  private:
   template <std::size_t... Index>
   PrefillLookaheadGroup(std::uint64_t allowance, const PlanAccount::ChargeFn& charge,
-                        const PlanAccount::ReleaseFn& release, std::index_sequence<Index...>)
-      : slots_{((void)Index, PrefillLookahead<Planned>(allowance, charge, release))...} {}
+                        const PlanAccount::ReleaseFn& release, std::index_sequence<Index...> seq)
+      : slots_{((void)Index, PrefillLookahead<Planned>(allowance, charge, release))...} {
+    (void)seq;
+  }
 
   std::array<PrefillLookahead<Planned>, Capacity> slots_;
 };

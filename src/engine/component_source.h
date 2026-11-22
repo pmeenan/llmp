@@ -54,6 +54,8 @@ class SharedCompilerAllowance {
   ~SharedCompilerAllowance();
   SharedCompilerAllowance(const SharedCompilerAllowance&) = delete;
   SharedCompilerAllowance& operator=(const SharedCompilerAllowance&) = delete;
+  SharedCompilerAllowance(SharedCompilerAllowance&&) = delete;
+  SharedCompilerAllowance& operator=(SharedCompilerAllowance&&) = delete;
   class Use {
    public:
     Use(Use&& other) noexcept;
@@ -86,6 +88,9 @@ class SharedCompilerAllowance {
   std::unique_ptr<ir::InferenceCache> inference_cache_;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct ComponentSourceOptions {
   // The model's spec and the stage this source plans; both outlive it, as
   // do the bindings' tensors and layout.
@@ -135,6 +140,7 @@ struct ComponentSourceOptions {
   // Zero disables caching for an unfunded diagnostic source.
   std::uint64_t compiler_memo_bytes = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 class ComponentStepSource final : public StepSource {
  public:
@@ -186,7 +192,7 @@ class ComponentStepSource final : public StepSource {
   struct ExecutionState;
   static std::expected<std::shared_ptr<ExecutionState>, std::string> SealExecution(
       std::span<ComponentStepSource* const> stages);
-  std::shared_ptr<ExecutionState> execution_{};
+  std::shared_ptr<ExecutionState> execution_;
   ComponentSourceOptions o_;
   const kernels::StepBackend& Backend() const {
     return o_.backend.owner ? o_.backend.owner->backend() : o_.backend;

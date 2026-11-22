@@ -63,9 +63,8 @@ struct StepPlanRuns {
   std::uint64_t measured_bytes = 0;  // the device's free memory it took
 
   bool has_routed_graph() const {
-    for (const auto& recording : routed_graphs)
-      if (recording) return true;
-    return false;
+    return std::ranges::any_of(routed_graphs,
+                               [](const auto& recording) { return static_cast<bool>(recording); });
   }
   bool has_graph() const { return graph != nullptr || has_routed_graph(); }
   // With graphs on: no graph yet, none refused, and one run launch by
@@ -213,7 +212,7 @@ class StepRuns {
       providers::NativeStream native, bool warm = false) const;
   // Reads the host's memory before a recording, and after it counts the
   // recording in `stats` and tells the observer.
-  RecordingNote Before() const;
+  static RecordingNote Before();
   void After(RecordingNote note, std::uint64_t device_bytes, double instantiate_seconds,
              GraphStats& stats) const;
 

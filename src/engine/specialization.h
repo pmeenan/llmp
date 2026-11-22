@@ -47,20 +47,30 @@ struct SpecializationBoundary {
   std::uint32_t position = 0;
   std::uint64_t fact = 0;  // opaque source/provider reason, never an address
 };
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct SpecializationChange {
   enum class Coverage : std::uint8_t { kUnknown, kComplete };
   Coverage coverage = Coverage::kUnknown;
   std::optional<SpecializationBoundary> next{};
 };
+// NOLINTEND(readability-redundant-member-init)
 // Calls allocate nothing and inspect no mutable state. A complete answer uses
 // the same facts as the source's canonical shape-parameter emitter, including
 // its read-geometry dependencies. Unknown never means position invariant.
 enum class SpecializationError : std::uint8_t { kRequest, kOverflow, kProvider };
 class SpecializationQuery {
  public:
+  SpecializationQuery() = default;
+  SpecializationQuery(const SpecializationQuery&) = default;
+  SpecializationQuery& operator=(const SpecializationQuery&) = default;
+  SpecializationQuery(SpecializationQuery&&) = default;
+  SpecializationQuery& operator=(SpecializationQuery&&) = default;
   virtual ~SpecializationQuery() = default;
   virtual std::expected<SpecializationChange, SpecializationError> NextSpecializationChange(
-      const SpecializationRequest&) const {
+      const SpecializationRequest& request) const {
+    (void)request;
     return SpecializationChange{};
   }
 };
@@ -72,7 +82,11 @@ class ShapeExecutionFacts : public SpecializationQuery {
  public:
   // Canonical baked graph dimensions. The same allocation-free emitter counts
   // before storage admission, then fills an exact paid span. It must be pure.
-  virtual void EmitShapeParameters(const execution::StepShape&, model::ShapeParameterSink&) const {}
+  virtual void EmitShapeParameters(const execution::StepShape& shape,
+                                   model::ShapeParameterSink& sink) const {
+    (void)shape;
+    (void)sink;
+  }
   std::expected<std::size_t, model::ShapeParameterSink::Error> CountShapeParameters(
       const execution::StepShape& shape) const {
     model::ShapeParameterSink sink;

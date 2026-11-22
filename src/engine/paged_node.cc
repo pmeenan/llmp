@@ -281,7 +281,7 @@ Status PagedNode::Open() {
   const std::uint64_t zone_bytes = settings_.slots * settings_.slot_bytes;
   if (zone_bytes > 0 && zone_bytes <= (1ULL << 30)) {
     const std::array<providers::IoSegment, 1> whole{providers::IoSegment{
-        .memory = reinterpret_cast<std::byte*>(zone_.base),
+        .memory = reinterpret_cast<std::byte*>(zone_.base),  // NOLINT(performance-no-int-to-ptr)
         .length = static_cast<std::uint32_t>(zone_bytes),
     }};
     if (auto reg = storage_->RegisterBuffers(whole); reg.has_value()) {
@@ -296,6 +296,7 @@ Status PagedNode::Open() {
     segments.reserve(settings_.slots);
     for (std::size_t i = 0; i < settings_.slots; ++i) {
       segments.push_back(providers::IoSegment{
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
           .memory = reinterpret_cast<std::byte*>(zone_.base + (i * settings_.slot_bytes)),
           .length = static_cast<std::uint32_t>(settings_.slot_bytes),
       });
@@ -529,12 +530,13 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
   // stays within the budget's headroom: the scheduler rebalances it each
   // turn (SchedulerSettings::pool_domain).
   const std::uint64_t occupied = catalog_.OccupancyOf(domain_).Total().value();
-  const std::size_t headroom = static_cast<std::size_t>(
+  const auto headroom = static_cast<std::size_t>(
       budget.value() > occupied ? (budget.value() - occupied) / kPagedExtent : 0);
-  const std::size_t ceiling = memory_ == nullptr ? 0
-                              : pool.has_value()
-                                  ? static_cast<std::size_t>(pool->ceiling.value() / kPagedExtent)
-                                  : settings_.handle_reserve;
+  const std::size_t ceiling = [&]() -> std::size_t {
+    if (memory_ == nullptr) return 0;
+    return pool.has_value() ? static_cast<std::size_t>(pool->ceiling.value() / kPagedExtent)
+                            : settings_.handle_reserve;
+  }();
   sc::ReserveSettings reserve{
       .allocation_class = device_class_,
       .size = Bytes(kPagedExtent),
@@ -686,7 +688,7 @@ std::uint64_t PagedNode::Submit(std::unique_ptr<sc::TaskProgram> program) {
   // A page-in entry like the others (a runner's chunk submitted without
   // waiting may be the first to need an active owner's files). A refusal
   // has nothing to return here: its loads read nothing and fail.
-  (void)SyncWeightFiles();
+  [[maybe_unused]] const auto synced = SyncWeightFiles();
   sc::Control start =
       sc::StartRequest{.request = ++request_, .priority = 1, .program = std::move(program)};
   // NOLINTNEXTLINE(bugprone-use-after-move): Post moves only what it takes
@@ -808,7 +810,9 @@ Status PagedNode::FenceStream(std::uint32_t stream) {
       open != requests_.end() && open->second->unproven && open->second->direct_unproven != 0) {
     if (auto proven = ProveDirectStep(stream, *open->second); !proven) return proven;
   }
-  if (InRequest(stream)) (void)EndRequest(stream);
+  if (InRequest(stream)) {
+    [[maybe_unused]] const auto ended = EndRequest(stream);
+  }
   if (InRequest(stream)) return Error("a request is still open on the stream");
   // Withdrawn preparations would otherwise outlive the work that asked for
   // them.
@@ -875,7 +879,7 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
     for (std::size_t i = 0; i < models.size(); ++i) {
       auto* model = models[i];
       if (!model) {
-        errors.push_back("node teardown received an absent model");
+        errors.emplace_back("node teardown received an absent model");
         continue;
       }
       bool registered = false;
@@ -1006,8 +1010,8 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
     // Setup ended before the scheduler existed, and a model may already
     // have queued work on its stream (the EXL3 launch context zeroes its
     // lock area): each compute stream is fenced before any memory goes.
-    for (std::size_t i = 0; i < streams_.size(); ++i) {
-      if (streams_[i].valid() && !Fence(*execution_, streams_[i], settings_.quiet)) {
+    for (const auto& stream : streams_) {
+      if (stream.valid() && !Fence(*execution_, stream, settings_.quiet)) {
         problems.emplace_back("a compute stream could not be fenced: backing is left as it is");
         return Joined(problems);
       }
@@ -1035,7 +1039,7 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
   events_.clear();
   if (memory_ != nullptr) {
     if (zone_buffers_registered_ && storage_ != nullptr && storage_->in_flight() == 0) {
-      (void)storage_->RegisterBuffers({});
+      [[maybe_unused]] const auto unregistered = storage_->RegisterBuffers({});
       zone_buffers_registered_ = false;
     }
     for (Mapped* mapped : {&zone_, &activations_, &pool_}) {

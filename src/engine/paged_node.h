@@ -230,6 +230,7 @@ struct NodePool {
   // (scheduler::ReserveSettings::refill_gap, G7; g7-refill-gap.md in
   // docs/experiments/m35-gpt-oss-120b): a decode step's host payments come
   // and go within it, with no release and create on the backing lane.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   base::Bytes refill_gap = base::Bytes();  // none: refills fill the headroom
 };
 // The runtime's refill gap (NodePool::refill_gap; pre-registered in
@@ -554,6 +555,7 @@ class RequestExtension {
   RequestExtension& operator=(const RequestExtension&) = default;
   RequestExtension(RequestExtension&&) noexcept = default;
   RequestExtension& operator=(RequestExtension&&) noexcept = default;
+  ~RequestExtension() = default;
   explicit operator bool() const { return static_cast<bool>(keep_); }
 
  private:
@@ -566,13 +568,18 @@ class RequestExtension {
 
 // A job's effects and retirement are independent of its success Status.
 // Written by Job and SupplementalJob; no callback result alone proves a fence.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct JobReport {
   enum class Retirement : std::uint8_t { kNotSubmitted, kRetired, kUnproven };
   Retirement retirement = Retirement::kNotSubmitted;
   std::optional<scheduler::JobResult> callback_result{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
-class PagedNode {
+// Declaration order governs reverse destruction order.
+class PagedNode {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   explicit PagedNode(NodeSettings settings);
   PagedNode(const PagedNode&) = delete;
@@ -994,7 +1001,7 @@ class PagedNode {
   // new closure while retaining the old authenticated lease; publish the new
   // authority only after atomic scheduler/catalog replacement. A clean
   // capacity refusal preserves the old request. Shrinking does not evict.
-  Status TryRefreshRequest(std::uint32_t stream, const catalog::Closure& closure,
+  Status TryRefreshRequest(std::uint32_t stream, const catalog::Closure& requested,
                            bool* over_budget = nullptr);
   // All forward storage is paid before materialization/publication. Closing
   // removes only these private additions IN PLACE, preserving any permanent
@@ -1140,6 +1147,11 @@ class PagedNode {
   // forgetting failed (their transaction never ran), forgotten now.
   void ForgetStaleCharges();
   struct OpenRequest {
+    OpenRequest() = default;
+    OpenRequest(const OpenRequest&) = delete;
+    OpenRequest& operator=(const OpenRequest&) = delete;
+    OpenRequest(OpenRequest&&) = delete;
+    OpenRequest& operator=(OpenRequest&&) = delete;
     // Extra closure/catalog/held capacities, destroyed before their refund.
     ~OpenRequest();
     HostPayment replacement_payment;

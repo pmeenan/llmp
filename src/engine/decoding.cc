@@ -115,6 +115,7 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
   const std::uint32_t slots = runner.slots().slots();
   cursor_.assign(std::size_t{slots} * mode_.drafters.size(), 0);
   std::vector<double> costs;
+  costs.reserve(mode_.drafters.size());
   for (const DrafterSpec& d : mode_.drafters) costs.push_back(d.unit_cost);
   for (std::uint32_t slot = 0; slot < slots; ++slot) {
     for (const DrafterSpec& d : mode_.drafters) {
@@ -126,10 +127,12 @@ DecodingOrchestrator::DecodingOrchestrator(ModelRunner& runner, const WaveCompos
 
 std::expected<DecodingOrchestrator, std::string> DecodingOrchestrator::Make(
     ModelRunner& runner, const WaveComposer& composer, DecodingMode mode, DecodingPolicy policy) {
-  const auto use = mode.kind == Kind::kSpeculative      ? NumericalUse::kSpeculative
-                   : mode.kind == Kind::kScored         ? NumericalUse::kScore
-                   : mode.kind == Kind::kBlockDiffusion ? NumericalUse::kBlock
-                                                        : NumericalUse::kDecode;
+  const auto use = [&]() {
+    if (mode.kind == Kind::kSpeculative) return NumericalUse::kSpeculative;
+    if (mode.kind == Kind::kScored) return NumericalUse::kScore;
+    if (mode.kind == Kind::kBlockDiffusion) return NumericalUse::kBlock;
+    return NumericalUse::kDecode;
+  }();
   if (auto declared = runner.CheckExecutionUse(use); !declared) return Error(declared.error());
   const SlotLifecycle& slots = runner.slots();
   if (mode.kind == Kind::kBlockDiffusion) {
@@ -297,10 +300,12 @@ void DecodingOrchestrator::SetDepth(std::uint32_t slot, std::size_t drafter,
 }
 
 DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
-                                        VerifyWaveRunner verify_runner) {
-  const auto use = mode_.kind == Kind::kSpeculative ? NumericalUse::kSpeculative
-                   : mode_.kind == Kind::kScored    ? NumericalUse::kScore
-                                                    : NumericalUse::kDecode;
+                                        const VerifyWaveRunner& verify_runner) {
+  const auto use = [&]() {
+    if (mode_.kind == Kind::kSpeculative) return NumericalUse::kSpeculative;
+    if (mode_.kind == Kind::kScored) return NumericalUse::kScore;
+    return NumericalUse::kDecode;
+  }();
   auto qualified = runner_->CheckExecutionUse(use);
   if (!qualified) {
     DecodeReport report;
@@ -309,18 +314,21 @@ DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
     return report;
   }
   if (std::ranges::any_of(work, [](const auto& unit) { return !unit.certain.empty(); })) {
-    auto partition = runner_->PayHostMetadata(
-        work.size() * (2 * sizeof(DecodeWork) + 2 * sizeof(std::size_t) + sizeof(DecodeOutcome)));
+    auto partition =
+        runner_->PayHostMetadata(work.size() * ((2 * sizeof(DecodeWork)) +
+                                                (2 * sizeof(std::size_t)) + sizeof(DecodeOutcome)));
     if (!partition) {
       DecodeReport report;
       report.outcomes.resize(work.size());
       for (auto& out : report.outcomes) out.refusal = Refusal(partition.error());
       return report;
     }
-    std::vector<DecodeWork> known, ordinary;
+    std::vector<DecodeWork> known;
+    std::vector<DecodeWork> ordinary;
     known.reserve(work.size());
     ordinary.reserve(work.size());
-    std::vector<std::size_t> ki, oi;
+    std::vector<std::size_t> ki;
+    std::vector<std::size_t> oi;
     ki.reserve(work.size());
     oi.reserve(work.size());
     DecodeReport result;
@@ -358,7 +366,7 @@ DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
   if (policy_.speculate && !policy_.speculate(static_cast<std::uint32_t>(work.size()))) {
     return Single(work, false, true);
   }
-  return Speculate(work, std::move(verify_runner));
+  return Speculate(work, verify_runner);
 }
 
 WaveReadback DecodingOrchestrator::Readback(std::span<const PendingWork> pending) const {
@@ -397,10 +405,11 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
     const std::uint32_t positions = slots.positions(w.slot);
     // One row: the anchor at the slot's positions; scored: every given
     // token from them.
-    const std::span<const std::int32_t> tokens = scored ? w.score
-                                                 : w.history.size() == std::size_t{positions} + 1
-                                                     ? w.history.last(1)
-                                                     : std::span<const std::int32_t>{};
+    const std::span<const std::int32_t> tokens = [&]() -> std::span<const std::int32_t> {
+      if (scored) return w.score;
+      if (w.history.size() == std::size_t{positions} + 1) return w.history.last(1);
+      return {};
+    }();
     if (tokens.empty()) {
       report.outcomes[i].refusal = Refusal(
           std::format("slot {}'s work does not continue its {} positions", w.slot, positions),
@@ -459,7 +468,7 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
     } else if (w.history.size() >= pending[j].past) {
       full[j].assign(w.history.begin(), w.history.begin() + pending[j].past);
       full[j].insert(full[j].end(), w.score.begin(), w.score.end());
-      histories.push_back(full[j]);
+      histories.emplace_back(full[j]);
     } else {
       histories.emplace_back();
     }
@@ -487,7 +496,7 @@ DecodeReport DecodingOrchestrator::Certain(std::span<const DecodeWork> work) {
   const bool whole = runner_->ReadsHistory(0);
   std::uint64_t bytes = 0;
   for (const auto& unit : work)
-    bytes += ((whole ? unit.history.size() : 1) + unit.certain.size()) * sizeof(std::int32_t) +
+    bytes += (((whole ? unit.history.size() : 1) + unit.certain.size()) * sizeof(std::int32_t)) +
              sizeof(PendingWork) + sizeof(SegmentWork) + 256;
   auto payment = runner_->PayHostMetadata(bytes);
   if (!payment) {
@@ -562,7 +571,7 @@ DecodeReport DecodingOrchestrator::Certain(std::span<const DecodeWork> work) {
 }
 
 DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
-                                             VerifyWaveRunner verify_runner) {
+                                             const VerifyWaveRunner& verify_runner) {
   SlotLifecycle& slots = runner_->slots();
   const std::size_t drafters = mode_.drafters.size();
   const bool cascade = mode_.combine == DecodingMode::Drafters::kCascade;
@@ -613,9 +622,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
     if (drafters == 1 && mode_.drafters[0].draft_before_limit) {
       const auto& spec = mode_.drafters[0];
-      auto want = policy_.depth   ? policy_.depth(w.slot, 0)
-                  : spec.adaptive ? adaptive_.at(At(w.slot, 0)).Choose()
-                                  : spec.max_depth;
+      auto want = [&]() {
+        if (policy_.depth) return policy_.depth(w.slot, 0);
+        if (spec.adaptive) return adaptive_.at(At(w.slot, 0)).Choose();
+        return spec.max_depth;
+      }();
       const auto context = slots.context(spec.stage);
       if (want == 0 || want > spec.max_depth) {
         out.refusal = Refusal("the requested draft depth exceeds its declared bounds", w.slot);
@@ -647,7 +658,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     } else {
       std::optional<std::size_t> pick = policy_.choose ? policy_.choose(w.slot) : std::nullopt;
       if (!pick || *pick >= drafters) pick = choice_.at(w.slot).Choose();
-      u.alternative = *pick;
+      u.alternative = pick;
       chosen.push_back(*pick);
     }
     std::uint32_t proposals = 0;
@@ -656,10 +667,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       // A first pass reads the features before its rows: none at position 0.
       if ((spec.anchored || spec.features) && u.positions == 0) continue;
       if (u.full_depth == 0U) continue;  // no row left before the context's end
-      std::uint32_t want = u.full_depth    ? *u.full_depth
-                           : policy_.depth ? policy_.depth(w.slot, d)
-                           : spec.adaptive ? adaptive_.at(At(w.slot, d)).Choose()
-                                           : spec.max_depth;
+      std::uint32_t want = [&]() {
+        if (u.full_depth) return *u.full_depth;
+        if (policy_.depth) return policy_.depth(w.slot, d);
+        if (spec.adaptive) return adaptive_.at(At(w.slot, d)).Choose();
+        return spec.max_depth;
+      }();
       if (want == 0 || want > spec.max_depth) {
         u.live = false;
         out.refusal = Refusal("the requested draft depth exceeds its declared bounds", w.slot);
@@ -695,9 +708,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       Unit& u = units[i];
       if (!u.live) continue;
       const DecodeWork& w = work[i];
-      const std::uint64_t room =
+      const auto room =
           std::min<std::uint64_t>({w.left, target_context - u.positions, mode_.verify_rows()});
-      const std::uint32_t used = static_cast<std::uint32_t>(u.proposed.size());
+      const auto used = static_cast<std::uint32_t>(u.proposed.size());
       if (room <= 1U + used) continue;
       const auto want =
           static_cast<std::uint32_t>(std::min<std::uint64_t>(mode_.history_depth, room - 1 - used));
@@ -829,6 +842,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         for (PendingWork& w : pending) w.alone = true;
       }
       std::vector<SegmentWork> segments;
+      segments.reserve(tokens.size());
       for (std::size_t j = 0; j < tokens.size(); ++j) {
         segments.push_back(
             {.tokens = tokens[j], .bytes = {}, .feature = features[j], .history = histories[j]});
@@ -900,7 +914,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   // The wave's admission: the policy may verify fewer of each unit's
   // proposals (a prefix of them).
   if (policy_.admit) {
-    std::vector<std::uint32_t> admit_slots, keep;
+    std::vector<std::uint32_t> admit_slots;
+    std::vector<std::uint32_t> keep;
     std::vector<std::size_t> admit_of;
     for (std::size_t i = 0; i < work.size(); ++i) {
       if (!units[i].live || units[i].proposed.empty()) continue;
@@ -971,7 +986,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const std::uint64_t width = u.positions <= kFullFillPast
                                       ? std::uint64_t{mode_.verify_rows()}
                                       : std::bit_ceil(std::uint64_t{rows.size()});
-      std::uint64_t fill = std::min<std::uint64_t>(
+      auto fill = std::min<std::uint64_t>(
           {width, work[i].left, target_context - u.positions, mode_.verify_rows()});
       // Exact verify: filler rows must not take the composition across the
       // read class its real rows stopped before (the real rows' cells would
@@ -1026,6 +1041,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     of.push_back(i);
   }
   std::vector<SegmentWork> segments;
+  segments.reserve(verified.size());
   for (std::size_t i = 0; i < verified.size(); ++i)
     segments.push_back({.tokens = verified[i],
                         .bytes = {},

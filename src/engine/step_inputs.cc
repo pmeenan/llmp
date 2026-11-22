@@ -63,14 +63,15 @@ std::expected<void, std::string> WriteEmbedRows(
   const std::uint32_t total = shape.rows();
   if (out.size() != std::size_t{total} * sizeof(std::int32_t))
     return Error("the injected rows' map does not hold the step's rows");
-  std::uint32_t row = 0, values = total;
+  std::uint32_t row = 0;
+  std::uint32_t values = total;
   for (std::size_t s = 0; s < shape.segments.size(); ++s) {
     const pl::Segment& seg = shape.segments[s];
     if (!seg.embeds && !injected[s].empty()) return Error("injected rows of a plain segment");
     if (!SortedSpans(injected[s], seg.rows))
       return Error("injected rows are not sorted spans of the rows");
     for (std::uint32_t r = 0; r < seg.rows; ++r) {
-      std::int32_t at = static_cast<std::int32_t>(row + r);
+      auto at = static_cast<std::int32_t>(row + r);
       for (const InjectedRows& span : injected[s]) {
         if (r >= span.first && r < span.first + span.rows)
           at = static_cast<std::int32_t>(values + r);
@@ -199,7 +200,8 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
         }
         spans = sub_spans;
       }
-      std::uint64_t output_cells = 0, bytes = 0;
+      std::uint64_t output_cells = 0;
+      std::uint64_t bytes = 0;
       if (in.mask_rows < segment.rows ||
           __builtin_mul_overflow(in.read, std::uint64_t{in.mask_rows}, &output_cells) ||
           __builtin_mul_overflow(output_cells, element_bytes, &bytes) || bytes != out.size())
@@ -252,8 +254,9 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
               position >= 0 && (m.slot.ahead ? position < block_end : position <= end) && in_win;
           if (seen) {
             const std::uint32_t value = 0;
-            std::memcpy(m.into.data() + (std::uint64_t{row} * m.slot.read + cell) * m.element_bytes,
-                        &value, m.element_bytes);
+            std::memcpy(
+                m.into.data() + (((std::uint64_t{row} * m.slot.read) + cell) * m.element_bytes),
+                &value, m.element_bytes);
           }
         }
         return true;

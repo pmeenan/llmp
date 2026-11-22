@@ -38,6 +38,9 @@ class FenceProof {
   // queued after it.
   FenceProof(const FenceProof&) = delete;
   FenceProof& operator=(const FenceProof&) = delete;
+  FenceProof(FenceProof&&) = delete;
+  FenceProof& operator=(FenceProof&&) = delete;
+  ~FenceProof() = default;
   std::uint32_t stream() const noexcept { return stream_; }
 
  private:

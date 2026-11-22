@@ -61,12 +61,15 @@ namespace {
 // selected rows precede `at`.
 std::pair<std::uint64_t, std::uint64_t> Selected(const PromptWork& prompt, std::uint32_t at,
                                                  std::uint32_t rows) {
-  std::uint64_t in = 0, before = 0;
+  std::uint64_t in = 0;
+  std::uint64_t before = 0;
   const std::uint64_t end = std::uint64_t{at} + rows;
   for (const RowSpan& s : prompt.select) {
-    const std::uint64_t first = s.first, last = std::uint64_t{s.first} + s.rows;
+    const std::uint64_t first = s.first;
+    const std::uint64_t last = std::uint64_t{s.first} + s.rows;
     before += std::min(last, std::uint64_t{at}) - std::min(first, std::uint64_t{at});
-    const std::uint64_t lo = std::max(first, std::uint64_t{at}), hi = std::min(last, end);
+    const std::uint64_t lo = std::max(first, std::uint64_t{at});
+    const std::uint64_t hi = std::min(last, end);
     if (hi > lo) in += hi - lo;
   }
   return {in, before};
@@ -161,11 +164,14 @@ PendingWork PrefillOrchestrator::ChunkAt(const PromptWork& prompt, std::uint32_t
           .past = static_cast<std::uint32_t>(std::min<std::uint64_t>(
               std::uint64_t{prompt.past} + at, std::numeric_limits<std::uint32_t>::max())),
           .rows = rows,
-          .outputs = !head   ? 0U
-                     : every ? rows
-                     : last && prompt.last_outputs > 1 && !prompt.hidden
-                         ? std::min(prompt.last_outputs, rows)
-                         : 1U,
+          .outputs = [&]() -> std::uint32_t {
+            if (!head) return 0U;
+            if (every) return rows;
+            if (last && prompt.last_outputs > 1 && !prompt.hidden) {
+              return std::min(prompt.last_outputs, rows);
+            }
+            return 1U;
+          }(),
           .want_head = head,
           .greedy = false,
           .row_invariant = false,
@@ -190,7 +196,9 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
   // The capacity follows actual owner count, configured depth alternatives,
   // peer exits and the explicit semantic-search budget. Admission happens
   // before any candidate loops or allocation. No fixed candidate/build ceiling.
-  std::uint64_t events = 0, capacity = 0, bytes = 0;
+  std::uint64_t events = 0;
+  std::uint64_t capacity = 0;
+  std::uint64_t bytes = 0;
   const auto mul = [](std::uint64_t a, std::uint64_t b, std::uint64_t& out) {
     return !__builtin_mul_overflow(a, b, &out);
   };
@@ -203,7 +211,8 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       capacity > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()))
     return std::unexpected("candidate extent");
   constexpr std::uint64_t kAllocatorMetadata = 64;
-  std::uint64_t one = 0, scratch = 0;
+  std::uint64_t one = 0;
+  std::uint64_t scratch = 0;
   if (!mul(n, sizeof(pl::Segment), one) || !add(one, kAllocatorMetadata, one) ||
       !add(one, sizeof(pl::StepShape) + sizeof(std::optional<pl::StepShape>), one) ||
       !mul(capacity, one, bytes) ||
@@ -260,7 +269,10 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       // spans (a plain prompt's hint has none).
       next.embeds = stages[depth].embeds;
       next.spans = stages[depth].spans;
-      next.outputs = next.want_head ? (unit.all_outputs ? next.rows : 1U) : 0U;
+      next.outputs = [&]() -> std::uint32_t {
+        if (!next.want_head) return 0U;
+        return unit.all_outputs ? next.rows : 1U;
+      }();
       pending.push_back(next);
     }
     if (!pending.empty()) {
@@ -398,7 +410,8 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
   for (std::size_t scenario = 0; predict_continuation && scenario <= cohort.size(); ++scenario) {
     if (scenario == 1) through_cohort = filled;
     std::size_t survivors = 0;
-    bool sampled = false, one_remaining = false;
+    bool sampled = false;
+    bool one_remaining = false;
     for (const auto& peer : cohort) {
       if (peer.remaining && *peer.remaining <= elapsed) continue;
       if (elapsed >= composer_.context() - peer.next.past) continue;
@@ -561,7 +574,7 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
     }
     write_count += std::max<std::size_t>(1, prompt.select.size());
   }
-  auto writes_payment = runner_.PayHostMetadata(write_count * sizeof(HiddenWrite) + 64);
+  auto writes_payment = runner_.PayHostMetadata((write_count * sizeof(HiddenWrite)) + 64);
   if (!writes_payment) {
     PrefillReport refused;
     refused.refusal = StepRefusal{.what = writes_payment.error(), .capacity_refused = true};
@@ -654,7 +667,8 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
       refused.refusal = StepRefusal{.what = "a prompt chunk would split a bidirectional span"};
       return refused;
     }
-    const std::size_t first_injected = injected.size(), first_span = spans.size();
+    const std::size_t first_injected = injected.size();
+    const std::size_t first_span = spans.size();
     SpansWithin(prompt.injected, 0, chunk.rows, injected, &InjectedRowsPart);
     SpansWithin(prompt.spans, 0, chunk.rows, spans,
                 [](const RowSpan&, std::uint32_t first, std::uint32_t rows, std::uint32_t) {
@@ -677,7 +691,8 @@ PrefillReport PrefillOrchestrator::StepPrepared(std::span<const PrefillUnit> uni
                                                 const PrefillContinuation& continuation) {
   PrefillReport report;
   if (units.empty()) return report;
-  std::uint64_t outcome_bytes = 0, temporary_bytes = 0;
+  std::uint64_t outcome_bytes = 0;
+  std::uint64_t temporary_bytes = 0;
   constexpr std::uint64_t kAllocatorMetadata = 64;
   if (__builtin_mul_overflow(std::uint64_t{units.size()}, std::uint64_t{sizeof(PrefillOutcome)},
                              &outcome_bytes) ||
@@ -717,8 +732,8 @@ PrefillReport PrefillOrchestrator::StepPrepared(std::span<const PrefillUnit> uni
     if (unit.current.rows == 0 ||
         (unit.current.phase != pl::Phase::kPrefill &&
          (unit.current.phase != pl::Phase::kScore || !unit.all_outputs) &&
-         !(composer_.caps().mixed_causal && unit.current.phase == pl::Phase::kDecode &&
-           unit.current.stage == 0 && unit.current.rows == 1)) ||
+         (!composer_.caps().mixed_causal || unit.current.phase != pl::Phase::kDecode ||
+          unit.current.stage != 0 || unit.current.rows != 1)) ||
         unit.work.tokens.size() != unit.current.rows) {
       report.outcomes_[i].refusal = StepRefusal{.what = "the prompt chunk has no exact token rows"};
       continue;
@@ -765,8 +780,9 @@ PrefillReport PrefillOrchestrator::StepPrepared(std::span<const PrefillUnit> uni
     outcome.refusal = ran.refusal;
     if (ran.refusal) continue;
     outcome.rows = pending[j].rows;
-    outcome.last = units[of[j]].prompt_end &&
-                   std::uint64_t{pending[j].past} + pending[j].rows == *units[of[j]].prompt_end;
+    const auto& prompt_end = units[of[j]].prompt_end;
+    outcome.last =
+        prompt_end.has_value() && std::uint64_t{pending[j].past} + pending[j].rows == *prompt_end;
     outcome.outputs = ran.outputs;
     outcome.joined = ran.joined;
     outcome.segment = ran.segment;

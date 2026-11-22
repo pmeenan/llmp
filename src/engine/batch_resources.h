@@ -35,6 +35,7 @@ class PromptBatch {
   PromptBatch& operator=(const PromptBatch&) = default;
   PromptBatch(PromptBatch&&) noexcept = default;
   PromptBatch& operator=(PromptBatch&&) noexcept = default;
+  ~PromptBatch() = default;
   static bool DeclaredFor(const ModelRunner& runner);
   static std::expected<PromptBatch, kernels::ResourceFailure> Prepare(
       ModelRunner& runner, const WaveComposer& composer, std::span<const PendingWork> pending,

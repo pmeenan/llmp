@@ -151,6 +151,9 @@ class BasicPlanCache final : public PlanCacheBase {
     entry.charged[variant] = true;
     return true;
   }
+  // NOLINTBEGIN(portability-template-virtual-member-function)
+  // PlanCache is a template implementing PlanCacheBase; every override is
+  // instantiated for all concrete PlanCache<Key> specializations.
   // Destroys every plan and graph (before the launch context), only
   // between jobs.
   void Clear() override {
@@ -330,6 +333,7 @@ class BasicPlanCache final : public PlanCacheBase {
   std::vector<std::unique_ptr<Entry>> entries_;
   std::unordered_multimap<std::size_t, Entry*> index_;  // by the key's hash
 };
+// NOLINTEND(portability-template-virtual-member-function)
 
 }  // namespace llmp::engine
 

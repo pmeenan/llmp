@@ -177,7 +177,7 @@ std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
   std::vector<std::span<const std::int32_t>> spans;
   spans.reserve(chunks.size());
   for (const auto& c : chunks) {
-    spans.push_back(c);
+    spans.emplace_back(c);
   }
   return MeasurePleRowReuse(table, spans, max_read);
 }

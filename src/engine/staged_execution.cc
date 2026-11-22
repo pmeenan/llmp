@@ -45,7 +45,8 @@ std::expected<std::uint64_t, std::string> Margin(std::uint64_t bytes, std::uint6
 }
 void Unique(std::vector<catalog::ExtentId>& values) {
   std::ranges::sort(values);
-  values.erase(std::unique(values.begin(), values.end()), values.end());
+  const auto [first, last] = std::ranges::unique(values);
+  values.erase(first, last);
 }
 // A need's prefix of a region of the node's shared workspace: the need (in
 // whole extents, at least one) within what the node cataloged. The image's
@@ -274,9 +275,10 @@ struct StagedExecution::State {
                bool warm) const {
     const auto& descriptor = parts.stages[stage];
     for (std::size_t i = 0; i < descriptor.inputs.size(); ++i) {
-      if (!descriptor.inputs[i] || (warm && program.inputs()[i].invariant)) continue;
+      const auto input_port = descriptor.inputs[i];
+      if (!input_port || (warm && program.inputs()[i].invariant)) continue;
       if (!providers::CopyAsync(stream, Pointer(program.inputs()[i].device_address),
-                                Pointer(PortBase(*descriptor.inputs[i])), program.inputs()[i].bytes,
+                                Pointer(PortBase(*input_port)), program.inputs()[i].bytes,
                                 providers::CopyKind::kDeviceToDevice)
                .ok())
         return false;
@@ -349,11 +351,14 @@ struct StagedExecution::State {
       for (const auto& input_port : stage.inputs) {
         if (!input_port && !request.fill)
           return Error("image request lacks a required input callback");
-        if (input_port &&
-            (*input_port >= initialized.size() ||
-             !(initialized[*input_port] || (request.ports[*input_port].view_of &&
-                                            initialized[*request.ports[*input_port].view_of]))))
-          return Error("image sequence reads an unwritten port");
+        if (input_port) {
+          const auto view_of = *input_port < request.ports.size()
+                                   ? request.ports[*input_port].view_of
+                                   : std::nullopt;
+          if (*input_port >= initialized.size() ||
+              !(initialized[*input_port] || (view_of && initialized[*view_of])))
+            return Error("image sequence reads an unwritten port");
+        }
       }
       for (const auto& output_port : stage.outputs)
         if (output_port) {
@@ -408,14 +413,16 @@ struct StagedExecution::Lifetime final : kernels::ResourceDependency {
     registered.model = &execution;
   }
   kernels::ResourceKeep Publish() { return Adopt(); }
+  HostPayment payment;
+  StagedExecution execution;
+  RetainedModelRoot registered;
+
+ protected:
   void Destroy() override {
     auto paid = std::move(payment);
     delete this;
     paid.Reset();
   }
-  HostPayment payment;
-  StagedExecution execution;
-  RetainedModelRoot registered;
 };
 std::expected<StagedExecutionOwner, std::string> StagedExecution::Create(PagedNode& node,
                                                                          int owner) {
@@ -578,7 +585,9 @@ Status StagedExecution::PrepareState(State& s, bool* over_budget) {
     // One H2D or D2D per input and a fixed observation D2H are captured.
     // Device output handoffs occur after the recording, but their launch
     // descriptors are conservatively included in the same prepaid inventory.
-    std::uint64_t nodes = envelope->launches, capture_bytes = 0, retained = envelope->host;
+    std::uint64_t nodes = envelope->launches;
+    std::uint64_t capture_bytes = 0;
+    std::uint64_t retained = envelope->host;
     if (__builtin_add_overflow(nodes, (*program)->inputs().size(), &nodes) ||
         __builtin_add_overflow(nodes, (*program)->outputs().size() + 1ULL, &nodes) ||
         __builtin_mul_overflow(nodes, en::kGraphNodeHostBytes, &capture_bytes) ||
@@ -617,8 +626,8 @@ Status StagedExecution::PrepareState(State& s, bool* over_budget) {
   auto activations = Margin(s.measured.scratch, en::kPagedExtent);
   auto pool = s.measured.pool == 0 ? std::expected<std::uint64_t, std::string>(0)
                                    : Margin(s.measured.pool, en::kPagedExtent);
-  auto inputs = Margin(std::max(s.measured.inputs, *initial_bytes), 256),
-       outputs = Margin(std::max(s.measured.outputs, observed_bytes), 256);
+  auto inputs = Margin(std::max(s.measured.inputs, *initial_bytes), 256);
+  auto outputs = Margin(std::max(s.measured.outputs, observed_bytes), 256);
   if (!activations || !pool || !inputs || !outputs)
     return Error("image measured envelope overflows");
   s.activation_bytes = *activations;
@@ -697,8 +706,9 @@ Status StagedExecution::BindState(State& s) {
   // Before Start catalog access is local; afterwards only its owner reads it.
   if (node_.budget().value() != 0) {
     if (auto read = node_.Call(closures, "binding image geometry closures"); !read) return read;
-  } else if (auto read = closures(); !read)
+  } else if (auto read = closures(); !read) {
     return read;
+  }
   s.bound = true;
   return {};
 }
@@ -717,7 +727,8 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
   // to the common fence. Between stages of this call the lease moves
   // straight to the next stage's closure (unchanged between flow steps)
   // rather than ending or dropping to the fence and growing back each step.
-  bool began = false, settled = false;
+  bool began = false;
+  bool settled = false;
   // A caller's lease returns to the common fence, with what the caller
   // keeps protected through the call (`keep`: another root of this stream's
   // closure, a vision LLM's request).
@@ -737,6 +748,11 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
   // run again or a later preparation or geometry change is not refused.
   // Unknown work keeps its lease and position (s.unproven, s.flight).
   struct Settle {
+    explicit Settle(std::function<void()> run_in) : run(std::move(run_in)) {}
+    Settle(const Settle&) = delete;
+    Settle& operator=(const Settle&) = delete;
+    Settle(Settle&&) = delete;
+    Settle& operator=(Settle&&) = delete;
     const std::function<void()> run;
     ~Settle() { run(); }
   } settle_on_exit{[&] {
@@ -790,9 +806,11 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     // it was capacity (capacity_refused).
     bool over_budget = false;
     capacity_refused_ = false;
-    auto admitted = opened ? node_.BeginRequest(stream(), *closure, "image stage", &over_budget)
-                    : keep.empty() ? node_.RefreshRequest(stream(), *closure)
-                                   : node_.TryRefreshRequest(stream(), *closure, &over_budget);
+    auto admitted = [&]() -> Status {
+      if (opened) return node_.BeginRequest(stream(), *closure, "image stage", &over_budget);
+      return keep.empty() ? node_.RefreshRequest(stream(), *closure)
+                          : node_.TryRefreshRequest(stream(), *closure, &over_budget);
+    }();
     began = began || (opened && admitted);
     // A request this call opened, refused for room: nothing leased.
     if (!admitted && opened && over_budget && !node_.InRequest(stream())) capacity_refused_ = true;
@@ -922,9 +940,10 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     const auto ran = node_.Job(*closure, std::move(job), "image typed program", stream());
     if (!ran || !queued->result || s.programs.launch()->faulted()) {
       s.unproven.Mark();
-      return Error(!ran              ? ran.error()
-                   : !queued->result ? queued->result.error().detail
-                                     : "image launch faulted");
+      return Error([&]() -> std::string {
+        if (!ran) return ran.error();
+        return !queued->result ? queued->result.error().detail : "image launch faulted";
+      }());
     }
     // The last stage of this call settles the request; an earlier one
     // leaves it for the next stage's refresh.
@@ -1031,10 +1050,10 @@ Status StagedExecution::AfterLoad() {
       "image recordings ahead", stream());
   if (!ran || !failure->empty() || s.programs.launch()->faulted()) {
     s.unproven.Mark();
-    return Error(std::format("recording the image's stages ahead: {}", !ran ? ran.error()
-                                                                       : !failure->empty()
-                                                                           ? *failure
-                                                                           : "launch faulted"));
+    return Error(std::format("recording the image's stages ahead: {}", [&]() -> std::string {
+      if (!ran) return ran.error();
+      return !failure->empty() ? *failure : "launch faulted";
+    }()));
   }
   s.flight.ReleaseRetired();
   return {};
@@ -1043,8 +1062,8 @@ Status StagedExecution::AfterLoad() {
 Status StagedExecution::CheckRequestBoundary() const {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       state_->flight.held() || !transitions_.empty() || node_.InRequest(stream()) ||
-      !(state_->next == 0 ||
-        (state_->generation_complete && state_->next == state_->parts.request.sequence.size())))
+      (state_->next != 0 &&
+       (!state_->generation_complete || state_->next != state_->parts.request.sequence.size())))
     return Error("staged preparation requires an idle initial or completed request");
   return {};
 }
@@ -1052,8 +1071,8 @@ Status StagedExecution::CheckRequestBoundary() const {
 Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_lease) {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       state_->flight.held() ||
-      !(state_->next == 0 ||
-        (state_->generation_complete && state_->next == state_->parts.request.sequence.size())) ||
+      (state_->next != 0 &&
+       (!state_->generation_complete || state_->next != state_->parts.request.sequence.size())) ||
       (node_.InRequest(stream()) && !under_caller_lease))
     return Error("image request replacement requires a completed, unleased generation");
   auto& s = *state_;
@@ -1081,8 +1100,8 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
 Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       state_->flight.held() || !transitions_.empty() ||
-      !(state_->next == 0 ||
-        (state_->generation_complete && state_->next == state_->parts.request.sequence.size())) ||
+      (state_->next != 0 &&
+       (!state_->generation_complete || state_->next != state_->parts.request.sequence.size())) ||
       node_.InRequest(stream()))
     return Error("image geometry replacement requires a completed, unleased generation");
   capacity_refused_ = false;
@@ -1171,7 +1190,8 @@ Status StagedExecution::InstallGeometry(const std::shared_ptr<State>& previous,
   // model that uses less would take it. Its places stay registered.
   std::vector<catalog::ExtentId> spare;
   if (node_.workspace_pageable() && node_.active(index_)) {
-    std::vector<catalog::ExtentId> before, after;
+    std::vector<catalog::ExtentId> before;
+    std::vector<catalog::ExtentId> after;
     AddWorkspacePrefix(before, previous->activation_bytes, node_.activations());
     AddWorkspacePrefix(before, previous->pool_bytes, node_.pool());
     AddWorkspacePrefix(after, candidate->activation_bytes, node_.activations());
@@ -1211,7 +1231,7 @@ Status StagedExecution::FirstOutput(std::string& sha) {
     return Error("image first output order");
   return RunThrough(state_->parts.request.first_output + 1, sha);
 }
-Status StagedExecution::Finish(std::string& sha, std::function<bool()> should_continue) {
+Status StagedExecution::Finish(std::string& sha, const std::function<bool()>& should_continue) {
   if (!state_ || state_->next != state_->parts.request.first_output + 1)
     return Error("image finish order");
   auto result = RunThrough(state_->parts.request.sequence.size(), sha, should_continue);
@@ -1219,7 +1239,7 @@ Status StagedExecution::Finish(std::string& sha, std::function<bool()> should_co
   return result;
 }
 
-Status StagedExecution::Run(std::string& sha, std::function<bool()> should_continue,
+Status StagedExecution::Run(std::string& sha, const std::function<bool()>& should_continue,
                             std::span<const catalog::ExtentId> keep) {
   if (state_ && state_->generation_complete && !state_->unproven.active() &&
       !state_->flight.held() && !state_->released) {
@@ -1280,7 +1300,7 @@ std::vector<catalog::ExtentId> StagedExecution::weights() const {
   Unique(result);
   return result;
 }
-std::vector<catalog::ExtentId> StagedExecution::state() const {
+std::vector<catalog::ExtentId> StagedExecution::state() {
   // Typed carries are pinned runtime buffers, not spillable conversation state.
   return {};
 }

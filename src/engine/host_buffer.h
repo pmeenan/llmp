@@ -98,7 +98,8 @@ class HostBuffer {
     if (bytes == 0) return HostBuffer{};
     // One allocation: actual control header, exact payload, named malloc header.
     constexpr std::uint64_t kAllocationMetadataBytes = 64;
-    std::uint64_t allocated = 0, charge = 0;
+    std::uint64_t allocated = 0;
+    std::uint64_t charge = 0;
     if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
         __builtin_add_overflow(bytes, std::uint64_t{sizeof(Backing)}, &allocated) ||
         allocated > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
@@ -146,6 +147,7 @@ class HostOutputs {
     }
     return *this;
   }
+  ~HostOutputs() = default;
   // Public construction returns initialized immutable bytes. Only a producing
   // transaction can allocate uninitialized backing, retained privately until
   // all returned output bytes have been copied after proven retirement.
@@ -192,8 +194,8 @@ class HostOutputs {
     const HostOutputs* owner_ = nullptr;
     std::size_t index_ = 0;
   };
-  Iterator begin() const { return Iterator(this, 0); }
-  Iterator end() const { return Iterator(this, count_); }
+  Iterator begin() const { return {this, 0}; }
+  Iterator end() const { return {this, count_}; }
 
  private:
   friend class StepTransaction;
@@ -206,7 +208,8 @@ class HostOutputs {
     HostOutputs result;
     result.count_ = segments.size();
     if (joined == 0 && std::ranges::all_of(segments, [](auto n) { return n == 0; })) return result;
-    std::uint64_t descriptors = 0, total = 0;
+    std::uint64_t descriptors = 0;
+    std::uint64_t total = 0;
     if (segments.size() == SIZE_MAX ||
         __builtin_mul_overflow(std::uint64_t{segments.size() + 1},
                                std::uint64_t{sizeof(Descriptor)}, &descriptors))
@@ -225,7 +228,7 @@ class HostOutputs {
     auto describe = [&](std::size_t i, std::uint64_t bytes) {
       (void)Align(at);  // The identical checked inventory above proved every addition.
       const Descriptor descriptor{at, bytes};
-      std::memcpy(result.storage_.Writable().data() + i * sizeof(Descriptor), &descriptor,
+      std::memcpy(result.storage_.Writable().data() + (i * sizeof(Descriptor)), &descriptor,
                   sizeof(descriptor));
       at += bytes;
     };
@@ -246,7 +249,7 @@ class HostOutputs {
   HostBuffer View(std::size_t index) const {
     if (storage_.empty()) return {};
     Descriptor descriptor{};
-    std::memcpy(&descriptor, storage_.data() + index * sizeof(Descriptor), sizeof(descriptor));
+    std::memcpy(&descriptor, storage_.data() + (index * sizeof(Descriptor)), sizeof(descriptor));
     return storage_.Slice(descriptor.offset, descriptor.bytes);
   }
   HostBuffer storage_;

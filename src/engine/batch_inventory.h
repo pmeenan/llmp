@@ -33,6 +33,7 @@ class PromptBatchInventory {
     Swap(replacement);
     return *this;
   }
+  ~PromptBatchInventory() = default;
   std::span<const planner::StepShape> shapes() const { return shapes_; }
   bool fallback(std::size_t index) const {
     return index < fallback_.size() && fallback_[index] != 0;

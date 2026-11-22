@@ -77,7 +77,8 @@ std::uint64_t RunnerMemory::mapped_bytes() const {
 
 std::expected<std::uint64_t, std::string> RunnerMemory::MetadataBytes(std::size_t mappings,
                                                                       std::size_t pinned) {
-  std::uint64_t bytes = 0, n = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t n = 0;
   if (__builtin_mul_overflow(std::uint64_t{mappings}, std::uint64_t{sizeof(Mapped*)}, &bytes) ||
       __builtin_mul_overflow(std::uint64_t{pinned},
                              std::uint64_t{sizeof(PinnedAllocation) + sizeof(catalog::ExtentId)},

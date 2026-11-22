@@ -96,6 +96,7 @@ struct SlotLifecycleOptions {
   std::function<void()> drop_plans;
   // Logical state was replaced or cleared, rather than merely spilled.
   // Position-to-cell metadata survives an ordinary spill/restore.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::function<void(std::uint32_t slot)> content_changed = {};
 };
 
@@ -237,7 +238,7 @@ class SlotLifecycle {
   bool restoring(std::uint32_t slot) const;
   // Some stage is borrowed; the stage is.
   bool borrowed(std::uint32_t slot) const;
-  bool borrowed(std::uint32_t slot, std::size_t stage) const;
+  bool borrowed(std::uint32_t index, std::size_t stage) const;
   // A verify awaits its Accept in some stage; its rows (0: none).
   bool verify_pending(std::uint32_t slot) const;
   std::uint32_t verify_rows(std::uint32_t slot) const;
@@ -277,31 +278,31 @@ class SlotLifecycle {
   // Within its own request (several active slots: the held one): its
   // state zeroed for reuse, its peers protected, then discarded; positions
   // and every pending restore, adoption and refusal reset.
-  Status Clear(std::uint32_t slot);
+  Status Clear(std::uint32_t index);
   // A slot not leased by the open request: its state discarded.
-  Status ClearIdle(std::uint32_t slot);
+  Status ClearIdle(std::uint32_t index);
   // Out of every closure, then what changed since its spill files last
   // held it written back and its backing released. Refused while a
   // restore is pending, a verify awaits its Accept or it is borrowed. A
   // slot whose verify still owes a restore or commit (in any stage) is
   // written whole by the next spill (what runs it may record no write).
-  Status Spill(std::uint32_t slot);
+  Status Spill(std::uint32_t index);
   // A slot not spilled gives back the disk its spill files hold
   // (LiveState::ReleaseSpillFile); its state stays, and its next spill
   // writes it whole. Refused while spilled, restoring, borrowed or while a
   // verify awaits its Accept.
-  Status ReleaseSpillFiles(std::uint32_t slot);
+  Status ReleaseSpillFiles(std::uint32_t index);
   // A spilled slot's state back, at the generations it was written at, or
   // an adopted one read from its kept files; a clean capacity refusal
   // leaves it spilled (state_refused). Refused while a restore is pending.
-  Status Restore(std::uint32_t slot);
+  Status Restore(std::uint32_t index);
   // Backs what a step on `stage` reads through `positions` positions: a
   // target's step (stage 0), which may write every stage (a drafter's
   // feature taps), backs every stage, the target at `read_align` (0: its
   // own) and each drafter at its own, through its context at most; a
   // drafter's step backs its own stage alone. Refused while a restore is
   // pending, a verify awaits its Accept, or a stage it grows is borrowed.
-  Status ReserveStateThrough(std::uint32_t slot, std::uint32_t positions,
+  Status ReserveStateThrough(std::uint32_t index, std::uint32_t positions,
                              std::uint32_t read_align = 0, std::size_t stage = 0);
   // Optional growth for a known next chunk (LiveState::Prepare), submitted
   // before the current job: the fresh zero extents of the stages a step on
@@ -312,7 +313,7 @@ class SlotLifecycle {
   // slot may not grow now or nothing is eligible. FinishPreparations
   // drains it after the current job's fence, before anything else changes
   // the state.
-  std::expected<bool, std::string> PrepareThrough(std::uint32_t slot, std::uint32_t positions,
+  std::expected<bool, std::string> PrepareThrough(std::uint32_t index, std::uint32_t positions,
                                                   std::uint32_t read_align = 0,
                                                   std::size_t stage = 0);
   // After the current job's fence: every slot's every stage's preparation
@@ -322,10 +323,10 @@ class SlotLifecycle {
   // A turn checkpoint's pages: every used page later positions may write
   // (CheckpointPages over each stage's CheckpointWrites). Refused unless
   // the slot is active, usable and settled (no verify pending or owed).
-  std::expected<std::vector<Range>, std::string> CheckpointRanges(std::uint32_t slot,
+  std::expected<std::vector<Range>, std::string> CheckpointRanges(std::uint32_t index,
                                                                   std::uint32_t positions) const;
   std::expected<std::vector<Range>, std::string> MutableCheckpointRanges(
-      std::uint32_t slot, std::uint32_t positions) const;
+      std::uint32_t index, std::uint32_t positions) const;
   // A restored footprint: whole extents of the stages' layouts in
   // (stage, offset) order, covering what `positions` positions read, empty
   // at none.
@@ -337,21 +338,21 @@ class SlotLifecycle {
   // refusal leaves it as it was, invalidating nothing), Copy each page in
   // (CopyState to the device), then Complete (refused until every page the
   // checkpoint holds was copied in, in order).
-  Status PrepareRestore(std::uint32_t slot, std::uint32_t positions,
+  Status PrepareRestore(std::uint32_t index, std::uint32_t positions,
                         std::span<const Range> footprint, std::string_view source_layout,
                         bool full_footprint = false, bool mutable_ranges = false);
-  Status CompleteRestore(std::uint32_t slot, std::uint32_t positions);
+  Status CompleteRestore(std::uint32_t index, std::uint32_t positions);
   // Packed copies between the slot's state and pinned host memory: to the
   // host outside a restore, to the device only within one; refused while a
   // verify awaits its Accept or owes a restore or commit. A failed copy
   // to the device quarantines the slot; one of unproven completion faults
   // the cohort (the caller keeps `pinned` then).
-  Status CopyState(std::uint32_t slot, void* pinned, std::span<const Range> ranges, bool to_host,
+  Status CopyState(std::uint32_t index, void* pinned, std::span<const Range> ranges, bool to_host,
                    CopyRetirement* retirement = nullptr,
                    const std::function<void()>& meanwhile = {});
   // A kept conversation (D-105) into an empty, idle slot: its layout ID
   // and footprint checked; spilled until Restore reads it.
-  Status Adopt(std::uint32_t slot, std::uint32_t positions, std::span<const Range> footprint,
+  Status Adopt(std::uint32_t index, std::uint32_t positions, std::span<const Range> footprint,
                std::string_view source_layout);
   // Every weight and state extent still pinned at its registered place
   // (D-090); refused, every plan dropped, if one moved.
@@ -372,7 +373,7 @@ class SlotLifecycle {
   std::expected<SlotMask, std::string> RecoverInPlace(
       const std::function<void(std::uint32_t slot)>& before_discard = {});
   // An incremental spill's split of a stage's extents.
-  void SplitForSpill(std::uint32_t slot, std::size_t stage, std::vector<catalog::ExtentId>& written,
+  void SplitForSpill(std::uint32_t index, std::size_t s, std::vector<catalog::ExtentId>& written,
                      std::vector<catalog::ExtentId>& unchanged) const;
 
   // ------------------------------------------------- what steps tell it
@@ -380,16 +381,16 @@ class SlotLifecycle {
   // Before a slot's work: bound, provisioned, resident, active (several
   // only under the held request), every stage usable, no checkpoint
   // restore between its Prepare and Complete.
-  Status CheckActive(std::uint32_t slot) const;
+  Status CheckActive(std::uint32_t index) const;
   // Before posting a job that may write the slot's state from `position`
   // on (every stage), or a copy that writes `ranges`. Refused for a
   // spilled (or adopted, unread) slot, which no job may write.
-  Status RecordWrite(std::uint32_t slot, std::uint32_t position);
-  Status RecordWrite(std::uint32_t slot, std::span<const Range> ranges);
+  Status RecordWrite(std::uint32_t index, std::uint32_t position);
+  Status RecordWrite(std::uint32_t index, std::span<const Range> ranges);
   // After a step's completed positions retired. Refused mid-restore or
   // while spilled.
-  Status CheckPositions(std::uint32_t slot, std::uint32_t positions) const;
-  Status SetPositions(std::uint32_t slot, std::uint32_t positions);
+  Status CheckPositions(std::uint32_t index, std::uint32_t positions) const;
+  Status SetPositions(std::uint32_t index, std::uint32_t positions);
   // Validate every cursor before publishing any owner.
   Status SetPositions(std::span<const std::pair<std::uint32_t, std::uint32_t>> positions);
   // A reader (an assistant drafting from the target's KV) holds a slot's
@@ -398,11 +399,11 @@ class SlotLifecycle {
   // it; its other stages may grow (the reader's own). Refused until a
   // verify is accepted and what it owes has run (the state is not yet the
   // kept rows').
-  std::expected<StateBorrow, std::string> Borrow(std::uint32_t slot, std::size_t stage = 0);
+  std::expected<StateBorrow, std::string> Borrow(std::uint32_t index, std::size_t stage = 0);
 
-  std::expected<StateBorrow, std::string> BorrowAfterOwed(std::uint32_t slot, std::size_t reader,
+  std::expected<StateBorrow, std::string> BorrowAfterOwed(std::uint32_t index, std::size_t reader,
                                                           std::uint32_t past, std::uint32_t rows);
-  Status CheckBorrowPermit(const StateBorrowPermit& permit, std::uint32_t slot, std::size_t reader,
+  Status CheckBorrowPermit(const StateBorrowPermit& permit, std::uint32_t index, std::size_t reader,
                            std::uint32_t past, std::uint32_t rows) const;
 
   // ------------------------------------------------------------ a verify
@@ -417,32 +418,32 @@ class SlotLifecycle {
   // next job's own work (or now, by Settle); the positions advance by
   // `keep`. Refused, with nothing changed, unless every verifying stage is
   // usable and awaits a verify of the same rows.
-  Status Accept(std::uint32_t slot, std::uint32_t keep);
+  Status Accept(std::uint32_t index, std::uint32_t keep);
   // The verify undone whole in every stage (nothing kept, nothing
   // committed), now, as a job of its own; the positions stay.
-  Status DiscardVerify(std::uint32_t slot);
+  Status DiscardVerify(std::uint32_t index);
   // What an accepted verify owes (its restores, then its commits), now, as
   // a job of its own over the execution closure. A failure checks the job
   // (CheckFailedJob); a stage it quarantined faults the cohort (the shared
   // stream's work is unproven).
-  Status Settle(std::uint32_t slot);
-  Status FlushOwed(std::span<const std::uint32_t> slots, std::string_view boundary);
+  Status Settle(std::uint32_t index);
+  Status FlushOwed(std::span<const std::uint32_t> indices, std::string_view boundary);
   // Common boundary for RunStep and standalone Settle. A PlanStep remains
   // alive across prepare/queue/retirement; private control staging cannot
   // be reused until CompleteOwed. All stages' numeric work precedes controls.
-  Status PrepareOwed(std::uint32_t slot);
+  Status PrepareOwed(std::uint32_t index);
   struct OwedQueued {
     LiveState::Queued result;
     bool wrote = false;
   };
-  OwedQueued QueueOwed(std::uint32_t slot, providers::NativeStream stream);
-  Status CompleteOwed(std::uint32_t slot, bool success,
+  OwedQueued QueueOwed(std::uint32_t index, providers::NativeStream stream);
+  Status CompleteOwed(std::uint32_t index, bool success,
                       CopyRetirement retirement = CopyRetirement::kProven);
   // Prevalidate every completed consumer/owner before publishing any mirror.
-  Status CompleteOwed(std::span<const std::uint32_t> slots, bool success,
+  Status CompleteOwed(std::span<const std::uint32_t> indices, bool success,
                       CopyRetirement retirement = CopyRetirement::kProven);
   // Quarantine exactly these admitted owners after partial/invalid publication.
-  void QuarantineOwners(std::span<const std::uint32_t> slots);
+  void QuarantineOwners(std::span<const std::uint32_t> indices);
   // Every slot quarantined until RecoverInPlace.
   void Fault();
   // After a failed job: request_cohort.h's CheckFailedJob.
@@ -486,28 +487,28 @@ class SlotLifecycle {
   std::expected<Slot*, std::string> Find(std::uint32_t slot);
   std::expected<const Slot*, std::string> Find(std::uint32_t slot) const;
   std::vector<LiveState*> AllStates();
-  std::vector<LiveState*> StatesOf(Slot& slot);
+  static std::vector<LiveState*> StatesOf(Slot& slot);
   // The execution closure and every extent of `slot`'s stages, protected
   // while one stage grows beside another's fresh extents.
   Status KeepFor(const Slot& slot, catalog::Closure& keep);
-  void Quarantine(Slot& slot);
-  Status ResetSlot(Slot& slot);
+  static void Quarantine(Slot& slot);
+  static Status ResetSlot(Slot& slot);
   std::unexpected<std::string> Refuse(std::string_view what) const;
   bool Usable(const Slot& slot) const;
-  bool Borrowed(const Slot& slot) const;
+  static bool Borrowed(const Slot& slot);
   // The stages a step on `stage` grows (every one for the target's).
   std::vector<std::size_t> GrownBy(std::size_t stage) const;
-  std::expected<StateBorrow, std::string> ReserveOrderedBorrow(std::uint32_t slot,
+  std::expected<StateBorrow, std::string> ReserveOrderedBorrow(std::uint32_t index,
                                                                std::size_t reader,
                                                                std::uint32_t past,
                                                                std::uint32_t rows);
-  void Return(std::uint32_t slot, std::size_t stage, std::uint64_t epoch,
+  void Return(std::uint32_t index, std::size_t stage, std::uint64_t epoch,
               std::optional<std::size_t> ordered_reader);
   // No stage's verify awaits its Accept or owes a restore or commit.
-  bool Settled(const Slot& slot) const;
+  static bool Settled(const Slot& slot);
   // CheckActive, or within a checkpoint restore (its copies in and its
   // completion).
-  Status Ready(std::uint32_t slot, bool within_restore) const;
+  Status Ready(std::uint32_t index, bool within_restore) const;
   // CheckResidency through a Call, once the slots are bound and healthy
   // (LLMP_INVARIANT_PASS runs it).
   std::expected<void, std::string> ResidencyPass(std::optional<std::uint32_t> just_spilled) const;

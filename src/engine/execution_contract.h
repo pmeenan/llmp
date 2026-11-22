@@ -50,6 +50,9 @@ class ExecutionMetadataAllowance {
       std::uint64_t budget, std::uint64_t available, std::uint64_t margin);
   ExecutionMetadataAllowance(const ExecutionMetadataAllowance&) = delete;
   ExecutionMetadataAllowance& operator=(const ExecutionMetadataAllowance&) = delete;
+  ExecutionMetadataAllowance(ExecutionMetadataAllowance&&) = delete;
+  ExecutionMetadataAllowance& operator=(ExecutionMetadataAllowance&&) = delete;
+  ~ExecutionMetadataAllowance() = default;
   // Serialized catalog-owner operation. Retain the same accounting identity;
   // admit only a larger high-water capacity, never one extent per request.
   std::expected<void, std::string> Grow(catalog::Catalog& catalog, catalog::DomainId domain,

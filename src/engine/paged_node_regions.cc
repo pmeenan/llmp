@@ -121,7 +121,7 @@ Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_b
   // The host metadata a growth adds (catalog, span and source entries,
   // with the vectors' transient copies), charged as GrowMapped charges it.
   if (count > (UINT64_MAX - 4096) / 1024) return Error("workspace metadata overflows");
-  const std::uint64_t metadata = count * 1024 + 4096;
+  const std::uint64_t metadata = (count * 1024) + 4096;
   if (!TryChargeHost(metadata)) {
     // Room, as GrowMapped's metadata refusal: relief may free it.
     if (over_budget) *over_budget = true;
@@ -239,7 +239,7 @@ Status PagedNode::ReserveState(Mapped& mapped, std::string name, std::uint64_t b
   // The host metadata it adds (catalog and span entries), as GrowPageable
   // charges it.
   if (count > (UINT64_MAX - 4096) / 1024) return Error("state reservation metadata overflows");
-  const std::uint64_t metadata = count * 1024 + 4096;
+  const std::uint64_t metadata = (count * 1024) + 4096;
   if (!TryChargeHost(metadata)) return Error("state reservation metadata does not fit");
   auto result = std::make_shared<sc::RegionResult>();
   if (auto reserved = Region({.kind = sc::RegionWork::Kind::kReserve,
@@ -518,10 +518,12 @@ Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::Bac
   // Per extent: both old/new vector storage, provider and catalog descriptors,
   // span and transition handles. This charge precedes vector growth and is
   // retained with the mapping. The old metadata charge remains during copying.
-  static_assert(sizeof(catalog::ExtentView) + sizeof(Span) + 4 * sizeof(providers::BackingId) +
-                    4 * sizeof(ExtentId) <=
+  static_assert(sizeof(catalog::ExtentView) + sizeof(Span) + (4 * sizeof(providers::BackingId)) +
+                    (4 * sizeof(ExtentId)) <=
                 512);
-  static_assert(sizeof(sc::RegionResult) + sc::RegionPoolTransfer::kMetadataBytes + 4 * 64 <= 4096);
+  static_assert(sizeof(sc::RegionResult) + sc::RegionPoolTransfer::kMetadataBytes +
+                    (std::size_t{4} * 64) <=
+                4096);
   if (count > (UINT64_MAX - 4096) / 1024) return Error("owned-region metadata overflows");
   std::uint64_t catalog_storage = 0;
   if (auto read = RegionCatalog(
@@ -535,8 +537,9 @@ Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::Bac
   // Appending one extent may reallocate the whole existing catalog/span
   // vectors. Their capacity survives geometry retirement, so retain a separate
   // node-wide high-water charge, including transient old/new vector storage.
-  const std::uint64_t metadata = count * 1024 + 4096;
-  std::uint64_t retained = 0, charge = 0;
+  const std::uint64_t metadata = (count * 1024) + 4096;
+  std::uint64_t retained = 0;
+  std::uint64_t charge = 0;
   if (__builtin_add_overflow(catalog_storage, std::uint64_t{spans_.capacity()} * sizeof(Span),
                              &retained) ||
       __builtin_mul_overflow(retained, std::uint64_t{2}, &retained) ||
@@ -711,7 +714,9 @@ Status PagedNode::RetireMapped(Mapped& mapped) {
     return Error("owned mapping cannot retire with pending work or managed backing");
   // Metadata for this temporary copy is held in the mapping's growth charge,
   // or its original setup construction allowance. No payload copy is made.
-  static_assert(sizeof(sc::RegionResult) + sc::RegionPoolTransfer::kMetadataBytes + 4 * 64 <= 4096);
+  static_assert(sizeof(sc::RegionResult) + sc::RegionPoolTransfer::kMetadataBytes +
+                    (std::size_t{4} * 64) <=
+                4096);
   auto result = std::make_shared<sc::RegionResult>();
   result->backings = mapped.backings;
   result->mapped = result->backings.size();
@@ -724,7 +729,9 @@ Status PagedNode::RetireMapped(Mapped& mapped) {
         for (auto extent : mapped.extents) {
           const auto ticket = catalog_.BeginRetirePinned(extent);
           if (!ticket) {
-            for (auto prior : tickets) (void)catalog_.CancelEvict(prior);
+            for (auto prior : tickets) {
+              [[maybe_unused]] const auto cancelled = catalog_.CancelEvict(prior);
+            }
             tickets.clear();
             return Error("owned mapping retirement ticket");
           }
@@ -747,7 +754,9 @@ Status PagedNode::RetireMapped(Mapped& mapped) {
   if (!retired) {
     auto restored = RegionCatalog(
         [&]() -> Status {
-          for (auto ticket : tickets) (void)catalog_.CancelEvict(ticket);
+          for (auto ticket : tickets) {
+            [[maybe_unused]] const auto cancelled = catalog_.CancelEvict(ticket);
+          }
           if (result->pool_transfer) result->pool_transfer->Settle();
           return {};
         },

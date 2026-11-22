@@ -218,7 +218,8 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
   data->entries.resize(count);
   data->views.resize(composer.stages());
   ProgramEnvelope maximum;
-  std::uint64_t main_pool = 0, inputs = 0;
+  std::uint64_t main_pool = 0;
+  std::uint64_t inputs = 0;
   bool private_route = false;
   for (std::size_t i = 0; i < count; ++i) {
     if (data->inventory.fallback(i)) continue;
@@ -245,7 +246,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
           build_seconds = support::Seconds(std::chrono::steady_clock::now() - t0);
           measured = std::move(*built);
           built_for_shared = true;
-        } else if (!built && built.error().find("activation") == std::string::npos) {
+        } else if (!built && !built.error().contains("activation")) {
           return fail(kn::ResourceError::kBounds, built.error());
         }
       }
@@ -447,10 +448,10 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     auto& bound = *entry.plan.planned->program;
     if (!bound.UsesResources(view))
       return fail(kn::ResourceError::kOwnership, "private program lost its actual producer view");
-    auto linked = runner.programs_.BindPrepared(*entry.plan.planned, *view.launch(),
-                                                [&](const kn::StepProgram& actual_program) {
-                                                  return runner.CheckPorts(shape, actual_program);
-                                                });
+    auto linked = runner.programs_.BindPrepared(
+        *entry.plan.planned, *view.launch(), [&](const kn::StepProgram& actual_program) {
+          return ModelRunner::CheckPorts(shape, actual_program);
+        });
     if (!linked) return fail(kn::ResourceError::kBounds, linked.error());
     runner.coverage_.tensors += linked->tensors;
     bound.ConstructionPaid();

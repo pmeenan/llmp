@@ -171,8 +171,8 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     const pl::Segment& s = shape.segments[i];
     if (s.origin_phase &&
         (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || shape.row_invariant ||
-         !((*s.origin_phase == planner::Phase::kDecode && s.rows == 1) ||
-           (*s.origin_phase == planner::Phase::kVerify && s.outputs == s.rows && s.want_head))))
+         ((*s.origin_phase != planner::Phase::kDecode || s.rows != 1) &&
+          (*s.origin_phase != planner::Phase::kVerify || s.outputs != s.rows || !s.want_head))))
       return Error("mixed causal origin requires an ordinary target decode or verify segment");
     any_origin = any_origin || s.origin_phase.has_value();
     any_primary = any_primary || !s.origin_phase.has_value();
@@ -211,9 +211,9 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
       return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
     }
     if (s.sampled && (!s.greedy || s.origin_phase || shape.stage != 0 ||
-                      !((shape.phase == pl::Phase::kDecode && s.outputs == 1 && s.rows == 1) ||
-                        ((shape.phase == pl::Phase::kScore || shape.phase == pl::Phase::kVerify) &&
-                         s.outputs == s.rows)))) {
+                      ((shape.phase != pl::Phase::kDecode || s.outputs != 1 || s.rows != 1) &&
+                       ((shape.phase != pl::Phase::kScore && shape.phase != pl::Phase::kVerify) ||
+                        s.outputs != s.rows)))) {
       return Error(std::format(
           "slot {}'s sampled rows are a target's plain decode row, scored prompt rows or verify "
           "rows",
@@ -391,7 +391,9 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
       }
       if (pitch < array.readable.value()) return std::nullopt;
       for (std::uint32_t e = 0; e < array.count; ++e) {
-        std::uint64_t offset = 0, expected = 0, actual = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t expected = 0;
+        std::uint64_t actual = 0;
         if (__builtin_mul_overflow(std::uint64_t{e}, pitch, &offset) ||
             __builtin_add_overflow(base, offset, &expected) ||
             __builtin_add_overflow(weights.group_address(array.first_group + e),
@@ -399,7 +401,8 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
             actual != expected)
           return std::nullopt;
       }
-      std::uint64_t bytes = 0, end = 0;
+      std::uint64_t bytes = 0;
+      std::uint64_t end = 0;
       if (__builtin_mul_overflow(std::uint64_t{array.count - 1}, pitch, &bytes) ||
           __builtin_add_overflow(bytes, array.readable.value(), &bytes) ||
           __builtin_add_overflow(base, bytes, &end))
@@ -488,8 +491,13 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
     for (const CommitPlace& place : commit_places_[stage]) {
       const CommitBuffer& buffer = place.buffer;
       if (buffer.layer != layer || buffer.component != component || buffer.what != what) continue;
-      std::uint64_t owner_stride = 0, offset = 0, address = 0, rows = config_.max_verify_rows;
-      std::uint64_t bytes = 0, end = 0, mapped_end = 0;
+      std::uint64_t owner_stride = 0;
+      std::uint64_t offset = 0;
+      std::uint64_t address = 0;
+      std::uint64_t rows = config_.max_verify_rows;
+      std::uint64_t bytes = 0;
+      std::uint64_t end = 0;
+      std::uint64_t mapped_end = 0;
       if (buffer.row_bytes == 0 ||
           __builtin_mul_overflow(std::uint64_t{config_.max_verify_rows}, buffer.row_bytes,
                                  &owner_stride) ||
@@ -505,7 +513,9 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
           __builtin_add_overflow(commit_saves_.base, commit_saves_.bytes, &mapped_end) ||
           end > mapped_end)
         return 0;
-      std::uint64_t total_rows = 0, buffer_bytes = 0, buffer_end = 0;
+      std::uint64_t total_rows = 0;
+      std::uint64_t buffer_bytes = 0;
+      std::uint64_t buffer_end = 0;
       if (__builtin_mul_overflow(std::uint64_t{config_.max_verify_rows},
                                  std::uint64_t{slots_.slots()}, &total_rows) ||
           __builtin_mul_overflow(total_rows, buffer.row_bytes, &buffer_bytes) ||
@@ -584,11 +594,17 @@ Status ModelRunner::Setup() {
   if (auto sealed = slots_.SealExecutionIdentity(*execution_identity); !sealed) return sealed;
   stage_facts_.clear();
   stage_facts_.reserve(slots_.stages());
-  for (std::uint16_t stage = 0; stage < slots_.stages(); ++stage) {
-    stage_facts_.push_back(source_->StageFacts(stage));
+  for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
+    stage_facts_.push_back(source_->StageFacts(static_cast<std::uint16_t>(stage)));
   }
-  std::uint64_t activations = 0, pool = 0, lanes = 0, inputs = 0, outputs = 0, head_row = 0;
-  bool greedy_heads = false, heads_retained = true;
+  std::uint64_t activations = 0;
+  std::uint64_t pool = 0;
+  std::uint64_t lanes = 0;
+  std::uint64_t inputs = 0;
+  std::uint64_t outputs = 0;
+  std::uint64_t head_row = 0;
+  bool greedy_heads = false;
+  bool heads_retained = true;
   std::vector<std::uint64_t> carry(slots_.stages(), 0);
   for (const pl::StepShape& shape : config_.setup_shapes) {
     if (auto checked = CheckShape(shape); !checked) {
@@ -653,11 +669,11 @@ Status ModelRunner::Setup() {
   retains_head_rows_ = greedy_heads && heads_retained;
   if (retains_head_rows_) outputs = std::max(outputs, head_row);
   std::uint64_t commit_inputs = 0;
-  for (std::uint16_t stage = 0; stage < commit_places_.size(); ++stage) {
+  for (std::size_t stage = 0; stage < commit_places_.size(); ++stage) {
     if (commit_places_[stage].empty()) continue;
     for (std::uint32_t keep = 1; keep <= config_.max_verify_rows; ++keep) {
       pl::StepShape shape{
-          .stage = stage,
+          .stage = static_cast<std::uint16_t>(stage),
           .phase = pl::Phase::kCommit,
           .segments = {{.rows = keep, .read_cells = slots_.context(stage), .want_head = false}}};
       auto p = source_->Build(shape, AddressesFor(shape, true, activations));
@@ -682,13 +698,13 @@ Status ModelRunner::Setup() {
   }
   // A quarter's margin over the widest measured, as every family's.
   activations_needed_ =
-      Round(std::max<std::uint64_t>(activations + activations / 4, 1), kPagedExtent);
+      Round(std::max<std::uint64_t>(activations + (activations / 4), 1), kPagedExtent);
   // The launch's lanes, each sized from the widest lane scratch measured
   // with the same quarter's margin (D-102: the real need, not a constant).
   lane_scratch_ = 0;
   launch_pool_reserve_ = 0;
   if (config_.size_lanes) {
-    lane_scratch_ = Round(lanes + lanes / 4, 256);
+    lane_scratch_ = Round(lanes + (lanes / 4), 256);
     auto reserve = config_.size_lanes(lane_scratch_);
     if (!reserve) return Error(std::format("sizing the launch's lanes: {}", reserve.error()));
     launch_pool_reserve_ = *reserve;
@@ -699,9 +715,9 @@ Status ModelRunner::Setup() {
   // the pool: the launch takes it from the pool's end whatever they measure.
   pool_needed_ = pool == 0 && launch_pool_reserve_ == 0
                      ? 0
-                     : Round(pool + pool / 4 + launch_pool_reserve_, kPagedExtent);
-  inputs_staging_bytes_ = Round(std::max<std::uint64_t>(inputs + inputs / 4, 256), 256);
-  outputs_staging_bytes_ = Round(std::max<std::uint64_t>(outputs + outputs / 4, 256), 256);
+                     : Round(pool + (pool / 4) + launch_pool_reserve_, kPagedExtent);
+  inputs_staging_bytes_ = Round(std::max<std::uint64_t>(inputs + (inputs / 4), 256), 256);
+  outputs_staging_bytes_ = Round(std::max<std::uint64_t>(outputs + (outputs / 4), 256), 256);
   host_input_bytes_ =
       Round(inputs_staging_bytes_ + outputs_staging_bytes_ + RoutedPinnedBytes(), kPagedExtent);
   auto in = memory_.Pinned(inputs_staging_bytes_);
@@ -1075,8 +1091,8 @@ Status ModelRunner::SetupCommits() {
   prepared_commits_.resize(std::size_t{slots_.slots()} * slots_.stages());
   if (config_.max_verify_rows == 0) return {};
   std::uint64_t bytes = 0;
-  for (std::uint16_t stage = 0; stage < slots_.stages(); ++stage) {
-    const auto facts = source_->StageFacts(stage);
+  for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
+    const auto facts = source_->StageFacts(static_cast<std::uint16_t>(stage));
     auto buffers =
         facts.commit_buffers
             ? facts.commit_buffers(config_.max_verify_rows)
@@ -1159,7 +1175,8 @@ Status ModelRunner::SetupRowTables() {
     const auto first =
         artifact::ChunkRangeOf(artifact.layout(), {.group = resource.group, .chunk = 0});
     if (!first) return Error("a row table's file range");
-    std::uint64_t offset = 0, end = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t end = 0;
     if (__builtin_add_overflow(first->file_offset.value(), resource.offset.value(), &offset) ||
         __builtin_add_overflow(first->file_offset.value(),
                                artifact.groups()[resource.group].stored.value(), &end))
@@ -1209,7 +1226,8 @@ Status ModelRunner::SetupRowTables() {
     }
     row_tables_.push_back(std::move(table));
     auto& held = *row_tables_.back();  // stable through partial setup and release
-    std::uint64_t slot_bytes = 0, source_bytes = 0;
+    std::uint64_t slot_bytes = 0;
+    std::uint64_t source_bytes = 0;
     if (__builtin_mul_overflow(held.capacity, row_bytes, &slot_bytes) ||
         __builtin_mul_overflow(held.capacity, std::uint64_t{sizeof(std::uint64_t)},
                                &source_bytes) ||
@@ -1337,6 +1355,7 @@ Status ModelRunner::Bind() {
   const auto own = memory_.extents();
   shared.insert(shared.end(), own.begin(), own.end());
   std::vector<const PagedWeights*> weights;
+  weights.reserve(config_.weights.size());
   for (const StageWeights& w : config_.weights) weights.push_back(w.weights.get());
   if (auto r = slots_.Bind(std::move(shared), std::move(weights)); !r) return r;
   bound_ = true;
@@ -1428,7 +1447,7 @@ Status ModelRunner::Release() {
       table->prefetch_ahead.Cancel();
       table->prefetch_ready = false;
       if (table->storage && table->storage->in_flight() != 0) {
-        (void)table->prefetch_ahead.Wait(config_.row_read_stall);
+        [[maybe_unused]] const auto waited = table->prefetch_ahead.Wait(config_.row_read_stall);
       }
     }
     (void)SettleRowReads(*table);
@@ -1513,6 +1532,7 @@ void ModelRunner::Keep(const pl::StepShape& shape, std::unique_ptr<kn::StepProgr
   auto table = program->RebindTable(AddressesFor(shape, false));
   if (!table) return;
   std::vector<std::uint8_t> slots;
+  slots.reserve(shape.segments.size());
   for (const pl::Segment& s : shape.segments) slots.push_back(s.slot);
   auto shared = std::make_shared<SharedProgram>();
   shared->program = std::move(program);
@@ -1554,6 +1574,7 @@ ModelRunner::Plans::Entry* ModelRunner::Share(const pl::StepShape& shape) {
   auto table = shared->program->RebindTable(AddressesFor(shape, false));
   if (!table) return refuse();
   std::vector<std::uint8_t> slots;
+  slots.reserve(shape.segments.size());
   for (const pl::Segment& s : shape.segments) slots.push_back(s.slot);
   auto program =
       std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table), &share_stats_);
@@ -1583,7 +1604,7 @@ std::uint64_t ModelRunner::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
   return ReclaimPlan(caches, kind, id);
 }
 
-Status ModelRunner::CheckPorts(const pl::StepShape& shape, const kn::StepProgram& bound) const {
+Status ModelRunner::CheckPorts(const pl::StepShape& shape, const kn::StepProgram& bound) {
   // Every lowered port belongs to this token shape; typed image ports use
   // their own graph authority at the same common installation seam.
   const auto segment_ok = [&](std::uint8_t segment) {
@@ -1684,7 +1705,7 @@ std::expected<Copies, std::string> ModelRunner::OutputCopies(const kn::StepProgr
 }
 std::expected<Copies, std::string> ModelRunner::OutputCopies(const kn::StepProgram& program,
                                                              std::byte* staging,
-                                                             std::uint64_t bytes) const {
+                                                             std::uint64_t bytes) {
   Copies copies;
   copies.reserve(program.outputs().size());
   std::uint64_t at = 0;
@@ -1838,8 +1859,7 @@ std::string ModelRunner::plan_report() const {
   return kernels::FormatPlanCoverageReport(measured_plan_shapes_, setup_plan_coverage_);
 }
 
-void ModelRunner::EmitPlanReport(const Plans::Entry& entry,
-                                 const kernels::PlanRecordSink& sink) const {
+void ModelRunner::EmitPlanReport(const Plans::Entry& entry, const kernels::PlanRecordSink& sink) {
   if (!sink) return;
   // Serialize only on request, streaming the paid typed inventory without
   // allocating a second copy of the complete report.
@@ -1911,11 +1931,13 @@ std::string ModelRunner::phase_report_json() const {
     h.seconds += e.graph_seconds();
     for (const auto& r : e.runs) h.measured_bytes += r.has_graph() ? r.measured_bytes : 0;
     std::vector<std::uint32_t> rows;
+    rows.reserve(shape.segments.size());
     for (const auto& seg : shape.segments) rows.push_back(seg.rows);
     if (std::ranges::find(h.compositions, rows) == h.compositions.end())
       h.compositions.push_back(rows);
     pl::PlanKey total = e.key;
-    std::uint64_t total_rows = 0, total_outputs = 0;
+    std::uint64_t total_rows = 0;
+    std::uint64_t total_outputs = 0;
     for (auto& seg : total.shape.segments) {
       total_rows += seg.rows;
       total_outputs += seg.outputs;

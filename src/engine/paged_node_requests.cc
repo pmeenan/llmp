@@ -27,6 +27,11 @@ Status PagedNode::Job(const catalog::Closure& closure, sc::DeviceJob job, std::s
   }
   job_active_ = true;
   struct ActiveJob {
+    explicit ActiveJob(bool& active_in) : active(active_in) {}
+    ActiveJob(const ActiveJob&) = delete;
+    ActiveJob& operator=(const ActiveJob&) = delete;
+    ActiveJob(ActiveJob&&) = delete;
+    ActiveJob& operator=(ActiveJob&&) = delete;
     bool& active;
     ~ActiveJob() { active = false; }
   } active{job_active_};
@@ -75,6 +80,12 @@ std::expected<SupplementalCapacity, std::string> PagedNode::PrepareSupplementalC
   if (!allowance || !allowance->Charge(SupplementalRun::kControlBytes))
     return std::unexpected("supplemental preparation control was not funded");
   struct Refund {
+    explicit Refund(std::shared_ptr<ExecutionMetadataAllowance> allowance_in)
+        : allowance(std::move(allowance_in)) {}
+    Refund(const Refund&) = delete;
+    Refund& operator=(const Refund&) = delete;
+    Refund(Refund&&) = delete;
+    Refund& operator=(Refund&&) = delete;
     std::shared_ptr<ExecutionMetadataAllowance> allowance;
     ~Refund() { allowance->Release(SupplementalRun::kControlBytes); }
   } refund{allowance};
@@ -115,6 +126,12 @@ Status PagedNode::SupplementalJob(const catalog::Closure& selected, sc::DeviceJo
                 : !allowance->Charge(control_bytes)))
     return Error("supplemental metadata control was not funded or its label is too long");
   struct ControlCharge {
+    ControlCharge(std::shared_ptr<ExecutionMetadataAllowance> allowance_in, bool charged_in)
+        : allowance(std::move(allowance_in)), charged(charged_in) {}
+    ControlCharge(const ControlCharge&) = delete;
+    ControlCharge& operator=(const ControlCharge&) = delete;
+    ControlCharge(ControlCharge&&) = delete;
+    ControlCharge& operator=(ControlCharge&&) = delete;
     std::shared_ptr<ExecutionMetadataAllowance> allowance;
     bool charged;
     ~ControlCharge() {
@@ -123,6 +140,11 @@ Status PagedNode::SupplementalJob(const catalog::Closure& selected, sc::DeviceJo
   } control_charge{allowance, !capacity};
   job_active_ = true;
   struct ActiveJob {
+    explicit ActiveJob(bool& flag_in) : flag(flag_in) {}
+    ActiveJob(const ActiveJob&) = delete;
+    ActiveJob& operator=(const ActiveJob&) = delete;
+    ActiveJob(ActiveJob&&) = delete;
+    ActiveJob& operator=(ActiveJob&&) = delete;
     bool& flag;
     ~ActiveJob() { flag = false; }
   } active{job_active_};
@@ -431,20 +453,22 @@ std::expected<RequestExtension, std::string> PagedNode::PrepareRequestExtension(
   }
   constexpr std::uint64_t kAllocationMetadata = 64;
   using Entry = decltype(additions.extents)::value_type;
-  std::uint64_t control = 0, installed = 0, count = 0;
+  std::uint64_t control = 0;
+  std::uint64_t installed = 0;
+  std::uint64_t count = 0;
   constexpr std::uint64_t kDomainNode = sizeof(decltype(additions.bytes_by_domain)::value_type) +
-                                        3 * sizeof(void*) + kAllocationMetadata;
-  constexpr auto kPerExtent = sizeof(Entry) + 2 * sizeof(catalog::ExtentId);
+                                        (3 * sizeof(void*)) + kAllocationMetadata;
+  constexpr auto kPerExtent = sizeof(Entry) + (2 * sizeof(catalog::ExtentId));
   if (__builtin_mul_overflow(std::uint64_t{additions.extents.size()}, std::uint64_t{sizeof(Entry)},
                              &control) ||
       __builtin_add_overflow(control,
                              std::uint64_t{sizeof(RequestExtension::Data)} +
-                                 2 * kAllocationMetadata + RequestExtension::Data::kControlBytes,
+                                 (2 * kAllocationMetadata) + RequestExtension::Data::kControlBytes,
                              &control) ||
       __builtin_add_overflow(std::uint64_t{open.closure.extents.size()},
                              std::uint64_t{additions.extents.size()}, &count) ||
       __builtin_mul_overflow(count, std::uint64_t{kPerExtent}, &installed) ||
-      __builtin_add_overflow(installed, kDomainNode + 3 * kAllocationMetadata, &installed) ||
+      __builtin_add_overflow(installed, kDomainNode + (3 * kAllocationMetadata), &installed) ||
       control > PTRDIFF_MAX || installed > PTRDIFF_MAX)
     return Error("prepared request extension metadata overflows");
   const auto old_bytes = open.closure.bytes_by_domain.empty()
@@ -622,7 +646,8 @@ Status PagedNode::TryRefreshRequest(std::uint32_t stream, const catalog::Closure
         extension.generation != lifetime_generation_ || extension.request != open.request ||
         extension.lease != open.channel.lease)
       return Error("request replacement lost its authenticated private extension");
-    std::uint64_t missing = 0, added_bytes = 0;
+    std::uint64_t missing = 0;
+    std::uint64_t added_bytes = 0;
     auto checked = CallMetadata(
         [&]() -> Status {
           if (auto valid = CheckReplacementClosure(catalog_, domain_, requested); !valid)
@@ -652,9 +677,11 @@ Status PagedNode::TryRefreshRequest(std::uint32_t stream, const catalog::Closure
     if (missing != 0) {
       constexpr std::uint64_t kAllocatorMetadata = 64;
       constexpr std::uint64_t kDomainNode =
-          sizeof(decltype(requested.bytes_by_domain)::value_type) + 3 * sizeof(void*) +
+          sizeof(decltype(requested.bytes_by_domain)::value_type) + (3 * sizeof(void*)) +
           kAllocatorMetadata;
-      std::uint64_t count = 0, bytes = 0, total = 0;
+      std::uint64_t count = 0;
+      std::uint64_t bytes = 0;
+      std::uint64_t total = 0;
       const auto permanent = requested.bytes_by_domain.empty()
                                  ? std::uint64_t{0}
                                  : requested.bytes_by_domain.begin()->second.value();
@@ -690,10 +717,11 @@ Status PagedNode::TryRefreshRequest(std::uint32_t stream, const catalog::Closure
   // Old capacities remain paid until the successful replacement destroys them.
   constexpr std::uint64_t kAllocationMetadata = 64;
   constexpr std::uint64_t kPerExtent =
-      sizeof(decltype(closure.extents)::value_type) + 2 * sizeof(catalog::ExtentId);
+      sizeof(decltype(closure.extents)::value_type) + (2 * sizeof(catalog::ExtentId));
   constexpr std::uint64_t kDomainNode = sizeof(decltype(closure.bytes_by_domain)::value_type) +
-                                        3 * sizeof(void*) + kAllocationMetadata;
-  std::uint64_t bytes = 0, domains = 0;
+                                        (3 * sizeof(void*)) + kAllocationMetadata;
+  std::uint64_t bytes = 0;
+  std::uint64_t domains = 0;
   if (__builtin_mul_overflow(std::uint64_t{closure.extents.size()}, kPerExtent, &bytes) ||
       __builtin_mul_overflow(std::uint64_t{closure.bytes_by_domain.size()}, kDomainNode,
                              &domains) ||

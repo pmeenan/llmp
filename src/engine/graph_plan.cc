@@ -35,6 +35,8 @@ struct ReportPayment {
         funder(std::move(other.funder)),
         bytes(std::exchange(other.bytes, 0)) {}
   ReportPayment(const ReportPayment&) = delete;
+  ReportPayment& operator=(const ReportPayment&) = delete;
+  ReportPayment& operator=(ReportPayment&&) = delete;
   ~ReportPayment() { Release(); }
   void Release() {
     if (owner)
@@ -57,6 +59,10 @@ class ReportedProgram final : public kernels::ForwardingStepProgram {
         payment_(std::move(payment)),
         inventory_(std::move(inventory)),
         coverage_(coverage) {}
+  ReportedProgram(const ReportedProgram&) = delete;
+  ReportedProgram& operator=(const ReportedProgram&) = delete;
+  ReportedProgram(ReportedProgram&&) = delete;
+  ReportedProgram& operator=(ReportedProgram&&) = delete;
   ~ReportedProgram() override { ResetProgram(); }
   void ConstructionPaid() override {
     if (construction_transferred_) return;
@@ -66,7 +72,8 @@ class ReportedProgram final : public kernels::ForwardingStepProgram {
   }
   std::uint64_t host_bytes() const override {
     return kernels::ForwardingStepProgram::host_bytes() + sizeof(*this) +
-           inventory_.storage_bytes() + kRetainedReportAllocations * kReportAllocationMetadataBytes;
+           inventory_.storage_bytes() +
+           (kRetainedReportAllocations * kReportAllocationMetadataBytes);
   }
   void StreamPlanReport(const kernels::PlanReportSink& sink) const override {
     if (!sink) return;
@@ -312,7 +319,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> LowerComponent
   if (__builtin_add_overflow(
           *inventory_bytes,
           static_cast<std::uint64_t>(sizeof(ReportedProgram) +
-                                     kRetainedReportAllocations * kReportAllocationMetadataBytes),
+                                     (kRetainedReportAllocations * kReportAllocationMetadataBytes)),
           &payment_bytes))
     return std::unexpected("the plan report inventory payment overflows");
   if ((*lowered)->host_bytes() > std::numeric_limits<std::uint64_t>::max() - payment_bytes)
@@ -399,7 +406,7 @@ std::expected<planner::StepPlan, std::string> PlanComponentProgram(
 std::expected<std::unique_ptr<kernels::StepProgram>, std::string> BuildComponentProgram(
     const GraphBuildIO& io, const kernels::StepBackend& backend, const planner::Policy& policy,
     const kernels::Addresses& addresses, planner::PlanOptions options,
-    std::optional<kernels::TokenLowerInput> token, const kernels::ProgramValidator& validate,
+    const std::optional<kernels::TokenLowerInput>& token, const kernels::ProgramValidator& validate,
     std::shared_ptr<const kernels::BackendOwner> report_owner,
     const kernels::ExecutionResources* resources) {
   if (!backend.lower) return std::unexpected("a component graph needs a backend lowerer");

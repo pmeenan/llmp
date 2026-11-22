@@ -50,8 +50,8 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
       }
       if (held.valid()) {
         if (!catalog_.ReleasePinned(held) || !catalog_.RemoveExtent(held)) {
-          (void)catalog_.ReleasePinned(*extent);
-          (void)catalog_.RemoveExtent(*extent);
+          [[maybe_unused]] const auto released = catalog_.ReleasePinned(*extent);
+          [[maybe_unused]] const auto removed = catalog_.RemoveExtent(*extent);
           return Error(std::format("forgetting the {}' charge", what));
         }
       }
@@ -182,7 +182,10 @@ std::expected<std::shared_ptr<ExecutionMetadataAllowance>, std::string> PagedNod
     // A completed admission is authoritative even when the call reports
     // otherwise (its catalog change was made).
     if (done && *done) return std::move(*done);
-    refused = done ? done->error() : (posted ? refused : posted.error());
+    refused = [&]() -> std::string {
+      if (done) return done->error();
+      return posted ? refused : posted.error();
+    }();
     if (!done || shortfall == 0 || job_active_ ||
         AskReclaim(MetadataAsk(shortfall), ReclaimFor::kPlan) == 0)
       break;
@@ -335,6 +338,7 @@ Status PagedNode::Load(std::vector<ExtentId> extents, std::string what,
       !described) {
     return described;
   }
+  if (!closure) return Error("a load's closure");
   Done done;
   const std::uint64_t requests = counting_->requests.load(std::memory_order_relaxed);
   const std::uint64_t pieces = counting_->pieces.load(std::memory_order_relaxed);

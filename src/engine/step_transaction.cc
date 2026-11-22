@@ -232,8 +232,10 @@ std::expected<std::shared_ptr<StepTransaction>, StepRefusal> StepTransaction::Be
     transaction = std::shared_ptr<StepTransaction>(new StepTransaction(runner));
     transaction->charge_ = bytes;
     transaction->permits_capacity_ = request.authorization.size();
-    if (!request.authorization.empty())
+    if (!request.authorization.empty()) {
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
       transaction->permits_ = std::make_unique<StepAuthorization[]>(request.authorization.size());
+    }
   }
   transaction->permits_count_ = request.authorization.size();
   for (std::size_t i = 0; i < transaction->permits_count_; ++i) {
@@ -295,12 +297,13 @@ struct StepTransaction::Lookahead {
   // Declared first: refunded after the arrays, key capacities and inventory die.
   HostPayment storage_payment, segment_payment, parameter_payment;
   StepAhead inventory;
-  std::unique_ptr<Slot[]> slots;
+  std::unique_ptr<Slot[]> slots;  // NOLINT(modernize-avoid-c-arrays)
   std::size_t count = 0;
   pl::PlanKey key, prior;
-  void Abandon() {
-    for (std::size_t i = 0; i < count; ++i)
-      if (slots[i].future) slots[i].future->Abandon();
+  void Abandon() const {
+    for (std::size_t i = 0; i < count; ++i) {
+      if (auto& future = slots[i].future; future) future->Abandon();
+    }
   }
 };
 
@@ -405,7 +408,7 @@ std::expected<void, StepRefusal> StepTransaction::DeriveSideRows(
     }
     if (runner_.source_->SideRowsAreCallers(shape.stage))
       return Refused("this stage's side rows are the caller's (SegmentWork::side)");
-    const std::uint64_t token_first = std::uint64_t{segment.past};
+    const auto token_first = std::uint64_t{segment.past};
     if (token_first > work.history.size() || segment.rows > work.history.size() - token_first ||
         work.tokens.size() != segment.rows ||
         !std::ranges::equal(
@@ -417,9 +420,9 @@ std::expected<void, StepRefusal> StepTransaction::DeriveSideRows(
             [](std::int32_t token, std::int32_t held) { return token == held || held < -1; }))
       return Refused("side rows require the owner's complete matching token history");
     for (std::uint32_t row = 0; row < segment.rows; ++row) {
-      auto derived = runner_.source_->SideRows(shape.stage, input.component, work.history,
-                                               static_cast<std::uint32_t>(token_first + row),
-                                               std::span(ids).subspan(at, heads));
+      const auto derived = runner_.source_->SideRows(shape.stage, input.component, work.history,
+                                                     static_cast<std::uint32_t>(token_first + row),
+                                                     std::span(ids).subspan(at, heads));
       if (!derived) return Refused(derived.error());
       at += heads;
     }
@@ -481,10 +484,17 @@ Status StepTransaction::PrepareBatch(
     const auto& shape = data.inventory.shapes()[i];
     const auto& program = *entry.selected().planned->program;
     const auto owners = shape.segments.size();
-    std::uint64_t feature_ports = 0, carry_ports = 0, tap_ports = 0;
-    std::uint64_t proofs = 0, ranges = 0, largest_ranges = 0, side_bytes = 0, side_inputs = 0,
-                  row_plans = 0;
-    std::uint64_t retained_rows = 0, scratch_rows = 0;
+    std::uint64_t feature_ports = 0;
+    std::uint64_t carry_ports = 0;
+    std::uint64_t tap_ports = 0;
+    std::uint64_t proofs = 0;
+    std::uint64_t ranges = 0;
+    std::uint64_t largest_ranges = 0;
+    std::uint64_t side_bytes = 0;
+    std::uint64_t side_inputs = 0;
+    std::uint64_t row_plans = 0;
+    std::uint64_t retained_rows = 0;
+    std::uint64_t scratch_rows = 0;
     std::uint64_t embed_copies = 0;  // a device range's copy at most a row (EmitFeatureCopies)
     for (const auto& input : program.inputs()) {
       if (input.kind == kn::InputKind::kFeatures) ++feature_ports;
@@ -532,7 +542,8 @@ Status StepTransaction::PrepareBatch(
         largest_ranges = std::max(largest_ranges, std::uint64_t{*count});
       }
     }
-    std::uint64_t feature_copies = 0, tap_copies = 0;
+    std::uint64_t feature_copies = 0;
+    std::uint64_t tap_copies = 0;
     std::uint64_t feature_bound = 0;
     if (__builtin_mul_overflow(feature_ports, std::uint64_t{2}, &feature_bound) ||
         __builtin_mul_overflow(std::uint64_t{owners}, feature_bound, &feature_copies) ||
@@ -546,7 +557,7 @@ Status StepTransaction::PrepareBatch(
         !add(bytes, program.inputs().size(), sizeof(std::vector<std::int32_t>) + sizeof(RunCopy)) ||
         !add(bytes, program.outputs().size(), sizeof(RunCopy)) ||
         !add(bytes, feature_copies + carry_ports + tap_copies, sizeof(RunCopy)) ||
-        !add(bytes, row_plans, sizeof(Frame::RowRead) + 3 * kAllocatorMetadata) ||
+        !add(bytes, row_plans, sizeof(Frame::RowRead) + (3 * kAllocatorMetadata)) ||
         !add(bytes, side_inputs, kAllocatorMetadata) || !add(bytes, 1, side_bytes) ||
         !add(bytes, 1, retained_rows) || !add(bytes, 10, kAllocatorMetadata))
       return Error("batch frame/transaction metadata extent overflows");
@@ -598,7 +609,10 @@ Status StepTransaction::PrepareBatch(
     }
     auto transaction = std::shared_ptr<StepTransaction>(new StepTransaction(runner));
     transaction->permits_capacity_ = owners;
-    if (owners) transaction->permits_ = std::make_unique<StepAuthorization[]>(owners);
+    if (owners) {
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      transaction->permits_ = std::make_unique<StepAuthorization[]>(owners);
+    }
     transaction->prepared_ = std::make_unique<Frame>(request);
     auto& frame = *transaction->prepared_;
     frame.entry = &entry.selected();
@@ -607,9 +621,10 @@ Status StepTransaction::PrepareBatch(
     if (data.private_resources) frame.execution.SetLaunch(data.views[shape.stage].launch());
     frame.execution.SetStaging(data.pinned ? data.pinned + entry.inputs_first : nullptr,
                                entry.measured.inputs);
-    frame.output_base = data.private_resources
-                            ? (data.pinned ? data.pinned + data.output_first : nullptr)
-                            : runner.outputs_staging_;
+    frame.output_base = [&]() -> std::byte* {
+      if (!data.private_resources) return runner.outputs_staging_;
+      return data.pinned ? data.pinned + data.output_first : nullptr;
+    }();
     frame.output_bytes = data.private_resources ? data.route_first - data.output_first
                                                 : runner.outputs_staging_bytes_;
     frame.feature_capacity = static_cast<std::size_t>(feature_copies);
@@ -673,9 +688,9 @@ Status StepTransaction::PrepareBatch(
   auto& memory = data.backing->memory;
   const auto count = memory.ExtentCount();
   if (count == 0) return {};
-  std::uint64_t bytes = 3 * kAllocatorMetadata +
+  std::uint64_t bytes = (3 * kAllocatorMetadata) +
                         sizeof(decltype(data.empty.bytes_by_domain)::value_type) +
-                        3 * sizeof(void*);
+                        (3 * sizeof(void*));
   if (!add(bytes, count,
            sizeof(catalog::ExtentId) + sizeof(decltype(data.empty.extents)::value_type)))
     return Error("private batch lease source metadata overflows");
@@ -962,7 +977,8 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
                             joined_bytes, &over_budget);
   if (!owned) {
     // Its shortfall, while the step's other resources are still held.
-    std::uint64_t needed = joined_bytes, short_bytes = 0;
+    std::uint64_t needed = joined_bytes;
+    std::uint64_t short_bytes = 0;
     for (std::size_t s = 0; s < shape.segments.size(); ++s)
       if (__builtin_add_overflow(needed, segment_bytes[s], &needed)) needed = 0;
     if (const auto free = runner_.node_.FreeBytes(); over_budget && free && needed > *free)
@@ -1082,14 +1098,14 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         // A fixed tensor's cell, and a verify's whole step's rows, are
         // every segment's.
         if (in.kind != kn::InputKind::kOutputRows &&
-            !(in.kind == kn::InputKind::kHostComputed && in.host != nullptr && in.host->joined) &&
+            (in.kind != kn::InputKind::kHostComputed || in.host == nullptr || !in.host->joined) &&
             in.kind != kn::InputKind::kHadamard && joined && !in.cells.fixed && !in.cells.per_row)
           return Error("an input names no segment");
         if (in.commit_save) {
           components::InputValueSink rows(out, sizeof(std::int64_t));
           for (const pl::Segment& s : shape.segments) {
             for (std::uint32_t r = 0; r < s.rows; ++r) {
-              rows.push_back(std::int64_t{s.slot} * runner_.config_.max_verify_rows + r);
+              rows.push_back((std::int64_t{s.slot} * runner_.config_.max_verify_rows) + r);
             }
           }
           return rows.Finish();
@@ -1106,7 +1122,7 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
   };
   copies = frame.execution.Stage(program.inputs(), fill, 0);
   if (!copies) return Refused(copies.error());
-  outputs = runner_.OutputCopies(program, frame.output_base, frame.output_bytes);
+  outputs = ModelRunner::OutputCopies(program, frame.output_base, frame.output_bytes);
   if (!outputs) return Refused(outputs.error());
   // A drafter's features, copied in on the device before its run, and its
   // next features carried to its slots' carries after it.
@@ -1162,7 +1178,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
     std::uint64_t bytes = 0;
     if (__builtin_mul_overflow(std::uint64_t{shapes.size()}, std::uint64_t{sizeof(Lookahead::Slot)},
                                &bytes) ||
-        __builtin_add_overflow(bytes, std::uint64_t{sizeof(Lookahead)} + 2 * kAllocatorMetadata,
+        __builtin_add_overflow(bytes, std::uint64_t{sizeof(Lookahead)} + (2 * kAllocatorMetadata),
                                &bytes) ||
         bytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()))
       return false;
@@ -1266,8 +1282,10 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
   capture_first = capture && runs.eager_runs == 0;
   // The next shape's recording, beside this run, when it differs and is
   // already planned.
-  if (ahead.capture_ahead && slots && shapes[0] && !repeats && runner_.programs_.runs().graphs() &&
-      (runner_.config_.capture_phases & PhaseBit(shapes[0]->phase)) != 0 &&
+  if (const pl::StepShape* next_shape = (!shapes.empty() && shapes[0]) ? &*shapes[0] : nullptr;
+      ahead.capture_ahead && slots && next_shape != nullptr && !repeats &&
+      runner_.programs_.runs().graphs() &&
+      (runner_.config_.capture_phases & PhaseBit(next_shape->phase)) != 0 &&
       slots[0].cached != nullptr) {
     upcoming = slots[0].cached;
     const kn::StepProgram& next = *upcoming->planned->program;
@@ -1294,11 +1312,12 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
   if (slots && runner_.node_.threaded()) {
     for (std::size_t k = 0; k < shapes.size() && requested < ahead.build; ++k) {
       auto& slot = slots[k];
-      if (!slot.distinct || slot.cached) continue;
+      const auto& candidate_shape = shapes[k];
+      if (!slot.distinct || slot.cached || !candidate_shape) continue;
       ++requested;
       ++runner_.lookahead_.attempted;
       std::uint64_t padded = runner_.plan_floor_bytes_;
-      const std::uint64_t scale = std::max<std::uint64_t>(2, shapes[k]->segments.size() + 1);
+      const std::uint64_t scale = std::max<std::uint64_t>(2, candidate_shape->segments.size() + 1);
       if (__builtin_mul_overflow(runner_.plan_floor_bytes_, scale, &padded))
         padded = std::numeric_limits<std::uint64_t>::max();
       slot.future.emplace(runner_.node_, padded);
@@ -1309,7 +1328,9 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
           continue;
         }
       }
-      slot.build = &*lookahead_->inventory.shapes()[k];
+      const auto& inv_shape = lookahead_->inventory.shapes()[k];
+      if (!inv_shape) continue;
+      slot.build = &*inv_shape;
       funded = true;
     }
   }
@@ -1327,7 +1348,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
     if (!funded) return;
     for (std::size_t k = 0; k < lookahead_->count; ++k) {
       auto& slot = lookahead_->slots[k];
-      if (!slot.build) continue;
+      if (!slot.build || !slot.future) continue;
       const bool built =
           slot.future->Build([&]() -> std::expected<std::unique_ptr<StepPlanned>, std::string> {
             auto program =
@@ -1355,25 +1376,27 @@ std::expected<void, StepRefusal> StepTransaction::PrepareFutureState(Frame& fram
   const auto& ahead = frame.request->ahead;
   auto& report = frame.report;
   // The next shape's fresh state, prepared before the job.
-  if (ahead.prepare && !ahead.shapes().empty() && ahead.shapes()[0] &&
-      runner_.CheckShape(*ahead.shapes()[0])) {
-    for (const pl::Segment& s : ahead.shapes()[0]->segments) {
-      // Through what that step will back (Admit): its reads, common or not.
-      auto prepared =
-          runner_.slots_.PrepareThrough(s.slot, std::max(s.past + s.rows, s.read_cells),
-                                        ahead.shapes()[0]->read_align, ahead.shapes()[0]->stage);
-      if (!prepared) {
-        // A drain that cannot prove its page-ins retired quarantined a
-        // state: then the refusal is not clean.
-        const bool drained = transaction.FinishPreparations().has_value();
-        if (!drained || runner_.slots_.faulted() || !runner_.slots_.usable(s.slot))
-          return Refused(prepared.error(), false);
-        ++runner_.lookahead_.refused;
-        break;  // A clean speculative refusal cannot suppress required work.
+  if (ahead.prepare && !ahead.shapes().empty()) {
+    if (const auto& first_shape = ahead.shapes()[0];
+        first_shape && runner_.CheckShape(*first_shape)) {
+      for (const pl::Segment& s : first_shape->segments) {
+        // Through what that step will back (Admit): its reads, common or not.
+        auto prepared =
+            runner_.slots_.PrepareThrough(s.slot, std::max(s.past + s.rows, s.read_cells),
+                                          first_shape->read_align, first_shape->stage);
+        if (!prepared) {
+          // A drain that cannot prove its page-ins retired quarantined a
+          // state: then the refusal is not clean.
+          const bool drained = transaction.FinishPreparations().has_value();
+          if (!drained || runner_.slots_.faulted() || !runner_.slots_.usable(s.slot))
+            return Refused(prepared.error(), false);
+          ++runner_.lookahead_.refused;
+          break;  // A clean speculative refusal cannot suppress required work.
+        }
+        report.prepared_ahead = report.prepared_ahead || *prepared;
       }
-      report.prepared_ahead = report.prepared_ahead || *prepared;
+      runner_.lookahead_.prepared += report.prepared_ahead;
     }
-    runner_.lookahead_.prepared += report.prepared_ahead;
   }
 
   return {};
@@ -1401,6 +1424,11 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
   // A verify's saves (D-068): what it writes in each stage, by row, into
   // that stage's snapshot, queued in its job before its run.
   struct ResetSavingOnFailure {
+    explicit ResetSavingOnFailure(std::vector<Frame::Saving>& entries_in) : entries(entries_in) {}
+    ResetSavingOnFailure(const ResetSavingOnFailure&) = delete;
+    ResetSavingOnFailure& operator=(const ResetSavingOnFailure&) = delete;
+    ResetSavingOnFailure(ResetSavingOnFailure&&) = delete;
+    ResetSavingOnFailure& operator=(ResetSavingOnFailure&&) = delete;
     std::vector<Frame::Saving>& entries;
     bool committed = false;
     ~ResetSavingOnFailure() {
@@ -1480,7 +1508,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     // step's reads that stalled since must be harvested before this ring
     // takes new ones (their tokens restart at 0, as these would).
     if (!ModelRunner::SettleRowReads(table)) {
-      (void)transaction.FinishPreparations();
+      [[maybe_unused]] const auto finished = transaction.FinishPreparations();
       return Refused("row-table reads have unproven completion", false);
     }
     if (table.prefetch_ready && table.prefetch_landing != nullptr &&
@@ -1508,7 +1536,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
       if (table.read_ahead.active()) {
         table.read_ahead.Cancel();
         if (table.storage->in_flight() != 0) {
-          (void)table.read_ahead.Wait(runner_.config_.row_read_stall);
+          [[maybe_unused]] const auto waited =
+              table.read_ahead.Wait(runner_.config_.row_read_stall);
         }
       }
       if (table.prefetch_ahead.active()) {
@@ -1516,7 +1545,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
         table.prefetch_ready = false;
         table.prefetch_age = 0;
         if (table.storage->in_flight() != 0) {
-          (void)table.prefetch_ahead.Wait(runner_.config_.row_read_stall);
+          [[maybe_unused]] const auto waited =
+              table.prefetch_ahead.Wait(runner_.config_.row_read_stall);
         }
       }
       if (table.storage->in_flight() != 0) {
@@ -1527,6 +1557,11 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     return all_proven;
   };
   struct ResetReadAheadOnFailure {
+    explicit ResetReadAheadOnFailure(decltype(drain_read_aheads)& drain_in) : drain(drain_in) {}
+    ResetReadAheadOnFailure(const ResetReadAheadOnFailure&) = delete;
+    ResetReadAheadOnFailure& operator=(const ResetReadAheadOnFailure&) = delete;
+    ResetReadAheadOnFailure(ResetReadAheadOnFailure&&) = delete;
+    ResetReadAheadOnFailure& operator=(ResetReadAheadOnFailure&&) = delete;
     decltype(drain_read_aheads)& drain;
     bool committed = false;
     ~ResetReadAheadOnFailure() {
@@ -1657,9 +1692,10 @@ void StepTransaction::Queue(Frame& frame) {
               frame.prefix_partial[frame.prefix_partial_count++] = s.slot;
             failure = owed.result.error().detail;
             unknown = owed.result.error().unknown;
-            return unknown ? sc::JobResult::kUnknown
-                   : wrote ? sc::JobResult::kFailed
-                           : sc::JobResult::kNotStarted;
+            return [&]() {
+              if (unknown) return sc::JobResult::kUnknown;
+              return wrote ? sc::JobResult::kFailed : sc::JobResult::kNotStarted;
+            }();
           }
           frame.prefix_complete[frame.prefix_complete_count++] = s.slot;
         }
@@ -1670,9 +1706,11 @@ void StepTransaction::Queue(Frame& frame) {
             if (auto saved = sv.live->QueueSaves(native); !saved) {
               failure = saved.error().detail;
               unknown = saved.error().unknown;
-              return unknown                                  ? sc::JobResult::kUnknown
-                     : wrote || saves_queued || copies_queued ? sc::JobResult::kFailed
-                                                              : sc::JobResult::kNotStarted;
+              return [&]() {
+                if (unknown) return sc::JobResult::kUnknown;
+                return (wrote || saves_queued || copies_queued) ? sc::JobResult::kFailed
+                                                                : sc::JobResult::kNotStarted;
+              }();
             }
             saves_queued = true;
           }
@@ -1757,9 +1795,11 @@ void StepTransaction::Queue(Frame& frame) {
           failure = q.result.error().detail;
           unknown = q.result.error().error == kn::StepError::kUnknown;
           frame.own_program_unknown = q.program_unknown;
-          return unknown                                  ? sc::JobResult::kUnknown
-                 : wrote || saves_queued || copies_queued ? sc::JobResult::kFailed
-                                                          : sc::JobResult::kNotStarted;
+          return [&]() {
+            if (unknown) return sc::JobResult::kUnknown;
+            return (wrote || saves_queued || copies_queued) ? sc::JobResult::kFailed
+                                                            : sc::JobResult::kNotStarted;
+          }();
         }
         if (!program.routed())
           for (const auto& [to, from, bytes] : *carries) {
@@ -1837,7 +1877,8 @@ std::expected<void, StepRefusal> StepTransaction::Settle(Frame& frame) {
   if (!partial.empty()) {
     // A partial prefix has no publication proof. Its immutable pinned words
     // stay retained even if the job's later fence itself positively retired.
-    (void)runner_.slots_.CompleteOwed(partial, false, LiveState::CopyRetirement::kUnproven);
+    [[maybe_unused]] const auto completed_owed =
+        runner_.slots_.CompleteOwed(partial, false, LiveState::CopyRetirement::kUnproven);
     runner_.slots_.QuarantineOwners(partial);
   }
   if (!prefixes || !partial.empty()) {
@@ -1881,11 +1922,13 @@ std::expected<void, StepRefusal> StepTransaction::Settle(Frame& frame) {
     // A faulted cohort (the launch's fault, or one CheckFailedJob found:
     // a scheduler fault, a lost lease) quarantined every owner, written or
     // not: never clean.
-    return Refused(!failure.empty() ? failure
-                   : !posted        ? posted.error()
-                                    : "the launch faulted",
-                   !own_wrote && !unknown && prefixes.has_value() && partial.empty() &&
-                       !runner_.slots_.faulted() && preparation.has_value());
+    return Refused(
+        [&]() -> std::string {
+          if (!failure.empty()) return failure;
+          return !posted ? posted.error() : "the launch faulted";
+        }(),
+        !own_wrote && !unknown && prefixes.has_value() && partial.empty() &&
+            !runner_.slots_.faulted() && preparation.has_value());
   }
   // The verify ran: its rows await their Accept in every stage it writes or
   // that commits.
@@ -1959,9 +2002,10 @@ void StepTransaction::ReadBack(Frame& frame) {
         job.retirement == JobReport::Retirement::kUnproven ? Retirement::kUnproven : before;
     if (!posted || !failure.empty() || job.retirement != JobReport::Retirement::kRetired) {
       runner_.slots_.CheckFailedJob();
-      fail(!failure.empty() ? failure
-           : !posted        ? posted.error()
-                            : std::string("a head row's readback did not retire"));
+      fail([&]() -> std::string {
+        if (!failure.empty()) return failure;
+        return !posted ? posted.error() : std::string("a head row's readback did not retire");
+      }());
       continue;
     }
     readback.take(s, row, std::span<const std::byte>(frame.output_base, bytes));
@@ -1986,7 +2030,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
   if (lookahead_) {
     for (std::size_t i = 0; i < lookahead_->count; ++i) {
       auto& slot = lookahead_->slots[i];
-      if (!slot.build) continue;
+      if (!slot.build || !slot.future) continue;
       const bool cached = slot.future->InstallAfterCompletion(
           [&](std::unique_ptr<StepPlanned> planned, double seconds, const auto& transfer) {
             auto installed = runner_.Install(*slot.build, std::move(planned), seconds, transfer);
@@ -2119,7 +2163,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
         runner_.slots_.CheckFailedJob();
         continue;
       }
-      const std::size_t count = static_cast<std::size_t>(bytes / sizeof(float));
+      const auto count = static_cast<std::size_t>(bytes / sizeof(float));
       g_draft_logits_by_slot[segment.slot].resize(count);
       std::memcpy(g_draft_logits_by_slot[segment.slot].data(), frame.output_base,
                   static_cast<std::size_t>(bytes));

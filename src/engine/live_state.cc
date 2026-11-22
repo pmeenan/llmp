@@ -102,7 +102,7 @@ std::expected<bool, std::string> LiveState::Prepare(PagedNode& node,
   constexpr std::uint64_t kTicketBytes = 4096;
   if (count > SIZE_MAX || count > (UINT64_MAX - kTicketBytes) / kDescriptorBytes)
     return Error("state preparation descriptor allowance overflow");
-  const auto allowance = kTicketBytes + count * kDescriptorBytes;
+  const auto allowance = kTicketBytes + (count * kDescriptorBytes);
   if (!node.TryChargeHost(allowance)) {
     ++preparation_stats_.refused;
     return false;

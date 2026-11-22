@@ -36,12 +36,16 @@ struct RowSpan {
 // `device`), copied on the device into the step's input inside its job.
 // Taken as they are (no token scale: llama.cpp's and transformers' raw
 // multimodal embeddings).
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct InjectedRows {
   std::uint32_t first = 0, rows = 0;
   std::span<const float> values{};
   std::uint64_t device = 0, device_bytes = 0;
   int owner = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Whether spans are sorted, disjoint and nonempty within `rows` rows.
 template <typename Span>
@@ -141,10 +145,12 @@ void RotaryPositions(std::span<const RotaryGrid> map, std::uint32_t past, std::u
       const RotaryGrid& g = map[at];
       const std::int64_t start = std::int64_t{g.first} + shift;
       const std::uint64_t r = c - g.first;
-      const std::int64_t value = section == 0   ? start
-                                 : section == 1 ? start + static_cast<std::int64_t>(r / g.w)
-                                 : section == 2 ? start + static_cast<std::int64_t>(r % g.w)
-                                                : 0;
+      const std::int64_t value = [&]() -> std::int64_t {
+        if (section == 0) return start;
+        if (section == 1) return start + static_cast<std::int64_t>(r / g.w);
+        if (section == 2) return start + static_cast<std::int64_t>(r % g.w);
+        return 0;
+      }();
       out(static_cast<std::int32_t>(value));
     } else {
       out(static_cast<std::int32_t>(static_cast<std::int64_t>(c) + shift));

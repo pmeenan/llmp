@@ -15,12 +15,6 @@ namespace sc = scheduler;
 
 struct SupplementalCapacity::Data final : kernels::ResourceDependency {
   kernels::ResourceKeep Publish() { return Adopt(); }
-  void Destroy() override {
-    auto paid = std::move(allowance);
-    const auto bytes = charge;
-    delete this;
-    paid->Release(bytes);
-  }
   std::shared_ptr<ExecutionMetadataAllowance> allowance;
   std::shared_ptr<std::atomic<std::uint32_t>> external;
   catalog::DomainId domain;
@@ -29,9 +23,22 @@ struct SupplementalCapacity::Data final : kernels::ResourceDependency {
   // Only the serialized scheduler/catalog owner accesses busy. Payment can be
   // released on another thread, without touching the catalog or a dead node.
   bool busy = false;
+
+ protected:
+  void Destroy() override {
+    auto paid = std::move(allowance);
+    const auto bytes = charge;
+    delete this;
+    paid->Release(bytes);
+  }
 };
 
 struct SupplementalRun::State {
+  State() = default;
+  State(const State&) = delete;
+  State& operator=(const State&) = delete;
+  State(State&&) = delete;
+  State& operator=(State&&) = delete;
   sc::ProgramDone done;
   catalog::Closure closure;
   std::vector<catalog::ExtentId> ids;
@@ -73,10 +80,10 @@ std::expected<std::uint64_t, std::string> SupplementalRun::Bound(std::uint64_t e
   // and payload storage remain in the node's separately admitted inventories.
   static_assert(sizeof(State) + sizeof(ProgramImpl) + sizeof(SupplementalRun) + 1024 <= 4096);
   static_assert(
-      2 * sizeof(std::pair<catalog::ExtentId, std::uint64_t>) + sizeof(catalog::ExtentId) <= 128);
+      (2 * sizeof(std::pair<catalog::ExtentId, std::uint64_t>)) + sizeof(catalog::ExtentId) <= 128);
   if (extents == 0 || extents > (UINT64_MAX - 4096) / 256 || extents > SIZE_MAX)
     return std::unexpected("invalid supplemental closure descriptor bound");
-  return 4096 + extents * 256;
+  return 4096 + (extents * 256);
 }
 
 std::expected<SupplementalCapacity, std::string> SupplementalRun::Prepare(

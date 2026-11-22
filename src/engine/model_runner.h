@@ -111,8 +111,14 @@ class StepSource : public ShapeExecutionFacts {
   // After paid kernel prepare, before measuring any source shape. Required
   // sources publish one immutable whole-composition identity here.
   virtual Status PrepareExecution() { return {}; }
-  virtual Status CheckExecutionUse(NumericalUse) const { return {}; }
-  virtual Status CheckExecutionShape(const planner::StepShape&) const { return {}; }
+  virtual Status CheckExecutionUse(NumericalUse use) const {
+    (void)use;
+    return {};
+  }
+  virtual Status CheckExecutionShape(const planner::StepShape& shape) const {
+    (void)shape;
+    return {};
+  }
   virtual std::expected<std::optional<base::Sha256Digest>, std::string> ExecutionIdentity() const {
     return std::optional<base::Sha256Digest>{};
   }
@@ -156,7 +162,11 @@ class StepSource : public ShapeExecutionFacts {
     return {};
   }
   virtual std::expected<std::unique_ptr<kernels::StepProgram>, std::string> BuildPrivate(
-      const planner::StepShape&, const kernels::Addresses&, const kernels::ExecutionResources&) {
+      const planner::StepShape& shape, const kernels::Addresses& addresses,
+      const kernels::ExecutionResources& resources) {
+    (void)shape;
+    (void)addresses;
+    (void)resources;
     return std::unexpected("the source has no private-resource lowering capability");
   }
 };
@@ -177,10 +187,14 @@ struct RunnerConfig {
   // activations: the workspace, the staging and the plan floor are their
   // largest needs with a quarter's margin. At least one.
   std::vector<planner::StepShape> setup_shapes;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+  // callers using designated initializers.
   // Detailed debug observer of successful paid cache installation only.
   kernels::PlanRecordSink plan_report_sink{};
   // Told of every graph recorded with the host's memory before it (RE-057).
   RecordingObserver recording_observer{};
+  // NOLINTEND(readability-redundant-member-init)
   // Graphs on (D-090). capture_phases permits recording in each phase
   // (bit 1 << Phase), including an explicit hint or first-use experiment.
   bool graphs = true;
@@ -236,6 +250,7 @@ struct RunnerConfig {
     std::uint64_t rows_per_token = 0;
     // Complete logical part assembly, including non-row tensor scales. Empty
     // retains ordinary resources whose recorded format already is logical.
+    // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<std::pair<format::PartRole, std::uint32_t>> source_parts{};
   };
   std::vector<RowTable> row_tables;
@@ -243,7 +258,7 @@ struct RunnerConfig {
   // OpenStorage), and how long its reads may make no progress before a step
   // gives up on them (ReadPleRows).
   std::function<std::expected<std::unique_ptr<providers::Storage>, std::string>(std::size_t depth)>
-      row_storage{};
+      row_storage{};  // NOLINT(readability-redundant-member-init)
   std::chrono::milliseconds row_read_stall = kPleStall;
   // Explicit routed execution support. The weak owner names the caller's
   // complete node/source/runner environment; it grants lifetime, not source
@@ -327,6 +342,9 @@ struct HiddenWrite {
 // One segment's host data for a step, by the shape's segment order.
 // Injected rows and bidirectional spans (planner::Segment::embeds, ::spans;
 // engine/injected_rows.h) are in the segment's rows: sorted, disjoint.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct SegmentWork {
   std::span<const std::int32_t> tokens{};  // kTokens inputs: one a row
   std::span<const std::byte> bytes{};      // kSegmentBytes inputs
@@ -363,6 +381,7 @@ struct SegmentWork {
   // output rows: the step's kSampleRows input.
   std::span<const std::int32_t> sample{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 class ModelRunner;
 class StepTransaction;
@@ -390,7 +409,7 @@ class StepAuthorization {
        spans_ = false, hidden_logits_ = false;
   FeatureFrom feature_;
   Part part_ = Part::kNone;
-  std::optional<StateBorrowPermit> borrowed_{};
+  std::optional<StateBorrowPermit> borrowed_;
 };
 
 // A greedy owner's head row, read back after its step (D-048 completion
@@ -409,6 +428,9 @@ struct HeadRowReadback {
       take;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct StepRequest {
   planner::StepShape shape{};
   std::span<const SegmentWork> work{};      // one per segment
@@ -429,6 +451,7 @@ struct StepRequest {
   // Its greedy owners' head rows read back on request (none: never).
   const HeadRowReadback* readback = nullptr;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct StepReport {
   RunPath path = RunPath::kEager;
@@ -455,7 +478,7 @@ struct StepReport {
 // one owner that refused (its state could not grow, it is not active), whose
 // peers are untouched.
 struct StepRefusal {
-  std::string what{};
+  std::string what;
   bool clean = true;
   std::optional<std::uint32_t> slot = std::nullopt;
   bool state_refused = false;  // `slot`'s growth was a clean capacity refusal
@@ -478,6 +501,7 @@ struct StepLookaheadStats {
   double build_seconds = 0;
 };
 
+// NOLINTNEXTLINE(misc-multiple-inheritance)
 class ModelRunner final : public PagedModel, public SpecializationQuery {
  public:
   using Plans = BasicPlanCache<planner::PlanKey, StepPlanned, 1, StepPlanRuns>;
@@ -693,15 +717,15 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::expected<std::vector<RunCopy>, std::string> CarryCopies(const kernels::StepProgram& program,
                                                                const StepRequest& request) const;
   Status EmitFeatureCopies(const kernels::StepProgram& program, const StepRequest& request,
-                           CopySink& into) const;
+                           CopySink& copies) const;
   Status EmitCarryCopies(const kernels::StepProgram& program, const StepRequest& request,
-                         CopySink& into) const;
+                         CopySink& copies) const;
   std::uint64_t CarryAddress(std::uint32_t slot, std::size_t stage) const;
   void ForgetCarry(std::uint32_t slot);
   TapRows HeldTapRows(std::uint32_t slot, std::size_t stage) const;
   std::expected<std::vector<RunCopy>, std::string> TapCarries(
       const planner::StepShape& shape) const;
-  Status EmitTapCarries(const planner::StepShape& shape, CopySink& into) const;
+  Status EmitTapCarries(const planner::StepShape& shape, CopySink& copies) const;
 
   // A step's plan key: KeyOf a new one (a plan being added), FillKey into
   // one whose storage a lookup reuses (lookup_key_).
@@ -738,8 +762,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // with equal residues lower identically but for the addresses bound.
   std::vector<std::uint64_t> Residues(const planner::StepShape& shape) const;
   std::expected<Copies, std::string> OutputCopies(const kernels::StepProgram& program) const;
-  std::expected<Copies, std::string> OutputCopies(const kernels::StepProgram& program,
-                                                  std::byte* staging, std::uint64_t bytes) const;
+  static std::expected<Copies, std::string> OutputCopies(const kernels::StepProgram& program,
+                                                         std::byte* staging, std::uint64_t bytes);
   std::vector<catalog::ExtentId> weight_extents() const;
   struct RoutedState;
   struct RoutedFlight;
@@ -756,16 +780,16 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // Private test-support observation of already completed retained host copies.
   // This grants no routed access token or execution authority.
   std::expected<std::pair<std::uint64_t, std::span<const std::int32_t>>, std::string>
-  CompletedRoute(const kernels::RoutedProgram&, std::size_t group) const;
+  CompletedRoute(const kernels::RoutedProgram& program, std::size_t group) const;
   StepQueued QueueRoutedPrefix(providers::NativeStream native);
-  Status ContinueRouted(RunPath& path, std::shared_ptr<StepTransaction> transaction);
+  Status ContinueRouted(RunPath& path, const std::shared_ptr<StepTransaction>& transaction);
   Status MeasureRouting(const kernels::StepProgram& program);
   Status FinishRoutingSetup();
   std::uint64_t RoutedPinnedBytes() const;
   Status CheckRouting(const kernels::StepProgram& program) const;
   Status CheckRoutingSource() const;
   Status CheckRoutingBindings(const kernels::StepProgram& program) const;
-  Status CheckPorts(const planner::StepShape& shape, const kernels::StepProgram& program) const;
+  static Status CheckPorts(const planner::StepShape& shape, const kernels::StepProgram& bound);
   Status CheckRoutedWeightBindings(std::span<const kernels::RoutedWeight> reads) const;
   std::vector<catalog::ExtentId> base_weight_extents() const;
   std::shared_ptr<RoutedState> routed_;
@@ -867,10 +891,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::uint64_t* sources = nullptr;
     std::uint32_t* count = nullptr;
     std::unique_ptr<providers::Storage> storage;
-    PleRowReadAhead read_ahead{};
-    PleRowReadAhead prefetch_ahead{};
+    PleRowReadAhead read_ahead;
+    PleRowReadAhead prefetch_ahead;
     PleRowPlan prefetched_plan{};
-    std::optional<PleRowPlan> pending_prefetch_plan{};
+    std::optional<PleRowPlan> pending_prefetch_plan;
     bool prefetch_ready = false;
     std::uint8_t prefetch_age = 0;
     // A read gave up with reads still in flight (ReadPleRows): nothing may
@@ -913,7 +937,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   kernels::PlanCoverage setup_plan_coverage_{};
   std::uint64_t measured_plan_shapes_ = 0;
   void ObservePlanCoverage(const kernels::StepProgram& program);
-  void EmitPlanReport(const Plans::Entry& entry, const kernels::PlanRecordSink& sink) const;
+  static void EmitPlanReport(const Plans::Entry& entry, const kernels::PlanRecordSink& sink);
   StepLookaheadStats lookahead_;
   bool setup_ = false, registered_ = false, bound_ = false, closing_ = false, released_ = false;
 };

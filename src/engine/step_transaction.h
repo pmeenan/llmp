@@ -34,6 +34,8 @@ class StepTransaction {
                                       std::size_t upcoming_rows);
   StepTransaction(const StepTransaction&) = delete;
   StepTransaction& operator=(const StepTransaction&) = delete;
+  StepTransaction(StepTransaction&&) = delete;
+  StepTransaction& operator=(StepTransaction&&) = delete;
   ~StepTransaction();
 
   std::span<const StepAuthorization> authorization() const {
@@ -58,7 +60,7 @@ class StepTransaction {
   struct Frame;
   struct Lookahead;
   struct LookaheadDelete {
-    void operator()(Lookahead*) const;
+    void operator()(Lookahead* owned) const;
   };
   std::expected<void, StepRefusal> Plan(Frame& frame);
   std::expected<void, StepRefusal> PlanRows(Frame& frame);
@@ -92,7 +94,7 @@ class StepTransaction {
   std::unique_ptr<Lookahead, LookaheadDelete> lookahead_;
   std::uint64_t charge_ = 0;
   std::size_t permits_count_ = 0;
-  std::unique_ptr<StepAuthorization[]> permits_;
+  std::unique_ptr<StepAuthorization[]> permits_;  // NOLINT(modernize-avoid-c-arrays)
   // Existing routed executions authenticate a complete environment owner.
   // Other runners retain their existing drained-Release lifetime contract.
   std::shared_ptr<const void> routed_owner_;

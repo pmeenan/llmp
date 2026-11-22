@@ -36,11 +36,13 @@ struct StagedPort {
   // initial. A batch's members read and write their own part of one port
   // through views (an image batch's per-member text rows and latents, slice
   // IMGB). Reading a view needs its port or the view written before.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::optional<std::uint32_t> view_of{};
   std::uint64_t view_offset = 0;
 };
 struct StagedProgram {
   std::shared_ptr<const components::SpatialGraph> graph;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::shared_ptr<const planner::NumericalQualifications> numerical{};
   std::uint16_t weights = 0;
   std::uint32_t observation = 0;
@@ -56,6 +58,7 @@ struct StagedProgram {
   // The graph inputs (by index) the source keeps the same between the
   // stage's invocations of a generation (planner/plan.h
   // PlanOptions::invariant): a run after a run of the stage skips them.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::uint32_t> invariant{};
   // Observe every graph output, not only `observation`: each copied to the
   // host in output order at 256-byte offsets (a batched stage's one output
@@ -65,6 +68,7 @@ struct StagedProgram {
   // place in the geometry (an image batch's several text stages, slice
   // IMGB): its plans' active stage, which its weights' and numerical
   // grants' stage must name. None: its place.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::optional<std::uint16_t> pipeline_stage{};
 };
 struct StagedInvocation {
@@ -79,6 +83,7 @@ struct StagedRequest {
   StagedRequest& operator=(const StagedRequest&) = delete;
   StagedRequest(StagedRequest&&) = default;
   StagedRequest& operator=(StagedRequest&&) = default;
+  ~StagedRequest() = default;
   std::shared_ptr<void> keep;
   base::Sha256Digest identity{}, layout{};
   std::vector<StagedPort> ports;
@@ -118,6 +123,7 @@ struct StagedExecutionParts {
   // closure leases the extents its programs touch, so they stay resident
   // while it runs. Borrowed for the setup's measurements only (the extents'
   // IDs are what stays).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<const PagedWeights*> borrowed{};
   std::vector<RunnerConfig::KernelMemory> kernel_memory;
   std::function<Status(std::span<const std::uint64_t>)> prepare;
@@ -154,6 +160,8 @@ class StagedExecution final : public PagedModel {
   static std::expected<StagedExecutionOwner, std::string> Create(PagedNode& node, int owner);
   StagedExecution(const StagedExecution&) = delete;
   StagedExecution& operator=(const StagedExecution&) = delete;
+  StagedExecution(StagedExecution&&) = delete;
+  StagedExecution& operator=(StagedExecution&&) = delete;
   ~StagedExecution() override;
   bool has_state() const { return state_ != nullptr; }
   Status Setup(StagedExecutionParts parts);
@@ -171,7 +179,7 @@ class StagedExecution final : public PagedModel {
                          std::vector<memory::ReclaimCandidate>& out);
   std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id);
   std::vector<catalog::ExtentId> weights() const;
-  std::vector<catalog::ExtentId> state() const;
+  static std::vector<catalog::ExtentId> state();
   const catalog::Closure& everything() const;
   std::uint64_t weight_read_bytes() const;
   Status AfterLoad();
@@ -187,11 +195,6 @@ class StagedExecution final : public PagedModel {
   const catalog::Closure& fence_closure() const override;
   std::vector<catalog::ExtentId> managed_extents() const override;
   Status Release() override;
-  // After a recovery's fence of its stream: every hold that fence proves
-  // cleared (the stopped job's flight and mark), a refused geometry
-  // replacement's retirement resumed, the generation back at its start and
-  // the plans dropped, so the next request is served.
-  Status AcknowledgeFence(const FenceProof& proof) override;
   bool unproven() const noexcept;
 
   // Before the first launch or after completed Finish, without a request lease.
@@ -206,13 +209,13 @@ class StagedExecution final : public PagedModel {
   // part way (AcknowledgeFence), so a frontend reads it here.
   std::optional<base::Sha256Digest> request_layout() const;
   Status FirstOutput(std::string& sha);
-  Status Finish(std::string& sha, std::function<bool()> should_continue = {});
+  Status Finish(std::string& sha, const std::function<bool()>& should_continue = {});
   // The whole sequence at once (a composite pipeline's typed stages, whose
   // first output is no separate endpoint), from an idle initial or
   // completed request.
   // Under a request its caller holds on the stream, `keep` (that caller's
   // extents) stays leased beside each stage's closure and after the call.
-  Status Run(std::string& sha, std::function<bool()> should_continue = {},
+  Status Run(std::string& sha, const std::function<bool()>& should_continue = {},
              std::span<const catalog::ExtentId> keep = {});
   // An external port of the installed geometry as a writer borrows it
   // (engine::HiddenPort, model_runner.h): its device range and this model's
@@ -243,6 +246,11 @@ class StagedExecution final : public PagedModel {
   bool drained_ = false, release_failed_ = false;
   kernels::PlanRecordSink plan_report_sink_;
   Status RetireAfterFence(const FenceProof& proof) override;
+  // After a recovery's fence of its stream: every hold that fence proves
+  // cleared (the stopped job's flight and mark), a refused geometry
+  // replacement's retirement resumed, the generation back at its start and
+  // the plans dropped, so the next request is served.
+  Status AcknowledgeFence(const FenceProof& proof) override;
   void RetireRoot();
   PagedNode& node_;
   int index_;
@@ -253,7 +261,7 @@ class StagedExecution final : public PagedModel {
   std::uint64_t refused_geometry_bytes_ = 0;
   // `over_budget`, when given, says a refusal was for room (a port's map or
   // the staging, PagedNode::refused_shortfall).
-  Status PrepareState(State& state, bool* over_budget = nullptr);
+  static Status PrepareState(State& state, bool* over_budget = nullptr);
   Status BindState(State& state);
   Status RunThrough(std::size_t end, std::string& sha,
                     const std::function<bool()>& should_continue = {},

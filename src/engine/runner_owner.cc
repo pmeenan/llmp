@@ -20,16 +20,18 @@ struct ModelRunner::Lifetime final : kernels::ResourceDependency {
     registered.model = runner.get();
   }
   kernels::ResourceKeep Publish() { return Adopt(); }
-  void Destroy() override {
-    auto paid = std::move(payment);
-    delete this;  // complete runner and root/control storage go before refund
-    paid.Reset();
-  }
   HostPayment payment;
   // Source/config borrowers die with the complete runner before their owners.
   std::shared_ptr<const void> dependencies;
   std::unique_ptr<ModelRunner> runner;
   RetainedModelRoot registered;
+
+ protected:
+  void Destroy() override {
+    auto paid = std::move(payment);
+    delete this;  // complete runner and root/control storage go before refund
+    paid.Reset();
+  }
 };
 
 struct ModelRunner::ResourceLease final : kernels::ResourceDependency {
@@ -37,20 +39,26 @@ struct ModelRunner::ResourceLease final : kernels::ResourceDependency {
       : payment(std::move(paid)), root(value.lifetime_->Keep()), runner(value) {
     runner.resource_leases_.fetch_add(1, std::memory_order_relaxed);
   }
+  ResourceLease(const ResourceLease&) = delete;
+  ResourceLease& operator=(const ResourceLease&) = delete;
+  ResourceLease(ResourceLease&&) = delete;
+  ResourceLease& operator=(ResourceLease&&) = delete;
   ~ResourceLease() override {
     base::Check(runner.resource_leases_.fetch_sub(1, std::memory_order_acq_rel) != 0,
                 "a private resource lease is released once");
   }
   bool ready() const override { return !runner.closing_ && !runner.released_; }
   kernels::ResourceKeep Publish() { return Adopt(); }
+  HostPayment payment;
+  kernels::ResourceKeep root;
+  ModelRunner& runner;
+
+ protected:
   void Destroy() override {
     auto paid = std::move(payment);
     delete this;  // root keeps runner valid through the lease destructor
     paid.Reset();
   }
-  HostPayment payment;
-  kernels::ResourceKeep root;
-  ModelRunner& runner;
 };
 
 std::expected<RunnerOwner, std::string> RunnerOwner::Adopt(

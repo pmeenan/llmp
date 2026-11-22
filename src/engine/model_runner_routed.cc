@@ -17,7 +17,6 @@ namespace {
 namespace kn = kernels;
 using support::Error;
 using support::Pointer;
-using support::Round;
 
 bool SameWeight(const kn::RoutedWeight& a, const kn::RoutedWeight& b) {
   return a.ref == b.ref && a.format == b.format && a.parts == b.parts;
@@ -63,6 +62,11 @@ Status PartPages(const PagedWeights& weights, std::string_view name,
 }  // namespace
 
 struct ModelRunner::RoutedState {
+  RoutedState() = default;
+  RoutedState(const RoutedState&) = delete;
+  RoutedState& operator=(const RoutedState&) = delete;
+  RoutedState(RoutedState&&) = delete;
+  RoutedState& operator=(RoutedState&&) = delete;
   std::shared_ptr<ExecutionMetadataAllowance> allowance;
   std::uint64_t charge = 0;
   base::Sha256Digest execution{};
@@ -91,7 +95,8 @@ Status ModelRunner::MeasureRouting(const kn::StepProgram& program) {
     if (!program.routed()) return Error("the first measured routed source must contain its group");
     // Retained inventory + transient vector relocation/string copies, page
     // sets/scratch and one complete in-flight continuation. No payload bytes.
-    std::uint64_t pages = 0, bytes = 32768;
+    std::uint64_t pages = 0;
+    std::uint64_t bytes = 32768;
     const auto add = [&](std::uint64_t n) {
       return !__builtin_add_overflow(bytes, n, &bytes) && bytes <= SIZE_MAX;
     };
@@ -371,7 +376,8 @@ ModelRunner::PrepareBatchRouting(Plans::Entry& planned, const kn::ExecutionResou
   if (total != route->pinned_bytes())
     return std::unexpected("private route preparation sum differs from its actual inventory");
   static_assert(sizeof(RoutedFlight) + 1024 <= 4096);
-  std::uint64_t copies = input_copies, bytes = 4096;
+  std::uint64_t copies = input_copies;
+  std::uint64_t bytes = 4096;
   const auto add = [&](std::uint64_t n, std::uint64_t size) {
     std::uint64_t amount = 0;
     return !__builtin_mul_overflow(n, size, &amount) &&
@@ -427,7 +433,7 @@ Status ModelRunner::BeginRouted(kn::StepProgram& program, StepPlanRuns& runs, co
   if (!routed_ || routed_flight_.held() || routed_->epoch == UINT64_MAX)
     return Error("routed execution is unprepared, still retained or exhausted");
   if (prepared) {
-    const bool private_view = bool(prepared->resources);
+    const bool private_view = static_cast<bool>(prepared->resources);
     if (!batch.ready() || prepared->compiled != &program || prepared->program != program.routed() ||
         (private_view
              ? (!prepared->resources.Ready() || !program.UsesResources(prepared->resources))
@@ -469,7 +475,7 @@ Status ModelRunner::BeginRouted(kn::StepProgram& program, StepPlanRuns& runs, co
       __builtin_add_overflow(copies, std::uint64_t{carries.size()}, &copies) ||
       copies > (UINT64_MAX - 4096) / 128)
     return Error("routed flight copy metadata overflows");
-  std::uint64_t bytes = 4096 + copies * 128;
+  std::uint64_t bytes = 4096 + (copies * 128);
   if (routed_->pages.size() > (UINT64_MAX - bytes) / 128)
     return Error("routed flight page metadata overflows");
   bytes += routed_->pages.size() * 128;
@@ -520,7 +526,9 @@ ModelRunner::CompletedRoute(const kn::RoutedProgram& program, std::size_t group)
       routed_->epoch == 0 || group >= program.groups() || !routed_->pinned)
     return std::unexpected("no completed current route to inspect");
   const auto& layout = program.layout(group);
-  std::uint64_t count = 0, bytes = 0, offset = 0;
+  std::uint64_t count = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t offset = 0;
   if (__builtin_mul_overflow(layout.shape.used, layout.shape.tokens, &count) ||
       __builtin_mul_overflow(count, std::uint64_t{sizeof(std::int32_t)}, &bytes) ||
       __builtin_add_overflow(layout.host_offset, layout.ids, &offset) ||
@@ -555,7 +563,8 @@ StepQueued ModelRunner::QueueRoutedPrefix(providers::NativeStream native) {
   return flight->prefix;
 }
 
-Status ModelRunner::ContinueRouted(RunPath& path, std::shared_ptr<StepTransaction> transaction) {
+Status ModelRunner::ContinueRouted(RunPath& path,
+                                   const std::shared_ptr<StepTransaction>& transaction) {
   auto flight = routed_flight_.get();
   if (!flight || !flight->started || !flight->prefix.result || flight->unknown)
     return Error("routed prefix has not completed successfully");
@@ -668,12 +677,15 @@ Status ModelRunner::ContinueRouted(RunPath& path, std::shared_ptr<StepTransactio
       // No false inference from an error to retirement. The retained flight
       // keeps the complete caller owner, plan, source, pinned data and launch.
       // A capacity refusal says so: the selection did not fit the budget.
-      return Error(!posted && over_budget
-                       ? std::format("capacity: the routed selection does not fit the budget ({})",
-                                     posted.error())
-                   : !posted                      ? posted.error()
-                   : !flight->continuation.result ? flight->continuation.result.error().detail
-                                                  : "routed continuation faulted");
+      return Error([&]() -> std::string {
+        if (!posted && over_budget) {
+          return std::format("capacity: the routed selection does not fit the budget ({})",
+                             posted.error());
+        }
+        if (!posted) return posted.error();
+        if (!flight->continuation.result) return flight->continuation.result.error().detail;
+        return "routed continuation faulted";
+      }());
     }
     // SupplementalJob success includes actual work and page-in retirement;
     // neither queue success nor graph construction advances the ordinal.
@@ -682,7 +694,10 @@ Status ModelRunner::ContinueRouted(RunPath& path, std::shared_ptr<StepTransactio
     all_replayed = all_replayed && flight->continuation.path == RunPath::kReplayed;
     any_captured = any_captured || flight->continuation.path == RunPath::kCaptured;
   }
-  path = all_replayed ? RunPath::kReplayed : any_captured ? RunPath::kCaptured : RunPath::kEager;
+  path = [&]() {
+    if (all_replayed) return RunPath::kReplayed;
+    return any_captured ? RunPath::kCaptured : RunPath::kEager;
+  }();
   ++flight->runs->eager_runs;
   routed_->completed_program = flight->resources ? nullptr : flight->program;
   routed_flight_.ReleaseRetired();

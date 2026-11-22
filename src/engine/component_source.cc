@@ -50,6 +50,8 @@ class OptionalInferencePayment {
   }
   OptionalInferencePayment(const OptionalInferencePayment&) = delete;
   OptionalInferencePayment& operator=(const OptionalInferencePayment&) = delete;
+  OptionalInferencePayment(OptionalInferencePayment&&) = delete;
+  OptionalInferencePayment& operator=(OptionalInferencePayment&&) = delete;
   std::uint64_t bytes() const { return bytes_; }
 
  private:
@@ -428,7 +430,7 @@ void ComponentStepSource::EmitShapeParameters(const planner::StepShape& shape,
     for (std::size_t word = 0; word < 4; ++word) {
       std::uint64_t value = 0;
       for (std::size_t byte = 0; byte < 8; ++byte)
-        value |= std::uint64_t{layout_identity_[word * 8 + byte]} << (byte * 8);
+        value |= std::uint64_t{layout_identity_[(word * 8) + byte]} << (byte * 8);
       out.push_back(value);
     }
   }
@@ -637,7 +639,8 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
   // Keep the existing placement set. Cell positions are synthesized by
   // masks; commit rows retain their legacy reserved place but are bound to
   // external saved rows, so receive no arena alignment guarantee.
-  std::vector<ir::TensorId> staged, aligned_staged;
+  std::vector<ir::TensorId> staged;
+  std::vector<ir::TensorId> aligned_staged;
   for (const components::StepInput& input : step->inputs) {
     // Cell positions a node other than a mask reads are staged values.
     const bool held = input.kind == components::InputKind::kCellPositions && !input.values;
@@ -662,11 +665,12 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
             ++region;
             last_component = node.component;
           }
-          lane_tags.push_back({ir::NodeId{i}, planner::LaneTag{
-                                                  .lane = static_cast<std::uint8_t>(
-                                                      (segment % Backend().lanes.count) + 1),
-                                                  .region = region,
-                                              }});
+          lane_tags.emplace_back(
+              ir::NodeId{i},
+              planner::LaneTag{
+                  .lane = static_cast<std::uint8_t>((segment % Backend().lanes.count) + 1),
+                  .region = region,
+              });
         }
       }
     }
@@ -715,7 +719,10 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
 std::expected<std::unique_ptr<StagedStepSource>, std::string> StagedStepSource::Create(
     std::vector<std::unique_ptr<ComponentStepSource>> stages) {
   if (stages.empty()) return std::unexpected("a staged step source needs a stage");
-  base::Sha256 patterns, policies, registries, backends;
+  base::Sha256 patterns;
+  base::Sha256 policies;
+  base::Sha256 registries;
+  base::Sha256 backends;
   for (std::size_t i = 0; i < stages.size(); ++i) {
     if (stages[i] == nullptr || stages[i]->stage() != i) {
       return std::unexpected(std::format("stage {}'s step source is not its own", i));

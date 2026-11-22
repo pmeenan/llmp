@@ -77,10 +77,14 @@ struct PendingWork {
   bool spans = false;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 struct ComposedStep {
   planner::StepShape shape{};
   std::vector<std::size_t> work{};  // the pending work's index, by segment
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct Composition {
   std::vector<ComposedStep> steps;
@@ -162,6 +166,9 @@ class WaveComposer {
   std::vector<StageReads> stages_;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// callers using designated initializers.
 // One pending work's outcome.
 struct WaveOutcome {
   std::optional<StepRefusal> refusal{};  // none: it ran
@@ -181,15 +188,19 @@ struct WaveOutcome {
   std::uint32_t first_row = 0;
   std::uint32_t first_output = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct WaveReport {
   WaveReport() = default;
+  WaveReport(const WaveReport&) = delete;
+  WaveReport& operator=(const WaveReport&) = delete;
   WaveReport(WaveReport&& other) noexcept { Swap(other); }
   WaveReport& operator=(WaveReport&& other) noexcept {
     WaveReport replaced(std::move(other));
     Swap(replaced);
     return *this;
   }
+  ~WaveReport() = default;
   void Swap(WaveReport& other) noexcept {
     std::swap(payment_, other.payment_);
     outcomes.swap(other.outcomes);

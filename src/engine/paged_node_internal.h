@@ -225,11 +225,6 @@ struct RequestExtension::Data final : kernels::ResourceDependency {
         request(request_id),
         lease(held) {}
   kernels::ResourceKeep Publish() { return Adopt(); }
-  void Destroy() override {
-    auto paid = std::move(payment);
-    delete this;  // consumer-safe metadata only; no driver or node callback
-    paid.Reset();
-  }
   // Forward and close use the existing serialized CallMetadata path.
   // Controls run sequentially, so one actual CallProgram/callback allocation
   // capacity suffices. Capture bounds are checked against the real closure types below.
@@ -237,7 +232,16 @@ struct RequestExtension::Data final : kernels::ResourceDependency {
   static constexpr auto kRemovalCaptureBytes = 3 * sizeof(void*);
   static constexpr auto kReplacementCaptureBytes = 5 * sizeof(void*);
   static constexpr auto kControlBytes =
-      sizeof(sc::CallProgram) + kReplacementCaptureBytes + 2 * std::uint64_t{64};
+      sizeof(sc::CallProgram) + kReplacementCaptureBytes + (2 * std::uint64_t{64});
+
+ protected:
+  void Destroy() override {
+    auto paid = std::move(payment);
+    delete this;  // consumer-safe metadata only; no driver or node callback
+    paid.Reset();
+  }
+
+ public:
   HostPayment payment, installed_payment;
   std::vector<std::pair<catalog::ExtentId, std::uint64_t>> additions;
   catalog::Closure candidate;

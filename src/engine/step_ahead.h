@@ -70,7 +70,9 @@ class StepAhead {
     StepAhead result;
     if (shapes.empty()) return result;
     constexpr std::uint64_t kAllocatorMetadata = 64;
-    std::uint64_t array_bytes = 0, allocated = 0, charge = 0;
+    std::uint64_t array_bytes = 0;
+    std::uint64_t allocated = 0;
+    std::uint64_t charge = 0;
     if (__builtin_mul_overflow(std::uint64_t{shapes.size()},
                                std::uint64_t{sizeof(std::optional<execution::StepShape>)},
                                &array_bytes) ||

@@ -122,7 +122,8 @@ constexpr std::uint64_t PleLandingBound(std::uint64_t lookups, std::uint64_t row
 // a synchronous read before every step that names its rows.
 constexpr bool RowPagingPays(std::uint64_t table_bytes, std::uint64_t lookups,
                              std::uint64_t slot_row_bytes) {
-  std::uint64_t slots = 0, cost = 0;
+  std::uint64_t slots = 0;
+  std::uint64_t cost = 0;
   if (__builtin_mul_overflow(lookups, PleRowBlocks(slot_row_bytes) * kPleBlock, &cost) ||
       __builtin_mul_overflow(lookups, slot_row_bytes, &slots) ||
       __builtin_add_overflow(cost, slots, &cost))
@@ -203,7 +204,7 @@ class PleRowReadAhead {
   std::size_t in_flight_ = 0;
   bool active_ = false;
   std::string failure_;
-  std::chrono::steady_clock::time_point progressed_{};
+  std::chrono::steady_clock::time_point progressed_;
 
   void SubmitQueued();
 };

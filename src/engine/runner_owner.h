@@ -25,6 +25,7 @@ class RunnerOwner {
   RunnerOwner& operator=(const RunnerOwner&) = default;
   RunnerOwner(RunnerOwner&&) noexcept = default;
   RunnerOwner& operator=(RunnerOwner&&) noexcept = default;
+  ~RunnerOwner() = default;
   static std::expected<RunnerOwner, std::string> Adopt(
       PagedNode& node, std::unique_ptr<ModelRunner>& runner,
       std::shared_ptr<const void> dependencies = {});

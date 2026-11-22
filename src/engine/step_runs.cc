@@ -150,7 +150,8 @@ StepQueued StepRuns::QueueRouted(StepPlanRuns& runs, const kn::RoutedAccess& acc
     if (auto ran = program.RunSegment(access, *launch_, native); !ran) return ran;
     if (index < program.groups()) {
       for (const auto& copy : program.layout(index).readback) {
-        std::uint64_t host_bytes = 0, device_last = 0;
+        std::uint64_t host_bytes = 0;
+        std::uint64_t device_last = 0;
         if (copy.rows == 0 || copy.bytes == 0 ||
             (copy.rows > 1 && copy.device_stride < copy.bytes) ||
             __builtin_mul_overflow(copy.rows, copy.bytes, &host_bytes) ||
@@ -161,8 +162,8 @@ StepQueued StepRuns::QueueRouted(StepPlanRuns& runs, const kn::RoutedAccess& acc
           return std::unexpected(Unknown("routed readback staging changed"));
         for (std::uint64_t row = 0; row != copy.rows; ++row) {
           const auto copied = providers::CopyAsync(
-              native, route_staging.data() + copy.host_offset + row * copy.bytes,
-              Pointer(copy.device + row * copy.device_stride), copy.bytes,
+              native, route_staging.data() + copy.host_offset + (row * copy.bytes),
+              Pointer(copy.device + (row * copy.device_stride)), copy.bytes,
               providers::CopyKind::kDeviceToHost);
           if (!copied.ok()) return std::unexpected(Unknown(copied.text()));
         }
@@ -363,7 +364,7 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
   return q;
 }
 
-RecordingNote StepRuns::Before() const {
+RecordingNote StepRuns::Before() {
   RecordingNote note;
   if (const auto host = platform::ReadHostMemory(); host) {
     note.host_known = true;

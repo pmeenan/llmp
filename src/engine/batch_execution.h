@@ -21,18 +21,21 @@
 namespace llmp::engine {
 class StepTransaction;
 
-struct PromptBatch::Data final : kernels::ResourceDependency, PagedModel {
+struct PromptBatch::Data final : kernels::ResourceDependency,  // NOLINT(misc-multiple-inheritance)
+                                 PagedModel {
   struct Backing final : kernels::ResourceDependency {
     Backing(HostPayment paid, PagedNode& node, int owner, std::uint32_t stream)
         : payment(std::move(paid)), memory(node, owner, stream) {}
     kernels::ResourceKeep Publish() { return Adopt(); }
     bool ready() const override { return open; }
-    void Destroy() override;
     HostPayment payment, host_inputs_payment;
-    std::unique_ptr<std::byte[]> host_inputs;
+    std::unique_ptr<std::byte[]> host_inputs;  // NOLINT(modernize-avoid-c-arrays)
     Mapped activations, pool;
     RunnerMemory memory;
     bool open = true;
+
+   protected:
+    void Destroy() override;
   };
   struct Entry {
     // Host payment precedes the program, every plan descriptor and result.
@@ -53,7 +56,6 @@ struct PromptBatch::Data final : kernels::ResourceDependency, PagedModel {
   };
   Data(HostPayment paid, ModelRunner& runner, PromptBatchInventory preview);
   kernels::ResourceKeep Publish() { return Adopt(); }
-  void Destroy() override;
   bool ready() const override;
   std::uint32_t stream() const override;
   const catalog::Closure& fence_closure() const override { return empty; }
@@ -85,6 +87,9 @@ struct PromptBatch::Data final : kernels::ResourceDependency, PagedModel {
        published = false;
   // A batch step's end unproven (unproven_work.h): cleared by its fence.
   UnprovenMark unproven;
+
+ protected:
+  void Destroy() override;
 
  private:
   // This callback is inaccessible as a caller-asserted drain override.

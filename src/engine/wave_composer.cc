@@ -73,6 +73,7 @@ std::expected<WaveComposer, std::string> WaveComposer::Make(model::Batching caps
 std::expected<WaveComposer, std::string> WaveComposer::For(model::Batching caps,
                                                            const SlotLifecycle& slots) {
   std::vector<StageReads> stages;
+  stages.reserve(slots.stages());
   for (std::size_t s = 0; s < slots.stages(); ++s) {
     stages.push_back({.context = slots.context(s),
                       .read_align = slots.read_align(s),
@@ -89,13 +90,14 @@ std::uint32_t WaveComposer::LoneRead(std::size_t stage, std::uint32_t past,
 }
 
 void WaveComposer::Finish(pl::StepShape& shape) const {
-  if (shape.phase == pl::Phase::kPrefill && !shape.segments.empty() &&
-      shape.segments.front().origin_phase.has_value() &&
-      std::ranges::all_of(shape.segments, [&](const auto& s) {
-        return s.origin_phase == shape.segments.front().origin_phase;
-      })) {
-    shape.phase = *shape.segments.front().origin_phase;
-    for (auto& segment : shape.segments) segment.origin_phase.reset();
+  if (shape.phase == pl::Phase::kPrefill && !shape.segments.empty()) {
+    if (const auto first_origin = shape.segments.front().origin_phase;
+        first_origin.has_value() && std::ranges::all_of(shape.segments, [&](const auto& s) {
+          return s.origin_phase == first_origin;
+        })) {
+      shape.phase = *first_origin;
+      for (auto& segment : shape.segments) segment.origin_phase.reset();
+    }
   }
   Finish(shape.stage, shape.row_invariant, shape.segments, shape.read_align);
 }
@@ -118,7 +120,8 @@ void WaveComposer::Finish(std::uint16_t stage, bool row_invariant, std::span<pl:
                                            ? caps_.invariant_group_segments
                                            : caps_.group_segments;
   std::uint8_t group = 0;
-  std::uint32_t rows = 0, owners = 0;
+  std::uint32_t rows = 0;
+  std::uint32_t owners = 0;
   for (pl::Segment& s : segments) {
     const bool rows_full = caps_.group_rows != 0 && rows + s.rows > caps_.group_rows;
     const bool owners_full = group_segments != 0 && owners + 1 > group_segments;
@@ -283,7 +286,8 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                           std::make_tuple(pending[b].phase != pl::Phase::kPrefill, pending[b].alone,
                                           pending[b].slot, b));
   });
-  std::size_t count = 0, first = 0;
+  std::size_t count = 0;
+  std::size_t first = 0;
   std::uint32_t rows = 0;
   for (const auto i : order) {
     const auto& p = pending[i];
@@ -376,12 +380,18 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
               composer.context(s) != slots.context(s) ||
               composer.frozen(s) != (s != 0 && model::ReadsFrozen(slots.layout(s)));
   }
-  const char* mismatch =
-      !authorization.empty() && authorization.size() != pending.size()
-          ? "the wave authorization does not match its pending work"
-      : work.size() != pending.size() ? "the wave's work does not match its pending work"
-      : differs ? "the composer's read alignment, buckets or context are not the state's"
-                : nullptr;
+  const char* mismatch = [&]() -> const char* {
+    if (!authorization.empty() && authorization.size() != pending.size()) {
+      return "the wave authorization does not match its pending work";
+    }
+    if (work.size() != pending.size()) {
+      return "the wave's work does not match its pending work";
+    }
+    if (differs) {
+      return "the composer's read alignment, buckets or context are not the state's";
+    }
+    return nullptr;
+  }();
   if (mismatch != nullptr) {
     for (std::size_t i = 0; i < pending.size(); ++i) settle(i, {.what = mismatch});
     return report;
@@ -437,14 +447,18 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
                                 .work = segments,
                                 .step_bytes = {},
                                 .advance = advance && (composed.shape.phase != pl::Phase::kVerify),
-                                .ahead = batch ? batch.Ahead(composed.shape)
-                                               : (ahead ? ahead(composed, indices) : StepAhead{}),
+                                .ahead =
+                                    [&]() {
+                                      if (batch) return batch.Ahead(composed.shape);
+                                      return ahead ? ahead(composed, indices) : StepAhead{};
+                                    }(),
                                 .authorization = permits,
                                 .batch = batch,
                                 .readback = readback.want && readback.take ? &readbacks : nullptr};
       auto ran = runner.RunStep(request);
       if (ran) {
-        std::uint32_t rows = 0, outputs = 0;
+        std::uint32_t rows = 0;
+        std::uint32_t outputs = 0;
         for (std::size_t s = 0; s < composed.work.size(); ++s) {
           WaveOutcome& outcome = report.outcomes[open[composed.work[s]]];
           outcome.phase = composed.shape.segments[s].origin_phase.value_or(composed.shape.phase);
