@@ -989,6 +989,196 @@ TEST_F(PagedNodePool, TransientChargesWithinTheRefillGapCauseNoChurn) {
   EXPECT_TRUE(WithinBudget());
 }
 
+// G8: when total_device_ceiling caps refills to `max(0, cap - resident_device)`,
+// taking handles from the pool for a model load does not trigger redundant
+// post-load refills even when budget headroom is much larger. After a drain
+// and restore, the pool regrows only up to the remaining device demand.
+TEST_F(PagedNodePool, TotalDeviceCeilingStopsRedundantPostLoadRefills) {
+  Open(en::NodePool{.ceiling = Bytes(8 * kExtent),
+                    .fill = true,
+                    .refill_gap = Bytes(kExtent),
+                    .total_device_ceiling = Bytes(8 * kExtent)},
+       20);
+  ASSERT_EQ(node_->ReserveAvailable(), 8U);
+  node_->Run();
+  en::Mapped weights;
+  ASSERT_TRUE(node_->MapResident(weights, "weights", 6 * kExtent, pr::BackingKind::kDevice,
+                                 llmp::catalog::MemoryClass::kWeights,
+                                 llmp::catalog::Recovery::kPinned, 1));
+  const auto settle = [&] {
+    for (int i = 0; i < 20; ++i) {
+      (void)Occupancy();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  };
+  settle();
+  // 6 resident + 2 pooled = 8 == total_device_ceiling: zero redundant refills
+  // despite 14 extents of budget headroom.
+  EXPECT_EQ(node_->ReserveAvailable(), 2U);
+  EXPECT_EQ(node_->LiveBackings(), fixed_backings_ + 8U);
+  EXPECT_EQ(node_->pool_churn().refills, 0U);
+  EXPECT_LE(Occupancy() + (node_->ReserveAvailable() * kExtent), node_->budget().value());
+
+  // Drain the pool and restore: it regrows only to the remaining demand (2),
+  // not to ceiling (8) or headroom - gap (13).
+  EXPECT_EQ(node_->DrainPool(0), 2U);
+  EXPECT_EQ(node_->ReserveAvailable(), 0U);
+  node_->RestorePool();
+  const auto wait_reserve = [&](std::size_t want) {
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < give_up) {
+      (void)Occupancy();
+      if (node_->ReserveAvailable() == want) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return node_->ReserveAvailable() == want;
+  };
+  EXPECT_TRUE(wait_reserve(2U));
+  settle();
+  EXPECT_EQ(node_->ReserveAvailable(), 2U);
+  EXPECT_EQ(node_->pool_churn().refills, 2U);
+  EXPECT_LE(Occupancy() + (node_->ReserveAvailable() * kExtent), node_->budget().value());
+  ASSERT_TRUE(node_->RetireMapped(weights));
+  // Retiring returns the 6 handles to the pool (2 + 6 = 8), with no creates.
+  EXPECT_TRUE(Holds(8));
+  EXPECT_EQ(node_->pool_churn().refills, 2U);
+}
+
+// G8: batched regrowth on the running backing lane fills large grants cleanly
+// and respects lowered headroom mid-batch without exceeding the budget.
+TEST(HandleReserveBatch, BatchedRefillRespectsLoweredHeadroomAndReturnsUnusedGrant) {
+  sc::HandleReserve reserve(
+      {.allocation_class = 0, .size = Bytes(kExtent), .count = 32, .refill_batch = 16});
+  for (std::uint32_t i = 0; i < 4; ++i) reserve.KeepUnchecked(pr::BackingId(i, 1));
+  reserve.Manage(0);
+  ASSERT_TRUE(reserve.Rebalance(12, 0));  // grants 8
+  EXPECT_EQ(reserve.BeginRefillBatch(16), 8U);
+  // First create is in flight (in_flight=1, kept=4 -> 5 <= 12). Lowering
+  // headroom to 10 leaves room for 6 creates total, not 8, and sheds nothing.
+  (void)reserve.Rebalance(10, 0);
+  const auto mark = reserve.Mark();
+  EXPECT_TRUE(reserve.Settled(mark));  // non-shedding charge does not wait!
+  std::vector<pr::BackingId> made;
+  made.push_back(pr::BackingId(100, 1));  // create #0
+  for (std::size_t i = 1; i < 8; ++i) {
+    if (!reserve.AdvanceBatchCreate()) break;
+    made.push_back(pr::BackingId(static_cast<std::uint32_t>(100 + i), 1));
+  }
+  EXPECT_EQ(made.size(), 6U);  // stopped at lowered headroom (4 + 6 == 10)
+  EXPECT_TRUE(reserve.EndRefillBatch(made, 8U - made.size(), false, false));
+  EXPECT_EQ(reserve.size(), 10U);
+  EXPECT_EQ(reserve.shedding(), 0U);
+  EXPECT_EQ(reserve.target(), 10U);  // unused 2 slots did NOT resurrect stale grant
+}
+
+// G8: yielding early from a refill batch while headroom is unchanged returns
+// the unused slots to the grant so the remaining handles can still be refilled.
+TEST(HandleReserveBatch, BatchedRefillReturnsUnusedGrantWhenYieldingEarly) {
+  sc::HandleReserve reserve(
+      {.allocation_class = 0, .size = Bytes(kExtent), .count = 32, .refill_batch = 16});
+  reserve.Manage(0);
+  ASSERT_TRUE(reserve.Rebalance(10, 0));  // grants 10
+  EXPECT_EQ(reserve.BeginRefillBatch(16), 10U);
+  // Create 3 handles, then yield early (7 unused) without headroom dropping.
+  std::vector<pr::BackingId> made;
+  made.push_back(pr::BackingId(1, 1));
+  ASSERT_TRUE(reserve.AdvanceBatchCreate());
+  made.push_back(pr::BackingId(2, 1));
+  ASSERT_TRUE(reserve.AdvanceBatchCreate());
+  made.push_back(pr::BackingId(3, 1));
+  EXPECT_TRUE(reserve.EndRefillBatch(made, 7U, false, false));
+  EXPECT_EQ(reserve.size(), 3U);
+  EXPECT_EQ(reserve.target(), 10U);  // unused 7 returned to grant (target_grant > 0)
+  EXPECT_EQ(reserve.BeginRefillBatch(16), 7U);
+  EXPECT_FALSE(reserve.EndRefillBatch({}, 7U, false, false));
+  EXPECT_EQ(reserve.settling(), 0U);
+}
+
+// G8: a mid-batch create failure (known or unknown) keeps the handles created
+// before the failure, accounts for `unused = claimed - attempted`, and clamps
+// the managed ceiling (or counts lost backing) cleanly.
+TEST(HandleReserveBatch, BatchedRefillMidBatchFailureKeepsCreatedAndClampsCeiling) {
+  for (const bool unknown : {false, true}) {
+    SCOPED_TRACE(unknown);
+    sc::HandleReserve reserve(
+        {.allocation_class = 0, .size = Bytes(kExtent), .count = 16, .refill_batch = 8});
+    reserve.Manage(0);
+    ASSERT_TRUE(reserve.Rebalance(10, 0));  // grants 10
+    ASSERT_EQ(reserve.BeginRefillBatch(8), 8U);
+    // 3 succeeded, 4th failed (`attempted = 4`, `unused = 4`).
+    std::vector<pr::BackingId> made;
+    made.push_back(pr::BackingId(10, 1));
+    ASSERT_TRUE(reserve.AdvanceBatchCreate());
+    made.push_back(pr::BackingId(11, 1));
+    ASSERT_TRUE(reserve.AdvanceBatchCreate());
+    made.push_back(pr::BackingId(12, 1));
+    ASSERT_TRUE(reserve.AdvanceBatchCreate());
+    EXPECT_TRUE(reserve.EndRefillBatch(made, 4U, unknown, !unknown));
+    EXPECT_EQ(reserve.size(), 3U);
+    EXPECT_EQ(reserve.settling(), 0U);
+    if (!unknown) {
+      // Known failure clamped managed ceiling to 3 and zeroed grant.
+      EXPECT_EQ(reserve.target(), 3U);
+      EXPECT_EQ(reserve.BeginRefillBatch(8), 0U);
+    } else {
+      // Unknown failure counted 1 lost handle and did not return unused grant.
+      EXPECT_EQ(reserve.target(), 6U);  // 3 kept + 1 lost + 2 remaining unbatched grant
+    }
+  }
+}
+
+// G8: live BackingService::Run() batch preemption: when a command is queued
+// while create #0 of a refill batch is in flight, the lane stops the batch
+// after that single create, executes the command, and then resumes refilling
+// the returned unused grant up to the full headroom.
+TEST(BackingServicePool, RunningLaneBatchedRefillPreemptsOnQueuedCommandAndResumes) {
+  pr::fake::FakeDeviceMemory fake(2_MiB, 64_MiB);
+  GatedMemory memory(fake);
+  llmp::base::WakeFlag wake;
+  sc::CompletionBoard board(64, wake);
+  sc::BackingService service(
+      &memory, board, {.capacity = 64, .reserved = 16, .batch = 8},
+      sc::ReserveSettings{
+          .allocation_class = 0, .size = Bytes(kExtent), .count = 16, .refill_batch = 16});
+  service.ManageReserve(0);
+  service.Starting();
+  std::thread worker([&] { service.Run(); });
+
+  memory.Arm();
+  service.Rebalance(Bytes(10 * kExtent), 0);  // starts a batch of 10; create #0 blocks
+  memory.WaitEntered();
+
+  // Queue a command while create #0 is in flight: the batch must stop after
+  // create #0 (not after all 10) so the command runs immediately.
+  const auto op = board.Open();
+  ASSERT_EQ(service.Submit(sc::DeviceCommand{.operation = op, .work = sc::DeviceWork{}}),
+            llmp::base::PushResult::kAccepted);
+  memory.Open();
+
+  bool command_done = false;
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!command_done && std::chrono::steady_clock::now() < give_up) {
+    for (const auto& seen : board.Harvest(8)) {
+      if (seen.operation == op) command_done = true;
+    }
+    if (!command_done) std::this_thread::yield();
+  }
+  ASSERT_TRUE(command_done);
+  (void)board.Close(op);
+
+  // Unused grant was returned, so the lane finishes refilling all 10 handles.
+  while (service.ReserveAvailable() != 10U && std::chrono::steady_clock::now() < give_up) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(service.ReserveAvailable(), 10U);
+  EXPECT_EQ(fake.created_backings(), 10U);
+
+  service.Close();
+  worker.join();
+  EXPECT_TRUE(service.ReleaseReserve());
+  EXPECT_EQ(fake.backings(), 0U);
+}
+
 namespace {
 // Holds a provider call (a hook on the lane's thread) until opened.
 class Gate {

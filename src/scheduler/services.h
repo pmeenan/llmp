@@ -192,6 +192,10 @@ struct ReserveSettings {
   // host payments cause no release-and-create churn on the lane. Sheds
   // still follow the headroom itself (invariant 5).
   std::size_t refill_gap = 0;
+  // G8: maximum handles created in one refill batch on the backing lane.
+  // The lane checks for queued commands, sheds, and drains between creates,
+  // so an incoming command or shed still waits for at most one create.
+  std::size_t refill_batch = 32;
 };
 class HandleReserve {
  public:
@@ -237,28 +241,33 @@ class HandleReserve {
     if (managed_ && grant_ != 0) --grant_;
     if (transfer != nullptr) transfer->ConsumeLocked();
   }
-  // A refill may start now: one create is counted in flight, and the
-  // grant (managed) is used by one.
-  bool BeginRefill();
-  // The refill's outcome: kept (true), or, when the ceiling fell or a
-  // drain began meanwhile, shed (false: the lane releases it with the
-  // pool's other sheds, and a drain waits for it); or none. `lost`
-  // (unknown outcome) counts the backing that may exist against the
-  // ceiling for good. With `known_failure` while managed, the ceiling
-  // falls to what it holds: the pool grows no further (the device is
-  // short of memory), and loads create their own.
-  // Managed, a create that lands past the latest Rebalance's headroom (a
-  // charge moved it down meanwhile) is shed too, never kept past it.
+  // A refill batch may start now: up to `max_batch` creates are claimed
+  // from the grant (managed) and room under the ceiling; the first create
+  // is marked in flight immediately.
+  std::size_t BeginRefillBatch(std::size_t max_batch);
+  bool BeginRefill() { return BeginRefillBatch(1) == 1; }
+  // Lock-free gate before create #i (i >= 1) of an active refill batch:
+  // reserves the next in-flight slot and returns false if a drain, shed,
+  // or lowered headroom/refill-cap requires the batch to stop now.
+  bool AdvanceBatchCreate();
+  // The refill batch's outcome: `created` handles succeeded, `unused` claimed
+  // slots were not attempted (e.g. stopped early for a command or shed), and
+  // at most one handle failed (`lost` or `known_failure`). Returns true if at
+  // least one handle was kept.
+  bool EndRefillBatch(std::span<const providers::BackingId> created, std::size_t unused, bool lost,
+                      bool known_failure);
   bool EndRefill(std::optional<providers::BackingId> created, bool lost, bool known_failure);
   // The scheduler's thread: the budget's headroom beside the domain's
   // occupancy, in handles, and how many page-ins and evictions are in flight
   // (each may count one handle twice: charged and still kept, until the lane
   // has taken or kept it). Sheds what lies past the headroom even counting
-  // those, and grants what lies within it counting nothing twice. True if
-  // the lane has work (a shed, or a refill it may start). `seen`: the
-  // version it left, read under its lock, so a change another thread makes
-  // just after is never taken as seen.
-  bool Rebalance(std::size_t headroom, std::size_t transients, std::uint64_t* seen = nullptr);
+  // those, and grants what lies within it counting nothing twice. Optional
+  // `refill_cap` (G8) caps refills without affecting sheds. True if the lane
+  // has work (a shed, or a refill it may start). `seen`: the version it left,
+  // read under its lock, so a change another thread makes just after is never
+  // taken as seen.
+  bool Rebalance(std::size_t headroom, std::size_t transients, std::uint64_t* seen = nullptr,
+                 std::optional<std::size_t> refill_cap = std::nullopt);
   // Any thread: the ceiling, now at most `ceiling` (lowered, never raised),
   // with what lies past it shed, and the pool drained until RestoreCeiling:
   // it creates nothing (no refill), so it never grows back meanwhile; an
@@ -269,6 +278,7 @@ class HandleReserve {
     std::scoped_lock lock(mutex_);
     ceiling_ = settings_.count;
     drained_ = false;
+    attention_needed_.store(!shed_.empty(), std::memory_order_release);
     ++version_;
   }
   // The lane: handles shed, to release; then what became of them.
@@ -281,12 +291,11 @@ class HandleReserve {
     std::scoped_lock lock(mutex_);
     managed_ = true;
     grant_ = grant;
+    const std::size_t rem = RemainingLocked();
+    fill_ = grant > SIZE_MAX - rem ? SIZE_MAX : rem + grant;
     ++version_;
   }
-  ReserveSettings settings() const {
-    std::scoped_lock lock(mutex_);
-    return settings_;
-  }
+  ReserveSettings settings() const { return settings_; }
   std::size_t size() const {
     std::scoped_lock lock(mutex_);
     return kept_.size();
@@ -302,7 +311,7 @@ class HandleReserve {
   // created (a drained pool sheds what a create in flight makes).
   std::size_t settling() const {
     std::scoped_lock lock(mutex_);
-    return shedding_ + creating_;
+    return shedding_ + InFlightLocked();
   }
   // Moves whenever what it holds, or may create, changes (any thread).
   std::uint64_t version() const { return version_.load(std::memory_order_acquire); }
@@ -332,17 +341,23 @@ class HandleReserve {
   bool Fits(const ShedMark& mark, std::size_t* excess = nullptr) const;
 
  private:
-  std::size_t RemainingLocked() const { return kept_.size() + lost_ + creating_; }
+  std::size_t InFlightLocked() const {
+    return creating_ == 0 ? 0 : batch_allocated_.load(std::memory_order_seq_cst);
+  }
+  std::size_t RemainingLocked() const { return kept_.size() + lost_ + InFlightLocked(); }
+  std::size_t ClaimedLocked() const { return kept_.size() + lost_ + creating_; }
   // What counts against the ceiling for a shed or a keep: drained, a
   // create in flight is shed when it ends (EndRefill), so it is not.
-  std::size_t HeldLocked() const { return kept_.size() + lost_ + (drained_ ? 0 : creating_); }
+  std::size_t HeldLocked() const {
+    return kept_.size() + lost_ + (drained_ ? 0 : InFlightLocked());
+  }
 
   // Tokens retain only this ledger, never the lane or its provider. Taking or
   // returning backing and updating its transfer share exactly this mutex.
   std::shared_ptr<RegionPoolTransfer::State> transfers_ =
       std::make_shared<RegionPoolTransfer::State>();
   std::mutex& mutex_ = transfers_->mutex;
-  ReserveSettings settings_;
+  const ReserveSettings settings_;
   std::size_t ceiling_ = 0;
   std::vector<providers::BackingId> kept_;
   std::vector<providers::BackingId> shed_;  // taken out of kept_, for the lane to release
@@ -351,6 +366,10 @@ class HandleReserve {
   std::size_t creating_ = 0;
   bool managed_ = false;
   std::size_t grant_ = 0;
+  std::size_t fill_ = 0;
+  std::atomic<std::size_t> batch_allocated_{0};
+  std::atomic<std::size_t> batch_limit_{0};
+  std::atomic<bool> attention_needed_{false};
   // A shed's release was refused: none until the lane's next command.
   bool shed_refused_ = false;
   // SetCeiling's, until RestoreCeiling: no refill.
@@ -723,8 +742,10 @@ class DeviceService {
 // mistake is refused rather than raced.
 //
 // It keeps the handle pool (HandleReserve): between commands it releases
-// what the pool shed and creates what the pool may refill, one at a time,
-// so a command waits for one provider call at most.
+// what the pool shed and refills in batches of up to ReserveSettings::
+// refill_batch (default 32) in Run(), yielding between creates whenever a
+// command, shed, or drain arrives so a command waits for one provider call
+// at most (Turn() refills one handle per turn).
 class BackingService {
  public:
   BackingService(providers::DeviceMemory* memory, CompletionBoard& board, QueueSettings queue,
@@ -764,8 +785,10 @@ class BackingService {
   void ManageReserve(std::size_t grant) { reserve_.Manage(grant); }
   // The scheduler's thread, each turn: the budget less the domain's
   // occupancy, and the page-ins and evictions in flight
-  // (HandleReserve::Rebalance). Wakes the lane if the pool has work for it.
-  void Rebalance(Bytes headroom, std::size_t transients);
+  // (HandleReserve::Rebalance). Optional `refill_cap` (G8) caps refills
+  // without affecting sheds. Wakes the lane if the pool has work for it.
+  void Rebalance(Bytes headroom, std::size_t transients,
+                 std::optional<Bytes> refill_cap = std::nullopt);
   std::shared_ptr<RegionPoolTransfer> BeginRegionTransfer(std::size_t allocation_class, Bytes size,
                                                           std::size_t count, bool growing) {
     return reserve_.BeginTransfer(allocation_class, size, count, growing);
@@ -809,8 +832,9 @@ class BackingService {
 
  private:
   void Handle(DeviceCommand& command);
-  // Creates one pool backing if the pool may refill: true if it did.
-  bool Refill();
+  // Creates up to `max_batch` pool backings if the pool may refill: true if
+  // at least one was attempted and succeeded (or shed for the next release).
+  bool Refill(std::size_t max_batch = 1);
   // Releases what the pool shed: true if there was any.
   bool ReleaseShed();
   // A drain's wait looks again (DrainReserve).
@@ -834,6 +858,7 @@ class BackingService {
   // The scheduler's thread only: Rebalance's last inputs.
   std::uint64_t last_headroom_ = ~std::uint64_t{0};
   std::size_t last_transients_ = 0;
+  std::uint64_t last_refill_cap_ = ~std::uint64_t{0};
   std::uint64_t last_version_ = ~std::uint64_t{0};
 
   providers::DeviceMemory* memory_;

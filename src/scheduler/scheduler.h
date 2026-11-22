@@ -452,6 +452,15 @@ struct SchedulerSettings {
   // (BackingService::Rebalance, at the end of every turn; D-124 as amended
   // 2026-10-25). None: the pool, if any, is left to itself.
   std::optional<catalog::DomainId> pool_domain = std::nullopt;
+  // G8: total device-backing cap across all configured models (weights +
+  // pageable workspace + state capacity + image growth). When nonzero, pool
+  // refills stop at `max(0, cap - resident_paged_device)` so a model load
+  // that already drew its handles from the pool does not trigger redundant
+  // post-load regrowth creates. Sheds still follow the budget headroom alone.
+  Bytes pool_total_device_ceiling = {};
+  // Startup resident scratch occupancy (excluded from resident_paged_device
+  // when the workspace is resident for the node's life).
+  Bytes pool_startup_scratch = {};
 };
 
 // The lanes the scheduler publishes to; any may be absent (its work is

@@ -529,7 +529,10 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
   // calls the device-memory provider (device_memory.h). Its handle pool
   // stays within the budget's headroom: the scheduler rebalances it each
   // turn (SchedulerSettings::pool_domain).
-  const std::uint64_t occupied = catalog_.OccupancyOf(domain_).Total().value();
+  const catalog::Occupancy startup_occupancy = catalog_.OccupancyOf(domain_);
+  const std::uint64_t occupied = startup_occupancy.Total().value();
+  const Bytes startup_scratch =
+      startup_occupancy.by_class[static_cast<std::size_t>(catalog::MemoryClass::kScratch)];
   const auto headroom = static_cast<std::size_t>(
       budget.value() > occupied ? (budget.value() - occupied) / kPagedExtent : 0);
   const std::size_t ceiling = [&]() -> std::size_t {
@@ -572,12 +575,15 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
   for (std::size_t i = 0; i < settings_.slots; ++i) {
     landing.slots.push_back(zone_.base + (i * settings_.slot_bytes));
   }
-  sc::SchedulerSettings scheduling{.tasks = 16,
-                                   .budget = budget,
-                                   .lazy_handoff = settings_.lazy_handoff,
-                                   .landing = landing,
-                                   .observer = settings_.observer,
-                                   .pool_domain = domain_};
+  sc::SchedulerSettings scheduling{
+      .tasks = 16,
+      .budget = budget,
+      .lazy_handoff = settings_.lazy_handoff,
+      .landing = landing,
+      .observer = settings_.observer,
+      .pool_domain = domain_,
+      .pool_total_device_ceiling = pool.has_value() ? pool->total_device_ceiling : Bytes(),
+      .pool_startup_scratch = startup_scratch};
   if (settings_.poll_window) {
     scheduling.poll_window = *settings_.poll_window;  // a diagnostic (NodeSettings)
   }

@@ -15,6 +15,7 @@
 #ifndef LLMP_BASE_BOUNDED_QUEUE_H_
 #define LLMP_BASE_BOUNDED_QUEUE_H_
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -69,6 +70,7 @@ class BoundedQueue {
       }
       ring_[(head_ + count_) % ring_.size()].emplace(std::move(value));
       ++count_;
+      approx_count_.store(count_, std::memory_order_release);
     }
     ready_.notify_one();
     return PushResult::kAccepted;
@@ -102,6 +104,9 @@ class BoundedQueue {
     const std::scoped_lock lock(mutex_);
     return count_;
   }
+  // Lock-free hint for idle background loops (e.g. pool refills) to yield
+  // promptly when a command arrives.
+  bool empty_approx() const { return approx_count_.load(std::memory_order_acquire) == 0; }
   // Closed, with nothing left to pop: its consumer can stop.
   bool drained() const {
     const std::scoped_lock lock(mutex_);
@@ -118,6 +123,7 @@ class BoundedQueue {
     ring_[head_].reset();
     head_ = (head_ + 1) % ring_.size();
     --count_;
+    approx_count_.store(count_, std::memory_order_release);
     return value;
   }
 
@@ -127,6 +133,7 @@ class BoundedQueue {
   std::size_t ordinary_;
   std::size_t head_ = 0;
   std::size_t count_ = 0;
+  std::atomic<std::size_t> approx_count_{0};
   bool closed_ = false;
 };
 

@@ -232,6 +232,12 @@ struct NodePool {
   // and go within it, with no release and create on the backing lane.
   // NOLINTNEXTLINE(readability-redundant-member-init)
   base::Bytes refill_gap = base::Bytes();  // none: refills fill the headroom
+  // G8: total device-backing cap across all configured models (weights +
+  // pageable workspace + state capacity + image growth). When nonzero, pool
+  // refills stop at `max(0, total_device_ceiling - resident_paged_device)` so
+  // handles drawn by a model load are not redundantly recreated behind it.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  base::Bytes total_device_ceiling = base::Bytes();
 };
 // The runtime's refill gap (NodePool::refill_gap; pre-registered in
 // docs/experiments/m35-gpt-oss-120b/g7-refill-gap.md): 128 handles, many

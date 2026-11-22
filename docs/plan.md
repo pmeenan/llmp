@@ -795,10 +795,7 @@ D1, D2 and T9 landed; details in the audit above):
       launch, the old shared-memory callers), so it needs a rewrite onto upstream's
       current process-tile loop and tile list, then G6c's own product A/B, model
       runs and identity dumps, with a new patch number past 0021.
-- [ ] **G7/G8** G7 landed (refill slack); the remaining decode cost of per-step
-      pool churn is unproven. G8: about 24,000 once-per-run pool regrowth
-      creates after a load (1.6-1.8 s of lane time; 95 s unexplained on the
-      pre-G3 arm); check swap-table first-output times and batch the creates.
+- [x] **G7/G8** G7 proven closed (0 per-step sheds/releases on `qwen38-gguf C1 --sample 1` and `swap_table gemma2` under `kPoolRefillGap = 256 MiB`). G8 landed (`NodePool::total_device_ceiling` caps refills to remaining device demand; `BackingService::Refill` batches legitimate regrowth up to 32 handles with lock-free 1-create preemption): `qwen38-gguf` post-load refills 23,501–23,507 (1.72–2.05 s) → 0 (0 ms), peak 112.5–113.5 → 66.7–67.4 GiB; `swap_table gemma2` refills 46,408 (3.28 s) → 0 (0 ms), peak 114.1 → 80.6 GiB, lowest `MemAvailable` 2.67 → 36.10 GiB, 6/6 rows exact ([report](experiments/m35-g7-g8/README.md)).
 - [ ] **S1 owed** (`lower.cc`, I1/I2 lowering): *S1 done 2026-11-13*
       (docs/experiments/m35-s1-lane-scratch/): the fixed `kLaneScratchBytes`
       is gone; each program reports its lane need and setup sizes the lanes

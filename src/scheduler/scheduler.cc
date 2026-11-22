@@ -1132,10 +1132,27 @@ void Scheduler::RebalancePool() {
   // The pool's empty handles are not occupancy (D-124), so they stay
   // within what the budget leaves beside it (invariant 5): the lane sheds
   // what lies past that headroom and refills only within it.
-  const Bytes occupancy = catalog_.OccupancyOf(*settings_.pool_domain).Total();
+  const catalog::Occupancy occ = catalog_.OccupancyOf(*settings_.pool_domain);
+  const Bytes occupancy = occ.Total();
   const Bytes limit = budget();
   const Bytes headroom = occupancy < limit ? Bytes(limit.value() - occupancy.value()) : Bytes();
-  lanes_.backing->Rebalance(headroom, loads_.size() + evictions_.size());
+  std::optional<Bytes> refill_cap;
+  if (settings_.pool_total_device_ceiling.value() != 0) {
+    const auto cls = [&](catalog::MemoryClass c) {
+      return occ.by_class[static_cast<std::size_t>(c)].value();
+    };
+    const std::uint64_t scratch = cls(catalog::MemoryClass::kScratch);
+    const std::uint64_t paged_scratch = scratch > settings_.pool_startup_scratch.value()
+                                            ? scratch - settings_.pool_startup_scratch.value()
+                                            : 0;
+    const std::uint64_t resident_device = cls(catalog::MemoryClass::kWeights) +
+                                          cls(catalog::MemoryClass::kRoutedExperts) +
+                                          cls(catalog::MemoryClass::kLiveState) +
+                                          cls(catalog::MemoryClass::kRetainedState) + paged_scratch;
+    const std::uint64_t total_cap = settings_.pool_total_device_ceiling.value();
+    refill_cap = Bytes(total_cap > resident_device ? total_cap - resident_device : 0);
+  }
+  lanes_.backing->Rebalance(headroom, loads_.size() + evictions_.size(), refill_cap);
 }
 
 Bytes Scheduler::SetBudget(Bytes budget, catalog::DomainId domain) {

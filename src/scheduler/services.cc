@@ -714,46 +714,95 @@ bool HandleReserve::Keep(std::size_t allocation_class, Bytes size, providers::Ba
   return true;
 }
 
-bool HandleReserve::BeginRefill() {
+std::size_t HandleReserve::BeginRefillBatch(std::size_t max_batch) {
+  if (max_batch == 0) return 0;
   std::scoped_lock lock(mutex_);
-  if (settings_.count == 0 || drained_ || RemainingLocked() >= ceiling_ ||
+  if (settings_.count == 0 || drained_ || ClaimedLocked() >= ceiling_ ||
       (managed_ && grant_ == 0)) {
+    return 0;
+  }
+  const std::size_t room = ceiling_ - ClaimedLocked();
+  std::size_t n = std::min(max_batch, room);
+  if (managed_) {
+    n = std::min(n, grant_);
+    grant_ -= n;
+  }
+  creating_ += n;
+  batch_allocated_.store(1, std::memory_order_seq_cst);
+  batch_limit_.store(n, std::memory_order_seq_cst);
+  ++version_;
+  return n;
+}
+
+bool HandleReserve::AdvanceBatchCreate() {
+  const std::size_t next = batch_allocated_.fetch_add(1, std::memory_order_seq_cst) + 1;
+  if (attention_needed_.load(std::memory_order_seq_cst) ||
+      next > batch_limit_.load(std::memory_order_seq_cst)) {
+    batch_allocated_.fetch_sub(1, std::memory_order_seq_cst);
     return false;
   }
-  if (managed_) --grant_;
-  ++creating_;
-  ++version_;
   return true;
+}
+
+bool HandleReserve::EndRefillBatch(std::span<const providers::BackingId> created,
+                                   std::size_t unused, bool lost, bool known_failure) {
+  std::scoped_lock lock(mutex_);
+  const std::size_t failed = (lost || known_failure) ? 1U : 0U;
+  const std::size_t claimed = created.size() + unused + failed;
+  base::Check(creating_ >= claimed, "refill batch ended more creates than it began");
+  creating_ -= claimed;
+  if (creating_ == 0) {
+    batch_allocated_.store(0, std::memory_order_seq_cst);
+    batch_limit_.store(0, std::memory_order_seq_cst);
+  }
+  refills_ended_ += claimed;
+  if (lost) ++lost_;
+  bool any_kept = false;
+  bool any_shed = false;
+  for (const providers::BackingId backing : created) {
+    if (drained_ || RemainingLocked() >= ceiling_ || (managed_ && RemainingLocked() >= allowed_)) {
+      // The ceiling fell, a drain began, or a charge lowered the headroom,
+      // meanwhile: shed, not kept, so the lane's release accounts for it (a
+      // refusal keeps it, an unknown outcome counts it lost) and a drain, or
+      // the charge (Mark), waits for it.
+      shed_.push_back(backing);
+      ++shedding_;
+      ++shed_total_;
+      ++shed_handles_;
+      any_shed = true;
+    } else {
+      kept_.push_back(backing);
+      any_kept = true;
+    }
+  }
+  if (any_shed) ++shed_events_;
+  // Never raised: a drain's lowered ceiling stays (a shed the provider
+  // refused may have left the pool above it).
+  if (known_failure && managed_) {
+    ceiling_ = std::min(ceiling_, RemainingLocked());
+    grant_ = 0;
+  } else if (managed_ && unused != 0 && !drained_ && !lost) {
+    const std::size_t pooled = ClaimedLocked() + shedding_;
+    const std::size_t room = ceiling_ > ClaimedLocked() ? ceiling_ - ClaimedLocked() : 0;
+    const std::size_t target_grant = std::min(fill_ > pooled ? fill_ - pooled : 0, room);
+    grant_ = std::min(grant_ + unused, target_grant);
+  }
+  attention_needed_.store(drained_ || !shed_.empty(), std::memory_order_release);
+  ++version_;
+  return any_kept;
 }
 
 bool HandleReserve::EndRefill(std::optional<providers::BackingId> created, bool lost,
                               bool known_failure) {
-  std::scoped_lock lock(mutex_);
-  --creating_;
-  ++refills_ended_;
-  ++version_;
-  if (lost) ++lost_;
-  // Never raised: a drain's lowered ceiling stays (a shed the provider
-  // refused may have left the pool above it).
-  if (known_failure && managed_) ceiling_ = std::min(ceiling_, RemainingLocked());
-  if (!created) return false;
-  if (drained_ || RemainingLocked() >= ceiling_ || (managed_ && RemainingLocked() >= allowed_)) {
-    // The ceiling fell, a drain began, or a charge lowered the headroom,
-    // meanwhile: shed, not kept, so the lane's release accounts for it (a
-    // refusal keeps it, an unknown outcome counts it lost) and a drain, or
-    // the charge (Mark), waits for it.
-    shed_.push_back(*created);
-    ++shedding_;
-    ++shed_total_;
-    ++shed_events_;
-    ++shed_handles_;
-    return false;
+  if (created) {
+    const std::array one = {*created};
+    return EndRefillBatch(one, 0, lost, known_failure);
   }
-  kept_.push_back(*created);
-  return true;
+  return EndRefillBatch({}, (lost || known_failure) ? 0U : 1U, lost, known_failure);
 }
 
-bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std::uint64_t* seen) {
+bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std::uint64_t* seen,
+                              std::optional<std::size_t> refill_cap) {
   std::scoped_lock lock(mutex_);
   if (!managed_) {
     if (seen != nullptr) *seen = version_;
@@ -769,6 +818,29 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
   const std::size_t most = std::min(allowed, ceiling_);
   allowed_ = allowed;
   refused_at_rebalance_ = refused_total_;
+  // A refill stops `refill_gap` handles short of the headroom (G7): the
+  // band between is where transient charges come and go without churn.
+  // Optional `refill_cap` (G8) further caps refills to remaining device demand
+  // without affecting sheds.
+  const std::size_t gap = settings_.refill_gap;
+  std::size_t fill = headroom > gap ? headroom - gap : 0;
+  if (refill_cap.has_value()) {
+    fill = std::min(fill, *refill_cap);
+  }
+  fill_ = fill;
+  // Cap any active refill batch BEFORE reading InFlightLocked() (seq_cst pair
+  // with AdvanceBatchCreate) so the batch cannot grow past the new headroom or
+  // refill cap.
+  if (creating_ != 0) {
+    const std::size_t used = kept_.size() + lost_;
+    const std::size_t can_fit_most = (!drained_ && most > used) ? (most - used) : 0;
+    const std::size_t can_fit_fill = (!drained_ && fill > used) ? (fill - used) : 0;
+    const std::size_t can_fit = std::min(can_fit_most, can_fit_fill);
+    std::size_t cur = batch_limit_.load(std::memory_order_relaxed);
+    while (can_fit < cur &&
+           !batch_limit_.compare_exchange_weak(cur, can_fit, std::memory_order_seq_cst)) {
+    }
+  }
   std::size_t shed = 0;
   if (!shed_refused_ && HeldLocked() > most) {
     shed = std::min(kept_.size(), HeldLocked() - most);
@@ -781,20 +853,25 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
     ++shed_events_;
     shed_handles_ += shed;
   }
+  if (creating_ != 0) {
+    const std::size_t used = kept_.size() + lost_;
+    const std::size_t can_fit_most = (!drained_ && most > used) ? (most - used) : 0;
+    if (shed != 0 || drained_ || !shed_.empty() || can_fit_most < InFlightLocked()) {
+      attention_needed_.store(true, std::memory_order_seq_cst);
+    }
+  } else if (shed != 0 || drained_ || !shed_.empty()) {
+    attention_needed_.store(true, std::memory_order_release);
+  }
   // What stays past the headroom: a refused shed's handles (skipped until
   // the lane's next command), or backing lost to unknown outcomes. A create
   // in flight is not: it is shed when it lands (EndRefill).
   const std::size_t held = kept_.size() + lost_;
   unshed_ = held > allowed ? held - allowed : 0;
-  // Everything it holds counts here, the handles on their way out too:
-  // what it may create is certainly within the headroom.
-  const std::size_t pooled = RemainingLocked() + shedding_;
-  const std::size_t room =
-      !drained_ && ceiling_ > RemainingLocked() ? ceiling_ - RemainingLocked() : 0;
-  // A refill stops `refill_gap` handles short of the headroom (G7): the
-  // band between is where transient charges come and go without churn.
-  const std::size_t gap = settings_.refill_gap;
-  const std::size_t fill = headroom > gap ? headroom - gap : 0;
+  // Everything it holds counts here, the handles on their way out and the
+  // active batch's claimed slots too: what it may create is certainly within
+  // the headroom.
+  const std::size_t pooled = ClaimedLocked() + shedding_;
+  const std::size_t room = !drained_ && ceiling_ > ClaimedLocked() ? ceiling_ - ClaimedLocked() : 0;
   const std::size_t grant = std::min(fill > pooled ? fill - pooled : 0, room);
   if (shed != 0 || grant != grant_) ++version_;
   grant_ = grant;
@@ -806,6 +883,8 @@ std::size_t HandleReserve::SetCeiling(std::size_t ceiling) {
   std::scoped_lock lock(mutex_);
   ceiling_ = std::min(ceiling_, ceiling);
   drained_ = true;  // first: a create in flight is shed when it ends
+  batch_limit_.store(0, std::memory_order_seq_cst);
+  attention_needed_.store(true, std::memory_order_seq_cst);
   std::size_t shed = 0;
   if (HeldLocked() > ceiling_) {
     shed = std::min(kept_.size(), HeldLocked() - ceiling_);
@@ -823,7 +902,9 @@ std::size_t HandleReserve::SetCeiling(std::size_t ceiling) {
 
 std::vector<providers::BackingId> HandleReserve::TakeShed() {
   std::scoped_lock lock(mutex_);
-  return std::exchange(shed_, {});
+  auto taken = std::exchange(shed_, {});
+  attention_needed_.store(drained_, std::memory_order_release);
+  return taken;
 }
 
 void HandleReserve::Shed(std::size_t released, std::span<const providers::BackingId> refused,
@@ -864,15 +945,16 @@ HandleReserve::ShedMark HandleReserve::Mark() const {
   // once the lane's next command cleared shed_refused_, shed again there
   // and counted in this mark.
   ShedMark mark{.shed = shed_total_, .refills = refills_ended_, .refused = refused_at_rebalance_};
-  if (creating_ != 0) {
+  const std::size_t in_flight = InFlightLocked();
+  if (in_flight != 0) {
     // A refill in flight past the headroom (or the ceiling, or any while
     // drained) is shed when it lands: the mark waits for it to end and be
     // released. One within the headroom is the pool regrowing: not waited for.
     const std::size_t most = std::min(allowed_, ceiling_);
-    const std::size_t held = kept_.size() + lost_ + creating_;
+    const std::size_t held = kept_.size() + lost_ + in_flight;
     // NOLINTBEGIN(readability-avoid-nested-conditional-operator): parenthesized, one statement
     const std::size_t owed =
-        drained_ ? creating_ : (held > most ? std::min(creating_, held - most) : 0);
+        drained_ ? in_flight : (held > most ? std::min(in_flight, held - most) : 0);
     // NOLINTEND(readability-avoid-nested-conditional-operator)
     if (owed != 0) {
       mark.refills += creating_;
@@ -902,8 +984,8 @@ bool HandleReserve::Fits(const ShedMark& mark, std::size_t* excess) const {
 std::size_t HandleReserve::target() const {
   std::scoped_lock lock(mutex_);
   if (!managed_) return ceiling_;
-  const std::size_t remaining = RemainingLocked();
-  const std::size_t aim = grant_ > SIZE_MAX - remaining ? SIZE_MAX : remaining + grant_;
+  const std::size_t claimed = ClaimedLocked();
+  const std::size_t aim = grant_ > SIZE_MAX - claimed ? SIZE_MAX : claimed + grant_;
   return std::min(ceiling_, aim);
 }
 
@@ -1488,41 +1570,64 @@ void BackingService::Handle(DeviceCommand& command) {
   (void)board_.Accept(command.operation, Acceptance::kNotStarted);  // not VMM work
 }
 
-bool BackingService::Refill() {
+bool BackingService::Refill(std::size_t max_batch) {
   // Closed and drained: the lane is stopping, and what it would create
   // now would only be released.
-  if (memory_ == nullptr || !refill_ok_ || refill_lost_ || queue_.drained() ||
-      !reserve_.BeginRefill()) {
+  constexpr std::size_t kMaxRefillBatch = 64;
+  const std::size_t want = std::min(max_batch, kMaxRefillBatch);
+  if (memory_ == nullptr || !refill_ok_ || refill_lost_ || queue_.drained() || want == 0) {
+    return false;
+  }
+  const std::size_t claimed = reserve_.BeginRefillBatch(want);
+  if (claimed == 0) {
     return false;
   }
   const ReserveSettings settings = reserve_.settings();
-  creates_.Attempt(true);
+  std::array<providers::BackingId, kMaxRefillBatch> created_handles{};
+  std::size_t created_count = 0;
+  std::size_t attempted = 0;
+  bool lost = false;
+  bool known_failure = false;
   const auto began = std::chrono::steady_clock::now();
-  const auto created = memory_->Create(settings.allocation_class, settings.size);
+  for (std::size_t i = 0; i < claimed; ++i) {
+    if (i > 0) {
+      if (queue_.drained() || !queue_.empty_approx() || !reserve_.AdvanceBatchCreate()) {
+        break;
+      }
+    }
+    ++attempted;
+    creates_.Attempt(true);
+    const auto created = memory_->Create(settings.allocation_class, settings.size);
+    creates_.Completed(true);
+    if (!created) {
+      creates_.Failed(true, created.error());
+      // Known: tried again after the next command (unmanaged), or never past
+      // what the pool holds (managed: the device is short). Unknown: the
+      // provider's state is not what the pool's count says, so it is left
+      // short, the backing that may exist counted in its place.
+      refill_ok_ = false;
+      refill_lost_ = created.error().error == providers::ProviderError::kUnknown;
+      lost = refill_lost_;
+      known_failure = !refill_lost_;
+      break;
+    }
+    created_handles[created_count++] = *created;
+  }
   refill_ns_.fetch_add(
       static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - began)
                                      .count()),
       std::memory_order_relaxed);
-  refills_.fetch_add(1, std::memory_order_relaxed);
-  creates_.Completed(true);
-  if (!created) {
-    creates_.Failed(true, created.error());
-    // Known: tried again after the next command (unmanaged), or never past
-    // what the pool holds (managed: the device is short). Unknown: the
-    // provider's state is not what the pool's count says, so it is left
-    // short, the backing that may exist counted in its place.
-    refill_ok_ = false;
-    refill_lost_ = created.error().error == providers::ProviderError::kUnknown;
-    (void)reserve_.EndRefill(std::nullopt, refill_lost_, !refill_lost_);
-    NotifyDrain();
-    return false;
-  }
+  refills_.fetch_add(attempted, std::memory_order_relaxed);
+  const std::size_t unused = claimed - attempted;
   // Kept, or shed (a drain began meanwhile) for the next ReleaseShed:
-  // progress either way, so the lane releases it before it waits.
-  (void)reserve_.EndRefill(*created, false, false);
+  // progress either way when at least one handle was created, so the lane
+  // releases it before it waits.
+  (void)reserve_.EndRefillBatch(
+      std::span<const providers::BackingId>(created_handles.data(), created_count), unused, lost,
+      known_failure);
   NotifyDrain();
-  return true;
+  return created_count > 0;
 }
 
 bool BackingService::ReleaseShed() {
@@ -1604,22 +1709,32 @@ std::size_t BackingService::Preallocate(std::size_t count, std::string* failure)
   return made;
 }
 
-void BackingService::Rebalance(Bytes headroom, std::size_t transients) {
+void BackingService::Rebalance(Bytes headroom, std::size_t transients,
+                               std::optional<Bytes> refill_cap) {
   const Bytes size = reserve_.settings().size;
   if (size.value() == 0) return;
   const std::uint64_t handles = headroom.value() / size.value();
+  const std::uint64_t cap_handles =
+      refill_cap.has_value() ? (refill_cap->value() / size.value()) : ~std::uint64_t{0};
   const std::uint64_t version = reserve_.version();
-  if (handles == last_headroom_ && transients == last_transients_ && version == last_version_) {
+  if (handles == last_headroom_ && transients == last_transients_ &&
+      cap_handles == last_refill_cap_ && version == last_version_) {
     return;
   }
   last_headroom_ = handles;
   last_transients_ = transients;
+  last_refill_cap_ = cap_handles;
   // The version Rebalance left under the pool's lock, not a later read: a
   // lane's change just after (a refused shed's flag cleared, a create
   // kept) is then seen at the next turn instead of skipped.
+  const std::optional<std::size_t> cap =
+      refill_cap.has_value()
+          ? std::optional<std::size_t>(
+                cap_handles > SIZE_MAX ? SIZE_MAX : static_cast<std::size_t>(cap_handles))
+          : std::nullopt;
   const bool work =
       reserve_.Rebalance(handles > SIZE_MAX ? SIZE_MAX : static_cast<std::size_t>(handles),
-                         transients, &last_version_);
+                         transients, &last_version_, cap);
   if (work) Wake();
 }
 
@@ -1694,7 +1809,7 @@ bool BackingService::Turn() {
     progress = true;
   }
   progress = ReleaseShed() || progress;
-  return progress || Refill();
+  return progress || Refill(1);
 }
 
 void BackingService::Run() {
@@ -1702,13 +1817,14 @@ void BackingService::Run() {
     std::scoped_lock lock(mu_);
     worker_running_ = true;
   }
+  const std::size_t refill_batch = std::max<std::size_t>(1, reserve_.settings().refill_batch);
   const std::stop_token never;
   while (true) {
     (void)ReleaseShed();
     std::optional<DeviceCommand> command = queue_.TryPop();
     if (!command) {
-      if (Refill()) {
-        continue;  // one at a time, so a command waits for one create at most
+      if (Refill(refill_batch)) {
+        continue;  // yields between creates on queued command, shed, or drain
       }
       command = queue_.Pop(never);
       if (!command) {

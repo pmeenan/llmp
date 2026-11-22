@@ -1202,8 +1202,16 @@ outputs (4.9 GB at gpt-oss's 6,144 rows) then sat beside handles not yet
 released, exhausted the host, and the OOM killer ended the runtime
 ([report](experiments/m35-gpt-oss-120b/README.md#4c-g3-the-silent-death-past-chunk-4096-was-the-node-pools-lag-2026-11-06)).
 The pool's refills stop 256 MiB short of the headroom (G7,
-`engine::kPoolRefillGap`, `scheduler::ReserveSettings::refill_gap`).
-Sheds still follow the headroom itself. Before this, a decode step's host
+`engine::kPoolRefillGap`, `scheduler::ReserveSettings::refill_gap`), and
+in dedicated serving are also capped to remaining device demand
+(`engine::NodePool::total_device_ceiling`, G8: `max_device_bytes` less
+resident paged device extents) so handles drawn by a model load are not
+redundantly recreated behind it when budget headroom exceeds the server's
+total device footprint. Legitimate pool regrowth (e.g. after a drain or
+large host charge) runs in batches of up to 32 handles on the backing lane
+(`ReserveSettings::refill_batch`), yielding between creates whenever a
+command, shed, or drain arrives. Sheds still follow the headroom itself.
+Before G7, a decode step's host
 payments crossed a 2 MiB boundary and shed one to three handles. The step
 then waited for their release, and once the payments returned, the lane
 created the handles again: 1.1 to 2.1 releases and creates a step, before

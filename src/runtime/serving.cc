@@ -1038,7 +1038,8 @@ Status Server::Start(bool snapshot) {
     node_pool = engine::NodePool{
         .ceiling = base::Bytes(std::min(max_device_bytes, headroom.value_or(max_device_bytes))),
         .fill = true,
-        .refill_gap = base::Bytes(engine::kPoolRefillGap)};
+        .refill_gap = base::Bytes(engine::kPoolRefillGap),
+        .total_device_ceiling = base::Bytes(max_device_bytes)};
   }
   // The host's memory beside its page cache, before the node takes its
   // own and after (RE-057): a large Cached with MemFree below what the
