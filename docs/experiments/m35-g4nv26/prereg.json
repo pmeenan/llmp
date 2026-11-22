@@ -1,0 +1,24 @@
+{
+ "format": "llmp-g4nv26-prereg/1",
+ "name": "G4-NV-26B: nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00 against vLLM and transformers BF16 truth",
+ "written": "2026-11-22, after import succeeded and before any reference, truth, or native logit/speed run",
+ "main": "e2d73800",
+ "checkpoint": "nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6 (ModelOpt 0.43.0rc2 NVFP4 group 16, FP8 KV scales; experts NVFP4, attention/dense mlp/router/lm_head/vision BF16)",
+ "truth": "transformers BF16 (llmp-hf-reference:20261103) on google/gemma-4-26B-A4B-it@4d7ae4984b7db7de8f8457170b3f1a419ee76d52, sdpa (governing) and eager (truth self-variance)",
+ "reference": "vLLM (llmp-vllm-reference:20261103) on the staged NVFP4 checkpoint, --max-num-seqs 1, --enforce-eager, --kv-cache-dtype auto, raw_logprobs, at max-num-batched-tokens 2560, 3072, 4096 (vLLM requires >= max_tokens_per_mm_item=2496)",
+ "prompts": "Gemma 4 turn format (quality_turn_format): 5 texts (F16 short + 4 corpus docs at offsets 2048, 6144, 10240, 14336), each wrapped in <bos> + GEMMA4_TURN; 5,115 scored text rows",
+ "quality": {
+  "native_geometry": "llmp-runtime, one slot, F16 K/V, production defaults, prefill chunks 512, 8, and 1",
+  "bounds_rule": "D2f-2/G4-31 truth-spread rule (truth_spread_bounds.py, bounds written to bounds-nvfp4-truthspread-turn-text.json before any native dump, never edited): per statistic (mean |dNLL|, hard mismatches at 0.5-nat near-tie, |PPL change|), bound = max(vLLM geometries vs truth, vLLM pairwise, eager vs sdpa truth) + (max - min over vLLM geometries vs truth). Native passes if every statistic at 512-, 8-, and 1-row chunks is within its bound. Native vs vLLM directly is also reported.",
+  "fallback_if_vllm_unsupported": "If vLLM refuses or crashes on Gemma-4-26B-A4B-NVFP4, compare native directly against transformers BF16 truth and record the vLLM failure."
+ },
+ "speed": {
+  "comparator": "vLLM on the same checkpoint and Spark, --max-model-len 16384, --gpu-memory-utilization 0.6, CUDA graphs on, no prefix cache, --kv-cache-dtype auto; native production defaults, F16 K/V, context 16384",
+  "cells": "8K prefill + 128-token decode (3 repeats) and C1/C2/C4 decode after 1,024-token prompts (128 tokens, 3 repeats), folded into one --gpu job, engines alternated, page cache dropped per arm; D-085: ratio native/vllm >= 0.909 (within 1.10x of vLLM time)"
+ },
+ "decision_tree": [
+  "Greedy smoke coherent + quality passes + speed passes D-085 -> quality & speed qualified",
+  "Quality fails -> diagnose row-by-row / layer-by-layer; never loosen bounds",
+  "Speed fails D-085 in any cell -> record exact numbers and open speed gap"
+ ]
+}
