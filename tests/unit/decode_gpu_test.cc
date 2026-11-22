@@ -2788,7 +2788,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       }
     }
     EXPECT_EQ(impl.capability->expansion,
-              bound->tmpl == decode::Template::kDequantGemm || fp8_gemm || fp4_gemm
+              bound->tmpl == decode::Template::kDequantGemm || fp8_gemm
                   ? execution::Expansion::kTransientWorkspace
                   : execution::Expansion::kNone);
     if (fp8_gemm) {

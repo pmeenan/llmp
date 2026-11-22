@@ -399,7 +399,7 @@ bool AcceptsFp4Plain(const execution::CapabilityQuery& q) {
   }
   const auto* w = Operand(q, 0);
   if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
-  if (w->stacked == 0 || q.rows < Nvfp4GemmMinRows(w->ne[1] / w->stacked) ||
+  if (w->stacked == 0 || q.rows < Nvfp4GemmMinRows(w->ne[1] / w->stacked, w->layout, w->ne[0]) ||
       q.rows > kMaxMatrixRows)
     return false;
   if (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) return false;
@@ -1219,7 +1219,6 @@ Implementation Declaration(const Declared& d) {
       c.shape.k_multiple = fp4::kKMultiple;
       if (d.bound.tmpl != Template::kPrepareFp4Rows) {
         c.shape.n_multiple = 4;
-        c.expansion = execution::Expansion::kTransientWorkspace;
       }
       c.device.min_arch = 121;
       c.device.max_arch = 121;

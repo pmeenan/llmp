@@ -93,7 +93,7 @@ typename Op::Arguments ArgumentsOf(const Gemm& gemm, int sms) {
   fusion.beta = 0.0f;
   arguments.hw_info.device_id = 0;
   arguments.hw_info.sm_count = sms;
-  if (m > kSwizzleRows) {
+  if (m >= kSwizzleRows) {
     arguments.scheduler.max_swizzle_size = kSwizzle;
     arguments.scheduler.raster_order = cutlass::gemm::kernel::detail::RasterOrderOptions::AlongN;
   }

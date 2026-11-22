@@ -7,7 +7,7 @@
 // builds), for sm_121a, with a per-row alpha in the epilogue
 // (PerRowLinCombPerRowBiasEltAct, no bias, identity) and an F32 output:
 // kernels/ggml/nvfp4_cutlass.cu's configuration (tile 128 x 128 x 256,
-// ping-pong, tiles swizzled 8 along N past 4,096 rows), so the same sums.
+// ping-pong, tiles swizzled 8 along N from 4,096 rows), so the same sums.
 // With a residual the epilogue's source is C at beta 1: D = 1 · C +
 // (alpha · acc + 0), each step one F32 rounding, the product's value then
 // the add's; without one beta is 0 and the source is not read. The CUTLASS kernel collective
@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -89,14 +90,24 @@ struct Device {
   int sms = 0;
 };
 Device DeviceOf() {
-  Device d;
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) return d;
-  d.id = device;
-  int sms = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess)
-    d.sms = sms;
-  return d;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return {};
+  if (device >= 64) {
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        sms <= 0)
+      return {.id = device, .sms = 0};
+    return {.id = device, .sms = sms};
+  }
+  static std::atomic<int> sms_cache[64]{};
+  int sms = sms_cache[device].load(std::memory_order_relaxed);
+  if (sms == 0) {
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        sms <= 0)
+      return {.id = device, .sms = 0};
+    sms_cache[device].store(sms, std::memory_order_relaxed);
+  }
+  return {.id = device, .sms = sms};
 }
 
 template <class C>
@@ -126,7 +137,10 @@ typename C::Op::Arguments ArgumentsOf(const Gemm& g, const Device& dev) {
   fusion.beta = g.c != nullptr ? 1.0f : 0.0f;
   arguments.hw_info.device_id = dev.id;
   arguments.hw_info.sm_count = dev.sms;
-  if (m > kSwizzleRows) {
+  // Swizzle 8 along N from 4,096 rows (measured in NV4-SPEED: 2.12-2.36x on
+  // Qwen3.8-27B and Llama 3.3 70B down_proj, 1.81x on 70B gate_proj at 4,096
+  // rows; neutral or slower below 4,096).
+  if (m >= kSwizzleRows) {
     arguments.scheduler.max_swizzle_size = kSwizzle;
     arguments.scheduler.raster_order = cutlass::gemm::kernel::detail::RasterOrderOptions::AlongN;
   }

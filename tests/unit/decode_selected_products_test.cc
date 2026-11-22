@@ -653,13 +653,13 @@ TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
         // policy's decode rows (it takes a transient workspace; the same
         // arithmetic, its fused and prepared forms beside it).
         const std::string declared_gemm =
-            layout == fmt::Layout::kScaleAtoms && de::fp4::Available() &&
-                    rows > pl::Policy{}.max_decode_rows
+            layout == fmt::Layout::kScaleAtoms && de::fp4::Available()
                 ? std::string("llmp.decode.fp4_gemm.nvfp4.scale_atoms")
                 : gemm;
-        const std::string expect_declared = rows >= llmp::kernels::Nvfp4GemmMinRows(n)
-                                                ? declared_gemm
-                                                : (rows <= band ? vector : tiles);
+        const std::string expect_declared =
+            rows >= llmp::kernels::Nvfp4GemmMinRows(n, layout, 5120)
+                ? declared_gemm
+                : (rows <= band ? vector : tiles);
         EXPECT_EQ(declared.name, expect_declared) << declared.refusal;
         // A D-092 verify of a declared weight keeps the vector kernels (the
         // GEMM is not row-invariant): each row the one-row step's kernel.

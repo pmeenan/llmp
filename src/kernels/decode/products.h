@@ -289,7 +289,7 @@ inline constexpr std::uint32_t kFp4AddMinRows = 512;
 // m35-nv4bias. Before the one-pass quantization it ran 0.87x to 0.99x from
 // 256 rows (NV4P; 0.92x to 1.03x in this slice's screen of main) and was
 // not declared.
-inline constexpr std::uint32_t kFp4GluMinRows = 128;
+inline constexpr std::uint32_t kFp4GluMinRows = 4;
 std::uint64_t Fp4GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                              bool residual = false, bool prepared = false);
 // Whether a product of this weight, slice and output fits the GEMM.

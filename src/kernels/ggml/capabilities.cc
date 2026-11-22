@@ -2420,7 +2420,8 @@ bool AcceptsNvfp4Gemm(const ex::CapabilityQuery& q) {
     return false;
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
-  if (w == nullptr || x == nullptr || q.rows < Nvfp4GemmMinRows(w->ne[1])) return false;
+  if (w == nullptr || x == nullptr || q.rows < Nvfp4GemmMinRows(w->ne[1], w->layout, w->ne[0]))
+    return false;
   if (q.params.size() >= sizeof(ir::ProductParams)) {
     ir::ProductParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));

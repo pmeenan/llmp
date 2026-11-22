@@ -1986,12 +1986,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       `memcmp == 0`). 3 rotating rounds vs `vLLM v0.33.0` (`spark`, `fp8pf-gate3`/`fp8pf-gate3-r3`):
       **Qwen3.8-27B FP8 8K prefill 1,946 -> 2,049 tok/s (1.053x main, 0.931x vLLM, PASS)**; 8K
       decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x vLLM (all PASS, `greedy_ok: true`). **FP8 now
-      passes both quality (NV4-REGATE) and speed (D-085), ready for approval.** NVFP4 8K prefill
-      (~0.66x) and C4 (0.876x) and MLX stay open.
-        Open: a ruling or pre-registered fresh-row/larger-corpus re-gate for the EXL3 PPL margins; the NVFP4
-        PPL rule (see nv4bias); FP8 prefill 0.883 to 0.909
-        (quantization and SwiGLU rounds 0.55 s of 4.1 s busy, GDN 0.24 s); NVFP4 8K prefill and C4; MLX prefill
-        and decode (no census yet).
+      passes both quality (NV4-REGATE) and speed (D-085) and is approved (`qwen3.8-27b-fp8`,
+      APPR-Q27-FP8).**
+      *NV4-SPEED (2026-11-22, [report](experiments/m35-nv4sp/README.md)):* `m >= 4096` CTA swizzle
+      (`fp4_gemm.cu`, `nvfp4_cutlass.cu`), `Expansion::kNone` on `kFp4*`, `kFp4GluMinRows = 4`, and
+      `Nvfp4GemmMinRows` routing `k <= 8192` C4 `kScaleAtoms` to `StagedAtomsKernel` while keeping
+      `down_proj` (`K > 8192`) on `fp4_glu_gemm` (bit-identical prefill; higher-precision F32
+      activations at C4 `gate`/`up`/`lm_head`). `spark-b` (`nv4sp-gate2`/`nv4sp-70b3`):
+      **Qwen3.8-27B NVFP4 C4 39.81 -> 41.34 tok/s (1.038x, disjoint; 0.926x vLLM, PASS)**, C1/C2
+      0.985x/0.980x (all decode cells PASS), 8K prefill 2,111 -> **2,347 tok/s** (**1.112x**,
+      disjoint; **0.737x vLLM**); **Llama 3.3 70B NVFP4 8K prefill 795 -> 1,131 tok/s (1.422x)**,
+      C4 ~18.70 -> 19.97 tok/s (~1.068x). Open: NVFP4 8K prefill 0.737x -> >=0.909x (bounded by
+      ~710 ms of F32 intermediate activations vs vLLM's BF16 activations) and MLX.
         *nv4bias (2026-11-21, [report](experiments/m35-nv4bias/README.md)):* the NVFP4 n512/n64 PPL gap is no
         defect: eight chunk sizes scatter +2.96% to +3.67% (depth) with no step at any path threshold (1,024 rows,
         every large-M path, is the closest; 384 and 512 rows give byte-identical dumps), mean 3.25% against vLLM's

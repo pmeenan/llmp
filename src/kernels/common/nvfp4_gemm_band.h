@@ -32,7 +32,14 @@ namespace llmp::kernels {
 // rows K 28672 N 8192 and two GLUs did not); below (measured N 1024) from 5
 // (at 4 rows K 5120 N 1024 lost, 0.84x).
 inline constexpr std::uint64_t kNvfp4GemmWideOutputs = 5120;
-constexpr std::uint64_t Nvfp4GemmMinRows(std::uint64_t outputs) {
+// NV4-SPEED: on stored scale atoms with K <= 8,192, StagedAtomsKernel beats
+// the W4A4 GEMM at 4 rows (qwen27 gate/up 459 vs 485 us, lm_head 3,087 vs
+// 3,211 us, llama70 gate/up 1,146 vs 1,251 us; GB10), while past 8,192 the
+// GEMM wins (qwen27 down 217 vs 229 us, llama70 down 636 vs 1,106 us).
+inline constexpr std::uint64_t kNvfp4AtomsVectorMaxK = 8192;
+constexpr std::uint64_t Nvfp4GemmMinRows(
+    std::uint64_t outputs, format::Layout layout = format::Layout::kSplit, std::uint64_t k = 0) {
+  if (layout == format::Layout::kScaleAtoms && k != 0 && k <= kNvfp4AtomsVectorMaxK) return 5U;
   return outputs >= kNvfp4GemmWideOutputs ? 4U : 5U;
 }
 
@@ -51,7 +58,7 @@ inline bool Nvfp4DeclaredGemmTakes(const execution::CapabilityQuery& q,
          w.params.tensor_scale && w.params.fp4_inputs && w.stacked == 1 && w.ne[2] <= 1 &&
          w.ne[3] <= 1 && w.ne[0] % 64 == 0 && w.ne[1] % 4 == 0 &&
          (!w.memory || (!w.memory->is_view && w.memory->view_offset == 0)) &&
-         q.rows >= Nvfp4GemmMinRows(w.ne[1]);
+         q.rows >= Nvfp4GemmMinRows(w.ne[1], w.layout, w.ne[0]);
 }
 
 }  // namespace llmp::kernels
