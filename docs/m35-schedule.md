@@ -182,7 +182,7 @@ plan routes to the owner although rule 3 would not.
 | F9d | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes | no | frontier |
 | F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | frontier |
 | F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692, F7d c7db71b5 landed; F7e open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | frontier |
-| F8 | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 pack after D2f; EAGLE after EAGLE3-f/P2c | no | frontier |
+| F8 (GGUF + EXL3 2.03/3.03/4.03 done; APPR-MISTRAL4-EXL3) | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 2.03/3.03/4.03 approved (Q-gates + 0.979x–1.069x D-085 speed vs ExLlamaV3 v1.6.6 PASS); EAGLE after EAGLE3-f/P2c | no | frontier |
 | F11 | Llama 3.3 70B AWQ (+GPTQ after F11b) vs vLLM; Nemotron 3 Super 120B NVFP4 vs vLLM (Mamba2 SSD from C3) | L (2×M-L) | F, X | F11b for GPTQ; vLLM reference containers | no | frontier |
 | F12 | MLX affine: serve-qualify Qwen3.8 Flash Next MLX (and 27B MLX) against TensorFold, same format | M | F, X | TensorFold pin stays until exit re-pin | no | worker runs, frontier |
 | F13 | Nemotron 3.5 Super VL NVFP4 (+P2e LiLiCorr) | L | F, X | after F11's Nemotron and P3b tower work | no | frontier |
@@ -219,7 +219,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | --- | --- | --- | --- | --- |
 | Llama 4 Scout NVFP4 | speed vs vLLM: 8K prefill 1722-1742 tok/s (-42%), C2 26.86 (-11%), C4 31.34 (-32%); 8K decode, C1 pass; one C4 request parts from solo (1.6 nats, I2); Appr. | F7 | F7d | shared NVFP4 MoE lowering |
 | Llama 4 Scout GGUF UD-Q4_K_XL | vision tower (text approved in approvals.cc, 9f2cbb61, APPR) | F7, P3b-2 | none | vision tower |
-| Mistral Small 4 119B (GGUF Q4_K_XL, MXFP4_MOE, EXL3, EAGLE) | GGUF served (quality-gated, faster than llama.cpp v1.0.0); EXL3 2.03/3.03/4.03 quality-gated, not approved until speed passes (0.86-0.89x decode; prefill 0.37-0.40x, 2.03 now 0.69x after F8b vs ExLlamaV3) | F8 | F8 | EXL3 pack after D2f; EAGLE after P2c; Pixtral tower P3b-2 |
+| Mistral Small 4 119B (GGUF Q4_K_XL, MXFP4_MOE, EXL3 2.03/3.03/4.03, EAGLE) | GGUF and EXL3 2.03/3.03/4.03 served and approved (APPR-MISTRAL4-EXL3: 0.979x–1.069x vs ExLlamaV3 v1.6.6 across all D-085 cells; 2.03 on spark, 3.03/4.03 on spark-b); EAGLE and Pixtral tower open | F8 | none | EAGLE after P2c; Pixtral tower P3b-2 |
 | Kimi-Linear-48B Q8_0 | imports & runs greedy (46.52 tok/s, +0.797% PPL sanity, F6-KIMI); full Q-gate & speed gate open | F6 | none | full Q-gate + speed gate |
 | Qwen3.5/3.6 (4B NVFP4 GGUF, 35B-A3B MLX; 9B, 27B not archived) | no real-weight comparison | Q35 (new) | none | F12 for MLX; download |
 | Qwen3.8-27B EXL3 4.0/3.0, FP8, NVFP4, MLX 4-bit | no gate, Appr. | F10a, F11c (new), F12 | none | D2f-3, F7d, F12 |

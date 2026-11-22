@@ -183,7 +183,10 @@
   "9e694681c83c3e3cf0e86f1c2d951a34362947f1c9b47119ec64ad3330fac5ba": "glm-4.7-flash-q4_k_m",
   "24ee7041f575e0625118c39a40e9bd58a35746974209add1ade316474dda79a5": "mimo-v2.6-flash-rl-exl3",
   "9e722ce493a56947a2695f5751f7317028f68efe4c636f423019adb0bcd5955d": "gemma4-e4b-audio-safetensors",
-  "dce0f365fe052703ca7b49d2a78f00f168dcbd01b219bb54f8c0139e5bdb4416": "gemma4-e4b-vision"
+  "dce0f365fe052703ca7b49d2a78f00f168dcbd01b219bb54f8c0139e5bdb4416": "gemma4-e4b-vision",
+  "c69363808aaee0202d1483bf47f35440e1abd50bff0fa40ed28ddfb3ae5fcc9c": "mistral4-exl3-2.03",
+  "40f14dee2157cbb9c13715a5f804380d2197d9e715fe3b0338a4fdaba0adf82a": "mistral4-exl3-3.03",
+  "b322f5150775538ddd9b4a356b294830195b5f4cdf41344f2450cfaf0b1a6e93": "mistral4-exl3-4.03"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }

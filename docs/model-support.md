@@ -264,7 +264,7 @@ new pin or source change.
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi-Linear-48B-A3B-Instruct Q8_0](#kimi-linear-48b-a3b-instruct-q8_0-gguf) | target | Served (M3.5, on the shared engine): context 8,192, 4 slots (`kimi-linear-48b-a3b-instruct-q8_0`) | passes pre-registered 5-geometry self-variance bounds against `llama.cpp` v0.9.0 (`cd959bae b12110`) on short (1,023 targets, worst PPL +1.2172% ≤ 2.6685%, mean \|ΔNLL\| 0.08061 ≤ 0.108, hard 5 ≤ 15) and depth (9,215 targets, worst PPL +0.2136% ≤ 2.0000%, mean 0.07031 ≤ 0.090, hard 15 ≤ 39), and 4-slot contamination is clean; speed against `llama-server` v0.9.0 passes every cell: 8K prefill 1.809× (2,650.4 vs 1,464.7 tok/s), 8K decode 1.070× (56.59 vs 52.88), C1/C2/C4 1.033×/1.045×/1.072× ([bring-up](experiments/m35-f6-kimi/README.md), [speed](experiments/m35-f6-kimi/speed-opt.md)) |
 | [Kimi Linear, GLM-4.7/5.1 (mapping spike)](#kimi-linear-glm-47-and-mistral-small-4) | target | `Kimi-Linear-48B-A3B-Instruct Q8_0`, `GLM-4.7-Flash Q8_0` / `MXFP4_MOE` / `Q4_K_M` and `Mistral Small 4 119B` GGUFs served in their own sections; `THUDM/GLM-4.7-EXL3` and other Kimi/GLM quants remain Spec & Importer Only (M3.5; reference comparison open) | import-only for unserved quants (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
-| [Mistral Small 4 119B](#mistral-small-4-119b) MXFP4_MOE, UD-Q4_K_XL, EXL3 2.03/3.03/4.03 | target | GGUF served: quality-gated against llama.cpp, faster than llama.cpp v1.0.0 in every speed cell; EXL3 quality-gated against ExLlamaV3 (every cell passes) but slower (decode 0.86-0.89x, 2.03 decode 0.95-0.97x at C1/C2/C4 and C1 after 8,192 after D2f-2c's graph capture ([D2f-2c](experiments/m35-d2f2c/README.md)), prefill 0.37-0.40x, 2.03 0.69x after F8b's fused prefill MoE ([F8b](experiments/m35-f8b-exl3-speed/README.md)); open); the two GGUFs approved in `runtime/approvals.cc` (EXL3 not approved until its speed gate passes) (F8, [report](experiments/m35-f8-mistral-small-4/README.md)) | GGUF context 8,192 (no Llama 4 query scale stated) |
+| [Mistral Small 4 119B](#mistral-small-4-119b) MXFP4_MOE, UD-Q4_K_XL, EXL3 2.03/3.03/4.03 | target | Served (M3.5, on the shared engine): GGUF MXFP4_MOE & UD-Q4_K_XL (context 8,192, 4 slots) and EXL3 2.03/3.03/4.03 bpw (context 1,048,576, 4 slots, `APPR-MISTRAL4-EXL3`) | GGUF quality-gated against llama.cpp and faster than llama.cpp v1.0.0 in every speed cell; EXL3 2.03/3.03/4.03 pass all quality comparisons against ExLlamaV3 v1.6.6 (`short`, `depth`, `long`, 4-slot contamination, plus 8/8 `chunk = 0` re-gate on 2.03) and pass every D-085 speed cell vs ExLlamaV3 v1.6.6 (`0.979×–1.069×` decode/prefill across 7,680, 8,192, and 1K C1/C2/C4; `0.960×–1.024×` 1K wall; `greedy_ok: true` at C1/C2/C4) ([F8](experiments/m35-f8-mistral-small-4/README.md), [F8-EXL3-SPEED](experiments/m35-f8-exl3-speed/README.md)) |
 | [Inkling 2 Mini](experiments/m35-ink4/README.md#ink-4b-the-full-model-logits-gate-against-vllm-2026-11-21-failed-on-an-nvfp4-scale-atom-import-bug-passes-after-its-fix) official NVFP4 + MXFP8 ModelOpt (`thinkingmachines/Inkling-2-Mini@ed40e7da`, text only) | target (candidate) | quality-gated, speed and drafter open: teacher-forced top-20 against vLLM within its cross-geometry spread on the depth set (9,215) and 5 of 6 short-set metrics; the short PPL is 0.47% below the PR's F32 truth where vLLM is 2.07% above it (closer to the truth on every axis, rule 11); published on spark-b `f447ea0a…` (content `5d3f85d1…`), not approved (INK-4b) | quality-gated; speed vs vLLM C1/C2/C4 and 8K, the DSpark drafter, the vision tower, GGUF and MLX open (plan.md INK) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Llama 4 Scout GGUF UD-Q4_K_XL approved (text; F7a, APPR); gpt-oss-120b (GGUF, EXL3), gpt-oss-20b (GGUF), MiMo-V2.6-Flash-RL (EXL3) and Muse Glimmer 30B (GGUF) served; the rest (Qwen3-Next, LFM2, MiniMax, Tiny-Aya, other Scout/gpt-oss/MiMo-2 formats) spec and importer only (M3.5; reference comparison open) | Scout: quality against llama.cpp, speed above or within D-085 (section below); others import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Llama 3.3 70B AWQ, GPTQ and compressed-tensors served (M3.5, F11-4, 2026-11-18) | Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors served (approved in `approvals.cc` since F11-4: 10,240 context, four owners; [F11-4](experiments/m35-f11-4/README.md)): teacher-forced against vLLM and an FP32 forward of the same weights, GPTQ and compressed-tensors pass and are quality-qualified (native 3–4× closer to the truth than BF16 vLLM); AWQ passes since F11-2a's F16 tiles for F16 models (0.00106 short, 0.00141 depth against vLLM's 0.0027/0.0030); 8K prefill now beats vLLM (AWQ 404 against 393, GPTQ 402 against 384 tok/s, F11-2a's prefill GEMM), and since F11-3 (2026-11-17, the affine decode products' K split over thread-block clusters) every speed cell passes D-085 against vLLM: C4 0.939 (AWQ), 0.921 (GPTQ), 0.923 (compressed-tensors), since F11-4's shared act-order gather 0.943 (GPTQ) and 0.941 (compressed-tensors), C1/C2/8K decode 0.93–0.95, [report](experiments/m35-f11-llama33-70b/README.md), [F11-3](experiments/m35-f11-3/README.md), [F11-2a](experiments/m35-f11-2a/README.md), [F11-2d](experiments/m35-f11-2d/README.md) |
@@ -2165,10 +2165,13 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 - **Checkpoints:** `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721` MXFP4_MOE and UD-Q4_K_XL;
   `turboderp/Mistral-Small-4-119B-2603-exl3` 2.03 (`@2a11afcd`), 3.03 (`@0c2fc726`) and 4.03
   (`@1aabb209`) bpw.
-- **Artifacts (spark-b, stable IDs):** MXFP4_MOE `017caadc…` and UD-Q4_K_XL `95ca772e…`, approved in
-  `runtime/approvals.cc` and named in `v1-ids.json`, 4 owners as gated; EXL3 2.03 `c6936380…`, 3.03
-  `40f14dee…` and 4.03 `b322f515…` in the shared store, not approved until their speed gate passes
-  (their receipts and digests are in the F8 report).
+- **Artifacts (stable IDs):** MXFP4_MOE `017caadc…` and UD-Q4_K_XL `95ca772e…`, approved in
+  `runtime/approvals.cc` and named in `v1-ids.json`, 4 owners as gated; EXL3 2.03 `c6936380…`
+  (KVB-split copy verified in `spark`'s default store; `spark-b` holds the pre-KVB copy), 3.03
+  `40f14dee…` and 4.03 `b322f515…` (KVB-split copies verified in `spark-b`'s default store; not
+  copied to `spark` while `spark` `/` has <150 GB free), all three approved in
+  `runtime/approvals.cc` (`mistral-small-4-119b-exl3-{2.03,3.03,4.03}bpw`, `APPR-MISTRAL4-EXL3`,
+  context 1,048,576, 4 owners) and named in `v1-ids.json`.
 - **Context:** the published GGUFs do not state the Llama 4 query scale (llama.cpp's converter drops
   it; docs/upstream/ggml.md), so their stage context is the scale's length, 8,192. Longer requests
   are refused with that cause rather than computed without the scale. EXL3 configs state it
@@ -2182,16 +2185,18 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   into `k_b` (each head's K block transposed) and `v_b`, recorded as the `mla.kv_b_split` fold, so
   the artifacts carry `k_b`/`v_b` and the spec has `split_kv_b` true (slice KVB, [report](experiments/m35-kvb/README.md);
   decode 1.02-1.03x at C1/C2/C4). Artifact IDs are unchanged (D-138); the content digest changed.
-- **Evidence ([report](experiments/m35-f8-mistral-small-4/README.md) sections 3-4):** teacher-forced
-  scores pass bounds from each reference's own spread: llama.cpp v0.6.0 on Mistral's arithmetic arm,
-  five geometries, short and depth, for both GGUFs; ExLlamaV3 v1.6.6 stock, four geometries, short,
-  depth and long, for EXL3 2.03, 3.03 and 4.03. C4 contamination is clean. Speed at depth 7,680
-  against llama.cpp v1.0.0 (v0.6.0 decodes this architecture at 1.7 tok/s, an engine defect):
-  MXFP4 prefill 1,626 vs 899 and decode 40.2 vs 36.6 tok/s, UD-Q4_K_XL 1,580 vs 798 and 39.1 vs
-  36.8; C1/C2/C4 batch faster. **Open:** EXL3 speed against ExLlamaV3 v1.6.6 (2.03 decode 47.5 vs
-  55.0, prefill 848 vs 2,280; 4.03 decode 37.8 vs 42.3, prefill 829 vs 2,067; batch decode
-  0.89-0.94x): the gap is in the EXL3 linear layers (GGUF prefill on the same attention is 1,600);
-  EXL3 3.03 speed; EAGLE on MLA (after P2c/EAGLE3-f).
+- **Evidence ([F8](experiments/m35-f8-mistral-small-4/README.md) sections 3-4,
+  [F8-EXL3-SPEED](experiments/m35-f8-exl3-speed/README.md)):** teacher-forced scores pass bounds
+  from each reference's own spread: llama.cpp v0.6.0 on Mistral's arithmetic arm, five geometries,
+  short and depth, for both GGUFs; ExLlamaV3 v1.6.6 stock, four geometries, short, depth and long,
+  for EXL3 2.03, 3.03 and 4.03 (plus 8/8 `chunk = 0` re-gate on 2.03 exercising the 8,192 expanded
+  MLA prefill band). C4 contamination is clean. Speed at depth 7,680 against llama.cpp v1.0.0
+  (v0.6.0 decodes this architecture at 1.7 tok/s, an engine defect): MXFP4 prefill 1,626 vs 899 and
+  decode 40.2 vs 36.6 tok/s, UD-Q4_K_XL 1,580 vs 798 and 39.1 vs 36.8; C1/C2/C4 batch faster.
+  EXL3 speed against ExLlamaV3 v1.6.6 passes every D-085 cell across all three bit rates
+  (`0.979×–1.069×` decode/prefill across 7,680, 8,192, and 1K C1/C2/C4; `0.960×–1.024×` 1K wall;
+  `greedy_ok: true` at C1/C2/C4). **Open:** EAGLE on MLA (after P2c/EAGLE3-f) and Pixtral vision
+  tower (P3b-2).
 
 ## Kimi Linear, GLM-4.7 and Mistral Small 4
 
