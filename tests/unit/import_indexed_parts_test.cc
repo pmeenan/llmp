@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -285,6 +287,47 @@ TEST(ImportIndexedPartsTest, ScalarBroadcastTiesOneSourceToEveryElement) {
   auto huge = fixture;
   huge.outputs[0].format = Fmt(Encoding::kF32, {(std::uint64_t{1} << 16) + 1});
   EXPECT_FALSE(huge.Build());
+}
+
+// A stacked table's tensor scale an expert, each divided at import
+// (ScalarFold::kDivide): one source of E F32 values fills the E-element
+// vector, each over the divisor read at planning; a source of another
+// size, or without the division, is refused.
+TEST(ImportIndexedPartsTest, DividedScalarVectorFillsItsTableOfScales) {
+  Fixture fixture;
+  const auto format = Fmt(Encoding::kNvfp4, {32, 3, 4});
+  const auto source = fixture.Add("amax", format, PartRole::kTensorScale, 0);
+  auto& t = fixture.source.tensors[source];
+  t.extent.bytes = 16;
+  t.scalar_storage = Encoding::kF32;
+  t.scalar_fold = ScalarFold::kDivide;
+  t.scalar_divisor = std::bit_cast<std::uint32_t>(2688.0F);
+  const std::array<float, 4> amax{2688.0F, 5376.0F, 1344.0F, -2688.0F};
+  fixture.payloads[source].resize(16);
+  std::memcpy(fixture.payloads[source].data(), amax.data(), 16);
+  fixture.outputs.push_back(
+      {.name = "scales",
+       .format = Fmt(Encoding::kF32, {4}),
+       .parts = {
+           {.part = PartRole::kData, .kind = PartAssemblyKind::kScalars, .sources = {source}}}});
+  Payloads expected;
+  for (const float v : {1.0F, 2.0F, 0.5F, -1.0F})
+    for (const auto byte : std::bit_cast<std::array<std::byte, 4>>(v))
+      expected[{0, PartRole::kData}].push_back(byte);
+  {
+    const auto plan = fixture.Build();
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    Reconstruct(*plan, fixture, expected);
+  }
+  auto short_source = fixture;
+  short_source.source.tensors[source].extent.bytes = 12;
+  EXPECT_FALSE(short_source.Build());
+  auto undivided = fixture;
+  undivided.source.tensors[source].scalar_fold = ScalarFold::kIdentity;
+  EXPECT_FALSE(undivided.Build());
+  auto unread = fixture;  // a division whose divisor planning has not read
+  unread.source.tensors[source].scalar_divisor.reset();
+  EXPECT_FALSE(unread.Build());
 }
 
 TEST(ImportIndexedPartsTest, SourceInventoryAcceptsReaderShardCountsAbove256) {

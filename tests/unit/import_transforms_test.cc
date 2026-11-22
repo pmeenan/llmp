@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cfenv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -18,6 +20,7 @@
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "import/route.h"
 #include "import/transforms.h"
 
 namespace llmp::import {
@@ -230,6 +233,64 @@ TEST(ImportTransformsTest, FoldScalarSupportsF16AndF32) {
   ASSERT_TRUE(FoldScalar(ScalarFold::kANegExp, Encoding::kF32, in_f32, out_f32).has_value());
   std::memcpy(&val, out_f32.data(), 4);
   EXPECT_EQ(val, -1.0f);
+}
+
+// ScalarFold::kDivide: each F32 element over the divisor, one correctly
+// rounded F32 division (ModelOpt's amax / outer_scale_denominator), for
+// every chunking; a divisor that is not finite and nonzero is refused.
+TEST(ImportTransformsTest, DivideScalarFoldRoundsOnceAndRefusesBadDivisors) {
+  const auto bits = [](float f) { return std::bit_cast<std::uint32_t>(f); };
+  const std::array<float, 6> amax{2688.0F, 1.0F, 6.0F * 448.0F * 3.5F, -5376.0F, 1e-40F, 0.0F};
+  std::array<std::byte, 24> in{};
+  std::memcpy(in.data(), amax.data(), in.size());
+  std::array<std::byte, 24> out{};
+  ASSERT_TRUE(FoldScalar(ScalarFold::kDivide, Encoding::kF32, in, out, 2688.0F));
+  std::array<float, 6> got{};
+  std::memcpy(got.data(), out.data(), out.size());
+  EXPECT_EQ(got[0], 1.0F);
+  // 1 / 2688 correctly rounded (the nearest F32 to the exact quotient).
+  EXPECT_EQ(bits(got[1]), bits(static_cast<float>(1.0 / 2688.0)));
+  EXPECT_EQ(got[2], 3.5F);
+  EXPECT_EQ(got[3], -2.0F);
+  EXPECT_EQ(bits(got[4]), bits(static_cast<float>(double{1e-40F} / 2688.0)));  // subnormal
+  EXPECT_EQ(got[5], 0.0F);
+  // 1 / 3 rounds to 0x3EAAAAAB; a divisor of 1 is the identity.
+  std::array<std::byte, 4> one{};
+  const float f1 = 1.0F;
+  std::memcpy(one.data(), &f1, 4);
+  std::array<std::byte, 4> third{};
+  ASSERT_TRUE(FoldScalar(ScalarFold::kDivide, Encoding::kF32, one, third, 3.0F));
+  std::uint32_t b = 0;
+  std::memcpy(&b, third.data(), 4);
+  EXPECT_EQ(b, 0x3EAAAAABU);
+  ASSERT_TRUE(FoldScalar(ScalarFold::kDivide, Encoding::kF32, one, third, 1.0F));
+  std::memcpy(&b, third.data(), 4);
+  EXPECT_EQ(b, bits(1.0F));
+  // The route carries the divisor; chunked input folds the same.
+  auto plan = PartRoutePlan::Fold(ScalarFold::kDivide, 6, Encoding::kF32, 2688.0F);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  std::array<std::byte, 24> routed{};
+  std::vector<std::byte> workspace(static_cast<std::size_t>(plan->workspace_bytes()));
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{3}, std::size_t{24}}) {
+    routed.fill(std::byte{0xEE});
+    auto run = plan->Start(workspace);
+    ASSERT_TRUE(run);
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> part) -> std::expected<void, Error> {
+      std::memcpy(routed.data() + at, part.data(), part.size());
+      return {};
+    };
+    for (std::size_t at = 0; at < in.size(); at += chunk)
+      ASSERT_TRUE(
+          run->Consume(at, std::span(in).subspan(at, std::min(chunk, in.size() - at)), sink));
+    ASSERT_TRUE(run->Finish());
+    EXPECT_EQ(routed, out) << chunk;
+  }
+  for (const float bad : {0.0F, -0.0F, std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+    EXPECT_FALSE(FoldScalar(ScalarFold::kDivide, Encoding::kF32, in, out, bad)) << bad;
+    EXPECT_FALSE(PartRoutePlan::Fold(ScalarFold::kDivide, 6, Encoding::kF32, bad)) << bad;
+  }
 }
 
 TEST(ImportTransformsTest, ReciprocalScalarFoldExactAndRefusals) {

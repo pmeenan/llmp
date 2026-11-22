@@ -2893,6 +2893,10 @@ std::expected<ComponentGraph, std::string> BuildComponent(
   if (inputs.residual) out.residual_in = input(in.stage.width, in.stage.streams, "residual");
   if (inputs.carry != 0) out.carry_in = input(inputs.carry, 1, "carry");
   if (inputs.carry2 != 0) out.carry2_in = input(in.stage.streams, in.stage.streams, "carry2");
+  if (inputs.carry2_width != 0) {
+    if (inputs.carry2 != 0) return Refused("a lone component's two second carries");
+    out.carry2_in = input(inputs.carry2_width, 1, "carry2");
+  }
   if (inputs.side != 0) {
     out.side_in = input(inputs.side, 1, "side",
                         inputs.side_ids ? format::Encoding::kI32 : format::Encoding::kF32);

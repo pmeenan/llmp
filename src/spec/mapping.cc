@@ -142,6 +142,24 @@ std::optional<std::uint32_t> Match(std::string_view pattern, std::string_view na
   return layer < layers ? std::optional<std::uint32_t>(layer) : std::nullopt;
 }
 
+// A rule's match at a stored layer: its pattern's number less the
+// rule's layer offset, within the stored layers.
+std::optional<std::uint32_t> MatchRule(const TensorRule& rule, std::string_view name,
+                                       std::uint32_t layers) {
+  if (rule.layer_offset == 0) return Match(rule.pattern, name, layers);
+  const auto at = Match(rule.pattern, name, kMaxLayers);
+  if (!at) return std::nullopt;
+  const std::int64_t layer = std::int64_t{*at} - rule.layer_offset;
+  if (layer < 0 || layer >= layers) return std::nullopt;
+  return static_cast<std::uint32_t>(layer);
+}
+
+// A rule's tensor name at a stored layer (its pattern's at the layer plus
+// its offset).
+std::string ExpandRule(const TensorRule& rule, std::uint32_t layer) {
+  return Expand(rule.pattern, static_cast<std::uint32_t>(std::int64_t{layer} + rule.layer_offset));
+}
+
 bool HasLayerType(const Mapping& m, char type) {
   if (m.layer_types.contains(type)) return true;
   return std::ranges::any_of(m.layer_type_codes,
@@ -858,7 +876,7 @@ class Synthesis {
         if (rule.target || !Present(rule.slot)) {
           continue;  // the target's tensor, or a slot the source has not
         }
-        const auto layer = Match(rule.pattern, tensor_name, layers_);
+        const auto layer = MatchRule(rule, tensor_name, layers_);
         if (!layer) {
           continue;
         }
@@ -889,7 +907,7 @@ class Synthesis {
         if (rule.target || !Present(rule.slot)) {
           continue;  // the target's tensor, or a slot the source has not
         }
-        const auto layer = Match(rule.pattern, t.name, layers_);
+        const auto layer = MatchRule(rule, t.name, layers_);
         if (!layer) {
           continue;
         }
@@ -1049,10 +1067,11 @@ class Synthesis {
           return Refuse(Expand(rule.pattern, layer),
                         std::format("absent, and so is its fallback {}", tensor));
         }
-      } else if (rule.optional) {
-        continue;
+      } else if (rule.optional || (rule.layer_offset < 0 &&
+                                   layer < static_cast<std::uint32_t>(-rule.layer_offset))) {
+        continue;  // optional, or a layer before the pattern's first
       } else {
-        return Refuse(Expand(rule.pattern, layer), "absent from the source");
+        return Refuse(ExpandRule(rule, layer), "absent from the source");
       }
       // The part it holds: the rule's, or with any_part the tensor's own.
       const auto held = names_.find(tensor);
@@ -2621,6 +2640,10 @@ Status ValidateMapping(const Mapping& m) {
     seen_slots.emplace_back(slot, t.layer_types);
     if (!t.fallback.empty() && !IsPattern(t.fallback, Layered(t.pattern))) {
       return Refuse(at, "a fallback that is not a pattern of its rule's form");
+    }
+    if (t.layer_offset != 0 &&
+        (!layered || !Layered(t.pattern) || !t.fallback.empty() || t.target || t.unbound)) {
+      return Refuse(at, "a layer offset off a layer slot's own layered pattern");
     }
     const std::string_view slot_types =
         slot->layer_types.empty() ? m.layer_types : slot->layer_types;

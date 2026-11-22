@@ -817,6 +817,9 @@ struct ComponentInputs {
   // A second carry (a Sinkhorn mix's combination), F32 [streams, streams,
   // rows]; 0: none.
   std::uint64_t carry2 = 0;
+  // Or a second carry of a value's width, F32 [carry2_width, rows] (block
+  // attention residuals' V input); 0: none.
+  std::uint64_t carry2_width = 0;
   // The side input as integers (I32 [side, rows]: a token-hash side
   // input's expert ids) rather than F32.
   bool side_ids = false;

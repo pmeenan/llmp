@@ -2341,6 +2341,23 @@ convolution's lag-major static taps reversed into conv order and
 the three input streams the block attention residuals give, and heads
 splits of the convolutions (the new head roles declare theirs).
 
+Slice INK-4a ([m35-ink4](experiments/m35-ink4/README.md)) adds block
+attention residuals and a looped stage's message gates as components
+(`components/block_residuals.cc`): `residual.blocks` (the stage's streams,
+by slot: closed blocks, the partial block, message sources), `block.mix`
+(at a layer's `attention`, `mlp` and `add` points and as the `output` final
+norm: learned-query softmax mixes over unweighted-RMS-normed entries, one
+query or Q's, K's and V's; blocks close every `block_layers` stored layers;
+a loop's first stored layer, from its second `pass`, restarts from the
+pre-loop stream and keeps the previous pass's message sources) and
+`gate.message` (`(1 - tanh(F d)) x + tanh(G d) m` on the stream or a carry);
+`attention.dense` placement `normed` and `kv_streams` (K's and V's inputs the
+layer's carries), `ffn.moe` placement `normed`; `TensorRule::layer_offset`;
+the ModelOpt parameter-group reader with the checkpoint's NVFP4/MXFP8
+experts (w13 relaid out per expert, `AffinePackKind::kDeinterleavePlanes`;
+the tensor scale amax / denominator, `ScalarFold::kDivide`). Defaults are
+unchanged. Open: the Inkling mapping, its two small relayouts, the model gate.
+
 **Since slice 4b (D-118)** serving reads v1 artifacts only, and no family
 has code outside its mapping data: the per-family profiles, binders and
 `*V0Values`, `SynthesizeV0`, `SourceOfV0` and `ComposeDrafterV0` are

@@ -87,6 +87,7 @@ class PartRouteExecution {
   std::optional<HeadPermutationCursor> permutation_{};
   std::optional<ScalarFold> fold_{};
   format::Encoding source_encoding_ = format::Encoding::kBF16;
+  float divisor_ = 1.0F;           // ScalarFold::kDivide's (in the padding before the next word)
   std::uint64_t atom_blocks_ = 0;  // a scale-atom route's scales a row
   // A strided route's row bytes, output row stride and offset in a row.
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
@@ -113,7 +114,7 @@ class PartRoutePlan {
   // exact numerical and refusal contract.
   static std::expected<PartRoutePlan, Error> Fold(
       ScalarFold fold, std::uint64_t elements,
-      format::Encoding source_encoding = format::Encoding::kBF16);
+      format::Encoding source_encoding = format::Encoding::kBF16, float divisor = 1.0F);
   // A fold under a head permutation of the source (`plan`'s format):
   // a small part (at most 8192 elements) buffered whole in the workspace,
   // then each permuted run folded to its F32 place (the fold commutes with
@@ -192,6 +193,7 @@ class PartRoutePlan {
   std::optional<HeadPermutationCursor> permutation_{};
   std::optional<ScalarFold> fold_{};
   format::Encoding source_encoding_ = format::Encoding::kBF16;
+  float divisor_ = 1.0F;  // ScalarFold::kDivide's (in the padding before the next word)
   std::uint64_t atom_blocks_ = 0;
   std::uint64_t repeat_ = 0;
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;

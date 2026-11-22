@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "base/gguf.h"
+#include "base/sha256.h"
 #include "components/step.h"
 #include "expected_error.h"
 #include "format/encoding.h"
@@ -1466,6 +1467,190 @@ TEST(ImportQuantizationTest, NarrowTensorScalesRetainPhysicalSourceDescription) 
     entries.back() = E("m.weight_scale_2", dtype, {2});
     EXPECT_FALSE(ParseSafetensors(Shard(entries), kConfig, kNvfp4Hf));
   }
+}
+
+// ModelOpt's parameter groups (Inkling 2's hf_quant_config.json): each
+// listed tensor's scheme by its group's compute dtype, refining config.json's
+// single NVFP4; stacked NVFP4 experts take their tensor scale amax[e] /
+// denominator (ScalarFold::kDivide), a fused w13 de-interleaved per plane.
+constexpr std::string_view kGroupsConfig =
+    R"({"model_type":"test","num_layers":2,"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}})";
+std::string GroupsHf(std::string_view nvfp4_extra = {},
+                     std::string_view mxfp8_tensors = R"(["x.w13_weight"])") {
+  return std::format(
+      R"({{"quant_method":"inkling2","model":{{"parameter_groups":[)"
+      R"({{"compute_dtype":"float32","weight_transform":"cast","weight_block_shape":[],"tensors":["q"]}},)"
+      R"({{"compute_dtype":"nvfp4","weight_block_shape":[1,16],"weight_scale_format":"amax_denominator",)"
+      R"("weight_transform":"nvfp4_nearest","tensors":["m.w13_weight","m.w2_weight"{}]}},)"
+      R"({{"compute_dtype":"mxfp8","weight_block_shape":[32,32],"tensors":{}}}]}},)"
+      R"("mtp":{{"parameter_groups":[{{"compute_dtype":"bfloat16","weight_transform":"cast",)"
+      R"("tensors":["fuse_weight"]}}]}}}})",
+      nvfp4_extra, mxfp8_tensors);
+}
+std::vector<Entry> GroupExperts(std::string_view stem, std::uint64_t e, std::uint64_t n,
+                                std::uint64_t k, bool nvfp4) {
+  const std::string w = std::format("{}_weight", stem);
+  if (!nvfp4) return {E(w, "F8_E4M3", {e, n, k}), E(w + "_scale", "U8", {e, n, k / 32})};
+  return {E(w, "U8", {e, n, k / 2}), E(w + "_scale", "F8_E4M3", {e, n, k / 16}),
+          E(w + "_amax", "F32", {e}), E(w + "_outer_scale_denominator", "F32", {1})};
+}
+
+TEST(ImportQuantizationTest, ParameterGroupsReadStackedExpertsByTheirGroupsScheme) {
+  constexpr std::uint64_t kE = 2, kN = 8, kK = 32;
+  const auto entries = Join({GroupExperts("m.w13", kE, kN, kK, true),
+                             GroupExperts("m.w2", kE, kN / 2, kK / 2, true),
+                             GroupExperts("x.w13", kE, kN, kK, false),
+                             {E("q", "F32", {4}), E("d.weight", "BF16", {4, 4})}});
+  const auto c = ParseSafetensors(Shard(entries), kGroupsConfig, GroupsHf());
+  ASSERT_TRUE(c.has_value()) << c.error().ToString();
+  const auto index = [&](std::string_view name) {
+    const auto at = std::ranges::find(c->tensors, name, &Tensor::name);
+    EXPECT_NE(at, c->tensors.end()) << name;
+    return static_cast<std::size_t>(at - c->tensors.begin());
+  };
+  // NVFP4 w13: the logical [K, N, E] table, codes and scales relaid plane by
+  // plane (k = N / 2 row pairs of each part's row bytes), the amax its
+  // tensor scale divided by the denominator, which is consumed.
+  const format::TensorFormat nv{.encoding = Encoding::kNvfp4,
+                                .params = {.tensor_scale = true},
+                                .layout = Layout::kSplit,
+                                .shape = {.ne = {kK, kN, kE, 1}, .rank = 3}};
+  const Tensor& codes = Named(*c, "m.w13.weight");
+  EXPECT_EQ(codes.format, nv);
+  EXPECT_EQ(codes.part, PartRole::kCodes);
+  EXPECT_TRUE(codes.experts);
+  ASSERT_TRUE(codes.affine_pack);
+  EXPECT_EQ(codes.affine_pack->kind, AffinePackKind::kDeinterleavePlanes);
+  EXPECT_EQ(codes.affine_pack->k, kN / 2);
+  EXPECT_EQ(codes.affine_pack->n, kK / 2);
+  EXPECT_EQ(codes.affine_pack->scale_bytes, 1U);
+  EXPECT_EQ(codes.affine_pack->planes, kE);
+  EXPECT_EQ(SourcePartBytes(codes), codes.extent.bytes);
+  const Tensor& scales = Named(*c, "m.w13.weight_scale");
+  EXPECT_EQ(scales.part, PartRole::kBlockScales);
+  ASSERT_TRUE(scales.affine_pack);
+  EXPECT_EQ(scales.affine_pack->kind, AffinePackKind::kDeinterleavePlanes);
+  EXPECT_EQ(scales.affine_pack->n, kK / 16);
+  EXPECT_EQ(SourcePartBytes(scales), scales.extent.bytes);
+  const Tensor& amax = Named(*c, "m.w13.weight_scale_2");
+  EXPECT_EQ(amax.format, nv);
+  EXPECT_EQ(amax.part, PartRole::kTensorScale);
+  EXPECT_FALSE(amax.experts);
+  EXPECT_EQ(amax.scalar_storage, Encoding::kF32);
+  EXPECT_EQ(amax.scalar_fold, ScalarFold::kDivide);
+  EXPECT_EQ(amax.scalar_divisor_tensor, index("m.w13_weight_outer_scale_denominator"));
+  EXPECT_FALSE(amax.scalar_divisor);  // read at planning, not by the reader
+  EXPECT_EQ(SourcePartBytes(amax), 4 * kE);
+  EXPECT_TRUE(Named(*c, "m.w13_weight_outer_scale_denominator").divisor);
+  // w2 is not fused: its rows stay.
+  EXPECT_FALSE(Named(*c, "m.w2.weight").affine_pack);
+  EXPECT_FALSE(Named(*c, "m.w2.weight_scale").affine_pack);
+  EXPECT_EQ(Named(*c, "m.w2.weight").format.shape.ne[0], kK / 2);
+  // MXFP8 experts (UE8M0 1 x 32 scales), fused too; no tensor scale.
+  const Tensor& fp8 = Named(*c, "x.w13.weight");
+  EXPECT_EQ(fp8.format.encoding, Encoding::kMxfp8);
+  EXPECT_FALSE(fp8.format.params.tensor_scale);
+  EXPECT_EQ(fp8.format.shape.ne[2], kE);
+  ASSERT_TRUE(fp8.affine_pack);
+  EXPECT_EQ(fp8.affine_pack->n, kK);
+  EXPECT_EQ(Named(*c, "x.w13.weight_scale").affine_pack->n, kK / 32);
+  // A cast group's tensors and unlisted ones stay as stored.
+  EXPECT_EQ(Named(*c, "q").format.encoding, Encoding::kF32);
+  EXPECT_EQ(Named(*c, "d.weight").format.encoding, Encoding::kBF16);
+  // A listed tensor this file lacks is another file's (the drafter's).
+  EXPECT_TRUE(ParseSafetensors(Shard(entries), kGroupsConfig, GroupsHf(R"(,"z.w2_weight")")));
+}
+
+TEST(ImportQuantizationTest, ParameterGroupsRefuseWhatTheyCannotDescribe) {
+  const auto entries =
+      Join({GroupExperts("m.w13", 2, 8, 32, true), GroupExperts("m.w2", 2, 4, 16, true),
+            GroupExperts("x.w13", 2, 8, 32, false)});
+  const auto rule = [](const std::vector<Entry>& es, std::string_view config,
+                       const std::string& hf) {
+    return RuleOf(ParseSafetensors(Shard(es), config, hf));
+  };
+  EXPECT_EQ(rule(entries, kGroupsConfig, GroupsHf()), std::nullopt);
+  const auto replaced = [](std::string hf, std::string_view from, std::string_view to) {
+    const auto at = hf.find(from);
+    EXPECT_NE(at, std::string::npos) << from;
+    if (at != std::string::npos) hf.replace(at, from.size(), to);
+    return hf;
+  };
+  // Other NVFP4 blocks or scale formats; an undescribed compute dtype.
+  EXPECT_EQ(rule(entries, kGroupsConfig, replaced(GroupsHf(), "[1,16]", "[1,32]")),
+            Rule::kUnsupported);
+  EXPECT_EQ(rule(entries, kGroupsConfig, replaced(GroupsHf(), "amax_denominator", "e4m3")),
+            Rule::kUnsupported);
+  EXPECT_EQ(rule(entries, kGroupsConfig,
+                 replaced(GroupsHf(), R"("compute_dtype":"float32","weight_transform":"cast")",
+                          R"("compute_dtype":"int4","weight_transform":"awq")")),
+            Rule::kUnsupported);
+  // A tensor in two groups; groups or tensors that are not lists or names.
+  EXPECT_EQ(rule(entries, kGroupsConfig, GroupsHf({}, R"(["x.w13_weight","m.w2_weight"])")),
+            Rule::kConfig);
+  // A cast group's tensor listed by a quantized group too, either order.
+  EXPECT_EQ(rule(entries, kGroupsConfig, GroupsHf(R"(,"q")")), Rule::kConfig);
+  EXPECT_EQ(rule(entries, kGroupsConfig, GroupsHf({}, R"(["x.w13_weight","fuse_weight"])")),
+            Rule::kConfig);
+  EXPECT_EQ(rule(entries, kGroupsConfig, GroupsHf({}, R"([7])")), Rule::kConfig);
+  EXPECT_EQ(rule(entries, kGroupsConfig, GroupsHf({}, R"("x.w13_weight")")), Rule::kConfig);
+  EXPECT_EQ(rule(entries, kGroupsConfig, R"({"model":{"parameter_groups":{}}})"), Rule::kConfig);
+  // A known method's description is its own, a stray groups section aside.
+  EXPECT_EQ(
+      rule(entries, kGroupsConfig,
+           R"({"quant_method":"gptq","bits":4,"group_size":128,"x":{"parameter_groups":[]}})"),
+      Rule::kConfig);
+  // config.json naming no ModelOpt scheme the groups have.
+  EXPECT_EQ(
+      rule(
+          entries,
+          R"({"model_type":"test","quantization_config":{"quant_method":"modelopt","quant_algo":"FP8"}})",
+          GroupsHf()),
+      Rule::kConfig);
+  EXPECT_EQ(
+      rule(
+          entries,
+          R"({"model_type":"test","quantization_config":{"quant_method":"awq","bits":4,"group_size":128}})",
+          GroupsHf()),
+      Rule::kConfig);
+  // Experts without their parts, of other dtypes or shapes.
+  const auto without = [&](std::string_view name) {
+    auto es = entries;
+    std::erase_if(es, [&](const Entry& e) { return e.name == name; });
+    return es;
+  };
+  const auto with = [&](std::string_view name, const Entry& entry) {
+    auto es = entries;
+    for (auto& e : es)
+      if (e.name == name) e = entry;
+    return es;
+  };
+  for (const auto* missing : {"m.w13_weight_scale", "m.w13_weight_amax",
+                              "m.w13_weight_outer_scale_denominator", "x.w13_weight_scale"})
+    EXPECT_EQ(rule(without(missing), kGroupsConfig, GroupsHf()), Rule::kQuantization) << missing;
+  for (const auto& entry : std::vector<Entry>{
+           E("m.w13_weight_amax", "BF16", {2}),
+           E("m.w13_weight_amax", "F32", {3}),
+           E("m.w13_weight_outer_scale_denominator", "F32", {2}),
+           E("m.w13_weight_outer_scale_denominator", "BF16", {1}),
+           E("m.w13_weight", "F8_E4M3", {2, 8, 16}),
+           E("m.w13_weight", "U8", {2, 8, 8}),
+           E("m.w13_weight", "U8", {16, 16}),
+           E("m.w13_weight_scale", "U8", {2, 8, 2}),
+           E("x.w13_weight", "F8_E4M3", {2, 8, 48}),
+           E("x.w13_weight_scale", "F32", {2, 8, 1}),
+       })
+    EXPECT_EQ(rule(with(entry.name, entry), kGroupsConfig, GroupsHf()), Rule::kQuantization)
+        << entry.name << " " << entry.dtype << " " << ShapeText(entry.shape);
+  // A fused w13 of an odd row count cannot be split into its halves.
+  EXPECT_EQ(rule(Join({GroupExperts("m.w13", 2, 7, 32, true), GroupExperts("m.w2", 2, 4, 16, true),
+                       GroupExperts("x.w13", 2, 8, 32, false)}),
+                 kGroupsConfig, GroupsHf()),
+            Rule::kQuantization);
+  // A listed quantized tensor that is not a `_weight`.
+  auto renamed = entries;
+  renamed.push_back(E("m.bias", "U8", {2, 8, 16}));
+  EXPECT_EQ(rule(renamed, kGroupsConfig, GroupsHf(R"(,"m.bias")")), Rule::kQuantization);
 }
 
 TEST(ImportQuantizationTest, PairsMxfp8AndMixedPrecision) {
@@ -3651,6 +3836,75 @@ TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGro
     EXPECT_EQ(out[1], std::byte{0xA2});
     EXPECT_EQ(out[8], std::byte{0x32});
   }
+}
+
+// ScalarFold::kDivide's divisor is read when the import is planned: its one
+// F32 value goes to the dividend's route and its bytes are a semantic
+// receipt (provenance-hashed, as CSF exceptions and g_idx are); a divisor
+// that is zero, not finite, or not marked as consumed is refused.
+TEST_F(ImportSafetensorsFilesTest, PlanningReadsAndHashesAScalarDivisor) {
+  constexpr NormalizationLimits kFunded{std::uint64_t{2} << 30U, std::uint64_t{1} << 45U};
+  const std::string den_name = "model.layers.0.mlp.down_proj.weight_outer_scale_denominator";
+  auto entries = TinyQwen2HfEntries();
+  std::erase_if(entries,
+                [](const Entry& e) { return e.name == "model.layers.0.mlp.down_proj.weight"; });
+  for (auto& e : Nvfp4("model.layers.0.mlp.down_proj", 8, 16, true, false)) entries.push_back(e);
+  entries.push_back(E(den_name, "F32", {1}));
+  auto config = TinyQwen2HfConfig();
+  config.insert(
+      config.rfind('}'),
+      R"(,"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4","group_size":16})");
+  const auto write = [&](float denominator) {
+    auto shard = Shard(entries);
+    std::uint64_t header = 0;
+    for (unsigned b = 0; b < 8; ++b) header |= std::to_integer<std::uint64_t>(shard[b]) << (8 * b);
+    std::uint64_t at = 8 + header;
+    for (const auto& e : entries) {
+      if (e.name == den_name) std::memcpy(shard.data() + at, &denominator, 4);
+      at += e.bytes;
+    }
+    Write(dir_ / "config.json", config);
+    Write(dir_ / "model.safetensors", shard);
+    return std::bit_cast<std::array<std::byte, 4>>(denominator);
+  };
+  const auto plan_with = [&](float denominator, bool marked = true) {
+    const auto bytes = write(denominator);
+    auto cp = ReadSafetensors(dir_);
+    EXPECT_TRUE(cp) << Failed(cp, &Error::ToString).value_or("");
+    if (!cp)
+      return std::pair{std::expected<NormalizedPlan, Error>(std::unexpected(Error{})), bytes};
+    const auto di = static_cast<std::size_t>(
+        std::ranges::find(cp->tensors, den_name, &Tensor::name) - cp->tensors.begin());
+    EXPECT_LT(di, cp->tensors.size());
+    for (auto& t : cp->tensors)
+      if (t.name == "model.layers.0.mlp.down_proj.weight_scale_2") {
+        t.scalar_storage = Encoding::kF32;
+        t.scalar_fold = ScalarFold::kDivide;
+        t.scalar_divisor_tensor = di;
+      }
+    cp->tensors[di].divisor = marked;
+    return std::pair{Normalize(std::move(*cp), kFunded), bytes};
+  };
+  base::Sha256Digest first{};
+  for (const float denominator : {2688.0F, 448.0F}) {
+    auto [plan, bytes] = plan_with(denominator);
+    ASSERT_TRUE(plan) << Failed(plan, &Error::ToString).value_or("");
+    const auto receipts = std::ranges::count_if(plan->semantic(), [&](const SemanticReceipt& r) {
+      return r.extent.bytes == 4 && r.sha256 == base::Sha256{}.Update(bytes).Finish();
+    });
+    EXPECT_EQ(receipts, 1) << denominator;
+    if (denominator == 2688.0F)
+      first = base::Sha256{}.Update(bytes).Finish();
+    else
+      EXPECT_NE(first, base::Sha256{}.Update(bytes).Finish());
+  }
+  for (const float bad : {0.0F, -0.0F, std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+    auto [plan, bytes] = plan_with(bad);
+    ASSERT_FALSE(plan) << bad;
+    EXPECT_EQ(plan.error().rule, Rule::kQuantization) << bad;
+  }
+  EXPECT_FALSE(plan_with(2688.0F, false).first);  // the divisor not consumed
 }
 
 TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) {

@@ -3,6 +3,7 @@
 #include "import/route.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -50,10 +51,12 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Permute(const HeadPermutation
   return out;
 }
 std::expected<PartRoutePlan, Error> PartRoutePlan::Fold(ScalarFold fold, std::uint64_t elements,
-                                                        format::Encoding source_encoding) {
+                                                        format::Encoding source_encoding,
+                                                        float divisor) {
   if ((fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
        fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal &&
-       fold != ScalarFold::kSoftplus) ||
+       fold != ScalarFold::kSoftplus && fold != ScalarFold::kDivide) ||
+      (fold == ScalarFold::kDivide && (!std::isfinite(divisor) || divisor == 0.0F)) ||
       elements == 0 ||
       (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
        source_encoding != format::Encoding::kF32) ||
@@ -64,6 +67,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Fold(ScalarFold fold, std::ui
   out.input_bytes_ = elements * elem_size;
   out.output_bytes_ = elements * 4;
   out.fold_ = fold;
+  out.divisor_ = divisor;
   out.source_encoding_ = source_encoding;
   return out;
 }
@@ -225,6 +229,20 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     out.output_bytes_ = info.k * out.row_bytes_;
     return out;
   }
+  if (info.kind == AffinePackKind::kDeinterleavePlanes) {
+    if (info.k == 0 || info.n == 0 || info.scale_bytes == 0 || info.planes == 0 ||
+        permutation.has_value())
+      return Bad("invalid interleaved plane unpack parameters");
+    const std::uint64_t row_bytes = info.n * info.scale_bytes;
+    if (row_bytes / info.scale_bytes != info.n ||
+        info.planes > std::numeric_limits<std::uint64_t>::max() / (2 * info.k) / row_bytes)
+      return Bad("interleaved plane unpack overflows", Rule::kBounds);
+    PartRoutePlan out;
+    out.affine_pack_ = info;
+    out.row_bytes_ = row_bytes;
+    out.input_bytes_ = out.output_bytes_ = info.planes * 2 * info.k * row_bytes;
+    return out;
+  }
   if (info.kind == AffinePackKind::kBroadcastScalar) return Broadcast(info.planes);
   if (info.kind == AffinePackKind::kTransposePlanes) {
     // Planes of one-byte elements, transposed whole: a plane is held by the
@@ -355,6 +373,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
       role = format::PartRole::kZeros;
       break;
     case AffinePackKind::kDeinterleaveRows:
+    case AffinePackKind::kDeinterleavePlanes:
     case AffinePackKind::kInputOrder:
     case AffinePackKind::kTransposePlanes:
     case AffinePackKind::kBroadcastScalar:
@@ -381,6 +400,7 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
   if (affine_pack_) {
     if (affine_pack_->kind == AffinePackKind::kSymmetricMidpointZeros ||
         affine_pack_->kind == AffinePackKind::kDeinterleaveRows ||
+        affine_pack_->kind == AffinePackKind::kDeinterleavePlanes ||
         affine_pack_->kind == AffinePackKind::kTransposePlanes)
       return 0;
     return input_bytes_ + (permutation_ ? output_bytes_ : row_bytes_);
@@ -419,6 +439,7 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.output_bytes_ = output_bytes_;
   out.permutation_ = permutation_;
   out.fold_ = fold_;
+  out.divisor_ = divisor_;
   out.atom_blocks_ = atom_blocks_;
   out.repeat_ = static_cast<std::uint32_t>(repeat_);
   out.row_bytes_ = row_bytes_;
@@ -468,6 +489,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   acknowledged_ = other.acknowledged_;
   permutation_ = other.permutation_;
   fold_ = other.fold_;
+  divisor_ = other.divisor_;
   source_encoding_ = other.source_encoding_;
   atom_blocks_ = other.atom_blocks_;
   repeat_ = other.repeat_;
@@ -577,10 +599,15 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       complete = true;
       return {};
     }
-    if (affine_unpack_->info.kind == AffinePackKind::kDeinterleaveRows) {
+    if (affine_unpack_->info.kind == AffinePackKind::kDeinterleaveRows ||
+        affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes) {
       const auto take =
           std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
       const std::uint64_t parity = affine_unpack_->info.odd_rows ? 1U : 0U;
+      // kDeinterleavePlanes keeps every row: plane p's row r at
+      // p * 2k + (r % 2) * k + r / 2.
+      const bool planes = affine_unpack_->info.kind == AffinePackKind::kDeinterleavePlanes;
+      const std::uint64_t half = affine_unpack_->info.k;
       std::array<std::byte, 65536> buf{};
       std::size_t buf_used = 0;
       std::uint64_t buf_dst = 0;
@@ -590,8 +617,12 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         const std::uint64_t row_idx = pos / row_bytes_;
         const std::uint64_t in_row = pos % row_bytes_;
         const std::uint64_t step = std::min<std::uint64_t>(end - pos, row_bytes_ - in_row);
-        if ((row_idx & 1U) == parity) {
-          const std::uint64_t dst = (row_idx / 2U) * row_bytes_ + in_row;
+        if (planes || (row_idx & 1U) == parity) {
+          const std::uint64_t dst_row = planes ? ((row_idx / (2 * half)) * 2 * half) +
+                                                     ((row_idx & 1U) * half) +
+                                                     ((row_idx % (2 * half)) / 2U)
+                                               : row_idx / 2U;
+          const std::uint64_t dst = dst_row * row_bytes_ + in_row;
           std::uint64_t copied = 0;
           while (copied < step) {
             if (buf_used > 0 && (buf_dst + buf_used != dst + copied || buf_used == buf.size())) {
@@ -811,6 +842,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           break;
         }
         case AffinePackKind::kDeinterleaveRows:
+        case AffinePackKind::kDeinterleavePlanes:
         case AffinePackKind::kInputOrder:
         case AffinePackKind::kTransposePlanes:
         case AffinePackKind::kBroadcastScalar:
@@ -1140,8 +1172,9 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       }
       std::memcpy(carry_.data() + carried_, input.data(), need);
       auto output = workspace_.first(4);
-      if (auto ok = FoldScalar(*fold_, source_encoding_,
-                               std::span<const std::byte>(carry_).first(elem_size), output);
+      if (auto ok =
+              FoldScalar(*fold_, source_encoding_,
+                         std::span<const std::byte>(carry_).first(elem_size), output, divisor_);
           !ok)
         return ok;
       if (auto ok = emit(acknowledged_, output); !ok) return ok;
@@ -1161,7 +1194,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       continue;
     }
     auto output = workspace_.first(max_elements * 4);
-    if (auto ok = FoldScalar(*fold_, source_encoding_, input.first(count), output); !ok) return ok;
+    if (auto ok = FoldScalar(*fold_, source_encoding_, input.first(count), output, divisor_); !ok)
+      return ok;
     if (auto ok = emit(acknowledged_, output); !ok) return ok;
     received_ += count;
     acknowledged_ += output.size();

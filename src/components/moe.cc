@@ -366,7 +366,8 @@ std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef&
           if (p.gate_softcap > 0.0F) {
             const auto cg = static_cast<double>(p.gate_softcap);
             const auto cu = static_cast<double>(p.up_softcap);
-            uv[j] = cg * std::tanh(sg / cg) * (1.0 / (1.0 + std::exp(-sg))) * cu * std::tanh(su / cu);
+            uv[j] =
+                cg * std::tanh(sg / cg) * (1.0 / (1.0 + std::exp(-sg))) * cu * std::tanh(su / cu);
           } else if (p.swiglu_oai) {
             const double gc = std::min(sg, static_cast<double>(p.limit));
             const double uc =
@@ -399,7 +400,10 @@ std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef&
 namespace defs {
 namespace {
 
-constexpr std::array<std::string_view, 3> kPlacements{"parallel", "none", "pre"};
+// "normed": the routed experts of the RMS-normed stream, routed from it,
+// without the residual add (Inkling 2's, whose residual is block attention
+// residuals', its own components).
+constexpr std::array<std::string_view, 4> kPlacements{"parallel", "none", "pre", "normed"};
 // "silu_clamp": SwiGLU with the gate clamped above and up both ways
 // (DeepSeek V4's, at `limit` for the routed experts and `shared_limit` for
 // the dense GLU). "swiglu_oai": OpenAI SwiGLU with gate clamped above at limit,
@@ -408,8 +412,8 @@ constexpr std::array<std::string_view, 3> kPlacements{"parallel", "none", "pre"}
 // "silu_softcap": c_g tanh(g / c_g) · sigmoid(g) · c_u tanh(u / c_u), the
 // sigmoid of the raw gate and softcaps `gate_softcap` and `up_softcap`
 // (Inkling 2's Inkling2LoopSoftcappedSwiGLU, routed experts only).
-constexpr std::array<std::string_view, 6> kActivations{"gelu_tanh",  "silu",        "silu_clamp",
-                                                       "relu2",      "swiglu_oai",  "silu_softcap"};
+constexpr std::array<std::string_view, 6> kActivations{"gelu_tanh", "silu",       "silu_clamp",
+                                                       "relu2",     "swiglu_oai", "silu_softcap"};
 // "sqrt_softplus": sqrt(softplus) probabilities, the highest plus a bias
 // per expert chosen (role router_bias); "hash": each row's experts a
 // token-hash side input names (`hash`); both DeepSeek V4's.
@@ -573,7 +577,7 @@ constexpr std::array kRoles{
 
 struct Dims {
   std::uint64_t width, hidden, experts, used, expert_hidden, latent_dim;
-  bool parallel, pre, rms_router, normalize, expert_scales, stacked, gate_scale, up_scale,
+  bool parallel, pre, normed, rms_router, normalize, expert_scales, stacked, gate_scale, up_scale,
       down_scale, shared_gate, ungated, relu2, router_bias, scale_expert_input, expert_bias,
       swiglu_oai;
   ir::GluKind kind;
@@ -606,7 +610,8 @@ Dims DimsOf(const Instance& in) {
           .expert_hidden = static_cast<std::uint64_t>(p.Int("expert_hidden")),
           .latent_dim = static_cast<std::uint64_t>(p.Int("latent_dim")),
           .parallel = placement == "parallel",
-          .pre = placement == "pre",
+          .pre = placement == "pre" || placement == "normed",
+          .normed = placement == "normed",
           .rms_router = p.Name("router_input") == "rms_scaled",
           .normalize = p.Flag("normalize"),
           .expert_scales = p.Flag("expert_scales"),
@@ -861,7 +866,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       }
       out = b.Add(reduced, shared);
     }
-    if (d.pre) {
+    if (d.pre && !d.normed) {
       out = b.Add(out, x);
     }
     return FragmentOut{.stream = out};
@@ -1034,7 +1039,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     if (d.hidden > 0) {
       for (std::size_t i = 0; i < out.size(); ++i) out[i] += shared[i];
     }
-    if (d.pre) {
+    if (d.pre && !d.normed) {
       for (std::size_t i = 0; i < out.size(); ++i) out[i] += io.stream[i];
     }
     io.stream = std::move(out);

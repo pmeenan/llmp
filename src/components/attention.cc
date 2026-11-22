@@ -74,7 +74,9 @@ namespace {
 
 using format::Encoding;
 
-constexpr std::array<std::string_view, 3> kPlacements{"sandwich", "pre", "bare"};
+// "normed": pre-normed without the residual add (its output alone: a
+// layer whose residual is a component of its own, block attention residuals).
+constexpr std::array<std::string_view, 4> kPlacements{"sandwich", "pre", "bare", "normed"};
 constexpr std::array<std::string_view, 3> kRotations{"neox", "normal", "none"};
 
 constexpr ParamSpec Flag(std::string_view name) {
@@ -322,6 +324,11 @@ constexpr auto kParams = WithCommon(std::array{
     // k_input_norm, v_input_norm); Q, the gate, sinks and relative states
     // the layer's norm.
     Flag("kv_input_norms"),
+    // K's and V's inputs are the layer's carries (Fragment::carry and
+    // carry2: block attention residuals' three attention input streams, Q's
+    // the stream), each normed by its own input norm (kv_input_norms) or
+    // else by the layer's.
+    Flag("kv_streams"),
     // A causal depthwise convolution of the K and V products over their
     // last kv_conv - 1 rows (state k_conv, v_conv, committed after a
     // verify as conv.short's): taps (0: none) of roles k_conv, v_conv (F32
@@ -470,7 +477,8 @@ struct Dims {
   bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate, padded_v;
   bool chunked_attention, attn_temp_tuning, hidden_norm, injected;
   // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
-  bool q_scale, kv_input_norms, kv_conv_dynamic, kv_conv_residual, relative_bias, row_sinks;
+  bool q_scale, kv_input_norms, normed, kv_streams, kv_conv_dynamic, kv_conv_residual,
+      relative_bias, row_sinks;
   float q_clip, k_clip, log_floor, log_alpha, kv_conv_scale, rel_clip;
   std::uint32_t kv_conv, rel_dim, rel_extent;
   [[nodiscard]] bool log_scaling() const { return log_floor > 0.0F; }
@@ -578,6 +586,8 @@ Dims DimsOf(const Instance& in) {
           .injected = !borrowed && p.Name("cache") == "injected",
           .q_scale = dense && p.Flag("q_scale"),
           .kv_input_norms = dense && p.Flag("kv_input_norms"),
+          .normed = p.Name("placement") == "normed",
+          .kv_streams = dense && p.Flag("kv_streams"),
           .kv_conv_dynamic = dense && p.Flag("kv_conv_dynamic"),
           .kv_conv_residual = dense && p.Flag("kv_conv_residual"),
           .relative_bias = dense && p.Flag("relative_bias"),
@@ -774,7 +784,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("a dynamic convolution wraps owned pre- or sandwich-normed attention");
   }
   const bool extras = d.q_scale || d.q_clip > 0.0F || d.k_clip > 0.0F || d.log_scaling() ||
-                      d.kv_input_norms || d.kv_conv != 0 || d.relative_bias || d.row_sinks;
+                      d.kv_input_norms || d.kv_streams || d.kv_conv != 0 || d.relative_bias ||
+                      d.row_sinks;
   if (extras && (d.borrowed || d.shared || d.stateless || d.injected || d.qkv_fused || d.kv_tie ||
                  d.padded_v || d.hidden_norm || d.conv.enabled() || d.parallel || d.output_gate ||
                  d.kv_rotate))
@@ -789,6 +800,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
       ((d.kv_conv_dynamic || d.kv_conv_residual || in.params.Given("kv_conv_scale")) &&
        d.kv_conv == 0))
     return std::unexpected("a K/V convolution has at least 2 taps (kv_conv), its options with it");
+  if (d.normed && (d.borrowed || d.stateless || d.parallel || d.conv.enabled()))
+    return std::unexpected("normed placement is owned cached attention");
   if (d.relative_bias != (d.rel_dim != 0 && d.rel_extent != 0) ||
       (d.rel_clip > 0.0F && !d.relative_bias))
     return std::unexpected("relative_bias takes rel_dim and rel_extent (and rel_clip) together");
@@ -1271,13 +1284,15 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   // K's and V's own input norms (kv_input_norms), else the layer's.
   ir::TensorId k_input{};
   ir::TensorId v_input{};
-  if (d.kv_input_norms) {
-    const auto input_norm = [&](std::uint16_t role) {
-      return b.Mul(d.layer_norm ? b.LayerNorm(x, d.eps) : b.RmsNorm(x, d.eps),
-                   NormScale(b, w(role)));
+  if (d.kv_streams && (!f.carry.valid() || !f.carry2.valid()))
+    return std::unexpected("attention.dense kv_streams without the layer's K and V streams");
+  if (d.kv_input_norms || d.kv_streams) {
+    const auto input_norm = [&](std::uint16_t role, ir::TensorId in) {
+      return b.Mul(d.layer_norm ? b.LayerNorm(in, d.eps) : b.RmsNorm(in, d.eps),
+                   NormScale(b, w(d.kv_input_norms ? role : kNorm)));
     };
-    k_input = input_norm(kKInputNorm);
-    v_input = input_norm(kVInputNorm);
+    k_input = input_norm(kKInputNorm, d.kv_streams ? f.carry : x);
+    v_input = input_norm(kVInputNorm, d.kv_streams ? f.carry2 : x);
   }
   // conv.dynamic's coefficients from the normed input, and its side 0 of it
   // (what Q, K and V read).
@@ -1695,6 +1710,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     return FragmentOut{.stream = b.Add(projected, narrowed(x)),
                        .carry = f.carry_needed ? narrowed(normalized) : ir::TensorId{}};
   }
+  if (d.normed) return FragmentOut{.stream = projected};
   if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, narrowed(x))};
   const ir::TensorId post_norm =
       d.layer_norm ? b.LayerNorm(projected, d.post_eps) : b.RmsNorm(projected, d.post_eps);
@@ -1874,14 +1890,18 @@ std::expected<void, std::string> Reference(RefIO& io) {
   // K's and V's own input norms (kv_input_norms), else the layer's.
   std::vector<double> k_input;
   std::vector<double> v_input;
-  if (d.kv_input_norms) {
-    k_input = io.stream;
-    v_input = io.stream;
-    (d.layer_norm ? LayerRows : RmsRows)(k_input, width, d.eps, weight(kKInputNorm));
-    (d.layer_norm ? LayerRows : RmsRows)(v_input, width, d.eps, weight(kVInputNorm));
+  if (d.kv_input_norms || d.kv_streams) {
+    if (d.kv_streams && (io.carry.size() != width * rows || io.carry2.size() != width * rows))
+      return std::unexpected("attention reference: kv_streams without the K and V streams");
+    k_input = d.kv_streams ? io.carry : io.stream;
+    v_input = d.kv_streams ? io.carry2 : io.stream;
+    (d.layer_norm ? LayerRows : RmsRows)(k_input, width, d.eps,
+                                         weight(d.kv_input_norms ? kKInputNorm : kNorm));
+    (d.layer_norm ? LayerRows : RmsRows)(v_input, width, d.eps,
+                                         weight(d.kv_input_norms ? kVInputNorm : kNorm));
   }
-  const std::vector<double>& k_in = d.kv_input_norms ? k_input : normalized;
-  const std::vector<double>& v_in = d.kv_input_norms ? v_input : normalized;
+  const std::vector<double>& k_in = d.kv_input_norms || d.kv_streams ? k_input : normalized;
+  const std::vector<double>& v_in = d.kv_input_norms || d.kv_streams ? v_input : normalized;
   const std::uint64_t qkv_in = d.hidden_norm ? (2 * width) : width;
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   const std::uint64_t q_cols = d.heads * q_stride;
@@ -2348,6 +2368,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
   if (d.parallel) {
     io.carry = normalized;
+  }
+  if (d.normed) {
+    io.stream = std::move(projected);
+    return {};
   }
   if (d.sandwich)
     (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.post_eps, weight(kPostNorm));

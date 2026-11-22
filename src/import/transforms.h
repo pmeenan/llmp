@@ -18,7 +18,16 @@
 
 namespace llmp::import {
 
-enum class ScalarFold : std::uint8_t { kNormPlusOne, kANegExp, kIdentity, kReciprocal, kSoftplus };
+// kDivide: each F32 element over a divisor read from another tensor
+// (Tensor::scalar_divisor), one correctly rounded F32 division.
+enum class ScalarFold : std::uint8_t {
+  kNormPlusOne,
+  kANegExp,
+  kIdentity,
+  kReciprocal,
+  kSoftplus,
+  kDivide
+};
 
 // Little-endian BF16/F16/F32 -> F32. Uses binary64 arithmetic then integer
 // nearest-even F32 encoding, without hardware F32 flush-to-zero on conversion.
@@ -28,8 +37,8 @@ enum class ScalarFold : std::uint8_t { kNormPlusOne, kANegExp, kIdentity, kRecip
 double F16Double(std::uint16_t bits) noexcept;
 
 std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_encoding,
-                                      std::span<const std::byte> input,
-                                      std::span<std::byte> output);
+                                      std::span<const std::byte> input, std::span<std::byte> output,
+                                      float divisor = 1.0F);
 
 std::expected<void, Error> FoldBf16(ScalarFold fold, std::span<const std::byte> input,
                                     std::span<std::byte> output);

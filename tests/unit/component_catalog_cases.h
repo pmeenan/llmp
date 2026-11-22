@@ -443,6 +443,22 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
     }
   }
 
+  // 2d. Inkling's attention inside block attention residuals: pre-normed
+  // without its residual add (placement normed), K's and V's inputs the
+  // layer's carries (kv_streams), each normed by its own norm (full) or the
+  // layer's (sliding).
+  for (const bool full : {false, true}) {
+    auto params = inkling(full);
+    for (auto& p : params)
+      if (p.name == "placement") p.value = std::string("normed");
+    if (!full) std::erase_if(params, [](const Param& p) { return p.name == "kv_input_norms"; });
+    params.push_back(P("kv_streams", B(true)));
+    std::ranges::sort(params, {}, &Param::name);
+    const std::vector<std::uint64_t> cells{256, 256, 1, 1};
+    add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096}, params,
+        {.carry = 64, .carry2_width = 64}, cells, Seg(0, 5, 20, 276, 5), {}, {}, true);
+  }
+
   // 3. attention.gdn v1
   add("attention.gdn", 1, Site::kLayer,
       {.width = 64, .context = 4096, .streams = 4, .folds = GdnFolds()},
@@ -587,6 +603,16 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("stacked", B(true)), P("up_softcap", R(0.8)), P("used", I(3))},
       {}, {}, Seg(0, 3, 0, 256, 3));
 
+  // 14c. Inkling 2's layer inside block attention residuals: its own norm,
+  // no residual add (placement normed).
+  add("ffn.moe", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("activation", N("silu_softcap")), P("eps", R(1e-6)), P("expert_hidden", I(32)),
+       P("experts", I(8)), P("gate_softcap", R(0.5)), P("normalize", B(true)),
+       P("placement", N("normed")), P("route_scale", R(8.0)), P("router", N("sigmoid_topk")),
+       P("router_bias", B(true)), P("router_f32", B(true)), P("router_input", N("stream")),
+       P("stacked", B(true)), P("up_softcap", R(0.8)), P("used", I(3))},
+      {}, {}, Seg(0, 3, 0, 256, 3));
+
   // 15. hc.combine v1
   add("hc.combine", 1, Site::kLayer,
       {.width = 32, .context = 4096, .streams = 4, .folds = GdnFolds()}, {},
@@ -636,6 +662,65 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
   // 22. residual.gated v1
   add("residual.gated", 1, Site::kLayer, {.width = 64, .context = 256}, {P("side", N("gate"))},
       {.carry = 64, .side = 64}, {}, Seg(0, 3, 0, 256, 3));
+
+  // 22b. block attention residuals (Inkling 2's, block_residuals.cc): four
+  // block slots, the partial and two message slots (7 streams) of width 32,
+  // blocks of 6 stored layers.
+  {
+    const StageFacts blocks{.width = 32, .context = 4096, .streams = 7};
+    const auto mix = [](std::string_view point, std::int64_t layer, std::int64_t queries) {
+      return std::vector<Param>{P("block_layers", I(6)),
+                                P("blocks", I(4)),
+                                P("eps", R(1e-6)),
+                                P("layer", I(layer)),
+                                P("point", N(std::string(point))),
+                                P("queries", I(queries))};
+    };
+    add("residual.blocks", 1, Site::kMixing, blocks, {}, {}, {}, Seg(0, 3, 0, 256, 3));
+    // The attention input: a layer inside a block (one query), a boundary
+    // (Q's, K's and V's), the stage's first (no mix), a loop's restart (its
+    // second pass of stored layer 6: messages from blocks [2, 3) and the stream).
+    add("block.mix", 1, Site::kLayer, blocks, mix("attention", 7, 1), {.residual = true}, {},
+        Seg(0, 3, 0, 256, 3));
+    add("block.mix", 1, Site::kLayer, blocks, mix("attention", 12, 3), {.residual = true}, {},
+        Seg(0, 3, 0, 256, 3));
+    add("block.mix", 1, Site::kLayer, blocks, mix("attention", 0, 1), {.residual = true}, {},
+        Seg(0, 3, 0, 256, 3));
+    {
+      auto restart = mix("attention", 6, 1);
+      for (auto& p :
+           std::vector<Param>{P("loop_end", I(18)), P("loop_start", I(6)), P("pass", I(1))})
+        restart.push_back(std::move(p));
+      add("block.mix", 1, Site::kLayer, blocks, std::move(restart), {.residual = true}, {},
+          Seg(0, 3, 0, 256, 3));
+    }
+    // The MLP input at a boundary (the block restarts) and inside a block,
+    // the layer's add, and the output mix with its norm.
+    add("block.mix", 1, Site::kLayer, blocks, mix("mlp", 12, 1), {.residual = true}, {},
+        Seg(0, 3, 0, 256, 3));
+    add("block.mix", 1, Site::kLayer, blocks, mix("mlp", 13, 1), {.residual = true}, {},
+        Seg(0, 3, 0, 256, 3));
+    add("block.mix", 1, Site::kLayer, blocks, mix("add", 13, 1), {.residual = true, .carry = 32},
+        {}, Seg(0, 3, 0, 256, 3));
+    {
+      auto output = std::vector<Param>{P("block_layers", I(6)), P("blocks", I(4)),
+                                       P("eps", R(1e-6)),       P("layers", I(24)),
+                                       P("norm_eps", R(1e-6)),  P("point", N("output"))};
+      add("block.mix", 1, Site::kFinalNorm, blocks, std::move(output), {.residual = true}, {},
+          Seg(0, 3, 0, 256, 3));
+    }
+    // A message gate on Q's input (the stream) and on V's (carry2), rank 8,
+    // its query row 2 · (7 - 6) + 1 of a table of 24.
+    for (const std::string_view value : {"stream", "carry2"}) {
+      add("gate.message", 1, Site::kLayer, blocks,
+          {P("blocks", I(4)), P("eps", R(1e-6)), P("input", N(std::string(value))),
+           P("layer", I(7)), P("loop_start", I(6)), P("messages", I(2)),
+           P("output", N(std::string(value))), P("query_offset", I(1)), P("query_stride", I(2)),
+           P("rank", I(8))},
+          {.residual = true, .carry2_width = value == "carry2" ? 32U : 0U}, {},
+          Seg(0, 3, 0, 256, 3));
+    }
+  }
 
   // 23. residual.hc v1
   add("residual.hc", 1, Site::kMixing,

@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -154,7 +155,73 @@ std::expected<std::vector<std::string>, Error> Patterns(json::Value object) {
 // exclusions, from an object holding quant_algo (config.json's
 // quantization_config, or hf_quant_config.json's root or its
 // `quantization` object).
+// ModelOpt's parameter-group description (Inkling 2's hf_quant_config.json:
+// sections such as `model` and `mtp`, each with `parameter_groups`, a list
+// of {compute_dtype, tensors, ...}): each listed tensor's scheme by its
+// group's compute dtype, "nvfp4" (1 x 16 blocks, `weight_scale_format`
+// "amax_denominator": an F32 `amax` per expert over a stored
+// `outer_scale_denominator`) or "mxfp8"; a group of any other compute dtype
+// whose `weight_transform` is "cast" stays dense. Algorithm
+// kParameterGroups, the schemes in `layers` by tensor name.
+constexpr std::string_view kParameterGroups = "PARAMETER_GROUPS";
+
+bool HasParameterGroups(json::Value object) {
+  for (std::size_t i = 0; i < object.size(); ++i) {
+    const json::Value section = object.member(i);
+    if (section.is_object() && section.find("parameter_groups")) return true;
+  }
+  return false;
+}
+
+std::expected<Quantization, Error> ParameterGroups(json::Value object) {
+  Quantization q{.method = "modelopt", .algorithm = std::string(kParameterGroups)};
+  // Every listed name, cast groups' too: a tensor two groups describe is
+  // ambiguous, whichever their schemes.
+  std::set<std::string_view> named;
+  for (std::size_t i = 0; i < object.size(); ++i) {
+    const json::Value section = object.member(i);
+    if (!section.is_object()) continue;  // quant_method and other scalars
+    const auto groups = section.find("parameter_groups");
+    if (!groups) continue;
+    if (!groups->is_array() || groups->size() > kMaxQuantizedLayers)
+      return Refuse(Rule::kConfig, "parameter_groups that are not a list");
+    for (std::size_t g = 0; g < groups->size(); ++g) {
+      const json::Value group = groups->at(g);
+      const auto compute = group.is_object() ? StringMember(group, "compute_dtype") : std::nullopt;
+      const auto tensors = group.is_object() ? group.find("tensors") : std::nullopt;
+      if (!compute || !tensors || !tensors->is_array() ||
+          named.size() + tensors->size() > kMaxQuantizedLayers)
+        return Refuse(Rule::kConfig, "a parameter group without a compute dtype or tensor list");
+      std::optional<QuantScheme> scheme;
+      if (*compute == "nvfp4") {
+        const auto block = group.find("weight_block_shape");
+        if (StringMember(group, "weight_scale_format") != "amax_denominator" || !block ||
+            !block->is_array() || block->size() != 2 || block->at(0).int64() != 1 ||
+            block->at(1).int64() != 16)
+          return Refuse(Rule::kUnsupported,
+                        "an NVFP4 parameter group other than 1 x 16 blocks over an amax "
+                        "denominator");
+        scheme = QuantScheme::kNvfp4;
+      } else if (*compute == "mxfp8") {
+        scheme = QuantScheme::kMxfp8;
+      } else if (StringMember(group, "weight_transform") != "cast") {
+        return Refuse(Rule::kUnsupported, "a parameter group's compute dtype is not described");
+      }
+      for (std::size_t t = 0; t < tensors->size(); ++t) {
+        const json::Value name = tensors->at(t);
+        if (!name.is_string() || name.string().empty())
+          return Refuse(Rule::kConfig, "a parameter group's tensor that is not a name");
+        if (!named.insert(name.string()).second)
+          return Refuse(Rule::kConfig, "a tensor in two parameter groups");
+        if (scheme) q.layers.emplace(std::string(name.string()), *scheme);
+      }
+    }
+  }
+  return q;
+}
+
 std::expected<Quantization, Error> ModelOpt(json::Value object) {
+  if (!object.find("quant_algo") && HasParameterGroups(object)) return ParameterGroups(object);
   Quantization q{.method = "modelopt"};
   const auto algorithm = StringMember(object, "quant_algo");
   if (!algorithm) {
@@ -239,7 +306,18 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
   if (!object.is_object()) {
     return Refuse(Rule::kConfig, "a quantization config that is not an object");
   }
+  // A parameter-group description describes itself: read as such without a
+  // quant_method or under one no other reader knows (Inkling 2's
+  // "inkling2"; ModelOpt's own is read by ModelOpt below), never in place of
+  // a known method's own description.
   const auto method = object.find("quant_method");
+  const auto groups = [&]() -> std::expected<std::optional<Quantization>, Error> {
+    auto q = ParameterGroups(object);
+    if (!q) return std::unexpected(q.error());
+    return std::optional<Quantization>(std::move(*q));
+  };
+  const bool described = !object.find("quant_algo") && HasParameterGroups(object);
+  if (described && !method) return groups();
   if (method) {
     if (!method->is_string()) {
       return Refuse(Rule::kConfig, "a quant_method that is not a string");
@@ -469,6 +547,7 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
     if (m == "exl3") {
       return Refuse(Rule::kUnsupported, "an EXL3 quantization, which the EXL3 reader reads");
     }
+    if (described) return groups();
     return Refuse(Rule::kUnsupported, "an unknown quantization method");
   }
   // hf_quant_config.json: ModelOpt's older form nests the description.
@@ -1040,6 +1119,16 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
   if (!from_hf) {
     return std::unexpected(from_hf.error());
   }
+  // A parameter-group description refines config.json's single ModelOpt
+  // algorithm, which must be one of its groups' schemes.
+  if (has_config && *from_hf && (**from_hf).algorithm == kParameterGroups) {
+    if (!from_config || from_config->method != "modelopt" || !from_config->scheme ||
+        std::ranges::none_of((**from_hf).layers,
+                             [&](const auto& l) { return l.second == *from_config->scheme; }))
+      return Refuse(Rule::kConfig,
+                    "config.json and hf_quant_config.json describe different quantizations");
+    return from_hf;
+  }
   if (has_config && *from_hf != from_config) {
     const bool compatible_exclusions = (*from_hf).has_value() && from_config.has_value() &&
                                        (**from_hf).method == from_config->method &&
@@ -1130,6 +1219,98 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     if (scale || weight || awq_gptq_part) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
+  }
+
+  if (q.algorithm == kParameterGroups) {
+    // A parameter group's stacked routed experts (Inkling 2's
+    // `<m>.<p>_weight`, output-major rows a plane, one plane an expert):
+    //   NVFP4: U8 codes [E, N, K / 2] (even element in the low nibble),
+    //   `_weight_scale` F8_E4M3 [E, N, K / 16], `_weight_amax` F32 [E] and
+    //   `_weight_outer_scale_denominator` F32 [1]: each expert's tensor
+    //   scale amax[e] / denominator (one F32 division at import, as the
+    //   reference's dequantization; the denominator's value is read then);
+    //   MXFP8: F8_E4M3 codes [E, N, K], `_weight_scale` U8 (UE8M0) [E, N, K / 32].
+    // Read as `<m>.<p>.weight` and its parts. A fused gate-and-up `w13`
+    // (w1 and w3 by row: gate row i at 2i, up row i at 2i + 1) is relaid
+    // out per expert into the stacked convention, its gate rows then its up
+    // rows (kDeinterleavePlanes). A listed tensor this file lacks is
+    // another file's (the drafter's `mtp.safetensors`).
+    for (const auto& [listed, scheme] : q.layers) {
+      constexpr std::string_view kWeight = "_weight";
+      const auto wi = find(listed);
+      if (!wi) continue;
+      if (!listed.ends_with(kWeight) || listed.size() == kWeight.size())
+        return RefuseTensor(Rule::kQuantization,
+                            "a parameter group's quantized tensor that is not a `_weight`",
+                            tensors[*wi], *wi);
+      const std::string stem = listed.substr(0, listed.size() - kWeight.size());
+      const auto si = find(listed + "_scale");
+      const bool nvfp4 = scheme == QuantScheme::kNvfp4;
+      const auto ai = nvfp4 ? find(listed + "_amax") : std::nullopt;
+      const auto di = nvfp4 ? find(listed + "_outer_scale_denominator") : std::nullopt;
+      Tensor& w = tensors[*wi];
+      const auto refuse = [&](std::string_view reason) {
+        return RefuseTensor(Rule::kQuantization, reason, w, *wi);
+      };
+      if (!si || (nvfp4 && (!ai || !di)) || w.dims.size() != 3 || tensors[*si].dims.size() != 3)
+        return refuse("parameter-group experts without their scales or a rank-3 shape");
+      Tensor& sc = tensors[*si];
+      const std::uint64_t E = w.dims[0], N = w.dims[1];
+      const std::uint64_t K = nvfp4 ? 2 * w.dims[2] : w.dims[2];
+      const std::uint64_t block = nvfp4 ? 16 : 32;
+      if (E == 0 || N == 0 || K == 0 || K % block != 0 || sc.dims[0] != E || sc.dims[1] != N ||
+          sc.dims[2] != K / block)
+        return refuse("parameter-group experts whose scales disagree with their blocks");
+      if (nvfp4 ? (w.dtype != "U8" || sc.dtype != "F8_E4M3")
+                : (w.dtype != "F8_E4M3" || (sc.dtype != "U8" && sc.dtype != "F8_E8M0")))
+        return refuse("parameter-group experts of other than their scheme's dtypes");
+      const bool fused = stem.ends_with(".w13");
+      if (fused && N % 2 != 0) return refuse("fused w13 experts of an odd row count");
+      format::TensorFormat f{.encoding = nvfp4 ? Encoding::kNvfp4 : Encoding::kMxfp8,
+                             .layout = format::Layout::kSplit,
+                             .shape = {.ne = {K, N, E, 1}, .rank = 3}};
+      f.params.tensor_scale = nvfp4;
+      const auto parts = format::PartsOf(f);
+      if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+          parts->Find(PartRole::kBlockScales)->bytes != sc.extent.bytes)
+        return refuse("parameter-group experts whose parts are not the sizes their format gives");
+      const std::string module = stem.substr(0, stem.rfind('.'));
+      const std::string out = module + "." + stem.substr(stem.rfind('.') + 1);
+      const auto planes = [&](std::uint64_t row_bytes) -> std::optional<AffinePackInfo> {
+        if (!fused) return std::nullopt;
+        return AffinePackInfo{.kind = AffinePackKind::kDeinterleavePlanes,
+                              .k = N / 2,
+                              .n = row_bytes,
+                              .scale_bytes = 1,
+                              .planes = E};
+      };
+      const auto bind = [&](Tensor& t, PartRole role, std::string name,
+                            std::optional<AffinePackInfo> ap) {
+        t.name = std::move(name);
+        t.format = f;
+        t.part = role;
+        t.experts = role != PartRole::kTensorScale;
+        t.affine_pack = ap;
+      };
+      bind(w, PartRole::kCodes, out + ".weight", planes(nvfp4 ? K / 2 : K));
+      bind(sc, PartRole::kBlockScales, out + ".weight_scale", planes(K / block));
+      if (nvfp4) {
+        Tensor& amax = tensors[*ai];
+        Tensor& den = tensors[*di];
+        if (amax.dtype != "F32" || amax.dims != std::vector<std::uint64_t>{E} ||
+            amax.extent.bytes != 4 * E || den.dtype != "F32" || Elements(den) != 1 ||
+            den.dims.size() > 1 || den.extent.bytes != 4)
+          return refuse(
+              "NVFP4 parameter-group experts without an F32 amax an expert and one F32 "
+              "denominator");
+        bind(amax, PartRole::kTensorScale, out + ".weight_scale_2", std::nullopt);
+        amax.scalar_storage = Encoding::kF32;
+        amax.scalar_fold = ScalarFold::kDivide;
+        amax.scalar_divisor_tensor = *di;
+        den.divisor = true;
+      }
+    }
+    return {};
   }
 
   if (q.scheme == QuantScheme::kMxfp4) {
@@ -2030,16 +2211,15 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       tensors[i].dims = {rows, cols};
       tensors[i].dtype = (codec == CsfCodec::kNvfp4Csf) ? "F8_E4M3" : "F8_E8M0";
     }
-    Pair pair{.weight = *weight,
-              .scale = i,
-              .tensor_scale = q.scheme == QuantScheme::kFp8Scaled
-                                  ? std::nullopt
-                                  : find(module + ".weight_scale_2"),
-              .block_rows = q.block_rows,
-              .block_cols = q.block_cols,
-              .fp8_inputs = *scheme == QuantScheme::kFp8Tensor
-                                ? find(module + ".input_scale").has_value()
-                                : q.fp8_dynamic_inputs};
+    Pair pair{
+        .weight = *weight,
+        .scale = i,
+        .tensor_scale =
+            q.scheme == QuantScheme::kFp8Scaled ? std::nullopt : find(module + ".weight_scale_2"),
+        .block_rows = q.block_rows,
+        .block_cols = q.block_cols,
+        .fp8_inputs = *scheme == QuantScheme::kFp8Tensor ? find(module + ".input_scale").has_value()
+                                                         : q.fp8_dynamic_inputs};
     if (!pair.tensor_scale && *scheme == QuantScheme::kNvfp4) {
       pair.tensor_scale = inherited(module);
     }

@@ -63,6 +63,10 @@ const ComponentDef& ResidualGated();
 const ComponentDef& ResidualHc();
 const ComponentDef& HcMix();
 const ComponentDef& HcCombine();
+// block_residuals.cc: block attention residuals and message gates (Inkling 2).
+const ComponentDef& ResidualBlocks();
+const ComponentDef& BlockMix();
+const ComponentDef& GateMessage();
 const ComponentDef& AttentionGdn();
 const ComponentDef& AttentionKda();
 const ComponentDef& AttentionMamba2();

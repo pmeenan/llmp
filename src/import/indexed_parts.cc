@@ -253,22 +253,22 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
              out.format.encoding == format::Encoding::kMxfp8) &&
             out.format.shape.rank == 3 && !out.permutation));
       const bool row_table = relaid && out.format.layout == format::Layout::kRowInterleaved;
-      if (relaid && ((out.permutation && !atom_matrix) || out.fold ||
-                     *out.relayout_from != format::Layout::kSplit ||
-                     (atom_table && ((!atom_matrix && (kind != PartAssemblyKind::kMatrices ||
-                                                       out.format.shape.rank != 3)) ||
-                                     (out.format.params.tensor_scale && !nvfp4_matrix) ||
-                                     out.format.stacked == 0 ||
-                                     (assembly.part != format::PartRole::kCodes &&
-                                      assembly.part != format::PartRole::kBlockScales &&
-                                      !(nvfp4_matrix &&
-                                        assembly.part == format::PartRole::kTensorScale)))) ||
-                     (row_table && (out.format.shape.rank != 2 || out.format.stacked != 1 ||
-                                    (assembly.part == format::PartRole::kData
-                                         ? !interleaved
-                                         : (assembly.part != format::PartRole::kTensorScale ||
-                                            kind != PartAssemblyKind::kSharedTensorScale)))) ||
-                     (!atom_table && !row_table)))
+      if (relaid &&
+          ((out.permutation && !atom_matrix) || out.fold ||
+           *out.relayout_from != format::Layout::kSplit ||
+           (atom_table &&
+            ((!atom_matrix &&
+              (kind != PartAssemblyKind::kMatrices || out.format.shape.rank != 3)) ||
+             (out.format.params.tensor_scale && !nvfp4_matrix) || out.format.stacked == 0 ||
+             (assembly.part != format::PartRole::kCodes &&
+              assembly.part != format::PartRole::kBlockScales &&
+              !(nvfp4_matrix && assembly.part == format::PartRole::kTensorScale)))) ||
+           (row_table && (out.format.shape.rank != 2 || out.format.stacked != 1 ||
+                          (assembly.part == format::PartRole::kData
+                               ? !interleaved
+                               : (assembly.part != format::PartRole::kTensorScale ||
+                                  kind != PartAssemblyKind::kSharedTensorScale)))) ||
+           (!atom_table && !row_table)))
         return std::unexpected(Bad("invalid indexed relayout"));
       if (interleaved && (!row_table || assembly.sources.size() % 2 != 0))
         return std::unexpected(Bad("invalid indexed row interleave"));
@@ -279,10 +279,17 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
            out.format.layout != format::Layout::kDense || out.format.shape.rank != 1 ||
            // One source per element, or one broadcast to every element
            // (a table's one scalar tensor scale for all its experts).
+           // or one stacked table's vector of a scalar an expert, each
+           // divided at import (ScalarFold::kDivide).
            (out.format.shape.ne[0] != assembly.sources.size() &&
             (assembly.sources.size() != 1 || out.format.shape.ne[0] > (std::uint64_t{1} << 16) ||
-             assembly.sources[0] >= tensors.size() || !tensors[assembly.sources[0]].affine_pack ||
-             tensors[assembly.sources[0]].affine_pack->kind != AffinePackKind::kBroadcastScalar))))
+             assembly.sources[0] >= tensors.size() ||
+             !(tensors[assembly.sources[0]].affine_pack
+                   ? tensors[assembly.sources[0]].affine_pack->kind ==
+                         AffinePackKind::kBroadcastScalar
+                   : tensors[assembly.sources[0]].scalar_fold == ScalarFold::kDivide &&
+                         tensors[assembly.sources[0]].extent.bytes ==
+                             4 * out.format.shape.ne[0])))))
         return std::unexpected(Bad("invalid indexed scalar gather"));
       auto permutation_format = unfolded;
       if (atom_matrix) permutation_format.layout = *out.relayout_from;
@@ -441,14 +448,21 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                 : 0;
         if (t.scalar_storage && out.permutation)
           return std::unexpected(Bad("a widened scale part under a head permutation"));
+        // A division's divisor is read at planning (Build); never assumed.
+        if ((t.scalar_fold == ScalarFold::kDivide) != t.scalar_divisor.has_value() ||
+            (t.scalar_fold == ScalarFold::kDivide && !t.scalar_storage))
+          return std::unexpected(Bad("a scalar division without its planned divisor"));
         auto route =
             kvb      ? PartRoutePlan::KvbSplit(*out.kv_split)
             : pack   ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
             : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
-            : t.scalar_storage ? PartRoutePlan::Fold(t.scalar_fold.value_or(ScalarFold::kIdentity),
-                                                     stored_elements, *t.scalar_storage)
-            : interleaved      ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
-                                                        ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
+            : t.scalar_storage
+                ? PartRoutePlan::Fold(
+                      t.scalar_fold.value_or(ScalarFold::kIdentity), stored_elements,
+                      *t.scalar_storage,
+                      t.scalar_divisor ? std::bit_cast<float>(*t.scalar_divisor) : 1.0F)
+            : interleaved ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
+                                                   ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
             : out.permutation && out.fold
                 ? PartRoutePlan::PermuteFold(*out.permutation, assembly.part, *out.fold)
             : out.permutation && atoms ? PartRoutePlan::PermuteScaleAtoms(*out.permutation)

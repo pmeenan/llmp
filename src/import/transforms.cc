@@ -160,13 +160,15 @@ double FoldedValue(ScalarFold fold, double value) {
 }  // namespace
 
 std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_encoding,
-                                      std::span<const std::byte> input,
-                                      std::span<std::byte> output) {
+                                      std::span<const std::byte> input, std::span<std::byte> output,
+                                      float divisor) {
   if (fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal &&
-      fold != ScalarFold::kSoftplus) {
+      fold != ScalarFold::kSoftplus && fold != ScalarFold::kDivide) {
     return Refuse("unknown scalar fold");
   }
+  if (fold == ScalarFold::kDivide && (!std::isfinite(divisor) || divisor == 0.0F))
+    return Refuse("a scalar division by a divisor that is not finite and nonzero");
   const std::size_t elem_size =
       (source_encoding == format::Encoding::kF32) ? 4
       : (source_encoding == format::Encoding::kBF16 || source_encoding == format::Encoding::kF16)
@@ -211,6 +213,9 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
       const double value = read_double(offset);
       return F32Bits(1.0 / value);
     }
+    // Binary64 holds the F32 quotient's 2p + 2 bits, so its one rounding
+    // to F32 is the correctly rounded F32 division.
+    if (fold == ScalarFold::kDivide) return F32Bits(read_double(offset) / double{divisor});
     if (fold == ScalarFold::kIdentity) {
       if (source_encoding == format::Encoding::kBF16) return InputBits(input, offset);
       if (source_encoding == format::Encoding::kF32) {

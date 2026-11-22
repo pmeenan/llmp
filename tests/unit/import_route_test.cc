@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <span>
 #include <utility>
@@ -1219,6 +1220,45 @@ TEST(ImportRouteTest, TransposePlanesAndBroadcastRefuseHostileGeometryAndTranspo
           ASSERT_EQ(out[at], in[(p * k + j) * n + begin + r]) << p << " " << r << " " << j;
         }
   }
+}
+// A fused gate-and-up stack (w13: plane p's row 2i its gate row i, 2i + 1
+// its up row i) relaid out plane by plane as k gate rows then k up rows:
+// every byte moved once, for any chunking; hostile geometry is refused.
+TEST(ImportRouteTest, DeinterleavePlanesSplitsEachPlanesRowPairs) {
+  const auto make = [](std::uint64_t k, std::uint64_t n, std::uint64_t planes,
+                       std::uint64_t scale_bytes = 1) {
+    return PartRoutePlan::AffineUnpack({.kind = AffinePackKind::kDeinterleavePlanes,
+                                        .k = k,
+                                        .n = n,
+                                        .scale_bytes = static_cast<std::uint8_t>(scale_bytes),
+                                        .planes = planes});
+  };
+  for (const auto& [k, n, planes, scale_bytes] : std::vector<std::array<std::uint64_t, 4>>{
+           {1, 1, 1, 1}, {3, 5, 2, 1}, {4, 7, 3, 2}, {64, 1200, 2, 1}}) {
+    SCOPED_TRACE(std::format("{} {} {} {}", k, n, planes, scale_bytes));
+    auto plan = make(k, n, planes, scale_bytes);
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const std::uint64_t row = n * scale_bytes;
+    EXPECT_EQ(plan->input_bytes(), planes * 2 * k * row);
+    EXPECT_EQ(plan->output_bytes(), plan->input_bytes());
+    EXPECT_EQ(plan->workspace_bytes(), 0U);
+    std::vector<std::byte> in(static_cast<std::size_t>(plan->input_bytes()));
+    for (std::size_t i = 0; i < in.size(); ++i) in[i] = static_cast<std::byte>((i * 37 + 11) % 251);
+    std::vector<std::byte> want(in.size());
+    for (std::uint64_t p = 0; p < planes; ++p)
+      for (std::uint64_t r = 0; r < 2 * k; ++r) {
+        const std::uint64_t dst = p * 2 * k + (r % 2) * k + r / 2;
+        std::memcpy(want.data() + dst * row, in.data() + (p * 2 * k + r) * row, row);
+      }
+    for (const std::size_t chunk : {std::size_t{1}, std::size_t{3}, std::size_t{17}, in.size()})
+      Check(*plan, in, want, chunk);
+  }
+  EXPECT_FALSE(make(0, 8, 1));
+  EXPECT_FALSE(make(4, 0, 1));
+  EXPECT_FALSE(make(4, 8, 0));
+  EXPECT_FALSE(make(4, 8, 1, 0));
+  EXPECT_FALSE(make(std::uint64_t{1} << 30, std::uint64_t{1} << 20, std::uint64_t{1} << 20));
+  EXPECT_FALSE(make(1, std::numeric_limits<std::uint64_t>::max() / 2 + 1, 1, 2));
 }
 // A merged kv_b (heads x [nope K rows, v V rows] of lora elements) split into
 // k_b (each head's K block transposed, lora x nope) and v_b (each head's V

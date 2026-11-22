@@ -536,7 +536,10 @@ bool SourceDescriptor(const Tensor& tensor) {
   if (tensor.scalar_storage && *physical != *tensor.scalar_storage) return false;
   if (tensor.part == format::PartRole::kTensorScale)
     return (*physical == format::Encoding::kF32 || tensor.scalar_storage) &&
-           elements == (tensor.affine_pack ? tensor.affine_pack->planes : 1) &&
+           elements == (tensor.affine_pack ? tensor.affine_pack->planes
+                        : tensor.scalar_fold == ScalarFold::kDivide && tensor.format.shape.rank == 3
+                            ? tensor.format.shape.ne[2]
+                            : 1) &&
            tensor.dims.size() <= 1;
   // An act-order input order (format::Layout::kPermutedSplit): its K U32 as
   // bytes, one vector a matrix (the size check above holds the part's bytes).
@@ -636,7 +639,8 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
           return std::ranges::contains(part.sources, ti);
         }))
       continue;
-    if (SemanticTensor(table, tensor.name) || tensor.name.ends_with(".nvfp4_csf_exceptions") ||
+    if (SemanticTensor(table, tensor.name) || tensor.divisor ||
+        tensor.name.ends_with(".nvfp4_csf_exceptions") ||
         tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
         tensor.name == "g_idx" || tensor.name.ends_with(".weight_g_idx") ||
         tensor.name.ends_with(".weight_shape")) {
@@ -1583,11 +1587,12 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       return Bad("invalid source tensor name", ItemKind::kTensor, i);
     const auto name = TensorName(t, s.container, tensor.name, static_cast<std::uint32_t>(layers),
                                  tensor.part, true, static_cast<std::uint32_t>(layer_base));
-    const bool is_semantic =
-        SemanticTensor(m, tensor.name) || tensor.name.ends_with(".nvfp4_csf_exceptions") ||
-        tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
-        tensor.name == "g_idx" || tensor.name.ends_with(".weight_g_idx") ||
-        tensor.name.ends_with(".weight_shape");
+    const bool is_semantic = SemanticTensor(m, tensor.name) || tensor.divisor ||
+                             tensor.name.ends_with(".nvfp4_csf_exceptions") ||
+                             tensor.name.ends_with(".mxfp4_csf_exceptions") ||
+                             tensor.name.ends_with(".g_idx") || tensor.name == "g_idx" ||
+                             tensor.name.ends_with(".weight_g_idx") ||
+                             tensor.name.ends_with(".weight_shape");
     if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers),
                                 static_cast<std::uint32_t>(trailing_layers))) ||
         TailIgnored(t, tensor.name, static_cast<std::uint32_t>(layers),
@@ -2098,6 +2103,23 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       for (auto& out : assembled->outputs)
         for (auto& part : out.parts)
           for (auto& ti : part.sources) ti = tensor_ids[ti];
+      // A tensor's references to another source tensor by index (a
+      // division's divisor, an act-order g_idx) move with it; one to a
+      // dropped tensor is refused, never left naming whichever tensor took
+      // its place.
+      const auto remap = [&](std::optional<std::size_t>& ref) {
+        if (!ref) return true;
+        if (*ref >= tensor_ids.size() ||
+            tensor_ids[*ref] == std::numeric_limits<std::uint32_t>::max())
+          return false;
+        ref = tensor_ids[*ref];
+        return true;
+      };
+      for (auto& tensor : kept) {
+        if (!remap(tensor.scalar_divisor_tensor) ||
+            (tensor.affine_pack && !remap(tensor.affine_pack->g_idx_tensor_index)))
+          return Bad("a drafter tensor references a source tensor it does not keep", Rule::kConfig);
+      }
       plan.source_.tensors = std::move(kept);
       assembled->dispositions = std::move(dispositions);
       std::vector<bool> used(input.files.size(), false);
@@ -2334,6 +2356,31 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                                   base::Sha256{}.Update(exc_bytes).Finish()});
       }
     }
+  }
+  // A scalar division's divisor (ScalarFold::kDivide): its one F32 value,
+  // read now and kept with the dividend's route; its bytes are provenance.
+  std::set<std::size_t> recorded_divisors;
+  for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
+    auto& tensor = plan.source_.tensors[ti];
+    if (tensor.scalar_fold != ScalarFold::kDivide) continue;
+    if (!tensor.scalar_divisor_tensor || *tensor.scalar_divisor_tensor >= input.tensors.size())
+      return Bad("a scalar division without its divisor tensor");
+    const std::size_t di = *tensor.scalar_divisor_tensor;
+    const auto& divisor = input.tensors[di];
+    if (!divisor.divisor || divisor.dtype != "F32" || divisor.extent.bytes != 4)
+      return Bad("a scalar division's divisor is not one F32 value");
+    std::array<std::byte, 4> bytes{};
+    if (auto read = input.Read(divisor.extent, 0, bytes); !read)
+      return std::unexpected(read.error());
+    std::uint32_t bits = 0;
+    for (unsigned b = 0; b < 4; ++b) bits |= std::to_integer<std::uint32_t>(bytes[b]) << (8 * b);
+    const float value = std::bit_cast<float>(bits);
+    if (!std::isfinite(value) || value == 0.0F)
+      return Bad("a scalar division's divisor is not finite and nonzero", Rule::kQuantization);
+    tensor.scalar_divisor = bits;
+    if (recorded_divisors.insert(di).second)
+      plan.semantic_.push_back(
+          {static_cast<std::uint32_t>(di), divisor.extent, base::Sha256{}.Update(bytes).Finish()});
   }
   std::set<std::size_t> recorded_g_idx;
   for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {

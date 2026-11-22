@@ -166,6 +166,12 @@ struct TensorRule {
   // slot's parameters (the n-gram hash's constants, which a GGUF keeps in
   // its metadata and the ModelOpt import as tensors too).
   bool unbound = false;
+  // A kLayer slot's layered pattern numbers its tensors from another
+  // origin: the tensor of stored layer L is the pattern's at L + offset
+  // (Inkling 2's attn_res.attn_queries.<i>, the attention input of stored
+  // layer i + 1: offset -1). A layer whose number falls outside the
+  // pattern's binds none (an optional rule's).
+  std::int8_t layer_offset = 0;
 };
 
 // kInts: a list of integers (from a key only: a GGUF array, the n-gram

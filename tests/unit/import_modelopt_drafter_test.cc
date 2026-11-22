@@ -724,6 +724,51 @@ TEST(ImportModelOptDrafterTest, RefusesWhatItCannotDescribeOrIsNotPaidFor) {
                                        {bound->metadata_bytes - 1, bound->work_units}));
 }
 
+// A drafter keeps only its own tensors: a source tensor's reference to
+// another by index (a division's divisor) follows the kept tensors, so it
+// never names whichever tensor took its place; one to a dropped tensor is
+// refused.
+TEST(ImportModelOptDrafterTest, ADivisorReferenceFollowsTheKeptTensors) {
+  auto source = Source();
+  // The target's tensors (dropped from the drafter) first, so every kept
+  // tensor's index moves.
+  std::ranges::rotate(source.tensors, source.tensors.end() - 2);
+  ASSERT_EQ(source.tensors[0].name, "model.language_model.embed_tokens.weight");
+  std::uint64_t at = std::uint64_t{7} << 30U;
+  Tensor den = Make({"mtp.layers.0.mlp.experts.0.gate_proj.weight_divisor", "F32", {1}}, 4, at);
+  den.format = {.encoding = Encoding::kF32,
+                .layout = format::Layout::kDense,
+                .shape = {.ne = {1, 1, 1, 1}, .rank = 1}};
+  den.extent.bytes = 4;
+  den.divisor = true;
+  source.tensors.push_back(den);
+  const std::size_t di = source.tensors.size() - 1;
+  const auto with_divisor = [&](std::size_t divisor) {
+    auto c = source;
+    for (auto& t : c.tensors)
+      if (t.name == "mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_2") {
+        t.scalar_storage = Encoding::kF32;
+        t.scalar_fold = ScalarFold::kDivide;
+        t.scalar_divisor_tensor = divisor;
+      }
+    return c;
+  };
+  const auto kept = with_divisor(di);
+  auto plan = NormalizeDrafterFixture(kept, std::nullopt, Paid(kept, 0));
+  // The fixture's shards hold no bytes: planning stops reading the divisor
+  // it names, not at whichever tensor a stale index would name.
+  ASSERT_FALSE(plan);
+  for (const std::string_view stale :
+       {"a scalar division without its divisor tensor",
+        "a scalar division's divisor is not one F32 value",
+        "a drafter tensor references a source tensor it does not keep"})
+    EXPECT_NE(plan.error().reason, stale) << plan.error().ToString();
+  const auto dropped = with_divisor(0);
+  plan = NormalizeDrafterFixture(dropped, std::nullopt, Paid(dropped, 0));
+  ASSERT_FALSE(plan);
+  EXPECT_EQ(plan.error().reason, "a drafter tensor references a source tensor it does not keep");
+}
+
 // Historical performance evidence identifies its list, while valid component
 // structure admits independently of that evidence.
 TEST(ImportModelOptDrafterTest, TheApprovalNamesOneListAndItsInventory) {

@@ -114,6 +114,12 @@ enum class AffinePackKind : std::uint8_t {
   kRowPackedCodes,
   kSymmetricMidpointZeros,
   kDeinterleaveRows,
+  // A stacked table of `planes` planes of 2k rows of `n` elements (each
+  // `scale_bytes` wide) whose rows interleave two halves (row 2i of the
+  // first, row 2i + 1 of the second: a fused gate-and-up's w1 and w3),
+  // written plane by plane as the first half's k rows then the second's:
+  // the same bytes, reordered.
+  kDeinterleavePlanes,
   // A g_idx (K I32 group indices) into the kInputOrder part of
   // format::Layout::kPermutedSplit: K U32, `input_order` itself.
   kInputOrder,
@@ -178,6 +184,14 @@ struct Tensor {
   // authenticated, lossless conversion to canonical F32.
   std::optional<format::Encoding> scalar_storage{};
   std::optional<ScalarFold> scalar_fold{};
+  // ScalarFold::kDivide: the source tensor (an index into the reader's
+  // tensors) whose one F32 value divides each element, and that value's
+  // bits, read when the import is planned (NVFP4 amax over ModelOpt's
+  // outer_scale_denominator).
+  std::optional<std::size_t> scalar_divisor_tensor{};
+  std::optional<std::uint32_t> scalar_divisor{};
+  // A tensor another's fold reads (its divisor): consumed, not imported.
+  bool divisor = false;
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
 };

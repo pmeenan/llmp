@@ -1778,6 +1778,17 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       operand binds `OperandSource::kState`). Open (INK-4): the mapping, message gates, block
       attention residuals, a fused biased attention (the explicit path's F32 scores), the model
       gate against vLLM, C1/C2/C4, the drafter.
+      *INK-4a (2026-11-21, [report](experiments/m35-ink4/README.md)):* `residual.blocks`,
+      `block.mix` (block attention residuals with the loop's restart) and `gate.message`;
+      `attention.dense` `normed`/`kv_streams`, `ffn.moe` `normed`; `TensorRule::layer_offset`; the
+      ModelOpt parameter-group reader for the NVFP4/MXFP8 experts (per-expert w13 de-interleave,
+      `amax / denominator` folded at import); CPU references gated by the catalog. Open (INK-4b):
+      the Inkling mapping (block.mix/gate.message/normed slots in layer order, `attn_queries`
+      by `layer_offset` -1); the small relayouts (`static_w` lag-major into conv order,
+      `rel_logits_proj.proj` transposed while widened); the k_conv/v_conv roles' [C, 1, K]
+      squeeze for conv.short; a divisor kept without its dividend (the MTP file read alone) is
+      refused at publication today; then real-weight import on spark-b, greedy, and the logits
+      gate against vLLM's dumps.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

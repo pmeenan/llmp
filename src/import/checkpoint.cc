@@ -69,6 +69,9 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
                tensor.affine_pack->scale_bytes;
       case AffinePackKind::kDeinterleaveRows:
         return tensor.affine_pack->k * tensor.affine_pack->n * 2 * tensor.affine_pack->scale_bytes;
+      case AffinePackKind::kDeinterleavePlanes:
+        return tensor.affine_pack->planes * tensor.affine_pack->k * 2 * tensor.affine_pack->n *
+               tensor.affine_pack->scale_bytes;
       case AffinePackKind::kInputOrder:  // K I32 group indices
         return tensor.affine_pack->k * 4;
       case AffinePackKind::kBroadcastScalar:
@@ -87,6 +90,13 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
       (*tensor.scalar_storage == format::Encoding::kBF16 ||
        *tensor.scalar_storage == format::Encoding::kF16))
     return part->bytes / 2;
+  // A stacked table's F32 tensor scale an expert, each divided at import
+  // (ScalarFold::kDivide): its whole part.
+  if (tensor.part == format::PartRole::kTensorScale &&
+      tensor.format.encoding == format::Encoding::kNvfp4 && tensor.format.params.tensor_scale &&
+      tensor.format.stacked == 1 && *tensor.scalar_storage == format::Encoding::kF32 &&
+      tensor.scalar_fold == ScalarFold::kDivide && part->bytes % 4 == 0)
+    return part->bytes;
   if (tensor.part != format::PartRole::kTensorScale ||
       tensor.format.encoding != format::Encoding::kNvfp4 || !tensor.format.params.tensor_scale ||
       tensor.format.stacked != 1 || part->bytes != 4)
