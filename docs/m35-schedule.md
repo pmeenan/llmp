@@ -190,7 +190,7 @@ plan routes to the owner although rule 3 would not.
 | MiMo | MiMo-V2.6-Flash-RL EXL3 2.27 bpw (+MTP, DFlash) | L | F, X | after D2f-2 (grouped mixed-width experts) | no | frontier |
 | P2c | EAGLE-3 for gpt-oss (YaRN `truncate:false`, joined-tap feature input) | M | F, X | after EAGLE3-f; D3c moves YaRN `truncate` (re-touch after D3b/D3c) | no | frontier |
 | P2d | Ornith MTP head (blk.40), Muse assistant/DFlash, Gemma 4 MTP drafters | M each | F, X | SPEC | no | frontier |
-| A2 | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | frontier |
+| A2 (done) | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | frontier |
 | QFmt | Quantization-formats umbrella: speed parity vs same-format refs per format; closes when CP, D2f, F11, F12, F14 report by format | rollup S | C | those slices | no | orch |
 | P3b-1 | Qwen3-VL vision tower (27 layers, 2×2 merge, interleaved M-RoPE) for Qwen3.8-27B/Ornith/Bonsai/Clef; wires I3's M-RoPE input (P3b-1a 4251451f M-RoPE and P3b-1b 3e539765 the tower landed; remaining: Ornith/Bonsai images, Clef-Omni, edits) | L | F, X | MEDIA, PIPE; unlocks P1c, P7a, P5 | no | frontier |
 | P3b-2 | Other towers: Llama 4 tiles, Pixtral (Mistral 4), Muse images, MiMo, DSv4 Vision-Exp N-layout (CSF archived) | L (per tower M) | F | each after its family LLM | no | frontier |

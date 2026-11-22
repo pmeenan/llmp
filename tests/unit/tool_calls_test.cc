@@ -2328,4 +2328,211 @@ TEST(ToolCalls, HarmonyCommentaryAliasGemmaEscapesAndKimiCallIds) {
   }
 }
 
+TEST(ToolCalls, A2ExactByteEditPreservesTerminalLfAcrossFormats) {
+  // Exact-byte edit payload ending with a terminal LF, plus edge cases:
+  // empty, single LF, double trailing LF, and CRLF.
+  const std::string edit_content =
+      "def clamp(value: int, low: int, high: int) -> int:\n"
+      "    if value < low:\n"
+      "        return low\n"
+      "    if value > high:\n"
+      "        return high\n"
+      "    return value\n";
+  const std::vector<c::ToolDefinition> defs{{.name = "edit",
+                                             .description = "Exact-byte file edit",
+                                             .parameters_json =
+                                                 R"({"type":"object","properties":{)"
+                                                 R"("path":{"type":"string"},)"
+                                                 R"("content":{"type":"string"}}})"}};
+  auto req = c::ToolRequest::Create(defs, {}, true, Limits());
+  ASSERT_TRUE(req.has_value()) << req.error();
+
+  // 1. Qwen XML (trim_wrapping_newline = true): wrapping \n on each side is
+  // stripped once, preserving the payload's own terminal LF at every split.
+  {
+    const std::string wire =
+        "<tool_call>\n<function=edit>\n<parameter=path>\nclamp.py\n"
+        "</parameter>\n<parameter=content>\n" +
+        edit_content + "\n</parameter>\n</function>\n</tool_call>";
+    for (std::size_t split = 0; split <= wire.size(); split += 7) {
+      c::ToolInterpreter parser(c::QwenToolCalls(), *req, Limits());
+      Output out;
+      ASSERT_TRUE(parser.Push(std::string_view(wire).substr(0, split), out.Sink()));
+      ASSERT_TRUE(parser.Push(std::string_view(wire).substr(split), out.Sink()));
+      ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+      ASSERT_EQ(out.calls.size(), 1U);
+      EXPECT_EQ(out.calls[0].name, "edit");
+      auto parsed = j::Parse(out.calls[0].input_json, Limits());
+      ASSERT_TRUE(parsed.has_value()) << out.calls[0].input_json;
+      ASSERT_TRUE(parsed->root().find("content").has_value());
+      EXPECT_EQ(parsed->root().find("content")->string(), edit_content);
+      EXPECT_TRUE(parsed->root().find("content")->string().ends_with('\n'));
+    }
+
+    // Edge cases for wrapping-newline trim: "", "\n", "a\n\n", "a\r\n".
+    for (const std::string_view payload : {"", "\n", "a\n\n", "a\r\n"}) {
+      const std::string edge_wire = "<tool_call>\n<function=edit>\n<parameter=content>\n" +
+                                    std::string(payload) +
+                                    "\n</parameter>\n</function>\n</tool_call>";
+      c::ToolInterpreter parser(c::QwenToolCalls(), *req, Limits());
+      Output out;
+      ASSERT_TRUE(parser.Push(edge_wire, out.Sink()));
+      ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+      ASSERT_EQ(out.calls.size(), 1U);
+      auto parsed = j::Parse(out.calls[0].input_json, Limits());
+      ASSERT_TRUE(parsed.has_value());
+      EXPECT_EQ(parsed->root().find("content")->string(), payload);
+    }
+  }
+
+  // 2. Round-trip through RenderQwen38 -> ToolInterpreter preserves exact bytes + terminal LF.
+  {
+    std::string args_json = R"({"path":"clamp.py","content":)";
+    j::AppendQuoted(edit_content, args_json);
+    args_json += '}';
+    c::Conversation conv;
+    conv.tools = req->TemplateTools();
+    conv.messages.push_back({.role = c::Role::kUser, .content = c::Content("Fix clamp.py")});
+    conv.messages.push_back({.role = c::Role::kAssistant,
+                             .content = c::Content(std::vector<c::MessagePart>{c::ToolUsePart{
+                                 .id = "c1", .name = "edit", .input_json = args_json}})});
+    conv.add_generation_prompt = false;
+    auto projected = c::ProjectContent(conv, true);
+    ASSERT_TRUE(projected.has_value()) << projected.error().reason;
+    auto rendered = c::RenderQwen38(*projected);
+    ASSERT_TRUE(rendered.has_value()) << rendered.error().reason;
+    const auto call_pos = rendered->text.rfind("<tool_call>");
+    ASSERT_NE(call_pos, std::string::npos);
+    const auto call_end = rendered->text.find("</tool_call>", call_pos);
+    ASSERT_NE(call_end, std::string::npos);
+    const std::string_view emitted =
+        std::string_view(rendered->text).substr(call_pos, call_end - call_pos + 12);
+    c::ToolInterpreter parser(c::QwenToolCalls(), *req, Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(emitted, out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 1U);
+    auto parsed = j::Parse(out.calls[0].input_json, Limits());
+    ASSERT_TRUE(parsed.has_value()) << out.calls[0].input_json;
+    auto val = parsed->root().find("content");
+    ASSERT_TRUE(val.has_value()) << out.calls[0].input_json;
+    EXPECT_EQ(val->string(), edit_content);
+  }
+
+  // 3. Gemma object notation (<|"|>...<|"|>) and DSML (trim_wrapping_newline = false)
+  // preserve exact bytes and terminal LF.
+  {
+    const std::string gemma_wire = "<|tool_call>call:edit{content:<|\"|>" + edit_content +
+                                   "<|\"|>,path:<|\"|>clamp.py<|\"|>}<tool_call|>";
+    c::ToolInterpreter parser(c::GemmaToolCalls(), *req, Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(gemma_wire, out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 1U);
+    auto parsed = j::Parse(out.calls[0].input_json, Limits());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->root().find("content")->string(), edit_content);
+  }
+  {
+    const std::string dsml_wire =
+        "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"edit\">\n"
+        "<｜DSML｜parameter name=\"path\" string=\"true\">clamp.py</｜DSML｜parameter>\n"
+        "<｜DSML｜parameter name=\"content\" string=\"true\">" +
+        edit_content + "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    c::ToolInterpreter parser(c::DsmlToolCalls(), *req, Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(dsml_wire, out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 1U);
+    auto parsed = j::Parse(out.calls[0].input_json, Limits());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->root().find("content")->string(), edit_content);
+  }
+}
+
+TEST(ToolCalls, A2FailingToolErrorPrefixAndRecoveryHistory) {
+  const std::vector<c::ToolDefinition> defs{
+      {.name = "run_tests",
+       .description = "Run unit tests",
+       .parameters_json = R"({"type":"object","properties":{}})"},
+      {.name = "edit",
+       .description = "Edit a file",
+       .parameters_json = R"({"type":"object","properties":{"path":{"type":"string"}}})"}};
+  auto req = c::ToolRequest::Create(defs, {}, true, Limits());
+  ASSERT_TRUE(req.has_value()) << req.error();
+
+  c::Conversation conv;
+  conv.tools = req->TemplateTools();
+  conv.messages.push_back({.role = c::Role::kUser, .content = c::Content("Fix the failing tests")});
+  conv.messages.push_back({.role = c::Role::kAssistant,
+                           .content = c::Content(std::vector<c::MessagePart>{c::ToolUsePart{
+                               .id = "call_1", .name = "run_tests", .input_json = "{}"}})});
+  conv.messages.push_back(
+      {.role = c::Role::kTool,
+       .content = c::Content(std::vector<c::MessagePart>{c::ToolResultPart{
+           .tool_use_id = "call_1",
+           .text = "FAIL: test_below_low (test_clamp.ClampTest)\nAssertionError: 10 != 0",
+           .is_error = true}})});
+  conv.messages.push_back(
+      {.role = c::Role::kAssistant,
+       .content = c::Content(std::vector<c::MessagePart>{c::ToolUsePart{
+           .id = "call_2", .name = "edit", .input_json = R"({"path":"clamp.py"})"}})});
+  conv.messages.push_back(
+      {.role = c::Role::kTool,
+       .content = c::Content(std::vector<c::MessagePart>{c::ToolResultPart{
+           .tool_use_id = "call_2", .text = "edited clamp.py", .is_error = false}})});
+
+  auto projected = c::ProjectContent(conv, true);
+  ASSERT_TRUE(projected.has_value()) << projected.error().reason;
+
+  // Setting a short SSO reasoning_effort (e.g. Claude Code output_config.effort = "medium")
+  // after funding ProjectionStorageBytes must not fail with a false storage-bound error.
+  {
+    c::Conversation funded = conv;
+    funded.max_projection_bytes = static_cast<std::size_t>(c::ProjectionStorageBytes(funded));
+    funded.reasoning_effort = "medium";
+    auto ok = c::ProjectContent(funded, true);
+    ASSERT_TRUE(ok.has_value()) << ok.error().reason;
+  }
+  // Error prefix applied once on failing tool result, absent on succeeding tool result.
+  ASSERT_EQ(projected->messages[2].content.text(),
+            "[tool error] FAIL: test_below_low (test_clamp.ClampTest)\nAssertionError: 10 != 0");
+  ASSERT_EQ(projected->messages[4].content.text(), "edited clamp.py");
+
+  // Re-projecting an already normalized conversation must not duplicate [tool error].
+  auto reprojected = c::ProjectContent(*projected, true);
+  ASSERT_TRUE(reprojected.has_value()) << reprojected.error().reason;
+  EXPECT_EQ(reprojected->messages[2].content.text(),
+            "[tool error] FAIL: test_below_low (test_clamp.ClampTest)\nAssertionError: 10 != 0");
+
+  auto rendered = c::RenderQwen38(*projected);
+  ASSERT_TRUE(rendered.has_value()) << rendered.error().reason;
+  EXPECT_NE(rendered->text.find("<tool_response>\n[tool error] FAIL: test_below_low"),
+            std::string::npos);
+  EXPECT_NE(rendered->text.find("<tool_response>\nedited clamp.py\n</tool_response>"),
+            std::string::npos);
+}
+
+TEST(ToolCalls, A2UnforcedAutoExhaustionAndMalformedCallsFailExplicitly) {
+  // Unforced auto mode must never silently drop a malformed or unclosed tool call
+  // into an empty success at natural completion.
+  for (const std::string_view bad : {
+           "<tool_call>\n<function=lookup>\n<parameter=s>\nhello",
+           "<tool_call>\n</tool_call>",
+           "<tool_call>\n<function=lookup>\n<parameter=s>\na\n</parameter>\n"
+           "<parameter=s>\nb\n</parameter>\n</function>\n</tool_call>",
+       }) {
+    c::ToolInterpreter parser(c::QwenToolCalls(), Request(), Limits());
+    Output out;
+    auto pushed = parser.Push(bad, out.Sink());
+    if (pushed) {
+      auto finished = parser.Finish(c::ToolFinish::kStop, out.Sink());
+      EXPECT_FALSE(finished.has_value()) << bad;
+    } else {
+      EXPECT_FALSE(pushed.has_value());
+    }
+    EXPECT_TRUE(out.calls.empty()) << bad;
+  }
+}
+
 }  // namespace

@@ -372,15 +372,6 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   }
   conversation.max_render_bytes = static_cast<std::size_t>(render.output);
   conversation.max_live_bytes = static_cast<std::size_t>(render.live);
-  // The projection a structured conversation needs, charged at its bound and
-  // checked against it (chat::ProjectContent).
-  MemoryCharge projected;
-  if (structured || chat::HasStructuredContent(conversation)) {
-    const std::uint64_t bound = chat::ProjectionStorageBytes(conversation);
-    if (bound > std::numeric_limits<std::size_t>::max() || !projected.Add(memory, bound))
-      return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));
-    conversation.max_projection_bytes = static_cast<std::size_t>(bound);
-  }
   if (request.reasoning_effort) {
     conversation.reasoning_effort = *request.reasoning_effort;
     if (!SupportsReasoningEffortCached(model, *request.reasoning_effort)) {
@@ -396,6 +387,15 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     if (SupportsReasoningEffortCached(model, derived)) {
       conversation.reasoning_effort = std::string(derived);
     }
+  }
+  // The projection a structured conversation needs, charged at its bound and
+  // checked against it (chat::ProjectContent).
+  MemoryCharge projected;
+  if (structured || chat::HasStructuredContent(conversation)) {
+    const std::uint64_t bound = chat::ProjectionStorageBytes(conversation);
+    if (bound > std::numeric_limits<std::size_t>::max() || !projected.Add(memory, bound))
+      return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));
+    conversation.max_projection_bytes = static_cast<std::size_t>(bound);
   }
   bool has_later_system = false;
   for (std::size_t i = 1; i < conversation.messages.size(); ++i) {

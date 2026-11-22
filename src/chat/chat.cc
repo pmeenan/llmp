@@ -86,7 +86,8 @@ std::uint64_t PartBytes(const MessagePart& part, bool storage) {
 std::uint64_t ProjectionStorageBytes(const Conversation& conversation) {
   auto bytes = AddBytes(MultiplyBytes(conversation.messages.capacity(), sizeof(Message)),
                         MultiplyBytes(conversation.tools.capacity(), sizeof(base::json::Value)));
-  if (conversation.reasoning_effort) {
+  if (conversation.reasoning_effort &&
+      conversation.reasoning_effort->capacity() > std::string().capacity()) {
     bytes = AddBytes(bytes, conversation.reasoning_effort->capacity());
   }
   for (const Message& message : conversation.messages) {
