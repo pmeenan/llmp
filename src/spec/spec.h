@@ -234,6 +234,27 @@ struct MtpDraft {
 };
 using StageDrafting = std::variant<AnchoredDraft, BlockDraft, MtpDraft>;
 
+// Explicit per-width +/-1 sign vector for a Hadamard-rotated stage
+// (prism.hadamard.sign_widths / sign_values): bit i of `bits` (LSB-first) is
+// 1 for -1.0f and 0 for +1.0f; unused trailing bits in the last byte are 0.
+struct HadamardSigns {
+  std::uint64_t width = 0;
+  std::vector<std::uint8_t> bits{};
+  bool operator==(const HadamardSigns&) const = default;
+};
+
+// Stage-level normalized Sylvester Walsh-Hadamard rotation metadata
+// (prism.hadamard.*): folded weight tensors expect H(D x) on their matmul
+// input; inverse tensors (token_embd.weight) apply D H(x) after row lookup.
+struct Hadamard {
+  std::uint32_t block_size = 0;
+  bool gdn_v_grouped = false;
+  std::vector<std::string> weights{};  // sorted unique canonical tensor names
+  std::vector<std::string> inverse{};  // sorted unique canonical tensor names
+  std::vector<HadamardSigns> signs{};  // sorted unique by width; empty = identity
+  bool operator==(const Hadamard&) const = default;
+};
+
 struct Stage {
   std::string name{};
   StageRole role = StageRole::kTarget;
@@ -264,6 +285,9 @@ struct Stage {
   // Sorted by (component, parameter), each target exactly once. Binding a
   // template preserves its topology and removes these unresolved bindings.
   std::vector<StageScalarBinding> scalar_bindings{};
+  // Optional PrismML Hadamard weight rotation (prism.hadamard.*). Serialized
+  // in canonical JSON only when present.
+  std::optional<Hadamard> hadamard{};
   bool operator==(const Stage&) const = default;
 };
 

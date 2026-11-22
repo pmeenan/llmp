@@ -3877,6 +3877,115 @@ TEST(ImportNormalizeTest, Qwen35MoeMtpNormalizesTrailingNextNBlockFromCombinedGg
     AddTensor(bad, std::string(bad_name), {64});
     EXPECT_FALSE(Normalize(std::move(bad), kFunded, &target, {.component = "mtp"})) << bad_name;
   }
+
+  // Fail-closed: prism.hadamard.* metadata on a drafter stage is explicitly refused.
+  {
+    Checkpoint hd_draft = make_combined();
+    Value(hd_draft, "prism.hadamard.version", std::int64_t{1});
+    Value(hd_draft, "prism.hadamard.block_size", std::int64_t{32});
+    Value(hd_draft, "prism.hadamard.transform", std::string("normalized-sylvester-walsh-hadamard"));
+    Value(hd_draft, "prism.hadamard.axis", std::string("input-last-dimension"));
+    Value(hd_draft, "prism.hadamard.sign_mode", std::string("identity"));
+    Value(hd_draft, "prism.hadamard.weight_names", std::vector<std::string>{"output.weight"});
+    auto res = Normalize(std::move(hd_draft), kFunded, &target, {.component = "mtp"});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kUnsupported);
+  }
+}
+
+TEST(ImportNormalize, PrismHadamardFailClosedMetadata) {
+  const auto make_qwen35_hd = []() {
+    Checkpoint s;
+    s.container = "gguf";
+    s.architecture = "qwen35";
+    s.files = {{.name = "qwen35_hd.gguf", .bytes = 0}};
+    Value(s, "general.architecture", std::string("qwen35"));
+    Value(s, "qwen35.block_count", std::int64_t{1});
+    Value(s, "qwen35.embedding_length", std::int64_t{64});
+    Value(s, "qwen35.feed_forward_length", std::int64_t{128});
+    Value(s, "qwen35.context_length", std::int64_t{256});
+    Value(s, "qwen35.attention.head_count", std::int64_t{4});
+    Value(s, "qwen35.attention.head_count_kv", std::int64_t{2});
+    Value(s, "qwen35.attention.key_length", std::int64_t{16});
+    Value(s, "qwen35.attention.value_length", std::int64_t{16});
+    Value(s, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+    Value(s, "qwen35.rope.dimension_count", std::int64_t{8});
+    Value(s, "qwen35.rope.freq_base", 1000000.0);
+    Value(s, "qwen35.rope.dimension_sections", std::vector<std::int64_t>{2, 1, 1, 0});
+    Value(s, "qwen35.full_attention_interval", std::int64_t{1});
+    Value(s, "prism.hadamard.version", std::int64_t{1});
+    Value(s, "prism.hadamard.block_size", std::int64_t{32});
+    Value(s, "prism.hadamard.transform", std::string("normalized-sylvester-walsh-hadamard"));
+    Value(s, "prism.hadamard.axis", std::string("input-last-dimension"));
+    Value(s, "prism.hadamard.sign_mode", std::string("identity"));
+    Value(s, "prism.hadamard.weight_names", std::vector<std::string>{"output.weight"});
+    AddTensor(s, "token_embd.weight", {64, 32});
+    AddTensor(s, "blk.0.attn_norm.weight", {64});
+    AddTensor(s, "blk.0.attn_q.weight", {64, 128});
+    AddTensor(s, "blk.0.attn_k.weight", {64, 32});
+    AddTensor(s, "blk.0.attn_v.weight", {64, 32});
+    AddTensor(s, "blk.0.attn_q_norm.weight", {16});
+    AddTensor(s, "blk.0.attn_k_norm.weight", {16});
+    AddTensor(s, "blk.0.attn_output.weight", {64, 64});
+    AddTensor(s, "blk.0.ffn_norm.weight", {64});
+    AddTensor(s, "blk.0.ffn_gate.weight", {64, 128});
+    AddTensor(s, "blk.0.ffn_up.weight", {64, 128});
+    AddTensor(s, "blk.0.ffn_down.weight", {128, 64});
+    AddTensor(s, "output_norm.weight", {64});
+    AddTensor(s, "output.weight", {64, 32});
+    return s;
+  };
+
+  // Sanity: valid identity-mode Hadamard checkpoint normalizes cleanly.
+  {
+    auto ok = Normalize(make_qwen35_hd(), kFunded);
+    ASSERT_TRUE(ok) << test_support::Failed(ok, &Error::ToString).value_or("");
+    ASSERT_TRUE(ok->spec().stages.front().hadamard.has_value());
+    EXPECT_EQ(ok->spec().stages.front().hadamard->block_size, 32U);
+  }
+
+  // 1. Unknown prism.hadamard.* key -> Rule::kUnsupported.
+  {
+    Checkpoint s = make_qwen35_hd();
+    Value(s, "prism.hadamard.future_flag", true);
+    auto res = Normalize(std::move(s), kFunded);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kUnsupported);
+  }
+
+  // 2. Mistyped prism.hadamard.tied_output -> Rule::kContainer.
+  {
+    Checkpoint s = make_qwen35_hd();
+    Value(s, "prism.hadamard.tied_output", std::int64_t{1});
+    auto res = Normalize(std::move(s), kFunded);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+  }
+
+  // 3. Mistyped prism.hadamard.gdn_v_grouped -> Rule::kContainer.
+  {
+    Checkpoint s = make_qwen35_hd();
+    Value(s, "prism.hadamard.gdn_v_grouped", std::string("true"));
+    auto res = Normalize(std::move(s), kFunded);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+  }
+
+  // 4. Conflicting sign_widths / sign_values with identity sign_mode -> Rule::kContainer.
+  {
+    Checkpoint s = make_qwen35_hd();
+    Value(s, "prism.hadamard.sign_widths", std::vector<std::int64_t>{64});
+    auto res = Normalize(std::move(s), kFunded);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+  }
+  {
+    Checkpoint s = make_qwen35_hd();
+    Value(s, "prism.hadamard.sign_values", std::vector<std::int64_t>(64, 1));
+    auto res = Normalize(std::move(s), kFunded);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+  }
 }
 
 }  // namespace

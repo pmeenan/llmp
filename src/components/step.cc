@@ -866,6 +866,21 @@ std::expected<void, std::string> WriteHadamard(std::uint64_t n, std::span<std::b
   return {};
 }
 
+std::expected<void, std::string> WriteHadamardSigns(std::uint64_t width,
+                                                    std::span<const std::uint8_t> bits,
+                                                    std::span<std::byte> into) {
+  std::uint64_t bytes = 0;
+  if (width == 0 || bits.size() != (width + 7U) / 8U ||
+      __builtin_mul_overflow(width, std::uint64_t{sizeof(float)}, &bytes) || bytes != into.size()) {
+    return std::unexpected("a Hadamard sign input's size");
+  }
+  for (std::uint64_t i = 0; i < width; ++i) {
+    const float value = ((bits[i >> 3U] >> (i & 7U)) & 1U) != 0U ? -1.0F : 1.0F;
+    std::memcpy(into.data() + (i * sizeof(float)), &value, sizeof(float));
+  }
+  return {};
+}
+
 // --------------------------------------------------------------- instances
 
 std::expected<Instance, std::string> MakeInstance(const spec::ComponentRef& ref,
@@ -2799,6 +2814,218 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
                                     .confidence = confidence,
                                     .hidden = hidden_rows});
   if (!step) return step;
+  if (self.hadamard) {
+    const spec::Hadamard& hd = *self.hadamard;
+    struct GdnPerm {
+      std::uint64_t hd = 0;
+      std::uint64_t nk = 0;
+      std::uint64_t rep = 1;
+      auto operator<=>(const GdnPerm&) const = default;
+    };
+    struct WeightMeta {
+      std::string name;
+      GdnPerm perm;
+    };
+    std::map<ir::WeightRef, WeightMeta> weight_meta;
+    for (const Instance* in : All(*instances)) {
+      GdnPerm gdn_perm{};
+      if (hd.gdn_v_grouped && in->def->kind == "attention.gdn") {
+        const auto hk = static_cast<std::uint64_t>(in->params.Int("k_heads"));
+        const auto hv = static_cast<std::uint64_t>(in->params.Int("v_heads"));
+        const auto head_dim = static_cast<std::uint64_t>(in->params.Int("head_dim"));
+        if (hk > 0 && hv > hk && hv % hk == 0) {
+          gdn_perm = {.hd = head_dim, .nk = hk, .rep = hv / hk};
+        }
+      }
+      for (const spec::WeightBinding& w : in->ref->weights) {
+        if (!w.stage.empty()) continue;
+        const auto role = RoleIndex(*in->def, w.role);
+        if (!role) continue;
+        const ir::WeightRef ref{.stage = stage,
+                                .component = in->index,
+                                .role = *role,
+                                .layer = in->layer,
+                                .expert_array = w.experts};
+        GdnPerm perm = (w.role == "output") ? gdn_perm : GdnPerm{};
+        weight_meta.emplace(ref, WeightMeta{.name = w.tensor, .perm = perm});
+      }
+    }
+    std::map<std::uint64_t, const spec::HadamardSigns*> sign_by_width;
+    for (const spec::HadamardSigns& sg : hd.signs) {
+      sign_by_width.emplace(sg.width, &sg);
+    }
+
+    const ir::Graph& orig = step->graph;
+    ir::Builder nb(ir::Graph::kMaxNodes);
+    std::vector<ir::TensorId> tmap(orig.tensor_count());
+    std::vector<std::string> base_weight(orig.tensor_count());
+    std::vector<GdnPerm> base_perm(orig.tensor_count());
+    std::map<std::uint64_t, ir::TensorId> sign_leaves;
+    std::vector<StepInput> extra_inputs;
+
+    const auto get_signs = [&](std::uint64_t width) -> std::expected<ir::TensorId, std::string> {
+      if (hd.signs.empty()) return ir::TensorId{};
+      if (const auto it = sign_leaves.find(width); it != sign_leaves.end()) return it->second;
+      const auto sg_it = sign_by_width.find(width);
+      if (sg_it == sign_by_width.end()) {
+        return Refused(std::format("prism.hadamard: no sign vector for width {}", width));
+      }
+      std::vector<std::byte> bytes(width * sizeof(float));
+      if (auto ok = WriteHadamardSigns(width, sg_it->second->bits, bytes); !ok) {
+        return std::unexpected(ok.error());
+      }
+      const auto saved = nb.context();
+      nb.SetComponent(kFrameworkComponent);
+      nb.SetJoined();
+      const ir::TensorId sid = nb.Constant(ir::Dense(format::Encoding::kF32, ir::ShapeOf({width})),
+                                           std::format("hadamard.signs.{}", width), bytes);
+      nb.SetContext(saved);
+      extra_inputs.push_back({.tensor = sid,
+                              .kind = InputKind::kHadamardSigns,
+                              .read = width,
+                              .sign_bits = sg_it->second->bits});
+      sign_leaves.emplace(width, sid);
+      return sid;
+    };
+
+    struct RotKey {
+      ir::TensorId x{};
+      ir::TensorId signs{};
+      GdnPerm perm{};
+      ir::Batch batch = ir::Batch::kJoined;
+      std::uint8_t segment = ir::kJoinedSegment;
+      auto operator<=>(const RotKey&) const = default;
+    };
+    std::map<RotKey, ir::TensorId> rot_cache;
+
+    const auto needs_req = [](ir::Op op) {
+      return ir::IsLeaf(op) || op == ir::Op::kView || op == ir::Op::kReshape ||
+             op == ir::Op::kCont || op == ir::Op::kRepeat || op == ir::Op::kConvert ||
+             op == ir::Op::kPrepare || op == ir::Op::kMaskBuild || op == ir::Op::kFill ||
+             op == ir::Op::kAllGather || op == ir::Op::kRecv;
+    };
+
+    for (const ir::Node& n : orig.nodes()) {
+      const std::uint8_t seg = n.nout > 0 ? orig.tensor(n.out[0]).segment : ir::kJoinedSegment;
+      nb.SetContext({n.component, n.batch, seg});
+      std::array<ir::TensorId, ir::kMaxSources> srcs{};
+      for (std::size_t i = 0; i < n.nsrc; ++i) {
+        srcs[i] = n.src[i].valid() ? tmap[n.src[i].v] : ir::TensorId{};
+      }
+      if (n.key == ir::Primitive(ir::Op::kMatMul) || n.key == ir::Primitive(ir::Op::kMatMulId)) {
+        const std::string& w_name = base_weight[n.src[0].v];
+        if (!w_name.empty() && std::ranges::binary_search(hd.weights, w_name)) {
+          const ir::TensorId x_in = srcs[1];
+          const std::uint64_t width = nb.tensor(x_in).ne(0);
+          if (width == 0 || width % hd.block_size != 0) {
+            return Refused(std::format("prism.hadamard: width {} not divisible by block_size {}",
+                                       width, hd.block_size));
+          }
+          auto signs_id = get_signs(width);
+          if (!signs_id) return std::unexpected(signs_id.error());
+          const GdnPerm perm = base_perm[n.src[0].v];
+          const RotKey key{x_in, *signs_id, perm, n.batch, seg};
+          if (const auto it = rot_cache.find(key); it != rot_cache.end()) {
+            srcs[1] = it->second;
+          } else {
+            ir::TensorId cur = x_in;
+            if (perm.rep > 1) {
+              const ir::TensorDesc xd = nb.tensor(cur);
+              if (xd.ne(0) != perm.hd * perm.nk * perm.rep) {
+                return Refused("prism.hadamard: GDN ssm_out width disagrees with head geometry");
+              }
+              if (!ir::IsContiguous(xd)) cur = nb.Cont(cur);
+              const std::uint64_t rows_total = xd.ne(1) * xd.ne(2) * xd.ne(3);
+              cur = nb.Reshape(cur, ir::ShapeOf({perm.hd, perm.nk, perm.rep, rows_total}));
+              cur = nb.Cont(nb.Permute(cur, {0, 2, 1, 3}));
+              cur = nb.Reshape(cur, xd.shape());
+            }
+            if (!ir::IsContiguous(nb.tensor(cur))) cur = nb.Cont(cur);
+            const ir::TensorId x_rot =
+                nb.Fwht(cur, *signs_id,
+                        ir::FwhtParams{.block_size = hd.block_size, .signs_after = false});
+            rot_cache.emplace(key, x_rot);
+            srcs[1] = x_rot;
+          }
+        }
+      }
+
+      std::array<ir::TensorDesc, ir::kMaxOutputs> reqs{};
+      std::span<const ir::TensorDesc> req_span{};
+      if (needs_req(n.key.op)) {
+        for (std::size_t i = 0; i < n.nout; ++i) {
+          reqs[i] = orig.tensor(n.out[i]);
+          reqs[i].name = ir::kNoName;
+          if (reqs[i].view_of.valid()) reqs[i].view_of = tmap[reqs[i].view_of.v];
+        }
+        req_span = std::span(reqs).first(n.nout);
+      }
+      const std::string_view name = n.nout > 0 ? orig.name(n.out[0]) : std::string_view{};
+      const ir::Outputs emitted =
+          nb.Emit(n.key, n.params, std::span(srcs).first(n.nsrc), req_span, name);
+      if (!nb.ok()) {
+        const auto& e = *nb.error();
+        return Refused(std::format("hadamard rewrite failed at node {}: {} ({})", e.node,
+                                   ir::GraphErrorName(e.error), e.detail));
+      }
+      for (std::size_t i = 0; i < n.nout; ++i) {
+        tmap[n.out[i].v] = emitted[i];
+      }
+      if (n.key == ir::Primitive(ir::Op::kWeight) && n.nout > 0) {
+        if (const auto* wr = std::get_if<ir::WeightRef>(&orig.tensor(n.out[0]).binding)) {
+          if (const auto it = weight_meta.find(*wr); it != weight_meta.end()) {
+            base_weight[n.out[0].v] = it->second.name;
+            base_perm[n.out[0].v] = it->second.perm;
+          }
+        }
+      } else if (n.key == ir::Primitive(ir::Op::kView) && n.nout > 0 && n.nsrc > 0) {
+        base_weight[n.out[0].v] = base_weight[n.src[0].v];
+        base_perm[n.out[0].v] = base_perm[n.src[0].v];
+      } else if (n.key == ir::Primitive(ir::Op::kGetRows) && n.nout > 0 && n.nsrc > 0) {
+        const std::string& w_name = base_weight[n.src[0].v];
+        if (!w_name.empty() && std::ranges::binary_search(hd.inverse, w_name)) {
+          const ir::TensorId looked = emitted[0];
+          const std::uint64_t width = nb.tensor(looked).ne(0);
+          if (width == 0 || width % hd.block_size != 0) {
+            return Refused(std::format("prism.hadamard: inverse width {} not divisible by {}",
+                                       width, hd.block_size));
+          }
+          auto signs_id = get_signs(width);
+          if (!signs_id) return std::unexpected(signs_id.error());
+          tmap[n.out[0].v] = nb.Fwht(
+              looked, *signs_id, ir::FwhtParams{.block_size = hd.block_size, .signs_after = true});
+        }
+      }
+    }
+
+    const auto remap = [&](ir::TensorId id) -> ir::TensorId {
+      return id.valid() ? tmap[id.v] : ir::TensorId{};
+    };
+    for (const ir::TensorId out_id : orig.outputs()) nb.Output(remap(out_id));
+    for (const ir::TensorId keep_id : orig.keep()) nb.Keep(remap(keep_id));
+    auto built = std::move(nb).Finish();
+    if (!built) {
+      return Refused(std::format("hadamard graph verification failed at node {}: {} ({})",
+                                 built.error().node, ir::GraphErrorName(built.error().error),
+                                 built.error().detail));
+    }
+    step->graph = std::move(*built);
+    for (StepInput& in : step->inputs) in.tensor = remap(in.tensor);
+    for (StepInput& ex : extra_inputs) step->inputs.push_back(std::move(ex));
+    for (StepWeight& w : step->weights) w.tensor = remap(w.tensor);
+    for (StepState& st : step->state) st.tensor = remap(st.tensor);
+    for (CommitSave& sv : step->saves) {
+      sv.tensor = remap(sv.tensor);
+      sv.rows = remap(sv.rows);
+    }
+    for (ir::TensorId& op_id : step->owner_products) op_id = remap(op_id);
+    step->logits = remap(step->logits);
+    step->greedy = remap(step->greedy);
+    step->sampled = remap(step->sampled);
+    step->features = remap(step->features);
+    step->confidence = remap(step->confidence);
+    step->hidden = remap(step->hidden);
+  }
   // A verify writes none of its stage's state that rolls back by commit:
   // a rejected row must leave no trace in it (its commit writes it).
   for (const StepState& st : step->state) {
@@ -3153,6 +3380,8 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
       break;
     case InputKind::kHadamard:
       return Refused("a Hadamard matrix's values are floats (HadamardValues)");
+    case InputKind::kHadamardSigns:
+      return Refused("a Hadamard sign vector's values are floats (WriteHadamardSigns)");
     case InputKind::kHostComputed:
       if (input.host.def == nullptr || input.host.def->emit == nullptr) {
         return Refused("a host-computed input without a provider");

@@ -1346,6 +1346,16 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         slot.kind = InputKind::kHadamard;
         slot.read = input.read;
         break;
+      case co::InputKind::kHadamardSigns:
+        if (input.read == 0 || d.format.encoding != Encoding::kF32 ||
+            d.shape().ne != ir::ShapeOf({input.read}).ne || d.role != ir::Role::kConstant ||
+            input.sign_bits.size() != (input.read + 7U) / 8U) {
+          return Refused("a Hadamard sign constant disagrees with its width");
+        }
+        slot.kind = InputKind::kHadamardSigns;
+        slot.read = input.read;
+        slot.sign_bits = input.sign_bits;
+        break;
       case co::InputKind::kFeatures:
         // A drafter's rows' features: copied in on the device by the
         // engine, from where the step's work names them.
@@ -2150,6 +2160,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       return PrefixOverwrite(c_, s[0], s[1], n.Params<ir::PrefixOverwriteParams>().fill_bits);
     case Op::kRelativeBias:
       return RelativeBias(c_, s[0], s[1], s[2]);
+    case Op::kFwht: {
+      const auto p = n.Params<ir::FwhtParams>();
+      return Fwht(c_, s[0], n.nsrc > 1 ? s[1] : nullptr, p.block_size, p.signs_after);
+    }
     case Op::kSelectedMask: {
       const auto p = n.Params<ir::SelectedMaskParams>();
       return SelectedMask(c_, s[0], s[1], p.raw_cells, p.cells);
@@ -6750,6 +6764,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kRelativeBias:
             valid = CheckRelativeBias(node);
             break;
+          case LlmpOp::kFwht:
+            valid = CheckFwht(node);
+            break;
           case LlmpOp::kSwiGluSoftcap:
             valid = CheckSwiGluSoftcap(node);
             break;
@@ -6995,6 +7012,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kGatedDeltaNet:
         case Op::kSsmConv:
         case Op::kRelativeBias:  // a gather by positions, no state
+        case Op::kFwht:          // row-local Walsh-Hadamard transform, no state
         case Op::kSumRows:       // a decision head's per-option dot products
           return true;
         // A row's keyed choice (the code predictor's codes, P6a-2h): a pure

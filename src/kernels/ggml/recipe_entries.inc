@@ -1266,6 +1266,12 @@ LLMP_GGML_RECIPE(kRelativeBiasName, llmp::ir::Primitive(llmp::ir::Op::kRelativeB
                  1, ([](ConstNodes n) { return CheckRelativeBias(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunRelativeBias(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFwhtName, llmp::ir::Primitive(llmp::ir::Op::kFwht),
+                 "block-wise normalized Sylvester Walsh-Hadamard transform along axis 0 with "
+                 "optional fused pre- or post-sign vector",
+                 1, ([](ConstNodes n) { return CheckFwht(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunFwht(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kSwiGluSoftcapName, llmp::ir::Primitive(llmp::ir::Op::kGlu),
                  "fused softcapped SwiGLU: gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * "
                  "tanh(u / up_cap), strided F32 inputs into packed F32",

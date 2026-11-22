@@ -104,6 +104,10 @@ LLMP_PRIMITIVE(kChannelNorm, "channel_norm", sizeof(NormParams), 1, 1, InferNorm
 // RopeParams
 LLMP_PRIMITIVE(kRope, "rope", sizeof(RopeParams), 2, 3, InferRope, ValidateNone, kFixed, kRope,
                false, NoDecomposition, kDirect, 0, -1, -1)
+
+// FwhtParams: normalized Sylvester Walsh-Hadamard transform along axis 0, optional 1D F32 signs
+LLMP_PRIMITIVE(kFwht, "fwht", sizeof(FwhtParams), 1, 2, InferFwht, ValidateNone, kFixed, kRows,
+               false, NoDecomposition, kDirect, 0, -1, -1)
 // Elementwise.
 LLMP_PRIMITIVE(kAdd, "add", 0, 2, 2, InferBinary, ValidateNone, kElementwise, kAdditive, false,
                NoDecomposition, kDirect, 0, -1, -1)

@@ -164,7 +164,7 @@ TEST(LegacyBonsaiQualificationTest, SyntheticRotatedHadamardGuardRefusals) {
       std::filesystem::temp_directory_path() / "llmp_hadamard_test";
   std::filesystem::create_directories(temp_dir);
 
-  // 1. Refusal on prism.hadamard.transform metadata
+  // 1. Incomplete prism.hadamard metadata is read by ReadGguf and refused by Normalize
   {
     SyntheticGgufBuilder b;
     b.AddStringKv("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
@@ -176,10 +176,9 @@ TEST(LegacyBonsaiQualificationTest, SyntheticRotatedHadamardGuardRefusals) {
                static_cast<std::streamsize>(bytes.size()));
 
     auto res = import::ReadGguf(file);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().rule, import::Rule::kUnsupported);
-    EXPECT_NE(res.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
-              std::string::npos);
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    auto plan = import::Normalize(*res, {4ULL << 30U, 1ULL << 48U});
+    ASSERT_FALSE(plan.has_value());
   }
 
   // 2. Acceptance of unrotated GGML tensor type 142 (PQ2_0, 128 elements / 34 bytes)
@@ -495,28 +494,75 @@ TEST(LegacyBonsaiQualificationModelsTest, BonsaiDsparkDrafterFixtures) {
   }
 }
 
-TEST(LegacyBonsaiQualificationModelsTest, RotatedHadamardBonsaiRefused) {
-  const std::array rotated_paths = {
+TEST(LegacyBonsaiQualificationModelsTest, RotatedHadamardBonsaiFixtures) {
+  const std::string pq2_path =
       "/mnt/llm/checkpoints/hf/prism-ml/"
       "Ternary-Bonsai-2-27B-gguf@b072e1d3b35a0a630cece372c2127528e0994386/"
-      "Ternary-Bonsai-2-27B-PQ2_0.gguf",
+      "Ternary-Bonsai-2-27B-PQ2_0.gguf";
+  ASSERT_TRUE(std::filesystem::exists(pq2_path)) << "Missing /mnt/llm fixture: " << pq2_path;
+
+  auto source = import::ReadGguf(pq2_path);
+  ASSERT_TRUE(source.has_value()) << source.error().ToString();
+  EXPECT_EQ(source->architecture, "qwen35");
+
+  auto plan = import::Normalize(*source, {4ULL << 30U, 1ULL << 48U});
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+
+  const auto& spec = plan->spec();
+  ASSERT_EQ(spec.stages.size(), 1U);
+  ASSERT_TRUE(spec.stages[0].hadamard.has_value());
+  const auto& hd = *spec.stages[0].hadamard;
+  EXPECT_EQ(hd.block_size, 1024U);
+  EXPECT_TRUE(hd.gdn_v_grouped);
+  EXPECT_EQ(hd.weights.size(), 401U);
+  ASSERT_EQ(hd.inverse.size(), 1U);
+  EXPECT_EQ(hd.inverse[0], "token_embd.weight");
+  ASSERT_EQ(hd.signs.size(), 3U);
+  EXPECT_EQ(hd.signs[0].width, 5120U);
+  EXPECT_EQ(hd.signs[1].width, 6144U);
+  EXPECT_EQ(hd.signs[2].width, 17408U);
+
+  // Canonical JSON round-trip preserves Hadamard metadata and sign bits.
+  const std::string json_text = spec::ToJson(spec);
+  auto reparsed = spec::FromJson(json_text);
+  ASSERT_TRUE(reparsed.has_value()) << reparsed.error();
+  EXPECT_EQ(*reparsed, spec);
+
+  auto valid = components::ValidateSpec(spec, plan->canonical().tensors);
+  ASSERT_TRUE(valid.has_value()) << valid.error();
+
+  auto layout = components::StageLayout(spec, 0, 4096, 64);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+
+  const planner::StepShape shape{
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+  const components::Bindings bindings{.tensors = plan->canonical().tensors, .state = &*layout};
+  auto step = components::BuildStep(spec, 0, shape, bindings);
+  ASSERT_TRUE(step.has_value()) << step.error();
+
+  std::size_t fwht_nodes = 0;
+  for (const ir::Node& n : step->graph.nodes()) {
+    if (n.key == ir::Primitive(ir::Op::kFwht)) ++fwht_nodes;
+  }
+  EXPECT_GT(fwht_nodes, 100U);
+
+  std::size_t sign_inputs = 0;
+  for (const components::StepInput& in : step->inputs) {
+    if (in.kind == components::InputKind::kHadamardSigns) ++sign_inputs;
+  }
+  EXPECT_EQ(sign_inputs, 3U);
+
+  // PTQ1_0 (tensor type 143) remains explicitly refused until PTQ1_0 decode lands.
+  const std::string ptq1_path =
       "/mnt/llm/checkpoints/hf/prism-ml/"
       "Ternary-Bonsai-2-27B-gguf@b072e1d3b35a0a630cece372c2127528e0994386/"
-      "Ternary-Bonsai-2-27B-PTQ1_0.gguf",
-  };
-
-  for (const auto* path : rotated_paths) {
-    ASSERT_TRUE(std::filesystem::exists(path)) << "Missing /mnt/llm fixture: " << path;
-    SCOPED_TRACE(path);
-
-    auto source = import::ReadGguf(path);
-    EXPECT_FALSE(source.has_value())
-        << "Rotated Hadamard Bonsai should not load successfully: " << path;
-    if (!source.has_value()) {
-      EXPECT_EQ(source.error().rule, import::Rule::kUnsupported);
-      EXPECT_NE(source.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
-                std::string::npos);
-    }
+      "Ternary-Bonsai-2-27B-PTQ1_0.gguf";
+  ASSERT_TRUE(std::filesystem::exists(ptq1_path)) << "Missing /mnt/llm fixture: " << ptq1_path;
+  auto ptq1_source = import::ReadGguf(ptq1_path);
+  EXPECT_FALSE(ptq1_source.has_value());
+  if (!ptq1_source.has_value()) {
+    EXPECT_EQ(ptq1_source.error().rule, import::Rule::kUnsupported);
   }
 }
 

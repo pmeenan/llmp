@@ -1095,11 +1095,13 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
       case kn::InputKind::kCellPositions:
       case kn::InputKind::kHostComputed:
       case kn::InputKind::kHadamard:
+      case kn::InputKind::kHadamardSigns:
         // A fixed tensor's cell, and a verify's whole step's rows, are
         // every segment's.
         if (in.kind != kn::InputKind::kOutputRows &&
             (in.kind != kn::InputKind::kHostComputed || in.host == nullptr || !in.host->joined) &&
-            in.kind != kn::InputKind::kHadamard && joined && !in.cells.fixed && !in.cells.per_row)
+            in.kind != kn::InputKind::kHadamard && in.kind != kn::InputKind::kHadamardSigns &&
+            joined && !in.cells.fixed && !in.cells.per_row)
           return Error("an input names no segment");
         if (in.commit_save) {
           components::InputValueSink rows(out, sizeof(std::int64_t));

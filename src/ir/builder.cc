@@ -355,6 +355,17 @@ TensorId Builder::Rope(TensorId x, TensorId pos, TensorId freq, const RopeParams
   return One(Primitive(Op::kRope), B(params), std::array{x, pos});
 }
 
+TensorId Builder::Fwht(TensorId x, TensorId signs, const FwhtParams& params) {
+  if (signs.valid()) {
+    return One(Primitive(Op::kFwht), B(params), std::array{x, signs});
+  }
+  return One(Primitive(Op::kFwht), B(params), std::array{x});
+}
+
+TensorId Builder::Fwht(TensorId x, std::uint32_t block_size) {
+  return Fwht(x, TensorId{}, FwhtParams{.block_size = block_size});
+}
+
 TensorId Builder::Add(TensorId a, TensorId b) {
   return One(Primitive(Op::kAdd), ParamBytes{}, std::array{a, b});
 }

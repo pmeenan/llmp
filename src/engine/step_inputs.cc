@@ -148,6 +148,8 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
   switch (in.kind) {
     case kn::InputKind::kHadamard:
       return co::WriteHadamard(in.read, out);
+    case kn::InputKind::kHadamardSigns:
+      return co::WriteHadamardSigns(in.read, in.sign_bits, out);
     case kn::InputKind::kVisibleCells:
       input.kind = co::InputKind::kVisibleCells;
       break;

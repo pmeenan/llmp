@@ -1220,6 +1220,49 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       }
       return {};
     }
+    case Op::kFwht: {
+      LLMP_LOAD(x, node.src[0]);
+      std::vector<double> signs;
+      const bool has_signs = node.nsrc > 1 && node.src[1].valid();
+      if (has_signs) {
+        auto loaded = Load(node.src[1]);
+        if (!loaded) return std::unexpected(loaded.error());
+        signs = std::move(*loaded);
+      }
+      const auto p = node.Params<ir::FwhtParams>();
+      const std::uint64_t width = ne(0)[0];
+      const std::uint64_t rows = x.size() / width;
+      const std::uint64_t block = p.block_size;
+      const double scale = 1.0 / std::sqrt(static_cast<double>(block));
+      std::vector<double> out_buf(x.size());
+      std::vector<double> buf(block);
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        const std::uint64_t row_off = r * width;
+        for (std::uint64_t b = 0; b < width; b += block) {
+          for (std::uint64_t i = 0; i < block; ++i) {
+            double v = x[row_off + b + i];
+            if (has_signs && !p.signs_after) v *= signs[b + i];
+            buf[i] = v;
+          }
+          for (std::uint64_t h = 1; h < block; h *= 2) {
+            for (std::uint64_t i = 0; i < block; i += 2 * h) {
+              for (std::uint64_t j = 0; j < h; ++j) {
+                const double u = buf[i + j];
+                const double v = buf[i + j + h];
+                buf[i + j] = u + v;
+                buf[i + j + h] = u - v;
+              }
+            }
+          }
+          for (std::uint64_t i = 0; i < block; ++i) {
+            double v = buf[i] * scale;
+            if (has_signs && p.signs_after) v *= signs[b + i];
+            out_buf[row_off + b + i] = v;
+          }
+        }
+      }
+      return Store(out, out_buf);
+    }
     case Op::kCacheStore: {
       // Only the stored rows are written; the cache's other bytes stay.
       LLMP_LOAD(src, node.src[1]);

@@ -155,6 +155,7 @@ enum class LlmpOp : std::uint8_t {
   kSelectedMask,
   kPrefixOverwrite,
   kRelativeBias,
+  kFwht,
   kSwiGluSoftcap,
   kBlockMix,
   kWriteSlots,
@@ -224,6 +225,14 @@ ggml_tensor* RelativeBias(ggml_context* context, ggml_tensor* table, ggml_tensor
                           ggml_tensor* cell_pos);
 std::expected<void, KernelFailure> CheckRelativeBias(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunRelativeBias(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.fwht (ir kFwht): block-wise normalized Sylvester Walsh-Hadamard transform
+// of block_size (power of two in [1, 8192]) along ne[0], with optional 1D F32
+// signs [ne[0]] applied before (!signs_after) or after (signs_after).
+ggml_tensor* Fwht(ggml_context* context, ggml_tensor* x, ggml_tensor* signs,
+                  std::uint32_t block_size, bool signs_after);
+std::expected<void, KernelFailure> CheckFwht(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunFwht(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.glu.softcap (ir kGlu kSwiGluSoftcap): gate_cap · tanh(gate / gate_cap)
 // · sigmoid(gate) · up_cap · tanh(up / up_cap), arbitrary F32 strides into

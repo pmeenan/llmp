@@ -2632,6 +2632,192 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         if (at == plan.values_.end()) plan.values_.push_back(std::move(value));
       }
     }
+    std::optional<spec::Hadamard> hadamard;
+    const bool has_any_hd = std::ranges::any_of(plan.source_.metadata, [](const MetaEntry& e) {
+      return e.key.starts_with("prism.hadamard.");
+    });
+    if (has_any_hd && drafter) {
+      return Bad("prism.hadamard rotation is not supported on drafter stages", Rule::kUnsupported);
+    }
+    if (has_any_hd) {
+      static constexpr std::array<std::string_view, 11> kAllowedHadamardKeys{
+          "prism.hadamard.axis",
+          "prism.hadamard.block_size",
+          "prism.hadamard.gdn_v_grouped",
+          "prism.hadamard.inverse_weight_names",
+          "prism.hadamard.sign_mode",
+          "prism.hadamard.sign_values",
+          "prism.hadamard.sign_widths",
+          "prism.hadamard.tied_output",
+          "prism.hadamard.transform",
+          "prism.hadamard.version",
+          "prism.hadamard.weight_names",
+      };
+      for (const MetaEntry& e : plan.source_.metadata) {
+        if (e.key.starts_with("prism.hadamard.") &&
+            !std::ranges::contains(kAllowedHadamardKeys, std::string_view{e.key})) {
+          return Bad(std::format("unsupported prism.hadamard metadata key: {}", e.key),
+                     Rule::kUnsupported);
+        }
+      }
+      const auto find_meta = [&](std::string_view key) -> const MetaValue* {
+        const auto it = std::ranges::find(plan.source_.metadata, key, &MetaEntry::key);
+        return it != plan.source_.metadata.end() ? &it->value : nullptr;
+      };
+      const auto get_int = [&](std::string_view key) -> std::optional<std::int64_t> {
+        if (const auto* v = find_meta(key)) {
+          if (const auto* i = std::get_if<std::int64_t>(v)) return *i;
+        }
+        return std::nullopt;
+      };
+      const auto get_opt_bool = [&](std::string_view key) -> std::expected<bool, Error> {
+        const auto* v = find_meta(key);
+        if (!v) return false;
+        if (const auto* b = std::get_if<bool>(v)) return *b;
+        return Bad(std::format("{} must be a boolean", key), Rule::kContainer);
+      };
+      const auto get_str = [&](std::string_view key) -> std::optional<std::string_view> {
+        if (const auto* v = find_meta(key)) {
+          if (const auto* s = std::get_if<std::string>(v)) return *s;
+        }
+        return std::nullopt;
+      };
+      const auto ver = get_int("prism.hadamard.version");
+      if (!ver || (*ver != 1 && *ver != 2)) {
+        return Bad("unsupported prism.hadamard.version", Rule::kUnsupported);
+      }
+      const auto tied_output = get_opt_bool("prism.hadamard.tied_output");
+      if (!tied_output) return std::unexpected(tied_output.error());
+      if ((*ver == 2) != *tied_output) {
+        return Bad("prism.hadamard version 2 requires tied_output=true; version 1 forbids it",
+                   Rule::kUnsupported);
+      }
+      const auto bs = get_int("prism.hadamard.block_size");
+      if (!bs || *bs < 1 || *bs > 8192 || !std::has_single_bit(static_cast<std::uint64_t>(*bs))) {
+        return Bad("invalid prism.hadamard.block_size", Rule::kUnsupported);
+      }
+      const auto transform = get_str("prism.hadamard.transform");
+      if (!transform || *transform != "normalized-sylvester-walsh-hadamard") {
+        return Bad("unsupported prism.hadamard.transform", Rule::kUnsupported);
+      }
+      const auto axis = get_str("prism.hadamard.axis");
+      if (!axis || *axis != "input-last-dimension") {
+        return Bad("unsupported prism.hadamard.axis", Rule::kUnsupported);
+      }
+      const auto sign_mode = get_str("prism.hadamard.sign_mode");
+      if (!sign_mode || (*sign_mode != "identity" && *sign_mode != "explicit")) {
+        return Bad("unsupported prism.hadamard.sign_mode", Rule::kUnsupported);
+      }
+      const auto gdn_v_grouped = get_opt_bool("prism.hadamard.gdn_v_grouped");
+      if (!gdn_v_grouped) return std::unexpected(gdn_v_grouped.error());
+      spec::Hadamard hd;
+      hd.block_size = static_cast<std::uint32_t>(*bs);
+      hd.gdn_v_grouped = *gdn_v_grouped;
+      if (*sign_mode == "explicit") {
+        const auto* sw_v = find_meta("prism.hadamard.sign_widths");
+        const auto* sv_v = find_meta("prism.hadamard.sign_values");
+        const auto* sw = sw_v ? std::get_if<std::vector<std::int64_t>>(sw_v) : nullptr;
+        const auto* sv = sv_v ? std::get_if<std::vector<std::int64_t>>(sv_v) : nullptr;
+        if (!sw || !sv || sw->empty()) {
+          return Bad("prism.hadamard explicit sign_mode requires non-empty sign_widths/values",
+                     Rule::kContainer);
+        }
+        std::size_t off = 0;
+        std::set<std::uint64_t> seen_widths;
+        for (const std::int64_t w_signed : *sw) {
+          if (w_signed <= 0 || static_cast<std::uint64_t>(w_signed) % hd.block_size != 0 ||
+              static_cast<std::size_t>(w_signed) > sv->size() - off) {
+            return Bad("invalid prism.hadamard sign width", Rule::kContainer);
+          }
+          const auto w = static_cast<std::uint64_t>(w_signed);
+          if (!seen_widths.insert(w).second) {
+            return Bad("duplicate prism.hadamard sign width", Rule::kContainer);
+          }
+          std::vector<std::uint8_t> bits((w + 7U) / 8U, 0U);
+          for (std::uint64_t i = 0; i < w; ++i) {
+            const std::int64_t s = (*sv)[off + i];
+            if (s != 1 && s != -1) {
+              return Bad("prism.hadamard sign_values must be +/-1", Rule::kContainer);
+            }
+            if (s == -1) bits[i >> 3U] |= static_cast<std::uint8_t>(1U << (i & 7U));
+          }
+          off += static_cast<std::size_t>(w);
+          hd.signs.push_back({.width = w, .bits = std::move(bits)});
+        }
+        if (off != sv->size()) {
+          return Bad("prism.hadamard.sign_values length mismatch", Rule::kContainer);
+        }
+        std::ranges::sort(hd.signs, {}, &spec::HadamardSigns::width);
+      } else if (find_meta("prism.hadamard.sign_widths") != nullptr ||
+                 find_meta("prism.hadamard.sign_values") != nullptr) {
+        return Bad("prism.hadamard identity sign_mode forbids sign_widths/sign_values",
+                   Rule::kContainer);
+      }
+      const auto* wn_v = find_meta("prism.hadamard.weight_names");
+      const auto* wn = wn_v ? std::get_if<std::vector<std::string>>(wn_v) : nullptr;
+      if (!wn || wn->empty()) {
+        return Bad("prism.hadamard.weight_names is empty", Rule::kContainer);
+      }
+      const auto find_canonical = [&](std::string_view name) -> const spec::SourceTensor* {
+        const auto it = std::ranges::find(plan.canonical_.tensors, name, &spec::SourceTensor::name);
+        return it != plan.canonical_.tensors.end() ? &*it : nullptr;
+      };
+      const auto check_tensor_width =
+          [&](const spec::SourceTensor& t) -> std::expected<void, Error> {
+        const std::uint64_t w = t.format.shape.ne[0];
+        if (w == 0 || w % hd.block_size != 0) {
+          return Bad("prism.hadamard block_size does not divide tensor input width",
+                     Rule::kContainer);
+        }
+        if (!hd.signs.empty() &&
+            !std::ranges::binary_search(hd.signs, w, {}, &spec::HadamardSigns::width)) {
+          return Bad("prism.hadamard has no sign vector for folded tensor width", Rule::kContainer);
+        }
+        return {};
+      };
+      std::set<std::string> seen_weights;
+      for (const std::string& wname : *wn) {
+        if (!seen_weights.insert(wname).second) {
+          return Bad("duplicate prism.hadamard weight_names entry", Rule::kContainer);
+        }
+        const auto* ct = find_canonical(wname);
+        if (!ct) {
+          return Bad("prism.hadamard weight_names references absent tensor", Rule::kContainer);
+        }
+        if (auto ok = check_tensor_width(*ct); !ok) return std::unexpected(ok.error());
+        hd.weights.push_back(wname);
+      }
+      if (const auto* inv_v = find_meta("prism.hadamard.inverse_weight_names")) {
+        const auto* inv = std::get_if<std::vector<std::string>>(inv_v);
+        if (!inv) return Bad("invalid prism.hadamard.inverse_weight_names", Rule::kContainer);
+        std::set<std::string> seen_inv;
+        for (const std::string& iname : *inv) {
+          if (seen_weights.contains(iname) || !seen_inv.insert(iname).second) {
+            return Bad("duplicate prism.hadamard inverse_weight_names entry", Rule::kContainer);
+          }
+          const auto* ct = find_canonical(iname);
+          if (!ct) {
+            return Bad("prism.hadamard inverse_weight_names references absent tensor",
+                       Rule::kContainer);
+          }
+          if (auto ok = check_tensor_width(*ct); !ok) return std::unexpected(ok.error());
+          hd.inverse.push_back(iname);
+        }
+      }
+      if (*tied_output) {
+        if (find_canonical("output.weight") != nullptr ||
+            !std::ranges::contains(hd.inverse, "token_embd.weight")) {
+          return Bad(
+              "prism.hadamard.tied_output requires absent output.weight and latent "
+              "token_embd.weight",
+              Rule::kContainer);
+        }
+        hd.weights.push_back("token_embd.weight");
+      }
+      std::ranges::sort(hd.weights);
+      std::ranges::sort(hd.inverse);
+      hadamard = std::move(hd);
+    }
     std::optional<spec::ResolvedMapping> target_resolved;
     const spec::Mapping* target_mapping = drafter ? target->mapping : nullptr;
     if (drafter && !target_mapping->dialects.empty()) {
@@ -2649,7 +2835,10 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                            .reason = "source does not satisfy the architecture mapping",
                            .detail = ErrorDetail(std::move(model.error()))});
     }
-    if (!drafter) model->stages.front().sampling = sampling;
+    if (!drafter) {
+      model->stages.front().sampling = sampling;
+      if (hadamard) model->stages.front().hadamard = *hadamard;
+    }
     return std::move(*model);
   };
   const auto validate = [&](const spec::ModelSpec& model) -> std::expected<void, Error> {

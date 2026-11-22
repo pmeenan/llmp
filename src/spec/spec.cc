@@ -269,6 +269,54 @@ void WriteStage(std::string& out, const Stage& s) {
     Quoted(out, s.folds[i]);
   }
   out += ']';
+  if (s.hadamard) {
+    const Hadamard& h = *s.hadamard;
+    Key(out, "hadamard", first);
+    out += '{';
+    bool hf = true;
+    Key(out, "block_size", hf);
+    out += std::to_string(h.block_size);
+    if (h.gdn_v_grouped) {
+      Key(out, "gdn_v_grouped", hf);
+      out += "true";
+    }
+    if (!h.inverse.empty()) {
+      Key(out, "inverse", hf);
+      out += '[';
+      for (std::size_t i = 0; i < h.inverse.size(); ++i) {
+        out += i > 0 ? "," : "";
+        Quoted(out, h.inverse[i]);
+      }
+      out += ']';
+    }
+    if (!h.signs.empty()) {
+      Key(out, "signs", hf);
+      out += '[';
+      static constexpr char kHex[] = "0123456789abcdef";
+      for (std::size_t i = 0; i < h.signs.size(); ++i) {
+        out += i > 0 ? ",{" : "{";
+        bool sf = true;
+        Key(out, "bits", sf);
+        out += '"';
+        for (std::uint8_t byte : h.signs[i].bits) {
+          out += kHex[byte >> 4U];
+          out += kHex[byte & 0x0FU];
+        }
+        out += '"';
+        Key(out, "width", sf);
+        out += std::to_string(h.signs[i].width);
+        out += '}';
+      }
+      out += ']';
+    }
+    Key(out, "weights", hf);
+    out += '[';
+    for (std::size_t i = 0; i < h.weights.size(); ++i) {
+      out += i > 0 ? "," : "";
+      Quoted(out, h.weights[i]);
+    }
+    out += "]}";
+  }
   Key(out, "heads", first);
   {
     out += '{';
@@ -637,11 +685,73 @@ std::expected<Stage, std::string> ReadStage(json::Value v, const std::string& wh
   if (auto k = Keys(v, where,
                     {"artifact", "context", "folds", "heads", "layers", "name", "reads", "role",
                      "side", "stream", "taps"},
-                    {"drafting", "embedding", "exports", "links", "sampling", "scalar_bindings"});
+                    {"drafting", "embedding", "exports", "hadamard", "links", "sampling",
+                     "scalar_bindings"});
       !k) {
     return std::unexpected(k.error());
   }
   Stage s;
+  if (const auto hv = v.find("hadamard")) {
+    const std::string at = where + ".hadamard";
+    if (auto hk = Keys(*hv, at, {"block_size", "weights"}, {"gdn_v_grouped", "inverse", "signs"});
+        !hk) {
+      return std::unexpected(hk.error());
+    }
+    Hadamard h;
+    LLMP_SPEC_TRY(bs, Unsigned(Member(*hv, "block_size"), at + ".block_size", 8192));
+    h.block_size = static_cast<std::uint32_t>(*bs);
+    if (const auto gdn = hv->find("gdn_v_grouped")) {
+      if (gdn->kind() != json::Kind::kTrue) {
+        return Refuse(at + ".gdn_v_grouped", "present only as true");
+      }
+      h.gdn_v_grouped = true;
+    }
+    LLMP_SPEC_TRY(weights, Array(Member(*hv, "weights"), at + ".weights", kMaxComponents));
+    for (std::size_t i = 0; i < weights->size(); ++i) {
+      LLMP_SPEC_TRY(w, Text(weights->at(i), std::format("{}.weights[{}]", at, i), &IsTensor));
+      h.weights.push_back(std::move(*w));
+    }
+    if (const auto inv = hv->find("inverse")) {
+      LLMP_SPEC_TRY(list, Array(*inv, at + ".inverse", kMaxNamed));
+      if (list->size() == 0) return Refuse(at + ".inverse", "present only when non-empty");
+      for (std::size_t i = 0; i < list->size(); ++i) {
+        LLMP_SPEC_TRY(w, Text(list->at(i), std::format("{}.inverse[{}]", at, i), &IsTensor));
+        h.inverse.push_back(std::move(*w));
+      }
+    }
+    if (const auto sg = hv->find("signs")) {
+      LLMP_SPEC_TRY(list, Array(*sg, at + ".signs", kMaxNamed));
+      if (list->size() == 0) return Refuse(at + ".signs", "present only when non-empty");
+      auto hex_val = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        return -1;
+      };
+      for (std::size_t i = 0; i < list->size(); ++i) {
+        const auto entry = list->at(i);
+        const std::string sat = std::format("{}.signs[{}]", at, i);
+        if (auto sk = Keys(entry, sat, {"bits", "width"}); !sk) {
+          return std::unexpected(sk.error());
+        }
+        LLMP_SPEC_TRY(width, Unsigned(Member(entry, "width"), sat + ".width", kMaxWidth));
+        const json::Value bv = Member(entry, "bits");
+        if (!bv.is_string()) return Refuse(sat + ".bits", "not a hex string");
+        const std::string_view hex = bv.string();
+        if (hex.size() % 2 != 0 || hex.size() > kMaxWidth) {
+          return Refuse(sat + ".bits", "invalid hex length");
+        }
+        std::vector<std::uint8_t> bits(hex.size() / 2);
+        for (std::size_t j = 0; j < bits.size(); ++j) {
+          const int hi = hex_val(hex[2 * j]);
+          const int lo = hex_val(hex[(2 * j) + 1]);
+          if (hi < 0 || lo < 0) return Refuse(sat + ".bits", "not lowercase hex");
+          bits[j] = static_cast<std::uint8_t>((hi << 4) | lo);
+        }
+        h.signs.push_back({.width = *width, .bits = std::move(bits)});
+      }
+    }
+    s.hadamard = std::move(h);
+  }
   if (const auto draft = v.find("drafting")) {
     const std::string at = where + ".drafting";
     const auto kind = Member(*draft, "kind");
@@ -1134,6 +1244,42 @@ Status CheckStage(const ModelSpec& spec, const Stage& s, const std::string& wher
       }
     }
   }
+  if (s.hadamard) {
+    const Hadamard& h = *s.hadamard;
+    const std::string at = where + ".hadamard";
+    if (h.block_size == 0 || h.block_size > 8192 || !std::has_single_bit(h.block_size)) {
+      return Refuse(at + ".block_size", "must be a power of two in [1, 8192]");
+    }
+    if (h.weights.empty() || h.weights.size() > kMaxComponents ||
+        !StrictlySorted(h.weights, [](const std::string& w) -> std::string_view { return w; })) {
+      return Refuse(at + ".weights", "must be non-empty, sorted, and unique");
+    }
+    for (const std::string& w : h.weights) {
+      if (!IsTensor(w)) return Refuse(at + ".weights", "invalid tensor name");
+    }
+    if (h.inverse.size() > kMaxNamed ||
+        !StrictlySorted(h.inverse, [](const std::string& w) -> std::string_view { return w; })) {
+      return Refuse(at + ".inverse", "must be sorted and unique");
+    }
+    for (const std::string& w : h.inverse) {
+      if (!IsTensor(w)) return Refuse(at + ".inverse", "invalid tensor name");
+    }
+    if (h.signs.size() > kMaxNamed ||
+        !StrictlySorted(h.signs, [](const HadamardSigns& sg) { return sg.width; })) {
+      return Refuse(at + ".signs", "must be sorted and unique by width");
+    }
+    for (const HadamardSigns& sg : h.signs) {
+      const std::uint64_t need_bytes = (sg.width + 7U) / 8U;
+      if (sg.width == 0 || sg.width > kMaxWidth || sg.width % h.block_size != 0 ||
+          sg.bits.size() != need_bytes) {
+        return Refuse(at + ".signs", "sign width or packed bit length invalid");
+      }
+      if (const std::uint64_t rem = sg.width % 8U;
+          rem != 0U && (sg.bits.back() >> rem) != 0U) {
+        return Refuse(at + ".signs", "nonzero trailing padding bits");
+      }
+    }
+  }
   if (!StrictlySorted(s.taps, [](const FeatureTap& t) -> std::string_view { return t.name; })) {
     return Refuse(where + ".taps", "not sorted by name, or a name twice");
   }
@@ -1239,6 +1385,11 @@ void Canonicalize(ModelSpec& spec) {
       return std::tuple<std::string_view, ReadKind, std::string_view>(r.stage, r.kind, r.name);
     });
     std::ranges::sort(s.folds);
+    if (s.hadamard) {
+      std::ranges::sort(s.hadamard->weights);
+      std::ranges::sort(s.hadamard->inverse);
+      std::ranges::sort(s.hadamard->signs, {}, &HadamardSigns::width);
+    }
     std::ranges::sort(s.scalar_bindings, {}, [](const StageScalarBinding& b) {
       return std::pair{b.component, std::string_view(b.parameter)};
     });

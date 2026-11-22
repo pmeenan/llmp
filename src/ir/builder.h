@@ -170,6 +170,8 @@ class Builder {
   TensorId LayerNorm(TensorId x, float eps);
   TensorId ChannelNorm(TensorId x, float eps);
   TensorId Rope(TensorId x, TensorId pos, TensorId freq, const RopeParams& params);
+  TensorId Fwht(TensorId x, TensorId signs, const FwhtParams& params);
+  TensorId Fwht(TensorId x, std::uint32_t block_size);
 
   // ---- elementwise
   TensorId Add(TensorId a, TensorId b);

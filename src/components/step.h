@@ -293,6 +293,9 @@ std::uint64_t CompressedReadCells(std::uint64_t end, std::uint32_t ratio, std::u
 // InputKind::kHadamard input, row-major ([n, n], ne[0] a row).
 std::vector<float> HadamardValues(std::uint64_t n);
 std::expected<void, std::string> WriteHadamard(std::uint64_t n, std::span<std::byte> into);
+std::expected<void, std::string> WriteHadamardSigns(std::uint64_t width,
+                                                    std::span<const std::uint8_t> bits,
+                                                    std::span<std::byte> into);
 
 // A component-declared host-computed input (InputKind::kHostComputed).
 struct HostInputDef;
@@ -367,6 +370,9 @@ enum class InputKind : std::uint8_t {
   // A constant F32 [n, n] (`read` = n): the normalized Hadamard matrix
   // (HadamardValues), which a product hinted kHadamard multiplies by.
   kHadamard,
+  // A constant F32 [width] (`read` = width, `sign_bits`): +/-1 sign vector for
+  // Op::kFwht (prism.hadamard.sign_values).
+  kHadamardSigns,
   // I32 [segment rows]: completed zero-based blocks, capped by
   // visible_capacity (real cells, excluding padding/dummy) and read (scored C).
   kVisibleCells,
@@ -417,6 +423,8 @@ struct StepInput {
   // by more than masks, e.g. attention.dense's relative bias); false: read
   // only by masks, which derive (device) or fold in (host) them.
   bool values = false;
+  // kHadamardSigns: packed +/-1 sign bits (LSB-first: 1 = -1.0f, 0 = +1.0f).
+  std::vector<std::uint8_t> sign_bits{};
 };
 
 struct SegmentRows {

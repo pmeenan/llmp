@@ -1790,6 +1790,14 @@ if(LLMP_CUDA)
                                                        llmp_cuda_device_memory)
   llmp_gpu_gtest(relative_bias_gpu_test)
 
+  # Normalized Sylvester Walsh-Hadamard transform (Op::kFwht / llmp.fwht, F9c).
+  add_executable(fwht_gpu_test fwht_gpu_test.cc)
+  target_include_directories(fwht_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(fwht_gpu_test PRIVATE llmp_components llmp_planner llmp_reference_kernels
+                                              llmp_ggml_kernels llmp_cuda_device_memory)
+  llmp_gpu_gtest(fwht_gpu_test)
+
   # Fused biased attention (llmp.attn.biased, INK-6): FA2 MMA prefill,
   # split-KV 128-dim decode, and generic warp fallback against the reference
   # executor's explicit-scores decomposition.

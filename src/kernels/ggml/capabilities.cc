@@ -192,6 +192,9 @@ constexpr std::array<Rule, 4> kRelativeBiasRules = {
      {.operand = 1, .encodings = kI32, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 2> kFwhtRules = {
+    {{.operand = 0, .encodings = kF32F16, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kSelectedMaskRules = {
     {{.operand = 0, .encodings = kF16, .layouts = kDense},
      {.operand = 1, .encodings = kI32, .layouts = kDense},
@@ -2137,6 +2140,33 @@ bool AcceptsRelativeBias(const ex::CapabilityQuery& q) {
          cells > 0 && cells <= max && rows <= max / cells && heads <= max / (cells * rows) &&
          q_pos->ne == std::array<std::uint64_t, 4>{rows, 1, 1, 1} &&
          cell_pos->ne == std::array<std::uint64_t, 4>{cells, 1, 1, 1};
+}
+
+bool AcceptsFwht(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::FwhtParams>(q);
+  const auto* x = Operand(q, 0);
+  if (!Built(q) || !p || !x || p->block_size < 1 || p->block_size > 8192 ||
+      !std::has_single_bit(p->block_size) || x->ne[0] == 0 || x->ne[0] % p->block_size != 0) {
+    return false;
+  }
+  const std::uint64_t elem_bytes =
+      x->encoding == format::Encoding::kF16 ? 2 : (x->encoding == format::Encoding::kF32 ? 4 : 0);
+  if (elem_bytes == 0 || (x->memory && !NativePacked(*x, elem_bytes))) return false;
+  const std::uint64_t n_blk = x->ne[0] / p->block_size;
+  if (n_blk > static_cast<std::uint64_t>(INT32_MAX)) return false;
+  std::uint64_t chunks = n_blk;
+  for (std::size_t d = 1; d < 4; ++d) {
+    if (x->ne[d] == 0 || chunks > static_cast<std::uint64_t>(INT32_MAX) / x->ne[d]) return false;
+    chunks *= x->ne[d];
+  }
+  if (const auto* signs = Operand(q, 1); signs != nullptr) {
+    if (signs->encoding != format::Encoding::kF32 || signs->layout != format::Layout::kDense ||
+        signs->ne != std::array<std::uint64_t, 4>{x->ne[0], 1, 1, 1} ||
+        (signs->memory && !NativePacked(*signs, sizeof(float)))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool AcceptsVisibleTopK(const ex::CapabilityQuery& q) {
@@ -5005,6 +5035,7 @@ const std::array kEntries = {
           kBuilt},
     Entry{kRelativeBiasName,
           Cap(P(Op::kRelativeBias), kRelativeBiasRules, &AcceptsRelativeBias, true), kBuilt},
+    Entry{kFwhtName, Cap(P(Op::kFwht), kFwhtRules, &AcceptsFwht, true), kBuilt},
     Entry{kSelectedMaskName,
           Cap(P(Op::kSelectedMask), kSelectedMaskRules, &AcceptsSelectedMask, true), kBuilt},
     Entry{kTopKName, Cap(P(Op::kTopK), kF32In, &AcceptsTopK, true),

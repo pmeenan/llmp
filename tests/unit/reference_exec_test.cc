@@ -377,6 +377,35 @@ TEST_F(ExecTest, LogIsTheNaturalLog) {
   ExpectNear(Get(y), D({0.0, std::log(2.0f), std::log(0.25f), -kInf}), 1e-7, "log");
 }
 
+TEST_F(ExecTest, FwhtMatchesExactNormalizedSylvesterWithPreAndPostSigns) {
+  const TensorId x = F({8, 2});
+  const TensorId s = F({8});
+  const TensorId fwd = b.Fwht(x, s, ir::FwhtParams{.block_size = 4, .signs_after = false});
+  const TensorId inv = b.Fwht(fwd, s, ir::FwhtParams{.block_size = 4, .signs_after = true});
+  b.Output(fwd);
+  b.Output(inv);
+  ASSERT_TRUE(Finish());
+  const std::vector<float> xv = {1, 2, 3, 4, -1, 0.5f, 2.5f, -3, 0, 1, -1, 2, 4, -2, 1, -0.5f};
+  const std::vector<float> sv = {1, -1, 1, -1, -1, 1, 1, -1};
+  Set(x, xv);
+  Set(s, sv);
+  ASSERT_TRUE(Run());
+  // Row 0, block 0: x*s = [1, -2, 3, -4], H4/2 * [1,-2,3,-4] = [-1, 5, 0, -2].
+  // Row 0, block 1: x*s = [1, 0.5, 2.5, 3], H4/2 * [1,0.5,2.5,3] = [3.5, 0, -2, 0.5].
+  const auto got_fwd = Get(fwd);
+  EXPECT_NEAR(got_fwd[0], -1.0f, 1e-6f);
+  EXPECT_NEAR(got_fwd[1], 5.0f, 1e-6f);
+  EXPECT_NEAR(got_fwd[2], 0.0f, 1e-6f);
+  EXPECT_NEAR(got_fwd[3], -2.0f, 1e-6f);
+  EXPECT_NEAR(got_fwd[4], 3.5f, 1e-6f);
+  EXPECT_NEAR(got_fwd[5], 0.0f, 1e-6f);
+  EXPECT_NEAR(got_fwd[6], -2.0f, 1e-6f);
+  EXPECT_NEAR(got_fwd[7], 0.5f, 1e-6f);
+  // Involution: D * H(H(D * x)) == x.
+  std::vector<double> want_inv(xv.begin(), xv.end());
+  ExpectNear(Get(inv), want_inv, 1e-6, "fwht involution");
+}
+
 TEST_F(ExecTest, PrefixOverwritePreservesEveryBitAcrossStridedAndRepeatedViews) {
   const auto root = F({20, 3});
   const auto count_root = I({7});

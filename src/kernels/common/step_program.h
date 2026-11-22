@@ -132,6 +132,7 @@ enum class InputKind : std::uint8_t {
   // determine them.
   kHostComputed,
   kHadamard,
+  kHadamardSigns,
   kVisibleCells,  // I32 owner rows: completed blocks capped by real/scored capacity
   kMaskF32,       // The same mask recipe as kMask, stored as F32.
   kEmbeds,
@@ -210,6 +211,7 @@ struct InputSlot {
   bool commit_save = false;
   std::uint16_t component = 0;         // kSideRows' source component
   std::uint64_t visible_capacity = 0;  // kVisibleCells: excludes padded/dummy cells
+  std::vector<std::uint8_t> sign_bits{};  // kHadamardSigns: packed +/-1 sign bits
   // The same between consecutive runs (planner/plan.h PlanOptions::
   // invariant): a warm run (RunWarm) neither copies nor reads it anew.
   bool invariant = false;

@@ -376,7 +376,7 @@ constexpr auto kQwen35Semantic = [] {
   return out;
 }();
 constexpr auto kQwen35Auxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 2> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 3> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   out[kNativeAuxiliary.size()] = AuxiliaryNamespace{
       "qwen35.ssm.inner_size", "linear value width stated by its output projection",
@@ -384,6 +384,8 @@ constexpr auto kQwen35Auxiliary = [] {
   out[kNativeAuxiliary.size() + 1] =
       AuxiliaryNamespace{"ssm.inner_size", "linear value width stated by its output projection",
                          "blk.0.ssm_out.weight", 0};
+  out[kNativeAuxiliary.size() + 2] = AuxiliaryNamespace{
+      "prism.hadamard.", "PrismML normalized Sylvester Walsh-Hadamard weight rotation metadata"};
   return out;
 }();
 constexpr std::array kQwen35Lists = {

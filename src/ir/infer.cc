@@ -1072,6 +1072,32 @@ Out InferRope(const Ctx& c) {
   return RopeOf(c, p, 0, 1, 2);
 }
 
+Out InferFwht(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  const auto p = c.params<FwhtParams>();
+  LLMP_TRY(Bool(c, 4));
+  LLMP_TRY(Zero(c, 5, 3));
+  if (p.block_size == 0 || !std::has_single_bit(p.block_size)) {
+    return Fail(GraphError::kParams, c, "fwht block_size must be a power of two");
+  }
+  const TensorDesc& x = *c.src(0);
+  LLMP_TRY(Want(x.format.layout == format::Layout::kDense &&
+                    (x.format.encoding == Encoding::kF32 || x.format.encoding == Encoding::kF16),
+                c, "fwht input must be dense F32 or F16"));
+  LLMP_TRY(Want(x.ne(0) % p.block_size == 0, c,
+                std::format("fwht input width {} is not a multiple of block_size {}", x.ne(0),
+                            p.block_size)));
+  if (const TensorDesc* signs = c.src(1); signs != nullptr) {
+    LLMP_TRY(Want(signs->format.layout == format::Layout::kDense &&
+                      signs->format.encoding == Encoding::kF32 && signs->ne(0) == x.ne(0) &&
+                      signs->ne(1) == 1 && signs->ne(2) == 1 && signs->ne(3) == 1,
+                  c,
+                  std::format("fwht signs must be 1D F32 [{}], got {}", x.ne(0),
+                              Text(signs->shape()))));
+  }
+  return One(Fresh(x.shape(), Encoding::kF32), false);
+}
+
 Out InferSelect(const Ctx& c) {
   LLMP_TRY(IndexSrc(c, 0));
   LLMP_TRY(Readable(c, 1));

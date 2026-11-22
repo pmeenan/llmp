@@ -479,6 +479,17 @@ struct RopeParams {
   std::uint32_t rotated_dims = UINT32_MAX;
 };
 
+// Block-wise normalized Sylvester Walsh-Hadamard transform along axis 0:
+// block_size is a power of two dividing x.ne[0], scaled by 1 / sqrt(block_size).
+// Optional 1D F32 signs [x.ne[0]]: applied before the transform when
+// signs_after is false (H(D x), folded weight input), or after when true
+// (D H(x), inverse latent lookup).
+struct FwhtParams {
+  std::uint32_t block_size = 0;
+  bool signs_after = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
 enum class MaskKind : std::uint8_t { kCausal, kWindow, kBlock, kAhead, kBidirectional };
 struct MaskParams {
   MaskKind kind = MaskKind::kCausal;
@@ -979,7 +990,8 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<InputParams> && kIsParams<Conv1dParams> &&
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
               kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> &&
-              kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams>);
+              kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
+              kIsParams<FwhtParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
@@ -1001,6 +1013,7 @@ static_assert(sizeof(BlockMixParams) == 4);
 static_assert(sizeof(BiasedAttnParams) == 4);
 static_assert(sizeof(WriteSlotsParams) == 8);
 static_assert(sizeof(L2ClipParams) == 8);
+static_assert(sizeof(FwhtParams) == 8);
 static_assert(sizeof(RouteParams) == 4 + (3 * 4));
 static_assert(sizeof(HcParams) == 4 + (5 * 4));
 static_assert(sizeof(PoolParams) == 4 + 4);

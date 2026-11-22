@@ -97,6 +97,201 @@ __global__ void RelativeBiasKernel(const std::uint32_t* table, const std::int32_
                    : 0U;
 }
 
+template <typename T>
+__device__ __forceinline__ float FwhtLoad(T v) {
+  return v;
+}
+
+template <>
+__device__ __forceinline__ float FwhtLoad<half>(half v) {
+  return __half2float(v);
+}
+
+template <int B, typename T>
+__global__ void FwhtSmallKernel(const T* __restrict__ src, float* __restrict__ dst,
+                                const float* __restrict__ signs, std::int64_t n_chunks,
+                                int n_blk, float scale, bool signs_after) {
+  constexpr int kChunksPerWarp = 32 / B;
+  const int lane = threadIdx.x;
+  const int chunk_in_warp = lane / B;
+  const int elem = lane % B;
+  const std::int64_t c =
+      (std::int64_t{blockIdx.x} * blockDim.y + threadIdx.y) * kChunksPerWarp + chunk_in_warp;
+  const bool valid = c < n_chunks;
+  const float* signs_row = (signs != nullptr && valid) ? signs + (c % n_blk) * B : nullptr;
+  float val = 0.0f;
+  if (valid) {
+    val = FwhtLoad(src[c * B + elem]) * scale;
+    if (signs_row != nullptr && !signs_after) val *= signs_row[elem];
+  }
+#pragma unroll
+  for (int h = 1; h < B; h *= 2) {
+    const float val2 = __shfl_xor_sync(0xFFFFFFFFU, val, h, B);
+    val = (elem & h) == 0 ? val + val2 : val2 - val;
+  }
+  if (valid) {
+    if (signs_row != nullptr && signs_after) val *= signs_row[elem];
+    dst[c * B + elem] = val;
+  }
+}
+
+template <int B, typename T>
+__launch_bounds__(128, 1)
+__global__ void FwhtWarpKernel(const T* __restrict__ src, float* __restrict__ dst,
+                               const float* __restrict__ signs, std::int64_t n_chunks,
+                               int n_blk, float scale, bool signs_after) {
+  const std::int64_t c = std::int64_t{blockIdx.x} * blockDim.y + threadIdx.y;
+  if (c >= n_chunks) return;
+  src += c * B;
+  dst += c * B;
+  const float* signs_row = signs != nullptr ? signs + (c % n_blk) * B : nullptr;
+  constexpr int kElW = B / 32;
+  float reg[kElW];
+  const int lane = threadIdx.x;
+#pragma unroll
+  for (int i = 0; i < kElW; ++i) {
+    float v = FwhtLoad(src[i * 32 + lane]) * scale;
+    if (signs_row != nullptr && !signs_after) v *= signs_row[i * 32 + lane];
+    reg[i] = v;
+  }
+#pragma unroll
+  for (int h = 1; h < 32; h *= 2) {
+#pragma unroll
+    for (int j = 0; j < kElW; ++j) {
+      const float val = reg[j];
+      const float val2 = __shfl_xor_sync(0xFFFFFFFFU, val, h, 32);
+      reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+    }
+  }
+#pragma unroll
+  for (int h = 32; h < B; h *= 2) {
+    const int step = h / 32;
+#pragma unroll
+    for (int j = 0; j < kElW; j += 2 * step) {
+#pragma unroll
+      for (int k = 0; k < step; ++k) {
+        const float x = reg[j + k];
+        const float y = reg[j + k + step];
+        reg[j + k] = x + y;
+        reg[j + k + step] = x - y;
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < kElW; ++i) {
+    float v = reg[i];
+    if (signs_row != nullptr && signs_after) v *= signs_row[i * 32 + lane];
+    dst[i * 32 + lane] = v;
+  }
+}
+
+template <typename T>
+__launch_bounds__(256, 1)
+__global__ void FwhtBlockKernel(const T* __restrict__ src, float* __restrict__ dst,
+                                const float* __restrict__ signs, int block, std::int64_t n_chunks,
+                                int n_blk, float scale, bool signs_after) {
+  constexpr int kThreads = 256;
+  extern __shared__ float s[];
+  const std::int64_t c = blockIdx.x;
+  if (c >= n_chunks) return;
+  src += c * block;
+  dst += c * block;
+  const float* signs_row = signs != nullptr ? signs + (c % n_blk) * block : nullptr;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  for (int idx = tid; idx < block; idx += kThreads) {
+    float val = FwhtLoad(src[idx]) * scale;
+    if (signs_row != nullptr && !signs_after) val *= signs_row[idx];
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      const float val2 = __shfl_xor_sync(0xFFFFFFFFU, val, h, 32);
+      val = (lane & h) == 0 ? val + val2 : val2 - val;
+    }
+    s[idx] = val;
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int h = 32; h < block; h *= 2) {
+    for (int idx = tid; idx < block / 2; idx += kThreads) {
+      const int j = ((idx / h) * 2 * h) + (idx % h);
+      const float x = s[j];
+      const float y = s[j + h];
+      s[j] = x + y;
+      s[j + h] = x - y;
+    }
+    __syncthreads();
+  }
+  for (int i = tid; i < block; i += kThreads) {
+    float v = s[i];
+    if (signs_row != nullptr && signs_after) v *= signs_row[i];
+    dst[i] = v;
+  }
+}
+
+template <int B, typename T>
+void LaunchFwhtSmall(cudaStream_t stream, const T* src, float* dst, const float* signs,
+                     std::int64_t n_chunks, int n_blk, float scale, bool signs_after) {
+  constexpr int kChunksPerBlock = 4 * (32 / B);
+  const dim3 grid(static_cast<unsigned>((n_chunks + kChunksPerBlock - 1) / kChunksPerBlock), 1, 1);
+  const dim3 threads(32, 4, 1);
+  FwhtSmallKernel<B, T>
+      <<<grid, threads, 0, stream>>>(src, dst, signs, n_chunks, n_blk, scale, signs_after);
+}
+
+template <int B, typename T>
+void LaunchFwhtWarp(cudaStream_t stream, const T* src, float* dst, const float* signs,
+                    std::int64_t n_chunks, int n_blk, float scale, bool signs_after) {
+  const dim3 grid(static_cast<unsigned>((n_chunks + 3) / 4), 1, 1);
+  const dim3 threads(32, 4, 1);
+  FwhtWarpKernel<B, T>
+      <<<grid, threads, 0, stream>>>(src, dst, signs, n_chunks, n_blk, scale, signs_after);
+}
+
+template <typename T>
+void LaunchFwhtTyped(cudaStream_t stream, const T* src, float* dst, const float* signs, int block,
+                     std::int64_t n_chunks, int n_blk, float scale, bool signs_after) {
+  if (block >= 512) {
+    const dim3 grid(static_cast<unsigned>(n_chunks), 1, 1);
+    const dim3 threads(256, 1, 1);
+    const std::size_t smem = static_cast<std::size_t>(block) * sizeof(float);
+    FwhtBlockKernel<T>
+        <<<grid, threads, smem, stream>>>(src, dst, signs, block, n_chunks, n_blk, scale,
+                                          signs_after);
+    return;
+  }
+  switch (block) {
+    case 1:
+      LaunchFwhtSmall<1, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 2:
+      LaunchFwhtSmall<2, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 4:
+      LaunchFwhtSmall<4, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 8:
+      LaunchFwhtSmall<8, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 16:
+      LaunchFwhtSmall<16, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 32:
+      LaunchFwhtWarp<32, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 64:
+      LaunchFwhtWarp<64, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 128:
+      LaunchFwhtWarp<128, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    case 256:
+      LaunchFwhtWarp<256, T>(stream, src, dst, signs, n_chunks, n_blk, scale, signs_after);
+      break;
+    default:
+      break;
+  }
+}
+
 __global__ void SwiGluSoftcapKernel(const float* __restrict__ gate, const float* __restrict__ up,
                                     float* __restrict__ out, std::int64_t elements, int n0, int n1,
                                     int n2, std::uint64_t g0, std::uint64_t g1, std::uint64_t g2,
@@ -2140,6 +2335,28 @@ std::expected<void, KernelFailure> RunRelativeBias(LaunchContext& launch, ggml_t
         elements, static_cast<int>(node->ne[0]), static_cast<int>(node->ne[1]),
         static_cast<int>(table->ne[0]), table->nb[0] / 4, table->nb[1] / 4, table->nb[2] / 4,
         q_pos->nb[0] / 4, cell_pos->nb[0] / 4);
+  });
+}
+
+std::expected<void, KernelFailure> RunFwht(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckFwht(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* signs = node->src[1];
+    const int block = LlmpOpInt(node, 0);
+    const bool signs_after = LlmpOpInt(node, 1) != 0;
+    const std::int64_t n_chunks = ggml_nelements(node) / block;
+    const int n_blk = static_cast<int>(x->ne[0] / block);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(block));
+    const float* signs_d = signs != nullptr ? static_cast<const float*>(signs->data) : nullptr;
+    auto* dst_d = static_cast<float*>(node->data);
+    if (x->type == GGML_TYPE_F32) {
+      LaunchFwhtTyped<float>(context.stream(), static_cast<const float*>(x->data), dst_d, signs_d,
+                             block, n_chunks, n_blk, scale, signs_after);
+    } else {
+      LaunchFwhtTyped<half>(context.stream(), static_cast<const half*>(x->data), dst_d, signs_d,
+                            block, n_chunks, n_blk, scale, signs_after);
+    }
   });
 }
 

@@ -153,6 +153,7 @@ constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
 constinit std::array kTagSelect = std::to_array("llmp.select");
 constinit std::array kTagPrefixOverwrite = std::to_array("llmp.prefix_overwrite");
 constinit std::array kTagRelativeBias = std::to_array("llmp.relative_bias");
+constinit std::array kTagFwht = std::to_array("llmp.fwht");
 constinit std::array kTagSwiGluSoftcap = std::to_array("llmp.glu.softcap");
 constinit std::array kTagBlockMix = std::to_array("llmp.block.mix");
 constinit std::array kTagWriteSlots = std::to_array("llmp.write.slots");
@@ -310,6 +311,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagSelectedMask.data(), LlmpOp::kSelectedMask},
       {kTagPrefixOverwrite.data(), LlmpOp::kPrefixOverwrite},
       {kTagRelativeBias.data(), LlmpOp::kRelativeBias},
+      {kTagFwht.data(), LlmpOp::kFwht},
       {kTagSwiGluSoftcap.data(), LlmpOp::kSwiGluSoftcap},
       {kTagBlockMix.data(), LlmpOp::kBlockMix},
       {kTagWriteSlots.data(), LlmpOp::kWriteSlots},
@@ -3931,6 +3933,13 @@ ggml_tensor* WithFloat(ggml_tensor* node, int index, float value) {
   return node;
 }
 
+ggml_tensor* WithInt(ggml_tensor* node, int index, std::int32_t value) {
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset +
+                  (static_cast<std::size_t>(index) * sizeof(value)),
+              &value, sizeof(value));
+  return node;
+}
+
 // A quantized weight tensor llmp.vecq reads: rows packed, experts (or
 // groups) at a stride of whole blocks.
 bool VecQWeights(const ggml_tensor* w) {
@@ -4907,6 +4916,57 @@ std::expected<void, KernelFailure> CheckRelativeBias(const ggml_tensor* node) {
     return Rejected("F32 [E,H,R], I32 [R], I32 [C] into packed F32 [C,R,H], bounded I32 elements");
   for (const auto* input : {table, q_pos, cell_pos})
     if (!Disjoint(node, input, false)) return Rejected("a relative bias overlapping an operand");
+  return {};
+}
+
+ggml_tensor* Fwht(ggml_context* context, ggml_tensor* x, ggml_tensor* signs,
+                  std::uint32_t block_size, bool signs_after) {
+  ggml_tensor* node =
+      signs != nullptr
+          ? Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x, signs},
+                   kTagFwht.data())
+          : Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x},
+                   kTagFwht.data());
+  WithInt(node, 0, static_cast<std::int32_t>(block_size));
+  return WithInt(node, 1, signs_after ? 1 : 0);
+}
+
+std::expected<void, KernelFailure> CheckFwht(const ggml_tensor* node) {
+  const int src_count = (node != nullptr && node->src[1] != nullptr) ? 2 : 1;
+  if (auto checked = CheckCustom(node, LlmpOp::kFwht, src_count); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* signs = src_count == 2 ? node->src[1] : nullptr;
+  if (signs != nullptr) {
+    if (AnyEmpty({node, x, signs}) || !AllSane({node, x, signs}) || !AllCurrent({node, x, signs}))
+      return Rejected("empty, unmeasurable or stale fwht");
+  } else {
+    if (AnyEmpty({node, x}) || !AllSane({node, x}) || !AllCurrent({node, x}))
+      return Rejected("empty, unmeasurable or stale fwht");
+  }
+  const std::int32_t block_i = LlmpOpInt(node, 0);
+  const std::int32_t after_i = LlmpOpInt(node, 1);
+  if (block_i < 1 || block_i > 8192 || !std::has_single_bit(static_cast<std::uint32_t>(block_i)) ||
+      (after_i != 0 && after_i != 1)) {
+    return Rejected("fwht block_size must be a power of two in [1, 8192]");
+  }
+  const auto block = static_cast<std::int64_t>(block_i);
+  if ((x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_F16) || !Packed(x) || !IsF32(node) ||
+      !Packed(node) || x->ne[0] % block != 0 || x->ne[0] != node->ne[0] ||
+      x->ne[1] != node->ne[1] || x->ne[2] != node->ne[2] || x->ne[3] != node->ne[3] ||
+      !Aligned(x, x->type == GGML_TYPE_F32 ? 4 : 2) || !Aligned(node, 4)) {
+    return Rejected("fwht requires contiguous F32/F16 input and matching packed F32 output");
+  }
+  const std::int64_t chunks = ggml_nelements(node) / block;
+  if (chunks <= 0 || chunks > INT32_MAX || x->ne[0] / block > INT32_MAX) {
+    return Rejected("fwht chunk count exceeds launch bounds");
+  }
+  if (!Disjoint(node, x, false)) return Rejected("fwht output overlapping input");
+  if (signs != nullptr) {
+    if (!IsF32(signs) || !Packed(signs) || !Shaped(signs, x->ne[0], 1, 1) || !Aligned(signs, 4)) {
+      return Rejected("fwht signs must be packed 1D F32 [ne0]");
+    }
+    if (!Disjoint(node, signs, false)) return Rejected("fwht output overlapping signs");
+  }
   return {};
 }
 

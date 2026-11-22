@@ -686,6 +686,42 @@ TEST(IrTest, RelativeBiasHasAStrictTypedContract) {
   EXPECT_EQ(kLastUnaryFn, UnaryFn::kLog);
 }
 
+TEST(IrTest, FwhtHasAStrictTypedContract) {
+  const OpTraits* traits = Traits(Primitive(Op::kFwht));
+  ASSERT_NE(traits, nullptr);
+  EXPECT_EQ(traits->name, "fwht");
+  EXPECT_EQ(traits->param_bytes, sizeof(FwhtParams));
+  EXPECT_EQ(traits->required_sources, 1);
+  EXPECT_EQ(traits->max_sources, 2);
+  EXPECT_FALSE(HasDecomposition(Primitive(Op::kFwht)));
+
+  Builder b;
+  const auto x = b.Input(F32({16, 3}));
+  const auto s = b.Input(F32({16}));
+  const auto y = b.Fwht(x, s, {.block_size = 8, .signs_after = false});
+  EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 3}).ne);
+  EXPECT_EQ(b.tensor(y).format.encoding, Encoding::kF32);
+  b.Output(y);
+  ASSERT_TRUE(std::move(b).Finish());
+
+  // Non-power-of-two block_size, non-divisible width, and mismatched signs are refused.
+  {
+    Builder bad;
+    bad.Fwht(bad.Input(F32({12, 2})), TensorId{}, {.block_size = 6});
+    EXPECT_FALSE(std::move(bad).Finish());
+  }
+  {
+    Builder bad;
+    bad.Fwht(bad.Input(F32({12, 2})), TensorId{}, {.block_size = 8});
+    EXPECT_FALSE(std::move(bad).Finish());
+  }
+  {
+    Builder bad;
+    bad.Fwht(bad.Input(F32({16, 2})), bad.Input(F32({8})), {.block_size = 8});
+    EXPECT_FALSE(std::move(bad).Finish());
+  }
+}
+
 TEST(IrTest, PrefixOverwriteLiteralBitsArePartOfItsDigest) {
   const auto make = [](std::uint32_t fill) {
     Builder b;

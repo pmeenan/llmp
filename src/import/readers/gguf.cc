@@ -251,10 +251,6 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
   std::optional<std::uint64_t> split_tensors;
   for (std::size_t k = 0; k < header.metadata.size(); ++k) {
     const gg::KeyValue& kv = header.metadata[k];
-    if (kv.key.starts_with("prism.hadamard.")) {
-      return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
-                  ItemKind::kKey, k);
-    }
     if (kv.key == kAlignmentKey) {
       // gguf.cpp writes a u32; any integer type names the same alignment.
       const auto a = gg::IsInteger(kv.type) ? gg::SignedValue(kv.type, gg::ScalarBits(kv))

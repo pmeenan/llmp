@@ -331,6 +331,7 @@ inline constexpr std::string_view kStableTopKName = "llmp.top_k.stable";
 inline constexpr std::string_view kSelectedMaskName = "llmp.selected_mask";
 inline constexpr std::string_view kPrefixOverwriteName = "llmp.prefix_overwrite";
 inline constexpr std::string_view kRelativeBiasName = "llmp.relative_bias";
+inline constexpr std::string_view kFwhtName = "llmp.fwht";
 inline constexpr std::string_view kSwiGluSoftcapName = "llmp.glu.softcap";
 inline constexpr std::string_view kBlockMixName = "llmp.block.mix";
 inline constexpr std::string_view kWriteSlotsName = "llmp.write.slots";
