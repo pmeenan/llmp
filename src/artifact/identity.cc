@@ -4,6 +4,7 @@
 #include "artifact/identity.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -54,7 +55,8 @@ std::optional<std::string> ArtifactIdentity(json::Value m) {
   if (!architecture || !container || !experts || !experts->is_integer() || !profile ||
       !profile_version || !profile_version->is_integer() || !options || !mapping || !variant)
     return std::nullopt;
-  std::vector<std::pair<std::string_view, std::string_view>> all, weights;
+  std::vector<std::pair<std::string_view, std::string_view>> all;
+  std::vector<std::pair<std::string_view, std::string_view>> weights;
   for (std::size_t i = 0; i < sources->size(); ++i) {
     const auto s = sources->at(i);
     if (!s.is_object()) return std::nullopt;
@@ -142,10 +144,10 @@ std::optional<std::string> CompositionIdentity(json::Value m) {
 }  // namespace
 
 bool IsWeightSourceName(std::string_view name) {
-  for (const std::string_view extension :
-       {".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".npz", ".exl3"})
-    if (name.ends_with(extension)) return true;
-  return false;
+  constexpr std::array<std::string_view, 8> kExtensions = {
+      ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".npz", ".exl3"};
+  return std::ranges::any_of(
+      kExtensions, [name](std::string_view extension) { return name.ends_with(extension); });
 }
 
 std::optional<std::string> IdentityDocument(json::Value manifest) {

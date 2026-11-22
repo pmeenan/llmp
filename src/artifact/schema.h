@@ -266,7 +266,7 @@ constexpr bool IsFoldName(std::string_view s) {
       word_start = true;
       continue;
     }
-    if (word_start ? !(c >= 'a' && c <= 'z') : !IsLowerWordChar(c)) {
+    if (word_start ? (c < 'a' || c > 'z') : !IsLowerWordChar(c)) {
       return false;
     }
     word_start = false;

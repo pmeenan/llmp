@@ -283,7 +283,7 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
 }
 
 std::optional<format::PartRole> PartRoleByName(std::string_view name) {
-  const auto found =
+  const auto* const found =
       std::ranges::find_if(kPartRoles, [&](PartRole r) { return format::PartRoleName(r) == name; });
   if (found == kPartRoles.end()) {
     return std::nullopt;

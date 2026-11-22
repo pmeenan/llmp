@@ -268,7 +268,13 @@ class CompositionOpener {
           auto leaves = Scan(child.get(), nullptr, remaining);
           if (!leaves) return Pass(leaves);
           if (leaves->empty()) return Fail(Rule::kFileSet, "empty metadata role directory");
-          for (const auto& leaf : *leaves) present_.push_back("meta/" + role + '/' + leaf);
+          for (const auto& leaf : *leaves) {
+            std::string path = "meta/";
+            path += role;
+            path += '/';
+            path += leaf;
+            present_.push_back(std::move(path));
+          }
         }
         meta_ = std::move(fd);
       }
@@ -297,12 +303,13 @@ class CompositionOpener {
       return Fail(Rule::kFileSet, "a composition holds no data shards");
     }
     const auto version = m.find("format_version");
-    if (!version || (!schema::IsInt(*version, 1) && !schema::IsInt(*version, 2))) {
-      const auto found = version ? version->integer() : std::nullopt;
-      return Fail(Rule::kUnsupportedVersion, "format_version is not one this build reads",
-                  found && *found >= 0 ? static_cast<std::uint64_t>(*found) : kNoItem);
+    const auto version_int = version ? version->integer() : std::nullopt;
+    if (!version_int || (*version_int != 1 && *version_int != 2)) {
+      return Fail(
+          Rule::kUnsupportedVersion, "format_version is not one this build reads",
+          version_int && *version_int >= 0 ? static_cast<std::uint64_t>(*version_int) : kNoItem);
     }
-    out_.format_version_ = static_cast<std::uint32_t>(*version->integer());
+    out_.format_version_ = static_cast<std::uint32_t>(*version_int);
     if (!doc_->canonical()) {
       return Fail(Rule::kCanonical, "manifest.json is not in canonical form");
     }
@@ -311,6 +318,9 @@ class CompositionOpener {
 
   // As the artifact reader's (D-138), once the manifest's schema is known.
   Step CheckIdentity() {
+    if (!doc_) {
+      return Fail(Rule::kFormat, "manifest not loaded");
+    }
     const json::Value m = doc_->root();
     if (legacy_) {
       out_.content_ = ContentDigestHex(m);
@@ -327,8 +337,8 @@ class CompositionOpener {
       return Fail(Rule::kIdentity, "the manifest is not the expected content");
     }
     const std::string record = ContentRecord(out_.content_);
-    auto recorded =
-        ReadFile(root_.get(), kContentRecord.data(), record.size(), record.size(), kNoItem);
+    auto recorded = ReadFile(root_.get(), std::string(kContentRecord).c_str(), record.size(),
+                             record.size(), kNoItem);
     if (!recorded) {
       return Fail(Rule::kIdentity, "content.sha256 is missing or not one digest");
     }

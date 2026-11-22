@@ -404,8 +404,8 @@ class Opener {
     }
     // The recorded version: exactly the record of this manifest's digest.
     const std::string record = ContentRecord(artifact_.content_);
-    auto recorded = ReadDocument(artifact_.root_.get(), kContentRecord.data(), record.size(),
-                                 record.size(), kNoItem);
+    auto recorded = ReadDocument(artifact_.root_.get(), std::string(kContentRecord).c_str(),
+                                 record.size(), record.size(), kNoItem);
     if (!recorded) {
       return Fail(Rule::kIdentity, "content.sha256 is missing or not one digest");
     }
@@ -1503,9 +1503,15 @@ class Opener {
     const auto fold_count = applied_folds_.size() + applied_source_folds_.size();
     for (std::size_t k = 0; k < fold_count + applied_relayouts_.size(); ++k) {
       const bool fold = k < fold_count;
-      const Applied& a = k < applied_folds_.size() ? applied_folds_[k]
-                         : fold ? applied_source_folds_[k - applied_folds_.size()]
-                                : applied_relayouts_[k - fold_count];
+      const Applied& a = [&]() -> const Applied& {
+        if (k < applied_folds_.size()) {
+          return applied_folds_[k];
+        }
+        if (fold) {
+          return applied_source_folds_[k - applied_folds_.size()];
+        }
+        return applied_relayouts_[k - fold_count];
+      }();
       for (const std::string_view t : a.tensors) {
         const format::TensorFormat* f = named(t);
         if (f == nullptr) {

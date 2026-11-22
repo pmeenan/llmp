@@ -143,6 +143,9 @@ struct ListedFile {
 
 // The manifest's `importer`: its name, version, build identity and the
 // SHA-256 of the options it ran with.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct Converter {
   std::string name;
   std::string version;
@@ -153,6 +156,7 @@ struct Converter {
   // An import A/B's variant tag (D-138), empty when none.
   std::string variant{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 struct Resource {
   std::string name;
@@ -208,6 +212,9 @@ struct Placement {
   Closure closure{};
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct OpenOptions {
   // The ID the manifest's identity must hash to (artifact/identity.h); by
   // default the directory's name.
@@ -217,6 +224,7 @@ struct OpenOptions {
   // import's own write, D-054's authenticated session) requires.
   std::optional<std::string> expected_content{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 class Artifact {
  public:
