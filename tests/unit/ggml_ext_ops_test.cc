@@ -4545,6 +4545,112 @@ TEST_F(GgmlExtOpsTest, Head128GroupedAttentionTakesUpstreamsKernelChoiceAndMatch
   }
 }
 
+TEST_F(GgmlExtOpsTest, Head192Value128GroupedAttentionMatchesTheReference) {
+  struct Case {
+    std::int64_t rows, cells, window;
+    std::int64_t heads, kv_heads;
+    bool sinks;
+    int group, columns;
+  };
+  const std::array<Case, 11> cases = {{
+      // Group 16 (GQA 16): decode 1/2/4 rows and prefill > 4 rows, causal + window + sinks.
+      {1, 256, 0, 64, 4, false, 16, 1},
+      {1, 1024, 0, 64, 4, false, 16, 1},
+      {1, 8192, 0, 64, 4, false, 16, 1},
+      {2, 512, 0, 64, 4, false, 16, 2},
+      {4, 512, 0, 64, 4, false, 16, 4},
+      {16, 1024, 0, 64, 4, true, 16, 4},
+      // Group 8 (GQA 8): decode 1/2/4 rows and prefill > 4 rows, window + sinks.
+      {1, 256, 128, 64, 8, true, 8, 1},
+      {2, 512, 128, 64, 8, true, 8, 2},
+      {4, 512, 128, 64, 8, false, 8, 4},
+      {8, 1024, 0, 64, 8, true, 8, 8},
+      // Non-multiple-of-8 GQA (GQA 4): retains group-1 fallback.
+      {1, 256, 0, 16, 4, false, 1, 8},
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  constexpr std::int64_t kKd = 192;
+  constexpr std::int64_t kVd = 128;
+  for (const Case& test : cases) {
+    SCOPED_TRACE(std::format("D192/128 heads {}/{} rows {} cells {} window {} sinks {}", test.heads,
+                             test.kv_heads, test.rows, test.cells, test.window, test.sinks));
+    const std::vector<float> q = Normal(191, n(kKd * test.rows * test.heads));
+    const std::vector<ggml_fp16_t> k16 = Halves(Normal(192, n(kKd * test.cells * test.kv_heads)));
+    const std::vector<ggml_fp16_t> v16 = Halves(Normal(193, n(kVd * test.cells * test.kv_heads)));
+    std::vector<float> mask(n(test.cells * test.rows), -std::numeric_limits<float>::infinity());
+    for (std::int64_t r = 0; r < test.rows; ++r) {
+      const std::int64_t last = test.cells - test.rows + r - 17;
+      const std::int64_t first =
+          test.window > 0 ? std::max<std::int64_t>(0, last - test.window + 1) : 0;
+      for (std::int64_t cell = first; cell <= last; ++cell) mask[n((r * test.cells) + cell)] = 0.0f;
+    }
+    const std::vector<ggml_fp16_t> mask16 = Halves(mask);
+    std::vector<float> sinks;
+    ggml_tensor* tsinks = nullptr;
+    if (test.sinks) {
+      sinks = Normal(194, n(test.heads));
+      tsinks = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, test.heads), sinks);
+    }
+    ggml_tensor* tq =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kKd, test.rows, test.heads, 1), q);
+    ggml_tensor* tk =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kKd, test.cells, test.kv_heads, 1), k16);
+    ggml_tensor* tv =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kVd, test.cells, test.kv_heads, 1), v16);
+    ggml_tensor* tm =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.cells, test.rows, 1, 1), mask16);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kKd));
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
+    if (tsinks != nullptr) ggml_flash_attn_ext_add_sinks(node, tsinks);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    EXPECT_EQ(plan->group, test.group);
+    EXPECT_EQ(plan->columns, test.columns);
+    launch().ResetScratchPeak();
+    Launched(kg::FlashAttnMmaCommon(launch(), node), "head 192/128 grouped");
+    EXPECT_LE(launch().scratch_peak().value(), plan->scratch);
+    const auto got = Download(node);
+    std::vector<double> want(n(kVd * test.heads * test.rows));
+    const std::int64_t gqa = test.heads / test.kv_heads;
+    std::vector<double> logits(n(test.cells));
+    for (std::int64_t h = 0; h < test.heads; ++h) {
+      const std::int64_t kh = h / gqa;
+      for (std::int64_t r = 0; r < test.rows; ++r) {
+        double max = test.sinks ? static_cast<double>(sinks[n(h)])
+                                : -std::numeric_limits<double>::infinity();
+        for (std::int64_t cell = 0; cell < test.cells; ++cell) {
+          const float m = ggml_fp16_to_fp32(mask16[n((r * test.cells) + cell)]);
+          if (std::isinf(m)) {
+            logits[n(cell)] = -std::numeric_limits<double>::infinity();
+            continue;
+          }
+          double dot = 0.0;
+          for (std::int64_t d = 0; d < kKd; ++d) {
+            dot += static_cast<double>(q[n((((h * test.rows) + r) * kKd) + d)]) *
+                   ggml_fp16_to_fp32(k16[n((((kh * test.cells) + cell) * kKd) + d)]);
+          }
+          logits[n(cell)] = (dot * scale) + m;
+          max = std::max(max, logits[n(cell)]);
+        }
+        double sum = test.sinks ? std::exp(static_cast<double>(sinks[n(h)]) - max) : 0.0;
+        std::vector<double> out(n(kVd));
+        for (std::int64_t cell = 0; cell < test.cells; ++cell) {
+          if (std::isinf(logits[n(cell)])) continue;
+          const double p = std::exp(logits[n(cell)] - max);
+          sum += p;
+          for (std::int64_t d = 0; d < kVd; ++d)
+            out[n(d)] += p * ggml_fp16_to_fp32(v16[n((((kh * test.cells) + cell) * kVd) + d)]);
+        }
+        for (std::int64_t d = 0; d < kVd; ++d)
+          want[n((((r * test.heads) + h) * kVd) + d)] = out[n(d)] / sum;
+      }
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "head 192/128 grouped attention");
+  }
+}
+
 TEST_F(GgmlExtOpsTest, GemmaAndLegacyMmaPlansBoundTheLastPaddedKvTile) {
   // The pinned Ampere+ configurations use KV tiles of 64 at D256/group2
   // with eight query columns, 64 at D256/group8 with one query column,

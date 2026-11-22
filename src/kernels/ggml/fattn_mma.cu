@@ -395,26 +395,39 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   // D128 groups the same way at every row count (the vector kernel decodes
   // where capabilities.cc leaves it the node: one row, short cells), with one,
   // two, four or eight rows a head group (switch_ncols1<128, 128, 8>).
+  // D192/V128 follows upstream fattn.cu `case 192`: group 16 when ratio % 16 == 0,
+  // else group 8 when ratio % 8 == 0, avoiding 8x/16x redundant KV reads at decode.
   const bool d64 = plan.head == 64 && v_tensor->ne[0] == 64 && q->ne[1] > 4;
   const bool d128 = plan.head == 128 && v_tensor->ne[0] == 128;
+  const bool d192_128 = plan.head == 192 && v_tensor->ne[0] == 128;
   // A ratio of 3 or 4 takes upstream's 4-head tiles (K2: Llama 3.2 1B's 32
   // over 8; a ratio of 3 leaves a partial head tile, whose Q loads and
   // writes the kernel bounds). Sinks never reach a ratio that is not a
   // multiple of 8 (CheckFlashAttnMmaCommon).
   const std::int64_t ratio = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
-  const int tile_group = ratio % 8 == 0 ? 8 : (ratio == 3 || ratio == 4) ? 4 : 0;
-  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && (d64 || d128) && ratio > 0 &&
-                 tile_group > 0 && m_tensor->ne[2] == 1 && ggml_get_op_params_f32(node, 1) == 0.0f;
+  const int tile_group = (d192_128 && ratio % 16 == 0)              ? 16
+                         : ratio % 8 == 0                           ? 8
+                         : (!d192_128 && (ratio == 3 || ratio == 4)) ? 4
+                                                                    : 0;
+  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && (d64 || d128 || d192_128) &&
+                 ratio > 0 && tile_group > 0 && m_tensor->ne[2] == 1 &&
+                 ggml_get_op_params_f32(node, 1) == 0.0f;
   for (const ggml_tensor* t : {q, k, v_tensor, m_tensor}) {
     for (int i = 1; gqa_opt && i < GGML_MAX_DIMS; ++i) gqa_opt = t->nb[i] % 16 == 0;
   }
-  if (gqa_opt && tile_group == 4) {
+  const bool turing = ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING;
+  if (gqa_opt && tile_group == 16) {
+    plan.group = 16;
+    plan.columns = q->ne[1] <= 1 ? 1 : (q->ne[1] <= 2 || turing) ? 2 : 4;
+  } else if (gqa_opt && tile_group == 4) {
     plan.group = 4;
-    plan.columns = detail::FlashAttnMmaColumnsGroup4(
-        plan.head, q->ne[1], ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING);
+    plan.columns = detail::FlashAttnMmaColumnsGroup4(plan.head, q->ne[1], turing);
   } else if (gqa_opt) {
     plan.group = 8;
-    plan.columns = d128 ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : q->ne[1] <= 4 ? 4 : 8) : 8;
+    plan.columns =
+        (d128 || d192_128)
+            ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : (q->ne[1] <= 4 || turing) ? 4 : 8)
+            : 8;
   } else if (plan.head == 192) {  // the 8 and 32 tiles only (a two-tile unit)
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
   } else if (plan.head == 256) {  // the 32 and 64 tiles only (switch_ncols1's prompt widths)

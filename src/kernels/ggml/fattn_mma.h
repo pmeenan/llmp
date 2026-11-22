@@ -66,8 +66,13 @@ MmaCase FlashAttnMmaCase128(int columns);
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128Group8(int columns, int device,
                                                                       bool softcap = false);
 MmaCase FlashAttnMmaCase128Group8(int columns);
+// D192/V128 with 8 or 16 query heads a tile (ncols2 8 or 16, upstream's
+// fattn.cu case 192), for 1, 2, 4, 8 (group 8) or 1, 2, 4 (group 16) rows.
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShape192Grouped(int columns, int group,
+                                                                       int device);
+MmaCase FlashAttnMmaCase192Grouped(int columns, int group);
 // Group-one common-head cases; 128 retains its existing four column tiles.
-// group: query heads a tile (1, or 8 at D64 and D128 for a GQA ratio of a multiple of 8).
+// group: query heads a tile (1, 4, 8, or 16 at D192/V128 for a GQA ratio multiple of 16).
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
                                                                    int device, int group = 1,
                                                                    bool softcap = false);
