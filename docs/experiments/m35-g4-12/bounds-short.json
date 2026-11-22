@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "G4-12 Q-gate, Gemma 4 12B Q8_0, phase short, from llama.cpp v0.9.0 self-variance before any native run (prereg.json rule over the 20 ordered pairs of its five geometries): worst hard mismatches 181, worst mean |dNLL| 0.89008, worst |PPL change| 28.8188%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 543,
+  "max_abs_ppl_delta_pct": 57.6376,
+  "max_mean_abs_nll_diff": 1.113
+ }
+}

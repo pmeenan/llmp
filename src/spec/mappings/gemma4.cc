@@ -586,57 +586,62 @@ constexpr std::array kGemma4NativeRopeFreqs = {
     Flag("shared_attention", "rope_freqs", false, "g"),
 };
 
-constexpr std::array kGemma4NativeBase = {
-    FromKey(kStageSlot, "context", "context_length", kInt),
-    Int(kStageSlot, "context", 131072),
-    FromKey(kStreamSlot, "width", "embedding_length", kInt),
-    FromKey("embedding", "scale", "embedding_length", kReal, Transform::kSqrt),
-    Name("moe", "placement", "parallel"),
-    FromKey("moe", "eps", kEps, kReal),
-    Name("moe", "activation", "gelu_tanh"),
-    FromTensorDim("moe", "hidden", names::kFfnGate.gguf, 0),
-    PerLayer("moe", "hidden", kFfn, kInt),
-    FromKey("moe", "experts", kExperts, kInt),
-    FromKey("moe", "used", "expert_used_count", kInt),
-    FromTensorDim("moe", "expert_hidden", names::kFfnDownExps.gguf, -1),
-    PerLayer("moe", "expert_hidden", "expert_feed_forward_length", kInt),
-    Name("moe", "router", "softmax_topk"),
-    Name("moe", "router_input", "rms_scaled"),
-    Flag("moe", "normalize", true),
-    Flag("moe", "expert_scales", true),
-    Flag("moe", "projection_scales", false),
-    FromTensor("moe", "gate_scale", "blk.{layer}.ffn_gate_exps.weight_scale_2"),
-    Flag("moe", "gate_scale", false),
-    FromTensor("moe", "up_scale", "blk.{layer}.ffn_up_exps.weight_scale_2"),
-    Flag("moe", "up_scale", false),
-    FromTensor("moe", "down_scale", "blk.{layer}.ffn_down_exps.weight_scale_2"),
-    Flag("moe", "down_scale", false),
-    FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
-    Flag("moe", "stacked", false),
-    Name("ffn", "placement", "sandwich"),
-    FromKey("ffn", "eps", kEps, kReal),
-    Name("ffn", "activation", "gelu_tanh"),
-    FromTensorDim("ffn", "hidden", names::kFfnGate.gguf, 0),
-    PerLayer("ffn", "hidden", kFfn, kInt),
-    FromKey("final_norm", "eps", kEps, kReal),
-    FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
-    Require("hidden_activation", "gelu_pytorch_tanh", true),
-    Require("hidden_act", "gelu_pytorch_tanh", true),
-    Require("rope.full.type", "proportional", true),
-    Require("rope.local.type", "default", true),
-    Require("text_model_type", "gemma4_text", true),
-    ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
-    ParamRule{
-        .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
-    ParamRule{.key = "use_bidirectional_attention",
-              .type = kBool,
-              .value = {.flag = false},
-              .flag_text = "vision",
-              .optional = true},
-};
+constexpr auto Gemma4NativeBase(std::string_view text_model_type) {
+  return std::array{
+      FromKey(kStageSlot, "context", "context_length", kInt),
+      Int(kStageSlot, "context", 131072),
+      FromKey(kStreamSlot, "width", "embedding_length", kInt),
+      FromKey("embedding", "scale", "embedding_length", kReal, Transform::kSqrt),
+      Name("moe", "placement", "parallel"),
+      FromKey("moe", "eps", kEps, kReal),
+      Name("moe", "activation", "gelu_tanh"),
+      FromTensorDim("moe", "hidden", names::kFfnGate.gguf, 0),
+      PerLayer("moe", "hidden", kFfn, kInt),
+      FromKey("moe", "experts", kExperts, kInt),
+      FromKey("moe", "used", "expert_used_count", kInt),
+      FromTensorDim("moe", "expert_hidden", names::kFfnDownExps.gguf, -1),
+      PerLayer("moe", "expert_hidden", "expert_feed_forward_length", kInt),
+      Name("moe", "router", "softmax_topk"),
+      Name("moe", "router_input", "rms_scaled"),
+      Flag("moe", "normalize", true),
+      Flag("moe", "expert_scales", true),
+      Flag("moe", "projection_scales", false),
+      FromTensor("moe", "gate_scale", "blk.{layer}.ffn_gate_exps.weight_scale_2"),
+      Flag("moe", "gate_scale", false),
+      FromTensor("moe", "up_scale", "blk.{layer}.ffn_up_exps.weight_scale_2"),
+      Flag("moe", "up_scale", false),
+      FromTensor("moe", "down_scale", "blk.{layer}.ffn_down_exps.weight_scale_2"),
+      Flag("moe", "down_scale", false),
+      FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
+      Flag("moe", "stacked", false),
+      Name("ffn", "placement", "sandwich"),
+      FromKey("ffn", "eps", kEps, kReal),
+      Name("ffn", "activation", "gelu_tanh"),
+      FromTensorDim("ffn", "hidden", names::kFfnGate.gguf, 0),
+      PerLayer("ffn", "hidden", kFfn, kInt),
+      FromKey("final_norm", "eps", kEps, kReal),
+      FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
+      Require("hidden_activation", "gelu_pytorch_tanh", true),
+      Require("hidden_act", "gelu_pytorch_tanh", true),
+      Require("rope.full.type", "proportional", true),
+      Require("rope.local.type", "default", true),
+      Require("text_model_type", text_model_type, true),
+      ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
+      ParamRule{
+          .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
+      ParamRule{.key = "use_bidirectional_attention",
+                .type = kBool,
+                .value = {.flag = false},
+                .flag_text = "vision",
+                .optional = true},
+  };
+}
 
 constexpr auto kGemma4NativeParams = Concat(
-    kGemma4NativeBase, NativeAttentionParams<false>("attention"),
+    Gemma4NativeBase("gemma4_text"), NativeAttentionParams<false>("attention"),
+    NativeAttentionParams<true>("shared_attention"), kGemma4NativeRopeFreqs, kPerLayerParams);
+constexpr auto kGemma4UnifiedNativeParams = Concat(
+    Gemma4NativeBase("gemma4_unified_text"), NativeAttentionParams<false>("attention"),
     NativeAttentionParams<true>("shared_attention"), kGemma4NativeRopeFreqs, kPerLayerParams);
 constexpr std::array kGemma4KeyAliases = {
     KeyAlias{"enable_moe_block", "enable_moe_block"},
@@ -727,9 +732,9 @@ constexpr std::array<std::string_view, 9> kGemma4SharedKvNative{
     "model.layers.{layer}.self_attn.v_proj.weight_scale",
     "model.layers.{layer}.self_attn.k_proj.weight_shape",
     "model.layers.{layer}.self_attn.v_proj.weight_shape"};
-constexpr std::array<std::string_view, 7> kGemma4IgnoredPrefixes{
-    "model.vision_tower.", "model.embed_vision.",    "model.audio_tower.", "model.embed_audio.",
-    "vision_tower.",       "multi_modal_projector.", "audio_tower."};
+constexpr std::array<std::string_view, 8> kGemma4IgnoredPrefixes{
+    "model.vision_tower.", "model.embed_vision.", "model.vision_embedder.", "model.audio_tower.",
+    "model.embed_audio.",  "vision_tower.",       "multi_modal_projector.", "audio_tower."};
 // These settings are math-bearing even in nested text configs. Training,
 // tokenizer and excluded media metadata remain source provenance.
 constexpr auto kGemma4NativeAuxiliary = kNativeAuxiliary;
@@ -771,11 +776,13 @@ constexpr std::array kGemma4NativeRequirements{
     // its own tensors' (ffn.hidden from the gate's rows), either value read.
     ScalarRequirement{.key = "use_double_wide_mlp", .optional = true, .boolean = true}};
 constexpr std::array<std::string_view, 4> kGemma4Containers{"gguf", "safetensors", "mlx", "exl3"};
-constexpr std::array<std::string_view, 1> kGemma4NativeSourceAliases{"gemma4_text"};
+constexpr std::array<std::string_view, 3> kGemma4NativeSourceAliases{
+    "gemma4_text", "gemma4_unified", "gemma4_unified_text"};
 constexpr auto kGemma4AllTensors = WithNewIdentities<kTensors, kGemma4NativeTensors>();
 constexpr auto kGemma4AllParams = WithNewIdentities<kParams, kGemma4NativeParams>();
-constexpr SourceDialect Gemma4NativeDialect(std::string_view architecture,
-                                            std::string_view container) {
+constexpr SourceDialect Gemma4NativeDialect(
+    std::string_view architecture, std::string_view container,
+    std::span<const ParamRule> params = kGemma4NativeParams) {
   return {.architecture = architecture,
           .container = container,
           .execution_architecture = "gemma4",
@@ -791,7 +798,7 @@ constexpr SourceDialect Gemma4NativeDialect(std::string_view architecture,
           .layer_type_codes = kGemma4LayerTypeCodes,
           .explicit_layer_rules = true,
           .complete_params = true,
-          .params = kGemma4NativeParams,
+          .params = params,
           .tensors = kGemma4NativeTensors,
           .tensor_aliases = kGemma4TensorAliases,
           .key_aliases = kGemma4KeyAliases,
@@ -808,7 +815,7 @@ constexpr SourceDialect Gemma4NativeDialect(std::string_view architecture,
           .extended_components = true,
           .explicit_source_semantics = true};
 }
-constexpr std::array<SourceDialect, 7> kGemma4Dialects = {
+constexpr std::array<SourceDialect, 13> kGemma4Dialects = {
     SourceDialect{.architecture = "gemma4",
                   .container = "gguf",
                   .execution_architecture = "gemma4",
@@ -837,6 +844,12 @@ constexpr std::array<SourceDialect, 7> kGemma4Dialects = {
     Gemma4NativeDialect("gemma4", "safetensors"),
     Gemma4NativeDialect("gemma4", "mlx"),
     Gemma4NativeDialect("gemma4", "exl3"),
+    Gemma4NativeDialect("gemma4_unified_text", "safetensors", kGemma4UnifiedNativeParams),
+    Gemma4NativeDialect("gemma4_unified_text", "mlx", kGemma4UnifiedNativeParams),
+    Gemma4NativeDialect("gemma4_unified_text", "exl3", kGemma4UnifiedNativeParams),
+    Gemma4NativeDialect("gemma4_unified", "safetensors", kGemma4UnifiedNativeParams),
+    Gemma4NativeDialect("gemma4_unified", "mlx", kGemma4UnifiedNativeParams),
+    Gemma4NativeDialect("gemma4_unified", "exl3", kGemma4UnifiedNativeParams),
 };
 constexpr Mapping kCanonicalMapping = [] {
   auto m = kMapping;

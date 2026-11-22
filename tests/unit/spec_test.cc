@@ -505,6 +505,10 @@ TEST(MappingTest, Gemma4AndQwen38UseOneCanonicalMappingWithMoveStableDialects) {
   EXPECT_EQ(&mappings::Qwen38NativeMapping(), &qwen);
   EXPECT_EQ(&mappings::Qwen38MtpNativeMapping(), &mtp);
   EXPECT_EQ(FindMapping("gemma4_text", "safetensors"), &gemma4);
+  EXPECT_EQ(FindMapping("gemma4_unified", "safetensors"), &gemma4);
+  EXPECT_EQ(FindMapping("gemma4_unified_text", "safetensors"), &gemma4);
+  EXPECT_EQ(FindMapping("gemma4_unified", "mlx"), &gemma4);
+  EXPECT_EQ(FindMapping("gemma4_unified", "exl3"), &gemma4);
   EXPECT_EQ(FindMapping("qwen3_8_flash_next", "mlx"), &qwen);
   EXPECT_EQ(FindMapping("qwen4_exp", "safetensors"), &qwen);
   EXPECT_EQ(FindMapping("qwen4exp-mtp", "mlx"), &mtp);

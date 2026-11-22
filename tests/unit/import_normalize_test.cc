@@ -3193,6 +3193,112 @@ TEST(ImportNormalizeTest, Gemma4NestedNativeMathFlagsFailClosed) {
   EXPECT_FALSE(NormalizationBound(dense));
 }
 
+// Gemma 4 12B safetensors releases declare `model_type: "gemma4_unified"` and
+// `text_config.model_type: "gemma4_unified_text"`, store language weights
+// under `model.language_model.*`, and carry unified vision embedder tensors
+// under `model.vision_embedder.*`. They normalize through the shared `gemma4`
+// mapping while keeping `text_model_type` fail-closed per dialect.
+TEST(ImportNormalizeSafetensorsTest, Gemma4Unified12BConfigAndVisionEmbedderNormalize) {
+  const auto fixture = TinyGemma4(false);
+  std::vector<fixtures::Entry> entries;
+  for (const auto& tensor : fixture.tensors) {
+    auto shape = tensor.dims;
+    std::ranges::reverse(shape);
+    std::string name = tensor.name;
+    if (name.starts_with("model.")) name = "model.language_model." + name.substr(6);
+    entries.push_back(fixtures::E(name, "BF16", std::move(shape)));
+  }
+  entries.push_back(fixtures::E("model.vision_embedder.patch_dense.weight", "BF16", {8, 16}));
+  entries.push_back(fixtures::E("model.vision_embedder.pos_embedding", "BF16", {4, 2, 8}));
+  entries.push_back(fixtures::E("model.embed_vision.embedding_projection.weight", "BF16", {8, 8}));
+  entries.push_back(fixtures::E("model.embed_audio.embedding_projection.weight", "BF16", {8, 4}));
+  const auto bytes = fixtures::Shard(entries);
+
+  const std::string config = R"({
+    "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+    "model_type": "gemma4_unified",
+    "dtype": "bfloat16",
+    "tie_word_embeddings": true,
+    "image_token_id": 258880,
+    "audio_token_id": 258881,
+    "video_token_id": 258884,
+    "boi_token_id": 255999,
+    "eoi_token_id": 258882,
+    "boa_token_id": 256000,
+    "eoa_token_index": 258883,
+    "text_config": {
+      "model_type": "gemma4_unified_text",
+      "num_hidden_layers": 6,
+      "hidden_size": 8,
+      "intermediate_size": 16,
+      "num_attention_heads": 2,
+      "num_key_value_heads": 1,
+      "num_global_key_value_heads": 1,
+      "head_dim": 4,
+      "global_head_dim": 4,
+      "attention_bias": false,
+      "attention_k_eq_v": true,
+      "enable_moe_block": false,
+      "num_experts": null,
+      "top_k_experts": null,
+      "moe_intermediate_size": null,
+      "hidden_activation": "gelu_pytorch_tanh",
+      "hidden_size_per_layer_input": 0,
+      "num_kv_shared_layers": 0,
+      "pad_token_id": 0,
+      "max_position_embeddings": 262144,
+      "rms_norm_eps": 0.000001,
+      "sliding_window": 1024,
+      "final_logit_softcapping": 30.0,
+      "use_bidirectional_attention": "vision",
+      "use_double_wide_mlp": false,
+      "vocab_size": 10,
+      "vocab_size_per_layer_input": 10,
+      "layer_types": [
+        "sliding_attention", "sliding_attention", "sliding_attention",
+        "sliding_attention", "sliding_attention", "full_attention"
+      ],
+      "rope_parameters": {
+        "full_attention": {
+          "rope_type": "proportional",
+          "rope_theta": 1000000.0,
+          "partial_rotary_factor": 0.25
+        },
+        "sliding_attention": {
+          "rope_type": "default",
+          "rope_theta": 10000.0
+        }
+      }
+    }
+  })";
+
+  auto source = ParseSafetensors(bytes, config);
+  ASSERT_TRUE(source) << test_support::Failed(source, &Error::ToString).value_or("");
+  auto plan = Normalize(std::move(*source), kFunded);
+  ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+  EXPECT_EQ(plan->mapping_architecture(), "gemma4");
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  const auto& stage = plan->spec().stages.front();
+  ASSERT_EQ(stage.layers.size(), 6U);
+  EXPECT_EQ(stage.layers[0].components[1].kind, "ffn.glu");
+  const auto* global_kv_tie = stage.layers[5].components[0].Find("kv_tie");
+  ASSERT_NE(global_kv_tie, nullptr);
+  EXPECT_EQ(global_kv_tie->value, spec::ParamValue(true));
+
+  // Mismatched text_config.model_type stays fail-closed across both dialects.
+  auto wrong_text = config;
+  wrong_text.replace(wrong_text.find("gemma4_unified_text"), 19, "gemma4_text");
+  auto wrong_source = ParseSafetensors(bytes, wrong_text);
+  ASSERT_TRUE(wrong_source);
+  EXPECT_FALSE(NormalizationBound(*wrong_source));
+
+  auto wrong_outer = config;
+  wrong_outer.replace(wrong_outer.find(R"("gemma4_unified")"), 16, R"("gemma4")");
+  auto wrong_outer_source = ParseSafetensors(bytes, wrong_outer);
+  ASSERT_TRUE(wrong_outer_source);
+  EXPECT_FALSE(NormalizationBound(*wrong_outer_source));
+}
+
 // MLX qwen3_5 conversion has already added one to RMS scales, while HF
 // stores zero-centered scales. GDN's gated norm is ordinary in both formats.
 // Exercise the actual reader, mapping, transform routes and runtime payloads.
