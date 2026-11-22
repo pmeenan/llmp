@@ -232,8 +232,14 @@ Outputs HcMix(D& d, const HcParams& p) {
   }
   // Sinkhorn: [dst, src, t] from the hc² mixes at mix_offset (or 2·hc when packed).
   const std::uint64_t e = mt.nb[0];
-  const std::uint64_t off = p.mix_offset != 0 ? p.mix_offset : (mt.ne(0) == hc * hc ? 0 : 2 * hc);
-  const std::uint64_t sc_idx = p.scale_index != 0 ? p.scale_index : (d.t(scale).ne(0) == 1 ? 0 : 2);
+  std::uint64_t off = p.mix_offset;
+  if (off == 0) {
+    off = (mt.ne(0) == hc * hc) ? 0 : 2 * hc;
+  }
+  std::uint64_t sc_idx = p.scale_index;
+  if (sc_idx == 0) {
+    sc_idx = (d.t(scale).ne(0) == 1) ? 0 : 2;
+  }
   TensorId m = b.View(mixes, S(hc, hc, t), Nb{e, e * hc, mt.nb[1], mt.nb[1] * t}, off * e);
   m = b.Mul(m, Element(d, scale, sc_idx));
   const TensorDesc& bt = d.t(base);
@@ -624,12 +630,14 @@ Outputs Pad(D& d, const PadParams& p) {
   Builder& b = d.b();
   TensorId cur = Values(d, d.s(0));
   for (std::size_t axis = 0; axis < 4 && b.ok(); ++axis) {
-    const std::uint32_t lo = p.lo.at(axis), hi = p.hi.at(axis);
+    const std::uint32_t lo = p.lo.at(axis);
+    const std::uint32_t hi = p.hi.at(axis);
     if (lo == 0 && hi == 0) continue;
     const TensorDesc ct = d.t(cur);
     const auto dim = static_cast<std::uint8_t>(axis);
-    const std::int64_t n = static_cast<std::int64_t>(ct.ne(axis));
-    TensorId left{}, right{};
+    const auto n = static_cast<std::int64_t>(ct.ne(axis));
+    TensorId left{};
+    TensorId right{};
     if (p.mode == PadMode::kConstant) {
       format::Shape shape = ct.shape();
       if (lo > 0) {
@@ -655,7 +663,9 @@ Outputs Pad(D& d, const PadParams& p) {
 TensorId GroupRows(D& d, TensorId x, std::uint32_t groups) {
   Builder& b = d.b();
   const TensorDesc xt = d.t(x);
-  const std::uint64_t t = xt.ne(0), ic = xt.ne(1), n = xt.ne(2);
+  const std::uint64_t t = xt.ne(0);
+  const std::uint64_t ic = xt.ne(1);
+  const std::uint64_t n = xt.ne(2);
   const TensorId rows = b.Cont(b.Transpose(x));  // [IC, T, N]
   if (groups == 1) return b.Reshape(rows, S(ic, t, 1, n));
   return b.Cont(b.Permute(b.Reshape(rows, S(ic / groups, groups, t, n)), {0, 2, 1, 3}));
@@ -773,7 +783,10 @@ Outputs ConvTranspose1d(D& d, const ConvTranspose1dParams& p) {
                    wt.ne(2) == xt.ne(1) && xt.ne(1) % p.groups == 0,
                GraphError::kShape, "a transposed 1-D convolution's kernel, groups and input"))
     return {};
-  const std::uint64_t k = wt.ne(0), t = xt.ne(0), oc = wt.ne(1) * p.groups, n = xt.ne(2);
+  const std::uint64_t k = wt.ne(0);
+  const std::uint64_t t = xt.ne(0);
+  const std::uint64_t oc = wt.ne(1) * p.groups;
+  const std::uint64_t n = xt.ne(2);
   const std::uint64_t full =
       ((t - 1) * p.stride) + (std::uint64_t{p.dilation} * (k - 1)) + p.output_padding + 1;
   if (!d.check(full > 2ULL * p.padding, GraphError::kShape, "the padding crops the whole output"))
@@ -811,7 +824,9 @@ Outputs Lstm(D& d, const LstmParams& p) {
   Builder& b = d.b();
   const TensorDesc xt = d.t(d.s(0));
   const TensorDesc wt = d.t(d.s(1));
-  const std::uint64_t h = p.hidden, steps = xt.ne(1), batch = xt.ne(2);
+  const std::uint64_t h = p.hidden;
+  const std::uint64_t steps = xt.ne(1);
+  const std::uint64_t batch = xt.ne(2);
   if (!d.check(h > 0 && xt.ne(0) == 4 * h && xt.ne(3) == 1 && steps > 0 &&
                    wt.shape().ne == S(h, 4 * h).ne,
                GraphError::kShape, "an LSTM's [4H, T, B] gates and [H, 4H] recurrence"))
@@ -849,7 +864,11 @@ Outputs Lstm(D& d, const LstmParams& p) {
     cs = cs.valid() ? b.Add(b.Mul(forget, cs), fresh) : fresh;
     hs = b.Mul(out, b.Unary(cs, UnaryFn::kTanh));
     const TensorId piece = b.Reshape(hs, S(h, 1, batch));
-    seq = !seq.valid() ? piece : (p.reverse ? b.Concat(piece, seq, 1) : b.Concat(seq, piece, 1));
+    if (!seq.valid()) {
+      seq = piece;
+    } else {
+      seq = p.reverse ? b.Concat(piece, seq, 1) : b.Concat(seq, piece, 1);
+    }
   }
   return One(seq);
 }
@@ -866,7 +885,9 @@ Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
   const TensorId queries = d.s(1);
   const TensorDesc& ed = d.t(entries);
   const TensorDesc& qd = d.t(queries);
-  const std::uint64_t w = ed.ne(0), n = ed.ne(1), rows = ed.ne(2);
+  const std::uint64_t w = ed.ne(0);
+  const std::uint64_t n = ed.ne(1);
+  const std::uint64_t rows = ed.ne(2);
   const std::uint64_t q = qd.ne(1);
   if (!d.check(ed.ne(3) == 1 && qd.ne(0) == w && qd.ne(2) == 1 && qd.ne(3) == 1 && w > 0 && n > 0 &&
                    rows > 0 && q > 0,
@@ -885,7 +906,7 @@ Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
   return One(b.MatMul(b.Cont(b.Transpose(u)), probs));
 }
 
-Outputs DecomposeSsmScan(D& d, const ParamBytes&) {
+Outputs DecomposeSsmScan(D& d, const ParamBytes& /*params*/) {
   if (!d.need(6, 6)) {
     return {};
   }
@@ -1225,8 +1246,11 @@ Outputs DecomposeSplitModulate(D& d, const ParamBytes& params) {
     // Rows [C, R] or several images' [C, R, N]: each image's rows split
     // alike (an image batch's conditioning, repeated over its images).
     const TensorDesc& x = d.t(d.s(0));
-    const std::uint64_t cols = x.ne(0), rows = x.ne(1), images = x.ne(2);
-    const TensorId a = d.s(gated ? 2 : 1), bv = d.s(gated ? 3 : 2);
+    const std::uint64_t cols = x.ne(0);
+    const std::uint64_t rows = x.ne(1);
+    const std::uint64_t images = x.ne(2);
+    const TensorId a = d.s(gated ? 2 : 1);
+    const TensorId bv = d.s(gated ? 3 : 2);
     if (!d.check(x.shape().rank <= 3 && p.split <= rows &&
                      d.t(a).shape().ne == ShapeOf({cols}).ne &&
                      d.t(bv).shape().ne == ShapeOf({cols}).ne &&
@@ -1236,9 +1260,13 @@ Outputs DecomposeSplitModulate(D& d, const ParamBytes& params) {
     const auto rows_of = [&](TensorId v, std::uint64_t n) {
       return b.Repeat(b.Reshape(d.Packed(v), ShapeOf({cols, 1})), ShapeOf({cols, n}));
     };
-    side = p.split == 0      ? rows_of(bv, rows)
-           : p.split == rows ? rows_of(a, rows)
-                             : b.Concat(rows_of(a, p.split), rows_of(bv, rows - p.split), 1);
+    if (p.split == 0) {
+      side = rows_of(bv, rows);
+    } else if (p.split == rows) {
+      side = rows_of(a, rows);
+    } else {
+      side = b.Concat(rows_of(a, p.split), rows_of(bv, rows - p.split), 1);
+    }
     if (images > 1) side = b.Repeat(side, ShapeOf({cols, rows, images}));
   }
   if (gated) {
@@ -1253,7 +1281,9 @@ Outputs DecomposeAttentionMaskPack(D& d, const ParamBytes& params) {
   const auto p = Get<MaskPackParams>(params);
   // A plane each image's: [C, R, 1, N], each padded alike.
   const TensorDesc& m = d.t(d.s(0));
-  const std::uint64_t cols = m.ne(0), rows = m.ne(1), planes = m.ne(3);
+  const std::uint64_t cols = m.ne(0);
+  const std::uint64_t rows = m.ne(1);
+  const std::uint64_t planes = m.ne(3);
   if (!d.check(m.ne(2) == 1 && p.cells >= cols && p.rows >= rows, GraphError::kShape,
                "a mask [C, R, 1, N] padded to at least its extents"))
     return {};
@@ -1310,7 +1340,9 @@ Outputs DecomposeQkAttention(D& d, const ParamBytes& params) {
   const TensorDesc& k = d.t(d.s(2));
   const TensorDesc& table = d.t(d.s(5));
   const TensorDesc& planes = d.t(d.s(4));
-  const std::uint64_t dim = 2 * table.ne(1), total = q.ne(1), images = planes.ne(3);
+  const std::uint64_t dim = 2 * table.ne(1);
+  const std::uint64_t total = q.ne(1);
+  const std::uint64_t images = planes.ne(3);
   const std::uint64_t rows = images != 0 ? total / images : 0;
   if (!d.check(dim != 0 && q.ne(0) % dim == 0 && k.ne(0) % dim == 0 && k.ne(1) == total &&
                    d.t(d.s(3)).shape().ne == k.shape().ne && table.ne(0) == 2 &&
@@ -1319,7 +1351,8 @@ Outputs DecomposeQkAttention(D& d, const ParamBytes& params) {
                    planes.ne(1) >= rows,
                GraphError::kShape, "q, k, v heads of the table's width over each image's rows"))
     return {};
-  const std::uint64_t heads = q.ne(0) / dim, kv_heads = k.ne(0) / dim;
+  const std::uint64_t heads = q.ne(0) / dim;
+  const std::uint64_t kv_heads = k.ne(0) / dim;
   // [dim, heads, N · R] to the attention's [dim, R, heads, N].
   const auto per_image = [&](TensorId t, std::uint64_t h) {
     if (images == 1) return b.Permute(t, {0, 2, 1, 3});
@@ -1361,7 +1394,7 @@ Outputs DecomposeMatMulGlu(D& d, const ParamBytes& params) {
   return One(b.Glu(gate, up, p));
 }
 
-Outputs DecomposeMatMulAdd(D& d, const ParamBytes&) {
+Outputs DecomposeMatMulAdd(D& d, const ParamBytes& /*params*/) {
   Builder& b = d.b();
   if (!d.need(3, 3)) {
     return {};
@@ -1388,7 +1421,7 @@ Outputs DecomposeGluMatMul(D& d, const ParamBytes& params) {
   return One(d.s(3).valid() ? b.Add(y, d.s(3)) : y);
 }
 
-Outputs DecomposeAddId(D& d, const ParamBytes&) {
+Outputs DecomposeAddId(D& d, const ParamBytes& /*params*/) {
   Builder& b = d.b();
   if (!d.need(3, 3)) return {};
   const TensorDesc& a = d.t(d.s(0));
@@ -1399,7 +1432,9 @@ Outputs DecomposeAddId(D& d, const ParamBytes&) {
                    ids.ne(3) == 1 && a.ne(3) == 1 && ids.format.encoding == format::Encoding::kI32,
                GraphError::kShape, "add_id takes a [n, U, T], b [n, E] and I32 ids [U, T]"))
     return {};
-  const std::uint64_t n = a.ne(0), used = a.ne(1), rows = a.ne(2);
+  const std::uint64_t n = a.ne(0);
+  const std::uint64_t used = a.ne(1);
+  const std::uint64_t rows = a.ne(2);
   const TensorId flat_ids = b.Reshape(b.Cont(d.s(2)), ShapeOf({used * rows}));
   const TensorId gathered = b.GetRows(d.s(1), flat_ids);
   return One(b.Add(d.s(0), b.Reshape(gathered, ShapeOf({n, used, rows}))));
@@ -1447,7 +1482,7 @@ Outputs DecomposeInverseRopeGroupedMatMul(D& d, const ParamBytes& params) {
   return One(b.Cont(low, S(o_rank * groups, rows)));
 }
 
-Outputs DecomposePreparedProducts(D& d, const ParamBytes&) {
+Outputs DecomposePreparedProducts(D& d, const ParamBytes& /*params*/) {
   Builder& b = d.b();
   if (!d.need(2, 5)) {
     return {};
@@ -1477,7 +1512,7 @@ Outputs DecomposeMoeGlu(D& d, const ParamBytes& params) {
   return One(b.Glu(gate, up, p));
 }
 
-Outputs DecomposeMoeCombine(D& d, const ParamBytes&) {
+Outputs DecomposeMoeCombine(D& d, const ParamBytes& /*params*/) {
   Builder& b = d.b();
   if (!d.need(4, 6)) {
     return {};
@@ -1687,7 +1722,7 @@ Outputs DecomposeSoftmaxPoolCompress(D& d, const ParamBytes& params) {
       return b.Reshape(b.Cont(v), ShapeOf({dim, p.ratio, blocks}));
     };
     const TensorId previous = half(0);
-    const TensorId current_half = half(reads * pd.nb[1] + dim * pd.nb[0]);
+    const TensorId current_half = half((reads * pd.nb[1]) + (dim * pd.nb[0]));
     return b.Concat(previous, current_half, 1);
   };
   const TensorId values = rows(0, 2, false);
@@ -2191,7 +2226,7 @@ Outputs DecomposeGdnChunk(D& d, const ParamBytes& params) {
   return Many({ran[0], ran[1]});
 }
 
-Outputs DecomposeGdnGateProducts(D& d, const ParamBytes&) {
+Outputs DecomposeGdnGateProducts(D& d, const ParamBytes& /*params*/) {
   Builder& b = d.b();
   if (!d.need(5, 5)) {
     return {};
@@ -2208,7 +2243,7 @@ Outputs DecomposeGdnGateProducts(D& d, const ParamBytes&) {
   return Many({gates[0], gates[1]});
 }
 
-Outputs DecomposeGdnGates(D& d, const ParamBytes&) {
+Outputs DecomposeGdnGates(D& d, const ParamBytes& /*params*/) {
   Builder& b = d.b();
   if (!d.need(4, 4)) {
     return {};
@@ -2234,7 +2269,9 @@ Outputs Attention(D& d, const AttnParams& p) {
                ? id
                : b.Convert(id, format::Encoding::kF32);
   };
-  const auto q = f32(d.s(0)), k = f32(d.s(1)), v = f32(d.s(2));
+  const auto q = f32(d.s(0));
+  const auto k = f32(d.s(1));
+  const auto v = f32(d.s(2));
   auto scores = b.MatMul(k, q, ProductParams{.accumulate = p.accumulate});
   float scale = p.scale;
   if (p.softcap != 0.0f) {
@@ -2294,8 +2331,8 @@ std::expected<Graph, VerifyError> ExpandOnce(const Graph& graph, bool composites
                       node.nout > 0 ? graph.name(node.out[0]) : std::string_view());
       }
     }
-    if (!b.ok()) {
-      VerifyError e = *b.error();
+    if (const auto& err = b.error()) {
+      VerifyError e = *err;
       e.node = static_cast<std::uint32_t>(n);
       return std::unexpected(e);
     }
@@ -2330,7 +2367,7 @@ Outputs DecomposePrimitiveHcPost(D& d, const ParamBytes& params) {
 Outputs DecomposePrimitiveHcMix(D& d, const ParamBytes& params) {
   return HcMix(d, Get<HcParams>(params));
 }
-Outputs DecomposePrimitiveIndexScore(D& d, const ParamBytes&) { return IndexScore(d); }
+Outputs DecomposePrimitiveIndexScore(D& d, const ParamBytes& /*params*/) { return IndexScore(d); }
 Outputs DecomposePrimitiveRoundedIndexScore(D& d, const ParamBytes& params) {
   return RoundedIndexScore(d, Get<RoundedIndexScoreParams>(params));
 }
@@ -2346,9 +2383,13 @@ Outputs DecomposePrimitivePool(D& d, const ParamBytes& params) {
 Outputs DecomposePrimitiveRoute(D& d, const ParamBytes& params) {
   return Route(d, Get<RouteParams>(params));
 }
-Outputs DecomposePrimitiveExpertReduce(D& d, const ParamBytes&) { return ExpertReduce(d); }
-Outputs DecomposePrimitiveSsmConv(D& d, const ParamBytes&) { return SsmConv(d); }
-Outputs DecomposePrimitiveGatedDeltaNet(D& d, const ParamBytes&) { return GatedDeltaNet(d); }
+Outputs DecomposePrimitiveExpertReduce(D& d, const ParamBytes& /*params*/) {
+  return ExpertReduce(d);
+}
+Outputs DecomposePrimitiveSsmConv(D& d, const ParamBytes& /*params*/) { return SsmConv(d); }
+Outputs DecomposePrimitiveGatedDeltaNet(D& d, const ParamBytes& /*params*/) {
+  return GatedDeltaNet(d);
+}
 Outputs DecomposePrimitiveConv1d(D& d, const ParamBytes& params) {
   return Conv1d(d, Get<Conv1dParams>(params));
 }

@@ -10,9 +10,9 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
-#include <cstring>
 #include <format>
 #include <limits>
+#include <system_error>
 
 namespace llmp::execution {
 
@@ -80,7 +80,7 @@ std::vector<std::uint32_t> ChooseWaveConfidenceBudgets(
     order.push_back(pick);
     ++next[pick];
   }
-  double tokens = static_cast<double>(slots);
+  auto tokens = static_cast<double>(slots);
   double best = tokens / wave_row_costs[0];
   std::size_t best_rows = 0;
   std::ranges::fill(next, 0U);
@@ -137,8 +137,10 @@ std::expected<std::vector<std::vector<double>>, std::string> ParseBudgetCostTabl
     text.remove_prefix(std::min(end + 1, text.size()));
     const std::size_t colon = part.find(':');
     std::uint32_t width = 0;
+    const std::string_view width_sv =
+        (colon != std::string_view::npos) ? part.substr(0, colon) : std::string_view{};
     if (colon == std::string_view::npos || colon == 0 ||
-        std::from_chars(part.data(), part.data() + colon, width).ptr != part.data() + colon ||
+        std::from_chars(width_sv.begin(), width_sv.end(), width).ptr != width_sv.end() ||
         width == 0 || width > max_width || !costs[width].empty())
       return bad();
     std::vector<std::pair<std::uint32_t, double>> points;
@@ -151,10 +153,13 @@ std::expected<std::vector<std::vector<double>>, std::string> ParseBudgetCostTabl
       const std::size_t eq = point.find('=');
       std::uint32_t rows = 0;
       double cost = 0;
-      if (eq == std::string_view::npos || eq == 0 || eq + 1 == point.size() ||
-          std::from_chars(point.data(), point.data() + eq, rows).ptr != point.data() + eq ||
-          std::from_chars(point.data() + eq + 1, point.data() + point.size(), cost).ptr !=
-              point.data() + point.size())
+      const std::string_view rows_sv =
+          (eq != std::string_view::npos) ? point.substr(0, eq) : std::string_view{};
+      const std::string_view cost_sv =
+          (eq != std::string_view::npos) ? point.substr(eq + 1) : std::string_view{};
+      if (eq == std::string_view::npos || eq == 0 || cost_sv.empty() ||
+          std::from_chars(rows_sv.begin(), rows_sv.end(), rows).ptr != rows_sv.end() ||
+          std::from_chars(cost_sv.begin(), cost_sv.end(), cost).ptr != cost_sv.end())
         return bad();
       points.emplace_back(rows, cost);
     }
@@ -186,14 +191,16 @@ std::expected<std::unique_ptr<DraftCalibrationLog>, std::string> DraftCalibratio
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
   if (fd < 0) {
     return std::unexpected(std::format("cannot open the draft calibration log {}: {}",
-                                       path.string(), std::strerror(errno)));
+                                       path.string(),
+                                       std::error_code(errno, std::generic_category()).message()));
   }
   std::FILE* file = ::fdopen(fd, "a");
   if (file == nullptr) {
     const int error = errno;
     ::close(fd);
     return std::unexpected(std::format("cannot open the draft calibration log {}: {}",
-                                       path.string(), std::strerror(error)));
+                                       path.string(),
+                                       std::error_code(error, std::generic_category()).message()));
   }
   return std::unique_ptr<DraftCalibrationLog>(new DraftCalibrationLog(file));
 }

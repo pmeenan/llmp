@@ -71,7 +71,7 @@ class DraftSchedule {
   // Its whole state as words (a kept conversation's record, D-105), and
   // back: Load refuses words that no state Save could give.
   static constexpr std::size_t kProfileWords =
-      AcceptanceProfile::kSourceCount * (2 * AcceptanceProfile::kMaxDepth + 1);
+      AcceptanceProfile::kSourceCount * ((2 * AcceptanceProfile::kMaxDepth) + 1);
   static constexpr std::size_t kWords = 7 + kProfileWords;
   std::array<std::uint64_t, kWords> Save() const;
   static std::optional<DraftSchedule> Load(std::span<const std::uint64_t> words);
@@ -84,7 +84,7 @@ class DraftSchedule {
   std::uint32_t units_ = 0;  // complete units observed, counted to kExplore
   std::uint32_t since_probe_ = 0;
   std::uint32_t probe_left_ = 0;
-  AcceptanceProfile profile_{};
+  AcceptanceProfile profile_;
 };
 
 }  // namespace llmp::execution

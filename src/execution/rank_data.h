@@ -62,10 +62,14 @@ struct FusionRank {
   std::string provenance;  // the checked-in aggregate report
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers
+// in includers.
 struct RankData {
   std::vector<DeviceMeasuredRank> records{};
   std::vector<FusionRank> fusions{};
 };
+// NOLINTEND(readability-redundant-member-init)
 // `version`: the named implementation's kernel version in this build.
 std::optional<std::uint32_t> DeviceRank(const CapabilityQuery& query,
                                         std::string_view implementation,

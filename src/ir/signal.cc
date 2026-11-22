@@ -29,7 +29,9 @@ std::expected<IstftConstants, std::string> MakeIstftConstants(std::uint32_t n_ff
         "an iSTFT of {} points, hop {}, {} frames needs a window of each point and a hop "
         "within the frame",
         n_fft, hop, frames));
-  const std::uint64_t n = n_fft, bins = (n / 2) + 1, pad = n / 2;
+  const std::uint64_t n = n_fft;
+  const std::uint64_t bins = (n / 2) + 1;
+  const std::uint64_t pad = n / 2;
   const std::uint64_t full = (std::uint64_t{hop} * (frames - 1)) + n;
   if (full <= 2 * pad) return std::unexpected("an iSTFT whose centre padding crops it whole");
   IstftConstants c;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
-#pragma once
+#ifndef LLMP_EXECUTION_CONFIDENCE_BUDGET_H_
+#define LLMP_EXECUTION_CONFIDENCE_BUDGET_H_
 
 #include <cmath>
 #include <cstddef>
@@ -76,7 +77,11 @@ struct DraftCalibrationRecord {
   std::uint64_t position = 0;    // the slot's committed positions before the verify
   std::uint32_t accepted = 0;    // judged rows the target kept, a prefix
   bool sampled = false;          // the request samples (else greedy agreement)
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializer stays: removing it broke -Werror=missing-field-initializers
+  // in includers.
   std::span<const float> confidences{};  // one per judged draft row, in order
+  // NOLINTEND(readability-redundant-member-init)
   // The judged draft rows: the confidences' count, or a drafter without a
   // confidence head's (an MTP drafter's: no confidences, the acceptance alone).
   std::uint32_t judged = 0;
@@ -95,6 +100,8 @@ class DraftCalibrationLog {
       const std::filesystem::path& path);
   DraftCalibrationLog(const DraftCalibrationLog&) = delete;
   DraftCalibrationLog& operator=(const DraftCalibrationLog&) = delete;
+  DraftCalibrationLog(DraftCalibrationLog&&) = delete;
+  DraftCalibrationLog& operator=(DraftCalibrationLog&&) = delete;
   ~DraftCalibrationLog();
   // Appends and flushes one record; false once a write failed (later
   // records are dropped, never partially written).
@@ -109,3 +116,5 @@ class DraftCalibrationLog {
 };
 
 }  // namespace llmp::execution
+
+#endif  // LLMP_EXECUTION_CONFIDENCE_BUDGET_H_

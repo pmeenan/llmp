@@ -218,7 +218,7 @@ std::expected<void, VerifyError> IndexSrc(const Ctx& c, std::size_t i, bool i64 
   }
   const Encoding e = t->format.encoding;
   if (t->format.layout != format::Layout::kDense ||
-      !(e == Encoding::kI32 || (i64 && e == Encoding::kI64))) {
+      (e != Encoding::kI32 && (!i64 || e != Encoding::kI64))) {
     return Fail(GraphError::kFormat, c,
                 std::format("source {} must be I32{}", i, i64 ? " or I64" : ""));
   }
@@ -1391,7 +1391,9 @@ Out InferConv1d(const Ctx& c) {
   if (p.stride == 0 || p.dilation == 0 || p.groups == 0) {
     return Fail(GraphError::kParams, c, "stride, dilation and groups at least one");
   }
-  const std::uint64_t k = w.ne(0), ic = x.ne(1), oc = w.ne(2);
+  const std::uint64_t k = w.ne(0);
+  const std::uint64_t ic = x.ne(1);
+  const std::uint64_t oc = w.ne(2);
   LLMP_TRY(Want(
       w.ne(3) == 1 && x.ne(3) == 1 && k > 0 && ic % p.groups == 0 && oc % p.groups == 0 &&
           w.ne(1) * p.groups == ic,
@@ -1417,7 +1419,9 @@ Out InferConvTranspose1d(const Ctx& c) {
   if (p.output_padding >= std::max(p.stride, p.dilation)) {
     return Fail(GraphError::kParams, c, "output padding below the stride or the dilation");
   }
-  const std::uint64_t k = w.ne(0), ic = x.ne(1), oc = w.ne(1) * p.groups;
+  const std::uint64_t k = w.ne(0);
+  const std::uint64_t ic = x.ne(1);
+  const std::uint64_t oc = w.ne(1) * p.groups;
   LLMP_TRY(Want(
       w.ne(3) == 1 && x.ne(3) == 1 && k > 0 && x.ne(0) > 0 && w.ne(2) == ic && ic % p.groups == 0,
       c,
@@ -1511,13 +1515,12 @@ Out InferHcMix(const Ctx& c) {
   const TensorDesc& base = *c.src(2);
   const std::uint64_t m = mixes.ne(0);
   const std::uint64_t t = mixes.ne(1);
-  const std::uint64_t off = p.mix == HcMixKind::kSinkhorn
-                                ? (p.mix_offset != 0 ? p.mix_offset : (m == hc * hc ? 0 : 2 * hc))
-                                : p.mix_offset;
-  const std::uint64_t sc_idx =
-      p.mix == HcMixKind::kSinkhorn
-          ? (p.scale_index != 0 ? p.scale_index : (scale.ne(0) == 1 ? 0 : 2))
-          : p.scale_index;
+  std::uint64_t off = p.mix_offset;
+  std::uint64_t sc_idx = p.scale_index;
+  if (p.mix == HcMixKind::kSinkhorn) {
+    if (off == 0) off = (m == hc * hc) ? 0 : 2 * hc;
+    if (sc_idx == 0) sc_idx = (scale.ne(0) == 1) ? 0 : 2;
+  }
   const std::uint64_t need_m = off + (p.mix == HcMixKind::kSinkhorn ? hc * hc : 2 * hc);
   const std::uint64_t need_sc = sc_idx + (p.mix == HcMixKind::kSinkhorn ? 1 : 2);
   LLMP_TRY(Want(mixes.shape().ne == S(m, t).ne && m >= need_m &&
@@ -1556,7 +1559,8 @@ Out InferSample(const Ctx& c) {
     return One(Fresh(S(kSampleRecordWords, logits.ne(1)), Encoding::kI32), false);
   }
   if (static_cast<std::uint8_t>(p.kind) > 1 || !Finite(p.temperature) || p.temperature < 0.0f ||
-      !(p.top_p > 0.0f && p.top_p <= 1.0f) || !(p.min_p >= 0.0f && p.min_p <= 1.0f)) {
+      !Finite(p.top_p) || p.top_p <= 0.0f || p.top_p > 1.0f || !Finite(p.min_p) ||
+      p.min_p < 0.0f || p.min_p > 1.0f) {
     return Fail(GraphError::kParams, c, "sampling parameters out of range");
   }
   if ((p.kind == SampleKind::kSeeded) != (keys != nullptr)) {
@@ -1641,7 +1645,7 @@ static_assert(offsetof(RopeSectionsParams, sections) == 9 &&
 
 // Parameter layout checks run before any decomposition reads boolean fields.
 using Checked = std::expected<void, VerifyError>;
-Checked ValidateNone(const Ctx&) { return {}; }
+Checked ValidateNone(const Ctx& /*c*/) { return {}; }
 Checked ValidateRope(const Ctx& c) { return CheckRope(c, c.params<RopeParams>(), 0); }
 Checked ValidateNormRope(const Ctx& c) { return CheckRope(c, c.params<NormRopeParams>().rope, 4); }
 Checked ValidatePoolRope(const Ctx& c) { return CheckRope(c, c.params<BlockPoolParams>().rope, 8); }
@@ -1819,6 +1823,12 @@ struct FusedQuery {
   bool operator==(const FusedQuery&) const = default;
 };
 
+using FusedResult = std::expected<Inferred, VerifyError>;
+
+}  // namespace detail
+
+namespace {
+
 struct FusedQueryHash {
   static void Mix(std::uint64_t& h, std::uint64_t v) {
     for (std::size_t i = 0; i < 8; ++i) {
@@ -1832,7 +1842,7 @@ struct FusedQueryHash {
     Mix(h, f.stacked);
     for (const std::uint64_t n : f.shape.ne) Mix(h, n);
   }
-  std::size_t operator()(const FusedQuery& q) const noexcept {
+  std::size_t operator()(const detail::FusedQuery& q) const noexcept {
     std::uint64_t h = 0xcbf29ce484222325ULL;
     Mix(h, static_cast<std::uint64_t>(q.key.op));
     Mix(h, static_cast<std::uint64_t>(q.key.fused));
@@ -1852,12 +1862,6 @@ struct FusedQueryHash {
   }
 };
 
-using FusedResult = std::expected<Inferred, VerifyError>;
-
-}  // namespace detail
-
-namespace {
-
 // The decomposition's outputs over the query's stand-ins; an output that
 // aliases a source is left for the node's own source (InferFused).
 detail::FusedResult DecomposedOutputs(const detail::FusedQuery& q) {
@@ -1873,8 +1877,8 @@ detail::FusedResult DecomposedOutputs(const detail::FusedQuery& q) {
     }
   }
   const Outputs outs = Decompose(b, q.key, q.params, std::span(ins).first(q.count), {});
-  if (!b.ok()) {
-    VerifyError e = *b.error();
+  if (const auto& err = b.error()) {
+    VerifyError e = *err;
     e.detail = std::format("{} (in its decomposition)", e.detail);
     return std::unexpected(e);
   }
@@ -1926,7 +1930,7 @@ void InferenceCache::Reset() {
     generation_ = 1;
   }
   while (oldest_) EraseOldest(false);
-  const auto bucket_bytes = buckets_ ? (bucket_count_ * sizeof(Entry*) + kAllocation) : 0;
+  const auto bucket_bytes = buckets_ ? ((bucket_count_ * sizeof(Entry*)) + kAllocation) : 0;
   stats_.bytes = ControlBytes() + bucket_bytes;
   stats_.entries = 0;
   stats_.hits = 0;
@@ -1950,7 +1954,7 @@ void InferenceCache::SetBudget(std::uint64_t limit) {
 }
 
 std::expected<Inferred, VerifyError> InferenceCache::Infer(const detail::FusedQuery& query) {
-  const auto hash = detail::FusedQueryHash{}(query);
+  const auto hash = FusedQueryHash{}(query);
   if (Entry* entry = Find(query, hash)) {
     Touch(*entry);
     ++stats_.hits;
@@ -2028,10 +2032,11 @@ void InferenceCache::EraseOldest(bool eviction) {
 
 void InferenceCache::Rehash(std::size_t count) {
   if (count > (UINT64_MAX - kAllocation) / sizeof(Entry*)) return;
-  const auto bytes = count * sizeof(Entry*) + kAllocation;
+  const auto bytes = (count * sizeof(Entry*)) + kAllocation;
   if (stats_.bytes >= limit_ || bytes > limit_ - stats_.bytes ||
       EntryBytes() > limit_ - stats_.bytes - bytes)
     return;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): std::nothrow allocation for OOM-safe cache growth
   std::unique_ptr<Entry*[]> next(new (std::nothrow) Entry* [count] {});
   if (!next) return;
   AddBytes(bytes);
@@ -2041,7 +2046,7 @@ void InferenceCache::Rehash(std::size_t count) {
     bucket = entry;
   }
   buckets_.swap(next);
-  if (next) stats_.bytes -= bucket_count_ * sizeof(Entry*) + kAllocation;
+  if (next) stats_.bytes -= (bucket_count_ * sizeof(Entry*)) + kAllocation;
   bucket_count_ = count;
 }
 
@@ -2106,7 +2111,7 @@ std::optional<std::uint64_t> InferenceScope::WorkingSetBytes(std::uint64_t compo
   if (components == 0) return std::uint64_t{0};
   // One fixed-size result per component plus old/new bucket growth overlap.
   // Several components often share one query; misses never affect correctness.
-  const auto unit = InferenceCache::EntryBytes() + 3 * sizeof(void*);
+  const auto unit = InferenceCache::EntryBytes() + (3 * sizeof(void*));
   std::uint64_t bytes = 0;
   if (__builtin_mul_overflow(components, std::uint64_t{unit}, &bytes) ||
       __builtin_add_overflow(bytes, MinimumBytes(), &bytes))
@@ -2180,13 +2185,10 @@ constexpr auto kFusedInference = std::to_array<InferenceDispatch>({
 #undef LLMP_DISPATCH
 static_assert(kPrimitiveInference.size() == kOpCount);
 static_assert(kFusedInference.size() == kFusedKindCount);
-static_assert([] {
-  for (const auto& entry : kPrimitiveInference)
-    if (!entry.infer || !entry.validate) return false;
-  for (const auto& entry : kFusedInference)
-    if (!entry.infer || !entry.validate) return false;
-  return true;
-}());
+static_assert(std::ranges::all_of(kPrimitiveInference,
+                                  [](const auto& entry) { return entry.infer && entry.validate; }));
+static_assert(std::ranges::all_of(kFusedInference,
+                                  [](const auto& entry) { return entry.infer && entry.validate; }));
 
 }  // namespace
 

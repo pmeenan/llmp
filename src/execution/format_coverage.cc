@@ -224,11 +224,20 @@ void QueryStateRow(const Registry& registry, std::uint32_t arch, std::uint32_t f
 
 std::vector<FormatCoverageRow> FormatCoverage(const Registry& registry, std::uint32_t arch,
                                               std::uint32_t features) {
-  const auto shape2d = *format::ShapeOf(std::array<std::uint64_t, 2>{256, 256});
-  const auto block_layout = *format::LayoutByName("ggml_blocks");
-  const auto nvfp4_block_layout = *format::LayoutByName("ggml_nvfp4_blocks");
-  const auto trellis_enc = *format::EncodingByName("exl3_trellis");
-  const auto trellis_layout = *format::LayoutByName("exl3_tiles");
+  const auto shape2d_opt = format::ShapeOf(std::array<std::uint64_t, 2>{256, 256});
+  const auto block_layout_opt = format::LayoutByName("ggml_blocks");
+  const auto nvfp4_block_layout_opt = format::LayoutByName("ggml_nvfp4_blocks");
+  const auto trellis_enc_opt = format::EncodingByName("exl3_trellis");
+  const auto trellis_layout_opt = format::LayoutByName("exl3_tiles");
+  if (!shape2d_opt || !block_layout_opt || !nvfp4_block_layout_opt || !trellis_enc_opt ||
+      !trellis_layout_opt) {
+    return {};
+  }
+  const auto shape2d = *shape2d_opt;
+  const auto block_layout = *block_layout_opt;
+  const auto nvfp4_block_layout = *nvfp4_block_layout_opt;
+  const auto trellis_enc = *trellis_enc_opt;
+  const auto trellis_layout = *trellis_layout_opt;
 
   std::vector<FormatCoverageRow> rows;
   rows.reserve(89);
@@ -334,7 +343,9 @@ std::vector<FormatCoverageRow> FormatCoverage(const Registry& registry, std::uin
   }
 
   // 9. 6 KV state encodings
-  const auto state_shape = *format::ShapeOf(std::array<std::uint64_t, 2>{128, 128});
+  const auto state_shape_opt = format::ShapeOf(std::array<std::uint64_t, 2>{128, 128});
+  if (!state_shape_opt) return rows;
+  const auto state_shape = *state_shape_opt;
   const std::array state_formats = {
       TensorFormat{.encoding = Encoding::kF32, .layout = Layout::kDense, .shape = state_shape},
       TensorFormat{.encoding = Encoding::kF16, .layout = Layout::kDense, .shape = state_shape},
@@ -366,11 +377,12 @@ std::string FormatCoverageText(const Registry& registry, std::uint32_t arch,
 
     const std::string lay_str = std::string(format::Info(r.format.layout).name);
     std::string details = "-";
+    const auto trellis_enc = format::EncodingByName("exl3_trellis");
     if (r.format.encoding == Encoding::kAffine) {
       details =
           std::format("bits={} grp={} scale={} zp={}", r.format.params.bits, r.format.params.group,
                       static_cast<int>(r.format.params.scale), r.format.params.zero_point);
-    } else if (r.format.encoding == *format::EncodingByName("exl3_trellis")) {
+    } else if (trellis_enc && r.format.encoding == *trellis_enc) {
       details = std::format("bits={}{} cb={}", r.format.params.k_bits,
                             r.format.params.half_bit ? ".5" : "",
                             static_cast<int>(r.format.params.codebook));

@@ -35,7 +35,7 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
       const auto candidate =
           history.subspan(static_cast<std::size_t>(j - static_cast<std::ptrdiff_t>(n) + 1), n);
       if (std::equal(suffix.begin(), suffix.end(), candidate.begin())) {
-        const std::size_t match_end = static_cast<std::size_t>(j);
+        const auto match_end = static_cast<std::size_t>(j);
         const std::size_t available = total - (match_end + 1);
         std::size_t count = std::min(max_drafts, available);
         if (count == 0) {

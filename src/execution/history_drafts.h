@@ -59,6 +59,7 @@ class HistoryIndex {
   HistoryIndex& operator=(const HistoryIndex&) = delete;
   HistoryIndex(HistoryIndex&&) noexcept = default;
   HistoryIndex& operator=(HistoryIndex&&) noexcept = default;
+  ~HistoryIndex() = default;
 
   // The bytes the index holds once synced to `tokens` tokens.
   static std::uint64_t BytesFor(std::size_t tokens);

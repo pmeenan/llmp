@@ -128,12 +128,9 @@ bool RowAddressable(const format::TensorFormat& format) {
   if (!parts || format.shape.rank == 0 || format.shape.rank > 2 || format.shape.ne[2] != 1 ||
       format.shape.ne[3] != 1)
     return false;
-  for (const auto& part : parts->parts()) {
-    if (part.role != format::PartRole::kTensorScale && !format::RowBytes(format, part.role)) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(parts->parts(), [&](const auto& part) {
+    return part.role == format::PartRole::kTensorScale || format::RowBytes(format, part.role);
+  });
 }
 
 bool SameViewSource(const TensorDesc& was, const TensorDesc& now) {
@@ -347,7 +344,7 @@ base::Sha256Digest Graph::ComputeDigest() const {
   h.Bytes(std::as_bytes(std::span(std::string_view("llmp.ir.graph.v4"))));
   h.U32(kOpSetVersion);
 
-  const std::size_t leaf_count = static_cast<std::size_t>(
+  const auto leaf_count = static_cast<std::size_t>(
       std::ranges::count_if(nodes_, [](const Node& node) { return IsLeaf(node.key.op); }));
 
   // Inputs are named by their position among the inputs.

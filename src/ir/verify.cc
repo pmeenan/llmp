@@ -132,7 +132,7 @@ std::expected<void, VerifyError> Check(const Graph& graph, bool infer) {
         return Err(GraphError::kArity, n,
                    std::format("{} makes {} outputs, not {}", op(), made_here->nout, node.nout));
       }
-      inferred = std::move(*made_here);
+      inferred = *made_here;
     }
     std::uint8_t owner = kJoinedSegment;
     for (std::size_t i = 0; i < node.nout; ++i) {

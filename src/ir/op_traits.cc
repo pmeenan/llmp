@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <span>
 #include <tuple>
+#include <utility>
 
 #include "ir/graph.h"
 
@@ -64,7 +65,7 @@ constexpr bool WritesInRange(std::span<const OpTraits> rows) {
         t.written_sources >= (std::uint32_t{1} << t.max_sources))
       return false;
     for (const std::int8_t alias : t.aliased_outputs)
-      if (alias < -1 || alias >= static_cast<int>(t.max_sources)) return false;
+      if (alias < -1 || std::cmp_greater_equal(alias, t.max_sources)) return false;
   }
   return true;
 }

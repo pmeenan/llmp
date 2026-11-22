@@ -99,7 +99,7 @@ std::span<const float> VocabularyRow(std::span<const float> logits, std::size_t 
 }
 
 bool InVocabulary(std::int32_t token, std::size_t vocabulary) {
-  return token >= 0 && (vocabulary == 0 || static_cast<std::size_t>(token) < vocabulary);
+  return token >= 0 && (vocabulary == 0 || std::cmp_less(token, vocabulary));
 }
 
 std::expected<std::int32_t, SamplingError> Greedy(std::span<const float> logits) {
@@ -379,7 +379,7 @@ void Ranked(std::span<const float> logits, std::size_t count, std::vector<Sampli
   out.clear();
   if (count == 0) return;
   TopK(logits, count, out);
-  std::sort(out.begin(), out.end(), Before);
+  std::ranges::sort(out, Before);
 }
 
 std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
@@ -749,13 +749,13 @@ double KolmogorovSmirnovUniform(std::span<const double> pit_values) {
   }
   std::vector<double> sorted(pit_values.begin(), pit_values.end());
   std::ranges::sort(sorted);
-  const double n = static_cast<double>(sorted.size());
+  const auto n = static_cast<double>(sorted.size());
   double d_max = 0.0;
   for (std::size_t i = 0; i < sorted.size(); ++i) {
     const double f_upper = static_cast<double>(i + 1) / n;
     const double f_lower = static_cast<double>(i) / n;
     const double y = sorted[i];
-    d_max = std::max(d_max, std::max(f_upper - y, y - f_lower));
+    d_max = std::max({d_max, f_upper - y, y - f_lower});
   }
   return d_max;
 }

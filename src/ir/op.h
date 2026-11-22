@@ -314,13 +314,13 @@ inline constexpr std::uint64_t kI16PreparedBlockBytes = 72;
 // a multiple of the group (or the size would overflow).
 inline constexpr std::uint64_t kFp8PreparedGroup = 128;
 constexpr std::uint64_t Fp8PreparedScalesOffset(std::uint64_t k, std::uint64_t rows) {
-  return (rows * k + 255) / 256 * 256;
+  return ((rows * k) + 255) / 256 * 256;
 }
 constexpr std::uint64_t Fp8PreparedBytes(std::uint64_t k, std::uint64_t rows) {
   if (k == 0 || rows == 0 || k % kFp8PreparedGroup != 0 || k >= (1ULL << 30) ||
       rows >= (1ULL << 31))
     return 0;
-  return Fp8PreparedScalesOffset(k, rows) + (k / kFp8PreparedGroup) * rows * 4;
+  return Fp8PreparedScalesOffset(k, rows) + ((k / kFp8PreparedGroup) * rows * 4);
 }
 // Declared-W4A4 NVFP4 prepared rows (kPrepareFp4Rows; schema in
 // op_traits.inc): the rows' E2M1 codes, rows · K / 2 bytes; from the next
@@ -333,16 +333,18 @@ constexpr std::uint64_t Fp4PreparedPaddedRows(std::uint64_t rows) {
   return (rows + 127) / 128 * 128;
 }
 constexpr std::uint64_t Fp4PreparedScalesOffset(std::uint64_t k, std::uint64_t rows) {
-  return (rows * (k / 2) + 255) / 256 * 256;
+  return ((rows * (k / 2)) + 255) / 256 * 256;
 }
 constexpr std::uint64_t Fp4PreparedRowScalesOffset(std::uint64_t k, std::uint64_t rows) {
-  return Fp4PreparedScalesOffset(k, rows) + (Fp4PreparedPaddedRows(rows) * (k / 16) + 255) / 256 * 256;
+  return Fp4PreparedScalesOffset(k, rows) +
+         (((Fp4PreparedPaddedRows(rows) * (k / 16)) + 255) / 256 * 256);
 }
 constexpr std::uint64_t Fp4PreparedBytes(std::uint64_t k, std::uint64_t rows) {
   if (k == 0 || rows == 0 || k % kFp4PreparedKMultiple != 0 || k > (1ULL << 20) ||
       rows >= (1ULL << 31))
     return 0;
-  return Fp4PreparedRowScalesOffset(k, rows) + (Fp4PreparedPaddedRows(rows) * 4 + 255) / 256 * 256;
+  return Fp4PreparedRowScalesOffset(k, rows) +
+         (((Fp4PreparedPaddedRows(rows) * 4) + 255) / 256 * 256);
 }
 
 enum class Op : std::uint16_t {
@@ -366,20 +368,24 @@ enum class FusedKind : std::uint16_t {
 // outside the step (an input or plan constant, a weight, a state).
 constexpr bool IsLeaf(Op op) { return op == Op::kInput || op == Op::kWeight || op == Op::kState; }
 // Counts are generated too: no separate enum or last-kind edit for a new op.
-inline constexpr std::size_t kOpCount = 0
-#define LLMP_PRIMITIVE(...) +1
+inline constexpr std::size_t kOpCount = [] {
+  std::size_t n = 0;
+#define LLMP_PRIMITIVE(...) ++n;
 #define LLMP_FUSED(...)
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED
-    ;
-inline constexpr std::size_t kFusedKindCount = 0
+  return n;
+}();
+inline constexpr std::size_t kFusedKindCount = [] {
+  std::size_t n = 0;
 #define LLMP_PRIMITIVE(...)
-#define LLMP_FUSED(...) +1
+#define LLMP_FUSED(...) ++n;
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED
-    ;
+  return n;
+}();
 inline constexpr FusedKind kLastFusedKind = static_cast<FusedKind>(kFusedKindCount - 1);
 
 struct OpKey {
@@ -967,9 +973,10 @@ static_assert(sizeof(PoolParams) == 4 + 4);
 static_assert(sizeof(SampleParams) == 4 + (4 * 4));
 static_assert(sizeof(CollectiveParams) == (2 * 4) + 4);
 static_assert(sizeof(NormRopeParams) == 4 + sizeof(RopeParams));
-static_assert(sizeof(OwnerAttnParams) == sizeof(AttnParams) + (3 * 4));
+static_assert(sizeof(OwnerAttnParams) == sizeof(AttnParams) + (std::size_t{3} * 4));
 static_assert(sizeof(InputParams) == 4);
-static_assert(sizeof(Conv1dParams) == 4 * 4 && sizeof(ConvTranspose1dParams) == 5 * 4);
+static_assert(sizeof(Conv1dParams) == std::size_t{4} * 4 &&
+              sizeof(ConvTranspose1dParams) == std::size_t{5} * 4);
 static_assert(sizeof(PadParams) == 4 + 4 + (8 * 4) && sizeof(LstmParams) == 4 + 4);
 
 }  // namespace llmp::ir

@@ -97,7 +97,7 @@ class AcceptanceProfile {
     }
     // Depth d (1-indexed) is reached iff depths 1..d-1 were accepted,
     // so d <= accepted + 1.
-    const std::size_t max_reached = std::min(proposed, std::min(accepted + 1, kMaxDepth));
+    const std::size_t max_reached = std::min({proposed, accepted + 1, kMaxDepth});
     for (std::size_t d = 1; d <= max_reached; ++d) {
       const double outcome = (d <= accepted) ? 1.0 : 0.0;
       auto& seen = seen_[s][d - 1];

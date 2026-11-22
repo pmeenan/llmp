@@ -94,7 +94,10 @@ enum class Expansion : std::uint8_t {
   kDenseF32Accumulation,
 };
 
-// The formats one operand may have (an empty list: any).
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke
+// -Werror,-Wmissing-designated-field-initializers in includers. The formats one operand may have
+// (an empty list: any).
 struct OperandRule {
   std::uint8_t operand = 0;  // its position among the node's sources
   std::span<const format::Encoding> encodings{};
@@ -130,6 +133,8 @@ struct ShapeRule {
 struct CapabilityQuery;
 
 // Its text and lists point into the declaring module's static tables.
+// Designated initializers across src/ and tests/ rely on the declaration order.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 struct Capability {
   ir::OpKey op{};
   std::span<const OperandRule> operands{};
@@ -358,7 +363,8 @@ struct CapabilityQuery {
   // the planner. Never inferred from operand shapes or adjacent numbers.
   bool state_span = false;
   // Actual immutable provider facts qualify the checked-in measurement table.
-  std::string_view device_class{}, device_model{};
+  std::string_view device_class{};
+  std::string_view device_model{};
   std::uint32_t multiprocessors = 0;
   bool automatic_fusion = false;
   std::span<const std::string> preferred{};
@@ -389,6 +395,7 @@ struct Implementation {
   // then, all but the predicate, which the variant names).
   std::optional<Capability> capability{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // SHA-256 over every field, each length-prefixed.
 base::Sha256Digest IdentityOf(const Implementation& implementation);

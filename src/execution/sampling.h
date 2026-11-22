@@ -165,7 +165,7 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
 std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
     const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
-    std::vector<SamplingCandidate>& draft_scratch);
+    std::vector<SamplingCandidate>& q_scratch);
 
 // One row's choice as the device sampler (IR kSample, SampleKind::kRows;
 // GGML's llmp.sample) takes and gives it: a fixed record a row, so a step

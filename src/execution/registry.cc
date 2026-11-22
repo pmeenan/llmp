@@ -221,6 +221,7 @@ bool Computes(const Capability& c, const CapabilityQuery& q) {
 
 // Explicit exact-shape or all-positive-rows algorithm qualification.
 bool Tuned(const Implementation& implementation, const CapabilityQuery& q) {
+  if (!implementation.capability) return false;
   return !implementation.capability->needs_tuning ||
          std::ranges::any_of(q.tuned, [&](const TunedShape& t) {
            return t.implementation == implementation.name &&
@@ -327,7 +328,7 @@ std::expected<Registry, PlanRejection> Registry::Create(std::vector<Implementati
       return Rejected(PlanError::kInvalid, 0,
                       std::format("{} declares kernel version 0", implementations[i].name));
     }
-    if (implementations[i].capability && !ValidCapability(*implementations[i].capability)) {
+    if (const auto& cap = implementations[i].capability; cap && !ValidCapability(*cap)) {
       return Rejected(PlanError::kInvalid, 0,
                       std::format("{} declares a malformed capability", implementations[i].name));
     }
@@ -569,16 +570,23 @@ RankedCandidate RankCandidate(const Registry& registry, const CapabilityQuery& q
   });
   const auto device_rank =
       DeviceRank(query, implementation.name, registry.ranks().records, implementation.version);
+  std::uint64_t measured_rank = ~std::uint64_t{0};
+  if (rank != query.measured.end()) {
+    measured_rank = std::uint64_t{rank->rank};
+  } else if (device_rank) {
+    measured_rank = (std::uint64_t{1} << 32U) + *device_rank;
+  }
+  const auto& cap = implementation.capability;
+  Rung rung = Rung::kNative;
+  std::uint16_t priority = 0;
+  if (cap) {
+    rung = cap->rung_for ? cap->rung_for(query) : cap->rung;
+    priority = cap->priority_for ? cap->priority_for(query) : cap->priority;
+  }
   return {.index = index,
-          .rung = static_cast<std::uint8_t>(implementation.capability->rung_for
-                                                ? implementation.capability->rung_for(query)
-                                                : implementation.capability->rung),
-          .measured = rank != query.measured.end() ? std::uint64_t{rank->rank}
-                      : device_rank                ? (std::uint64_t{1} << 32U) + *device_rank
-                                                   : ~std::uint64_t{0},
-          .priority = implementation.capability->priority_for
-                          ? implementation.capability->priority_for(query)
-                          : implementation.capability->priority,
+          .rung = static_cast<std::uint8_t>(rung),
+          .measured = measured_rank,
+          .priority = priority,
           .preferred = std::ranges::contains(query.preferred, implementation.name),
           .name = implementation.name};
 }
@@ -646,12 +654,11 @@ bool IsCandidate(const Registry& registry, const CapabilityQuery& query, std::si
 }
 
 bool HasCandidate(const Registry& registry, const CapabilityQuery& query) {
-  for (const std::size_t i : registry.Capable(query.op)) {
+  return std::ranges::any_of(registry.Capable(query.op), [&](std::size_t i) {
     const Implementation& implementation = registry.at(i);
     const auto fusion = FusionPreferenceFor(registry, query, implementation.name);
-    if (EligibleCandidate(registry, query, implementation, fusion)) return true;
-  }
-  return false;
+    return EligibleCandidate(registry, query, implementation, fusion);
+  });
 }
 
 }  // namespace llmp::execution

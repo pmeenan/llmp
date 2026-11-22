@@ -125,7 +125,11 @@ struct TensorDesc {
   // The root whose bytes this tensor views, and where; none for a root.
   TensorId view_of{};
   std::uint64_t view_offset = 0;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializer stays: removing it broke -Werror=missing-field-initializers
+  // in includers.
   Binding binding{};
+  // NOLINTEND(readability-redundant-member-init)
   // The owner segment whose rows it holds, or kJoinedSegment.
   std::uint8_t segment = kJoinedSegment;
   std::uint32_t name = kNoName;  // Graph::name()

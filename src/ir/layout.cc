@@ -158,11 +158,11 @@ class Sinker {
     Axes from{};                 // kAxes: axis d reads the child's axis from[d] (wide axes)
   };
   struct Val {
-    TensorId mapped{};                     // the original's layout, made
-    std::optional<Strided> lazy{};         // or as a view of a storage
-    std::optional<Joined> joined{};        // or as the pieces of a concatenation
-    std::optional<std::uint32_t> cheap{};  // or made where read (cheap_)
-    TensorId packed{};                     // a packed copy of the logical value, made
+    TensorId mapped{};                   // the original's layout, made
+    std::optional<Strided> lazy;         // or as a view of a storage
+    std::optional<Joined> joined;        // or as the pieces of a concatenation
+    std::optional<std::uint32_t> cheap;  // or made where read (cheap_)
+    TensorId packed{};                   // a packed copy of the logical value, made
   };
   std::optional<std::uint32_t> CheapOf(const ir::Node& n);
   TensorId EmitCheap(std::uint32_t i, const Axes& order);
@@ -184,7 +184,7 @@ class Sinker {
   std::uint64_t StorageCount(TensorId storage) const {
     return ir::Elements(b_.tensor(storage).shape());
   }
-  bool Dense(const ir::TensorDesc& t) const {
+  static bool Dense(const ir::TensorDesc& t) {
     return ir::UnitElements(t.format) == 1 && ir::UnitBytes(t.format) != 0 &&
            t.format.layout == format::Layout::kDense;
   }
@@ -197,8 +197,8 @@ class Sinker {
                                              bool packed);
   std::optional<TensorId> MakeStrided(const Strided& v, const ir::TensorDesc& like, bool packed);
   static std::optional<Strided> Reshaped(const Strided& v, const Ne& to);
-  std::optional<Strided> Viewed(const Strided& v, const ir::TensorDesc& src,
-                                const ir::TensorDesc& out) const;
+  static std::optional<Strided> Viewed(const Strided& v, const ir::TensorDesc& src,
+                                       const ir::TensorDesc& out);
   void Context(const ir::Node& n);
   bool Copy(const ir::Node& n);
   bool Elementwise(const ir::Node& n);
@@ -261,7 +261,8 @@ void Sinker::Prefer() {
       case Op::kCont: {
         if (!wanted) break;
         const Ne from = NeOf(g_.tensor(n.src[0]));
-        std::vector<std::uint8_t> wide_out, wide_in;
+        std::vector<std::uint8_t> wide_out;
+        std::vector<std::uint8_t> wide_in;
         for (std::uint8_t d = 0; d < 4; ++d) {
           if (one[d] != 1) wide_out.push_back(d);
           if (from[d] != 1) wide_in.push_back(d);
@@ -475,17 +476,21 @@ std::optional<TensorId> Sinker::Materialize(TensorId t, bool packed) {
 // extents merged or split lie in runs of packed axes).
 std::optional<Strided> Sinker::Reshaped(const Strided& v, const Ne& to) {
   if (Count(v.ne) != Count(to)) return std::nullopt;
-  std::vector<std::uint8_t> from_wide, to_wide;
+  std::vector<std::uint8_t> from_wide;
+  std::vector<std::uint8_t> to_wide;
   for (std::uint8_t d = 0; d < 4; ++d) {
     if (v.ne[d] != 1) from_wide.push_back(d);
     if (to[d] != 1) to_wide.push_back(d);
   }
   Strided out{.storage = v.storage, .ne = to, .st = {}, .offset = v.offset};
-  std::size_t i = 0, j = 0;
+  std::size_t i = 0;
+  std::size_t j = 0;
   while (i < from_wide.size() && j < to_wide.size()) {
     // A run of source axes and of target axes with equal products.
-    std::size_t i1 = i, j1 = j;
-    std::uint64_t pa = v.ne[from_wide[i]], pb = to[to_wide[j]];
+    std::size_t i1 = i;
+    std::size_t j1 = j;
+    std::uint64_t pa = v.ne[from_wide[i]];
+    std::uint64_t pb = to[to_wide[j]];
     while (pa != pb) {
       if (pa < pb) {
         if (++i1 >= from_wide.size()) return std::nullopt;
@@ -496,7 +501,8 @@ std::optional<Strided> Sinker::Reshaped(const Strided& v, const Ne& to) {
       }
     }
     for (std::size_t k = i; k < i1; ++k) {
-      const std::uint8_t a = from_wide[k], c = from_wide[k + 1];
+      const std::uint8_t a = from_wide[k];
+      const std::uint8_t c = from_wide[k + 1];
       if (v.st[c] != v.st[a] * v.ne[a]) return std::nullopt;
     }
     std::uint64_t s = v.st[from_wide[i]];
@@ -566,7 +572,7 @@ Strided Sinker::Apply(const Strided& v, const ViewMap& m, const Ne& at, const ir
 // View `out` of the logical contiguous `src` (held as `v`), as a view of
 // v's storage, where each of its strides steps within one of src's axes.
 std::optional<Strided> Sinker::Viewed(const Strided& v, const ir::TensorDesc& src,
-                                      const ir::TensorDesc& out) const {
+                                      const ir::TensorDesc& out) {
   const auto m = MapView(v.ne, src, out);
   if (!m) return std::nullopt;
   return Apply(v, *m, m->at, out);
@@ -722,7 +728,7 @@ bool Sinker::Elementwise(const ir::Node& n) {
     bool f = false;
     if (s.valid() && vals_.at(s.v).cheap && !vals_.at(s.v).lazy) {
       // Made in whichever order is chosen: no reordering to count.
-      orders.push_back(std::nullopt);
+      orders.emplace_back(std::nullopt);
       full.push_back(false);
       continue;
     }
@@ -848,7 +854,8 @@ std::optional<std::uint32_t> Sinker::CheapOf(const ir::Node& n) {
       break;
     }
     case Op::kConcat: {
-      const auto a = cheap(n.src[0]), b = cheap(n.src[1]);
+      const auto a = cheap(n.src[0]);
+      const auto b = cheap(n.src[1]);
       if (!a || !b) return std::nullopt;
       c.kind = Cheap::Kind::kConcat;
       c.a = *a;
@@ -881,7 +888,8 @@ std::optional<std::uint32_t> Sinker::CheapOf(const ir::Node& n) {
       if (!a) return std::nullopt;
       const Ne from = cheap_.at(*a).ne;
       if (from == ne) return a;  // a Cont of it
-      std::vector<std::uint8_t> wide_from, wide_to;
+      std::vector<std::uint8_t> wide_from;
+      std::vector<std::uint8_t> wide_to;
       for (std::uint8_t d = 0; d < 4; ++d) {
         if (from[d] != 1) wide_from.push_back(d);
         if (ne[d] != 1) wide_to.push_back(d);
@@ -1003,10 +1011,9 @@ TensorId Sinker::EmitCheap(std::uint32_t i, const Axes& order) {
 // Graphs without state or writes in place (the trait table's write set,
 // decompose.h).
 bool Supported(const ir::Graph& g) {
-  for (const ir::Node& n : g.nodes()) {
-    if (n.key == Prim(Op::kState) || ir::WritesInPlace(n)) return false;
-  }
-  return true;
+  return std::ranges::all_of(g.nodes(), [](const ir::Node& n) {
+    return n.key != Prim(Op::kState) && !ir::WritesInPlace(n);
+  });
 }
 
 std::expected<Sunk, ir::VerifyError> Sinker::Run() {
@@ -1081,7 +1088,8 @@ std::expected<Sunk, ir::VerifyError> Sinker::Run() {
             if (const auto& j = vals_.at(n.src[0].v).joined) {
               // Extents of one added or dropped only: the pieces each so.
               const Ne to = NeOf(od);
-              std::vector<std::uint8_t> wide_from, wide_to;
+              std::vector<std::uint8_t> wide_from;
+              std::vector<std::uint8_t> wide_to;
               for (std::uint8_t d = 0; d < 4; ++d) {
                 if (j->ne[d] != 1) wide_from.push_back(d);
                 if (to[d] != 1) wide_to.push_back(d);
@@ -1177,13 +1185,14 @@ std::expected<Sunk, ir::VerifyError> Sinker::Run() {
     (void)before;
   }
   if (failed_ || !b_.ok()) {
-    return std::unexpected(ir::VerifyError{
-        .error = ir::GraphError::kShape,
-        .node = 0,
-        .detail = "layout sinking could not rebuild the graph: " +
-                  (why_.empty()
-                       ? (b_.ok() ? std::string("a value could not be made") : b_.error()->detail)
-                       : why_)});
+    std::string detail = why_;
+    if (detail.empty()) {
+      detail = b_.error() ? b_.error()->detail : std::string("a value could not be made");
+    }
+    return std::unexpected(
+        ir::VerifyError{.error = ir::GraphError::kShape,
+                        .node = 0,
+                        .detail = "layout sinking could not rebuild the graph: " + detail});
   }
   // The step's outputs and kept tensors, packed: the new graph's own, which
   // the map names (a lowering finds its ports through it).
@@ -1226,8 +1235,8 @@ std::expected<Sunk, ir::VerifyError> Unchanged(const ir::Graph& g) {
     for (const TensorId o : n.outputs()) requested.push_back(g.tensor(o));
     const ir::Outputs outs = b.Emit(n.key, n.params, sources, requested,
                                     n.nout > 0 ? g.name(n.out[0]) : std::string_view());
-    if (!b.ok()) {
-      ir::VerifyError e = *b.error();
+    if (const auto& err = b.error()) {
+      ir::VerifyError e = *err;
       e.node = i;
       return std::unexpected(std::move(e));
     }
@@ -1258,7 +1267,8 @@ std::expected<Sunk, ir::VerifyError> SinkLayouts(const ir::Graph& graph) {
   if (!Supported(graph)) return Unchanged(graph);
   // Each reader's wants passed through views only, and through elementwise
   // nodes too: the graph that copies fewer bytes.
-  Sinker views(graph, false), through(graph, true);
+  Sinker views(graph, false);
+  Sinker through(graph, true);
   auto a = views.Run();
   auto b = through.Run();
   if (!a && !b) {
@@ -1267,9 +1277,10 @@ std::expected<Sunk, ir::VerifyError> SinkLayouts(const ir::Graph& graph) {
     if (same) same->declined = std::format("{} (node {})", a.error().detail, a.error().node);
     return same;
   }
-  auto best = !a                                           ? std::move(b)
-              : !b || Copied(a->graph) <= Copied(b->graph) ? std::move(a)
-                                                           : std::move(b);
+  std::expected<Sunk, ir::VerifyError> best = std::move(b);
+  if (a && (!best || Copied(a->graph) <= Copied(best->graph))) {
+    best = std::move(a);
+  }
   // The original where neither copies fewer bytes (its components' own
   // forms are the ones their patterns know: the decoder's channel norms).
   if (Copied(best->graph) >= Copied(graph)) return Unchanged(graph);

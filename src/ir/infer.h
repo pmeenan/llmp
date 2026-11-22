@@ -70,6 +70,7 @@ class InferenceCache {
   std::uint64_t limit_ = 0;
   std::uint32_t generation_ = 1;
   InferenceMemoStats stats_{};
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): std::nothrow allocation in Rehash
   std::unique_ptr<Entry*[]> buckets_;
   std::size_t bucket_count_ = 0;
   Entry* oldest_ = nullptr;
