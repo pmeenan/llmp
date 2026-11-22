@@ -856,6 +856,35 @@ Outputs Lstm(D& d, const LstmParams& p) {
 
 Outputs DecomposeLstm(D& d, const ParamBytes& params) { return Lstm(d, Get<LstmParams>(params)); }
 
+Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
+  if (!d.need(2, 2)) {
+    return {};
+  }
+  const auto p = Get<BlockMixParams>(params);
+  Builder& b = d.b();
+  const TensorId entries = d.s(0);
+  const TensorId queries = d.s(1);
+  const TensorDesc& ed = d.t(entries);
+  const TensorDesc& qd = d.t(queries);
+  const std::uint64_t w = ed.ne(0), n = ed.ne(1), rows = ed.ne(2);
+  const std::uint64_t q = qd.ne(1);
+  if (!d.check(ed.ne(3) == 1 && qd.ne(0) == w && qd.ne(2) == 1 && qd.ne(3) == 1 && w > 0 && n > 0 &&
+                   rows > 0 && q > 0,
+               GraphError::kShape, "block_mix expects entries [W, N, R] and queries [W, Q]")) {
+    return {};
+  }
+  const TensorId u = b.RmsNorm(entries, p.eps);
+  const TensorId flat = b.Reshape(u, S(w, n * rows));
+  const TensorId qf =
+      qd.format.encoding == format::Encoding::kF32 ? queries : b.Convert(queries, format::Encoding::kF32);
+  const TensorId scores =
+      q == 1 ? b.Reshape(b.MatMul(flat, qf), S(n, 1, rows))
+             : b.Cont(b.Permute(b.Reshape(b.MatMul(queries, flat), S(q, n, rows)), {1, 0, 2, 3}));
+  const TensorId probs =
+      b.SoftMax(scores, {}, {}, SoftMaxParams{.scale = 1.0f / std::sqrt(static_cast<float>(w))});
+  return One(b.MatMul(b.Cont(b.Transpose(u)), probs));
+}
+
 Outputs DecomposeSsmScan(D& d, const ParamBytes&) {
   if (!d.need(6, 6)) {
     return {};

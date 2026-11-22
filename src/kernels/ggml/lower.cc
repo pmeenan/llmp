@@ -310,6 +310,7 @@ std::optional<VecQGlu> VecQGluKind(ir::GluKind kind) {
       return VecQGlu::kGeGlu;
     case ir::GluKind::kGeGluErf:
     case ir::GluKind::kSwiGluOai:
+    case ir::GluKind::kSwiGluSoftcap:
       return std::nullopt;
   }
   return std::nullopt;
@@ -320,14 +321,18 @@ std::optional<VecQGlu> VecQGluKind(ir::GluKind kind) {
 std::uint64_t SelectedRoutePlane(const ir::Graph& graph, const ir::Node& node) {
   if (node.key != ir::Primitive(Op::kRoute) || node.nout != 2 || !node.src[0].valid()) return 0;
   const auto p = node.Params<ir::RouteParams>();
+  const bool sigmoid = p.kind == ir::RouteKind::kSigmoidTopK;
   const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
-  if ((!biased && p.kind != ir::RouteKind::kHash) || (p.experts < 1 || p.experts > 256) ||
-      p.used < 1 || p.used > std::min(32U, p.experts) || !std::isfinite(p.scale) ||
-      (biased && p.scale <= 0.0F))
+  if ((!sigmoid && !biased && p.kind != ir::RouteKind::kHash) ||
+      (p.experts < 1 || p.experts > 256) || p.used < 1 || p.used > std::min(32U, p.experts) ||
+      !std::isfinite(p.scale) || ((biased || sigmoid) && p.scale <= 0.0F))
     return 0;
-  if (biased ? (node.nsrc != 2 || !node.src[1].valid())
-             : (node.nsrc != 3 || node.src[1].valid() || !node.src[2].valid()))
+  if (sigmoid) {
+    if (node.nsrc < 1 || node.nsrc > 2 || (node.nsrc == 2 && !node.src[1].valid())) return 0;
+  } else if (biased ? (node.nsrc != 2 || !node.src[1].valid())
+                    : (node.nsrc != 3 || node.src[1].valid() || !node.src[2].valid())) {
     return 0;
+  }
   const auto rows = graph.tensor(node.src[0]).ne(1);
   if (rows < 1 || rows > (biased ? static_cast<std::uint64_t>(kVecQMaxTokens) : 65535U)) return 0;
   const auto packed = [&](TensorId id, Encoding encoding, std::uint64_t width,
@@ -339,11 +344,15 @@ std::uint64_t SelectedRoutePlane(const ir::Graph& graph, const ir::Node& node) {
            t.view_offset == 0 && ir::IsContiguous(t);
   };
   if (!packed(node.src[0], Encoding::kF32, p.experts, rows) ||
-      !packed(node.src[biased ? 1 : 2], biased ? Encoding::kF32 : Encoding::kI32,
-              biased ? p.experts : p.used, biased ? 1U : rows) ||
       !packed(node.out[0], Encoding::kI32, p.used, rows) ||
       !packed(node.out[1], Encoding::kF32, p.used, rows))
     return 0;
+  if (sigmoid) {
+    if (node.nsrc == 2 && !packed(node.src[1], Encoding::kF32, p.experts, 1U)) return 0;
+  } else if (!packed(node.src[biased ? 1 : 2], biased ? Encoding::kF32 : Encoding::kI32,
+                     biased ? p.experts : p.used, biased ? 1U : rows)) {
+    return 0;
+  }
   return static_cast<std::uint64_t>(p.used) * rows * sizeof(float);
 }
 
@@ -1976,6 +1985,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           return ggml_swiglu_clamp(c_, s[0], s[1], p.limit);
         case ir::GluKind::kSwiGluOai:
           return ggml_swiglu_oai(c_, s[0], s[1], ir::kSwiGluOaiAlpha, p.limit);
+        case ir::GluKind::kSwiGluSoftcap:
+          return SwiGluSoftcap(c_, s[0], s[1], p.limit, p.up_limit);
         case ir::GluKind::kGeGluErf:
           return ggml_glu_split(c_, s[0], s[1], GGML_GLU_OP_GEGLU_ERF);
       }
@@ -2278,18 +2289,27 @@ std::expected<void, KernelFailure> Lowering::MakeRoute(NodeId id, const ir::Node
   const std::string_view selected = Selected(id);
   const auto p = n.Params<ir::RouteParams>();
   if (selected == kDsv4RouteName) {
-    if (p.kind != ir::RouteKind::kHash && p.kind != ir::RouteKind::kSqrtSoftplusBias) {
+    if (p.kind != ir::RouteKind::kHash && p.kind != ir::RouteKind::kSqrtSoftplusBias &&
+        p.kind != ir::RouteKind::kSigmoidTopK) {
       return Refused("a selected-ID routing of an unsupported route kind");
     }
     const auto plane = SelectedRoutePlane(p_, n);
     if (plane == 0) return Refused("unsupported selected-ID route layout");
     auto* logits = made_.at(n.src[0].v);
-    const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
-    auto* selected_op = made_.at(n.src[biased ? 1 : 2].v);
-    if (!logits || !selected_op) return Refused("selected-ID route operands were not made");
-    auto* route =
-        biased ? RouteBiasedTopK(c_, logits, selected_op, p.used, p.normalize, p.scale)
-               : RouteSelectedIds(c_, logits, selected_op, p.used, p.normalize, 0x1p-14F, p.scale);
+    if (!logits) return Refused("selected-ID route logits were not made");
+    ggml_tensor* route = nullptr;
+    if (p.kind == ir::RouteKind::kSigmoidTopK) {
+      auto* bias = n.nsrc == 2 && n.src[1].valid() ? made_.at(n.src[1].v) : nullptr;
+      if (n.nsrc == 2 && !bias) return Refused("sigmoid route bias was not made");
+      route = RouteSigmoidTopK(c_, logits, bias, p.used, p.normalize, p.scale);
+    } else {
+      const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
+      auto* selected_op = made_.at(n.src[biased ? 1 : 2].v);
+      if (!selected_op) return Refused("selected-ID route operands were not made");
+      route =
+          biased ? RouteBiasedTopK(c_, logits, selected_op, p.used, p.normalize, p.scale)
+                 : RouteSelectedIds(c_, logits, selected_op, p.used, p.normalize, 0x1p-14F, p.scale);
+    }
     const auto rows = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(1));
     auto* ids = TypedView(c_, route, GGML_TYPE_I32, p.used, rows, 0);
     auto* weights =
@@ -2349,6 +2369,23 @@ std::expected<void, KernelFailure> Lowering::MakeRoute(NodeId id, const ir::Node
 // the slots added in order, as GemmaReductionFusionAt takes. It writes only the sum; the products
 // and partial sums take its place (WrittenBytes holds the products').
 std::expected<void, KernelFailure> Lowering::MakeReduce(NodeId id, const ir::Node& n) {
+  const std::string_view selected = Selected(id);
+  if (selected == kDsv4WeightedReduceName) {
+    if (n.nsrc < 2 || n.nsrc > 3 || n.nout != 1)
+      return Refused("an ordered reduce takes unscaled expert outputs and weights");
+    ggml_tensor* x = made_.at(n.src[0].v);
+    ggml_tensor* w = made_.at(n.src[1].v);
+    if (x == nullptr || w == nullptr) return Refused("a reduce's sources were not made");
+    ggml_tensor* weights = ggml_reshape_3d(c_, w, 1, x->ne[1], x->ne[2]);
+    Node(weights, id);
+    ggml_tensor* out = Dsv4OrderedReduce(c_, x, weights);
+    if (out == nullptr) return Refused("ordered reduce operands do not fit Dsv4WeightedReduce");
+    if (auto m = Matches(p_.tensor(n.out[0]), out, "an ordered reduce"); !m)
+      return std::unexpected(m.error());
+    Node(out, id);
+    made_.at(n.out[0].v) = out;
+    return {};
+  }
   if (n.nsrc != 4 || n.nout != 1) return Refused("a reduce without its slots' scales");
   ggml_tensor* x = made_.at(n.src[0].v);
   ggml_tensor* w = made_.at(n.src[1].v);
@@ -4542,6 +4579,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == "ggml.add_id";
     case FusedKind::kLstm:
       return Selected(id) == kLstmName;
+    case FusedKind::kBlockMix:
+      return Selected(id) == kBlockMixName;
     case FusedKind::kRmsNormMulRope:
       return Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName ||
              Selected(id) == kDsv4QHeadName;
@@ -5812,6 +5851,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kBlockMix: {
+      const auto p = n.Params<ir::BlockMixParams>();
+      ggml_tensor* t = BlockMix(c_, src(0), src(1), p.eps);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "block mix"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kSpatialChannelNorm: {
       const auto p = n.Params<ir::SpatialNormParams>();
       ggml_tensor* t = SpatialChannelNorm(c_, src(0), src(1), p.eps, p.scale, p.silu);
@@ -6442,6 +6489,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kRelativeBias:
             valid = CheckRelativeBias(node);
             break;
+          case LlmpOp::kSwiGluSoftcap:
+            valid = CheckSwiGluSoftcap(node);
+            break;
+          case LlmpOp::kBlockMix:
+            valid = CheckBlockMix(node);
+            break;
           case LlmpOp::kDsv4LidTopK:
             valid = CheckDsv4LidTopK(node);
             break;
@@ -6530,7 +6583,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
-          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kLstm))
+          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kLstm) ||
+          n.key == ir::Fused(FusedKind::kBlockMix))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))
         return planned_implementation(graph, n) == kHcCombineName;
@@ -7371,12 +7425,13 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
   // the sort's bytes, a row of every expert.
   if (made.key == ir::Primitive(Op::kRoute) && made.nout == 2 && made.out[0] == root) {
     if (made.Params<ir::RouteParams>().kind == ir::RouteKind::kHash ||
-        made.Params<ir::RouteParams>().kind == ir::RouteKind::kSqrtSoftplusBias)
+        made.Params<ir::RouteParams>().kind == ir::RouteKind::kSqrtSoftplusBias ||
+        made.Params<ir::RouteParams>().kind == ir::RouteKind::kSigmoidTopK)
       return 2 * SelectedRoutePlane(graph, made);
     return made.Params<ir::RouteParams>().experts * t.ne(1) * sizeof(std::int32_t);
   }
   // The fused scaled reduce's products take its place (MakeReduce).
-  if (made.key == ir::Primitive(Op::kExpertReduce) && made.nsrc >= 1) {
+  if (made.key == ir::Primitive(Op::kExpertReduce) && made.nsrc == 4) {
     const ir::TensorDesc& x = graph.tensor(made.src[0]);
     return x.ne(0) * x.ne(1) * x.ne(2) * sizeof(float);
   }

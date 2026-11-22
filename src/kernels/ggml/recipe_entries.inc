@@ -1205,6 +1205,18 @@ LLMP_GGML_RECIPE(kRelativeBiasName, llmp::ir::Primitive(llmp::ir::Op::kRelativeB
                  1, ([](ConstNodes n) { return CheckRelativeBias(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunRelativeBias(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kSwiGluSoftcapName, llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "fused softcapped SwiGLU: gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * "
+                 "tanh(u / up_cap), strided F32 inputs into packed F32",
+                 1, ([](ConstNodes n) { return CheckSwiGluSoftcap(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSwiGluSoftcap(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kBlockMixName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
+                 "fused block attention-residual mix: one 256-thread block per token row, "
+                 "unweighted RMS norm + query softmax + weighted sum",
+                 1, ([](ConstNodes n) { return CheckBlockMix(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunBlockMix(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.selected_mask", llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "duplicate-safe shared bitset and one writer per output half", 1,
                  ([](ConstNodes n) { return CheckSelectedMask(n[0]); }),

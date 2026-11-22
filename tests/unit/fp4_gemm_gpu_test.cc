@@ -248,6 +248,9 @@ class Fp4GemmTest : public ::testing::Test {
       case ir::GluKind::kSwiGluOai:
         node = ggml_swiglu_oai(c, g, u, ir::kSwiGluOaiAlpha, kLimit), op = &ggml_cuda_op_swiglu_oai;
         break;
+      case ir::GluKind::kSwiGluSoftcap:
+        ADD_FAILURE() << "FP4 GLU test helper does not cover kSwiGluSoftcap";
+        return nullptr;
     }
     auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
     Bound(node, out);

@@ -585,6 +585,11 @@ LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFix
 // layer is two nodes concatenated on axis 0.
 LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kFixed, kWhole, true,
            DecomposeLstm, kDecomposition, 0, -1, -1)
+// (entries [W, N, R], queries [W, Q]): BlockMixParams: each entry's unweighted
+// RMS norm u_i (eps), softmax over i of q · u_i / sqrt(W), and Σ_i p_i u_i:
+// [W, Q, R] F32.
+LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 2, InferFused, ValidateBlockMix,
+           kFixed, kWhole, true, DecomposeBlockMix, kDecomposition, 0, -1, -1)
 
 // Explicit block32 I16 activation representation. Prepare stores one 72-byte,
 // 8-aligned record per block: float d, uint32 zero padding, int32 hi[8], lo[8].

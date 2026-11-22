@@ -151,6 +151,8 @@ enum class LlmpOp : std::uint8_t {
   kSelectedMask,
   kPrefixOverwrite,
   kRelativeBias,
+  kSwiGluSoftcap,
+  kBlockMix,
   kSelect,
   kRoundedIndexScore,
   kSpatialChannelNorm,
@@ -213,6 +215,21 @@ ggml_tensor* RelativeBias(ggml_context* context, ggml_tensor* table, ggml_tensor
                           ggml_tensor* cell_pos);
 std::expected<void, KernelFailure> CheckRelativeBias(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunRelativeBias(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.glu.softcap (ir kGlu kSwiGluSoftcap): gate_cap · tanh(gate / gate_cap)
+// · sigmoid(gate) · up_cap · tanh(up / up_cap), arbitrary F32 strides into
+// packed F32.
+ggml_tensor* SwiGluSoftcap(ggml_context* context, ggml_tensor* gate, ggml_tensor* up,
+                           float gate_cap, float up_cap);
+std::expected<void, KernelFailure> CheckSwiGluSoftcap(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSwiGluSoftcap(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.block.mix (ir kBlockMix): entries F32 [W, N, R], queries F32 [W, Q]
+// into packed F32 [W, Q, R]: unweighted RMS norm (eps) of each entry,
+// softmax over N of q · u / sqrt(W), and Σ_i p_i u_i.
+ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* queries, float eps);
+std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tensor* node);
 
 // Exact standalone IR selection/mask primitives. Inputs may have arbitrary
 // whole-element strides, including repeated views. The mask launch is duplicate
@@ -1462,6 +1479,8 @@ ggml_tensor* RouteSelectedIds(ggml_context* context, ggml_tensor* logits, ggml_t
 // Biased sqrt-softplus top-k with packed IDs/weights planes, at most eight rows.
 ggml_tensor* RouteBiasedTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
                              std::int64_t used, bool norm, float scale);
+ggml_tensor* RouteSigmoidTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
+                              std::int64_t used, bool norm, float scale);
 
 // `logits` F32 [experts, tokens]; `bias` F32 [experts] or null; `table`
 // I32 [used, vocab] and `tokens` I32 [tokens], or both null.

@@ -296,13 +296,10 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
     g = add_bias(g, gate_bias);
     u = add_bias(u, up_bias);
     if (p.gate_softcap > 0.0F) {
-      // The softcapped SwiGLU from primitives (F32 products).
-      const auto softcap = [&](ir::TensorId t, float cap) {
-        return b.Scale(b.Unary(b.Scale(t, 1.0F / cap), ir::UnaryFn::kTanh), cap);
-      };
-      const ir::TensorId gc = b.Cont(g);
-      act = b.Mul(b.Mul(softcap(gc, p.gate_softcap), b.Unary(gc, ir::UnaryFn::kSigmoid)),
-                  softcap(b.Cont(u), p.up_softcap));
+      act = b.Glu(g, u,
+                  {.kind = ir::GluKind::kSwiGluSoftcap,
+                   .limit = p.gate_softcap,
+                   .up_limit = p.up_softcap});
     } else {
       // swiglu_oai is the IR's own GLU kind (ir::GluKind::kSwiGluOai): one
       // fused node, as every GLU here.

@@ -1100,9 +1100,12 @@ Out InferGlu(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   LLMP_TRY(Zero(c, 2, 2));
   const bool clamped = p.kind == GluKind::kSwiGluClamp || p.kind == GluKind::kSwiGluOai;
-  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(GluKind::kSwiGluOai) ||
-      !Finite(p.limit) || clamped != (p.limit > 0.0f)) {
-    return Fail(GraphError::kParams, c, "a known kind; a limit above zero for the clamps only");
+  const bool softcap = p.kind == GluKind::kSwiGluSoftcap;
+  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(GluKind::kSwiGluSoftcap) ||
+      !Finite(p.limit) || !Finite(p.up_limit) || (clamped || softcap) != (p.limit > 0.0f) ||
+      softcap != (p.up_limit > 0.0f) || (!softcap && p.up_limit != 0.0f)) {
+    return Fail(GraphError::kParams, c,
+                "a known kind; positive limit(s) for clamped/softcapped kinds only");
   }
   const TensorDesc& g = *c.src(0);
   if (const TensorDesc* u = c.src(1); u != nullptr) {
@@ -1601,8 +1604,8 @@ Out InferCollectiveCopy(const Ctx& c) {
 static_assert(offsetof(ProductParams, reserved) == 2 && offsetof(HcParams, reserved) == 2);
 static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, reserved) == 2 &&
               offsetof(MoeExpertsParams, glu) == 0 &&
-              offsetof(MoeExpertsParams, scale_input) == 12 &&
-              offsetof(MoeExpertsParams, reserved) == 13);
+              offsetof(MoeExpertsParams, scale_input) == 16 &&
+              offsetof(MoeExpertsParams, reserved) == 17);
 static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, reserved) == 2);
 static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_any) == 18 &&
               offsetof(AttnParams, reserved) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
@@ -1703,14 +1706,15 @@ Checked ValidateFlag1Reserved2(const Ctx& c) {
 // kMoeExperts: its GLU's flag and scale_input, their reserved bytes zero.
 Checked ValidateMoeExperts(const Ctx& c) {
   LLMP_TRY(ValidateFlag1Reserved2(c));
-  LLMP_TRY(Bool(c, 12));
-  return Zero(c, 13, 3);
+  LLMP_TRY(Bool(c, 16));
+  return Zero(c, 17, 3);
 }
-// The other kinds of MoeExpertsParams: no scale_input (bytes 12-15 zero).
+// The other kinds of MoeExpertsParams: no scale_input (bytes 16-19 zero).
 Checked ValidateMoeParams(const Ctx& c) {
   LLMP_TRY(ValidateFlag1Reserved2(c));
-  return Zero(c, 12, 4);
+  return Zero(c, 16, 4);
 }
+Checked ValidateBlockMix(const Ctx& c) { return NormEps(c, c.params<BlockMixParams>().eps); }
 Checked ValidateSpatialNorm(const Ctx& c) {
   LLMP_TRY(Bool(c, 8));
   return Zero(c, 9, 3);

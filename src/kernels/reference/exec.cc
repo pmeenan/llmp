@@ -269,6 +269,11 @@ double Glu(const ir::GluParams& p, double g, double u) {
       const double alpha = static_cast<double>(ir::kSwiGluOaiAlpha);
       return x / (1.0 + std::exp(-alpha * x)) * (std::clamp(u, -lim, lim) + 1.0);
     }
+    case ir::GluKind::kSwiGluSoftcap: {
+      const double cg = static_cast<double>(p.limit);
+      const double cu = static_cast<double>(p.up_limit);
+      return cg * std::tanh(g / cg) / (1.0 + std::exp(-g)) * cu * std::tanh(u / cu);
+    }
   }
   return 0.0;
 }

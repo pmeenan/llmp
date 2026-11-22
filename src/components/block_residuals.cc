@@ -142,29 +142,8 @@ ir::TensorId WriteSlots(ir::Builder& b, ir::TensorId r,
 // The mixes [width, queries, rows] of entries [width, entries, rows] by
 // the queries [width, queries].
 ir::TensorId Mix(ir::Builder& b, ir::TensorId entries, ir::TensorId queries, float eps) {
-  const ir::TensorDesc d = Desc(b, entries);
-  const std::uint64_t w = d.ne(0), n = d.ne(1), rows = d.ne(2);
-  const std::uint64_t q = Desc(b, queries).ne(1);
-  const ir::TensorId u = b.RmsNorm(entries, eps);
-  // scores [queries, entries · rows] -> [entries, queries, rows]. One query
-  // is the entries' product with it ([entries · rows, 1], the same elements
-  // in the same order): a vector product with the query as its vector, not
-  // a one-row matrix over many columns (which the GGML lowering refuses:
-  // upstream's transposed vector product).
-  const ir::TensorId flat = b.Reshape(u, Shape({w, n * rows}));
-  const auto vector = [&] {  // the product's vector operand is F32
-    return b.tensor(queries).format.encoding == format::Encoding::kF32
-               ? queries
-               : b.Convert(queries, format::Encoding::kF32);
-  };
-  const ir::TensorId scores =
-      q == 1 ? b.Reshape(b.MatMul(flat, vector()), Shape({n, 1, rows}))
-             : b.Cont(b.Permute(b.Reshape(b.MatMul(queries, flat), Shape({q, n, rows})),
-                                {1, 0, 2, 3}));
-  const ir::TensorId p =
-      b.SoftMax(scores, {}, {}, {.scale = 1.0F / std::sqrt(static_cast<float>(w))});
-  // Σ_i p_i u_i: [entries, width, rows] times [entries, queries, rows].
-  return b.MatMul(b.Cont(b.Transpose(u)), p);
+  const std::array<ir::TensorId, 2> sources{entries, queries};
+  return b.Fused(ir::FusedKind::kBlockMix, sources, ir::BlockMixParams{.eps = eps}).ids[0];
 }
 
 // One query's mix [width, rows] of a mix [width, queries, rows].

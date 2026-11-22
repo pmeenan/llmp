@@ -46,6 +46,7 @@ struct RouteArgs {
   int experts = kExperts;
   bool selected_ids = false;
   bool planar_output = false;
+  bool sigmoid = false;
   const float* bias = nullptr;
   const std::int32_t* table = nullptr;  // the hash layers' [used, vocab]
   const std::int32_t* tokens = nullptr;
@@ -72,7 +73,10 @@ __global__ void __launch_bounds__(32 * kRouteWarps) RouteKernel(const RouteArgs 
   for (int i = 0; i < kPerLane; ++i) {
     const int e = lane + (32 * i);
     const float v = e < a.experts ? a.logits[(t * a.logits_stride) + e] : 0.0f;
-    prob[i] = e < a.experts ? sqrtf(v > 20.0f ? v : logf(1.0f + expf(v))) : 0.0f;
+    prob[i] = e < a.experts
+                  ? (a.sigmoid ? (1.0f / (1.0f + expf(-v)))
+                               : sqrtf(v > 20.0f ? v : logf(1.0f + expf(v))))
+                  : 0.0f;
     select[i] = e >= a.experts ? -INFINITY : a.bias != nullptr ? prob[i] + a.bias[e] : prob[i];
   }
   // Lane k keeps slot k's expert and weight.
@@ -601,15 +605,18 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* logits = node->src[0];
-    const bool selected = LlmpOpInt(node, 4) == 1;
+    const int mode = LlmpOpInt(node, 4);
+    const bool selected = mode == 1;
     const bool hashed = selected || node->src[2] != nullptr;
     RouteArgs a;
     a.selected_ids = selected;
-    a.planar_output = LlmpOpInt(node, 4) != 0;
+    a.planar_output = mode != 0;
+    a.sigmoid = mode == 3;
     a.experts = static_cast<int>(logits->ne[0]);
     a.logits = static_cast<const float*>(logits->data);
     a.logits_stride = static_cast<int>(logits->nb[1] / sizeof(float));
-    a.bias = hashed ? nullptr : static_cast<const float*>(node->src[1]->data);
+    a.bias = hashed || node->src[1] == nullptr ? nullptr
+                                               : static_cast<const float*>(node->src[1]->data);
     a.table = hashed ? static_cast<const std::int32_t*>(node->src[1]->data) : nullptr;
     a.tokens = hashed && !selected ? static_cast<const std::int32_t*>(node->src[2]->data) : nullptr;
     a.vocab = hashed && !selected ? static_cast<int>(node->src[1]->ne[1]) : 0;

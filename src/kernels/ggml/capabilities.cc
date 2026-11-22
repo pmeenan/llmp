@@ -548,6 +548,14 @@ constexpr std::array<Rule, 4> kScaledReduce = {
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense},
      {.operand = 3, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kUnscaledReduce = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kBlockMixRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 
 constexpr std::array<Rule, 3> kDsv4QHeadRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -886,6 +894,24 @@ bool AcceptsAddId(const ex::CapabilityQuery& q) {
 bool AcceptsSwiGluOai(const ex::CapabilityQuery& q) {
   const auto g = ParamsOf<ir::GluParams>(q);
   return GgmlGlu(q, ir::GluKind::kSwiGluOai) && g && g->limit > 0.0F && std::isfinite(g->limit);
+}
+bool AcceptsSwiGluSoftcap(const ex::CapabilityQuery& q) {
+  const auto g = ParamsOf<ir::GluParams>(q);
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  if (!GgmlGlu(q, ir::GluKind::kSwiGluSoftcap) || !g || !gate || !up || !(g->limit > 0.0F) ||
+      !std::isfinite(g->limit) || !(g->up_limit > 0.0F) || !std::isfinite(g->up_limit) ||
+      gate->ne != up->ne)
+    return false;
+  std::uint64_t elements = 1;
+  for (std::size_t d = 0; d < 4; ++d) {
+    if (gate->ne[d] == 0 || (d < 3 && gate->ne[d] > INT32_MAX) ||
+        __builtin_mul_overflow(elements, gate->ne[d], &elements))
+      return false;
+    if (gate->memory && gate->memory->nb[d] % 4 != 0) return false;
+    if (up->memory && up->memory->nb[d] % 4 != 0) return false;
+  }
+  return elements <= static_cast<std::uint64_t>(INT32_MAX) * 256;
 }
 
 // Packed elements of `bytes` each through its last wide axis.
@@ -1641,6 +1667,42 @@ bool AcceptsGemmaReduce(const ex::CapabilityQuery& q) {
                                   static_cast<std::int64_t>(rows))) &&
          x->ne == Ne{x->ne[0], x->ne[1], rows, 1} && w->ne == Ne{x->ne[1], rows, 1, 1} &&
          s->ne == Ne{1, x->ne[1], rows, 1};
+}
+bool AcceptsOrderedReduce(const ex::CapabilityQuery& q) {
+  const ex::OperandFormat* x = Operand(q, 0);
+  const ex::OperandFormat* w = Operand(q, 1);
+  const ex::OperandFormat* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || x == nullptr || w == nullptr || out == nullptr || Has(q, 3)) return false;
+  const std::uint64_t width = x->ne[0], slots = x->ne[1], rows = x->ne[2];
+  using Ne = std::array<std::uint64_t, 4>;
+  if (width == 0 || slots == 0 || rows == 0 || x->ne[3] != 1 || w->ne != Ne{slots, rows, 1, 1} ||
+      out->ne != Ne{width, rows, 1, 1})
+    return false;
+  std::uint64_t bytes = 4;
+  if (__builtin_mul_overflow(bytes, width, &bytes) ||
+      __builtin_mul_overflow(bytes, slots, &bytes) ||
+      __builtin_mul_overflow(bytes, rows, &bytes) ||
+      bytes > static_cast<std::uint64_t>(INT64_MAX))
+    return false;
+  return (!x->memory || PackedOf(x, 4)) && (!w->memory || PackedOf(w, 4)) &&
+         (!out->memory || PackedOf(out, 4));
+}
+bool AcceptsBlockMix(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::BlockMixParams>(q);
+  const auto* entries = Operand(q, 0);
+  const auto* queries = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !entries || !queries || !out || !(p->eps > 0.0F) || !std::isfinite(p->eps))
+    return false;
+  const std::uint64_t w = entries->ne[0], n = entries->ne[1], rows = entries->ne[2];
+  const std::uint64_t qn = queries->ne[1];
+  using Ne = std::array<std::uint64_t, 4>;
+  if (w == 0 || w > static_cast<std::uint64_t>(INT32_MAX) || n == 0 || n > 16 || qn == 0 ||
+      qn > 4 || rows == 0 || rows > 65535 || entries->ne[3] != 1 ||
+      queries->ne != Ne{w, qn, 1, 1} || out->ne != Ne{w, qn, rows, 1})
+    return false;
+  return (!entries->memory || PackedOf(entries, 4)) &&
+         (!queries->memory || PackedOf(queries, 4)) && (!out->memory || PackedOf(out, 4));
 }
 
 bool AcceptsAdd(const ex::CapabilityQuery& q) {
@@ -3512,9 +3574,29 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
   const auto* out_ids = Operand(q, kOut);
   const auto* weights = Operand(q, kOut + 1);
   if (!Built(q) || !p || (p->experts < 1 || p->experts > 256) || p->used < 1 ||
-      p->used > std::min(32U, p->experts) || !std::isfinite(p->scale) || q.operands.size() != 4 ||
-      !logits || !out_ids || !weights)
+      p->used > std::min(32U, p->experts) || !std::isfinite(p->scale) || !logits || !out_ids ||
+      !weights)
     return false;
+  const auto packed = [](const ex::OperandFormat& operand, std::uint64_t width,
+                         std::uint64_t count) {
+    return operand.ne == std::array<std::uint64_t, 4>{width, count, 1, 1} && operand.memory &&
+           operand.memory->view_offset == 0 &&
+           operand.memory->nb ==
+               std::array<std::uint64_t, 4>{4, 4 * width, 4 * width * count, 4 * width * count};
+  };
+  const auto rows = logits->ne[1];
+  if (p->kind == ir::RouteKind::kSigmoidTopK) {
+    if (p->scale <= 0.0F || rows < 1 || rows > 65535 || Has(q, 2) || Has(q, 3)) return false;
+    if (Has(q, 1)) {
+      const auto* bias = Operand(q, 1);
+      if (!bias || bias->encoding != Encoding::kF32 || bias->layout != Layout::kDense ||
+          !packed(*bias, p->experts, 1U))
+        return false;
+    }
+    return packed(*logits, p->experts, rows) && packed(*out_ids, p->used, rows) &&
+           packed(*weights, p->used, rows);
+  }
+  if (q.operands.size() != 4) return false;
   const bool biased = p->kind == ir::RouteKind::kSqrtSoftplusBias;
   if ((!biased && p->kind != ir::RouteKind::kHash) ||
       !OptionEnabled(q, biased ? "biased_route" : "hash_route"))
@@ -3523,17 +3605,9 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
   if (!source || source->encoding != (biased ? Encoding::kF32 : Encoding::kI32) ||
       source->layout != Layout::kDense || (biased && p->scale <= 0.0F))
     return false;
-  const auto rows = logits->ne[1];
   const std::uint64_t max_rows = std::min<std::uint64_t>(
       biased ? std::min<std::uint64_t>(kVecQMaxTokens, 16) : 8U, VectorRows(q));
   if (rows < 1 || rows > max_rows) return false;
-  const auto packed = [](const ex::OperandFormat& operand, std::uint64_t width,
-                         std::uint64_t count) {
-    return operand.ne == std::array<std::uint64_t, 4>{width, count, 1, 1} && operand.memory &&
-           operand.memory->view_offset == 0 &&
-           operand.memory->nb ==
-               std::array<std::uint64_t, 4>{4, 4 * width, 4 * width * count, 4 * width * count};
-  };
   return packed(*logits, p->experts, rows) &&
          packed(*source, biased ? p->experts : p->used, biased ? 1U : rows) &&
          packed(*out_ids, p->used, rows) && packed(*weights, p->used, rows);
@@ -4822,6 +4896,11 @@ const std::array kEntries = {
           "; compiled expert counts, valid top-k, scale1 and int-bounded row offsets"},
     Entry{kGemmaReduceName, Cap(P(Op::kExpertReduce), kScaledReduce, &AcceptsGemmaReduce, true),
           "; F32 expert slots, each scale gathered, within the 2-D grid and uint64 indexing"},
+    Entry{kDsv4WeightedReduceName,
+          Cap(P(Op::kExpertReduce), kUnscaledReduce, &AcceptsOrderedReduce, true),
+          "; F32 unscaled expert slots in ascending order, no contraction or scratch"},
+    Entry{kBlockMixName, Cap(F(FusedKind::kBlockMix), kBlockMixRules, &AcceptsBlockMix, true),
+          "; packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]"},
     Entry{"llmp.q8_1",
           Cap(P(Op::kPrepare), kQ8Prepare, &AcceptsAny, true, {}, 0, {.k_multiple = 32}),
           "; selectable for the build's SASS architectures: rows of whole Q8_1 blocks"},
@@ -4879,6 +4958,8 @@ const std::array kEntries = {
           "bias rows by I32 ids, tokens on the grid's y"},
     Entry{"ggml.swiglu_oai", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluOai, true),
           "; selectable for the build's SASS architectures: split gpt-oss SwiGLU"},
+    Entry{kSwiGluSoftcapName, Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluSoftcap, true),
+          "; selectable for the build's SASS architectures: split softcapped SwiGLU"},
     // Attention and its masks.
     Entry{kAttentionF32, F32MaskedAttention(),
           "; opt-in packed D128 MHA: transient F16 Q/K/V MMA operands and additive mask, "

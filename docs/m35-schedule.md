@@ -26,9 +26,9 @@ Ornith NVFP4 batched decode (ORN-DEC), Qwen3.8-27B NVFP4 prefill 1.11x
 per-test ctest timeouts, RE-089 fixed (sjtune).
 
 **Open items to take next (numbers in plan.md):**
-1. Inkling 2 Mini: speed vs vLLM (8K 2,832 tok/s; C1/C2/C4 35.9/54.4/45.9),
-   then approval; DSpark drafter (taps 5/23/41/48); fused biased attention
-   (explicit path 1.2-1.7x flash); vision tower; GGUF/MLX formats.
+1. Inkling 2 Mini: speed vs vLLM (INK-5 closed all 52 fallbacks + fused softcapped SwiGLU/block.mix:
+   8K 474 tok/s vs vLLM 2,832; C1/C2/C4 24.1/31.1/41.0 vs 35.9/54.4/45.9); next: NVFP4 MoE W4A4
+   grouped GEMM in prefill, fused biased flash attention, DSpark drafter, vision tower, GGUF/MLX.
 2. Qwen3.8-27B NVFP4 and FP8: quality passed (NV4-REGATE); approval waits on
    speed (8K ~0.66x and 0.883x of vLLM; NVFP4 C4 0.876x). MLX misses quality
    and speed (F10a).

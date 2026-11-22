@@ -1799,19 +1799,22 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       (`f447ea0a…`, content `5d3f85d1…`, shared store, not approved); greedy coherent; the
       pre-registered logits gate against vLLM passes on depth and 5 of 6 short metrics, the short
       PPL failing toward the truth (native -0.47%, vLLM +2.07% against the PR's F32 run; closer to
-      the truth on every axis: quality-gated under rule 11). Open (next agent), each gated per rule
-      11: (a) **speed against vLLM** (INK-1's cells: 8K prefill 2832 tok/s, C1/C2/C4 35.9/54.4/45.9
-      plain; native greedy ran ~24 tok/s C1 with 52 primitive fallbacks in its plans), batched at
-      C1/C2/C4, then its `approvals.cc` entry and model-support row; (b) the **DSpark drafter**
-      (`mtp.safetensors`, taps at visits 5, 23, 41 and the post-final-norm 48: a `ReadRule` for
-      the post-norm point), against vLLM's DSpark cells 117.6/57.9/73.4; (c) a **fused biased
-      attention** (relative bias + row sinks; the explicit path costs 1.2-1.7x flash and its F32
-      scores bound the prefill chunk); (d) the **vision tower** (`model.visual.`, 23-layer ViT);
-      (e) the **GGUF** (unsloth UD-Q4_K_XL / UD-Q8_K_XL, archived) and **MLX** formats, each with
-      its own quality and speed gate; (f) the paper cuts measured so far: a fused softcapped GLU
-      (INK-3b, up to 6% of the MoE block), MXFP8 w13 kept `split` (w2 in atoms), a slot-write op
-      for per-layer block rewrites; the Unsloth llama.cpp fork reference (INK-1); per-visit expert
-      acquisition when experts page and the loop-aware partition cut (M4).
+      the truth on every axis: quality-gated under rule 11).
+      *INK-5 (2026-11-21, [report](experiments/m35-ink5/README.md)):* closed all 52 primitive
+      fallbacks (52 -> 0: `llmp.moe.sigmoid_route` extended for `kSigmoidTopK` + optional bias /
+      normalize / scale / 1..65535 rows; 3-source unscaled `kExpertReduce` via
+      `llmp.moe.weighted_reduce`), added `ir::GluKind::kSwiGluSoftcap` (`llmp.glu.softcap`, ~8.4x
+      on 1K prefill) and `ir::FusedKind::kBlockMix` (`llmp.block.mix`, ~11.3x on 1K prefill).
+      Decode launches/token 7,177 -> 5,609 (-21.8%). Matched A/B (`spark-b`, `ink5-final-ab`):
+      8K prefill 372.6 -> **474.2 tok/s** (**1.273x**), 1K prefill GPU span 2,146.9 -> **1,534.6 ms**
+      (**1.399x**), C1/C2/C4 23.5/30.2/39.3 -> **24.1/31.1/41.0 tok/s** (1.11-1.16x wall, greedy
+      check True/True/True). Logits gate vs vLLM 8192 (`ink5-final-gate`): depth 6/6 PASS (-0.26%
+      PPL), short 5/6 closer to F32 truth (-2.14% vs INK-4b's -2.49%). Open (ranked by post-opt
+      `nsys`): (a) NVFP4 MoE CUTLASS W4A4 grouped GEMM in prefill (471.7 ms, 33.5% of 1K prefill);
+      (b) fused biased flash attention (~250 ms 1K prefill, 1.75-8+ ms C1 decode); (c) dense BF16
+      same-input projection fusion + NVFP4 decode GEMV; (d) slot-write op (~90 ms prefill) and
+      MXFP8 w13 scale atoms; (e) DSpark drafter (`mtp.safetensors`), vision tower, GGUF/MLX formats,
+      Unsloth llama.cpp fork reference, per-visit expert acquisition and loop-aware partition cut (M4).
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

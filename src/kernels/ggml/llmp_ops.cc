@@ -149,6 +149,8 @@ constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
 constinit std::array kTagSelect = std::to_array("llmp.select");
 constinit std::array kTagPrefixOverwrite = std::to_array("llmp.prefix_overwrite");
 constinit std::array kTagRelativeBias = std::to_array("llmp.relative_bias");
+constinit std::array kTagSwiGluSoftcap = std::to_array("llmp.glu.softcap");
+constinit std::array kTagBlockMix = std::to_array("llmp.block.mix");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
@@ -299,6 +301,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagSelectedMask.data(), LlmpOp::kSelectedMask},
       {kTagPrefixOverwrite.data(), LlmpOp::kPrefixOverwrite},
       {kTagRelativeBias.data(), LlmpOp::kRelativeBias},
+      {kTagSwiGluSoftcap.data(), LlmpOp::kSwiGluSoftcap},
+      {kTagBlockMix.data(), LlmpOp::kBlockMix},
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
@@ -3874,6 +3878,19 @@ ggml_tensor* RouteBiasedTopK(ggml_context* context, ggml_tensor* logits, ggml_te
   return WithFloat(node, 3, scale);
 }
 
+ggml_tensor* RouteSigmoidTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
+                              std::int64_t used, bool norm, float scale) {
+  auto* node =
+      bias != nullptr
+          ? Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1}, {logits, bias},
+                   kTagDsv4Route.data())
+          : Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1}, {logits},
+                   kTagDsv4Route.data());
+  WithInts(node, {used, norm ? 1 : 0, 0, 0, 3});
+  WithFloat(node, 2, 0x1p-14F);
+  return WithFloat(node, 3, scale);
+}
+
 ggml_tensor* Dsv4Combine(ggml_context* context, ggml_tensor* down, ggml_tensor* route,
                          ggml_tensor* shared) {
   return Custom(context, GGML_TYPE_F32, {down->ne[0], down->ne[2], 1, 1}, {down, route, shared},
@@ -4248,8 +4265,21 @@ std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {
     return Rejected("F32 logits [256, tokens] into I32 [2 · used, tokens], at most 32 used");
   }
   const auto mode = LlmpOpInt(node, 4);
-  if (mode != 0 && mode != 1 && mode != 2) return Rejected("an unknown route addressing mode");
-  if (mode == 2) {
+  if (mode != 0 && mode != 1 && mode != 2 && mode != 3)
+    return Rejected("an unknown route addressing mode");
+  if (mode == 3) {
+    const auto* bias = node->src[1];
+    if (hashed || !Aligned(logits, 4) || !Aligned(node, 4) ||
+        (LlmpOpInt(node, 1) != 0 && LlmpOpInt(node, 1) != 1) || LlmpOpFloat(node, 2) != 0x1p-14F ||
+        !std::isfinite(LlmpOpFloat(node, 3)) || LlmpOpFloat(node, 3) <= 0.0F)
+      return Rejected("packed sigmoid routing with positive finite scale");
+    if (bias != nullptr &&
+        (!Vector(bias, experts) || !Bound(bias) || !Packed(bias) || !Aligned(bias, 4) ||
+         !Disjoint(node, bias, false) || !AllCurrent({node, bias}) || !AllSane({bias})))
+      return Rejected("sigmoid route bias must be packed F32 [experts]");
+    for (std::size_t i = 2; i < GGML_MAX_SRC; ++i)
+      if (node->src[i] != nullptr) return Rejected("unexpected sigmoid route operand");
+  } else if (mode == 2) {
     const auto* bias = node->src[1];
     if (hashed || !Vector(bias, experts) || !Bound(bias) || !Packed(bias) ||
         tokens > kVecQMaxTokens || !Aligned(logits, 4) || !Aligned(bias, 4) || !Aligned(node, 4) ||
@@ -4697,6 +4727,69 @@ std::expected<void, KernelFailure> CheckRelativeBias(const ggml_tensor* node) {
     return Rejected("F32 [E,H,R], I32 [R], I32 [C] into packed F32 [C,R,H], bounded I32 elements");
   for (const auto* input : {table, q_pos, cell_pos})
     if (!Disjoint(node, input, false)) return Rejected("a relative bias overlapping an operand");
+  return {};
+}
+
+ggml_tensor* SwiGluSoftcap(ggml_context* context, ggml_tensor* gate, ggml_tensor* up,
+                           float gate_cap, float up_cap) {
+  auto* node = Custom(context, GGML_TYPE_F32, {gate->ne[0], gate->ne[1], gate->ne[2], gate->ne[3]},
+                      {gate, up}, kTagSwiGluSoftcap.data());
+  WithFloat(node, 0, gate_cap);
+  return WithFloat(node, 1, up_cap);
+}
+
+std::expected<void, KernelFailure> CheckSwiGluSoftcap(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSwiGluSoftcap, 2); !checked) return checked;
+  const ggml_tensor* gate = node->src[0];
+  const ggml_tensor* up = node->src[1];
+  const float gate_cap = LlmpOpFloat(node, 0);
+  const float up_cap = LlmpOpFloat(node, 1);
+  if (AnyEmpty({node, gate, up}) || !AllSane({node, gate, up}) || !AllCurrent({node, gate, up}))
+    return Rejected("empty, unmeasurable or stale softcapped GLU");
+  if (!IsF32(gate) || !IsF32(up) || !IsF32(node) || !Packed(node) || !Aligned(gate, 4) ||
+      !Aligned(up, 4) || !Aligned(node, 4) || !std::isfinite(gate_cap) || gate_cap <= 0.0F ||
+      !std::isfinite(up_cap) || up_cap <= 0.0F)
+    return Rejected("F32 gate and up into packed F32 with positive finite softcaps");
+  for (int d = 0; d < 4; ++d) {
+    if (gate->ne[d] != up->ne[d] || gate->ne[d] != node->ne[d] || gate->nb[d] % 4 != 0 ||
+        up->nb[d] % 4 != 0 || (d < 3 && gate->ne[d] > INT32_MAX))
+      return Rejected("matching F32 shapes and 4-byte strides for softcapped GLU");
+  }
+  const auto elements = ggml_nelements(node);
+  if (elements <= 0 || elements > static_cast<std::int64_t>(INT32_MAX) * 256)
+    return Rejected("softcapped GLU element count outside grid bounds");
+  if (!Disjoint(node, gate, false) || !Disjoint(node, up, false))
+    return Rejected("softcapped GLU output overlaps an operand");
+  return {};
+}
+
+ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* queries,
+                      float eps) {
+  auto* node = Custom(context, GGML_TYPE_F32, {entries->ne[0], queries->ne[1], entries->ne[2], 1},
+                      {entries, queries}, kTagBlockMix.data());
+  return WithFloat(node, 0, eps);
+}
+
+std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kBlockMix, 2); !checked) return checked;
+  const ggml_tensor* entries = node->src[0];
+  const ggml_tensor* queries = node->src[1];
+  const float eps = LlmpOpFloat(node, 0);
+  if (AnyEmpty({node, entries, queries}) || !AllSane({node, entries, queries}) ||
+      !AllCurrent({node, entries, queries}))
+    return Rejected("empty, unmeasurable or stale block mix");
+  const auto w = entries->ne[0];
+  const auto n = entries->ne[1];
+  const auto rows = entries->ne[2];
+  const auto q = queries->ne[1];
+  if (!IsF32(entries) || !IsF32(queries) || !IsF32(node) || !Packed(entries) || !Packed(queries) ||
+      !Packed(node) || !Aligned(entries, 4) || !Aligned(queries, 4) || !Aligned(node, 4) ||
+      entries->ne[3] != 1 || !Shaped(queries, w, q, 1) || !Shaped(node, w, q, rows) || w < 1 ||
+      w > INT32_MAX || n < 1 || n > 16 || q < 1 || q > 4 || rows < 1 || rows > 65535 ||
+      !std::isfinite(eps) || eps <= 0.0F)
+    return Rejected("packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]");
+  if (!Disjoint(node, entries, false) || !Disjoint(node, queries, false))
+    return Rejected("block mix output overlaps an operand");
   return {};
 }
 

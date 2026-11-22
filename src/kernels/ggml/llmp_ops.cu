@@ -97,6 +97,172 @@ __global__ void RelativeBiasKernel(const std::uint32_t* table, const std::int32_
                    : 0U;
 }
 
+__global__ void SwiGluSoftcapKernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                    float* __restrict__ out, std::int64_t elements, int n0, int n1,
+                                    int n2, std::uint64_t g0, std::uint64_t g1, std::uint64_t g2,
+                                    std::uint64_t g3, std::uint64_t u0, std::uint64_t u1,
+                                    std::uint64_t u2, std::uint64_t u3, float gate_cap,
+                                    float inv_gate_cap, float up_cap, float inv_up_cap) {
+  const std::int64_t idx = std::int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (idx >= elements) return;
+  const std::uint64_t i0 = static_cast<std::uint64_t>(idx % n0);
+  std::int64_t rem = idx / n0;
+  const std::uint64_t i1 = static_cast<std::uint64_t>(rem % n1);
+  rem /= n1;
+  const std::uint64_t i2 = static_cast<std::uint64_t>(rem % n2);
+  const std::uint64_t i3 = static_cast<std::uint64_t>(rem / n2);
+  const float gv = gate[i0 * g0 + i1 * g1 + i2 * g2 + i3 * g3];
+  const float uv = up[i0 * u0 + i1 * u1 + i2 * u2 + i3 * u3];
+  const float sig = 1.0f / (1.0f + expf(-gv));
+  const float gc = gate_cap * tanhf(gv * inv_gate_cap);
+  const float uc = up_cap * tanhf(uv * inv_up_cap);
+  out[idx] = (gc * sig) * uc;
+}
+
+__device__ __forceinline__ float WarpSum32(float v) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, mask);
+  }
+  return v;
+}
+
+// One 256-thread block per token row: computes unweighted RMS norms of all N
+// entries and their query dot products in one pass (float4 when W % 4 == 0),
+// a single block-wide reduction + softmax over N in shared memory, and the
+// weighted sum over entries in one output pass.
+__global__ void __launch_bounds__(256)
+    BlockMixKernel(const float* __restrict__ entries, const float* __restrict__ queries,
+                   float* __restrict__ out, int w, int n, int q, float eps) {
+  __shared__ float warp_ss[8][16];
+  __shared__ float warp_dot[8][4][16];
+  __shared__ float w_eff[4][16];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const std::int64_t r = blockIdx.x;
+  const float inv_w = 1.0f / static_cast<float>(w);
+  const float inv_sqrt_w = rsqrtf(static_cast<float>(w));
+  const float* row_entries = entries + (r * n) * w;
+  const bool vec4 =
+      ((w & 3) == 0) &&
+      (((reinterpret_cast<std::uintptr_t>(entries) | reinterpret_cast<std::uintptr_t>(queries) |
+         reinterpret_cast<std::uintptr_t>(out)) &
+        15U) == 0);
+
+  if (vec4) {
+    const int w4 = w >> 2;
+    const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    const auto* q4 = reinterpret_cast<const float4*>(queries);
+    for (int i = 0; i < n; ++i) {
+      const float4* ei = row_e4 + static_cast<std::int64_t>(i) * w4;
+      float ss = 0.0f;
+      float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int c = tid; c < w4; c += 256) {
+        const float4 x = ei[c];
+        ss += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+        for (int k = 0; k < q; ++k) {
+          const float4 qv = q4[static_cast<std::int64_t>(k) * w4 + c];
+          dot[k] += x.x * qv.x + x.y * qv.y + x.z * qv.z + x.w * qv.w;
+        }
+      }
+      ss = WarpSum32(ss);
+      if (lane == 0) warp_ss[warp][i] = ss;
+      for (int k = 0; k < q; ++k) {
+        const float d = WarpSum32(dot[k]);
+        if (lane == 0) warp_dot[warp][k][i] = d;
+      }
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      const float* ei = row_entries + static_cast<std::int64_t>(i) * w;
+      float ss = 0.0f;
+      float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (std::int64_t c = tid; c < w; c += 256) {
+        const float x = ei[c];
+        ss += x * x;
+        for (int k = 0; k < q; ++k) {
+          dot[k] += x * queries[static_cast<std::int64_t>(k) * w + c];
+        }
+      }
+      ss = WarpSum32(ss);
+      if (lane == 0) warp_ss[warp][i] = ss;
+      for (int k = 0; k < q; ++k) {
+        const float d = WarpSum32(dot[k]);
+        if (lane == 0) warp_dot[warp][k][i] = d;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float inv_rms[16];
+    for (int i = 0; i < n; ++i) {
+      float total_ss = 0.0f;
+      for (int wp = 0; wp < 8; ++wp) total_ss += warp_ss[wp][i];
+      inv_rms[i] = rsqrtf(total_ss * inv_w + eps);
+    }
+    for (int k = 0; k < q; ++k) {
+      float scores[16];
+      float m = -INFINITY;
+      for (int i = 0; i < n; ++i) {
+        float total_dot = 0.0f;
+        for (int wp = 0; wp < 8; ++wp) total_dot += warp_dot[wp][k][i];
+        scores[i] = (total_dot * inv_rms[i]) * inv_sqrt_w;
+        m = fmaxf(m, scores[i]);
+      }
+      float sum = 0.0f;
+      for (int i = 0; i < n; ++i) {
+        scores[i] = expf(scores[i] - m);
+        sum += scores[i];
+      }
+      const float inv_sum = 1.0f / sum;
+      for (int i = 0; i < n; ++i) {
+        w_eff[k][i] = (scores[i] * inv_sum) * inv_rms[i];
+      }
+    }
+  }
+  __syncthreads();
+
+  float* row_out = out + (r * q) * w;
+  if (vec4) {
+    const int w4 = w >> 2;
+    const auto* row_e4 = reinterpret_cast<const float4*>(row_entries);
+    auto* row_o4 = reinterpret_cast<float4*>(row_out);
+    for (int c = tid; c < w4; c += 256) {
+      float4 acc[4] = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+                       make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      for (int i = 0; i < n; ++i) {
+        const float4 x = row_e4[static_cast<std::int64_t>(i) * w4 + c];
+        for (int k = 0; k < q; ++k) {
+          const float wf = w_eff[k][i];
+          acc[k].x += wf * x.x;
+          acc[k].y += wf * x.y;
+          acc[k].z += wf * x.z;
+          acc[k].w += wf * x.w;
+        }
+      }
+      for (int k = 0; k < q; ++k) {
+        row_o4[static_cast<std::int64_t>(k) * w4 + c] = acc[k];
+      }
+    }
+  } else {
+    for (std::int64_t c = tid; c < w; c += 256) {
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int i = 0; i < n; ++i) {
+        const float x = row_entries[static_cast<std::int64_t>(i) * w + c];
+        for (int k = 0; k < q; ++k) {
+          acc[k] += w_eff[k][i] * x;
+        }
+      }
+      for (int k = 0; k < q; ++k) {
+        row_out[static_cast<std::int64_t>(k) * w + c] = acc[k];
+      }
+    }
+  }
+}
+
 // The entire padded output is initialized. Position data is fresh at replay;
 // invalid positions produce -inf rather than being cast to a large index.
 template <typename Bits>
@@ -1949,6 +2115,41 @@ std::expected<void, KernelFailure> RunRelativeBias(LaunchContext& launch, ggml_t
         elements, static_cast<int>(node->ne[0]), static_cast<int>(node->ne[1]),
         static_cast<int>(table->ne[0]), table->nb[0] / 4, table->nb[1] / 4, table->nb[2] / 4,
         q_pos->nb[0] / 4, cell_pos->nb[0] / 4);
+  });
+}
+
+std::expected<void, KernelFailure> RunSwiGluSoftcap(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckSwiGluSoftcap(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* gate = node->src[0];
+    const ggml_tensor* up = node->src[1];
+    const auto elements = ggml_nelements(node);
+    const float gate_cap = LlmpOpFloat(node, 0);
+    const float up_cap = LlmpOpFloat(node, 1);
+    constexpr int threads = 256;
+    SwiGluSoftcapKernel<<<static_cast<unsigned>((elements + threads - 1) / threads), threads, 0,
+                          context.stream()>>>(
+        static_cast<const float*>(gate->data), static_cast<const float*>(up->data),
+        static_cast<float*>(node->data), elements, static_cast<int>(node->ne[0]),
+        static_cast<int>(node->ne[1]), static_cast<int>(node->ne[2]), gate->nb[0] / 4,
+        gate->nb[1] / 4, gate->nb[2] / 4, gate->nb[3] / 4, up->nb[0] / 4, up->nb[1] / 4,
+        up->nb[2] / 4, up->nb[3] / 4, gate_cap, 1.0f / gate_cap, up_cap, 1.0f / up_cap);
+  });
+}
+
+std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckBlockMix(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* entries = node->src[0];
+    const ggml_tensor* queries = node->src[1];
+    const int w = static_cast<int>(entries->ne[0]);
+    const int n = static_cast<int>(entries->ne[1]);
+    const int rows = static_cast<int>(entries->ne[2]);
+    const int q = static_cast<int>(queries->ne[1]);
+    const float eps = LlmpOpFloat(node, 0);
+    BlockMixKernel<<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(
+        static_cast<const float*>(entries->data), static_cast<const float*>(queries->data),
+        static_cast<float*>(node->data), w, n, q, eps);
   });
 }
 

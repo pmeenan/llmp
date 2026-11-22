@@ -1870,18 +1870,18 @@ TEST(IrTest, MoeExpertsScaleInputIsMoeExpertsFlagAlone) {
     EXPECT_EQ(result.error().error, GraphError::kParams);
     EXPECT_NE(result.error().detail.find(why), std::string::npos) << result.error().detail;
   };
-  refused(FusedKind::kMoeExperts, 12, std::byte{2}, "flag at byte 12");
-  for (const std::size_t at : {13U, 14U, 15U}) {
+  refused(FusedKind::kMoeExperts, 16, std::byte{2}, "flag at byte 16");
+  for (const std::size_t at : {17U, 18U, 19U}) {
     refused(FusedKind::kMoeExperts, at, std::byte{1}, "reserved parameter byte");
   }
   for (const FusedKind kind : {FusedKind::kMatMulIdGlu, FusedKind::kRoutedExperts}) {
-    for (const std::size_t at : {12U, 13U, 14U, 15U}) {
+    for (const std::size_t at : {16U, 17U, 18U, 19U}) {
       refused(kind, at, std::byte{1}, "reserved parameter byte");
     }
   }
   // Set, the flag passes its check (the stand-in sources fail later, on
   // their shapes, never on the parameters).
-  const auto accepted = infer(FusedKind::kMoeExperts, 12, std::byte{1});
+  const auto accepted = infer(FusedKind::kMoeExperts, 16, std::byte{1});
   ASSERT_FALSE(accepted);
   EXPECT_NE(accepted.error().error, GraphError::kParams) << accepted.error().detail;
   // The gate logit (source 6) is optional: six sources suffice.
@@ -2232,6 +2232,47 @@ TEST(IrFp8Rows, PreparedRowsHaveExactSchemaAndNoSurrogateDecomposition) {
     EXPECT_FALSE(HasDecomposition(Fused(kind)));
     ASSERT_NE(Traits(Fused(kind)), nullptr);
     EXPECT_EQ(Traits(Fused(kind))->reference, ReferencePath::kNone);
+  }
+}
+
+TEST(IrTest, SwiGluSoftcapAndBlockMixHaveStrictContracts) {
+  {
+    Builder b;
+    const auto g = b.Input(F32({8, 4}));
+    const auto u = b.Input(F32({8, 4}));
+    const auto y =
+        b.Glu(g, u, GluParams{.kind = GluKind::kSwiGluSoftcap, .limit = 4.0f, .up_limit = 25.0f});
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+  }
+  {
+    Builder b;
+    b.Glu(b.Input(F32({8, 4})), b.Input(F32({8, 4})),
+          GluParams{.kind = GluKind::kSwiGluSoftcap, .limit = 4.0f, .up_limit = 0.0f});
+    EXPECT_FALSE(b.ok()) << "softcap requires both positive caps";
+  }
+  {
+    Builder b;
+    b.Glu(b.Input(F32({8, 4})), b.Input(F32({8, 4})),
+          GluParams{.kind = GluKind::kSwiGlu, .up_limit = 25.0f});
+    EXPECT_FALSE(b.ok()) << "non-softcap GLU rejects nonzero up_limit";
+  }
+  {
+    Builder b;
+    const auto entries = b.Input(F32({16, 3, 2}));
+    const auto queries = b.Input(F32({16, 2}));
+    const auto y = b.Fused(FusedKind::kBlockMix, std::array{entries, queries},
+                           BlockMixParams{.eps = 1e-6f})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 2, 2}).ne);
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kBlockMix)));
+  }
+  {
+    Builder b;
+    b.Fused(FusedKind::kBlockMix, std::array{b.Input(F32({16, 3, 2})), b.Input(F32({16, 2}))},
+            BlockMixParams{.eps = -1.0f});
+    EXPECT_FALSE(b.ok()) << "block_mix requires non-negative finite eps";
   }
 }
 
