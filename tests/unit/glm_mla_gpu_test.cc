@@ -437,5 +437,85 @@ TEST(GlmMlaAttentionGpuTest, MlaAttention320MatchesTheReferenceOnTheDeviceAndDec
   }
 }
 
+// Absorbed MLA at head 576, value 512 with query-head counts divisible by 16
+// (Kimi-Linear's 32 heads, DeepSeek's 128; fattn.cu `case 576` group-16 branch):
+// decode (1 row, 1-column tile), small prefill (2 rows, 2-column tile; 5 and 64
+// rows, 4-column tile), mask pre-pass (1,104 rows over 2,048 cells), 8K-depth
+// decode, and 16 heads (single group-16 tile), plus unpadded cells (decomposed).
+TEST(GlmMlaAttentionGpuTest, MlaAttention576Group16MatchesTheReferenceOnTheDevice) {
+  constexpr std::uint64_t kHeadK = 576;
+  constexpr std::uint64_t kHeadV = 512;
+  constexpr double kMaxNmse = 5e-4;
+  std::mt19937 random(57616);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * scale;
+    return out;
+  };
+  struct Shape {
+    std::uint64_t rows;
+    std::uint64_t cells;
+    std::uint64_t heads;
+  };
+  for (const Shape s : {Shape{1, 512, 32}, Shape{2, 512, 32}, Shape{5, 512, 32}, Shape{64, 512, 32},
+                        Shape{1104, 2048, 32}, Shape{1, 8192, 32}, Shape{1, 512, 16},
+                        Shape{9, 512, 16}, Shape{1, 333, 32}}) {
+    SCOPED_TRACE(std::to_string(s.rows) + " rows, " + std::to_string(s.cells) + " cells, " +
+                 std::to_string(s.heads) + " heads");
+    const std::uint64_t rows = s.rows;
+    const std::uint64_t cells = s.cells;
+    const std::uint64_t past = cells - rows;
+    std::vector<float> mask(cells * rows, -std::numeric_limits<float>::infinity());
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t c = 0; c <= past + r && c < cells; ++c) mask[(r * cells) + c] = 0.0F;
+    }
+    const auto build = [&](Bindings& bind) {
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto q =
+          b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHeadK, rows, s.heads})), "q");
+      const auto cache =
+          b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHeadK, cells, 1})), "k");
+      const std::uint64_t cell_bytes = kHeadK * 2;
+      const auto k = b.View(cache, ir::ShapeOf({kHeadK, cells, 1, 1}),
+                            {2, cell_bytes, cell_bytes * cells, cell_bytes * cells}, 0);
+      const auto v = b.Permute(b.View(cache, ir::ShapeOf({kHeadV, 1, cells, 1}),
+                                      {2, kHeadV * 2, cell_bytes, cell_bytes * cells}, 0),
+                               {0, 2, 1, 3});
+      const auto m = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, rows})), "mask");
+      b.Output(b.Attention(q, k, v, m, {},
+                           {.scale = 1.0F / std::sqrt(static_cast<float>(kHeadK)),
+                            .accumulate = ir::Accumulate::kF32}));
+      random.seed(57616 + rows + cells + s.heads);
+      bind.values.emplace_back(q, values(kHeadK * rows * s.heads, 1.0F));
+      bind.values.emplace_back(cache, values(kHeadK * cells, 1.0F));
+      bind.values.emplace_back(m, mask);
+      return std::move(b).Finish();
+    };
+    Bindings bind;
+    auto graph = build(bind);
+    ASSERT_TRUE(graph) << graph.error().detail;
+    auto exec = kn::reference::Executor::Create(*graph);
+    ASSERT_TRUE(exec);
+    for (const auto& [id, vals] : bind.values) ASSERT_TRUE(exec->BindValues(id, vals));
+    ASSERT_TRUE(exec->Run());
+    const auto want_f = exec->Values(graph->outputs()[0]);
+    ASSERT_TRUE(want_f);
+    const std::vector<double> want(want_f->begin(), want_f->end());
+    const auto planned = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(planned) << planned.error();
+    std::string ran;
+    for (const auto& name : planned->implementations) ran += " " + name;
+    EXPECT_EQ(planned->implementations.contains("ggml.flash_attn_ext.mma_mla"), cells % 256 == 0)
+        << "ggml.flash_attn_ext.mma_mla vs ran" << ran;
+    EXPECT_LE(Nmse(planned->values, want), kMaxNmse);
+    std::printf("D576/G16 %llu rows %llu cells %llu heads: planned worst gap %.2e nmse %.2e\n",
+                static_cast<unsigned long long>(rows), static_cast<unsigned long long>(cells),
+                static_cast<unsigned long long>(s.heads), WorstGap(planned->values, want),
+                Nmse(planned->values, want));
+  }
+}
+
 }  // namespace
 }  // namespace llmp

@@ -169,8 +169,8 @@ struct MlaTile {
   int columns = 2;
 };
 
-// The ratio-20 branch is upstream's own rule for GLM-4.7-Flash, copied as it is; do not
-// generalize it (the capability admits only ratio 20).
+// The ratio-20 branch is upstream's own rule for GLM-4.7-Flash, copied as it is;
+// AcceptMlaAttention admits ratio 20 and ratio % 16 == 0 (group-16).
 MlaTile ChooseMlaTile(int cc, std::int64_t head, std::int64_t rows, std::int64_t cells,
                       std::int64_t ratio) {
   int group = 4;

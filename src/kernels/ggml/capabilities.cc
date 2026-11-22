@@ -1310,11 +1310,11 @@ bool AcceptsCommonAttention(const ex::CapabilityQuery& q) {
   return CommonAttention(q, false) && !PrefersVectorDecode128(q);
 }
 // Absorbed MLA, a mask and no sinks, at the two shapes upstream compiles for it:
-// - Q and K of 576, V the first 512 columns of K's own cells (GLM-4.7-Flash), 20 query heads
-//   over one KV head. The ratio of 20 is the only one qualified (tests/unit/glm_mla_gpu_test.cc):
-//   the tile choice for it is upstream's own rule for GLM-4.7-Flash (fattn.cu `case 576`,
-//   gqa_ratio == 20), and the other ratios' partial or exact group tiles are untested paths, so
-//   they keep the decomposed form until they have shapes (review S1).
+// - Q and K of 576, V the first 512 columns of K's own cells (GLM-4.7-Flash's 20 heads, or
+//   a multiple of 16 query heads over one KV head such as Kimi-Linear's 32 or DeepSeek's 128;
+//   qualified in tests/unit/glm_mla_gpu_test.cc): the tile choice is upstream's fattn.cu
+//   `case 576` (GLM's ratio-20 rule, or group 16 when ratio % 16 == 0). Other ratios' partial
+//   group tiles keep the decomposed form until they have shapes (review S1).
 // - Q and K of 320, V of 256 over the same cells (Mistral Small 4's 256-wide latent plus its
 //   64-wide rotary part), one KV head and a ratio that is a multiple of 32: fattn.cu `case 320`
 //   groups 32 query heads to a tile and asserts the ratio (qualified at 32 and 64 by
@@ -1351,7 +1351,7 @@ bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
     return false;
   if (key->ne[1] % 256 != 0) return false;
   if (key->ne[2] != 1) return false;
-  if (wide && query->ne[2] != 20) return false;
+  if (wide && query->ne[2] != 20 && query->ne[2] % 16 != 0) return false;
   if (narrow && query->ne[2] % 32 != 0) return false;
   // The mask pre-pass reads whole query tiles of up to 16 rows (group 4).
   if (query->ne[1] >= 1024 && mask->ne[1] / 16 < (query->ne[1] - 1) / 16 + 1) return false;
