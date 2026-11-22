@@ -448,9 +448,11 @@ TEST(ComponentsQwen38Test, GdnOutputGateIsExplicitAndDoesNotInheritSigmoidEviden
     Compare(*in, GdnFormats(Encoding::kF32), cells, steps, kTolerance, kTolerance, {}, kGdnRanges);
     for (const auto& site : in->def->numerical) {
       ASSERT_FALSE(site.roles.empty());
+      const bool silu_only = site.change == ir::NumericalChange::kBf16ProductInputAndResult &&
+                             site.encodings.front() == Encoding::kFp8Scaled;
       EXPECT_EQ(NumericalSiteApplies(site, *in, ir::Primitive(ir::Op::kMatMul), site.roles.front(),
                                      site.encodings.front()),
-                std::string_view(gate) == "sigmoid");
+                std::string_view(gate) == (silu_only ? "silu" : "sigmoid"));
     }
   }
   auto legacy = MakeInstance(Gdn(), kFacts, Site::kLayer, 0, 1);
