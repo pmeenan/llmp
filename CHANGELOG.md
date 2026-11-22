@@ -11,6 +11,8 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- **Added:** gpt-oss-20b MXFP4 (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`, artifact `c6e2d930…`, content `657d934f…`) approved in `runtime/approvals.cc` as `gpt-oss-20b-mxfp4` (slice APPR-GO20B, envelope 8,192 context and four owners): passes the pre-registered 5-geometry quality gate against `llama.cpp` v0.6.0 on short and depth, and every speed cell against `llama-server` b11429 (8K prefill 1.158x, 8K decode 1.100x, C1/C2/C4 1.153x/1.216x/1.263x).
+
 - **Added:** Qwen3.8-27B FP8 (`Qwen/Qwen3.8-27B-FP8@017b9c7a`, artifact `d79f7cff…`, content `440d1d7b…`) approved in `runtime/approvals.cc` as `qwen3.8-27b-fp8` (slice APPR-Q27-FP8, envelope 8,192 context and four owners): passes the 20-document multi-geometry quality gate (NV4-REGATE) and every D-085 speed cell against vLLM v0.33.0 (FP8-PREFILL: 8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x).
 
 - **Added:** Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, official NVFP4 + MXFP8 ModelOpt, text only) imports through its mapping (looped layers 6-17 x 3 as 48 visits, block attention residuals, message gates; slice INK-4b) and is quality-gated against vLLM (not yet approved: speed, the drafter and images are open). A mapping may declare a small dense table's stored convention (`TensorRule::relayout`: transposed, or lag-major taps reversed), widened to F32 at import. **Fixed:** a de-interleaved NVFP4 gate/up table (ModelOpt parameter groups) now writes its block scales in the scale atoms its layout declares (RE-094); a chat template ending a turn with two adjacent control tokens now stops at the first.

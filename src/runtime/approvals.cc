@@ -731,6 +731,15 @@ constexpr std::array kGptOss120bGgufSources{
                   63387346208ULL},
 };
 
+// ggml-org/gpt-oss-20b-GGUF@ef9b12f2ff56c69cf32153a02784e7a3c88bf524 (GO-20B,
+// docs/experiments/m35-go20b): MXFP4 experts, Q8_0 attention and head, F32
+// norms, biases, router and sinks; no folds, experts sliced at import.
+constexpr std::array kGptOss20bGgufSources{
+    SourceReceipt{"gpt-oss-20b-MXFP4.gguf",
+                  "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
+                  12109566624ULL},
+};
+
 // unsloth/GLM-4.7-Flash-GGUF@0d32489e Q8_0 (F5, docs/experiments/
 // m35-glm-4-7-flash): Q8_0 projections, embedding and head, F32 norms, router
 // and expert bias; no folds, no NextN block in the file.
@@ -1111,6 +1120,9 @@ constexpr std::uint32_t kQwen38DenseTrellisOwners = 4;
 // Qwen3.8-27B FP8's measured envelope (C4 decode, 8,192-token prefill; NV4-REGATE, FP8-PREFILL).
 constexpr std::uint32_t kQwen38DenseFp8Context = 8192;
 constexpr std::uint32_t kQwen38DenseFp8Owners = 4;
+// gpt-oss-20b MXFP4's measured envelope (C4 decode, 8,192-token prefill; GO-20B).
+constexpr std::uint32_t kGptOss20bMxfp4Context = 8192;
+constexpr std::uint32_t kGptOss20bMxfp4Owners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -1634,6 +1646,22 @@ constexpr std::array kApprovals{
              .spec = "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78",
              .max_context = 131072,
              .max_slots = 12},
+    // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
+    // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
+    // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;
+    // speed against llama-server b11429 passes every cell (8K prefill 1.158x,
+    // 8K decode 1.100x, C1/C2/C4 1.153x/1.216x/1.263x); envelope C4 at 8,192
+    // context as measured.
+    Approval{.name = "gpt-oss-20b-mxfp4",
+             .label = "gpt-oss 20B GGUF",
+             .architecture = "gpt-oss",
+             .container = "gguf",
+             .sources = kGptOss20bGgufSources,
+             .tensors = 387,
+             .inventory = "c427aa0dea69b60fe419fd482acac3c582f371fef4971509b09e665d6a28fbed",
+             .spec = "2005bfc02f4649663d415185fe1dfdda41d790e024aaa169959ee69e977aad68",
+             .max_context = kGptOss20bMxfp4Context,
+             .max_slots = kGptOss20bMxfp4Owners},
     // Muse Glimmer 30B Q4_K_M (F3, docs/experiments/m35-muse-glimmer-30b/README.md):
     // the trained context and twelve owners.
     Approval{.name = "muse-glimmer-30b-q4_k_m",
