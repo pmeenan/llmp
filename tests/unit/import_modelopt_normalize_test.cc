@@ -69,10 +69,12 @@ TEST(ImportModelOptNormalizeTest, NativeRelaidTargetValidatesAcrossCompleteTarge
   EXPECT_EQ(f.source.folds,
             (std::vector<std::string>{"gdn.value_heads_tiled", "norm.plus_one", "ssm.a_neg_exp"}));
   for (const auto& t : f.source.tensors)
+    // ssm_norm is widened to F32 at import (NORMW-3/NORMW-6; qwen38_fixture.h).
     if (t.name.ends_with("ssm_a") || t.name.ends_with("attn_q_norm.weight") ||
-        t.name.ends_with("hc_attn_norm.weight") || t.name == "output_hc_norm.weight")
+        t.name.ends_with("hc_attn_norm.weight") || t.name == "output_hc_norm.weight" ||
+        t.name.ends_with("ssm_norm.weight"))
       EXPECT_EQ(t.format.encoding, Encoding::kF32) << t.name;
-    else if (t.name.ends_with("ssm_norm.weight") || t.name.ends_with("attn_norm.weight"))
+    else if (t.name.ends_with("attn_norm.weight"))
       EXPECT_EQ(t.format.encoding, Encoding::kBF16) << t.name;
   EXPECT_EQ(f.source.tensors.size(), 1789U);
   auto spec = spec::Synthesize(mapping, f.source, f.values);
