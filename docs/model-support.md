@@ -2089,8 +2089,16 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   quality gate against transformers BF16 sdpa and vLLM v0.33.0 (mean |dNLL| 0.1163 against 0.1617, hard rows
   172.7 against 209, |PPL %| 0.295 against 1.933) and every D-085 speed cell against vLLM v0.33.0
   (8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x, bit-identical to `main`); approved in
-  `runtime/approvals.cc` as `qwen3.8-27b-fp8`, envelope 8,192 context and four owners. NVFP4 (passes NV4-REGATE
-  quality; speed open) and MLX stay open as above.
+  `runtime/approvals.cc` as `qwen3.8-27b-fp8`, envelope 8,192 context and four owners. **NVFP4 approved (NV4-REGATE +
+  Q27-NV4-BF16, 2026-11-22, [NV4-REGATE](experiments/m35-nv4regate/README.md),
+  [Q27-NV4-BF16](experiments/m35-q27-nv4-bf16/README.md)):** `nvidia/Qwen3.8-27B-NVFP4@482ca0f3` (`16271518...`, content
+  `2fb02f64...`) passes the 20-document multi-geometry quality gate against transformers BF16 sdpa and vLLM v0.33.0
+  (mean |dNLL| 0.2656 against 0.3307, hard rows 1,434.5 against 1,729, |PPL %| 2.605 against 4.309), passes the short
+  (1,023 targets: PPL −0.147% vs vLLM, mean |dNLL| 0.1697 ≤ 0.200, hard 31 ≤ 84) and depth (9,215 targets: PPL −0.135%
+  vs vLLM, mean |dNLL| 0.1927 ≤ 0.253, hard 429 ≤ 1,194) gates against vLLM v0.33.0, and passes every D-085 speed cell
+  against vLLM v0.33.0 (8K prefill 3,078.40 tok/s / 0.965x, C1 11.92 tok/s / 0.976x, C2 22.80 tok/s / 0.969x, C4 41.28
+  tok/s / 0.920x, `greedy_ok: true`); approved in `runtime/approvals.cc` as `qwen3.8-27b-nvfp4`, envelope 8,192 context
+  and four owners. MLX stays open as above.
 
 ## Ornith 1.5 35B-A3B
 

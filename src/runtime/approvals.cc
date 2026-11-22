@@ -505,6 +505,39 @@ constexpr std::array kQwen38DenseFp8Sources{
                   "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
 };
 
+// Qwen3.8-27B NVFP4 (NV4-REGATE, Q27-NV4-BF16): nvidia/Qwen3.8-27B-NVFP4@482ca0f3.
+constexpr std::array kQwen38DenseNvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", 8952ULL},
+    SourceReceipt{"config.json", "71fa01bb64de20971045cd82a82c0ebb25a54e1b0a3f09ef23cf5479e9c54df8",
+                  87506ULL},
+    SourceReceipt{"generation_config.json",
+                  "8a3a817a9d330f6f9e62f048fe62a48594946c4a5c4cb314a8011316d5094986", 214ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "5f4aaa9e462ddb26a9790ab459eee69d100b9ade7541f0c86038e925c013f80b", 53760ULL},
+    SourceReceipt{"model-00001-of-00003.safetensors",
+                  "7d0fd155118901373eb0fd13ed3aae68f95be747bc205be72ebc41739c25ee80",
+                  9965652544ULL},
+    SourceReceipt{"model-00002-of-00003.safetensors",
+                  "98a7e9486baa860c792c9463a770cb9d017696bdd17606300a5b9334149f4c27",
+                  9985757064ULL},
+    SourceReceipt{"model-00003-of-00003.safetensors",
+                  "0506ad35dc21469708e7813bd76c592cef08bd0317b4a1fe899745ebe2435271",
+                  1970287672ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "7aa103a2582b7d26631988de33dea19e8a308ee9c239e8e14feb374af30905e2", 214866ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"processor_config.json",
+                  "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1", 1191ULL},
+    SourceReceipt{"tokenizer.json",
+                  "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3", 12809320ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "e5d078b00e6c1223b32444db8c1001dc71d86ceef8ee706b5bf084c3a43a1f9c", 1121ULL},
+    SourceReceipt{"video_preprocessor_config.json",
+                  "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
+};
+
 constexpr std::array kQwen2Fp16Sources{
     SourceReceipt{"qwen2.5-0.5b-instruct-fp16.gguf",
                   "8e0ae26000627ed62de0e78e41860af70094558b9d2913385c842a6aa06cf3fc",
@@ -1151,6 +1184,18 @@ constexpr std::array kModelOptRelayouts{
     ApprovedTransform{"split", 818,
                       "250aa4d1f4c6a0de08e4139dc36f7f5de636a0a9afa7f992b0bd42b33675003d"},
 };
+constexpr std::array kQwen38DenseNvfp4FoldTensors{
+    ApprovedTransform{"gdn.value_heads_tiled", 528,
+                      "10955ef4908d18a30326a6c8bf30a1a795353ab16f62329df7de97d67b9e9ab9"},
+    ApprovedTransform{"norm.plus_one", 161,
+                      "2b871653c2084054b0b937515e848805ce6f78600a8d16e84e1001ae280e6c26"},
+    ApprovedTransform{"ssm.a_neg_exp", 48,
+                      "ec4645c0aa1beff7c478f4c167f2e92e8b0cdaf6d8725a5180ff5f04078ed1ac"},
+};
+constexpr std::array kQwen38DenseNvfp4Relayouts{
+    ApprovedTransform{"split", 579,
+                      "632554ee8be5669a848dec1c58c4d73a748e71bb5ff99cb4dc278a2e7b97f0f0"},
+};
 // Its routed experts' input scales: the W4A4 grouped GEMM's policy rule.
 constexpr std::array<std::string_view, 1> kModelOptGates{"llmp.qwen4exp.expert_activation_scales"};
 // The drafter's: its nine norms folded, its one MoE's two tables relaid.
@@ -1193,6 +1238,9 @@ constexpr std::uint32_t kQwen38DenseTrellisOwners = 4;
 // Qwen3.8-27B FP8's measured envelope (C4 decode, 8,192-token prefill; NV4-REGATE, FP8-PREFILL).
 constexpr std::uint32_t kQwen38DenseFp8Context = 8192;
 constexpr std::uint32_t kQwen38DenseFp8Owners = 4;
+// Qwen3.8-27B NVFP4's measured envelope (C4 decode, 8,192-token prefill; NV4-REGATE, Q27-NV4-BF16).
+constexpr std::uint32_t kQwen38DenseNvfp4Context = 8192;
+constexpr std::uint32_t kQwen38DenseNvfp4Owners = 4;
 // gpt-oss-20b MXFP4's measured envelope (C4 decode, 8,192-token prefill; GO-20B).
 constexpr std::uint32_t kGptOss20bMxfp4Context = 8192;
 constexpr std::uint32_t kGptOss20bMxfp4Owners = 4;
@@ -1371,6 +1419,25 @@ constexpr std::array kApprovals{
              .spec = "6421e643ab480a5914e9fa8d89948235c0a02ce382744ad9df39655abb1ad310",
              .max_context = kQwen38DenseFp8Context,
              .max_slots = kQwen38DenseFp8Owners},
+    // Qwen3.8-27B NVFP4 (NV4-REGATE + Q27-NV4-BF16): quality against transformers BF16 sdpa
+    // (Qwen/Qwen3.8-27B@37561816) and vLLM v0.33.0 on the pre-registered 20-document corpus
+    // (20,460 rows, docs/experiments/m35-nv4regate) and against vLLM v0.33.0 on short (1,023
+    // targets) and depth (9,215 targets, docs/experiments/m35-q27-nv4-bf16); speed against vLLM
+    // v0.33.0 passes every D-085 cell (8K prefill 3,078.40 tok/s / 0.965x, C1/C2/C4
+    // 0.976x/0.969x/0.920x, greedy_ok: true); envelope C4 at 8,192 context as measured.
+    Approval{.name = "qwen3.8-27b-nvfp4",
+             .label = "Qwen3.8 27B NVFP4",
+             .architecture = "qwen3_5",
+             .container = "safetensors",
+             .folds = kQwenNativeFolds,
+             .sources = kQwen38DenseNvfp4Sources,
+             .fold_tensors = kQwen38DenseNvfp4FoldTensors,
+             .relayouts = kQwen38DenseNvfp4Relayouts,
+             .tensors = 1445,
+             .inventory = "05d68fefb374ce9041fd9fbad6b707fea355923f252584038e7b0a51f00105de",
+             .spec = "79798be96ce47552b73f2b1e685de9d9d2e63f63e01a8648444be0a540b98105",
+             .max_context = kQwen38DenseNvfp4Context,
+             .max_slots = kQwen38DenseNvfp4Owners},
     // Gemma 4 31B EXL3 2.50 bpw mul1 and 3.00 bpw mcg: the first two gates' misses (1-3 of
     // 5,115 hard rows against the truth-spread bounds) stand on their corpora; on the
     // 20-document large-corpus re-gate (20,460 rows, the truth's eager-against-sdpa spread added
