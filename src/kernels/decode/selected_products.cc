@@ -137,11 +137,10 @@ void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y)
 std::optional<std::array<void*, 2>> CurrentActivations(const ActivationGeometry& g) {
   if (!g.x || !g.y) return std::nullopt;
   const auto x = g.x.facts(), y = g.y.facts();
-  const std::uint64_t y_align = g.y_type == StorageType::kBF16 ? 16U : 4U;
   if (!x.current || !y.current || !x.extent || !y.extent || x.type != g.x_type ||
       y.type != g.y_type || x.ne != g.x_ne || y.ne != g.y_ne || x.nb != g.x_nb || y.nb != g.y_nb ||
       *x.extent < g.x_bytes || x.bytes < g.x_bytes || *y.extent < g.y_bytes ||
-      y.bytes < g.y_bytes || AddressOf(x) % 16 != 0 || AddressOf(y) % y_align != 0)
+      y.bytes < g.y_bytes || AddressOf(x) % 16 != 0 || AddressOf(y) % 4 != 0)
     return std::nullopt;
   return std::array{x.data, y.data};
 }
@@ -243,11 +242,21 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     if (g.rows < 1 || g.rows > kMaxMatrixRows) return Reject("matrix product rows out of range");
   }
 
-  const bool bf16_y = (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
-                       tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
-                      y.desc.format.encoding == format::Encoding::kBF16;
+  const bool bf16_y_cutlass =
+      (tmpl == Template::kFp4Gemm || tmpl == Template::kPreparedFp4Gemm ||
+       tmpl == Template::kFp8Gemm || tmpl == Template::kPreparedFp8Gemm) &&
+      y.desc.format.encoding == format::Encoding::kBF16;
+  const bool bf16_y_dequant =
+      tmpl == Template::kDequantGemm && y.desc.format.encoding == format::Encoding::kBF16 &&
+      DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
+      !g.weight.format.params.f16_activations && !g.weight.format.params.zero_point &&
+      g.weight.format.params.bits == 4 &&
+      (g.weight.format.params.group == 32 ||
+       (g.weight.format.params.group >= 64 && (g.weight.format.params.group % 64) == 0)) &&
+      (g.k % 64) == 0;
+  const bool bf16_y = bf16_y_cutlass || bf16_y_dequant;
   if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
-      (bf16_y && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||
+      (bf16_y_cutlass && g.outputs % 8 != 0) || y.desc.format.layout != format::Layout::kDense ||
       !ir::IsContiguous(y.desc) || !y.parts.empty() ||
       y.desc.shape().ne != ir::ShapeOf({g.outputs, g.rows, g.batches2, g.batches3}).ne ||
       ir::Elements(y.desc.shape()) != g.outputs * (total_x_elems / g.k))

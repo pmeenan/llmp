@@ -294,6 +294,12 @@ Status LaunchGemm(const GemmArgs& args, Stream stream);
 // LaunchGemm's checks, queueing nothing.
 Status CheckGemm(const GemmArgs& args, Stream stream);
 
+// Q35-MLX-PF4: fused 4-bit bias-mode BF16 affine dense prefill MMA kernel
+// (128x128x64 tiles, cp.async raw codes and optional BF16 input).
+bool AffineDensePipeFits(const Operand& w);
+std::uint32_t AffineDeviceArch();
+Status LaunchAffineDensePipe(const Args& args, Stream stream);
+
 using Launcher = Status (*)(const Args& args, Stream stream);
 
 // A decoder's launchers, one per template (indexed by Template); its

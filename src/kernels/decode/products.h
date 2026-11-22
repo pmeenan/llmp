@@ -149,6 +149,8 @@ struct Product {
   // For RunFp4Gemm / RunFp8Gemm plain/prepared, y_bf16 holds BF16 output.
   const void* x_bf16 = nullptr;
   const void* up_bf16 = nullptr;
+  // RunDequantGemm (Q35-MLX-PF4, 4-byte aligned) / RunFp4Gemm / RunFp8Gemm
+  // (Q27-NV4-BF16, 16-byte aligned): BF16 output rows.
   void* y_bf16 = nullptr;
 };
 

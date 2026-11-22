@@ -1918,4 +1918,92 @@ std::expected<void, KernelFailure> CheckRmsNormMulF16(const ggml_tensor* norm,
   return {};
 }
 
+bool RmsNormMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* bf16) {
+  if (norm == nullptr || mul == nullptr || bf16 == nullptr || norm->op != GGML_OP_RMS_NORM ||
+      mul->op != GGML_OP_MUL || LlmpOpOf(bf16) != LlmpOp::kBf16 || bf16->src[0] != mul ||
+      (mul->src[0] != norm && mul->src[1] != norm))
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  return x != nullptr && weight != nullptr && x->type == GGML_TYPE_F32 &&
+         weight->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+         bf16->type == GGML_TYPE_BF16 && ggml_is_contiguous(bf16) && ggml_is_contiguous(mul) &&
+         ggml_are_same_shape(bf16, mul) && ggml_are_same_shape(mul, norm) &&
+         x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0 && x->ne[2] == 1 &&
+         x->ne[3] == 1 && x->ne[1] >= 1 && x->ne[1] <= INT32_MAX && x->ne[0] >= 1 &&
+         x->ne[0] <= INT32_MAX - 1024 && weight->ne[0] == x->ne[0] &&
+         ggml_nelements(weight) == weight->ne[0] && weight->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckRmsNormMulBf16(const ggml_tensor* norm,
+                                                       const ggml_tensor* mul,
+                                                       const ggml_tensor* bf16) {
+  if (auto checked = CheckRmsNormMul(norm, mul); !checked) return checked;
+  if (auto checked = CheckBf16(bf16); !checked) return checked;
+  if (!RmsNormMulBf16Pairs(norm, mul, bf16))
+    return Rejected("llmp.rms_norm_mul_bf16 converts packed 2-D norm rows times a row weight");
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(bf16, norm->src[0]) || detail::Overlap(bf16, weight) ||
+      detail::Overlap(bf16, mul))
+    return Rejected("llmp.rms_norm_mul_bf16's BF16 rows overlap an operand");
+  return {};
+}
+
+bool AddRmsNormMulBf16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
+                            const ggml_tensor* bf16) {
+  if (add == nullptr || norm == nullptr || add->op != GGML_OP_ADD || norm->src[0] != add ||
+      !RmsNormMulBf16Pairs(norm, mul, bf16))
+    return false;
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  return a != nullptr && b != nullptr && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+         add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_are_same_shape(a, add) &&
+         ggml_are_same_shape(b, add) && a->nb[0] == sizeof(float) &&
+         a->nb[1] % sizeof(float) == 0 && b->nb[0] == sizeof(float) &&
+         b->nb[1] % sizeof(float) == 0;
+}
+
+std::expected<void, KernelFailure> CheckAddRmsNormMulBf16(const ggml_tensor* add,
+                                                          const ggml_tensor* norm,
+                                                          const ggml_tensor* mul,
+                                                          const ggml_tensor* bf16) {
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckRmsNormMulBf16(norm, mul, bf16); !checked) return checked;
+  if (!AddRmsNormMulBf16Pairs(add, norm, mul, bf16))
+    return Rejected("llmp.add_rms_norm_mul_bf16 requires packed 2-D F32 add into norm+bf16");
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(add, a) || detail::Overlap(add, b) || detail::Overlap(add, weight) ||
+      detail::Overlap(add, mul) || detail::Overlap(add, bf16) || detail::Overlap(bf16, a) ||
+      detail::Overlap(bf16, b) || detail::Overlap(mul, a) || detail::Overlap(mul, b))
+    return Rejected("llmp.add_rms_norm_mul_bf16 outputs overlap an operand");
+  return {};
+}
+
+bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul) {
+  if (sig == nullptr || mul == nullptr || sig->op != GGML_OP_UNARY ||
+      ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
+      (mul->src[0] != sig && mul->src[1] != sig))
+    return false;
+  const ggml_tensor* g = sig->src[0];
+  const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+  return g != nullptr && x != nullptr && g->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+         sig->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && ggml_is_contiguous(g) &&
+         ggml_is_contiguous(x) && ggml_is_contiguous(mul) && ggml_are_same_shape(g, x) &&
+         ggml_are_same_shape(x, mul) && ggml_nelements(mul) > 0 && ggml_nelements(mul) <= INT32_MAX;
+}
+
+std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul) {
+  if (auto checked = CheckUnary(sig); !checked) return checked;
+  if (auto checked = CheckBinary(mul, GGML_OP_MUL); !checked) return checked;
+  if (!SigmoidMulPairs(sig, mul))
+    return Rejected("llmp.sigmoid_mul requires contiguous F32 sigmoid and mul of matching shape");
+  const ggml_tensor* g = sig->src[0];
+  const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(mul, g) || detail::Overlap(mul, x))
+    return Rejected("llmp.sigmoid_mul output overlaps an operand");
+  return {};
+}
+
 }  // namespace llmp::kernels::ggml

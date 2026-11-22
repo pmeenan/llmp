@@ -4208,7 +4208,8 @@ std::optional<Match> Bf16RowsMatch(const MatchContext& c, NodeId anchor) {
   const ir::Node& p = c.node(anchor);
   if (p.key != Prim(Op::kMatMul) || c.taken(anchor) ||
       c.tensor(p.out[0]).format.encoding != Encoding::kF32 ||
-      !ir::PreparedRows(c.tensor(p.src[1]).format)) {
+      (!ir::PreparedRows(c.tensor(p.src[1]).format) &&
+       c.tensor(p.src[1]).format.encoding != Encoding::kBF16)) {
     return std::nullopt;
   }
   // Its readers through reshapes and views (an owner's rows): a

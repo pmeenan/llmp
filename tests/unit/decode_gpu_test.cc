@@ -1119,6 +1119,84 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
   ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
 
+TEST_F(DecodeGpuTest, AffineDensePipeMatchesTileAndSupportsBf16InOut) {
+  if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
+  for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {
+    for (const std::uint64_t rows : {std::uint64_t{19}, std::uint64_t{137}}) {
+      constexpr std::uint64_t kK = 256;
+      constexpr std::uint64_t kNTotal = 149;
+      constexpr std::uint64_t kFirstRow = 7;
+      constexpr std::uint64_t kOut = 135;
+      SCOPED_TRACE(std::format("group={} rows={}", group, rows));
+      // 4-bit bias-mode BF16-scale affine weight.
+      const auto w = Upload(
+          MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+      const Inputs x = MakeInputs(rows, kK, rng_);
+      const Buffer y_tile(rows * kOut * sizeof(float));
+      const Buffer y_f32(rows * kOut * sizeof(float));
+      const Buffer y_bf16_in(rows * kOut * sizeof(float));
+      const Buffer x_bf16(rows * kK * sizeof(std::uint16_t));
+      const Buffer y_bf16_out(rows * kOut * sizeof(std::uint16_t));
+      ASSERT_TRUE(decode::RunMatrix({.weight = w->weight(),
+                                     .first = kFirstRow,
+                                     .outputs = kOut,
+                                     .x = x.device->as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x.stride,
+                                     .y = y_tile.as<float>(),
+                                     .y_stride = kOut},
+                                    decode::MatrixPath::kMma, nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                              .rows = static_cast<std::uint32_t>(rows),
+                                              .x_stride = x.stride,
+                                              .k = static_cast<std::uint32_t>(kK),
+                                              .out = x_bf16.as<void>(),
+                                              .f16 = false},
+                                             nullptr)
+                      .has_value());
+      const auto op = decode::OperandOf(w->weight());
+      ASSERT_TRUE(op.has_value()) << op.error();
+      decode::Args a;
+      a.w = *op;
+      a.first = static_cast<std::uint32_t>(kFirstRow);
+      a.outputs = static_cast<std::uint32_t>(kOut);
+      a.rows = static_cast<std::uint32_t>(rows);
+      a.x = x.device->as<float>();
+      a.x_stride = x.stride;
+      a.y = y_f32.as<float>();
+      a.y_stride = kOut;
+      ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+      a.x = nullptr;
+      a.x_bf16 = x_bf16.as<void>();
+      a.x_stride = kK;
+      a.y = y_bf16_in.as<float>();
+      ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+      a.y = nullptr;
+      a.y_bf16 = y_bf16_out.as<void>();
+      ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+      const auto ref = y_tile.Get<float>();
+      const auto got_f32 = y_f32.Get<float>();
+      const auto got_bf16_in = y_bf16_in.Get<float>();
+      const auto got_bf16_out = y_bf16_out.Get<std::uint16_t>();
+      ASSERT_EQ(got_f32.size(), ref.size());
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_f32[i]), std::bit_cast<std::uint32_t>(ref[i]))
+            << "F32 input mismatch at " << i;
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_bf16_in[i]),
+                  std::bit_cast<std::uint32_t>(ref[i]))
+            << "BF16 input mismatch at " << i;
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(ref[i]);
+        const std::uint16_t want_bf16 =
+            static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+        ASSERT_EQ(got_bf16_out[i], want_bf16) << "BF16 output mismatch at " << i;
+      }
+    }
+  }
+}
+
 // This is a distinct approximate arithmetic contract. It does not reuse or
 // relax the exact F32 decoder bounds above.
 TEST_F(DecodeGpuTest, I16WorkspaceCaptureGuardsAndIndependentPrecision) {

@@ -88,6 +88,45 @@ LLMP_GGML_RECIPE(kRmsNormMulF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert)
                    return RunRmsNormMulF16(launch, n[0], n[1], n[2]);
                  }))
 
+LLMP_GGML_RECIPE(kRmsNormMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "RmsNormMulBf16Kernel<true>: ggml.rms_norm_mul.fused's F32 rows (GGML's "
+                 "reduction order) and llmp.bf16's RN BF16 copy in one launch; paired by "
+                 "lowering only",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulBf16(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulBf16(launch, n[0], n[1], n[2], true);
+                 }))
+
+LLMP_GGML_RECIPE(kRmsNormMulBf16ElideName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "RmsNormMulBf16Kernel<false>: ggml.rms_norm_mul.fused + llmp.bf16 in one "
+                 "launch, eliding dead F32 mul output; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckRmsNormMulBf16(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormMulBf16(launch, n[0], n[1], n[2], false);
+                 }))
+
+LLMP_GGML_RECIPE(kAddRmsNormMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "AddRmsNormMulBf16Kernel<true>: ggml.add + ggml.rms_norm_mul.fused + llmp.bf16 "
+                 "in one launch, writing F32 sum, F32 mul and BF16 rows; paired by lowering only",
+                 4, ([](ConstNodes n) { return CheckAddRmsNormMulBf16(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMulBf16(launch, n[0], n[1], n[2], n[3], true);
+                 }))
+
+LLMP_GGML_RECIPE(kAddRmsNormMulBf16ElideName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "AddRmsNormMulBf16Kernel<false>: ggml.add + ggml.rms_norm_mul.fused + llmp.bf16 "
+                 "in one launch, eliding dead F32 mul output; paired by lowering only",
+                 4, ([](ConstNodes n) { return CheckAddRmsNormMulBf16(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMulBf16(launch, n[0], n[1], n[2], n[3], false);
+                 }))
+
+LLMP_GGML_RECIPE(kSigmoidMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "SigmoidMulVec4Kernel: ggml.unary(sigmoid) + ggml.mul in one launch when sigmoid "
+                 "has mul as its sole reader; paired by lowering only",
+                 2, ([](ConstNodes n) { return CheckSigmoidMul(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSigmoidMul(launch, n[0], n[1]); }))
+
 LLMP_GGML_RECIPE(kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "F16CopyKernel: RN F32-to-F16 copy shared by F16-weight cuBLAS products "
                  "(experimental)",

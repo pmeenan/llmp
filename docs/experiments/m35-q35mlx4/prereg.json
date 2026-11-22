@@ -1,0 +1,38 @@
+{
+  "slice": "Q35-MLX-PF4",
+  "date": "2026-11-22",
+  "base_commit": "cd82102d",
+  "changes": [
+    "AffineDensePipeKernel (128x128x64, 2 blocks/SM, HFMA2 BF16 decode, af[2][4] ldmatrix prefetch) replacing DequantRows + cublasGemmEx for 4-bit bias-mode BF16 affine dense prefill on sm_121",
+    "HFMA2 BF16 decode + af[2][4] prefetch in AffineGroupedPipeKernel (bit-identical)",
+    "Fused AddRmsNormMulBf16, RmsNormMulBf16, SigmoidMulVec4, and vectorized Bf16KernelVec4 in GGML lowering (bit-identical)",
+    "BF16 GDN qkv/gate outputs from AffineDensePipeKernel via bf16_rows (rounds GDN qkv/gate prefill outputs to BF16 before GdnConv/GdnNormGate; D-126 numerical change)"
+  ],
+  "quality": {
+    "key": "q36-35b-mlx",
+    "phases": ["short", "depth"],
+    "chunk": 512,
+    "truth": {
+      "short": "truth-Qwen3.6-35B-A3B-short.jsonl",
+      "depth": "truth-Qwen3.6-35B-A3B-depth.jsonl"
+    },
+    "bounds_vs_truth": {
+      "note": "Against BF16 truth, new must not regress beyond main's measured distance + 0.002 mean_abs_nll_diff, +15 hard mismatches (near_tie 0.5), and +0.20 percentage points |ppl_delta_pct|, and must stay within TensorFold's distance to the same BF16 truth."
+    }
+  },
+  "speed": {
+    "host": "spark",
+    "rounds": 3,
+    "primary": {
+      "key": "q36-35b-mlx",
+      "cell": "8K prefill tok/s",
+      "pass": "median >= 1.05x main (cd82102d) with disjoint [min, max] ranges; C1/C2/C4 medians >= main min"
+    },
+    "neighbour": {
+      "key": "qwen38-27b-mlx",
+      "artifact": "7a8d3e67",
+      "cell": "8K prefill tok/s",
+      "pass": "median >= main min (no regression)"
+    }
+  }
+}

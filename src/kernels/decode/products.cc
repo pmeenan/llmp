@@ -494,14 +494,49 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
                                kMaxMatrixRows, p.first, p.first + p.outputs, op->rows));
   const bool f16 = p.weight.format.params.f16_activations;
   const bool bf16_input = p.x_bf16 != nullptr;
+  const bool bf16_output = p.y_bf16 != nullptr;
   if (bf16_input && (f16 || id == DecoderId::kAffinePermuted))
     return Refused("dequant gemm: BF16 input requires BF16 activations and non-permuted weight");
+  if (bf16_output && (id != DecoderId::kAffineSplit || f16 || !AffineDensePipeFits(*op) ||
+                      AffineDeviceArch() != 121))
+    return Refused("dequant gemm: BF16 output requires 4-bit bias-mode BF16 affine on sm_121");
   if (bf16_input) {
-    if (!Aligned(p.x_bf16, 16) || p.x_stride != op->k || p.y == nullptr || !Aligned(p.y, 4) ||
-        p.y_stride < p.outputs)
-      return Refused("dequant gemm: BF16 input or output is null, misaligned or short");
-  } else if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
-    return ok;
+    if (!Aligned(p.x_bf16, 16) || p.x_stride != op->k)
+      return Refused("dequant gemm: BF16 input is null, misaligned or strided");
+  } else {
+    if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride % 4 != 0 ||
+        (p.rows > 1 && p.x_stride < op->k))
+      return Refused("dequant gemm: F32 input is null, misaligned or short");
+  }
+  if (bf16_output) {
+    if (!Aligned(p.y_bf16, 4) || p.y_stride < p.outputs)
+      return Refused("dequant gemm: BF16 output is misaligned or short");
+  } else if (p.y == nullptr || !Aligned(p.y, 4) || (p.rows > 1 && p.y_stride < p.outputs)) {
+    return Refused("dequant gemm: F32 output is null, misaligned or short");
+  }
+  // Measured crossover on sm_121 (llmp_decode_templates --case affine):
+  // AffineDensePipeKernel wins up to 64M weights (K * N <= 2^26, e.g. 8192x8192
+  // and below) and at all shapes below 2048 rows; above 64M weights at large
+  // prefill batches (rows >= 2048), cuBLAS amortizes DequantRowsKernel and runs
+  // faster.
+  constexpr std::uint64_t kAffineDensePipeMaxWeightsAtLargeM = std::uint64_t{1} << 26U;
+  const bool dense_pipe_wins =
+      bf16_output || p.rows < 2048U ||
+      (static_cast<std::uint64_t>(op->k) * p.outputs <= kAffineDensePipeMaxWeightsAtLargeM);
+  if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
+      AffineDeviceArch() == 121 && dense_pipe_wins) {
+    Args a;
+    a.w = *op;
+    a.first = static_cast<std::uint32_t>(p.first);
+    a.outputs = static_cast<std::uint32_t>(p.outputs);
+    a.rows = static_cast<std::uint32_t>(p.rows);
+    a.x = bf16_input ? nullptr : p.x;
+    a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+    a.x_stride = p.x_stride;
+    a.y = bf16_output ? nullptr : p.y;
+    a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
+    a.y_stride = p.y_stride;
+    return LaunchAffineDensePipe(a, stream);
   }
   const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows, bf16_input);
   const void* x_span = bf16_input ? p.x_bf16 : static_cast<const void*>(p.x);

@@ -210,8 +210,7 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
                                    o.encoding == Encoding::kBF16 && o.layout == Layout::kDense &&
                                    Packed(o, 2);
       const bool ok_bf16_out = allow_bf16_out && o.encoding == Encoding::kBF16 &&
-                               o.layout == Layout::kDense && Packed(o, 2) &&
-                               (o.ne[0] == 0 || o.ne[0] % 8 == 0);
+                               o.layout == Layout::kDense && Packed(o, 2);
       if (!ok_f32 && !ok_bf16_grouped && !ok_bf16_out) return false;
     }
   }
@@ -219,6 +218,7 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
 }
 bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out);
 bool AcceptsProduct(const execution::CapabilityQuery& q);
+bool AffineGroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch);
 // kDequantGemm: the GEMM's output is the plain sum, so no tensor-scaled weight
 // (a GGML NVFP4 weight with one keeps the tiles, which apply it).
 // GGML NVFP4's form was measured on the GB10 only (Q35PF): elsewhere the tiles.
@@ -235,18 +235,21 @@ ir::ProductArithmetic DequantGemmArithmetic(const execution::CapabilityQuery& q)
 bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (w != nullptr) {
     if (w->params.tensor_scale) return false;
     if (w->layout == Layout::kGgmlNvfp4Blocks && (!kGgmlNvfp4DequantGemm || q.arch != 121))
       return false;
   }
-  if (x != nullptr && x->encoding == Encoding::kBF16) {
-    if (!Accepts(q)) return false;
+  if (bf16_y && (!w || !AffineGroupedPipeArch(*w, q.arch))) return false;
+  if ((x != nullptr && x->encoding == Encoding::kBF16) || bf16_y) {
+    if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
     if (!w || w->params.f16_activations || w->layout == Layout::kPermutedSplit) return false;
-    const auto* y = Operand(q, execution::kOutputOperand);
-    if (x->ne[0] == 0 || w->ne[0] == 0) return true;
-    if (!Packed(*x, 2) || x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3])
-      return false;
+    if (!x || x->ne[0] == 0 || w->ne[0] == 0) return true;
+    const bool bf16_x = x->encoding == Encoding::kBF16;
+    if (bf16_x ? !Packed(*x, 2) : !ProductRows(*x)) return false;
+    if (x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3]) return false;
     if (y && y->ne[0] && (y->ne != std::array{w->ne[1], x->ne[1], x->ne[2], x->ne[3]}))
       return false;
     if (q.params.size() >= sizeof(ir::ProductParams)) {
@@ -267,6 +270,10 @@ bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, glu ? 2 : 1);
   const auto* y = Operand(q, execution::kOutputOperand);
+  if (!allow_bf16_out && y != nullptr && y->encoding == Encoding::kBF16) return false;
+  if (allow_bf16_out && y != nullptr && y->encoding == Encoding::kBF16 && y->ne[0] != 0 &&
+      y->ne[0] % 8 != 0)
+    return false;
   if (!w || !x || x->ne[0] == 0 || w->ne[0] == 0) return true;  // shape-only query
   if (!ProductRows(*x) || x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3])
     return false;

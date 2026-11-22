@@ -271,6 +271,7 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     },
     "src/kernels/decode/decode_affine.cu": {
         0x64006400: "F16 pair of 1024.0 (the magic exponent a 4-bit code is ORed into)",
+        0x43004300: "BF16 pair of 128.0 (the magic exponent a 4-bit code is ORed into)",
         0x000F000F: "4-bit code mask in each half of a pair",
         254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
         0x7F800000: "F32 infinity bit pattern: the bound of the finite test on the magnitude bits",

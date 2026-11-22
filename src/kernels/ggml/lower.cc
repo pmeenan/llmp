@@ -4191,6 +4191,55 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(kRmsNormMulF16Name, std::move(want), origins); !e) return e;
       continue;
     }
+    const auto mul_dead = [&](std::size_t norm_step) {
+      const auto& nodes = plan_.steps[norm_step].nodes;
+      if (nodes.empty()) return false;
+      const TensorId out = p_.node(nodes.back()).out[0];
+      return out.valid() && readers_.at(out.v).size() == 1 &&
+             !std::ranges::contains(p_.outputs(), out) && !std::ranges::contains(p_.keep(), out);
+    };
+    if (impl.name == kAddName && want.size() == 1 && i + 2 < plan_.steps.size() &&
+        !consumed[i + 1] && !consumed[i + 2] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused &&
+        registry_.at(plan_.steps[i + 2].implementation).name == kBf16Name &&
+        plan_.steps[i + 1].lane == s.lane && plan_.steps[i + 2].lane == s.lane &&
+        wanted[i + 1].size() == 2 && wanted[i + 2].size() == 1 &&
+        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
+        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 2) &&
+        region_of(i) == region_of(i + 1) && region_of(i) == region_of(i + 2) &&
+        AddRmsNormMulBf16Pairs(want[0], wanted[i + 1][0], wanted[i + 1][1], wanted[i + 2][0])) {
+      const std::array origins{i, i + 1, i + 2};
+      want.push_back(wanted[i + 1][0]);
+      want.push_back(wanted[i + 1][1]);
+      want.push_back(wanted[i + 2][0]);
+      const std::string_view name =
+          mul_dead(i + 1) ? kAddRmsNormMulBf16ElideName : kAddRmsNormMulBf16Name;
+      if (auto e = emit(name, std::move(want), origins); !e) return e;
+      continue;
+    }
+    if (impl.name == kRmsNormMulFused && want.size() == 2 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] && registry_.at(plan_.steps[i + 1].implementation).name == kBf16Name &&
+        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
+        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
+        region_of(i) == region_of(i + 1) &&
+        RmsNormMulBf16Pairs(want[0], want[1], wanted[i + 1][0])) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      const std::string_view name = mul_dead(i) ? kRmsNormMulBf16ElideName : kRmsNormMulBf16Name;
+      if (auto e = emit(name, std::move(want), origins); !e) return e;
+      continue;
+    }
+    if (impl.name == kUnaryName && want.size() == 1 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] && registry_.at(plan_.steps[i + 1].implementation).name == kMulName &&
+        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
+        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
+        region_of(i) == region_of(i + 1) && mul_dead(i) &&
+        SigmoidMulPairs(want[0], wanted[i + 1][0])) {
+      const std::array origins{i, i + 1};
+      want.push_back(wanted[i + 1][0]);
+      if (auto e = emit(kSigmoidMulName, std::move(want), origins); !e) return e;
+      continue;
+    }
     if (impl.name == kDsv4CombineName && want.size() == 2 && i + 1 < plan_.steps.size() &&
         registry_.at(plan_.steps[i + 1].implementation).name == kDsv4HcPostNormF16Name &&
         plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2 &&
@@ -6538,6 +6587,19 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kRmsNormMulF16Name) {
       if (step.nodes.size() != 3) return Refused("a norm/F16 conversion without its three nodes");
       if (!measuring) valid = CheckRmsNormMulF16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kRmsNormMulBf16Name ||
+               step.implementation == kRmsNormMulBf16ElideName) {
+      if (step.nodes.size() != 3) return Refused("a norm/BF16 conversion without its three nodes");
+      if (!measuring) valid = CheckRmsNormMulBf16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kAddRmsNormMulBf16Name ||
+               step.implementation == kAddRmsNormMulBf16ElideName) {
+      if (step.nodes.size() != 4)
+        return Refused("an add/norm/BF16 conversion without its four nodes");
+      if (!measuring)
+        valid = CheckAddRmsNormMulBf16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
+    } else if (step.implementation == kSigmoidMulName) {
+      if (step.nodes.size() != 2) return Refused("a sigmoid/mul pair without its two nodes");
+      if (!measuring) valid = CheckSigmoidMul(step.nodes[0], step.nodes[1]);
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
       if (!measuring && step.implementation == kGatedDeltaNetLanesName) {

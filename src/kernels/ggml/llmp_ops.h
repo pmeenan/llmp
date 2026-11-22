@@ -711,6 +711,39 @@ std::expected<void, KernelFailure> RunRmsNormMulF16(LaunchContext& launch, ggml_
                                                     ggml_tensor* mul, ggml_tensor* copy);
 inline constexpr std::string_view kRmsNormMulF16Name = "llmp.rms_norm_mul_f16";
 
+// Q35-MLX-PF4: llmp.rms_norm_mul_bf16[.elide] and llmp.add_rms_norm_mul_bf16[.elide]:
+// pair ggml.rms_norm_mul.fused (+ optional preceding ggml.add) with llmp.bf16
+// in one launch, bit-identical to the separate recipes; the .elide variants
+// skip writing the dead F32 mul output when llmp.bf16 is its sole reader.
+bool RmsNormMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckRmsNormMulBf16(const ggml_tensor* norm,
+                                                       const ggml_tensor* mul,
+                                                       const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunRmsNormMulBf16(LaunchContext& launch, ggml_tensor* norm,
+                                                     ggml_tensor* mul, ggml_tensor* bf16,
+                                                     bool write_mul);
+bool AddRmsNormMulBf16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
+                            const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckAddRmsNormMulBf16(const ggml_tensor* add,
+                                                          const ggml_tensor* norm,
+                                                          const ggml_tensor* mul,
+                                                          const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunAddRmsNormMulBf16(LaunchContext& launch, ggml_tensor* add,
+                                                        ggml_tensor* norm, ggml_tensor* mul,
+                                                        ggml_tensor* bf16, bool write_mul);
+inline constexpr std::string_view kRmsNormMulBf16Name = "llmp.rms_norm_mul_bf16";
+inline constexpr std::string_view kRmsNormMulBf16ElideName = "llmp.rms_norm_mul_bf16.elide";
+inline constexpr std::string_view kAddRmsNormMulBf16Name = "llmp.add_rms_norm_mul_bf16";
+inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_norm_mul_bf16.elide";
+
+// Q35-MLX-PF4: llmp.sigmoid_mul: pair ggml.unary (sigmoid) + ggml.mul
+// (when sigmoid has mul as its sole reader) into one vectorized float4 launch.
+bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul);
+std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul);
+std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_tensor* sig,
+                                                 ggml_tensor* mul);
+inline constexpr std::string_view kSigmoidMulName = "llmp.sigmoid_mul";
+
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node);
