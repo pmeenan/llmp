@@ -1140,8 +1140,15 @@ D1, D2 and T9 landed; details in the audit above):
       the absorbed form's, peaks within 1.01x of main): 32K prefill 1.491x / 1.587x / 1.697x llama.cpp on
       MXFP4_MOE / Q4_K_M / Q8_0 (1.64-1.68x main), 8K 1.48x / 1.66x / 1.87x, decode and C1/C2/C4 within
       D-085 (C4 0.98x), Mistral Small 4 1.02x; quality 10 of 10 on all three. Dense F16 k_b/v_b absorbed
-      products tied (0.999x/1.000x) and were dropped. Open from GLM-MX: the 0026 mask hint and other
-      one-stage kernels, the GLM MXFP4 BF16 quality gate.
+      products tied (0.999x/1.000x) and were dropped.
+      *GLM-0026 (2026-11-21, [report](experiments/m35-glm0026/README.md)):* causal-mask hint
+      (`op_params[9]` proved from `Op::kMaskBuild` metadata; prevents 0.955x non-causal regression)
+      and whole-tile sync extended to `D576/512 ncols2==16` (1.66-1.70x 4K/4K, 1.15-1.17x 4K/8K),
+      `D320/256 ncols2==32` (1.67x / 1.21-1.28x), `D512/512 ncols2==4/8` (1.57-1.68x / 1.08-1.22x,
+      including `fattn_mma_q16.cuh`), and `D256/256 ncols2==1` (2.05-2.34x / 1.45-1.51x) at `2R >= C`.
+      Gemma 4 26B-A4B (`spark`, `glm0026-e2e2`, 3 rounds): 8K prefill **1.0184x** (3,961 vs 3,890
+      tok/s, disjoint), 32K 1.0017x, peak memory 0.990x. Open from GLM-MX: the GLM MXFP4 BF16
+      quality gate (BF16 checkpoint 59.9 GB absent from archive).
 - [ ] **Ornith/F2**: NVFP4 qualified on quality (F2q) and re-imported with W8A8 and F32 norms
       (NV4P-ORN, 2026-11-20; W8A8 default accepted by the owner (2026-11-20)): 8K prefill 1.39x the W8A16 import and within D-085 of vLLM (7,019
       against 7,507 tok/s); against the BF16 truth W8A8 is farther than W8A16 (98 against 81 hard,

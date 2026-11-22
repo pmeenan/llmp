@@ -35,6 +35,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -43,6 +44,7 @@
 #include "kernels/ggml/fa2_prefill.h"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/tensors.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -146,6 +148,9 @@ class Fixture {
   }
   kg::LaunchContext& launch() { return *launch_; }
   cudaStream_t native() const { return native_; }
+  void* flush() const { return flush_; }
+  cudaEvent_t start() const { return start_; }
+  cudaEvent_t stop() const { return stop_; }
   // XM2c: `layers` launches a sample, each after its own L2-displacing
   // write (as other layers' weights displace it between a step's attention
   // nodes), timed alone and summed; the median, min and max of the sums.
@@ -210,7 +215,7 @@ std::vector<ggml_fp16_t> Halves(const std::vector<float>& values) {
   return out;
 }
 
-void Run(Fixture& f, const Shape& s, int repeats) {
+void Run(Fixture& f, const Shape& s, int repeats, bool screen_0026) {
   auto arena = kg::TensorArena::Create(16).value();
   auto* c = arena.context();
   std::mt19937 rng(1);
@@ -219,46 +224,95 @@ void Run(Fixture& f, const Shape& s, int repeats) {
                     Random(sz(s.d, s.rows, s.hq), 0.5f, rng));
   auto* k = f.Place(ggml_new_tensor_4d(c, GGML_TYPE_F16, s.d, s.cells, s.hkv, 1),
                     Halves(Random(sz(s.d, s.cells, s.hkv), 0.5f, rng)));
-  auto* v = f.Place(ggml_new_tensor_4d(c, GGML_TYPE_F16, s.dv, s.cells, s.hkv, 1),
-                    Halves(Random(sz(s.dv, s.cells, s.hkv), 0.5f, rng)));
+  ggml_tensor* v = nullptr;
+  if (s.d == 576 && s.dv == 512) {
+    // MLA D576/512 requires V to be a view of K's first 512 columns.
+    v = ggml_view_4d(c, k, s.dv, s.cells, s.hkv, 1, k->nb[1], k->nb[2], k->nb[3], 0);
+  } else {
+    v = f.Place(ggml_new_tensor_4d(c, GGML_TYPE_F16, s.dv, s.cells, s.hkv, 1),
+                Halves(Random(sz(s.dv, s.cells, s.hkv), 0.5f, rng)));
+  }
   const int mask_rows = (s.rows + 31) / 32 * 32;
   std::vector<float> mask(sz(s.cells, mask_rows), -std::numeric_limits<float>::infinity());
-  const int off = s.cells - s.rows;
-  for (int r = 0; r < s.rows; ++r) {
-    const int hi = off + r + 1;
-    const int lo = s.window > 0 ? std::max(0, hi - s.window) : 0;
-    for (int cell = lo; cell < hi; ++cell)
-      mask[sz(r, s.cells) + static_cast<std::size_t>(cell)] = 0;
+  if (s.window == -2) {
+    // Non-causal full-visible mask (every cell visible, padded rows -inf).
+    for (int r = 0; r < s.rows; ++r) {
+      for (int cell = 0; cell < s.cells; ++cell)
+        mask[sz(r, s.cells) + static_cast<std::size_t>(cell)] = 0;
+    }
+  } else {
+    const int off = s.cells - s.rows;
+    for (int r = 0; r < s.rows; ++r) {
+      const int hi = off + r + 1;
+      const int lo = s.window > 0 ? std::max(0, hi - s.window) : 0;
+      for (int cell = lo; cell < hi; ++cell)
+        mask[sz(r, s.cells) + static_cast<std::size_t>(cell)] = 0;
+    }
   }
   ggml_tensor* m = nullptr;
-  if (s.window >= 0)
+  if (s.window >= 0 || s.window == -2)
     m = f.Place(ggml_new_tensor_4d(c, GGML_TYPE_F16, s.cells, mask_rows, 1, 1), Halves(mask));
   auto* node =
       f.Place(ggml_flash_attn_ext(c, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(s.d)), 0, 0));
   ggml_prec_set_acc(node, GGML_PREC_F32);
+  if (s.window >= 0) kg::SetFlashAttnCausalMask(node);
   if (s.sinks) {
     auto* sinks = f.Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, s.hq), Random(sz(s.hq), 1.0f, rng));
     ggml_flash_attn_ext_add_sinks(node, sinks);
   }
-  const bool common = s.d != 256 || s.hq == s.hkv;
-  const bool gqa2 = s.d == 256 && s.hq == 2 * s.hkv;
-  std::string kernel = common ? "mma_common" : gqa2 ? "mma_gqa2" : "mma";
-  auto plan = common ? kg::PlanFlashAttnMmaCommon(f.launch(), node)
-              : gqa2 ? kg::PlanFlashAttnMmaGqa2(f.launch(), node)
-                     : kg::PlanFlashAttnMma(f.launch(), node, false);
+  const bool mla = s.d == 576 || s.d == 320;
+  const bool common = !mla && (s.d != 256 || s.hq == s.hkv) && s.d != 512;
+  const bool gqa2 = !mla && s.d == 256 && s.hq == 2 * s.hkv;
+  std::string kernel = mla ? "mma_mla" : common ? "mma_common" : gqa2 ? "mma_gqa2" : "mma";
+  auto plan = mla      ? kg::PlanFlashAttnMmaMla(f.launch(), node)
+              : common ? kg::PlanFlashAttnMmaCommon(f.launch(), node)
+              : gqa2   ? kg::PlanFlashAttnMmaGqa2(f.launch(), node)
+                       : kg::PlanFlashAttnMma(f.launch(), node, false);
   if (!plan) {
     std::println("{},llmp,ERR,{}", s.name, plan.error().detail);
     return;
   }
   kernel += "/g" + std::to_string(plan->group) + "c" + std::to_string(plan->columns) +
             (plan->mask_prepass ? "p" : "") + "b" + std::to_string(plan->blocks);
-  const auto t = f.Measure(repeats, [&] {
-    const auto r = common ? kg::FlashAttnMmaCommon(f.launch(), node)
-                   : gqa2 ? kg::FlashAttnMmaGqa2(f.launch(), node)
-                          : kg::FlashAttnMma(f.launch(), node);
+  const auto run_once = [&]() {
+    const auto r = mla      ? kg::FlashAttnMmaMla(f.launch(), node)
+                   : common ? kg::FlashAttnMmaCommon(f.launch(), node)
+                   : gqa2   ? kg::FlashAttnMmaGqa2(f.launch(), node)
+                            : kg::FlashAttnMma(f.launch(), node);
     if (!r) std::println("{},llmp,ERR,{}", s.name, r.error().detail);
     return r.has_value();
-  });
+  };
+  if (screen_0026) {
+    // Alternated stream-K (op_params[9]=0) vs whole-tile (op_params[9]=1) on the same tensors.
+    std::vector<float> sk_ms, wt_ms;
+    for (int sample = -2; sample < repeats; ++sample) {
+      for (int arm = 0; arm < 2; ++arm) {
+        const bool whole = ((sample + arm) & 1) != 0;
+        node->op_params[kg::kFlashAttnCausalMaskParam] = whole ? 1 : 0;
+        Check(cudaMemsetAsync(f.flush(), 0, kFlush, f.native()));
+        Check(cudaEventRecord(f.start(), f.native()));
+        if (!run_once()) return;
+        Check(cudaEventRecord(f.stop(), f.native()));
+        Check(cudaEventSynchronize(f.stop()));
+        float ms = 0;
+        Check(cudaEventElapsedTime(&ms, f.start(), f.stop()));
+        if (sample >= 0) (whole ? wt_ms : sk_ms).push_back(ms);
+      }
+    }
+    std::ranges::sort(sk_ms);
+    std::ranges::sort(wt_ms);
+    const float sk_med = sk_ms[sk_ms.size() / 2];
+    const float wt_med = wt_ms[wt_ms.size() / 2];
+    const float speedup = sk_med / wt_med;
+    const bool disjoint = wt_ms.back() < sk_ms.front() || sk_ms.back() < wt_ms.front();
+    std::println(
+        "{},screen0026,sk={:.4f}[{:.4f}-{:.4f}],wt={:.4f}[{:.4f}-{:.4f}],ratio={:.4f}x,{},{}",
+        s.name, sk_med, sk_ms.front(), sk_ms.back(), wt_med, wt_ms.front(), wt_ms.back(), speedup,
+        disjoint ? "DISJOINT" : "OVERLAP", kernel);
+    std::fflush(stdout);
+    return;
+  }
+  const auto t = f.Measure(repeats, run_once);
   const double flops = 2.0 * (s.d + s.dv) * s.hq * VisiblePairs(s);
   if (t[0] >= 0) {
     std::println("{},llmp,{:.4f},{:.4f},{:.4f},{:.2f},{}", s.name, t[0], t[1], t[2],
@@ -345,10 +399,18 @@ void Run(Fixture& f, const Shape& s, int repeats) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::println(stderr, "usage: llmp_prefill_attention_bench SHAPES [REPEATS]");
+    std::println(stderr, "usage: llmp_prefill_attention_bench SHAPES [REPEATS] [--screen-0026]");
     return 2;
   }
-  const int repeats = argc > 2 ? std::atoi(argv[2]) : 9;
+  int repeats = 9;
+  bool screen_0026 = false;
+  for (int i = 2; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--screen-0026") {
+      screen_0026 = true;
+    } else {
+      repeats = std::atoi(argv[i]);
+    }
+  }
   std::ifstream in(argv[1]);
   std::string line;
   while (std::getline(in, line)) {
@@ -362,7 +424,7 @@ int main(int argc, char** argv) {
     s.sinks = sinks != 0;
     if (!(fields >> s.layers)) s.layers = 0;
     Fixture f;  // per shape, so operands do not accumulate
-    Run(f, s, repeats);
+    Run(f, s, repeats, screen_0026);
   }
   return 0;
 }

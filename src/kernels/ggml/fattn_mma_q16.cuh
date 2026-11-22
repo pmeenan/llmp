@@ -199,12 +199,25 @@ void launch_fattn_q16(
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && async_kv_preload && scan_mask;
+        // Patch 0026 (GLM-0026): whole tiles for one-stage D512/512 ncols2 == 8 when the graph
+        // proves the mask is strictly causal (op_params[9] == 1) and 2R >= C.
+        const bool causal_mask = ggml_get_op_params_i32(KQV, 9) == 1;
+        const bool sync_causal_chunk = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK &&
+            causal_mask && Q->ne[0] == 512 && DV == 512 && ncols2 == 8 && !async_kv_preload &&
+            scan_mask && int64_t(Q->ne[1]) * 2 >= K->ne[1];
+        const int64_t sync_rows = std::min<int64_t>(Q->ne[1], K->ne[1]);
+        const int sync_visible_permille =
+            K->ne[1] > 0 ? int(1000 - (500 * sync_rows) / K->ne[1]) : 1000;
 
-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+        auto should_use_stream_k = [=](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
             if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
+                return false;
+            }
+            if (sync_causal_chunk && tiles_nwaves >= 2 && tiles_efficiency_percent >= 75 &&
+                    sync_visible_permille <= 10 * tiles_efficiency_percent) {
                 return false;
             }
             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {

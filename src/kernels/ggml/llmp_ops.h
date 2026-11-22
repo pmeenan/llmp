@@ -1590,7 +1590,19 @@ inline constexpr int kFlashAttnSparseParam = 5;
 // Dispatch-local only: a copied node records the explicit launch choice.
 // Builders never set it; primitive/reference launches always clear it.
 inline constexpr int kFlashAttnWideSparseParam = 6;
+// Patch 0026 (fattn-common.cuh): 1 when the mask is proved to be a causal (or
+// causal-window) mask over non-wrapped linear cells with no bidirectional
+// spans, so a chunk of R rows over C cells hides at least R*(R-1)/2 pairs at
+// the upper right. Builders leave it 0; lowering sets it only when the mask
+// producer proves that bound. (Words 7-8 are kDsv4HcaFirstParam/TagParam.)
+inline constexpr int kFlashAttnCausalMaskParam = 9;
 inline void SetFlashAttnSparseAny(ggml_tensor* node) { node->op_params[kFlashAttnSparseParam] = 1; }
+inline void SetFlashAttnCausalMask(ggml_tensor* node) {
+  node->op_params[kFlashAttnCausalMaskParam] = 1;
+}
+inline bool FlashAttnCausalMask(const ggml_tensor* node) {
+  return node != nullptr && node->op_params[kFlashAttnCausalMaskParam] == 1;
+}
 // `q` F32 [128, 64, rows] (rows and heads 8-byte aligned), `k` F16 [128,
 // n_kv] (the indexer's cache, rows 16-byte aligned), `w` F32 [64, rows],
 // `visible` I32 [rows]: I32 [top, rows].

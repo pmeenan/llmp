@@ -955,8 +955,8 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
         params = ir::ToBytes(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
         for (const bool automatic : {true, false}) {
           query.automatic_fusion = automatic;
-          EXPECT_EQ(has("llmp.vecq.glu"), !(gb10 ? SplitGluBand(encoding, rows)
-                                                    : Sm86SplitGluBand(encoding, rows)));
+          EXPECT_EQ(has("llmp.vecq.glu"),
+                    !(gb10 ? SplitGluBand(encoding, rows) : Sm86SplitGluBand(encoding, rows)));
         }
         // The same GLU with an FFN's outputs.
         glu_operands[0].ne[1] = glu_operands[1].ne[1] = glu_operands[3].ne[0] = 8192;
@@ -964,7 +964,7 @@ TEST(GgmlLowerTest, MeasuredRanksChooseBetweenVecQAndMmvq) {
         for (const bool automatic : {true, false}) {
           query.automatic_fusion = automatic;
           EXPECT_EQ(has("llmp.vecq.glu"), !(gb10 ? SplitGluBand(encoding, rows, 8192)
-                                                    : Sm86SplitGluBand(encoding, rows)));
+                                                 : Sm86SplitGluBand(encoding, rows)));
         }
       }
     }
@@ -3571,17 +3571,16 @@ TEST(GgmlLowerTest, SampleCapabilityTakesTheRowsKindOnly) {
                           .ne = {10, kRows, 1, 1},
                           .memory = ex::OperandMemory{
                               .nb = {4, params_nb1, params_nb1 * kRows, params_nb1 * kRows}}}};
-    const auto candidates = ex::Candidates(
-        registry, {.op = ir::Primitive(ir::Op::kSample),
-                   .operands = operands,
-                   .rows = kRows,
-                   .arch = 121,
-                   .params = std::as_bytes(std::span(&p, 1))});
+    const auto candidates = ex::Candidates(registry, {.op = ir::Primitive(ir::Op::kSample),
+                                                      .operands = operands,
+                                                      .rows = kRows,
+                                                      .arch = 121,
+                                                      .params = std::as_bytes(std::span(&p, 1))});
     return std::ranges::any_of(candidates,
                                [&](auto at) { return registry.at(at).name == "llmp.sample"; });
   };
   EXPECT_TRUE(accepts(ir::SampleKind::kRows, kVocab, 40));
-  EXPECT_TRUE(accepts(ir::SampleKind::kRows, kPadded, 40));  // a padded head's rows, in place
+  EXPECT_TRUE(accepts(ir::SampleKind::kRows, kPadded, 40));   // a padded head's rows, in place
   EXPECT_FALSE(accepts(ir::SampleKind::kRows, kPadded, 48));  // parameters not packed
   EXPECT_FALSE(accepts(ir::SampleKind::kSeeded, kVocab, 40));
   EXPECT_FALSE(accepts(ir::SampleKind::kGreedy, kVocab, 40));
@@ -4384,6 +4383,126 @@ TEST(GgmlLowerTest, WeightLeafByteSizeMismatchRefusedAtBind) {
                 "an expert weight's bound bytes are smaller than ggml_nbytes"),
             std::string::npos)
       << short_expert.error().detail;
+}
+
+TEST(GgmlLowerTest, CausalMaskHintMatchesMaskProducerMetadata) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+
+  struct Case {
+    const char* name;
+    ir::MaskKind kind;
+    std::uint32_t window;
+    bool ring;
+    bool frozen;
+    bool with_spans;
+    bool raw_host_mask;
+    std::uint32_t past;
+    std::uint32_t capacity;
+    bool want_causal;
+  };
+  const std::array cases{
+      Case{"causal_linear", ir::MaskKind::kCausal, 0, false, false, false, false, 0, 2048, true},
+      Case{"window_unwrapped_ring", ir::MaskKind::kWindow, 256, true, false, false, false, 0, 2048,
+           true},
+      Case{"window_wrapped_ring", ir::MaskKind::kWindow, 256, true, false, false, false, 1800, 2048,
+           false},
+      Case{"causal_bidirectional_spans", ir::MaskKind::kCausal, 0, false, false, true, false, 0,
+           2048, false},
+      Case{"ahead_mask", ir::MaskKind::kAhead, 256, true, false, false, false, 0, 512, false},
+      Case{"frozen_drafter_mask", ir::MaskKind::kCausal, 0, false, true, false, false, 0, 2048,
+           false},
+      Case{"raw_host_mask_input", ir::MaskKind::kCausal, 0, false, false, false, true, 0, 2048,
+           false},
+  };
+
+  constexpr std::uint32_t kRows = 256;
+  constexpr std::uint32_t kCells = 512;
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({512, kRows, 16, 1})),
+                            {.component = 1, .role = 0});
+    const auto k = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({512, kCells, 2, 1})),
+                            {.component = 1, .role = 1});
+    const auto v = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({512, kCells, 2, 1})),
+                            {.component = 1, .role = 2});
+    std::vector<co::StepWeight> step_weights{
+        {.tensor = q,
+         .ref = {.component = 1, .role = 0},
+         .parts = {{"q", llmp::format::PartRole::kData}}},
+        {.tensor = k,
+         .ref = {.component = 1, .role = 1},
+         .parts = {{"k", llmp::format::PartRole::kData}}},
+        {.tensor = v,
+         .ref = {.component = 1, .role = 2},
+         .parts = {{"v", llmp::format::PartRole::kData}}},
+    };
+    std::vector<co::StepInput> step_inputs;
+    ir::TensorId mask{};
+    if (tc.raw_host_mask) {
+      mask = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({kCells, kRows, 1, 1})),
+                      {.component = 1, .role = 3});
+      step_weights.push_back({.tensor = mask,
+                              .ref = {.component = 1, .role = 3},
+                              .parts = {{"m", llmp::format::PartRole::kData}}});
+    } else {
+      const auto positions = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kRows})));
+      const auto pos_view = b.View(positions, ir::ShapeOf({kRows}), {4, 0, 0, 0}, 0);
+      const auto held = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kCells})));
+      step_inputs.push_back(
+          {.tensor = positions, .kind = co::InputKind::kPositions, .segment = ir::kJoinedSegment});
+      step_inputs.push_back(
+          {.tensor = held,
+           .kind = co::InputKind::kCellPositions,
+           .segment = 0,
+           .cells = {.capacity = tc.capacity, .ring = tc.ring, .frozen = tc.frozen},
+           .read = kCells});
+      const ir::MaskParams mp{.kind = tc.kind, .window = tc.window};
+      if (tc.with_spans) {
+        const auto ends = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kRows})));
+        step_inputs.push_back({.tensor = ends, .kind = co::InputKind::kSpanEnds, .segment = 0});
+        mask = b.MaskBuild(pos_view, held, ends, kRows, mp, Encoding::kF16);
+      } else {
+        mask = b.MaskBuild(pos_view, held, kRows, mp, Encoding::kF16);
+      }
+    }
+    const auto attn = b.Attention(
+        q, k, v, mask, {}, {.scale = 1.0f / std::sqrt(512.0f), .accumulate = ir::Accumulate::kF32});
+    b.Output(attn);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    std::vector<ir::TensorId> staged;
+    for (const co::StepInput& in : step_inputs) {
+      if (in.kind != co::InputKind::kCellPositions) {
+        staged.push_back(in.tensor);
+      }
+    }
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {}, {.staged = staged});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+
+    const co::StepGraph step{
+        .graph = std::move(*graph),
+        .inputs = std::move(step_inputs),
+        .weights = std::move(step_weights),
+        .state = {},
+    };
+    const pl::StepShape shape{
+        .segments = {{.rows = kRows, .past = tc.past, .outputs = 0, .want_head = false}}};
+    const kn::Addresses addresses{};
+    kg::LowerOptions options;
+    options.frozen_host_masks = true;
+    auto lowered =
+        kg::LowerStep({*plan, step, shape, addresses, tc.capacity}, registry, Device(), options);
+    ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+
+    const auto it = std::ranges::find_if(lowered->physical_tensors, [&](const auto& pt) {
+      return pt.tensor == plan->tensors.at(attn.v) && pt.descriptor->op == GGML_OP_FLASH_ATTN_EXT;
+    });
+    ASSERT_NE(it, lowered->physical_tensors.end());
+    EXPECT_EQ(kg::FlashAttnCausalMask(it->descriptor), tc.want_causal);
+  }
 }
 
 }  // namespace

@@ -10876,4 +10876,157 @@ TEST_F(GgmlExtOpsTest, ScheduleProductsCrossFamilyScreen) {
   RunScheduleProductsCrossFamilyScreen();
 }
 
+TEST_F(GgmlExtOpsTest, FlashAttnCausalMaskHintMatchesReferenceForCausalAndNonCausalMasks) {
+  struct ShapeCase {
+    const char* name;
+    std::size_t d;
+    std::size_t dv;
+    std::size_t hq;
+    std::size_t hkv;
+    std::size_t rows;
+    std::size_t cells;
+  };
+  // At rows=1024, cells=1024 (2R >= C, scan_mask active), patch 0026 fires on
+  // GB10 when kFlashAttnCausalMaskParam == 1 and stays on stream-K when == 0.
+  const std::array cases{
+      ShapeCase{"d576_g4", 576, 512, 20, 1, 1024, 1024},
+      ShapeCase{"d576_g16", 576, 512, 16, 1, 1024, 1024},
+      ShapeCase{"d320_g32", 320, 256, 32, 1, 1024, 1024},
+      ShapeCase{"d512_g8", 512, 512, 16, 2, 1024, 1024},
+      ShapeCase{"d256_g1", 256, 256, 8, 8, 1024, 1024},
+  };
+
+  const auto fp64_row = [](const std::vector<float>& q, const std::vector<ggml_fp16_t>& k,
+                           const std::vector<ggml_fp16_t>& v, const std::vector<ggml_fp16_t>& mask,
+                           std::size_t d, std::size_t dv, std::size_t hq, std::size_t hkv,
+                           std::size_t rows, std::size_t cells, std::size_t row, std::size_t head,
+                           float scale) {
+    const std::size_t kvh = head / (hq / hkv);
+    std::vector<double> logits(cells);
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (std::size_t col = 0; col < cells; ++col) {
+      const double mv = static_cast<double>(ggml_fp16_to_fp32(mask[row * cells + col]));
+      if (!std::isfinite(mv)) {
+        logits[col] = -std::numeric_limits<double>::infinity();
+        continue;
+      }
+      double dot = 0.0;
+      const std::size_t q_off = (head * rows + row) * d;
+      const std::size_t k_off = (kvh * cells + col) * d;
+      for (std::size_t i = 0; i < d; ++i) {
+        dot += static_cast<double>(q[q_off + i]) *
+               static_cast<double>(ggml_fp16_to_fp32(k[k_off + i]));
+      }
+      const double l = dot * static_cast<double>(scale) + mv;
+      logits[col] = l;
+      max_l = std::max(max_l, l);
+    }
+    double denom = 0.0;
+    for (double& l : logits) {
+      l = std::isfinite(l) ? std::exp(l - max_l) : 0.0;
+      denom += l;
+    }
+    std::vector<double> out(dv, 0.0);
+    for (std::size_t col = 0; col < cells; ++col) {
+      if (logits[col] == 0.0) continue;
+      const double w = logits[col] / denom;
+      const std::size_t v_off = (kvh * cells + col) * dv;
+      for (std::size_t i = 0; i < dv; ++i) {
+        out[i] += w * static_cast<double>(ggml_fp16_to_fp32(v[v_off + i]));
+      }
+    }
+    return out;
+  };
+
+  for (const ShapeCase& sc : cases) {
+    SCOPED_TRACE(sc.name);
+    const std::size_t q_n = sc.d * sc.rows * sc.hq;
+    const std::size_t k_n = sc.d * sc.cells * sc.hkv;
+    const std::size_t v_n = sc.dv * sc.cells * sc.hkv;
+    const auto q_host = Normal(701, q_n, 0.25f);
+    const auto k_f32 = Normal(702, k_n, 0.25f);
+    std::vector<ggml_fp16_t> k_host(k_n);
+    for (std::size_t i = 0; i < k_n; ++i) k_host[i] = ggml_fp32_to_fp16(k_f32[i]);
+    std::vector<ggml_fp16_t> v_host(v_n);
+    if (sc.d == 576 && sc.dv == 512) {
+      for (std::size_t h = 0; h < sc.hkv; ++h) {
+        for (std::size_t col = 0; col < sc.cells; ++col) {
+          for (std::size_t i = 0; i < sc.dv; ++i) {
+            v_host[(h * sc.cells + col) * sc.dv + i] = k_host[(h * sc.cells + col) * sc.d + i];
+          }
+        }
+      }
+    } else {
+      const auto v_f32 = Normal(703, v_n, 0.25f);
+      for (std::size_t i = 0; i < v_n; ++i) v_host[i] = ggml_fp32_to_fp16(v_f32[i]);
+    }
+
+    const auto i64 = [](std::size_t n) { return static_cast<std::int64_t>(n); };
+    auto* q_dev = Place(
+        ggml_new_tensor_4d(c(), GGML_TYPE_F32, i64(sc.d), i64(sc.rows), i64(sc.hq), 1), q_host);
+    auto* k_dev = Place(
+        ggml_new_tensor_4d(c(), GGML_TYPE_F16, i64(sc.d), i64(sc.cells), i64(sc.hkv), 1), k_host);
+    ggml_tensor* v_dev = nullptr;
+    if (sc.d == 576 && sc.dv == 512) {
+      v_dev = ggml_view_4d(c(), k_dev, i64(sc.dv), i64(sc.cells), i64(sc.hkv), 1, k_dev->nb[1],
+                           k_dev->nb[2], k_dev->nb[3], 0);
+      TensorArena::Bind(v_dev, reinterpret_cast<std::uint64_t>(k_dev->data));
+    } else {
+      v_dev =
+          Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, i64(sc.dv), i64(sc.cells), i64(sc.hkv), 1),
+                v_host);
+    }
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(sc.d));
+    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+
+    // 1. Strictly causal mask with causal hint enabled (op_params[9] == 1).
+    // 2. Non-causal bidirectional-block mask with causal hint disabled (default 0).
+    for (const bool causal : {true, false}) {
+      SCOPED_TRACE(causal ? "causal" : "non_causal");
+      std::vector<ggml_fp16_t> mask_host(sc.cells * sc.rows, neg_inf);
+      for (std::size_t r = 0; r < sc.rows; ++r) {
+        const std::size_t hi = causal ? (r + 1) : sc.cells;
+        for (std::size_t col = 0; col < hi; ++col) {
+          mask_host[r * sc.cells + col] = zero;
+        }
+      }
+      auto* m_dev = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, i64(sc.cells), i64(sc.rows), 1, 1),
+                          mask_host);
+      auto* out = Place(ggml_flash_attn_ext(c(), q_dev, k_dev, v_dev, m_dev, scale, 0.0f, 0.0f));
+      ggml_prec_set_acc(out, GGML_PREC_F32);
+      EXPECT_FALSE(kg::FlashAttnCausalMask(out));
+      if (causal) {
+        kg::SetFlashAttnCausalMask(out);
+        EXPECT_TRUE(kg::FlashAttnCausalMask(out));
+      }
+
+      const bool mla = sc.d == 576 || sc.d == 320;
+      const bool common = !mla && sc.d != 512;
+      auto ran = mla      ? kg::FlashAttnMmaMla(launch(), out)
+                 : common ? kg::FlashAttnMmaCommon(launch(), out)
+                          : kg::FlashAttnMma(launch(), out);
+      ASSERT_TRUE(ran) << (ran ? "" : ran.error().detail);
+      const auto got = Download<float>(out);
+
+      // Verify sampled rows across the chunk (early, middle, late) and multiple heads.
+      for (const std::size_t row :
+           {std::size_t{0}, std::size_t{17}, std::size_t{511}, std::size_t{1023}}) {
+        for (const std::size_t head : {std::size_t{0}, sc.hq - 1}) {
+          const auto want = fp64_row(q_host, k_host, v_host, mask_host, sc.d, sc.dv, sc.hq, sc.hkv,
+                                     sc.rows, sc.cells, row, head, scale);
+          // ggml_flash_attn_ext output layout: [dv, hq, rows, 1].
+          const std::size_t base = (row * sc.hq + head) * sc.dv;
+          double max_err = 0.0;
+          for (std::size_t i = 0; i < sc.dv; ++i) {
+            max_err = std::max(max_err, std::abs(static_cast<double>(got[base + i]) - want[i]));
+          }
+          EXPECT_LT(max_err, 5e-3) << "row=" << row << " head=" << head;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

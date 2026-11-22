@@ -490,6 +490,11 @@ class Lowering {
                                                   const Resolve& resolve);
   std::expected<ggml_tensor*, KernelFailure> Mask(const ir::Graph& graph, const ir::Node& n,
                                                   const Resolve& resolve);
+  // Whether `mask` is proved by its kMaskBuild producer to be a causal (or
+  // causal-window) mask over non-wrapped linear cells with no bidirectional
+  // spans, so GGML patch 0026 may safely assume the causal upper-right
+  // triangle is masked out.
+  bool IsCausalMask(const ir::Graph& graph, TensorId mask) const;
   std::expected<void, KernelFailure> Matches(const ir::TensorDesc& want, const ggml_tensor* got,
                                              std::string_view what) const;
   std::expected<void, KernelFailure> Bind();
@@ -1617,6 +1622,37 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
   return first;
 }
 
+bool Lowering::IsCausalMask(const ir::Graph& graph, TensorId mask) const {
+  if (!mask.valid()) return false;
+  const NodeId prod = graph.producer(mask);
+  if (!prod.valid()) return false;
+  const ir::Node& m = graph.node(prod);
+  if (m.key != ir::Primitive(Op::kMaskBuild) || m.source(2).valid()) return false;
+  const auto mp = m.Params<ir::MaskParams>();
+  if ((mp.kind != ir::MaskKind::kCausal && mp.kind != ir::MaskKind::kWindow) || mp.chunked) {
+    return false;
+  }
+  const TensorId cells_tensor = &graph == &p_ ? primitive_.at(m.src[1].v) : m.src[1];
+  const auto held = inputs_.find(cells_tensor.v);
+  if (held == inputs_.end() || held->second->kind != co::InputKind::kCellPositions) {
+    return false;
+  }
+  const co::StepInput& cells = *held->second;
+  if (cells.cells.frozen || cells.cells.positions || cells.cells.block != 0 || cells.cells.fixed ||
+      cells.cells.per_row || cells.first != 0) {
+    return false;
+  }
+  if (cells.cells.ring) {
+    if (!in_.token || cells.segment >= in_.token->shape.segments.size()) return false;
+    const auto& seg = in_.token->shape.segments[cells.segment];
+    const std::uint64_t end = cells.sub_rows != 0
+                                  ? std::uint64_t{seg.past} + cells.sub_first + cells.sub_rows
+                                  : std::uint64_t{seg.past} + seg.rows;
+    if (end > cells.cells.capacity) return false;
+  }
+  return true;
+}
+
 std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph, const ir::Node& n,
                                                           const Resolve& resolve) {
   const auto p = n.Params<ir::MaskParams>();
@@ -2059,6 +2095,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       if (p.n_kv_max != 0)
         ggml_flash_attn_ext_set_n_kv_max(t, static_cast<std::int32_t>(p.n_kv_max));
       if (p.sparse_any) SetFlashAttnSparseAny(t);
+      if (!packed_f32 && n.source(3).valid() && IsCausalMask(graph, n.source(3))) {
+        SetFlashAttnCausalMask(t);
+      }
       return t;
     }
     case Op::kMaskBuild:

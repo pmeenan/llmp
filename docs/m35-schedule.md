@@ -35,7 +35,8 @@ per-test ctest timeouts, RE-089 fixed (sjtune).
 3. Qwen3.6-35B MLX 8K prefill 0.683x TensorFold (5,108 tok/s after Q35-MLX-PF2):
    BF16 input into `AffineGroupedPipeKernel`, BF16 GLU output into down, BF16 expert outputs (quality gate).
 4. GLM MXFP4/Q4_K_M/Q8_0: C4 decode ~0.98x llama.cpp; router-id export;
-   BF16 quality gate for MXFP4; GGML patch 0026's causal-mask hint.
+   BF16 quality gate for MXFP4 (BF16 checkpoint 59.9 GB absent from archive); GGML patch 0026
+   causal-mask hint & one-stage kernels done (GLM-0026).
 5. Gemma 4 E4B QAT w4a16 F32-norm re-import (slightly farther from truth;
    bisect the widened tensor); DFlash2 drafter re-import; stale `fcd26f3d`.
 6. Carried open lists in plan.md (U9, C8/C9, families and formats, closeout).

@@ -1,28 +1,32 @@
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -1213,14 +1213,41 @@
+@@ -1213,14 +1213,45 @@
      if (stream_k) {
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
          const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK && async_kv_preload && scan_mask;
 +#if defined(GGML_LLMP)
-+        // llmp: the same holds for MLA's absorbed D576/512 kernel at ncols2 == 4 (GLM-4.7-Flash's
-+        // 20-head group on GB10), which has no two-stage K/V preload (nstages < 2). A causal chunk of
-+        // R rows ending at the last of C cells hides R*R/2 of its R*C pairs (R <= C); stream-K gives
-+        // every block an equal share of the whole rectangle, so the kernel takes the rectangle's
-+        // time, while whole tiles end each tile at its KV_max and take the visible share's time over
-+        // the waves' efficiency. Taken on GB10 when the mask scan runs, the chunk would hide at least
-+        // 1/8 of its pairs (4 R >= C), there are at least two waves of tiles (one wave waits for its
-+        // longest tile) and the visible share is at most the efficiency. The host cannot see the
-+        // mask: one that hides less than a causal one could pay up to 1/efficiency.
-+        // Scoped to the measured win (slice GLM-MX: GLM-4.7-Flash MXFP4_MOE 8K prefill): the
-+        // other kernels without the preload keep stream-K until measured (D512, D320/256, D576 at
-+        // other ncols2), and ncols2 == 1 (MHA, MLA's expanded form) took whole tiles without a gain
-+        // (Mistral Small 4's expanded prefill 1.000x at 4,096 and 7,680 rows): a speed-only path
-+        // runs only where it wins.
++        // llmp: whole tiles for one-stage kernels (nstages < 2) on GB10 when the graph proves the
++        // mask is strictly causal (op_params[9] == 1, kFlashAttnCausalMaskParam). A causal chunk of
++        // R rows over C cells hides at least R*(R-1)/2 pairs at the upper right; stream-K splits
++        // before KV_max is known, while whole tiles end each tile at its KV_max. Non-causal masks
++        // (bidirectional spans, ahead/block masks, wrapped rings, raw masks) leave op_params[9] == 0
++        // and stay on stream-K (measured 0.955x regression if forced onto whole tiles).
++        // Scoped strictly to measured GB10 wins (slices GLM-MX & GLM-0026, rule 11): D576/512 at
++        // ncols2 == 4 (4R >= C), and D576/512 ncols2 == 16, D320/256 ncols2 == 32, D512/512
++        // ncols2 == 4/8, D256/256 ncols2 == 1 (all 2R >= C; 4R == C regressed on D320/D512).
++        const bool causal_mask = ggml_get_op_params_i32(KQV, 9) == 1;
++        const bool d576_g4 = Q->ne[0] == 576 && DV == 512 && ncols2 == 4;
++        const bool sync_other =
++            (Q->ne[0] == 576 && DV == 512 && ncols2 == 16) ||
++            (Q->ne[0] == 320 && DV == 256 && ncols2 == 32) ||
++            (Q->ne[0] == 512 && DV == 512 && (ncols2 == 4 || ncols2 == 8)) ||
++            (Q->ne[0] == 256 && DV == 256 && ncols2 == 1);
++        const bool sync_depth_ok =
++            (d576_g4 && int64_t(Q->ne[1])*4 >= n_kv_cols) ||
++            (sync_other && int64_t(Q->ne[1])*2 >= n_kv_cols);
 +        const bool sync_causal_chunk = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK &&
-+            Q->ne[0] == 576 && DV == 512 && ncols2 == 4 && !async_kv_preload && scan_mask &&
-+            int64_t(Q->ne[1])*4 >= n_kv_cols;
++            causal_mask && !async_kv_preload && scan_mask && sync_depth_ok;
 +        const int64_t sync_rows  = std::min<int64_t>(Q->ne[1], n_kv_cols);
 +        const int sync_visible_permille = n_kv_cols > 0 ? int(1000 - (500*sync_rows)/n_kv_cols) : 1000;
 +#endif
