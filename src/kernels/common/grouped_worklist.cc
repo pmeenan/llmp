@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <utility>
 
 namespace llmp::kernels {
 namespace {
@@ -33,29 +34,31 @@ std::expected<GroupedRouteSize, GroupedRouteError> GroupedRouteBound(GroupedRout
     return std::unexpected(GroupedRouteError::kShape);
   const auto pairs = s.used * s.tokens;
   // Same representable route domain as MoeRoute, before any storage creation.
-  const auto route_ints = 2 * (s.experts + 1) + 3 * pairs + ((s.tokens + 63) / 64) * s.experts;
+  const auto route_ints =
+      (2 * (s.experts + 1)) + (3 * pairs) + (((s.tokens + 63) / 64) * s.experts);
   if (route_ints > max) return std::unexpected(GroupedRouteError::kShape);
   return GroupedRouteSize{
       .pairs = pairs,
-      .inputs = base::Bytes((s.experts + 1 + 4 * pairs) * sizeof(std::int32_t)),
-      .outputs = base::Bytes((s.experts + 1 + 2 * pairs) * sizeof(std::int32_t)),
+      .inputs = base::Bytes((s.experts + 1 + (4 * pairs)) * sizeof(std::int32_t)),
+      .outputs = base::Bytes((s.experts + 1 + (2 * pairs)) * sizeof(std::int32_t)),
       .scratch = base::Bytes(pairs)};
 }
 
-std::expected<void, GroupedRouteError> ValidateGroupedRouteInto(GroupedRouteShape s,
-                                                                CompletedGroupedRoute r,
-                                                                GroupedWorklistStorage out) {
-  const auto size = GroupedRouteBound(s);
+std::expected<void, GroupedRouteError> ValidateGroupedRouteInto(GroupedRouteShape shape,
+                                                                CompletedGroupedRoute route,
+                                                                GroupedWorklistStorage into) {
+  const auto size = GroupedRouteBound(shape);
   if (!size) return std::unexpected(size.error());
   const auto p = size->pairs;
-  if (r.ids.size() != p || r.position.size() != p || r.token.size() != p || r.expert.size() != p ||
-      r.offsets.size() != s.experts + 1 || out.offsets.size() != s.experts + 1 ||
-      out.rows.size() != p || out.original_slots.size() != p || out.seen.size() != p)
+  if (route.ids.size() != p || route.position.size() != p || route.token.size() != p ||
+      route.expert.size() != p || route.offsets.size() != shape.experts + 1 ||
+      into.offsets.size() != shape.experts + 1 || into.rows.size() != p ||
+      into.original_slots.size() != p || into.seen.size() != p)
     return std::unexpected(GroupedRouteError::kExtent);
-  const std::array inputs{RangeOf(r.ids), RangeOf(r.offsets), RangeOf(r.position), RangeOf(r.token),
-                          RangeOf(r.expert)};
-  const std::array outputs{RangeOf(out.offsets), RangeOf(out.rows), RangeOf(out.original_slots),
-                           RangeOf(out.seen)};
+  const std::array inputs{RangeOf(route.ids), RangeOf(route.offsets), RangeOf(route.position),
+                          RangeOf(route.token), RangeOf(route.expert)};
+  const std::array outputs{RangeOf(into.offsets), RangeOf(into.rows), RangeOf(into.original_slots),
+                           RangeOf(into.seen)};
   for (const auto& range : inputs)
     if (!range) return std::unexpected(range.error());
   for (std::size_t i = 0; i != outputs.size(); ++i) {
@@ -65,30 +68,30 @@ std::expected<void, GroupedRouteError> ValidateGroupedRouteInto(GroupedRouteShap
     for (std::size_t j = 0; j != i; ++j)
       if (Overlap(*outputs[i], *outputs[j])) return std::unexpected(GroupedRouteError::kAlias);
   }
-  if (r.offsets.front() != 0 || r.offsets.back() != static_cast<std::int32_t>(p))
+  if (route.offsets.front() != 0 || std::cmp_not_equal(route.offsets.back(), p))
     return std::unexpected(GroupedRouteError::kRoute);
-  for (std::size_t e = 0; e != s.experts; ++e)
-    if (r.offsets[e] < 0 || r.offsets[e] > r.offsets[e + 1])
+  for (std::size_t e = 0; e != shape.experts; ++e)
+    if (route.offsets[e] < 0 || route.offsets[e] > route.offsets[e + 1])
       return std::unexpected(GroupedRouteError::kRoute);
-  std::ranges::fill(out.seen, 0);
+  std::ranges::fill(into.seen, 0);
   for (std::size_t slot = 0; slot != p; ++slot) {
-    const auto id = r.ids[slot];
-    const auto pos = r.position[slot];
-    if (id < 0 || static_cast<std::uint64_t>(id) >= s.experts || pos < 0 ||
-        static_cast<std::uint64_t>(pos) >= p)
+    const auto id = route.ids[slot];
+    const auto pos = route.position[slot];
+    if (id < 0 || std::cmp_greater_equal(id, shape.experts) || pos < 0 ||
+        std::cmp_greater_equal(pos, p))
       return std::unexpected(GroupedRouteError::kRoute);
     const auto e = static_cast<std::size_t>(id);
     const auto row = static_cast<std::size_t>(pos);
-    if (out.seen[row] != 0 || pos < r.offsets[e] || pos >= r.offsets[e + 1] ||
-        r.token[row] != static_cast<std::int32_t>(slot / s.used) || r.expert[row] != id)
+    if (into.seen[row] != 0 || pos < route.offsets[e] || pos >= route.offsets[e + 1] ||
+        std::cmp_not_equal(route.token[row], slot / shape.used) || route.expert[row] != id)
       return std::unexpected(GroupedRouteError::kRoute);
-    out.seen[row] = 1;
+    into.seen[row] = 1;
   }
-  std::ranges::copy(r.offsets, out.offsets.begin());
+  std::ranges::copy(route.offsets, into.offsets.begin());
   for (std::size_t slot = 0; slot != p; ++slot) {
-    const auto row = static_cast<std::size_t>(r.position[slot]);
-    out.rows[row] = static_cast<std::int32_t>(s.input_lanes == 1 ? slot / s.used : slot);
-    out.original_slots[row] = static_cast<std::int32_t>(slot);
+    const auto row = static_cast<std::size_t>(route.position[slot]);
+    into.rows[row] = static_cast<std::int32_t>(shape.input_lanes == 1 ? slot / shape.used : slot);
+    into.original_slots[row] = static_cast<std::int32_t>(slot);
   }
   return {};
 }

@@ -54,10 +54,12 @@ class ResourceDependency {
   virtual bool ready() const { return true; }
   ResourceDependency(const ResourceDependency&) = delete;
   ResourceDependency& operator=(const ResourceDependency&) = delete;
+  ResourceDependency(ResourceDependency&&) = delete;
+  ResourceDependency& operator=(ResourceDependency&&) = delete;
+  virtual ~ResourceDependency() = default;
 
  protected:
   ResourceDependency() = default;
-  virtual ~ResourceDependency() = default;
   // Adopts the construction reference once, after successful publication.
   ResourceKeep Adopt() { return ResourceKeep(this); }
   virtual void Destroy() = 0;
@@ -152,6 +154,9 @@ class ResourceInstance {
  public:
   ResourceInstance(const ResourceInstance&) = delete;
   ResourceInstance& operator=(const ResourceInstance&) = delete;
+  ResourceInstance(ResourceInstance&&) = delete;
+  ResourceInstance& operator=(ResourceInstance&&) = delete;
+  virtual ~ResourceInstance() = default;
   virtual StepLaunch& launch() const = 0;
   virtual std::expected<std::unique_ptr<StepProgram>, std::string> Lower(
       const LowerInput& input) const = 0;
@@ -161,7 +166,6 @@ class ResourceInstance {
 
  protected:
   explicit ResourceInstance(ResourceOrigin origin) : origin_(std::move(origin)) {}
-  virtual ~ResourceInstance() = default;
   const std::shared_ptr<const BackendOwner>& parent_owner() const { return origin_.parent(); }
 
  private:

@@ -34,6 +34,7 @@ struct KernelFailure {
   std::string detail;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct SelectedPart {
   format::PartRole role = format::PartRole::kData;
   TensorRef tensor{};
@@ -61,6 +62,7 @@ struct SelectedOperand {
   std::optional<ir::WeightRef> paged_weight{};
   std::optional<ir::WeightRef> expert_weight{};
 };
+// NOLINTEND(readability-redundant-member-init)
 struct SelectedWorkspace {
   std::uint64_t base = 0;
   std::uint64_t bytes = 0;
@@ -76,6 +78,10 @@ class SelectedLaunch {
  public:
   explicit SelectedLaunch(const SelectedSource* owner, providers::NativeStream stream)
       : owner_(owner), stream_(stream) {}
+  SelectedLaunch(const SelectedLaunch&) = delete;
+  SelectedLaunch& operator=(const SelectedLaunch&) = delete;
+  SelectedLaunch(SelectedLaunch&&) = delete;
+  SelectedLaunch& operator=(SelectedLaunch&&) = delete;
   virtual ~SelectedLaunch() = default;
   const SelectedSource* owner() const { return owner_; }
   providers::NativeStream stream() const { return stream_; }
@@ -87,7 +93,7 @@ class SelectedLaunch {
   virtual bool capturable() const { return false; }
   // A launch may prove a narrower call safe (e.g. a routed call inside an
   // already admitted segment) while refusing capture of a whole program.
-  virtual bool capturable(const SelectedCall&) const { return capturable(); }
+  virtual bool capturable(const SelectedCall& /*call*/) const { return capturable(); }
   // Before a recording of this launch's calls replays on the owned stream,
   // in the owned job queueing the replay: queues the one-time
   // initialization its calls rely on if no eager Run queued it yet (a
@@ -104,20 +110,33 @@ class SelectedLaunch {
 // work. Run is ordered with the other selected steps on exactly this stream.
 class BoundSelectedCall {
  public:
+  BoundSelectedCall(const BoundSelectedCall&) = delete;
+  BoundSelectedCall& operator=(const BoundSelectedCall&) = delete;
+  BoundSelectedCall(BoundSelectedCall&&) = delete;
+  BoundSelectedCall& operator=(BoundSelectedCall&&) = delete;
   virtual ~BoundSelectedCall() = default;
   virtual std::expected<void, KernelFailure> Run(providers::NativeStream stream) const = 0;
+
+ protected:
+  BoundSelectedCall() = default;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
 struct SelectedRoute {
   TensorRef ids{};
   ir::WeightRef weight;
   format::TensorFormat format;
 };
+// NOLINTEND(readability-redundant-member-init)
 struct SelectedRouteBuffers {
   std::uint64_t offsets = 0, tokens = 0, slots = 0, descriptors = 0;
 };
 class SelectedCall {
  public:
   explicit SelectedCall(const SelectedSource* owner) : owner_(owner) {}
+  SelectedCall(const SelectedCall&) = delete;
+  SelectedCall& operator=(const SelectedCall&) = delete;
+  SelectedCall(SelectedCall&&) = delete;
+  SelectedCall& operator=(SelectedCall&&) = delete;
   virtual ~SelectedCall() = default;
   const SelectedSource* owner() const { return owner_; }
   virtual std::uint64_t scratch_bytes() const = 0;
@@ -132,10 +151,11 @@ class SelectedCall {
   }
   virtual std::optional<SelectedRoute> route() const { return {}; }
   virtual std::uint64_t route_descriptor_bytes() const { return 0; }
-  virtual std::expected<void, KernelFailure> RouteBuffers(SelectedRouteBuffers) {
+  virtual std::expected<void, KernelFailure> RouteBuffers(SelectedRouteBuffers /*buffers*/) {
     return std::unexpected(KernelFailure{.detail = "this call has no routed dependency"});
   }
-  virtual std::expected<void, KernelFailure> StageDescriptors(std::span<std::byte>) const {
+  virtual std::expected<void, KernelFailure> StageDescriptors(
+      std::span<std::byte> /*descriptors*/) const {
     return std::unexpected(KernelFailure{.detail = "this call has no expert descriptors"});
   }
   virtual std::expected<std::unique_ptr<BoundSelectedCall>, KernelFailure> Bind(
@@ -151,7 +171,16 @@ class SelectedCall {
 // Lower must reject an unsupported selected operation, never substitute one.
 class SelectedSource {
  public:
+  SelectedSource(const SelectedSource&) = delete;
+  SelectedSource& operator=(const SelectedSource&) = delete;
+  SelectedSource(SelectedSource&&) = delete;
+  SelectedSource& operator=(SelectedSource&&) = delete;
   virtual ~SelectedSource() = default;
+
+ protected:
+  SelectedSource() = default;
+
+ public:
   virtual std::vector<execution::Implementation> Implementations() const = 0;
   virtual std::vector<execution::TunedShape> Tuning(std::uint32_t arch) const = 0;
   virtual bool Owns(std::string_view implementation) const = 0;

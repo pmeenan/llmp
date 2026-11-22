@@ -37,12 +37,14 @@
 namespace llmp::kernels {
 
 // Optional token/state metadata. Spatial ports never fabricate a StepShape.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct TokenLowerInput {
   const components::StepGraph& step;
   const planner::StepShape& shape;
   std::uint32_t context = 0;
   planner::StateSpans state_spans{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // One shared typed graph-to-program interface. Every borrowed object lives
 // through the synchronous lower/validator call; programs retain only their
@@ -55,7 +57,7 @@ struct LowerInput {
 
   LowerInput(const planner::StepPlan& p, components::GraphBuildIO graph_io, const Addresses& a,
              std::optional<TokenLowerInput> tokens = std::nullopt)
-      : plan(p), io(graph_io), addresses(a), token(tokens) {}
+      : plan(p), io(graph_io), addresses(a), token(std::move(tokens)) {}
   // Preserve the existing token construction contract without a second lowerer.
   LowerInput(const planner::StepPlan& p, const components::StepGraph& step,
              const planner::StepShape& shape, const Addresses& a, std::uint32_t context = 0,
@@ -83,6 +85,7 @@ struct ConstructionFunder {
 
 class BackendOwner;
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct LowerOptions {
   std::shared_ptr<const BackendOwner> routed_funder{};
   bool device_masks = true;
@@ -91,6 +94,7 @@ struct LowerOptions {
   std::uint64_t index_scratch_limit = std::numeric_limits<std::uint64_t>::max();
   std::function<std::uint64_t(const ir::WeightRef&)> expert_stride{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A backend's concurrent lanes, fixed at its creation. Zero means every
 // operation runs on the ordinary stream. A lane's scratch is not part of it:
@@ -118,6 +122,7 @@ struct BackendCapabilities {
   std::uint32_t max_joined_rows = 0;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct StepBackend {
   // Outlives every plan made over it.
   const execution::Registry* registry = nullptr;
@@ -143,6 +148,7 @@ struct StepBackend {
   // own `device` field is left empty.
   const planner::DeviceFacts& Device() const;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Immutable effective backend/configuration. The real kernel backend creates
 // its production owner; fake owners are test backends only. The table excludes
@@ -150,6 +156,10 @@ struct StepBackend {
 // their existing backend/launch completion-aware lifetime.
 class BackendOwner {
  public:
+  BackendOwner(const BackendOwner&) = delete;
+  BackendOwner& operator=(const BackendOwner&) = delete;
+  BackendOwner(BackendOwner&&) = delete;
+  BackendOwner& operator=(BackendOwner&&) = delete;
   virtual ~BackendOwner() = default;
   virtual const StepBackend& backend() const = 0;
   // Source/contract metadata uses the same refusal-capable owner allowance.
@@ -166,12 +176,14 @@ class BackendOwner {
       ParentResources retained, ResourceKeep backing) const;
 
  protected:
-  virtual std::expected<std::uint64_t, ResourceFailure> ResourceBytes(ResourceWorkspace) const {
+  BackendOwner() = default;
+  virtual std::expected<std::uint64_t, ResourceFailure> ResourceBytes(
+      ResourceWorkspace /*workspace*/) const {
     return std::unexpected(ResourceFailure{
         ResourceError::kUnsupported, "this backend does not provide private execution resources"});
   }
-  virtual std::expected<ResourceInstance*, ResourceFailure> MakeResources(ResourceOrigin,
-                                                                          ResourceWorkspace) const {
+  virtual std::expected<ResourceInstance*, ResourceFailure> MakeResources(
+      ResourceOrigin /*origin*/, ResourceWorkspace /*workspace*/) const {
     return std::unexpected(ResourceFailure{
         ResourceError::kUnsupported, "this backend does not provide private execution resources"});
   }

@@ -280,12 +280,14 @@ struct Addresses {
   // Physical reservation guarantees, identical for measurement and binding.
   // Zero/absent is unknown; neither logical offsets nor placeholders prove it.
   std::uint64_t activation_alignment = 0;
+  // NOLINTBEGIN(readability-redundant-member-init)
   std::function<std::uint64_t(const ir::StateRef&)> state_alignment{};
   // Exact opened artifact slice/slab binding, never inferred from packed size.
   std::function<std::optional<ExpertPartBinding>(std::uint16_t, std::string_view)> expert_part{};
   // A single-part weight's actual reserved address, by its complete binding.
   // This promise is available before measurement; zero means unknown.
   std::function<std::uint64_t(const ir::WeightRef&, format::PartRole)> weight_alignment{};
+  // NOLINTEND(readability-redundant-member-init)
   // An optional floor when measuring, allowing fast disjoint placement if
   // disjoint extent <= floor without increasing the running high-water mark.
   std::uint64_t measuring_activation_floor = 0;
@@ -531,7 +533,7 @@ class StepProgram {
 
  private:
   ExecutionResources resources_;
-  std::shared_ptr<void> construction_{};
+  std::shared_ptr<void> construction_;
 };
 
 class ForwardingStepProgram : public StepProgram {
@@ -648,25 +650,30 @@ inline void ObservePlanCoverage(PlanCoverage& kept, const StepProgram& program) 
 }
 
 inline std::string FormatPlanCoverageReport(std::size_t measured_shapes, const PlanCoverage& c) {
+  const auto warning = [&]() -> std::string_view {
+    if (c.unqualified_numerical_candidates) {
+      return "UNQUALIFIED CANDIDATE arithmetic is active; results are diagnostic only";
+    }
+    if (c.missing_numerical_qualifications) {
+      return "arithmetic opportunities lack qualification; enable --debug-plans for details";
+    }
+    if (c.available_fast_fallbacks) {
+      return c.decode_expansion_rules
+                 ? "fast implementations are ineligible for some measured ops; decode products "
+                   "expand; enable --debug-plans for selected recipes"
+                 : "fast implementations are ineligible for some measured ops; enable "
+                   "--debug-plans for selected fallbacks";
+    }
+    return c.decode_expansion_rules
+               ? "decode products expand; enable --debug-plans for selected recipes"
+               : "";
+  }();
   return std::format(
       R"({{"measured_shapes":{},"max_primitive_fallbacks":{},"max_available_fast_fallbacks":{},"max_decode_expansion_rules":{},"max_missing_numerical_qualifications":{},"max_unqualified_numerical_candidates":{},"max_logical_activation_bytes":{},"max_physical_activation_bytes":{},"max_omitted_logical_bytes":{},"max_omitted_roots":{},"warning":"{}"}})",
       measured_shapes, c.primitive_fallbacks, c.available_fast_fallbacks, c.decode_expansion_rules,
       c.missing_numerical_qualifications, c.unqualified_numerical_candidates,
       c.logical_activation_bytes, c.physical_activation_bytes, c.unmaterialized_logical_bytes,
-      c.unmaterialized_roots,
-      c.unqualified_numerical_candidates
-          ? "UNQUALIFIED CANDIDATE arithmetic is active; results are diagnostic only"
-      : c.missing_numerical_qualifications
-          ? "arithmetic opportunities lack qualification; enable --debug-plans for details"
-      : c.available_fast_fallbacks
-          ? (c.decode_expansion_rules
-                 ? "fast implementations are ineligible for some measured ops; decode products "
-                   "expand; enable --debug-plans for selected recipes"
-                 : "fast implementations are ineligible for some measured ops; enable "
-                   "--debug-plans for selected fallbacks")
-          : (c.decode_expansion_rules
-                 ? "decode products expand; enable --debug-plans for selected recipes"
-                 : ""));
+      c.unmaterialized_roots, warning);
 }
 
 }  // namespace llmp::kernels

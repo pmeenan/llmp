@@ -23,6 +23,7 @@ struct GroupedRouteShape {
   std::uint64_t input_lanes = 0;
 };
 enum class GroupedRouteError : std::uint8_t { kShape, kExtent, kAlias, kRoute };
+// NOLINTBEGIN(readability-redundant-member-init)
 struct GroupedRouteSize {
   std::uint64_t pairs = 0;
   base::Bytes inputs{};   // all five completed host input spans
@@ -44,6 +45,7 @@ struct GroupedWorklistStorage {
   std::span<std::int32_t> original_slots{};
   std::span<std::uint8_t> seen{};
 };
+// NOLINTEND(readability-redundant-member-init)
 // Exact span sizes are required. All writable spans must be disjoint from
 // each other and the inputs. On refusal only seen may change. The caller
 // must keep inputs immutable through this synchronous validation/copy.

@@ -30,6 +30,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <optional>
 #include <span>
@@ -108,7 +109,10 @@ class Executor {
   };
   Executor() = default;
 
-  const ir::Graph& graph() const { return *expanded_; }
+  const ir::Graph& graph() const {
+    if (!expanded_) std::abort();
+    return *expanded_;
+  }
   std::expected<void, ExecFailure> Prepare();
   // Runs nodes from next_ until a collective (returns its index) or the end.
   std::expected<std::size_t, ExecFailure> Advance();

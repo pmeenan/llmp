@@ -69,10 +69,12 @@
 namespace llmp::kernels::reference {
 
 // One part's bytes (all of the tensor's matrices).
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PartView {
   format::PartRole role = format::PartRole::kData;
   std::span<const std::byte> bytes{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 enum class DecodeError : std::uint8_t {
   kUnsupported,  // a format this reference does not decode (or encode)

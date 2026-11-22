@@ -57,7 +57,9 @@ struct TensorFacts {
   // Its bytes from the first element to one past the last, by checked
   // arithmetic: nothing for an empty tensor, a stride the backend treats as
   // negative, or an extent or end address that overflows.
+  // NOLINTBEGIN(readability-redundant-member-init)
   std::optional<std::uint64_t> extent{};
+  // NOLINTEND(readability-redundant-member-init)
 };
 
 class TensorRef {

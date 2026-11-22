@@ -82,7 +82,7 @@ std::unexpected<ExecFailure> Fail(ExecError e, std::string detail, std::uint32_t
   if (!var##_loaded) {                            \
     return std::unexpected(var##_loaded.error()); \
   }                                               \
-  const Vec& var = *var##_loaded;
+  const Vec& var = *var##_loaded;  // NOLINT(bugprone-macro-parentheses)
 
 constexpr std::size_t Ix(const Ne& ne, std::uint64_t i0, std::uint64_t i1, std::uint64_t i2,
                          std::uint64_t i3) {
@@ -146,8 +146,8 @@ T Saturate(double v) {
   if (std::isnan(v)) {
     return T{0};
   }
-  const double lo = static_cast<double>(std::numeric_limits<T>::lowest());
-  const double hi = static_cast<double>(std::numeric_limits<T>::max());
+  const auto lo = static_cast<double>(std::numeric_limits<T>::lowest());
+  const auto hi = static_cast<double>(std::numeric_limits<T>::max());
   return static_cast<T>(std::clamp(std::nearbyint(v), lo, hi));
 }
 
@@ -240,7 +240,9 @@ double Apply(ir::UnaryFn fn, double x) {
     case ir::UnaryFn::kAbs:
       return std::fabs(x);
     case ir::UnaryFn::kSgn:
-      return x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+      if (x > 0.0) return 1.0;
+      if (x < 0.0) return -1.0;
+      return 0.0;
     case ir::UnaryFn::kSin:
       return std::sin(x);
     case ir::UnaryFn::kCos:
@@ -266,12 +268,12 @@ double Glu(const ir::GluParams& p, double g, double u) {
     case ir::GluKind::kSwiGluOai: {
       const double lim = p.limit;
       const double x = std::min(g, lim);
-      const double alpha = static_cast<double>(ir::kSwiGluOaiAlpha);
+      const auto alpha = static_cast<double>(ir::kSwiGluOaiAlpha);
       return x / (1.0 + std::exp(-alpha * x)) * (std::clamp(u, -lim, lim) + 1.0);
     }
     case ir::GluKind::kSwiGluSoftcap: {
-      const double cg = static_cast<double>(p.limit);
-      const double cu = static_cast<double>(p.up_limit);
+      const auto cg = static_cast<double>(p.limit);
+      const auto cu = static_cast<double>(p.up_limit);
       return cg * std::tanh(g / cg) / (1.0 + std::exp(-g)) * cu * std::tanh(u / cu);
     }
     case ir::GluKind::kSigmoidMul:
@@ -321,7 +323,7 @@ void SoftmaxRow(std::span<double> s, std::optional<double> sink) {
 // among equals, NaN last.
 std::vector<std::size_t> Order(std::span<const double> row, bool descending) {
   std::vector<std::size_t> idx(row.size());
-  std::iota(idx.begin(), idx.end(), std::size_t{0});
+  std::ranges::iota(idx, std::size_t{0});
   std::ranges::stable_sort(idx, [&](std::size_t a, std::size_t b) {
     const double x = row[a];
     const double y = row[b];
@@ -649,6 +651,7 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
         return Fail(ExecError::kUnsupported, "a format without a size");
       }
       std::vector<PartView> views;
+      views.reserve(list->size());
       for (std::size_t i = 0; i < list->size(); ++i) {
         views.push_back({.role = (*list)[i].role, .bytes = r.parts.at(i)});
       }
@@ -679,6 +682,7 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
       return Fail(ExecError::kUnsupported, "a format without a size");
     }
     std::vector<PartView> views;
+    views.reserve(list->size());
     for (std::size_t i = 0; i < list->size(); ++i) {
       views.push_back({.role = (*list)[i].role, .bytes = r.parts.at(i)});
     }
@@ -828,6 +832,7 @@ std::expected<void, ExecFailure> Executor::StoreRow(TensorId id, std::uint64_t i
 
 // ---------------------------------------------------------------- ops
 
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
   const ir::Graph& g = graph();
   const auto ne = [&](std::size_t i) -> const Ne& { return g.tensor(node.src.at(i)).shape().ne; };
@@ -981,7 +986,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         for (std::uint64_t j = 0; j < in[1]; ++j) {
           for (std::uint64_t i = 0; i < in[0]; ++i) {
             const double id = ids[Ix(in, i, j, k, 0)];
-            if (!(id >= 0.0 && id < static_cast<double>(an[1]))) {
+            if (!std::isfinite(id) || id < 0.0 || id >= static_cast<double>(an[1])) {
               return Fail(ExecError::kIndex, std::format("row {} of {}", id, an[1]));
             }
             const auto row = static_cast<std::uint64_t>(id);
@@ -1033,7 +1038,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       for (std::uint64_t t = 0; t < in[1]; ++t) {
         for (std::uint64_t u = 0; u < in[0]; ++u) {
           const double id = ids[Ix(in, u, t, 0, 0)];
-          if (!(id >= 0.0 && id < static_cast<double>(an[2]))) {
+          if (!std::isfinite(id) || id < 0.0 || id >= static_cast<double>(an[2])) {
             return Fail(ExecError::kIndex, std::format("expert {} of {}", id, an[2]));
           }
           const auto e = static_cast<std::uint64_t>(id);
@@ -1063,7 +1068,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       std::vector<std::vector<std::uint64_t>> by(experts);
       for (std::size_t i = 0; i < ids.size(); ++i) {
         const double id = ids[i];
-        if (!(id >= 0.0 && id < static_cast<double>(experts))) {
+        if (!std::isfinite(id) || id < 0.0 || id >= static_cast<double>(experts)) {
           return Fail(ExecError::kIndex, std::format("expert {} of {}", id, experts));
         }
         by[static_cast<std::size_t>(id)].push_back(i);  // i = t · U + u
@@ -1201,10 +1206,11 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
             const std::uint32_t bits =
                 (*cp)[c] >= 0 && d >= 0 && d < distances
                     ? Raw<std::uint32_t>(source.data() + table.view_offset +
-                                         static_cast<std::uint64_t>(d) * table.nb[0] +
-                                         h * table.nb[1] + r * table.nb[2])
+                                         (static_cast<std::uint64_t>(d) * table.nb[0]) +
+                                         (h * table.nb[1]) + (r * table.nb[2]))
                     : 0U;
-            Put(target.data() + dest.view_offset + c * dest.nb[0] + r * dest.nb[1] + h * dest.nb[2],
+            Put(target.data() + dest.view_offset + (c * dest.nb[0]) + (r * dest.nb[1]) +
+                    (h * dest.nb[2]),
                 bits);
           }
         }
@@ -1222,7 +1228,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         for (std::uint64_t i2 = 0; i2 < sn[2]; ++i2) {
           for (std::uint64_t i1 = 0; i1 < sn[1]; ++i1) {
             const double at = idx[Ix(in, i1, i2 % in[1], i3 % in[2], 0)];
-            if (!(at >= 0.0 && at < static_cast<double>(cn[1]))) {
+            if (!std::isfinite(at) || at < 0.0 || at >= static_cast<double>(cn[1])) {
               return Fail(ExecError::kIndex, std::format("cell {} of {}", at, cn[1]));
             }
             const std::span<const double> row(&src[Ix(sn, 0, i1, i2, i3)],
@@ -1258,7 +1264,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
               dot += q[Ix(qn, channel, head, row, 0)] * k[Ix(kn, channel, 0, cell, 0)];
             score += (dot > 0 ? dot : 0.0) * w[Ix(wn, head, row, 0, 0)];
           }
-          result[row * kn[2] + cell] = score;
+          result[(row * kn[2]) + cell] = score;
         }
       }
       return Store(out, result);
@@ -1306,9 +1312,9 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         for (std::uint64_t cell = 0; cell < values.ne(0); ++cell) {
           const auto bits = cell < visible
                                 ? Raw<std::uint32_t>(source.data() + values.view_offset +
-                                                     row * values.nb[1] + cell * values.nb[0])
+                                                     (row * values.nb[1]) + (cell * values.nb[0]))
                                 : p.fill_bits;
-          Put(target.data() + dest.view_offset + row * dest.nb[1] + cell * dest.nb[0], bits);
+          Put(target.data() + dest.view_offset + (row * dest.nb[1]) + (cell * dest.nb[0]), bits);
         }
       }
       return {};
@@ -1460,9 +1466,12 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                                             ? CorrDims(p.dims, p.original_context, p.base,
                                                        p.beta_fast, p.beta_slow, p.yarn_unrounded)
                                             : std::array<float, 2>{0.0f, 0.0f};
-      const std::uint64_t pairs = p.rotated_dims != UINT32_MAX      ? p.rotated_dims / 2
-                                  : p.mode == ir::RopeMode::kVision ? p.dims
-                                                                    : p.dims / 2;
+      std::uint64_t pairs = p.dims / 2;
+      if (p.rotated_dims != UINT32_MAX) {
+        pairs = p.rotated_dims / 2;
+      } else if (p.mode == ir::RopeMode::kVision) {
+        pairs = p.dims;
+      }
       const auto& sec = p.sections;
       const std::uint64_t sect_dims = std::uint64_t{sec[0]} + sec[1] + sec[2] + sec[3];
       for (std::uint64_t i3 = 0; i3 < xn[3]; ++i3) {
@@ -1492,7 +1501,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                 s = pos[Ix({2, pairs, t_count, 1}, 1, pr, t, 0)];
               } else {
                 std::uint64_t section = 0;
-                double exponent = static_cast<double>(pr);
+                auto exponent = static_cast<double>(pr);
                 if (p.mode == ir::RopeMode::kInterleavedMulti) {
                   const std::uint64_t sector = pr % sect_dims;
                   if (sector % 3 == 1 && sector < 3ULL * sec[1]) {
@@ -1528,7 +1537,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                   const float base_theta = RoundF32(std::pow(
                       static_cast<double>(p.base), (2.0 * exponent) / static_cast<double>(p.dims)));
                   const float freq_val = 1.0f / base_theta;
-                  const float old_ctx = static_cast<float>(p.original_context);
+                  const auto old_ctx = static_cast<float>(p.original_context);
                   const float low_freq_wavelen = old_ctx / p.beta_slow;
                   const float high_freq_wavelen = old_ctx / p.beta_fast;
                   const float wavelen = 6.28318530717958647692f / freq_val;
@@ -1537,7 +1546,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                     scaled_freq = freq_val * p.scale;
                   } else if (wavelen > high_freq_wavelen && p.beta_fast > p.beta_slow) {
                     const float smooth =
-                        (old_ctx / wavelen - p.beta_slow) / (p.beta_fast - p.beta_slow);
+                        ((old_ctx / wavelen) - p.beta_slow) / (p.beta_fast - p.beta_slow);
                     scaled_freq = ((1.0f - smooth) * freq_val * p.scale) + (smooth * freq_val);
                   }
                   theta = position * scaled_freq;
@@ -1791,7 +1800,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         order.resize(static_cast<std::size_t>(std::min(top, visible)));
         std::ranges::sort(order);
         for (std::size_t i = 0; i < order.size(); ++i) {
-          selected[row * top + i] = static_cast<double>(order[i]);
+          selected[(row * top) + i] = static_cast<double>(order[i]);
         }
       }
       return Store(out, selected);
@@ -1808,15 +1817,15 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         for (std::uint64_t cell = 0; cell < dest.ne(0); ++cell) {
           const auto bits = cell < raw.ne(0)
                                 ? Raw<std::uint16_t>(source.data() + raw.view_offset +
-                                                     row * raw.nb[1] + cell * raw.nb[0])
+                                                     (row * raw.nb[1]) + (cell * raw.nb[0]))
                                 : std::uint16_t{0xfc00};
-          Put(target.data() + dest.view_offset + row * dest.nb[1] + cell * dest.nb[0], bits);
+          Put(target.data() + dest.view_offset + (row * dest.nb[1]) + (cell * dest.nb[0]), bits);
         }
         for (std::uint64_t i = 0; i < ne(1)[0]; ++i) {
-          const auto id = (*ids)[row * ne(1)[0] + i];
-          if (id >= 0 && static_cast<std::uint64_t>(id) < p.cells) {
-            Put(target.data() + dest.view_offset + row * dest.nb[1] +
-                    (p.raw_cells + static_cast<std::uint64_t>(id)) * dest.nb[0],
+          const auto id = (*ids)[(row * ne(1)[0]) + i];
+          if (id >= 0 && std::cmp_less(id, p.cells)) {
+            Put(target.data() + dest.view_offset + (row * dest.nb[1]) +
+                    ((p.raw_cells + static_cast<std::uint64_t>(id)) * dest.nb[0]),
                 std::uint16_t{0});
           }
         }
@@ -1877,14 +1886,14 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
           if (!looked_up) {
             const double token = tokens[t];
             const std::uint64_t vocab = ne(2)[1];
-            if (!(token >= 0.0 && token < static_cast<double>(vocab))) {
+            if (!std::isfinite(token) || token < 0.0 || token >= static_cast<double>(vocab)) {
               return Fail(ExecError::kIndex, std::format("token {} of {}", token, vocab));
             }
             column = static_cast<std::uint64_t>(token);
           }
           for (std::uint64_t i = 0; i < u; ++i) {
             const double id = table[(column * u) + i];
-            if (!(id >= 0.0 && id < static_cast<double>(e))) {
+            if (!std::isfinite(id) || id < 0.0 || id >= static_cast<double>(e)) {
               return Fail(ExecError::kIndex, std::format("expert {} of {}", id, e));
             }
             chosen.push_back(static_cast<std::size_t>(id));
@@ -1940,7 +1949,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
             factor = scale[(t * xn[1]) + u];
           } else if (!scale.empty()) {
             const double id = ids[(t * xn[1]) + u];
-            if (!(id >= 0.0 && id < static_cast<double>(scale.size()))) {
+            if (!std::isfinite(id) || id < 0.0 || id >= static_cast<double>(scale.size())) {
               return Fail(ExecError::kIndex, std::format("expert {} of {}", id, scale.size()));
             }
             factor = scale[static_cast<std::size_t>(id)];
@@ -2055,13 +2064,13 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                 for (std::uint64_t ky = 0; ky < wn[1]; ++ky) {
                   const auto iy = static_cast<std::int64_t>((oy * p.stride) + (ky * p.dilation)) -
                                   static_cast<std::int64_t>(p.padding);
-                  if (iy < 0 || iy >= static_cast<std::int64_t>(xn[1])) {
+                  if (iy < 0 || std::cmp_greater_equal(iy, xn[1])) {
                     continue;
                   }
                   for (std::uint64_t kx = 0; kx < wn[0]; ++kx) {
                     const auto ix = static_cast<std::int64_t>((ox * p.stride) + (kx * p.dilation)) -
                                     static_cast<std::int64_t>(p.padding);
-                    if (ix < 0 || ix >= static_cast<std::int64_t>(xn[0])) {
+                    if (ix < 0 || std::cmp_greater_equal(ix, xn[0])) {
                       continue;
                     }
                     s += w[Ix(wn, kx, ky, ic, oc)] * x[Ix(xn, static_cast<std::uint64_t>(ix),
@@ -2090,7 +2099,8 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const Ne& wn = ne(0);
       const Ne& xn = ne(1);
       const Ne& on = out_ne();
-      const std::uint64_t icg = wn[1], ocg = on[1] / p.groups;
+      const std::uint64_t icg = wn[1];
+      const std::uint64_t ocg = on[1] / p.groups;
       Vec r(Count(on));
       for (std::uint64_t n = 0; n < on[2]; ++n) {
         for (std::uint64_t oc = 0; oc < on[1]; ++oc) {
@@ -2101,7 +2111,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
               for (std::uint64_t k = 0; k < wn[0]; ++k) {
                 const auto at = static_cast<std::int64_t>((t * p.stride) + (k * p.dilation)) -
                                 static_cast<std::int64_t>(p.padding);
-                if (at < 0 || at >= static_cast<std::int64_t>(xn[0])) continue;
+                if (at < 0 || std::cmp_greater_equal(at, xn[0])) continue;
                 sum += w[Ix(wn, k, c, oc, 0)] *
                        x[Ix(xn, static_cast<std::uint64_t>(at), first + c, n, 0)];
               }
@@ -2126,7 +2136,8 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const Ne& wn = ne(0);
       const Ne& xn = ne(1);
       const Ne& on = out_ne();
-      const std::uint64_t ocg = wn[1], icg = xn[1] / p.groups;
+      const std::uint64_t ocg = wn[1];
+      const std::uint64_t icg = xn[1] / p.groups;
       Vec r(Count(on));
       for (std::uint64_t n = 0; n < on[2]; ++n) {
         for (std::uint64_t oc = 0; oc < on[1]; ++oc) {
@@ -2140,7 +2151,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
               for (std::uint64_t k = 0; k < wn[0]; ++k) {
                 const auto t = static_cast<std::int64_t>((j * p.stride) + (k * p.dilation)) -
                                static_cast<std::int64_t>(p.padding);
-                if (t < 0 || t >= static_cast<std::int64_t>(on[0])) continue;
+                if (t < 0 || std::cmp_greater_equal(t, on[0])) continue;
                 r[Ix(on, static_cast<std::uint64_t>(t), oc, n, 0)] +=
                     v * w[Ix(wn, k, oc % ocg, i, 0)];
               }
@@ -2167,7 +2178,11 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                 auto j = static_cast<std::int64_t>(o.at(a)) - static_cast<std::int64_t>(p.lo.at(a));
                 const auto n = static_cast<std::int64_t>(xn.at(a));
                 if (p.mode == ir::PadMode::kReflect) {
-                  j = j < 0 ? -j : (j >= n ? (2 * (n - 1)) - j : j);
+                  if (j < 0) {
+                    j = -j;
+                  } else if (j >= n) {
+                    j = (2 * (n - 1)) - j;
+                  }
                 } else if (j < 0 || j >= n) {
                   inside = false;
                 }
@@ -2275,8 +2290,14 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         }
         return Store(out, r);
       }
-      const std::uint64_t off = p.mix_offset != 0 ? p.mix_offset : (m == hc * hc ? 0 : 2 * hc);
-      const std::uint64_t sc_idx = p.scale_index != 0 ? p.scale_index : (ne(1)[0] == 1 ? 0 : 2);
+      std::uint64_t off = p.mix_offset;
+      if (off == 0) {
+        off = m == hc * hc ? 0 : 2 * hc;
+      }
+      std::uint64_t sc_idx = p.scale_index;
+      if (sc_idx == 0) {
+        sc_idx = ne(1)[0] == 1 ? 0 : 2;
+      }
       Vec r(hc * hc * t_count);
       std::vector<double> c(static_cast<std::size_t>(hc * hc));  // c[dst + hc · src]
       for (std::uint64_t t = 0; t < t_count; ++t) {

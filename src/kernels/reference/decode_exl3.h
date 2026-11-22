@@ -20,11 +20,13 @@ namespace llmp::kernels::reference::exl3 {
 
 // One matrix's parts: the trellis ([K / 16][N / 16][16 · k_bits] I16),
 // suh (K F16) and svh (N F16).
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Matrix {
   std::span<const std::byte> codes{};
   std::span<const std::byte> suh{};
   std::span<const std::byte> svh{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // ExLlamaV3's 128-point Hadamard blocks: both sides of every EXL3 linear
 // are multiples of 128 (its quantizer's and kernels' rule), which the

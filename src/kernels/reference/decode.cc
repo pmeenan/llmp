@@ -3,6 +3,7 @@
 
 #include "kernels/reference/decode.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -161,7 +162,9 @@ std::expected<Parts, DecodeError> Bind(const TensorFormat& f, const format::Part
 // d · q, as ggml-quants.c's dequantize_row_q8_K.
 void Q8Row(Encoding e, Bytes row, std::uint64_t k, float* y) {
   const bool q8_1 = e == Encoding::kQ8_1;  // an F16 d, else an F32 d
-  const format::GgmlBlock& g = *format::Info(e).ggml;
+  const auto& info = format::Info(e);
+  if (!info.ggml) return;
+  const format::GgmlBlock& g = *info.ggml;
   const std::uint64_t block = g.block_elements;
   const std::uint64_t bytes = g.block_bytes;
   for (std::uint64_t b = 0; b < k / block; ++b) {
@@ -238,18 +241,24 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
     }
     case Layout::kGgmlBlocks: {
       if (f.encoding == Encoding::kPq2_0) {
-        const format::BlockStruct pq2_block = *format::BlockStructOf(Encoding::kPq2_0);
-        const std::uint64_t row_bytes = k / pq2_block.elements * pq2_block.bytes;
+        const auto pq2_block = format::BlockStructOf(Encoding::kPq2_0);
+        if (!pq2_block) {
+          return std::unexpected(DecodeError::kUnsupported);
+        }
+        const std::uint64_t row_bytes = k / pq2_block->elements * pq2_block->bytes;
         const Bytes row = p.data.subspan(r * row_bytes, row_bytes);
-        for (std::uint64_t b = 0; b < k / pq2_block.elements; ++b) {
-          const Bytes x = row.subspan(b * pq2_block.bytes, pq2_block.bytes);
+        for (std::uint64_t b = 0; b < k / pq2_block->elements; ++b) {
+          const Bytes x = row.subspan(b * pq2_block->bytes, pq2_block->bytes);
           const float d = F16ToF32(Load<std::uint16_t>(x, 0));
-          for (std::uint64_t j = 0; j < pq2_block.elements; ++j) {
+          for (std::uint64_t j = 0; j < pq2_block->elements; ++j) {
             const std::uint8_t q = (U8(x, 2 + (j / 4)) >> ((j % 4) * 2)) & 0x03U;
-            y[(b * pq2_block.elements) + j] = (static_cast<float>(q) - 1.0f) * d;
+            y[(b * pq2_block->elements) + j] = (static_cast<float>(q) - 1.0f) * d;
           }
         }
         return {};
+      }
+      if (!info.ggml) {
+        return std::unexpected(DecodeError::kUnsupported);
       }
       const format::GgmlBlock& g = *info.ggml;
       const std::uint64_t row_bytes = k / g.block_elements * g.block_bytes;
@@ -301,12 +310,12 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
         const std::uint64_t projection = r / per_projection;
         const std::uint64_t local_row = r % per_projection;
         const std::uint64_t grid_rows =
-            per_projection / f.params.block_rows + (per_projection % f.params.block_rows != 0);
-        const std::uint64_t grid_cols = k / f.params.block_cols + (k % f.params.block_cols != 0);
-        const std::uint64_t grid_row = projection * grid_rows + local_row / f.params.block_rows;
+            (per_projection / f.params.block_rows) + (per_projection % f.params.block_rows != 0);
+        const std::uint64_t grid_cols = (k / f.params.block_cols) + (k % f.params.block_cols != 0);
+        const std::uint64_t grid_row = (projection * grid_rows) + (local_row / f.params.block_rows);
         const Bytes codes = p.codes.subspan(r * k, k);
         for (std::uint64_t j = 0; j < k; ++j) {
-          const std::uint64_t scale_index = grid_row * grid_cols + j / f.params.block_cols;
+          const std::uint64_t scale_index = (grid_row * grid_cols) + (j / f.params.block_cols);
           y[j] = E4m3ToF32(U8(codes, j)) * Load<float>(p.scales, 4 * scale_index);
         }
         return {};
@@ -355,7 +364,7 @@ bool IsPermutation(Bytes order, std::uint64_t k) {
   if (order.size() != 4 * k) return false;
   std::vector<bool> seen(static_cast<std::size_t>(k), false);
   for (std::uint64_t i = 0; i < k; ++i) {
-    const std::uint32_t c = Load<std::uint32_t>(order, 4 * i);
+    const auto c = Load<std::uint32_t>(order, 4 * i);
     if (c >= k || seen[c]) return false;
     seen[c] = true;
   }
@@ -506,7 +515,7 @@ std::expected<void, DecodeError> DecodeRows(const format::TensorFormat& format,
     }
     if (format.params.tensor_scale) {
       const std::uint64_t index = r / (n / format.stacked);
-      const float scale = Load<float>(bound->tensor_scale, 4 * index);
+      const auto scale = Load<float>(bound->tensor_scale, 4 * index);
       for (std::uint64_t j = 0; j < k; ++j) {
         y[j] *= scale;
       }
@@ -671,7 +680,7 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
         float amax = 0.0f;
         for (std::size_t j = 0; j < 128; ++j) {
           const float a = std::fabs(x[j]);
-          if (a > amax) amax = a;
+          amax = std::max(amax, a);
         }
         const float d = amax;
         const float id = d > 0.0f ? 1.0f / d : 0.0f;
@@ -679,9 +688,7 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
         std::memcpy(y, &d_f16, 2);
         std::memset(y + 2, 0, 32);
         for (std::size_t j = 0; j < 128; ++j) {
-          int q = static_cast<int>(std::round(x[j] * id)) + 1;
-          if (q < 0) q = 0;
-          if (q > 3) q = 3;
+          const int q = std::clamp(static_cast<int>(std::round(x[j] * id)) + 1, 0, 3);
           const std::size_t byte_index = j / 4;
           const std::size_t bit_offset = (j % 4) * 2;
           y[2 + byte_index] |= static_cast<std::byte>(static_cast<std::uint8_t>(q) << bit_offset);

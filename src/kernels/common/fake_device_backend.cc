@@ -26,7 +26,9 @@ class FakeDeviceBackend final : public DeviceBackend {
 
   std::uint64_t library_workspace_bytes() const override { return kFakeLibraryWorkspaceBytes; }
   std::uint64_t persistent_bytes() const override { return 0; }
-  std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
+  std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t /*per_lane*/) override {
+    return 0;
+  }
   const execution::Registry& registry() const override { return registry_; }
   const planner::DeviceFacts& device() const override { return facts_; }
   StepBackend Backend() override {
@@ -37,14 +39,15 @@ class FakeDeviceBackend final : public DeviceBackend {
           return std::unexpected("the fake backend lowers nothing");
         }};
   }
-  std::expected<void, std::string> FundConstruction(std::function<bool(std::uint64_t)> charge,
-                                                    std::function<void(std::uint64_t)>) override {
+  std::expected<void, std::string> FundConstruction(
+      std::function<bool(std::uint64_t)> charge,
+      std::function<void(std::uint64_t)> /*release*/) override {
     if (!charge) return std::unexpected("construction needs a funder");
     return {};
   }
   std::expected<void, std::string> Declare(std::span<const execution::TunedShape> tuning,
-                                           std::function<bool(std::uint64_t)>,
-                                           std::function<void(std::uint64_t)>,
+                                           std::function<bool(std::uint64_t)> /*charge*/,
+                                           std::function<void(std::uint64_t)> /*release*/,
                                            DeclaredDefaults defaults) override {
     // It has no implementation a pin could name.
     if (!tuning.empty() || defaults.image_attention_head_dim != 0)
@@ -58,8 +61,8 @@ class FakeDeviceBackend final : public DeviceBackend {
     return {};
   }
   void ReleaseWorkspaces() override { bound_ = false; }
-  std::expected<std::unique_ptr<StepLaunch>, std::string> Launch(providers::AddressRange,
-                                                                 bool) override {
+  std::expected<std::unique_ptr<StepLaunch>, std::string> Launch(providers::AddressRange /*pool*/,
+                                                                 bool /*allow_lanes*/) override {
     if (!bound_) return std::unexpected("the kernel workspace is not bound");
     return std::make_unique<RecordingLaunch>();
   }
@@ -72,13 +75,14 @@ class FakeDeviceBackend final : public DeviceBackend {
 
 BackendCapabilities Capabilities() { return {}; }
 
-std::expected<std::vector<std::shared_ptr<const SelectedSource>>, std::string> Sources(int) {
+std::expected<std::vector<std::shared_ptr<const SelectedSource>>, std::string> Sources(
+    int /*device*/) {
   return std::vector<std::shared_ptr<const SelectedSource>>{};
 }
 
-std::expected<std::unique_ptr<DeviceBackend>, std::string> Create(int, providers::DeviceExecution&,
-                                                                  providers::StreamId,
-                                                                  DeviceBackendOptions options) {
+std::expected<std::unique_ptr<DeviceBackend>, std::string> Create(
+    int /*device*/, providers::DeviceExecution& /*execution*/, providers::StreamId /*stream*/,
+    DeviceBackendOptions options) {  // NOLINT(performance-unnecessary-value-param)
   if (options.selected || options.lower.selected_source)
     return std::unexpected("the fake backend owns no kernel source");
   auto registry = execution::Registry::Create({});

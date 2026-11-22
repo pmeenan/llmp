@@ -22,6 +22,7 @@
 
 namespace llmp::kernels {
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct DeviceBackendOptions {
   LowerOptions lower{};
   // The caller's own kernel source (its implementations preferred where they
@@ -29,6 +30,7 @@ struct DeviceBackendOptions {
   std::shared_ptr<const SelectedSource> selected{};
   LaneConfiguration lanes{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Pins a backend declares of its own accord (Declare): with a nonzero
 // head size, its attention implementation for an image stage's attention at
@@ -42,8 +44,16 @@ struct DeclaredDefaults {
 // registered kernel set (CreateDeviceBackend).
 class DeviceBackend {
  public:
+  DeviceBackend(const DeviceBackend&) = delete;
+  DeviceBackend& operator=(const DeviceBackend&) = delete;
+  DeviceBackend(DeviceBackend&&) = delete;
+  DeviceBackend& operator=(DeviceBackend&&) = delete;
   virtual ~DeviceBackend() = default;
 
+ protected:
+  DeviceBackend() = default;
+
+ public:
   virtual std::uint64_t library_workspace_bytes() const = 0;
   virtual std::uint64_t persistent_bytes() const = 0;
   // Sizes each concurrent lane's scratch for the launches it makes after
@@ -76,6 +86,7 @@ class DeviceBackend {
 // composition root registers one (kernels/compose for the CUDA build; host
 // programs and tests the fake, fake_device_backend.h); the engine and the
 // runtime reach a backend only through it and name no kernel library.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct KernelSet {
   std::string_view name{};
   BackendCapabilities (*capabilities)() = nullptr;
@@ -86,6 +97,7 @@ struct KernelSet {
       int device, providers::DeviceExecution& execution, providers::StreamId stream,
       DeviceBackendOptions options) = nullptr;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Registers the process's kernel set; `set` must outlive the process (a
 // static). Registering the same set again is a no-op; another is refused.
@@ -104,10 +116,12 @@ BackendCapabilities DeviceBackendCapabilities();
 // registered set's for `device`, as one composite (composite_source.h); and
 // the implementations the planner prefers, the caller's own. Refused before
 // a set is registered, so no backend silently lacks the build's sources.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ComposedSources {
   std::shared_ptr<const SelectedSource> source{};
   std::vector<std::string> preferred{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<ComposedSources, std::string> ComposeSelectedSources(
     int device, std::shared_ptr<const SelectedSource> own);
 
