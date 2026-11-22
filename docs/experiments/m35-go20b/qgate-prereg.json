@@ -1,0 +1,56 @@
+{
+  "format": "llmp-go20b-qgate-prereg/1",
+  "name": "gpt-oss-20b MXFP4 teacher-forced logits and speed gate, native vs llama.cpp v0.6.0",
+  "written": "2026-11-22, before any reference or native model run of this slice",
+  "checkpoint": "ggml-org/gpt-oss-20b-GGUF@ef9b12f2ff56c69cf32153a02784e7a3c88bf524/gpt-oss-20b-MXFP4.gguf",
+  "checkpoint_sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
+  "artifact": "c6e2d930fe69a23fc0e8d53f7c9be98a7924c7380c1ddf280f06b6f71c964465",
+  "reference_image": "llmp-llamacpp-reference:20261103 (tools/reference/images/images.json), llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14",
+  "server_image": "ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db (b11429)",
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "ids": "the GGUF tokenizer's first 9,216 IDs of the corpus, no BOS, no special tokens (collect_reference prepare)",
+  "phases": {
+    "short": {"ids": 1024, "targets": 1023},
+    "depth": {"ids": 9216, "targets": 9215}
+  },
+  "governing_geometry": {
+    "reference": "512-row batches, flash attention on, F16 K/V",
+    "native": "512-row prefill chunks, F16 K/V, one slot"
+  },
+  "rope_note": "The native artifact runs gpt-oss's unrounded YaRN correction range (truncate: false); llama.cpp rounds it (ggml_rope_yarn_corr_dims). The governing comparison is the served native artifact against llama.cpp as it is; the difference is part of what the bounds judge.",
+  "bound_derivation": {
+    "rule": "Before any native run, llama.cpp scores each phase at five geometries: 8-, 64-, 512- and 2,048-row batches with flash attention on, and 512-row batches with flash attention off. Over all 20 ordered pairs of those dumps (logits.py compare, two-way 0.5-nat near-tie rule), per phase: max_hard_mismatches = max(1, 3 x the worst pair's hard mismatches); max_mean_abs_nll_diff = the worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; near_tie = 0.5; max_abs_ppl_delta_pct = max(2.0, 2 x the worst pair's |PPL change| in percent). The bounds files bounds-short.json and bounds-depth.json are written from these numbers before the first native run and never edited afterwards.",
+    "origin": "m35-gpt-oss-120b prereg.json / m35-qwen38-27b v2 depth derivation"
+  },
+  "bounds": {
+    "short": {
+      "sha256": "a171d03f9e2306580072440538a7c2b9442f613d135eeb8fcc705329d7b739f8",
+      "expected_targets": 1023,
+      "near_tie": 0.5,
+      "max_hard_mismatches": 390,
+      "max_abs_ppl_delta_pct": 52.2011,
+      "max_mean_abs_nll_diff": 0.584
+    },
+    "depth": {
+      "sha256": "c42fe708a6d4d62403797de5185b09d1b51a20bec81a177814a04868ccb69a2e",
+      "expected_targets": 9215,
+      "near_tie": 0.5,
+      "max_hard_mismatches": 5559,
+      "max_abs_ppl_delta_pct": 59.7532,
+      "max_mean_abs_nll_diff": 0.661
+    }
+  },
+  "speed": {
+    "depths": [8192],
+    "repeats": 3,
+    "gen": 128,
+    "rule": "8K prefill tok/s and decode tok/s against llama-server on the same Spark, medians of three rounds with page cache dropped; more than 10% slower fails (D-085)"
+  },
+  "concurrency": {
+    "cells": [1, 2, 4],
+    "prompt_ids": 1024,
+    "max_tokens": 128,
+    "greedy_rule": "each request's generated IDs equal its solo run's, or part first at a step whose solo top-1 minus top-2 log-probability margin is below 0.5 nats",
+    "speed_rule": "aggregate decode tok/s per cell against llama-server batched serving on the same Spark; more than 10% slower fails (D-085)"
+  }
+}

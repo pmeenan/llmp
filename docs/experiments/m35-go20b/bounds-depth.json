@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "GO-20B gpt-oss-20b MXFP4 vs llama.cpp v0.6.0, phase depth, from llama.cpp's 5-geometry self-variance (qgate-prereg.json's rule over 20 ordered pairs), written before any native run: worst hard 1853, worst mean |dNLL| 0.52845, worst |PPL change| 29.8766%.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 5559,
+  "max_abs_ppl_delta_pct": 59.7532,
+  "max_mean_abs_nll_diff": 0.661
+ }
+}
