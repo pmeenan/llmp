@@ -1,0 +1,517 @@
+Llmpalooza's extension of ExLlamaV3's fused decode (exl3_moe_coop) and fused
+prefill (exl3_moe) MoE kernels for swiglu_oai activation (act 3 + act_limit),
+per-expert biases (F16 or F32, bounded to logical width/intermediate), and
+128-padded trellis widths (H <= Hi, I_logical <= I, H_out <= Ho). Unpadded,
+unbiased calls keep the original fast paths.
+
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+index 03d12bd..e8de44b 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_common.cuh
+@@ -7,6 +7,7 @@
+ #define MOE_ACT_SILU 0
+ #define MOE_ACT_GELU 1
+ #define MOE_ACT_RELU2_NOGATE 2  // non-gated relu2 (NemotronH): gate GEMM and staging skipped
++#define MOE_ACT_SILU_OAI 3      // gpt-oss clamped SwiGLU (llmp patch 0013)
+ 
+ #define MOE_SMS_PER_EXPERT 8       // default/minimum group width, also sets max concurrency (buffer count)
+ #define MOE_MAX_SMS_PER_EXPERT 32  // widest expert group when few experts are active
+@@ -55,4 +56,10 @@
+     const int64_t* __restrict__ fused_base,     \
+                                                 \
+     const int count_lo,                         \
+-    const int count_hi
++    const int count_hi,                         \
++    const void* __restrict__ gate_bias,         \
++    const void* __restrict__ up_bias,           \
++    const void* __restrict__ down_bias,         \
++    const int bias_is_f32,                      \
++    const int logical_intermediate_dim,         \
++    const int logical_hidden_dim
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+index f733ab5..429930c 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+@@ -29,6 +29,7 @@ struct MoeCoopParams
+     int H;                      // x width (the experts' input width before padding)
+     int Hi;                     // gate/up in_features, padded (multiple of 128)
+     int I;                      // intermediate width, padded (multiple of 128)
++    int I_logical;              // logical intermediate width (<= I; 0 means I; llmp patch 0013)
+     int Ho;                     // down out_features, padded (multiple of 128)
+     int H_out;                  // output width (<= Ho)
+     int min_expert;             // -1: no expert-range filtering; else sel in [min, max) is local
+@@ -41,6 +42,7 @@ struct MoeCoopParams
+     const int64_t* g_bias;      // nullable
+     const int64_t* u_bias;
+     const int64_t* d_bias;
++    bool bias_f32;              // false: half biases, true: float biases (llmp patch 0013)
+     int act;                    // MOE_COOP_ACT_*
+     float act_limit;
+     bool gated;                 // false: no gate projection, activation is relu(u) * u
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 71ba27b..44f089a 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -197,6 +197,31 @@ __device__ __forceinline__ void add_h4(const half* p, float& v0, float& v1, floa
+     v0 += s0; v1 += s1; v2 += s2; v3 += s3;
+ }
+ 
++__device__ __forceinline__ void add_bias4_bounded(const void* base, bool f32, int col, int limit, float& v0, float& v1, float& v2, float& v3)
++{
++    if (f32)
++    {
++        const float* p = (const float*) base;
++        if (col + 0 < limit) v0 += p[col + 0];
++        if (col + 1 < limit) v1 += p[col + 1];
++        if (col + 2 < limit) v2 += p[col + 2];
++        if (col + 3 < limit) v3 += p[col + 3];
++    }
++    else
++    {
++        const half* p = (const half*) base;
++        if (col + 3 < limit && (reinterpret_cast<uintptr_t>(p + col) & 7u) == 0u)
++            add_h4(p + col, v0, v1, v2, v3);
++        else
++        {
++            if (col + 0 < limit) v0 += __half2float(p[col + 0]);
++            if (col + 1 < limit) v1 += __half2float(p[col + 1]);
++            if (col + 2 < limit) v2 += __half2float(p[col + 2]);
++            if (col + 3 < limit) v3 += __half2float(p[col + 3]);
++        }
++    }
++}
++
+ struct SlotInfo
+ {
+     int row;
+@@ -776,11 +801,12 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                     v0 += t0; v1 += t1; v2 += t2; v3 += t3;
+                 }
+             };
++            const int I_lim = p.I_logical > 0 ? p.I_logical : p.I;
+             float u0, u1, u2, u3;
+             load_sum(p.gu_u, u0, u1, u2, u3);
+             had128(u0, u1, u2, u3, lane);
+             scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
+-            if (p.u_bias) add_h4(((const half*) p.u_bias[local]) + col, u0, u1, u2, u3);
++            if (p.u_bias) add_bias4_bounded((const void*) p.u_bias[local], p.bias_f32, col, I_lim, u0, u1, u2, u3);
+ 
+             float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
+             if (p.gated)
+@@ -788,13 +814,20 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+                 load_sum(p.gu_g, g0, g1, g2, g3);
+                 had128(g0, g1, g2, g3, lane);
+                 scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
+-                if (p.g_bias) add_h4(((const half*) p.g_bias[local]) + col, g0, g1, g2, g3);
++                if (p.g_bias) add_bias4_bounded((const void*) p.g_bias[local], p.bias_f32, col, I_lim, g0, g1, g2, g3);
+             }
+ 
+             float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit);
+             float a1 = act_gate(p.act, p.gated, g1, u1, p.act_limit);
+             float a2 = act_gate(p.act, p.gated, g2, u2, p.act_limit);
+             float a3 = act_gate(p.act, p.gated, g3, u3, p.act_limit);
++            if (col + 3 >= I_lim)
++            {
++                if (col + 0 >= I_lim) a0 = 0.0f;
++                if (col + 1 >= I_lim) a1 = 0.0f;
++                if (col + 2 >= I_lim) a2 = 0.0f;
++                if (col + 3 >= I_lim) a3 = 0.0f;
++            }
+ 
+             scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
+             had128(a0, a1, a2, a3, lane);
+@@ -915,7 +948,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+             }
+             had128(v0, v1, v2, v3, lane);
+             scale_h4(((const half*) p.d_svh[sj.local]) + col, v0, v1, v2, v3);
+-            if (p.d_bias) add_h4(((const half*) p.d_bias[sj.local]) + col, v0, v1, v2, v3);
++            if (p.d_bias) add_bias4_bounded((const void*) p.d_bias[sj.local], p.bias_f32, col, p.H_out, v0, v1, v2, v3);
+             o0 += sj.w * v0;
+             o1 += sj.w * v1;
+             o2 += sj.w * v2;
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+index 146d070..5a64ebe 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh
+@@ -207,6 +207,12 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+         const uint16_t* exp_down_trellis = down_trellis[expert_idx];
+         const half* exp_down_suh = down_suh[expert_idx];
+         const half* exp_down_svh = down_svh[expert_idx];
++        const int llmp_I_lim = logical_intermediate_dim > 0 ? logical_intermediate_dim : intermediate_dim;
++        const int llmp_H_lim = logical_hidden_dim > 0 ? logical_hidden_dim : hidden_dim;
++        const size_t llmp_b_elem = bias_is_f32 ? 4u : 2u;
++        const void* exp_gate_bias = gate_bias ? ((const char*) gate_bias + (size_t) expert_idx * llmp_I_lim * llmp_b_elem) : nullptr;
++        const void* exp_up_bias = up_bias ? ((const char*) up_bias + (size_t) expert_idx * llmp_I_lim * llmp_b_elem) : nullptr;
++        const void* exp_down_bias = down_bias ? ((const char*) down_bias + (size_t) expert_idx * llmp_H_lim * llmp_b_elem) : nullptr;
+ 
+         // Windows of at most max_tokens_per_expert rows (patch 0011): every window gathers,
+         // multiplies and scatters its own rows; a group barrier protects the temp buffers
+@@ -301,7 +307,12 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+                     exp_down_suh + 128 * token_off,
+                     0.088388347648f,
+                     act_limit,
+-                    act_function
++                    act_function,
++                    exp_gate_bias,
++                    exp_up_bias,
++                    bias_is_f32 != 0,
++                    128 * token_off,
++                    llmp_I_lim
+                 );
+             }
+             group_barrier(group_idx, group_size, barrier_counters_sense);
+@@ -377,7 +388,12 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+                         temp_state_g + 128 * warp_idx,
+                         out_ptr,
+                         exp_down_svh + 128 * token_off,
+-                        0.088388347648f * __half2float(weight)
++                        0.088388347648f * __half2float(weight),
++                        exp_down_bias,
++                        bias_is_f32 != 0,
++                        __half2float(weight),
++                        128 * token_off,
++                        llmp_H_lim
+                     );
+                 }
+                 else
+@@ -388,7 +404,12 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
+                         temp_state_g + 128 * warp_idx,
+                         out_ptr,
+                         exp_down_svh + 128 * token_off,
+-                        0.088388347648f * __half2float(weight)
++                        0.088388347648f * __half2float(weight),
++                        exp_down_bias,
++                        bias_is_f32 != 0,
++                        __half2float(weight),
++                        128 * token_off,
++                        llmp_H_lim
+                     );
+                 }
+             }
+diff --git a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+index b6bad24..68f9578 100644
+--- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+@@ -6,6 +6,7 @@
+ // Non-gated relu2 (NemotronH): the g input is unused (its GEMM is skipped by the caller); the
+ // gate lane is set to relu(u) so the gate multiply below yields relu(u) * u = relu^2(u) exactly
+ #define ACT_RELU2_NOGATE 2
++#define ACT_SILU_OAI 3
+ 
+ // Hadamard transform 128-element vector across one warp, with optional pre and post scales
+ 
+@@ -291,7 +292,12 @@ void had_hf_r_128_guad_inner
+     const half* __restrict__ pre_scale_d,
+     const float r_scale,
+     const float act_limit,
+-    const int act_function
++    const int act_function,
++    const void* __restrict__ bias_g = nullptr,
++    const void* __restrict__ bias_u = nullptr,
++    const bool bias_f32 = false,
++    const int col_base = 0,
++    const int logical_I = 0
+ )
+ {
+     int t = threadIdx.x & 31;
+@@ -348,8 +354,81 @@ void had_hf_r_128_guad_inner
+     // Hadamard
+     vu = had(vu);
+ 
+-    // Post scale
+     int i = blockIdx.y * 32 + t;
++    const bool llmp_ext = act_function == ACT_SILU_OAI || bias_g != nullptr || bias_u != nullptr ||
++                          (logical_I > 0 && col_base + 128 > logical_I);
++    if (llmp_ext)
++    {
++        if (act_function != ACT_RELU2_NOGATE)
++        {
++            vg = ((half4*) input_ptr_g)[t];
++            vg = had(vg);
++        }
++        const half4 scales_u = ((half4*) post_scale_u)[i];
++        const half4 scales_g = ((half4*) post_scale_g)[i];
++        const half4 scales_d = ((half4*) pre_scale_d)[i];
++        const float2 u01 = __half22float2(vu.x), u23 = __half22float2(vu.y);
++        const float2 su01 = __half22float2(scales_u.x), su23 = __half22float2(scales_u.y);
++        const float2 g01 = __half22float2(vg.x), g23 = __half22float2(vg.y);
++        const float2 sg01 = __half22float2(scales_g.x), sg23 = __half22float2(scales_g.y);
++        const float2 sd01 = __half22float2(scales_d.x), sd23 = __half22float2(scales_d.y);
++        float u[4] = {u01.x * su01.x, u01.y * su01.y, u23.x * su23.x, u23.y * su23.y};
++        float g[4] = {g01.x * sg01.x, g01.y * sg01.y, g23.x * sg23.x, g23.y * sg23.y};
++        const float sd[4] = {sd01.x, sd01.y, sd23.x, sd23.y};
++        const int col = col_base + t * 4;
++        const int lim = logical_I > 0 ? logical_I : (col_base + 128);
++        auto load_b = [&](const void* ptr, int idx) -> float {
++            return bias_f32 ? ((const float*) ptr)[idx] : __half2float(((const half*) ptr)[idx]);
++        };
++        float res[4];
++        #pragma unroll
++        for (int j = 0; j < 4; ++j)
++        {
++            const int cj = col + j;
++            if (cj >= lim)
++            {
++                res[j] = 0.0f;
++                continue;
++            }
++            float uv = u[j];
++            float gv = g[j];
++            if (bias_u) uv += load_b(bias_u, cj);
++            if (bias_g) gv += load_b(bias_g, cj);
++            float a;
++            if (act_function == ACT_SILU_OAI)
++            {
++                if (act_limit != 0.0f)
++                {
++                    gv = fminf(gv, act_limit);
++                    uv = fminf(fmaxf(uv, -act_limit), act_limit);
++                }
++                a = (uv + 1.0f) * (gv * (1.0f / (1.0f + __expf(-1.702f * gv))));
++            }
++            else if (act_function == ACT_RELU2_NOGATE)
++            {
++                float r = fmaxf(0.0f, uv);
++                a = r * uv;
++            }
++            else
++            {
++                float x = act_function == ACT_SILU
++                              ? (gv * (1.0f / (1.0f + __expf(-gv))))
++                              : (0.5f * gv * (1.0f + tanh_opt(0.797884560803f * (gv + 0.044715f * gv * gv * gv))));
++                if (act_limit != 0.0f)
++                {
++                    uv = fminf(fmaxf(uv, -act_limit), act_limit);
++                    x = fminf(x, act_limit);
++                }
++                a = x * uv;
++            }
++            res[j] = a * sd[j];
++        }
++        vg.x = __floats2half2_rn(res[0], res[1]);
++        vg.y = __floats2half2_rn(res[2], res[3]);
++    }
++    else
++    {
++    // Post scale
+     half4 scales_u = ((half4*) post_scale_u)[i];
+     vu.x = __hmul2(vu.x, scales_u.x);
+     vu.y = __hmul2(vu.y, scales_u.y);
+@@ -404,6 +483,7 @@ void had_hf_r_128_guad_inner
+     half4 scales_d = ((half4*) pre_scale_d)[i];
+     vg.x = __hmul2(vg.x, scales_d.x);
+     vg.y = __hmul2(vg.y, scales_d.y);
++    }
+ 
+     // Hadamard
+     vg = had(vg);
+@@ -421,7 +501,12 @@ void had_hf_r_128_d_inner
+     const half* __restrict__ input_ptr,
+     float* __restrict__ output_ptr,
+     const half* __restrict__ post_scale,
+-    const float r_scale
++    const float r_scale,
++    const void* __restrict__ bias = nullptr,
++    const bool bias_f32 = false,
++    const float weight = 1.0f,
++    const int col_base = 0,
++    const int logical_H = 0
+ )
+ {
+     int t = threadIdx.x & 31;
+@@ -457,6 +542,18 @@ void had_hf_r_128_d_inner
+     h1 *= __high2float(scales.x);
+     h2 *= __low2float(scales.y);
+     h3 *= __high2float(scales.y);
++    if (bias != nullptr)
++    {
++        const int col = col_base + t * 4;
++        const int lim = logical_H > 0 ? logical_H : (col_base + 128);
++        auto load_b = [&](int idx) -> float {
++            return bias_f32 ? ((const float*) bias)[idx] : __half2float(((const half*) bias)[idx]);
++        };
++        if (col + 0 < lim) h0 += weight * load_b(col + 0);
++        if (col + 1 < lim) h1 += weight * load_b(col + 1);
++        if (col + 2 < lim) h2 += weight * load_b(col + 2);
++        if (col + 3 < lim) h3 += weight * load_b(col + 3);
++    }
+ 
+     // Reshuffle in shmem for coalesced store with atomicAdd
+     extern __shared__ float temp_shared[];
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 4b1d51d..d7e651f 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -77,7 +77,7 @@ struct MoeCoopArgs {
+   const int* sel = nullptr;  // (bsz, topk) expert indices
+   const float* rw = nullptr;  // (bsz, topk) routing weights; a zero weight skips its slot
+   int bsz = 0, topk = 0;
+-  int H = 0, Hi = 0, I = 0, Ho = 0, H_out = 0;
++  int H = 0, Hi = 0, I = 0, I_logical = 0, Ho = 0, H_out = 0;
+   const std::int64_t* g_trellis = nullptr;
+   const std::int64_t* g_suh = nullptr;
+   const std::int64_t* g_svh = nullptr;
+@@ -87,8 +87,13 @@ struct MoeCoopArgs {
+   const std::int64_t* d_trellis = nullptr;
+   const std::int64_t* d_suh = nullptr;
+   const std::int64_t* d_svh = nullptr;
++  const std::int64_t* g_bias = nullptr;
++  const std::int64_t* u_bias = nullptr;
++  const std::int64_t* d_bias = nullptr;
++  bool bias_f32 = false;
+   int n_local = 0;  // entries in each table
+-  int act = 0;      // 0 SiLU (MOE_COOP_ACT_SILU), 1 tanh GELU (MOE_COOP_ACT_GELU)
++  int act = 0;      // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
++  float act_limit = 0.0f;
+   // Scratch, rows of slots_max (>= bsz * topk; the k-splits' partials take the rest).
+   void* had_g = nullptr;  // half (slots_max, Hi)
+   void* had_u = nullptr;  // half (slots_max, Hi)
+@@ -131,8 +136,13 @@ struct MoeFusedArgs {
+   const void* weight_sorted = nullptr;         // half (assignments) weight of each sorted row
+   const std::int64_t* slot_base = nullptr;     // (experts) first slot of each expert's rows
+   const std::int64_t* tables = nullptr;  // 9 x experts pointers: g, u, d x trellis, suh, svh
+-  int tokens = 0, topk = 0, experts = 0, H = 0, I = 0;
+-  int act = 0;  // 0 SiLU (MOE_ACT_SILU), 1 GELU (MOE_ACT_GELU)
++  int tokens = 0, topk = 0, experts = 0, H = 0, I = 0, H_logical = 0, I_logical = 0;
++  int act = 0;  // 0 SiLU, 1 GELU, 3 swiglu_oai
++  float act_limit = 0.0f;
++  const void* g_bias = nullptr;
++  const void* u_bias = nullptr;
++  const void* d_bias = nullptr;
++  bool bias_f32 = false;
+   int groups = 0, rows_max = 0;  // temp buffers: `groups` of `rows_max` rows each
+   void* state_g = nullptr;       // half (groups, rows_max, H)
+   void* state_u = nullptr;       // half (groups, rows_max, H)
+@@ -160,7 +170,7 @@ int MoeFusedLaunch(const MoeFusedArgs& args, int k2_g, int k2_u, int k2_d, int c
+ // exl3_moe_gather_kernel with every slot weighted by the fused kernel): slot_of (tokens, topk)
+ // int32, -1 for a dropped assignment; out fp32 (tokens, H), written, not accumulated.
+ int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tokens, int topk,
+-                   int H, void* stream);
++                   int H, void* stream, int H_out = 0);
+ 
+ }  // namespace llmp_exl3
+ 
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+index add9904..e39b224 100644
+--- a/llmp/llmp_exl3_moe.cu
++++ b/llmp/llmp_exl3_moe.cu
+@@ -116,9 +116,10 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   // Upstream's per-call and prepare checks (exl3_moe_coop_prepare, _run), as refusals.
+   if (a.bsz < 1 || a.topk < 1 || slots > a.slots_max || a.slots_max > 256 ||
+       a.bsz > a.rows_max || a.Hi <= 0 || a.I <= 0 || a.Ho <= 0 || a.Hi % 128 != 0 ||
+-      a.I % 128 != 0 || a.Ho % 128 != 0 || a.H_out > a.Ho || a.H % 4 != 0 || a.H > a.Hi ||
+-      (a.act != MOE_COOP_ACT_SILU && a.act != MOE_COOP_ACT_GELU) || sms < 1 || !a.x ||
+-      !a.sel || !a.rw || !a.ctr || !a.out)
++      a.I % 128 != 0 || a.Ho % 128 != 0 || a.H_out < 1 || a.H_out > a.Ho || a.H_out % 4 != 0 ||
++      a.H < 1 || a.H > a.Hi || a.H % 4 != 0 || a.I_logical < 0 || a.I_logical > a.I ||
++      (a.act != MOE_COOP_ACT_SILU && a.act != MOE_COOP_ACT_GELU && a.act != MOE_COOP_ACT_SILU_OAI) ||
++      sms < 1 || !a.x || !a.sel || !a.rw || !a.ctr || !a.out)
+     return 1;
+   MoeCoopParams p = {};
+   p.x = static_cast<const half*>(a.x);
+@@ -130,6 +131,7 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   p.H = a.H;
+   p.Hi = a.Hi;
+   p.I = a.I;
++  p.I_logical = a.I_logical > 0 ? a.I_logical : a.I;
+   p.Ho = a.Ho;
+   p.H_out = a.H_out;
+   p.min_expert = -1;
+@@ -143,8 +145,12 @@ int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int
+   p.d_trellis = a.d_trellis;
+   p.d_suh = a.d_suh;
+   p.d_svh = a.d_svh;
++  p.g_bias = a.g_bias;
++  p.u_bias = a.u_bias;
++  p.d_bias = a.d_bias;
++  p.bias_f32 = a.bias_f32;
+   p.act = a.act;
+-  p.act_limit = 0.0f;
++  p.act_limit = a.act_limit;
+   p.gated = true;
+   p.had_g = static_cast<half*>(a.had_g);
+   p.had_u = static_cast<half*>(a.had_u);
+diff --git a/llmp/llmp_exl3_moe_fused.cu b/llmp/llmp_exl3_moe_fused.cu
+index 40d2fbf..7989292 100644
+--- a/llmp/llmp_exl3_moe_fused.cu
++++ b/llmp/llmp_exl3_moe_fused.cu
+@@ -126,7 +126,7 @@ int Tiers(int cb, Tier* out) {
+ // kernel (slot_kind 1) and the slots resolved by the caller (slot_of).
+ constexpr int kGatherMaxTopk = 32;
+ __global__ void GatherKernel(float* __restrict__ out, const float* __restrict__ scratch,
+-                             const int* __restrict__ slot_of, int topk, int H) {
++                             const int* __restrict__ slot_of, int topk, int H, int H_out) {
+   __shared__ int slots[kGatherMaxTopk];
+   __shared__ int nslots;
+   const int token = blockIdx.x;
+@@ -140,10 +140,10 @@ __global__ void GatherKernel(float* __restrict__ out, const float* __restrict__
+   }
+   __syncthreads();
+   const int n = nslots;
+-  for (int col = threadIdx.x; col < H; col += blockDim.x) {
++  for (int col = threadIdx.x; col < H_out; col += blockDim.x) {
+     float sum = 0.0f;
+     for (int k = 0; k < n; ++k) sum += scratch[static_cast<long long>(slots[k]) * H + col];
+-    out[static_cast<long long>(token) * H + col] = sum;
++    out[static_cast<long long>(token) * H_out + col] = sum;
+   }
+ }
+ 
+@@ -181,7 +181,9 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+   // Upstream's checks (exl3_moe), as refusals.
+   if (!MoeFusedSupported(k2_g, k2_u, k2_d, codebook, a.H, a.I) || a.tokens < 1 || a.topk < 1 ||
+       a.topk > kGatherMaxTopk || a.experts < 1 || a.groups < 1 ||
+-      a.groups > MoeFusedGroups(sms) || a.rows_max < 64 || a.count_max < 0 || (a.act != 0 && a.act != 1) ||
++      a.groups > MoeFusedGroups(sms) || a.rows_max < 64 || a.count_max < 0 ||
++      (a.act != 0 && a.act != 1 && a.act != MOE_ACT_SILU_OAI) ||
++      a.H_logical < 0 || a.H_logical > a.H || a.I_logical < 0 || a.I_logical > a.I ||
+       !a.x || !a.count || !a.token_sorted || !a.weight_sorted || !a.slot_base || !a.tables ||
+       !a.state_g || !a.state_u || !a.interm_g || !a.interm_u || !a.scratch || !a.locks)
+     return 1;
+@@ -212,8 +214,14 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+   int num_experts_per_tok = a.topk;
+   int max_tokens_per_expert = a.rows_max;
+   int num_groups = a.groups;
+-  float act_limit = 0.0f;
++  float act_limit = a.act_limit;
+   int act_function = a.act;
++  const void* gate_bias = a.g_bias;
++  const void* up_bias = a.u_bias;
++  const void* down_bias = a.d_bias;
++  int bias_is_f32 = a.bias_f32 ? 1 : 0;
++  int logical_intermediate_dim = a.I_logical > 0 ? a.I_logical : a.I;
++  int logical_hidden_dim = a.H_logical > 0 ? a.H_logical : a.H;
+   int K2_gate = k2_g, K2_up = k2_u, K2_down = k2_d;
+   int* locks = a.locks;
+   void* output_scratch = a.scratch;
+@@ -237,7 +245,9 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+                     &act_limit,        &act_function,     &K2_gate,
+                     &K2_up,            &K2_down,          &locks,
+                     &output_scratch,   &fused_base,       &count_lo,
+-                    &count_hi};
++                    &count_hi,         &gate_bias,        &up_bias,
++                    &down_bias,        &bias_is_f32,      &logical_intermediate_dim,
++                    &logical_hidden_dim};
+     if (cudaLaunchKernel(reinterpret_cast<const void*>(kernel),
+                          dim3(MOE_SMS_PER_EXPERT, 1, num_groups), dim3(kThreads), args, SMEM_MAX,
+                          stream) != cudaSuccess)
+@@ -247,12 +257,14 @@ int MoeFusedLaunch(const MoeFusedArgs& a, int k2_g, int k2_u, int k2_d, int code
+ }
+ 
+ int MoeFusedGather(float* out, const float* scratch, const int* slot_of, int tokens, int topk,
+-                   int H, void* stream_handle) {
+-  if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1)
++                   int H, void* stream_handle, int H_out) {
++  const int out_w = H_out > 0 ? H_out : H;
++  if (!out || !scratch || !slot_of || tokens < 1 || topk < 1 || topk > kGatherMaxTopk || H < 1 ||
++      out_w < 1 || out_w > H)
+     return 1;
+-  const int threads = std::max(std::min(H, 1024), 32);
+-  GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(out, scratch,
+-                                                                               slot_of, topk, H);
++  const int threads = std::max(std::min(out_w, 1024), 32);
++  GatherKernel<<<tokens, threads, 0, static_cast<cudaStream_t>(stream_handle)>>>(
++      out, scratch, slot_of, topk, H, out_w);
+   return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
+ }
+ 

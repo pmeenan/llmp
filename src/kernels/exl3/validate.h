@@ -285,15 +285,20 @@ struct MoeCoopOperands {
   format::Codebook codebook = format::Codebook::kNone;
   int bits_gu = 0, bits_d = 0;
   bool half_gu = false, half_d = false;
-  int width = 0;   // W: the input and output width
-  int hidden = 0;  // F: the experts' intermediate width
+  int width = 0;           // W_pad: the trellis input/output width (multiple of 128)
+  int hidden = 0;          // F_pad: the trellis intermediate width (multiple of 128)
+  int logical_width = 0;   // W (<= width; 0 means width)
+  int logical_hidden = 0;  // F (<= hidden; 0 means hidden)
   int used = 0, tokens = 0;
-  int act = 0;  // 0 SiLU, 1 tanh GELU
+  int act = 0;  // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
+  float act_limit = 0.0F;
   std::uint64_t x = 0;
   bool x_is_f32 = false;
   std::uint64_t ids = 0, ids_stride = 0;
   std::uint64_t weights = 0, weights_stride = 0;
-  std::uint64_t scale = 0;  // F32 [experts], or 0
+  std::uint64_t scale = 0;                           // F32 [experts], or 0
+  std::uint64_t g_bias = 0, u_bias = 0, d_bias = 0;  // F16/F32 [logical_dim, experts], or 0
+  bool bias_f32 = false;
   std::uint64_t y = 0;
   // Scratch.
   std::uint64_t tables = 0, sel = 0, rw = 0, x_half = 0, had_g = 0, had_u = 0, gu_g = 0, gu_u = 0,
@@ -329,15 +334,20 @@ struct MoeFusedOperands {
   format::Codebook codebook = format::Codebook::kNone;
   int bits_gu = 0, bits_d = 0;
   bool half_gu = false, half_d = false;
-  int width = 0;   // W
-  int hidden = 0;  // F
+  int width = 0;           // W_pad
+  int hidden = 0;          // F_pad
+  int logical_width = 0;   // W (<= width; 0 means width)
+  int logical_hidden = 0;  // F (<= hidden; 0 means hidden)
   int used = 0, tokens = 0;
-  int act = 0;  // 0 SiLU, 1 tanh GELU
+  int act = 0;  // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
+  float act_limit = 0.0F;
   std::uint64_t x = 0;
   bool x_is_f32 = false;
   std::uint64_t ids = 0, ids_stride = 0;
   std::uint64_t weights = 0, weights_stride = 0;
-  std::uint64_t scale = 0;  // F32 [experts], or 0
+  std::uint64_t scale = 0;                           // F32 [experts], or 0
+  std::uint64_t g_bias = 0, u_bias = 0, d_bias = 0;  // F16/F32 [logical_dim, experts], or 0
+  bool bias_f32 = false;
   std::uint64_t y = 0;
   // Scratch.
   std::uint64_t tables = 0, count = 0, slot_base = 0, token_sorted = 0, weight_sorted = 0,

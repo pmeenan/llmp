@@ -6538,11 +6538,11 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeInputScaledRoutingAndAnUngatedSha
   }
 }
 
-// routed_experts takes components/moe.cc EmitExperts' gated, separate,
-// unbiased form whose only scale is the reduce's (Gemma 4's EXL3 experts),
-// with or without that scale, and nothing else: a gate or up product scale,
-// an expert bias, a stacked gate_up, a reduce over other ids or an observed
-// intermediate keep their other forms.
+// routed_experts takes components/moe.cc EmitExperts' gated, separate form
+// whose only scale is the reduce's (with or without that scale, and with or
+// without expert biases and 128-padded trellis pad/slice pairs), and nothing
+// else: a gate or up product scale, a stacked gate_up, a reduce over other ids
+// or an observed intermediate keep their other forms.
 TEST(PlannerPatternCoverageTest, RoutedExpertsTakeOnlyTheUnbiasedSeparateForm) {
   const auto registry = Registry({Fake("test.routed", Any(ir::Fused(FusedKind::kRoutedExperts)))});
   for (unsigned mutation = 0; mutation != 8; ++mutation) {
@@ -6585,10 +6585,51 @@ TEST(PlannerPatternCoverageTest, RoutedExpertsTakeOnlyTheUnbiasedSeparateForm) {
     b.Output(reduce);
     if (mutation == 6) b.Output(activated);
     auto graph = Finish(b);
-    const bool matches = mutation <= 1 || mutation == 7;
+    const bool matches = mutation <= 1 || mutation == 3 || mutation == 7;
     CheckRegisteredRewrite("routed_experts", graph, registry, matches);
     if (matches) CheckMatcherRewrites("routed_experts", graph, registry);
   }
+}
+
+TEST(PlannerPatternCoverageTest, RoutedExpertsMatchesPaddedBiasedSwiGluOai) {
+  const auto registry = Registry({Fake("test.routed", Any(ir::Fused(FusedKind::kRoutedExperts)))});
+  ir::Builder b;
+  b.SetComponent(1);
+  constexpr std::uint64_t kW = 12, kWPad = 16, kF = 10, kFPad = 16, kE = 4, kU = 2, kT = 3;
+  const auto x = b.Input(F32({kW, kT}));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kU, kT})));
+  const auto weights = b.Input(F32({kU, kT}));
+  const auto pad_dim0 = [&](TensorId t, std::uint64_t target) {
+    ir::PadParams p{};
+    p.hi[0] = static_cast<std::uint32_t>(target - b.tensor(t).ne(0));
+    return b.Pad(t, p);
+  };
+  const auto slice_dim0 = [&](TensorId t, std::uint64_t target) {
+    const auto td = b.tensor(t);
+    const auto shape = ir::ShapeOf({target, td.ne(1), td.ne(2), td.ne(3)});
+    const std::array<std::uint64_t, 4> nb{td.nb[0], td.nb[1], td.nb[2], td.nb[2] * td.ne(2)};
+    return b.Cont(b.View(t, shape, nb, 0));
+  };
+  const auto add_f16_bias = [&](TensorId t, std::uint64_t dim, std::uint16_t role) {
+    const auto raw = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({dim, kE})), W(role));
+    const auto cv = b.Convert(raw, Encoding::kF32);
+    const auto flat = b.Reshape(cv, ir::ShapeOf({dim, kE}));
+    const std::array<TensorId, 3> sources{t, flat, ids};
+    return b.Fused(FusedKind::kAddId, sources).ids[0];
+  };
+  const auto in = pad_dim0(b.Reshape(x, ir::ShapeOf({kW, 1, kT})), kWPad);
+  auto g = slice_dim0(b.MatMulId(b.Weight(F32({kWPad, kFPad, kE}), W(0)), in, ids), kF);
+  auto u = slice_dim0(b.MatMulId(b.Weight(F32({kWPad, kFPad, kE}), W(1)), in, ids), kF);
+  g = add_f16_bias(g, kF, 3);
+  u = add_f16_bias(u, kF, 4);
+  const auto act = pad_dim0(b.Glu(g, u, {.kind = ir::GluKind::kSwiGluOai, .limit = 7.0F}), kFPad);
+  auto d = slice_dim0(b.MatMulId(b.Weight(F32({kFPad, kWPad, kE}), W(2)), act, ids), kW);
+  d = add_f16_bias(d, kW, 5);
+  const auto out = b.ExpertReduce(d, weights, ids, TensorId{});
+  b.Output(out);
+  auto graph = Finish(b);
+  CheckRegisteredRewrite("routed_experts", graph, registry, true);
+  CheckMatcherRewrites("routed_experts", graph, registry);
 }
 
 TEST(PlannerPatternCoverageTest, QkAttentionKeepsMaskSemanticsAndProductReaders) {
@@ -7270,17 +7311,15 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
   // still shares; a measured rank putting another implementation first refuses.
   {
     Policy measured_self = policy;
-    measured_self.ranks = {{.device_class = kDevice.device_class,
-                            .implementation = "t.gemm",
-                            .rank = 0}};
+    measured_self.ranks = {
+        {.device_class = kDevice.device_class, .implementation = "t.gemm", .rank = 0}};
     const auto self_plan = PlanOf(graph({.fp8 = 2}), registry, measured_self);
     EXPECT_EQ(count(self_plan, "t.prepare"), 1);
     EXPECT_EQ(count(self_plan, "t.prepared"), 2);
 
     Policy measured_other = policy;
-    measured_other.ranks = {{.device_class = kDevice.device_class,
-                             .implementation = "t.product",
-                             .rank = 0}};
+    measured_other.ranks = {
+        {.device_class = kDevice.device_class, .implementation = "t.product", .rank = 0}};
     const auto other_plan = PlanOf(graph({.fp8 = 2}), registry, measured_other);
     EXPECT_EQ(count(other_plan, "t.prepare"), 0);
     EXPECT_EQ(count(other_plan, "t.prepared"), 0);
@@ -7291,11 +7330,11 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
   {
     auto norm_prep = Any(ir::Fused(FusedKind::kRmsNormPrepareFp8));
     norm_prep.shape.min_rows = kMinRows;
-    const auto norm_reg = Registry(
-        {Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
-         Fake("t.prepare", prepare), Fake("t.prepared", prepared),
-         Fake("t.rms_norm_mul", Any(ir::Fused(FusedKind::kRmsNormMul))),
-         Fake("t.norm_prep", norm_prep)});
+    const auto norm_reg =
+        Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))), Fake("t.gemm", gemm),
+                  Fake("t.prepare", prepare), Fake("t.prepared", prepared),
+                  Fake("t.rms_norm_mul", Any(ir::Fused(FusedKind::kRmsNormMul))),
+                  Fake("t.norm_prep", norm_prep)});
     const auto make_norm_graph = [](bool extra_reader) {
       ir::Builder b;
       b.SetOwner(0);
@@ -7333,12 +7372,11 @@ TEST(PlannerPatternCoverageTest, SharedFp8RequiresMultipleUnwrittenPreparedCandi
   }
   // glu_product also matches Mul(up, Unary(gate, kSigmoid)) [+ residual].
   {
-    const auto sig_reg = Registry(
-        {Fake("t.product", Any(ir::Primitive(Op::kMatMul))),
-         Fake("t.unary", Any(ir::Primitive(Op::kUnary))),
-         Fake("t.mul", Any(ir::Primitive(Op::kMul))),
-         Fake("t.add", Any(ir::Primitive(Op::kAdd))),
-         Fake("t.glu_mm", Any(ir::Fused(FusedKind::kGluMatMul)))});
+    const auto sig_reg = Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul))),
+                                   Fake("t.unary", Any(ir::Primitive(Op::kUnary))),
+                                   Fake("t.mul", Any(ir::Primitive(Op::kMul))),
+                                   Fake("t.add", Any(ir::Primitive(Op::kAdd))),
+                                   Fake("t.glu_mm", Any(ir::Fused(FusedKind::kGluMatMul)))});
     ir::Builder b;
     b.SetOwner(0);
     const auto att = b.Input(F32({256, 64}));

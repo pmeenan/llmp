@@ -2512,6 +2512,10 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
   std::vector<const ggml_tensor*> leaf_parts;  // parts no node produces
   for (std::size_t i = 0; i < n.nsrc; ++i) {
     const auto tensor = n.src[i];
+    if (!tensor.valid()) {
+      inputs.push_back(SelectedOperand{.id = tensor, .desc = {}, .tensor = {}, .parts = {}});
+      continue;
+    }
     ggml_tensor* made = made_.at(tensor.v);
     SelectedOperand operand{
         .id = tensor, .desc = p_.tensor(tensor), .tensor = Ref(made), .parts = {}};

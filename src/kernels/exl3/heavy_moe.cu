@@ -231,20 +231,35 @@ __global__ void ArgsDownKernel(const std::int64_t* count, const std::int64_t* sl
   }
 }
 
-__device__ __forceinline__ float Act(float x, int act) {
-  if (act == 0) return x / (1.0F + __expf(-x));
-  const float t = 0.7978845608028654F * (x + (0.044715F * x * x * x));
-  return 0.5F * x * (1.0F + tanhf(t));
+__device__ __forceinline__ float ActGlu(float g, float u, int act, float limit) {
+  if (act == 3) {
+    if (limit != 0.0F) {
+      g = fminf(g, limit);
+      u = fminf(fmaxf(u, -limit), limit);
+    }
+    return (u + 1.0F) * (g * (1.0F / (1.0F + __expf(-1.702F * g))));
+  }
+  if (act == 0) return (g / (1.0F + __expf(-g))) * u;
+  const float t = 0.7978845608028654F * (g + (0.044715F * g * g * g));
+  return (0.5F * g * (1.0F + tanhf(t))) * u;
+}
+
+__device__ __forceinline__ float LoadBiasElem(const void* base, bool f32, std::uint64_t idx) {
+  return f32 ? static_cast<const float*>(base)[idx]
+             : __half2float(static_cast<const __half*>(base)[idx]);
 }
 
 // The fused kernel's step between its products, per 128 columns of a row:
-// gate's and up's output rotations (H128, svh, 1 / sqrt(128)), the GLU, and
-// down's input rotation (suh, H128, 1 / sqrt(128)), F16 into gate's rows.
+// gate's and up's output rotations (H128, svh, 1 / sqrt(128)), optional biases,
+// the GLU (zeroed past logical_hidden), and down's input rotation (suh, H128,
+// 1 / sqrt(128)), F16 into gate's rows.
 __global__ void __launch_bounds__(kWarps * 32)
     GluKernel(const std::int64_t* count, const std::int64_t* slot_base, const std::int32_t* list,
               const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
-              int batch, int hidden, int act, __half* g, const __half* u) {
+              int batch, int hidden, int logical_hidden, int act, float act_limit,
+              const void* g_bias, const void* u_bias, bool bias_f32, __half* g, const __half* u) {
   const int n = min(first + batch, *live);
+  const auto lf = static_cast<std::uint64_t>(logical_hidden > 0 ? logical_hidden : hidden);
   for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
     const std::int32_t e = list[h];
     const std::int64_t rows = count[e], s = slot_base[e];
@@ -252,6 +267,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     const auto* svh_g = reinterpret_cast<const __half*>(tables[(2U * e_count) + h]);
     const auto* svh_u = reinterpret_cast<const __half*>(tables[(5U * e_count) + h]);
     const auto* suh_d = reinterpret_cast<const __half*>(tables[(7U * e_count) + h]);
+    const std::uint64_t bias_row = static_cast<std::uint64_t>(e) * lf;
     const unsigned lane = threadIdx.x % 32U;
     const std::uint64_t chunks = static_cast<std::uint64_t>(hidden) / 128U;
     const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
@@ -269,8 +285,18 @@ __global__ void __launch_bounds__(kWarps * 32)
       Hadamard128(gv, lane);
       Hadamard128(uv, lane);
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        gv[j] = Act(gv[j] * kHadScale * sg[j], act) * (uv[j] * kHadScale * su[j]) * sd[j];
+      for (int j = 0; j < 4; ++j) {
+        const std::uint64_t cj = col + static_cast<std::uint64_t>(j);
+        if (cj < lf) {
+          float gval = gv[j] * kHadScale * sg[j];
+          float uval = uv[j] * kHadScale * su[j];
+          if (g_bias != nullptr) gval += LoadBiasElem(g_bias, bias_f32, bias_row + cj);
+          if (u_bias != nullptr) uval += LoadBiasElem(u_bias, bias_f32, bias_row + cj);
+          gv[j] = ActGlu(gval, uval, act, act_limit) * sd[j];
+        } else {
+          gv[j] = 0.0F;
+        }
+      }
       Hadamard128(gv, lane);
 #pragma unroll
       for (int j = 0; j < 4; ++j) gv[j] *= kHadScale;
@@ -280,17 +306,20 @@ __global__ void __launch_bounds__(kWarps * 32)
 }
 
 // Down's output rotation per 128 columns of each slot row (H128, svh,
-// 1 / sqrt(128)) times the row's routing weight, F32 in place.
+// 1 / sqrt(128)), optional down bias, times the row's routing weight, F32 in place.
 __global__ void __launch_bounds__(kWarps * 32)
     OutKernel(const std::int64_t* count, const std::int64_t* slot_base, const std::int32_t* list,
               const std::int32_t* live, const std::uint64_t* tables, int experts, int first,
-              int batch, int width, const __half* weight_sorted, float* slots) {
+              int batch, int width, int logical_width, const void* d_bias, bool bias_f32,
+              const __half* weight_sorted, float* slots) {
   const int n = min(first + batch, *live);
+  const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
   for (int h = first + static_cast<int>(blockIdx.y); h < n; h += static_cast<int>(gridDim.y)) {
     const std::int32_t e = list[h];
     const std::int64_t rows = count[e], s = slot_base[e];
     const auto* svh_d =
         reinterpret_cast<const __half*>(tables[(8U * static_cast<std::uint64_t>(experts)) + h]);
+    const std::uint64_t bias_row = static_cast<std::uint64_t>(e) * lw;
     const unsigned lane = threadIdx.x % 32U;
     const std::uint64_t chunks = static_cast<std::uint64_t>(width) / 128U;
     const std::uint64_t total = static_cast<std::uint64_t>(rows) * chunks;
@@ -303,9 +332,16 @@ __global__ void __launch_bounds__(kWarps * 32)
       float v[4] = {z.x, z.y, z.z, z.w}, sv[4];
       Load4(svh_d + col, sv);
       Hadamard128(v, lane);
-      const float scale = kHadScale * __half2float(weight_sorted[s + static_cast<std::int64_t>(r)]);
-      *reinterpret_cast<float4*>(row) = make_float4(v[0] * sv[0] * scale, v[1] * sv[1] * scale,
-                                                    v[2] * sv[2] * scale, v[3] * sv[3] * scale);
+      const float wt = __half2float(weight_sorted[s + static_cast<std::int64_t>(r)]);
+      float out[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const std::uint64_t cj = col + static_cast<std::uint64_t>(j);
+        float val = v[j] * sv[j] * kHadScale;
+        if (d_bias != nullptr && cj < lw) val += LoadBiasElem(d_bias, bias_f32, bias_row + cj);
+        out[j] = val * wt;
+      }
+      *reinterpret_cast<float4*>(row) = make_float4(out[0], out[1], out[2], out[3]);
     }
   }
 }
@@ -368,7 +404,7 @@ std::string Check(const Operands& o) {
       static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
   if (o.width < 128 || o.hidden < 128 || o.width % 128 != 0 || o.hidden % 128 != 0 ||
       o.experts < 1 || o.experts > 4096 || o.used < 1 || o.tokens < 1 || assignments > INT32_MAX ||
-      o.rows < 1 || (o.act != 0 && o.act != 1) ||
+      o.rows < 1 || (o.act != 0 && o.act != 1 && o.act != 3) ||
       o.batch != BatchExperts(o.experts, o.width, o.hidden) ||
       Batches(o.experts, assignments, o.rows, o.batch) < 1 || o.reconstruct_gu == nullptr ||
       o.reconstruct_d == nullptr)
@@ -461,8 +497,11 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
         !failed.empty())
       return failed;
     GluKernel<<<dim3(row_blocks(o.hidden), static_cast<unsigned>(std::min(o.batch, kSpread))),
-                kWarps * 32, 0, stream>>>(count, slot_base, list, live, tables, o.experts, first,
-                                          o.batch, o.hidden, o.act, g, u);
+                kWarps * 32, 0, stream>>>(
+        count, slot_base, list, live, tables, o.experts, first, o.batch, o.hidden,
+        o.logical_hidden > 0 ? o.logical_hidden : o.hidden, o.act, o.act_limit,
+        o.g_bias != 0 ? At<const void>(o.g_bias, 0) : nullptr,
+        o.u_bias != 0 ? At<const void>(o.u_bias, 0) : nullptr, o.bias_f32, g, u);
     if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("GLU", e);
     if (cudaError_t e = Reconstruct(o.reconstruct_d, w, tables, o.experts, 2, first, o.batch,
                                     o.hidden, o.width, live, stream);
@@ -476,8 +515,10 @@ std::string Run(const Operands& o, int sms, int blocks_gu, int blocks_d, void* s
         !failed.empty())
       return failed;
     OutKernel<<<dim3(row_blocks(o.width), static_cast<unsigned>(std::min(o.batch, kSpread))),
-                kWarps * 32, 0, stream>>>(count, slot_base, list, live, tables, o.experts, first,
-                                          o.batch, o.width, weight_sorted, slots);
+                kWarps * 32, 0, stream>>>(
+        count, slot_base, list, live, tables, o.experts, first, o.batch, o.width,
+        o.logical_width > 0 ? o.logical_width : o.width,
+        o.d_bias != 0 ? At<const void>(o.d_bias, 0) : nullptr, o.bias_f32, weight_sorted, slots);
     if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return Error("output rotation", e);
   }
   return {};

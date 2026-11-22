@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -227,10 +228,12 @@ struct CoopLayout {
 // Upstream's slot capacity: MAX_BSZN (8) rows of top-k, so the k-split has
 // room at fewer tokens, at most the kernel's 256.
 int CoopSlots(int used) { return std::min(kMoeCoopMaxSlots, kMoeCoopMaxTokens * used); }
-CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden, bool f32) {
+CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden, int logical_width,
+                       bool f32, bool has_bias) {
   const auto slots = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
   const auto rows = static_cast<std::uint64_t>(CoopSlots(used));
   const auto w = static_cast<std::uint64_t>(width), f = static_cast<std::uint64_t>(hidden);
+  const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
   CoopLayout l;
   std::uint64_t at = 0;
   const auto take = [&](std::uint64_t bytes) {
@@ -238,10 +241,10 @@ CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden,
     at += Align(bytes);
     return here;
   };
-  l.tables = take(9ULL * static_cast<std::uint64_t>(experts) * 8ULL);
+  l.tables = take((has_bias ? 12ULL : 9ULL) * static_cast<std::uint64_t>(experts) * 8ULL);
   l.sel = take(slots * 4ULL);
   l.rw = take(slots * 4ULL);
-  l.x_half = f32 ? take(w * static_cast<std::uint64_t>(tokens) * 2ULL) : 0;
+  l.x_half = f32 ? take(lw * static_cast<std::uint64_t>(tokens) * 2ULL) : 0;
   l.had_g = take(rows * w * 2ULL);
   l.had_u = take(rows * w * 2ULL);
   l.gu_g = take(rows * f * 4ULL);
@@ -342,10 +345,17 @@ class Call final : public SelectedCall {
   }
   std::uint64_t scratch_bytes() const override {
     if (kind == Kind::kBias) return 0;
-    if (kind == Kind::kCoop) return CoopScratch(experts, used, tokens, k, n, convert_input).total;
-    if (kind == Kind::kMoeFused)
-      return FusedScratch(experts, used, tokens, k, n, convert_input, groups).total +
+    if (kind == Kind::kCoop) {
+      const int lw = logical_k > 0 ? logical_k : k;
+      const bool has_bias =
+          static_cast<bool>(g_bias) || static_cast<bool>(u_bias) || static_cast<bool>(d_bias);
+      return CoopScratch(experts, used, tokens, k, n, lw, convert_input, has_bias).total;
+    }
+    if (kind == Kind::kMoeFused) {
+      const int lw = logical_k > 0 ? logical_k : k;
+      return FusedScratch(experts, used, tokens, k, n, convert_input || lw < k, groups).total +
              HeavyScratch();
+    }
     if (kind == Kind::kGrouped)
       return grouped::ScratchLayout(experts, used, tokens, k, n,
                                     grouped::BatchExperts(experts, k, n))
@@ -431,16 +441,18 @@ class Call final : public SelectedCall {
       const auto idsf = ids ? ids.facts() : TensorFacts{};
       const auto wf = routing ? routing.facts() : TensorFacts{};
       const auto yf = y ? y.facts() : TensorFacts{};
+      const int lw = logical_k > 0 ? logical_k : k;
+      const int lf = logical_n > 0 ? logical_n : n;
       const auto row = static_cast<std::uint64_t>(used) * 4U;
       if (!x || !ids || !routing || !y ||
-          xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) || xf.ne[0] != k ||
+          xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) || xf.ne[0] != lw ||
           xf.ne[1] != tokens || xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous ||
           idsf.type != StorageType::kI32 || idsf.ne[0] != used || idsf.ne[1] != tokens ||
           idsf.ne[2] != 1 || idsf.ne[3] != 1 || idsf.nb[0] != 4 ||
           (tokens > 1 && idsf.nb[1] != ids_stride) || wf.type != StorageType::kF32 ||
           wf.ne[0] != used || wf.ne[1] != tokens || wf.ne[2] != 1 || wf.ne[3] != 1 ||
           wf.nb[0] != 4 || (tokens > 1 && wf.nb[1] != routing_stride) ||
-          yf.type != StorageType::kF32 || yf.ne[0] != k || yf.ne[1] != tokens || yf.ne[2] != 1 ||
+          yf.type != StorageType::kF32 || yf.ne[0] != lw || yf.ne[1] != tokens || yf.ne[2] != 1 ||
           yf.ne[3] != 1 || !yf.contiguous)
         return Reject("EXL3 fused MoE operand descriptors changed before Bind");
       if (scale) {
@@ -449,6 +461,15 @@ class Call final : public SelectedCall {
             sf.ne[3] != 1 || !sf.contiguous || !disjoint(scale))
           return Reject("EXL3 fused MoE scale changed before Bind or overlaps its scratch");
       }
+      const auto check_bias = [&](const TensorRef& b, int dim) {
+        if (!b) return true;
+        const auto bf = b.facts();
+        return bf.type == (bias_f32 ? StorageType::kF32 : StorageType::kF16) && bf.ne[0] == dim &&
+               bf.ne[1] == experts && bf.ne[2] == 1 && bf.ne[3] == 1 && bf.contiguous &&
+               disjoint(b);
+      };
+      if (!check_bias(g_bias, lf) || !check_bias(u_bias, lf) || !check_bias(d_bias, lw))
+        return Reject("EXL3 fused MoE bias changed before Bind or overlaps its scratch");
       if (!disjoint(x) || !disjoint(ids) || !disjoint(routing) || !disjoint(y))
         return Reject("EXL3 fused MoE scratch overlaps an actual operand");
       // The prepare kernel zeroes y before the kernels read the inputs.
@@ -458,7 +479,8 @@ class Call final : public SelectedCall {
         const auto ab = AddressOf(af), bb = AddressOf(bf);
         return ab + af.bytes <= bb || bb + bf.bytes <= ab;
       };
-      if (!apart(y, x) || !apart(y, ids) || !apart(y, routing) || !apart(y, scale))
+      if (!apart(y, x) || !apart(y, ids) || !apart(y, routing) || !apart(y, scale) ||
+          !apart(y, g_bias) || !apart(y, u_bias) || !apart(y, d_bias))
         return Reject("EXL3 fused MoE output overlaps one of its inputs");
       for (const auto& projection : coop_parts)
         if (!std::ranges::all_of(projection, disjoint))
@@ -480,9 +502,12 @@ class Call final : public SelectedCall {
         o.half_d = half_down;
         o.width = k;
         o.hidden = n;
+        o.logical_width = lw;
+        o.logical_hidden = lf;
         o.used = used;
         o.tokens = tokens;
         o.act = activation;
+        o.act_limit = act_limit;
         o.x = Address(x);
         o.x_is_f32 = convert_input;
         o.ids = Address(ids);
@@ -490,12 +515,17 @@ class Call final : public SelectedCall {
         o.weights = Address(routing);
         o.weights_stride = tokens > 1 ? routing_stride : row;
         o.scale = Address(scale);
+        o.g_bias = Address(g_bias);
+        o.u_bias = Address(u_bias);
+        o.d_bias = Address(d_bias);
+        o.bias_f32 = bias_f32;
         o.y = Address(y);
       };
       if (kind == Kind::kMoeFused) {
         if (groups < 1 || groups > llmp_exl3::MoeFusedGroups(runtime.launch->sm_count()))
           return Reject("the fused prefill MoE's expert groups exceed the device's");
-        const auto l = FusedScratch(experts, used, tokens, k, n, convert_input, groups);
+        const bool need_x_half = convert_input || lw < k;
+        const auto l = FusedScratch(experts, used, tokens, k, n, need_x_half, groups);
         auto& o = bound->moe_fused;
         common(o);
         o.tables = scratch.base + l.tables;
@@ -504,7 +534,7 @@ class Call final : public SelectedCall {
         o.token_sorted = scratch.base + l.token_sorted;
         o.weight_sorted = scratch.base + l.weight_sorted;
         o.slot_of = scratch.base + l.slot_of;
-        o.x_half = convert_input ? scratch.base + l.x_half : 0;
+        o.x_half = need_x_half ? scratch.base + l.x_half : 0;
         o.state_g = scratch.base + l.state_g;
         o.state_u = scratch.base + l.state_u;
         o.interm_g = scratch.base + l.interm_g;
@@ -526,7 +556,14 @@ class Call final : public SelectedCall {
                .hidden = n,
                .used = used,
                .tokens = tokens,
+               .logical_width = lw,
+               .logical_hidden = lf,
                .act = activation,
+               .act_limit = act_limit,
+               .g_bias = o.g_bias,
+               .u_bias = o.u_bias,
+               .d_bias = o.d_bias,
+               .bias_f32 = bias_f32,
                .rows = heavy_rows,
                .batch = HeavyBatch(),
                .count = o.count,
@@ -534,7 +571,7 @@ class Call final : public SelectedCall {
                .token_sorted = o.token_sorted,
                .weight_sorted = o.weight_sorted,
                .tables = o.tables,
-               .x_half = convert_input ? o.x_half : o.x,
+               .x_half = need_x_half ? o.x_half : o.x,
                .slots = o.slots,
                .scratch = scratch.base + l.total,
                .scratch_bytes = scratch.bytes - l.total,
@@ -549,7 +586,9 @@ class Call final : public SelectedCall {
         }
         return bound;
       }
-      const auto l = CoopScratch(experts, used, tokens, k, n, convert_input);
+      const bool has_bias =
+          static_cast<bool>(g_bias) || static_cast<bool>(u_bias) || static_cast<bool>(d_bias);
+      const auto l = CoopScratch(experts, used, tokens, k, n, lw, convert_input, has_bias);
       auto& o = bound->coop;
       common(o);
       o.tables = scratch.base + l.tables;
@@ -808,10 +847,10 @@ class Call final : public SelectedCall {
   TensorRef second_y{};
   MultiGemmPlan multi_plan{};
   GemvPlan gemv{};
-  int rows = 0, k = 0, n = 0, bits = 0;
+  int rows = 0, k = 0, n = 0, logical_k = 0, logical_n = 0, bits = 0;
   int experts = 0, used = 0, tokens = 0, x_lanes = 0;
   std::uint64_t ids_stride = 0;
-  // The fused MoE's (kCoop): k is W, n is F; bits/half_bit gate and up's.
+  // The fused MoE's (kCoop): k is W_pad, n is F_pad; bits/half_bit gate and up's.
   std::array<std::vector<TensorRef>, 3> coop_parts{};
   // The fused prefill MoE's (kMoeFused) expert groups, from the device's SMs,
   // and its heavy-expert bound (0: no heavy tier; HeavyExpertRows).
@@ -820,8 +859,11 @@ class Call final : public SelectedCall {
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
   TensorRef routing{};
   TensorRef scale{};
+  TensorRef g_bias{}, u_bias{}, d_bias{};
+  bool bias_f32 = false;
   std::uint64_t routing_stride = 0;
   int bits_down = 0, activation = 0;
+  float act_limit = 0.0F;
   bool half_down = false;
   std::array<std::uint64_t, 3> part_pitches{};
   format::Codebook codebook = format::Codebook::kNone;
@@ -1012,9 +1054,10 @@ constexpr std::array<execution::OperandRule, 7> kCoopRules = {{
     {.operand = execution::kOutputOperand, .encodings = kF32, .layouts = kDense},
 }};
 int CoopActivation(const ir::GluParams& glu) {
-  if (glu.swapped || glu.limit != 0.0F || glu.reserved != decltype(glu.reserved){}) return -1;
-  if (glu.kind == ir::GluKind::kSwiGlu) return 0;
-  if (glu.kind == ir::GluKind::kGeGluTanh) return 1;
+  if (glu.swapped || glu.reserved != decltype(glu.reserved){}) return -1;
+  if (glu.kind == ir::GluKind::kSwiGlu && glu.limit == 0.0F) return 0;
+  if (glu.kind == ir::GluKind::kGeGluTanh && glu.limit == 0.0F) return 1;
+  if (glu.kind == ir::GluKind::kSwiGluOai && std::isfinite(glu.limit) && glu.limit > 0.0F) return 3;
   return -1;
 }
 // The fused MoEs over ir::FusedKind::kRoutedExperts: the decode MoE (coop,
@@ -1057,6 +1100,9 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   const auto* ids = operand(4);
   const auto* w = operand(5);
   const auto* scale = operand(6);
+  const auto* g_bias = operand(7);
+  const auto* u_bias = operand(8);
+  const auto* d_bias = operand(9);
   const auto* y = operand(execution::kOutputOperand);
   if (!g || !u || !d || !x || !ids || !w) return false;
   for (const auto* weight : {g, u, d}) {
@@ -1080,22 +1126,25 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
         !llmp_exl3::MoeFusedSupported(half_bits(*g), half_bits(*u), half_bits(*d), cb, 128, 128))
       return false;
   }
-  if (g->ne[0] == 0) return query.k % kHadamardBlock == 0 && query.n % kHadamardBlock == 0;
+  if (g->ne[0] == 0) return query.n % kHadamardBlock == 0;
   const std::uint64_t width = g->ne[0], hidden = g->ne[1], experts = g->ne[2];
+  const std::uint64_t logical_width = x->ne[0];
+  const std::uint64_t logical_hidden = params.hidden;
   const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
   const auto side = [](std::uint64_t v) {
     return v >= static_cast<std::uint64_t>(kHadamardBlock) &&
            v <= static_cast<std::uint64_t>(kMaxDimension) && v % kHadamardBlock == 0;
   };
-  if (!side(width) || !side(hidden) || hidden != params.hidden || experts < 1 ||
-      experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || g->ne[3] != 1 || u->ne != g->ne ||
-      d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 ||
+  if (!side(width) || !side(hidden) || logical_width < 1 || logical_width > width ||
+      (!prefill && logical_width % 4U != 0U) || logical_hidden < 1 || logical_hidden > hidden ||
+      experts < 1 || experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || g->ne[3] != 1 ||
+      u->ne != g->ne || d->ne != std::array{hidden, width, experts, std::uint64_t{1}} || used < 1 ||
       tokens < min_tokens || tokens > max_tokens ||
       used * tokens > (prefill ? static_cast<std::uint64_t>(kMoeFusedMaxAssignments)
                                : static_cast<std::uint64_t>(kMoeCoopMaxSlots)) ||
       (prefill && used > 32) || ids->ne[2] != 1 || ids->ne[3] != 1 ||
-      x->ne != std::array{width, tokens, std::uint64_t{1}, std::uint64_t{1}} || w->ne != ids->ne ||
-      !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2))
+      x->ne != std::array{logical_width, tokens, std::uint64_t{1}, std::uint64_t{1}} ||
+      w->ne != ids->ne || !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2))
     return false;
   if ((ids->memory && ids->memory->nb[0] != 4) || (w->memory && w->memory->nb[0] != 4))
     return false;
@@ -1104,8 +1153,24 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
        scale->ne != std::array{experts, std::uint64_t{1}, std::uint64_t{1}, std::uint64_t{1}} ||
        !packed(*scale, 4)))
     return false;
+  std::optional<format::Encoding> bias_enc;
+  const auto check_bias = [&](const execution::OperandFormat* b, std::uint64_t dim) {
+    if (!b) return true;
+    if ((b->encoding != format::Encoding::kF16 && b->encoding != format::Encoding::kF32) ||
+        b->layout != format::Layout::kDense ||
+        b->ne != std::array{dim, experts, std::uint64_t{1}, std::uint64_t{1}} ||
+        !packed(*b, b->encoding == format::Encoding::kF32 ? 4 : 2))
+      return false;
+    if (bias_enc && *bias_enc != b->encoding) return false;
+    bias_enc = b->encoding;
+    return true;
+  };
+  if (!check_bias(g_bias, logical_hidden) || !check_bias(u_bias, logical_hidden) ||
+      !check_bias(d_bias, logical_width))
+    return false;
   if (y && y->ne[0] != 0 &&
-      (y->ne != std::array{width, tokens, std::uint64_t{1}, std::uint64_t{1}} || !packed(*y, 4)))
+      (y->ne != std::array{logical_width, tokens, std::uint64_t{1}, std::uint64_t{1}} ||
+       !packed(*y, 4)))
     return false;
   for (const auto* weight : {g, d}) {
     const std::uint64_t k = weight->ne[0], n = weight->ne[1];
@@ -1556,7 +1621,7 @@ class Source final : public kernels::SelectedSource {
               .device = {.min_arch = defaults_->arch, .max_arch = defaults_->arch},
               .shape = {.min_rows = 1,
                         .max_rows = static_cast<std::uint64_t>(kMoeCoopMaxTokens),
-                        .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
+                        .k_multiple = 1,
                         .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
               .rung = execution::Rung::kOnChipDecode,
               .expansion = execution::Expansion::kNone,
@@ -2031,14 +2096,14 @@ class Source final : public kernels::SelectedSource {
   std::expected<std::unique_ptr<SelectedCall>, Failure> Coop(
       const ir::Node& node, std::span<const SelectedOperand> inputs,
       std::span<const SelectedOperand> outputs, std::unique_ptr<Call> call) const {
-    if (node.key != ir::Fused(ir::FusedKind::kRoutedExperts) ||
-        (node.nsrc != 6 && node.nsrc != 7) || inputs.size() != node.nsrc || outputs.size() != 1 ||
-        !defaults_)
-      return Reject("the fused EXL3 MoE requires six or seven inputs, one output and defaults");
+    if (node.key != ir::Fused(ir::FusedKind::kRoutedExperts) || node.nsrc < 6 || node.nsrc > 10 ||
+        inputs.size() != node.nsrc || outputs.size() != 1 || !defaults_)
+      return Reject("the fused EXL3 MoE requires six to ten inputs, one output and defaults");
     const bool prefill = call->kind == Kind::kMoeFused;
     const auto params = node.Params<ir::MoeExpertsParams>();
     const int activation = CoopActivation(params.glu);
-    if (activation < 0) return Reject("the fused EXL3 MoE has SiLU and tanh GELU GLUs only");
+    if (activation < 0)
+      return Reject("the fused EXL3 MoE has SiLU, tanh GELU and swiglu_oai GLUs only");
     const auto trellis = [](const SelectedOperand& w) {
       return w.desc.format.encoding == format::Encoding::kExl3Trellis &&
              w.desc.format.layout == format::Layout::kExl3Tiles && !w.desc.is_view() &&
@@ -2071,21 +2136,25 @@ class Source final : public kernels::SelectedSource {
       return Reject("the fused EXL3 MoE has an unsupported encoding or layout");
     const std::uint64_t width = gate.desc.ne(0), hidden = gate.desc.ne(1),
                         experts = gate.desc.ne(2);
+    const std::uint64_t logical_width = x.desc.ne(0);
+    const std::uint64_t logical_hidden = params.hidden;
     const std::uint64_t used = ids.desc.ne(0), tokens = ids.desc.ne(1);
     const auto side = [](std::uint64_t v) {
       return v >= static_cast<std::uint64_t>(kHadamardBlock) &&
              v <= static_cast<std::uint64_t>(kMaxDimension) && v % kHadamardBlock == 0;
     };
-    if (!side(width) || !side(hidden) || hidden != params.hidden || experts < 1 ||
-        experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || up.desc.ne(0) != width ||
-        up.desc.ne(1) != hidden || up.desc.ne(2) != experts || down.desc.ne(0) != hidden ||
-        down.desc.ne(1) != width || down.desc.ne(2) != experts || used < 1 || tokens < 1 ||
+    if (!side(width) || !side(hidden) || logical_width < 1 || logical_width > width ||
+        (!prefill && logical_width % 4U != 0U) || logical_hidden < 1 || logical_hidden > hidden ||
+        experts < 1 || experts > static_cast<std::uint64_t>(kMaxRoutedExperts) ||
+        up.desc.ne(0) != width || up.desc.ne(1) != hidden || up.desc.ne(2) != experts ||
+        down.desc.ne(0) != hidden || down.desc.ne(1) != width || down.desc.ne(2) != experts ||
+        used < 1 || tokens < 1 ||
         (!prefill && (tokens > static_cast<std::uint64_t>(kMoeCoopMaxTokens) ||
                       used * tokens > static_cast<std::uint64_t>(kMoeCoopMaxSlots))) ||
         (prefill && (tokens <= static_cast<std::uint64_t>(kMoeCoopMaxTokens) || used > 32 ||
                      used * tokens > static_cast<std::uint64_t>(kMoeFusedMaxAssignments))) ||
-        x.desc.ne(0) != width || x.desc.ne(1) != tokens || weights.desc.ne(0) != used ||
-        weights.desc.ne(1) != tokens || out.desc.ne(0) != width || out.desc.ne(1) != tokens)
+        x.desc.ne(1) != tokens || weights.desc.ne(0) != used || weights.desc.ne(1) != tokens ||
+        out.desc.ne(0) != logical_width || out.desc.ne(1) != tokens)
       return Reject("the fused EXL3 MoE's dimensions are out of bounds or mismatched");
     const auto row_pitch = [&](const SelectedOperand& o, std::uint64_t& pitch) {
       const auto facts = o.tensor.facts();
@@ -2095,13 +2164,30 @@ class Source final : public kernels::SelectedSource {
     };
     if (!row_pitch(ids, call->ids_stride) || !row_pitch(weights, call->routing_stride))
       return Reject("the fused EXL3 MoE's routing has an invalid pitch");
-    if (node.nsrc == 7) {
+    if (node.nsrc > 6 && inputs[6].tensor) {
       const auto& scale = inputs[6];
       if (!dense(scale, format::Encoding::kF32) || !ir::IsContiguous(scale.desc) ||
           scale.desc.ne(0) != experts || scale.desc.ne(1) != 1)
         return Reject("the fused EXL3 MoE's scale is not F32 [experts]");
       call->scale = scale.tensor;
     }
+    std::optional<format::Encoding> bias_enc;
+    const auto take_bias = [&](std::size_t idx, std::uint64_t dim, TensorRef& dst) -> bool {
+      if (node.nsrc <= idx || !inputs[idx].tensor) return true;
+      const auto& b = inputs[idx];
+      const auto enc = b.desc.format.encoding;
+      if ((enc != format::Encoding::kF16 && enc != format::Encoding::kF32) || !dense(b, enc) ||
+          !ir::IsContiguous(b.desc) || b.desc.ne(0) != dim || b.desc.ne(1) != experts)
+        return false;
+      if (bias_enc && *bias_enc != enc) return false;
+      bias_enc = enc;
+      dst = b.tensor;
+      return true;
+    };
+    if (!take_bias(7, logical_hidden, call->g_bias) ||
+        !take_bias(8, logical_hidden, call->u_bias) || !take_bias(9, logical_width, call->d_bias))
+      return Reject("the fused EXL3 MoE's bias is not contiguous F16/F32 [dim, experts]");
+    call->bias_f32 = bias_enc && *bias_enc == format::Encoding::kF32;
     for (std::size_t j = 0; j < 3; ++j) {
       const auto parts = RoutedPhysicalParts(inputs[j]);
       if (!parts) return std::unexpected(parts.error());
@@ -2116,6 +2202,8 @@ class Source final : public kernels::SelectedSource {
     call->y = out.tensor;
     call->k = static_cast<int>(width);
     call->n = static_cast<int>(hidden);
+    call->logical_k = static_cast<int>(logical_width);
+    call->logical_n = static_cast<int>(logical_hidden);
     call->experts = static_cast<int>(experts);
     call->used = static_cast<int>(used);
     call->tokens = static_cast<int>(tokens);
@@ -2126,6 +2214,7 @@ class Source final : public kernels::SelectedSource {
     call->half_down = down.desc.format.params.half_bit;
     call->codebook = gate.desc.format.params.codebook;
     call->activation = activation;
+    call->act_limit = params.glu.limit;
     call->output = Output::kF32;
     if (prefill) {
       const int cb = call->codebook == format::Codebook::kMcg    ? 1

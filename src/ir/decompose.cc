@@ -1693,15 +1693,50 @@ Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {
 
 Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(6, 7)) {
+  if (!d.need(6, 10)) {
     return {};
   }
   const auto p = Get<MoeExpertsParams>(params);
   const TensorDesc xt = d.t(d.s(3));
-  const TensorId x = b.Reshape(d.Packed(d.s(3)), S(xt.ne(0), 1, xt.ne(1)));
-  const TensorId gate = b.MatMulId(d.s(0), x, d.s(4));
-  const TensorId up = b.MatMulId(d.s(1), x, d.s(4));
-  const TensorId down = b.MatMulId(d.s(2), b.Glu(gate, up, p.glu), d.s(4));
+  const TensorDesc gt = d.t(d.s(0));
+  const std::uint64_t width = xt.ne(0);
+  const std::uint64_t rows = xt.ne(1);
+  const std::uint64_t stored_width = gt.ne(0);
+  const std::uint64_t stored_hidden = gt.ne(1);
+  if (!d.check(width > 0 && width <= stored_width && p.hidden > 0 && p.hidden <= stored_hidden,
+               GraphError::kShape, "routed_experts logical width/hidden within weight shape")) {
+    return {};
+  }
+  const auto pad_dim0 = [&](TensorId t, std::uint64_t target) -> TensorId {
+    const std::uint64_t cur = d.t(t).ne(0);
+    if (cur == target) return t;
+    PadParams pad{};
+    pad.hi[0] = static_cast<std::uint32_t>(target - cur);
+    return b.Pad(t, pad);
+  };
+  const auto slice_dim0 = [&](TensorId t, std::uint64_t target) -> TensorId {
+    const TensorDesc td = d.t(t);
+    if (td.ne(0) == target) return t;
+    const Shape sh = S(target, td.ne(1), td.ne(2), td.ne(3));
+    const Nb nb{td.nb[0], td.nb[1], td.nb[2], td.nb[2] * td.ne(2)};
+    return b.Cont(b.View(t, sh, nb, 0));
+  };
+  const auto add_bias = [&](TensorId t, TensorId bias) -> TensorId {
+    if (!bias.valid()) return t;
+    if (d.t(bias).format.encoding != d.t(t).format.encoding) {
+      bias = b.Convert(bias, d.t(t).format.encoding);
+    }
+    const std::array<TensorId, 3> sources{t, bias, d.s(4)};
+    return b.Fused(FusedKind::kAddId, sources)[0];
+  };
+  const TensorId x = pad_dim0(b.Reshape(d.Packed(d.s(3)), S(width, 1, rows)), stored_width);
+  TensorId gate = slice_dim0(b.MatMulId(d.s(0), x, d.s(4)), p.hidden);
+  TensorId up = slice_dim0(b.MatMulId(d.s(1), x, d.s(4)), p.hidden);
+  gate = add_bias(gate, d.s(7));
+  up = add_bias(up, d.s(8));
+  const TensorId act = pad_dim0(b.Glu(gate, up, p.glu), stored_hidden);
+  TensorId down = slice_dim0(b.MatMulId(d.s(2), act, d.s(4)), width);
+  down = add_bias(down, d.s(9));
   if (!b.ok() || !d.check(d.t(gate).ne(0) == p.hidden, GraphError::kShape,
                           "gate and up of the hidden width")) {
     return {};

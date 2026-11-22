@@ -3282,27 +3282,97 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
 }
 
 // routed_experts: separate gate and up products of the routed experts, their
-// GLU, the down product and the reduce (with the down scale, where there is
-// one): components/moe.cc EmitExperts' unbiased, unscaled-product form, as one
-// node for an implementation that runs the whole expert MLP (ExLlamaV3's fused
-// decode MoE). No product scale, bias, stacked gate_up or input-scaled
-// routing: those keep their other forms.
+// optional biases and 128-padded trellis pad/slice pairs, their GLU, the down
+// product and the reduce (with the down scale, where there is one):
+// components/moe.cc EmitExperts' unscaled-product form, as one node for an
+// implementation that runs the whole expert MLP (ExLlamaV3's fused decode and
+// prefill MoEs). No product scale, stacked gate_up or input-scaled routing:
+// those keep their other forms.
 std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kExpertReduce) || c.taken(anchor)) {
     return std::nullopt;
   }
   const ir::Node& er = c.node(anchor);
   const TensorId ids = er.src[2];
-  const NodeId md = Made(c, er.src[0]);
+  std::vector<NodeId> extra_nodes;
+
+  const auto unwrap_bias = [&](TensorId t, TensorId& bias_out) -> TensorId {
+    const NodeId add = Made(c, t);
+    if (!add.valid() || c.node(add).key != ir::Fused(FusedKind::kAddId) || c.taken(add) ||
+        c.node(add).nsrc != 3 || c.node(add).src[2] != ids) {
+      return t;
+    }
+    extra_nodes.push_back(add);
+    TensorId bias = c.node(add).src[1];
+    const NodeId rs = Made(c, bias);
+    if (Is(c, rs, Op::kReshape) && !c.taken(rs) && Only(c, bias) == add) {
+      const auto& src_t = c.tensor(c.node(rs).src[0]);
+      const auto& dst_t = c.tensor(bias);
+      if (src_t.ne(0) == dst_t.ne(0) && src_t.ne(1) == dst_t.ne(1) && src_t.ne(2) == 1 &&
+          src_t.ne(3) == 1) {
+        extra_nodes.push_back(rs);
+        bias = c.node(rs).src[0];
+        const NodeId cv = Made(c, bias);
+        if (Is(c, cv, Op::kConvert) && !c.taken(cv) && Only(c, bias) == rs) {
+          extra_nodes.push_back(cv);
+          bias = c.node(cv).src[0];
+        }
+      }
+    }
+    bias_out = bias;
+    return c.node(add).src[0];
+  };
+
+  const auto unwrap_slice = [&](TensorId t) -> TensorId {
+    const NodeId cont = Made(c, t);
+    if (!Is(c, cont, Op::kCont) || c.taken(cont)) return t;
+    const NodeId view = Made(c, c.node(cont).src[0]);
+    if (!Is(c, view, Op::kView) || c.taken(view)) return t;
+    const auto& vt = c.tensor(c.node(view).out[0]);
+    const auto& st = c.tensor(c.node(view).src[0]);
+    if (vt.view_offset != 0 || vt.ne(0) >= st.ne(0) || vt.ne(1) != st.ne(1) ||
+        vt.ne(2) != st.ne(2) || vt.ne(3) != st.ne(3) || vt.nb[0] != st.nb[0] ||
+        vt.nb[1] != st.nb[1] || vt.nb[2] != st.nb[2]) {
+      return t;
+    }
+    extra_nodes.push_back(cont);
+    extra_nodes.push_back(view);
+    return c.node(view).src[0];
+  };
+
+  const auto is_zero_pad_dim0 = [&](NodeId n) -> bool {
+    if (!Is(c, n, Op::kPad) || c.taken(n)) return false;
+    const auto pp = c.node(n).Params<ir::PadParams>();
+    return pp.mode == ir::PadMode::kConstant && pp.value == 0.0F && pp.lo[0] == 0 &&
+           pp.lo[1] == 0 && pp.lo[2] == 0 && pp.lo[3] == 0 && pp.hi[0] > 0 && pp.hi[1] == 0 &&
+           pp.hi[2] == 0 && pp.hi[3] == 0;
+  };
+
+  TensorId down_bias{};
+  const TensorId down_pre_bias = unwrap_bias(er.src[0], down_bias);
+  const TensorId down_raw = unwrap_slice(down_pre_bias);
+  const NodeId md = Made(c, down_raw);
   if (!Is(c, md, Op::kMatMulId) || c.taken(md) || c.node(md).src[2] != ids) {
     return std::nullopt;
   }
-  const NodeId gl = Made(c, c.node(md).src[1]);
+  TensorId act_src = c.node(md).src[1];
+  const NodeId pad_act = Made(c, act_src);
+  if (is_zero_pad_dim0(pad_act)) {
+    extra_nodes.push_back(pad_act);
+    act_src = c.node(pad_act).src[0];
+  }
+  const NodeId gl = Made(c, act_src);
   if (!Is(c, gl, Op::kGlu) || c.taken(gl) || c.node(gl).nsrc != 2 || !c.node(gl).src[1].valid()) {
     return std::nullopt;
   }
-  const NodeId mg = Made(c, c.node(gl).src[0]);
-  const NodeId mu = Made(c, c.node(gl).src[1]);
+  TensorId gate_bias{};
+  TensorId up_bias{};
+  const TensorId g_pre_bias = unwrap_bias(c.node(gl).src[0], gate_bias);
+  const TensorId u_pre_bias = unwrap_bias(c.node(gl).src[1], up_bias);
+  const TensorId g_raw = unwrap_slice(g_pre_bias);
+  const TensorId u_raw = unwrap_slice(u_pre_bias);
+  const NodeId mg = Made(c, g_raw);
+  const NodeId mu = Made(c, u_raw);
   if (!Is(c, mg, Op::kMatMulId) || !Is(c, mu, Op::kMatMulId) || mg == mu || c.taken(mg) ||
       c.taken(mu) || c.node(mg).src[2] != ids || c.node(mu).src[2] != ids ||
       c.node(mg).src[1] != c.node(mu).src[1]) {
@@ -3316,7 +3386,15 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   if (!default_product(mg) || !default_product(mu) || !default_product(md)) {
     return std::nullopt;
   }
-  const NodeId ri = Made(c, c.node(mg).src[1]);
+  TensorId in_src = c.node(mg).src[1];
+  NodeId pad_in{};
+  const NodeId maybe_pad_in = Made(c, in_src);
+  if (is_zero_pad_dim0(maybe_pad_in)) {
+    pad_in = maybe_pad_in;
+    extra_nodes.push_back(pad_in);
+    in_src = c.node(pad_in).src[0];
+  }
+  const NodeId ri = Made(c, in_src);
   if (!Is(c, ri, Op::kReshape) || c.taken(ri)) {
     return std::nullopt;
   }
@@ -3324,7 +3402,7 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   const ir::TensorDesc& xt = c.tensor(x);
   const ir::TensorDesc& it = c.tensor(c.node(ri).out[0]);
   if (xt.ne(2) != 1 || xt.ne(3) != 1 || it.ne(0) != xt.ne(0) || it.ne(1) != 1 ||
-      it.ne(2) != xt.ne(1)) {
+      it.ne(2) != xt.ne(1) || c.tensor(er.out[0]).ne(0) != xt.ne(0)) {
     return std::nullopt;
   }
   // The down scale, gathered as EmitExperts gathers it, from a parameter
@@ -3346,9 +3424,14 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   if (!b.Add({mg, mu, gl, md, anchor}) || (gd && !b.Add({gd->rs, gd->rp, gd->gr}))) {
     return std::nullopt;
   }
-  // The input's reshape, where only the two products read it.
+  for (const NodeId extra : extra_nodes) {
+    if (!b.Add(extra)) return std::nullopt;
+  }
+  // The input's reshape, where only the two products (or their shared pad) read it.
   const auto reshape_readers = c.readers(c.node(ri).out[0]);
-  if (std::ranges::all_of(reshape_readers, [&](NodeId r) { return r == mg || r == mu; }) &&
+  if (std::ranges::all_of(
+          reshape_readers,
+          [&](NodeId r) { return r == mg || r == mu || (pad_in.valid() && r == pad_in); }) &&
       !b.Add(ri)) {
     return std::nullopt;
   }
@@ -3358,11 +3441,14 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   }
   const ir::MoeExpertsParams params{
       .glu = c.node(gl).Params<ir::GluParams>(),
-      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(mg).out[0]).ne(0))};
-  const std::array<TensorId, 7> all = {
-      c.node(mg).src[0], c.node(mu).src[0],          c.node(md).src[0], x, ids,
-      er.src[1],         gd ? gd->scale : TensorId{}};
-  const std::size_t count = gd ? 7 : 6;
+      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(gl).out[0]).ne(0))};
+  const std::array<TensorId, 10> all = {
+      c.node(mg).src[0], c.node(mu).src[0],           c.node(md).src[0], x,       ids,
+      er.src[1],         gd ? gd->scale : TensorId{}, gate_bias,         up_bias, down_bias};
+  std::size_t count = 6;
+  for (std::size_t i = 6; i < all.size(); ++i) {
+    if (all[i].valid()) count = i + 1;
+  }
   const std::span<const TensorId> s(all.data(), count);
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
@@ -3371,8 +3457,10 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
   auto emit = [=](RewriteContext& r, int) {
     const ir::Graph& g = r.original();
     ContextOf(r, g.node(anchor));
-    std::array<TensorId, 7> src{};
-    for (std::size_t i = 0; i < count; ++i) src.at(i) = r.Map(all.at(i));
+    std::array<TensorId, 10> src{};
+    for (std::size_t i = 0; i < count; ++i) {
+      src.at(i) = all.at(i).valid() ? r.Map(all.at(i)) : TensorId{};
+    }
     r.Set(g.node(anchor).out[0],
           r.builder().Fused(FusedKind::kRoutedExperts, std::span<const TensorId>(src.data(), count),
                             params)[0]);

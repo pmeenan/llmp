@@ -112,7 +112,11 @@ constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width
 
 struct Operands {
   int experts = 0, width = 0, hidden = 0, used = 0, tokens = 0;
-  int act = 0;    // 0 SiLU, 1 tanh GELU (the fused kernel's)
+  int logical_width = 0, logical_hidden = 0;  // 0 means width / hidden
+  int act = 0;                                // 0 SiLU, 1 tanh GELU, 3 swiglu_oai
+  float act_limit = 0.0F;
+  std::uint64_t g_bias = 0, u_bias = 0, d_bias = 0;  // F16/F32 [logical_dim, experts], or 0
+  bool bias_f32 = false;
   int rows = 0;   // experts above this many rows are this tier's
   int batch = 0;  // BatchExperts(experts, width, hidden)
   // The fused preparation's (MoeFusedOperands): I64 counts [experts + 1],

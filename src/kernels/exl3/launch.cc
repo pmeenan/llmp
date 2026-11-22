@@ -537,18 +537,21 @@ llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
     return reinterpret_cast<const std::int64_t*>(o.tables) +
            static_cast<std::ptrdiff_t>(index) * o.experts;
   };
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
   llmp_exl3::MoeCoopArgs a;
   a.x = Pointer(o.x_is_f32 ? o.x_half : o.x);
-  a.x_stride = o.width;
+  a.x_stride = lw;
   a.sel = reinterpret_cast<const int*>(o.sel);
   a.rw = reinterpret_cast<const float*>(o.rw);
   a.bsz = o.tokens;
   a.topk = o.used;
-  a.H = o.width;
+  a.H = lw;
   a.Hi = o.width;
   a.I = o.hidden;
+  a.I_logical = lf;
   a.Ho = o.width;
-  a.H_out = o.width;
+  a.H_out = lw;
   a.g_trellis = table(0);
   a.g_suh = table(1);
   a.g_svh = table(2);
@@ -558,8 +561,13 @@ llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
   a.d_trellis = table(6);
   a.d_suh = table(7);
   a.d_svh = table(8);
+  a.g_bias = o.g_bias != 0 ? table(9) : nullptr;
+  a.u_bias = o.u_bias != 0 ? table(10) : nullptr;
+  a.d_bias = o.d_bias != 0 ? table(11) : nullptr;
+  a.bias_f32 = o.bias_f32;
   a.n_local = o.experts;
   a.act = o.act;
+  a.act_limit = o.act_limit;
   a.had_g = Pointer(o.had_g);
   a.had_u = Pointer(o.had_u);
   a.gu_g = static_cast<float*>(Pointer(o.gu_g));
@@ -570,7 +578,7 @@ llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
   a.slots_max = o.slots_max;
   a.rows_max = o.tokens;
   a.out = static_cast<float*>(Pointer(o.y));
-  a.out_stride = o.width;
+  a.out_stride = lw;
   return a;
 }
 }  // namespace
@@ -608,8 +616,10 @@ std::expected<void, KernelFailure> LaunchContext::MoeCoop(const MoeCoopOperands&
 namespace {
 int HalfBits(int bits, bool half_bit) { return 2 * bits + (half_bit ? 1 : 0); }
 llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks) {
+  const int lw = o.logical_width > 0 ? o.logical_width : o.width;
+  const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
   llmp_exl3::MoeFusedArgs a;
-  a.x = Pointer(o.x_is_f32 ? o.x_half : o.x);
+  a.x = Pointer((o.x_is_f32 || lw < o.width) ? o.x_half : o.x);
   a.count = reinterpret_cast<const std::int64_t*>(o.count);
   a.token_sorted = reinterpret_cast<const std::int64_t*>(o.token_sorted);
   a.weight_sorted = Pointer(o.weight_sorted);
@@ -620,7 +630,14 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
   a.experts = o.experts;
   a.H = o.width;
   a.I = o.hidden;
+  a.H_logical = lw;
+  a.I_logical = lf;
   a.act = o.act;
+  a.act_limit = o.act_limit;
+  a.g_bias = o.g_bias != 0 ? Pointer(o.g_bias) : nullptr;
+  a.u_bias = o.u_bias != 0 ? Pointer(o.u_bias) : nullptr;
+  a.d_bias = o.d_bias != 0 ? Pointer(o.d_bias) : nullptr;
+  a.bias_f32 = o.bias_f32;
   a.groups = o.groups;
   a.rows_max = o.rows_max;
   a.state_g = Pointer(o.state_g);
@@ -672,10 +689,12 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
     if (auto failed = tier->run(tier->context, *stream, &queued); !failed.empty())
       return AfterQueued(End(Fault(failed)));
   }
-  if (status == 0)
+  if (status == 0) {
+    const int lw = o.logical_width > 0 ? o.logical_width : o.width;
     status = llmp_exl3::MoeFusedGather(
         static_cast<float*>(Pointer(o.y)), static_cast<const float*>(Pointer(o.slots)),
-        reinterpret_cast<const int*>(o.slot_of), o.tokens, o.used, o.width, *stream);
+        reinterpret_cast<const int*>(o.slot_of), o.tokens, o.used, o.width, *stream, lw);
+  }
   if (status == 1)
     return AfterQueued(Rejected("the fused prefill MoE refused its launch arguments"));
   return AfterQueued(End(status == 0 ? std::expected<void, KernelFailure>{}

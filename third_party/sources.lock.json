@@ -453,9 +453,13 @@
         {
           "path": "patches/exllamav3/0012-llmp-moe-heavy.patch",
           "sha256": "0cb1e4a8fe0c034b1862225b72c864c05ebfa1245aa8ac07c94d3580cca6bac2"
+        },
+        {
+          "path": "patches/exllamav3/0013-llmp-moe-oai-bias-pad.patch",
+          "sha256": "f0940eec0a66d9ff18c88666d4714a8b383585764abee130d22d3a5de2decfee"
         }
       ],
-      "tree_sha256": "25115c624f90a33c2398f7f4fc94a968af5aa2358456035ec8894988274e5cd4",
+      "tree_sha256": "b23366e2bf6870fa86200a9584b12c84ffffae8aec6d5c90bb4979152e194019",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

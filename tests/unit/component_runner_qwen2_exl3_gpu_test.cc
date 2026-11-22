@@ -3598,6 +3598,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     // rows each), the other four rotate over the rest: heavy and light
     // experts in one call.
     bool skew = false;
+    float limit = 0.0f;
+    bool biases = false;
+    Encoding bias_enc = Encoding::kF16;
+    std::uint32_t logical_w = kW;
+    std::uint32_t logical_f = kF;
   };
   // Cases 0-4 take the decode MoE (exl3.device.moe.coop), 5-10 the fused
   // prefill MoE (exl3.device.moe.fused, slice F8b): its 16-, 32- and 64-row
@@ -3609,8 +3614,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   // of 60 beside seven of about 41 below it (MCG, and mul1 at a half rate,
   // with an invalid ID, F32 and F16 inputs), all 40 experts of 8 rows above a
   // bound of 1 (three batches of 15 with live experts, six empty), and MCG's
-  // policy bound (256) at 264 rows an expert.
-  const std::array<Case, 15> cases{{
+  // policy bound (256) at 264 rows an expert. 15-19 cover swiglu_oai + expert
+  // biases (F16 and F32) + 128-padded trellis widths (2752->2816, 704->768)
+  // across decode (coop + CUDA graph capture), prefill (fused), and the heavy
+  // tier (GO-EXL3-SPEED).
+  const std::array<Case, 20> cases{{
       {fmt::Codebook::kMcg, 3, false, 4, false, 1, Encoding::kF16, true, false,
        ir::GluKind::kGeGluTanh, false},
       {fmt::Codebook::kMcg, 2, false, 3, false, 2, Encoding::kF32, true, true, ir::GluKind::kSwiGlu,
@@ -3641,6 +3649,16 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
        ir::GluKind::kGeGluTanh, false, 40, 1},
       {fmt::Codebook::kMcg, 4, false, 3, false, 264, Encoding::kF16, true, false,
        ir::GluKind::kSwiGlu, false, 8},
+      {fmt::Codebook::kMul1, 4, false, 4, false, 1, Encoding::kF32, false, false,
+       ir::GluKind::kSwiGluOai, false, 11, -1, false, 7.0f, true, Encoding::kF16, 2752, 704},
+      {fmt::Codebook::kMul1, 4, false, 4, false, 4, Encoding::kF32, false, true,
+       ir::GluKind::kSwiGluOai, true, 11, -1, false, 7.0f, true, Encoding::kF16, 2752, 704},
+      {fmt::Codebook::kMul1, 4, false, 4, false, 24, Encoding::kF32, false, false,
+       ir::GluKind::kSwiGluOai, false, 11, 0, false, 7.0f, true, Encoding::kF16, 2752, 704},
+      {fmt::Codebook::kMul1, 4, false, 4, false, 72, Encoding::kF16, false, true,
+       ir::GluKind::kSwiGluOai, true, 11, 0, false, 7.0f, true, Encoding::kF32, 2752, 704},
+      {fmt::Codebook::kMcg, 4, false, 4, false, 40, Encoding::kF32, false, false,
+       ir::GluKind::kSwiGluOai, false, 11, 16, true, 7.0f, true, Encoding::kF16, 2752, 704},
   }};
 
   std::uint64_t rng = 0x243f6a8885a308d3ULL;
@@ -3711,7 +3729,14 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     }
     return p;
   };
-  const auto glu = [](ir::GluKind kind, double g, double u) {
+  const auto glu = [](ir::GluKind kind, double g, double u, float limit = 0.0f) {
+    if (kind == ir::GluKind::kSwiGluOai) {
+      const double gc = limit != 0.0f ? std::min(g, static_cast<double>(limit)) : g;
+      const double uc = limit != 0.0f
+                            ? std::clamp(u, -static_cast<double>(limit), static_cast<double>(limit))
+                            : u;
+      return (uc + 1.0) * (gc / (1.0 + std::exp(-1.702 * gc)));
+    }
     if (kind == ir::GluKind::kSwiGlu) return g / (1.0 + std::exp(-g)) * u;
     const double c = std::sqrt(2.0 / std::numbers::pi);
     return 0.5 * g * (1.0 + std::tanh(c * (g + 0.044715 * g * g * g))) * u;
@@ -3742,11 +3767,13 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
   struct Built {
     std::optional<co::StepGraph> step;
     std::array<ir::TensorId, 3> weights{};
-    ir::TensorId x{}, ids{}, routing{}, scale{}, y{}, logits{};
+    ir::TensorId x{}, ids{}, routing{}, scale{}, g_bias{}, u_bias{}, d_bias{}, y{}, logits{};
   };
   const auto build = [&](const std::array<const Projection*, 3>& projections, Encoding x_enc,
                          std::uint32_t tokens, bool with_scale, ir::GluKind kind, bool pitched,
-                         bool route) {
+                         bool route, float limit = 0.0f, bool with_biases = false,
+                         Encoding bias_enc = Encoding::kF16, std::uint32_t logical_w = 0,
+                         std::uint32_t logical_f = 0) {
     Built built;
     ir::Builder b;
     std::array<ir::WeightRef, 3> refs{};
@@ -3754,7 +3781,10 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       refs[j] = {.stage = 0, .component = 0, .role = j, .layer = 0, .expert_array = pitched};
       built.weights[j] = b.Weight(projections[j]->all, refs[j], std::format("w{}", j));
     }
-    const std::uint32_t width = static_cast<std::uint32_t>(projections[0]->all.shape.ne[0]);
+    const std::uint32_t width =
+        logical_w > 0 ? logical_w : static_cast<std::uint32_t>(projections[0]->all.shape.ne[0]);
+    const std::uint32_t hidden =
+        logical_f > 0 ? logical_f : static_cast<std::uint32_t>(projections[0]->all.shape.ne[1]);
     built.x =
         b.Input(ir::Dense(x_enc, *fmt::ShapeOf(std::array<std::uint64_t, 2>{width, tokens})), "x");
     if (route) {
@@ -3780,10 +3810,21 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       built.scale = b.Input(
           ir::Dense(Encoding::kF32, *fmt::ShapeOf(std::array<std::uint64_t, 1>{kE})), "scale");
       sources.push_back(built.scale);
+    } else if (with_biases) {
+      sources.push_back(ir::TensorId{});
     }
-    const ir::MoeExpertsParams params{
-        .glu = {.kind = kind},
-        .hidden = static_cast<std::uint32_t>(projections[0]->all.shape.ne[1])};
+    if (with_biases) {
+      built.g_bias = b.Input(
+          ir::Dense(bias_enc, *fmt::ShapeOf(std::array<std::uint64_t, 2>{hidden, kE})), "gb");
+      built.u_bias = b.Input(
+          ir::Dense(bias_enc, *fmt::ShapeOf(std::array<std::uint64_t, 2>{hidden, kE})), "ub");
+      built.d_bias = b.Input(
+          ir::Dense(bias_enc, *fmt::ShapeOf(std::array<std::uint64_t, 2>{width, kE})), "db");
+      sources.push_back(built.g_bias);
+      sources.push_back(built.u_bias);
+      sources.push_back(built.d_bias);
+    }
+    const ir::MoeExpertsParams params{.glu = {.kind = kind, .limit = limit}, .hidden = hidden};
     built.y = b.Fused(ir::FusedKind::kRoutedExperts, sources, params).ids[0];
     b.Output(built.y);
     auto graph = std::move(b).Finish();
@@ -3801,7 +3842,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
             fmt::PartRole::kCodebookMarker);
       built.step->weights.push_back({.tensor = built.weights[j], .ref = refs[j], .parts = parts});
     }
-    for (const auto input : {built.x, built.ids, built.routing, built.scale, built.logits})
+    for (const auto input : {built.x, built.ids, built.routing, built.scale, built.g_bias,
+                             built.u_bias, built.d_bias, built.logits})
       if (input.valid() && (!route || (input != built.ids && input != built.routing)))
         built.step->inputs.push_back({.tensor = input, .kind = co::InputKind::kTokens});
     built.step->logits = built.y;
@@ -3816,6 +3858,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       staged.push_back(built.routing);
     }
     if (built.scale.valid()) staged.push_back(built.scale);
+    if (built.g_bias.valid()) staged.push_back(built.g_bias);
+    if (built.u_bias.valid()) staged.push_back(built.u_bias);
+    if (built.d_bias.valid()) staged.push_back(built.d_bias);
     return staged;
   };
 
@@ -3837,8 +3882,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
         make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched, cfg.pool),
         make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched, cfg.pool),
         make_projection(cfg.codebook, cfg.d_bits, cfg.d_half, kF, kW, cfg.pitched, cfg.pool)};
+    const std::uint32_t lw = cfg.logical_w, lf = cfg.logical_f;
     const std::size_t slots = static_cast<std::size_t>(kU) * cfg.tokens;
-    std::vector<__half> x_f16(static_cast<std::size_t>(kW) * cfg.tokens);
+    std::vector<__half> x_f16(static_cast<std::size_t>(lw) * cfg.tokens);
     std::vector<float> x_f32(x_f16.size());
     for (std::size_t i = 0; i < x_f16.size(); ++i) {
       x_f16[i] =
@@ -3860,9 +3906,23 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     if (cfg.invalid_id) ids[1 * kU + 3] = -1;
     std::vector<float> scale(kE);
     for (auto& s : scale) s = 0.5f + static_cast<float>(next_u32() % 64U) / 64.0f;
+    std::vector<float> gb_f32(cfg.biases ? static_cast<std::size_t>(lf) * kE : 0U);
+    std::vector<float> ub_f32(cfg.biases ? static_cast<std::size_t>(lf) * kE : 0U);
+    std::vector<float> db_f32(cfg.biases ? static_cast<std::size_t>(lw) * kE : 0U);
+    std::vector<__half> gb_f16(gb_f32.size()), ub_f16(ub_f32.size()), db_f16(db_f32.size());
+    const auto fill_bias = [&](std::vector<float>& f32, std::vector<__half>& f16) {
+      for (std::size_t i = 0; i < f32.size(); ++i) {
+        const float v = static_cast<float>(static_cast<int>(next_u32() % 25U) - 12) * 0.0625f;
+        f16[i] = __float2half_rn(v);
+        f32[i] = cfg.bias_enc == Encoding::kF16 ? __half2float(f16[i]) : v;
+      }
+    };
+    fill_bias(gb_f32, gb_f16);
+    fill_bias(ub_f32, ub_f16);
+    fill_bias(db_f32, db_f16);
 
-    std::vector<double> expected(static_cast<std::size_t>(kW) * cfg.tokens, 0.0);
-    std::vector<double> act(kF);
+    std::vector<double> expected(static_cast<std::size_t>(lw) * cfg.tokens, 0.0);
+    std::vector<double> act(lf);
     // The FP64 reference of every token, or past 72 tokens of the first 8,
     // every 16th and the last 16 (each expert's second window).
     const auto checked = [&](std::uint32_t t) {
@@ -3870,7 +3930,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     };
     for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
       if (!checked(t)) continue;
-      const float* xr = x_f32.data() + static_cast<std::size_t>(t) * kW;
+      const float* xr = x_f32.data() + static_cast<std::size_t>(t) * lw;
       for (std::uint32_t u = 0; u < kU; ++u) {
         const std::int32_t e = ids[t * kU + u];
         if (e < 0) continue;
@@ -3879,19 +3939,24 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
         const auto& g = projections[0].decoded.at(e);
         const auto& up = projections[1].decoded.at(e);
         const auto& d = projections[2].decoded.at(e);
-        for (std::uint32_t j = 0; j < kF; ++j) {
+        for (std::uint32_t j = 0; j < lf; ++j) {
           double sg = 0.0, su = 0.0;
-          for (std::uint32_t i = 0; i < kW; ++i) {
+          for (std::uint32_t i = 0; i < lw; ++i) {
             sg += static_cast<double>(g[static_cast<std::size_t>(j) * kW + i]) * xr[i];
             su += static_cast<double>(up[static_cast<std::size_t>(j) * kW + i]) * xr[i];
           }
-          act[j] = glu(cfg.glu, sg, su);
+          if (cfg.biases) {
+            sg += static_cast<double>(gb_f32[static_cast<std::size_t>(e) * lf + j]);
+            su += static_cast<double>(ub_f32[static_cast<std::size_t>(e) * lf + j]);
+          }
+          act[j] = glu(cfg.glu, sg, su, cfg.limit);
         }
-        for (std::uint32_t c = 0; c < kW; ++c) {
+        for (std::uint32_t c = 0; c < lw; ++c) {
           double s = 0.0;
-          for (std::uint32_t j = 0; j < kF; ++j)
+          for (std::uint32_t j = 0; j < lf; ++j)
             s += static_cast<double>(d[static_cast<std::size_t>(c) * kF + j]) * act[j];
-          expected[static_cast<std::size_t>(t) * kW + c] += weight * s;
+          if (cfg.biases) s += static_cast<double>(db_f32[static_cast<std::size_t>(e) * lw + c]);
+          expected[static_cast<std::size_t>(t) * lw + c] += weight * s;
         }
       }
     }
@@ -3901,8 +3966,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     struct ResetHeavy {
       ~ResetHeavy() { llmp::kernels::exl3::SetHeavyExpertRowsOverride(-1); }
     } reset_heavy;
-    auto built = build({&projections[0], &projections[1], &projections[2]}, cfg.x, cfg.tokens,
-                       cfg.scale, cfg.glu, cfg.pitched, false);
+    auto built =
+        build({&projections[0], &projections[1], &projections[2]}, cfg.x, cfg.tokens, cfg.scale,
+              cfg.glu, cfg.pitched, false, cfg.limit, cfg.biases, cfg.bias_enc, lw, lf);
     auto plan = plan_step(*built.step, cfg.tokens, false, staged_of(built));
     ASSERT_TRUE(plan.has_value()) << plan.error().detail;
 
@@ -3999,6 +4065,10 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     const auto d_ids = allocate(slots * sizeof(std::int32_t));
     const auto d_rw = allocate(slots * sizeof(float));
     const auto d_scale = allocate(kE * sizeof(float));
+    const std::size_t b_elem = cfg.bias_enc == Encoding::kF32 ? sizeof(float) : sizeof(__half);
+    const auto d_gb = cfg.biases ? allocate(gb_f32.size() * b_elem) : 0U;
+    const auto d_ub = cfg.biases ? allocate(ub_f32.size() * b_elem) : 0U;
+    const auto d_db = cfg.biases ? allocate(db_f32.size() * b_elem) : 0U;
     const auto d_y = allocate(expected.size() * sizeof(float));
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_x),
                          cfg.x == Encoding::kF32 ? static_cast<const void*>(x_f32.data())
@@ -4014,6 +4084,23 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     ASSERT_EQ(
         cudaMemcpy(reinterpret_cast<void*>(d_scale), scale.data(), kE * 4U, cudaMemcpyHostToDevice),
         cudaSuccess);
+    if (cfg.biases) {
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_gb),
+                           cfg.bias_enc == Encoding::kF32 ? static_cast<const void*>(gb_f32.data())
+                                                          : static_cast<const void*>(gb_f16.data()),
+                           gb_f32.size() * b_elem, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_ub),
+                           cfg.bias_enc == Encoding::kF32 ? static_cast<const void*>(ub_f32.data())
+                                                          : static_cast<const void*>(ub_f16.data()),
+                           ub_f32.size() * b_elem, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_db),
+                           cfg.bias_enc == Encoding::kF32 ? static_cast<const void*>(db_f32.data())
+                                                          : static_cast<const void*>(db_f16.data()),
+                           db_f32.size() * b_elem, cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
     ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_y), 0x7F, expected.size() * sizeof(float)),
               cudaSuccess);
     lowered->selected[0].tensor->data = reinterpret_cast<void*>(d_y);
@@ -4030,6 +4117,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
         leaf.tensor->data = reinterpret_cast<void*>(d_rw);
       } else if (leaf.primitive == built.scale) {
         leaf.tensor->data = reinterpret_cast<void*>(d_scale);
+      } else if (leaf.primitive == built.g_bias) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_gb);
+      } else if (leaf.primitive == built.u_bias) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_ub);
+      } else if (leaf.primitive == built.d_bias) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_db);
       }
     }
     const auto scratch_bytes = lowered->selected[0].call->scratch_bytes();
@@ -4101,7 +4194,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
     }
     for (std::size_t i = 0; i < got.size(); ++i) {
       finite = finite && std::isfinite(got[i]);
-      if (!checked(static_cast<std::uint32_t>(i / kW))) continue;
+      if (!checked(static_cast<std::uint32_t>(i / lw))) continue;
       const double d = static_cast<double>(got[i]) - expected[i];
       diff_sq += d * d;
       ref_sq += expected[i] * expected[i];

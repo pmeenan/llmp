@@ -104,6 +104,10 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
   const std::uint32_t first = blockIdx.x * blockDim.x + threadIdx.x;
   auto* tables = reinterpret_cast<std::uint64_t*>(o.tables);
   const auto experts = static_cast<std::uint32_t>(o.experts);
+  const std::uint32_t lw =
+      static_cast<std::uint32_t>(o.logical_width > 0 ? o.logical_width : o.width);
+  const std::uint32_t lf =
+      static_cast<std::uint32_t>(o.logical_hidden > 0 ? o.logical_hidden : o.hidden);
   for (std::uint32_t i = first; i < 9U * experts; i += stride) {
     const std::uint32_t table = i / experts, e = i % experts, j = table / 3U, part = table % 3U;
     const std::uint64_t base = part == 0 ? o.trellis[j] : part == 1 ? o.suh[j] : o.svh[j];
@@ -111,6 +115,19 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
                                 : part == 1 ? o.suh_pitch[j]
                                             : o.svh_pitch[j];
     tables[i] = base + static_cast<std::uint64_t>(e) * pitch;
+  }
+  if (o.g_bias != 0 || o.u_bias != 0 || o.d_bias != 0) {
+    const std::uint64_t b_elem = o.bias_f32 ? 4ULL : 2ULL;
+    const std::uint64_t gu_pitch = static_cast<std::uint64_t>(lf) * b_elem;
+    const std::uint64_t d_pitch = static_cast<std::uint64_t>(lw) * b_elem;
+    for (std::uint32_t e = first; e < experts; e += stride) {
+      tables[9U * experts + e] =
+          o.g_bias != 0 ? o.g_bias + static_cast<std::uint64_t>(e) * gu_pitch : 0ULL;
+      tables[10U * experts + e] =
+          o.u_bias != 0 ? o.u_bias + static_cast<std::uint64_t>(e) * gu_pitch : 0ULL;
+      tables[11U * experts + e] =
+          o.d_bias != 0 ? o.d_bias + static_cast<std::uint64_t>(e) * d_pitch : 0ULL;
+    }
   }
   const auto used = static_cast<std::uint32_t>(o.used);
   const std::uint32_t slots = used * static_cast<std::uint32_t>(o.tokens);
@@ -124,8 +141,7 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
     reinterpret_cast<float*>(o.rw)[s] = valid ? w * scale : 0.0f;
   }
   if (o.x_is_f32) {
-    const std::uint32_t elements =
-        static_cast<std::uint32_t>(o.width) * static_cast<std::uint32_t>(o.tokens);
+    const std::uint32_t elements = lw * static_cast<std::uint32_t>(o.tokens);
     const auto* x = reinterpret_cast<const float*>(o.x);
     auto* h = reinterpret_cast<__half*>(o.x_half);
     for (std::uint32_t i = first; i < elements; i += stride) h[i] = __float2half_rn(x[i]);
@@ -136,8 +152,7 @@ __global__ void PrepareMoeCoopKernel(MoeCoopOperands o, std::uint32_t counters) 
   // never written by the down kernel: its sum is zero, as the
   // decomposition's. The kernel stores its rows plainly, so this precedes it.
   auto* y = reinterpret_cast<float*>(o.y);
-  const std::uint32_t outputs =
-      static_cast<std::uint32_t>(o.width) * static_cast<std::uint32_t>(o.tokens);
+  const std::uint32_t outputs = lw * static_cast<std::uint32_t>(o.tokens);
   for (std::uint32_t i = first; i < outputs; i += stride) y[i] = 0.0f;
 }
 
@@ -171,12 +186,25 @@ __global__ void __launch_bounds__(kFusedRouteThreads) PrepareMoeFusedKernel(MoeF
                                               : o.svh_pitch[j];
       tables[i] = base + static_cast<std::uint64_t>(e) * pitch;
     }
-    if (o.x_is_f32) {
-      const std::uint64_t elements =
-          static_cast<std::uint64_t>(o.width) * static_cast<std::uint64_t>(o.tokens);
-      const auto* x = reinterpret_cast<const float*>(o.x);
+    const std::uint64_t lw =
+        static_cast<std::uint64_t>(o.logical_width > 0 ? o.logical_width : o.width);
+    const std::uint64_t w = static_cast<std::uint64_t>(o.width);
+    if (o.x_is_f32 || lw < w) {
+      const std::uint64_t elements = w * static_cast<std::uint64_t>(o.tokens);
       auto* h = reinterpret_cast<__half*>(o.x_half);
-      for (std::uint64_t i = first; i < elements; i += stride) h[i] = __float2half_rn(x[i]);
+      if (o.x_is_f32) {
+        const auto* x = reinterpret_cast<const float*>(o.x);
+        for (std::uint64_t i = first; i < elements; i += stride) {
+          const std::uint64_t t = i / w, c = i % w;
+          h[i] = c < lw ? __float2half_rn(x[t * lw + c]) : __float2half_rn(0.0f);
+        }
+      } else {
+        const auto* x = reinterpret_cast<const __half*>(o.x);
+        for (std::uint64_t i = first; i < elements; i += stride) {
+          const std::uint64_t t = i / w, c = i % w;
+          h[i] = c < lw ? x[t * lw + c] : __float2half_rn(0.0f);
+        }
+      }
     }
     return;
   }
