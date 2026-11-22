@@ -3397,5 +3397,93 @@ TEST(ImportNormalizeTest, ErrorDetailPreservesBoundedContextAndCardDefaultsDropC
   }
 }
 
+TEST(ImportNormalizeTest, GgufRoleSqueezeAppliesToKimiLinearSsmTensors) {
+  Checkpoint s{.container = "gguf",
+               .architecture = "kimi-linear",
+               .files = {{.name = "kimi.gguf", .bytes = 0}}};
+  Value(s, "general.architecture", std::string("kimi-linear"));
+  Value(s, "kimi-linear.block_count", std::int64_t{2});
+  Value(s, "kimi-linear.context_length", std::int64_t{4096});
+  Value(s, "kimi-linear.embedding_length", std::int64_t{64});
+  Value(s, "kimi-linear.leading_dense_block_count", std::int64_t{1});
+  Value(s, "kimi-linear.feed_forward_length", std::int64_t{128});
+  Value(s, "kimi-linear.expert_feed_forward_length", std::int64_t{64});
+  Value(s, "kimi-linear.expert_count", std::int64_t{4});
+  Value(s, "kimi-linear.expert_used_count", std::int64_t{2});
+  Value(s, "kimi-linear.expert_weights_scale", 1.0);
+  Value(s, "kimi-linear.attention.head_count", std::int64_t{4});
+  Value(s, "kimi-linear.attention.head_count_kv", std::vector<std::int64_t>{0, 1});
+  Value(s, "kimi-linear.attention.kv_lora_rank", std::int64_t{16});
+  Value(s, "kimi-linear.attention.layer_norm_rms_epsilon", 1e-5);
+  Value(s, "kimi-linear.kda.head_dim", std::int64_t{16});
+  Value(s, "kimi-linear.ssm.conv_kernel", std::int64_t{4});
+  Value(s, "kimi-linear.rope.dimension_count", std::int64_t{16});
+  Value(s, "kimi-linear.rope.freq_base", 10000.0);
+
+  AddTensor(s, "token_embd.weight", {64, 32});
+  // Layer 0: KDA + dense FFN, with 2D ssm_a [1, 4] and 3D ssm_conv1d [4, 1, 64]
+  AddTensor(s, "blk.0.attn_norm.weight", {64});
+  AddTensor(s, "blk.0.attn_q.weight", {64, 64});
+  AddTensor(s, "blk.0.attn_k.weight", {64, 64});
+  AddTensor(s, "blk.0.attn_v.weight", {64, 64});
+  AddTensor(s, "blk.0.ssm_conv1d_q.weight", {4, 1, 64});
+  AddTensor(s, "blk.0.ssm_conv1d_k.weight", {4, 1, 64});
+  AddTensor(s, "blk.0.ssm_conv1d_v.weight", {4, 1, 64});
+  AddTensor(s, "blk.0.ssm_f_a.weight", {64, 8});
+  AddTensor(s, "blk.0.ssm_f_b.weight", {8, 64});
+  AddTensor(s, "blk.0.ssm_beta.weight", {64, 4});
+  AddTensor(s, "blk.0.ssm_a", {1, 4});
+  AddTensor(s, "blk.0.ssm_dt.bias", {64});
+  AddTensor(s, "blk.0.ssm_g_a.weight", {64, 8});
+  AddTensor(s, "blk.0.ssm_g_b.weight", {8, 64});
+  AddTensor(s, "blk.0.ssm_norm.weight", {16});
+  AddTensor(s, "blk.0.attn_output.weight", {64, 64});
+  AddTensor(s, "blk.0.ffn_norm.weight", {64});
+  AddTensor(s, "blk.0.ffn_gate.weight", {64, 128});
+  AddTensor(s, "blk.0.ffn_up.weight", {64, 128});
+  AddTensor(s, "blk.0.ffn_down.weight", {128, 64});
+  // Layer 1: MLA NoPE + MoE FFN
+  AddTensor(s, "blk.1.attn_norm.weight", {64});
+  AddTensor(s, "blk.1.attn_q.weight", {64, 4 * (16 + 16)});
+  AddTensor(s, "blk.1.attn_kv_a_mqa.weight", {64, 16 + 16});
+  AddTensor(s, "blk.1.attn_kv_a_norm.weight", {16});
+  AddTensor(s, "blk.1.attn_k_b.weight", {16, 16, 4});
+  AddTensor(s, "blk.1.attn_v_b.weight", {16, 16, 4});
+  AddTensor(s, "blk.1.attn_output.weight", {64, 64});
+  AddTensor(s, "blk.1.ffn_norm.weight", {64});
+  AddTensor(s, "blk.1.ffn_gate_inp.weight", {64, 4});
+  AddTensor(s, "blk.1.exp_probs_b.bias", {4});
+  AddTensor(s, "blk.1.ffn_gate_exps.weight", {64, 64, 4});
+  s.tensors.back().experts = true;
+  AddTensor(s, "blk.1.ffn_up_exps.weight", {64, 64, 4});
+  s.tensors.back().experts = true;
+  AddTensor(s, "blk.1.ffn_down_exps.weight", {64, 64, 4});
+  s.tensors.back().experts = true;
+  AddTensor(s, "blk.1.ffn_gate_shexp.weight", {64, 64});
+  AddTensor(s, "blk.1.ffn_up_shexp.weight", {64, 64});
+  AddTensor(s, "blk.1.ffn_down_shexp.weight", {64, 64});
+  AddTensor(s, "output_norm.weight", {64});
+  AddTensor(s, "output.weight", {64, 32});
+
+  auto plan = Normalize(std::move(s), kFunded);
+  ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+  const auto find_canonical = [&](std::string_view name) -> const spec::SourceTensor* {
+    const auto it = std::ranges::find(plan->canonical().tensors, name, &spec::SourceTensor::name);
+    return it == plan->canonical().tensors.end() ? nullptr : &*it;
+  };
+  const auto* ssm_a = find_canonical("blk.0.ssm_a");
+  ASSERT_NE(ssm_a, nullptr);
+  EXPECT_EQ(ssm_a->format.shape.rank, 1U);
+  EXPECT_EQ(ssm_a->format.shape.ne[0], 4U);
+  for (std::string_view name :
+       {"blk.0.ssm_conv1d_q.weight", "blk.0.ssm_conv1d_k.weight", "blk.0.ssm_conv1d_v.weight"}) {
+    const auto* conv = find_canonical(name);
+    ASSERT_NE(conv, nullptr) << name;
+    EXPECT_EQ(conv->format.shape.rank, 2U) << name;
+    EXPECT_EQ(conv->format.shape.ne[0], 4U) << name;
+    EXPECT_EQ(conv->format.shape.ne[1], 64U) << name;
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

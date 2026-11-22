@@ -268,6 +268,22 @@ const components::ImportTransform* RoleTransform(const spec::Mapping& mapping,
              : components::ImportTransformOf(slot->kind, slot->version, rule.role);
 }
 
+// Applies a role's declared unit-axis squeeze to a tensor format (same bytes).
+bool ApplyRoleSqueeze(format::TensorFormat& fmt, const components::ImportTransform& transform,
+                      std::size_t part_count) {
+  if (transform.squeeze_rank == 0 || fmt.shape.rank != transform.squeeze_rank) return false;
+  auto& shape = fmt.shape;
+  std::optional<std::size_t> axis;
+  for (std::size_t d = 0; d < shape.rank && !axis; ++d)
+    if (((transform.squeeze_axes >> d) & 1U) != 0 && shape.ne[d] == 1) axis = d;
+  if (!axis || (*axis == 0 && (fmt.layout != format::Layout::kDense || part_count != 1)))
+    return false;
+  for (std::size_t d = *axis; d + 1 < format::kMaxDims; ++d) shape.ne[d] = shape.ne[d + 1];
+  shape.ne[format::kMaxDims - 1] = 1;
+  --shape.rank;
+  return true;
+}
+
 // A layer_zero alias's layer digits: they point into no source name, so the
 // part-suffix paths below must not rebase them onto the name they matched.
 constexpr std::string_view kLayerZeroDigits = "0";
@@ -788,19 +804,8 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
     // The role's declared squeeze (components::ImportTransform): a
     // converter's extra unit axis dropped, the same bytes.
     const components::ImportTransform* transform = role ? RoleTransform(table, *role) : nullptr;
-    if (transform && transform->squeeze_rank != 0 &&
-        out.format.shape.rank == transform->squeeze_rank) {
-      auto& shape = out.format.shape;
-      std::optional<std::size_t> axis;
-      for (std::size_t d = 0; d < shape.rank && !axis; ++d)
-        if (((transform->squeeze_axes >> d) & 1U) != 0 && shape.ne[d] == 1) axis = d;
-      if (axis &&
-          (*axis != 0 || (out.format.layout == format::Layout::kDense && out.parts.size() == 1))) {
-        for (std::size_t d = *axis; d + 1 < format::kMaxDims; ++d) shape.ne[d] = shape.ne[d + 1];
-        shape.ne[format::kMaxDims - 1] = 1;
-        --shape.rank;
-        for (auto& part : out.parts) part.kind = PartAssemblyKind::kDenseReshape;
-      }
+    if (transform && ApplyRoleSqueeze(out.format, *transform, out.parts.size())) {
+      for (auto& part : out.parts) part.kind = PartAssemblyKind::kDenseReshape;
     }
     if (auto relaid = SourceRelayoutOf(table, out, source.tensors, layers); !relaid)
       return std::unexpected(relaid.error());
@@ -2226,11 +2231,19 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         }))
       return Bad("a source relayout in a container the importer does not assemble",
                  ItemKind::kTensor, i, Rule::kUnsupported);
-    plan.canonical_.tensors.push_back({.name = Expand(*name),
-                                       .format = tensor.format,
-                                       .part = tensor.part,
-                                       .experts = tensor.experts});
-    const auto parts = format::PartsOf(tensor.format);
+    // Apply any declared unit-axis squeeze (same bytes) so the stored
+    // resource format matches the component's canonical role shape.
+    format::TensorFormat fmt = tensor.format;
+    for (const spec::TensorRule& r : table.tensors) {
+      if (r.pattern != name->pattern) continue;
+      if (const auto* transform = RoleTransform(table, r);
+          transform && ApplyRoleSqueeze(fmt, *transform, 1)) {
+        break;
+      }
+    }
+    plan.canonical_.tensors.push_back(
+        {.name = Expand(*name), .format = fmt, .part = tensor.part, .experts = tensor.experts});
+    const auto parts = format::PartsOf(fmt);
     const auto part = parts->Find(tensor.part);
     plan.routes_.push_back({static_cast<std::uint32_t>(i), tensor.extent, part->readable});
   }

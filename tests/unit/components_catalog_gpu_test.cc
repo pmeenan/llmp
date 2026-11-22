@@ -34,8 +34,8 @@
 #include <vector>
 
 #include "base/bytes.h"
-#include "component_catalog_cases.h"
 #include "catalog_token_gpu.h"
+#include "component_catalog_cases.h"
 #include "components/component.h"
 #include "components/spatial.h"
 #include "components/step.h"
@@ -760,6 +760,78 @@ TEST(ComponentsCatalogGpuTest,
   // cleanly to primitive decomposition without silently succeeding as a no-op kernel.
   RunScanGpuCase(/*sk=*/768, /*sv=*/16, /*qk_heads=*/2, /*heads=*/4, /*rows=*/2, /*ssd=*/true,
                  /*channelwise_g=*/false, /*expect_fused=*/false);
+}
+
+TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
+  using test_catalog::B;
+  using test_catalog::I;
+  using test_catalog::MakeRef;
+  using test_catalog::MakeRoleFormat;
+  using test_catalog::N;
+  using test_catalog::P;
+  using test_catalog::R;
+  using test_catalog::Seg;
+
+  // 1. attention.kda v1 at Kimi-Linear's production head_dim = 128, conv = 4, sigmoid output gate,
+  // verifying ggml.gated_delta_net (KDA=true, S_v=128) on GPU against the FP64 CPU reference.
+  for (const bool decode : {false, true}) {
+    SCOPED_TRACE(decode ? "kda_128_decode" : "kda_128_prefill");
+    CatalogTokenCase tc;
+    tc.label = decode ? "kda-128-decode" : "kda-128-prefill";
+    tc.ref = MakeRef("attention.kda", 1,
+                     {P("placement", N("pre")), P("output_gate", N("sigmoid")), P("eps", R(1e-5)),
+                      P("heads", I(4)), P("head_dim", I(128)), P("conv", I(4)), P("f_rank", I(32)),
+                      P("g_rank", I(32)), P("a_log", B(false))});
+    tc.stage = {.width = 64, .context = 4096, .streams = 4};
+    tc.cells = {1, 1};
+    tc.shape = {.segments = decode ? std::vector{Seg(0, 1, 3, 1, 1)}
+                                   : std::vector{Seg(0, 4, 0, 1, 4), Seg(1, 2, 0, 1, 2)}};
+    tc.random_state = decode;
+    tc.tolerance = 2e-3;
+    tc.state_tolerance = 2e-3;
+    auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value());
+    tc.formats.assign(in->def->roles.size(), ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
+    for (const RoleShape& r : *shapes) {
+      tc.formats[r.role] = MakeRoleFormat(r, Encoding::kF32, 0);
+    }
+    std::vector<std::string> implementations;
+    RunCatalogTokenGpuCase(tc, false, &implementations);
+    EXPECT_TRUE(std::ranges::any_of(
+        implementations, [](const std::string& i) { return i == "ggml.gated_delta_net"; }));
+  }
+
+  // 2. attention.mla v1 at Kimi-Linear's NoPE split-k_b/v_b geometry (q_lora_rank = 0,
+  // kv_lora_rank = 512, qk_nope_dim = 128, qk_rope_dim = 64, v_dim = 128, nope = true, Q8_0).
+  for (const bool decode : {false, true}) {
+    SCOPED_TRACE(decode ? "mla_nope_decode" : "mla_nope_prefill");
+    CatalogTokenCase tc;
+    tc.label = decode ? "mla-nope-decode" : "mla-nope-prefill";
+    tc.ref = MakeRef(
+        "attention.mla", 1,
+        {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(4)), P("q_lora_rank", I(0)),
+         P("kv_lora_rank", I(512)), P("qk_nope_dim", I(128)), P("qk_rope_dim", I(64)),
+         P("v_dim", I(128)), P("rope_base", R(10000.0)), P("split_kv_b", B(true)),
+         P("nope", B(true)), P("cache", N("latent")), P("kv_encoding", N("f16"))});
+    tc.stage = {.width = 64, .context = 4096};
+    tc.cells = {256};
+    tc.shape = {.segments = {decode ? Seg(0, 1, 5, 256, 1) : Seg(0, 4, 0, 256, 4)}};
+    tc.random_state = decode;
+    tc.tolerance = 2e-2;
+    tc.state_tolerance = 2e-2;
+    auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value());
+    tc.formats.assign(in->def->roles.size(), ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
+    for (const RoleShape& r : *shapes) {
+      const bool split = r.rank == 3;
+      tc.formats[r.role] = MakeRoleFormat(r, split ? Encoding::kQ8_0 : Encoding::kF32, 0);
+    }
+    RunCatalogTokenGpuCase(tc, false);
+  }
 }
 
 }  // namespace
