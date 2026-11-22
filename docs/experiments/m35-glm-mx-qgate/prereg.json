@@ -1,0 +1,32 @@
+{
+ "format": "llmp-glm-mx-qgate-prereg/1",
+ "name": "GLM-MX-QGATE: GLM-4.7-Flash MXFP4_MOE (and Q4_K_M) BF16 truth quality gate and 4-slot contamination",
+ "written": "2026-11-22, before any BF16 truth dump, bounds file, or native dump of this slice",
+ "tree": "cb12a1e3 (main)",
+ "checkpoints": {
+  "truth": "zai-org/GLM-4.7-Flash@7dd20894a642a0aa287e9827cb1a1f7f91386b67",
+  "mxfp4": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-MXFP4_MOE.gguf",
+  "q4km": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q4_K_M.gguf"
+ },
+ "rows": {
+  "source": "m35-glmf5 Q-gate corpus IDs (m3-reference-corpus.txt, sha256 55381941..., tokenized by the GGUF tokenizer via llama.cpp v0.6.0, no BOS)",
+  "short": "prompts-short.json: 1,024 IDs, 1,023 scored targets",
+  "depth": "prompts-depth.json: 9,216 IDs, 9,215 scored targets (run if transformers BF16 sdpa and eager fit in memory on spark; governs when both truth dumps complete)"
+ },
+ "quality": {
+  "truth": "transformers BF16 (llmp-hf-reference:20261103) on zai-org/GLM-4.7-Flash@7dd20894a642a0aa287e9827cb1a1f7f91386b67, sdpa (governing) and eager (truth self-variance)",
+  "reference": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103) at five geometries per quant and phase: 512 (flash on), b8 (8-row batch, flash on), b64 (64-row batch, flash on), b2048 (2,048-row batch, flash on), faoff (512-row batch, flash off)",
+  "bounds": "docs/experiments/m35-g4-31/truth_spread_bounds.py --truth-additive, run per quant and phase before any native dump of this slice and never edited (bounds-QUANT-PHASE.json). With E_g the llama.cpp geometries against the sdpa truth, P every ordered pair of them, T the eager truth against the sdpa truth and S = max(E) - min(E): mean |dNLL| bound = max(E, P, T) + S; hard-row bound = max(E, P) + T + S; |PPL change| bound = max(E, P) + T + S. Rounding: hard rows up to integer, PPL to 1e-4, mean to 1e-3.",
+  "native": "llmp-runtime (spark-native from cb12a1e3) at 512-, 8-, and 1-row prefill chunks, one slot, F16 K/V, context 10240; a quant passes if every statistic (mean |dNLL|, hard mismatches at 0.5-nat near-tie, |PPL change|) of every chunk is within its bound.",
+  "reported_not_governing": "native against llama.cpp 512-row reference, eager vs sdpa truth, per-geometry llama.cpp vs truth"
+ },
+ "contamination": {
+  "tool": "docs/experiments/m35-glm-4-7-flash/contamination.py",
+  "config": "4 slots, context 4096, chunk 4096, F16 K/V, 4 x 1,024-ID prompts, 128 greedy tokens",
+  "rule": "order-independent greedy tokens (100% identical across slot permutations), identical greedy tokens for 4x identical prompts, teacher-forced solo vs batched mean |dNLL|"
+ },
+ "decision_tree": [
+  "Every statistic within its bound at n512, n8, n1 AND contamination clean -> quant passes BF16 truth quality gate",
+  "Any statistic over its bound -> fail as measured; record exact numbers and diagnose; never loosen bounds"
+ ]
+}
