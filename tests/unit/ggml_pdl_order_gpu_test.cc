@@ -112,6 +112,7 @@ class GgmlPdlOrderTest : public ::testing::Test {
     void* pointer = nullptr;
     EXPECT_EQ(cudaMalloc(&pointer, std::max<std::size_t>(bytes, 256)), cudaSuccess);
     EXPECT_EQ(cudaMemset(pointer, 0, std::max<std::size_t>(bytes, 256)), cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     device_.push_back(pointer);
     return reinterpret_cast<std::uintptr_t>(pointer);
   }

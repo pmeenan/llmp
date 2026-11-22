@@ -751,6 +751,7 @@ TEST_F(Dsv4StagesTest, OutputAsCoalescedRepackGivesTheSameProduct) {
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<std::byte*>(address) + bytes,  // NOLINT
                          guard.data(), guard.size(), cudaMemcpyHostToDevice),
               cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     Launched(kg::RunDsv4OutA(launch(), partial, true), what);
     const auto got = Download(partial);
     const auto n = static_cast<std::size_t>(rows * 8192);

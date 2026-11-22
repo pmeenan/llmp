@@ -556,6 +556,7 @@ void Dsv4FastTest::CheckScalarSchedule(ggml_type type, std::int64_t k, std::int6
     EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(address), bytes.data(), bytes.size(),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     TensorArena::Bind(w, address);
     kg::MarkRowPaddingReadable(w);
     return w;
@@ -963,6 +964,7 @@ TEST_F(Dsv4FastTest, OrdinaryMultirowCaptureRefreshesQ8AndGluOutputs) {
       EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(address), bytes.data(), bytes.size(),
                            cudaMemcpyHostToDevice),
                 cudaSuccess);
+      EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
       TensorArena::Bind(weight, address);
       kg::MarkRowPaddingReadable(weight);
       return weight;
@@ -1232,6 +1234,7 @@ TEST_F(Dsv4FastTest, GemmaQ51DownJoinsTopEightStridedDuplicateRoutesExactly) {
   }
   TensorArena::Bind(w, Allocate(padded.size()));
   ASSERT_EQ(cudaMemcpy(w->data, padded.data(), padded.size(), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
   kg::MarkRowPaddingReadable(w);
   const auto values = Normal(705, static_cast<std::size_t>(k * used * 16));
   for (const std::int64_t tokens : {1, 2, 3, 4, 16}) {
@@ -1365,6 +1368,7 @@ TEST_F(Dsv4FastTest, EveryConfigurationCoversEveryTypeTailRowsAndPaddedRows) {
           ASSERT_EQ(cudaMemcpy(original_w->data, reference_weights.data(), reference_weights.size(),
                                cudaMemcpyHostToDevice),
                     cudaSuccess);
+          ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
           kg::MarkRowPaddingReadable(original_w);
           auto* original = Place(ggml_mul_mat(c(), original_w, input));
           Launched(kg::MulMatVecQ(launch(), original), what + " original legacy helper");
@@ -1473,6 +1477,7 @@ TEST_F(Dsv4FastTest, RoutedExpertsReadOnceMatchPerTokenProducts) {
                            bytes.size(),  // NOLINT
                            cudaMemcpyHostToDevice),
                 cudaSuccess);
+      EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
       TensorArena::Bind(t, address);
       t->nb[2] = static_cast<std::size_t>(stride);
       t->nb[3] = t->nb[2] * kExperts;
@@ -1721,6 +1726,7 @@ TEST_F(Dsv4FastTest, OrderedReductionMatchesSeparateGgmlProductsAndAdds) {
     EXPECT_EQ(cudaMemcpy(static_cast<std::byte*>(fused->data) + bytes, guard.data(), guard.size(),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     Launched(kg::RunDsv4OrderedReduce(launch(), fused), "ordered weighted reduction");
     const auto want = Download(ordinary);
     const auto got = Download(fused);

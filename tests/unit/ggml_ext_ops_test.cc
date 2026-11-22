@@ -273,6 +273,9 @@ class GgmlExtOpsTest : public ::testing::Test {
       EXPECT_EQ(
           cudaMemset(reinterpret_cast<void*>(address + size), 0, ggml_row_size(tensor->type, 512)),
           cudaSuccess);
+      if (data.empty()) {
+        EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+      }
     }
     if (!data.empty()) {
       EXPECT_EQ(data.size() * sizeof(T), size);
@@ -1605,6 +1608,7 @@ TEST_F(GgmlExtOpsTest, SharedPreparationKeepsOrdinaryScalarThroughEightMmvqAndCh
         const auto address = Allocate(bytes + 256);
         TensorArena::Bind(tensor, address);
         EXPECT_EQ(cudaMemset(reinterpret_cast<void*>(address + bytes), 0xA5, 256), cudaSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
         return tensor;
       };
       auto* q8 = guarded(shared.Get(x));
@@ -4135,6 +4139,7 @@ TEST_F(GgmlExtOpsTest, Fa2LayersShareTheirMaskClassification) {
   const auto clear = [&] {
     for (ggml_tensor* node : nodes)
       ASSERT_EQ(cudaMemset(node->data, 0xff, ggml_nbytes(node)), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
   };
   const auto scoped = kg::PlanStepScoped(launch(), plan);
   ASSERT_TRUE(scoped.has_value()) << scoped.error().detail;
@@ -10419,6 +10424,7 @@ void GgmlExtOpsTest::RunScaledOwnerAttention(std::uint64_t d, std::uint64_t head
     ADD_FAILURE() << what << per;
   };
   ASSERT_EQ(cudaMemset(node->data, 0x55, ggml_nbytes(node)), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
   ASSERT_TRUE(run(**paid));
   if (auto again = Download(node); again != eager) report(again, "eager again");
   auto captured = (*paid)->Capture(run);
@@ -10576,6 +10582,7 @@ void GgmlExtOpsTest::RunScheduleProductsCrossFamilyScreen() {
     EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(addr), one_expert.bytes.data(), expert_bytes,
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     for (std::int64_t e = 1; e < experts; ++e) {
       EXPECT_EQ(
           cudaMemcpyAsync(

@@ -3053,6 +3053,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_ids), bench_ids.data(),
                          bench_ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
               cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
 
     auto plan = ex::DefaultMultiGemmPlan(fmt::Codebook::kMcg, *packed_cap, kBenchPairs, kBenchK,
                                          kBenchN, kBenchBits, ex::Output::kF32, false);
@@ -3219,6 +3220,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_codes), h_codes.data(), codes_bytes,
                            cudaMemcpyHostToDevice),
                 cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
 
       std::vector<std::vector<float>> solo_y(kMaxRows, std::vector<float>(kRowInvN, 0.0f));
       const auto solo_plan = ex::DefaultGemmPlan(var.codebook, *packed_cap, 1, kRowInvK, kRowInvN,
@@ -3300,6 +3302,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_mgemm_tables), mgemm_tables.data(),
                            mgemm_tables.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice),
                 cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
       for (const int batch_rows : {1, 16, 128}) {
         const auto mplan =
             ex::DefaultMultiGemmPlan(var.codebook, *packed_cap, batch_rows, kRowInvK, kRowInvN,
@@ -3382,6 +3385,7 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_rids), h_ids.data(),
                            h_ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
                 cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
 
       std::vector<std::vector<float>> solo_routed(kMaxTokens,
                                                   std::vector<float>(kRoutedU * kRowInvN, 0.0f));

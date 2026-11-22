@@ -168,6 +168,9 @@ class SpecRowsTest : public ::testing::Test {
       EXPECT_EQ(
           cudaMemset(reinterpret_cast<void*>(address + size), 0, ggml_row_size(tensor->type, 512)),
           cudaSuccess);
+      if (data.empty()) {
+        EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+      }
     }
     if (!data.empty()) {
       EXPECT_EQ(data.size() * sizeof(T), size);
@@ -226,6 +229,7 @@ TEST_F(SpecRowsTest, LegacyPartialRowBlocksReadOnlyRealRowsAndPreserveOutputGaps
     const auto address = Allocate(output_size);
     TensorArena::Bind(out, address);
     ASSERT_EQ(cudaMemset(out->data, 0xAB, output_size), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     Launched(kg::MulMatVecQRows(launch(), out), ggml_type_name(type));
     Finish();
     std::vector<std::uint8_t> guarded(output_size);

@@ -148,9 +148,11 @@ upstream exllamav3's `barrier_acquire` spins forever (it has no timeout). The ru
 stream it launches on, so product code is unaffected. The helper now synchronizes the legacy stream after each
 fill and upload (`Upload`'s pageable copy had the same ordering gap, a wrong-data rather than a hang risk). On
 `spark-b` beside a looping GPU load, the unfixed case hung 4 of 8 runs (`sjt-repro-unfixed`, rc 124 after 90 s);
-the fixed one passed 12 of 12 in 1.6-2.8 s and the whole binary passed (`sjt-repro-fixed`). Other tests that
-`cudaMemset` on the legacy stream before provider-stream kernels (`dsv4_fast_test.cc`,
-`component_runner_qwen2_exl3_gpu_test.cc`, `fp8_glu_gpu_test.cc`, `dsv4_stages_test.cc`) are not audited yet.
+the fixed one passed 12 of 12 in 1.6-2.8 s and the whole binary passed (`sjt-repro-fixed`). Slice RE089-AUDIT audited all
+remaining tests using legacy-stream `cudaMemset` or pageable `cudaMemcpy(..., HostToDevice)` before provider-stream
+kernels and added `cudaStreamSynchronize(nullptr)` where missing (`dsv4_fast_test.cc`,
+`component_runner_qwen2_exl3_gpu_test.cc`, `fp8_glu_gpu_test.cc`, `dsv4_stages_test.cc`, `qwen38_quant_head_test.cc`,
+`spec_rows_test.cc`, `ggml_ext_ops_test.cc`, `fp4_gemm_gpu_test.cc`).
 Since sjtune every `spark-job` step also passes a per-test CTest timeout (900 s, `models` 2400 s), so a hang of
 this kind fails one test instead of holding a slot.
 

@@ -140,6 +140,7 @@ class Fp8GluTest : public ::testing::Test {
     auto* p = reinterpret_cast<T*>(Allocate(data.size() * sizeof(T)));
     EXPECT_EQ(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     return p;
   }
   template <typename T>
@@ -592,7 +593,8 @@ TEST_F(Fp8GluTest, PreparedRowsAreEachProductsOwnQuantization) {
     const std::uint64_t bytes = ir::Fp8PreparedBytes(cs.k, cs.rows);
     ASSERT_NE(bytes, 0U);
     auto* payload = reinterpret_cast<std::byte*>(Allocate(bytes));
-    cudaMemset(payload, 0xA5, bytes);
+    ASSERT_EQ(cudaMemset(payload, 0xA5, bytes), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     ASSERT_TRUE(decode::RunFp8Prepare(x, cs.rows, cs.x_stride, cs.k, payload, bytes, nullptr));
     const auto prepared_bytes = Get<std::uint8_t>(payload, bytes);
     const auto* scales =

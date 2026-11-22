@@ -202,6 +202,7 @@ class Qwen38QuantHeadTest : public ::testing::Test {
     const auto base = Allocate(ggml_nbytes(tensor) + 2 * guard);
     EXPECT_EQ(cudaMemset(reinterpret_cast<void*>(base), 0x5a, ggml_nbytes(tensor) + 2 * guard),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     kg::TensorArena::Bind(tensor, base + guard);
     return tensor;
   }
@@ -248,6 +249,7 @@ std::vector<float> Qwen38QuantHeadTest::RecordHeads(ggml_tensor* w, std::span<co
     EXPECT_EQ(cudaMemcpy(x->data, inputs.data() + column * kWidth, kWidth * sizeof(float),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     auto* q8 = Place(kg::QuantizeQ8(c, x));
     auto* head = Place(kg::VecQ(c, w, q8, nullptr, 1, false));
     EXPECT_TRUE(kg::CheckVecQ(head));
@@ -276,6 +278,7 @@ void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) 
   ASSERT_EQ(parent->nb[1], 1600U);
   ASSERT_EQ(cudaMemcpy(parent->data, weights.data(), weights.size(), cudaMemcpyHostToDevice),
             cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
   if (const auto record = RecordDir(); !record.empty()) {
     std::filesystem::create_directories(record);
     for (const auto& [name, inputs] :

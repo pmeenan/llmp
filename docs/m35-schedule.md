@@ -57,7 +57,7 @@ measured spread plus the truth's eager-vs-sdpa spread, written before any dump.
 - Parked worktrees from before this run, unmerged, for the owner: `f17c`,
   `g6c`, `importreplace`, `stableid` (spark also holds a 56 GB copy of
   `stableid`). Small leftover scripts under `~/scratch` on both Sparks.
-- Four tests share RE-089's legacy-stream memset pattern, not yet audited.
+- Four tests sharing RE-089's legacy-stream memset pattern: audited and fixed across 9 GPU tests in RE089-AUDIT.
 
 Sources: AGENTS.md (rules 9-13), docs/workflow-reference.md ("Keeping the pipeline full",
 check cadence, long runs), docs/plan.md M3.5 (lines 162-3535), docs/model-support.md,

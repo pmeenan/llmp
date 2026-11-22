@@ -148,6 +148,7 @@ class Fp4GemmTest : public ::testing::Test {
     auto* p = reinterpret_cast<T*>(Allocate(data.size() * sizeof(T)));
     EXPECT_EQ(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice),
               cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
     return p;
   }
   template <typename T>
