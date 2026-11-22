@@ -209,7 +209,8 @@ bool HasStructuredContent(const Conversation& conversation) {
 }
 
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
-                                                  bool supports_tools, bool media, bool audio) {
+                                                  bool supports_tools, bool media, bool audio,
+                                                  bool mixed) {
   // Bound the projection before copying or parsing. Serving funds its storage
   // from request memory (max_projection_bytes); direct callers retain the
   // render bound.
@@ -315,7 +316,7 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         text = result->text;
       } else if (std::holds_alternative<ImagePart>(part)) {
         if (!media) return fail("image content requires a multimodal renderer");
-        if (audio) return fail("this model takes audio; image content is not served");
+        if (audio && !mixed) return fail("this model takes audio; image content is not served");
         if (calls) {
           return fail("an image after tool use cannot be represented by this template boundary");
         }
@@ -324,7 +325,8 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         text += kMediaMarker;
       } else if (std::holds_alternative<AudioPart>(part)) {
         if (!media) return fail("audio content requires a multimodal renderer");
-        if (!audio) return fail("this vision model takes images; audio content is not served");
+        if (!audio && !mixed)
+          return fail("this vision model takes images; audio content is not served");
         if (calls) {
           return fail("audio after tool use cannot be represented by this template boundary");
         }
@@ -334,7 +336,8 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
       } else if (std::holds_alternative<VideoPart>(part)) {
         // A video's frames render as its encoder's images (slice P5), where
         // the model's rendering takes video.
-        if (!media || audio || conversation.media == nullptr || !conversation.media->video)
+        if (!media || (audio && !mixed) || conversation.media == nullptr ||
+            !conversation.media->video)
           return fail("video content requires a multimodal renderer");
         if (calls) {
           return fail("a video after tool use cannot be represented by this template boundary");

@@ -682,11 +682,27 @@ std::expected<const Approval*, std::string> ReadEncoderAdmission(
   if (stored->stages.size() != 1 || stored->stages.front().role != spec::StageRole::kEncoder)
     return Refused("a vision encoder's artifact stores one encoder stage");
   const auto digest = base::ToHex(stored->Digest());
+  // One source may hold several encoders (an mmproj's vision and audio
+  // towers, each imported as its own component): the approval of these
+  // sources that pins this stored spec, else the first (refused below).
+  for (const Approval& other : EncoderApprovals())
+    if (other.architecture == artifact.model().architecture && other.spec == digest &&
+        SourcesMatch(other.sources, artifact.sources())) {
+      approval = &other;
+      break;
+    }
   if (digest != approval->spec)
-    return Refused(
-        std::format("the encoder's stored spec differs from its approval (got {}, "
-                    "expected {})",
-                    digest, approval->spec));
+    return Refused(std::format(
+        "the encoder's stored spec differs from every approval of its sources "
+        "(got {}, expected {}{})",
+        digest, approval->spec,
+        std::ranges::count_if(EncoderApprovals(),
+                              [&](const Approval& a) {
+                                return a.architecture == artifact.model().architecture &&
+                                       SourcesMatch(a.sources, artifact.sources());
+                              }) > 1
+            ? " or another tower's of the same file"
+            : ""));
   auto source = spec::SourceOf(artifact);
   if (!source) return Refused(source.error());
   if (source->tensors.size() != approval->tensors)

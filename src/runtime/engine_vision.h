@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// D-129's vision LLM: a served LLM (an `artifact`) with its vision encoder
-// (`encoder`, a GGUF mmproj imported by the clip mapping: one encoder stage
-// of shared components) served as ONE model (docs/engine-components.md,
+// D-129's vision LLM: a served LLM (an `artifact`) with its media encoders
+// (`encoder`: one, or several of different media kinds, AUDIO-3; each a
+// GGUF mmproj tower imported as one encoder stage of shared components)
+// served as ONE model (docs/engine-components.md,
 // "Vision encoders"; docs/runtime-serving.md). No family code is here: the
 // encoder's input contract, its rows an image and the text that wraps an
 // image in a prompt are its stored spec's (image.input's parameters).
@@ -38,6 +39,7 @@
 #ifndef LLMP_RUNTIME_ENGINE_VISION_H_
 #define LLMP_RUNTIME_ENGINE_VISION_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <expected>
@@ -155,6 +157,10 @@ struct VisionImage {
   std::uint32_t rows = 0;                // its encoder rows (EncoderRowsOf)
   std::uint32_t grid_w = 0, grid_h = 0;  // its rows' grid (EncoderGridOf; 0 for a fixed one)
   base::Sha256Digest digest{};           // the media key's digest (above)
+  // Which of its model's encoders takes it (VisionLlm::contract(encoder):
+  // the image encoder's for an image or a frame, the audio encoder's for a
+  // window).
+  std::uint32_t encoder = 0;
 };
 
 // The media digest of an image's encoded `bytes` under `contract`
@@ -220,11 +226,15 @@ struct VisionLayout {
   bool windowed_spans = false;
 };
 
+// One model may have several typed encoders (AUDIO-3), each its own media
+// kind, at most one a kind: an image encoder (images, and video as frames)
+// and an audio encoder. Each is its own typed half on the stream; an image
+// or window is encoded by its own (VisionImage::encoder).
 class VisionLlm final : public Llm {
  public:
   VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry, const ModelSettings& settings,
             const config::RuntimeRoles& roles, int index, LlmBuild build, StartupReaderLoan reader,
-            VisionEncoderBuild encoder, std::shared_ptr<VisionLayout> layout);
+            std::vector<VisionEncoderBuild> encoders, std::shared_ptr<VisionLayout> layout);
   VisionLlm(const VisionLlm&) = delete;
   VisionLlm& operator=(const VisionLlm&) = delete;
   VisionLlm(VisionLlm&&) = delete;
@@ -255,10 +265,17 @@ class VisionLlm final : public Llm {
   std::string extra() const override;
   void set_log(std::function<void(std::string_view)> log) override;
 
-  // Set up: the encoder's contract.
-  const VisionContract& vision() const { return contract_; }
+  // Set up: its first encoder's contract (a model with one encoder: its
+  // contract). Serving code names a media kind instead (image(), audio()).
+  const VisionContract& vision() const;
+  // Its image encoder's contract and its audio encoder's (nullptr: it takes
+  // no such media), and each encoder's by index (VisionImage::encoder).
+  const VisionContract* image() const;
+  const VisionContract* audio() const;
+  std::size_t encoders() const { return halves_.size(); }
+  const VisionContract& contract(std::uint32_t encoder) const;
   // Gate runs only (P5's G3/G4 tests): serve video before it is qualified.
-  void SetVideoQualifiedForGate(bool qualified) { contract_.video.qualified = qualified; }
+  void SetVideoQualifiedForGate(bool qualified);
   // An image's encoded bytes decoded within `bounds`, fitted (to at most
   // `most` pixels when given: its detail or the context's scale) and keyed.
   // `cancelled`, when given, is polled during a JPEG's decode
@@ -313,7 +330,7 @@ class VisionLlm final : public Llm {
   // and registers, which a lease forbids): the caller ends the lease at its
   // completed unit and encodes again (NodeBackend::EncodePendingMedia).
   bool geometry_refused() const { return geometry_refused_; }
-  // The encoder's weight extents (its half of weights()).
+  // The encoders' weight extents (their halves of weights()).
   std::vector<catalog::ExtentId> encoder_weights() const;
   // What relief frees for a refused Encode's retry: a geometry refused for
   // room, what it fell short; otherwise the encoder's weights and workspace.
@@ -330,42 +347,60 @@ class VisionLlm final : public Llm {
   MediaTimes last_media_times() const;
 
  private:
-  Status InstallBatch(std::span<const PipelineOwner> owners);
-  Status RefreshTypedClosure();
-  engine::PagedNode& node_;
-  int index_;
-  bool reduced_decode_ = false;  // its image_reduced_decode setting
-  std::shared_ptr<FitMemo> fit_memo_ = std::make_shared<FitMemo>();
-  VisionEncoderBuild build_;
-  // Where Setup writes the encoder's rows an image and spans' layers before
-  // the LLM's build reads them (its ComponentBuildOptions::media_rows,
-  // windowed_spans).
-  std::shared_ptr<VisionLayout> layout_ptr_;
-  VisionContract contract_{};
-  engine::StagedExecutionOwner typed_;
-  EnginePipelineTyped::Results results_ = std::make_shared<std::vector<PipelineOutput>>();
-  std::function<base::Sha256Digest(std::span<const PipelineOwner>)> layout_;
-  std::function<std::expected<engine::StagedRequest, std::string>(std::span<const PipelineOwner>,
-                                                                  EnginePipelineTyped::Results)>
-      request_;
-  std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
-                                                                   EnginePipelineTyped::Results)>
-      geometry_;
-  kernels::PlanRecordSink plan_report_sink_;
-  std::function<void(std::string_view)> log_;
-  // The typed half's extents (sorted) with their generation and their own
-  // bytes by domain, refreshed when its geometry changes; the union with
-  // the LLM's closure is made again whenever the LLM's changed.
+  // The typed extents (sorted) with their generation and their own bytes by
+  // domain, refreshed when a half's geometry changes; the union with the
+  // LLM's closure is made again whenever the LLM's changed.
   struct TypedExtent {
     catalog::ExtentId extent{};
     std::uint64_t generation = 0;
     std::map<catalog::DomainId, base::Bytes> bytes;
   };
+  // One typed encoder: its build, contract, executor and counts.
+  struct Half {
+    VisionEncoderBuild build;
+    VisionContract contract{};
+    engine::StagedExecutionOwner typed;
+    EnginePipelineTyped::Results results = std::make_shared<std::vector<PipelineOutput>>();
+    std::function<base::Sha256Digest(std::span<const PipelineOwner>)> layout;
+    std::function<std::expected<engine::StagedRequest, std::string>(std::span<const PipelineOwner>,
+                                                                    EnginePipelineTyped::Results)>
+        request;
+    std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
+                                                                     EnginePipelineTyped::Results)>
+        geometry;
+    std::vector<TypedExtent> extents;
+    std::uint64_t images = 0, batches = 0, under_lease = 0, geometries_retired = 0;
+  };
+  Status InstallBatch(Half& half, std::span<const PipelineOwner> owners);
+  Status RefreshTypedClosure(Half& half);
+  std::string HalfExtra(const Half& half) const;
+  // The index of the half whose contract `contract` is.
+  std::uint32_t HalfOf(const VisionContract& contract) const;
+  // Every half set up (a Setup that failed part way leaves it false).
+  bool set_up() const {
+    return !halves_.empty() && std::ranges::all_of(halves_, [](const Half& half) {
+      return static_cast<bool>(half.typed);
+    });
+  }
+  engine::PagedNode& node_;
+  int index_;
+  bool reduced_decode_ = false;  // its image_reduced_decode setting
+  std::shared_ptr<FitMemo> fit_memo_ = std::make_shared<FitMemo>();
+  // Where Setup writes the encoders' most rows an image and spans' layers
+  // before the LLM's build reads them (its ComponentBuildOptions::media_rows,
+  // windowed_spans).
+  std::shared_ptr<VisionLayout> layout_ptr_;
+  // Its encoders, in the entry's order (a vector of stable objects: the
+  // halves are built once at Setup and never move after).
+  std::vector<Half> halves_;
+  kernels::PlanRecordSink plan_report_sink_;
+  std::function<void(std::string_view)> log_;
+  // Every half's extents, merged (sorted, each extent once).
   std::vector<TypedExtent> typed_extents_;
   mutable catalog::Closure everything_;
   mutable std::vector<std::pair<catalog::ExtentId, std::uint64_t>> merged_from_;
   mutable bool merged_stale_ = true;
-  std::uint64_t images_ = 0, batches_ = 0, under_lease_ = 0, geometries_retired_ = 0;
+  std::uint64_t images_ = 0, batches_ = 0;
   // MediaTimes' counters: Fit is const and may run beside Encode.
   mutable std::atomic<std::uint64_t> decode_ns_{0}, resize_ns_{0}, tower_ns_{0};
   mutable std::atomic<std::uint64_t> last_decode_ns_{0}, last_resize_ns_{0}, last_tower_ns_{0};

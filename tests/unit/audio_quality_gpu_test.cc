@@ -248,7 +248,7 @@ class AudioQualityGpu : public ::testing::Test {
     cfg::ModelEntry entry;
     entry.name = "e4b";
     entry.artifact = llm;
-    entry.encoder = g_encoder;
+    entry.encoders = {g_encoder};
     entry.overrides["context"] = std::int64_t{4096};
     config_.models = {entry};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;

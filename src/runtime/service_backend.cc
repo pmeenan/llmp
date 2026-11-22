@@ -48,14 +48,15 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
                         .context = l.usable_context(),
                         .render_bytes = l.render_bytes(),
                         .image = false});
-      // D-129: a vision LLM takes chat images (its encoder set up with it);
-      // P4: an audio encoder's takes chat audio instead, and transcribes
-      // when its encoder states the model's instruction.
+      // D-129: a vision LLM takes chat images (its image encoder set up with
+      // it); P4: an audio encoder's takes chat audio, and transcribes when
+      // its encoder states the model's instruction; a model with both
+      // (AUDIO-3) takes both.
       const auto* vision = dynamic_cast<const VisionLlm*>(&l);
-      const bool audio = vision != nullptr && vision->vision().audio;
-      models.back().vision = vision != nullptr && !audio;
-      models.back().audio = audio;
-      models.back().transcription = audio && !vision->vision().audio_input.transcribe.empty();
+      const auto* audio = vision != nullptr ? vision->audio() : nullptr;
+      models.back().vision = vision != nullptr && vision->image() != nullptr;
+      models.back().audio = audio != nullptr;
+      models.back().transcription = audio != nullptr && !audio->audio_input.transcribe.empty();
       continue;
     }
     const bool is_image = m != nullptr ? (dynamic_cast<const Image*>(m) != nullptr)
@@ -1485,7 +1486,7 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
   // report, in the result's `llmp`).
   auto* model = server_.Find(request.model);
   const auto* vision = dynamic_cast<const VisionLlm*>(model);
-  if (vision == nullptr || !vision->vision().audio)
+  if (vision == nullptr || vision->audio() == nullptr)
     return std::unexpected(
         Failure(400, std::format("model '{}' does not support audio transcription", request.model),
                 "invalid_model_type", "model"));

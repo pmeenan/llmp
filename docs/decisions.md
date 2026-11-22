@@ -794,6 +794,17 @@ the encoder stage's stored data (`image.input`'s `media_begin` and
 that also names a drafter is refused at startup (media prompts run
 without one). Configuration surface: a minor version bump (D-062).
 
+**Amended (slice AUDIO-3, 2026-11-21).** `encoder` may be an array of
+encoder IDs (at most four, none repeated, each serving this model alone),
+one model taking each one's media kind: Gemma 4 E4B's image and audio
+towers from one mmproj. `ModelEntry::encoders` is the list; `VisionLlm`
+holds one typed half per encoder on the same stream, each kind at most
+once (two encoders of one kind, or bidirectional encoders that disagree on
+the LLM layers their rows attend on, are refused at setup). A request's
+parts of both kinds render in prompt order, each in its own wrap, and a
+part of a kind the model has no encoder for is a `400`. A single encoder
+is configured, built and served as before.
+
 ---
 
 ## D-128: Real model execution, reference qualification, and no claim downgrading (2026-11-03, status: proposed; reinforces D-028, D-085, D-107 and D-121)

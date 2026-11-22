@@ -1,0 +1,46 @@
+{
+ "format": "llmp-p3a3-bounds/2",
+ "hf": {
+  "experiment": "m35-audio3-e4b-hf",
+  "file": "gemma4-e4b_hf_encoder.safetensors",
+  "images": {
+   "large": {
+    "max_rel_rms": 0.0422026872297967,
+    "min_row_cosine": 0.9816536158510598,
+    "rows": 1064
+   },
+   "photo": {
+    "max_rel_rms": 0.016761943430248942,
+    "min_row_cosine": 0.9993228695056748,
+    "rows": 130
+   },
+   "screen1": {
+    "max_rel_rms": 0.0132000802880669,
+    "min_row_cosine": 0.9990145485007855,
+    "rows": 920
+   },
+   "shapes": {
+    "max_rel_rms": 0.012443719234089178,
+    "min_row_cosine": 0.9992533334287833,
+    "rows": 80
+   },
+   "small": {
+    "max_rel_rms": 0.02291220295484209,
+    "min_row_cosine": 0.9967241090464917,
+    "rows": 77
+   },
+   "tall": {
+    "max_rel_rms": 0.020114416016830974,
+    "min_row_cosine": 0.9986846215839528,
+    "rows": 90
+   },
+   "wide": {
+    "max_rel_rms": 0.019222910687265612,
+    "min_row_cosine": 0.9985467321889185,
+    "rows": 190
+   }
+  }
+ },
+ "rule": "Written before any v2 native run, from transformers' own runs\n(tools/reference/vision_hf_gemma4_golden.py, the same fitted pixels each):\nthe truth is transformers' tower in F32 on the release's weights (``--f32``,\nthe golden), and the bound on each image is that truth's own precision\nspread on that image: its BF16 forward (``--bf16``) against its F32 one,\nrelative RMS over the image's rows and the least row cosine, once (not\ntwice). A native run feeds the tower the golden's pixels, so the gate\ncompares the towers alone. The QAT and Google mmprojs (one tower) are held\nto the QAT release's BF16 weights the same way (``--qat-*``).",
+ "tower": "gemma4-e4b"
+}

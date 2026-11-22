@@ -274,7 +274,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .injected_prompts = options_.diagnostic_injected_prompts,
         };
         std::unique_ptr<Llm> llm;
-        if (entry.encoder) {
+        if (!entry.encoders.empty()) {
           // D-129's vision LLM: the Llm and its typed encoder stage as one
           // model. Its LLM is set up for injected rows, its media chunk the
           // encoder's rows an image (known once the encoder's first
@@ -294,8 +294,8 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           };
           llm = std::make_unique<VisionLlm>(
               node_, entry, settings, roles_, index, std::move(inner_build), startup_reader_,
-              ComponentVisionEncoderBuild(node_, roles_.installed, *entry.encoder, index,
-                                          startup_cap_, options_.diagnostic_audio_wrap_clip),
+              ComponentVisionEncoderBuilds(node_, roles_.installed, entry.encoders, index,
+                                           startup_cap_, options_.diagnostic_audio_wrap_clip),
               layout);
         } else {
           llm = std::make_unique<Llm>(
@@ -474,9 +474,13 @@ Status Server::Start(bool snapshot) {
     for (const auto& entry : config_.models) {
       if (!add(sizeof(entry)) || !add(entry.name.capacity() + 1))
         return Error("startup configuration inventory overflows");
-      for (const auto* text : {&entry.artifact, &entry.composition, &entry.drafter, &entry.encoder})
+      for (const auto* text : {&entry.artifact, &entry.composition, &entry.drafter})
         if (*text && !add((*text)->capacity() + 1))
           return Error("startup identity inventory overflows");
+      if (!add(entry.encoders.capacity() * sizeof(std::string)))
+        return Error("startup identity inventory overflows");
+      for (const auto& encoder : entry.encoders)
+        if (!add(encoder.capacity() + 1)) return Error("startup identity inventory overflows");
       for (const auto* path : {&entry.tokenizer, &entry.chat_template})
         if (*path && !add((*path)->native().capacity() + 1))
           return Error("startup path inventory overflows");

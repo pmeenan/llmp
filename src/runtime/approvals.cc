@@ -1950,6 +1950,22 @@ constexpr std::array kEncoderApprovals{
              .inventory = "33895af0af29bd033ca774615f54018277c29e3352c8128aa8db20d3b6a22e20",
              .spec = "3335e821e460446184a5d4a31974d436b9f0cba696e080fba02cca646d65a832",
              .policy = ApprovedPolicy::kNone},
+    // Gemma 4 E4B's vision tower (the clip mapping's gemma4v with clipped
+    // linears and no standardization, slice AUDIO-3): within transformers'
+    // own BF16-vs-F32 spread on seven images
+    // (MediaMixedGpu.E4bVisionTowerMatchesTransformersRows,
+    // bounds-gemma4-e4b-v2.json) and, beside the audio tower in one model,
+    // on ten image+clip turns (bounds-audio3.json). The same mmproj as its
+    // audio tower's.
+    Approval{.name = "gemma-4-e4b-it-vision-bf16",
+             .label = "Gemma4Vision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kGemma4E4bAudioSources,
+             .tensors = 211,
+             .inventory = "965593141ee17d5a0c51953b4e3548b23023612a4276224886eac355c03bcbfe",
+             .spec = "ff9c950382fce78560bf946b0a091c24f87fa560fd9285f0296587e02627cc99",
+             .policy = ApprovedPolicy::kNone},
     Approval{.name = "gemma-4-e4b-it-audio-bf16",
              .label = "Gemma4Audio",
              .architecture = "clip",

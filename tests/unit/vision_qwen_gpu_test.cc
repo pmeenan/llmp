@@ -943,7 +943,7 @@ class QwenVisionLlmGpu : public ::testing::Test {
     cfg::ModelEntry llm;
     llm.name = "qwenv";
     llm.artifact = *target;
-    llm.encoder = *vision;
+    llm.encoders = {*vision};
     config_.models = {llm};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
     options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;

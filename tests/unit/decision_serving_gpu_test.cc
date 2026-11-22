@@ -295,7 +295,7 @@ class DecisionServingGpu : public ::testing::Test {
       const auto vision = llmp::test_support::V1IdNamed(encoder_);
       ASSERT_TRUE(vision) << "no published v1 " << encoder_ << " in "
                           << llmp::test_support::V1IdsPath();
-      entry.encoder = *vision;
+      entry.encoders = {*vision};
     }
     // No context: a decision composition's token stage defaults to twice
     // its record's max_length (the trained 262,144 refuses at setup in the

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "engine/paged_node.h"
 #include "runtime/engine_vision.h"
@@ -32,6 +33,11 @@ VisionEncoderBuild ComponentVisionEncoderBuild(engine::PagedNode& node, std::fil
                                                std::string encoder, int index,
                                                std::uint64_t startup_cap,
                                                std::optional<bool> audio_wrap_clip = {});
+// Each of `encoders` so (a model entry's encoders, in order).
+std::vector<VisionEncoderBuild> ComponentVisionEncoderBuilds(
+    engine::PagedNode& node, const std::filesystem::path& store,
+    const std::vector<std::string>& encoders, int index, std::uint64_t startup_cap,
+    std::optional<bool> audio_wrap_clip = {});
 
 }  // namespace llmp::runtime
 

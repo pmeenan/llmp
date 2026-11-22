@@ -164,26 +164,55 @@ TEST(VisionMapping, Gemma4MmprojPlansADynamicEncoderStage) {
   EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {500, 384, 3, 1}));
 }
 
-// Gemma 4 E2B's gemma4v tower (unsloth/gemma-4-E2B-it-GGUF@0314792d
-// mmproj-BF16.gguf) carries Gemma4ClippableLinear's clamp scalars
-// (v.blk.*.{input,output}_{min,max}), which the topology does not read:
-// refused rather than run without its clamps (P3a-3 review S2).
-TEST(VisionMapping, AGemma4TowerWithClampScalarsIsRefused) {
-  const std::filesystem::path mmproj =
-      "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E2B-it-GGUF@"
-      "0314792d7f1f7e229411f620751375812bb9faf2/mmproj-BF16.gguf";
-  auto source = im::ReadCheckpoint(mmproj);
-  ASSERT_TRUE(source) << source.error().reason;
-  const auto clamps = std::ranges::count_if(source->tensors, [](const auto& tensor) {
-    return tensor.name.ends_with(".input_max") || tensor.name.ends_with(".output_min");
-  });
-  EXPECT_GT(clamps, 0);
-  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
-  ASSERT_NE(mapping, nullptr);
-  auto plan = im::PlanSpatialComponent(*source, *mapping);
-  ASSERT_FALSE(plan) << "a tower whose clamps the topology does not read was planned";
-  std::printf("refused: %.*s\n", static_cast<int>(plan.error().reason.size()),
-              plan.error().reason.data());
+// Slice AUDIO-3: Gemma 4 E2B's and E4B's gemma4v towers (unsloth/gemma-4-
+// E2B-it-GGUF@0314792d, unsloth/gemma-4-E4B-it-GGUF@bfc15c38 mmproj-
+// BF16.gguf) carry Gemma4ClippableLinear's clamp scalars (v.blk.*.
+// {input,output}_{min,max}) and no std_bias/std_scale (vision_config
+// standardize false), beside an audio tower: each of the seven linears of
+// every block reads its four clamps as parameters (consumed, not stored),
+// no standardize.channel is planned, the audio tower's tensors are left
+// out, and their rows are causal in the LLM (mtmd's rule for an LLM 1536
+// or 2560 wide; the releases' use_bidirectional_attention null).
+TEST(VisionMapping, AGemma4TowerWithClampScalarsPlansItsClampsAndNoStandardization) {
+  for (const std::string_view mmproj :
+       {"/mnt/llm/checkpoints/hf/unsloth/gemma-4-E2B-it-GGUF@"
+        "0314792d7f1f7e229411f620751375812bb9faf2/mmproj-BF16.gguf",
+        "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-GGUF@"
+        "bfc15c382204943c3a8fff0c750b94ae2364d7a3/mmproj-BF16.gguf"}) {
+    SCOPED_TRACE(mmproj);
+    auto source = im::ReadCheckpoint(std::filesystem::path(mmproj));
+    ASSERT_TRUE(source) << source.error().reason;
+    const auto clamps = std::ranges::count_if(source->tensors, [](const auto& tensor) {
+      return tensor.name.starts_with("v.") && tensor.name.ends_with(".input_min");
+    });
+    EXPECT_GT(clamps, 0);
+    const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+    ASSERT_NE(mapping, nullptr);
+    auto plan = im::PlanSpatialComponent(*source, *mapping);
+    ASSERT_TRUE(plan) << plan.error().reason;
+    const auto& stage = plan->spec.stages.front();
+    std::size_t clipped = 0, projections = 0, standardized = 0;
+    for (const auto& layer : stage.layers)
+      for (const auto& c : layer.components) {
+        if (c.kind == "standardize.channel") ++standardized;
+        if (c.kind != "projection.spatial") continue;
+        ++projections;
+        if (c.Find("input_min") != nullptr && c.Find("input_max") != nullptr &&
+            c.Find("output_min") != nullptr && c.Find("output_max") != nullptr)
+          ++clipped;
+      }
+    EXPECT_EQ(clipped, static_cast<std::size_t>(clamps));
+    EXPECT_EQ(projections, clipped + 1);  // the projection into the LLM is not clipped
+    EXPECT_EQ(standardized, 0U);
+    const auto& input = stage.layers.front().components.front();
+    ASSERT_EQ(input.kind, "image.input");
+    EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+    for (const auto& tensor : plan->canonical.tensors) {
+      EXPECT_FALSE(tensor.name.starts_with("a.") || tensor.name.starts_with("mm.a."))
+          << tensor.name;
+      EXPECT_FALSE(tensor.name.ends_with("_min") || tensor.name.ends_with("_max")) << tensor.name;
+    }
+  }
 }
 
 // Slice P3b-1b: Qwen3.8-27B's qwen3vl_merger tower (ggml-org/Qwen3.8-27B-

@@ -120,6 +120,19 @@ tower() {
         prompt=large-image-gemma4.txt prompt_images=(large.jpg)
       fi
       ;;
+    gemma4-e4b)
+      # Slice AUDIO-3: Gemma 4 E4B's vision tower (gemma4v, clipped linears,
+      # standardize false), one model.safetensors with no index. Only the
+      # transformers reference (hf-encode, pack-hf) runs for it.
+      ckpt_repo="unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3"
+      model=gemma-4-E4B-it-Q8_0.gguf mmproj=mmproj-BF16.gguf
+      hf_repo="google/gemma-4-E4B-it@ee0ef6023621cff504d758262d4e04895a5af4a2"
+      placeholder='<|image|>'
+      encoder_images=(photo.jpg tall.png wide.png shapes.png small.png screen1.png large.jpg)
+      encoder_names=(photo tall wide shapes small screen1 large)
+      compare_images=("${encoder_images[@]}") compare_names=("${encoder_names[@]}")
+      prompt=three-images-gemma4.txt prompt_images=(shapes.png photo.jpg wide.png)
+      ;;
     *) echo "unknown tower $1" >&2; exit 2 ;;
   esac
   ckpt="$archive/$ckpt_repo"
@@ -243,9 +256,14 @@ case "$mode" in
     golden_dir="$out/golden/$3-$name"
     mkdir -p "$golden_dir"
     hf_dir="$archive/$hf_repo"
-    mapfile -t hf_files < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["weight_map"]; print("\n".join(sorted({v for k,v in m.items() if k.startswith(("model.vision_tower.","model.embed_vision."))})))' "$hf_dir/model.safetensors.index.json")
+    if [[ -f "$hf_dir/model.safetensors.index.json" ]]; then
+      mapfile -t hf_files < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["weight_map"]; print("\n".join(sorted({v for k,v in m.items() if k.startswith(("model.vision_tower.","model.embed_vision."))})))' "$hf_dir/model.safetensors.index.json")
+      hf_files=(model.safetensors.index.json "${hf_files[@]}")
+    else
+      hf_files=(model.safetensors)  # a release in one file, no index
+    fi
     python3 -I -B "$here/vision_mtmd_golden.py" pack-encoder --repo "$hf_repo" \
-      --files config.json model.safetensors.index.json "${hf_files[@]}" --hf-root "$archive" \
+      --files config.json "${hf_files[@]}" --hf-root "$archive" \
       --run "$run_dir" --settings "$run_dir/settings.json" --inputs-dir "$inputs" \
       --inputs-repo-dir "$inputs_repo_dir" --out-dir "$golden_dir" \
       --image "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b" \

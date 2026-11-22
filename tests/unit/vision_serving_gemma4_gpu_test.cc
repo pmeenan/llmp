@@ -323,7 +323,7 @@ class VisionServingGpuGemma4 : public ::testing::TestWithParam<std::string> {
     cfg::ModelEntry llm;
     llm.name = tower_->name;
     llm.artifact = *gemma;
-    llm.encoder = *vision;
+    llm.encoders = {*vision};
     // A diagnostic chunk (RingW: a chunk past a window ring's slack attends
     // in sub-segments, each image's span whole in one).
     if (const char* chunk =
@@ -2430,7 +2430,7 @@ TEST(VisionServingGpuGemma4Drafter, AVisionModelWithItsAssistantIsRefused) {
   cfg::ModelEntry llm;
   llm.name = "gemma26v";
   llm.artifact = *gemma;
-  llm.encoder = *vision;
+  llm.encoders = {*vision};
   llm.drafter = *assistant;
   cfg::NodeConfig config;
   config.models = {llm};

@@ -333,8 +333,12 @@ struct Conversation {
     // One entry a span (an image, or one 30 s window of a clip), in order.
     std::vector<std::uint32_t> rows;
     // The encoder's modality: audio parts (slice P4) or image parts are
-    // its media; the other kind is refused.
+    // its media; the other kind is refused, unless `mixed`.
     bool audio = false;
+    // Both kinds (AUDIO-3: a model with an image encoder and an audio
+    // one): audio parts and image (and video) parts, each in its own wrap
+    // (part_wraps).
+    bool mixed = false;
     // The spans each media part takes, in order (a clip's windows); empty:
     // one a part.
     // NOLINTNEXTLINE(readability-redundant-member-init)
@@ -349,6 +353,15 @@ struct Conversation {
     // ordinary text, one entry a span; empty: none.
     // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<std::string> span_text = {};
+    // Each media part's own wrap, one entry a part, in order; empty: every
+    // part's is begin, end and wrap_clip.
+    struct Wrap {
+      std::string begin;
+      std::string end;
+      bool wrap_clip = false;
+    };
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::vector<Wrap> part_wraps = {};
   };
   const MediaRender* media = nullptr;
 };
@@ -366,13 +379,13 @@ inline constexpr std::string_view kMediaMarker = "<__media__>";
 // Images and unrepresentable content ordering fail before template rendering.
 // Projection is linear in the conversation's messages, parts and calls.
 bool HasStructuredContent(const Conversation& conversation);
-// With `media`, an image part (or with `audio` an audio part instead)
-// projects to kMediaMarker in its message's text (a multimodal model's
-// rendering); the other kind, and every media part without `media`, is
-// refused.
+// With `media`, an image part (or with `audio` an audio part instead, or
+// with `mixed` both) projects to kMediaMarker in its message's text (a
+// multimodal model's rendering); the other kind, and every media part
+// without `media`, is refused.
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
                                                   bool supports_tools = true, bool media = false,
-                                                  bool audio = false);
+                                                  bool audio = false, bool mixed = false);
 // At most what ProjectContent's copy of a conversation and its working
 // tables (parsed tool arguments, association indexes) hold: what a caller
 // funds before projecting, and the bound max_projection_bytes checks.

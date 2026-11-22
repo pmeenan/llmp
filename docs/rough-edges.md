@@ -28,6 +28,20 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-092: A stage lease over an inactive model's weights failed as "no lease: image stage failed"  (2026-11-21, status: fixed, slice AUDIO-3)
+
+Spark `spark-b`, `spark-native`. `MediaMixedGpu` called `VisionLlm::Encode` on a model
+`Server::Start` had set up but no swap had activated, so its weight files were closed
+(`PagedNode::SetActive`, engine/paged_node.h). Every page-in read of the encoder's 193
+extents moved nothing (`closed_file_reads`), the request's task ended `kFailed` with no
+`WorkError`, and `BeginRequest` said only "image stage: no lease: image stage failed": the
+cause showed only in the server's teardown counters, so it read as a GPU fault or a bad
+artifact extent. Fix: `BeginRequest` now appends "(N weight reads found their file closed:
+the model is not active)" when the closed-file count grew (`WeightFilesTest.
+ALeaseOverAnInactiveModelsWeightsSaysItsFilesAreClosed`); a harness that calls a model's
+`Encode` or branches directly activates it first (`server_->Activate(model, parts)`), as
+the request path's swap does.
+
 ## RE-091: Two `mise run test` jobs on one tree race in CMake's configure  (2026-11-21, status: worked-around, slice Q35PF)
 
 - **Where:** spark-b, `spark-job --shared` (`-LE 'models|timing'`) beside `mise run test:models`

@@ -43,6 +43,11 @@ bool VideoQualified(std::uint32_t llm_width) {
 }
 
 constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
+// A typed candidate's half (its encoder's index) in bits 59..61: below bit
+// 62, which a pipeline's own typed candidates take (engine_pipeline.cc).
+constexpr unsigned kHalfShift = 59U;
+constexpr std::uint64_t kHalfMask = std::uint64_t{7} << kHalfShift;
+constexpr std::size_t kMaxEncoderHalves = 8;
 
 // image.input's text parameter (UTF-8 bytes, a spec string being a name).
 std::expected<std::string, std::string> Text(const spec::ComponentRef& c, std::string_view name) {
@@ -354,32 +359,90 @@ std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contra
 
 VisionLlm::VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry,
                      const ModelSettings& settings, const config::RuntimeRoles& roles, int index,
-                     LlmBuild build, StartupReaderLoan reader, VisionEncoderBuild encoder,
-                     std::shared_ptr<VisionLayout> layout)
+                     LlmBuild build, StartupReaderLoan reader,
+                     std::vector<VisionEncoderBuild> encoders, std::shared_ptr<VisionLayout> layout)
     : Llm(node, entry, settings, roles, index, std::move(build), std::move(reader)),
       node_(node),
       index_(index),
       reduced_decode_(settings.image_reduced_decode.value),
-      build_(std::move(encoder)),
-      layout_ptr_(std::move(layout)) {}
+      layout_ptr_(std::move(layout)) {
+  halves_.reserve(encoders.size());
+  for (auto& encoder : encoders) {
+    halves_.emplace_back();
+    halves_.back().build = std::move(encoder);
+  }
+}
 
 VisionLlm::~VisionLlm() = default;
 
+const VisionContract& VisionLlm::vision() const {
+  static const VisionContract kNone{};
+  return halves_.empty() ? kNone : halves_.front().contract;
+}
+const VisionContract* VisionLlm::image() const {
+  for (const auto& half : halves_)
+    if (half.typed && !half.contract.audio) return &half.contract;
+  return nullptr;
+}
+const VisionContract* VisionLlm::audio() const {
+  for (const auto& half : halves_)
+    if (half.typed && half.contract.audio) return &half.contract;
+  return nullptr;
+}
+const VisionContract& VisionLlm::contract(std::uint32_t encoder) const {
+  static const VisionContract kNone{};
+  return encoder < halves_.size() ? halves_[encoder].contract : kNone;
+}
+void VisionLlm::SetVideoQualifiedForGate(bool qualified) {
+  for (auto& half : halves_)
+    if (!half.contract.audio) half.contract.video.qualified = qualified;
+}
+
 Status VisionLlm::Setup() {
-  if (!build_ || !layout_ptr_) return Error(std::format("model {}: no encoder build", name()));
-  if (typed_) return Error(std::format("model {}: its encoder is set up already", name()));
-  // The encoder first: its first geometry's output is its rows an image,
-  // which the LLM's media chunk holds (the build reads media_rows_).
-  auto parts = build_();
-  if (!parts) return Error(std::format("model {}'s encoder: {}", name(), parts.error()));
-  auto& typed = parts->typed;
-  if (!typed.batch_layout || !typed.batch_request || !typed.batch_geometry)
-    return Error(std::format("model {}'s encoder has no batch geometry", name()));
-  for (const auto& source : typed.weights)
-    if (!source.weights)
-      return Error(std::format("model {}'s encoder weights are missing", name()));
-  layout_ptr_->media_rows = parts->contract.rows;
-  layout_ptr_->windowed_spans = parts->contract.spans == VisionSpans::kWindowed;
+  if (halves_.empty() || !layout_ptr_)
+    return Error(std::format("model {}: no encoder build", name()));
+  if (halves_.size() > kMaxEncoderHalves)
+    return Error(std::format("model {}: {} encoders, at most {}", name(), halves_.size(),
+                             kMaxEncoderHalves));
+  if (set_up()) return Error(std::format("model {}: its encoder is set up already", name()));
+  // The encoders first: each one's first geometry's output is its rows an
+  // image (or window), the most of which the LLM's media chunk holds (the
+  // build reads media_rows).
+  std::vector<VisionEncoderParts> built;
+  built.reserve(halves_.size());
+  for (auto& half : halves_) {
+    if (!half.build) return Error(std::format("model {}: no encoder build", name()));
+    auto parts = half.build();
+    if (!parts) return Error(std::format("model {}'s encoder: {}", name(), parts.error()));
+    auto& typed = parts->typed;
+    if (!typed.batch_layout || !typed.batch_request || !typed.batch_geometry)
+      return Error(std::format("model {}'s encoder has no batch geometry", name()));
+    for (const auto& source : typed.weights)
+      if (!source.weights)
+        return Error(std::format("model {}'s encoder weights are missing", name()));
+    built.push_back(std::move(*parts));
+  }
+  // Each media kind has at most one encoder (a part names its kind, not an
+  // encoder), and their rows' spans must agree where they are
+  // bidirectional: the LLM's layers take one rule for all of them
+  // (windowed_spans).
+  std::uint32_t most_rows = 0;
+  bool windowed = false, all = false;
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    const auto& contract = built[i].contract;
+    for (std::size_t j = 0; j < i; ++j)
+      if (built[j].contract.audio == contract.audio)
+        return Error(std::format("model {}: two encoders take {}", name(),
+                                 contract.audio ? "audio" : "images"));
+    most_rows = std::max(most_rows, contract.rows);
+    windowed = windowed || contract.spans == VisionSpans::kWindowed;
+    all = all || contract.spans == VisionSpans::kAll;
+  }
+  if (windowed && all)
+    return Error(std::format(
+        "model {}: its encoders' rows attend on different layers (windowed and all)", name()));
+  layout_ptr_->media_rows = most_rows;
+  layout_ptr_->windowed_spans = windowed;
   if (auto set = Llm::Setup(); !set) return set;
   // A media prompt runs on a target without drafters (its drafters read the
   // placeholder tokens): a vision LLM with one is refused rather than
@@ -395,54 +458,66 @@ Status VisionLlm::Setup() {
     return Error(std::format(
         "model {}: its target reads its history by token ID, which an image's rows do not have",
         name()));
-  // Its rows are the LLM's injected rows: one an embedding row wide.
+  // Their rows are the LLM's injected rows: each one an embedding row wide.
   const std::uint64_t row = runner().embeds_row_bytes();
-  if (row == 0 || row != std::uint64_t{parts->contract.width} * sizeof(float))
-    return Error(std::format(
-        "model {}: its encoder's rows are {} values wide, its injected rows {} bytes (0: the LLM "
-        "was not set up for injected rows)",
-        name(), parts->contract.width, row));
-  if (auto refused = MediaChunkRefusal(parts->contract.spans, media_rows(), parts->contract.rows))
-    return Error(std::format("model {}: {}", name(), *refused));
-  contract_ = std::move(parts->contract);
-  contract_.reduced_decode = reduced_decode_;
-  layout_ = std::move(typed.batch_layout);
-  request_ = std::move(typed.batch_request);
-  geometry_ = std::move(typed.batch_geometry);
-  auto owner = engine::StagedExecution::Create(node_, index_);
-  if (!owner) return Error(owner.error());
-  typed_ = std::move(*owner);
-  typed_->SetPlanReportSink(plan_report_sink_);
-  typed.log = log_;
-  if (auto set = typed_->Setup(static_cast<engine::StagedExecutionParts&&>(typed)); !set)
-    return Error(std::format("model {}'s encoder: {}", name(), set.error()));
+  for (const auto& parts : built) {
+    if (row == 0 || row != std::uint64_t{parts.contract.width} * sizeof(float))
+      return Error(std::format(
+          "model {}: its encoder's rows are {} values wide, its injected rows {} bytes (0: the "
+          "LLM was not set up for injected rows)",
+          name(), parts.contract.width, row));
+    if (auto refused = MediaChunkRefusal(parts.contract.spans, media_rows(), parts.contract.rows))
+      return Error(std::format("model {}: {}", name(), *refused));
+  }
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    auto& half = halves_[i];
+    auto& typed = built[i].typed;
+    half.contract = std::move(built[i].contract);
+    half.contract.reduced_decode = reduced_decode_;
+    half.layout = std::move(typed.batch_layout);
+    half.request = std::move(typed.batch_request);
+    half.geometry = std::move(typed.batch_geometry);
+    auto owner = engine::StagedExecution::Create(node_, index_);
+    if (!owner) return Error(owner.error());
+    half.typed = std::move(*owner);
+    half.typed->SetPlanReportSink(plan_report_sink_);
+    typed.log = log_;
+    if (auto set = half.typed->Setup(static_cast<engine::StagedExecutionParts&&>(typed)); !set)
+      return Error(std::format("model {}'s encoder: {}", name(), set.error()));
+  }
   return {};
 }
 
 Status VisionLlm::Register() {
-  if (!typed_) return Error("a vision LLM before its setup");
+  if (!set_up()) return Error("a vision LLM before its setup");
   if (auto r = Llm::Register(); !r) return r;
-  return typed_->Register();
+  for (auto& half : halves_)
+    if (auto r = half.typed->Register(); !r) return r;
+  return {};
 }
 
 Status VisionLlm::Bind() {
-  if (!typed_) return Error("a vision LLM before its setup");
+  if (!set_up()) return Error("a vision LLM before its setup");
   if (auto r = Llm::Bind(); !r) return r;
-  if (auto r = typed_->Bind(); !r) return r;
-  return RefreshTypedClosure();
+  for (auto& half : halves_) {
+    if (auto r = half.typed->Bind(); !r) return r;
+    if (auto r = RefreshTypedClosure(half); !r) return r;
+  }
+  return {};
 }
 
 void VisionLlm::set_log(std::function<void(std::string_view)> log) {
   log_ = log;
-  if (typed_) typed_->SetLog(log_);
+  for (auto& half : halves_)
+    if (half.typed) half.typed->SetLog(log_);
   Llm::set_log(std::move(log));
 }
 
-// The typed half's extents, each with its own bytes (so a union with the
-// LLM's closure counts an extent both hold once).
-Status VisionLlm::RefreshTypedClosure() {
+// A typed half's extents, each with its own bytes (so a union with the
+// LLM's closure counts an extent both hold once); then every half's merged.
+Status VisionLlm::RefreshTypedClosure(Half& half) {
   const auto refresh = [&]() -> Status {
-    const auto& closure = typed_->everything();
+    const auto& closure = half.typed->everything();
     std::vector<TypedExtent> extents;
     extents.reserve(closure.extents.size());
     for (const auto& [extent, generation] : closure.extents) {
@@ -452,7 +527,18 @@ Status VisionLlm::RefreshTypedClosure() {
       extents.push_back(
           {.extent = extent, .generation = generation, .bytes = std::move(own->bytes_by_domain)});
     }
-    typed_extents_ = std::move(extents);
+    half.extents = std::move(extents);
+    if (halves_.size() == 1) {
+      typed_extents_ = half.extents;
+    } else {
+      std::vector<TypedExtent> merged;
+      for (const auto& each : halves_)
+        merged.insert(merged.end(), each.extents.begin(), each.extents.end());
+      std::ranges::stable_sort(merged, {}, &TypedExtent::extent);
+      const auto [first, last] = std::ranges::unique(merged, {}, &TypedExtent::extent);
+      merged.erase(first, last);
+      typed_extents_ = std::move(merged);
+    }
     merged_stale_ = true;
     return {};
   };
@@ -463,7 +549,7 @@ Status VisionLlm::RefreshTypedClosure() {
 const catalog::Closure& VisionLlm::everything() const {
   const auto& llm = Llm::everything();
   // Made again only when the LLM's closure changed (its state grew or
-  // shrank) or the encoder's did: a reference a caller holds stays valid
+  // shrank) or an encoder's did: a reference a caller holds stays valid
   // across calls between those changes.
   if (!merged_stale_ && merged_from_ == llm.extents) return everything_;
   catalog::Closure out;
@@ -491,26 +577,42 @@ const catalog::Closure& VisionLlm::everything() const {
 }
 
 std::uint64_t VisionLlm::activations_needed() const {
-  return std::max(Llm::activations_needed(), typed_ ? typed_->activations_needed() : 0);
+  std::uint64_t most = Llm::activations_needed();
+  for (const auto& half : halves_)
+    if (half.typed) most = std::max(most, half.typed->activations_needed());
+  return most;
 }
 std::uint64_t VisionLlm::pool_needed() const {
-  return std::max(Llm::pool_needed(), typed_ ? typed_->pool_needed() : 0);
+  std::uint64_t most = Llm::pool_needed();
+  for (const auto& half : halves_)
+    if (half.typed) most = std::max(most, half.typed->pool_needed());
+  return most;
 }
 // Each half stages through its own pinned buffers and holds its own plans
-// and construction metadata: both at once.
+// and construction metadata: all at once.
 std::uint64_t VisionLlm::host_input_bytes() const {
-  return Llm::host_input_bytes() + (typed_ ? typed_->host_input_bytes() : 0);
+  std::uint64_t total = Llm::host_input_bytes();
+  for (const auto& half : halves_)
+    if (half.typed) total += half.typed->host_input_bytes();
+  return total;
 }
 std::uint64_t VisionLlm::plan_floor_bytes() const {
-  return Llm::plan_floor_bytes() + (typed_ ? typed_->plan_floor_bytes() : 0);
+  std::uint64_t total = Llm::plan_floor_bytes();
+  for (const auto& half : halves_)
+    if (half.typed) total += half.typed->plan_floor_bytes();
+  return total;
 }
 std::uint64_t VisionLlm::startup_host_bytes() const {
-  return Llm::startup_host_bytes() + (typed_ ? typed_->startup_host_bytes() : 0);
+  std::uint64_t total = Llm::startup_host_bytes();
+  for (const auto& half : halves_)
+    if (half.typed) total += half.typed->startup_host_bytes();
+  return total;
 }
 std::string VisionLlm::plan_report() const {
   std::string out = Llm::plan_report();
-  if (typed_) {
-    const auto typed = typed_->plan_report();
+  for (const auto& half : halves_) {
+    if (!half.typed) continue;
+    const auto typed = half.typed->plan_report();
     if (!out.empty() && !typed.empty()) out += "; ";
     out += typed;
   }
@@ -518,14 +620,19 @@ std::string VisionLlm::plan_report() const {
 }
 void VisionLlm::set_plan_report_sink(kernels::PlanRecordSink sink) {
   plan_report_sink_ = sink;
-  if (typed_) typed_->SetPlanReportSink(plan_report_sink_);
+  for (auto& half : halves_)
+    if (half.typed) half.typed->SetPlanReportSink(plan_report_sink_);
   Llm::set_plan_report_sink(std::move(sink));
 }
 void VisionLlm::ReportPlans(const kernels::PlanRecordSink& sink) const {
   Llm::ReportPlans(sink);
-  if (typed_) typed_->ReportPlans(sink);
+  for (const auto& half : halves_)
+    if (half.typed) half.typed->ReportPlans(sink);
 }
 
+// A typed candidate's ID: its half's handle with kTypedCandidate set and
+// the half's index in the bits below it (0 for a model's first encoder: a
+// single encoder's IDs are as they were).
 void VisionLlm::ReclaimCandidates(std::uint32_t owner, bool running,
                                   std::vector<memory::ReclaimCandidate>& out) {
   const auto first = out.size();
@@ -535,52 +642,66 @@ void VisionLlm::ReclaimCandidates(std::uint32_t owner, bool running,
   for (std::size_t i = first; i < out.size(); ++i)
     if ((out[i].id & kTypedCandidate) == 0) out[kept++] = out[i];
   out.resize(kept);
-  if (typed_) {
+  for (std::size_t h = 0; h < halves_.size(); ++h) {
+    if (!halves_[h].typed) continue;
     std::vector<memory::ReclaimCandidate> typed;
-    typed_->ReclaimCandidates(owner, running, typed);
+    halves_[h].typed->ReclaimCandidates(owner, running, typed);
     for (auto& candidate : typed) {
-      if ((candidate.id & kTypedCandidate) != 0) continue;
-      candidate.id |= kTypedCandidate;
+      if ((candidate.id & (kTypedCandidate | kHalfMask)) != 0) continue;
+      candidate.id |= kTypedCandidate | (std::uint64_t{h} << kHalfShift);
       out.push_back(candidate);
     }
   }
 }
 
 std::uint64_t VisionLlm::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
-  if ((id & kTypedCandidate) != 0) return typed_ ? typed_->Reclaim(kind, id & ~kTypedCandidate) : 0;
+  if ((id & kTypedCandidate) != 0) {
+    const auto h = static_cast<std::size_t>((id & kHalfMask) >> kHalfShift);
+    if (h >= halves_.size() || !halves_[h].typed) return 0;
+    return halves_[h].typed->Reclaim(kind, id & ~(kTypedCandidate | kHalfMask));
+  }
   return Llm::Reclaim(kind, id);
 }
 
 std::vector<catalog::ExtentId> VisionLlm::weights() const {
   auto out = Llm::weights();
-  if (typed_) {
-    const auto typed = typed_->weights();
-    out.insert(out.end(), typed.begin(), typed.end());
-  }
+  const auto typed = encoder_weights();
+  out.insert(out.end(), typed.begin(), typed.end());
   std::ranges::sort(out);
   out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
 }
 std::uint64_t VisionLlm::weight_read_bytes() const {
-  return Llm::weight_read_bytes() + (typed_ ? typed_->weight_read_bytes() : 0);
+  std::uint64_t total = Llm::weight_read_bytes();
+  for (const auto& half : halves_)
+    if (half.typed) total += half.typed->weight_read_bytes();
+  return total;
 }
 Status VisionLlm::AfterLoad() {
   if (auto r = Llm::AfterLoad(); !r) return r;
-  return typed_ ? typed_->AfterLoad() : Status{};
+  for (auto& half : halves_)
+    if (half.typed)
+      if (auto r = half.typed->AfterLoad(); !r) return r;
+  return {};
 }
 Status VisionLlm::CheckPlaces() {
   if (auto r = Llm::CheckPlaces(); !r) return r;
-  return typed_ ? typed_->CheckPlaces() : Error("a vision LLM before its setup");
+  if (!set_up()) return Error("a vision LLM before its setup");
+  for (auto& half : halves_)
+    if (auto r = half.typed->CheckPlaces(); !r) return r;
+  return {};
 }
 void VisionLlm::DropPlans() {
   Llm::DropPlans();
-  if (typed_) typed_->DropPlans();
+  for (auto& half : halves_)
+    if (half.typed) half.typed->DropPlans();
 }
-// After the stream's fence (which both halves acknowledged as roots of it):
-// the LLM recovered as an LLM is, the encoder's plans dropped.
+// After the stream's fence (which every half acknowledged as a root of it):
+// the LLM recovered as an LLM is, the encoders' plans dropped.
 Status VisionLlm::RecoverInPlace() {
   if (auto r = Llm::RecoverInPlace(); !r) return r;
-  if (typed_) typed_->DropPlans();
+  for (auto& half : halves_)
+    if (half.typed) half.typed->DropPlans();
   return {};
 }
 VisionLlm::MediaTimes VisionLlm::media_times() const {
@@ -589,13 +710,33 @@ VisionLlm::MediaTimes VisionLlm::media_times() const {
 VisionLlm::MediaTimes VisionLlm::last_media_times() const {
   return {.decode_ns = last_decode_ns_, .resize_ns = last_resize_ns_, .tower_ns = last_tower_ns_};
 }
+std::string VisionLlm::HalfExtra(const Half& half) const {
+  return std::format(
+      R"({{"images":{},"invocations":{},"under_cohort_lease":{},"geometry_refused":{},"rows_per_image":{},"decode_ns":{},"resize_ns":{},"tower_ns":{},"typed":{}}})",
+      half.images, half.batches, half.under_lease, half.geometries_retired, half.contract.rows,
+      decode_ns_.load(), resize_ns_.load(), tower_ns_.load(),
+      half.typed ? half.typed->extra() : std::string("{}"));
+}
 std::string VisionLlm::extra() const {
   auto llm = Llm::extra();
-  // The LLM's object with the encoder's counts beside it.
-  const auto typed = std::format(
-      R"("vision":{{"images":{},"invocations":{},"under_cohort_lease":{},"geometry_refused":{},"rows_per_image":{},"decode_ns":{},"resize_ns":{},"tower_ns":{},"typed":{}}})",
-      images_, batches_, under_lease_, geometries_retired_, contract_.rows, decode_ns_.load(),
-      resize_ns_.load(), tower_ns_.load(), typed_ ? typed_->extra() : std::string("{}"));
+  // The LLM's object with the encoders' counts beside it: the first
+  // encoder's as "vision", and with several each one's in "encoders"
+  // (their host times are the model's).
+  // "vision": the image encoder's counts (else the first encoder's).
+  const Half* shown = halves_.empty() ? nullptr : &halves_.front();
+  for (const auto& half : halves_)
+    if (!half.contract.audio) {
+      shown = &half;
+      break;
+    }
+  std::string typed =
+      std::format(R"("vision":{})", shown == nullptr ? std::string("{}") : HalfExtra(*shown));
+  if (halves_.size() > 1) {
+    typed += R"(,"encoders":[)";
+    for (std::size_t h = 0; h < halves_.size(); ++h)
+      typed += (h != 0 ? "," : "") + HalfExtra(halves_[h]);
+    typed += "]";
+  }
   if (llm.size() >= 2 && llm.back() == '}')
     return llm.substr(0, llm.size() - 1) + (llm.size() > 2 ? "," : "") + typed + "}";
   return "{" + typed + "}";
@@ -604,14 +745,17 @@ std::string VisionLlm::extra() const {
 std::expected<VisionImage, std::string> VisionLlm::Fit(
     std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds, std::uint64_t most,
     const std::function<bool()>* cancelled) const {
-  if (contract_.rows == 0) return Error("a vision LLM before its setup");
+  if (!set_up()) return Error("a vision LLM before its setup");
+  const VisionContract* taken = image();
+  if (taken == nullptr) return Error("this model takes no images");
+  const VisionContract& own = *taken;
   // The source's size from its header, as shown (its EXIF orientation
   // applied; a reduced decode's pixels are smaller; its fit and rows are
   // the upright source's).
   auto plan = chat::InspectImage(bytes, bounds.max_bytes, bounds.max_pixels);
   if (!plan) return Error(plan.error());
-  const auto spec = chat::WithMostPixels(contract_.input, most);
-  auto options = DecodeOptionsOf(contract_, plan->width, plan->height, most);
+  const auto spec = chat::WithMostPixels(own.input, most);
+  auto options = DecodeOptionsOf(own, plan->width, plan->height, most);
   options.cancelled = cancelled;
   const auto decode_start = std::chrono::steady_clock::now();
   auto decoded = chat::DecodeImage(bytes, bounds, options);
@@ -621,7 +765,7 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   if (!fitted) return Error(fitted.error());
   auto rows = RowsOf(plan->width, plan->height, most);
   if (!rows) return Error(rows.error());
-  auto grid = EncoderGridOf(contract_, plan->width, plan->height, most);
+  auto grid = EncoderGridOf(own, plan->width, plan->height, most);
   if (!grid) return Error(grid.error());
   auto image = chat::FitImage(*decoded, spec, plan->width, plan->height);
   if (!image) return Error(image.error());
@@ -636,24 +780,27 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
   if (pixels > UINT32_MAX || planes.size() != pixels * 3)
     return Error("a fitted image differs from the encoder's input");
-  return VisionImage{
-      .planes = std::move(planes),
-      .pixels = static_cast<std::uint32_t>(pixels),
-      .width = fitted->width,
-      .height = fitted->height,
-      .rows = *rows,
-      .grid_w = grid->width,
-      .grid_h = grid->height,
-      .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone, *fitted)};
+  return VisionImage{.planes = std::move(planes),
+                     .pixels = static_cast<std::uint32_t>(pixels),
+                     .width = fitted->width,
+                     .height = fitted->height,
+                     .rows = *rows,
+                     .grid_w = grid->width,
+                     .grid_h = grid->height,
+                     .digest = MediaDigest(own, bytes, own.spans != VisionSpans::kNone, *fitted),
+                     .encoder = HalfOf(own)};
 }
 
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
     std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
     std::uint32_t stated_width, std::uint32_t stated_height, const chat::VideoSampling& sampling,
     const std::function<bool()>* cancelled) const {
-  if (contract_.rows == 0) return Error("a vision LLM before its setup");
-  if (contract_.video.frames == 0) return Error("this model takes no video");
-  auto grid = FrameGridOf(contract_, sampling.frame.width, sampling.frame.height);
+  if (!set_up()) return Error("a vision LLM before its setup");
+  const VisionContract* taken = image();
+  if (taken == nullptr) return Error("this model takes no images");
+  const VisionContract& own = *taken;
+  if (own.video.frames == 0) return Error("this model takes no video");
+  auto grid = FrameGridOf(own, sampling.frame.width, sampling.frame.height);
   if (!grid) return Error(grid.error());
   if (grid->width * grid->height != sampling.rows)
     return Error("a frame's encoder rows differ from its sampling's");
@@ -666,23 +813,24 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
   const std::function<std::expected<void, std::string>(std::size_t, chat::RgbImage&&)> sink =
       [&](std::size_t i, chat::RgbImage&& frame) -> std::expected<void, std::string> {
     const auto start = std::chrono::steady_clock::now();
-    auto resized = chat::ResizeImage(frame, sampling.frame.width, sampling.frame.height,
-                                     contract_.input.filter);
+    auto resized =
+        chat::ResizeImage(frame, sampling.frame.width, sampling.frame.height, own.input.filter);
     if (!resized) return std::unexpected(resized.error());
     frame = {};
     auto planes = chat::PlanarUnit(*resized);
     if (planes.size() != pixels * 3)
       return std::unexpected("a fitted frame differs from the encoder's input");
-    out.push_back(VisionImage{
-        .planes = std::move(planes),
-        .pixels = static_cast<std::uint32_t>(pixels),
-        .width = sampling.frame.width,
-        .height = sampling.frame.height,
-        .rows = sampling.rows,
-        .grid_w = grid->width,
-        .grid_h = grid->height,
-        .digest = VideoFrameDigest(contract_, content, contract_.spans != VisionSpans::kNone,
-                                   sampling.indices[i], sampling.frame)});
+    out.push_back(
+        VisionImage{.planes = std::move(planes),
+                    .pixels = static_cast<std::uint32_t>(pixels),
+                    .width = sampling.frame.width,
+                    .height = sampling.frame.height,
+                    .rows = sampling.rows,
+                    .grid_w = grid->width,
+                    .grid_h = grid->height,
+                    .digest = VideoFrameDigest(own, content, own.spans != VisionSpans::kNone,
+                                               sampling.indices[i], sampling.frame),
+                    .encoder = HalfOf(own)});
     resize_ns += Nanoseconds(std::chrono::steady_clock::now() - start);
     return {};
   };
@@ -705,7 +853,10 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
     std::span<const std::uint8_t> bytes, const AudioPlan& planned,
     const std::function<bool()>* cancelled) const {
-  if (contract_.rows == 0) return Error("a vision LLM before its setup");
+  if (!set_up()) return Error("a vision LLM before its setup");
+  const VisionContract* taken = audio();
+  if (taken == nullptr) return Error("this model takes no audio");
+  const VisionContract& own = *taken;
   // `planned` is the plan of these very bytes: the caller pairs the k-th
   // audio item with the k-th plan (ChatPrompt::audio_plans). A plan of
   // another clip is caught by the sample count below and by each window's
@@ -714,7 +865,7 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
   // No more samples than the plan counted (a plan of other bytes stops here).
   auto decoded = chat::DecodeAudio(bytes, plan.header.frames, cancelled);
   if (!decoded) return Error(decoded.error());
-  const auto& mel = contract_.audio_input.mel;
+  const auto& mel = own.audio_input.mel;
   if (cancelled != nullptr && (*cancelled)()) return Error("cancelled");
   auto samples = chat::Resample(decoded->mono, decoded->header.rate, mel.rate);
   if (!samples) return Error(samples.error());
@@ -736,7 +887,8 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
                               .width = mel.bins,
                               .height = span.frames,
                               .rows = span.rows,
-                              .digest = span.digest});
+                              .digest = span.digest,
+                              .encoder = HalfOf(own)});
   }
   return out;
 }
@@ -744,8 +896,16 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
 std::expected<std::uint32_t, std::string> VisionLlm::RowsOf(std::uint32_t width,
                                                             std::uint32_t height,
                                                             std::uint64_t most) const {
-  if (contract_.rows == 0) return Error("a vision LLM before its setup");
-  return EncoderRowsOf(contract_, width, height, most);
+  if (!set_up()) return Error("a vision LLM before its setup");
+  const VisionContract* taken = image();
+  if (taken == nullptr) return Error("this model takes no images");
+  return EncoderRowsOf(*taken, width, height, most);
+}
+
+std::uint32_t VisionLlm::HalfOf(const VisionContract& contract) const {
+  for (std::size_t h = 0; h < halves_.size(); ++h)
+    if (&halves_[h].contract == &contract) return static_cast<std::uint32_t>(h);
+  return 0;
 }
 
 // One image an invocation: the encoder's geometry stays its first one (one
@@ -757,51 +917,64 @@ std::expected<std::uint32_t, std::string> VisionLlm::RowsOf(std::uint32_t width,
 std::size_t VisionLlm::encode_capacity() const { return 1; }
 
 std::vector<catalog::ExtentId> VisionLlm::encoder_weights() const {
-  return typed_ ? typed_->weights() : std::vector<catalog::ExtentId>{};
+  std::vector<catalog::ExtentId> out;
+  for (const auto& half : halves_) {
+    if (!half.typed) continue;
+    const auto weights = half.typed->weights();
+    out.insert(out.end(), weights.begin(), weights.end());
+  }
+  if (halves_.size() > 1) {
+    std::ranges::sort(out);
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+  }
+  return out;
 }
 
-// The room relief frees for the encoder's retry: when the last install was
+// The room relief frees for an encoder's retry: when the last install was
 // refused for room, what that geometry fell short (its growth above the
 // node-wide high-water workspace, or its acquisition's missing bytes,
 // beyond the free budget: StagedExecution::refused_geometry_bytes), so
-// nothing is spilled past it; otherwise its weights and its installed
-// geometry's activations.
+// nothing is spilled past it; otherwise the encoders' weights and their
+// installed geometries' activations.
 std::uint64_t VisionLlm::encoder_bytes() const {
-  if (!typed_) return 0;
+  if (!set_up()) return 0;
   if (capacity_refused_ && refused_geometry_bytes_ != 0) return refused_geometry_bytes_;
-  return typed_->weight_read_bytes() + typed_->activations_needed();
+  std::uint64_t total = 0;
+  for (const auto& half : halves_)
+    total += half.typed->weight_read_bytes() + half.typed->activations_needed();
+  return total;
 }
 
 // The image's typed request: the installed graphs when its layout is
 // theirs (only the request replaced), new graphs otherwise (only without a
 // lease on the stream). At a completed boundary of the typed executor.
-Status VisionLlm::InstallBatch(std::span<const PipelineOwner> owners) {
+Status VisionLlm::InstallBatch(Half& half, std::span<const PipelineOwner> owners) {
   const bool leased = node_.InRequest(paged().stream());
-  const auto layout = layout_(owners);
-  if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
-    auto request = request_(owners, results_);
+  const auto layout = half.layout(owners);
+  if (const auto installed = half.typed->request_layout(); installed && *installed == layout) {
+    auto request = half.request(owners, half.results);
     if (!request) return Error(request.error());
-    return typed_->ReplaceRequest(std::move(*request), leased);
+    return half.typed->ReplaceRequest(std::move(*request), leased);
   }
   if (leased) {
     geometry_refused_ = true;
-    ++geometries_retired_;
+    ++half.geometries_retired;
     return Error(
         "the image's encoder geometry differs from the installed one under a cohort's "
         "lease");
   }
-  auto geometry = geometry_(owners, results_);
+  auto geometry = half.geometry(owners, half.results);
   if (!geometry) return Error(geometry.error());
-  if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced) {
+  if (auto replaced = half.typed->ReplaceGeometry(std::move(*geometry)); !replaced) {
     // Refused for room: the caller may reclaim that geometry's bytes
     // (encoder_bytes) and encode again, as for a stage refused for room.
-    if (typed_->capacity_refused()) {
+    if (half.typed->capacity_refused()) {
       capacity_refused_ = true;
-      refused_geometry_bytes_ = typed_->refused_geometry_bytes();
+      refused_geometry_bytes_ = half.typed->refused_geometry_bytes();
     }
     return replaced;
   }
-  return RefreshTypedClosure();
+  return RefreshTypedClosure(half);
 }
 
 std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
@@ -809,7 +982,7 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
   capacity_refused_ = false;
   geometry_refused_ = false;
   refused_geometry_bytes_ = 0;
-  if (!typed_) return Error("a vision LLM before its setup");
+  if (!set_up()) return Error("a vision LLM before its setup");
   // Under the LLM's request (a cohort's lease on the stream), the encoder
   // runs beneath it: each stage's lease is its own closure with the LLM's
   // request closure kept (StagedExecution::Run's `keep`), so a peer's state
@@ -826,31 +999,38 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
         image->planes.size() != std::size_t{image->pixels} * image->channels ||
         std::uint64_t{image->width} * image->height != image->pixels)
       return Error("an image to encode is not fitted");
+    if (image->encoder >= halves_.size()) return Error("an image names no encoder of this model");
+    Half& half = halves_[image->encoder];
+    const VisionContract& contract = half.contract;
+    // The kind its fit made it: an audio window's one channel, an image's
+    // or frame's three.
+    if ((image->channels == 1) != contract.audio)
+      return Error("an image to encode is not its encoder's media kind");
     const auto tower_start = std::chrono::steady_clock::now();
     // A dynamic geometry's owner states its own planes' shape (an audio
     // window's every one).
     const std::array owners{PipelineOwner{
         .rows = image->pixels,
         .staged = std::as_bytes(std::span(image->planes)),
-        .shape = contract_.input.align != 0 || contract_.audio
-                     ? std::optional(EncoderInputShape(contract_, image->width, image->height))
+        .shape = contract.input.align != 0 || contract.audio
+                     ? std::optional(EncoderInputShape(contract, image->width, image->height))
                      : std::nullopt}};
-    if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
-    results_->assign(1, {});
+    if (auto installed = InstallBatch(half, owners); !installed) return Error(installed.error());
+    half.results->assign(1, {});
     std::string digest;
-    if (auto ran = typed_->Run(digest, go_on, keep); !ran) {
-      capacity_refused_ = typed_->capacity_refused();
+    if (auto ran = half.typed->Run(digest, go_on, keep); !ran) {
+      capacity_refused_ = half.typed->capacity_refused();
       return Error(ran.error());
     }
-    std::vector<PipelineOutput> outputs = std::move(*results_);
-    results_->clear();
+    std::vector<PipelineOutput> outputs = std::move(*half.results);
+    half.results->clear();
     if (outputs.size() != 1) return Error("the encoder returned another batch");
     auto& output = outputs.front();
     // WHCN [w, h, width, 1] (row t = x + w y, value c at t + rows c) to
     // the prompt's rows, row-major [rows, width].
     const std::uint64_t rows = output.shape.width * output.shape.height;
     const std::uint64_t width = output.shape.channels;
-    if (rows != image->rows || width != contract_.width || output.shape.images != 1 ||
+    if (rows != image->rows || width != contract.width || output.shape.images != 1 ||
         output.values.size() != rows * width)
       return Error(std::format("the encoder's output [{}, {}, {}, {}] is not its contract's",
                                output.shape.width, output.shape.height, output.shape.channels,
@@ -865,7 +1045,9 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     last_tower_ns_ = tower;
     ++batches_;
     ++images_;
-    if (!keep.empty()) ++under_lease_;
+    ++half.batches;
+    ++half.images;
+    if (!keep.empty()) ++half.under_lease;
   }
   return out;
 }

@@ -554,6 +554,16 @@ if(LLMP_CUDA)
                                                        llmp_test_v1_frozen)
   llmp_gpu_gtest(audio_quality_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Gemma 4 E4B with its vision and audio towers as one model (AUDIO-3):
+  # the E4B vision tower's gate, one image and one clip teacher-forced
+  # against transformers, the mixed prompt's exact invariants.
+  add_executable(media_mixed_gpu_test media_mixed_gpu_test.cc)
+  target_include_directories(media_mixed_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(media_mixed_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                     llmp_json llmp_test_golden
+                                                     llmp_test_v1_frozen)
+  llmp_gpu_gtest(media_mixed_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 4 E4B served with its audio tower (P4b): chat input_audio,
   # /v1/audio/transcriptions, audio batched beside text.
   add_executable(audio_serving_gpu_test audio_serving_gpu_test.cc)

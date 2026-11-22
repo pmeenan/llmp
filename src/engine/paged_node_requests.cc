@@ -378,7 +378,15 @@ Status PagedNode::BeginRequest(std::uint32_t stream, const catalog::Closure& clo
     // refusal, nothing leased.
     if (over_budget)
       *over_budget = open->done.error.load() == static_cast<int>(scheduler::WorkError::kOverBudget);
-    return Error(std::format("{}: no lease{}", what, ended ? "" : ": " + ended.error()));
+    // A page-in that read from a closed weight file (its owner inactive,
+    // SetActive) fails without a work error: say so.
+    std::string closed;
+    if (auto stats = Stats(); stats && stats->closed_file_reads > closed_reads_reported_) {
+      closed = std::format(" ({} weight reads found their file closed: the model is not active)",
+                           stats->closed_file_reads - closed_reads_reported_);
+      closed_reads_reported_ = stats->closed_file_reads;
+    }
+    return Error(std::format("{}: no lease{}{}", what, ended ? "" : ": " + ended.error(), closed));
   }
   requests_.emplace(stream, std::move(open));
   open_requests_.store(requests_.size(), std::memory_order_release);

@@ -762,6 +762,51 @@ TEST(StructuredContent, AudioClipsRenderOneSpanAWindow) {
   EXPECT_FALSE(interpreter->Render(c));
 }
 
+// AUDIO-3: a model with an image encoder and an audio one takes both kinds
+// in one turn, in prompt order, each part in its own wrap (part_wraps), a
+// clip's windows its spans; without `mixed` the other kind stays refused.
+TEST(StructuredContent, MixedImagesAndClipsRenderEachInItsOwnWrap) {
+  chat::Conversation c;
+  c.messages.push_back(
+      {.role = chat::Role::kUser,
+       .content = std::vector<chat::MessagePart>{
+           chat::AudioPart{"audio/wav", "data:,never-decoded"},
+           chat::ImagePart{"image/png", "data:,never-decoded"}, chat::TextPart{"t"},
+           chat::AudioPart{"audio/wav", "data:,never-decoded"}}});
+  chat::Conversation::MediaRender media{.begin = "<si>",
+                                        .end = "<ei>",
+                                        .rows = {2, 1, 2, 1},
+                                        .audio = true,
+                                        .mixed = true,
+                                        .spans = {2, 1, 1},
+                                        .span_text = {"", "", "", ""},
+                                        .part_wraps = {{.begin = "<sa>", .end = "<ea>"},
+                                                       {.begin = "<si>", .end = "<ei>"},
+                                                       {.begin = "<sa>", .end = "<ea>"}}};
+  c.media = &media;
+  auto interpreter = chat::ChatTemplate::ForText(
+      "<s>{{ messages[0].content }}<e>",
+      {.bos = std::nullopt, .eos = std::nullopt, .control = {"<s>", "<e>"}});
+  ASSERT_TRUE(interpreter);
+  auto rendered = interpreter->Render(c);
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(rendered->text, "<s><sa><sa><sa><ea><sa><sa><ea><si><si><si><ei>t<sa><sa><ea><e>");
+  EXPECT_EQ(rendered->media, (std::vector<std::size_t>{2, 6, 9, 13}));
+  // A clip's windows in one wrap, its own part's choice.
+  media.part_wraps[0].wrap_clip = true;
+  auto wrapped = interpreter->Render(c);
+  ASSERT_TRUE(wrapped) << wrapped.error().ToString();
+  EXPECT_EQ(wrapped->text, "<s><sa><sa><sa><sa><ea><si><si><si><ei>t<sa><sa><ea><e>");
+  // Wraps that are not one a part are refused.
+  media.part_wraps.pop_back();
+  EXPECT_FALSE(interpreter->Render(c));
+  // Without `mixed`, an audio rendering refuses the image.
+  chat::Conversation::MediaRender audio_only{
+      .begin = "<sa>", .end = "<ea>", .rows = {2, 1, 2, 1}, .audio = true, .spans = {2, 1, 1}};
+  c.media = &audio_only;
+  EXPECT_FALSE(interpreter->Render(c));
+}
+
 TEST(StructuredContent, VisionImagesRenderAsTheirRowsBetweenWrapTokens) {
   chat::Conversation c;
   c.messages.push_back(

@@ -960,13 +960,14 @@ Status EnginePipeline::EncodeMedia(std::span<const PipelineInput> inputs,
     }
     rows[i] = std::move(*encoded);
     for (std::size_t k = 0; k < input.images.size(); ++k)
-      media[i].push_back({.first = input.media_first[k],
-                          .rows = input.images[k]->rows,
-                          .values = rows[i][k],
-                          .digest = input.images[k]->digest,
-                          .bidirectional = vision->vision().spans != VisionSpans::kNone,
-                          .grid_w = input.images[k]->grid_w,
-                          .grid_h = input.images[k]->grid_h});
+      media[i].push_back(
+          {.first = input.media_first[k],
+           .rows = input.images[k]->rows,
+           .values = rows[i][k],
+           .digest = input.images[k]->digest,
+           .bidirectional = vision->contract(input.images[k]->encoder).spans != VisionSpans::kNone,
+           .grid_w = input.images[k]->grid_w,
+           .grid_h = input.images[k]->grid_h});
   }
   // The encoder's geometry may have changed: the pipeline's closures are
   // the union again.
@@ -1673,11 +1674,11 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
   std::vector<chat::ImageShape> shapes;
   if (!request.images.empty()) {
     vision = dynamic_cast<const VisionLlm*>(token());
-    if (vision == nullptr || vision->vision().audio)
+    if (vision == nullptr || vision->image() == nullptr)
       return refused(std::format(
           "model '{}' takes no images (its entry configures no vision encoder)", name()));
-    if (form->media_begin.empty() || vision->vision().begin != form->media_begin ||
-        vision->vision().end != form->media_end)
+    if (form->media_begin.empty() || vision->image()->begin != form->media_begin ||
+        vision->image()->end != form->media_end)
       return refused(std::format(
           "model '{}': its encoder wraps an image in other texts than its record's", name()));
     for (std::size_t i = 0; i < request.images.size(); ++i) {
@@ -1700,7 +1701,7 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
   if (vision == nullptr) return out;
   // What the images hold while the batch runs: each one's fitted pixels and
   // its encoded rows; and while each decodes, its decode's own peak.
-  const auto& contract = vision->vision();
+  const auto& contract = *vision->image();
   std::uint64_t held = 0;
   for (std::size_t i = 0; i < shapes.size(); ++i) {
     auto fitted = chat::FitSizeOf(shapes[i].width, shapes[i].height, contract.input);

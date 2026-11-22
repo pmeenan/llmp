@@ -918,6 +918,33 @@ class Validator {
     }
     found_.entries[leaf.path] = &leaf;
     WorkingModel& model = models_.at(leaf.path[1]);
+    // A model's encoders: one ID, or an array of them (one model taking
+    // several media kinds: an image encoder beside an audio one, AUDIO-3).
+    if (spec->key == "encoder" && leaf.node->is_array()) {
+      const auto& list = *leaf.node->as_array();
+      if (list.empty() || list.size() > kMaxEncoders) {
+        out_.At(leaf, std::format("{} must name 1 to {} encoder IDs", key, kMaxEncoders));
+        return;
+      }
+      std::vector<std::string> ids;
+      for (const auto& item : list) {
+        const auto* text = item.as_string();
+        if (text == nullptr || !IsContentId(text->get())) {
+          out_.At(leaf, std::format("{} must be an ID string or an array of them: 64 lowercase "
+                                    "hexadecimal digits each",
+                                    key));
+          return;
+        }
+        if (std::ranges::contains(ids, text->get())) {
+          out_.At(leaf, std::format("{} names {} twice", key, text->get()));
+          return;
+        }
+        ids.push_back(text->get());
+      }
+      model.set.emplace_back(spec, &leaf);
+      model.entry.encoders = std::move(ids);
+      return;
+    }
     auto value = ModelValue(*spec, key, *leaf.node);
     if (!value) {
       out_.At(leaf, value.error());
@@ -933,7 +960,7 @@ class Validator {
       } else if (spec->key == "drafter") {
         model.entry.drafter = text;
       } else if (spec->key == "encoder") {
-        model.entry.encoder = text;
+        model.entry.encoders = {text};
       } else if (spec->key == "tokenizer") {
         model.entry.tokenizer = fs::path(text);
       } else if (spec->key == "chat_template") {
@@ -1112,14 +1139,14 @@ class Validator {
       if (m.artifact && m.drafter && *m.artifact == *m.drafter) {
         problem("an artifact cannot be its own drafter");
       }
-      for (const std::optional<std::string>* id :
-           {&m.artifact, &m.composition, &m.drafter, &m.encoder}) {
-        if (!id->has_value()) {
-          continue;
-        }
-        const auto [other, inserted] = used.try_emplace(**id, name);
+      std::vector<const std::string*> ids;
+      for (const std::optional<std::string>* id : {&m.artifact, &m.composition, &m.drafter})
+        if (id->has_value()) ids.push_back(&**id);
+      for (const auto& id : m.encoders) ids.push_back(&id);
+      for (const std::string* id : ids) {
+        const auto [other, inserted] = used.try_emplace(*id, name);
         if (!inserted && other->second != name) {
-          problem(std::format("{} is also {}'s; an installed artifact serves one model", **id,
+          problem(std::format("{} is also {}'s; an installed artifact serves one model", *id,
                               KeyText({"models", other->second})));
         }
       }
@@ -1419,7 +1446,8 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .type = ModelKeyType::kId,
      .kinds = kArtifactModels | kCompositionModels,
      .setting = false,
-     .summary = "the vision encoder's artifact (D-129; a decision composition's images, P1c)"},
+     .summary = "the media encoders' artifacts: one ID or an array (D-129: an image or audio "
+                "encoder each; a decision composition's images, P1c)"},
     {.key = "tokenizer",
      .type = ModelKeyType::kPath,
      .setting = false,

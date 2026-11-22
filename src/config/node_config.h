@@ -87,6 +87,8 @@ struct Membership {
 // as many as the configuration names (the library may exceed memory,
 // D-102).
 inline constexpr std::size_t kMaxModelName = 64;
+// The most encoders one model names (its media kinds: images, audio).
+inline constexpr std::size_t kMaxEncoders = 4;
 // A model's conversation state, in tokens: the default, and its least.
 // There is no generic ceiling (D-102): registration checks each
 // checkpoint's own (runtime/model_settings.h); a 32-bit count is the type's.
@@ -186,8 +188,10 @@ struct ModelEntry {
   // mmproj import, the clip mapping's encoder stage; D-129): the model is
   // served as one LLM with a typed encoder stage, taking chat images. With
   // a decision composition (slice P1c): its token stage's encoder, taking
-  // the records' images.
-  std::optional<std::string> encoder;
+  // the records' images. Several (an array in the configuration, at most
+  // kMaxEncoders): one model taking each one's media kind (AUDIO-3: an image
+  // encoder beside an audio one), each kind at most once.
+  std::vector<std::string> encoders;
   // With an artifact whose kept metadata has no tokenizer or chat template
   // (M3's Qwen3.8 import kept config.json only): the checkpoint's
   // tokenizer.json and chat template, absolute paths the runtime reads

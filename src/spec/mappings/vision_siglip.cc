@@ -29,7 +29,13 @@
 //   and up projections, GELU-tanh, the down projection, its post norm and
 //   the residual), a 3x3 average pool scaled by sqrt(width), the
 //   standardization (std_bias, std_scale), an RMS norm without weight and
-//   the projection into the language model's width.
+//   the projection into the language model's width. Gemma 4 E2B's and E4B's
+//   towers (slice AUDIO-3) are the same topology with every block linear
+//   clipped (HF Gemma4ClippableLinear: the mmproj's `<linear>.input_min` ..
+//   `.output_max`, read as the projection's parameters) and without the
+//   standardization (no std_bias/std_scale; vision_config standardize
+//   false); their image rows are causal in the LLM. Their mmproj's audio
+//   tower (`a.`, `mm.a.`) is another component's (audio_conformer.cc).
 //
 // Any other projector type is refused at import. The host's resize (the
 // reference processor's) rides on image.input's parameters.
@@ -63,6 +69,12 @@ constexpr RecipeParam P(std::string_view name, const RecipeValue& value) {
 }
 constexpr RecipeWeight W(std::string_view role, std::string_view tensor) {
   return {.role = role, .tensor = tensor};
+}
+// A parameter that is a source tensor's one value (absent, or infinite on
+// its open side: left out), as the audio tower's clipped linears read theirs
+// (audio_conformer.cc). A lower bound is open below, an upper one above.
+constexpr RecipeParam T(std::string_view name, std::string_view tensor, std::int8_t open) {
+  return {.name = name, .value = ex::R(0.0), .tensor_value = tensor, .open = open};
 }
 constexpr RecipeRef Link(std::string_view name) {
   return {.kind = RecipeRefKind::kNamedValue, .name = name};
@@ -296,12 +308,22 @@ constexpr auto kG4MinPixels = E(K::kMultiply, kG4LeastCells, kG4CellPixels);
 constexpr auto kG4MaxPixels = E(K::kMultiply, kG4MostCells, kG4CellPixels);
 constexpr auto kG4Sixteen = I(16);
 constexpr auto kG4Side = E(K::kMultiply, kG4Sixteen, kG4Cell);
-// Bidirectional on the LLM's sliding layers only: the 26B-A4B and 31B
-// releases' text_config.use_bidirectional_attention "vision" (llama.cpp
-// gemma4's non_causal_type SWA_ONLY). The mmproj states no such rule (mtmd
-// guesses causal decoding for E2B and E4B by the LLM's width); E2B and E4B
-// towers are refused at import by their unread clamp scalars.
-constexpr auto kG4SpanLayers = S("windowed");
+// How the LLM's layers see an image's rows. The mmproj states no such rule;
+// llama.cpp mtmd (mtmd_decode_use_non_causal, PROJECTOR_TYPE_GEMMA4V)
+// decodes them causally for an LLM 1536 or 2560 wide (E2B, E4B: their
+// releases' text_config.use_bidirectional_attention is null) and otherwise
+// bidirectionally on the sliding layers only (the 26B-A4B and 31B releases'
+// "vision"; llama.cpp gemma4's non_causal_type SWA_ONLY). The mapping takes
+// mtmd's rule, the projection's width being the LLM's; every archived
+// Gemma 4 release's config agrees with it.
+constexpr auto kG4E2bWidth = I(1536);
+constexpr auto kG4E4bWidth = I(2560);
+constexpr auto kG4IsE2b = E(K::kEqual, kOutWidth, kG4E2bWidth);
+constexpr auto kG4IsE4b = E(K::kEqual, kOutWidth, kG4E4bWidth);
+constexpr auto kG4Causal = E(K::kOr, kG4IsE2b, kG4IsE4b);
+constexpr auto kG4None = S("none");
+constexpr auto kG4Windowed = S("windowed");
+constexpr auto kG4SpanLayers = ex::Select(kG4Causal, kG4None, kG4Windowed);
 // Video as frames (slice P5): the 26B-A4B and 31B releases'
 // processor_config.json video_processor (Gemma4VideoProcessor, transformers
 // 5.22.1): num_frames 32 sampled uniformly, max_soft_tokens 70 a frame,
@@ -360,9 +382,27 @@ const std::array kG4HeadNormP{P("channels", kWidth), P("eps", kEps), P("heads", 
 const std::array kG4BareHeadNormP{P("channels", kWidth), P("eps", kEps), P("heads", kHeads),
                                   P("scaled", B(false))};
 const std::array kG4BareNormP{P("channels", kWidth), P("eps", kEps), P("scaled", B(false))};
-const std::array kG4SquareP{P("in_channels", kWidth), P("out_channels", kWidth)};
-const std::array kG4UpP{P("in_channels", kWidth), P("out_channels", kHidden)};
-const std::array kG4DownP{P("in_channels", kHidden), P("out_channels", kWidth)};
+// Each linear's clamps (HF Gemma4ClippableLinear, use_clipped_linears: the
+// E2B and E4B towers; llama.cpp gemma4v's clamp_info_map): the mmproj's
+// one-element `<linear>.input_min` .. `.output_max`, read at import as the
+// projection's parameters. A tower without them (26B-A4B, 31B) leaves the
+// parameters out, its stage unchanged.
+#define LLMP_G4_CLIPPED(NAME, IN, OUT, TENSOR)                      \
+  const std::array NAME {                                           \
+    P("in_channels", IN), P("out_channels", OUT),                   \
+        T("input_min", "v.blk.{block}." TENSOR ".input_min", -1),   \
+        T("input_max", "v.blk.{block}." TENSOR ".input_max", 1),    \
+        T("output_min", "v.blk.{block}." TENSOR ".output_min", -1), \
+        T("output_max", "v.blk.{block}." TENSOR ".output_max", 1)   \
+  }
+LLMP_G4_CLIPPED(kG4QP, kWidth, kWidth, "attn_q");
+LLMP_G4_CLIPPED(kG4KP, kWidth, kWidth, "attn_k");
+LLMP_G4_CLIPPED(kG4VP, kWidth, kWidth, "attn_v");
+LLMP_G4_CLIPPED(kG4OP, kWidth, kWidth, "attn_out");
+LLMP_G4_CLIPPED(kG4GateP, kWidth, kHidden, "ffn_gate");
+LLMP_G4_CLIPPED(kG4UpP, kWidth, kHidden, "ffn_up");
+LLMP_G4_CLIPPED(kG4DownP, kHidden, kWidth, "ffn_down");
+#undef LLMP_G4_CLIPPED
 const std::array kG4RopeP{P("heads", kHeads), P("base", R(100.0))};
 const std::array kG4AttendP{P("heads", kHeads), P("scale", R(1.0))};
 const std::array kG4GluP{P("activation", S("gelu_tanh"))};
@@ -384,19 +424,19 @@ constexpr std::span<const RecipeWeight> kNoWeights{};
 const RecipeNode kG4Ln1 =
     LayerNode("ln1.{block}", "norm.rms", kG4NormP, kG4Ln1W, Link("stream.{block}"));
 const RecipeNode kG4Q =
-    LayerNode("q.{block}", "projection.spatial", kG4SquareP, kG4QW, Link("ln1.{block}"));
+    LayerNode("q.{block}", "projection.spatial", kG4QP, kG4QW, Link("ln1.{block}"));
 const RecipeNode kG4QNorm =
     LayerNode("qn.{block}", "norm.rms", kG4HeadNormP, kG4QNormW, Link("q.{block}"));
 const RecipeNode kG4QRope =
     LayerNode("qr.{block}", "rope.spatial", kG4RopeP, kNoWeights, Link("qn.{block}"));
 const RecipeNode kG4K =
-    LayerNode("k.{block}", "projection.spatial", kG4SquareP, kG4KW, Link("ln1.{block}"));
+    LayerNode("k.{block}", "projection.spatial", kG4KP, kG4KW, Link("ln1.{block}"));
 const RecipeNode kG4KNorm =
     LayerNode("kn.{block}", "norm.rms", kG4HeadNormP, kG4KNormW, Link("k.{block}"));
 const RecipeNode kG4KRope =
     LayerNode("kr.{block}", "rope.spatial", kG4RopeP, kNoWeights, Link("kn.{block}"));
 const RecipeNode kG4V =
-    LayerNode("v.{block}", "projection.spatial", kG4SquareP, kG4VW, Link("ln1.{block}"));
+    LayerNode("v.{block}", "projection.spatial", kG4VP, kG4VW, Link("ln1.{block}"));
 const RecipeNode kG4VNorm =
     LayerNode("vn.{block}", "norm.rms", kG4BareHeadNormP, kNoWeights, Link("v.{block}"));
 const RecipeNode kG4Qk{.name = "qk.{block}",
@@ -416,7 +456,7 @@ const RecipeNode kG4Attend{.name = "attended.{block}",
                            .params = kG4AttendP,
                            .input = Link("qkv.{block}")};
 const RecipeNode kG4O =
-    LayerNode("o.{block}", "projection.spatial", kG4SquareP, kG4OW, Link("attended.{block}"));
+    LayerNode("o.{block}", "projection.spatial", kG4OP, kG4OW, Link("attended.{block}"));
 const RecipeNode kG4AttnPost =
     LayerNode("on.{block}", "norm.rms", kG4NormP, kG4AttnPostW, Link("o.{block}"));
 const RecipeNode kG4Res1{.name = "res1.{block}",
@@ -427,7 +467,7 @@ const RecipeNode kG4Res1{.name = "res1.{block}",
 const RecipeNode kG4Ln2 =
     LayerNode("ln2.{block}", "norm.rms", kG4NormP, kG4Ln2W, Link("res1.{block}"));
 const RecipeNode kG4Gate =
-    LayerNode("gate.{block}", "projection.spatial", kG4UpP, kG4GateW, Link("ln2.{block}"));
+    LayerNode("gate.{block}", "projection.spatial", kG4GateP, kG4GateW, Link("ln2.{block}"));
 const RecipeNode kG4Up =
     LayerNode("up.{block}", "projection.spatial", kG4UpP, kG4UpW, Link("ln2.{block}"));
 const RecipeNode kG4Glu{.name = "glu.{block}",
@@ -478,11 +518,25 @@ const RecipeNode kG4Standard{.name = "standardized",
                              .component_kind = "standardize.channel",
                              .params = kG4StandardP,
                              .weights = kG4StandardW,
-                             .input = Link("rooted")};
+                             .input = Link("unstandardized")};
+// The standardization only where the tower has it (HF's vision_config
+// `standardize`: true for 26B-A4B and 31B, false for E2B and E4B, whose
+// mmprojs carry no std_bias or std_scale; llama.cpp gemma4v applies it when
+// both tensors are present). One without the other is refused as unread or
+// missing.
+constexpr Expr kG4HasStandard{.kind = K::kTensorPresent, .name = "v.std_bias"};
+const std::array kG4StandardSteps{Node(kG4Standard)};
+const RecipeIf kG4MaybeStandard{.condition = kG4HasStandard,
+                                .then_steps = kG4StandardSteps,
+                                .input = Link("rooted"),
+                                .then_yield = "standardized",
+                                .else_yield = "unstandardized",
+                                .yield = "standard",
+                                .input_name = "unstandardized"};
 const RecipeNode kG4PreNorm{.name = "prenorm",
                             .component_kind = "norm.rms",
                             .params = kG4BareNormP,
-                            .input = Link("standardized")};
+                            .input = Link("standard")};
 const std::array kG4ProjectP{P("in_channels", kWidth), P("out_channels", kOutWidth)};
 const std::array kG4ProjectW{W("weight", "mm.input_projection.weight")};
 const RecipeNode kG4Project{.name = "embeddings",
@@ -498,7 +552,7 @@ const std::array kGemma4Steps{
     RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kG4BlocksRepeat},
     Node(kG4Pool),
     Node(kG4Root),
-    Node(kG4Standard),
+    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kG4MaybeStandard},
     Node(kG4PreNorm),
     Node(kG4Project)};
 
@@ -687,10 +741,19 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"clip.vision.image_size",
                        "gemma4v: its converter's placeholder (224); the geometry is each image's "
                        "own"},
+    AuxiliaryNamespace{"clip.has_audio_encoder", "the audio tower is another component"},
+    AuxiliaryNamespace{"clip.audio.", "the audio tower is another component"},
     AuxiliaryNamespace{"clip.vision.is_deepstack_layers",
                        "qwen3vl_merger: a DeepStack layer's tensors (v.deepstack.*) are never "
                        "read, so a tower with one is refused as unread"},
 };
+
+// An audio tower beside the vision tower (Gemma 4 E2B/E4B: gemma4a's `a.`
+// blocks and its `mm.a.` projection) is another component's
+// (audio_conformer.cc, `--component audio`), left out here, as that mapping
+// leaves this tower out. The lists are mapping-wide: any clip projector's
+// mmproj with an audio tower beside it imports its vision tower alone.
+constexpr std::array<std::string_view, 2> kIgnoredPrefixes{"a.", "mm.a."};
 
 const Mapping kMapping{.architecture = "clip",
                        .version = 1,
@@ -699,7 +762,8 @@ const Mapping kMapping{.architecture = "clip",
                        .stage = "vision",
                        .stage_recipe = &kRecipe,
                        .containers = kContainers,
-                       .auxiliary = kAuxiliary};
+                       .auxiliary = kAuxiliary,
+                       .ignored_tensor_prefixes = kIgnoredPrefixes};
 
 }  // namespace
 

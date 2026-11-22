@@ -1,0 +1,74 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "chat_template.jinja",
+     "sha256": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+     "size": 18569
+    },
+    {
+     "path": "config.json",
+     "sha256": "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4",
+     "size": 5145
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+     "size": 15992595884
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c",
+     "size": 1689
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+     "size": 32169626
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+     "size": 3082
+    }
+   ],
+   "repo": "google/gemma-4-E4B-it",
+   "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+  }
+ ],
+ "command": "tools/reference/mixed_gemma4_golden.sh pack OUT f32=f32 f32b=f32b bf16=bf16",
+ "date": "2026-11-21T20:40:28Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mixed_gemma4_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "docs/experiments/m35-p3a-vision/inputs/photo.jpg": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34",
+  "docs/experiments/m35-p3a-vision/inputs/shapes.png": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f",
+  "docs/experiments/m35-p3a-vision/inputs/small.png": "6aad95eb9978c099ebbbea2555c3d8660bb4f4e7d57e8d470cd1033decb9e80a",
+  "docs/experiments/m35-p3a-vision/inputs/tall.png": "c3d3d70c426222207bf81db22942ba702c25333d4a9d5a6a2d4361c3ffc1203b",
+  "docs/experiments/m35-p3a-vision/inputs/wide.png": "a09c7d7c53c61b79575ca92fb1116ed10c7dcd514e6a55c3707c0dca8c679645",
+  "docs/experiments/m35-p4-audio/inputs/forecast.wav": "0290861d9f7668dcb5ca5b524b954cd2074fce483ee2a8c908154d69054fcee8",
+  "docs/experiments/m35-p4-audio/inputs/garden.wav": "c2f35e9838598290a34af0fe6edc4d670b2b8179fc90ce8b17e279ec02f59901",
+  "docs/experiments/m35-p4-audio/inputs/library.wav": "f68d7b5fb2edd602fdc29dad44de8235f2346141ddc29318f1f66e57f7d0d6e6",
+  "docs/experiments/m35-p4-audio/inputs/lights.wav": "298313115b51f414acd720e9aba9fb3e9486d8d6081048ebbaa10898467853fa",
+  "docs/experiments/m35-p4-audio/inputs/spread/sp01.wav": "ac23cbd56c7bd9525c6c1d6dff57374634ffea7440f579471f596d0c291edbd9",
+  "docs/experiments/m35-p4-audio/inputs/spread/sp02.wav": "6562bd2a799a9d047f77713b9400ce0d688285e2b162650a2034946502a8b896",
+  "docs/experiments/m35-p4-audio/inputs/spread/sp03.wav": "2b7a1d0cc0ea2ce96e067888412c7bce5f6fa00215bbf9507ced97b259d31a2e",
+  "docs/experiments/m35-p4-audio/inputs/spread/sp04.wav": "15a21291758b95e8d4fe30ea53c23176eba3486f55813c6bec79701eeac356a7",
+  "docs/experiments/m35-p4-audio/inputs/spread/sp05.wav": "ab3af1093492598f03dc99fe8412d7355f5ae485b4dc9696ccb56247cb962eb1",
+  "docs/experiments/m35-p4-audio/inputs/spread/sp06.wav": "c1604795b8d2cff6d9abe31957f9dc072ffe36525173628a27f99974035cc52e"
+ },
+ "outputs": {
+  "audio3_mixed.safetensors": {
+   "bytes": 8301508,
+   "sha256": "ca773ca7b99ad18c6b746d2cb69148173f889b504867d3c63ef58c5ceba234a3"
+  },
+  "settings.json": {
+   "bytes": 33942,
+   "sha256": "63c5267fc9f8db9a868bcbb09b215f7604a6f18b59b84644843c3e39d32749a6"
+  }
+ },
+ "source_pin": "transformers==5.22.1 (llmp-hf-reference:20261103): models/gemma4 Gemma4ForConditionalGeneration, Gemma4Processor"
+}

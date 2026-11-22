@@ -203,7 +203,7 @@ class AudioServingGpu : public ::testing::Test {
     cfg::ModelEntry llm;
     llm.name = "e4b";
     llm.artifact = g_llm;
-    llm.encoder = g_encoder;
+    llm.encoders = {g_encoder};
     llm.overrides["context"] = std::int64_t{8192};
     config_.models = {llm};
     options_.diagnostic_budget_cap_bytes = kExecutionCap;

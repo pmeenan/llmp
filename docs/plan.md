@@ -726,15 +726,16 @@ D1, D2 and T9 landed; details in the audit above):
       ends inside a span, so within a process `RunPrefill`'s start-inside refusal is unreachable;
       `AFirstRowKeyCollisionBetweenSpansReusesNothing` forces the collision. A conversation restored from a previous process can still collide at 2^-31 and is refused.)
 - [x] **N3** plan each audio clip once per request (not per consumer); done when a request with one clip plans its windows once, checked in a test. (fill3: `ChatPrompt::audio_plans`; `AudioServingGpu.AClipIsPlannedOncePerRequest`.) [Record](m35-record.md#plan-entry-n3).
-- [ ] **Audio gates**: multi-sample precision spreads done (AUDIO-G:
+- [x] **Audio gates**: multi-sample precision spreads done (AUDIO-G:
       [`bounds-p4b4.json`](experiments/m35-p4-audio/README.md#multi-sample-precision-spreads-audio-g):
       twelve more clips, both prompts, a 22-sample pool); the safetensors audio
       tower done (AUDIO-2 item 1: `attn.softplus_scale` import fold, depthwise
-      squeeze; [gate](experiments/m35-p4-audio/README.md#gate)); open: item 2,
-      audio beside images in one model (needs E4B's vision tower and a model
-      with two typed encoders; the
-      [survey](experiments/m35-p4-audio/README.md#audio-beside-images-audio-2-survey-not-implemented)
-      is the brief; its own frontier-model slice).
+      squeeze; [gate](experiments/m35-p4-audio/README.md#gate)); item 2, audio
+      beside images in one model, done (AUDIO-3: E4B's vision tower, approved
+      `gemma-4-e4b-it-vision-bf16`, within transformers' BF16 spread on seven
+      images; `encoder` a typed list; ten image+clip turns teacher-forced
+      against transformers F32 within the pooled BF16 spread, the exact
+      invariants hold; [report](experiments/m35-audio3/README.md)).
 - [ ] **I3 leftovers**: N5 done (fill3: `PrefillHint`/`PrefillStage` carry
       `embeds`/`spans`, so `Predict`'s future media chunks plan as their own
       shapes), N6 done (fill3: `BeginMediaPrompt` pays the session's

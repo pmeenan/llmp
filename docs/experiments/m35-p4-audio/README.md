@@ -694,18 +694,22 @@ NAS checkpoint on `spark-b` (2026-11-21, spark-native, this tree).
 - **The safetensors audio tower:** done (AUDIO-2, above), for E4B. E2B's tower
   (`google/gemma-4-E2B-it`) maps the same way and is not staged or gated here
   (no E2B reference run).
-- **Audio beside images in one model.** Not started in code: it needs E4B's
-  vision tower (below) and a model with two typed encoders. See "Audio beside
-  images" below for what the survey found.
+- **Audio beside images in one model:** done (slice AUDIO-3,
+  [report](../m35-audio3/README.md)): `encoder` is a typed list, one encoder a
+  media kind, gated against transformers on ten image+clip turns.
 - **FLAC, MP3 and Ogg decoding.** No permissive decoder is admitted to the
   source lock yet; these containers are refused honestly.
-- **E4B's vision tower.** It is needed for images on E4B (and audio beside
-  images in one model). Its clamps now have a home (`projection.spatial`),
-  but it lacks `std_bias`/`std_scale`, and its recipe is not written.
+- **E4B's vision tower:** done (AUDIO-3): clipped linears as `T()` parameters
+  on `projection.spatial`, the standardization conditional on `v.std_bias`,
+  image rows causal in the LLM; approved as `gemma-4-e4b-it-vision-bf16`.
 
 ### Audio beside images (AUDIO-2 survey, not implemented)
 
-Nothing of this is built. What the survey found, for the slice that builds it:
+Built in slice AUDIO-3 as the survey describes (results:
+[`../m35-audio3/README.md`](../m35-audio3/README.md)). One correction: the
+span rule came from llama.cpp mtmd's (causal for 1536- and 2560-wide LLMs),
+which every archived Gemma 4 release's `use_bidirectional_attention` agrees
+with. The survey as written before the slice:
 
 - **E4B's vision tower is two things away from the 26B/31B recipe**
   (`vision_siglip.cc`, `gemma4v`). The release's `vision_config` has

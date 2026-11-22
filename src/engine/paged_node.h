@@ -1107,6 +1107,9 @@ class PagedNode {
   bool CloseWeightFiles(bool every);
   std::set<int> inactive_;
   bool files_unsettled_ = false;  // SyncWeightFiles has something to do
+  // The scheduler's closed-file read refusals a failed lease last reported
+  // (BeginRequest names the cause when the count grew).
+  std::uint64_t closed_reads_reported_ = 0;
   // Driver-owned intrusive list. TearDown drains these tickets before model
   // extents or sources can be released; each LiveState owns its stable ticket.
   LiveState* preparing_state_ = nullptr;

@@ -278,11 +278,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   // clip as the model states; a model that states none does not transcribe.
   const auto* transcriber = request.transcribe ? dynamic_cast<const VisionLlm*>(&model) : nullptr;
   if (request.transcribe) {
-    if (transcriber == nullptr || !transcriber->vision().audio ||
-        transcriber->vision().audio_input.transcribe.empty())
+    if (transcriber == nullptr || transcriber->audio() == nullptr ||
+        transcriber->audio()->audio_input.transcribe.empty())
       return std::unexpected(Failure(400, "this model states no transcription instruction",
                                      "invalid_model_type", "model"));
-    const std::string& instruction = transcriber->vision().audio_input.transcribe;
+    const std::string& instruction = transcriber->audio()->audio_input.transcribe;
     text += instruction.size();
     storage += sizeof(chat::MessagePart) + instruction.size();
   }
@@ -356,7 +356,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     if (parts == nullptr || clip == parts->end())
       return std::unexpected(
           Failure(400, "a transcription's turn holds no clip", "invalid_media", "file"));
-    const auto& input = transcriber->vision().audio_input;
+    const auto& input = transcriber->audio()->audio_input;
     parts->insert(input.transcribe_before ? clip : std::next(clip),
                   chat::TextPart{.text = input.transcribe});
   }
@@ -437,122 +437,78 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   // from its header; the `llmp.audio` report of each.
   std::string audio_report;
   std::vector<std::shared_ptr<const AudioPlan>> audio_plans;
-  if (vision != nullptr && vision->vision().audio && chat::HasStructuredContent(conversation)) {
-    bool clips = false;
+  // A model's encoders name the media kinds it takes (AUDIO-3: an image
+  // encoder and an audio one may serve one model, a request's parts of both
+  // kinds in prompt order); a part of a kind it has no encoder for is a 400.
+  const VisionContract* image_contract = vision != nullptr ? vision->image() : nullptr;
+  const VisionContract* audio_contract = vision != nullptr ? vision->audio() : nullptr;
+  bool clips = false;
+  bool images = false;
+  if (vision != nullptr && chat::HasStructuredContent(conversation)) {
     for (const auto& msg : conversation.messages) {
       if (const auto* parts = msg.content.parts()) {
         for (const auto& p : *parts) {
-          if (std::holds_alternative<chat::ImagePart>(p) ||
-              std::holds_alternative<chat::VideoPart>(p))
+          if (std::holds_alternative<chat::AudioPart>(p)) {
+            if (audio_contract == nullptr)
+              return std::unexpected(Failure(400,
+                                             "this vision model takes images; audio content is "
+                                             "not served",
+                                             "unsupported_content_type", "messages"));
+            clips = true;
+            continue;
+          }
+          const bool video = std::holds_alternative<chat::VideoPart>(p);
+          if (!video && !std::holds_alternative<chat::ImagePart>(p)) continue;
+          if (image_contract == nullptr)
             return std::unexpected(Failure(400,
                                            "this model takes audio; image and video content is "
                                            "not served",
                                            "unsupported_content_type", "messages"));
-          clips = clips || std::holds_alternative<chat::AudioPart>(p);
-        }
-      }
-    }
-    if (clips) {
-      const std::uint64_t avail =
-          memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
-      // Each clip costs its windows' rows exactly, in the rendered prompt
-      // (checked against the context there): no estimate refuses it here.
-      auto bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
-      bounds.context_tokens = 0;
-      // No fixed byte or duration cap (D-102): a clip's decoded bytes within
-      // the memory that holds them, its decode's peak checked against what is
-      // free below (and charged by FitMedia's `decode` when it runs), and its
-      // windows' rows checked against the context once rendered.
-      bounds.max_audio_bytes = std::max<std::uint64_t>(avail, 1);
-      bounds.max_audio_duration_seconds = std::numeric_limits<double>::infinity();
-      // The clips' bytes intake decodes (D-097): a data URI's at most 3/4
-      // of its text, held with the prompt. A clip the request already holds
-      // (a transcription's upload, charged with the request) is shared, not
-      // copied, and costs nothing more here.
-      std::uint64_t decoded = 0;
-      for (const auto& msg : conversation.messages) {
-        if (const auto* parts = msg.content.parts()) {
-          for (const auto& p : *parts) {
-            if (const auto* a = std::get_if<chat::AudioPart>(&p);
-                a != nullptr && a->bytes == nullptr)
-              decoded += a->source.size() / 4 * 3 + 3;
-          }
-        }
-      }
-      auto media_charge = std::make_shared<MemoryCharge>();
-      if (!media_charge->Add(memory, decoded))
-        return std::unexpected(api::MemoryRefusal(memory, decoded, "decoding the audio clips"));
-      result.media_charge = std::move(media_charge);
-      auto validated = chat::InspectAndValidateChatMedia(conversation, bounds);
-      if (!validated)
-        return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
-      media_render.begin = vision->vision().begin;
-      media_render.end = vision->vision().end;
-      media_render.audio = true;
-      media_render.wrap_clip = vision->vision().audio_input.wrap_clip;
-      const auto& mel = vision->vision().audio_input.mel;
-      for (auto& item : *validated) {
-        if (item.kind != chat::MediaKind::kAudio) continue;
-        auto plan = PlanAudio(vision->vision(), item.bytes);
-        if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
-        // The decode's peak: its mono samples, the resampled ones and one
-        // window's features.
-        const std::uint64_t peak =
-            (plan->header.frames + plan->samples) * sizeof(float) +
-            std::uint64_t{vision->vision().audio_input.max_frames} * mel.bins * sizeof(float);
-        if (peak > avail)
-          return std::unexpected(api::MemoryRefusal(memory, peak, "decoding an audio clip"));
-        for (const auto& span : plan->spans) media_render.rows.push_back(span.rows);
-        media_render.spans.push_back(static_cast<std::uint32_t>(plan->spans.size()));
-        audio_report += (audio_report.empty() ? "" : ",") + AudioReport(vision->vision(), *plan);
-        // A plan holds one small span record per 30 s window, in proportion
-        // to the clip's decoded bytes already charged to media_charge
-        // above: it adds no separate charge.
-        audio_plans.push_back(std::make_shared<const AudioPlan>(std::move(*plan)));
-        item.token_count = 0;
-        item.estimated_tokens = 0;
-      }
-      conversation.validated_media = std::move(*validated);
-      conversation.media = &media_render;
-    }
-  } else if (vision != nullptr && chat::HasStructuredContent(conversation)) {
-    bool images = false;
-    for (const auto& msg : conversation.messages) {
-      if (const auto* parts = msg.content.parts()) {
-        for (const auto& p : *parts) {
-          if (std::holds_alternative<chat::AudioPart>(p))
-            return std::unexpected(Failure(400,
-                                           "this vision model takes images; audio content is "
-                                           "not served",
-                                           "unsupported_content_type", "messages"));
           // Video as its encoder's frames (slice P5), where the model's
           // reference processor takes video.
-          if (std::holds_alternative<chat::VideoPart>(p) && vision->vision().video.frames == 0)
+          if (video && image_contract->video.frames == 0)
             return std::unexpected(Failure(400,
                                            "this vision model takes images; video content is "
                                            "not served",
                                            "unsupported_content_type", "messages"));
           // Decoded, sampled and fitted only once the family has passed G4.
-          if (std::holds_alternative<chat::VideoPart>(p) && !vision->vision().video.qualified)
+          if (video && !image_contract->video.qualified)
             return std::unexpected(
                 Failure(400, "video not yet qualified", "unsupported_content_type", "messages"));
-          images = images || std::holds_alternative<chat::ImagePart>(p) ||
-                   std::holds_alternative<chat::VideoPart>(p);
+          images = true;
         }
       }
     }
+  }
+  // Both kinds in one request: each part in its own kind's wrap.
+  const bool mixed = clips && images;
+  const std::function<bool()> intake_cancelled = [&exchange] {
+    return !base::Pulse() || !exchange.Continue();
+  };
+  // A video's first-frame decode (its header's cropped size) is charged
+  // while it runs; a charge the memory cannot take now is a memory refusal,
+  // not a bad video.
+  std::uint64_t refused_hold = 0;
+  const std::function<std::shared_ptr<void>(std::uint64_t)> video_hold =
+      [&memory, &refused_hold](std::uint64_t bytes) -> std::shared_ptr<void> {
+    auto charge = std::make_shared<MemoryCharge>();
+    if (!charge->Add(memory, bytes)) {
+      refused_hold = bytes;
+      return nullptr;
+    }
+    return charge;
+  };
+  if (clips || images) {
+    const std::uint64_t avail =
+        memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
+    chat::MediaIntakeBounds bounds;
     if (images) {
-      const std::uint64_t avail =
-          memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
-      const std::function<bool()> intake_cancelled = [&exchange] {
-        return !base::Pulse() || !exchange.Continue();
-      };
+      const auto& input = image_contract->input;
       // Each image costs its rows exactly (a fixed-resolution encoder's
       // every image; a dynamic one's its fitted size's), its pixels bounded
       // by what decoding it can hold (D-102), not by a patch-grid estimate
       // of the context.
-      auto bounds = chat::DeriveFixedImageIntakeBounds(avail, usable, vision->vision().rows);
-      const auto& input = vision->vision().input;
+      bounds = chat::DeriveFixedImageIntakeBounds(avail, usable, image_contract->rows);
       if (input.align != 0) {
         bounds.image_rows = [vision, &input](std::uint32_t w, std::uint32_t h,
                                              chat::ImageDetail detail) {
@@ -582,105 +538,168 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         bounds.tokens_per_video_frame = 0;
       }
       bounds.cancelled = &intake_cancelled;
-      // A video's first-frame decode (its header's cropped size) is charged
-      // while it runs; a charge the memory cannot take now is a memory
-      // refusal, not a bad video.
-      std::uint64_t refused_hold = 0;
-      const std::function<std::shared_ptr<void>(std::uint64_t)> video_hold =
-          [&memory, &refused_hold](std::uint64_t bytes) -> std::shared_ptr<void> {
-        auto charge = std::make_shared<MemoryCharge>();
-        if (!charge->Add(memory, bytes)) {
-          refused_hold = bytes;
-          return nullptr;
-        }
-        return charge;
-      };
       bounds.video_hold = &video_hold;
-      auto validated = chat::InspectAndValidateChatMedia(conversation, bounds);
-      if (!validated && refused_hold != 0)
-        return std::unexpected(api::MemoryRefusal(memory, refused_hold, "decoding a video"));
-      if (!validated)
-        return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
-      // Each image's decode planned from its header; a peak the request
-      // memory cannot hold now is a memory refusal (503, or 413 past the
-      // whole pool), not a bad image.
-      for (const auto& item : *validated) {
-        if (item.kind == chat::MediaKind::kVideo) {
-          const std::uint64_t peak =
-              chat::media::VideoDecodePeakBytes(std::max(item.width, item.video_stated_width),
-                                                std::max(item.height, item.video_stated_height));
-          if (peak > avail)
-            return std::unexpected(api::MemoryRefusal(memory, peak, "decoding a video"));
-          continue;
-        }
-        auto plan =
-            chat::PlanImageDecode(item.bytes,
-                                  {.max_bytes = item.bytes.size(),
-                                   .max_pixels = std::numeric_limits<std::uint64_t>::max(),
-                                   .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
-                                  DecodeOptionsOf(vision->vision(), item.width, item.height,
-                                                  chat::DetailMostPixels(input, item.detail)));
-        if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
-        if (plan->peak_bytes > avail)
-          return std::unexpected(api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image"));
-      }
-      media_render.begin = vision->vision().begin;
-      media_render.end = vision->vision().end;
-      for (auto& item : *validated) {
-        media_render.spans.push_back(1);
-        if (item.kind == chat::MediaKind::kVideo) {
-          // A video's sampled frames (slice P5), each one span of its
-          // fitted frame's rows after its timestamp: the reference video
-          // processor's sampling (chat::SampleVideo). Never refitted to
-          // the context: a frame's size is the processor's own.
-          // An earlier turn's video keeps the frames its conversation gave
-          // it (the fit memo, as an image keeps its size; slice P5b), so
-          // its rows, media keys and the conversation's state stay reusable.
-          const auto kept = input.align != 0 && !item.latest_turn
-                                ? vision->fit_memo()->Recall(item.context, vision->retention())
-                                : std::nullopt;
-          const auto most = kept ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                                       kept->most, 1, vision->vision().video.frames))
-                                 : 0U;
-          auto sampling = chat::SampleVideo(vision->vision().video, item.width, item.height,
-                                            item.video_total_frames, item.video_fps, most);
-          if (!sampling)
-            return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
-          item.video_frames = static_cast<std::uint32_t>(sampling->indices.size());
-          item.token_count = 0;
-          item.estimated_tokens = 0;
-          media_render.spans.back() = item.video_frames;
-          for (std::size_t f = 0; f < sampling->indices.size(); ++f) {
-            media_render.rows.push_back(sampling->rows);
-            media_render.span_text.push_back(std::move(sampling->prefix[f]));
+    } else {
+      // Each clip costs its windows' rows exactly, in the rendered prompt
+      // (checked against the context there): no estimate refuses it here.
+      bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
+      bounds.context_tokens = 0;
+    }
+    if (clips) {
+      // No fixed byte or duration cap (D-102): a clip's decoded bytes within
+      // the memory that holds them, its decode's peak checked against what is
+      // free below (and charged by FitMedia's `decode` when it runs), and its
+      // windows' rows checked against the context once rendered.
+      bounds.max_audio_bytes = std::max<std::uint64_t>(avail, 1);
+      bounds.max_audio_duration_seconds = std::numeric_limits<double>::infinity();
+      // Beside images, no estimate of a clip's rows refuses it either: the
+      // rendering counts every part's exactly.
+      bounds.context_tokens = 0;
+      // The clips' bytes intake decodes (D-097): a data URI's at most 3/4
+      // of its text, held with the prompt. A clip the request already holds
+      // (a transcription's upload, charged with the request) is shared, not
+      // copied, and costs nothing more here.
+      std::uint64_t decoded = 0;
+      for (const auto& msg : conversation.messages) {
+        if (const auto* parts = msg.content.parts()) {
+          for (const auto& p : *parts) {
+            if (const auto* a = std::get_if<chat::AudioPart>(&p);
+                a != nullptr && a->bytes == nullptr)
+              decoded += a->source.size() / 4 * 3 + 3;
           }
-          fit_kept.push_back(kept.has_value());
-          media_render.video = true;
-          continue;
         }
-        media_render.span_text.emplace_back();
-        // Its rows are the rendered prompt's own (counted as its tokens),
-        // at its detail's limit (P3a-3c), or at the fit its conversation
-        // gave it when an earlier turn sent it (the fit memo, keyed by the
-        // conversation through that turn and the reply that followed it).
-        item.fit_pixels = chat::DetailMostPixels(input, item.detail);
+      }
+      auto media_charge = std::make_shared<MemoryCharge>();
+      if (!media_charge->Add(memory, decoded))
+        return std::unexpected(api::MemoryRefusal(memory, decoded, "decoding the audio clips"));
+      result.media_charge = std::move(media_charge);
+    }
+    auto validated = chat::InspectAndValidateChatMedia(conversation, bounds);
+    if (!validated && refused_hold != 0)
+      return std::unexpected(api::MemoryRefusal(memory, refused_hold, "decoding a video"));
+    if (!validated)
+      return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
+    // Each image's decode planned from its header; a peak the request
+    // memory cannot hold now is a memory refusal (503, or 413 past the
+    // whole pool), not a bad image.
+    for (const auto& item : *validated) {
+      if (item.kind == chat::MediaKind::kVideo) {
+        const std::uint64_t peak =
+            chat::media::VideoDecodePeakBytes(std::max(item.width, item.video_stated_width),
+                                              std::max(item.height, item.video_stated_height));
+        if (peak > avail)
+          return std::unexpected(api::MemoryRefusal(memory, peak, "decoding a video"));
+        continue;
+      }
+      if (item.kind != chat::MediaKind::kImage) continue;
+      auto plan = chat::PlanImageDecode(
+          item.bytes,
+          {.max_bytes = item.bytes.size(),
+           .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+           .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
+          DecodeOptionsOf(*image_contract, item.width, item.height,
+                          chat::DetailMostPixels(image_contract->input, item.detail)));
+      if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
+      if (plan->peak_bytes > avail)
+        return std::unexpected(api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image"));
+    }
+    // The wrap of the request's media: its one kind's, or with both each
+    // part's own (part_wraps).
+    const VisionContract& wrap = images ? *image_contract : *audio_contract;
+    media_render.begin = wrap.begin;
+    media_render.end = wrap.end;
+    media_render.audio = clips;
+    media_render.mixed = mixed;
+    if (!images) media_render.wrap_clip = audio_contract->audio_input.wrap_clip;
+    for (auto& item : *validated) {
+      if (item.kind == chat::MediaKind::kAudio) {
+        const auto& mel = audio_contract->audio_input.mel;
+        auto plan = PlanAudio(*audio_contract, item.bytes);
+        if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
+        // The decode's peak: its mono samples, the resampled ones and one
+        // window's features.
+        const std::uint64_t peak =
+            (plan->header.frames + plan->samples) * sizeof(float) +
+            std::uint64_t{audio_contract->audio_input.max_frames} * mel.bins * sizeof(float);
+        if (peak > avail)
+          return std::unexpected(api::MemoryRefusal(memory, peak, "decoding an audio clip"));
+        for (const auto& span : plan->spans) media_render.rows.push_back(span.rows);
+        media_render.spans.push_back(static_cast<std::uint32_t>(plan->spans.size()));
+        if (images) {
+          // Beside images: a text slot for each window (none), its wrap,
+          // and never refitted to the context (its rows are its own).
+          media_render.span_text.resize(media_render.rows.size());
+          fit_kept.push_back(true);
+          media_render.part_wraps.push_back({.begin = audio_contract->begin,
+                                             .end = audio_contract->end,
+                                             .wrap_clip = audio_contract->audio_input.wrap_clip});
+        }
+        audio_report += (audio_report.empty() ? "" : ",") + AudioReport(*audio_contract, *plan);
+        // A plan holds one small span record per 30 s window, in proportion
+        // to the clip's decoded bytes already charged to media_charge
+        // above: it adds no separate charge.
+        audio_plans.push_back(std::make_shared<const AudioPlan>(std::move(*plan)));
+        item.token_count = 0;
+        item.estimated_tokens = 0;
+        continue;
+      }
+      const auto& input = image_contract->input;
+      if (mixed)
+        media_render.part_wraps.push_back(
+            {.begin = image_contract->begin, .end = image_contract->end});
+      media_render.spans.push_back(1);
+      if (item.kind == chat::MediaKind::kVideo) {
+        // A video's sampled frames (slice P5), each one span of its
+        // fitted frame's rows after its timestamp: the reference video
+        // processor's sampling (chat::SampleVideo). Never refitted to
+        // the context: a frame's size is the processor's own.
+        // An earlier turn's video keeps the frames its conversation gave
+        // it (the fit memo, as an image keeps its size; slice P5b), so
+        // its rows, media keys and the conversation's state stay reusable.
         const auto kept = input.align != 0 && !item.latest_turn
                               ? vision->fit_memo()->Recall(item.context, vision->retention())
                               : std::nullopt;
-        if (kept) {
-          item.fit_pixels = kept->most;
-          item.fit_scale = kept->scale;
-        }
-        fit_kept.push_back(kept.has_value());
-        auto rows = vision->RowsOf(item.width, item.height, item.fit_pixels);
-        if (!rows) return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
+        const auto most = kept ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+                                     kept->most, 1, image_contract->video.frames))
+                               : 0U;
+        auto sampling = chat::SampleVideo(image_contract->video, item.width, item.height,
+                                          item.video_total_frames, item.video_fps, most);
+        if (!sampling)
+          return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
+        item.video_frames = static_cast<std::uint32_t>(sampling->indices.size());
         item.token_count = 0;
         item.estimated_tokens = 0;
-        media_render.rows.push_back(*rows);
+        media_render.spans.back() = item.video_frames;
+        for (std::size_t f = 0; f < sampling->indices.size(); ++f) {
+          media_render.rows.push_back(sampling->rows);
+          media_render.span_text.push_back(std::move(sampling->prefix[f]));
+        }
+        fit_kept.push_back(kept.has_value());
+        media_render.video = true;
+        continue;
       }
-      conversation.validated_media = std::move(*validated);
-      conversation.media = &media_render;
+      media_render.span_text.emplace_back();
+      // Its rows are the rendered prompt's own (counted as its tokens),
+      // at its detail's limit (P3a-3c), or at the fit its conversation
+      // gave it when an earlier turn sent it (the fit memo, keyed by the
+      // conversation through that turn and the reply that followed it).
+      item.fit_pixels = chat::DetailMostPixels(input, item.detail);
+      const auto kept = input.align != 0 && !item.latest_turn
+                            ? vision->fit_memo()->Recall(item.context, vision->retention())
+                            : std::nullopt;
+      if (kept) {
+        item.fit_pixels = kept->most;
+        item.fit_scale = kept->scale;
+      }
+      fit_kept.push_back(kept.has_value());
+      auto rows = vision->RowsOf(item.width, item.height, item.fit_pixels);
+      if (!rows) return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
+      item.token_count = 0;
+      item.estimated_tokens = 0;
+      media_render.rows.push_back(*rows);
     }
+    conversation.validated_media = std::move(*validated);
+    conversation.media = &media_render;
   }
   // Each check beats the driver's pulse (a long rendering or tokenization
   // is progress, not a hang), and stops it when a confirmed hang's rung 1
@@ -707,7 +726,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
                             &failure);
   };
   auto rendered = render_chat();
-  if (conversation.media != nullptr && vision != nullptr && vision->vision().input.align != 0) {
+  if (conversation.media != nullptr && images && image_contract->input.align != 0) {
     // Fitted to the context (P3a-3c; docs/runtime-serving.md, "Images
     // fitted to the context"): when the media's rows leave the completion
     // no room, the media new in this request (its latest turn's, and any an
@@ -757,13 +776,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         for (std::size_t i = 0; i < items.size(); ++i) {
           auto& item = items[i];
           if (item.kind != chat::MediaKind::kVideo) {
-            next.spans.push_back(1);
-            next.rows.push_back(media_render.rows[span_of[i]]);
-            next.span_text.push_back(media_render.span_text[span_of[i]]);
+            // An image's one span, or a clip's windows, as they are.
+            next.spans.push_back(static_cast<std::uint32_t>(span_of[i + 1] - span_of[i]));
+            for (std::size_t span = span_of[i]; span < span_of[i + 1]; ++span) {
+              next.rows.push_back(media_render.rows[span]);
+              next.span_text.push_back(media_render.span_text[span]);
+            }
             continue;
           }
           const bool is_fresh = std::ranges::find(fresh_videos, i) != fresh_videos.end();
-          auto sampling = chat::SampleVideo(vision->vision().video, item.width, item.height,
+          auto sampling = chat::SampleVideo(image_contract->video, item.width, item.height,
                                             item.video_total_frames, item.video_fps,
                                             is_fresh ? most : item.video_frames);
           if (!sampling) return Failure(400, sampling.error(), "invalid_media", "messages");
@@ -780,7 +802,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         return std::nullopt;
       };
       // The most frames that fit: a binary search over 1..the spec's.
-      std::uint32_t lo = 1, hi = vision->vision().video.frames;
+      std::uint32_t lo = 1, hi = image_contract->video.frames;
       while (lo < hi) {
         const std::uint32_t mid = lo + (hi - lo + 1) / 2;
         if (auto refused = resample(mid)) return std::unexpected(*refused);
@@ -798,7 +820,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         sources.push_back({.width = items[i].width, .height = items[i].height});
         most.push_back(items[i].fit_pixels);
       }
-      const auto& input = vision->vision().input;
+      const auto& input = image_contract->input;
       const auto rows_at = [vision](std::uint32_t w, std::uint32_t h, std::uint64_t limit) {
         return vision->RowsOf(w, h, limit);
       };
@@ -876,18 +898,47 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   }
   if (conversation.media != nullptr) {
     // Each image's rows in the tokens: exactly its encoder's rows, each the
-    // placeholder (its begin token), between its wrap tokens.
-    const auto begin = model.tokenizer().Find(media_render.begin);
-    const auto end = model.tokenizer().Find(media_render.end);
-    if (!begin || !end || media_first.size() != media_render.rows.size())
+    // placeholder (its begin token), between its wrap tokens: its part's
+    // own (MediaRender::part_wraps) where a request mixes kinds.
+    struct SpanWrap {
+      std::optional<std::int32_t> begin, end;
+      bool wrap_clip = false;
+      std::size_t part = 0;
+    };
+    std::vector<SpanWrap> span_wraps;
+    span_wraps.reserve(media_render.rows.size());
+    {
+      const std::size_t parts = media_render.part_wraps.empty() ? media_render.spans.size()
+                                                                : media_render.part_wraps.size();
+      for (std::size_t part = 0; part < std::max<std::size_t>(parts, 1); ++part) {
+        const bool own = !media_render.part_wraps.empty();
+        const auto& w =
+            own ? media_render.part_wraps[part] : chat::Conversation::MediaRender::Wrap{};
+        const SpanWrap wrap{.begin = model.tokenizer().Find(own ? w.begin : media_render.begin),
+                            .end = model.tokenizer().Find(own ? w.end : media_render.end),
+                            .wrap_clip = own ? w.wrap_clip : media_render.wrap_clip,
+                            .part = part};
+        const std::size_t count =
+            media_render.spans.empty()
+                ? (media_render.part_wraps.empty() ? media_render.rows.size() : 1)
+                : (part < media_render.spans.size() ? media_render.spans[part] : 0);
+        for (std::size_t k = 0; k < count; ++k) span_wraps.push_back(wrap);
+      }
+    }
+    if (media_first.size() != media_render.rows.size() ||
+        span_wraps.size() != media_render.rows.size() ||
+        std::ranges::any_of(span_wraps, [](const SpanWrap& w) { return !w.begin || !w.end; }))
       return std::unexpected(
           Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
     for (std::size_t i = 0; i < media_first.size(); ++i) {
       const std::uint64_t first = media_first[i], rows = media_render.rows[i];
+      const auto& begin = span_wraps[i].begin;
+      const auto& end = span_wraps[i].end;
       // In one wrap around a clip (MediaRender::wrap_clip), a window's rows
       // may run straight into the next window's (a placeholder before it,
       // the next span's first row after it).
-      const bool next_adjoins = media_render.wrap_clip && i + 1 < media_first.size() &&
+      const bool next_adjoins = span_wraps[i].wrap_clip && i + 1 < media_first.size() &&
+                                span_wraps[i + 1].part == span_wraps[i].part &&
                                 media_first[i + 1] == first + rows;
       if (first == 0 || first + rows >= rendered->size() || (*rendered)[first - 1] != *begin ||
           ((*rendered)[first + rows] != *end && !next_adjoins) ||
@@ -905,18 +956,18 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     // What each image was fitted to, for the response's `llmp` object
     // (P3a-3c; docs/client-api-baseline.md): its source and fitted sizes,
     // its rows, the detail it asked for and the context's scale.
-    if (vision != nullptr && vision->vision().audio) {
+    if (clips && !images) {
       // Each clip as decoded, resampled and split (the `llmp.audio` report).
       result.media_fit = "\"audio\":[" + audio_report + "]";
       result.audio_plans = std::move(audio_plans);
-    } else if (vision != nullptr) {
+    } else if (images) {
       // Each new image's fit, kept for its conversation's later turns once
       // the reply is known (the route calls remember_fits with its digest):
       // a latest-turn image's under FitMemoKey of its prefix, that reply and
       // its own ordinal and digest, so a regenerated or diverging reply is
       // its own entry and each image of the turn has its own; an earlier
       // turn's image the memo lacked, under its key as it stands.
-      if (vision->vision().input.align != 0) {
+      if (image_contract->input.align != 0) {
         struct Pending {
           std::array<std::uint8_t, 32> context;
           bool latest;
@@ -953,11 +1004,17 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       std::size_t span = 0, image = 0;
       for (std::size_t i = 0; i < conversation.validated_media.size(); ++i) {
         const auto& item = conversation.validated_media[i];
+        if (item.kind == chat::MediaKind::kAudio) {
+          // A clip beside the images: its windows' spans (reported in
+          // `llmp.audio`, below).
+          span += i < media_render.spans.size() ? media_render.spans[i] : 0;
+          continue;
+        }
         if (item.kind == chat::MediaKind::kVideo) {
           // Each video as sampled (slice P5): its stream, the frames taken
           // (the applied rate: frames over the stream's duration), their size.
           auto sampling =
-              chat::SampleVideo(vision->vision().video, item.width, item.height,
+              chat::SampleVideo(image_contract->video, item.width, item.height,
                                 item.video_total_frames, item.video_fps, item.video_frames);
           if (!sampling)
             return std::unexpected(Failure(400, sampling.error(), "invalid_media", "messages"));
@@ -980,8 +1037,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
           span += sampling->indices.size();
           continue;
         }
-        auto fitted = chat::FitSizeOf(
-            item.width, item.height, chat::WithMostPixels(vision->vision().input, item.fit_pixels));
+        auto fitted = chat::FitSizeOf(item.width, item.height,
+                                      chat::WithMostPixels(image_contract->input, item.fit_pixels));
         if (!fitted)
           return std::unexpected(Failure(400, fitted.error(), "invalid_media", "messages"));
         constexpr std::array<std::string_view, 3> kDetail{"auto", "low", "high"};
@@ -996,6 +1053,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       }
       result.media_fit += "]";
       if (!videos.empty()) result.media_fit += ",\"videos\":[" + videos + "]";
+      // Clips beside the images (AUDIO-3): the `llmp.audio` report too.
+      if (clips) {
+        result.media_fit += ",\"audio\":[" + audio_report + "]";
+        result.audio_plans = std::move(audio_plans);
+      }
     }
   }
   if (conversation.media == nullptr) {
@@ -1489,76 +1551,73 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
                                         std::vector<std::vector<float>>& rows,
                                         std::vector<Llm::PromptMedia>& media, MemoryCharge& charge,
                                         const std::function<bool()>& cancelled) {
-  const auto& contract = model.vision();
-  if (contract.audio) {
-    // An audio encoder's clips (P4): each window one span of its own,
-    // decoded, resampled and featured on the host (VisionLlm::FitAudio).
-    images.clear();
-    rows.clear();
-    media.clear();
-    std::size_t clip = 0;
-    for (const auto& item : rendered.validated_media) {
-      if (item.kind != chat::MediaKind::kAudio) continue;
-      // The clip's plan, made once with its prompt (PrepareChat).
-      if (clip >= rendered.audio_plans.size() || rendered.audio_plans[clip] == nullptr)
-        return Failure(500, "an audio clip reached its fit without its plan");
-      const auto& planned = rendered.audio_plans[clip++];
-      const auto* plan = planned.get();
-      // Its peak while it decodes, beside what its windows hold.
-      std::uint64_t held = 0;
-      for (const auto& span : plan->spans)
-        held += (std::uint64_t{span.frames} * contract.audio_input.mel.bins +
-                 std::uint64_t{span.rows} * contract.width) *
-                sizeof(float);
-      const std::uint64_t peak = (plan->header.frames + plan->samples) * sizeof(float);
-      if (!charge.Add(memory, held)) return api::MemoryRefusal(memory, held, "the request's audio");
-      MemoryCharge decode;
-      if (!decode.Add(memory, peak)) return api::MemoryRefusal(memory, peak, "decoding audio");
-      auto windows = model.FitAudio(item.bytes, *plan, cancelled ? &cancelled : nullptr);
-      if (!windows) return Failure(400, windows.error(), "invalid_media", "messages");
-      for (auto& window : *windows) images.push_back(std::move(window));
-    }
-    if (images.size() != rendered.media_first.size())
-      return Failure(500, "the request's audio windows and their rows' positions differ");
-    rows.reserve(images.size());
-    for (const auto& window : images)
-      rows.emplace_back(std::size_t{window.rows} * contract.width, 0.0F);
-    for (std::size_t i = 0; i < images.size(); ++i)
-      media.push_back({.first = rendered.media_first[i],
-                       .rows = images[i].rows,
-                       .values = rows[i],
-                       .digest = images[i].digest,
-                       .bidirectional = false});
-    return std::nullopt;
-  }
   auto plan = PlanChatImages(model, rendered, memory);
   if (!plan) return plan.error();
-  // What its images hold on the host while it runs: each one's fitted
-  // pixels and its rows, and beside them the largest decode's own peak
-  // while they decode (bounded below).
+  // What its media hold on the host while it runs: each image's fitted
+  // pixels and its rows, each audio window's features and rows, and beside
+  // them the largest decode's own peak while they decode (bounded below).
+  const bool only_audio =
+      !plan->items.empty() && std::ranges::all_of(plan->items, [](const auto* item) {
+        return item->kind == chat::MediaKind::kAudio;
+      });
   if (!charge.Add(memory, plan->held))
-    return api::MemoryRefusal(memory, plan->held, "the request's images");
+    return api::MemoryRefusal(memory, plan->held,
+                              only_audio ? "the request's audio" : "the request's images");
   MemoryCharge decode;
   if (!decode.Add(memory, plan->peak))
     return api::MemoryRefusal(memory, plan->peak,
-                              plan->videos != 0 ? "decoding a video" : "decoding an image");
+                              plan->videos != 0 ? "decoding a video"
+                              : only_audio      ? "decoding audio"
+                                                : "decoding an image");
   return FitPlannedImages(model, rendered, *plan, images, rows, media, cancelled);
 }
 
 std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
                                                        const ChatPrompt& rendered,
                                                        RequestMemory& memory) {
-  const auto& contract = model.vision();
-  if (contract.audio)
-    return std::unexpected(Failure(500, "an audio encoder's clips have no image plan"));
-  // Images, and videos as their sampled frames (slice P5), in order: each
-  // image one span, each frame one.
+  // Images, videos as their sampled frames (slice P5) and audio clips as
+  // their windows (P4), in order: each image one span, each frame one, each
+  // window one. Each kind is its own encoder's (a part of a kind the model
+  // has no encoder for was refused when the prompt was prepared).
+  const VisionContract* image = model.image();
+  const VisionContract* audio = model.audio();
   MediaFitPlan plan;
   plan.samplings.resize(rendered.validated_media.size());
   plan.decodes.resize(rendered.validated_media.size());
+  plan.clips.resize(rendered.validated_media.size());
   std::size_t spans = 0;
+  std::size_t clip = 0;
   for (std::size_t v = 0; v < rendered.validated_media.size(); ++v) {
     const auto& item = rendered.validated_media[v];
+    if (item.kind == chat::MediaKind::kAudio) {
+      if (audio == nullptr)
+        return std::unexpected(
+            Failure(400, "this model takes no audio", "unsupported_content_type", "messages"));
+      // The clip's plan, made once with its prompt (PrepareChat).
+      if (clip >= rendered.audio_plans.size() || rendered.audio_plans[clip] == nullptr)
+        return std::unexpected(Failure(500, "an audio clip reached its fit without its plan"));
+      const AudioPlan* clip_plan = rendered.audio_plans[clip++].get();
+      // Its windows' features and rows, and its decode's peak.
+      for (const auto& span : clip_plan->spans) {
+        const std::uint64_t each = (std::uint64_t{span.frames} * audio->audio_input.mel.bins +
+                                    std::uint64_t{span.rows} * audio->width) *
+                                   sizeof(float);
+        if (__builtin_add_overflow(plan.held, each, &plan.held))
+          return std::unexpected(api::MemoryRefusal(memory, plan.held, "the request's audio"));
+      }
+      spans += clip_plan->spans.size();
+      plan.decodes[plan.items.size()] = {.peak = (clip_plan->header.frames + clip_plan->samples) *
+                                                 sizeof(float)};
+      plan.peak = std::max(plan.peak, plan.decodes[plan.items.size()].peak);
+      plan.clips[plan.items.size()] = clip_plan;
+      plan.items.push_back(&item);
+      continue;
+    }
+    if (item.kind != chat::MediaKind::kVideo && item.kind != chat::MediaKind::kImage) continue;
+    if (image == nullptr)
+      return std::unexpected(
+          Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
+    const auto& contract = *image;
     if (item.kind == chat::MediaKind::kVideo) {
       auto sampling = chat::SampleVideo(contract.video, item.width, item.height,
                                         item.video_total_frames, item.video_fps, item.video_frames);
@@ -1581,7 +1640,6 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
       ++plan.videos;
       continue;
     }
-    if (item.kind != chat::MediaKind::kImage) continue;
     auto fitted = chat::FitSizeOf(item.width, item.height,
                                   chat::WithMostPixels(contract.input, item.fit_pixels));
     auto image_rows = model.RowsOf(item.width, item.height, item.fit_pixels);
@@ -1615,8 +1673,9 @@ std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
   }
   plan.samplings.resize(plan.items.size());
   plan.decodes.resize(plan.items.size());
+  plan.clips.resize(plan.items.size());
   if (spans != rendered.media_first.size())
-    return std::unexpected(Failure(500, "the request's images and their rows' positions differ"));
+    return std::unexpected(Failure(500, "the request's media and their rows' positions differ"));
   plan.spans = spans;
   return plan;
 }
@@ -1627,7 +1686,6 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
                                            std::vector<std::vector<float>>& rows,
                                            std::vector<Llm::PromptMedia>& media,
                                            const std::function<bool()>& cancelled) {
-  const auto& contract = model.vision();
   const auto& items = plan.items;
   images.clear();
   rows.clear();
@@ -1636,6 +1694,19 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
   rows.reserve(plan.spans);
   media.reserve(plan.spans);
   for (std::size_t i = 0; i < items.size(); ++i) {
+    if (items[i]->kind == chat::MediaKind::kAudio) {
+      // An audio clip's windows, each one span of its own, decoded,
+      // resampled and featured on the host (VisionLlm::FitAudio).
+      if (plan.clips[i] == nullptr) return Failure(500, "an audio clip has no plan");
+      auto windows =
+          model.FitAudio(items[i]->bytes, *plan.clips[i], cancelled ? &cancelled : nullptr);
+      if (!windows) return Failure(400, windows.error(), "invalid_media", "messages");
+      for (auto& window : *windows) {
+        rows.emplace_back(std::size_t{window.rows} * model.contract(window.encoder).width, 0.0F);
+        images.push_back(std::move(window));
+      }
+      continue;
+    }
     if (items[i]->kind == chat::MediaKind::kVideo) {
       auto frames = model.FitVideo(items[i]->bytes, items[i]->width, items[i]->height,
                                    items[i]->video_stated_width, items[i]->video_stated_height,
@@ -1644,7 +1715,7 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
         return Failure(400, std::format("video {}: {}", i, frames.error()), "invalid_media",
                        "messages");
       for (auto& frame : *frames) {
-        rows.emplace_back(std::size_t{frame.rows} * contract.width, 0.0F);
+        rows.emplace_back(std::size_t{frame.rows} * model.contract(frame.encoder).width, 0.0F);
         images.push_back(std::move(frame));
       }
       continue;
@@ -1657,7 +1728,7 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
     if (!fitted)
       return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
                      "messages");
-    rows.emplace_back(std::size_t{fitted->rows} * contract.width, 0.0F);
+    rows.emplace_back(std::size_t{fitted->rows} * model.contract(fitted->encoder).width, 0.0F);
     images.push_back(std::move(*fitted));
   }
   if (images.size() != rendered.media_first.size())
@@ -1667,7 +1738,7 @@ std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPro
                      .rows = images[i].rows,
                      .values = rows[i],
                      .digest = images[i].digest,
-                     .bidirectional = contract.spans != VisionSpans::kNone,
+                     .bidirectional = model.contract(images[i].encoder).spans != VisionSpans::kNone,
                      .grid_w = images[i].grid_w,
                      .grid_h = images[i].grid_h});
   return std::nullopt;
@@ -1689,66 +1760,56 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
                                             std::span<const std::int32_t> tokens) {
   std::vector<std::int32_t> out(tokens.begin(), tokens.end());
   std::size_t image = 0;
-  if (model.vision().audio) {
-    // Each audio window's rows keyed by its span's digest (PlanAudio).
-    std::size_t clip = 0;
-    for (const auto& item : rendered.validated_media) {
-      if (item.kind != chat::MediaKind::kAudio) continue;
+  std::size_t clip = 0;
+  // Nothing from the span at `image` on is compared (an unreachable media
+  // item, once intake has planned and fitted it): no state past it is
+  // reused. Never keyed by its placeholders, which two media would share.
+  const auto stop = [&] {
+    out.resize(image < rendered.media_first.size()
+                   ? std::min<std::size_t>(rendered.media_first[image], out.size())
+                   : out.size());
+    return out;
+  };
+  const VisionContract* contract = model.image();
+  for (const auto& item : rendered.validated_media) {
+    if (item.kind == chat::MediaKind::kAudio) {
+      // Each audio window's rows keyed by its span's digest (PlanAudio).
       const auto* plan =
           clip < rendered.audio_plans.size() ? rendered.audio_plans[clip++].get() : nullptr;
-      if (plan == nullptr) {
-        out.resize(image < rendered.media_first.size()
-                       ? std::min<std::size_t>(rendered.media_first[image], out.size())
-                       : out.size());
-        return out;
-      }
+      if (plan == nullptr) return stop();
       for (const auto& span : plan->spans) {
         if (image >= rendered.media_first.size()) return out;
         const std::uint32_t first = rendered.media_first[image++];
         KeyRows(span.digest, span.rows, first, out);
       }
+      continue;
     }
-    return out;
-  }
-  for (const auto& item : rendered.validated_media) {
+    if (item.kind != chat::MediaKind::kVideo && item.kind != chat::MediaKind::kImage) continue;
+    if (contract == nullptr) return stop();
     if (item.kind == chat::MediaKind::kVideo) {
       // Each sampled frame's rows by its frame's digest (slice P5).
-      auto sampling = chat::SampleVideo(model.vision().video, item.width, item.height,
+      auto sampling = chat::SampleVideo(contract->video, item.width, item.height,
                                         item.video_total_frames, item.video_fps, item.video_frames);
-      if (!sampling) {
-        out.resize(image < rendered.media_first.size()
-                       ? std::min<std::size_t>(rendered.media_first[image], out.size())
-                       : out.size());
-        return out;
-      }
+      if (!sampling) return stop();
       const auto content = base::Sha256().Update(std::as_bytes(std::span(item.bytes))).Finish();
       for (const auto index : sampling->indices) {
         if (image >= rendered.media_first.size()) return out;
-        const auto digest =
-            VideoFrameDigest(model.vision(), content, model.vision().spans != VisionSpans::kNone,
-                             index, sampling->frame);
+        const auto digest = VideoFrameDigest(
+            *contract, content, contract->spans != VisionSpans::kNone, index, sampling->frame);
         const std::uint32_t first = rendered.media_first[image++];
         KeyRows(digest, sampling->rows, first, out);
       }
       continue;
     }
-    if (item.kind != chat::MediaKind::kImage) continue;
     if (image >= rendered.media_first.size()) break;
-    const auto fitted = chat::FitSizeOf(
-        item.width, item.height, chat::WithMostPixels(model.vision().input, item.fit_pixels));
-    const auto digest =
-        MediaDigest(model.vision(), item.bytes, model.vision().spans != VisionSpans::kNone,
-                    fitted.value_or(chat::FittedSize{}));
-    const std::uint32_t first = rendered.media_first[image++];
+    const auto fitted = chat::FitSizeOf(item.width, item.height,
+                                        chat::WithMostPixels(contract->input, item.fit_pixels));
+    const auto digest = MediaDigest(*contract, item.bytes, contract->spans != VisionSpans::kNone,
+                                    fitted.value_or(chat::FittedSize{}));
     // Its rows: the fixed geometry's, or its fitted size's (a dynamic one).
     const auto rows = model.RowsOf(item.width, item.height, item.fit_pixels);
-    if (!rows) {
-      // Unreachable once intake has fitted the image; never keyed by its
-      // placeholders (two images would share them): nothing from it on is
-      // compared, so no state past it is reused.
-      out.resize(std::min<std::size_t>(first, out.size()));
-      return out;
-    }
+    if (!rows) return stop();
+    const std::uint32_t first = rendered.media_first[image++];
     KeyRows(digest, *rows, first, out);
   }
   return out;

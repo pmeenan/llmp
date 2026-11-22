@@ -263,7 +263,7 @@ new pin or source change.
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Llama 4 Scout GGUF UD-Q4_K_XL approved (text; F7a, APPR); gpt-oss-120b and Muse Glimmer 30B served; the rest (MiMo-2, Qwen3-Next, LFM2, MiniMax, Tiny-Aya, other Scout and gpt-oss formats) spec and importer only (M3.5; reference comparison open) | Scout: quality against llama.cpp, speed above or within D-085 (section below); others import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Llama 3.3 70B AWQ, GPTQ and compressed-tensors served (M3.5, F11-4, 2026-11-18) | Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors served (approved in `approvals.cc` since F11-4: 10,240 context, four owners; [F11-4](experiments/m35-f11-4/README.md)): teacher-forced against vLLM and an FP32 forward of the same weights, GPTQ and compressed-tensors pass and are quality-qualified (native 3–4× closer to the truth than BF16 vLLM); AWQ passes since F11-2a's F16 tiles for F16 models (0.00106 short, 0.00141 depth against vLLM's 0.0027/0.0030); 8K prefill now beats vLLM (AWQ 404 against 393, GPTQ 402 against 384 tok/s, F11-2a's prefill GEMM), and since F11-3 (2026-11-17, the affine decode products' K split over thread-block clusters) every speed cell passes D-085 against vLLM: C4 0.939 (AWQ), 0.921 (GPTQ), 0.923 (compressed-tensors), since F11-4's shared act-order gather 0.943 (GPTQ) and 0.941 (compressed-tensors), C1/C2/8K decode 0.93–0.95, [report](experiments/m35-f11-llama33-70b/README.md), [F11-3](experiments/m35-f11-3/README.md), [F11-2a](experiments/m35-f11-2a/README.md), [F11-2d](experiments/m35-f11-2d/README.md) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Vision towers (P3a, P3b-1b, P1c), E4B's audio tower (P4b: chat `input_audio` and `/v1/audio/transcriptions`) and P5b video are served; EmbeddingGemma-2 and the other encoders are not implemented and their chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Vision towers (P3a, P3b-1b, P1c), E4B's audio tower (P4b: chat `input_audio` and `/v1/audio/transcriptions`), E4B's vision tower beside it in one model (AUDIO-3) and P5b video are served; EmbeddingGemma-2 and the other encoders are not implemented and their chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
 | [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | `/v1/audio/speech` runs Qwen3-TTS 12 Hz 0.6B CustomVoice (P6a-2g, P6a-2h: quality gated against qwen-tts; speed at parity, RTF 0.67 to 1.03x upstream's); the rest is not implemented: `/v1/audio/transcriptions`, `/v1/videos` and other speech models refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
@@ -1698,6 +1698,19 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   Against llama.cpp, 0.022 / 0 hard / −0.16% PPL, within its own spread's bounds
   at all five geometries. Speed against llama-server on the same Spark: 8K/32K
   prefill +77%/+83%, decode +63%/+49%, C1/C2/C4 +45%/+26%/+13%.
+- **Images, and images beside audio (slice AUDIO-3, 2026-11-21,
+  [report](experiments/m35-audio3/README.md)):** the mmproj's vision tower
+  (`unsloth/gemma-4-E4B-it-GGUF@bfc15c38` `mmproj-BF16.gguf`, `--component vision`:
+  gemma4v with clipped linears and no standardization, artifact `dce0f365…`,
+  approved as `gemma-4-e4b-it-vision-bf16`) is within transformers' own BF16-vs-F32
+  spread on all seven images (rel RMS 0.0031–0.0073 against bounds 0.012–0.042).
+  `encoder = ["<vision>", "<audio>"]` serves both towers in one model: ten
+  image+clip turns (either order) teacher-forced on the BF16 decoder score mean
+  |dnll| 0.0003–0.0088 against the pooled bound 0.0371, top-1 agreement above every
+  bound, renderings token-identical to transformers'; each part's rows are
+  byte-identical beside another peer and a repeat is byte-identical. Its image rows
+  attend causally (mtmd's rule for the 1536/2560-wide LLMs). Speed is not gated
+  (the towers run as their single-encoder stages do).
 - **Not gated:** the w4a16 compressed-tensors exports import (E4B `8ee7d07c…`),
   but their gate against vLLM is owed. The other archived E2B and E4B formats
   normalize (`Gemma4SmallModelsTest`) but are not gated.
@@ -2400,8 +2413,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   rates (0.0107, 0.0132); the input passes the short prompt and bounds-p4b2's soxr HQ truth,
   and every WER gate and resampler check passes. It is recorded as failed, not re-gated
   ([report](experiments/m35-p4-audio/README.md#p4b-the-e4b-decoder-with-its-audio-tower)).
+- **Gemma 4 E4B image + audio (slice AUDIO-3):** the mmproj's vision tower beside its audio
+  tower in one model (`encoder` an array; one encoder a media kind), gated against
+  transformers on ten image+clip turns ([Gemma 4 E4B](#gemma-4-e4b-and-e2b),
+  [report](experiments/m35-audio3/README.md)).
 - **Status of the others (`not implemented`; scheduled, P3b-2/P5/AudioG/embeddings item):** no other encoder or embedding component,
-  mapping or runner exists besides the vision towers (P3a) and E4B's audio tower. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
+  mapping or runner exists besides the vision towers (P3a; E4B's, AUDIO-3) and E4B's audio tower. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
   or pooler, and the EmbeddingGemma-2 pooling head), whose expected values had no generator. The
   earlier rounds' audio host preprocessing (WAV windowing, log-mel) is test support
   (`tests/support/audio_pipeline.{h,cc}`) and is not checked against HF's feature extractor.

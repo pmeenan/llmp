@@ -206,4 +206,16 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
   };
 }
 
+std::vector<VisionEncoderBuild> ComponentVisionEncoderBuilds(
+    en::PagedNode& node, const std::filesystem::path& store,
+    const std::vector<std::string>& encoders, int index, std::uint64_t startup_cap,
+    std::optional<bool> audio_wrap_clip) {
+  std::vector<VisionEncoderBuild> out;
+  out.reserve(encoders.size());
+  for (const auto& encoder : encoders)
+    out.push_back(
+        ComponentVisionEncoderBuild(node, store, encoder, index, startup_cap, audio_wrap_clip));
+  return out;
+}
+
 }  // namespace llmp::runtime

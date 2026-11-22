@@ -4336,6 +4336,44 @@ configured spatial component, `import/image_pipeline.cc`
   `use_bidirectional_attention` "vision"), carried to the target's steps
   as `components::StepOptions::windowed_spans`; `none` (E2B, E4B: mtmd
   decodes their rows causally) and `all` (Gemma 3, absent) otherwise.
+  The mmproj states neither: the mapping takes mtmd's rule
+  (`mtmd_decode_use_non_causal`: causal for an LLM 1536 or 2560 wide, by
+  `clip.vision.projection_dim`), which every archived Gemma 4 release's
+  `use_bidirectional_attention` agrees with.
+- **Gemma 4 E2B and E4B (gemma4v with clipped linears, slice AUDIO-3):**
+  the same topology, 16 blocks of 768 for E4B, with two differences the
+  release's `vision_config` states (`use_clipped_linears: true`,
+  `standardize: false`): each block's seven linears (Q, K, V, O, gate, up,
+  down) are clipped, `projection.spatial` with `input_min`..`output_max`
+  read from the mmproj's one-element tensors as the audio tower's are
+  (`RecipeParam::tensor_value`; a tower without them, 26B-A4B's and 31B's,
+  leaves the parameters out and its stored spec unchanged), and the
+  standardization is a conditional step (`RecipeIf` on `v.std_bias`
+  present: llama.cpp gemma4v's). Its rows are causal in the LLM (above).
+  The mmproj's audio tower (`a.`, `mm.a.`) is another component's, left out
+  (`ignored_tensor_prefixes`), as the audio mapping leaves this one out.
+  Admission `gemma-4-e4b-it-vision-bf16` (211 tensors; the same source
+  receipt as the audio tower's: an encoder's admission is the approval of
+  its sources whose stored spec it carries, `ReadEncoderAdmission`). Gate
+  (pre-registered, not yet passed): the tower alone against transformers'
+  `Gemma4VisionModel` in F32 within its own BF16 spread on seven images
+  (`bounds-gemma4-e4b-v2.json`, docs/experiments/m35-audio3); its first
+  native encode currently fails at its stage's lease (a page-in), so E4B
+  images are not served yet.
+- **Several encoders (AUDIO-3).** A model entry's `encoder` may list
+  several (`ModelEntry::encoders`), each its own media kind: `VisionLlm`
+  holds one typed half per encoder (`VisionLlm::Half`: its contract,
+  `StagedExecution`, batch geometry and closure) on the same stream, the
+  model's closure, weights, reclaim candidates (a typed candidate names its
+  half in bits 59..61) and fences every half's. Setup builds every encoder
+  first, raises the LLM's media chunk to the most rows any takes and
+  refuses two encoders of one kind or bidirectional encoders that disagree
+  on their spans' layers. `image()` and `audio()` name each kind's
+  contract; a fitted image, frame or window records its encoder
+  (`VisionImage::encoder`), which `Encode` runs it on and whose spans rule
+  its `PromptMedia::bidirectional`. A request's media plan
+  (`PlanChatImages`, `FitPlannedImages`, `KeyedPromptTokens`) walks its
+  images, videos and clips in prompt order, each by its own contract.
 - **Qwen3-VL (qwen3vl_merger, slice P3b-1b):** the mapping's third
   topology (llama.cpp `tools/mtmd/models/qwen3vl.cpp`): `image.input` of a
   dynamic geometry on the 32-pixel cell (16-pixel patches merged 2x2;

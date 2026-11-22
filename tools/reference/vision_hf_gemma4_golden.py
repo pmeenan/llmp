@@ -111,7 +111,13 @@ def load(model_dir: Path, activation: str | None, device: str, dtype: str = "flo
     vision_config._attn_implementation = "eager"
     tower = m.Gemma4VisionModel(vision_config)
     embed = m.Gemma4MultimodalEmbedder(vision_config, config.text_config)
-    index = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
+    index_path = model_dir / "model.safetensors.index.json"
+    if index_path.exists():
+        index = json.loads(index_path.read_text())["weight_map"]
+    else:
+        # A release in one file (Gemma 4 E4B: model.safetensors, no index).
+        with safe_open(model_dir / "model.safetensors", framework="pt") as f:
+            index = {name: "model.safetensors" for name in f.keys()}
     state_t, state_e = {}, {}
     for name, shard in sorted(index.items()):
         for prefix, into in (("model.vision_tower.", state_t), ("model.embed_vision.", state_e)):

@@ -306,6 +306,33 @@ TEST_F(WeightFilesTest, OpenOnFirstNeedAndClosedWhenInactive) {
   EXPECT_TRUE(again) << Failed(again).value_or("");
 }
 
+// A request's lease over an inactive model's weights fails without a work
+// error (its page-ins read nothing); the refusal names the closed files.
+TEST_F(WeightFilesTest, ALeaseOverAnInactiveModelsWeightsSaysItsFilesAreClosed) {
+  Start(1);
+  ASSERT_FALSE(models_.empty());
+  ASSERT_TRUE(Load(0));
+  ASSERT_TRUE(node_->SetActive(0, false));
+  ASSERT_TRUE(node_->Evict(Extents(0)));
+  llmp::catalog::Closure closure;
+  ASSERT_TRUE(node_->Call(
+      [&]() -> Status {
+        const auto ids = Extents(0);
+        auto c = node_->catalog().ClosureOfExtents(ids);
+        if (!c) return std::unexpected("no closure");
+        closure = *c;
+        return {};
+      },
+      "a closure"));
+  const auto refused = node_->BeginRequest(0, closure, "a stage");
+  ASSERT_FALSE(refused);
+  const std::string why = Failed(refused).value_or("");
+  EXPECT_NE(why.find("found their file closed: the model is not active"), std::string::npos) << why;
+  ASSERT_TRUE(node_->SetActive(0, true));
+  ASSERT_TRUE(node_->BeginRequest(0, closure, "a stage"));
+  ASSERT_TRUE(node_->EndRequest(0));
+}
+
 TEST_F(WeightFilesTest, AReopenChecksEachShardsSize) {
   Start(1);
   ASSERT_FALSE(models_.empty());

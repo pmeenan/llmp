@@ -288,7 +288,7 @@ class VisionServingGpu : public ::testing::Test {
     cfg::ModelEntry llm;
     llm.name = "gemma3v";
     llm.artifact = *gemma;
-    llm.encoder = *vision;
+    llm.encoders = {*vision};
     cfg::ModelEntry away;
     away.name = "llama";
     away.artifact = *other;

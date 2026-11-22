@@ -127,10 +127,13 @@ struct MediaFitPlan {
     std::uint64_t peak = 0;    // the decode's own peak bytes
     std::uint64_t pixels = 0;  // an image's decoded pixels (its plan's)
   };
-  std::vector<const chat::ValidatedMediaItem*> items;  // the images and videos, in order
-  std::vector<chat::VideoSampling> samplings;          // a video's, by item
-  std::vector<Decode> decodes;                         // by item
-  std::size_t spans = 0;                               // each image one, each frame one
+  // The images, videos and audio clips, in order (a model with an image
+  // encoder and an audio one takes both kinds: AUDIO-3).
+  std::vector<const chat::ValidatedMediaItem*> items;
+  std::vector<chat::VideoSampling> samplings;  // a video's, by item
+  std::vector<Decode> decodes;                 // by item
+  std::vector<const AudioPlan*> clips;         // a clip's plan (ChatPrompt::audio_plans), by item
+  std::size_t spans = 0;                       // each image one, each frame one, each window one
   std::size_t videos = 0;
   std::uint64_t held = 0;  // the fitted pixels and rows
   std::uint64_t peak = 0;  // the largest decode's peak

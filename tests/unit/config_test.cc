@@ -1634,8 +1634,37 @@ TEST(NodeConfigTest, EncoderNamesAnArtifactModelsVisionEncoder) {
   const auto parsed = ParseNodeConfig(files, kAnchor);
   ASSERT_TRUE(parsed.has_value());
   ASSERT_THAT(parsed->models, SizeIs(1));
-  EXPECT_EQ(parsed->models[0].encoder, std::string(64, 'b'));
+  EXPECT_THAT(parsed->models[0].encoders, ElementsAre(std::string(64, 'b')));
   EXPECT_FALSE(parsed->models[0].overrides.contains("encoder"));
+}
+
+// AUDIO-3: a model with several encoders (an image one and an audio one)
+// names them as an array, in order; an empty or repeated list, a non-ID
+// entry and an encoder another model serves are refused.
+TEST(NodeConfigTest, EncoderTakesAnArrayOfEncoders) {
+  const std::string a(64, 'a'), b(64, 'b'), c(64, 'c');
+  const auto parse = [](const std::string& text) {
+    const std::vector<SourceText> files = {{.name = "a.toml", .text = text}};
+    return ParseNodeConfig(files, kAnchor);
+  };
+  const auto parsed = parse(std::format(
+      "schema_version = 2\n[models.m]\nartifact = \"{}\"\nencoder = [\"{}\", \"{}\"]\n", a, b, c));
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_THAT(parsed->models, SizeIs(1));
+  EXPECT_THAT(parsed->models[0].encoders, ElementsAre(b, c));
+  EXPECT_FALSE(parsed->models[0].overrides.contains("encoder"));
+  for (const std::string& list : {std::string("[]"), std::format("[\"{}\", \"{}\"]", b, b),
+                                  std::string("[\"x\"]"), std::format("[\"{}\", 3]", b)})
+    EXPECT_FALSE(parse(std::format("schema_version = 2\n[models.m]\nartifact = \"{}\"\n"
+                                   "encoder = {}\n",
+                                   a, list))
+                     .has_value())
+        << list;
+  EXPECT_FALSE(parse(std::format("schema_version = 2\n[models.m]\nartifact = \"{}\"\n"
+                                 "encoder = [\"{}\", \"{}\"]\n[models.n]\nartifact = \"{}\"\n"
+                                 "encoder = \"{}\"\n",
+                                 a, b, c, std::string(64, 'd'), c))
+                   .has_value());
 }
 
 }  // namespace

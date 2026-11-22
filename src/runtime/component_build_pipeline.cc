@@ -141,7 +141,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
     parts.architecture = composition->architecture();
     // An encoder serves a token stage's prompt only (P1c): refused, never
     // ignored, on a pipeline without one.
-    if (entry.encoder && !admission->token_component)
+    if (!entry.encoders.empty() && !admission->token_component)
       return Error("a composition without a token stage takes no encoder");
     if (admission->token_component) {
       // The LLM its component artifact serves, as an alias of that
@@ -187,7 +187,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       // (Branch::BeginSideStep) are measured at setup too.
       token_options.side_steps =
           token_options.hidden_prompts && admission->stages.kind == spec::PipelineKind::kSpeech;
-      if (entry.encoder) {
+      if (!entry.encoders.empty()) {
         // A token stage with its vision encoder (slice P1c: a decision
         // record's images), served as D-129's vision LLM is: its prompts
         // take the encoder's rows (injected prompts, its media chunk the
@@ -208,7 +208,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         };
         parts.token = std::make_unique<VisionLlm>(
             node, token, *settings, roles, index, std::move(inner), options.reader,
-            ComponentVisionEncoderBuild(node, store, *entry.encoder, index, options.startup_cap),
+            ComponentVisionEncoderBuilds(node, store, entry.encoders, index, options.startup_cap),
             layout);
       } else {
         parts.token = std::make_unique<Llm>(

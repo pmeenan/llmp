@@ -934,6 +934,18 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
         "the conversation's text holds the media marker <__media__> besides its media's own");
   if (!media.span_text.empty() && media.span_text.size() != media.rows.size())
     return refuse("a media rendering's span texts differ from its spans");
+  if (!media.part_wraps.empty() && media.part_wraps.size() != markers.size())
+    return refuse("a media rendering's wraps differ from its parts");
+  // Part m's wrap: its own, or the rendering's.
+  const auto wrap_of = [&](std::size_t m) {
+    struct View {
+      std::string_view begin, end;
+      bool wrap_clip;
+    };
+    if (media.part_wraps.empty()) return View{media.begin, media.end, media.wrap_clip};
+    const auto& w = media.part_wraps[m];
+    return View{w.begin, w.end, w.wrap_clip};
+  };
   for (const std::size_t at : markers)
     for (const auto& special : in.specials)
       if (special.offset < at + kMediaMarker.size() && at < special.offset + special.length)
@@ -941,13 +953,16 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
   Rendered out;
   out.boundaries = std::move(in.boundaries);
   std::size_t added = 0;
-  for (std::size_t m = 0; m < media.rows.size(); ++m) {
-    const std::uint64_t rows = media.rows[m];
-    if (rows == 0) return refuse("a media span takes no rows");
-    const std::size_t before = media.span_text.empty() ? 0 : media.span_text[m].size();
-    if (__builtin_add_overflow(added, ((rows + 1) * media.begin.size()) + media.end.size() + before,
-                               &added))
-      return refuse("the images' rows overflow the rendering");
+  for (std::size_t part = 0; part < markers.size(); ++part) {
+    const auto wrap = wrap_of(part);
+    for (std::size_t m = first_span[part]; m < first_span[part + 1]; ++m) {
+      const std::uint64_t rows = media.rows[m];
+      if (rows == 0) return refuse("a media span takes no rows");
+      const std::size_t before = media.span_text.empty() ? 0 : media.span_text[m].size();
+      if (__builtin_add_overflow(added, ((rows + 1) * wrap.begin.size()) + wrap.end.size() + before,
+                                 &added))
+        return refuse("the images' rows overflow the rendering");
+    }
   }
   out.text.reserve(in.text.size() + added);
   out.specials.reserve(in.specials.size() + added);
@@ -974,12 +989,13 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     };
     // Each span (an image, an audio window) in its own wrap, or a clip's
     // windows back to back in one (MediaRender::wrap_clip, mtmd's).
+    const auto wrap = wrap_of(m);
     for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
       if (!media.span_text.empty()) out.text.append(media.span_text[span]);
-      if (!media.wrap_clip || span == first_span[m]) mark(media.begin);
+      if (!wrap.wrap_clip || span == first_span[m]) mark(wrap.begin);
       out.media.push_back(out.specials.size());
-      for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(media.begin);
-      if (!media.wrap_clip || span + 1 == first_span[m + 1]) mark(media.end);
+      for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(wrap.begin);
+      if (!wrap.wrap_clip || span + 1 == first_span[m + 1]) mark(wrap.end);
     }
     from = at + kMediaMarker.size();
   }
@@ -1009,7 +1025,8 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
   if (HasStructuredContent(conversation)) {
     auto projected = ProjectContent(conversation, native_ == nullptr || native_->supports_tools,
                                     conversation.media != nullptr,
-                                    conversation.media != nullptr && conversation.media->audio);
+                                    conversation.media != nullptr && conversation.media->audio,
+                                    conversation.media != nullptr && conversation.media->mixed);
     if (!projected) {
       return std::unexpected(projected.error());
     }

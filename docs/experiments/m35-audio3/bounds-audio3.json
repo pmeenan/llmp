@@ -1,0 +1,237 @@
+{
+ "bounds": {
+  "photo+lights": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 38,
+   "min_agree_target": 36,
+   "positions": 40
+  },
+  "photo+sp03": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 21,
+   "min_agree_target": 20,
+   "positions": 22
+  },
+  "shapes+forecast": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 74,
+   "min_agree_target": 70,
+   "positions": 78
+  },
+  "shapes+library": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 47,
+   "min_agree_target": 45,
+   "positions": 50
+  },
+  "small+sp01": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 33,
+   "min_agree_target": 31,
+   "positions": 35
+  },
+  "small+sp04": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 46,
+   "min_agree_target": 44,
+   "positions": 49
+  },
+  "tall+sp02": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 35,
+   "min_agree_target": 33,
+   "positions": 37
+  },
+  "tall+sp05": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 13,
+   "min_agree_target": 12,
+   "positions": 14
+  },
+  "wide+garden": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 93,
+   "min_agree_target": 89,
+   "positions": 98
+  },
+  "wide+sp06": {
+   "mean_abs_nll": 0.037135397652825836,
+   "min_agree": 42,
+   "min_agree_target": 40,
+   "positions": 45
+  }
+ },
+ "format": "llmp-audio3-bounds/1",
+ "pool": {
+  "f32_repeat_max": 0.0,
+  "max": 0.037135397652825836,
+  "mean": 0.017944325216480705,
+  "min_agree_fraction": 0.9545454545454546,
+  "min_agree_target_fraction": 0.9090909090909091,
+  "n": 10,
+  "samples": [
+   {
+    "bf16_agree": 39,
+    "bf16_agree_target": 38,
+    "f32_agree_target": 39,
+    "f32_repeat": 0.0,
+    "image_tokens": 130,
+    "input": "photo+lights",
+    "loo_max": 0.037135397652825836,
+    "order": "image-first",
+    "parts": [
+     "photo.jpg",
+     "lights.wav"
+    ],
+    "positions": 40,
+    "spread": 0.020111111906155166
+   },
+   {
+    "bf16_agree": 49,
+    "bf16_agree_target": 48,
+    "f32_agree_target": 49,
+    "f32_repeat": 0.0,
+    "image_tokens": 80,
+    "input": "shapes+library",
+    "loo_max": 0.037135397652825836,
+    "order": "audio-first",
+    "parts": [
+     "library.wav",
+     "shapes.png"
+    ],
+    "positions": 50,
+    "spread": 0.010894453907705515
+   },
+   {
+    "bf16_agree": 35,
+    "bf16_agree_target": 34,
+    "f32_agree_target": 34,
+    "f32_repeat": 0.0,
+    "image_tokens": 77,
+    "input": "small+sp01",
+    "loo_max": 0.037135397652825836,
+    "order": "image-first",
+    "parts": [
+     "small.png",
+     "spread/sp01.wav"
+    ],
+    "positions": 35,
+    "spread": 0.017725617812936374
+   },
+   {
+    "bf16_agree": 37,
+    "bf16_agree_target": 36,
+    "f32_agree_target": 36,
+    "f32_repeat": 0.0,
+    "image_tokens": 90,
+    "input": "tall+sp02",
+    "loo_max": 0.037135397652825836,
+    "order": "audio-first",
+    "parts": [
+     "spread/sp02.wav",
+     "tall.png"
+    ],
+    "positions": 37,
+    "spread": 0.007896062664798779
+   },
+   {
+    "bf16_agree": 98,
+    "bf16_agree_target": 96,
+    "f32_agree_target": 96,
+    "f32_repeat": 0.0,
+    "image_tokens": 190,
+    "input": "wide+garden",
+    "loo_max": 0.037135397652825836,
+    "order": "image-first",
+    "parts": [
+     "wide.png",
+     "garden.wav"
+    ],
+    "positions": 98,
+    "spread": 0.002741037386364293
+   },
+   {
+    "bf16_agree": 21,
+    "bf16_agree_target": 20,
+    "f32_agree_target": 21,
+    "f32_repeat": 0.0,
+    "image_tokens": 130,
+    "input": "photo+sp03",
+    "loo_max": 0.03291544840103159,
+    "order": "audio-first",
+    "parts": [
+     "spread/sp03.wav",
+     "photo.jpg"
+    ],
+    "positions": 22,
+    "spread": 0.037135397652825836
+   },
+   {
+    "bf16_agree": 78,
+    "bf16_agree_target": 77,
+    "f32_agree_target": 77,
+    "f32_repeat": 0.0,
+    "image_tokens": 80,
+    "input": "shapes+forecast",
+    "loo_max": 0.037135397652825836,
+    "order": "image-first",
+    "parts": [
+     "shapes.png",
+     "forecast.wav"
+    ],
+    "positions": 78,
+    "spread": 0.008150748352059072
+   },
+   {
+    "bf16_agree": 48,
+    "bf16_agree_target": 47,
+    "f32_agree_target": 48,
+    "f32_repeat": 0.0,
+    "image_tokens": 77,
+    "input": "small+sp04",
+    "loo_max": 0.037135397652825836,
+    "order": "audio-first",
+    "parts": [
+     "spread/sp04.wav",
+     "small.png"
+    ],
+    "positions": 49,
+    "spread": 0.02834102108445633
+   },
+   {
+    "bf16_agree": 14,
+    "bf16_agree_target": 13,
+    "f32_agree_target": 13,
+    "f32_repeat": 0.0,
+    "image_tokens": 90,
+    "input": "tall+sp05",
+    "loo_max": 0.037135397652825836,
+    "order": "image-first",
+    "parts": [
+     "tall.png",
+     "spread/sp05.wav"
+    ],
+    "positions": 14,
+    "spread": 0.03291544840103159
+   },
+   {
+    "bf16_agree": 45,
+    "bf16_agree_target": 44,
+    "f32_agree_target": 44,
+    "f32_repeat": 0.0,
+    "image_tokens": 190,
+    "input": "wide+sp06",
+    "loo_max": 0.037135397652825836,
+    "order": "image-first",
+    "parts": [
+     "wide.png",
+     "spread/sp06.wav"
+    ],
+    "positions": 45,
+    "spread": 0.013532352996474099
+   }
+  ],
+  "sd": 0.011558804947911524
+ },
+ "rule": "Rule, written before any native run from the arms of\ntools/reference/mixed_gemma4_golden.py (transformers' Gemma4ForConditionalGeneration\non google/gemma-4-E4B-it, eager attention, one user turn holding one image\n(fitted as llama.cpp mtmd fits it) and one audio clip, the instruction\nafter both; the F32 arm's greedy answer, at most 96 new tokens, teacher-forced\nas the assistant's answer in every arm). The arms are F32 (the truth), F32\nagain (repeatability: the F32-vs-F32 distance) and BF16 (the whole model in\nBF16). The AUDIO-G rule (docs/experiments/m35-p4-audio/README.md,\n\"Multi-sample precision spreads\") applies, the pool being these samples:\n\n- a sample's spread is the mean |dlog-prob| of the answer's tokens over the\n  answer positions, BF16 against F32 (float64 log-softmax each);\n- score bound (mean_abs_nll) on a sample: the larger of its own spread and\n  the largest spread among the OTHER samples (leave-one-out: a sample never\n  sets its own bound's pool). The pool is not independent draws (images and\n  clips repeat across samples), so this is a conservative extreme, not a\n  stated probability;\n- top-1 agreement bound (min_agree): the smaller of the sample's own BF16\n  count (positions where BF16's argmax equals F32's argmax) and\n  floor(positions x the pool's lowest BF16 agreement fraction). The answer\n  is F32's greedy text, so F32's argmax is the target at nearly every\n  position; min_agree_target is the same rule counting argmax == the scored\n  target token (what a native Score counts), for the positions where the\n  re-tokenized answer's target is not F32's argmax.\n\nAlso recorded, as the truth's own variance (not a bound): the F32-vs-F32\nrepeat distance (0 when the stack is deterministic)."
+}

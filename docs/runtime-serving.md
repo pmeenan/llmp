@@ -452,6 +452,30 @@ larger error). Clef-Flash's image records run 1.3 to 1.6 times slower than the
 references, the encoder up to half of a record (owed). The fit is llama.cpp mtmd's, so a record
 equals upstream's only for 32-aligned images of 64 to 2,304 cells.
 
+### Several encoders (AUDIO-3)
+
+`encoder` may be an array of encoder IDs, one model taking each one's
+media kind: Gemma 4 E4B serves its mmproj's vision tower and audio tower
+(`encoder = ["<vision>", "<audio>"]`, each imported with its own
+`--component`). Each kind has at most one encoder (two of one kind, or
+bidirectional encoders that disagree on the LLM layers their rows attend
+on, are refused at startup). `/v1/models` lists every modality its
+encoders take (`["text","image","audio"]`).
+
+- **A request with both kinds** renders its parts in prompt order, each in
+  its own encoder's wrap (`MediaRender::part_wraps`; a clip's windows its
+  spans, as below). Intake bounds images as below and clips as an audio
+  model does; no estimate of a clip's rows refuses it before the rendering
+  counts every part's exactly. The context's fit shrinks only the new
+  images and videos; clips keep their rows. Each span is fitted, encoded
+  by its own encoder (`VisionImage::encoder`) and keyed by its own
+  digest, so an image's and a clip's rows are independent of their peer
+  and a follow-up turn reuses both. The response's `llmp` holds both
+  `images` and `audio`.
+- **What it cannot compute refuses:** an audio part to a model without an
+  audio encoder, an image or video part to one without an image encoder,
+  `400` (`unsupported_content_type`).
+
 ### Audio encoders
 
 An `encoder` may instead be an audio tower: the GGUF mmproj imported with
