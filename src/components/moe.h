@@ -47,7 +47,8 @@ namespace llmp::components::moe {
 // SwiGLU's `limit` (ir::GluKind::kSwiGluClamp: silu(min(gate, limit)) ·
 // clamp(up, -limit, limit)).
 ir::TensorId EmitGlu(ir::Builder& b, ir::TensorId h, ir::TensorId gate, ir::TensorId up,
-                     ir::TensorId down, ir::GluKind kind, float limit = 0.0F);
+                     ir::TensorId down, ir::GluKind kind, float limit = 0.0F,
+                     std::uint64_t hidden = 0);
 // The same over decoded weights ([width, hidden] gate and up, [hidden,
 // width] down, GGML order) and `rows` rows of h.
 std::vector<double> GluReference(std::span<const double> h, std::span<const float> gate,

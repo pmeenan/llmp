@@ -514,11 +514,13 @@ std::expected<void, std::string> CheckRole(
       std::cmp_greater(in.params.Int("rows"), s.ne[1])) {
     return Refused("head.linear rows exceed the weight's vocabulary");
   }
+  const bool trellis_padded = format::IsTrellisTiles(f.format.layout);
   bool same = s.rank == r.rank || (r.rank == 2 && r.ne.at(1) == 1 && s.rank == 1) ||
               (r.rank == 1 && s.rank == 2 && s.ne.at(1) == 1);
   const std::size_t check_dims = std::min<std::size_t>(r.rank, s.rank);
   for (std::size_t d = 0; same && d < check_dims; ++d) {
-    same = r.ne.at(d) == 0 || r.ne.at(d) == s.ne.at(d);
+    same = r.ne.at(d) == 0 || r.ne.at(d) == s.ne.at(d) ||
+           (trellis_padded && d < 2 && Pad(r.ne.at(d), 128) == s.ne.at(d));
   }
   if (!same) {
     return Refused(std::format("{} is [{}, {}, {}, {}], not the shape its parameters imply", what(),

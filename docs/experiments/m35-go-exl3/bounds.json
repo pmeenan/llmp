@@ -1,0 +1,11 @@
+{
+  "format": "llmp-logit-bounds/1",
+  "note": "GO-EXL3 pre-registered ExLlamaV3 pairwise bounds (c0, c512, c8): worst pair mean|dNLL|=0.096721, hard=41, |PPL delta|=2.3200%",
+  "bounds": {
+    "expected_targets": 4092,
+    "near_tie": 0.5,
+    "max_hard_mismatches": 123,
+    "max_mean_abs_nll_diff": 0.121,
+    "max_abs_ppl_delta_pct": 4.6401
+  }
+}

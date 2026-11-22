@@ -204,31 +204,34 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const bool ungated = Ungated(f.instance);
   ir::TensorId down{};
   if (act == "relu2") {
+    const std::uint64_t hidden = Hidden(f.instance);
+    const std::uint64_t width = Desc(b, h).ne(0);
     if (ungated) {
-      const ir::TensorId u = b.MatMul(w(kUp), h);
+      const ir::TensorId u = defs::Linear(b, w(kUp), h, hidden);
       const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
-      down = b.MatMul(w(kDown), b.Mul(r, r));
+      down = defs::Linear(b, w(kDown), b.Mul(r, r), width);
     } else {
       ir::TensorId g{};
       ir::TensorId u{};
       if (gated) {
-        g = b.MatMul(w(kGate), h);
-        u = b.MatMul(w(kUp), h);
+        g = defs::Linear(b, w(kGate), h, hidden);
+        u = defs::Linear(b, w(kUp), h, hidden);
       } else {
-        const ir::TensorId pair = b.MatMul(w(kUp), h);
+        const ir::TensorId pair = defs::Linear(b, w(kUp), h, 2 * hidden);
         const ir::TensorDesc pd = Desc(b, pair);
-        const std::uint64_t hidden = pd.ne(0) / 2;
+        const std::uint64_t half_hidden = pd.ne(0) / 2;
         const std::uint64_t rows = pd.ne(1);
-        const format::Shape half = Shape({hidden, rows});
+        const format::Shape half = Shape({half_hidden, rows});
         g = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half), 0));
-        u = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half), hidden * pd.nb[0]));
+        u = b.Cont(
+            b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half), half_hidden * pd.nb[0]));
       }
       const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
-      down = b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u));
+      down = defs::Linear(b, w(kDown), b.Mul(b.Mul(r, r), u), width);
     }
   } else {
     const ir::TensorId gate = gated ? w(kGate) : ir::TensorId{};
-    down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance));
+    down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance), 0.0F, Hidden(f.instance));
   }
   if (conv.enabled()) {
     down =

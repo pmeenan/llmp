@@ -328,6 +328,16 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                    out.format.layout != format::Layout::kDense || out.format.shape.rank != 3 ||
                    out.format.stacked != 1 || !IsFoldSourceEncoding(out.format.encoding))))
         return std::unexpected(Bad("invalid indexed kv_b split"));
+      if (out.trim_zero_tail &&
+          (out.permutation || out.fold || out.transpose || relaid || out.kv_split ||
+           out.separate_tensor_scale || out.parts.size() != 1 ||
+           assembly.part != format::PartRole::kData ||
+           (kind != PartAssemblyKind::kCopy && kind != PartAssemblyKind::kMatrices) ||
+           out.format.layout != format::Layout::kDense || out.format.stacked != 1 ||
+           !IsFoldSourceEncoding(out.format.encoding) ||
+           (kind == PartAssemblyKind::kCopy && out.format.shape.rank != 1) ||
+           (kind == PartAssemblyKind::kMatrices && out.format.shape.rank != 2)))
+        return std::unexpected(Bad("invalid indexed trimmed zero-tail assembly"));
       // Each of a split's pair reads the source once: bit 1 is any other use.
       const std::uint8_t use =
           kvb ? (out.kv_split->values ? std::uint8_t{4} : std::uint8_t{2}) : std::uint8_t{1};
@@ -380,7 +390,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             // A transpose's source holds the output's shape transposed.
             auto shape = out.format.shape;
             if (out.transpose) std::swap(shape.ne[0], shape.ne[1]);
-            valid = out.fold
+            const auto pad128 = [](std::uint64_t n) { return ((n + 127U) / 128U) * 128U; };
+            valid = out.trim_zero_tail ? (t.format.layout == format::Layout::kDense &&
+                                          t.format.shape.rank == 1 && out.format.shape.rank == 1 &&
+                                          out.format.shape.ne[0] < t.format.shape.ne[0] &&
+                                          pad128(out.format.shape.ne[0]) == t.format.shape.ne[0])
+                    : out.fold
                         ? (IsFoldSourceEncoding(t.format.encoding) &&
                            out.format.encoding == format::Encoding::kF32 &&
                            SameEncoding(as_output, out.format) &&
@@ -406,9 +421,16 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                 t.format.shape.ne[0] == out.format.shape.ne[0] &&
                 assembly.part != format::PartRole::kTensorScale && Add(rows, t.format.shape.ne[1]);
             break;
-          case PartAssemblyKind::kMatrices:
+          case PartAssemblyKind::kMatrices: {
+            const auto pad128 = [](std::uint64_t n) { return ((n + 127U) / 128U) * 128U; };
             valid =
-                relaid
+                out.trim_zero_tail
+                    ? (out.format.layout == format::Layout::kDense && out.format.stacked == 1 &&
+                       out.format.shape.rank == 2 && t.format.shape.rank == 1 &&
+                       out.format.shape.ne[0] < t.format.shape.ne[0] &&
+                       pad128(out.format.shape.ne[0]) == t.format.shape.ne[0] &&
+                       out.format.shape.ne[1] == assembly.sources.size())
+                : relaid
                     ? (t.format.shape.rank == 2 && t.format.shape.ne[0] == out.format.shape.ne[0] &&
                        t.format.shape.ne[1] * out.format.stacked == out.format.shape.ne[1] &&
                        out.format.shape.ne[2] * out.format.stacked == assembly.sources.size())
@@ -421,6 +443,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                          out.format.shape.rank == 2 && t.format.shape.rank == 1 &&
                          out.format.shape.ne[1] == assembly.sources.size())));
             break;
+          }
           case PartAssemblyKind::kScalars:
             valid = true;  // checked above: a 4-byte tensor scale each
             break;
@@ -468,8 +491,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         // in scale atoms where the table is relaid into them (its codes keep
         // their rows: scale atoms' codes are split's).
         auto pack = t.affine_pack;
-        if (pack && atoms && (pack->kind == AffinePackKind::kTransposePlanes ||
-                              pack->kind == AffinePackKind::kDeinterleavePlanes))
+        if (pack && atoms &&
+            (pack->kind == AffinePackKind::kTransposePlanes ||
+             pack->kind == AffinePackKind::kDeinterleavePlanes))
           pack->scale_atoms = true;
         // A narrower stored scale part's elements (a tensor scale's one, a
         // block-FP8 matrix's block scales), each widened to F32.
@@ -502,18 +526,21 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             : out.fold
                 ? PartRoutePlan::Fold(*out.fold, t.extent.bytes / elem_size, t.format.encoding)
             : atoms ? PartRoutePlan::ScaleAtoms(matrix_rows, cols)
-                    : PartRoutePlan::Copy(t.extent.bytes);
+            : out.trim_zero_tail
+                ? PartRoutePlan::TrimZeroTail(t.extent.bytes, out.format.shape.ne[0] * elem_size)
+                : PartRoutePlan::Copy(t.extent.bytes);
         const auto t_part = t.affine_pack ? ([&]() -> std::optional<format::PartExtent> {
           const auto p = format::PartsOf(t.format);
           return p ? p->Find(t.part) : std::nullopt;
         }())
                                           : std::nullopt;
-        const std::uint64_t produced = kvb                ? (route ? route->output_bytes() : 0U)
-                                       : t.affine_pack    ? (t_part ? t_part->bytes : 0U)
-                                       : is_csf           ? (matrix_rows * cols)
-                                       : t.scalar_storage ? stored_elements * 4U
-                                       : out.fold         ? (t.extent.bytes / elem_size) * 4U
-                                                          : t.extent.bytes;
+        const std::uint64_t produced = kvb                  ? (route ? route->output_bytes() : 0U)
+                                       : t.affine_pack      ? (t_part ? t_part->bytes : 0U)
+                                       : is_csf             ? (matrix_rows * cols)
+                                       : t.scalar_storage   ? stored_elements * 4U
+                                       : out.fold           ? (t.extent.bytes / elem_size) * 4U
+                                       : out.trim_zero_tail ? out.format.shape.ne[0] * elem_size
+                                                            : t.extent.bytes;
         // The output range it writes in (an interleaved lane's rows' span).
         const std::uint64_t span = route ? route->span() : 0;
         if (!route || route->input_bytes() != t.extent.bytes || route->output_bytes() != produced ||

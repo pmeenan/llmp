@@ -47,6 +47,7 @@
 #include "base/sha256.h"
 #include "base/xxh3.h"
 #include "compiler_inventory.h"
+#include "components/defs.h"
 #include "components/step.h"
 #include "corpus_score.h"
 #include "engine/component_source.h"
@@ -60,6 +61,7 @@
 #include "ir/builder.h"
 #include "kernels/exl3/launch.h"
 #include "kernels/exl3/selected_source.h"
+#include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/step_program.h"
@@ -4158,6 +4160,267 @@ TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
       coop = coop || selected.implementation->name == "exl3.device.moe.coop";
     EXPECT_TRUE(coop);
   }
+}
+
+// Generic padded-width EXL3 product execution (GO-EXL3): logical [192, 192]
+// linear backed by a 128-aligned [256, 256] EXL3 mul1 4-bit trellis, run via
+// components::defs::Linear (Op::kPad -> Op::kMatMul -> View -> Cont) at decode
+// (1 row) and prefill (16 rows). Verifies exact logical output width 192,
+// agreement with the CPU reference over the [0..192) submatrix, and zero
+// leakage from non-zero padded suh/svh/weight entries.
+TEST(ComponentRunnerExl3Gpu, Exl3PaddedWidthLinearMatchesReference) {
+  namespace ex = llmp::kernels::exl3;
+  namespace fmt = llmp::format;
+  namespace ir = llmp::ir;
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const int device = 0;
+  ASSERT_EQ(cudaSetDevice(device), cudaSuccess);
+  auto packed_cap = ex::QueryPackedCapacity(device);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto gemv_cap = ex::QueryGemvCapacity(device);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto generic_source =
+      ex::SelectedSource(ex::FrozenCache::k45O, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(generic_source.has_value()) << generic_source.error();
+
+  auto declarations = kg::Implementations();
+  for (auto& impl : (*generic_source)->Implementations()) {
+    declarations.push_back(std::move(impl));
+  }
+  auto registry = llmp::execution::Registry::Create(std::move(declarations));
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(device);
+  ASSERT_TRUE(execution.has_value()) << execution.error().detail;
+  auto stream = (*execution)->CreateStream();
+  ASSERT_TRUE(stream.has_value()) << stream.error().detail;
+
+  std::vector<void*> device_allocs;
+  const auto cleanup = [&]() {
+    for (void* p : device_allocs) cudaFree(p);
+  };
+  const auto alloc_dev = [&](std::size_t bytes) -> std::uint64_t {
+    void* p = nullptr;
+    const std::size_t n = std::max<std::size_t>(bytes, 256);
+    EXPECT_EQ(cudaMalloc(&p, n), cudaSuccess);
+    device_allocs.push_back(p);
+    return reinterpret_cast<std::uint64_t>(p);
+  };
+
+  constexpr std::size_t kGgmlWorkspace = 64ULL << 20U;
+  auto ggml_launch = kg::LaunchContext::Create(
+      device, **execution, *stream,
+      {.base = alloc_dev(kGgmlWorkspace), .size = llmp::base::Bytes{kGgmlWorkspace}});
+  ASSERT_TRUE(ggml_launch.has_value()) << ggml_launch.error().detail;
+
+  constexpr std::uint64_t kLogicalK = 192;
+  constexpr std::uint64_t kLogicalN = 192;
+  constexpr std::uint64_t kPadK = 256;
+  constexpr std::uint64_t kPadN = 256;
+
+  const fmt::TensorFormat w_fmt{
+      .encoding = fmt::Encoding::kExl3Trellis,
+      .params = {.k_bits = 4, .codebook = fmt::Codebook::kMul1, .tensor_scale = false},
+      .layout = fmt::Layout::kExl3Tiles,
+      .shape = *fmt::ShapeOf(std::array<std::uint64_t, 2>{kPadK, kPadN})};
+  const auto parts = fmt::PartsOf(w_fmt);
+  ASSERT_TRUE(parts.has_value());
+  const std::size_t codes_bytes =
+      static_cast<std::size_t>(parts->Find(fmt::PartRole::kCodes)->bytes);
+  const std::size_t suh_bytes =
+      static_cast<std::size_t>(parts->Find(fmt::PartRole::kInputSigns)->bytes);
+  const std::size_t svh_bytes =
+      static_cast<std::size_t>(parts->Find(fmt::PartRole::kOutputSigns)->bytes);
+  const std::size_t marker_bytes =
+      static_cast<std::size_t>(parts->Find(fmt::PartRole::kCodebookMarker)->bytes);
+
+  std::vector<std::byte> host_codes(codes_bytes);
+  std::vector<std::byte> host_suh(suh_bytes);
+  std::vector<std::byte> host_svh(svh_bytes);
+  std::vector<std::byte> host_marker(marker_bytes, std::byte{0});
+  std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  const auto next_u32 = [&]() -> std::uint32_t {
+    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<std::uint32_t>(rng >> 32U);
+  };
+  for (std::size_t i = 0; i < codes_bytes; ++i) {
+    host_codes[i] = static_cast<std::byte>(next_u32() & 0xFFU);
+  }
+  const auto fill_signs = [&](std::vector<std::byte>& dst, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+      const float v = (next_u32() & 1U) != 0U ? 0.125F : -0.125F;
+      const __half h = __float2half(v);
+      std::memcpy(dst.data() + i * sizeof(__half), &h, sizeof(__half));
+    }
+  };
+  // Fill all 256 entries of suh and svh (including padded [192..255]) with
+  // non-zero values to prove padding never leaks into the logical 192 output.
+  fill_signs(host_suh, kPadK);
+  fill_signs(host_svh, kPadN);
+
+  std::vector<float> decoded_w(static_cast<std::size_t>(kPadK * kPadN));
+  DecodeExl3ExpertRowsCpu(w_fmt, host_codes, host_suh, host_svh, decoded_w);
+
+  const auto d_codes = alloc_dev(codes_bytes);
+  const auto d_suh = alloc_dev(suh_bytes);
+  const auto d_svh = alloc_dev(svh_bytes);
+  const auto d_marker = alloc_dev(marker_bytes);
+  const auto d_persistent = alloc_dev((*generic_source)->persistent_bytes());
+  ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_codes), host_codes.data(), codes_bytes,
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_suh), host_suh.data(), suh_bytes,
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_svh), host_svh.data(), svh_bytes,
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_marker), host_marker.data(), marker_bytes,
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+
+  auto exl3_launch =
+      (*generic_source)
+          ->Launch(device, **execution, *stream,
+                   {.base = d_persistent, .bytes = (*generic_source)->persistent_bytes()});
+  ASSERT_TRUE(exl3_launch.has_value()) << exl3_launch.error().detail;
+
+  for (const std::uint32_t rows : {1U, 16U}) {
+    SCOPED_TRACE(std::format("rows={}", rows));
+    std::vector<float> host_x(static_cast<std::size_t>(kLogicalK) * rows);
+    for (float& v : host_x) {
+      v = (static_cast<float>(next_u32() & 0xFFFFU) / 32768.0F) - 1.0F;
+    }
+    // Reference: exact product over logical [0..192) input and [0..192) output.
+    std::vector<float> expected_y(static_cast<std::size_t>(kLogicalN) * rows, 0.0F);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      for (std::uint64_t j = 0; j < kLogicalN; ++j) {
+        double sum = 0.0;
+        for (std::uint64_t i = 0; i < kLogicalK; ++i) {
+          sum += static_cast<double>(host_x[r * kLogicalK + i]) *
+                 static_cast<double>(decoded_w[j * kPadK + i]);
+        }
+        expected_y[r * kLogicalN + j] = static_cast<float>(sum);
+      }
+    }
+
+    ir::Builder b;
+    const ir::WeightRef w_ref{.stage = 0, .component = 0, .role = 0, .layer = 0};
+    const auto w_id = b.Weight(w_fmt, w_ref, "w");
+    const auto x_id =
+        b.Input(ir::Dense(fmt::Encoding::kF32,
+                          *fmt::ShapeOf(std::array<std::uint64_t, 2>{kLogicalK, rows})),
+                "x");
+    const auto y_id = co::defs::Linear(b, w_id, x_id, kLogicalN);
+    ASSERT_EQ(b.tensor(y_id).ne(0), kLogicalN);
+    ASSERT_EQ(b.tensor(y_id).ne(1), rows);
+    b.Output(y_id);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    co::StepGraph step{std::move(*graph), {}, {}, {}};
+    step.weights.push_back({.tensor = w_id,
+                            .ref = w_ref,
+                            .parts = {{"w.trellis", fmt::PartRole::kCodes},
+                                      {"w.suh", fmt::PartRole::kInputSigns},
+                                      {"w.svh", fmt::PartRole::kOutputSigns},
+                                      {"w.mul1", fmt::PartRole::kCodebookMarker}}});
+    step.inputs.push_back({.tensor = x_id, .kind = co::InputKind::kTokens});
+    step.logits = y_id;
+
+    pl::Policy policy;
+    policy.vector_rows = 16;
+    const pl::StepShape shape{
+        .phase = rows == 1U ? pl::Phase::kDecode : pl::Phase::kPrefill,
+        .segments = {{.slot = 0, .rows = rows, .past = 0, .read_cells = 256, .outputs = rows}}};
+    pl::PlanOptions plan_opts;
+    plan_opts.staged = std::vector<ir::TensorId>{x_id};
+    plan_opts.written = &kg::WrittenBytes;
+    plan_opts.within = &kg::WithinRoot;
+    plan_opts.shape = &shape;
+    auto plan = pl::Plan(step.graph.Clone(), *registry,
+                         {.device_class = "sm_121",
+                          .arch = static_cast<std::uint32_t>(packed_cap->arch),
+                          .tuned = (*generic_source)->Tuning(packed_cap->arch),
+                          .preferred = {}},
+                         policy, plan_opts);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    kn::Addresses addresses;
+    addresses.weight = [&](const ir::WeightRef&, fmt::PartRole role) -> std::uint64_t {
+      switch (role) {
+        case fmt::PartRole::kCodes:
+          return d_codes;
+        case fmt::PartRole::kInputSigns:
+          return d_suh;
+        case fmt::PartRole::kOutputSigns:
+          return d_svh;
+        case fmt::PartRole::kCodebookMarker:
+          return d_marker;
+        default:
+          return 0;
+      }
+    };
+    addresses.weight_alignment = [](const ir::WeightRef&, fmt::PartRole) { return 256ULL; };
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(**ggml_launch);
+    const kg::LowerOptions lower_opts{.selected_source = generic_source->get()};
+    auto measured =
+        kg::LowerStep({*plan, step, shape, addresses, 256}, *registry, choices, lower_opts);
+    ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+    const std::uint64_t act_bytes =
+        std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+    addresses.activations = alloc_dev(static_cast<std::size_t>(act_bytes));
+    addresses.activation_bytes = act_bytes;
+    auto lowered =
+        kg::LowerStep({*plan, step, shape, addresses, 256}, *registry, choices, lower_opts);
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+    ASSERT_EQ(lowered->inputs.size(), 1U);
+    ASSERT_EQ(lowered->inputs[0].bytes, host_x.size() * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(lowered->inputs[0].device_address), host_x.data(),
+                         lowered->inputs[0].bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::uint64_t max_sel_scratch = 0;
+    for (const auto& sel : lowered->selected) {
+      max_sel_scratch = std::max(max_sel_scratch, sel.call->scratch_bytes());
+    }
+    const auto d_sel_scratch =
+        max_sel_scratch > 0 ? alloc_dev(static_cast<std::size_t>(max_sel_scratch)) : 0ULL;
+    auto bound =
+        kg::BoundGraph::Bind(*registry, lowered->plan, lowered->selected, exl3_launch->get(),
+                             {.base = d_sel_scratch, .bytes = max_sel_scratch});
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    auto ran = bound->Run(**ggml_launch);
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    const auto native_stream = (*execution)->Submission(*stream);
+    ASSERT_TRUE(native_stream.has_value()) << native_stream.error().detail;
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream->handle)), cudaSuccess);
+
+    ASSERT_FALSE(lowered->keep.empty());
+    ASSERT_NE(lowered->keep[0], nullptr);
+    ASSERT_EQ(ggml_nbytes(lowered->keep[0]), expected_y.size() * sizeof(float));
+    std::vector<float> got_y(expected_y.size(), 0.0F);
+    ASSERT_EQ(cudaMemcpy(got_y.data(), lowered->keep[0]->data, ggml_nbytes(lowered->keep[0]),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    double diff_sq = 0.0, ref_sq = 0.0;
+    for (std::size_t i = 0; i < got_y.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(got_y[i]));
+      const double d = static_cast<double>(got_y[i]) - static_cast<double>(expected_y[i]);
+      diff_sq += d * d;
+      ref_sq += static_cast<double>(expected_y[i]) * static_cast<double>(expected_y[i]);
+    }
+    const double rel_rms = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+    EXPECT_GT(ref_sq, 0.0);
+    EXPECT_LT(rel_rms, 1.5e-3);
+  }
+  cleanup();
 }
 
 }  // namespace

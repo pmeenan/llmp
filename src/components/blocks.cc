@@ -375,7 +375,8 @@ std::expected<FragmentOut, std::string> ProjectedEmit(Fragment& f) {
   const ir::TensorId x = b.Scale(b.GetRows(table, tokens), F32(f.instance.params.Real("scale")));
   const ir::TensorId features = f.step.Features(FeatureWidth(f.instance));
   const ir::TensorId projection = f.Weight(kProjection);
-  return FragmentOut{.stream = b.MatMul(projection, b.Concat(x, features, 0))};
+  return FragmentOut{.stream =
+                         Linear(b, projection, b.Concat(x, features, 0), f.instance.stage.width)};
 }
 
 std::expected<void, std::string> ProjectedReference(RefIO& io) {
@@ -723,7 +724,7 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
                                       !f.instance.params.Flag("markov")
                                   ? f.vocabulary
                                   : 0;
-  ir::TensorId logits = b.MatMul(weight, rows);
+  ir::TensorId logits = Linear(b, weight, rows);
   const float scale = F32(f.instance.params.Real("scale"));
   if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.stage.softcap.has_value()) {
@@ -750,7 +751,8 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     return out;
   }
   FragmentOut out{.stream = f.stream, .logits = logits};
-  if (HeadFeatures(f.instance) != 0) out.features = b.MatMul(f.Weight(kHeadProjection), rows);
+  if (HeadFeatures(f.instance) != 0)
+    out.features = Linear(b, f.Weight(kHeadProjection), rows, HeadFeatures(f.instance));
   if (f.step.greedy()) {
     // A verify's or a draft's tokens as GGML's argmax computes them where
     // the head says so (native_argmax); else as the host's greedy pick (a

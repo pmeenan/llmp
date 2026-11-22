@@ -107,7 +107,7 @@ class PartRouteExecution {
   std::span<std::byte> workspace_{};
   std::array<std::byte, 4> carry_{};
   std::uint8_t carried_ = 0;
-  bool failed_ = false, busy_ = false;
+  bool failed_ = false, busy_ = false, trim_zero_tail_ = false;
   // A transposing fold's (TransposeFold): 1 in row order, 2 rows reversed;
   // its rows in lane_ and its columns in row_bytes_ (a strided route's
   // otherwise; stride_ stays 0). One byte, so a cursor stays its size.
@@ -122,6 +122,11 @@ class PartRouteExecution {
 class PartRoutePlan {
  public:
   static std::expected<PartRoutePlan, Error> Copy(std::uint64_t bytes);
+  // Copies the first `output_bytes` of `input_bytes` unchanged and verifies
+  // that every trailing byte in [output_bytes, input_bytes) is zero (used to
+  // trim 128-aligned zero padding from EXL3 companion bias vectors).
+  static std::expected<PartRoutePlan, Error> TrimZeroTail(std::uint64_t input_bytes,
+                                                          std::uint64_t output_bytes);
   static std::expected<PartRoutePlan, Error> Permute(const HeadPermutationPlan& plan,
                                                      format::PartRole part);
   // Scalar fold to F32 (kBF16, kF16, or kF32 source). Reuses FoldScalar's
@@ -222,6 +227,7 @@ class PartRoutePlan {
   std::optional<KvbSplitGeometry> kvb_{};
   std::optional<DenseTranspose> transpose_{};
   bool is_csf_ = false;
+  bool trim_zero_tail_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
   bool csf_scale_atoms_ = false;
   std::uint64_t csf_rows_ = 0;

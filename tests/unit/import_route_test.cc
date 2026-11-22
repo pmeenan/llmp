@@ -1421,5 +1421,42 @@ TEST(ImportRouteTest, KvbSplitTransposesKAndSlicesV) {
       PartRoutePlan::KvbSplit({.heads = 1, .nope = 4, .v = 5, .lora = 6, .element_bytes = 1}));
 }
 
+TEST(ImportRouteTest, TrimsZeroTailAndRefusesNonZeroTail) {
+  constexpr std::size_t kLogical = 2880 * 2;
+  constexpr std::size_t kPadded = 2944 * 2;
+  std::vector<std::byte> source(kPadded, std::byte{0});
+  for (std::size_t i = 0; i < kLogical; ++i)
+    source[i] = static_cast<std::byte>((i * 37 + 11) % 251);
+  auto plan = PartRoutePlan::TrimZeroTail(kPadded, kLogical);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->input_bytes(), kPadded);
+  EXPECT_EQ(plan->output_bytes(), kLogical);
+  EXPECT_EQ(plan->workspace_bytes(), 0U);
+  const auto expected = std::span<const std::byte>(source).first(kLogical);
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{7}, std::size_t{137}, kLogical - 1,
+                                  kLogical, kLogical + 1, std::size_t{8192}})
+    Check(*plan, source, expected, chunk);
+
+  // Any non-zero byte in the dropped padding tail is refused with Rule::kQuantization.
+  for (const std::size_t bad_at : {kLogical, kLogical + 33, kPadded - 1}) {
+    auto bad = source;
+    bad[bad_at] = std::byte{1};
+    auto run = plan->Start();
+    ASSERT_TRUE(run);
+    std::vector<std::byte> out(kLogical);
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> bytes) -> std::expected<void, Error> {
+      std::ranges::copy(bytes, out.begin() + static_cast<std::ptrdiff_t>(at));
+      return {};
+    };
+    auto res = run->Consume(0, bad, sink);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().rule, Rule::kQuantization);
+  }
+  EXPECT_FALSE(PartRoutePlan::TrimZeroTail(kPadded, 0));
+  EXPECT_FALSE(PartRoutePlan::TrimZeroTail(kPadded, kPadded));
+  EXPECT_FALSE(PartRoutePlan::TrimZeroTail(kLogical, kPadded));
+}
+
 }  // namespace
 }  // namespace llmp::import

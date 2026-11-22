@@ -117,6 +117,10 @@ struct TensorAssembly {
   std::optional<KvbSplitGeometry> kv_split{};
   // Set when a 3D tensor binds a non-expert role (e.g. a 3D convolution kernel).
   bool non_expert_3d = false;
+  // Set when an EXL3 companion dense parameter (e.g. a bias vector) is padded
+  // along dim 0 to the next multiple of 128 and its trailing zero padding is
+  // verified and trimmed to the component role's logical width at import.
+  bool trim_zero_tail = false;
 };
 struct IndexedPartCost {
   std::uint64_t metadata_bytes = 0;

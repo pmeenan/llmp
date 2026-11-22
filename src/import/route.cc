@@ -38,6 +38,16 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Copy(std::uint64_t bytes) {
   out.input_bytes_ = out.output_bytes_ = bytes;
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::TrimZeroTail(std::uint64_t input_bytes,
+                                                                std::uint64_t output_bytes) {
+  if (output_bytes == 0 || output_bytes >= input_bytes)
+    return Bad("a trimmed zero-tail route needs 0 < output_bytes < input_bytes");
+  PartRoutePlan out;
+  out.input_bytes_ = input_bytes;
+  out.output_bytes_ = output_bytes;
+  out.trim_zero_tail_ = true;
+  return out;
+}
 std::expected<PartRoutePlan, Error> PartRoutePlan::Permute(const HeadPermutationPlan& plan,
                                                            format::PartRole part) {
   auto cursor = plan.CursorFor(part);
@@ -482,6 +492,7 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     out.row_bytes_ = transpose_->cols;
   }
   out.source_encoding_ = source_encoding_;
+  out.trim_zero_tail_ = trim_zero_tail_;
   if (affine_pack_) {
     out.affine_unpack_ = std::make_unique<AffineUnpackExecution>(*affine_pack_);
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
@@ -541,6 +552,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   carried_ = other.carried_;
   failed_ = other.failed_ || other.busy_;
   busy_ = false;
+  trim_zero_tail_ = other.trim_zero_tail_;
   other.failed_ = true;
   other.workspace_ = {};
   return *this;
@@ -1263,6 +1275,27 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       if (auto ok = emit(0, copies); !ok) return ok;
       acknowledged_ += copies.size();
       carried_ = 0;
+    }
+    complete = true;
+    return {};
+  }
+  if (trim_zero_tail_) {
+    while (!input.empty()) {
+      if (received_ < output_bytes_) {
+        const auto take = static_cast<std::size_t>(
+            std::min<std::uint64_t>(input.size(), output_bytes_ - received_));
+        if (auto ok = emit(received_, input.first(take)); !ok) return ok;
+        received_ += take;
+        acknowledged_ += take;
+        input = input.subspan(take);
+      } else {
+        for (const std::byte b : input) {
+          if (b != std::byte{0})
+            return Bad("trimmed EXL3 padding tail contains non-zero bytes", Rule::kQuantization);
+        }
+        received_ += input.size();
+        input = {};
+      }
     }
     complete = true;
     return {};

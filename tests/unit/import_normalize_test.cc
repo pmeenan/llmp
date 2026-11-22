@@ -3591,5 +3591,173 @@ TEST(ImportNormalizeTest, GgufRoleSqueezeAppliesToKimiLinearSsmTensors) {
   }
 }
 
+TEST(ImportNormalizeTest, PaddedExl3WidthsAndBiasesNormalizeAndRejectOverpadding) {
+  // Minimal synthetic gpt-oss EXL3 checkpoint whose logical hidden/expert width
+  // (192) is padded to 256 (next multiple of 128) in EXL3 trellises and their
+  // companion F16 biases, mirroring gpt-oss-120b-exl3 (2,880 -> 2,944).
+  const auto make_checkpoint = [](std::uint64_t pad_width) {
+    Checkpoint c{.container = "exl3",
+                 .architecture = "gpt_oss",
+                 .quantization = "exl3",
+                 .files = {{.name = "model.safetensors", .bytes = 0}}};
+    c.metadata.push_back({"architectures", std::vector<std::string>{"GptOssForCausalLM"}});
+    c.metadata.push_back({"attention_bias", true});
+    c.metadata.push_back({"attention_dropout", 0.0});
+    c.metadata.push_back({"eos_token_id", std::int64_t{2}});
+    c.metadata.push_back({"experts_per_token", std::int64_t{2}});
+    c.metadata.push_back({"head_dim", std::int64_t{64}});
+    c.metadata.push_back({"hidden_act", std::string("silu")});
+    c.metadata.push_back({"hidden_size", std::int64_t{192}});
+    c.metadata.push_back({"initial_context_length", std::int64_t{4096}});
+    c.metadata.push_back({"initializer_range", 0.02});
+    c.metadata.push_back({"intermediate_size", std::int64_t{192}});
+    c.metadata.push_back(
+        {"layer_types", std::vector<std::string>{"sliding_attention", "full_attention"}});
+    c.metadata.push_back({"max_position_embeddings", std::int64_t{8192}});
+    c.metadata.push_back({"model_type", std::string("gpt_oss")});
+    c.metadata.push_back({"num_attention_heads", std::int64_t{4}});
+    c.metadata.push_back({"num_experts_per_tok", std::int64_t{2}});
+    c.metadata.push_back({"num_hidden_layers", std::int64_t{2}});
+    c.metadata.push_back({"num_key_value_heads", std::int64_t{2}});
+    c.metadata.push_back({"num_local_experts", std::int64_t{2}});
+    c.metadata.push_back({"output_router_logits", false});
+    c.metadata.push_back({"pad_token_id", std::int64_t{0}});
+    c.metadata.push_back({"rms_norm_eps", 1e-5});
+    c.metadata.push_back({"rope_scaling.beta_fast", 32.0});
+    c.metadata.push_back({"rope_scaling.beta_slow", 1.0});
+    c.metadata.push_back({"rope_scaling.factor", 32.0});
+    c.metadata.push_back({"rope_scaling.original_max_position_embeddings", std::int64_t{4096}});
+    c.metadata.push_back({"rope_scaling.rope_type", std::string("yarn")});
+    c.metadata.push_back({"rope_scaling.truncate", false});
+    c.metadata.push_back({"rope_theta", 150000.0});
+    c.metadata.push_back({"router_aux_loss_coef", 0.9});
+    c.metadata.push_back({"sliding_window", std::int64_t{128}});
+    c.metadata.push_back({"swiglu_limit", 7.0});
+    c.metadata.push_back({"tie_word_embeddings", false});
+    c.metadata.push_back({"use_cache", true});
+    c.metadata.push_back({"vocab_size", std::int64_t{256}});
+    std::ranges::sort(c.metadata, {}, &MetaEntry::key);
+
+    const auto add_dense = [&](std::string name, std::vector<std::uint64_t> dims,
+                               format::Encoding encoding, std::string_view dtype) {
+      std::vector<std::uint64_t> ne(dims.rbegin(), dims.rend());
+      auto shape = format::ShapeOf(ne);
+      base::Check(shape.has_value(), "padded EXL3 fixture dense shape");
+      format::TensorFormat f{
+          .encoding = encoding, .layout = format::Layout::kDense, .shape = *shape};
+      auto parts = format::PartsOf(f);
+      base::Check(parts && parts->size() == 1, "padded EXL3 fixture dense part");
+      const auto at = c.files[0].bytes;
+      c.tensors.push_back({.name = std::move(name),
+                           .format = f,
+                           .part = format::PartRole::kData,
+                           .extent = {.offset = at, .bytes = (*parts)[0].bytes},
+                           .dtype = dtype,
+                           .dims = std::move(dims)});
+      c.files[0].bytes = at + (*parts)[0].bytes;
+    };
+    const auto add_trellis = [&](std::string prefix, std::uint64_t k, std::uint64_t n,
+                                 std::uint8_t bits) {
+      format::TensorFormat f{
+          .encoding = format::Encoding::kExl3Trellis,
+          .params = {.k_bits = bits, .codebook = format::Codebook::kMul1, .tensor_scale = false},
+          .layout = format::Layout::kExl3Tiles,
+          .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+      auto parts = format::PartsOf(f);
+      base::Check(parts && parts->size() == 4, "padded EXL3 fixture trellis parts");
+      const auto push = [&](std::string_view suffix, format::PartRole role, std::string_view dtype,
+                            std::vector<std::uint64_t> dims) {
+        const auto part = parts->Find(role);
+        base::Check(part.has_value(), "padded EXL3 fixture trellis part");
+        const auto at = c.files[0].bytes;
+        c.tensors.push_back({.name = prefix + std::string(suffix),
+                             .format = f,
+                             .part = role,
+                             .extent = {.offset = at, .bytes = part->bytes},
+                             .dtype = dtype,
+                             .dims = std::move(dims)});
+        c.files[0].bytes = at + part->bytes;
+      };
+      push(".trellis", format::PartRole::kCodes, "I16", {k / 16, n / 16, 16ULL * bits});
+      push(".suh", format::PartRole::kInputSigns, "F16", {k});
+      push(".svh", format::PartRole::kOutputSigns, "F16", {n});
+      push(".mul1", format::PartRole::kCodebookMarker, "I32", {});
+    };
+
+    add_dense("model.embed_tokens.weight", {256, 192}, format::Encoding::kBF16, "BF16");
+    add_dense("model.norm.weight", {192}, format::Encoding::kBF16, "BF16");
+    add_trellis("lm_head", pad_width, 256, 6);
+    for (unsigned l = 0; l < 2; ++l) {
+      const auto p = std::format("model.layers.{}.", l);
+      add_dense(p + "input_layernorm.weight", {192}, format::Encoding::kBF16, "BF16");
+      add_dense(p + "post_attention_layernorm.weight", {192}, format::Encoding::kBF16, "BF16");
+      add_trellis(p + "self_attn.q_proj", pad_width, 256, 6);
+      add_dense(p + "self_attn.q_proj.bias", {256}, format::Encoding::kF16, "F16");
+      add_trellis(p + "self_attn.k_proj", pad_width, 128, 6);
+      add_dense(p + "self_attn.k_proj.bias", {128}, format::Encoding::kF16, "F16");
+      add_trellis(p + "self_attn.v_proj", pad_width, 128, 6);
+      add_dense(p + "self_attn.v_proj.bias", {128}, format::Encoding::kF16, "F16");
+      add_trellis(p + "self_attn.o_proj", 256, pad_width, 6);
+      add_dense(p + "self_attn.o_proj.bias", {pad_width}, format::Encoding::kF16, "F16");
+      add_dense(p + "self_attn.sinks", {4}, format::Encoding::kF16, "F16");
+      add_dense(p + "mlp.router.weight", {2, 192}, format::Encoding::kF16, "F16");
+      add_dense(p + "mlp.router.bias", {2}, format::Encoding::kF16, "F16");
+      for (unsigned e = 0; e < 2; ++e) {
+        const auto ep = std::format("{}mlp.experts.{}.", p, e);
+        for (const std::string_view proj : {"gate_proj", "up_proj", "down_proj"}) {
+          add_trellis(ep + std::string(proj), pad_width, pad_width, 4);
+          add_dense(ep + std::string(proj) + ".bias", {pad_width}, format::Encoding::kF16, "F16");
+        }
+      }
+    }
+    return c;
+  };
+
+  auto ok_checkpoint = make_checkpoint(256);
+  auto plan = Normalize(ok_checkpoint, kFunded);
+  ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+  ASSERT_TRUE(plan->is_indexed());
+  EXPECT_EQ(plan->spec().stages[0].stream.width, 192U);
+
+  // Verify padded biases are trimmed to logical 192 while EXL3 trellises keep 256.
+  const auto find_out = [&](std::string_view name) -> const IndexedOutput* {
+    const auto outs = plan->parts().outputs();
+    const auto it = std::ranges::find(outs, name, &IndexedOutput::name);
+    return it == outs.end() ? nullptr : &*it;
+  };
+  ASSERT_NE(find_out("blk.0.attn_output.bias"), nullptr);
+  EXPECT_EQ(find_out("blk.0.attn_output.bias")->format.shape.ne[0], 192U);
+  ASSERT_NE(find_out("blk.0.ffn_gate_exps.bias"), nullptr);
+  EXPECT_EQ(find_out("blk.0.ffn_gate_exps.bias")->format.shape.ne[0], 192U);
+  EXPECT_EQ(find_out("blk.0.ffn_gate_exps.bias")->format.shape.ne[1], 2U);
+  ASSERT_NE(find_out("blk.0.attn_q.weight"), nullptr);
+  EXPECT_EQ(find_out("blk.0.attn_q.weight")->format.shape.ne[0], 256U);
+  ASSERT_NE(find_out("blk.0.attn_output.weight"), nullptr);
+  EXPECT_EQ(find_out("blk.0.attn_output.weight")->format.shape.ne[1], 256U);
+
+  // Verify BuildStep succeeds and preserves exact logical stream/logits widths.
+  auto layout = components::StageLayout(plan->spec(), 0, 1024, 1);
+  ASSERT_TRUE(layout) << layout.error();
+  planner::StepShape step_shape{
+      .stage = 0,
+      .phase = planner::Phase::kDecode,
+      .segments =
+          {{.slot = 0, .rows = 1, .past = 0, .read_cells = 256, .outputs = 1, .greedy = true}},
+  };
+  auto step = components::BuildStep(plan->spec(), 0, step_shape,
+                                    {.tensors = plan->canonical().tensors, .state = &*layout});
+  ASSERT_TRUE(step) << step.error();
+  EXPECT_EQ(step->graph.tensor(step->logits).ne(0), 256U);
+  bool saw_pad = false;
+  for (const auto& node : step->graph.nodes()) {
+    if (node.key == ir::Primitive(ir::Op::kPad)) saw_pad = true;
+  }
+  EXPECT_TRUE(saw_pad);
+
+  // Over-padded EXL3 weights (384 for logical 192, beyond Pad(192, 128) == 256) must refuse.
+  auto bad_checkpoint = make_checkpoint(384);
+  EXPECT_FALSE(Normalize(bad_checkpoint, kFunded));
+}
+
 }  // namespace
 }  // namespace llmp::import

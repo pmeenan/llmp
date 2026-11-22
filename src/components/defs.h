@@ -237,6 +237,54 @@ inline ir::TensorDesc Desc(const ir::Builder& b, ir::TensorId t) {
   return t.valid() && b.ok() ? b.tensor(t) : ir::TensorDesc{};
 }
 
+// Tiled trellis weights pad matrix dimensions (K and N) up to multiples of 128
+// for 128-element Hadamard blocks. These helpers keep the logical width exact
+// everywhere outside the trellis product so padding never leaks downstream:
+// inputs are zero-padded along dim 0 when K < K_pad, and outputs are sliced
+// back to logical_n when N < N_pad. Unpadded weights emit no extra nodes.
+inline constexpr std::uint64_t kTrellisPadAlign = 128;
+
+inline bool IsTrellisPaddedDim(std::uint64_t logical, std::uint64_t stored) {
+  return logical != 0 && stored > logical &&
+         ((logical + kTrellisPadAlign - 1) / kTrellisPadAlign * kTrellisPadAlign) == stored;
+}
+
+inline ir::TensorId PadTrellisInput(ir::Builder& b, ir::TensorId w, ir::TensorId x) {
+  const ir::TensorDesc wd = Desc(b, w);
+  const ir::TensorDesc xd = Desc(b, x);
+  if (!format::IsTrellisTiles(wd.format.layout) || !IsTrellisPaddedDim(xd.ne(0), wd.ne(0))) {
+    return x;
+  }
+  ir::PadParams pad{};
+  pad.hi[0] = static_cast<std::uint32_t>(wd.ne(0) - xd.ne(0));
+  return b.Pad(x, pad);
+}
+
+inline ir::TensorId SliceTrellisOutput(ir::Builder& b, ir::TensorId w, ir::TensorId y,
+                                       std::uint64_t logical_n) {
+  const ir::TensorDesc wd = Desc(b, w);
+  if (!format::IsTrellisTiles(wd.format.layout) || !IsTrellisPaddedDim(logical_n, wd.ne(1))) {
+    return y;
+  }
+  const ir::TensorDesc yd = Desc(b, y);
+  const format::Shape shape = Shape({logical_n, yd.ne(1), yd.ne(2), yd.ne(3)});
+  return b.Cont(b.View(y, shape, ViewStrides(yd.nb[0], yd.nb[1], yd.nb[2], shape), 0));
+}
+
+inline ir::TensorId Linear(ir::Builder& b, ir::TensorId w, ir::TensorId x,
+                           std::uint64_t logical_n = 0, const ir::ProductParams& params = {}) {
+  const ir::TensorId in = PadTrellisInput(b, w, x);
+  const ir::TensorId out = b.MatMul(w, in, params);
+  return SliceTrellisOutput(b, w, out, logical_n);
+}
+
+inline ir::TensorId LinearId(ir::Builder& b, ir::TensorId as, ir::TensorId x, ir::TensorId ids,
+                             std::uint64_t logical_n = 0, const ir::ProductParams& params = {}) {
+  const ir::TensorId in = PadTrellisInput(b, as, x);
+  const ir::TensorId out = b.MatMulId(as, in, ids, params);
+  return SliceTrellisOutput(b, as, out, logical_n);
+}
+
 // ------------------------------------------------------------ references
 
 inline float F32(double x) { return static_cast<float>(x); }

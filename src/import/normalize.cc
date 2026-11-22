@@ -2615,6 +2615,10 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         plan.planned_folds_.push_back({std::string(f.fold), std::move(*ordered)});
       }
     }
+    if (assembled && input.container == "exl3") {
+      auto trimmed = TrimPaddedExl3Parameters(own_stage(), outputs);
+      if (!trimmed) return std::unexpected(trimmed.error());
+    }
     auto applied = FoldDerivedParameters(own_stage(), outputs);
     if (!applied) return std::unexpected(applied.error());
     // Small parameters in an encoding their roles do not declare, widened

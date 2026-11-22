@@ -1215,14 +1215,29 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorId nw = w(kNorm);
       normalized = b.Mul(b.RmsNorm(x, d.eps), nw);
     }
-    const auto projection = [&](std::uint16_t role, std::uint16_t bias) {
-      ir::TensorId product = b.MatMul(w(role), normalized);
+    ir::TensorId padded_norm{};
+    const auto padded_input = [&](ir::TensorId weight, ir::TensorId src) {
+      if (src == normalized && padded_norm.valid() &&
+          Desc(b, padded_norm).ne(0) == Desc(b, weight).ne(0)) {
+        return padded_norm;
+      }
+      const ir::TensorId out = PadTrellisInput(b, weight, src);
+      if (src == normalized && out != normalized) padded_norm = out;
+      return out;
+    };
+    const auto projection = [&](std::uint16_t role, std::uint16_t bias, std::uint64_t logical_n) {
+      const ir::TensorId weight = w(role);
+      ir::TensorId product = SliceTrellisOutput(
+          b, weight, b.MatMul(weight, padded_input(weight, normalized)), logical_n);
       if (d.qkv_bias) product = b.Add(product, w(bias));
       return product;
     };
-    const ir::TensorId q_product = projection(kQ, kQBias);
-    const ir::TensorId k_product = projection(kK, kKBias);
-    const ir::TensorId v_product = d.kv_tie ? k_product : projection(kV, kVBias);
+    const std::uint64_t q_stride_s = d.output_gate ? (d.kd + d.vd) : d.kd;
+    const std::uint64_t v_dim_s = d.padded_v ? d.kd : d.vd;
+    const ir::TensorId q_product = projection(kQ, kQBias, d.heads * q_stride_s);
+    const ir::TensorId k_product = projection(kK, kKBias, d.kv_heads * d.kd);
+    const ir::TensorId v_product =
+        d.kv_tie ? k_product : projection(kV, kVBias, d.kv_heads * v_dim_s);
     const ir::TensorId freqs = d.freqs ? w(kRopeFreqs) : ir::TensorId{};
     const auto rotate = [&](ir::TensorId product, std::uint64_t head_count,
                             std::uint16_t norm_role) {
@@ -1272,10 +1287,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.output_gate)
       att_rows = EmitSigmoidOutputGate(b, att_rows, q_product, d.kd, d.vd, d.heads, rows);
     if (d.separate_output_gate) {
-      const ir::TensorId gate = b.MatMul(w(kGate), normalized);
+      const ir::TensorId gate = Linear(b, w(kGate), normalized, d.heads * d.vd);
       att_rows = b.Mul(att_rows, b.Unary(gate, ir::UnaryFn::kSigmoid));
     }
-    ir::TensorId projected = b.MatMul(w(kOutput), att_rows);
+    ir::TensorId projected = Linear(b, w(kOutput), att_rows, d.width);
     if (d.output_bias) projected = b.Add(projected, w(kOutputBias));
     if (d.bare) return FragmentOut{.stream = projected};
     if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, x)};
@@ -1322,9 +1337,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId normed_hid = b.Mul(hid_in, NormScale(b, w(kHiddenNorm)));
     normalized = b.Concat(normalized, normed_hid, 0);
   }
-  const auto projection = [&](std::uint16_t role, std::uint16_t bias,
+  ir::TensorId padded_norm{};
+  const auto padded_input = [&](ir::TensorId weight, ir::TensorId src) {
+    if (src == normalized && padded_norm.valid() &&
+        Desc(b, padded_norm).ne(0) == Desc(b, weight).ne(0)) {
+      return padded_norm;
+    }
+    const ir::TensorId out = PadTrellisInput(b, weight, src);
+    if (src == normalized && out != normalized) padded_norm = out;
+    return out;
+  };
+  const auto projection = [&](std::uint16_t role, std::uint16_t bias, std::uint64_t logical_n,
                               ir::TensorId input = ir::TensorId{}) {
-    ir::TensorId product = b.MatMul(w(role), input.valid() ? input : normalized);
+    const ir::TensorId weight = w(role);
+    const ir::TensorId src = input.valid() ? input : normalized;
+    ir::TensorId product =
+        SliceTrellisOutput(b, weight, b.MatMul(weight, padded_input(weight, src)), logical_n);
     if (d.qkv_bias) product = b.Add(product, w(bias));
     return product;
   };
@@ -1417,7 +1445,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId k_product{};
   ir::TensorId v_product{};
   if (d.qkv_fused) {
-    const ir::TensorId qkv = b.MatMul(w(kQkv), normalized);
+    const std::uint64_t qkv_dim = d.heads * q_stride + d.kv_heads * d.kd + d.kv_heads * d.vd;
+    const ir::TensorId qkv = Linear(b, w(kQkv), normalized, qkv_dim);
     const ir::TensorDesc qkvd = Desc(b, qkv);
     const format::Shape shape_q = Shape({d.heads * q_stride, rows});
     const format::Shape shape_k = Shape({d.kv_heads * d.kd, rows});
@@ -1429,7 +1458,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                               ((d.heads * q_stride) + (d.kv_heads * d.kd)) * 4));
   }
   if (f.stream_needed) {
-    if (!d.qkv_fused) q_full = projection(kQ, kQBias);
+    if (!d.qkv_fused) q_full = projection(kQ, kQBias, d.heads * q_stride);
     q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
     q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{});
@@ -1479,8 +1508,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId v{};
   if (!d.borrowed && !d.shared) {
     if (!d.qkv_fused) {
-      v_product = projection(d.kv_tie ? kK : kV, kVBias, v_input);
-      k_product = d.kv_tie ? v_product : projection(kK, kKBias, k_input);
+      const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
+      v_product = projection(d.kv_tie ? kK : kV, kVBias, d.kv_heads * v_proj_dim, v_input);
+      k_product = d.kv_tie ? v_product : projection(kK, kKBias, d.kv_heads * d.kd, k_input);
     }
     if (d.kv_conv != 0) {
       const auto coefficients = [&](std::uint16_t role, ir::TensorId input) {
@@ -1707,10 +1737,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (d.kv_rotate) joined = EmitHadamardRows(b, f.step, joined, d.rot_v);
   if (d.output_gate) joined = EmitSigmoidOutputGate(b, joined, q_full, d.kd, d.vd, d.heads, rows);
   if (d.separate_output_gate) {
-    const ir::TensorId gate = b.MatMul(w(kGate), normalized);
+    const ir::TensorId gate = Linear(b, w(kGate), normalized, d.heads * d.vd);
     joined = b.Mul(joined, b.Unary(gate, ir::UnaryFn::kSigmoid));
   }
-  ir::TensorId projected = b.MatMul(w(kOutput), joined);
+  ir::TensorId projected = Linear(b, w(kOutput), joined, d.width);
   if (d.output_bias) projected = b.Add(projected, w(kOutputBias));
   // conv.dynamic's side 1 of the attention's output.
   if (d.conv.enabled()) {

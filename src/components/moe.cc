@@ -62,22 +62,27 @@ namespace llmp::components {
 namespace moe {
 
 ir::TensorId EmitGlu(ir::Builder& b, ir::TensorId h, ir::TensorId gate, ir::TensorId up,
-                     ir::TensorId down, ir::GluKind kind, float limit) {
+                     ir::TensorId down, ir::GluKind kind, float limit, std::uint64_t hidden) {
+  const std::uint64_t width = defs::Desc(b, h).ne(0);
   if (!gate.valid()) {
-    const ir::TensorId pair = b.MatMul(up, h);
+    const ir::TensorId pair = defs::Linear(b, up, h, hidden != 0 ? 2 * hidden : std::uint64_t{0});
     const ir::TensorDesc pd = defs::Desc(b, pair);
-    const std::uint64_t hidden = pd.ne(0) / 2;
+    const std::uint64_t half_dim = pd.ne(0) / 2;
     const std::uint64_t rows = pd.ne(1);
-    const format::Shape half = defs::Shape({hidden, rows});
+    const format::Shape half = defs::Shape({half_dim, rows});
     const ir::TensorId g =
         b.Cont(b.View(pair, half, defs::ViewStrides(pd.nb[0], pd.nb[1], 0, half), 0));
     const ir::TensorId u = b.Cont(
-        b.View(pair, half, defs::ViewStrides(pd.nb[0], pd.nb[1], 0, half), hidden * pd.nb[0]));
-    return b.MatMul(down, b.Glu(g, u, {.kind = kind, .limit = limit}));
+        b.View(pair, half, defs::ViewStrides(pd.nb[0], pd.nb[1], 0, half), half_dim * pd.nb[0]));
+    return defs::Linear(b, down, b.Glu(g, u, {.kind = kind, .limit = limit}), width);
   }
-  const ir::TensorId g = b.MatMul(gate, h);
-  const ir::TensorId u = b.MatMul(up, h);
-  return b.MatMul(down, b.Glu(g, u, {.kind = kind, .limit = limit}));
+  const ir::TensorId gu_in = defs::PadTrellisInput(b, gate, h);
+  const ir::TensorId up_in = defs::Desc(b, gu_in).ne(0) == defs::Desc(b, up).ne(0)
+                                 ? gu_in
+                                 : defs::PadTrellisInput(b, up, h);
+  const ir::TensorId g = defs::SliceTrellisOutput(b, gate, b.MatMul(gate, gu_in), hidden);
+  const ir::TensorId u = defs::SliceTrellisOutput(b, up, b.MatMul(up, up_in), hidden);
+  return defs::Linear(b, down, b.Glu(g, u, {.kind = kind, .limit = limit}), width);
 }
 
 double GluOf(ir::GluKind kind, double gate, double up, float limit) {
@@ -134,7 +139,8 @@ Routed EmitRouter(ir::Builder& b, ir::TensorId x, ir::TensorId router, ir::Tenso
   const ir::TensorId in =
       p.rms_input ? b.Mul(b.Scale(b.RmsNorm(x, p.eps), InputScale(width)), scale) : x;
   ir::TensorId logits =
-      b.MatMul(router, in, {.accumulate = p.f32 ? ir::Accumulate::kF32 : ir::Accumulate::kDefault});
+      defs::Linear(b, router, in, p.experts,
+                   {.accumulate = p.f32 ? ir::Accumulate::kF32 : ir::Accumulate::kDefault});
   ir::TensorId route_bias = bias;
   if (bias.valid() && p.kind == ir::RouteKind::kSoftmaxTopK) {
     logits = b.Add(logits, bias);
@@ -259,22 +265,28 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
   ir::TensorId act{};
   if (p.relu2) {
     if (p.ungated) {
-      const ir::TensorId u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+      const ir::TensorId u = scaled(defs::LinearId(b, up, in, routed.ids, p.hidden), up_scale);
       const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
       act = b.Mul(r, r);
     } else {
       ir::TensorId g{};
       ir::TensorId u{};
       if (p.stacked) {
-        const ir::TensorId pair = b.MatMulId(gate, in, routed.ids);
+        const ir::TensorId pair = defs::LinearId(b, gate, in, routed.ids, 2 * p.hidden);
         const auto nb = b.tensor(pair).nb;
         const format::Shape half = defs::Shape({p.hidden, used, rows});
         const auto strides = defs::ViewStrides(nb[0], nb[1], nb[2], half);
         g = scaled(b.View(pair, half, strides, 0), gate_scale);
         u = scaled(b.View(pair, half, strides, p.hidden * nb[0]), up_scale);
       } else {
-        g = scaled(b.MatMulId(gate, in, routed.ids), gate_scale);
-        u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+        const ir::TensorId gu_in = defs::PadTrellisInput(b, gate, in);
+        const ir::TensorId up_in = defs::Desc(b, gu_in).ne(0) == defs::Desc(b, up).ne(0)
+                                       ? gu_in
+                                       : defs::PadTrellisInput(b, up, in);
+        g = scaled(defs::SliceTrellisOutput(b, gate, b.MatMulId(gate, gu_in, routed.ids), p.hidden),
+                   gate_scale);
+        u = scaled(defs::SliceTrellisOutput(b, up, b.MatMulId(up, up_in, routed.ids), p.hidden),
+                   up_scale);
       }
       const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
       act = b.Mul(b.Mul(r, r), u);
@@ -283,30 +295,35 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
     ir::TensorId g{};
     ir::TensorId u{};
     if (p.stacked) {
-      const ir::TensorId pair = b.MatMulId(gate, in, routed.ids);
+      const ir::TensorId pair = defs::LinearId(b, gate, in, routed.ids, 2 * p.hidden);
       const auto nb = b.tensor(pair).nb;
       const format::Shape half = defs::Shape({p.hidden, used, rows});
       const auto strides = defs::ViewStrides(nb[0], nb[1], nb[2], half);
       g = scaled(b.View(pair, half, strides, 0), gate_scale);
       u = scaled(b.View(pair, half, strides, p.hidden * nb[0]), up_scale);
     } else {
-      g = scaled(b.MatMulId(gate, in, routed.ids), gate_scale);
-      u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+      const ir::TensorId gu_in = defs::PadTrellisInput(b, gate, in);
+      const ir::TensorId up_in = defs::Desc(b, gu_in).ne(0) == defs::Desc(b, up).ne(0)
+                                     ? gu_in
+                                     : defs::PadTrellisInput(b, up, in);
+      g = scaled(defs::SliceTrellisOutput(b, gate, b.MatMulId(gate, gu_in, routed.ids), p.hidden),
+                 gate_scale);
+      u = scaled(defs::SliceTrellisOutput(b, up, b.MatMulId(up, up_in, routed.ids), p.hidden),
+                 up_scale);
     }
     g = add_bias(g, gate_bias);
     u = add_bias(u, up_bias);
     if (p.gate_softcap > 0.0F) {
-      act = b.Glu(g, u,
-                  {.kind = ir::GluKind::kSwiGluSoftcap,
-                   .limit = p.gate_softcap,
-                   .up_limit = p.up_softcap});
+      act = b.Glu(
+          g, u,
+          {.kind = ir::GluKind::kSwiGluSoftcap, .limit = p.gate_softcap, .up_limit = p.up_softcap});
     } else {
       // swiglu_oai is the IR's own GLU kind (ir::GluKind::kSwiGluOai): one
       // fused node, as every GLU here.
       act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
     }
   }
-  const ir::TensorId out = add_bias(b.MatMulId(down, act, routed.ids), down_bias);
+  const ir::TensorId out = add_bias(defs::LinearId(b, down, act, routed.ids, p.width), down_bias);
   const ir::TensorId reduce_weights =
       p.scale_expert_input ? b.Fill(defs::Shape({used, rows}), 1.0F) : routed.weights;
   if (!scale.valid()) return b.ExpertReduce(out, reduce_weights, routed.ids, {});
@@ -845,7 +862,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       d.expert_bias ? w(kUpExpertsBias) : ir::TensorId{},
       d.expert_bias ? w(kDownExpertsBias) : ir::TensorId{});
   const ir::TensorId reduced =
-      d.latent_dim > 0 ? b.MatMul(w(kLatentOut), reduced_raw) : reduced_raw;
+      d.latent_dim > 0 ? defs::Linear(b, w(kLatentOut), reduced_raw, d.width) : reduced_raw;
   if (!d.parallel) {
     // Inside hyper-connections (Qwen3.8's, DeepSeek V4's) or pre-norm:
     // the experts' sum and optional shared expert.
@@ -854,22 +871,22 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       ir::TensorId shared{};
       if (d.relu2) {
         if (d.ungated) {
-          const ir::TensorId u = b.MatMul(w(kUp), in);
+          const ir::TensorId u = defs::Linear(b, w(kUp), in, d.hidden);
           const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
-          shared = b.MatMul(w(kDown), b.Mul(r, r));
+          shared = defs::Linear(b, w(kDown), b.Mul(r, r), d.width);
         } else {
-          const ir::TensorId g = b.MatMul(w(kGate), in);
-          const ir::TensorId u = b.MatMul(w(kUp), in);
+          const ir::TensorId g = defs::Linear(b, w(kGate), in, d.hidden);
+          const ir::TensorId u = defs::Linear(b, w(kUp), in, d.hidden);
           const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
-          shared = b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u));
+          shared = defs::Linear(b, w(kDown), b.Mul(b.Mul(r, r), u), d.width);
         }
       } else {
-        shared = moe::EmitGlu(b, in, w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit);
+        shared = moe::EmitGlu(b, in, w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit, d.hidden);
       }
       if (d.shared_gate) {
         const ir::TensorId logit = f.b.tensor(shared_gate).format.layout == format::Layout::kDense
                                        ? b.SumRows(b.Mul(in, shared_gate))
-                                       : b.MatMul(shared_gate, in);
+                                       : defs::Linear(b, shared_gate, in, 1);
         shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
       }
       out = b.Add(reduced, shared);
@@ -883,25 +900,25 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (d.relu2) {
     const ir::TensorId din = norm(x, kNorm);
     if (d.ungated) {
-      const ir::TensorId u = b.MatMul(w(kUp), din);
+      const ir::TensorId u = defs::Linear(b, w(kUp), din, d.hidden);
       const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
-      dense = norm(b.MatMul(w(kDown), b.Mul(r, r)), kDensePostNorm);
+      dense = norm(defs::Linear(b, w(kDown), b.Mul(r, r), d.width), kDensePostNorm);
     } else {
-      const ir::TensorId g = b.MatMul(w(kGate), din);
-      const ir::TensorId u = b.MatMul(w(kUp), din);
+      const ir::TensorId g = defs::Linear(b, w(kGate), din, d.hidden);
+      const ir::TensorId u = defs::Linear(b, w(kUp), din, d.hidden);
       const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
-      dense = norm(b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u)), kDensePostNorm);
+      dense = norm(defs::Linear(b, w(kDown), b.Mul(b.Mul(r, r), u), d.width), kDensePostNorm);
     }
   } else {
-    dense =
-        norm(moe::EmitGlu(b, norm(x, kNorm), w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit),
-             kDensePostNorm);
+    dense = norm(moe::EmitGlu(b, norm(x, kNorm), w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit,
+                              d.hidden),
+                 kDensePostNorm);
   }
   ir::TensorId shared = dense;
   if (d.shared_gate) {
     const ir::TensorId logit = f.b.tensor(shared_gate).format.layout == format::Layout::kDense
                                    ? b.SumRows(b.Mul(x, shared_gate))
-                                   : b.MatMul(shared_gate, x);
+                                   : defs::Linear(b, shared_gate, x, 1);
     shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
   }
   const ir::TensorId sum = b.Add(shared, norm(reduced, kRoutedPostNorm));

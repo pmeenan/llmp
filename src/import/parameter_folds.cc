@@ -42,7 +42,7 @@ constexpr std::uint64_t kMaxFoldedBytes = std::uint64_t{1} << 20U;
 // Whether the output is a whole dense BF16, F16 or F32 vector of one copied source,
 // small enough to widen.
 bool Foldable(const TensorAssembly& out) {
-  return !out.fold && !out.relayout_from && !out.transpose &&
+  return !out.fold && !out.relayout_from && !out.transpose && !out.trim_zero_tail &&
          (out.format.encoding == format::Encoding::kBF16 ||
           out.format.encoding == format::Encoding::kF16 ||
           out.format.encoding == format::Encoding::kF32) &&
@@ -66,7 +66,7 @@ constexpr std::uint64_t kMaxPermutedFoldElements = 8192;
 bool Widenable(const TensorAssembly& out, bool reshaped) {
   const bool squeezed = reshaped && !out.permutation && out.parts.size() == 1 &&
                         out.parts[0].kind == PartAssemblyKind::kDenseReshape;
-  return !out.fold && !out.relayout_from && !out.transpose &&
+  return !out.fold && !out.relayout_from && !out.transpose && !out.trim_zero_tail &&
          (!out.permutation ||
           (out.format.shape.rank == 1 && out.format.shape.ne[0] <= kMaxPermutedFoldElements)) &&
          (out.format.encoding == format::Encoding::kBF16 ||
@@ -257,6 +257,102 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
     applied.push_back(std::move(a));
   }
   return applied;
+}
+
+std::expected<std::vector<std::uint32_t>, Error> TrimPaddedExl3Parameters(
+    const spec::Stage& stage, std::vector<TensorAssembly>& outputs) {
+  std::map<std::string_view, std::uint32_t> by_name;
+  for (std::uint32_t i = 0; i < outputs.size(); ++i) by_name.emplace(outputs[i].name, i);
+  const components::StageFacts facts{.width = stage.stream.width,
+                                     .context = stage.context,
+                                     .softcap = stage.heads.softcap,
+                                     .streams = stage.stream.streams,
+                                     .folds = stage.folds};
+  const auto pad128 = [](std::uint64_t n) { return ((n + 127U) / 128U) * 128U; };
+  struct Target {
+    std::uint64_t width = 0;
+    bool valid = true;
+  };
+  std::map<std::uint32_t, Target> targets;
+  const auto visit = [&](const spec::ComponentRef& ref, components::Site site,
+                         std::uint32_t layer) -> std::expected<void, Error> {
+    const components::ComponentDef* def = components::Find(ref.kind, ref.version);
+    if (def == nullptr) return Bad("a padded EXL3 parameter's spec names a missing component");
+    auto params = components::Params::Of(def->params, ref);
+    if (!params) return Bad("a padded EXL3 parameter's component params are invalid");
+    const components::Instance in{.def = def,
+                                  .ref = &ref,
+                                  .params = std::move(*params),
+                                  .stage = facts,
+                                  .site = site,
+                                  .layer = layer};
+    const auto shapes = def->shapes(in);
+    if (!shapes) return Bad("a padded EXL3 parameter's component shapes are invalid");
+    for (const spec::WeightBinding& w : ref.weights) {
+      const auto at = by_name.find(w.tensor);
+      if (at == by_name.end()) continue;
+      const auto role = components::RoleIndex(*def, w.role);
+      if (!role) continue;
+      const auto rs = std::ranges::find(*shapes, *role, &components::RoleShape::role);
+      if (rs == shapes->end()) continue;
+      const TensorAssembly& out = outputs[at->second];
+      auto& t = targets[at->second];
+      const bool dense_fp = out.format.layout == format::Layout::kDense &&
+                            (out.format.encoding == format::Encoding::kF16 ||
+                             out.format.encoding == format::Encoding::kBF16 ||
+                             out.format.encoding == format::Encoding::kF32);
+      const bool part_ok =
+          out.parts.size() == 1 && out.parts[0].part == format::PartRole::kData &&
+          ((out.parts[0].kind == PartAssemblyKind::kCopy && out.format.shape.rank == 1 &&
+            rs->rank == 1) ||
+           (out.parts[0].kind == PartAssemblyKind::kMatrices && out.format.shape.rank == 2 &&
+            rs->rank == 2 && out.format.shape.ne[1] == rs->ne[1]));
+      const bool padded = w.stage.empty() && w.part == format::PartRole::kData &&
+                          def->roles[*role].small_parameter && dense_fp && part_ok && !out.fold &&
+                          !out.permutation && !out.relayout_from && !out.transpose &&
+                          out.format.stacked == 1 && rs->ne[0] != 0 &&
+                          rs->ne[0] < out.format.shape.ne[0] &&
+                          pad128(rs->ne[0]) == out.format.shape.ne[0];
+      if (!padded) {
+        t.valid = false;
+        continue;
+      }
+      if (t.width == 0) {
+        t.width = rs->ne[0];
+      } else if (t.width != rs->ne[0]) {
+        t.valid = false;
+      }
+    }
+    return {};
+  };
+  const auto visit_opt = [&](const std::optional<spec::ComponentRef>& ref,
+                             components::Site site) -> std::expected<void, Error> {
+    return ref ? visit(*ref, site, 0) : std::expected<void, Error>{};
+  };
+  if (auto ok = visit_opt(stage.embedding, components::Site::kEmbedding); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = visit_opt(stage.stream.mixing, components::Site::kMixing); !ok)
+    return std::unexpected(ok.error());
+  for (const auto& side : stage.side)
+    if (auto ok = visit(side.source, components::Site::kSide, 0); !ok)
+      return std::unexpected(ok.error());
+  for (std::uint32_t l = 0; l < stage.layers.size(); ++l)
+    for (const auto& c : stage.layers[l].components)
+      if (auto ok = visit(c, components::Site::kLayer, l); !ok) return std::unexpected(ok.error());
+  if (auto ok = visit_opt(stage.heads.final_norm, components::Site::kFinalNorm); !ok)
+    return std::unexpected(ok.error());
+  if (auto ok = visit_opt(stage.heads.output, components::Site::kOutput); !ok)
+    return std::unexpected(ok.error());
+  for (const auto& c : stage.heads.mtp)
+    if (auto ok = visit(c, components::Site::kOutput, 0); !ok) return std::unexpected(ok.error());
+  std::vector<std::uint32_t> trimmed;
+  for (const auto& [oi, t] : targets) {
+    if (!t.valid || t.width == 0) continue;
+    outputs[oi].format.shape.ne[0] = t.width;
+    outputs[oi].trim_zero_tail = true;
+    trimmed.push_back(oi);
+  }
+  return trimmed;
 }
 
 }  // namespace llmp::import

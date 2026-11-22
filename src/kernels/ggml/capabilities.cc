@@ -4817,7 +4817,7 @@ const std::array kEntries = {
           kBuilt},
     Entry{"ggml.upsample.nearest", Cap(P(Op::kUpsample), kSpatialUpRules, &AcceptsSpatialUp, false),
           kBuilt},
-    Entry{"ggml.pad", Cap(P(Op::kPad), kSpatialUpRules, &AcceptsPadZero, false), kBuilt},
+    Entry{"ggml.pad", Cap(P(Op::kPad), kSpatialUpRules, &AcceptsPadZero, true), kBuilt},
     Entry{"ggml.pad_reflect_1d", Cap(P(Op::kPad), kSpatialUpRules, &AcceptsPadReflect, false),
           kBuilt},
     Entry{kConv1dDirectName, Cap(P(Op::kConv1d), kMediaConvRules, &AcceptsConv1dDirect, false),

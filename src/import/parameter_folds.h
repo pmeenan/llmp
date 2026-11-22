@@ -77,6 +77,14 @@ std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
     const spec::Stage& stage, std::span<const Tensor> sources,
     std::vector<TensorAssembly>& outputs);
 
+// Trims 128-aligned zero padding from EXL3 companion small_parameter dense
+// tensors (such as biases of N-padded EXL3 linears and expert tables) back to
+// their component role's logical dim 0. Each trimmed output sets
+// TensorAssembly::trim_zero_tail so the route verifies every dropped byte is
+// zero during import.
+std::expected<std::vector<std::uint32_t>, Error> TrimPaddedExl3Parameters(
+    const spec::Stage& stage, std::vector<TensorAssembly>& outputs);
+
 }  // namespace llmp::import
 
 #endif  // LLMP_IMPORT_PARAMETER_FOLDS_H_
