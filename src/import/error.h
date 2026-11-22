@@ -36,6 +36,7 @@ class ErrorDetail {
   }
   ErrorDetail(ErrorDetail&&) noexcept = default;
   ErrorDetail& operator=(ErrorDetail&&) noexcept = default;
+  ~ErrorDetail() = default;
 
   bool empty() const noexcept { return !text_ || text_->empty(); }
   std::string_view view() const noexcept {
@@ -44,7 +45,7 @@ class ErrorDetail {
   bool operator==(const ErrorDetail& other) const noexcept { return view() == other.view(); }
 
  private:
-  std::unique_ptr<const std::string> text_{};
+  std::unique_ptr<const std::string> text_;
 };
 
 enum class Rule : std::uint8_t {
@@ -65,6 +66,9 @@ inline constexpr std::uint64_t kNoItem = std::numeric_limits<std::uint64_t>::max
 
 enum class ItemKind : std::uint8_t { kNone, kByte, kTensor, kKey, kShard };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them breaks -Werror=missing-field-initializers
+// in callers using designated initializers.
 struct Error {
   Rule rule = Rule::kContainer;
   std::string_view reason{};     // static text
@@ -78,6 +82,7 @@ struct Error {
   // in a pipeline "(component 2, file 1, tensor 17)".
   std::string ToString() const;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 }  // namespace llmp::import
 

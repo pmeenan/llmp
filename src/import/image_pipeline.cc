@@ -45,7 +45,7 @@ namespace {
 // copies: a TensorAssembly with its one part and source index, an output
 // index and a reading record, rounded up.
 constexpr std::uint64_t kWidenWorkBytes =
-    sizeof(TensorAssembly) + sizeof(PartAssembly) + 3 * 64 + 256;
+    sizeof(TensorAssembly) + sizeof(PartAssembly) + (std::uint64_t{3} * 64) + 256;
 
 std::unexpected<Error> Bad(std::string_view reason, Rule rule = Rule::kConfig) {
   return std::unexpected(Error{.rule = rule, .reason = reason});
@@ -261,11 +261,12 @@ std::expected<std::set<std::string_view>, Error> ReadKeys(const spec::ImageMappi
   }
   for (const auto& param : mapping.params) {
     if (param.role != rule.role) continue;
-    (void)spec::VisitExpr(param.value,
-                          [&](const spec::Expr& e) -> std::expected<void, std::string> {
-                            if (e.kind == spec::ExprKind::kValue) keys.insert(e.name);
-                            return {};
-                          });
+    const auto visited =
+        spec::VisitExpr(param.value, [&](const spec::Expr& e) -> std::expected<void, std::string> {
+          if (e.kind == spec::ExprKind::kValue) keys.insert(e.name);
+          return {};
+        });
+    if (!visited) return Bad("failed to inspect image mapping parameter expression");
   }
   for (const auto& requirement : mapping.requirements)
     if (requirement.role == rule.role && !requirement.key.empty()) keys.insert(requirement.key);
@@ -294,7 +295,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
     std::uint64_t end = 0;
   };
   std::vector<std::uint32_t> physical_files(comp.files.size());
-  std::iota(physical_files.begin(), physical_files.end(), 0U);
+  std::ranges::iota(physical_files, 0U);
   for (std::size_t i = 0; i < comp.files.size(); ++i) {
     for (std::size_t j = 0; j < i; ++j) {
       const auto& a = comp.files[i];
@@ -514,7 +515,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
           }
         for (const auto& a : applied) stage.folds.push_back(a.fold);
         std::ranges::sort(stage.folds);
-        stage.folds.erase(std::unique(stage.folds.begin(), stage.folds.end()), stage.folds.end());
+        const auto [first, last] = std::ranges::unique(stage.folds);
+        stage.folds.erase(first, last);
       }
       spec::Canonicalize(folded_spec);
     }
@@ -597,10 +599,11 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
   // bounds, RecipeParam::tensor_value): its F32, F16 or BF16 value.
   const TensorValueReader read_value = [&](const Tensor& t) -> std::expected<double, std::string> {
     const auto encoding = t.format.encoding;
-    const std::size_t bytes =
-        encoding == format::Encoding::kF32                                          ? 4
-        : encoding == format::Encoding::kF16 || encoding == format::Encoding::kBF16 ? 2
-                                                                                    : 0;
+    std::size_t bytes = 0;
+    if (encoding == format::Encoding::kF32)
+      bytes = 4;
+    else if (encoding == format::Encoding::kF16 || encoding == format::Encoding::kBF16)
+      bytes = 2;
     if (bytes == 0 || t.extent.bytes != bytes)
       return std::unexpected(std::format("tensor value '{}' is not one F32, F16 or BF16", t.name));
     std::array<std::byte, 4> raw{};
@@ -628,10 +631,11 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
   for (const auto& tensor : expanded->tensors) {
     tensors.push_back(
         {.name = tensor.name, .dtype = {}, .shape = tensor.shape, .part = tensor.part});
-    const auto group_kind =
-        tensor.group == spec::RecipeGroupKind::kTable   ? ComponentGroup::Kind::kTable
-        : tensor.group == spec::RecipeGroupKind::kLayer ? ComponentGroup::Kind::kLayer
-                                                        : ComponentGroup::Kind::kGlobal;
+    auto group_kind = ComponentGroup::Kind::kGlobal;
+    if (tensor.group == spec::RecipeGroupKind::kTable)
+      group_kind = ComponentGroup::Kind::kTable;
+    else if (tensor.group == spec::RecipeGroupKind::kLayer)
+      group_kind = ComponentGroup::Kind::kLayer;
     groups.push_back({.kind = group_kind, .layer = tensor.layer});
   }
   spec::ModelSpec component_spec{.pipeline = spec::PipelineKind::kImage,
@@ -730,7 +734,7 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
         return false;
     for (const auto& file : checkpoint.files)
       if (!charge(sizeof(SourceFile) + 64, 2) || !charge(file.name.size() + 1, 2) ||
-          !charge(file.path.native().size() + 1, 4 * sizeof(std::filesystem::path) + 64))
+          !charge(file.path.native().size() + 1, (4 * sizeof(std::filesystem::path)) + 64))
         return false;
     for (const auto& skipped : checkpoint.skipped_tensors)
       if (!charge(sizeof(SkippedTensor) + 64) || !charge(skipped.name.size() + 1)) return false;
@@ -827,7 +831,9 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
   for (const auto& comp : source.components) {
     // PlanComponent's ordered name indexes and raw-contract lookups. File
     // aliases still compare paths pairwise, bounded independently of names.
-    std::uint64_t max_name = 0, max_path = 0, bytes = 0;
+    std::uint64_t max_name = 0;
+    std::uint64_t max_path = 0;
+    std::uint64_t bytes = 0;
     for (const auto& tensor : comp.tensors)
       max_name = std::max(max_name, static_cast<std::uint64_t>(tensor.name.size()));
     for (const auto& file : comp.files)
@@ -835,7 +841,7 @@ std::expected<NormalizationCost, Error> ImagePipelineBoundImpl(
     // PlanComponent's widening pass: an assembly, its name copies and the
     // name and reading maps' nodes for each tensor.
     if (__builtin_mul_overflow(static_cast<std::uint64_t>(comp.tensors.size()),
-                               kWidenWorkBytes + 8 * (max_name + 1), &bytes) ||
+                               kWidenWorkBytes + (8 * (max_name + 1)), &bytes) ||
         __builtin_add_overflow(metadata_bytes, bytes, &metadata_bytes))
       return Bad("image pipeline widening work bound overflows", Rule::kBounds);
     const auto depth = static_cast<std::uint64_t>(std::bit_width(comp.tensors.size())) + 1;
@@ -932,10 +938,11 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
     for (auto& tensor : expanded->tensors) {
       expected_tensors.push_back(
           {.name = tensor.name, .dtype = {}, .shape = tensor.shape, .part = tensor.part});
-      const auto group_kind =
-          tensor.group == spec::RecipeGroupKind::kTable   ? ComponentGroup::Kind::kTable
-          : tensor.group == spec::RecipeGroupKind::kLayer ? ComponentGroup::Kind::kLayer
-                                                          : ComponentGroup::Kind::kGlobal;
+      auto group_kind = ComponentGroup::Kind::kGlobal;
+      if (tensor.group == spec::RecipeGroupKind::kTable)
+        group_kind = ComponentGroup::Kind::kTable;
+      else if (tensor.group == spec::RecipeGroupKind::kLayer)
+        group_kind = ComponentGroup::Kind::kLayer;
       groups.push_back({.kind = group_kind, .layer = tensor.layer});
     }
     std::vector<spec::RecipeExpansion::Tensor> recipe_inventory = std::move(expanded->tensors);

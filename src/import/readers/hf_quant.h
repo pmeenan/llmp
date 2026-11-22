@@ -100,6 +100,7 @@ enum class QuantScheme : std::uint8_t {
   kFp8Tensor
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct CompressedPackGroup {
   std::uint8_t bits = 0;
   std::uint32_t group_size = 0;
@@ -131,6 +132,7 @@ struct Quantization {
   std::vector<CompressedPackGroup> pack_groups{};
   bool operator==(const Quantization&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The quantization config.json's root (`config`) and hf_quant_config.json
 // (`hf`, when present) describe: none, or the one both agree on (kConfig

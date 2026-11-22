@@ -15,6 +15,7 @@
 #include <ctime>
 #include <format>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string_view>
 #include <system_error>
@@ -52,8 +53,8 @@ std::optional<std::string> ReadSmall(const fs::path& path, std::size_t cap) {
   FileDescriptor file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
   if (!file.valid()) return std::nullopt;
   struct stat status{};
-  if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
-      static_cast<std::uint64_t>(status.st_size) > cap)
+  if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
+      std::cmp_greater(status.st_size, cap))
     return std::nullopt;
   std::string text(static_cast<std::size_t>(status.st_size), '\0');
   std::size_t done = 0;
@@ -95,9 +96,15 @@ std::optional<std::int64_t> ParseTime(std::string_view text) {
       text[16] != ':' || text[19] != 'Z')
     return std::nullopt;
   std::tm tm{};
-  const std::string copy(text);
-  if (std::sscanf(copy.c_str(), "%4d-%2d-%2dT%2d:%2d:%2dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-                  &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+  auto parse_int = [](std::string_view sv, int& out) -> bool {
+    const char* end = sv.data() + sv.size();  // NOLINT(bugprone-suspicious-stringview-data-usage)
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), end, out);  // NOLINT(bugprone-suspicious-stringview-data-usage)
+    return ec == std::errc{} && ptr == end;
+  };
+  if (!parse_int(text.substr(0, 4), tm.tm_year) || !parse_int(text.substr(5, 2), tm.tm_mon) ||
+      !parse_int(text.substr(8, 2), tm.tm_mday) || !parse_int(text.substr(11, 2), tm.tm_hour) ||
+      !parse_int(text.substr(14, 2), tm.tm_min) || !parse_int(text.substr(17, 2), tm.tm_sec))
     return std::nullopt;
   tm.tm_year -= 1900;
   tm.tm_mon -= 1;
@@ -169,23 +176,24 @@ std::int64_t ModifiedTime(const fs::path& dir) {
 bool CouldProduce(const spec::Mapping& m, std::string_view architecture,
                   std::string_view container) {
   if (!m.dialects.empty()) {
-    for (const auto& d : m.dialects) {
-      if (d.container != container) continue;
+    return std::ranges::any_of(m.dialects, [&](const auto& d) {
+      if (d.container != container) return false;
       const auto produced =
           d.execution_architecture.empty() ? d.architecture : d.execution_architecture;
-      if (produced == architecture) return true;
-    }
-    return false;
+      return produced == architecture;
+    });
   }
   // A normalized plan's canonical architecture (a configured spatial
   // component's included) is the mapping's own.
   return m.architecture == architecture && std::ranges::contains(m.containers, container);
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Derived {
   std::string architecture{};
   std::uint32_t version = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The importer mapping a manifest without one would record when imported
 // now, only when provable (reseal.h); else the refusal's reason.
@@ -282,6 +290,7 @@ std::string Rewrite(artifact::json::Value m, const std::optional<Derived>& mappi
 enum class Kind : std::uint8_t { kArtifact, kComposition };
 
 // One pre-D-138 directory to reseal.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Legacy {
   std::string old{};
   Kind kind = Kind::kArtifact;
@@ -307,6 +316,7 @@ struct Planner {
   std::vector<Legacy> artifacts{};
   std::vector<std::string> compositions{};  // pre-D-138 composition directories
   std::vector<Legacy> composed{};
+  // NOLINTEND(readability-redundant-member-init)
 
   fs::path Dir(std::string_view id) const { return options.store / std::string(id); }
   // The import time of `content` in the directory `name`.
@@ -414,10 +424,10 @@ struct Planner {
     return {};
   }
 
-  std::expected<Legacy, std::string> Seal(const std::string& old, Kind kind,
-                                          artifact::json::Value m,
-                                          const std::optional<Derived>& mapping,
-                                          const std::map<std::string, std::string>& components) {
+  std::expected<Legacy, std::string> Seal(
+      const std::string& old, Kind kind, artifact::json::Value m,
+      const std::optional<Derived>& mapping,
+      const std::map<std::string, std::string>& components) const {
     Legacy item{.old = old, .kind = kind, .time = TimeOf(old, old), .derived = mapping.has_value()};
     item.manifest = Rewrite(m, mapping, components);
     auto doc = artifact::json::Parse(item.manifest, true);
@@ -544,8 +554,8 @@ std::expected<void, std::string> StageInto(const fs::path& source, const fs::pat
                         artifact::ContentRecord(item.content));
       !ok)
     return std::unexpected(ok.error().ToString());
-  for (auto d = dirs.rbegin(); d != dirs.rend(); ++d)
-    if (auto ok = SyncDirectory(*d); !ok) return std::unexpected(ok.error().ToString());
+  for (auto& dir : std::views::reverse(dirs))
+    if (auto ok = SyncDirectory(dir); !ok) return std::unexpected(ok.error().ToString());
   if (item.kind == Kind::kComposition) {
     auto opened = artifact::OpenComposition(job, item.id, item.content);
     if (!opened)
@@ -560,7 +570,7 @@ std::expected<void, std::string> StageInto(const fs::path& source, const fs::pat
   return {};
 }
 std::expected<fs::path, std::string> Stage(const fs::path& store, const Legacy& item) {
-  const auto job = store / ".staging" / ("job-reseal-" + item.old);
+  auto job = store / ".staging" / ("job-reseal-" + item.old);
   std::error_code error;
   fs::remove_all(job, error);
   if (auto ok = StageInto(store / item.old, job, item); !ok) {
@@ -588,19 +598,21 @@ std::string Describe(std::int64_t seconds) {
   std::time_t t = seconds;
   std::tm tm{};
   ::gmtime_r(&t, &tm);
-  char text[32];
-  std::strftime(text, sizeof text, "%FT%TZ", &tm);
-  return text;
+  std::array<char, 32> text{};
+  const std::size_t n = std::strftime(text.data(), text.size(), "%FT%TZ", &tm);
+  return {text.data(), n};
 }
 
 // One stable ID's outcome: the newest content wins (an existing stable
 // directory on a tie or equal content); the others are dropped.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Decision {
   std::string id{};
   std::vector<Legacy*> legacy{};
   Legacy* winner = nullptr;  // the pre-D-138 directory published; null: the existing one stays
   bool replaces = false;     // the winner replaces an existing directory of the ID
 };
+// NOLINTEND(readability-redundant-member-init)
 
 Decision Decide(Planner& plan, const std::string& id, std::vector<Legacy*> group) {
   Decision out{.id = id, .legacy = std::move(group)};
@@ -610,10 +622,12 @@ Decision Decide(Planner& plan, const std::string& id, std::vector<Legacy*> group
     if (!newest || item->time > newest->time ||
         (item->time == newest->time && item->old < newest->old))
       newest = item;
+  if (!newest) return out;
   const bool keep_existing =
-      existing != plan.stable.end() && existing->second.content &&
+      existing != plan.stable.end() && existing->second.content.has_value() &&
       (*existing->second.content == newest->content || existing->second.time >= newest->time);
-  const std::string kept_content = keep_existing ? *existing->second.content : newest->content;
+  const std::string kept_content =
+      (keep_existing && existing->second.content) ? *existing->second.content : newest->content;
   const std::int64_t kept_time = keep_existing ? existing->second.time : newest->time;
   for (auto* item : out.legacy) plan.report.artifacts[item->old] = id;
   if (!keep_existing) {
@@ -670,6 +684,7 @@ std::expected<void, Error> Execute(const fs::path& store, const Decision& decisi
   // Then every pre-D-138 directory of the ID goes, the winner's included:
   // its files live on as the published directory's hard links.
   for (const auto* item : decision.legacy) {
+    if (!item) continue;
     if (item != decision.winner && !item->staged.empty()) fs::remove_all(item->staged, error);
     if (auto ok = Discard(store, item->old, item == decision.winner ? "resealed" : "dropped"); !ok)
       return ok;
@@ -787,14 +802,17 @@ std::expected<ResealReport, Error> Reseal(const ResealOptions& options) {
         (plan.stable.contains(now) || published.contains(now)))
       report.artifacts.emplace(old, now);
   }
+  report.derived.reserve(plan.artifacts.size());
   for (const auto& item : plan.artifacts)
     if (item.derived) report.derived.push_back(item.old);
 
   // Group by stable ID and decide; compositions publish first (reseal.h).
-  std::map<std::string, std::vector<Legacy*>> composition_groups, artifact_groups;
+  std::map<std::string, std::vector<Legacy*>> composition_groups;
+  std::map<std::string, std::vector<Legacy*>> artifact_groups;
   for (auto& item : plan.composed) composition_groups[item.id].push_back(&item);
   for (auto& item : plan.artifacts) artifact_groups[item.id].push_back(&item);
   std::vector<Decision> decisions;
+  decisions.reserve(composition_groups.size() + artifact_groups.size());
   for (auto& [id, group] : composition_groups) decisions.push_back(Decide(plan, id, group));
   for (auto& [id, group] : artifact_groups) decisions.push_back(Decide(plan, id, group));
   if (options.dry_run) return report;
@@ -816,7 +834,7 @@ std::string ResealMapJson(const ResealReport& report) {
     out += ':';
     base::json::AppendQuoted(now, out);
   }
-  out += std::format("}},\"complete\":{},\"derived\":[", report.complete);
+  out += std::format(R"(}},"complete":{},"derived":[)", report.complete);
   for (std::size_t i = 0; i < report.derived.size(); ++i) {
     if (i) out += ',';
     base::json::AppendQuoted(report.derived[i], out);
@@ -832,7 +850,7 @@ std::string ResealMapJson(const ResealReport& report) {
     base::json::AppendQuoted(report.dropped[i].reason, out);
     out += '}';
   }
-  out += std::format("],\"dry_run\":{},\"needs_reimport\":[", report.dry_run);
+  out += std::format(R"(],"dry_run":{},"needs_reimport":[)", report.dry_run);
   for (std::size_t i = 0; i < report.needs_reimport.size(); ++i) {
     if (i) out += ',';
     out += "{\"id\":";

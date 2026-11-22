@@ -207,6 +207,7 @@ bool ExpertName(std::string_view name) {
   return false;
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Split {
   std::uint64_t no = 0;
   std::uint64_t count = 1;
@@ -220,6 +221,7 @@ struct File {
   std::map<std::string, MetaValue, std::less<>> metadata;
   std::optional<Split> split{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A split key's count (gguf-split writes split.no and split.count u16 and
 // split.tensors.count i32; any integer type is the same count).
@@ -556,13 +558,17 @@ std::expected<Checkpoint, Error> Assemble(
   if (arch == meta.end() && !configured_architecture) {
     return Fail(Rule::kContainer, "no general.architecture", 0);
   }
-  if (arch != meta.end() && configured_architecture &&
-      std::get<std::string>(arch->second) != *configured_architecture) {
-    return Fail(Rule::kConfig, "GGUF general.architecture conflicts with config.json architecture",
-                0);
+  if (arch != meta.end() && configured_architecture) {
+    if (std::get<std::string>(arch->second) != *configured_architecture) {
+      return Fail(Rule::kConfig,
+                  "GGUF general.architecture conflicts with config.json architecture", 0);
+    }
+    c.architecture = std::get<std::string>(arch->second);
+  } else if (arch == meta.end() && configured_architecture) {
+    c.architecture = std::string(*configured_architecture);
+  } else {
+    c.architecture = std::get<std::string>(arch->second);
   }
-  c.architecture = arch == meta.end() ? std::string(*configured_architecture)
-                                      : std::get<std::string>(arch->second);
   std::size_t total = 0;
   for (const File& f : files) {
     total += f.tensors.size() + f.skipped.size();
@@ -613,11 +619,13 @@ std::string SplitName(std::string_view prefix, std::uint64_t no, std::uint64_t c
   return std::format("{}-{:05}-of-{:05}.gguf", prefix, no, count);
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct SplitFilename {
   std::string_view prefix{};
   std::uint32_t no = 0;
   std::uint32_t count = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::optional<SplitFilename> ParseSplitFilename(std::string_view name) {
   if (!name.ends_with(".gguf")) return std::nullopt;
@@ -631,7 +639,8 @@ std::optional<SplitFilename> ParseSplitFilename(std::string_view name) {
   if (!std::ranges::all_of(no_text, [](char c) { return c >= '0' && c <= '9'; }) ||
       !std::ranges::all_of(count_text, [](char c) { return c >= '0' && c <= '9'; }))
     return std::nullopt;
-  std::uint32_t no = 0, count = 0;
+  std::uint32_t no = 0;
+  std::uint32_t count = 0;
   const auto [no_end, no_error] =
       std::from_chars(no_text.data(), no_text.data() + no_text.size(), no);
   const auto [count_end, count_error] =
@@ -707,9 +716,7 @@ bool ValidArchitecture(std::string_view name) {
          !json::FirstInvalidUtf8(name).has_value() && NoControlCharacters(name);
 }
 
-}  // namespace
-
-static std::expected<Checkpoint, Error> ReadGgufImpl(
+std::expected<Checkpoint, Error> ReadGgufImpl(
     const std::filesystem::path& path,
     std::optional<std::string_view> configured_architecture = std::nullopt,
     std::span<const std::string> expected_files = {}) {
@@ -833,6 +840,8 @@ static std::expected<Checkpoint, Error> ReadGgufImpl(
   return c;
 }
 
+}  // namespace
+
 std::expected<Checkpoint, Error> ReadGguf(const std::filesystem::path& path) {
   return ReadGgufImpl(path);
 }
@@ -892,7 +901,7 @@ std::expected<Checkpoint, Error> ReadConfiguredGgufDirectory(
   checkpoint->metadata.clear();
   checkpoint->metadata.reserve(merged.size());
   for (auto& [key, value] : merged)
-    checkpoint->metadata.push_back({.key = std::move(key), .value = std::move(value)});
+    checkpoint->metadata.push_back({.key = key, .value = std::move(value)});
   checkpoint->architecture = architecture->string();
   checkpoint->files.push_back({.name = "config.json",
                                .path = config_file->path,

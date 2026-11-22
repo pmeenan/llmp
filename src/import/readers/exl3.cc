@@ -140,7 +140,11 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
       return refuse(Rule::kQuantization, "an EXL3 linear with both mcg and mul1 markers");
     }
     const std::optional<std::size_t> marker = mcg ? mcg : mul1;
-    const Codebook codebook = mcg ? Codebook::kMcg : mul1 ? Codebook::kMul1 : Codebook::k3Inst;
+    Codebook codebook = Codebook::k3Inst;
+    if (mcg)
+      codebook = Codebook::kMcg;
+    else if (mul1)
+      codebook = Codebook::kMul1;
     if (half_bit && (codebook != Codebook::kMul1 || last / 16 < 1 || last / 16 > 3)) {
       return refuse(
           Rule::kUnsupported,

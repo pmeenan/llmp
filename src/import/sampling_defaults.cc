@@ -45,12 +45,11 @@ void Merge(spec::SamplingDefaults& out, std::optional<double> temperature,
            std::optional<double> top_p, std::optional<std::int64_t> top_k,
            std::optional<double> min_p) {
   if (temperature && std::isfinite(*temperature) && *temperature >= 0 && *temperature <= 2)
-    out.temperature = *temperature;
+    out.temperature = temperature;
   if (top_p && std::isfinite(*top_p) && static_cast<float>(*top_p) > 0 && *top_p <= 1)
-    out.top_p = *top_p;
-  if (top_k && *top_k >= 0 && *top_k <= std::numeric_limits<std::int32_t>::max())
-    out.top_k = *top_k;
-  if (min_p && std::isfinite(*min_p) && *min_p >= 0 && *min_p <= 1) out.min_p = *min_p;
+    out.top_p = top_p;
+  if (top_k && *top_k >= 0 && *top_k <= std::numeric_limits<std::int32_t>::max()) out.top_k = top_k;
+  if (min_p && std::isfinite(*min_p) && *min_p >= 0 && *min_p <= 1) out.min_p = min_p;
 }
 }  // namespace
 
@@ -293,8 +292,8 @@ std::expected<SamplingDefaultsCost, Error> SamplingDefaultsBound(const Checkpoin
       return Bad(file.name == kGeneration ? "generation_config.json exceeds the JSON document bound"
                                           : "README.md exceeds the document bound",
                  Rule::kBounds);
-    cost.metadata_bytes += 65536 + file.bytes * 128;
-    cost.work_units += 4096 + file.bytes * 128;
+    cost.metadata_bytes += 65536 + (file.bytes * 128);
+    cost.work_units += 4096 + (file.bytes * 128);
   }
   return cost;
 }
@@ -326,8 +325,8 @@ std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(Checkpoint& so
       return Bad("sampling defaults have an invalid nesting prefix", Rule::kBounds);
     const auto nested_value = [&](std::string_view key) {
       std::array<char, spec::kMaxText + 32> text{};
-      auto end = std::copy(nested_prefix.begin(), nested_prefix.end(), text.begin());
-      end = std::copy(key.begin(), key.end(), end);
+      auto* end = std::ranges::copy(nested_prefix, text.begin()).out;
+      end = std::ranges::copy(key, end).out;
       return source.FindValue({text.data(), static_cast<std::size_t>(end - text.begin())});
     };
     spec::SamplingDefaults nested;

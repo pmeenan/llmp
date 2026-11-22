@@ -159,11 +159,13 @@ std::optional<ExpertTable> MatchInRules(const spec::Mapping& m,
     if (transform == nullptr || transform->expert == components::ExpertProjection::kNone) continue;
     const auto layer = MatchLayer(r.pattern, name);
     if (!layer) continue;
-    const auto proj =
-        transform->expert == components::ExpertProjection::kGate     ? ExpertProjection::kGate
-        : transform->expert == components::ExpertProjection::kUp     ? ExpertProjection::kUp
-        : transform->expert == components::ExpertProjection::kGateUp ? ExpertProjection::kGateUp
-                                                                     : ExpertProjection::kDown;
+    ExpertProjection proj = ExpertProjection::kDown;
+    if (transform->expert == components::ExpertProjection::kGate)
+      proj = ExpertProjection::kGate;
+    else if (transform->expert == components::ExpertProjection::kUp)
+      proj = ExpertProjection::kUp;
+    else if (transform->expert == components::ExpertProjection::kGateUp)
+      proj = ExpertProjection::kGateUp;
     const std::uint32_t moe_base = m.role == spec::StageRole::kDrafter ? (1U << 16U) : 0U;
     return ExpertTable{.output = output,
                        .projection = proj,
@@ -275,7 +277,8 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     }
   }
   ExpertRelayoutSummary summary;
-  std::vector<TensorAssembly> rewritten, scales;
+  std::vector<TensorAssembly> rewritten;
+  std::vector<TensorAssembly> scales;
   rewritten.reserve(outputs.size());
   const auto add_scales = [&](const TensorAssembly& a, const ExpertTable& t) {
     const PartAssembly* part = PartOf(a, PartRole::kTensorScale);
@@ -311,8 +314,9 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
       continue;
     }
     if (absorbed[i]) continue;  // stacked with its gate
-    const TensorAssembly* up = partner[i] ? &outputs[*partner[i]] : nullptr;
-    if (!add_scales(outputs[i], *t) || (up != nullptr && !add_scales(*up, *listed[*partner[i]])))
+    const auto partner_idx = partner[i];
+    const TensorAssembly* up = partner_idx ? &outputs[*partner_idx] : nullptr;
+    if (!add_scales(outputs[i], *t) || (partner_idx && !add_scales(*up, *listed[*partner_idx])))
       return Bad("an expert table's tensor scales have no vector name");
     if (up != nullptr && t->stacked.empty()) return Bad("a stacked gate and up table has no name");
     auto relaid = Relaid(outputs[i], up, up != nullptr ? t->stacked : t->name);
@@ -402,8 +406,7 @@ std::expected<bool, Error> RelayoutBlockScaledMatrix(TensorAssembly& matrix,
   // A declared W4A4 NVFP4 matrix (fp4_inputs; F7f): its block-scaled GEMM
   // reads the atoms, its few-row vector products read them too; its tensor
   // scale is copied as it is.
-  const bool nvfp4 = f.encoding == Encoding::kNvfp4 && f.params.fp4_inputs &&
-                     f.params.tensor_scale;
+  const bool nvfp4 = f.encoding == Encoding::kNvfp4 && f.params.fp4_inputs && f.params.tensor_scale;
   if ((!mxfp8 && !nvfp4) || f.layout != Layout::kSplit || f.shape.rank != 2 || f.stacked != 1 ||
       f.shape.ne[0] % (format::kScaleAtomBlocks * format::Info(f.encoding).block_elements) != 0 ||
       f.shape.ne[1] % format::kScaleAtomRows != 0 || matrix.fold || matrix.relayout_from)
@@ -440,9 +443,9 @@ std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source) 
   constexpr std::string_view kInputScale = ".input_scale";
   constexpr std::string_view kStackedInputScale = "_input_scale";
   for (const Tensor& t : source.tensors) {
-    if (t.name.size() > kInputScale.size() && t.name.ends_with(kInputScale))
+    if (t.name.size() > kInputScale.size() && t.name.ends_with(kInputScale)) {
       declared.insert(t.name.substr(0, t.name.size() - kInputScale.size()) + ".weight");
-    else if (t.name.size() > kStackedInputScale.size() && t.name.ends_with(kStackedInputScale)) {
+    } else if (t.name.size() > kStackedInputScale.size() && t.name.ends_with(kStackedInputScale)) {
       std::string stacked = t.name.substr(0, t.name.size() - kStackedInputScale.size());
       declared.insert(stacked + ".weight");
       declared.insert(std::move(stacked));

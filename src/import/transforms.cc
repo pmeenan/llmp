@@ -92,7 +92,7 @@ std::uint64_t RoundRight(std::uint64_t significand, unsigned shift) {
 // Normal binary64 exp results cover every nonzero F32 result, so the
 // subnormal bits below never pass through floating hardware as F32.
 std::uint32_t F32Bits(double value) {
-  const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
+  const auto bits = std::bit_cast<std::uint64_t>(value);
   const auto sign = static_cast<std::uint32_t>(bits >> 32U) & 0x80000000U;
   const auto encoded_exp = static_cast<unsigned>((bits >> 52U) & 0x7FFU);
   const std::uint64_t fraction = bits & 0x000FFFFFFFFFFFFFULL;
@@ -169,11 +169,11 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
   }
   if (fold == ScalarFold::kDivide && (!std::isfinite(divisor) || divisor == 0.0F))
     return Refuse("a scalar division by a divisor that is not finite and nonzero");
-  const std::size_t elem_size =
-      (source_encoding == format::Encoding::kF32) ? 4
-      : (source_encoding == format::Encoding::kBF16 || source_encoding == format::Encoding::kF16)
-          ? 2
-          : 0;
+  std::size_t elem_size = 0;
+  if (source_encoding == format::Encoding::kF32)
+    elem_size = 4;
+  else if (source_encoding == format::Encoding::kBF16 || source_encoding == format::Encoding::kF16)
+    elem_size = 2;
   if (elem_size == 0) {
     return Refuse("unsupported scalar fold source encoding");
   }
@@ -185,7 +185,7 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
   if (fold != ScalarFold::kIdentity && std::fegetround() != FE_TONEAREST)
     return Refuse("scalar folds require nearest-even rounding");
   if (input.empty()) return {};
-  const std::less<const std::byte*> less;
+  const std::less<> less;
   if (less(input.data(), output.data() + output.size()) &&
       less(output.data(), input.data() + input.size())) {
     return Refuse("scalar fold spans overlap");
@@ -434,7 +434,7 @@ std::expected<HeadPermutationCursor, Error> HeadPermutationPlan::CursorFor(
   cursor.head_bytes_ =
       axis_ == HeadAxis::kRows ? head_elements_ * *row_bytes : *row_bytes / value_heads_;
   cursor.first_ = first_row_ * *row_bytes;
-  cursor.end_ = cursor.first_ + value_heads_ * cursor.head_bytes_;
+  cursor.end_ = cursor.first_ + (value_heads_ * cursor.head_bytes_);
   return cursor;
 }
 
@@ -453,8 +453,8 @@ std::expected<std::optional<CopyRun>, Error> HeadPermutationCursor::Next(
     const std::uint64_t local = next_ - base;
     const std::uint64_t head = local / head_bytes_;
     const std::uint64_t within = local % head_bytes_;
-    const std::uint64_t destination_head = (head % per_key_) * key_heads_ + head / per_key_;
-    run.destination = base + destination_head * head_bytes_ + within;
+    const std::uint64_t destination_head = ((head % per_key_) * key_heads_) + (head / per_key_);
+    run.destination = base + (destination_head * head_bytes_) + within;
     run.bytes = head_bytes_ - within;
   }
   run.bytes = std::min(run.bytes, maximum_bytes);
@@ -480,7 +480,7 @@ std::expected<void, Error> RepackAffinePart(const AffinePackInfo& spec,
       return Refuse("invalid buffer sizes for symmetric midpoint zeros");
     }
     const std::byte fill_val = (spec.bits == 4) ? std::byte{0x88} : std::byte{0x80};
-    std::fill(dst.begin(), dst.end(), fill_val);
+    std::ranges::fill(dst, fill_val);
     return {};
   }
   return std::unexpected(Error{.rule = Rule::kUnsupported,

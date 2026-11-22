@@ -67,11 +67,13 @@ inline std::int32_t ReadI32Le(const std::byte* p) noexcept {
   return static_cast<std::int32_t>(ReadU32Le(p));
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ZipEntry {
   std::string name{};
   std::uint64_t offset = 0;
   std::uint64_t size = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Parses Central Directory of an uncompressed ZIP archive.
 std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirectory(
@@ -192,7 +194,6 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
             if (field_end - cur < 8) {
               return Fail(Rule::kContainer, "truncated ZIP64 compressed size", file_index);
             }
-            comp_size = ReadU64Le(bytes.data() + cur);
             cur += 8;
           }
           if (need_offset) {
@@ -200,7 +201,6 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
               return Fail(Rule::kContainer, "truncated ZIP64 local header offset", file_index);
             }
             local_offset = ReadU64Le(bytes.data() + cur);
-            cur += 8;
           }
           found_zip64 = true;
           break;
@@ -300,6 +300,7 @@ struct PickleValue {
     kDict,
     kMark,
   };
+  // NOLINTBEGIN(readability-redundant-member-init)
   struct Global {
     std::string module{};
     std::string name{};
@@ -322,6 +323,7 @@ struct PickleValue {
   Payload payload{};
 
   static PickleValue None() { return {.kind = Kind::kNone}; }
+  // NOLINTEND(readability-redundant-member-init)
   static PickleValue Mark() { return {.kind = Kind::kMark}; }
   static PickleValue Bool(bool v) { return {.kind = Kind::kBool, .payload = v}; }
   static PickleValue Int(std::int64_t v) { return {.kind = Kind::kInt, .payload = v}; }
@@ -443,6 +445,7 @@ std::expected<void, Error> Flatten(const PickleValuePtr& root, std::vector<Tenso
 }
 
 // Parses data.pkl using a bounded, non-executing pickle protocol state machine.
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<std::vector<Tensor>, Error> ParsePickleData(
     std::span<const std::byte> pkl_bytes, const std::string& prefix,
     const std::map<std::string, ZipEntry, std::less<>>& entries, std::uint32_t file_index) {
@@ -451,6 +454,11 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
 
   struct PickleArena {
     std::vector<PickleValuePtr> nodes;
+    PickleArena() = default;
+    PickleArena(const PickleArena&) = delete;
+    PickleArena& operator=(const PickleArena&) = delete;
+    PickleArena(PickleArena&&) = delete;
+    PickleArena& operator=(PickleArena&&) = delete;
     PickleValuePtr Make(PickleValue&& v) {
       auto ptr = std::make_shared<PickleValue>(std::move(v));
       nodes.push_back(ptr);
@@ -513,13 +521,13 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
   };
 
   while (pos < pkl_bytes.size()) {
-    const std::uint8_t op = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
+    const auto op = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
     switch (op) {
       case 0x80: {  // PROTO
         if (pos >= pkl_bytes.size()) {
           return Fail(Rule::kContainer, "truncated PROTO opcode", file_index);
         }
-        const std::uint8_t proto = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
+        const auto proto = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
         if (proto < 2 || proto > 5) {
           return Fail(Rule::kUnsupported, "unsupported pickle protocol version", file_index);
         }
@@ -563,7 +571,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         }
         if (auto ok = ChargeItems(span / 2); !ok) return std::unexpected(ok.error());
         for (std::size_t i = mark_pos + 1; i < stack.size(); i += 2) {
-          (*dict)->dict_items().push_back({stack[i]->str_val(), stack[i + 1]});
+          (*dict)->dict_items().emplace_back(stack[i]->str_val(), stack[i + 1]);
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos), stack.end());
         if (auto ok = Push(std::move(*dict)); !ok) return std::unexpected(ok.error());
@@ -578,7 +586,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "SETITEM without dict on stack", file_index);
         }
         if (auto ok = ChargeItems(1); !ok) return std::unexpected(ok.error());
-        stack.back()->dict_items().push_back({(*key)->str_val(), *val});
+        stack.back()->dict_items().emplace_back((*key)->str_val(), *val);
         break;
       }
       case 'u': {  // SETITEMS
@@ -600,7 +608,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         }
         if (auto ok = ChargeItems(span / 2); !ok) return std::unexpected(ok.error());
         for (std::size_t i = mark_pos; i < stack.size(); i += 2) {
-          stack[dict_idx]->dict_items().push_back({stack[i]->str_val(), stack[i + 1]});
+          stack[dict_idx]->dict_items().emplace_back(stack[i]->str_val(), stack[i + 1]);
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos - 1), stack.end());
         break;
@@ -813,7 +821,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (pos >= pkl_bytes.size()) {
           return Fail(Rule::kContainer, "truncated BINPUT", file_index);
         }
-        const std::uint8_t idx = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
+        const auto idx = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
         if (stack.empty()) {
           return Fail(Rule::kContainer, "BINPUT with empty stack", file_index);
         }
@@ -843,7 +851,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (pos >= pkl_bytes.size()) {
           return Fail(Rule::kContainer, "truncated BINGET", file_index);
         }
-        const std::uint8_t idx = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
+        const auto idx = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
         auto it = memo.find(idx);
         if (it == memo.end()) {
           return Fail(Rule::kContainer, "BINGET index not found in memo", file_index);
@@ -924,9 +932,11 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (numel_raw < 0) {
           return Fail(Rule::kBounds, "negative storage numel", file_index);
         }
-        const std::uint64_t numel = static_cast<std::uint64_t>(numel_raw);
+        const auto numel = static_cast<std::uint64_t>(numel_raw);
 
-        const std::string entry_name = prefix + "data/" + key;
+        std::string entry_name = prefix;
+        entry_name += "data/";
+        entry_name += key;
         auto it = entries.find(entry_name);
         if (it == entries.end()) {
           return Fail(Rule::kContainer, "storage payload entry not found in zip archive",
@@ -969,7 +979,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           if (offset_raw < 0) {
             return Fail(Rule::kBounds, "negative tensor storage offset", file_index);
           }
-          const std::uint64_t storage_offset = static_cast<std::uint64_t>(offset_raw);
+          const auto storage_offset = static_cast<std::uint64_t>(offset_raw);
 
           const auto& size_tup = (*args)->tuple_items()[2];
           const auto& stride_tup = (*args)->tuple_items()[3];
@@ -1012,8 +1022,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           }
           std::uint64_t stride_mult = 1;
           for (std::size_t d = size_tup->tuple_items().size(); d-- > 0;) {
-            const std::uint64_t s_dim =
-                static_cast<std::uint64_t>(size_tup->tuple_items()[d]->int_val());
+            const auto s_dim = static_cast<std::uint64_t>(size_tup->tuple_items()[d]->int_val());
             if (stride_tup->tuple_items()[d]->kind != PickleValue::Kind::kInt) {
               return Fail(Rule::kContainer, "non-integer stride in PyTorch tensor", file_index);
             }
@@ -1021,7 +1030,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
             if (s_stride_raw < 0) {
               return Fail(Rule::kContainer, "negative stride in PyTorch tensor", file_index);
             }
-            const std::uint64_t s_stride = static_cast<std::uint64_t>(s_stride_raw);
+            const auto s_stride = static_cast<std::uint64_t>(s_stride_raw);
             if (s_dim > 1 && s_stride != stride_mult) {
               return Fail(Rule::kUnsupported, "non-contiguous PyTorch tensor layout not supported",
                           file_index);
@@ -1049,15 +1058,19 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
             return Fail(Rule::kContainer, "invalid tensor dimensions for Shape", file_index);
           }
 
+          const auto encoding = format::EncodingOfDtype(s_info.dtype);
+          if (!encoding) {
+            return Fail(Rule::kUnsupported, "unsupported tensor dtype", file_index);
+          }
           Tensor t;
           t.dims = dims;
           t.dtype = s_info.dtype;
-          t.format.encoding = *format::EncodingOfDtype(t.dtype);
+          t.format.encoding = *encoding;
           t.format.layout = format::Layout::kDense;
           t.format.shape = *shape;
           t.part = format::PartRole::kData;
           t.extent.file = file_index;
-          t.extent.offset = s_info.offset + storage_offset * s_info.elem_bytes;
+          t.extent.offset = s_info.offset + (storage_offset * s_info.elem_bytes);
           t.extent.bytes = numel * s_info.elem_bytes;
 
           auto val = MakeNode(PickleValue::MakeTensor(std::move(t)));
@@ -1259,8 +1272,9 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
     std::string text(static_cast<std::size_t>((*cfg_file)->bytes), '\0');
     if (auto ok = ReadExactly((*cfg_file)->fd.get(), 0, std::as_writable_bytes(std::span(text)), 0);
         ok) {
-      if (auto doc = json::Parse(
-              text, json::Limits{.max_bytes = 1024 * 1024, .max_depth = 16, .max_values = 1024});
+      if (auto doc = json::Parse(text, json::Limits{.max_bytes = std::size_t{1024} * 1024,
+                                                    .max_depth = 16,
+                                                    .max_values = 1024});
           doc && doc->root().is_object()) {
         std::string model_type;
         bool has_istftnet = false;
@@ -1275,10 +1289,10 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
           } else if (key == "plbert" && val.is_object()) {
             has_plbert = true;
           }
-          if (val.is_integer()) {
-            c.metadata.push_back({.key = std::string(key), .value = *val.int64()});
-          } else if (val.is_number()) {
-            c.metadata.push_back({.key = std::string(key), .value = *val.float64()});
+          if (const auto iv = val.int64()) {
+            c.metadata.push_back({.key = std::string(key), .value = *iv});
+          } else if (const auto fv = val.float64()) {
+            c.metadata.push_back({.key = std::string(key), .value = *fv});
           } else if (val.is_string()) {
             c.metadata.push_back({.key = std::string(key), .value = std::string(val.string())});
           } else if (val.is_bool()) {

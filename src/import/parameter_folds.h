@@ -31,10 +31,12 @@ namespace llmp::import {
 
 // A fold an importer applied (spec.h's catalog) and the outputs it folded,
 // in output order.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct AppliedParameterFold {
   std::string fold{};
   std::vector<std::uint32_t> outputs{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Folds into `outputs` every tensor of `stage` (a spec's stage synthesized
 // from these outputs unfolded, a dense output's data part named as it)

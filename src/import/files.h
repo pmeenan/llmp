@@ -57,6 +57,7 @@ static_assert(sizeof(ParsedPrefix) == 40);
 std::expected<void, Error> CreateImportDirectory(const std::filesystem::path& path, bool parents);
 
 // An open regular file, with what identifies it.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct OpenFile {
   artifact::FileDescriptor fd{};
   std::filesystem::path path{};  // absolute, as opened (links not resolved)
@@ -65,6 +66,7 @@ struct OpenFile {
   std::uint64_t inode = 0;
   ParsedPrefix parsed{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The file at `path` (kFileType when it does not exist or is not a regular
 // file). `file` is its index in the checkpoint's order, for errors.

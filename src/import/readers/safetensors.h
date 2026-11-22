@@ -118,6 +118,7 @@ std::expected<Checkpoint, Error> ReadSafetensorsSidecar(const std::filesystem::p
 // A directory read as above with every tensor dense, as its dtype, before
 // any quantization pairs parts: the MLX and EXL3 readers read theirs from
 // `config` and pair the tensors themselves.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct HfDirectory {
   Checkpoint checkpoint{};  // container "safetensors"
   base::json::Document config{};
@@ -126,6 +127,7 @@ struct HfDirectory {
   // MLX wrote the arrays (readers/mlx.h).
   bool mlx = false;
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory);
 
 // Whether `config` (config.json's root) says the model computes in F16:

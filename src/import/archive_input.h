@@ -15,6 +15,7 @@
 #include "import/checkpoint.h"
 
 namespace llmp::import {
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ArchivedFile {
   std::uint64_t bytes = 0;
   bool present = false;
@@ -30,6 +31,7 @@ struct ArchiveInput {
   std::map<std::string, ArchivedFile, std::less<>> files{};
   std::vector<ArchiveVariant> variants{};
 };
+// NOLINTEND(readability-redundant-member-init)
 // Nearest ancestor manifest, if any; an invalid manifest never falls back to
 // ordinary import. The marker identifies an archive; a staged revision with
 // no marker is authenticated identically and does not write catalog events.

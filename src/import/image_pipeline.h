@@ -31,12 +31,14 @@
 
 namespace llmp::import {
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ImagePipelinePlan {
   std::vector<ComponentPlan> components;  // in the mapping's (role) order
   spec::ModelSpec family{};               // the composition's spec
   std::vector<SourceFile> files{};        // pipeline files with parsed receipts
   std::uint64_t payload_bytes = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Whether a pipeline checkpoint's architecture has an image mapping.
 bool IsImagePipeline(const Checkpoint& source);

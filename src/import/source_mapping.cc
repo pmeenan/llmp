@@ -21,15 +21,14 @@ ErrorResult Invalid() {
 }
 
 bool SameShape(std::string_view a, std::string_view b) {
-  return (a.find(spec::kLayerField) == std::string_view::npos) ==
-         (b.find(spec::kLayerField) == std::string_view::npos);
+  return (!a.contains(spec::kLayerField)) == (!b.contains(spec::kLayerField));
 }
 std::string_view ConcreteSecondary(std::string_view pattern,
                                    std::array<char, spec::kMaxText>& buf) {
   for (const std::string_view field : {spec::kExpertField, spec::kShardField}) {
     const auto at = pattern.find(field);
     if (at == std::string_view::npos) continue;
-    auto* end = std::copy_n(pattern.data(), at, buf.begin());
+    auto* end = std::ranges::copy(pattern.substr(0, at), buf.begin()).out;
     *end++ = '0';
     end = std::copy(pattern.begin() + static_cast<std::ptrdiff_t>(at + field.size()), pattern.end(),
                     end);
@@ -51,23 +50,26 @@ std::string_view TailAfterFields(std::string_view pattern) {
 bool OverlapOneWay(std::string_view a, std::string_view b) {
   if (a == b) return true;
   std::array<char, spec::kMaxText> sec_buf{};
-  const auto at = a.find(spec::kLayerField), bt = b.find(spec::kLayerField);
+  const auto at = a.find(spec::kLayerField);
+  const auto bt = b.find(spec::kLayerField);
   if (at == std::string_view::npos)
     return nd::Match(b, ConcreteSecondary(a, sec_buf), nd::kLayerLimit).has_value();
   if (bt == std::string_view::npos)
     return nd::Match(a, ConcreteSecondary(b, sec_buf), nd::kLayerLimit).has_value();
-  const auto ap = a.substr(0, at), bp = b.substr(0, bt);
+  const auto ap = a.substr(0, at);
+  const auto bp = b.substr(0, bt);
   const auto as = a.substr(at + spec::kLayerField.size());
-  const auto atail = TailAfterFields(a), btail = TailAfterFields(b);
+  const auto atail = TailAfterFields(a);
+  const auto btail = TailAfterFields(b);
   if ((!ap.starts_with(bp) && !bp.starts_with(ap)) ||
       (!atail.ends_with(btail) && !btail.ends_with(atail)))
     return false;
   const auto as_concrete = ConcreteSecondary(as, sec_buf);
   std::array<char, spec::kMaxText> text{};
   for (std::uint32_t layer = 0; layer < nd::kLayerLimit; ++layer) {
-    auto* end = std::copy(ap.begin(), ap.end(), text.begin());
+    auto* end = std::ranges::copy(ap, text.begin()).out;
     end = std::to_chars(end, text.data() + text.size(), layer).ptr;
-    end = std::copy(as_concrete.begin(), as_concrete.end(), end);
+    end = std::ranges::copy(as_concrete, end).out;
     if (nd::Match(b, {text.data(), static_cast<std::size_t>(end - text.data())}, nd::kLayerLimit))
       return true;
   }
@@ -150,7 +152,10 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
         add(rule.per_layer ? kInteger | kReal | kReals : kInteger | kReal);
         break;
       case spec::ValueType::kBool:
-        add(!rule.flag_text.empty() ? kText | kFlag : !rule.value.text.empty() ? kText : kFlag);
+        if (!rule.flag_text.empty())
+          add(kText | kFlag);
+        else
+          add(!rule.value.text.empty() ? kText : kFlag);
         break;
       case spec::ValueType::kString:
         add(kText);
@@ -203,8 +208,7 @@ bool NullMeansAbsent(const spec::Mapping& m, std::string_view key, bool allow_un
       matches(m.schedule.visits_key))
     return false;
   const auto overlap = [](std::string_view a, std::string_view b) {
-    return a.empty() || b.empty() ||
-           std::ranges::any_of(a, [&](char c) { return b.find(c) != std::string_view::npos; });
+    return a.empty() || b.empty() || std::ranges::any_of(a, [&](char c) { return b.contains(c); });
   };
   for (const auto& rule : m.params) {
     if (!matches(rule.key) && !matches(rule.numerator_key) && !matches(rule.divisor_key)) continue;
@@ -221,10 +225,9 @@ bool NullMeansAbsent(const spec::Mapping& m, std::string_view key, bool allow_un
     if (matches(read.layers_key)) return false;
   for (const auto& requirement : m.requirements)
     if (matches(requirement.key)) return false;
-  for (const auto& list : m.lists)
-    if (matches(list.key) || matches(list.sections_of) || matches(list.sections_multiplier_key))
-      return false;
-  return true;
+  return std::ranges::none_of(m.lists, [&](const auto& list) {
+    return matches(list.key) || matches(list.sections_of) || matches(list.sections_multiplier_key);
+  });
 }
 
 bool Pattern(std::string_view pattern) {
@@ -285,8 +288,8 @@ std::optional<NameMatch> Match(std::string_view pattern, std::string_view name,
   if (at_layer == std::string_view::npos && at_idx == std::string_view::npos)
     return name == pattern ? std::optional<NameMatch>(NameMatch{}) : std::nullopt;
   if (at_idx == std::string_view::npos) {
-    const auto prefix = pattern.substr(0, at_layer),
-               suffix = pattern.substr(at_layer + spec::kLayerField.size());
+    const auto prefix = pattern.substr(0, at_layer);
+    const auto suffix = pattern.substr(at_layer + spec::kLayerField.size());
     if (name.size() <= prefix.size() + suffix.size() || !name.starts_with(prefix) ||
         !name.ends_with(suffix))
       return std::nullopt;
@@ -295,8 +298,8 @@ std::optional<NameMatch> Match(std::string_view pattern, std::string_view name,
     return NameMatch{digits};
   }
   if (at_layer == std::string_view::npos) {
-    const auto prefix = pattern.substr(0, at_idx),
-               suffix = pattern.substr(at_idx + idx_field.size());
+    const auto prefix = pattern.substr(0, at_idx);
+    const auto suffix = pattern.substr(at_idx + idx_field.size());
     if (name.size() <= prefix.size() + suffix.size() || !name.starts_with(prefix) ||
         !name.ends_with(suffix))
       return std::nullopt;
@@ -304,7 +307,7 @@ std::optional<NameMatch> Match(std::string_view pattern, std::string_view name,
     const auto idx = parse_digits(idx_digits, kLayerLimit);
     if (!idx) return std::nullopt;
     return NameMatch{
-        .index_digits = idx_digits, .index = *idx, .is_expert = is_expert, .is_shard = !is_expert};
+        .index_digits = idx_digits, .index = idx, .is_expert = is_expert, .is_shard = !is_expert};
   }
   if (at_layer + spec::kLayerField.size() >= at_idx) return std::nullopt;
   const auto prefix = pattern.substr(0, at_layer);
@@ -324,7 +327,7 @@ std::optional<NameMatch> Match(std::string_view pattern, std::string_view name,
   if (!layer || !idx) return std::nullopt;
   return NameMatch{.digits = layer_digits,
                    .index_digits = idx_digits,
-                   .index = *idx,
+                   .index = idx,
                    .is_expert = is_expert,
                    .is_shard = !is_expert};
 }
@@ -366,10 +369,10 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         !table.tensor_aliases.empty() || !table.key_aliases.empty() ||
         !table.requirements.empty() || !table.lists.empty() || !table.semantic_tensors.empty() ||
         !table.shapes.empty() || !table.row_indices.empty() || !table.tensor_presence.empty() ||
-        !table.policies.empty() || !table.reads.empty() ||
-        table.draft != nullptr || table.companion != nullptr ||
-        table.pipeline != spec::PipelineKind::kImage || table.role != table.stage_recipe->role ||
-        table.stage != table.stage_recipe->name || table.ignored_tensor_prefixes.size() > 8)
+        !table.policies.empty() || !table.reads.empty() || table.draft != nullptr ||
+        table.companion != nullptr || table.pipeline != spec::PipelineKind::kImage ||
+        table.role != table.stage_recipe->role || table.stage != table.stage_recipe->name ||
+        table.ignored_tensor_prefixes.size() > 8)
       return Invalid();
     for (const auto pattern : table.ignored_tensors)
       if (!nd::Pattern(pattern)) return Invalid();
@@ -429,7 +432,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
   // would have it miss the source's later layers, so it names none.
   for (const auto pattern : m.ignored_tensors)
     if (!nd::Pattern(pattern) ||
-        (!m.source_layers_key.empty() && pattern.find(spec::kLayerField) != std::string_view::npos))
+        (!m.source_layers_key.empty() && pattern.contains(spec::kLayerField)))
       return Invalid();
   for (const auto prefix : m.ignored_tensor_prefixes)
     if (!spec::IsSourceKey(prefix)) return Invalid();
@@ -440,8 +443,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
        !spec::IsSourceKey(spec::CanonicalKey(m, m.trailing_ignored_key))))
     return Invalid();
   for (const auto pattern : m.trailing_ignored_tensors)
-    if (!nd::Pattern(pattern) || pattern.find(spec::kLayerField) == std::string_view::npos)
-      return Invalid();
+    if (!nd::Pattern(pattern) || !pattern.contains(spec::kLayerField)) return Invalid();
   const bool drafter = m.role == spec::StageRole::kDrafter;
   if ((m.role != spec::StageRole::kTarget && !drafter) ||
       (drafter ? m.stage.empty() || !IsName(m.stage) || m.stage == "target" || m.reads.size() > 8
@@ -472,7 +474,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       return Invalid();
   for (const auto& p : m.params)
     if ((p.per_layer && p.type != spec::ValueType::kInt &&
-         !(table.extended_components && p.type == spec::ValueType::kReal)) ||
+         (!table.extended_components || p.type != spec::ValueType::kReal)) ||
         (!table.extended_components && p.type == spec::ValueType::kInts))
       return Invalid();
   for (const auto& r : m.tensors)
@@ -501,13 +503,16 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return s;
   };
   for (const auto& a : table.tensor_aliases) {
-    if (!nd::Pattern(a.source) ||
-        (a.layer_zero ? a.stage_layer || a.source.contains(spec::kLayerField) ||
-                            !a.canonical.contains(spec::kLayerField)
-         : a.stage_layer
-             ? !a.source.contains(spec::kLayerField) || a.canonical.contains(spec::kLayerField)
-             : !SameShape(a.source, a.canonical)))
-      return Invalid();
+    bool bad_alias = false;
+    if (a.layer_zero) {
+      bad_alias = a.stage_layer || a.source.contains(spec::kLayerField) ||
+                  !a.canonical.contains(spec::kLayerField);
+    } else if (a.stage_layer) {
+      bad_alias = !a.source.contains(spec::kLayerField) || a.canonical.contains(spec::kLayerField);
+    } else {
+      bad_alias = !SameShape(a.source, a.canonical);
+    }
+    if (!nd::Pattern(a.source) || bad_alias) return Invalid();
     std::size_t matches = 0;
     for (const auto& r : m.tensors) matches += (!r.target && r.pattern == a.canonical);
     if (matches == 0) return Invalid();
@@ -516,7 +521,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
   // They still identify one physical tensor. No alias may overlap any spelling.
   const auto exclusive = [&](const spec::TensorRule& a, const spec::TensorRule& b) {
     if (a.pattern != b.pattern || a.experts != b.experts) return false;
-    const spec::SlotRule *left = nullptr, *right = nullptr;
+    const spec::SlotRule* left = nullptr;
+    const spec::SlotRule* right = nullptr;
     for (const auto& slot : m.slots) {
       if (slot.slot == a.slot) left = &slot;
       if (slot.slot == b.slot) right = &slot;
@@ -528,11 +534,10 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       return true;
     // One stage-level table two layer slots of every type read
     // (spec::ValidateMapping's rule): one physical tensor, bound by each.
-    if (left != nullptr && right != nullptr && left != right &&
-        left->site == spec::Site::kLayer && right->site == spec::Site::kLayer &&
-        left->layer_types.empty() && right->layer_types.empty() &&
-        !a.pattern.contains(spec::kLayerField) && a.fallback.empty() && b.fallback.empty() &&
-        !a.unbound && !b.unbound)
+    if (left != nullptr && right != nullptr && left != right && left->site == spec::Site::kLayer &&
+        right->site == spec::Site::kLayer && left->layer_types.empty() &&
+        right->layer_types.empty() && !a.pattern.contains(spec::kLayerField) &&
+        a.fallback.empty() && b.fallback.empty() && !a.unbound && !b.unbound)
       return true;
     return left && right &&
            ((left->site == spec::Site::kLayer && right->site == spec::Site::kLayer &&
@@ -546,11 +551,12 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
              left->count_from_end == right->count_from_end));
   };
   const auto is_target = [&](std::size_t k) { return k < m.tensors.size() && m.tensors[k].target; };
-  std::array<char, spec::kMaxText> buf_i{}, buf_j{};
+  std::array<char, spec::kMaxText> buf_i{};
+  std::array<char, spec::kMaxText> buf_j{};
   for (std::size_t i = 0; i < count; ++i)
     for (std::size_t j = 0; j < i; ++j)
       if (is_target(i) == is_target(j) && Overlap(spelling(i, buf_i), spelling(j, buf_j)) &&
-          !(i < m.tensors.size() && exclusive(m.tensors[i], m.tensors[j])))
+          (i >= m.tensors.size() || !exclusive(m.tensors[i], m.tensors[j])))
         return Invalid();
   // A trailing ignored pattern drops its tensors at the stage's last N
   // layers whatever rule names them, so no rule a slot binds there may name

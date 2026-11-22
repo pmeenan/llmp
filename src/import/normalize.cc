@@ -60,12 +60,14 @@ struct Arithmetic {
     return out;
   }
 };
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Key {
   MetadataClass kind = MetadataClass::kAuxiliary;
   std::string_view canonical{};
   std::uint8_t types = 0;
   std::uint32_t auxiliary = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 constexpr std::string_view kUnconsumedSemantics =
     "unconsumed semantic metadata changes unsupported mapping semantics";
 constexpr std::string_view kUnclassifiedConfig =
@@ -165,12 +167,12 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
     }
   }
   const auto semantic_match = [&](std::string_view candidate, std::string_view semantic) {
-    return semantic.ends_with('*') ? candidate.starts_with(semantic.substr(0, semantic.size() - 1))
-           : semantic.ends_with('.')
-               ? candidate.starts_with(semantic)
-               : (candidate == semantic ||
-                  (candidate.starts_with(semantic) && candidate.size() > semantic.size() &&
-                   candidate[semantic.size()] == '.'));
+    if (semantic.ends_with('*'))
+      return candidate.starts_with(semantic.substr(0, semantic.size() - 1));
+    if (semantic.ends_with('.')) return candidate.starts_with(semantic);
+    return candidate == semantic ||
+           (candidate.starts_with(semantic) && candidate.size() > semantic.size() &&
+            candidate[semantic.size()] == '.');
   };
   for (const auto semantic : t.semantic)
     if (semantic_match(key, semantic) || semantic_match(nested, semantic))
@@ -223,9 +225,9 @@ std::optional<std::uint64_t> MetaBytes(const MetaValue& value) {
   std::visit(
       [&](const auto& v) {
         using T = std::decay_t<decltype(v)>;
-        if constexpr (std::is_same_v<T, std::string>)
+        if constexpr (std::is_same_v<T, std::string>) {
           text(v);
-        else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+        } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
           if (v.size() > kMaxGgufArray) {
             valid = false;
             return;
@@ -250,8 +252,9 @@ std::optional<std::uint64_t> MetaBytes(const MetaValue& value) {
         } else if constexpr (std::is_same_v<T, double>) {
           valid = std::isfinite(v);
           bytes = 8;
-        } else
+        } else {
           bytes = 8;
+        }
       },
       value);
   return valid && a.ok && bytes <= kMaxGgufMetadataBytes ? std::optional(bytes) : std::nullopt;
@@ -287,6 +290,7 @@ bool ApplyRoleSqueeze(format::TensorFormat& fmt, const components::ImportTransfo
 // A layer_zero alias's layer digits: they point into no source name, so the
 // part-suffix paths below must not rebase them onto the name they matched.
 constexpr std::string_view kLayerZeroDigits = "0";
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ResolvedName {
   std::string_view pattern{}, digits{};
   format::PartRole part = format::PartRole::kData;
@@ -297,6 +301,7 @@ struct ResolvedName {
   // layer_base): `digits` name source layer base + i, the canonical layer i.
   std::uint32_t base = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 // A source layer's digits at or past `base` (none before it: a trunk layer
 // of a drafter stored after its trunk); every layer when `base` is 0.
 bool AtOrPastBase(std::string_view digits, std::uint32_t base) {
@@ -345,13 +350,16 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
       // A stage-level tensor stored under the stage's one layer.
       if (alias.stage_layer && (layers != 1 || match->digits.empty())) continue;
       if (found) return std::nullopt;
+      std::string_view resolved_digits = match->digits;
+      if (alias.layer_zero)
+        resolved_digits = kLayerZeroDigits;
+      else if (alias.stage_layer)
+        resolved_digits = {};
       for (const auto& rule : m.tensors)
         if (!rule.target && rule.pattern == alias.canonical)
           found = ResolvedName{
               alias.canonical,
-              alias.layer_zero    ? kLayerZeroDigits
-              : alias.stage_layer ? std::string_view{}
-                                  : match->digits,
+              resolved_digits,
               (rule.any_part || container == "safetensors" || container == "mlx" ||
                container == "exl3")
                   ? source_part
@@ -416,8 +424,10 @@ bool TailIgnored(const spec::Mapping& table, std::string_view name, std::uint32_
       const auto match = nd::Match(pattern, candidate, layers);
       if (!match || match->digits.empty()) continue;
       std::uint32_t layer = 0;
+      // NOLINTBEGIN(bugprone-suspicious-stringview-data-usage)
       const auto* end = match->digits.data() + match->digits.size();
       if (std::from_chars(match->digits.data(), end, layer).ptr != end) continue;
+      // NOLINTEND(bugprone-suspicious-stringview-data-usage)
       if (layer >= layers - tail && layer < layers) return true;
     }
   }
@@ -550,13 +560,15 @@ bool SourceDescriptor(const Tensor& tensor) {
     if (physical_bytes != *bytes) return false;
   }
   if (tensor.scalar_storage && *physical != *tensor.scalar_storage) return false;
-  if (tensor.part == format::PartRole::kTensorScale)
+  if (tensor.part == format::PartRole::kTensorScale) {
+    std::uint64_t expected_elements = 1;
+    if (tensor.affine_pack)
+      expected_elements = tensor.affine_pack->planes;
+    else if (tensor.scalar_fold == ScalarFold::kDivide && tensor.format.shape.rank == 3)
+      expected_elements = tensor.format.shape.ne[2];
     return (*physical == format::Encoding::kF32 || tensor.scalar_storage) &&
-           elements == (tensor.affine_pack ? tensor.affine_pack->planes
-                        : tensor.scalar_fold == ScalarFold::kDivide && tensor.format.shape.rank == 3
-                            ? tensor.format.shape.ne[2]
-                            : 1) &&
-           tensor.dims.size() <= 1;
+           elements == expected_elements && tensor.dims.size() <= 1;
+  }
   // An act-order input order (format::Layout::kPermutedSplit): its K U32 as
   // bytes, one vector a matrix (the size check above holds the part's bytes).
   if (tensor.part == format::PartRole::kInputOrder)
@@ -567,19 +579,20 @@ bool SourceDescriptor(const Tensor& tensor) {
     if (*physical != tensor.format.encoding || tensor.format.layout != format::Layout::kDense)
       return false;
   } else if (tensor.part == format::PartRole::kCodes) {
-    const auto bits = tensor.format.encoding == format::Encoding::kAffine
-                          ? tensor.format.params.bits
-                          : format::Info(tensor.format.encoding).element_bits;
+    const auto bits = std::uint64_t{tensor.format.encoding == format::Encoding::kAffine
+                                        ? tensor.format.params.bits
+                                        : format::Info(tensor.format.encoding).element_bits};
+    const auto elem_bits = std::uint64_t{*element} * 8U;
     if (bits == 0 || expected.ne[0] > std::numeric_limits<std::uint64_t>::max() / bits ||
-        (expected.ne[0] * bits) % (*element * 8U) != 0)
+        (expected.ne[0] * bits) % elem_bits != 0)
       return false;
-    expected.ne[0] = expected.ne[0] * bits / (*element * 8U);
+    expected.ne[0] = expected.ne[0] * bits / elem_bits;
   } else if (tensor.part == format::PartRole::kZeros &&
              tensor.format.encoding == format::Encoding::kAffine) {
     if (*physical != format::Encoding::kU8) return false;
     const auto group = tensor.format.params.group;
     if (group == 0 || expected.ne[0] % group != 0) return false;
-    expected.ne[0] = ((expected.ne[0] / group) * tensor.format.params.bits + 7U) / 8U;
+    expected.ne[0] = (((expected.ne[0] / group) * tensor.format.params.bits) + 7U) / 8U;
   } else if (tensor.part == format::PartRole::kBlockScales ||
              tensor.part == format::PartRole::kBiases) {
     if (tensor.format.encoding == format::Encoding::kFp8Scaled &&
@@ -596,14 +609,17 @@ bool SourceDescriptor(const Tensor& tensor) {
       expected.ne[0] /= group;
       if (tensor.format.encoding == format::Encoding::kAffine) {
         const auto scale = tensor.format.params.scale;
-        const auto encoding = scale == format::AffineScale::kBF16  ? format::Encoding::kBF16
-                              : scale == format::AffineScale::kF16 ? format::Encoding::kF16
-                                                                   : format::Encoding::kF32;
+        auto encoding = format::Encoding::kF32;
+        if (scale == format::AffineScale::kBF16)
+          encoding = format::Encoding::kBF16;
+        else if (scale == format::AffineScale::kF16)
+          encoding = format::Encoding::kF16;
         if (*physical != encoding) return false;
       }
     }
-  } else
+  } else {
     return false;
+  }
   if (tensor.dims.size() > 8 ||
       std::min<std::size_t>(tensor.dims.size(), format::kMaxDims) != expected.rank)
     return false;
@@ -674,19 +690,23 @@ std::expected<void, Error> SourceRelayoutOf(const spec::Mapping& table, TensorAs
   out.fold = ScalarFold::kIdentity;
   return {};
 }
+// NOLINTBEGIN(readability-redundant-member-init)
 struct AssemblyInventory {
   std::vector<TensorAssembly> outputs{};
   std::vector<SourceDisposition> dispositions{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
                                                  const spec::Mapping& table, std::uint32_t layers,
                                                  std::uint32_t trailing, std::uint32_t ignored_tail,
                                                  const TensorAssembly* selection = nullptr) {
+  // NOLINTBEGIN(readability-redundant-member-init)
   struct Group {
     TensorAssembly output{};
     std::map<format::PartRole, std::map<std::uint32_t, std::uint32_t>> members{};
     bool experts = false, shards = false;
   };
+  // NOLINTEND(readability-redundant-member-init)
   std::map<std::string, Group, std::less<>> groups;
   AssemblyInventory inventory;
   inventory.dispositions.resize(source.tensors.size());
@@ -777,13 +797,17 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       auto found = group.members.find(part.role);
       if (found == group.members.end()) return Bad("logical tensor is missing an encoded part");
       const bool shared = group.shards && part.role == format::PartRole::kTensorScale;
-      if (found->second.size() != (shared ? 1U : count ? count : 1U))
+      const std::uint64_t expected_count = shared ? 1U : std::max<std::uint64_t>(count, 1U);
+      if (found->second.size() != expected_count)
         return Bad("gathered tensor part coverage differs");
-      PartAssembly assembly{.part = part.role,
-                            .kind = shared          ? PartAssemblyKind::kSharedTensorScale
-                                    : group.shards  ? PartAssemblyKind::kRows
-                                    : group.experts ? PartAssemblyKind::kMatrices
-                                                    : PartAssemblyKind::kCopy};
+      auto assembly_kind = PartAssemblyKind::kCopy;
+      if (shared)
+        assembly_kind = PartAssemblyKind::kSharedTensorScale;
+      else if (group.shards)
+        assembly_kind = PartAssemblyKind::kRows;
+      else if (group.experts)
+        assembly_kind = PartAssemblyKind::kMatrices;
+      PartAssembly assembly{.part = part.role, .kind = assembly_kind};
       std::uint32_t ordinal = 0;
       for (auto [index, ti] : found->second) {
         if (index != ordinal++) return Bad("gathered tensor indices are not contiguous from zero");
@@ -872,8 +896,9 @@ std::expected<std::vector<std::uint32_t>, Error> OrderHeads(const spec::Stage& s
         return n && *n > 0 ? static_cast<std::uint64_t>(*n) : 0;
       };
       const auto& geometry = def->head_ordering;
-      const auto keys = integer(geometry.keys), values = integer(geometry.values),
-                 dim = integer(geometry.width);
+      const auto keys = integer(geometry.keys);
+      const auto values = integer(geometry.values);
+      const auto dim = integer(geometry.width);
       if (keys == 0 || values == 0 || dim == 0) return Bad("head ordering geometry is absent");
       for (const auto& w : ref.weights) {
         const auto role = components::RoleIndex(*def, w.role);
@@ -892,7 +917,7 @@ std::expected<std::vector<std::uint32_t>, Error> OrderHeads(const spec::Stage& s
                                                      transform.head_width ? dim : 1,
                                                      transform.leading_key_heads * keys * dim);
         if (!permutation) return std::unexpected(permutation.error());
-        at->permutation = std::move(*permutation);
+        at->permutation = *permutation;
         changed.push_back(oi);
       }
     }
@@ -924,8 +949,9 @@ void Sort(std::vector<std::uint32_t>& order, std::vector<std::uint32_t>& scratch
   for (std::size_t width = 1; width < order.size(); width *= 2) {
     for (std::size_t begin = 0; begin < order.size(); begin += 2 * width) {
       const auto middle = std::min(begin + width, order.size());
-      const auto end = std::min(begin + 2 * width, order.size());
-      auto left = begin, right = middle;
+      const auto end = std::min(begin + (2 * width), order.size());
+      auto left = begin;
+      auto right = middle;
       for (auto dest = begin; dest < end; ++dest)
         scratch[dest] = right == end || (left < middle && !less(order[right], order[left]))
                             ? order[left++]
@@ -973,7 +999,8 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
   Arithmetic arithmetic;
   std::uint64_t metadata = recipe->metadata_bytes;
   std::uint64_t payload = 0;
-  std::uint64_t source_name_bytes = 0, max_source_name_bytes = 0;
+  std::uint64_t source_name_bytes = 0;
+  std::uint64_t max_source_name_bytes = 0;
   std::uint64_t source_metadata_key_bytes = 0;
   std::uint64_t source_path_bytes = 0;
   for (const auto& tensor : source.tensors) {
@@ -986,10 +1013,11 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
         arithmetic.Add(sizeof(Tensor), arithmetic.Mul(tensor.dims.size(), sizeof(std::uint64_t)));
     // Plus PlanComponent's widening pass (image_pipeline.cc kWidenWorkBytes):
     // an assembly with its part, source index, map nodes and a name copy.
-    const auto descriptor = arithmetic.Add(
-        sizeof(spec::SourceTensor) + sizeof(CopyRoute) + sizeof(ComponentGroup) + 128 +
-            sizeof(TensorAssembly) + sizeof(PartAssembly) + 3 * 64 + 256 + source_copy,
-        arithmetic.Mul(tensor.name.size() + 1, 12));
+    const auto descriptor =
+        arithmetic.Add(sizeof(spec::SourceTensor) + sizeof(CopyRoute) + sizeof(ComponentGroup) +
+                           128 + sizeof(TensorAssembly) + sizeof(PartAssembly) +
+                           (std::uint64_t{3} * 64) + 256 + source_copy,
+                       arithmetic.Mul(tensor.name.size() + 1, 12));
     metadata = arithmetic.Add(metadata, descriptor);
   }
   for (const auto& entry : source.metadata) {
@@ -1020,8 +1048,8 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
           arithmetic.Add(
               arithmetic.Mul(recipe->tensor_bindings, 2 * sizeof(std::uint32_t)),
               arithmetic.Add(arithmetic.Mul(source.files.size(), sizeof(std::uint32_t)),
-                             arithmetic.Mul(source.tensors.size(),
-                                            2 * sizeof(std::uint64_t) + sizeof(std::uint32_t))))));
+                             arithmetic.Mul(source.tensors.size(), (2 * sizeof(std::uint64_t)) +
+                                                                       sizeof(std::uint32_t))))));
   for (const auto& skipped : source.skipped_tensors)
     metadata =
         arithmetic.Add(metadata, arithmetic.Add(sizeof(SkippedTensor) + 64, skipped.name.size()));
@@ -1078,8 +1106,8 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
   for (std::uint64_t remaining = source.tensors.size(); remaining > 1; remaining >>= 1)
     source_sort_work = arithmetic.Add(source_sort_work, source.tensors.size());
   const auto numeric_sort_work = arithmetic.Add(
-      arithmetic.Mul(sort_work, 2 * sizeof(std::uint64_t) + sizeof(std::uint32_t)),
-      arithmetic.Mul(source_sort_work, 2 * sizeof(std::uint64_t) + sizeof(std::uint32_t)));
+      arithmetic.Mul(sort_work, (2 * sizeof(std::uint64_t)) + sizeof(std::uint32_t)),
+      arithmetic.Mul(source_sort_work, (2 * sizeof(std::uint64_t)) + sizeof(std::uint32_t)));
   const auto validation_name_work = arithmetic.Add(source_name_bytes, source_name_set_work);
   // A vector equality first compares ranks, then visits axes only when
   // ranks match. Sum the declared axes; there is no cross-product of ranks.
@@ -1119,6 +1147,7 @@ static_assert(sizeof(void*) == 8);
 }  // namespace
 
 namespace normalization_detail {
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::Mapping& t,
                                               NormalizeBoundOptions options) {
   if (!t.dialects.empty()) {
@@ -1128,7 +1157,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   }
   if ((!options.component.empty() || options.draft_head_rows) &&
       t.role != spec::StageRole::kDrafter &&
-      !(t.stage_recipe != nullptr && options.draft_head_rows == 0 && options.component == t.stage))
+      (t.stage_recipe == nullptr || options.draft_head_rows != 0 || options.component != t.stage))
     return Bad("draft options require a drafter mapping", Rule::kUnsupported);
   if (options.draft_head_rows > kMaxTensors / 2 || s.tensors.size() > kMaxTensors ||
       2 * options.draft_head_rows > kMaxTensors - s.tensors.size())
@@ -1183,7 +1212,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     return nullptr;
   };
   Arithmetic a;
-  std::uint64_t metadata_bytes = 0, layers = 0, width = 0, selected = 0;
+  std::uint64_t metadata_bytes = 0;
+  std::uint64_t layers = 0;
+  std::uint64_t width = 0;
+  std::uint64_t selected = 0;
   // The source's total layer count (spec::Mapping::source_layers_key), 0 without one.
   std::uint64_t source_layers = 0;
   // The trailing layers of the total that the stage does not hold
@@ -1194,16 +1226,19 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   std::array<std::string_view, kRuleLimit> selected_keys{};
   std::array<const MetaValue*, kRuleLimit> selected_values{};
   bool architecture = false;
-  std::optional<std::int64_t> split_no, split_count, split_tensors;
+  std::optional<std::int64_t> split_no;
+  std::optional<std::int64_t> split_count;
+  std::optional<std::int64_t> split_tensors;
   for (std::size_t i = 0; i < s.metadata.size(); ++i) {
     const auto& e = s.metadata[i];
     if (e.key.empty() || e.key.size() > kMaxKeyBytes || json::FirstInvalidUtf8(e.key) ||
         !NoControlCharacters(e.key) || (i != 0 && s.metadata[i - 1].key >= e.key))
       return Bad("metadata keys are invalid, duplicated or unordered", ItemKind::kKey, i);
     const auto bytes = MetaBytes(e.value);
-    if (!bytes || !a.ok ||
-        (metadata_bytes = a.Add(metadata_bytes, a.Add(e.key.size() + 64, *bytes))) >
-            kMaxGgufMetadataBytes)
+    if (!bytes || !a.ok)
+      return Bad("metadata exceeds the reader accounting bound", ItemKind::kKey, i, Rule::kBounds);
+    metadata_bytes = a.Add(metadata_bytes, a.Add(e.key.size() + 64, *bytes));
+    if (metadata_bytes > kMaxGgufMetadataBytes)
       return Bad("metadata exceeds the reader accounting bound", ItemKind::kKey, i, Rule::kBounds);
     const auto key =
         Classify(t, s.container, e.key, std::holds_alternative<std::nullptr_t>(e.value), &s);
@@ -1257,18 +1292,19 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         if (!name || *name != s.architecture)
           return Bad("source architecture disagrees", ItemKind::kKey, i);
         architecture = true;
-      } else if (!integer)
+      } else if (!integer) {
         return Bad("structural metadata requires an integer", ItemKind::kKey, i);
-      else if (e.key == "general.alignment") {
+      } else if (e.key == "general.alignment") {
         if (*integer <= 0 || *integer > kMaxGgufAlignment ||
             !std::has_single_bit(static_cast<std::uint64_t>(*integer)))
           return Bad("invalid GGUF alignment", ItemKind::kKey, i);
-      } else if (e.key == "split.no")
+      } else if (e.key == "split.no") {
         split_no = *integer;
-      else if (e.key == "split.count")
+      } else if (e.key == "split.count") {
         split_count = *integer;
-      else
+      } else {
         split_tensors = *integer;
+      }
     }
   }
   // Borrow the already classified source values only during preflight. This
@@ -1296,7 +1332,13 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       const auto* codes = std::get_if<std::vector<std::int64_t>>(schedule);
       const auto* labels = std::get_if<std::vector<std::string>>(schedule);
       const auto* text = std::get_if<std::string>(schedule);
-      const auto count = codes ? codes->size() : labels ? labels->size() : text ? text->size() : 0;
+      std::size_t count = 0;
+      if (codes)
+        count = codes->size();
+      else if (labels)
+        count = labels->size();
+      else if (text)
+        count = text->size();
       if (count < layers) return Bad("explicit layer schedule does not cover its layers");
       for (std::uint64_t layer = 0; layer < layers; ++layer) {
         char actual = text ? (*text)[layer] : '\0';
@@ -1420,10 +1462,12 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       const auto dot = name.find('.');
       if (dot == std::string_view::npos || dot == 0) continue;
       std::uint64_t n = 0;
+      // NOLINTBEGIN(bugprone-suspicious-stringview-data-usage)
       const auto parsed = std::from_chars(name.data(), name.data() + dot, n);
       if (parsed.ec != std::errc{} || parsed.ptr != name.data() + dot || n < layers ||
           n - layers >= trailing_layers)
         continue;
+      // NOLINTEND(bugprone-suspicious-stringview-data-usage)
       const auto rest = name.substr(dot + 1);
       if (rest.starts_with("nextn.eh_proj.") || rest.starts_with("nextn.enorm.") ||
           rest.starts_with("nextn.hnorm."))
@@ -1452,14 +1496,18 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const auto* list = value ? std::get_if<std::vector<std::int64_t>>(value) : nullptr;
     const auto* reals = value ? std::get_if<std::vector<double>>(value) : nullptr;
     const auto* labels = value ? std::get_if<std::vector<std::string>>(value) : nullptr;
-    const auto count = list     ? list->size()
-                       : reals  ? reals->size()
-                       : labels ? labels->size()
-                       : rule.per_layer && value &&
-                               (std::holds_alternative<std::int64_t>(*value) ||
-                                std::holds_alternative<double>(*value))
-                           ? layers
-                           : 0;
+    std::uint64_t count = 0;
+    if (list) {
+      count = list->size();
+    } else if (reals) {
+      count = reals->size();
+    } else if (labels) {
+      count = labels->size();
+    } else if (rule.per_layer && value &&
+               (std::holds_alternative<std::int64_t>(*value) ||
+                std::holds_alternative<double>(*value))) {
+      count = layers;
+    }
     if (labels && (!spec::MatchesCanonicalKey(m, m.layer_type_key, rule.key) ||
                    std::ranges::any_of(*labels, [&](const auto& label) {
                      return std::ranges::none_of(
@@ -1483,7 +1531,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         }
       }
       if (count != layers && count != layers + extra &&
-          !(rule.allow_unstated_extra && !stated && count > layers))
+          (!rule.allow_unstated_extra || stated || count <= layers))
         return Bad("source numeric list does not cover its declared layers");
     }
     if (list && (spec::MatchesCanonicalKey(m, m.layer_type_key, rule.key) ||
@@ -1544,8 +1592,9 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const auto limit =
         std::min<std::uint64_t>(tensor->dims[1], std::numeric_limits<std::int32_t>::max());
     for (std::size_t i = 0; i < offsets->size(); ++i) {
-      const auto offset = (*offsets)[i], count = (*counts)[i];
-      if (offset < 0 || count <= 0 || static_cast<std::uint64_t>(offset) > limit ||
+      const auto offset = (*offsets)[i];
+      const auto count = (*counts)[i];
+      if (offset < 0 || count <= 0 || std::cmp_greater(offset, limit) ||
           static_cast<std::uint64_t>(count) > limit - static_cast<std::uint64_t>(offset))
         return Bad("source row-index range exceeds the encoded table");
     }
@@ -1593,7 +1642,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       if (!list) return Bad("layer selector requires integer values");
       const auto base = alias ? slot.alias_index_base : 0;
       for (std::size_t j = 0; j < list->size(); ++j)
-        if ((*list)[j] < base || static_cast<std::uint64_t>((*list)[j] - base) >= layers ||
+        if ((*list)[j] < base || std::cmp_greater_equal((*list)[j] - base, layers) ||
             (j && (*list)[j - 1] >= (*list)[j]))
           return Bad("layer selector is not ordered unique in-range layers", ItemKind::kKey, i);
     }
@@ -1692,25 +1741,28 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
             return Bad("EXL3 dense tensor shape disagrees with its format", ItemKind::kTensor, i);
       } else {
         const auto bits = tensor.format.params.k_bits;
-        const auto k = tensor.format.shape.ne[0], n = tensor.format.shape.ne[1];
+        const auto k = tensor.format.shape.ne[0];
+        const auto n = tensor.format.shape.ne[1];
         if (tensor.format.encoding != format::Encoding::kExl3Trellis ||
             tensor.format.layout != format::Layout::kExl3Tiles || tensor.format.shape.rank != 2 ||
             tensor.format.params.tensor_scale)
           return Bad("EXL3 trellis tensor disagrees with its role format", ItemKind::kTensor, i);
-        const auto expected_last = 16ULL * bits + (tensor.format.params.half_bit ? 8ULL : 0ULL);
-        const bool dims_ok =
-            tensor.part == format::PartRole::kCodes
-                ? ((tensor.dtype == "I16" || tensor.dtype == "exl3_trellis") &&
-                   tensor.dims == std::vector<std::uint64_t>{k / 16, n / 16, expected_last})
-            : tensor.part == format::PartRole::kInputSigns
-                ? ((tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
-                   tensor.dims == std::vector<std::uint64_t>{k})
-            : tensor.part == format::PartRole::kOutputSigns
-                ? ((tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
-                   tensor.dims == std::vector<std::uint64_t>{n})
-                : (tensor.part == format::PartRole::kCodebookMarker &&
-                   (tensor.dtype == "I32" || tensor.dtype == "exl3_trellis") &&
-                   tensor.dims.empty());
+        const auto expected_last = (16ULL * bits) + (tensor.format.params.half_bit ? 8ULL : 0ULL);
+        bool dims_ok = false;
+        if (tensor.part == format::PartRole::kCodes) {
+          dims_ok = (tensor.dtype == "I16" || tensor.dtype == "exl3_trellis") &&
+                    tensor.dims == std::vector<std::uint64_t>{k / 16, n / 16, expected_last};
+        } else if (tensor.part == format::PartRole::kInputSigns) {
+          dims_ok = (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
+                    tensor.dims == std::vector<std::uint64_t>{k};
+        } else if (tensor.part == format::PartRole::kOutputSigns) {
+          dims_ok = (tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
+                    tensor.dims == std::vector<std::uint64_t>{n};
+        } else {
+          dims_ok = tensor.part == format::PartRole::kCodebookMarker &&
+                    (tensor.dtype == "I32" || tensor.dtype == "exl3_trellis") &&
+                    tensor.dims.empty();
+        }
         if (!dims_ok)
           return Bad("EXL3 trellis part dtype or dimensions disagree", ItemKind::kTensor, i);
       }
@@ -1728,10 +1780,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
                               std::span(tensor.format.shape.ne).first(tensor.dims.size())))
         return Bad("tensor is not a complete GGUF data part", ItemKind::kTensor, i);
       const auto& encoding = format::Info(tensor.format.encoding);
-      const auto layout = !encoding.quantized ? format::Layout::kDense
-                          : encoding.id == format::Encoding::kNvfp4
-                              ? format::Layout::kGgmlNvfp4Blocks
-                              : format::Layout::kGgmlBlocks;
+      auto layout = format::Layout::kGgmlBlocks;
+      if (!encoding.quantized)
+        layout = format::Layout::kDense;
+      else if (encoding.id == format::Encoding::kNvfp4)
+        layout = format::Layout::kGgmlNvfp4Blocks;
       if (tensor.format.layout != layout)
         return Bad("tensor layout is not the GGUF encoding layout", ItemKind::kTensor, i);
     }
@@ -1769,7 +1822,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
             return Bad("source component count table does not match layers");
         } else {
           const auto* count = std::get_if<std::int64_t>(v);
-          if (!count || *count < 0 || static_cast<std::uint64_t>(*count) > layers)
+          if (!count || *count < 0 || std::cmp_greater(*count, layers))
             return Bad("source component count exceeds its layer domain");
         }
       }
@@ -1807,7 +1860,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   }
   charge(a.Add(a.Add(V(contracts, 256), a.Mul(2, Str(contracts))), V(4, 256)));
   charge(a.Add(a.Mul(6, V(32, 256)), a.Mul(4, Str(32))));
-  charge(64 * 256 + 16 * 8192);
+  charge((64 * 256) + (16 * 8192));
   charge(a.Mul(options.draft_head_rows, 4096));
   if (m.role == spec::StageRole::kDrafter) {
     charge(spec::kMaxSpecBytes * 32ULL);
@@ -1831,15 +1884,15 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   effort(a.Mul(a.Mul(C, 64), a.Mul(layers, 8)));
   if (m.role == spec::StageRole::kDrafter)
     effort(a.Mul(a.Mul(spec::kMaxMappingRules, spec::kMaxMappingRules), spec::kMaxText));
-  effort(64ULL * 64 * 1024 * 256 + 1024ULL * 1024 * 256);
+  effort((64ULL * 64 * 1024 * 256) + (1024ULL * 1024 * 256));
   if (has_imported_folds) effort(a.Mul(T, 4096));
   if (IndexedSource(s, t) || has_imported_folds) {
     const auto O = std::min<std::uint64_t>(kMaxTensors, a.Mul(T, 2));
     const auto Mem = T;
-    charge(a.Add(65536 + 8 * 64,
-                 a.Add(a.Mul(T, 2 * sizeof(std::uint32_t) + sizeof(SourceDisposition) + 1),
+    charge(a.Add(65536 + (8 * 64),
+                 a.Add(a.Mul(T, (2 * sizeof(std::uint32_t)) + sizeof(SourceDisposition) + 1),
                        a.Add(a.Mul(O, sizeof(IndexedOutput) + sizeof(std::uint32_t) +
-                                          2 * (kMaxNameBytes + 1) + 64),
+                                          (2 * (kMaxNameBytes + 1)) + 64),
                              a.Mul(Mem, sizeof(IndexedMember) + sizeof(std::uint32_t))))));
     const auto indexed_n = a.Add(T, O);
     const auto indexed_width =
@@ -1869,6 +1922,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
                            static_cast<std::uint32_t>(std::min(ignored_tail, layers))};
 }
 
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapping& table,
                                            NormalizationLimits limits,
                                            const NormalizationTarget* target,
@@ -1906,7 +1960,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     plan.planned_folds_ = std::move(component->folds);
     plan.source_ = std::move(source);
     std::vector<std::uint32_t> physical(plan.source_.files.size());
-    std::iota(physical.begin(), physical.end(), 0U);
+    std::ranges::iota(physical, 0U);
     for (std::size_t i = 0; i < plan.source_.files.size(); ++i) {
       for (std::size_t j = 0; j < i; ++j) {
         const auto& a = plan.source_.files[i];
@@ -1922,7 +1976,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     }
     plan.order_.resize(plan.routes_.size());
     std::vector<std::uint32_t> scratch(plan.routes_.size());
-    std::iota(plan.order_.begin(), plan.order_.end(), 0U);
+    std::ranges::iota(plan.order_, 0U);
     for (const auto& route : plan.routes_)
       if (route.extent.file >= physical.size() ||
           route.source_tensor >= plan.source_.tensors.size() ||
@@ -1968,7 +2022,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     if (!budget) return std::unexpected(budget.error());
     auto defaults = ReadSamplingDefaults(plan.source_, *budget, table.source_key_prefix);
     if (!defaults) return std::unexpected(defaults.error());
-    sampling = std::move(*defaults);
+    sampling = *defaults;
   }
   const auto& input = plan.source_;
   plan.canonical_.architecture = std::string(table.architecture);
@@ -1990,7 +2044,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       return Bad("selected head list lacks its complete authenticated source");
     std::int32_t previous = -1;
     for (auto id : head.ids) {
-      if (id <= previous || id < 0 || static_cast<std::uint32_t>(id) >= *vocab)
+      if (id <= previous || id < 0 || std::cmp_greater_equal(id, *vocab))
         return Bad("selected head IDs must be ascending in the actual target vocabulary");
       previous = id;
     }
@@ -2073,7 +2127,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         for (std::size_t at = 0; at < head.ids.size();) {
           std::size_t end = at + 1;
           while (end < head.ids.size() && head.ids[end] == head.ids[end - 1] + 1) ++end;
-          const auto first = static_cast<std::uint64_t>(head.ids[at]), rows = end - at;
+          const auto first = static_cast<std::uint64_t>(head.ids[at]);
+          const auto rows = end - at;
           Tensor run = part;
           run.name += std::format(".selected.{}", first);
           run.format.shape.ne[1] = rows;
@@ -2247,11 +2302,11 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     const auto part = parts->Find(tensor.part);
     plan.routes_.push_back({static_cast<std::uint32_t>(i), tensor.extent, part->readable});
   }
-  std::vector<std::uint32_t> names(plan.canonical_.tensors.size()),
-      scratch(plan.canonical_.tensors.size());
+  std::vector<std::uint32_t> names(plan.canonical_.tensors.size());
+  std::vector<std::uint32_t> scratch(plan.canonical_.tensors.size());
   names.reserve(input.tensors.size());
   scratch.reserve(input.tensors.size());
-  std::iota(names.begin(), names.end(), 0U);
+  std::ranges::iota(names, 0U);
   Sort(names, scratch, [&](auto x, auto y) {
     return plan.canonical_.tensors[x].name < plan.canonical_.tensors[y].name;
   });
@@ -2259,7 +2314,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     if (plan.canonical_.tensors[names[i - 1]].name == plan.canonical_.tensors[names[i]].name)
       return Bad("two source tensors bind one canonical output", ItemKind::kTensor, names[i]);
   std::vector<std::uint32_t> physical(input.files.size());
-  std::iota(physical.begin(), physical.end(), 0U);
+  std::ranges::iota(physical, 0U);
   for (std::size_t i = 0; i < input.files.size(); ++i)
     for (std::size_t j = 0; j < i; ++j) {
       const auto& x = input.files[i];
@@ -2274,7 +2329,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     }
   names.resize(input.tensors.size());
   scratch.resize(input.tensors.size());
-  std::iota(names.begin(), names.end(), 0U);
+  std::ranges::iota(names, 0U);
   Sort(names, scratch, [&](auto x, auto y) {
     const auto& a = input.tensors[x].extent;
     const auto& b = input.tensors[y].extent;
@@ -2291,7 +2346,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   }
   plan.order_.resize(plan.routes_.size());
   scratch.resize(plan.routes_.size());
-  std::iota(plan.order_.begin(), plan.order_.end(), 0U);
+  std::ranges::iota(plan.order_, 0U);
   Sort(plan.order_, scratch, [&](auto x, auto y) {
     const auto& a = plan.routes_[x].extent;
     const auto& b = plan.routes_[y].extent;
@@ -2320,7 +2375,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         const auto* value = std::get_if<std::int64_t>(&e.value);
         const auto tensor = std::ranges::find(input.tensors, aux.equals_tensor, &Tensor::name);
         if (value == nullptr || tensor == input.tensors.end() || *value < 0 ||
-            static_cast<std::uint64_t>(*value) != tensor->format.shape.ne[aux.equals_dim])
+            std::cmp_not_equal(*value, tensor->format.shape.ne[aux.equals_dim]))
           return Bad("auxiliary metadata disagrees with its tensor's extent", ItemKind::kKey, i);
       }
     }
@@ -2379,7 +2434,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     for (std::size_t i = 0; i < count; ++i) {
       std::uint64_t value = 0;
       for (unsigned b = 0; b < 8; ++b)
-        value |= std::to_integer<std::uint64_t>(bytes[i * 8 + b]) << (8 * b);
+        value |= std::to_integer<std::uint64_t>(bytes[(i * 8) + b]) << (8 * b);
       values.push_back(std::bit_cast<std::int64_t>(value));
     }
     const auto previous = std::ranges::find(plan.values_, key, &spec::SourceValue::key);
@@ -2387,8 +2442,9 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       const auto* list = std::get_if<std::vector<std::int64_t>>(&previous->value);
       if (!list || *list != values)
         return Bad("inconsistent duplicate semantic tensor or metadata value");
-    } else
+    } else {
       plan.values_.push_back({key, std::move(values)});
+    }
     plan.semantic_.push_back({ti, tensor.extent, base::Sha256{}.Update(bytes).Finish()});
   }
   std::set<std::size_t> recorded_exceptions;
@@ -2413,7 +2469,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       for (std::size_t e = 0; e < num_exc; ++e) {
         std::uint32_t word = 0;
         for (unsigned b = 0; b < 4; ++b) {
-          word |= std::to_integer<std::uint32_t>(exc_bytes[e * 4 + b]) << (8 * b);
+          word |= std::to_integer<std::uint32_t>(exc_bytes[(e * 4) + b]) << (8 * b);
         }
         const std::uint32_t idx = word & 0x00ffffffu;
         if (idx >= max_elements) {
@@ -2457,7 +2513,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       return std::unexpected(read.error());
     std::uint32_t bits = 0;
     for (unsigned b = 0; b < 4; ++b) bits |= std::to_integer<std::uint32_t>(bytes[b]) << (8 * b);
-    const float value = std::bit_cast<float>(bits);
+    const auto value = std::bit_cast<float>(bits);
     if (!std::isfinite(value) || value == 0.0F)
       return Bad("a scalar division's divisor is not finite and nonzero", Rule::kQuantization);
     tensor.scalar_divisor = bits;
@@ -2510,7 +2566,11 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     if (w == plan.source_.tensors.end() || !w->affine_pack)
       return Bad("weight_shape without its quantized weight", ItemKind::kTensor, ti,
                  Rule::kQuantization);
-    const std::uint64_t element = st.dtype == "I64" ? 8 : st.dtype == "I32" ? 4 : 0;
+    std::uint64_t element = 0;
+    if (st.dtype == "I64")
+      element = 8;
+    else if (st.dtype == "I32")
+      element = 4;
     if (element == 0 || st.extent.bytes != 2 * element)
       return Bad("weight_shape is not two I64 or I32 values", ItemKind::kTensor, ti,
                  Rule::kQuantization);
@@ -2524,8 +2584,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       shape[i] = element == 8 ? std::bit_cast<std::int64_t>(value)
                               : std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
     }
-    if (shape[0] < 0 || shape[1] < 0 || static_cast<std::uint64_t>(shape[0]) != w->affine_pack->n ||
-        static_cast<std::uint64_t>(shape[1]) != w->affine_pack->k)
+    if (shape[0] < 0 || shape[1] < 0 || std::cmp_not_equal(shape[0], w->affine_pack->n) ||
+        std::cmp_not_equal(shape[1], w->affine_pack->k))
       return Bad("weight_shape disagrees with its quantized weight", ItemKind::kTensor, ti,
                  Rule::kQuantization);
     plan.semantic_.push_back(
@@ -2633,7 +2693,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
           [&](std::string_view merged, std::string_view role) -> std::optional<std::string> {
             const spec::TensorRule* from = nullptr;
             for (const auto& r : table.tensors)
-              if (r.experts == false && nd::Match(r.pattern, merged, cost->layers)) {
+              if (!r.experts && nd::Match(r.pattern, merged, cost->layers)) {
                 from = &r;
                 break;
               }
@@ -2784,7 +2844,7 @@ std::expected<DraftHeadList, Error> ReadDraftHeadList(const std::filesystem::pat
         !std::ranges::all_of(line, [](char c) { return c >= '0' && c <= '9'; }))
       return Bad("the draft head list needs one decimal token ID a line");
     if (id >= vocab) return Bad("a draft head token ID is outside the vocabulary");
-    if (!out.ids.empty() && static_cast<std::uint64_t>(out.ids.back()) >= id)
+    if (!out.ids.empty() && std::cmp_greater_equal(out.ids.back(), id))
       return Bad("draft head token IDs must be strictly ascending");
     if (out.ids.size() == vocab) return Bad("the draft head list has more IDs than the vocabulary");
     out.ids.push_back(static_cast<std::int32_t>(id));

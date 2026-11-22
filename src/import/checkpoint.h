@@ -63,6 +63,7 @@ using MetaValue =
     std::variant<std::monostate, std::nullptr_t, std::int64_t, double, bool, std::string,
                  std::vector<std::int64_t>, std::vector<double>, std::vector<std::string>>;
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct MetaEntry {
   std::string key{};
   MetaValue value{};
@@ -195,6 +196,7 @@ struct Tensor {
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Physical source bytes, validating any scalar-storage override separately
 // from the canonical logical format. A missing result denotes invalid metadata.
@@ -231,6 +233,7 @@ std::optional<std::vector<std::uint32_t>> GidxInputOrder(std::span<const std::by
 // (D-089), and holds no tensors itself: its files are model_index.json
 // and the files of its components that hold no weights (a scheduler's, a
 // processor's), its metadata model_index.json's.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Checkpoint {
   // A pipeline component's role (model_index.json's name for it,
   // [a-z][a-z0-9_]{0,63}, also its directory); empty for any other.
@@ -249,6 +252,7 @@ struct Checkpoint {
   std::vector<Checkpoint> components{};  // a pipeline's, sorted by role
   std::vector<SkippedTensor> skipped_tensors{};
   std::vector<SkippedFile> skipped{};  // a pipeline's, its components' included
+  // NOLINTEND(readability-redundant-member-init)
 
   const Tensor* FindTensor(std::string_view name) const;
   const MetaValue* FindValue(std::string_view key) const;

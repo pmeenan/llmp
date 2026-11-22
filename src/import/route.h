@@ -44,6 +44,7 @@ struct DenseTranspose {
   bool operator==(const DenseTranspose&) const = default;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct CsfExecution {
   std::shared_ptr<const std::vector<std::uint32_t>> exceptions{};
   std::uint64_t rows = 0;
@@ -62,8 +63,9 @@ struct AffineUnpackExecution {
   // gathers, held by the cursor (not the shared workspace) so a fused
   // table's gate and up halves can read one source run at once. Allocated
   // with the first byte, released with the last.
-  std::unique_ptr<std::byte[]> plane{}, rows{}, atoms{};
+  std::unique_ptr<std::byte[]> plane{}, rows{}, atoms{};  // NOLINT(modernize-avoid-c-arrays)
 };
+// NOLINTEND(readability-redundant-member-init)
 
 class PartRouteExecution {
  public:
@@ -94,17 +96,17 @@ class PartRouteExecution {
   friend class PartRoutePlan;
   PartRouteExecution() = default;
   std::uint64_t input_bytes_ = 0, output_bytes_ = 0, received_ = 0, acknowledged_ = 0;
-  std::optional<HeadPermutationCursor> permutation_{};
-  std::optional<ScalarFold> fold_{};
+  std::optional<HeadPermutationCursor> permutation_;
+  std::optional<ScalarFold> fold_;
   format::Encoding source_encoding_ = format::Encoding::kBF16;
   float divisor_ = 1.0F;           // ScalarFold::kDivide's (in the padding before the next word)
   std::uint64_t atom_blocks_ = 0;  // a scale-atom route's scales a row
   // A strided route's row bytes, output row stride and offset in a row.
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
-  std::optional<KvbSplitGeometry> kvb_{};
-  std::unique_ptr<CsfExecution> csf_{};
-  std::unique_ptr<AffineUnpackExecution> affine_unpack_{};
-  std::span<std::byte> workspace_{};
+  std::optional<KvbSplitGeometry> kvb_;
+  std::unique_ptr<CsfExecution> csf_;
+  std::unique_ptr<AffineUnpackExecution> affine_unpack_;
+  std::span<std::byte> workspace_;
   std::array<std::byte, 4> carry_{};
   std::uint8_t carried_ = 0;
   bool failed_ = false, busy_ = false, trim_zero_tail_ = false;
@@ -156,7 +158,8 @@ class PartRoutePlan {
   // Permute split MXFP8 scales, then emit scale atoms. The scale plane is
   // buffered (codes never are), plus one output band; all workspace is
   // explicit, checked and funded by the publication plan.
-  static std::expected<PartRoutePlan, Error> PermuteScaleAtoms(const HeadPermutationPlan& plan);
+  static std::expected<PartRoutePlan, Error> PermuteScaleAtoms(
+      const HeadPermutationPlan& permutation);
   // Row-major rows of `row_bytes` into every `stride`-th byte run at `lane`
   // in its row (format::Layout::kRowInterleaved: one part's rows beside
   // another's, each source routed into its lane), written as they arrive.
@@ -217,23 +220,23 @@ class PartRoutePlan {
  private:
   PartRoutePlan() = default;
   std::uint64_t input_bytes_ = 0, output_bytes_ = 0;
-  std::optional<HeadPermutationCursor> permutation_{};
-  std::optional<ScalarFold> fold_{};
+  std::optional<HeadPermutationCursor> permutation_;
+  std::optional<ScalarFold> fold_;
   format::Encoding source_encoding_ = format::Encoding::kBF16;
   float divisor_ = 1.0F;  // ScalarFold::kDivide's (in the padding before the next word)
   std::uint64_t atom_blocks_ = 0;
   std::uint64_t repeat_ = 0;
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
-  std::optional<KvbSplitGeometry> kvb_{};
-  std::optional<DenseTranspose> transpose_{};
+  std::optional<KvbSplitGeometry> kvb_;
+  std::optional<DenseTranspose> transpose_;
   bool is_csf_ = false;
   bool trim_zero_tail_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
   bool csf_scale_atoms_ = false;
   std::uint64_t csf_rows_ = 0;
   std::uint64_t csf_cols_ = 0;
-  std::shared_ptr<const std::vector<std::uint32_t>> csf_exceptions_{};
-  std::optional<AffinePackInfo> affine_pack_{};
+  std::shared_ptr<const std::vector<std::uint32_t>> csf_exceptions_;
+  std::optional<AffinePackInfo> affine_pack_;
 };
 }  // namespace llmp::import
 #endif  // LLMP_IMPORT_ROUTE_H_

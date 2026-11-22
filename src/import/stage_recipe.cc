@@ -44,8 +44,10 @@ bool AddBound(std::uint64_t amount, std::uint64_t& total) {
 // Index names belong to the mapping-owned recipe AST for the full expansion
 // call. Borrow those names in a flat stack so counting and repeat iterations
 // never allocate per-iteration map nodes.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Indices {
   std::vector<std::pair<std::string_view, std::uint64_t>> entries{};
+  // NOLINTEND(readability-redundant-member-init)
 
   std::optional<std::uint64_t> Find(std::string_view key) const {
     for (const auto& [name, value] : entries)
@@ -287,10 +289,12 @@ struct EvaluatedWeightStorage {
   format::PartRole part = format::PartRole::kData;
   std::vector<std::uint64_t> source_dims;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
 struct BoundValue {
   std::uint16_t id = 0;
   std::optional<std::uint16_t> host_port{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A defined value name: the values map holds it as a key and the scope's
 // created list as a string; a growing vector can retain both old and new
@@ -298,8 +302,8 @@ struct BoundValue {
 // cover that peak.
 std::uint64_t AliasCost(std::uint64_t name_bytes) {
   constexpr std::uint64_t kMapNode = sizeof(std::pair<const std::string, BoundValue>) + 64;
-  constexpr std::uint64_t kVectorNode = kMapNode + 3 * sizeof(std::string);
-  return kVectorNode + 2 * name_bytes;
+  constexpr std::uint64_t kVectorNode = kMapNode + (3 * sizeof(std::string));
+  return kVectorNode + (2 * name_bytes);
 }
 // An index bound for an iteration: its stack entry and name.
 constexpr std::uint64_t kIndexCost = sizeof(std::pair<const std::string, std::uint64_t>) + 64;
@@ -328,7 +332,7 @@ struct NodeCost {
         !AddBound(param_bytes, total) || !add(scalars, sizeof(StageScalarBinding) + 64) ||
         !AddBound(scalar_bytes, total) ||
         !add(weights, sizeof(WeightBinding) + sizeof(RecipeExpansion::Tensor) + 256 +
-                          4 * sizeof(std::uint64_t) + sizeof(EvaluatedWeightStorage)) ||
+                          (4 * sizeof(std::uint64_t)) + sizeof(EvaluatedWeightStorage)) ||
         !AddBound(weight_bytes, total) || !add(raw_axes, 2 * sizeof(std::uint64_t)) ||
         !AddBound(reference_bytes, total))
       return Fail("recipe node metadata bound overflows");
@@ -395,8 +399,8 @@ class Walker {
     auto carried = policy_.Reference(repeat->input, lexical_);
     if (!carried) return std::unexpected(carried.error());
     const bool also = !repeat->also_name.empty();
-    const bool also_input = repeat->also_input.kind != RecipeRefKind::kNamedValue ||
-                            !repeat->also_input.name.empty();
+    const bool also_input =
+        repeat->also_input.kind != RecipeRefKind::kNamedValue || !repeat->also_input.name.empty();
     if (also != !repeat->also_body_yield.empty() || also != !repeat->also_yield.empty() ||
         also != also_input)
       return Fail("recipe repeat's second carry is incomplete");
@@ -421,7 +425,8 @@ class Walker {
       Status body = policy_.Define(repeat->input_name, *carried, lexical_);
       if (body && also) body = policy_.Define(repeat->also_name, *also_carried, lexical_);
       if (body) body = Steps(repeat->body, depth + 1);
-      std::expected<Value, std::string> yielded = Value{}, also_yielded = Value{};
+      std::expected<Value, std::string> yielded = Value{};
+      std::expected<Value, std::string> also_yielded = Value{};
       if (body) yielded = policy_.Lookup(repeat->body_yield, lexical_, "recipe repeat yield");
       if (body && also)
         also_yielded = policy_.Lookup(repeat->also_body_yield, lexical_, "recipe repeat yield");
@@ -536,12 +541,12 @@ Status NodeExpressions(const RecipeNode& node, F&& visit) {
 // when evaluated (a branch a source does not take may read what it lacks).
 struct CheckPolicy {
   static constexpr bool kEvaluates = false;
-  Status Expression(const RecipeValue& value, bool) { return CheckExpr(value); }
-  Status Template(std::string_view pattern, std::span<const std::string_view> lexical) {
+  static Status Expression(const RecipeValue& value, bool /*unused*/) { return CheckExpr(value); }
+  static Status Template(std::string_view pattern, std::span<const std::string_view> lexical) {
     return CheckTemplate(pattern, lexical);
   }
-  std::expected<Value, std::string> Reference(const RecipeRef& ref,
-                                              std::span<const std::string_view> lexical) {
+  static std::expected<Value, std::string> Reference(const RecipeRef& ref,
+                                                     std::span<const std::string_view> lexical) {
     if (ref.kind == RecipeRefKind::kNamedValue) {
       if (auto ok = CheckTemplate(ref.name, lexical); !ok) return std::unexpected(ok.error());
     } else if (ref.kind != RecipeRefKind::kStageInput && ref.kind != RecipeRefKind::kHostPort) {
@@ -549,18 +554,19 @@ struct CheckPolicy {
     }
     return Value{};
   }
-  Status Define(std::string_view name, Value, std::span<const std::string_view> lexical) {
+  static Status Define(std::string_view name, Value /*unused*/,
+                       std::span<const std::string_view> lexical) {
     return CheckTemplate(name, lexical);
   }
-  std::expected<Value, std::string> Lookup(std::string_view name,
-                                           std::span<const std::string_view> lexical,
-                                           std::string_view) {
+  static std::expected<Value, std::string> Lookup(std::string_view name,
+                                                  std::span<const std::string_view> lexical,
+                                                  std::string_view /*unused*/) {
     if (auto ok = CheckTemplate(name, lexical); !ok) return std::unexpected(ok.error());
     return Value{};
   }
-  std::size_t Scope() { return 0; }
-  void EndScope(std::size_t) {}
-  Status Node(const RecipeNode& node, std::span<const std::string_view> lexical) {
+  static std::size_t Scope() { return 0; }
+  void EndScope(std::size_t /*unused*/) {}
+  static Status Node(const RecipeNode& node, std::span<const std::string_view> lexical) {
     for (const auto pattern : {node.name, node.component_kind})
       if (auto ok = CheckTemplate(pattern, lexical); !ok) return ok;
     for (const auto* ref : {&node.input, node.has_auxiliary ? &node.auxiliary : nullptr,
@@ -595,24 +601,32 @@ struct CheckPolicy {
 struct CollectPolicy {
   static constexpr bool kEvaluates = false;
   std::set<std::string_view> names;
-  Status Expression(const RecipeValue& value, bool) {
+  Status Expression(const RecipeValue& value, bool /*unused*/) {
     return VisitExpr(value, [&](const Expr& e) -> Status {
       if (e.kind == ExprKind::kValue) names.insert(e.name);
       return {};
     });
   }
-  Status Template(std::string_view, std::span<const std::string_view>) { return {}; }
-  std::expected<Value, std::string> Reference(const RecipeRef&, std::span<const std::string_view>) {
+  static Status Template(std::string_view /*unused*/,
+                         std::span<const std::string_view> /*unused*/) {
+    return {};
+  }
+  static std::expected<Value, std::string> Reference(const RecipeRef& /*unused*/,
+                                                     std::span<const std::string_view> /*unused*/) {
     return Value{};
   }
-  Status Define(std::string_view, Value, std::span<const std::string_view>) { return {}; }
-  std::expected<Value, std::string> Lookup(std::string_view, std::span<const std::string_view>,
-                                           std::string_view) {
+  static Status Define(std::string_view /*unused*/, Value /*unused*/,
+                       std::span<const std::string_view> /*unused*/) {
+    return {};
+  }
+  static std::expected<Value, std::string> Lookup(std::string_view /*unused*/,
+                                                  std::span<const std::string_view> /*unused*/,
+                                                  std::string_view /*unused*/) {
     return Value{};
   }
-  std::size_t Scope() { return 0; }
-  void EndScope(std::size_t) {}
-  Status Node(const RecipeNode& node, std::span<const std::string_view>) {
+  static std::size_t Scope() { return 0; }
+  void EndScope(std::size_t /*unused*/) {}
+  Status Node(const RecipeNode& node, std::span<const std::string_view> /*unused*/) {
     return NodeExpressions(node, [&](const RecipeValue& value) { return Expression(value, true); });
   }
 };
@@ -681,7 +695,7 @@ std::expected<NodeCost, std::string> CostOf(const RecipeNode& node, const Env& e
     const auto axes = *contracted ? weight.source_dims.size() : 0;
     ++cost.weights;
     cost.raw_axes += axes;
-    if (!AddBound(2 * *role + 4 * *tensor + *stage, cost.weight_bytes))
+    if (!AddBound((2 * *role) + (4 * *tensor) + *stage, cost.weight_bytes))
       return Fail("recipe tensor metadata bound overflows");
     if (weights)
       weights->push_back(
@@ -703,7 +717,7 @@ struct CountPolicy {
   std::uint64_t max_source_tensor_name_bytes = 0;
   StageRecipePreflight out{};
 
-  EvalOptions options() { return {.strict = true}; }
+  static EvalOptions options() { return {.strict = true}; }
   // PayloadBound deliberately does not evaluate scalar tensor expressions,
   // and its env.Value calls bypass EvalOptions::lookups. Price AST leaves
   // instead of inferring expansion's reads from those observed in Count.
@@ -739,9 +753,12 @@ struct CountPolicy {
     if (scalar && *payload != 0) return Fail("recipe control value must be a scalar expression");
     return {};
   }
-  Status Template(std::string_view, std::span<const std::string_view>) { return {}; }
+  static Status Template(std::string_view /*unused*/,
+                         std::span<const std::string_view> /*unused*/) {
+    return {};
+  }
   std::expected<Value, std::string> Reference(const RecipeRef& ref,
-                                              std::span<const std::string_view>) {
+                                              std::span<const std::string_view> /*unused*/) {
     if (ref.kind == RecipeRefKind::kNamedValue) {
       auto bytes = SubstitutedBytes(ref.name, indices);
       if (!bytes) return std::unexpected(bytes.error());
@@ -749,25 +766,27 @@ struct CountPolicy {
     }
     return Value{};
   }
-  Status Define(std::string_view name, Value, std::span<const std::string_view>) {
+  Status Define(std::string_view name, Value /*unused*/,
+                std::span<const std::string_view> /*unused*/) {
     auto bytes = SubstitutedBytes(name, indices);
     if (!bytes) return std::unexpected(bytes.error());
     if (!AddBound(AliasCost(*bytes), metadata))
       return Fail("recipe alias metadata bound overflows");
     return {};
   }
-  std::expected<Value, std::string> Lookup(std::string_view name, std::span<const std::string_view>,
-                                           std::string_view) {
+  std::expected<Value, std::string> Lookup(std::string_view name,
+                                           std::span<const std::string_view> /*unused*/,
+                                           std::string_view /*unused*/) {
     auto bytes = SubstitutedBytes(name, indices);
     if (!bytes) return std::unexpected(bytes.error());
     if (!AddBound(*bytes, metadata)) return Fail("recipe yield temporary bound overflows");
     return Value{};
   }
-  std::size_t Scope() { return 0; }
-  void EndScope(std::size_t) {}
+  static std::size_t Scope() { return 0; }
+  void EndScope(std::size_t /*unused*/) {}
   void BindIndex(std::string_view index) { (void)AddBound(kIndexCost + index.size(), metadata); }
 
-  Status Node(const RecipeNode& node, std::span<const std::string_view>) {
+  Status Node(const RecipeNode& node, std::span<const std::string_view> /*unused*/) {
     if (auto ok = NodeExpressions(node, [&](const RecipeValue& v) { return Expression(v, false); });
         !ok)
       return ok;
@@ -785,7 +804,8 @@ struct CountPolicy {
     for (const auto& w : weights) {
       // Its shared-tensor index lookup, and its evaluated contract's
       // lookup among the node's own (catalog-bounded) weight roles.
-      std::uint64_t identity = 0, lookup = 0;
+      std::uint64_t identity = 0;
+      std::uint64_t lookup = 0;
       if (__builtin_mul_overflow(
               4 * (static_cast<std::uint64_t>(std::bit_width(out.tensor_bindings)) + 1),
               w.tensor_bytes + 1, &identity) ||
@@ -850,6 +870,7 @@ struct ExpandPolicy {
   const Indices& indices;
   const SourceTensorIndex* source = nullptr;
   const TensorValueReader* read_value = nullptr;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> value_tensors{};
   std::uint64_t paid;
   std::uint64_t estimate = 0;
@@ -861,14 +882,17 @@ struct ExpandPolicy {
   std::vector<RecipeExpansion::Tensor> tensors;
   std::map<std::pair<std::string, format::PartRole>, std::size_t> tensor_index;
 
-  EvalOptions options() { return {.strict = true}; }
+  static EvalOptions options() { return {.strict = true}; }
   bool Charge(std::uint64_t amount) { return AddBound(amount, estimate) && estimate <= paid; }
-  Status Expression(const RecipeValue&, bool) { return {}; }
-  Status Template(std::string_view, std::span<const std::string_view>) { return {}; }
-  void BindIndex(std::string_view) {}
+  static Status Expression(const RecipeValue& /*unused*/, bool /*unused*/) { return {}; }
+  static Status Template(std::string_view /*unused*/,
+                         std::span<const std::string_view> /*unused*/) {
+    return {};
+  }
+  void BindIndex(std::string_view /*unused*/) {}
 
   std::expected<Value, std::string> Reference(const RecipeRef& ref,
-                                              std::span<const std::string_view>) const {
+                                              std::span<const std::string_view> /*unused*/) const {
     if (ref.kind == RecipeRefKind::kStageInput) return Value{};
     if (ref.kind == RecipeRefKind::kHostPort) return Value{.bound = {.host_port = ref.port}};
     auto name = Substitute(ref.name, indices);
@@ -877,7 +901,8 @@ struct ExpandPolicy {
     if (it == values.end()) return Fail("recipe link refers to an unavailable value");
     return Value{.bound = it->second};
   }
-  Status Define(std::string_view pattern, Value value, std::span<const std::string_view>) {
+  Status Define(std::string_view pattern, Value value,
+                std::span<const std::string_view> /*unused*/) {
     auto name = Substitute(pattern, indices);
     if (!name) return std::unexpected(name.error());
     if (values.contains(*name)) return Fail("recipe value name is defined more than once");
@@ -886,7 +911,7 @@ struct ExpandPolicy {
     return {};
   }
   std::expected<Value, std::string> Lookup(std::string_view pattern,
-                                           std::span<const std::string_view>,
+                                           std::span<const std::string_view> /*unused*/,
                                            std::string_view what) const {
     auto name = Substitute(pattern, indices);
     if (!name) return std::unexpected(name.error());
@@ -1012,10 +1037,10 @@ struct ExpandPolicy {
     std::ranges::sort(component.weights, {}, [](const WeightBinding& weight) {
       return std::pair(weight.role, weight.part);
     });
-    if (std::adjacent_find(component.weights.begin(), component.weights.end(),
-                           [](const WeightBinding& a, const WeightBinding& b) {
-                             return a.role == b.role && a.part == b.part;
-                           }) != component.weights.end())
+    if (std::ranges::adjacent_find(component.weights,
+                                   [](const WeightBinding& a, const WeightBinding& b) {
+                                     return a.role == b.role && a.part == b.part;
+                                   }) != component.weights.end())
       return Fail("recipe assigns one component weight role more than once");
     const auto component_index = static_cast<std::uint16_t>(stage.layers[0].components.size());
     const components::StageFacts facts{
@@ -1048,7 +1073,7 @@ struct ExpandPolicy {
       });
       if (declared == evaluated.end())
         return Fail("recipe weight lost its evaluated source-dimension contract");
-      if (inserted)
+      if (inserted) {
         tensors.push_back({.name = weight.tensor,
                            .shape = std::move(dimensions),
                            .group = node.group,
@@ -1057,13 +1082,13 @@ struct ExpandPolicy {
                            .source_dims = std::move(declared->source_dims),
                            .experts = weight.experts,
                            .stage = std::string(weight.stage)});
-      else if (tensors[entry->second].shape != dimensions ||
-               tensors[entry->second].group != node.group ||
-               tensors[entry->second].layer != group_index ||
-               tensors[entry->second].experts != weight.experts ||
-               tensors[entry->second].stage != weight.stage)
+      } else if (tensors[entry->second].shape != dimensions ||
+                 tensors[entry->second].group != node.group ||
+                 tensors[entry->second].layer != group_index ||
+                 tensors[entry->second].experts != weight.experts ||
+                 tensors[entry->second].stage != weight.stage) {
         return Fail("shared recipe tensor has inconsistent role-derived binding");
-      else if (!declared->source_dims.empty()) {
+      } else if (!declared->source_dims.empty()) {
         if (!tensors[entry->second].source_dims.empty() &&
             tensors[entry->second].source_dims != declared->source_dims)
           return Fail("shared recipe tensor has conflicting raw source dimensions");
@@ -1072,9 +1097,10 @@ struct ExpandPolicy {
       }
     }
     GraphLink link;
-    std::optional<components::SpatialOperand> operands[3];
-    const RecipeRef* refs[3] = {&node.input, node.has_auxiliary ? &node.auxiliary : nullptr,
-                                node.has_carry ? &node.carry : nullptr};
+    std::array<std::optional<components::SpatialOperand>, 3> operands{};
+    const std::array<const RecipeRef*, 3> refs{&node.input,
+                                               node.has_auxiliary ? &node.auxiliary : nullptr,
+                                               node.has_carry ? &node.carry : nullptr};
     for (unsigned slot = 0; slot < 3; ++slot) {
       if (refs[slot] == nullptr) continue;
       auto value = Reference(*refs[slot], lexical);
@@ -1084,7 +1110,9 @@ struct ExpandPolicy {
       if (!resolved) return std::unexpected(resolved.error());
       operands[slot] = *resolved;
     }
-    auto output = components::InferSpatialOutput(*instance, *operands[0], operands[1], operands[2]);
+    const auto& op0 = operands[0];
+    if (!op0) return Fail("missing primary spatial operand");
+    auto output = components::InferSpatialOutput(*instance, *op0, operands[1], operands[2]);
     if (!output) return std::unexpected(output.error());
     stage.layers[0].components.push_back(std::move(component));
     stage.links.push_back(link);
@@ -1143,7 +1171,7 @@ std::expected<StageRecipePreflight, std::string> Count(const StageRecipe& recipe
   const RecipeEnv env(family, source.values, tensors, source.container, indices);
   CountPolicy policy{.env = env,
                      .indices = indices,
-                     .metadata = 4096 + source.tensors.size() * sizeof(const import::Tensor*),
+                     .metadata = 4096 + (source.tensors.size() * sizeof(const import::Tensor*)),
                      .source_tensors = static_cast<std::uint64_t>(source.tensors.size()),
                      .max_source_tensor_name_bytes = 0,
                      .out = {}};
@@ -1159,10 +1187,10 @@ std::expected<StageRecipePreflight, std::string> Count(const StageRecipe& recipe
     return Fail(width_payload ? "stage stream width must be a scalar expression"
                               : width_payload.error());
   auto width = EvaluateInt(recipe.stream_width, env, "stage recipe stream width is invalid", 1,
-                           static_cast<std::int64_t>(kMaxWidth), policy.options());
+                           static_cast<std::int64_t>(kMaxWidth), CountPolicy::options());
   if (!width) return std::unexpected(width.error());
   const auto shape = [&](const RecipeSpatialShape& s) -> Status {
-    auto evaluated = EvalShape(s, env, policy.options());
+    auto evaluated = EvalShape(s, env, CountPolicy::options());
     if (!evaluated) return std::unexpected(evaluated.error());
     return {};
   };
@@ -1179,7 +1207,8 @@ std::expected<StageRecipePreflight, std::string> Count(const StageRecipe& recipe
   Walker<CountPolicy> walker(policy, env, indices);
   if (auto ok = walker.Steps(recipe.steps); !ok) return std::unexpected(ok.error());
   auto& out = policy.out;
-  std::uint64_t geometry_slots = 0, geometry_bytes = 0;
+  std::uint64_t geometry_slots = 0;
+  std::uint64_t geometry_bytes = 0;
   auto& metadata = policy.metadata;
   if (__builtin_add_overflow(out.expanded_nodes, std::uint64_t{1}, &geometry_slots) ||
       __builtin_mul_overflow(geometry_slots, std::uint64_t{sizeof(components::SpatialOperand)},
@@ -1270,11 +1299,11 @@ std::expected<spec::RecipeExpansion, std::string> ExpandStageRecipe(
                         .tensor_index = {}};
   expander.geometry.reserve(static_cast<std::size_t>(preflight->expanded_nodes + 1));
   expander.host_ports.reserve(recipe.host_ports.size());
-  auto primary = EvalShape(recipe.primary_input.shape, env, expander.options());
+  auto primary = EvalShape(recipe.primary_input.shape, env, ExpandPolicy::options());
   if (!primary) return Bad(primary.error());
   expander.geometry.push_back({.shape = *primary, .encoding = recipe.primary_input.encoding});
   for (const auto& host : recipe.host_ports) {
-    auto shape = EvalShape(host.shape, env, expander.options());
+    auto shape = EvalShape(host.shape, env, ExpandPolicy::options());
     if (!shape) return Bad(shape.error());
     expander.host_ports.push_back({.shape = *shape, .encoding = host.encoding});
   }
@@ -1299,7 +1328,7 @@ std::expected<spec::RecipeExpansion, std::string> ExpandStageRecipe(
       stated = stated && value->has_value();
     }
     if (!stated) continue;
-    auto expected = EvalShape(shape, env, expander.options());
+    auto expected = EvalShape(shape, env, ExpandPolicy::options());
     if (!expected) return Bad(expected.error());
     const auto value_id =
         recipe.exports.empty()

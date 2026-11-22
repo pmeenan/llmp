@@ -63,6 +63,7 @@ struct Scheme {
 
 // A module's override: not quantized (false), the default (true), or a
 // scheme of its own.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Override {
   bool quantized = true;
   std::optional<Scheme> scheme{};
@@ -75,6 +76,7 @@ struct Quantization {
   std::map<std::string, Override, std::less<>> modules{};
   bool operator==(const Quantization&) const = default;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::unexpected<Error> Refuse(Rule rule, std::string_view reason) {
   return std::unexpected(Error{.rule = rule, .reason = reason});
@@ -116,7 +118,7 @@ std::expected<std::optional<std::uint32_t>, Error> Count(json::Value object, std
 // absent (and refused when others), affine's required; none when an
 // affine scheme gives neither (a default with no scheme of its own).
 std::expected<std::optional<Scheme>, Error> SchemeOf(json::Value object, bool required) {
-  const ModeInfo* mode = &kModes[0];
+  const ModeInfo* mode = kModes.data();
   if (const auto m = object.find("mode")) {
     mode = m->is_string() ? FindMode(m->string()) : nullptr;
     if (mode == nullptr) {
@@ -287,7 +289,8 @@ std::expected<format::TensorFormat, Error> Describe(const Scheme& scheme,
   const auto bytes = [&](PartRole role) { return parts->Find(role)->bytes; };
   if (bytes(PartRole::kCodes) != w.extent.bytes ||
       bytes(PartRole::kBlockScales) != s.extent.bytes ||
-      (mode == Mode::kAffine && bytes(PartRole::kBiases) != tensors[*b_index].extent.bytes)) {
+      (mode == Mode::kAffine &&
+       (!b_index || bytes(PartRole::kBiases) != tensors[*b_index].extent.bytes))) {
     return refuse("an MLX weight's parts are not the sizes its scheme gives them");
   }
   return f;

@@ -15,6 +15,7 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <system_error>
@@ -72,21 +73,21 @@ std::expected<void, Error> CreateImportDirectory(const fs::path& path, bool pare
       return Fail(Rule::kIo, "cannot persist publication directory ancestry", kNoItem);
     return {};
   };
-  for (auto next = missing.rbegin(); next != missing.rend(); ++next) {
+  for (auto& next : std::views::reverse(missing)) {
     // The environment's umask may remove owner access, but must never expose
     // a newly created directory. Do not change a path another creator supplied.
-    if (::mkdir(next->c_str(), 0700) == 0) {
-      if (::chmod(next->c_str(), 0700) != 0) {
-        (void)::rmdir(next->c_str());
+    if (::mkdir(next.c_str(), 0700) == 0) {
+      if (::chmod(next.c_str(), 0700) != 0) {
+        (void)::rmdir(next.c_str());
         return Fail(Rule::kIo, "cannot protect publication directory", kNoItem);
       }
     } else {
       error.clear();
-      if (errno != EEXIST || !fs::is_directory(*next, error) || error)
+      if (errno != EEXIST || !fs::is_directory(next, error) || error)
         return Fail(Rule::kIo, "cannot create publication directory", kNoItem);
     }
-    if (auto ok = sync(*next); !ok) return ok;
-    if (auto ok = sync(next->parent_path()); !ok) return ok;
+    if (auto ok = sync(next); !ok) return ok;
+    if (auto ok = sync(next.parent_path()); !ok) return ok;
   }
   return {};
 }

@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 namespace llmp::import {
@@ -25,10 +26,11 @@ std::expected<base::Sha256Digest, Error> StreamSource(const SourceFile& source, 
   }
   struct stat before{};
   if (::fstat(input->fd.get(), &before) != 0) return fail("cannot examine source before streaming");
-  if (before.st_size < 0 || static_cast<std::uint64_t>(before.st_size) != source.bytes)
+  if (before.st_size < 0 || std::cmp_not_equal(before.st_size, source.bytes))
     return fail("a source changed size before streaming");
   std::vector<std::byte> buffer(1U << 20U);
-  base::Sha256 full, prefix;
+  base::Sha256 full;
+  base::Sha256 prefix;
   for (std::uint64_t offset = 0; offset < source.bytes;) {
     auto bytes = std::span(buffer).first(
         static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), source.bytes - offset)));

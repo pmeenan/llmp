@@ -51,6 +51,7 @@ namespace llmp::import {
 
 struct ResealReport;
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ResealOptions {
   std::filesystem::path store{};
   // Plan and report only; nothing in the store is written, not even its
@@ -91,6 +92,7 @@ struct ResealReport {
   std::size_t stable = 0;    // directories already named by their stable ID
   std::size_t resealed = 0;  // renamed to a stable ID (or would be, dry run)
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::expected<ResealReport, Error> Reseal(const ResealOptions& options);
 

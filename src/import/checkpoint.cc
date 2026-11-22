@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -37,11 +38,11 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
     if (rows % 16 != 0 || rows * cols > 0x00ffffffu) return std::nullopt;
     if (tensor.csf->codec == CsfCodec::kNvfp4Csf) {
       if (cols % 2 != 0) return std::nullopt;
-      return rows + (rows * cols) / 2;
+      return rows + ((rows * cols) / 2);
     }
     if (tensor.csf->codec == CsfCodec::kMxfp4Csf) {
       if (cols % 8 != 0) return std::nullopt;
-      return rows + (rows * cols) / 8;
+      return rows + ((rows * cols) / 8);
     }
     return std::nullopt;
   }
@@ -212,8 +213,8 @@ bool HasStaticGidxOrder(std::span<const std::byte> bytes, std::uint64_t k, std::
   }
   for (std::uint64_t i = 0; i < k; ++i) {
     std::int32_t val = 0;
-    std::memcpy(&val, bytes.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
-    if (val != static_cast<std::int32_t>(i / group)) {
+    std::memcpy(&val, bytes.data() + (i * sizeof(std::int32_t)), sizeof(std::int32_t));
+    if (std::cmp_not_equal(val, i / group)) {
       return false;
     }
   }
@@ -231,9 +232,8 @@ std::optional<std::vector<std::uint32_t>> GidxInputOrder(std::span<const std::by
   std::vector<std::uint64_t> next(static_cast<std::size_t>(groups), 0);
   for (std::uint64_t i = 0; i < k; ++i) {
     std::int32_t g = 0;
-    std::memcpy(&g, bytes.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
-    if (g < 0 || static_cast<std::uint64_t>(g) >= groups ||
-        next[static_cast<std::size_t>(g)] == group) {
+    std::memcpy(&g, bytes.data() + (i * sizeof(std::int32_t)), sizeof(std::int32_t));
+    if (g < 0 || std::cmp_greater_equal(g, groups) || next[static_cast<std::size_t>(g)] == group) {
       return std::nullopt;
     }
     ++next[static_cast<std::size_t>(g)];
@@ -242,7 +242,7 @@ std::optional<std::vector<std::uint32_t>> GidxInputOrder(std::span<const std::by
   std::vector<std::uint32_t> order(static_cast<std::size_t>(k));
   for (std::uint64_t i = 0; i < k; ++i) {
     std::int32_t g = 0;
-    std::memcpy(&g, bytes.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
+    std::memcpy(&g, bytes.data() + (i * sizeof(std::int32_t)), sizeof(std::int32_t));
     order[static_cast<std::size_t>(next[static_cast<std::size_t>(g)]++)] =
         static_cast<std::uint32_t>(i);
   }

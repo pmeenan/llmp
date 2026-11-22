@@ -30,6 +30,7 @@
 
 namespace llmp::import {
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ContainerReader {
   std::string_view container{};  // the Checkpoint::container it produces
   // Whether the path is this container's (a cheap look at what it is:
@@ -37,6 +38,7 @@ struct ContainerReader {
   bool (*claims)(const std::filesystem::path& path) = nullptr;
   std::expected<Checkpoint, Error> (*read)(const std::filesystem::path& path) = nullptr;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::span<const ContainerReader> Readers();
 

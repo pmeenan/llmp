@@ -66,11 +66,13 @@ inline constexpr std::uint64_t kMaxPipelineFilesBytes = std::uint64_t{128} << 20
 
 // What model_index.json says: the pipeline's architecture, its metadata,
 // and its components' roles, sorted.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ModelIndex {
   std::string architecture{};
   std::vector<MetaEntry> metadata{};
   std::vector<std::string> roles{};
 };
+// NOLINTEND(readability-redundant-member-init)
 std::expected<ModelIndex, Error> ParseModelIndex(std::string_view text);
 
 std::expected<Checkpoint, Error> ReadDiffusers(const std::filesystem::path& directory);

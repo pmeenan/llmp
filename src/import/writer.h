@@ -19,6 +19,7 @@
 #include "platform/lock_file.h"
 
 namespace llmp::import {
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ComponentPlan {
   const Checkpoint& checkpoint;
   spec::Source canonical{};
@@ -36,6 +37,7 @@ struct ComponentPlan {
   std::string mapping_architecture{};
   std::uint16_t mapping_version = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 // A store's native import lock (`.staging/native-import.lock`), which every
 // publication into the store holds. An import takes it before it plans, so
 // a second import into the same store fails at once rather than after its
@@ -53,6 +55,7 @@ class StoreLock {
   std::filesystem::path store_;
   platform::LockFile lock_;
 };
+// NOLINTBEGIN(readability-redundant-member-init)
 struct CompositionWriteOptions {
   std::filesystem::path store{};
   // The lock the caller holds on `store`; null: publication takes it.
@@ -100,6 +103,7 @@ struct WriteResult {
   // the store's staging directory until a later import's sweep.
   bool previous_in_use = false;
 };
+// NOLINTEND(readability-redundant-member-init)
 // Writes a privately owned normalized plan. Sources remain open one at a time,
 // payload working space is bounded, expert arrays become contiguous slices,
 // and a failed stream leaves no published artifact. After the streams, one

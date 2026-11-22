@@ -218,11 +218,13 @@ std::expected<Checkpoint, Error> ReadDiffusers(const std::filesystem::path& dire
                                   .reason = "more pipeline files than a composition keeps",
                                   .file = file});
       }
+      std::string rel = role;
+      rel += '/';
+      rel += name;
       // Kept verbatim, so it must resolve inside the pipeline (files.h);
       // one that resolves elsewhere is left out, and said so.
       if (!ResolvesInside(*root, *dir / name)) {
-        c.skipped.push_back(
-            {.name = role + "/" + name, .reason = "resolves outside the checkpoint"});
+        c.skipped.push_back({.name = std::move(rel), .reason = "resolves outside the checkpoint"});
         continue;
       }
       auto f = OpenCheckpointFile(*dir / name, file);
@@ -235,7 +237,7 @@ std::expected<Checkpoint, Error> ReadDiffusers(const std::filesystem::path& dire
                                   .file = file});
       }
       kept += f->bytes;
-      c.files.push_back({.name = role + "/" + name,
+      c.files.push_back({.name = std::move(rel),
                          .path = f->path,
                          .bytes = f->bytes,
                          .device = f->device,

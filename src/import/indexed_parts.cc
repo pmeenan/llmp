@@ -52,8 +52,10 @@ bool DenseReshape(const format::TensorFormat& a, const format::TensorFormat& b) 
        a.encoding == format::Encoding::kMxfp4 || a.encoding == format::Encoding::kNvfp4);
   if (!ok_dense && !ok_split) return false;
   // Only remove/insert singleton axes, retaining the order of actual axes.
-  std::array<std::uint64_t, 4> left{}, right{};
-  std::size_t x = 0, y = 0;
+  std::array<std::uint64_t, 4> left{};
+  std::array<std::uint64_t, 4> right{};
+  std::size_t x = 0;
+  std::size_t y = 0;
   for (auto n : a.shape.ne)
     if (n != 1) left[x++] = n;
   for (auto n : b.shape.ne)
@@ -105,18 +107,18 @@ std::expected<IndexedPartCost, Error> IndexedPartPlan::Bound(
   // order; member records and physical order. Charge each heap allocation 64
   // bytes and every output name at twice its maximum extent, conservatively
   // including SSO. std::sort uses bounded stack, included in the 64KiB floor.
-  cost.metadata_bytes = 65536 + 8 * 64;
+  cost.metadata_bytes = 65536 + (8 * 64);
   cost.metadata_bytes +=
-      source.tensors.size() * (2 * sizeof(std::uint32_t) + sizeof(SourceDisposition) + 1);
+      source.tensors.size() * ((2 * sizeof(std::uint32_t)) + sizeof(SourceDisposition) + 1);
   cost.metadata_bytes += outputs.size() * (sizeof(IndexedOutput) + sizeof(std::uint32_t) +
-                                           2 * (kMaxNameBytes + 1) + 64);
+                                           (2 * (kMaxNameBytes + 1)) + 64);
   cost.metadata_bytes += cost.members * (sizeof(IndexedMember) + sizeof(std::uint32_t));
   // Name comparisons inspect at most512 bytes. Both source sorts and output
   // sort are comparison-bounded by a conservative64*n*bit_width(n) allowance;
   // includes all format/member checks and the <=256-file identity checks.
   const auto n = static_cast<std::uint64_t>(source.tensors.size() + outputs.size());
-  cost.work_units = source.files.size() * source.files.size() * 4096ULL +
-                    64 * n * static_cast<std::uint64_t>(std::bit_width(n)) * (kMaxNameBytes + 1);
+  cost.work_units = (source.files.size() * source.files.size() * 4096ULL) +
+                    (64 * n * static_cast<std::uint64_t>(std::bit_width(n)) * (kMaxNameBytes + 1));
   return cost;
 }
 
@@ -143,13 +145,13 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
   plan.source_ = std::move(source);
   const auto& tensors = plan.source_.tensors;
   plan.names_.resize(tensors.size());
-  std::iota(plan.names_.begin(), plan.names_.end(), std::uint32_t{0});
+  std::ranges::iota(plan.names_, std::uint32_t{0});
   std::ranges::sort(plan.names_, [&](auto a, auto b) { return tensors[a].name < tensors[b].name; });
   for (std::size_t i = 1; i < plan.names_.size(); ++i)
     if (tensors[plan.names_[i - 1]].name == tensors[plan.names_[i]].name)
       return std::unexpected(Bad("duplicate indexed source name"));
   std::vector<std::uint32_t> extents(tensors.size());
-  std::iota(extents.begin(), extents.end(), std::uint32_t{0});
+  std::ranges::iota(extents, std::uint32_t{0});
   for (const auto& t : tensors) {
     if (t.extent.file >= plan.source_.files.size() || t.extent.bytes == 0 ||
         t.extent.offset > plan.source_.files[t.extent.file].bytes ||
@@ -171,7 +173,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
       return std::unexpected(Bad("overlapping indexed source extents"));
   }
   std::vector<std::uint32_t> output_names(outputs.size());
-  std::iota(output_names.begin(), output_names.end(), std::uint32_t{0});
+  std::ranges::iota(output_names, std::uint32_t{0});
   std::ranges::sort(output_names,
                     [&](auto a, auto b) { return outputs[a].name < outputs[b].name; });
   for (std::size_t i = 1; i < output_names.size(); ++i)
@@ -277,7 +279,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
              (out.format.params.tensor_scale && !nvfp4_matrix) || out.format.stacked == 0 ||
              (assembly.part != format::PartRole::kCodes &&
               assembly.part != format::PartRole::kBlockScales &&
-              !(nvfp4_matrix && assembly.part == format::PartRole::kTensorScale)))) ||
+              (!nvfp4_matrix || assembly.part != format::PartRole::kTensorScale)))) ||
            (row_table && (out.format.shape.rank != 2 || out.format.stacked != 1 ||
                           (assembly.part == format::PartRole::kData
                                ? !interleaved
@@ -316,8 +318,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           // widened in place (WidenUndeclaredParameters).
           (out.fold &&
            ((kind != PartAssemblyKind::kCopy &&
-             !(kind == PartAssemblyKind::kDenseReshape && *out.fold == ScalarFold::kIdentity &&
-               !out.permutation && !out.transpose)) ||
+             (kind != PartAssemblyKind::kDenseReshape || *out.fold != ScalarFold::kIdentity ||
+              out.permutation || out.transpose)) ||
             out.parts.size() != 1 || out.format.layout != format::Layout::kDense ||
             out.format.encoding != format::Encoding::kF32)))
         return std::unexpected(Bad("invalid indexed assembly transform"));
@@ -339,9 +341,11 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
            (kind == PartAssemblyKind::kMatrices && out.format.shape.rank != 2)))
         return std::unexpected(Bad("invalid indexed trimmed zero-tail assembly"));
       // Each of a split's pair reads the source once: bit 1 is any other use.
-      const std::uint8_t use =
-          kvb ? (out.kv_split->values ? std::uint8_t{4} : std::uint8_t{2}) : std::uint8_t{1};
-      std::uint64_t destination = 0, rows = 0, ordinal = 0;
+      std::uint8_t use = 1;
+      if (kvb) use = out.kv_split->values ? std::uint8_t{4} : std::uint8_t{2};
+      std::uint64_t destination = 0;
+      std::uint64_t rows = 0;
+      std::uint64_t ordinal = 0;
       // An interleaved table's row stride: a row's codes and its scales.
       std::optional<std::uint64_t> stride;
       if (interleaved)
@@ -377,13 +381,17 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         const auto lane_part =
             ordinal % 2 == 0 ? format::PartRole::kCodes : format::PartRole::kBlockScales;
         if (row_table) as_output.layout = out.format.layout;
-        if (scalar ? (t.part != format::PartRole::kTensorScale || !SourcePartBytes(t) ||
-                      t.extent.bytes != *SourcePartBytes(t) || !t.format.params.tensor_scale ||
-                      t.format.stacked != 1)
-                   : ((interleaved ? t.part != lane_part : t.part != assembly.part) ||
-                      !SameEncoding(as_output, out.format) ||
-                      (relaid && (t.format.layout != *out.relayout_from || t.format.stacked != 1))))
-          return std::unexpected(Bad("indexed assembly changes part or encoding"));
+        bool part_ok = false;
+        if (scalar) {
+          part_ok = t.part == format::PartRole::kTensorScale && SourcePartBytes(t) &&
+                    t.extent.bytes == *SourcePartBytes(t) && t.format.params.tensor_scale &&
+                    t.format.stacked == 1;
+        } else {
+          const bool role_ok = interleaved ? (t.part == lane_part) : (t.part == assembly.part);
+          part_ok = role_ok && SameEncoding(as_output, out.format) &&
+                    (!relaid || (t.format.layout == *out.relayout_from && t.format.stacked == 1));
+        }
+        if (!part_ok) return std::unexpected(Bad("indexed assembly changes part or encoding"));
         bool valid = false;
         switch (kind) {
           case PartAssemblyKind::kCopy: {
@@ -391,18 +399,20 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             auto shape = out.format.shape;
             if (out.transpose) std::swap(shape.ne[0], shape.ne[1]);
             const auto pad128 = [](std::uint64_t n) { return ((n + 127U) / 128U) * 128U; };
-            valid = out.trim_zero_tail ? (t.format.layout == format::Layout::kDense &&
-                                          t.format.shape.rank == 1 && out.format.shape.rank == 1 &&
-                                          out.format.shape.ne[0] < t.format.shape.ne[0] &&
-                                          pad128(out.format.shape.ne[0]) == t.format.shape.ne[0])
-                    : out.fold
-                        ? (IsFoldSourceEncoding(t.format.encoding) &&
-                           out.format.encoding == format::Encoding::kF32 &&
-                           SameEncoding(as_output, out.format) &&
-                           t.format.layout == format::Layout::kDense && as_output.shape == shape &&
-                           (!out.transpose || (t.format.stacked == 1 && !t.scalar_storage &&
-                                               !t.csf && !t.affine_pack && !t.scalar_fold)))
-                        : as_output == out.format;
+            if (out.trim_zero_tail) {
+              valid = t.format.layout == format::Layout::kDense && t.format.shape.rank == 1 &&
+                      out.format.shape.rank == 1 && out.format.shape.ne[0] < t.format.shape.ne[0] &&
+                      pad128(out.format.shape.ne[0]) == t.format.shape.ne[0];
+            } else if (out.fold) {
+              valid = IsFoldSourceEncoding(t.format.encoding) &&
+                      out.format.encoding == format::Encoding::kF32 &&
+                      SameEncoding(as_output, out.format) &&
+                      t.format.layout == format::Layout::kDense && as_output.shape == shape &&
+                      (!out.transpose || (t.format.stacked == 1 && !t.scalar_storage && !t.csf &&
+                                          !t.affine_pack && !t.scalar_fold));
+            } else {
+              valid = as_output == out.format;
+            }
             break;
           }
           case PartAssemblyKind::kDenseReshape:
@@ -423,25 +433,26 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             break;
           case PartAssemblyKind::kMatrices: {
             const auto pad128 = [](std::uint64_t n) { return ((n + 127U) / 128U) * 128U; };
-            valid =
-                out.trim_zero_tail
-                    ? (out.format.layout == format::Layout::kDense && out.format.stacked == 1 &&
-                       out.format.shape.rank == 2 && t.format.shape.rank == 1 &&
-                       out.format.shape.ne[0] < t.format.shape.ne[0] &&
-                       pad128(out.format.shape.ne[0]) == t.format.shape.ne[0] &&
-                       out.format.shape.ne[1] == assembly.sources.size())
-                : relaid
-                    ? (t.format.shape.rank == 2 && t.format.shape.ne[0] == out.format.shape.ne[0] &&
-                       t.format.shape.ne[1] * out.format.stacked == out.format.shape.ne[1] &&
-                       out.format.shape.ne[2] * out.format.stacked == assembly.sources.size())
-                    : (GatherEncoding(out.format) && out.format.stacked == 1 &&
-                       t.format.shape.ne[0] == out.format.shape.ne[0] &&
-                       ((out.format.shape.rank == 3 && t.format.shape.rank == 2 &&
-                         t.format.shape.ne[1] == out.format.shape.ne[1] &&
-                         out.format.shape.ne[2] == assembly.sources.size()) ||
-                        (out.format.layout == format::Layout::kDense &&
-                         out.format.shape.rank == 2 && t.format.shape.rank == 1 &&
-                         out.format.shape.ne[1] == assembly.sources.size())));
+            if (out.trim_zero_tail) {
+              valid = out.format.layout == format::Layout::kDense && out.format.stacked == 1 &&
+                      out.format.shape.rank == 2 && t.format.shape.rank == 1 &&
+                      out.format.shape.ne[0] < t.format.shape.ne[0] &&
+                      pad128(out.format.shape.ne[0]) == t.format.shape.ne[0] &&
+                      out.format.shape.ne[1] == assembly.sources.size();
+            } else if (relaid) {
+              valid = t.format.shape.rank == 2 && t.format.shape.ne[0] == out.format.shape.ne[0] &&
+                      t.format.shape.ne[1] * out.format.stacked == out.format.shape.ne[1] &&
+                      out.format.shape.ne[2] * out.format.stacked == assembly.sources.size();
+            } else {
+              valid =
+                  GatherEncoding(out.format) && out.format.stacked == 1 &&
+                  t.format.shape.ne[0] == out.format.shape.ne[0] &&
+                  ((out.format.shape.rank == 3 && t.format.shape.rank == 2 &&
+                    t.format.shape.ne[1] == out.format.shape.ne[1] &&
+                    out.format.shape.ne[2] == assembly.sources.size()) ||
+                   (out.format.layout == format::Layout::kDense && out.format.shape.rank == 2 &&
+                    t.format.shape.rank == 1 && out.format.shape.ne[1] == assembly.sources.size()));
+            }
             break;
           }
           case PartAssemblyKind::kScalars:
@@ -507,40 +518,47 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         if ((t.scalar_fold == ScalarFold::kDivide) != t.scalar_divisor.has_value() ||
             (t.scalar_fold == ScalarFold::kDivide && !t.scalar_storage))
           return std::unexpected(Bad("a scalar division without its planned divisor"));
-        auto route =
-            kvb             ? PartRoutePlan::KvbSplit(*out.kv_split)
-            : out.transpose ? PartRoutePlan::TransposeFold(*out.transpose, t.format.encoding)
-            : pack          ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
-            : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
-            : t.scalar_storage
-                ? PartRoutePlan::Fold(
-                      t.scalar_fold.value_or(ScalarFold::kIdentity), stored_elements,
-                      *t.scalar_storage,
-                      t.scalar_divisor ? std::bit_cast<float>(*t.scalar_divisor) : 1.0F)
-            : interleaved ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
-                                                   ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
-            : out.permutation && out.fold
-                ? PartRoutePlan::PermuteFold(*out.permutation, assembly.part, *out.fold)
-            : out.permutation && atoms ? PartRoutePlan::PermuteScaleAtoms(*out.permutation)
-            : out.permutation          ? PartRoutePlan::Permute(*out.permutation, assembly.part)
-            : out.fold
-                ? PartRoutePlan::Fold(*out.fold, t.extent.bytes / elem_size, t.format.encoding)
-            : atoms ? PartRoutePlan::ScaleAtoms(matrix_rows, cols)
-            : out.trim_zero_tail
-                ? PartRoutePlan::TrimZeroTail(t.extent.bytes, out.format.shape.ne[0] * elem_size)
-                : PartRoutePlan::Copy(t.extent.bytes);
+        auto route = [&]() -> std::expected<PartRoutePlan, Error> {
+          if (kvb) return PartRoutePlan::KvbSplit(*out.kv_split);
+          if (out.transpose) return PartRoutePlan::TransposeFold(*out.transpose, t.format.encoding);
+          if (pack) return PartRoutePlan::AffineUnpack(*pack, out.permutation);
+          if (is_csf)
+            return PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions);
+          if (t.scalar_storage) {
+            return PartRoutePlan::Fold(
+                t.scalar_fold.value_or(ScalarFold::kIdentity), stored_elements, *t.scalar_storage,
+                t.scalar_divisor ? std::bit_cast<float>(*t.scalar_divisor) : 1.0F);
+          }
+          if (interleaved) {
+            return PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
+                                          ordinal % 2 == 0 ? 0 : *stride - *row_bytes);
+          }
+          if (out.permutation && out.fold)
+            return PartRoutePlan::PermuteFold(*out.permutation, assembly.part, *out.fold);
+          if (out.permutation && atoms) return PartRoutePlan::PermuteScaleAtoms(*out.permutation);
+          if (out.permutation) return PartRoutePlan::Permute(*out.permutation, assembly.part);
+          if (out.fold)
+            return PartRoutePlan::Fold(*out.fold, t.extent.bytes / elem_size, t.format.encoding);
+          if (atoms) return PartRoutePlan::ScaleAtoms(matrix_rows, cols);
+          if (out.trim_zero_tail) {
+            return PartRoutePlan::TrimZeroTail(t.extent.bytes, out.format.shape.ne[0] * elem_size);
+          }
+          return PartRoutePlan::Copy(t.extent.bytes);
+        }();
         const auto t_part = t.affine_pack ? ([&]() -> std::optional<format::PartExtent> {
           const auto p = format::PartsOf(t.format);
           return p ? p->Find(t.part) : std::nullopt;
         }())
                                           : std::nullopt;
-        const std::uint64_t produced = kvb                  ? (route ? route->output_bytes() : 0U)
-                                       : t.affine_pack      ? (t_part ? t_part->bytes : 0U)
-                                       : is_csf             ? (matrix_rows * cols)
-                                       : t.scalar_storage   ? stored_elements * 4U
-                                       : out.fold           ? (t.extent.bytes / elem_size) * 4U
-                                       : out.trim_zero_tail ? out.format.shape.ne[0] * elem_size
-                                                            : t.extent.bytes;
+        const std::uint64_t produced = [&]() -> std::uint64_t {
+          if (kvb) return route ? route->output_bytes() : 0U;
+          if (t.affine_pack) return t_part ? t_part->bytes : 0U;
+          if (is_csf) return matrix_rows * cols;
+          if (t.scalar_storage) return stored_elements * 4U;
+          if (out.fold) return (t.extent.bytes / elem_size) * 4U;
+          if (out.trim_zero_tail) return out.format.shape.ne[0] * elem_size;
+          return t.extent.bytes;
+        }();
         // The output range it writes in (an interleaved lane's rows' span).
         const std::uint64_t span = route ? route->span() : 0;
         if (!route || route->input_bytes() != t.extent.bytes || route->output_bytes() != produced ||
@@ -589,7 +607,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
   }
   plan.dispositions_.assign(dispositions.begin(), dispositions.end());
   plan.physical_order_.resize(plan.members_.size());
-  std::iota(plan.physical_order_.begin(), plan.physical_order_.end(), std::uint32_t{0});
+  std::ranges::iota(plan.physical_order_, std::uint32_t{0});
   std::ranges::sort(plan.physical_order_, [&](auto a, auto b) {
     return std::tie(plan.members_[a].extent.file, plan.members_[a].extent.offset) <
            std::tie(plan.members_[b].extent.file, plan.members_[b].extent.offset);
@@ -598,8 +616,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
 }
 
 std::optional<std::uint32_t> IndexedPartPlan::FindSource(std::string_view name) const {
-  auto at = std::lower_bound(names_.begin(), names_.end(), name,
-                             [&](auto i, auto n) { return source_.tensors[i].name < n; });
+  auto at = std::ranges::lower_bound(
+      names_, name, {}, [&](std::uint32_t i) { return std::string_view(source_.tensors[i].name); });
   if (at == names_.end() || source_.tensors[*at].name != name) return std::nullopt;
   return *at;
 }

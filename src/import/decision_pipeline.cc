@@ -63,9 +63,12 @@ std::expected<DecisionPlan, Error> PlanDecisionPipeline(const Checkpoint& head,
   auto stored = spec::StoredSpec(backbone);
   auto lender = spec::SourceOf(backbone);
   if (!stored || !lender || stored->stages.size() != 1 ||
-      stored->stages[0].role != spec::StageRole::kTarget || !stored->stages[0].heads.output)
+      stored->stages[0].role != spec::StageRole::kTarget)
     return Bad("the decision backbone is no stored target with an output head", Rule::kUnsupported);
-  const auto& output = *stored->stages[0].heads.output;
+  const auto& output_opt = stored->stages[0].heads.output;
+  if (!output_opt)
+    return Bad("the decision backbone is no stored target with an output head", Rule::kUnsupported);
+  const auto& output = *output_opt;
   const auto lexical =
       std::ranges::find(output.weights, std::string_view("weight"), &spec::WeightBinding::role);
   if (lexical == output.weights.end() || !lexical->stage.empty())

@@ -80,7 +80,8 @@ bool Widenable(const TensorAssembly& out, bool reshaped) {
 
 // The same element count (a squeeze drops a unit axis, nothing else).
 bool SameCount(const format::Shape& a, const format::Shape& b) {
-  std::uint64_t x = 1, y = 1;
+  std::uint64_t x = 1;
+  std::uint64_t y = 1;
   for (std::size_t d = 0; d < a.rank; ++d)
     if (__builtin_mul_overflow(x, a.ne[d], &x)) return false;
   for (std::size_t d = 0; d < b.rank; ++d)

@@ -91,8 +91,9 @@ std::expected<void, Error> ValidateImageComponentReuse(
     if (!names.insert(file.name).second)
       return Refuse("image component reuse source names are duplicated");
     const auto prior = std::ranges::find(artifact.sources(), file.name, &artifact::Source::name);
+    const auto& expected_digest = expected[i];
     if (prior == artifact.sources().end() || prior->bytes.value() != file.bytes ||
-        prior->sha256 != *expected[i])
+        !expected_digest || prior->sha256 != *expected_digest)
       return Refuse("reused image component source receipt differs from the declared source");
   }
   names.clear();

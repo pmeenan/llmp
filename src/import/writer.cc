@@ -69,7 +69,7 @@ std::string A(const std::vector<std::string>& values) {
   }
   return text + ']';
 }
-std::string O(std::map<std::string, std::string> values) {
+std::string O(const std::map<std::string, std::string>& values) {
   std::string text = "{";
   for (const auto& [key, value] : values) {
     if (text.size() > 1) text += ',';
@@ -177,6 +177,11 @@ std::expected<void, Error> Sync(const fs::path& path) {
 }
 struct Cleanup {
   fs::path path{};
+  explicit Cleanup(fs::path p) : path(std::move(p)) {}
+  Cleanup(const Cleanup&) = delete;
+  Cleanup& operator=(const Cleanup&) = delete;
+  Cleanup(Cleanup&&) = delete;
+  Cleanup& operator=(Cleanup&&) = delete;
   ~Cleanup() {
     std::error_code ignored;
     if (!path.empty()) fs::remove_all(path, ignored);
@@ -239,7 +244,8 @@ std::expected<WriteResult, Error> PublishStaged(const fs::path& store, const fs:
     if (::rename(destination.c_str(), aside.c_str()) != 0)
       return Bad(std::format("cannot move the previous {} aside", what));
     if (!platform::RenameNoReplace(job, destination)) {
-      ::rename(aside.c_str(), destination.c_str());
+      if (::rename(aside.c_str(), destination.c_str()) != 0) {
+      }
       return Bad(std::format("cannot publish {}", what));
     }
     cleanup.path.clear();
@@ -269,6 +275,7 @@ std::expected<std::optional<StoreLock>, Error> HeldLock(const fs::path& store,
   if (!own) return std::unexpected(own.error());
   return std::optional<StoreLock>(std::move(*own));
 }
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Member {
   std::uint32_t tensor = 0;
   std::optional<std::uint32_t> expert{};
@@ -308,6 +315,7 @@ struct PublicationView {
   std::span<const ComponentGroup> groups{};
   std::string_view mapping_architecture{};
   std::uint16_t mapping_version = 0;
+  // NOLINTEND(readability-redundant-member-init)
   const Checkpoint& source() const { return checkpoint; }
   const spec::Source& canonical() const { return canonical_source; }
   const spec::ModelSpec& spec() const { return model_spec; }
@@ -348,17 +356,18 @@ bool ValidatePublicationSpec(const spec::ModelSpec& model,
   };
   if (drafter.embedding && !check_component(*drafter.embedding)) return false;
   if (drafter.stream.mixing && !check_component(*drafter.stream.mixing)) return false;
-  for (const auto& side : drafter.side)
-    if (!check_component(side.source)) return false;
-  for (const auto& layer : drafter.layers)
-    for (const auto& c : layer.components)
-      if (!check_component(c)) return false;
+  if (!std::ranges::all_of(drafter.side,
+                           [&](const auto& side) { return check_component(side.source); }))
+    return false;
+  if (!std::ranges::all_of(drafter.layers, [&](const auto& layer) {
+        return std::ranges::all_of(layer.components, check_component);
+      }))
+    return false;
   if (drafter.heads.final_norm && !check_component(*drafter.heads.final_norm)) return false;
   if (drafter.heads.output && !check_component(*drafter.heads.output)) return false;
-  for (const auto& mtp : drafter.heads.mtp)
-    if (!check_component(mtp)) return false;
-  return true;
+  return std::ranges::all_of(drafter.heads.mtp, check_component);
 }
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Copy {
   // `source_tensor`: the checkpoint's tensor it streams, whose block scales
   // are checked as they stream (format::FirstUndefinedScale).
@@ -400,6 +409,7 @@ struct Layout {
   std::vector<base::Sha256Digest> alias_sha256{};
   std::uint32_t experts = 0;
 };
+// NOLINTEND(readability-redundant-member-init)
 struct GroupKey {
   // Table, global, each layer followed by its experts, head.
   std::uint32_t order = 0, layer = 0;
@@ -418,7 +428,8 @@ std::uint64_t PublicationWorkspaceBytes(const PublicationView& plan) {
 }
 // The same elements in the same order (a role's squeeze drops a unit axis).
 bool SameElements(const format::Shape& a, const format::Shape& b) {
-  std::uint64_t x = 1, y = 1;
+  std::uint64_t x = 1;
+  std::uint64_t y = 1;
   for (std::size_t d = 0; d < a.rank; ++d)
     if (__builtin_mul_overflow(x, a.ne[d], &x)) return false;
   for (std::size_t d = 0; d < b.rank; ++d)
@@ -541,11 +552,13 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
                        const PartRoutePlan& route) -> std::expected<void, Error> {
     // A kv_b split's pair (route.kvb_split) both read their one source: the
     // first marks it used, the second only itself (bit 2 K, bit 4 V).
+    if (si >= source.tensors.size() || ti >= tensors.size())
+      return Bad("part publication source identity or duplicate", Rule::kConfig);
     const auto& kvb = route.kvb_split();
-    const std::uint8_t pair = kvb ? (kvb->values ? 4U : 2U) : 0U;
-    if (si >= source.tensors.size() || ti >= tensors.size() ||
-        (kvb ? (used[si] & (pair | 1U)) != 0 : used[si] != 0) ||
-        source.tensors[si].extent != extent || !valid_extent(extent) ||
+    std::uint8_t pair = 0U;
+    if (kvb) pair = kvb->values ? 4U : 2U;
+    const bool used_conflict = kvb ? ((used[si] & (pair | 1U)) != 0) : (used[si] != 0);
+    if (used_conflict || source.tensors[si].extent != extent || !valid_extent(extent) ||
         route.input_bytes() != extent.bytes ||
         (plan.parts && plan.parts->dispositions()[si].kind != SourceDispositionKind::kRouted))
       return Bad("part publication source identity or duplicate", Rule::kConfig);
@@ -618,7 +631,7 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
   // Independent complete destination coverage. Whole route executions retain
   // their own permutation/scalar state through every expert destination slice.
   std::vector<std::size_t> order(layout.copies.size());
-  std::iota(order.begin(), order.end(), std::size_t{0});
+  std::ranges::iota(order, std::size_t{0});
   std::ranges::sort(order, [&](auto a, auto b) {
     const auto& x = layout.copies[a];
     const auto& y = layout.copies[b];
@@ -777,7 +790,9 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       return Bad("publication fold metadata exceeds cap", Rule::kBounds);
     fold_outputs += fold.outputs.size();
   }
-  std::uint64_t expanded = 0, output_bytes = 0, tensor_name_bytes = 0;
+  std::uint64_t expanded = 0;
+  std::uint64_t output_bytes = 0;
+  std::uint64_t tensor_name_bytes = 0;
   for (const auto& t : tensors) {
     if (t.name.size() > spec::kMaxText)
       return Bad("tensor name exceeds spec text cap", Rule::kBounds);
@@ -796,19 +811,20 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   // maps, parsed-prefix buffers, stream buffers and the artifact reader.
   const std::uint64_t payload = std::max(plan.payload, output_bytes);
   if (payload > kMaxOutput) return Bad("source payload exceeds output cap", Rule::kBounds);
-  const std::uint64_t chunk_bound = payload / artifact::kChunkBytes + expanded * 2;
+  const std::uint64_t chunk_bound = (payload / artifact::kChunkBytes) + (expanded * 2);
   if (chunk_bound > artifact::kMaxIndexBytes / 128)
     return Bad("output chunk metadata exceeds index cap", Rule::kBounds);
   const std::uint64_t workspace = PublicationWorkspaceBytes(plan);
   if (workspace > kMaxOutput) return Bad("publication route workspace bound", Rule::kBounds);
   const std::uint64_t bound =
-      (std::uint64_t{256} << 20U) + expanded * 8192 + chunk_bound * 512 +
-      plan.source().files.size() * 1024 + plan.members() * 512 + plan.source().tensors.size() * 32 +
-      plan.semantic.size() * 256 + fold_outputs * 8192 + workspace +
-      (plan.source_folds.size() + plan.planned_folds.size()) *
-          (tensors.size() * (4 * sizeof(spec::FoldReceipt) + 8 * sizeof(std::string) + 256) +
-           tensor_name_bytes * 8) +
-      tensors.size() * sizeof(spec::SourceTensor) + tensor_name_bytes;
+      (std::uint64_t{256} << 20U) + (expanded * 8192) + (chunk_bound * 512) +
+      (plan.source().files.size() * 1024) + (plan.members() * 512) +
+      (plan.source().tensors.size() * 32) + (plan.semantic.size() * 256) + (fold_outputs * 8192) +
+      workspace +
+      ((plan.source_folds.size() + plan.planned_folds.size()) *
+       ((tensors.size() * ((4 * sizeof(spec::FoldReceipt)) + (8 * sizeof(std::string)) + 256)) +
+        (tensor_name_bytes * 8))) +
+      (tensors.size() * sizeof(spec::SourceTensor)) + tensor_name_bytes;
   if (funding < bound) return Bad("artifact metadata has not been funded", Rule::kBounds);
   const bool is_drafter = IsSecondStageArtifact(plan.spec());
   if (!ValidatePublicationSpec(plan.spec(), tensors))
@@ -869,7 +885,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     for (std::size_t i = 0; i < stage.layers.size(); ++i) {
       for (const auto& c : stage.layers[i].components)
         for (const auto& w : c.weights)
-          if (!(is_drafter && !w.stage.empty())) layer_tensors[i].push_back(w.tensor);
+          if (!is_drafter || w.stage.empty()) layer_tensors[i].push_back(w.tensor);
       std::ranges::sort(layer_tensors[i]);
       const auto [first, last] = std::ranges::unique(layer_tensors[i]);
       layer_tensors[i].erase(first, last);
@@ -890,7 +906,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
         bind(side.source, {1U, 0U});
         continue;
       }
-      spec::ComponentRef table = side.source, others = side.source;
+      spec::ComponentRef table = side.source;
+      spec::ComponentRef others = side.source;
       const auto paged = [&](const spec::WeightBinding& w) {
         return std::ranges::any_of(def->roles, [&](const components::WeightRole& r) {
           return r.rows_on_demand && r.name == w.role;
@@ -978,10 +995,12 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
   std::vector<bool> aliased(tensors.size(), false);
   for (const auto& list : out.aliases)
     for (const auto a : list) aliased[a] = true;
-  std::uint64_t total = 0, next_chunk = 0;
+  std::uint64_t total = 0;
+  std::uint64_t next_chunk = 0;
   for (auto& [key, indices] : batches) {
     std::ranges::sort(indices, [&](auto a, auto b) { return tensors[a].name < tensors[b].name; });
-    std::vector<std::uint32_t> dense, experts;
+    std::vector<std::uint32_t> dense;
+    std::vector<std::uint32_t> experts;
     for (auto i : indices) (tensors[i].experts ? experts : dense).push_back(i);
     // In an expert group a stacked table (a MoE's gate and up) precedes its
     // other tables, each table's parts in name order: the slot the block-
@@ -1000,11 +1019,16 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     const auto add = [&](const std::vector<std::uint32_t>& members,
                          std::optional<std::uint32_t> expert) -> std::expected<void, Error> {
       if (members.empty()) return {};
-      Group g{.kind = expert           ? "expert"
-                      : key.order == 0 ? "table"
-                      : key.order == 1 ? "global"
-                      : key.order == 2 ? "layer"
-                                       : "head",
+      std::string group_kind = "head";
+      if (expert)
+        group_kind = "expert";
+      else if (key.order == 0)
+        group_kind = "table";
+      else if (key.order == 1)
+        group_kind = "global";
+      else if (key.order == 2)
+        group_kind = "layer";
+      Group g{.kind = std::move(group_kind),
               .layer = key.order == 2 ? std::optional(key.layer) : std::nullopt,
               .expert = expert};
       for (auto i : members) {
@@ -1071,6 +1095,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
                          const std::vector<std::uint64_t>& shape, std::uint64_t begin,
                          std::uint64_t end) {
     std::vector<std::string> dims;
+    dims.reserve(shape.size());
     for (auto n : shape) dims.push_back(N(n));
     out.shards[s].header += ',' + Q(name) + ":{\"dtype\":" + Q(dtype) + ",\"shape\":" + A(dims) +
                             ",\"data_offsets\":[" + N(begin) + ',' + N(end) + "]}";
@@ -1138,7 +1163,7 @@ std::string FileJson(std::string_view path, std::string_view role, std::uint64_t
 // Shards are read and synced in parallel, each by one worker with its own
 // chunk-sized buffer; each chunk digest has one writer.
 struct ShardDigests {
-  std::vector<base::Sha256Digest> files{}, chunks{};
+  std::vector<base::Sha256Digest> files, chunks;
 };
 constexpr std::size_t kMaxHashWorkers = 8;
 std::expected<ShardDigests, Error> HashShards(const fs::path& job, const Layout& layout) {
@@ -1271,7 +1296,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   std::map<std::string, std::string> files;
   std::map<std::string, std::string> sources;
   std::uint64_t kept_bytes = 0;
-  std::size_t next_copy = 0, next_semantic = 0;
+  std::size_t next_copy = 0;
+  std::size_t next_semantic = 0;
   std::optional<std::size_t> active_cursor;
   FD output;
   std::optional<std::uint32_t> output_shard;
@@ -1452,7 +1478,12 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     if (written != gen.bytes.size()) return Bad("generated part left unwritten", Rule::kConfig);
   }
 
-  std::vector<std::string> chunks, groups, resources, arrays, shards, transformations;
+  std::vector<std::string> chunks;
+  std::vector<std::string> groups;
+  std::vector<std::string> resources;
+  std::vector<std::string> arrays;
+  std::vector<std::string> shards;
+  std::vector<std::string> transformations;
   auto digests = HashShards(job, *layout);
   if (!digests) return std::unexpected(digests.error());
   for (std::size_t s = 0; s < layout->shards.size(); ++s) {
@@ -1500,8 +1531,9 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                                              {"readable_bytes", N(m.readable)},
                                              {"roles", A(roles)}};
         if (g.kind == "table" && RowTable(m.format, tensor.part)) r.emplace("access", Q("rows"));
-        resources.push_back(O(std::move(r)));
+        resources.push_back(O(r));
       } else if (*m.expert == 0) {
+        if (!g.layer) return Bad("expert array group has no layer");
         arrays.push_back(O({{"count", N(layout->experts)},
                             {"first_group", N(gi)},
                             {"format", format},
@@ -1543,25 +1575,31 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     return Bad("an artifact document exceeds its cap", Rule::kBounds);
   if (auto ok = Save(job / "index.json", index); !ok) return std::unexpected(ok.error());
   files.emplace("index.json", FileJson("index.json", "index", index.size(), Hex(index)));
-  std::vector<std::string> file_list, source_list;
+  std::vector<std::string> file_list;
+  std::vector<std::string> source_list;
+  file_list.reserve(files.size());
+  source_list.reserve(sources.size());
   for (const auto& [path, json] : files) file_list.push_back(json);
   for (const auto& [path, json] : sources) source_list.push_back(json);
   // Only reached after all source streams, semantic receipts and whole route
   // cursors completed. Source folds attest prior conversion, never new native work.
   for (const auto& fold : layout->folds) {
     std::vector<std::string> names;
+    names.reserve(fold.tensors.size());
     for (const auto& name : fold.tensors) names.push_back(Q(name));
     transformations.push_back(
         O({{"kind", Q("fold")}, {"fold", Q(fold.name)}, {"tensors", A(names)}}));
   }
   for (const auto& fold : layout->source_folds) {
     std::vector<std::string> names;
+    names.reserve(fold.tensors.size());
     for (const auto& name : fold.tensors) names.push_back(Q(name));
     transformations.push_back(
         O({{"kind", Q("source-fold")}, {"fold", Q(fold.name)}, {"tensors", A(names)}}));
   }
   for (const auto& relayout : layout->relayouts) {
     std::vector<std::string> names;
+    names.reserve(relayout.tensors.size());
     for (const auto& name : relayout.tensors) names.push_back(Q(name));
     transformations.push_back(O({{"kind", Q("relayout")},
                                  {"from", Q(format::Info(relayout.from).name)},
@@ -1585,7 +1623,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                            {"files", A(file_list)},
                            {"format", Q("llmp-artifact")},
                            {"format_version", "1"},
-                           {"importer", O(std::move(importer))},
+                           {"importer", O(importer)},
                            {"layout", O({{"byte_order", Q("little")},
                                          {"chunk_bytes", N(artifact::kChunkBytes)},
                                          {"container", Q("safetensors")},
@@ -1606,7 +1644,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   if (!identity || !identity->canonical()) return Bad("invalid canonical manifest", Rule::kConfig);
   const auto stable = artifact::StableId(identity->root());
   if (!stable) return Bad("the manifest has no identity", Rule::kConfig);
-  const std::string id = *stable;
+  const std::string& id = *stable;
   const std::string content = artifact::ContentDigestHex(identity->root());
   if (auto ok = Save(job / std::string(artifact::kContentRecord), artifact::ContentRecord(content));
       !ok)
@@ -1833,6 +1871,7 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
     if (auto ok = Save(job / "spec.json", json); !ok) return std::unexpected(ok.error());
   }
   std::vector<std::string> comp_jsons;
+  comp_jsons.reserve(options.components.size());
   for (const auto& c : options.components) {
     comp_jsons.push_back(
         O({{"architecture", Q(c.architecture)}, {"artifact", Q(c.artifact)}, {"role", Q(c.role)}}));
@@ -1865,7 +1904,7 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
                            {"files", A(file_jsons)},
                            {"format", Q("llmp-composition")},
                            {"format_version", scoped ? "2" : "1"},
-                           {"importer", O(std::move(importer))},
+                           {"importer", O(importer)},
                            {"model", O({{"architecture", Q(options.architecture)}})},
                            {"source", A(source_jsons)}}) +
                         '\n';
@@ -1877,7 +1916,7 @@ std::expected<WriteResult, Error> WriteComposition(const CompositionWriteOptions
   if (!identity || !identity->canonical()) return Bad("invalid canonical manifest", Rule::kConfig);
   const auto stable = artifact::StableId(identity->root());
   if (!stable) return Bad("the composition manifest has no identity", Rule::kConfig);
-  const std::string id = *stable;
+  const std::string& id = *stable;
   const std::string content = artifact::ContentDigestHex(identity->root());
   if (auto ok = Save(job / std::string(artifact::kContentRecord), artifact::ContentRecord(content));
       !ok)

@@ -298,12 +298,14 @@ constexpr std::array<std::string_view, 2> kQuantizationMembers = {"quantization_
 
 // config.json and hf_quant_config.json parsed, and what config.json says
 // of every checkpoint: its architecture and metadata.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Config {
   json::Document document{};
   std::optional<json::Document> hf{};
   std::string architecture{};
   std::vector<MetaEntry> metadata{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::expected<Config, Error> ParseConfig(std::string_view text,
                                          std::optional<std::string_view> hf_text) {
@@ -559,12 +561,14 @@ std::expected<std::map<std::string, std::string, std::less<>>, Error> ParseIndex
 
 // The weights' files beneath a directory under one base name and variant:
 // its index, its single file, either or both, by name.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Weights {
   std::string index_name{};
   std::string single_name{};
   std::optional<OpenFile> index{};
   std::optional<OpenFile> single{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // A variant's name (diffusers' and transformers' `variant`: "fp16", "bf16",
 // "non_ema"): letters, digits and '_', which a sharded file's
@@ -792,7 +796,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   std::error_code fast_error;
   const bool fast_tokenizer = std::filesystem::exists(*root / "tokenizer.json", fast_error);
   if (fast_error) return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer.json");
-  for (const auto name :
+  for (const auto* const name :
        {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
         "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
         "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
@@ -820,13 +824,10 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   const auto is_sampling_key = [](std::string_view k) {
     constexpr std::array<std::string_view, 5> keys = {"temperature", "top_p", "top_k", "min_p",
                                                       "do_sample"};
-    for (const auto name : keys) {
-      if (k == name ||
-          (k.ends_with(name) && k.size() > name.size() && k[k.size() - name.size() - 1] == '.')) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(keys, [&](std::string_view name) {
+      return k == name ||
+             (k.ends_with(name) && k.size() > name.size() && k[k.size() - name.size() - 1] == '.');
+    });
   };
   const bool has_config_sampling = std::ranges::any_of(
       config->metadata, [&](const MetaEntry& e) { return is_sampling_key(e.key); });
@@ -1067,9 +1068,10 @@ std::expected<void, Error> PermuteActOrder(Checkpoint& c, std::size_t codes, std
   Tensor& w = c.tensors[codes];
   constexpr std::string_view kWeight = ".weight";
   if (!w.name.ends_with(kWeight) || w.format.layout != format::Layout::kSplit ||
-      w.part != format::PartRole::kCodes ||
+      w.part != format::PartRole::kCodes || !w.affine_pack ||
       (w.affine_pack->kind != AffinePackKind::kGptqCodes &&
        w.affine_pack->kind != AffinePackKind::kRowPackedCodes)) {
+    // NOLINTNEXTLINE(readability-suspicious-call-argument)
     return Fail(Rule::kQuantization, "act-order g_idx on a weight that is not packed affine codes",
                 kNoItem, ItemKind::kTensor, codes);
   }
@@ -1078,6 +1080,7 @@ std::expected<void, Error> PermuteActOrder(Checkpoint& c, std::size_t codes, std
   format::TensorFormat permuted = split;
   permuted.layout = format::Layout::kPermutedSplit;
   if (!format::PartsOf(permuted)) {
+    // NOLINTNEXTLINE(readability-suspicious-call-argument)
     return Fail(Rule::kQuantization, "act-order weight has no permuted affine format", kNoItem,
                 ItemKind::kTensor, codes);
   }
@@ -1093,26 +1096,29 @@ std::expected<void, Error> PermuteActOrder(Checkpoint& c, std::size_t codes, std
   }
   // Codes, scales and zero points (read or synthesized), or biases.
   if (moved != 3) {
+    // NOLINTNEXTLINE(readability-suspicious-call-argument)
     return Fail(Rule::kQuantization, "act-order weight lacks its scale or zero-point part", kNoItem,
                 ItemKind::kTensor, codes);
   }
-  w.affine_pack->g_idx_tensor_index.reset();
-  w.affine_pack->g_idx_sha256.reset();
-  w.affine_pack->input_order = shared;
+  AffinePackInfo& w_pack = *w.affine_pack;  // NOLINT(bugprone-unchecked-optional-access)
+  w_pack.g_idx_tensor_index.reset();
+  w_pack.g_idx_sha256.reset();
+  w_pack.input_order = shared;
+  const AffinePackInfo pack = w_pack;
   Tensor& g = c.tensors[g_idx_ti];
   g.name = module + ".weight_input_order";
   g.format = permuted;
   g.part = format::PartRole::kInputOrder;
   g.dtype = "U8";
-  g.dims = {w.affine_pack->k * 4};
+  g.dims = {pack.k * 4};
   g.experts = false;
   g.affine_pack = AffinePackInfo{
       .kind = AffinePackKind::kInputOrder,
-      .k = w.affine_pack->k,
-      .n = w.affine_pack->n,
-      .group = w.affine_pack->group,
-      .bits = w.affine_pack->bits,
-      .scale_bytes = w.affine_pack->scale_bytes,
+      .k = pack.k,
+      .n = pack.n,
+      .group = pack.group,
+      .bits = pack.bits,
+      .scale_bytes = pack.scale_bytes,
       .input_order = shared,
   };
   return {};
@@ -1155,7 +1161,7 @@ std::expected<void, Error> ResolveGidx(Checkpoint& c,
       const auto& file = c.files[g_tensor.extent.file];
       cached_g_bytes.resize(static_cast<std::size_t>(g_tensor.extent.bytes));
       if (!file.path.empty()) {
-        if (cached_file_idx != g_tensor.extent.file) {
+        if (cached_file_idx != g_tensor.extent.file || !cached_file) {
           auto opened = OpenCheckpointFile(file.path, g_tensor.extent.file);
           if (!opened) {
             return std::unexpected(opened.error());
@@ -1266,8 +1272,8 @@ std::expected<Checkpoint, Error> ReadSafetensorsSidecar(const std::filesystem::p
                                                         std::string_view config,
                                                         std::string_view architecture) {
   const auto plain = [](std::string_view name) {
-    return !name.empty() && name != "." && name != ".." &&
-           name.find('/') == std::string_view::npos && NoControlCharacters(name);
+    return !name.empty() && name != "." && name != ".." && !name.contains('/') &&
+           NoControlCharacters(name);
   };
   if (!plain(weights) || !plain(config) || !weights.ends_with(kShardSuffix) ||
       architecture.empty() || architecture.size() > kMaxArchitecture)

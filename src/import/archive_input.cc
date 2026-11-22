@@ -44,7 +44,7 @@ base::Sha256Digest Digest(std::string_view text) {
   const auto nibble = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
   base::Sha256Digest out{};
   for (std::size_t i = 0; i < out.size(); ++i)
-    out[i] = static_cast<std::uint8_t>(nibble(text[i * 2]) * 16 + nibble(text[i * 2 + 1]));
+    out[i] = static_cast<std::uint8_t>((nibble(text[i * 2]) * 16) + nibble(text[(i * 2) + 1]));
   return out;
 }
 bool RepoPart(std::string_view text) {
@@ -57,22 +57,22 @@ bool RepoPart(std::string_view text) {
 }
 bool Repo(std::string_view text) {
   const auto slash = text.find('/');
-  return slash != std::string_view::npos && text.find("..") == std::string_view::npos &&
+  return slash != std::string_view::npos && !text.contains("..") &&
          RepoPart(text.substr(0, slash)) && RepoPart(text.substr(slash + 1));
 }
 bool Path(std::string_view text) {
   if (text.empty() || text.front() == '/' || text == "llmp-archive.json" ||
-      text.find(".llmp-partial.") != text.npos || text.find(".llmp-tmp.") != text.npos ||
-      !NoControlCharacters(text) || text.find_first_of(":*?\"<>|\\") != text.npos)
+      text.contains(".llmp-partial.") || text.contains(".llmp-tmp.") ||
+      !NoControlCharacters(text) || text.find_first_of(":*?\"<>|\\") != std::string_view::npos)
     return false;
   std::size_t at = 0;
   while (at < text.size()) {
     const auto end = text.find('/', at);
-    const auto part = text.substr(at, end == text.npos ? text.size() - at : end - at);
+    const auto part = text.substr(at, end == std::string_view::npos ? text.size() - at : end - at);
     if (part.empty() || part == "." || part == ".." || part.size() > 255 || part.back() == '.' ||
         part.back() == ' ')
       return false;
-    if (end == text.npos) return true;
+    if (end == std::string_view::npos) return true;
     at = end + 1;
   }
   return false;
@@ -116,8 +116,11 @@ std::expected<ArchiveInput, Error> ParseManifest(const fs::path& directory) {
   if (!v.is_object() || !Text(v, "format", "llmp-archive-checkpoint") ||
       !Number(v, "format_version", 1) || !Text(v, "origin", "hf"))
     return Bad("unsupported archive manifest format or origin");
-  auto repo = String(v, "repo"), commit = String(v, "commit");
-  auto hub = v.find("hub"), files = v.find("files"), variants = v.find("variants");
+  auto repo = String(v, "repo");
+  auto commit = String(v, "commit");
+  auto hub = v.find("hub");
+  auto files = v.find("files");
+  auto variants = v.find("variants");
   if (!repo || !Repo(*repo) || !commit || !Hex(*commit, 40) || !hub || !hub->is_object() ||
       !files || !files->is_array() || !variants || !variants->is_array())
     return Bad("invalid archive manifest fields");
@@ -129,8 +132,11 @@ std::expected<ArchiveInput, Error> ParseManifest(const fs::path& directory) {
     auto file = files->at(i);
     if (!file.is_object()) return Bad("archive file entry is not an object");
     auto path = String(file, "path");
-    auto size = file.find("size"), present = file.find("present"), lfs = file.find("lfs");
-    auto sha = file.find("sha256"), oid = file.find("git_oid");
+    auto size = file.find("size");
+    auto present = file.find("present");
+    auto lfs = file.find("lfs");
+    auto sha = file.find("sha256");
+    auto oid = file.find("git_oid");
     if (!path || !Path(*path) || (!previous.empty() && previous >= *path) || !size ||
         !size->int64() || *size->int64() < 0 || !present || !present->is_bool() || !lfs ||
         !lfs->is_bool() || !sha ||
@@ -183,10 +189,10 @@ std::expected<std::string, Error> Relative(const ArchiveInput& archive, const So
   if (error) return Bad("cannot resolve archived source", Rule::kIo);
   const auto relative = resolved.lexically_relative(archive.revision).generic_string();
   if (!Path(relative)) return Bad("an archived source escapes its revision", Rule::kEscape);
-  const auto lexical = fs::absolute(file.path, error)
-                           .lexically_normal()
-                           .lexically_relative(archive.revision)
-                           .generic_string();
+  auto lexical = fs::absolute(file.path, error)
+                     .lexically_normal()
+                     .lexically_relative(archive.revision)
+                     .generic_string();
   if (error || !Path(lexical) || resolved != archive.revision / lexical)
     return Bad("an archived source does not resolve to its listed path", Rule::kEscape);
   return lexical;
@@ -300,7 +306,7 @@ std::expected<std::optional<ArchiveInput>, Error> FindArchiveInput(const fs::pat
 std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
                                                    const fs::path& requested) {
   std::error_code error;
-  const auto path = fs::absolute(requested, error).lexically_normal();
+  auto path = fs::absolute(requested, error).lexically_normal();
   if (error) return Bad("cannot resolve selected source", Rule::kIo);
   if (!fs::is_directory(path, error)) return path;
   if (error) return Bad("cannot examine selected source", Rule::kIo);
@@ -392,12 +398,9 @@ std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveIden
 }
 
 namespace {
-std::expected<void, Error> WriteArchiveEvent(const ArchiveInput& archive,
-                                             std::string_view format_name,
-                                             const std::string& artifact_id,
-                                             const std::string& content,
-                                             const artifact::Converter& importer,
-                                             std::string_view variant) {
+std::expected<void, Error> WriteArchiveEvent(
+    const ArchiveInput& archive, std::string_view format_name, const std::string& artifact_id,
+    const std::string& content, const artifact::Converter& importer, std::string_view variant) {
   std::array<char, 256> hostname{};
   if (::gethostname(hostname.data(), hostname.size() - 1) != 0)
     return Bad("cannot name import host", Rule::kIo);
@@ -415,16 +418,17 @@ std::expected<void, Error> WriteArchiveEvent(const ArchiveInput& archive,
   const auto time = std::format("{:%FT%TZ}", now);
   const auto id = std::format("{:%Y%m%dT%H%M%SZ}-{}-{}-{}", now, host, ::getpid(),
                               base::ToHex(base::Sha256().Update(random).Finish()).substr(0, 16));
-  const auto importer_json = std::format(
-      "{{\"build\":{},\"name\":{},\"options_sha256\":{},\"version\":{}}}", Q(importer.build),
-      Q(importer.name), Q(base::ToHex(importer.options_sha256)), Q(importer.version));
+  const auto importer_json =
+      std::format(R"({{"build":{},"name":{},"options_sha256":{},"version":{}}})", Q(importer.build),
+                  Q(importer.name), Q(base::ToHex(importer.options_sha256)), Q(importer.version));
   const auto text = std::format(
       "{{\"body\":{{\"artifact\":{{\"content\":{},\"format\":{},\"format_version\":1,"
-      "\"id\":{},\"importer\":{}}},\"commit\":{},\"host\":{},\"repo\":{},\"variant\":{}}},\"format\":\"llmp-"
+      "\"id\":{},\"importer\":{}}},\"commit\":{},\"host\":{},\"repo\":{},\"variant\":{}}},"
+      "\"format\":\"llmp-"
       "archive-event\",\"format_version\":1,\"host\":{},\"id\":{},\"kind\":\"import\",\"time\":{},"
       "\"tool\":\"llmp-import/1\"}}\n",
-      Q(content), Q(format_name), Q(artifact_id), importer_json, Q(archive.commit), Q(host), Q(archive.repo),
-      Q(variant), Q(host), Q(id), Q(time));
+      Q(content), Q(format_name), Q(artifact_id), importer_json, Q(archive.commit), Q(host),
+      Q(archive.repo), Q(variant), Q(host), Q(id), Q(time));
   auto marker = Marker(archive.root);
   if (!marker || !*marker)
     return Bad("archive root disappeared before event publication", Rule::kIo);
@@ -573,7 +577,6 @@ std::expected<void, Error> RecordArchiveImport(const ArchiveInput& archive,
   auto variant = SelectedVariant(archive, source_names, indexes);
   if (!variant) return std::unexpected(variant.error());
   return WriteArchiveEvent(archive, "llmp-composition", composition.id(),
-                           composition.content_digest(), composition.converter(),
-                           *variant);
+                           composition.content_digest(), composition.converter(), *variant);
 }
 }  // namespace llmp::import

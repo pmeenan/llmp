@@ -334,10 +334,8 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       const auto block = object.find("weight_block_size");
       if (!block || !block->is_array() || block->size() != 2 || !block->at(0).int64() ||
           !block->at(1).int64() || *block->at(0).int64() <= 0 || *block->at(1).int64() <= 0 ||
-          static_cast<std::uint64_t>(*block->at(0).int64()) >
-              std::numeric_limits<std::uint32_t>::max() ||
-          static_cast<std::uint64_t>(*block->at(1).int64()) >
-              std::numeric_limits<std::uint32_t>::max()) {
+          std::cmp_greater(*block->at(0).int64(), std::numeric_limits<std::uint32_t>::max()) ||
+          std::cmp_greater(*block->at(1).int64(), std::numeric_limits<std::uint32_t>::max())) {
         return Refuse(Rule::kConfig, "an HF fp8 config without two positive block dimensions");
       }
       if ((StringMember(object, "scale_fmt") && StringMember(object, "scale_fmt") != "float") ||
@@ -600,9 +598,11 @@ std::optional<bool> Matches(std::string_view pattern, std::string_view name,
   return p == pattern.size();
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Covered {
   std::optional<QuantScheme> scheme{};  // none: excluded, or no module configured
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Charges `steps` to `budget`: false when it does not hold them.
 bool Charge(std::uint64_t& budget, std::uint64_t steps) {
@@ -619,16 +619,15 @@ bool MatchEscapedClass(char code, char c) {
     case 'd':
       return c >= '0' && c <= '9';
     case 'D':
-      return !(c >= '0' && c <= '9');
+      return c < '0' || c > '9';
     case 'w':
       return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     case 'W':
-      return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-               c == '_');
+      return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_';
     case 's':
       return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
     case 'S':
-      return !(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v');
+      return c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v';
     default:
       return c == code;
   }
@@ -967,6 +966,7 @@ std::optional<QuantScheme> Inferred(const Tensor& w, const Tensor& s) {
   return std::nullopt;
 }
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Pair {
   std::size_t weight = 0;
   std::size_t scale = 0;
@@ -974,6 +974,7 @@ struct Pair {
   std::uint32_t block_rows = 0, block_cols = 0;
   bool fp8_inputs = false;  // HF fine-grained FP8's dynamic activations
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The pair's format under `scheme`, every part's bytes checked.
 std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pair& p,
@@ -1001,11 +1002,12 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     f.params.block_cols = static_cast<std::uint32_t>(w.dims[1]);
     const auto grid = format::Fp8ScaleShapeOf(f);
     const auto parts = format::PartsOf(f);
-    if (!grid || grid->ne[0] != 1 || grid->ne[1] != 1 || !parts) {
+    const auto codes_part = parts ? parts->Find(PartRole::kCodes) : std::nullopt;
+    const auto scales_part = parts ? parts->Find(PartRole::kBlockScales) : std::nullopt;
+    if (!grid || grid->ne[0] != 1 || grid->ne[1] != 1 || !codes_part || !scales_part) {
       return refuse("a ModelOpt FP8 weight whose scale grid is not one block");
     }
-    if (parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
-        parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+    if (codes_part->bytes != w.extent.bytes || scales_part->bytes != s.extent.bytes) {
       return refuse("a ModelOpt FP8 weight whose part sizes disagree with its source");
     }
     return f;
@@ -1080,13 +1082,18 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     return refuse("a scaled weight whose rows are not whole blocks");
   }
   const auto bytes = [&](PartRole role) { return parts->Find(role)->bytes; };
-  const bool scales_bytes_match =
-      s.csf ? (s.csf->codec == CsfCodec::kNvfp4Csf ? n + (n * (k / group)) / 2
-                                                   : n + (n * (k / group)) / 8) == s.extent.bytes
-      // HF block FP8's BF16 or F16 scales widen exactly to the F32 part.
-      : scheme == QuantScheme::kFp8Scaled && s.dtype != "F32"
-          ? bytes(PartRole::kBlockScales) == s.extent.bytes * 2
-          : bytes(PartRole::kBlockScales) == s.extent.bytes;
+  bool scales_bytes_match = false;
+  if (s.csf) {
+    const std::uint64_t expected_csf = s.csf->codec == CsfCodec::kNvfp4Csf
+                                           ? n + ((n * (k / group)) / 2)
+                                           : n + ((n * (k / group)) / 8);
+    scales_bytes_match = expected_csf == s.extent.bytes;
+  } else if (scheme == QuantScheme::kFp8Scaled && s.dtype != "F32") {
+    // HF block FP8's BF16 or F16 scales widen exactly to the F32 part.
+    scales_bytes_match = bytes(PartRole::kBlockScales) == s.extent.bytes * 2;
+  } else {
+    scales_bytes_match = bytes(PartRole::kBlockScales) == s.extent.bytes;
+  }
   if (bytes(PartRole::kCodes) != w.extent.bytes || !scales_bytes_match ||
       (p.tensor_scale && (tensors[*p.tensor_scale].dtype == "F32" ? 4U : 2U) !=
                              tensors[*p.tensor_scale].extent.bytes)) {
@@ -1152,6 +1159,7 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
   return from_hf;
 }
 
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& quantization,
                                              std::vector<Tensor>& tensors,
                                              std::span<const SkippedTensor> skipped) {
@@ -1255,7 +1263,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       if (!si || (nvfp4 && (!ai || !di)) || w.dims.size() != 3 || tensors[*si].dims.size() != 3)
         return refuse("parameter-group experts without their scales or a rank-3 shape");
       Tensor& sc = tensors[*si];
-      const std::uint64_t E = w.dims[0], N = w.dims[1];
+      const std::uint64_t E = w.dims[0];
+      const std::uint64_t N = w.dims[1];
       const std::uint64_t K = nvfp4 ? 2 * w.dims[2] : w.dims[2];
       const std::uint64_t block = nvfp4 ? 16 : 32;
       if (E == 0 || N == 0 || K == 0 || K % block != 0 || sc.dims[0] != E || sc.dims[1] != N ||
@@ -1285,7 +1294,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                               .planes = E};
       };
       const auto bind = [&](Tensor& t, PartRole role, std::string name,
-                            std::optional<AffinePackInfo> ap) {
+                            const std::optional<AffinePackInfo>& ap) {
         t.name = std::move(name);
         t.format = f;
         t.part = role;
@@ -1306,7 +1315,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         bind(amax, PartRole::kTensorScale, out + ".weight_scale_2", std::nullopt);
         amax.scalar_storage = Encoding::kF32;
         amax.scalar_fold = ScalarFold::kDivide;
-        amax.scalar_divisor_tensor = *di;
+        amax.scalar_divisor_tensor = di;
         den.divisor = true;
       }
     }
@@ -1482,9 +1491,11 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         if (bias_idx) {
           Tensor& b = tensors[*bias_idx];
           const auto b_enc = format::EncodingOfDtype(b.dtype);
-          const std::uint8_t b_elem_bytes = (b.dtype == "F32")                        ? 4U
-                                            : (b.dtype == "BF16" || b.dtype == "F16") ? 2U
-                                                                                      : 0U;
+          std::uint8_t b_elem_bytes = 0U;
+          if (b.dtype == "F32")
+            b_elem_bytes = 4U;
+          else if (b.dtype == "BF16" || b.dtype == "F16")
+            b_elem_bytes = 2U;
           if (!b_enc || b_elem_bytes == 0 || b.dims.size() != 2 || b.dims[0] != E ||
               b.dims[1] != 2 * F || b.extent.bytes != 2 * F * E * b_elem_bytes) {
             return RefuseTensor(Rule::kQuantization,
@@ -1567,7 +1578,9 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         return refuse(
             "stacked NVFP4 experts with other than U8 codes, E4M3 block scales and one "
             "scalar tensor scale");
-      const std::uint64_t E = w.dims[0], R = w.dims[1], N = w.dims[2];
+      const std::uint64_t E = w.dims[0];
+      const std::uint64_t R = w.dims[1];
+      const std::uint64_t N = w.dims[2];
       if (E == 0 || R == 0 || N == 0 || (2 * R) % 16 != 0 || sc.dims[0] != E ||
           sc.dims[1] != (2 * R) / 16 || sc.dims[2] != N)
         return refuse("stacked NVFP4 experts whose scales disagree with 16-element blocks");
@@ -1591,7 +1604,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       };
       const std::string weight(name);
       const auto bind = [&](Tensor& t, PartRole role, std::string new_name,
-                            std::vector<std::uint64_t> dims, std::optional<AffinePackInfo> ap) {
+                            std::vector<std::uint64_t> dims,
+                            const std::optional<AffinePackInfo>& ap) {
         t.name = std::move(new_name);
         t.dims = std::move(dims);
         t.format = f;
@@ -2136,7 +2150,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         if (exc.dtype != "U32") {
           return Refuse(Rule::kQuantization, "CSF exceptions tensor must have U32 dtype");
         }
-        exc_index = *found_exc;
+        exc_index = found_exc;
       } else {
         const auto sk =
             std::ranges::find_if(skipped, [&](const auto& s) { return s.name == exc_name; });
@@ -2201,8 +2215,9 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       if (rows * cols > 0x00ffffffu) {
         return Refuse(Rule::kQuantization, "CSF scale elements exceed 24-bit exception indexing");
       }
-      const std::uint64_t expected_fixed =
-          (codec == CsfCodec::kNvfp4Csf) ? (rows + (rows * cols) / 2) : (rows + (rows * cols) / 8);
+      const std::uint64_t expected_fixed = (codec == CsfCodec::kNvfp4Csf)
+                                               ? (rows + ((rows * cols) / 2))
+                                               : (rows + ((rows * cols) / 8));
       if (tensors[i].extent.bytes != expected_fixed) {
         return Refuse(Rule::kQuantization,
                       "a CSF scale tensor extent disagrees with its compressed size");

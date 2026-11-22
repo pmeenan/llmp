@@ -12,11 +12,13 @@
 
 namespace llmp::import {
 namespace {
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Candidate {
   std::uint32_t output = 0;
   KvbSplitGeometry geometry{};
   std::string k_name{}, v_name{};
 };
+// NOLINTEND(readability-redundant-member-init)
 }  // namespace
 
 std::expected<std::vector<std::uint32_t>, Error> SplitMergedKvB(

@@ -61,6 +61,7 @@ struct NormalizationCost {
 // whole as untrusted input; the file becomes one of the drafter's sources,
 // its whole content its parsed receipt, so publication authenticates the
 // bytes these IDs were read from.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct DraftHeadList {
   SourceFile file{};
   std::vector<std::int32_t> ids{};
@@ -128,21 +129,24 @@ struct AppliedSourceFold {
 struct OwnedAuxiliaryNamespace {
   std::string prefix{}, reason{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 class NormalizedPlan;
 
 namespace normalization_detail {
 // Internal construction seam for compiled-table tests. The public entry selects
 // only FindImportMapping. The same validator and interpreter serve both.
-std::expected<NormalizationCost, Error> Bound(const Checkpoint&, const spec::Mapping&,
-                                              NormalizeBoundOptions = {});
-std::expected<NormalizedPlan, Error> Build(Checkpoint&&, const spec::Mapping&, NormalizationLimits,
-                                           const NormalizationTarget* = nullptr,
-                                           NormalizeOptions = {});
-std::expected<NormalizedPlan, Error> Build(const Checkpoint&, const spec::Mapping&,
-                                           NormalizationLimits,
-                                           const NormalizationTarget* = nullptr,
-                                           NormalizeOptions = {});
+std::expected<NormalizationCost, Error> Bound(const Checkpoint& /*s*/, const spec::Mapping& /*t*/,
+                                              NormalizeBoundOptions /*options*/ = {});
+std::expected<NormalizedPlan, Error> Build(Checkpoint&& /*source*/, const spec::Mapping& /*table*/,
+                                           NormalizationLimits /*limits*/,
+                                           const NormalizationTarget* /*target*/ = nullptr,
+                                           NormalizeOptions /*options*/ = {});
+std::expected<NormalizedPlan, Error> Build(const Checkpoint& /*source*/,
+                                           const spec::Mapping& /*table*/,
+                                           NormalizationLimits /*limits*/,
+                                           const NormalizationTarget* /*target*/ = nullptr,
+                                           NormalizeOptions /*options*/ = {});
 }  // namespace normalization_detail
 
 class NormalizedPlan {
@@ -151,9 +155,12 @@ class NormalizedPlan {
   NormalizedPlan& operator=(NormalizedPlan&&) noexcept = default;
   NormalizedPlan(const NormalizedPlan&) = delete;
   NormalizedPlan& operator=(const NormalizedPlan&) = delete;
+  ~NormalizedPlan() = default;
   const Checkpoint& source() const { return parts_ ? parts_->source() : source_; }
   bool is_indexed() const { return parts_.has_value(); }
-  const IndexedPartPlan& parts() const { return *parts_; }
+  const IndexedPartPlan& parts() const {
+    return *parts_;  // NOLINT(bugprone-unchecked-optional-access)
+  }
   const spec::Source& canonical() const { return canonical_; }
   const spec::ModelSpec& spec() const { return spec_; }
   std::span<const spec::SourceValue> values() const { return values_; }
@@ -183,33 +190,33 @@ class NormalizedPlan {
  private:
   friend class llmp::test_support::PartPublicationFixture;
   friend std::expected<NormalizedPlan, Error> normalization_detail::Build(
-      Checkpoint&&, const spec::Mapping&, NormalizationLimits, const NormalizationTarget*,
-      NormalizeOptions);
+      Checkpoint&& /*source*/, const spec::Mapping& /*table*/, NormalizationLimits /*limits*/,
+      const NormalizationTarget* /*target*/, NormalizeOptions /*options*/);
   friend std::expected<NormalizedPlan, Error> normalization_detail::Build(
-      const Checkpoint&, const spec::Mapping&, NormalizationLimits, const NormalizationTarget*,
-      NormalizeOptions);
+      const Checkpoint& /*source*/, const spec::Mapping& /*table*/, NormalizationLimits /*limits*/,
+      const NormalizationTarget* /*target*/, NormalizeOptions /*options*/);
   NormalizedPlan() = default;
-  Checkpoint source_{};
-  std::optional<IndexedPartPlan> parts_{};
-  spec::Source canonical_{};
-  spec::ModelSpec spec_{};
-  std::vector<spec::SourceValue> values_{};
-  std::vector<MetadataUse> metadata_{};
-  std::vector<OwnedAuxiliaryNamespace> auxiliary_{};
-  std::vector<AppliedSourceFold> folds_{};
-  std::vector<CopyRoute> routes_{};
-  std::vector<ComponentGroup> groups_{};
-  std::vector<std::uint32_t> order_{};
-  std::vector<NormalizedPartBinding> bindings_{};
-  std::vector<SemanticReceipt> semantic_{};
-  std::vector<PlannedPartFold> planned_folds_{};
-  std::vector<GeneratedPart> generated_{};
+  Checkpoint source_;
+  std::optional<IndexedPartPlan> parts_;
+  spec::Source canonical_;
+  spec::ModelSpec spec_;
+  std::vector<spec::SourceValue> values_;
+  std::vector<MetadataUse> metadata_;
+  std::vector<OwnedAuxiliaryNamespace> auxiliary_;
+  std::vector<AppliedSourceFold> folds_;
+  std::vector<CopyRoute> routes_;
+  std::vector<ComponentGroup> groups_;
+  std::vector<std::uint32_t> order_;
+  std::vector<NormalizedPartBinding> bindings_;
+  std::vector<SemanticReceipt> semantic_;
+  std::vector<PlannedPartFold> planned_folds_;
+  std::vector<GeneratedPart> generated_;
   std::uint64_t selected_rows_ = 0;
-  std::string options_{};
+  std::string options_;
   bool has_options_ = false;
-  std::string mapping_architecture_{};
+  std::string mapping_architecture_;
   std::uint16_t architecture_version_ = 0;
-  NormalizationCost cost_{};
+  NormalizationCost cost_;
 };
 
 // Consumes metadata and explicitly declared authenticated semantic inputs. No

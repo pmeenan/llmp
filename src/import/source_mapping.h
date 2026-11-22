@@ -34,7 +34,7 @@ using spec::TensorShapeRequirement;
 // invocation context; no per-container mapping projection is retained.
 const spec::Mapping* FindImportMapping(std::string_view container, std::string_view architecture,
                                        std::string_view component = {});
-std::expected<void, Error> ValidateImportMapping(const spec::Mapping& mapping,
+std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
                                                  std::string_view container);
 
 namespace normalization_detail {
@@ -48,6 +48,7 @@ enum ValueMask : std::uint8_t {
   kIntegers = 1U << 4U,
   kReals = 1U << 5U
 };
+// NOLINTBEGIN(readability-redundant-member-init)
 struct NameMatch {
   std::string_view digits{};
   std::string_view index_digits{};
@@ -55,6 +56,7 @@ struct NameMatch {
   bool is_expert = false;
   bool is_shard = false;
 };
+// NOLINTEND(readability-redundant-member-init)
 std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_unprefixed = false);
 // A selected key stated as JSON null reads as absent (source_mapping.cc).
 bool NullMeansAbsent(const spec::Mapping& m, std::string_view key, bool allow_unprefixed = false);

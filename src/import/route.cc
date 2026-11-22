@@ -21,7 +21,7 @@ std::unexpected<Error> Bad(std::string_view reason, Rule rule = Rule::kBounds) {
 }
 bool Overlap(std::span<const std::byte> a, std::span<const std::byte> b) {
   if (a.empty() || b.empty()) return false;
-  const std::less<const std::byte*> less;
+  const std::less<> less;
   return less(a.data(), b.data() + b.size()) && less(b.data(), a.data() + a.size());
 }
 inline std::uint32_t ReadU32Le(const std::byte* p) {
@@ -178,7 +178,8 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::KvbSplit(const KvbSplitGeomet
     return Bad("a kv_b split needs heads, widths and a 2 or 4 byte element");
   // heads * (nope + v) * lora * element_bytes, each factor below 2^40 but
   // checked in turn.
-  std::uint64_t rows = g.nope + g.v, bytes = 0;
+  std::uint64_t rows = g.nope + g.v;
+  std::uint64_t bytes = 0;
   if (__builtin_mul_overflow(g.heads, rows, &rows) ||
       __builtin_mul_overflow(rows, g.lora, &bytes) ||
       __builtin_mul_overflow(bytes, g.element_bytes, &bytes))
@@ -237,9 +238,9 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(CsfCodec codec, std::uint
   out.csf_exceptions_ = std::make_shared<const std::vector<std::uint32_t>>(std::move(exceptions));
   out.output_bytes_ = rows * cols;
   if (codec == CsfCodec::kNvfp4Csf) {
-    out.input_bytes_ = rows + (rows * cols) / 2;
+    out.input_bytes_ = rows + ((rows * cols) / 2);
   } else {
-    out.input_bytes_ = rows + (rows * cols) / 8;
+    out.input_bytes_ = rows + ((rows * cols) / 8);
   }
   return out;
 }
@@ -387,7 +388,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     case AffinePackKind::kGptqZeros: {
       const auto p = 32U / info.bits;
       out.input_bytes_ = G * (N / p) * 4;
-      out.row_bytes_ = (G * info.bits + 7) / 8;
+      out.row_bytes_ = ((G * info.bits) + 7) / 8;
       out.output_bytes_ = N * out.row_bytes_;
       role = format::PartRole::kZeros;
       break;
@@ -400,7 +401,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
       break;
     case AffinePackKind::kSymmetricMidpointZeros:
       out.input_bytes_ = G * N * info.scale_bytes;
-      out.row_bytes_ = (G * info.bits + 7) / 8;
+      out.row_bytes_ = ((G * info.bits) + 7) / 8;
       out.output_bytes_ = N * out.row_bytes_;
       role = format::PartRole::kZeros;
       break;
@@ -445,16 +446,17 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
   }
   if (is_csf_) {
     const std::uint64_t step_rows = csf_scale_atoms_ ? 128 : 16;
-    const std::uint64_t tile_bytes =
-        csf_codec_ == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf_cols_ / 2) : 16 + 16 * (csf_cols_ / 8);
+    const std::uint64_t tile_bytes = csf_codec_ == CsfCodec::kNvfp4Csf
+                                         ? 16 + (16 * (csf_cols_ / 2))
+                                         : 16 + (16 * (csf_cols_ / 8));
     const std::uint64_t step_in = (step_rows / 16) * tile_bytes;
     const std::uint64_t step_out = step_rows * csf_cols_;
-    return csf_scale_atoms_ ? (step_in + 2 * step_out) : (step_in + step_out);
+    return csf_scale_atoms_ ? (step_in + (2 * step_out)) : (step_in + step_out);
   }
   if (kvb_) return kvb_->values ? 0 : 2 * kvb_->nope * row_bytes_;
   if (atom_blocks_ != 0)
     return (permutation_ ? input_bytes_ : format::kScaleAtomRows * atom_blocks_) +
-           format::kScaleAtomRows * atom_blocks_;
+           (format::kScaleAtomRows * atom_blocks_);
   if (fold_ && permutation_) return input_bytes_ + output_bytes_;
   if (transpose_) return output_bytes_;
   return fold_ ? 4 : 0;
@@ -504,8 +506,9 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     out.csf_->rows = csf_rows_;
     out.csf_->cols = csf_cols_;
     out.csf_->step_rows = csf_scale_atoms_ ? 128 : 16;
-    const std::uint64_t tile_bytes =
-        csf_codec_ == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf_cols_ / 2) : 16 + 16 * (csf_cols_ / 8);
+    const std::uint64_t tile_bytes = csf_codec_ == CsfCodec::kNvfp4Csf
+                                         ? 16 + (16 * (csf_cols_ / 2))
+                                         : 16 + (16 * (csf_cols_ / 8));
     out.csf_->step_in = (out.csf_->step_rows / 16) * tile_bytes;
     out.csf_->step_out = out.csf_->step_rows * csf_cols_;
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
@@ -557,6 +560,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   other.workspace_ = {};
   return *this;
 }
+// NOLINTNEXTLINE(readability-function-size)
 std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
                                                        std::span<const std::byte> input,
                                                        const PartSink& sink) {
@@ -572,16 +576,21 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
   // Poison while inside a callback as well: a callback cannot reenter this
   // cursor, acknowledge it early or recover an ambiguous partial write.
   busy_ = true;
-  bool complete = false;
   struct Guard {
     bool& busy;
     bool& failed;
-    bool& complete;
+    bool complete = false;
+    Guard(bool& busy_in, bool& failed_in) : busy(busy_in), failed(failed_in) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    Guard(Guard&&) = delete;
+    Guard& operator=(Guard&&) = delete;
+    void Complete() { complete = true; }
     ~Guard() {
       busy = false;
       if (!complete) failed = true;
     }
-  } guard{busy_, failed_, complete};
+  } guard(busy_, failed_);
   const auto emit = [&](std::uint64_t at, std::span<const std::byte> bytes) {
     auto result = sink(at, bytes);
     if (!result) return result;
@@ -601,12 +610,15 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         const std::uint64_t at = received_ % plane_bytes;
         if (!state.plane) {
           state.plane =
-              std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(plane_bytes));
-          state.rows = std::make_unique_for_overwrite<std::byte[]>(
-              static_cast<std::size_t>(band_rows * pack.k));
+              std::make_unique_for_overwrite<std::byte[]>(  // NOLINT(modernize-avoid-c-arrays)
+                  static_cast<std::size_t>(plane_bytes));
+          state.rows =
+              std::make_unique_for_overwrite<std::byte[]>(  // NOLINT(modernize-avoid-c-arrays)
+                  static_cast<std::size_t>(band_rows * pack.k));
           if (pack.scale_atoms)
-            state.atoms = std::make_unique_for_overwrite<std::byte[]>(
-                static_cast<std::size_t>(band_rows * pack.k));
+            state.atoms =
+                std::make_unique_for_overwrite<std::byte[]>(  // NOLINT(modernize-avoid-c-arrays)
+                    static_cast<std::size_t>(band_rows * pack.k));
         }
         const auto count =
             static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), plane_bytes - at));
@@ -615,7 +627,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         input = input.subspan(count);
         if (received_ % plane_bytes != 0) continue;
         // The plane is whole: each output row n is column n of the input rows.
-        const std::uint64_t plane_index = received_ / plane_bytes - 1;
+        const std::uint64_t plane_index = (received_ / plane_bytes) - 1;
         const std::byte* plane = state.plane.get();
         for (std::uint64_t c0 = 0; c0 < pack.cols_taken; c0 += band_rows) {
           const std::uint64_t m = std::min(band_rows, pack.cols_taken - c0);
@@ -645,7 +657,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           state.atoms.reset();
         }
       }
-      complete = true;
+      guard.Complete();
       return {};
     }
     if (affine_unpack_->info.kind == AffinePackKind::kDeinterleaveRows ||
@@ -669,18 +681,22 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         const std::uint64_t group_bytes = 2 * kBand * n;
         if (!state.rows) {
           state.rows =
-              std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(group_bytes));
+              std::make_unique_for_overwrite<std::byte[]>(  // NOLINT(modernize-avoid-c-arrays)
+                  static_cast<std::size_t>(group_bytes));
           state.atoms =
-              std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(kBand * n));
+              std::make_unique_for_overwrite<std::byte[]>(  // NOLINT(modernize-avoid-c-arrays)
+                  static_cast<std::size_t>(kBand * n));
         }
         std::uint64_t pos = received_;
         const std::uint64_t end = received_ + take;
         while (pos < end) {
-          const std::uint64_t group = pos / group_bytes, in_group = pos % group_bytes;
+          const std::uint64_t group = pos / group_bytes;
+          const std::uint64_t in_group = pos % group_bytes;
           const std::uint64_t step = std::min(end - pos, group_bytes - in_group);
           for (std::uint64_t done = 0; done < step;) {
             const std::uint64_t at = in_group + done;
-            const std::uint64_t local_row = at / n, in_row = at % n;
+            const std::uint64_t local_row = at / n;
+            const std::uint64_t in_row = at % n;
             const std::uint64_t piece = std::min(step - done, n - in_row);
             const std::uint64_t dst = ((((local_row & 1U) * kBand) + (local_row / 2)) * n) + in_row;
             std::memcpy(state.rows.get() + dst,
@@ -691,7 +707,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           pos += step;
           if (in_group + step != group_bytes) continue;
           const std::uint64_t first = group * 2 * kBand;  // the group's first source row
-          const std::uint64_t pair = first / (2 * half), within = (first % (2 * half)) / 2;
+          const std::uint64_t pair = first / (2 * half);
+          const std::uint64_t within = (first % (2 * half)) / 2;
           for (std::uint64_t p = 0; p < 2; ++p) {
             const std::byte* rows = state.rows.get() + (p * kBand * n);
             std::byte* atoms = state.atoms.get();
@@ -706,7 +723,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           }
         }
         received_ += take;
-        complete = true;
+        guard.Complete();
         return {};
       }
       std::array<std::byte, 65536> buf{};
@@ -723,7 +740,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
                                                      ((row_idx & 1U) * half) +
                                                      ((row_idx % (2 * half)) / 2U)
                                                : row_idx / 2U;
-          const std::uint64_t dst = dst_row * row_bytes_ + in_row;
+          const std::uint64_t dst = (dst_row * row_bytes_) + in_row;
           std::uint64_t copied = 0;
           while (copied < step) {
             if (buf_used > 0 && (buf_dst + buf_used != dst + copied || buf_used == buf.size())) {
@@ -747,7 +764,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         acknowledged_ += buf_used;
       }
       received_ += take;
-      complete = true;
+      guard.Complete();
       return {};
     }
     if (affine_unpack_->info.kind == AffinePackKind::kSymmetricMidpointZeros) {
@@ -756,7 +773,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       received_ += take;
       input = input.subspan(take);
       if (received_ < input_bytes_) {
-        complete = true;
+        guard.Complete();
         return {};
       }
       const auto& pack = affine_unpack_->info;
@@ -783,7 +800,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           acknowledged_ += row_bytes_;
         }
       }
-      complete = true;
+      guard.Complete();
       return {};
     }
     const auto take =
@@ -792,7 +809,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     received_ += take;
     input = input.subspan(take);
     if (received_ < input_bytes_) {
-      complete = true;
+      guard.Complete();
       return {};
     }
 
@@ -821,7 +838,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       }
       if (auto ok = emit(0, out_buf); !ok) return ok;
       acknowledged_ = output_bytes_;
-      complete = true;
+      guard.Complete();
       return {};
     }
     // An act-order weight's row in stored order: code i is the source's
@@ -852,8 +869,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           for (std::uint64_t j = 0; j < K / 2U; ++j) {
             const auto k0 = 2U * j;
             const auto k1 = k0 + 1U;
-            const auto w0 = ReadU32Le(in + (k0 * (N / 8U) + c) * 4U);
-            const auto w1 = ReadU32Le(in + (k1 * (N / 8U) + c) * 4U);
+            const auto w0 = ReadU32Le(in + (((k0 * (N / 8U)) + c) * 4U));
+            const auto w1 = ReadU32Le(in + (((k1 * (N / 8U)) + c) * 4U));
             const auto nib0 = (w0 >> shift) & 0x0FU;
             const auto nib1 = (w1 >> shift) & 0x0FU;
             out_row[j] = static_cast<std::byte>(nib0 | (nib1 << 4U));
@@ -865,7 +882,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           const auto shift = kAwqInv[n % 8U] * 4U;
           std::memset(out_row.data(), 0, static_cast<std::size_t>(row_bytes_));
           for (std::uint64_t g = 0; g < G; ++g) {
-            const auto w = ReadU32Le(in + (g * (N / 8U) + c) * 4U);
+            const auto w = ReadU32Le(in + (((g * (N / 8U)) + c) * 4U));
             const auto zp = (w >> shift) & 0x0FU;
             if ((g & 1U) == 0U) {
               out_row[g / 2U] = static_cast<std::byte>(zp);
@@ -880,13 +897,13 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           const auto P = 32U / bits;
           auto* out_words = reinterpret_cast<std::uint32_t*>(out_row.data());
           for (std::uint64_t w_idx = 0; w_idx < K / P; ++w_idx) {
-            out_words[w_idx] = ReadU32Le(in + (w_idx * N + n) * 4U);
+            out_words[w_idx] = ReadU32Le(in + (((w_idx * N) + n) * 4U));
           }
           reorder(out_row);
           break;
         }
         case AffinePackKind::kRowPackedCodes: {
-          std::memcpy(out_row.data(), in + n * row_bytes_, static_cast<std::size_t>(row_bytes_));
+          std::memcpy(out_row.data(), in + (n * row_bytes_), static_cast<std::size_t>(row_bytes_));
           reorder(out_row);
           break;
         }
@@ -899,8 +916,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           if (bits == 4U) {
             std::memset(out_row.data(), 0, static_cast<std::size_t>(row_bytes_));
             for (std::uint64_t g = 0; g < G; ++g) {
-              const auto word_idx = row_packed ? (c * G + g) : (g * (N / P) + c);
-              const auto w = ReadU32Le(in + word_idx * 4U);
+              const auto word_idx = row_packed ? ((c * G) + g) : ((g * (N / P)) + c);
+              const auto w = ReadU32Le(in + (word_idx * 4U));
               const auto raw_zp = (w >> shift) & 0x0FU;
               const auto zp = (raw_zp + (pack.gptq_v1_offset ? 1U : 0U)) & 0x0FU;
               if ((g & 1U) == 0U) {
@@ -912,8 +929,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
             }
           } else {
             for (std::uint64_t g = 0; g < G; ++g) {
-              const auto word_idx = row_packed ? (c * G + g) : (g * (N / P) + c);
-              const auto w = ReadU32Le(in + word_idx * 4U);
+              const auto word_idx = row_packed ? ((c * G) + g) : ((g * (N / P)) + c);
+              const auto w = ReadU32Le(in + (word_idx * 4U));
               const auto raw_zp = (w >> shift) & 0xFFU;
               const auto zp = (raw_zp + (pack.gptq_v1_offset ? 1U : 0U)) & 0xFFU;
               out_row[g] = static_cast<std::byte>(zp);
@@ -926,20 +943,20 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
             auto* out_scales = reinterpret_cast<std::uint16_t*>(out_row.data());
             const auto* in_scales = reinterpret_cast<const std::uint16_t*>(in);
             for (std::uint64_t g = 0; g < G; ++g) {
-              out_scales[g] = in_scales[g * N + n];
+              out_scales[g] = in_scales[(g * N) + n];
             }
           } else {
             auto* out_scales = reinterpret_cast<std::uint32_t*>(out_row.data());
             const auto* in_scales = reinterpret_cast<const std::uint32_t*>(in);
             for (std::uint64_t g = 0; g < G; ++g) {
-              out_scales[g] = in_scales[g * N + n];
+              out_scales[g] = in_scales[(g * N) + n];
             }
           }
           break;
         }
         case AffinePackKind::kSymmetricMidpointZeros: {
           const std::byte fill_val = (pack.bits == 4) ? std::byte{0x88} : std::byte{0x80};
-          std::fill(out_row.begin(), out_row.end(), fill_val);
+          std::ranges::fill(out_row, fill_val);
           break;
         }
         case AffinePackKind::kDeinterleaveRows:
@@ -982,13 +999,13 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       }
     }
 
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (csf_) {
     auto& csf = *csf_;
     const auto tile_bytes =
-        csf.codec == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf.cols / 2) : 16 + 16 * (csf.cols / 8);
+        csf.codec == CsfCodec::kNvfp4Csf ? 16 + (16 * (csf.cols / 2)) : 16 + (16 * (csf.cols / 8));
     const auto band_tiles = csf.step_rows / 16;
     auto in_buf = workspace_.subspan(0, static_cast<std::size_t>(csf.step_in));
     auto rows_buf = workspace_.subspan(static_cast<std::size_t>(csf.step_in),
@@ -1015,20 +1032,20 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       const std::uint64_t end_byte = start_byte + csf.step_out;
 
       for (std::uint64_t t = 0; t < band_tiles; ++t) {
-        const auto* tb = reinterpret_cast<const std::uint8_t*>(in_buf.data() + t * tile_bytes);
+        const auto* tb = reinterpret_cast<const std::uint8_t*>(in_buf.data() + (t * tile_bytes));
         const std::uint8_t* bases = tb;
         for (std::uint64_t r_in = 0; r_in < 16; ++r_in) {
-          const auto r_band = t * 16 + r_in;
-          auto* out_row = reinterpret_cast<std::uint8_t*>(rows_buf.data()) + r_band * csf.cols;
+          const auto r_band = (t * 16) + r_in;
+          auto* out_row = reinterpret_cast<std::uint8_t*>(rows_buf.data()) + (r_band * csf.cols);
           if (csf.codec == CsfCodec::kNvfp4Csf) {
-            const auto* nib_data = tb + 16 + r_in * (csf.cols / 2);
+            const auto* nib_data = tb + 16 + (r_in * (csf.cols / 2));
             for (std::uint64_t c = 0; c < csf.cols; ++c) {
               const auto b = nib_data[c >> 1];
               const auto nib = (c & 1) == 0 ? (b & 0x0f) : (b >> 4);
               out_row[c] = static_cast<std::uint8_t>((bases[r_in] + nib) & 0xff);
             }
           } else {
-            const auto* bit_data = tb + 16 + r_in * (csf.cols / 8);
+            const auto* bit_data = tb + 16 + (r_in * (csf.cols / 8));
             for (std::uint64_t c = 0; c < csf.cols; ++c) {
               const auto b = bit_data[c >> 3];
               const auto bit = (b >> (c & 7)) & 1;
@@ -1040,8 +1057,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
 
       if (csf.exceptions) {
         const auto& excs = *csf.exceptions;
-        auto it = std::lower_bound(
-            excs.begin(), excs.end(), start_byte,
+        auto it = std::ranges::lower_bound(
+            excs, start_byte,
             [](std::uint32_t exc, std::uint64_t val) { return (exc & 0x00ffffffu) < val; });
         for (; it != excs.end(); ++it) {
           const std::uint32_t idx = (*it) & 0x00ffffffu;
@@ -1067,7 +1084,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r) {
           for (std::uint64_t b = 0; b < csf.cols; ++b) {
             atoms_buf[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, csf.cols))] =
-                rows_buf[static_cast<std::size_t>(r * csf.cols + b)];
+                rows_buf[static_cast<std::size_t>((r * csf.cols) + b)];
           }
         }
         if (auto ok = emit(start_byte, atoms_buf); !ok) return ok;
@@ -1079,7 +1096,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       csf.buffered_in = 0;
     }
 
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (kvb_) {
@@ -1088,13 +1105,16 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     const std::uint64_t per_head = g.nope + g.v;
     const std::uint64_t k_block = g.nope * row_bytes_;
     while (!input.empty()) {
-      const auto row = received_ / row_bytes_, at = received_ % row_bytes_;
-      const auto head = row / per_head, in_head = row % per_head;
+      const auto row = received_ / row_bytes_;
+      const auto at = received_ % row_bytes_;
+      const auto head = row / per_head;
+      const auto in_head = row % per_head;
       const auto count =
           static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), row_bytes_ - at));
       const bool is_k = in_head < g.nope;
       if (g.values && !is_k) {
-        if (auto ok = emit(((head * g.v) + in_head - g.nope) * row_bytes_ + at, input.first(count));
+        if (auto ok =
+                emit((((head * g.v) + in_head - g.nope) * row_bytes_) + at, input.first(count));
             !ok)
           return ok;
         acknowledged_ += count;
@@ -1107,7 +1127,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           const std::uint64_t e = g.element_bytes;
           for (std::uint64_t n = 0; n < g.nope; ++n)
             for (std::uint64_t l = 0; l < g.lora; ++l)
-              std::memcpy(out + ((l * g.nope) + n) * e, in + ((n * g.lora) + l) * e, e);
+              std::memcpy(out + (((l * g.nope) + n) * e), in + (((n * g.lora) + l) * e), e);
           if (auto ok = emit(head * k_block, std::span<const std::byte>(out, k_block)); !ok)
             return ok;
           acknowledged_ += k_block;
@@ -1116,13 +1136,14 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       received_ += count;
       input = input.subspan(count);
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (stride_ != 0) {
     // Each row's received bytes at its lane of its output row.
     while (!input.empty()) {
-      const auto row = received_ / row_bytes_, at = received_ % row_bytes_;
+      const auto row = received_ / row_bytes_;
+      const auto at = received_ % row_bytes_;
       const auto count =
           static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), row_bytes_ - at));
       if (auto ok = emit((row * stride_) + lane_ + at, input.first(count)); !ok) return ok;
@@ -1130,7 +1151,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       acknowledged_ += count;
       input = input.subspan(count);
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (transpose_ != 0) {
@@ -1151,7 +1172,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       if (carried_ < elem_size) break;
       carried_ = 0;
       const std::uint64_t element = (received_ / elem_size) - 1;
-      const std::uint64_t r = element / t.cols, c = element % t.cols;
+      const std::uint64_t r = element / t.cols;
+      const std::uint64_t c = element % t.cols;
       const std::uint64_t at = (c * t.rows) + (t.reversed ? t.rows - 1 - r : r);
       if (auto ok = FoldScalar(ScalarFold::kIdentity, source_encoding_,
                                std::span<const std::byte>(carry_).first(elem_size),
@@ -1166,7 +1188,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         return ok;
       acknowledged_ = output_bytes_;
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (permutation_ && fold_) {
@@ -1202,7 +1224,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       if (auto ok = emit(0, output); !ok) return ok;
       acknowledged_ = output_bytes_;
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (atom_blocks_ != 0 && permutation_) {
@@ -1229,12 +1251,12 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r)
           for (std::uint64_t b = 0; b < atom_blocks_; ++b)
             atoms[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, atom_blocks_))] =
-                rows[static_cast<std::size_t>(r * atom_blocks_ + b)];
+                rows[static_cast<std::size_t>((r * atom_blocks_) + b)];
         if (auto ok = emit(acknowledged_, atoms); !ok) return ok;
         acknowledged_ += band;
       }
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (atom_blocks_ != 0) {
@@ -1257,7 +1279,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       if (auto ok = emit(acknowledged_, atoms); !ok) return ok;
       acknowledged_ += band;
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (repeat_ != 0) {
@@ -1276,7 +1298,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       acknowledged_ += copies.size();
       carried_ = 0;
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   if (trim_zero_tail_) {
@@ -1297,7 +1319,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         input = {};
       }
     }
-    complete = true;
+    guard.Complete();
     return {};
   }
   while (!input.empty()) {
@@ -1359,7 +1381,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     acknowledged_ += output.size();
     input = input.subspan(count);
   }
-  complete = true;
+  guard.Complete();
   return {};
 }
 std::expected<void, Error> PartRouteExecution::Finish() const {

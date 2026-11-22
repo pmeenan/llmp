@@ -16,6 +16,7 @@ struct SamplingDefaultsCost {
   std::uint64_t metadata_bytes = 0, work_units = 0;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ModelCardSampling {
   std::optional<double> temperature{};
   std::optional<double> top_p{};
@@ -24,6 +25,7 @@ struct ModelCardSampling {
   std::optional<bool> do_sample{};
   constexpr bool empty() const { return !temperature && !top_p && !top_k && !min_p && !do_sample; }
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // Deterministic, non-regex, locale-independent parser for sampling defaults
 // in a checkpoint's README.md (YAML frontmatter, bullet lists, Markdown

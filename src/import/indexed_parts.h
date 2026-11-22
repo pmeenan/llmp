@@ -30,6 +30,7 @@ struct NormalizedPartBinding {
 };
 
 // A newly owned transform; publication records it only after all authenticated routes finish.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PlannedPartFold {
   std::string fold{};
   std::vector<std::uint32_t> outputs{};
@@ -143,6 +144,7 @@ struct IndexedMember {
   std::uint64_t destination = 0;
   PartRoutePlan route;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // An owned, complete source-to-part assembly. Source tensor metadata remains
 // byte-for-byte intact. All routes are encoding-preserving and allocation-free
@@ -155,6 +157,7 @@ class IndexedPartPlan {
   IndexedPartPlan& operator=(const IndexedPartPlan&) = delete;
   IndexedPartPlan(IndexedPartPlan&&) noexcept = default;
   IndexedPartPlan& operator=(IndexedPartPlan&&) noexcept = default;
+  ~IndexedPartPlan() = default;
   // Allocation-free preflight. Bounds this planner's simultaneous allocations,
   // including sort metadata and string allocations. Caller separately funds
   // the already-built Checkpoint and borrowed declarations through Make; they
@@ -182,12 +185,12 @@ class IndexedPartPlan {
 
  private:
   IndexedPartPlan() = default;
-  Checkpoint source_{};
-  std::vector<IndexedOutput> outputs_{};
-  std::vector<IndexedMember> members_{};
-  std::vector<SourceDisposition> dispositions_{};
-  std::vector<std::uint32_t> names_{}, physical_order_{};
-  IndexedPartCost cost_{};
+  Checkpoint source_;
+  std::vector<IndexedOutput> outputs_;
+  std::vector<IndexedMember> members_;
+  std::vector<SourceDisposition> dispositions_;
+  std::vector<std::uint32_t> names_, physical_order_;
+  IndexedPartCost cost_;
 };
 }  // namespace llmp::import
 #endif  // LLMP_IMPORT_INDEXED_PARTS_H_

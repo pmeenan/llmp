@@ -47,6 +47,7 @@ enum class ExpertProjection : std::uint8_t { kGate, kUp, kDown, kOther, kGateUp 
 // One routed-expert table among a normalization's outputs: a kMatrices
 // assembly of every part (a matrix a source), its role, and the names its
 // relaid-out form takes.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ExpertTable {
   std::uint32_t output = 0;
   ExpertProjection projection = ExpertProjection::kOther;
@@ -56,6 +57,7 @@ struct ExpertTable {
   // the encoding has them.
   std::string name{}, stacked{}, scales{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // An output's routed-expert table, if the selected mapping (or its
 // companion: a drafter's target) names it with a tensor rule whose role the
