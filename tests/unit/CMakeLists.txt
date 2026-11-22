@@ -1749,6 +1749,17 @@ if(LLMP_CUDA)
                                                        llmp_cuda_device_memory)
   llmp_gpu_gtest(relative_bias_gpu_test)
 
+  # Fused biased attention (llmp.attn.biased, INK-6): FA2 MMA prefill,
+  # split-KV 128-dim decode, and generic warp fallback against the reference
+  # executor's explicit-scores decomposition.
+  add_executable(biased_attn_gpu_test biased_attn_gpu_test.cc)
+  target_include_directories(biased_attn_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(biased_attn_gpu_test PRIVATE llmp_components llmp_planner
+                                                     llmp_reference_kernels llmp_ggml_kernels
+                                                     llmp_cuda_device_memory)
+  llmp_gpu_gtest(biased_attn_gpu_test)
+
   # Inkling 2's components on real weights against the INK-3 goldens (the
   # PR #51050 module classes' FP32 truth and BF16 spread).
   add_executable(inkling_golden_gpu_test inkling_golden_gpu_test.cc)

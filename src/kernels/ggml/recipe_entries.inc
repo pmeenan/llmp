@@ -1217,6 +1217,12 @@ LLMP_GGML_RECIPE(kBlockMixName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
                  1, ([](ConstNodes n) { return CheckBlockMix(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBlockMix(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kBiasedAttention),
+                 "fused biased segment attention (relative bias + row sinks): FA2 MMA prefill "
+                 "and warp/split-KV online-softmax decode without explicit score materialization",
+                 1, ([](ConstNodes n) { return CheckBiasedAttn(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunBiasedAttn(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.selected_mask", llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "duplicate-safe shared bitset and one writer per output half", 1,
                  ([](ConstNodes n) { return CheckSelectedMask(n[0]); }),

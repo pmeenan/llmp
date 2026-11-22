@@ -188,14 +188,17 @@ constexpr int MaskSmemBytes() {
              : 0;
 }
 
-template <typename KT>
+template <typename KT, bool kBiased = false>
 constexpr int SmemBytes() {
-  return KT::kSmemSize + MaskSmemBytes<KT>();
+  return KT::kSmemSize + MaskSmemBytes<KT>() +
+         (kBiased ? (KT::kBlockM + KT::kBlockN) * static_cast<int>(sizeof(int)) : 0);
 }
 
 // kMasked false: a node without a mask (every cell visible), its instance
 // free of the mask paths' code and live values.
-template <typename KT, bool kMasked>
+// kBiased true: applies optional per-distance relative-position bias
+// (rel_table, q_pos, cell_pos) and optional per-row sinks (row_sinks).
+template <typename KT, bool kMasked, bool kBiased = false>
 __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     Forward(const __grid_constant__ Args p) {
   using Element = typename KT::Element;
@@ -322,6 +325,17 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   const half* mask =
       static_cast<const half*>(p.mask) + (p.mask != nullptr ? image * p.mask_image : 0);
   half* s_mask = reinterpret_cast<half*>(smem_ + KT::kSmemSize);
+  [[maybe_unused]] int* s_qpos =
+      reinterpret_cast<int*>(smem_ + KT::kSmemSize + MaskSmemBytes<KT>());
+  [[maybe_unused]] int* s_cpos = s_qpos + kBlockM;
+  if constexpr (kBiased) {
+    if (p.rel_table != nullptr) {
+      for (int i = tidx; i < kBlockM; i += kNThreads) {
+        const int row = row0 + i;
+        s_qpos[i] = row < p.rows ? p.q_pos[static_cast<std::int64_t>(row) * p.q_pos_stride] : -1;
+      }
+    }
+  }
   const auto stage_mask = [&](int tile_n) {
     if constexpr (kMaskSmem) {
       if (klass(tile_n) != kMixed) return;
@@ -392,6 +406,14 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     constexpr bool kEdge = decltype(edge)::value;
     Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
     clear(acc_s);
+    if constexpr (kBiased) {
+      if (p.rel_table != nullptr) {
+        const int col0 = n * kBlockN;
+        for (int i = tidx; i < kBlockN; i += kNThreads) {
+          s_cpos[i] = p.cell_pos[static_cast<std::int64_t>(col0 + i) * p.cell_pos_stride];
+        }
+      }
+    }
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
     FLASH_NAMESPACE::copy</*Is_even_MN=*/true, /*Is_even_K=*/true>(
@@ -457,6 +479,45 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
         acc_s(i + 1) += m.y * inv_scale;
       }
     }
+    if constexpr (kBiased) {
+      if (p.rel_table != nullptr) {
+        Tensor scores =
+            make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
+        const int lane_id = tidx & 31;
+        const int row_idx_offset = (tidx / 32) * 16 + lane_id / 4;
+        const int col_idx_offset = (lane_id % 4) * 2;
+        constexpr int warp_row_stride = KT::kNWarps * 16;
+#pragma unroll
+        for (int m_rep = 0; m_rep < size<0, 1>(scores); ++m_rep) {
+#pragma unroll
+          for (int ii = 0; ii < size<0, 0>(scores); ++ii) {
+            const int r = row_idx_offset + m_rep * warp_row_stride + ii * 8;
+            const int row = row0 + r;
+            if (row < p.rows) {
+              const int qp = s_qpos[r];
+              const float* rel_base = p.rel_table + static_cast<std::int64_t>(bidh) * p.rel_head +
+                                      static_cast<std::int64_t>(row) * p.rel_row;
+#pragma unroll
+              for (int nj = 0; nj < size<1, 1>(scores); ++nj) {
+#pragma unroll
+                for (int jj = 0; jj < size<1, 0>(scores); ++jj) {
+                  float& sc = scores(make_coord(ii, m_rep), make_coord(jj, nj));
+                  if (sc > -INFINITY) {
+                    const int c = col_idx_offset + nj * 8 + jj;
+                    const int cp = s_cpos[c];
+                    const std::int64_t dist =
+                        static_cast<std::int64_t>(qp) - static_cast<std::int64_t>(cp);
+                    if (cp >= 0 && dist >= 0 && dist < p.rel_extent) {
+                      sc += rel_base[dist * p.rel_dist] * inv_scale;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
 
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
@@ -477,8 +538,8 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
       }
       first = false;
     } else {
-      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/false>(acc_s, acc_o,
-                                                                                  scale_log2);
+      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/kBiased>(acc_s, acc_o,
+                                                                                    scale_log2);
     }
 
     Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
@@ -498,13 +559,29 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   FLASH_NAMESPACE::quad_allreduce_(softmax.row_sum, softmax.row_sum, sum_op);
   Tensor acc_o_rowcol =
       make_tensor(acc_o.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_o.layout()));
-  const float sink = p.sinks != nullptr ? p.sinks[bidh] * inv_scale : -INFINITY;
+  const float head_sink = p.sinks != nullptr ? p.sinks[bidh] * inv_scale : -INFINITY;
+  const int lane_id = tidx & 31;
+  const int row_idx_offset = (tidx / 32) * 16 + lane_id / 4;
+  constexpr int warp_row_stride = KT::kNWarps * 16;
 #pragma unroll
   for (int mi = 0; mi < size<0>(acc_o_rowcol); ++mi) {
     const float max = softmax.row_max(mi);
     float sum = softmax.row_sum(mi);
     float factor = 1.0f;
-    if (p.sinks != nullptr) {
+    float sink = head_sink;
+    bool has_sink = p.sinks != nullptr;
+    if constexpr (kBiased) {
+      if (p.row_sinks != nullptr) {
+        const int r = row_idx_offset + (mi / 2) * warp_row_stride + (mi % 2) * 8;
+        const int row = row0 + r;
+        has_sink = row < p.rows;
+        sink = has_sink ? p.row_sinks[static_cast<std::int64_t>(bidh) * p.row_sinks_head +
+                                      static_cast<std::int64_t>(row) * p.row_sinks_row] *
+                              inv_scale
+                        : -INFINITY;
+      }
+    }
+    if (has_sink) {
       const float joined = max == -INFINITY ? sink : fmaxf(max, sink);
       factor = max == -INFINITY ? 0.0f : exp2f((max - joined) * scale_log2);
       sum = sum * factor + exp2f((sink - joined) * scale_log2);
@@ -553,18 +630,18 @@ llmp::kernels::ggml::fa2::Tile TileOf() {
           .shared_bytes = static_cast<std::size_t>(SmemBytes<KT>())};
 }
 
-template <typename KT>
+template <typename KT, bool kBiased = false>
 bool Raise() {
-  if (cudaFuncSetAttribute(Forward<KT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           SmemBytes<KT>()) == cudaSuccess &&
-      cudaFuncSetAttribute(Forward<KT, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           SmemBytes<KT>()) == cudaSuccess)
+  if (cudaFuncSetAttribute(Forward<KT, true, kBiased>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           SmemBytes<KT, kBiased>()) == cudaSuccess &&
+      cudaFuncSetAttribute(Forward<KT, false, kBiased>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           SmemBytes<KT, kBiased>()) == cudaSuccess)
     return true;
   (void)cudaGetLastError();
   return false;
 }
 
-template <typename KT>
+template <typename KT, bool kBiased = false>
 void Queue(const Args& args, cudaStream_t stream) {
   const int m_blocks = (args.rows + KT::kBlockM - 1) / KT::kBlockM;
   if (args.classes != nullptr && !args.classes_ready) {
@@ -577,9 +654,9 @@ void Queue(const Args& args, cudaStream_t stream) {
   const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
                   static_cast<unsigned>(args.images));
   if (args.classes != nullptr) {
-    Forward<KT, true><<<grid, KT::kNThreads, SmemBytes<KT>(), stream>>>(args);
+    Forward<KT, true, kBiased><<<grid, KT::kNThreads, SmemBytes<KT, kBiased>(), stream>>>(args);
   } else {
-    Forward<KT, false><<<grid, KT::kNThreads, SmemBytes<KT>(), stream>>>(args);
+    Forward<KT, false, kBiased><<<grid, KT::kNThreads, SmemBytes<KT, kBiased>(), stream>>>(args);
   }
 }
 
@@ -649,7 +726,19 @@ bool Prepare(int d, int cc) {
   ok = true;  // both of D256's tiles (the others dispatch one tile twice)
   for (const bool wide : {false, true}) {
     bool raised = false;
-    llmp_fa2::Dispatch(d, cc, wide, [&]<typename KT>() { raised = llmp_fa2::Raise<KT>(); });
+    llmp_fa2::Dispatch(d, cc, wide, [&]<typename KT>() { raised = llmp_fa2::Raise<KT, false>(); });
+    ok = ok && raised;
+  }
+  return ok;
+}
+
+bool PrepareBiased(int d, int cc) {
+  bool ok = false;
+  if (cc < 80) return false;
+  ok = true;
+  for (const bool wide : {false, true}) {
+    bool raised = false;
+    llmp_fa2::Dispatch(d, cc, wide, [&]<typename KT>() { raised = llmp_fa2::Raise<KT, true>(); });
     ok = ok && raised;
   }
   return ok;
@@ -659,7 +748,14 @@ bool Launch(const Args& args, int d, int cc, int sms, cudaStream_t stream) {
   if (cc < 80) return false;
   return llmp_fa2::Dispatch(d, cc,
                             llmp_fa2::Wide(d, sms, args.rows, args.heads, args.mask != nullptr),
-                            [&]<typename KT>() { llmp_fa2::Queue<KT>(args, stream); });
+                            [&]<typename KT>() { llmp_fa2::Queue<KT, false>(args, stream); });
+}
+
+bool LaunchBiased(const Args& args, int d, int cc, int sms, cudaStream_t stream) {
+  if (cc < 80) return false;
+  return llmp_fa2::Dispatch(d, cc,
+                            llmp_fa2::Wide(d, sms, args.rows, args.heads, args.mask != nullptr),
+                            [&]<typename KT>() { llmp_fa2::Queue<KT, true>(args, stream); });
 }
 
 }  // namespace llmp::kernels::ggml::fa2

@@ -131,7 +131,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE norm_fused.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
   # XM2's FA2-class prefill attention: the glue here, its kernels (a port of
   # FlashAttention-2's forward, CuTe from CUTLASS) a unit of their own.
-  target_sources(llmp_ggml_objects PRIVATE fa2_prefill.cu)
+  target_sources(llmp_ggml_objects PRIVATE fa2_prefill.cu biased_attn.cu)
   # Block-quantized KV caches (kv_quant.h): the quantized vector attention
   # and the quantizing cache stores.
   target_sources(llmp_ggml_objects PRIVATE fattn_vec_quant.cu kv_quant_store.cu kv_quant_rope.cu)
@@ -246,7 +246,7 @@ if(LLMP_CUDA)
                    ops_ext.h
                    tensors.cc tensors.h validate.cc validate.h validate_ext.cc validate_ext.h
                    validate_util.h shared_q8.h
-                   fa2_prefill.h fa2_prefill.cu fa2_prefill_kernels.cu fa2_kernel_traits.h fa2_utils.h
+                   fa2_prefill.h fa2_prefill.cu fa2_prefill_kernels.cu biased_attn.cu fa2_kernel_traits.h fa2_utils.h
                    fa2_softmax.h fa2_mask.h fa2_namespace_config.h fa2_source.json fa2_source.json.license)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")

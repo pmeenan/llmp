@@ -896,14 +896,113 @@ Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
   }
   const TensorId u = b.RmsNorm(entries, p.eps);
   const TensorId flat = b.Reshape(u, S(w, n * rows));
-  const TensorId qf =
-      qd.format.encoding == format::Encoding::kF32 ? queries : b.Convert(queries, format::Encoding::kF32);
+  const TensorId qf = qd.format.encoding == format::Encoding::kF32
+                          ? queries
+                          : b.Convert(queries, format::Encoding::kF32);
   const TensorId scores =
       q == 1 ? b.Reshape(b.MatMul(flat, qf), S(n, 1, rows))
              : b.Cont(b.Permute(b.Reshape(b.MatMul(queries, flat), S(q, n, rows)), {1, 0, 2, 3}));
   const TensorId probs =
       b.SoftMax(scores, {}, {}, SoftMaxParams{.scale = 1.0f / std::sqrt(static_cast<float>(w))});
   return One(b.MatMul(b.Cont(b.Transpose(u)), probs));
+}
+
+Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
+  if (!d.need(4, 8)) {
+    return {};
+  }
+  const auto p = Get<BiasedAttnParams>(params);
+  Builder& b = d.b();
+  const TensorId queries = d.s(0);
+  const TensorId keys = d.s(1);
+  const TensorId values = d.s(2);
+  const TensorId mask = d.s(3);
+  const TensorId rel_table = d.s(4);
+  const TensorId q_pos = d.s(5);
+  const TensorId cell_pos = d.s(6);
+  const TensorId row_sinks = d.s(7);
+
+  const bool has_rel = rel_table.valid();
+  if (!d.check(q_pos.valid() == has_rel && cell_pos.valid() == has_rel, GraphError::kArity,
+               "biased_attention requires rel_table, q_pos and cell_pos together")) {
+    return {};
+  }
+  const bool has_sinks = row_sinks.valid();
+  if (!d.check(has_rel || has_sinks, GraphError::kArity,
+               "biased_attention requires relative bias or row_sinks")) {
+    return {};
+  }
+
+  const TensorDesc& qd = d.t(queries);
+  const TensorDesc& kd = d.t(keys);
+  const TensorDesc& vd = d.t(values);
+  const TensorDesc& md = d.t(mask);
+  const std::uint64_t dim = qd.ne(0), rows = qd.ne(1), heads = qd.ne(2);
+  const std::uint64_t cells = kd.ne(1), kv_heads = kd.ne(2), vdim = vd.ne(0);
+  if (!d.check(
+          qd.format.encoding == format::Encoding::kF32 && qd.ne(3) == 1 && dim > 0 && rows > 0 &&
+              heads > 0 && kd.ne(0) == dim && cells > 0 && kv_heads > 0 && kd.ne(3) == 1 &&
+              heads % kv_heads == 0 && vdim > 0 && vd.ne(1) == cells && vd.ne(2) == kv_heads &&
+              vd.ne(3) == 1 &&
+              (md.format.encoding == format::Encoding::kF16 ||
+               md.format.encoding == format::Encoding::kF32) &&
+              md.ne(0) == cells && md.ne(1) >= rows && md.ne(2) == 1 && md.ne(3) == 1,
+          GraphError::kShape,
+          "biased_attention expects q [D, R, H], k [D, C, Hk], v [Dv, C, Hk], mask [C, >= R]")) {
+    return {};
+  }
+  if (has_rel) {
+    const TensorDesc& td = d.t(rel_table);
+    const TensorDesc& qpd = d.t(q_pos);
+    const TensorDesc& cpd = d.t(cell_pos);
+    if (!d.check(td.format.encoding == format::Encoding::kF32 && td.ne(0) > 0 &&
+                     td.ne(1) == heads && td.ne(2) == rows && td.ne(3) == 1 &&
+                     qpd.format.encoding == format::Encoding::kI32 && qpd.ne(0) == rows &&
+                     qpd.ne(1) == 1 && qpd.ne(2) == 1 && qpd.ne(3) == 1 &&
+                     cpd.format.encoding == format::Encoding::kI32 && cpd.ne(0) == cells &&
+                     cpd.ne(1) == 1 && cpd.ne(2) == 1 && cpd.ne(3) == 1,
+                 GraphError::kShape,
+                 "biased_attention rel inputs must be table F32 [E, H, R], q_pos I32 [R], cell_pos "
+                 "I32 [C]")) {
+      return {};
+    }
+  }
+  if (has_sinks) {
+    const TensorDesc& sd = d.t(row_sinks);
+    if (!d.check(sd.format.encoding == format::Encoding::kF32 && sd.ne(0) == heads &&
+                     sd.ne(1) == rows && sd.ne(2) == 1 && sd.ne(3) == 1,
+                 GraphError::kShape, "biased_attention row_sinks must be F32 [H, R]")) {
+      return {};
+    }
+  }
+
+  TensorId logits = b.MatMul(keys, queries, {.accumulate = Accumulate::kF32});
+  if (p.scale != 1.0f) logits = b.Scale(logits, p.scale);
+  const format::Shape mask_shape = S(cells, rows);
+  TensorId rows_mask =
+      md.ne(1) == rows
+          ? mask
+          : b.View(mask, mask_shape, Nb{md.nb[0], md.nb[1], md.nb[1] * rows, md.nb[1] * rows}, 0);
+  if (md.format.encoding != format::Encoding::kF32) {
+    rows_mask = b.Convert(rows_mask, format::Encoding::kF32);
+  }
+  const TensorId bias = has_rel ? b.RelativeBias(rel_table, q_pos, cell_pos) : TensorId{};
+  logits = b.Add(logits, bias.valid() ? b.Add(bias, rows_mask) : rows_mask);
+  TensorId probabilities{};
+  if (has_sinks) {
+    const TensorId column = b.Reshape(b.Cont(b.Transpose(row_sinks)), S(1, rows, heads));
+    const TensorId joined = b.Concat(logits, column, 0);
+    const TensorId all = b.SoftMax(joined, {}, {}, {.scale = 1.0f});
+    const TensorDesc& ad = d.t(all);
+    const format::Shape shape = S(cells, rows, heads);
+    probabilities =
+        b.Cont(b.View(all, shape, Nb{ad.nb[0], ad.nb[1], ad.nb[2], ad.nb[2] * heads}, 0));
+  } else {
+    probabilities = b.SoftMax(logits, {}, {}, {.scale = 1.0f});
+  }
+  const TensorId transposed = b.Cont(b.Transpose(values));
+  const TensorId product = b.MatMul(transposed, probabilities);
+  return One(b.Cont(b.Permute(product, {0, 2, 1, 3})));
 }
 
 Outputs DecomposeSsmScan(D& d, const ParamBytes& /*params*/) {

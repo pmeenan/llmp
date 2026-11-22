@@ -49,6 +49,16 @@ struct Args {
   // `classes` already holds this mask's classification at this tile geometry
   // (an earlier launch on the same mask wrote it): the pre-pass is skipped.
   bool classes_ready = false;
+  // Optional fused relative-position bias (rel_table F32 [E, H, R], q_pos I32 [R],
+  // cell_pos I32 [C]) and per-row sinks (row_sinks F32 [H, R]) for LaunchBiased.
+  const float* rel_table = nullptr;
+  const std::int32_t* q_pos = nullptr;
+  const std::int32_t* cell_pos = nullptr;
+  const float* row_sinks = nullptr;
+  int rel_extent = 0;
+  std::int64_t rel_dist = 0, rel_head = 0, rel_row = 0;
+  std::int64_t q_pos_stride = 0, cell_pos_stride = 0;
+  std::int64_t row_sinks_head = 0, row_sinks_row = 0;
 };
 
 // The compiled tile geometry for head size `d` on a device of compute
@@ -71,11 +81,13 @@ std::size_t TileClassBytes(const Tile& tile, int rows, int cells, int images);
 
 // Raises the kernel's dynamic shared memory limit on the current device.
 bool Prepare(int d, int cc);
+bool PrepareBiased(int d, int cc);
 
 // Queues the classification (with a mask) and the attention on `stream`, at
 // TileFor(d, cc, sms, args.rows, args.heads, args.mask != nullptr). Returns false (queueing
 // nothing) for a head size or device with no tile.
 bool Launch(const Args& args, int d, int cc, int sms, cudaStream_t stream);
+bool LaunchBiased(const Args& args, int d, int cc, int sms, cudaStream_t stream);
 
 }  // namespace llmp::kernels::ggml::fa2
 

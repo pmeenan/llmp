@@ -2348,9 +2348,9 @@ std::expected<void, KernelFailure> Lowering::MakeRoute(NodeId id, const ir::Node
       const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
       auto* selected_op = made_.at(n.src[biased ? 1 : 2].v);
       if (!selected_op) return Refused("selected-ID route operands were not made");
-      route =
-          biased ? RouteBiasedTopK(c_, logits, selected_op, p.used, p.normalize, p.scale)
-                 : RouteSelectedIds(c_, logits, selected_op, p.used, p.normalize, 0x1p-14F, p.scale);
+      route = biased ? RouteBiasedTopK(c_, logits, selected_op, p.used, p.normalize, p.scale)
+                     : RouteSelectedIds(c_, logits, selected_op, p.used, p.normalize, 0x1p-14F,
+                                        p.scale);
     }
     const auto rows = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(1));
     auto* ids = TypedView(c_, route, GGML_TYPE_I32, p.used, rows, 0);
@@ -4634,6 +4634,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kLstmName;
     case FusedKind::kBlockMix:
       return Selected(id) == kBlockMixName;
+    case FusedKind::kBiasedAttention:
+      return Selected(id) == kBiasedAttnName;
     case FusedKind::kRmsNormMulRope:
       return Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName ||
              Selected(id) == kDsv4QHeadName;
@@ -5912,6 +5914,18 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kBiasedAttention: {
+      const auto p = n.Params<ir::BiasedAttnParams>();
+      auto opt = [&](std::size_t i) -> ggml_tensor* {
+        return i < n.nsrc && n.src[i].valid() ? src(i) : nullptr;
+      };
+      ggml_tensor* t =
+          BiasedAttn(c_, src(0), src(1), src(2), src(3), opt(4), opt(5), opt(6), opt(7), p.scale);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "biased attention"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kSpatialChannelNorm: {
       const auto p = n.Params<ir::SpatialNormParams>();
       ggml_tensor* t = SpatialChannelNorm(c_, src(0), src(1), p.eps, p.scale, p.silu);
@@ -6548,6 +6562,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kBlockMix:
             valid = CheckBlockMix(node);
             break;
+          case LlmpOp::kBiasedAttn:
+            valid = CheckBiasedAttn(node);
+            break;
           case LlmpOp::kDsv4LidTopK:
             valid = CheckDsv4LidTopK(node);
             break;
@@ -6637,7 +6654,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
           n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kLstm) ||
-          n.key == ir::Fused(FusedKind::kBlockMix))
+          n.key == ir::Fused(FusedKind::kBlockMix) ||
+          n.key == ir::Fused(FusedKind::kBiasedAttention))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))
         return planned_implementation(graph, n) == kHcCombineName;

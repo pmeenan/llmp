@@ -1534,20 +1534,23 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       const ir::TensorDesc td = Desc(b, t);
       if (td.ne(axis) == part.rows) return t;
       const auto& nb = td.nb;
-      return b.Cont(b.View(t, shape, ViewStrides(nb[0], nb[1], nb[2], shape),
-                           std::uint64_t{part.first_row} * nb[axis]));
+      const ir::TensorId view = b.View(t, shape, ViewStrides(nb[0], nb[1], nb[2], shape),
+                                       std::uint64_t{part.first_row} * nb[axis]);
+      return ir::IsContiguous(Desc(b, view)) ? view : b.Cont(view);
     };
-    ir::TensorId bias{};
+    ir::TensorId table{};
+    ir::TensorId q_pos{};
+    ir::TensorId cell_pos{};
     if (rel_table.valid()) {
-      const ir::TensorId table = part_of(rel_table, Shape({d.rel_extent, d.heads, part.rows}), 2);
-      const ir::TensorId q_pos = part_of(f.step.Positions(), Shape({part.rows}), 0);
-      bias = b.RelativeBias(table, q_pos, f.step.CellPositionValues(s, cells, sub_first, sub_rows));
+      table = part_of(rel_table, Shape({d.rel_extent, d.heads, part.rows}), 2);
+      q_pos = part_of(f.step.Positions(), Shape({part.rows}), 0);
+      cell_pos = f.step.CellPositionValues(s, cells, sub_first, sub_rows);
     }
     const ir::TensorId part_sinks = row_sink_logits.valid()
                                         ? part_of(row_sink_logits, Shape({d.heads, part.rows}), 1)
                                         : ir::TensorId{};
-    return EmitBiasedSegmentAttention(b, queries, keys, values, mask, bias, part_sinks, scale, d.vd,
-                                      d.heads, part.rows);
+    return EmitBiasedSegmentAttention(b, queries, keys, values, mask, table, q_pos, cell_pos,
+                                      part_sinks, scale, d.vd, d.heads, part.rows);
   };
   const bool biased_scores = rel_table.valid() || row_sink_logits.valid();
   std::vector<ir::TensorId> outputs;

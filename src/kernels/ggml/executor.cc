@@ -231,6 +231,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {kAttentionF32, &First<&PlanAttentionF32>},
     {kFlashAttnMmaGqa2Name, &Attention<&PlanFlashAttnMmaGqa2>},
     {kFlashAttnFa2Name, &First<&PlanFlashAttnFa2>},
+    {kBiasedAttnName, &First<&PlanBiasedAttn>},
     {kFlashAttnMmaName,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto attention = PlanFlashAttnMma(launch, step.nodes.front(), false);
@@ -310,6 +311,7 @@ using ScopedKeyOf = std::optional<ScopedKey> (*)(const LaunchContext&, const ggm
 // The implementations that derive a step-scoped buffer, and their keys.
 ScopedKeyOf ScopedKeyFor(std::string_view implementation) {
   if (implementation == kFlashAttnFa2Name) return &FlashAttnFa2Scoped;
+  if (implementation == kBiasedAttnName) return &BiasedAttnScoped;
   return nullptr;
 }
 

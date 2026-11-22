@@ -151,6 +151,7 @@ constinit std::array kTagPrefixOverwrite = std::to_array("llmp.prefix_overwrite"
 constinit std::array kTagRelativeBias = std::to_array("llmp.relative_bias");
 constinit std::array kTagSwiGluSoftcap = std::to_array("llmp.glu.softcap");
 constinit std::array kTagBlockMix = std::to_array("llmp.block.mix");
+constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
@@ -303,6 +304,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagRelativeBias.data(), LlmpOp::kRelativeBias},
       {kTagSwiGluSoftcap.data(), LlmpOp::kSwiGluSoftcap},
       {kTagBlockMix.data(), LlmpOp::kBlockMix},
+      {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
@@ -3880,12 +3882,10 @@ ggml_tensor* RouteBiasedTopK(ggml_context* context, ggml_tensor* logits, ggml_te
 
 ggml_tensor* RouteSigmoidTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
                               std::int64_t used, bool norm, float scale) {
-  auto* node =
-      bias != nullptr
-          ? Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1}, {logits, bias},
-                   kTagDsv4Route.data())
-          : Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1}, {logits},
-                   kTagDsv4Route.data());
+  auto* node = bias != nullptr ? Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1},
+                                        {logits, bias}, kTagDsv4Route.data())
+                               : Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1},
+                                        {logits}, kTagDsv4Route.data());
   WithInts(node, {used, norm ? 1 : 0, 0, 0, 3});
   WithFloat(node, 2, 0x1p-14F);
   return WithFloat(node, 3, scale);
@@ -4790,6 +4790,104 @@ std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node) {
     return Rejected("packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]");
   if (!Disjoint(node, entries, false) || !Disjoint(node, queries, false))
     return Rejected("block mix output overlaps an operand");
+  return {};
+}
+
+ggml_tensor* BiasedAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                        ggml_tensor* mask, ggml_tensor* rel_table, ggml_tensor* q_pos,
+                        ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale) {
+  auto* node =
+      CustomPresent(context, GGML_TYPE_F32, {v->ne[0], q->ne[2], q->ne[1], 1},
+                    {q, k, v, mask, rel_table, q_pos, cell_pos, row_sinks}, kTagBiasedAttn.data());
+  const int flags = (rel_table != nullptr ? 1 : 0) | (row_sinks != nullptr ? 2 : 0);
+  WithInts(node, {0, flags});
+  return WithFloat(node, 0, scale);
+}
+
+std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kBiasedAttn || !Bound(node)) {
+    return Rejected("not a bound biased attention node");
+  }
+  const float scale = LlmpOpFloat(node, 0);
+  const int flags = LlmpOpInt(node, 1);
+  if (!std::isfinite(scale) || !(scale > 0.0F) || flags < 1 || flags > 3) {
+    return Rejected("biased attention requires finite positive scale and rel or row_sinks");
+  }
+  const bool has_rel = (flags & 1) != 0;
+  const bool has_sinks = (flags & 2) != 0;
+  const int arguments = 4 + (has_rel ? 3 : 0) + (has_sinks ? 1 : 0);
+  if (auto checked = CheckCustom(node, LlmpOp::kBiasedAttn, arguments); !checked) return checked;
+
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  int idx = 4;
+  const ggml_tensor* rel_table = has_rel ? node->src[idx++] : nullptr;
+  const ggml_tensor* q_pos = has_rel ? node->src[idx++] : nullptr;
+  const ggml_tensor* cell_pos = has_rel ? node->src[idx++] : nullptr;
+  const ggml_tensor* row_sinks = has_sinks ? node->src[idx++] : nullptr;
+
+  auto check_tensor = [&](const ggml_tensor* t, std::size_t elem_sz) -> bool {
+    if (AnyEmpty({t}) || !AllSane({t}) || !AllCurrent({t}) || !Aligned(t, elem_sz)) return false;
+    for (int d = 0; d < 4; ++d) {
+      if (t->nb[d] % elem_sz != 0) return false;
+    }
+    return Disjoint(node, t, false);
+  };
+
+  if (AnyEmpty({node}) || !AllSane({node}) || !AllCurrent({node}) || !IsF32(node) ||
+      !Packed(node) || !Aligned(node, sizeof(float))) {
+    return Rejected("biased attention output must be packed F32");
+  }
+  if (!IsF32(q) || !check_tensor(q, sizeof(float))) {
+    return Rejected("biased attention Q must be element-aligned F32");
+  }
+  if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) || v->type != k->type) {
+    return Rejected("biased attention K and V must match in F16 or F32");
+  }
+  const std::size_t kv_sz = k->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  if (!check_tensor(k, kv_sz) || !check_tensor(v, kv_sz)) {
+    return Rejected("biased attention K and V must be element-aligned");
+  }
+  if (mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) {
+    return Rejected("biased attention mask must be F16 or F32");
+  }
+  const std::size_t m_sz = mask->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  if (!check_tensor(mask, m_sz)) {
+    return Rejected("biased attention mask must be element-aligned");
+  }
+
+  const std::int64_t dim = q->ne[0], rows = q->ne[1], heads = q->ne[2];
+  const std::int64_t cells = k->ne[1], kv_heads = k->ne[2], vdim = v->ne[0];
+  if (dim < 1 || dim > 512 || vdim < 1 || vdim > 512 || rows < 1 || rows > 65535 || heads < 1 ||
+      heads > 65535 || cells < 1 || cells > INT32_MAX || kv_heads < 1 || heads % kv_heads != 0 ||
+      q->ne[3] != 1 || k->ne[0] != dim || k->ne[3] != 1 || v->ne[1] != cells ||
+      v->ne[2] != kv_heads || v->ne[3] != 1 || mask->ne[0] != cells || mask->ne[1] < rows ||
+      mask->ne[2] != 1 || mask->ne[3] != 1 || !Shaped(node, vdim, heads, rows)) {
+    return Rejected("biased attention operand shapes outside contract");
+  }
+  if (has_rel) {
+    if (!IsF32(rel_table) || !check_tensor(rel_table, sizeof(float)) || rel_table->ne[0] < 1 ||
+        rel_table->ne[0] > INT32_MAX || rel_table->ne[1] != heads || rel_table->ne[2] != rows ||
+        rel_table->ne[3] != 1) {
+      return Rejected("biased attention rel_table must be F32 [1..INT32_MAX, H, R]");
+    }
+    if (q_pos->type != GGML_TYPE_I32 || !check_tensor(q_pos, sizeof(std::int32_t)) ||
+        !Shaped(q_pos, rows, 1, 1)) {
+      return Rejected("biased attention q_pos must be I32 [R]");
+    }
+    if (cell_pos->type != GGML_TYPE_I32 || !check_tensor(cell_pos, sizeof(std::int32_t)) ||
+        !Shaped(cell_pos, cells, 1, 1)) {
+      return Rejected("biased attention cell_pos must be I32 [C]");
+    }
+  }
+  if (has_sinks) {
+    if (!IsF32(row_sinks) || !check_tensor(row_sinks, sizeof(float)) ||
+        !Shaped(row_sinks, heads, rows, 1)) {
+      return Rejected("biased attention row_sinks must be F32 [H, R]");
+    }
+  }
   return {};
 }
 

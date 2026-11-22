@@ -153,6 +153,7 @@ enum class LlmpOp : std::uint8_t {
   kRelativeBias,
   kSwiGluSoftcap,
   kBlockMix,
+  kBiasedAttn,
   kSelect,
   kRoundedIndexScore,
   kSpatialChannelNorm,
@@ -230,6 +231,19 @@ std::expected<void, KernelFailure> RunSwiGluSoftcap(LaunchContext& launch, ggml_
 ggml_tensor* BlockMix(ggml_context* context, ggml_tensor* entries, ggml_tensor* queries, float eps);
 std::expected<void, KernelFailure> CheckBlockMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.attn.biased (ir kBiasedAttention): fused biased segment attention with
+// optional relative-position bias (rel_table F32 [E, H, R], q_pos I32 [R],
+// cell_pos I32 [C]) and optional per-row sinks (row_sinks F32 [H, R]) into
+// packed F32 [Dv, H, R]. Uses FA2 MMA prefill for F16 K/V/mask at R >= 32 and
+// a warp/split-KV online-softmax kernel otherwise.
+ggml_tensor* BiasedAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                        ggml_tensor* mask, ggml_tensor* rel_table, ggml_tensor* q_pos,
+                        ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale);
+std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node);
+std::expected<std::uint64_t, KernelFailure> PlanBiasedAttn(const LaunchContext& launch,
+                                                           const ggml_tensor* node);
+std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_tensor* node);
 
 // Exact standalone IR selection/mask primitives. Inputs may have arbitrary
 // whole-element strides, including repeated views. The mask launch is duplicate

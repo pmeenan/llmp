@@ -905,6 +905,13 @@ struct BlockMixParams {
   float eps = 1e-6f;
 };
 
+// fused.biased_attention's (op_traits.inc): segment attention with optional
+// relative-position bias (rel_table, q_pos, cell_pos) and optional per-row
+// sinks (row_sinks) -> F32 [Dv, H, R].
+struct BiasedAttnParams {
+  float scale = 1.0f;
+};
+
 // What a step input (a kInput leaf of Role::kInput) holds where a pass
 // reads it as more than its values: its parameters, which the graph's
 // digest includes (names it does not). kNone: nothing beyond its format.
@@ -948,7 +955,7 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
               kIsParams<InputParams> && kIsParams<Conv1dParams> &&
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
-              kIsParams<BlockMixParams>);
+              kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
@@ -967,6 +974,7 @@ static_assert(sizeof(ProductParams) == 8);
 static_assert(sizeof(AttnParams) == (4 * 4) + 4 + 4);
 static_assert(sizeof(GluParams) == 4 + 4 + 4);
 static_assert(sizeof(BlockMixParams) == 4);
+static_assert(sizeof(BiasedAttnParams) == 4);
 static_assert(sizeof(RouteParams) == 4 + (3 * 4));
 static_assert(sizeof(HcParams) == 4 + (5 * 4));
 static_assert(sizeof(PoolParams) == 4 + 4);

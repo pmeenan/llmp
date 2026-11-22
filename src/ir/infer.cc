@@ -1749,6 +1749,13 @@ Checked ValidateMoeParams(const Ctx& c) {
   return Zero(c, 16, 4);
 }
 Checked ValidateBlockMix(const Ctx& c) { return NormEps(c, c.params<BlockMixParams>().eps); }
+Checked ValidateBiasedAttention(const Ctx& c) {
+  const float scale = c.params<BiasedAttnParams>().scale;
+  if (!Finite(scale) || !(scale > 0.0f)) {
+    return Fail(GraphError::kParams, c, "biased_attention scale must be finite and positive");
+  }
+  return {};
+}
 Checked ValidateSpatialNorm(const Ctx& c) {
   LLMP_TRY(Bool(c, 8));
   return Zero(c, 9, 3);

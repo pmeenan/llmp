@@ -556,6 +556,12 @@ constexpr std::array<Rule, 3> kBlockMixRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kBiasedAttnRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32F16, .layouts = kDense},
+     {.operand = 2, .encodings = kF32F16, .layouts = kDense},
+     {.operand = 3, .encodings = kF32F16, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 
 constexpr std::array<Rule, 3> kDsv4QHeadRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -1680,8 +1686,7 @@ bool AcceptsOrderedReduce(const ex::CapabilityQuery& q) {
     return false;
   std::uint64_t bytes = 4;
   if (__builtin_mul_overflow(bytes, width, &bytes) ||
-      __builtin_mul_overflow(bytes, slots, &bytes) ||
-      __builtin_mul_overflow(bytes, rows, &bytes) ||
+      __builtin_mul_overflow(bytes, slots, &bytes) || __builtin_mul_overflow(bytes, rows, &bytes) ||
       bytes > static_cast<std::uint64_t>(INT64_MAX))
     return false;
   return (!x->memory || PackedOf(x, 4)) && (!w->memory || PackedOf(w, 4)) &&
@@ -1701,8 +1706,72 @@ bool AcceptsBlockMix(const ex::CapabilityQuery& q) {
       qn > 4 || rows == 0 || rows > 65535 || entries->ne[3] != 1 ||
       queries->ne != Ne{w, qn, 1, 1} || out->ne != Ne{w, qn, rows, 1})
     return false;
-  return (!entries->memory || PackedOf(entries, 4)) &&
-         (!queries->memory || PackedOf(queries, 4)) && (!out->memory || PackedOf(out, 4));
+  return (!entries->memory || PackedOf(entries, 4)) && (!queries->memory || PackedOf(queries, 4)) &&
+         (!out->memory || PackedOf(out, 4));
+}
+
+bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::BiasedAttnParams>(q);
+  const auto* queries = Operand(q, 0);
+  const auto* keys = Operand(q, 1);
+  const auto* values = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  const auto* rel_table = Operand(q, 4);
+  const auto* q_pos = Operand(q, 5);
+  const auto* cell_pos = Operand(q, 6);
+  const auto* row_sinks = Operand(q, 7);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !std::isfinite(p->scale) || !(p->scale > 0.0F) || !queries || !keys ||
+      !values || !mask || !out) {
+    return false;
+  }
+  const bool has_rel = rel_table != nullptr;
+  if ((q_pos != nullptr) != has_rel || (cell_pos != nullptr) != has_rel) return false;
+  const bool has_sinks = row_sinks != nullptr;
+  if (!has_rel && !has_sinks) return false;
+  if (keys->encoding != values->encoding) return false;
+  const std::uint64_t dim = queries->ne[0], rows = queries->ne[1], heads = queries->ne[2];
+  const std::uint64_t cells = keys->ne[1], kv_heads = keys->ne[2], vdim = values->ne[0];
+  using Ne = std::array<std::uint64_t, 4>;
+  if (dim == 0 || dim > 512 || vdim == 0 || vdim > 512 || rows == 0 || rows > 65535 || heads == 0 ||
+      heads > 65535 || cells == 0 || cells > static_cast<std::uint64_t>(INT32_MAX) ||
+      kv_heads == 0 || heads % kv_heads != 0 || queries->ne[3] != 1 || keys->ne[0] != dim ||
+      keys->ne[3] != 1 || values->ne[1] != cells || values->ne[2] != kv_heads ||
+      values->ne[3] != 1 || mask->ne[0] != cells || mask->ne[1] < rows || mask->ne[2] != 1 ||
+      mask->ne[3] != 1 || out->ne != Ne{vdim, heads, rows, 1}) {
+    return false;
+  }
+  auto aligned_strides = [](const ex::OperandFormat* op, std::uint64_t sz) {
+    if (!op->memory) return true;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (op->memory->nb[d] % sz != 0) return false;
+    }
+    return true;
+  };
+  const std::uint64_t kv_sz = keys->encoding == Encoding::kF16 ? 2 : 4;
+  const std::uint64_t m_sz = mask->encoding == Encoding::kF16 ? 2 : 4;
+  if (!aligned_strides(queries, 4) || !aligned_strides(keys, kv_sz) ||
+      !aligned_strides(values, kv_sz) || !aligned_strides(mask, m_sz) ||
+      (out->memory && !PackedOf(out, 4))) {
+    return false;
+  }
+  if (has_rel) {
+    if (rel_table->encoding != Encoding::kF32 || q_pos->encoding != Encoding::kI32 ||
+        cell_pos->encoding != Encoding::kI32 || rel_table->ne[0] == 0 ||
+        rel_table->ne[0] > static_cast<std::uint64_t>(INT32_MAX) || rel_table->ne[1] != heads ||
+        rel_table->ne[2] != rows || rel_table->ne[3] != 1 || q_pos->ne != Ne{rows, 1, 1, 1} ||
+        cell_pos->ne != Ne{cells, 1, 1, 1} || !aligned_strides(rel_table, 4) ||
+        !aligned_strides(q_pos, 4) || !aligned_strides(cell_pos, 4)) {
+      return false;
+    }
+  }
+  if (has_sinks) {
+    if (row_sinks->encoding != Encoding::kF32 || row_sinks->ne != Ne{heads, rows, 1, 1} ||
+        !aligned_strides(row_sinks, 4)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool AcceptsAdd(const ex::CapabilityQuery& q) {
@@ -4902,6 +4971,9 @@ const std::array kEntries = {
           "; F32 unscaled expert slots in ascending order, no contraction or scratch"},
     Entry{kBlockMixName, Cap(F(FusedKind::kBlockMix), kBlockMixRules, &AcceptsBlockMix, true),
           "; packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]"},
+    Entry{kBiasedAttnName,
+          Cap(F(FusedKind::kBiasedAttention), kBiasedAttnRules, &AcceptsBiasedAttn, true),
+          "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},
     Entry{"llmp.q8_1",
           Cap(P(Op::kPrepare), kQ8Prepare, &AcceptsAny, true, {}, 0, {.k_multiple = 32}),
           "; selectable for the build's SASS architectures: rows of whole Q8_1 blocks"},

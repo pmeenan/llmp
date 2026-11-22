@@ -590,6 +590,13 @@ LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kF
 // [W, Q, R] F32.
 LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 2, InferFused, ValidateBlockMix,
            kFixed, kWhole, true, DecomposeBlockMix, kDecomposition, 0, -1, -1)
+// (q [D, R, H], k [D, C, Hk], v [Dv, C, Hk], mask [C, >= R], rel_table? [E, H, R],
+// q_pos? [R], cell_pos? [C], row_sinks? [H, R]): BiasedAttnParams: F32 [Dv, H, R],
+// softmax(scale * K^T Q + mask + rel_bias; row_sinks) * V. At least one of
+// (rel_table, q_pos, cell_pos) or row_sinks must be valid.
+LLMP_FUSED(kBiasedAttention, "biased_attention", sizeof(BiasedAttnParams), 4, 8, InferFused,
+           ValidateBiasedAttention, kFixed, kWhole, true, DecomposeBiasedAttention,
+           kDecomposition, 0, -1, -1)
 
 // Explicit block32 I16 activation representation. Prepare stores one 72-byte,
 // 8-aligned record per block: float d, uint32 zero padding, int32 hi[8], lo[8].

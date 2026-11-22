@@ -83,17 +83,18 @@ ir::TensorId EmitSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::Tens
                                   const ir::AttnParams& params, std::uint64_t vd,
                                   std::uint64_t heads, std::uint64_t seg_rows,
                                   bool explicit_scores = false);
-// The explicit-scores attention with a per-cell additive bias and per-row
-// sinks (Inkling 2's relative bias and sink_proj logits): logits = scale ·
-// K·Q + bias + mask (mask F16 or F32 [cells, >= rows], its first rows
-// viewed), F32 [cells, rows, heads] each; with `row_sinks` (F32 [heads,
-// rows]) one more logit column per row and head of zero value, then an F32
-// softmax and the probabilities' product with V. `bias` or `row_sinks` may
-// be absent (invalid), not both.
+// Segment attention with optional relative-position bias (rel_table F32
+// [E, heads, rows], q_pos I32 [rows], cell_pos I32 [cells]) and optional
+// per-row sinks (row_sinks F32 [heads, rows]), lowered through
+// ir::FusedKind::kBiasedAttention (fused GPU kernel, explicit-scores
+// decomposition for CPU/fallback). At least one of relative bias or row_sinks
+// must be valid.
 ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::TensorId keys,
-                                        ir::TensorId values, ir::TensorId mask, ir::TensorId bias,
-                                        ir::TensorId row_sinks, float scale, std::uint64_t vd,
-                                        std::uint64_t heads, std::uint64_t seg_rows);
+                                        ir::TensorId values, ir::TensorId mask,
+                                        ir::TensorId rel_table, ir::TensorId q_pos,
+                                        ir::TensorId cell_pos, ir::TensorId row_sinks, float scale,
+                                        std::uint64_t vd, std::uint64_t heads,
+                                        std::uint64_t seg_rows);
 // Each `dim` values of x (F32 [dim, ...]) scaled to at most an L2 norm of
 // `threshold`: x · min(1, threshold / (|x| + 1e-6)) (Inkling 2's L2 clip).
 ir::TensorId EmitL2Clip(ir::Builder& b, ir::TensorId x, float threshold);

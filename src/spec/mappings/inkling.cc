@@ -418,17 +418,13 @@ constexpr std::array kLists{
     ListRequirement{.key = "local_layer_ids", .size = kLocalLayers.size(), .exact = kLocalLayers},
 };
 
-// The explicit-scores attention keeps F32 scores [cells, rows, heads] (plus
-// the bias table [rel_extent, heads, rows]): 24 heads x 4 bytes = 96 bytes a
-// cell and row. A 1,024-row chunk over a 16,384-cell context is 1.5 GiB of
-// scores (0.75 GiB at 8,192); past 16,384 cells 256 rows keep a 65,536-cell
-// context's at 1.5 GiB.
-constexpr ServingRecipe kServing{.family = "Inkling",
-                                 .name = "Inkling2Loop",
-                                 .prefill_rows = 1024,
-                                 .deep_context = 16384,
-                                 .deep_prefill_rows = 256,
-                                 .drafters = false};
+// Fused biased attention (llmp.attn.biased) eliminates the explicit [cells, rows,
+// heads] score matrix, so the deep-context 256-row cap is no longer needed;
+// only the relative bias table [rel_extent, heads, rows] remains (24 heads x
+// 1,024 distances x 4 bytes = 96 KiB/row, 96 MiB at 1,024 rows, independent of
+// context length).
+constexpr ServingRecipe kServing{
+    .family = "Inkling", .name = "Inkling2Loop", .prefill_rows = 1024, .drafters = false};
 
 constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"architectures", "transformers class provenance"},
