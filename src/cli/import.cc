@@ -36,9 +36,9 @@
 #include "spec/stored.h"
 
 namespace llmp::cli {
+namespace {
 int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE* err,
                bool allow_auto_compose);
-namespace {
 bool Print(std::FILE* stream, std::string_view text) {
   return std::fwrite(text.data(), 1, text.size(), stream) == text.size() &&
          std::fflush(stream) == 0;
@@ -469,6 +469,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   return ImportImpl(args, out, err, true);
 }
 
+namespace {
 int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE* err,
                bool allow_auto_compose) {
   const auto usage = [&]() {
@@ -1048,4 +1049,5 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
   if (!plan) return Failure(err, plan.error());
   return publish(*plan, plan->source(), bound->metadata_bytes);
 }
+}  // namespace
 }  // namespace llmp::cli

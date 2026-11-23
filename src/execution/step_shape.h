@@ -76,6 +76,7 @@ struct Segment {
 
   // Present only in a mixed causal target step normalized to kPrefill. It
   // retains each owner's real invocation role for keys and admission.
+  // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   std::optional<Phase> origin_phase{};
 
   bool operator==(const Segment& other) const {
@@ -148,6 +149,7 @@ struct PlanKey {
   bool capturable = false;
   std::uint32_t partition = 0;
   // Position-dependent graph dimensions supplied by the step source.
+  // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   std::vector<std::uint64_t> parameters{};
   bool operator==(const PlanKey&) const = default;
 };
