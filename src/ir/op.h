@@ -885,6 +885,39 @@ struct GdnChunkParams {
 // four) and a state each within kMaxSources (graph.h).
 inline constexpr std::uint32_t kGdnOwnersMax = 7;
 
+// Mamba2 SSM fusions: grouped gated RMSNorm, fused prefill chunk, and
+// multi-owner decode conv/scan cohorts.
+inline constexpr std::uint32_t kSsmOwnersMax = 6;
+
+struct SsmGateNormParams {
+  float eps = 0.0f;
+  std::uint32_t groups = 1;
+};
+
+struct SsmChunkParams {
+  std::uint32_t heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t state_size = 0;
+  std::uint32_t groups = 0;
+  std::uint32_t conv = 0;
+  bool has_bias = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
+struct SsmOwnersConvParams {
+  std::uint32_t owners = 0;
+  bool has_bias = false;
+  std::array<std::uint8_t, 3> reserved{};
+};
+
+struct SsmOwnersScanParams {
+  std::uint32_t owners = 0;
+  std::uint32_t heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t state_size = 0;
+  std::uint32_t groups = 0;
+};
+
 struct HeadGateParams {
   std::uint32_t head = 0;
 };
@@ -908,7 +941,10 @@ struct MoeExpertsParams {
   // slot's input before its products, and the reduce sums the slots
   // unweighted (components/moe.cc EmitExperts' scale_expert_input).
   bool scale_input = false;
-  std::array<std::uint8_t, 3> reserved{};
+  // kMoeExperts only (zero elsewhere): ungated squared-ReLU experts
+  // (up_experts [W, F, E] -> up_scale -> relu^2 -> down_experts [F, W, E]).
+  bool ungated_relu2 = false;
+  std::array<std::uint8_t, 2> reserved{};
 };
 
 // fused.lstm's (op_traits.inc): one direction of PyTorch's nn.LSTM layer.
@@ -1004,11 +1040,15 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
               kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> &&
               kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
-              kIsParams<ShortConvParams> && kIsParams<FwhtParams>);
+              kIsParams<ShortConvParams> && kIsParams<SsmGateNormParams> &&
+              kIsParams<SsmChunkParams> && kIsParams<SsmOwnersConvParams> &&
+              kIsParams<SsmOwnersScanParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
               sizeof(GdnOwnersStepParams) == 16 && sizeof(GdnChunkParams) == 24 &&
+              sizeof(SsmGateNormParams) == 8 && sizeof(SsmChunkParams) == 24 &&
+              sizeof(SsmOwnersConvParams) == 8 && sizeof(SsmOwnersScanParams) == 20 &&
               sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
               sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);

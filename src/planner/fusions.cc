@@ -3190,25 +3190,57 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const auto gd = GatheredAt(c, er.src[3], ids);
-  const NodeId gl = Made(c, c.node(mi2).src[1]);
-  if (!gd || !Is(c, gl, Op::kGlu)) {
+  if (!gd) {
     return std::nullopt;
   }
-  const NodeId mg = Made(c, c.node(gl).src[0]);
-  const NodeId mu = Made(c, c.node(gl).src[1]);
-  if (!Is(c, mg, Op::kMul) || !Is(c, mu, Op::kMul)) {
-    return std::nullopt;
-  }
-  const auto gg = GatheredAt(c, c.node(mg).src[1], ids);
-  const auto gu = GatheredAt(c, c.node(mu).src[1], ids);
-  const NodeId v1 = Made(c, c.node(mg).src[0]);
-  const NodeId v2 = Made(c, c.node(mu).src[0]);
-  if (!gg || !gu || !Is(c, v1, Op::kView) || !Is(c, v2, Op::kView) ||
-      c.node(v1).src[0] != c.node(v2).src[0]) {
-    return std::nullopt;
-  }
-  const NodeId mi1 = Made(c, c.node(v1).src[0]);
-  if (!Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
+  const NodeId act_node = Made(c, c.node(mi2).src[1]);
+  // Ungated squared-ReLU: MatMulId(up) -> Mul(up_scale) -> Unary(kRelu) -> Mul(r, r).
+  bool ungated_relu2 = false;
+  NodeId mi1{};
+  NodeId v1{};
+  NodeId v2{};
+  NodeId mg{};
+  NodeId mu{};
+  NodeId relu_node{};
+  NodeId gl{};
+  std::optional<Gathered> gg;
+  std::optional<Gathered> gu;
+  if (Is(c, act_node, Op::kGlu)) {
+    gl = act_node;
+    mg = Made(c, c.node(gl).src[0]);
+    mu = Made(c, c.node(gl).src[1]);
+    if (!Is(c, mg, Op::kMul) || !Is(c, mu, Op::kMul)) {
+      return std::nullopt;
+    }
+    gg = GatheredAt(c, c.node(mg).src[1], ids);
+    gu = GatheredAt(c, c.node(mu).src[1], ids);
+    v1 = Made(c, c.node(mg).src[0]);
+    v2 = Made(c, c.node(mu).src[0]);
+    if (!gg || !gu || !Is(c, v1, Op::kView) || !Is(c, v2, Op::kView) ||
+        c.node(v1).src[0] != c.node(v2).src[0]) {
+      return std::nullopt;
+    }
+    mi1 = Made(c, c.node(v1).src[0]);
+    if (!Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
+      return std::nullopt;
+    }
+  } else if (Is(c, act_node, Op::kMul) && c.node(act_node).src[0] == c.node(act_node).src[1]) {
+    relu_node = Made(c, c.node(act_node).src[0]);
+    if (!Is(c, relu_node, Op::kUnary) ||
+        c.node(relu_node).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
+      return std::nullopt;
+    }
+    mu = Made(c, c.node(relu_node).src[0]);
+    if (!Is(c, mu, Op::kMul)) {
+      return std::nullopt;
+    }
+    gu = GatheredAt(c, c.node(mu).src[1], ids);
+    mi1 = Made(c, c.node(mu).src[0]);
+    if (!gu || !Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
+      return std::nullopt;
+    }
+    ungated_relu2 = true;
+  } else {
     return std::nullopt;
   }
   // The products' input: x a slot [W, 1, T]; or (EmitExperts'
@@ -3252,9 +3284,13 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   Building b(c);
   // A scale tied to both gate and up may share one gathered chain (Add
   // takes a node once).
-  if (!b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu, gl, mi2,
-              gd->rs, gd->rp, gd->gr, anchor}) ||
-      (scale_input && !b.Add({rp, rw, in, fill})) ||
+  const bool added =
+      ungated_relu2
+          ? b.Add({ri, mi1, gu->rs, gu->rp, gu->gr, mu, relu_node, act_node, mi2, gd->rs, gd->rp,
+                   gd->gr, anchor})
+          : b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu, gl, mi2,
+                   gd->rs, gd->rp, gd->gr, anchor});
+  if (!added || (scale_input && !b.Add({rp, rw, in, fill})) ||
       (sum && !b.Add(sum->add)) ||
       (sum && sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
     return std::nullopt;
@@ -3266,9 +3302,11 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   }
   const TensorId x = c.node(ri).src[0];
   const ir::MoeExpertsParams params{
-      .glu = c.node(gl).Params<ir::GluParams>(),
-      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(v1).out[0]).ne(0)),
-      .scale_input = scale_input};
+      .glu = ungated_relu2 ? ir::GluParams{} : c.node(gl).Params<ir::GluParams>(),
+      .hidden = static_cast<std::uint32_t>(
+          ungated_relu2 ? c.tensor(c.node(mi1).out[0]).ne(0) : c.tensor(c.node(v1).out[0]).ne(0)),
+      .scale_input = scale_input,
+      .ungated_relu2 = ungated_relu2};
   const std::array<TensorId, 10> s = {
       c.node(mi1).src[0],
       c.node(mi2).src[0],
@@ -3277,7 +3315,7 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
       weights,
       sum ? sum->shared : TensorId{},
       sum ? sum->logit : TensorId{},
-      gg->scale,
+      ungated_relu2 ? TensorId{} : gg->scale,
       gu->scale,
       gd->scale};
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
@@ -5076,6 +5114,629 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
   };
   auto match = b.Finish(places, std::move(emit), sources);
   return match;
+}
+
+// ---------------------------------------------------------------- Mamba2 SSM
+
+std::optional<Match> SsmGateNormMatch(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kRmsNorm) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& norm = c.node(anchor);
+  const float eps = norm.Params<ir::NormParams>().eps;
+  const auto only = [&](TensorId t) -> NodeId {
+    const auto r = Only(c, t);
+    return r ? *r : NodeId{};
+  };
+
+  Building b(c);
+  if (!b.Add(anchor)) return std::nullopt;
+
+  const ir::TensorDesc& in_d = c.tensor(norm.src[0]);
+  if (in_d.format.encoding != Encoding::kF32 || in_d.ne(3) != 1) return std::nullopt;
+
+  std::uint64_t groups = 1;
+  std::uint64_t dim = in_d.ne(0);
+  std::uint64_t rows = in_d.ne(1);
+  TensorId gated = norm.src[0];
+  TensorId normed = norm.out[0];
+
+  if (in_d.ne(2) > 1 || (in_d.ne(2) == 1 && Is(c, Made(c, norm.src[0]), Op::kReshape) &&
+                         c.tensor(c.node(Made(c, norm.src[0])).src[0]).ne(0) ==
+                             in_d.ne(0) * in_d.ne(1) &&
+                         in_d.ne(1) > 1)) {
+    // Grouped: Reshape([group_size, groups, rows]) -> RmsNorm -> Reshape([d_inner, rows]).
+    const NodeId in_r = Made(c, norm.src[0]);
+    const NodeId out_r = only(norm.out[0]);
+    if (!Is(c, in_r, Op::kReshape) || !Is(c, out_r, Op::kReshape) ||
+        only(norm.src[0]) != anchor || !b.Add({in_r, out_r})) {
+      return std::nullopt;
+    }
+    groups = in_d.ne(1);
+    dim = in_d.ne(0) * groups;
+    rows = in_d.ne(2);
+    gated = c.node(in_r).src[0];
+    normed = c.node(out_r).out[0];
+    if (c.tensor(gated).shape().ne != ir::ShapeOf({dim, rows}).ne ||
+        c.tensor(normed).shape().ne != ir::ShapeOf({dim, rows}).ne) {
+      return std::nullopt;
+    }
+  } else if (in_d.ne(2) != 1) {
+    return std::nullopt;
+  }
+
+  const NodeId mul_w = only(normed);
+  if (!Is(c, mul_w, Op::kMul) || c.node(mul_w).src[0] != normed || !b.Add(mul_w)) {
+    return std::nullopt;
+  }
+  const TensorId norm_w = c.node(mul_w).src[1];
+  if (!norm_w.valid() || c.tensor(norm_w).shape().ne != ir::ShapeOf({dim}).ne ||
+      c.tensor(norm_w).format.encoding != Encoding::kF32) {
+    return std::nullopt;
+  }
+
+  const NodeId mul_g = Made(c, gated);
+  if (!Is(c, mul_g, Op::kMul) || only(gated) != (groups > 1 ? Made(c, norm.src[0]) : anchor) ||
+      !b.Add(mul_g)) {
+    return std::nullopt;
+  }
+  const TensorId y = c.node(mul_g).src[0];
+  const TensorId gate_z = c.node(mul_g).src[1];
+  const NodeId silu = Made(c, gate_z);
+  if (!IsUnary(c, silu, ir::UnaryFn::kSilu) || only(gate_z) != mul_g || !b.Add(silu)) {
+    return std::nullopt;
+  }
+  TensorId z = c.node(silu).src[0];
+  const NodeId cont_z = Made(c, z);
+  if (Is(c, cont_z, Op::kCont) && only(z) == silu && b.Add(cont_z)) {
+    z = c.node(cont_z).src[0];
+  }
+
+  const ir::TensorDesc& yd = c.tensor(y);
+  const ir::TensorDesc& zd = c.tensor(z);
+  if (yd.format.encoding != Encoding::kF32 || zd.format.encoding != Encoding::kF32 ||
+      yd.shape().ne != ir::ShapeOf({dim, rows}).ne ||
+      zd.shape().ne != ir::ShapeOf({dim, rows}).ne ||
+      !ir::IsContiguous(yd) || zd.nb[0] != 4 || zd.nb[1] < dim * 4 || zd.nb[1] % 4 != 0) {
+    return std::nullopt;
+  }
+  if (!Unwritten(c, Made(c, y), mul_w, y) || !Unwritten(c, Made(c, z), mul_w, z) ||
+      !Unwritten(c, Made(c, norm_w), mul_w, norm_w)) {
+    return std::nullopt;
+  }
+  const std::array<TensorId, 1> outs{c.node(mul_w).out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const ir::SsmGateNormParams params{.eps = eps, .groups = static_cast<std::uint32_t>(groups)};
+  const std::array<const ir::TensorDesc*, 3> s = {&yd, &zd, &c.tensor(norm_w)};
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(c.node(mul_w).out[0])};
+  if (!Has(c, ir::Fused(FusedKind::kSsmGateNorm), s, o, ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(mul_w));
+    const TensorId out =
+        r.builder().Fused(FusedKind::kSsmGateNorm, std::array{r.Map(y), r.Map(z), r.Map(norm_w)},
+                          params)[0];
+    r.Set(gr.node(mul_w).out[0], out);
+  };
+  return b.Finish({{mul_w, 0}}, std::move(emit));
+}
+
+namespace {
+
+// Parses one Mamba2 segment anchored on its kSsmScan node (components/mamba2.cc).
+struct Mamba2Segment {
+  NodeId scan{};
+  NodeId c_cont{}, b_cont{}, x_cont{};
+  NodeId c_view{}, b_view{}, x_view{};
+  NodeId silu{}, conv_add{}, conv_bias_r{}, ssm_conv{};
+  NodeId concat{}, hist_r{}, cols_cont{}, xbc_tr{};
+  NodeId hist_tail{}, hist_tail_cont{}, hist_kept{}, hist_store{};
+  NodeId state_r{}, rec_r{}, rec_store{};
+  NodeId d_r{}, mul_d{}, add_skip{};
+  TensorId xbc_seg{}, hist_state{}, conv_w{}, conv_bias{};
+  TensorId gate_seg{}, dt_seg{}, rec_state{}, d_w{}, idx{};
+  std::uint64_t heads = 0, head_dim = 0, state_size = 0, groups = 0, conv = 0, rows = 0;
+};
+
+std::optional<Mamba2Segment> ParseMamba2Segment(const MatchContext& c, NodeId scan, Building& b) {
+  if (!scan.valid() || c.node(scan).key != ir::Fused(FusedKind::kSsmScan) || c.taken(scan)) {
+    return std::nullopt;
+  }
+  const auto only = [&](TensorId t) -> NodeId {
+    const auto r = Only(c, t);
+    return r ? *r : NodeId{};
+  };
+  const ir::Node& sn = c.node(scan);
+  if (sn.nsrc != 6 || sn.nout != 2) return std::nullopt;
+  Mamba2Segment m{};
+  m.scan = scan;
+  m.c_cont = Made(c, sn.src[0]);
+  m.b_cont = Made(c, sn.src[1]);
+  m.x_cont = Made(c, sn.src[2]);
+  if (!Is(c, m.c_cont, Op::kCont) || !Is(c, m.b_cont, Op::kCont) || !Is(c, m.x_cont, Op::kCont) ||
+      only(sn.src[0]) != scan || only(sn.src[1]) != scan || only(sn.src[2]) != scan) {
+    return std::nullopt;
+  }
+  m.c_view = Made(c, c.node(m.c_cont).src[0]);
+  m.b_view = Made(c, c.node(m.b_cont).src[0]);
+  m.x_view = Made(c, c.node(m.x_cont).src[0]);
+  if (!Is(c, m.c_view, Op::kView) || !Is(c, m.b_view, Op::kView) || !Is(c, m.x_view, Op::kView) ||
+      only(c.node(m.c_view).out[0]) != m.c_cont || only(c.node(m.b_view).out[0]) != m.b_cont) {
+    return std::nullopt;
+  }
+  const TensorId conv_out = c.node(m.x_view).src[0];
+  if (c.node(m.b_view).src[0] != conv_out || c.node(m.c_view).src[0] != conv_out) {
+    return std::nullopt;
+  }
+  m.silu = Made(c, conv_out);
+  if (!IsUnary(c, m.silu, ir::UnaryFn::kSilu) || c.readers(conv_out).size() != 3) {
+    return std::nullopt;
+  }
+  const TensorId xd_t = c.node(m.x_view).out[0];
+  const TensorId bd_t = c.node(m.b_view).out[0];
+  const TensorId cd_t = c.node(m.c_view).out[0];
+  const ir::TensorDesc& xd = c.tensor(xd_t);
+  const ir::TensorDesc& bd = c.tensor(bd_t);
+  const ir::TensorDesc& cd = c.tensor(cd_t);
+  m.head_dim = xd.ne(0);
+  m.heads = xd.ne(1);
+  m.rows = xd.ne(2);
+  m.state_size = bd.ne(0);
+  m.groups = bd.ne(1);
+  const std::uint64_t d_inner = m.heads * m.head_dim;
+  const std::uint64_t conv_ch = d_inner + (2 * m.groups * m.state_size);
+  constexpr std::uint64_t el = 4;
+  if (m.head_dim == 0 || m.heads == 0 || m.rows == 0 || m.state_size == 0 || m.groups == 0 ||
+      m.heads % m.groups != 0 || xd.ne(3) != 1 || bd.ne(2) != m.rows || bd.ne(3) != 1 ||
+      cd.shape().ne != bd.shape().ne || xd.view_offset != 0 || bd.view_offset != d_inner * el ||
+      cd.view_offset != (d_inner + (m.groups * m.state_size)) * el ||
+      xd.nb != std::array<std::uint64_t, 4>{el, m.head_dim * el, conv_ch * el,
+                                            conv_ch * m.rows * el} ||
+      bd.nb != std::array<std::uint64_t, 4>{el, m.state_size * el, conv_ch * el,
+                                            conv_ch * m.rows * el} ||
+      cd.nb != bd.nb) {
+    return std::nullopt;
+  }
+  // Conv + optional bias.
+  const TensorId silu_in = c.node(m.silu).src[0];
+  const NodeId raw_prod = Made(c, silu_in);
+  if (Is(c, raw_prod, Op::kAdd)) {
+    if (only(silu_in) != m.silu) return std::nullopt;
+    m.conv_add = raw_prod;
+    m.ssm_conv = Made(c, c.node(raw_prod).src[0]);
+    m.conv_bias_r = Made(c, c.node(raw_prod).src[1]);
+    if (!Is(c, m.ssm_conv, Op::kSsmConv) || !Is(c, m.conv_bias_r, Op::kReshape) ||
+        only(c.node(m.ssm_conv).out[0]) != m.conv_add ||
+        only(c.node(m.conv_bias_r).out[0]) != m.conv_add) {
+      return std::nullopt;
+    }
+    m.conv_bias = c.node(m.conv_bias_r).src[0];
+    if (c.tensor(m.conv_bias).shape().ne != ir::ShapeOf({conv_ch}).ne) return std::nullopt;
+  } else if (Is(c, raw_prod, Op::kSsmConv)) {
+    if (only(silu_in) != m.silu) return std::nullopt;
+    m.ssm_conv = raw_prod;
+  } else {
+    return std::nullopt;
+  }
+  m.conv_w = c.node(m.ssm_conv).src[1];
+  m.conv = c.tensor(m.conv_w).ne(0);
+  if (m.conv != 4 || c.tensor(m.conv_w).shape().ne != ir::ShapeOf({4, conv_ch}).ne) {
+    return std::nullopt;
+  }
+  const std::uint64_t hist = m.conv - 1;
+  const TensorId inp = c.node(m.ssm_conv).src[0];
+  m.concat = Made(c, inp);
+  if (!Is(c, m.concat, Op::kConcat) || c.node(m.concat).Params<ir::ConcatParams>().dim != 0) {
+    return std::nullopt;
+  }
+  m.hist_r = Made(c, c.node(m.concat).src[0]);
+  m.cols_cont = Made(c, c.node(m.concat).src[1]);
+  if (!Is(c, m.hist_r, Op::kReshape) || !Is(c, m.cols_cont, Op::kCont) ||
+      only(c.node(m.hist_r).out[0]) != m.concat || only(c.node(m.cols_cont).out[0]) != m.concat) {
+    return std::nullopt;
+  }
+  m.hist_state = c.node(m.hist_r).src[0];
+  if (c.producer(m.hist_state).key != Prim(Op::kState)) return std::nullopt;
+  m.xbc_tr = Made(c, c.node(m.cols_cont).src[0]);
+  if (!Is(c, m.xbc_tr, Op::kPermute) ||
+      c.node(m.xbc_tr).Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{1, 0, 2, 3} ||
+      only(c.node(m.xbc_tr).out[0]) != m.cols_cont) {
+    return std::nullopt;
+  }
+  m.xbc_seg = c.node(m.xbc_tr).src[0];
+  if (c.tensor(m.xbc_seg).ne(0) != conv_ch || c.tensor(m.xbc_seg).ne(1) != m.rows ||
+      c.tensor(m.xbc_seg).ne(2) != 1 || c.tensor(m.xbc_seg).ne(3) != 1) {
+    return std::nullopt;
+  }
+  // History CacheStore chain reading inp.
+  if (c.readers(inp).size() != 2) return std::nullopt;
+  for (const NodeId r : c.readers(inp)) {
+    if (r == m.ssm_conv) continue;
+    m.hist_tail = r;
+  }
+  if (!Is(c, m.hist_tail, Op::kView)) return std::nullopt;
+  const ir::TensorDesc& td = c.tensor(c.node(m.hist_tail).out[0]);
+  const ir::TensorDesc& id_d = c.tensor(inp);
+  if (td.shape().ne != ir::ShapeOf({hist, conv_ch, 1}).ne ||
+      td.view_offset != (id_d.ne(0) - hist) * id_d.nb[0]) {
+    return std::nullopt;
+  }
+  m.hist_tail_cont = only(c.node(m.hist_tail).out[0]);
+  m.hist_kept = Is(c, m.hist_tail_cont, Op::kCont) ? only(c.node(m.hist_tail_cont).out[0]) : NodeId{};
+  m.hist_store = Is(c, m.hist_kept, Op::kReshape) ? only(c.node(m.hist_kept).out[0]) : NodeId{};
+  if (!Is(c, m.hist_store, Op::kCacheStore) || c.node(m.hist_store).src[0] != m.hist_state ||
+      c.node(m.hist_store).src[1] != c.node(m.hist_kept).out[0]) {
+    return std::nullopt;
+  }
+  m.idx = c.node(m.hist_store).src[2];
+  // Recurrent state reshape + CacheStore.
+  m.state_r = Made(c, sn.src[5]);
+  if (!Is(c, m.state_r, Op::kReshape) || only(sn.src[5]) != scan) return std::nullopt;
+  m.rec_state = c.node(m.state_r).src[0];
+  if (c.producer(m.rec_state).key != Prim(Op::kState)) return std::nullopt;
+  m.rec_r = only(sn.out[1]);
+  m.rec_store = Is(c, m.rec_r, Op::kReshape) ? only(c.node(m.rec_r).out[0]) : NodeId{};
+  if (!Is(c, m.rec_store, Op::kCacheStore) || c.node(m.rec_store).src[0] != m.rec_state ||
+      c.node(m.rec_store).src[1] != c.node(m.rec_r).out[0] || c.node(m.rec_store).src[2] != m.idx) {
+    return std::nullopt;
+  }
+  // Skip connection: Add(scan.out[0], Mul(x_view, Reshape(d_w))).
+  m.add_skip = only(sn.out[0]);
+  if (!Is(c, m.add_skip, Op::kAdd) || c.node(m.add_skip).src[0] != sn.out[0]) {
+    return std::nullopt;
+  }
+  m.mul_d = Made(c, c.node(m.add_skip).src[1]);
+  if (!Is(c, m.mul_d, Op::kMul) || only(c.node(m.mul_d).out[0]) != m.add_skip ||
+      c.node(m.mul_d).src[0] != xd_t || c.readers(xd_t).size() != 2) {
+    return std::nullopt;
+  }
+  m.d_r = Made(c, c.node(m.mul_d).src[1]);
+  if (!Is(c, m.d_r, Op::kReshape) || only(c.node(m.d_r).out[0]) != m.mul_d) {
+    return std::nullopt;
+  }
+  m.d_w = c.node(m.d_r).src[0];
+  if (c.tensor(m.d_w).shape().ne != ir::ShapeOf({m.heads}).ne) return std::nullopt;
+  m.gate_seg = sn.src[3];
+  m.dt_seg = sn.src[4];
+
+  if (!b.Add({m.xbc_tr, m.cols_cont, m.hist_r, m.concat, m.hist_tail, m.hist_tail_cont,
+              m.hist_kept, m.hist_store, m.ssm_conv, m.silu, m.x_view, m.b_view, m.c_view,
+              m.x_cont, m.b_cont, m.c_cont, m.state_r, m.scan, m.rec_r, m.rec_store, m.d_r,
+              m.mul_d, m.add_skip})) {
+    return std::nullopt;
+  }
+  if (m.conv_add.valid() && !b.Add({m.conv_bias_r, m.conv_add})) {
+    return std::nullopt;
+  }
+  return m;
+}
+
+}  // namespace
+
+std::optional<Match> SsmChunkMatch(const MatchContext& c, NodeId anchor) {
+  Building b(c);
+  auto seg = ParseMamba2Segment(c, anchor, b);
+  if (!seg) return std::nullopt;
+  const Mamba2Segment& m = *seg;
+  if (m.rows < 64 || m.state_size != 128 || m.head_dim % 64 != 0) return std::nullopt;
+  if (!c.readers(c.node(m.hist_store).out[0]).empty() ||
+      !c.readers(c.node(m.rec_store).out[0]).empty()) {
+    return std::nullopt;
+  }
+  if (!Undisturbed(c, b, m.concat, m.add_skip, c.graph().root(m.hist_state)) ||
+      !Undisturbed(c, b, m.scan, m.add_skip, c.graph().root(m.rec_state)) ||
+      !Unwritten(c, Made(c, m.xbc_seg), m.add_skip, m.xbc_seg)) {
+    return std::nullopt;
+  }
+  const std::array<TensorId, 3> outs{c.node(m.add_skip).out[0], c.node(m.hist_store).out[0],
+                                     c.node(m.rec_store).out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const ir::SsmChunkParams params{
+      .heads = static_cast<std::uint32_t>(m.heads),
+      .head_dim = static_cast<std::uint32_t>(m.head_dim),
+      .state_size = static_cast<std::uint32_t>(m.state_size),
+      .groups = static_cast<std::uint32_t>(m.groups),
+      .conv = static_cast<std::uint32_t>(m.conv),
+      .has_bias = m.conv_bias.valid(),
+  };
+  {
+    const ir::TensorDesc state_d =
+        DenseDesc(Encoding::kF32, {m.state_size, m.head_dim, m.heads, 1});
+    std::array<const ir::TensorDesc*, 8> s = {
+        &c.tensor(m.xbc_seg), &c.tensor(m.hist_state), &c.tensor(m.conv_w),
+        &c.tensor(m.gate_seg), &c.tensor(m.dt_seg), &state_d, &c.tensor(m.d_w),
+        m.conv_bias.valid() ? &c.tensor(m.conv_bias) : nullptr};
+    const std::array<const ir::TensorDesc*, 2> o = {&c.tensor(c.node(m.add_skip).out[0]), &state_d};
+    const std::size_t nsrc = m.conv_bias.valid() ? 8 : 7;
+    if (!Has(c, ir::Fused(FusedKind::kSsmChunk), std::span(s).first(nsrc), o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+  }
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(m.add_skip));
+    ir::Builder& bb = r.builder();
+    const TensorId xbc_m = r.Map(m.xbc_seg);
+    const TensorId hist_m = r.Map(m.hist_state);
+    const TensorId rec_m = r.Map(m.rec_state);
+    const TensorId idx_m = r.Map(m.idx);
+    const TensorId state_4d =
+        bb.Reshape(rec_m, ir::ShapeOf({m.state_size, m.head_dim, m.heads, 1}));
+    std::array<TensorId, 8> src = {xbc_m,
+                                   hist_m,
+                                   r.Map(m.conv_w),
+                                   r.Map(m.gate_seg),
+                                   r.Map(m.dt_seg),
+                                   state_4d,
+                                   r.Map(m.d_w),
+                                   m.conv_bias.valid() ? r.Map(m.conv_bias) : TensorId{}};
+    const std::size_t nsrc = m.conv_bias.valid() ? 8 : 7;
+    const ir::Outputs out = bb.Fused(FusedKind::kSsmChunk, std::span(src).first(nsrc), params);
+    r.Set(gr.node(m.add_skip).out[0], out[0]);
+    const TensorId rec_flat =
+        bb.Reshape(out[1], ir::ShapeOf({m.state_size * m.head_dim * m.heads, 1}));
+    r.Set(gr.node(m.rec_store).out[0], bb.CacheStore(rec_m, rec_flat, idx_m));
+    // Update conv history from the last (conv - 1) rows of xbc only.
+    const std::uint64_t hist = m.conv - 1;
+    const ir::TensorDesc xbd = gr.tensor(m.xbc_seg);
+    const std::uint64_t conv_ch = xbd.ne(0);
+    const TensorId tail_xbc =
+        bb.View(xbc_m, ir::ShapeOf({conv_ch, hist, 1}),
+                {xbd.nb[0], xbd.nb[1], xbd.nb[1] * hist, xbd.nb[1] * hist},
+                (m.rows - hist) * xbd.nb[1]);
+    const TensorId kept =
+        bb.Reshape(bb.Cont(bb.Transpose(tail_xbc)), ir::ShapeOf({hist * conv_ch, 1}));
+    r.Set(gr.node(m.hist_store).out[0], bb.CacheStore(hist_m, kept, idx_m));
+  };
+  return b.Finish({{m.add_skip, 0}}, std::move(emit));
+}
+
+std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
+  if (!anchor.valid() || c.node(anchor).key != ir::Fused(FusedKind::kSsmScan) || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  Building b(c);
+  auto seg0 = ParseMamba2Segment(c, anchor, b);
+  if (!seg0 || seg0->rows != 1) return std::nullopt;
+
+  // Determine whether this is a lone owner or a multi-owner cohort sharing xbc/gate/dt.
+  const NodeId xbc_view0 = Made(c, seg0->xbc_seg);
+  const bool multi = Is(c, xbc_view0, Op::kView) &&
+                     c.tensor(c.node(xbc_view0).src[0]).ne(1) > 1 &&
+                     c.tensor(c.node(xbc_view0).src[0]).ne(0) == c.tensor(seg0->xbc_seg).ne(0) &&
+                     c.tensor(seg0->xbc_seg).view_offset == 0;
+  const TensorId xbc_root = multi ? c.node(xbc_view0).src[0] : seg0->xbc_seg;
+  const std::uint64_t owners = multi ? c.tensor(xbc_root).ne(1) : 1;
+  if (owners == 0 || owners > ir::kSsmOwnersMax) return std::nullopt;
+
+  std::vector<Mamba2Segment> segs;
+  segs.reserve(owners);
+  segs.push_back(*seg0);
+  std::vector<NodeId> extra_nodes;
+
+  TensorId gate_root = seg0->gate_seg;
+  TensorId dt_root = seg0->dt_seg;
+  if (multi) {
+    const NodeId gv0 = Made(c, seg0->gate_seg);
+    const NodeId dv0 = Made(c, seg0->dt_seg);
+    if (!Is(c, gv0, Op::kView) || !Is(c, dv0, Op::kView) ||
+        c.tensor(seg0->gate_seg).view_offset != 0 || c.tensor(seg0->dt_seg).view_offset != 0) {
+      return std::nullopt;
+    }
+    gate_root = c.node(gv0).src[0];
+    dt_root = c.node(dv0).src[0];
+    if (!b.Add({xbc_view0, gv0, dv0})) return std::nullopt;
+    // Find the remaining owners' xbc views in order o = 1..owners-1.
+    std::vector<NodeId> xbc_views(owners);
+    xbc_views[0] = xbc_view0;
+    const ir::TensorDesc& xrd = c.tensor(xbc_root);
+    for (const NodeId r : c.readers(xbc_root)) {
+      if (!Is(c, r, Op::kView)) return std::nullopt;
+      const ir::TensorDesc& vd = c.tensor(c.node(r).out[0]);
+      if (vd.ne(0) != xrd.ne(0) || vd.ne(1) != 1 || vd.ne(2) != 1 || vd.ne(3) != 1 ||
+          vd.nb[0] != xrd.nb[0] || vd.nb[1] != xrd.nb[1] || vd.view_offset % xrd.nb[1] != 0) {
+        return std::nullopt;
+      }
+      const std::uint64_t o = vd.view_offset / xrd.nb[1];
+      if (o >= owners || (o == 0 && r != xbc_view0) || (o > 0 && xbc_views[o].valid())) {
+        return std::nullopt;
+      }
+      xbc_views[o] = r;
+    }
+    for (std::uint64_t o = 1; o < owners; ++o) {
+      if (!xbc_views[o].valid() || !b.Add(xbc_views[o])) return std::nullopt;
+      // Walk forward from xbc_views[o] -> Transpose -> Cont -> Concat -> SsmConv -> ... -> kSsmScan.
+      const auto tr = Only(c, c.node(xbc_views[o]).out[0]);
+      const auto cc = tr && Is(c, *tr, Op::kPermute) ? Only(c, c.node(*tr).out[0]) : std::nullopt;
+      const auto cat = cc && Is(c, *cc, Op::kCont) ? Only(c, c.node(*cc).out[0]) : std::nullopt;
+      if (!cat || !Is(c, *cat, Op::kConcat)) return std::nullopt;
+      NodeId conv_n{};
+      for (const NodeId r : c.readers(c.node(*cat).out[0])) {
+        if (Is(c, r, Op::kSsmConv)) conv_n = r;
+      }
+      if (!conv_n.valid()) return std::nullopt;
+      auto next = Only(c, c.node(conv_n).out[0]);
+      if (next && Is(c, *next, Op::kAdd)) next = Only(c, c.node(*next).out[0]);
+      if (!next || !IsUnary(c, *next, ir::UnaryFn::kSilu)) return std::nullopt;
+      NodeId scan_n{};
+      for (const NodeId v : c.readers(c.node(*next).out[0])) {
+        if (!Is(c, v, Op::kView)) continue;
+        for (const NodeId vc : c.readers(c.node(v).out[0])) {
+          if (!Is(c, vc, Op::kCont)) continue;
+          const auto sc = Only(c, c.node(vc).out[0]);
+          if (sc && c.node(*sc).key == ir::Fused(FusedKind::kSsmScan)) {
+            scan_n = *sc;
+            break;
+          }
+        }
+        if (scan_n.valid()) break;
+      }
+      auto seg_o = ParseMamba2Segment(c, scan_n, b);
+      if (!seg_o || seg_o->rows != 1 || seg_o->heads != seg0->heads ||
+          seg_o->head_dim != seg0->head_dim || seg_o->state_size != seg0->state_size ||
+          seg_o->groups != seg0->groups || seg_o->conv != seg0->conv ||
+          seg_o->conv_w != seg0->conv_w || seg_o->conv_bias != seg0->conv_bias ||
+          seg_o->d_w != seg0->d_w || seg_o->idx != seg0->idx ||
+          seg_o->xbc_seg != c.node(xbc_views[o]).out[0]) {
+        return std::nullopt;
+      }
+      const NodeId gvo = Made(c, seg_o->gate_seg);
+      const NodeId dvo = Made(c, seg_o->dt_seg);
+      if (!Is(c, gvo, Op::kView) || !Is(c, dvo, Op::kView) || c.node(gvo).src[0] != gate_root ||
+          c.node(dvo).src[0] != dt_root ||
+          c.tensor(seg_o->gate_seg).view_offset != o * c.tensor(gate_root).nb[2] ||
+          c.tensor(seg_o->dt_seg).view_offset != o * c.tensor(dt_root).nb[2] ||
+          !b.Add({gvo, dvo})) {
+        return std::nullopt;
+      }
+      segs.push_back(*seg_o);
+    }
+  }
+
+  // Verify distinct history/state leaves and no readers of store outputs.
+  for (std::size_t i = 0; i < segs.size(); ++i) {
+    if (!c.readers(c.node(segs[i].hist_store).out[0]).empty() ||
+        !c.readers(c.node(segs[i].rec_store).out[0]).empty()) {
+      return std::nullopt;
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (c.graph().root(segs[i].hist_state) == c.graph().root(segs[j].hist_state) ||
+          c.graph().root(segs[i].rec_state) == c.graph().root(segs[j].rec_state)) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  // Collect the trailing Concat chain across owners (if owners > 1).
+  NodeId final_node = segs[0].add_skip;
+  if (owners > 1) {
+    TensorId acc = c.node(segs[0].add_skip).out[0];
+    for (std::uint64_t o = 1; o < owners; ++o) {
+      const auto cat = Only(c, acc);
+      if (!cat || !Is(c, *cat, Op::kConcat) ||
+          c.node(*cat).Params<ir::ConcatParams>().dim != 2 || c.node(*cat).src[0] != acc ||
+          c.node(*cat).src[1] != c.node(segs[o].add_skip).out[0] || !b.Add(*cat)) {
+        return std::nullopt;
+      }
+      acc = c.node(*cat).out[0];
+      final_node = *cat;
+    }
+  }
+
+  // Ordering checks.
+  for (std::size_t i = 0; i < segs.size(); ++i) {
+    if (!Undisturbed(c, b, segs[i].concat, final_node, c.graph().root(segs[i].hist_state)) ||
+        !Undisturbed(c, b, segs[i].scan, final_node, c.graph().root(segs[i].rec_state))) {
+      return std::nullopt;
+    }
+  }
+  if (!Unwritten(c, Made(c, xbc_root), final_node, xbc_root) ||
+      !Unwritten(c, Made(c, gate_root), final_node, gate_root) ||
+      !Unwritten(c, Made(c, dt_root), final_node, dt_root)) {
+    return std::nullopt;
+  }
+
+  std::vector<TensorId> outs;
+  outs.reserve(1 + (2 * owners));
+  outs.push_back(c.node(final_node).out[0]);
+  for (const auto& s : segs) {
+    outs.push_back(c.node(s.hist_store).out[0]);
+    outs.push_back(c.node(s.rec_store).out[0]);
+  }
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const ir::SsmOwnersConvParams conv_p{
+      .owners = static_cast<std::uint32_t>(owners),
+      .has_bias = seg0->conv_bias.valid(),
+  };
+  const ir::SsmOwnersScanParams scan_p{
+      .owners = static_cast<std::uint32_t>(owners),
+      .heads = static_cast<std::uint32_t>(seg0->heads),
+      .head_dim = static_cast<std::uint32_t>(seg0->head_dim),
+      .state_size = static_cast<std::uint32_t>(seg0->state_size),
+      .groups = static_cast<std::uint32_t>(seg0->groups),
+  };
+
+  // Capability checks for both cohort kernels.
+  const std::uint64_t conv_ch = c.tensor(xbc_root).ne(0);
+  const ir::TensorDesc conv_out_d = DenseDesc(Encoding::kF32, {conv_ch, owners});
+  {
+    std::array<const ir::TensorDesc*, 10> cs{};
+    cs[0] = &c.tensor(xbc_root);
+    cs[1] = &c.tensor(seg0->conv_w);
+    cs[2] = &c.tensor(seg0->idx);
+    cs[3] = seg0->conv_bias.valid() ? &c.tensor(seg0->conv_bias) : nullptr;
+    for (std::uint64_t o = 0; o < owners; ++o) cs[4 + o] = &c.tensor(segs[o].hist_state);
+    const std::array<const ir::TensorDesc*, 1> co{&conv_out_d};
+    if (!Has(c, ir::Fused(FusedKind::kSsmOwnersConv), std::span(cs).first(4 + owners), co,
+             ir::ToBytes(conv_p))) {
+      return std::nullopt;
+    }
+  }
+  {
+    std::array<const ir::TensorDesc*, 11> ss{};
+    ss[0] = &conv_out_d;
+    ss[1] = &c.tensor(gate_root);
+    ss[2] = &c.tensor(dt_root);
+    ss[3] = &c.tensor(seg0->d_w);
+    ss[4] = &c.tensor(seg0->idx);
+    for (std::uint64_t o = 0; o < owners; ++o) ss[5 + o] = &c.tensor(segs[o].rec_state);
+    const std::array<const ir::TensorDesc*, 1> so{&c.tensor(c.node(final_node).out[0])};
+    if (!Has(c, ir::Fused(FusedKind::kSsmOwnersScan), std::span(ss).first(5 + owners), so,
+             ir::ToBytes(scan_p))) {
+      return std::nullopt;
+    }
+  }
+
+  std::array<TensorId, ir::kSsmOwnersMax> hist_states{};
+  std::array<TensorId, ir::kSsmOwnersMax> rec_states{};
+  std::array<NodeId, ir::kSsmOwnersMax> hist_stores{};
+  std::array<NodeId, ir::kSsmOwnersMax> rec_stores{};
+  for (std::uint64_t o = 0; o < owners; ++o) {
+    hist_states[o] = segs[o].hist_state;
+    rec_states[o] = segs[o].rec_state;
+    hist_stores[o] = segs[o].hist_store;
+    rec_stores[o] = segs[o].rec_store;
+  }
+  const TensorId conv_w = seg0->conv_w;
+  const TensorId conv_bias = seg0->conv_bias;
+  const TensorId d_w = seg0->d_w;
+  const TensorId idx = seg0->idx;
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(final_node));
+    ir::Builder& bb = r.builder();
+    std::array<TensorId, 10> csrc{};
+    csrc[0] = r.Map(xbc_root);
+    csrc[1] = r.Map(conv_w);
+    csrc[2] = r.Map(idx);
+    csrc[3] = conv_bias.valid() ? r.Map(conv_bias) : TensorId{};
+    for (std::uint64_t o = 0; o < owners; ++o) csrc[4 + o] = r.Map(hist_states[o]);
+    const TensorId conv_out =
+        bb.Fused(FusedKind::kSsmOwnersConv, std::span(csrc).first(4 + owners), conv_p)[0];
+
+    std::array<TensorId, 11> ssrc{};
+    ssrc[0] = conv_out;
+    ssrc[1] = r.Map(gate_root);
+    ssrc[2] = r.Map(dt_root);
+    ssrc[3] = r.Map(d_w);
+    ssrc[4] = r.Map(idx);
+    for (std::uint64_t o = 0; o < owners; ++o) ssrc[5 + o] = r.Map(rec_states[o]);
+    const TensorId scan_out =
+        bb.Fused(FusedKind::kSsmOwnersScan, std::span(ssrc).first(5 + owners), scan_p)[0];
+
+    r.Set(gr.node(final_node).out[0], scan_out);
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      r.Set(gr.node(hist_stores[o]).out[0], r.Map(hist_states[o]));
+      r.Set(gr.node(rec_stores[o]).out[0], r.Map(rec_states[o]));
+    }
+  };
+  return b.Finish({{final_node, 0}}, std::move(emit));
 }
 
 // ---------------------------------------------------------------- rewrite

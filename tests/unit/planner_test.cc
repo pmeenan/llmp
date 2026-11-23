@@ -6713,8 +6713,53 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeComputedDownScaleAndGeGlu) {
   const auto params = fused->Params<ir::MoeExpertsParams>();
   EXPECT_EQ(params.glu.kind, ir::GluKind::kGeGluTanh);
   EXPECT_FALSE(params.scale_input);
+  EXPECT_FALSE(params.ungated_relu2);
   EXPECT_FALSE(fused->source(5).valid());
   EXPECT_FALSE(fused->source(6).valid());
+}
+
+TEST(PlannerPatternCoverageTest, MoeExpertsTakeUngatedRelu2) {
+  const auto registry = Registry({Fake("test.moe", Any(ir::Fused(FusedKind::kMoeExperts)))});
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto x = b.Input(F32({8, 3}));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+  const auto weights = b.Input(F32({2, 3}));
+  const auto su = b.Weight(F32({4}), W(1));
+  const auto sd = b.Weight(F32({4}), W(2));
+  const auto gathered = [&](TensorId scales) {
+    return b.GetRows(b.Repeat(b.Reshape(scales, ir::ShapeOf({1, 4, 1})), ir::ShapeOf({1, 4, 3})),
+                     ids);
+  };
+  const auto input = b.Reshape(x, ir::ShapeOf({8, 1, 3}));
+  const auto up = b.Mul(b.MatMulId(b.Weight(F32({8, 5, 4}), W(3)), input, ids), gathered(su));
+  const auto r = b.Unary(up, ir::UnaryFn::kRelu);
+  const auto act = b.Mul(r, r);
+  const auto down = b.MatMulId(b.Weight(F32({5, 8, 4}), W(5)), act, ids);
+  const auto reduce = b.ExpertReduce(down, weights, ids, gathered(sd));
+  b.Output(reduce);
+  auto graph = Finish(b);
+  CheckRegisteredRewrite("moe_experts", graph, registry, true);
+  CheckMatcherRewrites("moe_experts", graph, registry);
+  const std::array changes{NumericalChange::kNvfp4ExpertIntermediates};
+  Policy policy = FixtureNumericalPolicy(graph, {}, changes);
+  policy.enabled.emplace_back("moe_experts");
+  const SelectionView view(registry, kDevice, policy, false, false);
+  const auto rewritten =
+      ApplyPatternTable(std::span(FindPattern("moe_experts"), 1), graph, view, nullptr);
+  ASSERT_TRUE(rewritten) << rewritten.error().detail;
+  const auto fused = std::ranges::find(rewritten->graph.nodes(),
+                                       ir::Fused(FusedKind::kMoeExperts), &ir::Node::key);
+  ASSERT_NE(fused, rewritten->graph.nodes().end());
+  const auto params = fused->Params<ir::MoeExpertsParams>();
+  EXPECT_TRUE(params.ungated_relu2);
+  EXPECT_EQ(params.hidden, 5U);
+  EXPECT_FALSE(params.scale_input);
+  EXPECT_FALSE(fused->source(5).valid());
+  EXPECT_FALSE(fused->source(6).valid());
+  EXPECT_FALSE(fused->source(7).valid());
+  EXPECT_TRUE(fused->source(8).valid());
+  EXPECT_TRUE(fused->source(9).valid());
 }
 
 // routed_experts takes components/moe.cc EmitExperts' gated, separate form
@@ -7927,6 +7972,147 @@ TEST(PlannerPatternCoverageTest, Bf16MoeDownRequiresQualifiedAuthorityAndCombine
             0);
 }
 
+TEST(PlannerPatternCoverageTest, SsmGateNormPreservesSiluGateAndNormReaders) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_gate_norm", Any(ir::Fused(FusedKind::kSsmGateNorm))));
+  const auto registry = Registry(std::move(implementations));
+  for (unsigned mutation = 0; mutation != 3; ++mutation) {
+    ir::Builder b;
+    const auto y = b.Input(F32({8, 4}));
+    const auto z = b.Input(F32({8, 4}));
+    const auto w = b.Weight(F32({8}), W(0));
+    const auto gate =
+        b.Unary(b.Cont(z), mutation == 1 ? ir::UnaryFn::kSigmoid : ir::UnaryFn::kSilu);
+    const auto gated = b.Mul(y, gate);
+    const auto g3 = b.Reshape(gated, ir::ShapeOf({4, 2, 4}));
+    const auto norm = b.RmsNorm(g3, 1e-5F);
+    const auto flat = b.Reshape(norm, ir::ShapeOf({8, 4}));
+    b.Output(b.Mul(flat, w));
+    if (mutation == 2) b.Output(norm);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("ssm_gate_norm", graph, registry, mutation == 0);
+    if (mutation == 0) CheckMatcherRewrites("ssm_gate_norm", graph, registry);
+  }
+}
+
+TEST(PlannerPatternCoverageTest, SsmChunkFoldsMamba2PrefillAndRefusesObservedConv) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  implementations.push_back(Fake("test.ssm_chunk", Any(ir::Fused(FusedKind::kSsmChunk))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kHeads = 2, kHd = 64, kSk = 128, kGroups = 1, kRows = 64;
+  constexpr std::uint64_t kInner = kHeads * kHd;
+  constexpr std::uint64_t kCh = kInner + (2 * kGroups * kSk);
+  constexpr std::uint64_t kEl = 4;
+  for (const bool observed_conv : {false, true}) {
+    ir::Builder b;
+    const auto xbc = b.Input(F32({kCh, kRows, 1}));
+    const auto gate = b.Input(F32({1, kHeads, kRows, 1}));
+    const auto dt = b.Input(F32({1, kHeads, kRows, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto cw = b.Weight(F32({4, kCh}), W(0));
+    const auto cb = b.Weight(F32({kCh}), W(1));
+    const auto dw = b.Weight(F32({kHeads}), W(2));
+    const auto hist_s = b.State(F32({3 * kCh, 1}), ir::StateRef{.tensor = 0});
+    const auto rec_s = b.State(F32({kSk * kHd * kHeads, 1}), ir::StateRef{.tensor = 1});
+    const auto h3 = b.Reshape(hist_s, ir::ShapeOf({3, kCh, 1}));
+    const auto inp = b.Concat(h3, b.Cont(b.Transpose(xbc)), 0);
+    const auto tail =
+        b.View(inp, ir::ShapeOf({3, kCh, 1}), {kEl, (3 + kRows) * kEl, (3 + kRows) * kCh * kEl,
+                                               (3 + kRows) * kCh * kEl},
+               kRows * kEl);
+    b.CacheStore(hist_s, b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+    const auto raw = b.Add(b.SsmConv(inp, cw), b.Reshape(cb, ir::ShapeOf({kCh, 1, 1})));
+    const auto conv = b.Unary(raw, ir::UnaryFn::kSilu);
+    const auto x_ssm =
+        b.View(conv, ir::ShapeOf({kHd, kHeads, kRows, 1}),
+               {kEl, kHd * kEl, kCh * kEl, kCh * kRows * kEl}, 0);
+    const auto b_ssm =
+        b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+               {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, kInner * kEl);
+    const auto c_ssm =
+        b.View(conv, ir::ShapeOf({kSk, kGroups, kRows, 1}),
+               {kEl, kSk * kEl, kCh * kEl, kCh * kRows * kEl}, (kInner + (kGroups * kSk)) * kEl);
+    const auto state = b.Reshape(rec_s, ir::ShapeOf({kSk, kHd, kHeads, 1}));
+    const auto ran =
+        b.Fused(FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt, state});
+    b.CacheStore(rec_s, b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+    const auto with_skip = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    b.Output(with_skip);
+    if (observed_conv) b.Output(conv);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("ssm_chunk", graph, registry, !observed_conv);
+    if (!observed_conv) CheckMatcherRewrites("ssm_chunk", graph, registry);
+  }
+}
+
+TEST(PlannerPatternCoverageTest, SsmOwnersJoinClosedMamba2DecodeChains) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.ssm_scan", Any(ir::Fused(FusedKind::kSsmScan))));
+  implementations.push_back(
+      Fake("test.ssm_owners_conv", Any(ir::Fused(FusedKind::kSsmOwnersConv))));
+  implementations.push_back(
+      Fake("test.ssm_owners_scan", Any(ir::Fused(FusedKind::kSsmOwnersScan))));
+  const auto registry = Registry(std::move(implementations));
+  constexpr std::uint64_t kHeads = 2, kHd = 64, kSk = 128, kGroups = 1, kOwners = 2;
+  constexpr std::uint64_t kInner = kHeads * kHd;
+  constexpr std::uint64_t kCh = kInner + (2 * kGroups * kSk);
+  constexpr std::uint64_t kEl = 4;
+  for (const bool same_state : {false, true}) {
+    ir::Builder b;
+    const auto xbc = b.Input(F32({kCh, kOwners, 1}));
+    const auto gate = b.Input(F32({1, kHeads, kOwners, 1}));
+    const auto dt = b.Input(F32({1, kHeads, kOwners, 1}));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    const auto cw = b.Weight(F32({4, kCh}), W(0));
+    const auto dw = b.Weight(F32({kHeads}), W(1));
+    std::array<ir::TensorId, kOwners> hist_s{}, rec_s{}, inps{}, outs{};
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      hist_s[o] = (same_state && o > 0)
+                      ? hist_s[0]
+                      : b.State(F32({3 * kCh, 1}),
+                                ir::StateRef{.tensor = static_cast<std::uint16_t>(2 * o)});
+      rec_s[o] = (same_state && o > 0)
+                     ? rec_s[0]
+                     : b.State(F32({kSk * kHd * kHeads, 1}),
+                               ir::StateRef{.tensor = static_cast<std::uint16_t>((2 * o) + 1)});
+      const auto h3 = b.Reshape(hist_s[o], ir::ShapeOf({3, kCh, 1}));
+      const auto x_o = b.View(xbc, ir::ShapeOf({kCh, 1, 1}),
+                              {kEl, kCh * kEl, kCh * kEl, kCh * kEl}, o * kCh * kEl);
+      inps[o] = b.Concat(h3, b.Cont(b.Transpose(x_o)), 0);
+      const auto tail =
+          b.View(inps[o], ir::ShapeOf({3, kCh, 1}),
+                 {kEl, 4 * kEl, 4 * kCh * kEl, 4 * kCh * kEl}, kEl);
+      b.CacheStore(hist_s[o], b.Reshape(b.Cont(tail), ir::ShapeOf({3 * kCh, 1})), idx);
+    }
+    for (std::uint64_t o = 0; o < kOwners; ++o) {
+      const auto conv = b.Unary(b.SsmConv(inps[o], cw), ir::UnaryFn::kSilu);
+      const auto x_ssm =
+          b.View(conv, ir::ShapeOf({kHd, kHeads, 1, 1}), {kEl, kHd * kEl, kCh * kEl, kCh * kEl}, 0);
+      const auto b_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
+                                {kEl, kSk * kEl, kCh * kEl, kCh * kEl}, kInner * kEl);
+      const auto c_ssm = b.View(conv, ir::ShapeOf({kSk, kGroups, 1, 1}),
+                                {kEl, kSk * kEl, kCh * kEl, kCh * kEl},
+                                (kInner + (kGroups * kSk)) * kEl);
+      const auto g_o = b.View(gate, ir::ShapeOf({1, kHeads, 1, 1}),
+                              {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
+      const auto dt_o = b.View(dt, ir::ShapeOf({1, kHeads, 1, 1}),
+                               {kEl, kEl, kHeads * kEl, kHeads * kEl}, o * kHeads * kEl);
+      const auto state = b.Reshape(rec_s[o], ir::ShapeOf({kSk, kHd, kHeads, 1}));
+      const auto ran =
+          b.Fused(FusedKind::kSsmScan,
+                  std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), g_o, dt_o, state});
+      b.CacheStore(rec_s[o], b.Reshape(ran[1], ir::ShapeOf({kSk * kHd * kHeads, 1})), idx);
+      outs[o] = b.Add(ran[0], b.Mul(x_ssm, b.Reshape(dw, ir::ShapeOf({1, kHeads, 1, 1}))));
+    }
+    b.Output(b.Concat(outs[0], outs[1], 2));
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("ssm_owners", graph, registry, !same_state);
+    if (!same_state) CheckMatcherRewrites("ssm_owners", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;
@@ -8118,6 +8304,12 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.ProductsOfOneInputShareItsPreparation"},
       {"grouped_stores", "PlannerBatchTest.ConsecutiveStoresRunAsOne",
        "PlannerBatchTest.ConsecutiveStoresRunAsOne"},
+      {"ssm_gate_norm", "PlannerPatternCoverageTest.SsmGateNormPreservesSiluGateAndNormReaders",
+       "PlannerPatternCoverageTest.SsmGateNormPreservesSiluGateAndNormReaders"},
+      {"ssm_chunk", "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv",
+       "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
+      {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains",
+       "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -8187,6 +8379,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"split_gated_residual",
        "PlannerPatternCoverageTest.SplitGatedResidualRequiresTanhAndPrivateIntermediates"},
       {"split_modulate", "PlannerPatternTest.SplitModulationAndGatedResidualFuseTheirConditioning"},
+      {"ssm_gate_norm", "PlannerPatternCoverageTest.SsmGateNormPreservesSiluGateAndNormReaders"},
+      {"ssm_chunk", "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
+      {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();

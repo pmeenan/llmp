@@ -57,6 +57,10 @@ struct GroupedGemm {
   std::uint64_t expert_stride = 0;
   std::uint64_t codes_offset = 0;
   std::uint64_t scales_offset = 0;
+  // Optional separate per-expert scale-atom array (when non-null, expert e's
+  // scales are at b_scales + e * b_scales_stride + scales_offset).
+  const void* b_scales = nullptr;
+  std::uint64_t b_scales_stride = 0;
   void* d = nullptr;
   // Device scratch of GroupedGemmScratch(groups) bytes, 256-byte aligned:
   // the groups' arguments, then CUTLASS's workspace.

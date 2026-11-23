@@ -1328,8 +1328,6 @@ Outputs DecomposeSsmScan(D& d, const ParamBytes& /*params*/) {
   return o;
 }
 
-// ---------------------------------------------------------------- fused kinds
-
 Outputs Many(std::initializer_list<TensorId> ids) {
   Outputs o;
   for (const TensorId id : ids) {
@@ -1337,6 +1335,211 @@ Outputs Many(std::initializer_list<TensorId> ids) {
   }
   return o;
 }
+
+Outputs DecomposeSsmGateNorm(D& d, const ParamBytes& params) {
+  if (!d.need(3, 3)) {
+    return {};
+  }
+  const auto p = Get<SsmGateNormParams>(params);
+  const TensorDesc& yd = d.t(d.s(0));
+  const TensorDesc& zd = d.t(d.s(1));
+  const TensorDesc& wd = d.t(d.s(2));
+  const std::uint64_t dim = yd.ne(0);
+  const std::uint64_t rows = yd.ne(1);
+  if (!d.check(p.groups != 0 && dim != 0 && dim % p.groups == 0 && yd.ne(2) == 1 && yd.ne(3) == 1 &&
+                   zd.shape().ne == yd.shape().ne && wd.shape().ne == S(dim).ne &&
+                   yd.format.encoding == format::Encoding::kF32 &&
+                   zd.format.encoding == format::Encoding::kF32 &&
+                   wd.format.encoding == format::Encoding::kF32,
+               GraphError::kShape, "F32 [D, T] y, z and [D] norm weight with groups dividing D")) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId gate_z = b.Unary(d.Packed(d.s(1)), UnaryFn::kSilu);
+  const TensorId gated = b.Mul(d.s(0), gate_z);
+  TensorId normed{};
+  if (p.groups > 1) {
+    const TensorId g3 = b.Reshape(gated, S(dim / p.groups, p.groups, rows));
+    normed = b.Reshape(b.RmsNorm(g3, p.eps), S(dim, rows));
+  } else {
+    normed = b.RmsNorm(gated, p.eps);
+  }
+  return One(b.Mul(normed, d.s(2)));
+}
+
+Outputs DecomposeSsmChunk(D& d, const ParamBytes& params) {
+  const auto p = Get<SsmChunkParams>(params);
+  const std::size_t expected = p.has_bias ? 8 : 7;
+  if (!d.need(expected, expected)) {
+    return {};
+  }
+  const TensorDesc& xd = d.t(d.s(0));
+  const TensorDesc& hd = d.t(d.s(1));
+  const TensorDesc& wd = d.t(d.s(2));
+  const TensorDesc& gd = d.t(d.s(3));
+  const TensorDesc& dtd = d.t(d.s(4));
+  const TensorDesc& sd = d.t(d.s(5));
+  const TensorDesc& dd = d.t(d.s(6));
+  const std::uint64_t d_inner = std::uint64_t{p.heads} * p.head_dim;
+  const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p.groups * p.state_size);
+  const std::uint64_t hist = p.conv - 1;
+  const std::uint64_t rows = xd.ne(1);
+  if (!d.check(xd.ne(0) == conv_ch && rows != 0 && xd.ne(2) == 1 && xd.ne(3) == 1 &&
+                   hd.ne(0) * hd.ne(1) * hd.ne(2) * hd.ne(3) == hist * conv_ch &&
+                   wd.shape().ne == S(p.conv, conv_ch).ne &&
+                   gd.shape().ne == S(1, p.heads, rows, 1).ne &&
+                   dtd.shape().ne == S(1, p.heads, rows, 1).ne &&
+                   sd.shape().ne == S(p.state_size, p.head_dim, p.heads, 1).ne &&
+                   dd.shape().ne == S(p.heads).ne &&
+                   (!p.has_bias || d.t(d.s(7)).shape().ne == S(conv_ch).ne),
+               GraphError::kShape, "valid Mamba2 chunk shapes")) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId xbc3 = b.Reshape(d.Packed(d.s(0)), S(conv_ch, rows, 1));
+  const TensorId cols = b.Cont(b.Transpose(xbc3));
+  const TensorId history = b.Reshape(d.Packed(d.s(1)), S(hist, conv_ch, 1));
+  const TensorId inp = b.Concat(history, cols, 0);
+  TensorId conv_raw = b.SsmConv(inp, d.s(2));
+  if (p.has_bias) {
+    conv_raw = b.Add(conv_raw, b.Reshape(d.s(7), S(conv_ch, 1, 1)));
+  }
+  const TensorId conv = b.Unary(conv_raw, UnaryFn::kSilu);
+  constexpr std::uint64_t el = 4;
+  const TensorId x_ssm =
+      b.View(conv, S(p.head_dim, p.heads, rows, 1),
+             Nb{el, p.head_dim * el, conv_ch * el, conv_ch * rows * el}, 0);
+  const TensorId b_ssm =
+      b.View(conv, S(p.state_size, p.groups, rows, 1),
+             Nb{el, p.state_size * el, conv_ch * el, conv_ch * rows * el}, d_inner * el);
+  const TensorId c_ssm =
+      b.View(conv, S(p.state_size, p.groups, rows, 1),
+             Nb{el, p.state_size * el, conv_ch * el, conv_ch * rows * el},
+             (d_inner + (std::uint64_t{p.groups} * p.state_size)) * el);
+  const Outputs ran = b.Fused(
+      FusedKind::kSsmScan,
+      std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), d.s(3), d.s(4), d.s(5)});
+  if (!b.ok()) {
+    return {};
+  }
+  const TensorId d_head = b.Reshape(d.s(6), S(1, p.heads, 1, 1));
+  const TensorId with_skip = b.Add(ran[0], b.Mul(x_ssm, d_head));
+  return Many({with_skip, ran[1]});
+}
+
+Outputs DecomposeSsmOwnersConv(D& d, const ParamBytes& params) {
+  const auto p = Get<SsmOwnersConvParams>(params);
+  if (!d.need(3, 4 + std::size_t{p.owners})) {
+    return {};
+  }
+  const TensorDesc& xd = d.t(d.s(0));
+  const TensorDesc& wd = d.t(d.s(1));
+  const std::uint64_t ch = xd.ne(0);
+  const std::uint64_t tot = xd.ne(1);
+  const std::uint64_t conv = wd.ne(0);
+  const std::uint64_t hist = conv - 1;
+  bool histories_valid = true;
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    histories_valid = histories_valid && d.s(4 + o).valid();
+  }
+  if (!d.check(ch != 0 && tot != 0 && p.owners != 0 && tot % p.owners == 0 && xd.ne(2) == 1 &&
+                   xd.ne(3) == 1 && conv >= 2 && wd.shape().ne == S(conv, ch).ne &&
+                   histories_valid && d.s(3).valid() == p.has_bias &&
+                   (!p.has_bias || d.t(d.s(3)).shape().ne == S(ch).ne),
+               GraphError::kShape, "valid Mamba2 owners conv shapes")) {
+    return {};
+  }
+  const std::uint64_t n = tot / p.owners;
+  Builder& b = d.b();
+  const TensorId x_packed = d.Packed(d.s(0));
+  const TensorDesc& xpd = d.t(x_packed);
+  TensorId joined{};
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    const TensorId x_o =
+        p.owners == 1
+            ? b.Reshape(x_packed, S(ch, n, 1))
+            : b.View(x_packed, S(ch, n, 1), Nb{xpd.nb[0], xpd.nb[1], xpd.nb[1] * n, xpd.nb[1] * n},
+                     o * n * xpd.nb[1]);
+    const TensorId hist_state = d.s(4 + o);
+    const TensorId h3 = b.Reshape(hist_state, S(hist, ch, 1));
+    const TensorId inp = b.Concat(h3, b.Cont(b.Transpose(x_o)), 0);
+    const TensorDesc& it = d.t(inp);
+    const TensorId tail = b.View(inp, S(hist, ch, 1), Nb{it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+                                 (it.ne(0) - hist) * it.nb[0]);
+    b.CacheStore(hist_state, b.Reshape(b.Cont(tail), S(hist * ch, 1)), d.s(2));
+    TensorId raw = b.SsmConv(inp, d.s(1));
+    if (p.has_bias) {
+      raw = b.Add(raw, b.Reshape(d.s(3), S(ch, 1, 1)));
+    }
+    const TensorId act = b.Reshape(b.Unary(raw, UnaryFn::kSilu), S(ch, n));
+    if (!b.ok()) {
+      return {};
+    }
+    joined = joined.valid() ? b.Concat(joined, act, 1) : act;
+  }
+  return One(joined);
+}
+
+Outputs DecomposeSsmOwnersScan(D& d, const ParamBytes& params) {
+  const auto p = Get<SsmOwnersScanParams>(params);
+  if (!d.need(5 + std::size_t{p.owners}, 5 + std::size_t{p.owners})) {
+    return {};
+  }
+  const TensorDesc& cd = d.t(d.s(0));
+  const std::uint64_t d_inner = std::uint64_t{p.heads} * p.head_dim;
+  const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p.groups * p.state_size);
+  const std::uint64_t tot = cd.ne(1);
+  if (!d.check(cd.ne(0) == conv_ch && tot != 0 && p.owners != 0 && tot % p.owners == 0 &&
+                   cd.ne(2) == 1 && cd.ne(3) == 1 &&
+                   d.t(d.s(1)).shape().ne == S(1, p.heads, tot, 1).ne &&
+                   d.t(d.s(2)).shape().ne == S(1, p.heads, tot, 1).ne &&
+                   d.t(d.s(3)).shape().ne == S(p.heads).ne,
+               GraphError::kShape, "valid Mamba2 owners scan shapes")) {
+    return {};
+  }
+  const std::uint64_t n = tot / p.owners;
+  constexpr std::uint64_t el = 4;
+  Builder& b = d.b();
+  const TensorId conv = d.Packed(d.s(0));
+  const TensorId d_head = b.Reshape(d.s(3), S(1, p.heads, 1, 1));
+  const auto slice_gate = [&](TensorId t, std::uint32_t o) {
+    if (p.owners == 1) return t;
+    const TensorDesc& td = d.t(t);
+    return b.View(t, S(1, p.heads, n, 1), Nb{td.nb[0], td.nb[1], td.nb[2], td.nb[2] * n},
+                  o * n * td.nb[2]);
+  };
+  TensorId joined{};
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    const std::uint64_t base = o * n * conv_ch * el;
+    const TensorId x_ssm =
+        b.View(conv, S(p.head_dim, p.heads, n, 1),
+               Nb{el, p.head_dim * el, conv_ch * el, conv_ch * n * el}, base);
+    const TensorId b_ssm =
+        b.View(conv, S(p.state_size, p.groups, n, 1),
+               Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el}, base + (d_inner * el));
+    const TensorId c_ssm = b.View(
+        conv, S(p.state_size, p.groups, n, 1),
+        Nb{el, p.state_size * el, conv_ch * el, conv_ch * n * el},
+        base + ((d_inner + (std::uint64_t{p.groups} * p.state_size)) * el));
+    const TensorId state_leaf = d.s(5 + o);
+    const TensorId state = b.Reshape(state_leaf, S(p.state_size, p.head_dim, p.heads, 1));
+    const Outputs ran =
+        b.Fused(FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), slice_gate(d.s(1), o),
+                           slice_gate(d.s(2), o), state});
+    if (!b.ok()) {
+      return {};
+    }
+    b.CacheStore(state_leaf,
+                 b.Reshape(ran[1], S(std::uint64_t{p.state_size} * p.head_dim * p.heads, 1)),
+                 d.s(4));
+    const TensorId with_skip = b.Add(ran[0], b.Mul(x_ssm, d_head));
+    joined = joined.valid() ? b.Concat(joined, with_skip, 2) : with_skip;
+  }
+  return One(joined);
+}
+
+// ---------------------------------------------------------------- fused kinds
 
 Outputs DupUpAdd(D& d, const DupUpParams& p) {
   if (!d.need(2, 2)) {
@@ -1909,22 +2112,37 @@ Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
     x = b.Mul(b.Repeat(x, S(xt.ne(0), u, t)), b.Reshape(d.Packed(d.s(4)), S(1, u, t)));
     weights = b.Fill(S(u, t), 1.0F);
   }
-  const TensorId pair = b.MatMulId(d.s(0), x, d.s(3));
-  if (!b.ok() || !d.check(d.t(pair).ne(0) == 2 * f, GraphError::kShape,
-                          "a stacked gate and up of twice the hidden width")) {
-    return {};
+  TensorId act{};
+  if (p.ungated_relu2) {
+    TensorId up = b.MatMulId(d.s(0), x, d.s(3));
+    if (!b.ok() || !d.check(d.t(up).ne(0) == f, GraphError::kShape,
+                            "an ungated up product of the hidden width")) {
+      return {};
+    }
+    if (d.s(8).valid()) {
+      up = b.Mul(up, ScaleRows(d, d.s(8), d.s(3)));
+    }
+    const TensorId r = b.Unary(up, UnaryFn::kRelu);
+    act = b.Mul(r, r);
+  } else {
+    const TensorId pair = b.MatMulId(d.s(0), x, d.s(3));
+    if (!b.ok() || !d.check(d.t(pair).ne(0) == 2 * f, GraphError::kShape,
+                            "a stacked gate and up of twice the hidden width")) {
+      return {};
+    }
+    const TensorDesc pt = d.t(pair);
+    const Nb nb{pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2] * t};
+    TensorId gate = b.View(pair, S(f, u, t), nb, 0);
+    TensorId up = b.View(pair, S(f, u, t), nb, f * pt.nb[0]);
+    if (d.s(7).valid()) {
+      gate = b.Mul(gate, ScaleRows(d, d.s(7), d.s(3)));
+    }
+    if (d.s(8).valid()) {
+      up = b.Mul(up, ScaleRows(d, d.s(8), d.s(3)));
+    }
+    act = b.Glu(gate, up, p.glu);
   }
-  const TensorDesc pt = d.t(pair);
-  const Nb nb{pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2] * t};
-  TensorId gate = b.View(pair, S(f, u, t), nb, 0);
-  TensorId up = b.View(pair, S(f, u, t), nb, f * pt.nb[0]);
-  if (d.s(7).valid()) {
-    gate = b.Mul(gate, ScaleRows(d, d.s(7), d.s(3)));
-  }
-  if (d.s(8).valid()) {
-    up = b.Mul(up, ScaleRows(d, d.s(8), d.s(3)));
-  }
-  const TensorId down = b.MatMulId(d.s(1), b.Glu(gate, up, p.glu), d.s(3));
+  const TensorId down = b.MatMulId(d.s(1), act, d.s(3));
   const TensorId routed = b.ExpertReduce(down, weights, d.s(3), d.s(9));
   if (!d.s(5).valid()) {
     if (!d.check(!d.s(6).valid(), GraphError::kShape,

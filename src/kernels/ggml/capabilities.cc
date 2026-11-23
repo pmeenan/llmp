@@ -565,6 +565,31 @@ constexpr std::array<Rule, 8> kGatedDeltaRules = {
      {.operand = 5, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kSsmGateNormRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 9> kSsmChunkRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = 6, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kSsmOwnersConvRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kSsmOwnersScanRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 
 // kRoute's logits; kExpertReduce's (x, w, ids, scale).
 constexpr std::array<Rule, 1> kRouteLogits = kF32In;
@@ -3801,6 +3826,176 @@ bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
 bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
 
 bool AcceptsSsmScan(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
+
+bool AcceptsSsmGateNorm(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::SsmGateNormParams>(q);
+  const auto* y = Operand(q, 0);
+  const auto* z = Operand(q, 1);
+  const auto* w = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || !y || !z || !w || !out || Has(q, 3) || Has(q, kOut + 1)) return false;
+  if (p->groups == 0 || !(p->eps >= 0.0F) || !std::isfinite(p->eps)) return false;
+  const std::uint64_t dim = y->ne[0];
+  const std::uint64_t rows = y->ne[1];
+  if (dim == 0 || rows == 0 || dim % p->groups != 0 || y->ne[2] != 1 || y->ne[3] != 1 ||
+      z->ne != y->ne || w->ne[0] != dim || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+      out->ne != y->ne) {
+    return false;
+  }
+  if (y->memory && !PackedOf(y, 4)) return false;
+  if (w->memory && !PackedOf(w, 4)) return false;
+  if (z->memory && (z->memory->nb[0] != 4 || z->memory->nb[1] < dim * 4 || z->memory->nb[1] % 4 != 0)) {
+    return false;
+  }
+  return true;
+}
+
+bool AcceptsSsmChunk(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::SsmChunkParams>(q);
+  const auto* xbc = Operand(q, 0);
+  const auto* hist = Operand(q, 1);
+  const auto* cw = Operand(q, 2);
+  const auto* gate = Operand(q, 3);
+  const auto* dt = Operand(q, 4);
+  const auto* state = Operand(q, 5);
+  const auto* dh = Operand(q, 6);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if (!p || !xbc || !hist || !cw || !gate || !dt || !state || !dh || !out0 || !out1 ||
+      Has(q, kOut + 2) || Has(q, 8) || Has(q, 7) != p->has_bias) {
+    return false;
+  }
+  if (p->heads == 0 || p->heads > 65535 || p->head_dim == 0 || p->head_dim % 64 != 0 ||
+      p->state_size != 128 || p->groups == 0 || p->heads % p->groups != 0 || p->conv != 4) {
+    return false;
+  }
+  const std::uint64_t d_inner = std::uint64_t{p->heads} * p->head_dim;
+  const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p->groups * p->state_size);
+  const std::uint64_t nt = xbc->ne[1];
+  if (nt < 64 || xbc->ne[0] != conv_ch || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
+      hist->ne[0] * hist->ne[1] * hist->ne[2] * hist->ne[3] != 3 * conv_ch ||
+      !ShapedOperand(q, 2, {4, conv_ch, 1, 1}) ||
+      !ShapedOperand(q, 3, {1, p->heads, nt, 1}) || !ShapedOperand(q, 4, {1, p->heads, nt, 1}) ||
+      !ShapedOperand(q, 5, {p->state_size, p->head_dim, p->heads, 1}) ||
+      !ShapedOperand(q, 6, {p->heads, 1, 1, 1}) ||
+      !ShapedOperand(q, kOut, {p->head_dim, p->heads, nt, 1}) ||
+      !ShapedOperand(q, kOut + 1, {p->state_size, p->head_dim, p->heads, 1})) {
+    return false;
+  }
+  if (p->has_bias) {
+    const auto* cb = Operand(q, 7);
+    if (!cb || cb->encoding != Encoding::kF32 || cb->layout != Layout::kDense ||
+        !ShapedOperand(q, 7, {conv_ch, 1, 1, 1}) || (cb->memory && !PackedOf(cb, 4))) {
+      return false;
+    }
+  }
+  if (xbc->memory &&
+      (xbc->memory->nb[0] != 4 || xbc->memory->nb[1] < conv_ch * 4 || xbc->memory->nb[1] % 4 != 0)) {
+    return false;
+  }
+  for (const std::uint8_t at : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{5}, std::uint8_t{6}}) {
+    const auto* op = Operand(q, at);
+    if (op->memory && !PackedOf(op, 4)) return false;
+  }
+  if (gate->memory &&
+      (gate->memory->nb[0] != 4 || gate->memory->nb[1] % 4 != 0 || gate->memory->nb[2] % 4 != 0)) {
+    return false;
+  }
+  if (dt->memory &&
+      (dt->memory->nb[0] != 4 || dt->memory->nb[1] % 4 != 0 || dt->memory->nb[2] % 4 != 0)) {
+    return false;
+  }
+  return true;
+}
+
+bool AcceptsSsmOwnersConv(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::SsmOwnersConvParams>(q);
+  const auto* xbc = Operand(q, 0);
+  const auto* cw = Operand(q, 1);
+  const auto* idx = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || !xbc || !cw || !idx || !out || Has(q, kOut + 1) || p->owners == 0 ||
+      p->owners > ir::kSsmOwnersMax || Has(q, 3) != p->has_bias ||
+      Has(q, static_cast<std::uint8_t>(4 + p->owners))) {
+    return false;
+  }
+  const std::uint64_t conv_ch = xbc->ne[0];
+  const std::uint64_t tot = xbc->ne[1];
+  if (conv_ch == 0 || tot == 0 || tot % p->owners != 0 || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
+      !ShapedOperand(q, 1, {4, conv_ch, 1, 1}) || !ShapedOperand(q, kOut, {conv_ch, tot, 1, 1})) {
+    return false;
+  }
+  if (p->has_bias) {
+    const auto* cb = Operand(q, 3);
+    if (!cb || cb->encoding != Encoding::kF32 || cb->layout != Layout::kDense ||
+        !ShapedOperand(q, 3, {conv_ch, 1, 1, 1}) || (cb->memory && !PackedOf(cb, 4))) {
+      return false;
+    }
+  }
+  if (xbc->memory &&
+      (xbc->memory->nb[0] != 4 || xbc->memory->nb[1] < conv_ch * 4 || xbc->memory->nb[1] % 4 != 0)) {
+    return false;
+  }
+  if (cw->memory && !PackedOf(cw, 4)) return false;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* h = Operand(q, static_cast<std::uint8_t>(4 + o));
+    if (!h || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
+        h->ne[0] * h->ne[1] * h->ne[2] * h->ne[3] != 3 * conv_ch ||
+        (h->memory && !PackedOf(h, 4))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool AcceptsSsmOwnersScan(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::SsmOwnersScanParams>(q);
+  const auto* conv = Operand(q, 0);
+  const auto* gate = Operand(q, 1);
+  const auto* dt = Operand(q, 2);
+  const auto* dh = Operand(q, 3);
+  const auto* idx = Operand(q, 4);
+  const auto* out = Operand(q, kOut);
+  if (!p || !conv || !gate || !dt || !dh || !idx || !out || Has(q, kOut + 1) || p->owners == 0 ||
+      p->owners > ir::kSsmOwnersMax || p->heads == 0 || p->heads > 65535 || p->head_dim == 0 ||
+      p->state_size == 0 || p->groups == 0 || p->heads % p->groups != 0 ||
+      Has(q, static_cast<std::uint8_t>(5 + p->owners))) {
+    return false;
+  }
+  const std::uint64_t d_inner = std::uint64_t{p->heads} * p->head_dim;
+  const std::uint64_t conv_ch = d_inner + (std::uint64_t{2} * p->groups * p->state_size);
+  const std::uint64_t tot = conv->ne[1];
+  if (conv->ne[0] != conv_ch || tot == 0 || tot % p->owners != 0 || conv->ne[2] != 1 ||
+      conv->ne[3] != 1 || !ShapedOperand(q, 1, {1, p->heads, tot, 1}) ||
+      !ShapedOperand(q, 2, {1, p->heads, tot, 1}) || !ShapedOperand(q, 3, {p->heads, 1, 1, 1}) ||
+      !ShapedOperand(q, kOut, {p->head_dim, p->heads, tot, 1})) {
+    return false;
+  }
+  if (conv->memory && !PackedOf(conv, 4)) return false;
+  if (dh->memory && !PackedOf(dh, 4)) return false;
+  if (gate->memory &&
+      (gate->memory->nb[0] != 4 || gate->memory->nb[1] % 4 != 0 || gate->memory->nb[2] % 4 != 0)) {
+    return false;
+  }
+  if (dt->memory &&
+      (dt->memory->nb[0] != 4 || dt->memory->nb[1] % 4 != 0 || dt->memory->nb[2] % 4 != 0)) {
+    return false;
+  }
+  const std::uint64_t state_elems = std::uint64_t{p->state_size} * d_inner;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* s = Operand(q, static_cast<std::uint8_t>(5 + o));
+    if (!s || s->encoding != Encoding::kF32 || s->layout != Layout::kDense ||
+        s->ne[0] * s->ne[1] * s->ne[2] * s->ne[3] != state_elems ||
+        (s->memory && !PackedOf(s, 4))) {
+      return false;
+    }
+  }
+  return true;
+}
 // llmp.qsa.prep: the interleaved multi-section rotation of 64 dimensions,
 // heads of whole warps from 64 to 512 values.
 bool QsaRope(const ir::RopeParams& r) {
@@ -4094,17 +4289,22 @@ bool AcceptsMoeRouter(const ex::CapabilityQuery& q) {
 // W4A16 products.
 bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
-  if (!Built(q) || q.arch != kCutlassArch || !p ||
-      (p->glu.kind != ir::GluKind::kSwiGlu && p->glu.kind != ir::GluKind::kSwiGluSoftcap &&
-       p->glu.kind != ir::GluKind::kGeGluTanh) ||
-      p->glu.swapped || !Has(q, 7) || !Has(q, 8) || !Has(q, 9))
-    return false;
-  if (p->glu.kind == ir::GluKind::kSwiGluSoftcap &&
-      (!std::isfinite(p->glu.limit) || !(p->glu.limit > 0.0F) ||
-       !std::isfinite(p->glu.up_limit) || !(p->glu.up_limit > 0.0F)))
-    return false;
+  if (!Built(q) || q.arch != kCutlassArch || !p || !Has(q, 8) || !Has(q, 9)) return false;
+  if (p->ungated_relu2) {
+    if (Has(q, 7)) return false;
+  } else {
+    if ((p->glu.kind != ir::GluKind::kSwiGlu && p->glu.kind != ir::GluKind::kSwiGluSoftcap &&
+         p->glu.kind != ir::GluKind::kGeGluTanh) ||
+        p->glu.swapped || !Has(q, 7))
+      return false;
+    if (p->glu.kind == ir::GluKind::kSwiGluSoftcap &&
+        (!std::isfinite(p->glu.limit) || !(p->glu.limit > 0.0F) ||
+         !std::isfinite(p->glu.up_limit) || !(p->glu.up_limit > 0.0F)))
+      return false;
+  }
   if (!Has(q, 5) && Has(q, 6)) return false;
-  if (p->glu.kind == ir::GluKind::kSwiGlu && !p->scale_input && Has(q, 6)) return true;
+  if (!p->ungated_relu2 && p->glu.kind == ir::GluKind::kSwiGlu && !p->scale_input && Has(q, 6))
+    return true;
   // Per linear: both expert tables' checkpoint declared them W4A4 (their
   // formats' fp4_inputs), and the stage's policy names it.
   const auto* gate_up = Operand(q, 0);
@@ -5671,6 +5871,21 @@ const std::array kEntries = {
     Entry{kSsmScanName, Cap(F(FusedKind::kSsmScan), kGatedDeltaRules, &AcceptsSsmScan, false),
           "; selectable for the build's SASS architectures: Mamba2 SSD recurrence over [sk, sv] "
           "state"},
+    Entry{kSsmGateNormName,
+          Cap(F(FusedKind::kSsmGateNorm), kSsmGateNormRules, &AcceptsSsmGateNorm, true),
+          "; selectable for the build's SASS architectures: fused y * silu(z) + grouped RMSNorm * "
+          "w"},
+    Entry{kSsmChunkName, Cap(F(FusedKind::kSsmChunk), kSsmChunkRules, &AcceptsSsmChunk, false),
+          "; selectable for the build's SASS architectures: fused Mamba2 prefill conv + SSD + "
+          "skip for state_size 128, head_dim % 64 == 0, >= 64 tokens"},
+    Entry{kSsmOwnersConvName,
+          Cap(F(FusedKind::kSsmOwnersConv), kSsmOwnersConvRules, &AcceptsSsmOwnersConv, true),
+          "; selectable for the build's SASS architectures: multi-owner Mamba2 decode conv + "
+          "in-place history update for 1 to 6 owners"},
+    Entry{kSsmOwnersScanName,
+          Cap(F(FusedKind::kSsmOwnersScan), kSsmOwnersScanRules, &AcceptsSsmOwnersScan, false),
+          "; selectable for the build's SASS architectures: multi-owner Mamba2 decode SSD + skip "
+          "+ in-place state update for 1 to 6 owners"},
     Entry{kQsaPrepName,
           Cap(F(FusedKind::kRmsNormMulRope), kNormMulRope, &AcceptsQsaPrep, true, {}, 1),
           "; selectable for the build's SASS architectures: the interleaved multi-section "

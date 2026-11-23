@@ -192,6 +192,10 @@ enum class LlmpOp : std::uint8_t {
   kGdnOwnersStep,
   kGdnChunk,
   kGdnGateProducts,
+  kSsmGateNorm,
+  kSsmChunk,
+  kSsmOwnersConv,
+  kSsmOwnersScan,
 };
 
 class LaunchContext;
@@ -755,6 +759,32 @@ std::expected<void, KernelFailure> RunGdnOwnersStep(LaunchContext& launch, ggml_
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
 
+// Mamba2 SSM fusions (ir kSsmGateNorm, kSsmChunk, kSsmOwnersConv, kSsmOwnersScan).
+inline constexpr int kSsmOwnersMax = 6;
+ggml_tensor* SsmGateNorm(ggml_context* context, ggml_tensor* y, ggml_tensor* z, ggml_tensor* w,
+                         std::int64_t groups, float eps);
+std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSsmGateNorm(LaunchContext& launch, ggml_tensor* node);
+
+ggml_tensor* SsmChunk(ggml_context* context, ggml_tensor* xbc, ggml_tensor* history,
+                      ggml_tensor* conv_w, ggml_tensor* gate, ggml_tensor* dt, ggml_tensor* state,
+                      ggml_tensor* d_head, ggml_tensor* conv_bias, std::int64_t heads,
+                      std::int64_t head_dim, std::int64_t state_size, std::int64_t groups);
+std::expected<void, KernelFailure> CheckSsmChunk(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSsmChunk(LaunchContext& launch, ggml_tensor* node);
+
+ggml_tensor* SsmOwnersConv(ggml_context* context, ggml_tensor* xbc, ggml_tensor* conv_w,
+                           ggml_tensor* conv_bias, std::span<ggml_tensor* const> histories);
+std::expected<void, KernelFailure> CheckSsmOwnersConv(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSsmOwnersConv(LaunchContext& launch, ggml_tensor* node);
+
+ggml_tensor* SsmOwnersScan(ggml_context* context, ggml_tensor* conv, ggml_tensor* gate,
+                           ggml_tensor* dt, ggml_tensor* d_head,
+                           std::span<ggml_tensor* const> states, std::int64_t heads,
+                           std::int64_t head_dim, std::int64_t state_size, std::int64_t groups);
+std::expected<void, KernelFailure> CheckSsmOwnersScan(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSsmOwnersScan(LaunchContext& launch, ggml_tensor* node);
+
 // llmp.rms_norm_mul_f16: the nodes of ggml.rms_norm_mul.fused (norm, mul) and
 // the ggml.convert of the mul's F32 rows to F16 (copy) that follows it, one
 // launch writing both the mul's F32 rows and the copy's F16 destination with
@@ -905,6 +935,15 @@ ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunSsmScan(LaunchContext& launch, ggml_tensor* node);
+// Chunked Tensor Core Mamba2 SSD scan launcher (ssm_chunked.cu): returns true
+// when the shape is eligible (tokens >= 64, sk == 128, sv % 64 == 0,
+// g_channels == 1) and the chunked kernel was launched.
+bool TryLaunchSsmScanChunked(void* stream, const float* q, const float* k, const float* v,
+                             const float* g, const float* beta, const float* state_in, float* dst,
+                             float* state_out, int heads, int qk_heads, int tokens, int sk, int sv,
+                             int g_channels, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
+                             std::int64_t sv2, std::int64_t sg1, std::int64_t sg2, std::int64_t sb1,
+                             std::int64_t sb2);
 
 ggml_tensor* GatedDeltaNetRect(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
                                ggml_tensor* v, ggml_tensor* g, ggml_tensor* beta,
@@ -953,10 +992,10 @@ ggml_tensor* MoeRoute(ggml_context* context, ggml_tensor* ids, std::int64_t expe
 ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* route);
 ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
                      ggml_tensor* weights, std::int64_t n, std::uint64_t codes_offset,
-                     std::uint64_t scales_offset);
-// GLU formula for llmp.moe.glu_quantize and llmp.moe.gemv (SwiGLU /
-// softcapped SwiGLU when gate_cap > 0, or GELU-tanh GLU).
-enum class MoeGluKind : std::int32_t { kSwiGlu = 0, kGeGluTanh = 1 };
+                     std::uint64_t scales_offset, ggml_tensor* weight_scales = nullptr);
+// Activation formula for llmp.moe.glu_quantize and llmp.moe.gemv (SwiGLU /
+// softcapped SwiGLU when gate_cap > 0, GELU-tanh GLU, or ungated squared ReLU).
+enum class MoeGluKind : std::int32_t { kSwiGlu = 0, kGeGluTanh = 1, kRelu2 = 2 };
 
 // `slot_weights` F32 [1, used, t] (or null): each slot's gate and up
 // products times its weight first (input-scaled routing: the activation
@@ -972,7 +1011,8 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
                               ggml_tensor* shared, ggml_tensor* shared_gate);
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
-                     std::uint64_t codes_offset, std::uint64_t scales_offset);
+                     std::uint64_t codes_offset, std::uint64_t scales_offset,
+                     ggml_tensor* weight_scales = nullptr);
 // llmp.moe.gemv's GLU form over a block of 2 · f rows (gate rows,
 // then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]) (or
 // softcapped SwiGLU when gate_cap > 0, or GELU-tanh GLU when kGeGluTanh),
@@ -984,8 +1024,15 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
                            std::uint64_t scales_offset, ggml_tensor* slot_weights = nullptr,
                            float gate_cap = 0.0f, float up_cap = 0.0f,
                            MoeGluKind glu_kind = MoeGluKind::kSwiGlu);
-// Whether a llmp.moe.gemv node is the SwiGLU form.
+// llmp.moe.gemv's ungated squared-ReLU form over f rows with separate codes
+// and scale-atom expert arrays: relu(up · up_scale[e])^2, F32 [f, used, t].
+ggml_tensor* MoeGemvRelu2(ggml_context* context, ggml_tensor* codes, ggml_tensor* weight_scales,
+                          ggml_tensor* x, ggml_tensor* ids, std::int64_t f, ggml_tensor* up_scale,
+                          ggml_tensor* slot_weights = nullptr);
+// Whether a llmp.moe.gemv node is the SwiGLU, separate-scales, or Relu2 form.
 bool IsMoeGemvSwiglu(const ggml_tensor* node);
+bool IsMoeGemvSeparateScales(const ggml_tensor* node);
+bool IsMoeGemvRelu2(const ggml_tensor* node);
 // The most tokens a graph's own llmp.moe.gemv takes (past them, the
 // grouped GEMM), and the most the kernel takes: a wave's shared products.
 inline constexpr std::int64_t kMoeGemvTokens = 8;

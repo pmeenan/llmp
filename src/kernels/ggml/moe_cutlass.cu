@@ -131,7 +131,11 @@ __global__ void SetupGroups(Arrays arrays, GroupedGemm gemm) {
   arrays.sfa[e] = reinterpret_cast<const ElementSF*>(
       sfa + (static_cast<std::uint64_t>(gemm.sf_rows[e]) * static_cast<std::uint64_t>(k / 16)));
   arrays.b[e] = reinterpret_cast<const typename Gemm::ElementB*>(w + gemm.codes_offset);
-  arrays.sfb[e] = reinterpret_cast<const ElementSF*>(w + gemm.scales_offset);
+  const auto* ws = gemm.b_scales != nullptr
+                       ? static_cast<const std::uint8_t*>(gemm.b_scales) +
+                             (static_cast<std::uint64_t>(e) * gemm.b_scales_stride)
+                       : w;
+  arrays.sfb[e] = reinterpret_cast<const ElementSF*>(ws + gemm.scales_offset);
   arrays.d[e] = static_cast<ElementD*>(gemm.d) +
                 (static_cast<std::uint64_t>(gemm.offsets[e]) * static_cast<std::uint64_t>(n));
   arrays.stride_a[e] = cutlass::make_cute_packed_stride(StrideA{}, {m, k, 1});

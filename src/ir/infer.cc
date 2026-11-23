@@ -1687,7 +1687,8 @@ static_assert(offsetof(ProductParams, reserved) == 2 && offsetof(HcParams, reser
 static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, reserved) == 2 &&
               offsetof(MoeExpertsParams, glu) == 0 &&
               offsetof(MoeExpertsParams, scale_input) == 16 &&
-              offsetof(MoeExpertsParams, reserved) == 17);
+              offsetof(MoeExpertsParams, ungated_relu2) == 17 &&
+              offsetof(MoeExpertsParams, reserved) == 18);
 static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, reserved) == 2);
 static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_any) == 18 &&
               offsetof(AttnParams, reserved) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
@@ -1788,6 +1789,55 @@ Checked ValidateGdnConv(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateSsmGateNorm(const Ctx& c) {
+  const auto p = c.params<SsmGateNormParams>();
+  if (!(p.eps >= 0.0f) || !Finite(p.eps) || p.groups == 0) {
+    return Fail(GraphError::kParams, c, "non-negative finite eps and positive groups");
+  }
+  return {};
+}
+Checked ValidateSsmChunk(const Ctx& c) {
+  LLMP_TRY(Bool(c, 20));
+  LLMP_TRY(Zero(c, 21, 3));
+  const auto p = c.params<SsmChunkParams>();
+  if (p.heads == 0 || p.head_dim == 0 || p.state_size == 0 || p.groups == 0 ||
+      p.heads % p.groups != 0 || p.conv < 2) {
+    return Fail(GraphError::kParams, c, "valid Mamba2 dimensions and conv >= 2");
+  }
+  const std::size_t expected = p.has_bias ? 8 : 7;
+  if (c.count() != expected) {
+    return Fail(GraphError::kArity, c, "7 sources without conv_bias or 8 with conv_bias");
+  }
+  return {};
+}
+Checked ValidateSsmOwnersConv(const Ctx& c) {
+  LLMP_TRY(Bool(c, 4));
+  LLMP_TRY(Zero(c, 5, 3));
+  const auto p = c.params<SsmOwnersConvParams>();
+  if (p.owners == 0 || p.owners > kSsmOwnersMax || c.count() != 4 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "a history for each of its owners");
+  }
+  if ((c.src(3) != nullptr) != p.has_bias) {
+    return Fail(GraphError::kArity, c, "conv_bias must match has_bias");
+  }
+  for (std::uint32_t o = 0; o < p.owners; ++o) {
+    if (c.src(4 + o) == nullptr) {
+      return Fail(GraphError::kArity, c, "every owner history must be present");
+    }
+  }
+  return {};
+}
+Checked ValidateSsmOwnersScan(const Ctx& c) {
+  const auto p = c.params<SsmOwnersScanParams>();
+  if (p.heads == 0 || p.head_dim == 0 || p.state_size == 0 || p.groups == 0 ||
+      p.heads % p.groups != 0) {
+    return Fail(GraphError::kParams, c, "valid Mamba2 dimensions");
+  }
+  if (p.owners == 0 || p.owners > kSsmOwnersMax || c.count() != 5 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "a state for each of its owners");
+  }
+  return {};
+}
 Checked ValidateSplitModulate(const Ctx& c) {
   return NormEps(c, c.params<SplitModulateParams>().eps);
 }
@@ -1795,11 +1845,12 @@ Checked ValidateFlag1Reserved2(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   return Zero(c, 2, 2);
 }
-// kMoeExperts: its GLU's flag and scale_input, their reserved bytes zero.
+// kMoeExperts: its GLU's flag, scale_input and ungated_relu2, their reserved bytes zero.
 Checked ValidateMoeExperts(const Ctx& c) {
   LLMP_TRY(ValidateFlag1Reserved2(c));
   LLMP_TRY(Bool(c, 16));
-  return Zero(c, 17, 3);
+  LLMP_TRY(Bool(c, 17));
+  return Zero(c, 18, 2);
 }
 // The other kinds of MoeExpertsParams: no scale_input (bytes 16-19 zero).
 Checked ValidateMoeParams(const Ctx& c) {

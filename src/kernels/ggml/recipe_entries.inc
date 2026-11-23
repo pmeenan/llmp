@@ -1210,6 +1210,29 @@ LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan)
                  ([](ConstNodes n) { return CheckSsmScan(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSsmScan(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.ssm.gate_norm", llmp::ir::Fused(llmp::ir::FusedKind::kSsmGateNorm),
+                 "SsmGateNormKernel: fused y * silu(z) + grouped RMSNorm * norm_w reading strided z",
+                 1, ([](ConstNodes n) { return CheckSsmGateNorm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSsmGateNorm(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.ssm.chunk", llmp::ir::Fused(llmp::ir::FusedKind::kSsmChunk),
+                 "SsmChunkedFusedKernel: fused 4-tap conv + opt bias + SiLU + 64-token Tensor Core "
+                 "Mamba2 SSD scan + skip connection reading strided xbc directly",
+                 1, ([](ConstNodes n) { return CheckSsmChunk(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSsmChunk(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.ssm.owners_conv", llmp::ir::Fused(llmp::ir::FusedKind::kSsmOwnersConv),
+                 "SsmOwnersConvKernel: multi-owner 4-tap conv + opt bias + SiLU with in-place "
+                 "history update reading strided xbc directly",
+                 1, ([](ConstNodes n) { return CheckSsmOwnersConv(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSsmOwnersConv(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.ssm.owners_scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmOwnersScan),
+                 "SsmOwnersScanKernel: multi-owner Mamba2 SSD recurrence + skip connection with "
+                 "in-place state update",
+                 1, ([](ConstNodes n) { return CheckSsmOwnersScan(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSsmOwnersScan(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gdn.rect", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
                  "rectangular gated delta net recurrence over [sk, sv] state per head", 1,
                  ([](ConstNodes n) { return CheckGatedDeltaNetRect(n[0]); }),

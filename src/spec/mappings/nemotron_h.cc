@@ -445,6 +445,13 @@ constexpr std::array<std::string_view, 14> kNemotronHIgnoredTensors{
     "backbone.layers.{layer}.mixer.experts.{expert}.down_proj.input_scale",
 };
 
+// Joined prompt chunks up to 4,096 rows (F11-NEMOTRON-SPEED): amortizes
+// 512-expert MoE and dense weight reads across concurrent prefills while
+// preserving per-owner Mamba2/KV state and 4-slot greedy_ok.
+constexpr std::array kNemotronHPolicies = {
+    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 4096},
+};
+
 constexpr Mapping kNemotronHMapping{
     .architecture = "nemotron_h",
     .source_architectures = kNemotronHSourceArchitectures,
@@ -459,7 +466,7 @@ constexpr Mapping kNemotronHMapping{
     .tensors = kNemotronHTensors,
     .params = kNemotronHParams,
     .folds = kNemotronHFolds,
-    .policies = kDensePolicies,
+    .policies = kNemotronHPolicies,
     .containers = kNemotronHContainers,
     .tensor_aliases = kNemotronHTensorAliases,
     .key_aliases = kNemotronHKeyAliases,

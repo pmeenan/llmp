@@ -1595,23 +1595,51 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
     }
   } else if (d.format.encoding == Encoding::kNvfp4 &&
              d.format.layout == format::Layout::kScaleAtoms && w.ref.expert_array) {
-    // The CUTLASS layout's slab (moe_layout.h): a layer's gate-and-up and
-    // down arrays at their offsets in each expert's slot, one tensor
-    // [stride, experts] at the gate-and-up codes.
     const std::uint64_t stride = options_.expert_stride ? options_.expert_stride(w.ref) : 0;
     if (stride == 0) return Refused("a CUTLASS expert slab without its stride");
-    const auto key = std::pair{w.ref.stage, w.ref.layer};
-    auto [at, fresh] = slabs_.try_emplace(key, nullptr);
-    if (fresh) {
-      at->second = bytes(static_cast<std::int64_t>(stride), matrices, 1);
-      part_leaves_.emplace_back(at->second, &w, format::PartRole::kCodes);
-      weight_tensors_.insert(at->second);
-      out_.leaves.push_back({.tensor = at->second,
-                             .primitive = primitive_.at(out.v),
-                             .part = format::PartRole::kCodes});
+    const bool ungated_moe = std::ranges::any_of(p_.nodes(), [&](const ir::Node& n) {
+      return n.key == ir::Fused(FusedKind::kMoeExperts) &&
+             n.Params<ir::MoeExpertsParams>().ungated_relu2 &&
+             (n.src[0] == out || n.src[1] == out);
+    });
+    if (ungated_moe) {
+      // Ungated NVFP4 experts: bind each weight's codes and scale-atoms parts
+      // separately at the layer's expert stride (independent of slab order).
+      const std::int64_t codes_bytes = rows * (k / 2);
+      const std::int64_t scales_bytes =
+          static_cast<std::int64_t>((static_cast<std::uint64_t>(rows) + moe::kScaleRows - 1) /
+                                    moe::kScaleRows * moe::kScaleRows) *
+          (k / 16);
+      if (stride < static_cast<std::uint64_t>(codes_bytes) ||
+          stride < static_cast<std::uint64_t>(scales_bytes)) {
+        return Refused("expert stride smaller than codes or scale atoms");
+      }
+      const auto make_strided = [&](format::PartRole role, std::int64_t per_expert_bytes) {
+        ggml_tensor* t = bytes(per_expert_bytes, matrices, 1);
+        t->nb[1] = stride;
+        t->nb[2] = stride * static_cast<std::uint64_t>(matrices);
+        t->nb[3] = t->nb[2];
+        part(role, t);
+      };
+      make_strided(format::PartRole::kCodes, codes_bytes);
+      make_strided(format::PartRole::kBlockScales, scales_bytes);
+    } else {
+      // The CUTLASS layout's slab (moe_layout.h): a layer's gate-and-up and
+      // down arrays at their offsets in each expert's slot, one tensor
+      // [stride, experts] at the gate-and-up codes.
+      const auto key = std::pair{w.ref.stage, w.ref.layer};
+      auto [at, fresh] = slabs_.try_emplace(key, nullptr);
+      if (fresh) {
+        at->second = bytes(static_cast<std::int64_t>(stride), matrices, 1);
+        part_leaves_.emplace_back(at->second, &w, format::PartRole::kCodes);
+        weight_tensors_.insert(at->second);
+        out_.leaves.push_back({.tensor = at->second,
+                               .primitive = primitive_.at(out.v),
+                               .part = format::PartRole::kCodes});
+      }
+      parts[format::PartRole::kCodes] = at->second;
+      first = at->second;
     }
-    parts[format::PartRole::kCodes] = at->second;
-    first = at->second;
   } else if (options_.selected_source != nullptr && slots == 0 && !w.ref.expert_array &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
               d.format.encoding == Encoding::kMxfp4 || d.format.encoding == Encoding::kMxfp8 ||
@@ -5066,6 +5094,10 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kGatedResidualSplit:
     case FusedKind::kGatedResidualModulateSplit:
     case FusedKind::kSsmScan:
+    case FusedKind::kSsmGateNorm:
+    case FusedKind::kSsmChunk:
+    case FusedKind::kSsmOwnersConv:
+    case FusedKind::kSsmOwnersScan:
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
@@ -6089,6 +6121,78 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       placed_root_[n.out[0].v] = result;
       return {};
     }
+    case FusedKind::kSsmGateNorm: {
+      const auto p = n.Params<ir::SsmGateNormParams>();
+      ggml_tensor* t = SsmGateNorm(c_, src(0), src(1), src(2), static_cast<std::int64_t>(p.groups),
+                                   p.eps);
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kSsmChunk: {
+      const auto p = n.Params<ir::SsmChunkParams>();
+      ggml_tensor* bias = p.has_bias ? src(7) : nullptr;
+      ggml_tensor* result =
+          SsmChunk(c_, src(0), src(1), src(2), src(3), src(4), src(5), src(6), bias,
+                   static_cast<std::int64_t>(p.heads), static_cast<std::int64_t>(p.head_dim),
+                   static_cast<std::int64_t>(p.state_size), static_cast<std::int64_t>(p.groups));
+      Node(result, id);
+      const std::int64_t sv = static_cast<std::int64_t>(p.head_dim);
+      const std::int64_t hv = static_cast<std::int64_t>(p.heads);
+      const std::int64_t sk = static_cast<std::int64_t>(p.state_size);
+      const std::int64_t nt = static_cast<std::int64_t>(desc(0).ne(1));
+      ggml_tensor* attn = ggml_view_4d(c_, result, sv, hv, nt, 1, ggml_row_size(result->type, sv),
+                                       ggml_row_size(result->type, sv * hv),
+                                       ggml_row_size(result->type, sv * hv * nt), 0);
+      ggml_tensor* state =
+          ggml_view_4d(c_, result, sk, sv, hv, 1, ggml_row_size(result->type, sk),
+                       ggml_row_size(result->type, sk * sv),
+                       ggml_row_size(result->type, sk * sv * hv),
+                       ggml_row_size(result->type, sv * hv * nt));
+      Node(attn, id);
+      Node(state, id);
+      if (auto m = Matches(p_.tensor(n.out[0]), attn, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      if (auto m = Matches(p_.tensor(n.out[1]), state, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      set(0, attn);
+      set(1, state);
+      placed_root_[n.out[0].v] = result;
+      return {};
+    }
+    case FusedKind::kSsmOwnersConv: {
+      const auto p = n.Params<ir::SsmOwnersConvParams>();
+      const std::size_t owners = p.owners;
+      std::array<ggml_tensor*, ir::kSsmOwnersMax> histories{};
+      if (owners == 0 || owners > histories.size() || n.nsrc != 4 + owners)
+        return Refused("an SSM owner cohort of 1 to 6");
+      for (std::size_t o = 0; o < owners; ++o) histories[o] = src(4 + o);
+      ggml_tensor* bias = p.has_bias ? src(3) : nullptr;
+      ggml_tensor* t = SsmOwnersConv(c_, src(0), src(1), bias, std::span(histories).first(owners));
+      if (!t) return Refused("an SSM owner cohort's conv beyond its node");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[histories[o]] = t;
+      return {};
+    }
+    case FusedKind::kSsmOwnersScan: {
+      const auto p = n.Params<ir::SsmOwnersScanParams>();
+      const std::size_t owners = p.owners;
+      std::array<ggml_tensor*, ir::kSsmOwnersMax> states{};
+      if (owners == 0 || owners > states.size() || n.nsrc != 5 + owners)
+        return Refused("an SSM owner cohort of 1 to 6");
+      for (std::size_t o = 0; o < owners; ++o) states[o] = src(5 + o);
+      ggml_tensor* t =
+          SsmOwnersScan(c_, src(0), src(1), src(2), src(3), std::span(states).first(owners),
+                        static_cast<std::int64_t>(p.heads), static_cast<std::int64_t>(p.head_dim),
+                        static_cast<std::int64_t>(p.state_size),
+                        static_cast<std::int64_t>(p.groups));
+      if (!t) return Refused("an SSM owner cohort's scan beyond its node");
+      Node(t, id);
+      set(0, t);
+      for (std::size_t o = 0; o < owners; ++o) stores_[states[o]] = t;
+      return {};
+    }
     case FusedKind::kNormGate: {
       const auto p = n.Params<ir::NormGateParams>();
       const ir::TensorDesc& o = desc(0);
@@ -6573,17 +6677,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kMoeExperts: {
       const auto p = n.Params<ir::MoeExpertsParams>();
-      ggml_tensor* experts = src(0);
-      if (experts != src(1)) return Refused("the CUTLASS experts' arrays in two slabs");
       const ir::TensorDesc& xd = desc(2);
       const ir::TensorDesc& ids = desc(3);
       const auto width = static_cast<std::int64_t>(xd.ne(0));
       const auto nt = static_cast<std::int64_t>(xd.ne(1));
       const auto used = static_cast<std::int64_t>(ids.ne(0));
       const auto f = static_cast<std::int64_t>(p.hidden);
-      const auto e = static_cast<std::int64_t>(p_.tensor(n.src[7]).ne(0));
-      const moe::ExpertLayout layout{.ffn = static_cast<std::uint64_t>(f),
-                                     .width = static_cast<std::uint64_t>(width)};
+      const auto e = static_cast<std::int64_t>(p_.tensor(n.src[8]).ne(0));
       ggml_tensor* weights = ggml_reshape_3d(c_, src(4), 1, used, nt);
       Node(weights, id);
       // scale_input: the weights scale each slot's gate and up products
@@ -6598,34 +6698,67 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       if (shared == nullptr && shared_gate != nullptr) {
         return Refused("a shared expert gate requires a shared expert");
       }
-      const float gate_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.limit : 0.0f;
-      const float up_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : 0.0f;
-      const MoeGluKind glu_kind =
-          p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh : MoeGluKind::kSwiGlu;
       std::vector<ggml_tensor*> inner;
       ggml_tensor* t = nullptr;
-      if (nt <= kMoeGemvWaveTokens) {
-        ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
-        Node(x, id);
-        ggml_tensor* act =
-            MoeGemvSwiglu(c_, experts, x, src(3), f, src(7), src(8),
-                          moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales(), slot_weights,
-                          gate_cap, up_cap, glu_kind);
-        ggml_tensor* down = MoeGemv(c_, experts, act, src(3), width, 0, width, layout.down_codes(),
-                                    layout.down_scales());
-        t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
-        inner = {act, down};
+      if (p.ungated_relu2) {
+        ggml_tensor* up_codes = Part(n.src[0], format::PartRole::kCodes);
+        ggml_tensor* up_scales = Part(n.src[0], format::PartRole::kBlockScales);
+        ggml_tensor* down_codes = Part(n.src[1], format::PartRole::kCodes);
+        ggml_tensor* down_scales = Part(n.src[1], format::PartRole::kBlockScales);
+        if (up_codes == nullptr || up_scales == nullptr || down_codes == nullptr ||
+            down_scales == nullptr) {
+          return Refused("ungated NVFP4 experts require separate codes and scale-atoms parts");
+        }
+        if (nt <= kMoeGemvWaveTokens) {
+          ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
+          Node(x, id);
+          ggml_tensor* act =
+              MoeGemvRelu2(c_, up_codes, up_scales, x, src(3), f, src(8), slot_weights);
+          ggml_tensor* down =
+              MoeGemv(c_, down_codes, act, src(3), width, 0, width, 0, 0, down_scales);
+          t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
+          inner = {act, down};
+        } else {
+          ggml_tensor* route = MoeRoute(c_, src(3), e);
+          ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
+          ggml_tensor* d1 = MoeGemm(c_, a1, route, up_codes, f, 0, 0, up_scales);
+          ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(8), src(8), slot_weights, 0.0f,
+                                           0.0f, MoeGluKind::kRelu2);
+          ggml_tensor* d2 = MoeGemm(c_, a2, route, down_codes, width, 0, 0, down_scales);
+          t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, shared, shared_gate);
+          inner = {route, a1, d1, a2, d2};
+        }
       } else {
-        ggml_tensor* route = MoeRoute(c_, src(3), e);
-        ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
-        ggml_tensor* d1 = MoeGemm(c_, a1, route, experts, 2 * f, moe::ExpertLayout::gate_up_codes(),
-                                  layout.gate_up_scales());
-        ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights, gate_cap,
-                                         up_cap, glu_kind);
-        ggml_tensor* d2 =
-            MoeGemm(c_, a2, route, experts, width, layout.down_codes(), layout.down_scales());
-        t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, shared, shared_gate);
-        inner = {route, a1, d1, a2, d2};
+        ggml_tensor* experts = src(0);
+        if (experts != src(1)) return Refused("the CUTLASS experts' arrays in two slabs");
+        const moe::ExpertLayout layout{.ffn = static_cast<std::uint64_t>(f),
+                                       .width = static_cast<std::uint64_t>(width)};
+        const float gate_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.limit : 0.0f;
+        const float up_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : 0.0f;
+        const MoeGluKind glu_kind =
+            p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh : MoeGluKind::kSwiGlu;
+        if (nt <= kMoeGemvWaveTokens) {
+          ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
+          Node(x, id);
+          ggml_tensor* act = MoeGemvSwiglu(
+              c_, experts, x, src(3), f, src(7), src(8), moe::ExpertLayout::gate_up_codes(),
+              layout.gate_up_scales(), slot_weights, gate_cap, up_cap, glu_kind);
+          ggml_tensor* down = MoeGemv(c_, experts, act, src(3), width, 0, width,
+                                      layout.down_codes(), layout.down_scales());
+          t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
+          inner = {act, down};
+        } else {
+          ggml_tensor* route = MoeRoute(c_, src(3), e);
+          ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
+          ggml_tensor* d1 = MoeGemm(c_, a1, route, experts, 2 * f,
+                                    moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales());
+          ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights,
+                                           gate_cap, up_cap, glu_kind);
+          ggml_tensor* d2 =
+              MoeGemm(c_, a2, route, experts, width, layout.down_codes(), layout.down_scales());
+          t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, shared, shared_gate);
+          inner = {route, a1, d1, a2, d2};
+        }
       }
       for (ggml_tensor* x : inner) Node(x, id);
       Node(t, id);
@@ -7196,6 +7329,18 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kSsmScan:
             valid = CheckSsmScan(node);
             break;
+          case LlmpOp::kSsmGateNorm:
+            valid = CheckSsmGateNorm(node);
+            break;
+          case LlmpOp::kSsmChunk:
+            valid = CheckSsmChunk(node);
+            break;
+          case LlmpOp::kSsmOwnersConv:
+            valid = CheckSsmOwnersConv(node);
+            break;
+          case LlmpOp::kSsmOwnersScan:
+            valid = CheckSsmOwnersScan(node);
+            break;
           case LlmpOp::kGatedDeltaNetRect:
             valid = CheckGatedDeltaNetRect(node);
             break;
@@ -7326,7 +7471,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
-          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kLstm) ||
+          n.key == ir::Fused(FusedKind::kSsmScan) ||
+          n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
+          n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kLstm) ||
           n.key == ir::Fused(FusedKind::kBlockMix) ||
           n.key == ir::Fused(FusedKind::kWriteSlots) ||
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
@@ -7967,7 +8114,7 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     const auto nt = static_cast<std::int64_t>(xd.ne(1));
     const auto used = static_cast<std::int64_t>(idd.ne(0));
     const auto f = static_cast<std::int64_t>(p.hidden);
-    const auto e = static_cast<std::int64_t>(graph.tensor(n.src[7]).ne(0));
+    const auto e = static_cast<std::int64_t>(graph.tensor(n.src[8]).ne(0));
     const moe::ExpertLayout layout{.ffn = static_cast<std::uint64_t>(f),
                                    .width = static_cast<std::uint64_t>(width)};
     ggml_tensor* experts = ggml_new_tensor_2d(c, GGML_TYPE_I8, 16, e);
@@ -7980,21 +8127,36 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     ggml_tensor* gate = n.source(6).valid() ? ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nt) : nullptr;
     if (nt <= kMoeGemvWaveTokens) {
       ggml_tensor* x3 = ggml_reshape_3d(c, x, width, 1, nt);
-      ggml_tensor* act = MoeGemvSwiglu(c, experts, x3, ids, f, scale, scale,
-                                       moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales());
+      ggml_tensor* act =
+          p.ungated_relu2
+              ? MoeGemvRelu2(c, experts, experts, x3, ids, f, scale)
+              : MoeGemvSwiglu(c, experts, x3, ids, f, scale, scale,
+                              moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales());
       ggml_tensor* down =
-          MoeGemv(c, experts, act, ids, width, 0, width, layout.down_codes(), layout.down_scales());
+          p.ungated_relu2
+              ? MoeGemv(c, experts, act, ids, width, 0, width, 0, 0, experts)
+              : MoeGemv(c, experts, act, ids, width, 0, width, layout.down_codes(),
+                        layout.down_scales());
       add(MoeCombine(c, down, ids, scale, weights, shared, gate));
       add(act);
       add(down);
     } else {
       ggml_tensor* route = MoeRoute(c, ids, e);
       ggml_tensor* a1 = MoeQuantize(c, x, route);
-      ggml_tensor* d1 = MoeGemm(c, a1, route, experts, 2 * f, moe::ExpertLayout::gate_up_codes(),
-                                layout.gate_up_scales());
-      ggml_tensor* a2 = MoeGluQuantize(c, d1, a1, route, scale, scale);
+      ggml_tensor* d1 =
+          p.ungated_relu2
+              ? MoeGemm(c, a1, route, experts, f, 0, 0, experts)
+              : MoeGemm(c, a1, route, experts, 2 * f, moe::ExpertLayout::gate_up_codes(),
+                        layout.gate_up_scales());
+      ggml_tensor* a2 =
+          p.ungated_relu2
+              ? MoeGluQuantize(c, d1, a1, route, scale, scale, nullptr, 0.0f, 0.0f,
+                               MoeGluKind::kRelu2)
+              : MoeGluQuantize(c, d1, a1, route, scale, scale);
       ggml_tensor* d2 =
-          MoeGemm(c, a2, route, experts, width, layout.down_codes(), layout.down_scales());
+          p.ungated_relu2
+              ? MoeGemm(c, a2, route, experts, width, 0, 0, experts)
+              : MoeGemm(c, a2, route, experts, width, layout.down_codes(), layout.down_scales());
       add(MoeCombineSorted(c, d2, a2, route, scale, weights, shared, gate));
       for (ggml_tensor* t : {route, a1, d1, a2, d2}) add(t);
     }
@@ -8056,6 +8218,12 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
     total = (attn.ne(0) * attn.ne(1) * attn.ne(2) * attn.ne(3) +
              state.ne(0) * state.ne(1) * state.ne(2) * state.ne(3)) *
             sizeof(float);
+  } else if (n.key == ir::Fused(FusedKind::kSsmChunk)) {
+    const ir::TensorDesc& attn = graph.tensor(n.out[0]);
+    const ir::TensorDesc& state = graph.tensor(n.out[1]);
+    total = ((attn.ne(0) * attn.ne(1) * attn.ne(2) * attn.ne(3)) +
+             (state.ne(0) * state.ne(1) * state.ne(2) * state.ne(3))) *
+            sizeof(float);
   } else if (n.key == ir::Fused(FusedKind::kSsmScan)) {
     const ir::TensorDesc& q = graph.tensor(n.src[0]);
     const ir::TensorDesc& v = graph.tensor(n.src[2]);
@@ -8081,7 +8249,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kMoeRouter) || n.key == ir::Fused(FusedKind::kGdnGates) ||
       n.key == ir::Fused(FusedKind::kGdnGateProducts) ||
       n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
-      n.key == ir::Fused(FusedKind::kGdnChunk) || SelectedRoutePlane(graph, n) != 0 ||
+      n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kGdnChunk) ||
+      SelectedRoutePlane(graph, n) != 0 ||
       DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // In-place stream slot update: when every other reader of r (and its views)
@@ -8293,7 +8462,8 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         made.key == ir::Fused(FusedKind::kMoeExperts) ||
         made.key == ir::Fused(FusedKind::kBlockSparseAttention) ||
         made.key == ir::Primitive(Op::kGatedDeltaNet) ||
-        made.key == ir::Fused(FusedKind::kSsmScan) || made.key == ir::Fused(FusedKind::kGdnChunk) ||
+        made.key == ir::Fused(FusedKind::kSsmScan) || made.key == ir::Fused(FusedKind::kSsmChunk) ||
+        made.key == ir::Fused(FusedKind::kGdnChunk) ||
         (made.key == ir::Primitive(Op::kMatMul) &&
          graph.tensor(made.src[0]).format.encoding == Encoding::kMxfp8 &&
          ir::PreparedRows(graph.tensor(made.src[1]).format)) ||

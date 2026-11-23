@@ -762,6 +762,95 @@ TEST(ComponentsCatalogGpuTest,
                  /*channelwise_g=*/false, /*expect_fused=*/false);
 }
 
+TEST(ComponentsCatalogGpuTest, SsmScanChunkedPrefillMatchesIndependentFp64OnGpu) {
+  // Exact 64-token chunk, partial tail chunk (65), and multi-chunk (192) over
+  // sk = 128, sv = 64 and sv = 128 with multi-group contiguous head assignment.
+  for (const std::uint64_t rows : {64ULL, 65ULL, 192ULL}) {
+    SCOPED_TRACE(std::format("chunked_ssd rows={}", rows));
+    RunScanGpuCase(/*sk=*/128, /*sv=*/64, /*qk_heads=*/4, /*heads=*/16, rows, /*ssd=*/true,
+                   /*channelwise_g=*/false, /*expect_fused=*/true);
+  }
+  RunScanGpuCase(/*sk=*/128, /*sv=*/128, /*qk_heads=*/2, /*heads=*/8, /*rows=*/130, /*ssd=*/true,
+                 /*channelwise_g=*/false, /*expect_fused=*/true);
+}
+
+TEST(ComponentsCatalogGpuTest, Mamba2PrefillAndDecodeFusionsMatchIndependentFp64OnGpu) {
+  using test_catalog::B;
+  using test_catalog::I;
+  using test_catalog::MakeRef;
+  using test_catalog::MakeRoleFormat;
+  using test_catalog::N;
+  using test_catalog::P;
+  using test_catalog::R;
+  using test_catalog::Seg;
+
+  const auto run_case = [&](std::string label, std::int64_t groups, bool conv_bias,
+                            std::vector<planner::Segment> segments, bool random_state,
+                            std::initializer_list<std::string_view> required_impls,
+                            std::initializer_list<std::string_view> forbidden_impls) {
+    SCOPED_TRACE(label);
+    CatalogTokenCase tc;
+    tc.label = std::move(label);
+    tc.ref = MakeRef("attention.mamba2", 1,
+                     {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(8)),
+                      P("head_dim", I(64)), P("state_size", I(128)), P("groups", I(groups)),
+                      P("conv", I(4)), P("a_log", B(true)), P("conv_bias", B(conv_bias))});
+    tc.stage = {.width = 64, .context = 4096};
+    tc.cells = {1, 1};
+    tc.shape = {.segments = std::move(segments)};
+    tc.random_state = random_state;
+    tc.tolerance = 2e-3;
+    tc.state_tolerance = 2e-3;
+    auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value());
+    tc.formats.assign(in->def->roles.size(), ir::Dense(Encoding::kF32, ir::ShapeOf({1})));
+    for (const RoleShape& r : *shapes) {
+      tc.formats[r.role] = MakeRoleFormat(r, Encoding::kF32, 0);
+    }
+    std::vector<std::string> implementations;
+    RunCatalogTokenGpuCase(tc, false, &implementations);
+    for (const std::string_view req : required_impls) {
+      EXPECT_TRUE(std::ranges::any_of(implementations,
+                                      [&](const std::string& i) { return i == req; }))
+          << "missing expected implementation: " << req;
+    }
+    for (const std::string_view bad : forbidden_impls) {
+      EXPECT_FALSE(std::ranges::any_of(implementations,
+                                       [&](const std::string& i) { return i == bad; }))
+          << "unexpected unfused implementation: " << bad;
+    }
+  };
+
+  // 1. Prefill (65 tokens, grouped + conv_bias, non-zero initial state):
+  //    must fuse to llmp.ssm.chunk + llmp.ssm.gate_norm.
+  run_case("mamba2-prefill-grouped-bias-65", /*groups=*/2, /*conv_bias=*/true,
+           {Seg(0, 65, 0, 1, 65)}, /*random_state=*/true,
+           {"llmp.ssm.chunk", "llmp.ssm.gate_norm"}, {"llmp.ssm.scan"});
+
+  // 2. Prefill (64 tokens, ungrouped + no conv_bias):
+  //    must fuse to llmp.ssm.chunk + llmp.ssm.gate_norm.
+  run_case("mamba2-prefill-ungrouped-nobias-64", /*groups=*/1, /*conv_bias=*/false,
+           {Seg(0, 64, 0, 1, 64)}, /*random_state=*/true,
+           {"llmp.ssm.chunk", "llmp.ssm.gate_norm"}, {"llmp.ssm.scan"});
+
+  // 3. Single-owner decode (C1, grouped + conv_bias):
+  //    must fuse to llmp.ssm.owners_conv + llmp.ssm.owners_scan + llmp.ssm.gate_norm.
+  run_case("mamba2-decode-c1", /*groups=*/2, /*conv_bias=*/true,
+           {Seg(0, 1, 5, 1, 1)}, /*random_state=*/true,
+           {"llmp.ssm.owners_conv", "llmp.ssm.owners_scan", "llmp.ssm.gate_norm"},
+           {"llmp.ssm.scan"});
+
+  // 4. Multi-owner decode (C4, grouped + conv_bias, distinct states per owner):
+  //    must fuse all 4 owners into one owners_conv + one owners_scan + gate_norm.
+  run_case("mamba2-decode-c4", /*groups=*/2, /*conv_bias=*/true,
+           {Seg(0, 1, 5, 1, 1), Seg(1, 1, 7, 1, 1), Seg(2, 1, 9, 1, 1), Seg(3, 1, 11, 1, 1)},
+           /*random_state=*/true,
+           {"llmp.ssm.owners_conv", "llmp.ssm.owners_scan", "llmp.ssm.gate_norm"},
+           {"llmp.ssm.scan"});
+}
+
 TEST(ComponentsCatalogGpuTest, KdaProductionHeadDimAndMlaNoPeMatchFp64OnGpu) {
   using test_catalog::B;
   using test_catalog::I;

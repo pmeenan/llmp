@@ -220,6 +220,10 @@ __device__ __forceinline__ std::uint8_t QuantizeBlock(const float vals[kSub], fl
   for (int k = 0; k < kSub; ++k) {
     amax_sub = fmaxf(amax_sub, fabsf(vals[k] * inv_col_scale));
   }
+  if (amax_sub == 0.0f) {
+    codes = make_uint2(0u, 0u);
+    return 0;
+  }
   constexpr int kOffsets[5] = {0, -1, 1, -2, 2};
   const int first = static_cast<int>(ggml_cuda_fp32_to_ue4m3(amax_sub / 6.0f));
   auto code = static_cast<std::uint8_t>(first);
@@ -471,7 +475,14 @@ __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float
   const float gs = gate_scale[e];
   const float us = up_scale[e];
   const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
-  if (glu_kind == static_cast<int>(MoeGluKind::kGeGluTanh)) {
+  if (glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+    const __nv_bfloat16* dr_u = d + (static_cast<std::int64_t>(row) * f);
+    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
+      const float u = (__bfloat162float(dr_u[i]) * g) * us;
+      const float rv = fmaxf(u, 0.0f);
+      act[i] = rv * rv;
+    }
+  } else if (glu_kind == static_cast<int>(MoeGluKind::kGeGluTanh)) {
     for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
       const float gate = (__bfloat162float(dr[i]) * g) * gs;
       const float up = (__bfloat162float(dr[f + i]) * g) * us;
@@ -564,6 +575,8 @@ struct GemvArgs {
   int experts;
   std::uint64_t codes;
   std::uint64_t scales;
+  const std::uint8_t* weight_scales;
+  std::uint64_t scales_stride;
   int row0;
   int n;
   int k;
@@ -701,7 +714,10 @@ __global__ void __launch_bounds__(256) Gemv(GemvArgs a) {
   const std::uint8_t* w = a.weights + (static_cast<std::uint64_t>(e) * a.stride);
   const auto row0 = static_cast<std::uint64_t>(a.row0 + n0);
   const std::uint8_t* codes = w + a.codes + (row0 * static_cast<std::uint64_t>(a.k / 2));
-  const std::uint8_t* scales = w + a.scales;
+  const std::uint8_t* scales =
+      a.weight_scales != nullptr
+          ? a.weight_scales + (static_cast<std::uint64_t>(e) * a.scales_stride) + a.scales
+          : w + a.scales;
   float sum[kRows] = {};
   for (int b = lane; b < blocks; b += 32) {
     // Every row's codes and scale first, then x: all the loads in flight
@@ -755,6 +771,14 @@ __global__ void __launch_bounds__(256) Gemv(GemvArgs a) {
     if (r < rows) {
       if constexpr (kGlu) {
         out[r] = GemvSwiglu(a, slot, e, sum[r], sum[r + kOutputs]);
+      } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+        float u = sum[r];
+        if (a.slot_weights != nullptr) {
+          u *= a.slot_weights[slot];
+        }
+        u *= a.up_scale[e];
+        const float rv = fmaxf(u, 0.0f);
+        out[r] = rv * rv;
       } else {
         out[r] = sum[r];
       }
@@ -781,12 +805,14 @@ constexpr int kMatched = 8;
 // an arm, disjoint): Scout's 1 of 16 at 4 tokens (9.0%) gains 1.07x, at 3
 // (6.1%) 1.025x and at 2 (3.1%) loses 0.975x; Qwen3.8 Flash Next's 10 of
 // 512 at 4 (2.9%) is unchanged and at 3 (1.9%) loses 0.98x.
-// The 8% cut is calibrated on those two shapes (top-1 of 16 the only one
-// past it); it ignores expert size and the leader scan's cost in
-// used * tokens, so a new shape that crosses it is measured before relying
-// on it (no other NVFP4 MoE in model-support.md does at 4 tokens or fewer).
+// The 5% cut covers Scout's 1 of 16 at 3-4 tokens (6.1%/9.0%) and
+// Nemotron-3-Super's 6 of 128 at 4 tokens (~6.7%, F11-NEMOTRON-SPEED GB10
+// C4 decode gain) while keeping Qwen3.8 Flash Next's 10 of 512 at 3-4
+// tokens (1.9%/2.9%) on the per-slot path; it ignores expert size and the
+// leader scan's cost in used * tokens, so a new shape that crosses it is
+// measured before relying on it.
 constexpr std::int64_t kMoeGemvExpertMajorTokens = 5;
-constexpr double kMoeGemvSharedReads = 0.08;
+constexpr double kMoeGemvSharedReads = 0.05;
 // LLMP_DIAGNOSTIC_MOE_GEMV_MAJOR_TOKENS (ops_ext.h): 0 this policy.
 int moe_gemv_major_tokens_override = 0;
 double MoeGemvSharedReads(std::int64_t experts, std::int64_t used, std::int64_t tokens) {
@@ -893,7 +919,10 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
     const std::uint8_t* w = a.weights + (static_cast<std::uint64_t>(e) * a.stride);
     const auto row0 = static_cast<std::uint64_t>(a.row0 + n0);
     const std::uint8_t* codes = w + a.codes + (row0 * static_cast<std::uint64_t>(a.k / 2));
-    const std::uint8_t* scales = w + a.scales;
+    const std::uint8_t* scales =
+        a.weight_scales != nullptr
+            ? a.weight_scales + (static_cast<std::uint64_t>(e) * a.scales_stride) + a.scales
+            : w + a.scales;
     float sum[kMaxMatched][kGemvRows];
 #pragma unroll
     for (int m = 0; m < kMaxMatched; ++m) {
@@ -983,6 +1012,14 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
             if (r < rows) {
               if constexpr (kGlu) {
                 out[r] = GemvSwiglu(a, matched[m], e, sum[m][r], sum[m][r + kOutputs]);
+              } else if (a.glu_kind == static_cast<int>(MoeGluKind::kRelu2)) {
+                float u = sum[m][r];
+                if (a.slot_weights != nullptr) {
+                  u *= a.slot_weights[matched[m]];
+                }
+                u *= a.up_scale[e];
+                const float rv = fmaxf(u, 0.0f);
+                out[r] = rv * rv;
               } else {
                 out[r] = sum[m][r];
               }
@@ -1161,19 +1198,23 @@ std::expected<void, KernelFailure> RunMoeGemm(LaunchContext& launch, ggml_tensor
         .experts = static_cast<std::uint64_t>(r.experts)};
     const auto* a = static_cast<const std::uint8_t*>(node->src[0]->data);
     const ggml_tensor* weights = node->src[2];
-    const moe::GroupedGemm gemm{.groups = r.experts,
-                                .n = LlmpOpInt(node, 4),
-                                .k = LlmpOpInt(node, 3),
-                                .offsets = r.offsets,
-                                .sf_rows = r.scale_rows,
-                                .a = a + q.codes(),
-                                .a_scales = a + q.scales(),
-                                .weights = weights->data,
-                                .expert_stride = weights->nb[1],
-                                .codes_offset = static_cast<std::uint64_t>(LlmpOpInt(node, 5)),
-                                .scales_offset = static_cast<std::uint64_t>(LlmpOpInt(node, 6)),
-                                .d = node->data,
-                                .scratch = pool.get()};
+    const ggml_tensor* weight_scales = node->src[3];
+    const moe::GroupedGemm gemm{
+        .groups = r.experts,
+        .n = LlmpOpInt(node, 4),
+        .k = LlmpOpInt(node, 3),
+        .offsets = r.offsets,
+        .sf_rows = r.scale_rows,
+        .a = a + q.codes(),
+        .a_scales = a + q.scales(),
+        .weights = weights->data,
+        .expert_stride = weights->nb[1],
+        .codes_offset = static_cast<std::uint64_t>(LlmpOpInt(node, 5)),
+        .scales_offset = static_cast<std::uint64_t>(LlmpOpInt(node, 6)),
+        .b_scales = weight_scales != nullptr ? weight_scales->data : nullptr,
+        .b_scales_stride = weight_scales != nullptr ? weight_scales->nb[1] : 0,
+        .d = node->data,
+        .scratch = pool.get()};
     status = moe::RunGroupedGemm(gemm, sms, context.stream());
     if (status < 0) {
       // Work was queued: recorded for LaunchContext::End, which faults.
@@ -1347,16 +1388,26 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-    const ggml_tensor* w = node->src[0];
-    const ggml_tensor* x = node->src[1];
-    const ggml_tensor* ids = node->src[2];
+    const bool sep_scales = IsMoeGemvSeparateScales(node);
+    const bool relu2 = IsMoeGemvRelu2(node);
     const bool glu = IsMoeGemvSwiglu(node);
+    const ggml_tensor* w = node->src[0];
+    const ggml_tensor* ws = sep_scales ? node->src[1] : nullptr;
+    const ggml_tensor* x = sep_scales ? node->src[2] : node->src[1];
+    const ggml_tensor* ids = sep_scales ? node->src[3] : node->src[2];
+    const ggml_tensor* gate_scale = glu ? node->src[3] : nullptr;
+    const ggml_tensor* up_scale = glu ? node->src[4] : (relu2 ? node->src[4] : nullptr);
+    const ggml_tensor* slot_weights =
+        (glu || (relu2 && (LlmpOpInt(node, 7) & 4) != 0)) ? node->src[5] : nullptr;
     const auto f = [](std::size_t bytes) { return static_cast<std::int64_t>(bytes / 4); };
     const GemvArgs a{.weights = static_cast<const std::uint8_t*>(w->data),
                      .stride = w->nb[1],
                      .experts = static_cast<int>(w->ne[1]),
                      .codes = static_cast<std::uint64_t>(LlmpOpInt(node, 2)),
                      .scales = static_cast<std::uint64_t>(LlmpOpInt(node, 3)),
+                     .weight_scales =
+                         ws != nullptr ? static_cast<const std::uint8_t*>(ws->data) : nullptr,
+                     .scales_stride = ws != nullptr ? ws->nb[1] : 0,
                      .row0 = LlmpOpInt(node, 0),
                      .n = static_cast<int>(node->ne[0]),
                      .k = static_cast<int>(x->ne[0]),
@@ -1366,14 +1417,17 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
                      .ids = static_cast<const std::int32_t*>(ids->data),
                      .ids_stride = static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
                      .used = static_cast<int>(ids->ne[0]),
-                     .gate_scale = glu ? static_cast<const float*>(node->src[3]->data) : nullptr,
-                     .up_scale = glu ? static_cast<const float*>(node->src[4]->data) : nullptr,
-                     .slot_weights = glu && node->src[5] != nullptr
-                                         ? static_cast<const float*>(node->src[5]->data)
+                     .gate_scale =
+                         gate_scale != nullptr ? static_cast<const float*>(gate_scale->data)
+                                               : nullptr,
+                     .up_scale =
+                         up_scale != nullptr ? static_cast<const float*>(up_scale->data) : nullptr,
+                     .slot_weights = slot_weights != nullptr
+                                         ? static_cast<const float*>(slot_weights->data)
                                          : nullptr,
                      .gate_cap = glu ? LlmpOpFloat(node, 4) : 0.0f,
                      .up_cap = glu ? LlmpOpFloat(node, 5) : 0.0f,
-                     .glu_kind = glu ? LlmpOpInt(node, 6) : 0,
+                     .glu_kind = (glu || relu2) ? LlmpOpInt(node, 6) : 0,
                      .y = static_cast<float*>(node->data)};
     const int outputs = glu ? kGemvOutputs<true> : kGemvOutputs<false>;
     const std::int64_t per_block = 8LL * outputs;

@@ -3351,6 +3351,15 @@ std::expected<void, KernelFailure> RunSsmScan(LaunchContext& launch, ggml_tensor
     };
     auto* dst = static_cast<float*>(node->data);
     float* state_out = dst + (static_cast<std::int64_t>(sv) * heads * tokens);
+    if (TryLaunchSsmScanChunked(
+            context.stream(), static_cast<const float*>(q->data),
+            static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
+            static_cast<const float*>(g->data), static_cast<const float*>(beta->data),
+            static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
+            static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]), f(q->nb[2]),
+            f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]), f(beta->nb[1]), f(beta->nb[2]))) {
+      return;
+    }
     LaunchScanKernel<true>(
         context.stream(), static_cast<const float*>(q->data),
         static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),

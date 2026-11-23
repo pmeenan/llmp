@@ -53,6 +53,9 @@ std::optional<Match> GdnChunkGateMatch(const MatchContext& c, ir::NodeId anchor)
 std::optional<Match> GdnGateProductsMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnOwnersMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GdnChunkMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> SsmGateNormMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> SsmChunkMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> SsmOwnersMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> InterleavedNormRopeMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MeanPoolNormRopeStoreMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> BlockSparseAttentionMatch(const MatchContext& c, ir::NodeId anchor);

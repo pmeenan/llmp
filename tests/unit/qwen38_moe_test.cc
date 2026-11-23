@@ -1184,4 +1184,109 @@ TEST_F(Qwen38MoeTest, TheChecksRefuseWhatTheKernelsCannotRun) {
   EXPECT_FALSE(gemm(other).has_value());
 }
 
+TEST_F(Qwen38MoeTest, UngatedRelu2GemvAndGroupedGemmMatchFp64) {
+  ToCutlass();
+  const moe::ExpertLayout l{.ffn = kFfn, .width = kWidth};
+  auto make_part = [&](std::uint64_t per_expert_bytes, std::uint64_t offset) {
+    ggml_tensor* t =
+        ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(per_expert_bytes), kExperts);
+    t->nb[1] = stride_;
+    t->nb[2] = stride_ * static_cast<std::uint64_t>(kExperts);
+    t->nb[3] = t->nb[2];
+    TensorArena::Bind(t, slab_ + offset);
+    return t;
+  };
+  // Use the first kFfn rows of gate_up (gate_[e]) as ungated up_experts, and
+  // down_[e] as down_experts, bound as separate strided codes & scale-atoms parts.
+  ggml_tensor* up_codes = make_part(kFfn * (kWidth / 2), moe::ExpertLayout::gate_up_codes());
+  ggml_tensor* up_scales = make_part(kFfn * (kWidth / 16), l.gate_up_scales());
+  ggml_tensor* down_codes = make_part(kWidth * (kFfn / 2), l.down_codes());
+  ggml_tensor* down_scales = make_part(kWidth * (kFfn / 16), l.down_scales());
+
+  std::vector<float> us_h(kExperts);
+  std::vector<float> ds_h(kExperts);
+  for (std::int64_t e = 0; e < kExperts; ++e) {
+    us_h[static_cast<std::size_t>(e)] = 0.85f + (0.02f * static_cast<float>(e));
+    ds_h[static_cast<std::size_t>(e)] = 1.15f - (0.015f * static_cast<float>(e));
+  }
+  ggml_tensor* us = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), us_h);
+  ggml_tensor* ds = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), ds_h);
+
+  const auto fp64_ref = [&](const std::vector<float>& x_h, const std::vector<std::int32_t>& routes,
+                            const std::vector<float>& w_h, std::int64_t t) {
+    std::vector<double> ref(static_cast<std::size_t>(t * kWidth), 0.0);
+    for (std::int64_t r = 0; r < t; ++r) {
+      for (std::int64_t j = 0; j < kUsed; ++j) {
+        const std::size_t slot = static_cast<std::size_t>((r * kUsed) + j);
+        const std::int32_t e = routes[slot];
+        std::vector<double> act(static_cast<std::size_t>(kFfn), 0.0);
+        for (std::int64_t n = 0; n < kFfn; ++n) {
+          double sum = 0.0;
+          for (std::int64_t i = 0; i < kWidth; ++i) {
+            sum += gate_[U(e)].At(n, i) * x_h[static_cast<std::size_t>((r * kWidth) + i)];
+          }
+          const double scaled = sum * static_cast<double>(us_h[static_cast<std::size_t>(e)]);
+          const double rv = scaled > 0.0 ? scaled : 0.0;
+          act[static_cast<std::size_t>(n)] = rv * rv;
+        }
+        for (std::int64_t n = 0; n < kWidth; ++n) {
+          double sum = 0.0;
+          for (std::int64_t i = 0; i < kFfn; ++i) {
+            sum += down_[U(e)].At(n, i) * act[static_cast<std::size_t>(i)];
+          }
+          ref[static_cast<std::size_t>((r * kWidth) + n)] +=
+              sum * static_cast<double>(ds_h[static_cast<std::size_t>(e)]) *
+              static_cast<double>(w_h[slot]);
+        }
+      }
+    }
+    return ref;
+  };
+
+  // 1. Decode GEMV path (t = 1 and t = 4).
+  for (const std::int64_t t : {std::int64_t{1}, std::int64_t{4}}) {
+    SCOPED_TRACE(std::format("relu2_gemv t={}", t));
+    const std::vector<float> x_h = Normal(100 + t, static_cast<std::size_t>(t * kWidth), 0.25f);
+    const std::vector<std::int32_t> routes = Routes(t, 200 + t);
+    const std::vector<float> w_h = Normal(300 + t, static_cast<std::size_t>(t * kUsed), 0.5f);
+    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, t), x_h);
+    ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), routes);
+    ggml_tensor* weights = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, t), w_h);
+    ggml_tensor* act = kg::MoeGemvRelu2(c(), up_codes, up_scales, x, ids, kFfn, us);
+    ggml_tensor* down =
+        kg::MoeGemv(c(), down_codes, act, ids, kWidth, 0, kWidth, 0, 0, down_scales);
+    ggml_tensor* out = kg::MoeCombine(c(), down, ids, ds, weights, nullptr, nullptr);
+    Run({out});
+    const std::vector<float> got = Download(out);
+    const std::vector<double> want = fp64_ref(x_h, routes, w_h, t);
+    EXPECT_LE(Nmse(got, want), 1e-3) << "Relu2 GEMV diverged from FP64";
+  }
+
+  // 2. Prefill CUTLASS grouped GEMM path (sm_121 only).
+  int cc_major = 0;
+  int cc_minor = 0;
+  (void)cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+  (void)cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0);
+  if (moe::GroupedGemmAvailable() && cc_major == 12 && cc_minor == 1) {
+    const std::int64_t t = 24;
+    const std::vector<float> x_h = Normal(400, static_cast<std::size_t>(t * kWidth), 0.25f);
+    const std::vector<std::int32_t> routes = Routes(t, 500);
+    const std::vector<float> w_h = Normal(600, static_cast<std::size_t>(t * kUsed), 0.5f);
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t), x_h);
+    ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), routes);
+    ggml_tensor* weights = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, t), w_h);
+    ggml_tensor* route = kg::MoeRoute(c(), ids, kExperts);
+    ggml_tensor* a1 = kg::MoeQuantize(c(), x, route);
+    ggml_tensor* d1 = kg::MoeGemm(c(), a1, route, up_codes, kFfn, 0, 0, up_scales);
+    ggml_tensor* a2 =
+        kg::MoeGluQuantize(c(), d1, a1, route, us, us, nullptr, 0.0f, 0.0f, kg::MoeGluKind::kRelu2);
+    ggml_tensor* d2 = kg::MoeGemm(c(), a2, route, down_codes, kWidth, 0, 0, down_scales);
+    ggml_tensor* out = kg::MoeCombineSorted(c(), d2, a2, route, ds, weights, nullptr, nullptr);
+    Run({out});
+    const std::vector<float> got = Download(out);
+    const std::vector<double> want = fp64_ref(x_h, routes, w_h, t);
+    EXPECT_LE(Nmse(got, want), 3e-2) << "Relu2 CUTLASS grouped GEMM diverged from FP64";
+  }
+}
+
 }  // namespace

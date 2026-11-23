@@ -169,6 +169,10 @@ constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
 constinit std::array kTagFlashAttnOwners = std::to_array("llmp.flash_attn.owner_roots");
 constinit std::array kTagSsmScan = std::to_array("llmp.ssm.scan");
+constinit std::array kTagSsmGateNorm = std::to_array("llmp.ssm.gate_norm");
+constinit std::array kTagSsmChunk = std::to_array("llmp.ssm.chunk");
+constinit std::array kTagSsmOwnersConv = std::to_array("llmp.ssm.owners_conv");
+constinit std::array kTagSsmOwnersScan = std::to_array("llmp.ssm.owners_scan");
 constinit std::array kTagGdnRect = std::to_array("llmp.gdn.rect");
 constinit std::array kTagDsv4SparseMask = std::to_array("llmp.mqa.sparse_mask");
 
@@ -304,6 +308,10 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4OutA.data(), LlmpOp::kDsv4OutA},
       {kTagGdnStep.data(), LlmpOp::kGdnStep},
       {kTagSsmScan.data(), LlmpOp::kSsmScan},
+      {kTagSsmGateNorm.data(), LlmpOp::kSsmGateNorm},
+      {kTagSsmChunk.data(), LlmpOp::kSsmChunk},
+      {kTagSsmOwnersConv.data(), LlmpOp::kSsmOwnersConv},
+      {kTagSsmOwnersScan.data(), LlmpOp::kSsmOwnersScan},
       {kTagGdnRect.data(), LlmpOp::kGatedDeltaNetRect},
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
       {kTagGdnOwnersConv.data(), LlmpOp::kGdnOwnersConv},
@@ -905,6 +913,60 @@ ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
                 kTagSsmScan.data());
 }
 
+ggml_tensor* SsmGateNorm(ggml_context* context, ggml_tensor* y, ggml_tensor* z, ggml_tensor* w,
+                         std::int64_t groups, float eps) {
+  ggml_tensor* node = WithInts(
+      Custom(context, GGML_TYPE_F32, {y->ne[0], y->ne[1], 1, 1}, {y, z, w}, kTagSsmGateNorm.data()),
+      {groups, 0});
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 4, &eps, sizeof(eps));
+  return node;
+}
+
+ggml_tensor* SsmChunk(ggml_context* context, ggml_tensor* xbc, ggml_tensor* history,
+                      ggml_tensor* conv_w, ggml_tensor* gate, ggml_tensor* dt, ggml_tensor* state,
+                      ggml_tensor* d_head, ggml_tensor* conv_bias, std::int64_t heads,
+                      std::int64_t head_dim, std::int64_t state_size, std::int64_t groups) {
+  const std::int64_t nt = xbc->ne[1];
+  const std::int64_t total = (head_dim * heads * nt) + (state_size * head_dim * heads);
+  ggml_tensor* node = conv_bias != nullptr
+                          ? Custom(context, GGML_TYPE_F32, {total, 1, 1, 1},
+                                   {xbc, history, conv_w, gate, dt, state, d_head, conv_bias},
+                                   kTagSsmChunk.data())
+                          : Custom(context, GGML_TYPE_F32, {total, 1, 1, 1},
+                                   {xbc, history, conv_w, gate, dt, state, d_head},
+                                   kTagSsmChunk.data());
+  return WithInts(node, {heads, head_dim, state_size, groups, conv_bias != nullptr ? 1 : 0});
+}
+
+ggml_tensor* SsmOwnersConv(ggml_context* context, ggml_tensor* xbc, ggml_tensor* conv_w,
+                           ggml_tensor* conv_bias, std::span<ggml_tensor* const> histories) {
+  if (histories.empty() || histories.size() > static_cast<std::size_t>(kSsmOwnersMax)) {
+    return nullptr;
+  }
+  std::array<ggml_tensor*, GGML_MAX_SRC> list{};
+  std::size_t n = 0;
+  list[n++] = xbc;
+  list[n++] = conv_w;
+  for (ggml_tensor* h : histories) list[n++] = h;
+  if (conv_bias != nullptr) list[n++] = conv_bias;
+  ggml_tensor* node =
+      ggml_custom_4d(context, GGML_TYPE_F32, xbc->ne[0], xbc->ne[1], 1, 1, list.data(),
+                     static_cast<int>(n), &LlmpCustomTag, 1, kTagSsmOwnersConv.data());
+  return WithInts(node, {static_cast<std::int64_t>(histories.size()), conv_bias != nullptr ? 1 : 0});
+}
+
+ggml_tensor* SsmOwnersScan(ggml_context* context, ggml_tensor* conv, ggml_tensor* gate,
+                           ggml_tensor* dt, ggml_tensor* d_head,
+                           std::span<ggml_tensor* const> states, std::int64_t heads,
+                           std::int64_t head_dim, std::int64_t state_size, std::int64_t groups) {
+  if (states.empty() || states.size() > static_cast<std::size_t>(kSsmOwnersMax)) {
+    return nullptr;
+  }
+  return WithInts(CustomWith(context, GGML_TYPE_F32, {head_dim, heads, conv->ne[1], 1},
+                             {conv, gate, dt, d_head}, states, kTagSsmOwnersScan.data()),
+                  {static_cast<std::int64_t>(states.size()), heads, head_dim, state_size, groups});
+}
+
 ggml_tensor* GatedDeltaNetRect(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
                                ggml_tensor* v, ggml_tensor* g, ggml_tensor* beta,
                                ggml_tensor* state) {
@@ -966,13 +1028,14 @@ ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* rou
 
 ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
                      ggml_tensor* weights, std::int64_t n, std::uint64_t codes_offset,
-                     std::uint64_t scales_offset) {
+                     std::uint64_t scales_offset, ggml_tensor* weight_scales) {
   const RouteExtents r = ExtentsOf(route);
   const std::int64_t k = LlmpOpInt(a, 3);
-  return WithInts(Custom(context, GGML_TYPE_BF16, {n, r.slots(), 1, 1}, {a, route, weights},
-                         kTagMoeGemm.data()),
-                  {r.experts, r.used, r.tokens, k, n, static_cast<std::int64_t>(codes_offset),
-                   static_cast<std::int64_t>(scales_offset)});
+  return WithInts(
+      CustomPresent(context, GGML_TYPE_BF16, {n, r.slots(), 1, 1},
+                    {a, route, weights, weight_scales}, kTagMoeGemm.data()),
+      {r.experts, r.used, r.tokens, k, n, static_cast<std::int64_t>(codes_offset),
+       static_cast<std::int64_t>(scales_offset)});
 }
 
 ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
@@ -980,7 +1043,7 @@ ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* 
                             ggml_tensor* slot_weights, float gate_cap, float up_cap,
                             MoeGluKind glu_kind) {
   const RouteExtents r = ExtentsOf(route);
-  const std::int64_t f = d->ne[0] / 2;
+  const std::int64_t f = glu_kind == MoeGluKind::kRelu2 ? d->ne[0] : d->ne[0] / 2;
   ggml_tensor* node = WithInts(
       CustomPresent(context, GGML_TYPE_I8, {QuantBytes(r, f), 1, 1, 1},
                     {d, a, route, gate_scale, up_scale, slot_weights}, kTagMoeGluQuantize.data()),
@@ -1048,7 +1111,16 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
 
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
-                     std::uint64_t codes_offset, std::uint64_t scales_offset) {
+                     std::uint64_t codes_offset, std::uint64_t scales_offset,
+                     ggml_tensor* weight_scales) {
+  if (weight_scales != nullptr) {
+    ggml_tensor* node = WithInts(
+        Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1},
+               {weights, weight_scales, x, ids}, kTagMoeGemv.data()),
+        {row0, rows, static_cast<std::int64_t>(codes_offset),
+         static_cast<std::int64_t>(scales_offset), 0, 0, 0, 1});
+    return node;
+  }
   return WithInts(Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1}, {weights, x, ids},
                          kTagMoeGemv.data()),
                   {row0, rows, static_cast<std::int64_t>(codes_offset),
@@ -1075,7 +1147,27 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
   return node;
 }
 
-bool IsMoeGemvSwiglu(const ggml_tensor* node) { return node != nullptr && node->src[3] != nullptr; }
+ggml_tensor* MoeGemvRelu2(ggml_context* context, ggml_tensor* codes, ggml_tensor* weight_scales,
+                          ggml_tensor* x, ggml_tensor* ids, std::int64_t f, ggml_tensor* up_scale,
+                          ggml_tensor* slot_weights) {
+  const std::int64_t flags = 3 | (slot_weights != nullptr ? 4 : 0);
+  return WithInts(
+      CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
+                    {codes, weight_scales, x, ids, up_scale, slot_weights}, kTagMoeGemv.data()),
+      {0, f, 0, 0, 0, 0, static_cast<std::int64_t>(MoeGluKind::kRelu2), flags});
+}
+
+bool IsMoeGemvSeparateScales(const ggml_tensor* node) {
+  return node != nullptr && (LlmpOpInt(node, 7) & 1) != 0;
+}
+
+bool IsMoeGemvRelu2(const ggml_tensor* node) {
+  return node != nullptr && (LlmpOpInt(node, 7) & 2) != 0;
+}
+
+bool IsMoeGemvSwiglu(const ggml_tensor* node) {
+  return node != nullptr && !IsMoeGemvSeparateScales(node) && node->src[3] != nullptr;
+}
 
 std::expected<void, KernelFailure> CheckMxfp8MulMatVec(const ggml_tensor* node,
                                                        Mxfp8VecSchedule schedule) {
@@ -2303,6 +2395,29 @@ bool ExpertSlots(const ggml_tensor* w, std::int64_t experts, std::int64_t rows, 
          scales + (rows * (k / 16)) <= stride;
 }
 
+// Separate codes and scale-atom expert arrays: I8 [bytes, experts] with
+// expert stride nb[1] a multiple of 16 bytes.
+bool SeparateExpertSlots(const ggml_tensor* codes_t, const ggml_tensor* scales_t,
+                         std::int64_t experts, std::int64_t rows, std::int64_t k,
+                         std::int64_t codes_off, std::int64_t scales_off) {
+  if (codes_t == nullptr || scales_t == nullptr || codes_t->type != GGML_TYPE_I8 ||
+      scales_t->type != GGML_TYPE_I8 || !Bound(codes_t) || !Bound(scales_t) ||
+      codes_t->ne[1] != experts || codes_t->ne[2] != 1 || codes_t->ne[3] != 1 ||
+      scales_t->ne[1] != experts || scales_t->ne[2] != 1 || scales_t->ne[3] != 1 ||
+      codes_t->nb[0] != 1 || scales_t->nb[0] != 1 || codes_t->nb[1] % 16 != 0 ||
+      scales_t->nb[1] % 16 != 0 || !Aligned(codes_t, 16) || !Aligned(scales_t, 16) ||
+      AnyEmpty({codes_t, scales_t}) || !AllSane({codes_t, scales_t}) ||
+      !AllCurrent({codes_t, scales_t})) {
+    return false;
+  }
+  const std::int64_t codes_need = codes_off + (rows * (k / 2));
+  const std::int64_t scales_need = scales_off + (rows * (k / 16));
+  return rows > 0 && rows % moe::kScaleRows == 0 && k > 0 && k % 64 == 0 && codes_off >= 0 &&
+         scales_off >= 0 && codes_off % 16 == 0 && scales_off % 16 == 0 &&
+         codes_t->ne[0] >= codes_need && codes_t->nb[1] >= static_cast<std::size_t>(codes_need) &&
+         scales_t->ne[0] >= scales_need && scales_t->nb[1] >= static_cast<std::size_t>(scales_need);
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> CheckMoeRoute(const ggml_tensor* node) {
@@ -2334,7 +2449,8 @@ std::expected<void, KernelFailure> CheckMoeQuantize(const ggml_tensor* node) {
 }
 
 std::expected<void, KernelFailure> CheckMoeGemm(const ggml_tensor* node) {
-  if (auto checked = CheckCustom(node, LlmpOp::kMoeGemm, 3); !checked) {
+  const bool sep_scales = node != nullptr && node->src[3] != nullptr;
+  if (auto checked = CheckCustom(node, LlmpOp::kMoeGemm, sep_scales ? 4 : 3); !checked) {
     return checked;
   }
   const RouteExtents r = ExtentsOf(node);
@@ -2342,15 +2458,26 @@ std::expected<void, KernelFailure> CheckMoeGemm(const ggml_tensor* node) {
   const std::int64_t n = LlmpOpInt(node, 4);
   const std::int64_t codes = LlmpOpInt(node, 5);
   const std::int64_t scales = LlmpOpInt(node, 6);
+  const bool weights_ok =
+      sep_scales ? SeparateExpertSlots(node->src[2], node->src[3], r.experts, n, k, codes, scales)
+                 : ExpertSlots(node->src[2], r.experts, n, k, codes, scales);
   if (!SaneExtents(r) || !IsRoute(node->src[1], r) ||
-      !IsQuantized(node->src[0], node->src[1], r, k) ||
-      !ExpertSlots(node->src[2], r.experts, n, k, codes, scales) || node->type != GGML_TYPE_BF16 ||
-      !Shaped(node, n, r.slots(), 1) || !Aligned(node, 16)) {
+      !IsQuantized(node->src[0], node->src[1], r, k) || !weights_ok ||
+      node->type != GGML_TYPE_BF16 || !Shaped(node, n, r.slots(), 1) || !Aligned(node, 16)) {
     return Rejected(
         "quantized rows of the route's slots, expert weights in the CUTLASS layout, and a BF16 "
         "output [n, slots]");
   }
-  return CheckDense(node, {node->src[0], node->src[1], node->src[2]});
+  if (!sep_scales) {
+    return CheckDense(node, {node->src[0], node->src[1], node->src[2]});
+  }
+  if (auto dense = CheckDense(node, {node->src[0], node->src[1]}); !dense) {
+    return dense;
+  }
+  if (!Disjoint(node, node->src[2], false) || !Disjoint(node, node->src[3], false)) {
+    return Rejected("output overlaps expert codes or scales");
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckMoeGluQuantize(const ggml_tensor* node) {
@@ -2370,22 +2497,24 @@ std::expected<void, KernelFailure> CheckMoeGluQuantize(const ggml_tensor* node) 
   const float gate_cap = LlmpOpFloat(node, 4);
   const float up_cap = LlmpOpFloat(node, 5);
   const std::int32_t glu_kind = LlmpOpInt(node, 6);
+  const bool is_relu2 = glu_kind == static_cast<std::int32_t>(MoeGluKind::kRelu2);
   const bool valid_glu = glu_kind == static_cast<std::int32_t>(MoeGluKind::kSwiGlu) ||
-                         (glu_kind == static_cast<std::int32_t>(MoeGluKind::kGeGluTanh) &&
+                         ((glu_kind == static_cast<std::int32_t>(MoeGluKind::kGeGluTanh) ||
+                           is_relu2) &&
                           gate_cap == 0.0f && up_cap == 0.0f);
   const bool valid_caps = (gate_cap == 0.0f && up_cap == 0.0f) ||
                           (std::isfinite(gate_cap) && gate_cap > 0.0f && std::isfinite(up_cap) &&
                            up_cap > 0.0f);
+  const std::int64_t d_width = is_relu2 ? f : 2 * f;
   if (!valid_glu || !valid_caps || !SaneExtents(r) || !IsRoute(node->src[2], r) || f <= 0 ||
-      f % 64 != 0 ||
-      f > kMostF || d->type != GGML_TYPE_BF16 || !Shaped(d, 2 * f, r.slots(), 1) ||
+      f % 64 != 0 || f > kMostF || d->type != GGML_TYPE_BF16 || !Shaped(d, d_width, r.slots(), 1) ||
       !Aligned(d, 16) || LlmpOpOf(a) != LlmpOp::kMoeQuantize ||
       !IsQuantized(a, node->src[2], r, LlmpOpInt(a, 3)) || !Vector(node->src[3], r.experts) ||
       !Vector(node->src[4], r.experts) || !Aligned(node->src[3], sizeof(float)) ||
       !Aligned(node->src[4], sizeof(float)) || node->type != GGML_TYPE_I8 ||
       !Shaped(node, QuantBytes(r, f), 1, 1) || !Aligned(node, 16)) {
     return Rejected(
-        "BF16 gate and up products [2f, slots], their input's quantization, F32 scales "
+        "BF16 gate/up products, their input's quantization, F32 scales "
         "[experts], into the route's quantized rows of f");
   }
   if (!weighted) {
@@ -2537,6 +2666,56 @@ std::expected<void, KernelFailure> CheckMxfp8MoeUnsort(const ggml_tensor* node) 
 }
 
 std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
+  const bool sep_scales = IsMoeGemvSeparateScales(node);
+  if (sep_scales) {
+    const bool relu2 = IsMoeGemvRelu2(node);
+    const bool weighted = relu2 && (LlmpOpInt(node, 7) & 4) != 0;
+    const int expected_src = relu2 ? (weighted ? 6 : 5) : 4;
+    if (auto checked = CheckCustom(node, LlmpOp::kMoeGemv, expected_src); !checked) {
+      return checked;
+    }
+    const ggml_tensor* codes = node->src[0];
+    const ggml_tensor* scales = node->src[1];
+    const ggml_tensor* x = node->src[2];
+    const ggml_tensor* ids = node->src[3];
+    const std::int64_t n = node->ne[0];
+    const std::int64_t used = ids->ne[0];
+    const std::int64_t t = ids->ne[1];
+    const std::int64_t k = x->ne[0];
+    const std::int64_t row0 = LlmpOpInt(node, 0);
+    const std::int64_t rows = LlmpOpInt(node, 1);
+    if (!SeparateExpertSlots(codes, scales, codes->ne[1], rows, k, LlmpOpInt(node, 2),
+                             LlmpOpInt(node, 3)) ||
+        row0 < 0 || n <= 0 || row0 + n > rows || !ExpertIds(ids, used, t) ||
+        t > kMoeGemvWaveTokens || used > 64 || !IsF32(x) || (x->ne[1] != 1 && x->ne[1] != used) ||
+        x->ne[2] != t || x->ne[3] != 1 || !Aligned(x, 16) || !IsF32(node) ||
+        !Shaped(node, n, used, t) || !Aligned(node, sizeof(float)) ||
+        std::cmp_greater(codes->ne[1], kInt32Max)) {
+      return Rejected(
+          "separate expert codes/scales in CUTLASS layout, F32 activations [k, 1 or used, t] "
+          "and ids, into F32 [n, used, t]");
+    }
+    if (!Disjoint(node, codes, false) || !Disjoint(node, scales, false)) {
+      return Rejected("output overlaps expert codes or scales");
+    }
+    if (!relu2) {
+      return CheckDense(node, {x}, ids);
+    }
+    const ggml_tensor* up_scale = node->src[4];
+    if (LlmpOpInt(node, 6) != static_cast<std::int32_t>(MoeGluKind::kRelu2) || row0 != 0 ||
+        rows != n || !Vector(up_scale, codes->ne[1]) || !Aligned(up_scale, sizeof(float))) {
+      return Rejected("the Relu2 form: f up rows and F32 up_scale [experts]");
+    }
+    if (!weighted) {
+      return CheckDense(node, {x, up_scale}, ids);
+    }
+    const ggml_tensor* slot_weights = node->src[5];
+    if (!IsF32(slot_weights) || !Shaped(slot_weights, 1, used, t) ||
+        !Aligned(slot_weights, sizeof(float))) {
+      return Rejected("F32 slot weights [1, used, t]");
+    }
+    return CheckDense(node, {x, up_scale, slot_weights}, ids);
+  }
   const bool swiglu = IsMoeGemvSwiglu(node);
   // The SwiGLU form's sixth operand: the slots' weights [1, used, t],
   // scaling each slot's gate and up products (input-scaled routing).
@@ -2933,6 +3112,210 @@ std::expected<void, KernelFailure> CheckScanNode(const ggml_tensor* node, LlmpOp
 
 std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node) {
   return CheckScanNode(node, LlmpOp::kSsmScan, "llmp.ssm.scan");
+}
+
+std::expected<void, KernelFailure> CheckSsmGateNorm(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSsmGateNorm, 3); !checked) {
+    return checked;
+  }
+  const ggml_tensor* y = node->src[0];
+  const ggml_tensor* z = node->src[1];
+  const ggml_tensor* w = node->src[2];
+  const std::int32_t groups = LlmpOpInt(node, 0);
+  float eps = 0.0f;
+  std::memcpy(&eps, reinterpret_cast<const char*>(node->op_params) + kEpsOffset + 4, sizeof(eps));
+  if (!IsF32(node) || !IsF32(y) || !IsF32(z) || !IsF32(w) || !Packed(node) || !Packed(y) ||
+      !Packed(w)) {
+    return Rejected("llmp.ssm.gate_norm requires packed F32 y, w, dst and F32 z");
+  }
+  if (groups <= 0 || !(eps >= 0.0f) || !std::isfinite(eps) || y->ne[0] <= 0 || y->ne[1] <= 0 ||
+      y->ne[2] != 1 || y->ne[3] != 1 || y->ne[0] % groups != 0 || z->ne[0] != y->ne[0] ||
+      z->ne[1] != y->ne[1] || z->ne[2] != 1 || z->ne[3] != 1 || w->ne[0] != y->ne[0] ||
+      w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || node->ne[0] != y->ne[0] ||
+      node->ne[1] != y->ne[1] || node->ne[2] != 1 || node->ne[3] != 1) {
+    return Rejected("llmp.ssm.gate_norm shape or parameter mismatch");
+  }
+  if (z->nb[0] != sizeof(float) || z->nb[1] < static_cast<std::size_t>(y->ne[0]) * sizeof(float) ||
+      z->nb[1] % sizeof(float) != 0) {
+    return Rejected("llmp.ssm.gate_norm requires contiguous-inner F32 z");
+  }
+  if (!Bound(node) || !Bound(y) || !Bound(z) || !Bound(w)) {
+    return Rejected("llmp.ssm.gate_norm requires bound operands");
+  }
+  if (!Disjoint(node, y, false) || !Disjoint(node, z, false) || !Disjoint(node, w, false)) {
+    return Rejected("llmp.ssm.gate_norm destination must not alias inputs");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckSsmChunk(const ggml_tensor* node) {
+  const std::int32_t heads = LlmpOpInt(node, 0);
+  const std::int32_t head_dim = LlmpOpInt(node, 1);
+  const std::int32_t state_size = LlmpOpInt(node, 2);
+  const std::int32_t groups = LlmpOpInt(node, 3);
+  const std::int32_t has_bias = LlmpOpInt(node, 4);
+  if (auto checked = CheckCustom(node, LlmpOp::kSsmChunk, has_bias != 0 ? 8 : 7); !checked) {
+    return checked;
+  }
+  const ggml_tensor* xbc = node->src[0];
+  const ggml_tensor* hist = node->src[1];
+  const ggml_tensor* conv_w = node->src[2];
+  const ggml_tensor* gate = node->src[3];
+  const ggml_tensor* dt = node->src[4];
+  const ggml_tensor* state = node->src[5];
+  const ggml_tensor* d_head = node->src[6];
+  const ggml_tensor* conv_bias = has_bias != 0 ? node->src[7] : nullptr;
+  if (heads <= 0 || head_dim <= 0 || head_dim % 64 != 0 || state_size != 128 || groups <= 0 ||
+      heads % groups != 0) {
+    return Rejected("llmp.ssm.chunk requires state_size 128, head_dim % 64 == 0, heads % groups == 0");
+  }
+  const std::int64_t d_inner = static_cast<std::int64_t>(heads) * head_dim;
+  const std::int64_t conv_ch = d_inner + (2 * static_cast<std::int64_t>(groups) * state_size);
+  const std::int64_t nt = xbc->ne[1];
+  if (nt < 64 || xbc->ne[0] != conv_ch || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
+      conv_w->ne[0] != 4 || conv_w->ne[1] != conv_ch || conv_w->ne[2] != 1 || conv_w->ne[3] != 1 ||
+      ggml_nelements(hist) != 3 * conv_ch || gate->ne[0] != 1 || gate->ne[1] != heads ||
+      gate->ne[2] != nt || gate->ne[3] != 1 || dt->ne[0] != 1 || dt->ne[1] != heads ||
+      dt->ne[2] != nt || dt->ne[3] != 1 || state->ne[0] != state_size ||
+      state->ne[1] != head_dim || state->ne[2] != heads || state->ne[3] != 1 ||
+      d_head->ne[0] != heads || d_head->ne[1] != 1 ||
+      (conv_bias != nullptr && (conv_bias->ne[0] != conv_ch || conv_bias->ne[1] != 1))) {
+    return Rejected("llmp.ssm.chunk shape mismatch");
+  }
+  if (!IsF32(node) || !IsF32(xbc) || !IsF32(hist) || !IsF32(conv_w) || !IsF32(gate) ||
+      !IsF32(dt) || !IsF32(state) || !IsF32(d_head) ||
+      (conv_bias != nullptr && !IsF32(conv_bias)) || !Packed(node) || !Packed(hist) ||
+      !Packed(conv_w) || !Packed(state) || !Packed(d_head) ||
+      (conv_bias != nullptr && !Packed(conv_bias))) {
+    return Rejected("llmp.ssm.chunk requires F32 operands");
+  }
+  if (xbc->nb[0] != sizeof(float) || xbc->nb[1] < static_cast<std::size_t>(conv_ch) * sizeof(float) ||
+      xbc->nb[1] % sizeof(float) != 0 || gate->nb[0] != sizeof(float) ||
+      gate->nb[1] % sizeof(float) != 0 || gate->nb[2] % sizeof(float) != 0 ||
+      dt->nb[0] != sizeof(float) || dt->nb[1] % sizeof(float) != 0 ||
+      dt->nb[2] % sizeof(float) != 0) {
+    return Rejected("llmp.ssm.chunk invalid strides");
+  }
+  const std::int64_t total = (d_inner * nt) + (static_cast<std::int64_t>(state_size) * d_inner);
+  if (node->ne[0] != total || node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1) {
+    return Rejected("llmp.ssm.chunk output shape mismatch");
+  }
+  for (int i = 0; i < (has_bias != 0 ? 8 : 7); ++i) {
+    if (!Bound(node->src[i]) || !Disjoint(node, node->src[i], false)) {
+      return Rejected("llmp.ssm.chunk operands must be bound and disjoint from dst");
+    }
+  }
+  if (!Bound(node)) return Rejected("llmp.ssm.chunk dst must be bound");
+  if (!Aligned(conv_w, 16) || !Aligned(state, 8) || !Aligned(node, 8)) {
+    return Rejected("llmp.ssm.chunk requires 16B-aligned conv_w and 8B-aligned state/dst");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckSsmOwnersConv(const ggml_tensor* node) {
+  const std::int32_t owners = LlmpOpInt(node, 0);
+  const std::int32_t has_bias = LlmpOpInt(node, 1);
+  if (owners <= 0 || owners > kSsmOwnersMax) {
+    return Rejected("llmp.ssm.owners_conv owners out of range");
+  }
+  const int nsrc = 2 + owners + (has_bias != 0 ? 1 : 0);
+  if (auto checked = CheckCustom(node, LlmpOp::kSsmOwnersConv, nsrc); !checked) {
+    return checked;
+  }
+  const ggml_tensor* xbc = node->src[0];
+  const ggml_tensor* conv_w = node->src[1];
+  const ggml_tensor* conv_bias = has_bias != 0 ? node->src[2 + owners] : nullptr;
+  const std::int64_t conv_ch = xbc->ne[0];
+  const std::int64_t tot = xbc->ne[1];
+  if (!IsF32(node) || !IsF32(xbc) || !IsF32(conv_w) || !Packed(node) || !Packed(conv_w) ||
+      (conv_bias != nullptr && (!IsF32(conv_bias) || !Packed(conv_bias)))) {
+    return Rejected("llmp.ssm.owners_conv requires F32 operands");
+  }
+  if (conv_ch <= 0 || tot <= 0 || tot % owners != 0 || xbc->ne[2] != 1 || xbc->ne[3] != 1 ||
+      conv_w->ne[0] != 4 || conv_w->ne[1] != conv_ch || conv_w->ne[2] != 1 || conv_w->ne[3] != 1 ||
+      node->ne[0] != conv_ch || node->ne[1] != tot || node->ne[2] != 1 || node->ne[3] != 1 ||
+      (conv_bias != nullptr && (conv_bias->ne[0] != conv_ch || conv_bias->ne[1] != 1))) {
+    return Rejected("llmp.ssm.owners_conv shape mismatch");
+  }
+  if (xbc->nb[0] != sizeof(float) || xbc->nb[1] < static_cast<std::size_t>(conv_ch) * sizeof(float) ||
+      xbc->nb[1] % sizeof(float) != 0) {
+    return Rejected("llmp.ssm.owners_conv invalid xbc strides");
+  }
+  if (!Bound(node) || !Bound(xbc) || !Bound(conv_w) || !Disjoint(node, xbc, false) ||
+      !Disjoint(node, conv_w, false) ||
+      (conv_bias != nullptr && (!Bound(conv_bias) || !Disjoint(node, conv_bias, false)))) {
+    return Rejected("llmp.ssm.owners_conv operands must be bound and disjoint");
+  }
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* h = node->src[2 + o];
+    if (!IsF32(h) || !Packed(h) || !Bound(h) || ggml_nelements(h) != 3 * conv_ch ||
+        !Disjoint(node, h, false) || !Disjoint(xbc, h, false)) {
+      return Rejected("llmp.ssm.owners_conv invalid history");
+    }
+    for (int p = 0; p < o; ++p) {
+      if (!Disjoint(h, node->src[2 + p], false)) {
+        return Rejected("llmp.ssm.owners_conv histories must be disjoint");
+      }
+    }
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckSsmOwnersScan(const ggml_tensor* node) {
+  const std::int32_t owners = LlmpOpInt(node, 0);
+  const std::int32_t heads = LlmpOpInt(node, 1);
+  const std::int32_t head_dim = LlmpOpInt(node, 2);
+  const std::int32_t state_size = LlmpOpInt(node, 3);
+  const std::int32_t groups = LlmpOpInt(node, 4);
+  if (owners <= 0 || owners > kSsmOwnersMax || heads <= 0 || head_dim <= 0 || state_size <= 0 ||
+      groups <= 0 || heads % groups != 0) {
+    return Rejected("llmp.ssm.owners_scan invalid parameters");
+  }
+  if (auto checked = CheckCustom(node, LlmpOp::kSsmOwnersScan, 4 + owners); !checked) {
+    return checked;
+  }
+  const ggml_tensor* conv = node->src[0];
+  const ggml_tensor* gate = node->src[1];
+  const ggml_tensor* dt = node->src[2];
+  const ggml_tensor* d_head = node->src[3];
+  const std::int64_t d_inner = static_cast<std::int64_t>(heads) * head_dim;
+  const std::int64_t conv_ch = d_inner + (2 * static_cast<std::int64_t>(groups) * state_size);
+  const std::int64_t tot = conv->ne[1];
+  if (!IsF32(node) || !IsF32(conv) || !IsF32(gate) || !IsF32(dt) || !IsF32(d_head) ||
+      !Packed(node) || !Packed(conv) || !Packed(d_head)) {
+    return Rejected("llmp.ssm.owners_scan requires F32 operands");
+  }
+  if (conv->ne[0] != conv_ch || tot <= 0 || tot % owners != 0 || conv->ne[2] != 1 ||
+      conv->ne[3] != 1 || gate->ne[0] != 1 || gate->ne[1] != heads || gate->ne[2] != tot ||
+      gate->ne[3] != 1 || dt->ne[0] != 1 || dt->ne[1] != heads || dt->ne[2] != tot ||
+      dt->ne[3] != 1 || d_head->ne[0] != heads || d_head->ne[1] != 1 ||
+      node->ne[0] != head_dim || node->ne[1] != heads || node->ne[2] != tot || node->ne[3] != 1) {
+    return Rejected("llmp.ssm.owners_scan shape mismatch");
+  }
+  if (gate->nb[0] != sizeof(float) || gate->nb[1] % sizeof(float) != 0 ||
+      gate->nb[2] % sizeof(float) != 0 || dt->nb[0] != sizeof(float) ||
+      dt->nb[1] % sizeof(float) != 0 || dt->nb[2] % sizeof(float) != 0) {
+    return Rejected("llmp.ssm.owners_scan invalid gate/dt strides");
+  }
+  if (!Bound(node) || !Bound(conv) || !Bound(gate) || !Bound(dt) || !Bound(d_head) ||
+      !Disjoint(node, conv, false) || !Disjoint(node, gate, false) || !Disjoint(node, dt, false) ||
+      !Disjoint(node, d_head, false)) {
+    return Rejected("llmp.ssm.owners_scan operands must be bound and disjoint");
+  }
+  const std::int64_t state_elems = static_cast<std::int64_t>(state_size) * d_inner;
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* s = node->src[4 + o];
+    if (!IsF32(s) || !Packed(s) || !Bound(s) || ggml_nelements(s) != state_elems ||
+        !Disjoint(node, s, false) || !Disjoint(conv, s, false)) {
+      return Rejected("llmp.ssm.owners_scan invalid state");
+    }
+    for (int p = 0; p < o; ++p) {
+      if (!Disjoint(s, node->src[4 + p], false)) {
+        return Rejected("llmp.ssm.owners_scan states must be disjoint");
+      }
+    }
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckGatedDeltaNetRect(const ggml_tensor* node) {
