@@ -294,8 +294,9 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(de::DecoderId::kCount); ++i) {
     if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
   }
-  // + 6: the prefill dequant GEMMs (affine split and act-order, F11-2a; GGML
-  // NVFP4, Q35PF; split NVFP4, NB-Bolt-74B-SPEED; Q1_0 and PQ2_0, F9b-SPEED);
+  // + 7: the prefill dequant GEMMs (affine split and act-order, F11-2a; GGML
+  // NVFP4, Q35PF; split NVFP4, NB-Bolt-74B-SPEED; scale-atoms NVFP4,
+  // NB-Lightning-SPEED; Q1_0 and PQ2_0, F9b-SPEED);
   // + 4 the Q1_0 and PQ2_0 Q8 dp4a
   // vector and vector_glu forms (F9b-SPEED); + 4 the affine
   // vector and vector_glu tiles by rows (DevThresh); + 3 the block-FP8
@@ -304,7 +305,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
   // FP4 input); + 4 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
   // prepared; nv4bias: the GLU form).
-  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 6 +
+  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 +
                                         4 + 4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0) +
                                         (de::fp4::Available() ? 4 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
@@ -329,6 +330,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.scale_atoms"));
   EXPECT_FALSE((*source)->Owns("llmp.decode.grouped.nvfp4.split"));
 
   EXPECT_TRUE((*source)->ExecutionIdentity().has_value());
@@ -348,12 +350,13 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto nvfp4_source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(nvfp4_source);
   // Four decoders' vector, vector_glu, matrix and matrix_fma, two mixed GLUs,
-  // the GGML-blocks and split NVFP4 dequant GEMMs (Q35PF, NB-Bolt-74B-SPEED),
+  // the GGML-blocks, split, and scale-atoms NVFP4 dequant GEMMs (Q35PF,
+  // NB-Bolt-74B-SPEED, NB-Lightning-SPEED),
   // the integer forms (XM8c: split and atoms, product and GLU, int8 and FP4
   // input), and the declared-W4A4 GEMM's plain, residual, prepared and GLU
   // forms over scale atoms (NV4P, nv4bias), where the build has it.
   EXPECT_EQ((*nvfp4_source)->Implementations().size(),
-            4U * 4U + 2U + 2U + 8U + (de::fp4::Available() ? 4U : 0U));
+            4U * 4U + 2U + 3U + 8U + (de::fp4::Available() ? 4U : 0U));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector.nvfp4.scale_atoms.w4a4"));
   EXPECT_TRUE((*nvfp4_source)->Owns("llmp.decode.vector_glu.nvfp4.split.w4a8"));
 

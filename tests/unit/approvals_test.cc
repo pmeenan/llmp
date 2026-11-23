@@ -145,7 +145,8 @@ TEST(Approvals, EveryServedArchitectureHasARecipeAndEveryDrafterADraftingOne) {
       ASSERT_NE(m->draft, nullptr);
       if (m->draft->shape == llmp::spec::DraftRecipe::Shape::kBlock) {
         EXPECT_FALSE(m->draft->depth_key.empty());
-        EXPECT_FALSE(m->draft->fill_key.empty());
+        // DSpark fills its block via f_rnn / markov_rnn rather than a mask token.
+        if (m->architecture != "inkling2_dspark") EXPECT_FALSE(m->draft->fill_key.empty());
       }
       if (m->draft->shape == llmp::spec::DraftRecipe::Shape::kAnchored)
         EXPECT_NE(m->draft->depth, 0U);

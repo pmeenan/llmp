@@ -1136,6 +1136,11 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
             {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 1, 1}});
     general("decision.logits", {}, {"gate"}, {1, 3, 1, 1}, {port(0, {1, 3, 1, 1})},
             {.input = 0, .auxiliary_port = 0}, {});
+    // Whisper KV-cache row scatter (WH-KV-SPEED): cache [dim, layers*max_pos, 2*heads, 1],
+    // new_kv [T_new, 1, 2*heads*dim, 1], pos [T_new, layers, 1, 1] (I32).
+    general("cache.kv_update", {P("heads", I(2)), P("layers", I(2)), P("layer", I(1))}, {},
+            {4, 6, 4, 1}, {port(0, {2, 1, 16, 1}), port(1, {2, 2, 1, 1}, Encoding::kI32)},
+            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {1, 4, 2, 5}});
   }
   // Vision towers (components/vision_blocks.cc, slice P3a).
   recipes.push_back({

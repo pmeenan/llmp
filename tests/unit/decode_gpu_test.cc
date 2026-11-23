@@ -2987,8 +2987,10 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // Q27-NV4-BF16: fused rms_norm + FP4 row prepare adds +1 when FP4 is available (6 total).
   // F9b-SPEED: Q1_0 and PQ2_0 prefill dequant GEMMs (+2 -> 5) and Q8 dp4a decode (+4).
   // NB-Bolt-74B-SPEED: split NVFP4 prefill dequant GEMM (+1 -> 6).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 6 + 4 + 8 + 1 + 4 - no_mma +
-                                 grouped_rows + (decode::fp8::Available() ? 6 : 0) +
+  // NB-Lightning-SPEED: scale-atoms NVFP4 prefill dequant GEMM (+1 -> 7).
+  // Q35-SPEED: affine.split's grouped_glu by_rows (+1).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 7 + 4 + 8 + 1 + 4 - no_mma +
+                                 grouped_rows + 1 + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
@@ -3045,7 +3047,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     // grouped vector form (Q35-C9) of a screened decoder; never in a D-092
     // verify plan.
     if (bound->by_rows) {
-      if (bound->tmpl == decode::Template::kGrouped) {
+      if (bound->tmpl == decode::Template::kGrouped ||
+          bound->tmpl == decode::Template::kGroupedGlu) {
         EXPECT_NE(decode::GroupedVectorRows(bound->gate, 2048U), 0U);
       } else {
         EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
@@ -3058,6 +3061,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
       EXPECT_TRUE(decode::DecoderEncoding(bound->gate) == format::Encoding::kAffine ||
                   bound->gate == decode::DecoderId::kNvfp4GgmlBlocks ||
                   bound->gate == decode::DecoderId::kNvfp4Split ||
+                  bound->gate == decode::DecoderId::kNvfp4Atoms ||
                   bound->gate == decode::DecoderId::kQ1_0Blocks ||
                   bound->gate == decode::DecoderId::kPq2_0Blocks);
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);

@@ -6220,7 +6220,7 @@ TEST(Components, ConvSpatialSupportsAsymmetricPadAndTemporalSum) {
         .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
     EXPECT_FALSE(def->shapes(inst).has_value());
   }
-  // temporal_sum with temporal_kernel > 10 exceeds kConvMaxNodes (3*taps + 2 > 32) and is refused.
+  // temporal_sum with temporal_kernel > 11 exceeds kConvMaxNodes (3*taps + 2 > 36) and is refused.
   {
     spec::ComponentRef ref{.kind = "conv.spatial",
                            .version = 1,
@@ -6229,7 +6229,7 @@ TEST(Components, ConvSpatialSupportsAsymmetricPadAndTemporalSum) {
                                       {"kernel", std::int64_t{2}},
                                       {"stride", std::int64_t{2}},
                                       {"padding", std::int64_t{0}},
-                                      {"temporal_kernel", std::int64_t{11}},
+                                      {"temporal_kernel", std::int64_t{12}},
                                       {"temporal_sum", true}}};
     auto params = Params::Of(def->params, ref);
     ASSERT_TRUE(params.has_value()) << params.error();
