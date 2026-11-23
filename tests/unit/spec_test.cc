@@ -1410,6 +1410,34 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
   }
 }
 
+TEST(MappingTest, Gemma4PerLayerPolicyJoinsOwnersOutsideEnvelope) {
+  const std::vector<SourceValue> values = {
+      SourceValue{.key = "gemma4.embedding_length_per_layer_input", .value = std::int64_t{256}},
+  };
+  constexpr std::string_view kExpectedPolicy =
+      "max_decode_rows 16\n"
+      "enable owner_solo_prompts\n"
+      "disable owner_padded_reads\n";
+  for (const std::string_view container : {"gguf", "safetensors"}) {
+    SCOPED_TRACE(container);
+    for (const Envelope e :
+         {Envelope{.context = 4096, .slots = 2}, Envelope{.context = 8192, .slots = 4},
+          Envelope{.context = 16384, .slots = 4}, Envelope{.context = 8192, .slots = 8},
+          Envelope{.context = 32768, .slots = 8}, Envelope{}}) {
+      const auto rule = DefaultRule(mappings::Gemma4Mapping(), values, e,
+                                    {.architecture = "gemma4", .container = container});
+      ASSERT_TRUE(rule.has_value() && *rule != nullptr);
+      EXPECT_EQ((*rule)->text, kExpectedPolicy);
+      EXPECT_FALSE((*rule)->prompts_alone);
+      EXPECT_EQ((*rule)->joined_prompt_rows, 0U);
+      EXPECT_FALSE((*rule)->owners_alone);
+      EXPECT_EQ((*rule)->prefill_lookahead, 1U);
+      EXPECT_FALSE((*rule)->capture_ahead);
+      EXPECT_EQ((*rule)->prefill_chunk, 512U);
+    }
+  }
+}
+
 // Slices J1b and J1c (docs/experiments/m35-j1b-qwen35-joined-quality,
 // m35-j1c-qwen35-joined-adopt): Qwen3.5's dense mapping and the Clef
 // backbone over its tables join prompt chunks, a joined step at most 2,048

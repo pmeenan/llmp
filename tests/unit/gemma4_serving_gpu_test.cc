@@ -113,11 +113,13 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
   virtual std::uint32_t Context() const { return Envelope() ? 8192 : 4096; }
   virtual std::uint32_t Slots() const { return Envelope() ? 4 : 12; }
   virtual std::uint32_t Chunk() const { return Envelope() ? (GetParam() == 26 ? 1024 : 256) : 16; }
+  // The artifact's v1-ids.json name (defaults to the 26B/31B parameter).
+  virtual const char* ArtifactName() const { return TargetName(GetParam()); }
   // The profile's assistant, as the model's `drafter`.
   virtual bool Assistant() const { return false; }
   void SetUp() override {
     const std::filesystem::path installed = llmp::test_support::V1Store();
-    const std::string artifact = Published(TargetName(GetParam()));
+    const std::string artifact = Published(ArtifactName());
     if (artifact.empty()) GTEST_FAIL() << "no published v1 Gemma 4 in " << installed;
     // Spill files need direct I/O: scratch in the build tree.
     const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
@@ -2092,3 +2094,163 @@ TEST_P(Gemma4ServingGpu, PausedGenerationSurvivesOppositeProfileSwitchAndOwnedOu
 
 INSTANTIATE_TEST_SUITE_P(ApprovedProfiles, Gemma4ServingGpu, ::testing::Values(26U, 31U),
                          [](const auto& info) { return "Gemma" + std::to_string(info.param); });
+
+// Slice J3 (per-layer unbounded rule): Gemma 4 E4B and E2B join owners outside
+// the 8,192-context / 4-slot bounded envelope in both prefill and decode while
+// keeping their 512-row prompt chunk and leaking nothing across joined owners.
+class Gemma4PerLayerWideServingGpu : public Gemma4ServingGpu {
+ protected:
+  const char* ArtifactName() const override {
+    return GetParam() == 2 ? "gemma4-e2b-q8_0" : "gemma4-e4b-q8_0";
+  }
+  std::uint32_t Context() const override { return 16384; }
+  std::uint32_t Slots() const override { return 6; }
+  std::uint32_t Chunk() const override { return 0; }
+};
+
+TEST_P(Gemma4PerLayerWideServingGpu, JoinsOwnersBeyondEightKAndFourSlots) {
+  constexpr std::uint32_t kOwners = 6, kTokens = 16;
+  ASSERT_EQ(model->settings().context.value, 16384U);
+  ASSERT_EQ(model->settings().max_slots.value, kOwners);
+  ASSERT_EQ(model->settings().prefill_chunk.value, 512U);
+  // The unbounded per-layer rule joins owners (owners_alone would make it 1).
+  ASSERT_EQ(model->prefill_wave_capacity(), kOwners);
+  ASSERT_EQ(model->generation_wave_capacity(), kOwners);
+
+  const auto run = [&](std::uint32_t variant, std::string& owner0_prefill_digest,
+                       std::vector<std::int32_t>& owner0_tokens,
+                       std::vector<std::string>& owner0_digests) -> rt::Status {
+    if (auto r = Select(kOwners); !r) return r;
+    std::array<std::vector<std::int32_t>, kOwners> prompts;
+    std::array<std::unique_ptr<rt::Llm::PromptSession>, kOwners> prompt_sessions;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      if (auto r = Branch(o).Clear(); !r) return r;
+      const std::uint32_t len = 24 + (o * 8);
+      prompts[o].reserve(len);
+      prompts[o].push_back(2);  // BOS
+      const std::int32_t base =
+          o == 0 ? 100 : static_cast<std::int32_t>(500 + (variant * 200) + (o * 31));
+      for (std::uint32_t i = 1; i < len; ++i)
+        prompts[o].push_back(base + static_cast<std::int32_t>(i));
+      auto began = Branch(o).BeginPrompt(prompts[o]);
+      if (!began) return std::unexpected(began.error());
+      prompt_sessions[o] = std::move(*began);
+    }
+    // Join all six owners in one prefill wave via RunPromptWave.
+    rt::Status prefill_status = [&]() -> rt::Status {
+      bool saw_six_owner_wave = false;
+      for (;;) {
+        std::vector<rt::Llm::PromptSession*> active;
+        for (auto& s : prompt_sessions)
+          if (!s->done()) active.push_back(s.get());
+        if (active.empty()) break;
+        bool settled = false;
+        for (auto* s : active) {
+          auto unit = s->NextUnit();
+          if (!unit) return std::unexpected(unit.error());
+          if (unit->phase != rt::Llm::PromptSession::Phase::kChunk) {
+            if (auto r = s->Advance(); !r) return r;
+            settled = true;
+            break;
+          }
+        }
+        if (settled) continue;
+        std::vector<rt::Llm::PromptSession*> wave{active.front()};
+        for (std::size_t i = 1; i < active.size(); ++i)
+          if (active.front()->CanJoin(*active[i])) wave.push_back(active[i]);
+        if (wave.size() == kOwners) saw_six_owner_wave = true;
+        std::vector<rt::PrefillGoOn> go_on(wave.size());
+        if (auto r = model->RunPromptWave(wave, go_on); !r) return r;
+        for (auto* s : wave)
+          if (!s->last_unit_result()) return std::unexpected(s->last_unit_result().error());
+      }
+      if (!saw_six_owner_wave) {
+        return std::unexpected("expected a 6-owner joined prefill wave");
+      }
+      return {};
+    }();
+    std::array<std::vector<float>, kOwners> last;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      if (!prompt_sessions[o]) continue;
+      if (prefill_status) last[o] = prompt_sessions[o]->last();
+      if (auto r = prompt_sessions[o]->Finish(); !r && prefill_status) prefill_status = r;
+      prompt_sessions[o].reset();
+    }
+    if (!prefill_status) return prefill_status;
+    owner0_prefill_digest =
+        llmp::base::ToHex(llmp::base::Sha256().Update(std::as_bytes(std::span(last[0]))).Finish());
+
+    std::array<rt::GenerateOptions, kOwners> options;
+    std::array<rt::Generation, kOwners> output;
+    owner0_digests.clear();
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      options[o].max_tokens = kTokens;
+      options[o].stop = false;
+      if (o == 0) {
+        options[o].on_logits = [&owner0_digests](std::int32_t, std::span<const float> row) {
+          owner0_digests.push_back(
+              llmp::base::ToHex(llmp::base::Sha256().Update(std::as_bytes(row)).Finish()));
+          return true;
+        };
+      }
+    }
+    std::array<std::unique_ptr<rt::Llm::GenerationSession>, kOwners> session;
+    std::array<rt::Llm::GenerationSession*, kOwners> work{};
+    rt::Status status = [&]() -> rt::Status {
+      for (std::uint32_t o = 0; o < kOwners; ++o) {
+        auto began = Branch(o).BeginGeneration(last[o], options[o], output[o]);
+        if (!began) return std::unexpected(began.error());
+        session[o] = std::move(*began);
+        work[o] = session[o].get();
+      }
+      for (std::uint32_t step = 0; step + 1 < kTokens; ++step)
+        if (auto r = model->RunGenerationWave(work); !r) return r;
+      return {};
+    }();
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      if (!session[o]) continue;
+      session[o]->Cancel();
+      if (auto r = session[o]->Finish(); !r && status) status = r;
+      session[o].reset();
+    }
+    if (!status) return status;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      if (output[o].tokens.size() != kTokens) {
+        return std::unexpected(std::format("owner {} produced {} tokens, want {}", o,
+                                           output[o].tokens.size(), kTokens));
+      }
+    }
+    owner0_tokens = output[0].tokens;
+    return {};
+  };
+
+  std::string prefill_a, prefill_b;
+  std::vector<std::int32_t> tokens_a, tokens_b;
+  std::vector<std::string> digests_a, digests_b;
+  ASSERT_TRUE(run(0, prefill_a, tokens_a, digests_a));
+  ASSERT_TRUE(run(1, prefill_b, tokens_b, digests_b));
+  EXPECT_EQ(prefill_a, prefill_b);
+  EXPECT_EQ(tokens_a.size(), kTokens);
+  EXPECT_EQ(tokens_a, tokens_b);
+  EXPECT_EQ(digests_a, digests_b);
+
+  // Confirm that genuine 6-owner joined prefill and decode plans executed
+  // (not silent singleton fallback).
+  auto* engine = dynamic_cast<rt::Llm*>(model);
+  ASSERT_NE(engine, nullptr);
+  bool joined_prefill = false, joined_decode = false;
+  engine->runner().plans().ForEach([&](const auto& plan) {
+    const auto& shape = plan.key.shape;
+    if (shape.segments.size() != kOwners) return;
+    if (shape.phase == llmp::planner::Phase::kPrefill) joined_prefill = true;
+    if (shape.phase == llmp::planner::Phase::kDecode) joined_decode = true;
+  });
+  EXPECT_TRUE(joined_prefill);
+  EXPECT_TRUE(joined_decode);
+}
+
+INSTANTIATE_TEST_SUITE_P(PerLayerWide, Gemma4PerLayerWideServingGpu, ::testing::Values(4U, 2U),
+                         [](const auto& info) {
+                           return info.param == 2 ? std::string("Gemma4E2B")
+                                                  : std::string("Gemma4E4B");
+                         });

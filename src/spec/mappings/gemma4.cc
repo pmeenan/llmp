@@ -311,16 +311,15 @@ constexpr auto kParams = Concat(kBaseParams, GgufAttentionParams<false>("attenti
 // Outside the envelope (context above 8,192 or more than four slots) owners
 // join too (slice J3, docs/experiments/m35-j3-gemma4-wide: quality against
 // llama.cpp's own batch spread at 32,768 and eight owners, decodes at reads
-// to 20K, and speed against owners alone); those rules name no prompt chunk,
-// so serving takes the engine's measured default there (slice D2f-2d,
-// docs/experiments/m35-d2f2d). E2B and E4B (approved only
-// within 8,192 and four owners) still step each owner alone outside it.
-// E2B and E4B (gated by their per-layer inputs) take 512-row prompt chunks
-// at every context: F16's 8K prefill sweep (docs/experiments/
-// m35-f16-gemma4-e4b) measured 3,947 tok/s at 512, 3,690 at 1,024, 3,235 at
-// 2,048 and 2,383 at 4,096 rows (their D256 and D512 layers group four query
-// heads a KV head, which no grouped flash-attention tile takes yet, so their
-// attention decomposes and wider chunks cost more).
+// to 20K, and speed against owners alone); the experts and dense unbounded
+// rules name no prompt chunk, so serving takes the engine's measured default
+// there (slice D2f-2d, docs/experiments/m35-d2f2d). E2B and E4B (gated by
+// their per-layer inputs) also join owners outside 8,192 and four slots while
+// keeping 512-row prompt chunks at every context: F16's 8K prefill sweep
+// (docs/experiments/m35-f16-gemma4-e4b) measured 3,947 tok/s at 512, 3,690 at
+// 1,024, 3,235 at 2,048 and 2,383 at 4,096 rows (their D256 and D512 layers
+// group four query heads a KV head, which no grouped flash-attention tile
+// takes yet, so their attention decomposes and wider chunks cost more).
 constexpr std::array kPolicies = {
     PolicyRule{.gate = kPolicyPerLayer,
                .max_context = 4096,
@@ -344,7 +343,6 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .owners_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 512},
