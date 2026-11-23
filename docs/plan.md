@@ -1183,8 +1183,14 @@ D1, D2 and T9 landed; details in the audit above):
       wave kind and composition only. Slice XLEAK's verify fill for device-sampled
       peers was not taken (llama32 C2 decode 1.38x, closed nothing;
       [report](experiments/m35-xleak/README.md)); full invariance is this mode.
-- [ ] **P2a drafters**: Q8_0/BF16 MTP drafters have only the short gate and C1
-      (depth gate, greedy equality, C2/C4 unrun; no plain control at 230K).
+- [x] **P2a drafters** (P2a-d, 2026-11-22): Q8_0 and BF16 MTP drafters pass the 8K
+      depth draft-logit gate (mean |ΔNLL| 0.04536/0.03985, 4/4 hard ≤ 15/9) and
+      36/36 greedy equality (C1/C2/C4); C1/C2/C4 decode is 20.54/30.90/40.79
+      tok/s for Q8_0 (−4.2%/+7.1%/−18.7% vs llama.cpp) and 18.23/27.95/36.76 for
+      BF16 (+0.0%/+14.6%/−17.2%; C4 policy tracked under SpeedPolicy-1; Q4_0
+      stays the published default); 230K plain control vs Q4_0 MTP passes exact
+      greedy equality (1/1 equal).
+      ([Report](experiments/m35-p2a-d/README.md))
 - [ ] **EAGLE-3 follow-ups**: `norm_before_fc` precedence, `target_layers` sort
       order, drafter vocab against target vocab, the `as_llama` refusal reason.
       *fill1:* all but the vocab check. Vocab rule (owner's call, 2026-11-12;

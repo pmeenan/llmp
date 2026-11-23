@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "P2a-d draft logits of the BF16 drafter (mtp-Qwen3.8-27B-BF16.gguf), phase depth (9,214 targets, positions 2..9215), written 2026-11-22 from the reference's own variance before any native depth run of this drafter, by prereg.json's derivation. The governing llama.cpp dump (512-row batches, flash attention on) against 64- and 2,048-row batches and flash attention off (jobs p2ad-ref-prep, p2ad-ref-bf16): hard mismatches 3/2/3 (two-way 0.5-nat near-tie rule), mean |dNLL| 0.04610/0.04473/0.04463, |PPL change| 0.2021/0.0826/0.0156%. Bounds: hard <= max(1, 3 x 3) = 9; mean |dNLL| <= 0.04610 x 1.25 = 0.0577 (rounded up); |PPL change| <= max(2.0, 0.2021 x 1.25) = 2.0%.",
+ "bounds": {
+  "expected_targets": 9214,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 9,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.0577
+ }
+}

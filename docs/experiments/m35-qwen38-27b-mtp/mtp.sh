@@ -32,10 +32,10 @@ umask 077
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 ref="$repo/tools/reference"
-data="$HOME/.local/share/llmp/m35-f1"
+data="${LLMP_MTP_DATA:-$HOME/.local/share/llmp/m35-f1}"
 scratch="$HOME/.local/share/llmp/llama-reference-v060"
 sdk="$HOME/.local/share/llmp/sdk/aarch64-c09daba6ac31edee"
-models="$HOME/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62"
+models="${LLMP_MTP_MODELS:-$HOME/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62}"
 rev="ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747"
 target_sha=c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747
 # The drafter's quantization (MTP_QUANT, default Q4_0): its file and the

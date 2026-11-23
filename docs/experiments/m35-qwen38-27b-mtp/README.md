@@ -303,7 +303,8 @@ speculative speed cell on each engine (`p2a-nat-q8bf16`, runtime
 The Q8_0 and BF16 approvals are not added: the pair's approval and the
 published pair stay the Q4_0 drafter, llama.cpp's own pairing for this
 target. Both other drafters admit, serve and pass the short gate; the depth
-(8K) gate, greedy equality and C2/C4 were not run for them.
+(8K) gate, greedy equality, C2/C4 and 230K plain control were later completed
+in [P2a-d](../m35-p2a-d/README.md).
 
 The final harness (`0ce48d1f…`, the same arithmetic moved into
 `tests/support/mtp_teacher_forced.h`) reran Q4_0's short and depth dumps in
