@@ -2286,9 +2286,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - [ ] **IMG2 FLUX.2-klein-9B and ideogram-4-fp8** (`black-forest-labs/FLUX.2-klein-9B@92196c8e`
         (partial in the archive), `ideogram-ai/ideogram-4-fp8@ee79a723`) on the image routes:
         diffusers truth for quality, Qwen-Image's route for serving; after P7a.
-      - [ ] **EMB EmbeddingGemma-2 and the embeddings route** (`google/embeddinggemma-2@914f7f89`):
+      - [x] **EMB EmbeddingGemma-2 and the embeddings route** (`google/embeddinggemma-2@914f7f89`):
         bidirectional encoder component, pooled output, `/v1/embeddings` against transformers
         (earlier fragments were removed in slice 0g); M10's pooled-output item then covers reranking only.
+        **Served (M3.5, `APPR-EMB`):** Q-gate PASS (`0.999990–0.999998` cosine vs HF FP32, 0 primitive
+        fallbacks) and exclusive `--gpu` speed gate PASS (`B=1: 3.25x`, `B=8: 2.65x`, `B=16: 2.37x`,
+        `B=32: 1.82x` vs HF `transformers 5.22.1`), approved in `approvals.cc` (`embeddinggemma-2`,
+        `8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb`; [report](experiments/m35-emb/README.md)).
       - [ ] **APPR Approvals reconciliation, per family** (2026-11-20 pass: Scout GGUF and Gemma 4 26B-A4B
         EXL3 2.54/4.10 entered; the Llama 3.3 AWQ/GPTQ/w4a16 entries already existed since F11-4). Remaining, each
         needs its evidence first (rule 11), then its entry: **Ornith** BF16 (speed measurement, depth set) and NVFP4

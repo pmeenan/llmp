@@ -45,6 +45,30 @@ constexpr std::array kGemma2Sources{
                   2784495456ULL},
 };
 
+// EmbeddingGemma-2 (EMB + EMB-SPEED, docs/experiments/m35-emb/README.md):
+// google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b (text-only encoder backbone).
+constexpr std::array kEmbeddingGemma2Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "4b852efc0b9960283e735363331e6f325b33bc74bdbaa076f595bc4e9b94d85e", 1016ULL},
+    SourceReceipt{"config.json",
+                  "b8f1e9931b57fbc054acdb445c41765d55b0074c58d145fa82839941ad1b5bb3", 4455ULL},
+    SourceReceipt{"model.safetensors",
+                  "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
+                  1488915288ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "ea2ae257e901064abdd98dceb19f2b0da06af600bed15e0f99f5c85c37ee9d78", 511ULL},
+    SourceReceipt{"processor_config.json",
+                  "168f6a08522f3ce5dea596d94d003af2fd691742d4f41fe1f9d8cce76bfbf69c", 1788ULL},
+    SourceReceipt{"tokenizer.json",
+                  "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+                  32170510ULL},
+    SourceReceipt{"tokenizer.model",
+                  "e594c8a90eb08d8bda498ff4747977dc827ae0c3c56b5c0d41a605a22d02ef03",
+                  4689013ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "17bd5d6e9364ca49a534e1502076593317c298d4a663623091ed45388f004874", 1599ULL},
+};
+
 constexpr std::array kGemma3Sources{
     SourceReceipt{"gemma-3-4b-it-qat-Q4_0.gguf",
                   "ee91c3e7a4ab95d8c95672f9fcb58bf236b257e9f217966bcf53a5a6df4ab49a",
@@ -2785,6 +2809,20 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
              .target = "deepseek-v4-flash-0731-ud-q2_k_xl"},
+    // EmbeddingGemma-2 (EMB + EMB-SPEED, docs/experiments/m35-emb/README.md): Q-gate PASS
+    // (0.999990-0.999998 cosine vs HF FP32, 0 primitive fallbacks); exclusive --gpu speed gate
+    // PASS (B=1 3.25x, B=8 2.65x, B=16 2.37x, B=32 1.82x vs HF transformers 5.22.1); envelope
+    // context 2,048, 16 slots as measured.
+    Approval{.name = "embeddinggemma-2",
+             .label = "EmbeddingGemma2",
+             .architecture = "embedding_gemma2",
+             .container = "safetensors",
+             .sources = kEmbeddingGemma2Sources,
+             .tensors = 413,
+             .inventory = "5a9478d8b986512aa4567051018af8e3aedd17636e120e641bbc5f8092ab8a1c",
+             .spec = "16de729af5f6b735c5ac7eacf37cf9af1430e4a605938414b9ef5fd553b66e17",
+             .max_context = 2048,
+             .max_slots = 16},
 };
 
 // Qwen-Image-2.1 (Qwen/Qwen-Image-2.1@790c9263): the pipeline's kept files
