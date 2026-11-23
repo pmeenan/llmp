@@ -5184,7 +5184,10 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
   const std::vector<ShapeCase> cases = {
       {.k = 256, .n = kN, .first = kFirst, .outputs = kOutputs, .rows_list = {1, 2, 3, 4, 5, 8, 9, 16}},
       {.k = 1280, .n = kN, .first = kFirst, .outputs = kOutputs, .rows_list = {1, 2, 3, 4, 8, 16}},
-      // Exercise outputs > 128 and > 2048 so multi-output production instantiations execute.
+      // Exercise outputs in (128, 2048] and > 2048, plus k >= 4096 for the coalesced uint4 smem
+      // path + tail chunks in Cols == 1.
+      {.k = 256, .n = 300, .first = 8, .outputs = 260, .rows_list = {1, 2, 4}},
+      {.k = 5120, .n = 160, .first = 8, .outputs = 140, .rows_list = {1, 2, 4}},
       {.k = 256, .n = 2100, .first = 16, .outputs = 2060, .rows_list = {1, 3, 5, 9}},
   };
   for (const DecoderId id : {DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
