@@ -1184,7 +1184,7 @@ Outputs DecomposeTanhGateMix(D& d, const ParamBytes& /*params*/) {
   return One(b.Add(b.Sub(x, b.Mul(forget, x)), b.Mul(gain, m)));
 }
 
-Outputs DecomposeRelu2(D& d, const ParamBytes&) {
+Outputs DecomposeRelu2(D& d, const ParamBytes& /*params*/) {
   if (!d.need(1, 1)) {
     return {};
   }
@@ -1253,8 +1253,12 @@ Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
   const TensorDesc& kd = d.t(keys);
   const TensorDesc& vd = d.t(values);
   const TensorDesc& md = d.t(mask);
-  const std::uint64_t dim = qd.ne(0), rows = qd.ne(1), heads = qd.ne(2);
-  const std::uint64_t cells = kd.ne(1), kv_heads = kd.ne(2), vdim = vd.ne(0);
+  const std::uint64_t dim = qd.ne(0);
+  const std::uint64_t rows = qd.ne(1);
+  const std::uint64_t heads = qd.ne(2);
+  const std::uint64_t cells = kd.ne(1);
+  const std::uint64_t kv_heads = kd.ne(2);
+  const std::uint64_t vdim = vd.ne(0);
   if (!d.check(
           qd.format.encoding == format::Encoding::kF32 && qd.ne(3) == 1 && dim > 0 && rows > 0 &&
               heads > 0 && kd.ne(0) == dim && cells > 0 && kv_heads > 0 && kd.ne(3) == 1 &&
