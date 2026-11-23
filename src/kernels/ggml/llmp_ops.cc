@@ -164,6 +164,7 @@ constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
+constinit std::array kTagStatelessAttn = std::to_array("llmp.attn.stateless");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
@@ -332,6 +333,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
       {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
+      {kTagStatelessAttn.data(), LlmpOp::kStatelessAttn},
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
       {kTagDsv4LidTopK.data(), LlmpOp::kDsv4LidTopK},
@@ -5873,6 +5875,72 @@ ggml_tensor* BiasedAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, g
                     (rel_proj != nullptr ? 4 : 0);
   WithInts(node, {0, flags});
   return WithFloat(node, 0, scale);
+}
+
+ggml_tensor* StatelessAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                           ggml_tensor* bounds, float scale, float softcap, std::uint32_t window,
+                           bool bidirectional) {
+  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {v->ne[0], q->ne[1], q->ne[2], 1},
+                             {q, k, v, bounds}, kTagStatelessAttn.data());
+  WithInts(node, {0, 0, static_cast<int>(window), bidirectional ? 1 : 0});
+  WithFloat(node, 0, scale);
+  return WithFloat(node, 1, softcap);
+}
+
+std::expected<void, KernelFailure> CheckStatelessAttn(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kStatelessAttn || !Bound(node)) {
+    return Rejected("not a bound stateless attention node");
+  }
+  if (auto checked = CheckCustom(node, LlmpOp::kStatelessAttn, 4); !checked) return checked;
+  const float scale = LlmpOpFloat(node, 0);
+  const float softcap = LlmpOpFloat(node, 1);
+  const int window = LlmpOpInt(node, 2);
+  const int bidirectional = LlmpOpInt(node, 3);
+  if (!std::isfinite(scale) || !(scale > 0.0F) || !std::isfinite(softcap) || softcap < 0.0F ||
+      window < 0 || (bidirectional != 0 && bidirectional != 1)) {
+    return Rejected("stateless attention parameters out of range");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* bounds = node->src[3];
+  auto check_f32 = [&](const ggml_tensor* t) -> bool {
+    if (!IsF32(t) || AnyEmpty({t}) || !AllSane({t}) || !AllCurrent({t}) ||
+        !Aligned(t, sizeof(float))) {
+      return false;
+    }
+    for (int d = 0; d < 4; ++d) {
+      if (t->nb[d] % sizeof(float) != 0) return false;
+    }
+    return Disjoint(node, t, false);
+  };
+  if (AnyEmpty({node}) || !AllSane({node}) || !AllCurrent({node}) || !IsF32(node) ||
+      !Packed(node) || !Aligned(node, sizeof(float))) {
+    return Rejected("stateless attention output must be packed F32");
+  }
+  if (!check_f32(q) || !check_f32(k) || !check_f32(v)) {
+    return Rejected("stateless attention Q, K, V must be element-aligned F32");
+  }
+  if (bounds->type != GGML_TYPE_I32 || AnyEmpty({bounds}) || !AllSane({bounds}) ||
+      !AllCurrent({bounds}) || !Packed(bounds) || !Aligned(bounds, sizeof(std::int32_t)) ||
+      !Disjoint(node, bounds, false)) {
+    return Rejected("stateless attention bounds must be packed I32");
+  }
+  const std::int64_t kd = q->ne[0], heads = q->ne[1], total_rows = q->ne[2];
+  const std::int64_t kv_heads = k->ne[1], vd = v->ne[0];
+  if (kd <= 0 || vd <= 0 || heads <= 0 || kv_heads <= 0 || total_rows <= 0 ||
+      heads % kv_heads != 0 || q->ne[3] != 1 || k->ne[0] != kd || k->ne[2] != total_rows ||
+      k->ne[3] != 1 || v->ne[1] != kv_heads || v->ne[2] != total_rows || v->ne[3] != 1 ||
+      bounds->ne[0] != 2 || bounds->ne[1] != total_rows || bounds->ne[2] != 1 ||
+      bounds->ne[3] != 1 || node->ne[0] != vd || node->ne[1] != heads ||
+      node->ne[2] != total_rows || node->ne[3] != 1) {
+    return Rejected("stateless attention tensor shapes disagree");
+  }
+  if (std::cmp_greater(total_rows, kInt32Max / static_cast<std::uint64_t>(heads)) ||
+      std::cmp_greater(kd, kInt32Max) || std::cmp_greater(vd, kInt32Max)) {
+    return Rejected("stateless attention dimensions exceed 32-bit kernel indexing");
+  }
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node) {

@@ -80,8 +80,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   shapes.reserve(capacity);
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
                        std::uint32_t rows, std::uint32_t outputs, bool greedy, bool hidden = false,
-                       bool injected = false, bool sampled = false,
-                       bool hidden_logits = false) -> std::expected<void, std::string> {
+                       bool injected = false, bool sampled = false, bool hidden_logits = false,
+                       bool packed = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -107,7 +107,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
           {.slot = i,
            .stage = stage,
            .phase = phase,
-           .past = state.context - rows,
+           .past = packed ? 0U : state.context - rows,
            .rows = rows,
            .outputs = outputs,
            .want_head = outputs != 0,
@@ -117,7 +117,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
            .hidden = hidden,
            .hidden_logits = hidden_logits,
            .embeds = injected,
-           .spans = injected && bidirectional_spans});
+           .spans = injected && bidirectional_spans,
+           .packed = packed});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {
@@ -142,6 +143,14 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       if (width == 1 || batching.front().join_prefill)
         if (auto result =
                 add(0, planner::Phase::kPrefill, width, chunk, all_outputs ? chunk : 1U, greedy);
+            !result)
+          return Error(result.error());
+      // Packed stateless embedding wave (EMB-SPEED): >16 sequences packed into
+      // one stateless target prefill segment from position 0.
+      if (all_outputs && !greedy && width == 1 && layouts.front().items.empty())
+        if (auto result =
+                add(0, planner::Phase::kPrefill, 1U, chunk, chunk, false, false, false, false,
+                    false, true);
             !result)
           return Error(result.error());
       // A prompt chunk with injected rows and spans (I3).

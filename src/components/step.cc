@@ -145,7 +145,8 @@ class StepBuilder {
                      .origin_phase = s.origin_phase,
                      .embeds = s.embeds,
                      .spans = s.spans,
-                     .sampled = s.sampled});
+                     .sampled = s.sampled,
+                     .packed = s.packed});
       first += s.rows;
     }
     return out;
@@ -334,6 +335,11 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
         (shape.stage != 0 || s.origin_phase ||
          (shape.phase != planner::Phase::kPrefill && shape.phase != planner::Phase::kScore))) {
       return Refused("injected rows and bidirectional spans enter a target's prompt rows only");
+    }
+    if (s.packed &&
+        (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || s.origin_phase ||
+         s.past != 0 || s.greedy || s.embeds || s.spans)) {
+      return Refused("packed stateless sequences require a target prefill segment from position 0");
     }
     if (s.past > std::numeric_limits<std::uint32_t>::max() - s.rows) {
       return Refused("a segment's positions overflow");
@@ -1309,6 +1315,15 @@ ir::TensorId StepContext::SpanEnds(std::size_t segment) {
             std::format("span_ends.{}", segment));
   span_ends_.emplace(segment, id);
   return id;
+}
+
+ir::TensorId StepContext::SequenceBounds() {
+  if (!sequence_bounds_.valid()) {
+    sequence_bounds_ =
+        Input(InputKind::kSequenceBounds, ir::kJoinedSegment,
+              ir::Dense(format::Encoding::kI32, ir::ShapeOf({2, rows_})), {}, 0, "sequence_bounds");
+  }
+  return sequence_bounds_;
 }
 
 ir::TensorId StepContext::StoreCells(std::size_t segment, const CellKey& cells) {
@@ -3345,6 +3360,7 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
     case InputKind::kPositions:
       for (std::uint8_t sec = 0; sec < std::max<std::uint8_t>(input.sections, 1); ++sec) {
         for (const planner::Segment& s : shape.segments) {
+          if (s.packed) return Refused("packed positions are the caller's");
           for (std::uint32_t i = 0; i < s.rows; ++i) out.push_back(std::int64_t{s.past} + i);
         }
       }
@@ -3357,6 +3373,19 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
       for (const planner::Segment& s : shape.segments) {
         for (std::uint32_t i = s.rows - s.outputs; i < s.rows; ++i) out.push_back(first + i);
         first += s.rows;
+      }
+      return out.Finish();
+    }
+    case InputKind::kSequenceBounds: {
+      std::int64_t first = 0;
+      for (const planner::Segment& s : shape.segments) {
+        if (s.packed) return Refused("packed sequence bounds are the caller's");
+        const std::int64_t end = first + s.rows;
+        for (std::uint32_t i = 0; i < s.rows; ++i) {
+          out.push_back(first);
+          out.push_back(end);
+        }
+        first = end;
       }
       return out.Finish();
     }

@@ -1627,9 +1627,25 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                       part_sinks, scale, d.vd, d.heads, part.rows, rel_proj);
   };
   const bool biased_scores = rel_states.valid() || row_sink_logits.valid();
-  std::vector<ir::TensorId> outputs;
-  for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
-    const SegmentRows& seg = f.step.segments()[s];
+  ir::TensorId joined{};
+  if (d.stateless && f.stream_needed && !d.explicit_scores && !d.sinks && !d.chunked_attention &&
+      !biased_scores) {
+    const float scale = d.scale_scores ? d.scale : 1.0F;
+    const ir::StatelessAttnParams sp{
+        .scale = scale,
+        .softcap = d.softcap,
+        .window = d.bidirectional ? (d.window != 0 ? d.window + 1 : 0U) : d.window,
+        .bidirectional = static_cast<std::uint8_t>(d.bidirectional ? 1U : 0U)};
+    const std::array<ir::TensorId, 4> srcs{q, k, v, f.step.SequenceBounds()};
+    const ir::TensorId att = b.Fused(ir::FusedKind::kStatelessAttention, srcs, sp)[0];
+    joined = b.Reshape(att, Shape({d.vd * d.heads, rows}));
+  } else {
+    std::vector<ir::TensorId> outputs;
+    for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+      const SegmentRows& seg = f.step.segments()[s];
+      if (seg.packed) {
+        return std::unexpected("packed stateless segments require fused stateless attention");
+      }
     const auto slice = [&](ir::TensorId t, std::uint64_t width) {
       const auto nb = b.tensor(t).nb;
       const format::Shape shape = Shape({width, seg.rows});
@@ -1779,9 +1795,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                                            attn_params, d.vd, d.heads, seg.rows,
                                                            d.explicit_scores));
     b.SetJoined();
+    }
+    if (!f.stream_needed) return FragmentOut{.stream = x};
+    joined = JoinSegmentOutputs(b, outputs);
   }
   if (!f.stream_needed) return FragmentOut{.stream = x};
-  ir::TensorId joined = JoinSegmentOutputs(b, outputs);
   if (d.kv_rotate) joined = EmitHadamardRows(b, f.step, joined, d.rot_v);
   if (d.output_gate) joined = EmitSigmoidOutputGate(b, joined, q_full, d.kd, d.vd, d.heads, rows);
   if (d.separate_output_gate) {

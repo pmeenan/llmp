@@ -2470,8 +2470,73 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
     case Op::kAllToAll:
     case Op::kSend:
     case Op::kRecv:
-    case Op::kFused:
+    case Op::kFused: {
+      if (node.key.fused == ir::FusedKind::kStatelessAttention) {
+        LLMP_LOAD(q, node.src[0]);
+        LLMP_LOAD(k, node.src[1]);
+        LLMP_LOAD(v, node.src[2]);
+        const auto bounds = LoadInts(node.src[3]);
+        if (!bounds) return std::unexpected(bounds.error());
+        const auto p = node.Params<ir::StatelessAttnParams>();
+        const std::uint64_t kd = ne(0)[0];
+        const std::uint64_t heads = ne(0)[1];
+        const std::uint64_t total_rows = ne(0)[2];
+        const std::uint64_t kv_heads = ne(1)[1];
+        const std::uint64_t vd = ne(2)[0];
+        const std::uint64_t group = heads / kv_heads;
+        Vec result(vd * heads * total_rows, 0.0);
+        for (std::uint64_t r = 0; r < total_rows; ++r) {
+          const std::int64_t raw_start = (*bounds)[r * 2];
+          const std::int64_t raw_end = (*bounds)[(r * 2) + 1];
+          const std::int64_t seg_start =
+              std::clamp<std::int64_t>(raw_start, 0, static_cast<std::int64_t>(total_rows));
+          const std::int64_t seg_end =
+              std::clamp<std::int64_t>(raw_end, seg_start, static_cast<std::int64_t>(total_rows));
+          const auto qr = static_cast<std::int64_t>(r);
+          std::int64_t k_lo = seg_start;
+          std::int64_t k_hi = p.bidirectional != 0 ? seg_end : std::min(seg_end, qr + 1);
+          if (p.window != 0) {
+            const auto win = static_cast<std::int64_t>(p.window);
+            k_lo = std::max(k_lo, qr - (win - 1));
+            if (p.bidirectional != 0) {
+              k_hi = std::min(k_hi, qr + win);
+            }
+          }
+          if (k_lo >= k_hi) continue;
+          for (std::uint64_t h = 0; h < heads; ++h) {
+            const std::uint64_t kvh = h / group;
+            const std::uint64_t q_base = ((r * heads) + h) * kd;
+            double max_score = -std::numeric_limits<double>::infinity();
+            std::vector<double> scores(static_cast<std::size_t>(k_hi - k_lo));
+            for (std::int64_t c = k_lo; c < k_hi; ++c) {
+              const std::uint64_t k_base = ((static_cast<std::uint64_t>(c) * kv_heads) + kvh) * kd;
+              double dot = 0.0;
+              for (std::uint64_t i = 0; i < kd; ++i) dot += q[q_base + i] * k[k_base + i];
+              double s = dot * static_cast<double>(p.scale);
+              if (p.softcap > 0.0f) {
+                s = static_cast<double>(p.softcap) * std::tanh(s / static_cast<double>(p.softcap));
+              }
+              scores[static_cast<std::size_t>(c - k_lo)] = s;
+              if (s > max_score) max_score = s;
+            }
+            double sum = 0.0;
+            for (double& s : scores) {
+              s = std::exp(s - max_score);
+              sum += s;
+            }
+            const double inv_sum = sum > 0.0 ? 1.0 / sum : 0.0;
+            const std::uint64_t o_base = ((r * heads) + h) * vd;
+            for (std::int64_t c = k_lo; c < k_hi; ++c) {
+              const double w = scores[static_cast<std::size_t>(c - k_lo)] * inv_sum;
+              const std::uint64_t v_base = ((static_cast<std::uint64_t>(c) * kv_heads) + kvh) * vd;
+              for (std::uint64_t i = 0; i < vd; ++i) result[o_base + i] += w * v[v_base + i];
+            }
+          }
+        }
+        return Store(out, result);
+      }
       break;
+    }
   }
   return Fail(ExecError::kUnsupported, "not run here");
 }

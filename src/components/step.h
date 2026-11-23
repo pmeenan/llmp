@@ -397,6 +397,9 @@ enum class InputKind : std::uint8_t {
   // the caller's (planner::Segment::sampled; a greedy segment's rows at
   // temperature 0).
   kSampleRows,
+  // I32 [2, rows], joined: each step row's owning sequence [start, end)
+  // token range (for fused packed stateless self-attention).
+  kSequenceBounds,
 };
 // NOLINTBEGIN(readability-redundant-member-init)
 // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
@@ -444,6 +447,7 @@ struct SegmentRows {
   bool embeds = false;   // planner::Segment::embeds
   bool spans = false;    // planner::Segment::spans
   bool sampled = false;  // planner::Segment::sampled
+  bool packed = false;   // planner::Segment::packed
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -574,6 +578,9 @@ class StepContext {
   // Segment s's rows' last seen positions (planner::Segment::spans), I32
   // [its rows] (kSpanEnds): its masks' q_end.
   ir::TensorId SpanEnds(std::size_t segment);
+  // Joined per-row sequence bounds, I32 [2, rows] (kSequenceBounds): for each
+  // step row, its owning sequence's [start, end) range in [0, rows].
+  ir::TensorId SequenceBounds();
   // Request physical owner-column preservation for an ordinary product.
   // Finish proves its lineage; no caller supplies an expansion factor.
   void EnableOwnerProducts(bool enabled) { prove_owner_products_ = enabled; }
@@ -647,7 +654,7 @@ class StepContext {
   std::uint32_t read_align_ = 256;
   std::uint16_t component_ = 0;
   ir::TensorId tokens_{}, positions_{}, output_rows_{}, sample_rows_{}, features_{}, state_row_{},
-      embed_rows_{};
+      embed_rows_{}, sequence_bounds_{};
   std::map<std::size_t, ir::TensorId> embeds_, span_ends_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint64_t>, ir::TensorId>
       visible_cells_;

@@ -40,12 +40,11 @@ class EmbeddingModel final : public Llm {
     return ctx == 0 ? rows : std::min(ctx, rows);
   }
   std::size_t batch_capacity() const {
-    const std::size_t slots = branches();
-    const std::size_t segs = batching_caps().max_segments;
-    if (slots == 0 && segs == 0) return 1U;
-    if (slots == 0) return segs;
-    if (segs == 0) return slots;
-    return std::max<std::size_t>(std::min(slots, segs), 1U);
+    // Stateless embedding models pack multiple sequences into a single packed
+    // segment (Segment::packed) without needing per-sequence KV slots, so the
+    // wave capacity is bounded by the token/row budget rather than
+    // kMaxRequestSlots (D-102).
+    return std::max<std::size_t>(max_input_tokens(), 1U);
   }
 
   // Tokenize one text input with BOS and EOS (matching EmbeddingGemma 2's

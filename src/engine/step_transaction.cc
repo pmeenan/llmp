@@ -102,6 +102,7 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
       bytes(std::as_bytes(std::span(values)));
     }
     bytes(std::as_bytes(work.spans));
+    bytes(std::as_bytes(work.packed_lengths));
     bytes(std::as_bytes(work.rotary));
   }
   return hash.Finish();
@@ -183,6 +184,20 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
         !SortedSpans(w.injected, segment.rows) || !SortedSpans(w.spans, segment.rows))
       return Refused("a segment's injected rows or spans are not its shape's sorted spans", true,
                      segment.slot);
+    if (const auto& w = request.work[segment_index]; segment.packed) {
+      if (w.packed_lengths.empty())
+        return Refused("a packed segment requires sub-sequence lengths", true, segment.slot);
+      std::uint64_t sum = 0;
+      for (const std::uint32_t len : w.packed_lengths) {
+        if (len == 0) return Refused("a packed sub-sequence has zero length", true, segment.slot);
+        sum += len;
+      }
+      if (sum != segment.rows)
+        return Refused("packed sub-sequence lengths do not sum to segment rows", true,
+                       segment.slot);
+    } else if (!w.packed_lengths.empty()) {
+      return Refused("packed sub-sequence lengths on an unpacked segment", true, segment.slot);
+    }
     if (shape.stage != 0 && !runner_.slots_.layout(shape.stage).borrowed.empty() &&
         !runner_.slots_.borrowed(segment.slot, 0) &&
         (!permit || !permit->borrowed_ ||
@@ -1010,11 +1025,26 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         }
         return values.Finish();
       case kn::InputKind::kPositions: {
-        // Each segment's rotary positions under its rotary map (M-RoPE's).
+        // Each segment's rotary positions under its rotary map (M-RoPE's), or
+        // per-sub-sequence positions for packed stateless segments.
         std::array<std::span<const RotaryGrid>, Frame::kOwners> rotary{};
-        for (std::size_t i = 0; i < shape.segments.size(); ++i) rotary[i] = request.work[i].rotary;
+        std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+          rotary[i] = request.work[i].rotary;
+          packed[i] = request.work[i].packed_lengths;
+        }
         return step_inputs::WritePositions(in, shape,
-                                           std::span(rotary).first(shape.segments.size()), out);
+                                           std::span(rotary).first(shape.segments.size()), out,
+                                           std::span(packed).first(shape.segments.size()));
+      }
+      case kn::InputKind::kSequenceBounds: {
+        if (!joined) return Error("sequence bounds are the step's");
+        std::array<std::span<const std::uint32_t>, Frame::kOwners> packed{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i)
+          packed[i] = request.work[i].packed_lengths;
+        return step_inputs::WriteSequenceBounds(shape,
+                                                std::span(packed).first(shape.segments.size()),
+                                                out);
       }
       case kn::InputKind::kEmbeds:
         if (joined || !shape.segments[segment].embeds) return Error("injected rows of no segment");

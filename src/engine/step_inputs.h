@@ -45,10 +45,17 @@ std::expected<void, std::string> WriteSpanEnds(const planner::Segment& segment,
 // segment in order) at their rotary positions under each segment's rotary
 // map (`rotary`, SegmentWork's, in the shape's segment order; RotaryGrid),
 // a one-section input every row's cell whatever its map.
-std::expected<void, std::string> WritePositions(const kernels::InputSlot& input,
-                                                const planner::StepShape& shape,
-                                                std::span<const std::span<const RotaryGrid>> rotary,
-                                                std::span<std::byte> out);
+std::expected<void, std::string> WritePositions(
+    const kernels::InputSlot& input, const planner::StepShape& shape,
+    std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out,
+    std::span<const std::span<const std::uint32_t>> packed_lengths = {});
+
+// Per-row sequence bounds (kernels::InputKind::kSequenceBounds, I32 [2, rows]):
+// writes [start, end) for every step row, splitting packed stateless segments
+// by `packed_lengths[s]` and using the full segment range otherwise.
+std::expected<void, std::string> WriteSequenceBounds(
+    const planner::StepShape& shape,
+    std::span<const std::span<const std::uint32_t>> packed_lengths, std::span<std::byte> out);
 
 }  // namespace llmp::engine::step_inputs
 

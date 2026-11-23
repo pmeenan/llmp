@@ -75,6 +75,8 @@ struct PendingWork {
   // embeds, ::spans): it joins plain prompt work like any prompt chunk.
   bool embeds = false;
   bool spans = false;
+  // Packed stateless sequences (planner::Segment::packed).
+  bool packed = false;
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)

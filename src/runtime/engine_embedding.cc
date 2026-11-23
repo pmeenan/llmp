@@ -154,17 +154,17 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
   std::vector<std::vector<float>> results(sequences.size());
   if (sequences.empty()) return results;
 
-  const std::size_t max_slots = batch_capacity();
+  const std::size_t max_batch = batch_capacity();
 
   std::size_t next = 0;
   while (next < sequences.size()) {
     if (go_on && !go_on()) {
       return std::unexpected(EmbeddingError(499, "embedding request cancelled", "cancelled"));
     }
-    // Pack as many sequences as fit within max_slots and max_wave_rows (always at least 1).
+    // Pack as many sequences as fit within max_batch and max_wave_rows (always at least 1).
     std::size_t count = 0;
     std::uint64_t wave_rows = 0;
-    while (next + count < sequences.size() && count < max_slots) {
+    while (next + count < sequences.size() && count < max_batch) {
       const std::size_t len = sequences[next + count].size();
       if (count > 0 && wave_rows + len > max_wave_rows) break;
       wave_rows += len;
@@ -184,8 +184,7 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
       }
     } guard{node, stream, false};
 
-    std::vector<std::uint32_t> active_slots(count);
-    for (std::size_t s = 0; s < count; ++s) active_slots[s] = static_cast<std::uint32_t>(s);
+    const std::array<std::uint32_t, 1> active_slots{0U};
     if (auto selected = runner().slots().SelectSlots(active_slots); !selected) {
       return std::unexpected(
           EmbeddingError(500, std::format("failed to select embedding slots: {}", selected.error()),
@@ -210,25 +209,38 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
       }
     }
 
+    const bool packed = count > 1;
+    std::vector<std::int32_t> concat_tokens;
+    std::vector<std::uint32_t> packed_lengths;
+    std::span<const std::int32_t> wave_tokens;
+    if (packed) {
+      concat_tokens.reserve(static_cast<std::size_t>(wave_rows));
+      packed_lengths.reserve(count);
+      for (std::size_t s = 0; s < count; ++s) {
+        const auto& seq = sequences[next + s];
+        concat_tokens.insert(concat_tokens.end(), seq.begin(), seq.end());
+        packed_lengths.push_back(static_cast<std::uint32_t>(seq.size()));
+      }
+      wave_tokens = concat_tokens;
+    } else {
+      wave_tokens = sequences[next];
+    }
+
+    const auto total_rows = static_cast<std::uint32_t>(wave_rows);
     planner::StepShape shape{};
     shape.stage = 0;
     shape.phase = planner::Phase::kPrefill;
-    shape.segments.reserve(count);
-    std::vector<engine::SegmentWork> work(count);
-
-    for (std::size_t s = 0; s < count; ++s) {
-      const auto slot = static_cast<std::uint32_t>(s);
-      const auto& seq = sequences[next + s];
-      const auto rows = static_cast<std::uint32_t>(seq.size());
-      shape.segments.push_back({.slot = static_cast<std::uint8_t>(slot),
-                                .rows = rows,
-                                .past = 0,
-                                .read_cells = rows,
-                                .outputs = rows,
-                                .want_head = true,
-                                .greedy = false});
-      work[s].tokens = seq;
-    }
+    shape.segments.push_back({.slot = 0U,
+                              .rows = total_rows,
+                              .past = 0,
+                              .read_cells = total_rows,
+                              .outputs = total_rows,
+                              .want_head = true,
+                              .greedy = false,
+                              .packed = packed});
+    std::array<engine::SegmentWork, 1> work{};
+    work[0].tokens = wave_tokens;
+    if (packed) work[0].packed_lengths = packed_lengths;
 
     const engine::StepRequest req{.shape = shape, .work = work, .advance = false, .ahead = {}};
     auto ran = runner().RunStep(req);
@@ -236,25 +248,33 @@ std::expected<std::vector<std::vector<float>>, api::Error> EmbeddingModel::Embed
       return std::unexpected(EmbeddingError(
           500, std::format("embedding forward pass failed: {}", ran.error().what), "server_error"));
     }
+    if (ran->outputs.empty()) {
+      return std::unexpected(
+          EmbeddingError(500, "embedding forward pass returned no output buffer", "server_error"));
+    }
 
+    const engine::HostBuffer& buf = ran->outputs[0];
+    const std::size_t expected_bytes = static_cast<std::size_t>(total_rows) * dim * sizeof(float);
+    if (buf.size() < expected_bytes) {
+      return std::unexpected(
+          EmbeddingError(500,
+                         std::format("embedding output buffer too small: got {} bytes, need {}",
+                                     buf.size(), expected_bytes),
+                         "server_error"));
+    }
+    std::vector<float> all_floats(static_cast<std::size_t>(total_rows) * dim);
+    std::memcpy(all_floats.data(), buf.data(), expected_bytes);
+    std::size_t row_offset = 0;
     for (std::size_t s = 0; s < count; ++s) {
       const auto rows = static_cast<std::uint32_t>(sequences[next + s].size());
-      const engine::HostBuffer& buf = ran->outputs[s];
-      const std::size_t expected_bytes = static_cast<std::size_t>(rows) * dim * sizeof(float);
-      if (buf.size() < expected_bytes) {
-        return std::unexpected(
-            EmbeddingError(500,
-                           std::format("embedding output buffer too small: got {} bytes, need {}",
-                                       buf.size(), expected_bytes),
-                           "server_error"));
-      }
-      std::vector<float> floats(static_cast<std::size_t>(rows) * dim);
-      std::memcpy(floats.data(), buf.data(), expected_bytes);
-      auto pooled = PoolAndNormalize(floats, rows, dim, per_sequence_dimensions[next + s]);
+      const std::span<const float> seq_floats(all_floats.data() + (row_offset * dim),
+                                              static_cast<std::size_t>(rows) * dim);
+      auto pooled = PoolAndNormalize(seq_floats, rows, dim, per_sequence_dimensions[next + s]);
       if (!pooled) {
         return std::unexpected(EmbeddingError(500, pooled.error(), "server_error"));
       }
       results[next + s] = std::move(*pooled);
+      row_offset += rows;
     }
     next += count;
   }

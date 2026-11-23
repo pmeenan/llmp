@@ -91,3 +91,29 @@ Matryoshka truncation (`dimensions` = `512`, `256`, `128`) and a mixed-`dimensio
 
 1. **16-slot wave cap (`B=32`):** `engine::kMaxRequestSlots = 16` (`src/engine/request_cohort.h:50`) caps `EmbeddingModel::batch_capacity()` at 16 segments per `ModelRunner::RunStep` wave (`src/runtime/engine_embedding.cc:157-172`). `B=32` (812 tokens, fitting well inside `context = 2048`) is therefore split into two sequential 16-sequence waves (`20.08 ms -> 41.24 ms`), whereas `transformers` processes all 32 sequences in one batched forward pass (`25.51 ms`). Because embedding models are stateless (no KV cache), packing `> 16` sequences into a single wave does not require 32 KV slots.
 2. **Per-wave scaling (`B=8 -> B=16`):** From `B=8` (253 tokens) to `B=16` (393 tokens, +140 tokens), `llmp-runtime` adds `+8.26 ms` (`59.0 us/tok`) while `transformers` adds `+3.21 ms` (`22.9 us/tok`). `llmp-runtime` logs `0 graphs` captured (prefill waves launch ungraphed) and `max_primitive_fallbacks: 384`, `max_available_fast_fallbacks: 384`, `max_missing_numerical_qualifications: 24`.
+
+## Slice `EMB-SPEED` Verification (`spark-b`, 2026-11-23)
+
+### Changes
+
+1. **Fused packed variable-length stateless self-attention (`FusedKind::kStatelessAttention` / `llmp.attn.stateless`):** Generic warp-per-`(row, head)` online-softmax F32 CUDA kernel (`src/kernels/ggml/stateless_attn.cu`, plus direct CPU reference path in `src/kernels/reference/exec.cc`) operating on contiguous `[Kd, H, R]`, `[Kd, Hkv, R]`, `[Vd, Hkv, R]` and one shared per-step `I32 [2, R]` sequence-bounds input (`InputKind::kSequenceBounds`). Eliminates all per-segment host masks, all 384 `kAttention` primitive fallbacks, and all `JoinSegmentOutputs` `Concat` chains across all 24 layers (`max_primitive_fallbacks: 384 -> 0`, `max_available_fast_fallbacks: 384 -> 0`).
+2. **Stateless packed waves (`Segment::packed` & `SegmentWork::packed_lengths`):** `EmbeddingModel::batch_capacity()` now returns `max_input_tokens()` (bounded by real context/row budget per D-102 instead of `kMaxRequestSlots = 16`), packing `> 16` stateless sequences into a single target prefill segment with per-sub-sequence RoPE position resets (`0..len-1`) and `[start, end)` attention bounds.
+
+### Provenance & Jobs (`spark-b`, GB10)
+
+- **Workstation CPU unit tests:** `embedding_test` **9/9 passed** (including `EmbeddingPackedWaveTest.PositionsAndBoundsPackMoreThanSixteenSequences` and `EmbeddingPackedWaveTest.StatelessAttentionZeroCrossSequenceContamination` over 20–24 packed sequences), `reference_exec_test` **55/55 passed**, `model_runner_test` **148/148 passed**, `tools/llmp_boundaries.py` **942 files, 0 problems**.
+- **Spark build (`spark-b`):** `emb-speed-build3` (ticket 3597, `--shared --mem 20G`, `rc 0` — `llmp-runtime`, `embedding_gemma2_gpu_test`, `embedding_test` 9/9 passed).
+- **Q-gate (`spark-b`):** `emb-speed-qgate` (ticket 3606, `--gpu-functional --mem 24G`, `rc 0` — `embedding_gemma2_gpu_test` **1/1 passed** vs `transformers 5.22.1` FP32 and **1/1 passed** vs BF16, including 20-sequence packed wave `cosine > 0.9999`):
+  - vs HF FP32: cosine `0.999995`, `0.999998`, `0.999995`, `0.999990` (max abs diff `0.000238`–`0.000682`)
+  - vs HF BF16: cosine `0.999965`, `0.999978`, `0.999958`, `0.999938` (max abs diff `0.000939`–`0.001469`)
+  - Solo vs batched parity: cosine `0.999985`–`0.999996`; `sim(Paris, France) = 0.814806`, `sim(Paris, Cooking) = 0.507353`.
+- **Folded exclusive speed gate (`spark-b`):** `emb-speed-gate3` (ticket 3616, `--gpu`, `rc 0`), artifact `8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb` (`context = 2048`, `max_slots = 16`, `max_primitive_fallbacks: 0`, `max_available_fast_fallbacks: 0`), 3 warmup + 5 timed requests per batch size against `transformers 5.22.1` (`torch.bfloat16`, CUDA) on the exact same prompts:
+
+| Batch | Tokens | `llmp-runtime` median (min–max) ms | `llmp-runtime` seq/s (tok/s) | `transformers` median (min–max) ms | `transformers` seq/s (tok/s) | Speed ratio (`hf / llmp`) | D-085 (`>= 0.909x`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `B=1` | 25 | `3.647` (`3.353–3.780`) | `274.20` (`6,854.9`) | `11.869` (`11.779–12.059`) | `84.25` (`2,106.3`) | **`3.25x`** | **PASS** |
+| `B=8` | 225 | `6.024` (`5.783–6.483`) | `1,328.02` (`37,350.6`) | `15.946` (`15.719–17.506`) | `501.69` (`14,110.1`) | **`2.65x`** | **PASS** |
+| `B=16` | 448 | `8.542` (`8.221–9.463`) | `1,873.10` (`52,446.7`) | `20.271` (`17.481–21.408`) | `789.30` (`22,100.5`) | **`2.37x`** | **PASS** |
+| `B=32` | 896 | `16.805` (`16.283–17.842`) | `1,904.20` (`53,317.5`) | `30.536` (`28.761–31.934`) | `1,047.94` (`29,342.4`) | **`1.82x`** | **PASS** |
+
+**Outcome:** All batch sizes `B=1/8/16/32` PASS D-085 (`1.82x`–`3.25x` faster than `transformers 5.22.1`) with cosine `>= 0.99999` vs HF FP32 and zero primitive fallbacks.

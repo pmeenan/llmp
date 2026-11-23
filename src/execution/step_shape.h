@@ -67,6 +67,12 @@ struct Segment {
   // differs only by having the inputs. Prompt phases only (prefill, score).
   bool embeds = false;
   bool spans = false;
+  // Packed stateless sequences (slice EMB-SPEED): multiple independent
+  // sequences concatenated into one stateless segment's rows; SegmentWork::
+  // packed_lengths supplies each sequence's token count (summing to `rows`),
+  // resetting RoPE positions to 0 per sequence and bounding stateless
+  // self-attention to each sequence's [start, end) range.
+  bool packed = false;
 
   // Present only in a mixed causal target step normalized to kPrefill. It
   // retains each owner's real invocation role for keys and admission.
@@ -77,7 +83,7 @@ struct Segment {
            outputs == other.outputs && group == other.group && want_head == other.want_head &&
            greedy == other.greedy && sampled == other.sampled && hidden == other.hidden &&
            hidden_logits == other.hidden_logits && embeds == other.embeds && spans == other.spans &&
-           origin_phase == other.origin_phase;
+           packed == other.packed && origin_phase == other.origin_phase;
   }
 };
 
@@ -177,6 +183,7 @@ inline std::size_t HashOf(const PlanKey& key) {
     if (s.hidden_logits) mix(0x2000U);
     if (s.embeds) mix(0x400U);
     if (s.spans) mix(0x800U);
+    if (s.packed) mix(0x4000U);
     if (s.origin_phase) mix(0x100U + static_cast<std::uint64_t>(*s.origin_phase));
   }
   for (const std::uint64_t p : key.parameters) mix(p);

@@ -187,6 +187,13 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
       return Error(std::format("slot {}'s {} rows pass the {} its per-row state holds", s.slot,
                                s.rows, row_bound));
     }
+    if (s.packed &&
+        (shape.stage != 0 || shape.phase != pl::Phase::kPrefill || s.past != 0 || s.greedy ||
+         s.embeds || s.spans || s.origin_phase || !slots_.layout(shape.stage).items.empty())) {
+      return Error(
+          std::format("slot {}'s packed sequences require a stateless target prefill segment",
+                      s.slot));
+    }
     // A stage that reads frozen reads the cells before its rows only.
     const std::uint64_t covers = Frozen(shape.stage) ? s.past : std::uint64_t{s.past} + s.rows;
     if (s.read_cells < covers || s.read_cells > context) {

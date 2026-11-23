@@ -967,6 +967,18 @@ struct BiasedAttnParams {
   float scale = 1.0f;
 };
 
+// fused.stateless_attention's (op_traits.inc): packed variable-length stateless
+// self-attention over contiguous Q F32[Kd, H, R], K F32[Kd, Hkv, R],
+// V F32[Vd, Hkv, R], and per-row segment bounds I32[2, R] ([start, end) per
+// query row) -> F32[Vd, H, R].
+struct StatelessAttnParams {
+  float scale = 1.0f;
+  float softcap = 0.0f;
+  std::uint32_t window = 0;  // 0: full; >0: bidirectional |q-k|<window, causal q-k<window
+  std::uint8_t bidirectional = 0;  // 0: causal, 1: bidirectional
+  std::array<std::uint8_t, 3> reserved{};
+};
+
 // fused.write_slots's (op_traits.inc): replace `count` (1..7) slots of
 // streams [W, S, R] with [W, R] values in one pass (last write wins on
 // duplicate slot indices; unused entries in `slots` must be zero).

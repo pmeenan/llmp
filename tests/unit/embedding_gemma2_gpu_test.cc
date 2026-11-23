@@ -187,6 +187,22 @@ TEST(EmbeddingGemma2GpuTest, ImportSoloBatchedAndMatryoshka) {
     EXPECT_GT(CosineSimilarity((*mixed)[0], (*batched)[0]), 0.99999);
   }
 
+  // 4a. Stateless packed wave with > 16 sequences (20 prompts in one GPU wave).
+  {
+    EXPECT_GT(emb->batch_capacity(), 16U);
+    std::vector<std::vector<std::int32_t>> wave20;
+    wave20.reserve(20);
+    for (std::size_t i = 0; i < 20; ++i) wave20.push_back(seqs[i % seqs.size()]);
+    auto out20 = emb->EmbedTokens(wave20);
+    ASSERT_TRUE(out20.has_value()) << out20.error().message;
+    ASSERT_EQ(out20->size(), 20U);
+    for (const std::size_t idx : {std::size_t{0}, std::size_t{15}, std::size_t{16},
+                                  std::size_t{19}}) {
+      const double cos = CosineSimilarity((*out20)[idx], (*batched)[idx % seqs.size()]);
+      EXPECT_GT(cos, 0.9999) << "packed wave20 prompt " << idx << " cosine=" << cos;
+    }
+  }
+
   // 4b. Empty and over-length (> max_input_tokens()) inputs refused with 400.
   {
     auto empty_tok = emb->TokenizeInput("");

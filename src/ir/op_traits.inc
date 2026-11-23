@@ -714,3 +714,9 @@ LLMP_FUSED(kRmsNormPrepareFp8, "rms_norm_prepare_fp8", sizeof(NormPrepareParams)
 LLMP_FUSED(kRmsNormPrepareFp4, "rms_norm_prepare_fp4", sizeof(NormPrepareParams), 2, 2,
            InferRmsNormPrepareFp4, ValidateNormPrepare, kFixed, kWhole, false, NoDecomposition,
            kNone, 0, -1, -1)
+// (q F32 dense [Kd, H, R], k F32 dense [Kd, Hkv, R], v F32 dense [Vd, Hkv, R],
+// bounds I32 dense [2, R]): StatelessAttnParams: packed variable-length
+// stateless self-attention over per-row [start, end) sequence bounds: F32 [Vd, H, R].
+LLMP_FUSED(kStatelessAttention, "stateless_attention", sizeof(StatelessAttnParams), 4, 4,
+           InferStatelessAttention, ValidateStatelessAttention, kFixed, kWhole, false,
+           NoDecomposition, kDirect, 0, -1, -1)

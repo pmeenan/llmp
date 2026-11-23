@@ -2940,7 +2940,11 @@ std::expected<Graph, VerifyError> ExpandOnce(const Graph& graph, bool composites
       sources.push_back(s.valid() ? map.at(s.v) : TensorId{});
     }
     Outputs outs;
-    const bool split = node.key.op == Op::kFused || (composites && Composite(node.key.op));
+    const auto* traits = Traits(node.key);
+    const bool split =
+        (node.key.op == Op::kFused &&
+         (traits == nullptr || traits->reference != ReferencePath::kDirect)) ||
+        (composites && Composite(node.key.op));
     if (split) {
       encodings.clear();
       for (const TensorId o : node.outputs()) {
@@ -2980,7 +2984,10 @@ std::expected<Graph, VerifyError> ExpandOnce(const Graph& graph, bool composites
   auto g = std::move(b).Finish();
   if (g) {
     for (const Node& node : g->nodes()) {
-      more = more || node.key.op == Op::kFused || (composites && Composite(node.key.op));
+      const auto* t = Traits(node.key);
+      more = more ||
+             (node.key.op == Op::kFused && (t == nullptr || t->reference != ReferencePath::kDirect)) ||
+             (composites && Composite(node.key.op));
     }
   }
   return g;

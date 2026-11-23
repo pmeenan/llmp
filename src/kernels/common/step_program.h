@@ -148,6 +148,9 @@ enum class InputKind : std::uint8_t {
   // staged for a reader other than a mask (components/step.h
   // StepContext::CellPositionValues: attention.dense's relative bias).
   kCellPositions,
+  // I32 [2, rows], joined: per-row sequence [start, end) token bounds for
+  // fused stateless self-attention (components/step.h kSequenceBounds).
+  kSequenceBounds,
 };
 
 // A state tensor's cells as an input indexes them (components/step.h

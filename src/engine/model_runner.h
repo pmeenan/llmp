@@ -380,6 +380,11 @@ struct SegmentWork {
   // key, execution::PackSampleRow's words (kSampleRowWords) for each of its
   // output rows: the step's kSampleRows input.
   std::span<const std::int32_t> sample{};
+  // A packed stateless segment's (planner::Segment::packed) sub-sequence token
+  // counts (all positive, summing to Segment::rows). Resets RoPE positions to
+  // 0 per sub-sequence and populates kSequenceBounds with each sequence's
+  // [start, end) token range.
+  std::span<const std::uint32_t> packed_lengths{};
 };
 // NOLINTEND(readability-redundant-member-init)
 

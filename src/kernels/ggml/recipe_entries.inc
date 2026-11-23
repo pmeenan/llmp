@@ -1433,6 +1433,12 @@ LLMP_GGML_RECIPE(kBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kBiasedAt
                  1, ([](ConstNodes n) { return CheckBiasedAttn(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBiasedAttn(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kStatelessAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kStatelessAttention),
+                 "fused packed variable-length stateless self-attention over per-row [start, end) "
+                 "sequence bounds without host masks or per-segment launches",
+                 1, ([](ConstNodes n) { return CheckStatelessAttn(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunStatelessAttn(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.selected_mask", llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "duplicate-safe shared bitset and one writer per output half", 1,
                  ([](ConstNodes n) { return CheckSelectedMask(n[0]); }),

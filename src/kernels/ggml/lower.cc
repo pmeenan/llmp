@@ -1381,6 +1381,16 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
                              : InputKind::kSpanEnds;
         break;
       }
+      case co::InputKind::kSequenceBounds: {
+        const auto rows = in_.token->shape.rows();
+        if (input.segment != ir::kJoinedSegment || rows == 0 ||
+            d.format.encoding != Encoding::kI32 ||
+            d.shape().ne != ir::ShapeOf({2, rows}).ne) {
+          return Refused("sequence bounds disagree with the step's rows");
+        }
+        slot.kind = InputKind::kSequenceBounds;
+        break;
+      }
       case co::InputKind::kOutputCells: {
         // A target's tap rows' cells: its segment's last rows' store cells.
         const auto outputs = static_cast<std::uint32_t>(d.ne(0));
@@ -5119,6 +5129,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kShortConvName;
     case FusedKind::kBiasedAttention:
       return Selected(id) == kBiasedAttnName;
+    case FusedKind::kStatelessAttention:
+      return Selected(id) == kStatelessAttnName;
     case FusedKind::kRmsNormMulRope:
       return Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName ||
              Selected(id) == kDsv4QHeadName;
@@ -6570,6 +6582,15 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kStatelessAttention: {
+      const auto p = n.Params<ir::StatelessAttnParams>();
+      ggml_tensor* t = StatelessAttn(c_, src(0), src(1), src(2), src(3), p.scale, p.softcap,
+                                     p.window, p.bidirectional != 0);
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "stateless attention"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kSpatialChannelNorm: {
       const auto p = n.Params<ir::SpatialNormParams>();
       ggml_tensor* t = SpatialChannelNorm(c_, src(0), src(1), p.eps, p.scale, p.silu);
@@ -7383,6 +7404,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kBiasedAttn:
             valid = CheckBiasedAttn(node);
             break;
+          case LlmpOp::kStatelessAttn:
+            valid = CheckStatelessAttn(node);
+            break;
           case LlmpOp::kDsv4LidTopK:
             valid = CheckDsv4LidTopK(node);
             break;
@@ -7480,7 +7504,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kTanhGateMix) ||
           n.key == ir::Fused(FusedKind::kL2Clip) ||
           n.key == ir::Fused(FusedKind::kShortConv) ||
-          n.key == ir::Fused(FusedKind::kBiasedAttention))
+          n.key == ir::Fused(FusedKind::kBiasedAttention) ||
+          n.key == ir::Fused(FusedKind::kStatelessAttention))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))
         return planned_implementation(graph, n) == kHcCombineName;

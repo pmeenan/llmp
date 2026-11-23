@@ -102,20 +102,83 @@ std::expected<void, std::string> WriteSpanEnds(const pl::Segment& segment,
   return {};
 }
 
-std::expected<void, std::string> WritePositions(const kn::InputSlot& in, const pl::StepShape& shape,
-                                                std::span<const std::span<const RotaryGrid>> rotary,
-                                                std::span<std::byte> out) {
+std::expected<void, std::string> WritePositions(
+    const kn::InputSlot& in, const pl::StepShape& shape,
+    std::span<const std::span<const RotaryGrid>> rotary, std::span<std::byte> out,
+    std::span<const std::span<const std::uint32_t>> packed_lengths) {
   const bool joined = in.segment == ir::kJoinedSegment;
   if (!joined && in.segment >= shape.segments.size()) return Error("an input names no segment");
   if (rotary.size() != shape.segments.size()) return Error("rotary maps of other segments");
+  if (!packed_lengths.empty() && packed_lengths.size() != shape.segments.size())
+    return Error("packed lengths of other segments");
   llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
   for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
     for (std::size_t i = 0; i < shape.segments.size(); ++i) {
       if (!joined && i != in.segment) continue;
       const pl::Segment& s = shape.segments[i];
+      if (s.packed) {
+        if (packed_lengths.empty() || packed_lengths[i].empty())
+          return Error("a packed segment requires sub-sequence lengths");
+        std::uint64_t total = 0;
+        for (const std::uint32_t len : packed_lengths[i]) {
+          if (len == 0) return Error("a packed sub-sequence has zero length");
+          if (len > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+            return Error("a packed sub-sequence length exceeds 32-bit positions");
+          total += len;
+          if (total > s.rows) return Error("packed sub-sequence lengths exceed segment rows");
+        }
+        if (total != s.rows) return Error("packed sub-sequence lengths do not match segment rows");
+        for (const std::uint32_t len : packed_lengths[i]) {
+          for (std::uint32_t r = 0; r < len; ++r) values.push_back(static_cast<std::int32_t>(r));
+        }
+        continue;
+      }
       const auto map = in.sections > 1 ? rotary[i] : std::span<const RotaryGrid>{};
       if (!ValidRotary(map)) return Error("a segment's rotary map is not sorted grids");
       RotaryPositions(map, s.past, s.rows, sec, [&](std::int32_t v) { values.push_back(v); });
+    }
+  }
+  return values.Finish();
+}
+
+std::expected<void, std::string> WriteSequenceBounds(
+    const pl::StepShape& shape, std::span<const std::span<const std::uint32_t>> packed_lengths,
+    std::span<std::byte> out) {
+  if (!packed_lengths.empty() && packed_lengths.size() != shape.segments.size())
+    return Error("packed lengths of other segments");
+  llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
+  std::uint64_t offset = 0;
+  constexpr auto kMaxBound = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+    const pl::Segment& s = shape.segments[i];
+    if (s.rows > kMaxBound - offset) return Error("sequence bounds exceed 32-bit row range");
+    if (s.packed) {
+      if (packed_lengths.empty() || packed_lengths[i].empty())
+        return Error("a packed segment requires sub-sequence lengths");
+      std::uint64_t total = 0;
+      for (const std::uint32_t len : packed_lengths[i]) {
+        if (len == 0) return Error("a packed sub-sequence has zero length");
+        total += len;
+        if (total > s.rows) return Error("packed sub-sequence lengths exceed segment rows");
+      }
+      if (total != s.rows) return Error("packed sub-sequence lengths do not match segment rows");
+      for (const std::uint32_t len : packed_lengths[i]) {
+        const auto start = static_cast<std::int32_t>(offset);
+        const auto end = static_cast<std::int32_t>(offset + len);
+        for (std::uint32_t r = 0; r < len; ++r) {
+          values.push_back(start);
+          values.push_back(end);
+        }
+        offset += len;
+      }
+    } else {
+      const auto start = static_cast<std::int32_t>(offset);
+      const auto end = static_cast<std::int32_t>(offset + s.rows);
+      for (std::uint32_t r = 0; r < s.rows; ++r) {
+        values.push_back(start);
+        values.push_back(end);
+      }
+      offset += s.rows;
     }
   }
   return values.Finish();

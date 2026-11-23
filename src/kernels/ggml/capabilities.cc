@@ -633,6 +633,12 @@ constexpr std::array<Rule, 5> kBiasedAttnRules = {
      {.operand = 2, .encodings = kF32F16, .layouts = kDense},
      {.operand = 3, .encodings = kF32F16, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 5> kStatelessAttnRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kI32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 
 constexpr std::array<Rule, 3> kDsv4QHeadRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -2033,6 +2039,44 @@ bool AcceptsShortConv(const ex::CapabilityQuery& q) {
       return false;
   }
   return true;
+}
+
+bool AcceptsStatelessAttn(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::StatelessAttnParams>(q);
+  const auto* queries = Operand(q, 0);
+  const auto* keys = Operand(q, 1);
+  const auto* values = Operand(q, 2);
+  const auto* bounds = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !std::isfinite(p->scale) || !(p->scale > 0.0F) ||
+      !std::isfinite(p->softcap) || p->softcap < 0.0F || p->bidirectional > 1 ||
+      p->window > static_cast<std::uint32_t>(INT32_MAX) || !queries || !keys || !values ||
+      !bounds || !out) {
+    return false;
+  }
+  const std::uint64_t kd = queries->ne[0], heads = queries->ne[1], rows = queries->ne[2];
+  const std::uint64_t kv_heads = keys->ne[1], vd = values->ne[0];
+  using Ne = std::array<std::uint64_t, 4>;
+  if (kd == 0 || vd == 0 || heads == 0 || kv_heads == 0 || rows == 0 || heads % kv_heads != 0 ||
+      queries->ne[3] != 1 || keys->ne != Ne{kd, kv_heads, rows, 1} ||
+      values->ne != Ne{vd, kv_heads, rows, 1} || bounds->ne != Ne{2, rows, 1, 1} ||
+      out->ne != Ne{vd, heads, rows, 1}) {
+    return false;
+  }
+  if (rows > static_cast<std::uint64_t>(INT32_MAX) / heads ||
+      kd > static_cast<std::uint64_t>(INT32_MAX) || vd > static_cast<std::uint64_t>(INT32_MAX)) {
+    return false;
+  }
+  auto aligned_f32 = [](const ex::OperandFormat* op) {
+    if (!op->memory) return true;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (op->memory->nb[d] % sizeof(float) != 0) return false;
+    }
+    return true;
+  };
+  return aligned_f32(queries) && aligned_f32(keys) && aligned_f32(values) &&
+         (!bounds->memory || PackedOf(bounds, sizeof(std::int32_t))) &&
+         (!out->memory || PackedOf(out, sizeof(float)));
 }
 
 bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
@@ -5603,6 +5647,10 @@ const std::array kEntries = {
     Entry{kBiasedAttnName,
           Cap(F(FusedKind::kBiasedAttention), kBiasedAttnRules, &AcceptsBiasedAttn, true),
           "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},
+    Entry{kStatelessAttnName,
+          Cap(F(FusedKind::kStatelessAttention), kStatelessAttnRules, &AcceptsStatelessAttn, true),
+          "; fused packed variable-length stateless self-attention over per-row [start, end) "
+          "sequence bounds"},
     Entry{"llmp.q8_1",
           Cap(P(Op::kPrepare), kQ8Prepare, &AcceptsAny, true, {}, 0, {.k_multiple = 32}),
           "; selectable for the build's SASS architectures: rows of whole Q8_1 blocks"},

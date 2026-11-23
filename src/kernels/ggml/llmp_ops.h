@@ -165,6 +165,7 @@ enum class LlmpOp : std::uint8_t {
   kL2Clip,
   kShortConv,
   kBiasedAttn,
+  kStatelessAttn,
   kSelect,
   kRoundedIndexScore,
   kSpatialChannelNorm,
@@ -308,6 +309,15 @@ std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node);
 std::expected<std::uint64_t, KernelFailure> PlanBiasedAttn(const LaunchContext& launch,
                                                            const ggml_tensor* node);
 std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.attn.stateless (ir kStatelessAttention): packed variable-length
+// stateless self-attention over Q F32[Kd, H, R], K F32[Kd, Hkv, R],
+// V F32[Vd, Hkv, R], and bounds I32[2, R] into packed F32[Vd, H, R].
+ggml_tensor* StatelessAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                           ggml_tensor* bounds, float scale, float softcap, std::uint32_t window,
+                           bool bidirectional);
+std::expected<void, KernelFailure> CheckStatelessAttn(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunStatelessAttn(LaunchContext& launch, ggml_tensor* node);
 
 // Exact standalone IR selection/mask primitives. Inputs may have arbitrary
 // whole-element strides, including repeated views. The mask launch is duplicate

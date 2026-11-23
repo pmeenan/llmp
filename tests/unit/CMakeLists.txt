@@ -225,7 +225,8 @@ llmp_gtest(voice_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 # EmbeddingGemma-2 mapping, pooling/normalization, and /v1/embeddings API (EMB).
 add_executable(embedding_test embedding_test.cc)
 target_link_libraries(embedding_test PRIVATE llmp_runtime llmp_runtime_llm llmp_fake_device_backend
-                                             llmp_spec llmp_json)
+                                             llmp_ggml_tensors llmp_reference_kernels llmp_spec
+                                             llmp_json)
 llmp_gtest(embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The chat route (D-097): requests and their bounds, the bind resolution and

@@ -1903,6 +1903,41 @@ Checked ValidateBiasedAttention(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateStatelessAttention(const Ctx& c) {
+  LLMP_TRY(Bool(c, 12));
+  LLMP_TRY(Zero(c, 13, 3));
+  const auto p = c.params<StatelessAttnParams>();
+  if (!Finite(p.scale) || !(p.scale > 0.0f) || !Finite(p.softcap) || p.softcap < 0.0f) {
+    return Fail(GraphError::kParams, c,
+                "stateless_attention requires finite positive scale and non-negative softcap");
+  }
+  return {};
+}
+Out InferStatelessAttention(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  LLMP_TRY(FloatSrc(c, 1));
+  LLMP_TRY(FloatSrc(c, 2));
+  LLMP_TRY(Readable(c, 3));
+  const auto& q = *c.src(0);
+  const auto& k = *c.src(1);
+  const auto& v = *c.src(2);
+  const auto& bounds = *c.src(3);
+  const auto dense_f32 = [](const TensorDesc& t) {
+    return t.format.encoding == Encoding::kF32 && t.format.layout == format::Layout::kDense &&
+           t.ne(3) == 1;
+  };
+  LLMP_TRY(Want(dense_f32(q) && dense_f32(k) && dense_f32(v) &&
+                    bounds.format.encoding == Encoding::kI32 &&
+                    bounds.format.layout == format::Layout::kDense && bounds.ne(0) == 2 &&
+                    bounds.ne(1) == q.ne(2) && bounds.ne(2) == 1 && bounds.ne(3) == 1 &&
+                    q.ne(0) > 0 && q.ne(1) > 0 && q.ne(2) > 0 && k.ne(0) == q.ne(0) &&
+                    k.ne(1) > 0 && q.ne(1) % k.ne(1) == 0 && k.ne(2) == q.ne(2) &&
+                    v.ne(0) > 0 && v.ne(1) == k.ne(1) && v.ne(2) == q.ne(2),
+                c,
+                "stateless_attention requires F32 Q[Kd,H,R], K[Kd,Hkv,R], V[Vd,Hkv,R] and I32 "
+                "bounds[2,R]"));
+  return FloatResult(S(v.ne(0), q.ne(1), q.ne(2)), Encoding::kF32);
+}
 Checked ValidateSpatialNorm(const Ctx& c) {
   LLMP_TRY(Bool(c, 8));
   return Zero(c, 9, 3);
