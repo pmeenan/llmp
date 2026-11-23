@@ -95,7 +95,8 @@
   "bd01e676ee6bba8fa5e212e5791a86fe31296610577de7d31291a34451234ca8": "bd01e676ee6bba8fa5e212e5791a86fe31296610577de7d31291a34451234ca8",
   "8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb": "8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb",
   "34b5d1ed6d869ebff66d404d86402c006b1bc80b3617e02f05f39f0af1f7fd0a": "34b5d1ed6d869ebff66d404d86402c006b1bc80b3617e02f05f39f0af1f7fd0a",
-  "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257": "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257"
+  "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257": "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257",
+  "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519": "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
  "compositions": {
@@ -226,7 +227,8 @@
   "bd01e676ee6bba8fa5e212e5791a86fe31296610577de7d31291a34451234ca8": "qwen3-tts-12hz-0.6b-customvoice-talker",
   "8a0a721ff16faf3db28f7b723414d3aaddeeb8118a59dac9a8fa97e75652c1fb": "embeddinggemma-2",
   "34b5d1ed6d869ebff66d404d86402c006b1bc80b3617e02f05f39f0af1f7fd0a": "nemotron-3.5-bolt-74b-a9b-24gb",
-  "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257": "inkling-2-mini"
+  "f447ea0a4ef1d438321791104dee29948ffb7f0efc8d3517ba2bf4309f626257": "inkling-2-mini",
+  "d73a66cd906c35d80bbb634ffa8a29b4e0b7f9e7c8f7ef8a2b42ece63162a519": "qwen3.5-4b-nvfp4-gguf"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }

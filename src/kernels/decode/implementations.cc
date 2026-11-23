@@ -806,6 +806,9 @@ bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
       (ids->ne[1] < kGroupedGluMinRows || up->params.bits != gate->params.bits ||
        up->params.group != gate->params.group || up->params.zero_point != gate->params.zero_point))
     return false;
+  if (ids->ne[1] < kGroupedGluMinRows &&
+      GroupedVectorRows(DecoderId::kAffineSplit, static_cast<std::uint32_t>(gate->ne[0])) == 0)
+    return false;
   if (gate->ne[2] > 4096 || gate->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 ||
       ids->ne[3] != 1 || x->ne[0] != gate->ne[0] || x->ne[1] != ids->ne[1] ||
       !Packed(*x, bf16_x ? 2 : 4))
@@ -1181,7 +1184,9 @@ const std::vector<Declared>& Table() {
         if ((DecoderEncoding(id) == Encoding::kAffine &&
              (static_cast<Template>(j) == Template::kVector ||
               static_cast<Template>(j) == Template::kVectorGlu)) ||
-            (static_cast<Template>(j) == Template::kGrouped && GroupedVectorRows(id, 2048) != 0))
+            ((static_cast<Template>(j) == Template::kGrouped ||
+              static_cast<Template>(j) == Template::kGroupedGlu) &&
+             GroupedVectorRows(id, 2048) != 0))
           t.push_back(
               Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id, .by_rows = true}));
       }
@@ -1435,8 +1440,13 @@ Implementation Declaration(const Declared& d) {
     case Template::kGroupedGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulIdGlu);
       c.accepts = &AcceptsGroupedGlu;
-      if (d.bound.gate == DecoderId::kAffineSplit) c.product_arithmetic = &AffineGroupedArithmetic;
-      c.shape.min_rows = kGroupedGluMinRows;
+      if (d.bound.by_rows) {
+        c.shape.min_rows = 1;
+        c.shape.max_rows = 4;
+      } else {
+        if (d.bound.gate == DecoderId::kAffineSplit) c.product_arithmetic = &AffineGroupedArithmetic;
+        c.shape.min_rows = kGroupedGluMinRows;
+      }
       c.device.min_arch = 80;
       c.device.needs = execution::kBf16Mma;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdGlu);

@@ -740,8 +740,10 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
 // VectorKernel's arithmetic: F32 inputs (each pair's row of x, gathered),
 // segments in k order a lane, WarpSum, the row scale. A pair's sums depend
 // on its own row only, never on its expert's other pairs.
-template <class D, int Cols>
-__global__ void __launch_bounds__(kVectorWarps * 32) GroupedVectorKernel(const Args a) {
+inline constexpr std::uint32_t kGroupedVecWarps = 8;
+
+template <class D, int Cols, int Outs = 2>
+__global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorKernel(const Args a) {
   const std::uint32_t e = blockIdx.y;
   const Operand w = a.experts[e];
   if (w.k != a.w.k || w.rows != a.w.rows) {
@@ -752,14 +754,21 @@ __global__ void __launch_bounds__(kVectorWarps * 32) GroupedVectorKernel(const A
   const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
   const std::uint32_t end =
       hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
-  const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
-  if (begin >= end || n >= a.outputs) {
+  const std::uint32_t n0 =
+      ((blockIdx.x * kGroupedVecWarps) + (threadIdx.x >> 5U)) * static_cast<std::uint32_t>(Outs);
+  if (begin >= end || n0 >= a.outputs) {
     return;
   }
   const std::uint32_t lane = threadIdx.x & 31U;
-  const std::uint32_t row = a.first + n;
   const std::uint32_t segs = w.k / kSegment;
-  const float scale = RowScale(w, row);
+  std::uint32_t row[Outs];
+  float scale[Outs];
+#pragma unroll
+  for (int o = 0; o < Outs; ++o) {
+    const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
+    row[o] = a.first + (n < a.outputs ? n : (a.outputs - 1U));
+    scale[o] = RowScale(w, row[o]);
+  }
   for (std::uint32_t m0 = begin; m0 < end; m0 += static_cast<std::uint32_t>(Cols)) {
     // Each pair's input row, or none (past the expert's pairs, or a row
     // past x_rows): warp-uniform, so every lane takes the same branches.
@@ -772,33 +781,137 @@ __global__ void __launch_bounds__(kVectorWarps * 32) GroupedVectorKernel(const A
       live[t] = pr >= 0 && static_cast<std::uint32_t>(pr) < a.x_rows;
       xp[t] = live[t] ? a.x + (static_cast<std::uint64_t>(pr) * a.x_stride) : a.x;
     }
-    float acc[Cols];
+    float acc[Outs][Cols];
 #pragma unroll
-    for (int t = 0; t < Cols; ++t) acc[t] = 0.0f;
+    for (int o = 0; o < Outs; ++o) {
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) acc[o][t] = 0.0f;
+    }
     for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
-      Values v;
-      D::Load(w, row, seg, v);
+      Values v[Outs];
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) D::Load(w, row[o], seg, v[o]);
 #pragma unroll
       for (int t = 0; t < Cols; ++t) {
         if (live[t]) {
           const auto* x4 = reinterpret_cast<const float4*>(xp[t] + (seg * kSegment));
-          float s = acc[t];
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
             const float4 x = __ldg(x4 + q);
-            s = fmaf(v[4 * q], x.x, s);
-            s = fmaf(v[(4 * q) + 1], x.y, s);
-            s = fmaf(v[(4 * q) + 2], x.z, s);
-            s = fmaf(v[(4 * q) + 3], x.w, s);
+#pragma unroll
+            for (int o = 0; o < Outs; ++o) {
+              float s = acc[o][t];
+              s = fmaf(v[o][4 * q], x.x, s);
+              s = fmaf(v[o][(4 * q) + 1], x.y, s);
+              s = fmaf(v[o][(4 * q) + 2], x.z, s);
+              s = fmaf(v[o][(4 * q) + 3], x.w, s);
+              acc[o][t] = s;
+            }
           }
-          acc[t] = s;
         }
       }
     }
 #pragma unroll
     for (int t = 0; t < Cols; ++t) {
       if (!live[t]) continue;
-      const float s = WarpSum(acc[t]);
+      const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
+      std::uint32_t out = m;
+      if (a.pair_out != nullptr) {
+        const std::int32_t po = __ldg(a.pair_out + m);
+        if (po < 0) continue;
+        out = static_cast<std::uint32_t>(po);
+      }
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        const float s = WarpSum(acc[o][t]);
+        const std::uint32_t n = n0 + static_cast<std::uint32_t>(o);
+        if (lane == 0 && out < a.y_rows && n < a.outputs) {
+          a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = s * scale[o];
+        }
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ float GgmlFastSwiGlu(float g, float u);
+
+// Fused gate + up + SwiGLU over a resident expert worklist at 1 to 4 decode
+// tokens: each warp reads x once per segment for both weights and writes
+// GgmlFastSwiGlu(gate, up), bit-identical to separate GroupedVectorKernel
+// launches followed by GGML SwiGLU.
+template <class D, int Cols>
+__global__ void __launch_bounds__(kGroupedVecWarps * 32) GroupedVectorGluKernel(const Args a) {
+  const std::uint32_t e = blockIdx.y;
+  const Operand w = a.experts[e];
+  const Operand w2 = a.experts2[e];
+  if (w.k != a.w.k || w.rows != a.w.rows || w2.k != a.w2.k || w2.rows != a.w2.rows) {
+    return;
+  }
+  const std::int32_t lo = __ldg(a.offsets + e);
+  const std::int32_t hi = __ldg(a.offsets + e + 1);
+  const std::uint32_t begin = lo < 0 ? 0U : min(static_cast<std::uint32_t>(lo), a.pairs);
+  const std::uint32_t end =
+      hi < 0 ? begin : max(begin, min(static_cast<std::uint32_t>(hi), a.pairs));
+  const std::uint32_t n = (blockIdx.x * kGroupedVecWarps) + (threadIdx.x >> 5U);
+  if (begin >= end || n >= a.outputs) {
+    return;
+  }
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t gate_row = a.first + n;
+  const std::uint32_t up_row = a.first2 + n;
+  const std::uint32_t segs = w.k / kSegment;
+  const float g_scale = RowScale(w, gate_row);
+  const float u_scale = RowScale(w2, up_row);
+  for (std::uint32_t m0 = begin; m0 < end; m0 += static_cast<std::uint32_t>(Cols)) {
+    const float* xp[Cols];
+    bool live[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
+      const std::int32_t pr = m < end ? __ldg(a.pair_rows + m) : -1;
+      live[t] = pr >= 0 && static_cast<std::uint32_t>(pr) < a.x_rows;
+      xp[t] = live[t] ? a.x + (static_cast<std::uint64_t>(pr) * a.x_stride) : a.x;
+    }
+    float g[Cols];
+    float u[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      g[t] = 0.0f;
+      u[t] = 0.0f;
+    }
+    for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
+      Values vg;
+      Values vu;
+      D::Load(w, gate_row, seg, vg);
+      D::Load(w2, up_row, seg, vu);
+#pragma unroll
+      for (int t = 0; t < Cols; ++t) {
+        if (live[t]) {
+          const auto* x4 = reinterpret_cast<const float4*>(xp[t] + (seg * kSegment));
+          float sg = g[t];
+          float su = u[t];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const float4 x = __ldg(x4 + q);
+            sg = fmaf(vg[4 * q], x.x, sg);
+            sg = fmaf(vg[(4 * q) + 1], x.y, sg);
+            sg = fmaf(vg[(4 * q) + 2], x.z, sg);
+            sg = fmaf(vg[(4 * q) + 3], x.w, sg);
+            su = fmaf(vu[4 * q], x.x, su);
+            su = fmaf(vu[(4 * q) + 1], x.y, su);
+            su = fmaf(vu[(4 * q) + 2], x.z, su);
+            su = fmaf(vu[(4 * q) + 3], x.w, su);
+          }
+          g[t] = sg;
+          u[t] = su;
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      if (!live[t]) continue;
+      const float gs = WarpSum(g[t]) * g_scale;
+      const float us = WarpSum(u[t]) * u_scale;
       const std::uint32_t m = m0 + static_cast<std::uint32_t>(t);
       std::uint32_t out = m;
       if (a.pair_out != nullptr) {
@@ -807,7 +920,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) GroupedVectorKernel(const A
         out = static_cast<std::uint32_t>(po);
       }
       if (lane == 0 && out < a.y_rows) {
-        a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = s * scale;
+        a.y[(static_cast<std::uint64_t>(out) * a.y_stride) + n] = GgmlFastSwiGlu(gs, us);
       }
     }
   }
@@ -1812,9 +1925,20 @@ constexpr std::uint32_t GroupedVectorRowsOf(std::uint32_t k) {
 // GroupedVectorKernel's launch: rows (the pairs an expert may have) 1 to 4.
 template <class D, int Cols>
 Status LaunchGroupedVectorForm(const Args& a, Stream stream) {
-  GroupedVectorKernel<D, Cols><<<dim3(Blocks(a.outputs, kVectorWarps), a.experts_count),
-                                 kVectorWarps * 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
+  constexpr int kOuts = 2;
+  GroupedVectorKernel<D, Cols, kOuts>
+      <<<dim3(Blocks(a.outputs, kGroupedVecWarps * static_cast<std::uint32_t>(kOuts)),
+              a.experts_count),
+         kGroupedVecWarps * 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
   return Launched("llmp.decode.grouped");
+}
+
+template <class D, int Cols>
+Status LaunchGroupedVectorGluForm(const Args& a, Stream stream) {
+  GroupedVectorGluKernel<D, Cols>
+      <<<dim3(Blocks(a.outputs, kGroupedVecWarps), a.experts_count), kGroupedVecWarps * 32, 0,
+         static_cast<cudaStream_t>(stream)>>>(a);
+  return Launched("llmp.decode.grouped_glu");
 }
 
 template <class D>
@@ -1854,6 +1978,12 @@ Status LaunchGrouped(const Args& a, Stream stream) {
 // decoders are refused, with nothing queued.
 template <class D>
 Status LaunchGroupedGlu(const Args& a, Stream stream) {
+  if (a.rows >= 1 && a.rows <= 4 && a.experts2 != nullptr && a.glu == 0 &&
+      (a.grouped_vector || (a.rows <= GroupedVectorRowsOf<D>(a.w.k) && VectorOutsDevice()))) {
+    if (a.rows == 1) return LaunchGroupedVectorGluForm<D, 1>(a, stream);
+    if (a.rows == 2) return LaunchGroupedVectorGluForm<D, 2>(a, stream);
+    if (a.rows <= 4) return LaunchGroupedVectorGluForm<D, 4>(a, stream);
+  }
   if constexpr (std::is_same_v<typename D::Mma, float>) {
     (void)a;
     (void)stream;

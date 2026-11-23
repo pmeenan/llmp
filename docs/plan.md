@@ -1890,6 +1890,23 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         format), GGML NVFP4 and MLX-affine MoE prefill, the 35B depth hard mismatches; Qwen3.5-9B
         base and Qwen3.6-27B are not archived; the BF16 truths now archived (`Qwen/Qwen3.5-4B@851bf6e8`,
         `Qwen/Qwen3.6-35B-A3B@345d467b`) are formats to gate.
+        *Q35-SPEED (2026-11-23, `spark`, [report](experiments/m35-q35-speed/README.md)):*
+        `Qwen3.5-4B NVFP4 GGUF` (`d73a66cd…`, synced to `spark` and `spark-b`) passes 4-slot
+        contamination (`0.0` drift) and all 5 D-085 speed cells across 3 alternated ABBA rounds vs
+        `llama-server` (`8K prefill` 5,989.13 vs 5,164.82 = `1.160x`, `8K decode` 71.78 vs 73.78 =
+        `0.973x`, `C1` 78.20 vs 73.45 = `1.065x`, `C2` 137.68 vs 124.62 = `1.105x`, `C4` 228.07 vs
+        201.27 = `1.133x`; `greedy_ok: true` on all 9 runs) and is **approved** in `approvals.cc` +
+        `v1-ids.json` as `qwen3.5-4b-nvfp4-gguf` (context 10,240, 4 slots; `approvals_test` &
+        `approvals_models_test` green on `spark-b`). On `Qwen3.6-35B-A3B MLX` (`27d99644…`), shared
+        MoE decode optimizations (`AffineGroupedVectorKernel` with 128-bit loads, factored
+        `s*dot(q,x) + b*sum(x)`, `Outs=2` / 16-lane half-warps at `K=512`, and fused
+        `llmp.decode.grouped_glu.affine.split.rows` at 1–4 decode rows + `GroupedVectorRows` for
+        `k >= 512`) plus `AffineGroupedPipeKernel` 2-block launch bounds lift
+        3-round ABBA speed vs TensorFold `cb2ebf05` to: `8K decode` `1.009x`, `C1` `1.019x`, `C2`
+        `1.382x`, `C4` `0.905x` (`166.66` vs `184.23` tok/s, `+9.4%` over main's `152.31`), and `8K
+        prefill` `0.839x` (`6,147.7` vs `7,324.2`). Remaining 35B gaps: C4 `lm_head` dense
+        `AffineVectorKernel` (`3.90 ms/step`, shared with `F12-MLX-SPEED`), 8K prefill dense
+        `bf16_rows` / `SigmoidMul` / `GdnNormGate` BF16 output + `AffineGroupedPipeKernel`, and depth hard mismatches.
       - [ ] **F10a Qwen3.8-27B EXL3 4.0/3.0 bpw** (`turboderp/Qwen3.8-27B-exl3@113cf7ab`, `@86b95530`)
         against ExLlamaV3 and TensorFold; **F11c Qwen3.8-27B FP8 and NVFP4** (`Qwen/Qwen3.8-27B-FP8@017b9c7a`,
         `nvidia/Qwen3.8-27B-NVFP4@482ca0f3`, `TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`) against vLLM

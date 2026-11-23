@@ -82,10 +82,10 @@ inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 // screened shape ran at least 1.05 times the tiles. Unscreened decoders keep the tiles and declare
 // no `.rows` grouped form.
 constexpr std::uint32_t GroupedVectorRows(DecoderId decoder, std::uint32_t k) {
-  // MLX affine (Qwen3.6-35B-A3B's experts) at K 2048: 1.09-1.46x the tiles at 1 to 4
-  // tokens (the down products, K 512 and 768, lose and keep the tiles); admitted by the
-  // Q35-C9b quality re-gate (docs/experiments/m35-q35c9/README.md).
-  if (decoder == DecoderId::kAffineSplit && k == 2048) return 4U;
+  // MLX affine routed experts at 1 to 4 decode tokens: compact active-expert
+  // GroupedVectorKernel / AffineGroupedVectorKernel avoids 16-row MMA padding
+  // for both gate/up (K >= 512) and down projections (K >= 512, 64-aligned).
+  if (decoder == DecoderId::kAffineSplit && k >= 512U && (k % 64U) == 0U) return 4U;
   // MXFP8 routed experts (both split and scale_atoms) at 1 to 4 decode tokens:
   // warp-per-row F32 vector kernel avoids 16-row BF16 MMA tile padding.
   if (decoder == DecoderId::kMxfp8Split || decoder == DecoderId::kMxfp8Atoms) return 4U;

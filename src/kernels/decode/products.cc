@@ -1443,10 +1443,12 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   if (auto valid = format::Validate(p.up_format); !valid)
     return Refused(std::format("grouped glu: {}", format::FormatErrorName(valid.error())));
   if (!(p.format == p.up_format)) return Refused("grouped glu: the gate and up formats differ");
-  if (p.glu != 0 || p.rows_hint < kGroupedGluMinRows || p.up_experts == nullptr ||
-      !Aligned(p.up_experts, alignof(Operand)))
+  const bool vector_rows = (p.by_rows || p.force_vector) && p.rows_hint >= 1 && p.rows_hint <= 4;
+  if (p.glu != 0 || (!vector_rows && p.rows_hint < kGroupedGluMinRows) ||
+      p.up_experts == nullptr || !Aligned(p.up_experts, alignof(Operand)))
     return Refused(
-        std::format("grouped glu: SwiGLU from {} rows with an up table", kGroupedGluMinRows));
+        std::format("grouped glu: SwiGLU from {} rows (or 1-4 vector rows) with an up table",
+                    kGroupedGluMinRows));
   const std::uint64_t k = p.format.shape.ne[0];
   const std::uint64_t n = p.format.shape.ne[1];
   if (k % Row(*id).k_multiple != 0 || k >= kMaxK || n >= kMaxRows)
@@ -1513,7 +1515,9 @@ Status RunGroupedGlu(const GroupedProduct& p, Stream stream) {
   a.pairs = static_cast<std::uint32_t>(p.pairs);
   a.x_rows = static_cast<std::uint32_t>(p.x_rows);
   a.y_rows = static_cast<std::uint32_t>(p.y_rows);
-  a.tile_rows = 64;
+  a.tile_rows = vector_rows ? 16 : 64;
+  a.rows = vector_rows ? static_cast<std::uint32_t>(p.rows_hint) : 0U;
+  a.grouped_vector = p.force_vector;
   a.glu = p.glu;
   const auto launch = LauncherFor(*id, Template::kGroupedGlu);
   if (launch == nullptr) return Refused("grouped glu: the decoder has no GLU pipe");

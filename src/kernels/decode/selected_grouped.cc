@@ -676,6 +676,7 @@ class ResidentGluBoundCall final : public BoundSelectedCall {
                        .y_rows = g.tokens * g.used,
                        .y_stride = g.format.shape.ne[1],
                        .rows_hint = g.tokens,
+                       .by_rows = g.by_rows,
                        .up_experts = up_,
                        .up_format = one,
                        .glu = geometry_.glu},
@@ -752,8 +753,10 @@ class ResidentGluCall final : public SelectedCall {
         .second_biases_pitch = u->biases,
         .second_input_order_pitch = u->input_order};
     if (g.lanes != 1) return Reject("resident grouped GLU input is not a row a token");
-    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch), geometry_,
-                                                  route, up);
+    GluGeometry bound_geometry = geometry_;
+    bound_geometry.gate.by_rows = native->by_rows;
+    return std::make_unique<ResidentGluBoundCall>(static_cast<ResidentRuntime&>(launch),
+                                                  std::move(bound_geometry), route, up);
   }
 
  private:

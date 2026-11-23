@@ -972,6 +972,27 @@ constexpr std::array kQwen38DenseGgufSources{
                   18973870528ULL},
 };
 
+// FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF@fb9f8b9ec432e38872ec9d9707183642cf885ad6
+// (F17 + Q35-C9 + Q35-DQ + Q35-SPEED): GGML NVFP4 dense hybrid (qwen35).
+constexpr std::array kQwen354bNvfp4GgufSources{
+    SourceReceipt{"qwen3.5-4b-nvfp4.gguf",
+                  "317ef79785a9380ac72d23ab33af9376afd926b4c0781fae246f033daf91a05f",
+                  2543899424ULL},
+};
+constexpr std::array<std::string_view, 3> kQwen354bNvfp4GgufFolds{
+    "gdn.value_heads_tiled",
+    "norm.plus_one",
+    "ssm.a_neg_exp",
+};
+constexpr std::array kQwen354bNvfp4GgufFoldTensors{
+    ApprovedTransform{"gdn.value_heads_tiled", 192,
+                      "8c56f39ce6fc92cd93c358665f5dd2a69a80269f3125af285eca7ab5ff37446e"},
+    ApprovedTransform{"norm.plus_one", 81,
+                      "1c976cd7a1e23806b0c38a14e6271af4f768b607320e316806f6b18023c7fe78"},
+    ApprovedTransform{"ssm.a_neg_exp", 24,
+                      "3bd34ddca814c6c204391997e5f625f76d9a8e3d75564b64a4f16e22504aad2b"},
+};
+
 // Its MTP drafter, the same revision's (llama.cpp's `--mtp` conversion,
 // Q4_0: the quantization llama.cpp's own sibling pick pairs with a 4-bit
 // target; docs/experiments/m35-qwen38-27b-mtp).
@@ -2689,6 +2710,24 @@ constexpr std::array kApprovals{
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 262144,
              .max_slots = 12},
+    // Qwen3.5-4B NVFP4 GGUF (F17 + Q35-C9 + Q35-DQ + Q35-SPEED,
+    // docs/experiments/m35-f17-qwen35/README.md, m35-q35dq/README.md):
+    // closer to BF16 truth than llama.cpp on every metric (short & depth);
+    // 4-slot contamination 0.0 diff; all 5 D-085 speed cells PASS vs
+    // llama-server (8K prefill 1.160x, 8K decode 0.973x, C1 1.065x,
+    // C2 1.105x, C4 1.133x; greedy_ok=true at C1/C2/C4 across 3 rounds).
+    Approval{.name = "qwen3.5-4b-nvfp4-gguf",
+             .label = "Qwen3.5 4B NVFP4 GGUF",
+             .architecture = "qwen35",
+             .container = "gguf",
+             .folds = kQwen354bNvfp4GgufFolds,
+             .sources = kQwen354bNvfp4GgufSources,
+             .fold_tensors = kQwen354bNvfp4GgufFoldTensors,
+             .tensors = 426,
+             .inventory = "63ce59456678dc15a778d844b81670cc12a6845f29da7e973a5e42e29a04f439",
+             .spec = "5e42f65156693af4ed21da417295cb5ff842c485ed8a2eec75dd631fff5042bc",
+             .max_context = 10240,
+             .max_slots = 4},
     // Its MTP drafter (P2a, `llmp import --component mtp --target`): one NextN
     // block, composed with the approved target above.
     Approval{.name = "mtp-qwen3.8-27b-q4_0",

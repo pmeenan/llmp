@@ -5441,4 +5441,131 @@ TEST_F(DecodeGpuTest, Q1AndPq2VectorQ8MatchesQuantizedProductAndIsRowInvariant) 
   }
 }
 
+// Q35-SPEED: half-warp K=512 AffineGroupedVectorKernel with odd output counts
+// (3 and 5) so one half-warp exits early while its sibling executes
+// __shfl_down_sync, exercising both plain (kGlu == false) and fused GLU
+// (kGlu == true) paths at 1 and 4 decode rows.
+TEST_F(DecodeGpuTest, AffineGroupedVectorHalfWarpOddOutputs) {
+  constexpr std::uint64_t kK = 512;
+  constexpr std::uint64_t kExperts = 4;
+  constexpr std::uint64_t kUsed = 2;
+  for (const std::uint64_t outputs : {std::uint64_t{3}, std::uint64_t{5}}) {
+    std::vector<std::unique_ptr<DeviceWeight>> gate_w;
+    std::vector<std::unique_ptr<DeviceWeight>> up_w;
+    std::vector<decode::Operand> gate_ops;
+    std::vector<decode::Operand> up_ops;
+    for (std::uint64_t e = 0; e < kExperts; ++e) {
+      gate_w.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, kK, outputs + 4, 1, rng_)));
+      up_w.push_back(Upload(MakeWeight(DecoderId::kAffineSplit, kK, outputs + 4, 1, rng_)));
+      auto gop = decode::OperandOf(gate_w.back()->weight());
+      auto uop = decode::OperandOf(up_w.back()->weight());
+      ASSERT_TRUE(gop.has_value()) << gop.error();
+      ASSERT_TRUE(uop.has_value()) << uop.error();
+      gate_ops.push_back(*gop);
+      up_ops.push_back(*uop);
+    }
+    const Buffer d_gate(gate_ops);
+    const Buffer d_up(up_ops);
+    for (const std::uint64_t tokens : {std::uint64_t{1}, std::uint64_t{4}}) {
+      std::vector<std::array<std::uint64_t, kUsed>> routes(tokens);
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        routes[t][0] = t % kExperts;
+        routes[t][1] = (t + 1) % kExperts;
+      }
+      std::vector<std::int32_t> offsets(kExperts + 1, 0);
+      std::vector<std::int32_t> pair_rows;
+      std::vector<std::int32_t> pair_out;
+      for (std::uint64_t e = 0; e < kExperts; ++e) {
+        offsets[e] = static_cast<std::int32_t>(pair_rows.size());
+        for (std::uint64_t t = 0; t < tokens; ++t) {
+          for (std::uint64_t s = 0; s < kUsed; ++s) {
+            if (routes[t][s] == e) {
+              pair_rows.push_back(static_cast<std::int32_t>(t));
+              pair_out.push_back(static_cast<std::int32_t>((t * kUsed) + s));
+            }
+          }
+        }
+      }
+      offsets[kExperts] = static_cast<std::int32_t>(pair_rows.size());
+      const Inputs x = MakeInputs(tokens, kK, rng_);
+      const std::uint64_t y_stride = outputs + 2;
+      const std::uint64_t y_rows = tokens * kUsed;
+      const Buffer y(y_rows * y_stride * sizeof(float));
+      const Buffer d_offsets(offsets);
+      const Buffer d_rows(pair_rows);
+      const Buffer d_out(pair_out);
+
+      decode::GroupedProduct p{};
+      p.format = gate_w[0]->weight().format;
+      p.experts = d_gate.as<decode::Operand>();
+      p.experts_count = kExperts;
+      p.first = 0;
+      p.outputs = outputs;
+      p.offsets = d_offsets.as<std::int32_t>();
+      p.pair_rows = d_rows.as<std::int32_t>();
+      p.pair_out = d_out.as<std::int32_t>();
+      p.pairs = pair_rows.size();
+      p.x = x.device->as<float>();
+      p.x_rows = tokens;
+      p.x_stride = x.stride;
+      p.y = y.as<float>();
+      p.y_rows = y_rows;
+      p.y_stride = y_stride;
+      p.rows_hint = tokens;
+      p.by_rows = true;
+
+      y.Fill(0x7f);
+      const std::vector<float> fill = y.Get<float>();
+      const auto r_plain = decode::RunGrouped(p, nullptr);
+      ASSERT_TRUE(r_plain.has_value()) << r_plain.error();
+      const std::vector<float> got_plain = y.Get<float>();
+
+      y.Fill(0x7f);
+      auto g = p;
+      g.up_experts = d_up.as<decode::Operand>();
+      g.up_format = up_w[0]->weight().format;
+      const auto r_glu = decode::RunGroupedGlu(g, nullptr);
+      ASSERT_TRUE(r_glu.has_value()) << r_glu.error();
+      const std::vector<float> got_glu = y.Get<float>();
+
+      for (std::uint64_t t = 0; t < tokens; ++t) {
+        for (std::uint64_t s = 0; s < kUsed; ++s) {
+          const std::uint64_t e = routes[t][s];
+          const std::uint64_t row_out = (t * kUsed) + s;
+          for (std::uint64_t j = 0; j < y_stride; ++j) {
+            const std::size_t idx = (row_out * y_stride) + j;
+            if (j >= outputs) {
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(got_plain[idx]),
+                        std::bit_cast<std::uint32_t>(fill[idx]));
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(got_glu[idx]),
+                        std::bit_cast<std::uint32_t>(fill[idx]));
+              continue;
+            }
+            double want_g = 0.0, mag_g = 0.0, want_u = 0.0, mag_u = 0.0;
+            const float* gr = gate_w[e]->row(0, j);
+            const float* ur = up_w[e]->row(0, j);
+            const float* xr = x.row(t);
+            for (std::uint64_t i = 0; i < kK; ++i) {
+              want_g += static_cast<double>(gr[i]) * xr[i];
+              mag_g += std::abs(static_cast<double>(gr[i]) * xr[i]);
+              want_u += static_cast<double>(ur[i]) * xr[i];
+              mag_u += std::abs(static_cast<double>(ur[i]) * xr[i]);
+            }
+            ASSERT_LE(std::abs(static_cast<double>(got_plain[idx]) - want_g),
+                      (1e-5 * mag_g) + 1e-5)
+                << "plain outputs=" << outputs << " tokens=" << tokens << " j=" << j;
+            const double silu_g = want_g / (1.0 + std::exp(-want_g));
+            const double want_glu = silu_g * want_u;
+            const double glu_bound =
+                (1e-4 * (mag_g * std::abs(want_u) + std::abs(silu_g) * mag_u + std::abs(want_glu))) +
+                1e-5;
+            ASSERT_LE(std::abs(static_cast<double>(got_glu[idx]) - want_glu), glu_bound)
+                << "glu outputs=" << outputs << " tokens=" << tokens << " j=" << j;
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
