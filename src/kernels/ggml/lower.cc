@@ -4210,24 +4210,46 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       return std::ranges::find_if(
           plan_.regions, [k](const planner::Region& r) { return r.first <= k && k <= r.last; });
     };
+    const auto same_context = [&](std::size_t a, std::size_t b) {
+      return plan_.steps[a].lane == plan_.steps[b].lane &&
+             std::ranges::contains(plan_.prologue, a) ==
+                 std::ranges::contains(plan_.prologue, b) &&
+             region_of(a) == region_of(b);
+    };
+    const auto only_read_by = [&](const ggml_tensor* t, const ggml_tensor* consumer) {
+      if (t == nullptr || t->view_src != nullptr) return false;
+      for (const ggml_tensor* k : out_.keep) {
+        if (storage(k) == t) return false;
+      }
+      for (const auto& step_nodes : wanted) {
+        for (const ggml_tensor* n : step_nodes) {
+          if (n == nullptr || n == consumer) continue;
+          for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (storage(n->src[k]) == t) return false;
+          }
+          if (storage(n->view_src) == t) return false;
+        }
+      }
+      return true;
+    };
     if (impl.name == kRmsNormMulFused && want.size() == 2 && i + 1 < plan_.steps.size() &&
         !consumed[i + 1] &&
         registry_.at(plan_.steps[i + 1].implementation).name == "ggml.convert" &&
-        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
-        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
-        region_of(i) == region_of(i + 1) &&
+        same_context(i, i + 1) && wanted[i + 1].size() == 1 &&
         RmsNormMulF16Pairs(want[0], want[1], wanted[i + 1][0])) {
       const std::array origins{i, i + 1};
       want.push_back(wanted[i + 1][0]);
       if (auto e = emit(kRmsNormMulF16Name, std::move(want), origins); !e) return e;
       continue;
     }
-    const auto mul_dead = [&](std::size_t norm_step) {
+    const auto mul_dead = [&](std::size_t norm_step, const ggml_tensor* mul_t,
+                              const ggml_tensor* consumer_t) {
       const auto& nodes = plan_.steps[norm_step].nodes;
       if (nodes.empty()) return false;
       const TensorId out = p_.node(nodes.back()).out[0];
       return out.valid() && readers_.at(out.v).size() == 1 &&
-             !std::ranges::contains(p_.outputs(), out) && !std::ranges::contains(p_.keep(), out);
+             !std::ranges::contains(p_.outputs(), out) && !std::ranges::contains(p_.keep(), out) &&
+             only_read_by(mul_t, consumer_t);
     };
     if (impl.name == kAddName && want.size() == 1 && i + 2 < plan_.steps.size() &&
         !consumed[i + 1] && !consumed[i + 2] &&
@@ -4244,7 +4266,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       want.push_back(wanted[i + 1][1]);
       want.push_back(wanted[i + 2][0]);
       const std::string_view name =
-          mul_dead(i + 1) ? kAddRmsNormMulBf16ElideName : kAddRmsNormMulBf16Name;
+          mul_dead(i + 1, wanted[i + 1][1], wanted[i + 2][0]) ? kAddRmsNormMulBf16ElideName
+                                                              : kAddRmsNormMulBf16Name;
       if (auto e = emit(name, std::move(want), origins); !e) return e;
       continue;
     }
@@ -4256,15 +4279,34 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         RmsNormMulBf16Pairs(want[0], want[1], wanted[i + 1][0])) {
       const std::array origins{i, i + 1};
       want.push_back(wanted[i + 1][0]);
-      const std::string_view name = mul_dead(i) ? kRmsNormMulBf16ElideName : kRmsNormMulBf16Name;
+      const std::string_view name =
+          mul_dead(i, want[1], wanted[i + 1][0]) ? kRmsNormMulBf16ElideName : kRmsNormMulBf16Name;
       if (auto e = emit(name, std::move(want), origins); !e) return e;
+      continue;
+    }
+    if (impl.name == kRmsNormName && want.size() == 1 && i + 3 < plan_.steps.size() &&
+        !consumed[i + 1] && !consumed[i + 2] && !consumed[i + 3] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == "ggml.scale" &&
+        registry_.at(plan_.steps[i + 2].implementation).name == kMulName &&
+        registry_.at(plan_.steps[i + 3].implementation).name == kBf16Name &&
+        same_context(i, i + 1) && same_context(i, i + 2) && same_context(i, i + 3) &&
+        wanted[i + 1].size() == 1 && wanted[i + 2].size() == 1 && wanted[i + 3].size() == 1 &&
+        RmsNormScaleMulBf16Pairs(want[0], wanted[i + 1][0], wanted[i + 2][0], wanted[i + 3][0]) &&
+        only_read_by(want[0], wanted[i + 1][0]) &&
+        only_read_by(wanted[i + 1][0], wanted[i + 2][0]) &&
+        only_read_by(wanted[i + 2][0], wanted[i + 3][0])) {
+      const std::array origins{i, i + 1, i + 2, i + 3};
+      want.push_back(wanted[i + 1][0]);
+      want.push_back(wanted[i + 2][0]);
+      want.push_back(wanted[i + 3][0]);
+      if (auto e = emit(kRmsNormScaleMulBf16Name, std::move(want), origins); !e) return e;
       continue;
     }
     if (impl.name == kUnaryName && want.size() == 1 && i + 1 < plan_.steps.size() &&
         !consumed[i + 1] && registry_.at(plan_.steps[i + 1].implementation).name == kMulName &&
         plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
         std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
-        region_of(i) == region_of(i + 1) && mul_dead(i) &&
+        region_of(i) == region_of(i + 1) && mul_dead(i, want[0], wanted[i + 1][0]) &&
         SigmoidMulPairs(want[0], wanted[i + 1][0])) {
       const std::array origins{i, i + 1};
       want.push_back(wanted[i + 1][0]);
@@ -6261,14 +6303,17 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       }
       const float gate_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.limit : 0.0f;
       const float up_cap = p.glu.kind == ir::GluKind::kSwiGluSoftcap ? p.glu.up_limit : 0.0f;
+      const MoeGluKind glu_kind =
+          p.glu.kind == ir::GluKind::kGeGluTanh ? MoeGluKind::kGeGluTanh : MoeGluKind::kSwiGlu;
       std::vector<ggml_tensor*> inner;
       ggml_tensor* t = nullptr;
       if (nt <= kMoeGemvWaveTokens) {
         ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
         Node(x, id);
-        ggml_tensor* act = MoeGemvSwiglu(c_, experts, x, src(3), f, src(7), src(8),
-                                         moe::ExpertLayout::gate_up_codes(),
-                                         layout.gate_up_scales(), slot_weights, gate_cap, up_cap);
+        ggml_tensor* act =
+            MoeGemvSwiglu(c_, experts, x, src(3), f, src(7), src(8),
+                          moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales(), slot_weights,
+                          gate_cap, up_cap, glu_kind);
         ggml_tensor* down = MoeGemv(c_, experts, act, src(3), width, 0, width, layout.down_codes(),
                                     layout.down_scales());
         t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
@@ -6278,8 +6323,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
         ggml_tensor* d1 = MoeGemm(c_, a1, route, experts, 2 * f, moe::ExpertLayout::gate_up_codes(),
                                   layout.gate_up_scales());
-        ggml_tensor* a2 =
-            MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights, gate_cap, up_cap);
+        ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights, gate_cap,
+                                         up_cap, glu_kind);
         ggml_tensor* d2 =
             MoeGemm(c_, a2, route, experts, width, layout.down_codes(), layout.down_scales());
         t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, shared, shared_gate);
@@ -6699,6 +6744,12 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
                step.implementation == kRmsNormMulBf16ElideName) {
       if (step.nodes.size() != 3) return Refused("a norm/BF16 conversion without its three nodes");
       if (!measuring) valid = CheckRmsNormMulBf16(step.nodes[0], step.nodes[1], step.nodes[2]);
+    } else if (step.implementation == kRmsNormScaleMulBf16Name) {
+      if (step.nodes.size() != 4)
+        return Refused("a scaled norm/BF16 conversion without its four nodes");
+      if (!measuring)
+        valid = CheckRmsNormScaleMulBf16(step.nodes[0], step.nodes[1], step.nodes[2],
+                                         step.nodes[3]);
     } else if (step.implementation == kAddRmsNormMulBf16Name ||
                step.implementation == kAddRmsNormMulBf16ElideName) {
       if (step.nodes.size() != 4)

@@ -127,6 +127,14 @@ LLMP_GGML_RECIPE(kSigmoidMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
                  2, ([](ConstNodes n) { return CheckSigmoidMul(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSigmoidMul(launch, n[0], n[1]); }))
 
+LLMP_GGML_RECIPE(kRmsNormScaleMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "RmsNormScaleMulBf16Kernel: ggml.rms_norm + ggml.scale + ggml.mul directly into "
+                 "RN BF16 when intermediates have no other reader; paired by lowering only",
+                 4, ([](ConstNodes n) { return CheckRmsNormScaleMulBf16(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunRmsNormScaleMulBf16(launch, n[0], n[1], n[2], n[3]);
+                 }))
+
 LLMP_GGML_RECIPE(kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "F16CopyKernel: RN F32-to-F16 copy shared by F16-weight cuBLAS products "
                  "(experimental)",

@@ -287,6 +287,59 @@ TEST(ImportRouteTest, ScaleAtomsSwizzleWholeBandsLosslessly) {
   EXPECT_TRUE(plan->Start(std::span(workspace).first(2 * 128 * kBlocks)));
 }
 
+// Two stacked half-atom halves (e.g. gate + up of 704 rows each -> 1408 rows =
+// 11 whole 128-row scale-atom bands) share one span and write disjoint bytes
+// matching a single concatenated ScaleAtoms swizzle.
+TEST(ImportRouteTest, ScaleAtomsStackedHalfBandsCoverWholeSpanLosslessly) {
+  constexpr std::uint64_t kHalf = 704, kTotal = 2 * kHalf, kBlocks = 12;
+  std::vector<std::byte> full(kTotal * kBlocks);
+  for (std::size_t i = 0; i < full.size(); ++i)
+    full[i] = static_cast<std::byte>((i * 131 + 19) % 251);
+  std::vector<std::byte> expected(full.size());
+  for (std::uint64_t r = 0; r < kTotal; ++r)
+    for (std::uint64_t b = 0; b < kBlocks; ++b)
+      expected[format::ScaleAtomOffset(r, b, kBlocks)] = full[(r * kBlocks) + b];
+  auto gate = PartRoutePlan::ScaleAtoms(kHalf, kBlocks, 0, kTotal);
+  auto up = PartRoutePlan::ScaleAtoms(kHalf, kBlocks, kHalf, kTotal);
+  ASSERT_TRUE(gate);
+  ASSERT_TRUE(up);
+  EXPECT_EQ(gate->span(), kTotal * kBlocks);
+  EXPECT_EQ(up->span(), kTotal * kBlocks);
+  EXPECT_EQ(gate->output_bytes(), kHalf * kBlocks);
+  EXPECT_EQ(up->output_bytes(), kHalf * kBlocks);
+  std::vector<std::byte> ws(static_cast<std::size_t>(gate->workspace_bytes()));
+  for (const std::size_t chunk : {1U, 37U, 1536U, 4096U}) {
+    std::vector<std::byte> actual(kTotal * kBlocks, std::byte{0xFF});
+    std::vector<bool> written(kTotal * kBlocks, false);
+    auto run_half = [&](const PartRoutePlan& plan, std::span<const std::byte> src) {
+      auto exec = plan.Start(ws);
+      ASSERT_TRUE(exec);
+      for (std::size_t at = 0; at < src.size(); at += chunk) {
+        const auto piece = src.subspan(at, std::min(chunk, src.size() - at));
+        ASSERT_TRUE(exec->Consume(at, piece,
+                                  [&](std::uint64_t off, std::span<const std::byte> bytes)
+                                      -> std::expected<void, Error> {
+                                    EXPECT_LE(off + bytes.size(), actual.size());
+                                    for (std::size_t i = 0; i < bytes.size(); ++i) {
+                                      EXPECT_FALSE(written[off + i]);
+                                      written[off + i] = true;
+                                      actual[off + i] = bytes[i];
+                                    }
+                                    return {};
+                                  }));
+      }
+      ASSERT_TRUE(exec->Finish());
+    };
+    run_half(*gate, std::span(full).first(kHalf * kBlocks));
+    run_half(*up, std::span(full).subspan(kHalf * kBlocks));
+    EXPECT_TRUE(std::ranges::all_of(written, [](bool v) { return v; }));
+    EXPECT_EQ(actual, expected);
+  }
+  EXPECT_FALSE(PartRoutePlan::ScaleAtoms(704, kBlocks, 0, 704));
+  EXPECT_FALSE(PartRoutePlan::ScaleAtoms(16, kBlocks, 0, 128));
+  EXPECT_FALSE(PartRoutePlan::ScaleAtoms(64, kBlocks, 16, 128));
+}
+
 TEST(ImportRouteTest, PermutedAtomsHaveFundedWorkspaceAndTerminalSinkFailures) {
   const format::TensorFormat f{.encoding = Encoding::kMxfp8,
                                .layout = Layout::kSplit,

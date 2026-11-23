@@ -309,6 +309,24 @@ __global__ void __launch_bounds__(kNormThreads)
   }
 }
 
+// llmp.rms_norm_scale_mul_bf16: GGML's exact RMS reduction order times
+// `extra_scale` and `weight`, directly into RN BF16 without writing dead F32
+// intermediates.
+__global__ void __launch_bounds__(kNormThreads)
+    RmsNormScaleMulBf16Kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                              nv_bfloat16* __restrict__ dst, int width, std::int64_t x_row,
+                              float eps, float extra_scale, RmsNormOrder order) {
+  ggml_cuda_pdl_lc();
+  ggml_cuda_pdl_sync();
+  __shared__ float shared[32];
+  const std::int64_t row = blockIdx.x;
+  const float* xr = x + (row * x_row);
+  nv_bfloat16* out = dst + (row * width);
+  const float scale = RowScale(xr, width, eps, shared, order);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
+    out[c] = __float2bfloat16(((scale * xr[c]) * extra_scale) * weight[c]);
+  }
+}
 // One token a block: each stream's norm scale, then the gated streams
 // folded in order and scaled by 1 / hc.
 __global__ void __launch_bounds__(kNormThreads)
@@ -2300,6 +2318,26 @@ std::expected<void, KernelFailure> RunAddRmsNormMulBf16(LaunchContext& launch, g
     } else {
       go.template operator()<false>();
     }
+  });
+}
+
+std::expected<void, KernelFailure> RunRmsNormScaleMulBf16(LaunchContext& launch, ggml_tensor* norm,
+                                                          ggml_tensor* scale, ggml_tensor* mul,
+                                                          ggml_tensor* bf16) {
+  if (auto checked = CheckRmsNormScaleMulBf16(norm, scale, mul, bf16); !checked) return checked;
+  return launch.Run(base::Bytes(0), [norm, scale, mul, bf16](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = norm->src[0];
+    const ggml_tensor* weight = mul->src[0] == scale ? mul->src[1] : mul->src[0];
+    float factor = 1.0f;
+    std::memcpy(&factor, scale->op_params, sizeof(float));
+    const bool aligned = detail::AlignedEverywhere(x, 16) &&
+                         (reinterpret_cast<std::uintptr_t>(norm->data) & 15U) == 0;
+    RmsNormScaleMulBf16Kernel<<<static_cast<unsigned>(x->ne[1]), kNormThreads, 0,
+                                context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(weight->data),
+        static_cast<nv_bfloat16*>(bf16->data), static_cast<int>(x->ne[0]),
+        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), NormEps(norm), factor,
+        RmsNormOrderOf(x->ne[0], aligned));
   });
 }
 

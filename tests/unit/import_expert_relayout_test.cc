@@ -446,6 +446,104 @@ TEST_P(RelaidTables, DecodeToTheSplitSourcesValues) {
   }
 }
 
+// Half-atom gate and up (e.g. N=192 each -> 2*192=384 = 3 whole 128-row scale
+// atoms, as Gemma-4-26B-A4B's 704 -> 1408) pair and relay out into stacked
+// scale_atoms whose decoded values match the split sources bit-for-bit; an
+// unpaired half-atom table stays split.
+TEST(ImportExpertRelayoutTest, StackedHalfAtomGateUpDecodesToSplitSources) {
+  constexpr std::uint64_t kHidden = 256, kHalf = 192;
+  const std::array<std::pair<std::string, TensorFormat>, 3> projections{
+      {{"gate", Split(kHidden, kHalf)},
+       {"up", Split(kHidden, kHalf)},
+       {"down", Split(kHalf, kHidden)}}};
+  Source s;
+  for (std::uint32_t e = 0; e < kExperts; ++e)
+    for (std::size_t p = 0; p < projections.size(); ++p)
+      for (const auto role : {PartRole::kCodes, PartRole::kBlockScales, PartRole::kTensorScale})
+        s.Add(std::format("{}.{}.{}", projections[p].first, e, static_cast<int>(role)),
+              projections[p].second, role, static_cast<std::uint32_t>((e * 3) + p + 17));
+  s.checkpoint.container = "safetensors";
+  s.checkpoint.files.push_back({.name = "model.safetensors", .bytes = s.file.size()});
+
+  std::vector<TensorAssembly> outputs;
+  std::vector<ExpertTable> tables;
+  for (std::size_t p = 0; p < projections.size(); ++p) {
+    const auto& [name, f] = projections[p];
+    TensorAssembly a{.name = "blk.0.ffn_" + name + "_exps.weight",
+                     .format = Split(f.shape.ne[0], f.shape.ne[1], kExperts)};
+    for (const auto role : {PartRole::kCodes, PartRole::kBlockScales, PartRole::kTensorScale}) {
+      PartAssembly part{.part = role, .kind = PartAssemblyKind::kMatrices, .sources = {}};
+      for (std::uint32_t e = 0; e < kExperts; ++e)
+        part.sources.push_back(
+            s.index.at(std::format("{}.{}.{}", name, e, static_cast<int>(role))));
+      a.parts.push_back(std::move(part));
+    }
+    tables.push_back({.output = static_cast<std::uint32_t>(p),
+                      .projection = p == 0   ? ExpertProjection::kGate
+                                    : p == 1 ? ExpertProjection::kUp
+                                             : ExpertProjection::kDown,
+                      .moe = 0,
+                      .name = a.name,
+                      .stacked = p == 0 ? "blk.0.ffn_gate_up_exps.weight" : "",
+                      .scales = a.name + "_scale_2"});
+    outputs.push_back(std::move(a));
+  }
+  auto summary = RelayoutExpertTables(outputs, tables);
+  ASSERT_TRUE(summary) << summary.error().reason;
+  EXPECT_EQ(summary->tables, 2U);
+  EXPECT_EQ(summary->stacked, 1U);
+  EXPECT_EQ(summary->scale_vectors, 3U);
+  ASSERT_EQ(outputs.size(), 5U);
+  EXPECT_EQ(outputs[0].name, "blk.0.ffn_gate_up_exps.weight");
+  EXPECT_EQ(outputs[0].format.layout, Layout::kScaleAtoms);
+  EXPECT_EQ(outputs[0].format.stacked, 2U);
+  EXPECT_EQ(outputs[0].format.shape.ne[1], 2 * kHalf);
+
+  std::vector<SourceDisposition> dispositions(s.checkpoint.tensors.size());
+  auto cost = IndexedPartPlan::Bound(s.checkpoint, outputs);
+  ASSERT_TRUE(cost);
+  auto plan = IndexedPartPlan::Make(std::move(s.checkpoint), outputs, dispositions, *cost);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  const auto published = Publish(*plan, s.file);
+  const auto& src = plan->source();
+  const auto bytes_of = [&](const std::string& name) {
+    const auto& t = src.tensors[s.index.at(name)];
+    return std::span<const std::byte>(s.file).subspan(static_cast<std::size_t>(t.extent.offset),
+                                                      static_cast<std::size_t>(t.extent.bytes));
+  };
+  for (std::uint32_t e = 0; e < kExperts; ++e) {
+    auto slice = plan->outputs()[0].format;
+    slice.shape.ne[2] = 1;
+    slice.shape.rank = 2;
+    const auto slice_parts = format::PartsOf(slice);
+    ASSERT_TRUE(slice_parts);
+    const auto codes_bytes = slice_parts->Find(PartRole::kCodes)->bytes;
+    const auto scale_bytes = slice_parts->Find(PartRole::kBlockScales)->bytes;
+    const std::array<kernels::reference::PartView, 2> relaid{
+        {{PartRole::kCodes, std::span(published.at({0, PartRole::kCodes}))
+                                .subspan(static_cast<std::size_t>(e * codes_bytes),
+                                         static_cast<std::size_t>(codes_bytes))},
+         {PartRole::kBlockScales, std::span(published.at({0, PartRole::kBlockScales}))
+                                      .subspan(static_cast<std::size_t>(e * scale_bytes),
+                                               static_cast<std::size_t>(scale_bytes))}}};
+    const auto now = Decode(slice, relaid);
+    std::vector<float> was;
+    for (const std::string& name : std::array<std::string, 2>{"gate", "up"}) {
+      auto f = projections[name == "gate" ? 0 : 1].second;
+      f.params.tensor_scale = false;
+      const std::array<kernels::reference::PartView, 2> split{
+          {{PartRole::kCodes,
+            bytes_of(std::format("{}.{}.{}", name, e, static_cast<int>(PartRole::kCodes)))},
+           {PartRole::kBlockScales,
+            bytes_of(std::format("{}.{}.{}", name, e, static_cast<int>(PartRole::kBlockScales)))}}};
+      const auto values = Decode(f, split);
+      was.insert(was.end(), values.begin(), values.end());
+    }
+    ASSERT_EQ(now.size(), was.size());
+    EXPECT_EQ(std::memcmp(now.data(), was.data(), now.size() * sizeof(float)), 0);
+  }
+}
+
 // A row table gathered from split row blocks, row-interleaved: each row's
 // codes then its scales, decoding to the blocks' values in order.
 TEST(ImportExpertRelayoutTest, NonAtomExpertRowsKeepPackedBytesAndSeparateTheirScalars) {

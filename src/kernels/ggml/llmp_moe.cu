@@ -430,17 +430,22 @@ __global__ void SplitScalesToAtoms(const std::uint32_t* __restrict__ split,
 
 __device__ __forceinline__ float Silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float Sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float GeluTanh(float x) {
+  constexpr float kAlpha = 0.79788456080286535588f;
+  constexpr float kBeta = 0.044715f;
+  return 0.5f * x * (1.0f + tanhf(kAlpha * x * (1.0f + (kBeta * x * x))));
+}
 
-// One sorted row a block: silu(gate · g · s_gate[e]) · (up · g · s_up[e]),
-// then quantized as its row. With slot weights (input-scaled routing), g
-// is times the row's slot's weight: its input's quantization is the
-// token's (scale-invariant per row), so this is the product of w · x up to
-// rounding.
+// One sorted row a block: silu/gelu_tanh(gate · g · s_gate[e]) · (up · g ·
+// s_up[e]), then quantized as its row. With slot weights (input-scaled
+// routing), g is times the row's slot's weight: its input's quantization is
+// the token's (scale-invariant per row), so this is the product of w · x up
+// to rounding.
 __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g_in,
                                 const float* __restrict__ gate_scale,
                                 const float* __restrict__ up_scale,
                                 const float* __restrict__ slot_weights, float gate_cap,
-                                float up_cap, Route r, Quantized out) {
+                                float up_cap, int glu_kind, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
   extern __shared__ float act[];
   __shared__ float warp_amax[32];
@@ -466,7 +471,13 @@ __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float
   const float gs = gate_scale[e];
   const float us = up_scale[e];
   const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
-  if (gate_cap > 0.0f) {
+  if (glu_kind == static_cast<int>(MoeGluKind::kGeGluTanh)) {
+    for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
+      const float gate = (__bfloat162float(dr[i]) * g) * gs;
+      const float up = (__bfloat162float(dr[f + i]) * g) * us;
+      act[i] = GeluTanh(gate) * up;
+    }
+  } else if (gate_cap > 0.0f) {
     const float inv_gc = 1.0f / gate_cap;
     const float inv_uc = 1.0f / up_cap;
     for (int i = static_cast<int>(threadIdx.x); i < f; i += blockDim.x) {
@@ -570,10 +581,11 @@ struct GemvArgs {
   const float* slot_weights;
   float gate_cap;
   float up_cap;
+  int glu_kind;
   float* y;
 };
 
-// The SwiGLU form's output of a gate and up sum of slot `slot`.
+// The GLU form's output of a gate and up sum of slot `slot`.
 __device__ __forceinline__ float GemvSwiglu(const GemvArgs& a, int slot, int e, float gate,
                                             float up) {
   if (a.slot_weights != nullptr) {
@@ -583,6 +595,9 @@ __device__ __forceinline__ float GemvSwiglu(const GemvArgs& a, int slot, int e, 
   }
   const float g = gate * a.gate_scale[e];
   const float u = up * a.up_scale[e];
+  if (a.glu_kind == static_cast<int>(MoeGluKind::kGeGluTanh)) {
+    return GeluTanh(g) * u;
+  }
   if (a.gate_cap > 0.0f) {
     return (a.gate_cap * tanhf(g / a.gate_cap) * Sigmoid(g)) * (a.up_cap * tanhf(u / a.up_cap));
   }
@@ -1204,7 +1219,7 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
         static_cast<const float*>(node->src[3]->data),
         static_cast<const float*>(node->src[4]->data),
         node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr,
-        LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), r, out);
+        LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), LlmpOpInt(node, 6), r, out);
   });
 }
 
@@ -1267,6 +1282,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
                                          : nullptr,
                      .gate_cap = glu ? LlmpOpFloat(node, 4) : 0.0f,
                      .up_cap = glu ? LlmpOpFloat(node, 5) : 0.0f,
+                     .glu_kind = glu ? LlmpOpInt(node, 6) : 0,
                      .y = static_cast<float*>(node->data)};
     const int outputs = glu ? kGemvOutputs<true> : kGemvOutputs<false>;
     const std::int64_t per_block = 8LL * outputs;

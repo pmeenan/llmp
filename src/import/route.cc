@@ -127,17 +127,25 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Broadcast(std::uint64_t count
   return out;
 }
 std::expected<PartRoutePlan, Error> PartRoutePlan::ScaleAtoms(std::uint64_t rows,
-                                                              std::uint64_t blocks) {
+                                                              std::uint64_t blocks,
+                                                              std::uint64_t row_offset,
+                                                              std::uint64_t total_rows) {
+  if (total_rows == 0) total_rows = rows;
   // The workspace holds two bands of 128 rows; any whole-atom width fits
   // once that size is representable (the writer sizes and funds it).
-  if (rows == 0 || rows % format::kScaleAtomRows != 0 || blocks == 0 ||
-      blocks % format::kScaleAtomBlocks != 0 ||
+  if (rows == 0 || rows % 32 != 0 || row_offset % 32 != 0 || total_rows == 0 ||
+      total_rows % format::kScaleAtomRows != 0 || row_offset > total_rows ||
+      rows > total_rows - row_offset || blocks == 0 || blocks % format::kScaleAtomBlocks != 0 ||
       blocks > std::numeric_limits<std::uint64_t>::max() / (2 * format::kScaleAtomRows) ||
-      rows > std::numeric_limits<std::uint64_t>::max() / blocks)
+      total_rows > std::numeric_limits<std::uint64_t>::max() / blocks)
     return Bad("scale atoms need whole 128-row atoms of a multiple of 4 scales a row");
   PartRoutePlan out;
   out.input_bytes_ = out.output_bytes_ = rows * blocks;
   out.atom_blocks_ = blocks;
+  if (row_offset != 0 || total_rows != rows) {
+    out.lane_ = row_offset;
+    out.row_bytes_ = total_rows;
+  }
   return out;
 }
 std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteScaleAtoms(
@@ -1255,6 +1263,61 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         if (auto ok = emit(acknowledged_, atoms); !ok) return ok;
         acknowledged_ += band;
       }
+    }
+    guard.Complete();
+    return {};
+  }
+  if (atom_blocks_ != 0 && row_bytes_ != 0) {
+    // Stacked slice of a whole-atom scale matrix: complete 128-row bands
+    // emit whole; partial 32-row-aligned bands emit disjoint sub-band runs
+    // into their band's atoms.
+    const std::uint64_t band = format::kScaleAtomRows * atom_blocks_;
+    const std::uint64_t total_in_rows = input_bytes_ / atom_blocks_;
+    const std::uint64_t row_offset = lane_;
+    auto rows = workspace_.first(static_cast<std::size_t>(band));
+    auto atoms = workspace_.subspan(static_cast<std::size_t>(band));
+    while (!input.empty()) {
+      const std::uint64_t cur_row = row_offset + (received_ / atom_blocks_);
+      const std::uint64_t band_idx = cur_row / format::kScaleAtomRows;
+      const std::uint64_t band_start = band_idx * format::kScaleAtomRows;
+      const std::uint64_t band_end = band_start + format::kScaleAtomRows;
+      const std::uint64_t r0 = std::max(row_offset, band_start);
+      const std::uint64_t r1 = std::min(row_offset + total_in_rows, band_end);
+      const std::uint64_t need = (r1 - r0) * atom_blocks_;
+      const std::uint64_t have = received_ - ((r0 - row_offset) * atom_blocks_);
+      const auto count =
+          static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), need - have));
+      std::memcpy(rows.data() + have, input.data(), count);
+      received_ += count;
+      input = input.subspan(count);
+      if (have + count < need) continue;
+      if (r0 == band_start && r1 == band_end) {
+        for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r)
+          for (std::uint64_t b = 0; b < atom_blocks_; ++b)
+            atoms[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, atom_blocks_))] =
+                rows[static_cast<std::size_t>((r * atom_blocks_) + b)];
+        if (auto ok = emit(band_idx * band, atoms); !ok) return ok;
+      } else {
+        for (std::uint64_t r = r0; r < r1; ++r)
+          for (std::uint64_t b = 0; b < atom_blocks_; ++b)
+            atoms[static_cast<std::size_t>(
+                format::ScaleAtomOffset(r - band_start, b, atom_blocks_))] =
+                rows[static_cast<std::size_t>(((r - r0) * atom_blocks_) + b)];
+        const std::uint64_t sub0 = (r0 - band_start) / 32;
+        const std::uint64_t run_bytes = ((r1 - r0) / 32) * 4;
+        const std::uint64_t num_atoms = atom_blocks_ / format::kScaleAtomBlocks;
+        for (std::uint64_t a = 0; a < num_atoms; ++a) {
+          for (std::uint64_t lane = 0; lane < 32; ++lane) {
+            const std::uint64_t off = (a * 512) + (lane * 16) + (sub0 * 4);
+            if (auto ok = emit((band_idx * band) + off,
+                               atoms.subspan(static_cast<std::size_t>(off),
+                                             static_cast<std::size_t>(run_bytes)));
+                !ok)
+              return ok;
+          }
+        }
+      }
+      acknowledged_ += need;
     }
     guard.Complete();
     return {};

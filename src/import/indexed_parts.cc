@@ -497,6 +497,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         const std::uint64_t matrix_rows = t.format.shape.rank == 3
                                               ? t.format.shape.ne[1] * t.format.shape.ne[2]
                                               : t.format.shape.ne[1];
+        const bool stacked_atoms = relaid && atoms && out.format.stacked == 2 &&
+                                   matrix_rows % format::kScaleAtomRows != 0;
         const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
         // A transposed or de-interleaved plane stack's block scales written
         // in scale atoms where the table is relaid into them (its codes keep
@@ -539,6 +541,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
           if (out.permutation) return PartRoutePlan::Permute(*out.permutation, assembly.part);
           if (out.fold)
             return PartRoutePlan::Fold(*out.fold, t.extent.bytes / elem_size, t.format.encoding);
+          if (stacked_atoms)
+            return PartRoutePlan::ScaleAtoms(matrix_rows, cols, (ordinal % 2) * matrix_rows,
+                                             2 * matrix_rows);
           if (atoms) return PartRoutePlan::ScaleAtoms(matrix_rows, cols);
           if (out.trim_zero_tail) {
             return PartRoutePlan::TrimZeroTail(t.extent.bytes, out.format.shape.ne[0] * elem_size);
@@ -570,8 +575,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                  .extent = t.extent,
                                  .destination = destination,
                                  .route = *route});
-        // An interleaved pair's codes and scales share their rows' span.
-        if (!interleaved || ordinal % 2 == 1) destination += span;
+        // An interleaved pair's codes and scales, or a stacked gate/up's
+        // half-atom scale bands, share one destination span.
+        if ((!interleaved && !stacked_atoms) || ordinal % 2 == 1) destination += span;
         if (kvb) {
           auto& first = kv_first[si];
           auto mine = *out.kv_split;

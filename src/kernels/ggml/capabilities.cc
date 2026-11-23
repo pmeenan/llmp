@@ -3906,7 +3906,8 @@ bool AcceptsMoeRouter(const ex::CapabilityQuery& q) {
 bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
   if (!Built(q) || q.arch != kCutlassArch || !p ||
-      (p->glu.kind != ir::GluKind::kSwiGlu && p->glu.kind != ir::GluKind::kSwiGluSoftcap) ||
+      (p->glu.kind != ir::GluKind::kSwiGlu && p->glu.kind != ir::GluKind::kSwiGluSoftcap &&
+       p->glu.kind != ir::GluKind::kGeGluTanh) ||
       p->glu.swapped || !Has(q, 7) || !Has(q, 8) || !Has(q, 9))
     return false;
   if (p->glu.kind == ir::GluKind::kSwiGluSoftcap &&
@@ -3914,7 +3915,7 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
        !std::isfinite(p->glu.up_limit) || !(p->glu.up_limit > 0.0F)))
     return false;
   if (!Has(q, 5) && Has(q, 6)) return false;
-  if (!p->scale_input && Has(q, 6)) return true;
+  if (p->glu.kind == ir::GluKind::kSwiGlu && !p->scale_input && Has(q, 6)) return true;
   // Per linear: both expert tables' checkpoint declared them W4A4 (their
   // formats' fp4_inputs), and the stage's policy names it.
   const auto* gate_up = Operand(q, 0);

@@ -973,7 +973,8 @@ ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
 
 ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                             ggml_tensor* route, ggml_tensor* gate_scale, ggml_tensor* up_scale,
-                            ggml_tensor* slot_weights, float gate_cap, float up_cap) {
+                            ggml_tensor* slot_weights, float gate_cap, float up_cap,
+                            MoeGluKind glu_kind) {
   const RouteExtents r = ExtentsOf(route);
   const std::int64_t f = d->ne[0] / 2;
   ggml_tensor* node = WithInts(
@@ -984,6 +985,9 @@ ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* 
               &gate_cap, sizeof(gate_cap));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (5 * sizeof(float)), &up_cap,
               sizeof(up_cap));
+  const auto kind = static_cast<std::int32_t>(glu_kind);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (6 * sizeof(std::int32_t)),
+              &kind, sizeof(kind));
   return node;
 }
 
@@ -1051,7 +1055,7 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
                            ggml_tensor* ids, std::int64_t f, ggml_tensor* gate_scale,
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
                            std::uint64_t scales_offset, ggml_tensor* slot_weights, float gate_cap,
-                           float up_cap) {
+                           float up_cap, MoeGluKind glu_kind) {
   ggml_tensor* node = WithInts(
       CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
                     {weights, x, ids, gate_scale, up_scale, slot_weights}, kTagMoeGemv.data()),
@@ -1061,6 +1065,9 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
               &gate_cap, sizeof(gate_cap));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (5 * sizeof(float)), &up_cap,
               sizeof(up_cap));
+  const auto kind = static_cast<std::int32_t>(glu_kind);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + (6 * sizeof(std::int32_t)),
+              &kind, sizeof(kind));
   return node;
 }
 
@@ -2358,10 +2365,15 @@ std::expected<void, KernelFailure> CheckMoeGluQuantize(const ggml_tensor* node) 
   constexpr std::int64_t kMostF = ((48 * 1024) - (32 * 4)) / 4 / 64 * 64;
   const float gate_cap = LlmpOpFloat(node, 4);
   const float up_cap = LlmpOpFloat(node, 5);
+  const std::int32_t glu_kind = LlmpOpInt(node, 6);
+  const bool valid_glu = glu_kind == static_cast<std::int32_t>(MoeGluKind::kSwiGlu) ||
+                         (glu_kind == static_cast<std::int32_t>(MoeGluKind::kGeGluTanh) &&
+                          gate_cap == 0.0f && up_cap == 0.0f);
   const bool valid_caps = (gate_cap == 0.0f && up_cap == 0.0f) ||
                           (std::isfinite(gate_cap) && gate_cap > 0.0f && std::isfinite(up_cap) &&
                            up_cap > 0.0f);
-  if (!valid_caps || !SaneExtents(r) || !IsRoute(node->src[2], r) || f <= 0 || f % 64 != 0 ||
+  if (!valid_glu || !valid_caps || !SaneExtents(r) || !IsRoute(node->src[2], r) || f <= 0 ||
+      f % 64 != 0 ||
       f > kMostF || d->type != GGML_TYPE_BF16 || !Shaped(d, 2 * f, r.slots(), 1) ||
       !Aligned(d, 16) || LlmpOpOf(a) != LlmpOp::kMoeQuantize ||
       !IsQuantized(a, node->src[2], r, LlmpOpInt(a, 3)) || !Vector(node->src[3], r.experts) ||
@@ -2554,10 +2566,14 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
   const ggml_tensor* up_scale = node->src[4];
   const float gate_cap = LlmpOpFloat(node, 4);
   const float up_cap = LlmpOpFloat(node, 5);
+  const std::int32_t glu_kind = LlmpOpInt(node, 6);
+  const bool valid_glu = glu_kind == static_cast<std::int32_t>(MoeGluKind::kSwiGlu) ||
+                         (glu_kind == static_cast<std::int32_t>(MoeGluKind::kGeGluTanh) &&
+                          gate_cap == 0.0f && up_cap == 0.0f);
   const bool valid_caps = (gate_cap == 0.0f && up_cap == 0.0f) ||
                           (std::isfinite(gate_cap) && gate_cap > 0.0f && std::isfinite(up_cap) &&
                            up_cap > 0.0f);
-  if (!valid_caps || row0 != 0 || rows != 2 * n || !Vector(gate_scale, w->ne[1]) ||
+  if (!valid_glu || !valid_caps || row0 != 0 || rows != 2 * n || !Vector(gate_scale, w->ne[1]) ||
       !Vector(up_scale, w->ne[1]) || !Aligned(gate_scale, sizeof(float)) ||
       !Aligned(up_scale, sizeof(float))) {
     return Rejected("the SwiGLU form: gate rows then as many up rows, F32 scales [experts]");

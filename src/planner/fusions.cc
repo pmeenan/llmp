@@ -3063,11 +3063,18 @@ std::optional<Gathered> GatheredAt(const MatchContext& c, TensorId t, TensorId i
   }
   const NodeId rp = Made(c, c.node(gr).src[0]);
   const NodeId rs = Is(c, rp, Op::kRepeat) ? Made(c, c.node(rp).src[0]) : NodeId{};
-  if (!Is(c, rs, Op::kReshape) || !Weight(c, c.node(rs).src[0]) ||
-      Only(c, c.node(gr).src[0]) != gr || Only(c, c.node(rp).src[0]) != rp) {
+  if (!Is(c, rs, Op::kReshape) || Only(c, c.node(gr).src[0]) != gr ||
+      Only(c, c.node(rp).src[0]) != rp) {
     return std::nullopt;
   }
-  return Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = c.node(rs).src[0]};
+  const TensorId scale = c.node(rs).src[0];
+  const ir::TensorDesc& sd = c.tensor(scale);
+  if (!Weight(c, scale) &&
+      !(sd.format.encoding == Encoding::kF32 && sd.format.layout == format::Layout::kDense &&
+        sd.ne(1) == 1 && sd.ne(2) == 1 && sd.ne(3) == 1)) {
+    return std::nullopt;
+  }
+  return Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = scale};
 }
 
 // The shared expert's gated sum after the experts' reduce: sigmoid(logit),

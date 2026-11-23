@@ -101,7 +101,9 @@ class PartRouteExecution {
   format::Encoding source_encoding_ = format::Encoding::kBF16;
   float divisor_ = 1.0F;           // ScalarFold::kDivide's (in the padding before the next word)
   std::uint64_t atom_blocks_ = 0;  // a scale-atom route's scales a row
-  // A strided route's row bytes, output row stride and offset in a row.
+  // A strided route's row bytes, output row stride and offset in a row;
+  // for a stacked scale-atom slice (atom_blocks_ != 0 && row_bytes_ != 0),
+  // row_bytes_ holds total_rows and lane_ holds row_offset (stride_ stays 0).
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
   std::optional<KvbSplitGeometry> kvb_;
   std::unique_ptr<CsfExecution> csf_;
@@ -150,11 +152,14 @@ class PartRoutePlan {
                                                            format::Encoding source_encoding);
   // A matrix's row-major one-byte block scales (`rows` rows of `blocks`)
   // into the scale atoms of format::Layout::kScaleAtoms, losslessly and at
-  // the same size: rows whole atoms (a multiple of 128) and blocks a
-  // multiple of 4 (a 128-row band of 128 * blocks bytes is the unit). A
-  // band's atoms occupy the band's own byte range, so the route buffers
-  // one band in its workspace and emits it whole.
-  static std::expected<PartRoutePlan, Error> ScaleAtoms(std::uint64_t rows, std::uint64_t blocks);
+  // the same size: `total_rows` (default `rows`) whole atoms (a multiple of
+  // 128), `rows` and `row_offset` multiples of 32, and `blocks` a multiple
+  // of 4. Complete 128-row bands emit whole; partial bands (e.g. a stacked
+  // gate/up whose halves split a 128-row band) emit disjoint sub-band runs
+  // within the shared `total_rows * blocks` span.
+  static std::expected<PartRoutePlan, Error> ScaleAtoms(std::uint64_t rows, std::uint64_t blocks,
+                                                        std::uint64_t row_offset = 0,
+                                                        std::uint64_t total_rows = 0);
   // Permute split MXFP8 scales, then emit scale atoms. The scale plane is
   // buffered (codes never are), plus one output band; all workspace is
   // explicit, checked and funded by the publication plan.
@@ -190,6 +195,7 @@ class PartRoutePlan {
   // route's rows · stride; otherwise the same).
   std::uint64_t output_bytes() const { return output_bytes_; }
   std::uint64_t span() const {
+    if (atom_blocks_ != 0 && row_bytes_ != 0) return row_bytes_ * atom_blocks_;
     return stride_ != 0 ? input_bytes_ / row_bytes_ * stride_ : output_bytes_;
   }
   std::uint64_t lane() const { return lane_; }

@@ -6670,6 +6670,51 @@ TEST(PlannerPatternCoverageTest, MoeExpertsTakeInputScaledRoutingAndAnUngatedSha
   }
 }
 
+// moe_experts accepts a computed 1D F32 per-expert down scale (e.g. expert
+// scale times NVFP4 tensor scale) and kGeGluTanh without a shared expert.
+TEST(PlannerPatternCoverageTest, MoeExpertsTakeComputedDownScaleAndGeGlu) {
+  const auto registry = Registry({Fake("test.moe", Any(ir::Fused(FusedKind::kMoeExperts)))});
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto x = b.Input(F32({8, 3}));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+  const auto weights = b.Input(F32({2, 3}));
+  const auto sg = b.Weight(F32({4}), W(0));
+  const auto su = b.Weight(F32({4}), W(1));
+  const auto sd = b.Mul(b.Weight(F32({4}), W(2)), b.Weight(F32({4}), W(6)));
+  const auto gathered = [&](TensorId scales) {
+    return b.GetRows(b.Repeat(b.Reshape(scales, ir::ShapeOf({1, 4, 1})), ir::ShapeOf({1, 4, 3})),
+                     ids);
+  };
+  const auto input = b.Reshape(x, ir::ShapeOf({8, 1, 3}));
+  const auto pair = b.MatMulId(b.Weight(F32({8, 10, 4}), W(3)), input, ids);
+  const auto strides = b.tensor(pair).nb;
+  const auto gate = b.Mul(b.View(pair, ir::ShapeOf({5, 2, 3}), strides, 0), gathered(sg));
+  const auto up = b.Mul(b.View(pair, ir::ShapeOf({5, 2, 3}), strides, 20), gathered(su));
+  const auto down = b.MatMulId(b.Weight(F32({5, 8, 4}), W(5)),
+                               b.Glu(gate, up, {.kind = ir::GluKind::kGeGluTanh}), ids);
+  const auto reduce = b.ExpertReduce(down, weights, ids, gathered(sd));
+  b.Output(b.Add(reduce, x));
+  auto graph = Finish(b);
+  CheckRegisteredRewrite("moe_experts", graph, registry, true);
+  CheckMatcherRewrites("moe_experts", graph, registry);
+  const std::array changes{NumericalChange::kNvfp4ExpertIntermediates};
+  Policy policy = FixtureNumericalPolicy(graph, {}, changes);
+  policy.enabled.emplace_back("moe_experts");
+  const SelectionView view(registry, kDevice, policy, false, false);
+  const auto rewritten =
+      ApplyPatternTable(std::span(FindPattern("moe_experts"), 1), graph, view, nullptr);
+  ASSERT_TRUE(rewritten) << rewritten.error().detail;
+  const auto fused = std::ranges::find(rewritten->graph.nodes(),
+                                       ir::Fused(FusedKind::kMoeExperts), &ir::Node::key);
+  ASSERT_NE(fused, rewritten->graph.nodes().end());
+  const auto params = fused->Params<ir::MoeExpertsParams>();
+  EXPECT_EQ(params.glu.kind, ir::GluKind::kGeGluTanh);
+  EXPECT_FALSE(params.scale_input);
+  EXPECT_FALSE(fused->source(5).valid());
+  EXPECT_FALSE(fused->source(6).valid());
+}
+
 // routed_experts takes components/moe.cc EmitExperts' gated, separate form
 // whose only scale is the reduce's (with or without that scale, and with or
 // without expert biases and 128-padded trellis pad/slice pairs), and nothing

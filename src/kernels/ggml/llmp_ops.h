@@ -761,6 +761,8 @@ inline constexpr std::string_view kRmsNormMulF16Name = "llmp.rms_norm_mul_f16";
 // pair ggml.rms_norm_mul.fused (+ optional preceding ggml.add) with llmp.bf16
 // in one launch, bit-identical to the separate recipes; the .elide variants
 // skip writing the dead F32 mul output when llmp.bf16 is its sole reader.
+// G4-NV-26B-SPEED: llmp.rms_norm_scale_mul_bf16 fuses ggml.rms_norm + ggml.scale +
+// ggml.mul + llmp.bf16 when all F32 intermediates are dead.
 bool RmsNormMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* bf16);
 std::expected<void, KernelFailure> CheckRmsNormMulBf16(const ggml_tensor* norm,
                                                        const ggml_tensor* mul,
@@ -789,6 +791,17 @@ std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const
 std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_tensor* sig,
                                                  ggml_tensor* mul);
 inline constexpr std::string_view kSigmoidMulName = "llmp.sigmoid_mul";
+
+bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
+                              const ggml_tensor* mul, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckRmsNormScaleMulBf16(const ggml_tensor* norm,
+                                                            const ggml_tensor* scale,
+                                                            const ggml_tensor* mul,
+                                                            const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunRmsNormScaleMulBf16(LaunchContext& launch, ggml_tensor* norm,
+                                                          ggml_tensor* scale, ggml_tensor* mul,
+                                                          ggml_tensor* bf16);
+inline constexpr std::string_view kRmsNormScaleMulBf16Name = "llmp.rms_norm_scale_mul_bf16";
 
 ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);
@@ -843,6 +856,10 @@ ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* rou
 ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
                      ggml_tensor* weights, std::int64_t n, std::uint64_t codes_offset,
                      std::uint64_t scales_offset);
+// GLU formula for llmp.moe.glu_quantize and llmp.moe.gemv (SwiGLU /
+// softcapped SwiGLU when gate_cap > 0, or GELU-tanh GLU).
+enum class MoeGluKind : std::int32_t { kSwiGlu = 0, kGeGluTanh = 1 };
+
 // `slot_weights` F32 [1, used, t] (or null): each slot's gate and up
 // products times its weight first (input-scaled routing: the activation
 // quantizations are scale-invariant per row, so W · (w x) is w · (W x) up to
@@ -850,7 +867,7 @@ ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
 ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                             ggml_tensor* route, ggml_tensor* gate_scale, ggml_tensor* up_scale,
                             ggml_tensor* slot_weights = nullptr, float gate_cap = 0.0f,
-                            float up_cap = 0.0f);
+                            float up_cap = 0.0f, MoeGluKind glu_kind = MoeGluKind::kSwiGlu);
 // `weights`, `shared` or `shared_gate` null: as MoeCombine's.
 ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                               ggml_tensor* route, ggml_tensor* down_scale, ggml_tensor* weights,
@@ -858,16 +875,17 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
                      std::uint64_t codes_offset, std::uint64_t scales_offset);
-// llmp.moe.gemv's SwiGLU form over a block of 2 · f rows (gate rows,
+// llmp.moe.gemv's GLU form over a block of 2 · f rows (gate rows,
 // then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]) (or
-// softcapped SwiGLU when gate_cap > 0), F32 [f, used, t]. With
-// `slot_weights` F32 [1, used, t], gate and up are each times the slot's
-// weight first (as MoeGluQuantize's).
+// softcapped SwiGLU when gate_cap > 0, or GELU-tanh GLU when kGeGluTanh),
+// F32 [f, used, t]. With `slot_weights` F32 [1, used, t], gate and up are
+// each times the slot's weight first (as MoeGluQuantize's).
 ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
                            ggml_tensor* ids, std::int64_t f, ggml_tensor* gate_scale,
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
                            std::uint64_t scales_offset, ggml_tensor* slot_weights = nullptr,
-                           float gate_cap = 0.0f, float up_cap = 0.0f);
+                           float gate_cap = 0.0f, float up_cap = 0.0f,
+                           MoeGluKind glu_kind = MoeGluKind::kSwiGlu);
 // Whether a llmp.moe.gemv node is the SwiGLU form.
 bool IsMoeGemvSwiglu(const ggml_tensor* node);
 // The most tokens a graph's own llmp.moe.gemv takes (past them, the

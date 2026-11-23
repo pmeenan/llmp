@@ -587,9 +587,9 @@ class GgmlLowerQwen38 : public testing::TestWithParam<fx::Form> {};
 std::string_view FrozenPlacements(fx::Form form) {
   switch (form) {
     case fx::Form::kCutlass:
-      return "31a42f36fe95a4d00a357cfd4eb610d0bf93747e4dbb4bded8eb85683170ecd3";
+      return "101277f5b0827800905303e82eb4b76b7bbe78e5157bd3cd72aa85cf74de3da3";
     case fx::Form::kGgmlExperts:
-      return "bf769df65d1940fdeb673e6b41d3dcb026b9c4810f259268b98d4800cae5bf26";
+      return "7c6a2be225e9502430e6fcacd576876500bb82c678c60c9a0ba5f564e0b045aa";
     case fx::Form::kGguf:
       return "60724674ae54fcb7823b189e6009a03478e29361fcb1a836a3fe98a20e1dd559";
   }
@@ -1452,13 +1452,21 @@ TEST(GgmlLowerQwen38Test, MoeExpertsTakeTheNewFormsOnlyWhereDeclared) {
     EXPECT_FALSE(query(scale_input, has_shared, gate_logit, true, true, false));
     EXPECT_FALSE(query(scale_input, has_shared, gate_logit, false, false, false));
   }
-  // Shared-less softcapped SwiGLU also obeys declared_fp4_inputs + fp4_inputs.
+  // Shared-less softcapped SwiGLU and GELU-tanh GLU also obey declared_fp4_inputs + fp4_inputs.
   const ir::GluParams softcap{
       .kind = ir::GluKind::kSwiGluSoftcap, .limit = 7.0F, .up_limit = 7.0F};
   EXPECT_TRUE(query(false, false, false, true, true, true, softcap));
   EXPECT_FALSE(query(false, false, false, false, true, true, softcap));
   EXPECT_FALSE(query(false, false, false, true, false, true, softcap));
   EXPECT_FALSE(query(false, false, false, true, true, false, softcap));
+  const ir::GluParams geglu{.kind = ir::GluKind::kGeGluTanh};
+  EXPECT_TRUE(query(false, false, false, true, true, true, geglu));
+  EXPECT_FALSE(query(false, false, false, false, true, true, geglu));
+  EXPECT_FALSE(query(false, false, false, true, false, true, geglu));
+  EXPECT_FALSE(query(false, false, false, true, true, false, geglu));
+  // Even with a gated shared expert, kGeGluTanh requires declared_fp4_inputs.
+  EXPECT_FALSE(query(false, true, true, false, false, false, geglu));
+  EXPECT_TRUE(query(false, true, true, true, true, true, geglu));
 }
 
 TEST(GgmlLowerQwen38Test, ConvertCapabilityChecksScalarStridesAndSignedAddressBounds) {
@@ -4371,4 +4379,55 @@ TEST(GgmlLowerQwen38Test, Mxfp8ExpertsRequireMxfp8F32AndDeclaredFp8InputsAndExac
       build_mxfp8_matmul_id(ir::ProductArithmetic::kMxfp8F32);
   const std::uint64_t out_bytes = kN * kUsed * kTokens * sizeof(float);
   EXPECT_GT(kg::WrittenBytes(cutlass_graph, cutlass_out), out_bytes);
+}
+
+TEST(GgmlLowerQwen38Test, Bf16LoweringFusionsRespectKeepAndViews) {
+  using llmp::format::Encoding;
+  const ex::Registry registry = PlanningRegistry();
+  const kn::Addresses addresses{};
+
+  for (const int mode : {0, 1, 2, 3}) {
+    SCOPED_TRACE(mode);
+    ir::Builder b;
+    b.SetOwner(0);
+    const ir::TensorId x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 16})));
+    const ir::TensorId w = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128})));
+    const ir::TensorId normed = b.Mul(b.RmsNorm(x, 1e-6F), w);
+    const ir::TensorId bf16 = b.Convert(normed, Encoding::kBF16);
+    b.Output(bf16);
+    if (mode == 1) {
+      b.Keep(normed);
+    } else if (mode == 2) {
+      b.Keep(b.Reshape(normed, ir::ShapeOf({64, 32})));
+    } else if (mode == 3) {
+      const ir::TensorId view = b.Reshape(normed, ir::ShapeOf({64, 32}));
+      b.Output(b.Scale(view, 2.0F));
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+    const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+    std::size_t elide_bf16 = 0;
+    std::size_t write_bf16 = 0;
+    std::size_t separate_bf16 = 0;
+    for (const auto& step : lowered->plan.steps) {
+      const std::string_view name = step.implementation;
+      if (name == kg::kRmsNormMulBf16ElideName) ++elide_bf16;
+      if (name == kg::kRmsNormMulBf16Name) ++write_bf16;
+      if (name == kg::kBf16Name) ++separate_bf16;
+    }
+    if (mode == 0) {
+      EXPECT_EQ(elide_bf16, 1U);
+      EXPECT_EQ(write_bf16, 0U);
+      EXPECT_EQ(separate_bf16, 0U);
+    } else {
+      EXPECT_EQ(elide_bf16, 0U);
+      EXPECT_EQ(write_bf16, 1U);
+      EXPECT_EQ(separate_bf16, 0U);
+    }
+  }
 }

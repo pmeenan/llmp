@@ -225,6 +225,22 @@ bool RelaysOutAs(const format::TensorFormat& t, ExpertProjection projection) {
           (t.encoding == Encoding::kNvfp4 && t.shape.ne[1] % (2 * format::kScaleAtomRows) == 0));
 }
 
+// Whether a gate/up half can relay out once stacked with its partner: its
+// rows are a multiple of 64 (so 2 * rows is whole 128-row scale atoms and
+// each half splits any shared band on a 32-row sub-band boundary).
+bool RelaysOutStackedHalf(const format::TensorFormat& t) {
+  if (t.layout != Layout::kSplit || t.shape.rank != 3 || t.stacked != 1 ||
+      !std::ranges::contains(kEncodings, t.encoding)) {
+    return false;
+  }
+  const auto block = format::Info(t.encoding).block_elements;
+  if (block == 0 || t.shape.ne[0] % block != 0) return false;
+  const auto blocks = t.shape.ne[0] / block;
+  return t.shape.ne[1] != 0 && t.shape.ne[1] % 64 == 0 &&
+         (2 * t.shape.ne[1]) % format::kScaleAtomRows == 0 &&
+         blocks % format::kScaleAtomBlocks == 0;
+}
+
 }  // namespace
 
 std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
@@ -238,7 +254,10 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     // A table of another encoding or layout is kept as it is assembled (an
     // MLX drafter's pre-stacked affine experts); only one relaid out must be
     // gathered expert by expert.
-    if (!RelaysOutAs(a.format, t.projection)) continue;
+    const bool may_stack_half =
+        (t.projection == ExpertProjection::kGate || t.projection == ExpertProjection::kUp) &&
+        RelaysOutStackedHalf(a.format);
+    if (!RelaysOutAs(a.format, t.projection) && !may_stack_half) continue;
     const bool gathered = std::ranges::all_of(a.parts, [&](const PartAssembly& p) {
       return p.kind == PartAssemblyKind::kMatrices && p.sources.size() == a.format.shape.ne[2];
     });
@@ -263,7 +282,8 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   std::vector<std::optional<std::uint32_t>> partner(outputs.size());
   std::vector<bool> absorbed(outputs.size(), false);
   for (const ExpertTable& g : tables) {
-    if (g.projection != ExpertProjection::kGate || !RelaysOut(outputs[g.output].format) ||
+    if (g.projection != ExpertProjection::kGate ||
+        (!RelaysOut(outputs[g.output].format) && !RelaysOutStackedHalf(outputs[g.output].format)) ||
         !is_gathered(outputs[g.output]))
       continue;
     for (const ExpertTable& u : tables) {
@@ -299,7 +319,8 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   };
   for (std::size_t i = 0; i < outputs.size(); ++i) {
     const ExpertTable* t = listed[i];
-    if (t == nullptr || !RelaysOutAs(outputs[i].format, t->projection)) {
+    if (t == nullptr ||
+        (!RelaysOutAs(outputs[i].format, t->projection) && !partner[i] && !absorbed[i])) {
       auto& out = outputs[i];
       if (t != nullptr && out.format.encoding == Encoding::kNvfp4 &&
           out.format.layout == Layout::kSplit && out.format.shape.rank == 3 &&

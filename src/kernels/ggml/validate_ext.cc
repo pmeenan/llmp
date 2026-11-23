@@ -2015,4 +2015,46 @@ std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const
   return {};
 }
 
+bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
+                              const ggml_tensor* mul, const ggml_tensor* bf16) {
+  if (norm == nullptr || scale == nullptr || mul == nullptr || bf16 == nullptr ||
+      norm->op != GGML_OP_RMS_NORM || scale->op != GGML_OP_SCALE || mul->op != GGML_OP_MUL ||
+      LlmpOpOf(bf16) != LlmpOp::kBf16 || scale->src[0] != norm ||
+      (mul->src[0] != scale && mul->src[1] != scale) || bf16->src[0] != mul)
+    return false;
+  float factor = 0.0f;
+  float bias = 0.0f;
+  std::memcpy(&factor, scale->op_params, sizeof(float));
+  std::memcpy(&bias, reinterpret_cast<const char*>(scale->op_params) + sizeof(float),
+              sizeof(float));
+  if (!std::isfinite(factor) || bias != 0.0f) return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* weight = mul->src[0] == scale ? mul->src[1] : mul->src[0];
+  return x != nullptr && weight != nullptr && x->type == GGML_TYPE_F32 &&
+         weight->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 &&
+         mul->type == GGML_TYPE_F32 && bf16->type == GGML_TYPE_BF16 && ggml_is_contiguous(bf16) &&
+         ggml_is_contiguous(mul) && ggml_are_same_shape(bf16, mul) &&
+         ggml_are_same_shape(mul, scale) && ggml_are_same_shape(scale, norm) &&
+         x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0 && x->ne[2] == 1 &&
+         x->ne[3] == 1 && x->ne[1] >= 1 && x->ne[1] <= INT32_MAX && x->ne[0] >= 1 &&
+         x->ne[0] <= INT32_MAX - 1024 && weight->ne[0] == x->ne[0] &&
+         ggml_nelements(weight) == weight->ne[0] && weight->nb[0] == sizeof(float);
+}
+
+std::expected<void, KernelFailure> CheckRmsNormScaleMulBf16(const ggml_tensor* norm,
+                                                            const ggml_tensor* scale,
+                                                            const ggml_tensor* mul,
+                                                            const ggml_tensor* bf16) {
+  if (auto checked = CheckRmsNorm(norm); !checked) return checked;
+  if (auto checked = CheckScale(scale); !checked) return checked;
+  if (auto checked = CheckBinary(mul, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBf16(bf16); !checked) return checked;
+  if (!RmsNormScaleMulBf16Pairs(norm, scale, mul, bf16))
+    return Rejected("llmp.rms_norm_scale_mul_bf16 fuses packed 2-D norm, scale, mul, and BF16");
+  const ggml_tensor* weight = mul->src[0] == scale ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(bf16, norm->src[0]) || detail::Overlap(bf16, weight))
+    return Rejected("llmp.rms_norm_scale_mul_bf16's BF16 rows overlap an operand");
+  return {};
+}
+
 }  // namespace llmp::kernels::ggml
