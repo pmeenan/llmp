@@ -468,7 +468,7 @@ constexpr Schedule kSchedules[4][3][10] = {
     {
       {kP1O1, kP2O2, kP4O1, kP4O1, kP4O2, kP4O2, kP4O2, kP4O1, kP4O2, kP4O2},
       {kP1O1, kP2O1, kP4O1, kP4O1, kP4O1, kP4O1, kP4O1, kP4O1, kP4O2, kP4O2},
-      {kP1O1, kP2O1, kP4O1, kP2O1, kP2O1, kP2O1, kP4O1, kP4O1, kP4O2, kP4O2}},
+      {kP1O1, kP2O1, kP4O1, kP4O1, kP2O1, kP2O1, kP4O1, kP4O1, kP4O2, kP4O2}},
     {
       {kP1O1, kP2O1, kP4O1, kP4O1, kP8O2, kP8O2, kP8O2, kP8O2, kP8O2, kP8O2},
       {kP1O1, kP2O1, kP4O1, kP4O2, kP8O2, kP8O2, kP8O2, kP8O4, kP8O2, kP8O4},

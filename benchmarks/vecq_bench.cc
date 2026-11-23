@@ -570,6 +570,222 @@ bool SweepI16(int launches, std::span<const std::pair<int, int>> shapes, int fir
   }
   return true;
 }
+
+// Targeted routed MoE benchmark: compares llmp.vecq (default and best variant),
+// upstream GGML mul_mat_vec_q / mul_mat_vec_q_moe (unfused & fused), and
+// upstream GGML MMQ (Q8_1) on exact approved-model shapes at T=1,2,4,8,12.
+bool SweepMoe(int launches, double overlap, cudaStream_t stream, cudaEvent_t start,
+              cudaEvent_t stop) {
+  struct MoeShape {
+    const char* name;
+    ggml_type type;
+    int k, n, experts, used;
+    bool glu, per_slot, biased;
+  };
+  const MoeShape moe_shapes[] = {
+      {"gpt-oss-120b gate+up MXFP4", GGML_TYPE_MXFP4, 2880, 2880, 128, 4, true, false, true},
+      {"gpt-oss-120b down MXFP4", GGML_TYPE_MXFP4, 2880, 2880, 128, 4, false, true, true},
+      {"llama4-scout gate+up Q4_K", GGML_TYPE_Q4_K, 5120, 8192, 16, 1, true, false, false},
+      {"llama4-scout down Q4_K", GGML_TYPE_Q4_K, 8192, 5120, 16, 1, false, true, false},
+      {"muse-30b gate+up Q4_K", GGML_TYPE_Q4_K, 3072, 768, 128, 8, true, false, false},
+      {"muse-30b down Q4_K", GGML_TYPE_Q4_K, 768, 3072, 128, 8, false, true, false},
+      {"glm47 gate+up MXFP4", GGML_TYPE_MXFP4, 2048, 1536, 64, 4, true, false, false},
+      {"glm47 down MXFP4", GGML_TYPE_MXFP4, 1536, 2048, 64, 4, false, true, false},
+      {"glm47 gate+up Q8_0", GGML_TYPE_Q8_0, 2048, 1536, 64, 4, true, false, false},
+      {"glm47 down Q8_0", GGML_TYPE_Q8_0, 1536, 2048, 64, 4, false, true, false},
+  };
+  std::mt19937 rng(19);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::uniform_int_distribution<int> byte(0, 255);
+  std::uniform_real_distribution<double> coin(0.0, 1.0);
+  const auto timed = [&](auto&& launch) -> double {
+    if (!launch(0) || !Ok(cudaStreamSynchronize(stream), "warm-up")) return -1.0;
+    if (!Ok(cudaEventRecord(start, stream), "record")) return -1.0;
+    for (int l = 0; l < launches; ++l) (void)launch(l);
+    float ms = 0;
+    if (!Ok(cudaEventRecord(stop, stream), "record") || !Ok(cudaEventSynchronize(stop), "sync") ||
+        !Ok(cudaEventElapsedTime(&ms, start, stop), "elapsed")) {
+      return -1.0;
+    }
+    return 1000.0 * ms / launches;
+  };
+  for (const MoeShape& s : moe_shapes) {
+    const std::int64_t row = RowBytes(s.type, s.k);
+    const std::int64_t matrix = row * s.n;
+    const std::size_t w_bytes = U(matrix) * U(s.experts);
+    const int max_t = 12;
+    const int k_padded = (s.k + 511) / 512 * 512;
+    const int y_row = k_padded / 32;
+    const int max_rows = (s.per_slot ? s.used : 1) * max_t;
+    void *w = nullptr, *g = nullptr, *y = nullptr;
+    float *x_f32 = nullptr, *dst = nullptr, *wb = nullptr, *gb = nullptr;
+    std::int32_t* ids = nullptr;
+    if (!Ok(cudaMalloc(&w, w_bytes), "w") || (s.glu && !Ok(cudaMalloc(&g, w_bytes), "g")) ||
+        !Ok(cudaMalloc(&y, U(y_row) * U(kQ8Block) * U(max_rows)), "y") ||
+        !Ok(cudaMalloc(reinterpret_cast<void**>(&x_f32), sizeof(float) * U(s.k) * U(max_rows)),
+            "x") ||
+        !Ok(cudaMalloc(reinterpret_cast<void**>(&dst),
+                       sizeof(float) * U(s.n) * U(s.used) * U(max_t)),
+            "dst") ||
+        !Ok(cudaMalloc(reinterpret_cast<void**>(&ids),
+                       sizeof(std::int32_t) * U(s.used) * U(max_t) * U(launches)),
+            "ids") ||
+        (s.biased &&
+         (!Ok(cudaMalloc(reinterpret_cast<void**>(&wb), sizeof(float) * U(s.n) * U(s.experts)),
+              "wb") ||
+          !Ok(cudaMalloc(reinterpret_cast<void**>(&gb), sizeof(float) * U(s.n) * U(s.experts)),
+              "gb")))) {
+      return false;
+    }
+    {
+      std::vector<unsigned char> host(1U << 24U);
+      for (unsigned char& b : host) b = static_cast<unsigned char>(byte(rng));
+      for (std::size_t at = 0; at < w_bytes; at += host.size()) {
+        const std::size_t m = std::min(host.size(), w_bytes - at);
+        if (!Ok(cudaMemcpy(static_cast<char*>(w) + at, host.data(), m, cudaMemcpyHostToDevice),
+                "w") ||
+            (g != nullptr &&
+             !Ok(cudaMemcpy(static_cast<char*>(g) + at, host.data(), m, cudaMemcpyHostToDevice),
+                 "g"))) {
+          return false;
+        }
+      }
+      if (!Ok(cudaMemset(x_f32, 0, sizeof(float) * U(s.k) * U(max_rows)), "x") ||
+          !Ok(cudaMemset(y, 0, U(y_row) * U(kQ8Block) * U(max_rows)), "y") ||
+          (s.biased && (!Ok(cudaMemset(wb, 0, sizeof(float) * U(s.n) * U(s.experts)), "wb") ||
+                        !Ok(cudaMemset(gb, 0, sizeof(float) * U(s.n) * U(s.experts)), "gb")))) {
+        return false;
+      }
+    }
+    std::println("=== {} ({}x{}, E={}, U={}, overlap={:.2f}) ===", s.name, s.k, s.n, s.experts,
+                 s.used, overlap);
+    for (const int t : {1, 2, 4, 8, 12}) {
+      std::vector<std::int32_t> all;
+      std::uniform_int_distribution<int> expert(0, s.experts - 1);
+      std::int64_t distinct = 0;
+      for (int l = 0; l < launches; ++l) {
+        std::vector<std::int32_t> prev, seen;
+        for (int ti = 0; ti < t; ++ti) {
+          std::vector<std::int32_t> mine;
+          while (static_cast<int>(mine.size()) < s.used) {
+            std::int32_t e = expert(rng);
+            if (!prev.empty() && coin(rng) < overlap) e = prev[mine.size()];
+            if (std::ranges::find(mine, e) == mine.end()) mine.push_back(e);
+          }
+          for (const std::int32_t e : mine)
+            if (std::ranges::find(seen, e) == seen.end()) seen.push_back(e);
+          all.insert(all.end(), mine.begin(), mine.end());
+          prev = mine;
+        }
+        distinct += static_cast<std::int64_t>(seen.size());
+      }
+      if (!Ok(cudaMemcpy(ids, all.data(), all.size() * sizeof(std::int32_t),
+                         cudaMemcpyHostToDevice),
+              "ids")) {
+        return false;
+      }
+      const auto vecq_desc = [&](int l, bool with_glu) {
+        kg::VecQDesc d;
+        const std::int64_t blocks_row = row / static_cast<std::int64_t>(ggml_type_size(s.type));
+        d.w = w;
+        d.g = with_glu ? g : nullptr;
+        d.y = y;
+        d.ids = ids + (static_cast<std::ptrdiff_t>(l) * s.used * t);
+        d.dst = dst;
+        d.ncols_x = s.k;
+        d.nrows = s.n;
+        d.stride_row = static_cast<int>(blocks_row);
+        d.stride_expert = static_cast<int>(blocks_row * s.n);
+        d.y_token = s.per_slot ? y_row * s.used : y_row;
+        d.y_slot = s.per_slot ? y_row : 0;
+        d.ids_stride = s.used;
+        d.used = s.used;
+        d.tokens = t;
+        d.dst_token = s.n * s.used;
+        d.dst_slot = s.n;
+        d.glu = with_glu ? 2 : 0;
+        d.limit = 7.0f;
+        return d;
+      };
+      const int q_rows = (s.per_slot ? s.used : 1) * t;
+      double vecq_def = -1.0, vecq_best = -1.0;
+      int best_v = -1;
+      if (t * s.used <= 128 && t <= 12) {
+        const auto run_vecq = [&](int v) {
+          return timed([&](int l) {
+            if (!llmp::benchmarks::vecq::UpstreamQuantizeQ8(x_f32, y, s.k, q_rows, stream))
+              return false;
+            if (s.glu && !s.biased && s.type != GGML_TYPE_MXFP4) {
+              return kg::LaunchVecQ(s.type, vecq_desc(l, true), v, stream);
+            }
+            if (s.glu) {
+              return kg::LaunchVecQ(s.type, vecq_desc(l, false), v, stream) &&
+                     kg::LaunchVecQ(s.type, vecq_desc(l, false), v, stream);
+            }
+            return kg::LaunchVecQ(s.type, vecq_desc(l, false), v, stream);
+          });
+        };
+        vecq_def = run_vecq(-1);
+        for (int v : {0, 2, 4, 6, 7, 8, 9, 14, 15}) {
+          const double tm = run_vecq(v);
+          if (tm > 0 && (vecq_best < 0 || tm < vecq_best)) {
+            vecq_best = tm;
+            best_v = v;
+          }
+        }
+      }
+      double mmvq_fused = -1.0, mmvq_unfused = -1.0;
+      if (t <= 8) {
+        mmvq_fused = timed([&](int l) {
+          return llmp::benchmarks::vecq::UpstreamMmvqMoe(
+              s.type, w, s.glu ? g : nullptr, s.biased ? wb : nullptr,
+              (s.biased && s.glu) ? gb : nullptr, s.glu ? (s.biased ? 5 : 2) : -1, 7.0f, x_f32,
+              ids + (static_cast<std::ptrdiff_t>(l) * s.used * t), dst, s.k, s.n, s.experts, s.used,
+              t, s.per_slot, stream);
+        });
+        mmvq_unfused = timed([&](int l) {
+          const auto* idp = ids + (static_cast<std::ptrdiff_t>(l) * s.used * t);
+          if (!llmp::benchmarks::vecq::UpstreamMmvqMoe(s.type, w, nullptr, nullptr, nullptr, -1,
+                                                       0.0f, x_f32, idp, dst, s.k, s.n, s.experts,
+                                                       s.used, t, s.per_slot, stream)) {
+            return false;
+          }
+          if (s.glu) {
+            return llmp::benchmarks::vecq::UpstreamMmvqMoe(
+                s.type, g, nullptr, nullptr, nullptr, -1, 0.0f, x_f32, idp, dst, s.k, s.n,
+                s.experts, s.used, t, s.per_slot, stream);
+          }
+          return true;
+        });
+      }
+      const double mmq = timed([&](int l) {
+        const auto* idp = ids + (static_cast<std::ptrdiff_t>(l) * s.used * t);
+        if (!llmp::benchmarks::vecq::UpstreamMmqMoe(s.type, w, x_f32, idp, dst, s.k, s.n, s.experts,
+                                                    s.used, t, s.per_slot, stream)) {
+          return false;
+        }
+        if (s.glu) {
+          return llmp::benchmarks::vecq::UpstreamMmqMoe(s.type, g, x_f32, idp, dst, s.k, s.n,
+                                                        s.experts, s.used, t, s.per_slot, stream);
+        }
+        return true;
+      });
+      std::println(
+          "  T={:2d} (dist={:4.1f}): vecq_def={:7.1f}  vecq_best={:7.1f}({})  mmvq_fused={:7.1f}  "
+          "mmvq_unf={:7.1f}  mmq_q8={:7.1f} us",
+          t, static_cast<double>(distinct) / launches, vecq_def, vecq_best,
+          best_v >= 0 ? kg::VecQVariantName(best_v) : "-", mmvq_fused, mmvq_unfused, mmq);
+    }
+    cudaFree(w);
+    if (g != nullptr) cudaFree(g);
+    cudaFree(y);
+    cudaFree(x_f32);
+    cudaFree(dst);
+    cudaFree(ids);
+    if (wb != nullptr) cudaFree(wb);
+    if (gb != nullptr) cudaFree(gb);
+  }
+  return true;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -580,6 +796,7 @@ int main(int argc, char** argv) {
   int spin = 0;
   bool sweep = false;
   bool i16 = false;
+  bool moe = false;
   int first_cols = 1;
   int last_cols = 16;
   std::vector<std::pair<int, int>> shapes = {{4096, 4096}, {2560, 10240}};
@@ -602,6 +819,8 @@ int main(int argc, char** argv) {
       sweep = v != "0";
     } else if (a == "--i16") {
       i16 = v != "0";
+    } else if (a == "--moe") {
+      moe = v != "0";
     } else if (a == "--cols") {
       const auto dash = v.find('-');
       std::from_chars(v.data(), v.data() + v.size(), first_cols);
@@ -735,6 +954,9 @@ int main(int argc, char** argv) {
   }
   if (i16) {
     return SweepI16(launches, shapes, first_cols, last_cols, stream, start, stop) ? 0 : 1;
+  }
+  if (moe) {
+    return SweepMoe(launches, overlap, stream, start, stop) ? 0 : 1;
   }
   if (sweep) {
     return Sweep(launches, shapes, types, stream, start, stop) ? 0 : 1;

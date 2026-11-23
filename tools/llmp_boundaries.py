@@ -195,6 +195,11 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
     # FA2's retained traits header its upstream __CUDA_ARCH__ >= 750 guard.
     "src/kernels/ggml/fa2_prefill.cu": {86: "CUDA compute capability 8.6 (sm_86), a measured band's device"},
     "src/kernels/ggml/fa2_kernel_traits.h": {750: "upstream FA2's __CUDA_ARCH__ >= 750 ldmatrix guard"},
+    "src/kernels/ggml/vecq.cu": {
+        0x3F3F: "GGML Q4_K/Q5_K packed low-6-bit scale/min bitmask (vecdotq.cuh)",
+        0x0F0F: "GGML Q4_K/Q5_K packed high-nibble scale/min bitmask (vecdotq.cuh)",
+        0xC0C0: "GGML Q4_K/Q5_K packed top-2-bit scale/min bitmask (vecdotq.cuh)",
+    },
     # XM5: the block-FP8 GEMM's measured tile and swizzle bands (row counts
     # the fp8_tiles screens measured on the GB10, docs/experiments/m35-xm5).
     "src/kernels/decode/fp8_gemm.cu": {
