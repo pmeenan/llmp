@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <string>
+#include <string_view>
 
 #include "execution/sampling.h"
 
@@ -65,5 +67,13 @@ std::expected<SequenceTripwireSummary, SamplingError> SummarizeTripwireRows(
 
 TripwireBounds DeriveThreeWayBounds(const SequenceTripwireSummary& noise_floor,
                                     double safety_factor = 2.0);
+
+// Asymptotic two-sided Kolmogorov-Smirnov survival probability P(D_n >= ks)
+// with Stephens' finite-sample correction. Returns 1.0 when n == 0 or ks <= 0.
+double KolmogorovSmirnovPValue(double ks_statistic, std::size_t samples);
+
+// Parse and format declared tripwire bounds as canonical JSON.
+std::expected<TripwireBounds, std::string> ParseTripwireBoundsJson(std::string_view json_text);
+std::string FormatTripwireBoundsJson(const TripwireBounds& bounds);
 
 }  // namespace llmp::execution

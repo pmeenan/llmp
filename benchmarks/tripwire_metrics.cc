@@ -5,8 +5,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <vector>
+
+#include "base/json.h"
 
 namespace llmp::execution {
 
@@ -145,6 +150,82 @@ TripwireBounds DeriveThreeWayBounds(const SequenceTripwireSummary& noise_floor,
   bounds.min_mean_top10_overlap = std::clamp(1.0 - overlap_slack, 0.8, 1.0);
   bounds.max_non_benign_flips = 0;
   return bounds;
+}
+
+double KolmogorovSmirnovPValue(double ks_statistic, std::size_t samples) {
+  if (samples == 0 || !std::isfinite(ks_statistic) || ks_statistic <= 0.0) {
+    return 1.0;
+  }
+  if (ks_statistic >= 1.0) {
+    return 0.0;
+  }
+  const double root_n = std::sqrt(static_cast<double>(samples));
+  const double lambda = (root_n + 0.12 + (0.11 / root_n)) * ks_statistic;
+  if (lambda < 0.15) {
+    return 1.0;
+  }
+  const double a2 = -2.0 * lambda * lambda;
+  double sum = 0.0;
+  double prev_term = 0.0;
+  for (int k = 1; k <= 100; ++k) {
+    const double term = 2.0 * std::exp(a2 * static_cast<double>(k * k));
+    sum += (k % 2 == 1) ? term : -term;
+    if (term <= 1e-12 * prev_term || term <= 1e-15) {
+      return std::clamp(sum, 0.0, 1.0);
+    }
+    prev_term = term;
+  }
+  return 1.0;
+}
+
+std::expected<TripwireBounds, std::string> ParseTripwireBoundsJson(std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected(doc.error().ToString());
+  }
+  const base::json::Value root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("tripwire bounds JSON must be an object");
+  }
+  TripwireBounds bounds;
+  auto read_nonneg_double = [&](std::string_view key, double& out) -> std::expected<void, std::string> {
+    const auto field = root.find(key);
+    if (!field) return {};
+    const auto val = field->float64();
+    if (!val || !std::isfinite(*val) || *val < 0.0) {
+      return std::unexpected(std::format("tripwire bounds '{}' must be a finite non-negative number", key));
+    }
+    out = *val;
+    return {};
+  };
+  if (auto r = read_nonneg_double("max_mean_kl", bounds.max_mean_kl); !r) return std::unexpected(r.error());
+  if (auto r = read_nonneg_double("max_row_kl", bounds.max_row_kl); !r) return std::unexpected(r.error());
+  if (auto r = read_nonneg_double("benign_top1_margin", bounds.benign_top1_margin); !r) {
+    return std::unexpected(r.error());
+  }
+  if (const auto field = root.find("min_mean_top10_overlap")) {
+    const auto val = field->float64();
+    if (!val || !std::isfinite(*val) || *val < 0.0 || *val > 1.0) {
+      return std::unexpected("tripwire bounds 'min_mean_top10_overlap' must be in [0, 1]");
+    }
+    bounds.min_mean_top10_overlap = *val;
+  }
+  if (const auto field = root.find("max_non_benign_flips")) {
+    const auto val = field->uint64();
+    if (!val) {
+      return std::unexpected("tripwire bounds 'max_non_benign_flips' must be a non-negative integer");
+    }
+    bounds.max_non_benign_flips = static_cast<std::size_t>(*val);
+  }
+  return bounds;
+}
+
+std::string FormatTripwireBoundsJson(const TripwireBounds& bounds) {
+  return std::format(
+      "{{\"max_mean_kl\":{:.12g},\"max_row_kl\":{:.12g},\"benign_top1_margin\":{:.12g},"
+      "\"min_mean_top10_overlap\":{:.12g},\"max_non_benign_flips\":{}}}",
+      bounds.max_mean_kl, bounds.max_row_kl, bounds.benign_top1_margin,
+      bounds.min_mean_top10_overlap, bounds.max_non_benign_flips);
 }
 
 }  // namespace llmp::execution

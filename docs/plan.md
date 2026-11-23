@@ -1708,7 +1708,7 @@ live LLM step graph) and the remaining open M3.5 items close:
 - [x] **DSpark noncausal block GPU-mask transfer screen** (evidence): shared F16/F32 producer/source controls and actual C2 draft/verify heads, histories and states are exact. [Record](m35-record.md#plan-entry-dspark-noncausal-block-gpu-mask-transfer-screen).
 - [x] **Publish the greedy prompt-completion token on device** (2026-10-30). One owned `PromptSession` contract covers scalar, joined and mixed prefill, injected writes, assistant features, catch-up/export/carry and pending rows. Requested heads, sampling, tools and resume retain their row/anchor contracts. Short real-model state/head and malformed-owner … [Record](m35-record.md#plan-entry-publish-the-greedy-prompt-completion-token-on-device).
 - [x] **Reduce remaining repeated Setup graph construction/selection cost** (2026-10-31). Eliminated redundant `BuildStep` loop in `PrepareComponentPlacement` via single `VisitWeightBindings` traversal for speculating drafters. Shared transient `ir::InferenceCache` across consecutive setup probe shapes via `SharedCompilerAllowance` with generation-counter $O(1)$ resets … [Record](m35-record.md#plan-entry-reduce-remaining-repeated-setup-graph-constructionselection-cost).
-- [ ] **Reference-free quality tripwires** (owner, 2026-10-20, from
+- [x] **Reference-free quality tripwires** (owner, 2026-10-20, from
       [DeepInfer](deepinfer-assessment.md#9-reference-free-quality-tripwires)),
       shared tooling that every served family runs unchanged: a
       decode-against-prefill check (teacher-force about 1K tokens through
@@ -1727,11 +1727,19 @@ live LLM step graph) and the remaining open M3.5 items close:
       extents with a poison pattern on every (re)map and the swap, wave
       and verify model tests run under it (the RE-058 class, where a value
       prepared once in shared scratch is lost on re-backing); and
-      concurrent lanes (T15) get delay-injection stress. *Foundation only
-      (2026-10-31): the sampler PIT/KS functions and the KL/margin/overlap metrics are library code
-      with unit tests on synthetic logits, the submit-region guard is active in step submission, and
-      poison-on-remap and lane delay are off-by-default diagnostics; no served family runs the
-      decode-against-prefill or PIT/KS checks on real rollouts, which stays open*
+      concurrent lanes (T15) get delay-injection stress. *Completed
+      (2026-11-23):* shared CLI harness `llmp_quality_tripwire`
+      (`benchmarks/quality_tripwire.cc`) and `benchmarks/tripwire_metrics.{h,cc}`
+      (with KS $p$-value and JSON bounds gating) executed on `spark` across five
+      served families/modes (`llama32-1b-q8_0`, `gemma4-e4b-q8_0`,
+      `qwen3.5-4b-nvfp4-gguf`, `qwen38-27b-q4_k_m` + `qwen38-27b-dflash2-q4_0`
+      speculative, and `gemma26` MoE: live-rollout PIT/KS $N=256$ passed on all
+      five with 0 out-of-support draws; 1,024-token decode-against-prefill
+      baselines recorded on the first four, while `gemma26` surfaced an active
+      decode-vs-prefill divergence finding — `mean_kl=0.243`, `max_kl=20.2`,
+      `min_top10=0.0000`, `83` flips up to margin `6.401` — requiring follow-up
+      investigation, not a nominal baseline), and `LLMP_POISON_ON_REMAP=1`
+      verified on swap, wave, and verify model tests plus `--bounds` gating
       ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
       *Foundry Local, 2026-11-05 (V1, done):* a debug-build invariant pass at
       the scheduler's turn and the runner's step and closure boundaries

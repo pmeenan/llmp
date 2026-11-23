@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Reference-Free Quality Tripwires Foundation
+# Reference-Free Quality Tripwires
 
-This foundation spike implements the reference-free quality tripwire tooling
+This work implements and validates the reference-free quality tripwire tooling
 and diagnostic protections defined in `docs/plan.md` ("Reference-free quality tripwires",
 owner 2026-10-20, from DeepInfer §9 and Flare §10–11). These components provide
 shared, family-agnostic tripwires for sampling uniformity, decoding-against-prefill
@@ -17,14 +17,21 @@ governs the scope and acceptance criteria before running.
 
 ## Implementation overview
 
-*Status (slice 0h): what exists and what it is applied to.* `RandomizedPit`/`EvaluatePitUniformity`
-(`src/execution/sampling.{h,cc}`) and the KL/top-1/top-10 metrics (`benchmarks/tripwire_metrics.*`)
-are library functions exercised by `tests/unit/sampling_test.cc` on synthetic logits and seeded
-rollouts; no job in this report applies them to a served model's rollouts, so "rollouts" in this report
-means sampler draws in unit tests. `ScopedSubmitRegion` and `GuardBlockingDriverCall` are
-in production paths (`src/engine/step_transaction.cc`, `src/kernels/ggml/launch.cu`, `cublas.cc`,
-`src/kernels/exl3/recon_gemm.cc`). `LLMP_POISON_ON_REMAP` (`src/providers/cuda/cuda_device_memory.cc`)
-and `LLMP_LANE_DELAY_CYCLES` (`src/kernels/ggml/launch.cu`) are off-by-default diagnostics.
+*Status (2026-11-23, complete):* In addition to the library primitives and unit
+tests landed in the foundation spike, the shared CLI harness
+`llmp_quality_tripwire` (`benchmarks/quality_tripwire.cc`) runs every served
+LLM family unchanged through `rt::Server` / `rt::Llm` for both
+decode-against-prefill (~1K tokens, teacher-forced or speculative draft+verify
+when a drafter is attached, rescored by chunked prefill) and live-rollout
+sampler PIT/KS uniformity, with optional declared-bounds JSON gating
+(`--bounds`) and `--poison-on-remap`. `benchmarks/tripwire_metrics.{h,cc}` also
+provides `KolmogorovSmirnovPValue`, `ParseTripwireBoundsJson`, and
+`FormatTripwireBoundsJson` (covered in `tests/unit/sampling_test.cc`).
+`ScopedSubmitRegion` and `GuardBlockingDriverCall` are active in production
+step-submission paths (`src/engine/step_transaction.cc`,
+`src/kernels/ggml/launch.cu`, `cublas.cc`, `src/kernels/exl3/recon_gemm.cc`).
+`LLMP_POISON_ON_REMAP` (`src/providers/cuda/cuda_device_memory.cc`) and
+`LLMP_LANE_DELAY_CYCLES` (`src/kernels/ggml/launch.cu`) remain off by default.
 
 1. **Sampler PIT/KS Uniformity Check on Unit-Test Rollouts (`src/execution/sampling.h`, `src/execution/sampling.cc`)**:
    - `RandomizedPit(logits, token, params, key, scratch)` computes the randomized
@@ -92,3 +99,45 @@ All default behaviors remain unchanged:
 - `poison_on_remap()` defaults to `false`.
 - `lane_delay_cycles()` defaults to `0`.
 - Submit region guards only fail calls made within an explicit `ScopedSubmitRegion`.
+
+## Real served-model tripwire measurements on Spark (`spark`, 2026-11-23)
+
+Executed via `llmp_quality_tripwire` (`benchmarks/quality_tripwire.cc`) on
+published v1 artifacts in `spark:~/.local/share/llmp/artifacts` (`--gpu-functional`,
+jobs `tripwires-models1` and `tripwires-poison1`, `context=4096`, `prompt_tokens=64`,
+`decode_tokens=1024`, live-rollout PIT/KS `4 x 64 = 256` tokens at `T=0.8`,
+`top_k=40`, `top_p=0.95`, `alpha=1e-4`, KS critical bound `0.139078`):
+
+### Decode-against-prefill (1,024 tokens) and live-rollout sampler PIT/KS
+
+| Family / Artifact | Mode / Speculation | Prefill Chunk | Mean KL | Max KL | Mean / Min Top-10 Overlap | Top-1 Flips (max ref margin) | PIT/KS Stat ($N=256$, OOS=0) | KS $p$-value | PIT/KS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `llama32-1b-q8_0` (Dense) | teacher | 4096 | `2.281e-4` | `3.832e-3` | `0.9815` / `0.8000` | `9` (`0.04971`) | `0.045180` | `0.6632` | Pass |
+| `gemma4-e4b-q8_0` (Dense + SWA + KV-share + PLE) | teacher | 512 | `5.446e-3` | `4.011e-1` | `0.9582` / `0.6000` | `21` (`1.009`) | `0.045051` | `0.6667` | Pass |
+| `qwen3.5-4b-nvfp4-gguf` (Hybrid GDN + Attention) | teacher | 4096 | `7.110e-4` | `3.877e-1` | `0.9910` / `0.7000` | `1` (`0.01161`) | `0.061021` | `0.2875` | Pass |
+| `qwen38-27b-q4_k_m` + `qwen38-27b-dflash2-q4_0` (Hybrid GDN + Speculative DFlash2) | rollout (`236` steps, `1652` drafted, `788` accepted) | 4096 | `1.152e-3` | `4.685e-1` | `0.9737` / `0.6000` | `2` (`0.9647`) | `0.055181` (`138` steps, `966` drafted, `114` accepted) | `0.4068` | Pass |
+| `gemma26` (MoE + SWA, Gemma 4 26B-A4B) | teacher | 1024 | `2.430e-1` | `2.020e+1` | `0.7697` / `0.0000` | `83` (`6.401`) | `0.051722` | `0.4898` | Pass |
+
+- **Active tripwire finding — `gemma26` decode-against-prefill divergence:**
+  `gemma26` passed live-rollout sampler PIT/KS (`ks=0.051722`, `p=0.4898`), but
+  its decode-against-prefill check flagged a large divergence (`mean_kl=0.2430`,
+  `max_kl=20.20`, `mean_top10=0.7697`, `min_top10=0.0000`, `83` top-1 flips up
+  to reference margin `6.401`). This is **not** a nominal baseline and is
+  recorded as an active tripwire finding requiring follow-up investigation into
+  `gemma26`'s decode-vs-prefill divergence across 1,024-row chunks / sliding
+  window / MoE routing.
+- **Declared-bounds gating + `--poison-on-remap` (`tripwires-poison1`):**
+  Running `llmp_quality_tripwire` on `llama32-1b-q8_0` with declared bounds
+  (`max_mean_kl=5e-4`, `max_row_kl=1e-2`, `benign_top1_margin=0.1`,
+  `min_mean_top10_overlap=0.96`, `max_non_benign_flips=0`) and
+  `--poison-on-remap` (`LLMP_POISON_ON_REMAP=1`) reproduced identical metrics
+  (`mean_kl=2.281e-4`, `9` benign flips, `0` non-benign flips, `ks=0.045180`,
+  `p_value=0.6632`) and exited `0` (PASS).
+
+### Poison-on-remap (`LLMP_POISON_ON_REMAP=1`) on swap, wave, and verify model tests (`tripwires-poison1`)
+
+| Category | Test Binary & Filter | Tests | Result | Notes |
+| --- | --- | ---: | :---: | --- |
+| Wave + spill/restore | `dense_decoder_serving_gpu_test --gtest_filter="*Llama32_1B_Q8_0*"` | 2 | Pass | `mean KL(solo \|\| joined) = 0`, `max \|diff\| = 0.0000` across both owners. |
+| Verify equivalence | `verify_equivalence_gpu_test --gtest_filter="Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk4"` | 1 | Pass | `across_window_and_ring` `mean KL = 6.242e-7`, `below_window` `mean KL = 4.849e-7`, `0` argmax differs (2,048 rows). |
+| Swap + workspace remap | `gemma_engine_serving_gpu_test --gtest_filter="Families/GemmaEngineServingGpu.PartialCachedSwitchReleasesRequestAndRetainsOtherWeights/gemma2:Families/GemmaEngineServingGpu.TheWorkspaceFollowsTheActiveModelThroughRefusalAndUndo/gemma2"` | 2 | Pass | Partial cached switch and workspace remap/refusal/undo pass with discardable extents poisoned on remap. |

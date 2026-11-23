@@ -1506,4 +1506,42 @@ TEST(HistoryIndex, SyncExtendsAndRebuildsOnAShorterOrDivergingHistory) {
   EXPECT_TRUE(index.Propose({}, 2).empty());
 }
 
+TEST(TripwireMetrics, KolmogorovSmirnovPValueAndBoundsJsonRoundTrip) {
+  // Boundary and monotonic sanity checks for asymptotic KS p-values.
+  EXPECT_DOUBLE_EQ(ex::KolmogorovSmirnovPValue(0.0, 256), 1.0);
+  EXPECT_DOUBLE_EQ(ex::KolmogorovSmirnovPValue(0.05, 0), 1.0);
+  EXPECT_DOUBLE_EQ(ex::KolmogorovSmirnovPValue(1.0, 256), 0.0);
+  EXPECT_GT(ex::KolmogorovSmirnovPValue(1e-4, 256), 0.999999);
+  EXPECT_GT(ex::KolmogorovSmirnovPValue(1e-5, 256), 0.999999);
+  const double p_small = ex::KolmogorovSmirnovPValue(0.03, 256);
+  const double p_large = ex::KolmogorovSmirnovPValue(0.15, 256);
+  EXPECT_GT(p_small, 0.5);
+  EXPECT_LT(p_large, 1e-4);
+  EXPECT_GT(p_small, p_large);
+
+  // Format -> Parse round-trip of declared TripwireBounds.
+  const ex::TripwireBounds orig{
+      .max_mean_kl = 2.5e-4,
+      .max_row_kl = 4.2e-3,
+      .benign_top1_margin = 0.08,
+      .min_mean_top10_overlap = 0.96,
+      .max_non_benign_flips = 2,
+  };
+  const std::string encoded = ex::FormatTripwireBoundsJson(orig);
+  const auto decoded = ex::ParseTripwireBoundsJson(encoded);
+  ASSERT_TRUE(decoded.has_value()) << decoded.error();
+  EXPECT_NEAR(decoded->max_mean_kl, orig.max_mean_kl, 1e-12);
+  EXPECT_NEAR(decoded->max_row_kl, orig.max_row_kl, 1e-12);
+  EXPECT_NEAR(decoded->benign_top1_margin, orig.benign_top1_margin, 1e-12);
+  EXPECT_NEAR(decoded->min_mean_top10_overlap, orig.min_mean_top10_overlap, 1e-12);
+  EXPECT_EQ(decoded->max_non_benign_flips, orig.max_non_benign_flips);
+
+  // Reject malformed or out-of-range bounds.
+  EXPECT_FALSE(ex::ParseTripwireBoundsJson("not json").has_value());
+  EXPECT_FALSE(ex::ParseTripwireBoundsJson("[]").has_value());
+  EXPECT_FALSE(ex::ParseTripwireBoundsJson("{\"max_mean_kl\": -1.0}").has_value());
+  EXPECT_FALSE(ex::ParseTripwireBoundsJson("{\"min_mean_top10_overlap\": 1.5}").has_value());
+  EXPECT_FALSE(ex::ParseTripwireBoundsJson("{\"max_non_benign_flips\": -1}").has_value());
+}
+
 }  // namespace

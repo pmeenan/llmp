@@ -14,7 +14,7 @@ target_link_libraries(llmp_host_mask_probe PRIVATE llmp_model llmp_warnings)
 # harnesses' drift checks; not part of the serving path.
 add_library(llmp_tripwire_metrics STATIC tripwire_metrics.cc)
 target_include_directories(llmp_tripwire_metrics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(llmp_tripwire_metrics PUBLIC llmp_sampling PRIVATE llmp_warnings)
+target_link_libraries(llmp_tripwire_metrics PUBLIC llmp_sampling PRIVATE llmp_json llmp_warnings)
 
 add_library(llmp_draft_vocab_contract STATIC qwen38_vocab.cc)
 target_include_directories(llmp_draft_vocab_contract PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -586,4 +586,12 @@ if(LLMP_CUDA)
     "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_qwen38_quality_diag PRIVATE llmp_runtime_serving llmp_cuda_device_memory llmp_base llmp_warnings)
   target_link_options(llmp_qwen38_quality_diag PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+
+  # Shared reference-free quality tripwire harness (decode-against-prefill,
+  # live-rollout sampler PIT/KS, and poison-on-remap diagnostic) that every
+  # served LLM family runs unchanged (docs/experiments/m35-quality-tripwires/).
+  add_executable(llmp_quality_tripwire quality_tripwire.cc)
+  target_link_libraries(llmp_quality_tripwire PRIVATE llmp_runtime_serving llmp_tripwire_metrics
+                                                      llmp_json llmp_base llmp_warnings)
+  target_link_options(llmp_quality_tripwire PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 endif()
