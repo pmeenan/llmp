@@ -209,6 +209,8 @@ inline constexpr std::string_view kMulMatQ = "ggml.mul_mat.mmq";
 inline constexpr std::string_view kMulMatQPairDense = "llmp.mul_mat.mmq_pair_dense";
 inline constexpr std::string_view kMulMatHadamard = "ggml.mul_mat.fwht";
 inline constexpr std::string_view kMulMatIdVecQ = "ggml.mul_mat_id.mmvq";
+inline constexpr std::string_view kMulMatIdGluQFused = "ggml.mul_mat_id_glu.mmvq_fused";
+inline constexpr std::string_view kMulMatIdAddQFused = "ggml.mul_mat_id_add.mmvq_fused";
 inline constexpr std::string_view kMulMatIdQ = "ggml.mul_mat_id.mmq";
 inline constexpr std::string_view kMulMatIdQPair = "llmp.mul_mat_id.mmq_pair";
 inline constexpr std::string_view kMulMatIdQCompact = "llmp.mul_mat_id.mmq_compact";
@@ -320,6 +322,7 @@ inline constexpr std::string_view kQsaAttnName = "llmp.qsa.attn";
 // DeepSeek V4's fast plan (llmp_ops.h).
 inline constexpr std::string_view kQuantizeQ8Name = "llmp.q8_1";
 inline constexpr std::string_view kMmvqPreparedName = "llmp.mmvq.prepared";
+inline constexpr std::string_view kMmvqMoeName = "llmp.mmvq.moe";
 inline constexpr std::string_view kVecQName = "llmp.vecq";
 inline constexpr std::string_view kDsv4RouteName = "llmp.moe.sigmoid_route";
 inline constexpr std::string_view kDsv4CombineName = "llmp.moe.ordered_combine";

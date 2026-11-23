@@ -779,6 +779,7 @@ bool GroupedGluScreened(const execution::OperandFormat& w, std::uint32_t arch) {
 // the grouped product's geometry, and only where screened (GroupedGluTaken).
 bool AcceptsGroupedGlu(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
+  if (Operand(q, 4) != nullptr || Operand(q, 5) != nullptr) return false;
   ir::MoeExpertsParams p{};
   if (q.params.size() < sizeof(p)) return false;
   std::memcpy(&p, q.params.data(), sizeof(p));

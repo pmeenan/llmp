@@ -4509,4 +4509,78 @@ TEST(GgmlLowerTest, CausalMaskHintMatchesMaskProducerMetadata) {
   }
 }
 
+TEST(GgmlLowerTest, FusedMmvqMoeEnforcesPerArchMmidMaxBatch) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const ex::Registry reg = PlanningRegistry();
+  const auto add_idx = reg.Find(kg::kMulMatIdAddQFused);
+  const auto glu_idx = reg.Find(kg::kMulMatIdGluQFused);
+  ASSERT_TRUE(add_idx.has_value());
+  ASSERT_TRUE(glu_idx.has_value());
+  const auto& add_impl = reg.at(*add_idx);
+  const auto& glu_impl = reg.at(*glu_idx);
+
+  auto check_add = [&](std::uint32_t arch, Encoding enc, std::uint64_t rows) {
+    const std::array<ex::OperandFormat, 5> ops = {{
+        {.operand = 0, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {512, 256, 8, 1}},
+        {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {512, 1, rows, 1}},
+        {.operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {2, rows, 1, 1}},
+        {.operand = 3, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {256, 8, 1, 1}},
+        {.operand = ex::kOutputOperand,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {256, 2, rows, 1}},
+    }};
+    ex::CapabilityQuery q{};
+    q.op = ir::Fused(ir::FusedKind::kMatMulIdAdd);
+    q.arch = arch;
+    q.rows = rows;
+    q.k = 512;
+    q.n = 256;
+    q.operands = ops;
+    return add_impl.capability->accepts(q);
+  };
+  auto check_glu = [&](std::uint32_t arch, Encoding enc, std::uint64_t rows) {
+    const ir::MoeExpertsParams params{.glu = {.kind = ir::GluKind::kSwiGluOai, .limit = 7.0F},
+                                      .hidden = 256};
+    const auto param_bytes = ir::ToBytes(params);
+    const std::array<ex::OperandFormat, 5> ops = {{
+        {.operand = 0, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {512, 256, 8, 1}},
+        {.operand = 1, .encoding = enc, .layout = Layout::kGgmlBlocks, .ne = {512, 256, 8, 1}},
+        {.operand = 2, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {512, rows, 1, 1}},
+        {.operand = 3, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {2, rows, 1, 1}},
+        {.operand = ex::kOutputOperand,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {256, 2, rows, 1}},
+    }};
+    ex::CapabilityQuery q{};
+    q.op = ir::Fused(ir::FusedKind::kMatMulIdGlu);
+    q.arch = arch;
+    q.rows = rows;
+    q.k = 512;
+    q.n = 256;
+    q.params = param_bytes;
+    q.operands = ops;
+    return glu_impl.capability->accepts(q);
+  };
+
+  // On Ampere/Turing+ (sm_86), upstream get_mmvq_mmid_max_batch caps Q3_K at 5.
+  if (check_add(86, Encoding::kQ4_K, 1)) {
+    EXPECT_TRUE(check_add(86, Encoding::kQ3_K, 5));
+    EXPECT_FALSE(check_add(86, Encoding::kQ3_K, 6));
+    EXPECT_TRUE(check_add(86, Encoding::kQ4_K, 6));
+    EXPECT_TRUE(check_glu(86, Encoding::kQ3_K, 4));
+    EXPECT_FALSE(check_glu(86, Encoding::kQ3_K, 5));
+    EXPECT_TRUE(check_glu(86, Encoding::kMxfp4, 2));
+    EXPECT_FALSE(check_glu(86, Encoding::kMxfp4, 3));
+  }
+  // On Blackwell (sm_121), Q3_K goes up to 8 while MXFP4 add caps at 4 (MMQ owns rows=8).
+  if (check_add(121, Encoding::kQ4_K, 1)) {
+    EXPECT_TRUE(check_add(121, Encoding::kQ3_K, 6));
+    EXPECT_TRUE(check_add(121, Encoding::kMxfp4, 4));
+    EXPECT_FALSE(check_add(121, Encoding::kMxfp4, 5));
+  }
+}
+
 }  // namespace

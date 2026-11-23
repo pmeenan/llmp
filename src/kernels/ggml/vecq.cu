@@ -181,17 +181,17 @@ constexpr __device__ bool PrefetchesBeforeWait() {
 #endif
 }
 
-__device__ __forceinline__ float Silu(float x) { return x / (1.0f + expf(-x)); }
-
 __device__ __forceinline__ float Glu(int glu, float gate, float up, float limit) {
   if (glu == static_cast<int>(VecQGlu::kGeGlu)) {
     return ggml_cuda_op_gelu_single(gate) * up;
   }
-  if (glu == static_cast<int>(VecQGlu::kSwigluClamp)) {
+  const bool oai = glu == static_cast<int>(VecQGlu::kSwiGluOai);
+  if (oai || glu == static_cast<int>(VecQGlu::kSwigluClamp)) {
     gate = fminf(gate, limit);
     up = fmaxf(fminf(up, limit), -limit);
   }
-  return Silu(gate) * up;
+  const float act = gate / (1.0f + expf(-(oai ? 1.702f : 1.0f) * gate));
+  return act * (oai ? (up + 1.0f) : up);
 }
 
 // The live tokens' (m of P) dot products over one weight block, row i of
@@ -454,7 +454,7 @@ __device__ __forceinline__ void DotMulti(const void* vx, const block_q8_1* const
 // else the block's W warps stride R rows' blocks together and reduce
 // through shared memory, as GGML's MMVQ does. Each (token, row) sum takes
 // the same arithmetic whatever else the block computes.
-template <ggml_type type, int R, int W, int P, bool kGlu, bool kWarpRows>
+template <ggml_type type, int R, int W, int P, bool kGlu, bool kWarpRows, bool kBias = false>
 __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
   constexpr int qk = ggml_cuda_type_traits<type>::qk;
   constexpr int qi = ggml_cuda_type_traits<type>::qi;
@@ -465,6 +465,7 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
 
   __shared__ int pairs[kMaxPairs];  // token << 8 | slot
   __shared__ int count;
+  __shared__ int shared_expert;
   __shared__ float partial[kShared][kGlu ? 2 : 1][kWarpRows ? 1 : P][kWarpRows ? 1 : R][32];
 
   const int tid = (32 * static_cast<int>(threadIdx.y)) + static_cast<int>(threadIdx.x);
@@ -544,6 +545,11 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
       }
     }
   }
+  if (tid == 0) {
+    if constexpr (kBias) {
+      shared_expert = expert;
+    }
+  }
   __syncthreads();
   const int n = count;
   if (n == 0 || (kWarpRows && row0 >= nrows)) {
@@ -604,12 +610,26 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
         float* dst = dst_base + ((pr >> 8) * dst_token) + ((pr & 0xff) * a.dst_slot) + row0;
 #pragma unroll
         for (int i = 0; i < R; ++i) {
-          const float up = warp_reduce_sum<32>(tmp[j][i]);
-          float value = up;
+          float up = warp_reduce_sum<32>(tmp[j][i]);
+          float gate = 0.0f;
           if constexpr (kGlu) {
-            value = Glu(a.glu, warp_reduce_sum<32>(tmpg[j][i]), up, a.limit);
+            gate = warp_reduce_sum<32>(tmpg[j][i]);
           }
           if (static_cast<int>(threadIdx.x) == i && row0 + i < nrows) {
+            if constexpr (kBias) {
+              if (a.w_bias != nullptr) {
+                up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
+              }
+            }
+            float value = up;
+            if constexpr (kGlu) {
+              if constexpr (kBias) {
+                if (a.g_bias != nullptr) {
+                  gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
+                }
+              }
+              value = Glu(a.glu, gate, up, a.limit);
+            }
             dst[i] = value;
           }
         }
@@ -650,10 +670,22 @@ __launch_bounds__(W * 32, 1) __global__ void VecQKernel(const VecQDesc a) {
               tmpg[j][i] = warp_reduce_sum<32>(tmpg[j][i]);
             }
             if (static_cast<int>(threadIdx.x) == i && row0 + i < nrows) {
+              float up = tmp[j][i];
+              if constexpr (kBias) {
+                if (a.w_bias != nullptr) {
+                  up += a.w_bias[(shared_expert * a.bias_expert) + row0 + i];
+                }
+              }
               if constexpr (kGlu) {
-                dst[i] = Glu(a.glu, tmpg[j][i], tmp[j][i], a.limit);
+                float gate = tmpg[j][i];
+                if constexpr (kBias) {
+                  if (a.g_bias != nullptr) {
+                    gate += a.g_bias[(shared_expert * a.bias_expert) + row0 + i];
+                  }
+                }
+                dst[i] = Glu(a.glu, gate, up, a.limit);
               } else {
-                dst[i] = tmp[j][i];
+                dst[i] = up;
               }
             }
           }
@@ -723,10 +755,21 @@ void Launch(const VecQDesc& d, cudaStream_t stream) {
                   static_cast<unsigned>(slots));
   const dim3 block(32, W);
   const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+  const bool has_bias = d.w_bias != nullptr || d.g_bias != nullptr;
+  if constexpr (P == 1) {
+    if (has_bias) {
+      if (d.g != nullptr) {
+        ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, true>, params, d);
+      } else {
+        ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, kWarpRows, true>, params, d);
+      }
+      return;
+    }
+  }
   if (d.g != nullptr) {
-    ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows>, params, d);
+    ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, true, kWarpRows, false>, params, d);
   } else {
-    ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, kWarpRows>, params, d);
+    ggml_cuda_kernel_launch(VecQKernel<type, R, W, P, false, kWarpRows, false>, params, d);
   }
 }
 
@@ -950,8 +993,16 @@ constexpr Schedule kSchedules[] = {
     // Dense rows shorter than one pass and not whole 256-value steps (320-
     // and 640-value rows): four rows a block.
     {.tokens_max = 1, .passes_max = 1, .unaligned = true, .rows_multiple = 4, .variant = 10},
-    // Routed products: two rows a block striding with four warps at one
-    // token (and for MXFP4), a warp's two rows for several.
+    // Routed products: K-quant GLU uses warp-rows even at one token (+11% on
+    // GB10, F4c f4c-mrun3); other one-token routed products and MXFP4 use two
+    // rows a block striding with four warps, and several-token non-MXFP4 use a
+    // warp's two rows.
+    {.form = SchedForm::kRouted,
+     .tokens_max = 1,
+     .types = kKQuants,
+     .glu = SchedGlu::kWith,
+     .rows_multiple = 2,
+     .variant = 4},
     {.form = SchedForm::kRouted, .tokens_max = 1, .rows_multiple = 2, .variant = 2},
     {.form = SchedForm::kRouted,
      .types = Types({GGML_TYPE_MXFP4}),
@@ -1030,6 +1081,10 @@ bool LaunchVecQ(ggml_type type, const VecQDesc& d, int variant, cudaStream_t str
   const Variant& v = kVariants[variant];
   // A block reads whole rows: R rows from row0 must exist.
   if (d.nrows % v.rows != 0) {
+    return false;
+  }
+  // Routed bias epilogue is only instantiated for P == 1 variants.
+  if ((d.w_bias != nullptr || d.g_bias != nullptr) && v.pass != 1) {
     return false;
   }
   switch (type) {
@@ -1119,9 +1174,21 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
     const ggml_tensor* q8 = node->src[1];
     const bool routed = node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_I32;
     const ggml_tensor* ids = routed ? node->src[2] : nullptr;
-    const ggml_tensor* gate = routed ? node->src[3] : node->src[2];
     const int tokens = LlmpOpInt(node, 0);
     const bool per_slot = LlmpOpInt(node, 1) != 0;
+    const int glu = LlmpOpInt(node, 2);
+    const int bias_flags = LlmpOpInt(node, 5);
+    const ggml_tensor* gate = nullptr;
+    const ggml_tensor* w_bias = nullptr;
+    const ggml_tensor* g_bias = nullptr;
+    if (routed) {
+      int next_src = 3;
+      if (glu != 0) gate = node->src[next_src++];
+      if ((bias_flags & 1) != 0) w_bias = node->src[next_src++];
+      if ((bias_flags & 2) != 0) g_bias = node->src[next_src++];
+    } else {
+      gate = node->src[2];
+    }
     const auto type_size = static_cast<std::size_t>(ggml_type_size(w->type));
     const std::int64_t k = w->ne[0];
     const std::int64_t y_row = (k + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING *
@@ -1147,8 +1214,12 @@ std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* n
     a.dst_token =
         static_cast<int>(slotted ? node->nb[2] / sizeof(float) : node->nb[1] / sizeof(float));
     a.dst_slot = static_cast<int>(slotted ? node->nb[1] / sizeof(float) : 0);
-    a.glu = LlmpOpInt(node, 2);
+    a.glu = glu;
     a.limit = LlmpOpFloat(node, 3);
+    a.w_bias = w_bias != nullptr ? static_cast<const float*>(w_bias->data) : nullptr;
+    a.g_bias = g_bias != nullptr ? static_cast<const float*>(g_bias->data) : nullptr;
+    const ggml_tensor* any_bias = w_bias != nullptr ? w_bias : g_bias;
+    a.bias_expert = any_bias != nullptr ? static_cast<int>(any_bias->nb[1] / sizeof(float)) : 0;
     int variant = -1;
     if (VecQOneToken(node)) {
       // The configuration a one-token product of this shape takes

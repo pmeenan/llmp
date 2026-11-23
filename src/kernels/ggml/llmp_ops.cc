@@ -114,6 +114,7 @@ constinit std::array kTagQsaPool = std::to_array("llmp.qsa.pool");
 constinit std::array kTagQsaTopK = std::to_array("llmp.qsa.topk");
 constinit std::array kTagQsaAttn = std::to_array("llmp.qsa.attn");
 constinit std::array kTagMmvqPrepared = std::to_array("llmp.mmvq.prepared");
+constinit std::array kTagMmvqMoe = std::to_array("llmp.mmvq.moe");
 constinit std::array kTagQuantizeQ8 = std::to_array("llmp.q8_1");
 constinit std::array kTagVecQ = std::to_array("llmp.vecq");
 constinit std::array kTagSpatialChannelNorm = std::to_array("llmp.image.spatial_channel_norm");
@@ -344,6 +345,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4Compress.data(), LlmpOp::kDsv4Compress},
       {kTagQuantizeQ8.data(), LlmpOp::kQuantizeQ8},
       {kTagMmvqPrepared.data(), LlmpOp::kMmvqPrepared},
+      {kTagMmvqMoe.data(), LlmpOp::kMmvqMoe},
       {kTagVecQ.data(), LlmpOp::kVecQ},
       {kTagDsv4Route.data(), LlmpOp::kDsv4Route},
       {kTagDsv4Combine.data(), LlmpOp::kDsv4Combine},
@@ -4040,21 +4042,37 @@ ggml_tensor* MmvqPrepared(ggml_context* context, ggml_tensor* weights, ggml_tens
                 kTagMmvqPrepared.data());
 }
 
+ggml_tensor* MmvqMoe(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
+                     ggml_tensor* gate, ggml_tensor* w_bias, ggml_tensor* g_bias, int glu_op,
+                     float glu_limit) {
+  const std::int64_t n = weights->ne[1];
+  const std::int64_t used = ids->ne[0];
+  const std::int64_t tokens = ids->ne[1];
+  const std::int64_t flags = (gate != nullptr ? 1 : 0) | (w_bias != nullptr ? 2 : 0) |
+                             (g_bias != nullptr ? 4 : 0);
+  ggml_tensor* node = CustomPresent(context, GGML_TYPE_F32, {n, used, tokens, 1},
+                                    {weights, x, ids, gate, w_bias, g_bias}, kTagMmvqMoe.data());
+  WithInts(node, {flags, glu_op});
+  return WithFloat(node, 2, glu_limit);
+}
+
 ggml_tensor* VecQ(ggml_context* context, ggml_tensor* weights, ggml_tensor* q8, ggml_tensor* ids,
-                  std::int64_t tokens, bool per_slot, ggml_tensor* gate, VecQGlu glu, float limit) {
+                  std::int64_t tokens, bool per_slot, ggml_tensor* gate, VecQGlu glu, float limit,
+                  ggml_tensor* w_bias, ggml_tensor* g_bias) {
   const std::int64_t n = weights->ne[1];
   const std::int64_t groups = weights->ne[2];
   ggml_tensor* node = nullptr;
+  const std::int64_t bias_flags = (w_bias != nullptr ? 1 : 0) | (g_bias != nullptr ? 2 : 0);
   if (ids != nullptr) {
-    node = Custom(context, GGML_TYPE_F32, {n, ids->ne[0], tokens, 1}, {weights, q8, ids, gate},
-                  kTagVecQ.data());
+    node = CustomPresent(context, GGML_TYPE_F32, {n, ids->ne[0], tokens, 1},
+                         {weights, q8, ids, gate, w_bias, g_bias}, kTagVecQ.data());
   } else if (groups > 1) {
     node = Custom(context, GGML_TYPE_F32, {n, groups, tokens, 1}, {weights, q8, gate},
                   kTagVecQ.data());
   } else {
     node = Custom(context, GGML_TYPE_F32, {n, tokens, 1, 1}, {weights, q8, gate}, kTagVecQ.data());
   }
-  WithInts(node, {tokens, per_slot ? 1 : 0, static_cast<std::int64_t>(glu)});
+  WithInts(node, {tokens, per_slot ? 1 : 0, static_cast<std::int64_t>(glu), 0, 0, bias_flags});
   return WithFloat(node, 3, limit);
 }
 
@@ -4402,6 +4420,124 @@ std::expected<void, KernelFailure> CheckMmvqPrepared(const ggml_tensor* node) {
   return {};
 }
 
+std::expected<MmvqMoeUnpacked, KernelFailure> MmvqMoeOriginal(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kMmvqMoe || !Bound(node)) {
+    return Rejected("not a bound llmp.mmvq.moe node");
+  }
+  const std::int64_t flags = LlmpOpInt(node, 0);
+  const std::int64_t glu_op = LlmpOpInt(node, 1);
+  const float glu_limit = LlmpOpFloat(node, 2);
+  if (flags < 1 || flags > 7) {
+    return Rejected("llmp.mmvq.moe requires gate and/or bias fusion");
+  }
+  const bool has_gate = (flags & 1) != 0;
+  const bool has_w_bias = (flags & 2) != 0;
+  const bool has_g_bias = (flags & 4) != 0;
+  if (has_g_bias && !has_gate) {
+    return Rejected("llmp.mmvq.moe gate bias requires gate weights");
+  }
+  for (int i = 3; i < 8; ++i) {
+    if (LlmpOpInt(node, i) != 0) return Rejected("llmp.mmvq.moe rejects reserved parameters");
+  }
+  const int expected_srcs = 3 + (has_gate ? 1 : 0) + (has_w_bias ? 1 : 0) + (has_g_bias ? 1 : 0);
+  if (auto checked = CheckCustom(node, LlmpOp::kMmvqMoe, expected_srcs); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const ggml_tensor* w = node->src[0];
+  const ggml_tensor* x = node->src[1];
+  const ggml_tensor* ids = node->src[2];
+  int next_src = 3;
+  const ggml_tensor* gate = has_gate ? node->src[next_src++] : nullptr;
+  const ggml_tensor* w_bias = has_w_bias ? node->src[next_src++] : nullptr;
+  const ggml_tensor* g_bias = has_g_bias ? node->src[next_src++] : nullptr;
+  if (!ggml_is_quantized(w->type) || x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+      !IsF32(node) || !Packed(node) || !Aligned(node, 4)) {
+    return Rejected("llmp.mmvq.moe requires quantized weights, F32 input/output, I32 ids");
+  }
+  if (has_gate) {
+    if (gate->type != w->type || !ggml_are_same_shape(gate, w) || !ggml_are_same_stride(gate, w) ||
+        !Bound(gate) || !AllCurrent({gate}) || !AllSane({gate}) || !Disjoint(node, gate, false)) {
+      return Rejected("llmp.mmvq.moe gate weights must match up weights and be disjoint from dst");
+    }
+    switch (static_cast<ggml_glu_op>(glu_op)) {
+      case GGML_GLU_OP_SWIGLU:
+      case GGML_GLU_OP_GEGLU:
+        if (glu_limit != 0.0f) return Rejected("SwiGLU/GeGLU require zero clamp limit");
+        break;
+      case GGML_GLU_OP_SWIGLU_CLAMP:
+        if (!std::isfinite(glu_limit) || glu_limit <= 0.0f) {
+          return Rejected("clamped SwiGLU requires positive finite limit");
+        }
+        break;
+      case GGML_GLU_OP_SWIGLU_OAI:
+        // Upstream mul_mat_vec_q(_moe) hardcodes alpha=1.702 and limit=7.0 for SWIGLU_OAI.
+        if (glu_limit != 7.0f) {
+          return Rejected("upstream MMVQ SWIGLU_OAI requires limit 7.0");
+        }
+        break;
+      default:
+        return Rejected("unsupported GLU op in llmp.mmvq.moe");
+    }
+  } else if (glu_op != -1 || glu_limit != 0.0f) {
+    return Rejected("llmp.mmvq.moe without gate requires glu_op=-1 and limit=0");
+  }
+  const std::int64_t n = w->ne[1];
+  const std::int64_t experts = w->ne[2];
+  const auto check_bias = [&](const ggml_tensor* bias) -> std::expected<void, KernelFailure> {
+    if (bias == nullptr) return {};
+    if (!IsF32(bias) || !Bound(bias) || !Shaped(bias, n, experts, 1) || !Packed(bias) ||
+        !Aligned(bias, 4) || !AllCurrent({bias}) || !AllSane({bias}) ||
+        !Disjoint(node, bias, false)) {
+      return Rejected("llmp.mmvq.moe bias must be packed F32 [n, experts] disjoint from dst");
+    }
+    return {};
+  };
+  if (auto ok = check_bias(w_bias); !ok) return std::unexpected(ok.error());
+  if (auto ok = check_bias(g_bias); !ok) return std::unexpected(ok.error());
+
+  // Build 3D [k, b1, tokens] view of x for CheckMulMatIdQ and ggml_cuda_mul_mat_vec_q.
+  MmvqMoeUnpacked out;
+  out.x3d = *x;
+  if (has_gate) {
+    if (x->ne[0] != w->ne[0] || x->ne[1] != ids->ne[1] || x->ne[2] != 1 || x->ne[3] != 1 ||
+        !Packed(x)) {
+      return Rejected("llmp.mmvq.moe GLU input must be packed F32 [k, tokens]");
+    }
+    out.x3d.ne[0] = x->ne[0];
+    out.x3d.ne[1] = 1;
+    out.x3d.ne[2] = x->ne[1];
+    out.x3d.ne[3] = 1;
+    out.x3d.nb[0] = sizeof(float);
+    out.x3d.nb[1] = static_cast<std::size_t>(x->ne[0]) * sizeof(float);
+    out.x3d.nb[2] = out.x3d.nb[1];
+    out.x3d.nb[3] = out.x3d.nb[2] * static_cast<std::size_t>(x->ne[1]);
+  }
+  out.original = *node;
+  out.original.op = GGML_OP_MUL_MAT_ID;
+  std::memset(out.original.op_params, 0, sizeof(out.original.op_params));
+  std::ranges::fill(out.original.src, nullptr);
+  out.original.src[0] = node->src[0];
+  out.original.src[1] = &out.x3d;
+  out.original.src[2] = node->src[2];
+  if (auto checked = CheckMulMatIdQ(&out.original); !checked) {
+    return std::unexpected(checked.error());
+  }
+  // Clear self-pointer to out.x3d before returning by value; callers rebind &unpacked.x3d.
+  out.original.src[1] = nullptr;
+  out.gate = gate;
+  out.w_bias = w_bias;
+  out.g_bias = g_bias;
+  out.glu_op = static_cast<int>(glu_op);
+  out.glu_limit = glu_limit;
+  return out;
+}
+
+std::expected<void, KernelFailure> CheckMmvqMoe(const ggml_tensor* node) {
+  auto unpacked = MmvqMoeOriginal(node);
+  if (!unpacked) return std::unexpected(unpacked.error());
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
   if (node == nullptr || LlmpOpOf(node) != LlmpOp::kVecQ || !Bound(node)) {
     return Rejected("not a bound llmp.vecq node");
@@ -4410,21 +4546,51 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
   const ggml_tensor* q8 = node->src[1];
   const bool routed = node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_I32;
   const ggml_tensor* ids = routed ? node->src[2] : nullptr;
-  const ggml_tensor* gate = routed ? node->src[3] : node->src[2];
   const std::int64_t tokens = LlmpOpInt(node, 0);
   const std::int64_t per_slot = LlmpOpInt(node, 1);
   const std::int64_t glu = LlmpOpInt(node, 2);
+  const std::int64_t one_token = LlmpOpInt(node, 4);
+  const std::int64_t bias_flags = LlmpOpInt(node, 5);
   if (!VecQWeights(w) || q8 == nullptr || LlmpOpOf(q8) != LlmpOp::kQuantizeQ8 || !Bound(q8) ||
       !IsF32(node)) {
     return Rejected("quantized weights llmp.vecq reads, and a llmp.q8_1 input");
   }
-  const std::int64_t one_token = LlmpOpInt(node, 4);
   if (tokens < 1 || tokens > kVecQMaxTokens || (per_slot != 0 && per_slot != 1) || glu < 0 ||
-      glu > 3 || ((glu != 0) != (gate != nullptr)) || (one_token != 0 && one_token != 1)) {
+      glu > 4 || (one_token != 0 && one_token != 1) || bias_flags < 0 || bias_flags > 3) {
+    return Rejected("1 to 16 tokens, valid GLU and bias flags");
+  }
+  if (!routed && bias_flags != 0) {
+    return Rejected("llmp.vecq biases are supported for routed experts only");
+  }
+  const ggml_tensor* gate = nullptr;
+  const ggml_tensor* w_bias = nullptr;
+  const ggml_tensor* g_bias = nullptr;
+  if (routed) {
+    int next_src = 3;
+    if (glu != 0) gate = node->src[next_src++];
+    if ((bias_flags & 1) != 0) w_bias = node->src[next_src++];
+    if ((bias_flags & 2) != 0) g_bias = node->src[next_src++];
+    if (next_src < GGML_MAX_SRC && node->src[next_src] != nullptr) {
+      return Rejected("llmp.vecq routed node has extra sources");
+    }
+  } else {
+    gate = node->src[2];
+  }
+  if ((glu != 0) != (gate != nullptr)) {
     return Rejected("1 to 16 tokens, and gate weights exactly with a GLU");
+  }
+  if ((bias_flags & 1) != 0 && w_bias == nullptr) {
+    return Rejected("llmp.vecq missing w_bias source");
+  }
+  if ((bias_flags & 2) != 0 && (g_bias == nullptr || gate == nullptr)) {
+    return Rejected("llmp.vecq g_bias requires gate weights");
   }
   if (glu == static_cast<std::int64_t>(VecQGlu::kGeGlu) && LlmpOpFloat(node, 3) != 0.0f) {
     return Rejected("GeGLU uses GELU-tanh without a clamp limit");
+  }
+  if (glu == static_cast<std::int64_t>(VecQGlu::kSwiGluOai) &&
+      (!std::isfinite(LlmpOpFloat(node, 3)) || LlmpOpFloat(node, 3) <= 0.0f)) {
+    return Rejected("SwiGLU OAI requires a positive finite clamp limit");
   }
   if (gate != nullptr && (!VecQWeights(gate) || gate->type != w->type ||
                           !ggml_are_same_shape(gate, w) || !ggml_are_same_stride(gate, w))) {
@@ -4432,6 +4598,17 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
   }
   const std::int64_t k = w->ne[0];
   const std::int64_t n = w->ne[1];
+  const auto check_bias = [&](const ggml_tensor* bias) -> std::expected<void, KernelFailure> {
+    if (bias == nullptr) return {};
+    if (!IsF32(bias) || !Bound(bias) || !Shaped(bias, n, w->ne[2], 1) || !Packed(bias) ||
+        !Aligned(bias, 4) || !AllCurrent({bias}) || !AllSane({bias}) ||
+        !Disjoint(node, bias, false)) {
+      return Rejected("llmp.vecq bias must be packed F32 [n, experts] disjoint from dst");
+    }
+    return {};
+  };
+  if (auto ok = check_bias(w_bias); !ok) return ok;
+  if (auto ok = check_bias(g_bias); !ok) return ok;
   std::int64_t used = 1;
   if (routed) {
     used = ids->ne[0];

@@ -460,10 +460,15 @@ LLMP_FUSED(kMoeRouter, "moe_router", sizeof(RouteParams), 3, 3, InferFused, Vali
 // input instead (x · w, repeated a slot) and the reduce sums unweighted.
 LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 5, 10, InferFused,
            ValidateMoeExperts, kFixed, kWhole, true, DecomposeMoeExperts, kDecomposition, 0, -1, -1)
-// (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T]): MoeExpertsParams:
-// glu(gate[ids] · x, up[ids] · x), [F, U, T].
-LLMP_FUSED(kMatMulIdGlu, "mul_mat_id_glu", sizeof(MoeExpertsParams), 4, 4, InferFused,
+// (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T], gate_bias? [F, E],
+// up_bias? [F, E]): MoeExpertsParams: glu(gate[ids] · x + gate_bias[ids],
+// up[ids] · x + up_bias[ids]), [F, U, T].
+LLMP_FUSED(kMatMulIdGlu, "mul_mat_id_glu", sizeof(MoeExpertsParams), 4, 6, InferFused,
            ValidateMoeParams, kFixed, kWhole, true, DecomposeMatMulIdGlu, kDecomposition, 0, -1, -1)
+// (w [K, N, E], x [K, B1, T], ids [U, T], bias [N, E]): w[ids] · x +
+// bias[ids], [N, U, T].
+LLMP_FUSED(kMatMulIdAdd, "mul_mat_id_add", 0, 4, 4, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeMatMulIdAdd, kDecomposition, 0, -1, -1)
 // (gate [W_pad, F_pad, E], up [W_pad, F_pad, E], down [F_pad, W_pad, E],
 // x [W, T], ids [U, T], weights [U, T], scale? [E], gate_bias? [F, E],
 // up_bias? [F, E], down_bias? [W, E]): MoeExpertsParams: the routed experts

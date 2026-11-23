@@ -132,6 +132,7 @@ enum class LlmpOp : std::uint8_t {
   kQsaAttn,
   kQuantizeQ8,
   kMmvqPrepared,
+  kMmvqMoe,
   kVecQ,
   kDsv4Route,
   kDsv4Combine,
@@ -1673,7 +1674,13 @@ inline constexpr std::int64_t kVecQTokens = 8;
 inline constexpr std::int64_t kVecQMaxTokens = 16;
 inline constexpr std::int64_t kDsv4HcChunks = 256;
 inline constexpr std::int64_t kDsv4HcChunkThreads = 64;  // a hc_mix block's threads
-enum class VecQGlu : std::int32_t { kNone = 0, kSwiglu = 1, kSwigluClamp = 2, kGeGlu = 3 };
+enum class VecQGlu : std::int32_t {
+  kNone = 0,
+  kSwiglu = 1,
+  kSwigluClamp = 2,
+  kGeGlu = 3,
+  kSwiGluOai = 4,
+};
 // `x` F32 [k, rows, planes]: I8, the Q8_1 blocks of rows · planes rows.
 ggml_tensor* QuantizeQ8(ggml_context* context, ggml_tensor* x);
 // Dense: `weights` [k, n], `q8` of [k, tokens]: F32 [n, tokens]. Grouped
@@ -1682,12 +1689,16 @@ ggml_tensor* QuantizeQ8(ggml_context* context, ggml_tensor* x);
 // `weights` [k, n, experts] at their stride, `ids` I32 [used, tokens]; `q8`
 // of [k, tokens] (each token's row serves its slots) or, with `per_slot`,
 // of [k, used, tokens]: F32 [n, used, tokens]. `gate` (optional): weights of
-// `weights`' type, shape and strides; the result is glu(gate · x, weights · x).
+// `weights`' type, shape and strides; the result is glu(gate · x + g_bias,
+// weights · x + w_bias). `w_bias` / `g_bias` (optional, routed only): F32
+// [n, experts] packed per-expert biases.
 // kGeGlu uses the pinned GELU-tanh and requires a zero clamp limit.
+// kSwiGluOai uses alpha = 1.702 and positive finite clamp limit.
 // Callers opt into it; ordinary products plus split GeGLU remain the fallback.
 ggml_tensor* VecQ(ggml_context* context, ggml_tensor* weights, ggml_tensor* q8, ggml_tensor* ids,
                   std::int64_t tokens, bool per_slot, ggml_tensor* gate = nullptr,
-                  VecQGlu glu = VecQGlu::kNone, float limit = 0.0f);
+                  VecQGlu glu = VecQGlu::kNone, float limit = 0.0f,
+                  ggml_tensor* w_bias = nullptr, ggml_tensor* g_bias = nullptr);
 // A vecq node takes the configuration a one-token product of its shape
 // takes (its rows, warps and reduction), whatever its tokens: each token's
 // sums then equal a one-token step's bit for bit (a wave of one-row steps). A dense product without
@@ -1766,6 +1777,27 @@ ggml_tensor* MmvqPrepared(ggml_context* context, ggml_tensor* weights, ggml_tens
 std::expected<ggml_tensor, KernelFailure> MmvqPreparedOriginal(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckMmvqPrepared(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMmvqPrepared(LaunchContext& launch, ggml_tensor* node);
+
+// Routed MMVQ / mul_mat_vec_q_moe with fused gate+GLU and/or per-expert F32
+// bias (F4c). `weights` [k, n, experts], `x` F32 [k, tokens] (GLU) or
+// [k, b1, tokens] (Add), `ids` I32 [used, tokens], optional `gate`, `w_bias`
+// [n, experts], `g_bias` [n, experts]. `glu_op` is ggml_glu_op when `gate` is
+// non-null, else -1.
+struct MmvqMoeUnpacked {
+  ggml_tensor original{};  // synthetic GGML_OP_MUL_MAT_ID descriptor for CheckMulMatIdQ / Plan
+  ggml_tensor x3d{};       // 3D [k, b1, tokens] view of x
+  const ggml_tensor* gate = nullptr;
+  const ggml_tensor* w_bias = nullptr;
+  const ggml_tensor* g_bias = nullptr;
+  int glu_op = -1;
+  float glu_limit = 0.0f;
+};
+ggml_tensor* MmvqMoe(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
+                     ggml_tensor* gate, ggml_tensor* w_bias, ggml_tensor* g_bias, int glu_op,
+                     float glu_limit);
+std::expected<MmvqMoeUnpacked, KernelFailure> MmvqMoeOriginal(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckMmvqMoe(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunMmvqMoe(LaunchContext& launch, ggml_tensor* node);
 
 std::expected<void, KernelFailure> CheckQuantizeQ8(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node);

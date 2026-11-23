@@ -64,6 +64,8 @@ std::optional<Match> MoeGluMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MoeCombineMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> VecQGluMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> GroupedGluMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> MulMatIdGluMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> MulMatIdAddMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> Mxfp8InputsMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> TrellisProductsMatch(const MatchContext& c, ir::NodeId anchor);
 // Round 1 (over round 0's result).

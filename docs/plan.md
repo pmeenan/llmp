@@ -762,8 +762,18 @@ D1, D2 and T9 landed; details in the audit above):
       (`GGML_MAX_SRC` 12, patch 0023); gpt-oss C2 +6.0%, C4 +3.3% (1.67 of the
       2.2 ms a C4 step), greedy rule passes at C2/C4
       ([F4a](experiments/m35-f4a-owner-sinks/README.md))*; host turnaround between
-      decode steps (6.2-7.3 ms idle against 4.1 ms; the C8 gap); MMVQ bias/GLU
-      fusion (`mul_mat_vec_q_moe`: 2 expert launches a layer against 4 + 3).
+      decode steps (6.2-7.3 ms idle against 4.1 ms; the C8 gap); ~~MMVQ bias/GLU
+      fusion (`mul_mat_vec_q_moe`: 2 expert launches a layer against 4 + 3)~~
+      *done (F4c, 2026-11-22): `ggml.mul_mat_id_glu.mmvq_fused` and
+      `ggml.mul_mat_id_add.mmvq_fused` over upstream `mul_mat_vec_q_moe` /
+      `mul_mat_vec_q<type, 1, true>` (round 2, after `vecq_inputs`), plus
+      warp-rows (`v4`) for 1-token K-quant routed `VecQ` GLU (`+11.4%` operator
+      on `Q4_K`); GB10 operator microbenchmark (`f4c-mrun3`) `+9.8–25.1%` on
+      `Q4_K` GLU (`T=1..4`) and `+9.9–13.6%` on `Q4_K` down+bias (`T=1..8`),
+      `+2.1–4.6%` on `MXFP4` MMVQ; matched 3-rep E2E A/B (`f4c-ab7`)
+      `GLM-4.7-Flash Q4_K_M` C1 `+1.74%` (`69.79 -> 71.01 tok/s`, disjoint,
+      bit-exact), C2/C4/C8 and `gpt-oss-20b MXFP4` C1/C2/C4/C8/8K neutral and
+      bit-exact (`VecQ` `kBias`/`MXFP4` GLU declined where occupancy loses)*.
 - [ ] **G5** recover the 3-4% prefill cost of exact declared-F32 products:
       profile the PREC_F32 roles, test each (except routers and gates) under
       TF32 against truth on DSv4 and Qwen3.8, and where neutral add a declared

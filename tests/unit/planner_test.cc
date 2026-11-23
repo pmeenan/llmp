@@ -416,6 +416,8 @@ constexpr MutationExempt kMutationExempt[] = {
     {"prepared_head_gate", kNotWired},
     {"vecq_glu", kNotWired},
     {"grouped_glu", kNotWired},
+    {"mul_mat_id_glu", kNotWired},
+    {"mul_mat_id_add", kNotWired},
     {"bf16_inputs", kNotWired},
     {"vecq_inputs", kNotWired},
 };
@@ -8038,6 +8040,12 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.QuantizedGluAuthenticatesBothProductsAndPreparedCompoundOperands"},
       {"grouped_glu", "PlannerPatternCoverageTest.GroupedGluTakesOnlyBothRoutedProductsOfOneInput",
        "PlannerPatternCoverageTest.GroupedGluTakesOnlyBothRoutedProductsOfOneInput"},
+      {"mul_mat_id_glu",
+       "PlannerPatternCoverageTest.MulMatIdGluAndAddFuseRoutedExpertsWithOptionalBiases",
+       "PlannerPatternCoverageTest.MulMatIdGluAndAddFuseRoutedExpertsWithOptionalBiases"},
+      {"mul_mat_id_add",
+       "PlannerPatternCoverageTest.MulMatIdGluAndAddFuseRoutedExpertsWithOptionalBiases",
+       "PlannerPatternCoverageTest.MulMatIdGluAndAddFuseRoutedExpertsWithOptionalBiases"},
       {"mxfp8_inputs", "PlannerPatternCoverageTest.Mxfp8InputsRequireEncodedWeightsAndPreparation",
        "PlannerPatternCoverageTest.Mxfp8InputsRequireEncodedWeightsAndPreparation"},
       {"selected_mxfp8_inputs",
@@ -8215,6 +8223,111 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
   }
   std::ranges::sort(mutation_covered);
   EXPECT_EQ(mutation_covered, registered);
+}
+
+TEST(PlannerPatternCoverageTest, MulMatIdGluAndAddFuseRoutedExpertsWithOptionalBiases) {
+  auto f32_mmid = [](const ex::CapabilityQuery& q) {
+    return q.operands.size() > 1 && q.operands[1].encoding == Encoding::kF32;
+  };
+  auto mmvq_rows = [](const ex::CapabilityQuery& q) { return q.rows >= 1 && q.rows <= 8; };
+  std::vector<ex::Implementation> impls = {
+      Fake("mmvq.id", {.op = ir::Primitive(Op::kMatMulId), .accepts = f32_mmid}),
+      Fake("add.id", {.op = ir::Fused(FusedKind::kAddId)}),
+      Fake("glu", {.op = ir::Primitive(Op::kGlu)}),
+      Fake("reshape", {.op = ir::Primitive(Op::kReshape)}),
+      Fake("mmvq.id.glu", {.op = ir::Fused(FusedKind::kMatMulIdGlu), .accepts = mmvq_rows}),
+      Fake("mmvq.id.add", {.op = ir::Fused(FusedKind::kMatMulIdAdd), .accepts = mmvq_rows}),
+  };
+  auto reg = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  const auto build_moe = [](std::uint64_t rows, ir::GluParams glu, bool with_bias,
+                            bool extra_reader = false) {
+    ir::Builder b;
+    constexpr std::uint64_t kK = 256, kN = 256, kE = 8, kU = 2;
+    const format::TensorFormat w_fmt{
+        .encoding = Encoding::kMxfp4, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({kK, kN, kE})};
+    const format::TensorFormat d_fmt{
+        .encoding = Encoding::kMxfp4, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({kN, kK, kE})};
+    const auto gate_w = b.Weight(w_fmt, {.role = 0, .layer = 0});
+    const auto up_w = b.Weight(w_fmt, {.role = 1, .layer = 0});
+    const auto down_w = b.Weight(d_fmt, {.role = 2, .layer = 0});
+    const auto gb = with_bias ? b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kN, kE})),
+                                         {.role = 3, .layer = 0})
+                              : TensorId{};
+    const auto ub = with_bias ? b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kN, kE})),
+                                         {.role = 4, .layer = 0})
+                              : TensorId{};
+    const auto db = with_bias ? b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({kK, kE})),
+                                         {.role = 5, .layer = 0})
+                              : TensorId{};
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kK, rows})), "x");
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({kU, rows})), "ids");
+    const auto xr = b.Reshape(x, ir::ShapeOf({kK, 1, rows}));
+    auto g = b.MatMulId(gate_w, xr, ids);
+    auto u = b.MatMulId(up_w, xr, ids);
+    if (with_bias) {
+      const auto gbf = b.Reshape(gb, ir::ShapeOf({kN, kE}));
+      const auto ubf = b.Reshape(ub, ir::ShapeOf({kN, kE}));
+      const std::array<ir::TensorId, 3> gs{g, gbf, ids};
+      const std::array<ir::TensorId, 3> us{u, ubf, ids};
+      g = b.Fused(FusedKind::kAddId, gs)[0];
+      u = b.Fused(FusedKind::kAddId, us)[0];
+    }
+    const auto act = b.Glu(g, u, glu);
+    auto out = b.MatMulId(down_w, act, ids);
+    if (with_bias) {
+      const auto dbf = b.Reshape(db, ir::ShapeOf({kK, kE}));
+      const std::array<ir::TensorId, 3> ds{out, dbf, ids};
+      out = b.Fused(FusedKind::kAddId, ds)[0];
+    }
+    b.Output(out);
+    if (extra_reader) b.Output(g);
+    return std::move(b).Finish();
+  };
+
+  Policy no_grouped;
+  no_grouped.disabled.emplace_back("grouped_glu");
+
+  // Positive: biased SwiGLU-OAI at 1, 2, 4, 8 rows fuses into 2 MMVQ MoE launches.
+  for (const std::uint64_t rows : {1ULL, 2ULL, 4ULL, 8ULL}) {
+    auto g = build_moe(rows, {.kind = ir::GluKind::kSwiGluOai, .limit = 7.0F}, true);
+    ASSERT_TRUE(g) << g.error().detail;
+    auto plan = Plan(g->Clone(), *reg, gb10, no_grouped);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_glu", &Applied::pattern), 1)
+        << "rows=" << rows;
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_add", &Applied::pattern), 1)
+        << "rows=" << rows;
+  }
+  // Positive: unbiased SwiGLU / GeGLU / SwiGLU-clamp fuse gate+up+GLU via mul_mat_id_glu.
+  for (const ir::GluParams glu :
+       {ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+        ir::GluParams{.kind = ir::GluKind::kGeGluTanh},
+        ir::GluParams{.kind = ir::GluKind::kSwiGluClamp, .limit = 7.0F}}) {
+    auto g = build_moe(4, glu, false);
+    ASSERT_TRUE(g) << g.error().detail;
+    auto plan = Plan(g->Clone(), *reg, gb10, no_grouped);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_glu", &Applied::pattern), 1);
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_add", &Applied::pattern), 0);
+  }
+  // Refusal: extra reader on gate output prevents mul_mat_id_glu; rows > 8 refuses MMVQ fusion.
+  {
+    auto g = build_moe(4, {.kind = ir::GluKind::kSwiGluOai, .limit = 7.0F}, true, true);
+    ASSERT_TRUE(g) << g.error().detail;
+    auto plan = Plan(g->Clone(), *reg, gb10, no_grouped);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_glu", &Applied::pattern), 0);
+  }
+  {
+    auto g = build_moe(12, {.kind = ir::GluKind::kSwiGluOai, .limit = 7.0F}, true);
+    ASSERT_TRUE(g) << g.error().detail;
+    auto plan = Plan(g->Clone(), *reg, gb10, no_grouped);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_glu", &Applied::pattern), 0);
+    EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_add", &Applied::pattern), 0);
+  }
 }
 
 }  // namespace

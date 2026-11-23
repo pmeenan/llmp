@@ -1837,15 +1837,33 @@ Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
 
 Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(4, 4)) {
+  if (!d.need(4, 6)) {
     return {};
   }
   const auto p = Get<MoeExpertsParams>(params);
   const TensorDesc xt = d.t(d.s(2));
   const TensorId x = b.Reshape(d.Packed(d.s(2)), S(xt.ne(0), 1, xt.ne(1)));
-  const TensorId gate = b.MatMulId(d.s(0), x, d.s(3));
-  const TensorId up = b.MatMulId(d.s(1), x, d.s(3));
+  TensorId gate = b.MatMulId(d.s(0), x, d.s(3));
+  if (d.s(4).valid()) {
+    const std::array<TensorId, 3> bs{gate, d.s(4), d.s(3)};
+    gate = b.Fused(FusedKind::kAddId, bs)[0];
+  }
+  TensorId up = b.MatMulId(d.s(1), x, d.s(3));
+  if (d.s(5).valid()) {
+    const std::array<TensorId, 3> bs{up, d.s(5), d.s(3)};
+    up = b.Fused(FusedKind::kAddId, bs)[0];
+  }
   return One(b.Glu(gate, up, p.glu));
+}
+
+Outputs DecomposeMatMulIdAdd(D& d, const ParamBytes& /*params*/) {
+  Builder& b = d.b();
+  if (!d.need(4, 4)) {
+    return {};
+  }
+  const TensorId prod = b.MatMulId(d.s(0), d.s(1), d.s(2));
+  const std::array<TensorId, 3> bs{prod, d.s(3), d.s(2)};
+  return One(b.Fused(FusedKind::kAddId, bs)[0]);
 }
 
 Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {

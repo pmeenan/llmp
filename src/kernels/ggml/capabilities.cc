@@ -367,6 +367,16 @@ constexpr std::array<Rule, 3> kQuantExperts = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kQuantExpertsGlu = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kI32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kQuantExpertsAdd = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kNvfp4Experts = {
     {{.operand = 0, .encodings = kQuantizedNvfp4, .layouts = kNvfp4Ggml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -515,6 +525,11 @@ constexpr std::array<Rule, 4> kVecQExpertsGlu = {
      {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 2, .encodings = kQ8_1, .layouts = kGgml},
      {.operand = 3, .encodings = kI32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kVecQExpertsAdd = {
+    {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
+     {.operand = 1, .encodings = kQ8_1, .layouts = kGgml},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 7> kGatedDeltaStepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -897,6 +912,133 @@ bool AcceptsQuantGeGlu(const ex::CapabilityQuery& q) {
   return QuantGlu(q, ir::GluKind::kGeGluTanh);
 }
 bool AcceptsQuantSwiGlu(const ex::CapabilityQuery& q) { return QuantGlu(q, ir::GluKind::kSwiGlu); }
+
+bool ExpertBiasValid(const ex::OperandFormat* bias, std::uint64_t n, std::uint64_t experts) {
+  if (bias == nullptr) return true;
+  if (bias->encoding != Encoding::kF32 || bias->layout != Layout::kDense || bias->ne[0] != n ||
+      bias->ne[1] != experts || bias->ne[2] != 1 || bias->ne[3] != 1) {
+    return false;
+  }
+  if (bias->memory) {
+    const auto pitch = n * sizeof(float);
+    const auto bytes = pitch * experts;
+    if (bias->memory->nb != std::array<std::uint64_t, 4>{sizeof(float), pitch, bytes, bytes}) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Upstream get_mmvq_mmid_max_batch(type, cc) on NVIDIA (mmvq.cu:150-296):
+// Volta (cc 700) and Ada+ (arch >= 89) support up to 8; Turing/Ampere
+// (75 <= arch < 89) and Pascal-older (arch < 75) have per-quant caps.
+std::uint64_t MmvqMmidMaxBatch(Encoding encoding, std::uint32_t arch) {
+  switch (arch * 10) {
+    case 700:  // Volta (GGML_CUDA_CC_VOLTA)
+      return 8;
+    default:
+      break;
+  }
+  if (arch >= 89) return 8;
+  if (arch >= 75) {
+    switch (encoding) {
+      case Encoding::kIQ2_S:
+      case Encoding::kIQ3_XXS:
+      case Encoding::kMxfp4:
+      case Encoding::kQ2_K:
+        return 7;
+      case Encoding::kIQ3_S:
+        return 6;
+      case Encoding::kQ3_K:
+        return 5;
+      default:
+        return 8;
+    }
+  }
+  switch (encoding) {
+    case Encoding::kIQ1_S:
+    case Encoding::kIQ1_M:
+    case Encoding::kIQ4_NL:
+    case Encoding::kQ4_0:
+    case Encoding::kQ4_1:
+    case Encoding::kQ5_0:
+    case Encoding::kQ5_1:
+      return 6;
+    case Encoding::kIQ2_XS:
+    case Encoding::kIQ2_XXS:
+    case Encoding::kIQ4_XS:
+    case Encoding::kQ4_K:
+    case Encoding::kQ5_K:
+      return 5;
+    case Encoding::kIQ2_S:
+    case Encoding::kIQ3_S:
+    case Encoding::kIQ3_XXS:
+    case Encoding::kMxfp4:
+    case Encoding::kQ2_K:
+    case Encoding::kQ3_K:
+    case Encoding::kQ6_K:
+    case Encoding::kQ8_0:
+      return 4;
+    default:
+      return 8;
+  }
+}
+
+bool AcceptsMulMatIdVecQGlu(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q)) return false;
+  const auto p = ParamsOf<ir::MoeExpertsParams>(q);
+  if (!p || p->glu.swapped || p->scale_input || !std::isfinite(p->glu.limit)) return false;
+  const bool glu_ok =
+      ((p->glu.kind == ir::GluKind::kSwiGlu || p->glu.kind == ir::GluKind::kGeGluTanh) &&
+       p->glu.limit == 0.0F) ||
+      (p->glu.kind == ir::GluKind::kSwiGluClamp && p->glu.limit > 0.0F) ||
+      (p->glu.kind == ir::GluKind::kSwiGluOai && p->glu.limit == 7.0F);
+  if (!glu_ok) return false;
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  const auto* x = Operand(q, 2);
+  const auto* ids = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!gate || !up || !x || !ids || gate->encoding != up->encoding ||
+      gate->layout != up->layout || gate->ne != up->ne || gate->ne[3] != 1 ||
+      x->ne[0] != gate->ne[0] || x->ne[1] != q.rows || x->ne[2] != 1 || x->ne[3] != 1 ||
+      ids->ne[0] < 1 || ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1) {
+    return false;
+  }
+  if (q.rows > MmvqMmidMaxBatch(gate->encoding, q.arch)) return false;
+  // Measured on GB10 (F4c, f4c-mrun3): mul_mat_vec_q_moe<type, 2, true> with
+  // use_gate=true wins at rows <= 2 for MXFP4 and rows <= 4 for K-quants, and
+  // spills past that (where bias-only mul_mat_id_add still wins through rows=8).
+  if (gate->encoding == Encoding::kMxfp4 ? q.rows > 2 : q.rows > 4) return false;
+  if (out != nullptr && (out->encoding != Encoding::kF32 || out->layout != Layout::kDense)) {
+    return false;
+  }
+  if (gate->memory && up->memory && gate->memory->nb != up->memory->nb) return false;
+  return ExpertBiasValid(Operand(q, 4), gate->ne[1], gate->ne[2]) &&
+         ExpertBiasValid(Operand(q, 5), gate->ne[1], gate->ne[2]);
+}
+
+bool AcceptsMulMatIdVecQAdd(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.arch <= 60 || q.rows < 1 || q.rows > 8 || !Routed(q)) return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* bias = Operand(q, 3);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!w || !x || !ids || !bias || w->ne[3] != 1 || x->ne[0] != w->ne[0] || x->ne[2] != q.rows ||
+      x->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[1] != q.rows || ids->ne[2] != 1 ||
+      ids->ne[3] != 1 || (x->ne[1] != 1 && x->ne[1] != ids->ne[0])) {
+    return false;
+  }
+  if (q.rows > MmvqMmidMaxBatch(w->encoding, q.arch)) return false;
+  // On Blackwell, MXFP4 at rows > 4 prefers tensor-core MMQ over vector MMVQ
+  // (F4c, f4c-ab6: forcing MXFP4 rows=8 into MMVQ regressed gpt-oss-20b C8 by -5.8%).
+  if (w->encoding == Encoding::kMxfp4 && q.rows > 4) return false;
+  if (out != nullptr && (out->encoding != Encoding::kF32 || out->layout != Layout::kDense)) {
+    return false;
+  }
+  return ExpertBiasValid(bias, w->ne[1], w->ne[2]);
+}
 
 // The GLU node's kind, of two sources (split), not swapped.
 bool Glu(const ex::CapabilityQuery& q, ir::GluKind kind) {
@@ -4074,7 +4216,8 @@ bool VecQGluFormula(const ex::CapabilityQuery& q) {
     return true;
   }
   return glu && !glu->swapped && std::isfinite(glu->limit) &&
-         ((glu->kind == ir::GluKind::kSwiGluClamp && glu->limit > 0.0F) ||
+         (((glu->kind == ir::GluKind::kSwiGluClamp || glu->kind == ir::GluKind::kSwiGluOai) &&
+           glu->limit > 0.0F) ||
           ((glu->kind == ir::GluKind::kSwiGlu || glu->kind == ir::GluKind::kGeGluTanh) &&
            glu->limit == 0.0F));
 }
@@ -4089,13 +4232,30 @@ bool AcceptsVecQ(const ex::CapabilityQuery& q) {
 // expert. Intermediate repeating-slot counts require the ordinary fallback.
 bool AcceptsVecQRouted(const ex::CapabilityQuery& q) {
   const bool glu = q.op == ir::Fused(FusedKind::kMatMulIdGlu);
+  const bool add = q.op == ir::Fused(FusedKind::kMatMulIdAdd);
+  const auto* w = Operand(q, 0);
   const auto* x = Operand(q, glu ? 2 : 1);
   const auto* ids = Operand(q, glu ? 3 : 2);
-  if (!VecQ(q) || !VecQGluFormula(q) || !x || !ids || q.rows < 1 || q.rows > MaxVecQRows(q) ||
-      ids->ne[0] < 1 || ids->ne[0] > 128 / q.rows || ids->ne[1] != q.rows || ids->ne[2] != 1 ||
-      ids->ne[3] != 1 || x->ne[0] != q.k || x->ne[3] != 1)
+  if (!VecQ(q) || !VecQGluFormula(q) || !w || !x || !ids || q.rows < 1 ||
+      q.rows > MaxVecQRows(q) || ids->ne[0] < 1 || ids->ne[0] > 128 / q.rows ||
+      ids->ne[1] != q.rows || ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[0] != q.k ||
+      x->ne[3] != 1)
     return false;
-  if (glu) return x->ne[1] == q.rows && x->ne[2] == 1;
+  if (glu) {
+    if (x->ne[1] != q.rows || x->ne[2] != 1) return false;
+    // Measured on GB10 (F4c, f4c-mrun3): VecQ's fused GLU on MXFP4 and VecQ's
+    // kBias=true epilogue lose to unfused VecQ (+AddId) on occupancy; only
+    // unbiased non-MXFP4 routed GLU wins in VecQ (+8.7% to +11.3% on Q4_K).
+    if (w->encoding == Encoding::kMxfp4 || Operand(q, 4) != nullptr || Operand(q, 5) != nullptr) {
+      return false;
+    }
+    return true;
+  }
+  if (add) {
+    // Measured on GB10 (F4c, f4c-mrun3): VecQ kBias=true loses to
+    // VecQ(kBias=false) + AddId; bias-only fusion wins in ggml.mul_mat_id_add.mmvq_fused.
+    return false;
+  }
   return (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == q.rows;
 }
 // validate_ext.cc CheckGetRowsExt: GGML's decoder has no NVFP4 or
@@ -4846,7 +5006,7 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
       .priority = static_cast<std::uint16_t>(
           priority + ((op.op == Op::kMatMul || op.op == Op::kMatMulId || op.op == Op::kGetRows ||
                        op.op == Op::kAdd || op.fused == FusedKind::kMatMulGlu ||
-                       op.fused == FusedKind::kMatMulIdGlu)
+                       op.fused == FusedKind::kMatMulIdGlu || op.fused == FusedKind::kMatMulIdAdd)
                           ? kNativeProductPriority
                           : 0)),
       .batch = batch,
@@ -4938,6 +5098,7 @@ constexpr std::string_view kVecQDenseName = "llmp.vecq.dense";
 constexpr std::string_view kVecQGluName = "llmp.vecq.glu";
 constexpr std::string_view kVecQExpertsName = "llmp.vecq.experts";
 constexpr std::string_view kVecQExpertsGluName = "llmp.vecq.experts_glu";
+constexpr std::string_view kVecQExpertsAddName = "llmp.vecq.experts_add";
 template <Mxfp8VecSchedule schedule>
 constexpr ex::Capability Mxfp8ScheduleCapability() {
   auto cap = Cap(P(Op::kMatMul), kMxfp8Vec, &AcceptsMxfp8Vec<schedule>, false, {}, 0,
@@ -5146,6 +5307,14 @@ const std::array kEntries = {
     // reduce (gemma_moe_fusion.h).
     Entry{kMulMatIdVecQ,
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup, 1), kBuilt},
+    Entry{kMulMatIdGluQFused,
+          Cap(F(FusedKind::kMatMulIdGlu), kQuantExpertsGlu, &AcceptsMulMatIdVecQGlu, false, {}, 1),
+          "; selectable past Pascal at 1..8 rows: routed gate+up+GLU with optional per-expert "
+          "biases via ggml_cuda_mul_mat_vec_q (mul_mat_vec_q_moe / mul_mat_vec_q<type, 1, true>)"},
+    Entry{kMulMatIdAddQFused,
+          Cap(F(FusedKind::kMatMulIdAdd), kQuantExpertsAdd, &AcceptsMulMatIdVecQAdd, false, {}, 1),
+          "; selectable past Pascal at 1..8 rows: routed product + per-expert bias via "
+          "ggml_cuda_mul_mat_vec_q (mul_mat_vec_q_moe / mul_mat_vec_q<type, 1, true>)"},
     Entry{kMulMatIdQ, Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup),
           kBuilt},
     Entry{"ggml.mul_mat_id.mmvq_rows",
@@ -5511,6 +5680,10 @@ const std::array kEntries = {
           Cap(F(FusedKind::kMatMulIdGlu), kVecQExpertsGlu, &AcceptsVecQRouted, false, {}, 3, {}, 0,
               kVecQSteps),
           "; selectable for the build's SASS architectures: up to 64 (token, slot) pairs"},
+    Entry{kVecQExpertsAddName,
+          Cap(F(FusedKind::kMatMulIdAdd), kVecQExpertsAdd, &AcceptsVecQRouted, false, {}, 3, {}, 0,
+              kVecQSteps),
+          "; selectable for the build's SASS architectures: up to 64 (token, slot) pairs"},
     Entry{kMulMatIdNvfp4Name,
           Cap(P(Op::kMatMulId), kNvfp4Experts, &AcceptsNvfp4Experts, false, {}, 0, {}, 0,
               kMulMatIdSteps),
@@ -5597,6 +5770,7 @@ constexpr auto kKernelVersions = std::to_array<KernelVersionEntry>({
     {kVecQGluName, 2},
     {kVecQExpertsName, 2},
     {kVecQExpertsGluName, 2},
+    {kVecQExpertsAddName, 2},
     {"llmp.vecq.grouped", 2},
 });
 }  // namespace

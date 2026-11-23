@@ -1268,6 +1268,24 @@ LLMP_GGML_RECIPE("llmp.mmvq.prepared", llmp::ir::Primitive(llmp::ir::Op::kMatMul
                  1, ([](ConstNodes n) { return CheckMmvqPrepared(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMmvqPrepared(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.mmvq.moe", llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdGlu),
+                 "ggml_cuda_mul_mat_vec_q with ids and fused gate/GLU and/or per-expert bias "
+                 "(mul_mat_vec_q_moe / mul_mat_vec_q<type, 1, true>); upstream launch",
+                 1, ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMmvqMoe(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("ggml.mul_mat_id_glu.mmvq_fused",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdGlu),
+                 "ggml_cuda_mul_mat_vec_q with ids, gate, GLU and optional per-expert biases",
+                 1, ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMmvqMoe(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("ggml.mul_mat_id_add.mmvq_fused",
+                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulIdAdd),
+                 "ggml_cuda_mul_mat_vec_q with ids and fused per-expert bias",
+                 1, ([](ConstNodes n) { return CheckMmvqMoe(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunMmvqMoe(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.vecq", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "VecQKernel<type, rows, warps, glu>: GGML's vec_dot_*_q8_1 over up to 8 tokens a "
                  "weight read, one block per distinct expert and row block; SwiGLU in the kernel",

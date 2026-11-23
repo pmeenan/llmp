@@ -2374,4 +2374,199 @@ TEST_F(Dsv4FastTest, QHeadRetainsNativeRmsAndRotaryRoundingAtLongPositions) {
   }
 }
 
+TEST_F(Dsv4FastTest, FusedMmvqAndVecQMoeMatchUnfusedAcrossGlusBiasesAndBatchSizes) {
+  constexpr std::int64_t kK = 256;
+  constexpr std::int64_t kN = 256;
+  constexpr std::int64_t kExperts = 8;
+  constexpr std::int64_t kUsed = 2;
+
+  struct GluCase {
+    const char* name;
+    ggml_glu_op ggml_op;
+    kg::VecQGlu vecq_op;
+    float limit;
+  };
+  constexpr std::array<GluCase, 4> kGlus = {{
+      {"swiglu", GGML_GLU_OP_SWIGLU, kg::VecQGlu::kSwiglu, 0.0f},
+      {"geglu", GGML_GLU_OP_GEGLU, kg::VecQGlu::kGeGlu, 0.0f},
+      {"swiglu_clamp", GGML_GLU_OP_SWIGLU_CLAMP, kg::VecQGlu::kSwigluClamp, 6.0f},
+      {"swiglu_oai", GGML_GLU_OP_SWIGLU_OAI, kg::VecQGlu::kSwiGluOai, 7.0f},
+  }};
+
+  for (const ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_K}) {
+    auto* gate_w = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts),
+                         Quantize(type, kK, kN * kExperts, 801));
+    auto* up_w = Place(ggml_new_tensor_3d(c(), type, kK, kN, kExperts),
+                       Quantize(type, kK, kN * kExperts, 802));
+    auto* down_w = Place(ggml_new_tensor_3d(c(), type, kN, kK, kExperts),
+                         Quantize(type, kN, kK * kExperts, 803));
+    kg::MarkRowPaddingReadable(gate_w);
+    kg::MarkRowPaddingReadable(up_w);
+    kg::MarkRowPaddingReadable(down_w);
+
+    auto* gate_bias = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kN, kExperts),
+                            Normal(804, static_cast<std::size_t>(kN * kExperts), 0.25f));
+    auto* up_bias = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kN, kExperts),
+                          Normal(805, static_cast<std::size_t>(kN * kExperts), 0.25f));
+    auto* down_bias = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, kExperts),
+                            Normal(806, static_cast<std::size_t>(kK * kExperts), 0.25f));
+
+    for (const std::int64_t tokens : {1, 2, 4, 8}) {
+      auto x_vals = Normal(810U + static_cast<std::uint64_t>(tokens),
+                           static_cast<std::size_t>(kK * tokens), 0.5f);
+      auto* x2d = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kK, tokens), x_vals);
+      auto* x3d = ggml_reshape_3d(c(), x2d, kK, 1, tokens);
+      TensorArena::Bind(x3d, Address(x2d));
+      std::vector<std::int32_t> routes(static_cast<std::size_t>(kUsed * tokens));
+      for (std::int64_t t = 0; t < tokens; ++t) {
+        for (std::int64_t u = 0; u < kUsed; ++u) {
+          routes[static_cast<std::size_t>(t * kUsed + u)] =
+              static_cast<std::int32_t>((t * 3 + u * 5) % kExperts);
+        }
+      }
+      auto* ids = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), routes);
+
+      for (const bool with_bias : {false, true}) {
+        ggml_tensor* gb = with_bias ? gate_bias : nullptr;
+        ggml_tensor* ub = with_bias ? up_bias : nullptr;
+
+        // 1. Upstream MMVQ / mul_mat_vec_q_moe fusion vs unfused MulMatVecQ + AddId + GLU.
+        auto* ref_g = Place(ggml_mul_mat_id(c(), gate_w, x3d, ids));
+        auto* ref_u = Place(ggml_mul_mat_id(c(), up_w, x3d, ids));
+        if (kg::PlanMulMatVecQ(launch(), ref_g).has_value()) {
+          Launched(kg::MulMatVecQ(launch(), ref_g), "mmvq ref gate");
+          Launched(kg::MulMatVecQ(launch(), ref_u), "mmvq ref up");
+          ggml_tensor* ref_g_in = ref_g;
+          ggml_tensor* ref_u_in = ref_u;
+          if (with_bias) {
+            ref_g_in = Place(ggml_add_id(c(), ref_g, gate_bias, ids));
+            ref_u_in = Place(ggml_add_id(c(), ref_u, up_bias, ids));
+            Launched(kg::AddId(launch(), ref_g_in), "mmvq ref gate bias");
+            Launched(kg::AddId(launch(), ref_u_in), "mmvq ref up bias");
+          }
+          for (const auto& gc : kGlus) {
+            ggml_tensor* ref_glu = nullptr;
+            if (gc.ggml_op == GGML_GLU_OP_SWIGLU) {
+              ref_glu = Place(ggml_swiglu_split(c(), ref_g_in, ref_u_in));
+              Launched(kg::SwiGlu(launch(), ref_glu), "mmvq ref swiglu");
+            } else if (gc.ggml_op == GGML_GLU_OP_GEGLU) {
+              ref_glu = Place(ggml_geglu_split(c(), ref_g_in, ref_u_in));
+              Launched(kg::GeGlu(launch(), ref_glu), "mmvq ref geglu");
+            } else if (gc.ggml_op == GGML_GLU_OP_SWIGLU_CLAMP) {
+              ref_glu = Place(ggml_swiglu_clamp(c(), ref_g_in, ref_u_in, gc.limit));
+              Launched(kg::SwiGluClamp(launch(), ref_glu), "mmvq ref swiglu_clamp");
+            } else {
+              ref_glu = Place(ggml_swiglu_oai(c(), ref_g_in, ref_u_in, 1.702f, gc.limit));
+              Launched(kg::SwiGluOai(launch(), ref_glu), "mmvq ref swiglu_oai");
+            }
+            auto* fused_mmvq = Place(kg::MmvqMoe(c(), up_w, x2d, ids, gate_w, ub, gb,
+                                                 static_cast<int>(gc.ggml_op), gc.limit));
+            Launched(kg::RunMmvqMoe(launch(), fused_mmvq), "fused mmvq_moe glu");
+            const auto want = Download(ref_glu);
+            const auto got = Download(fused_mmvq);
+            ASSERT_EQ(want.size(), got.size());
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < want.size(); ++i) {
+              max_diff = std::max(max_diff, std::fabs(want[i] - got[i]));
+            }
+            EXPECT_LE(max_diff, 1e-4f)
+                << "mmvq_moe type=" << ggml_type_name(type) << " tokens=" << tokens
+                << " bias=" << with_bias << " glu=" << gc.name;
+          }
+        }
+
+        // 2. llmp.vecq routed GLU + bias fusion vs unfused VecQ + AddId + GLU.
+        auto* q8 = Place(kg::QuantizeQ8(c(), x2d));
+        Launched(kg::RunQuantizeQ8(launch(), q8), "vecq quantize");
+        auto* vg = Place(kg::VecQ(c(), gate_w, q8, ids, tokens, false));
+        auto* vu = Place(kg::VecQ(c(), up_w, q8, ids, tokens, false));
+        Launched(kg::RunVecQ(launch(), vg), "vecq ref gate");
+        Launched(kg::RunVecQ(launch(), vu), "vecq ref up");
+        ggml_tensor* vg_in = vg;
+        ggml_tensor* vu_in = vu;
+        if (with_bias) {
+          vg_in = Place(ggml_add_id(c(), vg, gate_bias, ids));
+          vu_in = Place(ggml_add_id(c(), vu, up_bias, ids));
+          Launched(kg::AddId(launch(), vg_in), "vecq ref gate bias");
+          Launched(kg::AddId(launch(), vu_in), "vecq ref up bias");
+        }
+        for (const auto& gc : kGlus) {
+          ggml_tensor* ref_glu = nullptr;
+          if (gc.ggml_op == GGML_GLU_OP_SWIGLU) {
+            ref_glu = Place(ggml_swiglu_split(c(), vg_in, vu_in));
+            Launched(kg::SwiGlu(launch(), ref_glu), "vecq ref swiglu");
+          } else if (gc.ggml_op == GGML_GLU_OP_GEGLU) {
+            ref_glu = Place(ggml_geglu_split(c(), vg_in, vu_in));
+            Launched(kg::GeGlu(launch(), ref_glu), "vecq ref geglu");
+          } else if (gc.ggml_op == GGML_GLU_OP_SWIGLU_CLAMP) {
+            ref_glu = Place(ggml_swiglu_clamp(c(), vg_in, vu_in, gc.limit));
+            Launched(kg::SwiGluClamp(launch(), ref_glu), "vecq ref swiglu_clamp");
+          } else {
+            ref_glu = Place(ggml_swiglu_oai(c(), vg_in, vu_in, 1.702f, gc.limit));
+            Launched(kg::SwiGluOai(launch(), ref_glu), "vecq ref swiglu_oai");
+          }
+          auto* fused_vecq =
+              Place(kg::VecQ(c(), up_w, q8, ids, tokens, false, gate_w, gc.vecq_op, gc.limit, ub,
+                             gb));
+          Launched(kg::RunVecQ(launch(), fused_vecq), "fused vecq glu");
+          const auto want = Download(ref_glu);
+          const auto got = Download(fused_vecq);
+          ASSERT_EQ(want.size(), got.size());
+          float max_diff = 0.0f;
+          for (std::size_t i = 0; i < want.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(want[i] - got[i]));
+          }
+          EXPECT_LE(max_diff, 1e-4f)
+              << "vecq_glu type=" << ggml_type_name(type) << " tokens=" << tokens
+              << " bias=" << with_bias << " glu=" << gc.name;
+        }
+      }
+
+      // 3. Down + bias fusion: both llmp.mmvq.moe and llmp.vecq against unfused + AddId.
+      auto act_vals = Normal(820U + static_cast<std::uint64_t>(tokens),
+                             static_cast<std::size_t>(kN * kUsed * tokens), 0.5f);
+      auto* act = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kN, kUsed, tokens), act_vals);
+      auto* ref_down = Place(ggml_mul_mat_id(c(), down_w, act, ids));
+      if (kg::PlanMulMatVecQ(launch(), ref_down).has_value()) {
+        Launched(kg::MulMatVecQ(launch(), ref_down), "mmvq ref down");
+        auto* ref_down_add = Place(ggml_add_id(c(), ref_down, down_bias, ids));
+        Launched(kg::AddId(launch(), ref_down_add), "mmvq ref down bias");
+        auto* fused_down_mmvq =
+            Place(kg::MmvqMoe(c(), down_w, act, ids, nullptr, down_bias, nullptr, -1, 0.0f));
+        Launched(kg::RunMmvqMoe(launch(), fused_down_mmvq), "fused mmvq_moe down bias");
+        const auto want = Download(ref_down_add);
+        const auto got = Download(fused_down_mmvq);
+        ASSERT_EQ(want.size(), got.size());
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < want.size(); ++i) {
+          max_diff = std::max(max_diff, std::fabs(want[i] - got[i]));
+        }
+        EXPECT_LE(max_diff, 1e-5f)
+            << "mmvq_moe down+bias type=" << ggml_type_name(type) << " tokens=" << tokens;
+      }
+
+      auto* q8_act = Place(kg::QuantizeQ8(c(), act));
+      Launched(kg::RunQuantizeQ8(launch(), q8_act), "vecq quantize act");
+      auto* ref_vdown = Place(kg::VecQ(c(), down_w, q8_act, ids, tokens, true));
+      Launched(kg::RunVecQ(launch(), ref_vdown), "vecq ref down");
+      auto* ref_vdown_add = Place(ggml_add_id(c(), ref_vdown, down_bias, ids));
+      Launched(kg::AddId(launch(), ref_vdown_add), "vecq ref down bias");
+      auto* fused_vdown = Place(kg::VecQ(c(), down_w, q8_act, ids, tokens, true, nullptr,
+                                         kg::VecQGlu::kNone, 0.0f, down_bias, nullptr));
+      Launched(kg::RunVecQ(launch(), fused_vdown), "fused vecq down bias");
+      {
+        const auto want = Download(ref_vdown_add);
+        const auto got = Download(fused_vdown);
+        ASSERT_EQ(want.size(), got.size());
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < want.size(); ++i) {
+          max_diff = std::max(max_diff, std::fabs(want[i] - got[i]));
+        }
+        EXPECT_LE(max_diff, 1e-5f)
+            << "vecq down+bias type=" << ggml_type_name(type) << " tokens=" << tokens;
+      }
+    }
+  }
+}
+
 }  // namespace

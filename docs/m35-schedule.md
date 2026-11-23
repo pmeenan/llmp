@@ -113,7 +113,7 @@ plan routes to the owner although rule 3 would not.
 | F16f (done 4a8eb4eb, bda2ccea) | E2B Q8_0 PPL fails with FA on (MMA path suspect) | S-M | F | FA; after G4 | no | frontier |
 | F4a | Sinks operand on `fused.owner_attention` / `flash_attn_ext.owners*` (+2.2 ms a C4 step, gpt-oss) | M | F, X | FA; after K2 | no | frontier |
 | F4b | Host turnaround between decode steps (6.2-7.3 ms idle vs 4.1 ms; the C8 gap) | M | F, X | runtime step loop; touches every model's decode, so time Gemma and gpt-oss | no | frontier |
-| F4c | MMVQ bias/GLU MoE fusion (`mul_mat_vec_q_moe`) | M | F, X | VEC; **after d3ai lands** | no | frontier |
+| F4c (done) | MMVQ bias/GLU MoE fusion (`mul_mat_vec_q_moe`): `GLM-4.7-Flash Q4_K_M` C1 +1.74% E2E (`f4c-ab7`, bit-exact), +9.8–25.1% `Q4_K` operator (`f4c-mrun3`), zero regressions | M | F, X | VEC; **after d3ai lands** | no | frontier |
 | G5 | TF32-allowed declared precision kind for PREC_F32 roles where neutral (DSv4, Qwen3.8) | M | F, X | numerics (D-126), `cublas.cc` (**D5 conflict**), PINS; after d3ai and D5 | no | frontier |
 | G6 (+G6c) | Q8_1-activation FP4 MMQ prefill within 10% of FP4 | L | X | **external: GGML v0.10.0 via D3b**; MMQ | no | frontier |
 | G7/G8 | G8 batch the ~24k pool-regrowth creates after a load; G7 prove or drop per-step churn | M | F, X (swap table first-output) | POOL, heavy path | no | frontier |

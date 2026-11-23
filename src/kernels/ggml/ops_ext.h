@@ -75,6 +75,9 @@ std::expected<void, KernelFailure> MulMatVecQ(LaunchContext& launch, ggml_tensor
 // as a graph activation. Validates the original device route; no pool draw.
 std::expected<std::uint64_t, KernelFailure> PlanMmvqPrepared(const LaunchContext& launch,
                                                              const ggml_tensor* node);
+// Upstream MMVQ / mul_mat_vec_q_moe with fused gate/GLU and/or per-expert bias.
+std::expected<std::uint64_t, KernelFailure> PlanMmvqMoe(const LaunchContext& launch,
+                                                        const ggml_tensor* node);
 std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* node);
 // The MMQ stream-k launch's column group (third_party/patches/ggml/0014).
 // Dense products whose activation sweep outgrows half the device's L2 take

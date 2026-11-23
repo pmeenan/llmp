@@ -38,6 +38,9 @@ struct VecQDesc {
   int dst_slot = 0;
   int glu = 0;  // VecQGlu
   float limit = 0.0f;
+  const float* w_bias = nullptr;  // optional per-expert F32 [nrows, experts] bias for w
+  const float* g_bias = nullptr;  // optional per-expert F32 [nrows, experts] bias for g
+  int bias_expert = 0;            // floats between experts in w_bias / g_bias
 };
 
 // The launch configurations built (for measurement): -1 is the default

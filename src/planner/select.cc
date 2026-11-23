@@ -368,6 +368,11 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
       case FusedKind::kMatMulIdGlu:
       case FusedKind::kMoeExperts:
         return Product(s0, At(sources, 2));
+      case FusedKind::kMatMulIdAdd: {
+        const ir::TensorDesc* b = At(sources, 1);
+        if (s0 == nullptr || b == nullptr) return {};
+        return {.rows = b->ne(2), .k = b->ne(0), .n = s0->ne(1)};
+      }
       case FusedKind::kRoutedExperts:
         return Product(s0, At(sources, 3));
       case FusedKind::kPreparedI16Product:
@@ -829,6 +834,8 @@ std::optional<NumericalQualification> SelectionView::Qualification(
       node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
       node.key == ir::Fused(FusedKind::kPreparedFp8Product))
     anchor = ir::Primitive(Op::kMatMul);
+  if (node.key == ir::Fused(FusedKind::kMatMulIdAdd))
+    anchor = ir::Primitive(Op::kMatMulId);
   if (NumericalOperands(node) == 2) {
     // The fused output has no independent authority for its second product.
     // Project each product's actual K/N from that operand, with the shared
@@ -841,6 +848,7 @@ std::optional<NumericalQualification> SelectionView::Qualification(
   const bool product_node = node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
                             node.key == ir::Fused(FusedKind::kPreparedFp4Product) ||
                             node.key == ir::Fused(FusedKind::kPreparedFp8Product) ||
+                            node.key == ir::Fused(FusedKind::kMatMulIdAdd) ||
                             node.key == ir::Primitive(Op::kMatMul) ||
                             node.key == ir::Primitive(Op::kMatMulId) ||
                             NumericalOperands(node) == 2;

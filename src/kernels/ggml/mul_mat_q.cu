@@ -546,6 +546,53 @@ std::expected<void, KernelFailure> RunMmvqPrepared(LaunchContext& launch, ggml_t
   });
 }
 
+std::expected<std::uint64_t, KernelFailure> PlanMmvqMoe(const LaunchContext& launch,
+                                                        const ggml_tensor* node) {
+  auto unpacked = MmvqMoeOriginal(node);
+  if (!unpacked) return std::unexpected(unpacked.error());
+  if (Device(launch).cc <= GGML_CUDA_CC_PASCAL) {
+    return Rejected("fused MMVQ MoE requires compute capability past Pascal");
+  }
+  // Fix up src[1] pointer to point at our local x3d copy before passing to PlanMulMatVecQ.
+  unpacked->original.src[1] = &unpacked->x3d;
+  if (unpacked->original.ne[2] > get_mmvq_mmid_max_batch(unpacked->original.src[0]->type,
+                                                         Device(launch).cc)) {
+    return Rejected("fused MMVQ MoE exceeds device MMVQ MoE max batch");
+  }
+  auto scratch = PlanMulMatVecQ(launch, &unpacked->original);
+  if (!scratch) return std::unexpected(scratch.error());
+  if (unpacked->gate != nullptr) {
+    ggml_tensor gate_op = unpacked->original;
+    gate_op.src[0] = const_cast<ggml_tensor*>(unpacked->gate);
+    if (auto rows = CheckMmvqRowFootprint(&gate_op, MmvqRowsPerBlock(launch, &gate_op)); !rows) {
+      return std::unexpected(rows.error());
+    }
+  }
+  return scratch;
+}
+
+std::expected<void, KernelFailure> RunMmvqMoe(LaunchContext& launch, ggml_tensor* node) {
+  auto scratch = PlanMmvqMoe(launch, node);
+  if (!scratch) return std::unexpected(scratch.error());
+  auto unpacked = MmvqMoeOriginal(node);
+  if (!unpacked) return std::unexpected(unpacked.error());
+  return launch.Run(base::Bytes(*scratch),
+                    [node, x3d = unpacked->x3d, gate = unpacked->gate, w_bias = unpacked->w_bias,
+                     g_bias = unpacked->g_bias, glu_op = unpacked->glu_op,
+                     glu_limit = unpacked->glu_limit](ggml_backend_cuda_context& context) mutable {
+                      ggml_cuda_mm_fusion_args_host fusion{};
+                      fusion.gate = gate;
+                      fusion.x_bias = w_bias;
+                      fusion.gate_bias = g_bias;
+                      if (gate != nullptr) {
+                        fusion.glu_op = static_cast<ggml_glu_op>(glu_op);
+                        fusion.glu_limit = glu_limit;
+                      }
+                      ggml_cuda_mul_mat_vec_q(context, node->src[0], &x3d, node->src[2], node,
+                                              &fusion);
+                    });
+}
+
 std::optional<int> ParseMmqColumnGroup(std::string_view text) {
   int group = 0;
   const auto parsed = std::from_chars(text.data(), text.data() + text.size(), group);

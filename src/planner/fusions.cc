@@ -3788,8 +3788,9 @@ bool RoutedMeasuredIncumbent(const MatchContext& c, const ir::Node& q) {
 }  // namespace
 
 // vecq_glu: a quantized GLU of decode rows (llmp.vecq's GLU form: dense
-// gate and up of one type and shape, or routed experts' without scales),
-// for vecq_inputs (round 1) to prepare its input.
+// gate and up of one type and shape, or routed experts' with optional
+// per-expert F32 biases and without scales), for vecq_inputs (round 1) to
+// prepare its input.
 std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kGlu) || c.taken(anchor)) {
     return std::nullopt;
@@ -3798,16 +3799,54 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
   if (gl.nsrc != 2 || !gl.src[1].valid()) {
     return std::nullopt;
   }
-  const NodeId pg = Made(c, gl.src[0]);
-  const NodeId pu = Made(c, gl.src[1]);
-  const bool dense = Is(c, pg, Op::kMatMul) && Is(c, pu, Op::kMatMul);
+  auto unwrap_add_id = [&](TensorId t, NodeId& add_out, NodeId& rs_out, TensorId& bias_out,
+                           TensorId& add_ids_out) -> NodeId {
+    const NodeId n = Made(c, t);
+    if (n.valid() && c.node(n).key == ir::Fused(FusedKind::kAddId) && !c.taken(n) &&
+        c.node(n).nsrc == 3 && Only(c, t) == anchor) {
+      const ir::Node& an = c.node(n);
+      if (Only(c, an.src[0]) == n) {
+        add_out = n;
+        bias_out = an.src[1];
+        add_ids_out = an.src[2];
+        const NodeId rs = Made(c, bias_out);
+        if (Is(c, rs, Op::kReshape) && !c.taken(rs) && Only(c, bias_out) == n) {
+          const auto& st = c.tensor(c.node(rs).src[0]);
+          const auto& dt = c.tensor(bias_out);
+          if (st.ne(0) == dt.ne(0) && st.ne(1) == dt.ne(1) && st.ne(2) == 1 && st.ne(3) == 1) {
+            rs_out = rs;
+            bias_out = c.node(rs).src[0];
+          }
+        }
+        return Made(c, an.src[0]);
+      }
+    }
+    return n;
+  };
+  NodeId gate_add{};
+  NodeId up_add{};
+  NodeId gate_bias_rs{};
+  NodeId up_bias_rs{};
+  TensorId gate_bias{};
+  TensorId up_bias{};
+  TensorId gate_add_ids{};
+  TensorId up_add_ids{};
+  const NodeId pg = unwrap_add_id(gl.src[0], gate_add, gate_bias_rs, gate_bias, gate_add_ids);
+  const NodeId pu = unwrap_add_id(gl.src[1], up_add, up_bias_rs, up_bias, up_add_ids);
+  const bool has_bias = gate_add.valid() || up_add.valid();
+  const bool dense = !has_bias && Is(c, pg, Op::kMatMul) && Is(c, pu, Op::kMatMul);
   const bool routed = Is(c, pg, Op::kMatMulId) && Is(c, pu, Op::kMatMulId);
-  if ((!dense && !routed) || c.taken(pg) || c.taken(pu) || Only(c, gl.src[0]) != anchor ||
-      Only(c, gl.src[1]) != anchor) {
+  if ((!dense && !routed) || c.taken(pg) || c.taken(pu) ||
+      (!gate_add.valid() && Only(c, gl.src[0]) != anchor) ||
+      (!up_add.valid() && Only(c, gl.src[1]) != anchor)) {
     return std::nullopt;
   }
   const ir::Node& gn = c.node(pg);
   const ir::Node& un = c.node(pu);
+  if ((gate_add.valid() && gate_add_ids != gn.src[2]) ||
+      (up_add.valid() && up_add_ids != un.src[2])) {
+    return std::nullopt;
+  }
   const auto default_product = [](const ir::Node& node) {
     const auto params = node.Params<ir::ProductParams>();
     return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
@@ -3836,6 +3875,10 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
   if (!b.Add({pg, pu, anchor})) {
     return std::nullopt;
   }
+  if (gate_add.valid() && !b.Add(gate_add)) return std::nullopt;
+  if (up_add.valid() && !b.Add(up_add)) return std::nullopt;
+  if (gate_bias_rs.valid() && !b.Add(gate_bias_rs)) return std::nullopt;
+  if (up_bias_rs.valid() && !b.Add(up_bias_rs)) return std::nullopt;
   const std::array<TensorId, 1> outs = {gl.out[0]};
   const auto glu = gl.Params<ir::GluParams>();
   if (dense) {
@@ -3857,24 +3900,48 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
       for (const NodeId q : c.readers(c.node(rs).out[0])) {
         if (!Is(c, q, Op::kMatMulId)) continue;
         // (Its GLU may be a match's already.)
-        const auto qr = c.readers(c.node(q).out[0]);
+        auto qr = c.readers(c.node(q).out[0]);
+        if (qr.size() == 1 && c.node(qr.front()).key == ir::Fused(FusedKind::kAddId)) {
+          qr = c.readers(c.node(qr.front()).out[0]);
+        }
         if (qr.size() != 1 || !Is(c, qr.front(), Op::kGlu)) return std::nullopt;
         const ir::Node& rgl = c.node(qr.front());
-        const NodeId rpg = Made(c, rgl.src[0]);
-        const NodeId rpu = Made(c, rgl.src[1]);
+        auto unwrap_r = [&](TensorId t, TensorId& rb) -> NodeId {
+          const NodeId rn = Made(c, t);
+          if (rn.valid() && c.node(rn).key == ir::Fused(FusedKind::kAddId) &&
+              c.node(rn).nsrc == 3) {
+            rb = c.node(rn).src[1];
+            return Made(c, c.node(rn).src[0]);
+          }
+          return rn;
+        };
+        TensorId rgb{};
+        TensorId rub{};
+        const NodeId rpg = unwrap_r(rgl.src[0], rgb);
+        const NodeId rpu = unwrap_r(rgl.src[1], rub);
         if (!Is(c, rpg, Op::kMatMulId) || !Is(c, rpu, Op::kMatMulId)) return std::nullopt;
         if (RoutedMeasuredIncumbent(c, c.node(rpg)) || RoutedMeasuredIncumbent(c, c.node(rpu)))
           return std::nullopt;
         const ir::MoeExpertsParams rp{
             .glu = rgl.Params<ir::GluParams>(),
             .hidden = static_cast<std::uint32_t>(c.tensor(c.node(rpg).out[0]).ne(0))};
-        const std::array<TensorId, 4> rsrc = {c.node(rpg).src[0], c.node(rpu).src[0], x,
-                                              c.node(rpg).src[2]};
-        auto rd = Descs(c, rsrc);
-        rd[2] = &prepared;
         const std::array<const ir::TensorDesc*, 1> ro = {&c.tensor(rgl.out[0])};
-        if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), rd, ro, ir::ToBytes(rp))) {
-          return std::nullopt;
+        if (rgb.valid() || rub.valid()) {
+          const std::array<TensorId, 6> rsrc = {c.node(rpg).src[0], c.node(rpu).src[0], x,
+                                                c.node(rpg).src[2], rgb, rub};
+          auto rd = Descs(c, rsrc);
+          rd[2] = &prepared;
+          if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), rd, ro, ir::ToBytes(rp))) {
+            return std::nullopt;
+          }
+        } else {
+          const std::array<TensorId, 4> rsrc = {c.node(rpg).src[0], c.node(rpu).src[0], x,
+                                                c.node(rpg).src[2]};
+          auto rd = Descs(c, rsrc);
+          rd[2] = &prepared;
+          if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), rd, ro, ir::ToBytes(rp))) {
+            return std::nullopt;
+          }
         }
       }
     }
@@ -3900,10 +3967,32 @@ std::optional<Match> VecQGluMatch(const MatchContext& c, NodeId anchor) {
   }
   const ir::MoeExpertsParams params{
       .glu = glu, .hidden = static_cast<std::uint32_t>(c.tensor(gn.out[0]).ne(0))};
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  if (has_bias) {
+    const std::array<TensorId, 6> s = {gn.src[0], un.src[0], x, gn.src[2], gate_bias, up_bias};
+    auto sd = Descs(c, s);
+    sd[2] = &prepared;
+    if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      ContextOf(r, g.node(anchor));
+      const std::array<TensorId, 6> src = {
+          r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3]),
+          s[4].valid() ? r.Map(s[4]) : TensorId{}, s[5].valid() ? r.Map(s[5]) : TensorId{}};
+      r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
+    };
+    auto match = b.Finish({{anchor, 0}}, std::move(emit));
+    if (match) {
+      const std::array sites{pg, pu};
+      match->numerical_sites.assign(sites.begin(), sites.end());
+    }
+    return match;
+  }
   const std::array<TensorId, 4> s = {gn.src[0], un.src[0], x, gn.src[2]};
   auto sd = Descs(c, s);
   sd[2] = &prepared;
-  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) {
     return std::nullopt;
   }
@@ -4019,6 +4108,176 @@ std::optional<Match> GroupedGluMatch(const MatchContext& c, NodeId anchor) {
     r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
   };
   return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
+// mul_mat_id_glu (F4c): routed experts' gate and up products (with optional
+// per-expert F32 biases) and their GLU as fused.mul_mat_id_glu over the F32
+// input for GGML's MMVQ / mul_mat_vec_q_moe fusion (no numerical change: same
+// Q8_1 quantization, dot product order, bias add and GLU formula).
+std::optional<Match> MulMatIdGluMatch(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kGlu) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& gl = c.node(anchor);
+  if (gl.nsrc != 2 || !gl.src[1].valid()) return std::nullopt;
+  auto unwrap_add_id = [&](TensorId t, NodeId& add_out, NodeId& rs_out, TensorId& bias_out,
+                           TensorId& add_ids_out) -> NodeId {
+    const NodeId n = Made(c, t);
+    if (n.valid() && c.node(n).key == ir::Fused(FusedKind::kAddId) && !c.taken(n) &&
+        c.node(n).nsrc == 3 && Only(c, t) == anchor) {
+      const ir::Node& an = c.node(n);
+      if (Only(c, an.src[0]) == n) {
+        add_out = n;
+        bias_out = an.src[1];
+        add_ids_out = an.src[2];
+        const NodeId rs = Made(c, bias_out);
+        if (Is(c, rs, Op::kReshape) && !c.taken(rs) && Only(c, bias_out) == n) {
+          const auto& st = c.tensor(c.node(rs).src[0]);
+          const auto& dt = c.tensor(bias_out);
+          if (st.ne(0) == dt.ne(0) && st.ne(1) == dt.ne(1) && st.ne(2) == 1 && st.ne(3) == 1) {
+            rs_out = rs;
+            bias_out = c.node(rs).src[0];
+          }
+        }
+        return Made(c, an.src[0]);
+      }
+    }
+    return n;
+  };
+  NodeId gate_add{};
+  NodeId up_add{};
+  NodeId gate_bias_rs{};
+  NodeId up_bias_rs{};
+  TensorId gate_bias{};
+  TensorId up_bias{};
+  TensorId gate_add_ids{};
+  TensorId up_add_ids{};
+  const NodeId pg = unwrap_add_id(gl.src[0], gate_add, gate_bias_rs, gate_bias, gate_add_ids);
+  const NodeId pu = unwrap_add_id(gl.src[1], up_add, up_bias_rs, up_bias, up_add_ids);
+  if (!Is(c, pg, Op::kMatMulId) || !Is(c, pu, Op::kMatMulId) || c.taken(pg) || c.taken(pu) ||
+      (!gate_add.valid() && Only(c, gl.src[0]) != anchor) ||
+      (!up_add.valid() && Only(c, gl.src[1]) != anchor)) {
+    return std::nullopt;
+  }
+  const ir::Node& gn = c.node(pg);
+  const ir::Node& un = c.node(pu);
+  if ((gate_add.valid() && gate_add_ids != gn.src[2]) ||
+      (up_add.valid() && up_add_ids != un.src[2])) {
+    return std::nullopt;
+  }
+  const auto default_product = [](const ir::Node& node) {
+    const auto params = node.Params<ir::ProductParams>();
+    return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
+           params.arithmetic == ir::ProductArithmetic::kImplementation;
+  };
+  if (!default_product(gn) || !default_product(un)) return std::nullopt;
+  if (RoutedMeasuredIncumbent(c, gn) || RoutedMeasuredIncumbent(c, un)) return std::nullopt;
+  if (gn.src[1] != un.src[1] || gn.src[2] != un.src[2] ||
+      !(c.tensor(gn.src[0]).format == c.tensor(un.src[0]).format)) {
+    return std::nullopt;
+  }
+  const NodeId reshape = Made(c, gn.src[1]);
+  if (!Is(c, reshape, Op::kReshape) || c.taken(reshape)) return std::nullopt;
+  const TensorId x = c.node(reshape).src[0];
+  const ir::TensorDesc& xd = c.tensor(x);
+  if (xd.format.encoding != Encoding::kF32 || !ir::IsContiguous(xd) || xd.ne(2) != 1 ||
+      xd.ne(3) != 1) {
+    return std::nullopt;
+  }
+  for (const NodeId rd : c.readers(c.node(reshape).out[0])) {
+    if (rd != pg && rd != pu) return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({pg, pu, anchor, reshape})) return std::nullopt;
+  if (gate_add.valid() && !b.Add(gate_add)) return std::nullopt;
+  if (up_add.valid() && !b.Add(up_add)) return std::nullopt;
+  if (gate_bias_rs.valid() && !b.Add(gate_bias_rs)) return std::nullopt;
+  if (up_bias_rs.valid() && !b.Add(up_bias_rs)) return std::nullopt;
+  const std::array<TensorId, 1> outs = {gl.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+  const ir::MoeExpertsParams params{
+      .glu = gl.Params<ir::GluParams>(),
+      .hidden = static_cast<std::uint32_t>(c.tensor(gn.out[0]).ne(0))};
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  const bool has_bias = gate_add.valid() || up_add.valid();
+  if (has_bias) {
+    const std::array<TensorId, 6> s = {gn.src[0], un.src[0], x, gn.src[2], gate_bias, up_bias};
+    const auto sd = Descs(c, s);
+    if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      ContextOf(r, g.node(anchor));
+      const std::array<TensorId, 6> src = {
+          r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3]),
+          s[4].valid() ? r.Map(s[4]) : TensorId{}, s[5].valid() ? r.Map(s[5]) : TensorId{}};
+      r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  const std::array<TensorId, 4> s = {gn.src[0], un.src[0], x, gn.src[2]};
+  const auto sd = Descs(c, s);
+  if (!Has(c, ir::Fused(FusedKind::kMatMulIdGlu), sd, o, ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(anchor));
+    const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3])};
+    r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMatMulIdGlu, src, params)[0]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
+// mul_mat_id_add (F4c): a remaining F32-input routed expert product followed by
+// its per-expert bias add (fused.add_id) as fused.mul_mat_id_add
+// (ggml.mul_mat_id_add.mmvq_fused). Anchored on Op::kMatMulId in round 2 (after
+// round-1 vecq_inputs claims Q8_1-prepared products). No numerical change.
+std::optional<Match> MulMatIdAddMatch(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kMatMulId) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& pn = c.node(anchor);
+  const auto pp = pn.Params<ir::ProductParams>();
+  if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+      pp.arithmetic != ir::ProductArithmetic::kImplementation) {
+    return std::nullopt;
+  }
+  if (c.tensor(pn.src[1]).format.encoding != Encoding::kF32) return std::nullopt;
+  const auto add_opt = Only(c, pn.out[0]);
+  if (!add_opt || c.taken(*add_opt)) return std::nullopt;
+  const NodeId add_id = *add_opt;
+  const ir::Node& add = c.node(add_id);
+  if (add.key != ir::Fused(FusedKind::kAddId) || add.nsrc != 3 || add.src[0] != pn.out[0] ||
+      !add.src[1].valid() || add.src[2] != pn.src[2]) {
+    return std::nullopt;
+  }
+  TensorId bias = add.src[1];
+  NodeId bias_rs{};
+  const NodeId rs = Made(c, bias);
+  if (Is(c, rs, Op::kReshape) && !c.taken(rs) && Only(c, bias) == add_id) {
+    const auto& st = c.tensor(c.node(rs).src[0]);
+    const auto& dt = c.tensor(bias);
+    if (st.ne(0) == dt.ne(0) && st.ne(1) == dt.ne(1) && st.ne(2) == 1 && st.ne(3) == 1) {
+      bias_rs = rs;
+      bias = c.node(rs).src[0];
+    }
+  }
+  Building b(c);
+  if (!b.Add({anchor, add_id})) return std::nullopt;
+  if (bias_rs.valid() && !b.Add(bias_rs)) return std::nullopt;
+  const std::array<TensorId, 1> outs = {add.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+  const std::array<TensorId, 4> s = {pn.src[0], pn.src[1], pn.src[2], bias};
+  const auto sd = Descs(c, s);
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  if (!Has(c, ir::Fused(FusedKind::kMatMulIdAdd), sd, o, {})) {
+    return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(add_id));
+    const std::array<TensorId, 4> src = {r.Map(s[0]), r.Map(s[1]), r.Map(s[2]), r.Map(s[3])};
+    r.Set(g.node(add_id).out[0], r.builder().Fused(FusedKind::kMatMulIdAdd, src)[0]);
+  };
+  return b.Finish({{add_id, 0}}, std::move(emit));
 }
 
 // ----------------------------------------------------------------- round 1
@@ -4373,6 +4632,7 @@ std::optional<Match> VecQInputsMatch(const MatchContext& c, NodeId anchor) {
   }
   const auto input = [&](const ir::Node& q) -> TensorId {
     if (q.key == Prim(Op::kMatMul) || q.key == Prim(Op::kMatMulId)) return q.src[1];
+    if (q.key == ir::Fused(FusedKind::kMatMulIdAdd)) return q.src[1];
     if (q.key == ir::Fused(FusedKind::kMatMulGlu)) return q.src[2];
     if (q.key == ir::Fused(FusedKind::kMatMulIdGlu)) return q.src[2];
     return {};

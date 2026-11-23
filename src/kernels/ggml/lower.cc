@@ -308,8 +308,9 @@ std::optional<VecQGlu> VecQGluKind(ir::GluKind kind) {
       return VecQGlu::kSwigluClamp;
     case ir::GluKind::kGeGluTanh:
       return VecQGlu::kGeGlu;
-    case ir::GluKind::kGeGluErf:
     case ir::GluKind::kSwiGluOai:
+      return VecQGlu::kSwiGluOai;
+    case ir::GluKind::kGeGluErf:
     case ir::GluKind::kSwiGluSoftcap:
     case ir::GluKind::kSigmoidMul:
       return std::nullopt;
@@ -2600,6 +2601,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       }
     }
     if ((n.key == ir::Primitive(Op::kMatMulId) && i == 2) ||
+        (n.key == ir::Fused(FusedKind::kMatMulIdAdd) && i == 2) ||
         (n.key == ir::Fused(FusedKind::kMatMulIdGlu) && i == 3) ||
         (n.key == ir::Fused(FusedKind::kRoutedExperts) && i == 4)) {
       const auto producer = p_.producer(tensor);
@@ -2649,6 +2651,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       }
     }
     if (((n.key == ir::Primitive(Op::kMatMulId) && i == 0) ||
+         (n.key == ir::Fused(FusedKind::kMatMulIdAdd) && i == 0) ||
          (n.key == ir::Fused(FusedKind::kMatMulIdGlu) && i < 2) ||
          (n.key == ir::Fused(FusedKind::kRoutedExperts) && i < 3)) &&
         p_.node(p_.producer(tensor)).key == ir::Primitive(Op::kWeight) &&
@@ -4072,6 +4075,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return kMoeGluQuantizeName;
       case LlmpOp::kMoeCombineSorted:
         return kMoeCombineSortedName;
+      case LlmpOp::kMmvqMoe:
+        return kMmvqMoeName;
       case LlmpOp::kVecQ:
         return kVecQName;
       case LlmpOp::kQuantizeQ8:
@@ -4988,6 +4993,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kMoeGlu:
     case FusedKind::kMoeCombine:
     case FusedKind::kMatMulIdGlu:
+    case FusedKind::kMatMulIdAdd:
     case FusedKind::kInverseRopeGroupedMatMul:
     case FusedKind::kSpatialChannelNorm:
     case FusedKind::kRmsNormMulRopeSections:
@@ -6567,10 +6573,55 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     case FusedKind::kMatMulIdGlu: {
       const ir::TensorDesc& ids = desc(3);
       const auto glu = n.Params<ir::MoeExpertsParams>().glu;
+      ggml_tensor* gate_bias = n.nsrc > 4 && n.src[4].valid() ? src(4) : nullptr;
+      ggml_tensor* up_bias = n.nsrc > 5 && n.src[5].valid() ? src(5) : nullptr;
+      const auto impl = Selected(id);
+      if (impl == kMulMatIdGluQFused) {
+        int ggml_glu = -1;
+        switch (glu.kind) {
+          case ir::GluKind::kSwiGlu:
+            ggml_glu = static_cast<int>(GGML_GLU_OP_SWIGLU);
+            break;
+          case ir::GluKind::kGeGluTanh:
+            ggml_glu = static_cast<int>(GGML_GLU_OP_GEGLU);
+            break;
+          case ir::GluKind::kSwiGluClamp:
+            ggml_glu = static_cast<int>(GGML_GLU_OP_SWIGLU_CLAMP);
+            break;
+          case ir::GluKind::kSwiGluOai:
+            ggml_glu = static_cast<int>(GGML_GLU_OP_SWIGLU_OAI);
+            break;
+          default:
+            return Refused("unsupported GLU formula for ggml.mul_mat_id_glu.mmvq_fused");
+        }
+        ggml_tensor* t = MmvqMoe(c_, src(1), src(2), src(3), src(0), up_bias, gate_bias, ggml_glu,
+                                 glu.limit);
+        Node(t, id);
+        set(0, t);
+        return {};
+      }
       const auto kind = VecQGluKind(glu.kind);
       if (!kind) return Refused("the selected VecQ GLU formula is unsupported");
       ggml_tensor* t = VecQ(c_, src(1), src(2), src(3), static_cast<std::int64_t>(ids.ne(1)), false,
-                            src(0), *kind, glu.limit);
+                            src(0), *kind, glu.limit, up_bias, gate_bias);
+      OwnersAlone(t);
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kMatMulIdAdd: {
+      const ir::TensorDesc& x = desc(1);
+      const ir::TensorDesc& ids = desc(2);
+      const auto impl = Selected(id);
+      if (impl == kMulMatIdAddQFused) {
+        ggml_tensor* t = MmvqMoe(c_, src(0), src(1), src(2), nullptr, src(3), nullptr, -1, 0.0f);
+        Node(t, id);
+        set(0, t);
+        return {};
+      }
+      const bool per_slot = x.ne(1) != 1;
+      ggml_tensor* t = VecQ(c_, src(0), src(1), src(2), static_cast<std::int64_t>(ids.ne(1)),
+                            per_slot, nullptr, VecQGlu::kNone, 0.0f, src(3), nullptr);
       OwnersAlone(t);
       Node(t, id);
       set(0, t);
@@ -7271,6 +7322,14 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         return selected == kMulMatGluFused || selected == kMulMatGeGluFused ||
                selected == "ggml.mul_mat_glu.mmvq_fused" ||
                selected == "ggml.mul_mat_geglu.mmvq_fused";
+      }
+      if (n.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
+        const auto selected = planned_implementation(graph, n);
+        return selected == kMulMatIdGluQFused || selected == "llmp.vecq.experts_glu";
+      }
+      if (n.key == ir::Fused(FusedKind::kMatMulIdAdd)) {
+        const auto selected = planned_implementation(graph, n);
+        return selected == kMulMatIdAddQFused || selected == "llmp.vecq.experts_add";
       }
       if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
         // Only a real planned selection may introduce this closed product
