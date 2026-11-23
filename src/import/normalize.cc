@@ -598,6 +598,15 @@ bool SourceDescriptor(const Tensor& tensor) {
            tensor.format.layout == format::Layout::kPermutedSplit && tensor.dims.size() == 1;
   auto expected = tensor.format.shape;
   if (tensor.part == format::PartRole::kData) {
+    if (tensor.format.layout == format::Layout::kGgmlBlocks) {
+      const auto& info = format::Info(tensor.format.encoding);
+      return *physical == format::Encoding::kU8 && info.ggml && info.quantized &&
+             info.block_elements != 0 && tensor.format.shape.rank == 2 &&
+             tensor.dims.size() == 3 && tensor.dims[0] == tensor.format.shape.ne[1] &&
+             tensor.format.shape.ne[0] % info.block_elements == 0 &&
+             tensor.dims[1] == tensor.format.shape.ne[0] / info.block_elements &&
+             tensor.dims[2] == info.block_bytes;
+    }
     if (*physical != tensor.format.encoding || tensor.format.layout != format::Layout::kDense)
       return false;
   } else if (tensor.part == format::PartRole::kCodes) {
@@ -1336,6 +1345,23 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       if (spec::MatchesCanonicalKey(m, key, selected_keys[i])) return selected_values[i];
     return nullptr;
   };
+  if (layers == 0 && !m.layer_type_key.empty()) {
+    if (const auto* schedule = value_for(m.layer_type_key)) {
+      std::size_t count = 0;
+      if (const auto* codes = std::get_if<std::vector<std::int64_t>>(schedule)) {
+        count = codes->size();
+      } else if (const auto* labels = std::get_if<std::vector<std::string>>(schedule)) {
+        count = labels->size();
+      } else if (const auto* text = std::get_if<std::string>(schedule)) {
+        count = text->size();
+      }
+      if (count > kLayerLimit) {
+        return Bad("source layer count or width is outside component bounds", ItemKind::kNone,
+                   kNoItem, Rule::kBounds);
+      }
+      layers = count;
+    }
+  }
   if (const auto* interval_value = value_for(m.layer_type_interval_key)) {
     const auto* interval = std::get_if<std::int64_t>(interval_value);
     if (!interval || *interval <= 0) return Bad("layer interval is not positive");

@@ -748,5 +748,92 @@ TEST_F(ImportDiffusersFilesTest, SkipsKeptFilesThatResolveOutside) {
   EXPECT_EQ(c->skipped[0].reason, "resolves outside the checkpoint");
 }
 
+TEST(ImportSafetensorsTest, ModelOptGgmlPackedValidationAndBlockConfigsHardening) {
+  // Valid ModelOpt MIXED_PRECISION Q8_0 + IQ2_XXS GGML-packed weights + block_configs.
+  const std::string valid_cfg = R"({
+    "model_type": "nemotron_h_puzzle",
+    "block_configs": [
+      {"block_type": "mamba"},
+      {"block_type": "moe", "n_routed_experts": 4, "num_experts_per_tok": 2}
+    ],
+    "quantization_config": {
+      "quant_method": "modelopt",
+      "quant_algo": "MIXED_PRECISION",
+      "quantized_layers": {
+        "q": {"quant_algo": "Q8_0", "group_size": 32, "block_payload_bytes": 34, "packing": "ggml"},
+        "e": {"quant_algo": "IQ2_XXS", "group_size": 256, "block_payload_bytes": 66, "packing": "ggml"}
+      }
+    }
+  })";
+  const auto valid_shard = Shard({E("q.weight", "U8", {4, 2, 34}), E("e.weight", "U8", {8, 1, 66})});
+  const auto ok = ParseSafetensors(valid_shard, valid_cfg);
+  ASSERT_TRUE(ok.has_value()) << ok.error().ToString();
+  const Tensor* q = ok->FindTensor("q.weight");
+  const Tensor* e = ok->FindTensor("e.weight");
+  ASSERT_NE(q, nullptr);
+  ASSERT_NE(e, nullptr);
+  EXPECT_EQ(q->format.encoding, format::Encoding::kQ8_0);
+  EXPECT_EQ(q->format.layout, format::Layout::kGgmlBlocks);
+  EXPECT_EQ(q->format.shape.ne[0], 64U);
+  EXPECT_EQ(q->format.shape.ne[1], 4U);
+  EXPECT_EQ(e->format.encoding, format::Encoding::kIQ2_XXS);
+  EXPECT_EQ(e->format.layout, format::Layout::kGgmlBlocks);
+  EXPECT_EQ(e->format.shape.ne[0], 256U);
+  EXPECT_EQ(e->format.shape.ne[1], 8U);
+
+  // Non-string packing refused as kConfig.
+  const std::string bad_packing = R"({
+    "model_type": "nemotron_h_puzzle",
+    "quantization_config": {
+      "quant_method": "modelopt",
+      "quant_algo": "MIXED_PRECISION",
+      "quantized_layers": {"q": {"quant_algo": "Q8_0", "packing": 123}}
+    }
+  })";
+  const auto r_pack = ParseSafetensors(Shard({E("q.weight", "U8", {4, 2, 34})}), bad_packing);
+  ASSERT_FALSE(r_pack.has_value());
+  EXPECT_EQ(r_pack.error().rule, Rule::kConfig);
+
+  // Malformed block_bytes refused as kQuantization.
+  const auto r_blk = ParseSafetensors(Shard({E("q.weight", "U8", {4, 2, 32})}), valid_cfg);
+  ASSERT_FALSE(r_blk.has_value());
+  EXPECT_EQ(r_blk.error().rule, Rule::kQuantization);
+
+  // GGML-packed weight with .weight_scale companion refused as kQuantization.
+  const auto r_scale = ParseSafetensors(
+      Shard({E("q.weight", "U8", {4, 2, 34}), E("q.weight_scale", "F32", {1})}), valid_cfg);
+  ASSERT_FALSE(r_scale.has_value());
+  EXPECT_EQ(r_scale.error().rule, Rule::kQuantization);
+
+  // Empty (skipped) GGML-packed weight refused as kQuantization.
+  const auto r_empty = ParseSafetensors(Shard({E("q.weight", "U8", {0, 2, 34})}), valid_cfg);
+  ASSERT_FALSE(r_empty.has_value());
+  EXPECT_EQ(r_empty.error().rule, Rule::kQuantization);
+
+  // block_configs empty member name refused as kConfig.
+  const auto r_empty_key = ParseSafetensors(
+      Shard({E("w", "F32", {4})}), R"({"model_type":"m","block_configs":[{"":1}]})");
+  ASSERT_FALSE(r_empty_key.has_value());
+  EXPECT_EQ(r_empty_key.error().rule, Rule::kConfig);
+
+  // block_configs mixed-type field refused as kConfig.
+  const auto r_mixed = ParseSafetensors(
+      Shard({E("w", "F32", {4})}),
+      R"({"model_type":"m","block_configs":[{"a":1},{"a":"two"}]})");
+  ASSERT_FALSE(r_mixed.has_value());
+  EXPECT_EQ(r_mixed.error().rule, Rule::kConfig);
+
+  // block_configs >64 fields refused as kBounds.
+  std::string many_fields = R"({"model_type":"m","block_configs":[{)";
+  for (int i = 0; i < 65; ++i) {
+    if (i > 0) many_fields += ',';
+    many_fields += std::format(R"("f{}":{})", i, i);
+  }
+  many_fields += "}]}";
+  const auto r_fields = ParseSafetensors(Shard({E("w", "F32", {4})}), many_fields);
+  ASSERT_FALSE(r_fields.has_value());
+  EXPECT_EQ(r_fields.error().rule, Rule::kBounds);
+}
+
 }  // namespace
 }  // namespace llmp::import

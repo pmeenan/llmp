@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "NB-Bolt-74B depth phase, from vLLM v0.33.0's own spread over 3 geometries (6 ordered pairs) before any native run (prereg.json): worst hard 13, worst mean |dNLL| 0.07710, worst |PPL change| 0.1293%.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 17,
+  "max_abs_ppl_delta_pct": 1.0,
+  "max_mean_abs_nll_diff": 0.097
+ }
+}

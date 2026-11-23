@@ -215,6 +215,101 @@ std::expected<void, Error> Flatten(json::Value v, const std::string& key, bool a
       }
       return {};
     case json::Kind::kArray:
+      // A non-empty array of JSON objects (such as per-layer block_configs):
+      // project each uniform scalar field across the array into a per-layer
+      // list `<key>.<field>` (absent entries filled with 0 / 0.0 / "").
+      if (v.size() > 0) {
+        bool all_objects = true;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+          if (!v.at(i).is_object()) {
+            all_objects = false;
+            break;
+          }
+        }
+        if (all_objects) {
+          constexpr std::size_t kMaxObjectArrayEntries = 4096;
+          constexpr std::size_t kMaxObjectArrayFields = 64;
+          if (v.size() > kMaxObjectArrayEntries) {
+            return Fail(Rule::kBounds, "a config.json object array exceeds the reader's cap");
+          }
+          std::set<std::string_view> fields;
+          for (std::size_t i = 0; i < v.size(); ++i) {
+            const json::Value obj = v.at(i);
+            for (std::size_t m = 0; m < obj.size(); ++m) {
+              const std::string_view fname = obj.key(m);
+              if (fname.empty()) {
+                return Fail(Rule::kConfig, "a configuration member with an empty name");
+              }
+              if (fname.contains('.')) continue;
+              fields.insert(fname);
+              if (fields.size() > kMaxObjectArrayFields) {
+                return Fail(Rule::kBounds,
+                            "a config.json object array has more fields than the reader's cap");
+              }
+            }
+          }
+          for (const std::string_view fname : fields) {
+            bool integers = true;
+            bool numbers = true;
+            bool strings = true;
+            bool flags = true;
+            bool any_present = false;
+            for (std::size_t i = 0; i < v.size(); ++i) {
+              const auto fv = v.at(i).find(fname);
+              if (!fv || fv->is_null()) continue;
+              any_present = true;
+              integers = integers && fv->is_number() && fv->is_integer() && fv->int64().has_value();
+              numbers =
+                  numbers && fv->is_number() && fv->float64() && std::isfinite(*fv->float64());
+              strings = strings && fv->is_string();
+              flags = flags && (fv->kind() == json::Kind::kTrue || fv->kind() == json::Kind::kFalse);
+            }
+            if (!any_present) continue;
+            if (!flags && !integers && !numbers && !strings) {
+              return Fail(Rule::kConfig,
+                          "a config.json object array field is not a uniform scalar type");
+            }
+            const std::string field_key = key + "." + std::string(fname);
+            if (field_key.size() > kMaxKeyBytes) {
+              return Fail(Rule::kBounds, "a config.json key longer than the reader's cap");
+            }
+            if (flags) {
+              std::vector<std::int64_t> col(v.size(), 0);
+              for (std::size_t i = 0; i < v.size(); ++i) {
+                if (const auto fv = v.at(i).find(fname); fv && fv->is_bool()) {
+                  col[i] = fv->boolean() ? 1 : 0;
+                }
+              }
+              if (auto ok = Insert(field_key, std::move(col), out); !ok) return ok;
+            } else if (integers) {
+              std::vector<std::int64_t> col(v.size(), 0);
+              for (std::size_t i = 0; i < v.size(); ++i) {
+                if (const auto fv = v.at(i).find(fname); fv && fv->int64()) {
+                  col[i] = *fv->int64();
+                }
+              }
+              if (auto ok = Insert(field_key, std::move(col), out); !ok) return ok;
+            } else if (numbers) {
+              std::vector<double> col(v.size(), 0.0);
+              for (std::size_t i = 0; i < v.size(); ++i) {
+                if (const auto fv = v.at(i).find(fname); fv && fv->float64()) {
+                  col[i] = *fv->float64();
+                }
+              }
+              if (auto ok = Insert(field_key, std::move(col), out); !ok) return ok;
+            } else if (strings) {
+              std::vector<std::string> col(v.size());
+              for (std::size_t i = 0; i < v.size(); ++i) {
+                if (const auto fv = v.at(i).find(fname); fv && fv->is_string()) {
+                  col[i] = std::string(fv->string());
+                }
+              }
+              if (auto ok = Insert(field_key, std::move(col), out); !ok) return ok;
+            }
+          }
+          return {};
+        }
+      }
       if (v.size() <= 16) {
         for (std::size_t i = 0; i < v.size(); ++i) {
           const json::Value elem = v.at(i);

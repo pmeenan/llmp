@@ -1306,8 +1306,8 @@ class Opener {
       if (entries_ > kMaxEntries) {
         return Fail(Rule::kBounds, "more resources and expert slices than the cap", i);
       }
-      if (*count != artifact_.model_.expert_count) {
-        return Fail(Rule::kExpertArray, "count differs from model.expert_count", i);
+      if (*count > artifact_.model_.expert_count) {
+        return Fail(Rule::kExpertArray, "count exceeds model.expert_count", i);
       }
       auto first =
           schema::Int(schema::Get(a, "first_group"), 0,
@@ -1381,6 +1381,13 @@ class Opener {
       artifact_.expert_arrays_.push_back(std::move(out));
     }
     const auto& out = artifact_.expert_arrays_;
+    if (!out.empty()) {
+      std::uint32_t max_count = 0;
+      for (const ExpertArray& a : out) max_count = std::max(max_count, a.count);
+      if (max_count != artifact_.model_.expert_count) {
+        return Fail(Rule::kExpertArray, "max expert array count differs from model.expert_count");
+      }
+    }
     for (std::size_t i = 1; i < out.size(); ++i) {
       if (std::pair(out[i - 1].first_group, out[i - 1].group_offset) >=
           std::pair(out[i].first_group, out[i].group_offset)) {

@@ -1436,6 +1436,19 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   }
   const ParamValue* found = FindValue(mapping, by_key, mapping.layer_count_key);
   auto layers = Count(found, mapping.layer_count_key, 1, kMaxLayers);
+  if (!layers && found == nullptr && !mapping.layer_type_key.empty()) {
+    if (const ParamValue* sched = FindValue(mapping, by_key, mapping.layer_type_key)) {
+      std::size_t count = 0;
+      if (const auto* ints = std::get_if<std::vector<std::int64_t>>(sched)) {
+        count = ints->size();
+      } else if (const auto* text = std::get_if<std::string>(sched)) {
+        count = text->size();
+      }
+      if (count >= 1 && count <= kMaxLayers) {
+        layers = static_cast<std::uint64_t>(count);
+      }
+    }
+  }
   if (!layers) {
     return std::unexpected(layers.error());
   }
@@ -1785,8 +1798,8 @@ bool ProvenanceMatch(std::string_view key, std::string_view entry) {
 // read as the same keys at the top level. Any other "<name>_config." (a
 // router's, a quantizer's) is its own namespace: a leaf there such as
 // `top_k` is not the generation default of that name.
-constexpr std::array<std::string_view, 3> kModelSubConfigs{"text_config", "vision_config",
-                                                           "audio_config"};
+constexpr std::array<std::string_view, 4> kModelSubConfigs{"text_config", "llm_config",
+                                                           "vision_config", "audio_config"};
 }  // namespace
 
 std::span<const AuxiliaryNamespace> HfProvenanceKeys() { return kHfProvenance; }

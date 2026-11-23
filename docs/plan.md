@@ -2262,8 +2262,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         C1/C2/C4 `0.793x`/`0.663x`/`0.600x`) remain open pending shared Mamba2/MoE optimizations and Q-gate follow-up
         before approval in `approvals.cc`.
       - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
-        mixed-precision modelopt) against vLLM, with F11's Nemotron work (Mamba2/NVFP4 grouped MoE);
-        its LiLiCorr head stays P2e.
+        artifact `34b5d1ed…`, mixed-precision ModelOpt `W4A16_NVFP4` + GGML-packed `Q8_0`/`IQ2_XXS`
+        heterogeneous Puzzle MoE): bring-up, Q-gate vs vLLM v0.33.0 (**6/6 PASS** short+depth),
+        4-slot contamination (`greedy_ok: true` C1/C2/C4), and speed baseline landed
+        ([report](experiments/m35-nb-bolt/README.md)): 8K decode `1.062x`, C1 `1.066x`/`0.916x` wall,
+        C2 decode `0.976x` PASS (peak `24.70 vs 107.05 GiB`); 8K prefill (`0.501x`), C2 wall (`0.789x`),
+        and C4 (`0.829x`/`0.663x` wall) stay open on shared chunked Mamba2 SSD prefill and batched
+        multi-slot Mamba2 decode before approval in `approvals.cc`; its LiLiCorr head stays P2e.
       - [ ] **WH Whisper-large-v3-turbo transcription** (`openai/whisper-large-v3-turbo@41f01f3f`) on
         `/v1/audio/transcriptions` (today only Gemma 4 E4B transcribes): encoder-decoder runner, WER and
         transformers parity gate; `stream` and `timestamp_granularities` served or refused with a cause.

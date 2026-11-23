@@ -1057,4 +1057,14 @@ TEST_F(ArtifactFilesTest, KeptMetadataIsReadAsListed) {
   EXPECT_EQ(differs.error().rule, Rule::kFileType);
 }
 
+TEST_F(ArtifactFilesTest, HeterogeneousExpertCountBounds) {
+  // Fixture has one expert array with count == 2; model.expert_count must equal
+  // the max across all expert arrays (neither smaller nor larger).
+  fs::path root = root_;
+  for (const std::int64_t bad_count : {1, 3}) {
+    root = Relist(root, [&](J& m) { m["model"]["expert_count"] = J::Int(bad_count); });
+    EXPECT_EQ(Open(root), "expert-array") << "expert_count=" << bad_count;
+  }
+}
+
 }  // namespace

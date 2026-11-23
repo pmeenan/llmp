@@ -14,8 +14,8 @@ namespace llmp::spec::mappings {
 namespace {
 using enum ValueType;
 
-constexpr std::array<std::string_view, 2> kNemotronHSourceArchitectures{"nemotron_h_moe",
-                                                                        "nemotron_h_text"};
+constexpr std::array<std::string_view, 4> kNemotronHSourceArchitectures{
+    "nemotron_h_moe", "nemotron_h_text", "nemotron_h_omni", "nemotron_h_puzzle"};
 constexpr std::array<std::string_view, 3> kNemotronHContainers{"gguf", "safetensors", "mlx"};
 
 constexpr std::array kNemotronHLayerTypeCodes{
@@ -235,8 +235,11 @@ constexpr std::array kNemotronHParams = {
     Name("moe", "activation", "relu2"),
     Flag("moe", "ungated", true),
     FromKey("moe", "hidden", "expert_shared_feed_forward_length", kInt, Transform::kNone, {}, true),
+    PerLayer("moe", "experts", "block_configs.n_routed_experts", kInt),
     FromKey("moe", "experts", "expert_count", kInt),
+    PerLayer("moe", "used", "block_configs.num_experts_per_tok", kInt),
     FromKey("moe", "used", "expert_used_count", kInt),
+    PerLayer("moe", "expert_hidden", "block_configs.moe_intermediate_size", kInt),
     FromKey("moe", "expert_hidden", "expert_feed_forward_length", kInt),
     FromKey("moe", "latent_dim", "expert_latent_length", kInt, Transform::kNone, {}, true),
     Name("moe", "router", "sigmoid_topk"),
@@ -270,10 +273,12 @@ constexpr std::array kNemotronHParams = {
     Require("hidden_act", "relu2", true),
     Require("ssm.hidden_act", "silu", true),
     Require("mamba_ssm_dtype", "float32", true),
+    Require("scoring_func", "sigmoid", true),
     RequireInt("expert_group_count", 1, true),
     RequireInt("expert_group_used_count", 1, true),
     RequireInt("expert_shared_count", 1, true),
     ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "use_qk_norm", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "mlp_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "use_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "ssm.proj_bias", .type = kBool, .value = {.flag = false}, .optional = true},
@@ -324,6 +329,11 @@ constexpr std::array kNemotronHKeyAliases = {
     keys::kAttentionBias,
     KeyAlias{"mlp_bias", "mlp_bias"},
     KeyAlias{"use_bias", "use_bias"},
+    KeyAlias{"use_qk_norm", "use_qk_norm"},
+    KeyAlias{"scoring_func", "scoring_func"},
+    KeyAlias{"block_configs.n_routed_experts", "block_configs.n_routed_experts"},
+    KeyAlias{"block_configs.num_experts_per_tok", "block_configs.num_experts_per_tok"},
+    KeyAlias{"block_configs.moe_intermediate_size", "block_configs.moe_intermediate_size"},
     keys::kEncoderDecoder,
 };
 
@@ -379,7 +389,7 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
 constexpr auto kNemotronHAuxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 22> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 55> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"auto_map.", "transformers custom modeling class provenance"};
@@ -389,6 +399,7 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"moe_shared_expert_overlap", "shared expert parallel execution"};
   out[next++] = AuxiliaryNamespace{"mtp_hybrid_override_pattern", "MTP drafter hybrid pattern"};
   out[next++] = AuxiliaryNamespace{"mtp_layers_block_type", "MTP drafter schedule"};
+  out[next++] = AuxiliaryNamespace{"mtp_block_configs", "MTP drafter per-block config"};
   out[next++] = AuxiliaryNamespace{"num_logits_to_keep", "generation output option"};
   out[next++] = AuxiliaryNamespace{"num_nextn_predict_layers", "MTP next-n prediction layer count"};
   out[next++] = AuxiliaryNamespace{"pad_token_id", "tokenizer pad token id"};
@@ -404,14 +415,48 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"time_step_limit", "optional mamba dt clamp range"};
   out[next++] = AuxiliaryNamespace{"ssm.time_step_limit", "optional mamba dt clamp range"};
   out[next++] = AuxiliaryNamespace{"use_mamba_kernels", "execution runtime kernel selection"};
+  out[next++] = AuxiliaryNamespace{"_megatron_bridge_hf_prefix", "exporter prefix metadata"};
+  out[next++] = AuxiliaryNamespace{"aux_loss_alpha", "training auxiliary loss weight"};
+  out[next++] = AuxiliaryNamespace{"blockwise_members", "puzzle per-block field list"};
+  out[next++] = AuxiliaryNamespace{"blockwise_members.", "puzzle per-block field list elements"};
+  out[next++] = AuxiliaryNamespace{"block_configs.block_type", "per-block type matching layers_block_type"};
+  out[next++] = AuxiliaryNamespace{"llm_config.model_type", "nested language model type"};
+  out[next++] = AuxiliaryNamespace{"num_local_experts", "parent model expert count"};
+  out[next++] = AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss weight"};
+  out[next++] = AuxiliaryNamespace{"sound_config", "multimodal audio encoder config"};
+  out[next++] = AuxiliaryNamespace{"downsample_ratio", "multimodal vision pixel shuffle ratio"};
+  out[next++] = AuxiliaryNamespace{"force_image_size", "multimodal vision input size"};
+  out[next++] = AuxiliaryNamespace{"image_tag_type", "multimodal image tag format"};
+  out[next++] = AuxiliaryNamespace{"img_context_token", "multimodal image placeholder token"};
+  out[next++] = AuxiliaryNamespace{"img_context_token_id", "multimodal image placeholder token id"};
+  out[next++] = AuxiliaryNamespace{"norm_mean", "multimodal vision normalization mean"};
+  out[next++] = AuxiliaryNamespace{"norm_mean.", "multimodal vision normalization mean elements"};
+  out[next++] = AuxiliaryNamespace{"norm_std", "multimodal vision normalization std"};
+  out[next++] = AuxiliaryNamespace{"norm_std.", "multimodal vision normalization std elements"};
+  out[next++] = AuxiliaryNamespace{"patch_size", "multimodal vision patch size"};
+  out[next++] = AuxiliaryNamespace{"processor_class", "multimodal processor class provenance"};
+  out[next++] = AuxiliaryNamespace{"projector_hidden_size", "multimodal vision projector width"};
+  out[next++] = AuxiliaryNamespace{"ps_version", "multimodal pixel shuffle version"};
+  out[next++] = AuxiliaryNamespace{"sound_context_token", "multimodal audio placeholder token"};
+  out[next++] = AuxiliaryNamespace{"sound_context_token_id", "multimodal audio placeholder token id"};
+  out[next++] = AuxiliaryNamespace{"template", "multimodal conversation template name"};
+  out[next++] = AuxiliaryNamespace{"use_thumbnail", "multimodal vision thumbnail flag"};
+  out[next++] = AuxiliaryNamespace{"video_context_token", "multimodal video placeholder token"};
+  out[next++] = AuxiliaryNamespace{"video_context_token_id", "multimodal video placeholder token id"};
+  out[next++] = AuxiliaryNamespace{"video_pruning_rate", "multimodal video token pruning rate"};
+  out[next++] = AuxiliaryNamespace{"video_temporal_patch_size", "multimodal video temporal patch size"};
+  out[next++] = AuxiliaryNamespace{"vision_final_layernorm", "multimodal vision layernorm flag"};
+  out[next++] = AuxiliaryNamespace{"vit_hidden_size", "multimodal vision encoder width"};
   return out;
 }();
 
-constexpr std::array<std::string_view, 4> kNemotronHNulls{
+constexpr std::array<std::string_view, 6> kNemotronHNulls{
     "moe_latent_size",
     "sliding_window",
     "time_step_limit",
     "ssm.time_step_limit",
+    "sound_config",
+    "mtp_num_hidden_layers",
 };
 
 constexpr auto kNemotronHSemantic = [] {
@@ -425,8 +470,8 @@ constexpr auto kNemotronHSemantic = [] {
   return out;
 }();
 
-constexpr std::array<std::string_view, 3> kNemotronHIgnoredPrefixes{"mtp.", "model.mtp.",
-                                                                    "backbone.mtp."};
+constexpr std::array<std::string_view, 5> kNemotronHIgnoredPrefixes{
+    "mtp.", "model.mtp.", "backbone.mtp.", "vision_model.", "mlp1."};
 
 constexpr std::array<std::string_view, 14> kNemotronHIgnoredTensors{
     "backbone.layers.{layer}.mixer.in_proj.input_scale",
@@ -457,6 +502,7 @@ constexpr Mapping kNemotronHMapping{
     .source_architectures = kNemotronHSourceArchitectures,
     .version = 1,
     .pipeline = PipelineKind::kLlm,
+    .source_key_prefix = "llm_config.",
     .layer_count_key = "block_count",
     .context_key = "context_length",
     .layer_types = "mememamemememamemememamemememamemememamemememamememe",

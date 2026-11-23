@@ -1009,12 +1009,14 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     std::ranges::stable_sort(experts, [&](auto a, auto b) {
       return tensors[a].format.stacked > tensors[b].format.stacked;
     });
+    std::uint32_t layer_experts = 0;
     if (!experts.empty()) {
       if (key.order != 2) return Bad("an expert array has no unique layer", Rule::kUnsupported);
       const auto count = tensors[experts.front()].format.shape.ne[2];
-      if (count == 0 || count > artifact::kMaxExperts || (out.experts && out.experts != count))
+      if (count == 0 || count > artifact::kMaxExperts)
         return Bad("expert counts disagree", Rule::kConfig);
-      out.experts = static_cast<std::uint32_t>(count);
+      layer_experts = static_cast<std::uint32_t>(count);
+      out.experts = std::max(out.experts, layer_experts);
     }
     const auto add = [&](const std::vector<std::uint32_t>& members,
                          std::optional<std::uint32_t> expert) -> std::expected<void, Error> {
@@ -1036,7 +1038,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
         const auto& t = tensors[i];
         auto format = t.format;
         if (expert) {
-          if (format.shape.rank != 3 || format.shape.ne[2] != out.experts)
+          if (format.shape.rank != 3 || format.shape.ne[2] != layer_experts)
             return Bad("an expert array has inconsistent geometry", Rule::kConfig);
           format.shape.rank = 2;
           format.shape.ne[2] = 1;
@@ -1081,7 +1083,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       return std::unexpected(ok.error());
     }
     if (!experts.empty())
-      for (std::uint32_t e = 0; e < out.experts; ++e)
+      for (std::uint32_t e = 0; e < layer_experts; ++e)
         if (auto ok = add(experts, e); !ok) return std::unexpected(ok.error());
   }
   if (out.groups.size() > artifact::kMaxEntries)
@@ -1534,7 +1536,8 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
         resources.push_back(O(r));
       } else if (*m.expert == 0) {
         if (!g.layer) return Bad("expert array group has no layer");
-        arrays.push_back(O({{"count", N(layout->experts)},
+        const auto layer_experts = tensor.format.shape.ne[2];
+        arrays.push_back(O({{"count", N(layer_experts)},
                             {"first_group", N(gi)},
                             {"format", format},
                             {"group_offset", N(m.offset)},
@@ -1543,7 +1546,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                             {"part", Q(format::PartRoleName(tensor.part))},
                             {"readable_bytes", N(m.readable)},
                             {"slice_bytes", N(m.bytes)}}));
-        transformations.push_back(O({{"count", N(layout->experts)},
+        transformations.push_back(O({{"count", N(layer_experts)},
                                      {"kind", Q("expert-slice")},
                                      {"tensor", Q(tensor.name)}}));
       }

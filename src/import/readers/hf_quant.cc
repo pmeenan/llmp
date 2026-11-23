@@ -265,7 +265,29 @@ std::expected<Quantization, Error> ModelOpt(json::Value object) {
       }
       if (*layer_algorithm == "FP8") {
         q.layers.emplace(std::string(layers->key(i)), QuantScheme::kFp8Tensor);
-      } else if (*layer_algorithm != "Q8_0" && *layer_algorithm != "IQ2_XXS") {
+      } else if (*layer_algorithm == "Q8_0" || *layer_algorithm == "IQ2_XXS") {
+        const bool is_q8 = *layer_algorithm == "Q8_0";
+        if (const auto val = layer.find("packing"); val && !val->is_string()) {
+          return Refuse(Rule::kConfig, "packing must be a string");
+        }
+        const auto packing = StringMember(layer, "packing");
+        if (packing && *packing != "ggml") {
+          return Refuse(Rule::kUnsupported, "a GGML quantization algorithm with non-ggml packing");
+        }
+        const auto group = layer.find("group_size");
+        const std::int64_t expected_group = is_q8 ? 32 : 256;
+        if (group && (!group->int64() || *group->int64() != expected_group)) {
+          return Refuse(Rule::kConfig, "a ModelOpt GGML group size other than its algorithm's");
+        }
+        const auto payload = layer.find("block_payload_bytes");
+        const std::int64_t expected_payload = is_q8 ? 34 : 66;
+        if (payload && (!payload->int64() || *payload->int64() != expected_payload)) {
+          return Refuse(Rule::kConfig,
+                        "a ModelOpt GGML block_payload_bytes other than its algorithm's");
+        }
+        q.layers.emplace(std::string(layers->key(i)),
+                         is_q8 ? QuantScheme::kGgmlQ8_0 : QuantScheme::kGgmlIQ2_XXS);
+      } else {
         auto scheme = LayerScheme(*layer_algorithm, layer.find("group_size"));
         if (!scheme) {
           return std::unexpected(scheme.error());
@@ -990,6 +1012,9 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
   const auto refuse = [&](std::string_view reason) {
     return RefuseTensor(Rule::kQuantization, reason, w, p.weight);
   };
+  if (scheme == QuantScheme::kGgmlQ8_0 || scheme == QuantScheme::kGgmlIQ2_XXS) {
+    return refuse("a GGML-packed weight cannot have scale companions");
+  }
   if (scheme == QuantScheme::kFp8Tensor) {
     if (w.dims.size() != 2 || w.dtype != "F8_E4M3" || s.dtype != "F32" || Elements(s) != 1 ||
         s.dims.size() > 2 || p.tensor_scale ||
@@ -1230,7 +1255,12 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         name.ends_with(".weight_zero_point") || name.ends_with(".g_idx") || name == "g_idx" ||
         name.ends_with(".weight_g_idx") || name.ends_with(".weight_shape") ||
         name.ends_with("_blocks") || name.ends_with("_scales") || name.ends_with("_bias");
-    if (scale || weight || awq_gptq_part) {
+    const bool ggml_weight = name.ends_with(".weight") && [&]() {
+      const auto it = q.layers.find(std::string(name.substr(0, name.size() - 7)));
+      return it != q.layers.end() &&
+             (it->second == QuantScheme::kGgmlQ8_0 || it->second == QuantScheme::kGgmlIQ2_XXS);
+    }();
+    if (scale || weight || awq_gptq_part || ggml_weight) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
   }
@@ -2277,6 +2307,51 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       if (tensors[s2].dtype == "F16") tensors[s2].scalar_storage = Encoding::kF16;
     }
   }
+  // ModelOpt MIXED_PRECISION GGML-packed weights (Q8_0, IQ2_XXS): single U8
+  // tensor [N, K / block_elements, block_bytes] with no scale companions.
+  for (const auto& [module, scheme] : q.layers) {
+    if (scheme != QuantScheme::kGgmlQ8_0 && scheme != QuantScheme::kGgmlIQ2_XXS) continue;
+    const auto wi = find(module + ".weight");
+    if (!wi) continue;
+    Tensor& w = tensors[*wi];
+    if (described[*wi]) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a GGML-packed weight already described by another scheme", w, *wi);
+    }
+    const Encoding enc =
+        scheme == QuantScheme::kGgmlQ8_0 ? Encoding::kQ8_0 : Encoding::kIQ2_XXS;
+    const auto info = format::Info(enc);
+    if (w.dtype != "U8" || w.dims.size() != 3 || w.dims[0] == 0 || w.dims[1] == 0 ||
+        w.dims[2] != info.block_bytes) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a GGML-packed safetensors weight does not match U8 [N, blocks, "
+                          "block_bytes]",
+                          w, *wi);
+    }
+    const std::uint64_t rows = w.dims[0];
+    std::uint64_t cols = 0;
+    if (__builtin_mul_overflow(w.dims[1], std::uint64_t{info.block_elements}, &cols)) {
+      return RefuseTensor(Rule::kBounds, "a GGML-packed safetensors weight width overflows", w,
+                          *wi);
+    }
+    const format::TensorFormat f{
+        .encoding = enc,
+        .layout = format::Layout::kGgmlBlocks,
+        .shape = {.ne = {cols, rows, 1, 1}, .rank = 2},
+    };
+    const auto parts = format::PartsOf(f);
+    const auto data_part = parts ? parts->Find(PartRole::kData) : std::nullopt;
+    if (!data_part || data_part->bytes != w.extent.bytes) {
+      return RefuseTensor(Rule::kQuantization,
+                          "a GGML-packed safetensors weight extent disagrees with its format size",
+                          w, *wi);
+    }
+    w.format = f;
+    w.part = PartRole::kData;
+    w.experts = false;
+    described[*wi] = true;
+  }
+
   return {};
 }
 

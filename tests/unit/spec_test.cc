@@ -2913,6 +2913,31 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
   EXPECT_DOUBLE_EQ(std::get<double>(route_scale->value), 2.5);
   EXPECT_EQ(moe_comp.Find("latent_dim"), nullptr);
 
+  // Also verify Nemotron-H Puzzle per-layer MoE overrides + layer count derived
+  // from layer_types when block_count is absent.
+  {
+    std::vector<SourceValue> puzzle_values;
+    for (const auto& v : values) {
+      if (v.key == "nemotron_h.block_count" || v.key == "nemotron_h.expert_used_count" ||
+          v.key == "nemotron_h.expert_feed_forward_length") {
+        continue;
+      }
+      puzzle_values.push_back(v);
+    }
+    puzzle_values.push_back({.key = "nemotron_h.block_configs.n_routed_experts",
+                             .value = std::vector<std::int64_t>{0, 0, 8}});
+    puzzle_values.push_back({.key = "nemotron_h.block_configs.num_experts_per_tok",
+                             .value = std::vector<std::int64_t>{0, 0, 2}});
+    puzzle_values.push_back({.key = "nemotron_h.block_configs.moe_intermediate_size",
+                             .value = std::vector<std::int64_t>{0, 0, 128}});
+    const auto puzzle_spec = Synthesize(mappings::NemotronHMapping(), source, puzzle_values);
+    ASSERT_TRUE(puzzle_spec.has_value()) << puzzle_spec.error();
+    ASSERT_EQ(puzzle_spec->stages[0].layers.size(), 3U);
+    EXPECT_EQ(puzzle_spec->stages[0].layers[2].components[0].kind, "ffn.moe");
+    const auto valid_puzzle = components::ValidateSpec(*puzzle_spec, source.tensors);
+    EXPECT_TRUE(valid_puzzle.has_value()) << (valid_puzzle ? "" : valid_puzzle.error());
+  }
+
   // Negative cases for LayerTypeCode::symbol: unknown char, short/empty, non-string.
   for (const std::string bad : {"M?E", "M*", ""}) {
     pattern_values[3] = {.key = "nemotron_h.layer_types", .value = bad};
