@@ -1,0 +1,14 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F14 depth: vLLM (llmp-vllm-ink-reference:20261120) cross-geometry pair (b1024 vs b8192) on nvidia/Qwen3.8-Flash-Next-FP4-Local@b9ce18a6 (f14-gate-prereg.json)",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_abs_ppl_delta_pct": 1.2685512863424564,
+  "max_mean_abs_nll_diff": 0.31160867819811106,
+  "max_abs_nll_diff": 8.52690702676773,
+  "max_hard_mismatches": 933,
+  "min_top1_agreement": 0.8392837764514379,
+  "min_topk_overlap": 0.8242430819316421
+ }
+}

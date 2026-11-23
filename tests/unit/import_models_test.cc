@@ -1418,7 +1418,7 @@ TEST_P(ImportGenericModelsTest, NativeHeadersProduceAValidStoredSpec) {
                  << " is absent (the NAS model archive, docs/model-archive.md)";
   auto source = ReadCheckpoint(directory);
   ASSERT_TRUE(source) << source.error().ToString();
-  auto plan = Normalize(std::move(*source), {4ULL << 30U, 1ULL << 48U});
+  auto plan = Normalize(std::move(*source), {8ULL << 30U, 1ULL << 48U});
   ASSERT_TRUE(plan) << plan.error().ToString();
   auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
   ASSERT_TRUE(valid) << valid.error();
@@ -1435,6 +1435,7 @@ INSTANTIATE_TEST_SUITE_P(
         "nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6",
         "TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f",
         "Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6c14c6c9442ef83e8f05b5a3c39304f69",
+        "nvidia/Qwen3.8-Flash-Next-FP4-Local@b9ce18a6887e18c089fdea8509a33e63429a3300",
         "TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa8066e3be900a0d148d0f5a2f4eb1cf6534"));
 
 // Qwen3-TTS's talker (slice P6a-2b; spec/mappings/qwen3_tts.cc): every
@@ -1451,7 +1452,7 @@ TEST_P(ImportQwen3TtsTalkerTest, IsAQwen3DecoderOverSummedRows) {
                  << " is absent (the NAS model archive, docs/model-archive.md)";
   auto source = ReadCheckpoint(directory);
   ASSERT_TRUE(source) << source.error().ToString();
-  auto plan = Normalize(std::move(*source), {4ULL << 30U, 1ULL << 48U});
+  auto plan = Normalize(std::move(*source), {8ULL << 30U, 1ULL << 48U});
   ASSERT_TRUE(plan) << plan.error().ToString();
   auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
   ASSERT_TRUE(valid) << valid.error();

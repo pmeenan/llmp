@@ -1,0 +1,20 @@
+{
+ "format": "llmp-gate-prereg/1",
+ "slice": "F14",
+ "date": "2026-11-22",
+ "checkpoint": "nvidia/Qwen3.8-Flash-Next-FP4-Local@b9ce18a6887e18c089fdea8509a33e63429a3300",
+ "artifact": "278be3ea498042a07690ea458f427644a49b80297594b407dab586ba8fa68693",
+ "reference_engine": "vllm (llmp-vllm-ink-reference:20261120@sha256:8e456ed4cab0bb347dde838cd039c5b60f3fdebe3f385a2d7b9df11c039353bb)",
+ "prompts": {
+  "short_sha256": "8144a792adff6b2092a250665be93f88b9573cb4c50de6b9f4a6d6937e92e08b",
+  "depth_sha256": "91a18830440ba2f1b61c5ccb61e5cb9d6b01fbb686eb58ef2f7fb4368c7a2214"
+ },
+ "reference_dumps": {
+  "short_b8192_sha256": "ad716b7bda0a8d4858b5ff36495f71e8522f2e141d2f2948e176c3bf3d38fd80",
+  "depth_b8192_sha256": "482c3067d3c91b914c0d67bba67b4b9aad87ee367997f838a24f1fa843b5692f",
+  "short_b1024_sha256": "a41a10954af8e30643223d9e3d0ba75706791ba780cc7ddd6f3af6492f85f9c9",
+  "depth_b1024_sha256": "30ac8de529e78fd18dbc4247103a0b440bcaafa4c42742d01a43122d26ecc810",
+  "short_b256_sha256": "4d04c24b3ed16d443b90f42c12ed50ae811057c2adb4191266d900d47bd76c21"
+ },
+ "rule": "Pre-registered before any native dump. Governing reference is vLLM b8192. Each bound is the worst observed cross-geometry self-variance of vLLM on the same checkpoint (short: max over b1024 vs b8192, b256 vs b8192, b1024 vs b256; depth: b1024 vs b8192), near_tie=0.5. 4-slot contamination requires 0.0 solo-vs-batched NLL drift on identical prompts in a 4-slot wave."
+}
