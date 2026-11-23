@@ -3943,7 +3943,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       decision-specific fit (upstream's `Qwen2VLImageProcessor`: 64 to 16,384
       cells, stretched; native is mtmd's); the image decode at prepare is not
       cancellable.
-      Open: Clef-Omni (P1b); an explicit 262,144 context refuses at setup (the
+      Open: Clef-Omni (P1b: `qwen3_omni_moe` text thinker + `clef_omni_decision` head imported
+      and running on GB10, exact tokenization/top-1/batching/isolation, 1.90× C4 batching win,
+      [P1b report](experiments/m35-p1b-clef-omni/README.md); open: cases 1/3/4 exceed 0.015
+      bound at 0.0192/0.0609/0.0286, solo 1.19–1.82× slower than upstream BF16, DeepStack
+      vision + audio encoders refused 400); an explicit 262,144 context refuses at setup (the
       default, twice the record's `max_length`, serves); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
       owed speed debt (D-085): the
       Clef-Flash backbone's D256 attention at 4 query heads a KV head runs

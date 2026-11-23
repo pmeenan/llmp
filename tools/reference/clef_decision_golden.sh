@@ -36,6 +36,7 @@ hf_id="sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b"
 case "$mode" in
   flash) repo="Cloudflare/clef-flash@17f0b0ad64efb65d273590632833508766b2aae6"; extra=() ;;
   clef) repo="Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c"; extra=(--no-fp32) ;;
+  omni) repo="Cloudflare/clef-omni@0db1cd2607d76a7bdb2a382f659e7b313079f84b"; extra=(--no-fp32) ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac
 mkdir -p "$out"

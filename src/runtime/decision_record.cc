@@ -295,7 +295,8 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
   append(form.prefix, prefix);
   append(form.suffix, suffix);
   // upstream's _encode_media: after the prefix, each image's placeholder
-  // (its begin token, its rows, its end token), then media_after once.
+  // (its begin token, its rows, its end token), with media_after after each
+  // image when media_after_each is set or once after all images otherwise.
   if (image_rows.size() != request.images.size())
     return Bad("the request's images and their rows differ", "images");
   if (!image_rows.empty()) {
@@ -319,8 +320,9 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
       record.media_rows.push_back(rows);
       prefix.insert(prefix.end(), rows, begin.front());
       prefix.insert(prefix.end(), end.begin(), end.end());
+      if (form.media_after_each) append(form.media_after, prefix);
     }
-    append(form.media_after, prefix);
+    if (!form.media_after_each) append(form.media_after, prefix);
   }
   if (request.state_json) {
     std::string rendered;

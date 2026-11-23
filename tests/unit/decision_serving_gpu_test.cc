@@ -189,7 +189,9 @@ std::optional<std::string> FindComposition(const fs::path& store, std::string_vi
     const auto id = entry.path().filename().string();
     if (id.size() != 64) continue;
     auto opened = llmp::artifact::OpenComposition(entry.path(), id);
-    if (!opened || opened->architecture() != llmp::spec::mappings::kClefDecisionArchitecture)
+    if (!opened ||
+        (opened->architecture() != llmp::spec::mappings::kClefDecisionArchitecture &&
+         opened->architecture() != llmp::spec::mappings::kClefOmniDecisionArchitecture))
       continue;
     for (const auto& component : opened->components())
       if (component.role == "backbone" && component.artifact == backbone) return id;
@@ -310,7 +312,7 @@ class DecisionServingGpu : public ::testing::Test {
       twin.name = "clef-twin";
       config_.models.push_back(twin);
     }
-    options_.diagnostic_budget_cap_bytes = kExecutionCap;
+    options_.diagnostic_budget_cap_bytes = execution_cap_;
     // The matched A/B arm (slice J1b): prompts alone where set to 1.
     if (const char* alone = std::getenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE");  // NOLINT
         alone != nullptr) {
@@ -656,8 +658,7 @@ class DecisionServingGpu : public ::testing::Test {
     ASSERT_GT(bounds->probability, 0);
     ASSERT_GT(bounds->batched, 0);
     // The record: upstream's encode_record exactly.
-    const auto* form =
-        llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
+    const auto* form = llmp::spec::DecisionTemplateOf(decision_->architecture());
     ASSERT_NE(form, nullptr);
     for (std::size_t c = 0; c < cases_.size(); ++c) {
       auto record =
@@ -1044,8 +1045,7 @@ class DecisionServingGpu : public ::testing::Test {
     auto bounds = LoadBounds(experiment, bounds_key, bounds_file);
     ASSERT_TRUE(bounds) << bounds.error();
     ASSERT_GT(bounds->probability, 0);
-    const auto* form =
-        llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
+    const auto* form = llmp::spec::DecisionTemplateOf(decision_->architecture());
     ASSERT_NE(form, nullptr);
     std::int32_t image_pad = -1;
     {
@@ -1289,8 +1289,7 @@ class DecisionServingGpu : public ::testing::Test {
         ASSERT_TRUE(prepared) << "case " << c << ": " << prepared.error().message;
         tokens = prepared->record.tokens.size();
       } else {
-        const auto* form =
-            llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
+        const auto* form = llmp::spec::DecisionTemplateOf(decision_->architecture());
         ASSERT_NE(form, nullptr);
         auto record = rt::EncodeDecisionRecord(decision_->token()->tokenizer(), *form, requests_[c],
                                                1U << 20U);
@@ -1331,6 +1330,7 @@ class DecisionServingGpu : public ::testing::Test {
   std::string f32_experiment_, f32_key_;
   std::string encoder_;  // P1c: the token stage's encoder (a v1 name)
   std::optional<std::int64_t> context_;  // explicit context override when set
+  std::uint64_t execution_cap_ = kExecutionCap;
   fs::path scratch_;
   cfg::NodeConfig config_;
   cfg::RuntimeRoles roles_;
@@ -1634,6 +1634,24 @@ TEST_F(DecisionServingGpu, ClefFlashQ4KmExplicit262144Context) {
     const double d = WorstOf(out->front(), cases_[c].truth);
     EXPECT_LE(d, bounds->ProbabilityOf(c)) << "case " << c << " diff " << d;
   }
+}
+
+// Slice P1b: Clef-Omni (Qwen3-Omni MoE thinker + joint schema head) BF16
+// against upstream joint_schema_model.py over transformers on the 6 Jev
+// text requests (solo, ragged batches, contamination, zero retained live state).
+TEST_F(DecisionServingGpu, ClefOmniBf16AgainstUpstream) {
+  const char* env_id = std::getenv("LLMP_TEST_CLEF_OMNI_BACKBONE");  // NOLINT
+  if (env_id == nullptr || std::string_view(env_id).empty()) {
+    GTEST_SKIP() << "LLMP_TEST_CLEF_OMNI_BACKBONE not set";
+  }
+  // Clef-Omni's BF16 MoE backbone is ~60 GiB of weights; give it 88 GiB of
+  // execution budget and 16,384 context so all weights and 4 batch slots stay
+  // resident without paging during the test.
+  execution_cap_ = 88ULL << 30U;
+  context_ = 16384;
+  Open(env_id, "m35-p1b-clef-omni", "bf16");
+  if (HasFatalFailure()) return;
+  RunAll("m35-p1b-clef-omni", "clef-omni-bf16", "bounds.json");
 }
 
 }  // namespace

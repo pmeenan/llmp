@@ -897,7 +897,7 @@ int ImportImpl(std::span<const std::string_view> args, std::FILE* out, std::FILE
         .store = store,
         .lock = &*taken,
         .build = build,
-        .architecture = std::string(spec::mappings::kClefDecisionArchitecture),
+        .architecture = plan->head.mapping_architecture,
         .components = {{.role = "backbone",
                         .artifact = std::string(decision_backbone),
                         .architecture = backbone->model().architecture},

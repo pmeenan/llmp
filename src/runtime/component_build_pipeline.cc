@@ -189,13 +189,6 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       // The LLM its component artifact serves, as an alias of that
       // artifact with this entry's overrides would be.
       config::ModelEntry token = entry;
-      // A decision record is at most its template's max_length tokens: the
-      // token stage's default context is twice that (room for the runtime's
-      // context margin; 32,768 for Clef, the measured setting), an entry's
-      // `context` overriding it.
-      if (const auto* form = spec::DecisionTemplateOf(composition->architecture());
-          form != nullptr && form->max_length != 0 && !token.Integer("context"))
-        token.overrides["context"] = std::int64_t{2} * form->max_length;
       token.composition.reset();
       token.drafter.reset();
       token.artifact = composition->components()[*admission->token_component].artifact;
@@ -217,6 +210,17 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
               return Error(read.error());
       auto facts = ReadArtifactFacts(token, store);
       if (!facts) return Error(std::format("the token stage: {}", facts.error()));
+      // A decision record is at most its template's max_length tokens: the
+      // token stage's default context is twice that (room for the runtime's
+      // context margin; 32,768 for Clef, capped at the backbone's trained
+      // context for Clef-Omni's 65,536), an entry's `context` overriding it.
+      if (const auto* form = spec::DecisionTemplateOf(composition->architecture());
+          form != nullptr && form->max_length != 0 && !token.Integer("context")) {
+        std::int64_t ctx = std::int64_t{2} * form->max_length;
+        if (facts->trained_context && *facts->trained_context > 0)
+          ctx = std::min<std::int64_t>(ctx, static_cast<std::int64_t>(*facts->trained_context));
+        token.overrides["context"] = ctx;
+      }
       auto settings =
           ResolveSettings(token, *facts, nullptr, options.plain, options.trained_max_context);
       if (!settings) return Error(std::format("the token stage: {}", settings.error()));

@@ -2830,8 +2830,20 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   take `--decision-backbone` imports; the entries pin the re-imported backbone artifacts) and are scheduled under APPR.
   TypeSafe's Python 0.7.2 and JS 0.6.0 SDKs work
   unmodified. A decision model's context defaults to twice its record's `max_length`
-  (32,768); an explicit 262,144 refuses at setup in the D256 vector attention. Clef-Omni
-  needs its own thinker and encoders (P1b); its head code is refused at import. The head
+  (32,768 for Clef/Clef-Flash; capped to trained 65,536 for Clef-Omni); an explicit 262,144
+  refuses at setup in the D256 vector attention. **Clef-Omni** (`Cloudflare/clef-omni@0db1cd26`,
+  [P1b report](experiments/m35-p1b-clef-omni/README.md)): its `qwen3_omni_moe` text thinker
+  backbone (`adf42f4c…`), joint head (`b5473a25…`), and `clef_omni_decision` composition
+  (`c8b33a3c…`) import and run end-to-end on GB10 (`p1b-clef-gpu3`, `--gpu` exclusive),
+  matching upstream `encode_record` token-for-token, top-1 decisions on all 6 Jev requests
+  (12 questions), bit-equal repeatability across 8 ragged batch compositions, zero cross-owner
+  leak, zero retained live state, and 1.90× joined batching speedup (0.875 s vs 1.664 s alone,
+  1.55× faster than upstream's unbatched 1.353 s sum). **Open (not yet served/approved):**
+  cases 1, 3, and 4 exceed the pre-registered `0.015` bound (`0.0192`, `0.0609`, `0.0286` vs
+  upstream BF16; 128-expert top-8 MoE BF16 sensitivity, upstream BF16 variance basis not yet
+  measured), solo prefill is 1.19–1.82× slower than upstream PyTorch BF16 (0.364–0.982 s vs
+  0.306–0.540 s), and its DeepStack vision and audio encoders are not yet wired (`/v1/systemone`
+  refuses `images`, `audio`, and `videos` with `400`). The head
   oracle remains test support (`tests/support/clef_head_oracle.{h,cc}`) and the
   components also match its golden on the three real heads
   (`DecisionHeadTest.RealCheckpointMatchesUpstreamJointSchemaHead`)

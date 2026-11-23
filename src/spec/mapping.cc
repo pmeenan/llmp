@@ -27,6 +27,7 @@
 #include "format/tensor_format.h"
 #include "spec/mappings/audio_conformer.h"
 #include "spec/mappings/breeze_tts.h"
+#include "spec/mappings/clef.h"
 #include "spec/mappings/dense.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/dsv4.h"
@@ -1802,8 +1803,8 @@ bool ProvenanceMatch(std::string_view key, std::string_view entry) {
 // read as the same keys at the top level. Any other "<name>_config." (a
 // router's, a quantizer's) is its own namespace: a leaf there such as
 // `top_k` is not the generation default of that name.
-constexpr std::array<std::string_view, 4> kModelSubConfigs{"text_config", "llm_config",
-                                                           "vision_config", "audio_config"};
+constexpr std::array<std::string_view, 5> kModelSubConfigs{
+    "text_config", "llm_config", "vision_config", "audio_config", "thinker_config"};
 }  // namespace
 
 std::span<const AuxiliaryNamespace> HfProvenanceKeys() { return kHfProvenance; }
@@ -1832,7 +1833,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Qwen38MtpMapping(),       &mappings::Dsv4Mapping(),
       &mappings::DsparkMapping(),          &mappings::Qwen2Mapping(),
       &mappings::Qwen35Mapping(),          &mappings::Qwen35MoeGgufMapping(),
-      &mappings::ClefBackboneMapping(),    &mappings::LlamaMapping(),
+      &mappings::ClefBackboneMapping(),    &mappings::Qwen3OmniMoeMapping(),
+      &mappings::LlamaMapping(),
       &mappings::MistralMapping(),         &mappings::Phi3Mapping(),
       &mappings::CommandRMapping(),        &mappings::Cohere2Mapping(),
       &mappings::KimiLinearMapping(),      &mappings::DeepSeek2Mapping(),

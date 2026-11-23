@@ -8008,6 +8008,26 @@ TEST(DecisionRecord, OptionsFollowUpstreamAndRefuseLevelsOnlyScores) {
   ASSERT_TRUE(score);
   EXPECT_EQ((*score)[1].first, "1");
   EXPECT_EQ((*score)[1].second, "\"high\"");
+
+  // Clef-Omni template: 64,000 max_length and per-image trailing newline.
+  const auto* omni_form =
+      llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefOmniDecisionArchitecture);
+  ASSERT_NE(omni_form, nullptr);
+  EXPECT_EQ(omni_form->max_length, 64000U);
+  EXPECT_TRUE(omni_form->media_after_each);
+
+  // /v1/systemone refuses non-empty audio honestly rather than ignoring it.
+  auto audio_empty = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"x","audio":[],"questions":{"q":{"type":"noul"}}})");
+  EXPECT_TRUE(audio_empty.has_value());
+  auto audio_null = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"x","audio":null,"questions":{"q":{"type":"noul"}}})");
+  EXPECT_TRUE(audio_null.has_value());
+  auto audio_present = api::ParseSystemOneRequest(
+      R"({"model":"m","state":"x","audio":["data:audio/wav;base64,AAAA"],"questions":{"q":{"type":"noul"}}})");
+  ASSERT_FALSE(audio_present.has_value());
+  EXPECT_EQ(audio_present.error().status, 400);
+  EXPECT_EQ(audio_present.error().param, "audio");
 }
 
 // Decisions to one model queued behind a running one join it as one batch

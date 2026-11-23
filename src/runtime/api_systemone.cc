@@ -110,6 +110,11 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
         request.images.push_back(
             {.media_type = std::move(parsed->media_type), .bytes = std::move(parsed->bytes)});
       }
+    } else if (key == "audio") {
+      // Upstream's Clef-Omni record audio: not served yet; an empty list is no
+      // audio. Refuse non-empty audio honestly rather than ignoring it (D-128).
+      if (v.is_null() || (v.is_array() && v.size() == 0)) continue;
+      return Bad("audio is not supported on /v1/systemone yet", "audio", "unsupported_media");
     } else if (key == "videos") {
       // Upstream's record videos: not served yet (P5's video input); an
       // empty list is no video.

@@ -205,6 +205,12 @@ def main():
     head_state = load_file(directory / "joint_head.safetensors")
 
     def build(dtype):
+        cfg = json.loads((directory / "config.json").read_text())
+        if cfg.get("model_type") == "qwen3_omni_moe":
+            model, _ = upstream.load_release_model(
+                directory, device="cuda", dtype=dtype, local_files_only=True
+            )
+            return model
         backbone = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(
             directory, dtype=dtype, device_map={"": "cuda"}, local_files_only=True)
         backbone.config.use_cache = False

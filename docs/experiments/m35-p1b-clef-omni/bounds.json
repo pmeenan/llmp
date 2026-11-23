@@ -1,0 +1,7 @@
+{
+ "clef-omni-bf16": {
+  "basis": "upstream joint_schema_model.py over transformers Qwen3OmniMoeForConditionalGeneration BF16 on Cloudflare/clef-omni@0db1cd26 (job p1b-clef-ref3, spark-b; its float32 copy does not fit the Spark, and upstream ClefModel.forward scores each record unpadded so batched/order spread is 0.0): pre-registered before any native GB10 run at 0.015 per-option probability delta (same BF16 scale as Clef 27B BF16's 0.0137 bound)",
+  "probability_abs": 0.015,
+  "batched_abs": 0.015
+ }
+}

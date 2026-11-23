@@ -32,10 +32,14 @@
 #include <vector>
 
 #include "components/spatial.h"
+#include "import/decision_pipeline.h"
+#include "import/normalize.h"
+#include "import/reader.h"
 #include "import/readers/safetensors.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/exec.h"
 #include "spec/decision.h"
+#include "spec/mapping.h"
 #include "spec/mappings/clef.h"
 #include "support/golden.h"
 
@@ -433,6 +437,56 @@ TEST(DecisionHeadTest, TheMappingRefusesHeadsItCannotDescribe) {
   facts.lexical_tensor = "output.weight";
   facts.naming = sp::mappings::ClefHeadFacts::Naming::kGguf;
   EXPECT_TRUE(sp::mappings::ClefHeadStage(facts, "head", "hidden"));  // llama.cpp's names
+}
+
+TEST(DecisionHeadTest, Qwen3OmniMoeMappingAndClefOmniTemplateValidate) {
+  const auto* mapping = sp::FindMapping("qwen3_omni_moe", "safetensors");
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_EQ(mapping->architecture, "qwen3_omni_moe");
+  auto resolved = sp::ResolveSourceMapping(*mapping, "qwen3_omni_moe", "safetensors");
+  ASSERT_TRUE(resolved.has_value()) << resolved.error();
+  EXPECT_EQ(resolved->mapping.tensor_prefix, "thinker.");
+  EXPECT_EQ(resolved->mapping.source_key_prefix, "thinker_config.text_config.");
+
+  const auto* omni_form = sp::DecisionTemplateOf(sp::mappings::kClefOmniDecisionArchitecture);
+  ASSERT_NE(omni_form, nullptr);
+  EXPECT_EQ(omni_form->max_length, 64000U);
+  EXPECT_TRUE(omni_form->media_after_each);
+  EXPECT_EQ(omni_form->media_begin, "<|vision_start|>");
+  EXPECT_EQ(omni_form->media_end, "<|vision_end|>");
+  EXPECT_EQ(omni_form->media_after, "\n");
+}
+
+TEST(DecisionHeadTest, RealClefOmniCheckpointNormalizesAndReadsDecisionHead) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/Cloudflare/clef-omni@0db1cd2607d76a7bdb2a382f659e7b313079f84b";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) {
+    GTEST_SKIP() << "archived clef-omni checkpoint not mounted at " << dir;
+  }
+  auto ckpt = llmp::import::ReadCheckpoint(dir);
+  ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
+  EXPECT_EQ(ckpt->architecture, "qwen3_omni_moe");
+  auto plan = llmp::import::Normalize(
+      std::move(*ckpt), {.metadata_bytes = 4ULL << 30U, .work_units = 1ULL << 48U});
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  EXPECT_EQ(plan->spec().stages[0].layers.size(), 48U);
+  EXPECT_EQ(plan->spec().stages[0].stream.width, 2048U);
+
+  auto head = llmp::import::ReadDecisionHead(dir);
+  ASSERT_TRUE(head.has_value()) << head.error().ToString();
+  EXPECT_EQ(head->architecture, "clef_omni_joint_head");
+  sp::mappings::ClefHeadFacts facts{.hidden = 2048,
+                                    .width = 1024,
+                                    .routing_layers = 2,
+                                    .layers = 4,
+                                    .heads = 16,
+                                    .feedforward = 4096,
+                                    .lexical_tensor = "output.weight"};
+  auto spec = sp::mappings::ClefDecisionSpec(plan->spec().stages[0], facts);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  EXPECT_EQ(spec->pipeline, sp::PipelineKind::kDecision);
 }
 
 }  // namespace

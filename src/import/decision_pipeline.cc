@@ -25,6 +25,7 @@ namespace {
 constexpr std::string_view kWeights = "joint_head.safetensors";
 constexpr std::string_view kConfig = "joint_head_config.json";
 constexpr std::string_view kArchitecture = "clef_joint_head";
+constexpr std::string_view kOmniArchitecture = "clef_omni_joint_head";
 
 std::unexpected<Error> Bad(std::string_view reason, Rule rule = Rule::kConfig) {
   return std::unexpected(Error{.rule = rule, .reason = reason});
@@ -47,16 +48,23 @@ std::expected<Checkpoint, Error> ReadDecisionHead(const std::filesystem::path& d
   std::array<char, 65536> buffer{};
   while (script.read(buffer.data(), buffer.size()) || script.gcount() > 0)
     hash.Update(std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(script.gcount()))));
-  if (base::ToHex(hash.Finish()) != spec::mappings::kClefScriptSha256)
+  const std::string digest = base::ToHex(hash.Finish());
+  std::string_view architecture;
+  if (digest == spec::mappings::kClefScriptSha256)
+    architecture = kArchitecture;
+  else if (digest == spec::mappings::kClefOmniScriptSha256)
+    architecture = kOmniArchitecture;
+  else
     return Bad("the release's joint_schema_model.py is not the one this decision mapping follows",
                Rule::kUnsupported);
-  return ReadSafetensorsSidecar(directory, kWeights, kConfig, kArchitecture);
+  return ReadSafetensorsSidecar(directory, kWeights, kConfig, architecture);
 }
 
 std::expected<DecisionPlan, Error> PlanDecisionPipeline(const Checkpoint& head,
                                                         const artifact::Artifact& backbone) {
   const bool gguf = head.container == "gguf";
-  if (!gguf && head.architecture != kArchitecture)
+  const bool omni = !gguf && head.architecture == kOmniArchitecture;
+  if (!gguf && head.architecture != kArchitecture && !omni)
     return Bad("not a decision head", Rule::kUnsupported);
   if (gguf && head.architecture != "clef")
     return Bad("not a Clef GGUF's decision head", Rule::kUnsupported);
@@ -150,7 +158,9 @@ std::expected<DecisionPlan, Error> PlanDecisionPipeline(const Checkpoint& head,
   // Its stored spec: the decision spec, the head its second stage (as a
   // drafter's artifact stores its target beside it).
   plan->spec = *composition;
-  plan->mapping_architecture = std::string(spec::mappings::kClefDecisionArchitecture);
+  plan->mapping_architecture =
+      std::string(omni ? spec::mappings::kClefOmniDecisionArchitecture
+                       : spec::mappings::kClefDecisionArchitecture);
   plan->mapping_version = 1;
   return DecisionPlan{.head = std::move(*plan), .composition = std::move(*composition)};
 }

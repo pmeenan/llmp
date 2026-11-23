@@ -25,9 +25,18 @@
 #include <string_view>
 
 #include "spec/decision.h"
+#include "spec/mapping.h"
 #include "spec/spec.h"
 
 namespace llmp::spec::mappings {
+
+// Qwen3-Omni MoE thinker text backbone (`qwen3_omni_moe`, used by Clef-Omni):
+// a 48-layer Qwen3-MoE decoder (pre-RMSNorm, per-head QK RMSNorm, interleaved
+// M-RoPE [24, 20, 20], 128 routed SiLU experts top-8 with normalized top-k
+// probabilities, no shared expert) under `thinker.` tensors and
+// `thinker_config.text_config.` keys. Talker, code2wav, vision and audio
+// sub-models are excluded from this text-backbone import.
+const Mapping& Qwen3OmniMoeMapping();
 
 // The head's hyper-parameters (joint_head_config.json, or a Clef GGUF's
 // clef.decision.* keys) and where its tensors and the lexical rows are.
@@ -57,13 +66,19 @@ std::expected<ModelSpec, std::string> ClefDecisionSpec(Stage backbone, const Cle
 // The decision composition's architecture (its importer writes it) and
 // its record template.
 inline constexpr std::string_view kClefDecisionArchitecture = "clef_decision";
-// The SHA-256 of the joint_schema_model.py this template and head follow
-// (Cloudflare/clef@2f3de3dd and clef-flash@17f0b0ad ship it): a release
-// shipping another (Clef-Omni's: another max_length and media prompt) is
-// refused at import rather than given this template.
+inline constexpr std::string_view kClefOmniDecisionArchitecture = "clef_omni_decision";
+// The SHA-256 of the joint_schema_model.py each template and head follow:
+// - kClefScriptSha256: Cloudflare/clef@2f3de3dd and clef-flash@17f0b0ad
+//   (max_length 16,384; trailing newline once after all image placeholders).
+// - kClefOmniScriptSha256: Cloudflare/clef-omni@0db1cd26
+//   (max_length 64,000; newline after each image placeholder).
+// Any other joint_schema_model.py is refused at import.
 inline constexpr std::string_view kClefScriptSha256 =
     "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3";
+inline constexpr std::string_view kClefOmniScriptSha256 =
+    "21d05ebb8cbea26a26af65eca3d16cf4b69bf80a320e2d5b203e86f0d632a670";
 const DecisionTemplate& ClefRecordTemplate();
+const DecisionTemplate& ClefOmniRecordTemplate();
 
 }  // namespace llmp::spec::mappings
 

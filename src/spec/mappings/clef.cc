@@ -3,6 +3,7 @@
 
 #include "spec/mappings/clef.h"
 
+#include <array>
 #include <cstdint>
 #include <format>
 #include <initializer_list>
@@ -10,6 +11,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "spec/mappings/names.h"
+#include "spec/mappings/rules.h"
 
 namespace llmp::spec::mappings {
 namespace {
@@ -306,11 +310,316 @@ const DecisionTemplate& ClefRecordTemplate() {
   return kTemplate;
 }
 
+const DecisionTemplate& ClefOmniRecordTemplate() {
+  static constexpr DecisionTemplate kTemplate{
+      .prefix =
+          "<|im_start|>system\nRead the complete state and schema. Decide every field "
+          "jointly. Each answer must be exactly one of that field's allowed "
+          "options.<|im_end|>\n<|im_start|>user\nSTATE:\n",
+      .schema = "\n\nSCHEMA FIELDS:\n",
+      .field = "\nFIELD ",
+      .field_id = "\nID: ",
+      .field_type = "\nTYPE: ",
+      .instruction = "\nINSTRUCTION: ",
+      .options = "\nALLOWED OPTIONS:\n",
+      .option = "OPTION ",
+      .option_colon = ": ",
+      .option_end = "\n",
+      .field_end = "END FIELD\n",
+      .suffix =
+          "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA "
+          "DECISIONS:",
+      .media_begin = "<|vision_start|>",
+      .media_end = "<|vision_end|>",
+      .media_after = "\n",
+      .media_after_each = true,
+      .noul_true = "The proposition is true or the answer is yes.",
+      .noul_false = "The proposition is false or the answer is no.",
+      .max_length = 64000,
+  };
+  return kTemplate;
+}
+
+namespace {
+using enum ValueType;
+
+constexpr std::array kOmniSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "moe", .site = Site::kLayer, .kind = "ffn.moe"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kOmniTensors = {
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .any_part = true},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
+    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
+    TensorRule{
+        .pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output", .any_part = true},
+    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm"},
+    TensorRule{
+        .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
+    TensorRule{.pattern = names::kFfnGateExps.gguf,
+               .slot = "moe",
+               .role = "gate_experts",
+               .experts = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnUpExps.gguf,
+               .slot = "moe",
+               .role = "up_experts",
+               .experts = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnDownExps.gguf,
+               .slot = "moe",
+               .role = "down_experts",
+               .experts = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = names::kOutput.gguf,
+               .slot = "output",
+               .role = "weight",
+               .fallback = names::kTokenEmbd.gguf,
+               .any_part = true},
+};
+
+constexpr auto kOmniTensorAliases = Aliases(
+    names::kTokenEmbd, names::kAttnNorm, names::kAttnQ, names::kAttnK, names::kAttnV,
+    names::kAttnQNorm, names::kAttnKNorm, names::kAttnOutput, names::kFfnNorm, names::kFfnGateInp,
+    names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps, names::kOutputNorm,
+    names::kOutput);
+
+constexpr std::array kOmniParams = {
+    FromKey(kStageSlot, "context", "context_length", kInt),
+    FromKey(kStreamSlot, "width", "embedding_length", kInt),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    FromKey("attention", "heads", "attention.head_count", kInt),
+    FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
+    FromKey("attention", "key_dim", "attention.key_length", kInt),
+    FromKey("attention", "value_dim", "attention.key_length", kInt),
+    FromKey("attention", "scale", "attention.key_length", kReal, Transform::kRsqrt),
+    Int("attention", "window", 0),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", "attention.key_length", kInt),
+    FromKey("attention", "rope_base", "rope.freq_base", kReal),
+    FromKey("attention", "rope_sections", "rope.dimension_sections", kInts),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Flag("attention", "scale_scores", true),
+    Flag("attention", "explicit_scores", false),
+    Name("moe", "placement", "pre"),
+    FromKey("moe", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Name("moe", "activation", "silu"),
+    Int("moe", "hidden", 0),
+    FromKey("moe", "experts", "expert_count", kInt),
+    FromKey("moe", "used", "expert_used_count", kInt),
+    FromKey("moe", "expert_hidden", "expert_feed_forward_length", kInt),
+    Name("moe", "router", "softmax_topk"),
+    Name("moe", "router_input", "stream"),
+    FromKey("moe", "normalize", "norm_topk_prob", kBool),
+    Flag("moe", "shared_gate", false),
+    Flag("moe", "stacked", false),
+    Flag("moe", "projection_scales", false),
+    FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Require("hidden_act", "silu", false),
+    Require("rope.scaling.type", "default", true),
+    ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "use_sliding_window", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{.key = "use_qk_norm", .type = kBool, .value = {.flag = true}, .optional = true},
+    ParamRule{.key = "decoder_sparse_step", .type = kInt, .value = {.integer = 1}, .optional = true},
+    ParamRule{.key = "shared_expert_intermediate_size",
+              .type = kInt,
+              .value = {.integer = 0},
+              .optional = true},
+    ParamRule{
+        .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
+};
+
+constexpr std::array kOmniKeyAliases = {
+    keys::kLayerCount,
+    keys::kContext,
+    keys::kWidth,
+    keys::kRmsEps,
+    keys::kHeads,
+    keys::kKvHeads,
+    keys::kHeadDim,
+    keys::kRopeTheta,
+    keys::kHiddenAct,
+    keys::kAttentionBias,
+    keys::kEncoderDecoder,
+    keys::kExperts,
+    keys::kExpertsUsed,
+    keys::kExpertWidth,
+    KeyAlias{"norm_topk_prob", "norm_topk_prob"},
+    KeyAlias{"use_qk_norm", "use_qk_norm"},
+    KeyAlias{"use_sliding_window", "use_sliding_window"},
+    KeyAlias{"decoder_sparse_step", "decoder_sparse_step"},
+    KeyAlias{"shared_expert_intermediate_size", "shared_expert_intermediate_size"},
+    KeyAlias{"rope_scaling.mrope_section", "rope.dimension_sections"},
+    KeyAlias{"rope_scaling.interleaved", "rope.mrope_interleaved"},
+    KeyAlias{"rope_scaling.mrope_interleaved", "rope.mrope_interleaved"},
+    KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.type", "rope.scaling.type"},
+};
+
+constexpr std::array kOmniRequirements = {
+    ScalarRequirement{.key = "rope.mrope_interleaved", .boolean = true},
+};
+
+constexpr std::array kOmniLists = {
+    ListRequirement{
+        .key = "rope.dimension_sections", .size = 3, .sections_of = "attention.key_length"},
+};
+
+constexpr std::string_view kOmniControl = "omni prompt/audio control token id";
+constexpr std::array kOmniAuxiliary = {
+    AuxiliaryNamespace{"talker_config.", "talker sub-model outside this thinker import"},
+    AuxiliaryNamespace{"code2wav_config.", "code2wav vocoder outside this thinker import"},
+    AuxiliaryNamespace{"thinker_config.vision_config.",
+                       "vision tower outside this thinker text import"},
+    AuxiliaryNamespace{"thinker_config.audio_config.",
+                       "audio tower outside this thinker text import"},
+    AuxiliaryNamespace{"enable_audio_output", "talker audio output switch"},
+    AuxiliaryNamespace{"assistant_token_id", kOmniControl},
+    AuxiliaryNamespace{"im_start_token_id", kOmniControl},
+    AuxiliaryNamespace{"im_end_token_id", kOmniControl},
+    AuxiliaryNamespace{"system_token_id", kOmniControl},
+    AuxiliaryNamespace{"user_token_id", kOmniControl},
+    AuxiliaryNamespace{"tts_bos_token_id", kOmniControl},
+    AuxiliaryNamespace{"tts_eos_token_id", kOmniControl},
+    AuxiliaryNamespace{"tts_pad_token_id", kOmniControl},
+    AuxiliaryNamespace{"thinker_config.audio_start_token_id", kOmniControl},
+    AuxiliaryNamespace{"thinker_config.audio_end_token_id", kOmniControl},
+    AuxiliaryNamespace{"thinker_config.user_token_id", kOmniControl},
+    AuxiliaryNamespace{"thinker_config.position_id_per_seconds",
+                       "timed media grid rate outside text import"},
+    AuxiliaryNamespace{"thinker_config.seconds_per_chunk",
+                       "timed media chunk size outside text import"},
+    AuxiliaryNamespace{"thinker_config.text_config.intermediate_size",
+                       "unused dense FFN width (every layer is MoE with moe_intermediate_size)"},
+    AuxiliaryNamespace{"thinker_config.text_config.mlp_only_layers",
+                       "dense-FFN layer list (empty: every layer is MoE)"},
+    AuxiliaryNamespace{"thinker_config.text_config.tie_word_embeddings",
+                       "weight tying flag (lm_head is separate)"},
+    AuxiliaryNamespace{"thinker_config.text_config.tie_encoder_decoder",
+                       "encoder-decoder tying flag"},
+    AuxiliaryNamespace{"thinker_config.text_config.vocab_size",
+                       "vocabulary size stated by embedding table",
+                       "thinker.model.embed_tokens.weight", 1},
+    AuxiliaryNamespace{"thinker_config.text_config.add_cross_attention",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.attention_dropout",
+                       "training dropout configuration"},
+    AuxiliaryNamespace{"thinker_config.text_config.diversity_penalty",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.early_stopping",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.encoder_no_repeat_ngram_size",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.is_decoder",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.no_repeat_ngram_size",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.num_beam_groups",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.num_beams", "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.num_return_sequences",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.output_scores",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.remove_invalid_values",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.return_dict_in_generate",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.tf_legacy_loss",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.torchscript",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.use_bfloat16",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.bad_words_ids",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.begin_suppress_tokens",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.cross_attention_hidden_size",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.decoder_start_token_id",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.exponential_decay_length_penalty",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.finetuning_task",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.forced_bos_token_id",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.forced_eos_token_id",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.prefix",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.suppress_tokens",
+                       "transformers generation default"},
+    AuxiliaryNamespace{"thinker_config.text_config.task_specific_params",
+                       "transformers PretrainedConfig default"},
+    AuxiliaryNamespace{"thinker_config.text_config.tokenizer_class",
+                       "transformers PretrainedConfig default"},
+};
+
+constexpr std::array<std::string_view, 4> kOmniIgnoredPrefixes{
+    "talker.", "code2wav.", "thinker.visual.", "thinker.audio_tower."};
+
+constexpr std::array<std::string_view, 1> kOmniNulls{"sliding_window"};
+constexpr std::array<std::string_view, 1> kOmniContainers{"safetensors"};
+
+constexpr std::array kOmniPolicies = {
+    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 2048},
+};
+
+constexpr std::array kOmniDialects = {
+    SourceDialect{.architecture = "qwen3_omni_moe",
+                  .container = "safetensors",
+                  .tensor_prefix = "thinker.",
+                  .source_key_prefix = "thinker_config.text_config.",
+                  .tensor_aliases = kOmniTensorAliases,
+                  .key_aliases = kOmniKeyAliases,
+                  .auxiliary = kOmniAuxiliary,
+                  .requirements = kOmniRequirements,
+                  .semantic = kHfSemantic,
+                  .null_semantics = kOmniNulls,
+                  .ignored_tensor_prefixes = kOmniIgnoredPrefixes,
+                  .lists = kOmniLists},
+};
+
+constexpr Mapping kQwen3OmniMoeMapping{
+    .architecture = "qwen3_omni_moe",
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .layer_count_key = "block_count",
+    .layer_types = "g",
+    .slots = kOmniSlots,
+    .tensors = kOmniTensors,
+    .params = kOmniParams,
+    .policies = kOmniPolicies,
+    .containers = kOmniContainers,
+    .extended_components = true,
+    .dialects = kOmniDialects,
+};
+}  // namespace
+
+const Mapping& Qwen3OmniMoeMapping() { return kQwen3OmniMoeMapping; }
+
 }  // namespace llmp::spec::mappings
 
 namespace llmp::spec {
 const DecisionTemplate* DecisionTemplateOf(std::string_view architecture) {
-  return architecture == mappings::kClefDecisionArchitecture ? &mappings::ClefRecordTemplate()
-                                                             : nullptr;
+  if (architecture == mappings::kClefDecisionArchitecture) return &mappings::ClefRecordTemplate();
+  if (architecture == mappings::kClefOmniDecisionArchitecture)
+    return &mappings::ClefOmniRecordTemplate();
+  return nullptr;
 }
 }  // namespace llmp::spec
