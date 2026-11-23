@@ -236,6 +236,15 @@ constexpr std::array kImageProductScope{Scope{"attention.dense", Roles(kDensePro
 constexpr std::array kImageGluScope{Scope{"ffn.glu"}};
 constexpr std::array kImageAttentionScope{Scope{"attention.dense"}};
 constexpr std::array kImageCarryScope{Scope{"norm.adaptive"}};
+// WH-FP16-SPEED: D64 bidirectional encoder attention in speech pipelines
+// (attention.spatial, F16 Q/K/V/P Tensor Core flash with F32 accumulation),
+// verified at 0.0000 WER parity against HF transformers float16 on all 6 clips
+// (docs/experiments/m35-wh/README.md).
+constexpr std::string_view kWhisperReport = "docs/experiments/m35-wh/README.md";
+constexpr std::string_view kWhisperDigest =
+    "84f1a4b829f340e479ae13ab9e761241e75c7223671159310f1d4131dfc0237c";
+constexpr std::array kSpeechAttentionScope{Scope{"attention.spatial"}};
+constexpr std::array kSpeechActivationScope{Scope{"activation.elementwise"}};
 // Device facts are explicit in every record. Nothing derives evidence from
 // an architecture number or treats a missing device as the historical Spark.
 constexpr std::array kEvidence{
@@ -546,6 +555,29 @@ constexpr std::array kEvidence{
                                .encodings = kF32,
                                .scope = kImageCarryScope,
                                .pipeline = NumericalPipeline::kImage},
+    ComponentNumericalEvidence{.change = NumericalChange::kF16AttentionIntermediates,
+                               .semantic = "attention.f16_intermediates",
+                               .report = kWhisperReport,
+                               .digest = kWhisperDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kSpeechAttentionScope,
+                               .pipeline = NumericalPipeline::kSpeech,
+                               .attention_head_dim = 64},
+    ComponentNumericalEvidence{.change = NumericalChange::kGeluTanhApprox,
+                               .semantic = "activation.gelu_tanh_approx",
+                               .report = kWhisperReport,
+                               .digest = kWhisperDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kF32,
+                               .scope = kSpeechActivationScope,
+                               .pipeline = NumericalPipeline::kSpeech},
 };
 }  // namespace
 

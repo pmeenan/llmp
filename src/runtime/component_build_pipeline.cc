@@ -370,13 +370,17 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       if (auto funded = held->backend->FundConstruction(source->charge, source->release); !funded)
         return Error(funded.error());
       // Its arithmetic changes (D-126): each typed stage's sites joined with
-      // the device's accepted evidence, per geometry, as an encoder build's
-      // (an encoder tower served as a pipeline: VEncFA's F16 K/V attention).
-      source->numerics = [held, identity = source->identity](
+      // the device's accepted evidence, per geometry; speech pipelines take
+      // kSpeech evidence, while other typed pipelines (e.g. encoder towers)
+      // stay strictly on kEncoder.
+      const auto num_pipeline = admission->stages.kind == spec::PipelineKind::kSpeech
+                                    ? NumericalPipeline::kSpeech
+                                    : NumericalPipeline::kEncoder;
+      source->numerics = [held, identity = source->identity, num_pipeline](
                              std::size_t t, const spec::ModelSpec& alone, const ir::Graph& graph) {
         return AdmittedTypedNumerics(identity, graph, alone, static_cast<std::uint16_t>(t),
                                      held->backend->device(),
-                                     held->backend->Backend().ConstructionFunding());
+                                     held->backend->Backend().ConstructionFunding(), num_pipeline);
       };
       BindPipelineTyped(source, out);
       // The first geometry: one owner of one row, or of an image's pixels

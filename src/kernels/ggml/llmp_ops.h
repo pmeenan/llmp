@@ -1987,6 +1987,76 @@ std::expected<void, KernelFailure> RunDsv4HcMix(LaunchContext& launch, ggml_tens
 std::expected<void, KernelFailure> RunDsv4HcPre(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4Compress(LaunchContext& launch, ggml_tensor* node);
 
+// Generic post-plan fusions for F32/F16 transformer blocks (paired by lowering):
+// - llmp.layer_norm_affine: ggml.norm -> ggml.mul(w) -> ggml.add(b) in one pass.
+// - llmp.add_bias_gelu_erf: ggml.add(x, bias) -> ggml.gelu_erf in one pass.
+// - llmp.mul_mat_cublas_bias: ggml.mul_mat.cublas(F16 W, F32 X) + ggml.add(bias)
+//   via cuBLASLt CUBLASLT_EPILOGUE_BIAS (with SM121 TMA heuristic) or fallback.
+// - llmp.add_vec4: vectorized float4 elementwise add for packed same-shape F32 tensors.
+inline constexpr std::string_view kLayerNormAffineName = "llmp.layer_norm_affine";
+inline constexpr std::string_view kAddBiasGeluErfName = "llmp.add_bias_gelu_erf";
+inline constexpr std::string_view kMulMatCublasBiasName = "llmp.mul_mat_cublas_bias";
+inline constexpr std::string_view kAddVec4Name = "llmp.add_vec4";
+inline constexpr std::string_view kBiasGeluMulMatBiasName = "llmp.bias_gelu_mul_mat_bias";
+inline constexpr std::string_view kCopy3dF16Name = "llmp.copy3d_f16";
+inline constexpr std::string_view kTransposeAddTransposeName = "llmp.transpose_add_transpose";
+inline constexpr std::string_view kMlpGeluF16Name = "llmp.mlp_gelu_f16";
+
+bool LayerNormAffinePairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* add);
+std::expected<void, KernelFailure> CheckLayerNormAffine(const ggml_tensor* norm,
+                                                        const ggml_tensor* mul,
+                                                        const ggml_tensor* add);
+std::expected<void, KernelFailure> RunLayerNormAffine(LaunchContext& launch, ggml_tensor* norm,
+                                                      ggml_tensor* mul, ggml_tensor* add);
+
+bool AddBiasGeluErfPairs(const ggml_tensor* add, const ggml_tensor* gelu);
+std::expected<void, KernelFailure> CheckAddBiasGeluErf(const ggml_tensor* add,
+                                                       const ggml_tensor* gelu);
+std::expected<void, KernelFailure> RunAddBiasGeluErf(LaunchContext& launch, ggml_tensor* add,
+                                                     ggml_tensor* gelu);
+
+bool MulMatCublasBiasPairs(const ggml_tensor* mm, const ggml_tensor* add);
+std::expected<void, KernelFailure> CheckMulMatCublasBias(const ggml_tensor* mm,
+                                                         const ggml_tensor* add);
+std::expected<void, KernelFailure> RunMulMatCublasBias(LaunchContext& launch, ggml_tensor* mm,
+                                                       ggml_tensor* add);
+
+bool AddVec4Pairs(const ggml_tensor* add);
+std::expected<void, KernelFailure> CheckAddVec4(const ggml_tensor* add);
+std::expected<void, KernelFailure> RunAddVec4(LaunchContext& launch, ggml_tensor* add);
+
+bool BiasGeluMulMatBiasPairs(const ggml_tensor* add1, const ggml_tensor* gelu,
+                             const ggml_tensor* mm, const ggml_tensor* add2);
+std::expected<void, KernelFailure> CheckBiasGeluMulMatBias(const ggml_tensor* add1,
+                                                           const ggml_tensor* gelu,
+                                                           const ggml_tensor* mm,
+                                                           const ggml_tensor* add2);
+std::expected<void, KernelFailure> RunBiasGeluMulMatBias(LaunchContext& launch, ggml_tensor* add1,
+                                                         ggml_tensor* gelu, ggml_tensor* mm,
+                                                         ggml_tensor* add2);
+
+bool Copy3dF16Pairs(const ggml_tensor* cont, const ggml_tensor* cpy);
+std::expected<void, KernelFailure> CheckCopy3dF16(const ggml_tensor* cont, const ggml_tensor* cpy);
+std::expected<void, KernelFailure> RunCopy3dF16(LaunchContext& launch, ggml_tensor* cont,
+                                                ggml_tensor* cpy);
+
+bool TransposeAddTransposePairs(const ggml_tensor* t1, const ggml_tensor* add,
+                                const ggml_tensor* t2);
+std::expected<void, KernelFailure> CheckTransposeAddTranspose(const ggml_tensor* t1,
+                                                              const ggml_tensor* add,
+                                                              const ggml_tensor* t2);
+std::expected<void, KernelFailure> RunTransposeAddTranspose(LaunchContext& launch, ggml_tensor* t1,
+                                                            ggml_tensor* add, ggml_tensor* t2);
+
+bool MlpGeluF16Pairs(const ggml_tensor* fc1, const ggml_tensor* add1, const ggml_tensor* gelu,
+                     const ggml_tensor* fc2, const ggml_tensor* add2);
+std::expected<void, KernelFailure> CheckMlpGeluF16(const ggml_tensor* fc1, const ggml_tensor* add1,
+                                                   const ggml_tensor* gelu, const ggml_tensor* fc2,
+                                                   const ggml_tensor* add2);
+std::expected<void, KernelFailure> RunMlpGeluF16(LaunchContext& launch, ggml_tensor* fc1,
+                                                 ggml_tensor* add1, ggml_tensor* gelu,
+                                                 ggml_tensor* fc2, ggml_tensor* add2);
+
 }  // namespace llmp::kernels::ggml
 
 #endif  // LLMP_KERNELS_GGML_LLMP_OPS_H_

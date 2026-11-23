@@ -983,8 +983,9 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     if (!ran || !queued->result || s.programs.launch()->faulted()) {
       s.unproven.Mark();
       return Error([&]() -> std::string {
+        if (!queued->result) return queued->result.error().detail;
         if (!ran) return ran.error();
-        return !queued->result ? queued->result.error().detail : "image launch faulted";
+        return "image launch faulted";
       }());
     }
     // The last stage of this call settles the request; an earlier one
@@ -1608,8 +1609,9 @@ Status StagedExecution::RunLoop(
     if (!ran || !queued->result || s.programs.launch()->faulted()) {
       s.unproven.Mark();
       return Error([&]() -> std::string {
+        if (!queued->result) return queued->result.error().detail;
         if (!ran) return ran.error();
-        return !queued->result ? queued->result.error().detail : "image launch faulted";
+        return "image launch faulted";
       }());
     }
     s.flight.ReleaseRetired();

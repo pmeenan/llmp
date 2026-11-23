@@ -402,13 +402,16 @@ std::expected<FragmentOut, std::string> ProjectionTokenEmit(Fragment& f) {
     if (!(lo <= hi)) return std::unexpected("a clipped projection's input bounds are reversed");
     input = f.b.Clamp(input, lo, hi);
   }
-  auto output = f.b.MatMul(weight, input);
+  // Prepare bias before MatMul so FloatMulMatAddMatch (`ggml.mul_mat_add.mmvf_fused`)
+  // sees Add(MatMul, bias) with no intervening Convert node.
+  ir::TensorId bias{};
   if (ProjectionHasBias(f.instance)) {
-    auto bias = f.Weight(1);
+    bias = f.Weight(1);
     if (f.b.tensor(bias).format.encoding != format::Encoding::kF32)
       bias = f.b.Convert(bias, format::Encoding::kF32);
-    output = f.b.Add(output, bias);
   }
+  auto output = f.b.MatMul(weight, input);
+  if (bias.valid()) output = f.b.Add(output, bias);
   if (Clamps(f.instance, "output_min", "output_max")) {
     const auto [lo, hi] = ClampOf(f.instance, "output_min", "output_max");
     if (!(lo <= hi)) return std::unexpected("a clipped projection's output bounds are reversed");
@@ -679,7 +682,9 @@ std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) 
   if (f.instance.params.Flag("kv_head_major")) {
     const auto total_nk = f.auxiliary->shape.height;
     const auto nk = total_nk / layers;
-    const auto kv_src = b.Cont(f.auxiliary->tensor);
+    const auto kv_src = ir::IsContiguous(b.tensor(f.auxiliary->tensor))
+                            ? f.auxiliary->tensor
+                            : b.Cont(f.auxiliary->tensor);
     const std::array<std::uint64_t, 4> kv_strides{4, dim * 4, dim * total_nk * 4,
                                                   dim * total_nk * 2 * kv * 4};
     const auto kv_plane = ir::ShapeOf({dim, nk, kv});
@@ -687,8 +692,10 @@ std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) 
     v = b.View(kv_src, kv_plane, kv_strides, ((kv * layers) + layer) * nk * dim * 4);
   } else {
     const auto nk = f.auxiliary->shape.width * f.auxiliary->shape.height;
-    const auto kv_src =
-        b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({nk, layers * 2 * kv_channels}));
+    const auto kv_cont = ir::IsContiguous(b.tensor(f.auxiliary->tensor))
+                             ? f.auxiliary->tensor
+                             : b.Cont(f.auxiliary->tensor);
+    const auto kv_src = b.Reshape(kv_cont, ir::ShapeOf({nk, layers * 2 * kv_channels}));
     const std::array<std::uint64_t, 4> kv_strides{4, nk * 4, nk * dim * 4,
                                                   nk * layers * 2 * kv_channels * 4};
     const auto kv_plane = ir::ShapeOf({nk, dim, kv});
@@ -966,6 +973,10 @@ const ComponentDef& AttentionSpatial() {
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "attention.f16_operands",
                     .change = ir::NumericalChange::kF16AttentionOperands,
+                    .anchors = numerics::kAttentionAnchors,
+                    .encodings = kF32Activations},
+      NumericalSite{.semantic = "attention.f16_intermediates",
+                    .change = ir::NumericalChange::kF16AttentionIntermediates,
                     .anchors = numerics::kAttentionAnchors,
                     .encodings = kF32Activations},
   };

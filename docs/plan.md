@@ -2338,10 +2338,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (peak `24.73 vs 107.05 GiB`) via `F11-NEMOTRON-SPEED`, `Nvfp4Split` `kDequantGemm`, and
         `llmp.relu2`; approved in `approvals.cc` as `nemotron-3.5-bolt-74b-a9b-24gb` (`APPR-NB-BOLT`,
         context 8,192, 4 slots); its LiLiCorr head stays P2e.
-      - [ ] **WH Whisper-large-v3-turbo transcription** (`openai/whisper-large-v3-turbo@41f01f3f`) on
+      - [x] **WH Whisper-large-v3-turbo transcription** (`openai/whisper-large-v3-turbo@41f01f3f`) on
         `/v1/audio/transcriptions` (today only Gemma 4 E4B transcribes): encoder-decoder runner, WER and
         transformers parity gate; `stream` and `timestamp_granularities` served or refused with a cause.
-        Depends on PIPE.
+        Depends on PIPE. *Done (WH + WH-KV-SPEED + WH-FP16-SPEED, 2026-11-23):* 3-stage KV-cached
+        runner (`795c93a1…`), D-126 speech F16 attention (`NumericalPipeline::kSpeech`, GB10), and
+        post-plan transformer fusions (`llmp.layer_norm_affine`, `llmp.mul_mat_cublas_bias`,
+        `llmp.mlp_gelu_f16`, `llmp.copy3d_f16`, `llmp.transpose_add_transpose`, `llmp.add_vec4`);
+        `0.0000` WER vs HF `transformers` and D-085 pass (`0.517x–1.050x` HF latency across all 6
+        clips, exclusive `--gpu` `wh-fp16-speed9`, ticket `3806`;
+        [report](experiments/m35-wh/README.md)).
       - [ ] **IMG2 FLUX.2-klein-9B and ideogram-4-fp8** (`black-forest-labs/FLUX.2-klein-9B@92196c8e`
         (partial in the archive), `ideogram-ai/ideogram-4-fp8@ee79a723`) on the image routes:
         diffusers truth for quality, Qwen-Image's route for serving; after P7a.

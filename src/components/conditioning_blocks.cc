@@ -755,8 +755,17 @@ const ComponentDef& AffineChannel() {
   return d;
 }
 const ComponentDef& ActivationElementwise() {
+  static constexpr std::array kF32Activations{format::Encoding::kF32};
+  static constexpr std::array kUnaryAnchors{ir::Primitive(ir::Op::kUnary)};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "activation.gelu_tanh_approx",
+                    .change = ir::NumericalChange::kGeluTanhApprox,
+                    .anchors = kUnaryAnchors,
+                    .encodings = kF32Activations},
+  };
   static const ComponentDef d{.kind = "activation.elementwise",
                               .params = kElementwiseActivationParams,
+                              .numerical = kNumericalSites,
                               .shapes = NoRoles,
                               .spatial = &kActivationElementwise};
   return d;

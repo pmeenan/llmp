@@ -1585,4 +1585,106 @@ TEST_F(GgmlFusionTest, RopeStoreAcceptsOnlyItsExactCurrentDestinationView) {
   EXPECT_TRUE(CheckRopeSetRows(rope, store));
 }
 
+TEST_F(GgmlOpsValidateTest, TransformerPostPlanFusionsValidateAndRejectInvalidOperands) {
+  namespace kg = llmp::kernels::ggml;
+  // 1. llmp.layer_norm_affine: accepts valid F32 norm*w+b, rejects self-mul, NaN/neg eps.
+  {
+    auto* x = F32(64, 16);
+    auto* w = F32(64);
+    auto* b = F32(64);
+    auto* norm = Bound(ggml_norm(context(), x, 1e-5f));
+    auto* mul = Bound(ggml_mul(context(), norm, w));
+    auto* add = Bound(ggml_add(context(), mul, b));
+    EXPECT_TRUE(kg::CheckLayerNormAffine(norm, mul, add).has_value());
+    // Self-operand (norm * norm) rejected.
+    auto* self_mul = Bound(ggml_mul(context(), norm, norm));
+    auto* self_add = Bound(ggml_add(context(), self_mul, b));
+    Rejected(kg::CheckLayerNormAffine(norm, self_mul, self_add));
+    // Negative eps rejected.
+    auto* neg_norm = Bound(ggml_norm(context(), x, -1e-5f));
+    auto* neg_mul = Bound(ggml_mul(context(), neg_norm, w));
+    auto* neg_add = Bound(ggml_add(context(), neg_mul, b));
+    Rejected(kg::CheckLayerNormAffine(neg_norm, neg_mul, neg_add));
+  }
+
+  // 2. llmp.add_bias_gelu_erf & llmp.add_vec4.
+  {
+    auto* x = F32(64, 32);
+    auto* b = F32(64);
+    auto* add = Bound(ggml_add(context(), x, b));
+    auto* gelu = Bound(ggml_gelu_erf(context(), add));
+    EXPECT_TRUE(kg::CheckAddBiasGeluErf(add, gelu).has_value());
+    auto* gelu_tanh = Bound(ggml_gelu(context(), add));
+    Rejected(kg::CheckAddBiasGeluErf(add, gelu_tanh));
+
+    auto* a = F32(64, 32);
+    auto* sum = Bound(ggml_add(context(), a, x));
+    EXPECT_TRUE(kg::CheckAddVec4(sum).has_value());
+    auto* small_a = F32(16, 4);
+    auto* small_b = F32(16, 4);
+    Rejected(kg::CheckAddVec4(Bound(ggml_add(context(), small_a, small_b))));
+  }
+
+  // 3. llmp.mul_mat_cublas_bias, llmp.bias_gelu_mul_mat_bias, llmp.mlp_gelu_f16.
+  {
+    auto* w1 = Typed(GGML_TYPE_F16, 64, 128);
+    auto* x = F32(64, 32);
+    auto* b1 = F32(128);
+    auto* fc1 = Bound(ggml_mul_mat(context(), w1, x));
+    auto* add1 = Bound(ggml_add(context(), fc1, b1));
+    EXPECT_TRUE(kg::CheckMulMatCublasBias(fc1, add1).has_value());
+    // GGML_PREC_F32 must be rejected.
+    ggml_prec_set_acc(fc1, GGML_PREC_F32);
+    Rejected(kg::CheckMulMatCublasBias(fc1, add1));
+    ggml_prec_set_acc(fc1, GGML_PREC_DEFAULT);
+
+    auto* w2 = Typed(GGML_TYPE_F16, 128, 64);
+    auto* b2 = F32(64);
+    auto* gelu_erf = Bound(ggml_gelu_erf(context(), add1));
+    auto* fc2_erf = Bound(ggml_mul_mat(context(), w2, gelu_erf));
+    auto* add2_erf = Bound(ggml_add(context(), fc2_erf, b2));
+    EXPECT_TRUE(kg::CheckBiasGeluMulMatBias(add1, gelu_erf, fc2_erf, add2_erf).has_value());
+    // MlpGeluF16 must reject GELU_ERF (D-126 requires explicit kGeluTanhApprox -> GGML_UNARY_OP_GELU).
+    Rejected(kg::CheckMlpGeluF16(fc1, add1, gelu_erf, fc2_erf, add2_erf));
+
+    auto* gelu_tanh = Bound(ggml_gelu(context(), add1));
+    auto* fc2_tanh = Bound(ggml_mul_mat(context(), w2, gelu_tanh));
+    auto* add2_tanh = Bound(ggml_add(context(), fc2_tanh, b2));
+    EXPECT_TRUE(kg::CheckMlpGeluF16(fc1, add1, gelu_tanh, fc2_tanh, add2_tanh).has_value());
+    // Overlap between fc1 and add2 rejected.
+    const auto old_add2 = add2_tanh->data;
+    TensorArena::Bind(add2_tanh, reinterpret_cast<std::uintptr_t>(fc1->data));
+    Rejected(kg::CheckMlpGeluF16(fc1, add1, gelu_tanh, fc2_tanh, add2_tanh));
+    TensorArena::Bind(add2_tanh, reinterpret_cast<std::uintptr_t>(old_add2));
+  }
+
+  // 4. llmp.copy3d_f16 & llmp.transpose_add_transpose.
+  {
+    auto* src = Typed(GGML_TYPE_F32, 64, 4, 32);
+    auto* perm = ggml_permute(context(), src, 0, 2, 1, 3);
+    auto* cont = Bound(ggml_cont(context(), perm));
+    auto* dst = Typed(GGML_TYPE_F16, 64, 32, 4);
+    auto* cpy = ggml_cpy(context(), cont, dst);
+    EXPECT_TRUE(kg::CheckCopy3dF16(cont, cpy).has_value());
+    // Overlap with source rejected.
+    auto* bad_dst = ggml_new_tensor_3d(context(), GGML_TYPE_F16, 64, 32, 4);
+    TensorArena::Bind(bad_dst, reinterpret_cast<std::uintptr_t>(src->data));
+    Rejected(kg::CheckCopy3dF16(cont, ggml_cpy(context(), cont, bad_dst)));
+  }
+  {
+    auto* base = Bound(ggml_new_tensor_4d(context(), GGML_TYPE_F32, 64, 32, 1, 1));
+    auto* perm1 = ggml_permute(context(), base, 2, 0, 1, 3);  // [32, 1, 64, 1]
+    auto* t1 = Bound(ggml_cont(context(), perm1));
+    auto* res = Bound(ggml_new_tensor_4d(context(), GGML_TYPE_F32, 32, 1, 64, 1));
+    auto* add = Bound(ggml_add(context(), res, t1));
+    auto* perm2 = ggml_permute(context(), add, 1, 2, 0, 3);  // [64, 32, 1, 1]
+    auto* t2 = Bound(ggml_cont(context(), perm2));
+    EXPECT_TRUE(kg::CheckTransposeAddTranspose(t1, add, t2).has_value());
+    // Self-add (t1 + t1) rejected.
+    auto* self_add = Bound(ggml_add(context(), t1, t1));
+    auto* self_t2 = Bound(ggml_cont(context(), ggml_permute(context(), self_add, 1, 2, 0, 3)));
+    Rejected(kg::CheckTransposeAddTranspose(t1, self_add, self_t2));
+  }
+}
+
 }  // namespace

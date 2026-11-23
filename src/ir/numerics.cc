@@ -29,6 +29,10 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "tf32_product_input";
     case NumericalChange::kF16AttentionOperands:
       return "f16_attention_operands";
+    case NumericalChange::kF16AttentionIntermediates:
+      return "f16_attention_intermediates";
+    case NumericalChange::kGeluTanhApprox:
+      return "gelu_tanh_approx";
   }
   return {};
 }

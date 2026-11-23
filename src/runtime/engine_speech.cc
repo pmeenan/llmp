@@ -1432,7 +1432,7 @@ std::vector<std::expected<api::AudioTranscriptionResult, api::Error>> EngineSpee
                   layer_pos_buf.size() * sizeof(std::int32_t));
       std::fill_n(mask_buf.begin(), cur_pos + 1, 0.0F);
       std::fill(mask_buf.begin() + static_cast<std::ptrdiff_t>(cur_pos + 1), mask_buf.end(),
-                -1.0e30F);
+                -std::numeric_limits<float>::infinity());
       std::memcpy(cw.port_bytes[5].data(), mask_buf.data(), mask_buf.size() * sizeof(float));
     };
 

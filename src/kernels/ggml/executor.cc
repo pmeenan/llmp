@@ -149,6 +149,37 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
        if (!cublas) return std::unexpected(cublas.error());
        return cublas->scratch;
      }},
+    {kMulMatCublasBiasName,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       auto cublas = PlanMulMatCublas(launch, step.nodes.front());
+       if (!cublas) return std::unexpected(cublas.error());
+       return cublas->scratch;
+     }},
+    {kBiasGeluMulMatBiasName,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       auto cublas = PlanMulMatCublas(launch, step.nodes[2]);
+       if (!cublas) return std::unexpected(cublas.error());
+       return cublas->scratch;
+     }},
+    {kMlpGeluF16Name,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       auto c1 = PlanMulMatCublas(launch, step.nodes[0]);
+       if (!c1) return std::unexpected(c1.error());
+       auto c2 = PlanMulMatCublas(launch, step.nodes[3]);
+       if (!c2) return std::unexpected(c2.error());
+       const std::uint64_t x_b =
+           ((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0]->src[1])) * 2ULL + 255ULL) /
+            256ULL) *
+           256ULL;
+       const std::uint64_t b1_b =
+           ((static_cast<std::uint64_t>(ggml_nelements(step.nodes[1]->src[1])) * 2ULL + 255ULL) /
+            256ULL) *
+           256ULL;
+       const std::uint64_t h_b =
+           ((static_cast<std::uint64_t>(ggml_nelements(step.nodes[0])) * 2ULL + 255ULL) / 256ULL) *
+           256ULL;
+       return std::max<std::uint64_t>(x_b + b1_b + h_b, std::max(c1->scratch, c2->scratch));
+     }},
     {kMulMatCublasQ,
      [](const LaunchContext& launch, const PlanStep& step) -> Planned {
        auto cublas = PlanMulMatCublasQ(launch, step.nodes.front());

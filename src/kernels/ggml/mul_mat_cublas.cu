@@ -577,7 +577,8 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
 // ggml_cuda_mul_mat_cublas_impl, following `plan`.
 template <ggml_type kCompute>
 void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml_tensor* src0,
-            const ggml_tensor* src1, ggml_tensor* dst) {
+            const ggml_tensor* src1, ggml_tensor* dst, std::uintptr_t lt_ws_base = 0,
+            std::size_t lt_ws_bytes = 0) {
   using traits = Traits<kCompute>;
   using cuda_t = typename traits::cuda_type;
 
@@ -664,6 +665,13 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
           ldb, static_cast<const float*>(beta), reinterpret_cast<float*>(dst_ptr), ldc));
       break;
     case CublasGemm::kGemmEx:
+      if constexpr (kCompute == GGML_TYPE_F16) {
+        if (plan.f32_output && lt_ws_base != 0 && lda == k && ldb == k && ldc == m &&
+            internal::TryHeuristicF16Gemm(ctx, lt_ws_base, lt_ws_bytes, m, n, k, src0_ptr, src1_ptr,
+                                          nullptr, dst_ptr)) {
+          break;
+        }
+      }
       CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, alpha, src0_ptr,
                                 cu_data_type_a, lda, src1_ptr, cu_data_type_b, ldb, beta, dst_ptr,
                                 cu_data_type, ldc, cu_compute_type, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -717,10 +725,12 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
 }
 
 void LaunchPlanned(ggml_backend_cuda_context& context, const CublasMulMat& plan,
-                   ggml_tensor* node) {
+                   ggml_tensor* node, std::uintptr_t lt_ws_base = 0,
+                   std::size_t lt_ws_bytes = 0) {
   switch (plan.compute) {
     case GGML_TYPE_F16:
-      Launch<GGML_TYPE_F16>(context, plan, node->src[0], node->src[1], node);
+      Launch<GGML_TYPE_F16>(context, plan, node->src[0], node->src[1], node, lt_ws_base,
+                            lt_ws_bytes);
       break;
     case GGML_TYPE_BF16:
       Launch<GGML_TYPE_BF16>(context, plan, node->src[0], node->src[1], node);
@@ -754,6 +764,168 @@ bool internal::TryHeuristicBf16Gemm(ggml_backend_cuda_context& context, std::uin
   return TryLaunchHeuristicLtGemm(context.cublas_handle(), context.stream(), device.cc, ws_base,
                                   ws_bytes, m, n, k, weights, x, out,
                                   bf16_out ? CUDA_R_16BF : CUDA_R_32F);
+}
+
+namespace {
+
+struct LtCachedF16 {
+  int device = -1;
+  cublasLtHandle_t lt_h = nullptr;
+  int m = 0;
+  int n = 0;
+  int k = 0;
+  bool with_bias = false;
+  bool gelu_f16_out = false;
+  std::size_t max_ws = 0;
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t a = nullptr;
+  cublasLtMatrixLayout_t b = nullptr;
+  cublasLtMatrixLayout_t d = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+  std::size_t workspace = 0;
+  bool valid = false;
+
+  ~LtCachedF16() {
+    if (d != nullptr) (void)cublasLtMatrixLayoutDestroy(d);
+    if (b != nullptr) (void)cublasLtMatrixLayoutDestroy(b);
+    if (a != nullptr) (void)cublasLtMatrixLayoutDestroy(a);
+    if (op != nullptr) (void)cublasLtMatmulDescDestroy(op);
+  }
+};
+
+void BuildF16Heuristic(int device, cublasLtHandle_t lt_h, int m, int n, int k, bool with_bias,
+                       bool gelu_f16_out, std::size_t max_ws, LtCachedF16& entry) {
+  entry.device = device;
+  entry.lt_h = lt_h;
+  entry.m = m;
+  entry.n = n;
+  entry.k = k;
+  entry.with_bias = with_bias;
+  entry.gelu_f16_out = gelu_f16_out;
+  entry.max_ws = max_ws;
+  const cublasOperation_t transa = CUBLAS_OP_T;
+  cublasStatus_t s = cublasLtMatmulDescCreate(&entry.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
+                                       sizeof(transa));
+  }
+  if (s == CUBLAS_STATUS_SUCCESS && (with_bias || gelu_f16_out)) {
+    const cublasLtEpilogue_t ep =
+        gelu_f16_out ? CUBLASLT_EPILOGUE_GELU_BIAS : CUBLASLT_EPILOGUE_BIAS;
+    const cudaDataType_t bias_type = gelu_f16_out ? CUDA_R_16F : CUDA_R_32F;
+    s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+    if (s == CUBLAS_STATUS_SUCCESS) {
+      s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type,
+                                         sizeof(bias_type));
+    }
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.a, CUDA_R_16F, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(m), k);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.b, CUDA_R_16F, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(n), k);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.d, gelu_f16_out ? CUDA_R_16F : CUDA_R_32F,
+                                   static_cast<std::uint64_t>(m), static_cast<std::uint64_t>(n), m);
+  }
+  if (s != CUBLAS_STATUS_SUCCESS) return;
+  cublasLtMatmulPreference_t pref = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return;
+  (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &max_ws, sizeof(max_ws));
+  std::array<cublasLtMatmulHeuristicResult_t, 8> results{};
+  int found = 0;
+  s = cublasLtMatmulAlgoGetHeuristic(lt_h, entry.op, entry.a, entry.b, entry.d, entry.d, pref,
+                                     static_cast<int>(results.size()), results.data(), &found);
+  (void)cublasLtMatmulPreferenceDestroy(pref);
+  if (s != CUBLAS_STATUS_SUCCESS || found <= 0) return;
+  std::size_t pick = results.size();
+  const auto count = static_cast<std::size_t>(found);
+  for (std::size_t i = 0; i < count && i < results.size(); ++i) {
+    if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_ws) continue;
+    int algo_id = 0;
+    std::size_t sz = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id,
+                                             sizeof(algo_id), &sz) == CUBLAS_STATUS_SUCCESS &&
+        algo_id == 67) {
+      pick = i;
+      break;
+    }
+    if (pick == results.size()) pick = i;
+  }
+  if (pick == results.size()) return;
+  entry.algo = results[pick].algo;
+  entry.workspace = results[pick].workspaceSize;
+  entry.valid = true;
+}
+
+bool LaunchHeuristicF16(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                        std::size_t ws_bytes, int m, int n, int k, const void* weights,
+                        const void* x, const void* bias_ptr, void* out, bool gelu_f16_out) {
+  const auto& device = ggml_cuda_info().devices[context.device];
+  if (device.cc != 1210 || n < 64) return false;
+  if (gelu_f16_out && bias_ptr == nullptr) return false;
+  if (reinterpret_cast<std::uintptr_t>(weights) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(out) % 16 != 0) {
+    return false;
+  }
+  if (bias_ptr != nullptr && reinterpret_cast<std::uintptr_t>(bias_ptr) % 16 != 0) {
+    return false;
+  }
+  const bool with_bias = bias_ptr != nullptr;
+  thread_local std::vector<std::unique_ptr<LtCachedF16>> cache;
+  auto* lt_h = reinterpret_cast<cublasLtHandle_t>(context.cublas_handle());
+  LtCachedF16* entry = nullptr;
+  for (const auto& item : cache) {
+    if (item->device == context.device && item->lt_h == lt_h && item->m == m && item->n == n &&
+        item->k == k && item->with_bias == with_bias && item->gelu_f16_out == gelu_f16_out &&
+        item->max_ws == ws_bytes) {
+      entry = item.get();
+      break;
+    }
+  }
+  if (entry == nullptr) {
+    if (cache.size() >= 256) cache.clear();
+    auto created = std::make_unique<LtCachedF16>();
+    BuildF16Heuristic(context.device, lt_h, m, n, k, with_bias, gelu_f16_out, ws_bytes, *created);
+    cache.push_back(std::move(created));
+    entry = cache.back().get();
+  }
+  if (!entry->valid || entry->workspace > ws_bytes) return false;
+  if (with_bias) {
+    if (cublasLtMatmulDescSetAttribute(entry->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr,
+                                       sizeof(bias_ptr)) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  void* ws_ptr = entry->workspace > 0 ? reinterpret_cast<void*>(ws_base) : nullptr;
+  return cublasLtMatmul(lt_h, entry->op, &alpha, weights, entry->a, x, entry->b, &beta, out,
+                        entry->d, out, entry->d, &entry->algo, ws_ptr, entry->workspace,
+                        context.stream()) == CUBLAS_STATUS_SUCCESS;
+}
+
+}  // namespace
+
+bool internal::TryHeuristicF16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                                   std::size_t ws_bytes, int m, int n, int k, const void* weights,
+                                   const void* x, const void* bias_f32, void* out) {
+  return LaunchHeuristicF16(context, ws_base, ws_bytes, m, n, k, weights, x, bias_f32, out,
+                            /*gelu_f16_out=*/false);
+}
+
+bool internal::TryHeuristicF16GeluGemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
+                                       std::size_t ws_bytes, int m, int n, int k,
+                                       const void* weights, const void* x, const void* bias_f16,
+                                       void* out_f16) {
+  return LaunchHeuristicF16(context, ws_base, ws_bytes, m, n, k, weights, x, bias_f16, out_f16,
+                            /*gelu_f16_out=*/true);
 }
 
 std::vector<internal::PinnedBf16Shape> internal::PinnedBf16GemmShapes() {
@@ -813,9 +985,10 @@ std::expected<void, KernelFailure> MulMatCublas(LaunchContext& launch, ggml_tens
       return clear;
     }
   }
+  const auto lt = launch.cublas()->workspace();
   return launch.Run(base::Bytes(plan->scratch),
-                    [&plan = *plan, target](ggml_backend_cuda_context& context) {
-                      LaunchPlanned(context, plan, target);
+                    [&plan = *plan, target, lt](ggml_backend_cuda_context& context) {
+                      LaunchPlanned(context, plan, target, lt.base, lt.size.value());
                     });
 }
 
@@ -846,9 +1019,10 @@ std::expected<void, KernelFailure> MulMatCublasQ(LaunchContext& launch, ggml_ten
       return clear;
     }
   }
+  const auto lt = launch.cublas()->workspace();
   return launch.Run(base::Bytes(plan->scratch),
-                    [&plan = *plan, target](ggml_backend_cuda_context& context) {
-                      LaunchPlanned(context, plan, target);
+                    [&plan = *plan, target, lt](ggml_backend_cuda_context& context) {
+                      LaunchPlanned(context, plan, target, lt.base, lt.size.value());
                     });
 }
 

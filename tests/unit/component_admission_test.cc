@@ -1187,6 +1187,114 @@ TEST(ComponentAdmissionTypedTest, TowerAttentionTakesNoGrantAtAnyHeadSize) {
   EXPECT_FALSE(rt::AdmittedTypedNumerics({}, *graph, spec, 0, NumericalDevice(), funder));
 }
 
+// WH-FP16-SPEED: a speech pipeline's D64 bidirectional encoder attention
+// (attention.spatial) joins its D-126 kF16AttentionIntermediates evidence on
+// GB10, while other head sizes, other devices, and kEncoder towers get none.
+TEST(ComponentAdmissionTypedTest, SpeechAttentionGrantsD64OnGb10Only) {
+  namespace co = llmp::components;
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto funder = NumericalFunder(owner);
+  const auto make_spec = [](std::int64_t heads, std::int64_t dim) {
+    sp::Stage stage{.name = "encoder", .role = sp::StageRole::kEncoder, .artifact = 0};
+    stage.stream.width = static_cast<std::uint64_t>(3 * dim * heads);
+    stage.layers.push_back(
+        {.components = {
+             {.kind = "attention.spatial", .version = 1, .params = {{"heads", heads}}}}});
+    return sp::ModelSpec{.pipeline = sp::PipelineKind::kImage, .stages = {stage}};
+  };
+  constexpr std::uint64_t kFrames = 1500, kHeads = 20;
+  const auto make_graph = [](std::uint16_t component, std::uint64_t dim) {
+    llmp::ir::Builder b;
+    b.SetComponent(component);
+    const auto f32 = [&](std::uint64_t a, std::uint64_t c) {
+      return llmp::ir::Dense(fm::Encoding::kF32, llmp::ir::ShapeOf({a, c, kHeads}));
+    };
+    const auto q = b.Cont(b.Transpose(b.Input(f32(kFrames, dim))));
+    const auto k = b.Cont(b.Transpose(b.Input(f32(kFrames, dim))));
+    const auto v = b.Transpose(b.Input(f32(kFrames, dim)));
+    b.Output(b.Attention(q, k, v, {}, {}, {.scale = 0.125F}));
+    return std::move(b).Finish();
+  };
+  const auto source = llmp::base::Sha256{}.Update("llmp-pipeline").Update("whisper").Finish();
+  const auto spec64 = make_spec(static_cast<std::int64_t>(kHeads), 64);
+  const auto instances = co::InstancesOf(spec64, 0);
+  ASSERT_TRUE(instances) << instances.error();
+  const auto component = static_cast<std::uint16_t>(instances->layers[0][0].index);
+  const auto graph64 = make_graph(component, 64);
+  ASSERT_TRUE(graph64) << graph64.error().detail;
+
+  // Speech pipeline on GB10 at D=64: granted kF16AttentionIntermediates.
+  const auto speech = rt::AdmittedTypedNumerics(source, *graph64, spec64, 0, NumericalDevice(),
+                                                funder, rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(speech) << speech.error();
+  ASSERT_TRUE(*speech);
+  ASSERT_EQ((*speech)->entries().size(), 1U);
+  EXPECT_EQ((*speech)->entries()[0].change, pl::NumericalChange::kF16AttentionIntermediates);
+
+  // Vision/encoder tower pipeline on the exact same graph: still no grant.
+  const auto enc = rt::AdmittedTypedNumerics(source, *graph64, spec64, 0, NumericalDevice(), funder,
+                                             rt::NumericalPipeline::kEncoder);
+  ASSERT_TRUE(enc) << enc.error();
+  EXPECT_FALSE(*enc);
+
+  // Other head dim (D=72) or other device (sm_86): no grant.
+  const auto spec72 = make_spec(static_cast<std::int64_t>(kHeads), 72);
+  const auto graph72 = make_graph(component, 72);
+  ASSERT_TRUE(graph72);
+  const auto speech72 = rt::AdmittedTypedNumerics(source, *graph72, spec72, 0, NumericalDevice(),
+                                                  funder, rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(speech72);
+  EXPECT_FALSE(*speech72);
+
+  auto sm86 = NumericalDevice();
+  sm86.device_class = "sm_86";
+  sm86.device_model = "NVIDIA GeForce RTX 3080 Ti";
+  sm86.arch = 86;
+  sm86.multiprocessors = 80;
+  const auto speech_sm86 = rt::AdmittedTypedNumerics(source, *graph64, spec64, 0, sm86, funder,
+                                                     rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(speech_sm86);
+  EXPECT_FALSE(*speech_sm86);
+
+  // D-126 kGeluTanhApprox on activation.elementwise: granted for kSpeech on GB10 only.
+  sp::ModelSpec gelu_spec{.pipeline = sp::PipelineKind::kSpeech};
+  sp::Stage gelu_stage{.name = "enc", .role = sp::StageRole::kEncoder, .artifact = 0};
+  gelu_stage.stream.width = 64;
+  gelu_stage.layers.push_back(
+      {.components = {{.kind = "activation.elementwise",
+                       .version = 1,
+                       .params = {{"activation", std::string("gelu_erf")}}}}});
+  gelu_spec.stages.push_back(std::move(gelu_stage));
+  const auto gelu_instances = co::InstancesOf(gelu_spec, 0);
+  ASSERT_TRUE(gelu_instances) << gelu_instances.error();
+  llmp::ir::Builder gb;
+  gb.SetComponent(static_cast<std::uint16_t>(gelu_instances->layers[0][0].index));
+  const auto gx =
+      gb.Input(llmp::ir::Dense(fm::Encoding::kF32, llmp::ir::ShapeOf({16, 1, 64, 1})));
+  gb.Output(gb.Unary(gx, llmp::ir::UnaryFn::kGeluErf));
+  auto gelu_graph = std::move(gb).Finish();
+  ASSERT_TRUE(gelu_graph);
+
+  const auto speech_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0,
+                                                     NumericalDevice(), funder,
+                                                     rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(speech_gelu) << speech_gelu.error();
+  ASSERT_TRUE(*speech_gelu);
+  ASSERT_EQ((*speech_gelu)->entries().size(), 1U);
+  EXPECT_EQ((*speech_gelu)->entries()[0].change, pl::NumericalChange::kGeluTanhApprox);
+
+  const auto enc_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0,
+                                                  NumericalDevice(), funder,
+                                                  rt::NumericalPipeline::kEncoder);
+  ASSERT_TRUE(enc_gelu) << enc_gelu.error();
+  EXPECT_FALSE(*enc_gelu);
+
+  const auto sm86_gelu = rt::AdmittedTypedNumerics(source, *gelu_graph, gelu_spec, 0, sm86, funder,
+                                                   rt::NumericalPipeline::kSpeech);
+  ASSERT_TRUE(sm86_gelu) << sm86_gelu.error();
+  EXPECT_FALSE(*sm86_gelu);
+}
+
 TEST(ComponentAdmissionImageTest, SpatialProjectionAcceptsValidBlockLinearSource) {
   sp::Stage stage{.name = "flow", .role = sp::StageRole::kDenoiser, .artifact = 0};
   stage.stream.width = 256;

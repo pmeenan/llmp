@@ -25,6 +25,12 @@ enum class NumericalChange : std::uint8_t {
   kTf32ProductInput,  // a float product's multiplicands rounded to TF32 (G5)
   // F32 attention whose K and V are rounded to F16 for a flash kernel (VEncFA)
   kF16AttentionOperands,
+  // F32 attention whose Q, K, V and softmax probabilities P run in F16 with F32
+  // accumulation in a Tensor Core flash kernel (D-126, speech pipelines).
+  kF16AttentionIntermediates,
+  // Exact-erf GELU replaced by tanh-approximate GELU (enabling fused cuBLASLt
+  // CUBLASLT_EPILOGUE_GELU_BIAS into F16, D-126, speech pipelines).
+  kGeluTanhApprox,
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

@@ -2461,4 +2461,331 @@ std::expected<void, KernelFailure> CheckRmsNormMulRopeScaled(const ggml_tensor* 
   return {};
 }
 
+bool LayerNormAffinePairs(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* add) {
+  if (norm == nullptr || mul == nullptr || add == nullptr || norm->op != GGML_OP_NORM ||
+      mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD ||
+      (mul->src[0] == norm) == (mul->src[1] == norm) ||
+      (add->src[0] == mul) == (add->src[1] == mul))
+    return false;
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  const ggml_tensor* b = add->src[0] == mul ? add->src[1] : add->src[0];
+  if (x == nullptr || w == nullptr || b == nullptr || x->type != GGML_TYPE_F32 ||
+      w->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32)
+    return false;
+  const auto d = x->ne[0];
+  return d > 0 && (d & 3) == 0 && d <= 16384 && x->ne[2] == 1 && x->ne[3] == 1 &&
+         ggml_are_same_shape(norm, x) && ggml_is_contiguous(x) && ggml_is_contiguous(add) &&
+         w->ne[0] == d && ggml_nelements(w) == d && ggml_is_contiguous(w) && b->ne[0] == d &&
+         ggml_nelements(b) == d && ggml_is_contiguous(b) && add->ne[0] == d &&
+         add->ne[1] == x->ne[1] && add->ne[2] == 1 && add->ne[3] == 1;
+}
+
+std::expected<void, KernelFailure> CheckLayerNormAffine(const ggml_tensor* norm,
+                                                        const ggml_tensor* mul,
+                                                        const ggml_tensor* add) {
+  if (norm == nullptr || norm->op != GGML_OP_NORM || !detail::Bound(norm) ||
+      !detail::Bound(norm->src[0]) || !detail::AllSane({norm, norm->src[0]}))
+    return Rejected("llmp.layer_norm_affine requires a bound norm node");
+  float eps = 0.0f;
+  std::memcpy(&eps, norm->op_params, sizeof(float));
+  if (!std::isfinite(eps) || eps < 0.0f)
+    return Rejected("llmp.layer_norm_affine requires finite non-negative eps");
+  if (auto checked = CheckBinary(mul, GGML_OP_MUL); !checked) return checked;
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (!LayerNormAffinePairs(norm, mul, add))
+    return Rejected("llmp.layer_norm_affine requires packed 2D F32 norm*w+b with d%4==0");
+  const ggml_tensor* x = norm->src[0];
+  const ggml_tensor* w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+  const ggml_tensor* b = add->src[0] == mul ? add->src[1] : add->src[0];
+  if (!detail::AllCurrent({x, norm, mul, add, w, b}))
+    return Rejected("llmp.layer_norm_affine uses a stale view");
+  if (!detail::AlignedEverywhere(x, 16) || !detail::AlignedEverywhere(add, 16) ||
+      (reinterpret_cast<std::uintptr_t>(w->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(b->data) & 15U) != 0)
+    return Rejected("llmp.layer_norm_affine requires 16-byte aligned operands");
+  const bool exact_inplace = add->data == x->data;
+  if (detail::Overlap(add, w) || detail::Overlap(add, b) ||
+      (detail::Overlap(add, x) && !exact_inplace))
+    return Rejected("llmp.layer_norm_affine output overlaps an operand");
+  return {};
+}
+
+bool AddBiasGeluErfPairs(const ggml_tensor* add, const ggml_tensor* gelu) {
+  if (add == nullptr || gelu == nullptr || add->op != GGML_OP_ADD || gelu->op != GGML_OP_UNARY ||
+      ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU_ERF)
+    return false;
+  const ggml_tensor* g_in = gelu->src[0];
+  while (g_in != nullptr && g_in->op == GGML_OP_RESHAPE && g_in->view_src != nullptr)
+    g_in = g_in->view_src;
+  if (g_in != add) return false;
+  const ggml_tensor* x = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  if (x == nullptr || b == nullptr || x->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+      gelu->type != GGML_TYPE_F32)
+    return false;
+  const auto d = x->ne[0];
+  return d > 0 && (d & 3) == 0 && x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x) &&
+         ggml_is_contiguous(gelu) && b->ne[0] == d && ggml_nelements(b) == d &&
+         ggml_is_contiguous(b) && ggml_nelements(gelu) == ggml_nelements(x);
+}
+
+std::expected<void, KernelFailure> CheckAddBiasGeluErf(const ggml_tensor* add,
+                                                       const ggml_tensor* gelu) {
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (auto checked = CheckUnary(gelu); !checked) return checked;
+  if (!AddBiasGeluErfPairs(add, gelu))
+    return Rejected("llmp.add_bias_gelu_erf requires packed 2D F32 x + 1D bias -> gelu_erf");
+  const ggml_tensor* x = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  if (!detail::AlignedEverywhere(x, 16) || !detail::AlignedEverywhere(gelu, 16) ||
+      (reinterpret_cast<std::uintptr_t>(b->data) & 15U) != 0)
+    return Rejected("llmp.add_bias_gelu_erf requires 16-byte aligned operands");
+  const bool exact_inplace = gelu->data == x->data;
+  if (detail::Overlap(gelu, b) || (detail::Overlap(gelu, x) && !exact_inplace))
+    return Rejected("llmp.add_bias_gelu_erf output overlaps an operand");
+  return {};
+}
+
+bool MulMatCublasBiasPairs(const ggml_tensor* mm, const ggml_tensor* add) {
+  if (mm == nullptr || add == nullptr || mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD ||
+      mm->op_params[0] == GGML_PREC_F32 || (add->src[0] != mm && add->src[1] != mm))
+    return false;
+  const ggml_tensor* w = mm->src[0];
+  const ggml_tensor* x = mm->src[1];
+  const ggml_tensor* b = add->src[0] == mm ? add->src[1] : add->src[0];
+  if (w == nullptr || x == nullptr || b == nullptr || w->type != GGML_TYPE_F16 ||
+      x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+      add->type != GGML_TYPE_F32)
+    return false;
+  if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || add->ne[2] != 1 ||
+      add->ne[3] != 1)
+    return false;
+  const auto m = w->ne[1];
+  const auto n = x->ne[1];
+  const auto k = w->ne[0];
+  return m > 0 && (m & 3) == 0 && n >= 16 && k > 0 && x->ne[0] == k && mm->ne[0] == m &&
+         mm->ne[1] == n && add->ne[0] == m && add->ne[1] == n && b->ne[0] == m &&
+         ggml_nelements(b) == m && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
+         ggml_is_contiguous(b) && ggml_is_contiguous(add);
+}
+
+std::expected<void, KernelFailure> CheckMulMatCublasBias(const ggml_tensor* mm,
+                                                         const ggml_tensor* add) {
+  if (auto checked = CheckMulMatCublasOperands(mm); !checked) return checked;
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (!MulMatCublasBiasPairs(mm, add))
+    return Rejected("llmp.mul_mat_cublas_bias requires packed 2D F16 W * F32 X + 1D F32 bias");
+  const ggml_tensor* w = mm->src[0];
+  const ggml_tensor* x = mm->src[1];
+  const ggml_tensor* b = add->src[0] == mm ? add->src[1] : add->src[0];
+  if (!detail::AlignedEverywhere(w, 16) || !detail::AlignedEverywhere(x, 16) ||
+      !detail::AlignedEverywhere(add, 16) ||
+      (reinterpret_cast<std::uintptr_t>(b->data) & 15U) != 0)
+    return Rejected("llmp.mul_mat_cublas_bias requires 16-byte aligned operands");
+  if (detail::Overlap(add, w) || detail::Overlap(add, x) || detail::Overlap(add, b))
+    return Rejected("llmp.mul_mat_cublas_bias output overlaps an operand");
+  return {};
+}
+
+bool AddVec4Pairs(const ggml_tensor* add) {
+  if (add == nullptr || add->op != GGML_OP_ADD || add->src[0] == nullptr ||
+      add->src[1] == nullptr || add->type != GGML_TYPE_F32 || add->src[0]->type != GGML_TYPE_F32 ||
+      add->src[1]->type != GGML_TYPE_F32)
+    return false;
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || a->ne[2] != b->ne[2] ||
+      a->ne[3] != b->ne[3] || !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+      !ggml_is_contiguous(add))
+    return false;
+  const auto n = ggml_nelements(add);
+  return n >= 1024 && (n & 3) == 0;
+}
+
+std::expected<void, KernelFailure> CheckAddVec4(const ggml_tensor* add) {
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (!AddVec4Pairs(add))
+    return Rejected("llmp.add_vec4 requires contiguous same-shape F32 tensors with n%4==0");
+  const ggml_tensor* a = add->src[0];
+  const ggml_tensor* b = add->src[1];
+  if ((reinterpret_cast<std::uintptr_t>(a->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(b->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(add->data) & 15U) != 0)
+    return Rejected("llmp.add_vec4 requires 16-byte aligned operands");
+  return {};
+}
+
+bool BiasGeluMulMatBiasPairs(const ggml_tensor* add1, const ggml_tensor* gelu,
+                             const ggml_tensor* mm, const ggml_tensor* add2) {
+  if (!AddBiasGeluErfPairs(add1, gelu) || !MulMatCublasBiasPairs(mm, add2)) return false;
+  const ggml_tensor* mm_x = mm->src[1];
+  while (mm_x != nullptr && mm_x->op == GGML_OP_RESHAPE && mm_x->view_src != nullptr)
+    mm_x = mm_x->view_src;
+  return mm_x == gelu && add1->src[0]->ne[0] == mm->src[0]->ne[0] &&
+         add1->src[0]->ne[1] == mm->src[1]->ne[1];
+}
+
+std::expected<void, KernelFailure> CheckBiasGeluMulMatBias(const ggml_tensor* add1,
+                                                           const ggml_tensor* gelu,
+                                                           const ggml_tensor* mm,
+                                                           const ggml_tensor* add2) {
+  if (auto checked = CheckAddBiasGeluErf(add1, gelu); !checked) return checked;
+  if (auto checked = CheckMulMatCublasBias(mm, add2); !checked) return checked;
+  if (!BiasGeluMulMatBiasPairs(add1, gelu, mm, add2))
+    return Rejected("llmp.bias_gelu_mul_mat_bias operands do not form bias+gelu_erf -> F16 GEMM+bias");
+  const ggml_tensor* x = add1->src[0];
+  const ggml_tensor* b1 = add1->src[1];
+  const ggml_tensor* b2 = add2->src[0] == mm ? add2->src[1] : add2->src[0];
+  if (detail::Overlap(add2, x) || detail::Overlap(add2, b1) || detail::Overlap(b2, x) ||
+      detail::Overlap(b2, b1))
+    return Rejected("llmp.bias_gelu_mul_mat_bias output or second bias overlaps first operands");
+  return {};
+}
+
+bool Copy3dF16Pairs(const ggml_tensor* cont, const ggml_tensor* cpy) {
+  if (cont == nullptr || cpy == nullptr || cont->op != GGML_OP_CONT || cpy->op != GGML_OP_CPY)
+    return false;
+  const ggml_tensor* x = cont->src[0];
+  const ggml_tensor* c_in = cpy->src[0];
+  while (c_in != nullptr && c_in->op == GGML_OP_RESHAPE && c_in->view_src != nullptr)
+    c_in = c_in->view_src;
+  if (c_in != cont || x == nullptr || x->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 ||
+      cpy->type != GGML_TYPE_F16)
+    return false;
+  if (x->ne[3] != 1 || cont->ne[3] != 1 || cpy->ne[3] != 1) return false;
+  const auto ne0 = x->ne[0];
+  return ne0 > 0 && (ne0 & 3) == 0 && x->nb[0] == sizeof(float) && (x->nb[1] % 16) == 0 &&
+         (x->nb[2] % 16) == 0 && x->ne[0] == cont->ne[0] && x->ne[1] == cont->ne[1] &&
+         x->ne[2] == cont->ne[2] && ggml_is_contiguous(cont) && ggml_is_contiguous(cpy) &&
+         ggml_nelements(cpy) == ggml_nelements(cont);
+}
+
+std::expected<void, KernelFailure> CheckCopy3dF16(const ggml_tensor* cont, const ggml_tensor* cpy) {
+  if (cont == nullptr || cpy == nullptr || !detail::Bound(cont) || !detail::Bound(cont->src[0]) ||
+      !detail::Bound(cpy) || detail::AnyEmpty({cont->src[0], cont, cpy}) ||
+      !detail::AllSane({cont, cont->src[0], cpy}))
+    return Rejected("llmp.copy3d_f16 requires bound non-empty cont and cpy nodes");
+  if (!Copy3dF16Pairs(cont, cpy))
+    return Rejected("llmp.copy3d_f16 requires 3D dim0-contiguous F32 cont -> packed F16 cpy");
+  const ggml_tensor* x = cont->src[0];
+  if (!detail::Fits32(x))
+    return Rejected("llmp.copy3d_f16 exceeds 32-bit kernel extent bounds");
+  if ((reinterpret_cast<std::uintptr_t>(x->data) & 15U) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(cpy->data) & 7U) != 0)
+    return Rejected("llmp.copy3d_f16 requires 16-byte aligned source and 8-byte aligned dst");
+  if (!detail::AllCurrent({x, cont, cpy}) || detail::Overlap(cpy, x))
+    return Rejected("llmp.copy3d_f16 output overlaps source or uses stale view");
+  return {};
+}
+
+bool TransposeAddTransposePairs(const ggml_tensor* t1, const ggml_tensor* add,
+                                const ggml_tensor* t2) {
+  if (t1 == nullptr || add == nullptr || t2 == nullptr || t1->op != GGML_OP_CONT ||
+      add->op != GGML_OP_ADD || t2->op != GGML_OP_CONT)
+    return false;
+  const auto unwrap = [](const ggml_tensor* p) {
+    while (p != nullptr && p->op == GGML_OP_RESHAPE && p->view_src != nullptr) p = p->view_src;
+    return p;
+  };
+  const bool src0_is_t1 = unwrap(add->src[0]) == t1;
+  const bool src1_is_t1 = unwrap(add->src[1]) == t1;
+  if (src0_is_t1 == src1_is_t1) return false;
+  const ggml_tensor* x = t1->src[0];
+  const ggml_tensor* res = src0_is_t1 ? add->src[1] : add->src[0];
+  const ggml_tensor* y = t2->src[0];
+  if (x == nullptr || res == nullptr || y == nullptr || x->type != GGML_TYPE_F32 ||
+      t1->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+      y->type != GGML_TYPE_F32 || t2->type != GGML_TYPE_F32)
+    return false;
+  if (x->ne[3] != 1 || y->ne[2] != 1 || y->ne[3] != 1 || t2->ne[2] != 1 || t2->ne[3] != 1)
+    return false;
+  const auto c = x->ne[0];
+  std::int64_t r = 0;
+  if (x->ne[2] == 1) {
+    r = x->ne[1];
+    if (x->nb[1] != sizeof(float)) return false;
+  } else if (x->ne[1] == 1) {
+    r = x->ne[2];
+    if (x->nb[2] != sizeof(float)) return false;
+  } else {
+    return false;
+  }
+  const auto total = c * r;
+  if (c <= 0 || r <= 0 || c > 65535LL * 32LL || std::cmp_greater(r, kInt32Max) ||
+      x->nb[0] != static_cast<std::size_t>(r) * sizeof(float))
+    return false;
+  if (!ggml_is_contiguous(t1) || !ggml_is_contiguous(res) || !ggml_is_contiguous(add) ||
+      ggml_nelements(t1) != total || ggml_nelements(res) != total || ggml_nelements(add) != total ||
+      !ggml_are_same_shape(res, add))
+    return false;
+  const ggml_tensor* y_base = unwrap(y->view_src);
+  if (y_base != add || y->view_offs != 0 || y->ne[0] != r || y->ne[1] != c ||
+      y->nb[1] != sizeof(float) || y->nb[0] != static_cast<std::size_t>(c) * sizeof(float))
+    return false;
+  return t2->ne[0] == r && t2->ne[1] == c && ggml_is_contiguous(t2);
+}
+
+std::expected<void, KernelFailure> CheckTransposeAddTranspose(const ggml_tensor* t1,
+                                                              const ggml_tensor* add,
+                                                              const ggml_tensor* t2) {
+  if (t1 == nullptr || add == nullptr || t2 == nullptr || !detail::Bound(t1) ||
+      !detail::Bound(t1->src[0]) || !detail::Bound(add) || !detail::Bound(t2) ||
+      !detail::Bound(t2->src[0]) || !detail::AllSane({t1, t1->src[0], add, t2, t2->src[0]}))
+    return Rejected("llmp.transpose_add_transpose requires bound cont/add/cont nodes");
+  if (auto checked = CheckBinary(add, GGML_OP_ADD); !checked) return checked;
+  if (!TransposeAddTransposePairs(t1, add, t2))
+    return Rejected("llmp.transpose_add_transpose requires 2D F32 transpose -> add -> transpose");
+  const auto unwrap = [](const ggml_tensor* p) {
+    while (p != nullptr && p->op == GGML_OP_RESHAPE && p->view_src != nullptr) p = p->view_src;
+    return p;
+  };
+  const ggml_tensor* x = t1->src[0];
+  const ggml_tensor* res = unwrap(add->src[0]) == t1 ? add->src[1] : add->src[0];
+  if (!detail::AllCurrent({x, t1, res, add, t2->src[0], t2}))
+    return Rejected("llmp.transpose_add_transpose uses a stale view");
+  if (detail::Overlap(add, x) || (detail::Overlap(add, res) && add->data != res->data) ||
+      detail::Overlap(t2, x) || detail::Overlap(t2, res) || detail::Overlap(t2, add))
+    return Rejected("llmp.transpose_add_transpose outputs overlap operands");
+  return {};
+}
+
+bool MlpGeluF16Pairs(const ggml_tensor* fc1, const ggml_tensor* add1, const ggml_tensor* gelu,
+                     const ggml_tensor* fc2, const ggml_tensor* add2) {
+  if (!MulMatCublasBiasPairs(fc1, add1) || !MulMatCublasBiasPairs(fc2, add2)) return false;
+  if (gelu == nullptr || gelu->op != GGML_OP_UNARY ||
+      ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU)
+    return false;
+  const ggml_tensor* g_in = gelu->src[0];
+  while (g_in != nullptr && g_in->op == GGML_OP_RESHAPE && g_in->view_src != nullptr)
+    g_in = g_in->view_src;
+  const ggml_tensor* mm_x = fc2->src[1];
+  while (mm_x != nullptr && mm_x->op == GGML_OP_RESHAPE && mm_x->view_src != nullptr)
+    mm_x = mm_x->view_src;
+  return add1->src[0] == fc1 && g_in == add1 && mm_x == gelu &&
+         ggml_is_contiguous(gelu) && ggml_nelements(gelu) == ggml_nelements(fc1) &&
+         fc1->ne[0] == fc2->src[0]->ne[0] && fc1->ne[1] == fc2->src[1]->ne[1];
+}
+
+std::expected<void, KernelFailure> CheckMlpGeluF16(const ggml_tensor* fc1, const ggml_tensor* add1,
+                                                   const ggml_tensor* gelu, const ggml_tensor* fc2,
+                                                   const ggml_tensor* add2) {
+  if (auto checked = CheckMulMatCublasBias(fc1, add1); !checked) return checked;
+  if (auto checked = CheckUnary(gelu); !checked) return checked;
+  if (auto checked = CheckMulMatCublasBias(fc2, add2); !checked) return checked;
+  if (!MlpGeluF16Pairs(fc1, add1, gelu, fc2, add2))
+    return Rejected("llmp.mlp_gelu_f16 operands do not form F16 fc1+bias+gelu_tanh -> fc2+bias");
+  const ggml_tensor* x = fc1->src[1];
+  const ggml_tensor* w1 = fc1->src[0];
+  const ggml_tensor* b1 = add1->src[1];
+  const ggml_tensor* w2 = fc2->src[0];
+  const ggml_tensor* b2 = add2->src[0] == fc2 ? add2->src[1] : add2->src[0];
+  if (detail::Overlap(add2, x) || detail::Overlap(add2, w1) || detail::Overlap(add2, b1) ||
+      detail::Overlap(fc1, b1) || detail::Overlap(fc1, w2) || detail::Overlap(fc1, b2) ||
+      detail::Overlap(fc1, add2) || detail::Overlap(b2, x) || detail::Overlap(b2, w1) ||
+      detail::Overlap(b2, b1))
+    return Rejected("llmp.mlp_gelu_f16 operands or scratch buffers overlap");
+  return {};
+}
+
 }  // namespace llmp::kernels::ggml

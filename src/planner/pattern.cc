@@ -1527,7 +1527,8 @@ ir::TensorDesc F16Operand(const ir::TensorDesc& source) {
   rounded.nb = ir::NaturalStrides(rounded.format);
   return rounded;
 }
-std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anchor) {
+std::optional<Match> F16AttentionMatchImpl(const MatchContext& c, NodeId anchor,
+                                           NumericalChange change, std::uint64_t min_q_rows) {
   const auto& a = c.node(anchor);
   if (a.key != Prim(Op::kAttention) || c.taken(anchor) || a.nsrc != 3 || a.source(3).valid() ||
       a.source(4).valid())
@@ -1536,14 +1537,14 @@ std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anc
   if (params.softcap != 0.0F || params.max_bias != 0.0F || params.window != 0 || params.sinks ||
       params.sparse_any || params.n_kv_max != 0)
     return std::nullopt;
-  if (!c.view().NumericallyQualified(NumericalChange::kF16AttentionOperands, c.graph(), a) &&
-      !std::ranges::contains(c.view().policy().numerical_candidates,
-                             NumericalChange::kF16AttentionOperands))
+  if (!c.view().NumericallyQualified(change, c.graph(), a) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates, change))
     return std::nullopt;
   const auto& q = c.tensor(a.src[0]);
   const auto& k = c.tensor(a.src[1]);
   const auto& v = c.tensor(a.src[2]);
   const auto& y = c.tensor(a.out[0]);
+  if (q.ne(1) < min_q_rows) return std::nullopt;
   const auto f32 = [](const ir::TensorDesc& t) {
     return t.format.encoding == format::Encoding::kF32 && t.format.layout == format::Layout::kDense;
   };
@@ -1566,6 +1567,33 @@ std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anc
   match.nodes.push_back(anchor);
   return match;
 }
+std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anchor) {
+  return F16AttentionMatchImpl(c, anchor, NumericalChange::kF16AttentionOperands, 1);
+}
+std::optional<Match> F16AttentionIntermediatesMatch(const MatchContext& c, NodeId anchor) {
+  return F16AttentionMatchImpl(c, anchor, NumericalChange::kF16AttentionIntermediates, 16);
+}
+std::optional<Match> GeluTanhApproxMatch(const MatchContext& c, NodeId anchor) {
+  const auto& n = c.node(anchor);
+  if (n.key != Prim(Op::kUnary) || c.taken(anchor) || n.nsrc != 1 || n.nout != 1)
+    return std::nullopt;
+  if (n.Params<ir::UnaryParams>().fn != ir::UnaryFn::kGeluErf) return std::nullopt;
+  constexpr auto kChange = NumericalChange::kGeluTanhApprox;
+  if (!c.view().NumericallyQualified(kChange, c.graph(), n) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates, kChange))
+    return std::nullopt;
+  const auto& in = c.tensor(n.src[0]);
+  const auto& out = c.tensor(n.out[0]);
+  if (in.format.encoding != format::Encoding::kF32 ||
+      out.format.encoding != format::Encoding::kF32)
+    return std::nullopt;
+  return Match{.nodes = {anchor}};
+}
+void GeluTanhApproxRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
+  const auto& n = c.original().node(m.nodes.front());
+  ContextOf(c, n);
+  c.Set(n.out[0], c.builder().Unary(c.Map(n.src[0]), ir::UnaryFn::kGeluTanh));
+}
 void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
   const auto& a = c.original().node(m.nodes.front());
   ContextOf(c, a);
@@ -1575,6 +1603,161 @@ void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t 
   const auto k = b.Convert(c.Map(a.src[1]), format::Encoding::kF16);
   const auto v = b.Convert(c.Map(a.src[2]), format::Encoding::kF16);
   c.Set(a.out[0], b.Attention(c.Map(a.src[0]), k, v, TensorId{}, TensorId{}, params));
+}
+
+// Eliminate redundant spatial Q/K/V transposes and channel concats feeding
+// attention.spatial:
+//   Attention(Cont(Transpose(View(src, Q))), Cont(Transpose(View(src, K))),
+//             Transpose(View(src, V)), ...)
+// where src = Reshape(Cont?(Concat(Concat(FromChannelRows(q_r), FromChannelRows(k_r), 2),
+//                                  FromChannelRows(v_r), 2)))
+// -> Attention(Cont(Permute(Reshape(q_r, [D, H, W]), {0,2,1,3})),
+//              Cont(Permute(Reshape(k_r, [D, K, W]), {0,2,1,3})),
+//              Cont(Permute(Reshape(v_r, [D, K, W]), {0,2,1,3})), ...)
+// Bit-for-bit identical; removes 3 FromChannelRows transposes, 2 giant channel
+// concats, and 2D transposes per spatial transformer layer.
+struct CancelQkvConcatDetail final : MatchDetail {
+  TensorId q_rows{};
+  TensorId k_rows{};
+  TensorId v_rows{};
+  std::uint64_t dim = 0;
+  std::uint64_t pixels = 0;
+  std::uint64_t heads = 0;
+  std::uint64_t kv_heads = 0;
+};
+std::optional<TensorId> UnwrapFromChannelRows(const MatchContext& c, TensorId spatial,
+                                              std::uint64_t pixels, std::uint64_t channels) {
+  const auto& sd = c.tensor(spatial);
+  if (sd.format.encoding != format::Encoding::kF32 || sd.format.layout != format::Layout::kDense ||
+      sd.shape() != ir::ShapeOf({pixels, 1, channels, 1}))
+    return std::nullopt;
+  const NodeId c1_id = c.graph().producer(spatial);
+  const auto& c1 = c.node(c1_id);
+  if (c1.key != Prim(Op::kCont) || c1.nsrc != 1) return std::nullopt;
+  const NodeId p1_id = c.graph().producer(c1.src[0]);
+  const auto& p1 = c.node(p1_id);
+  if (p1.key != Prim(Op::kPermute) || p1.nsrc != 1 ||
+      p1.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{2, 0, 1, 3})
+    return std::nullopt;
+  TensorId y = p1.src[0];
+  if (c.tensor(y).shape() != ir::ShapeOf({channels, pixels, 1, 1})) return std::nullopt;
+  const NodeId r0_id = c.graph().producer(y);
+  if (c.node(r0_id).key == Prim(Op::kReshape) && c.node(r0_id).nsrc == 1) {
+    const TensorId base = c.node(r0_id).src[0];
+    if (ir::IsContiguous(c.tensor(base)) && c.tensor(base).format.encoding == format::Encoding::kF32 &&
+        c.tensor(base).ne(0) * c.tensor(base).ne(1) * c.tensor(base).ne(2) * c.tensor(base).ne(3) ==
+            channels * pixels)
+      y = base;
+  }
+  if (!ir::IsContiguous(c.tensor(y)) || c.tensor(y).format.encoding != format::Encoding::kF32)
+    return std::nullopt;
+  return y;
+}
+std::optional<Match> CancelQkvConcatMatch(const MatchContext& c, NodeId anchor) {
+  const auto& a = c.node(anchor);
+  if (a.key != Prim(Op::kAttention) || c.taken(anchor) || a.nsrc < 3) return std::nullopt;
+  const auto& qd = c.tensor(a.src[0]);
+  const auto& kd = c.tensor(a.src[1]);
+  const auto& vd = c.tensor(a.src[2]);
+  if (qd.format.encoding != format::Encoding::kF32 || kd.format.encoding != format::Encoding::kF32 ||
+      vd.format.encoding != format::Encoding::kF32 || qd.ne(3) != 1 || kd.ne(3) != 1 ||
+      vd.ne(3) != 1)
+    return std::nullopt;
+  const std::uint64_t dim = qd.ne(0);
+  const std::uint64_t pixels = qd.ne(1);
+  const std::uint64_t heads = qd.ne(2);
+  const std::uint64_t kv_heads = kd.ne(2);
+  if (dim == 0 || pixels <= 1 || heads == 0 || kv_heads == 0 || kd.ne(0) != dim ||
+      kd.ne(1) != pixels || vd.ne(0) != dim || vd.ne(1) != pixels || vd.ne(2) != kv_heads)
+    return std::nullopt;
+  const std::uint64_t q_ch = heads * dim;
+  const std::uint64_t kv_ch = kv_heads * dim;
+  const std::uint64_t total_ch = q_ch + (2 * kv_ch);
+
+  // Unwrap Cont?(Permute({1,0,2,3}, View(src, [pixels, dim, H], strides, offset))).
+  const auto unwrap_view = [&](TensorId t, bool allow_cont, std::uint64_t h,
+                               std::uint64_t expected_off) -> std::optional<TensorId> {
+    TensorId cur = t;
+    if (allow_cont && c.node(c.graph().producer(cur)).key == Prim(Op::kCont))
+      cur = c.node(c.graph().producer(cur)).src[0];
+    const auto& tr = c.node(c.graph().producer(cur));
+    if (tr.key != Prim(Op::kPermute) || tr.nsrc != 1 ||
+        tr.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{1, 0, 2, 3})
+      return std::nullopt;
+    const auto& vw = c.node(c.graph().producer(tr.src[0]));
+    if (vw.key != Prim(Op::kView) || vw.nsrc != 1) return std::nullopt;
+    const auto& vd_t = c.tensor(vw.out[0]);
+    if (vd_t.shape() != ir::ShapeOf({pixels, dim, h, 1}) ||
+        vd_t.view_offset != c.tensor(vw.src[0]).view_offset + expected_off ||
+        vd_t.nb != std::array<std::uint64_t, 4>{4, pixels * 4, pixels * dim * 4,
+                                                pixels * total_ch * 4})
+      return std::nullopt;
+    return vw.src[0];
+  };
+  const auto src_q = unwrap_view(a.src[0], true, heads, 0);
+  const auto src_k = unwrap_view(a.src[1], true, kv_heads, pixels * q_ch * 4);
+  const auto src_v = unwrap_view(a.src[2], false, kv_heads, pixels * (q_ch + kv_ch) * 4);
+  if (!src_q || !src_k || !src_v || *src_q != *src_k || *src_q != *src_v) return std::nullopt;
+
+  // Unwrap Reshape(Cont?(Concat(Concat(q_sp, k_sp, 2), v_sp, 2))).
+  TensorId cur = *src_q;
+  if (c.node(c.graph().producer(cur)).key == Prim(Op::kReshape))
+    cur = c.node(c.graph().producer(cur)).src[0];
+  if (c.node(c.graph().producer(cur)).key == Prim(Op::kCont))
+    cur = c.node(c.graph().producer(cur)).src[0];
+  const auto& cat2 = c.node(c.graph().producer(cur));
+  if (cat2.key != Prim(Op::kConcat) || cat2.nsrc != 2 || cat2.Params<ir::ConcatParams>().dim != 2)
+    return std::nullopt;
+  const auto& cat1 = c.node(c.graph().producer(cat2.src[0]));
+  if (cat1.key != Prim(Op::kConcat) || cat1.nsrc != 2 || cat1.Params<ir::ConcatParams>().dim != 2)
+    return std::nullopt;
+
+  const auto q_rows = UnwrapFromChannelRows(c, cat1.src[0], pixels, q_ch);
+  const auto k_rows = UnwrapFromChannelRows(c, cat1.src[1], pixels, kv_ch);
+  const auto v_rows = UnwrapFromChannelRows(c, cat2.src[1], pixels, kv_ch);
+  if (!q_rows || !k_rows || !v_rows) return std::nullopt;
+
+  // Reject if any in-place write mutates q_rows, k_rows, or v_rows before anchor.
+  for (const TensorId r : {*q_rows, *k_rows, *v_rows}) {
+    const TensorId root = c.graph().root(r);
+    const std::uint32_t prod = c.graph().producer(r).v;
+    for (std::uint32_t i = prod + 1; i < anchor.v; ++i) {
+      const auto& mid = c.node(NodeId{i});
+      if (!ir::WritesInPlace(mid)) continue;
+      for (std::size_t s = 0; s < mid.nsrc; ++s) {
+        if (mid.src[s].valid() && c.graph().root(mid.src[s]) == root) return std::nullopt;
+      }
+    }
+  }
+
+  auto detail = std::make_shared<CancelQkvConcatDetail>();
+  detail->q_rows = *q_rows;
+  detail->k_rows = *k_rows;
+  detail->v_rows = *v_rows;
+  detail->dim = dim;
+  detail->pixels = pixels;
+  detail->heads = heads;
+  detail->kv_heads = kv_heads;
+  Match match;
+  match.nodes.push_back(anchor);
+  match.detail = std::move(detail);
+  return match;
+}
+void CancelQkvConcatRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
+  const auto& a = c.original().node(m.nodes.front());
+  const auto& d = static_cast<const CancelQkvConcatDetail&>(*m.detail);
+  ContextOf(c, a);
+  auto& b = c.builder();
+  const auto to_head_major = [&](TensorId rows, std::uint64_t h) {
+    const auto r = b.Reshape(c.Map(rows), ir::ShapeOf({d.dim, h, d.pixels, 1}));
+    return b.Cont(b.Permute(r, {0, 2, 1, 3}));
+  };
+  const auto q = to_head_major(d.q_rows, d.heads);
+  const auto k = to_head_major(d.k_rows, d.kv_heads);
+  const auto v = to_head_major(d.v_rows, d.kv_heads);
+  const TensorId mask = a.source(3).valid() ? c.Map(a.src[3]) : TensorId{};
+  const TensorId sinks = a.source(4).valid() ? c.Map(a.src[4]) : TensorId{};
+  c.Set(a.out[0], b.Attention(q, k, v, mask, sinks, a.Params<ir::AttnParams>()));
 }
 
 // Cancel back-to-back spatial channel-major <-> row-major transposes:
@@ -3638,6 +3821,7 @@ constexpr std::array kReduceAnchors = {Op::kExpertReduce};
 constexpr std::array kFoldReaderAnchors = {Op::kPrepare, Op::kConvert, Op::kMatMul};
 constexpr std::array kQuantProductAnchors = {Op::kMatMul, Op::kMatMulId, Op::kFused};
 constexpr std::array kAttentionAnchors = {Op::kAttention};
+constexpr std::array kUnaryAnchors = {Op::kUnary};
 constexpr std::array kFusedAnchors = {Op::kFused};
 constexpr std::array kProductAnchors = {Op::kMatMul};
 constexpr std::array kProductAndFusedAnchors = {Op::kMatMul, Op::kFused};
@@ -4012,6 +4196,29 @@ constexpr std::array kPatterns = {
             .rewrite = &F16AttentionOperandsRewrite,
             .numerical_change = NumericalChange::kF16AttentionOperands,
             .round = 1},
+    Pattern{.name = "cancel_qkv_concat",
+            .result = ir::Primitive(Op::kAttention),
+            .anchors = kAttentionAnchors,
+            .match = &CancelQkvConcatMatch,
+            .own_checks = true,
+            .rewrite = &CancelQkvConcatRewrite,
+            .round = 1},
+    Pattern{.name = "f16_attention_intermediates",
+            .result = ir::Primitive(Op::kAttention),
+            .anchors = kAttentionAnchors,
+            .match = &F16AttentionIntermediatesMatch,
+            .own_checks = true,
+            .rewrite = &F16AttentionOperandsRewrite,
+            .numerical_change = NumericalChange::kF16AttentionIntermediates,
+            .round = 2},
+    Pattern{.name = "gelu_tanh_approx",
+            .result = ir::Primitive(Op::kUnary),
+            .anchors = kUnaryAnchors,
+            .match = &GeluTanhApproxMatch,
+            .own_checks = true,
+            .rewrite = &GeluTanhApproxRewrite,
+            .numerical_change = NumericalChange::kGeluTanhApprox,
+            .round = 0},
     Pattern{.name = "cancel_transpose",
             .result = ir::Primitive(Op::kCont),
             .anchors = kContAnchors,

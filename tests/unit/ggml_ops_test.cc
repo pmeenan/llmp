@@ -60,6 +60,7 @@
 #include "kernels/common/device_backend.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
@@ -2637,6 +2638,224 @@ TEST_F(GgmlOpsTest, ArgmaxReportsItsTime) {
       }
       std::cout << "llmp.argmax vocabulary " << vocab << ", rows " << rows << ": device "
                 << 1000.0F * ms / kRepeats << " us a step\n";
+    }
+  }
+}
+
+TEST_F(GgmlOpsTest, TransformerPostPlanFusionsMatchReference) {
+  int major = 0, minor = 0;
+  ASSERT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+  const Bytes lt_bytes = llmp::kernels::ggml::CublasHandle::UpstreamWorkspace((100 * major) + (10 * minor));
+  void* lt_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&lt_ws, lt_bytes.value()), cudaSuccess);
+  malloced_.push_back(lt_ws);
+  auto cublas = llmp::kernels::ggml::CublasHandle::Create(
+      0, *execution_, stream_, {.base = reinterpret_cast<std::uintptr_t>(lt_ws), .size = lt_bytes});
+  ASSERT_TRUE(cublas.has_value()) << cublas.error().detail;
+  const Bytes scratch_bytes = Bytes(8ULL << 20U);
+  void* scratch_ws = nullptr;
+  ASSERT_EQ(cudaMalloc(&scratch_ws, scratch_bytes.value()), cudaSuccess);
+  malloced_.push_back(scratch_ws);
+  auto launch_res = LaunchContext::Create(
+      0, *execution_, stream_,
+      {.base = reinterpret_cast<std::uintptr_t>(scratch_ws), .size = scratch_bytes}, cublas->get());
+  ASSERT_TRUE(launch_res.has_value()) << launch_res.error().detail;
+  auto launch = std::move(*launch_res);
+  auto arena = TensorArena::Create(128).value();
+  auto* c = arena.context();
+
+  auto make_vec = [](std::size_t n, float scale, float offset) {
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      v[i] = offset + scale * std::sin(static_cast<float>(i) * 0.17f + 0.3f);
+    }
+    return v;
+  };
+  auto to_f16 = [](const std::vector<float>& src) {
+    std::vector<ggml_fp16_t> dst(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) dst[i] = ggml_fp32_to_fp16(src[i]);
+    return dst;
+  };
+
+  // 1. llmp.layer_norm_affine
+  {
+    constexpr std::int64_t kD = 64, kR = 16;
+    const auto hx = make_vec(kD * kR, 1.5f, 0.2f);
+    const auto hw = make_vec(kD, 0.5f, 1.0f);
+    const auto hb = make_vec(kD, 0.3f, -0.1f);
+    auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kD, kR), hx);
+    auto* w = Place(Memory::kCudaMalloc, ggml_new_tensor_1d(c, GGML_TYPE_F32, kD), hw);
+    auto* b = Place(Memory::kCudaMalloc, ggml_new_tensor_1d(c, GGML_TYPE_F32, kD), hb);
+    auto* norm = Place(Memory::kCudaMalloc, ggml_norm(c, x, 1e-5f));
+    auto* mul = Place(Memory::kCudaMalloc, ggml_mul(c, norm, w));
+    auto* add = Place(Memory::kCudaMalloc, ggml_add(c, mul, b));
+    Launched(llmp::kernels::ggml::RunLayerNormAffine(*launch, norm, mul, add), "layer_norm_affine");
+    Finish();
+    const auto got = Download<float>(add);
+    for (std::int64_t r = 0; r < kR; ++r) {
+      double mean = 0.0, sq = 0.0;
+      for (std::int64_t d = 0; d < kD; ++d) {
+        const double v = hx[static_cast<std::size_t>(r * kD + d)];
+        mean += v;
+        sq += v * v;
+      }
+      mean /= static_cast<double>(kD);
+      const double inv = 1.0 / std::sqrt(std::max(0.0, sq / static_cast<double>(kD) - mean * mean) + 1e-5);
+      for (std::int64_t d = 0; d < kD; ++d) {
+        const double ref = (hx[static_cast<std::size_t>(r * kD + d)] - mean) * inv *
+                               hw[static_cast<std::size_t>(d)] +
+                           hb[static_cast<std::size_t>(d)];
+        EXPECT_NEAR(got[static_cast<std::size_t>(r * kD + d)], static_cast<float>(ref), 1e-4f);
+      }
+    }
+  }
+
+  // 2. llmp.add_bias_gelu_erf & llmp.add_vec4
+  {
+    constexpr std::int64_t kD = 64, kR = 32;
+    const auto hx = make_vec(kD * kR, 2.0f, 0.0f);
+    const auto hb = make_vec(kD, 0.5f, 0.1f);
+    const auto hy = make_vec(kD * kR, 1.0f, -0.5f);
+    auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kD, kR), hx);
+    auto* b = Place(Memory::kCudaMalloc, ggml_new_tensor_1d(c, GGML_TYPE_F32, kD), hb);
+    auto* y = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kD, kR), hy);
+    auto* add = Place(Memory::kCudaMalloc, ggml_add(c, x, b));
+    auto* gelu = Place(Memory::kCudaMalloc, ggml_gelu_erf(c, add));
+    auto* sum = Place(Memory::kCudaMalloc, ggml_add(c, x, y));
+    Launched(llmp::kernels::ggml::RunAddBiasGeluErf(*launch, add, gelu), "add_bias_gelu_erf");
+    Launched(llmp::kernels::ggml::RunAddVec4(*launch, sum), "add_vec4");
+    Finish();
+    const auto got_g = Download<float>(gelu);
+    const auto got_s = Download<float>(sum);
+    for (std::int64_t r = 0; r < kR; ++r) {
+      for (std::int64_t d = 0; d < kD; ++d) {
+        const std::size_t idx = static_cast<std::size_t>(r * kD + d);
+        const double z = hx[idx] + hb[static_cast<std::size_t>(d)];
+        const double ref_g = 0.5 * z * (1.0 + std::erf(z * 0.7071067811865475));
+        EXPECT_NEAR(got_g[idx], static_cast<float>(ref_g), 1e-4f);
+        EXPECT_NEAR(got_s[idx], hx[idx] + hy[idx], 1e-6f);
+      }
+    }
+  }
+
+  // 3. llmp.mul_mat_cublas_bias, llmp.bias_gelu_mul_mat_bias, llmp.mlp_gelu_f16
+  {
+    constexpr std::int64_t kK = 64, kM1 = 128, kM2 = 64, kN = 64;
+    const auto hw1_f = make_vec(kK * kM1, 0.2f, 0.0f);
+    const auto hw2_f = make_vec(kM1 * kM2, 0.2f, 0.0f);
+    const auto hx = make_vec(kK * kN, 0.5f, 0.05f);
+    const auto hb1 = make_vec(kM1, 0.2f, 0.0f);
+    const auto hb2 = make_vec(kM2, 0.2f, 0.0f);
+    const auto hw1 = to_f16(hw1_f);
+    const auto hw2 = to_f16(hw2_f);
+    auto* w1 = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F16, kK, kM1), hw1);
+    auto* w2 = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F16, kM1, kM2), hw2);
+    auto* x = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kK, kN), hx);
+    auto* b1 = Place(Memory::kCudaMalloc, ggml_new_tensor_1d(c, GGML_TYPE_F32, kM1), hb1);
+    auto* b2 = Place(Memory::kCudaMalloc, ggml_new_tensor_1d(c, GGML_TYPE_F32, kM2), hb2);
+
+    auto* fc1 = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w1, x));
+    auto* add1 = Place(Memory::kCudaMalloc, ggml_add(c, fc1, b1));
+    Launched(llmp::kernels::ggml::RunMulMatCublasBias(*launch, fc1, add1), "mul_mat_cublas_bias");
+
+    auto* fc1_raw = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w1, x));
+    auto* add1_erf = Place(Memory::kCudaMalloc, ggml_add(c, fc1_raw, b1));
+    auto* gelu_erf = Place(Memory::kCudaMalloc, ggml_gelu_erf(c, add1_erf));
+    auto* fc2_erf = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w2, gelu_erf));
+    auto* add2_erf = Place(Memory::kCudaMalloc, ggml_add(c, fc2_erf, b2));
+    Launched(llmp::kernels::ggml::MulMatCublas(*launch, fc1_raw), "fc1_raw");
+    Launched(llmp::kernels::ggml::RunBiasGeluMulMatBias(*launch, add1_erf, gelu_erf, fc2_erf, add2_erf),
+             "bias_gelu_mul_mat_bias");
+
+    auto* fc1_m = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w1, x));
+    auto* add1_m = Place(Memory::kCudaMalloc, ggml_add(c, fc1_m, b1));
+    auto* gelu_t = Place(Memory::kCudaMalloc, ggml_gelu(c, add1_m));
+    auto* fc2_m = Place(Memory::kCudaMalloc, ggml_mul_mat(c, w2, gelu_t));
+    auto* add2_m = Place(Memory::kCudaMalloc, ggml_add(c, fc2_m, b2));
+    Launched(llmp::kernels::ggml::RunMlpGeluF16(*launch, fc1_m, add1_m, gelu_t, fc2_m, add2_m),
+             "mlp_gelu_f16");
+    Finish();
+
+    const auto got_mm1 = Download<float>(add1);
+    const auto got_erf = Download<float>(add2_erf);
+    const auto got_mlp = Download<float>(add2_m);
+
+    std::vector<double> h_erf(kM1 * kN), h_tanh(kM1 * kN);
+    for (std::int64_t n = 0; n < kN; ++n) {
+      for (std::int64_t m = 0; m < kM1; ++m) {
+        double acc = hb1[static_cast<std::size_t>(m)];
+        for (std::int64_t k = 0; k < kK; ++k) {
+          acc += static_cast<double>(ggml_fp16_to_fp32(hw1[static_cast<std::size_t>(m * kK + k)])) *
+                 static_cast<double>(ggml_fp16_to_fp32(ggml_fp32_to_fp16(hx[static_cast<std::size_t>(n * kK + k)])));
+        }
+        const std::size_t idx = static_cast<std::size_t>(n * kM1 + m);
+        EXPECT_NEAR(got_mm1[idx], static_cast<float>(acc), 5e-3f);
+        h_erf[idx] = 0.5 * acc * (1.0 + std::erf(acc * 0.7071067811865475));
+        h_tanh[idx] = 0.5 * acc * (1.0 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
+      }
+    }
+    for (std::int64_t n = 0; n < kN; ++n) {
+      for (std::int64_t m = 0; m < kM2; ++m) {
+        double acc_e = hb2[static_cast<std::size_t>(m)];
+        double acc_t = hb2[static_cast<std::size_t>(m)];
+        for (std::int64_t k = 0; k < kM1; ++k) {
+          const double w = static_cast<double>(ggml_fp16_to_fp32(hw2[static_cast<std::size_t>(m * kM1 + k)]));
+          acc_e += w * h_erf[static_cast<std::size_t>(n * kM1 + k)];
+          acc_t += w * h_tanh[static_cast<std::size_t>(n * kM1 + k)];
+        }
+        const std::size_t idx = static_cast<std::size_t>(n * kM2 + m);
+        EXPECT_NEAR(got_erf[idx], static_cast<float>(acc_e), 1e-2f);
+        EXPECT_NEAR(got_mlp[idx], static_cast<float>(acc_t), 1e-2f);
+      }
+    }
+  }
+
+  // 4. llmp.copy3d_f16 & llmp.transpose_add_transpose
+  {
+    constexpr std::int64_t kD = 16, kH = 4, kT = 32;
+    const auto hsrc = make_vec(kD * kH * kT, 1.0f, 0.0f);
+    auto* src = Place(Memory::kCudaMalloc, ggml_new_tensor_3d(c, GGML_TYPE_F32, kD, kH, kT), hsrc);
+    auto* perm = ggml_permute(c, src, 0, 2, 1, 3);  // [kD, kT, kH]
+    auto* cont = Place(Memory::kCudaMalloc, ggml_cont(c, perm));
+    auto* dst = Place(Memory::kCudaMalloc, ggml_new_tensor_3d(c, GGML_TYPE_F16, kD, kT, kH));
+    auto* cpy = ggml_cpy(c, cont, dst);
+    Launched(llmp::kernels::ggml::RunCopy3dF16(*launch, cont, cpy), "copy3d_f16");
+    Finish();
+    const auto got = Download<ggml_fp16_t>(dst);
+    for (std::int64_t h = 0; h < kH; ++h) {
+      for (std::int64_t t = 0; t < kT; ++t) {
+        for (std::int64_t d = 0; d < kD; ++d) {
+          const float ref = hsrc[static_cast<std::size_t>((t * kH + h) * kD + d)];
+          const float actual = ggml_fp16_to_fp32(got[static_cast<std::size_t>((h * kT + t) * kD + d)]);
+          EXPECT_NEAR(actual, ref, 1e-3f);
+        }
+      }
+    }
+  }
+  {
+    constexpr std::int64_t kR = 64, kC = 48;
+    const auto hbase = make_vec(kR * kC, 1.0f, 0.1f);
+    const auto hres = make_vec(kC * kR, 0.8f, -0.2f);
+    auto* base = Place(Memory::kCudaMalloc, ggml_new_tensor_4d(c, GGML_TYPE_F32, kR, kC, 1, 1), hbase);
+    auto* perm1 = ggml_permute(c, base, 2, 0, 1, 3);  // [kC, 1, kR, 1]
+    auto* t1 = Place(Memory::kCudaMalloc, ggml_cont(c, perm1));
+    auto* res = Place(Memory::kCudaMalloc, ggml_new_tensor_4d(c, GGML_TYPE_F32, kC, 1, kR, 1), hres);
+    auto* add = Place(Memory::kCudaMalloc, ggml_add(c, res, t1));
+    auto* perm2 = ggml_permute(c, add, 1, 2, 0, 3);  // [kR, kC, 1, 1]
+    auto* t2 = Place(Memory::kCudaMalloc, ggml_cont(c, perm2));
+    Launched(llmp::kernels::ggml::RunTransposeAddTranspose(*launch, t1, add, t2),
+             "transpose_add_transpose");
+    Finish();
+    const auto got_add = Download<float>(add);
+    const auto got_t2 = Download<float>(t2);
+    for (std::int64_t r = 0; r < kR; ++r) {
+      for (std::int64_t col = 0; col < kC; ++col) {
+        const float expected = hres[static_cast<std::size_t>(r * kC + col)] +
+                               hbase[static_cast<std::size_t>(col * kR + r)];
+        EXPECT_NEAR(got_add[static_cast<std::size_t>(r * kC + col)], expected, 1e-6f);
+        EXPECT_NEAR(got_t2[static_cast<std::size_t>(col * kR + r)], expected, 1e-6f);
+      }
     }
   }
 }

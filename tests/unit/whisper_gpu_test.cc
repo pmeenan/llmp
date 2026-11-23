@@ -277,9 +277,9 @@ TEST_F(WhisperGpuTest, TranscribesRealSpeechAndBatches) {
   std::printf("WHISPER cold-start C2 batch (%.3fs wall): [0]=%s | [1]=%s\n", bsecs,
               bres[0]->text.c_str(), bres[1]->text.c_str());
 
-  // Warm C1 geometry and CUDA graphs once before timing single-request clips
-  // (matched with HF transformers --warmup).
-  {
+  // Warm C1 geometry and CUDA graphs (2 runs: build + graph capture) before
+  // timing single-request clips (matched with HF transformers --warmup).
+  for (int w = 0; w < 2; ++w) {
     const auto warm_req = MakeRequest(AudioInputs() / "lights.wav", "en");
     TestExchange warm_ex;
     auto warm_res = backend.TranscribeAudio(warm_req, warm_ex);

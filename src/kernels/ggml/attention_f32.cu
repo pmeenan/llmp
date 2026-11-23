@@ -1301,6 +1301,11 @@ __global__ void FlashDecodeF32D64Kernel(const float* __restrict__ q_all,
   float o1 = 0.0f;
 
   for (int kv = warp; kv < nk; kv += kWarps) {
+    float mask_val = 0.0f;
+    if (mask_all) {
+      mask_val = *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(kv) * m_nb0);
+      if (mask_val == -INFINITY) continue;
+    }
     const float k0 = LoadF32Strided(k_head, d0, kv, k_nb0, k_nb1);
     const float k1 = LoadF32Strided(k_head, d1, kv, k_nb0, k_nb1);
     float dot = fmaf(q0, k0, q1 * k1);
@@ -1309,9 +1314,7 @@ __global__ void FlashDecodeF32D64Kernel(const float* __restrict__ q_all,
     dot += __shfl_xor_sync(0xffffffffU, dot, 4);
     dot += __shfl_xor_sync(0xffffffffU, dot, 2);
     dot += __shfl_xor_sync(0xffffffffU, dot, 1);
-    if (mask_all) {
-      dot += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(kv) * m_nb0);
-    }
+    dot += mask_val;
     const float m_new = fmaxf(m_w, dot);
     const float alpha = (m_w == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_w - m_new);
     const float p = (m_new == -INFINITY) ? 0.0f : expf(dot - m_new);
@@ -1691,22 +1694,30 @@ __global__ void FlashDecodeF32D64TransposedKernel(const float* __restrict__ q_al
     o_acc[1] *= alpha;
     m_w = m_new;
 
-    // Accumulate sum_kv(p * v[d, kv]) for d = 0..63; lane d%32 receives d and d+32.
-    for (int d = 0; d < kD64; ++d) {
-      float pv = 0.0f;
+    // Accumulate sum_kv(p * v[d, kv]) for d = 0..63, 4 dims in parallel to overlap
+    // warp-shuffle chains and memory loads.
+#pragma unroll 4
+    for (int d = 0; d < kD64; d += 4) {
+      float pv0 = 0.0f, pv1 = 0.0f, pv2 = 0.0f, pv3 = 0.0f;
       if (valid) {
-        const float* vp =
-            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d) * v_nb0);
-        pv = p * vp[kv];
+        pv0 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 0) * v_nb0)[kv];
+        pv1 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 1) * v_nb0)[kv];
+        pv2 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 2) * v_nb0)[kv];
+        pv3 = p * reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d + 3) * v_nb0)[kv];
       }
-      pv += __shfl_xor_sync(0xffffffffU, pv, 16);
-      pv += __shfl_xor_sync(0xffffffffU, pv, 8);
-      pv += __shfl_xor_sync(0xffffffffU, pv, 4);
-      pv += __shfl_xor_sync(0xffffffffU, pv, 2);
-      pv += __shfl_xor_sync(0xffffffffU, pv, 1);
-      if (lane == (d & 31)) {
-        o_acc[d >> 5] += pv;
+#pragma unroll
+      for (int off = 16; off >= 1; off >>= 1) {
+        pv0 += __shfl_xor_sync(0xffffffffU, pv0, off);
+        pv1 += __shfl_xor_sync(0xffffffffU, pv1, off);
+        pv2 += __shfl_xor_sync(0xffffffffU, pv2, off);
+        pv3 += __shfl_xor_sync(0xffffffffU, pv3, off);
       }
+      const int base_lane = d & 31;
+      const int hi = d >> 5;
+      if (lane == base_lane + 0) o_acc[hi] += pv0;
+      if (lane == base_lane + 1) o_acc[hi] += pv1;
+      if (lane == base_lane + 2) o_acc[hi] += pv2;
+      if (lane == base_lane + 3) o_acc[hi] += pv3;
     }
   }
 

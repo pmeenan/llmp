@@ -1172,13 +1172,14 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
 AdmittedTypedNumerics(const base::Sha256Digest& source, const ir::Graph& graph,
                       const spec::ModelSpec& stage_spec, std::uint16_t stage,
                       const planner::DeviceFacts& device,
-                      const std::shared_ptr<const kernels::ConstructionFunder>& funder) {
+                      const std::shared_ptr<const kernels::ConstructionFunder>& funder,
+                      NumericalPipeline pipeline) {
   if (source == base::Sha256Digest{})
     return Refused("typed numerical evidence has no active source identity");
   base::Sha256 hash;
   hash.Update("llmp.numerical.typed-source.v1\n").Update(std::as_bytes(std::span(source)));
-  return TypedStageNumerics(NumericalPipeline::kEncoder, hash.Finish(), stage_spec.Digest(), graph,
-                            stage_spec, stage, device, funder);
+  return TypedStageNumerics(pipeline, hash.Finish(), stage_spec.Digest(), graph, stage_spec, stage,
+                            device, funder);
 }
 
 std::expected<const spec::PolicyRule*, std::string> ApprovedRule(const Approval& approval,

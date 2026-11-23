@@ -93,8 +93,10 @@ RoleShape Scalar(std::uint16_t role) {
 ir::TensorId Wide(ir::Builder& b, ir::TensorId weight) { return NormScale(b, weight); }
 ir::TensorId Affine(ir::Builder& b, ir::TensorId x, ir::TensorId scale, ir::TensorId bias,
                     float eps) {
-  const auto scaled = b.Mul(b.LayerNorm(x, eps), Wide(b, scale));
-  return bias.valid() ? b.Add(scaled, Wide(b, bias)) : scaled;
+  const auto w = Wide(b, scale);
+  const auto bi = bias.valid() ? Wide(b, bias) : ir::TensorId{};
+  const auto scaled = b.Mul(b.LayerNorm(x, eps), w);
+  return bi.valid() ? b.Add(scaled, bi) : scaled;
 }
 ir::TensorId Linear(ir::Builder& b, ir::TensorId x, ir::TensorId weight,
                     ir::TensorId bias = ir::TensorId{}) {

@@ -7367,6 +7367,47 @@ TEST(PlannerPatternCoverageTest, F16AttentionOperandsRequireAMasklessQualifiedFl
       EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
 }
 
+TEST(PlannerPatternCoverageTest, F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate) {
+  static constexpr std::array kF16 = {Encoding::kF16};
+  static constexpr std::array kFlashRules = {ex::OperandRule{.operand = 0, .encodings = kF32},
+                                             ex::OperandRule{.operand = 1, .encodings = kF16},
+                                             ex::OperandRule{.operand = 2, .encodings = kF16}};
+  static constexpr std::array kExactRules = {ex::OperandRule{.operand = 0, .encodings = kF32},
+                                             ex::OperandRule{.operand = 1, .encodings = kF32},
+                                             ex::OperandRule{.operand = 2, .encodings = kF32}};
+  ex::Capability flash{.op = ir::Primitive(Op::kAttention), .operands = kFlashRules};
+  flash.accepts = +[](const ex::CapabilityQuery& q) { return q.k == 64; };
+  const auto registry =
+      Registry({Fake("t.convert", Any(ir::Primitive(Op::kConvert))), Fake("t.flash", flash),
+                Fake("t.attention", ex::Capability{.op = ir::Primitive(Op::kAttention),
+                                                   .operands = kExactRules})});
+  const auto graph = [](std::uint64_t q_rows) {
+    constexpr std::uint64_t kDim = 64, kKv = 64, kHeads = 4;
+    ir::Builder b;
+    b.SetComponent(1);
+    b.SetOwner(0);
+    const auto q = b.Input(F32({kDim, q_rows, kHeads}));
+    const auto k = b.Input(F32({kDim, kKv, kHeads}));
+    const auto v = b.Transpose(b.Input(F32({kKv, kDim, kHeads})));
+    b.Output(b.Attention(q, k, v, {}, {}, {.scale = 0.125F}));
+    return Finish(b);
+  };
+  const auto multi = graph(64);
+  const auto planned = NumericalPlanOf(CloneOf(multi), registry, {},
+                                       {NumericalChange::kF16AttentionIntermediates});
+  ASSERT_EQ(planned.applied.size(), 1U);
+  EXPECT_EQ(planned.applied[0].pattern, "f16_attention_intermediates");
+  EXPECT_EQ(Names(planned, registry),
+            (std::vector<std::string>{"t.convert", "t.convert", "t.flash"}));
+
+  // Single-row decode (q_rows < 16) stays on exact attention (avoids per-step KV conversion).
+  const auto decode = graph(1);
+  const auto planned_dec = NumericalPlanOf(CloneOf(decode), registry, {},
+                                           {NumericalChange::kF16AttentionIntermediates});
+  EXPECT_TRUE(planned_dec.applied.empty());
+  EXPECT_EQ(Names(planned_dec, registry), (std::vector<std::string>{"t.attention"}));
+}
+
 TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts) {
   auto ordinary = Any(ir::Primitive(Op::kMatMul));
   auto sealed = ordinary;
@@ -8331,6 +8372,14 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"cancel_transpose",
        "PlannerPatternCoverageTest.CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute",
        "PlannerPatternCoverageTest.CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute"},
+      {"cancel_qkv_concat",
+       "PlannerPatternTest.CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader",
+       "PlannerPatternTest.CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader"},
+      {"f16_attention_intermediates",
+       "PlannerPatternCoverageTest.F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate",
+       "PlannerPatternCoverageTest.F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
+      {"gelu_tanh_approx", "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant",
+       "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -8345,6 +8394,11 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternTest.QsaSelectionChecksItsFixedWeightsMasksAndBias"},
       {"cancel_transpose",
        "PlannerPatternCoverageTest.CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute"},
+      {"cancel_qkv_concat",
+       "PlannerPatternTest.CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader"},
+      {"f16_attention_intermediates",
+       "PlannerPatternCoverageTest.F16AttentionIntermediatesRequiresMultiRowQualifiedFlashCandidate"},
+      {"gelu_tanh_approx", "PlannerPatternTest.GeluTanhApproxRequiresNumericalGrant"},
       {"float_mul_mat_add",
        "PlannerPatternCoverageTest.FloatProductAddPreservesExplicitArithmeticAndShape"},
       {"float_mul_mat_glu",
@@ -8655,6 +8709,87 @@ TEST(PlannerPatternCoverageTest, MulMatIdGluAndAddFuseRoutedExpertsWithOptionalB
     EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_glu", &Applied::pattern), 0);
     EXPECT_EQ(std::ranges::count(plan->applied, "mul_mat_id_add", &Applied::pattern), 0);
   }
+}
+
+TEST(PlannerPatternTest, CancelQkvConcatRewritesSpatialAttentionAndRefusesExtraReader) {
+  std::vector<ex::Implementation> impls = {
+      Fake("cont", {.op = ir::Primitive(Op::kCont)}),
+      Fake("permute", {.op = ir::Primitive(Op::kPermute)}),
+      Fake("reshape", {.op = ir::Primitive(Op::kReshape)}),
+      Fake("concat", {.op = ir::Primitive(Op::kConcat)}),
+      Fake("view", {.op = ir::Primitive(Op::kView)}),
+      Fake("attention", {.op = ir::Primitive(Op::kAttention)}),
+  };
+  auto reg = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  constexpr std::uint64_t kDim = 64, kHeads = 4, kPixels = 32, kCh = kDim * kHeads;
+
+  auto build = [&](bool bad_offset) {
+    ir::Builder b;
+    b.SetComponent(0);
+    const auto q_r = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kCh, kPixels})), "q");
+    const auto k_r = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kCh, kPixels})), "k");
+    const auto v_r = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kCh, kPixels})), "v");
+    const auto from_rows = [&](TensorId x) {
+      return b.Cont(b.Permute(b.Reshape(x, ir::ShapeOf({kCh, kPixels, 1, 1})), {2, 0, 1, 3}));
+    };
+    const auto q_sp = from_rows(q_r);
+    const auto k_sp = from_rows(k_r);
+    const auto v_sp = from_rows(v_r);
+    const auto qkv = b.Concat(b.Concat(q_sp, k_sp, 2), v_sp, 2);
+    const auto src = b.Reshape(qkv, ir::ShapeOf({kPixels, 3 * kCh}));
+    const std::array<std::uint64_t, 4> nb{4, kPixels * 4, kPixels * kDim * 4,
+                                          kPixels * 3 * kCh * 4};
+    const auto qv = b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb, 0);
+    const auto kv = b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb,
+                           bad_offset ? 0 : kPixels * kCh * 4);
+    const auto vv = b.View(src, ir::ShapeOf({kPixels, kDim, kHeads}), nb, kPixels * 2 * kCh * 4);
+    const auto q = b.Cont(b.Transpose(qv));
+    const auto k = b.Cont(b.Transpose(kv));
+    const auto v = b.Transpose(vv);
+    const auto out = b.Attention(q, k, v, TensorId{}, TensorId{},
+                                 {.scale = 0.125F, .accumulate = ir::Accumulate::kF32});
+    b.Output(out);
+    return std::move(b).Finish();
+  };
+
+  auto g_ok = build(false);
+  ASSERT_TRUE(g_ok) << g_ok.error().detail;
+  auto plan_ok = Plan(g_ok->Clone(), *reg, gb10, Policy{});
+  ASSERT_TRUE(plan_ok) << plan_ok.error().detail;
+  EXPECT_EQ(std::ranges::count(plan_ok->applied, "cancel_qkv_concat", &Applied::pattern), 1);
+
+  auto g_refuse = build(true);
+  ASSERT_TRUE(g_refuse) << g_refuse.error().detail;
+  auto plan_refuse = Plan(g_refuse->Clone(), *reg, gb10, Policy{});
+  ASSERT_TRUE(plan_refuse) << plan_refuse.error().detail;
+  EXPECT_EQ(std::ranges::count(plan_refuse->applied, "cancel_qkv_concat", &Applied::pattern), 0);
+}
+
+TEST(PlannerPatternTest, GeluTanhApproxRequiresNumericalGrant) {
+  std::vector<ex::Implementation> impls = {
+      Fake("unary", {.op = ir::Primitive(Op::kUnary)}),
+  };
+  auto reg = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+  const DeviceFacts gb10{.device_class = "sm_121", .arch = 121};
+  ir::Builder b;
+  b.SetComponent(0);
+  const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16})), "x");
+  b.Output(b.Unary(x, ir::UnaryFn::kGeluErf));
+  auto g = std::move(b).Finish();
+  ASSERT_TRUE(g) << g.error().detail;
+
+  // Without grant: stays exact kGeluErf.
+  auto plan_no = Plan(g->Clone(), *reg, gb10, Policy{});
+  ASSERT_TRUE(plan_no) << plan_no.error().detail;
+  EXPECT_EQ(std::ranges::count(plan_no->applied, "gelu_tanh_approx", &Applied::pattern), 0);
+
+  // With D-126 grant: rewrites to kGeluTanh.
+  const auto plan_yes =
+      NumericalPlanOf(std::move(*g), *reg, Policy{}, {NumericalChange::kGeluTanhApprox});
+  EXPECT_EQ(std::ranges::count(plan_yes.applied, "gelu_tanh_approx", &Applied::pattern), 1);
 }
 
 }  // namespace

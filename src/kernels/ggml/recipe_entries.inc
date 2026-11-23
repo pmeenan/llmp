@@ -203,6 +203,70 @@ LLMP_GGML_RECIPE(kDsv4F16CopyName, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  1, ([](ConstNodes n) { return CheckDsv4F16Copy(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4F16Copy(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kLayerNormAffineName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "LayerNormAffineVec4Kernel: ggml.norm + ggml.mul + ggml.add in one pass; "
+                 "paired by lowering",
+                 3, ([](ConstNodes n) { return CheckLayerNormAffine(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunLayerNormAffine(launch, n[0], n[1], n[2]);
+                 }))
+
+LLMP_GGML_RECIPE(kAddBiasGeluErfName, llmp::ir::Primitive(llmp::ir::Op::kUnary),
+                 "AddBiasGeluErfVec4Kernel: ggml.add(1D bias) + ggml.gelu_erf in one pass; "
+                 "paired by lowering",
+                 2, ([](ConstNodes n) { return CheckAddBiasGeluErf(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddBiasGeluErf(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kMulMatCublasBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "MulMatCublasBias: F16-weight cuBLASLt GEMM with fused F32 bias epilogue "
+                 "(or cublasGemmEx + float4 bias fallback); paired by lowering",
+                 2, ([](ConstNodes n) { return CheckMulMatCublasBias(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMulMatCublasBias(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kAddVec4Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "AddVec4Kernel: vectorized float4 elementwise add for packed F32 tensors; "
+                 "paired by lowering",
+                 1, ([](ConstNodes n) { return CheckAddVec4(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunAddVec4(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kBiasGeluMulMatBiasName, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "BiasGeluMulMatBias: fused bias+gelu_erf -> F16 + F16-weight cuBLASLt GEMM "
+                 "with fused F32 bias epilogue; paired by lowering",
+                 4,
+                 ([](ConstNodes n) { return CheckBiasGeluMulMatBias(n[0], n[1], n[2], n[3]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunBiasGeluMulMatBias(launch, n[0], n[1], n[2], n[3]);
+                 }))
+
+LLMP_GGML_RECIPE(kCopy3dF16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
+                 "Copy3dDim0ToF16Vec4Kernel: fused 3D dim0-contiguous F32 cont + F16 convert; "
+                 "paired by lowering",
+                 2, ([](ConstNodes n) { return CheckCopy3dF16(n[0], n[1]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunCopy3dF16(launch, n[0], n[1]);
+                 }))
+
+LLMP_GGML_RECIPE(kTransposeAddTransposeName, llmp::ir::Primitive(llmp::ir::Op::kCont),
+                 "TransposeAddTransposeKernel: fused 2D transpose + residual add + 2D transpose "
+                 "writing both residual and transposed outputs; paired by lowering",
+                 3, ([](ConstNodes n) { return CheckTransposeAddTranspose(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunTransposeAddTranspose(launch, n[0], n[1], n[2]);
+                 }))
+
+LLMP_GGML_RECIPE(kMlpGeluF16Name, llmp::ir::Primitive(llmp::ir::Op::kAdd),
+                 "MlpGeluF16: fused F16 fc1+bias+GELU (CUBLASLT_EPILOGUE_GELU_BIAS -> F16) + "
+                 "F16 fc2+bias (CUBLASLT_EPILOGUE_BIAS -> F32); paired by lowering",
+                 5,
+                 ([](ConstNodes n) { return CheckMlpGeluF16(n[0], n[1], n[2], n[3], n[4]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMlpGeluF16(launch, n[0], n[1], n[2], n[3], n[4]);
+                 }))
+
 LLMP_GGML_RECIPE(kDsv4HcNormF16Name, llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
                  "HcNormF16Kernel: native 1024-thread flat RMS reduction and F32 scale, then RN "
                  "F16 rows (or the F32 rows) for the HC mix product (experimental)",

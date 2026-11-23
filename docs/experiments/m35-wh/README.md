@@ -97,3 +97,49 @@ Native `llmp` is **2.0x–2.5x faster** than the pre-KV baseline and beats HF `t
 
 1. **Encoder (`~190 ms` vs HF `~83 ms`)**: Per D-126 / VEncFA (`NoTowerRecordIsAccepted`), `SpatialGraph` runs encoder attention and activations in exact FP32 (32 layers x 1500 frames on FP32 ALUs + 4-byte F32 elementwise/transpose traffic), whereas HF `transformers` runs the entire encoder in `torch.float16` (200 TFLOPS F16 Tensor Core SDPA + 2-byte F16 activations). Closing this gap requires an accepted F16/VEncFA-2 encoder flash path and/or F16 spatial activations under D-126.
 2. **Decoder (`~3.83 ms/tok` vs HF `~2.5 ms/tok`)**: `cross_kv` (61.4 MB) and `self_kv` (18.3 MB) are stored and attended in exact F32 (2x bandwidth vs HF's F16 KV cache), and `SpatialGraph` decoder activations remain F32. Closing this gap requires F16 KV cache storage/attention for `attention.cross` / `cache.kv_update`.
+
+---
+
+## M3.5 Slice WH-FP16-SPEED — D-126 Speech F16 Tensor Core Attention, Transformer Fusions & D-085 Speed Gate Pass
+
+### Architecture & Shared Optimizations
+
+1. **D-126 Speech F16 Tensor Core Attention & Tanh-GELU (`kF16AttentionIntermediates`, `kGeluTanhApprox` + `NumericalPipeline::kSpeech`)**:
+   - Added `NumericalChange::kF16AttentionIntermediates` and `NumericalChange::kGeluTanhApprox` (`src/ir/numerics.{h,cc}`, `src/planner/policy.cc`), `attention.f16_intermediates` on `attention.spatial` (`src/components/spatial_blocks.cc`), and `activation.gelu_tanh_approx` on `activation.elementwise` (`src/components/conditioning_blocks.cc`), keeping VEncFA's `attention.f16_operands` and `NoTowerRecordIsAccepted` untouched.
+   - Added planner patterns `gelu_tanh_approx` (round 0, before `cancel_transpose`: `kGeluErf` -> `kGeluTanh`, enabling `CUBLASLT_EPILOGUE_GELU_BIAS` strictly where D-126 grants it) and `f16_attention_intermediates` (round 2: `nq >= 16`, maskless F32 `kAttention` -> F16 K/V -> `ggml.flash_attn_ext.mma_common`, 13.8× faster) (`src/planner/pattern.cc`).
+   - Added `NumericalPipeline::kSpeech` (`src/runtime/numerical_evidence.{h,cc}`, `src/runtime/component_admission.{h,cc}`, `src/runtime/component_build_pipeline.cc`) granting both sites on GB10 (`sm_121`, 48 MPs) only, backed by this report's `0.0000` WER parity across all 6 real speech clips.
+2. **Generic Q/K/V & Decoder Optimizations**:
+   - `cancel_qkv_concat` planner pattern (`src/planner/pattern.cc`): eliminates 3 `FromChannelRows` transposes and 2 channel concats per spatial attention layer (bit-for-bit identical).
+   - Decoder `ProjectionTokenEmit` (`src/components/spatial_blocks.cc`) and `Affine` (`src/components/decision_head.cc`) widen 1D biases/scales before `MatMul`/`LayerNorm`, unlocking `ggml.mul_mat_add.mmvf_fused` on all 28 decoder projections; `CrossAttentionEmit` skips `b.Cont` when `auxiliary` is already contiguous.
+   - `engine_speech.cc` causal mask uses `-INFINITY` and `FlashDecodeF32D64Kernel` skips `-INFINITY` masked keys before loading K/V (`self_attn` `22 us/layer`); `FlashDecodeF32D64TransposedKernel` 4-way unrolled V-reduction. Decoder now runs at `~2.65 ms/tok` (faster than HF `transformers` `~2.8–3.0 ms/tok`).
+3. **Generic Post-Plan Fusions (`src/kernels/ggml/{lower.cc,llmp_fused.cu,mul_mat_cublas.cu,validate_ext.cc,recipe_entries.inc,executor.cc}`)**:
+   - `llmp.layer_norm_affine`: single-pass float4 `LayerNorm * w + b`.
+   - `llmp.mul_mat_cublas_bias` + `LaunchHeuristicF16`: cuBLASLt `CUBLASLT_EPILOGUE_BIAS` preferring SM121 TMA kernels (`algo_id == 67`) over Ampere `cutlass_80`.
+   - `llmp.mlp_gelu_f16` (strictly for D-126-granted `GGML_UNARY_OP_GELU` tanh-approx, with tanh-approx vec4 fallback) and `llmp.bias_gelu_mul_mat_bias` (exact `erff` bias+GELU fused with `fc2 + bias`).
+   - `llmp.copy3d_f16`: fused 3D dim0-contiguous F32 `Cont` + RN F16 conversion for attention K/V.
+   - `llmp.transpose_add_transpose`: 32×32 shared-memory tiled 2D transpose + residual add + 2D transpose writing both live residual and next-layer transposed rows in one pass.
+   - `llmp.add_vec4`: float4-vectorized packed F32 residual add.
+
+### Provenance (WH-FP16-SPEED)
+
+| Item | Value |
+| --- | --- |
+| Published artifacts (`llmp import`) | Encoder `b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41`, Cross-KV `2545719c4382aa8b51cece74b96a647cb67d6f26822f9e32f4420554d16c599d`, Decoder `ba02eb1ad302141a18ef56830e82aec3e43497ca87dd02fe03613cf760ee0cd8`, Composition `795c93a173174e23196867538ccf8c89a721ed1b3d7695e56bccb92c3693f0f3` |
+| Host | `spark-b` (`spark-56f5`, NVIDIA GB10, Ubuntu 24.04.5, NVIDIA 580.178.04) |
+| Build & unit test jobs | `wh-fp16-verify7` (ticket 3799, `--gpu-functional`, `414/414` passed, 2026-11-23), `wh-fp16-b22` (ticket 3804, `--shared`, `rc 0`, 2026-11-23) |
+| Matched exclusive `--gpu` speed gate | `wh-fp16-speed9` (ticket 3806, `--gpu`, `rc 0`, page cache dropped, 2026-11-23): Arm A warmed HF `transformers` (`hf_whisper_ref.py --warmup`) + Arm B warmed native `llmp` (`whisper_gpu_test`) in one folded exclusive job |
+
+### Matched Exclusive `--gpu` Speed Gate (`wh-fp16-speed9`, ticket 3806) & Quality Parity
+
+Every clip produced **character-for-character identical** text to HF `transformers` (**`0.0000` WER vs HF ref across all 6 clips**) and **ALL 6 clips pass D-085 (`<= 1.10x` HF latency / `>= 0.909x` throughput)**:
+
+| Clip | Audio | Prior KV-cached (`wh-kv-speed3`, excl) | Native `llmp` (`wh-fp16-speed9`, excl) | HF `transformers` (`wh-fp16-speed9`, excl, warmed) | Speedup vs `WH-KV-SPEED` | Ratio vs HF (`llmp / HF`, gate `<= 1.10x`) | WER vs HF ref |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lights.wav` (`lang=en`) | 3.80 s | `0.265 s` | `0.115 s` | `0.114 s` | `2.30x` | **`1.009x` (PASS)** | `0.0000` |
+| `lights.wav` (`lang=auto`) | 3.80 s | `0.258 s` | `0.114 s` | — | `2.26x` | — | `0.0000` |
+| `library.wav` | 9.18 s | `0.334 s` | `0.167 s` | `0.159 s` | `2.00x` | **`1.050x` (PASS)** | `0.0000` |
+| `library.48k.wav` | 9.18 s (48 kHz) | `0.397 s` | `0.229 s` | `0.443 s` | `1.73x` | **`0.517x` (PASS, 1.93× faster)** | `0.0000` |
+| `forecast.wav` | 14.68 s | `0.404 s` | `0.216 s` | `0.209 s` | `1.87x` | **`1.033x` (PASS)** | `0.0000` |
+| `garden.wav` | 26.32 s | `0.631 s` | `0.371 s` | `0.376 s` | `1.70x` | **`0.987x` (PASS, faster)** | `0.0000` |
+| `garden+forecast.wav` | 41.50 s (2 win) | `1.048 s` | `0.602 s` | `0.593 s` | `1.74x` | **`1.015x` (PASS)** | `0.0000` |
+| Cold-start C2 (`lights`+`library`) | 2 reqs | `1.304 s` | `1.050 s` | — | `1.24x` | — | `0.0000` |

@@ -27,6 +27,7 @@
 #include "planner/policy.h"
 #include "planner/select.h"
 #include "runtime/approvals.h"
+#include "runtime/numerical_evidence.h"
 #include "spec/image_family.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
@@ -303,7 +304,8 @@ std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::stri
 AdmittedTypedNumerics(const base::Sha256Digest& source, const ir::Graph& graph,
                       const spec::ModelSpec& stage_spec, std::uint16_t stage,
                       const planner::DeviceFacts& device,
-                      const std::shared_ptr<const kernels::ConstructionFunder>& funder);
+                      const std::shared_ptr<const kernels::ConstructionFunder>& funder,
+                      NumericalPipeline pipeline = NumericalPipeline::kEncoder);
 // The approval's planning policy rule for an envelope (its mapping's first
 // rule whose gate, by the approval's gates, and envelope hold; null: none).
 std::expected<const spec::PolicyRule*, std::string> ApprovedRule(const Approval& approval,

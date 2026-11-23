@@ -16,8 +16,9 @@ namespace llmp::runtime {
 // Accepted arithmetic evidence, separated from checkpoint approval/defaults.
 // These are bounds on optimization evidence, never request admission limits.
 // kEncoder: a typed encoder stage compiled alone (a vision or audio tower,
-// VEncFA); its records never join the image pipeline's, nor theirs it.
-enum class NumericalPipeline : std::uint8_t { kLlm, kImage, kEncoder };
+// VEncFA); its records never join the image or speech pipelines', nor theirs it.
+// kSpeech: typed stages of a speech pipeline (e.g. Whisper encoder/decoder).
+enum class NumericalPipeline : std::uint8_t { kLlm, kImage, kEncoder, kSpeech };
 
 // One component kind and the exact weight roles a record's evidence covers on
 // it (D3a-h). Empty roles: that component's activation-only sites. A
