@@ -1803,8 +1803,21 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   byte-identical beside another peer and a repeat is byte-identical. Its image rows
   attend causally (mtmd's rule for the 1536/2560-wide LLMs). Speed is not gated
   (the towers run as their single-encoder stages do).
-- **Not gated:** the w4a16 compressed-tensors exports import (E4B `8ee7d07c…`),
-  but their gate against vLLM is owed. The other archived E2B and E4B formats
+- **Quality-gated, speed open (F16e-E4B-CT, 2026-11-23):** E4B qat w4a16 compressed-tensors
+  (`google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa`, artifact `0cf9d0bd…`, symmetric 4-bit `g32`)
+  passes quality against `vLLM v0.33.0` (`0` hard mismatches, mean |dNLL| `0.04062–0.04067`, PPL
+  `+0.041%` to `+0.123%` across `n512`/`n8`/`n1`, 5,115 turn rows) and exact-weights `transformers`
+  FP32 on the same checkpoint (`0` hard mismatches, mean |dNLL| `0.00892` / `0.00157` / `0.00093`
+  vs vLLM `0.04066`, **4.5×–44× closer** to FP32 truth than BF16 vLLM), and passes 4-slot
+  contamination (`--slots 4 --context 8192`: 4/4 `order`, `same_prompt_identical=true`, 4/4
+  `max_abs_nll_diff=0.0`). Matched D-085 speed vs `vLLM v0.33.0` on `spark-b` passes 8K prefill
+  (`6,019.6` vs `5,857.7` = `1.028×`), 8K decode (`44.70` vs `47.29` = `0.945×`), and C1 (`46.06`
+  vs `50.33` = `0.915×`), and **FAILS** C2 (`71.30` vs `109.58` = `0.651×`) and C4 (`101.66` vs
+  `210.24` = `0.484×`) because `src/kernels/decode/affine_tiles.h` (`kAffineTilesData`) has no
+  `groups = 4, offset = false` (`g32` symmetric) tile entry and falls back to the scalar F32
+  decode kernel (plus K2 group-4 attention). **Not approved** in `approvals.cc`
+  ([report](experiments/m35-f16e-e4b-ct/README.md)).
+- **Not gated:** E2B w4a16 compressed-tensors and the other archived E2B and E4B formats
   normalize (`Gemma4SmallModelsTest`) but are not gated.
 - X3's re-gate imported Q4_K_M as `9ec0a562…`, BF16 as `f55c162d…` and the BF16
   safetensors as `78fff840…` (666 tensors; QAT UD-Q4_K_XL and google q4_0 were 666 already).

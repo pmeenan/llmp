@@ -1,0 +1,29 @@
+{
+ "format": "llmp-f16e-e4b-ct-prereg/1",
+ "name": "F16e-E4B-CT: google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa against vLLM and transformers BF16 truth",
+ "written": "2026-11-23, before any reference, truth, or native logit/speed run",
+ "main": "0792ba99",
+ "checkpoint": "google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa2357fb2bad8c51699a7558a4d1a965bb (compressed-tensors pack-quantized symmetric int4 group 32, actorder null; text decoder linears W4A16, vision/audio/embeddings/lm_head BF16; text-only mapping)",
+ "truth": "transformers BF16 (llmp-hf-reference:20261103) on google/gemma-4-E4B-it@ee0ef6023621cff504d758262d4e04895a5af4a2, default (governing; transformers refuses explicit sdpa on Gemma4AudioModel) and eager (truth self-variance)",
+ "reference": "vLLM v0.33.0 (llmp-vllm-reference:20261103) on the staged w4a16-ct checkpoint, --max-num-seqs 1, --enforce-eager, --kv-cache-dtype auto, raw_logprobs, at max-num-batched-tokens 2560, 3072, 4096",
+ "prompts": "Gemma 4 turn format (quality_turn_format): 5 texts (F16 short + 4 corpus docs at offsets 2048, 6144, 10240, 14336), each wrapped in <bos> + GEMMA4_TURN; 5,115 scored text rows",
+ "quality": {
+  "native_geometry": "llmp-runtime, one slot, F16 K/V, production defaults, prefill chunks 512, 8, and 1",
+  "bounds_rule": "D2f-2/G4-31 truth-spread rule (truth_spread_bounds.py, bounds written to bounds-e4b-ct-truthspread-turn-text.json before any native dump, never edited): per statistic (mean |dNLL|, hard mismatches at 0.5-nat near-tie, |PPL change|), bound = max(vLLM geometries vs truth, vLLM pairwise, eager vs sdpa truth) + (max - min over vLLM geometries vs truth). Native passes if every statistic at 512-, 8-, and 1-row chunks is within its bound. Native vs vLLM directly is also reported.",
+  "fallback_if_vllm_unsupported": "If vLLM refuses or crashes on google/gemma-4-E4B-it-qat-w4a16-ct@6cd26aaa, compare native against transformers (llmp-quant-reference:20261104) on the same checkpoint and against BF16 truth, and record the vLLM failure."
+ },
+ "contamination": {
+  "tool": "docs/experiments/m35-glm-4-7-flash/contamination.py",
+  "geometry": "llmp-runtime, 4 slots, context 16384, chunk 0 (policy default 512), F16 K/V",
+  "pass_rule": "4/4 order identical, same_prompt_identical=true, teacher_forced_solo_vs_batched 4/4 identical (max_abs_nll_diff == 0.0)"
+ },
+ "speed": {
+  "comparator": "vLLM v0.33.0 (llmp-vllm-reference:20261103) on the same checkpoint and Spark (spark-b), --max-model-len 16384, --gpu-memory-utilization 0.6, --max-num-seqs 4, --max-num-batched-tokens 8192, CUDA graphs on, no prefix cache, --kv-cache-dtype auto; native production defaults (--chunk 0), F16 K/V, context 16384",
+  "cells": "8K prefill + 128-token decode (3 repeats) and C1/C2/C4 decode after 1,024-token prompts (128 tokens, 3 repeats), folded into one --gpu job, engines alternated (native a -> vllm a -> vllm b -> native b), page cache dropped per native arm; D-085: ratio native/vllm >= 0.909 (within 1.10x of vLLM time)"
+ },
+ "decision_tree": [
+  "Greedy smoke coherent + quality passes + 4-slot contamination passes + speed passes D-085 -> quality & speed qualified",
+  "Quality fails -> diagnose row-by-row / layer-by-layer; never loosen bounds",
+  "Speed fails D-085 in any cell -> record exact numbers honestly (D-128) and diagnose bottleneck"
+ ]
+}
