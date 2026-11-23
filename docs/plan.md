@@ -2270,7 +2270,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         SDPA-vs-eager spread; [report](experiments/m35-f13-nemotron-vl/README.md)). Open: 73 GB text artifact import
         (deferred for `spark-b` disk headroom), VLM composition/serving in `llmp-runtime`, multimodal Q-gate, and speed
         gate (sharing `F11-Nemotron`'s Mamba2/MoE speed work).
-      - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
+      - [x] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
         artifact `34b5d1ed…`, mixed-precision ModelOpt `W4A16_NVFP4` + GGML-packed `Q8_0`/`IQ2_XXS`
         heterogeneous Puzzle MoE): bring-up, Q-gate vs vLLM v0.33.0 (**6/6 PASS** short+depth,
         re-verified `nb-bolt-sp-qg1`), 4-slot contamination (`greedy_ok: true` C1/C2/C4), and
@@ -2278,7 +2278,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         8K prefill `1,861.31 vs 2,003.06` (`0.929x`), 8K decode `39.49 vs 34.87` (`1.132x`),
         1K C1/C2/C4 decode `1.137x`/`1.082x`/`0.945x`, 1K C1/C2/C4 wall `1.073x`/`1.006x`/`0.911x`
         (peak `24.73 vs 107.05 GiB`) via `F11-NEMOTRON-SPEED`, `Nvfp4Split` `kDequantGemm`, and
-        `llmp.relu2`; ready for `approvals.cc` (`APPR-NB-BOLT`); its LiLiCorr head stays P2e.
+        `llmp.relu2`; approved in `approvals.cc` as `nemotron-3.5-bolt-74b-a9b-24gb` (`APPR-NB-BOLT`,
+        context 8,192, 4 slots); its LiLiCorr head stays P2e.
       - [ ] **WH Whisper-large-v3-turbo transcription** (`openai/whisper-large-v3-turbo@41f01f3f`) on
         `/v1/audio/transcriptions` (today only Gemma 4 E4B transcribes): encoder-decoder runner, WER and
         transformers parity gate; `stream` and `timestamp_granularities` served or refused with a cause.
