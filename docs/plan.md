@@ -2221,8 +2221,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         mcg pass every statistic at 512-, 8- and 1-row chunks** (2.50: 0.7877 / 3,698-3,704 / +10.47..+10.50% against
         0.789 / 3,713 / 10.8128%; mcg: 0.4126-0.4128 / 1,239-1,243 / -0.92..-0.94% against 0.414 / 1,254 / 1.098%) and are
         **approved** (`gemma-4-31b-it-exl3-2.50bpw`, `-3.00bpw-mcg`; speed 0.963-1.081x decode; 2.50 C4 request 1 parts from
-        solo at token 97, agreement not an invariant). **Open (item not ticked):** 3.5 and 6.0 bpw (not on the NAS) and the
-        NVFP4, w4a16-ct, QAT and BF16 rows of G4-NV.
+        solo at token 97, agreement not an invariant). **G4-31B-NVFP4 status (2026-11-22, main `f02ec684`,
+        [report](experiments/m35-g4-31b-nvfp4/README.md)):** `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a` imports as
+        `52782f78…` (generic dense/attn/`lm_head` `.input_scale` patterns in `src/spec/mappings/gemma4.cc`), passes
+        truth-spread Q-gate at `n512`/`n8`/`n1` (`0.287–0.384` mean |dNLL|, `135–256` hard, `+1.33..+6.76%` PPL vs
+        bounds `0.451 / 341 / 11.089%`, closer to BF16 truth than vLLM), passes 4-slot contamination (`0.0` drift), and
+        passes every D-085 speed cell vs `vLLM v0.33.0` on `spark` (`8K prefill` `0.931x`, `8K decode` `1.010x`,
+        `C1/C2/C4` `1.024x/0.979x/0.930x`; not yet in `approvals.cc`). **Open (item not ticked):** 3.5 and 6.0 bpw
+        EXL3 (not on the NAS), 26B NVFP4 speed gaps, `approvals.cc` for 31B NVFP4, and the w4a16-ct, QAT and BF16 rows
+        of G4-NV.
       - [ ] **G4-12 Gemma 4 12B family** (`google/gemma-4-12B-it`, `unsloth/gemma-4-12b-it-GGUF@fc034cff`
         Q4_K_M/Q6_K/Q8_0/BF16, QAT Q4_0 and w4a16-ct, mmproj, MTP, `gemma-4-12B-it-assistant`):
         mapping, Q-gate against llama.cpp and transformers, vision tower (shared with Gemma 4), drafters

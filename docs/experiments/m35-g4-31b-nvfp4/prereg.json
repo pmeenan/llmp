@@ -1,0 +1,25 @@
+{
+ "format": "llmp-g4-31b-nvfp4-prereg/1",
+ "name": "G4-31B-NVFP4: nvidia/Gemma-4-31B-IT-NVFP4@4135a98a against vLLM and transformers BF16 truth",
+ "written": "2026-11-22, before any reference, truth, contamination, or native logit/speed run",
+ "main": "f02ec684",
+ "checkpoint": "nvidia/Gemma-4-31B-IT-NVFP4@4135a98a9b728a548947683219633b25682223ac (ModelOpt 0.37.0 NVFP4 group 16, FP8 KV scales; dense MLP gate/up/down NVFP4 across all 60 layers, attention/lm_head/embed_tokens/vision BF16)",
+ "truth": "transformers BF16 (llmp-hf-reference:20261103) on google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475, sdpa (governing) and eager (truth self-variance)",
+ "reference": "vLLM (llmp-vllm-reference:20261103) on the archived NVFP4 checkpoint, --max-num-seqs 1, --enforce-eager, --kv-cache-dtype auto, raw_logprobs, at max-num-batched-tokens 2560, 3072, 4096 (vLLM requires >= max_tokens_per_mm_item=2496)",
+ "prompts": "Gemma 4 turn format (quality_turn_format): 5 texts (F16 short + 4 corpus docs at offsets 2048, 6144, 10240, 14336), each wrapped in <bos> + GEMMA4_TURN; 5,115 scored text rows",
+ "quality": {
+  "native_geometry": "llmp-runtime, one slot, F16 K/V, production defaults, prefill chunks 512, 8, and 1",
+  "bounds_rule": "D2f-2/G4-31/G4-NV-26B truth-spread rule (truth_spread_bounds.py, bounds written to bounds-nvfp4-truthspread-turn-text.json before any native dump, never edited): per statistic (mean |dNLL|, hard mismatches at 0.5-nat near-tie, |PPL change|), bound = max(vLLM geometries vs truth, vLLM pairwise, eager vs sdpa truth) + (max - min over vLLM geometries vs truth). Native passes if every statistic at 512-, 8-, and 1-row chunks is within its bound. Native vs vLLM directly is also reported.",
+  "contamination": "4-slot cross-request contamination check (F5 contamination.py on llmp-runtime, --slots 4 --context 4096 --chunk 4096): 4/4 identical greedy outputs across arrival orders, 4/4 identical across 4x same-prompt batch, and 0.0 solo-vs-batched teacher-forced mean/max |dNLL|.",
+  "fallback_if_vllm_unsupported": "If vLLM refuses or crashes on Gemma-4-31B-IT-NVFP4, compare native directly against transformers BF16 truth and record the vLLM failure."
+ },
+ "speed": {
+  "comparator": "vLLM on the same checkpoint and Spark, --max-model-len 16384, --gpu-memory-utilization 0.65, CUDA graphs on, no prefix cache, --kv-cache-dtype auto; native production defaults, F16 K/V, context 16384",
+  "cells": "8K prefill + 128-token decode (3 repeats) and C1/C2/C4 decode after 1,024-token prompts (128 tokens, 3 repeats), folded into one --gpu job, engines alternated (native a -> vllm a -> vllm b -> native b), page cache dropped per native arm; D-085: ratio native/vllm >= 0.909 (within 1.10x of vLLM time)"
+ },
+ "decision_tree": [
+  "Greedy smoke coherent + quality passes + 4-slot contamination exact + speed passes D-085 -> quality & speed qualified",
+  "Quality or contamination fails -> diagnose row-by-row / layer-by-layer; never loosen bounds",
+  "Speed fails D-085 in any cell -> record exact numbers and open speed gap"
+ ]
+}

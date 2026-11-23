@@ -710,13 +710,21 @@ constexpr auto kGemma4TensorAliases = Aliases(
     TensorAlias{"model.layers.{layer}.per_layer_input_gate.weight", kPerLayerGate},
     TensorAlias{"model.layers.{layer}.per_layer_projection.weight", kPerLayerOutProjection},
     TensorAlias{"model.layers.{layer}.post_per_layer_input_norm.weight", kPerLayerPostNorm});
-constexpr std::array<std::string_view, 6> kGemma4IgnoredTensors{
+constexpr std::array<std::string_view, 14> kGemma4IgnoredTensors{
     "model.layers.{layer}.mlp.experts.{expert}.gate_proj.input_scale",
     "model.layers.{layer}.mlp.experts.{expert}.up_proj.input_scale",
     "model.layers.{layer}.mlp.experts.{expert}.down_proj.input_scale",
     "model.layers.{layer}.experts.{expert}.gate_proj.input_scale",
     "model.layers.{layer}.experts.{expert}.up_proj.input_scale",
     "model.layers.{layer}.experts.{expert}.down_proj.input_scale",
+    "model.layers.{layer}.mlp.gate_proj.input_scale",
+    "model.layers.{layer}.mlp.up_proj.input_scale",
+    "model.layers.{layer}.mlp.down_proj.input_scale",
+    "model.layers.{layer}.self_attn.q_proj.input_scale",
+    "model.layers.{layer}.self_attn.k_proj.input_scale",
+    "model.layers.{layer}.self_attn.v_proj.input_scale",
+    "model.layers.{layer}.self_attn.o_proj.input_scale",
+    "lm_head.input_scale",
 };
 // A KV-shared layer's own K, V and K norm, which a converter keeps and no
 // component reads (llama.cpp's TENSOR_NOT_REQUIRED): not imported.
