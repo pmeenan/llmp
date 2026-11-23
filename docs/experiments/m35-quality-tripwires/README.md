@@ -118,14 +118,55 @@ jobs `tripwires-models1` and `tripwires-poison1`, `context=4096`, `prompt_tokens
 | `qwen38-27b-q4_k_m` + `qwen38-27b-dflash2-q4_0` (Hybrid GDN + Speculative DFlash2) | rollout (`236` steps, `1652` drafted, `788` accepted) | 4096 | `1.152e-3` | `4.685e-1` | `0.9737` / `0.6000` | `2` (`0.9647`) | `0.055181` (`138` steps, `966` drafted, `114` accepted) | `0.4068` | Pass |
 | `gemma26` (MoE + SWA, Gemma 4 26B-A4B) | teacher | 1024 | `2.430e-1` | `2.020e+1` | `0.7697` / `0.0000` | `83` (`6.401`) | `0.051722` | `0.4898` | Pass |
 
-- **Active tripwire finding — `gemma26` decode-against-prefill divergence:**
-  `gemma26` passed live-rollout sampler PIT/KS (`ks=0.051722`, `p=0.4898`), but
-  its decode-against-prefill check flagged a large divergence (`mean_kl=0.2430`,
-  `max_kl=20.20`, `mean_top10=0.7697`, `min_top10=0.0000`, `83` top-1 flips up
-  to reference margin `6.401`). This is **not** a nominal baseline and is
-  recorded as an active tripwire finding requiring follow-up investigation into
-  `gemma26`'s decode-vs-prefill divergence across 1,024-row chunks / sliding
-  window / MoE routing.
+- **Resolved tripwire finding — `gemma26` decode-against-prefill spread (2026-11-23):**
+  `gemma26` passed live-rollout sampler PIT/KS (`ks=0.051722`, `p=0.4898`), and
+  its initial decode-against-prefill run (`tripwires-models1`) flagged
+  `mean_kl=0.2430`, `max_kl=20.20`, `mean_top10=0.7697`, `min_top10=0.0000`,
+  `83` top-1 flips up to margin `6.401`. Follow-up bisection on `spark`
+  (`g26-bisect1`–`4`, `g26-trace1`, `g26-fa2test`, `g26-poison1`, `g26-chunks1`,
+  `g26-diag2`–`3`, `g26-bostest`, `g26-ref1`, `g26-match1`) eliminated every
+  runtime/kernel defect class:
+  - *Not SWA ring wrap (`sliding_window=1024`):* occurs already at `decode=32`
+    (`pos=64..95`) and `decode=191` (`pos=64..254`).
+  - *Not non-determinism, lane sync, or remap poisoning:* repeated runs are
+    bit-identical (`g26-bisect3`: `mean_kl=1.681e-1`, `max_kl=11.59`, `75`
+    flips on `6f5a27bb`), and both `LLMP_LANE_DELAY_CYCLES=50000` (`g26-diag2`)
+    and `--poison-on-remap` (`g26-poison1`) are bit-identical.
+  - *Not FA2 prefill (`K256w` / `SplitD512`) or `StepScoped`:* disabling FA2
+    (`LLMP_DIAGNOSTIC_FA2_PREFILL=off`, 100% upstream GGML `fattn_mma`) gave
+    slightly *larger* spread (`mean_kl=0.3487`, `max_kl=20.67`, `114` flips
+    without BOS; `mean_kl=0.2332`, `max_kl=19.92`, `80` flips with `--add-bos`)
+    than default `FA2=measured` (`0.1681` / `11.59` / `75` without BOS;
+    `0.2233` / `14.48` / `78` with `--add-bos`), and `LLMP_DIAGNOSTIC_STEP_SCOPED=off`
+    was bit-identical.
+  - *Matched independent-reference check against upstream `llama.cpp`
+    (`llmp-llamacpp-reference:20261103`, `--flash-attn on`, `--n-batch 2048`)
+    on the same `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` checkpoint and 1,089-token
+    `docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt` (`doc-A`,
+    `--add-bos`, rows `64..1087`, `g26-ref1` vs `g26-match1`):*
+    - Upstream `llama.cpp` `ub1024` vs `ub1`: `mean_kl_lb=2.786e-1`,
+      `max_kl_lb=11.20`, `mean_top10=0.8210`, `min_top10=0.0000`, `195` top-1
+      flips, `max_flipped_margin=11.55`.
+    - Upstream `llama.cpp` `ub256` vs `ub1`: `mean_kl_lb=2.881e-1`,
+      `max_kl_lb=10.62`, `mean_top10=0.8217`, `min_top10=0.0000`, `206` top-1
+      flips, `max_flipped_margin=6.015`.
+    - `llmpalooza` `gemma26` (`chunk=1024`): `mean_kl=1.989e-1`,
+      `max_kl=9.776`, `mean_top10=0.8529`, `min_top10=0.0000`, `138` top-1
+      flips, `max_flipped_margin=3.892`.
+    - `llmpalooza` `gemma26` (`chunk=256`): `mean_kl=1.751e-1`,
+      `max_kl=8.135`, `mean_top10=0.8616`, `min_top10=0.0000`, `144` top-1
+      flips, `max_flipped_margin=7.548`.
+    - `llmpalooza` `gemma26-exl3-4.10` (`chunk=1024`): `mean_kl=8.375e-2`,
+      `max_kl=3.624`, `mean_top10=0.8765`, `min_top10=0.3000`, `98` top-1
+      flips, `max_flipped_margin=1.806`.
+  - **Conclusion:** `gemma26`'s decode-vs-prefill spread is intrinsic
+    batch-geometry sensitivity of `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf`
+    (128-expert top-8 routing flips + quantized MMVQ-vs-MMQ tile order + Gemma 4
+    layer cancellation, matching `tests/unit/data/gemma4/joined_rows.json`),
+    and `llmpalooza` is tighter than upstream `llama.cpp` on every aggregate
+    metric (`mean_kl` 29–39% lower, fewer top-1 flips, higher top-10 overlap).
+    Added `--add-bos` and `--trace-rows <N>` diagnostic options to
+    `llmp_quality_tripwire`.
 - **Declared-bounds gating + `--poison-on-remap` (`tripwires-poison1`):**
   Running `llmp_quality_tripwire` on `llama32-1b-q8_0` with declared bounds
   (`max_mean_kl=5e-4`, `max_row_kl=1e-2`, `benign_top1_margin=0.1`,

@@ -133,6 +133,8 @@ struct Options {
   double benign_margin = 0.0;
   bool has_benign_margin = false;
   bool poison_on_remap = false;
+  bool add_bos = false;
+  std::uint32_t trace_rows = 0;
 };
 
 void PrintUsage() {
@@ -162,6 +164,8 @@ void PrintUsage() {
          "--bounds)\n"
       << "  --bounds <file.json>      declared TripwireBounds JSON to gate pass/fail\n"
       << "  --poison-on-remap         enable LLMP_POISON_ON_REMAP=1 diagnostic mode\n"
+      << "  --add-bos                 apply the tokenizer's declared BOS/EOS postprocessor\n"
+      << "  --trace-rows <N>          print first N and top-N worst KL decode rows (default: 0)\n"
       << "  --text-file <path>        optional text file for prompt/teacher tokens\n"
       << "  --json-out <path>         write machine-readable JSON report\n";
 }
@@ -384,6 +388,11 @@ std::expected<Options, std::string> ParseArgs(int argc, char** argv) {
       opts.has_benign_margin = true;
     } else if (arg == "--poison-on-remap") {
       opts.poison_on_remap = true;
+    } else if (arg == "--add-bos") {
+      opts.add_bos = true;
+    } else if (arg == "--trace-rows") {
+      auto v = need_val(i, arg);
+      if (!v || !ParseU32(*v, opts.trace_rows)) return std::unexpected("invalid --trace-rows");
     } else {
       return std::unexpected(std::format("unknown argument '{}'", arg));
     }
@@ -394,15 +403,16 @@ std::expected<Options, std::string> ParseArgs(int argc, char** argv) {
 }
 
 std::expected<std::vector<std::int32_t>, std::string> BuildCorpusTokens(
-    const rt::Llm& model, std::string_view base_text, std::size_t needed) {
+    const rt::Llm& model, std::string_view base_text, std::size_t needed, bool add_bos) {
   std::vector<llmp::tokenizer::TokenId> tokens;
   std::string text;
   std::size_t section = 1;
+  const llmp::tokenizer::EncodeOptions enc_opts{.add_bos_eos = add_bos};
   while (tokens.size() < needed) {
     text += std::format("Section {}:\n", section++);
     text.append(base_text);
     tokens.clear();
-    if (auto enc = model.tokenizer().Encode(text, {}, tokens); !enc) {
+    if (auto enc = model.tokenizer().Encode(text, enc_opts, tokens); !enc) {
       return std::unexpected(std::format("tokenizer encode failed: {}", enc.error().ToString()));
     }
     if (tokens.empty()) {
@@ -611,7 +621,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  const auto corpus = BuildCorpusTokens(*model, corpus_text, needed_tokens);
+  const auto corpus = BuildCorpusTokens(*model, corpus_text, needed_tokens, opts.add_bos);
   if (!corpus) {
     std::cerr << "error: " << corpus.error() << '\n';
     cleanup(false);
@@ -799,6 +809,30 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(decode_accepted),
         declared_bounds ? (decode_passed ? "PASS" : "FAIL") : "RECORDED");
     std::printf("derived_bounds(2x): %s\n", ex::FormatTripwireBoundsJson(derived_bounds).c_str());
+    if (opts.trace_rows > 0) {
+      const std::size_t n = std::min<std::size_t>(opts.trace_rows, row_metrics.size());
+      std::printf("trace_first_%zu:\n", n);
+      for (std::size_t k = 0; k < n; ++k) {
+        const auto& m = row_metrics[k];
+        std::printf("  k=%4zu pos=%4zu kl=%.6e top10=%.2f ref_top1=%d cand_top1=%d margin=%.4g\n",
+                    k, prompt.size() + k, m.kl_divergence, m.top10_overlap, m.ref_top1,
+                    m.cand_top1, m.ref_top1_margin);
+      }
+      std::vector<std::size_t> order(row_metrics.size());
+      for (std::size_t k = 0; k < order.size(); ++k) order[k] = k;
+      std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n), order.end(),
+                        [&](std::size_t a, std::size_t b) {
+                          return row_metrics[a].kl_divergence > row_metrics[b].kl_divergence;
+                        });
+      std::printf("trace_worst_%zu:\n", n);
+      for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t k = order[i];
+        const auto& m = row_metrics[k];
+        std::printf("  k=%4zu pos=%4zu kl=%.6e top10=%.2f ref_top1=%d cand_top1=%d margin=%.4g\n",
+                    k, prompt.size() + k, m.kl_divergence, m.top10_overlap, m.ref_top1,
+                    m.cand_top1, m.ref_top1_margin);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

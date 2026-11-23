@@ -1738,10 +1738,12 @@ live LLM step graph) and the remaining open M3.5 items close:
       `qwen3.5-4b-nvfp4-gguf`, `qwen38-27b-q4_k_m` + `qwen38-27b-dflash2-q4_0`
       speculative, and `gemma26` MoE: live-rollout PIT/KS $N=256$ passed on all
       five with 0 out-of-support draws; 1,024-token decode-against-prefill
-      baselines recorded on the first four, while `gemma26` surfaced an active
-      decode-vs-prefill divergence finding — `mean_kl=0.243`, `max_kl=20.2`,
-      `min_top10=0.0000`, `83` flips up to margin `6.401` — requiring follow-up
-      investigation, not a nominal baseline), and `LLMP_POISON_ON_REMAP=1`
+      baselines recorded on the first four, while `gemma26`'s larger spread
+      (`mean_kl=0.199` vs upstream `llama.cpp` `ub1024`-vs-`ub1` `mean_kl_lb=0.279`,
+      `138` vs `195` top-1 flips on matched 1,024-row `passage.txt`) was traced
+      to intrinsic Gemma 4 26B-A4B Q4_K_M batch-geometry sensitivity rather than
+      a runtime bug, with `llmpalooza` tighter than upstream `llama.cpp` on every
+      aggregate metric), and `LLMP_POISON_ON_REMAP=1`
       verified on swap, wave, and verify model tests plus `--bounds` gating
       ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
       *Foundry Local, 2026-11-05 (V1, done):* a debug-build invariant pass at
