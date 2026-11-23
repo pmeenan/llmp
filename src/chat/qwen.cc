@@ -295,9 +295,12 @@ constexpr std::string_view kImageSystem = "Comprehend and analyze the provided p
 constexpr std::string_view kImageSystemRole = "system\n";
 constexpr std::string_view kImageUserRole = "user\n";
 constexpr std::string_view kImageAssistantRole = "assistant\n";
-constexpr std::size_t kImageFraming = (3 * kImStart.size()) + (2 * kImEnd.size()) +
-                                      kImageSystemRole.size() + kImageUserRole.size() +
-                                      kImageAssistantRole.size() + kImageSystem.size() + 2;
+constexpr std::size_t kQwenImageFraming = (3 * kImStart.size()) + (2 * kImEnd.size()) +
+                                          kImageSystemRole.size() + kImageUserRole.size() +
+                                          kImageAssistantRole.size() + kImageSystem.size() + 2;
+constexpr std::size_t kMingImageFraming = 256;
+constexpr std::size_t kImageFraming =
+    kQwenImageFraming > kMingImageFraming ? kQwenImageFraming : kMingImageFraming;
 constexpr std::string_view kVisionStart = "<|vision_start|>";
 constexpr std::string_view kImagePad = "<|image_pad|>";
 constexpr std::string_view kVisionEnd = "<|vision_end|>";
@@ -357,12 +360,44 @@ std::expected<ImagePrompt, Error> RenderQwenImageEditPrompt(std::string_view pro
   return ImagePrompt{std::move(*rendered), 2};
 }
 
+std::expected<ImagePrompt, Error> RenderMingImagePrompt(std::string_view prompt) {
+  constexpr std::string_view kRoleOpen = "<role>";
+  constexpr std::string_view kRoleClose = "</role>";
+  constexpr std::string_view kRoleEnd = "<|role_end|>";
+  constexpr std::string_view kMingSystem =
+      "SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off";
+  constexpr std::size_t kMingFraming = kRoleOpen.size() + kMingSystem.size() + kRoleEnd.size() +
+                                       kRoleOpen.size() + 5 + kRoleClose.size() + kRoleEnd.size() +
+                                       kRoleOpen.size() + 9 + kRoleClose.size() + 16;
+  if (prompt.size() > SIZE_MAX - kMingFraming)
+    return Fail(Rule::kInvalid, "the Ming image prompt's framing bound overflows");
+  Writer w(prompt.size() + kMingFraming);
+  w.Special(kRoleOpen);
+  w.Text("SYSTEM");
+  w.Special(kRoleClose);
+  w.Text("你是一个友好的AI助手。\n\ndetailed thinking off");
+  w.Special(kRoleEnd);
+  w.Special(kRoleOpen);
+  w.Text("HUMAN");
+  w.Special(kRoleClose);
+  w.Text(prompt);
+  w.Special(kRoleEnd);
+  w.Mark(BoundaryKind::kGenerationPrompt);
+  w.Special(kRoleOpen);
+  w.Text("ASSISTANT");
+  w.Special(kRoleClose);
+  auto rendered = w.Finish();
+  if (!rendered) return std::unexpected(rendered.error());
+  return ImagePrompt{std::move(*rendered), 0};
+}
+
 ImagePromptRenderer FindImagePromptRenderer(std::string_view name) {
   struct Entry {
     std::string_view name;
     ImagePromptRenderer render;
   };
-  static constexpr std::array<Entry, 1> kRenderers{{{"qwen_image_2_1", &RenderQwenImagePrompt}}};
+  static constexpr std::array<Entry, 2> kRenderers{
+      {{"qwen_image_2_1", &RenderQwenImagePrompt}, {"ming_image_0_1", &RenderMingImagePrompt}}};
   for (const auto& e : kRenderers)
     if (e.name == name) return e.render;
   return nullptr;

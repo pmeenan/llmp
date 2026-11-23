@@ -76,6 +76,8 @@ struct RouterParams {
   ir::RouteKind kind = ir::RouteKind::kSoftmaxTopK;
   float route_scale = 1.0F;
   bool f32 = false;
+  std::uint8_t n_group = 0;
+  std::uint8_t topk_group = 0;
 };
 struct Routed {
   ir::TensorId ids{};      // I32 [used, rows]

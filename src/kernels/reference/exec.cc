@@ -1552,7 +1552,11 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
               } else {
                 std::uint64_t section = 0;
                 auto exponent = static_cast<double>(pr);
-                if (p.mode == ir::RopeMode::kInterleavedMulti) {
+                if (p.mode == ir::RopeMode::kVideoMulti) {
+                  const std::uint64_t hw = std::uint64_t{sec[1]} + sec[2];
+                  const std::uint64_t sector = pr % sect_dims;
+                  section = sector < hw ? ((sector % 2 == 0) ? 1 : 2) : 0;
+                } else if (p.mode == ir::RopeMode::kInterleavedMulti) {
                   const std::uint64_t sector = pr % sect_dims;
                   if (sector % 3 == 1 && sector < 3ULL * sec[1]) {
                     section = 1;
@@ -1951,8 +1955,42 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
         } else {
           std::vector<double> selection = probs;
           if (!bias.empty()) {
+            const bool bias_2d = bias.size() == e * t_count && t_count > 1;
+            const std::uint64_t bias_off = bias_2d ? t * e : 0;
             for (std::uint64_t i = 0; i < e; ++i) {
-              selection[i] += bias[i];
+              selection[i] += bias[bias_off + i];
+            }
+          }
+          if (p.n_group > 1 && p.topk_group > 0 && p.topk_group < p.n_group) {
+            const std::uint64_t ng = p.n_group;
+            const std::uint64_t gsz = e / ng;
+            std::vector<double> gscores(static_cast<std::size_t>(ng),
+                                        -std::numeric_limits<double>::infinity());
+            for (std::uint64_t grp = 0; grp < ng; ++grp) {
+              double m1 = -std::numeric_limits<double>::infinity();
+              double m2 = -std::numeric_limits<double>::infinity();
+              for (std::uint64_t j = 0; j < gsz; ++j) {
+                const double s = selection[(grp * gsz) + j];
+                if (s > m1) {
+                  m2 = m1;
+                  m1 = s;
+                } else if (s > m2) {
+                  m2 = s;
+                }
+              }
+              gscores[static_cast<std::size_t>(grp)] = m1 + m2;
+            }
+            const auto gorder = Order(gscores, true);
+            std::vector<bool> keep(static_cast<std::size_t>(ng), false);
+            for (std::uint64_t k = 0; k < p.topk_group; ++k) {
+              keep[gorder[static_cast<std::size_t>(k)]] = true;
+            }
+            for (std::uint64_t grp = 0; grp < ng; ++grp) {
+              if (!keep[static_cast<std::size_t>(grp)]) {
+                for (std::uint64_t j = 0; j < gsz; ++j) {
+                  selection[(grp * gsz) + j] = -std::numeric_limits<double>::infinity();
+                }
+              }
             }
           }
           const auto order = Order(selection, true);

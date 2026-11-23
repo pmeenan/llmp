@@ -110,6 +110,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::SnakeBeta(),
       &defs::StandardizeChannel(),
       &defs::TokenSpatial(),
+      &defs::UnpatchifySpatial(),
       &defs::UpsampleNearest(),
       &defs::UpsampleSequence(),
   };

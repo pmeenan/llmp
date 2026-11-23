@@ -1279,8 +1279,9 @@ std::expected<ContCopy, KernelFailure> CheckCont(const ggml_tensor* node) {
   // our bit-preserving scalar copy over the source's actual four strides.
   const bool i32 = src->type == GGML_TYPE_I32 && node->type == GGML_TYPE_I32;
   const bool f16 = src->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F16;
-  if ((!IsF32(src) || !IsF32(node)) && !f16 && !i32) {
-    return Rejected("cont copies F32/F16/I32 into the same type");
+  const bool bf16 = src->type == GGML_TYPE_BF16 && node->type == GGML_TYPE_BF16;
+  if ((!IsF32(src) || !IsF32(node)) && !f16 && !bf16 && !i32) {
+    return Rejected("cont copies F32/F16/BF16/I32 into the same type");
   }
   const std::size_t element = ggml_type_size(src->type);
   if (AnyEmpty({node, src}) || !AllSane({node, src})) {
@@ -1301,7 +1302,7 @@ std::expected<ContCopy, KernelFailure> CheckCont(const ggml_tensor* node) {
   if (ggml_is_contiguous(src) && ggml_is_contiguous(node)) {
     return ContCopy::kMemcpy;
   }
-  if (i32) return ContCopy::kScalar;
+  if (i32 || bf16) return ContCopy::kScalar;
   if (CopiesAsMemcpy2d(src, node)) {
     return ContCopy::kMemcpy2d;
   }

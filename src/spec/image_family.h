@@ -47,6 +47,8 @@ namespace llmp::spec {
 
 // The schema's component kinds.
 inline constexpr std::string_view kImageTextKind = "image.text_transformer";
+inline constexpr std::string_view kImageConnectorKind = "image.connector";
+inline constexpr std::string_view kImageMlpKind = "image.condition_mlp";
 inline constexpr std::string_view kImageFlowKind = "image.flow_transformer";
 inline constexpr std::string_view kImageScheduleKind = "image.flow_schedule";
 inline constexpr std::string_view kImageVaeKind = "image.vae_decoder";

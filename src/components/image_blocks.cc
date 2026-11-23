@@ -347,6 +347,77 @@ const SpatialOps kResidualGatedSpatial{.infer_shape = GatedSpatialShape,
                                        .max_nodes = 3,
                                        .needs_carry = true};
 
+constexpr std::array kUnpatchifyParams{
+    ParamSpec{.name = "patch_h", .type = ParamType::kInt, .required = true, .least = 1, .most = 64},
+    ParamSpec{.name = "patch_w", .type = ParamType::kInt, .required = true, .least = 1, .most = 64},
+    ParamSpec{
+        .name = "grid_h", .type = ParamType::kInt, .required = true, .least = 1, .most = 4096},
+    ParamSpec{
+        .name = "grid_w", .type = ParamType::kInt, .required = true, .least = 1, .most = 4096},
+    ParamSpec{
+        .name = "channels", .type = ParamType::kInt, .required = true, .least = 1, .most = 65536},
+};
+
+std::expected<SpatialShape, std::string> UnpatchifyShape(const Instance& in, SpatialShape input,
+                                                         std::optional<SpatialShape> aux) {
+  if (aux) return std::unexpected("unpatchify.spatial takes no side inputs");
+  const auto ph = static_cast<std::uint64_t>(in.params.Int("patch_h"));
+  const auto pw = static_cast<std::uint64_t>(in.params.Int("patch_w"));
+  const auto gh = static_cast<std::uint64_t>(in.params.Int("grid_h"));
+  const auto gw = static_cast<std::uint64_t>(in.params.Int("grid_w"));
+  const auto ch = static_cast<std::uint64_t>(in.params.Int("channels"));
+  if (input.width != 1 || input.images != 1 || input.height != gh * gw ||
+      input.channels != ph * pw * ch)
+    return std::unexpected("unpatchify.spatial input shape differs from patch grid");
+  return SpatialShape{
+      .width = 1, .height = (gh * ph) * (gw * pw), .channels = ch, .images = input.images};
+}
+
+std::expected<SpatialValue, std::string> UnpatchifyEmit(SpatialFragment& f) {
+  auto out_shape = UnpatchifyShape(f.instance, f.shape, std::nullopt);
+  if (!out_shape) return std::unexpected(out_shape.error());
+  const auto ph = static_cast<std::uint64_t>(f.instance.params.Int("patch_h"));
+  const auto pw = static_cast<std::uint64_t>(f.instance.params.Int("patch_w"));
+  const auto gh = static_cast<std::uint64_t>(f.instance.params.Int("grid_h"));
+  const auto gw = static_cast<std::uint64_t>(f.instance.params.Int("grid_w"));
+  const auto ch = static_cast<std::uint64_t>(f.instance.params.Int("channels"));
+  const ir::TensorId a = f.builder.Reshape(f.input, Shape({gw, gh, pw * ch, ph}));
+  const ir::TensorId b = f.builder.Cont(f.builder.Permute(a, {0, 2, 3, 1}));
+  const ir::TensorId c = f.builder.Reshape(b, Shape({gw, gh * ph, ch, pw}));
+  const ir::TensorId d = f.builder.Cont(f.builder.Permute(c, {1, 2, 3, 0}));
+  const ir::TensorId out = f.builder.Reshape(d, Shape({1, (gh * ph) * (gw * pw), ch, 1}));
+  return SpatialValue{.tensor = out, .shape = *out_shape};
+}
+
+std::expected<void, std::string> UnpatchifyReference(SpatialRefIO& io) {
+  const auto ph = static_cast<std::size_t>(io.instance.params.Int("patch_h"));
+  const auto pw = static_cast<std::size_t>(io.instance.params.Int("patch_w"));
+  const auto gh = static_cast<std::size_t>(io.instance.params.Int("grid_h"));
+  const auto gw = static_cast<std::size_t>(io.instance.params.Int("grid_w"));
+  const auto ch = static_cast<std::size_t>(io.instance.params.Int("channels"));
+  const std::size_t in_rows = gh * gw;
+  const std::size_t out_w = gw * pw;
+  const std::size_t out_rows = (gh * ph) * out_w;
+  if (io.input.size() != in_rows * ph * pw * ch)
+    return std::unexpected("unpatchify.spatial reference input extent differs");
+  io.output.assign(out_rows * ch, 0.0);
+  for (std::size_t ht = 0; ht < gh; ++ht)
+    for (std::size_t wt = 0; wt < gw; ++wt)
+      for (std::size_t p_y = 0; p_y < ph; ++p_y)
+        for (std::size_t p_x = 0; p_x < pw; ++p_x)
+          for (std::size_t c = 0; c < ch; ++c) {
+            const std::size_t src = (ht * gw + wt) + in_rows * (((p_y * pw + p_x) * ch) + c);
+            const std::size_t dst = ((ht * ph + p_y) * out_w + (wt * pw + p_x)) + out_rows * c;
+            io.output[dst] = io.input[src];
+          }
+  return {};
+}
+
+const SpatialOps kUnpatchifySpatial{.infer_shape = UnpatchifyShape,
+                                    .emit = UnpatchifyEmit,
+                                    .reference = UnpatchifyReference,
+                                    .max_nodes = 8};
+
 }  // namespace
 
 const ComponentDef& NormChannel() {
@@ -412,6 +483,21 @@ const ComponentDef& ResidualGated() {
       .spatial = &kResidualGatedSpatial,
       .emit = GatedEmit,
       .reference = GatedReference,
+  };
+  return def;
+}
+
+std::expected<std::vector<RoleShape>, std::string> UnpatchifyRoleShapes(const Instance&) {
+  return std::vector<RoleShape>{};
+}
+
+const ComponentDef& UnpatchifySpatial() {
+  static const ComponentDef def{
+      .kind = "unpatchify.spatial",
+      .version = 1,
+      .params = kUnpatchifyParams,
+      .shapes = UnpatchifyRoleShapes,
+      .spatial = &kUnpatchifySpatial,
   };
   return def;
 }

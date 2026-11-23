@@ -35,6 +35,14 @@ std::size_t SectionForPair(const ir::RopeParams& p, std::uint64_t pair, double& 
   exponent = static_cast<double>(pair);
   const auto& sec = p.sections;
   const std::uint64_t sect_dims = std::uint64_t{sec[0]} + sec[1] + sec[2] + sec[3];
+  if (p.mode == ir::RopeMode::kVideoMulti && sect_dims > 0) {
+    // BailingMM2 video_rope: first sec[1]+sec[2] pairs alternate h (1), w (2);
+    // remaining sec[0] pairs use t (0).
+    const std::uint64_t hw = std::uint64_t{sec[1]} + sec[2];
+    const std::uint64_t sector = pair % sect_dims;
+    if (sector < hw) return (sector % 2 == 0) ? 1 : 2;
+    return 0;
+  }
   if (p.mode == ir::RopeMode::kInterleavedMulti && sect_dims > 0) {
     // GGML's IMROPE (ggml_mrope_cache_init): the pairs' sections in turn,
     // t, h, w, each within three times its own count; past them the fourth.

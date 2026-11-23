@@ -55,6 +55,7 @@ const ComponentDef& EmbeddingProjected();
 const ComponentDef& NormAdaptive();
 const ComponentDef& NormChannel();
 const ComponentDef& ModulateScale();
+const ComponentDef& UnpatchifySpatial();
 const ComponentDef& NormRms();
 const ComponentDef& ScaleLearned();
 const ComponentDef& AttentionDense();

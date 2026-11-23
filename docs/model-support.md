@@ -286,7 +286,7 @@ new pin or source change.
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2: `approved`; EAGLE-3/LiLiCorr: `open` | DFlash2: `slower` (C1 `0.969×`) | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / embedding | `approved` (EmbeddingGemma-2 + 15 encoders) | EmbeddingGemma-2 `unresolved` (non-interleaved, HF-only); Clef-Flash vision `slower`; 14 encoders `unmeasured` | Vision towers (P3a, P3b-1b, P1c), E4B's audio tower (P4b: chat `input_audio` and `/v1/audio/transcriptions`), E4B's vision tower beside it in one model (AUDIO-3) and P5b video are served; `EmbeddingGemma-2` (`embedding_gemma2`) is **Served (M3.5, `APPR-EMB`)** on `/v1/embeddings` (`embeddinggemma-2`, `8a0a721f…`, context 2,048, 16 slots); other encoders are not implemented and refuse with `400` (`C8` open) | `EmbeddingGemma-2`: batched `/v1/embeddings` + Matryoshka Q-gated vs `transformers 5.22.1` FP32 (`0.999990–0.999998` cosine, 0 primitive fallbacks) and exclusive `--gpu` speed-gated (`B=1: 3.25x`, `B=8: 2.65x`, `B=16: 2.37x`, `B=32: 1.82x` vs HF `transformers 5.22.1`, [EMB](experiments/m35-emb/README.md)) |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef/Clef-Flash: `structural` (D-119); Clef-Omni: `open` | Clef-Flash vision `slower` (`0.625–0.769×`); Clef vision `unmeasured` | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Whisper-large-v3-turbo`, `Qwen3-TTS`) | generation / speech / MCP | Qwen3-TTS/Breeze/Kokoro/Whisper: `approved`; Ming/MiniMax/LTX: `open` | Qwen3-TTS & Whisper `slower`; Breeze & Kokoro `unresolved` | `/v1/audio/speech` serves and approves `Qwen3-TTS` 12 Hz 0.6B CustomVoice (`qwen3-tts-12hz-0.6b-customvoice`, `078430fb…`; P6a-2g/2h: quality gated, exclusive `--gpu` RTF 0.66–1.03×), `Breeze-TTS-2` (`breeze-tts-2`, `a3a1d35b…`; P6b: 0.0% WER vs upstream, exclusive `--gpu` `appr-tts-speed2`: 2.853× wall / 1.581× RTF faster, `APPR-TTS`), and `Kokoro-82M` (`kokoro-82m`, `fb4c2405…`; P6c/P6c-SPEED/P6c-TF32: exact-FP32 0.0% WER & 0.98351 log-STFT cos vs `kokoro 0.9.4`, `p6c-tf32-qval1`; exclusive `--gpu` `p6c-tf32-speed3`: `40.59 ms` vs `41.50 ms` upstream, `0.978×` / `1.023×` faster, D-085 PASS); `/v1/audio/transcriptions` serves and approves `Whisper-large-v3-turbo` (`whisper-large-v3-turbo`, `795c93a1…`; WH / WH-KV-SPEED / WH-FP16-SPEED / `APPR-WH`: 0.0000 WER vs HF across all 6 clips; exclusive `--gpu` `wh-fp16-speed9`: `0.517x–1.050x` HF latency, all 6 clips pass D-085); `/v1/videos` and `Ming-Image` generation refuse with `400` (`C8` open) | `Qwen3-TTS` 0.6B ([P6a](experiments/m35-p6a-qwen3-tts/README.md)), `Breeze-TTS-2` ([P6b](experiments/m35-p6b-breeze/README.md)), `Kokoro-82M` ([P6c](experiments/m35-p6c-kokoro/README.md)), and `Whisper-large-v3-turbo` ([WH](experiments/m35-wh/README.md)) approved in `SpeechApprovals()` |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Whisper-large-v3-turbo`, `Qwen3-TTS`) | generation / speech / MCP | Qwen3-TTS/Breeze/Kokoro/Whisper: `approved`; Ming/MiniMax/LTX: `open` | Qwen3-TTS & Whisper `slower`; Breeze & Kokoro `unresolved` | `/v1/audio/speech` serves and approves `Qwen3-TTS` 12 Hz 0.6B CustomVoice (`qwen3-tts-12hz-0.6b-customvoice`, `078430fb…`; P6a-2g/2h: quality gated, exclusive `--gpu` RTF 0.66–1.03×), `Breeze-TTS-2` (`breeze-tts-2`, `a3a1d35b…`; P6b: 0.0% WER vs upstream, exclusive `--gpu` `appr-tts-speed2`: 2.853× wall / 1.581× RTF faster, `APPR-TTS`), and `Kokoro-82M` (`kokoro-82m`, `fb4c2405…`; P6c/P6c-SPEED/P6c-TF32: exact-FP32 0.0% WER & 0.98351 log-STFT cos vs `kokoro 0.9.4`, `p6c-tf32-qval1`; exclusive `--gpu` `p6c-tf32-speed3`: `40.59 ms` vs `41.50 ms` upstream, `0.978×` / `1.023×` faster, D-085 PASS); `/v1/audio/transcriptions` serves and approves `Whisper-large-v3-turbo` (`whisper-large-v3-turbo`, `795c93a1…`; WH / WH-KV-SPEED / WH-FP16-SPEED / `APPR-WH`: 0.0000 WER vs HF across all 6 clips; exclusive `--gpu` `wh-fp16-speed9`: `0.517x–1.050x` HF latency, all 6 clips pass D-085); `/v1/images/generations` runs `Ming-Image-0.1-Design` (`be69bc1c…`, 5-component pipeline, `P7b-Ming`: 1024² `22.12 dB` RGBA PSNR / `0.965` SSIM / `0.9953` cos vs upstream PyTorch; exclusive `--gpu` `p7b-ming-speed2`: `6.21–6.24 s` vs `5.03–5.04 s` at 512² and `24.55–24.57 s` vs `19.79–19.80 s` at 1024², `1.24×` — below D-142 `>= 1.000×` parity, held out of `approvals.cc` pending numerical qualification of 28 fast-path fallbacks and `n > 1` batching); `/v1/videos` refuses with `400` (`C8` open) | `Qwen3-TTS` 0.6B ([P6a](experiments/m35-p6a-qwen3-tts/README.md)), `Breeze-TTS-2` ([P6b](experiments/m35-p6b-breeze/README.md)), `Kokoro-82M` ([P6c](experiments/m35-p6c-kokoro/README.md)), and `Whisper-large-v3-turbo` ([WH](experiments/m35-wh/README.md)) approved in `SpeechApprovals()` |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | `approved` | `slower` (C2/C4 wall `0.850/0.773×`) | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | `approved` | `slower` (`0.18–0.39×` wall; 2K/8K pf `0.75/0.62×`) | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -1372,26 +1372,18 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   the implementation registry (D-053, D-107, `engine/staged_execution.h` and
   `runtime/engine_image.h`).
 
-## Ming-Image-0.1-Design — import evidence only
+## Ming-Image-0.1-Design — Q-gated on GB10 (speed & batching open)
 
-This pinned checkpoint has bounded native component-import evidence, not a
-served image pipeline. The transformer mapping published 519 BF16 source
-weights in 35 groups (component `1d3baa79…`); the first-frame RGBA VAE mapping
-published 104 of 194 BF16 tensors in five groups (component `6c5b1603…`). The
-remaining VAE tensors are explicitly classified as encoder, quant-convolution
-or inactive time-convolution omissions. The VAE retains the original causal
-3-D kernel bytes and validates their raw axes while storing rank-four physical
-weights. Both imports use checkpoint
-`inclusionAI/Ming-Image-0.1-Design@208087ada1486931692c1896f38d4cd16ff3df82`;
-the companion implementation is separately pinned at
-`3515cd7b1e3049fc517eed7d35020251cd06519a`. There is no combined pipeline
-artifact or model-execution, numerical-quality, padding, or performance claim.
-The declarative Ming mappings use shared importer, graph compiler, and
-runtime primitives; this is bounded native component import and stored-topology
-evidence only, not a composed pipeline or serving qualification. See the
-[U8 evidence report](experiments/m35-image-pipeline-data/RESULTS.md) for
-configuration, artifact, source and validation details. Final integrated U8
-checks passed, with the coverage accounting described there.
+- **Checkpoint:** `inclusionAI/Ming-Image-0.1-Design@208087ada1486931692c1896f38d4cd16ff3df82` (companion repo `inclusionAI/Ming-Image@3515cd7b1e3049fc517eed7d35020251cd06519a`).
+- **5-component composition (`MingImagePipeline`, `be69bc1c…`):**
+  - `connector` (`qwen2`, 28-layer bidirectional): `8b525246…`
+  - `mllm` (`bailingmm_moe_v2_lite`, 20-layer / 256-expert dual-router MoE, video RoPE, hidden taps `[5, 12, 20]`): `7a11abd2…`
+  - `mlp` (`MingConditionMlp`): `31d086ea…`
+  - `transformer` (6B 30-layer + 2-refiner DiT, 3-axis RoPE `32/48/48`): `f55f7122…`
+  - `vae` (`AutoencoderKLQwenImage`, 4-channel RGBA): `6d177d7b…`
+- **Verified (spark GB10, 2026-11-23, against upstream PyTorch/diffusers in `llmp-hf-reference:20261103`, [P7b-Ming report](experiments/m35-p7b-ming/README.md)):**
+  - Exact noise-injected quality (`p7b-ming-qgate15`, 12 steps, CFG 1.0, `"A small red cube on a white table"`): native `1024×1024` `20.87 dB` RGB / `22.12 dB` RGBA PSNR, `0.96510` SSIM, `0.995272` cosine, alpha `[253, 255]` vs `[253, 255]`; `512×512` `13.96 dB` RGB / `15.21 dB` RGBA PSNR, `0.88929` SSIM, `0.976282` cosine; `/v1/images/generations` (`NodeBackend::GenerateImages`) passes and unsupported edits/dimensions return HTTP `400`.
+  - Exclusive `--gpu` speed (`p7b-ming-speed2`): `6.213–6.240 s` vs `5.029–5.037 s` at `512×512` (`1.237×`) and `24.551–24.567 s` vs `19.794–19.803 s` at `1024×1024` (`1.240×`), `46.82 GiB` resident. Held out of `approvals.cc` pending numerical qualification of the 28 fast-path fallbacks (`max_missing_numerical_qualifications: 38`) and multi-request batching (`n > 1`).
 
 ## Qwen3.8-27B MTP drafter (Q4_0)
 
@@ -2859,10 +2851,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     `/sdapi/v1/txt2img`, and chat `message.images` (while `/v1/images/edits` and `/sdapi/v1/img2img`
     are parsed at the HTTP layer and explicitly refused by
     `NodeBackend::GenerateImages` until edit diffusion execution is wired under `C8`);
-    `Ming-Image-0.1-Design` has import-only transformer and first-frame RGBA VAE mappings
-    ([import evidence](#ming-image-01-design--import-evidence-only)); no composed pipeline,
-    runner or real-weight reference image comparison exists
-    ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
+    `Ming-Image-0.1-Design` (`be69bc1c…`, 5-component pipeline, [P7b-Ming](experiments/m35-p7b-ming/README.md))
+    runs end-to-end on `/v1/images/generations` and is quality-verified on GB10 against upstream PyTorch
+    (`1024²`: `22.12 dB` RGBA PSNR, `0.965` SSIM, `0.9953` cosine), while exclusive `--gpu` speed (`1.24×`
+    upstream due to 28 unqualified fast-path fallbacks) and `n > 1` batching remain open
+    ([Ming section](#ming-image-01-design--q-gated-on-gb10-speed--batching-open),
+    [diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
   - `MiniMax-H3` & `LTX-2.5` (`not implemented; C8 open`):
     no video component, mapping or runner exists (slice 0g removed the one-block LTX-2.5 VAE graph

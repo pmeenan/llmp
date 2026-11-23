@@ -380,7 +380,7 @@ std::expected<std::vector<std::uint32_t>, std::string> BindImageComponent(
         r.actual_format && r.part == t.part && r.part == format::PartRole::kData &&
         (r.actual_format->layout == format::Layout::kDense ||
          r.actual_format->layout == format::Layout::kGgmlBlocks) &&
-        r.actual_format->stacked == 1 && format::Validate(*r.actual_format).has_value();
+        r.actual_format->stacked >= 1 && format::Validate(*r.actual_format).has_value();
     if (r.actual_format) {
       if (!actual_supported) {
         return Refused(std::format("{}: source format or shape is not admitted", t.name));
@@ -411,16 +411,15 @@ std::expected<std::vector<std::uint32_t>, std::string> BindImageComponent(
         "(D-118: re-import its source pipeline with `llmp import`)",
         artifact.id(), artifact.format_version()));
   }
-  if (!artifact.expert_arrays().empty() || !artifact.folds().empty() ||
-      !artifact.relayouts().empty()) {
-    return Refused("an image component cannot have expert arrays, folds, or relayouts");
+  if (!artifact.folds().empty() || !artifact.relayouts().empty()) {
+    return Refused("an image component cannot have folds or relayouts");
   }
   std::vector<ImageResource> resources;
-  resources.reserve(artifact.resources().size());
+  resources.reserve(artifact.resources().size() + artifact.expert_arrays().size());
   for (const artifact::Resource& r : artifact.resources()) {
     const bool is_plain = r.format && r.part == format::PartRole::kData &&
                           r.format->layout == format::Layout::kDense &&
-                          r.format->params == format::EncodingParams{} && r.format->stacked == 1;
+                          r.format->params == format::EncodingParams{} && r.format->stacked >= 1;
     std::string_view dtype;
     if (r.format) {
       if (r.format->encoding == format::Encoding::kBF16) {
@@ -448,6 +447,38 @@ std::expected<std::vector<std::uint32_t>, std::string> BindImageComponent(
                          .shape = std::move(shape),
                          .actual_format = r.format,
                          .part = r.part});
+  }
+  for (const artifact::ExpertArray& a : artifact.expert_arrays()) {
+    std::optional<format::TensorFormat> full;
+    std::string_view dtype;
+    std::vector<std::uint64_t> shape;
+    if (a.format && a.format->shape.rank > 0 && a.format->shape.rank <= 2 && a.count > 0) {
+      full = *a.format;
+      full->shape.rank = 3;
+      full->shape.ne[2] = a.count;
+      if (format::Validate(*full)) {
+        if (full->encoding == format::Encoding::kBF16) {
+          dtype = "BF16";
+        } else if (full->encoding == format::Encoding::kF16) {
+          dtype = "F16";
+        } else if (full->encoding == format::Encoding::kF32) {
+          dtype = "F32";
+        }
+        shape.reserve(3);
+        for (std::size_t d = 0; d < 3; ++d) shape.push_back(full->shape.ne[2 - d]);
+      } else {
+        full.reset();
+      }
+    }
+    const bool is_plain = full && a.part == format::PartRole::kData &&
+                          full->layout == format::Layout::kDense &&
+                          full->params == format::EncodingParams{} && full->stacked >= 1;
+    resources.push_back({.roles = {a.name},
+                         .family = is_plain ? "plain" : "other",
+                         .dtype = dtype,
+                         .shape = std::move(shape),
+                         .actual_format = full,
+                         .part = a.part});
   }
   return BindImageComponent(tensors, want, artifact.model().architecture, resources);
 }
@@ -540,6 +571,77 @@ std::vector<std::uint16_t> ImageTimestepSinusoid(const ImageDenoiserProfile& p, 
     }
   }
   return out;
+}
+
+std::expected<ImageSchedule, std::string> MingSchedulerSigmas(const ImageSchedulerProfile& p,
+                                                              std::uint32_t steps,
+                                                              std::uint32_t image_tokens) {
+  if (!steps || !image_tokens || !std::isfinite(p.base_shift) || p.base_shift <= 0.0 ||
+      !p.train_timesteps || std::uint64_t{steps} + 1 > std::vector<float>().max_size())
+    return Refused("Ming scheduler geometry or parameters are not representable");
+  ImageSchedule s;
+  // FlowMatchEulerDiscreteScheduler with use_dynamic_shifting=False and static
+  // shift (e.g. shift = 6.0 from scheduler/scheduler_config.json):
+  //   t = np.linspace(1.0, 0.0, steps)
+  //   sigmas = shift * t / (1 + (shift - 1) * t)
+  //   timesteps = sigmas * num_train_timesteps
+  //   sigmas = concat(sigmas, [0.0])
+  const double shift = p.base_shift;
+  s.mu = shift;
+  if (steps == 1) {
+    s.sigmas = {1.0f, 0.0f};
+    s.timesteps = {static_cast<float>(p.train_timesteps)};
+    return s;
+  }
+  s.sigmas.resize(static_cast<std::size_t>(steps) + 1);
+  s.timesteps.resize(steps);
+  for (std::uint32_t i = 0; i < steps; ++i) {
+    const double lin =
+        i + 1 == steps ? 0.0 : (1.0 - (static_cast<double>(i) / static_cast<double>(steps - 1)));
+    const double shifted = (shift * lin) / (1.0 + ((shift - 1.0) * lin));
+    s.sigmas[i] = static_cast<float>(shifted);
+    s.timesteps[i] = static_cast<float>(shifted * p.train_timesteps);
+  }
+  s.sigmas[steps] = 0.0f;
+  return s;
+}
+
+std::vector<float> MingTimestepSinusoid(const ImageDenoiserProfile& p, float sigma) {
+  const std::uint32_t dim = p.timestep_dim;
+  const std::uint32_t half = dim / 2;
+  const float t = (1.0f - sigma) * p.timestep_scale;
+  std::vector<float> out(dim, 0.0f);
+  const double log_period = std::log(p.timestep_period);
+  for (std::uint32_t i = 0; i < half; ++i) {
+    const float freq = static_cast<float>(std::exp(-log_period * static_cast<double>(i) / half));
+    const float arg = t * freq;
+    out[i] = FromBf16(ToBf16(std::cos(arg)));
+    out[half + i] = FromBf16(ToBf16(std::sin(arg)));
+  }
+  return out;
+}
+
+std::vector<std::array<std::int32_t, 4>> MingMllmPositions(std::uint32_t text_rows,
+                                                           std::uint32_t query_tokens) {
+  // BailingMM2 get_t_scale_rope_index (scale_factor = 2.0, grid = (1, 1, query_tokens)):
+  //   0..text_rows (inclusive, including image_start_token): t = h = w = idx
+  //   text_rows + 1 + k (k = 0..query_tokens-1):
+  //     t = text_rows + 1, h = text_rows + 1, w = (text_rows + 1) + k - (query_tokens / 2 - 1)
+  //   text_rows + 1 + query_tokens (image_end_token): t = h = w = text_rows + 2
+  const std::uint32_t total = text_rows + query_tokens + 2;
+  std::vector<std::array<std::int32_t, 4>> pos(total);
+  for (std::uint32_t i = 0; i <= text_rows; ++i) {
+    const auto v = static_cast<std::int32_t>(i);
+    pos[i] = {v, v, v, 0};
+  }
+  const auto st = static_cast<std::int32_t>(text_rows + 1);
+  const auto center = static_cast<std::int32_t>((query_tokens / 2) - 1);
+  for (std::uint32_t k = 0; k < query_tokens; ++k) {
+    pos[text_rows + 1 + k] = {st, st, st + static_cast<std::int32_t>(k) - center, 0};
+  }
+  const auto end_v = static_cast<std::int32_t>(text_rows + 2);
+  pos[text_rows + 1 + query_tokens] = {end_v, end_v, end_v, 0};
+  return pos;
 }
 
 RotaryTables ImageTextRotary(const ImageTextProfile& p, std::uint32_t rows) {

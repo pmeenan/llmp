@@ -21,9 +21,11 @@
 #include "artifact_writer.h"
 #include "base/json.h"
 #include "base/sha256.h"
+#include "chat/chat.h"
 #include "engine/program_lifecycle.h"
 #include "expected_error.h"
 #include "kernels/common/recording_launch.h"
+#include "model/image_pipeline.h"
 #include "plan_report.h"
 #include "providers/fake/fake_device_execution.h"
 
@@ -1417,5 +1419,36 @@ TEST(EngineImageInputs, SupportsEditsDefaultsFalseBeforeSetup) {
         return std::unexpected("stop before setup");
       });
   EXPECT_FALSE(image.supports_edits());
+}
+
+TEST(EngineImageInputs, MingScheduleAndPositionsAndRenderer) {
+  llmp::model::ImageSchedulerProfile sp{.train_timesteps = 1000,
+                                        .base_image_seq_len = 256,
+                                        .max_image_seq_len = 4096,
+                                        .base_shift = 6.0,
+                                        .max_shift = 6.0,
+                                        .shift_terminal = 0.0};
+  auto sched = llmp::model::MingSchedulerSigmas(sp, 12, 1024);
+  ASSERT_TRUE(sched.has_value()) << sched.error();
+  ASSERT_EQ(sched->sigmas.size(), 13U);
+  EXPECT_FLOAT_EQ(sched->sigmas[0], 1.0f);
+  EXPECT_NEAR(sched->sigmas[1], 60.0f / 61.0f, 1e-6f);
+  EXPECT_FLOAT_EQ(sched->sigmas[10], 0.375f);
+  EXPECT_FLOAT_EQ(sched->sigmas[11], 0.0f);
+  EXPECT_FLOAT_EQ(sched->sigmas[12], 0.0f);
+
+  const auto pos = llmp::model::MingMllmPositions(34, 256);
+  ASSERT_EQ(pos.size(), 292U);
+  EXPECT_EQ(pos[0], (std::array<std::int32_t, 4>{0, 0, 0, 0}));
+  EXPECT_EQ(pos[34], (std::array<std::int32_t, 4>{34, 34, 34, 0}));
+  EXPECT_EQ(pos[35], (std::array<std::int32_t, 4>{35, 35, 35 - 127, 0}));
+  EXPECT_EQ(pos[291], (std::array<std::int32_t, 4>{36, 36, 36, 0}));
+
+  auto* renderer = llmp::chat::FindImagePromptRenderer("ming_image_0_1");
+  ASSERT_NE(renderer, nullptr);
+  auto rendered = renderer("A small red cube on a white table");
+  ASSERT_TRUE(rendered.has_value());
+  EXPECT_EQ(rendered->drop_span, 0U);
+  EXPECT_NE(rendered->rendered.text.find("detailed thinking off<|role_end|>"), std::string::npos);
 }
 }  // namespace

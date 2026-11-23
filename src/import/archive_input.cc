@@ -18,6 +18,7 @@
 
 #include "base/json.h"
 #include "chat/pycase.h"
+#include "import/readers/diffusers.h"
 #include "platform/sockets.h"
 
 namespace llmp::import {
@@ -219,6 +220,8 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
     return *weights.begin();
   }
   std::optional<std::string> selected;
+  std::set<std::string> union_members;
+  std::size_t complete_variants = 0;
   for (const auto& variant : archive.variants) {
     std::set<std::string> members;
     bool intersects = false;
@@ -235,12 +238,21 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
       members.insert(name);
     }
     if (!intersects) continue;
-    if (members != weights || selected)
+    if (members == weights && !selected) {
+      selected = variant.id;
+    } else if (std::ranges::includes(weights, members)) {
+      union_members.insert(members.begin(), members.end());
+      ++complete_variants;
+    } else {
       return Bad("import source does not identify exactly one complete archive variant");
-    selected = variant.id;
+    }
   }
-  if (!selected) return Bad("import source belongs to no archive variant");
-  return std::move(*selected);
+  if (selected && complete_variants == 0) return std::move(*selected);
+  if (!selected && complete_variants > 1 && union_members == weights)
+    return std::string("pipeline");
+  if (selected || complete_variants > 0)
+    return Bad("import source does not identify exactly one complete archive variant");
+  return Bad("import source belongs to no archive variant");
 }
 // The safetensors indexes among `files` (index documents are bounded as the
 // reader bounds them) with the shards their weight_maps name.
@@ -341,6 +353,7 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
     }
     if (pth_count == 1) return path;
   }
+  if (ClaimsMingPackage(path)) return path;
   if (candidates.size() != 1)
     return Bad("selected archive directory has zero or multiple variants");
   std::vector<std::string_view> weights;

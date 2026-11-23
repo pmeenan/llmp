@@ -1639,8 +1639,17 @@ live LLM step graph) and the remaining open M3.5 items close:
         tower and text encoder run once per wave; edit `n=3` 56.07–59.58 dB vs solo; 20-step Edit
         speedup 1.14× at 256² `n=2`, 1.10× at 256² `n=4`, 1.05× at 512² `n=2`, 1.10× at 512² `n=4`
         on `spark-b`), per-mode `ImageWavePolicy` (`is_edit`), and full 64-bit unsigned seed
-        round-tripping above `INT64_MAX`. `Ming-Image-0.1-Design` remains open (checkpoint archived;
-        needs BailingMM2 MoE + Qwen2 connector + 5-component composition + reference oracle).
+        round-tripping above `INT64_MAX`.
+      - *P7b-Ming (2026-11-23, [report](experiments/m35-p7b-ming/README.md)):* `Ming-Image-0.1-Design`
+        5-component declarative mapping (`connector`, `mllm` BailingMM2 256-expert dual-router MoE +
+        video RoPE, `mlp`, 6B DiT, 4-channel RGBA VAE), native importer (`be69bc1c…`), and 8-stage
+        `/v1/images/generations` runner (`ComponentMingImageGeometry` + `unpatchify.spatial`).
+        Real-weight GB10 quality verified vs upstream PyTorch (`1024²`: `22.12 dB` RGBA PSNR /
+        `0.965` SSIM / `0.9953` cos; `512²`: `15.21 dB` RGBA PSNR / `0.889` SSIM / `0.9763` cos;
+        HTTP `400` refusals for edits and invalid sizes). Exclusive `--gpu` speed (`p7b-ming-speed2`):
+        `6.21–6.24 s` vs `5.03–5.04 s` (`512²`, `1.237×`) and `24.55–24.57 s` vs `19.79–19.80 s`
+        (`1024²`, `1.240×`); D-142 (`>= 1.000×`) speed qualification (28 fast-path fallbacks) and `n > 1` batching
+        remain open.
       - *IMGB (2026-11-21, [report](experiments/m35-image-batching/README.md); not landed):*
         concurrent image requests and one request's `n` images denoise as one wave (images
         axis of the denoiser, port views, padded prompts, halving on room); every batched

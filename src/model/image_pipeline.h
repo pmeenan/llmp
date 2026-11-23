@@ -76,6 +76,7 @@ struct ImageDenoiserProfile {
   float timestep_divisor = 0.0f;
   float timestep_scale = 0.0f;
   double timestep_period = 0.0;
+  std::uint32_t patch_size = 1;
 };
 
 // The VAE's decoder.
@@ -93,6 +94,7 @@ struct ImageVaeProfile {
   std::uint32_t spatial_factor = 0;
   std::vector<float> latents_mean{};  // z_dim each
   std::vector<float> latents_std{};
+  float scaling_factor = 1.0f;
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -107,11 +109,30 @@ struct ImageSchedulerProfile {
   double shift_terminal = 0.0;
 };
 
+struct ImageConnectorProfile {
+  std::uint32_t layers = 0;
+  std::uint32_t width = 0;
+  std::uint32_t heads = 0;
+  std::uint32_t kv_heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t ffn = 0;
+  float rms_eps = 0.0f;
+  float rope_theta = 0.0f;
+};
+
+struct ImageMlpProfile {
+  std::uint32_t query_tokens = 0;
+  std::uint32_t diffusion_c_input_dim = 0;
+  std::uint32_t diffusion_inner_dim = 0;
+};
+
 struct ImageProfile {
   ImageTextProfile text;
   ImageDenoiserProfile denoiser;
   ImageVaeProfile vae;
   ImageSchedulerProfile scheduler;
+  ImageConnectorProfile connector{};
+  ImageMlpProfile mlp{};
 };
 
 // The checkpoint's tensor names, by structural role: its mapping's data
@@ -365,6 +386,23 @@ std::expected<ImageSchedule, std::string> ImageSchedulerSigmas(const ImageSchedu
 // two modulation rows [t, 0]: row-major BF16 bits [2, timestep_dim], cos
 // then sin, as QwenImage21TemporalTimesteps computes them in F32.
 std::vector<std::uint16_t> ImageTimestepSinusoid(const ImageDenoiserProfile& p, float t);
+
+// Ming-Image FlowMatchEulerDiscreteScheduler sigmas (steps + 1, terminal 0)
+// and timesteps (steps) with dynamic shifting (sigma_min = 0, no terminal
+// stretch): u_t = (1 - sigma) * t_scale.
+std::expected<ImageSchedule, std::string> MingSchedulerSigmas(const ImageSchedulerProfile& p,
+                                                              std::uint32_t steps,
+                                                              std::uint32_t image_tokens);
+
+// Ming-Image TimestepEmbedder sinusoid: F32 [timestep_dim], cos then sin,
+// evaluated at t = (1 - sigma) * timestep_scale, then rounded to BF16 and
+// returned as F32 values (matching TimestepEmbedder.forward's weight_dtype cast).
+std::vector<float> MingTimestepSinusoid(const ImageDenoiserProfile& p, float sigma);
+
+// Ming-Image BailingMM2 3D M-RoPE positions [L_total, 4] (t, h, w, 0) for
+// L_text prompt tokens + [image_start, Q query tokens, image_end].
+std::vector<std::array<std::int32_t, 4>> MingMllmPositions(std::uint32_t text_rows,
+                                                           std::uint32_t query_tokens);
 
 // The text encoder's rotary tables for positions 0..rows-1 (all three
 // M-RoPE sections equal for text): BF16 bits [rows, head_dim] of cos and of

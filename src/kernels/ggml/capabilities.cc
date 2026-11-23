@@ -831,6 +831,37 @@ bool AcceptsRopeExt(const ex::CapabilityQuery& q) {
          (r->sections[0] || r->sections[1] || r->sections[2]);
 }
 
+bool AcceptsVideoRope(const ex::CapabilityQuery& q) {
+  const auto r = ParamsOf<ir::RopeParams>(q);
+  const ex::OperandFormat* x = Operand(q, 0);
+  const ex::OperandFormat* positions = Operand(q, 1);
+  const ex::OperandFormat* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !r || Has(q, 2) || r->table || r->inverse ||
+      r->mode != ir::RopeMode::kVideoMulti || r->rotated_dims != UINT32_MAX || r->offset != 0 ||
+      !std::isfinite(r->base) || !(r->base > 0.0F) || !std::isfinite(r->scale) ||
+      !(r->scale > 0.0F) || !x || !positions || x->encoding != Encoding::kF32 ||
+      x->layout != Layout::kDense || positions->encoding != Encoding::kI32 ||
+      positions->layout != Layout::kDense || x->ne[0] == 0 || x->ne[0] % 2 || x->ne[3] != 1 ||
+      r->dims == 0 || r->dims % 2 || r->dims > x->ne[0] || positions->ne[0] != x->ne[2] * 4 ||
+      positions->ne[1] != 1 || positions->ne[2] != 1 || positions->ne[3] != 1 ||
+      (out &&
+       (out->encoding != Encoding::kF32 || out->layout != Layout::kDense || out->ne != x->ne))) {
+    return false;
+  }
+  if (r->sections[3] != 0 ||
+      !(r->sections[1] == r->sections[2] || r->sections[1] == r->sections[2] + 1)) {
+    return false;
+  }
+  std::uint64_t total = x->ne[0];
+  if (x->ne[1] == 0 || x->ne[2] == 0 || __builtin_mul_overflow(total, x->ne[1], &total) ||
+      __builtin_mul_overflow(total, x->ne[2], &total) ||
+      total > static_cast<std::uint64_t>(INT32_MAX) - 255U) {
+    return false;
+  }
+  const std::uint64_t sections = std::uint64_t{r->sections[0]} + r->sections[1] + r->sections[2];
+  return sections * 2 == r->dims;
+}
+
 // CheckGemmaNormRope's (gemma_norm.cc): a full even-width NEOX rotation, its parameters finite and
 // positive, with F32 frequency factors or none (upstream's fused launcher reads the rotation's;
 // Gemma 4's global layers).
@@ -2348,7 +2379,7 @@ bool AcceptsCont(const ex::CapabilityQuery& q) {
   const auto* output = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !input || !output || input->encoding != output->encoding ||
       (input->encoding != Encoding::kF32 && input->encoding != Encoding::kF16 &&
-       input->encoding != Encoding::kI32) ||
+       input->encoding != Encoding::kBF16 && input->encoding != Encoding::kI32) ||
       input->layout != Layout::kDense || output->layout != Layout::kDense)
     return false;
   // CheckCont's upstream 64-thread scalar grid bound. Strides/addresses are
@@ -4285,11 +4316,12 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
   };
   const auto rows = logits->ne[1];
   if (p->kind == ir::RouteKind::kSigmoidTopK) {
-    if (p->scale <= 0.0F || rows < 1 || rows > 65535 || Has(q, 2) || Has(q, 3)) return false;
+    if (p->scale <= 0.0F || rows < 1 || rows > 65535 || p->n_group > 32 || Has(q, 2) || Has(q, 3))
+      return false;
     if (Has(q, 1)) {
       const auto* bias = Operand(q, 1);
       if (!bias || bias->encoding != Encoding::kF32 || bias->layout != Layout::kDense ||
-          !packed(*bias, p->experts, 1U))
+          (!packed(*bias, p->experts, 1U) && !packed(*bias, p->experts, rows)))
         return false;
     }
     return packed(*logits, p->experts, rows) && packed(*out_ids, p->used, rows) &&
@@ -5667,6 +5699,8 @@ const std::array kEntries = {
     Entry{"ggml.rope.ext", Cap(P(Op::kRope), kRope, &AcceptsRopeExt, true),
           "; selectable for the build's SASS architectures over positions; proportional pairs "
           "use the owned primitive and a separate cache store"},
+    Entry{kVideoRopeName, Cap(P(Op::kRope), kRope, &AcceptsVideoRope, true),
+          "; BailingMM2 video_rope multi-section partial NeoX rotation"},
     Entry{"ggml.set_rows", Cap(P(Op::kCacheStore), kF16Store, &AcceptsAny, true, {}, 1), kBuilt},
     Entry{"ggml.set_rows.ext", Cap(P(Op::kCacheStore), kFloatStore, &AcceptsAny, true), kBuilt},
     Entry{kSetRowsGroupedName,
@@ -5748,7 +5782,8 @@ const std::array kEntries = {
           "; F32 unscaled expert slots in ascending order, no contraction or scratch"},
     Entry{kBlockMixName, Cap(F(FusedKind::kBlockMix), kBlockMixRules, &AcceptsBlockMix, true),
           "; packed F32 entries [W, 1..16, 1..65535] and queries [W, 1..4]"},
-    Entry{kWriteSlotsName, Cap(F(FusedKind::kWriteSlots), kWriteSlotsRules, &AcceptsWriteSlots, true),
+    Entry{kWriteSlotsName,
+          Cap(F(FusedKind::kWriteSlots), kWriteSlotsRules, &AcceptsWriteSlots, true),
           "; packed F32 streams [W, 1..64, R] with 1..7 slot replacements in one pass"},
     Entry{kDualRmsNormConcatName,
           Cap(F(FusedKind::kDualRmsNormConcat), kDualRmsNormConcatRules, &AcceptsDualRmsNormConcat,
@@ -5937,11 +5972,12 @@ const std::array kEntries = {
                                 kMxfp8GemmSteps),
                             ex::kFp8Mma | ex::kBlockScaledMma),
           "; selectable on sm_121 past 16 columns, K of whole 128-value rows"},
-    Entry{kMxfp8ExpertsName,
-          NativeBlockScaled(Cap(P(Op::kMatMulId), kMxfp8Experts, &AcceptsMxfp8Experts, false, {}, 4,
-                                {}, 0, kMxfp8ExpertsSteps),
-                            ex::kFp8Mma | ex::kBlockScaledMma),
-          "; selectable on sm_121 past 16 tokens for MXFP8 expert arrays, K % 128 == 0, N % 4 == 0"},
+    Entry{
+        kMxfp8ExpertsName,
+        NativeBlockScaled(Cap(P(Op::kMatMulId), kMxfp8Experts, &AcceptsMxfp8Experts, false, {}, 4,
+                              {}, 0, kMxfp8ExpertsSteps),
+                          ex::kFp8Mma | ex::kBlockScaledMma),
+        "; selectable on sm_121 past 16 tokens for MXFP8 expert arrays, K % 128 == 0, N % 4 == 0"},
     Entry{kNvfp4GemmName,
           NativeBlockScaled(
               Cap(P(Op::kMatMul), kNvfp4Gemm, &AcceptsNvfp4Gemm, false, {}, 4, {.k_multiple = 64}),

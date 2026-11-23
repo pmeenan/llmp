@@ -374,7 +374,7 @@ std::expected<void, VerifyError> CheckRope(const Ctx& c, const RopeParams& p, st
   LLMP_TRY(Bool(c, at + 1));
   LLMP_TRY(Bool(c, at + 2));
   LLMP_TRY(Bool(c, at + 3));
-  if (static_cast<std::uint8_t>(p.mode) > static_cast<std::uint8_t>(RopeMode::kInterleavedMulti)) {
+  if (static_cast<std::uint8_t>(p.mode) > static_cast<std::uint8_t>(RopeMode::kVideoMulti)) {
     return Fail(GraphError::kParams, c, "an unknown rotation mode");
   }
   if (p.dims == 0 || p.dims % 2 != 0) {
@@ -393,7 +393,7 @@ std::expected<void, VerifyError> CheckRope(const Ctx& c, const RopeParams& p, st
     return Fail(GraphError::kParams, c, "the vision rotation's two sections are its first two");
   }
   const bool multi = p.mode == RopeMode::kMulti || p.mode == RopeMode::kInterleavedMulti ||
-                     p.mode == RopeMode::kVision;
+                     p.mode == RopeMode::kVideoMulti || p.mode == RopeMode::kVision;
   std::uint64_t sections = 0;
   for (const std::uint32_t s : p.sections) {
     sections += s;
@@ -458,7 +458,7 @@ Out RopeOf(const Ctx& c, const RopeParams& p, std::size_t x_at, std::size_t pos_
   } else {
     LLMP_TRY(IndexSrc(c, pos_at));
     const bool four = p.mode == RopeMode::kMulti || p.mode == RopeMode::kInterleavedMulti ||
-                      p.mode == RopeMode::kVision;
+                      p.mode == RopeMode::kVideoMulti || p.mode == RopeMode::kVision;
     LLMP_TRY(Want(pos.shape().ne == S(four ? 4 * t : t).ne, c,
                   std::format("positions are [{}], not {}", four ? 4 * t : t, Text(pos.shape()))));
   }
@@ -1290,13 +1290,23 @@ Out InferRoute(const Ctx& c) {
   LLMP_TRY(IndexSrc(c, 3));
   const auto p = c.params<RouteParams>();
   LLMP_TRY(Bool(c, 1));
-  LLMP_TRY(Zero(c, 2, 2));
   const TensorDesc& logits = *c.src(0);
   if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(RouteKind::kHash) ||
       p.used == 0 || p.used > p.experts || !Finite(p.scale) || p.scale <= 0.0f) {
     return Fail(GraphError::kParams, c,
                 "a known kind, 1 <= used <= experts, a finite scale above zero (an unset "
                 "scale is 1)");
+  }
+  if (p.n_group > 1) {
+    if (p.kind != RouteKind::kSigmoidTopK || p.experts % p.n_group != 0 ||
+        (p.experts / p.n_group) < 2 || p.topk_group == 0 || p.topk_group > p.n_group ||
+        p.used > static_cast<std::uint32_t>(p.topk_group) * (p.experts / p.n_group)) {
+      return Fail(GraphError::kParams, c,
+                  "group-limited top-k requires kSigmoidTopK, experts divisible by n_group with "
+                  "group_size >= 2, 1 <= topk_group <= n_group, and used within selected groups");
+    }
+  } else if (p.topk_group != 0) {
+    return Fail(GraphError::kParams, c, "topk_group requires n_group > 1");
   }
   LLMP_TRY(Want(logits.ne(0) == p.experts && logits.ne(2) == 1 && logits.ne(3) == 1, c,
                 std::format("logits {} for {} experts", Text(logits.shape()), p.experts)));
@@ -1312,7 +1322,10 @@ Out InferRoute(const Ctx& c) {
                 "the kind's sources: a bias, or a table (and the tokens it is read by)");
   }
   if (bias != nullptr) {
-    LLMP_TRY(Want(bias->shape().ne == S(p.experts).ne, c, "a bias per expert"));
+    const bool bias_1d = bias->shape().ne == S(p.experts).ne;
+    const bool bias_2d =
+        p.kind == RouteKind::kSigmoidTopK && bias->shape().ne == S(p.experts, logits.ne(1)).ne;
+    LLMP_TRY(Want(bias_1d || bias_2d, c, "a bias per expert (or per expert and row)"));
   }
   if (hash && tokens != nullptr) {
     LLMP_TRY(Want(table->ne(0) == p.used && table->ne(2) == 1 && table->ne(3) == 1 &&
@@ -1692,7 +1705,8 @@ static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, arithmeti
               offsetof(MoeExpertsParams, scale_input) == 16 &&
               offsetof(MoeExpertsParams, ungated_relu2) == 17 &&
               offsetof(MoeExpertsParams, reserved) == 18);
-static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, reserved) == 2);
+static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, n_group) == 2 &&
+              offsetof(RouteParams, topk_group) == 3);
 static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_any) == 18 &&
               offsetof(AttnParams, reserved) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
               offsetof(BlockSparseAttnParams, attn) == 0);

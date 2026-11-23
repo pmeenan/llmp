@@ -216,7 +216,8 @@ class RecipeEnv final : public Env {
 // remain errors only when the ordinary evaluator actually selects them.
 std::expected<std::uint64_t, std::string> SubstitutedBytes(std::string_view pattern,
                                                            const Indices& indices,
-                                                           bool bound_only = false) {
+                                                           bool bound_only = false,
+                                                           bool allow_expert = false) {
   std::uint64_t bytes = 0;
   for (std::size_t at = 0; at < pattern.size();) {
     if (pattern[at] != '{') {
@@ -231,7 +232,14 @@ std::expected<std::uint64_t, std::string> SubstitutedBytes(std::string_view patt
         return Fail("recipe template byte bound overflows");
       return bytes;
     }
-    const auto key = spec::ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    const std::string_view token = pattern.substr(at + 1, end - at - 1);
+    if (allow_expert && token == "expert") {
+      if (!AddBound(static_cast<std::uint64_t>(end - at + 1), bytes))
+        return Fail("recipe template byte bound overflows");
+      at = end + 1;
+      continue;
+    }
+    const auto key = spec::ParseTemplateKey(token);
     const auto index = key ? indices.Find(key->index) : std::nullopt;
     if (!index && !bound_only) return Fail("recipe template names an unbound index");
     if (!AddBound(
@@ -243,8 +251,8 @@ std::expected<std::uint64_t, std::string> SubstitutedBytes(std::string_view patt
   return bytes;
 }
 
-std::expected<std::string, std::string> Substitute(std::string_view pattern,
-                                                   const Indices& indices) {
+std::expected<std::string, std::string> Substitute(std::string_view pattern, const Indices& indices,
+                                                   bool allow_expert = false) {
   std::string out;
   out.reserve(pattern.size());
   for (std::size_t at = 0; at < pattern.size();) {
@@ -254,7 +262,13 @@ std::expected<std::string, std::string> Substitute(std::string_view pattern,
     }
     const auto end = pattern.find('}', at + 1);
     if (end == std::string_view::npos) return Fail("recipe template has an unclosed substitution");
-    const auto key = spec::ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    const std::string_view token = pattern.substr(at + 1, end - at - 1);
+    if (allow_expert && token == "expert") {
+      out += "{expert}";
+      at = end + 1;
+      continue;
+    }
+    const auto key = spec::ParseTemplateKey(token);
     const auto index = key ? indices.Find(key->index) : std::nullopt;
     if (!index) return Fail("recipe template names an unbound index");
     out += std::to_string(*index + key->offset);
@@ -264,7 +278,8 @@ std::expected<std::string, std::string> Substitute(std::string_view pattern,
 }
 
 std::expected<void, std::string> CheckTemplate(std::string_view pattern,
-                                               std::span<const std::string_view> indices) {
+                                               std::span<const std::string_view> indices,
+                                               bool allow_expert = false) {
   for (std::size_t at = 0; at < pattern.size();) {
     if (pattern[at] != '{') {
       if (pattern[at] == '}') return Fail("recipe template has an unmatched brace");
@@ -273,7 +288,12 @@ std::expected<void, std::string> CheckTemplate(std::string_view pattern,
     }
     const auto end = pattern.find('}', at + 1);
     if (end == std::string_view::npos) return Fail("recipe template has an unclosed substitution");
-    const auto key = spec::ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    const std::string_view token = pattern.substr(at + 1, end - at - 1);
+    if (allow_expert && token == "expert") {
+      at = end + 1;
+      continue;
+    }
+    const auto key = spec::ParseTemplateKey(token);
     if (!key || !std::ranges::contains(indices, key->index))
       return Fail("recipe template uses an index outside its lexical repeat");
     at = end + 1;
@@ -395,6 +415,12 @@ class Walker {
         repeat->body_yield.empty() || repeat->yield.empty())
       return Fail("recipe repeat instruction is incomplete");
     if (auto ok = policy_.Expression(repeat->count, true); !ok) return ok;
+    const auto* lit_start = std::get_if<std::int64_t>(&repeat->start.literal);
+    const bool has_start =
+        repeat->start.kind != ExprKind::kLiteral || lit_start == nullptr || *lit_start != 0;
+    if (has_start) {
+      if (auto ok = policy_.Expression(repeat->start, true); !ok) return ok;
+    }
     if (auto ok = policy_.Template(repeat->yield, lexical_); !ok) return ok;
     auto carried = policy_.Reference(repeat->input, lexical_);
     if (!carried) return std::unexpected(carried.error());
@@ -411,16 +437,23 @@ class Walker {
       if (!also_carried) return std::unexpected(also_carried.error());
     }
     std::int64_t count = 1;
+    std::int64_t start = 0;
     if constexpr (Policy::kEvaluates) {
       auto counted =
           EvaluateInt(repeat->count, env_, "recipe repeat count exceeds the graph component bound",
                       0, static_cast<std::int64_t>(kMaxComponents), policy_.options());
       if (!counted) return std::unexpected(counted.error());
       count = *counted;
+      if (has_start) {
+        auto started = EvaluateInt(repeat->start, env_, "recipe repeat start index is invalid", 0,
+                                   static_cast<std::int64_t>(kMaxComponents), policy_.options());
+        if (!started) return std::unexpected(started.error());
+        start = *started;
+      }
     }
     lexical_.push_back(repeat->index);
     for (std::int64_t i = 0; i < count; ++i) {
-      const auto previous = Bind(repeat->index, static_cast<std::uint64_t>(i));
+      const auto previous = Bind(repeat->index, static_cast<std::uint64_t>(start + i));
       const auto scope = policy_.Scope();
       Status body = policy_.Define(repeat->input_name, *carried, lexical_);
       if (body && also) body = policy_.Define(repeat->also_name, *also_carried, lexical_);
@@ -587,8 +620,9 @@ struct CheckPolicy {
     for (const auto& weight : node.weights) {
       if (weight.role.empty() || weight.tensor.empty())
         return Fail("recipe weight binding is incomplete");
-      for (const auto pattern : {weight.role, weight.tensor, weight.stage})
-        if (auto ok = CheckTemplate(pattern, lexical); !ok) return ok;
+      if (auto ok = CheckTemplate(weight.role, lexical); !ok) return ok;
+      if (auto ok = CheckTemplate(weight.tensor, lexical, weight.experts); !ok) return ok;
+      if (auto ok = CheckTemplate(weight.stage, lexical); !ok) return ok;
     }
     if (node.params.size() > kMaxParams)
       return Fail("recipe node exceeds the component parameter bound");
@@ -685,7 +719,7 @@ std::expected<NodeCost, std::string> CostOf(const RecipeNode& node, const Env& e
   }
   for (const auto& weight : node.weights) {
     auto role = SubstitutedBytes(weight.role, indices);
-    auto tensor = SubstitutedBytes(weight.tensor, indices);
+    auto tensor = SubstitutedBytes(weight.tensor, indices, false, weight.experts);
     auto stage = SubstitutedBytes(weight.stage, indices);
     if (!role) return std::unexpected(role.error());
     if (!tensor) return std::unexpected(tensor.error());
@@ -1004,7 +1038,7 @@ struct ExpandPolicy {
     component.weights.reserve(node.weights.size());
     for (const auto& weight : node.weights) {
       auto role = Substitute(weight.role, indices);
-      auto tensor = Substitute(weight.tensor, indices);
+      auto tensor = Substitute(weight.tensor, indices, weight.experts);
       auto stage_name = Substitute(weight.stage, indices);
       if (!role) return std::unexpected(role.error());
       if (!tensor) return std::unexpected(tensor.error());

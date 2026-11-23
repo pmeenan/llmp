@@ -139,6 +139,7 @@ constinit std::array kTagInstanceNormAffine = std::to_array("llmp.instance_norm_
 constinit std::array kTagSnakeAlpha = std::to_array("llmp.snake_alpha");
 constinit std::array kTagWeightNorm = std::to_array("llmp.weight_norm");
 constinit std::array kTagDsv4Route = std::to_array("llmp.moe.sigmoid_route");
+constinit std::array kTagVideoRope = std::to_array("llmp.rope.video_multi");
 constinit std::array kTagDsv4Combine = std::to_array("llmp.moe.ordered_combine");
 constinit std::array kTagDsv4WeightedReduce = std::to_array("llmp.moe.weighted_reduce");
 constinit std::array kTagDsv4QHead = std::to_array("llmp.mqa.qhead");
@@ -368,6 +369,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagMmvqMoe.data(), LlmpOp::kMmvqMoe},
       {kTagVecQ.data(), LlmpOp::kVecQ},
       {kTagDsv4Route.data(), LlmpOp::kDsv4Route},
+      {kTagVideoRope.data(), LlmpOp::kVideoRope},
       {kTagDsv4Combine.data(), LlmpOp::kDsv4Combine},
       {kTagDsv4HcMix.data(), LlmpOp::kDsv4HcMix},
       {kTagDsv4HcPre.data(), LlmpOp::kDsv4HcPre},
@@ -4593,14 +4595,26 @@ ggml_tensor* RouteBiasedTopK(ggml_context* context, ggml_tensor* logits, ggml_te
 }
 
 ggml_tensor* RouteSigmoidTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
-                              std::int64_t used, bool norm, float scale) {
+                              std::int64_t used, bool norm, float scale, std::int64_t n_group,
+                              std::int64_t topk_group) {
   auto* node = bias != nullptr ? Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1},
                                         {logits, bias}, kTagDsv4Route.data())
                                : Custom(context, GGML_TYPE_I32, {2 * used, logits->ne[1], 1, 1},
                                         {logits}, kTagDsv4Route.data());
-  WithInts(node, {used, norm ? 1 : 0, 0, 0, 3});
+  const std::int64_t mode_packed = 3 | ((n_group & 0xFF) << 8) | ((topk_group & 0xFF) << 16);
+  WithInts(node, {used, norm ? 1 : 0, 0, 0, mode_packed});
   WithFloat(node, 2, 0x1p-14F);
   return WithFloat(node, 3, scale);
+}
+
+ggml_tensor* VideoRope(ggml_context* context, ggml_tensor* x, ggml_tensor* positions,
+                       std::int64_t dims, std::int64_t sec0, std::int64_t sec1, std::int64_t sec2,
+                       float base, float scale) {
+  auto* node = Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]},
+                      {x, positions}, kTagVideoRope.data());
+  WithInts(node, {dims, sec0, sec1, sec2});
+  WithFloat(node, 4, base);
+  return WithFloat(node, 5, scale);
 }
 
 ggml_tensor* Dsv4Combine(ggml_context* context, ggml_tensor* down, ggml_tensor* route,
@@ -5135,8 +5149,11 @@ std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {
       !Shaped(node, 2 * used, tokens, 1) || !Packed(node)) {
     return Rejected("F32 logits [1..1024, tokens] into I32 [2 · used, tokens], at most 32 used");
   }
-  const auto mode = LlmpOpInt(node, 4);
-  if (mode != 0 && mode != 1 && mode != 2 && mode != 3)
+  const auto mode_raw = LlmpOpInt(node, 4);
+  const auto mode = mode_raw & 0xFF;
+  const auto n_group = (mode_raw >> 8) & 0xFF;
+  const auto topk_group = (mode_raw >> 16) & 0xFF;
+  if ((mode != 3 && mode_raw != mode) || (mode != 0 && mode != 1 && mode != 2 && mode != 3))
     return Rejected("an unknown route addressing mode");
   if (mode == 3) {
     const auto* bias = node->src[1];
@@ -5144,10 +5161,16 @@ std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {
         (LlmpOpInt(node, 1) != 0 && LlmpOpInt(node, 1) != 1) || LlmpOpFloat(node, 2) != 0x1p-14F ||
         !std::isfinite(LlmpOpFloat(node, 3)) || LlmpOpFloat(node, 3) <= 0.0F)
       return Rejected("packed sigmoid routing with positive finite scale");
-    if (bias != nullptr &&
-        (!Vector(bias, experts) || !Bound(bias) || !Packed(bias) || !Aligned(bias, 4) ||
-         !Disjoint(node, bias, false) || !AllCurrent({node, bias}) || !AllSane({bias})))
-      return Rejected("sigmoid route bias must be packed F32 [experts]");
+    if (n_group > 1 && (n_group > 32 || experts % n_group != 0 || experts / n_group < 2 ||
+                        topk_group < 1 || topk_group > n_group))
+      return Rejected("sigmoid route group-limited parameters out of range");
+    if (bias != nullptr) {
+      const bool bias_ok =
+          Vector(bias, experts) || (IsF32(bias) && Shaped(bias, experts, tokens, 1));
+      if (!bias_ok || !Bound(bias) || !Packed(bias) || !Aligned(bias, 4) ||
+          !Disjoint(node, bias, false) || !AllCurrent({node, bias}) || !AllSane({bias}))
+        return Rejected("sigmoid route bias must be packed F32 [experts] or [experts, tokens]");
+    }
     for (std::size_t i = 2; i < GGML_MAX_SRC; ++i)
       if (node->src[i] != nullptr) return Rejected("unexpected sigmoid route operand");
   } else if (mode == 2) {
@@ -5204,6 +5227,44 @@ std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {
       !AllSane({logits, node})) {
     return Rejected("current operands disjoint from the output");
   }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckVideoRope(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kVideoRope || !Bound(node)) {
+    return Rejected("not a bound llmp.rope.video_multi node");
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* pos = node->src[1];
+  if (x == nullptr || pos == nullptr || !IsF32(x) || !IsF32(node) || pos->type != GGML_TYPE_I32 ||
+      !Bound(x) || !Bound(pos) || !Packed(x) || !Packed(pos) || !Packed(node) ||
+      !Shaped(node, x->ne[0], x->ne[1], x->ne[2]) || x->ne[3] != 1 || node->ne[3] != 1 ||
+      pos->ne[0] != 4 * x->ne[2] || pos->ne[1] != 1 || pos->ne[2] != 1 || pos->ne[3] != 1 ||
+      !Aligned(x, 4) || !Aligned(pos, 4) || !Aligned(node, 4) || !Disjoint(node, x, false) ||
+      !Disjoint(node, pos, false) || !AllCurrent({node, x, pos}) || !AllSane({node, x, pos})) {
+    return Rejected("packed F32 [head_dim, heads, rows] and I32 [4*rows] positions");
+  }
+  std::uint64_t total_elems = 0;
+  if (x->ne[0] <= 0 || x->ne[1] <= 0 || x->ne[2] <= 0 ||
+      __builtin_mul_overflow(static_cast<std::uint64_t>(x->ne[0]),
+                             static_cast<std::uint64_t>(x->ne[1]), &total_elems) ||
+      __builtin_mul_overflow(total_elems, static_cast<std::uint64_t>(x->ne[2]), &total_elems) ||
+      total_elems > static_cast<std::uint64_t>(INT32_MAX) - 255U) {
+    return Rejected("video_rope element count exceeds 32-bit kernel launch bound");
+  }
+  const std::int64_t dims = LlmpOpInt(node, 0);
+  const std::int64_t sec0 = LlmpOpInt(node, 1);
+  const std::int64_t sec1 = LlmpOpInt(node, 2);
+  const std::int64_t sec2 = LlmpOpInt(node, 3);
+  const float base = LlmpOpFloat(node, 4);
+  const float scale = LlmpOpFloat(node, 5);
+  if (dims <= 0 || dims % 2 != 0 || dims > x->ne[0] || sec0 < 0 || sec1 < 0 || sec2 < 0 ||
+      !(sec1 == sec2 || sec1 == sec2 + 1) || (sec0 + sec1 + sec2) * 2 != dims ||
+      !std::isfinite(base) || !(base > 0.0F) || !std::isfinite(scale) || !(scale > 0.0F)) {
+    return Rejected("video_rope dims, sections, base or scale out of range");
+  }
+  for (std::size_t i = 2; i < GGML_MAX_SRC; ++i)
+    if (node->src[i] != nullptr) return Rejected("unexpected video_rope operand");
   return {};
 }
 

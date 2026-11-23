@@ -418,11 +418,14 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
   // _class_name when it has none.
   const auto model_type = root.find("model_type");
   const auto name = model_type ? model_type : root.find("_class_name");
-  if (!name || !ArchitectureName(*name)) {
+  if (name && ArchitectureName(*name)) {
+    c.architecture = std::string(name->string());
+  } else if (root.find("diffusion_c_input_dim") && root.find("use_vlm_directvlm_condition")) {
+    c.architecture = "MingConditionMlp";
+  } else {
     return Fail(Rule::kConfig,
                 "config.json has no model_type (or _class_name) string of 1 to 200 bytes");
   }
-  c.architecture = std::string(name->string());
   if (hf_text) {
     auto hf =
         ParseConfigDocument(*hf_text, "an hf_quant_config.json larger than its cap",

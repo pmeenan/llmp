@@ -354,7 +354,9 @@ std::uint64_t SelectedRoutePlane(const ir::Graph& graph, const ir::Node& node) {
       !packed(node.out[1], Encoding::kF32, p.used, rows))
     return 0;
   if (sigmoid) {
-    if (node.nsrc == 2 && !packed(node.src[1], Encoding::kF32, p.experts, 1U)) return 0;
+    if (node.nsrc == 2 && !packed(node.src[1], Encoding::kF32, p.experts, 1U) &&
+        !packed(node.src[1], Encoding::kF32, p.experts, rows))
+      return 0;
   } else if (!packed(node.src[biased ? 1 : 2], biased ? Encoding::kF32 : Encoding::kI32,
                      biased ? p.experts : p.used, biased ? 1U : rows)) {
     return 0;
@@ -2126,6 +2128,14 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     }
     case Op::kRope: {
       const auto p = n.Params<ir::RopeParams>();
+      if (!p.table && p.mode == ir::RopeMode::kVideoMulti) {
+        if (p.inverse || p.rotated_dims != UINT32_MAX || p.offset != 0 || s[2] != nullptr)
+          return Refused("video_rope requires forward complete rotation without offset or freqs");
+        return VideoRope(c_, s[0], s[1], static_cast<std::int64_t>(p.dims),
+                         static_cast<std::int64_t>(p.sections[0]),
+                         static_cast<std::int64_t>(p.sections[1]),
+                         static_cast<std::int64_t>(p.sections[2]), p.base, p.scale);
+      }
       if (!p.table &&
           (p.mode == ir::RopeMode::kInterleavedMulti || p.mode == ir::RopeMode::kVision)) {
         if (p.inverse || p.rotated_dims != UINT32_MAX)
@@ -2440,7 +2450,8 @@ std::expected<void, KernelFailure> Lowering::MakeRoute(NodeId id, const ir::Node
     if (p.kind == ir::RouteKind::kSigmoidTopK) {
       auto* bias = n.nsrc == 2 && n.src[1].valid() ? made_.at(n.src[1].v) : nullptr;
       if (n.nsrc == 2 && !bias) return Refused("sigmoid route bias was not made");
-      route = RouteSigmoidTopK(c_, logits, bias, p.used, p.normalize, p.scale);
+      route =
+          RouteSigmoidTopK(c_, logits, bias, p.used, p.normalize, p.scale, p.n_group, p.topk_group);
     } else {
       const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
       auto* selected_op = made_.at(n.src[biased ? 1 : 2].v);
@@ -7748,6 +7759,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kDsv4Route:
             valid = CheckDsv4Route(node);
             break;
+          case LlmpOp::kVideoRope:
+            valid = CheckVideoRope(node);
+            break;
           case LlmpOp::kDsv4Combine:
             valid = CheckDsv4Combine(node);
             break;
@@ -8023,6 +8037,11 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         const auto selected = planned_implementation(graph, n);
         return selected == kMulMatIdAddQFused || selected == "llmp.vecq.experts_add";
       }
+      if (n.key == ir::Fused(FusedKind::kMoeCombine) ||
+          n.key == ir::Fused(FusedKind::kMoeExperts)) {
+        const auto selected = planned_implementation(graph, n);
+        return &graph != &g_ && !selected.empty();
+      }
       if (n.key == ir::Fused(FusedKind::kPreparedProducts)) {
         // Only a real planned selection may introduce this closed product
         // pair. The selected source still validates its physical operands in
@@ -8072,6 +8091,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kConcat:
         case Op::kL2Norm:
         case Op::kMatMul:
+        case Op::kRoute:
+        case Op::kExpertSort:
+        case Op::kMatMulId:
+        case Op::kExpertReduce:
         case Op::kGetRows:
         case Op::kSoftMax:
         case Op::kAttention:

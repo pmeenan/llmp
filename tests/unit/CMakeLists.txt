@@ -509,6 +509,10 @@ if(LLMP_CUDA)
   target_link_libraries(image_serving_gpu_test PRIVATE llmp_runtime_serving llmp_test_v1_frozen)
   llmp_gpu_gtest(image_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  add_executable(ming_image_gpu_test ming_image_gpu_test.cc)
+  target_link_libraries(ming_image_gpu_test PRIVATE llmp_runtime_serving)
+  llmp_gpu_gtest(ming_image_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 2 and Gemma 3 on the shared engine through the server: heads,
   # state, spill, restart, the near-8K context and the swap transactions.
   add_executable(gemma_engine_serving_gpu_test gemma_engine_serving_gpu_test.cc)

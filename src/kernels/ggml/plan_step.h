@@ -329,6 +329,7 @@ inline constexpr std::string_view kMmvqPreparedName = "llmp.mmvq.prepared";
 inline constexpr std::string_view kMmvqMoeName = "llmp.mmvq.moe";
 inline constexpr std::string_view kVecQName = "llmp.vecq";
 inline constexpr std::string_view kDsv4RouteName = "llmp.moe.sigmoid_route";
+inline constexpr std::string_view kVideoRopeName = "llmp.rope.video_multi";
 inline constexpr std::string_view kDsv4CombineName = "llmp.moe.ordered_combine";
 inline constexpr std::string_view kDsv4HcMixName = "llmp.hc.sinkhorn_mix";
 inline constexpr std::string_view kDsv4HcPreName = "llmp.hc.weighted_pre";

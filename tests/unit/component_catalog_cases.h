@@ -1043,6 +1043,23 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
               },
           },
   });
+  recipes.push_back({
+      .kind = "unpatchify.spatial",
+      .version = 1,
+      .cases =
+          {
+              CatalogSpatialCase{
+                  .label = "2x2",
+                  .ref = MakeRef("unpatchify.spatial", 1,
+                                 {P("channels", I(2)), P("grid_h", I(2)), P("grid_w", I(2)),
+                                  P("patch_h", I(2)), P("patch_w", I(2))}),
+                  .owner = SpatialOwner{0, {1, 4, 8, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
+          },
+  });
 
   // The decision head's components (decision_head.cc): rows [w, n], their
   // per-request ports (indices, masks and pooling) from the case.

@@ -354,10 +354,44 @@ std::expected<ComponentPlan, Error> PlanComponent(
   // Every tensor is one the stage reads or one its mapping leaves out by
   // name: another (an extra norm or bias of a variant) would run with
   // different math than the checkpoint's, as the LLM route refuses.
+  constexpr std::string_view kExpertsStem = ".experts.";
+  const auto is_stacked_expert = [&](std::size_t idx, const model::ImageTensor& need) {
+    return idx < recipe_inventory.size() && recipe_inventory[idx].experts &&
+           !source_names.contains(need.name) && need.name.contains(kExpertsStem);
+  };
+  const auto expert_source_name = [&](const std::string& canonical_name, std::uint64_t e) {
+    const auto at = canonical_name.find(kExpertsStem);
+    std::string expanded = canonical_name;
+    expanded.insert(at + kExpertsStem.size(), std::to_string(e) + ".");
+    return expanded;
+  };
+  std::vector<std::string> expanded_expert_names;
+  std::size_t total_expanded = 0;
+  for (std::size_t idx = 0; idx < expected_tensors.size(); ++idx) {
+    const auto& need = expected_tensors[idx];
+    if (is_stacked_expert(idx, need)) {
+      if (need.shape.size() != 3 || need.shape[0] == 0)
+        return Bad("a stacked expert image tensor must be rank 3 with positive expert count");
+      if (need.shape[0] > std::numeric_limits<std::size_t>::max() ||
+          __builtin_add_overflow(total_expanded, static_cast<std::size_t>(need.shape[0]),
+                                 &total_expanded))
+        return Bad("stacked expert image tensor name count overflows");
+    }
+  }
+  expanded_expert_names.reserve(total_expanded);
   std::map<std::string_view, format::PartRole, std::less<>> read;
-  for (const auto& need : expected_tensors)
-    if (!read.emplace(need.name, need.part).second)
+  for (std::size_t idx = 0; idx < expected_tensors.size(); ++idx) {
+    const auto& need = expected_tensors[idx];
+    if (is_stacked_expert(idx, need)) {
+      for (std::uint64_t e = 0; e < need.shape[0]; ++e) {
+        expanded_expert_names.push_back(expert_source_name(need.name, e));
+        if (!read.emplace(expanded_expert_names.back(), need.part).second)
+          return Bad("an image stage binds one physical source tensor more than once");
+      }
+    } else if (!read.emplace(need.name, need.part).second) {
       return Bad("an image stage binds one physical source tensor more than once");
+    }
+  }
   for (std::size_t i = 0; i < comp.tensors.size(); ++i) {
     const std::string_view name = comp.tensors[i].name;
     const bool consumed = read.contains(name);
@@ -397,7 +431,57 @@ std::expected<ComponentPlan, Error> PlanComponent(
         }
       }
   std::vector<std::pair<std::string_view, std::size_t>> squeezed;
-  for (const auto& need : expected_tensors) {
+  for (std::size_t idx = 0; idx < expected_tensors.size(); ++idx) {
+    const auto& need = expected_tensors[idx];
+    if (is_stacked_expert(idx, need)) {
+      if (need.shape.size() != 3 || need.shape[0] == 0)
+        return Bad("a stacked expert image tensor must be rank 3 with positive expert count");
+      const std::uint64_t experts = need.shape[0];
+      CopyRoute route;
+      route.stacked.reserve(static_cast<std::size_t>(experts));
+      format::TensorFormat stacked_format{};
+      std::uint64_t per_expert_bytes = 0;
+      for (std::uint64_t e = 0; e < experts; ++e) {
+        const std::string expanded = expert_source_name(need.name, e);
+        const auto source = source_names.find(expanded);
+        const Tensor* found = source == source_names.end() ? nullptr : source->second;
+        if (!found) return Bad("a component lacks an expert tensor its mapping names");
+        const auto& shape = found->format.shape;
+        if (shape.rank != 2 || shape.ne[0] != need.shape[2] || shape.ne[1] != need.shape[1])
+          return Bad("a component expert tensor's shape is not its family's");
+        const auto parts = format::PartsOf(found->format);
+        if (!parts || parts->size() != 1 || found->part != format::PartRole::kData ||
+            found->format.params != format::EncodingParams{} || found->format.stacked != 1 ||
+            found->extent.bytes != (*parts)[0].bytes)
+          return Bad("a component expert tensor has an inconsistent source format");
+        if (e == 0) {
+          stacked_format = found->format;
+          stacked_format.shape.rank = 3;
+          stacked_format.shape.ne[2] = experts;
+          per_expert_bytes = found->extent.bytes;
+        } else if (found->format.encoding != stacked_format.encoding ||
+                   found->format.layout != stacked_format.layout ||
+                   found->extent.bytes != per_expert_bytes) {
+          return Bad("stacked expert tensors disagree in format or size");
+        }
+        const auto si = static_cast<std::uint32_t>(found - comp.tensors.data());
+        route.stacked.emplace_back(si, found->extent);
+        if (__builtin_add_overflow(payload, found->extent.bytes, &payload))
+          return Bad("a component's payload exceeds 64-bit bounds", Rule::kBounds);
+      }
+      const auto stacked_parts = format::PartsOf(stacked_format);
+      std::uint64_t expected_total = 0;
+      if (!stacked_parts || stacked_parts->size() != 1 ||
+          __builtin_mul_overflow(per_expert_bytes, experts, &expected_total) ||
+          (*stacked_parts)[0].bytes != expected_total)
+        return Bad("a stacked expert tensor has an inconsistent 3D format");
+      canonical.tensors.push_back({.name = need.name,
+                                   .format = stacked_format,
+                                   .part = format::PartRole::kData,
+                                   .experts = true});
+      routes.push_back(std::move(route));
+      continue;
+    }
     const auto source = source_names.find(need.name);
     const Tensor* found = source == source_names.end() ? nullptr : source->second;
     if (!found) return Bad("a component lacks a tensor its mapping names");
@@ -420,9 +504,11 @@ std::expected<ComponentPlan, Error> PlanComponent(
     }
     if (shape.rank != need.shape.size())
       return Bad("a component tensor's rank is not its family's");
-    for (std::size_t d = 0; d < need.shape.size(); ++d)
-      if (shape.ne[d] != need.shape[need.shape.size() - 1 - d])
+    for (std::size_t d = 0; d < need.shape.size(); ++d) {
+      const std::uint64_t want_dim = need.shape[need.shape.size() - 1 - d];
+      if (want_dim != 0 && shape.ne[d] != want_dim)
         return Bad("a component tensor's shape is not its family's");
+    }
     const auto parts = format::PartsOf(found->format);
     if (!parts || parts->size() != 1 || found->part != format::PartRole::kData ||
         found->format.params != format::EncodingParams{} || found->format.stacked != 1 ||
@@ -460,11 +546,13 @@ std::expected<ComponentPlan, Error> PlanComponent(
     std::vector<TensorAssembly> outputs;
     outputs.reserve(canonical.tensors.size());
     for (std::size_t i = 0; i < canonical.tensors.size(); ++i)
-      outputs.push_back({.name = canonical.tensors[i].name,
-                         .format = canonical.tensors[i].format,
-                         .parts = {{.part = format::PartRole::kData,
-                                    .kind = PartAssemblyKind::kCopy,
-                                    .sources = {routes[i].source_tensor}}}});
+      outputs.push_back(
+          {.name = canonical.tensors[i].name,
+           .format = canonical.tensors[i].format,
+           .parts = {{.part = format::PartRole::kData,
+                      .kind = PartAssemblyKind::kCopy,
+                      .sources = {routes[i].stacked.empty() ? routes[i].source_tensor
+                                                            : routes[i].stacked.front().first}}}});
     std::vector<AppliedParameterFold> applied;
     for (const auto& stage : spec.stages) {
       if (import_folds.empty()) break;
@@ -485,6 +573,7 @@ std::expected<ComponentPlan, Error> PlanComponent(
       planned_folds.push_back({a.fold, a.outputs});
     }
     for (const std::uint32_t o : widened) {
+      if (!routes[o].stacked.empty()) return Bad("cannot widen a stacked expert component tensor");
       const auto parts = format::PartsOf(outputs[o].format);
       const auto data = parts ? parts->Find(format::PartRole::kData) : std::nullopt;
       if (!data) return Bad("a widened component tensor has no data part");

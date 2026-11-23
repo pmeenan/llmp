@@ -39,6 +39,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "spec/expr.h"
+#include "spec/image_family.h"
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
 #include "spec/mappings/dsv4.h"
@@ -4618,6 +4619,102 @@ TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLay
     EXPECT_TRUE(std::get<bool>(moe.Find("router_bias")->value));
     EXPECT_TRUE(components::ValidateSpec(*spec, source.tensors).has_value());
   }
+}
+
+TEST(Spec, MingImageMappingValidatesAndSynthesizes) {
+  const ImageMapping* mapping = FindImageMapping("MingImagePipeline");
+  ASSERT_NE(mapping, nullptr);
+  auto valid = ValidateImageMapping(*mapping);
+  ASSERT_TRUE(valid.has_value()) << valid.error();
+  ASSERT_EQ(mapping->components.size(), 5U);
+
+  const std::vector<SourceValue> conn_vals{
+      {.key = "hidden_act", .value = std::string("silu")},
+      {.key = "num_hidden_layers", .value = std::int64_t{28}},
+      {.key = "hidden_size", .value = std::int64_t{1536}},
+      {.key = "num_attention_heads", .value = std::int64_t{12}},
+      {.key = "num_key_value_heads", .value = std::int64_t{2}},
+      {.key = "intermediate_size", .value = std::int64_t{8960}},
+      {.key = "rms_norm_eps", .value = 1e-6},
+      {.key = "rope_theta", .value = 1000000.0},
+  };
+  const std::vector<SourceValue> mllm_vals{
+      {.key = "llm_config.hidden_act", .value = std::string("silu")},
+      {.key = "llm_config.first_k_dense_replace", .value = std::int64_t{1}},
+      {.key = "llm_config.num_hidden_layers", .value = std::int64_t{20}},
+      {.key = "llm_config.hidden_size", .value = std::int64_t{2048}},
+      {.key = "llm_config.num_attention_heads", .value = std::int64_t{16}},
+      {.key = "llm_config.num_key_value_heads", .value = std::int64_t{4}},
+      {.key = "llm_config.head_dim", .value = std::int64_t{128}},
+      {.key = "llm_config.intermediate_size", .value = std::int64_t{5120}},
+      {.key = "llm_config.vocab_size", .value = std::int64_t{157184}},
+      {.key = "llm_config.rms_norm_eps", .value = 1e-6},
+      {.key = "llm_config.rope_theta", .value = 600000.0},
+      {.key = "llm_config.norm_topk_prob", .value = true},
+      {.key = "llm_config.use_expert_bias", .value = true},
+      {.key = "llm_config.router_type", .value = std::string("MultiRouter")},
+      {.key = "llm_config.rope_scaling.type", .value = std::string("video_rope")},
+      {.key = "llm_config.partial_rotary_factor", .value = 0.5},
+      {.key = "llm_config.use_qkv_bias", .value = false},
+      {.key = "llm_config.use_bias", .value = false},
+  };
+  const std::vector<SourceValue> mlp_vals{
+      {.key = "use_identity_mlp", .value = true},
+      {.key = "use_vlm_directvlm_condition", .value = true},
+      {.key = "use_learnable_token_condition", .value = true},
+      {.key = "text_encoder_norm", .value = false},
+      {.key = "connector_norm", .value = false},
+      {.key = "diffusion_c_input_dim", .value = std::int64_t{2560}},
+      {.key = "diffusion_inner_dim", .value = std::int64_t{3840}},
+  };
+  const std::vector<SourceValue> flow_vals{
+      {.key = "n_layers", .value = std::int64_t{30}},
+      {.key = "n_heads", .value = std::int64_t{30}},
+      {.key = "dim", .value = std::int64_t{3840}},
+      {.key = "in_channels", .value = std::int64_t{16}},
+      {.key = "cap_feat_dim", .value = std::int64_t{2560}},
+      {.key = "axes_dims", .value = std::vector<std::int64_t>{32, 48, 48}},
+      {.key = "rope_theta", .value = 256.0},
+      {.key = "norm_eps", .value = 1e-5},
+      {.key = "t_scale", .value = 1000.0},
+      {.key = "all_patch_size", .value = std::vector<std::int64_t>{2}},
+      {.key = "alignment_padding_mode", .value = std::string("zero_masked")},
+      {.key = "multi_frame_output", .value = false},
+  };
+  const std::vector<SourceValue> vae_vals{
+      {.key = "z_dim", .value = std::int64_t{16}},
+      {.key = "base_dim", .value = std::int64_t{96}},
+      {.key = "dim_mult", .value = std::vector<std::int64_t>{1, 2, 4, 4}},
+      {.key = "num_res_blocks", .value = std::int64_t{2}},
+      {.key = "temperal_downsample", .value = std::vector<std::int64_t>{0, 1, 1}},
+      {.key = "input_channels", .value = std::int64_t{4}},
+      {.key = "scaling_factor", .value = 8.0064},
+  };
+  const std::vector<SourceValue> sched_vals{
+      {.key = "num_train_timesteps", .value = std::int64_t{1000}},
+      {.key = "shift", .value = 6.0},
+  };
+  const std::array<ImageComponentSource, 5> comps{{
+      {.role = "connector", .architecture = "qwen2", .values = conn_vals},
+      {.role = "mllm", .architecture = "bailingmm_moe_v2_lite", .values = mllm_vals},
+      {.role = "mlp", .architecture = "MingConditionMlp", .values = mlp_vals},
+      {.role = "transformer", .architecture = "DiffusionTransformer", .values = flow_vals},
+      {.role = "vae", .architecture = "AutoencoderKLQwenImage", .values = vae_vals},
+  }};
+  const std::array<ImageSource, 1> files{{
+      {.name = "scheduler/scheduler_config.json", .values = sched_vals},
+  }};
+  auto family = SynthesizeImageFamily(*mapping, comps, files);
+  ASSERT_TRUE(family.has_value()) << family.error();
+  auto profile = ImageProfileOf(*family, *mapping);
+  ASSERT_TRUE(profile.has_value()) << profile.error();
+  EXPECT_EQ(profile->text.layers, 20U);
+  EXPECT_EQ(profile->connector.layers, 28U);
+  EXPECT_EQ(profile->mlp.query_tokens, 256U);
+  EXPECT_EQ(profile->denoiser.patch_size, 2U);
+  EXPECT_EQ(profile->vae.out_channels, 4U);
+  EXPECT_FLOAT_EQ(profile->vae.scaling_factor, 8.0064f);
+  EXPECT_DOUBLE_EQ(profile->scheduler.base_shift, 6.0);
 }
 
 }  // namespace

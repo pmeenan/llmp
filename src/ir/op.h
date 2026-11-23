@@ -450,6 +450,7 @@ enum class RopeMode : std::uint8_t {
   kMulti,             // GGML's MROPE: NEOX pairs, sections' positions in turn
   kVision,            // GGML's VISION: pairs (i, i + dims), two sections
   kInterleavedMulti,  // GGML's IMROPE: NEOX pairs, sections interleaved
+  kVideoMulti,        // BailingMM2 video_rope: NEOX pairs, H/W interleaved then T
 };
 // GGML's rope_ext's parameters, its offset (ggml_rope_set_offset) and its
 // inverse (ggml_rope_ext_back).
@@ -657,8 +658,9 @@ struct ExpertSortParams {
 enum class RouteKind : std::uint8_t { kSoftmaxTopK, kSigmoidTopK, kSqrtSoftplusBias, kHash };
 struct RouteParams {
   RouteKind kind = RouteKind::kSoftmaxTopK;
-  bool normalize = false;  // the selected weights scaled to sum to 1
-  std::array<std::uint8_t, 2> reserved{};
+  bool normalize = false;       // the selected weights scaled to sum to 1
+  std::uint8_t n_group = 0;     // 0 or 1: flat top-k; >1: group-limited top-k (top-2 sum per group)
+  std::uint8_t topk_group = 0;  // groups kept when n_group > 1
   std::uint32_t experts = 0;
   std::uint32_t used = 0;
   float scale = 1.0f;  // then multiplied by this

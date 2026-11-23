@@ -77,7 +77,7 @@ using format::Encoding;
 // "normed": pre-normed without the residual add (its output alone: a
 // layer whose residual is a component of its own, block attention residuals).
 constexpr std::array<std::string_view, 4> kPlacements{"sandwich", "pre", "bare", "normed"};
-constexpr std::array<std::string_view, 3> kRotations{"neox", "normal", "none"};
+constexpr std::array<std::string_view, 4> kRotations{"neox", "normal", "none", "video_rope"};
 
 constexpr ParamSpec Flag(std::string_view name) {
   return {.name = name,
@@ -505,7 +505,7 @@ struct Dims {
   bool qkv_bias = false, scale_scores = false, explicit_scores = false, sinks = false,
        output_gate = false, yarn_enabled = false, llama3_rope = false;
   bool parallel = false, longrope = false, qkv_fused = false, layer_norm = false,
-       output_bias = false, separate_output_gate = false, padded_v = false;
+       video_rope = false, output_bias = false, separate_output_gate = false, padded_v = false;
   bool chunked_attention = false, attn_temp_tuning = false, hidden_norm = false, injected = false,
        ctx_proj = false;
   // Inkling 2's extras (the dense kind's parameters q_scale to row_sinks).
@@ -595,7 +595,7 @@ Dims DimsOf(const Instance& in) {
           .bare = p.Name("placement") == "bare",
           .qk_norm = p.Flag("qk_norm"),
           .qk_norm_unweighted = p.Flag("qk_norm_unweighted"),
-          .neox = p.Name("rotation") == "neox",
+          .neox = p.Name("rotation") == "neox" || p.Name("rotation") == "video_rope",
           .freqs = p.Flag("rope_freqs"),
           .kv_tie = !borrowed && !shared && p.Flag("kv_tie"),
           .v_norm = !borrowed && !shared && p.Flag("v_norm"),
@@ -614,6 +614,7 @@ Dims DimsOf(const Instance& in) {
           .longrope = longrope,
           .qkv_fused = qkv_fused,
           .layer_norm = layer_norm,
+          .video_rope = p.Name("rotation") == "video_rope",
           .output_bias = p.Flag("output_bias"),
           .separate_output_gate = !borrowed && p.Flag("separate_output_gate"),
           .padded_v = !borrowed && p.Flag("padded_v"),
@@ -1312,10 +1313,27 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     };
     const std::uint64_t q_stride_s = d.output_gate ? (d.kd + d.vd) : d.kd;
     const std::uint64_t v_dim_s = d.padded_v ? d.kd : d.vd;
-    const ir::TensorId q_product = projection(kQ, kQBias, d.heads * q_stride_s);
-    const ir::TensorId k_product = projection(kK, kKBias, d.kv_heads * d.kd);
-    const ir::TensorId v_product =
-        d.kv_tie ? k_product : projection(kV, kVBias, d.kv_heads * v_dim_s);
+    ir::TensorId q_product{};
+    ir::TensorId k_product{};
+    ir::TensorId v_product{};
+    if (d.qkv_fused) {
+      const std::uint64_t qkv_dim =
+          (d.heads * q_stride_s) + (d.kv_heads * d.kd) + (d.kv_heads * v_dim_s);
+      const ir::TensorId qkv = Linear(b, w(kQkv), normalized, qkv_dim);
+      const ir::TensorDesc qkvd = Desc(b, qkv);
+      const format::Shape shape_q = Shape({d.heads * q_stride_s, rows});
+      const format::Shape shape_k = Shape({d.kv_heads * d.kd, rows});
+      const format::Shape shape_v = Shape({d.kv_heads * v_dim_s, rows});
+      q_product = b.Cont(b.View(qkv, shape_q, ViewStrides(4, qkvd.nb[1], 0, shape_q), 0));
+      k_product = b.Cont(
+          b.View(qkv, shape_k, ViewStrides(4, qkvd.nb[1], 0, shape_k), d.heads * q_stride_s * 4));
+      v_product = b.Cont(b.View(qkv, shape_v, ViewStrides(4, qkvd.nb[1], 0, shape_v),
+                                ((d.heads * q_stride_s) + (d.kv_heads * d.kd)) * 4));
+    } else {
+      q_product = projection(kQ, kQBias, d.heads * q_stride_s);
+      k_product = projection(kK, kKBias, d.kv_heads * d.kd);
+      v_product = d.kv_tie ? k_product : projection(kV, kVBias, d.kv_heads * v_dim_s);
+    }
     const ir::TensorId freqs = d.freqs ? w(kRopeFreqs) : ir::TensorId{};
     const auto rotate = [&](ir::TensorId product, std::uint64_t head_count,
                             std::uint16_t norm_role) {
@@ -1327,7 +1345,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       if (multi_section) {
         const ir::TensorId pos = b.Reshape(pos_src, Shape({4 * rows}));
         ir::RopeParams rp = Rotation(f.instance, d);
-        rp.mode = ir::RopeMode::kInterleavedMulti;
+        rp.mode = d.video_rope ? ir::RopeMode::kVideoMulti : ir::RopeMode::kInterleavedMulti;
         rp.sections = d.rope_sections;
         t = b.Rope(t, pos, freqs, rp);
       } else {
@@ -1463,7 +1481,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     // its NEOX rotation at the first section is the same rotation.
     const ir::TensorId sectioned = f.step.Positions(4);
     if (std::ranges::any_of(f.step.segments(), [](const SegmentRows& s) { return s.embeds; })) {
-      rope.mode = ir::RopeMode::kInterleavedMulti;
+      rope.mode = d.video_rope ? ir::RopeMode::kVideoMulti : ir::RopeMode::kInterleavedMulti;
       rope.sections = d.rope_sections;
       positions = sectioned;
     } else {

@@ -626,7 +626,6 @@ Status StagedExecution::PrepareState(State& s, bool* over_budget) {
     std::vector<catalog::ExtentId> scratch(weights.extents().size());
     for (const auto& use : (*program)->tensors()) {
       if (use.role != ir::Role::kWeight) continue;
-      if (use.routed_experts) return Error("stateless image stage has a routed weight");
       if (weights.Contains(use.address, use.bytes)) {
         auto count = weights.ExtentsTouching(use.address, use.bytes, scratch);
         if (!count) return Error(count.error());

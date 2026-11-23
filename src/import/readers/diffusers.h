@@ -77,6 +77,11 @@ std::expected<ModelIndex, Error> ParseModelIndex(std::string_view text);
 
 std::expected<Checkpoint, Error> ReadDiffusers(const std::filesystem::path& directory);
 
+// A multi-component Ming-Image package directory (no model_index.json, with
+// mllm/, connector/, mlp/, transformer/, vae/, scheduler/).
+bool ClaimsMingPackage(const std::filesystem::path& directory);
+std::expected<Checkpoint, Error> ReadMingPackage(const std::filesystem::path& directory);
+
 }  // namespace llmp::import
 
 #endif  // LLMP_IMPORT_READERS_DIFFUSERS_H_

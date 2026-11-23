@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "spec/expr.h"
+#include "spec/mappings/ming_image.h"
 #include "spec/mappings/qwen_image.h"
 
 namespace llmp::spec {
@@ -46,6 +47,7 @@ struct Schema {
   std::size_t shortest = 0;
   std::size_t longest = 0;
   bool positive = false;  // a real above 0 (`least` 0)
+  bool optional = false;
 };
 // NOLINTEND(readability-redundant-member-init)
 
@@ -63,6 +65,19 @@ constexpr std::array kSchema{
     Schema{kImageTextKind, "vocab", Type::kInt, 1, kWide},
     Schema{kImageTextKind, "rms_eps", Type::kReal, 0, 1, 0, 0, true},
     Schema{kImageTextKind, "rope_theta", Type::kReal, 1, kBig},
+    // Optional connector transformer (e.g., Ming-Image's Qwen2 connector).
+    Schema{kImageConnectorKind, "layers", Type::kInt, 1, 4096},
+    Schema{kImageConnectorKind, "width", Type::kInt, 1, kWide},
+    Schema{kImageConnectorKind, "heads", Type::kInt, 1, 4096},
+    Schema{kImageConnectorKind, "kv_heads", Type::kInt, 1, 4096},
+    Schema{kImageConnectorKind, "head_dim", Type::kInt, 2, 4096},
+    Schema{kImageConnectorKind, "ffn", Type::kInt, 1, kWide},
+    Schema{kImageConnectorKind, "rms_eps", Type::kReal, 0, 1, 0, 0, true},
+    Schema{kImageConnectorKind, "rope_theta", Type::kReal, 1, kBig},
+    // Optional conditioning MLP (e.g., Ming-Image's query tokens + directvlm/connector MLPs).
+    Schema{kImageMlpKind, "query_tokens", Type::kInt, 1, 65536},
+    Schema{kImageMlpKind, "diffusion_c_input_dim", Type::kInt, 1, kWide},
+    Schema{kImageMlpKind, "diffusion_inner_dim", Type::kInt, 1, kWide},
     // The flow transformer.
     Schema{kImageFlowKind, "blocks", Type::kInt, 1, 4096},
     Schema{kImageFlowKind, "heads", Type::kInt, 1, 4096},
@@ -78,13 +93,14 @@ constexpr std::array kSchema{
     Schema{kImageFlowKind, "timestep_divisor", Type::kReal, 1, kBig},
     Schema{kImageFlowKind, "timestep_scale", Type::kReal, 1, kBig},
     Schema{kImageFlowKind, "timestep_period", Type::kReal, 2, kBig},
+    Schema{kImageFlowKind, "patch_size", Type::kInt, 1, 64, 0, 0, false, true},
     // The flow-matching schedule.
     Schema{kImageScheduleKind, "train_timesteps", Type::kInt, 1, kWide},
     Schema{kImageScheduleKind, "base_image_seq_len", Type::kInt, 1, kWide},
     Schema{kImageScheduleKind, "max_image_seq_len", Type::kInt, 1, kWide},
     Schema{kImageScheduleKind, "base_shift", Type::kReal, -1024, 1024},
     Schema{kImageScheduleKind, "max_shift", Type::kReal, -1024, 1024},
-    Schema{kImageScheduleKind, "shift_terminal", Type::kReal, 0, 1, 0, 0, true},
+    Schema{kImageScheduleKind, "shift_terminal", Type::kReal, 0, 1, 0, 0, false},
     // The VAE's decoder.
     Schema{kImageVaeKind, "z_dim", Type::kInt, 1, 65536},
     Schema{kImageVaeKind, "base", Type::kInt, 1, 65536},
@@ -93,8 +109,9 @@ constexpr std::array kSchema{
     Schema{kImageVaeKind, "temporal_upsample", Type::kInts, 0, 1, 1, 16},
     Schema{kImageVaeKind, "out_channels", Type::kInt, 1, 64},
     Schema{kImageVaeKind, "spatial_factor", Type::kInt, 1, 1024},
-    Schema{kImageVaeKind, "latents_mean", Type::kReals, -kBig, kBig, 1, 65536},
-    Schema{kImageVaeKind, "latents_std", Type::kReals, 0, kBig, 1, 65536, true},
+    Schema{kImageVaeKind, "latents_mean", Type::kReals, -kBig, kBig, 1, 65536, false, true},
+    Schema{kImageVaeKind, "latents_std", Type::kReals, 0, kBig, 1, 65536, true, true},
+    Schema{kImageVaeKind, "scaling_factor", Type::kReal, 0, kBig, 0, 0, true, true},
 };
 
 bool KnownKind(std::string_view kind) {
@@ -175,6 +192,8 @@ float ToFloat(double d) {
 std::uint64_t WidthOf(const Stage& stage, const model::ImageProfile& p) {
   const auto& kind = stage.layers.front().components.front().kind;
   if (kind == kImageTextKind) return p.text.width;
+  if (kind == kImageConnectorKind) return p.connector.width;
+  if (kind == kImageMlpKind) return p.text.width;
   if (kind == kImageFlowKind) return p.denoiser.width;
   return p.vae.z_dim;
 }
@@ -212,7 +231,8 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
 // ----------------------------------------------------------------- mappings
 
 std::span<const ImageMapping* const> ImageMappings() {
-  static const std::array<const ImageMapping*, 1> kAll{&mappings::QwenImage21Mapping()};
+  static const std::array<const ImageMapping*, 2> kAll{&mappings::QwenImage21Mapping(),
+                                                       &mappings::MingImageMapping()};
   return kAll;
 }
 
@@ -294,13 +314,14 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
       if (m.host_inputs[j].stage == input.stage && m.host_inputs[j].slot == input.slot)
         return Refused("unique image host input ports");
   }
-  // Every schema parameter of a used kind: exactly one rule.
+  // Every schema parameter of a used kind: exactly one rule (optional: 0 or 1).
   for (const auto& s : kSchema) {
     const bool used = std::ranges::any_of(
         m.components, [&](const auto& c) { return std::ranges::contains(c.kinds, s.kind); });
     const auto rules = std::ranges::count_if(
         m.params, [&](const auto& r) { return r.kind == s.kind && r.param == s.param; });
-    if (used != (rules == 1))
+    const bool ok = s.optional ? (used ? (rules <= 1) : (rules == 0)) : (used == (rules == 1));
+    if (!ok)
       return Refused(
           std::format("{}.{}: one rule exactly where its kind is used", s.kind, s.param));
   }
@@ -340,54 +361,59 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
          !std::ranges::contains(m.components, q.role, &ImageComponentRule::role)))
       return Refused(std::format("requirement {}: a key of one role or file", q.key));
   }
-  const auto& n = m.names;
-  const auto present = [](std::string_view v) { return !v.empty(); };
-  const auto field = [](std::string_view v) { return v.contains("{layer}"); };
-  if (!present(n.text.embedding) || !std::ranges::all_of(n.text.layer, field) ||
-      !std::ranges::all_of(n.denoiser.globals, present) ||
-      !std::ranges::all_of(n.denoiser.block, field) ||
-      !std::ranges::all_of(
-          std::array{n.vae.post_quant_conv, n.vae.conv_in, n.vae.mid_attention, n.vae.upsampler,
-                     n.vae.norm_out, n.vae.conv_out, n.vae.shortcut, n.vae.norm1, n.vae.conv1,
-                     n.vae.norm2, n.vae.conv2, n.vae.attention_norm, n.vae.attention_qkv,
-                     n.vae.attention_proj, n.vae.weight, n.vae.bias},
-          present) ||
-      !field(n.vae.mid_resnet) || !field(n.vae.up_block) || !field(n.vae.up_resnet))
-    return Refused("every tensor name, a layer's and a block's with {layer}");
-  // Every tensor its names make distinct from every other (two layers, two
-  // blocks, two up blocks of a small family: each pattern and suffix
-  // instantiated), so that no role binds another's tensor.
-  {
-    const model::ImageTextProfile text{
-        .layers = 2, .width = 2, .heads = 1, .kv_heads = 1, .head_dim = 2, .ffn = 2, .vocab = 2};
-    model::ImageDenoiserProfile flow;
-    flow.blocks = 2;
-    flow.heads = 1;
-    flow.head_dim = 2;
-    flow.width = 2;
-    flow.mlp = 2;
-    flow.in_channels = flow.out_channels = 2;
-    flow.context = 2;
-    flow.timestep_dim = 2;
-    model::ImageVaeProfile vae;
-    vae.z_dim = 1;
-    vae.base = 1;
-    vae.dim_mult = {1, 2, 2};
-    vae.res_blocks = 1;
-    vae.temporal_upsample = {false, false};
-    vae.out_channels = 1;
-    vae.spatial_factor = 4;
-    vae.latents_mean = {0.0F};
-    vae.latents_std = {1.0F};
-    for (const auto& list :
-         {model::TextEncoderTensors(text, n.text), model::DenoiserTensors(flow, n.denoiser),
-          model::VaeDecoderTensors(vae, n.vae)}) {
-      std::vector<std::string_view> names;
-      names.reserve(list.size());
-      for (const auto& t : list) names.push_back(t.name);
-      std::ranges::sort(names);
-      if (std::ranges::adjacent_find(names) != names.end())
-        return Refused(std::format("two tensors are named {}", *std::ranges::adjacent_find(names)));
+  const bool needs_legacy_names = std::ranges::any_of(
+      m.components, [](const ImageComponentRule& c) { return ImportOf(c).recipe == nullptr; });
+  if (needs_legacy_names) {
+    const auto& n = m.names;
+    const auto present = [](std::string_view v) { return !v.empty(); };
+    const auto field = [](std::string_view v) { return v.contains("{layer}"); };
+    if (!present(n.text.embedding) || !std::ranges::all_of(n.text.layer, field) ||
+        !std::ranges::all_of(n.denoiser.globals, present) ||
+        !std::ranges::all_of(n.denoiser.block, field) ||
+        !std::ranges::all_of(
+            std::array{n.vae.post_quant_conv, n.vae.conv_in, n.vae.mid_attention, n.vae.upsampler,
+                       n.vae.norm_out, n.vae.conv_out, n.vae.shortcut, n.vae.norm1, n.vae.conv1,
+                       n.vae.norm2, n.vae.conv2, n.vae.attention_norm, n.vae.attention_qkv,
+                       n.vae.attention_proj, n.vae.weight, n.vae.bias},
+            present) ||
+        !field(n.vae.mid_resnet) || !field(n.vae.up_block) || !field(n.vae.up_resnet))
+      return Refused("every tensor name, a layer's and a block's with {layer}");
+    // Every tensor its names make distinct from every other (two layers, two
+    // blocks, two up blocks of a small family: each pattern and suffix
+    // instantiated), so that no role binds another's tensor.
+    {
+      const model::ImageTextProfile text{
+          .layers = 2, .width = 2, .heads = 1, .kv_heads = 1, .head_dim = 2, .ffn = 2, .vocab = 2};
+      model::ImageDenoiserProfile flow;
+      flow.blocks = 2;
+      flow.heads = 1;
+      flow.head_dim = 2;
+      flow.width = 2;
+      flow.mlp = 2;
+      flow.in_channels = flow.out_channels = 2;
+      flow.context = 2;
+      flow.timestep_dim = 2;
+      model::ImageVaeProfile vae;
+      vae.z_dim = 1;
+      vae.base = 1;
+      vae.dim_mult = {1, 2, 2};
+      vae.res_blocks = 1;
+      vae.temporal_upsample = {false, false};
+      vae.out_channels = 1;
+      vae.spatial_factor = 4;
+      vae.latents_mean = {0.0F};
+      vae.latents_std = {1.0F};
+      for (const auto& list :
+           {model::TextEncoderTensors(text, n.text), model::DenoiserTensors(flow, n.denoiser),
+            model::VaeDecoderTensors(vae, n.vae)}) {
+        std::vector<std::string_view> names;
+        names.reserve(list.size());
+        for (const auto& t : list) names.push_back(t.name);
+        std::ranges::sort(names);
+        if (std::ranges::adjacent_find(names) != names.end())
+          return Refused(
+              std::format("two tensors are named {}", *std::ranges::adjacent_find(names)));
+      }
     }
   }
   if (m.serving == nullptr || m.tokenizer.empty() || m.prompt.empty())
@@ -479,6 +505,7 @@ std::expected<ModelSpec, std::string> SynthesizeImageFamily(
         if (s.kind != kind) continue;
         const auto r = std::ranges::find_if(
             mapping.params, [&](const auto& p) { return p.kind == kind && p.param == s.param; });
+        if (r == mapping.params.end()) continue;
         // Its value over its role's or file's values (a constant's, none).
         std::optional<std::span<const SourceValue>> values;
         if (!r->role.empty() || !r->file.empty()) {
@@ -527,7 +554,10 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
     for (const auto& s : kSchema) {
       if (s.kind != ref.kind) continue;
       const Param* given = ref.Find(s.param);
-      if (given == nullptr) return Refused(std::format("{} has no {}", ref.kind, s.param));
+      if (given == nullptr) {
+        if (s.optional) continue;
+        return Refused(std::format("{} has no {}", ref.kind, s.param));
+      }
       auto typed = Typed(s, given->value);
       if (!typed || *typed != given->value)
         return Refused(std::format("{}.{} of another type or out of range", ref.kind, s.param));
@@ -577,6 +607,19 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
                   .vocab = integer(ref, "vocab"),
                   .rms_eps = ToFloat(real(ref, "rms_eps")),
                   .rope_theta = ToFloat(real(ref, "rope_theta"))};
+      } else if (ref.kind == kImageConnectorKind) {
+        p.connector = {.layers = integer(ref, "layers"),
+                       .width = integer(ref, "width"),
+                       .heads = integer(ref, "heads"),
+                       .kv_heads = integer(ref, "kv_heads"),
+                       .head_dim = integer(ref, "head_dim"),
+                       .ffn = integer(ref, "ffn"),
+                       .rms_eps = ToFloat(real(ref, "rms_eps")),
+                       .rope_theta = ToFloat(real(ref, "rope_theta"))};
+      } else if (ref.kind == kImageMlpKind) {
+        p.mlp = {.query_tokens = integer(ref, "query_tokens"),
+                 .diffusion_c_input_dim = integer(ref, "diffusion_c_input_dim"),
+                 .diffusion_inner_dim = integer(ref, "diffusion_inner_dim")};
       } else if (ref.kind == kImageFlowKind) {
         flow = true;
         auto& d = p.denoiser;
@@ -601,6 +644,7 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         d.timestep_divisor = ToFloat(real(ref, "timestep_divisor"));
         d.timestep_scale = ToFloat(real(ref, "timestep_scale"));
         d.timestep_period = real(ref, "timestep_period");
+        if (ref.Find("patch_size") != nullptr) d.patch_size = integer(ref, "patch_size");
       } else if (ref.kind == kImageScheduleKind) {
         schedule = true;
         p.scheduler = {.train_timesteps = integer(ref, "train_timesteps"),
@@ -620,9 +664,18 @@ std::expected<model::ImageProfile, std::string> ProfileOf(const ModelSpec& spec,
         for (const auto t : ints(ref, "temporal_upsample")) v.temporal_upsample.push_back(t != 0);
         v.out_channels = integer(ref, "out_channels");
         v.spatial_factor = integer(ref, "spatial_factor");
-        for (const auto m : reals(ref, "latents_mean")) v.latents_mean.push_back(ToFloat(m));
-        for (const auto s : reals(ref, "latents_std")) v.latents_std.push_back(ToFloat(s));
-        if (v.latents_mean.size() != v.z_dim || v.latents_std.size() != v.z_dim ||
+        const bool has_mean = ref.Find("latents_mean") != nullptr;
+        const bool has_std = ref.Find("latents_std") != nullptr;
+        const bool has_scale = ref.Find("scaling_factor") != nullptr;
+        if (has_mean)
+          for (const auto m : reals(ref, "latents_mean")) v.latents_mean.push_back(ToFloat(m));
+        if (has_std)
+          for (const auto s : reals(ref, "latents_std")) v.latents_std.push_back(ToFloat(s));
+        if (has_scale) v.scaling_factor = ToFloat(real(ref, "scaling_factor"));
+        const bool per_channel = has_mean || has_std;
+        if ((!per_channel && !has_scale) ||
+            (per_channel &&
+             (v.latents_mean.size() != v.z_dim || v.latents_std.size() != v.z_dim)) ||
             v.temporal_upsample.size() + 1 < v.dim_mult.size())
           return Refused("the VAE's latent statistics or temporal steps do not match its shape");
       }

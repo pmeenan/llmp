@@ -101,6 +101,7 @@ struct RecipeStep;
 struct RecipeRepeat {
   std::string_view index{};
   RecipeValue count{};  // non-negative integer, checked before expansion
+  RecipeValue start{};  // optional non-negative start index (default 0)
   std::span<const RecipeStep> body{};
   RecipeRef input{};
   std::string_view input_name{};

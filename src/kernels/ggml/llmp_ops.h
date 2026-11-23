@@ -135,6 +135,7 @@ enum class LlmpOp : std::uint8_t {
   kMmvqMoe,
   kVecQ,
   kDsv4Route,
+  kVideoRope,
   kDsv4Combine,
   kDsv4HcMix,
   kDsv4HcPre,
@@ -1828,7 +1829,11 @@ ggml_tensor* RouteSelectedIds(ggml_context* context, ggml_tensor* logits, ggml_t
 ggml_tensor* RouteBiasedTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
                              std::int64_t used, bool norm, float scale);
 ggml_tensor* RouteSigmoidTopK(ggml_context* context, ggml_tensor* logits, ggml_tensor* bias,
-                              std::int64_t used, bool norm, float scale);
+                              std::int64_t used, bool norm, float scale, std::int64_t n_group = 0,
+                              std::int64_t topk_group = 0);
+ggml_tensor* VideoRope(ggml_context* context, ggml_tensor* x, ggml_tensor* positions,
+                       std::int64_t dims, std::int64_t sec0, std::int64_t sec1, std::int64_t sec2,
+                       float base, float scale);
 
 // `logits` F32 [experts, tokens]; `bias` F32 [experts] or null; `table`
 // I32 [used, vocab] and `tokens` I32 [tokens], or both null.
@@ -1914,6 +1919,7 @@ std::expected<void, KernelFailure> RunMmvqMoe(LaunchContext& launch, ggml_tensor
 std::expected<void, KernelFailure> CheckQuantizeQ8(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckVideoRope(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckDsv4Combine(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckDsv4HcMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckDsv4HcPre(const ggml_tensor* node);
@@ -1996,6 +2002,7 @@ std::expected<void, KernelFailure> RunDsv4SparseMask(LaunchContext& launch, ggml
 std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunVecQ(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunVideoRope(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4Combine(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4HcMix(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunDsv4HcPre(LaunchContext& launch, ggml_tensor* node);

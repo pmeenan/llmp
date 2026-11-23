@@ -578,6 +578,18 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     if (routes.size() != tensors.size()) return Bad("copy publication route count", Rule::kConfig);
     for (std::size_t i = 0; i < tensors.size(); ++i) {
       const auto& route = routes[i];
+      if (!route.stacked.empty()) {
+        if (route.fold) return Bad("copy publication stacked route cannot fold", Rule::kConfig);
+        std::uint64_t destination = 0;
+        for (const auto& [si, ext] : route.stacked) {
+          auto checked = PartRoutePlan::Copy(ext.bytes);
+          if (!checked) return std::unexpected(checked.error());
+          if (auto ok = add(si, static_cast<std::uint32_t>(i), ext, destination, *checked); !ok)
+            return ok;
+          destination += ext.bytes;
+        }
+        continue;
+      }
       std::expected<PartRoutePlan, Error> checked = std::unexpected(Error{});
       if (route.fold) {
         // A widening route: the canonical tensor is the F32 of the source's

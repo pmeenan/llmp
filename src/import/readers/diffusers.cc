@@ -250,4 +250,83 @@ std::expected<Checkpoint, Error> ReadDiffusers(const std::filesystem::path& dire
   return c;
 }
 
+bool ClaimsMingPackage(const std::filesystem::path& directory) {
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error)) return false;
+  if (std::filesystem::exists(directory / kModelIndexName, error) ||
+      std::filesystem::exists(directory / kConfigName, error)) {
+    return false;
+  }
+  constexpr std::array<std::string_view, 5> kWeightDirs{"connector", "mllm", "mlp", "transformer",
+                                                        "vae"};
+  for (const auto role : kWeightDirs) {
+    if (!std::filesystem::exists(directory / role / kConfigName, error)) return false;
+  }
+  return std::filesystem::exists(directory / "scheduler" / "scheduler_config.json", error);
+}
+
+std::expected<Checkpoint, Error> ReadMingPackage(const std::filesystem::path& directory) {
+  auto root = CheckpointDirectory(directory);
+  if (!root) return std::unexpected(root.error());
+  Checkpoint c{.container = "diffusers", .architecture = "MingImagePipeline"};
+  constexpr std::array<std::string_view, 5> kWeightRoles{"connector", "mllm", "mlp", "transformer",
+                                                         "vae"};
+  for (std::size_t r = 0; r < kWeightRoles.size(); ++r) {
+    const std::string role(kWeightRoles[r]);
+    const auto in_component = [r](Error e) {
+      e.component = r;
+      return std::unexpected(e);
+    };
+    auto dir = CheckpointDirectory(*root / role);
+    if (!dir) return in_component(dir.error());
+    if (!Beneath(*dir, *root)) {
+      return in_component(Error{.rule = Rule::kEscape,
+                                .reason = "a pipeline component's directory outside the pipeline"});
+    }
+    auto component = ReadComponentCheckpoint(*dir);
+    if (!component) return in_component(component.error());
+    component->role = role;
+    c.components.push_back(std::move(*component));
+  }
+  std::uint64_t kept = 0;
+  const auto keep_file = [&](std::string_view role,
+                             std::string_view name) -> std::expected<void, Error> {
+    auto dir = CheckpointDirectory(*root / role);
+    if (!dir) return std::unexpected(dir.error());
+    if (!Beneath(*dir, *root)) {
+      return Fail(Rule::kEscape, "a pipeline component's directory outside the pipeline");
+    }
+    std::string rel(role);
+    rel += '/';
+    rel += name;
+    if (!ResolvesInside(*root, *dir / name)) {
+      c.skipped.push_back({.name = std::move(rel), .reason = "resolves outside the checkpoint"});
+      return {};
+    }
+    const std::uint64_t file = c.files.size();
+    if (file > kMaxPipelineFiles) {
+      return Fail(Rule::kBounds, "more pipeline files than a composition keeps", file);
+    }
+    auto f = OpenCheckpointFileIfPresent(*dir / name, file);
+    if (!f) return std::unexpected(f.error());
+    if (!f->has_value()) return {};
+    if ((*f)->bytes > kMaxPipelineFileBytes || (*f)->bytes > kMaxPipelineFilesBytes - kept) {
+      return Fail(Rule::kBounds, "pipeline files beyond what a composition keeps", file);
+    }
+    kept += (*f)->bytes;
+    c.files.push_back({.name = std::move(rel),
+                       .path = (*f)->path,
+                       .bytes = (*f)->bytes,
+                       .device = (*f)->device,
+                       .inode = (*f)->inode});
+    return {};
+  };
+  if (auto r = keep_file("scheduler", "scheduler_config.json"); !r)
+    return std::unexpected(r.error());
+  for (const auto name : {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}) {
+    if (auto r = keep_file("mllm", name); !r) return std::unexpected(r.error());
+  }
+  return c;
+}
+
 }  // namespace llmp::import

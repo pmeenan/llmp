@@ -1429,6 +1429,11 @@ LLMP_GGML_RECIPE(kDsv4RouteName, llmp::ir::Primitive(llmp::ir::Op::kExpertSort),
                  1, ([](ConstNodes n) { return CheckDsv4Route(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4Route(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kVideoRopeName, llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "VideoRopeKernel: BailingMM2 video_rope multi-section NeoX rotation", 1,
+                 ([](ConstNodes n) { return CheckVideoRope(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunVideoRope(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kDsv4CombineName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
                  "CombineKernel: four columns a thread, experts in order, then the shared expert",
                  1, ([](ConstNodes n) { return CheckDsv4Combine(n[0]); }),

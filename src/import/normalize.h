@@ -106,6 +106,9 @@ struct CopyRoute {
   // is F32 of the same shape. None: a plain copy.
   std::optional<ScalarFold> fold{};
   format::Encoding source_encoding = format::Encoding::kBF16;
+  // Stacked per-expert source tensors copied back-to-back into one 3D
+  // [in, out, E] expert resource. Non-empty supersedes `source_tensor`/`extent`.
+  std::vector<std::pair<std::uint32_t, Extent>> stacked{};
 };
 struct SourceCopy {
   std::uint32_t file = 0;

@@ -210,8 +210,9 @@ struct StageScalar {
 // a recipe naming a scalar nothing supplies fails at import, not at a
 // request. latent_width/latent_height are the latent grid, latent_rows its
 // area, text_rows the conditioning rows and joint_rows their sum.
-inline constexpr std::array<std::string_view, 5> kStageScalarNames{
-    "joint_rows", "latent_height", "latent_rows", "latent_width", "text_rows"};
+inline constexpr std::array<std::string_view, 9> kStageScalarNames{
+    "joint_rows",        "latent_height",  "latent_rows",     "latent_width", "mllm_prefix_rows",
+    "mllm_suffix_start", "mllm_text_rows", "mllm_total_rows", "text_rows"};
 [[nodiscard]] bool IsStageScalarName(std::string_view name) noexcept;
 
 // Execution protocol, independent of the checkpoint dialect and performance

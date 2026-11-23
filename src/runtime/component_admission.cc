@@ -744,7 +744,7 @@ std::expected<ImageAdmission, std::string> ReadImageAdmission(
     if (a == nullptr || named[i].role != rule.role || a->id() != named[i].artifact ||
         a->model().architecture != named[i].architecture || a->format_version() != 1 ||
         !std::ranges::contains(rule.architectures, a->model().architecture) ||
-        !a->expert_arrays().empty() || !OriginsWellFormed(a->sources()))
+        !OriginsWellFormed(a->sources()))
       return Refused(
           std::format("image component {} is not a valid v1 component artifact", rule.role));
     auto source = spec::SourceOf(*a);

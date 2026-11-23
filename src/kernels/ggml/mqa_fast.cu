@@ -48,6 +48,9 @@ struct RouteArgs {
   bool planar_output = false;
   bool sigmoid = false;
   const float* bias = nullptr;
+  int bias_stride = 0;  // 0 for 1D [experts], experts for 2D [experts, tokens]
+  int n_group = 0;
+  int topk_group = 0;
   const std::int32_t* table = nullptr;  // the hash layers' [used, vocab]
   const std::int32_t* tokens = nullptr;
   int vocab = 0;  // the table's rows, into which a token ID is clamped
@@ -79,7 +82,82 @@ __global__ void __launch_bounds__(32 * kRouteWarps) RouteKernel(const RouteArgs 
                   ? (a.sigmoid ? (1.0f / (1.0f + expf(-v)))
                                : sqrtf(v > 20.0f ? v : logf(1.0f + expf(v))))
                   : 0.0f;
-    select[i] = e >= a.experts ? -INFINITY : a.bias != nullptr ? prob[i] + a.bias[e] : prob[i];
+    select[i] = e >= a.experts
+                    ? -INFINITY
+                    : (a.bias != nullptr ? prob[i] + a.bias[(t * a.bias_stride) + e] : prob[i]);
+  }
+  if (a.n_group > 1 && a.topk_group > 0 && a.topk_group < a.n_group && a.table == nullptr) {
+    const int gsz = a.experts / a.n_group;
+    // Compute top-2 sum for each group using warp reductions.
+    float my_gscore = -INFINITY;
+    for (int g = 0; g < a.n_group; ++g) {
+      const int g_lo = g * gsz;
+      const int g_hi = g_lo + gsz;
+      float top1 = -INFINITY;
+      int top1_e = -1;
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        const int e = lane + (32 * i);
+        if (e >= g_lo && e < g_hi && select[i] > top1) {
+          top1 = select[i];
+          top1_e = e;
+        }
+      }
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        const float os = __shfl_xor_sync(0xffffffffU, top1, mask);
+        const int oe = __shfl_xor_sync(0xffffffffU, top1_e, mask);
+        if (os > top1 || (os == top1 && oe < top1_e)) {
+          top1 = os;
+          top1_e = oe;
+        }
+      }
+      float top2 = -INFINITY;
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        const int e = lane + (32 * i);
+        if (e >= g_lo && e < g_hi && e != top1_e && select[i] > top2) {
+          top2 = select[i];
+        }
+      }
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        const float os = __shfl_xor_sync(0xffffffffU, top2, mask);
+        if (os > top2) top2 = os;
+      }
+      if (lane == g) {
+        my_gscore = top1 + top2;
+      }
+    }
+    // Select topk_group groups (supports n_group <= 32).
+    std::uint32_t keep_mask = 0;
+    for (int k = 0; k < a.topk_group; ++k) {
+      float best_gs = my_gscore;
+      int best_g = lane;
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        const float os = __shfl_xor_sync(0xffffffffU, best_gs, mask);
+        const int og = __shfl_xor_sync(0xffffffffU, best_g, mask);
+        if (os > best_gs || (os == best_gs && og < best_g)) {
+          best_gs = os;
+          best_g = og;
+        }
+      }
+      keep_mask |= (1U << best_g);
+      if (lane == best_g) {
+        my_gscore = -INFINITY;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int e = lane + (32 * i);
+      if (e < a.experts) {
+        const int g = e / gsz;
+        if (((keep_mask >> g) & 1U) == 0U) {
+          select[i] = -INFINITY;
+        }
+      }
+    }
   }
   // Lane k keeps slot k's expert and weight.
   int my_id = 0;
@@ -607,18 +685,24 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* logits = node->src[0];
-    const int mode = LlmpOpInt(node, 4);
+    const int mode_raw = LlmpOpInt(node, 4);
+    const int mode = mode_raw & 0xFF;
     const bool selected = mode == 1;
     const bool hashed = selected || node->src[2] != nullptr;
     RouteArgs a;
     a.selected_ids = selected;
     a.planar_output = mode != 0;
     a.sigmoid = mode == 3;
+    a.n_group = mode == 3 ? ((mode_raw >> 8) & 0xFF) : 0;
+    a.topk_group = mode == 3 ? ((mode_raw >> 16) & 0xFF) : 0;
     a.experts = static_cast<int>(logits->ne[0]);
     a.logits = static_cast<const float*>(logits->data);
     a.logits_stride = static_cast<int>(logits->nb[1] / sizeof(float));
     a.bias = hashed || node->src[1] == nullptr ? nullptr
                                                : static_cast<const float*>(node->src[1]->data);
+    a.bias_stride = (a.bias != nullptr && node->src[1]->ne[1] > 1)
+                        ? static_cast<int>(node->src[1]->nb[1] / sizeof(float))
+                        : 0;
     a.table = hashed ? static_cast<const std::int32_t*>(node->src[1]->data) : nullptr;
     a.tokens = hashed && !selected ? static_cast<const std::int32_t*>(node->src[2]->data) : nullptr;
     a.vocab = hashed && !selected ? static_cast<int>(node->src[1]->ne[1]) : 0;
@@ -638,6 +722,58 @@ std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tens
           RouteKernel<kMaxExperts>,
           ggml_cuda_kernel_launch_params(grid, dim3(32, kRouteWarps), 0, context.stream()), a);
     }
+  });
+}
+
+__global__ void VideoRopeKernel(const float* __restrict__ x, const std::int32_t* __restrict__ pos,
+                                float* __restrict__ out, int head_dim, int heads, int rows,
+                                int dims, int hw_pairs, int sect_pairs, float base, float scale) {
+  const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+  const int total = head_dim * heads * rows;
+  if (idx >= total) return;
+  const int d = idx % head_dim;
+  const int hr = idx / head_dim;
+  const int t = hr / heads;
+  const int half = dims / 2;
+  if (d >= dims) {
+    out[idx] = x[idx];
+    return;
+  }
+  const int pair = d < half ? d : d - half;
+  const int sector = pair % sect_pairs;
+  const int section = sector < hw_pairs ? ((sector & 1) == 0 ? 1 : 2) : 0;
+  const float p = static_cast<float>(pos[(section * rows) + t]);
+  const float theta = p * scale * powf(base, -2.0f * static_cast<float>(pair) / static_cast<float>(dims));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const int base_idx = hr * head_dim;
+  const float x0 = x[base_idx + pair];
+  const float x1 = x[base_idx + pair + half];
+  out[idx] = d < half ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+}
+
+std::expected<void, KernelFailure> RunVideoRope(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckVideoRope(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* pos = node->src[1];
+    const int head_dim = static_cast<int>(x->ne[0]);
+    const int heads = static_cast<int>(x->ne[1]);
+    const int rows = static_cast<int>(x->ne[2]);
+    const int dims = LlmpOpInt(node, 0);
+    const int sec0 = LlmpOpInt(node, 1);
+    const int sec1 = LlmpOpInt(node, 2);
+    const int sec2 = LlmpOpInt(node, 3);
+    const float base = LlmpOpFloat(node, 4);
+    const float scale = LlmpOpFloat(node, 5);
+    const int total = head_dim * heads * rows;
+    const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+    ggml_cuda_kernel_launch(
+        VideoRopeKernel, ggml_cuda_kernel_launch_params(grid, dim3(256), 0, context.stream()),
+        static_cast<const float*>(x->data), static_cast<const std::int32_t*>(pos->data),
+        static_cast<float*>(node->data), head_dim, heads, rows, dims, sec1 + sec2,
+        sec0 + sec1 + sec2, base, scale);
   });
 }
 

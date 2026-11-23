@@ -6554,5 +6554,73 @@ TEST(ComponentsTest, DsparkMarkovRnnMatchesReferenceAtSingleAndMultiSlot) {
   }
 }
 
+TEST(Components, UnpatchifySpatialMatchesReference) {
+  const ComponentDef* def = Find("unpatchify.spatial", 1);
+  ASSERT_NE(def, nullptr);
+  ASSERT_NE(def->spatial, nullptr);
+  spec::ComponentRef ref{.kind = "unpatchify.spatial",
+                         .version = 1,
+                         .params = {{"channels", std::int64_t{2}},
+                                    {"grid_h", std::int64_t{2}},
+                                    {"grid_w", std::int64_t{2}},
+                                    {"patch_h", std::int64_t{2}},
+                                    {"patch_w", std::int64_t{2}}}};
+  auto params = Params::Of(def->params, ref);
+  ASSERT_TRUE(params.has_value()) << params.error();
+  Instance inst{
+      .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+  const SpatialShape in_shape{1, 4, 8, 1};
+  auto out_shape = def->spatial->infer_shape(inst, in_shape, std::nullopt);
+  ASSERT_TRUE(out_shape.has_value()) << out_shape.error();
+  EXPECT_EQ(out_shape->height, 16U);
+  EXPECT_EQ(out_shape->channels, 2U);
+
+  std::vector<double> vals(32);
+  for (std::size_t i = 0; i < vals.size(); ++i) vals[i] = static_cast<double>(i + 1);
+  SpatialRefIO io{.instance = inst, .shape = in_shape, .input = vals};
+  ASSERT_TRUE(def->spatial->reference(io).has_value());
+  ASSERT_EQ(io.output.size(), 32U);
+  // Patch (ht=0, wt=0) has row 0; (py=0, px=0, c=0) is ch 0 -> flat src 0 -> dst (y=0,x=0,c=0)=0.
+  EXPECT_DOUBLE_EQ(io.output[0], vals[0]);
+  // Patch (ht=0, wt=0), (py=0, px=1, c=0) is ch 2 -> src 0 + 4*2 = 8 -> dst (y=0,x=1,c=0)=1.
+  EXPECT_DOUBLE_EQ(io.output[1], vals[8]);
+  // Patch (ht=0, wt=0), (py=1, px=0, c=0) is ch 4 -> src 0 + 4*4 = 16 -> dst (y=1,x=0,c=0)=4.
+  EXPECT_DOUBLE_EQ(io.output[4], vals[16]);
+}
+
+TEST(Components, FfnMoeDualRouterGroupTopKAndSpatial) {
+  const ComponentDef* def = Find("ffn.moe", 1);
+  ASSERT_NE(def, nullptr);
+  ASSERT_NE(def->spatial, nullptr);
+  EXPECT_TRUE(def->spatial->optional_carry);
+  spec::ComponentRef ref{.kind = "ffn.moe",
+                         .version = 1,
+                         .params = {{"activation", std::string("silu")},
+                                    {"dual_router", true},
+                                    {"eps", 1e-6},
+                                    {"expert_hidden", std::int64_t{16}},
+                                    {"experts", std::int64_t{8}},
+                                    {"hidden", std::int64_t{16}},
+                                    {"n_group", std::int64_t{4}},
+                                    {"normalize", true},
+                                    {"placement", std::string("none")},
+                                    {"route_scale", 2.5},
+                                    {"router", std::string("sigmoid_topk")},
+                                    {"router_bias", true},
+                                    {"router_input", std::string("stream")},
+                                    {"topk_group", std::int64_t{2}},
+                                    {"used", std::int64_t{2}}}};
+  auto params = Params::Of(def->params, ref);
+  ASSERT_TRUE(params.has_value()) << params.error();
+  Instance inst{.def = def,
+                .ref = &ref,
+                .params = std::move(*params),
+                .stage = {.width = 8, .context = 16, .streams = 1},
+                .site = Site::kLayer};
+  auto shapes = def->shapes(inst);
+  ASSERT_TRUE(shapes.has_value()) << shapes.error();
+  EXPECT_EQ(shapes->size(), 10U);
+}
+
 }  // namespace
 }  // namespace llmp::components

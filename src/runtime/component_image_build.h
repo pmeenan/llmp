@@ -65,7 +65,7 @@ struct ImageGenerationSource : ImageGenerationRequest {
   std::shared_ptr<const artifact::Composition> composition;
   // Read by the build when absent (ReadImageFamily).
   std::shared_ptr<const ImageFamily> family;
-  std::array<std::unique_ptr<engine::PagedWeights>, 3> weights;
+  std::vector<std::unique_ptr<engine::PagedWeights>> weights{3};
   std::weak_ptr<ImageGenerationModel> prepared;
   // Ordinary serving may grow its one retained host payment under this node's
   // catalog owner. Null retains the fixed caller-paid diagnostic contract.

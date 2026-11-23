@@ -20,6 +20,7 @@
 #include "chat/image_decode.h"
 #include "chat/image_preprocess.h"
 #include "engine/device_backend.h"
+#include "engine/expert_slab.h"
 #include "engine/support.h"
 #include "ir/infer.h"
 #include "planner/construction.h"
@@ -207,13 +208,15 @@ struct ImageGenerationModel {
   std::shared_ptr<ImageGenerationSource> source;
   std::shared_ptr<const ImageFamily> family;
   planner::Policy policy;
-  std::array<std::vector<md::ImageTensor>, 3> source_tensors;
-  std::array<spec::ModelSpec, 3> stored_specs;
+  std::vector<std::vector<md::ImageTensor>> source_tensors;
+  std::vector<spec::ModelSpec> stored_specs;
   std::uint64_t stored_spec_bytes = 0;
-  std::array<std::vector<co::BoundTensor>, 3> tables;
-  std::array<std::vector<std::uint32_t>, 3> resource_ids;
-  std::array<en::PagedWeights*, 3> weights{};
-  std::array<std::uint64_t, 3> compiler_limits{};
+  std::vector<std::vector<co::BoundTensor>> tables;
+  std::vector<std::vector<std::uint32_t>> resource_ids;
+  std::vector<std::vector<std::uint64_t>> role_expert_pitches;
+  std::map<ir::WeightRef, std::uint64_t> expert_pitch;
+  std::vector<en::PagedWeights*> weights{};
+  std::vector<std::uint64_t> compiler_limits{};
   // Optional Qwen-Image-2.1 edit weights (present when artifact was imported with them).
   bool has_vision_tower = false;
   bool has_vae_encoder = false;
@@ -306,8 +309,28 @@ std::expected<std::vector<co::BoundTensor>, std::string> Table(
       return candidate.format && candidate.part == format::PartRole::kData &&
              std::ranges::find(candidate.roles, tensor.name) != candidate.roles.end();
     });
-    if (resource == artifact.resources().end() || tensor.shape.empty() || tensor.shape.size() > 4 ||
-        !resource->format || resource->format->shape.rank == 0 ||
+    if (resource == artifact.resources().end()) {
+      const auto arr_idx = artifact.FindExpertArray(tensor.name);
+      if (!arr_idx) return Error(std::format("image source tensor {} is missing", tensor.name));
+      const auto& arr = artifact.expert_arrays()[*arr_idx];
+      if (tensor.shape.size() != 3 || !arr.format || arr.format->shape.rank == 0 ||
+          arr.format->shape.rank > 2 || arr.count == 0)
+        return Error(std::format("image source expert array {} is missing", tensor.name));
+      format::TensorFormat full = *arr.format;
+      full.shape.rank = 3;
+      full.shape.ne[2] = arr.count;
+      if (!format::Validate(full))
+        return Error(std::format("image source expert array {} is invalid", tensor.name));
+      std::vector<std::uint64_t> shape{full.shape.ne[2], full.shape.ne[1], full.shape.ne[0]};
+      if (shape != tensor.shape || !format::IsSinglePartBlockOrDense(full.layout) ||
+          !format::PartsOf(*arr.format))
+        return Error(std::format(
+            "image source expert array {} format differs from its stored binding", tensor.name));
+      out.push_back({.name = tensor.name, .format = full, .part = arr.part, .experts = true});
+      continue;
+    }
+    if (tensor.shape.empty() || tensor.shape.size() > 4 || !resource->format ||
+        resource->format->shape.rank == 0 ||
         resource->format->shape.rank > resource->format->shape.ne.size() ||
         !format::Validate(*resource->format))
       return Error(std::format("image source tensor {} is missing", tensor.name));
@@ -316,7 +339,7 @@ std::expected<std::vector<co::BoundTensor>, std::string> Table(
     for (std::size_t d = 0; d < resource->format->shape.rank; ++d)
       shape.push_back(resource->format->shape.ne[resource->format->shape.rank - 1 - d]);
     if (shape != tensor.shape || !format::IsSinglePartBlockOrDense(resource->format->layout) ||
-        resource->format->stacked != 1 || !format::PartsOf(*resource->format))
+        resource->format->stacked < 1 || !format::PartsOf(*resource->format))
       return Error(std::format("image source tensor {} format differs from its stored binding",
                                tensor.name));
     out.push_back({tensor.name, *resource->format, resource->part});
@@ -456,7 +479,9 @@ std::expected<std::shared_ptr<ImageRequestOwner>, std::string> MemberOwner(
   held->family = family;
   held->source = std::move(source);
   held->request = geometry;
-  auto schedule = md::ImageSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows);
+  auto schedule = family->mapping->architecture == "MingImagePipeline"
+                      ? md::MingSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows)
+                      : md::ImageSchedulerSigmas(p.scheduler, geometry.steps, geometry.rows);
   if (!schedule) return Error(schedule.error());
   held->sigmas = std::move(schedule->sigmas);
   held->timesteps = std::move(schedule->timesteps);
@@ -872,6 +897,305 @@ std::expected<ImageRequest, std::string> ComponentImageEditRequest(
   };
   return out;
 }
+
+std::expected<ImageRequest, std::string> ComponentMingImageRequest(
+    const std::shared_ptr<const ImageFamily>& family, std::vector<ImageGenerationRequest>&& sources,
+    const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
+    en::PagedNode* construction_node, std::uint64_t construction_cap) {
+  if (sources.size() != 1) return Error("Ming-Image runs one image per staged generation");
+  if (!sources.front().condition_images.empty() || sources.front().drop != 0)
+    return Error("Ming-Image does not support reference images or prompt drop");
+  const auto& p = family->profile;
+  auto geom = RequestOf(sources.front(), settings, p);
+  if (!geom) return Error(geom.error());
+  const std::uint32_t patch = p.denoiser.patch_size;
+  if (patch != 2 || geom->grid_width % patch != 0 || geom->grid_height % patch != 0)
+    return Error("Ming-Image dimensions must be divisible by spatial_factor * patch_size");
+  const std::uint32_t patch_h = geom->grid_height / patch;
+  const std::uint32_t patch_w = geom->grid_width / patch;
+  const std::uint32_t patch_rows = patch_h * patch_w;
+  if (patch_rows == 0 || patch_rows % 32 != 0)
+    return Error("Ming-Image patch grid must be a non-zero multiple of 32");
+  auto held = MemberOwner(family, std::move(sources.front()), *geom, construction,
+                          construction_node, construction_cap);
+  if (!held) return Error(held.error());
+  const auto& first = **held;
+  const std::uint32_t text_rows = first.request.text_rows;
+  const std::uint32_t query_tokens = p.mlp.query_tokens;
+  std::uint32_t cap_ori = 0;
+  std::uint32_t mllm_total = 0;
+  if (__builtin_add_overflow(text_rows, query_tokens, &cap_ori) ||
+      __builtin_add_overflow(cap_ori, std::uint32_t{2}, &mllm_total))
+    return Error("Ming-Image MLLM sequence length overflows");
+  const std::uint32_t cap_pad = (32U - (cap_ori % 32U)) % 32U;
+  std::uint32_t cap_total = 0;
+  std::uint32_t cap2_padded = 0;
+  std::uint32_t joint_total = 0;
+  if (__builtin_add_overflow(cap_ori, cap_pad, &cap_total) ||
+      __builtin_add_overflow(text_rows, cap_pad, &cap2_padded) ||
+      __builtin_add_overflow(patch_rows, cap_total, &joint_total))
+    return Error("Ming-Image joint sequence length overflows");
+  const std::uint32_t patch_channels = p.vae.z_dim * patch * patch;
+
+  ImageRequest out;
+  out.keep = *held;
+  out.layout = RequestLayoutDigest(*family->mapping, first.request, first.source.drop);
+  base::Sha256 identity;
+  identity.Update(base::ToHex(out.layout));
+  identity.Update(std::as_bytes(std::span(first.source.prompt)));
+  identity.Update(std::as_bytes(std::span(first.source.noise)));
+  identity.Update(std::as_bytes(std::span(first.sigmas)));
+  identity.Update(std::as_bytes(std::span(first.timesteps)));
+  out.identity = identity.Finish();
+
+  // Ports:
+  // 0: query_tokens [1, 256, 2048, 1]
+  // 1: directvlm_in [1, L_text, 6144, 1]
+  // 2: hs20_query [1, 256, 2048, 1]
+  // 3: cap_feats_2_padded [1, L_text + cap_pad, 3840, 1]
+  // 4: conn_in [1, 256, 1536, 1]
+  // 5: conn_out [1, 256, 1536, 1]
+  // 6: cap_feats [1, 256, 2560, 1]
+  // 7: latents_patched [1, patch_rows, 64, 1] (initial noise packed 2x2)
+  // 8: latents_unpatched [1, latent_rows, 16, 1]
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, query_tokens, p.text.width, 1})), 0, {}});
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, text_rows, p.text.width * 3, 1})), 0, {}});
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, query_tokens, p.text.width, 1})), 0, {}});
+  out.ports.push_back({ir::Dense(format::Encoding::kF32,
+                                 ir::ShapeOf({1, cap2_padded, p.mlp.diffusion_inner_dim, 1})),
+                       0,
+                       {}});
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, query_tokens, p.connector.width, 1})),
+       0,
+       {}});
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, query_tokens, p.connector.width, 1})),
+       0,
+       {}});
+  out.ports.push_back({ir::Dense(format::Encoding::kF32,
+                                 ir::ShapeOf({1, query_tokens, p.mlp.diffusion_c_input_dim, 1})),
+                       0,
+                       {}});
+  auto& latent = out.ports.emplace_back(ImagePort{
+      ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, patch_rows, patch_channels, 1})), 0, {}});
+  latent.initial.resize(std::size_t{patch_rows} * patch_channels * sizeof(float));
+  const std::uint32_t z_dim = p.vae.z_dim;
+  const std::uint32_t lat_w = first.request.grid_width;
+  for (std::uint32_t ht = 0; ht < patch_h; ++ht)
+    for (std::uint32_t wt = 0; wt < patch_w; ++wt) {
+      const std::size_t dst_row = std::size_t{ht} * patch_w + wt;
+      for (std::uint32_t py = 0; py < patch; ++py)
+        for (std::uint32_t px = 0; px < patch; ++px) {
+          const std::size_t src_row = std::size_t{(ht * patch) + py} * lat_w + ((wt * patch) + px);
+          for (std::uint32_t c = 0; c < z_dim; ++c) {
+            const float val = md::FromBf16(first.source.noise[src_row * z_dim + c]);
+            if (!std::isfinite(val)) return Error("image source noise is not finite");
+            const std::size_t dst_c = std::size_t{((py * patch) + px) * z_dim} + c;
+            std::memcpy(latent.initial.data() + ((dst_row + patch_rows * dst_c) * sizeof(float)),
+                        &val, sizeof(float));
+          }
+        }
+    }
+  out.ports.push_back(
+      {ir::Dense(format::Encoding::kF32, ir::ShapeOf({1, first.request.rows, z_dim, 1})), 0, {}});
+
+  const std::uint32_t steps = first.request.steps;
+  out.sequence.reserve(std::size_t{steps} + 7);
+  for (std::uint32_t s = 0; s < 5; ++s) out.sequence.push_back({s, 0});
+  for (std::uint32_t iter = 0; iter < steps; ++iter) out.sequence.push_back({5, iter});
+  out.sequence.push_back({6, 0});
+  out.sequence.push_back({7, 0});
+  out.first_output = 5;
+
+  out.fill = [held = *held, text_rows, query_tokens, mllm_total, cap_ori, cap_pad, cap_total,
+              patch_h, patch_w, patch_rows,
+              joint_total](const ImageInvocation& inv, std::size_t slot,
+                           std::span<std::byte> bytes) -> Status {
+    const auto& profile = held->family->profile;
+    const auto put = [&]<typename T>(std::size_t at, T value) {
+      std::memcpy(bytes.data() + at * sizeof(T), &value, sizeof(T));
+    };
+    const auto exact = [&](std::uint64_t count) {
+      return count <= SIZE_MAX / 4 && bytes.size() == count * 4;
+    };
+    if (inv.stage == 0) {
+      // mlp_query: query_ids [0..query_tokens-1]
+      if (slot == 0 && exact(query_tokens)) {
+        for (std::uint32_t i = 0; i < query_tokens; ++i) put(i, static_cast<std::int32_t>(i));
+        return {};
+      }
+      return Error("Ming mlp_query host input slot differs");
+    }
+    if (inv.stage == 1) {
+      // mllm: slot 0 = prompt_ids + [157158, 256*157157, 157159], slot 2 = mrope_pos,
+      // slot 3 = causal_mask, slot 4 = router_mask.
+      if (slot == 0 && exact(mllm_total)) {
+        for (std::uint32_t i = 0; i < text_rows; ++i) put(i, held->source.prompt[i]);
+        put(text_rows, std::int32_t{157158});
+        for (std::uint32_t k = 0; k < query_tokens; ++k)
+          put(text_rows + 1 + k, std::int32_t{157157});
+        put(text_rows + 1 + query_tokens, std::int32_t{157159});
+        return {};
+      }
+      if (slot == 2 && exact(4ULL * mllm_total)) {
+        const auto pos = md::MingMllmPositions(text_rows, query_tokens);
+        for (std::uint32_t r = 0; r < mllm_total; ++r)
+          for (std::uint32_t a = 0; a < 4; ++a) put(r + std::size_t{mllm_total} * a, pos[r][a]);
+        return {};
+      }
+      if (slot == 3 && exact(std::uint64_t{mllm_total} * mllm_total)) {
+        for (std::uint32_t q = 0; q < mllm_total; ++q)
+          for (std::uint32_t k = 0; k < mllm_total; ++k)
+            put(k + std::size_t{mllm_total} * q, k <= q ? 0.0f : -INFINITY);
+        return {};
+      }
+      if (slot == 4 && exact(mllm_total)) {
+        for (std::uint32_t r = 0; r < mllm_total; ++r)
+          put(r, (r >= text_rows + 1 && r < text_rows + 1 + query_tokens) ? 1.0f : 0.0f);
+        return {};
+      }
+      return Error("Ming mllm host input slot differs");
+    }
+    if (inv.stage == 2) {
+      // mlp_pre: optional slot 2 = cap_pad zero rows
+      if (slot == 2 && cap_pad > 0 &&
+          exact(std::uint64_t{cap_pad} * profile.mlp.diffusion_inner_dim)) {
+        std::memset(bytes.data(), 0, bytes.size());
+        return {};
+      }
+      return Error("Ming mlp_pre host input slot differs");
+    }
+    if (inv.stage == 3) {
+      // connector: slot 1 = positions [0..255], slot 2 = all-zero non-causal mask
+      if (slot == 1 && exact(query_tokens)) {
+        for (std::uint32_t i = 0; i < query_tokens; ++i) put(i, static_cast<std::int32_t>(i));
+        return {};
+      }
+      if (slot == 2 && exact(std::uint64_t{query_tokens} * query_tokens)) {
+        std::memset(bytes.data(), 0, bytes.size());
+        return {};
+      }
+      return Error("Ming connector host input slot differs");
+    }
+    if (inv.stage == 5) {
+      // transformer:
+      // slot 2 = timestep_sinusoid [1,1,256,1]
+      // slot 3 = noise_pos [patch_rows,3], slot 4 = noise_mask [patch_rows,patch_rows]
+      // slot 5 = ctx_pos [cap_total,3], slot 6 = ctx_mask [cap_total,cap_total]
+      // slot 7 = joint_pos [joint_total,3], slot 8 = joint_mask [joint_total,joint_total]
+      // slot 10 = euler_delta [1] = -(sigma_next - sigma)
+      if (slot == 2 && inv.iteration < held->request.steps &&
+          exact(profile.denoiser.timestep_dim)) {
+        const auto sin_vec =
+            md::MingTimestepSinusoid(profile.denoiser, held->sigmas[inv.iteration]);
+        std::memcpy(bytes.data(), sin_vec.data(), bytes.size());
+        return {};
+      }
+      if (slot == 3 && exact(3ULL * patch_rows)) {
+        const auto t_img = static_cast<std::int32_t>(cap_total + 1);
+        for (std::uint32_t ht = 0; ht < patch_h; ++ht)
+          for (std::uint32_t wt = 0; wt < patch_w; ++wt) {
+            const std::size_t r = std::size_t{ht} * patch_w + wt;
+            put(r, t_img);
+            put(r + patch_rows, static_cast<std::int32_t>(ht));
+            put(r + (2 * std::size_t{patch_rows}), static_cast<std::int32_t>(wt));
+          }
+        return {};
+      }
+      if (slot == 4 && exact(std::uint64_t{patch_rows} * patch_rows)) {
+        std::memset(bytes.data(), 0, bytes.size());
+        return {};
+      }
+      if (slot == 5 && exact(3ULL * cap_total)) {
+        for (std::uint32_t r = 0; r < cap_total; ++r) {
+          put(r, static_cast<std::int32_t>(r + 1));
+          put(r + cap_total, std::int32_t{0});
+          put(r + (2 * std::size_t{cap_total}), std::int32_t{0});
+        }
+        return {};
+      }
+      if (slot == 6 && exact(std::uint64_t{cap_total} * cap_total)) {
+        std::memset(bytes.data(), 0, bytes.size());
+        if (cap_pad > 0) {
+          for (std::uint32_t q = 0; q < cap_total; ++q)
+            for (std::uint32_t k = cap_ori; k < cap_total; ++k)
+              put(k + std::size_t{cap_total} * q, -INFINITY);
+        }
+        return {};
+      }
+      if (slot == 7 && exact(3ULL * joint_total)) {
+        const auto t_img = static_cast<std::int32_t>(cap_total + 1);
+        for (std::uint32_t ht = 0; ht < patch_h; ++ht)
+          for (std::uint32_t wt = 0; wt < patch_w; ++wt) {
+            const std::size_t r = std::size_t{ht} * patch_w + wt;
+            put(r, t_img);
+            put(r + joint_total, static_cast<std::int32_t>(ht));
+            put(r + (2 * std::size_t{joint_total}), static_cast<std::int32_t>(wt));
+          }
+        for (std::uint32_t c = 0; c < cap_total; ++c) {
+          const std::size_t r = std::size_t{patch_rows} + c;
+          put(r, static_cast<std::int32_t>(c + 1));
+          put(r + joint_total, std::int32_t{0});
+          put(r + (2 * std::size_t{joint_total}), std::int32_t{0});
+        }
+        return {};
+      }
+      if (slot == 8 && exact(std::uint64_t{joint_total} * joint_total)) {
+        std::memset(bytes.data(), 0, bytes.size());
+        if (cap_pad > 0) {
+          for (std::uint32_t q = 0; q < joint_total; ++q)
+            for (std::uint32_t k = patch_rows + cap_ori; k < joint_total; ++k)
+              put(k + std::size_t{joint_total} * q, -INFINITY);
+        }
+        return {};
+      }
+      if (slot == 10 && inv.iteration < held->request.steps && exact(1)) {
+        // noise_pred = -model_out; x_{t+1} = x_t + (sigma_next - sigma) * noise_pred
+        //          = x_t + (-(sigma_next - sigma)) * model_out.
+        const float dt = -(held->sigmas[inv.iteration + 1] - held->sigmas[inv.iteration]);
+        put(0, dt);
+        return {};
+      }
+      return Error("Ming transformer host input slot differs");
+    }
+    return Error("Ming host input does not match stage recipe");
+  };
+
+  out.finish =
+      [held = *held](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+    const auto decoded = held->pixels.size() * sizeof(float);
+    if (bytes.size() != decoded) return Error("Ming final output extent differs");
+    const auto pixels = static_cast<std::size_t>(held->request.pixels);
+    for (std::size_t c = 0; c < 4; ++c)
+      for (std::size_t i = 0; i < pixels; ++i) {
+        float value = 0;
+        std::memcpy(&value, bytes.data() + ((c * pixels + i) * 4), 4);
+        if (!std::isfinite(value)) return Error("image decoded output is not finite");
+        const float scaled = (std::clamp(value, -1.F, 1.F) * .5F + .5F) * 255.F;
+        const auto lo = static_cast<unsigned>(std::floor(scaled));
+        const auto rounded =
+            lo + static_cast<unsigned>(scaled - static_cast<float>(lo) > .5F ||
+                                       (scaled - static_cast<float>(lo) == .5F && lo % 2));
+        held->pixels[i * 4 + c] = static_cast<std::byte>(rounded);
+      }
+    if (!held->source.output.empty()) {
+      auto directory = platform::OpenPrivateDirectory(-1, held->source.output.c_str());
+      if (!directory) return Error("image output directory: " + std::to_string(directory.error()));
+      const artifact::FileDescriptor output_directory(*directory);
+      const std::string_view rgba(reinterpret_cast<const char*>(held->pixels.data()),
+                                  held->pixels.size());
+      if (auto written = platform::ReplacePrivateFile(output_directory.get(), "image.rgba8", rgba);
+          !written)
+        return Error("image output write: " + std::to_string(written.error()));
+    }
+    return base::ToHex(base::Sha256().Update(held->pixels).Finish());
+  };
+  return out;
+}
 }  // namespace
 
 std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
@@ -879,8 +1203,12 @@ std::expected<ImageRequest, std::string> ComponentImageGenerationRequest(
     const ModelSettings& settings, std::shared_ptr<en::ExecutionMetadataAllowance> construction,
     en::PagedNode* construction_node, std::uint64_t construction_cap) {
   if (!family || !family->mapping) return Error("image request has no admitted family");
-  const auto& p = family->profile;
   if (!construction) return Error("image request lacks its paid caller owner");
+  if (family->mapping->architecture == "MingImagePipeline") {
+    return ComponentMingImageRequest(family, std::move(sources), settings, std::move(construction),
+                                     construction_node, construction_cap);
+  }
+  const auto& p = family->profile;
   const bool any_edit = std::ranges::any_of(
       sources, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
   if (any_edit) {
@@ -1108,7 +1436,7 @@ std::expected<std::vector<md::ImageTensor>, std::string> StoredImageTensors(
     const auto found = std::ranges::find_if(source.tensors, [&](const spec::SourceTensor& tensor) {
       return tensor.name == name && tensor.part == format::PartRole::kData;
     });
-    if (found == source.tensors.end() || found->experts || found->format.shape.rank == 0 ||
+    if (found == source.tensors.end() || found->format.shape.rank == 0 ||
         found->format.shape.rank > 4)
       return Error(std::format("stored image role {} has no supported source tensor", name));
     std::vector<std::uint64_t> shape;
@@ -1396,9 +1724,10 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
     stage.pipeline_stage = role;
     stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
       const auto at = held->resources[i].find(ref);
-      return part == format::PartRole::kData && at != held->resources[i].end()
-                 ? held->model->weights[role]->resource_address(at->second)
-                 : std::uint64_t{0};
+      if (part != format::PartRole::kData || at == held->resources[i].end())
+        return std::uint64_t{0};
+      return ref.expert_array ? held->model->weights[role]->array_address(at->second)
+                              : held->model->weights[role]->resource_address(at->second);
     };
     stage.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
     if (i < k_count) {
@@ -1441,21 +1770,425 @@ std::expected<ImageGeometry, std::string> ComponentImageEditGeometry(
   out.identity = identity.Finish();
   return out;
 }
+
+std::expected<ImageGeometry, std::string> ComponentMingImageGeometry(
+    const std::shared_ptr<ImageGenerationSource>& source,
+    std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
+    std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+  auto model = source ? source->prepared.lock() : nullptr;
+  if (!model || !construction || !model->family)
+    return Error("Ming image geometry requires the retained model source");
+  if (request_sources.size() != 1) return Error("Ming-Image runs one image per staged generation");
+  if (!request_sources.front().condition_images.empty() || request_sources.front().drop != 0)
+    return Error("Ming-Image does not support reference images or prompt drop");
+  const auto& p = model->family->profile;
+  auto geom_res = RequestOf(request_sources.front(), settings, p);
+  if (!geom_res) return Error(geom_res.error());
+  const auto& geom = *geom_res;
+  const std::uint32_t patch = p.denoiser.patch_size;
+  if (patch != 2 || geom.grid_width % patch != 0 || geom.grid_height % patch != 0)
+    return Error("Ming-Image dimensions must be divisible by spatial_factor * patch_size");
+  const std::uint32_t patch_h = geom.grid_height / patch;
+  const std::uint32_t patch_w = geom.grid_width / patch;
+  const std::uint32_t patch_rows = patch_h * patch_w;
+  if (patch_rows == 0 || patch_rows % 32 != 0)
+    return Error("Ming-Image patch grid must be a non-zero multiple of 32");
+  const std::uint32_t text_rows = geom.text_rows;
+  const std::uint32_t query_tokens = p.mlp.query_tokens;
+  std::uint32_t cap_ori = 0;
+  std::uint32_t mllm_total = 0;
+  if (__builtin_add_overflow(text_rows, query_tokens, &cap_ori) ||
+      __builtin_add_overflow(cap_ori, std::uint32_t{2}, &mllm_total))
+    return Error("Ming-Image MLLM sequence length overflows");
+  const std::uint32_t cap_pad = (32U - (cap_ori % 32U)) % 32U;
+  std::uint32_t cap_total = 0;
+  std::uint32_t cap2_padded = 0;
+  std::uint32_t joint_total = 0;
+  if (__builtin_add_overflow(cap_ori, cap_pad, &cap_total) ||
+      __builtin_add_overflow(text_rows, cap_pad, &cap2_padded) ||
+      __builtin_add_overflow(patch_rows, cap_total, &joint_total))
+    return Error("Ming-Image joint sequence length overflows");
+  const std::uint32_t patch_channels = p.vae.z_dim * patch * patch;
+  constexpr std::size_t kStageCount = 8;
+
+  std::uint64_t geometry_bytes = 0;
+  if (__builtin_add_overflow(2 * sizeof(ImageGeometryOwner) + 2 * sizeof(ImageGeometry) +
+                                 2 * kStageCount * (sizeof(ImageStage) + 256) + 16384,
+                             model->stored_spec_bytes, &geometry_bytes))
+    return Error("Ming image geometry allowance overflows");
+  if (!ChargeExecutionMetadata(construction, geometry_bytes, source->construction_node,
+                               source->construction_cap))
+    return Error("Ming image geometry mapping is not prepaid");
+
+  auto held = std::make_shared<ImageGeometryOwner>();
+  held->paid.allowance = construction;
+  held->paid.bytes = geometry_bytes;
+  held->paid.node = source->construction_node;
+  held->paid.cap = source->construction_cap;
+  held->model = model;
+
+  const auto drop = request_sources.front().drop;
+  auto prepared_request =
+      ComponentMingImageRequest(model->family, std::move(request_sources), settings, construction,
+                                source->construction_node, source->construction_cap);
+  if (!prepared_request) return Error(prepared_request.error());
+
+  // Helper to construct tiny sub-stage ModelSpecs for mlp_query, mlp_pre, mlp_post, unpatchify.
+  const auto make_mlp_query_spec = [&]() -> spec::ModelSpec {
+    spec::ModelSpec s{.pipeline = spec::PipelineKind::kImage};
+    spec::Stage st{.name = "mlp_query", .role = spec::StageRole::kTextEncoder, .artifact = 0};
+    st.stream.width = p.text.width;
+    spec::Layer layer;
+    layer.components.push_back(
+        {.kind = "embedding.token",
+         .version = 1,
+         .weights = {{.role = "table", .tensor = "query_tokens_dict.16x16"}}});
+    st.layers.push_back(std::move(layer));
+    st.links.push_back({.input = 0});
+    st.exports.push_back(1);
+    s.stages.push_back(std::move(st));
+    spec::Canonicalize(s);
+    return s;
+  };
+  const auto make_mlp_pre_spec = [&]() -> spec::ModelSpec {
+    spec::ModelSpec s{.pipeline = spec::PipelineKind::kImage};
+    spec::Stage st{.name = "mlp_pre", .role = spec::StageRole::kTextEncoder, .artifact = 0};
+    st.stream.width = p.text.width;
+    spec::Layer layer;
+    // 0: norm.rms on directvlm_in (StageInput)
+    layer.components.push_back(
+        {.kind = "norm.rms",
+         .version = 1,
+         .params = {{.name = "channels", .value = std::int64_t{p.text.width * 3}},
+                    {.name = "eps", .value = 1.0e-5},
+                    {.name = "norm_zero_centered", .value = false}},
+         .weights = {{.role = "weight", .tensor = "proj_directvlm.0.weight"}}});
+    // 1: projection.spatial 6144 -> 3840
+    layer.components.push_back(
+        {.kind = "projection.spatial",
+         .version = 1,
+         .params = {{.name = "bias", .value = true},
+                    {.name = "gelu", .value = false},
+                    {.name = "in_channels", .value = std::int64_t{p.text.width * 3}},
+                    {.name = "out_channels", .value = std::int64_t{p.mlp.diffusion_inner_dim}},
+                    {.name = "silu", .value = false}},
+         .weights = {{.role = "bias", .tensor = "proj_directvlm.1.bias"},
+                     {.role = "weight", .tensor = "proj_directvlm.1.weight"}}});
+    // 2: projection.spatial 2048 -> 1536 (on H(0) = hs20_query)
+    layer.components.push_back(
+        {.kind = "projection.spatial",
+         .version = 1,
+         .params = {{.name = "bias", .value = true},
+                    {.name = "gelu", .value = false},
+                    {.name = "in_channels", .value = std::int64_t{p.text.width}},
+                    {.name = "out_channels", .value = std::int64_t{p.connector.width}},
+                    {.name = "silu", .value = false}},
+         .weights = {{.role = "bias", .tensor = "proj_in.bias"},
+                     {.role = "weight", .tensor = "proj_in.weight"}}});
+    st.links.push_back({.input = 0});
+    st.links.push_back({.input = 1});
+    st.links.push_back({.input = 0, .input_port = 0});
+    if (cap_pad > 0) {
+      // 3: concat.spatial(axis=1) of cap_feats_2 (1 -> value 2) + zero pad (H(1))
+      layer.components.push_back({.kind = "concat.spatial",
+                                  .version = 1,
+                                  .params = {{.name = "axis", .value = std::int64_t{1}}}});
+      st.links.push_back({.input = 2, .auxiliary_port = 1});
+      st.exports = {4, 3};
+    } else {
+      st.exports = {2, 3};
+    }
+    st.layers.push_back(std::move(layer));
+    s.stages.push_back(std::move(st));
+    spec::Canonicalize(s);
+    return s;
+  };
+  const auto make_mlp_post_spec = [&]() -> spec::ModelSpec {
+    spec::ModelSpec s{.pipeline = spec::PipelineKind::kImage};
+    spec::Stage st{.name = "mlp_post", .role = spec::StageRole::kTextEncoder, .artifact = 0};
+    st.stream.width = p.connector.width;
+    spec::Layer layer;
+    layer.components.push_back(
+        {.kind = "projection.spatial",
+         .version = 1,
+         .params = {{.name = "bias", .value = true},
+                    {.name = "gelu", .value = false},
+                    {.name = "in_channels", .value = std::int64_t{p.connector.width}},
+                    {.name = "out_channels", .value = std::int64_t{p.mlp.diffusion_c_input_dim}},
+                    {.name = "silu", .value = false}},
+         .weights = {{.role = "bias", .tensor = "proj_out.bias"},
+                     {.role = "weight", .tensor = "proj_out.weight"}}});
+    st.layers.push_back(std::move(layer));
+    st.links.push_back({.input = 0});
+    st.exports = {1};
+    s.stages.push_back(std::move(st));
+    spec::Canonicalize(s);
+    return s;
+  };
+  const auto make_unpatchify_spec = [&]() -> spec::ModelSpec {
+    spec::ModelSpec s{.pipeline = spec::PipelineKind::kImage};
+    spec::Stage st{.name = "unpatchify", .role = spec::StageRole::kVae, .artifact = 0};
+    st.stream.width = p.vae.z_dim;
+    spec::Layer layer;
+    layer.components.push_back({.kind = "unpatchify.spatial",
+                                .version = 1,
+                                .params = {{.name = "channels", .value = std::int64_t{p.vae.z_dim}},
+                                           {.name = "grid_h", .value = std::int64_t{patch_h}},
+                                           {.name = "grid_w", .value = std::int64_t{patch_w}},
+                                           {.name = "patch_h", .value = std::int64_t{patch}},
+                                           {.name = "patch_w", .value = std::int64_t{patch}}}});
+    st.layers.push_back(std::move(layer));
+    st.links.push_back({.input = 0});
+    st.exports = {1};
+    s.stages.push_back(std::move(st));
+    spec::Canonicalize(s);
+    return s;
+  };
+
+  struct PlannedMingStage {
+    std::uint16_t role = 0;  // index in model->weights: 0 conn, 1 mllm, 2 mlp, 3 flow, 4 vae
+    format::Encoding input_encoding = format::Encoding::kF32;
+    std::expected<spec::ModelSpec, std::string> mapping;
+    std::vector<co::SpatialOwner> owners;
+    std::vector<co::SpatialInput> inputs;
+  };
+  std::vector<PlannedMingStage> planned;
+  planned.reserve(kStageCount);
+
+  // Stage 0: mlp_query (role 2)
+  planned.push_back({.role = 2,
+                     .input_encoding = format::Encoding::kI32,
+                     .mapping = make_mlp_query_spec(),
+                     .owners = {{0, {1, query_tokens, 1, 1}}},
+                     .inputs = {}});
+  // Stage 1: mllm (role 1)
+  {
+    const std::array<spec::StageScalar, 4> mllm_scalars{{
+        {"mllm_prefix_rows", std::int64_t{text_rows + 1}},
+        {"mllm_suffix_start", std::int64_t{text_rows + 1 + query_tokens}},
+        {"mllm_text_rows", std::int64_t{text_rows}},
+        {"mllm_total_rows", std::int64_t{mllm_total}},
+    }};
+    planned.push_back({.role = 1,
+                       .input_encoding = format::Encoding::kI32,
+                       .mapping = spec::BindStageScalars(model->stored_specs[1], mllm_scalars),
+                       .owners = {{0, {1, mllm_total, 1, 1}}},
+                       .inputs = {{0, 0, {1, query_tokens, p.text.width, 1}},
+                                  {0, 1, {mllm_total, 4, 1, 1}, format::Encoding::kI32},
+                                  {0, 2, {mllm_total, mllm_total, 1, 1}},
+                                  {0, 3, {1, mllm_total, 1, 1}}}});
+  }
+  // Stage 2: mlp_pre (role 2)
+  {
+    std::vector<co::SpatialInput> pre_inputs{{0, 0, {1, query_tokens, p.text.width, 1}}};
+    if (cap_pad > 0) pre_inputs.push_back({0, 1, {1, cap_pad, p.mlp.diffusion_inner_dim, 1}});
+    planned.push_back({.role = 2,
+                       .input_encoding = format::Encoding::kF32,
+                       .mapping = make_mlp_pre_spec(),
+                       .owners = {{0, {1, text_rows, p.text.width * 3, 1}}},
+                       .inputs = std::move(pre_inputs)});
+  }
+  // Stage 3: connector (role 0)
+  planned.push_back({.role = 0,
+                     .input_encoding = format::Encoding::kF32,
+                     .mapping = model->stored_specs[0],
+                     .owners = {{0, {1, query_tokens, p.connector.width, 1}}},
+                     .inputs = {{0, 0, {query_tokens, 1, 1, 1}, format::Encoding::kI32},
+                                {0, 1, {query_tokens, query_tokens, 1, 1}}}});
+  // Stage 4: mlp_post (role 2)
+  planned.push_back({.role = 2,
+                     .input_encoding = format::Encoding::kF32,
+                     .mapping = make_mlp_post_spec(),
+                     .owners = {{0, {1, query_tokens, p.connector.width, 1}}},
+                     .inputs = {}});
+  // Stage 5: transformer (role 3)
+  {
+    const std::array<spec::StageScalar, 2> flow_scalars{{
+        {"joint_rows", std::int64_t{joint_total}},
+        {"latent_rows", std::int64_t{patch_rows}},
+    }};
+    planned.push_back({.role = 3,
+                       .input_encoding = format::Encoding::kF32,
+                       .mapping = spec::BindStageScalars(model->stored_specs[3], flow_scalars),
+                       .owners = {{0, {1, query_tokens, p.mlp.diffusion_c_input_dim, 1}}},
+                       .inputs = {{0, 0, {1, patch_rows, patch_channels, 1}},
+                                  {0, 1, {1, 1, p.denoiser.timestep_dim, 1}},
+                                  {0, 2, {patch_rows, 3, 1, 1}, format::Encoding::kI32},
+                                  {0, 3, {patch_rows, patch_rows, 1, 1}},
+                                  {0, 4, {cap_total, 3, 1, 1}, format::Encoding::kI32},
+                                  {0, 5, {cap_total, cap_total, 1, 1}},
+                                  {0, 6, {joint_total, 3, 1, 1}, format::Encoding::kI32},
+                                  {0, 7, {joint_total, joint_total, 1, 1}},
+                                  {0, 8, {1, cap2_padded, p.mlp.diffusion_inner_dim, 1}},
+                                  {0, 9, {1, 1, 1, 1}}}});
+  }
+  // Stage 6: unpatchify (role 4, zero weights)
+  planned.push_back({.role = 4,
+                     .input_encoding = format::Encoding::kF32,
+                     .mapping = make_unpatchify_spec(),
+                     .owners = {{0, {1, patch_rows, patch_channels, 1}}},
+                     .inputs = {}});
+  // Stage 7: vae (role 4)
+  {
+    const ImageStageGeometry stage_geometry{geom.width, geom.height, geom.prompt_rows, drop};
+    planned.push_back({.role = 4,
+                       .input_encoding = format::Encoding::kF32,
+                       .mapping = BindImageStage(model->stored_specs[4], p, stage_geometry),
+                       .owners = {{0, {1, geom.rows, p.vae.z_dim, 1}}},
+                       .inputs = {}});
+  }
+
+  held->roles.resize(kStageCount);
+  held->resources.resize(kStageCount);
+  held->graphs.resize(kStageCount);
+  held->compiler_memo_bytes.resize(kStageCount);
+  for (std::size_t i = 0; i < kStageCount; ++i) {
+    auto& s = planned[i];
+    const auto role = s.role;
+    held->roles[i] = role;
+    if (!s.mapping) return Error(s.mapping.error());
+    std::size_t ports = 0;
+    if (__builtin_add_overflow(s.inputs.size(), s.owners.size(), &ports))
+      return Error("Ming compiler port inventory overflows");
+    auto compiler = CompilerBound(*s.mapping, model->source_tensors[role].size(), ports);
+    if (!compiler) return Error(compiler.error());
+    if (compiler->bytes > model->compiler_limits[role]) {
+      if (!model->paid.Add(compiler->bytes - model->compiler_limits[role]))
+        return Error("Ming compiler owners are not prepaid");
+      model->compiler_limits[role] = compiler->bytes;
+    }
+    held->compiler_memo_bytes[i] = compiler->memo;
+    ir::InferenceScope inference(compiler->memo);
+    const std::array<std::span<const co::BoundTensor>, 1> tables{model->tables[role]};
+    auto graph = co::BuildSpatialStep(
+        *s.mapping, tables, s.owners,
+        {[construction, source](std::uint64_t bytes) {
+           return ChargeExecutionMetadata(construction, bytes, source->construction_node,
+                                          source->construction_cap);
+         },
+         [construction](std::uint64_t bytes) { construction->Release(bytes); }},
+        {.links = s.mapping->stages[0].links,
+         .reference_buffers = false,
+         .input_encoding = s.input_encoding,
+         .exports = s.mapping->stages[0].exports,
+         .inputs = s.inputs,
+         .sink_layouts = SinksLayouts(model->policy),
+         .stage = role});
+    if (!graph) return Error(std::format("Ming stage {}: {}", i, graph.error()));
+    const auto& role_artifact = model->weights[role]->artifact();
+    for (const auto& weight : graph->weights()) {
+      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
+        return Error("Ming source part contract changed");
+      if (weight.ref.expert_array) {
+        const auto arr_idx = role_artifact.FindExpertArray(weight.parts[0].first);
+        if (!arr_idx) return Error("Ming graph names an unbound expert array");
+        held->resources[i].emplace(weight.ref, *arr_idx);
+        if (role < model->role_expert_pitches.size() &&
+            *arr_idx < model->role_expert_pitches[role].size()) {
+          model->expert_pitch[weight.ref] = model->role_expert_pitches[role][*arr_idx];
+        }
+        continue;
+      }
+      auto found = std::ranges::find(model->source_tensors[role], weight.parts[0].first,
+                                     &md::ImageTensor::name);
+      if (found == model->source_tensors[role].end())
+        return Error("Ming graph names an unbound source role");
+      const auto index = static_cast<std::size_t>(found - model->source_tensors[role].begin());
+      held->resources[i].emplace(weight.ref, model->resource_ids[role][index]);
+    }
+    held->graphs[i] = std::make_shared<co::SpatialGraph>(std::move(*graph));
+  }
+
+  ImageGeometry out;
+  out.keep = held;
+  base::Sha256 identity;
+  identity.Update(source->composition->id());
+  for (const auto& graph : held->graphs) identity.Update(base::ToHex(graph->graph().Digest()));
+  out.request = std::move(*prepared_request);
+  for (std::size_t i = 0; i < kStageCount; ++i) {
+    const auto role = held->roles[i];
+    ImageStage stage;
+    stage.graph = held->graphs[i];
+    stage.compiler_memo_bytes = held->compiler_memo_bytes[i];
+    auto numerical = AdmittedImageNumerics(
+        model->family->spec, *source->composition, stage.graph->graph(), *planned[i].mapping, role,
+        model->backend->device(), model->backend->Backend().ConstructionFunding());
+    if (!numerical) return Error(numerical.error());
+    stage.numerical = std::move(*numerical);
+    stage.weights = role;
+    stage.pipeline_stage = role;
+    stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
+      const auto at = held->resources[i].find(ref);
+      if (part != format::PartRole::kData || at == held->resources[i].end())
+        return std::uint64_t{0};
+      return ref.expert_array ? held->model->weights[role]->array_address(at->second)
+                              : held->model->weights[role]->resource_address(at->second);
+    };
+    stage.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
+    switch (i) {
+      case 0:  // mlp_query
+        stage.inputs = {{}};
+        stage.outputs = {0};
+        break;
+      case 1:  // mllm
+        stage.inputs = {{}, 0, {}, {}, {}};
+        stage.outputs = {1, 2};
+        break;
+      case 2:  // mlp_pre
+        if (cap_pad > 0)
+          stage.inputs = {1, 2, {}};
+        else
+          stage.inputs = {1, 2};
+        stage.outputs = {3, 4};
+        break;
+      case 3:  // connector
+        stage.inputs = {4, {}, {}};
+        stage.outputs = {5};
+        break;
+      case 4:  // mlp_post
+        stage.inputs = {5};
+        stage.outputs = {6};
+        break;
+      case 5:  // transformer
+        stage.observation = 1;
+        stage.inputs = {6, 7, {}, {}, {}, {}, {}, {}, {}, 3, {}};
+        stage.outputs = {{}, 7};
+        stage.invariant = {0, 3, 4, 5, 6, 7, 8, 9};
+        break;
+      case 6:  // unpatchify
+        stage.inputs = {7};
+        stage.outputs = {8};
+        break;
+      case 7:  // vae
+        stage.inputs = {8};
+        stage.outputs = {{}};
+        break;
+    }
+    if (stage.numerical) identity.Update(std::as_bytes(std::span(stage.numerical->digest())));
+    out.stages.push_back(std::move(stage));
+  }
+  out.identity = identity.Finish();
+  return out;
+}
 }  // namespace
 
 std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     const std::shared_ptr<ImageGenerationSource>& source,
     std::vector<ImageGenerationRequest>&& request_sources, const ModelSettings& settings,
     std::shared_ptr<en::ExecutionMetadataAllowance> construction) {
+  auto model = source ? source->prepared.lock() : nullptr;
+  if (!model || !construction || !model->family)
+    return Error("image geometry requires the retained model source");
+  if (model->family->mapping->architecture == "MingImagePipeline") {
+    return ComponentMingImageGeometry(source, std::move(request_sources), settings,
+                                      std::move(construction));
+  }
   const bool any_edit = std::ranges::any_of(
       request_sources, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
   if (any_edit) {
     return ComponentImageEditGeometry(source, std::move(request_sources), settings,
                                       std::move(construction));
   }
-  auto model = source ? source->prepared.lock() : nullptr;
-  if (!model || !construction || !model->family)
-    return Error("image geometry requires the retained model source");
   const auto& p = model->family->profile;
   auto checked = BatchOf(request_sources, settings, p);
   if (!checked) return Error(checked.error());
@@ -1623,9 +2356,10 @@ std::expected<ImageGeometry, std::string> ComponentImageGenerationGeometry(
     if (i != role) stage.pipeline_stage = role;
     stage.addresses.weight = [held, i, role](const ir::WeightRef& ref, format::PartRole part) {
       const auto at = held->resources[i].find(ref);
-      return part == format::PartRole::kData && at != held->resources[i].end()
-                 ? held->model->weights[role]->resource_address(at->second)
-                 : std::uint64_t{0};
+      if (part != format::PartRole::kData || at == held->resources[i].end())
+        return std::uint64_t{0};
+      return ref.expert_array ? held->model->weights[role]->array_address(at->second)
+                              : held->model->weights[role]->resource_address(at->second);
     };
     stage.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
     std::size_t per_owner = 0;
@@ -1696,7 +2430,7 @@ EngineImageBuild ComponentImageGenerationBuild(
     for (const auto& weights : source->weights)
       if (!weights || !weights->opened()) return Error("image source artifact is not open");
     if (!source->family) {
-      std::array<const artifact::Artifact*, 3> opened{};
+      std::vector<const artifact::Artifact*> opened(source->weights.size());
       for (std::size_t i = 0; i < opened.size(); ++i) opened[i] = &source->weights[i]->artifact();
       auto family = ReadImageFamily(*source->composition, opened);
       if (!family) return Error(family.error());
@@ -1704,8 +2438,9 @@ EngineImageBuild ComponentImageGenerationBuild(
     }
     const auto& family = *source->family;
     const auto& p = family.profile;
+    const std::size_t comp_count = family.mapping->components.size();
     if (source->composition->architecture() != family.mapping->architecture ||
-        family.mapping->components.size() != 3)
+        source->weights.size() != comp_count || (comp_count != 3 && comp_count != 5))
       return Error("image generation requires the complete paid source envelope");
     auto request = RequestOf(*source, settings, p);
     if (!request) return Error(request.error());
@@ -1723,20 +2458,29 @@ EngineImageBuild ComponentImageGenerationBuild(
     held->paid.cap = source->construction_cap;
     held->source = source;
     held->family = source->family;
+    held->source_tensors.resize(comp_count);
+    held->stored_specs.resize(comp_count);
+    held->tables.resize(comp_count);
+    held->resource_ids.resize(comp_count);
+    held->weights.resize(comp_count, nullptr);
+    held->compiler_limits.resize(comp_count, 0);
     auto policy = planner::ParsePolicy(family.mapping->serving->serving_rule->text);
     if (!policy) return Error(std::format("the image planning policy: {}", policy.error()));
     held->policy = std::move(*policy);
-    held->source_tensors[0] = TextEncoderTensors(p.text, family.mapping->names.text);
+    const bool legacy_text =
+        comp_count == 3 && spec::ImportOf(family.mapping->components[0]).recipe == nullptr;
+    if (legacy_text)
+      held->source_tensors[0] = TextEncoderTensors(p.text, family.mapping->names.text);
     const auto& source_tensors = held->source_tensors;
 
-    for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t i = 0; i < comp_count; ++i) {
       const auto& rule = family.mapping->components[i];
       const auto* component = source->composition->Find(rule.role);
       const auto& artifact = source->weights[i]->artifact();
       if (!component || component->artifact != artifact.id() ||
           !std::ranges::contains(rule.architectures, component->architecture))
         return Error("image composition/source artifact identity differs");
-      if (i != 0) {
+      if (!(legacy_text && i == 0)) {
         // The artifact's actual JSON/object inventory pays parsing, retained
         // topology and separately each request copy, including scalar binding
         // strings. Profile block counts cannot bound an arbitrary stored DAG.
@@ -1751,9 +2495,8 @@ EngineImageBuild ComponentImageGenerationBuild(
         if (!source_inventory) return Error(source_inventory.error());
         if (auto checked = co::ValidateSpec(*stored, source_inventory->tensors); !checked)
           return Error(checked.error());
-        const auto role = i == 1 ? spec::StageRole::kDenoiser : spec::StageRole::kVae;
         if (stored->pipeline != spec::PipelineKind::kImage || stored->stages.size() != 1 ||
-            stored->stages[0].role != role)
+            stored->stages[0].role != rule.stage_role)
           return Error("stored image topology differs from its composition role");
         held->stored_specs[i] = std::move(*stored);
         auto tensors = StoredImageTensors(held->stored_specs[i], *source_inventory);
@@ -1770,7 +2513,7 @@ EngineImageBuild ComponentImageGenerationBuild(
     }
     // Optional edit weights: Qwen3-VL vision tower in text_encoder (0) and VAE
     // encoder in vae (2). Present whenever the pipeline was imported with them.
-    {
+    if (legacy_text) {
       const auto& text_art = source->weights[0]->artifact();
       const bool has_vis = std::ranges::any_of(text_art.resources(), [](const auto& r) {
         return std::ranges::contains(r.roles, std::string_view("model.visual.patch_embed.proj.weight"));
@@ -1809,7 +2552,23 @@ EngineImageBuild ComponentImageGenerationBuild(
         }
       }
     }
-    auto backend = engine::CreateDeviceBackend(node, static_cast<std::uint32_t>(owner));
+    std::vector<en::LayerSlabs> component_slabs;
+    component_slabs.reserve(comp_count);
+    held->role_expert_pitches.resize(comp_count);
+    for (std::size_t i = 0; i < comp_count; ++i) {
+      auto slabs = en::ExpertSlabsOf(source->weights[i]->artifact(), 16);
+      if (!slabs) return Error(slabs.error());
+      held->role_expert_pitches[i] = slabs->pitch;
+      component_slabs.push_back(std::move(*slabs));
+    }
+    ImageGenerationModel* raw = held.get();
+    kernels::DeviceBackendOptions backend_options{
+        .lower = {.expert_stride = [raw](const ir::WeightRef& ref) -> std::uint64_t {
+          const auto at = raw->expert_pitch.find(ref);
+          return at == raw->expert_pitch.end() ? 0 : at->second;
+        }}};
+    auto backend = engine::CreateDeviceBackend(node, static_cast<std::uint32_t>(owner),
+                                               std::move(backend_options));
     if (!backend) return Error(backend.error());
     held->backend = std::move(*backend);
     // Without measured tuning, the backend pins its own image attention
@@ -1856,11 +2615,10 @@ EngineImageBuild ComponentImageGenerationBuild(
     out.identity = geometry_parts->identity;
     out.request = std::move(geometry_parts->request);
     out.stages = std::move(geometry_parts->stages);
-    for (std::size_t i = 0; i < 3; ++i) {
-      const auto count = source->weights[i]->artifact().layout().groups.size();
+    for (std::size_t i = 0; i < comp_count; ++i) {
       out.weights.push_back({.weights = std::move(source->weights[i]),
-                             .places = std::vector(count, en::GroupPlace::kDevice),
-                             .slabs = {}});
+                             .places = std::move(component_slabs[i].places),
+                             .slabs = std::move(component_slabs[i].slabs)});
     }
     out.kernel_memory = engine::BackendKernelMemory(*held->backend, "image shared");
     out.prepare = [held](std::span<const std::uint64_t> bases) -> Status {
@@ -2166,11 +2924,12 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
     auto composition = artifact::OpenComposition(store / composition_id, composition_id);
     if (!composition) return Error(composition.error().ToString());
     const auto* mapping = spec::FindImageMapping(composition->architecture());
-    if (mapping == nullptr || mapping->components.size() != source->weights.size())
+    if (mapping == nullptr || mapping->components.empty())
       return Error("installed composition has no qualified shared image mapping");
     if (!retained->paid.Add(2 * artifact::kMaxMetadataTotal + 8 * artifact::kMaxManifestBytes))
       return Error("retained image composition metadata is unpaid");
     source->composition = std::make_shared<const artifact::Composition>(std::move(*composition));
+    source->weights.resize(mapping->components.size());
     for (std::size_t i = 0; i < mapping->components.size(); ++i) {
       const auto* component = source->composition->Find(mapping->components[i].role);
       if (!component) return Error("image composition is missing a required component");
@@ -2186,7 +2945,7 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
         return Error(bytes ? "retained image source metadata is unpaid" : bytes.error());
       source->weights[i] = std::move(weights);
     }
-    std::array<const artifact::Artifact*, 3> opened{};
+    std::vector<const artifact::Artifact*> opened(mapping->components.size());
     for (std::size_t i = 0; i < opened.size(); ++i) opened[i] = &source->weights[i]->artifact();
     auto family = ReadImageFamily(*source->composition, opened);
     if (!family) return Error(family.error());
@@ -2256,49 +3015,51 @@ EngineImageBuild ComponentImageServingBuild(en::PagedNode& node, std::filesystem
       if (!geometry) return Error(geometry.error());
       return std::variant<ImageRequest, ImageGeometry>(std::move(*geometry));
     };
-    parts->prepare_batch = [retained, source, construction = *allowance](
-                               std::span<const ImageInput> inputs, const base::Sha256Digest& layout)
-        -> std::expected<std::variant<ImageRequest, ImageGeometry>, std::string> {
-      std::vector<ImageGenerationRequest> requests;
-      requests.reserve(inputs.size());
-      ModelSettings batch_settings;
-      for (const auto& input : inputs) {
-        ModelSettings next_settings;
-        auto request = ReadImageInput(retained, input, next_settings);
-        if (!request) return Error(request.error());
-        if (requests.empty()) batch_settings = next_settings;
-        if (next_settings.image_steps.value != batch_settings.image_steps.value)
-          return Error("an image batch's images differ in their step count");
-        requests.push_back(std::move(*request));
-      }
-      const bool any_edit = std::ranges::any_of(
-          requests, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
-      base::Sha256Digest next_layout;
-      if (any_edit) {
-        auto geoms = ValidateEditBatchCompatibility(requests, batch_settings,
-                                                    retained->family->profile);
-        if (!geoms) return Error(geoms.error());
-        next_layout = EditBatchLayoutDigest(*retained->family->mapping, geoms->front(),
-                                            requests.front().drop,
-                                            requests.front().condition_images,
-                                            static_cast<std::uint32_t>(requests.size()));
-      } else {
-        auto checked = BatchOf(requests, batch_settings, retained->family->profile);
-        if (!checked) return Error(checked.error());
-        next_layout = BatchLayoutDigest(*retained->family->mapping, *checked);
-      }
-      if (next_layout == layout) {
-        auto content =
-            ComponentImageGenerationRequest(retained->family, std::move(requests), batch_settings,
-                                            construction, retained->paid.node, retained->paid.cap);
-        if (!content) return Error(content.error());
-        return std::variant<ImageRequest, ImageGeometry>(std::move(*content));
-      }
-      auto geometry = ComponentImageGenerationGeometry(source, std::move(requests), batch_settings,
-                                                       construction);
-      if (!geometry) return Error(geometry.error());
-      return std::variant<ImageRequest, ImageGeometry>(std::move(*geometry));
-    };
+    if (mapping->architecture != "MingImagePipeline") {
+      parts->prepare_batch = [retained, source, construction = *allowance](
+                                 std::span<const ImageInput> inputs,
+                                 const base::Sha256Digest& layout)
+          -> std::expected<std::variant<ImageRequest, ImageGeometry>, std::string> {
+        std::vector<ImageGenerationRequest> requests;
+        requests.reserve(inputs.size());
+        ModelSettings batch_settings;
+        for (const auto& input : inputs) {
+          ModelSettings next_settings;
+          auto request = ReadImageInput(retained, input, next_settings);
+          if (!request) return Error(request.error());
+          if (requests.empty()) batch_settings = next_settings;
+          if (next_settings.image_steps.value != batch_settings.image_steps.value)
+            return Error("an image batch's images differ in their step count");
+          requests.push_back(std::move(*request));
+        }
+        const bool any_edit = std::ranges::any_of(
+            requests, [](const ImageGenerationRequest& r) { return !r.condition_images.empty(); });
+        base::Sha256Digest next_layout;
+        if (any_edit) {
+          auto geoms =
+              ValidateEditBatchCompatibility(requests, batch_settings, retained->family->profile);
+          if (!geoms) return Error(geoms.error());
+          next_layout = EditBatchLayoutDigest(
+              *retained->family->mapping, geoms->front(), requests.front().drop,
+              requests.front().condition_images, static_cast<std::uint32_t>(requests.size()));
+        } else {
+          auto checked = BatchOf(requests, batch_settings, retained->family->profile);
+          if (!checked) return Error(checked.error());
+          next_layout = BatchLayoutDigest(*retained->family->mapping, *checked);
+        }
+        if (next_layout == layout) {
+          auto content = ComponentImageGenerationRequest(retained->family, std::move(requests),
+                                                         batch_settings, construction,
+                                                         retained->paid.node, retained->paid.cap);
+          if (!content) return Error(content.error());
+          return std::variant<ImageRequest, ImageGeometry>(std::move(*content));
+        }
+        auto geometry = ComponentImageGenerationGeometry(source, std::move(requests),
+                                                         batch_settings, construction);
+        if (!geometry) return Error(geometry.error());
+        return std::variant<ImageRequest, ImageGeometry>(std::move(*geometry));
+      };
+    }
     return parts;
   };
 }

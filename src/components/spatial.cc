@@ -593,11 +593,20 @@ std::expected<SpatialValue, std::string> EmitSpatialStream(SpatialFragment& f,
                                                            SpatialStreamLayout input_layout,
                                                            SpatialStreamLayout output_layout,
                                                            bool auxiliary_channel_rows) {
-  auto out = InferSpatialShape(f.instance, f.shape,
-                               f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!out || f.weights.size() != f.instance.def->roles.size() ||
-      f.carry.has_value() != NeedsSpatialCarry(*f.instance.def) ||
-      (f.carry && f.carry->shape != CarrySpatialShape(*f.instance.def, f.shape)))
+  const auto three = f.instance.def->spatial->infer_three;
+  auto out =
+      three != nullptr
+          ? three(f.instance, f.shape,
+                  f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt,
+                  f.carry ? std::optional(f.carry->shape) : std::nullopt)
+          : InferSpatialShape(f.instance, f.shape,
+                              f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  const bool carry_ok = f.carry.has_value() ? (NeedsSpatialCarry(*f.instance.def) ||
+                                               f.instance.def->spatial->optional_carry)
+                                            : !NeedsSpatialCarry(*f.instance.def);
+  if (!out || f.weights.size() != f.instance.def->roles.size() || !carry_ok ||
+      (three == nullptr && f.carry &&
+       f.carry->shape != CarrySpatialShape(*f.instance.def, f.shape)))
     return std::unexpected("spatial fragment operands do not match component contract");
   const auto rows = static_cast<std::uint32_t>(f.shape.width * f.shape.height * f.shape.images);
   StepContext ctx(f.builder, {SegmentRows{.rows = rows, .outputs = rows}}, false);
