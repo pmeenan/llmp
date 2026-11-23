@@ -302,6 +302,35 @@ constexpr std::array kGemma26TrellisBpw410Sources{
                   "97af7f9a43d9c26b4ae9558b39c2d6ffed60b9869f2cf2b9a5282b05c6dac67c", 2068ULL},
 };
 
+// Gemma 4 26B-A4B NVFP4 (G4-NV-26B + G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md;
+// nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00be84568a6867111c9a68c9c44fdcffe6, text-only mapping).
+constexpr std::array kGemma26Nvfp4Sources{
+    SourceReceipt{"chat_template.jinja",
+                  "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413", 16934ULL},
+    SourceReceipt{"config.json",
+                  "4e379cc809c617a49179a49140f553a2d6a5ec538ed480832b0c54f6ace43d98", 10289ULL},
+    SourceReceipt{"generation_config.json",
+                  "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de", 208ULL},
+    SourceReceipt{"hf_quant_config.json",
+                  "fca2ea21cded31e6cff2c56ee83a162dcd5d3ff292cbf2f6083702e9fc324454", 5188ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "b5df31122600666617b05f9be2015552cd2edff401e86b1d99b9127efdc6d819",
+                  10001865236ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "ff11061ebf57327af4f1993ff758b0859d7746b0c03ca1b17ded7dec30410962",
+                  8786620352ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "ac5e677ed9f8d9b689170bbae0c88ce163e284d02b09100e14afddaa9ec4a15c",
+                  4977046ULL},
+    SourceReceipt{"processor_config.json",
+                  "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c", 1689ULL},
+    SourceReceipt{"tokenizer.json",
+                  "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+                  32169626ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "90c3a3ba5bf53818383a58e1a776cbcacd2a038d4812eaa373e1522f2d06f3df", 2095ULL},
+};
+
 // Gemma 4 31B EXL3 (G4-31, docs/experiments/m35-g4-31; turboderp/gemma-4-31b-it-exl3 at
 // 4.00 bpw @13e18523, 3.00 bpw @5b465217 and 2.00 bpw @37c1d76c, all mul1).
 constexpr std::array kGemma31TrellisBpw400Sources{
@@ -1510,6 +1539,10 @@ constexpr std::array kQwen38DenseNvfp4Relayouts{
     ApprovedTransform{"split", 579,
                       "632554ee8be5669a848dec1c58c4d73a748e71bb5ff99cb4dc278a2e7b97f0f0"},
 };
+constexpr std::array kGemma26Nvfp4Relayouts{
+    ApprovedTransform{"split", 120,
+                      "996cc07a100d35c70ca444c48724066817b9fe4beba547558d9262e1ac885a95"},
+};
 // Its routed experts' input scales: the W4A4 grouped GEMM's policy rule.
 constexpr std::array<std::string_view, 1> kModelOptGates{"llmp.qwen4exp.expert_activation_scales"};
 // The drafter's: its nine norms folded, its one MoE's two tables relaid.
@@ -1543,6 +1576,9 @@ constexpr std::uint32_t kGemma4E4bOwners = 4;
 // Gemma 4 26B-A4B EXL3's measured envelope (C4 at 8,192 context; D2f-2e).
 constexpr std::uint32_t kGemma426bTrellisContext = 8192;
 constexpr std::uint32_t kGemma426bTrellisOwners = 4;
+// Gemma 4 26B-A4B NVFP4's measured envelope (C4 decode, 8,192-token prefill; G4-NV-26B-PF2).
+constexpr std::uint32_t kGemma426bNvfp4Context = 8192;
+constexpr std::uint32_t kGemma426bNvfp4Owners = 4;
 // Gemma 4 31B EXL3's measured envelope (C4 decode, 8,192-token prefill; G4-31).
 constexpr std::uint32_t kGemma431TrellisContext = 8192;
 constexpr std::uint32_t kGemma431TrellisOwners = 4;
@@ -1692,6 +1728,25 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
+             .gates = kGemma4Experts},
+    // Gemma 4 26B-A4B NVFP4 (G4-NV-26B + G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md):
+    // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
+    // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
+    // speed against vLLM v0.33.0 passes every D-085 cell (8K prefill 0.912x, 8K decode 1.283x,
+    // C1/C2/C4 1.308x/0.985x/0.943x); envelope C4 at 8,192 context as measured.
+    Approval{.name = "gemma-4-26b-a4b-nvfp4",
+             .label = "Gemma26 NVFP4",
+             .architecture = "gemma4",
+             .container = "safetensors",
+             .sources = kGemma26Nvfp4Sources,
+             .relayouts = kGemma26Nvfp4Relayouts,
+             .tensors = 807,
+             .arrays = 120,
+             .inventory = "a302bb8a737c6665d65f19956ffd9fa020fbb1e99ead39017ac4c6fb23f8e908",
+             .spec = "0c2fb57a62df6a91abbf870922061fa0e17dc4228c92d775f2bfdd97e7a31d05",
+             .tied_output = true,
+             .max_context = kGemma426bNvfp4Context,
+             .max_slots = kGemma426bNvfp4Owners,
              .gates = kGemma4Experts},
     // Gemma 4 31B EXL3 (G4-31): quality against transformers BF16 in Gemma 4's own turn inside
     // the truth-spread bounds at 4.00, 3.00 and 2.00 bpw (mul1; the 4.00 control's one

@@ -229,7 +229,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | Muse Glimmer 30B EXL3 4.0 | decode 0.93x ExLlamaV3 at 8K, 0.93-0.95x at 1K/C1-C4 (passes D-085 after D2f-1d) | D2f-1c | none | none |
 | Gemma 4 26B-A4B EXL3 | decode 0.96-1.04x ExLlamaV3 (D2f-2c done); prefill 0.12-0.46x past 8,192 ctx (D2f-2d); Appr. | D2f-2c, D2f-2d | RingW, then D2f-2d | RingW |
 | Gemma 4 31B EXL3 (five rates), 31B decode | decode 0.93x ExLlamaV3 at 8K, C1 0.94x, C2 0.906x, C4 0.891x (D2f-1d); no gate, Appr. | G4-31 (new), D2f-3, D2f-1c | none | C2/C4: per-kernel diff vs ExLlamaV3 (rule 13) |
-| Gemma 4 NVFP4 (26B, 31B), w4a16-ct, MXFP4_MOE, QAT, BF16 | no gate | G4-31 (new) | none | F7d |
+| Gemma 4 NVFP4 (26B, 31B), w4a16-ct, MXFP4_MOE, QAT, BF16 | 26B NVFP4 (`nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`) approved (`gemma-4-26b-a4b-nvfp4`, `de8e5b24…`, `APPR-G4-NV-26B`: 8K prefill 0.912x, decode 1.283x, C1/C2/C4 1.308x/0.985x/0.943x vs vLLM, 3/3 Q-gate + 4-slot 0.0); 31B, w4a16-ct, MXFP4_MOE, QAT, BF16 no gate | G4-31 (new) | none | F7d |
 | Gemma 4 12B family | no mapping or gate | G4-12 (new) | none | P2d for MTP |
 | Gemma 4 E2B/E4B rest, Gemma 2/3 full weights | w4a16-ct gate vs vLLM; E2B others; Gemma 2/3 27B BF16 approved (`06a4ca76…`, `208ef050…`, `APPR-F9d-GEMMA27B`) | F16e-rest, F9d (done) | none | F11-2b |
 | Gemma/Qwen drafters, MTP (Ornith, Muse, Gemma 4, Qwen3.8-27B Q8_0/BF16) | not imported or short gate only | P2a-d, P2d | SpeedPolicy-1 (policy) | SPEC |
