@@ -7,16 +7,19 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <expected>
 #include <format>
+#include <functional>
+#include <mutex>
 #include <numbers>
 #include <optional>
-#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -980,27 +983,6 @@ std::uint32_t ReadLe32(const unsigned char* p) {
 }
 
 // PyTorch F.interpolate(..., mode='linear', align_corners=False) on 1D signal.
-std::vector<float> LinearInterpolate1d(std::span<const float> src, std::size_t out_len) {
-  const std::size_t in_len = src.size();
-  std::vector<float> out(out_len, 0.0F);
-  if (in_len == 0 || out_len == 0) return out;
-  if (in_len == 1) {
-    std::ranges::fill(out, src[0]);
-    return out;
-  }
-  const double scale = static_cast<double>(in_len) / static_cast<double>(out_len);
-  for (std::size_t i = 0; i < out_len; ++i) {
-    double x = ((static_cast<double>(i) + 0.5) * scale) - 0.5;
-    if (x < 0.0) x = 0.0;
-    const auto i0 = static_cast<std::size_t>(std::floor(x));
-    const std::size_t i1 = std::min(i0 + 1, in_len - 1);
-    const double t = x - static_cast<double>(i0);
-    out[i] = static_cast<float>((static_cast<double>(src[std::min(i0, in_len - 1)]) * (1.0 - t)) +
-                                (static_cast<double>(src[i1]) * t));
-  }
-  return out;
-}
-
 }  // namespace
 
 std::expected<KokoroVocab, std::string> ReadKokoroVocab(std::string_view config_json) {
@@ -1357,52 +1339,228 @@ std::expected<std::vector<float>, std::string> KokoroParseVoicePt(std::string_vi
   return out;
 }
 
+namespace {
+
+// Lightweight persistent worker pool for Kokoro CPU DSP (SineGen / ForwardStft)
+// so steady-state requests pay zero pthread_create/join overhead. If a second
+// concurrent request calls ParallelFor while the pool is busy, it falls back to
+// running inline without blocking.
+class DspPool {
+ public:
+  DspPool() {
+    const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+    const std::size_t n = std::min<std::size_t>(hw > 1 ? hw - 1 : 0, 10);
+    workers_.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      workers_.emplace_back([this, i] { WorkerLoop(i); });
+    }
+  }
+  ~DspPool() {
+    {
+      std::lock_guard lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& t : workers_) t.join();
+  }
+  DspPool(const DspPool&) = delete;
+  DspPool& operator=(const DspPool&) = delete;
+
+  template <typename Fn>
+  void ParallelFor(std::size_t count, Fn&& fn) {
+    if (count <= 1 || workers_.empty()) {
+      for (std::size_t i = 0; i < count; ++i) fn(i);
+      return;
+    }
+    std::unique_lock call_lock(call_mu_, std::try_to_lock);
+    if (!call_lock.owns_lock()) {
+      for (std::size_t i = 0; i < count; ++i) fn(i);
+      return;
+    }
+    const std::size_t active = std::min(count - 1, workers_.size());
+    const std::size_t stride = active + 1;
+    std::function<void(std::size_t)> task = [&](std::size_t worker_idx) {
+      for (std::size_t i = worker_idx + 1; i < count; i += stride) fn(i);
+    };
+    {
+      std::lock_guard lock(mu_);
+      task_ = &task;
+      active_workers_ = active;
+      remaining_ = active;
+      ++epoch_;
+    }
+    cv_.notify_all();
+    for (std::size_t i = 0; i < count; i += stride) fn(i);
+    std::unique_lock lock(mu_);
+    done_cv_.wait(lock, [&] { return remaining_ == 0; });
+    task_ = nullptr;
+  }
+
+ private:
+  void WorkerLoop(std::size_t idx) {
+    std::uint64_t seen = 0;
+    for (;;) {
+      const std::function<void(std::size_t)>* task = nullptr;
+      {
+        std::unique_lock lock(mu_);
+        cv_.wait(lock, [&] { return stop_ || epoch_ != seen; });
+        if (stop_) return;
+        seen = epoch_;
+        if (idx < active_workers_) task = task_;
+      }
+      if (task != nullptr) {
+        (*task)(idx);
+        std::lock_guard lock(mu_);
+        if (--remaining_ == 0) done_cv_.notify_one();
+      }
+    }
+  }
+
+  std::mutex call_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::vector<std::thread> workers_;
+  const std::function<void(std::size_t)>* task_ = nullptr;
+  std::size_t active_workers_ = 0;
+  std::size_t remaining_ = 0;
+  std::uint64_t epoch_ = 0;
+  bool stop_ = false;
+};
+
+DspPool& SharedDspPool() {
+  static DspPool pool;
+  return pool;
+}
+
+}  // namespace
+
 std::vector<float> KokoroSineGen(std::span<const float> f0, std::uint64_t seed, bool zero_noise) {
   constexpr float kSineAmp = 0.1F;
   constexpr float kNoiseStd = 0.003F;
   constexpr float kVoicedThreshold = 10.0F;
   constexpr std::size_t kScale = kKokoroUpsampleScale;
+  constexpr std::size_t kHalfScale = kScale / 2;
   constexpr std::size_t kDim = kKokoroHarmonics;
   const std::size_t f0_len = f0.size();
   const std::size_t wav_len = f0_len * kScale;
   std::vector<float> out(wav_len * kDim, 0.0F);
   if (f0_len == 0) return out;
 
-  std::mt19937_64 rng(seed);
-  std::uniform_real_distribution<float> uni(0.0F, 1.0F);
-  std::normal_distribution<float> norm(0.0F, 1.0F);
+  const double two_pi_scale = 2.0 * std::numbers::pi * static_cast<double>(kScale);
+  const double inv_scale = 1.0 / static_cast<double>(kScale);
 
-  std::vector<float> rad(wav_len, 0.0F);
-  for (std::size_t h = 0; h < kDim; ++h) {
+  const auto run_harmonic = [&](std::size_t h) {
+    std::uint64_t rng_state = seed ^ ((h + 1) * 0x9E3779B97F4A7C15ULL);
+    const auto next_u64 = [&]() -> std::uint64_t {
+      rng_state += 0x9E3779B97F4A7C15ULL;
+      std::uint64_t z = rng_state;
+      z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+      return z ^ (z >> 31U);
+    };
+    const auto next_uni = [&]() -> float {
+      return static_cast<float>(next_u64() >> 40U) * (1.0F / 16777216.0F);
+    };
+    // Fast Marsaglia-polar Gaussian in float (no sin/cos, 1 log+sqrt per 2 samples).
+    bool have_spare = false;
+    float spare_norm = 0.0F;
+    const auto next_norm = [&]() -> float {
+      if (have_spare) {
+        have_spare = false;
+        return spare_norm;
+      }
+      float u = 0.0F, v = 0.0F, s = 0.0F;
+      do {
+        const std::uint64_t r = next_u64();
+        u = (static_cast<float>(r & 0xFFFFFFU) * (2.0F / 16777216.0F)) - 1.0F;
+        v = (static_cast<float>((r >> 24U) & 0xFFFFFFU) * (2.0F / 16777216.0F)) - 1.0F;
+        s = (u * u) + (v * v);
+      } while (s >= 1.0F || s == 0.0F);
+      const float mul = std::sqrt((-2.0F * std::log(s)) / s);
+      spare_norm = v * mul;
+      have_spare = true;
+      return u * mul;
+    };
+
+    std::vector<double> phase_down(f0_len, 0.0);
     const float mult = static_cast<float>(h + 1) / static_cast<float>(kKokoroSampleRate);
+    double acc = 0.0;
+    const float rand0 = (h > 0 && !zero_noise) ? next_uni() : 0.0F;
     for (std::size_t i = 0; i < f0_len; ++i) {
       const float r = std::fmod(f0[i] * mult, 1.0F);
-      const float r_pos = r < 0.0F ? r + 1.0F : r;
-      std::fill_n(rad.data() + (i * kScale), kScale, r_pos);
+      float r_pos = r < 0.0F ? r + 1.0F : r;
+      if (f0_len == 1 && i == 0) r_pos += rand0;
+      acc += static_cast<double>(r_pos);
+      phase_down[i] = acc * two_pi_scale;
     }
-    if (h > 0 && !zero_noise) {
-      rad[0] += uni(rng);
-    }
-    auto rad_down = LinearInterpolate1d(rad, f0_len);
-    std::vector<float> phase_down(f0_len, 0.0F);
-    double acc = 0.0;
-    for (std::size_t i = 0; i < f0_len; ++i) {
-      acc += static_cast<double>(rad_down[i]);
-      phase_down[i] = static_cast<float>(acc * 2.0 * std::numbers::pi * static_cast<double>(kScale));
-    }
-    auto phase_up = LinearInterpolate1d(phase_down, wav_len);
+
     float* dst = out.data() + (h * wav_len);
     for (std::size_t i = 0; i < f0_len; ++i) {
       const bool voiced = f0[i] > kVoicedThreshold;
-      const float uv = voiced ? 1.0F : 0.0F;
       const float noise_amp = voiced ? kNoiseStd : (kSineAmp / 3.0F);
-      for (std::size_t j = 0; j < kScale; ++j) {
-        const std::size_t t = (i * kScale) + j;
-        const float s = std::sin(phase_up[t]) * kSineAmp;
-        const float eps = zero_noise ? 0.0F : (noise_amp * norm(rng));
-        dst[t] = (s * uv) + eps;
+      float* frame_dst = dst + (i * kScale);
+      if (!voiced) {
+        if (zero_noise) {
+          std::fill_n(frame_dst, kScale, 0.0F);
+        } else {
+          for (std::size_t j = 0; j < kScale; ++j) frame_dst[j] = noise_amp * next_norm();
+        }
+        continue;
+      }
+      const auto emit_linear = [&](std::size_t j_begin, std::size_t j_end, double p0, double dp) {
+        float s = static_cast<float>(std::sin(p0));
+        float c = static_cast<float>(std::cos(p0));
+        const float sdp = static_cast<float>(std::sin(dp));
+        const float cdp = static_cast<float>(std::cos(dp));
+        if (zero_noise) {
+          for (std::size_t j = j_begin; j < j_end; ++j) {
+            frame_dst[j] = s * kSineAmp;
+            const float ns = (s * cdp) + (c * sdp);
+            c = (c * cdp) - (s * sdp);
+            s = ns;
+          }
+        } else {
+          for (std::size_t j = j_begin; j < j_end; ++j) {
+            frame_dst[j] = (s * kSineAmp) + (noise_amp * next_norm());
+            const float ns = (s * cdp) + (c * sdp);
+            c = (c * cdp) - (s * sdp);
+            s = ns;
+          }
+        }
+      };
+      if (i == 0) {
+        const float s0 = static_cast<float>(std::sin(phase_down[0])) * kSineAmp;
+        if (zero_noise) {
+          std::fill_n(frame_dst, kHalfScale, s0);
+        } else {
+          for (std::size_t j = 0; j < kHalfScale; ++j) frame_dst[j] = s0 + (noise_amp * next_norm());
+        }
+      } else {
+        const double dp = (phase_down[i] - phase_down[i - 1]) * inv_scale;
+        const double p0 = phase_down[i - 1] + ((static_cast<double>(kHalfScale) + 0.5) * dp);
+        emit_linear(0, kHalfScale, p0, dp);
+      }
+      if (i + 1 >= f0_len) {
+        const float s1 = static_cast<float>(std::sin(phase_down[f0_len - 1])) * kSineAmp;
+        if (zero_noise) {
+          std::fill_n(frame_dst + kHalfScale, kScale - kHalfScale, s1);
+        } else {
+          for (std::size_t j = kHalfScale; j < kScale; ++j)
+            frame_dst[j] = s1 + (noise_amp * next_norm());
+        }
+      } else {
+        const double dp = (phase_down[i + 1] - phase_down[i]) * inv_scale;
+        const double p0 = phase_down[i] + (0.5 * dp);
+        emit_linear(kHalfScale, kScale, p0, dp);
       }
     }
+  };
+
+  if (f0_len >= 16) {
+    SharedDspPool().ParallelFor(kDim, run_harmonic);
+  } else {
+    for (std::size_t h = 0; h < kDim; ++h) run_harmonic(h);
   }
   return out;
 }
@@ -1428,42 +1586,90 @@ std::vector<float> KokoroForwardStft(std::span<const float> har_source, std::uin
 
   // Reflect-pad by `pad` on both sides (torch.stft center=True).
   std::vector<float> padded(padded_len, 0.0F);
-  for (std::size_t i = 0; i < padded_len; ++i) {
-    std::int64_t idx = static_cast<std::int64_t>(i) - static_cast<std::int64_t>(pad);
-    if (idx < 0) idx = -idx;
-    if (std::cmp_greater_equal(idx, len)) idx = (2 * static_cast<std::int64_t>(len - 1)) - idx;
-    idx = std::clamp<std::int64_t>(idx, 0, static_cast<std::int64_t>(len - 1));
-    padded[i] = har_source[static_cast<std::size_t>(idx)];
+  if (len > pad) {
+    for (std::size_t i = 0; i < pad; ++i) padded[i] = har_source[pad - i];
+    std::memcpy(padded.data() + pad, har_source.data(), len * sizeof(float));
+    for (std::size_t i = 0; i < pad; ++i) padded[pad + len + i] = har_source[len - 2 - i];
+  } else {
+    for (std::size_t i = 0; i < padded_len; ++i) {
+      std::int64_t idx = static_cast<std::int64_t>(i) - static_cast<std::int64_t>(pad);
+      if (idx < 0) idx = -idx;
+      if (std::cmp_greater_equal(idx, len)) idx = (2 * static_cast<std::int64_t>(len - 1)) - idx;
+      idx = std::clamp<std::int64_t>(idx, 0, static_cast<std::int64_t>(len - 1));
+      padded[i] = har_source[static_cast<std::size_t>(idx)];
+    }
   }
 
   const auto win = KokoroHannWindow(n_fft);
-  // Precompute windowed DFT basis [bins, n_fft].
-  std::vector<double> cos_b(bins * n_fft), sin_b(bins * n_fft);
+  // Precompute windowed DFT basis [bins, n_fft] in F32 for NEON auto-vectorization.
+  std::vector<float> cos_b(bins * n_fft), sin_b(bins * n_fft);
   for (std::size_t k = 0; k < bins; ++k) {
     for (std::size_t n = 0; n < n_fft; ++n) {
       const double angle =
           2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fft);
-      cos_b[(k * n_fft) + n] = static_cast<double>(win[n]) * std::cos(angle);
-      sin_b[(k * n_fft) + n] = -static_cast<double>(win[n]) * std::sin(angle);
+      cos_b[(k * n_fft) + n] = static_cast<float>(static_cast<double>(win[n]) * std::cos(angle));
+      sin_b[(k * n_fft) + n] = static_cast<float>(-static_cast<double>(win[n]) * std::sin(angle));
     }
   }
 
   // Output layout: channel-major [frames, 1, 2*bins, 1] (mag 0..bins-1, phase bins..2*bins-1).
   std::vector<float> out(frames * 2 * bins, 0.0F);
-  for (std::size_t f = 0; f < frames; ++f) {
-    const float* seg = padded.data() + (f * hop);
-    for (std::size_t k = 0; k < bins; ++k) {
-      double re = 0.0, im = 0.0;
-      const double* cb = cos_b.data() + (k * n_fft);
-      const double* sb = sin_b.data() + (k * n_fft);
+  const auto run_bin = [&](std::size_t k) {
+    const float* __restrict__ cb = cos_b.data() + (k * n_fft);
+    const float* __restrict__ sb = sin_b.data() + (k * n_fft);
+    float* __restrict__ mag_out = out.data() + (k * frames);
+    float* __restrict__ ph_out = out.data() + ((bins + k) * frames);
+    const bool real_only = (k == 0) || ((n_fft % 2 == 0) && (k == bins - 1));
+    if (real_only) {
+      constexpr float kPi = static_cast<float>(std::numbers::pi);
+      for (std::size_t f = 0; f < frames; ++f) {
+        const float* __restrict__ seg = padded.data() + (f * hop);
+        float re = 0.0F;
+        for (std::size_t n = 0; n < n_fft; ++n) re += seg[n] * cb[n];
+        mag_out[f] = std::fabs(re);
+        ph_out[f] = re < 0.0F ? kPi : 0.0F;
+      }
+      return;
+    }
+    if (n_fft == 20) {
+      for (std::size_t f = 0; f < frames; ++f) {
+        const float* __restrict__ seg = padded.data() + (f * hop);
+        float r0 = 0.0F, r1 = 0.0F, r2 = 0.0F, r3 = 0.0F;
+        float i0 = 0.0F, i1 = 0.0F, i2 = 0.0F, i3 = 0.0F;
+        for (std::size_t n = 0; n < 20; n += 4) {
+          const float x0 = seg[n], x1 = seg[n + 1], x2 = seg[n + 2], x3 = seg[n + 3];
+          r0 += x0 * cb[n];
+          r1 += x1 * cb[n + 1];
+          r2 += x2 * cb[n + 2];
+          r3 += x3 * cb[n + 3];
+          i0 += x0 * sb[n];
+          i1 += x1 * sb[n + 1];
+          i2 += x2 * sb[n + 2];
+          i3 += x3 * sb[n + 3];
+        }
+        const float re = (r0 + r1) + (r2 + r3);
+        const float im = (i0 + i1) + (i2 + i3);
+        mag_out[f] = std::sqrt((re * re) + (im * im));
+        ph_out[f] = std::atan2(im, re);
+      }
+      return;
+    }
+    for (std::size_t f = 0; f < frames; ++f) {
+      const float* __restrict__ seg = padded.data() + (f * hop);
+      float re = 0.0F, im = 0.0F;
       for (std::size_t n = 0; n < n_fft; ++n) {
-        const double x = static_cast<double>(seg[n]);
+        const float x = seg[n];
         re += x * cb[n];
         im += x * sb[n];
       }
-      out[(k * frames) + f] = static_cast<float>(std::hypot(re, im));
-      out[((bins + k) * frames) + f] = static_cast<float>(std::atan2(im, re));
+      mag_out[f] = std::sqrt((re * re) + (im * im));
+      ph_out[f] = std::atan2(im, re);
     }
+  };
+  if (frames >= 1024 && bins >= 4) {
+    SharedDspPool().ParallelFor(bins, run_bin);
+  } else {
+    for (std::size_t k = 0; k < bins; ++k) run_bin(k);
   }
   return out;
 }

@@ -5116,6 +5116,12 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == "ggml.add_id";
     case FusedKind::kLstm:
       return Selected(id) == kLstmName;
+    case FusedKind::kInstanceNormAffine:
+      return Selected(id) == kInstanceNormAffineName;
+    case FusedKind::kSnakeAlpha:
+      return Selected(id) == kSnakeAlphaName;
+    case FusedKind::kWeightNorm:
+      return Selected(id) == kWeightNormName;
     case FusedKind::kBlockMix:
       return Selected(id) == kBlockMixName;
     case FusedKind::kWriteSlots:
@@ -6512,6 +6518,32 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kInstanceNormAffine: {
+      const auto p = n.Params<ir::InstanceNormAffineParams>();
+      ggml_tensor* t = InstanceNormAffine(c_, src(0), src(1), p.eps, p.gamma_bias);
+      if (t == nullptr) return Refused("instance_norm_affine operands missing");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "instance_norm_affine"); !valid)
+        return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kSnakeAlpha: {
+      ggml_tensor* t = SnakeAlpha(c_, src(0), src(1));
+      if (t == nullptr) return Refused("snake_alpha operands missing");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "snake_alpha"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
+    case FusedKind::kWeightNorm: {
+      ggml_tensor* t = WeightNorm(c_, src(0), src(1));
+      if (t == nullptr) return Refused("weight_norm operands missing");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "weight_norm"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kBlockMix: {
       const auto p = n.Params<ir::BlockMixParams>();
       ggml_tensor* partial = n.nsrc >= 3 && n.src[2].valid() ? src(2) : nullptr;
@@ -7511,6 +7543,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kSsmScan) ||
           n.key == ir::Fused(FusedKind::kSsmGateNorm) ||
           n.key == ir::Fused(FusedKind::kSsmChunk) || n.key == ir::Fused(FusedKind::kLstm) ||
+          n.key == ir::Fused(FusedKind::kInstanceNormAffine) ||
+          n.key == ir::Fused(FusedKind::kSnakeAlpha) ||
+          n.key == ir::Fused(FusedKind::kWeightNorm) ||
           n.key == ir::Fused(FusedKind::kBlockMix) ||
           n.key == ir::Fused(FusedKind::kWriteSlots) ||
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||

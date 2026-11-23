@@ -622,6 +622,20 @@ LLMP_FUSED(kSsmOwnersScan, "ssm_owners_scan", sizeof(SsmOwnersScanParams), 6, 11
 // layer is two nodes concatenated on axis 0.
 LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kFixed, kWhole, true,
            DecomposeLstm, kDecomposition, 0, -1, -1)
+// (x [T, 1, C, N], gb [2C, 1]): InstanceNormAffineParams: per-channel instance
+// norm over axis 0 with packed (gamma, beta) affine modulation:
+// (gamma_bias + gamma[c]) * ((x - mean) / sqrt(var + eps)) + beta[c].
+LLMP_FUSED(kInstanceNormAffine, "instance_norm_affine", sizeof(InstanceNormAffineParams), 2, 2,
+           InferFused, ValidateInstanceNormAffine, kFixed, kWhole, true,
+           DecomposeInstanceNormAffine, kDecomposition, 0, -1, -1)
+// (x [W, H, C, N], alpha [1, 1, C, 1]): linear-alpha Snake1D activation:
+// x + (sin(alpha * x)^2) / alpha.
+LLMP_FUSED(kSnakeAlpha, "snake_alpha", 0, 2, 2, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeSnakeAlpha, kDecomposition, 0, -1, -1)
+// (v [inner, outer], g [1, outer]): PyTorch weight_norm(dim=0):
+// out[i, o] = v[i, o] * (g[0, o] / sqrt(sum_j v[j, o]^2)).
+LLMP_FUSED(kWeightNorm, "weight_norm", 0, 2, 2, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeWeightNorm, kDecomposition, 0, -1, -1)
 // (entries [W, N, R], queries [W, Q], partial? [W, R]): BlockMixParams: each
 // entry's unweighted RMS norm u_i (eps), softmax over i of q · u_i / sqrt(W),
 // and Σ_i p_i u_i (including optional appended partial): [W, Q, R] F32.

@@ -135,6 +135,9 @@ constinit std::array kTagConvTranspose1d = std::to_array("llmp.conv_transpose_1d
 constinit std::array kTagConv1dGemm = std::to_array("llmp.conv1d.gemm");
 constinit std::array kTagConvTranspose1dGemm = std::to_array("llmp.conv_transpose_1d.gemm");
 constinit std::array kTagLstm = std::to_array("llmp.lstm");
+constinit std::array kTagInstanceNormAffine = std::to_array("llmp.instance_norm_affine");
+constinit std::array kTagSnakeAlpha = std::to_array("llmp.snake_alpha");
+constinit std::array kTagWeightNorm = std::to_array("llmp.weight_norm");
 constinit std::array kTagDsv4Route = std::to_array("llmp.moe.sigmoid_route");
 constinit std::array kTagDsv4Combine = std::to_array("llmp.moe.ordered_combine");
 constinit std::array kTagDsv4WeightedReduce = std::to_array("llmp.moe.weighted_reduce");
@@ -294,6 +297,9 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagConv1dGemm.data(), LlmpOp::kConv1dGemm},
       {kTagConvTranspose1dGemm.data(), LlmpOp::kConvTranspose1dGemm},
       {kTagLstm.data(), LlmpOp::kLstm},
+      {kTagInstanceNormAffine.data(), LlmpOp::kInstanceNormAffine},
+      {kTagSnakeAlpha.data(), LlmpOp::kSnakeAlpha},
+      {kTagWeightNorm.data(), LlmpOp::kWeightNorm},
       {kTagLayerNormModulateSplit.data(), LlmpOp::kLayerNormModulateSplit},
       {kTagGatedResidualSplit.data(), LlmpOp::kGatedResidualSplit},
       {kTagAttentionMaskPack.data(), LlmpOp::kAttentionMaskPack},
@@ -2147,6 +2153,74 @@ std::expected<void, KernelFailure> CheckLstm(const ggml_tensor* node) {
   }
   if (!Disjoint(node, RootOf(xp), false) || !Disjoint(node, RootOf(w), false))
     return Rejected("an LSTM's result overlaps an operand");
+  return {};
+}
+
+ggml_tensor* InstanceNormAffine(ggml_context* context, ggml_tensor* x, ggml_tensor* gb, float eps,
+                                float gamma_bias) {
+  if (x == nullptr || gb == nullptr) return nullptr;
+  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]},
+                             {x, gb}, kTagInstanceNormAffine.data());
+  std::int32_t eps_bits = 0, bias_bits = 0;
+  std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
+  std::memcpy(&bias_bits, &gamma_bias, sizeof(bias_bits));
+  return WithInts(node, {eps_bits, bias_bits});
+}
+
+std::expected<void, KernelFailure> CheckInstanceNormAffine(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kInstanceNormAffine, 2); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* gb = node->src[1];
+  float eps = 0.0f, gamma_bias = 0.0f;
+  const std::int32_t eps_bits = LlmpOpInt(node, 0);
+  const std::int32_t bias_bits = LlmpOpInt(node, 1);
+  std::memcpy(&eps, &eps_bits, sizeof(eps));
+  std::memcpy(&gamma_bias, &bias_bits, sizeof(gamma_bias));
+  if (!std::isfinite(eps) || eps < 0.0f || !std::isfinite(gamma_bias))
+    return Rejected("instance_norm_affine parameters must be finite");
+  if (!MediaF32(x) || !MediaF32(gb) || !MediaF32(node) || x->ne[0] <= 0 || x->ne[1] != 1 ||
+      x->ne[2] <= 0 || gb->ne[0] != 2 * x->ne[2] || gb->ne[1] != 1 || gb->ne[2] != 1 ||
+      gb->ne[3] != 1 || node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] ||
+      node->ne[2] != x->ne[2] || node->ne[3] != x->ne[3] || x->ne[2] * x->ne[3] > 65535 ||
+      !Disjoint(node, x, false) || !Disjoint(node, gb, false))
+    return Rejected("instance_norm_affine requires packed F32 [T, 1, C, N] and [2C, 1]");
+  return {};
+}
+
+ggml_tensor* SnakeAlpha(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha) {
+  if (x == nullptr || alpha == nullptr) return nullptr;
+  return Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x, alpha},
+                kTagSnakeAlpha.data());
+}
+
+std::expected<void, KernelFailure> CheckSnakeAlpha(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSnakeAlpha, 2); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* alpha = node->src[1];
+  if (!MediaF32(x) || !MediaF32(alpha) || !MediaF32(node) || alpha->ne[0] != 1 ||
+      alpha->ne[1] != 1 || alpha->ne[2] != x->ne[2] || alpha->ne[3] != 1 ||
+      node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] || node->ne[2] != x->ne[2] ||
+      node->ne[3] != x->ne[3] || x->ne[2] * x->ne[3] > 65535 || !Disjoint(node, x, false) ||
+      !Disjoint(node, alpha, false))
+    return Rejected("snake_alpha requires packed F32 [W, H, C, N] and [1, 1, C, 1]");
+  return {};
+}
+
+ggml_tensor* WeightNorm(ggml_context* context, ggml_tensor* v, ggml_tensor* g) {
+  if (v == nullptr || g == nullptr) return nullptr;
+  return Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], 1, 1}, {v, g}, kTagWeightNorm.data());
+}
+
+std::expected<void, KernelFailure> CheckWeightNorm(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kWeightNorm, 2); !checked) return checked;
+  const ggml_tensor* v = node->src[0];
+  const ggml_tensor* g = node->src[1];
+  if (!MediaF32(v) || !MediaF32(g) || !MediaF32(node) || v->ne[0] <= 0 || v->ne[1] <= 0 ||
+      v->ne[2] != 1 || v->ne[3] != 1 || g->ne[0] != 1 || g->ne[1] != v->ne[1] || g->ne[2] != 1 ||
+      g->ne[3] != 1 || node->ne[0] != v->ne[0] || node->ne[1] != v->ne[1] || node->ne[2] != 1 ||
+      node->ne[3] != 1 || v->ne[1] > 65535 || !Disjoint(node, v, false) ||
+      !Disjoint(node, g, false))
+    return Rejected("weight_norm requires packed F32 [inner, outer] and [1, outer]");
   return {};
 }
 

@@ -188,6 +188,9 @@ enum class LlmpOp : std::uint8_t {
   kConv1dGemm,
   kConvTranspose1dGemm,
   kLstm,
+  kInstanceNormAffine,
+  kSnakeAlpha,
+  kWeightNorm,
   kSample,
   kNvfp4Gemm,
   kGdnOwnersConv,
@@ -1445,6 +1448,9 @@ inline constexpr const char* kConvTranspose1dGemmName = "llmp.conv_transpose_1d.
 // The polyphase GEMM's tap table bound: K and the stride at most this.
 inline constexpr std::int64_t kConvGemmMaxTaps = 64;
 inline constexpr const char* kLstmName = "llmp.lstm";
+inline constexpr const char* kInstanceNormAffineName = "llmp.instance_norm_affine";
+inline constexpr const char* kSnakeAlphaName = "llmp.snake_alpha";
+inline constexpr const char* kWeightNormName = "llmp.weight_norm";
 // A direct 1-D convolution, one thread an output, the group's channels and
 // the taps summed in F32: `kernel` [K, IC / g, OC], `x` [T, IC, N].
 // `gemm` makes the implicit-GEMM node (kConv1dGemmName) instead.
@@ -1473,6 +1479,16 @@ ggml_tensor* Lstm(ggml_context* context, ggml_tensor* xp, ggml_tensor* w_hh, ggm
                   ggml_tensor* c0, bool reverse);
 std::expected<void, KernelFailure> CheckLstm(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunLstm(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* InstanceNormAffine(ggml_context* context, ggml_tensor* x, ggml_tensor* gb, float eps,
+                                float gamma_bias);
+std::expected<void, KernelFailure> CheckInstanceNormAffine(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunInstanceNormAffine(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* SnakeAlpha(ggml_context* context, ggml_tensor* x, ggml_tensor* alpha);
+std::expected<void, KernelFailure> CheckSnakeAlpha(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSnakeAlpha(LaunchContext& launch, ggml_tensor* node);
+ggml_tensor* WeightNorm(ggml_context* context, ggml_tensor* v, ggml_tensor* g);
+std::expected<void, KernelFailure> CheckWeightNorm(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunWeightNorm(LaunchContext& launch, ggml_tensor* node);
 
 // GemmBf16 with the GB10's pinned cuBLASLt algorithms where its shape has
 // one (llmp.gemm.bf16_lt; mul_mat_cublas.cu kGb10LtPins), else GemmBf16's

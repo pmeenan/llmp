@@ -1960,6 +1960,13 @@ Checked ValidateLstm(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateInstanceNormAffine(const Ctx& c) {
+  const auto& p = c.params<InstanceNormAffineParams>();
+  if (!Finite(p.eps) || p.eps < 0.0f || !Finite(p.gamma_bias)) {
+    return Fail(GraphError::kParams, c, "finite non-negative eps and finite gamma_bias");
+  }
+  return {};
+}
 Out InferInvalid(const Ctx& c) { return Fail(GraphError::kParams, c, "an op outside op set v1"); }
 Out InferBatchKey(const Ctx& c) {
   return Fail(GraphError::kParams, c, "grouped_stores is a batch key, not a node");

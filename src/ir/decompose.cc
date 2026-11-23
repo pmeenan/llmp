@@ -875,6 +875,67 @@ Outputs Lstm(D& d, const LstmParams& p) {
 
 Outputs DecomposeLstm(D& d, const ParamBytes& params) { return Lstm(d, Get<LstmParams>(params)); }
 
+Outputs DecomposeInstanceNormAffine(D& d, const ParamBytes& params) {
+  if (!d.need(2, 2)) return {};
+  const auto p = Get<InstanceNormAffineParams>(params);
+  Builder& b = d.b();
+  const TensorId x = d.Packed(d.s(0));
+  const TensorId gb = d.Packed(d.s(1));
+  const TensorDesc& xd = d.t(x);
+  const TensorDesc& gbd = d.t(gb);
+  const std::uint64_t t = xd.ne(0);
+  const std::uint64_t c = xd.ne(2);
+  if (!d.check(xd.ne(1) == 1 && t > 0 && c > 0 && gbd.ne(0) == 2 * c && gbd.ne(1) == 1 &&
+                   gbd.ne(2) == 1 && gbd.ne(3) == 1,
+               GraphError::kShape,
+               "instance_norm_affine expects x [T, 1, C, N] and gb [2C, 1]")) {
+    return {};
+  }
+  const float inv_t = 1.0f / static_cast<float>(t);
+  const TensorId mean = b.Scale(b.SumRows(x), inv_t);
+  const TensorId diff = b.Sub(x, mean);
+  const TensorId var = b.Scale(b.SumRows(b.Mul(diff, diff)), inv_t);
+  const TensorId sd = b.Unary(b.Scale(var, 1.0f, p.eps), UnaryFn::kSqrt);
+  const TensorId normed = b.Div(diff, sd);
+  const Nb st{4, 4 * c, 4 * c, 4 * c};
+  const TensorId gamma = b.Reshape(b.Cont(b.View(gb, S(c), st, 0)), S(1, 1, c, 1));
+  const TensorId beta = b.Reshape(b.Cont(b.View(gb, S(c), st, 4 * c)), S(1, 1, c, 1));
+  const TensorId scale = p.gamma_bias == 0.0f ? gamma : b.Scale(gamma, 1.0f, p.gamma_bias);
+  return One(b.Add(b.Mul(normed, scale), beta));
+}
+
+Outputs DecomposeSnakeAlpha(D& d, const ParamBytes& /*params*/) {
+  if (!d.need(2, 2)) return {};
+  Builder& b = d.b();
+  const TensorId x = d.Packed(d.s(0));
+  const TensorId alpha = d.Packed(d.s(1));
+  const TensorDesc& xd = d.t(x);
+  const TensorDesc& ad = d.t(alpha);
+  if (!d.check(ad.ne(0) == 1 && ad.ne(1) == 1 && ad.ne(2) == xd.ne(2) && ad.ne(3) == 1,
+               GraphError::kShape, "snake_alpha expects x [W, H, C, N] and alpha [1, 1, C, 1]")) {
+    return {};
+  }
+  const TensorId sine = b.Unary(b.Mul(x, alpha), UnaryFn::kSin);
+  return One(b.Add(x, b.Div(b.Mul(sine, sine), alpha)));
+}
+
+Outputs DecomposeWeightNorm(D& d, const ParamBytes& /*params*/) {
+  if (!d.need(2, 2)) return {};
+  Builder& b = d.b();
+  const TensorId v = d.Packed(d.s(0));
+  const TensorId g = d.Packed(d.s(1));
+  const TensorDesc& vd = d.t(v);
+  const TensorDesc& gd = d.t(g);
+  if (!d.check(vd.ne(0) > 0 && vd.ne(1) > 0 && vd.ne(2) == 1 && vd.ne(3) == 1 && gd.ne(0) == 1 &&
+                   gd.ne(1) == vd.ne(1) && gd.ne(2) == 1 && gd.ne(3) == 1,
+               GraphError::kShape, "weight_norm expects v [inner, outer] and g [1, outer]")) {
+    return {};
+  }
+  const TensorId norm = b.Unary(b.SumRows(b.Mul(v, v)), UnaryFn::kSqrt);
+  const TensorId scale = b.Div(g, norm);
+  return One(b.Mul(v, scale));
+}
+
 Outputs DecomposeBlockMix(D& d, const ParamBytes& params) {
   if (!d.need(2, 3)) {
     return {};

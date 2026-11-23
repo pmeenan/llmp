@@ -138,6 +138,10 @@ struct StagedExecutionParts {
   std::vector<StagedProgram> stages;
   StagedRequest request;
   bool graphs = true;
+  // Inactive geometries retained beside the active one (0: retire on
+  // ReplaceGeometry). Multi-segment pipelines set this so switching segments
+  // reuses mapped ports, compiled plans and captured CUDA graphs.
+  std::size_t retained_geometries = 0;
 };
 
 class StagedExecution;
@@ -213,6 +217,9 @@ class StagedExecution final : public PagedModel {
   // recovery may install a replacement whose ReplaceGeometry was refused
   // part way (AcknowledgeFence), so a frontend reads it here.
   std::optional<base::Sha256Digest> request_layout() const;
+  // True when `layout` is the active geometry or one of the retained inactive
+  // geometries (so ReplaceRequest can switch to it without ReplaceGeometry).
+  bool HasLayout(const base::Sha256Digest& layout) const;
   Status FirstOutput(std::string& sha);
   Status Finish(std::string& sha, const std::function<bool()>& should_continue = {});
   // The whole sequence at once (a composite pipeline's typed stages, whose
@@ -280,6 +287,7 @@ class StagedExecution final : public PagedModel {
   int index_;
   struct State;
   std::shared_ptr<State> state_;
+  std::vector<std::shared_ptr<State>> cached_states_;
   std::vector<std::shared_ptr<State>> transitions_;
   bool capacity_refused_ = false;
   std::uint64_t refused_geometry_bytes_ = 0;

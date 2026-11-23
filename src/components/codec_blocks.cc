@@ -415,9 +415,9 @@ ir::TensorId ApplyWeightNorm(ir::Builder& b, ir::TensorId wv, ir::TensorId wg,
                              std::uint64_t inner, std::uint64_t outer,
                              const format::Shape& out_shape) {
   const auto v2d = b.Reshape(F32(b, wv), ir::ShapeOf({inner, outer}));
-  const auto norm = b.Unary(b.SumRows(b.Mul(v2d, v2d)), ir::UnaryFn::kSqrt);
-  const auto scale = b.Div(b.Reshape(F32(b, wg), ir::ShapeOf({1, outer})), norm);
-  return b.Reshape(b.Mul(v2d, scale), out_shape);
+  const auto g2d = b.Reshape(F32(b, wg), ir::ShapeOf({1, outer}));
+  const auto wn = b.Fused(ir::FusedKind::kWeightNorm, std::array{v2d, g2d}).ids[0];
+  return b.Reshape(wn, out_shape);
 }
 std::vector<float> ApplyWeightNormRef(std::span<const float> wv, std::span<const float> wg,
                                       std::uint64_t inner, std::uint64_t outer) {
@@ -1428,24 +1428,20 @@ std::expected<SpatialValue, std::string> AdainEmit(SpatialFragment& f) {
   const auto style = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({sd, 1}));
   const auto h =
       b.Add(b.MatMul(f.weights[0], style), b.Reshape(F32(b, f.weights[1]), ir::ShapeOf({2 * c, 1})));
+  const auto x = b.Cont(f.input);
+  if (f.instance.params.Name("mode") == "instance") {
+    const auto y = b.Fused(ir::FusedKind::kInstanceNormAffine, std::array{x, b.Cont(h)},
+                           ir::InstanceNormAffineParams{.eps = eps, .gamma_bias = 1.0F})
+                       .ids[0];
+    return SpatialValue{y, *out};
+  }
   const std::array<std::uint64_t, 4> st{4, 4 * c, 4 * c, 4 * c};
   const auto gamma = b.Reshape(b.Cont(b.View(h, ir::ShapeOf({c}), st, 0)), ir::ShapeOf({1, 1, c, 1}));
   const auto beta =
       b.Reshape(b.Cont(b.View(h, ir::ShapeOf({c}), st, 4 * c)), ir::ShapeOf({1, 1, c, 1}));
-  const auto x = b.Cont(f.input);
-  ir::TensorId normed{};
-  if (f.instance.params.Name("mode") == "instance") {
-    const float inv_t = 1.0F / static_cast<float>(t);
-    const auto mean = b.Scale(b.SumRows(x), inv_t);
-    const auto diff = b.Sub(x, mean);
-    const auto var = b.Scale(b.SumRows(b.Mul(diff, diff)), inv_t);
-    const auto sd_t = b.Unary(b.Scale(var, 1.0F, eps), ir::UnaryFn::kSqrt);
-    normed = b.Div(diff, sd_t);
-  } else {
-    const auto ct = b.Cont(b.Transpose(b.Reshape(x, ir::ShapeOf({t, c}))));
-    const auto ln = b.LayerNorm(ct, eps);
-    normed = b.Reshape(b.Cont(b.Transpose(ln)), ir::ShapeOf({t, 1, c, 1}));
-  }
+  const auto ct = b.Cont(b.Transpose(b.Reshape(x, ir::ShapeOf({t, c}))));
+  const auto ln = b.LayerNorm(ct, eps);
+  const auto normed = b.Reshape(b.Cont(b.Transpose(ln)), ir::ShapeOf({t, 1, c, 1}));
   return SpatialValue{b.Add(b.Mul(normed, b.Scale(gamma, 1.0F, 1.0F)), beta), *out};
 }
 std::expected<void, std::string> AdainReference(SpatialRefIO& io) {
@@ -1530,8 +1526,7 @@ std::expected<SpatialValue, std::string> SnakeAlphaEmit(SpatialFragment& f) {
   const auto c = out->channels;
   const auto alpha = PerChannel(b, f.weights[0], c);
   const auto x = b.Cont(f.input);
-  const auto sine = b.Unary(b.Mul(x, alpha), ir::UnaryFn::kSin);
-  return SpatialValue{b.Add(x, b.Div(b.Mul(sine, sine), alpha)), *out};
+  return SpatialValue{b.Fused(ir::FusedKind::kSnakeAlpha, std::array{x, alpha}).ids[0], *out};
 }
 std::expected<void, std::string> SnakeAlphaReference(SpatialRefIO& io) {
   auto out = SnakeAlphaShape(io.instance, io.shape, io.auxiliary_shape);

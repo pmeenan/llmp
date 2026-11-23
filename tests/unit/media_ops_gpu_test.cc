@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -797,6 +798,118 @@ TEST(MediaOpsGpuTest, DISABLED_TimingConvTranspose1dGatherAgainstGemm) {
     std::printf(
         "conv_transpose1d timing | %-30s | gather %10.1f us | gemm %10.1f us | ratio %.3f\n",
         sh.name, seconds[0] * 1e6, seconds[1] * 1e6, seconds[1] / seconds[0]);
+  }
+}
+
+TEST(MediaOpsGpuTest, FusedInstanceNormSnakeWeightNormAndCoopLstmMatchReference) {
+  using format::Encoding;
+  std::mt19937 rng(20261123);
+  std::uniform_real_distribution<float> u(-1.5F, 1.5F);
+  std::uniform_real_distribution<float> pos(0.25F, 2.5F);
+
+  const auto fill = [&](std::size_t n, auto&& dist) {
+    std::vector<float> out(n);
+    for (float& v : out) v = dist(rng);
+    return out;
+  };
+  const auto check_fused = [&](const char* label, ir::Builder& b, const mc::Bindings& bind,
+                               std::string_view want_impl) {
+    SCOPED_TRACE(label);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    auto exec = kn::reference::Executor::Create(*graph);
+    ASSERT_TRUE(exec) << exec.error().detail;
+    for (const auto& [id, values] : bind.values) ASSERT_TRUE(exec->BindValues(id, values));
+    ASSERT_TRUE(exec->Run());
+    const auto want_f = exec->Values(graph->outputs()[0]);
+    ASSERT_TRUE(want_f);
+    const std::vector<double> want(want_f->begin(), want_f->end());
+    auto fused = RunOnGpu(*graph, bind, {});
+    ASSERT_TRUE(fused) << fused.error();
+    EXPECT_TRUE(fused->implementations.contains(std::string(want_impl)))
+        << "expected " << want_impl << " to be selected";
+    EXPECT_LE(Gap(fused->values, want), kBound);
+  };
+
+  // 1. InstanceNormAffine: aligned (T%4==0, gamma_bias=1.0) and tail (T%4!=0, N>1, gamma_bias=0.0).
+  for (const auto& [name, t, c, n, bias] : std::array<std::tuple<const char*, std::uint64_t,
+                                                                 std::uint64_t, std::uint64_t, float>,
+                                                      2>{{{"inorm aligned", 64, 16, 2, 1.0F},
+                                                          {"inorm tail", 37, 7, 3, 0.0F}}}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({t, 1, c, n})), "x");
+    const auto gb = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({2 * c})), "gb");
+    const std::array<ir::TensorId, 2> srcs{x, gb};
+    const auto y = b.Fused(ir::FusedKind::kInstanceNormAffine, srcs,
+                           ir::InstanceNormAffineParams{.eps = 1e-5F, .gamma_bias = bias});
+    b.Output(y[0]);
+    mc::Bindings bind;
+    bind.values.emplace_back(x, fill(t * c * n, u));
+    bind.values.emplace_back(gb, fill(2 * c, u));
+    check_fused(name, b, bind, kg::kInstanceNormAffineName);
+  }
+
+  // 2. SnakeAlpha: aligned (plane%4==0, N>1) and tail (plane%4!=0, N>1).
+  for (const auto& [name, w, h, c, n] :
+       std::array<std::tuple<const char*, std::uint64_t, std::uint64_t, std::uint64_t,
+                             std::uint64_t>,
+                  2>{{{"snake aligned", 64, 2, 12, 2}, {"snake tail", 37, 1, 7, 3}}}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({w, h, c, n})), "x");
+    const auto alpha = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 1, c, 1})), "alpha");
+    const std::array<ir::TensorId, 2> srcs{x, alpha};
+    const auto y = b.Fused(ir::FusedKind::kSnakeAlpha, srcs);
+    b.Output(y[0]);
+    mc::Bindings bind;
+    bind.values.emplace_back(x, fill(w * h * c * n, u));
+    bind.values.emplace_back(alpha, fill(c, pos));
+    check_fused(name, b, bind, kg::kSnakeAlphaName);
+  }
+
+  // 3. WeightNorm: aligned (inner%4==0) and tail (inner%4!=0).
+  for (const auto& [name, inner, outer] :
+       std::array<std::tuple<const char*, std::uint64_t, std::uint64_t>, 2>{
+           {{"weight_norm aligned", 128, 32}, {"weight_norm tail", 37, 19}}}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto v = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({inner, outer})), "v");
+    const auto g = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, outer})), "g");
+    const std::array<ir::TensorId, 2> srcs{v, g};
+    const auto y = b.Fused(ir::FusedKind::kWeightNorm, srcs);
+    b.Output(y[0]);
+    mc::Bindings bind;
+    bind.values.emplace_back(v, fill(inner * outer, u));
+    bind.values.emplace_back(g, fill(outer, pos));
+    check_fused(name, b, bind, kg::kWeightNormName);
+  }
+
+  // 4. LstmCoopKernel: F32 float4 path (hidden=128, fwd & rev) and odd hidden >= 64 (hidden=67, B=2).
+  for (const auto& [name, hidden, steps, batch, reverse] :
+       std::array<std::tuple<const char*, std::uint64_t, std::uint64_t, std::uint64_t, bool>, 3>{
+           {{"lstm coop f32 vec4 fwd", 128, 12, 1, false},
+            {"lstm coop f32 vec4 rev", 128, 12, 1, true},
+            {"lstm coop odd hidden", 67, 9, 2, false}}}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto xp = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({4 * hidden, steps, batch})), "xp");
+    const auto whh = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hidden, 4 * hidden})), "whh");
+    const auto h0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hidden, batch})), "h0");
+    const auto c0 = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({hidden, batch})), "c0");
+    const std::array<ir::TensorId, 4> srcs{xp, whh, h0, c0};
+    const auto y = b.Fused(
+        ir::FusedKind::kLstm, srcs,
+        ir::LstmParams{.reverse = reverse, .hidden = static_cast<std::uint32_t>(hidden)});
+    b.Output(y[0]);
+    mc::Bindings bind;
+    bind.values.emplace_back(xp, fill(4 * hidden * steps * batch, u));
+    auto whh_v = fill(hidden * 4 * hidden, u);
+    for (float& v : whh_v) v /= static_cast<float>(hidden);
+    bind.values.emplace_back(whh, std::move(whh_v));
+    bind.values.emplace_back(h0, fill(hidden * batch, u));
+    bind.values.emplace_back(c0, fill(hidden * batch, u));
+    check_fused(name, b, bind, kg::kLstmName);
   }
 }
 

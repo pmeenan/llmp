@@ -8,11 +8,13 @@
 // element strides (D-108), activations and results are packed F32, and
 // every sum is accumulated in F32.
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 
 #include "base/bytes.h"
@@ -119,7 +121,7 @@ __global__ void ConvTranspose1dKernel(WeightView w, const float* __restrict__ x,
 //   t = q * s + f - p are those whose reaching taps are the k with
 //   k * d = f (mod s), each at input j = q - (k * d - f) / s; col = q - q_lo,
 //   r = i * taps(f) + m over the group's inputs i and the phase's taps m.
-constexpr int kGemmM = 64, kGemmN = 128, kGemmK = 16, kGemmThreads = 256;
+constexpr int kGemmM = 64, kGemmN = 128, kGemmK = 8, kGemmThreads = 128;
 
 struct GemmTaps {
   int begin[kConvGemmMaxTaps + 1];  // phase f's taps: [begin[f], begin[f + 1])
@@ -131,12 +133,15 @@ __device__ __forceinline__ int PhaseLow(int padding, int phase, int stride) {
   return padding >= phase ? (padding - phase + stride - 1) / stride : 0;
 }
 
-template <bool kTransposed>
-__global__ void __launch_bounds__(kGemmThreads)
+template <bool kTransposed, int kTileM>
+__global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
     ConvGemmKernel(WeightView w, const float* __restrict__ x, WeightView bias, bool has_bias,
                    float* __restrict__ out, ConvShape s, int groups, GemmTaps taps) {
+  constexpr int kAO_Stride = kTileM / 4;   // 16 for M=64, 32 for M=128
+  constexpr int kB_Rows = kTileM == 128 ? 4 : 8;
+  constexpr int kA1_Off = kTileM / 2;      // 32 for M=64, 64 for M=128
   // A's rows padded by 4 (16 bytes): the r-major stores hit 16 banks, not 2.
-  __shared__ __align__(16) float as[2][kGemmK][kGemmM + 4];
+  __shared__ __align__(16) float as[2][kGemmK][kTileM + 4];
   __shared__ __align__(16) float bs[2][kGemmK][kGemmN];
   int z = static_cast<int>(blockIdx.z);
   int phase = 0;
@@ -146,7 +151,7 @@ __global__ void __launch_bounds__(kGemmThreads)
   }
   const int g = z % groups;
   const int n = z / groups;
-  const int o0 = static_cast<int>(blockIdx.y) * kGemmM;  // within the group
+  const int o0 = static_cast<int>(blockIdx.y) * kTileM;  // within the group
   const int col0 = static_cast<int>(blockIdx.x) * kGemmN;
   int reduction = 0, cols = 0, q_low = 0, tap0 = 0, ntaps = 0;
   if constexpr (kTransposed) {
@@ -163,71 +168,136 @@ __global__ void __launch_bounds__(kGemmThreads)
   if (col0 >= cols) return;
   const int tid = static_cast<int>(threadIdx.x);
   const float* xg = x + ((static_cast<std::int64_t>(n) * s.ic) + (g * s.icg)) * s.t_in;
-  // A loads: 16 lanes along r (contiguous for Conv1d's [K, IC/g, OC]), 16 rows.
+  // A loads: 8 lanes along r (contiguous for Conv1d's [K, IC/g, OC]), kAO_Stride rows x 4.
   const int a_r = tid % kGemmK, a_o = tid / kGemmK;
-  // B loads: 128 lanes along the positions, 2 rows of r.
-  const int b_c = tid % kGemmN, b_r = tid / kGemmN;
-  float a_next[4], b_next[8];
+  // B loads: 128 lanes along the positions, (1 or 2) halves x kB_Rows.
+  const int b_c = tid % kGemmN;
+  const int b_k0 = (tid / kGemmN) * kB_Rows;
+  const int col = col0 + b_c;
+  const bool col_valid = col < cols;
+  const int step_mod = max(kTransposed ? ntaps : s.k, 1);
+  const int step_c = kGemmK / step_mod;
+  const int step_k = kGemmK % step_mod;
+  const bool w_f32 = w.type == 0;
+  const float* __restrict__ w_f32_ptr = w_f32 ? static_cast<const float*>(w.data) : nullptr;
+  const std::int64_t w_nb0 = w.nb[0];
+  const std::int64_t w_nb1 = w.nb[1];
+  const std::int64_t w_nb2 = w.nb[2];
+  const bool b_in_bounds =
+      !kTransposed && col_valid && ((col * s.stride) - s.padding >= 0) &&
+      ((col * s.stride) + ((s.k - 1) * s.dilation) - s.padding < s.t_in);
+  const int b_base_t = (col * s.stride) - s.padding;
+  int a_cur_c = a_r / step_mod;
+  int a_cur_k = a_r % step_mod;
+  int b_cur_c = b_k0 / step_mod;
+  int b_cur_k = b_k0 % step_mod;
+  float a_next[4], b_next[kB_Rows];
   const auto load = [&](int r0) {
+    const int ar = r0 + a_r;
+    const int ac = a_cur_c;
+    const int ak = kTransposed ? (ar < reduction ? taps.tap[tap0 + a_cur_k] : 0) : a_cur_k;
+    if (ar < reduction) {
+      if constexpr (kTransposed) {
+        const std::int64_t base_off = (ak * w_nb0) + (((g * s.icg) + ac) * w_nb2);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int o = o0 + a_o + (16 * i);
-      const int r = r0 + a_r;
-      float v = 0.0f;
-      if (o < s.ocg && r < reduction) {
-        if constexpr (kTransposed) {
-          const int c = r / ntaps, k = taps.tap[tap0 + (r % ntaps)];
-          v = Read(w, (k * w.nb[0]) + (o * w.nb[1]) + ((g * s.icg) + c) * w.nb[2]);
-        } else {
-          const int c = r / s.k, k = r % s.k;
-          v = Read(w, (k * w.nb[0]) + (c * w.nb[1]) + ((g * s.ocg) + o) * w.nb[2]);
+        for (int i = 0; i < 4; ++i) {
+          const int o = o0 + a_o + (kAO_Stride * i);
+          if (o < s.ocg) {
+            const std::int64_t off = base_off + (o * w_nb1);
+            a_next[i] = w_f32 ? w_f32_ptr[off] : Read(w, off);
+          } else {
+            a_next[i] = 0.0f;
+          }
+        }
+      } else {
+        const std::int64_t base_off = (ak * w_nb0) + (ac * w_nb1) + ((g * s.ocg) * w_nb2);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int o = o0 + a_o + (kAO_Stride * i);
+          if (o < s.ocg) {
+            const std::int64_t off = base_off + (o * w_nb2);
+            a_next[i] = w_f32 ? w_f32_ptr[off] : Read(w, off);
+          } else {
+            a_next[i] = 0.0f;
+          }
         }
       }
-      a_next[i] = v;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) a_next[i] = 0.0f;
     }
+    a_cur_c += step_c;
+    a_cur_k += step_k;
+    if (a_cur_k >= step_mod) {
+      a_cur_k -= step_mod;
+      ++a_cur_c;
+    }
+    int bc = b_cur_c;
+    int bk = b_cur_k;
+    if (!kTransposed && b_in_bounds && (r0 + kGemmK <= reduction)) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int r = r0 + b_r + (2 * i);
-      const int col = col0 + b_c;
-      float v = 0.0f;
-      if (r < reduction && col < cols) {
-        int c = 0, at = 0;
-        if constexpr (kTransposed) {
-          c = r / ntaps;
-          at = q_low + col - taps.delta[tap0 + (r % ntaps)];
-        } else {
-          c = r / s.k;
-          at = (col * s.stride) + ((r % s.k) * s.dilation) - s.padding;
+      for (int i = 0; i < kB_Rows; ++i) {
+        b_next[i] = xg[(static_cast<std::int64_t>(bc) * s.t_in) + b_base_t + (bk * s.dilation)];
+        if (++bk == step_mod) {
+          bk = 0;
+          ++bc;
         }
-        if (at >= 0 && at < s.t_in) v = xg[(static_cast<std::int64_t>(c) * s.t_in) + at];
       }
-      b_next[i] = v;
+    } else {
+#pragma unroll
+      for (int i = 0; i < kB_Rows; ++i) {
+        const int r = r0 + b_k0 + i;
+        float v = 0.0f;
+        if (r < reduction && col_valid) {
+          int at = 0;
+          if constexpr (kTransposed) {
+            at = q_low + col - taps.delta[tap0 + bk];
+          } else {
+            at = b_base_t + (bk * s.dilation);
+          }
+          if (at >= 0 && at < s.t_in) v = xg[(static_cast<std::int64_t>(bc) * s.t_in) + at];
+        }
+        b_next[i] = v;
+        if (++bk == step_mod) {
+          bk = 0;
+          ++bc;
+        }
+      }
+    }
+    b_cur_c += step_c;
+    b_cur_k += step_k;
+    if (b_cur_k >= step_mod) {
+      b_cur_k -= step_mod;
+      ++b_cur_c;
     }
   };
   const auto store = [&](int buffer) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) as[buffer][a_r][a_o + (16 * i)] = a_next[i];
+    for (int i = 0; i < 4; ++i) as[buffer][a_r][a_o + (kAO_Stride * i)] = a_next[i];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) bs[buffer][b_r + (2 * i)][b_c] = b_next[i];
+    for (int i = 0; i < kB_Rows; ++i) bs[buffer][b_k0 + i][b_c] = b_next[i];
   };
   const int ty = tid / 16, tx = tid % 16;
-  float acc[4][8] = {};
-  load(0);
-  store(0);
-  __syncthreads();
+  float acc[8][8] = {};
+  if (reduction > 0) {
+    load(0);
+    store(0);
+    __syncthreads();
+  }
   int buffer = 0;
   for (int r0 = 0; r0 < reduction; r0 += kGemmK) {
     const bool more = r0 + kGemmK < reduction;
     if (more) load(r0 + kGemmK);
 #pragma unroll
     for (int kk = 0; kk < kGemmK; ++kk) {
-      const float4 a = *reinterpret_cast<const float4*>(&as[buffer][kk][ty * 4]);
+      const float4 a0 = *reinterpret_cast<const float4*>(&as[buffer][kk][ty * 4]);
+      const float4 a1 = *reinterpret_cast<const float4*>(&as[buffer][kk][kA1_Off + (ty * 4)]);
       const float4 b0 = *reinterpret_cast<const float4*>(&bs[buffer][kk][tx * 4]);
       const float4 b1 = *reinterpret_cast<const float4*>(&bs[buffer][kk][64 + (tx * 4)]);
-      const float av[4] = {a.x, a.y, a.z, a.w};
+      const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
       const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < 8; ++i) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
       }
@@ -239,8 +309,8 @@ __global__ void __launch_bounds__(kGemmThreads)
     }
   }
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int og = o0 + (ty * 4) + i;
+  for (int i = 0; i < 8; ++i) {
+    const int og = o0 + (ty * 4) + ((i / 4) * kA1_Off) + (i % 4);
     if (og >= s.ocg) continue;
     const int o = (g * s.ocg) + og;
     const float b = has_bias ? Read(bias, o * bias.nb[0]) : 0.0f;
@@ -307,6 +377,104 @@ __global__ void LstmKernel(const float* __restrict__ xp, std::int64_t xp_nb1, st
   }
 }
 
+// Multi-block cooperative LSTM kernel for small batch sizes (B=1..4) and
+// hidden >= 64: splits the hidden units across `blocks_per_seq` blocks so
+// all SMs read w_hh in parallel (using float4 loads for contiguous F32),
+// keeping each block's slice of `c` in shared memory with zero extra global
+// scratch and synchronizing `h` through `out` via grid.sync().
+__global__ void LstmCoopKernel(const float* __restrict__ xp, std::int64_t xp_nb1,
+                               std::int64_t xp_nb2, WeightView w, const float* __restrict__ h0,
+                               const float* __restrict__ c0, float* __restrict__ out, int hidden,
+                               int steps, bool reverse, int blocks_per_seq) {
+  namespace cg = cooperative_groups;
+  cg::grid_group grid = cg::this_grid();
+  const int b = static_cast<int>(blockIdx.y);
+  const int bx = static_cast<int>(blockIdx.x);
+  const int chunk = (hidden + blocks_per_seq - 1) / blocks_per_seq;
+  const int j_begin = bx * chunk;
+  const int j_end = min(j_begin + chunk, hidden);
+  const int local_n = max(j_end - j_begin, 0);
+
+  extern __shared__ float shared[];
+  float* h_smem = shared;
+  float* c_local = h_smem + hidden;
+  float* z_local = c_local + chunk;
+
+  for (int lj = static_cast<int>(threadIdx.x); lj < local_n; lj += static_cast<int>(blockDim.x)) {
+    const int j = j_begin + lj;
+    c_local[lj] = c0 != nullptr ? c0[(static_cast<std::int64_t>(b) * hidden) + j] : 0.0f;
+  }
+  const int lane = static_cast<int>(threadIdx.x % WARP_SIZE);
+  const int warp = static_cast<int>(threadIdx.x / WARP_SIZE);
+  const int warps = static_cast<int>(blockDim.x / WARP_SIZE);
+  const bool f32_vec4 = w.type == 0 && w.nb[0] == 1 && (hidden % 4) == 0 &&
+                        (w.nb[1] % 4) == 0 &&
+                        (reinterpret_cast<std::uintptr_t>(w.data) % 16U) == 0U;
+  const float4* __restrict__ w_f4 =
+      f32_vec4 ? reinterpret_cast<const float4*>(w.data) : nullptr;
+  const int h4 = hidden / 4;
+  const std::int64_t w_nb1_f4 = w.nb[1] / 4;
+  float* __restrict__ out_b = out + (static_cast<std::int64_t>(b) * steps * hidden);
+
+  for (int step = 0; step < steps; ++step) {
+    const int t = reverse ? steps - 1 - step : step;
+    if (step == 0) {
+      for (int j = static_cast<int>(threadIdx.x); j < hidden; j += static_cast<int>(blockDim.x)) {
+        h_smem[j] = h0 != nullptr ? h0[(static_cast<std::int64_t>(b) * hidden) + j] : 0.0f;
+      }
+    } else {
+      const int prev_t = reverse ? steps - step : step - 1;
+      const float* __restrict__ prev_h = out_b + (static_cast<std::int64_t>(prev_t) * hidden);
+      for (int j = static_cast<int>(threadIdx.x); j < hidden; j += static_cast<int>(blockDim.x)) {
+        h_smem[j] = prev_h[j];
+      }
+    }
+    __syncthreads();
+
+    const float* __restrict__ gates =
+        xp + (static_cast<std::int64_t>(t) * xp_nb1) + (static_cast<std::int64_t>(b) * xp_nb2);
+    const float4* __restrict__ h_f4 = reinterpret_cast<const float4*>(h_smem);
+    const int total_rows = 4 * local_n;
+    for (int r_idx = warp; r_idx < total_rows; r_idx += warps) {
+      const int gate = r_idx / local_n;
+      const int lj = r_idx % local_n;
+      const int r = (gate * hidden) + j_begin + lj;
+      float sum = 0.0f;
+      if (f32_vec4) {
+        const float4* __restrict__ wrow = w_f4 + (static_cast<std::int64_t>(r) * w_nb1_f4);
+        for (int j4 = lane; j4 < h4; j4 += WARP_SIZE) {
+          const float4 wv = wrow[j4];
+          const float4 hv = h_f4[j4];
+          sum = fmaf(wv.x, hv.x, sum);
+          sum = fmaf(wv.y, hv.y, sum);
+          sum = fmaf(wv.z, hv.z, sum);
+          sum = fmaf(wv.w, hv.w, sum);
+        }
+      } else {
+        const std::int64_t row = static_cast<std::int64_t>(r) * w.nb[1];
+        for (int j = lane; j < hidden; j += WARP_SIZE) {
+          sum = fmaf(Read(w, row + (j * w.nb[0])), h_smem[j], sum);
+        }
+      }
+      sum = warp_reduce_sum(sum);
+      if (lane == 0) z_local[r_idx] = sum + gates[r];
+    }
+    __syncthreads();
+
+    float* __restrict__ cur_h = out_b + (static_cast<std::int64_t>(t) * hidden);
+    for (int lj = static_cast<int>(threadIdx.x); lj < local_n; lj += static_cast<int>(blockDim.x)) {
+      const float in = SigmoidF(z_local[lj]);
+      const float forget = SigmoidF(z_local[local_n + lj]);
+      const float cell = tanhf(z_local[(2 * local_n) + lj]);
+      const float ogate = SigmoidF(z_local[(3 * local_n) + lj]);
+      const float cj = fmaf(forget, c_local[lj], in * cell);
+      c_local[lj] = cj;
+      cur_h[j_begin + lj] = ogate * tanhf(cj);
+    }
+    if (step + 1 < steps) grid.sync();
+  }
+}
+
 ConvShape ShapeOf(const ggml_tensor* node, int stride, int padding, int output_padding,
                   int dilation, int groups) {
   const ggml_tensor* w = node->src[0];
@@ -364,12 +532,23 @@ std::expected<void, KernelFailure> RunConv1dGemm(LaunchContext& launch, ggml_ten
     const int groups = LlmpOpInt(node, 3);
     const ConvShape s =
         ShapeOf(node, LlmpOpInt(node, 0), LlmpOpInt(node, 1), 0, LlmpOpInt(node, 2), groups);
-    const dim3 grid(static_cast<unsigned>((s.t_out + kGemmN - 1) / kGemmN),
-                    static_cast<unsigned>((s.ocg + kGemmM - 1) / kGemmM),
-                    static_cast<unsigned>(s.n * groups));
-    ConvGemmKernel<false><<<grid, kGemmThreads, 0, context.stream()>>>(
-        ViewOf(node->src[0]), static_cast<const float*>(node->src[1]->data), ViewOf(node->src[2]),
-        node->src[2] != nullptr, static_cast<float*>(node->data), s, groups, GemmTaps{});
+    const int gx = (s.t_out + kGemmN - 1) / kGemmN;
+    const int gy128 = (s.ocg + 127) / 128;
+    const std::int64_t tiles128 = static_cast<std::int64_t>(gx) * gy128 * s.n * groups;
+    if (s.ocg > 64 && tiles128 >= 48) {
+      const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy128),
+                      static_cast<unsigned>(s.n * groups));
+      ConvGemmKernel<false, 128><<<grid, 256U, 0, context.stream()>>>(
+          ViewOf(node->src[0]), static_cast<const float*>(node->src[1]->data), ViewOf(node->src[2]),
+          node->src[2] != nullptr, static_cast<float*>(node->data), s, groups, GemmTaps{});
+    } else {
+      const dim3 grid(static_cast<unsigned>(gx),
+                      static_cast<unsigned>((s.ocg + kGemmM - 1) / kGemmM),
+                      static_cast<unsigned>(s.n * groups));
+      ConvGemmKernel<false, 64><<<grid, kGemmThreads, 0, context.stream()>>>(
+          ViewOf(node->src[0]), static_cast<const float*>(node->src[1]->data), ViewOf(node->src[2]),
+          node->src[2] != nullptr, static_cast<float*>(node->data), s, groups, GemmTaps{});
+    }
     CUDA_CHECK(cudaGetLastError());
   });
 }
@@ -402,7 +581,7 @@ std::expected<void, KernelFailure> RunConvTranspose1dGemm(LaunchContext& launch,
     const dim3 grid(static_cast<unsigned>((std::max(widest, 1) + kGemmN - 1) / kGemmN),
                     static_cast<unsigned>((s.ocg + kGemmM - 1) / kGemmM),
                     static_cast<unsigned>(s.n * groups * s.stride));
-    ConvGemmKernel<true><<<grid, kGemmThreads, 0, context.stream()>>>(
+    ConvGemmKernel<true, 64><<<grid, kGemmThreads, 0, context.stream()>>>(
         ViewOf(node->src[0]), static_cast<const float*>(node->src[1]->data), ViewOf(node->src[2]),
         node->src[2] != nullptr, static_cast<float*>(node->data), s, groups, taps);
     CUDA_CHECK(cudaGetLastError());
@@ -414,19 +593,313 @@ std::expected<void, KernelFailure> RunLstm(LaunchContext& launch, ggml_tensor* n
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* xp = node->src[0];
     const int hidden = static_cast<int>(node->ne[0]);
+    const int batch = static_cast<int>(node->ne[2]);
+    const int steps = static_cast<int>(xp->ne[1]);
+    const int reverse = LlmpOpInt(node, 0) != 0 ? 1 : 0;
+    const float* xp_data = static_cast<const float*>(xp->data);
+    const std::int64_t xp_nb1 = static_cast<std::int64_t>(xp->nb[1] / sizeof(float));
+    const std::int64_t xp_nb2 = static_cast<std::int64_t>(xp->nb[2] / sizeof(float));
+    WeightView w_view = ViewOf(node->src[1]);
+    const float* h0 =
+        node->src[2] != nullptr ? static_cast<const float*>(node->src[2]->data) : nullptr;
+    const float* c0 =
+        node->src[3] != nullptr ? static_cast<const float*>(node->src[3]->data) : nullptr;
+    float* out_data = static_cast<float*>(node->data);
+
+    // For small batches with hidden >= 64, spread the 4*H gate dot products
+    // across SMs via cooperative launch so w_hh is read in parallel.
+    if (batch <= 4 && hidden >= 64 && steps > 1) {
+      int dev = 0;
+      int coop = 0;
+      int sms = 0;
+      int max_smem = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess &&
+          coop != 0 &&
+          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+          sms >= 4 &&
+          cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev) ==
+              cudaSuccess &&
+          max_smem > 0) {
+        constexpr unsigned kCoopThreads = 256U;
+        const int max_blocks_per_seq = std::min(hidden / 4, sms / batch);
+        if (max_blocks_per_seq >= 2) {
+          int blocks_per_seq = max_blocks_per_seq;
+          // Prefer a divisor of hidden for balanced chunks when possible.
+          for (int g = max_blocks_per_seq; g >= 2; --g) {
+            if (hidden % g == 0) {
+              blocks_per_seq = g;
+              break;
+            }
+          }
+          const int chunk = (hidden + blocks_per_seq - 1) / blocks_per_seq;
+          const std::size_t coop_smem =
+              sizeof(float) * static_cast<std::size_t>(hidden + (5 * chunk));
+          int active_per_sm = 0;
+          if (coop_smem <= static_cast<std::size_t>(max_smem) &&
+              cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_sm, LstmCoopKernel,
+                                                            kCoopThreads, coop_smem) ==
+                  cudaSuccess &&
+              active_per_sm * sms >= blocks_per_seq * batch) {
+            const dim3 grid(static_cast<unsigned>(blocks_per_seq), static_cast<unsigned>(batch), 1);
+            const dim3 block(kCoopThreads, 1, 1);
+            bool rev_bool = reverse != 0;
+            int h_arg = hidden;
+            int s_arg = steps;
+            int bps_arg = blocks_per_seq;
+            std::int64_t nb1_arg = xp_nb1;
+            std::int64_t nb2_arg = xp_nb2;
+            void* args[] = {&xp_data, &nb1_arg, &nb2_arg, &w_view,  &h0,     &c0,
+                            &out_data, &h_arg,  &s_arg,   &rev_bool, &bps_arg};
+            CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(LstmCoopKernel),
+                                                   grid, block, args, coop_smem, context.stream()));
+            return;
+          }
+        }
+      }
+    }
+
     const unsigned threads = hidden >= 256 ? 512U : 256U;
     const std::size_t shared = sizeof(float) * 6U * static_cast<std::size_t>(hidden);
     if (shared > 48U * 1024U) {
       CUDA_CHECK(cudaFuncSetAttribute(LstmKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                       static_cast<int>(shared)));
     }
-    LstmKernel<<<static_cast<unsigned>(node->ne[2]), threads, shared, context.stream()>>>(
-        static_cast<const float*>(xp->data), static_cast<std::int64_t>(xp->nb[1] / sizeof(float)),
-        static_cast<std::int64_t>(xp->nb[2] / sizeof(float)), ViewOf(node->src[1]),
-        node->src[2] != nullptr ? static_cast<const float*>(node->src[2]->data) : nullptr,
-        node->src[3] != nullptr ? static_cast<const float*>(node->src[3]->data) : nullptr,
-        static_cast<float*>(node->data), hidden, static_cast<int>(xp->ne[1]),
-        LlmpOpInt(node, 0) != 0);
+    LstmKernel<<<static_cast<unsigned>(batch), threads, shared, context.stream()>>>(
+        xp_data, xp_nb1, xp_nb2, w_view, h0, c0, out_data, hidden, steps, reverse != 0);
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+namespace {
+
+__device__ __forceinline__ double WarpReduceSumD(double v) {
+#pragma unroll
+  for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+    v += __shfl_xor_sync(0xffffffffU, v, offset);
+  }
+  return v;
+}
+
+__global__ void InstanceNormAffineKernel(const float* __restrict__ x, const float* __restrict__ gb,
+                                         float* __restrict__ out, int t_len, int channels,
+                                         float eps, float gamma_bias) {
+  constexpr int kWarps = 8;  // 256 threads
+  __shared__ double warp_sum[kWarps];
+  __shared__ double warp_sq[kWarps];
+  __shared__ float s_scale;
+  __shared__ float s_shift;
+
+  const int row_idx = static_cast<int>(blockIdx.x);
+  const int c = row_idx % channels;
+  const float* __restrict__ row = x + (static_cast<std::int64_t>(row_idx) * t_len);
+  float* __restrict__ out_row = out + (static_cast<std::int64_t>(row_idx) * t_len);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % WARP_SIZE;
+  const int warp = tid / WARP_SIZE;
+
+  const bool vec4 = (t_len % 4) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+                    (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
+  const int t4 = t_len / 4;
+
+  // Pass 1: mean and sum-of-squares in double (53-bit mantissa eliminates
+  // cancellation for F32 inputs while saving a full pass over global memory).
+  double sum = 0.0;
+  double sq = 0.0;
+  if (vec4) {
+    const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
+    for (int i = tid; i < t4; i += static_cast<int>(blockDim.x)) {
+      const float4 v = r4[i];
+      const double x0 = v.x, x1 = v.y, x2 = v.z, x3 = v.w;
+      sum += (x0 + x1) + (x2 + x3);
+      sq += ((x0 * x0) + (x1 * x1)) + ((x2 * x2) + (x3 * x3));
+    }
+  } else {
+    for (int i = tid; i < t_len; i += static_cast<int>(blockDim.x)) {
+      const double v = row[i];
+      sum += v;
+      sq += v * v;
+    }
+  }
+  sum = WarpReduceSumD(sum);
+  sq = WarpReduceSumD(sq);
+  if (lane == 0) {
+    warp_sum[warp] = sum;
+    warp_sq[warp] = sq;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    double ts = lane < kWarps ? warp_sum[lane] : 0.0;
+    double tq = lane < kWarps ? warp_sq[lane] : 0.0;
+    ts = WarpReduceSumD(ts);
+    tq = WarpReduceSumD(tq);
+    if (lane == 0) {
+      const double inv_n = 1.0 / static_cast<double>(t_len);
+      const double mean = ts * inv_n;
+      const double var = fmax((tq * inv_n) - (mean * mean), 0.0);
+      const float inv_std = rsqrtf(static_cast<float>(var) + eps);
+      const float scale = (gamma_bias + gb[c]) * inv_std;
+      s_scale = scale;
+      s_shift = gb[channels + c] - (static_cast<float>(mean) * scale);
+    }
+  }
+  __syncthreads();
+  const float scale = s_scale;
+  const float shift = s_shift;
+
+  // Pass 2: normalize + affine.
+  if (vec4) {
+    const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
+    float4* __restrict__ o4 = reinterpret_cast<float4*>(out_row);
+    for (int i = tid; i < t4; i += static_cast<int>(blockDim.x)) {
+      const float4 v = r4[i];
+      o4[i] = make_float4(fmaf(v.x, scale, shift), fmaf(v.y, scale, shift),
+                          fmaf(v.z, scale, shift), fmaf(v.w, scale, shift));
+    }
+  } else {
+    for (int i = tid; i < t_len; i += static_cast<int>(blockDim.x)) {
+      out_row[i] = fmaf(row[i], scale, shift);
+    }
+  }
+}
+
+__global__ void SnakeAlphaKernel(const float* __restrict__ x, const float* __restrict__ alpha,
+                                 float* __restrict__ out, std::int64_t plane, int channels) {
+  const int row_idx = static_cast<int>(blockIdx.y);
+  const int c = row_idx % channels;
+  const float a = alpha[c];
+  const float inv_a = 1.0f / a;
+  const float* __restrict__ row = x + (static_cast<std::int64_t>(row_idx) * plane);
+  float* __restrict__ out_row = out + (static_cast<std::int64_t>(row_idx) * plane);
+  const bool vec4 = (plane % 4) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+                    (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
+  const std::int64_t idx = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (vec4) {
+    const std::int64_t p4 = plane / 4;
+    if (idx >= p4) return;
+    const float4 v = reinterpret_cast<const float4*>(row)[idx];
+    const float s0 = sinf(v.x * a);
+    const float s1 = sinf(v.y * a);
+    const float s2 = sinf(v.z * a);
+    const float s3 = sinf(v.w * a);
+    reinterpret_cast<float4*>(out_row)[idx] = make_float4(
+        fmaf(s0 * s0, inv_a, v.x), fmaf(s1 * s1, inv_a, v.y),
+        fmaf(s2 * s2, inv_a, v.z), fmaf(s3 * s3, inv_a, v.w));
+  } else {
+    if (idx >= plane) return;
+    const float xv = row[idx];
+    const float s = sinf(xv * a);
+    out_row[idx] = fmaf(s * s, inv_a, xv);
+  }
+}
+
+__global__ void WeightNormKernel(const float* __restrict__ v, const float* __restrict__ g,
+                                 float* __restrict__ out, int inner) {
+  constexpr int kWarps = 8;  // 256 threads
+  __shared__ float warp_sums[kWarps];
+  __shared__ float s_scale;
+  const int o = static_cast<int>(blockIdx.x);
+  const float* __restrict__ row = v + (static_cast<std::int64_t>(o) * inner);
+  float* __restrict__ out_row = out + (static_cast<std::int64_t>(o) * inner);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid % WARP_SIZE;
+  const int warp = tid / WARP_SIZE;
+  const bool vec4 = (inner % 4) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(row) % 16U) == 0U &&
+                    (reinterpret_cast<std::uintptr_t>(out_row) % 16U) == 0U;
+  const int i4 = inner / 4;
+  float sum_sq = 0.0f;
+  if (vec4) {
+    const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
+    for (int i = tid; i < i4; i += static_cast<int>(blockDim.x)) {
+      const float4 x = r4[i];
+      sum_sq = fmaf(x.x, x.x, sum_sq);
+      sum_sq = fmaf(x.y, x.y, sum_sq);
+      sum_sq = fmaf(x.z, x.z, sum_sq);
+      sum_sq = fmaf(x.w, x.w, sum_sq);
+    }
+  } else {
+    for (int i = tid; i < inner; i += static_cast<int>(blockDim.x)) {
+      const float x = row[i];
+      sum_sq = fmaf(x, x, sum_sq);
+    }
+  }
+  sum_sq = warp_reduce_sum(sum_sq);
+  if (lane == 0) warp_sums[warp] = sum_sq;
+  __syncthreads();
+  if (warp == 0) {
+    float total = lane < kWarps ? warp_sums[lane] : 0.0f;
+    total = warp_reduce_sum(total);
+    if (lane == 0) s_scale = g[o] * rsqrtf(total);
+  }
+  __syncthreads();
+  const float scale = s_scale;
+  if (vec4) {
+    const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row);
+    float4* __restrict__ o4 = reinterpret_cast<float4*>(out_row);
+    for (int i = tid; i < i4; i += static_cast<int>(blockDim.x)) {
+      const float4 x = r4[i];
+      o4[i] = make_float4(x.x * scale, x.y * scale, x.z * scale, x.w * scale);
+    }
+  } else {
+    for (int i = tid; i < inner; i += static_cast<int>(blockDim.x)) {
+      out_row[i] = row[i] * scale;
+    }
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunInstanceNormAffine(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckInstanceNormAffine(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* gb = node->src[1];
+    float eps = 0.0f, gamma_bias = 0.0f;
+    const std::int32_t eps_bits = LlmpOpInt(node, 0);
+    const std::int32_t bias_bits = LlmpOpInt(node, 1);
+    std::memcpy(&eps, &eps_bits, sizeof(eps));
+    std::memcpy(&gamma_bias, &bias_bits, sizeof(gamma_bias));
+    const unsigned blocks = static_cast<unsigned>(x->ne[2] * x->ne[3]);
+    InstanceNormAffineKernel<<<blocks, 256U, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(gb->data),
+        static_cast<float*>(node->data), static_cast<int>(x->ne[0]), static_cast<int>(x->ne[2]),
+        eps, gamma_bias);
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunSnakeAlpha(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckSnakeAlpha(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* alpha = node->src[1];
+    const std::int64_t plane = x->ne[0] * x->ne[1];
+    const unsigned rows = static_cast<unsigned>(x->ne[2] * x->ne[3]);
+    const bool vec4 = (plane % 4) == 0 &&
+                      (reinterpret_cast<std::uintptr_t>(x->data) % 16U) == 0U &&
+                      (reinterpret_cast<std::uintptr_t>(node->data) % 16U) == 0U;
+    const std::int64_t items = vec4 ? (plane / 4) : plane;
+    const unsigned bx = static_cast<unsigned>((items + kThreads - 1) / kThreads);
+    const dim3 grid(bx, rows, 1);
+    SnakeAlphaKernel<<<grid, kThreads, 0, context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(alpha->data),
+        static_cast<float*>(node->data), plane, static_cast<int>(x->ne[2]));
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
+std::expected<void, KernelFailure> RunWeightNorm(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckWeightNorm(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* v = node->src[0];
+    const ggml_tensor* g = node->src[1];
+    const unsigned blocks = static_cast<unsigned>(v->ne[1]);
+    WeightNormKernel<<<blocks, 256U, 0, context.stream()>>>(
+        static_cast<const float*>(v->data), static_cast<const float*>(g->data),
+        static_cast<float*>(node->data), static_cast<int>(v->ne[0]));
     CUDA_CHECK(cudaGetLastError());
   });
 }

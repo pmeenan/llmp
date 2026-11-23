@@ -3963,10 +3963,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           reads them without executing them. misaki's grapheme-to-phoneme
           step runs natively, with no interpreter in serving (D-010); its
           espeak-ng fallback is GPL and belongs in the optional copyleft
-          tier (D-080). *P6c Q-gate done (0.0% WER vs `kokoro 0.9.4`); exclusive
-          `--gpu` speed gate `appr-tts-speed2` FAILED (287.8 ms vs 40.7 ms warmed
-          steady-state, 7.06× slower / 0.142× throughput; held out of
-          `SpeechApprovals()` until `P6c-SPEED` closes the gap;
+          tier (D-080). *P6c Q-gate done (0.0% WER & 0.98351 log-STFT cos vs
+          `kokoro 0.9.4`, `p6c-sp-qval4`); `P6c-SPEED` cut warmed exclusive
+          `--gpu` latency 6.21× (`287.8 ms → 46.36 ms` vs `40.00 ms` upstream,
+          `1.159×` / `0.863×` throughput, `p6c-sp-speed5`), still 2.36 ms above
+          D-085 `1.10×` (held out of `SpeechApprovals()` per D-128 pending
+          import-time weight-norm folding and/or D-135 TF32 Conv1d;
           [P6c](experiments/m35-p6c-kokoro/README.md)).*
         - **Qwen3-TTS** (Apache-2.0, ungated; pinned at bring-up, the
           commits current on 2026-10-09 recorded here): a talker LLM that

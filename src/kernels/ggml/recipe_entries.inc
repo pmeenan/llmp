@@ -572,6 +572,22 @@ LLMP_GGML_RECIPE(kLstmName, llmp::ir::Fused(llmp::ir::FusedKind::kLstm),
                  1, ([](ConstNodes n) { return CheckLstm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunLstm(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kInstanceNormAffineName,
+                 llmp::ir::Fused(llmp::ir::FusedKind::kInstanceNormAffine),
+                 "llmpalooza fused 1-D instance norm with (gamma_bias + gamma) * norm + beta", 1,
+                 ([](ConstNodes n) { return CheckInstanceNormAffine(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunInstanceNormAffine(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kSnakeAlphaName, llmp::ir::Fused(llmp::ir::FusedKind::kSnakeAlpha),
+                 "llmpalooza fused Snake1D activation: x + sin(alpha * x)^2 / alpha", 1,
+                 ([](ConstNodes n) { return CheckSnakeAlpha(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSnakeAlpha(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kWeightNormName, llmp::ir::Fused(llmp::ir::FusedKind::kWeightNorm),
+                 "llmpalooza fused PyTorch weight_norm(dim=0): v * (g / ||v||_2)", 1,
+                 ([](ConstNodes n) { return CheckWeightNorm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunWeightNorm(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("ggml.scale", llmp::ir::Primitive(llmp::ir::Op::kScale),
                  "ggml_cuda_op_scale: scale_f32; upstream launch configuration", 1,
                  ([](ConstNodes n) { return CheckScale(n[0]); }),

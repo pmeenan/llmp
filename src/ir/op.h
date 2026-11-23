@@ -954,6 +954,14 @@ struct LstmParams {
   std::uint32_t hidden = 0;  // H
 };
 
+// fused.instance_norm_affine's (op_traits.inc): per-channel 1-D instance norm
+// over [T, 1, C, N] with packed [2*C, 1] (gamma, beta) affine modulation:
+// (gamma_bias + gamma[c]) * ((x - mean) / sqrt(var + eps)) + beta[c].
+struct InstanceNormAffineParams {
+  float eps = 1e-5f;
+  float gamma_bias = 0.0f;
+};
+
 // fused.block_mix's (op_traits.inc): learned-query softmax mix over
 // unweighted-RMS-normed entries [W, N, R] by queries [W, Q] -> [W, Q, R].
 struct BlockMixParams {
@@ -1050,6 +1058,7 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<QkAttentionParams> && kIsParams<SplitModulateParams> &&
               kIsParams<InputParams> && kIsParams<Conv1dParams> &&
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
+              kIsParams<InstanceNormAffineParams> &&
               kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> &&
               kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
               kIsParams<ShortConvParams> && kIsParams<SsmGateNormParams> &&
@@ -1090,7 +1099,8 @@ static_assert(sizeof(OwnerAttnParams) == sizeof(AttnParams) + (std::size_t{3} * 
 static_assert(sizeof(InputParams) == 4);
 static_assert(sizeof(Conv1dParams) == std::size_t{4} * 4 &&
               sizeof(ConvTranspose1dParams) == std::size_t{5} * 4);
-static_assert(sizeof(PadParams) == 4 + 4 + (8 * 4) && sizeof(LstmParams) == 4 + 4);
+static_assert(sizeof(PadParams) == 4 + 4 + (8 * 4) && sizeof(LstmParams) == 4 + 4 &&
+              sizeof(InstanceNormAffineParams) == 4 + 4);
 
 }  // namespace llmp::ir
 

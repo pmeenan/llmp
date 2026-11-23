@@ -58,6 +58,17 @@ struct ConvGemmGate {
 };
 inline constexpr std::array kConvGemmGates{
     ConvGemmGate{.arch = 121, .min_tiles_per_sm = 0, .max_field = 896},
+    // P6c-SPEED (spark, media_ops_gpu_test): after 128-thread 8x8 tiling and
+    // hoisting integer divmod out of ConvGemmKernel's inner loop:
+    //  - <= 256 outputs/group and >= 1 tile/SM beat the decomposition up to F 3840
+    //    (e.g. Kokoro C256 K7 0.92x, C128 K11 / C256 K11 ~0.35-0.55x);
+    //  - any output width with >= 3 tiles/SM (>= 144 tiles on GB10) beats the
+    //    decomposition up to F 7168 (sweep C512 K5 T2000..4800 0.62-0.83x,
+    //    whisper conv2 0.73x, qwen3-tts res C768 K7 0.80x, IC1024 OC1536 K7
+    //    T656..1312 0.79-0.84x), while low-tile wide shapes (C512 K5 T1024 or
+    //    smaller, <= 72 tiles) keep the decomposition.
+    ConvGemmGate{.arch = 121, .min_tiles_per_sm = 1, .max_field = 3840, .max_group_outputs = 256},
+    ConvGemmGate{.arch = 121, .min_tiles_per_sm = 3, .max_field = 7168},
     ConvGemmGate{.arch = 86,
                  .min_tiles_per_sm = 0,
                  .max_field = 896,

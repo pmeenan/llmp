@@ -454,6 +454,10 @@ Status StagedExecution::RetireAfterFence(const FenceProof& proof) {
     state_->flight.Clear(proof);
     if (state_->programs.launch()) state_->programs.launch()->Retire();
   }
+  for (auto& cached : cached_states_) {
+    cached->unproven.Clear(proof);
+    cached->flight.Clear(proof);
+  }
   for (auto& pending : transitions_) {
     pending->unproven.Clear(proof);
     pending->flight.Clear(proof);
@@ -468,6 +472,20 @@ Status StagedExecution::AcknowledgeFence(const FenceProof& proof) {
   // what kept the state for it goes, and the generation starts over.
   s.unproven.Clear(proof);
   s.flight.Clear(proof);
+  for (auto& cached : cached_states_) {
+    if (cached->released) continue;
+    cached->unproven.Clear(proof);
+    cached->flight.Clear(proof);
+    cached->plans.Clear();
+    if (auto retired = cached->memory.Retire(); !retired) {
+      s.unproven.Mark();
+      s.flight.Retain(state_);
+      return Error(
+          std::format("a cached image geometry still cannot retire: {}", retired.error()));
+    }
+    cached->released = true;
+  }
+  cached_states_.clear();
   if (s.retiring && !transitions_.empty()) {
     // A replacement whose old geometry stopped retiring part way: resumed,
     // so the candidate it had validated, paid and bound takes its place.
@@ -1099,6 +1117,43 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
        (!state_->generation_complete || state_->next != state_->parts.request.sequence.size())) ||
       (node_.InRequest(stream()) && !under_caller_lease))
     return Error("image request replacement requires a completed, unleased generation");
+  if (request.layout != state_->parts.request.layout && !under_caller_lease &&
+      !node_.InRequest(stream())) {
+    const auto it = std::ranges::find_if(cached_states_, [&](const std::shared_ptr<State>& c) {
+      return c && !c->released && c->bound && c->parts.request.layout == request.layout;
+    });
+    if (it != cached_states_.end()) {
+      auto target = *it;
+      cached_states_.erase(it);
+      // Validate the request against the cached geometry before switching.
+      const auto& current = target->parts.request;
+      if (request.ports.size() != current.ports.size()) {
+        cached_states_.push_back(std::move(target));
+        return Error("image request geometry requires separate resource preparation");
+      }
+      for (std::size_t i = 0; i < request.ports.size(); ++i)
+        if (request.ports[i].format != current.ports[i].format ||
+            request.ports[i].owner != current.ports[i].owner ||
+            request.ports[i].external != current.ports[i].external ||
+            request.ports[i].view_of != current.ports[i].view_of ||
+            request.ports[i].view_offset != current.ports[i].view_offset) {
+          cached_states_.push_back(std::move(target));
+          return Error("image request changed a retained typed port");
+        }
+      auto initial = target->Request(request);
+      if (!initial || *initial > target->input_bytes) {
+        cached_states_.push_back(std::move(target));
+        return Error(initial ? "image request exceeds retained initial staging" : initial.error());
+      }
+      cached_states_.push_back(std::move(state_));
+      state_ = std::move(target);
+      state_->programs.runs().SetStaging(state_->input, state_->input_bytes);
+      state_->parts.request = std::move(request);
+      state_->generation_complete = true;
+      state_->next = state_->parts.request.sequence.size();
+      return {};
+    }
+  }
   auto& s = *state_;
   const auto& current = s.parts.request;
   if (request.layout != current.layout || request.ports.size() != current.ports.size())
@@ -1164,12 +1219,54 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
     return refused;
   };
   bool over_budget = false;
-  if (auto prepared = PrepareState(*candidate, &over_budget); !prepared)
-    return refuse_room(prepared, over_budget);
-  if (auto grown =
-          node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
-      !grown)
-    return refuse_room(grown, over_budget);
+  const auto evict_cached = [&]() -> std::expected<bool, std::string> {
+    if (cached_states_.empty()) return false;
+    while (!cached_states_.empty()) {
+      auto& c = cached_states_.front();
+      if (!c->released) {
+        c->plans.Clear();
+        if (auto retired = c->memory.Retire(); !retired) {
+          c->unproven.Mark();
+          c->flight.Retain(c);
+          previous->unproven.Mark();
+          previous->flight.Retain(previous);
+          previous->transition_holds = transitions_;
+          return Error(std::format("cached geometry retirement: {}", retired.error()));
+        }
+        c->released = true;
+      }
+      cached_states_.erase(cached_states_.begin());
+    }
+    return true;
+  };
+  auto prepared = PrepareState(*candidate, &over_budget);
+  if (!prepared && over_budget) {
+    auto evicted = evict_cached();
+    if (!evicted) return refuse(Error(evicted.error()));
+    if (*evicted) {
+      candidate->plans.Clear();
+      if (auto retired = candidate->memory.Retire(); !retired) {
+        return refuse(Error(std::format("{}; retry candidate retirement: {}", prepared.error(),
+                                        retired.error())));
+      }
+      candidate->released = true;
+      candidate = std::make_shared<State>(previous->model, std::move(candidate->parts));
+      transitions_.back() = candidate;
+      over_budget = false;
+      prepared = PrepareState(*candidate, &over_budget);
+    }
+  }
+  if (!prepared) return refuse_room(prepared, over_budget);
+  auto grown = node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
+  if (!grown && over_budget) {
+    auto evicted = evict_cached();
+    if (!evicted) return refuse(Error(evicted.error()));
+    if (*evicted) {
+      over_budget = false;
+      grown = node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
+    }
+  }
+  if (!grown) return refuse_room(grown, over_budget);
   candidate->registered = previous->model->registered;
   if (auto bound = BindState(*candidate); !bound) return refuse(bound);
   // A pageable workspace's growth is only cataloged. While the image is the
@@ -1182,10 +1279,17 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
   // refuses before anything moves if they do not fit.
   if (node_.workspace_pageable() && node_.active(index_)) {
     scheduler::AcquireReport report;
-    if (auto paged =
-            node_.Acquire(candidate->fence, report, "the image's grown workspace", &over_budget);
-        !paged)
-      return refuse_room(paged, over_budget);
+    auto paged =
+        node_.Acquire(candidate->fence, report, "the image's grown workspace", &over_budget);
+    if (!paged && over_budget) {
+      auto evicted = evict_cached();
+      if (!evicted) return refuse(Error(evicted.error()));
+      if (*evicted) {
+        over_budget = false;
+        paged = node_.Acquire(candidate->fence, report, "the image's grown workspace", &over_budget);
+      }
+    }
+    if (!paged) return refuse_room(paged, over_budget);
   }
   return InstallGeometry(previous, candidate);
 }
@@ -1194,19 +1298,42 @@ Status StagedExecution::InstallGeometry(const std::shared_ptr<State>& previous,
                                         const std::shared_ptr<State>& candidate) {
   // All candidate validation/payment precedes retiring the old geometry. The
   // shared model/launch and node-wide workspace remain alive throughout.
-  previous->plans.Clear();
-  if (auto retired = previous->memory.Retire(); !retired) {
-    // Resumed after a fence (AcknowledgeFence): Retire continues where it
-    // stopped.
-    previous->unproven.Mark();
-    previous->flight.Retain(previous);
-    previous->transition_holds = transitions_;
-    previous->retiring = true;
-    return retired;  // partial retirement is never represented as old usability
+  const std::size_t retain_limit = previous->model->parts.retained_geometries;
+  const bool keep_previous = retain_limit > 0 && !previous->unproven.active() &&
+                             !previous->flight.held() && !previous->retiring &&
+                             !previous->released;
+  if (keep_previous) {
+    while (cached_states_.size() >= retain_limit) {
+      auto& oldest = cached_states_.front();
+      oldest->plans.Clear();
+      if (auto retired = oldest->memory.Retire(); !retired) {
+        oldest->unproven.Mark();
+        oldest->flight.Retain(oldest);
+        previous->unproven.Mark();
+        previous->flight.Retain(previous);
+        previous->transition_holds = transitions_;
+        previous->retiring = true;
+        return retired;
+      }
+      oldest->released = true;
+      cached_states_.erase(cached_states_.begin());
+    }
+    cached_states_.push_back(previous);
+  } else {
+    previous->plans.Clear();
+    if (auto retired = previous->memory.Retire(); !retired) {
+      // Resumed after a fence (AcknowledgeFence): Retire continues where it
+      // stopped.
+      previous->unproven.Mark();
+      previous->flight.Retain(previous);
+      previous->transition_holds = transitions_;
+      previous->retiring = true;
+      return retired;  // partial retirement is never represented as old usability
+    }
+    previous->released = true;
+    previous->retiring = false;
+    previous->transition_holds.clear();
   }
-  previous->released = true;
-  previous->retiring = false;
-  previous->transition_holds.clear();
   candidate->programs.runs().SetStaging(candidate->input, candidate->input_bytes);
   candidate->generation_complete = true;
   candidate->next = candidate->parts.request.sequence.size();
@@ -1214,7 +1341,7 @@ Status StagedExecution::InstallGeometry(const std::shared_ptr<State>& previous,
   // previous one used goes out (scratch: nothing to keep), as a swap to a
   // model that uses less would take it. Its places stay registered.
   std::vector<catalog::ExtentId> spare;
-  if (node_.workspace_pageable() && node_.active(index_)) {
+  if (node_.workspace_pageable() && node_.active(index_) && cached_states_.empty()) {
     std::vector<catalog::ExtentId> before;
     std::vector<catalog::ExtentId> after;
     AddWorkspacePrefix(before, previous->activation_bytes, node_.activations());
@@ -1244,6 +1371,13 @@ Status StagedExecution::InstallGeometry(const std::shared_ptr<State>& previous,
 std::optional<base::Sha256Digest> StagedExecution::request_layout() const {
   if (!state_) return std::nullopt;
   return state_->parts.request.layout;
+}
+
+bool StagedExecution::HasLayout(const base::Sha256Digest& layout) const {
+  if (state_ && !state_->released && state_->parts.request.layout == layout) return true;
+  return std::ranges::any_of(cached_states_, [&](const std::shared_ptr<State>& c) {
+    return c && !c->released && c->bound && c->parts.request.layout == layout;
+  });
 }
 
 Status StagedExecution::FirstOutput(std::string& sha) {
@@ -1653,26 +1787,47 @@ Status StagedExecution::Abandon() {
 }
 
 std::uint64_t StagedExecution::activations_needed() const {
-  return state_ ? state_->activation_bytes : 0;
+  std::uint64_t out = state_ ? state_->activation_bytes : 0;
+  for (const auto& c : cached_states_) out = std::max(out, c->activation_bytes);
+  return out;
 }
-std::uint64_t StagedExecution::pool_needed() const { return state_ ? state_->pool_bytes : 0; }
+std::uint64_t StagedExecution::pool_needed() const {
+  std::uint64_t out = state_ ? state_->pool_bytes : 0;
+  for (const auto& c : cached_states_) out = std::max(out, c->pool_bytes);
+  return out;
+}
 std::uint64_t StagedExecution::host_input_bytes() const {
-  return state_ ? state_->input_bytes + state_->output_bytes : 0;
+  std::uint64_t out = state_ ? state_->input_bytes + state_->output_bytes : 0;
+  for (const auto& c : cached_states_) out += c->input_bytes + c->output_bytes;
+  return out;
 }
 std::uint64_t StagedExecution::startup_host_bytes() const {
   const auto payment = state_ ? state_->model->parts.construction : nullptr;
   return payment ? payment->capacity() + en::ExecutionMetadataAllowance::OverheadBytes() : 0;
 }
-std::uint64_t StagedExecution::plan_floor_bytes() const { return state_ ? state_->plan_floor : 0; }
+std::uint64_t StagedExecution::plan_floor_bytes() const {
+  std::uint64_t out = state_ ? state_->plan_floor : 0;
+  for (const auto& c : cached_states_) out += c->plan_floor;
+  return out;
+}
 void StagedExecution::ReclaimCandidates(std::uint32_t owner, bool running,
                                         std::vector<memory::ReclaimCandidate>& out) {
   if (state_ && !state_->unproven.active() && !state_->flight.held() && !state_->released)
     state_->plans.Collect(owner, running, out);
+  for (const auto& c : cached_states_)
+    if (c && !c->unproven.active() && !c->flight.held() && !c->released)
+      c->plans.Collect(owner, false, out);
 }
 std::uint64_t StagedExecution::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
-  return state_ && !state_->unproven.active() && !state_->flight.held() && !state_->released
-             ? state_->plans.Reclaim(kind, id)
-             : 0;
+  if (state_ && !state_->unproven.active() && !state_->flight.held() && !state_->released) {
+    if (const auto freed = state_->plans.Reclaim(kind, id); freed != 0) return freed;
+  }
+  for (const auto& c : cached_states_) {
+    if (c && !c->unproven.active() && !c->flight.held() && !c->released) {
+      if (const auto freed = c->plans.Reclaim(kind, id); freed != 0) return freed;
+    }
+  }
+  return 0;
 }
 std::vector<catalog::ExtentId> StagedExecution::weights() const {
   std::vector<catalog::ExtentId> result;
@@ -1720,6 +1875,8 @@ Status StagedExecution::CheckPlaces() {
 }
 void StagedExecution::DropPlans() {
   if (state_ && !state_->unproven.active() && !state_->flight.held()) state_->plans.Clear();
+  for (const auto& c : cached_states_)
+    if (c && !c->unproven.active() && !c->flight.held()) c->plans.Clear();
 }
 std::string StagedExecution::plan_report() const {
   if (!state_ || !state_->setup) return {};
@@ -1739,6 +1896,7 @@ void StagedExecution::ReportPlans(const kernels::PlanRecordSink& sink) const {
         [&](const State::Plans::Entry& entry) { State::EmitPlanReport(entry, sink); });
   };
   if (state_) emit(*state_);
+  for (const auto& c : cached_states_) emit(*c);
   for (const auto& pending : transitions_) emit(*pending);
 }
 std::string StagedExecution::extra() const {
@@ -1765,6 +1923,8 @@ Status StagedExecution::Release() {
     s.memory.ReleaseMappings(problems);
   };
   release(*state_);
+  for (auto& cached : cached_states_) release(*cached);
+  cached_states_.clear();
   for (auto& pending : transitions_) release(*pending);
   transitions_.clear();
   model->programs.ReleaseAfterDrain();

@@ -4898,14 +4898,22 @@ bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
       !MediaWeight(w) || !MediaInt(x) || !MediaPacked(x) || !MediaInt(o) || !MediaPacked(o) ||
       (Has(q, 2) && !MediaWeight(Operand(q, 2))))
     return false;
-  const ConvGemmGate* gate = ConvGemmGateFor(q.arch);
-  if (gate == nullptr || (gate->min_tiles_per_sm != 0 && q.multiprocessors == 0)) return false;
   const std::uint64_t ocg = w->ne[2] / p->groups;
   const std::uint64_t tiles = ((o->ne[0] + 127) / 128) * ((ocg + 63) / 64) * x->ne[2] * p->groups;
-  return w->ne[1] >= std::max<std::uint64_t>(16, gate->min_group_inputs) && ocg >= 16 &&
-         ocg <= gate->max_group_outputs &&
-         tiles >= gate->min_tiles_per_sm * std::uint64_t{q.multiprocessors} &&
-         w->ne[1] * w->ne[0] <= gate->max_field && x->ne[3] == 1 && x->ne[2] * p->groups <= 65535 &&
+  const std::uint64_t field = w->ne[1] * w->ne[0];
+  bool admitted = false;
+  for (const auto& gate : kConvGemmGates) {
+    if (gate.arch != q.arch) continue;
+    if (gate.min_tiles_per_sm != 0 && q.multiprocessors == 0) continue;
+    if (w->ne[1] >= std::max<std::uint64_t>(16, gate.min_group_inputs) && ocg >= 16 &&
+        ocg <= gate.max_group_outputs &&
+        tiles >= gate.min_tiles_per_sm * std::uint64_t{q.multiprocessors} &&
+        field <= gate.max_field) {
+      admitted = true;
+      break;
+    }
+  }
+  return admitted && x->ne[3] == 1 && x->ne[2] * p->groups <= 65535 &&
          o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
          x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
 }
@@ -4940,6 +4948,39 @@ bool AcceptsLstm(const ex::CapabilityQuery& q) {
   return xp->ne[2] <= 65535 &&
          o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
          xp->ne[0] * xp->ne[1] * xp->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+bool AcceptsInstanceNormAffine(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::InstanceNormAffineParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* gb = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !std::isfinite(p->eps) || p->eps < 0.0F || !std::isfinite(p->gamma_bias) ||
+      !SpatialPackedF32(x) || !SpatialPackedF32(gb) || !SpatialPackedF32(o))
+    return false;
+  return x->ne == o->ne && x->ne[0] > 0 && x->ne[1] == 1 && x->ne[2] > 0 &&
+         gb->ne[0] == 2 * x->ne[2] && gb->ne[1] == 1 && gb->ne[2] == 1 && gb->ne[3] == 1 &&
+         x->ne[2] * x->ne[3] <= 65535 &&
+         x->ne[0] * x->ne[2] * x->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+bool AcceptsSnakeAlpha(const ex::CapabilityQuery& q) {
+  const auto* x = Operand(q, 0);
+  const auto* a = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !SpatialPackedF32(x) || !SpatialPackedF32(a) || !SpatialPackedF32(o))
+    return false;
+  return x->ne == o->ne && a->ne[0] == 1 && a->ne[1] == 1 && a->ne[2] == x->ne[2] && a->ne[3] == 1 &&
+         x->ne[2] * x->ne[3] <= 65535 &&
+         x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+bool AcceptsWeightNorm(const ex::CapabilityQuery& q) {
+  const auto* v = Operand(q, 0);
+  const auto* g = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !SpatialPackedF32(v) || !SpatialPackedF32(g) || !SpatialPackedF32(o))
+    return false;
+  return v->ne == o->ne && v->ne[0] > 0 && v->ne[1] > 0 && v->ne[2] == 1 && v->ne[3] == 1 &&
+         g->ne[0] == 1 && g->ne[1] == v->ne[1] && g->ne[2] == 1 && g->ne[3] == 1 &&
+         v->ne[1] <= 65535 && v->ne[0] * v->ne[1] <= static_cast<std::uint64_t>(INT32_MAX);
 }
 
 bool AcceptsLayerNorm(const ex::CapabilityQuery& q) {
@@ -5514,6 +5555,13 @@ const std::array kEntries = {
           Cap(P(Op::kConvTranspose1d), kMediaConvRules, &AcceptsConvTranspose1dGemm, false, {}, 1),
           kBuilt},
     Entry{kLstmName, Cap(F(FusedKind::kLstm), kLstmRules, &AcceptsLstm, false), kBuilt},
+    Entry{kInstanceNormAffineName,
+          Cap(F(FusedKind::kInstanceNormAffine), kF32Binary, &AcceptsInstanceNormAffine, false),
+          kBuilt},
+    Entry{kSnakeAlphaName, Cap(F(FusedKind::kSnakeAlpha), kF32Binary, &AcceptsSnakeAlpha, false),
+          kBuilt},
+    Entry{kWeightNormName, Cap(F(FusedKind::kWeightNorm), kF32Binary, &AcceptsWeightNorm, false),
+          kBuilt},
     Entry{"ggml.scale", Cap(P(Op::kScale), kF32In, &AcceptsAny, true), kBuilt},
     Entry{"ggml.add", Cap(P(Op::kAdd), kAddRules, &AcceptsAdd, true), kBuilt},
     Entry{"ggml.mul", Cap(P(Op::kMul), kF32Binary, &AcceptsAny, true), kBuilt},

@@ -810,54 +810,78 @@ std::expected<engine::StagedGeometry, std::string> CombinedGeometry(
 
 void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
                        EnginePipelineTyped& out) {
-  // The last geometry's graphs, so a batch of its layout compiles nothing:
-  // only its request (ports, staged bytes, finish) is made again.
-  struct Last {
-    std::shared_ptr<TypedGeometryOwner> held;
+  // Recent geometries' graphs (LRU), so switching between a multi-segment
+  // pipeline's segments compiles nothing: only the request is made again.
+  constexpr std::size_t kCachedGeometries = 8;
+  struct Cache {
+    std::vector<std::shared_ptr<TypedGeometryOwner>> held;
     std::shared_ptr<CombinedGeometryOwner> combined;
     StageCodes codes;
+    std::shared_ptr<TypedGeometryOwner> Find(const base::Sha256Digest& layout) {
+      for (auto it = held.begin(); it != held.end(); ++it) {
+        if (*it && (*it)->layout == layout) {
+          auto hit = std::move(*it);
+          held.erase(it);
+          held.push_back(hit);
+          return hit;
+        }
+      }
+      return nullptr;
+    }
+    void Remember(const std::shared_ptr<TypedGeometryOwner>& owner) {
+      if (!owner) return;
+      if (Find(owner->layout)) return;
+      if (held.size() >= kCachedGeometries) held.erase(held.begin());
+      held.push_back(owner);
+    }
   };
-  auto last = std::make_shared<Last>();
+  auto cache = std::make_shared<Cache>();
   out.batch_layout = [source](std::span<const PipelineOwner> owners) {
     return TypedLayout(owners, *source);
   };
-  out.batch_geometry = [source, last](std::span<const PipelineOwner> owners,
-                                      const EnginePipelineTyped::Results& results)
+  out.batch_geometry = [source, cache](std::span<const PipelineOwner> owners,
+                                       const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedGeometry, std::string> {
-    if (auto ok = CheckOwnerCodes(*source, owners, last->codes); !ok) return Error(ok.error());
-    auto held = TypedGraphs(source, owners);
-    if (!held) return Error(held.error());
-    auto geometry = TypedGeometry(*held, owners, results);
-    if (geometry) last->held = *held;
+    if (auto ok = CheckOwnerCodes(*source, owners, cache->codes); !ok) return Error(ok.error());
+    const auto layout = TypedLayout(owners, *source);
+    auto held = cache->Find(layout);
+    if (!held) {
+      auto built = TypedGraphs(source, owners);
+      if (!built) return Error(built.error());
+      held = std::move(*built);
+    }
+    auto geometry = TypedGeometry(held, owners, results);
+    if (geometry) cache->Remember(held);
     return geometry;
   };
-  out.batch_request = [source, last](std::span<const PipelineOwner> owners,
-                                     const EnginePipelineTyped::Results& results)
+  out.batch_request = [source, cache](std::span<const PipelineOwner> owners,
+                                      const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedRequest, std::string> {
-    if (auto ok = CheckOwnerCodes(*source, owners, last->codes); !ok) return Error(ok.error());
-    if (last->held && last->held->layout == TypedLayout(owners, *source))
-      return TypedRequest(last->held, owners, results);
+    if (auto ok = CheckOwnerCodes(*source, owners, cache->codes); !ok) return Error(ok.error());
+    if (auto hit = cache->Find(TypedLayout(owners, *source)))
+      return TypedRequest(hit, owners, results);
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
+    cache->Remember(*held);
     return TypedRequest(*held, owners, results);
   };
   out.combined_layout = [source](const CombinedBatch& batch) {
     return CombinedLayout(batch, *source);
   };
-  out.combined_geometry = [source, last](const CombinedBatch& batch,
-                                         const EnginePipelineTyped::Results& results)
+  out.combined_geometry = [source, cache](const CombinedBatch& batch,
+                                          const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedGeometry, std::string> {
     auto held = CombinedGraphs(source, batch);
     if (!held) return Error(held.error());
     auto geometry = CombinedGeometry(*held, batch, results);
-    if (geometry) last->combined = *held;
+    if (geometry) cache->combined = *held;
     return geometry;
   };
-  out.combined_request = [source, last](const CombinedBatch& batch,
-                                        const EnginePipelineTyped::Results& results)
+  out.combined_request = [source, cache](const CombinedBatch& batch,
+                                         const EnginePipelineTyped::Results& results)
       -> std::expected<engine::StagedRequest, std::string> {
-    if (last->combined && last->combined->layout == CombinedLayout(batch, *source))
-      return CombinedRequest(last->combined, batch, results);
+    if (cache->combined && cache->combined->layout == CombinedLayout(batch, *source))
+      return CombinedRequest(cache->combined, batch, results);
     auto held = CombinedGraphs(source, batch);
     if (!held) return Error(held.error());
     return CombinedRequest(*held, batch, results);
@@ -1064,6 +1088,8 @@ Status EnginePipeline::SetupOnce() {
   typed_ = std::move(*owner);
   typed_->SetPlanReportSink(plan_report_sink_);
   typed->log = log_;
+  if (stages_.typed.size() > 1)
+    typed->retained_geometries = std::max<std::size_t>(stages_.typed.size(), 4);
   return typed_->Setup(static_cast<engine::StagedExecutionParts&&>(*typed));
 }
 
@@ -1279,10 +1305,13 @@ Status EnginePipeline::InstallBatch(std::span<const PipelineOwner> owners) {
   // typed ports (request.ports is owner-major).
   per_owner_ = 1 + static_cast<std::uint32_t>(owners.empty() ? 0 : owners.front().ports.size());
   const auto layout = layout_(owners);
-  if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
+  const auto installed = typed_->request_layout();
+  if (typed_->HasLayout(layout)) {
+    const bool switched = !installed || *installed != layout;
     auto request = request_(owners, results_);
     if (!request) return Error(request.error());
-    return typed_->ReplaceRequest(std::move(*request));
+    if (auto replaced = typed_->ReplaceRequest(std::move(*request)); !replaced) return replaced;
+    return switched ? RefreshClosures() : Status{};
   }
   auto geometry = geometry_(owners, results_);
   if (!geometry) return Error(geometry.error());
