@@ -7972,6 +7972,22 @@ TEST(PlannerPatternCoverageTest, Bf16MoeDownRequiresQualifiedAuthorityAndCombine
             0);
 }
 
+TEST(PlannerPatternCoverageTest, Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu) {
+  auto implementations = Everything();
+  implementations.push_back(Fake("test.relu2", Any(ir::Fused(FusedKind::kRelu2))));
+  const auto registry = Registry(std::move(implementations));
+  for (unsigned mutation = 0; mutation != 3; ++mutation) {
+    ir::Builder b;
+    const auto x = b.Input(F32({16, 4}));
+    const auto r = b.Unary(x, mutation == 1 ? ir::UnaryFn::kSilu : ir::UnaryFn::kRelu);
+    b.Output(b.Mul(r, r));
+    if (mutation == 2) b.Output(r);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("relu2", graph, registry, mutation == 0);
+    if (mutation == 0) CheckMatcherRewrites("relu2", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, SsmGateNormPreservesSiluGateAndNormReaders) {
   auto implementations = Everything();
   implementations.push_back(Fake("test.ssm_gate_norm", Any(ir::Fused(FusedKind::kSsmGateNorm))));
@@ -8310,6 +8326,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains",
        "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
+      {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu",
+       "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -8382,6 +8400,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"ssm_gate_norm", "PlannerPatternCoverageTest.SsmGateNormPreservesSiluGateAndNormReaders"},
       {"ssm_chunk", "PlannerPatternCoverageTest.SsmChunkFoldsMamba2PrefillAndRefusesObservedConv"},
       {"ssm_owners", "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
+      {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
   };
   std::vector<std::string> tests;
   const auto* unit = ::testing::UnitTest::GetInstance();

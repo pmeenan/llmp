@@ -651,6 +651,9 @@ LLMP_FUSED(kTanhGateMix, "tanh_gate_mix", 0, 4, 4, InferFused, ValidateNone, kFi
 // (x [D, ...]): L2ClipParams: x / max(1, (|x| + eps) / threshold) along axis 0: same shape F32.
 LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL2Clip, kFixed,
            kWhole, true, DecomposeL2Clip, kDecomposition, 0, -1, -1)
+// (x): squared ReLU, max(x, 0)^2: same shape F32.
+LLMP_FUSED(kRelu2, "relu2", 0, 1, 1, InferFused, ValidateNone, kFixed, kWhole, true, DecomposeRelu2,
+           kDecomposition, 0, -1, -1)
 // (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], hist_0 .. hist_{O-1} [(K - 1) * C, 1]):
 // ShortConvParams: causal depthwise convolution with optional dynamic per-head taps, residual add,
 // scale, and in-place history updates for 1..7 equal-row owners: [C, O * n] F32.

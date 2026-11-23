@@ -5118,6 +5118,41 @@ std::optional<Match> TrellisProductsMatch(const MatchContext& c, NodeId anchor) 
 
 // ---------------------------------------------------------------- Mamba2 SSM
 
+std::optional<Match> Relu2Match(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kMul) || c.taken(anchor)) return std::nullopt;
+  const ir::Node& mul = c.node(anchor);
+  if (mul.src[0] != mul.src[1]) return std::nullopt;
+  const NodeId relu = Made(c, mul.src[0]);
+  if (!Is(c, relu, Op::kUnary) ||
+      c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
+    return std::nullopt;
+  }
+  Building b(c);
+  if (!b.Add({relu, anchor})) return std::nullopt;
+  const TensorId x = c.node(relu).src[0];
+  const ir::TensorDesc& xd = c.tensor(x);
+  const ir::TensorDesc& od = c.tensor(mul.out[0]);
+  if (xd.format.encoding != Encoding::kF32 || od.format.encoding != Encoding::kF32 ||
+      !ir::IsContiguous(xd) || !ir::IsContiguous(od) || xd.shape().ne != od.shape().ne) {
+    return std::nullopt;
+  }
+  if (!Unwritten(c, Made(c, x), anchor, x)) return std::nullopt;
+  const std::array<TensorId, 1> outs{mul.out[0]};
+  if (!b.Closed(outs)) return std::nullopt;
+
+  const std::array<const ir::TensorDesc*, 1> s = {&xd};
+  const std::array<const ir::TensorDesc*, 1> o = {&od};
+  if (!Has(c, ir::Fused(FusedKind::kRelu2), s, o, {})) return std::nullopt;
+
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& gr = r.original();
+    ContextOf(r, gr.node(anchor));
+    const TensorId out = r.builder().Fused(FusedKind::kRelu2, std::array{r.Map(x)})[0];
+    r.Set(gr.node(anchor).out[0], out);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
 std::optional<Match> SsmGateNormMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, anchor, Op::kRmsNorm) || c.taken(anchor)) return std::nullopt;
   const ir::Node& norm = c.node(anchor);

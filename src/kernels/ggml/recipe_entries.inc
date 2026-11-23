@@ -1421,6 +1421,11 @@ LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  ([](ConstNodes n) { return CheckL2Clip(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunL2Clip(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kRelu2Name, llmp::ir::Fused(llmp::ir::FusedKind::kRelu2),
+                 "fused float4-vectorized squared ReLU max(x, 0)^2", 1,
+                 ([](ConstNodes n) { return CheckRelu2(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunRelu2(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv),
                  "fused causal depthwise short convolution with optional dynamic per-head taps, "
                  "residual add, scale, and in-place history updates for 1..7 owners",

@@ -162,6 +162,7 @@ constinit std::array kTagWriteSlots = std::to_array("llmp.write.slots");
 constinit std::array kTagDualRmsNormConcat = std::to_array("llmp.dual_rms_norm_concat");
 constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
+constinit std::array kTagRelu2 = std::to_array("llmp.relu2");
 constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
 constinit std::array kTagStatelessAttn = std::to_array("llmp.attn.stateless");
@@ -331,6 +332,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDualRmsNormConcat.data(), LlmpOp::kDualRmsNormConcat},
       {kTagTanhGateMix.data(), LlmpOp::kTanhGateMix},
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
+      {kTagRelu2.data(), LlmpOp::kRelu2},
       {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
       {kTagStatelessAttn.data(), LlmpOp::kStatelessAttn},
@@ -5773,6 +5775,36 @@ std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node) {
     return Rejected("packed F32 input and positive threshold / non-negative eps");
   }
   if (!Disjoint(node, x, false)) return Rejected("l2_clip output overlaps input");
+  return {};
+}
+
+ggml_tensor* Relu2(ggml_context* context, ggml_tensor* x) {
+  return Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}, {x},
+                kTagRelu2.data());
+}
+
+std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kRelu2, 1); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  if (AnyEmpty({node, x}) || !AllSane({node, x}) || !AllCurrent({node, x})) {
+    return Rejected("empty, unmeasurable or stale relu2");
+  }
+  const auto contiguous_f32 = [](const ggml_tensor* t) {
+    if (!IsF32(t) || t->nb[0] != sizeof(float)) return false;
+    std::uint64_t expected = sizeof(float);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+      if (t->ne[d] <= 0) return false;
+      if (t->ne[d] > 1 && t->nb[d] != expected) return false;
+      expected *= static_cast<std::uint64_t>(t->ne[d]);
+    }
+    return true;
+  };
+  if (!contiguous_f32(x) || !contiguous_f32(node) || !Aligned(x, 4) || !Aligned(node, 4) ||
+      x->ne[0] != node->ne[0] || x->ne[1] != node->ne[1] || x->ne[2] != node->ne[2] ||
+      x->ne[3] != node->ne[3]) {
+    return Rejected("contiguous matching F32 tensors required for relu2");
+  }
+  if (!Disjoint(node, x, false)) return Rejected("relu2 output overlaps input");
   return {};
 }
 

@@ -2311,8 +2311,14 @@ __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a
       T h[kSegment];
       uint4 q[2];
     } packed;
+    if (a.w.tensor_scale != nullptr) {
+      const float scale = RowScale(a.w, a.first + r);
 #pragma unroll
-    for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j]);
+      for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j] * scale);
+    } else {
+#pragma unroll
+      for (std::uint32_t j = 0; j < kSegment; ++j) packed.h[j] = FromFloat<T>(v[j]);
+    }
     auto* o = reinterpret_cast<uint4*>(out + (static_cast<std::uint64_t>(r) * a.w.k) +
                                        (static_cast<std::uint64_t>(seg) * kSegment));
     o[0] = packed.q[0];
@@ -2361,6 +2367,9 @@ Status LaunchDequantRows(const DequantRowsArgs& a, Stream stream) {
   if (a.decoder == DecoderId::kNvfp4GgmlBlocks) {
     if (a.f16) return std::unexpected("dequant rows: GGML NVFP4 decodes to BF16 only");
     DequantRowsKernel<__nv_bfloat16, Nvfp4GgmlBlocks><<<blocks, 256, 0, s>>>(a);
+  } else if (a.decoder == DecoderId::kNvfp4Split) {
+    if (a.f16) return std::unexpected("dequant rows: split NVFP4 decodes to BF16 only");
+    DequantRowsKernel<__nv_bfloat16, Nvfp4Split><<<blocks, 256, 0, s>>>(a);
   } else if (a.f16) {
     DequantRowsKernel<__half, AffineSplit><<<blocks, 256, 0, s>>>(a);
   } else {

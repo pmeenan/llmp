@@ -100,4 +100,65 @@ Folded into a single `--gpu` job (`nb-bolt-speed3`) on `spark-b` with CUDA graph
 2. **8K prefill (`0.501x`) and C2/C4 wall (`0.789x`/`0.663x`):** same shared `attention.mamba2` sequential token-by-token scan (`llmp.ssm.scan`) across 40 Mamba2 layers as F11-Nemotron; needs shared chunked Mamba2 SSD prefill.
 3. **C4 decode (`0.829x`):** same shared per-segment Mamba2 decode loop (`src/components/mamba2.cc`) and unfused ungated `relu2` MoE as F11-Nemotron; needs shared batched multi-slot Mamba2 decode.
 
-Because 8K prefill and C4 decode miss D-085, Nemotron 3.5 Bolt 74B-A9B-24GB is **not** added to `src/runtime/approvals.cc` yet (AGENTS.md rule 11); speed parity stays open under the shared Mamba2 SSD optimization follow-up.
+Because 8K prefill and C4 decode missed D-085 on the pre-`F11-NEMOTRON-SPEED` baseline, speed parity was closed in `NB-Bolt-74B-SPEED` below.
+
+## 6. NB-Bolt-74B-SPEED: Shared-Component Optimization Results (8/8 D-085 PASS)
+
+Re-timing `main` (with `F11-NEMOTRON-SPEED` `f479717f` chunked Tensor Core Mamba2 SSD + multi-owner Mamba2 decode) on `spark-b` (`nb-bolt-sp-speed1`, ticket 3576) immediately brought 8K decode to `39.26 tok/s` (`1.126x`) and C1/C2/C4 decode to `1.132x`/`1.081x`/`0.950x` PASS, while `nsys` (`nb-bolt-sp-nsys1`, `nb-bolt-sp-nsys2`) identified two remaining shared prefill bottlenecks:
+
+### Shared Code Changes (D-107, Zero Model-Specific Hacks)
+
+1. **Split NVFP4 Prefill Dequant GEMM (`src/kernels/decode/{decode_affine.cu,products.cc,implementations.cc,selected_products.cc}`):**
+   - Enabled `Template::kDequantGemm` (`llmp.decode.dequant_gemm.nvfp4.split`, BF16 dequant + `cublasGemmEx`) for `DecoderId::kNvfp4Split` (`W4A16_NVFP4` weights, rows `>= 512`), folding per-row `tensor_scale` (`RowScale`) during BF16 dequantization and deferring to `Nvfp4DeclaredGemmTakes` whenever checkpoint-declared W4A4 CUTLASS GEMM applies.
+   - Cut the 40 Mamba2 `W4A16_NVFP4` projections from `3.07 s` (`TileKernel<Nvfp4Split>`) to `1.11 s` (`2.77x` faster), lifting 8K prefill from `1,269.36` to `1,739.64 tok/s` (`+37.0%`, `nb-bolt-sp-speed2`).
+2. **Fused Squared-ReLU `llmp.relu2` (`src/ir/{op_traits.inc,decompose.cc}`, `src/planner/{fusions.{h,cc},pattern.cc}`, `src/kernels/ggml/{plan_step.h,llmp_ops.{h,cc},llmp_fused.cu,capabilities.cc,lower.cc,recipe_entries.inc}`):**
+   - Added `FusedKind::kRelu2` (`llmp.relu2`) matching `Unary(kRelu)` + `Mul(r, r)` in planner round 1 (after `moe_experts`), lowered to a `float4`-vectorized single-pass CUDA kernel (`Relu2Vec4Kernel` / `Relu2ScalarKernel`), eliminating 2-pass memory traffic (`638 ms` in `nsys2`) across GGML-packed MoE layers, shared experts, and ungated `relu2` FFNs.
+3. **Tests:**
+   - `tests/unit/decode_gpu_test.cc`: added `DecoderId::kNvfp4Split` (with `tensor_scale`) to `DecodeGpuTest.DequantGemmMatchesTheExactProduct` and updated candidate ranking assertions.
+   - `tests/unit/decode_selected_products_test.cc`: updated `DeclaresAllAffineImplementations` for `llmp.decode.dequant_gemm.nvfp4.split`.
+   - `tests/unit/planner_test.cc`: added `Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu` (registered in `EveryRegisteredMatcherHasPositiveAndRefusalControls`).
+
+### Provenance, Hashes, and Spark-b Jobs (`--owner nb-bolt-sp`)
+
+| Artifact / Binary / File | SHA-256 |
+| --- | --- |
+| `llmp-runtime` (`spark-native`, `NB-Bolt-74B-SPEED`) | `18615206ea3644731de7a94138f1b238e2e643278ffd26e7d99295df56f0278e` |
+| `llmp` (`spark-native`, `NB-Bolt-74B-SPEED`) | `279c1432cfee103826c7270a80a6f6b51c8b900f0df8f894ed31855a1ef43173` |
+| `qg-sp/native-short.jsonl` | `bb2c24928df275be8d4ca77ffea713455b91384c54cb4a61904476dd8f2a170f` |
+| `qg-sp/native-depth.jsonl` | `78fbbcd3b231e95eaa55f91963e42e3b663b0f4f64484c1497144f9a070ceb2c` |
+
+- **Spark-b jobs:**
+  - `nb-bolt-sp-speed1` (`--gpu`, ticket 3576, `rc 0`): `main` baseline with `F11-NEMOTRON-SPEED` (`1,269.36 tok/s` 8K prefill, `39.26` 8K decode, `102.26` C4 decode).
+  - `nb-bolt-sp-nsys1` / `nb-bolt-sp-nsys2` (`--gpu`, tickets 3578 / 3589, `rc 0`): CUDA kernel profiles pinpointing `TileKernel<Nvfp4Split>` (`43.1%`) and unfused `op_relu`+`op_mul` (`12.1%`).
+  - `nb-bolt-sp-speed2` (`--gpu`, ticket 3585, `rc 0`): `Nvfp4Split` `kDequantGemm` alone (`1,739.64 tok/s` 8K prefill, `7.531 s` C4 wall).
+  - `nb-bolt-sp-speed3` (`--gpu`, ticket 3604, `rc 0`): final folded exclusive speed gate (`Nvfp4Split` `kDequantGemm` + `llmp.relu2`, **8/8 D-085 PASS**).
+  - `nb-bolt-sp-qg1` (`--gpu-functional --mem 48G`, ticket 3610, `rc 0`): `smoke` PASS + **6/6 Q-gate PASS** vs vLLM v0.33.0 (`b512`/`b1024`/`b2048`).
+  - `nb-bolt-sp-ut2` (`--shared`, ticket 3609, `rc 0`): `decode_selected_products_test` (27/27), `ir_test` (72/72), `decode_gpu_test` (`*DequantGemm*:*Declared*` 2/2), `planner_test` (`*Relu2*:*EveryRegisteredMatcher*` 3/3) all PASS.
+
+### Re-Verified Quality Gate (`nb-bolt-sp-qg1`, 6/6 PASS)
+
+| Phase | Reference Geometry | Targets | PPL delta % | Mean \|dNLL\| | Hard Mismatches | Near-Tie | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| short | vLLM `b512` | 1,023 | `+0.7664%` | `0.06438` | `1` | `47` | **PASS** |
+| short | vLLM `b1024` | 1,023 | `+0.2580%` | `0.06754` | `0` | `55` | **PASS** |
+| short | vLLM `b2048` | 1,023 | `+0.4283%` | `0.06643` | `0` | `48` | **PASS** |
+| depth | vLLM `b512` | 9,215 | `-0.0425%` | `0.07097` | `6` | `499` | **PASS** |
+| depth | vLLM `b1024` | 9,215 | `-0.1716%` | `0.07029` | `13` | `468` | **PASS** |
+| depth | vLLM `b2048` | 9,215 | `-0.1525%` | `0.07021` | `4` | `474` | **PASS** |
+
+### Final Speed Gate vs vLLM v0.33.0 (`nb-bolt-sp-speed3` vs `nb-bolt-speed3`, `spark-b`)
+
+| Cell | Native (`nb-bolt-sp-speed3`) | vLLM v0.33.0 (`nb-bolt-speed3`) | Native / vLLM | D-085 (`>= 0.909x`) |
+| --- | --- | --- | --- | --- |
+| 8K prefill (tok/s, med of 3) | `1,861.31` (`1,860.15–1,865.67`) | `2,003.06` (`2,001.85–2,006.14`) | `0.929x` | **PASS** |
+| 8K decode (tok/s, med of 3) | `39.49` (`38.66–39.80`) | `34.87` (`34.79–34.93`) | `1.132x` | **PASS** |
+| 1K C1 decode (tok/s) | `40.46` | `35.60` | `1.137x` | **PASS** |
+| 1K C1 wall (s) | `3.838` | `4.118` | `1.073x` | **PASS** |
+| 1K C2 decode (tok/s) | `69.65` | `64.40` | `1.082x` | **PASS** |
+| 1K C2 wall (s) | `4.931` | `4.962` | `1.006x` | **PASS** |
+| 1K C4 decode (tok/s) | `101.76` | `107.65` | `0.945x` | **PASS** |
+| 1K C4 wall (s) | `7.396` | `6.739` | `0.911x` | **PASS** |
+| Peak memory (GiB, 8K / batch) | `24.73` / `25.62` | `107.05` / `103.77` | `0.231x` / `0.247x` | — |
+| 4-slot contamination (`bench.py batch`) | C1/C2/C4 `greedy_ok: true` | — | — | **PASS** |
+
+All 8/8 D-085 speed cells, 6/6 Q-gate comparisons, and 4-slot contamination pass; Nemotron 3.5 Bolt 74B-A9B-24GB is ready for `approvals.cc` (`APPR-NB-BOLT`).

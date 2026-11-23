@@ -2001,6 +2001,16 @@ bool AcceptsL2Clip(const ex::CapabilityQuery& q) {
   return (!x->memory || PackedOf(x, 4)) && (!out->memory || PackedOf(out, 4));
 }
 
+bool AcceptsRelu2(const ex::CapabilityQuery& q) {
+  const auto* x = Operand(q, 0);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !x || !out || x->ne[0] == 0 || x->ne != out->ne) return false;
+  const auto ok = [](const ex::OperandFormat* op) {
+    return !op->memory || (op->memory->nb[0] == 4 && PackedOf(op, 4));
+  };
+  return ok(x) && ok(out);
+}
+
 bool AcceptsShortConv(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ShortConvParams>(q);
   const auto* x = Operand(q, 0);
@@ -5641,6 +5651,8 @@ const std::array kEntries = {
           "; fused (x - tanh(f) * x) + tanh(g) * m over matching packed F32 tensors"},
     Entry{kL2ClipName, Cap(F(FusedKind::kL2Clip), kL2ClipRules, &AcceptsL2Clip, true),
           "; fused warp-per-row L2 norm clip over packed F32 tensors"},
+    Entry{kRelu2Name, Cap(F(FusedKind::kRelu2), kL2ClipRules, &AcceptsRelu2, true),
+          "; fused squared-ReLU max(x, 0)^2 over packed F32 tensors"},
     Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),
           "; fused causal depthwise short convolution with optional dynamic per-head taps, "
           "residual add, scale, and in-place history updates for 1..7 owners"},

@@ -2272,12 +2272,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         gate (sharing `F11-Nemotron`'s Mamba2/MoE speed work).
       - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
         artifact `34b5d1ed…`, mixed-precision ModelOpt `W4A16_NVFP4` + GGML-packed `Q8_0`/`IQ2_XXS`
-        heterogeneous Puzzle MoE): bring-up, Q-gate vs vLLM v0.33.0 (**6/6 PASS** short+depth),
-        4-slot contamination (`greedy_ok: true` C1/C2/C4), and speed baseline landed
-        ([report](experiments/m35-nb-bolt/README.md)): 8K decode `1.062x`, C1 `1.066x`/`0.916x` wall,
-        C2 decode `0.976x` PASS (peak `24.70 vs 107.05 GiB`); 8K prefill (`0.501x`), C2 wall (`0.789x`),
-        and C4 (`0.829x`/`0.663x` wall) stay open on shared chunked Mamba2 SSD prefill and batched
-        multi-slot Mamba2 decode before approval in `approvals.cc`; its LiLiCorr head stays P2e.
+        heterogeneous Puzzle MoE): bring-up, Q-gate vs vLLM v0.33.0 (**6/6 PASS** short+depth,
+        re-verified `nb-bolt-sp-qg1`), 4-slot contamination (`greedy_ok: true` C1/C2/C4), and
+        **8/8 D-085 speed PASS** (`nb-bolt-sp-speed3`, [report](experiments/m35-nb-bolt/README.md)):
+        8K prefill `1,861.31 vs 2,003.06` (`0.929x`), 8K decode `39.49 vs 34.87` (`1.132x`),
+        1K C1/C2/C4 decode `1.137x`/`1.082x`/`0.945x`, 1K C1/C2/C4 wall `1.073x`/`1.006x`/`0.911x`
+        (peak `24.73 vs 107.05 GiB`) via `F11-NEMOTRON-SPEED`, `Nvfp4Split` `kDequantGemm`, and
+        `llmp.relu2`; ready for `approvals.cc` (`APPR-NB-BOLT`); its LiLiCorr head stays P2e.
       - [ ] **WH Whisper-large-v3-turbo transcription** (`openai/whisper-large-v3-turbo@41f01f3f`) on
         `/v1/audio/transcriptions` (today only Gemma 4 E4B transcribes): encoder-decoder runner, WER and
         transformers parity gate; `stream` and `timestamp_granularities` served or refused with a cause.

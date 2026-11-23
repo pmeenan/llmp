@@ -5125,6 +5125,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kTanhGateMixName;
     case FusedKind::kL2Clip:
       return Selected(id) == kL2ClipName;
+    case FusedKind::kRelu2:
+      return Selected(id) == kRelu2Name;
     case FusedKind::kShortConv:
       return Selected(id) == kShortConvName;
     case FusedKind::kBiasedAttention:
@@ -6554,6 +6556,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kRelu2: {
+      ggml_tensor* t = Relu2(c_, src(0));
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "relu2"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kShortConv: {
       const auto p = n.Params<ir::ShortConvParams>();
       std::array<ggml_tensor*, ir::kShortConvOwnersMax> histories{};
@@ -7398,6 +7407,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
           case LlmpOp::kL2Clip:
             valid = CheckL2Clip(node);
             break;
+          case LlmpOp::kRelu2:
+            valid = CheckRelu2(node);
+            break;
           case LlmpOp::kShortConv:
             valid = CheckShortConv(node);
             break;
@@ -7503,6 +7515,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
           n.key == ir::Fused(FusedKind::kTanhGateMix) ||
           n.key == ir::Fused(FusedKind::kL2Clip) ||
+          n.key == ir::Fused(FusedKind::kRelu2) ||
           n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention) ||
           n.key == ir::Fused(FusedKind::kStatelessAttention))

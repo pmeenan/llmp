@@ -581,16 +581,20 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   if (!op) return std::unexpected(op.error());
   const DecoderId id = *DecoderOf(p.weight.format);
   if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
-      id != DecoderId::kNvfp4GgmlBlocks && id != DecoderId::kQ1_0Blocks &&
-      id != DecoderId::kPq2_0Blocks)
-    return Refused("dequant gemm: affine, GGML NVFP4, Q1_0 or PQ2_0 weights only");
-  // The GEMM's output is the plain sum: no per-row tensor scale to apply.
-  if (op->tensor_scale != nullptr) return Refused("dequant gemm: a tensor-scaled weight");
+      id != DecoderId::kNvfp4GgmlBlocks && id != DecoderId::kNvfp4Split &&
+      id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
+    return Refused("dequant gemm: affine, NVFP4, Q1_0 or PQ2_0 weights only");
+  // The GEMM's output is the plain sum: only split NVFP4 folds per-row tensor scale in BF16 dequant.
+  if (op->tensor_scale != nullptr && id != DecoderId::kNvfp4Split)
+    return Refused("dequant gemm: a tensor-scaled weight");
   if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.first > op->rows ||
       p.outputs > op->rows - p.first)
     return Refused(std::format("dequant gemm: rows {} (1 to {}), outputs [{}, {}) of {}", p.rows,
                                kMaxMatrixRows, p.first, p.first + p.outputs, op->rows));
   const bool f16 = p.weight.format.params.f16_activations;
+  if (f16 && (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kNvfp4Split ||
+              id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks))
+    return Refused("dequant gemm: NVFP4, Q1_0 and PQ2_0 decode to BF16 only");
   const bool bf16_input = p.x_bf16 != nullptr;
   const bool bf16_output = p.y_bf16 != nullptr;
   if (bf16_input && (f16 || id == DecoderId::kAffinePermuted))
@@ -675,8 +679,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       return ok;
   }
   const DecoderId dequant_id =
-      (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kQ1_0Blocks ||
-       id == DecoderId::kPq2_0Blocks)
+      (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kNvfp4Split ||
+       id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks)
           ? id
           : DecoderId::kAffineSplit;
   for (std::uint64_t j = 0; j < p.outputs; j += slice) {

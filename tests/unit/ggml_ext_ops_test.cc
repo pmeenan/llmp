@@ -11778,4 +11778,60 @@ TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchRefere
   ExpectNmse(got_f32, want_f32, 1e-4, "sigmoid_mul_bf16");
 }
 
+TEST_F(GgmlExtOpsTest, Relu2CoversVec4ScalarTailViewsSpecialValuesAndRefusesOverlap) {
+  const auto check_relu2 = [](const std::vector<float>& in, const std::vector<float>& got) {
+    ASSERT_EQ(in.size(), got.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+      const float r = in[i] > 0.0f ? in[i] : 0.0f;
+      const float want = r * r;
+      EXPECT_FLOAT_EQ(got[i], want) << "index " << i << " input " << in[i];
+    }
+  };
+
+  // 1. Aligned vec4 path (n % 4 == 0) including negative, -0.0f, +0.0f, positive, NaN.
+  std::vector<float> v4 = {-3.5f, -0.0f, 0.0f, 2.25f, std::numeric_limits<float>::quiet_NaN(),
+                           1.5f, -1e-6f, 4.0f};
+  for (int i = 0; i < 64; ++i) v4.push_back(static_cast<float>(i - 32) * 0.25f);
+  ggml_tensor* tx4 = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<int64_t>(v4.size())),
+                           v4);
+  ggml_tensor* ty4 = Place(kg::Relu2(c(), tx4));
+  ASSERT_TRUE(kg::CheckRelu2(ty4));
+  Launched(kg::RunRelu2(launch(), ty4), "relu2 vec4");
+  check_relu2(v4, Download(ty4));
+
+  // 2. Scalar tail path (n % 4 != 0).
+  const std::vector<float> vtail = {-2.0f, 0.0f, 3.0f, -0.5f, 1.25f,
+                                    std::numeric_limits<float>::quiet_NaN(), 2.5f};
+  ggml_tensor* txt =
+      Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<int64_t>(vtail.size())), vtail);
+  ggml_tensor* tyt = Place(kg::Relu2(c(), txt));
+  ASSERT_TRUE(kg::CheckRelu2(tyt));
+  Launched(kg::RunRelu2(launch(), tyt), "relu2 scalar tail");
+  check_relu2(vtail, Download(tyt));
+
+  // 3. Unaligned 4-byte offset view (forces scalar path even when n % 4 == 0).
+  const std::vector<float> vbase = {99.0f, -1.5f, 2.0f, 0.0f, 3.5f, -4.0f, 0.5f, 1.0f, 2.5f};
+  ggml_tensor* tbase =
+      Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<int64_t>(vbase.size())), vbase);
+  ggml_tensor* tunaligned = ggml_view_1d(c(), tbase, 8, sizeof(float));
+  ggml_tensor* tyu = Place(kg::Relu2(c(), tunaligned));
+  ASSERT_TRUE(kg::CheckRelu2(tyu));
+  Launched(kg::RunRelu2(launch(), tyu), "relu2 unaligned offset");
+  check_relu2(std::vector<float>(vbase.begin() + 1, vbase.end()), Download(tyu));
+
+  // 4. Singleton-axis view with non-packed singleton stride (ne = {7, 1, 3, 1}, nb[1] != 28).
+  const std::vector<float> vsing = Normal(1250, 21, 2.0f);
+  ggml_tensor* tsing_base = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 21), vsing);
+  ggml_tensor* tsing = ggml_view_4d(c(), tsing_base, 7, 1, 3, 1, 1024, 7 * sizeof(float), 4096, 0);
+  ggml_tensor* tys = Place(kg::Relu2(c(), tsing));
+  ASSERT_TRUE(kg::CheckRelu2(tys));
+  Launched(kg::RunRelu2(launch(), tys), "relu2 singleton stride view");
+  check_relu2(vsing, Download(tys));
+
+  // 5. Overlap refusal (output aliases input).
+  ggml_tensor* toverlap = kg::Relu2(c(), tx4);
+  toverlap->data = tx4->data;
+  EXPECT_FALSE(kg::CheckRelu2(toverlap).has_value());
+}
+
 }  // namespace

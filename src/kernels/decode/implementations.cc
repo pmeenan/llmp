@@ -221,8 +221,9 @@ bool Accepts(const execution::CapabilityQuery& q, bool allow_bf16_out = false) {
 bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out);
 bool AcceptsProduct(const execution::CapabilityQuery& q);
 bool AffineGroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch);
-// kDequantGemm: the GEMM's output is the plain sum, so no tensor-scaled weight
-// (a GGML NVFP4 weight with one keeps the tiles, which apply it).
+// kDequantGemm: the GEMM's output is the plain sum, so only split NVFP4
+// (NB-Bolt-74B-SPEED, which folds per-row tensor_scale during BF16 dequant)
+// permits tensor-scaled weights; GGML NVFP4 and other decoders keep the tiles.
 // GGML NVFP4's form was measured on the GB10 only (Q35PF): elsewhere the tiles.
 // Q35PF's pre-registered quality gate on Qwen3.5-4B NVFP4 first gated it off (a hair
 // over main's c512/c2048 distances); the Q35-DQ re-gate (docs/experiments/m35-q35dq)
@@ -240,9 +241,11 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* y = Operand(q, execution::kOutputOperand);
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (w != nullptr) {
-    if (w->params.tensor_scale) return false;
+    const bool split_nvfp4 = w->encoding == Encoding::kNvfp4 && w->layout == Layout::kSplit;
+    if (w->params.tensor_scale && !split_nvfp4) return false;
     if (w->layout == Layout::kGgmlNvfp4Blocks && (!kGgmlNvfp4DequantGemm || q.arch != 121))
       return false;
+    if (split_nvfp4 && (w->params.f16_activations || Nvfp4DeclaredGemmTakes(q, *w))) return false;
   }
   if (bf16_y && (!w || !AffineGroupedPipeArch(*w, q.arch))) return false;
   if ((x != nullptr && x->encoding == Encoding::kBF16) || bf16_y) {
@@ -1135,10 +1138,12 @@ const std::vector<Declared>& Table() {
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
         // Q35PF: GGML's block_nvfp4 too; F9b-SPEED: Q1_0 and PQ2_0 (BF16);
+        // NB-Bolt-74B-SPEED: split NVFP4 (W4A16_NVFP4, BF16 with tensor scale);
         // other decoders keep their own prefill products until screened.
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
             id != DecoderId::kAffinePermuted && id != DecoderId::kNvfp4GgmlBlocks &&
-            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
+            id != DecoderId::kNvfp4Split && id != DecoderId::kQ1_0Blocks &&
+            id != DecoderId::kPq2_0Blocks)
           continue;
         if ((static_cast<Template>(j) == Template::kFp8Gemm ||
              static_cast<Template>(j) == Template::kFp8GluGemm ||

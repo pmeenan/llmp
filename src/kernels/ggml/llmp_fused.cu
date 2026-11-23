@@ -3921,4 +3921,56 @@ std::expected<void, KernelFailure> RunGemmBf16(LaunchContext& launch, ggml_tenso
   });
 }
 
+namespace {
+
+__global__ void Relu2Vec4Kernel(const float4* __restrict__ x, float4* __restrict__ y,
+                                std::int64_t n4) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+       i += stride) {
+    const float4 v = x[i];
+    const float a = v.x > 0.0f ? v.x : 0.0f;
+    const float b = v.y > 0.0f ? v.y : 0.0f;
+    const float c = v.z > 0.0f ? v.z : 0.0f;
+    const float d = v.w > 0.0f ? v.w : 0.0f;
+    y[i] = make_float4(a * a, b * b, c * c, d * d);
+  }
+}
+
+__global__ void Relu2ScalarKernel(const float* __restrict__ x, float* __restrict__ y,
+                                  std::int64_t n) {
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    const float v = x[i];
+    const float r = v > 0.0f ? v : 0.0f;
+    y[i] = r * r;
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunRelu2(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckRelu2(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const std::int64_t n = ggml_nelements(node);
+    const auto* x = static_cast<const float*>(node->src[0]->data);
+    auto* y = static_cast<float*>(node->data);
+    const bool vec4 = (n % 4 == 0) && ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U) &&
+                      ((reinterpret_cast<std::uintptr_t>(y) & 15U) == 0U);
+    if (vec4) {
+      const std::int64_t n4 = n / 4;
+      const auto blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((n4 + kThreads - 1) / kThreads, 65535));
+      Relu2Vec4Kernel<<<blocks, kThreads, 0, context.stream()>>>(
+          reinterpret_cast<const float4*>(x), reinterpret_cast<float4*>(y), n4);
+    } else {
+      const auto blocks =
+          static_cast<unsigned>(std::min<std::int64_t>((n + kThreads - 1) / kThreads, 65535));
+      Relu2ScalarKernel<<<blocks, kThreads, 0, context.stream()>>>(x, y, n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
+
 }  // namespace llmp::kernels::ggml

@@ -653,5 +653,30 @@ TEST_P(GgmlConstructionGpu, ImageGeometryReplacementFailureKeepsThePaidCachedPro
   EXPECT_EQ(probe->paid->used(), baseline);
 }
 
+TEST_P(GgmlConstructionGpu, StatelessRelu2LowersAndExecutesOnGpu) {
+  ASSERT_NO_FATAL_FAILURE(Fund(GetParam()));
+  const auto table = life->backend->Backend();
+  const auto& backend = table.owner ? table.owner->backend() : table;
+  ir::Builder b;
+  b.SetOwner(0);
+  const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({13, 2})));
+  const auto r = b.Unary(x, ir::UnaryFn::kRelu);
+  b.Output(b.Mul(r, r));
+  auto built = std::move(b).Finish();
+  ASSERT_TRUE(built);
+  const co::GraphBuildIO io{*built, built->inputs(), built->outputs(), {}};
+  const kn::Addresses addresses{};
+  auto plan = en::PlanComponentGraph(io, backend, {}, addresses);
+  ASSERT_TRUE(plan) << plan.error();
+  bool has_relu2 = false;
+  for (const auto& step : plan->steps) {
+    if (backend.registry->at(step.implementation).name == "llmp.relu2") has_relu2 = true;
+  }
+  EXPECT_TRUE(has_relu2);
+  auto prog = en::BuildComponentProgram(io, backend, {}, addresses, {}, std::nullopt, {},
+                                        table.owner);
+  ASSERT_TRUE(prog) << prog.error();
+}
+
 INSTANTIATE_TEST_SUITE_P(DeclaredAndUndeclared, GgmlConstructionGpu, testing::Bool());
 }  // namespace

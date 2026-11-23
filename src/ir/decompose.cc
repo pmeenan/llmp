@@ -1123,6 +1123,21 @@ Outputs DecomposeTanhGateMix(D& d, const ParamBytes& /*params*/) {
   return One(b.Add(b.Sub(x, b.Mul(forget, x)), b.Mul(gain, m)));
 }
 
+Outputs DecomposeRelu2(D& d, const ParamBytes&) {
+  if (!d.need(1, 1)) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorId x = d.s(0);
+  const TensorDesc& xd = d.t(x);
+  if (!d.check(xd.format.encoding == format::Encoding::kF32 && xd.ne(0) > 0, GraphError::kShape,
+               "relu2 expects an F32 tensor")) {
+    return {};
+  }
+  const TensorId r = b.Unary(x, UnaryFn::kRelu);
+  return One(b.Mul(r, r));
+}
+
 Outputs DecomposeL2Clip(D& d, const ParamBytes& params) {
   if (!d.need(1, 1)) {
     return {};

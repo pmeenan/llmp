@@ -943,7 +943,8 @@ class Source final : public SelectedSource {
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
-      if (bound->tmpl == Template::kDequantGemm && geom->weight.format.params.tensor_scale)
+      if (bound->tmpl == Template::kDequantGemm && geom->weight.format.params.tensor_scale &&
+          bound->gate != DecoderId::kNvfp4Split)
         return Reject("dequant gemm: the GEMM applies no tensor scale");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     } else if (bound->tmpl == Template::kMatrixFma) {

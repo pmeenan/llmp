@@ -1035,12 +1035,13 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
   };
   for (const DecoderId id :
        {DecoderId::kAffineSplit, DecoderId::kAffinePermuted, DecoderId::kNvfp4GgmlBlocks,
-        DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
+        DecoderId::kNvfp4Split, DecoderId::kQ1_0Blocks, DecoderId::kPq2_0Blocks}) {
     const bool ggml = id == DecoderId::kNvfp4GgmlBlocks;  // Q35PF: BF16 only, no tensor scale
+    const bool split_nvfp4 = id == DecoderId::kNvfp4Split;  // BF16 only, supports tensor scale
     // F9b-SPEED: Q1_0 / PQ2_0 have no tensor scale and f16_activations is affine-only (BF16 only).
     const bool iq1 = id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks;
     for (const bool f16 : {false, true}) {
-      if ((ggml || iq1) && f16) continue;
+      if ((ggml || split_nvfp4 || iq1) && f16) continue;
       for (const Case c :
            {Case{KFor(id), kN, kFirst, kOutputs, 17}, Case{KFor(id), kN, 0, kN, 64},
             Case{KFor(id), kN, 3, kN - 3, 200}, Case{4096, 8192 + 192, 64, 8192 + 100, 3}}) {
@@ -1102,7 +1103,7 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const std::vector<float> got = y.Get<float>();
         const double tolerance =
-            Tolerance(ggml ? id : DecoderId::kAffineSplit, true, c.k);
+            Tolerance((ggml || split_nvfp4) ? id : DecoderId::kAffineSplit, true, c.k);
         const std::uint64_t slice = decode::DequantGemmSlice(c.k, c.outputs);
         for (std::uint64_t t = 0; t < c.rows; ++t) {
           for (std::uint64_t j = 0; j < c.outputs; ++j) {
@@ -2831,7 +2832,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // FP8-PREFILL: fused rms_norm + FP8 row prepare adds +1 when FP8 is available (6 total).
   // Q27-NV4-BF16: fused rms_norm + FP4 row prepare adds +1 when FP4 is available (6 total).
   // F9b-SPEED: Q1_0 and PQ2_0 prefill dequant GEMMs (+2 -> 5) and Q8 dp4a decode (+4).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 5 + 4 + 8 + 1 + 4 - no_mma +
+  // NB-Bolt-74B-SPEED: split NVFP4 prefill dequant GEMM (+1 -> 6).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 6 + 4 + 8 + 1 + 4 - no_mma +
                                  grouped_rows + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
@@ -2901,6 +2903,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     if (bound->tmpl == decode::Template::kDequantGemm) {
       EXPECT_TRUE(decode::DecoderEncoding(bound->gate) == format::Encoding::kAffine ||
                   bound->gate == decode::DecoderId::kNvfp4GgmlBlocks ||
+                  bound->gate == decode::DecoderId::kNvfp4Split ||
                   bound->gate == decode::DecoderId::kQ1_0Blocks ||
                   bound->gate == decode::DecoderId::kPq2_0Blocks);
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
@@ -2946,7 +2949,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                                 "llmp.decode.matrix_fma.nvfp4.split"}));
   q.rows = 512;
   EXPECT_EQ(names(execution::Candidates(*registry, q)),
-            (std::vector<std::string>{"llmp.decode.matrix.nvfp4.split",
+            (std::vector<std::string>{"llmp.decode.dequant_gemm.nvfp4.split",
+                                      "llmp.decode.matrix.nvfp4.split",
                                       "llmp.decode.matrix_fma.nvfp4.split"}));
   q.rows = std::uint64_t{decode::kMaxMatrixRows} + 1;  // past the matrix templates' grid
   EXPECT_TRUE(execution::Candidates(*registry, q).empty());

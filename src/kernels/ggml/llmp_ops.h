@@ -163,6 +163,7 @@ enum class LlmpOp : std::uint8_t {
   kDualRmsNormConcat,
   kTanhGateMix,
   kL2Clip,
+  kRelu2,
   kShortConv,
   kBiasedAttn,
   kStatelessAttn,
@@ -294,6 +295,11 @@ std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tens
 ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, float eps);
 std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.relu2 (ir kRelu2): elementwise max(x, 0)^2 for packed F32.
+ggml_tensor* Relu2(ggml_context* context, ggml_tensor* x);
+std::expected<void, KernelFailure> CheckRelu2(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunRelu2(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.attn.biased (ir kBiasedAttention): fused biased segment attention with
 // optional relative-position bias (either rel_table F32 [E, H, R], or factored
