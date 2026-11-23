@@ -137,6 +137,15 @@ struct PipelineOwner {
   // order, owner 0) and their exact bytes.
   std::span<const components::SpatialInput> ports{};
   std::span<const std::vector<std::byte>> port_bytes{};
+  // Optional per-port persistence flags (parallel to `ports`): when true, an
+  // empty port_bytes[k] preserves the port's existing device contents across
+  // consecutive runs of the same layout instead of uploading from host.
+  std::span<const bool> persistent_ports{};
+  // Optional device writeback targets for extra exports (exports 1..E-1) of
+  // the last stage: each entry names a 0-based slot in `ports` of the same
+  // owner; export 0 is observed on host, extra exports copy D2D back to their
+  // target port and are not copied to host.
+  std::span<const std::uint16_t> export_to_port{};
   // The typed segment it runs (PipelineTypedSource::edges): 0 the first
   // edge's stages; a speech pipeline's 1 its codec after the frame loop.
   // Every owner of a batch runs the same one.
@@ -249,6 +258,36 @@ struct CodecChunk {
 std::vector<CodecChunk> CodecChunks(std::uint32_t frames, std::uint32_t chunk,
                                     std::uint32_t context);
 
+// One device port of a multi-stage combined geometry (e.g. encoder -> cross_kv
+// -> cached decoder), replicated for each owner 0..owners-1.
+struct CombinedPortSpec {
+  components::SpatialShape shape{};
+  format::Encoding encoding = format::Encoding::kF32;
+  bool persistent = false;
+};
+// One stage of a multi-stage combined geometry.
+struct CombinedStageSpec {
+  std::uint8_t segment = 0;
+  components::SpatialShape input_shape{};
+  std::uint32_t rows = 0;
+  // Per-owner port slots (0-based in CombinedBatch::ports): primary input
+  // followed by extra stage ports in slot order.
+  std::vector<std::uint16_t> input_ports{};
+  // Per-owner output bindings: nullopt = host-observed output, else D2D writeback
+  // to the named port slot of the same owner.
+  std::vector<std::optional<std::uint16_t>> output_ports{};
+};
+struct CombinedBatch {
+  std::uint32_t owners = 1;
+  std::span<const CombinedPortSpec> ports{};
+  std::span<const CombinedStageSpec> stages{};
+  // Stage indices into `stages` to execute on this invocation.
+  std::span<const std::uint32_t> sequence{};
+  // Host bytes [owner][port]: non-empty uploads H2D; empty preserves device
+  // contents for persistent ports.
+  std::span<const std::span<const std::vector<std::byte>>> port_bytes{};
+};
+
 // The typed half's build, made at Setup: its execution parts (the first
 // geometry among them, one owner of one row) and the geometries a batch
 // takes. Every geometry: one owner a request in batch order; the first
@@ -267,6 +306,11 @@ struct EnginePipelineTyped : engine::StagedExecutionParts {
   std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
                                                                    Results)>
       batch_geometry{};
+  std::function<base::Sha256Digest(const CombinedBatch&)> combined_layout{};
+  std::function<std::expected<engine::StagedRequest, std::string>(const CombinedBatch&, Results)>
+      combined_request{};
+  std::function<std::expected<engine::StagedGeometry, std::string>(const CombinedBatch&, Results)>
+      combined_geometry{};
 };
 // The typed build, after the token stage's Setup (null when the kind has
 // none): its runner holds the weights a typed stage borrows.
@@ -516,6 +560,20 @@ class EnginePipeline : public Served {
   // owners, installing/reusing its geometry and returning each owner's output.
   std::expected<std::vector<PipelineOutput>, std::string> RunSegment(
       std::span<const PipelineOwner> owners, const std::function<bool()>& go_on = {});
+  // Runs a sequence of stages within a single combined multi-stage geometry so
+  // switching stages never triggers ReplaceGeometry and intermediate buffers
+  // stay resident on device.
+  std::expected<std::vector<PipelineOutput>, std::string> RunCombined(
+      const CombinedBatch& batch, const std::function<bool()>& go_on = {});
+  // Runs `batch` (initial sequence ending in `loop_stage`), then repeats
+  // `loop_stage` under one held request lease while `on_step` returns true
+  // (zero per-step ReplaceRequest, lease churn, or persistent-port D2D copies).
+  Status RunCombinedLoop(
+      const CombinedBatch& batch, std::size_t loop_stage,
+      const std::function<bool(std::span<const std::span<const float>> owner_logits,
+                               std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports)>&
+          on_step,
+      const std::function<bool()>& go_on = {});
   std::function<void(std::string_view)> log_;
   std::string token_config_, token_generation_, codec_config_;  // EnginePipelineParts'
   std::string decoder_tokenizer_, decoder_tokenizer_config_;
@@ -561,6 +619,13 @@ class EnginePipeline : public Served {
   std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
                                                                    EnginePipelineTyped::Results)>
       geometry_;
+  std::function<base::Sha256Digest(const CombinedBatch&)> combined_layout_;
+  std::function<std::expected<engine::StagedRequest, std::string>(const CombinedBatch&,
+                                                                  EnginePipelineTyped::Results)>
+      combined_request_;
+  std::function<std::expected<engine::StagedGeometry, std::string>(const CombinedBatch&,
+                                                                   EnginePipelineTyped::Results)>
+      combined_geometry_;
   HiddenExportRun hidden_;
   std::string architecture_;
   kernels::PlanRecordSink plan_report_sink_;
@@ -707,6 +772,8 @@ class EngineSpeech final : public EnginePipeline {
     std::uint32_t max_source_positions = 1500;
     std::uint32_t max_target_positions = 448;
     std::uint32_t d_model = 1280;
+    std::uint32_t decoder_layers = 4;
+    std::uint32_t decoder_heads = 20;
     std::uint32_t vocab_size = 51866;
     std::map<std::string, std::int32_t, std::less<>> lang_to_id{};
     std::vector<std::int32_t> suppress_tokens{};

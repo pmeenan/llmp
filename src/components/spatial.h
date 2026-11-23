@@ -135,6 +135,7 @@ struct SpatialOps {
   format::Encoding input_encoding = format::Encoding::kF32;
   format::Encoding auxiliary_encoding = format::Encoding::kF32;
   bool needs_carry = false;
+  bool optional_carry = false;
   // Null means the carry has the input geometry. Attention supplies a mask shape.
   SpatialShape (*carry_shape)(SpatialShape) = nullptr;
   // Allocation-free metadata preflight for a definition with optional state.

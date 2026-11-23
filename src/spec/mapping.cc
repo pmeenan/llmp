@@ -1848,7 +1848,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::InklingMapping(),
       &mappings::KokoroPredictorMapping(), &mappings::KokoroAcousticMapping(),
       &mappings::KokoroSourceMapping(),    &mappings::KokoroGeneratorMapping(),
-      &mappings::WhisperEncoderMapping(),  &mappings::WhisperDecoderMapping()};
+      &mappings::WhisperEncoderMapping(),  &mappings::WhisperCrossKvMapping(),
+      &mappings::WhisperDecoderMapping()};
   return all;
 }
 

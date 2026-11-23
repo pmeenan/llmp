@@ -871,7 +871,11 @@ std::expected<SpatialOperand, std::string> InferSpatialOutput(
       (!Values(auxiliary->shape) || auxiliary->encoding != AuxiliarySpatialEncoding(*instance.def)))
     return std::unexpected("spatial auxiliary shape or encoding differs from component contract");
   const auto three = instance.def->spatial->infer_three;
-  if (carry.has_value() != NeedsSpatialCarry(*instance.def) ||
+  const bool carry_ok =
+      carry.has_value()
+          ? (NeedsSpatialCarry(*instance.def) || instance.def->spatial->optional_carry)
+          : !NeedsSpatialCarry(*instance.def);
+  if (!carry_ok ||
       (carry &&
        (!Values(carry->shape) || carry->encoding != instance.def->spatial->carry_encoding ||
         (three == nullptr && carry->shape != CarrySpatialShape(*instance.def, input.shape)))))
@@ -903,10 +907,13 @@ std::expected<SpatialShape, std::string> ValidateSpatialReference(SpatialRefIO& 
   const auto three = io.instance.def->spatial->infer_three;
   auto out = three != nullptr ? three(io.instance, io.shape, io.auxiliary_shape, io.carry_shape)
                               : InferSpatialShape(io.instance, io.shape, io.auxiliary_shape);
+  const bool carry_ok =
+      io.carry_shape.has_value()
+          ? (NeedsSpatialCarry(*io.instance.def) || io.instance.def->spatial->optional_carry)
+          : !NeedsSpatialCarry(*io.instance.def);
   if (!out || io.input.size() != *Values(io.shape) || !io.bias.empty() ||
       (!io.weights.empty() && !io.kernel.empty()) ||
-      io.auxiliary.size() != (io.auxiliary_shape ? *Values(*io.auxiliary_shape) : 0U) ||
-      io.carry_shape.has_value() != NeedsSpatialCarry(*io.instance.def) ||
+      io.auxiliary.size() != (io.auxiliary_shape ? *Values(*io.auxiliary_shape) : 0U) || !carry_ok ||
       (io.carry_shape &&
        ((three == nullptr && *io.carry_shape != CarrySpatialShape(*io.instance.def, io.shape)) ||
         io.carry.size() != *Values(*io.carry_shape))) ||

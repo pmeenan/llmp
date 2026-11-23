@@ -330,6 +330,168 @@ const Mapping kMapping{.architecture = "whisper_encoder",
 
 }  // namespace encoder
 
+// =================================================================== CROSS_KV
+namespace cross_kv {
+
+constexpr auto kDecLayers = V("decoder_layers");
+constexpr auto kTwoDModel = E(K::kMultiply, kTwo, kDModel);
+constexpr auto kAllCrossCh = E(K::kMultiply, kDecLayers, kTwoDModel);
+constexpr auto kIsFirst = E(K::kEqual, kBlock, kZero);
+
+const std::array kProjBiasP{P("in_channels", kDModel), P("out_channels", kDModel),
+                            P("bias", kTrue)};
+const std::array kProjNoBiasP{P("in_channels", kDModel), P("out_channels", kDModel),
+                              P("bias", kFalse)};
+const std::array kCrossKW{W("weight", "model.decoder.layers.{block}.encoder_attn.k_proj.weight")};
+const std::array kCrossVW{W("weight", "model.decoder.layers.{block}.encoder_attn.v_proj.weight"),
+                          W("bias", "model.decoder.layers.{block}.encoder_attn.v_proj.bias")};
+
+const RecipeNode kCrossK =
+    LayerNode("ckv.k.{block}", "projection.spatial", kProjNoBiasP, kCrossKW, Input());
+const RecipeNode kCrossV =
+    LayerNode("ckv.v.{block}", "projection.spatial", kProjBiasP, kCrossVW, Input());
+const RecipeNode kKvFirst{.name = "ckv.first.{block}",
+                          .component_kind = "concat.spatial",
+                          .params = kConcatChP,
+                          .input = Link("ckv.k.{block}"),
+                          .auxiliary = Link("ckv.v.{block}"),
+                          .has_auxiliary = true,
+                          .group = RecipeGroupKind::kLayer,
+                          .group_index = kBlock};
+const RecipeNode kKvOther{.name = "ckv.other.{block}",
+                          .component_kind = "concat.spatial",
+                          .params = kConcatChP,
+                          .input = Link("ckv.k.{block}"),
+                          .auxiliary = Link("ckv.v.{block}"),
+                          .has_auxiliary = true,
+                          .group = RecipeGroupKind::kLayer,
+                          .group_index = kBlock};
+const RecipeNode kKvCat{.name = "ckv.cat.{block}",
+                        .component_kind = "concat.spatial",
+                        .params = kConcatChP,
+                        .input = Link("ckv.if_in.{block}"),
+                        .auxiliary = Link("ckv.other.{block}"),
+                        .has_auxiliary = true,
+                        .group = RecipeGroupKind::kLayer,
+                        .group_index = kBlock};
+const std::array kThenSteps{Node(kKvFirst)};
+const std::array kElseSteps{Node(kKvOther), Node(kKvCat)};
+const RecipeIf kAccum{.condition = kIsFirst,
+                      .then_steps = kThenSteps,
+                      .else_steps = kElseSteps,
+                      .input = Link("ckv.acc.{block}"),
+                      .then_yield = "ckv.first.{block}",
+                      .else_yield = "ckv.cat.{block}",
+                      .yield = "ckv.next.{block}",
+                      .input_name = "ckv.if_in.{block}"};
+const std::array kBlockSteps{Node(kCrossK), Node(kCrossV), If(kAccum)};
+const RecipeRepeat kBlocks{.index = "block",
+                           .count = kDecLayers,
+                           .body = kBlockSteps,
+                           .input = Input(),
+                           .input_name = "ckv.acc.{block}",
+                           .body_yield = "ckv.next.{block}",
+                           .yield = "ckv.out"};
+const std::array kSteps{Repeat(kBlocks)};
+
+const RecipeSpatialOperand kPrimary{
+    .shape = {.width = kMaxSrc, .height = kOne, .channels = kDModel, .images = kOne},
+    .encoding = format::Encoding::kF32};
+const std::array kOutputs{
+    RecipeSpatialShape{.width = kMaxSrc, .height = kOne, .channels = kAllCrossCh, .images = kOne}};
+const StageRecipe kRecipe{.name = "cross_kv",
+                          .role = StageRole::kEncoder,
+                          .artifact = 0,
+                          .stream_width = kDModel,
+                          .primary_input = kPrimary,
+                          .steps = kSteps,
+                          .expected_outputs = kOutputs};
+
+constexpr std::array kAuxiliary{
+    AuxiliaryNamespace{"_name_or_path", "transformers source path provenance"},
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"transformers_version", "transformers writer version provenance"},
+    AuxiliaryNamespace{"torch_dtype", "checkpoint weight dtype"},
+    AuxiliaryNamespace{"model_type", "checkpoint architecture identifier"},
+    AuxiliaryNamespace{"is_encoder_decoder", "two-stage whisper pipeline"},
+    AuxiliaryNamespace{"use_cache", "inference KV cache flag"},
+    AuxiliaryNamespace{"num_hidden_layers", "mirrors encoder_layers"},
+    AuxiliaryNamespace{"activation_dropout", "training only"},
+    AuxiliaryNamespace{"attention_dropout", "training only"},
+    AuxiliaryNamespace{"dropout", "training only"},
+    AuxiliaryNamespace{"encoder_layerdrop", "training only"},
+    AuxiliaryNamespace{"decoder_layerdrop", "training only"},
+    AuxiliaryNamespace{"init_std", "training only"},
+    AuxiliaryNamespace{"apply_spec_augment", "training only"},
+    AuxiliaryNamespace{"mask_feature_length", "training only"},
+    AuxiliaryNamespace{"mask_feature_min_masks", "training only"},
+    AuxiliaryNamespace{"mask_feature_prob", "training only"},
+    AuxiliaryNamespace{"mask_time_length", "training only"},
+    AuxiliaryNamespace{"mask_time_min_masks", "training only"},
+    AuxiliaryNamespace{"mask_time_prob", "training only"},
+    AuxiliaryNamespace{"classifier_proj_size", "classification head only"},
+    AuxiliaryNamespace{"use_weighted_layer_sum", "classification head only"},
+    AuxiliaryNamespace{"median_filter_width", "timestamp alignment only"},
+    AuxiliaryNamespace{"begin_suppress_tokens", "decoding controls (runtime)"},
+    AuxiliaryNamespace{"bos_token_id", "decoding controls (runtime)"},
+    AuxiliaryNamespace{"decoder_start_token_id", "decoding controls (runtime)"},
+    AuxiliaryNamespace{"eos_token_id", "decoding controls (runtime)"},
+    AuxiliaryNamespace{"pad_token_id", "decoding controls (runtime)"},
+    AuxiliaryNamespace{"activation_function", "encoder/decoder activation"},
+    AuxiliaryNamespace{"decoder_attention_heads", "decoder stage"},
+    AuxiliaryNamespace{"decoder_ffn_dim", "decoder stage"},
+    AuxiliaryNamespace{"encoder_attention_heads", "encoder stage"},
+    AuxiliaryNamespace{"encoder_ffn_dim", "encoder stage"},
+    AuxiliaryNamespace{"encoder_layers", "encoder stage"},
+    AuxiliaryNamespace{"max_target_positions", "decoder stage"},
+    AuxiliaryNamespace{"num_mel_bins", "encoder stage"},
+    AuxiliaryNamespace{"scale_embedding", "decoder stage"},
+    AuxiliaryNamespace{"vocab_size", "decoder stage"},
+};
+constexpr std::array<std::string_view, 26> kIgnoredTensors{
+    "proj_out.weight",
+    "model.decoder.embed_tokens.weight",
+    "model.decoder.embed_positions.weight",
+    "model.decoder.layer_norm.weight",
+    "model.decoder.layer_norm.bias",
+    "model.decoder.layers.{layer}.self_attn_layer_norm.weight",
+    "model.decoder.layers.{layer}.self_attn_layer_norm.bias",
+    "model.decoder.layers.{layer}.self_attn.q_proj.weight",
+    "model.decoder.layers.{layer}.self_attn.q_proj.bias",
+    "model.decoder.layers.{layer}.self_attn.k_proj.weight",
+    "model.decoder.layers.{layer}.self_attn.v_proj.weight",
+    "model.decoder.layers.{layer}.self_attn.v_proj.bias",
+    "model.decoder.layers.{layer}.self_attn.out_proj.weight",
+    "model.decoder.layers.{layer}.self_attn.out_proj.bias",
+    "model.decoder.layers.{layer}.encoder_attn_layer_norm.weight",
+    "model.decoder.layers.{layer}.encoder_attn_layer_norm.bias",
+    "model.decoder.layers.{layer}.encoder_attn.q_proj.weight",
+    "model.decoder.layers.{layer}.encoder_attn.q_proj.bias",
+    "model.decoder.layers.{layer}.encoder_attn.out_proj.weight",
+    "model.decoder.layers.{layer}.encoder_attn.out_proj.bias",
+    "model.decoder.layers.{layer}.final_layer_norm.weight",
+    "model.decoder.layers.{layer}.final_layer_norm.bias",
+    "model.decoder.layers.{layer}.fc1.weight",
+    "model.decoder.layers.{layer}.fc1.bias",
+    "model.decoder.layers.{layer}.fc2.weight",
+    "model.decoder.layers.{layer}.fc2.bias",
+};
+constexpr std::array<std::string_view, 1> kIgnoredPrefixes{"model.encoder."};
+
+const Mapping kMapping{.architecture = "whisper_cross_kv",
+                       .source_architectures = kSourceArchitectures,
+                       .version = 1,
+                       .pipeline = PipelineKind::kImage,
+                       .role = StageRole::kEncoder,
+                       .stage = "cross_kv",
+                       .stage_recipe = &kRecipe,
+                       .containers = kContainers,
+                       .auxiliary = kAuxiliary,
+                       .ignored_tensors = kIgnoredTensors,
+                       .ignored_tensor_prefixes = kIgnoredPrefixes};
+
+}  // namespace cross_kv
+
 // =================================================================== DECODER
 namespace decoder {
 
@@ -339,6 +501,11 @@ constexpr auto kDecFfn = V("decoder_ffn_dim");
 constexpr auto kMaxTgt = V("max_target_positions");
 constexpr auto kVocab = V("vocab_size");
 constexpr auto kScaleEmb = V("scale_embedding");
+constexpr auto kHeadDim = E(K::kDivideExact, kDModel, kDecHeads);
+constexpr auto kTwoHeads = E(K::kMultiply, kTwo, kDecHeads);
+constexpr auto kTwoDModel = E(K::kMultiply, kTwo, kDModel);
+constexpr auto kAllCrossCh = E(K::kMultiply, kDecLayers, kTwoDModel);
+constexpr auto kTotalSelfPos = E(K::kMultiply, kDecLayers, kMaxTgt);
 // Require scale_embedding == false (whisper-large-v3-turbo does not scale embeddings).
 constexpr auto kAbsent = ex::Absent();
 constexpr auto kUnscaledVocab = ex::Select(kScaleEmb, kAbsent, kVocab);
@@ -358,12 +525,11 @@ const RecipeNode kPos{.name = "dec.pos",
                       .component_kind = "embedding.position",
                       .params = kPosP,
                       .weights = kPosW,
-                      .input = Link("dec.emb")};
+                      .input = Link("dec.emb"),
+                      .auxiliary = Port(0),
+                      .has_auxiliary = true};
 
-const RecipeNode kMask{
-    .name = "dec.mask", .component_kind = "mask.causal", .input = Link("dec.pos")};
-
-// Decoder block: causal self-attention + cross-attention over Port(0) + FFN.
+// Decoder block: cached causal self-attention + cached cross-attention + FFN.
 const std::array kLnP{P("width", kDModel), P("eps", kEps), P("planes", kTrue)};
 const std::array kProjBiasP{P("in_channels", kDModel), P("out_channels", kDModel),
                             P("bias", kTrue)};
@@ -371,7 +537,10 @@ const std::array kProjNoBiasP{P("in_channels", kDModel), P("out_channels", kDMod
                               P("bias", kFalse)};
 const std::array kFc1P{P("in_channels", kDModel), P("out_channels", kDecFfn), P("bias", kTrue)};
 const std::array kFc2P{P("in_channels", kDecFfn), P("out_channels", kDModel), P("bias", kTrue)};
-const std::array kAttnP{P("heads", kDecHeads)};
+const std::array kCrossAttnP{P("heads", kDecHeads), P("layers", kDecLayers), P("layer", kBlock)};
+const std::array kKvUpdateP{P("heads", kDecHeads), P("layers", kDecLayers), P("layer", kBlock)};
+const std::array kSelfAttnP{P("heads", kDecHeads), P("kv_head_major", kTrue),
+                            P("layers", kDecLayers), P("layer", kBlock)};
 
 const std::array kSelfLnW{W("weight", "model.decoder.layers.{block}.self_attn_layer_norm.weight"),
                           W("bias", "model.decoder.layers.{block}.self_attn_layer_norm.bias")};
@@ -388,9 +557,6 @@ const std::array kCrossLnW{
     W("bias", "model.decoder.layers.{block}.encoder_attn_layer_norm.bias")};
 const std::array kCrossQW{W("weight", "model.decoder.layers.{block}.encoder_attn.q_proj.weight"),
                           W("bias", "model.decoder.layers.{block}.encoder_attn.q_proj.bias")};
-const std::array kCrossKW{W("weight", "model.decoder.layers.{block}.encoder_attn.k_proj.weight")};
-const std::array kCrossVW{W("weight", "model.decoder.layers.{block}.encoder_attn.v_proj.weight"),
-                          W("bias", "model.decoder.layers.{block}.encoder_attn.v_proj.bias")};
 const std::array kCrossOW{W("weight", "model.decoder.layers.{block}.encoder_attn.out_proj.weight"),
                           W("bias", "model.decoder.layers.{block}.encoder_attn.out_proj.bias")};
 
@@ -401,7 +567,8 @@ const std::array kFc1W{W("weight", "model.decoder.layers.{block}.fc1.weight"),
 const std::array kFc2W{W("weight", "model.decoder.layers.{block}.fc2.weight"),
                        W("bias", "model.decoder.layers.{block}.fc2.bias")};
 
-// Self-attention.
+// Cached self-attention (updates persistent self-KV port 3 at layer pos port 0,
+// attends with causal mask port 1).
 const RecipeNode kSelfLn =
     LayerNode("dec.sln.{block}", "norm.layer", kLnP, kSelfLnW, Link("dec.stream.{block}"));
 const RecipeNode kSelfQ =
@@ -410,56 +577,48 @@ const RecipeNode kSelfK = LayerNode("dec.sk.{block}", "projection.spatial", kPro
                                     Link("dec.sln.{block}"));
 const RecipeNode kSelfV =
     LayerNode("dec.sv.{block}", "projection.spatial", kProjBiasP, kSelfVW, Link("dec.sln.{block}"));
-const RecipeNode kSelfQk{.name = "dec.sqk.{block}",
-                         .component_kind = "concat.spatial",
-                         .params = kConcatChP,
-                         .input = Link("dec.sq.{block}"),
-                         .auxiliary = Link("dec.sk.{block}"),
-                         .has_auxiliary = true,
-                         .group = RecipeGroupKind::kLayer,
-                         .group_index = kBlock};
-const RecipeNode kSelfQkv{.name = "dec.sqkv.{block}",
-                          .component_kind = "concat.spatial",
-                          .params = kConcatChP,
-                          .input = Link("dec.sqk.{block}"),
-                          .auxiliary = Link("dec.sv.{block}"),
-                          .has_auxiliary = true,
-                          .group = RecipeGroupKind::kLayer,
-                          .group_index = kBlock};
+const RecipeNode kSelfKvNew{.name = "dec.skv_new.{block}",
+                            .component_kind = "concat.spatial",
+                            .params = kConcatChP,
+                            .input = Link("dec.sk.{block}"),
+                            .auxiliary = Link("dec.sv.{block}"),
+                            .has_auxiliary = true,
+                            .group = RecipeGroupKind::kLayer,
+                            .group_index = kBlock};
+const RecipeNode kSelfKvUpdate{.name = "dec.skv_next.{block}",
+                               .component_kind = "cache.kv_update",
+                               .params = kKvUpdateP,
+                               .input = Link("dec.skv.{block}"),
+                               .auxiliary = Link("dec.skv_new.{block}"),
+                               .carry = Port(0),
+                               .has_auxiliary = true,
+                               .has_carry = true,
+                               .group = RecipeGroupKind::kLayer,
+                               .group_index = kBlock};
 const RecipeNode kSelfAttn{.name = "dec.satt.{block}",
-                           .component_kind = "attention.spatial",
-                           .params = kAttnP,
-                           .input = Link("dec.sqkv.{block}"),
-                           .auxiliary = Link("dec.mask"),
+                           .component_kind = "attention.cross",
+                           .params = kSelfAttnP,
+                           .input = Link("dec.sq.{block}"),
+                           .auxiliary = Link("dec.skv_next.{block}"),
+                           .carry = Port(1),
                            .has_auxiliary = true,
+                           .has_carry = true,
                            .group = RecipeGroupKind::kLayer,
                            .group_index = kBlock};
 const RecipeNode kSelfO = LayerNode("dec.so.{block}", "projection.spatial", kProjBiasP, kSelfOW,
                                     Link("dec.satt.{block}"));
 const RecipeNode kSelfRes = Residual("dec.sr.{block}", "dec.so.{block}", "dec.stream.{block}");
 
-// Cross-attention over encoder hidden states (host port 0).
+// Cross-attention over precomputed per-layer cross-KV (host port 2).
 const RecipeNode kCrossLn =
     LayerNode("dec.cln.{block}", "norm.layer", kLnP, kCrossLnW, Link("dec.sr.{block}"));
 const RecipeNode kCrossQ = LayerNode("dec.cq.{block}", "projection.spatial", kProjBiasP, kCrossQW,
                                      Link("dec.cln.{block}"));
-const RecipeNode kCrossK =
-    LayerNode("dec.ck.{block}", "projection.spatial", kProjNoBiasP, kCrossKW, Port(0));
-const RecipeNode kCrossV =
-    LayerNode("dec.cv.{block}", "projection.spatial", kProjBiasP, kCrossVW, Port(0));
-const RecipeNode kCrossKv{.name = "dec.ckv.{block}",
-                          .component_kind = "concat.spatial",
-                          .params = kConcatChP,
-                          .input = Link("dec.ck.{block}"),
-                          .auxiliary = Link("dec.cv.{block}"),
-                          .has_auxiliary = true,
-                          .group = RecipeGroupKind::kLayer,
-                          .group_index = kBlock};
 const RecipeNode kCrossAttn{.name = "dec.catt.{block}",
                             .component_kind = "attention.cross",
-                            .params = kAttnP,
+                            .params = kCrossAttnP,
                             .input = Link("dec.cq.{block}"),
-                            .auxiliary = Link("dec.ckv.{block}"),
+                            .auxiliary = Port(2),
                             .has_auxiliary = true,
                             .group = RecipeGroupKind::kLayer,
                             .group_index = kBlock};
@@ -478,19 +637,22 @@ const RecipeNode kFc2 =
     LayerNode("dec.fc2.{block}", "projection.spatial", kFc2P, kFc2W, Link("dec.act.{block}"));
 const RecipeNode kFfnRes = Residual("dec.next.{block}", "dec.fc2.{block}", "dec.cr.{block}");
 
-const std::array kBlockSteps{Node(kSelfLn),   Node(kSelfQ),   Node(kSelfK),     Node(kSelfV),
-                             Node(kSelfQk),   Node(kSelfQkv), Node(kSelfAttn),  Node(kSelfO),
-                             Node(kSelfRes),  Node(kCrossLn), Node(kCrossQ),    Node(kCrossK),
-                             Node(kCrossV),   Node(kCrossKv), Node(kCrossAttn), Node(kCrossO),
-                             Node(kCrossRes), Node(kFfnLn),   Node(kFc1),       Node(kAct),
-                             Node(kFc2),      Node(kFfnRes)};
+const std::array kBlockSteps{Node(kSelfLn),   Node(kSelfQ),    Node(kSelfK),     Node(kSelfV),
+                             Node(kSelfKvNew), Node(kSelfKvUpdate), Node(kSelfAttn), Node(kSelfO),
+                             Node(kSelfRes),  Node(kCrossLn),  Node(kCrossQ),    Node(kCrossAttn),
+                             Node(kCrossO),   Node(kCrossRes), Node(kFfnLn),     Node(kFc1),
+                             Node(kAct),      Node(kFc2),      Node(kFfnRes)};
 const RecipeRepeat kBlocks{.index = "block",
                            .count = kDecLayers,
                            .body = kBlockSteps,
                            .input = Link("dec.pos"),
                            .input_name = "dec.stream.{block}",
                            .body_yield = "dec.next.{block}",
-                           .yield = "dec.blocks"};
+                           .yield = "dec.blocks",
+                           .also_input = Port(3),
+                           .also_name = "dec.skv.{block}",
+                           .also_body_yield = "dec.skv_next.{block}",
+                           .also_yield = "dec.skv_out"};
 
 const std::array kFinalLnW{W("weight", "model.decoder.layer_norm.weight"),
                            W("bias", "model.decoder.layer_norm.bias")};
@@ -500,13 +662,6 @@ const RecipeNode kFinalLn{.name = "dec.ln",
                           .weights = kFinalLnW,
                           .input = Link("dec.blocks")};
 
-// Select the single active token row (host port 1) before projecting to vocab_size.
-const RecipeNode kSelect{.name = "dec.sel",
-                         .component_kind = "gather.sequence",
-                         .input = Link("dec.ln"),
-                         .auxiliary = Port(1),
-                         .has_auxiliary = true};
-
 const std::array kHeadP{P("in_channels", kDModel), P("out_channels", kVocab), P("bias", kFalse)};
 constexpr Expr kHasProjOut{.kind = ExprKind::kTensorPresent, .name = "proj_out.weight"};
 const std::array kHeadUntiedW{W("weight", "proj_out.weight")};
@@ -515,42 +670,50 @@ const RecipeNode kHeadUntied{.name = "dec.logits.untied",
                              .component_kind = "projection.spatial",
                              .params = kHeadP,
                              .weights = kHeadUntiedW,
-                             .input = Link("dec.sel.in")};
+                             .input = Link("dec.ln.in")};
 const RecipeNode kHeadTied{.name = "dec.logits.tied",
                            .component_kind = "projection.spatial",
                            .params = kHeadP,
                            .weights = kHeadTiedW,
-                           .input = Link("dec.sel.in")};
+                           .input = Link("dec.ln.in")};
 const std::array kHeadUntiedSteps{Node(kHeadUntied)};
 const std::array kHeadTiedSteps{Node(kHeadTied)};
 const RecipeIf kHead{
     .condition = kHasProjOut,
     .then_steps = kHeadUntiedSteps,
     .else_steps = kHeadTiedSteps,
-    .input = Link("dec.sel"),
+    .input = Link("dec.ln"),
     .then_yield = "dec.logits.untied",
     .else_yield = "dec.logits.tied",
     .yield = "dec.logits",
-    .input_name = "dec.sel.in",
+    .input_name = "dec.ln.in",
 };
 
-const std::array kSteps{Node(kEmbed),   Node(kPos),    Node(kMask), Repeat(kBlocks),
-                        Node(kFinalLn), Node(kSelect), If(kHead)};
+const std::array kSteps{Node(kEmbed), Node(kPos), Repeat(kBlocks), Node(kFinalLn), If(kHead)};
+const std::array kExports{Link("dec.logits"), Link("dec.skv_out")};
 
-// First geometry: 16 token slots (bucketed at runtime up to max_target_positions).
-constexpr auto kInitTokens = I(16);
 const RecipeSpatialOperand kPrimary{
-    .shape = {.width = kOne, .height = kInitTokens, .channels = kOne, .images = kOne},
+    .shape = {.width = kOne, .height = kOne, .channels = kOne, .images = kOne},
     .encoding = format::Encoding::kI32};
 const std::array kHostPorts{
     RecipeSpatialOperand{
-        .shape = {.width = kMaxSrc, .height = kOne, .channels = kDModel, .images = kOne},
+        .shape = {.width = kOne, .height = kDecLayers, .channels = kOne, .images = kOne},
+        .encoding = format::Encoding::kI32},
+    RecipeSpatialOperand{
+        .shape = {.width = kMaxTgt, .height = kOne, .channels = kOne, .images = kOne},
         .encoding = format::Encoding::kF32},
-    RecipeSpatialOperand{.shape = {.width = kOne, .height = kOne, .channels = kOne, .images = kOne},
-                         .encoding = format::Encoding::kI32},
+    RecipeSpatialOperand{
+        .shape = {.width = kMaxSrc, .height = kOne, .channels = kAllCrossCh, .images = kOne},
+        .encoding = format::Encoding::kF32},
+    RecipeSpatialOperand{
+        .shape = {.width = kHeadDim, .height = kTotalSelfPos, .channels = kTwoHeads, .images = kOne},
+        .encoding = format::Encoding::kF32},
 };
 const std::array kOutputs{
-    RecipeSpatialShape{.width = kOne, .height = kOne, .channels = kVocab, .images = kOne}};
+    RecipeSpatialShape{.width = kOne, .height = kOne, .channels = kVocab, .images = kOne},
+    RecipeSpatialShape{
+        .width = kHeadDim, .height = kTotalSelfPos, .channels = kTwoHeads, .images = kOne},
+};
 const StageRecipe kRecipe{.name = "decoder",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
@@ -558,6 +721,7 @@ const StageRecipe kRecipe{.name = "decoder",
                           .primary_input = kPrimary,
                           .host_ports = kHostPorts,
                           .steps = kSteps,
+                          .exports = kExports,
                           .expected_outputs = kOutputs};
 
 constexpr std::array kAuxiliary{
@@ -595,6 +759,11 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"encoder_layers", "encoder stage"},
     AuxiliaryNamespace{"num_mel_bins", "encoder stage"},
 };
+constexpr std::array<std::string_view, 3> kIgnoredTensors{
+    "model.decoder.layers.{layer}.encoder_attn.k_proj.weight",
+    "model.decoder.layers.{layer}.encoder_attn.v_proj.weight",
+    "model.decoder.layers.{layer}.encoder_attn.v_proj.bias",
+};
 constexpr std::array<std::string_view, 1> kIgnoredPrefixes{"model.encoder."};
 
 const Mapping kMapping{.architecture = "whisper_decoder",
@@ -606,6 +775,7 @@ const Mapping kMapping{.architecture = "whisper_decoder",
                        .stage_recipe = &kRecipe,
                        .containers = kContainers,
                        .auxiliary = kAuxiliary,
+                       .ignored_tensors = kIgnoredTensors,
                        .ignored_tensor_prefixes = kIgnoredPrefixes};
 
 }  // namespace decoder
@@ -613,6 +783,7 @@ const Mapping kMapping{.architecture = "whisper_decoder",
 }  // namespace
 
 const Mapping& WhisperEncoderMapping() { return encoder::kMapping; }
+const Mapping& WhisperCrossKvMapping() { return cross_kv::kMapping; }
 const Mapping& WhisperDecoderMapping() { return decoder::kMapping; }
 
 }  // namespace llmp::spec::mappings

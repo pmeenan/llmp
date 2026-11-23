@@ -31,6 +31,10 @@ struct StagedPort {
   // its contents what that writer's completed job left. A port is external,
   // initial or an earlier stage's output, exactly one of them.
   bool external = false;
+  // A device-resident state port that persists across ReplaceRequest/Run calls
+  // of the same geometry (e.g. encoder-decoder KV caches): initial bytes, when
+  // provided, upload from host; empty initial preserves existing device bytes.
+  bool persistent = false;
   // A view of another port's bytes from `view_offset` on (its own format's
   // extent, within that port): no memory of its own, never external or
   // initial. A batch's members read and write their own part of one port
@@ -187,6 +191,7 @@ class StagedExecution final : public PagedModel {
   void DropPlans();
   std::string extra() const;
   std::string plan_report() const;
+  GraphStats graph_stats() const;
   void SetPlanReportSink(kernels::PlanRecordSink sink);
   void ReportPlans(const kernels::PlanRecordSink& sink) const;
   static std::uint64_t ControlMetadataBytes();
@@ -217,6 +222,25 @@ class StagedExecution final : public PagedModel {
   // extents) stays leased beside each stage's closure and after the call.
   Status Run(std::string& sha, const std::function<bool()>& should_continue = {},
              std::span<const catalog::ExtentId> keep = {});
+  // Runs the installed request's sequence once (step 0), then repeatedly runs
+  // `loop_stage` under the same held request lease while `on_step` returns true.
+  // `on_step` receives the last observed output bytes and fills `next_ports`
+  // with `(port_index, bytes)` for non-persistent input ports; persistent
+  // device ports stay live in the workspace across warm iterations (zero D2D
+  // copies and zero per-step lease/request churn).
+  struct LoopPortUpdate {
+    std::uint32_t port = 0;
+    std::span<const std::byte> bytes{};
+  };
+  Status RunLoop(
+      std::size_t loop_stage,
+      const std::function<bool(std::span<const std::byte> observed,
+                               std::vector<LoopPortUpdate>& next_ports)>& on_step,
+      const std::function<bool()>& should_continue = {});
+  // Returns the exact byte size and encoding of each host-observed output of
+  // `stage` (in output-slot order, skipping device-port-bound outputs).
+  std::expected<std::vector<std::pair<std::uint64_t, format::Encoding>>, std::string>
+  StageObservedOutputs(std::size_t stage) const;
   // An external port of the installed geometry as a writer borrows it
   // (engine::HiddenPort, model_runner.h): its device range and this model's
   // owner, whose pinned runtime memory holds it (resident, valid until the

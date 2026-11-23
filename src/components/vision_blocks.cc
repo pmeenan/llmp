@@ -431,11 +431,19 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
     return shape;
   }
   const auto pixels = shape.width * shape.height * shape.images;
+  if (auxiliary) {
+    if (ConstantFirst(in) || !SpatialElements(shape) || !SpatialElements(*auxiliary) ||
+        std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
+        auxiliary->width != pixels || auxiliary->channels != 1 || auxiliary->images != 1 ||
+        auxiliary->height == 0 || pixels == 0 || pixels > positions)
+      return std::unexpected("an indexed position table's geometry is not the value's");
+    return shape;
+  }
   const bool length_ok = ConstantFirst(in)
                              ? (pixels > 0 && positions >= 1)
                              : (SliceTable(in) ? (pixels > 0 && pixels <= positions)
                                                : (pixels == positions));
-  if (auxiliary || !SpatialElements(shape) ||
+  if (!SpatialElements(shape) ||
       std::cmp_not_equal(shape.channels, in.params.Int("channels")) || !length_ok)
     return std::unexpected("a position table's geometry is not the value's");
   return shape;
@@ -475,6 +483,24 @@ std::expected<SpatialValue, std::string> ResizedPositionEmit(SpatialFragment& f)
 }
 std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f) {
   if (Side(f.instance) != 0) return ResizedPositionEmit(f);
+  if (f.auxiliary) {
+    auto shape = PositionShape(f.instance, f.shape, f.auxiliary->shape);
+    if (!shape || f.weights.size() != 1 || f.carry)
+      return std::unexpected("an indexed position table's operands differ");
+    auto& b = f.builder;
+    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t c = shape->channels;
+    const auto table = NormScale(b, f.weights[0]);
+    const auto aux = b.Cont(f.auxiliary->tensor);
+    const auto ids =
+        f.auxiliary->shape.height == 1
+            ? b.Reshape(aux, ir::ShapeOf({pixels}))
+            : b.Cont(b.View(aux, ir::ShapeOf({pixels}), {4, pixels * 4, pixels * 4, pixels * 4}, 0));
+    const auto rows = b.GetRows(table, ids);  // [c, pixels]
+    const auto planes = b.Reshape(b.Cont(b.Transpose(rows)),
+                                  ir::ShapeOf({shape->width, shape->height, c, shape->images}));
+    return SpatialValue{b.Add(b.Cont(f.input), planes), *shape};
+  }
   if (!TwoAxes(f.instance) && ConstantFirst(f.instance)) {
     auto shape = PositionShape(f.instance, f.shape, std::nullopt);
     if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
@@ -571,6 +597,30 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
         }
     return {};
   }
+  if (io.auxiliary_shape) {
+    auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
+    const auto table = table_of();
+    const auto elems = SpatialElements(io.shape);
+    const auto aux_elems = SpatialElements(*io.auxiliary_shape);
+    if (!shape || !elems || !aux_elems || io.input.size() != *elems ||
+        io.auxiliary.size() != *aux_elems || !io.carry.empty())
+      return std::unexpected("an indexed position table reference's operands differ");
+    const std::uint64_t pixels = shape->width * shape->height * shape->images;
+    const std::uint64_t c = shape->channels;
+    const auto positions = static_cast<std::uint64_t>(io.instance.params.Int("positions"));
+    if (table.size() != c * positions)
+      return std::unexpected("an indexed position table reference's table differs");
+    io.output.resize(io.input.size());
+    for (std::uint64_t p = 0; p < pixels; ++p) {
+      const auto idx = static_cast<std::int64_t>(io.auxiliary[p]);
+      if (idx < 0 || std::cmp_greater_equal(idx, positions))
+        return std::unexpected("indexed position out of bounds");
+      for (std::uint64_t ch = 0; ch < c; ++ch)
+        io.output[p + (pixels * ch)] =
+            io.input[p + (pixels * ch)] + table[ch + (c * static_cast<std::uint64_t>(idx))];
+    }
+    return {};
+  }
   if (!TwoAxes(io.instance) && ConstantFirst(io.instance)) {
     auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
     const auto table = table_of();
@@ -636,7 +686,8 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
 const SpatialOps kPosition{.infer_shape = PositionShape,
                            .emit = PositionSpatialEmit,
                            .reference = PositionSpatialReference,
-                           .max_nodes = 80};
+                           .max_nodes = 80,
+                           .auxiliary_encoding = format::Encoding::kI32};
 
 // --------------------------------------------------------------- pool.average
 

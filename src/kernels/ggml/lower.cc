@@ -4000,6 +4000,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     const auto head = node->src[0]->ne[0];
     const auto selected_name = registry_.at(selected.implementation).name;
     if (head == 128 && node->src[1]->type == GGML_TYPE_F32) return kAttentionF32;
+    if (selected_name == kAttentionF32D64) return kAttentionF32D64;
     // XM2: a prompt's plain attention takes the FA2-class prefill where its
     // measured band (or the diagnostic arm) selects it on this device.
     if ((selected_name == "ggml.flash_attn_ext.vec" ||
@@ -7666,6 +7667,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         // function of its logits and parameters, no state.
         case Op::kSample:
           return n.Params<ir::SampleParams>().kind == ir::SampleKind::kRows;
+        // A typed stage's KV cache update into a caller-managed input port
+        // (never a token kState leaf).
+        case Op::kCacheStore:
+          return graph.tensor(graph.root(n.src[0])).role != ir::Role::kState;
         default:
           return false;
       }

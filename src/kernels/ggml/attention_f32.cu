@@ -1101,4 +1101,695 @@ std::expected<void, KernelFailure> AttentionF32(LaunchContext& launch, ggml_tens
     CUDA_CHECK(cudaGetLastError());
   });
 }
+
+namespace {
+constexpr int kD64 = 64;
+constexpr int kD64Br = 16;
+constexpr int kD64Bc = 16;
+constexpr int kD64Threads = 128;  // 4 warps; 8 threads per query row (8 elems each)
+
+__device__ __forceinline__ float LoadF32Strided(const char* base, int d, int kv,
+                                                std::size_t nb0, std::size_t nb1) {
+  return *reinterpret_cast<const float*>(base + static_cast<std::size_t>(d) * nb0 +
+                                         static_cast<std::size_t>(kv) * nb1);
+}
+
+// Exact-F32 online-softmax FlashAttention for D=64, nq > 1 (bidirectional or
+// masked, MHA or GQA, contiguous or strided K/V). Zero workspace, static 8 KB
+// shared memory, CUDA-graph capturable.
+__global__ void FlashForwardF32D64Kernel(const float* __restrict__ q_all,
+                                         const char* __restrict__ k_all,
+                                         const char* __restrict__ v_all,
+                                         const char* __restrict__ mask_all,
+                                         float* __restrict__ dst_all, int nq, int nk, int heads,
+                                         int kv_heads, float scale, std::size_t k_nb0,
+                                         std::size_t k_nb1, std::size_t k_nb2, std::size_t v_nb0,
+                                         std::size_t v_nb1, std::size_t v_nb2,
+                                         std::size_t m_nb0, std::size_t m_nb1, bool k_vec4,
+                                         bool v_vec4) {
+  __shared__ float s_k[kD64Bc][kD64];
+  __shared__ float s_v[kD64Bc][kD64];
+
+  const int head = static_cast<int>(blockIdx.y);
+  const int kv_head = head / (heads / kv_heads);
+  const int q_block = static_cast<int>(blockIdx.x) * kD64Br;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int q_local = tid >> 3;     // 0..15
+  const int lane8 = tid & 7;        // 0..7
+  const int d_base = lane8 * 8;     // 0, 8, ..., 56
+  const int q_row = q_block + q_local;
+  const bool valid_q = q_row < nq;
+
+  float q_reg[8];
+  float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (valid_q) {
+    const float* q_ptr = q_all + (static_cast<std::size_t>(head) * static_cast<std::size_t>(nq) +
+                                  static_cast<std::size_t>(q_row)) *
+                                     kD64 +
+                         d_base;
+    const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
+    const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4);
+    q_reg[0] = q0.x * scale;
+    q_reg[1] = q0.y * scale;
+    q_reg[2] = q0.z * scale;
+    q_reg[3] = q0.w * scale;
+    q_reg[4] = q1.x * scale;
+    q_reg[5] = q1.y * scale;
+    q_reg[6] = q1.z * scale;
+    q_reg[7] = q1.w * scale;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q_reg[i] = 0.0f;
+  }
+
+  float m_val = -INFINITY;
+  float l_val = 0.0f;
+
+  const char* k_head = k_all + static_cast<std::size_t>(kv_head) * k_nb2;
+  const char* v_head = v_all + static_cast<std::size_t>(kv_head) * v_nb2;
+  const char* m_row =
+      (mask_all && valid_q) ? (mask_all + static_cast<std::size_t>(q_row) * m_nb1) : nullptr;
+
+  const int load_kv = tid >> 3;         // 0..15 (row in Bc)
+  const int load_d = (tid & 7) * 8;     // 0, 8, ..., 56
+
+  for (int kv_base = 0; kv_base < nk; kv_base += kD64Bc) {
+    const int kv_idx = kv_base + load_kv;
+    if (kv_idx < nk) {
+      if (k_vec4) {
+        const float* kp =
+            reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(kv_idx) * k_nb1) +
+            load_d;
+        *reinterpret_cast<float4*>(&s_k[load_kv][load_d]) = *reinterpret_cast<const float4*>(kp);
+        *reinterpret_cast<float4*>(&s_k[load_kv][load_d + 4]) =
+            *reinterpret_cast<const float4*>(kp + 4);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          s_k[load_kv][load_d + i] = LoadF32Strided(k_head, load_d + i, kv_idx, k_nb0, k_nb1);
+      }
+      if (v_vec4) {
+        const float* vp =
+            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(kv_idx) * v_nb1) +
+            load_d;
+        *reinterpret_cast<float4*>(&s_v[load_kv][load_d]) = *reinterpret_cast<const float4*>(vp);
+        *reinterpret_cast<float4*>(&s_v[load_kv][load_d + 4]) =
+            *reinterpret_cast<const float4*>(vp + 4);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          s_v[load_kv][load_d + i] = LoadF32Strided(v_head, load_d + i, kv_idx, v_nb0, v_nb1);
+      }
+    }
+    __syncthreads();
+
+    const int tile_len = min(kD64Bc, nk - kv_base);
+    float scores[kD64Bc];
+    float tile_max = -INFINITY;
+    for (int j = 0; j < tile_len; ++j) {
+      const float4 k0 = *reinterpret_cast<const float4*>(&s_k[j][d_base]);
+      const float4 k1 = *reinterpret_cast<const float4*>(&s_k[j][d_base + 4]);
+      float dot = fmaf(q_reg[0], k0.x, 0.0f);
+      dot = fmaf(q_reg[1], k0.y, dot);
+      dot = fmaf(q_reg[2], k0.z, dot);
+      dot = fmaf(q_reg[3], k0.w, dot);
+      dot = fmaf(q_reg[4], k1.x, dot);
+      dot = fmaf(q_reg[5], k1.y, dot);
+      dot = fmaf(q_reg[6], k1.z, dot);
+      dot = fmaf(q_reg[7], k1.w, dot);
+      dot += __shfl_xor_sync(0xffffffffU, dot, 4, 8);
+      dot += __shfl_xor_sync(0xffffffffU, dot, 2, 8);
+      dot += __shfl_xor_sync(0xffffffffU, dot, 1, 8);
+      if (m_row) {
+        dot += *reinterpret_cast<const float*>(
+            m_row + static_cast<std::size_t>(kv_base + j) * m_nb0);
+      }
+      scores[j] = dot;
+      tile_max = fmaxf(tile_max, dot);
+    }
+
+    const float m_new = fmaxf(m_val, tile_max);
+    const float alpha = (m_val == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_val - m_new);
+    l_val *= alpha;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_reg[i] *= alpha;
+
+    for (int j = 0; j < tile_len; ++j) {
+      const float p = (m_new == -INFINITY) ? 0.0f : expf(scores[j] - m_new);
+      l_val += p;
+      const float4 v0 = *reinterpret_cast<const float4*>(&s_v[j][d_base]);
+      const float4 v1 = *reinterpret_cast<const float4*>(&s_v[j][d_base + 4]);
+      o_reg[0] = fmaf(p, v0.x, o_reg[0]);
+      o_reg[1] = fmaf(p, v0.y, o_reg[1]);
+      o_reg[2] = fmaf(p, v0.z, o_reg[2]);
+      o_reg[3] = fmaf(p, v0.w, o_reg[3]);
+      o_reg[4] = fmaf(p, v1.x, o_reg[4]);
+      o_reg[5] = fmaf(p, v1.y, o_reg[5]);
+      o_reg[6] = fmaf(p, v1.z, o_reg[6]);
+      o_reg[7] = fmaf(p, v1.w, o_reg[7]);
+    }
+    m_val = m_new;
+    __syncthreads();
+  }
+
+  if (valid_q) {
+    const float inv_l = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
+    float* out_ptr = dst_all + (static_cast<std::size_t>(q_row) * static_cast<std::size_t>(heads) +
+                                static_cast<std::size_t>(head)) *
+                                   kD64 +
+                     d_base;
+    float4 o0{o_reg[0] * inv_l, o_reg[1] * inv_l, o_reg[2] * inv_l, o_reg[3] * inv_l};
+    float4 o1{o_reg[4] * inv_l, o_reg[5] * inv_l, o_reg[6] * inv_l, o_reg[7] * inv_l};
+    *reinterpret_cast<float4*>(out_ptr) = o0;
+    *reinterpret_cast<float4*>(out_ptr + 4) = o1;
+  }
+}
+
+// Exact-F32 single-query decode attention for D=64 (nq == 1).
+// 8 warps per head split nk; each warp's 32 lanes hold d0=lane, d1=lane+32.
+__global__ void FlashDecodeF32D64Kernel(const float* __restrict__ q_all,
+                                        const char* __restrict__ k_all,
+                                        const char* __restrict__ v_all,
+                                        const char* __restrict__ mask_all,
+                                        float* __restrict__ dst_all, int nk, int heads,
+                                        int kv_heads, float scale, std::size_t k_nb0,
+                                        std::size_t k_nb1, std::size_t k_nb2, std::size_t v_nb0,
+                                        std::size_t v_nb1, std::size_t v_nb2,
+                                        std::size_t m_nb0) {
+  constexpr int kWarps = 8;
+  __shared__ float s_m[kWarps];
+  __shared__ float s_l[kWarps];
+  __shared__ float s_o[kWarps][kD64];
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int kv_head = head / (heads / kv_heads);
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int d0 = lane;
+  const int d1 = lane + 32;
+
+  const float* q_ptr = q_all + static_cast<std::size_t>(head) * kD64;
+  const float q0 = q_ptr[d0] * scale;
+  const float q1 = q_ptr[d1] * scale;
+
+  const char* k_head = k_all + static_cast<std::size_t>(kv_head) * k_nb2;
+  const char* v_head = v_all + static_cast<std::size_t>(kv_head) * v_nb2;
+
+  float m_w = -INFINITY;
+  float l_w = 0.0f;
+  float o0 = 0.0f;
+  float o1 = 0.0f;
+
+  for (int kv = warp; kv < nk; kv += kWarps) {
+    const float k0 = LoadF32Strided(k_head, d0, kv, k_nb0, k_nb1);
+    const float k1 = LoadF32Strided(k_head, d1, kv, k_nb0, k_nb1);
+    float dot = fmaf(q0, k0, q1 * k1);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 16);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 8);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 4);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 2);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 1);
+    if (mask_all) {
+      dot += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(kv) * m_nb0);
+    }
+    const float m_new = fmaxf(m_w, dot);
+    const float alpha = (m_w == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_w - m_new);
+    const float p = (m_new == -INFINITY) ? 0.0f : expf(dot - m_new);
+    const float v0 = LoadF32Strided(v_head, d0, kv, v_nb0, v_nb1);
+    const float v1 = LoadF32Strided(v_head, d1, kv, v_nb0, v_nb1);
+    l_w = l_w * alpha + p;
+    o0 = fmaf(o0, alpha, p * v0);
+    o1 = fmaf(o1, alpha, p * v1);
+    m_w = m_new;
+  }
+
+  if (lane == 0) {
+    s_m[warp] = m_w;
+    s_l[warp] = l_w;
+  }
+  s_o[warp][d0] = o0;
+  s_o[warp][d1] = o1;
+  __syncthreads();
+
+  if (warp == 0) {
+    float m_tot = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) m_tot = fmaxf(m_tot, s_m[w]);
+    float l_tot = 0.0f;
+    float out0 = 0.0f;
+    float out1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const float scale_w = (s_m[w] == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(s_m[w] - m_tot);
+      l_tot += s_l[w] * scale_w;
+      out0 = fmaf(s_o[w][d0], scale_w, out0);
+      out1 = fmaf(s_o[w][d1], scale_w, out1);
+    }
+    const float inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
+    float* out_ptr = dst_all + static_cast<std::size_t>(head) * kD64;
+    out_ptr[d0] = out0 * inv_l;
+    out_ptr[d1] = out1 * inv_l;
+  }
+}
+// Exact-F32 2D-register-blocked online-softmax FlashAttention for D=64, nq > 1.
+// Br=32, Bc=32, 256 threads (16x16): each thread owns 2 query rows x 2 keys in
+// Q@K^T (zero warp shuffles) and 2 query rows x 4 dims in P@V (in-register
+// rescale, zero s_tmp roundtrips). 29 KB static smem, 0 workspace, 100% exact FP32.
+__global__ void FlashForwardF32D64ExactKernel(const float* __restrict__ q_all,
+                                              const char* __restrict__ k_all,
+                                              const char* __restrict__ v_all,
+                                              const char* __restrict__ mask_all,
+                                              float* __restrict__ dst_all, int nq, int nk,
+                                              int heads, int kv_heads, float scale,
+                                              std::size_t k_nb0, std::size_t k_nb1,
+                                              std::size_t k_nb2, std::size_t v_nb0,
+                                              std::size_t v_nb1, std::size_t v_nb2,
+                                              std::size_t m_nb0, std::size_t m_nb1, bool k_vec4,
+                                              bool v_vec4, bool v_transposed) {
+  constexpr int kBr = 32;
+  constexpr int kBc = 32;
+  constexpr int kStride = kD64 + 1;  // 65: bank-conflict-free
+  constexpr int kPStride = kBc + 1;  // 33: bank-conflict-free
+
+  __shared__ float s_q[kBr][kStride];   // 8.3 KB
+  __shared__ float s_k[kBc][kStride];   // 8.3 KB
+  __shared__ float s_v[kBc][kStride];   // 8.3 KB
+  __shared__ float s_p[kBr][kPStride];  // 4.2 KB
+  __shared__ float s_m[kBr];
+  __shared__ float s_l[kBr];
+  __shared__ float s_alpha[kBr];
+
+  const int head = static_cast<int>(blockIdx.y);
+  const int kv_head = head / (heads / kv_heads);
+  const int q_block = static_cast<int>(blockIdx.x) * kBr;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> 4;    // 0..15 (2 query rows each)
+  const int tx = tid & 15;    // 0..15 (2 keys or 4 dims each)
+  const int warp = tid >> 5;  // 0..7
+  const int lane = tid & 31;  // 0..31
+
+  if (tid < kBr) {
+    s_m[tid] = -INFINITY;
+    s_l[tid] = 0.0f;
+  }
+
+  // Load Q tile [32, 64] into s_q (256 threads x 8 floats = 2048 floats).
+  {
+    const int r = tid >> 3;        // 0..31
+    const int c8 = (tid & 7) * 8;  // 0, 8, ..., 56
+    const int q_row = q_block + r;
+    if (q_row < nq) {
+      const float* qp = q_all + (static_cast<std::size_t>(head) * static_cast<std::size_t>(nq) +
+                                 static_cast<std::size_t>(q_row)) *
+                                    kD64 +
+                        c8;
+      const float4 q0 = *reinterpret_cast<const float4*>(qp);
+      const float4 q1 = *reinterpret_cast<const float4*>(qp + 4);
+      s_q[r][c8 + 0] = q0.x * scale;
+      s_q[r][c8 + 1] = q0.y * scale;
+      s_q[r][c8 + 2] = q0.z * scale;
+      s_q[r][c8 + 3] = q0.w * scale;
+      s_q[r][c8 + 4] = q1.x * scale;
+      s_q[r][c8 + 5] = q1.y * scale;
+      s_q[r][c8 + 6] = q1.z * scale;
+      s_q[r][c8 + 7] = q1.w * scale;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) s_q[r][c8 + i] = 0.0f;
+    }
+  }
+
+  float o00 = 0.0f, o01 = 0.0f, o02 = 0.0f, o03 = 0.0f;
+  float o10 = 0.0f, o11 = 0.0f, o12 = 0.0f, o13 = 0.0f;
+
+  const char* k_head = k_all + static_cast<std::size_t>(kv_head) * k_nb2;
+  const char* v_head = v_all + static_cast<std::size_t>(kv_head) * v_nb2;
+
+  const int r0 = ty * 2;
+  const int r1 = r0 + 1;
+  const int c0 = tx * 2;
+  const int c1 = c0 + 1;
+  const int d_base = tx * 4;
+
+  const int ld_r = tid >> 3;        // 0..31
+  const int ld_c8 = (tid & 7) * 8;  // 0..56
+
+  __syncthreads();
+
+  for (int kv_base = 0; kv_base < nk; kv_base += kBc) {
+    const int tile_len = min(kBc, nk - kv_base);
+
+    // 1. Load K tile [32, 64] and V tile [32, 64] cooperatively.
+    if (ld_r < tile_len) {
+      if (k_vec4) {
+        const float* kp =
+            reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(kv_base + ld_r) * k_nb1) +
+            ld_c8;
+        const float4 k0 = *reinterpret_cast<const float4*>(kp);
+        const float4 k1 = *reinterpret_cast<const float4*>(kp + 4);
+        s_k[ld_r][ld_c8 + 0] = k0.x;
+        s_k[ld_r][ld_c8 + 1] = k0.y;
+        s_k[ld_r][ld_c8 + 2] = k0.z;
+        s_k[ld_r][ld_c8 + 3] = k0.w;
+        s_k[ld_r][ld_c8 + 4] = k1.x;
+        s_k[ld_r][ld_c8 + 5] = k1.y;
+        s_k[ld_r][ld_c8 + 6] = k1.z;
+        s_k[ld_r][ld_c8 + 7] = k1.w;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          s_k[ld_r][ld_c8 + i] = LoadF32Strided(k_head, ld_c8 + i, kv_base + ld_r, k_nb0, k_nb1);
+      }
+    }
+    if (v_vec4) {
+      if (ld_r < tile_len) {
+        const float* vp =
+            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(kv_base + ld_r) * v_nb1) +
+            ld_c8;
+        const float4 v0 = *reinterpret_cast<const float4*>(vp);
+        const float4 v1 = *reinterpret_cast<const float4*>(vp + 4);
+        s_v[ld_r][ld_c8 + 0] = v0.x;
+        s_v[ld_r][ld_c8 + 1] = v0.y;
+        s_v[ld_r][ld_c8 + 2] = v0.z;
+        s_v[ld_r][ld_c8 + 3] = v0.w;
+        s_v[ld_r][ld_c8 + 4] = v1.x;
+        s_v[ld_r][ld_c8 + 5] = v1.y;
+        s_v[ld_r][ld_c8 + 6] = v1.z;
+        s_v[ld_r][ld_c8 + 7] = v1.w;
+      }
+    } else if (v_transposed) {
+      // 8 warps x 32 lanes: each warp loads 8 dims x 32 contiguous kv -> 100% coalesced!
+      for (int d = warp; d < kD64; d += 8) {
+        const float* vp =
+            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d) * v_nb0) + kv_base;
+        s_v[lane][d] = (lane < tile_len) ? vp[lane] : 0.0f;
+      }
+    } else if (ld_r < tile_len) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        s_v[ld_r][ld_c8 + i] = LoadF32Strided(v_head, ld_c8 + i, kv_base + ld_r, v_nb0, v_nb1);
+    }
+    __syncthreads();
+
+    // 2. Compute S = Q @ K^T: 2x2 scores per thread, zero warp shuffles!
+    float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+#pragma unroll 8
+    for (int k = 0; k < kD64; ++k) {
+      const float q0 = s_q[r0][k];
+      const float q1 = s_q[r1][k];
+      const float k0 = s_k[c0][k];
+      const float k1 = s_k[c1][k];
+      s00 = fmaf(q0, k0, s00);
+      s01 = fmaf(q0, k1, s01);
+      s10 = fmaf(q1, k0, s10);
+      s11 = fmaf(q1, k1, s11);
+    }
+    if (mask_all) {
+      const int qr0 = q_block + r0;
+      const int qr1 = q_block + r1;
+      if (qr0 < nq) {
+        if (c0 < tile_len)
+          s00 += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(qr0) * m_nb1 +
+                                                 static_cast<std::size_t>(kv_base + c0) * m_nb0);
+        if (c1 < tile_len)
+          s01 += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(qr0) * m_nb1 +
+                                                 static_cast<std::size_t>(kv_base + c1) * m_nb0);
+      }
+      if (qr1 < nq) {
+        if (c0 < tile_len)
+          s10 += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(qr1) * m_nb1 +
+                                                 static_cast<std::size_t>(kv_base + c0) * m_nb0);
+        if (c1 < tile_len)
+          s11 += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(qr1) * m_nb1 +
+                                                 static_cast<std::size_t>(kv_base + c1) * m_nb0);
+      }
+    }
+    s_p[r0][c0] = s00;
+    s_p[r0][c1] = s01;
+    s_p[r1][c0] = s10;
+    s_p[r1][c1] = s11;
+    __syncthreads();
+
+    // 3. Online softmax: 8 warps handle 32 rows (4 rows per warp, 32 lanes = 32 cols).
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int r = warp * 4 + step;
+      const float val = (lane < tile_len) ? s_p[r][lane] : -INFINITY;
+      float row_max = val;
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffU, row_max, 16));
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffU, row_max, 8));
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffU, row_max, 4));
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffU, row_max, 2));
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffU, row_max, 1));
+
+      const float m_old = s_m[r];
+      const float m_new = fmaxf(m_old, row_max);
+      const float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_old - m_new);
+      const float p = (lane < tile_len && m_new != -INFINITY) ? expf(val - m_new) : 0.0f;
+
+      float row_sum = p;
+      row_sum += __shfl_xor_sync(0xffffffffU, row_sum, 16);
+      row_sum += __shfl_xor_sync(0xffffffffU, row_sum, 8);
+      row_sum += __shfl_xor_sync(0xffffffffU, row_sum, 4);
+      row_sum += __shfl_xor_sync(0xffffffffU, row_sum, 2);
+      row_sum += __shfl_xor_sync(0xffffffffU, row_sum, 1);
+
+      s_p[r][lane] = p;
+      if (lane == 0) {
+        s_m[r] = m_new;
+        s_l[r] = s_l[r] * alpha + row_sum;
+        s_alpha[r] = alpha;
+      }
+    }
+    __syncthreads();
+
+    // 4. Rescale O in registers + accumulate O += P @ V (2 rows x 4 dims per thread).
+    const float a0 = s_alpha[r0];
+    const float a1 = s_alpha[r1];
+    o00 *= a0;
+    o01 *= a0;
+    o02 *= a0;
+    o03 *= a0;
+    o10 *= a1;
+    o11 *= a1;
+    o12 *= a1;
+    o13 *= a1;
+#pragma unroll 8
+    for (int j = 0; j < tile_len; ++j) {
+      const float p0 = s_p[r0][j];
+      const float p1 = s_p[r1][j];
+      const float v0 = s_v[j][d_base + 0];
+      const float v1 = s_v[j][d_base + 1];
+      const float v2 = s_v[j][d_base + 2];
+      const float v3 = s_v[j][d_base + 3];
+      o00 = fmaf(p0, v0, o00);
+      o01 = fmaf(p0, v1, o01);
+      o02 = fmaf(p0, v2, o02);
+      o03 = fmaf(p0, v3, o03);
+      o10 = fmaf(p1, v0, o10);
+      o11 = fmaf(p1, v1, o11);
+      o12 = fmaf(p1, v2, o12);
+      o13 = fmaf(p1, v3, o13);
+    }
+    __syncthreads();
+  }
+
+  // Final normalize and write [32, 64] -> dst_all[q_row, head, 64].
+  const int qr0 = q_block + r0;
+  if (qr0 < nq) {
+    const float inv_l = s_l[r0] > 0.0f ? (1.0f / s_l[r0]) : 0.0f;
+    float* out0 = dst_all + (static_cast<std::size_t>(qr0) * static_cast<std::size_t>(heads) +
+                             static_cast<std::size_t>(head)) *
+                                kD64 +
+                  d_base;
+    *reinterpret_cast<float4*>(out0) = float4{o00 * inv_l, o01 * inv_l, o02 * inv_l, o03 * inv_l};
+  }
+  const int qr1 = q_block + r1;
+  if (qr1 < nq) {
+    const float inv_l = s_l[r1] > 0.0f ? (1.0f / s_l[r1]) : 0.0f;
+    float* out1 = dst_all + (static_cast<std::size_t>(qr1) * static_cast<std::size_t>(heads) +
+                             static_cast<std::size_t>(head)) *
+                                kD64 +
+                  d_base;
+    *reinterpret_cast<float4*>(out1) = float4{o10 * inv_l, o11 * inv_l, o12 * inv_l, o13 * inv_l};
+  }
+}
+
+// Coalesced single-query decode attention for D=64 when K and V are transposed
+// (nb1 == sizeof(float), contiguous along kv): 32 lanes read 32 contiguous kv
+// positions per d -> 100% coalesced memory reads.
+__global__ void FlashDecodeF32D64TransposedKernel(const float* __restrict__ q_all,
+                                                  const char* __restrict__ k_all,
+                                                  const char* __restrict__ v_all,
+                                                  const char* __restrict__ mask_all,
+                                                  float* __restrict__ dst_all, int nk, int heads,
+                                                  int kv_heads, float scale, std::size_t k_nb0,
+                                                  std::size_t k_nb2, std::size_t v_nb0,
+                                                  std::size_t v_nb2, std::size_t m_nb0) {
+  constexpr int kWarps = 8;
+  __shared__ float s_q[kD64];
+  __shared__ float s_m[kWarps];
+  __shared__ float s_l[kWarps];
+  __shared__ float s_o[kWarps][kD64];
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int kv_head = head / (heads / kv_heads);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  if (tid < kD64) {
+    s_q[tid] = q_all[static_cast<std::size_t>(head) * kD64 + tid] * scale;
+  }
+  __syncthreads();
+
+  const char* k_head = k_all + static_cast<std::size_t>(kv_head) * k_nb2;
+  const char* v_head = v_all + static_cast<std::size_t>(kv_head) * v_nb2;
+
+  float m_w = -INFINITY;
+  float l_w = 0.0f;
+  float o_acc[2] = {0.0f, 0.0f};  // lane holds d0=lane, d1=lane+32
+
+  for (int kv_base = warp * 32; kv_base < nk; kv_base += kWarps * 32) {
+    const int kv = kv_base + lane;
+    const bool valid = kv < nk;
+    float dot = 0.0f;
+    if (valid) {
+#pragma unroll 4
+      for (int d = 0; d < kD64; ++d) {
+        const float* kp =
+            reinterpret_cast<const float*>(k_head + static_cast<std::size_t>(d) * k_nb0);
+        dot = fmaf(s_q[d], kp[kv], dot);
+      }
+      if (mask_all) {
+        dot += *reinterpret_cast<const float*>(mask_all + static_cast<std::size_t>(kv) * m_nb0);
+      }
+    } else {
+      dot = -INFINITY;
+    }
+
+    float tile_max = dot;
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 16));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 8));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 4));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 2));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffU, tile_max, 1));
+
+    const float m_new = fmaxf(m_w, tile_max);
+    const float alpha = (m_w == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_w - m_new);
+    const float p = (valid && m_new != -INFINITY) ? expf(dot - m_new) : 0.0f;
+
+    float tile_sum = p;
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 16);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 8);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 4);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 2);
+    tile_sum += __shfl_xor_sync(0xffffffffU, tile_sum, 1);
+
+    l_w = l_w * alpha + tile_sum;
+    o_acc[0] *= alpha;
+    o_acc[1] *= alpha;
+    m_w = m_new;
+
+    // Accumulate sum_kv(p * v[d, kv]) for d = 0..63; lane d%32 receives d and d+32.
+    for (int d = 0; d < kD64; ++d) {
+      float pv = 0.0f;
+      if (valid) {
+        const float* vp =
+            reinterpret_cast<const float*>(v_head + static_cast<std::size_t>(d) * v_nb0);
+        pv = p * vp[kv];
+      }
+      pv += __shfl_xor_sync(0xffffffffU, pv, 16);
+      pv += __shfl_xor_sync(0xffffffffU, pv, 8);
+      pv += __shfl_xor_sync(0xffffffffU, pv, 4);
+      pv += __shfl_xor_sync(0xffffffffU, pv, 2);
+      pv += __shfl_xor_sync(0xffffffffU, pv, 1);
+      if (lane == (d & 31)) {
+        o_acc[d >> 5] += pv;
+      }
+    }
+  }
+
+  if (lane == 0) {
+    s_m[warp] = m_w;
+    s_l[warp] = l_w;
+  }
+  s_o[warp][lane] = o_acc[0];
+  s_o[warp][lane + 32] = o_acc[1];
+  __syncthreads();
+
+  if (warp == 0) {
+    float m_tot = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) m_tot = fmaxf(m_tot, s_m[w]);
+    float l_tot = 0.0f;
+    float out0 = 0.0f;
+    float out1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const float scale_w =
+          (s_m[w] == -INFINITY || m_tot == -INFINITY) ? 0.0f : expf(s_m[w] - m_tot);
+      l_tot += s_l[w] * scale_w;
+      out0 = fmaf(s_o[w][lane], scale_w, out0);
+      out1 = fmaf(s_o[w][lane + 32], scale_w, out1);
+    }
+    const float inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
+    float* out_ptr = dst_all + static_cast<std::size_t>(head) * kD64;
+    out_ptr[lane] = out0 * inv_l;
+    out_ptr[lane + 32] = out1 * inv_l;
+  }
+}
+}  // namespace
+
+std::expected<void, KernelFailure> AttentionF32D64(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckAttentionF32D64(node); !checked) return std::unexpected(checked.error());
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  const auto* mask = node->src[3];
+  const int nq = static_cast<int>(q->ne[1]);
+  const int nk = static_cast<int>(k->ne[1]);
+  const int heads = static_cast<int>(q->ne[2]);
+  const int kv_heads = static_cast<int>(k->ne[2]);
+  const float scale = detail::ParamF32(node, 0);
+  const auto* q_ptr = static_cast<const float*>(q->data);
+  const auto* k_ptr = static_cast<const char*>(k->data);
+  const auto* v_ptr = static_cast<const char*>(v->data);
+  const auto* m_ptr = mask ? static_cast<const char*>(mask->data) : nullptr;
+  auto* dst_ptr = static_cast<float*>(node->data);
+  const std::size_t m_nb0 = mask ? mask->nb[0] : 0;
+  const std::size_t m_nb1 = mask ? mask->nb[1] : 0;
+  const bool k_vec4 = k->nb[0] == sizeof(float) && (k->nb[1] % 16) == 0 && (k->nb[2] % 16) == 0 &&
+                      (reinterpret_cast<std::uintptr_t>(k->data) % 16) == 0;
+  const bool v_vec4 = v->nb[0] == sizeof(float) && (v->nb[1] % 16) == 0 && (v->nb[2] % 16) == 0 &&
+                      (reinterpret_cast<std::uintptr_t>(v->data) % 16) == 0;
+  const bool kv_transposed = k->nb[1] == sizeof(float) && v->nb[1] == sizeof(float);
+  const bool v_transposed = v->nb[1] == sizeof(float);
+  return launch.Run(base::Bytes(0), [&](ggml_backend_cuda_context& context) {
+    cudaStream_t stream = context.stream();
+    if (nq == 1) {
+      if (kv_transposed) {
+        FlashDecodeF32D64TransposedKernel<<<static_cast<unsigned>(heads), 256, 0, stream>>>(
+            q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nk, heads, kv_heads, scale, k->nb[0], k->nb[2],
+            v->nb[0], v->nb[2], m_nb0);
+      } else {
+        FlashDecodeF32D64Kernel<<<static_cast<unsigned>(heads), 256, 0, stream>>>(
+            q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nk, heads, kv_heads, scale, k->nb[0], k->nb[1],
+            k->nb[2], v->nb[0], v->nb[1], v->nb[2], m_nb0);
+      }
+    } else if (nq >= 16) {
+      const dim3 grid(static_cast<unsigned>((nq + 31) / 32), static_cast<unsigned>(heads));
+      FlashForwardF32D64ExactKernel<<<grid, 256, 0, stream>>>(
+          q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, scale, k->nb[0], k->nb[1],
+          k->nb[2], v->nb[0], v->nb[1], v->nb[2], m_nb0, m_nb1, k_vec4, v_vec4, v_transposed);
+    } else {
+      const dim3 grid(static_cast<unsigned>((nq + kD64Br - 1) / kD64Br),
+                      static_cast<unsigned>(heads));
+      FlashForwardF32D64Kernel<<<grid, kD64Threads, 0, stream>>>(
+          q_ptr, k_ptr, v_ptr, m_ptr, dst_ptr, nq, nk, heads, kv_heads, scale, k->nb[0], k->nb[1],
+          k->nb[2], v->nb[0], v->nb[1], v->nb[2], m_nb0, m_nb1, k_vec4, v_vec4);
+    }
+    CUDA_CHECK(cudaGetLastError());
+  });
+}
 }  // namespace llmp::kernels::ggml

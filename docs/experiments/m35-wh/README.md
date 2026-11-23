@@ -49,3 +49,51 @@ Both `wh-hf-ref3` and native runs used `--gpu-functional` mode (shared host, not
 - Workstation `native` RTX 3080 Ti (`unit.WhisperGpuTest`, `45.37 s` total): cold-start C2 `1.294 s`, clips `0.347 s`–`1.605 s`, identical transcripts and `0.0000` WER vs HF ref.
 
 Note: Adding decoder self-attention/cross-attention KV caching is the clear next step for an exclusive D-085 speed gate against `transformers`.
+
+---
+
+## M3.5 Slice WH-KV-SPEED — 3-Stage KV-Cached Decoder, Exact-F32 D=64 FlashAttention & Matched Exclusive Speed Gate
+
+### Architecture & Shared Optimizations
+
+1. **3-stage encoder-decoder KV caching** (`src/spec/mappings/whisper.cc`, `src/components/spatial_blocks.cc`, `src/components/vision_blocks.cc`, `src/kernels/ggml/lower.cc`):
+   - Split Whisper into 3 typed stages (`encoder`, `cross_kv`, `decoder`) executed in one combined `StagedExecution` geometry (`EnginePipeline::RunCombinedLoop` + `StagedExecution::RunLoop`) with persistent device ports (`mel`, `enc_out`, `cross_kv`, `self_kv`).
+   - Added generic `cache.kv_update` (`Op::kCacheStore` into caller-managed persistent ports), indexed `embedding.position`, and multi-layer `attention.cross` (`kv_head_major` and direct layer-indexed `cross_kv` without per-token `slice.spatial` or `b.Cont`).
+   - Marked persistent decoder inputs (`cross_kv`, `self_kv`) in `StagedProgram::invariant` so `PlacePhysical()` preserves them across warm held-lease decode loop iterations (zero per-token `ReplaceRequest`, lease churn, or `98.1 MB/tok` D2D copies) and captures/replays a dedicated CUDA graph (`runs[2]`).
+   - Kept `owners = 1` for single-request multi-window transcription (`garden+forecast.wav`) to reuse the installed C1 geometry and CUDA graphs without a `ReplaceGeometry`.
+2. **Exact-F32 D=64 FlashAttention (`llmp.flash_attn.f32_d64`)** (`src/kernels/ggml/attention_f32.{h,cc,cu}`, `capabilities.cc`, `lower.cc`, `recipe_entries.inc`):
+   - 2D-register-blocked online-softmax exact-FP32 forward kernel (`nq > 1`) + coalesced normal/transposed single-query decode kernels (`nq == 1`), zero workspace, 100% exact FP32 (no D-126 numerical change).
+3. **Generic `cancel_transpose` planner pattern** (`src/planner/pattern.cc`):
+   - Eliminates redundant `FromChannelRows` -> optional `Unary` -> `ChannelRows` `Transpose2dKernel` round-trips between consecutive spatial transformer components (bit-for-bit identical).
+4. **Fast log-mel & single-pass greedy argmax** (`src/chat/audio.cc`, `src/runtime/engine_speech.cc`).
+
+### Provenance (WH-KV-SPEED)
+
+| Item | Value |
+| --- | --- |
+| Published artifacts (`llmp import`) | Encoder `b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41`, Cross-KV `2545719c4382aa8b51cece74b96a647cb67d6f26822f9e32f4420554d16c599d`, Decoder `ba02eb1ad302141a18ef56830e82aec3e43497ca87dd02fe03613cf760ee0cd8`, Composition `795c93a173174e23196867538ccf8c89a721ed1b3d7695e56bccb92c3693f0f3` |
+| Host | `spark-b` (`spark-56f5`, NVIDIA GB10, Ubuntu 24.04.5, NVIDIA 580.178.04) |
+| Build job | `wh-kv-build19` (ticket 3653, `--shared`, `rc 0`, 2026-11-23) |
+| Matched exclusive `--gpu` speed gate | `wh-kv-speed3` (ticket 3654, `--gpu`, `rc 0`, 2026-11-23): Arm A warmed HF `transformers` (`hf_whisper_ref.py --warmup`) + Arm B native `llmp` (`whisper_gpu_test`, warmed C1) in one folded exclusive job |
+
+### Matched Exclusive `--gpu` Speed Gate (`wh-kv-speed3`, ticket 3654) & Quality Parity
+
+Every clip produced **character-for-character identical** text to HF `transformers` (**0.0000 WER vs HF ref across all 6 clips**), plus C2 batch parity, consecutive zero-state-leak check (`lights.wav` repeated after 41.5 s `garden+forecast.wav`), mixed-batch isolation, and `RequestMemory` accounting:
+
+| Clip | Audio | Prior native (`wh-gpu-test8`, func) | Native KV-cached (`wh-kv-speed3`, excl) | HF `transformers` (`wh-kv-speed3`, excl, warmed) | Speedup vs prior native | Ratio vs HF (`llmp / HF`) | WER vs HF ref |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lights.wav` (`lang=en`) | 3.80 s | `0.578 s` | `0.265 s` | `0.116 s` | `2.18x` | `2.28x` | `0.0000` |
+| `lights.wav` (`lang=auto`) | 3.80 s | `0.590 s` | `0.258 s` | — | `2.29x` | — | `0.0000` |
+| `library.wav` | 9.18 s | `0.755 s` | `0.334 s` | `0.158 s` | `2.26x` | `2.11x` | `0.0000` |
+| `library.48k.wav` | 9.18 s (48 kHz) | `0.901 s` | `0.397 s` | `0.439 s` | `2.27x` | **`0.90x` (faster)** | `0.0000` |
+| `forecast.wav` | 14.68 s | `0.817 s` | `0.404 s` | `0.211 s` | `2.02x` | `1.91x` | `0.0000` |
+| `garden.wav` | 26.32 s | `1.438 s` | `0.631 s` | `0.379 s` | `2.28x` | `1.66x` | `0.0000` |
+| `garden+forecast.wav` | 41.50 s (2 win) | `2.575 s` | `1.048 s` | `0.599 s` | `2.46x` | `1.75x` | `0.0000` |
+| Cold-start C2 (`lights`+`library`) | 2 reqs | `1.767 s` | `1.304 s` | — | `1.36x` | — | `0.0000` |
+
+### Remaining Gap vs HF `transformers` (Exact-F32 vs F16 Compute)
+
+Native `llmp` is **2.0x–2.5x faster** than the pre-KV baseline and beats HF `transformers` on `library.48k.wav` (`0.397 s` vs `0.439 s`), but remains **1.66x–2.28x slower** than HF `transformers` on the 16 kHz clips (`step0 ≈ 190 ms` vs HF `~83 ms`, `dec_avg ≈ 3.83 ms/tok` vs HF `~2.5 ms/tok`; per-stage breakdown measured in functional profiling job `wh-kv-prof6`, ticket `3650`, `rc 0`):
+
+1. **Encoder (`~190 ms` vs HF `~83 ms`)**: Per D-126 / VEncFA (`NoTowerRecordIsAccepted`), `SpatialGraph` runs encoder attention and activations in exact FP32 (32 layers x 1500 frames on FP32 ALUs + 4-byte F32 elementwise/transpose traffic), whereas HF `transformers` runs the entire encoder in `torch.float16` (200 TFLOPS F16 Tensor Core SDPA + 2-byte F16 activations). Closing this gap requires an accepted F16/VEncFA-2 encoder flash path and/or F16 spatial activations under D-126.
+2. **Decoder (`~3.83 ms/tok` vs HF `~2.5 ms/tok`)**: `cross_kv` (61.4 MB) and `self_kv` (18.3 MB) are stored and attended in exact F32 (2x bandwidth vs HF's F16 KV cache), and `SpatialGraph` decoder activations remain F32. Closing this gap requires F16 KV cache storage/attention for `attention.cross` / `cache.kv_update`.

@@ -14,10 +14,18 @@ namespace llmp::spec::mappings {
 // LayerNorm -> F32 [max_source_positions, 1, d_model, 1].
 const Mapping& WhisperEncoderMapping();
 
-// Whisper autoregressive decoder stage (`--component decoder`): I32 token IDs
-// [1, T, 1, 1] (primary input), encoder hidden states F32 [max_source_positions,
-// 1, d_model, 1] (host port 0), and I32 select position [1, 1, 1, 1] (host port
-// 1) -> F32 [1, 1, vocab_size, 1] next-token logits via tied embed_tokens.
+// Whisper cross-attention KV precomputation stage (`--component cross_kv`):
+// encoder hidden states F32 [max_source_positions, 1, d_model, 1] -> packed
+// per-layer cross-attention K/V F32 [max_source_positions, 1,
+// 2 * d_model * decoder_layers, 1], computed once per audio window.
+const Mapping& WhisperCrossKvMapping();
+
+// Whisper KV-cached autoregressive decoder stage (`--component decoder`):
+// I32 token IDs [1, T, 1, 1] (primary input), host port 0 = I32 [T, L, 1, 1]
+// per-layer write positions, host port 1 = F32 [max_target_positions, T, 1, 1]
+// causal self-attention mask, host port 2 = precomputed cross-KV, host port 3
+// = persistent self-KV cache -> exports (logits [T, 1, vocab_size, 1],
+// updated self-KV cache).
 const Mapping& WhisperDecoderMapping();
 
 }  // namespace llmp::spec::mappings

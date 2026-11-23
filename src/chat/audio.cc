@@ -323,52 +323,90 @@ std::expected<std::vector<float>, std::string> WhisperLogMel(std::span<const flo
     if (n_fft % d == 0) m_fac = d;
   }
   const std::size_t n_fac = n_fft / m_fac;
-  std::vector<std::complex<double>> tw_n(n_fac * n_fac);
-  for (std::size_t k = 0; k < n_fac; ++k)
-    for (std::size_t n = 0; n < n_fac; ++n)
-      tw_n[(k * n_fac) + n] = std::polar(
-          1.0, -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fac));
-  std::vector<std::complex<double>> tw_m(m_fac * m_fac);
-  for (std::size_t k = 0; k < m_fac; ++k)
-    for (std::size_t n = 0; n < m_fac; ++n)
-      tw_m[(k * m_fac) + n] = std::polar(
-          1.0, -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(m_fac));
-  std::vector<std::complex<double>> tw_mn(m_fac * n_fac);
-  for (std::size_t k = 0; k < n_fac; ++k)
-    for (std::size_t m = 0; m < m_fac; ++m)
-      tw_mn[(k * m_fac) + m] = std::polar(
-          1.0, -2.0 * std::numbers::pi * static_cast<double>(k * m) / static_cast<double>(n_fft));
+  std::vector<float> tw_n_re(n_fac * n_fac), tw_n_im(n_fac * n_fac);
+  for (std::size_t k = 0; k < n_fac; ++k) {
+    for (std::size_t n = 0; n < n_fac; ++n) {
+      const double a =
+          -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(n_fac);
+      tw_n_re[(k * n_fac) + n] = static_cast<float>(std::cos(a));
+      tw_n_im[(k * n_fac) + n] = static_cast<float>(std::sin(a));
+    }
+  }
+  std::vector<float> tw_m_re(m_fac * m_fac), tw_m_im(m_fac * m_fac);
+  for (std::size_t k = 0; k < m_fac; ++k) {
+    for (std::size_t n = 0; n < m_fac; ++n) {
+      const double a =
+          -2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(m_fac);
+      tw_m_re[(k * m_fac) + n] = static_cast<float>(std::cos(a));
+      tw_m_im[(k * m_fac) + n] = static_cast<float>(std::sin(a));
+    }
+  }
+  std::vector<float> tw_mn_re(m_fac * n_fac), tw_mn_im(m_fac * n_fac);
+  for (std::size_t k = 0; k < n_fac; ++k) {
+    for (std::size_t m = 0; m < m_fac; ++m) {
+      const double a =
+          -2.0 * std::numbers::pi * static_cast<double>(k * m) / static_cast<double>(n_fft);
+      tw_mn_re[(k * m_fac) + m] = static_cast<float>(std::cos(a));
+      tw_mn_im[(k * m_fac) + m] = static_cast<float>(std::sin(a));
+    }
+  }
+  std::vector<float> win_f(spec.frame);
+  for (std::uint32_t i = 0; i < spec.frame; ++i) win_f[i] = static_cast<float>(window[i]);
 
-  std::vector<double> x(n_fft, 0.0);
-  std::vector<std::complex<double>> stage1(n_fft);
+  std::vector<float> x(n_fft, 0.0F);
+  std::vector<float> s1_re(n_fft), s1_im(n_fft);
   std::vector<double> power(n_bins);
-  std::vector<float> out(out_size);
-  double max_val = -std::numeric_limits<double>::infinity();
+  const double floor_log10 = std::log10(spec.mel_floor);
+  std::vector<float> out(out_size, static_cast<float>(floor_log10));
+  double max_val = floor_log10;
+
+  // Frames starting at or past `nonzero_end` lie wholly in the zero-padded tail
+  // (after right-side reflect padding of `base`, which is zero past `copy_n`).
+  const std::size_t nonzero_end =
+      copy_n < n_samples ? (pad + copy_n) : padded_size;
 
   for (std::uint64_t t = 0; t < frames; ++t) {
     const std::size_t start = static_cast<std::size_t>(t * spec.hop);
-    std::ranges::fill(x, 0.0);
-    for (std::uint32_t i = 0; i < spec.frame; ++i)
-      x[i] = static_cast<double>(padded[start + i]) * window[i];
+    if (start >= nonzero_end) continue;
+    std::ranges::fill(x, 0.0F);
+    for (std::uint32_t i = 0; i < spec.frame; ++i) x[i] = padded[start + i] * win_f[i];
 
-    // Stage 1: m_fac DFTs of length n_fac along stride m_fac.
-    for (std::size_t m = 0; m < m_fac; ++m) {
-      for (std::size_t k2 = 0; k2 < n_fac; ++k2) {
-        std::complex<double> sum{0.0, 0.0};
-        const auto* row = &tw_n[k2 * n_fac];
-        for (std::size_t n2 = 0; n2 < n_fac; ++n2) sum += x[(n2 * m_fac) + m] * row[n2];
-        stage1[(k2 * m_fac) + m] = sum * tw_mn[(k2 * m_fac) + m];
+    // Stage 1: m_fac real-input DFTs of length n_fac along stride m_fac.
+    for (std::size_t k2 = 0; k2 < n_fac; ++k2) {
+      const float* row_re = &tw_n_re[k2 * n_fac];
+      const float* row_im = &tw_n_im[k2 * n_fac];
+      const float* mn_re = &tw_mn_re[k2 * m_fac];
+      const float* mn_im = &tw_mn_im[k2 * m_fac];
+      float* dst_re = &s1_re[k2 * m_fac];
+      float* dst_im = &s1_im[k2 * m_fac];
+      for (std::size_t m = 0; m < m_fac; ++m) {
+        float sr = 0.0F;
+        float si = 0.0F;
+        for (std::size_t n2 = 0; n2 < n_fac; ++n2) {
+          const float xv = x[(n2 * m_fac) + m];
+          sr += xv * row_re[n2];
+          si += xv * row_im[n2];
+        }
+        dst_re[m] = (sr * mn_re[m]) - (si * mn_im[m]);
+        dst_im[m] = (sr * mn_im[m]) + (si * mn_re[m]);
       }
     }
     // Stage 2: combine along m_fac for frequency index k = k1 * n_fac + k2 < n_bins.
     for (std::size_t k = 0; k < n_bins; ++k) {
       const std::size_t k1 = k / n_fac;
       const std::size_t k2 = k % n_fac;
-      std::complex<double> sum{0.0, 0.0};
-      const auto* srow = &stage1[k2 * m_fac];
-      const auto* trow = &tw_m[k1 * m_fac];
-      for (std::size_t m = 0; m < m_fac; ++m) sum += srow[m] * trow[m];
-      power[k] = std::norm(sum);
+      const float* sr_row = &s1_re[k2 * m_fac];
+      const float* si_row = &s1_im[k2 * m_fac];
+      const float* tr_row = &tw_m_re[k1 * m_fac];
+      const float* ti_row = &tw_m_im[k1 * m_fac];
+      float re = 0.0F;
+      float im = 0.0F;
+      for (std::size_t m = 0; m < m_fac; ++m) {
+        re += (sr_row[m] * tr_row[m]) - (si_row[m] * ti_row[m]);
+        im += (sr_row[m] * ti_row[m]) + (si_row[m] * tr_row[m]);
+      }
+      power[k] = (static_cast<double>(re) * static_cast<double>(re)) +
+                 (static_cast<double>(im) * static_cast<double>(im));
     }
 
     for (std::uint32_t m = 0; m < spec.bins; ++m) {

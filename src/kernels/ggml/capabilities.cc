@@ -1382,6 +1382,30 @@ constexpr std::array<Rule, 5> kF32Attention = {
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 
+bool AcceptsAttentionF32D64(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  const auto* value = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  if (!Built(q) || q.k != 64 || q.n != 64 || !p || !query || !key || !value || Has(q, 4) ||
+      p->max_bias != 0 || p->softcap != 0 || p->sparse_any || p->n_kv_max != 0 ||
+      !std::isfinite(p->scale) || p->scale <= 0.0F)
+    return false;
+  return query->ne[0] == 64 && key->ne[0] == 64 && value->ne[0] == 64 &&
+         value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && query->ne[2] > 0 &&
+         key->ne[2] > 0 && query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 &&
+         key->ne[3] == 1 && value->ne[3] == 1 &&
+         (!mask || (mask->encoding == Encoding::kF32 && mask->layout == Layout::kDense &&
+                    mask->ne[0] == key->ne[1] && mask->ne[1] == query->ne[1] && mask->ne[2] == 1 &&
+                    mask->ne[3] == 1));
+}
+constexpr std::array<Rule, 4> kF32D64Attention = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+
 // The F16 flash-attention family (graph_plan.cc): D 256 (the GQA-2 pair,
 // vector or tensor-core, by device) or 512, K's head size V's.
 bool AcceptsAttention(const ex::CapabilityQuery& q) {
@@ -5729,6 +5753,9 @@ const std::array kEntries = {
     Entry{kAttentionF32, F32MaskedAttention(),
           "; opt-in packed D128 MHA: transient F16 Q/K/V MMA operands and additive mask, "
           "F32 accumulation/output; finite F16 operand range must be qualified"},
+    Entry{kAttentionF32D64,
+          Cap(P(Op::kAttention), kF32D64Attention, &AcceptsAttentionF32D64, false, kAttentionGroup),
+          "; exact F32 online-softmax flash attention at D64, optional F32 mask, MHA/GQA"},
     Entry{"ggml.state_bank_attention",
           Cap(F(FusedKind::kStateBankAttention), kStateBankAttention, &AcceptsStateBankAttention,
               false, kAttentionGroup, 0, {}, 0, {}, true),

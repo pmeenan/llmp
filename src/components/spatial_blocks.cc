@@ -599,32 +599,69 @@ constexpr std::array kCrossAttentionParams{
               .least = 0.0,
               .most = 1.0e6,
               .fallback = 0.0},
+    ParamSpec{.name = "kv_head_major",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
+    ParamSpec{.name = "layers",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 1024,
+              .fallback = 1},
+    ParamSpec{.name = "layer",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1023,
+              .fallback = 0},
 };
-std::expected<SpatialShape, std::string> CrossAttentionShape(const Instance& in, SpatialShape q,
-                                                             std::optional<SpatialShape> kv_opt) {
+std::expected<SpatialShape, std::string> CrossAttentionThree(
+    const Instance& in, SpatialShape q, std::optional<SpatialShape> kv_opt,
+    std::optional<SpatialShape> mask_opt) {
   if (!Count(q) || !kv_opt || !Count(*kv_opt) || q.images != 1 || kv_opt->images != 1)
     return std::unexpected("cross attention requires Q and KV spatial operands");
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   const auto kv = KvHeads(in);
-  if (heads % kv != 0 || q.channels % heads != 0)
-    return std::unexpected("cross attention channels are not divisible by heads");
+  const auto layers = static_cast<std::uint64_t>(in.params.Int("layers"));
+  const auto layer = static_cast<std::uint64_t>(in.params.Int("layer"));
+  if (heads % kv != 0 || q.channels % heads != 0 || layer >= layers)
+    return std::unexpected("cross attention channels or layer index are invalid");
   const auto dim = q.channels / heads;
-  if (kv_opt->channels != 2 * kv * dim)
-    return std::unexpected("cross attention KV channels must be 2 * kv_heads * head_dim");
+  const bool head_major = in.params.Flag("kv_head_major");
+  std::uint64_t nk = 0;
+  if (head_major) {
+    if (kv_opt->width != dim || kv_opt->channels != 2 * kv || kv_opt->height == 0 ||
+        kv_opt->height % layers != 0)
+      return std::unexpected("head-major cross attention KV shape must be [dim, layers*nk, 2*kv]");
+    nk = kv_opt->height / layers;
+  } else {
+    if (kv_opt->channels != layers * 2 * kv * dim)
+      return std::unexpected("cross attention KV channels must be layers * 2 * kv_heads * head_dim");
+    nk = kv_opt->width * kv_opt->height;
+  }
   const auto nq = q.width * q.height;
-  const auto nk = kv_opt->width * kv_opt->height;
+  if (mask_opt && (mask_opt->width != nk || mask_opt->height != nq || mask_opt->channels != 1 ||
+                   mask_opt->images != 1))
+    return std::unexpected("cross attention mask shape must be [nk, nq, 1, 1]");
   if (!SpatialElements({nk, nq, heads, 1}))
     return std::unexpected("cross attention score matrix exceeds spatial bounds");
   return q;
 }
+std::expected<SpatialShape, std::string> CrossAttentionShape(const Instance& in, SpatialShape q,
+                                                             std::optional<SpatialShape> kv_opt) {
+  return CrossAttentionThree(in, q, kv_opt, std::nullopt);
+}
 std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) {
-  auto shape = CrossAttentionShape(f.instance, f.shape,
-                                   f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!shape || !f.weights.empty() || !f.auxiliary || f.carry)
+  auto shape = CrossAttentionThree(f.instance, f.shape,
+                                   f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt,
+                                   f.carry ? std::optional(f.carry->shape) : std::nullopt);
+  if (!shape || !f.weights.empty() || !f.auxiliary)
     return std::unexpected("cross attention operands differ");
   auto& b = f.builder;
   const auto nq = shape->width * shape->height;
-  const auto nk = f.auxiliary->shape.width * f.auxiliary->shape.height;
   const auto channels = shape->channels;
   const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
   const auto dim = channels / heads;
@@ -635,35 +672,72 @@ std::expected<SpatialValue, std::string> CrossAttentionEmit(SpatialFragment& f) 
   const std::array<std::uint64_t, 4> q_strides{4, nq * 4, nq * dim * 4, nq * channels * 4};
   const auto q = b.Cont(b.Transpose(b.View(q_src, ir::ShapeOf({nq, dim, heads}), q_strides, 0)));
 
-  const auto kv_src = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({nk, 2 * kv_channels}));
-  const std::array<std::uint64_t, 4> kv_strides{4, nk * 4, nk * dim * 4, nk * 2 * kv_channels * 4};
-  const auto kv_plane = ir::ShapeOf({nk, dim, kv});
-  const auto k = b.Cont(b.Transpose(b.View(kv_src, kv_plane, kv_strides, 0)));
-  const auto v = b.Transpose(b.View(kv_src, kv_plane, kv_strides, nk * kv_channels * 4));
+  ir::TensorId k{};
+  ir::TensorId v{};
+  const auto layers = static_cast<std::uint64_t>(f.instance.params.Int("layers"));
+  const auto layer = static_cast<std::uint64_t>(f.instance.params.Int("layer"));
+  if (f.instance.params.Flag("kv_head_major")) {
+    const auto total_nk = f.auxiliary->shape.height;
+    const auto nk = total_nk / layers;
+    const auto kv_src = b.Cont(f.auxiliary->tensor);
+    const std::array<std::uint64_t, 4> kv_strides{4, dim * 4, dim * total_nk * 4,
+                                                  dim * total_nk * 2 * kv * 4};
+    const auto kv_plane = ir::ShapeOf({dim, nk, kv});
+    k = b.View(kv_src, kv_plane, kv_strides, layer * nk * dim * 4);
+    v = b.View(kv_src, kv_plane, kv_strides, ((kv * layers) + layer) * nk * dim * 4);
+  } else {
+    const auto nk = f.auxiliary->shape.width * f.auxiliary->shape.height;
+    const auto kv_src =
+        b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({nk, layers * 2 * kv_channels}));
+    const std::array<std::uint64_t, 4> kv_strides{4, nk * 4, nk * dim * 4,
+                                                  nk * layers * 2 * kv_channels * 4};
+    const auto kv_plane = ir::ShapeOf({nk, dim, kv});
+    const std::uint64_t layer_off = layer * nk * 2 * kv_channels * 4;
+    k = b.Transpose(b.View(kv_src, kv_plane, kv_strides, layer_off));
+    v = b.Transpose(b.View(kv_src, kv_plane, kv_strides, layer_off + (nk * kv_channels * 4)));
+  }
 
+  const ir::TensorId mask = f.carry ? f.carry->tensor : ir::TensorId{};
   const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
-  const auto result = b.Attention(q, k, v, ir::TensorId{}, {}, params);
+  const auto result = b.Attention(q, k, v, mask, {}, params);
   const auto channels_rows = b.Reshape(result, ir::ShapeOf({channels, nq}));
   return SpatialValue{
       b.Cont(b.Transpose(channels_rows), ir::ShapeOf({shape->width, shape->height, channels, 1})),
       *shape};
 }
 std::expected<void, std::string> CrossAttentionReference(SpatialRefIO& io) {
-  auto shape = CrossAttentionShape(io.instance, io.shape, io.auxiliary_shape);
+  auto shape = CrossAttentionThree(io.instance, io.shape, io.auxiliary_shape, io.carry_shape);
   const auto in_elems = Count(io.shape);
   const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::nullopt;
-  if (!shape || !in_elems || !aux_elems || io.input.size() != *in_elems ||
-      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
-      !io.carry.empty())
+  const auto carry_elems =
+      io.carry_shape ? Count(*io.carry_shape) : std::optional<std::uint64_t>{0};
+  if (!shape || !in_elems || !aux_elems || !carry_elems || io.input.size() != *in_elems ||
+      io.auxiliary.size() != *aux_elems || io.carry.size() != *carry_elems || !io.kernel.empty() ||
+      !io.bias.empty())
     return std::unexpected("cross attention reference operands differ");
   const auto nq = shape->width * shape->height;
-  const auto nk = io.auxiliary_shape->width * io.auxiliary_shape->height;
   const auto channels = shape->channels;
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
   const auto dim = channels / heads;
   const auto kv = KvHeads(io.instance);
   const auto kv_channels = kv * dim;
+  const bool head_major = io.instance.params.Flag("kv_head_major");
+  const auto layers = static_cast<std::uint64_t>(io.instance.params.Int("layers"));
+  const auto layer = static_cast<std::uint64_t>(io.instance.params.Int("layer"));
+  const auto total_nk = head_major ? io.auxiliary_shape->height
+                                   : (io.auxiliary_shape->width * io.auxiliary_shape->height);
+  const auto nk = head_major ? (total_nk / layers) : total_nk;
   const double scale = AttentionScale(io.instance, dim);
+  const auto kv_at = [&](bool is_v, std::uint64_t kv_head, std::uint64_t ki,
+                         std::uint64_t d) -> double {
+    if (head_major) {
+      const std::uint64_t c = (is_v ? kv : 0) + kv_head;
+      const std::uint64_t row = (layer * nk) + ki;
+      return io.auxiliary[d + (dim * (row + (total_nk * c)))];
+    }
+    return io.auxiliary[ki + (nk * ((layer * 2 * kv_channels) + (is_v ? kv_channels : 0) +
+                                    (kv_head * dim) + d))];
+  };
   std::vector<double> out(static_cast<std::size_t>(nq * channels));
   std::vector<double> row(static_cast<std::size_t>(nk));
   for (std::uint64_t head = 0; head < heads; ++head) {
@@ -672,9 +746,8 @@ std::expected<void, std::string> CrossAttentionReference(SpatialRefIO& io) {
       for (std::uint64_t ki = 0; ki < nk; ++ki) {
         double dot = 0.0;
         for (std::uint64_t d = 0; d < dim; ++d)
-          dot += io.input[qi + (nq * ((head * dim) + d))] *
-                 io.auxiliary[ki + (nk * ((kv_head * dim) + d))];
-        row[ki] = dot * scale;
+          dot += io.input[qi + (nq * ((head * dim) + d))] * kv_at(false, kv_head, ki, d);
+        row[ki] = (dot * scale) + (io.carry.empty() ? 0.0 : io.carry[ki + (nk * qi)]);
       }
       const double max_v = *std::ranges::max_element(row);
       double sum = 0.0;
@@ -684,8 +757,7 @@ std::expected<void, std::string> CrossAttentionReference(SpatialRefIO& io) {
       }
       for (std::uint64_t d = 0; d < dim; ++d) {
         double acc = 0.0;
-        for (std::uint64_t ki = 0; ki < nk; ++ki)
-          acc += (row[ki] / sum) * io.auxiliary[ki + (nk * (kv_channels + (kv_head * dim) + d))];
+        for (std::uint64_t ki = 0; ki < nk; ++ki) acc += (row[ki] / sum) * kv_at(true, kv_head, ki, d);
         out[qi + (nq * ((head * dim) + d))] = acc;
       }
     }
@@ -697,7 +769,10 @@ std::uint64_t CrossAttentionTemporaries(const Instance& in, SpatialShape q,
                                         std::optional<SpatialShape> kv_opt) {
   if (!kv_opt) return 0;
   const auto nq = q.width * q.height;
-  const auto nk = kv_opt->width * kv_opt->height;
+  const auto layers = static_cast<std::uint64_t>(in.params.Int("layers"));
+  const auto nk = in.params.Flag("kv_head_major")
+                      ? (layers != 0 ? kv_opt->height / layers : 0)
+                      : (kv_opt->width * kv_opt->height);
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   if (nk != 0 && nq > std::numeric_limits<std::uint64_t>::max() / nk / heads)
     return std::numeric_limits<std::uint64_t>::max();
@@ -707,8 +782,110 @@ const SpatialOps kCrossAttention{
     .infer_shape = CrossAttentionShape,
     .emit = CrossAttentionEmit,
     .reference = CrossAttentionReference,
-    .max_nodes = 24,
+    .max_nodes = 28,
     .temporary_values_aux = CrossAttentionTemporaries,
+    .optional_carry = true,
+    .infer_three = CrossAttentionThree,
+    .carry_encoding = format::Encoding::kF32,
+};
+
+// ------------------------------------------------------------ cache.kv_update
+
+constexpr std::array kKvUpdateParams{
+    ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 65536},
+    ParamSpec{.name = "layers",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 1024,
+              .fallback = 1},
+    ParamSpec{.name = "layer",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1023,
+              .fallback = 0},
+};
+std::expected<SpatialShape, std::string> KvUpdateThree(const Instance& in, SpatialShape cache,
+                                                       std::optional<SpatialShape> new_kv_opt,
+                                                       std::optional<SpatialShape> pos_opt) {
+  if (!Count(cache) || !new_kv_opt || !Count(*new_kv_opt) || !pos_opt || !Count(*pos_opt))
+    return std::unexpected("cache.kv_update requires cache, new_kv, and pos operands");
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  const auto layers = static_cast<std::uint64_t>(in.params.Int("layers"));
+  const auto layer = static_cast<std::uint64_t>(in.params.Int("layer"));
+  if (layer >= layers || cache.images != 1 || cache.channels != 2 * heads || cache.height == 0 ||
+      cache.height % layers != 0 || cache.width == 0)
+    return std::unexpected("cache.kv_update cache shape must be [dim, layers*max_pos, 2*heads, 1]");
+  const auto dim = cache.width;
+  const auto t_new = new_kv_opt->width * new_kv_opt->height;
+  if (new_kv_opt->images != 1 || new_kv_opt->channels != 2 * heads * dim || t_new == 0)
+    return std::unexpected("cache.kv_update new_kv shape must be [T_new, 1, 2*heads*dim, 1]");
+  if (pos_opt->width != t_new || pos_opt->height != layers || pos_opt->channels != 1 ||
+      pos_opt->images != 1)
+    return std::unexpected("cache.kv_update pos shape must be [T_new, layers, 1, 1]");
+  return cache;
+}
+std::expected<SpatialShape, std::string> KvUpdateShape(const Instance&, SpatialShape,
+                                                       std::optional<SpatialShape>) {
+  return std::unexpected("cache.kv_update requires pos carry operand");
+}
+std::expected<SpatialValue, std::string> KvUpdateEmit(SpatialFragment& f) {
+  auto shape = KvUpdateThree(f.instance, f.shape,
+                             f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt,
+                             f.carry ? std::optional(f.carry->shape) : std::nullopt);
+  if (!shape || !f.weights.empty() || !f.auxiliary || !f.carry)
+    return std::unexpected("cache.kv_update operands differ");
+  auto& b = f.builder;
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  const auto layer = static_cast<std::uint64_t>(f.instance.params.Int("layer"));
+  const auto dim = shape->width;
+  const auto t_new = f.auxiliary->shape.width * f.auxiliary->shape.height;
+
+  const auto kv_2d = b.Reshape(b.Cont(f.auxiliary->tensor), ir::ShapeOf({t_new, 2 * heads * dim}));
+  const std::array<std::uint64_t, 4> kv_strides{4, t_new * 4, t_new * dim * 4,
+                                                t_new * 2 * heads * dim * 4};
+  const auto kv_3d = b.View(kv_2d, ir::ShapeOf({t_new, dim, 2 * heads}), kv_strides, 0);
+  const auto kv_t = b.Cont(b.Transpose(kv_3d));  // [dim, t_new, 2 * heads, 1]
+
+  const auto pos_cont = b.Cont(f.carry->tensor);
+  const auto idx = b.Cont(b.View(pos_cont, ir::ShapeOf({t_new}),
+                                 {4, t_new * 4, t_new * 4, t_new * 4}, layer * t_new * 4));
+  const auto updated = b.CacheStore(f.input, kv_t, idx);
+  return SpatialValue{updated, *shape};
+}
+std::expected<void, std::string> KvUpdateReference(SpatialRefIO& io) {
+  auto shape = KvUpdateThree(io.instance, io.shape, io.auxiliary_shape, io.carry_shape);
+  if (!shape || !io.weights.empty() || !io.kernel.empty() || !io.bias.empty())
+    return std::unexpected("cache.kv_update reference operands differ");
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
+  const auto layer = static_cast<std::uint64_t>(io.instance.params.Int("layer"));
+  const auto dim = shape->width;
+  const auto total_pos = shape->height;
+  const auto t_new = io.auxiliary_shape->width * io.auxiliary_shape->height;
+  io.output.assign(io.input.begin(), io.input.end());
+  for (std::uint64_t t = 0; t < t_new; ++t) {
+    const auto row = static_cast<std::int64_t>(io.carry[(layer * t_new) + t]);
+    if (row < 0 || std::cmp_greater_equal(row, total_pos))
+      return std::unexpected("cache.kv_update row index out of bounds");
+    const auto dst_row = static_cast<std::uint64_t>(row);
+    for (std::uint64_t c = 0; c < 2 * heads; ++c) {
+      for (std::uint64_t d = 0; d < dim; ++d) {
+        const double val = io.auxiliary[t + (t_new * ((c * dim) + d))];
+        io.output[d + (dim * (dst_row + (total_pos * c)))] = val;
+      }
+    }
+  }
+  return {};
+}
+const SpatialOps kKvUpdate{
+    .infer_shape = KvUpdateShape,
+    .emit = KvUpdateEmit,
+    .reference = KvUpdateReference,
+    .max_nodes = 12,
+    .needs_carry = true,
+    .infer_three = KvUpdateThree,
+    .carry_encoding = format::Encoding::kI32,
 };
 std::expected<SpatialShape, std::string> ProjectionSpatialShape(
     const Instance& instance, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
@@ -812,6 +989,13 @@ const ComponentDef& AttentionCross() {
                                 .numerical = kNumericalSites,
                                 .shapes = NoRoles,
                                 .spatial = &kCrossAttention};
+  return def;
+}
+const ComponentDef& CacheKvUpdate() {
+  static const ComponentDef def{.kind = "cache.kv_update",
+                                .params = kKvUpdateParams,
+                                .shapes = NoRoles,
+                                .spatial = &kKvUpdate};
   return def;
 }
 }  // namespace llmp::components::defs

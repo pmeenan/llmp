@@ -50,4 +50,40 @@ std::expected<AttentionF32Plan, KernelFailure> CheckAttentionF32(const ggml_tens
   plan.packing_bytes = 2 * plan.kv_bytes + plan.mask_bytes;
   return plan;
 }
+
+std::expected<void, KernelFailure> CheckAttentionF32D64(const ggml_tensor* node) {
+  using namespace detail;
+  if (!Bound(node) || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node->src[0]) ||
+      !Bound(node->src[1]) || !Bound(node->src[2]) || node->src[4])
+    return Rejected("F32 D64 attention requires Q/K/V and optional F32 mask, without sinks");
+  const auto* q = node->src[0];
+  const auto* k = node->src[1];
+  const auto* v = node->src[2];
+  const auto* mask = node->src[3];
+  if (mask && !Bound(mask)) return Rejected("F32 D64 attention mask is unbound");
+  for (const auto* t : {node, q, k, v, mask}) {
+    if (!t) continue;
+    if (!IsF32(t) || !AllSane({t}) || !AllCurrent({t}) || !Aligned(t, 4) || !ElementStrides(t) ||
+        Span(t) > kInt32Max)
+      return Rejected("F32 D64 attention requires current bounded whole-element F32 operands");
+    for (int i = 0; i < GGML_MAX_DIMS; ++i)
+      if (t->ne[i] > static_cast<std::int64_t>(kInt32Max) || t->nb[i] > kInt32Max)
+        return Rejected("F32 D64 attention exceeds integer stride domain");
+  }
+  if (!Packed(q) || !Packed(node) || !Aligned(q, 16) || !Aligned(node, 16) || q->ne[0] != 64 ||
+      k->ne[0] != 64 || v->ne[0] != 64 || v->ne[1] != k->ne[1] || v->ne[2] != k->ne[2] || q->ne[2] <= 0 || k->ne[2] <= 0 ||
+      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+      node->ne[0] != 64 || node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != 1)
+    return Rejected("F32 D64 attention requires D=64 Q/K/V with compatible GQA heads");
+  if (mask && (mask->ne[0] != k->ne[1] || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 ||
+               mask->ne[3] != 1))
+    return Rejected("F32 D64 attention mask shape must be [nk, nq, 1, 1]");
+  const float scale = ParamF32(node, 0);
+  if (!std::isfinite(scale) || scale <= 0.0F || ParamF32(node, 1) != 0 || ParamF32(node, 2) != 0 ||
+      node->op_params[4] != 0)
+    return Rejected("F32 D64 attention has no ALiBi, softcap or sparse bound");
+  for (const auto* t : {q, k, v, mask})
+    if (t && !Disjoint(node, t, false)) return Rejected("attention output overlaps an input");
+  return {};
+}
 }  // namespace llmp::kernels::ggml

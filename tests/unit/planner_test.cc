@@ -8328,6 +8328,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.SsmOwnersJoinClosedMamba2DecodeChains"},
       {"relu2", "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu",
        "PlannerPatternCoverageTest.Relu2FusesUnaryReluAndSelfMulAndRefusesObservedRelu"},
+      {"cancel_transpose",
+       "PlannerPatternCoverageTest.CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute",
+       "PlannerPatternCoverageTest.CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute"},
   };
   // M4: each registered rewrite's positive control also runs the mutation
   // harness (CheckMutationsRefuse, through CheckRegisteredRewrite or
@@ -8340,6 +8343,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
   constexpr Mutated mutated[] = {
       {"block_sparse_attention",
        "PlannerPatternTest.QsaSelectionChecksItsFixedWeightsMasksAndBias"},
+      {"cancel_transpose",
+       "PlannerPatternCoverageTest.CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute"},
       {"float_mul_mat_add",
        "PlannerPatternCoverageTest.FloatProductAddPreservesExplicitArithmeticAndShape"},
       {"float_mul_mat_glu",
@@ -8437,6 +8442,114 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
   }
   std::ranges::sort(mutation_covered);
   EXPECT_EQ(mutation_covered, registered);
+}
+
+TEST(PlannerPatternCoverageTest, CancelTransposeCancelsRoundTripAndRefusesMismatchedPermute) {
+  std::vector<ex::Implementation> impls = {
+      Fake("cont", {.op = ir::Primitive(Op::kCont)}),
+      Fake("permute", {.op = ir::Primitive(Op::kPermute)}),
+      Fake("reshape", {.op = ir::Primitive(Op::kReshape)}),
+      Fake("unary", {.op = ir::Primitive(Op::kUnary)}),
+      Fake("add", {.op = ir::Primitive(Op::kAdd)}),
+  };
+  auto reg = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value());
+
+  // Positive control: FromChannelRows -> Unary(GELU) -> ChannelRows cancels both transposes.
+  {
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16})), "y");
+    const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16, 1, 1})), "z");
+    const auto r0 = b.Reshape(y, ir::ShapeOf({64, 16, 1, 1}));
+    const auto c1 = b.Cont(b.Permute(r0, {2, 0, 1, 3}));
+    const auto u = b.Unary(c1, ir::UnaryFn::kGeluErf);
+    const auto c2 = b.Cont(b.Permute(u, {1, 2, 0, 3}));
+    const auto out = b.Add(c2, z);
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value());
+    auto plan = Plan(std::move(*graph), *reg, {}, {});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
+      return n.key == ir::Primitive(Op::kCont);
+    });
+    EXPECT_EQ(cont_count, 0);
+  }
+
+  // Refusal control: mismatched permute axes must not cancel.
+  {
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({16, 64, 1, 1})), "y");
+    const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 1, 16, 1})), "z");
+    const auto c1 = b.Cont(b.Permute(y, {1, 2, 0, 3}));
+    const auto c2 = b.Cont(b.Permute(c1, {1, 2, 0, 3}));
+    const auto out = b.Add(c2, z);
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value());
+    auto plan = Plan(std::move(*graph), *reg, {}, {});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
+      return n.key == ir::Primitive(Op::kCont);
+    });
+    EXPECT_EQ(cont_count, 2);
+  }
+
+  // Refusal control: multi-consumer Unary must not be duplicated by cancel_transpose.
+  {
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16})), "y");
+    const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16, 1, 1})), "z");
+    const auto r0 = b.Reshape(y, ir::ShapeOf({64, 16, 1, 1}));
+    const auto c1 = b.Cont(b.Permute(r0, {2, 0, 1, 3}));
+    const auto u = b.Unary(c1, ir::UnaryFn::kGeluErf);
+    const auto c2 = b.Cont(b.Permute(u, {1, 2, 0, 3}));
+    const auto out1 = b.Add(c2, z);
+    const auto out2 = b.Add(u, u);
+    b.Output(out1);
+    b.Output(out2);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value());
+    auto plan = Plan(std::move(*graph), *reg, {}, {});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
+      return n.key == ir::Primitive(Op::kCont);
+    });
+    EXPECT_EQ(cont_count, 2);
+  }
+
+  // Refusal control: intervening in-place kCacheStore on y's root must prevent cancellation.
+  {
+    std::vector<ex::Implementation> store_impls = {
+        Fake("cont", {.op = ir::Primitive(Op::kCont)}),
+        Fake("permute", {.op = ir::Primitive(Op::kPermute)}),
+        Fake("reshape", {.op = ir::Primitive(Op::kReshape)}),
+        Fake("add", {.op = ir::Primitive(Op::kAdd)}),
+        Fake("store", {.op = ir::Primitive(Op::kCacheStore)}),
+    };
+    auto store_reg = ex::Registry::Create(std::move(store_impls));
+    ASSERT_TRUE(store_reg.has_value());
+    ir::Builder b;
+    const auto y = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16})), "y");
+    const auto src = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 1})), "src");
+    const auto idx = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})), "idx");
+    const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 16, 1, 1})), "z");
+    const auto r0 = b.Reshape(y, ir::ShapeOf({64, 16, 1, 1}));
+    const auto c1 = b.Cont(b.Permute(r0, {2, 0, 1, 3}));
+    const auto mutated_y = b.CacheStore(y, src, idx);
+    const auto c2 = b.Cont(b.Permute(c1, {1, 2, 0, 3}));
+    const auto out1 = b.Add(c2, z);
+    b.Output(out1);
+    b.Output(mutated_y);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value());
+    auto plan = Plan(std::move(*graph), *store_reg, {}, {});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    const auto cont_count = std::ranges::count_if(plan->graph.nodes(), [](const ir::Node& n) {
+      return n.key == ir::Primitive(Op::kCont);
+    });
+    EXPECT_EQ(cont_count, 2);
+  }
 }
 
 TEST(PlannerPatternCoverageTest, MulMatIdGluAndAddFuseRoutedExpertsWithOptionalBiases) {

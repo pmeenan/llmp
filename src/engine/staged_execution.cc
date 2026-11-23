@@ -85,9 +85,8 @@ struct StagedExecution::State {
       return static_cast<std::size_t>(h);
     }
   };
-  // Two runs a plan: a cold run's, and a warm run's (a run right after a
-  // run of the same plan, skipping its prologue and invariant inputs).
-  using Plans = en::BasicPlanCache<Key, en::StepPlanned, 2, en::StepPlanRuns, KeyHash>;
+  // Three runs a plan: cold (0), warm-RunThrough (1), and RunLoop step (2).
+  using Plans = en::BasicPlanCache<Key, en::StepPlanned, 3, en::StepPlanRuns, KeyHash>;
   struct Model {
     StagedExecutionParts parts;
     en::RunnerMemory memory;
@@ -290,7 +289,9 @@ struct StagedExecution::State {
     if (parts.stages[stage].observe_all) {
       en::Copies copies;
       std::uint64_t at = 0;
-      for (const auto& out : program.outputs()) {
+      for (std::size_t i = 0; i < program.outputs().size(); ++i) {
+        if (parts.stages[stage].outputs[i].has_value()) continue;
+        const auto& out = program.outputs()[i];
         copies.push_back({en::support::Address(output) + at, out.device_address, out.bytes});
         at += Round(out.bytes, 256);
       }
@@ -303,10 +304,14 @@ struct StagedExecution::State {
   static std::uint64_t ObservedBytes(const StagedProgram& stage, const kn::StepProgram& program) {
     if (!stage.observe_all) return program.outputs()[stage.observation].bytes;
     std::uint64_t at = 0;
-    for (const auto& out : program.outputs()) at += Round(out.bytes, 256);
+    for (std::size_t i = 0; i < program.outputs().size(); ++i) {
+      if (stage.outputs[i].has_value()) continue;
+      at += Round(program.outputs()[i].bytes, 256);
+    }
     return at;
   }
-  std::expected<std::uint64_t, std::string> Request(const StagedRequest& request) const {
+  std::expected<std::uint64_t, std::string> Request(const StagedRequest& request,
+                                                    bool sizing = false) const {
     // The first output precedes the last, unless the request runs whole
     // (Run: a composite pipeline's typed stages).
     if (!request.keep || request.layout == base::Sha256Digest{} ||
@@ -321,6 +326,8 @@ struct StagedExecution::State {
         return Error("image initial port encoding or length differs");
       if (port.external && !port.initial.empty())
         return Error("an external port has host initial bytes");
+      if (port.persistent && (port.external || port.view_of.has_value()))
+        return Error("a persistent port cannot be external or a view");
       if (port.view_of) {
         const auto viewed = *port.view_of;
         const auto whole = viewed < request.ports.size()
@@ -339,8 +346,8 @@ struct StagedExecution::State {
             return Error("image port views of one port overlap");
         }
       }
-      initialized.push_back(!port.initial.empty() || port.external);
-      if (!port.initial.empty() &&
+      initialized.push_back(!port.initial.empty() || port.external || port.persistent);
+      if ((!port.initial.empty() || (sizing && port.persistent)) &&
           (*bytes > UINT64_MAX - 255 ||
            __builtin_add_overflow(initial_bytes, Round(*bytes, 256), &initial_bytes)))
         return Error("image initial port staging overflows");
@@ -553,7 +560,7 @@ Status StagedExecution::PrepareState(State& s, bool* over_budget) {
   s.stage_digests.clear();
   s.stage_digests.reserve(s.parts.stages.size());
   for (const auto& stage : s.parts.stages) s.stage_digests.push_back(stage.graph->graph().Digest());
-  auto initial_bytes = s.Request(s.parts.request);
+  auto initial_bytes = s.Request(s.parts.request, true);
   if (!initial_bytes) return Error(initial_bytes.error());
   for (const auto& port : s.parts.request.ports) {
     const auto bytes = Bytes(port.format);
@@ -831,43 +838,15 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
       s.flight.Retain(hold);
       return admitted;
     }
-    en::Copies folded_initial;
+    en::Copies pending_initial;
     if (s.next == 0) {
-      en::Copies initial;
       std::uint64_t at = 0;
       for (std::size_t i = 0; i < s.parts.request.ports.size(); ++i) {
         const auto& bytes = s.parts.request.ports[i].initial;
         if (bytes.empty()) continue;
         std::memcpy(s.input + at, bytes.data(), bytes.size());
-        initial.push_back({s.ports[i]->base, bytes.size(), at});
+        pending_initial.push_back({s.ports[i]->base, bytes.size(), at});
         at += Round(bytes.size(), 256);
-      }
-      // When the first stage reads only device ports (no host inputs staged
-      // into s.input), fold the initial-port uploads into the stage's own job
-      // so they share one scheduler round-trip and stream fence.
-      const bool all_port_inputs =
-          std::ranges::all_of(stage.inputs, [](const auto& p) { return p.has_value(); });
-      if (!initial.empty() && all_port_inputs) {
-        folded_initial = std::move(initial);
-      } else if (!initial.empty()) {
-        s.flight.Retain(hold);
-        const auto uploaded = node_.Job(
-            *closure,
-            [hold,
-             initial = std::move(initial)](providers::NativeStream native) -> scheduler::JobResult {
-              for (const auto& copy : initial)
-                if (!providers::CopyAsync(native, Pointer(copy[0]), hold->input + copy[2], copy[1],
-                                          providers::CopyKind::kHostToDevice)
-                         .ok())
-                  return scheduler::JobResult::kUnknown;
-              return scheduler::JobResult::kQueued;
-            },
-            "image initial ports", stream());
-        if (!uploaded) {
-          s.unproven.Mark();
-          return uploaded;
-        }
-        s.flight.ReleaseRetired();
       }
     }
     auto planned = s.Plan(invocation.stage, plan_report_sink_);
@@ -890,6 +869,32 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     }
     const bool warm = program.warm() && last_run != 0 && last_run == entry->serial;
     const std::size_t variant = warm ? 1 : 0;
+    // When this stage also stages host-filled inputs into s.input, upload
+    // port.initial in its own job first so s.input is not aliased; otherwise
+    // fold the H2D copies into the stage job below (saving a stream sync).
+    const bool has_host_fill =
+        std::ranges::any_of(stage.inputs, [](const auto& p) { return !p.has_value(); });
+    if (checked && !pending_initial.empty() && has_host_fill) {
+      s.flight.Retain(hold);
+      const auto uploaded = node_.Job(
+          *closure,
+          [hold,
+           initial = std::move(pending_initial)](providers::NativeStream native) -> scheduler::JobResult {
+            for (const auto& copy : initial)
+              if (!providers::CopyAsync(native, Pointer(copy[0]), hold->input + copy[2], copy[1],
+                                        providers::CopyKind::kHostToDevice)
+                       .ok())
+                return scheduler::JobResult::kUnknown;
+            return scheduler::JobResult::kQueued;
+          },
+          "image initial ports", stream());
+      pending_initial.clear();
+      if (!uploaded) {
+        s.unproven.Mark();
+        return uploaded;
+      }
+      s.flight.ReleaseRetired();
+    }
     en::Copies inputs;
     if (checked) {
       auto staged = s.Inputs(invocation.stage, program, warm,
@@ -920,7 +925,7 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
                          s.plans.ChargeGraph(*entry, variant);
     s.flight.Retain(hold);
     auto queued = std::make_shared<en::StepQueued>();
-    auto job = [hold, entry, invocation, folded_initial = std::move(folded_initial),
+    auto job = [hold, entry, invocation, folded_initial = std::move(pending_initial),
                 inputs = std::move(inputs), outputs = std::move(outputs), capture, queued, warm,
                 variant](providers::NativeStream native) -> scheduler::JobResult {
       auto& live = *hold;
@@ -1102,6 +1107,7 @@ Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_
     if (request.ports[i].format != current.ports[i].format ||
         request.ports[i].owner != current.ports[i].owner ||
         request.ports[i].external != current.ports[i].external ||
+        request.ports[i].persistent != current.ports[i].persistent ||
         request.ports[i].view_of != current.ports[i].view_of ||
         request.ports[i].view_offset != current.ports[i].view_offset)
       return Error("image request changed a retained typed port");
@@ -1271,6 +1277,363 @@ Status StagedExecution::Run(std::string& sha, const std::function<bool()>& shoul
   return result;
 }
 
+Status StagedExecution::RunLoop(
+    std::size_t loop_stage,
+    const std::function<bool(std::span<const std::byte> observed,
+                             std::vector<LoopPortUpdate>& next_ports)>& on_step,
+    const std::function<bool()>& should_continue) {
+  if (state_ && state_->generation_complete && !state_->unproven.active() &&
+      !state_->flight.held() && !state_->released) {
+    state_->next = 0;
+    state_->generation_complete = false;
+  }
+  if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
+      state_->next != 0 || loop_stage >= state_->parts.stages.size() || !on_step ||
+      state_->parts.request.sequence.empty() ||
+      state_->parts.request.sequence.back().stage != loop_stage || node_.InRequest(stream()))
+    return Error("staged loop order or stage is invalid");
+  // Phase 2 stages only port-bound inputs; refuse host-filled loop stages upfront.
+  if (std::ranges::any_of(state_->parts.stages[loop_stage].inputs,
+                          [](const auto& p) { return !p.has_value(); }))
+    return Error("staged loop stage cannot have host-filled inputs");
+
+  auto hold = state_;
+  auto& s = *hold;
+  if (s.activation_bytes > node_.activations().bytes || s.pool_bytes > node_.pool().bytes)
+    return Error("image execution exceeds the backed workspace prefix");
+
+  bool began = false;
+  bool settled = false;
+  const auto settle = [&]() -> Status {
+    settled = true;
+    if (began) return node_.EndRequest(stream());
+    return {};
+  };
+  struct Settle {
+    explicit Settle(std::function<void()> run_in) : run(std::move(run_in)) {}
+    Settle(const Settle&) = delete;
+    Settle& operator=(const Settle&) = delete;
+    Settle(Settle&&) = delete;
+    Settle& operator=(Settle&&) = delete;
+    const std::function<void()> run;
+    ~Settle() { run(); }
+  } settle_on_exit{[&] {
+    if (s.unproven.active()) return;
+    if (!settled && node_.InRequest(stream()) && !settle()) {
+      s.unproven.Mark();
+      return;
+    }
+    if (!s.generation_complete) s.next = 0;
+  }};
+
+  const std::size_t end = s.parts.request.sequence.size();
+  catalog::Closure loop_closure;
+  State::Plans::Entry* loop_entry = nullptr;
+  std::uint64_t loop_observed_bytes = 0;
+
+  // Phase 1: run the initial sequence (e.g. {encoder, cross_kv, decoder step 0})
+  // while keeping the lease held on exit from the last stage (`loop_stage`).
+  for (; s.next < end; ++s.next) {
+    if (should_continue && !should_continue()) return Error("cancelled");
+    const en::PlanStep protect;
+    const auto invocation = s.parts.request.sequence[s.next];
+    const auto& stage = s.parts.stages[invocation.stage];
+    auto ready = s.model->parts.backend->owner->Ready();
+    if (!ready || *ready != s.declaration) return Error("image backend identity changed");
+    auto ids = s.memory.extents();
+    const auto model_extents = s.model->memory.extents();
+    ids.insert(ids.end(), model_extents.begin(), model_extents.end());
+    AddWorkspacePrefix(ids, s.activation_bytes, node_.activations());
+    AddWorkspacePrefix(ids, s.pool_bytes, node_.pool());
+    const auto& selected = s.stage_weights[invocation.stage];
+    ids.insert(ids.end(), selected.begin(), selected.end());
+    Unique(ids);
+    auto closure = node_.catalog().ClosureOfExtents(ids);
+    if (!closure) return Error("image current stage closure is absent");
+    const bool opened = !node_.InRequest(stream());
+    bool over_budget = false;
+    capacity_refused_ = false;
+    auto admitted = opened ? node_.BeginRequest(stream(), *closure, "image stage", &over_budget)
+                           : node_.RefreshRequest(stream(), *closure);
+    began = began || (opened && admitted);
+    if (!admitted && opened && over_budget && !node_.InRequest(stream())) capacity_refused_ = true;
+    if (!admitted) {
+      if (opened && !node_.InRequest(stream())) return admitted;
+      s.unproven.Mark();
+      s.flight.Retain(hold);
+      return admitted;
+    }
+    en::Copies pending_initial;
+    if (s.next == 0) {
+      std::uint64_t at = 0;
+      for (std::size_t i = 0; i < s.parts.request.ports.size(); ++i) {
+        const auto& bytes = s.parts.request.ports[i].initial;
+        if (bytes.empty()) continue;
+        std::memcpy(s.input + at, bytes.data(), bytes.size());
+        pending_initial.push_back({s.ports[i]->base, bytes.size(), at});
+        at += Round(bytes.size(), 256);
+      }
+    }
+    auto planned = s.Plan(invocation.stage, plan_report_sink_);
+    if (!planned) {
+      if (!settle()) {
+        s.unproven.Mark();
+        s.flight.Retain(hold);
+      }
+      return Error(planned.error());
+    }
+    auto* entry = *planned;
+    auto& program = *entry->planned->program;
+    if (entry->planned->positioned) {
+      if (auto positioned = program.Position({}); !positioned) {
+        if (!settle()) {
+          s.unproven.Mark();
+          s.flight.Retain(hold);
+        }
+        return Error(positioned.error().detail);
+      }
+    }
+    const bool has_host_fill =
+        std::ranges::any_of(stage.inputs, [](const auto& p) { return !p.has_value(); });
+    if (!pending_initial.empty() && has_host_fill) {
+      s.flight.Retain(hold);
+      const auto uploaded = node_.Job(
+          *closure,
+          [hold, initial = std::move(pending_initial)](
+              providers::NativeStream native) -> scheduler::JobResult {
+            for (const auto& copy : initial)
+              if (!providers::CopyAsync(native, Pointer(copy[0]), hold->input + copy[2], copy[1],
+                                        providers::CopyKind::kHostToDevice)
+                       .ok())
+                return scheduler::JobResult::kUnknown;
+            return scheduler::JobResult::kQueued;
+          },
+          "image initial ports", stream());
+      pending_initial.clear();
+      if (!uploaded) {
+        s.unproven.Mark();
+        return uploaded;
+      }
+      s.flight.ReleaseRetired();
+    }
+    auto staged = s.Inputs(invocation.stage, program, false,
+                           [&](std::size_t slot, std::span<std::byte> out) -> Status {
+                             if (!s.parts.request.fill)
+                               return Error("image host input has no paid source");
+                             return s.parts.request.fill(invocation, slot, out);
+                           });
+    if (!staged) {
+      if (!settle()) {
+        s.unproven.Mark();
+        s.flight.Retain(hold);
+      }
+      return Error(staged.error());
+    }
+    const bool is_last_initial = (s.next + 1 == end);
+    en::Copies outputs = s.Observed(invocation.stage, program);
+    const bool capture =
+        entry->runs[0].CaptureDue(s.model->parts.graphs) && s.plans.ChargeGraph(*entry, 0);
+    s.flight.Retain(hold);
+    auto queued = std::make_shared<en::StepQueued>();
+    auto job = [hold, entry, invocation, initial = std::move(pending_initial),
+                inputs = std::move(*staged), outputs = std::move(outputs), capture,
+                queued](providers::NativeStream native) -> scheduler::JobResult {
+      auto& live = *hold;
+      for (const auto& copy : initial) {
+        if (!providers::CopyAsync(native, Pointer(copy[0]), live.input + copy[2], copy[1],
+                                  providers::CopyKind::kHostToDevice)
+                 .ok())
+          return scheduler::JobResult::kUnknown;
+      }
+      const auto& descriptor = live.parts.stages[invocation.stage];
+      const auto& actual = *entry->planned->program;
+      const auto between = [&](providers::NativeStream stream) {
+        return live.PortsIn(invocation.stage, actual, stream, false);
+      };
+      *queued = live.programs.runs().Queue(entry->runs[0], inputs, between, actual, outputs,
+                                           capture, live.stats, native, false);
+      if (!queued->result) return scheduler::JobResult::kUnknown;
+      // Hand off all bound outputs to device ports (persistent ports are
+      // copied back in by PortsIn on the next step because the planner's
+      // liveness allocator may reuse an input slot's workspace after its last
+      // reader).
+      for (std::size_t i = 0; i < descriptor.outputs.size(); ++i) {
+        if (!descriptor.outputs[i]) continue;
+        if (!providers::CopyAsync(native, Pointer(live.PortBase(*descriptor.outputs[i])),
+                                  Pointer(actual.outputs()[i].device_address),
+                                  actual.outputs()[i].bytes, providers::CopyKind::kDeviceToDevice)
+                 .ok()) {
+          queued->result =
+              std::unexpected(kn::StepFailure{kn::StepError::kUnknown, "image port handoff"});
+          return scheduler::JobResult::kUnknown;
+        }
+      }
+      return scheduler::JobResult::kQueued;
+    };
+    const auto ran = node_.Job(*closure, std::move(job), "image typed program", stream());
+    if (!ran || !queued->result || s.programs.launch()->faulted()) {
+      s.unproven.Mark();
+      return Error([&]() -> std::string {
+        if (!ran) return ran.error();
+        return !queued->result ? queued->result.error().detail : "image launch faulted";
+      }());
+    }
+    s.flight.ReleaseRetired();
+    en::Count(s.stats, queued->path);
+    if (is_last_initial) {
+      loop_closure = std::move(*closure);
+      loop_entry = entry;
+      loop_observed_bytes = State::ObservedBytes(stage, program);
+    }
+  }
+
+  // Phase 2: repeat `loop_stage` under the same held lease (`loop_closure`),
+  // copying updated non-persistent host inputs directly into the program's
+  // input slots and refreshing persistent device ports inside the dedicated
+  // `loop_entry->runs[2]` CUDA graph (zero ReplaceRequest/lease churn).
+  // Hold a PlanStep covering Phase 2 and re-touch `loop_entry` via s.Plan()
+  // so it can never be evicted by ChargeGraph or concurrent cache pressure.
+  const en::PlanStep loop_protect;
+  auto re_planned = s.Plan(loop_stage, plan_report_sink_);
+  if (!re_planned) return Error(re_planned.error());
+  loop_entry = *re_planned;
+  if (loop_entry->planned->positioned)
+    return Error("staged loop stage does not support positioned programs");
+  const auto& loop_desc = s.parts.stages[loop_stage];
+  auto& loop_program = *loop_entry->planned->program;
+  const en::Copies loop_outputs = s.Observed(loop_stage, loop_program);
+  // Precompute persistent input D2D copies and output D2D writebacks.
+  // Invariant persistent inputs are preserved by PlacePhysical() across warm
+  // loop steps; outputs that alias an invariant input in-place (kCacheStore)
+  // need no writeback while the loop holds its lease.
+  std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> persistent_in;
+  for (std::size_t i = 0; i < loop_desc.inputs.size(); ++i) {
+    const auto input_port = loop_desc.inputs[i];
+    if (!input_port || !s.parts.request.ports[*input_port].persistent) continue;
+    if (loop_program.inputs()[i].invariant) continue;
+    persistent_in.push_back(
+        {loop_program.inputs()[i].device_address,
+         {s.PortBase(*input_port), loop_program.inputs()[i].bytes}});
+  }
+  std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> writebacks;
+  for (std::size_t j = 0; j < loop_desc.outputs.size(); ++j) {
+    if (!loop_desc.outputs[j]) continue;
+    const auto port_id = *loop_desc.outputs[j];
+    bool aliases_invariant = false;
+    for (std::size_t i = 0; i < loop_desc.inputs.size(); ++i) {
+      if (loop_desc.inputs[i] == port_id && loop_program.inputs()[i].invariant &&
+          loop_program.outputs()[j].device_address == loop_program.inputs()[i].device_address) {
+        aliases_invariant = true;
+        break;
+      }
+    }
+    if (aliases_invariant) continue;
+    writebacks.push_back(
+        {s.PortBase(port_id),
+         {loop_program.outputs()[j].device_address, loop_program.outputs()[j].bytes}});
+  }
+
+  std::vector<LoopPortUpdate> next_ports;
+  for (;;) {
+    next_ports.clear();
+    const std::span<const std::byte> observed(s.output,
+                                              static_cast<std::size_t>(loop_observed_bytes));
+    if (!on_step(observed, next_ports)) break;
+    if (should_continue && !should_continue()) return Error("cancelled");
+
+    // Stage updated non-persistent ports directly into `s.input` in slot order.
+    en::Copies step_inputs;
+    std::uint64_t cursor = 0;
+    for (std::size_t i = 0; i < loop_program.inputs().size(); ++i) {
+      const auto input_port = loop_desc.inputs[i];
+      if (!input_port) continue;
+      if (s.parts.request.ports[*input_port].persistent) continue;
+      const auto& slot = loop_program.inputs()[i];
+      const auto it = std::ranges::find(next_ports, *input_port, &LoopPortUpdate::port);
+      if (it == next_ports.end() || it->bytes.size() != slot.bytes)
+        return Error("loop step missing or mismatched non-persistent port update");
+      if (cursor > s.input_bytes || slot.bytes > s.input_bytes - cursor)
+        return Error("loop step input exceeds staging bytes");
+      std::memcpy(s.input + cursor, it->bytes.data(), it->bytes.size());
+      step_inputs.push_back({slot.device_address, slot.bytes, cursor});
+      cursor += Round(slot.bytes, 256);
+    }
+
+    const bool capture =
+        loop_entry->runs[2].CaptureDue(s.model->parts.graphs) && s.plans.ChargeGraph(*loop_entry, 2);
+    s.flight.Retain(hold);
+    auto queued = std::make_shared<en::StepQueued>();
+    auto job = [hold, loop_entry, inputs = std::move(step_inputs), outputs = loop_outputs,
+                persistent_in, writebacks, capture,
+                queued](providers::NativeStream native) -> scheduler::JobResult {
+      auto& live = *hold;
+      const auto& actual = *loop_entry->planned->program;
+      const auto copy_persistent = [&](providers::NativeStream stream) {
+        for (const auto& [dst, src_bytes] : persistent_in) {
+          if (!providers::CopyAsync(stream, Pointer(dst), Pointer(src_bytes.first),
+                                    src_bytes.second, providers::CopyKind::kDeviceToDevice)
+                   .ok())
+            return false;
+        }
+        return true;
+      };
+      *queued = live.programs.runs().Queue(loop_entry->runs[2], inputs, copy_persistent, actual,
+                                           outputs, capture, live.stats, native, false);
+      if (!queued->result) return scheduler::JobResult::kUnknown;
+      for (const auto& [dst, src_bytes] : writebacks) {
+        if (!providers::CopyAsync(native, Pointer(dst), Pointer(src_bytes.first), src_bytes.second,
+                                  providers::CopyKind::kDeviceToDevice)
+                 .ok()) {
+          queued->result =
+              std::unexpected(kn::StepFailure{kn::StepError::kUnknown, "loop port writeback"});
+          return scheduler::JobResult::kUnknown;
+        }
+      }
+      return scheduler::JobResult::kQueued;
+    };
+    const auto ran = node_.Job(loop_closure, std::move(job), "image typed loop step", stream());
+    if (!ran || !queued->result || s.programs.launch()->faulted()) {
+      s.unproven.Mark();
+      return Error([&]() -> std::string {
+        if (!ran) return ran.error();
+        return !queued->result ? queued->result.error().detail : "image loop launch faulted";
+      }());
+    }
+    s.flight.ReleaseRetired();
+    en::Count(s.stats, queued->path);
+  }
+
+  auto ended = settle();
+  if (!ended) {
+    s.unproven.Mark();
+    return ended;
+  }
+  s.generation_complete = true;
+  return {};
+}
+
+std::expected<std::vector<std::pair<std::uint64_t, format::Encoding>>, std::string>
+StagedExecution::StageObservedOutputs(std::size_t stage) const {
+  if (!state_ || !state_->setup || stage >= state_->parts.stages.size())
+    return Error("staged observed output query out of range");
+  const auto& desc = state_->parts.stages[stage];
+  const auto& graph = desc.graph->graph();
+  const auto outputs = graph.outputs();
+  std::vector<std::pair<std::uint64_t, format::Encoding>> out;
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (desc.observe_all) {
+      if (i < desc.outputs.size() && desc.outputs[i].has_value()) continue;
+    } else if (i != desc.observation) {
+      continue;
+    }
+    const auto& tensor = graph.tensor(outputs[i]);
+    const auto bytes = Bytes(tensor.format);
+    if (!bytes) return Error(bytes.error());
+    out.emplace_back(*bytes, tensor.format.encoding);
+  }
+  return out;
+}
+
 std::expected<HiddenPort, std::string> StagedExecution::ExternalPort(std::uint32_t port) const {
   if (!state_ || !state_->setup || state_->released || port >= state_->ports.size() ||
       port >= state_->parts.request.ports.size() || !state_->parts.request.ports[port].external)
@@ -1361,6 +1724,10 @@ void StagedExecution::DropPlans() {
 std::string StagedExecution::plan_report() const {
   if (!state_ || !state_->setup) return {};
   return kernels::FormatPlanCoverageReport(state_->stage_envelopes.size(), state_->plan_coverage);
+}
+GraphStats StagedExecution::graph_stats() const {
+  if (!state_) return {};
+  return state_->stats;
 }
 void StagedExecution::SetPlanReportSink(kernels::PlanRecordSink sink) {
   plan_report_sink_ = std::move(sink);

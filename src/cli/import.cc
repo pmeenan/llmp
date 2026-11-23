@@ -247,7 +247,8 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
     std::string_view role, component;
     std::string id;
   };
-  std::array<Part, 2> parts{Part{"encoder", "encoder", {}}, Part{"decoder", "decoder", {}}};
+  std::array<Part, 3> parts{
+      Part{"encoder", "encoder", {}}, Part{"cross_kv", "cross_kv", {}}, Part{"decoder", "decoder", {}}};
   for (auto& part : parts) {
     std::vector<std::string_view> args{source_text, "--store",     store_text,    "--metadata-mib",
                                        mib,         "--component", part.component};
@@ -281,13 +282,16 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
     stages.push_back(std::move(model->stages.front()));
     architectures.push_back(opened->model().architecture);
   }
-  // Components in sorted role order (decoder 0, encoder 1); stages in pipeline
-  // order (encoder 0 -> artifact 1, decoder 1 -> artifact 0).
+  // Components in sorted role order (cross_kv 0, decoder 1, encoder 2); stages
+  // in pipeline order (encoder 0 -> artifact 2, cross_kv 1 -> artifact 0,
+  // decoder 2 -> artifact 1).
   spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech, .stages = {}};
   stages[0].name = "encoder";
-  stages[0].artifact = 1;
-  stages[1].name = "decoder";
+  stages[0].artifact = 2;
+  stages[1].name = "cross_kv";
   stages[1].artifact = 0;
+  stages[2].name = "decoder";
+  stages[2].artifact = 1;
   composed.stages = std::move(stages);
   spec::Canonicalize(composed);
   if (auto valid = spec::Validate(composed); !valid)
@@ -304,7 +308,8 @@ int ImportWhisper(const std::filesystem::path& source, const std::filesystem::pa
       .lock = nullptr,
       .build = build,
       .architecture = "WhisperForConditionalGeneration",
-      .components = {{.role = "decoder", .artifact = parts[1].id, .architecture = architectures[1]},
+      .components = {{.role = "cross_kv", .artifact = parts[1].id, .architecture = architectures[1]},
+                     {.role = "decoder", .artifact = parts[2].id, .architecture = architectures[2]},
                      {.role = "encoder",
                       .artifact = parts[0].id,
                       .architecture = architectures[0]}},

@@ -277,6 +277,15 @@ TEST_F(WhisperGpuTest, TranscribesRealSpeechAndBatches) {
   std::printf("WHISPER cold-start C2 batch (%.3fs wall): [0]=%s | [1]=%s\n", bsecs,
               bres[0]->text.c_str(), bres[1]->text.c_str());
 
+  // Warm C1 geometry and CUDA graphs once before timing single-request clips
+  // (matched with HF transformers --warmup).
+  {
+    const auto warm_req = MakeRequest(AudioInputs() / "lights.wav", "en");
+    TestExchange warm_ex;
+    auto warm_res = backend.TranscribeAudio(warm_req, warm_ex);
+    ASSERT_TRUE(warm_res.has_value()) << warm_res.error().message;
+  }
+
   // 2. Single-request transcription across all 6 real speech clips via NodeBackend.
   std::string lights_single;
   std::string library_single;
@@ -299,6 +308,18 @@ TEST_F(WhisperGpuTest, TranscribesRealSpeechAndBatches) {
   }
   EXPECT_EQ(bres[0]->text, lights_single);
   EXPECT_EQ(bres[1]->text, library_single);
+
+  // 2b. Consecutive transcription zero-state-leak check: re-transcribing
+  // lights.wav immediately after the 41.5s multi-window garden+forecast.wav
+  // must produce identical text with no KV cache bleed.
+  {
+    const auto req_repeat = MakeRequest(AudioInputs() / "lights.wav", "en");
+    TestExchange ex_repeat;
+    auto res_repeat = backend.TranscribeAudio(req_repeat, ex_repeat);
+    ASSERT_TRUE(res_repeat.has_value()) << res_repeat.error().message;
+    EXPECT_EQ(res_repeat->text, lights_single);
+    EXPECT_EQ(res_repeat->language, "en");
+  }
 
   // 3. Mixed batch isolation: healthy peer succeeds alongside bad language (400),
   // corrupt WAV (400), and cancelled client (499); <|en|> is normalized to "en".

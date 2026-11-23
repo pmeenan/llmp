@@ -1577,6 +1577,130 @@ void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t 
   c.Set(a.out[0], b.Attention(c.Map(a.src[0]), k, v, TensorId{}, TensorId{}, params));
 }
 
+// Cancel back-to-back spatial channel-major <-> row-major transposes:
+//   ChannelRows(Unary?(FromChannelRows(y))) -> Reshape(y) (or Unary(Reshape(y)))
+// Specifically:
+//   c2 = Cont(Permute(Unary?(c1), {1, 2, 0, 3}))
+//   c1 = Cont(Permute(Reshape?(y), {2, 0, 1, 3}))  [FromChannelRows]
+//    or  Cont(Permute(y, {1, 0, 2, 3}), [W, 1, C, 1]) [AttentionEmit]
+// Bit-for-bit identical; eliminates redundant Transpose2dKernel copies between
+// consecutive spatial transformer components.
+struct CancelTransposeDetail final : MatchDetail {
+  TensorId source{};
+  std::optional<ir::UnaryFn> unary{};
+};
+std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) {
+  const auto& c2 = c.node(anchor);
+  if (c2.key != Prim(Op::kCont) || c.taken(anchor) || c2.nsrc != 1) return std::nullopt;
+  const TensorId out_t = c2.out[0];
+  if (std::ranges::contains(c.graph().outputs(), out_t)) return std::nullopt;
+  const auto& od = c.tensor(out_t);
+  if (od.ne(0) == 0 || od.ne(1) == 0) return std::nullopt;
+
+  const NodeId p2_id = c.graph().producer(c2.src[0]);
+  const auto& p2 = c.node(p2_id);
+  if (p2.key != Prim(Op::kPermute) || c.taken(p2_id) || p2.nsrc != 1 ||
+      p2.Params<ir::PermuteParams>().axes != std::array<std::uint8_t, 4>{1, 2, 0, 3})
+    return std::nullopt;
+
+  TensorId cur = p2.src[0];
+  const auto& cur_d = c.tensor(cur);
+  // cur is [W, H, C, N]; Permute({1, 2, 0, 3}) -> [C, W, H, N] == od.shape().
+  if (od.shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0), cur_d.ne(1), cur_d.ne(3)}))
+    return std::nullopt;
+
+  // Optional pure elementwise Unary (e.g. GELU between fc1 and fc2).
+  // Require the Unary output to be read only by `p2` so we never duplicate it.
+  std::optional<ir::UnaryFn> unary;
+  const NodeId maybe_u = c.graph().producer(cur);
+  if (c.node(maybe_u).key == Prim(Op::kUnary) && c.node(maybe_u).nsrc == 1) {
+    if (c.OnlyReader(cur) != p2_id) return std::nullopt;
+    unary = c.node(maybe_u).Params<ir::UnaryParams>().fn;
+    cur = c.node(maybe_u).src[0];
+  }
+
+  const NodeId c1_id = c.graph().producer(cur);
+  const auto& c1 = c.node(c1_id);
+  if (c1.key != Prim(Op::kCont) || c.taken(c1_id) || c1.nsrc != 1) return std::nullopt;
+  const NodeId p1_id = c.graph().producer(c1.src[0]);
+  const auto& p1 = c.node(p1_id);
+  if (p1.key != Prim(Op::kPermute) || c.taken(p1_id) || p1.nsrc != 1) return std::nullopt;
+
+  const auto elems = [](const format::Shape& s) {
+    return s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3];
+  };
+  const auto axes1 = p1.Params<ir::PermuteParams>().axes;
+  TensorId y{};
+  if (axes1 == std::array<std::uint8_t, 4>{2, 0, 1, 3}) {
+    // FromChannelRows: Permute(Reshape?(y, [C, W, H, N]), {2, 0, 1, 3}) -> [W, H, C, N].
+    y = p1.src[0];
+    if (c.tensor(y).shape() != od.shape()) return std::nullopt;
+    const NodeId maybe_r0 = c.graph().producer(y);
+    if (c.node(maybe_r0).key == Prim(Op::kReshape) && c.node(maybe_r0).nsrc == 1) {
+      const TensorId base = c.node(maybe_r0).src[0];
+      if (ir::IsContiguous(c.tensor(base)) && elems(c.tensor(base).shape()) == elems(od.shape()))
+        y = base;
+    }
+  } else if (axes1 == std::array<std::uint8_t, 4>{1, 0, 2, 3} && cur_d.ne(1) == 1 &&
+             cur_d.ne(3) == 1) {
+    // AttentionEmit: Cont(Transpose(y [C, W]), [W, 1, C, 1]).
+    y = p1.src[0];
+    if (c.tensor(y).shape() != ir::ShapeOf({cur_d.ne(2), cur_d.ne(0)})) return std::nullopt;
+  } else {
+    return std::nullopt;
+  }
+
+  const auto& yd = c.tensor(y);
+  if (!ir::IsContiguous(yd) || yd.format.encoding != od.format.encoding ||
+      elems(yd.shape()) != elems(od.shape()))
+    return std::nullopt;
+
+  // Reject if an in-place op mutates `y`'s root storage between `p1` and `c2`
+  // (or anywhere after `p1` when `!unary`, since replacing `c2` with an alias
+  // of `y` exposes post-`anchor` writes to downstream readers).
+  const TensorId y_root = c.graph().root(y);
+  const std::uint32_t write_limit =
+      unary ? anchor.v : static_cast<std::uint32_t>(c.graph().nodes().size());
+  for (std::uint32_t i = p1_id.v + 1; i < write_limit; ++i) {
+    const auto& mid = c.node(NodeId{i});
+    if (!ir::WritesInPlace(mid)) continue;
+    for (std::size_t s = 0; s < mid.nsrc; ++s) {
+      if (mid.src[s].valid() && c.graph().root(mid.src[s]) == y_root) return std::nullopt;
+    }
+  }
+
+  if (unary) {
+    const ir::UnaryParams up{.fn = *unary};
+    const std::array<const ir::TensorDesc*, 1> src{&od};
+    const std::array<const ir::TensorDesc*, 1> out{&od};
+    if (!HasCandidateNoAllocation(c, Prim(Op::kUnary), src, out, std::as_bytes(std::span(&up, 1))))
+      return std::nullopt;
+  }
+
+  auto detail = std::make_shared<CancelTransposeDetail>();
+  detail->source = y;
+  detail->unary = unary;
+  Match match;
+  match.nodes.push_back(anchor);
+  match.detail = std::move(detail);
+  return match;
+}
+void CancelTransposeRewrite(RewriteContext& c, const Match& m, std::size_t /*index*/) {
+  const auto& c2 = c.original().node(m.nodes.front());
+  const auto& od = c.original().tensor(c2.out[0]);
+  const auto& d = static_cast<const CancelTransposeDetail&>(*m.detail);
+  ContextOf(c, c2);
+  TensorId src = c.Map(d.source);
+  if (c.builder().tensor(src).shape() != od.shape()) {
+    src = c.builder().Reshape(src, od.shape());
+  }
+  if (d.unary) {
+    c.Set(c2.out[0], c.builder().Unary(src, *d.unary));
+  } else {
+    c.Set(c2.out[0], src);
+  }
+}
+
 // Share only already explicit, individually authorized I16 products. Every
 // product remains at its original node/context; no weight readiness is moved.
 std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
@@ -3886,6 +4010,13 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &F16AttentionOperandsRewrite,
             .numerical_change = NumericalChange::kF16AttentionOperands,
+            .round = 1},
+    Pattern{.name = "cancel_transpose",
+            .result = ir::Primitive(Op::kCont),
+            .anchors = kContAnchors,
+            .match = &CancelTransposeMatch,
+            .own_checks = true,
+            .rewrite = &CancelTransposeRewrite,
             .round = 1},
     Pattern{.name = "bf16_branch",
             .version = 2,

@@ -443,8 +443,10 @@ TEST(WhisperTest, TinyEncoderDecoderMappingAndCausalInvariance) {
   add_t("model.decoder.layer_norm.bias", {kD});
 
   const auto& enc_map = spec::mappings::WhisperEncoderMapping();
+  const auto& ckv_map = spec::mappings::WhisperCrossKvMapping();
   const auto& dec_map = spec::mappings::WhisperDecoderMapping();
   ASSERT_NE(enc_map.stage_recipe, nullptr);
+  ASSERT_NE(ckv_map.stage_recipe, nullptr);
   ASSERT_NE(dec_map.stage_recipe, nullptr);
 
   const spec::ModelSpec empty_family{.pipeline = spec::PipelineKind::kImage};
@@ -452,25 +454,30 @@ TEST(WhisperTest, TinyEncoderDecoderMappingAndCausalInvariance) {
   auto enc_exp = import::ExpandStageRecipe(*enc_map.stage_recipe, empty_family, kBudget, meta,
                                            src_tensors, "safetensors");
   ASSERT_TRUE(enc_exp.has_value()) << enc_exp.error();
+  auto ckv_exp = import::ExpandStageRecipe(*ckv_map.stage_recipe, empty_family, kBudget, meta,
+                                           src_tensors, "safetensors");
+  ASSERT_TRUE(ckv_exp.has_value()) << ckv_exp.error();
   auto dec_exp = import::ExpandStageRecipe(*dec_map.stage_recipe, empty_family, kBudget, meta,
                                            src_tensors, "safetensors");
   ASSERT_TRUE(dec_exp.has_value()) << dec_exp.error();
 
-  // Validate 2-stage kSpeech composition in PipelineStagesOf.
+  // Validate 3-stage kSpeech composition in PipelineStagesOf.
   spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech,
-                           .stages = {enc_exp->stage, dec_exp->stage}};
-  composed.stages[0].artifact = 1;
+                           .stages = {enc_exp->stage, ckv_exp->stage, dec_exp->stage}};
+  composed.stages[0].artifact = 2;
   composed.stages[1].artifact = 0;
+  composed.stages[2].artifact = 1;
   spec::Canonicalize(composed);
   ASSERT_TRUE(spec::Validate(composed).has_value());
   auto pipe = spec::PipelineStagesOf(composed);
   ASSERT_TRUE(pipe.has_value()) << pipe.error();
   EXPECT_FALSE(pipe->token.has_value());
-  ASSERT_EQ(pipe->typed.size(), 2U);
+  ASSERT_EQ(pipe->typed.size(), 3U);
   EXPECT_EQ(pipe->edges[0].kind, spec::PipelineEdgeKind::kRequest);
   EXPECT_EQ(pipe->edges[1].kind, spec::PipelineEdgeKind::kRequest);
+  EXPECT_EQ(pipe->edges[2].kind, spec::PipelineEdgeKind::kRequest);
 
-  // Build and execute the tiny Whisper Encoder graph on CPU reference.
+  // Build and execute the tiny Whisper Encoder + Cross-KV graphs on CPU reference.
   spec::ModelSpec enc_model{.pipeline = spec::PipelineKind::kImage, .stages = {enc_exp->stage}};
   const std::array enc_tables{std::span<const components::BoundTensor>(bound_tensors)};
   const std::array enc_owners{
@@ -505,44 +512,149 @@ TEST(WhisperTest, TinyEncoderDecoderMappingAndCausalInvariance) {
   ASSERT_EQ(enc_out.size(), static_cast<std::size_t>(kMaxSrc * kD));
   for (const float v : enc_out) EXPECT_TRUE(std::isfinite(v));
 
-  // Build and execute the tiny Whisper Decoder graph at bucket B = 6 (<= kMaxTgt),
-  // verifying causal invariance when padding tokens past select_pos=2 change.
-  spec::ModelSpec dec_model{.pipeline = spec::PipelineKind::kImage, .stages = {dec_exp->stage}};
-  const std::array dec_owners{components::SpatialOwner{.owner = 0, .shape = {1, 6, 1, 1}}};
-  const std::array dec_ports{
-      components::SpatialInput{
-          .owner = 0, .slot = 0, .shape = {kMaxSrc, 1, kD, 1}, .encoding = Encoding::kF32},
-      components::SpatialInput{
-          .owner = 0, .slot = 1, .shape = {1, 1, 1, 1}, .encoding = Encoding::kI32},
-  };
-  auto dec_sg = components::BuildSpatialStep(
-      dec_model, enc_tables, dec_owners, UnlimitedPayment(),
-      {.links = dec_exp->stage.links, .input_encoding = Encoding::kI32, .inputs = dec_ports});
-  ASSERT_TRUE(dec_sg.has_value()) << dec_sg.error();
-  EXPECT_EQ(dec_sg->outputs()[0].shape, (components::SpatialShape{1, 1, kVocab, 1}));
-
-  const auto dec_w = make_weights(*dec_sg);
+  spec::ModelSpec ckv_model{.pipeline = spec::PipelineKind::kImage, .stages = {ckv_exp->stage}};
+  const std::array ckv_owners{
+      components::SpatialOwner{.owner = 0, .shape = {kMaxSrc, 1, kD, 1}}};
+  auto ckv_sg = components::BuildSpatialStep(ckv_model, enc_tables, ckv_owners, UnlimitedPayment(),
+                                             {.links = ckv_exp->stage.links});
+  ASSERT_TRUE(ckv_sg.has_value()) << ckv_sg.error();
+  constexpr std::uint64_t kAllCrossCh = static_cast<std::uint64_t>(2 * kD * kDecL);
+  EXPECT_EQ(ckv_sg->outputs()[0].shape, (components::SpatialShape{kMaxSrc, 1, kAllCrossCh, 1}));
   const auto enc_out_b = AsBytes<float>(enc_out);
-  const std::array<std::int32_t, 1> sel{2};
-  const auto sel_b = AsBytes<std::int32_t>(sel);
+  const std::array ckv_ins{std::span<const std::byte>(enc_out_b)};
+  const auto ckv_w = make_weights(*ckv_sg);
+  const auto cross_kv = RunRefGraph(*ckv_sg, ckv_ins, ckv_w);
+  ASSERT_EQ(cross_kv.size(), static_cast<std::size_t>(kMaxSrc * kAllCrossCh));
 
-  const std::array<std::int32_t, 6> toks_a{1, 5, 9, 0, 0, 0};
-  const std::array<std::int32_t, 6> toks_b{1, 5, 9, 17, 23, 31};
-  const auto ta_b = AsBytes<std::int32_t>(toks_a);
-  const auto tb_b = AsBytes<std::int32_t>(toks_b);
+  // Helper to run multi-output SpatialGraph on CPU reference executor.
+  auto run_dec = [&](const components::SpatialGraph& sg,
+                     std::span<const std::span<const std::byte>> inputs,
+                     std::span<const std::pair<ir::WeightRef, std::vector<std::byte>>> weights)
+      -> std::pair<std::vector<float>, std::vector<float>> {
+    const auto& g = sg.graph();
+    auto ex = kernels::reference::Executor::Create(g);
+    EXPECT_TRUE(ex.has_value()) << (ex ? "" : ex.error().detail);
+    if (!ex) return {};
+    for (std::size_t i = 0; i < g.inputs().size(); ++i) {
+      const std::array parts{
+          kernels::reference::PartView{.role = format::PartRole::kData, .bytes = inputs[i]}};
+      auto ok = ex->Bind(g.inputs()[i], parts);
+      EXPECT_TRUE(ok.has_value()) << (ok ? "" : ok.error().detail);
+    }
+    for (const auto& [ref, bytes] : weights) {
+      for (std::uint32_t tid = 0; tid < g.tensor_count(); ++tid) {
+        const auto& t = g.tensor(ir::TensorId{tid});
+        if (t.role == ir::Role::kWeight && std::holds_alternative<ir::WeightRef>(t.binding) &&
+            std::get<ir::WeightRef>(t.binding) == ref) {
+          const std::array parts{
+              kernels::reference::PartView{.role = format::PartRole::kData, .bytes = bytes}};
+          auto ok = ex->Bind(ir::TensorId{tid}, parts);
+          EXPECT_TRUE(ok.has_value()) << (ok ? "" : ok.error().detail);
+        }
+      }
+    }
+    auto ran = ex->Run();
+    EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error().detail);
+    if (!ran) return {};
+    auto out0 = ex->Values(g.outputs()[0]);
+    auto out1 = ex->Values(g.outputs()[1]);
+    EXPECT_TRUE(out0.has_value() && out1.has_value());
+    return {out0 ? std::move(*out0) : std::vector<float>{},
+            out1 ? std::move(*out1) : std::vector<float>{}};
+  };
 
-  const std::array ins_a{std::span<const std::byte>(ta_b), std::span<const std::byte>(enc_out_b),
-                         std::span<const std::byte>(sel_b)};
-  const std::array ins_b{std::span<const std::byte>(tb_b), std::span<const std::byte>(enc_out_b),
-                         std::span<const std::byte>(sel_b)};
-  const auto logits_a = RunRefGraph(*dec_sg, ins_a, dec_w);
-  const auto logits_b = RunRefGraph(*dec_sg, ins_b, dec_w);
-  ASSERT_EQ(logits_a.size(), static_cast<std::size_t>(kVocab));
-  ASSERT_EQ(logits_b.size(), static_cast<std::size_t>(kVocab));
-  for (std::size_t i = 0; i < logits_a.size(); ++i) {
-    EXPECT_TRUE(std::isfinite(logits_a[i]));
-    EXPECT_NEAR(logits_a[i], logits_b[i], 1e-6F) << "causal leak at vocab " << i;
+  // Build cached decoder graph for T_new = 1 and T_new = 3 (full-prefix reference),
+  // verifying step-by-step incremental KV caching matches full-prefix causal decoding
+  // and that dirty/stale KV entries beyond current position never leak.
+  constexpr std::uint64_t kHeadDim = static_cast<std::uint64_t>(kD / kHeads);
+  constexpr std::uint64_t kTotalSelfPos = static_cast<std::uint64_t>(kDecL * kMaxTgt);
+  constexpr std::uint64_t kTwoHeads = static_cast<std::uint64_t>(2 * kHeads);
+  const std::size_t self_kv_elems = static_cast<std::size_t>(kHeadDim * kTotalSelfPos * kTwoHeads);
+
+  spec::ModelSpec dec_model{.pipeline = spec::PipelineKind::kImage, .stages = {dec_exp->stage}};
+  auto build_dec = [&](std::uint64_t t_new) {
+    const std::array owners{components::SpatialOwner{.owner = 0, .shape = {1, t_new, 1, 1}}};
+    const std::array ports{
+        components::SpatialInput{
+            .owner = 0, .slot = 0, .shape = {t_new, kDecL, 1, 1}, .encoding = Encoding::kI32},
+        components::SpatialInput{
+            .owner = 0, .slot = 1, .shape = {kMaxTgt, t_new, 1, 1}, .encoding = Encoding::kF32},
+        components::SpatialInput{.owner = 0,
+                                 .slot = 2,
+                                 .shape = {kMaxSrc, 1, kAllCrossCh, 1},
+                                 .encoding = Encoding::kF32},
+        components::SpatialInput{.owner = 0,
+                                 .slot = 3,
+                                 .shape = {kHeadDim, kTotalSelfPos, kTwoHeads, 1},
+                                 .encoding = Encoding::kF32},
+    };
+    return components::BuildSpatialStep(dec_model, enc_tables, owners, UnlimitedPayment(),
+                                        {.links = dec_exp->stage.links,
+                                         .input_encoding = Encoding::kI32,
+                                         .exports = dec_exp->stage.exports,
+                                         .inputs = ports});
+  };
+  auto dec1_sg = build_dec(1);
+  ASSERT_TRUE(dec1_sg.has_value()) << dec1_sg.error();
+  auto dec3_sg = build_dec(3);
+  ASSERT_TRUE(dec3_sg.has_value()) << dec3_sg.error();
+
+  const auto dec1_w = make_weights(*dec1_sg);
+  const auto dec3_w = make_weights(*dec3_sg);
+  const auto cross_kv_b = AsBytes<float>(cross_kv);
+
+  // Full-prefix run for tokens {1, 5, 9} at positions {0, 1, 2}.
+  const std::array<std::int32_t, 3> seq_toks{1, 5, 9};
+  constexpr std::size_t kDecLU = static_cast<std::size_t>(kDecL);
+  constexpr std::size_t kMaxTgtU = static_cast<std::size_t>(kMaxTgt);
+  std::vector<std::int32_t> pos3(3 * kDecLU);
+  for (std::size_t l = 0; l < kDecLU; ++l)
+    for (std::size_t t = 0; t < 3; ++t) pos3[(l * 3) + t] = static_cast<std::int32_t>((l * kMaxTgtU) + t);
+  std::vector<float> mask3(kMaxTgtU * 3, -1.0e30F);
+  for (std::size_t q = 0; q < 3; ++q)
+    for (std::size_t k = 0; k <= q; ++k) mask3[(q * kMaxTgtU) + k] = 0.0F;
+  std::vector<float> zero_kv(self_kv_elems, 0.0F);
+  const auto t3_b = AsBytes<std::int32_t>(seq_toks);
+  const auto p3_b = AsBytes<std::int32_t>(pos3);
+  const auto m3_b = AsBytes<float>(mask3);
+  const auto zkv_b = AsBytes<float>(zero_kv);
+  const std::array ins3{std::span<const std::byte>(t3_b), std::span<const std::byte>(p3_b),
+                        std::span<const std::byte>(m3_b), std::span<const std::byte>(cross_kv_b),
+                        std::span<const std::byte>(zkv_b)};
+  const auto [logits3, kv3] = run_dec(*dec3_sg, ins3, dec3_w);
+  ASSERT_EQ(logits3.size(), static_cast<std::size_t>(3 * kVocab));
+
+  // Incremental step-by-step run (pos = 0, 1, 2) starting from a poisoned cache
+  // (filled with 99.0F) to prove zero cross-request / stale-slot leak!
+  std::vector<float> cur_kv(self_kv_elems, 99.0F);
+  std::vector<float> step2_logits;
+  for (std::size_t step = 0; step < 3; ++step) {
+    const std::array<std::int32_t, 1> tok1{seq_toks[step]};
+    std::vector<std::int32_t> pos1(kDecLU);
+    for (std::size_t l = 0; l < kDecLU; ++l)
+      pos1[l] = static_cast<std::int32_t>((l * kMaxTgtU) + step);
+    std::vector<float> mask1(kMaxTgtU, -1.0e30F);
+    for (std::size_t k = 0; k <= step; ++k) mask1[k] = 0.0F;
+    const auto t1_b = AsBytes<std::int32_t>(tok1);
+    const auto p1_b = AsBytes<std::int32_t>(pos1);
+    const auto m1_b = AsBytes<float>(mask1);
+    const auto ckv_b = AsBytes<float>(cur_kv);
+    const std::array ins1{std::span<const std::byte>(t1_b), std::span<const std::byte>(p1_b),
+                          std::span<const std::byte>(m1_b), std::span<const std::byte>(cross_kv_b),
+                          std::span<const std::byte>(ckv_b)};
+    auto [lg, next_kv] = run_dec(*dec1_sg, ins1, dec1_w);
+    ASSERT_EQ(lg.size(), static_cast<std::size_t>(kVocab));
+    ASSERT_EQ(next_kv.size(), self_kv_elems);
+    // Compare logits at step against row `step` of full-prefix logits3 (WHCN [3, 1, kVocab, 1]).
+    for (std::size_t v = 0; v < static_cast<std::size_t>(kVocab); ++v) {
+      EXPECT_TRUE(std::isfinite(lg[v]));
+      EXPECT_NEAR(lg[v], logits3[(v * 3) + step], 1e-5F)
+          << "cached vs uncached mismatch at step " << step << " vocab " << v;
+    }
+    cur_kv = std::move(next_kv);
+    if (step == 2) step2_logits = std::move(lg);
   }
+  ASSERT_EQ(step2_logits.size(), static_cast<std::size_t>(kVocab));
 
   // Also verify untied proj_out.weight is bound (not ignored) when present.
   auto src_untied = src_tensors;
@@ -607,6 +719,121 @@ TEST(WhisperTest, CrossAttentionTemporariesMatchScoreMatrix) {
   const components::SpatialShape q{1, 64, 1280, 1};
   const components::SpatialShape kv{1500, 1, 2560, 1};
   EXPECT_EQ(def->spatial->temporary_values_aux(inst, q, kv), 1500ULL * 64ULL * 20ULL);
+}
+
+TEST(WhisperTest, IndexedPositionAndKvUpdateMatchReference) {
+  // 1. embedding.position with indexed auxiliary port [T, layers, 1, 1]
+  {
+    const auto* def = components::Find("embedding.position", 1);
+    ASSERT_NE(def, nullptr);
+    spec::ComponentRef ref{
+        .kind = "embedding.position",
+        .version = 1,
+        .params = {{.name = "channels", .value = std::int64_t{4}},
+                   {.name = "positions", .value = std::int64_t{8}},
+                   {.name = "slice", .value = true}},
+        .weights = {{.role = "table", .tensor = "pos"}},
+    };
+    spec::ModelSpec model;
+    model.pipeline = spec::PipelineKind::kImage;
+    model.stages.push_back(spec::Stage{
+        .name = "s",
+        .role = spec::StageRole::kEncoder,
+        .stream = {.streams = 1, .width = 4},
+        .layers = {{.components = {ref}}},
+        .links = {{.input = 0, .auxiliary_port = 0}},
+    });
+    const std::array bound{components::BoundTensor{.name = "pos", .format = DenseF32({4, 8})}};
+    const std::array tables{std::span<const components::BoundTensor>(bound)};
+    const std::array owners{components::SpatialOwner{.owner = 0, .shape = {2, 1, 4, 1}}};
+    const std::array ports{components::SpatialInput{
+        .owner = 0, .slot = 0, .shape = {2, 3, 1, 1}, .encoding = Encoding::kI32}};
+    auto sg = components::BuildSpatialStep(model, tables, owners, UnlimitedPayment(),
+                                           {.links = model.stages[0].links, .inputs = ports});
+    ASSERT_TRUE(sg.has_value()) << sg.error();
+
+    std::vector<float> in(2 * 4, 1.0F);
+    std::vector<float> tbl(4 * 8);
+    for (std::size_t p = 0; p < 8; ++p)
+      for (std::size_t c = 0; c < 4; ++c) tbl[(p * 4) + c] = static_cast<float>((p * 10) + c);
+    // Layer 0 uses positions {5, 2}; layers 1..2 carry shifted indices.
+    const std::array<std::int32_t, 6> pos_ids{5, 2, 13, 10, 21, 18};
+    const auto in_b = AsBytes<float>(in);
+    const auto pos_b = AsBytes<std::int32_t>(pos_ids);
+    const std::array in_spans{std::span<const std::byte>(in_b), std::span<const std::byte>(pos_b)};
+    const std::array w_spans{std::pair{sg->weights()[0].ref, AsBytes<float>(tbl)}};
+    const auto got = RunRefGraph(*sg, in_spans, w_spans);
+    ASSERT_EQ(got.size(), 2U * 4U);
+    for (std::size_t c = 0; c < 4; ++c) {
+      EXPECT_FLOAT_EQ(got[(c * 2) + 0], 1.0F + static_cast<float>((5 * 10) + c));
+      EXPECT_FLOAT_EQ(got[(c * 2) + 1], 1.0F + static_cast<float>((2 * 10) + c));
+    }
+  }
+
+  // 2. cache.kv_update matches analytical reference
+  {
+    const auto* def = components::Find("cache.kv_update", 1);
+    ASSERT_NE(def, nullptr);
+    spec::ComponentRef ref{
+        .kind = "cache.kv_update",
+        .version = 1,
+        .params = {{.name = "heads", .value = std::int64_t{2}},
+                   {.name = "layer", .value = std::int64_t{1}},
+                   {.name = "layers", .value = std::int64_t{2}}},
+    };
+    spec::ModelSpec model;
+    model.pipeline = spec::PipelineKind::kImage;
+    model.stages.push_back(spec::Stage{
+        .name = "s",
+        .role = spec::StageRole::kEncoder,
+        .stream = {.streams = 1, .width = 4},
+        .layers = {{.components = {ref}}},
+        .links = {{.input = 0, .auxiliary_port = 0, .carry_port = 1}},
+    });
+    const std::array<std::span<const components::BoundTensor>, 1> tables{{}};
+    const std::array owners{components::SpatialOwner{.owner = 0, .shape = {3, 8, 4, 1}}};
+    const std::array ports{
+        components::SpatialInput{
+            .owner = 0, .slot = 0, .shape = {1, 1, 12, 1}, .encoding = Encoding::kF32},
+        components::SpatialInput{
+            .owner = 0, .slot = 1, .shape = {1, 2, 1, 1}, .encoding = Encoding::kI32},
+    };
+    auto sg = components::BuildSpatialStep(model, tables, owners, UnlimitedPayment(),
+                                           {.links = model.stages[0].links, .inputs = ports});
+    ASSERT_TRUE(sg.has_value()) << sg.error();
+
+    std::vector<float> cache(3 * 8 * 4, -1.0F);
+    std::vector<float> new_kv(12);
+    for (std::size_t i = 0; i < 12; ++i) new_kv[i] = static_cast<float>(i + 10);
+    const std::array<std::int32_t, 2> pos_ids{2, 6};  // layer 1 writes row 6
+    const auto c_b = AsBytes<float>(cache);
+    const auto n_b = AsBytes<float>(new_kv);
+    const auto p_b = AsBytes<std::int32_t>(pos_ids);
+    const std::array ins{std::span<const std::byte>(c_b), std::span<const std::byte>(n_b),
+                         std::span<const std::byte>(p_b)};
+    const auto got = RunRefGraph(*sg, ins, {});
+    ASSERT_EQ(got.size(), cache.size());
+
+    auto params = components::Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value());
+    components::Instance inst{
+        .def = def, .ref = &ref, .params = *params, .stage = {}, .site = components::Site::kLayer};
+    std::vector<double> c_d(cache.begin(), cache.end());
+    std::vector<double> n_d(new_kv.begin(), new_kv.end());
+    std::vector<double> p_d(pos_ids.begin(), pos_ids.end());
+    components::SpatialRefIO io{.instance = inst,
+                                .shape = {3, 8, 4, 1},
+                                .input = c_d,
+                                .auxiliary = n_d,
+                                .auxiliary_shape = components::SpatialShape{1, 1, 12, 1},
+                                .carry = p_d,
+                                .carry_shape = components::SpatialShape{1, 2, 1, 1}};
+    ASSERT_TRUE(def->spatial->reference(io).has_value());
+    ASSERT_EQ(io.output.size(), got.size());
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      EXPECT_FLOAT_EQ(got[i], static_cast<float>(io.output[i])) << "index " << i;
+    }
+  }
 }
 
 }  // namespace

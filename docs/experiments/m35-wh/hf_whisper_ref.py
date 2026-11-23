@@ -4,6 +4,7 @@
 """Reference HF transformers run for openai/whisper-large-v3-turbo (slice WH)."""
 
 import json
+import sys
 import time
 import wave
 from pathlib import Path
@@ -66,11 +67,22 @@ def main() -> None:
         "garden.wav",
         "garden+forecast.wav",
     ]
+    if "--warmup" in sys.argv:
+        w0, sr0 = read_wav_mono_f32(inputs_dir / clips[0])
+        w0 = resample_linear_or_fft(w0, sr0, 16000)
+        f0 = proc(w0, sampling_rate=16000, return_tensors="pt").input_features.to(
+            "cuda", dtype=torch.float16
+        )
+        with torch.no_grad():
+            _ = model.generate(
+                f0, language="en", task="transcribe", do_sample=False, num_beams=1
+            )
+        torch.cuda.synchronize()
     results = []
     for name in clips:
         wav, sr = read_wav_mono_f32(inputs_dir / name)
-        wav = resample_linear_or_fft(wav, sr, 16000)
         t0 = time.perf_counter()
+        wav = resample_linear_or_fft(wav, sr, 16000)
         texts = []
         for start in range(0, len(wav), 480000):
             chunk = wav[start : start + 480000]
@@ -86,6 +98,7 @@ def main() -> None:
                     num_beams=1,
                 )
             texts.append(proc.batch_decode(ids, skip_special_tokens=True)[0].strip())
+        torch.cuda.synchronize()
         dt = time.perf_counter() - t0
         full = " ".join(texts)
         print(f"HF_REF {name} ({dt:.3f}s): {full}")

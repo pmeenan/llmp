@@ -150,13 +150,20 @@ base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
     }
     const std::uint64_t ports = owner.ports.size();
     layout.Update(std::as_bytes(std::span(&ports, 1)));
-    for (const auto& port : owner.ports) {
-      const std::array<std::uint64_t, 6> fields{
+    for (std::size_t k = 0; k < owner.ports.size(); ++k) {
+      const auto& port = owner.ports[k];
+      const std::uint64_t persist =
+          (k < owner.persistent_ports.size() && owner.persistent_ports[k]) ? 1ULL : 0ULL;
+      const std::array<std::uint64_t, 7> fields{
           port.slot,           static_cast<std::uint64_t>(port.encoding),
           port.shape.width,    port.shape.height,
-          port.shape.channels, port.shape.images};
+          port.shape.channels, port.shape.images,
+          persist};
       layout.Update(std::as_bytes(std::span(fields)));
     }
+    const std::uint64_t ex_map = owner.export_to_port.size();
+    layout.Update(std::as_bytes(std::span(&ex_map, 1)));
+    if (ex_map > 0) layout.Update(std::as_bytes(owner.export_to_port));
   }
   return layout.Finish();
 }
@@ -346,12 +353,16 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
          .borrowed = borrowed});
     if (!graph) return Error(std::format("typed stage {}: {}", t, graph.error()));
     const auto per_owner = 1 + (head ? extras : 0);
-    if (graph->outputs().size() != n || graph->graph().inputs().size() != n * per_owner ||
-        graph->inputs().size() != n * per_owner)
-      return Error(std::format("typed stage {} takes its inputs and makes one output an owner", t));
+    const std::size_t exports_per_owner =
+        (t + 1 == segment->end) ? (1 + owners.front().export_to_port.size()) : 1;
+    if (graph->outputs().size() != n * exports_per_owner ||
+        graph->graph().inputs().size() != n * per_owner || graph->inputs().size() != n * per_owner)
+      return Error(std::format("typed stage {} takes its inputs and makes expected outputs", t));
     for (std::size_t i = 0; i < n; ++i) {
-      if (graph->outputs()[i].owner != static_cast<std::uint8_t>(i))
-        return Error(std::format("typed stage {}'s ports are not in owner order", t));
+      for (std::size_t e = 0; e < exports_per_owner; ++e) {
+        if (graph->outputs()[(i * exports_per_owner) + e].owner != static_cast<std::uint8_t>(i))
+          return Error(std::format("typed stage {}'s ports are not in owner order", t));
+      }
       for (std::size_t k = 0; k < per_owner; ++k)
         if (graph->inputs()[(i * per_owner) + k].owner != static_cast<std::uint8_t>(i))
           return Error(std::format("typed stage {}'s ports are not in owner order", t));
@@ -407,16 +418,23 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
                                 .external = false};
         if (t == 0) {
           // The primary input (a tap's external rows, or staged), then
-          // the owner's ports, each staged from its exact bytes.
+          // the owner's ports, each staged from its exact bytes (or left empty
+          // for persistent device ports whose existing contents are retained).
           port.external = k == 0 && edge.kind == spec::PipelineEdgeKind::kTap;
+          port.persistent =
+              k > 0 && (k - 1) < owners[i].persistent_ports.size() && owners[i].persistent_ports[k - 1];
           if (!port.external) {
             auto bytes = DenseBytes(port.format);
             if (!bytes) return Error(bytes.error());
             const auto staged =
                 k == 0 ? owners[i].staged : std::span<const std::byte>(owners[i].port_bytes[k - 1]);
-            if (staged.size() != *bytes)
-              return Error("a request's staged typed input differs from its port");
-            port.initial.assign(staged.begin(), staged.end());
+            if (port.persistent && staged.empty()) {
+              // Keep existing device contents.
+            } else {
+              if (staged.size() != *bytes)
+                return Error("a request's staged typed input differs from its port");
+              port.initial.assign(staged.begin(), staged.end());
+            }
           }
         }
         request.ports.push_back(std::move(port));
@@ -435,22 +453,26 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
   // No digest of the values: no pipeline caller reads one, and hashing a
   // frame loop's logits every run cost about 0.35 ms a request a run on the
   // workstation (P6a-2h, measured), a fifth of the code predictor's run.
+  const std::size_t exports_per_owner = 1 + owners.front().export_to_port.size();
   request.finish =
-      [held, results](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+      [held, results,
+       exports_per_owner](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
     const auto& graph = *held->graphs.back();
     const auto outputs = graph.graph().outputs();
-    if (!results || results->size() != outputs.size())
+    const std::size_t n_owners = outputs.size() / exports_per_owner;
+    if (!results || results->size() != n_owners || outputs.size() != n_owners * exports_per_owner)
       return Error("the typed results differ from the batch");
     std::uint64_t at = 0;
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-      const auto& tensor = graph.graph().tensor(outputs[i]);
+    for (std::size_t i = 0; i < n_owners; ++i) {
+      const std::size_t out_idx = i * exports_per_owner;
+      const auto& tensor = graph.graph().tensor(outputs[out_idx]);
       auto size = DenseBytes(tensor.format);
       if (!size || tensor.format.encoding != format::Encoding::kF32 || at + *size > bytes.size())
         return Error("a typed output is not complete F32");
       auto& result = (*results)[i];
       result.values.resize(*size / sizeof(float));
       std::memcpy(result.values.data(), bytes.data() + at, *size);
-      result.shape = graph.outputs()[i].shape;
+      result.shape = graph.outputs()[out_idx].shape;
       at += Rounded(*size);
     }
     return std::string{};
@@ -479,9 +501,16 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
     program.weights =
         source.weights.empty() ? static_cast<std::uint16_t>(global) : source.weights[global];
     for (std::uint32_t k = base[t]; k < base[t + 1]; ++k) program.inputs.emplace_back(k);
+    const auto per_owner_first = 1 + owners.front().ports.size();
     for (std::size_t i = 0; i < n; ++i) {
       if (t == last) {
         program.outputs.emplace_back(std::nullopt);
+        for (const std::uint16_t slot : owners[i].export_to_port) {
+          if (slot >= owners[i].ports.size())
+            return Error("typed export writeback targets an absent port");
+          program.outputs.emplace_back(
+              base[0] + static_cast<std::uint32_t>((i * per_owner_first) + 1 + slot));
+        }
       } else {
         program.outputs.emplace_back(base[t + 1] + static_cast<std::uint32_t>(i));
       }
@@ -505,6 +534,278 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
   return out;
 }
 
+// -------------------------------------------------------- Combined Multi-Stage
+
+base::Sha256Digest CombinedLayout(const CombinedBatch& batch, const PipelineTypedSource& source) {
+  base::Sha256 layout;
+  layout.Update("llmp-pipeline-combined-layout-v1");
+  layout.Update(std::as_bytes(std::span(source.identity)));
+  layout.Update(std::as_bytes(std::span(&batch.owners, 1)));
+  const std::uint64_t n_ports = batch.ports.size();
+  layout.Update(std::as_bytes(std::span(&n_ports, 1)));
+  for (const auto& port : batch.ports) {
+    const std::array<std::uint64_t, 6> fields{
+        static_cast<std::uint64_t>(port.encoding),
+        port.shape.width,
+        port.shape.height,
+        port.shape.channels,
+        port.shape.images,
+        port.persistent ? 1ULL : 0ULL};
+    layout.Update(std::as_bytes(std::span(fields)));
+  }
+  const std::uint64_t n_stages = batch.stages.size();
+  layout.Update(std::as_bytes(std::span(&n_stages, 1)));
+  for (const auto& s : batch.stages) {
+    const std::array<std::uint64_t, 6> fields{
+        s.segment,          s.rows,          s.input_shape.width,
+        s.input_shape.height, s.input_shape.channels, s.input_shape.images};
+    layout.Update(std::as_bytes(std::span(fields)));
+    const std::uint64_t ins = s.input_ports.size();
+    layout.Update(std::as_bytes(std::span(&ins, 1)));
+    if (ins > 0) layout.Update(std::as_bytes(std::span<const std::uint16_t>(s.input_ports)));
+    const std::uint64_t outs = s.output_ports.size();
+    layout.Update(std::as_bytes(std::span(&outs, 1)));
+    for (const auto& op : s.output_ports) {
+      const std::uint32_t v = op ? static_cast<std::uint32_t>(*op) : UINT32_MAX;
+      layout.Update(std::as_bytes(std::span(&v, 1)));
+    }
+  }
+  return layout.Finish();
+}
+
+struct CombinedGeometryOwner {
+  std::shared_ptr<const PipelineTypedSource> source;
+  std::vector<std::size_t> global_stages;
+  std::vector<std::shared_ptr<const components::SpatialGraph>> graphs;
+  std::vector<std::map<ir::WeightRef, std::string>> names;
+  std::vector<std::shared_ptr<const planner::NumericalQualifications>> numerical;
+  std::vector<std::vector<std::optional<std::uint16_t>>> output_ports;
+  base::Sha256Digest layout{}, identity{};
+};
+
+std::expected<std::shared_ptr<CombinedGeometryOwner>, std::string> CombinedGraphs(
+    const std::shared_ptr<const PipelineTypedSource>& source, const CombinedBatch& batch) {
+  if (batch.owners == 0 || batch.owners > components::kMaxSpatialOwners || batch.stages.empty() ||
+      batch.ports.empty() || source->stages.empty() ||
+      source->tables.size() != source->stages.size() ||
+      (!source->weights.empty() && source->weights.size() != source->stages.size()))
+    return Error("a combined batch takes 1..kMaxSpatialOwners owners, ports and stages");
+  struct TrimAtEnd {
+    const PipelineTypedSource& source;
+    explicit TrimAtEnd(const PipelineTypedSource& s) : source(s) {}
+    TrimAtEnd(const TrimAtEnd&) = delete;
+    TrimAtEnd& operator=(const TrimAtEnd&) = delete;
+    TrimAtEnd(TrimAtEnd&&) = delete;
+    TrimAtEnd& operator=(TrimAtEnd&&) = delete;
+    ~TrimAtEnd() {
+      if (source.trim) std::ignore = source.trim();
+    }
+  } trim_at_end{*source};
+  auto held = std::make_shared<CombinedGeometryOwner>();
+  held->source = source;
+  held->layout = CombinedLayout(batch, *source);
+  const std::size_t n = batch.owners;
+  const std::array lent{components::SpatialBuildOptions::Borrowed{
+      .stage = source->lender, .index = kLentStage, .tensors = source->lent}};
+  const auto borrowed = source->lender.empty()
+                            ? std::span(lent).first(0)
+                            : std::span<const components::SpatialBuildOptions::Borrowed>(lent);
+
+  for (std::size_t si = 0; si < batch.stages.size(); ++si) {
+    const auto& cs = batch.stages[si];
+    auto seg = SegmentOf(*source, cs.segment);
+    if (!seg) return Error(seg.error());
+    if (seg->end - seg->begin != 1)
+      return Error("combined geometry currently requires single-stage segments");
+    const std::size_t global = seg->begin;
+    const auto& stage = source->stages[global];
+    if (cs.input_ports.empty()) return Error("combined stage has no primary input port");
+    for (const auto p : cs.input_ports)
+      if (p >= batch.ports.size()) return Error("combined stage input port out of range");
+    for (const auto& op : cs.output_ports)
+      if (op && *op >= batch.ports.size()) return Error("combined stage output port out of range");
+
+    std::vector<components::SpatialOwner> shapes;
+    shapes.reserve(n);
+    std::vector<components::SpatialInput> extra_ports;
+    for (std::size_t i = 0; i < n; ++i) {
+      shapes.push_back({static_cast<std::uint8_t>(i), cs.input_shape});
+      for (std::size_t k = 1; k < cs.input_ports.size(); ++k) {
+        const auto& pspec = batch.ports[cs.input_ports[k]];
+        extra_ports.push_back({.owner = static_cast<std::uint8_t>(i),
+                               .slot = static_cast<std::uint16_t>(k - 1),
+                               .shape = pspec.shape,
+                               .encoding = pspec.encoding});
+      }
+    }
+    const auto primary_enc = batch.ports[cs.input_ports[0]].encoding;
+    const std::array<std::span<const components::BoundTensor>, 1> tables{source->tables[global]};
+    auto graph = components::BuildSpatialStep(
+        stage, tables, shapes, {source->charge, source->release},
+        {.links = stage.stages.front().links,
+         .reference_buffers = false,
+         .input_encoding = primary_enc,
+         .exports = stage.stages.front().exports,
+         .inputs = extra_ports,
+         .sink_layouts = source->sink_layouts,
+         .stage = static_cast<std::uint16_t>(global),
+         .token_rows = false,
+         .borrowed = borrowed});
+    if (!graph) return Error(std::format("combined stage {}: {}", si, graph.error()));
+    if (graph->inputs().size() != n * cs.input_ports.size() ||
+        graph->outputs().size() != n * cs.output_ports.size())
+      return Error(std::format("combined stage {} port counts differ from graph", si));
+    auto& names = held->names.emplace_back();
+    for (const auto& weight : graph->weights()) {
+      if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
+        return Error("a combined stage's weight is not one complete data part");
+      names.emplace(weight.ref, weight.parts[0].first);
+    }
+    held->global_stages.push_back(global);
+    held->graphs.push_back(std::make_shared<const components::SpatialGraph>(std::move(*graph)));
+    held->output_ports.push_back(cs.output_ports);
+    auto& numerical = held->numerical.emplace_back();
+    if (source->numerics) {
+      auto facts = source->numerics(global, stage, held->graphs.back()->graph());
+      if (!facts) return Error(std::format("combined stage {}'s numerics: {}", si, facts.error()));
+      numerical = std::move(*facts);
+    }
+  }
+  base::Sha256 identity;
+  identity.Update(std::as_bytes(std::span(source->identity)));
+  for (const auto& graph : held->graphs) identity.Update(base::ToHex(graph->graph().Digest()));
+  for (const auto& numerical : held->numerical)
+    if (numerical) identity.Update(std::as_bytes(std::span(numerical->digest())));
+  held->identity = identity.Finish();
+  return held;
+}
+
+std::expected<engine::StagedRequest, std::string> CombinedRequest(
+    const std::shared_ptr<CombinedGeometryOwner>& held, const CombinedBatch& batch,
+    const EnginePipelineTyped::Results& results) {
+  const std::size_t n = batch.owners;
+  const std::size_t n_ports = batch.ports.size();
+  if (n == 0 || batch.sequence.empty() || batch.port_bytes.size() != n ||
+      CombinedLayout(batch, *held->source) != held->layout)
+    return Error("a combined request differs from its geometry");
+  engine::StagedRequest request;
+  request.ports.reserve(n * n_ports);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (batch.port_bytes[i].size() != n_ports)
+      return Error("a combined request's owner port_bytes count differs");
+    for (std::size_t p = 0; p < n_ports; ++p) {
+      const auto& ps = batch.ports[p];
+      engine::StagedPort port{
+          .format = ir::Dense(ps.encoding,
+                              ir::ShapeOf({ps.shape.width, ps.shape.height, ps.shape.channels,
+                                           ps.shape.images})),
+          .owner = static_cast<std::uint8_t>(i),
+          .initial = {},
+          .external = false,
+          .persistent = ps.persistent};
+      auto bytes = DenseBytes(port.format);
+      if (!bytes) return Error(bytes.error());
+      const auto& staged = batch.port_bytes[i][p];
+      if (!staged.empty()) {
+        if (staged.size() != *bytes)
+          return Error("a combined request's staged port bytes differ from format");
+        port.initial.assign(staged.begin(), staged.end());
+      }
+      request.ports.push_back(std::move(port));
+    }
+  }
+  for (const std::uint32_t stage_idx : batch.sequence) {
+    if (stage_idx >= held->graphs.size()) return Error("combined sequence stage out of range");
+    request.sequence.push_back({stage_idx, 0});
+  }
+  request.keep = held;
+  request.identity = held->identity;
+  request.layout = held->layout;
+  request.first_output = static_cast<std::uint32_t>(request.sequence.size() - 1);
+  request.whole = true;
+  const std::uint32_t last_stage = batch.sequence.back();
+  request.finish = [held, results, last_stage,
+                    n](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+    const auto& graph = *held->graphs[last_stage];
+    const auto outputs = graph.graph().outputs();
+    const auto& out_ports = held->output_ports[last_stage];
+    const std::size_t exports_per_owner = out_ports.size();
+    if (!results || results->size() != n || outputs.size() != n * exports_per_owner)
+      return Error("combined results differ from batch");
+    std::uint64_t at = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t e = 0; e < exports_per_owner; ++e) {
+        if (out_ports[e].has_value()) continue;
+        const std::size_t out_idx = (i * exports_per_owner) + e;
+        const auto& tensor = graph.graph().tensor(outputs[out_idx]);
+        auto size = DenseBytes(tensor.format);
+        if (!size || tensor.format.encoding != format::Encoding::kF32 || at + *size > bytes.size())
+          return Error("a combined output is not complete F32");
+        auto& result = (*results)[i];
+        result.values.resize(*size / sizeof(float));
+        std::memcpy(result.values.data(), bytes.data() + at, *size);
+        result.shape = graph.outputs()[out_idx].shape;
+        at += Rounded(*size);
+      }
+    }
+    return std::string{};
+  };
+  return request;
+}
+
+std::expected<engine::StagedGeometry, std::string> CombinedGeometry(
+    const std::shared_ptr<CombinedGeometryOwner>& held, const CombinedBatch& batch,
+    const EnginePipelineTyped::Results& results) {
+  const auto& source = *held->source;
+  const std::size_t n = batch.owners;
+  const std::size_t n_ports = batch.ports.size();
+  engine::StagedGeometry out;
+  out.keep = held;
+  out.identity = held->identity;
+  for (std::size_t si = 0; si < held->graphs.size(); ++si) {
+    const auto& cs = batch.stages[si];
+    const std::size_t global = held->global_stages[si];
+    engine::StagedProgram program;
+    program.graph = held->graphs[si];
+    program.numerical = held->numerical[si];
+    program.weights =
+        source.weights.empty() ? static_cast<std::uint16_t>(global) : source.weights[global];
+    program.pipeline_stage = static_cast<std::uint16_t>(global);
+    const bool has_dynamic_input = std::ranges::any_of(
+        cs.input_ports, [&](std::uint16_t slot) { return !batch.ports[slot].persistent; });
+    for (std::size_t i = 0; i < n; ++i) {
+      for (const std::uint16_t slot : cs.input_ports) {
+        const auto input_idx = static_cast<std::uint32_t>(program.inputs.size());
+        program.inputs.emplace_back(static_cast<std::uint32_t>((i * n_ports) + slot));
+        if (has_dynamic_input && batch.ports[slot].persistent)
+          program.invariant.push_back(input_idx);
+      }
+      for (const auto& out_slot : cs.output_ports) {
+        if (out_slot)
+          program.outputs.emplace_back(static_cast<std::uint32_t>((i * n_ports) + *out_slot));
+        else
+          program.outputs.emplace_back(std::nullopt);
+      }
+    }
+    program.observe_all = true;
+    program.addresses.weight = [held, si, global](const ir::WeightRef& ref, format::PartRole part) {
+      const auto& names = held->names[si];
+      const auto at = names.find(ref);
+      if (part != format::PartRole::kData || at == names.end()) return std::uint64_t{0};
+      if (ref.stage == kLentStage)
+        return held->source->lent_address ? held->source->lent_address(at->second)
+                                          : std::uint64_t{0};
+      return held->source->address(global, at->second);
+    };
+    program.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
+    out.stages.push_back(std::move(program));
+  }
+  auto request = CombinedRequest(held, batch, results);
+  if (!request) return Error(request.error());
+  out.request = std::move(*request);
+  return out;
+}
+
 }  // namespace
 
 void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
@@ -513,6 +814,7 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
   // only its request (ports, staged bytes, finish) is made again.
   struct Last {
     std::shared_ptr<TypedGeometryOwner> held;
+    std::shared_ptr<CombinedGeometryOwner> combined;
     StageCodes codes;
   };
   auto last = std::make_shared<Last>();
@@ -538,6 +840,27 @@ void BindPipelineTyped(const std::shared_ptr<const PipelineTypedSource>& source,
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
     return TypedRequest(*held, owners, results);
+  };
+  out.combined_layout = [source](const CombinedBatch& batch) {
+    return CombinedLayout(batch, *source);
+  };
+  out.combined_geometry = [source, last](const CombinedBatch& batch,
+                                         const EnginePipelineTyped::Results& results)
+      -> std::expected<engine::StagedGeometry, std::string> {
+    auto held = CombinedGraphs(source, batch);
+    if (!held) return Error(held.error());
+    auto geometry = CombinedGeometry(*held, batch, results);
+    if (geometry) last->combined = *held;
+    return geometry;
+  };
+  out.combined_request = [source, last](const CombinedBatch& batch,
+                                        const EnginePipelineTyped::Results& results)
+      -> std::expected<engine::StagedRequest, std::string> {
+    if (last->combined && last->combined->layout == CombinedLayout(batch, *source))
+      return CombinedRequest(last->combined, batch, results);
+    auto held = CombinedGraphs(source, batch);
+    if (!held) return Error(held.error());
+    return CombinedRequest(*held, batch, results);
   };
 }
 
@@ -733,6 +1056,9 @@ Status EnginePipeline::SetupOnce() {
   layout_ = std::move(typed->batch_layout);
   request_ = std::move(typed->batch_request);
   geometry_ = std::move(typed->batch_geometry);
+  combined_layout_ = std::move(typed->combined_layout);
+  combined_request_ = std::move(typed->combined_request);
+  combined_geometry_ = std::move(typed->combined_geometry);
   auto owner = engine::StagedExecution::Create(node_, index_);
   if (!owner) return Error(owner.error());
   typed_ = std::move(*owner);
@@ -770,7 +1096,16 @@ std::uint64_t EnginePipeline::graph_measured_bytes() const {
 double EnginePipeline::plan_seconds() const { return token_ ? token_->plan_seconds() : 0; }
 double EnginePipeline::demand_seconds() const { return token_ ? token_->demand_seconds() : 0; }
 std::uint64_t EnginePipeline::demand_bytes() const { return token_ ? token_->demand_bytes() : 0; }
-GraphCounts EnginePipeline::graphs() const { return token_ ? token_->graphs() : GraphCounts{}; }
+GraphCounts EnginePipeline::graphs() const {
+  if (token_) return token_->graphs();
+  if (!typed_) return {};
+  const auto s = typed_->graph_stats();
+  return {.eager = s.eager,
+          .captured = s.captured,
+          .replayed = s.replayed,
+          .refused = s.refused,
+          .kept = s.recordings >= s.dropped ? s.recordings - s.dropped : 0};
+}
 std::string EnginePipeline::violations() const {
   return token_ ? token_->violations() : std::string{};
 }
@@ -1698,6 +2033,93 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunSegme
   std::vector<PipelineOutput> out = std::move(*results_);
   results_->clear();
   return out;
+}
+
+std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::RunCombined(
+    const CombinedBatch& batch, const std::function<bool()>& go_on) {
+  if (!bound_ || !typed_ || !combined_layout_ || !combined_request_ || !combined_geometry_)
+    return Error("pipeline is not bound for combined execution");
+  if (batch.owners == 0 || batch.owners > components::kMaxSpatialOwners || batch.sequence.empty())
+    return Error("a combined batch takes 1 to kMaxSpatialOwners owners and a nonempty sequence");
+  if (node_.InRequest(paged().stream())) return Error("a combined run opens its own request leases");
+  typed_->ClearCapacityRefusal();
+  const auto layout = combined_layout_(batch);
+  if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
+    auto request = combined_request_(batch, results_);
+    if (!request) return Error(request.error());
+    if (auto replaced = typed_->ReplaceRequest(std::move(*request)); !replaced)
+      return Error(replaced.error());
+  } else {
+    auto geometry = combined_geometry_(batch, results_);
+    if (!geometry) return Error(geometry.error());
+    if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced)
+      return Error(replaced.error());
+    if (auto refreshed = RefreshClosures(); !refreshed) return Error(refreshed.error());
+  }
+  results_->assign(batch.owners, {});
+  std::string digest;
+  typed_->ClearCapacityRefusal();
+  if (auto ran = typed_->Run(digest, go_on); !ran) return Error(ran.error());
+  if (results_->size() != batch.owners) return Error("the combined run returned another batch size");
+  std::vector<PipelineOutput> out = std::move(*results_);
+  results_->clear();
+  return out;
+}
+
+Status EnginePipeline::RunCombinedLoop(
+    const CombinedBatch& batch, std::size_t loop_stage,
+    const std::function<bool(std::span<const std::span<const float>> owner_logits,
+                             std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports)>&
+        on_step,
+    const std::function<bool()>& go_on) {
+  if (!bound_ || !typed_ || !combined_layout_ || !combined_request_ || !combined_geometry_)
+    return Error("pipeline is not bound for combined execution");
+  if (batch.owners == 0 || batch.owners > components::kMaxSpatialOwners || batch.sequence.empty() ||
+      batch.sequence.back() != loop_stage || !on_step)
+    return Error("a combined loop batch has invalid owners, sequence, or callback");
+  if (node_.InRequest(paged().stream())) return Error("a combined loop opens its own request lease");
+  typed_->ClearCapacityRefusal();
+  const auto layout = combined_layout_(batch);
+  if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
+    auto request = combined_request_(batch, results_);
+    if (!request) return Error(request.error());
+    if (auto replaced = typed_->ReplaceRequest(std::move(*request)); !replaced)
+      return Error(replaced.error());
+  } else {
+    auto geometry = combined_geometry_(batch, results_);
+    if (!geometry) return Error(geometry.error());
+    if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced)
+      return Error(replaced.error());
+    if (auto refreshed = RefreshClosures(); !refreshed) return Error(refreshed.error());
+  }
+  results_->assign(batch.owners, {});
+  typed_->ClearCapacityRefusal();
+  auto observed_specs = typed_->StageObservedOutputs(loop_stage);
+  if (!observed_specs) return Error(observed_specs.error());
+  const std::uint32_t n = batch.owners;
+  if (observed_specs->size() != n)
+    return Error("a combined loop stage must have exactly one host-observed F32 output per owner");
+  for (const auto& [bytes, enc] : *observed_specs) {
+    if (enc != format::Encoding::kF32 || bytes == 0 || bytes % sizeof(float) != 0)
+      return Error("a combined loop host-observed output must be non-empty F32");
+  }
+  std::vector<std::span<const float>> views(n);
+  return typed_->RunLoop(
+      loop_stage,
+      [&, specs = std::move(*observed_specs)](
+          std::span<const std::byte> observed,
+          std::vector<engine::StagedExecution::LoopPortUpdate>& next_ports) -> bool {
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto exact_bytes = static_cast<std::size_t>(specs[i].first);
+          if (at + exact_bytes > observed.size()) return false;
+          const auto* ptr = reinterpret_cast<const float*>(observed.data() + at);
+          views[i] = std::span<const float>(ptr, exact_bytes / sizeof(float));
+          at += static_cast<std::size_t>(Rounded(exact_bytes));
+        }
+        return on_step(views, next_ports);
+      },
+      go_on);
 }
 
 namespace {

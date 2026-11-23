@@ -33,6 +33,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::AudioInput(),
       &defs::BlockMix(),
       &defs::BroadcastSequence(),
+      &defs::CacheKvUpdate(),
       &defs::ConcatSpatial(),
       &defs::ConditionRows(),
       &defs::ConvCausal(),

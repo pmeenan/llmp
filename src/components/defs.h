@@ -47,6 +47,7 @@ const ComponentDef& ResidualDownsample();
 const ComponentDef& ResidualUpsample();
 const ComponentDef& AttentionSpatial();
 const ComponentDef& AttentionCross();
+const ComponentDef& CacheKvUpdate();
 const ComponentDef& EmbeddingToken();
 // summed_embedding.cc: a multi-codebook talker's summed input rows (P6a-2).
 const ComponentDef& EmbeddingSum();

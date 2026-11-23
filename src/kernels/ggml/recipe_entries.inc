@@ -754,6 +754,11 @@ LLMP_GGML_RECIPE(kAttentionF32, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  }),
                  ([](LaunchContext& launch, Nodes n) { return AttentionF32(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kAttentionF32D64, llmp::ir::Primitive(llmp::ir::Op::kAttention),
+                 "exact F32 online-softmax flash attention at D64, optional F32 mask, MHA/GQA",
+                 1, ([](ConstNodes n) { return CheckAttentionF32D64(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return AttentionF32D64(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kFlashAttnFa2Name, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "FlashAttention-2's forward (vLLM's build) at D64/96/128/256, any GQA, F32 Q "
                  "rounded to F16, F16 K/V, the F16 mask classified per tile pair (hidden "
