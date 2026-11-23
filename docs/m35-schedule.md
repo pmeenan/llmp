@@ -179,7 +179,7 @@ plan routes to the owner although rule 3 would not.
 | F9a (done) | Phi-3.5 + Command-R 7B real-weight Q-gate vs llama.cpp (legacy tier) | M | F, X | archived; reuse generic dense mapping | no | frontier build, worker gates |
 | F9b | Bonsai-27B Q1_0 (+Q4_1 DSpark drafter), Ternary Q2_0/PQ2_0 vs PrismML's llama.cpp fork | M | F, X | reference container for the fork (provenance record, MIT **(inf)**) | no | frontier |
 | F9c | Rotated Hadamard Bonsai-2 (`prism.hadamard.*`) instead of refusing | M | F | new IR/kernel op; after F9b | no | frontier |
-| F9d | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes | no | frontier |
+| F9d (done; APPR-F9d-GEMMA27B) | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes; approved (`06a4ca76…`, `208ef050…`, `F9d` `93dd3473` + `F9d-BF16-PREFILL` `e86af38f`) | no | frontier |
 | F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | frontier |
 | F7 (F7a f731dcb7, F7b 8480340f, F7c 987ef692, F7d c7db71b5 landed; F7e open) | Llama 4 Scout GGUF UD-Q4_K_XL (+NVFP4): chunked attention, top-1 sigmoid routing | L | F, X | archived both | no | frontier |
 | F8 (GGUF + EXL3 2.03/3.03/4.03 done; APPR-MISTRAL4-EXL3) | Mistral Small 4 119B GGUF/EXL3 + EAGLE on MLA | L | F, X | EXL3 2.03/3.03/4.03 approved (Q-gates + 0.979x–1.069x D-085 speed vs ExLlamaV3 v1.6.6 PASS); EAGLE after EAGLE3-f/P2c | no | frontier |
@@ -231,7 +231,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7e; D2f-2d is parked on R
 | Gemma 4 31B EXL3 (five rates), 31B decode | decode 0.93x ExLlamaV3 at 8K, C1 0.94x, C2 0.906x, C4 0.891x (D2f-1d); no gate, Appr. | G4-31 (new), D2f-3, D2f-1c | none | C2/C4: per-kernel diff vs ExLlamaV3 (rule 13) |
 | Gemma 4 NVFP4 (26B, 31B), w4a16-ct, MXFP4_MOE, QAT, BF16 | no gate | G4-31 (new) | none | F7d |
 | Gemma 4 12B family | no mapping or gate | G4-12 (new) | none | P2d for MTP |
-| Gemma 4 E2B/E4B rest, Gemma 2/3 full weights | w4a16-ct gate vs vLLM; E2B others; no qualification | F16e-rest, F9d | none | F11-2b |
+| Gemma 4 E2B/E4B rest, Gemma 2/3 full weights | w4a16-ct gate vs vLLM; E2B others; Gemma 2/3 27B BF16 approved (`06a4ca76…`, `208ef050…`, `APPR-F9d-GEMMA27B`) | F16e-rest, F9d (done) | none | F11-2b |
 | Gemma/Qwen drafters, MTP (Ornith, Muse, Gemma 4, Qwen3.8-27B Q8_0/BF16) | not imported or short gate only | P2a-d, P2d | SpeedPolicy-1 (policy) | SPEC |
 | Bonsai Q1_0, Ternary; Bonsai-2 Hadamard | no real-weight comparison; Hadamard refused | F9b, F9c | none | PrismML container (Phi-3.5 and Command-R 7B Q8_0 served: F9a) |
 | Nemotron 3 Super NVFP4, 3.5 Lightning; Bolt-74B; Super-VL | import only; Bolt no item before INV | F11, NB (new), F13 | none | vLLM containers |

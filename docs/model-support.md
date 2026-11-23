@@ -241,7 +241,9 @@ new pin or source change.
 | [Qwen3.8 Flash Next MLX 4-bit & Q4_1 MTP](#qwen38-flash-next-mlx-4-bit-and-selected-q41-mtp-drafter) | target, with MTP drafter | Served (M3.5, on the shared engine) | paged-correct; 32/32 Teacher32 argmax match with TensorFold (below) |
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | Served (M3), one prompt a process | paged-correct |
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
+| [Gemma 2 27B-it BF16](#gemma-2-27b-it-bf16) | target | Served (M3.5, on the shared engine): context 8,192, 4 slots (`gemma-2-27b-it-bf16`, `APPR-F9d-GEMMA27B`) | 4-slot contamination 0.0; speed against `vLLM v0.33.0` BF16 passes every D-085 cell (8K prefill 0.971×, 1K prefill 0.951×, 8K decode 1.230×, C1/C2/C4 1.229×/0.998×/0.990×); Q-gate vs `transformers` BF16 `sdpa` records mean \|ΔNLL\| 0.04852 (short) / 0.05577 (depth, 3 hard) ([report](experiments/m35-f9d/README.md)) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2; PDF pages as images since DocIn-2c, 5 of 5 picture-only questions): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
+| [Gemma 3 27B-it BF16](#gemma-3-27b-it-bf16) | target | Served (M3.5, on the shared engine): context 16,384, 4 slots (`gemma-3-27b-it-bf16`, `APPR-F9d-GEMMA27B`, text-only) | short Q-gate vs `transformers` BF16 `sdpa` PASS (mean \|ΔNLL\| 0.02801 ≤ 0.035, 0 hard, PPL −0.1255%); 4-slot contamination 0.0; speed against `vLLM v0.33.0` BF16 passes 8K prefill (0.917×) and all decode cells (8K 1.029×, C1/C2/C4 1.031×/0.983×/0.973×), 1K prefill 0.883× ([report](experiments/m35-f9d/README.md)) |
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; joined owners beyond (J3) | not verified; bounded controls only (below) |
 | [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | E4B's five gated GGUFs approved (M3.5 slices F16e, X3): per-layer inputs and KV-shared layers, C4 at 8K; E2B Q8_0 approved (F16f-a) | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
 | [Gemma 4 12B](#gemma-4-12b) GGUF Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine): context 8,192, 4 slots (`gemma-4-12b-it-q8_0`, `gemma-4-12b-it-q4_k_m`, `APPR-G412`) | passes pre-registered 5-geometry self-variance bounds against `llama.cpp` v0.9.0 on short (1,023 targets) and depth (9,215 targets), 4-slot contamination (0.0 solo-vs-batched NLL drift), and Q4_K_M speed against `llama-server` v0.9.0 (8K prefill 0.989× warm, 8K decode 1.81×–2.74×, C1/C2/C4 1.850×/1.581×/0.993×, wall 1.077× at C4) ([report](experiments/m35-g4-12/README.md)) |
@@ -1510,6 +1512,39 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   cancellation and hang recovery; the OpenAI SDK unmodified
   ([report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129)).
   Speed of image prompts: not measured.
+
+## Gemma 2 27B-it BF16
+
+- **Architecture:** Gemma 2 (`spec/mappings/gemma2.*`); its approval row (`gemma-2-27b-it-bf16`,
+  `APPR-F9d-GEMMA27B`) pins all 508 tensors' inventory (`a3145e2a…`) and the `norm.plus_one` fold
+  (185 tensors, `f6971f97…`).
+- **Checkpoint:** `google/gemma-2-27b-it@aaf20e6b9f4c0fcf043f6fb2a2068419086d77b0` (BF16
+  safetensors, 12 shards).
+- **Artifact:** v1 `06a4ca767e9fc547dfed0ac5e28e987ee0ea87d32265a116b276489be06da15d` (spec
+  `f697b5ae…`).
+- **Envelope:** context 8,192, 4 slots, engine-default prefill chunks (4,096 rows).
+- **Verified ([report](experiments/m35-f9d/README.md)):** 4-slot contamination `0.0` mean/max
+  NLL diff (`4/4` identical); speed against `vLLM v0.33.0` BF16 passes every D-085 cell
+  (8K prefill `1,341.64` vs `1,382.04` tok/s = `0.971×`, 1K C1 prefill `1,278.63` vs `1,344.35` =
+  `0.951×`, 8K decode `1.230×`, C1/C2/C4 `1.229×`/`0.998×`/`0.990×`); Q-gate vs `transformers`
+  BF16 `sdpa` records mean `|ΔNLL|` `0.04852` / `0` hard (short) and `0.05577` / `3` hard (depth).
+
+## Gemma 3 27B-it BF16
+
+- **Architecture:** Gemma 3 (`spec/mappings/gemma3.*`, text-only mapping excluding `vision_tower.`
+  and `multi_modal_projector.`); its approval row (`gemma-3-27b-it-bf16`, `APPR-F9d-GEMMA27B`) pins
+  all 808 tensors' inventory (`c668e8ab…`) and the `norm.plus_one` fold (373 tensors, `43e121aa…`).
+- **Checkpoint:** `google/gemma-3-27b-it@005ad3404e59d6023443cb575daa05336842228a` (BF16
+  safetensors, 12 shards).
+- **Artifact:** v1 `208ef050a837b131a56973265828beb62f7f4b175028fdc58f6e6d2539730c7f` (spec
+  `0c306d8b…`).
+- **Envelope:** context 16,384, 4 slots, engine-default prefill chunks (4,096 rows, 2,048 at
+  `>= 32K`).
+- **Verified ([report](experiments/m35-f9d/README.md)):** short Q-gate vs `transformers` BF16 `sdpa`
+  PASS (mean `|ΔNLL|` `0.02801 ≤ 0.035`, `0` hard, PPL `−0.1255%`), depth mean `|ΔNLL|` `0.02743` /
+  `0` hard; 4-slot contamination `0.0` mean/max NLL diff (`4/4` identical); speed against
+  `vLLM v0.33.0` BF16 passes 8K prefill (`1,322.67` vs `1,442.90` tok/s = `0.917×`) and all decode
+  cells (8K `1.029×`, C1/C2/C4 `1.031×`/`0.983×`/`0.973×`), 1K C1 prefill `0.883×`.
 
 ## Gemma 4 26B-A4B and 31B
 
