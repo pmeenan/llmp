@@ -237,7 +237,7 @@ class StagedExecution final : public PagedModel {
   // copies and zero per-step lease/request churn).
   struct LoopPortUpdate {
     std::uint32_t port = 0;
-    std::span<const std::byte> bytes{};
+    std::span<const std::byte> bytes;
   };
   Status RunLoop(
       std::size_t loop_stage,

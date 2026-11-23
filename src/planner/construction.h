@@ -21,14 +21,14 @@ inline constexpr std::uint64_t kConstructionAppliedGrowth = sizeof(Applied) > 64
 // Three node-capacity copies plus the reviewed 72-byte name/selection slot.
 // Parameter growth follows Node's actual layout, rather than its former size.
 inline constexpr std::uint64_t kConstructionGraphNodeBytes =
-    3 * sizeof(ir::Node) + 72 + kConstructionAppliedGrowth;
+    (3 * sizeof(ir::Node)) + 72 + kConstructionAppliedGrowth;
 // Recipient nodes are disjoint within each round. A compound GLU node has
 // two independently authenticated weight operands. Two rewrite rounds, with
 // at most three-capacity old/current growth overlap each, bound all retained
 // operand proofs and the temporary site/missing lists. Pay this category once per
 // compile, independently of the caller's copied-graph/phase multipliers.
 inline constexpr std::uint64_t kConstructionNumericalBytesPerNode =
-    2 * 3 * (2 * sizeof(NumericalProof) + 2 * sizeof(ir::NodeId));
+    std::uint64_t{2} * std::uint64_t{3} * ((2 * sizeof(NumericalProof)) + (2 * sizeof(ir::NodeId)));
 constexpr std::optional<std::uint64_t> NumericalConstructionBytes(std::uint64_t nodes) {
   if (nodes > std::numeric_limits<std::uint64_t>::max() / kConstructionNumericalBytesPerNode)
     return std::nullopt;

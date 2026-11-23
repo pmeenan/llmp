@@ -1463,7 +1463,6 @@ Status StagedExecution::RunLoop(
 
   const std::size_t end = s.parts.request.sequence.size();
   catalog::Closure loop_closure;
-  State::Plans::Entry* loop_entry = nullptr;
   std::uint64_t loop_observed_bytes = 0;
 
   // Phase 1: run the initial sequence (e.g. {encoder, cross_kv, decoder step 0})
@@ -1618,7 +1617,6 @@ Status StagedExecution::RunLoop(
     en::Count(s.stats, queued->path);
     if (is_last_initial) {
       loop_closure = std::move(*closure);
-      loop_entry = entry;
       loop_observed_bytes = State::ObservedBytes(stage, program);
     }
   }
@@ -1632,7 +1630,7 @@ Status StagedExecution::RunLoop(
   const en::PlanStep loop_protect;
   auto re_planned = s.Plan(loop_stage, plan_report_sink_);
   if (!re_planned) return Error(re_planned.error());
-  loop_entry = *re_planned;
+  State::Plans::Entry* loop_entry = *re_planned;
   if (loop_entry->planned->positioned)
     return Error("staged loop stage does not support positioned programs");
   const auto& loop_desc = s.parts.stages[loop_stage];
@@ -1705,13 +1703,11 @@ Status StagedExecution::RunLoop(
       auto& live = *hold;
       const auto& actual = *loop_entry->planned->program;
       const auto copy_persistent = [&](providers::NativeStream stream) {
-        for (const auto& [dst, src_bytes] : persistent_in) {
-          if (!providers::CopyAsync(stream, Pointer(dst), Pointer(src_bytes.first),
-                                    src_bytes.second, providers::CopyKind::kDeviceToDevice)
-                   .ok())
-            return false;
-        }
-        return true;
+        return std::ranges::all_of(persistent_in, [&](const auto& copy) {
+          return providers::CopyAsync(stream, Pointer(copy.first), Pointer(copy.second.first),
+                                      copy.second.second, providers::CopyKind::kDeviceToDevice)
+              .ok();
+        });
       };
       *queued = live.programs.runs().Queue(loop_entry->runs[2], inputs, copy_persistent, actual,
                                            outputs, capture, live.stats, native, false);
