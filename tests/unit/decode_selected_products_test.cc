@@ -304,9 +304,10 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   // (FP8P, XM4), + 1 its GEMM over prepared rows (XM1); + 8 the NVFP4
   // integer forms (XM8c: split and atoms, vector and vector_glu, int8 and
   // FP4 input); + 4 the declared-W4A4 NVFP4 GEMM's (NV4P: plain, residual and
-  // prepared; nv4bias: the GLU form).
+  // prepared; nv4bias: the GLU form); + 1 the affine split fused prefill
+  // SwiGLU (kDequantGemmGlu, F12-MLX-SPEED).
   ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 7 +
-                                        4 + 4 + 8 - no_mma + (de::fp8::Available() ? 4 : 0) +
+                                        4 + 4 + 8 + 1 - no_mma + (de::fp8::Available() ? 4 : 0) +
                                         (de::fp4::Available() ? 4 : 0));
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_gemm.nvfp4.scale_atoms"), de::fp4::Available());
   EXPECT_EQ((*source)->Owns("llmp.decode.fp4_glu_gemm.nvfp4.scale_atoms"), de::fp4::Available());
@@ -328,6 +329,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix_fma.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm_glu.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.nvfp4.scale_atoms"));
@@ -338,10 +340,11 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto affine_source = de::ProductsSelectedSource(fmt::Encoding::kAffine);
   ASSERT_TRUE(affine_source);
-  // affine.split's five templates (with the prefill GEMM, F11-2a) and its mixed GLU, and
+  // affine.split's six templates (with the prefill GEMM, F11-2a, and fused
+  // prefill SwiGLU, F12-MLX-SPEED) and its mixed GLU, and
   // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
   // (DevThresh).
-  EXPECT_EQ((*affine_source)->Implementations().size(), 15U);
+  EXPECT_EQ((*affine_source)->Implementations().size(), 16U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));

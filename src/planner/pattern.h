@@ -204,8 +204,9 @@ class RewriteSelectionView {
   }
   std::optional<NumericalQualification> Qualification(NumericalChange change,
                                                       const ir::Graph& graph,
-                                                      const ir::Node& node) const {
-    return view_.Qualification(change, graph, node);
+                                                      const ir::Node& node,
+                                                      std::uint8_t weight_operand = 0) const {
+    return view_.Qualification(change, graph, node, weight_operand);
   }
   bool NumericallyQualified(NumericalChange change, const ir::Graph& graph,
                             const ir::Node& node) const {

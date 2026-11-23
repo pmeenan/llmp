@@ -420,6 +420,7 @@ Status RunVector(const Product& p, Stream stream) {
   a.vector_cluster = p.vector_cluster;
   a.vector_input = p.vector_input;
   a.vector_mtile = p.vector_mtile;
+  a.bf16_input_truncation = p.bf16_input_truncation;
   return LauncherFor(id, Template::kVector)(a, stream);
 }
 
@@ -616,25 +617,45 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   } else if (p.y == nullptr || !Aligned(p.y, 4) || (p.rows > 1 && p.y_stride < p.outputs)) {
     return Refused("dequant gemm: F32 output is null, misaligned or short");
   }
-  // Measured crossover on sm_121 (llmp_decode_templates --case affine):
-  // AffineDensePipeKernel wins up to 64M weights (K * N <= 2^26, e.g. 8192x8192
-  // and below) and at all shapes below 2048 rows; above 64M weights at large
-  // prefill batches (rows >= 2048), cuBLAS amortizes DequantRowsKernel and runs
-  // faster.
-  constexpr std::uint64_t kAffineDensePipeMaxWeightsAtLargeM = std::uint64_t{1} << 26U;
-  const bool dense_pipe_wins =
-      bf16_output || p.rows < 2048U ||
-      (static_cast<std::uint64_t>(op->k) * p.outputs <= kAffineDensePipeMaxWeightsAtLargeM);
+  // F12-MLX-SPEED: AffineDensePipeKernel (128x128x64 and 256x128x64 for large M)
+  // runs for all 4-bit bias-mode BF16 affine dense prefill shapes on sm_121.
+  // When the caller passes F32 input and scratch, convert x once to BF16 so
+  // every CTA streams BF16 via cp.async.cg instead of re-reading F32.
   if (id == DecoderId::kAffineSplit && !f16 && AffineDensePipeFits(*op) &&
-      AffineDeviceArch() == 121 && dense_pipe_wins) {
+      AffineDeviceArch() == 121) {
+    const void* pipe_x_bf16 = bf16_input ? p.x_bf16 : nullptr;
+    std::uint64_t pipe_x_stride = p.x_stride;
+    if (!bf16_input && p.rows >= 512U && p.outputs >= 512U) {
+      const std::uint64_t x_bf16_bytes = p.rows * static_cast<std::uint64_t>(op->k) * 2U;
+      const std::uint64_t y_bytes =
+          p.rows * p.y_stride * (bf16_output ? std::uint64_t{2} : std::uint64_t{4});
+      const void* y_span = bf16_output ? p.y_bf16 : static_cast<const void*>(p.y);
+      if (p.scratch != nullptr && p.scratch_bytes >= x_bf16_bytes && Aligned(p.scratch, 16) &&
+          Apart(p.scratch, x_bf16_bytes, p.x, p.rows * p.x_stride * 4U) &&
+          Apart(p.scratch, x_bf16_bytes, y_span, y_bytes)) {
+        if (auto ok = LaunchConvertInput({.x = p.x,
+                                          .rows = static_cast<std::uint32_t>(p.rows),
+                                          .x_stride = p.x_stride,
+                                          .k = op->k,
+                                          .order = nullptr,
+                                          .out = p.scratch,
+                                          .f16 = false},
+                                         stream);
+            !ok) {
+          return ok;
+        }
+        pipe_x_bf16 = p.scratch;
+        pipe_x_stride = op->k;
+      }
+    }
     Args a;
     a.w = *op;
     a.first = static_cast<std::uint32_t>(p.first);
     a.outputs = static_cast<std::uint32_t>(p.outputs);
     a.rows = static_cast<std::uint32_t>(p.rows);
-    a.x = bf16_input ? nullptr : p.x;
-    a.x_bf16 = bf16_input ? p.x_bf16 : nullptr;
-    a.x_stride = p.x_stride;
+    a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+    a.x_bf16 = pipe_x_bf16;
+    a.x_stride = pipe_x_stride;
     a.y = bf16_output ? nullptr : p.y;
     a.y_bf16 = bf16_output ? p.y_bf16 : nullptr;
     a.y_stride = p.y_stride;
@@ -709,6 +730,85 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
       return ok;
   }
   return {};
+}
+
+Status RunDequantGemmGlu(const GluProduct& p, Stream stream) {
+  if (p.glu.swapped || p.glu.kind != ir::GluKind::kSwiGlu)
+    return Refused("dequant gemm glu: unswapped SwiGLU only");
+  const auto gop = OperandOf(p.gate);
+  if (!gop) return std::unexpected(gop.error());
+  const auto uop = OperandOf(p.up);
+  if (!uop) return std::unexpected(uop.error());
+  if (*DecoderOf(p.gate.format) != DecoderId::kAffineSplit ||
+      *DecoderOf(p.up.format) != DecoderId::kAffineSplit)
+    return Refused("dequant gemm glu: split affine weights only");
+  if (gop->tensor_scale != nullptr || uop->tensor_scale != nullptr)
+    return Refused("dequant gemm glu: tensor-scaled weights unsupported");
+  if (gop->k != uop->k || gop->group != uop->group ||
+      (gop->scale_type & kAffineScaleElement) != (uop->scale_type & kAffineScaleElement))
+    return Refused("dequant gemm glu: gate and up formats must match");
+  if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.gate_first > gop->rows ||
+      p.outputs > gop->rows - p.gate_first || p.up_first > uop->rows ||
+      p.outputs > uop->rows - p.up_first)
+    return Refused("dequant gemm glu: rows or outputs out of range");
+  if (p.gate.format.params.f16_activations || p.up.format.params.f16_activations ||
+      !AffineDensePipeFits(*gop) || !AffineDensePipeFits(*uop) || AffineDeviceArch() != 121)
+    return Refused(
+        "dequant gemm glu: requires 4-bit bias-mode BF16 affine with K multiple of 64 on sm_121");
+  const bool bf16_in = p.x_bf16 != nullptr;
+  const bool bf16_out = p.y_bf16 != nullptr;
+  if (bf16_in) {
+    if (!Aligned(p.x_bf16, 16) || p.x_stride < gop->k || (p.x_stride % 8U) != 0U)
+      return Refused("dequant gemm glu: invalid or misaligned BF16 input");
+  } else {
+    if (p.x == nullptr || !Aligned(p.x, 16) || p.x_stride < gop->k || (p.x_stride % 4U) != 0U)
+      return Refused("dequant gemm glu: invalid or misaligned F32 input");
+  }
+  if (bf16_out) {
+    if (!Aligned(p.y_bf16, 2) || p.y_stride < p.outputs)
+      return Refused("dequant gemm glu: invalid or misaligned BF16 output");
+  } else {
+    if (p.y == nullptr || !Aligned(p.y, 4) || p.y_stride < p.outputs)
+      return Refused("dequant gemm glu: invalid or misaligned F32 output");
+  }
+  const void* pipe_x_bf16 = p.x_bf16;
+  std::uint64_t pipe_x_stride = p.x_stride;
+  if (!bf16_in) {
+    const std::uint64_t need = p.rows * static_cast<std::uint64_t>(gop->k) * 2U;
+    const std::uint64_t x_bytes = p.rows * p.x_stride * 4U;
+    const std::uint64_t y_bytes = p.rows * p.y_stride * (bf16_out ? 2U : 4U);
+    const void* y_span = bf16_out ? p.y_bf16 : static_cast<const void*>(p.y);
+    if (p.scratch != nullptr && p.scratch_bytes >= need && Aligned(p.scratch, 16) &&
+        Apart(p.scratch, need, p.x, x_bytes) && Apart(p.scratch, need, y_span, y_bytes)) {
+      if (auto ok = LaunchConvertInput({.x = p.x,
+                                        .rows = static_cast<std::uint32_t>(p.rows),
+                                        .x_stride = p.x_stride,
+                                        .k = gop->k,
+                                        .order = nullptr,
+                                        .out = p.scratch,
+                                        .f16 = false},
+                                       stream);
+          !ok)
+        return ok;
+      pipe_x_bf16 = p.scratch;
+      pipe_x_stride = gop->k;
+    }
+  }
+  Args a;
+  a.w = *gop;
+  a.w2 = *uop;
+  a.first = static_cast<std::uint32_t>(p.gate_first);
+  a.first2 = static_cast<std::uint32_t>(p.up_first);
+  a.outputs = static_cast<std::uint32_t>(p.outputs);
+  a.rows = static_cast<std::uint32_t>(p.rows);
+  a.x = pipe_x_bf16 != nullptr ? nullptr : p.x;
+  a.x_bf16 = pipe_x_bf16;
+  a.x_stride = pipe_x_stride;
+  a.y = bf16_out ? nullptr : p.y;
+  a.y_bf16 = p.y_bf16;
+  a.y_stride = p.y_stride;
+  a.glu = static_cast<std::uint8_t>(p.glu.kind);
+  return LaunchAffineDensePipeGlu(a, stream);
 }
 
 namespace {
@@ -1330,6 +1430,7 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   a.vector_split = p.vector_split;
   a.vector_cluster = p.vector_cluster;
   a.vector_input = p.vector_input;
+  a.bf16_input_truncation = p.bf16_input_truncation;
   return launch(a, stream);
 }
 

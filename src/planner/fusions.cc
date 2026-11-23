@@ -4441,7 +4441,8 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
   }
   const auto input_of = [](const ir::Node& q) -> TensorId {
     if (q.key == Prim(Op::kMatMul)) return q.src[1];
-    if (q.key == ir::Fused(FusedKind::kMatMulIdGlu)) return q.src[2];
+    if (q.key == ir::Fused(FusedKind::kMatMulIdGlu) || q.key == ir::Fused(FusedKind::kMatMulGlu))
+      return q.src[2];
     return {};
   };
   const TensorId x = input_of(p);
@@ -4462,7 +4463,7 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
     if (q.key == Prim(Op::kMatMul)) {
       return q.src[1] == x && c.producer(q.src[0]).key == Prim(Op::kWeight);
     }
-    if (q.key == ir::Fused(FusedKind::kMatMulIdGlu)) {
+    if (q.key == ir::Fused(FusedKind::kMatMulIdGlu) || q.key == ir::Fused(FusedKind::kMatMulGlu)) {
       return q.src[2] == x && c.producer(q.src[0]).key == Prim(Op::kWeight) &&
              c.producer(q.src[1]).key == Prim(Op::kWeight);
     }
@@ -4490,6 +4491,10 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
       params.arithmetic = ir::ProductArithmetic::kBf16F32;
       const std::array<const ir::TensorDesc*, 2> s = {&c.tensor(q.src[0]), &rounded};
       if (c.view().HasCandidate(q.key, s, o, ir::ToBytes(params))) products.push_back(r);
+    } else if (q.key == ir::Fused(FusedKind::kMatMulGlu)) {
+      const std::array<const ir::TensorDesc*, 3> s = {&c.tensor(q.src[0]), &c.tensor(q.src[1]),
+                                                      &rounded};
+      if (c.view().HasCandidate(q.key, s, o, q.params)) products.push_back(r);
     } else {
       const std::array<const ir::TensorDesc*, 4> s = {&c.tensor(q.src[0]), &c.tensor(q.src[1]),
                                                       &rounded, &c.tensor(q.src[3])};
@@ -4500,12 +4505,21 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   // A lone quantized dense product converts in its own scratch without adding a
-  // graph tensor; share across sibling products, dense BF16 weights, or a
-  // routed grouped GLU (which reads x across many experts and N-blocks).
+  // graph tensor; share across sibling products, dense BF16 weights, a routed
+  // grouped GLU, or a lone affine product whose input producer (Op::kGlu or
+  // Op::kMul) fuses the BF16 conversion directly (glu_bf16_out / SigmoidMulBf16).
   if (products.size() == 1) {
     const ir::Node& only = c.node(products.front());
     if (only.key == Prim(Op::kMatMul) && c.tensor(only.src[0]).format.encoding != Encoding::kBF16) {
-      return std::nullopt;
+      const NodeId prod = Made(c, x);
+      const bool affine_fusable =
+          c.tensor(only.src[0]).format.encoding == Encoding::kAffine && prod.valid() &&
+          (c.node(prod).key == Prim(Op::kGlu) || c.node(prod).key == Prim(Op::kMul) ||
+           c.node(prod).key == ir::Fused(FusedKind::kNormGate) ||
+           c.node(prod).key == ir::Fused(FusedKind::kMatMulGlu));
+      if (!affine_fusable) {
+        return std::nullopt;
+      }
     }
   }
   {
@@ -4536,6 +4550,9 @@ std::optional<Match> Bf16InputsMatch(const MatchContext& c, NodeId anchor) {
       auto params = q.Params<ir::ProductParams>();
       params.arithmetic = ir::ProductArithmetic::kBf16F32;
       r.Set(q.out[0], b.Emit(q.key, ir::ToBytes(params), src, req)[0]);
+    } else if (q.key == ir::Fused(FusedKind::kMatMulGlu)) {
+      const std::array<TensorId, 3> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.local()[0]};
+      r.Set(q.out[0], b.Emit(q.key, q.params, src, req)[0]);
     } else {
       const std::array<TensorId, 4> src = {r.Map(q.src[0]), r.Map(q.src[1]), r.local()[0],
                                            r.Map(q.src[3])};

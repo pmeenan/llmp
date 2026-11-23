@@ -152,6 +152,8 @@ struct Product {
   // RunDequantGemm (Q35-MLX-PF4, 4-byte aligned) / RunFp4Gemm / RunFp8Gemm
   // (Q27-NV4-BF16, 16-byte aligned): BF16 output rows.
   void* y_bf16 = nullptr;
+  // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding in RunVector.
+  bool bf16_input_truncation = false;
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -335,9 +337,11 @@ struct GluProduct {
   std::uint64_t outputs = 0;
   ir::GluParams glu{};
   const float* x = nullptr;
+  const void* x_bf16 = nullptr;
   std::uint64_t rows = 0;
   std::uint64_t x_stride = 0;
   float* y = nullptr;
+  void* y_bf16 = nullptr;
   std::uint64_t y_stride = 0;
   void* scratch = nullptr;  // act-order gate and up: PermutedGluScratch bytes
   std::uint64_t scratch_bytes = 0;
@@ -345,8 +349,11 @@ struct GluProduct {
   std::uint32_t vector_split = 0;
   std::uint32_t vector_cluster = 0;
   std::uint32_t vector_input = 0;  // launch.h (benchmarks)
+  // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding in RunVectorGlu.
+  bool bf16_input_truncation = false;
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
+Status RunDequantGemmGlu(const GluProduct& product, Stream stream);
 
 // An expert worklist's products: for each expert e, its pairs p in
 // [offsets[e], offsets[e + 1]) compute y[pair_out[p] (or p), j] = Σ_k

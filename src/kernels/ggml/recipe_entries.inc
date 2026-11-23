@@ -105,6 +105,14 @@ LLMP_GGML_RECIPE(kRmsNormMulBf16ElideName, llmp::ir::Primitive(llmp::ir::Op::kCo
                    return RunRmsNormMulBf16(launch, n[0], n[1], n[2], false);
                  }))
 
+LLMP_GGML_RECIPE(kAddRmsNormMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "AddRmsNormMulBf16Kernel<true, false>: ggml.add + ggml.rms_norm_mul.fused "
+                 "in one launch, writing F32 sum and F32 mul; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckAddRmsNormMul(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddRmsNormMul(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kAddRmsNormMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "AddRmsNormMulBf16Kernel<true>: ggml.add + ggml.rms_norm_mul.fused + llmp.bf16 "
                  "in one launch, writing F32 sum, F32 mul and BF16 rows; paired by lowering only",
@@ -119,6 +127,14 @@ LLMP_GGML_RECIPE(kAddRmsNormMulBf16ElideName, llmp::ir::Primitive(llmp::ir::Op::
                  4, ([](ConstNodes n) { return CheckAddRmsNormMulBf16(n[0], n[1], n[2], n[3]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return RunAddRmsNormMulBf16(launch, n[0], n[1], n[2], n[3], false);
+                 }))
+
+LLMP_GGML_RECIPE(kAddSoftplusMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "AddSoftplusMulKernel: ggml.add + ggml.unary(softplus) + ggml.mul in one launch "
+                 "when intermediates have sole readers; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckAddSoftplusMul(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunAddSoftplusMul(launch, n[0], n[1], n[2]);
                  }))
 
 LLMP_GGML_RECIPE(kSigmoidMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),

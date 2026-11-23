@@ -20,6 +20,7 @@
 #include <cuda_pipeline.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -235,13 +236,15 @@ __global__ void __launch_bounds__(kNormThreads)
   }
 }
 
-template <bool kWriteMul, int kThreads>
+template <bool kWriteMul, int kThreads, bool kWriteBf16 = true>
 __global__ void __launch_bounds__(kThreads)
-    AddRmsNormMulBf16VecKernel(const float* __restrict__ a, const float* __restrict__ b,
-                               const float* __restrict__ weight, float* __restrict__ add_dst,
-                               float* __restrict__ mul_dst, nv_bfloat16* __restrict__ bf16,
+    AddRmsNormMulBf16VecKernel(const float* a, const float* b, const float* __restrict__ weight,
+                               float* add_dst, float* mul_dst, nv_bfloat16* __restrict__ bf16,
                                int width, std::int64_t a_row, std::int64_t b_row, float eps,
                                RmsNormOrder order) {
+#if __CUDA_ARCH__ >= 900
+  if constexpr (!kWriteBf16) cudaGridDependencySynchronize();
+#endif
   __shared__ float shared[32];
   const std::int64_t row = blockIdx.x;
   const auto* a4 = reinterpret_cast<const float4*>(a + (row * a_row));
@@ -249,7 +252,7 @@ __global__ void __launch_bounds__(kThreads)
   const auto* w4 = reinterpret_cast<const float4*>(weight);
   auto* h4 = reinterpret_cast<float4*>(add_dst + (row * width));
   auto* m4 = reinterpret_cast<float4*>(mul_dst + (row * width));
-  auto* bf4 = reinterpret_cast<uint2*>(bf16 + (row * width));
+  auto* bf4 = kWriteBf16 ? reinterpret_cast<uint2*>(bf16 + (row * width)) : nullptr;
   const int tid = static_cast<int>(threadIdx.x);
   const int n4 = width >> 2;
   float4 hv[4];
@@ -258,8 +261,8 @@ __global__ void __launch_bounds__(kThreads)
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
     if (k < order.vpt && i < n4) {
-      const float4 av = a4[i];
-      const float4 bv = b4[i];
+      const float4 av = __ldg(a4 + i);
+      const float4 bv = __ldg(b4 + i);
       hv[k] = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
       h4[i] = hv[k];
       tmp = RmsNormAdd4(tmp, hv[k]);
@@ -270,24 +273,26 @@ __global__ void __launch_bounds__(kThreads)
   __syncthreads();
   const float sum = WarpSum((tid & 31) < (kThreads >> 5) ? shared[tid & 31] : 0.0f);
   const float scale = RmsNormScale(sum, width, eps, order);
+#if __CUDA_ARCH__ >= 900
+  if constexpr (!kWriteBf16) cudaTriggerProgrammaticLaunchCompletion();
+#endif
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int i = tid + (k * kThreads);
     if (k < order.vpt && i < n4) {
-      const float4 w = w4[i];
+      const float4 w = __ldg(w4 + i);
       const float4 v = make_float4(scale * hv[k].x * w.x, scale * hv[k].y * w.y,
                                    scale * hv[k].z * w.z, scale * hv[k].w * w.w);
       if constexpr (kWriteMul) m4[i] = v;
-      bf4[i] = ToBf16x4(v);
+      if constexpr (kWriteBf16) bf4[i] = ToBf16x4(v);
     }
   }
 }
 
-template <bool kWriteMul>
+template <bool kWriteMul, bool kWriteBf16 = true>
 __global__ void __launch_bounds__(kNormThreads)
-    AddRmsNormMulBf16ScalarKernel(const float* __restrict__ a, const float* __restrict__ b,
-                                  const float* __restrict__ weight, float* __restrict__ add_dst,
-                                  float* __restrict__ mul_dst, nv_bfloat16* __restrict__ bf16,
+    AddRmsNormMulBf16ScalarKernel(const float* a, const float* b, const float* __restrict__ weight,
+                                  float* add_dst, float* mul_dst, nv_bfloat16* __restrict__ bf16,
                                   int width, std::int64_t a_row, std::int64_t b_row, float eps,
                                   RmsNormOrder order) {
   __shared__ float shared[32];
@@ -296,7 +301,7 @@ __global__ void __launch_bounds__(kNormThreads)
   const float* br = b + (row * b_row);
   float* hr = add_dst + (row * width);
   float* mr = mul_dst + (row * width);
-  nv_bfloat16* bfr = bf16 + (row * width);
+  nv_bfloat16* bfr = kWriteBf16 ? (bf16 + (row * width)) : nullptr;
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
     hr[c] = ar[c] + br[c];
   }
@@ -305,7 +310,7 @@ __global__ void __launch_bounds__(kNormThreads)
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
     const float v = scale * hr[c] * weight[c];
     if constexpr (kWriteMul) mr[c] = v;
-    bfr[c] = __float2bfloat16(v);
+    if constexpr (kWriteBf16) bfr[c] = __float2bfloat16(v);
   }
 }
 
@@ -2282,6 +2287,168 @@ std::expected<void, KernelFailure> RunRmsNormMulBf16(LaunchContext& launch, ggml
     } else {
       go.template operator()<false>();
     }
+  });
+}
+
+__global__ void __launch_bounds__(256)
+    AddSoftplusMulKernel(const float* a, const float* __restrict__ b,
+                         const float* __restrict__ c, float* dst, std::uint32_t ne0,
+                         bool b_bcast, bool c_bcast, std::uint32_t n) {
+#if __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+  const std::uint32_t idx = (blockIdx.x * blockDim.x) + threadIdx.x;
+  if (idx < n) {
+    const std::uint32_t col = idx % ne0;
+    const float s = a[idx] + __ldg(b + (b_bcast ? col : idx));
+    const float sp = (s > 20.0f) ? s : log1pf(expf(s));
+    dst[idx] = sp * __ldg(c + (c_bcast ? col : idx));
+  }
+#if __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+std::expected<void, KernelFailure> RunAddSoftplusMul(LaunchContext& launch, ggml_tensor* add,
+                                                     ggml_tensor* sp, ggml_tensor* mul) {
+  if (auto checked = CheckAddSoftplusMul(add, sp, mul); !checked) return checked;
+  return launch.Run(base::Bytes(0), [add, sp, mul](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* a = add->src[0];
+    const ggml_tensor* b = add->src[1];
+    const ggml_tensor* c = mul->src[0] == sp ? mul->src[1] : mul->src[0];
+    const auto n = static_cast<std::uint32_t>(ggml_nelements(mul));
+    const auto ne0 = static_cast<std::uint32_t>(mul->ne[0]);
+    const bool b_bcast = !ggml_are_same_shape(b, a);
+    const bool c_bcast = !ggml_are_same_shape(c, a);
+    const unsigned blocks = (n + 255U) / 256U;
+    static std::atomic<int> cache[16] = {};
+    int device = 0;
+    bool pdl = false;
+    if (cudaGetDevice(&device) == cudaSuccess && device >= 0) {
+      const int v = device < 16 ? cache[device].load(std::memory_order_relaxed) : 0;
+      if (v != 0) {
+        pdl = v == 2;
+      } else {
+        cudaFuncAttributes attr{};
+        int major = 0;
+        pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                  cudaSuccess &&
+              major >= 9 && cudaFuncGetAttributes(&attr, AddSoftplusMulKernel) == cudaSuccess &&
+              attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+        if (device < 16) cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
+      }
+    }
+    if (pdl) {
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = dim3(blocks);
+      cfg.blockDim = dim3(256);
+      cfg.stream = ctx.stream();
+      cfg.attrs = &attr;
+      cfg.numAttrs = 1;
+      if (cudaLaunchKernelEx(&cfg, AddSoftplusMulKernel, static_cast<const float*>(a->data),
+                             static_cast<const float*>(b->data), static_cast<const float*>(c->data),
+                             static_cast<float*>(mul->data), ne0, b_bcast, c_bcast,
+                             n) == cudaSuccess) {
+        return;
+      }
+      (void)cudaGetLastError();
+    }
+    AddSoftplusMulKernel<<<blocks, 256, 0, ctx.stream()>>>(
+        static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+        static_cast<const float*>(c->data), static_cast<float*>(mul->data), ne0, b_bcast, c_bcast,
+        n);
+  });
+}
+
+std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_tensor* add,
+                                                    ggml_tensor* norm, ggml_tensor* mul) {
+  if (auto checked = CheckAddRmsNormMul(add, norm, mul); !checked) return checked;
+  return launch.Run(base::Bytes(0), [add, norm, mul](ggml_backend_cuda_context& ctx) {
+    const ggml_tensor* a = add->src[0];
+    const ggml_tensor* b = add->src[1];
+    const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const bool norm_aligned = detail::AlignedEverywhere(add, 16) &&
+                              detail::AlignedEverywhere(weight, 16) &&
+                              (reinterpret_cast<std::uintptr_t>(mul->data) & 15U) == 0;
+    const RmsNormOrder order = RmsNormOrderOf(add->ne[0], norm_aligned);
+    const bool vec_ok = order.vec && order.vpt <= 4 && (add->ne[0] & 3) == 0 &&
+                        detail::AlignedEverywhere(a, 16) && detail::AlignedEverywhere(b, 16);
+    const auto grid = static_cast<unsigned>(add->ne[1]);
+    const auto width = static_cast<int>(add->ne[0]);
+    const auto a_row = static_cast<std::int64_t>(a->nb[1] / sizeof(float));
+    const auto b_row = static_cast<std::int64_t>(b->nb[1] / sizeof(float));
+    const float eps = NormEps(norm);
+    const auto launch_pdl = [&]<int kThreads>() {
+      auto* const fn = AddRmsNormMulBf16VecKernel<true, kThreads, false>;
+      static std::atomic<int> cache[16] = {};
+      int device = 0;
+      bool pdl = false;
+      if (cudaGetDevice(&device) == cudaSuccess && device >= 0) {
+        const int v = device < 16 ? cache[device].load(std::memory_order_relaxed) : 0;
+        if (v != 0) {
+          pdl = v == 2;
+        } else {
+          cudaFuncAttributes attr{};
+          int major = 0;
+          pdl = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                    cudaSuccess &&
+                major >= 9 && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+                attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+          if (device < 16) cache[device].store(pdl ? 2 : 1, std::memory_order_relaxed);
+        }
+      }
+      if (pdl) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(grid);
+        cfg.blockDim = dim3(kThreads);
+        cfg.stream = ctx.stream();
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        if (cudaLaunchKernelEx(&cfg, fn, static_cast<const float*>(a->data),
+                               static_cast<const float*>(b->data),
+                               static_cast<const float*>(weight->data),
+                               static_cast<float*>(add->data), static_cast<float*>(mul->data),
+                               static_cast<nv_bfloat16*>(nullptr), width, a_row, b_row, eps,
+                               order) == cudaSuccess) {
+          return;
+        }
+        (void)cudaGetLastError();
+      }
+      fn<<<grid, kThreads, 0, ctx.stream()>>>(
+          static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+          static_cast<const float*>(weight->data), static_cast<float*>(add->data),
+          static_cast<float*>(mul->data), nullptr, width, a_row, b_row, eps, order);
+    };
+    if (vec_ok) {
+      if (order.block == 32) {
+        launch_pdl.template operator()<32>();
+        return;
+      }
+      if (order.block == 128) {
+        launch_pdl.template operator()<128>();
+        return;
+      }
+      if (order.block == 256) {
+        launch_pdl.template operator()<256>();
+        return;
+      }
+      if (order.block == 512) {
+        launch_pdl.template operator()<512>();
+        return;
+      }
+      launch_pdl.template operator()<kNormThreads>();
+      return;
+    }
+    AddRmsNormMulBf16ScalarKernel<true, false><<<grid, kNormThreads, 0, ctx.stream()>>>(
+        static_cast<const float*>(a->data), static_cast<const float*>(b->data),
+        static_cast<const float*>(weight->data), static_cast<float*>(add->data),
+        static_cast<float*>(mul->data), nullptr, width, a_row, b_row, eps, order);
   });
 }
 

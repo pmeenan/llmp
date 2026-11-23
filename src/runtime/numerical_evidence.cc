@@ -30,6 +30,12 @@ constexpr std::array kFp8Scaled{Encoding::kFp8Scaled};
 constexpr std::string_view kQ35Mlx3Report = "docs/experiments/m35-q35mlx3/README.md";
 constexpr std::string_view kQ35Mlx3Digest =
     "1c0d140434877e04d5d3677f27e15e34533417e70f720286ddc3017ee9759450";
+// F12-MLX-SPEED: 4-bit bias-mode BF16 MLX affine prefill BF16 intermediates
+// (GDN qkv/gate, FFN gate/up) and single-part BF16 vector decode on sm_121
+// (docs/experiments/m35-f12-mlx/README.md).
+constexpr std::string_view kF12MlxReport = "docs/experiments/m35-f12-mlx/README.md";
+constexpr std::string_view kF12MlxDigest =
+    "4bccc0dbc785350cef086ac4e9f3556408d57e901cdcdb051dd84a781003cf3a";
 // Q27-NV4-BF16: BF16 NVFP4 gate/up into GluQuantizeBf16 and BF16 FP8 GDN
 // qkv/gate into GdnChunkedKernel on sm_121 (docs/experiments/m35-q27-nv4-bf16/README.md).
 constexpr std::string_view kQ27Nv4Bf16Report = "docs/experiments/m35-q27-nv4-bf16/README.md";
@@ -226,6 +232,10 @@ constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
 constexpr std::array<std::string_view, 2> kGluGateUp{"gate", "up"};
 constexpr std::array kGluBf16Scope{Scope{"ffn.glu", Roles(kGluGateUp)}};
 constexpr std::array kMoeGluBf16Scope{Scope{"ffn.moe", Roles(kGluGateUp)}};
+constexpr std::array kBf16VectorInputScope{Scope{"attention.dense", Roles(kDenseProducts)},
+                                           Scope{"attention.gdn", Roles(kGdnProducts)},
+                                           Scope{"ffn.glu", Roles(kGlu)},
+                                           Scope{"head.linear", Roles(kHeadWeight)}};
 constexpr std::string_view kG4Nv26Pf2Report = "docs/experiments/m35-g4nv26/README.md";
 constexpr std::string_view kG4Nv26Pf2Digest =
     "0c3d15c3e2997fb188460c41e90209e074eb72561f4819d6b0d7b3f6216e16dc";
@@ -369,6 +379,18 @@ constexpr std::array kEvidence{
                                .rows_per_owner = 4096,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "gdn.product_bf16_intermediates",
+                               .report = kF12MlxReport,
+                               .digest = kF12MlxDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kAffine,
+                               .scope = kGdnBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",
                                .report = kQ27Nv4Bf16Report,
                                .digest = kQ27Nv4Bf16Digest,
@@ -391,6 +413,30 @@ constexpr std::array kEvidence{
                                .encodings = kBf16,
                                .scope = kGluBf16Scope,
                                .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
+                               .semantic = "product.bf16_input_and_result",
+                               .report = kF12MlxReport,
+                               .digest = kF12MlxDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kAffine,
+                               .scope = kGluBf16Scope,
+                               .rows_per_owner = 4096,
+                               .owners = 4},
+    ComponentNumericalEvidence{.change = NumericalChange::kBf16VectorProductInput,
+                               .semantic = "product.bf16_vector_input",
+                               .report = kF12MlxReport,
+                               .digest = kF12MlxDigest,
+                               .device_class = "sm_121",
+                               .device_model = "NVIDIA GB10",
+                               .arch = 121,
+                               .multiprocessors = 48,
+                               .encodings = kAffine,
+                               .scope = kBf16VectorInputScope,
+                               .rows_per_owner = 16,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
                                .semantic = "product.bf16_input_and_result",

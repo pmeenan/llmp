@@ -1127,76 +1127,363 @@ TEST_F(DecodeGpuTest, DequantGemmMatchesTheExactProduct) {
 TEST_F(DecodeGpuTest, AffineDensePipeMatchesTileAndSupportsBf16InOut) {
   if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
   for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}}) {
-    for (const std::uint64_t rows : {std::uint64_t{19}, std::uint64_t{137}}) {
-      constexpr std::uint64_t kK = 256;
-      constexpr std::uint64_t kNTotal = 149;
-      constexpr std::uint64_t kFirstRow = 7;
-      constexpr std::uint64_t kOut = 135;
+    for (const std::uint64_t kK : {std::uint64_t{192}, std::uint64_t{256}, std::uint64_t{640}}) {
+      for (const std::uint64_t rows : {std::uint64_t{19}, std::uint64_t{137}}) {
+        constexpr std::uint64_t kNTotal = 149;
+        constexpr std::uint64_t kFirstRow = 7;
+        constexpr std::uint64_t kOut = 135;
+        SCOPED_TRACE(std::format("group={} k={} rows={}", group, kK, rows));
+        // 4-bit bias-mode BF16-scale affine weight.
+        const auto w = Upload(
+            MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+        const Inputs x = MakeInputs(rows, kK, rng_);
+        const Buffer y_tile(rows * kOut * sizeof(float));
+        const Buffer y_f32(rows * kOut * sizeof(float));
+        const Buffer y_bf16_in(rows * kOut * sizeof(float));
+        const Buffer x_bf16(rows * kK * sizeof(std::uint16_t));
+        const Buffer y_bf16_out(rows * kOut * sizeof(std::uint16_t));
+        ASSERT_TRUE(decode::RunMatrix({.weight = w->weight(),
+                                       .first = kFirstRow,
+                                       .outputs = kOut,
+                                       .x = x.device->as<float>(),
+                                       .rows = rows,
+                                       .x_stride = x.stride,
+                                       .y = y_tile.as<float>(),
+                                       .y_stride = kOut},
+                                      decode::MatrixPath::kMma, nullptr)
+                        .has_value());
+        ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                                .rows = static_cast<std::uint32_t>(rows),
+                                                .x_stride = x.stride,
+                                                .k = static_cast<std::uint32_t>(kK),
+                                                .out = x_bf16.as<void>(),
+                                                .f16 = false},
+                                               nullptr)
+                        .has_value());
+        const auto op = decode::OperandOf(w->weight());
+        ASSERT_TRUE(op.has_value()) << op.error();
+        decode::Args a;
+        a.w = *op;
+        a.first = static_cast<std::uint32_t>(kFirstRow);
+        a.outputs = static_cast<std::uint32_t>(kOut);
+        a.rows = static_cast<std::uint32_t>(rows);
+        a.x = x.device->as<float>();
+        a.x_stride = x.stride;
+        a.y = y_f32.as<float>();
+        a.y_stride = kOut;
+        ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+        a.x = nullptr;
+        a.x_bf16 = x_bf16.as<void>();
+        a.x_stride = kK;
+        a.y = y_bf16_in.as<float>();
+        ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+        a.y = nullptr;
+        a.y_bf16 = y_bf16_out.as<void>();
+        ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto ref = y_tile.Get<float>();
+        const auto got_f32 = y_f32.Get<float>();
+        const auto got_bf16_in = y_bf16_in.Get<float>();
+        const auto got_bf16_out = y_bf16_out.Get<std::uint16_t>();
+        ASSERT_EQ(got_f32.size(), ref.size());
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got_f32[i]), std::bit_cast<std::uint32_t>(ref[i]))
+              << "F32 input mismatch at " << i;
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got_bf16_in[i]),
+                    std::bit_cast<std::uint32_t>(ref[i]))
+              << "BF16 input mismatch at " << i;
+          const std::uint32_t bits = std::bit_cast<std::uint32_t>(ref[i]);
+          const std::uint16_t want_bf16 =
+              static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+          ASSERT_EQ(got_bf16_out[i], want_bf16) << "BF16 output mismatch at " << i;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, AffineDensePipeWideMTileMatchesTileAndLargeShape) {
+  if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel requires sm_80+";
+  // Exercises BM=256 (rows >= 512 and grid_m * grid_n >= 96: 3 * 36 = 108 blocks)
+  // with unaligned rows/outputs tails and non-zero first row.
+  constexpr std::uint64_t kK = 256;
+  constexpr std::uint64_t kNTotal = 4620;
+  constexpr std::uint64_t kFirstRow = 11;
+  constexpr std::uint64_t kOut = 4601;
+  constexpr std::uint64_t kTestRows = 519;
+  const auto w =
+      Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, 64, 4, false));
+  const Inputs x = MakeInputs(kTestRows, kK, rng_);
+  const Buffer y_tile(kTestRows * kOut * sizeof(float));
+  const Buffer y_f32(kTestRows * kOut * sizeof(float));
+  const Buffer y_bf16_in(kTestRows * kOut * sizeof(float));
+  const Buffer x_bf16(kTestRows * kK * sizeof(std::uint16_t));
+  ASSERT_TRUE(decode::RunMatrix({.weight = w->weight(),
+                                 .first = kFirstRow,
+                                 .outputs = kOut,
+                                 .x = x.device->as<float>(),
+                                 .rows = kTestRows,
+                                 .x_stride = x.stride,
+                                 .y = y_tile.as<float>(),
+                                 .y_stride = kOut},
+                                decode::MatrixPath::kMma, nullptr)
+                  .has_value());
+  ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                          .rows = static_cast<std::uint32_t>(kTestRows),
+                                          .x_stride = x.stride,
+                                          .k = static_cast<std::uint32_t>(kK),
+                                          .out = x_bf16.as<void>(),
+                                          .f16 = false},
+                                         nullptr)
+                  .has_value());
+  const auto op = decode::OperandOf(w->weight());
+  ASSERT_TRUE(op.has_value()) << op.error();
+  decode::Args a;
+  a.w = *op;
+  a.first = static_cast<std::uint32_t>(kFirstRow);
+  a.outputs = static_cast<std::uint32_t>(kOut);
+  a.rows = static_cast<std::uint32_t>(kTestRows);
+  a.x = x.device->as<float>();
+  a.x_stride = x.stride;
+  a.y = y_f32.as<float>();
+  a.y_stride = kOut;
+  ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+  a.x = nullptr;
+  a.x_bf16 = x_bf16.as<void>();
+  a.x_stride = kK;
+  a.y = y_bf16_in.as<float>();
+  ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  const auto ref = y_tile.Get<float>();
+  const auto got_f32 = y_f32.Get<float>();
+  const auto got_bf16_in = y_bf16_in.Get<float>();
+  for (std::size_t i = 0; i < ref.size(); ++i) {
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(got_f32[i]), std::bit_cast<std::uint32_t>(ref[i]))
+        << "BM256 F32 input mismatch at " << i;
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(got_bf16_in[i]), std::bit_cast<std::uint32_t>(ref[i]))
+        << "BM256 BF16 input mismatch at " << i;
+  }
+}
+
+TEST_F(DecodeGpuTest, AffineDensePipeGluMatchesTileSwiGlu) {
+  if (arch_ < 80) GTEST_SKIP() << "AffineDensePipeKernel<kGlu> requires sm_80+";
+  // Exercises BM=256 kGlu=true (rows >= 512, grid_m * grid_n >= 48) with unaligned
+  // rows/outputs tails, non-zero first rows, and K=640 (steps=10, non-multiple of 8)
+  // for both F32 and BF16 inputs/outputs.
+  constexpr std::uint64_t kK = 640;
+  constexpr std::uint64_t kNTotal = 1600;
+  constexpr std::uint64_t kGateFirst = 7;
+  constexpr std::uint64_t kUpFirst = 13;
+  constexpr std::uint64_t kOut = 1541;
+  constexpr std::uint64_t kTestRows = 519;
+  const auto wg =
+      Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, 64, 4, false));
+  const auto wu =
+      Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, 64, 4, false));
+  const Inputs x = MakeInputs(kTestRows, kK, rng_);
+  const Buffer y_gate(kTestRows * kOut * sizeof(float));
+  const Buffer y_up(kTestRows * kOut * sizeof(float));
+  ASSERT_TRUE(decode::RunMatrix({.weight = wg->weight(),
+                                 .first = kGateFirst,
+                                 .outputs = kOut,
+                                 .x = x.device->as<float>(),
+                                 .rows = kTestRows,
+                                 .x_stride = x.stride,
+                                 .y = y_gate.as<float>(),
+                                 .y_stride = kOut},
+                                decode::MatrixPath::kMma, nullptr)
+                  .has_value());
+  ASSERT_TRUE(decode::RunMatrix({.weight = wu->weight(),
+                                 .first = kUpFirst,
+                                 .outputs = kOut,
+                                 .x = x.device->as<float>(),
+                                 .rows = kTestRows,
+                                 .x_stride = x.stride,
+                                 .y = y_up.as<float>(),
+                                 .y_stride = kOut},
+                                decode::MatrixPath::kMma, nullptr)
+                  .has_value());
+  const Buffer x_bf16(kTestRows * kK * sizeof(std::uint16_t));
+  ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
+                                          .rows = static_cast<std::uint32_t>(kTestRows),
+                                          .x_stride = x.stride,
+                                          .k = static_cast<std::uint32_t>(kK),
+                                          .out = x_bf16.as<void>(),
+                                          .f16 = false},
+                                         nullptr)
+                  .has_value());
+  const auto op_g = decode::OperandOf(wg->weight());
+  const auto op_u = decode::OperandOf(wu->weight());
+  ASSERT_TRUE(op_g.has_value()) << op_g.error();
+  ASSERT_TRUE(op_u.has_value()) << op_u.error();
+
+  const Buffer y_f32(kTestRows * kOut * sizeof(float));
+  const Buffer y_bf16(kTestRows * kOut * sizeof(std::uint16_t));
+  decode::Args a;
+  a.w = *op_g;
+  a.w2 = *op_u;
+  a.first = static_cast<std::uint32_t>(kGateFirst);
+  a.first2 = static_cast<std::uint32_t>(kUpFirst);
+  a.outputs = static_cast<std::uint32_t>(kOut);
+  a.rows = static_cast<std::uint32_t>(kTestRows);
+  a.x = x.device->as<float>();
+  a.x_stride = x.stride;
+  a.y = y_f32.as<float>();
+  a.y_stride = kOut;
+  ASSERT_TRUE(decode::LaunchAffineDensePipeGlu(a, nullptr).has_value());
+
+  a.x = nullptr;
+  a.x_bf16 = x_bf16.as<void>();
+  a.x_stride = kK;
+  a.y = nullptr;
+  a.y_bf16 = y_bf16.as<void>();
+  ASSERT_TRUE(decode::LaunchAffineDensePipeGlu(a, nullptr).has_value());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  const auto gate = y_gate.Get<float>();
+  const auto up = y_up.Get<float>();
+  const auto got_f32 = y_f32.Get<float>();
+  const auto got_bf16 = y_bf16.Get<std::uint16_t>();
+  for (std::size_t i = 0; i < gate.size(); ++i) {
+    const float g = gate[i];
+    const float want = (g / (1.0f + std::exp(-g))) * up[i];
+    const float tol = 1e-5f * (1.0f + std::abs(want));
+    ASSERT_NEAR(got_f32[i], want, tol) << "F32 Glu mismatch at " << i;
+    const float bf16_val = std::bit_cast<float>(static_cast<std::uint32_t>(got_bf16[i]) << 16U);
+    const float bf16_tol = 1e-2f * (1.0f + std::abs(want));
+    ASSERT_NEAR(bf16_val, want, bf16_tol) << "BF16 Glu mismatch at " << i;
+  }
+}
+
+TEST_F(DecodeGpuTest, AffineFastVectorMatchesF32ReferenceAndIsRowInvariant) {
+  for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}, std::uint16_t{128}}) {
+    constexpr std::uint64_t kK = 1024;
+    constexpr std::uint64_t kNTotal = 149;
+    constexpr std::uint64_t kFirstRow = 7;
+    constexpr std::uint64_t kOut = 135;
+    const auto wg =
+        Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+    const auto wu =
+        Upload(MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
+    const Inputs x_raw = MakeInputs(4, kK, rng_);
+    // Round x to BF16 (round-to-nearest-even) so comparing BF16-MMA kAutoRows
+    // against kF32 tests kernel arithmetic to tight F32-accumulation tolerance
+    // rather than F32-vs-BF16 dot-product cancellation noise.
+    std::vector<float> x_bf16_host = x_raw.host;
+    for (float& v : x_bf16_host) {
+      std::uint32_t u = std::bit_cast<std::uint32_t>(v);
+      const std::uint32_t lsb = (u >> 16U) & 1U;
+      u = (u + 0x7FFFU + lsb) & 0xFFFF0000U;
+      v = std::bit_cast<float>(u);
+    }
+    const Buffer x_dev(x_bf16_host);
+    const std::uint64_t prep_bytes = decode::AffinePreparedBytes(kK, 4, 2);
+    const Buffer prepared(prep_bytes);
+    std::vector<float> row0_plain_c1;
+    std::vector<float> row0_glu_c1;
+    for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL}) {
       SCOPED_TRACE(std::format("group={} rows={}", group, rows));
-      // 4-bit bias-mode BF16-scale affine weight.
-      const auto w = Upload(
-          MakeWeight(DecoderId::kAffineSplit, kK, kNTotal, 1, rng_, false, 2, group, 4, false));
-      const Inputs x = MakeInputs(rows, kK, rng_);
-      const Buffer y_tile(rows * kOut * sizeof(float));
-      const Buffer y_f32(rows * kOut * sizeof(float));
-      const Buffer y_bf16_in(rows * kOut * sizeof(float));
-      const Buffer x_bf16(rows * kK * sizeof(std::uint16_t));
-      const Buffer y_bf16_out(rows * kOut * sizeof(std::uint16_t));
-      ASSERT_TRUE(decode::RunMatrix({.weight = w->weight(),
+      const Buffer y_ref(rows * kOut * sizeof(float));
+      const Buffer y_fast(rows * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
                                      .first = kFirstRow,
                                      .outputs = kOut,
-                                     .x = x.device->as<float>(),
+                                     .x = x_dev.as<float>(),
                                      .rows = rows,
-                                     .x_stride = x.stride,
-                                     .y = y_tile.as<float>(),
-                                     .y_stride = kOut},
-                                    decode::MatrixPath::kMma, nullptr)
+                                     .x_stride = x_raw.stride,
+                                     .y = y_ref.as<float>(),
+                                     .y_stride = kOut,
+                                     .vector_path = decode::VectorPath::kF32},
+                                    nullptr)
                       .has_value());
-      ASSERT_TRUE(decode::LaunchConvertInput({.x = x.device->as<float>(),
-                                              .rows = static_cast<std::uint32_t>(rows),
-                                              .x_stride = x.stride,
-                                              .k = static_cast<std::uint32_t>(kK),
-                                              .out = x_bf16.as<void>(),
-                                              .f16 = false},
-                                             nullptr)
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = kFirstRow,
+                                     .outputs = kOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x_raw.stride,
+                                     .y = y_fast.as<float>(),
+                                     .y_stride = kOut,
+                                     .scratch = prepared.as<void>(),
+                                     .scratch_bytes = prep_bytes,
+                                     .vector_path = decode::VectorPath::kAutoRows,
+                                     .bf16_input_truncation = true},
+                                    nullptr)
                       .has_value());
-      const auto op = decode::OperandOf(w->weight());
-      ASSERT_TRUE(op.has_value()) << op.error();
-      decode::Args a;
-      a.w = *op;
-      a.first = static_cast<std::uint32_t>(kFirstRow);
-      a.outputs = static_cast<std::uint32_t>(kOut);
-      a.rows = static_cast<std::uint32_t>(rows);
-      a.x = x.device->as<float>();
-      a.x_stride = x.stride;
-      a.y = y_f32.as<float>();
-      a.y_stride = kOut;
-      ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
-      a.x = nullptr;
-      a.x_bf16 = x_bf16.as<void>();
-      a.x_stride = kK;
-      a.y = y_bf16_in.as<float>();
-      ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
-      a.y = nullptr;
-      a.y_bf16 = y_bf16_out.as<void>();
-      ASSERT_TRUE(decode::LaunchAffineDensePipe(a, nullptr).has_value());
+      const Buffer y_default(rows * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVector({.weight = wg->weight(),
+                                     .first = kFirstRow,
+                                     .outputs = kOut,
+                                     .x = x_dev.as<float>(),
+                                     .rows = rows,
+                                     .x_stride = x_raw.stride,
+                                     .y = y_default.as<float>(),
+                                     .y_stride = kOut,
+                                     .scratch = prepared.as<void>(),
+                                     .scratch_bytes = prep_bytes,
+                                     .vector_path = decode::VectorPath::kAutoRows,
+                                     .bf16_input_truncation = false},
+                                    nullptr)
+                      .has_value());
+      const Buffer yg_ref(rows * kOut * sizeof(float));
+      const Buffer yg_fast(rows * kOut * sizeof(float));
+      ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                        .gate_first = kFirstRow,
+                                        .up = wu->weight(),
+                                        .up_first = kFirstRow,
+                                        .outputs = kOut,
+                                        .glu = {.kind = ir::GluKind::kSwiGlu},
+                                        .x = x_dev.as<float>(),
+                                        .rows = rows,
+                                        .x_stride = x_raw.stride,
+                                        .y = yg_ref.as<float>(),
+                                        .y_stride = kOut,
+                                        .vector_path = decode::VectorPath::kF32},
+                                       nullptr)
+                      .has_value());
+      ASSERT_TRUE(decode::RunVectorGlu({.gate = wg->weight(),
+                                        .gate_first = kFirstRow,
+                                        .up = wu->weight(),
+                                        .up_first = kFirstRow,
+                                        .outputs = kOut,
+                                        .glu = {.kind = ir::GluKind::kSwiGlu},
+                                        .x = x_dev.as<float>(),
+                                        .rows = rows,
+                                        .x_stride = x_raw.stride,
+                                        .y = yg_fast.as<float>(),
+                                        .y_stride = kOut,
+                                        .scratch = prepared.as<void>(),
+                                        .scratch_bytes = prep_bytes,
+                                        .vector_path = decode::VectorPath::kAutoRows,
+                                        .bf16_input_truncation = true},
+                                       nullptr)
+                      .has_value());
       ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-      const auto ref = y_tile.Get<float>();
-      const auto got_f32 = y_f32.Get<float>();
-      const auto got_bf16_in = y_bf16_in.Get<float>();
-      const auto got_bf16_out = y_bf16_out.Get<std::uint16_t>();
-      ASSERT_EQ(got_f32.size(), ref.size());
+      const auto ref = y_ref.Get<float>();
+      const auto fast = y_fast.Get<float>();
+      const auto gref = yg_ref.Get<float>();
+      const auto gfast = yg_fast.Get<float>();
       for (std::size_t i = 0; i < ref.size(); ++i) {
-        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_f32[i]), std::bit_cast<std::uint32_t>(ref[i]))
-            << "F32 input mismatch at " << i;
-        ASSERT_EQ(std::bit_cast<std::uint32_t>(got_bf16_in[i]),
-                  std::bit_cast<std::uint32_t>(ref[i]))
-            << "BF16 input mismatch at " << i;
-        const std::uint32_t bits = std::bit_cast<std::uint32_t>(ref[i]);
-        const std::uint16_t want_bf16 =
-            static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
-        ASSERT_EQ(got_bf16_out[i], want_bf16) << "BF16 output mismatch at " << i;
+        const float tol = 1.5e-3F * std::max(1.0F, std::fabs(ref[i]));
+        ASSERT_NEAR(fast[i], ref[i], tol) << "plain mismatch at " << i;
+        const float gtol = 2.0e-3F * std::max(1.0F, std::fabs(gref[i]));
+        ASSERT_NEAR(gfast[i], gref[i], gtol) << "glu mismatch at " << i;
+      }
+      if (rows == 1) {
+        row0_plain_c1.assign(fast.begin(), fast.begin() + kOut);
+        row0_glu_c1.assign(gfast.begin(), gfast.begin() + kOut);
+      } else {
+        for (std::size_t j = 0; j < kOut; ++j) {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(fast[j]),
+                    std::bit_cast<std::uint32_t>(row0_plain_c1[j]))
+              << "plain row0 not bit-invariant at " << j;
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(gfast[j]),
+                    std::bit_cast<std::uint32_t>(row0_glu_c1[j]))
+              << "glu row0 not bit-invariant at " << j;
+        }
       }
     }
   }
@@ -2989,7 +3276,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   // NB-Bolt-74B-SPEED: split NVFP4 prefill dequant GEMM (+1 -> 6).
   // NB-Lightning-SPEED: scale-atoms NVFP4 prefill dequant GEMM (+1 -> 7).
   // Q35-SPEED: affine.split's grouped_glu by_rows (+1).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 7 + 4 + 8 + 1 + 4 - no_mma +
+  // F12-MLX-SPEED: affine split fused prefill SwiGLU (kDequantGemmGlu, +1).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 7 + 4 + 8 + 1 + 4 + 1 - no_mma +
                                  grouped_rows + 1 + (decode::fp8::Available() ? 6 : 0) +
                                  (decode::fp4::Available() ? 6 : 0));
   const auto registry = execution::Registry::Create(declared);
@@ -3030,9 +3318,11 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
         EXPECT_EQ(impl.capability->shape.min_rows, decode::kFp4GluMinRows);
       }
     }
-    EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm || fp8_gemm
-                                              ? execution::Expansion::kTransientWorkspace
-                                              : execution::Expansion::kNone);
+    EXPECT_EQ(impl.capability->expansion,
+              bound->tmpl == decode::Template::kDequantGemm ||
+                      bound->tmpl == decode::Template::kDequantGemmGlu || fp8_gemm
+                  ? execution::Expansion::kTransientWorkspace
+                  : execution::Expansion::kNone);
     if (fp8_gemm) {
       EXPECT_EQ(bound->gate, DecoderId::kFp8ScaledSplit);
       EXPECT_EQ(impl.capability->shape.min_rows,

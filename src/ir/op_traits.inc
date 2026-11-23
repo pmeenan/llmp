@@ -265,7 +265,7 @@ LLMP_FUSED(kRopeStore, "rope_store", sizeof(RopeParams), 4, 5, InferFused, Valid
 // product the GLU's gate (GGML's ggml_glu_split(gate, up) over its
 // mul_mat(w_gate, x) and mul_mat(w_up, x); the weights first, as
 // kMatMulAdd's).
-LLMP_FUSED(kMatMulGlu, "mul_mat_glu", sizeof(GluParams), 3, 3, InferFused, ValidateFlag1Reserved2,
+LLMP_FUSED(kMatMulGlu, "mul_mat_glu", sizeof(GluParams), 3, 3, InferFused, ValidateMatMulGlu,
            kFixed, kWhole, true, DecomposeMatMulGlu, kDecomposition, 0, -1, -1)
 
 // (w, x, b): w · x + b

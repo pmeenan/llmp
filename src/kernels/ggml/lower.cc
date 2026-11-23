@@ -4773,6 +4773,54 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(name, std::move(want), origins); !e) return e;
       continue;
     }
+    if (impl.name == kAddName && want.size() == 1 && i + 1 < plan_.steps.size() &&
+        !consumed[i + 1] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kRmsNormMulFused &&
+        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2 &&
+        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
+        region_of(i) == region_of(i + 1) &&
+        AddRmsNormMulPairs(want[0], wanted[i + 1][0], wanted[i + 1][1])) {
+      const auto root_of = [&](const ggml_tensor* t) -> std::optional<std::pair<std::size_t, std::size_t>> {
+        if (t == nullptr) return std::nullopt;
+        const ggml_tensor* r = storage(t);
+        auto it = std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+        if (it == made_.end()) return std::nullopt;
+        const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
+        const auto off = std::ranges::find_if(plan_.placement.offsets,
+                                              [tid](const auto& p) { return p.first == tid; });
+        if (off == plan_.placement.offsets.end()) return std::nullopt;
+        return std::pair<std::size_t, std::size_t>{off->second, ggml_nbytes(r)};
+      };
+      const auto overlaps = [&](const ggml_tensor* x, const ggml_tensor* y, bool allow_same) {
+        const auto rx = root_of(x);
+        const auto ry = root_of(y);
+        if (!rx || !ry) {
+          if (storage(x) != storage(y)) return false;
+          if (allow_same && x->nb[1] == y->nb[1] && x->view_offs == y->view_offs) return false;
+          return true;
+        }
+        if (!(rx->first < ry->first + ry->second && ry->first < rx->first + rx->second))
+          return false;
+        if (allow_same && rx->first == ry->first && x->nb[1] == y->nb[1] &&
+            x->view_offs == y->view_offs)
+          return false;
+        return true;
+      };
+      const ggml_tensor* add = want[0];
+      ggml_tensor* norm = wanted[i + 1][0];
+      ggml_tensor* mul = wanted[i + 1][1];
+      const ggml_tensor* weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+      if (!overlaps(add, add->src[0], true) && !overlaps(add, add->src[1], true) &&
+          !overlaps(add, weight, false) && !overlaps(add, mul, false) &&
+          !overlaps(mul, weight, false) && !overlaps(mul, add->src[0], true) &&
+          !overlaps(mul, add->src[1], true)) {
+        const std::array origins{i, i + 1};
+        want.push_back(norm);
+        want.push_back(mul);
+        if (auto e = emit(kAddRmsNormMulName, std::move(want), origins); !e) return e;
+        continue;
+      }
+    }
     if (impl.name == kRmsNormMulFused && want.size() == 2) {
       const auto root_range = [&](const ggml_tensor* t) -> std::optional<std::pair<std::size_t, std::size_t>> {
         if (t == nullptr) return std::nullopt;
@@ -4856,6 +4904,51 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       want.push_back(wanted[i + 3][0]);
       if (auto e = emit(kRmsNormScaleMulBf16Name, std::move(want), origins); !e) return e;
       continue;
+    }
+    if (impl.name == kAddName && want.size() == 1 && i + 2 < plan_.steps.size() &&
+        !consumed[i + 1] && !consumed[i + 2] &&
+        registry_.at(plan_.steps[i + 1].implementation).name == kUnaryName &&
+        registry_.at(plan_.steps[i + 2].implementation).name == kMulName &&
+        same_context(i, i + 1) && same_context(i, i + 2) && wanted[i + 1].size() == 1 &&
+        wanted[i + 2].size() == 1 && only_read_by(want[0], wanted[i + 1][0]) &&
+        only_read_by(wanted[i + 1][0], wanted[i + 2][0]) &&
+        AddSoftplusMulPairs(want[0], wanted[i + 1][0], wanted[i + 2][0])) {
+      const auto root_of = [&](const ggml_tensor* t) -> std::optional<std::pair<std::size_t, std::size_t>> {
+        if (t == nullptr) return std::nullopt;
+        const ggml_tensor* r = storage(t);
+        auto it = std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+        if (it == made_.end()) return std::nullopt;
+        const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
+        const auto off = std::ranges::find_if(plan_.placement.offsets,
+                                              [tid](const auto& p) { return p.first == tid; });
+        if (off == plan_.placement.offsets.end()) return std::nullopt;
+        return std::pair<std::size_t, std::size_t>{off->second, ggml_nbytes(r)};
+      };
+      const auto overlaps = [&](const ggml_tensor* x, const ggml_tensor* y, bool allow_same) {
+        const auto rx = root_of(x);
+        const auto ry = root_of(y);
+        if (!rx || !ry) {
+          if (storage(x) != storage(y)) return false;
+          if (allow_same && x->view_offs == y->view_offs) return false;
+          return true;
+        }
+        if (!(rx->first < ry->first + ry->second && ry->first < rx->first + rx->second))
+          return false;
+        if (allow_same && rx->first == ry->first && x->view_offs == y->view_offs) return false;
+        return true;
+      };
+      const ggml_tensor* add = want[0];
+      ggml_tensor* sp = wanted[i + 1][0];
+      ggml_tensor* mul = wanted[i + 2][0];
+      const ggml_tensor* c = mul->src[0] == sp ? mul->src[1] : mul->src[0];
+      if (!overlaps(mul, add->src[1], false) && !overlaps(mul, c, false) &&
+          !overlaps(mul, add->src[0], true)) {
+        const std::array origins{i, i + 1, i + 2};
+        want.push_back(sp);
+        want.push_back(mul);
+        if (auto e = emit(kAddSoftplusMulName, std::move(want), origins); !e) return e;
+        continue;
+      }
     }
     if (impl.name == kUnaryName && want.size() == 1 && i + 1 < plan_.steps.size() &&
         !consumed[i + 1] && registry_.at(plan_.steps[i + 1].implementation).name == kMulName &&
@@ -7606,12 +7699,20 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
       if (!measuring)
         valid = CheckMlpGeluF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3],
                                 step.nodes[4]);
+    } else if (step.implementation == kAddRmsNormMulName) {
+      if (step.nodes.size() != 3)
+        return Refused("an add/norm fusion without its three nodes");
+      if (!measuring) valid = CheckAddRmsNormMul(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kAddRmsNormMulBf16Name ||
                step.implementation == kAddRmsNormMulBf16ElideName) {
       if (step.nodes.size() != 4)
         return Refused("an add/norm/BF16 conversion without its four nodes");
       if (!measuring)
         valid = CheckAddRmsNormMulBf16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
+    } else if (step.implementation == kAddSoftplusMulName) {
+      if (step.nodes.size() != 3)
+        return Refused("an add/softplus/mul triple without its three nodes");
+      if (!measuring) valid = CheckAddSoftplusMul(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.implementation == kSigmoidMulName) {
       if (step.nodes.size() != 2) return Refused("a sigmoid/mul pair without its two nodes");
       if (!measuring) valid = CheckSigmoidMul(step.nodes[0], step.nodes[1]);

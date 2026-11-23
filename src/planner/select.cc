@@ -855,7 +855,8 @@ std::optional<NumericalQualification> SelectionView::Qualification(
   const bool product_contract = (change == NumericalChange::kBlock32I16ProductInput ||
                                  change == NumericalChange::kQ8VectorReduction ||
                                  change == NumericalChange::kMxfp8ProductInput ||
-                                 change == NumericalChange::kTf32ProductInput) &&
+                                 change == NumericalChange::kTf32ProductInput ||
+                                 change == NumericalChange::kBf16VectorProductInput) &&
                                 product_node;
   const auto weight = ResolveWeightOperand(graph, node, weight_operand);
   const bool viewed_weight = product_node && weight_operand < node.nsrc &&

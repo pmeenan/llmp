@@ -1,0 +1,13 @@
+{
+  "format": "llmp-logit-bounds/1",
+  "note": "F12 q38-27b-mlx short vs TensorFold reference (registered baseline bounds from ~/.local/share/llmp/m35-f12-mlx/q/compare-native-q38-27b-mlx-short-vs-tf.json)",
+  "bounds": {
+    "expected_targets": 1023,
+    "near_tie": 0.5,
+    "max_hard_mismatches": 3,
+    "max_abs_ppl_delta_pct": 0.5,
+    "max_mean_abs_nll_diff": 0.035,
+    "min_top1_agreement": 0.96,
+    "min_topk_overlap": 0.96
+  }
+}

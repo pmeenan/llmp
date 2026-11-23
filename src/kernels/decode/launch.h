@@ -35,6 +35,7 @@ enum class Template : std::uint8_t {
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
   kDequantGemm,      // prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a; GGML NVFP4,
                      // Q35PF)
+  kDequantGemmGlu,   // prefill: fused affine gate+up+SwiGLU dense MMA pipe (F12-MLX-SPEED)
   kFp8Gemm,          // declared-W8A8 block FP8 prefill: FP8 input, CUTLASS FP8 MMA (FP8P)
   kFp8GluGemm,       // the same over a GLU's output, quantized as computed (XM4)
   kFp8GemmAdd,       // the same plus a residual in the epilogue (XM4)
@@ -198,6 +199,9 @@ struct Args {
   // tests only): 0 the device's choice, 16 or 32 (32 only past 8 columns, five
   // or more rows, plain products with the tensor-core form; elsewhere 16).
   std::uint32_t vector_mtile = 0;
+  // F12-MLX-SPEED: D-126 gated single-part BF16 input rounding for 4-bit
+  // bias-mode BF16 affine vector decode (NumericalChange::kBf16VectorProductInput).
+  bool bf16_input_truncation = false;
 };
 
 // The affine tensor-core form's prepared input (F11-2d): for each input,
@@ -303,6 +307,7 @@ Status CheckGemm(const GemmArgs& args, Stream stream);
 bool AffineDensePipeFits(const Operand& w);
 std::uint32_t AffineDeviceArch();
 Status LaunchAffineDensePipe(const Args& args, Stream stream);
+Status LaunchAffineDensePipeGlu(const Args& args, Stream stream);
 
 using Launcher = Status (*)(const Args& args, Stream stream);
 

@@ -390,6 +390,8 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_branch", kElidesNothing},
     {"block32_i16_product", kElidesNothing},
     {"tf32_product", kElidesNothing},
+    {"bf16_vector_product", kElidesNothing},
+    {"bf16_vector_glu", kElidesNothing},
     {"f16_attention_operands", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
     {"shared_fp8_inputs", kElidesNothing},
@@ -8210,6 +8212,12 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"tf32_product",
        "PlannerPatternCoverageTest.Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority",
        "PlannerPatternCoverageTest.Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority"},
+      {"bf16_vector_product",
+       "PlannerPatternCoverageTest.Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority",
+       "PlannerPatternCoverageTest.Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority"},
+      {"bf16_vector_glu",
+       "PlannerPatternCoverageTest.Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority",
+       "PlannerPatternCoverageTest.Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority"},
       {"f16_attention_operands",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate",
        "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate"},
@@ -8790,6 +8798,122 @@ TEST(PlannerPatternTest, GeluTanhApproxRequiresNumericalGrant) {
   const auto plan_yes =
       NumericalPlanOf(std::move(*g), *reg, Policy{}, {NumericalChange::kGeluTanhApprox});
   EXPECT_EQ(std::ranges::count(plan_yes.applied, "gelu_tanh_approx", &Applied::pattern), 1);
+}
+
+TEST(PlannerPatternCoverageTest, Bf16VectorProductAndGluRequireAffineSplitAndExplicitAuthority) {
+  auto prod_cap = Any(ir::Primitive(Op::kMatMul));
+  prod_cap.product_arithmetic = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() >= sizeof(ir::ProductParams)) {
+      ir::ProductParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return ir::ProductArithmetic::kBf16F32;
+    }
+    return ir::ProductArithmetic::kImplementation;
+  };
+  auto glu_cap = Any(ir::Fused(FusedKind::kMatMulGlu));
+  glu_cap.product_arithmetic = +[](const ex::CapabilityQuery& q) {
+    if (q.params.size() >= sizeof(ir::GluParams)) {
+      ir::GluParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return ir::ProductArithmetic::kBf16F32;
+    }
+    return ir::ProductArithmetic::kImplementation;
+  };
+  std::vector implementations{
+      Fake("t.product", prod_cap),
+      Fake("t.glu", Any(ir::Primitive(Op::kGlu))),
+      Fake("t.mmglu", glu_cap),
+  };
+  const auto registry = Registry(std::move(implementations));
+  const auto affine_desc = [](bool f16_act, bool zero_point, std::uint8_t bits) {
+    format::TensorFormat f{};
+    f.encoding = Encoding::kAffine;
+    f.layout = Layout::kSplit;
+    f.params.bits = bits;
+    f.params.group = 64;
+    f.params.scale = format::AffineScale::kBF16;
+    f.params.f16_activations = f16_act;
+    f.params.zero_point = zero_point;
+    f.shape = ir::ShapeOf({128, 128});
+    return f;
+  };
+  const auto make_plain = [&](std::uint64_t rows, bool f16_act = false, bool zp = false,
+                              std::uint8_t bits = 4) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w = b.Weight(affine_desc(f16_act, zp, bits), W(0));
+    const auto x = b.Input(F32({128, rows}));
+    b.Output(b.MatMul(w, x));
+    return Finish(b);
+  };
+  const auto make_glu = [&](std::uint64_t rows, bool f16_act = false, bool zp = false) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto wg = b.Weight(affine_desc(f16_act, zp, 4), W(0));
+    const auto wu = b.Weight(affine_desc(f16_act, zp, 4), W(1));
+    const auto x = b.Input(F32({128, rows}));
+    b.Output(b.Fused(FusedKind::kMatMulGlu, std::array{wg, wu, x},
+                     ir::GluParams{.kind = ir::GluKind::kSwiGlu})[0]);
+    return Finish(b);
+  };
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kBf16VectorProductInput};
+
+  // Positive + no-authority refusal for plain product.
+  {
+    const auto g = make_plain(4);
+    const auto planned = PlanOf(g.Clone(), registry, candidate);
+    ASSERT_EQ(planned.applied.size(), 1U);
+    EXPECT_EQ(planned.applied[0].pattern, "bf16_vector_product");
+    EXPECT_TRUE(planned.applied[0].numerical_candidate);
+    const auto defaults = PlanOf(g.Clone(), registry);
+    EXPECT_TRUE(defaults.applied.empty());
+  }
+  // Positive + no-authority refusal for fused MatMulGlu.
+  {
+    const auto g = make_glu(4);
+    const auto planned = PlanOf(g.Clone(), registry, candidate);
+    ASSERT_EQ(planned.applied.size(), 1U);
+    EXPECT_EQ(planned.applied[0].pattern, "bf16_vector_glu");
+    EXPECT_TRUE(planned.applied[0].numerical_candidate);
+    const auto defaults = PlanOf(g.Clone(), registry);
+    EXPECT_TRUE(defaults.applied.empty());
+  }
+  // Refusals: row_invariant verify plans, f16_activations, zero_point, 8-bit, rows > 16.
+  const auto pat_prod = FindPattern("bf16_vector_product");
+  const auto pat_glu = FindPattern("bf16_vector_glu");
+  ASSERT_NE(pat_prod, nullptr);
+  ASSERT_NE(pat_glu, nullptr);
+  const SelectionView view(registry, kDevice, candidate, false, false);
+  const SelectionView verify_view(registry, kDevice, candidate, true, false);
+  for (const auto& bad : std::array{make_plain(4, true, false, 4), make_plain(4, false, true, 4),
+                                    make_plain(4, false, false, 8), make_plain(32)}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pat_prod->match(ctx, ir::NodeId{i}));
+  }
+  {
+    const auto g = make_plain(4);
+    const MatchContext ctx(g, verify_view);
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i)
+      if (g.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pat_prod->match(ctx, ir::NodeId{i}));
+  }
+  for (const auto& bad : std::array{make_glu(4, true, false), make_glu(4, false, true),
+                                    make_glu(32)}) {
+    const MatchContext ctx(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Fused(FusedKind::kMatMulGlu))
+        EXPECT_FALSE(pat_glu->match(ctx, ir::NodeId{i}));
+  }
+  {
+    const auto g = make_glu(4);
+    const MatchContext ctx(g, verify_view);
+    for (std::uint32_t i = 0; i < g.nodes().size(); ++i)
+      if (g.node(ir::NodeId{i}).key == ir::Fused(FusedKind::kMatMulGlu))
+        EXPECT_FALSE(pat_glu->match(ctx, ir::NodeId{i}));
+  }
 }
 
 }  // namespace

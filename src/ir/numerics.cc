@@ -33,6 +33,8 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "f16_attention_intermediates";
     case NumericalChange::kGeluTanhApprox:
       return "gelu_tanh_approx";
+    case NumericalChange::kBf16VectorProductInput:
+      return "bf16_vector_product_input";
   }
   return {};
 }

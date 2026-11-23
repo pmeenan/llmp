@@ -597,7 +597,8 @@ inline constexpr float kSwiGluOaiAlpha = 1.702f;
 struct GluParams {
   GluKind kind = GluKind::kSwiGlu;
   bool swapped = false;  // a single source's halves: up, then gate
-  std::array<std::uint8_t, 2> reserved{};
+  ProductArithmetic arithmetic = ProductArithmetic::kImplementation;
+  std::uint8_t reserved = 0;
   float limit = 0.0f;     // kSwiGluClamp's, kSwiGluOai's, and kSwiGluSoftcap's gate cap
   float up_limit = 0.0f;  // kSwiGluSoftcap's up cap
 };

@@ -11853,4 +11853,126 @@ TEST_F(GgmlExtOpsTest, Relu2CoversVec4ScalarTailViewsSpecialValuesAndRefusesOver
   EXPECT_FALSE(kg::CheckRelu2(toverlap).has_value());
 }
 
+TEST_F(GgmlExtOpsTest, AddRmsNormMulMatchesReferenceAndRejectsInvalid) {
+  constexpr float kEps = 1e-6f;
+  for (const std::int64_t width : {std::int64_t{64}, std::int64_t{5120}, std::int64_t{77}}) {
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}}) {
+      SCOPED_TRACE(std::format("width={} rows={}", width, rows));
+      const auto n = static_cast<std::size_t>(width * rows);
+      const std::vector<float> av = Normal(1301, n, 1.5f);
+      const std::vector<float> bv = Normal(1302, n, 1.5f);
+      const std::vector<float> wv = Normal(1303, static_cast<std::size_t>(width), 1.0f);
+      ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), av);
+      ggml_tensor* tb = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), bv);
+      ggml_tensor* tw = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width), wv);
+      ggml_tensor* add = Place(ggml_add(c(), ta, tb));
+      ggml_tensor* norm = Place(ggml_rms_norm(c(), add, kEps));
+      ggml_tensor* mul = Place(ggml_mul(c(), norm, tw));
+      ASSERT_TRUE(kg::AddRmsNormMulPairs(add, norm, mul));
+      ASSERT_TRUE(kg::CheckAddRmsNormMul(add, norm, mul));
+      Launched(kg::RunAddRmsNormMul(launch(), add, norm, mul), "add_rms_norm_mul");
+
+      std::vector<double> want_add(n);
+      std::vector<double> want_mul(n);
+      for (std::int64_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (std::int64_t j = 0; j < width; ++j) {
+          const auto idx = static_cast<std::size_t>((r * width) + j);
+          const double h = static_cast<double>(av[idx]) + static_cast<double>(bv[idx]);
+          want_add[idx] = h;
+          ss += h * h;
+        }
+        const double scale = 1.0 / std::sqrt((ss / static_cast<double>(width)) + kEps);
+        for (std::int64_t j = 0; j < width; ++j) {
+          const auto idx = static_cast<std::size_t>((r * width) + j);
+          want_mul[idx] = want_add[idx] * scale * static_cast<double>(wv[static_cast<std::size_t>(j)]);
+        }
+      }
+      ExpectNmse(Download(add), want_add, kDefaultNmse, "add_rms_norm_mul add");
+      ExpectNmse(Download(mul), want_mul, kDefaultNmse, "add_rms_norm_mul mul");
+
+      // Exact in-place reuse of a for add is allowed and matches reference.
+      ggml_tensor* ta2 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), av);
+      ggml_tensor* add2 = ggml_add(c(), ta2, tb);
+      add2->data = ta2->data;
+      ggml_tensor* norm2 = Place(ggml_rms_norm(c(), add2, kEps));
+      ggml_tensor* mul2 = Place(ggml_mul(c(), norm2, tw));
+      ASSERT_TRUE(kg::CheckAddRmsNormMul(add2, norm2, mul2));
+      Launched(kg::RunAddRmsNormMul(launch(), add2, norm2, mul2), "add_rms_norm_mul in-place");
+      ExpectNmse(Download(add2), want_add, kDefaultNmse, "add_rms_norm_mul in-place add");
+      ExpectNmse(Download(mul2), want_mul, kDefaultNmse, "add_rms_norm_mul in-place mul");
+
+      // Rejects output aliasing between add and mul, and output aliasing weight.
+      ggml_tensor* bad_mul = ggml_mul(c(), norm, tw);
+      bad_mul->data = add->data;
+      EXPECT_EQ(FailedCode(kg::CheckAddRmsNormMul(add, norm, bad_mul)), KernelError::kRejected);
+      bad_mul->data = tw->data;
+      EXPECT_EQ(FailedCode(kg::CheckAddRmsNormMul(add, norm, bad_mul)), KernelError::kRejected);
+    }
+  }
+}
+
+TEST_F(GgmlExtOpsTest, AddSoftplusMulMatchesReferenceAndRejectsInvalid) {
+  constexpr std::int64_t kNe0 = 48;
+  constexpr std::int64_t kRows = 7;
+  const auto n = static_cast<std::size_t>(kNe0 * kRows);
+  const std::vector<float> av = Normal(1311, n, 4.0f);
+  const std::vector<float> bv_bcast = Normal(1312, static_cast<std::size_t>(kNe0), 2.0f);
+  const std::vector<float> cv_bcast = Normal(1313, static_cast<std::size_t>(kNe0), 1.5f);
+  const std::vector<float> bv_full = Normal(1314, n, 2.0f);
+  const std::vector<float> cv_full = Normal(1315, n, 1.5f);
+
+  for (const bool bcast : {true, false}) {
+    SCOPED_TRACE(bcast ? "broadcast" : "same_shape");
+    ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kNe0, kRows), av);
+    ggml_tensor* tb = bcast ? Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kNe0), bv_bcast)
+                            : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kNe0, kRows), bv_full);
+    ggml_tensor* tc = bcast ? Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kNe0), cv_bcast)
+                            : Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kNe0, kRows), cv_full);
+    ggml_tensor* add = Place(ggml_add(c(), ta, tb));
+    ggml_tensor* sp = Place(ggml_softplus(c(), add));
+    ggml_tensor* mul = Place(ggml_mul(c(), sp, tc));
+    ASSERT_TRUE(kg::AddSoftplusMulPairs(add, sp, mul));
+    ASSERT_TRUE(kg::CheckAddSoftplusMul(add, sp, mul));
+    Launched(kg::RunAddSoftplusMul(launch(), add, sp, mul), "add_softplus_mul");
+
+    std::vector<double> want(n);
+    const auto& bv = bcast ? bv_bcast : bv_full;
+    const auto& cv = bcast ? cv_bcast : cv_full;
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t col = i % static_cast<std::size_t>(kNe0);
+      const double s = static_cast<double>(av[i]) + static_cast<double>(bv[bcast ? col : i]);
+      const double sv = (s > 20.0) ? s : std::log1p(std::exp(s));
+      want[i] = sv * static_cast<double>(cv[bcast ? col : i]);
+    }
+    ExpectNmse(Download(mul), want, kDefaultNmse, "add_softplus_mul");
+
+    // In-place reuse of a for mul is allowed and matches reference.
+    ggml_tensor* ta2 = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kNe0, kRows), av);
+    ggml_tensor* add2 = Place(ggml_add(c(), ta2, tb));
+    ggml_tensor* sp2 = Place(ggml_softplus(c(), add2));
+    ggml_tensor* mul2 = ggml_mul(c(), sp2, tc);
+    mul2->data = ta2->data;
+    ASSERT_TRUE(kg::CheckAddSoftplusMul(add2, sp2, mul2));
+    Launched(kg::RunAddSoftplusMul(launch(), add2, sp2, mul2), "add_softplus_mul in-place");
+    ExpectNmse(Download(mul2), want, kDefaultNmse, "add_softplus_mul in-place");
+  }
+
+  // Rejects self-operand mul(sp, sp) and mul(sp, add), overlap with b/c, and non-F32.
+  ggml_tensor* ta = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kNe0, kRows), av);
+  ggml_tensor* tb = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kNe0), bv_bcast);
+  ggml_tensor* tc = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kNe0), cv_bcast);
+  ggml_tensor* add = Place(ggml_add(c(), ta, tb));
+  ggml_tensor* sp = Place(ggml_softplus(c(), add));
+  ggml_tensor* mul_self_sp = Place(ggml_mul(c(), sp, sp));
+  EXPECT_FALSE(kg::AddSoftplusMulPairs(add, sp, mul_self_sp));
+  EXPECT_EQ(FailedCode(kg::CheckAddSoftplusMul(add, sp, mul_self_sp)), KernelError::kRejected);
+  ggml_tensor* mul_self_add = Place(ggml_mul(c(), sp, add));
+  EXPECT_FALSE(kg::AddSoftplusMulPairs(add, sp, mul_self_add));
+  EXPECT_EQ(FailedCode(kg::CheckAddSoftplusMul(add, sp, mul_self_add)), KernelError::kRejected);
+  ggml_tensor* mul_overlap_c = ggml_mul(c(), sp, tc);
+  mul_overlap_c->data = tc->data;
+  EXPECT_EQ(FailedCode(kg::CheckAddSoftplusMul(add, sp, mul_overlap_c)), KernelError::kRejected);
+}
+
 }  // namespace

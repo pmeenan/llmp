@@ -31,6 +31,9 @@ enum class NumericalChange : std::uint8_t {
   // Exact-erf GELU replaced by tanh-approximate GELU (enabling fused cuBLASLt
   // CUBLASLT_EPILOGUE_GELU_BIAS into F16, D-126, speech pipelines).
   kGeluTanhApprox,
+  // 4-bit bias-mode BF16 affine vector decode with single-part BF16 input
+  // rounding instead of 2-part F16 prescale (F12-MLX-SPEED).
+  kBf16VectorProductInput,
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

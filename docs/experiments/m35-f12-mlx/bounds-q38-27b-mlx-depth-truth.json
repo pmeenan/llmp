@@ -1,0 +1,11 @@
+{
+  "format": "llmp-logit-bounds/1",
+  "note": "F12 q38-27b-mlx depth vs BF16 transformers truth (registered baseline bounds from ~/.local/share/llmp/m35-f12-mlx/q/compare-native-q38-27b-mlx-depth-vs-truth.json)",
+  "bounds": {
+    "expected_targets": 9215,
+    "near_tie": 0.5,
+    "max_hard_mismatches": 540,
+    "max_abs_ppl_delta_pct": 4.26,
+    "max_mean_abs_nll_diff": 0.259
+  }
+}

@@ -2024,9 +2024,11 @@ Outputs DecomposeMatMulGlu(D& d, const ParamBytes& params) {
   if (!d.need(3, 3)) {
     return {};
   }
-  const auto p = Get<GluParams>(params);
-  const TensorId gate = b.MatMul(d.s(0), d.s(2));
-  const TensorId up = b.MatMul(d.s(1), d.s(2));
+  auto p = Get<GluParams>(params);
+  const ProductParams mp{.arithmetic = p.arithmetic};
+  p.arithmetic = ProductArithmetic::kImplementation;
+  const TensorId gate = b.MatMul(d.s(0), d.s(2), mp);
+  const TensorId up = b.MatMul(d.s(1), d.s(2), mp);
   return One(b.Glu(gate, up, p));
 }
 

@@ -831,6 +831,12 @@ std::expected<void, KernelFailure> CheckRmsNormMulBf16(const ggml_tensor* norm,
 std::expected<void, KernelFailure> RunRmsNormMulBf16(LaunchContext& launch, ggml_tensor* norm,
                                                      ggml_tensor* mul, ggml_tensor* bf16,
                                                      bool write_mul);
+bool AddRmsNormMulPairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul);
+std::expected<void, KernelFailure> CheckAddRmsNormMul(const ggml_tensor* add,
+                                                      const ggml_tensor* norm,
+                                                      const ggml_tensor* mul);
+std::expected<void, KernelFailure> RunAddRmsNormMul(LaunchContext& launch, ggml_tensor* add,
+                                                    ggml_tensor* norm, ggml_tensor* mul);
 bool AddRmsNormMulBf16Pairs(const ggml_tensor* add, const ggml_tensor* norm, const ggml_tensor* mul,
                             const ggml_tensor* bf16);
 std::expected<void, KernelFailure> CheckAddRmsNormMulBf16(const ggml_tensor* add,
@@ -842,6 +848,7 @@ std::expected<void, KernelFailure> RunAddRmsNormMulBf16(LaunchContext& launch, g
                                                         ggml_tensor* bf16, bool write_mul);
 inline constexpr std::string_view kRmsNormMulBf16Name = "llmp.rms_norm_mul_bf16";
 inline constexpr std::string_view kRmsNormMulBf16ElideName = "llmp.rms_norm_mul_bf16.elide";
+inline constexpr std::string_view kAddRmsNormMulName = "llmp.add_rms_norm_mul";
 inline constexpr std::string_view kAddRmsNormMulBf16Name = "llmp.add_rms_norm_mul_bf16";
 inline constexpr std::string_view kAddRmsNormMulBf16ElideName = "llmp.add_rms_norm_mul_bf16.elide";
 
@@ -851,6 +858,13 @@ bool SigmoidMulPairs(const ggml_tensor* sig, const ggml_tensor* mul);
 std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const ggml_tensor* mul);
 std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_tensor* sig,
                                                  ggml_tensor* mul);
+bool AddSoftplusMulPairs(const ggml_tensor* add, const ggml_tensor* sp, const ggml_tensor* mul);
+std::expected<void, KernelFailure> CheckAddSoftplusMul(const ggml_tensor* add,
+                                                       const ggml_tensor* sp,
+                                                       const ggml_tensor* mul);
+std::expected<void, KernelFailure> RunAddSoftplusMul(LaunchContext& launch, ggml_tensor* add,
+                                                     ggml_tensor* sp, ggml_tensor* mul);
+inline constexpr std::string_view kAddSoftplusMulName = "llmp.add_softplus_mul";
 inline constexpr std::string_view kSigmoidMulName = "llmp.sigmoid_mul";
 bool SigmoidMulBf16Pairs(const ggml_tensor* sig, const ggml_tensor* mul, const ggml_tensor* bf16);
 std::expected<void, KernelFailure> CheckSigmoidMulBf16(const ggml_tensor* sig,

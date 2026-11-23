@@ -104,6 +104,7 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount
      "prepare_i16",
      "prepared_i16_product",
      "dequant_gemm",
+     "dequant_gemm_glu",
      "fp8_gemm",
      "fp8_glu_gemm",
      "fp8_gemm_add",
@@ -272,6 +273,33 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   }
   return AcceptsProduct(q);
 }
+bool AcceptsDequantGemmGlu(const execution::CapabilityQuery& q) {
+  if (q.op != ir::Fused(ir::FusedKind::kMatMulGlu)) return false;
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  const auto* x = Operand(q, 2);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  if (!gate || !up || !AffineGroupedPipeArch(*gate, q.arch) || !AffineGroupedPipeArch(*up, q.arch))
+    return false;
+  if (gate->params.tensor_scale || up->params.tensor_scale) return false;
+  if (gate->params.group != up->params.group || gate->params.scale != up->params.scale)
+    return false;
+  const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
+  if (!Accepts(q, /*allow_bf16_out=*/bf16_y)) return false;
+  if (q.params.size() >= sizeof(ir::GluParams)) {
+    ir::GluParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.kind != ir::GluKind::kSwiGlu || p.swapped) return false;
+  }
+  if (!x || x->ne[0] == 0 || gate->ne[0] == 0) return true;
+  if (up->ne != gate->ne) return false;
+  const bool bf16_x = x->encoding == Encoding::kBF16;
+  if (bf16_x ? !Packed(*x, 2) : !ProductRows(*x)) return false;
+  if (x->ne[0] != gate->ne[0] || x->ne[2] % gate->ne[2] || x->ne[3] % gate->ne[3]) return false;
+  if (y && y->ne[0] && (y->ne != std::array{gate->ne[1], x->ne[1], x->ne[2], x->ne[3]}))
+    return false;
+  return true;
+}
 bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out) {
   if (!Accepts(q, allow_bf16_out)) return false;
   const bool glu = q.op == ir::Fused(ir::FusedKind::kMatMulGlu);
@@ -286,6 +314,10 @@ bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out
   if (!ProductRows(*x) || x->ne[0] != w->ne[0] || x->ne[2] % w->ne[2] || x->ne[3] % w->ne[3])
     return false;
   if (y && y->ne[0] && (y->ne != std::array{w->ne[1], x->ne[1], x->ne[2], x->ne[3]})) return false;
+  const auto affine_bf16_vector = [](const execution::OperandFormat& o) {
+    return o.encoding == Encoding::kAffine && o.layout == Layout::kSplit &&
+           !o.params.f16_activations && !o.params.zero_point && o.params.bits == 4;
+  };
   if (glu) {
     const auto* up = Operand(q, 1);
     if (!up || up->ne != w->ne) return false;
@@ -294,11 +326,19 @@ bool AcceptsProductImpl(const execution::CapabilityQuery& q, bool allow_bf16_out
       std::memcpy(&p, q.params.data(), sizeof(p));
       if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(ir::GluKind::kSwiGluClamp))
         return false;
+      if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
+          !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && !q.row_invariant &&
+            q.rows <= kMaxVectorRows && affine_bf16_vector(*w) && affine_bf16_vector(*up)))
+        return false;
     }
   } else if (q.params.size() >= sizeof(ir::ProductParams)) {
     ir::ProductParams p{};
     std::memcpy(&p, q.params.data(), sizeof(p));
     if (p.hint != ir::ProductHint::kNone) return false;
+    if (p.arithmetic != ir::ProductArithmetic::kImplementation &&
+        !(p.arithmetic == ir::ProductArithmetic::kBf16F32 && !q.row_invariant &&
+          q.rows <= kMaxVectorRows && affine_bf16_vector(*w)))
+      return false;
   }
   return true;
 }
@@ -696,6 +736,21 @@ bool AcceptsI16(const execution::CapabilityQuery& q) {
 ir::ProductArithmetic I16Arithmetic(const execution::CapabilityQuery&) {
   return ir::ProductArithmetic::kBlock32I16F32;
 }
+ir::ProductArithmetic AffineVectorArithmetic(const execution::CapabilityQuery& q) {
+  if (q.row_invariant || q.rows > kMaxVectorRows) return ir::ProductArithmetic::kImplementation;
+  if (q.op == ir::Fused(ir::FusedKind::kMatMulGlu)) {
+    if (q.params.size() >= sizeof(ir::GluParams)) {
+      ir::GluParams p{};
+      std::memcpy(&p, q.params.data(), sizeof(p));
+      if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return ir::ProductArithmetic::kBf16F32;
+    }
+  } else if (q.params.size() >= sizeof(ir::ProductParams)) {
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.arithmetic == ir::ProductArithmetic::kBf16F32) return ir::ProductArithmetic::kBf16F32;
+  }
+  return ir::ProductArithmetic::kImplementation;
+}
 
 bool AcceptsPrepareI16(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch) || q.k == 0 || q.k >= (1ULL << 30) || q.k % 32 || q.rows == 0 ||
@@ -923,6 +978,9 @@ std::string TemplateText(Template t, std::string_view mma) {
           "cublasGemmEx (CUBLAS_COMPUTE_32F, F32 output, the step program's cuBLAS handle, "
           "default math) into the output",
           mma, kDequantSliceBytes >> 20U);
+    case Template::kDequantGemmGlu:
+      return "AffineDensePipeKernel<kGlu=true>: 256x128x64 fused gate+up+SwiGLU dense MMA pipe "
+             "(BF16 or F32 input and output, F32 accumulation, GgmlFastSwiGlu epilogue)";
     case Template::kFp8Gemm:
       return "QuantizeKernel (the input per row and 128-value group to E4M3 with an F32 scale "
              "max(max |x|, 1e-10) / 448, satfinite round to nearest) into the call's scratch, "
@@ -1076,6 +1134,10 @@ Declared Declare(const Bound& b) {
                  {}};
       d.rule_count = 2;
       break;
+    case Template::kDequantGemmGlu:
+      d.rules = {WeightRule(0, b.gate), WeightRule(1, b.up), DenseRule(2, kF32OrBf16)};
+      d.rule_count = 3;
+      break;
     case Template::kFp8Gemm:
     case Template::kFp4Gemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
@@ -1167,6 +1229,8 @@ const std::vector<Declared>& Table() {
             id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms &&
             id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
+        if (static_cast<Template>(j) == Template::kDequantGemmGlu && id != DecoderId::kAffineSplit)
+          continue;
         if ((static_cast<Template>(j) == Template::kFp8Gemm ||
              static_cast<Template>(j) == Template::kFp8GluGemm ||
              static_cast<Template>(j) == Template::kFp8GemmAdd ||
@@ -1241,6 +1305,8 @@ Implementation Declaration(const Declared& d) {
       c.accepts = &AcceptsVector;
       c.priority = 3;
       if (d.bound.gate == DecoderId::kQ8_0Blocks) c.priority_for = &Q8VectorPriority;
+      if (d.bound.gate == DecoderId::kAffineSplit && d.bound.by_rows)
+        c.product_arithmetic = &AffineVectorArithmetic;
       break;
     case Template::kVectorQ8:
       c.op = ir::Primitive(ir::Op::kMatMul);
@@ -1297,6 +1363,21 @@ Implementation Declaration(const Declared& d) {
       c.expansion = execution::Expansion::kTransientWorkspace;
       c.row_invariant = false;
       c.priority = 4;
+      break;
+    case Template::kDequantGemmGlu:
+      c.op = ir::Fused(ir::FusedKind::kMatMulGlu);
+      c.fusion_needs_measurement = false;
+      c.shape.min_rows = kDequantGemmMinRows;
+      c.shape.max_rows = kMaxMatrixRows;
+      c.accepts = &AcceptsDequantGemmGlu;
+      c.product_arithmetic = &DequantGemmArithmetic;
+      c.device.min_arch = 121;
+      c.device.max_arch = 121;
+      c.device.needs = execution::kBf16Mma;
+      c.expansion = execution::Expansion::kTransientWorkspace;
+      c.row_invariant = false;
+      c.priority = 5;
+      operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
       break;
     case Template::kFp8Gemm:
       // A checkpoint-declared W8A8 weight's own arithmetic (its input
@@ -1436,6 +1517,9 @@ Implementation Declaration(const Declared& d) {
       c.fusion_needs_measurement = DecoderEncoding(d.bound.gate) != Encoding::kAffine;
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVector;
+      if (d.bound.gate == DecoderId::kAffineSplit && d.bound.up == DecoderId::kAffineSplit &&
+          d.bound.by_rows)
+        c.product_arithmetic = &AffineVectorArithmetic;
       operation = llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
       break;
     case Template::kVectorGluQ8:

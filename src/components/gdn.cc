@@ -637,11 +637,13 @@ const ComponentDef& AttentionGdn() {
   // their rounded results.
   static constexpr std::array kBf16ResultRoles{std::string_view{"qkv"}, std::string_view{"gate"}};
   static constexpr std::array kBf16ResultWeights{format::Encoding::kMxfp8};
-  static constexpr std::array kBf16Fp8ResultWeights{format::Encoding::kFp8Scaled};
+  static constexpr std::array kBf16Fp8ResultWeights{format::Encoding::kFp8Scaled,
+                                                    format::Encoding::kAffine};
   static constexpr std::array<std::string_view, 2> kI16ProductRoles{"qkv", "gate"};
   // G5: the F32 products measured quality-neutral under TF32 multiplicands
   // (docs/experiments/m35-g5-tf32); the evidence names the roles and shapes.
   static constexpr std::array<std::string_view, 2> kTf32ProductRoles{"alpha", "beta"};
+  static constexpr std::array kAffineEncodings{format::Encoding::kAffine};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -679,6 +681,12 @@ const ComponentDef& AttentionGdn() {
                     .roles = kTf32ProductRoles,
                     .encodings = numerics::kFloatEncodings,
                     .when = kSigmoidGate},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = kAffineEncodings,
+                    .when = kSiluGate},
   };
   static const ComponentDef def{
       .kind = "attention.gdn",

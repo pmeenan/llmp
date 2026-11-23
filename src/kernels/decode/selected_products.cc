@@ -71,6 +71,7 @@ struct SingleGeometry : ActivationGeometry {
   ExtraActivation up{};
   ExtraActivation c{};
   ir::GluParams glu{};
+  bool bf16_input_truncation = false;
 };
 bool Fp8Template(Template t) {
   return t == Template::kFp8Gemm || t == Template::kFp8GluGemm || t == Template::kFp8GemmAdd ||
@@ -96,6 +97,7 @@ struct GluGeometry : ActivationGeometry {
   WeightGeometry gate;
   WeightGeometry up;
   ir::GluParams glu{};
+  bool bf16_input_truncation = false;
 };
 bool InputRows(const ir::TensorDesc& desc) {
   return ProductRowsExtent(desc.shape().ne, desc.nb).has_value();
@@ -278,6 +280,12 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     if (arithmetic != ir::ProductArithmetic::kImplementation &&
         arithmetic != ir::ProductArithmetic::kBf16F32)
       return Reject("dequant GEMM supports only implementation or BF16-F32 arithmetic");
+  } else if (tmpl == Template::kVector &&
+             DecoderOf(g.weight.format) == DecoderId::kAffineSplit &&
+             !g.weight.format.params.f16_activations && !g.weight.format.params.zero_point &&
+             g.weight.format.params.bits == 4 &&
+             arithmetic == ir::ProductArithmetic::kBf16F32) {
+    g.bf16_input_truncation = true;
   } else if (arithmetic != ir::ProductArithmetic::kImplementation) {
     return Reject("ordinary decode product does not implement explicit I16 arithmetic");
   }
@@ -378,7 +386,7 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   return g;
 }
 
-std::expected<GluGeometry, Failure> ShapeGlu(const ir::Node& node,
+std::expected<GluGeometry, Failure> ShapeGlu(Template tmpl, const ir::Node& node,
                                              std::span<const SelectedOperand> inputs,
                                              std::span<const SelectedOperand> outputs) {
   if (node.key != ir::Fused(ir::FusedKind::kMatMulGlu) || node.nsrc != 3 || node.nout != 1 ||
@@ -394,6 +402,7 @@ std::expected<GluGeometry, Failure> ShapeGlu(const ir::Node& node,
   const auto& y = outputs[0];
 
   GluGeometry g;
+  g.tmpl = tmpl;
   g.glu = glu;
 
   auto gate_ok = CheckWeight(gate_in, g.gate);
@@ -408,10 +417,26 @@ std::expected<GluGeometry, Failure> ShapeGlu(const ir::Node& node,
   g.k = g.gate.format.shape.ne[0];
   g.outputs = g.gate.format.shape.ne[1];
 
-  if (x.desc.format.encoding != format::Encoding::kF32 ||
-      x.desc.format.layout != format::Layout::kDense || !InputRows(x.desc) || !x.parts.empty() ||
+  if (g.glu.arithmetic == ir::ProductArithmetic::kBf16F32) {
+    if (tmpl != Template::kVectorGlu || DecoderOf(g.gate.format) != DecoderId::kAffineSplit ||
+        DecoderOf(g.up.format) != DecoderId::kAffineSplit ||
+        g.gate.format.params.f16_activations || g.up.format.params.f16_activations ||
+        g.gate.format.params.zero_point || g.up.format.params.zero_point ||
+        g.gate.format.params.bits != 4 || g.up.format.params.bits != 4)
+      return Reject("vector_glu BF16-F32 arithmetic requires 4-bit bias-mode BF16 affine weights");
+    g.bf16_input_truncation = true;
+  } else if (g.glu.arithmetic != ir::ProductArithmetic::kImplementation) {
+    return Reject("selected vector_glu does not implement requested product arithmetic");
+  }
+
+  const bool dense_glu = tmpl == Template::kDequantGemmGlu;
+  const bool bf16_x = dense_glu && x.desc.format.encoding == format::Encoding::kBF16;
+  const bool bf16_y = dense_glu && y.desc.format.encoding == format::Encoding::kBF16;
+  if ((!bf16_x && x.desc.format.encoding != format::Encoding::kF32) ||
+      x.desc.format.layout != format::Layout::kDense ||
+      (bf16_x ? !ir::IsContiguous(x.desc) : !InputRows(x.desc)) || !x.parts.empty() ||
       x.desc.ne(0) != g.k)
-    return Reject("selected vector_glu input x must be contiguous F32 matching K");
+    return Reject("selected vector_glu input x must be contiguous matching K and encoding");
 
   const std::uint64_t total_x_elems = ir::Elements(x.desc.shape());
   if (total_x_elems % g.k != 0)
@@ -420,22 +445,25 @@ std::expected<GluGeometry, Failure> ShapeGlu(const ir::Node& node,
   g.batches2 = x.desc.ne(2);
   g.batches3 = x.desc.ne(3);
 
-  if (g.rows < 1 || g.rows > kMaxVectorRows)
-    return Reject("selected vector_glu requires 1 to 16 rows");
+  const std::uint64_t max_rows = dense_glu ? kMaxMatrixRows : kMaxVectorRows;
+  if (g.rows < 1 || g.rows > max_rows)
+    return Reject("selected vector_glu rows out of range");
 
-  if (y.desc.format.encoding != format::Encoding::kF32 ||
+  if ((!bf16_y && y.desc.format.encoding != format::Encoding::kF32) ||
       y.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(y.desc) ||
       !y.parts.empty() ||
       y.desc.shape().ne != ir::ShapeOf({g.outputs, g.rows, g.batches2, g.batches3}).ne ||
       ir::Elements(y.desc.shape()) != g.outputs * (total_x_elems / g.k))
-    return Reject("selected vector_glu output y must be contiguous F32 matching N and rows");
+    return Reject("selected vector_glu output y must be contiguous matching N, rows and encoding");
 
   g.x = x.tensor;
   g.y = y.tensor;
   if (!g.x || !g.y) return Reject("selected vector_glu activation physical geometry differs");
   const auto xf = g.x.facts(), yf = g.y.facts();
-  if (xf.type != StorageType::kF32 || yf.type != StorageType::kF32 || !yf.contiguous ||
-      static_cast<std::uint64_t>(xf.elements) != total_x_elems ||
+  const StorageType want_x_type = bf16_x ? StorageType::kBF16 : StorageType::kF32;
+  const StorageType want_y_type = bf16_y ? StorageType::kBF16 : StorageType::kF32;
+  if (xf.type != want_x_type || (bf16_x && !xf.contiguous) || yf.type != want_y_type ||
+      !yf.contiguous || static_cast<std::uint64_t>(xf.elements) != total_x_elems ||
       static_cast<std::uint64_t>(yf.elements) != g.outputs * (total_x_elems / g.k))
     return Reject("selected vector_glu activation physical geometry differs");
 
@@ -548,6 +576,7 @@ class BoundCall final : public BoundSelectedCall {
           p.scratch = reinterpret_cast<void*>(workspace_.base);  // act-order gathers (D-133)
           p.scratch_bytes = workspace_.bytes;
           p.vector_path = vector_path_;
+          p.bf16_input_truncation = g.bf16_input_truncation;
           // XM4's one batch (ShapeSingle): the GLU's up and the residual.
           if (g.up.ref && g.up.type == StorageType::kBF16) {
             p.up_bf16 = (*extras)[0];
@@ -611,6 +640,10 @@ class BoundCall final : public BoundSelectedCall {
           const auto offset = (b3 * g.batches2 + b2) * g.rows;
           const auto gate_range = g.gate.Range(MatrixAt(g.gate, b2, b3, g.batches2, g.batches3));
           const auto up_range = g.up.Range(MatrixAt(g.up, b2, b3, g.batches2, g.batches3));
+          const bool bf16_x = g.x_type == StorageType::kBF16;
+          const bool bf16_y = g.y_type == StorageType::kBF16;
+          const std::byte* x_ptr = static_cast<const std::byte*>(x_data) + b2 * g.x_nb[2] +
+                                   b3 * g.x_nb[3];
           GluProduct p{
               .gate = {g.gate.stored_format, std::span(*gate_parts).first(g.gate.count),
                        gate_range.matrix},
@@ -619,19 +652,25 @@ class BoundCall final : public BoundSelectedCall {
               .up_first = up_range.first,
               .outputs = g.outputs,
               .glu = g.glu,
-              .x = reinterpret_cast<const float*>(static_cast<const std::byte*>(x_data) +
-                                                  b2 * g.x_nb[2] + b3 * g.x_nb[3]),
+              .x = bf16_x ? nullptr : reinterpret_cast<const float*>(x_ptr),
+              .x_bf16 = bf16_x ? static_cast<const void*>(x_ptr) : nullptr,
               .rows = g.rows,
-              .x_stride = g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
-              .y = static_cast<float*>(y_data) + offset * g.outputs,
+              .x_stride = g.rows == 1 ? g.k : g.x_nb[1] / (bf16_x ? 2U : sizeof(float)),
+              .y = bf16_y ? nullptr : static_cast<float*>(y_data) + offset * g.outputs,
+              .y_bf16 = bf16_y ? static_cast<void*>(static_cast<std::byte*>(y_data) +
+                                                    offset * g.outputs * 2U)
+                               : nullptr,
               .y_stride = g.outputs,
               .scratch = reinterpret_cast<void*>(workspace_.base),
               .scratch_bytes = workspace_.bytes,
               .vector_path = vector_path_,
+              .bf16_input_truncation = g.bf16_input_truncation,
           };
-          auto status = w4a8_ ? RunNvfp4W4A8Glu(p, *w4a8_, p.scratch, p.scratch_bytes, stream.handle)
-                              : (g.tmpl == Template::kVectorGluQ8 ? RunVectorGluQ8(p, stream.handle)
-                                                                  : RunVectorGlu(p, stream.handle));
+          auto status =
+              w4a8_ ? RunNvfp4W4A8Glu(p, *w4a8_, p.scratch, p.scratch_bytes, stream.handle)
+              : g.tmpl == Template::kDequantGemmGlu ? RunDequantGemmGlu(p, stream.handle)
+              : g.tmpl == Template::kVectorGluQ8    ? RunVectorGluQ8(p, stream.handle)
+                                                    : RunVectorGlu(p, stream.handle);
           if (!status) {
             runtime_.failed = true;
             return std::unexpected(
@@ -665,6 +704,9 @@ class Call final : public SelectedCall {
         g && g->tmpl == Template::kVectorQ8)
       return VectorQ8Scratch(g->k, g->rows);
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
+        g && g->tmpl == Template::kDequantGemmGlu)
+      return g->x_type == StorageType::kBF16 ? 0U : (((g->rows * g->k * 2U) + 255U) / 256U * 256U);
+    if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorGluQ8)
       return VectorQ8Scratch(g->k, g->rows);
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
@@ -691,7 +733,7 @@ class Call final : public SelectedCall {
     // reused by every batch in turn on the call's stream.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && g->tmpl == Template::kVector)
       return AffineVectorScratch(g->weight.format, g->k, g->rows, false);
-    if (const auto* g = std::get_if<GluGeometry>(&geometry_))
+    if (const auto* g = std::get_if<GluGeometry>(&geometry_); g && g->tmpl == Template::kVectorGlu)
       return AffineVectorScratch(g->gate.format, g->k, g->rows, true);
     // Act-order weights' other templates (D-133): the gathered input.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
@@ -708,7 +750,8 @@ class Call final : public SelectedCall {
       return g->tmpl == Template::kVector &&
              AffineVectorScratch(g->weight.format, g->k, g->rows, false) != 0;
     const auto& g = std::get<GluGeometry>(geometry_);
-    return AffineVectorScratch(g.gate.format, g.k, g.rows, true) != 0;
+    return g.tmpl == Template::kVectorGlu &&
+           AffineVectorScratch(g.gate.format, g.k, g.rows, true) != 0;
   }
   bool permuted() const {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
@@ -724,6 +767,9 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorQ8)
       return 2 * g->batches2 * g->batches3;
+    if (const auto* g = std::get_if<GluGeometry>(&geometry_);
+        g && g->tmpl == Template::kDequantGemmGlu)
+      return (g->x_type == StorageType::kBF16 ? 1U : 2U) * g->batches2 * g->batches3;
     if (const auto* g = std::get_if<GluGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorGluQ8)
       return 2 * g->batches2 * g->batches3;
@@ -953,10 +999,10 @@ class Source final : public SelectedSource {
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
-    } else if (bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8) {
-      auto geom = ShapeGlu(node, inputs, outputs);
+    } else if (bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
+               bound->tmpl == Template::kDequantGemmGlu) {
+      auto geom = ShapeGlu(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
-      geom->tmpl = bound->tmpl;
       if (DecoderOf(geom->gate.format) != bound->gate || DecoderOf(geom->up.format) != bound->up)
         return Reject("GLU decoder pair and physical operand formats differ");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation),
@@ -998,7 +1044,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
          bound->tmpl == Template::kVectorQ8 || bound->tmpl == Template::kVectorI16 ||
          bound->tmpl == Template::kVectorGlu || bound->tmpl == Template::kVectorGluQ8 ||
          bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
-         bound->tmpl == Template::kDequantGemm || GemmTemplate(bound->tmpl)) &&
+         bound->tmpl == Template::kDequantGemm || bound->tmpl == Template::kDequantGemmGlu ||
+         GemmTemplate(bound->tmpl)) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }

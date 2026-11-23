@@ -1687,8 +1687,8 @@ Out InferCollectiveCopy(const Ctx& c) {
 
 // The byte offsets InferFused's flag and reserved-byte checks name.
 static_assert(offsetof(ProductParams, reserved) == 2 && offsetof(HcParams, reserved) == 2);
-static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, reserved) == 2 &&
-              offsetof(MoeExpertsParams, glu) == 0 &&
+static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, arithmetic) == 2 &&
+              offsetof(GluParams, reserved) == 3 && offsetof(MoeExpertsParams, glu) == 0 &&
               offsetof(MoeExpertsParams, scale_input) == 16 &&
               offsetof(MoeExpertsParams, ungated_relu2) == 17 &&
               offsetof(MoeExpertsParams, reserved) == 18);
@@ -1847,6 +1847,16 @@ Checked ValidateSplitModulate(const Ctx& c) {
 Checked ValidateFlag1Reserved2(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   return Zero(c, 2, 2);
+}
+Checked ValidateMatMulGlu(const Ctx& c) {
+  LLMP_TRY(Bool(c, 1));
+  LLMP_TRY(Zero(c, 3, 1));
+  const auto p = c.params<GluParams>();
+  if (p.arithmetic != ProductArithmetic::kImplementation &&
+      p.arithmetic != ProductArithmetic::kBf16F32) {
+    return Fail(GraphError::kParams, c, "mul_mat_glu arithmetic must be implementation or bf16_f32");
+  }
+  return {};
 }
 // kMoeExperts: its GLU's flag, scale_input and ungated_relu2, their reserved bytes zero.
 Checked ValidateMoeExperts(const Ctx& c) {

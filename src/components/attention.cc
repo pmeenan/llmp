@@ -2793,6 +2793,7 @@ const ComponentDef& AttentionDense() {
   static constexpr std::array kStatelessNumerical{
       NumericalCondition{.parameter = "stateless", .flag = true}};
   static constexpr std::array<std::string_view, 4> kI16ProductRoles{"q", "k", "v", "output"};
+  static constexpr std::array kAffineEncodings{format::Encoding::kAffine};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -2820,6 +2821,11 @@ const ComponentDef& AttentionDense() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kI16ProductRoles,
                     .encodings = numerics::kI16WeightEncodings},
+      NumericalSite{.semantic = "product.bf16_vector_input",
+                    .change = ir::NumericalChange::kBf16VectorProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = kAffineEncodings},
   };
   static const ComponentDef def{
       .kind = "attention.dense",
