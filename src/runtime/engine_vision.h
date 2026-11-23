@@ -120,9 +120,9 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
 
 // The encoder's input of an image fitted to `width` x `height` (its
 // FitSizeOf): the fixed geometry's rows [1, w h, 3], or a dynamic one's
-// planes [w, h, 3].
+// planes [w, h, 3, frames] (frames = 1 for an image, 2 for a temporal pair).
 components::SpatialShape EncoderInputShape(const VisionContract& contract, std::uint32_t width,
-                                           std::uint32_t height);
+                                           std::uint32_t height, std::uint32_t frames = 1);
 // The rows an image of source size `width` x `height` takes: its fitted
 // size's encoder output (width x height of it), fitted to at most `most`
 // pixels when given (its detail or the context's scale, P3a-3c;
@@ -156,9 +156,10 @@ chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::ui
 // height the frames, channels 1).
 struct VisionImage {
   // NOLINTNEXTLINE(readability-redundant-member-init)
-  std::vector<float> planes{};  // F32 [width * height, channels] (chat::PreprocessImage)
+  std::vector<float> planes{};  // F32 [width * height, channels, frames] (chat::PreprocessImage)
   std::uint32_t pixels = 0;
   std::uint32_t channels = 3;
+  std::uint32_t frames = 1;              // 1 for an image/single frame; 2 for a temporal pair
   std::uint32_t width = 0, height = 0;   // its fitted size (chat::FitSizeOf)
   std::uint32_t rows = 0;                // its encoder rows (EncoderRowsOf)
   std::uint32_t grid_w = 0, grid_h = 0;  // its rows' grid (EncoderGridOf; 0 for a fixed one)
@@ -183,6 +184,11 @@ base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const s
 base::Sha256Digest VideoFrameDigest(const VisionContract& contract,
                                     const base::Sha256Digest& content, bool bidirectional,
                                     std::uint64_t index, chat::FittedSize fitted);
+// A video span's media key (single frame or temporal pair of frames).
+base::Sha256Digest VideoSpanDigest(const VisionContract& contract,
+                                   const base::Sha256Digest& content, bool bidirectional,
+                                   std::span<const std::uint64_t> indices,
+                                   chat::FittedSize fitted);
 // The grid of a frame already at `width` x `height` (each side a multiple
 // of the input's align; no fit of its own).
 std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contract,

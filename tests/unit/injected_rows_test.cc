@@ -367,8 +367,40 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
   // Grids out of order, overlapping or empty are not a map.
   EXPECT_FALSE(en::ValidRotary(std::array{g, g}));
   EXPECT_FALSE(en::ValidRotary(std::array{en::RotaryGrid{.first = 3, .h = 0, .w = 2}}));
+  EXPECT_FALSE(en::ValidRotary(std::array{en::RotaryGrid{.first = 0, .t = 0, .h = 2, .w = 2}}));
   EXPECT_TRUE(en::ValidRotary(std::array{en::RotaryGrid{.first = 0, .h = 1, .w = 2},
                                          en::RotaryGrid{.first = 2, .h = 2, .w = 1}}));
+  // 3D temporal-spatial grid (t = 2, h = 2, w = 3 -> 12 rows, shift = max(2,2,3) - 12 = -9).
+  {
+    const std::array map3d{en::RotaryGrid{.first = 2, .t = 2, .h = 2, .w = 3}};
+    ASSERT_TRUE(en::ValidRotary(map3d));
+    std::vector<std::int32_t> s0, s1, s2;
+    en::RotaryPositions(map3d, 0, 16, 0, [&](std::int32_t v) { s0.push_back(v); });
+    en::RotaryPositions(map3d, 0, 16, 1, [&](std::int32_t v) { s1.push_back(v); });
+    en::RotaryPositions(map3d, 0, 16, 2, [&](std::int32_t v) { s2.push_back(v); });
+    // Before grid: text positions 0, 1.
+    EXPECT_EQ(s0[0], 0);
+    EXPECT_EQ(s0[1], 1);
+    // Frame 0 (rows 2..7): t = 2, y in {2,3}, x in {2,3,4}.
+    EXPECT_EQ(s0[2], 2);
+    EXPECT_EQ(s1[2], 2);
+    EXPECT_EQ(s2[2], 2);
+    EXPECT_EQ(s0[7], 2);
+    EXPECT_EQ(s1[7], 3);
+    EXPECT_EQ(s2[7], 4);
+    // Frame 1 (rows 8..13): t = 3, y in {2,3}, x in {2,3,4}.
+    EXPECT_EQ(s0[8], 3);
+    EXPECT_EQ(s1[8], 2);
+    EXPECT_EQ(s2[8], 2);
+    EXPECT_EQ(s0[13], 3);
+    EXPECT_EQ(s1[13], 3);
+    EXPECT_EQ(s2[13], 4);
+    // After grid (row 14): text position = 2 + max(2, 2, 3) = 5.
+    EXPECT_EQ(s0[14], 5);
+    EXPECT_EQ(s1[14], 5);
+    EXPECT_EQ(s2[14], 5);
+    EXPECT_EQ(s0[15], 6);
+  }
 
   // The step's positions input, written from the map: a decode step after
   // the image (one row at the prompt's end) takes the shifted position, a

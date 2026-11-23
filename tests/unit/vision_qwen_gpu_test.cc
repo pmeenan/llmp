@@ -1250,4 +1250,364 @@ TEST_F(QwenVisionLlmGpu, ChatImagePromptScoresMatchMtmd) {
   EXPECT_GT(control.mean_nll, num("mean_abs_nll_diff"));
 }
 
+// Slice P5c (G3): Qwen3-VL video_url rendering matches Qwen3VLProcessor
+// (2 fps sampling, temporal_patch=2, <t.t seconds> timestamps, outer wrap,
+// M-RoPE per temporal pair), respects context budget frame capping, and
+// refuses video_url with 400 until qualified.
+TEST_F(QwenVisionLlmGpu, AVideoPromptRendersAsTheProcessors) {
+  const fs::path refs =
+      fs::path(llmp::test_support::StandingModelsDir()) / "references" / "m35-p5c";
+  const std::string index_text = ReadText(refs / "golden" / "index.json");
+  if (index_text.empty()) GTEST_SKIP() << "no Qwen3-VL video references at " << refs;
+  auto index = json::Parse(index_text);
+  ASSERT_TRUE(index.has_value());
+  const auto files = *index->root().find("files");
+  ASSERT_GT(files.size(), 0U);
+
+  // Before qualification, video_url is refused with 400.
+  const bool was_qualified = vision_->vision().video.qualified;
+  if (!was_qualified) {
+    const auto first_entry = files.at(0);
+    const std::string name(first_entry.find("file")->string());
+    const std::string body = std::format(
+        R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
+        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+        R"({{"type":"text","text":"Describe this."}}]}}]}})",
+        Base64(ReadText(refs / "inputs" / "video" / name)));
+    auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    TestExchange exchange;
+    auto refused = rt::service_detail::PrepareChat(*vision_, *parsed, exchange, *memory_);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().status, 400);
+  }
+
+  vision_->SetVideoQualifiedForGate(true);
+  const auto video_token = vision_->tokenizer().Find("<|video_pad|>");
+  for (std::size_t f = 0; f < files.size(); ++f) {
+    const auto e = files.at(f);
+    const std::string name(e.find("file")->string());
+    const std::string prompt_text(e.find("prompt")->string());
+    SCOPED_TRACE(name);
+    const std::string ids_bytes = ReadText(refs / "golden" / (name + ".ids.i32"));
+    ASSERT_EQ(ids_bytes.size() % 4, 0U);
+    std::vector<std::int32_t> want(ids_bytes.size() / 4);
+    std::memcpy(want.data(), ids_bytes.data(), ids_bytes.size());
+    const auto grid = *e.find("grid_thw");
+    const auto spans = static_cast<std::size_t>(*grid.at(0).int64());
+    const auto rows = static_cast<std::uint32_t>((*grid.at(1).int64() / 2) *
+                                                 (*grid.at(2).int64() / 2));
+    std::string prompt_json;
+    json::AppendQuoted(prompt_text, prompt_json);
+    const std::string body = std::format(
+        R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
+        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+        R"({{"type":"text","text":{}}}]}}]}})",
+        Base64(ReadText(refs / "inputs" / "video" / name)), prompt_json);
+    auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    parsed->enable_thinking = false;
+    TestExchange exchange;
+    auto prompt = rt::service_detail::PrepareChat(*vision_, *parsed, exchange, *memory_);
+    ASSERT_TRUE(prompt) << prompt.error().message;
+    const auto& tokens = prompt->tokens();
+    ASSERT_EQ(prompt->media_first.size(), spans);
+    ASSERT_EQ(tokens.size(), want.size());
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      const bool frame = std::ranges::any_of(
+          prompt->media_first, [&](std::uint32_t first) { return i >= first && i < first + rows; });
+      if (!frame && tokens[i] != want[i] && differ++ < 8)
+        std::printf("token %zu: native %d, processor %d\n", i, tokens[i], want[i]);
+    }
+    EXPECT_EQ(differ, 0U) << "the rendering differs from Qwen3VLProcessor";
+    if (video_token) {
+      for (const std::uint32_t first : prompt->media_first)
+        for (std::uint32_t r = 0; r < rows; ++r) EXPECT_EQ(want[first + r], *video_token) << first;
+    }
+    if (f == 0) {
+      // Context budget cap drops frames to fit room, and refuses when no room.
+      const std::uint32_t usable = vision_->usable_context();
+      const std::uint32_t room = 1000;
+      ASSERT_GT(usable, room);
+      auto request = *parsed;
+      request.max_tokens = usable - room;
+      auto capped = rt::service_detail::PrepareChat(*vision_, request, exchange, *memory_);
+      ASSERT_TRUE(capped) << capped.error().message;
+      EXPECT_GT(capped->media_first.size(), 0U);
+      EXPECT_LT(capped->media_first.size(), spans);
+      EXPECT_LE(capped->tokens().size(), room);
+      request.max_tokens = usable - 20;
+      auto no_room = rt::service_detail::PrepareChat(*vision_, request, exchange, *memory_);
+      EXPECT_FALSE(no_room);
+    }
+  }
+}
+
+// Slice P5c (G4): Qwen3.8-27B + qwen38-vision video reply scores against HF
+// F32 truth on frame-order and frame-count clips (bounds-p5c-qwen3vl.json).
+TEST_F(QwenVisionLlmGpu, AVideoPromptScoresWithinTheBounds) {
+  const fs::path refs =
+      fs::path(llmp::test_support::StandingModelsDir()) / "references" / "m35-p5c";
+  if (!fs::exists(refs / "golden" / "index.json"))
+    GTEST_SKIP() << "no Qwen3-VL video references at " << refs;
+  if (std::getenv("LLMP_VIDEO_G4") == nullptr) GTEST_SKIP() << "G4 runs with LLMP_VIDEO_G4=1";
+  const bool qualified = vision_->vision().video.qualified;
+  vision_->SetVideoQualifiedForGate(true);
+  std::vector<std::string> failed;
+  const auto check = [&failed](bool ok, std::string what) {
+    if (!ok) failed.push_back(std::move(what));
+  };
+  const fs::path experiment = gd::DefaultPaths().experiments / "m35-p5-video";
+  const std::string bounds_text = ReadText(experiment / "bounds-p5c-qwen3vl.json");
+  ASSERT_FALSE(bounds_text.empty());
+  std::printf("bounds-p5c-qwen3vl.json sha256 %s\n",
+              llmp::base::ToHex(llmp::base::Sha256().Update(bounds_text).Finish()).c_str());
+  {
+    rt::SwapParts parts;
+    auto active = server_->Activate(*vision_, parts);
+    ASSERT_TRUE(active) << active.error() << "\n" << Log();
+  }
+  struct Clip {
+    std::string name;
+    bool reversed_required;
+  };
+  const std::array<Clip, 2> clips{{{"p5c-order.mp4", true}, {"p5c-count.mp4", false}}};
+  for (const Clip& c : clips) {
+    const std::string& clip = c.name;
+    SCOPED_TRACE(clip);
+    const std::string truth_text = ReadText(refs / "golden" / (clip + ".float32.json"));
+    ASSERT_FALSE(truth_text.empty()) << "missing HF F32 truth for " << clip;
+    auto truth = json::Parse(truth_text);
+    ASSERT_TRUE(truth.has_value());
+    const auto root = truth->root();
+    Golden golden;
+    const auto ids = *root.find("ids");
+    for (std::size_t i = 0; i < ids.size(); ++i)
+      golden.ids.push_back(static_cast<std::int32_t>(*ids.at(i).int64()));
+    const auto frames = *root.find("frames");
+    for (std::size_t i = 0; i < frames.size(); ++i)
+      golden.images.push_back(
+          {.first = static_cast<std::uint32_t>(*frames.at(i).at(0).int64()),
+           .rows = static_cast<std::uint32_t>(*frames.at(i).at(1).int64()),
+           .nx = 0,
+           .ny = 0});
+    const auto rows_json = *root.find("rows");
+    for (std::size_t i = 0; i < rows_json.size(); ++i) {
+      const auto r = rows_json.at(i);
+      Golden::Row row{.position = static_cast<std::uint32_t>(*r.find("position")->int64()),
+                            .target = static_cast<std::int32_t>(*r.find("target")->int64()),
+                            .target_logprob = *r.find("target_logprob")->float64(),
+                            .top_ids = {},
+                            .top_logprob = {}};
+      const auto top = *r.find("top");
+      for (std::size_t t = 0; t < top.size(); ++t) {
+        row.top_ids.push_back(static_cast<std::int32_t>(*top.at(t).at(0).int64()));
+        row.top_logprob.push_back(*top.at(t).at(1).float64());
+      }
+      golden.rows.push_back(std::move(row));
+    }
+    const auto spread = *root.find("spread_bf16_vs_f32");
+    const auto sp = [&](std::string_view key) { return *spread.find(key)->float64(); };
+    const auto prompt_len = static_cast<std::size_t>(*root.find("prompt_len")->int64());
+    const std::string prompt_text(root.find("prompt")->string());
+    const std::string clip_bytes = ReadText(refs / "inputs" / "video" / clip);
+    ASSERT_FALSE(clip_bytes.empty());
+
+    std::string prompt_json;
+    json::AppendQuoted(prompt_text, prompt_json);
+    const std::string body = std::format(
+        R"({{"model":"qwenv","temperature":0,"messages":[{{"role":"user","content":[)"
+        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+        R"({{"type":"text","text":{}}}]}}]}})",
+        Base64(clip_bytes), prompt_json);
+    auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    parsed->enable_thinking = false;
+    TestExchange exchange;
+    auto prompt = rt::service_detail::PrepareChat(*vision_, *parsed, exchange, *memory_);
+    ASSERT_TRUE(prompt) << prompt.error().message;
+    ASSERT_EQ(prompt->tokens().size(), prompt_len);
+    ASSERT_EQ(prompt->media_first.size(), golden.images.size());
+    for (std::size_t m = 0; m < golden.images.size(); ++m)
+      ASSERT_EQ(prompt->media_first[m], golden.images[m].first) << m;
+
+    rt::MemoryCharge charge;
+    std::vector<rt::VisionImage> ours_images;
+    std::vector<std::vector<float>> ours_rows;
+    std::vector<rt::Llm::PromptMedia> ours_spans;
+    auto refused = rt::service_detail::FitChatImages(*vision_, *prompt, *memory_, ours_images,
+                                                     ours_rows, ours_spans, charge);
+    ASSERT_FALSE(refused) << refused->message;
+    ASSERT_EQ(ours_images.size(), golden.images.size());
+    {
+      std::vector<const rt::VisionImage*> views;
+      for (const auto& img : ours_images) views.push_back(&img);
+      auto encoded = vision_->Encode(views);
+      ASSERT_TRUE(encoded) << encoded.error();
+      for (std::size_t m = 0; m < ours_spans.size(); ++m) {
+        ours_rows[m] = std::move((*encoded)[m]);
+        ours_spans[m].values = ours_rows[m];
+      }
+    }
+
+    const auto head = std::span(prompt->tokens());
+    const std::vector<std::int32_t> teacher(golden.ids.begin() + static_cast<std::ptrdiff_t>(prompt_len),
+                                            golden.ids.end());
+    const auto run_arm = [&](std::span<const rt::Llm::PromptMedia> media) {
+      std::vector<std::vector<float>> scored(golden.rows.size());
+      auto branch = vision_->branch(0);
+      EXPECT_TRUE(branch) << (branch ? "" : branch.error());
+      if (!branch) return scored;
+      const std::array branches{*branch};
+      EXPECT_TRUE(server_->SelectRequestBranches(*vision_, branches));
+      EXPECT_TRUE((*branch)->Clear());
+      auto begun = (*branch)->BeginMediaPrompt(head, media, 0, true);
+      EXPECT_TRUE(begun) << (begun ? "" : begun.error());
+      std::vector<float> last;
+      if (begun) {
+        auto& session = **begun;
+        while (!session.done()) {
+          auto advanced = session.Advance();
+          EXPECT_TRUE(advanced) << (advanced ? "" : advanced.error());
+          if (!advanced) break;
+        }
+        last = session.last();
+        EXPECT_TRUE(session.Finish());
+      }
+      rt::GenerateOptions options;
+      options.max_tokens = static_cast<std::uint32_t>(teacher.size());
+      options.stop = false;
+      options.keep_logits = true;
+      options.teacher = teacher;
+      rt::Generation out;
+      auto began = (*branch)->BeginGeneration(last, options, out);
+      EXPECT_TRUE(began) << (began ? "" : began.error());
+      if (began) {
+        auto& generation = **began;
+        while (!generation.done()) {
+          std::vector<rt::Llm::GenerationSession*> wave{&generation};
+          auto ran = vision_->RunGenerationWave(wave);
+          EXPECT_TRUE(ran) << (ran ? "" : ran.error());
+          if (!ran) break;
+        }
+        EXPECT_TRUE(generation.Finish());
+      }
+      EXPECT_TRUE(server_->EndRequestBranches(*vision_));
+      EXPECT_EQ(out.tokens, teacher);
+      for (std::size_t k = 0; k < std::min(golden.rows.size(), out.logits.size()); ++k)
+        scored[k] = std::move(out.logits[k]);
+      return scored;
+    };
+
+    const auto encode_variant = [&](std::string_view label,
+                                    std::vector<std::vector<float>> planes) {
+      std::vector<rt::VisionImage> imgs = ours_images;
+      for (std::size_t m = 0; m < imgs.size(); ++m) {
+        imgs[m].planes = std::move(planes[m]);
+        imgs[m].digest = llmp::base::Sha256()
+                             .Update(label)
+                             .Update(std::as_bytes(std::span(ours_images[m].digest)))
+                             .Finish();
+      }
+      std::vector<const rt::VisionImage*> views;
+      for (const auto& img : imgs) views.push_back(&img);
+      auto encoded = vision_->Encode(views);
+      EXPECT_TRUE(encoded) << (encoded ? "" : encoded.error());
+      std::vector<std::vector<float>> r = encoded ? std::move(*encoded) : std::vector<std::vector<float>>{};
+      std::vector<rt::Llm::PromptMedia> sp_out = ours_spans;
+      for (std::size_t m = 0; m < sp_out.size() && m < r.size(); ++m) {
+        sp_out[m].values = r[m];
+        sp_out[m].digest = imgs[m].digest;
+      }
+      return std::pair{std::move(r), std::move(sp_out)};
+    };
+
+    // Build reference (HF ref.png paired), grey, dropped (frame0 duplicated), and reversed pairs.
+    const std::size_t n_spans = ours_images.size();
+    const std::uint32_t fw = ours_images[0].width, fh = ours_images[0].height;
+    const std::size_t frame_floats = std::size_t{fw} * fh * 3;
+    const std::size_t frame_bytes = frame_floats;
+    auto png = chat::DecodeImage(
+        [&] {
+          const std::string text = ReadText(refs / "golden" / (clip + ".ref.png"));
+          return std::vector<std::uint8_t>(text.begin(), text.end());
+        }(),
+        {.max_bytes = std::uint64_t{1} << 30,
+         .max_pixels = std::uint64_t{1} << 30,
+         .max_decode_bytes = std::uint64_t{1} << 32});
+    ASSERT_TRUE(png) << png.error();
+    ASSERT_EQ(png->width, fw);
+    ASSERT_EQ(png->height, std::uint64_t{fh} * n_spans * 2);
+
+    std::vector<std::vector<float>> ref_planes, grey_planes, dropped_planes, reversed_planes;
+    for (std::size_t s = 0; s < n_spans; ++s) {
+      std::vector<float> pair_ref;
+      pair_ref.reserve(frame_floats * 2);
+      for (std::size_t f = 0; f < 2; ++f) {
+        const std::size_t idx = (s * 2) + f;
+        chat::RgbImage frame{.width = fw, .height = fh};
+        frame.rgb.assign(png->rgb.begin() + static_cast<std::ptrdiff_t>(idx * frame_bytes),
+                         png->rgb.begin() + static_cast<std::ptrdiff_t>((idx + 1) * frame_bytes));
+        auto pl = chat::PlanarUnit(frame);
+        pair_ref.insert(pair_ref.end(), pl.begin(), pl.end());
+      }
+      ref_planes.push_back(std::move(pair_ref));
+      // Grey control.
+      grey_planes.emplace_back(frame_floats * 2, 128.0F / 255.0F);
+      // Dropped control: replace odd frame (second half) with even frame (first half).
+      std::vector<float> drop(frame_floats * 2);
+      std::copy_n(ours_images[s].planes.begin(), frame_floats, drop.begin());
+      std::copy_n(ours_images[s].planes.begin(), frame_floats,
+                  drop.begin() + static_cast<std::ptrdiff_t>(frame_floats));
+      dropped_planes.push_back(std::move(drop));
+    }
+    for (std::size_t s = 0; s < n_spans; ++s)
+      reversed_planes.push_back(ours_images[n_spans - 1 - s].planes);
+
+    auto [ref_r, ref_sp] = encode_variant("ref", std::move(ref_planes));
+    auto [grey_r, grey_sp] = encode_variant("grey", std::move(grey_planes));
+    auto [drop_r, drop_sp] = encode_variant("dropped", std::move(dropped_planes));
+    auto [rev_r, rev_sp] = encode_variant("reversed", std::move(reversed_planes));
+
+    constexpr double kNearTie = 0.05;
+    const auto s_ours = Score(golden, run_arm(ours_spans), kNearTie);
+    const auto s_ref = Score(golden, run_arm(ref_sp), kNearTie);
+    const auto s_grey = Score(golden, run_arm(grey_sp), kNearTie);
+    const auto s_drop = Score(golden, run_arm(drop_sp), kNearTie);
+    const auto s_rev = Score(golden, run_arm(rev_sp), kNearTie);
+
+    const double b_mean = 2.0 * sp("mean_abs_nll_diff");
+    const double b_p99 = 2.0 * sp("p99_abs_nll_diff");
+    const double b_tmean = 2.0 * sp("mean_topk_diff");
+    const double b_tp99 = 2.0 * sp("p99_topk_diff");
+    const auto b_hard = static_cast<std::uint32_t>(2.0 * sp("hard_mismatches"));
+
+    std::printf(
+        "[ P5c G4 ] %s (%u rows): ours-ref mean=%.4f (<=%.4f) p99=%.4f (<=%.4f) "
+        "top32 mean=%.4f (<=%.4f) p99=%.4f (<=%.4f) hard=%u vs %u (+%u)\n"
+        "           controls (minus ref, >%.4f): grey=%.4f dropped=%.4f reversed=%.4f\n",
+        clip.c_str(), s_ours.rows, s_ours.mean_nll - s_ref.mean_nll, b_mean,
+        s_ours.p99_nll - s_ref.p99_nll, b_p99, s_ours.mean_topk - s_ref.mean_topk, b_tmean,
+        s_ours.p99_topk - s_ref.p99_topk, b_tp99, s_ours.hard, s_ref.hard, b_hard, b_mean,
+        s_grey.mean_nll - s_ref.mean_nll, s_drop.mean_nll - s_ref.mean_nll,
+        s_rev.mean_nll - s_ref.mean_nll);
+
+    check(s_ours.mean_nll - s_ref.mean_nll <= b_mean, clip + " mean_nll");
+    check(s_ours.p99_nll - s_ref.p99_nll <= b_p99, clip + " p99_nll");
+    check(s_ours.mean_topk - s_ref.mean_topk <= b_tmean, clip + " mean_topk");
+    check(s_ours.p99_topk - s_ref.p99_topk <= b_tp99, clip + " p99_topk");
+    check(s_ours.hard <= s_ref.hard + b_hard, clip + " hard");
+    check(s_grey.mean_nll - s_ref.mean_nll > b_mean, clip + " grey control");
+    check(s_drop.mean_nll - s_ref.mean_nll > b_mean, clip + " dropped control");
+    if (c.reversed_required)
+      check(s_rev.mean_nll - s_ref.mean_nll > b_mean, clip + " reversed control");
+  }
+  for (const auto& f : failed) std::printf("[ P5c G4 ] FAILED: %s\n", f.c_str());
+  EXPECT_EQ(failed.empty(), qualified)
+      << "G4 verdict (" << (failed.empty() ? "PASS" : "FAIL")
+      << ") disagrees with kVideoQualifiedWidths (" << (qualified ? "qualified" : "unqualified")
+      << ")";
+}
+
 }  // namespace

@@ -107,12 +107,14 @@ inline InjectedRows InjectedRowsPart(const InjectedRows& s, std::uint32_t first,
 //   - a grid's row (y, x) at its start s (the position its first row would
 //     have had as text) in section 0 (temporal), s + y (height), s + x
 //     (width) and 0 (the fourth, unused by these models);
-//   - each grid shifts the rows after it by max(h, w) - h * w: the next
-//     text row sits at s + max(h, w).
-// A video's grid (a temporal axis) is not this rule's (slice P5).
+//   - each grid shifts the rows after it by max(t, h, w) - t * h * w: the next
+//     text row sits at s + max(t, h, w).
+// For 3D video grids (t > 1), row r decomposes as (ti, y, x) with
+// ti = r / (h * w), y = (r % (h * w)) / w, x = r % w (section 0: s + ti).
+// Qwen3-VL / Qwen3.5 timestamp-separated video spans use t = 1 per span.
 struct RotaryGrid {
-  std::uint32_t first = 0, h = 0, w = 0;
-  std::uint64_t rows() const { return std::uint64_t{h} * w; }
+  std::uint32_t first = 0, t = 1, h = 0, w = 0;
+  std::uint64_t rows() const { return std::uint64_t{t} * h * w; }
 };
 
 // Whether `map` is sorted and disjoint, every grid nonempty and within
@@ -120,9 +122,14 @@ struct RotaryGrid {
 inline bool ValidRotary(std::span<const RotaryGrid> map) {
   std::uint64_t end = 0;
   for (const RotaryGrid& g : map) {
-    if (g.h == 0 || g.w == 0 || g.first < end || std::uint64_t{g.first} + g.rows() > UINT32_MAX)
+    std::uint64_t hw = 0;
+    std::uint64_t total = 0;
+    if (g.t == 0 || g.h == 0 || g.w == 0 || g.first < end ||
+        __builtin_mul_overflow(std::uint64_t{g.h}, std::uint64_t{g.w}, &hw) ||
+        __builtin_mul_overflow(std::uint64_t{g.t}, hw, &total) ||
+        total > UINT32_MAX - g.first)
       return false;
-    end = std::uint64_t{g.first} + g.rows();
+    end = std::uint64_t{g.first} + total;
   }
   return true;
 }
@@ -137,7 +144,7 @@ void RotaryPositions(std::span<const RotaryGrid> map, std::uint32_t past, std::u
   std::size_t at = 0;
   for (std::uint64_t c = past; c < std::uint64_t{past} + rows; ++c) {
     while (at < map.size() && c >= map[at].first + map[at].rows()) {
-      shift += static_cast<std::int64_t>(std::max(map[at].h, map[at].w)) -
+      shift += static_cast<std::int64_t>(std::max({map[at].t, map[at].h, map[at].w})) -
                static_cast<std::int64_t>(map[at].rows());
       ++at;
     }
@@ -145,10 +152,13 @@ void RotaryPositions(std::span<const RotaryGrid> map, std::uint32_t past, std::u
       const RotaryGrid& g = map[at];
       const std::int64_t start = std::int64_t{g.first} + shift;
       const std::uint64_t r = c - g.first;
+      const std::uint64_t hw = std::uint64_t{g.h} * g.w;
+      const std::uint64_t ti = r / hw;
+      const std::uint64_t rem = r % hw;
       const std::int64_t value = [&]() -> std::int64_t {
-        if (section == 0) return start;
-        if (section == 1) return start + static_cast<std::int64_t>(r / g.w);
-        if (section == 2) return start + static_cast<std::int64_t>(r % g.w);
+        if (section == 0) return start + static_cast<std::int64_t>(ti);
+        if (section == 1) return start + static_cast<std::int64_t>(rem / g.w);
+        if (section == 2) return start + static_cast<std::int64_t>(rem % g.w);
         return 0;
       }();
       out(static_cast<std::int32_t>(value));

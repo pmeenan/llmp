@@ -98,4 +98,74 @@ TEST(VisionContract, OnlyBidirectionalRowsMustFitOneChunk) {
   EXPECT_FALSE(rt::MediaChunkRefusal(rt::VisionSpans::kWindowed, 1120, 1120));
 }
 
+TEST(VisionContract, VideoQualificationIsBoundToRecipeAndArtifact) {
+  auto utf8 = [](std::string_view s) {
+    std::vector<std::int64_t> out;
+    out.reserve(s.size());
+    for (char c : s) out.push_back(static_cast<unsigned char>(c));
+    return out;
+  };
+  auto make_input = [&](std::vector<sp::Param> extra) {
+    sp::ComponentRef c{.kind = "image.input",
+                       .version = 1,
+                       .params = {{"width", std::int64_t{512}},
+                                  {"height", std::int64_t{512}},
+                                  {"mean_r", 0.5},
+                                  {"mean_g", 0.5},
+                                  {"mean_b", 0.5},
+                                  {"std_r", 0.5},
+                                  {"std_g", 0.5},
+                                  {"std_b", 0.5},
+                                  {"filter", std::string("bicubic")},
+                                  {"pad", std::string("ceil")},
+                                  {"align", std::int64_t{32}},
+                                  {"max_pixels", std::int64_t{2304LL * 32 * 32}},
+                                  {"media_begin", utf8("<|vision_start|>")},
+                                  {"media_end", utf8("<|vision_end|>")}}};
+    for (auto& p : extra) c.params.push_back(std::move(p));
+    return c;
+  };
+  // Paired qwen3vl_merger stage: only qwen38-vision at width 5120 is qualified;
+  // clef-vision (also 5120-wide qwen3vl_merger) must stay refused.
+  sp::Stage qwen_stage{.name = "vision", .role = sp::StageRole::kEncoder};
+  sp::ComponentRef paired_conv{.kind = "conv.spatial",
+                               .version = 1,
+                               .params = {{"in_channels", std::int64_t{3}},
+                                          {"out_channels", std::int64_t{1152}},
+                                          {"kernel", std::int64_t{16}},
+                                          {"stride", std::int64_t{16}},
+                                          {"paired", true}}};
+  qwen_stage.layers.push_back(
+      {.components = {make_input({{"span_layers", std::string("none")}}), paired_conv}});
+  constexpr std::string_view kQwen38Vision =
+      "2d0e830e04c48163559b8e3a37a3082647446a25a4f026fa05ad5d81c91bb5ad";
+  constexpr std::string_view kClefVision =
+      "380927d7153bdacc93ff5903fadd6c9cecc6e03af322f1627258ec8e204a3dbc";
+  auto qwen_ok = rt::VisionContractOf(qwen_stage, kQwen38Vision, 2304, 5120);
+  ASSERT_TRUE(qwen_ok) << qwen_ok.error();
+  EXPECT_TRUE(qwen_ok->video.qualified);
+  auto clef_refused = rt::VisionContractOf(qwen_stage, kClefVision, 2304, 5120);
+  ASSERT_TRUE(clef_refused) << clef_refused.error();
+  EXPECT_FALSE(clef_refused->video.qualified);
+  // Wrong width for qwen38-vision stays refused.
+  auto qwen_wrong_w = rt::VisionContractOf(qwen_stage, kQwen38Vision, 2304, 2816);
+  ASSERT_TRUE(qwen_wrong_w) << qwen_wrong_w.error();
+  EXPECT_FALSE(qwen_wrong_w->video.qualified);
+
+  // Gemma 4 mmss stage: width 2816 qualified, width 5120 and 5376 refused.
+  sp::Stage gemma_stage{.name = "vision", .role = sp::StageRole::kEncoder};
+  gemma_stage.layers.push_back({.components = {make_input({{"video_frames", std::int64_t{32}},
+                                                           {"video_cells", std::int64_t{70}},
+                                                           {"video_text", std::string("mmss")}})}});
+  auto g26 = rt::VisionContractOf(gemma_stage, "any-gemma26", 280, 2816);
+  ASSERT_TRUE(g26) << g26.error();
+  EXPECT_TRUE(g26->video.qualified);
+  auto g31 = rt::VisionContractOf(gemma_stage, "any-gemma31", 280, 5376);
+  ASSERT_TRUE(g31) << g31.error();
+  EXPECT_FALSE(g31->video.qualified);
+  auto g_wrong = rt::VisionContractOf(gemma_stage, kQwen38Vision, 280, 5120);
+  ASSERT_TRUE(g_wrong) << g_wrong.error();
+  EXPECT_FALSE(g_wrong->video.qualified);
+}
+
 }  // namespace

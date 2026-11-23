@@ -1,0 +1,29 @@
+{
+  "slice": "P5c Qwen3-VL video G4 on frame-order and frame-count clips",
+  "written": "2026-11-22, before any run on these clips (no clip encoded, no HF or native score taken)",
+  "why": "Qualify Qwen3-VL video input (video_url, 2 fps sampling, temporal_patch_size=2 paired Conv3d patch embedding, <t.t seconds> text timestamps, M-RoPE per temporal pair) on Qwen3.8-27B + qwen38-vision, matching P5b's frame-order and frame-count G4 protocol.",
+  "clips": {
+    "p5c-order.mp4": "640x480, 16 frames at 2 fps (Qwen3VLVideoProcessor samples all 16 frames into 8 temporal pairs), H.264 CRF 12 yuv420p; near-white field with one shape on each of odd frames 1 (red square), 5 (blue circle), 9 (green triangle), 13 (orange diamond); every event sits on the second frame of its temporal pair",
+    "p5c-count.mp4": "the same format; a black disc on odd frames 1, 3, 7, 9, 11, 15 (six); every event sits on the second frame of its temporal pair",
+    "generator": "tools/reference/video_qwen3vl_golden.py events (llmp-media-reference:20261114)"
+  },
+  "arms": {
+    "truth": "HF Qwen3_5ForConditionalGeneration F32 (Qwen/Qwen3.8-27B-FP8@017b9c7a dequantized with FineGrainedFP8Config(dequantize=True), eager attention, TF32 off, disk offload past GPU memory if needed), video through Qwen3VLProcessor (cap_pixels_per_frame=True, enable_thinking=False), teacher-forced on the HF BF16 greedy reply (at most 128 tokens), per reply position target_logprob and top 32",
+    "spread": "the same HF forward in BF16 (sdpa) against F32 (eager)",
+    "reference": "our served qwen38-27b-q4_k_m + qwen38-vision fed the HF processor's fitted frames (ref.png), the same prompt ids",
+    "ours": "our served qwen38-27b-q4_k_m + qwen38-vision on the clip's bytes through the chat route (decode, SampleVideo, FitVideo, paired Conv2d, Encode)"
+  },
+  "statistics": "P5b's form against the F32 truth, with the 2026-11-13 -20 nat floor on top-32 logprobs: mean and p99 |delta target logprob|, mean and p99 of the worst |delta| over the truth's top 32, hard top-1 mismatches (near_tie 0.05)",
+  "gate": "per clip: for each statistic, ours - reference <= 2 x spread; hard mismatches ours <= reference + 2 x the spread's",
+  "controls": {
+    "dropped": "ours with every odd sampled frame replaced by its even neighbour (every event frame is odd, so every event is gone and every temporal pair has identical frames): must exceed the gate on mean |delta target logprob| (control - reference > 2 x spread) on both clips",
+    "reversed": "ours with the 8 temporal pairs in reverse order (timestamps text unchanged: the events move in time and their order reverses): must exceed the gate on mean |delta target logprob| on p5c-order; reported on p5c-count",
+    "grey": "every frame grey (128): must exceed the gate on mean |delta target logprob| on both clips",
+    "rule": "a required control inside the gate means the gate is blind on that clip: video is not qualified on that model (no statistic is changed after a run)"
+  },
+  "decision_tree": {
+    "pass on both clips with all required controls outside": "flip Qwen3.8-27B width (5120) to qualified in kVideoQualifiedWidths (src/runtime/engine_vision.cc)",
+    "real arm fails, controls outside": "diagnose per-position deltas and per-frame G2 PSNR; video stays refused",
+    "a required control inside": "gate is blind on that clip; report; video stays refused"
+  }
+}

@@ -862,6 +862,24 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                    {BoundTensor{"kernel", ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 4}))},
                     BoundTensor{"bias", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
                     BoundTensor{"kernel2", ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 4}))}},
+           },
+           // Qwen3-VL video temporal pair (slice P5c): two distinct frames
+           // [4, 6, 3, 2] convolved with kernel and kernel2 -> [2, 3, 4, 1].
+           CatalogSpatialCase{
+               .label = "bf16-paired-video-pair",
+               .ref = MakeRef("conv.spatial", 1,
+                              {P("in_channels", I(3)), P("kernel", I(2)), P("out_channels", I(4)),
+                               P("paired", B(true)), P("stride", I(2))},
+                              {{.role = "kernel", .tensor = "kernel"},
+                               {.role = "bias", .tensor = "bias"},
+                               {.role = "kernel2", .tensor = "kernel2"}}),
+               .owner = SpatialOwner{0, {4, 6, 3, 2}},
+               .inputs = {},
+               .links = {},
+               .tensors =
+                   {BoundTensor{"kernel", ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 4}))},
+                    BoundTensor{"bias", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
+                    BoundTensor{"kernel2", ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 4}))}},
            }},
   });
 
@@ -1120,17 +1138,30 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       .kind = "image.input",
       .version = 1,
       .cases = {CatalogSpatialCase{
-          .label = "f32",
-          .ref = MakeRef(
-              "image.input", 1,
-              {P("width", I(2)), P("height", I(3)), P("mean_r", R(0.5)), P("mean_g", R(-0.25)),
-               P("mean_b", R(0.125)), P("std_r", R(0.5)), P("std_g", R(2.0)), P("std_b", R(0.25)),
-               P("filter", N("bilinear")), P("pad", N("ceil"))}),
-          .owner = SpatialOwner{0, {1, 6, 3, 1}},
-          .inputs = {},
-          .links = {},
-          .tensors = {},
-      }},
+                    .label = "f32",
+                    .ref = MakeRef("image.input", 1,
+                                   {P("width", I(2)), P("height", I(3)), P("mean_r", R(0.5)),
+                                    P("mean_g", R(-0.25)), P("mean_b", R(0.125)), P("std_r", R(0.5)),
+                                    P("std_g", R(2.0)), P("std_b", R(0.25)),
+                                    P("filter", N("bilinear")), P("pad", N("ceil"))}),
+                    .owner = SpatialOwner{0, {1, 6, 3, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "dynamic-video-pair",
+                    .ref = MakeRef("image.input", 1,
+                                   {P("width", I(4)), P("height", I(4)), P("mean_r", R(0.5)),
+                                    P("mean_g", R(-0.25)), P("mean_b", R(0.125)), P("std_r", R(0.5)),
+                                    P("std_g", R(2.0)), P("std_b", R(0.25)),
+                                    P("filter", N("bicubic")), P("pad", N("ceil")),
+                                    P("align", I(2)), P("max_pixels", I(64))}),
+                    .owner = SpatialOwner{0, {4, 6, 3, 2}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                }},
   });
   recipes.push_back({
       .kind = "pool.average",

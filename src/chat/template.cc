@@ -949,10 +949,12 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     struct View {
       std::string_view begin, end;
       bool wrap_clip;
+      bool wrap_outer;
     };
-    if (media.part_wraps.empty()) return View{media.begin, media.end, media.wrap_clip};
+    if (media.part_wraps.empty())
+      return View{media.begin, media.end, media.wrap_clip, media.wrap_outer};
     const auto& w = media.part_wraps[m];
-    return View{w.begin, w.end, w.wrap_clip};
+    return View{w.begin, w.end, w.wrap_clip, w.wrap_outer};
   };
   for (const std::size_t at : markers)
     for (const auto& special : in.specials)
@@ -963,6 +965,9 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
   std::size_t added = 0;
   for (std::size_t part = 0; part < markers.size(); ++part) {
     const auto wrap = wrap_of(part);
+    if (wrap.wrap_outer &&
+        __builtin_add_overflow(added, wrap.begin.size() + wrap.end.size(), &added))
+      return refuse("the images' rows overflow the rendering");
     for (std::size_t m = first_span[part]; m < first_span[part + 1]; ++m) {
       const std::uint64_t rows = media.rows[m];
       if (rows == 0) return refuse("a media span takes no rows");
@@ -998,6 +1003,7 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     // Each span (an image, an audio window) in its own wrap, or a clip's
     // windows back to back in one (MediaRender::wrap_clip, mtmd's).
     const auto wrap = wrap_of(m);
+    if (wrap.wrap_outer) mark(wrap.begin);
     for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
       if (!media.span_text.empty()) out.text.append(media.span_text[span]);
       if (!wrap.wrap_clip || span == first_span[m]) mark(wrap.begin);
@@ -1005,6 +1011,7 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
       for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(wrap.begin);
       if (!wrap.wrap_clip || span + 1 == first_span[m + 1]) mark(wrap.end);
     }
+    if (wrap.wrap_outer) mark(wrap.end);
     from = at + kMediaMarker.size();
   }
   copy_specials(in.text.size() + 1);

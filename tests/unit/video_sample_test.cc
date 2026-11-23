@@ -83,3 +83,58 @@ TEST(VideoSample, RatesWithoutTimestampsAreRefused) {
   EXPECT_FALSE(chat::SampleVideo(spec, 320, 240, 50, 1e-300).has_value());
   EXPECT_TRUE(chat::SampleVideo(spec, 320, 240, 50, 1.0 / 2147483647.0).has_value());
 }
+
+TEST(VideoSample, Qwen3VlSamplingAndTimestampsMatchProcessor) {
+  // Qwen3VLVideoProcessor defaults for Qwen3.8-27B: 2 fps, min 4, max 768,
+  // temporal_patch 2, align 32, cells 768, min_pixels 4096, max_pixels 25165824.
+  constexpr chat::VideoFrameSpec qwen{.frames = 768,
+                                      .cells = 768,
+                                      .align = 32,
+                                      .text = chat::VideoText::kSeconds,
+                                      .fps = 2.0,
+                                      .min_frames = 4,
+                                      .temporal_patch = 2,
+                                      .min_pixels = 4096,
+                                      .max_pixels = 25165824,
+                                      .max_frame_pixels = 2304ULL * 32 * 32,
+                                      .wrap_outer = true};
+  // 10 frames at 4 fps (2.5 s): target = int(10/4 * 2) = 5 (odd -> padded to 6 -> 3 spans).
+  // np.linspace(0, 9, 5).round() = [0, 2, 4, 7, 9], padded -> [0, 2, 4, 7, 9, 9].
+  // timestamps: (0+2)/8=0.25 -> <0.2 seconds>, (4+7)/8=1.375 -> <1.4 seconds>,
+  // (9+9)/8=2.25 -> <2.2 seconds>.
+  auto odd = chat::SampleVideo(qwen, 320, 240, 10, 4.0);
+  ASSERT_TRUE(odd.has_value()) << odd.error();
+  EXPECT_EQ(odd->sampled_frames, 5U);
+  EXPECT_EQ(odd->temporal_patch, 2U);
+  EXPECT_EQ(odd->indices, (std::vector<std::uint64_t>{0, 2, 4, 7, 9, 9}));
+  EXPECT_EQ(odd->frame.width, 320U);
+  EXPECT_EQ(odd->frame.height, 256U);  // round(240/32)*32 = 8*32 = 256
+  EXPECT_EQ(odd->rows, 80U);
+  ASSERT_EQ(odd->spans(), 3U);
+  EXPECT_EQ(odd->prefix[0], "<0.2 seconds>");
+  EXPECT_EQ(odd->prefix[1], "<1.4 seconds>");
+  EXPECT_EQ(odd->prefix[2], "<2.2 seconds>");
+
+  // 32 frames at 4 fps (8 s): target = 16 frames (even -> 8 spans), 640x480 stays 640x480.
+  auto ev = chat::SampleVideo(qwen, 640, 480, 32, 4.0);
+  ASSERT_TRUE(ev.has_value()) << ev.error();
+  EXPECT_EQ(ev->sampled_frames, 16U);
+  EXPECT_EQ(ev->indices.size(), 16U);
+  EXPECT_EQ(ev->spans(), 8U);
+  EXPECT_EQ(ev->frame.width, 640U);
+  EXPECT_EQ(ev->frame.height, 480U);
+  EXPECT_EQ(ev->rows, 300U);
+
+  // Context budget cap (most_frames = 4): caps to 4 frames (2 spans).
+  auto capped = chat::SampleVideo(qwen, 640, 480, 32, 4.0, 4);
+  ASSERT_TRUE(capped.has_value()) << capped.error();
+  EXPECT_EQ(capped->sampled_frames, 4U);
+  EXPECT_EQ(capped->spans(), 2U);
+
+  // 1080p capped per frame to <= 768 cells (cap_pixels_per_frame=True).
+  auto hd = chat::SampleVideo(qwen, 1920, 1080, 40, 25.0);
+  ASSERT_TRUE(hd.has_value()) << hd.error();
+  EXPECT_LE(hd->rows, 768U);
+  EXPECT_EQ(hd->frame.width % 32U, 0U);
+  EXPECT_EQ(hd->frame.height % 32U, 0U);
+}

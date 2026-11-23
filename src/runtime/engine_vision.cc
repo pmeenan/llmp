@@ -29,17 +29,28 @@ std::uint64_t Nanoseconds(std::chrono::steady_clock::duration d) {
 // A typed candidate's ID: the staged executor's handle with this bit set
 // (the LLM's handles never carry it; one that would is not offered), as
 // the composite runner's (engine_pipeline.cc).
-// A video recipe (image.input video_*) is served only for an LLM whose
-// reply-score gate (G4) has passed, known here by the width its rows enter
-// the LLM at: slice P5b's frame-order and frame-count clips pass on Gemma 4
-// 26B-A4B (hidden 2816) against its HF F32 truth, every control outside
-// (docs/experiments/m35-p5-video/README.md#p5b). 31B (5376) stays refused:
-// its real arm passes, but on the count clip the grey and dropped-frames
-// controls fall inside its gate (blind there); any other LLM until its gate
-// runs.
-constexpr std::array<std::uint32_t, 1> kVideoQualifiedWidths{2816};
-bool VideoQualified(std::uint32_t llm_width) {
-  return std::ranges::find(kVideoQualifiedWidths, llm_width) != kVideoQualifiedWidths.end();
+// A video recipe (image.input video_* or paired temporal-patch-2 tower) is
+// served only for a model+tower whose reply-score gate (G4) has passed, bound
+// to both its recipe kind and its qualified identity:
+// - Gemma 4 (VideoText::kMmSs): 26B-A4B (hidden 2816) passed P5b G4
+//   (docs/experiments/m35-p5-video/README.md#p5b); 31B (5376) stays refused
+//   (controls fell inside on the count clip).
+// - Qwen3-VL (VideoText::kSeconds): Qwen3.8-27B + qwen38-vision (hidden 5120,
+//   pinned by encoder artifact ID) passed P5c G4
+//   (docs/experiments/m35-p5-video/README.md#p5c-qwen3-vl-video); other
+//   5120-wide qwen3vl_merger towers (e.g. clef-vision) stay refused until
+//   their own G4 passes.
+bool VideoQualified(chat::VideoText text, std::uint32_t llm_width, std::string_view artifact) {
+  if (text == chat::VideoText::kMmSs) return llm_width == 2816;
+  if (text == chat::VideoText::kSeconds) {
+    constexpr std::array<std::string_view, 2> kQualifiedQwen3vlArtifacts{
+        "2d0e830e04c48163559b8e3a37a3082647446a25a4f026fa05ad5d81c91bb5ad",
+        "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d"};
+    return llm_width == 5120 &&
+           std::ranges::find(kQualifiedQwen3vlArtifacts, artifact) !=
+               kQualifiedQwen3vlArtifacts.end();
+  }
+  return false;
 }
 
 constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
@@ -128,13 +139,69 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
     const auto* cells = c != nullptr ? std::get_if<std::int64_t>(&c->value) : nullptr;
     const auto* text = t != nullptr ? std::get_if<std::string>(&t->value) : nullptr;
     if (n == nullptr || *n < 0 || *n > (1 << 16) || cells == nullptr || *cells <= 0 ||
-        text == nullptr || *text != "mmss" || out.input.align == 0)
-      return Error("image.input's video_frames needs video_cells, video_text mmss and an align");
+        text == nullptr || (*text != "mmss" && *text != "seconds") || out.input.align == 0)
+      return Error(
+          "image.input's video_frames needs video_cells, video_text mmss|seconds and an align");
+    const auto opt_int = [&](std::string_view name, std::int64_t fb) -> std::int64_t {
+      const spec::Param* fp = first.Find(name);
+      const auto* v = fp != nullptr ? std::get_if<std::int64_t>(&fp->value) : nullptr;
+      return v != nullptr ? *v : fb;
+    };
+    const auto opt_real = [&](std::string_view name, double fb) -> double {
+      const spec::Param* fp = first.Find(name);
+      const auto* v = fp != nullptr ? std::get_if<double>(&fp->value) : nullptr;
+      return v != nullptr ? *v : fb;
+    };
+    const bool is_seconds = *text == "seconds";
+    const auto video_text = is_seconds ? chat::VideoText::kSeconds : chat::VideoText::kMmSs;
     out.video = {.frames = static_cast<std::uint32_t>(*n),
                  .cells = static_cast<std::uint32_t>(*cells),
                  .align = out.input.align,
-                 .text = chat::VideoText::kMmSs,
-                 .qualified = VideoQualified(out.width)};
+                 .text = video_text,
+                 .fps = opt_real("video_fps", is_seconds ? 2.0 : 0.0),
+                 .min_frames = static_cast<std::uint32_t>(
+                     std::max<std::int64_t>(0, opt_int("video_min_frames", is_seconds ? 4 : 0))),
+                 .temporal_patch = static_cast<std::uint32_t>(
+                     std::clamp<std::int64_t>(opt_int("video_temporal_patch", is_seconds ? 2 : 1),
+                                              1, 16)),
+                 .min_pixels = static_cast<std::uint64_t>(
+                     std::max<std::int64_t>(0, opt_int("video_min_pixels", is_seconds ? 4096 : 0))),
+                 .max_pixels = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                     0, opt_int("video_max_pixels", is_seconds ? 25165824 : 0))),
+                 .max_frame_pixels = out.input.max_pixels,
+                 .wrap_outer = is_seconds,
+                 .qualified = VideoQualified(video_text, out.width, artifact)};
+  } else if (out.input.align != 0 && out.spans == VisionSpans::kNone) {
+    // Paired temporal-patch-2 vision tower (Qwen3-VL / Qwen3.5 qwen3vl_merger):
+    // conv.spatial with paired=true collapses 2 frames into 1 spatial grid.
+    // Derive the Qwen3VLVideoProcessor recipe from the stored stage without
+    // requiring re-import of existing published tower artifacts.
+    bool has_paired_conv = false;
+    for (const auto& layer : stage.layers) {
+      for (const auto& comp : layer.components) {
+        if (comp.kind == "conv.spatial") {
+          const spec::Param* paired = comp.Find("paired");
+          if (paired != nullptr) {
+            const auto* b = std::get_if<bool>(&paired->value);
+            if (b != nullptr && *b) has_paired_conv = true;
+          }
+        }
+      }
+    }
+    if (has_paired_conv) {
+      out.video = {.frames = 768,
+                   .cells = 768,
+                   .align = out.input.align,
+                   .text = chat::VideoText::kSeconds,
+                   .fps = 2.0,
+                   .min_frames = 4,
+                   .temporal_patch = 2,
+                   .min_pixels = 4096,
+                   .max_pixels = 25165824,
+                   .max_frame_pixels = out.input.max_pixels,
+                   .wrap_outer = true,
+                   .qualified = VideoQualified(chat::VideoText::kSeconds, out.width, artifact)};
+    }
   }
   base::Sha256 identity;
   identity.Update("llmp-vision-encoder-v1");
@@ -164,12 +231,12 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
 }
 
 components::SpatialShape EncoderInputShape(const VisionContract& contract, std::uint32_t width,
-                                           std::uint32_t height) {
+                                           std::uint32_t height, std::uint32_t frames) {
   // An audio window's features: planes [bins, frames, 1].
   if (contract.audio) return {width, height, 1, 1};
   if (contract.input.align == 0)
     return {1, std::uint64_t{contract.input.width} * contract.input.height, 3, 1};
-  return {width, height, 3, 1};
+  return {width, height, 3, std::max<std::uint32_t>(1, frames)};
 }
 
 std::expected<EncoderGrid, std::string> EncoderGridOf(const VisionContract& contract,
@@ -339,6 +406,27 @@ base::Sha256Digest VideoFrameDigest(const VisionContract& contract,
   const std::array<std::uint64_t, 4> place{index, fitted.width, fitted.height,
                                            static_cast<std::uint64_t>(contract.input.filter)};
   key.Update(std::as_bytes(std::span(place)));
+  return key.Finish();
+}
+
+base::Sha256Digest VideoSpanDigest(const VisionContract& contract,
+                                   const base::Sha256Digest& content, bool bidirectional,
+                                   std::span<const std::uint64_t> indices,
+                                   chat::FittedSize fitted) {
+  if (indices.size() == 1)
+    return VideoFrameDigest(contract, content, bidirectional, indices[0], fitted);
+  base::Sha256 key;
+  key.Update("llmp-media-video-pair-v1");
+  key.Update(chat::kImagePixelsIdentity);
+  key.Update(chat::media::Identity());
+  key.Update(std::as_bytes(std::span(contract.identity)));
+  key.Update(std::as_bytes(std::span(content)));
+  const std::uint8_t mask = bidirectional ? 1 : 0;
+  key.Update(std::as_bytes(std::span(&mask, 1)));
+  const std::array<std::uint64_t, 4> place{indices.size(), fitted.width, fitted.height,
+                                           static_cast<std::uint64_t>(contract.input.filter)};
+  key.Update(std::as_bytes(std::span(place)));
+  key.Update(std::as_bytes(indices));
   return key.Finish();
 }
 
@@ -810,12 +898,25 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
   if (!grid) return Error(grid.error());
   if (grid->width * grid->height != sampling.rows)
     return Error("a frame's encoder rows differ from its sampling's");
+  const std::uint32_t temporal = std::max<std::uint32_t>(1, sampling.temporal_patch);
+  if (temporal != 1 && temporal != 2)
+    return Error(std::format("unsupported video temporal patch size {}", temporal));
+  const std::size_t spans = sampling.spans();
+  if (sampling.indices.size() != spans * temporal)
+    return Error("a video sampling's indices differ from its spans");
+  const std::size_t unique_frames =
+      sampling.sampled_frames > 0 ? sampling.sampled_frames : sampling.indices.size();
+  if (unique_frames == 0 || unique_frames > sampling.indices.size())
+    return Error("a video sampling holds no frames");
   std::vector<VisionImage> out;
-  out.reserve(sampling.indices.size());
+  out.reserve(spans);
   const std::uint64_t pixels = std::uint64_t{sampling.frame.width} * sampling.frame.height;
   const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
   std::uint64_t resize_ns = 0;
+  std::vector<float> pending_planes;
   // Each frame resized as it decodes: one source frame held at a time.
+  // For temporal_patch == 2, consecutive frames are paired into one
+  // VisionImage (frames = 2); an odd trailing frame is repeated onto itself.
   const std::function<std::expected<void, std::string>(std::size_t, chat::RgbImage&&)> sink =
       [&](std::size_t i, chat::RgbImage&& frame) -> std::expected<void, std::string> {
     const auto start = std::chrono::steady_clock::now();
@@ -826,22 +927,45 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
     auto planes = chat::PlanarUnit(*resized);
     if (planes.size() != pixels * 3)
       return std::unexpected("a fitted frame differs from the encoder's input");
-    out.push_back(
-        VisionImage{.planes = std::move(planes),
-                    .pixels = static_cast<std::uint32_t>(pixels),
-                    .width = sampling.frame.width,
-                    .height = sampling.frame.height,
-                    .rows = sampling.rows,
-                    .grid_w = grid->width,
-                    .grid_h = grid->height,
-                    .digest = VideoFrameDigest(own, content, own.spans != VisionSpans::kNone,
-                                               sampling.indices[i], sampling.frame),
-                    .encoder = HalfOf(own)});
+    if (temporal == 1) {
+      out.push_back(
+          VisionImage{.planes = std::move(planes),
+                      .pixels = static_cast<std::uint32_t>(pixels),
+                      .frames = 1,
+                      .width = sampling.frame.width,
+                      .height = sampling.frame.height,
+                      .rows = sampling.rows,
+                      .grid_w = grid->width,
+                      .grid_h = grid->height,
+                      .digest = VideoFrameDigest(own, content, own.spans != VisionSpans::kNone,
+                                                 sampling.indices[i], sampling.frame),
+                      .encoder = HalfOf(own)});
+    } else if (pending_planes.empty()) {
+      pending_planes = std::move(planes);
+    } else {
+      const std::size_t span_idx = out.size();
+      pending_planes.insert(pending_planes.end(), planes.begin(), planes.end());
+      out.push_back(VisionImage{
+          .planes = std::move(pending_planes),
+          .pixels = static_cast<std::uint32_t>(pixels),
+          .frames = 2,
+          .width = sampling.frame.width,
+          .height = sampling.frame.height,
+          .rows = sampling.rows,
+          .grid_w = grid->width,
+          .grid_h = grid->height,
+          .digest = VideoSpanDigest(own, content, own.spans != VisionSpans::kNone,
+                                    std::span(sampling.indices).subspan(span_idx * 2, 2),
+                                    sampling.frame),
+          .encoder = HalfOf(own)});
+      pending_planes.clear();
+    }
     resize_ns += Nanoseconds(std::chrono::steady_clock::now() - start);
     return {};
   };
   const auto decode_start = std::chrono::steady_clock::now();
-  auto decoded = chat::media::DecodeVideoFrames(bytes, {.indices = sampling.indices,
+  const auto decode_indices = std::span(sampling.indices).first(unique_frames);
+  auto decoded = chat::media::DecodeVideoFrames(bytes, {.indices = decode_indices,
                                                         .width = width,
                                                         .height = height,
                                                         .stated_width = stated_width,
@@ -849,7 +973,27 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
                                                         .cancelled = cancelled,
                                                         .sink = &sink});
   if (!decoded) return Error(decoded.error());
-  if (out.size() != sampling.indices.size()) return Error("the video's frames were not all kept");
+  if (temporal == 2 && !pending_planes.empty()) {
+    // Odd sampled_frames: repeat the last frame to complete the final temporal pair.
+    const std::size_t span_idx = out.size();
+    const std::size_t half = pending_planes.size();
+    pending_planes.resize(half * 2);
+    std::copy_n(pending_planes.begin(), half, pending_planes.begin() + static_cast<std::ptrdiff_t>(half));
+    out.push_back(VisionImage{
+        .planes = std::move(pending_planes),
+        .pixels = static_cast<std::uint32_t>(pixels),
+        .frames = 2,
+        .width = sampling.frame.width,
+        .height = sampling.frame.height,
+        .rows = sampling.rows,
+        .grid_w = grid->width,
+        .grid_h = grid->height,
+        .digest = VideoSpanDigest(own, content, own.spans != VisionSpans::kNone,
+                                  std::span(sampling.indices).subspan(span_idx * 2, 2),
+                                  sampling.frame),
+        .encoder = HalfOf(own)});
+  }
+  if (out.size() != spans) return Error("the video's frames were not all kept");
   const auto all = Nanoseconds(std::chrono::steady_clock::now() - decode_start);
   decode_ns_ += all - std::min(all, resize_ns);
   resize_ns_ += resize_ns;
@@ -1002,8 +1146,8 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
   out.reserve(images.size());
   for (const VisionImage* image : images) {
     if (go_on && !go_on()) return Error("cancelled");
-    if (image == nullptr || image->pixels == 0 || image->rows == 0 ||
-        image->planes.size() != std::size_t{image->pixels} * image->channels ||
+    if (image == nullptr || image->pixels == 0 || image->rows == 0 || image->frames == 0 ||
+        image->planes.size() != std::size_t{image->pixels} * image->channels * image->frames ||
         std::uint64_t{image->width} * image->height != image->pixels)
       return Error("an image to encode is not fitted");
     if (image->encoder >= halves_.size()) return Error("an image names no encoder of this model");
@@ -1017,10 +1161,11 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     // A dynamic geometry's owner states its own planes' shape (an audio
     // window's every one).
     const std::array owners{PipelineOwner{
-        .rows = image->pixels,
+        .rows = static_cast<std::uint32_t>(std::uint64_t{image->pixels} * image->frames),
         .staged = std::as_bytes(std::span(image->planes)),
         .shape = contract.input.align != 0 || contract.audio
-                     ? std::optional(EncoderInputShape(contract, image->width, image->height))
+                     ? std::optional(
+                           EncoderInputShape(contract, image->width, image->height, image->frames))
                      : std::nullopt}};
     if (auto installed = InstallBatch(half, owners); !installed) return Error(installed.error());
     half.results->assign(1, {});

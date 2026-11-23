@@ -96,10 +96,11 @@ constexpr std::array kConvParams{
     // tap (HF Qwen3-VL safetensors patch_embed.proj: temporal_patch_size = 2
     // over a duplicated single image frame).
     ParamSpec{.name = "temporal_sum", .type = ParamType::kBool, .required = false, .fallback = 0},
-    // Qwen-VL's patch embedding of one image (its Conv3d of temporal patch 2
-    // over the image twice, which llama.cpp's converter splits into two
-    // kernels): a second kernel (`kernel2`) the image is convolved with too,
-    // the two products summed (one convolution by the kernels' sum).
+    // Qwen-VL's temporal-patch-2 patch embedding (Conv3d split by llama.cpp's
+    // converter into `kernel` and `kernel2`): for 1 image (duplicated frame),
+    // one convolution by kernel + kernel2 in F32; for 2 distinct video frames
+    // [W, H, ci, 2], concatenated along channels and convolved with
+    // Concat(kernel, kernel2, axis=2) into [out_w, out_h, co, 1] (slice P5c).
     ParamSpec{.name = "paired", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 // kConv's node budget: a biased convolution is one node; a bias-free
@@ -186,10 +187,13 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
   if (__builtin_add_overflow(s.width, (2 * pad) + pad_right, &w) ||
       __builtin_add_overflow(s.height, (2 * pad) + pad_bottom, &h) || w < k || h < k)
     return std::unexpected("spatial convolution padding or kernel is invalid");
+  const bool paired = in.params.Flag("paired");
+  if (paired && s.images != 1 && s.images != 2)
+    return std::unexpected("paired spatial convolution takes 1 or 2 images");
   const std::uint64_t out_w = ((w - k) / stride) + 1;
   const std::uint64_t out_h = ((h - k) / stride) + 1;
   SpatialShape out{out_w, out_h, static_cast<std::uint64_t>(in.params.Int("out_channels")),
-                   s.images};
+                   paired ? 1 : s.images};
   if (!Values(out)) return std::unexpected("spatial convolution output exceeds its value bound");
   return out;
 }
@@ -220,15 +224,25 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       .padding = static_cast<std::uint32_t>(f.instance.params.Int("padding")),
       .dilation = 1};
   ir::TensorId kernel = f.weights[0];
-  // Two kernels over one image: one convolution by their sum, in F32 (no
-  // rounding of the sum to the kernels' encoding).
+  ir::TensorId input = f.input;
+  // Paired temporal patch convolution (Qwen-VL Conv3d temporal_patch=2):
+  // - 1 image (duplicated frame): one convolution by kernel + kernel2 in F32.
+  // - 2 images (distinct video frame pair [W, H, ci, 2]): WHCN [W, H, ci, 2]
+  //   is contiguous with [W, H, 2*ci, 1], and Concat(kernel, kernel2, axis=2)
+  //   is [k, k, 2*ci, co], so one Conv2d computes frame0*k0 + frame1*k1 + bias.
   if (paired) {
     const auto f32 = [&](ir::TensorId w) {
       return f.builder.tensor(w).format.encoding == format::Encoding::kF32
                  ? f.builder.Cont(w)
                  : f.builder.Convert(w, format::Encoding::kF32);
     };
-    kernel = f.builder.Add(f32(f.weights[0]), f32(f.weights[2]));
+    if (f.shape.images == 2) {
+      kernel = f.builder.Concat(f32(f.weights[0]), f32(f.weights[2]), 2);
+      input = f.builder.Reshape(f.builder.Cont(f.input),
+                                ir::ShapeOf({f.shape.width, f.shape.height, 2 * f.shape.channels, 1}));
+    } else {
+      kernel = f.builder.Add(f32(f.weights[0]), f32(f.weights[2]));
+    }
   }
   if (const auto taps = static_cast<std::uint64_t>(f.instance.params.Int("temporal_kernel"));
       taps != 0) {
@@ -285,7 +299,7 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       kernel = f.builder.View(f.weights[0], ir::ShapeOf({k, k, ci, co}), strides, offset);
     }
   }
-  ir::TensorId conv_input = f.input;
+  ir::TensorId conv_input = input;
   const auto pad_right = static_cast<std::uint32_t>(f.instance.params.Int("pad_right"));
   const auto pad_bottom = static_cast<std::uint32_t>(f.instance.params.Int("pad_bottom"));
   if (!bias && (pad_right != 0 || pad_bottom != 0))
@@ -379,7 +393,9 @@ std::expected<SpatialValue, std::string> UpEmit(SpatialFragment& f) {
 std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   // Weights bound by role (a stored instance's), else the kernel and bias.
   std::vector<float> bound_kernel;
+  std::vector<float> bound_kernel2;
   std::vector<float> bound_bias;
+  const bool paired_pair = io.instance.params.Flag("paired") && io.shape.images == 2;
   if (io.kernel.empty() && !io.weights.empty()) {
     auto bound = PrepareSpatialReference(io);
     if (!bound) return std::unexpected(bound.error());
@@ -387,12 +403,16 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
       return std::unexpected("spatial convolution reference has no kernel");
     bound_kernel = std::move(bound->weights[0]);
     if (bound->weights.size() > 1) bound_bias = std::move(bound->weights[1]);
-    // A paired convolution's second kernel, summed into the first (the
-    // two products' sum).
+    // A paired convolution's second kernel: summed into the first for a single
+    // image (duplicated frame), or kept separate for a 2-frame temporal pair.
     if (io.instance.params.Flag("paired")) {
       if (bound->weights.size() != 3 || bound->weights[2].size() != bound_kernel.size())
         return std::unexpected("a paired convolution reference needs its second kernel");
-      for (std::size_t i = 0; i < bound_kernel.size(); ++i) bound_kernel[i] += bound->weights[2][i];
+      if (paired_pair) {
+        bound_kernel2 = std::move(bound->weights[2]);
+      } else {
+        for (std::size_t i = 0; i < bound_kernel.size(); ++i) bound_kernel[i] += bound->weights[2][i];
+      }
     }
     io.kernel = bound_kernel;
     io.bias = bound_bias;
@@ -446,6 +466,13 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                 value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
                                         static_cast<std::uint64_t>(iy), ci, n)] *
                          w_val;
+                if (paired_pair) {
+                  const auto weight =
+                      kx + (k * (ky + (k * (ci + (io.shape.channels * c)))));
+                  value += io.input[Index(io.shape, static_cast<std::uint64_t>(ix),
+                                          static_cast<std::uint64_t>(iy), ci, 1)] *
+                           bound_kernel2[weight];
+                }
               }
           result[Index(*out, x, y, c, n)] = value;
         }

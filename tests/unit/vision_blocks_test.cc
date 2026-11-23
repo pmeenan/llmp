@@ -316,6 +316,22 @@ TEST(VisionBlocks, PairedPatchConvolutionSumsItsTwoKernels) {
                        {"k1", ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, 2, 3, 4}))}},
            .values = {Values(4, 10), Values(48, 11), Values(48, 12)},
            .owners = {{4, 6, 3, 1}}});
+  // Two distinct video frames [4, 6, 3, 2]: frame 0 * k0 + frame 1 * k1 + b -> [2, 3, 4, 1].
+  RunCase({.name = "conv.spatial paired video pair",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"in_channels", std::int64_t{3}},
+                                    {"kernel", std::int64_t{2}},
+                                    {"out_channels", std::int64_t{4}},
+                                    {"paired", true},
+                                    {"stride", std::int64_t{2}}},
+                         .weights = {{.role = "bias", .tensor = "b"},
+                                     {.role = "kernel", .tensor = "k0"},
+                                     {.role = "kernel2", .tensor = "k1"}}},
+           .tensors = {{"b", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                       {"k0", ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, 2, 3, 4}))},
+                       {"k1", ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, 2, 3, 4}))}},
+           .values = {Values(4, 10), Values(48, 11), Values(48, 12)},
+           .owners = {{4, 6, 3, 2}}});
 }
 
 TEST(VisionBlocks, StandardizationShiftsThenScalesEachChannel) {

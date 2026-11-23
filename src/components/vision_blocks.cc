@@ -75,7 +75,7 @@ std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
 constexpr std::array<std::string_view, 3> kFilters{"bilinear", "bicubic", "lanczos"};
 constexpr std::array<std::string_view, 3> kPads{"none", "ceil", "nearest"};
 constexpr std::array<std::string_view, 3> kSpanLayers{"all", "windowed", "none"};
-constexpr std::array<std::string_view, 1> kVideoText{"mmss"};
+constexpr std::array<std::string_view, 2> kVideoText{"mmss", "seconds"};
 constexpr ParamSpec Real(std::string_view name) {
   return {.name = name, .type = ParamType::kReal, .least = -1.0e6, .most = 1.0e6};
 }
@@ -167,6 +167,36 @@ constexpr std::array kInputParams{
               .fallback = 0},
     ParamSpec{
         .name = "video_text", .type = ParamType::kName, .required = false, .choices = kVideoText},
+    ParamSpec{.name = "video_fps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1000.0,
+              .fallback = 0.0},
+    ParamSpec{.name = "video_min_frames",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1 << 16,
+              .fallback = 0},
+    ParamSpec{.name = "video_temporal_patch",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 16,
+              .fallback = 1},
+    ParamSpec{.name = "video_min_pixels",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1LL << 32,
+              .fallback = 0},
+    ParamSpec{.name = "video_max_pixels",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1LL << 32,
+              .fallback = 0},
 };
 constexpr std::array<std::string_view, 3> kMean{"mean_r", "mean_g", "mean_b"};
 constexpr std::array<std::string_view, 3> kStd{"std_r", "std_g", "std_b"};
@@ -179,15 +209,17 @@ std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialS
   auto w = static_cast<std::uint64_t>(in.params.Int("width"));
   auto h = static_cast<std::uint64_t>(in.params.Int("height"));
   if (const auto align = static_cast<std::uint64_t>(in.params.Int("align")); align != 0) {
-    // A dynamic geometry: the owner's planes [w, h, 3], each side whole
+    // A dynamic geometry: the owner's planes [w, h, 3, images] (1 for an
+    // image, or 2 for a temporal pair of video frames), each side whole
     // multiples of the alignment, within the pixel bound.
     const auto most = static_cast<std::uint64_t>(in.params.Int("max_pixels"));
-    if (auxiliary || !SpatialElements(shape) || shape.channels != 3 || shape.images != 1 ||
-        shape.width == 0 || shape.height == 0 || shape.width % align != 0 ||
-        shape.height % align != 0 || (most != 0 && shape.width * shape.height > most))
+    if (auxiliary || !SpatialElements(shape) || shape.channels != 3 ||
+        (shape.images != 1 && shape.images != 2) || shape.width == 0 || shape.height == 0 ||
+        shape.width % align != 0 || shape.height % align != 0 ||
+        (most != 0 && shape.width * shape.height > most))
       return std::unexpected(
-          "a dynamic image input is one RGB image's planes, F32 [width, height, 3], each side a "
-          "multiple of its alignment, within its pixel bound");
+          "a dynamic image input is one or two RGB images' planes, F32 [width, height, 3, images], "
+          "each side a multiple of its alignment, within its pixel bound");
     w = shape.width;
     h = shape.height;
   } else if (auxiliary || !SpatialElements(shape) || shape != SpatialShape{1, w * h, 3, 1}) {
@@ -197,21 +229,22 @@ std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialS
     const double s = in.params.Real(name);
     if (!std::isfinite(s) || s == 0.0) return std::unexpected("an image input's std is zero");
   }
-  return SpatialShape{w, h, 3, 1};
+  return SpatialShape{w, h, 3, shape.images};
 }
 std::expected<SpatialValue, std::string> InputEmit(SpatialFragment& f) {
   auto shape = InputShape(f.instance, f.shape, std::nullopt);
   if (!shape || !f.weights.empty() || f.auxiliary || f.carry)
     return std::unexpected("an image input's operands differ");
-  // Per channel: a view of its plane, (x - mean) / std, joined again.
+  // Per channel: a view of its plane across images, (x - mean) / std, joined again.
   const std::uint64_t plane = shape->width * shape->height;
-  const auto planes =
-      f.builder.Reshape(f.builder.Cont(f.input), ir::ShapeOf({shape->width, shape->height, 3, 1}));
+  const std::uint64_t images = shape->images;
+  const auto planes = f.builder.Reshape(f.builder.Cont(f.input),
+                                        ir::ShapeOf({shape->width, shape->height, 3, images}));
   const std::array<std::uint64_t, 4> strides{4, shape->width * 4, plane * 4, plane * 12};
   ir::TensorId out{};
   for (std::uint64_t c = 0; c < 3; ++c) {
     const auto channel = f.builder.Cont(f.builder.View(
-        planes, ir::ShapeOf({shape->width, shape->height, 1, 1}), strides, c * plane * 4));
+        planes, ir::ShapeOf({shape->width, shape->height, 1, images}), strides, c * plane * 4));
     const auto one = ir::ShapeOf({1, 1, 1, 1});
     const auto mean = f.builder.Fill(one, static_cast<float>(f.instance.params.Real(kMean[c])));
     const auto sd = f.builder.Fill(one, static_cast<float>(f.instance.params.Real(kStd[c])));
@@ -229,7 +262,7 @@ std::expected<void, std::string> InputReference(SpatialRefIO& io) {
   const std::uint64_t plane = shape->width * shape->height;
   io.output.resize(io.input.size());
   for (std::size_t i = 0; i < io.input.size(); ++i) {
-    const std::size_t c = i / plane;
+    const std::size_t c = (i / plane) % 3;
     // F32, as the reference processor and the device compute it.
     const auto x = static_cast<float>(io.input[i]);
     const auto m = static_cast<float>(io.instance.params.Real(kMean[c]));

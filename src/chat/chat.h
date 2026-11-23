@@ -346,6 +346,9 @@ struct Conversation {
     // A part's spans in one begin/end around them all (llama.cpp mtmd's
     // clip), not each in its own.
     bool wrap_clip = false;
+    // An extra begin/end around the whole part's timestamped spans
+    // (Qwen3VLProcessor's chat_template + replace_video_token).
+    bool wrap_outer = false;
     // Video parts are taken beside images (slice P5): each a part of its
     // frames' spans (`spans`).
     bool video = false;
@@ -359,6 +362,7 @@ struct Conversation {
       std::string begin;
       std::string end;
       bool wrap_clip = false;
+      bool wrap_outer = false;
     };
     // NOLINTNEXTLINE(readability-redundant-member-init)
     std::vector<Wrap> part_wraps = {};

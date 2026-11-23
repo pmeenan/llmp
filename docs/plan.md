@@ -3409,9 +3409,25 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           - MP4 item tables in a video (a thumbnail or Exif item) read as a
             still's extra items, at most 1,024;
           - still owed (later): NVDEC, which needs nv-codec-headers in the
-            lock and a hardware-frame path; Qwen3-VL video; the Matroska
+            lock and a hardware-frame path; the Matroska
             packet count at intake (linear in packets, on the driver, before
             any sampling) for a stream of millions of tiny packets.
+          **Slice P5c (Qwen3-VL video, in review;
+          [report](experiments/m35-p5-video/README.md#p5c-qwen3-vl-video)):**
+          `image.input` and `conv.spatial` (`paired`) generalized to 2-frame
+          temporal pairs (`[W, H, 3, 2]` -> `[pw, ph, D, 1]` in one `Conv2d`),
+          `chat::SampleVideo` extended with `Qwen3VLVideoProcessor` (2 fps,
+          min 4 / max 768 frames, odd-frame last-repeat padding, `SmartResizeVideo`
+          with `cap_pixels_per_frame`, `<t.t seconds>` timestamps and outer wrap),
+          `engine::RotaryGrid` generalized to 3D `(t, h, w)`, wired into
+          `EngineVision` / `service_request` for `video_url`. Pre-registered G3
+          and G4 on `Qwen3.8-27B` + `qwen38-vision` against HF F32 truth
+          ([bounds-p5c-qwen3vl.json](experiments/m35-p5-video/bounds-p5c-qwen3vl.json))
+          pass on both `p5c-order.mp4` and `p5c-count.mp4` with every required
+          control (`grey`, `dropped`, `reversed`) outside; `qwen38-vision`
+          (recipe `kSeconds`, width `5120`, artifact-pinned in `VideoQualified`)
+          is qualified while other 5120-wide towers (`clef-vision`) stay
+          refused (`400`).
       - **Qwen3-VL vision tower** (27 layers, patch 16, 2×2 merge,
         interleaved M-RoPE): Qwen3.8 Flash Next (from M3), Qwen3.8-27B,
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video
