@@ -1113,6 +1113,28 @@ ir::TensorId EmitKvConv(Fragment& f, const Dims& d, ir::TensorId product, std::u
   const std::uint64_t hist = d.kv_conv - 1;
   const auto segments = f.step.segments();
   const bool verify = f.step.phase() == planner::Phase::kVerify;
+  const bool fused_ok =
+      !segments.empty() && segments.size() <= ir::kShortConvOwnersMax && !verify &&
+      std::ranges::all_of(segments, [&](const SegmentRows& s) {
+        return s.origin_phase != planner::Phase::kVerify && s.rows == segments[0].rows;
+      });
+  if (fused_ok) {
+    std::vector<ir::TensorId> srcs;
+    srcs.reserve(4 + segments.size());
+    srcs.push_back(product);
+    srcs.push_back(taps);
+    srcs.push_back(f.step.StateRow());
+    srcs.push_back(coefficients);
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+      srcs.push_back(f.State(s, tensor));
+    }
+    const ir::ShortConvParams params{
+        .scale = d.kv_conv_scale,
+        .dynamic_heads = coefficients.valid() ? static_cast<std::uint32_t>(heads) : 0U,
+        .owners = static_cast<std::uint8_t>(segments.size()),
+        .residual = static_cast<std::uint8_t>(d.kv_conv_residual ? 1 : 0)};
+    return b.Fused(ir::FusedKind::kShortConv, srcs, params)[0];
+  }
   const auto rows_of = [&](ir::TensorId t, std::size_t s, std::uint64_t ne0, std::uint64_t ne1) {
     if (segments.size() == 1) return t;
     const ir::TensorDesc td = Desc(b, t);
@@ -1337,8 +1359,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return b.Mul(d.layer_norm ? b.LayerNorm(in, d.eps) : b.RmsNorm(in, d.eps),
                    NormScale(b, w(d.kv_input_norms ? role : kNorm)));
     };
-    k_input = input_norm(kKInputNorm, d.kv_streams ? f.carry : x);
-    v_input = input_norm(kVInputNorm, d.kv_streams ? f.carry2 : x);
+    const ir::TensorId k_src = d.kv_streams ? f.carry : x;
+    const ir::TensorId v_src = d.kv_streams ? f.carry2 : x;
+    k_input = (!d.kv_input_norms && k_src == norm_src) ? normalized
+                                                       : input_norm(kKInputNorm, k_src);
+    v_input = (!d.kv_input_norms && v_src == norm_src)
+                  ? normalized
+                  : ((!d.kv_input_norms && v_src == k_src) ? k_input
+                                                           : input_norm(kVInputNorm, v_src));
   }
   // conv.dynamic's coefficients from the normed input, and its side 0 of it
   // (what Q, K and V read).

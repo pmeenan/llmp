@@ -625,6 +625,11 @@ LLMP_FUSED(kTanhGateMix, "tanh_gate_mix", 0, 4, 4, InferFused, ValidateNone, kFi
 // (x [D, ...]): L2ClipParams: x / max(1, (|x| + eps) / threshold) along axis 0: same shape F32.
 LLMP_FUSED(kL2Clip, "l2_clip", sizeof(L2ClipParams), 1, 1, InferFused, ValidateL2Clip, kFixed,
            kWhole, true, DecomposeL2Clip, kDecomposition, 0, -1, -1)
+// (x [C, O * n], taps [K, C], idx [1], coeffs? [K, H, O * n], hist_0 .. hist_{O-1} [(K - 1) * C, 1]):
+// ShortConvParams: causal depthwise convolution with optional dynamic per-head taps, residual add,
+// scale, and in-place history updates for 1..7 equal-row owners: [C, O * n] F32.
+LLMP_FUSED(kShortConv, "short_conv", sizeof(ShortConvParams), 3, 11, InferFused, ValidateShortConv,
+           kFixed, kWhole, true, DecomposeShortConv, kDecomposition, 0x7F0, -1, -1)
 
 // Explicit block32 I16 activation representation. Prepare stores one 72-byte,
 // 8-aligned record per block: float d, uint32 zero padding, int32 hi[8], lo[8].

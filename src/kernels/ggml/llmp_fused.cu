@@ -2130,6 +2130,25 @@ __global__ void SigmoidMulScalarKernel(const float* __restrict__ x, const float*
   }
 }
 
+__global__ void SigmoidMulBf16Vec4Kernel(const float4* __restrict__ x, const float4* __restrict__ g,
+                                         uint2* __restrict__ dst, std::int64_t n4) {
+  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i < n4) {
+    const float4 xv = x[i];
+    const float4 gv = g[i];
+    dst[i] = ToBf16x4(make_float4(xv.x * Sigmoid(gv.x), xv.y * Sigmoid(gv.y), xv.z * Sigmoid(gv.z),
+                                  xv.w * Sigmoid(gv.w)));
+  }
+}
+
+__global__ void SigmoidMulBf16ScalarKernel(const float* __restrict__ x, const float* __restrict__ g,
+                                           nv_bfloat16* __restrict__ dst, std::int64_t n) {
+  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i < n) {
+    dst[i] = __float2bfloat16(x[i] * Sigmoid(g[i]));
+  }
+}
+
 unsigned Blocks(std::int64_t items, int threads) {
   return static_cast<unsigned>((items + threads - 1) / threads);
 }
@@ -3630,6 +3649,30 @@ std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_ten
     } else {
       SigmoidMulScalarKernel<<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(xp, gp, dst,
                                                                                      n);
+    }
+  });
+}
+
+std::expected<void, KernelFailure> RunSigmoidMulBf16(LaunchContext& launch, ggml_tensor* sig,
+                                                     ggml_tensor* mul, ggml_tensor* bf16) {
+  if (auto checked = CheckSigmoidMulBf16(sig, mul, bf16); !checked) return checked;
+  return launch.Run(base::Bytes(0), [sig, mul, bf16](ggml_backend_cuda_context& context) {
+    const ggml_tensor* g = sig->src[0];
+    const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const std::int64_t n = ggml_nelements(bf16);
+    const auto* xp = static_cast<const float*>(x->data);
+    const auto* gp = static_cast<const float*>(g->data);
+    auto* dst = static_cast<nv_bfloat16*>(bf16->data);
+    if ((n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(xp) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(gp) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0) {
+      const std::int64_t n4 = n >> 2;
+      SigmoidMulBf16Vec4Kernel<<<Blocks(n4, kThreads), kThreads, 0, context.stream()>>>(
+          reinterpret_cast<const float4*>(xp), reinterpret_cast<const float4*>(gp),
+          reinterpret_cast<uint2*>(dst), n4);
+    } else {
+      SigmoidMulBf16ScalarKernel<<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(xp, gp,
+                                                                                         dst, n);
     }
   });
 }

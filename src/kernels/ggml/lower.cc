@@ -4487,18 +4487,71 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       if (auto e = emit(name, std::move(want), origins); !e) return e;
       continue;
     }
-    if (impl.name == kRmsNormMulFused && want.size() == 2 && i + 1 < plan_.steps.size() &&
-        !consumed[i + 1] && registry_.at(plan_.steps[i + 1].implementation).name == kBf16Name &&
-        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 1 &&
-        std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
-        region_of(i) == region_of(i + 1) &&
-        RmsNormMulBf16Pairs(want[0], want[1], wanted[i + 1][0])) {
-      const std::array origins{i, i + 1};
-      want.push_back(wanted[i + 1][0]);
-      const std::string_view name =
-          mul_dead(i, want[1], wanted[i + 1][0]) ? kRmsNormMulBf16ElideName : kRmsNormMulBf16Name;
-      if (auto e = emit(name, std::move(want), origins); !e) return e;
-      continue;
+    if (impl.name == kRmsNormMulFused && want.size() == 2) {
+      const auto root_range = [&](const ggml_tensor* t) -> std::optional<std::pair<std::size_t, std::size_t>> {
+        if (t == nullptr) return std::nullopt;
+        const ggml_tensor* r = storage(t);
+        auto it = std::ranges::find_if(made_, [r](const ggml_tensor* m) { return m == r; });
+        if (it == made_.end()) return std::nullopt;
+        const TensorId tid{static_cast<std::uint32_t>(it - made_.begin())};
+        const auto off = std::ranges::find_if(plan_.placement.offsets,
+                                              [tid](const auto& p) { return p.first == tid; });
+        if (off == plan_.placement.offsets.end()) return std::nullopt;
+        return std::pair<std::size_t, std::size_t>{off->second, ggml_nbytes(r)};
+      };
+      const auto ranges_overlap = [](std::pair<std::size_t, std::size_t> a,
+                                     std::pair<std::size_t, std::size_t> b) {
+        return a.first < b.first + b.second && b.first < a.first + a.second;
+      };
+      const TensorId mul_root =
+          !plan_.steps[i].nodes.empty() && p_.node(plan_.steps[i].nodes.back()).out[0].valid()
+              ? p_.root(p_.node(plan_.steps[i].nodes.back()).out[0])
+              : TensorId{};
+      const auto can_hoist = [&](std::size_t j, const ggml_tensor* dst) {
+        if (j == i + 1) return true;
+        const auto dst_range = root_range(dst);
+        if (!dst_range) return false;
+        for (std::size_t k = i + 1; k < j; ++k) {
+          if (mul_root.valid()) {
+            bool mul_written = false;
+            for (const NodeId nid : plan_.steps[k].nodes) {
+              ir::ForEachWrite(p_, p_.node(nid),
+                               [&](TensorId r) { mul_written = mul_written || r == mul_root; });
+            }
+            if (mul_written) return false;
+          }
+          if (consumed[k]) continue;
+          for (const ggml_tensor* n : wanted[k]) {
+            if (n == nullptr) continue;
+            if (const auto nr = root_range(n); nr && ranges_overlap(*dst_range, *nr)) return false;
+            for (int sidx = 0; sidx < GGML_MAX_SRC; ++sidx) {
+              if (const auto sr = root_range(n->src[sidx]); sr && ranges_overlap(*dst_range, *sr))
+                return false;
+            }
+          }
+        }
+        return true;
+      };
+      std::size_t bf16_idx = plan_.steps.size();
+      for (std::size_t j = i + 1; j < plan_.steps.size(); ++j) {
+        if (consumed[j]) continue;
+        if (registry_.at(plan_.steps[j].implementation).name == kBf16Name &&
+            same_context(i, j) && wanted[j].size() == 1 &&
+            RmsNormMulBf16Pairs(want[0], want[1], wanted[j][0]) &&
+            can_hoist(j, wanted[j][0])) {
+          bf16_idx = j;
+          break;
+        }
+      }
+      if (bf16_idx < plan_.steps.size()) {
+        const std::array origins{i, bf16_idx};
+        want.push_back(wanted[bf16_idx][0]);
+        const std::string_view name = mul_dead(i, want[1], wanted[bf16_idx][0])
+                                          ? kRmsNormMulBf16ElideName
+                                          : kRmsNormMulBf16Name;
+        if (auto e = emit(name, std::move(want), origins); !e) return e;
+        continue;
+      }
     }
     if (impl.name == kRmsNormName && want.size() == 1 && i + 3 < plan_.steps.size() &&
         !consumed[i + 1] && !consumed[i + 2] && !consumed[i + 3] &&
@@ -4524,6 +4577,17 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         std::ranges::contains(plan_.prologue, i) == std::ranges::contains(plan_.prologue, i + 1) &&
         region_of(i) == region_of(i + 1) && mul_dead(i, want[0], wanted[i + 1][0]) &&
         SigmoidMulPairs(want[0], wanted[i + 1][0])) {
+      if (i + 2 < plan_.steps.size() && !consumed[i + 2] &&
+          registry_.at(plan_.steps[i + 2].implementation).name == kBf16Name &&
+          same_context(i, i + 2) && wanted[i + 2].size() == 1 &&
+          mul_dead(i + 1, wanted[i + 1][0], wanted[i + 2][0]) &&
+          SigmoidMulBf16Pairs(want[0], wanted[i + 1][0], wanted[i + 2][0])) {
+        const std::array origins{i, i + 1, i + 2};
+        want.push_back(wanted[i + 1][0]);
+        want.push_back(wanted[i + 2][0]);
+        if (auto e = emit(kSigmoidMulBf16Name, std::move(want), origins); !e) return e;
+        continue;
+      }
       const std::array origins{i, i + 1};
       want.push_back(wanted[i + 1][0]);
       if (auto e = emit(kSigmoidMulName, std::move(want), origins); !e) return e;
@@ -4732,20 +4796,18 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (r.first > r.last || r.last >= plan_.steps.size()) {
       return Refused("invalid planner region bounds");
     }
-    std::optional<std::size_t> first_launch, last_launch;
+    std::optional<std::size_t> gp_first, gp_last;
     for (std::size_t k = r.first; k <= r.last; ++k) {
       if (launches_nothing[k]) continue;
-      if (!first_launch) first_launch = k;
-      last_launch = k;
+      gp_first = gp_first ? std::min(*gp_first, step_gp_first[k]) : step_gp_first[k];
+      gp_last = gp_last ? std::max(*gp_last, step_gp_last[k]) : step_gp_last[k];
     }
-    if (!first_launch) continue;  // Every member was authenticated above.
-    const std::size_t gp_first = step_gp_first[*first_launch];
-    const std::size_t gp_last = step_gp_last[*last_launch];
-    if (gp_first > gp_last || gp_last >= gp.steps.size()) {
+    if (!gp_first) continue;  // Every member was authenticated above.
+    if (*gp_first > *gp_last || *gp_last >= gp.steps.size()) {
       return Refused("mapped region bounds out of range of lowered steps");
     }
-    mapped_regions.push_back({.first = static_cast<std::uint32_t>(gp_first),
-                              .last = static_cast<std::uint32_t>(gp_last)});
+    mapped_regions.push_back({.first = static_cast<std::uint32_t>(*gp_first),
+                              .last = static_cast<std::uint32_t>(*gp_last)});
   }
   std::ranges::sort(mapped_regions, {}, &GraphPlan::Region::first);
   for (const auto& span : mapped_regions) {
@@ -5021,6 +5083,8 @@ bool Lowering::Direct(NodeId id) const {
       return Selected(id) == kTanhGateMixName;
     case FusedKind::kL2Clip:
       return Selected(id) == kL2ClipName;
+    case FusedKind::kShortConv:
+      return Selected(id) == kShortConvName;
     case FusedKind::kBiasedAttention:
       return Selected(id) == kBiasedAttnName;
     case FusedKind::kRmsNormMulRope:
@@ -6374,6 +6438,22 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kShortConv: {
+      const auto p = n.Params<ir::ShortConvParams>();
+      std::array<ggml_tensor*, ir::kShortConvOwnersMax> histories{};
+      if (p.owners == 0 || p.owners > histories.size() || n.nsrc != 4 + std::size_t{p.owners})
+        return Refused("short_conv requires 1..7 owner histories");
+      for (std::uint8_t o = 0; o < p.owners; ++o) histories[o] = src(4 + o);
+      ggml_tensor* coeffs = n.src[3].valid() ? src(3) : nullptr;
+      ggml_tensor* t = ShortConv(c_, src(0), src(1), std::span(histories).first(p.owners), coeffs,
+                                 p.scale, p.dynamic_heads, p.residual != 0);
+      if (t == nullptr) return Refused("short_conv beyond its node");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "short conv"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      for (std::uint8_t o = 0; o < p.owners; ++o) stores_[histories[o]] = t;
+      return {};
+    }
     case FusedKind::kBiasedAttention: {
       const auto p = n.Params<ir::BiasedAttnParams>();
       auto opt = [&](std::size_t i) -> ggml_tensor* {
@@ -7057,6 +7137,10 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
     } else if (step.implementation == kSigmoidMulName) {
       if (step.nodes.size() != 2) return Refused("a sigmoid/mul pair without its two nodes");
       if (!measuring) valid = CheckSigmoidMul(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kSigmoidMulBf16Name) {
+      if (step.nodes.size() != 3)
+        return Refused("a sigmoid/mul/BF16 triple without its three nodes");
+      if (!measuring) valid = CheckSigmoidMulBf16(step.nodes[0], step.nodes[1], step.nodes[2]);
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
       if (!measuring && step.implementation == kGatedDeltaNetLanesName) {
@@ -7147,6 +7231,9 @@ std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, boo
             break;
           case LlmpOp::kL2Clip:
             valid = CheckL2Clip(node);
+            break;
+          case LlmpOp::kShortConv:
+            valid = CheckShortConv(node);
             break;
           case LlmpOp::kBiasedAttn:
             valid = CheckBiasedAttn(node);
@@ -7245,6 +7332,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kDualRmsNormConcat) ||
           n.key == ir::Fused(FusedKind::kTanhGateMix) ||
           n.key == ir::Fused(FusedKind::kL2Clip) ||
+          n.key == ir::Fused(FusedKind::kShortConv) ||
           n.key == ir::Fused(FusedKind::kBiasedAttention))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))

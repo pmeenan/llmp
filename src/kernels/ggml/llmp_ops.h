@@ -163,6 +163,7 @@ enum class LlmpOp : std::uint8_t {
   kDualRmsNormConcat,
   kTanhGateMix,
   kL2Clip,
+  kShortConv,
   kBiasedAttn,
   kSelect,
   kRoundedIndexScore,
@@ -273,6 +274,16 @@ ggml_tensor* TanhGateMix(ggml_context* context, ggml_tensor* x, ggml_tensor* m, 
                          ggml_tensor* g);
 std::expected<void, KernelFailure> CheckTanhGateMix(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunTanhGateMix(LaunchContext& launch, ggml_tensor* node);
+
+// llmp.short_conv (ir kShortConv): causal depthwise short convolution over
+// 1..7 equal-row owners' F32 [C, O * n] rows with taps [K, C], optional
+// dynamic per-head taps [K, H, O * n], optional residual add, output scale,
+// and in-place history updates.
+ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
+                       std::span<ggml_tensor* const> histories, ggml_tensor* coefficients,
+                       float scale, std::uint32_t dynamic_heads, bool residual);
+std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.l2_clip (ir kL2Clip): per-row L2 norm clip along axis 0 for packed F32.
 ggml_tensor* L2Clip(ggml_context* context, ggml_tensor* x, float threshold, float eps);
@@ -792,6 +803,13 @@ std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const
 std::expected<void, KernelFailure> RunSigmoidMul(LaunchContext& launch, ggml_tensor* sig,
                                                  ggml_tensor* mul);
 inline constexpr std::string_view kSigmoidMulName = "llmp.sigmoid_mul";
+bool SigmoidMulBf16Pairs(const ggml_tensor* sig, const ggml_tensor* mul, const ggml_tensor* bf16);
+std::expected<void, KernelFailure> CheckSigmoidMulBf16(const ggml_tensor* sig,
+                                                       const ggml_tensor* mul,
+                                                       const ggml_tensor* bf16);
+std::expected<void, KernelFailure> RunSigmoidMulBf16(LaunchContext& launch, ggml_tensor* sig,
+                                                     ggml_tensor* mul, ggml_tensor* bf16);
+inline constexpr std::string_view kSigmoidMulBf16Name = "llmp.sigmoid_mul_bf16";
 
 bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
                               const ggml_tensor* mul, const ggml_tensor* bf16);

@@ -2015,6 +2015,26 @@ std::expected<void, KernelFailure> CheckSigmoidMul(const ggml_tensor* sig, const
   return {};
 }
 
+bool SigmoidMulBf16Pairs(const ggml_tensor* sig, const ggml_tensor* mul, const ggml_tensor* bf16) {
+  return SigmoidMulPairs(sig, mul) && bf16 != nullptr && LlmpOpOf(bf16) == LlmpOp::kBf16 &&
+         bf16->src[0] == mul && bf16->type == GGML_TYPE_BF16 && ggml_is_contiguous(bf16) &&
+         ggml_are_same_shape(bf16, mul);
+}
+
+std::expected<void, KernelFailure> CheckSigmoidMulBf16(const ggml_tensor* sig,
+                                                       const ggml_tensor* mul,
+                                                       const ggml_tensor* bf16) {
+  if (auto checked = CheckSigmoidMul(sig, mul); !checked) return checked;
+  if (auto checked = CheckBf16(bf16); !checked) return checked;
+  if (!SigmoidMulBf16Pairs(sig, mul, bf16))
+    return Rejected("llmp.sigmoid_mul_bf16 requires sigmoid_mul followed by llmp.bf16");
+  const ggml_tensor* g = sig->src[0];
+  const ggml_tensor* x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+  if (detail::Overlap(bf16, g) || detail::Overlap(bf16, x))
+    return Rejected("llmp.sigmoid_mul_bf16 output overlaps an operand");
+  return {};
+}
+
 bool RmsNormScaleMulBf16Pairs(const ggml_tensor* norm, const ggml_tensor* scale,
                               const ggml_tensor* mul, const ggml_tensor* bf16) {
   if (norm == nullptr || scale == nullptr || mul == nullptr || bf16 == nullptr ||

@@ -162,6 +162,7 @@ constinit std::array kTagWriteSlots = std::to_array("llmp.write.slots");
 constinit std::array kTagDualRmsNormConcat = std::to_array("llmp.dual_rms_norm_concat");
 constinit std::array kTagTanhGateMix = std::to_array("llmp.tanh_gate_mix");
 constinit std::array kTagL2Clip = std::to_array("llmp.l2_clip");
+constinit std::array kTagShortConv = std::to_array("llmp.short_conv");
 constinit std::array kTagBiasedAttn = std::to_array("llmp.attn.biased");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
@@ -321,6 +322,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDualRmsNormConcat.data(), LlmpOp::kDualRmsNormConcat},
       {kTagTanhGateMix.data(), LlmpOp::kTanhGateMix},
       {kTagL2Clip.data(), LlmpOp::kL2Clip},
+      {kTagShortConv.data(), LlmpOp::kShortConv},
       {kTagBiasedAttn.data(), LlmpOp::kBiasedAttn},
       {kTagSelect.data(), LlmpOp::kSelect},
       {kTagRoundedIndexScore.data(), LlmpOp::kRoundedIndexScore},
@@ -5386,6 +5388,94 @@ std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node) {
     return Rejected("packed F32 input and positive threshold / non-negative eps");
   }
   if (!Disjoint(node, x, false)) return Rejected("l2_clip output overlaps input");
+  return {};
+}
+
+ggml_tensor* ShortConv(ggml_context* context, ggml_tensor* x, ggml_tensor* taps,
+                       std::span<ggml_tensor* const> histories, ggml_tensor* coefficients,
+                       float scale, std::uint32_t dynamic_heads, bool residual) {
+  std::array<ggml_tensor*, GGML_MAX_SRC> tail{};
+  std::size_t ntail = 0;
+  for (ggml_tensor* h : histories) {
+    if (2 + ntail >= GGML_MAX_SRC) return nullptr;
+    tail[ntail++] = h;
+  }
+  if (coefficients != nullptr) {
+    if (2 + ntail >= GGML_MAX_SRC) return nullptr;
+    tail[ntail++] = coefficients;
+  }
+  auto* node = CustomWith(context, GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}, {x, taps},
+                          std::span<ggml_tensor* const>(tail.data(), ntail), kTagShortConv.data());
+  WithInts(node, {0, static_cast<std::int32_t>(histories.size()),
+                  static_cast<std::int32_t>(dynamic_heads), residual ? 1 : 0});
+  return WithFloat(node, 0, scale);
+}
+
+std::expected<void, KernelFailure> CheckShortConv(const ggml_tensor* node) {
+  if (node == nullptr || LlmpOpOf(node) != LlmpOp::kShortConv || !Bound(node)) {
+    return Rejected("not a bound short_conv node");
+  }
+  const float scale = LlmpOpFloat(node, 0);
+  const int owners = LlmpOpInt(node, 1);
+  const int dynamic_heads = LlmpOpInt(node, 2);
+  const int residual = LlmpOpInt(node, 3);
+  if (!std::isfinite(scale) || owners < 1 || owners > 7 || dynamic_heads < 0 ||
+      (residual != 0 && residual != 1)) {
+    return Rejected("short_conv requires 1..7 owners, finite scale, valid dynamic_heads/residual");
+  }
+  const int expected_args = 2 + owners + (dynamic_heads > 0 ? 1 : 0);
+  if (auto checked = CheckCustom(node, LlmpOp::kShortConv, expected_args); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* taps = node->src[1];
+  if (AnyEmpty({node, x, taps}) || !AllSane({node, x, taps}) || !AllCurrent({node, x, taps})) {
+    return Rejected("empty, unmeasurable or stale short_conv");
+  }
+  const std::int64_t width = x->ne[0];
+  const std::int64_t total = x->ne[1];
+  const std::int64_t kernel = taps->ne[0];
+  const std::int64_t rows_per_owner = total / owners;
+  const std::int64_t prefill_tiles = (rows_per_owner + 15) / 16;
+  if (!IsF32(x) || !IsF32(taps) || !IsF32(node) || !Shaped(x, width, total, 1) ||
+      !Shaped(taps, kernel, width, 1) || !Shaped(node, width, total, 1) || kernel < 2 ||
+      kernel > 8 || total % owners != 0 || std::cmp_greater(width, kInt32Max) ||
+      std::cmp_greater(total, kInt32Max) ||
+      std::cmp_greater(ggml_nelements(node), kInt32Max) ||
+      (rows_per_owner > 32 && prefill_tiles * owners > 65535)) {
+    return Rejected("short_conv expects F32 [C, O*n], [K, C] with 2 <= K <= 8 and grid.y <= 65535");
+  }
+  if (!Packed(x) || !Packed(taps) || !Packed(node) || !Aligned(x, 4) || !Aligned(taps, 4) ||
+      !Aligned(node, 4)) {
+    return Rejected("short_conv requires packed aligned F32 operands");
+  }
+  if (!Disjoint(node, x, false) || !Disjoint(node, taps, false)) {
+    return Rejected("short_conv output overlaps input or taps");
+  }
+  const ggml_tensor* coeffs = dynamic_heads > 0 ? node->src[2 + owners] : nullptr;
+  if (coeffs != nullptr) {
+    if (AnyEmpty({coeffs}) || !AllSane({coeffs}) || !AllCurrent({coeffs}) || !IsF32(coeffs) ||
+        !Packed(coeffs) || !Aligned(coeffs, 4) ||
+        !Shaped(coeffs, kernel, dynamic_heads, total) || width % dynamic_heads != 0 ||
+        !Disjoint(node, coeffs, false)) {
+      return Rejected("short_conv coefficients must be packed F32 [K, H, T] with C % H == 0");
+    }
+  }
+  const std::int64_t hist_elems = (kernel - 1) * width;
+  for (int o = 0; o < owners; ++o) {
+    const ggml_tensor* h = node->src[2 + o];
+    if (AnyEmpty({h}) || !AllSane({h}) || !AllCurrent({h}) || !IsF32(h) || !Packed(h) ||
+        !Aligned(h, 4) || ggml_nelements(h) != hist_elems) {
+      return Rejected("short_conv history must be packed F32 of (K-1)*C elements");
+    }
+    if (!Disjoint(node, h, false) || !Disjoint(x, h, false) || !Disjoint(taps, h, false) ||
+        (coeffs != nullptr && !Disjoint(coeffs, h, false))) {
+      return Rejected("short_conv history overlaps another operand");
+    }
+    for (int prev = 0; prev < o; ++prev) {
+      if (!Disjoint(h, node->src[2 + prev], false)) {
+        return Rejected("short_conv owner histories must be disjoint");
+      }
+    }
+  }
   return {};
 }
 

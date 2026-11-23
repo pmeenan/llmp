@@ -598,6 +598,10 @@ constexpr std::array<Rule, 5> kTanhGateMixRules = {
 constexpr std::array<Rule, 2> kL2ClipRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kShortConvRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 5> kBiasedAttnRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32F16, .layouts = kDense},
@@ -879,7 +883,10 @@ bool AcceptsBf16VectorProduct(const ex::CapabilityQuery& q) {
            t.output_encoding == Encoding::kF32;
   });
   const bool shape_ok = q.k >= 256 && (q.k % 256) == 0 && q.n > 0;
-  if (!pinned && !(shape_ok && OptionEnabled(q, "bf16_vec_rows"))) return false;
+  // On GB10 (sm_121), 2-row BF16 MMVF beats upstream MMF (INK-10: C2 +1.74 tok/s
+  // with zero C4 regression).
+  const bool gb10_m2 = q.arch == 121 && q.rows == 2;
+  if (!pinned && !(shape_ok && (OptionEnabled(q, "bf16_vec_rows") || gb10_m2))) return false;
   return packed(0, Encoding::kBF16, q.k, q.n, 2) && packed(1, Encoding::kF32, q.k, q.rows, 4) &&
          packed(ex::kOutputOperand, Encoding::kF32, q.n, q.rows, 4);
 }
@@ -1961,6 +1968,46 @@ bool AcceptsL2Clip(const ex::CapabilityQuery& q) {
   if (x->ne[0] == 0 || x->ne[0] > static_cast<std::uint64_t>(INT32_MAX) || x->ne != out->ne)
     return false;
   return (!x->memory || PackedOf(x, 4)) && (!out->memory || PackedOf(out, 4));
+}
+
+bool AcceptsShortConv(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ShortConvParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* taps = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || !x || !taps || !out || !std::isfinite(p->scale) || p->owners == 0 ||
+      p->owners > ir::kShortConvOwnersMax || p->residual > 1)
+    return false;
+  const std::uint64_t width = x->ne[0];
+  const std::uint64_t total = x->ne[1];
+  const std::uint64_t kernel = taps->ne[0];
+  const std::uint64_t rows_per_owner = total / p->owners;
+  const std::uint64_t prefill_tiles = (rows_per_owner + 15) / 16;
+  if (x->ne[2] != 1 || x->ne[3] != 1 || taps->ne[1] != width || taps->ne[2] != 1 ||
+      taps->ne[3] != 1 || out->ne != x->ne || kernel < 2 || kernel > 8 || total % p->owners != 0 ||
+      width > static_cast<std::uint64_t>(INT32_MAX) ||
+      total > static_cast<std::uint64_t>(INT32_MAX) ||
+      width * total > static_cast<std::uint64_t>(INT32_MAX) ||
+      (rows_per_owner > 32 && prefill_tiles * p->owners > 65535))
+    return false;
+  if ((x->memory && !PackedOf(x, 4)) || (taps->memory && !PackedOf(taps, 4)) ||
+      (out->memory && !PackedOf(out, 4)))
+    return false;
+  if (p->dynamic_heads > 0) {
+    const auto* coeffs = Operand(q, 3);
+    if (!coeffs || coeffs->encoding != Encoding::kF32 || coeffs->layout != Layout::kDense ||
+        coeffs->ne != std::array<std::uint64_t, 4>{kernel, p->dynamic_heads, total, 1} ||
+        width % p->dynamic_heads != 0 || (coeffs->memory && !PackedOf(coeffs, 4)))
+      return false;
+  }
+  const std::uint64_t hist_elems = (kernel - 1) * width;
+  for (std::uint8_t o = 0; o < p->owners; ++o) {
+    const auto* h = Operand(q, 4 + o);
+    if (!h || h->encoding != Encoding::kF32 || h->layout != Layout::kDense ||
+        h->ne[0] * h->ne[1] * h->ne[2] * h->ne[3] != hist_elems || (h->memory && !PackedOf(h, 4)))
+      return false;
+  }
+  return true;
 }
 
 bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
@@ -5350,6 +5397,9 @@ const std::array kEntries = {
           "; fused (x - tanh(f) * x) + tanh(g) * m over matching packed F32 tensors"},
     Entry{kL2ClipName, Cap(F(FusedKind::kL2Clip), kL2ClipRules, &AcceptsL2Clip, true),
           "; fused warp-per-row L2 norm clip over packed F32 tensors"},
+    Entry{kShortConvName, Cap(F(FusedKind::kShortConv), kShortConvRules, &AcceptsShortConv, true),
+          "; fused causal depthwise short convolution with optional dynamic per-head taps, "
+          "residual add, scale, and in-place history updates for 1..7 owners"},
     Entry{kBiasedAttnName,
           Cap(F(FusedKind::kBiasedAttention), kBiasedAttnRules, &AcceptsBiasedAttn, true),
           "; fused biased attention (relative bias and/or row sinks) for F16/F32 K/V/mask"},

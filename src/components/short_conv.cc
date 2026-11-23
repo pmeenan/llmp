@@ -118,6 +118,27 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const std::uint64_t hist = d.history();
   const auto segments = f.step.segments();
   const bool verify = f.step.phase() == planner::Phase::kVerify;
+  const bool fused_ok =
+      !segments.empty() && segments.size() <= ir::kShortConvOwnersMax && !verify &&
+      std::ranges::all_of(segments, [&](const SegmentRows& s) {
+        return s.origin_phase != planner::Phase::kVerify && s.rows == segments[0].rows;
+      });
+  if (fused_ok) {
+    std::vector<ir::TensorId> srcs;
+    srcs.reserve(4 + segments.size());
+    srcs.push_back(x);
+    srcs.push_back(w);
+    srcs.push_back(f.step.StateRow());
+    srcs.push_back(ir::TensorId{});
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+      srcs.push_back(f.State(s, 0));
+    }
+    const ir::ShortConvParams params{.scale = d.scale,
+                                     .dynamic_heads = 0,
+                                     .owners = static_cast<std::uint8_t>(segments.size()),
+                                     .residual = static_cast<std::uint8_t>(d.residual ? 1 : 0)};
+    return FragmentOut{.stream = b.Fused(ir::FusedKind::kShortConv, srcs, params)[0]};
+  }
   const ir::TensorId x3 = b.Reshape(x, Shape({d.width, rows, 1}));
   const auto rows_of = [&](std::size_t s) {
     if (segments.size() == 1) return x3;

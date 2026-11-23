@@ -2505,6 +2505,39 @@ TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {
     ASSERT_TRUE(std::move(b).Finish());
     EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kL2Clip)));
   }
+  {
+    Builder b;
+    const auto x = b.Input(F32({16, 4}));
+    const auto taps = b.Weight(F32({4, 16}), WeightRef{.role = 1});
+    const auto idx = b.Input(I32({1}));
+    const auto h0 = b.State(F32({48, 1}), StateRef{.tensor = 0});
+    const auto h1 = b.State(F32({48, 1}), StateRef{.tensor = 1});
+    const auto y = b.Fused(FusedKind::kShortConv,
+                           std::array{x, taps, idx, TensorId{}, h0, h1},
+                           ShortConvParams{.scale = 0.5f, .dynamic_heads = 0, .owners = 2, .residual = 1})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({16, 4}).ne);
+    b.Output(y);
+    const auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    EXPECT_TRUE(HasDecomposition(Fused(FusedKind::kShortConv)));
+    EXPECT_TRUE(Expand(*built, true));
+  }
+  {
+    Builder b;
+    const auto x = b.Input(F32({32, 4}));
+    const auto taps = b.Weight(F32({4, 32}), WeightRef{.role = 2});
+    const auto idx = b.Input(I32({1}));
+    const auto coeffs = b.Input(F32({4, 2, 4}));
+    const auto h0 = b.State(F32({96, 1}), StateRef{.tensor = 0});
+    const auto y = b.Fused(FusedKind::kShortConv,
+                           std::array{x, taps, idx, coeffs, h0},
+                           ShortConvParams{.scale = 0.33333334f, .dynamic_heads = 2, .owners = 1, .residual = 1})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({32, 4}).ne);
+    b.Output(y);
+    const auto built = std::move(b).Finish();
+    ASSERT_TRUE(built);
+    EXPECT_TRUE(Expand(*built, true));
+  }
 }
 
 }  // namespace

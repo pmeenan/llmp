@@ -127,6 +127,14 @@ LLMP_GGML_RECIPE(kSigmoidMulName, llmp::ir::Primitive(llmp::ir::Op::kMul),
                  2, ([](ConstNodes n) { return CheckSigmoidMul(n[0], n[1]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSigmoidMul(launch, n[0], n[1]); }))
 
+LLMP_GGML_RECIPE(kSigmoidMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kMul),
+                 "SigmoidMulBf16Vec4Kernel: ggml.unary(sigmoid) + ggml.mul + llmp.bf16 in one "
+                 "launch when sigmoid and mul are dead; paired by lowering only",
+                 3, ([](ConstNodes n) { return CheckSigmoidMulBf16(n[0], n[1], n[2]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunSigmoidMulBf16(launch, n[0], n[1], n[2]);
+                 }))
+
 LLMP_GGML_RECIPE(kRmsNormScaleMulBf16Name, llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  "RmsNormScaleMulBf16Kernel: ggml.rms_norm + ggml.scale + ggml.mul directly into "
                  "RN BF16 when intermediates have no other reader; paired by lowering only",
@@ -1389,6 +1397,12 @@ LLMP_GGML_RECIPE(kL2ClipName, llmp::ir::Fused(llmp::ir::FusedKind::kL2Clip),
                  "fused warp-per-row L2 norm clip x / max(1, (|x| + eps) / threshold)", 1,
                  ([](ConstNodes n) { return CheckL2Clip(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunL2Clip(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kShortConvName, llmp::ir::Fused(llmp::ir::FusedKind::kShortConv),
+                 "fused causal depthwise short convolution with optional dynamic per-head taps, "
+                 "residual add, scale, and in-place history updates for 1..7 owners",
+                 1, ([](ConstNodes n) { return CheckShortConv(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunShortConv(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kBiasedAttnName, llmp::ir::Fused(llmp::ir::FusedKind::kBiasedAttention),
                  "fused biased segment attention (relative bias + row sinks): FA2 MMA prefill "

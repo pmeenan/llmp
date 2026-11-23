@@ -946,6 +946,19 @@ struct L2ClipParams {
   float eps = 1e-6f;
 };
 
+// fused.short_conv's (op_traits.inc): causal depthwise short convolution over
+// 1..7 equal-row owners' [C, O * n] rows with static taps [K, C], optional
+// dynamic per-head taps [K, H, O * n], optional residual add, output scale,
+// and in-place history updates.
+inline constexpr std::size_t kShortConvOwnersMax = 7;
+struct ShortConvParams {
+  float scale = 1.0f;
+  std::uint32_t dynamic_heads = 0;  // 0 = static only
+  std::uint8_t owners = 1;          // 1..7
+  std::uint8_t residual = 0;        // 0 or 1
+  std::array<std::uint8_t, 2> reserved{};
+};
+
 // What a step input (a kInput leaf of Role::kInput) holds where a pass
 // reads it as more than its values: its parameters, which the graph's
 // digest includes (names it does not). kNone: nothing beyond its format.
@@ -991,7 +1004,7 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams> &&
               kIsParams<BlockMixParams> && kIsParams<BiasedAttnParams> &&
               kIsParams<WriteSlotsParams> && kIsParams<L2ClipParams> &&
-              kIsParams<FwhtParams>);
+              kIsParams<ShortConvParams> && kIsParams<FwhtParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(GdnOwnersConvParams) == 20 &&
@@ -1013,6 +1026,7 @@ static_assert(sizeof(BlockMixParams) == 4);
 static_assert(sizeof(BiasedAttnParams) == 4);
 static_assert(sizeof(WriteSlotsParams) == 8);
 static_assert(sizeof(L2ClipParams) == 8);
+static_assert(sizeof(ShortConvParams) == 12);
 static_assert(sizeof(FwhtParams) == 8);
 static_assert(sizeof(RouteParams) == 4 + (3 * 4));
 static_assert(sizeof(HcParams) == 4 + (5 * 4));

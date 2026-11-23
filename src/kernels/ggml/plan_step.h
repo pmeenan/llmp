@@ -342,6 +342,7 @@ inline constexpr std::string_view kWriteSlotsName = "llmp.write.slots";
 inline constexpr std::string_view kDualRmsNormConcatName = "llmp.dual_rms_norm_concat";
 inline constexpr std::string_view kTanhGateMixName = "llmp.tanh_gate_mix";
 inline constexpr std::string_view kL2ClipName = "llmp.l2_clip";
+inline constexpr std::string_view kShortConvName = "llmp.short_conv";
 inline constexpr std::string_view kBiasedAttnName = "llmp.attn.biased";
 inline constexpr const char* kRoundedIndexScoreName = "llmp.rounded_index_score";
 inline constexpr std::string_view kDsv4LidTopKName = "llmp.mqa.lid_topk";

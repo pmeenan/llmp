@@ -210,7 +210,7 @@ constexpr int RelSmemBytes() {
 // rel_dim==16 aligned smem fast path (zero inner loops -> zero ptxas spill),
 // 2 = factored generic rel_dim.
 template <typename KT, bool kMasked, bool kBiased = false, int kRelMode = 0>
-__global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
+__global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 1)
     Forward(const __grid_constant__ Args p) {
   using Element = typename KT::Element;
   constexpr int kBlockM = KT::kBlockM;

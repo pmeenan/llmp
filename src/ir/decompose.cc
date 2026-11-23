@@ -976,6 +976,110 @@ Outputs DecomposeWriteSlots(D& d, const ParamBytes& params) {
   return One(out);
 }
 
+Outputs DecomposeShortConv(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(3, kMaxSources)) {
+    return {};
+  }
+  const auto p = Get<ShortConvParams>(params);
+  const std::size_t owners = d.count() - 4;
+  if (!d.check(p.owners == owners && owners >= 1 && owners <= kShortConvOwnersMax &&
+                   std::isfinite(p.scale) && p.residual <= 1,
+               GraphError::kParams, "short_conv requires 1..7 owners and finite scale")) {
+    return {};
+  }
+  const TensorDesc xt = d.t(d.s(0));
+  const TensorDesc wt = d.t(d.s(1));
+  const std::uint64_t width = xt.ne(0);
+  const std::uint64_t total = xt.ne(1);
+  const std::uint64_t kernel = wt.ne(0);
+  if (!d.check(xt.format.encoding == format::Encoding::kF32 &&
+                   wt.format.encoding == format::Encoding::kF32 && xt.ne(2) == 1 && xt.ne(3) == 1 &&
+                   wt.ne(2) == 1 && wt.ne(3) == 1 && kernel >= 2 && wt.ne(1) == width &&
+                   total % owners == 0,
+               GraphError::kShape,
+               "short_conv expects F32 [C, O*n] input and [K, C] taps with K >= 2")) {
+    return {};
+  }
+  const std::uint64_t hist = kernel - 1;
+  const std::uint64_t n = total / owners;
+  const bool dynamic = p.dynamic_heads > 0;
+  if (!d.check(dynamic == d.s(3).valid(), GraphError::kArity,
+               "short_conv coefficients operand must match dynamic_heads")) {
+    return {};
+  }
+  if (dynamic) {
+    const TensorDesc ct = d.t(d.s(3));
+    if (!d.check(ct.format.encoding == format::Encoding::kF32 && ct.ne(0) == kernel &&
+                     ct.ne(1) == p.dynamic_heads && ct.ne(2) == total && ct.ne(3) == 1 &&
+                     width % p.dynamic_heads == 0,
+                 GraphError::kShape,
+                 "short_conv coefficients must be F32 [K, H, T] with C % H == 0")) {
+      return {};
+    }
+  }
+  const TensorId x_packed = d.Packed(d.s(0));
+  const TensorId x3 = b.Reshape(x_packed, S(width, total, 1));
+  const TensorId coeffs_packed = dynamic ? d.Packed(d.s(3)) : TensorId{};
+  if (!b.ok()) {
+    return {};
+  }
+  const TensorDesc x3d = d.t(x3);
+  const TensorDesc cd = dynamic ? d.t(coeffs_packed) : TensorDesc{};
+  std::vector<TensorId> histories(owners);
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorDesc hd = d.t(d.s(4 + o));
+    if (!d.check(hd.format.encoding == format::Encoding::kF32 &&
+                     hd.ne(0) * hd.ne(1) * hd.ne(2) * hd.ne(3) == hist * width,
+                 GraphError::kShape, "short_conv history must be F32 of (K-1)*C elements")) {
+      return {};
+    }
+    histories[o] = b.Reshape(d.Packed(d.s(4 + o)), S(hist, width, 1));
+  }
+  TensorId joined{};
+  for (std::size_t o = 0; o < owners; ++o) {
+    const TensorId mine =
+        owners == 1
+            ? x3
+            : b.View(x3, S(width, n, 1), Nb{x3d.nb[0], x3d.nb[1], x3d.nb[1] * n, x3d.nb[1] * n},
+                     o * n * x3d.nb[1]);
+    const TensorId input = b.Concat(histories[o], b.Cont(b.Transpose(mine)), 0);
+    if (!b.ok()) return {};
+    const TensorDesc it = d.t(input);
+    const TensorId tail = b.View(input, S(hist, width, 1), Nb{it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+                                 (it.ne(0) - hist) * it.nb[0]);
+    b.CacheStore(d.s(4 + o), b.Reshape(b.Cont(tail), S(hist * width, 1)), d.s(2));
+    TensorId y = b.SsmConv(input, d.s(1));
+    if (dynamic) {
+      const std::uint64_t dim = width / p.dynamic_heads;
+      const TensorId by_time = b.Cont(b.Transpose(input));
+      if (!b.ok()) return {};
+      const TensorDesc bt = d.t(by_time);
+      const TensorId mine_c =
+          owners == 1
+              ? coeffs_packed
+              : b.View(coeffs_packed, S(kernel, p.dynamic_heads, n),
+                       Nb{cd.nb[0], cd.nb[1], cd.nb[2], cd.nb[2] * n}, o * n * cd.nb[2]);
+      const TensorDesc mcd = d.t(mine_c);
+      TensorId acc = b.Reshape(y, S(dim, p.dynamic_heads, n));
+      for (std::uint64_t lag = 0; lag < kernel; ++lag) {
+        const TensorId lagged =
+            b.View(by_time, S(dim, p.dynamic_heads, n),
+                   Nb{bt.nb[0], dim * bt.nb[0], bt.nb[1], bt.nb[1] * n}, (hist - lag) * bt.nb[1]);
+        const TensorId tap =
+            b.Cont(b.View(mine_c, S(1, p.dynamic_heads, n),
+                          Nb{mcd.nb[0], mcd.nb[1], mcd.nb[2], mcd.nb[2] * n}, lag * mcd.nb[0]));
+        acc = b.Add(acc, b.Mul(b.Cont(lagged), tap));
+      }
+      y = b.Reshape(acc, S(width, n, 1));
+    }
+    if (p.residual != 0) y = b.Add(y, mine);
+    if (p.scale != 1.0f) y = b.Scale(y, p.scale);
+    joined = joined.valid() ? b.Concat(joined, y, 1) : y;
+  }
+  return One(b.Reshape(joined, S(width, total)));
+}
+
 Outputs DecomposeDualRmsNormConcat(D& d, const ParamBytes& params) {
   if (!d.need(2, 2)) {
     return {};

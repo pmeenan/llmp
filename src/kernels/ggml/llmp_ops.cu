@@ -2810,6 +2810,187 @@ std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor*
   });
 }
 
+namespace {
+
+struct ShortConvHistPtrs {
+  float* ptr[7];
+};
+
+constexpr int kShortConvMaxK = 8;
+constexpr int kShortConvTileT = 16;
+
+// Decode / short-sequence kernel (n <= 32): one launch computes all owners'
+// outputs and updates every owner's history in place with zero race.
+template <bool kDynamic, bool kResidual>
+__global__ void __launch_bounds__(256)
+    ShortConvDecodeKernel(const float* __restrict__ x, const float* __restrict__ taps,
+                          const float* __restrict__ coeffs, ShortConvHistPtrs hists,
+                          float* __restrict__ out, int width, int n, int kernel, int heads,
+                          int head_dim, float scale) {
+  const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (c >= width) return;
+  const int o = static_cast<int>(blockIdx.y);
+  const int hist_len = kernel - 1;
+  float* hist = hists.ptr[o] + (static_cast<std::int64_t>(c) * hist_len);
+  const float* tap_row = taps + (static_cast<std::int64_t>(c) * kernel);
+
+  float w[kShortConvMaxK];
+  for (int j = 0; j < kernel; ++j) w[j] = tap_row[j];
+  float win[kShortConvMaxK - 1];
+  for (int j = 0; j < hist_len; ++j) win[j] = hist[j];
+
+  const int h = kDynamic ? (c / head_dim) : 0;
+  const std::int64_t base_t = static_cast<std::int64_t>(o) * n;
+  for (int t = 0; t < n; ++t) {
+    const std::int64_t gt = base_t + t;
+    const float xv = x[(gt * width) + c];
+    float sum = 0.0f;
+    if constexpr (kDynamic) {
+      const float* crow = coeffs + (((gt * heads) + h) * kernel);
+      for (int j = 0; j < hist_len; ++j) {
+        sum = fmaf(w[j] + crow[kernel - 1 - j], win[j], sum);
+      }
+      sum = fmaf(w[hist_len] + crow[0], xv, sum);
+    } else {
+      for (int j = 0; j < hist_len; ++j) {
+        sum = fmaf(w[j], win[j], sum);
+      }
+      sum = fmaf(w[hist_len], xv, sum);
+    }
+    if constexpr (kResidual) {
+      sum += xv;
+    }
+    out[(gt * width) + c] = sum * scale;
+    for (int j = 0; j < hist_len - 1; ++j) win[j] = win[j + 1];
+    win[hist_len - 1] = xv;
+  }
+  for (int j = 0; j < hist_len; ++j) hist[j] = win[j];
+}
+
+// Prefill kernel (n > 32): tiled in time so all SMs stay saturated; history is
+// read-only here and updated afterward by ShortConvHistoryTailKernel.
+template <bool kDynamic, bool kResidual>
+__global__ void __launch_bounds__(256)
+    ShortConvPrefillKernel(const float* __restrict__ x, const float* __restrict__ taps,
+                           const float* __restrict__ coeffs, ShortConvHistPtrs hists,
+                           float* __restrict__ out, int width, int n, int tiles_per_owner,
+                           int kernel, int heads, int head_dim, float scale) {
+  const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (c >= width) return;
+  const int o = static_cast<int>(blockIdx.y) / tiles_per_owner;
+  const int tile = static_cast<int>(blockIdx.y) % tiles_per_owner;
+  const int t0 = tile * kShortConvTileT;
+  const int t1 = min(t0 + kShortConvTileT, n);
+  const int hist_len = kernel - 1;
+  const float* hist = hists.ptr[o] + (static_cast<std::int64_t>(c) * hist_len);
+  const float* tap_row = taps + (static_cast<std::int64_t>(c) * kernel);
+
+  float w[kShortConvMaxK];
+  for (int j = 0; j < kernel; ++j) w[j] = tap_row[j];
+
+  const std::int64_t base_t = static_cast<std::int64_t>(o) * n;
+  float win[kShortConvMaxK - 1];
+  for (int j = 0; j < hist_len; ++j) {
+    const int src_t = t0 + j - hist_len;
+    win[j] = src_t < 0 ? hist[hist_len + src_t] : x[((base_t + src_t) * width) + c];
+  }
+
+  const int h = kDynamic ? (c / head_dim) : 0;
+  for (int t = t0; t < t1; ++t) {
+    const std::int64_t gt = base_t + t;
+    const float xv = x[(gt * width) + c];
+    float sum = 0.0f;
+    if constexpr (kDynamic) {
+      const float* crow = coeffs + (((gt * heads) + h) * kernel);
+      for (int j = 0; j < hist_len; ++j) {
+        sum = fmaf(w[j] + crow[kernel - 1 - j], win[j], sum);
+      }
+      sum = fmaf(w[hist_len] + crow[0], xv, sum);
+    } else {
+      for (int j = 0; j < hist_len; ++j) {
+        sum = fmaf(w[j], win[j], sum);
+      }
+      sum = fmaf(w[hist_len], xv, sum);
+    }
+    if constexpr (kResidual) {
+      sum += xv;
+    }
+    out[(gt * width) + c] = sum * scale;
+    for (int j = 0; j < hist_len - 1; ++j) win[j] = win[j + 1];
+    win[hist_len - 1] = xv;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    ShortConvHistoryTailKernel(const float* __restrict__ x, ShortConvHistPtrs hists, int width,
+                               int n, int hist_len) {
+  const int c = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
+  if (c >= width) return;
+  const int o = static_cast<int>(blockIdx.y);
+  float* hist = hists.ptr[o] + (static_cast<std::int64_t>(c) * hist_len);
+  const std::int64_t base_t = (static_cast<std::int64_t>(o) * n) + (n - hist_len);
+  for (int j = 0; j < hist_len; ++j) {
+    hist[j] = x[((base_t + j) * width) + c];
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> RunShortConv(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckShortConv(node); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* x = node->src[0];
+    const ggml_tensor* taps = node->src[1];
+    const float scale = LlmpOpFloat(node, 0);
+    const int owners = LlmpOpInt(node, 1);
+    const int dynamic_heads = LlmpOpInt(node, 2);
+    const bool residual = LlmpOpInt(node, 3) != 0;
+    const int width = static_cast<int>(x->ne[0]);
+    const int n = static_cast<int>(x->ne[1] / owners);
+    const int kernel = static_cast<int>(taps->ne[0]);
+    const int head_dim = dynamic_heads > 0 ? (width / dynamic_heads) : 0;
+    const float* coeffs =
+        dynamic_heads > 0 ? static_cast<const float*>(node->src[2 + owners]->data) : nullptr;
+    ShortConvHistPtrs hists{};
+    for (int o = 0; o < owners; ++o) {
+      hists.ptr[o] = static_cast<float*>(node->src[2 + o]->data);
+    }
+    const auto c_blocks = static_cast<unsigned>((width + 255) / 256);
+    cudaStream_t stream = context.stream();
+    const auto launch_pair = [&]<bool kDyn, bool kRes>() {
+      if (n <= 32) {
+        const dim3 grid(c_blocks, static_cast<unsigned>(owners));
+        ShortConvDecodeKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
+            static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs, hists,
+            static_cast<float*>(node->data), width, n, kernel, dynamic_heads, head_dim, scale);
+      } else {
+        const int tiles = (n + kShortConvTileT - 1) / kShortConvTileT;
+        const dim3 grid(c_blocks, static_cast<unsigned>(tiles * owners));
+        ShortConvPrefillKernel<kDyn, kRes><<<grid, 256, 0, stream>>>(
+            static_cast<const float*>(x->data), static_cast<const float*>(taps->data), coeffs, hists,
+            static_cast<float*>(node->data), width, n, tiles, kernel, dynamic_heads, head_dim,
+            scale);
+        const dim3 tail_grid(c_blocks, static_cast<unsigned>(owners));
+        ShortConvHistoryTailKernel<<<tail_grid, 256, 0, stream>>>(
+            static_cast<const float*>(x->data), hists, width, n, kernel - 1);
+      }
+    };
+    if (dynamic_heads > 0) {
+      if (residual) {
+        launch_pair.template operator()<true, true>();
+      } else {
+        launch_pair.template operator()<true, false>();
+      }
+    } else {
+      if (residual) {
+        launch_pair.template operator()<false, true>();
+      } else {
+        launch_pair.template operator()<false, false>();
+      }
+    }
+  });
+}
+
 std::expected<void, KernelFailure> RunCausalMask(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckCausalMask(node); !checked) return checked;
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {

@@ -11677,4 +11677,105 @@ TEST_F(GgmlExtOpsTest, RmsNormMulRopeScaledMatchesUnfused) {
   ExpectNmse(got, want_d, kDefaultNmse, "rms_norm_mul_rope_scaled");
 }
 
+TEST_F(GgmlExtOpsTest, ShortConvDecodePrefillDynamicAndSigmoidMulBf16MatchReference) {
+  auto run_short_conv = [&](int width, int n, int owners, int kernel, int dynamic_heads,
+                            bool residual, float scale) {
+    const int total = n * owners;
+    const int hist_len = kernel - 1;
+    const auto sz = [](int v) { return static_cast<std::size_t>(v); };
+    const std::vector<float> x = Normal(static_cast<std::uint64_t>(1201 + n + owners),
+                                        sz(width) * sz(total), 1.0f);
+    const std::vector<float> taps =
+        Normal(static_cast<std::uint64_t>(1202 + n), sz(kernel) * sz(width), 0.5f);
+    std::vector<std::vector<float>> hists_host(sz(owners));
+    for (int o = 0; o < owners; ++o) {
+      hists_host[sz(o)] =
+          Normal(static_cast<std::uint64_t>(1210 + o), sz(hist_len) * sz(width), 1.0f);
+    }
+    std::vector<float> coeffs_host;
+    if (dynamic_heads > 0) {
+      coeffs_host = Normal(1230, sz(kernel) * sz(dynamic_heads) * sz(total), 0.3f);
+    }
+    ggml_tensor* tx = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, total), x);
+    ggml_tensor* tw = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kernel, width), taps);
+    std::vector<ggml_tensor*> th(sz(owners));
+    for (int o = 0; o < owners; ++o) {
+      th[sz(o)] = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hist_len * width, 1),
+                        hists_host[sz(o)]);
+    }
+    ggml_tensor* tc = dynamic_heads > 0
+                          ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kernel, dynamic_heads,
+                                                     total),
+                                  coeffs_host)
+                          : nullptr;
+    ggml_tensor* out = Place(kg::ShortConv(c(), tx, tw, th, tc, scale,
+                                           static_cast<std::uint32_t>(dynamic_heads), residual));
+    ASSERT_TRUE(kg::CheckShortConv(out));
+    Launched(kg::RunShortConv(launch(), out), "short_conv");
+
+    std::vector<double> want_y(sz(width) * sz(total), 0.0);
+    const int head_dim = dynamic_heads > 0 ? (width / dynamic_heads) : 0;
+    for (int o = 0; o < owners; ++o) {
+      const auto& h_in = hists_host[sz(o)];
+      auto at = [&](int ch, int idx) -> double {
+        if (idx < hist_len) return h_in[sz((ch * hist_len) + idx)];
+        const int gt = (o * n) + (idx - hist_len);
+        return x[sz((gt * width) + ch)];
+      };
+      for (int t = 0; t < n; ++t) {
+        const int gt = (o * n) + t;
+        for (int ch = 0; ch < width; ++ch) {
+          double sum = 0.0;
+          for (int j = 0; j < kernel; ++j) {
+            double tap = taps[sz((ch * kernel) + j)];
+            if (dynamic_heads > 0) {
+              const int head = ch / head_dim;
+              const int lag = kernel - 1 - j;
+              tap += coeffs_host[sz((((gt * dynamic_heads) + head) * kernel) + lag)];
+            }
+            sum += tap * at(ch, t + j);
+          }
+          if (residual) sum += x[sz((gt * width) + ch)];
+          want_y[sz((gt * width) + ch)] = sum * static_cast<double>(scale);
+        }
+      }
+      std::vector<double> want_h(sz(hist_len) * sz(width));
+      for (int ch = 0; ch < width; ++ch) {
+        for (int j = 0; j < hist_len; ++j) {
+          want_h[sz((ch * hist_len) + j)] = at(ch, n + j);
+        }
+      }
+      ExpectNmse(Download(th[sz(o)]), want_h, 1e-10, "short_conv history");
+    }
+    ExpectNmse(Download(out), want_y, 1e-10, "short_conv output");
+  };
+
+  // Multi-owner decode (ShortConvDecodeKernel, in-place history update)
+  run_short_conv(64, 2, 2, 4, 0, true, 0.4472136f);
+  // Multi-owner dynamic decode
+  run_short_conv(64, 1, 4, 4, 2, true, 1.0f / 3.0f);
+  // Single-owner prefill > 32 tokens (ShortConvPrefillKernel + ShortConvHistoryTailKernel)
+  run_short_conv(64, 64, 1, 4, 2, true, 1.0f / 3.0f);
+
+  // SigmoidMulBf16
+  constexpr std::int64_t kN = 1024;
+  const std::vector<float> xv = Normal(1240, kN, 1.5f);
+  const std::vector<float> gv = Normal(1241, kN, 2.0f);
+  ggml_tensor* tx = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kN), xv);
+  ggml_tensor* tg = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kN), gv);
+  ggml_tensor* sig = Place(ggml_sigmoid(c(), tg));
+  ggml_tensor* mul = Place(ggml_mul(c(), tx, sig));
+  ggml_tensor* bf16 = Place(kg::ToBf16(c(), mul));
+  ASSERT_TRUE(kg::CheckSigmoidMulBf16(sig, mul, bf16));
+  Launched(kg::RunSigmoidMulBf16(launch(), sig, mul, bf16), "sigmoid_mul_bf16");
+  const auto got_bf16 = Download<ggml_bf16_t>(bf16);
+  std::vector<float> got_f32(kN);
+  std::vector<double> want_f32(kN);
+  for (std::size_t i = 0; i < kN; ++i) {
+    got_f32[i] = ggml_bf16_to_fp32(got_bf16[i]);
+    want_f32[i] = static_cast<double>(xv[i]) / (1.0 + std::exp(-static_cast<double>(gv[i])));
+  }
+  ExpectNmse(got_f32, want_f32, 1e-4, "sigmoid_mul_bf16");
+}
+
 }  // namespace

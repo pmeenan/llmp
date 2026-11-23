@@ -1827,6 +1827,24 @@ Checked ValidateL2Clip(const Ctx& c) {
   }
   return {};
 }
+Checked ValidateShortConv(const Ctx& c) {
+  LLMP_TRY(Bool(c, 9));
+  LLMP_TRY(Zero(c, 10, 2));
+  const auto p = c.params<ShortConvParams>();
+  if (!Finite(p.scale)) {
+    return Fail(GraphError::kParams, c, "short_conv requires finite scale");
+  }
+  if (p.owners == 0 || p.owners > kShortConvOwnersMax ||
+      c.count() != 4 + std::size_t{p.owners}) {
+    return Fail(GraphError::kArity, c, "short_conv requires 1..7 owner histories");
+  }
+  for (std::size_t o = 0; o < p.owners; ++o) {
+    if (c.src(4 + o) == nullptr) {
+      return Fail(GraphError::kArity, c, "short_conv owner history must be present");
+    }
+  }
+  return {};
+}
 Checked ValidateBiasedAttention(const Ctx& c) {
   const float scale = c.params<BiasedAttnParams>().scale;
   if (!Finite(scale) || !(scale > 0.0f)) {
