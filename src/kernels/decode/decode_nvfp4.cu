@@ -48,6 +48,24 @@ __device__ __forceinline__ std::uint32_t Nvfp4DecodePairBf16(std::uint32_t byte_
   const float2 f = __half22float2(__hmul2(precision::E2m1x2(byte_val), s_h2));
   return PackBf16x2(f.x, f.y);
 }
+__device__ __forceinline__ void UnpackUe4m3x4Half2(std::uint32_t sc, __half2 out[4]) {
+  constexpr std::uint32_t kUe4m3SignBits = (0x80U << 24U) | (0x80U << 16U) | (0x80U << 8U) | 0x80U;
+  if ((sc & kUe4m3SignBits) == 0U) {
+    const __half2_raw lo =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc), __NV_E4M3);
+    const __half2_raw hi =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<std::uint16_t>(sc >> 16U), __NV_E4M3);
+    out[0] = __half2(__half2_raw{lo.x, lo.x});
+    out[1] = __half2(__half2_raw{lo.y, lo.y});
+    out[2] = __half2(__half2_raw{hi.x, hi.x});
+    out[3] = __half2(__half2_raw{hi.y, hi.y});
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out[i] = __float2half2_rn(Ue4m3((sc >> (i * 8)) & 0xFFU));
+    }
+  }
+}
 #else
 __device__ __forceinline__ std::uint32_t Nvfp4DecodePairBf16(std::uint32_t byte_val, float s) {
   return PackBf16x2(E2m1(byte_val & 15U) * s, E2m1(byte_val >> 4U) * s);
@@ -209,22 +227,31 @@ __global__ void __launch_bounds__(kNvPipeThreads) Nvfp4GroupedPipeKernel(const A
       const std::uint32_t sc1 = b_scales[cur][row_b1];
       const std::uint8_t* const bc0 = b_codes[cur][row_b0];
       const std::uint8_t* const bc1 = b_codes[cur][row_b1];
+#if defined(LLMP_PRECISION_E2M1_CVT)
+      __half2 s0_all[4];
+      __half2 s1_all[4];
+      UnpackUe4m3x4Half2(sc0, s0_all);
+      UnpackUe4m3x4Half2(sc1, s1_all);
+#endif
+      const std::uint32_t q_shift = q * 8U;
 
 #pragma unroll
       for (int kk = 0; kk < kNvPipeBK; kk += 16) {
         const int sb_idx = kk >> 4;
 #if defined(LLMP_PRECISION_E2M1_CVT)
-        const __half2 s0 = __float2half2_rn(Ue4m3((sc0 >> (sb_idx * 8)) & 0xFFU));
-        const __half2 s1 = __float2half2_rn(Ue4m3((sc1 >> (sb_idx * 8)) & 0xFFU));
+        const __half2 s0 = s0_all[sb_idx];
+        const __half2 s1 = s1_all[sb_idx];
 #else
         const float s0 = Ue4m3((sc0 >> (sb_idx * 8)) & 0xFFU);
         const float s1 = Ue4m3((sc1 >> (sb_idx * 8)) & 0xFFU);
 #endif
         const int boff = kk >> 1;
-        const std::uint32_t b0_0 = Nvfp4DecodePairBf16(bc0[boff + q], s0);
-        const std::uint32_t b1_0 = Nvfp4DecodePairBf16(bc0[boff + q + 4], s0);
-        const std::uint32_t b0_1 = Nvfp4DecodePairBf16(bc1[boff + q], s1);
-        const std::uint32_t b1_1 = Nvfp4DecodePairBf16(bc1[boff + q + 4], s1);
+        const uint2 w0 = *reinterpret_cast<const uint2*>(bc0 + boff);
+        const uint2 w1 = *reinterpret_cast<const uint2*>(bc1 + boff);
+        const std::uint32_t b0_0 = Nvfp4DecodePairBf16((w0.x >> q_shift) & 0xFFU, s0);
+        const std::uint32_t b1_0 = Nvfp4DecodePairBf16((w0.y >> q_shift) & 0xFFU, s0);
+        const std::uint32_t b0_1 = Nvfp4DecodePairBf16((w1.x >> q_shift) & 0xFFU, s1);
+        const std::uint32_t b1_1 = Nvfp4DecodePairBf16((w1.y >> q_shift) & 0xFFU, s1);
 
         std::uint32_t af[2][4];
         LdMatrix4(af[0], &as[cur][0][0] + a_ld + kk);

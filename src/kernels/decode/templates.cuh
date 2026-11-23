@@ -692,6 +692,100 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorOutsKernel(const Args
       }
       seg = segs;
     }
+  } else if constexpr (std::is_same_v<D, Nvfp4Split>) {
+    // Low-register pipelined NVFP4 split path: keep packed uint2 codes and
+    // UE4M3 scale byte in registers (12 regs instead of 64-128 floats) and
+    // unpack 4 values per x float4 chunk. Exact same fmaf order per (o, t).
+    const float* xrow[Cols];
+#pragma unroll
+    for (int t = 0; t < Cols; ++t) {
+      xrow[t] = (static_cast<std::uint32_t>(t) < a.rows)
+                    ? (a.x + (static_cast<std::uint64_t>(t) * a.x_stride))
+                    : nullptr;
+    }
+    const std::uint8_t* wdata[Outs];
+    const std::uint8_t* wscale[Outs];
+    const std::uint64_t nblocks = a.w.k / kNvfp4Block;
+#pragma unroll
+    for (int o = 0; o < Outs; ++o) {
+      wdata[o] = a.w.data + (static_cast<std::uint64_t>(row[o]) * a.w.row_bytes);
+      wscale[o] = a.w.scales + (static_cast<std::uint64_t>(row[o]) * nblocks);
+    }
+    if (seg < segs) {
+      uint2 cur_c[Outs];
+      std::uint32_t cur_s[Outs];
+#pragma unroll
+      for (int o = 0; o < Outs; ++o) {
+        cur_c[o] = __ldg(reinterpret_cast<const uint2*>(wdata[o] + (seg * 8U)));
+        cur_s[o] = Byte(wscale[o] + seg);
+      }
+      for (; seg < segs; seg += 32U) {
+        const std::uint32_t next_seg = seg + 32U;
+        uint2 nxt_c[Outs];
+        std::uint32_t nxt_s[Outs];
+        if (next_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            nxt_c[o] = __ldg(reinterpret_cast<const uint2*>(wdata[o] + (next_seg * 8U)));
+            nxt_s[o] = Byte(wscale[o] + next_seg);
+          }
+        }
+#if defined(LLMP_PRECISION_E2M1_CVT)
+        __half2 sc[Outs];
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) sc[o] = __float2half2_rn(Ue4m3(cur_s[o]));
+#else
+        float sc[Outs];
+#pragma unroll
+        for (int o = 0; o < Outs; ++o) sc[o] = Ue4m3(cur_s[o]);
+#endif
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          float4 xv[Cols];
+#pragma unroll
+          for (int t = 0; t < Cols; ++t) {
+            if (xrow[t] != nullptr) {
+              xv[t] = __ldg(reinterpret_cast<const float4*>(xrow[t] + (seg * kSegment)) + q);
+            }
+          }
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            const std::uint32_t word = (q < 2) ? cur_c[o].x : cur_c[o].y;
+            const std::uint32_t b0 = (word >> (16 * (q & 1))) & 0xFFU;
+            const std::uint32_t b1 = (word >> (16 * (q & 1) + 8)) & 0xFFU;
+#if defined(LLMP_PRECISION_E2M1_CVT)
+            const float2 f0 = __half22float2(__hmul2(precision::E2m1x2(b0), sc[o]));
+            const float2 f1 = __half22float2(__hmul2(precision::E2m1x2(b1), sc[o]));
+            const float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
+#else
+            const float w0 = E2m1(b0 & 15U) * sc[o];
+            const float w1 = E2m1(b0 >> 4U) * sc[o];
+            const float w2 = E2m1(b1 & 15U) * sc[o];
+            const float w3 = E2m1(b1 >> 4U) * sc[o];
+#endif
+#pragma unroll
+            for (int t = 0; t < Cols; ++t) {
+              if (xrow[t] != nullptr) {
+                float s = acc[o][t];
+                s = fmaf(w0, xv[t].x, s);
+                s = fmaf(w1, xv[t].y, s);
+                s = fmaf(w2, xv[t].z, s);
+                s = fmaf(w3, xv[t].w, s);
+                acc[o][t] = s;
+              }
+            }
+          }
+        }
+        if (next_seg < segs) {
+#pragma unroll
+          for (int o = 0; o < Outs; ++o) {
+            cur_c[o] = nxt_c[o];
+            cur_s[o] = nxt_s[o];
+          }
+        }
+      }
+    }
+    seg = segs;
   } else {
     // Depth: a lane's next segments' weights loaded before any is summed (the
     // pipelined form's), each row's sums still in k order.
