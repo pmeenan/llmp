@@ -2846,7 +2846,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
               "token_embd.weight",
               Rule::kContainer);
         }
-        hd.weights.push_back("token_embd.weight");
+        hd.weights.emplace_back("token_embd.weight");
       }
       std::ranges::sort(hd.weights);
       std::ranges::sort(hd.inverse);

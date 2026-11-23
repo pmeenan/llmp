@@ -1286,6 +1286,12 @@ D1, D2 and T9 landed; details in the audit above):
       *CT-3 memory (fill11, 2026-11-16):* the four `src/memory/` TUs (commitment, materialize, reclaim, victims) and their headers
       are already tidy-clean under the SDK clang-tidy (cpu database, header filter `.*`); no change, no NOLINT.
       *CT-3 artifact, cli, execution, memory (2026-11-23):* all 26 cpu-database TUs and all headers across `src/artifact/`, `src/cli/`, `src/execution/`, and `src/memory/` (including header-only `execution/` headers checked via `src/components/step.cc`, `src/runtime/calibration.cc`, and `src/runtime/llm_execution.cc`) are tidy-clean under the D-059 pins (3 findings fixed, no behaviour change): `ImportImpl` in `src/cli/import.cc` moved into the anonymous namespace (`misc-use-internal-linkage`), and `origin_phase{}`/`parameters{}` in `src/execution/step_shape.h` marked `NOLINTNEXTLINE(readability-redundant-member-init)` for designated-initializer callers; `artifact_test`, `cli_test`, `execution_test`, and `memory_test` pass on `cpu`.
+      *CT-3 import, spec (2026-11-23):* all 62 cpu-database TUs in `src/import/` and `src/spec/` (and their headers) are tidy-clean,
+      no NOLINT, no behaviour change: `emplace_back` for string literals (`image_pipeline.cc`, `normalize.cc`),
+      scoped optional bindings for `Stage` fields (`writer.cc`), `const std::string&` and `std::int64_t` widening in `image_spatial.cc`
+      with `value_or` for `joint`, `RecipeArena::` static helpers, `const std::string&` params, unused `using` removal, and `layer` loop
+      index in `kokoro.cc`, `std::string_view` hex table and `auto&` optional binding in `spec.cc`, and merged `kRequest` branch in
+      `stored.cc`.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).

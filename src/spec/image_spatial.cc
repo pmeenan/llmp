@@ -178,7 +178,7 @@ std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
                {.input = in});
   };
   const auto add_conv = [&](std::uint16_t in, std::uint32_t ic, std::uint32_t oc, std::int64_t k,
-                            std::int64_t pad, std::string pfx, std::int64_t stride = 1,
+                            std::int64_t pad, const std::string& pfx, std::int64_t stride = 1,
                             std::int64_t pad_right = 0, std::int64_t pad_bottom = 0) {
     std::vector<Param> params{{"in_channels", std::int64_t{ic}},
                               {"out_channels", std::int64_t{oc}},
@@ -250,7 +250,7 @@ std::expected<SpatialComposition, std::string> ImageVaeEncoderSpec(
              .version = 1,
              .params = {{"start", std::int64_t{0}},
                         {"rows", std::int64_t{p.z_dim}},
-                        {"input_rows", std::int64_t{p.z_dim * 2}},
+                        {"input_rows", std::int64_t{p.z_dim} * 2},
                         {"axis", std::int64_t{2}}}},
             {.input = cur});
   // Normalize (z - latents_mean) / latents_std via host port 0 ([1/std, -mean/std]).
@@ -753,6 +753,7 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                {.input = txt_out}));
   }
   append(target_img_in);
+  const std::uint16_t joint_id = joint.value_or(target_img_in);
 
   // Per-quarter conditioning: prefix_rows modulated at t = 0, target_rows at t.
   std::array<std::uint16_t, 4> cond{};
@@ -761,10 +762,10 @@ std::expected<SpatialComposition, std::string> ImageDenoiserEditSpec(
                    .version = 1,
                    .params = {{"quarter", std::int64_t{q}},
                               {"prefix_rows", static_cast<std::int64_t>(prefix_rows)}}},
-                  {.input = *joint, .auxiliary = t2});
+                  {.input = joint_id, .auxiliary = t2});
   }
 
-  std::uint16_t stream = *joint;
+  std::uint16_t stream = joint_id;
   for (std::uint32_t b = 0; b < p.blocks; ++b) {
     using enum model::BlockTensor;
     const auto a0 = add({.kind = "norm.adaptive",

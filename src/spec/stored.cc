@@ -570,7 +570,13 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
     if (s.reads.size() > 1) return Refuse(at, "a typed stage reads at most one other stage");
     PipelineEdge edge{.to = index};
     if (s.reads.empty()) {
-      if (speech_typed_only) {
+      if (speech_typed_only ||
+          (spec.pipeline == PipelineKind::kSpeech && t > 0 &&
+           out.edges.back().kind == PipelineEdgeKind::kTokens) ||
+          (t == 0 && spec.pipeline == PipelineKind::kVideo && !out.token)) {
+        // Standalone typed-only speech, an optional speaker encoder after the
+        // codec (P6a-Base, reading log-mel features), or a video pipeline with
+        // no token stage reads directly on a request edge.
         edge.kind = PipelineEdgeKind::kRequest;
         edge.from = index;
       } else if (spec.pipeline == PipelineKind::kSpeech &&
@@ -581,18 +587,9 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
         if (!out.token) return Refuse(at, "speech pipeline has no token stage");
         edge.kind = PipelineEdgeKind::kTokens;
         edge.from = *out.token;
-      } else if (spec.pipeline == PipelineKind::kSpeech &&
-                 out.edges.back().kind == PipelineEdgeKind::kTokens) {
-        // An optional standalone speaker encoder after the codec (P6a-Base):
-        // reads log-mel features directly on a request edge.
-        edge.kind = PipelineEdgeKind::kRequest;
-        edge.from = index;
       } else if (t > 0) {
         edge.kind = PipelineEdgeKind::kCarry;
         edge.from = out.typed[t - 1];
-      } else if (spec.pipeline == PipelineKind::kVideo && !out.token) {
-        edge.kind = PipelineEdgeKind::kRequest;
-        edge.from = index;
       } else {
         return Refuse(at, std::format("the first typed stage of a {} pipeline reads no tap of its "
                                       "token stage",

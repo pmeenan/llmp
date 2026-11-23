@@ -1010,8 +1010,8 @@ std::expected<ImagePipelinePlan, Error> PlanImagePipeline(const Checkpoint& sour
         }
         expected_tensors.insert(expected_tensors.end(), std::make_move_iterator(enc.begin()),
                                 std::make_move_iterator(enc.end()));
-        ignored_tensors.push_back("encoder.down_blocks.{layer}.downsampler.time_conv.weight");
-        ignored_tensors.push_back("encoder.down_blocks.{layer}.downsampler.time_conv.bias");
+        ignored_tensors.emplace_back("encoder.down_blocks.{layer}.downsampler.time_conv.weight");
+        ignored_tensors.emplace_back("encoder.down_blocks.{layer}.downsampler.time_conv.bias");
         ignored_prefixes = {};
       }
     }

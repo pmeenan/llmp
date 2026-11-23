@@ -890,8 +890,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       const auto [first, last] = std::ranges::unique(layer_tensors[i]);
       layer_tensors[i].erase(first, last);
     }
-    if (stage.embedding) bind(*stage.embedding, {0, 0});
-    if (stage.stream.mixing) bind(*stage.stream.mixing, {1, 0});
+    if (const auto& emb = stage.embedding) bind(*emb, {0, 0});
+    if (const auto& mix = stage.stream.mixing) bind(*mix, {1, 0});
     for (std::size_t i = 0; i < stage.side.size(); ++i) {
       const auto& side = stage.side[i];
       // On-demand side rows must not share an unbacked group with the ordinary
@@ -920,8 +920,8 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
     }
     for (std::size_t i = 0; i < stage.layers.size(); ++i)
       for (const auto& c : stage.layers[i].components) bind(c, {2, static_cast<std::uint32_t>(i)});
-    if (stage.heads.final_norm) bind(*stage.heads.final_norm, {3, 0});
-    if (stage.heads.output) bind(*stage.heads.output, {3, 0});
+    if (const auto& norm = stage.heads.final_norm) bind(*norm, {3, 0});
+    if (const auto& out = stage.heads.output) bind(*out, {3, 0});
     for (const auto& c : stage.heads.mtp) bind(c, {3, 0});
   }
   const spec::Mapping* mapping_ptr =

@@ -292,7 +292,7 @@ void WriteStage(std::string& out, const Stage& s) {
     if (!h.signs.empty()) {
       Key(out, "signs", hf);
       out += '[';
-      static constexpr char kHex[] = "0123456789abcdef";
+      static constexpr std::string_view kHex = "0123456789abcdef";
       for (std::size_t i = 0; i < h.signs.size(); ++i) {
         out += i > 0 ? ",{" : "{";
         bool sf = true;
@@ -1385,10 +1385,10 @@ void Canonicalize(ModelSpec& spec) {
       return std::tuple<std::string_view, ReadKind, std::string_view>(r.stage, r.kind, r.name);
     });
     std::ranges::sort(s.folds);
-    if (s.hadamard) {
-      std::ranges::sort(s.hadamard->weights);
-      std::ranges::sort(s.hadamard->inverse);
-      std::ranges::sort(s.hadamard->signs, {}, &HadamardSigns::width);
+    if (auto& hd = s.hadamard) {
+      std::ranges::sort(hd->weights);
+      std::ranges::sort(hd->inverse);
+      std::ranges::sort(hd->signs, {}, &HadamardSigns::width);
     }
     std::ranges::sort(s.scalar_bindings, {}, [](const StageScalarBinding& b) {
       return std::pair{b.component, std::string_view(b.parameter)};
