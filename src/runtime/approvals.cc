@@ -2677,7 +2677,7 @@ constexpr std::array kApprovals{
              .spec = "41086b2532accf19474d5e90db04397d41491a90703d453d0a694155f4d89a93",
              .max_context = 32768,
              .max_slots = 12,
-             .performance = PerformanceStatus::kSlower},
+             .performance = PerformanceStatus::kQualified},
     // Gemma 4 E4B (F16e): each format re-passed its gate on X3's GGML patch 0017
     // (runtime afc46088…, job x3f-regate3, docs/experiments/m35-x3-pdl-verify).
     // Envelope: C4 at 8K. Inventories and spec: gemma4_small_models_test.cc.
@@ -2971,7 +2971,7 @@ constexpr std::array kApprovals{
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 262144,
              .max_slots = 12,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Qwen3.5-4B NVFP4 GGUF (F17 + Q35-C9 + Q35-DQ + Q35-SPEED,
     // docs/experiments/m35-f17-qwen35/README.md, m35-q35dq/README.md):
     // closer to BF16 truth than llama.cpp on every metric (short & depth);
@@ -3243,7 +3243,7 @@ constexpr std::array kApprovals{
              .spec = "2005bfc02f4649663d415185fe1dfdda41d790e024aaa169959ee69e977aad68",
              .max_context = kGptOss20bMxfp4Context,
              .max_slots = kGptOss20bMxfp4Owners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Muse Glimmer 30B Q4_K_M (F3, docs/experiments/m35-muse-glimmer-30b/README.md):
     // the trained context and twelve owners.
     Approval{.name = "muse-glimmer-30b-q4_k_m",
