@@ -2749,7 +2749,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     Approval{.name = "gemma-4-e4b-it-qat-q4_0",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
