@@ -2777,7 +2777,7 @@ constexpr std::array kApprovals{
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
              .gates = kGemma4PerLayer,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 12B-it GGUF Q8_0 and Q4_K_M (G4-12, docs/experiments/m35-g4-12/README.md):
     // quality against llama.cpp v0.9.0 (cd959bae) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds; 4-slot
@@ -2906,7 +2906,7 @@ constexpr std::array kApprovals{
              .tied_output = false,
              .max_context = 10240,
              .max_slots = 4,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kSlower},
     // Command-R 7B (F9a): the GGUF's 8,192 context is the ceiling.
     Approval{.name = "command-r7b-12-2024-q8_0",
              .label = "Command-R 7B Q8_0",
@@ -3323,7 +3323,7 @@ constexpr std::array kApprovals{
              .spec = "402355efc0249fd3aa27f254004a25ace3c0bd59465bdcbea11cbf3d26a85d34",
              .max_context = kKimiLinearQ8Context,
              .max_slots = kKimiLinearQ8Owners,
-             .performance = PerformanceStatus::kUnresolved},
+             .performance = PerformanceStatus::kQualified},
     // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
     // quant's Q-gate passed against llama.cpp (GGUF) or ExLlamaV3 v1.6.6 (EXL3) at short,
     // depth and long, and C4 contamination is clean (README section 3); 4 owners as
