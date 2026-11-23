@@ -2306,12 +2306,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (8K prefill `0.309x`, 8K decode `0.886x`, 1K C1/C2/C4 `0.900x`/`0.788x`/`0.697x`): needs shared chunked Mamba2
         SSD prefill, batched multi-slot Mamba2 decode, and fused ungated `relu2` MoE before approval in `approvals.cc`.
       - [ ] **NB-Lightning Nemotron 3.5 Lightning 30B-A3B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962`,
-        artifact `e8ffa1da…`): bring-up, smoke, 4-slot contamination (`greedy_ok: true` C1/C2/C4), Q-gate baseline, and
-        D-085 speed baseline vs vLLM v0.33.0 recorded ([report](experiments/m35-nb-lightning/README.md)). Q-gate vs vLLM
-        `--kv-cache-dtype auto` (`float8_e4m3fn` KV in vLLM vs F16 KV in native; native lower PPL on 6/6 pairs, `hard`
-        `52–56`/`35` short and `338–358`/`337` depth) and D-085 speed (8K prefill `0.338x`, 8K decode `0.771x`, 1K
-        C1/C2/C4 `0.793x`/`0.663x`/`0.600x`) remain open pending shared Mamba2/MoE optimizations and Q-gate follow-up
-        before approval in `approvals.cc`.
+        artifact `e8ffa1da…`): **D-085 speed passes 5/5** (`nb-light-sp-speed-final` vs vLLM v0.33.0: 8K prefill `6,191.38` vs
+        `6,783.53` = `0.913x`, 8K decode `80.20` vs `79.20` = `1.013x`, 1K C1/C2/C4 decode `82.47`/`120.29`/`166.05` =
+        `1.051x`/`0.961x`/`0.928x`, `greedy_ok: true` C1/C2/C4, peak memory `20.51/21.58 GiB` vs `107.09/106.58 GiB`;
+        [report](experiments/m35-nb-lightning/README.md)). Q-gate vs vLLM v0.33.0 remains open even with matched
+        `--kv-cache-dtype bfloat16` (native strictly lower/better PPL on 6/6 pairs: `13.77` vs `14.14–14.27` short,
+        `20.00` vs `20.22–20.28` depth, `max |dNLL| 9.2–9.3` at `pos=21`, `hard` `43–54`/`22` short and `287–316`/`187`
+        depth); stays out of `approvals.cc` pending an independent FP32/BF16-truth comparison.
       - [ ] **F13-Nemotron-VL Nemotron 3.5 Super VL 120B-A12B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650`,
         vision artifact `2ef2a940…`): declarative `radio_vision` C-RADIOv4-H mapping, `nemotron_h_omni` text-backbone
         mapping, ModelOpt 0.37 `modelopt_mixed` importer support, shared spatial component extensions (`crop_square` CPE,

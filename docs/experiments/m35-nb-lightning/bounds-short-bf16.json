@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "NB-Lightning short phase (--kv-cache-dtype bfloat16), from vLLM v0.33.0's own spread over 3 geometries (6 ordered pairs) before any native run: worst hard 17, worst mean |dNLL| 0.15341, worst |PPL change| 0.9111%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 22,
+  "max_abs_ppl_delta_pct": 1.1389,
+  "max_mean_abs_nll_diff": 0.192
+ }
+}

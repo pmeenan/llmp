@@ -577,6 +577,7 @@ struct GemvArgs {
   std::uint64_t scales;
   const std::uint8_t* weight_scales;
   std::uint64_t scales_stride;
+  bool split_scales;
   int row0;
   int n;
   int k;
@@ -730,9 +731,11 @@ __global__ void __launch_bounds__(256) Gemv(GemvArgs a) {
       const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
       qs[r] = *reinterpret_cast<const uint2*>(codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) +
                                               (b * 8));
-      ss[r] =
-          scales[moe::SfOffset(row0 + static_cast<std::uint64_t>(rr), static_cast<std::uint64_t>(b),
-                               static_cast<std::uint64_t>(blocks))];
+      const auto srow = row0 + static_cast<std::uint64_t>(rr);
+      ss[r] = a.split_scales
+                  ? scales[(srow * static_cast<std::uint64_t>(blocks)) + static_cast<std::uint64_t>(b)]
+                  : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                         static_cast<std::uint64_t>(blocks))];
     }
     int4 xq;
     float d;
@@ -939,9 +942,12 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
         const int rr = min(r % kOutputs, rows - 1) + (kGlu && r >= kOutputs ? a.n : 0);
         qs[r] = *reinterpret_cast<const uint2*>(
             codes + (static_cast<std::int64_t>(rr) * (a.k / 2)) + (b * 8));
-        ss[r] = scales[moe::SfOffset(row0 + static_cast<std::uint64_t>(rr),
-                                     static_cast<std::uint64_t>(b),
-                                     static_cast<std::uint64_t>(blocks))];
+        const auto srow = row0 + static_cast<std::uint64_t>(rr);
+        ss[r] = a.split_scales
+                    ? scales[(srow * static_cast<std::uint64_t>(blocks)) +
+                             static_cast<std::uint64_t>(b)]
+                    : scales[moe::SfOffset(srow, static_cast<std::uint64_t>(b),
+                                           static_cast<std::uint64_t>(blocks))];
       }
       if constexpr (kSmemX) {
 #pragma unroll
@@ -1408,6 +1414,7 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
                      .weight_scales =
                          ws != nullptr ? static_cast<const std::uint8_t*>(ws->data) : nullptr,
                      .scales_stride = ws != nullptr ? ws->nb[1] : 0,
+                     .split_scales = IsMoeGemvSplitScales(node),
                      .row0 = LlmpOpInt(node, 0),
                      .n = static_cast<int>(node->ne[0]),
                      .k = static_cast<int>(x->ne[0]),
@@ -1437,9 +1444,10 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
     const std::size_t per_x_smem = blocks * (sizeof(int4) + sizeof(float));
     if (MoeGemvExpertMajor(w->ne[1], ids->ne[0], ids->ne[1])) {
       // Narrow output grids (e.g. Ornith ffn=512 -> 16 tiles, width=2048 -> 32
-      // tiles) keep 1 tile a block so all SMs stay busy without tail imbalance;
-      // wider grids group tiles to amortize the leader scan and x quantization.
-      const bool single_tile = grid.x <= 32;
+      // tiles, width=2688 -> 42 tiles) keep 1 tile a block so all SMs stay busy
+      // without tail imbalance; wider grids group tiles to amortize the leader
+      // scan and x quantization.
+      const bool single_tile = grid.x <= 48;
       const bool pair_tokens = ids->ne[1] <= 2;
       const unsigned tiles = single_tile ? 1U : (pair_tokens ? (glu ? 2U : 4U) : (glu ? 4U : 8U));
       const dim3 tiled((grid.x + tiles - 1) / tiles, grid.y);

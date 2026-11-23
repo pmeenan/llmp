@@ -472,6 +472,27 @@ __global__ void MoeGluKernel(const float4* __restrict__ gate, const float4* __re
                        Silu(g.z * gs) * (u.z * us), Silu(g.w * gs) * (u.w * us));
 }
 
+// relu(up · s_up[e])^2, four columns a thread.
+__global__ void MoeRelu2Kernel(const float4* __restrict__ up, const std::int32_t* __restrict__ ids,
+                               const float* __restrict__ up_scale, float4* __restrict__ dst, int n4,
+                               int used, int ids_stride, int experts, std::int64_t total4) {
+  const std::int64_t i = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+  if (i >= total4) {
+    return;
+  }
+  const std::int64_t row = i / n4;
+  const std::int64_t t = row / used;
+  const std::int64_t j = row % used;
+  const std::int32_t id = ids[(t * ids_stride) + j];
+  const float us = ExpertScale(up_scale, id, experts);
+  const float4 u = up[i];
+  const float rx = fmaxf(u.x * us, 0.0f);
+  const float ry = fmaxf(u.y * us, 0.0f);
+  const float rz = fmaxf(u.z * us, 0.0f);
+  const float rw = fmaxf(u.w * us, 0.0f);
+  dst[i] = make_float4(rx * rx, ry * ry, rz * rz, rw * rw);
+}
+
 // Σ_j (down_j · s_down[e_j]) · w_j in expert order, plus shared ·
 // sigmoid(shared gate), four columns a thread. Without scales (null: a GGUF
 // checkpoint's experts) Σ_j down_j · w_j, GGML's unfused nodes' arithmetic
@@ -3199,6 +3220,16 @@ std::expected<void, KernelFailure> RunMoeGlu(LaunchContext& launch, ggml_tensor*
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* ids = node->src[2];
     const std::int64_t total4 = ggml_nelements(node) / 4;
+    if (LlmpOpInt(node, 0) == 1) {
+      MoeRelu2Kernel<<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
+          static_cast<const float4*>(node->src[1]->data),
+          static_cast<const std::int32_t*>(ids->data),
+          static_cast<const float*>(node->src[4]->data), static_cast<float4*>(node->data),
+          static_cast<int>(node->ne[0] / 4), static_cast<int>(node->ne[1]),
+          static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+          static_cast<int>(node->src[4]->ne[0]), total4);
+      return;
+    }
     MoeGluKernel<<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
         static_cast<const float4*>(node->src[0]->data),
         static_cast<const float4*>(node->src[1]->data), static_cast<const std::int32_t*>(ids->data),

@@ -2238,7 +2238,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   NVFP4 `lm_head`), and
   `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B` across GGUF, MLX 4-bit (`8bbcb5b6...`), and EXL3
   formats.
-- **Status (`Nemotron 3 Super 120B NVFP4`: served, `APPR-F11-NEMOTRON`, context 8,192, 4 slots; `Bolt-74B-A9B-24GB`: served, `APPR-NB-BOLT`, context 8,192, 4 slots; `Super VL 120B NVFP4`: vision tower GPU-verified on real weights, text normalized, VLM composition/serving open; `Lightning 30B NVFP4`: brought up / contamination clean, Q-gate & speed open; others `Spec & Importer Only`):**
+- **Status (`Nemotron 3 Super 120B NVFP4`: served, `APPR-F11-NEMOTRON`, context 8,192, 4 slots; `Bolt-74B-A9B-24GB`: served, `APPR-NB-BOLT`, context 8,192, 4 slots; `Super VL 120B NVFP4`: vision tower GPU-verified on real weights, text normalized, VLM composition/serving open; `Lightning 30B NVFP4`: D-085 speed PASS 5/5 / contamination clean, Q-gate open, not approved; others `Spec & Importer Only`):**
   - `F11-Nemotron` + `F11-NEMOTRON-SPEED` ([report](experiments/m35-f11-nemotron/README.md)): real-weight
     Q-gate against vLLM v0.33.0 (`b512`/`b1024`/`b2048`) passes short 3/3 (`mean |dNLL| 0.151-0.158 <= 0.229`,
     `hard 15-24 <= 33`, `PPL -1.73% to +0.31%`) and depth 2/3 (`b1024`/`b2048` PASS; `b512`
@@ -2275,16 +2275,17 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     `107.05/103.77 GiB`. Approved in `approvals.cc` as `nemotron-3.5-bolt-74b-a9b-24gb`
     (`34b5d1ed…`, `APPR-NB-BOLT`).
   - `NB-Lightning` ([report](experiments/m35-nb-lightning/README.md)): `Nemotron-3.5-Lightning-30B-A3B-NVFP4`
-    imports cleanly (`e8ffa1da…`, 18 GiB, 0 primitive fallbacks), passes smoke and 4-slot
-    contamination (`bench.py batch` C1/C2/C4 `greedy_ok: true`). Q-gate vs vLLM v0.33.0
-    (`--kv-cache-dtype auto` -> `float8_e4m3fn` KV in vLLM vs F16 KV in native) shows lower PPL
-    for native on all 6/6 pairs (`13.73` vs `13.98–14.27` short; `20.00` vs `20.12–20.26` depth),
-    with depth `mean |dNLL| 0.204–0.207 <= 0.226` but `hard` (`52–56` vs `35` short; `338–358` vs
-    `337` depth) and short `mean |dNLL|` (`0.227–0.232` vs `0.197`) above vLLM's self-spread
-    (open for matched-KV/truth follow-up). Speed vs vLLM v0.33.0 on `spark` (`nb-light-speed3`):
-    8K prefill `2,291.5 vs 6,783.5 tok/s` (`0.338x`), 8K decode `61.03 vs 79.20` (`0.771x`), 1K
-    C1/C2/C4 decode `62.20/83.05/107.25` vs `78.47/125.18/178.88` (`0.793x`/`0.663x`/`0.600x`);
-    stays open for shared Mamba2/MoE speed parity.
+    imports cleanly (`e8ffa1da…`, 18 GiB, 0 primitive fallbacks), passes smoke, 4-slot
+    contamination (`bench.py batch` C1/C2/C4 `greedy_ok: true`), and **all 5 D-085 speed cells**
+    vs vLLM v0.33.0 on `spark` (`nb-light-sp-speed-final` vs `nb-light-speed3`): 8K prefill
+    `6,191.4 vs 6,783.5 tok/s` (`0.913x`), 8K decode `80.20 vs 79.20` (`1.013x`), 1K C1/C2/C4
+    decode `82.47/120.29/166.05` vs `78.47/125.18/178.88` (`1.051x`/`0.961x`/`0.928x`), peak
+    memory `20.51/21.58 GiB` vs `107.09/106.58 GiB`. Q-gate vs vLLM v0.33.0 remains open even with
+    matched `--kv-cache-dtype bfloat16` (`nb-light-sp-qg-final` vs `nb-light-sp-vllm-bf16`): native
+    scores strictly lower (better) PPL on all 6/6 pairs (`13.77` vs `14.14–14.27` short; `20.00` vs
+    `20.22–20.28` depth), with `max |dNLL| 9.2–9.3` at `pos=21` and `hard` (`43–54` vs `22` short;
+    `287–316` vs `187` depth) above vLLM's self-spread; stays out of `approvals.cc` pending an
+    independent FP32/BF16-truth comparison.
   - Mapping/component history:
     ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md),
     [Nemotron-H report](experiments/m35-nemotron-h-mapping/README.md),

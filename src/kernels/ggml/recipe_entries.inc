@@ -1416,6 +1416,11 @@ LLMP_GGML_RECIPE(kSwiGluSoftcapName, llmp::ir::Primitive(llmp::ir::Op::kGlu),
                  1, ([](ConstNodes n) { return CheckSwiGluSoftcap(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSwiGluSoftcap(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kGluRelu2Name, llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "fused squared ReLU: relu(x)^2 over packed 16-byte-aligned F32", 1,
+                 ([](ConstNodes n) { return CheckRelu2(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunRelu2(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(kBlockMixName, llmp::ir::Fused(llmp::ir::FusedKind::kBlockMix),
                  "fused block attention-residual mix: one 256-thread block per token row, "
                  "unweighted RMS norm + query softmax + weighted sum",

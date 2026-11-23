@@ -502,8 +502,8 @@ constexpr std::array<Rule, 2> kMoeRouterRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kCutlassExperts = {
-    {{.operand = 0, .encodings = kNvfp4, .layouts = kAtoms},
-     {.operand = 1, .encodings = kNvfp4, .layouts = kAtoms},
+    {{.operand = 0, .encodings = kNvfp4, .layouts = kMxfp8WeightLayouts},
+     {.operand = 1, .encodings = kNvfp4, .layouts = kMxfp8WeightLayouts},
      {.operand = 2, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kGroupedVecQRules = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
@@ -1107,6 +1107,24 @@ bool AcceptsAddId(const ex::CapabilityQuery& q) {
 bool AcceptsSwiGluOai(const ex::CapabilityQuery& q) {
   const auto g = ParamsOf<ir::GluParams>(q);
   return GgmlGlu(q, ir::GluKind::kSwiGluOai) && g && g->limit > 0.0F && std::isfinite(g->limit);
+}
+bool AcceptsGluRelu2(const ex::CapabilityQuery& q) {
+  const auto g = ParamsOf<ir::GluParams>(q);
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!GgmlGlu(q, ir::GluKind::kRelu2) || !g || !gate || !up || !out || g->limit != 0.0F ||
+      g->up_limit != 0.0F || gate->ne != up->ne || out->ne != up->ne ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense)
+    return false;
+  if (!NativePacked(*up, 4) || !NativePacked(*out, 4) || !KnownAligned(*up, 16) ||
+      !KnownAligned(*out, 16))
+    return false;
+  std::uint64_t elements = 1;
+  for (std::size_t d = 0; d < 4; ++d) {
+    if (up->ne[d] == 0 || __builtin_mul_overflow(elements, up->ne[d], &elements)) return false;
+  }
+  return elements % 4 == 0 && (elements / 4) <= static_cast<std::uint64_t>(INT32_MAX) * 256;
 }
 bool AcceptsSwiGluSoftcap(const ex::CapabilityQuery& q) {
   const auto g = ParamsOf<ir::GluParams>(q);
@@ -4381,15 +4399,25 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
       return false;
   }
   if (!Has(q, 5) && Has(q, 6)) return false;
-  if (!p->ungated_relu2 && p->glu.kind == ir::GluKind::kSwiGlu && !p->scale_input && Has(q, 6))
-    return true;
-  // Per linear: both expert tables' checkpoint declared them W4A4 (their
-  // formats' fp4_inputs), and the stage's policy names it.
   const auto* gate_up = Operand(q, 0);
   const auto* down = Operand(q, 1);
+  if (gate_up == nullptr || down == nullptr) return false;
+  if (p->ungated_relu2) {
+    // Decode (<= kMoeGemvWaveTokens) runs W4A16 MoeGemvRelu2 + MoeGemv + MoeCombine
+    // (no FP4 activation quantization) and supports both kScaleAtoms and kSplit scales.
+    const auto* x = Operand(q, 2);
+    if (x != nullptr && x->ne[1] > 0 && x->ne[1] <= kMoeGemvWaveTokens) {
+      return true;
+    }
+    if (gate_up->layout != Layout::kScaleAtoms || down->layout != Layout::kScaleAtoms) return false;
+  } else {
+    if (gate_up->layout != Layout::kScaleAtoms || down->layout != Layout::kScaleAtoms) return false;
+    if (p->glu.kind == ir::GluKind::kSwiGlu && !p->scale_input && Has(q, 6)) return true;
+  }
+  // Per linear: both expert tables' checkpoint declared them W4A4 (their
+  // formats' fp4_inputs), and the stage's policy names it.
   return q.policy.options && std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs) &&
-         gate_up != nullptr && down != nullptr && gate_up->params.fp4_inputs &&
-         down->params.fp4_inputs;
+         gate_up->params.fp4_inputs && down->params.fp4_inputs;
 }
 bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
@@ -4425,7 +4453,9 @@ bool AcceptsMxfp8Experts(const ex::CapabilityQuery& q) {
 }
 bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GluParams>(q);
-  if (!Built(q) || !p || p->kind != ir::GluKind::kSwiGlu || p->swapped || p->limit != 0.0F)
+  if (!Built(q) || !p ||
+      (p->kind != ir::GluKind::kSwiGlu && p->kind != ir::GluKind::kRelu2) || p->swapped ||
+      p->limit != 0.0F)
     return false;
   if (q.operands.size() != 6) return false;
   const auto* gate = Operand(q, 0);
@@ -5077,22 +5107,25 @@ bool AcceptsSelectedCombine(const ex::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
-  if (!Built(q) || !Has(q, 4)) return false;
-  if (q.operands.size() != 6 && q.operands.size() != 7) return false;
+  if (!Built(q)) return false;
   const auto* down = Operand(q, 0);
   const auto* ids = Operand(q, 1);
   const auto* weights = Operand(q, 2);
   const auto* shared = Operand(q, 3);
   const auto* shared_gate = Operand(q, 4);
-  const auto* down_scale = q.operands.size() == 7 ? Operand(q, 5) : nullptr;
+  const auto* down_scale = Operand(q, 5);
   const auto* out = Operand(q, ex::kOutputOperand);
-  if (!down || !ids || !weights || !shared || !shared_gate || !out) return false;
-  if (q.operands.size() == 7 && !down_scale) return false;
+  if (!down || !ids || !weights || !shared || !out) return false;
+  if (!shared_gate && !down_scale) return false;
+  const std::size_t expected_operands =
+      5 + (shared_gate != nullptr ? 1 : 0) + (down_scale != nullptr ? 1 : 0);
+  if (q.operands.size() != expected_operands) return false;
   const bool bf16_down = down->encoding == Encoding::kBF16;
   if ((!bf16_down && down->encoding != Encoding::kF32) || down->layout != Layout::kDense ||
       weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
       shared->encoding != Encoding::kF32 || shared->layout != Layout::kDense ||
-      shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense ||
+      (shared_gate != nullptr &&
+       (shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense)) ||
       out->encoding != Encoding::kF32 || out->layout != Layout::kDense)
     return false;
   const std::uint64_t width = down->ne[0];
@@ -5106,13 +5139,16 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
   if (down->ne != std::array<std::uint64_t, 4>{width, used, t, 1} ||
       weights->ne != std::array<std::uint64_t, 4>{used, t, 1, 1} ||
       shared->ne != std::array<std::uint64_t, 4>{width, t, 1, 1} ||
-      shared_gate->ne != std::array<std::uint64_t, 4>{1, t, 1, 1} || out->ne != shared->ne)
+      (shared_gate != nullptr && shared_gate->ne != std::array<std::uint64_t, 4>{1, t, 1, 1}) ||
+      out->ne != shared->ne)
     return false;
   if (!NativePacked(*down, bf16_down ? 2 : 4) || !NativePacked(*weights, 4) ||
-      !NativePacked(*shared, 4) || !NativePacked(*shared_gate, 4) || !NativePacked(*out, 4))
+      !NativePacked(*shared, 4) || (shared_gate != nullptr && !NativePacked(*shared_gate, 4)) ||
+      !NativePacked(*out, 4))
     return false;
   if (!KnownAligned(*down, bf16_down ? 8 : 16) || !KnownAligned(*shared, 16) ||
-      !KnownAligned(*out, 16) || !KnownAligned(*weights, 4) || !KnownAligned(*shared_gate, 4))
+      !KnownAligned(*out, 16) || !KnownAligned(*weights, 4) ||
+      (shared_gate != nullptr && !KnownAligned(*shared_gate, 4)))
     return false;
   if (!ExpertIdsReadable(*ids, used, t)) return false;
   if (down_scale != nullptr) {
@@ -5797,6 +5833,8 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: split gpt-oss SwiGLU"},
     Entry{kSwiGluSoftcapName, Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluSoftcap, true),
           "; selectable for the build's SASS architectures: split softcapped SwiGLU"},
+    Entry{kGluRelu2Name, Cap(P(Op::kGlu), kF32Glu, &AcceptsGluRelu2, true),
+          "; selectable for the build's SASS architectures: squared ReLU (relu(x)^2)"},
     // Attention and its masks.
     Entry{kAttentionF32, F32MaskedAttention(),
           "; opt-in packed D128 MHA: transient F16 Q/K/V MMA operands and additive mask, "

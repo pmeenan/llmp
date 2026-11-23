@@ -2493,7 +2493,9 @@ __global__ void __launch_bounds__(256) DequantRowsKernel(const DequantRowsArgs a
     const auto r = static_cast<std::uint32_t>(i / segs);
     const auto seg = static_cast<std::uint32_t>(i % segs);
     Values v;
-    D::Load(a.w, a.first + r, seg, v);
+    const std::uint32_t row = a.first + r;
+    D::Load(a.w, row, seg, v);
+    const float rs = RowScale(a.w, row);
     union {
       T h[kSegment];
       uint4 q[2];
@@ -2557,6 +2559,9 @@ Status LaunchDequantRows(const DequantRowsArgs& a, Stream stream) {
   } else if (a.decoder == DecoderId::kNvfp4Split) {
     if (a.f16) return std::unexpected("dequant rows: split NVFP4 decodes to BF16 only");
     DequantRowsKernel<__nv_bfloat16, Nvfp4Split><<<blocks, 256, 0, s>>>(a);
+  } else if (a.decoder == DecoderId::kNvfp4Atoms) {
+    if (a.f16) return std::unexpected("dequant rows: NVFP4 scale atoms decodes to BF16 only");
+    DequantRowsKernel<__nv_bfloat16, Nvfp4Atoms><<<blocks, 256, 0, s>>>(a);
   } else if (a.f16) {
     DequantRowsKernel<__half, AffineSplit><<<blocks, 256, 0, s>>>(a);
   } else {

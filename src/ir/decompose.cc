@@ -2139,6 +2139,11 @@ Outputs DecomposeMoeGlu(D& d, const ParamBytes& params) {
     return {};
   }
   const auto p = Get<GluParams>(params);
+  if (p.kind == GluKind::kRelu2) {
+    const TensorId up = b.Mul(d.s(1), ScaleRows(d, d.s(4), d.s(2)));
+    const TensorId r = b.Unary(up, UnaryFn::kRelu);
+    return One(b.Mul(r, r));
+  }
   const TensorId gate = b.Mul(d.s(0), ScaleRows(d, d.s(3), d.s(2)));
   const TensorId up = b.Mul(d.s(1), ScaleRows(d, d.s(4), d.s(2)));
   return One(b.Glu(gate, up, p));

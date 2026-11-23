@@ -582,10 +582,10 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   const DecoderId id = *DecoderOf(p.weight.format);
   if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted &&
       id != DecoderId::kNvfp4GgmlBlocks && id != DecoderId::kNvfp4Split &&
-      id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
+      id != DecoderId::kNvfp4Atoms && id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
     return Refused("dequant gemm: affine, NVFP4, Q1_0 or PQ2_0 weights only");
-  // The GEMM's output is the plain sum: only split NVFP4 folds per-row tensor scale in BF16 dequant.
-  if (op->tensor_scale != nullptr && id != DecoderId::kNvfp4Split)
+  // Non-NVFP4 dequant paths do not apply a per-row tensor scale.
+  if (op->tensor_scale != nullptr && id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms)
     return Refused("dequant gemm: a tensor-scaled weight");
   if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.first > op->rows ||
       p.outputs > op->rows - p.first)
@@ -680,7 +680,8 @@ Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
   }
   const DecoderId dequant_id =
       (id == DecoderId::kNvfp4GgmlBlocks || id == DecoderId::kNvfp4Split ||
-       id == DecoderId::kQ1_0Blocks || id == DecoderId::kPq2_0Blocks)
+       id == DecoderId::kNvfp4Atoms || id == DecoderId::kQ1_0Blocks ||
+       id == DecoderId::kPq2_0Blocks)
           ? id
           : DecoderId::kAffineSplit;
   for (std::uint64_t j = 0; j < p.outputs; j += slice) {
@@ -724,35 +725,42 @@ bool Fp8GemmFits(const format::TensorFormat& f, std::uint64_t first, std::uint64
   constexpr std::uint64_t kBlock = fp8::kGroup;
   // 128 x 128 blocks, or (NV4P) one block a projection, which the GEMM
   // reads as such a grid of its scale (Fp8TensorScaled).
+  const bool tensor_scaled = Fp8TensorScaled(f);
   if (!fp8::Available() || f.encoding != Encoding::kFp8Scaled || f.layout != Layout::kSplit ||
       !f.params.fp8_inputs || f.params.tensor_scale ||
-      !((f.params.block_rows == kBlock && f.params.block_cols == kBlock) || Fp8TensorScaled(f)) ||
+      !((f.params.block_rows == kBlock && f.params.block_cols == kBlock) || tensor_scaled) ||
       f.stacked == 0 || outputs == 0)
     return false;
   const std::uint64_t k = f.shape.ne[0];
   const std::uint64_t n = f.shape.ne[1];
-  if (k == 0 || k % kBlock != 0 || n % f.stacked != 0 || outputs % kBlock != 0 || first > n ||
-      outputs > n - first || k > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+  // An unstacked per-tensor-scaled weight shares one scale across all rows,
+  // so CUTLASS only requires 16-element N alignment (ceil(N/128) scale rows).
+  const std::uint64_t n_align = (tensor_scaled && f.stacked == 1) ? 16U : kBlock;
+  if (k == 0 || k % kBlock != 0 || n % f.stacked != 0 || outputs < kBlock ||
+      outputs % n_align != 0 || first > n || outputs > n - first ||
+      k > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
       outputs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return false;
   // Each stacked projection whole block rows, so that row r's scales are
   // grid row r / 128 throughout; the slice from a block row.
-  return (n / f.stacked) % kBlock == 0 && first % kBlock == 0;
+  return (n / f.stacked) % n_align == 0 && first % n_align == 0;
 }
 
 std::uint64_t Fp8GemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows,
                              bool residual, bool prepared, bool tensor_scaled, bool bf16_out) {
   if (k == 0 || rows == 0 || rows > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
     return 0;
+  const std::uint64_t n_main = (outputs / fp8::kGroup) * fp8::kGroup;
+  if (n_main == 0) return 0;
   // Sized for either tile, so that a forced tile (Product::gemm_tile) fits.
   const auto workspace_of = [&](int tile) {
-    return fp8::Workspace(static_cast<int>(rows), static_cast<int>(outputs), static_cast<int>(k),
+    return fp8::Workspace(static_cast<int>(rows), static_cast<int>(n_main), static_cast<int>(k),
                           residual, tile, bf16_out);
   };
   const std::uint64_t workspace = Round256(std::max(workspace_of(64), workspace_of(128)));
   // A tensor-scaled weight's scale grid (FillScaleGrid) after the rest.
-  const std::uint64_t grid =
-      tensor_scaled ? Round256((outputs / fp8::kGroup) * (k / fp8::kGroup) * 4) : 0;
+  const std::uint64_t grid_rows = n_main / fp8::kGroup;
+  const std::uint64_t grid = tensor_scaled ? Round256(grid_rows * (k / fp8::kGroup) * 4) : 0;
   if (prepared) return workspace + grid;
   return Round256(rows * k) + Round256((k / fp8::kGroup) * rows * 4) + workspace + grid;
 }
@@ -928,14 +936,18 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
     codes = const_cast<void*>(p.prepared_codes);
     scales = const_cast<float*>(p.prepared_scales);
   }
+  const std::uint64_t n_main = (p.outputs / fp8::kGroup) * fp8::kGroup;
+  const std::uint64_t n_tail = p.outputs - n_main;
+  if (n_main == 0 || (n_tail != 0 && (bf16_out || p.c != nullptr || p.up != nullptr)))
+    return Refused("fp8 gemm: non-128-multiple outputs require plain F32 output with outputs >= 128");
   // A tensor-scaled weight's grid, filled per call at the scratch's end.
-  float* grid = tensor_scaled
-                    ? reinterpret_cast<float*>(base + need -
-                                               Round256((p.outputs / fp8::kGroup) * grid_cols * 4))
-                    : nullptr;
+  const std::uint64_t grid_rows = n_main / fp8::kGroup;
+  float* grid = tensor_scaled ? reinterpret_cast<float*>(base + need -
+                                                         Round256(grid_rows * grid_cols * 4))
+                              : nullptr;
   const fp8::Gemm gemm{
       .m = static_cast<int>(p.rows),
-      .n = static_cast<int>(p.outputs),
+      .n = static_cast<int>(n_main),
       .k = static_cast<int>(op->k),
       .a = codes,
       .a_scales = scales,
@@ -944,7 +956,7 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
           tensor_scaled ? grid : reinterpret_cast<const float*>(op->scales) + grid_row * grid_cols,
       .d = y_ptr,
       .ldd = static_cast<std::int64_t>(p.y_stride),
-      .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(p.outputs),
+      .workspace = fp8::Workspace(static_cast<int>(p.rows), static_cast<int>(n_main),
                                   static_cast<int>(op->k), residual, static_cast<int>(p.gemm_tile),
                                   bf16_out) != 0
                        ? workspace
@@ -967,7 +979,7 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (tensor_scaled) {
     if (const int e =
             fp8::FillScaleGrid(reinterpret_cast<const float*>(op->scales), f.params.block_rows,
-                               p.first, static_cast<std::uint32_t>(p.outputs / fp8::kGroup),
+                               p.first, static_cast<std::uint32_t>(grid_rows),
                                static_cast<std::uint32_t>(grid_cols), grid, stream);
         e != 0)
       return std::unexpected(std::format("fp8 gemm: scale grid: CUDA error {}", e));
@@ -975,6 +987,17 @@ Status RunFp8Gemm(const Product& p, Stream stream) {
   if (const int e = fp8::Run(gemm, stream); e != 0)
     return std::unexpected(
         std::format("fp8 gemm: CUTLASS {} ({})", e > 0 ? "refused" : "failed", e));
+  if (n_tail != 0) {
+    Product tail = p;
+    tail.first = p.first + n_main;
+    tail.outputs = n_tail;
+    tail.y = p.y + n_main;
+    tail.prepared_codes = nullptr;
+    tail.prepared_scales = nullptr;
+    tail.scratch = nullptr;
+    tail.scratch_bytes = 0;
+    if (auto ok = RunMatrix(tail, MatrixPath::kMma, stream); !ok) return ok;
+  }
   return {};
 }
 
@@ -1336,8 +1359,9 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   const bool bf16_in = p.x_bf16 != nullptr;
   const bool bf16_out = p.y_bf16 != nullptr;
   if (bf16_in || bf16_out) {
-    if (*id != DecoderId::kAffineSplit)
-      return Refused("grouped: BF16 input/output requires affine.split");
+    const bool nvfp4_bf16 = *id == DecoderId::kNvfp4Split || *id == DecoderId::kNvfp4Atoms;
+    if (*id != DecoderId::kAffineSplit && !nvfp4_bf16)
+      return Refused("grouped: BF16 input/output requires affine.split or nvfp4");
     if (bf16_in) {
       if (p.x != nullptr || !Aligned(p.x_bf16, 16) || p.x_stride % 8 != 0 || p.x_stride < k)
         return Refused("grouped: BF16 input must be 16-byte aligned with x_stride % 8 == 0");

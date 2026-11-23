@@ -602,9 +602,10 @@ ggml_tensor* HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, g
 }
 
 ggml_tensor* MoeGlu(ggml_context* context, ggml_tensor* gate, ggml_tensor* up, ggml_tensor* ids,
-                    ggml_tensor* gate_scale, ggml_tensor* up_scale) {
-  return Custom(context, GGML_TYPE_F32, {gate->ne[0], gate->ne[1], gate->ne[2], 1},
-                {gate, up, ids, gate_scale, up_scale}, kTagMoeGlu.data());
+                    ggml_tensor* gate_scale, ggml_tensor* up_scale, bool relu2) {
+  return WithInts(Custom(context, GGML_TYPE_F32, {gate->ne[0], gate->ne[1], gate->ne[2], 1},
+                         {gate, up, ids, gate_scale, up_scale}, kTagMoeGlu.data()),
+                  {relu2 ? 1 : 0});
 }
 
 ggml_tensor* MoeCombine(ggml_context* context, ggml_tensor* down, ggml_tensor* ids,
@@ -1122,13 +1123,14 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
                      std::uint64_t codes_offset, std::uint64_t scales_offset,
-                     ggml_tensor* weight_scales) {
+                     ggml_tensor* weight_scales, bool split_scales) {
   if (weight_scales != nullptr) {
+    const std::int64_t flags = 1 | (split_scales ? 8 : 0);
     ggml_tensor* node = WithInts(
         Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1},
                {weights, weight_scales, x, ids}, kTagMoeGemv.data()),
         {row0, rows, static_cast<std::int64_t>(codes_offset),
-         static_cast<std::int64_t>(scales_offset), 0, 0, 0, 1});
+         static_cast<std::int64_t>(scales_offset), 0, 0, 0, flags});
     return node;
   }
   return WithInts(Custom(context, GGML_TYPE_F32, {n, ids->ne[0], ids->ne[1], 1}, {weights, x, ids},
@@ -1159,8 +1161,8 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
 
 ggml_tensor* MoeGemvRelu2(ggml_context* context, ggml_tensor* codes, ggml_tensor* weight_scales,
                           ggml_tensor* x, ggml_tensor* ids, std::int64_t f, ggml_tensor* up_scale,
-                          ggml_tensor* slot_weights) {
-  const std::int64_t flags = 3 | (slot_weights != nullptr ? 4 : 0);
+                          ggml_tensor* slot_weights, bool split_scales) {
+  const std::int64_t flags = 3 | (slot_weights != nullptr ? 4 : 0) | (split_scales ? 8 : 0);
   return WithInts(
       CustomPresent(context, GGML_TYPE_F32, {f, ids->ne[0], ids->ne[1], 1},
                     {codes, weight_scales, x, ids, up_scale, slot_weights}, kTagMoeGemv.data()),
@@ -1173,6 +1175,10 @@ bool IsMoeGemvSeparateScales(const ggml_tensor* node) {
 
 bool IsMoeGemvRelu2(const ggml_tensor* node) {
   return node != nullptr && (LlmpOpInt(node, 7) & 2) != 0;
+}
+
+bool IsMoeGemvSplitScales(const ggml_tensor* node) {
+  return node != nullptr && (LlmpOpInt(node, 7) & 8) != 0;
 }
 
 bool IsMoeGemvSwiglu(const ggml_tensor* node) {
@@ -2477,7 +2483,8 @@ bool ExpertSlots(const ggml_tensor* w, std::int64_t experts, std::int64_t rows, 
 // expert stride nb[1] a multiple of 16 bytes.
 bool SeparateExpertSlots(const ggml_tensor* codes_t, const ggml_tensor* scales_t,
                          std::int64_t experts, std::int64_t rows, std::int64_t k,
-                         std::int64_t codes_off, std::int64_t scales_off) {
+                         std::int64_t codes_off, std::int64_t scales_off,
+                         bool split_scales = false) {
   if (codes_t == nullptr || scales_t == nullptr || codes_t->type != GGML_TYPE_I8 ||
       scales_t->type != GGML_TYPE_I8 || !Bound(codes_t) || !Bound(scales_t) ||
       codes_t->ne[1] != experts || codes_t->ne[2] != 1 || codes_t->ne[3] != 1 ||
@@ -2490,7 +2497,8 @@ bool SeparateExpertSlots(const ggml_tensor* codes_t, const ggml_tensor* scales_t
   }
   const std::int64_t codes_need = codes_off + (rows * (k / 2));
   const std::int64_t scales_need = scales_off + (rows * (k / 16));
-  return rows > 0 && rows % moe::kScaleRows == 0 && k > 0 && k % 64 == 0 && codes_off >= 0 &&
+  const bool rows_ok = split_scales ? (rows > 0) : (rows > 0 && rows % moe::kScaleRows == 0);
+  return rows_ok && k > 0 && k % 64 == 0 && codes_off >= 0 &&
          scales_off >= 0 && codes_off % 16 == 0 && scales_off % 16 == 0 &&
          codes_t->ne[0] >= codes_need && codes_t->nb[1] >= static_cast<std::size_t>(codes_need) &&
          scales_t->ne[0] >= scales_need && scales_t->nb[1] >= static_cast<std::size_t>(scales_need);
@@ -2762,8 +2770,9 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node) {
     const std::int64_t k = x->ne[0];
     const std::int64_t row0 = LlmpOpInt(node, 0);
     const std::int64_t rows = LlmpOpInt(node, 1);
+    const bool split_scales = IsMoeGemvSplitScales(node);
     if (!SeparateExpertSlots(codes, scales, codes->ne[1], rows, k, LlmpOpInt(node, 2),
-                             LlmpOpInt(node, 3)) ||
+                             LlmpOpInt(node, 3), split_scales) ||
         row0 < 0 || n <= 0 || row0 + n > rows || !ExpertIds(ids, used, t) ||
         t > kMoeGemvWaveTokens || used > 64 || !IsF32(x) || (x->ne[1] != 1 && x->ne[1] != used) ||
         x->ne[2] != t || x->ne[3] != 1 || !Aligned(x, 16) || !IsF32(node) ||

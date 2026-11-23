@@ -37,7 +37,7 @@ vllm_start() {
   vllm_tag="$2"
   shift 2
   name="llmp-nb-light-vllm-$$"
-  args=(--served-model-name nemotron-light --host 127.0.0.1 --port "$port" --kv-cache-dtype auto
+  args=(--served-model-name nemotron-light --host 127.0.0.1 --port "$port" --kv-cache-dtype "${KV_CACHE_DTYPE:-auto}"
     --no-enable-prefix-caching --generation-config vllm --trust-remote-code "$@")
   trap 'sudo -n docker logs "$name" > "$vllm_out/vllm-server-$vllm_tag.log" 2>&1 || true; sudo -n docker rm -f "$name" > /dev/null 2>&1 || true' EXIT
   sudo -n docker run -d --name "$name" --read-only --user "$(id -u):$(id -g)" \
@@ -123,13 +123,13 @@ sys.exit(0 if "Paris" in text else 1)' ;;
       sha256sum "$out/reference-$p-$tag.jsonl"
     done ;;
   vllm-bounds)
-    python3 -I -B - "$out" "$here" << 'PY'
+    python3 -I -B - "$out" "$here" "${BOUNDS_SUFFIX:-}" "${KV_CACHE_DTYPE:-auto}" << 'PY'
 import itertools, json, math, pathlib, sys
-out, here = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+out, here, suffix, kv_dtype = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 sys.path.insert(0, str(here / "../../../tools/reference"))
 import logits
 for phase, targets in (("short", 1023), ("depth", 9215)):
-    target = here / f"bounds-{phase}.json"
+    target = here / f"bounds-{phase}{suffix}.json"
     if target.exists():
         raise SystemExit(f"{target} exists: bounds are never rewritten")
     dumps = sorted(out.glob(f"reference-{phase}-*.jsonl"))
@@ -144,12 +144,12 @@ for phase, targets in (("short", 1023), ("depth", 9215)):
               "max_hard_mismatches": max(1, math.ceil(hard * 1.25)),
               "max_abs_ppl_delta_pct": max(1.0, round(ppl * 1.25, 4)),
               "max_mean_abs_nll_diff": math.ceil(mean * 1.25 * 1000) / 1000}
-    note = (f"NB-Lightning {phase} phase, from vLLM v0.33.0's own spread over {len(dumps)} geometries "
-            f"({len(rows)} ordered pairs) before any native run (prereg.json): worst hard "
+    note = (f"NB-Lightning {phase} phase (--kv-cache-dtype {kv_dtype}), from vLLM v0.33.0's own spread over {len(dumps)} geometries "
+            f"({len(rows)} ordered pairs) before any native run: worst hard "
             f"{hard}, worst mean |dNLL| {mean:.5f}, worst |PPL change| {ppl:.4f}%.")
     target.write_text(json.dumps({"format": "llmp-logit-bounds/1", "note": note, "bounds": bounds},
                                  indent=1) + "\n")
-    (here / f"bounds-{phase}.json.license").write_text(
+    (here / f"bounds-{phase}{suffix}.json.license").write_text(
         "SPDX-FileCopyrightText: 2026 llmpalooza contributors\nSPDX-License-Identifier: Apache-2.0\n"
     )
     print(phase, bounds, rows)
@@ -171,7 +171,7 @@ PY
     for p in short depth; do
       for r in "$out"/reference-$p-*.jsonl; do
         python3 -I -B "$ref/logits.py" compare --candidate "$out/native-$p.jsonl" --reference "$r" \
-          --bounds "$here/bounds-$p.json" --report "${r%.jsonl}.compare.json" --json > /dev/null || status=$?
+          --bounds "$here/bounds-$p${BOUNDS_SUFFIX:-}.json" --report "${r%.jsonl}.compare.json" --json > /dev/null || status=$?
         python3 -c "import json,sys;d=json.load(open(sys.argv[1]));r=d['result'];print(sys.argv[2],'pass' if d['pass'] else 'FAIL',r['targets'],round(r['ppl_delta_pct'],4),round(r['mean_abs_nll_diff'],5),r['hard_mismatches'],r['near_tie_mismatches'])" "${r%.jsonl}.compare.json" "$(basename "$r")"
       done
     done

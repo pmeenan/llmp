@@ -471,7 +471,7 @@ ggml_tensor* HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, g
 // [used, t] (rows may be strided), `gate_scale` and `up_scale` F32
 // [experts]: F32 [n, used, t].
 ggml_tensor* MoeGlu(ggml_context* context, ggml_tensor* gate, ggml_tensor* up, ggml_tensor* ids,
-                    ggml_tensor* gate_scale, ggml_tensor* up_scale);
+                    ggml_tensor* gate_scale, ggml_tensor* up_scale, bool relu2 = false);
 // `down` F32 [width, used, t], `ids` as MoeGlu's, `down_scale` F32
 // [experts] (or null: experts without global scales, a GGUF checkpoint's,
 // whose sum is GGML's unfused nodes' without the scale's product),
@@ -1031,7 +1031,7 @@ ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor
 ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x, ggml_tensor* ids,
                      std::int64_t n, std::int64_t row0, std::int64_t rows,
                      std::uint64_t codes_offset, std::uint64_t scales_offset,
-                     ggml_tensor* weight_scales = nullptr);
+                     ggml_tensor* weight_scales = nullptr, bool split_scales = false);
 // llmp.moe.gemv's GLU form over a block of 2 · f rows (gate rows,
 // then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]) (or
 // softcapped SwiGLU when gate_cap > 0, or GELU-tanh GLU when kGeGluTanh),
@@ -1047,11 +1047,12 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
 // and scale-atom expert arrays: relu(up · up_scale[e])^2, F32 [f, used, t].
 ggml_tensor* MoeGemvRelu2(ggml_context* context, ggml_tensor* codes, ggml_tensor* weight_scales,
                           ggml_tensor* x, ggml_tensor* ids, std::int64_t f, ggml_tensor* up_scale,
-                          ggml_tensor* slot_weights = nullptr);
-// Whether a llmp.moe.gemv node is the SwiGLU, separate-scales, or Relu2 form.
+                          ggml_tensor* slot_weights = nullptr, bool split_scales = false);
+// Whether a llmp.moe.gemv node is the SwiGLU, separate-scales, Relu2, or split-scales form.
 bool IsMoeGemvSwiglu(const ggml_tensor* node);
 bool IsMoeGemvSeparateScales(const ggml_tensor* node);
 bool IsMoeGemvRelu2(const ggml_tensor* node);
+bool IsMoeGemvSplitScales(const ggml_tensor* node);
 // The most tokens a graph's own llmp.moe.gemv takes (past them, the
 // grouped GEMM), and the most the kernel takes: a wave's shared products.
 inline constexpr std::int64_t kMoeGemvTokens = 8;

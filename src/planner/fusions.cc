@@ -3524,11 +3524,54 @@ std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
 // moe_glu: the experts' products times their scales and the GLU (GGML's
 // expert layout: llmp.moe.glu).
 std::optional<Match> MoeGluMatch(const MatchContext& c, NodeId anchor) {
-  if (!Is(c, anchor, Op::kGlu) || c.taken(anchor)) {
+  if ((!Is(c, anchor, Op::kGlu) && !Is(c, anchor, Op::kMul)) || c.taken(anchor)) {
     return std::nullopt;
   }
   const ir::Node& gl = c.node(anchor);
-  if (gl.nsrc != 2 || !gl.src[1].valid()) {
+  if (Is(c, anchor, Op::kMul) && gl.nsrc == 2 && gl.src[0] == gl.src[1]) {
+    const NodeId relu = Made(c, gl.src[0]);
+    if (!Is(c, relu, Op::kUnary) ||
+        c.node(relu).Params<ir::UnaryParams>().fn != ir::UnaryFn::kRelu) {
+      return std::nullopt;
+    }
+    const NodeId mu = Made(c, c.node(relu).src[0]);
+    if (!Is(c, mu, Op::kMul)) {
+      return std::nullopt;
+    }
+    const NodeId pu = Made(c, c.node(mu).src[0]);
+    if (!Is(c, pu, Op::kMatMulId)) {
+      return std::nullopt;
+    }
+    const TensorId ids = c.node(pu).src[2];
+    const auto gu = GatheredAt(c, c.node(mu).src[1], ids);
+    if (!gu) {
+      return std::nullopt;
+    }
+    Building b(c);
+    if (!b.Add({gu->rs, gu->rp, gu->gr, mu, relu, anchor})) {
+      return std::nullopt;
+    }
+    const std::array<TensorId, 1> outs = {gl.out[0]};
+    if (!b.Closed(outs)) {
+      return std::nullopt;
+    }
+    const ir::GluParams params{.kind = ir::GluKind::kRelu2};
+    const std::array<TensorId, 5> s = {c.node(pu).out[0], c.node(pu).out[0], ids, gu->scale,
+                                       gu->scale};
+    const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(gl.out[0])};
+    if (!Has(c, ir::Fused(FusedKind::kMoeGlu), Descs(c, s), o, ir::ToBytes(params))) {
+      return std::nullopt;
+    }
+    auto emit = [=](RewriteContext& r, int) {
+      const ir::Graph& g = r.original();
+      ContextOf(r, g.node(anchor));
+      std::array<TensorId, 5> src{};
+      for (std::size_t i = 0; i < s.size(); ++i) src.at(i) = r.Map(s.at(i));
+      r.Set(g.node(anchor).out[0], r.builder().Fused(FusedKind::kMoeGlu, src, params)[0]);
+    };
+    return b.Finish({{anchor, 0}}, std::move(emit));
+  }
+  if (!Is(c, anchor, Op::kGlu) || gl.nsrc != 2 || !gl.src[1].valid()) {
     return std::nullopt;
   }
   const NodeId mg = Made(c, gl.src[0]);
@@ -3579,12 +3622,12 @@ std::optional<Match> MoeCombineMatch(const MatchContext& c, NodeId anchor) {
     return std::nullopt;
   }
   const ir::Node& er = c.node(anchor);
-  const auto sum = SharedSumAt(c, anchor);
+  const auto gated_sum = SharedSumAt(c, anchor);
   // Prefer the existing gated recipe whenever its complete dataflow matches.
   // An ungated shared output plus an unscaled ordered expert reduction.
   // Keep the exact add order and closed intermediate; no ID sorting or weight
   // normalization is introduced by the replacement.
-  if (!er.source(3).valid() && !sum) {
+  if (!er.source(3).valid() && !gated_sum) {
     const auto add = OnlyOf(c, er.out[0], Op::kAdd);
     if (add && c.node(*add).src[0] == er.out[0]) {
       const auto shared = c.node(*add).src[1];
@@ -3620,11 +3663,12 @@ std::optional<Match> MoeCombineMatch(const MatchContext& c, NodeId anchor) {
     }
     gd = Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = c.node(rs).src[0]};
   }
+  const auto sum = gated_sum ? gated_sum : (gd ? SharedSumAt(c, anchor, true) : std::nullopt);
   if (!sum) {
     return std::nullopt;
   }
   Building b(c);
-  if (!b.Add({anchor, sum->sg, sum->ms, sum->add})) {
+  if (!b.Add({anchor, sum->add}) || (sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
     return std::nullopt;
   }
   if (gd && !b.Add({gd->rs, gd->rp, gd->gr})) {
@@ -3638,7 +3682,9 @@ std::optional<Match> MoeCombineMatch(const MatchContext& c, NodeId anchor) {
                                   sum->shared, sum->logit, gd ? gd->scale : TensorId{}};
   const std::size_t source_count = gd ? 6 : 5;
   std::array<const ir::TensorDesc*, 6> source_descs{};
-  for (std::size_t i = 0; i < source_count; ++i) source_descs[i] = &c.tensor(s[i]);
+  for (std::size_t i = 0; i < source_count; ++i) {
+    source_descs[i] = s[i].valid() ? &c.tensor(s[i]) : nullptr;
+  }
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!c.view().HasCandidate(ir::Fused(FusedKind::kMoeCombine),
                              std::span(source_descs).first(source_count), o, {})) {
@@ -3649,7 +3695,9 @@ std::optional<Match> MoeCombineMatch(const MatchContext& c, NodeId anchor) {
     const ir::Graph& g = r.original();
     ContextOf(r, g.node(add));
     std::array<TensorId, 6> src{};
-    for (std::size_t i = 0; i < source_count; ++i) src[i] = r.Map(s[i]);
+    for (std::size_t i = 0; i < source_count; ++i) {
+      src[i] = s[i].valid() ? r.Map(s[i]) : TensorId{};
+    }
     r.Set(g.node(add).out[0],
           r.builder().Fused(FusedKind::kMoeCombine, std::span(src).first(source_count))[0]);
   };
@@ -4624,7 +4672,9 @@ std::optional<Match> Bf16MoeDownMatch(const MatchContext& c, NodeId anchor) {
   }
   std::array<const ir::TensorDesc*, ir::kMaxSources> c_sd{};
   c_sd[0] = &down_bf16;
-  for (std::size_t i = 1; i < comb.nsrc; ++i) c_sd[i] = &c.tensor(comb.src[i]);
+  for (std::size_t i = 1; i < comb.nsrc; ++i) {
+    c_sd[i] = comb.src[i].valid() ? &c.tensor(comb.src[i]) : nullptr;
+  }
   const std::array<const ir::TensorDesc*, 1> c_o = {&c.tensor(comb.out[0])};
   if (!c.view().HasCandidate(comb.key, std::span(c_sd).first(comb.nsrc), c_o, comb.params)) {
     return std::nullopt;
@@ -4649,7 +4699,9 @@ std::optional<Match> Bf16MoeDownMatch(const MatchContext& c, NodeId anchor) {
     ContextOf(r, q);
     std::array<TensorId, ir::kMaxSources> src{};
     src[0] = r.local()[0];
-    for (std::size_t i = 1; i < q.nsrc; ++i) src[i] = r.Map(q.src[i]);
+    for (std::size_t i = 1; i < q.nsrc; ++i) {
+      src[i] = q.src[i].valid() ? r.Map(q.src[i]) : TensorId{};
+    }
     const std::array<ir::TensorDesc, 1> req = {g.tensor(q.out[0])};
     r.Set(q.out[0], bl.Emit(q.key, q.params, std::span(src).first(q.nsrc), req)[0]);
   };

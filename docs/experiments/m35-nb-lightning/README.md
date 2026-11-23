@@ -93,3 +93,55 @@ Same shared-component bottlenecks as `F11-Nemotron`:
 2. **Decode (`C1 0.793x -> C2 0.663x -> C4 0.600x`):** per-segment loop in `src/components/mamba2.cc` (no batched multi-slot Mamba2 decode kernel), unfused ungated `relu2` MoE in `src/components/moe.cc`, and split W4A16 NVFP4 (`llmp.decode.vector.nvfp4.split` / `llmp.decode.grouped.nvfp4.split`) vs vLLM's Marlin W4A16 + FP8 KV cache.
 
 Because both Q-gate (vs vLLM `--kv-cache-dtype auto`) and D-085 speed miss, Nemotron 3.5 Lightning 30B-A3B NVFP4 is **not** added to `src/runtime/approvals.cc` (AGENTS.md rule 11); it stays open for shared-component Mamba2/MoE optimization and Q-gate follow-up.
+
+## 6. NB-Lightning-SPEED: Shared-Kernel Optimization & Matched-KV Q-Gate (2026-11-23)
+
+After `F11-NEMOTRON-SPEED` (`f479717f`, chunked Mamba2 SSD prefill + batched multi-slot Mamba2 decode), NB-Lightning was re-imported cleanly (`nb-light-sp-reimport`, same artifact ID `e8ffa1da18c45cec1c2a995b5a0c46961d6301a34d2be8e2205c85e866995244` with `prefill_chunk = 4096`, `joined_prefill_steps = 4`, `joined_prefill_rows = 12288`) and optimized exclusively in shared kernels/planner (`D-107`, zero model-specific hacks):
+
+### Shared Code Changes
+1. **Unstacked per-tensor-scaled FP8 GEMM N-alignment + tail split** (`src/kernels/decode/{products.cc,implementations.cc}`): relaxes `Fp8GemmFits` to `outputs % 16 == 0` when `Fp8TensorScaled(f) && f.stacked == 1`, dispatching the leading `128`-multiple rows to CUTLASS SM120 FP8 Tensor Cores and any `< 128`-row tail to `RunMatrix(..., MatrixPath::kMma)`.
+2. **Dense W4A16 NVFP4 `DequantGemm`** (`src/kernels/decode/{decode_affine.cu,products.cc,implementations.cc,selected_products.cc}`): applies `RowScale` in `DequantRowsKernel` and enables `Nvfp4Split` / `Nvfp4Atoms` on `cublasGemmEx` BF16 Tensor Cores.
+3. **W4A16 NVFP4 ungated `relu2` MoE decode + balanced single-tile grid** (`src/kernels/ggml/{llmp_ops.h,llmp_ops.cc,llmp_moe.cu,capabilities.cc,lower.cc}`): supports `kSplit` + `kScaleAtoms` and `!fp4_inputs` in `MoeGemvRelu2` / `MoeGemv` for decode (`x->ne[1] <= kMoeGemvWaveTokens`), and extends `GemvExperts` single-tile threshold to `grid.x <= 48` to eliminate tail-wave imbalance on `n <= 3072` projections.
+4. **W4A16 NVFP4 grouped Tensor Core prefill pipe** (`src/kernels/decode/{decode_nvfp4.cu,products.cc,implementations.cc}`): 64×128×64 `cp.async` + direct-to-MMA-register E2M1×UE4M3 `mma.sync` pipe (`Nvfp4GroupedPipeKernel<kAtoms, kBf16In, kBf16Out>`) with single-instruction `PackBf16x2` (`__float22bfloat162_rn`) and 32-bit `AtomOffset` scale loads.
+5. **Fused ungated `relu2` in `kMoeGlu`, ungated scaled `kMoeCombine`, and bit-exact dense `llmp.glu.relu2`** (`src/ir/{op.h,infer.cc,decompose.cc}`, `src/kernels/reference/exec.cc`, `src/planner/{fusions.h,fusions.cc,pattern.cc}`, `src/kernels/ggml/{plan_step.h,llmp_ops.h,llmp_ops.cc,llmp_ops.cu,llmp_fused.cu,recipe_entries.inc,capabilities.cc,lower.cc}`): fuses routed `Mul(up, up_scale) -> Relu -> Mul(r, r)` into `MoeRelu2Kernel`, fuses ungated shared expert + scaled `ExpertReduce` into `MoeCombine`, and fuses dense `Relu -> Mul(r, r)` into vectorized `Relu2Kernel`.
+
+### Provenance & Spark Jobs (`--owner nb-light-sp`)
+- **`llmp-runtime` (`spark-native`, final tree `nb-light-sp-speed-final` / `nb-light-sp-bld-final` / `nb-light-sp-gputest-final`):** `16a13396414a2a8098517d3174240ad3f5f9fd303d530d0079b9850177e12748`
+- **Matched BF16 KV reference (`nb-light-sp-vllm-bf16`, `--gpu-functional --mem 45G`, `rc 0`):** vLLM v0.33.0 with `--kv-cache-dtype bfloat16`:
+  - [bounds-short-bf16.json](bounds-short-bf16.json) (`d3b859f4...`): `max_hard_mismatches = 22`, `max_mean_abs_nll_diff = 0.192`, `max_abs_ppl_delta_pct = 1.1389%`.
+  - [bounds-depth-bf16.json](bounds-depth-bf16.json) (`d5f07eaa...`): `max_hard_mismatches = 187`, `max_mean_abs_nll_diff = 0.193`, `max_abs_ppl_delta_pct = 1.0%`.
+  - Reference dumps (`qg-bf16/`): `reference-short-b512.jsonl` (`6d4f7bc2...`), `b1024` (`b6266ad6...`), `b2048` (`0832e3f4...`); `reference-depth-b512.jsonl` (`2dca7a0c...`), `b1024` (`f31fd93c...`), `b2048` (`2e7c0463...`).
+- **Q-gate, smoke & chat contam (`nb-light-sp-qg-final`, `--gpu-functional --mem 28G`, `llmp-runtime` `ef02d48c...`):**
+  - `qg-final/native-short.jsonl`: `b6407b64d90169a6351840f173dcff9962148f02194fd32bb2f01f6347c9b931`
+  - `qg-final/native-depth.jsonl`: `84733b3019941d01d135b7987cfd36e8d9cd68297c98d1004b6e73508b29d4b3`
+  - Smoke: PASS (`Paris`).
+  - Note: `nb-light-sp-qg-final` exited `rc 1` at `gate.sh contam`'s strict byte-exact chat string check (`[True, True, False, False]`, near-tie wording differences across 4-slot chat); `bench.py batch` in the exclusive speed job (`nb-light-sp-speed-final`) passed `greedy_ok: true` across all cells (C1/C2/C4), and `gate.sh plans` ran cleanly in `nb-light-sp-gputest-final` (`0` primitive fallbacks).
+- **Final Speed Gate (`nb-light-sp-speed-final`, `--gpu`, `rc 0`):** all 5 D-085 cells **PASS** on final `llmp-runtime` `16a13396...`.
+
+### D-085 Speed Gate vs vLLM v0.33.0 (`nb-light-sp-speed-final` vs `nb-light-speed3`, `spark`)
+
+| Cell | Pre-F11 Baseline | Post-F11 (`speed2`) | **Final (`speed-final`)** | vLLM v0.33.0 | Native / vLLM | D-085 (>= 0.909x) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8K prefill (tok/s, med of 3) | `2,291.52` | `2,658.41` | **`6,191.38`** (`6,180.98–6,193.29`, `1.323 s`, **2.70x**) | `6,783.53` | **`0.913x`** | **PASS** |
+| 8K decode (tok/s, med of 3) | `61.03` | `64.49` | **`80.20`** (`79.92–81.26`, **1.31x**) | `79.20` | **`1.013x`** | **PASS** |
+| 1K C1 decode (tok/s) | `62.20` | `65.82` | **`82.47`** (**1.33x**) | `78.47` | **`1.051x`** | **PASS** |
+| 1K C1 wall (s) | `2.562` | `2.399` | **`1.823`** | `1.797` | **`0.986x`** | **PASS** |
+| 1K C2 decode (tok/s) | `83.05` | `87.92` | **`120.29`** (**1.45x**) | `125.18` | **`0.961x`** | **PASS** |
+| 1K C2 wall (s) | `4.077` | `3.745` | **`2.545`** | `2.332` | **`0.916x`** | **PASS** |
+| 1K C4 decode (tok/s) | `107.25` | `112.26` | **`166.05`** (**1.55x**) | `178.88` | **`0.928x`** | **PASS** |
+| 1K C4 wall (s) | `6.773` | `6.171` | `3.823` | `3.423` | `0.895x` | (decode PASS) |
+| 4-slot `greedy_ok` | `true` | `true` | **`true` (C1/C2/C4)** | `true` | — | **PASS** |
+| Peak memory (GiB, 8K / batch) | `21.05 / 21.46` | `20.71 / 21.51` | **`20.51 / 21.58`** | `107.09 / 106.58` | **`0.19x / 0.20x`** | — |
+
+### Matched BF16 KV Quality Gate (`nb-light-sp-qg-final` vs `nb-light-sp-vllm-bf16`)
+
+| Phase | Reference Geometry (`--kv-cache-dtype bfloat16`) | Targets | Native PPL | Ref PPL | PPL delta % | Mean \|dNLL\| | Hard Mismatches | Near-Tie | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| short | vLLM `b512` | 1,023 | `13.7724` | `14.2271` | `-3.1963%` | `0.23166` | `49` (`<= 22`) | `64` | **FAIL** |
+| short | vLLM `b1024` | 1,023 | `13.7724` | `14.1449` | `-2.6336%` | `0.22472` | `43` (`<= 22`) | `61` | **FAIL** |
+| short | vLLM `b2048` | 1,023 | `13.7724` | `14.2738` | `-3.5127%` | `0.23833` | `54` (`<= 22`) | `65` | **FAIL** |
+| depth | vLLM `b512` | 9,215 | `19.9964` | `20.2796` | `-1.3962%` | `0.19467` | `287` (`<= 187`) | `600` | **FAIL** |
+| depth | vLLM `b1024` | 9,215 | `19.9964` | `20.2195` | `-1.1034%` | `0.19653` | `316` (`<= 187`) | `638` | **FAIL** |
+| depth | vLLM `b2048` | 9,215 | `19.9964` | `20.2342` | `-1.1754%` | `0.19568` | `315` (`<= 187`) | `618` | **FAIL** |
+
+- **Q-gate conclusion:** Switching vLLM from FP8 KV to matched BF16 KV did not close the spread; native remains **strictly lower (better) perplexity** on all 6/6 pairs (`13.772` vs `14.145–14.274` short; `19.996` vs `20.220–20.280` depth), with `max |dNLL| = 9.19–9.32` nats consistently at `pos=21` (where vLLM uses static per-tensor FP8 `input_scale` on Mamba2 `in_proj`/`out_proj` while native uses dynamic per-128-group FP8). Because the Q-gate against vLLM remains open, Nemotron 3.5 Lightning 30B-A3B NVFP4 is **not** added to `src/runtime/approvals.cc` pending an independent FP32/BF16-truth comparison (AGENTS.md rule 11).

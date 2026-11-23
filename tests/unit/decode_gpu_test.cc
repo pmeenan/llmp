@@ -1659,6 +1659,10 @@ double GluOf(ir::GluKind kind, double g, double u, double limit) {
       return silu(limit * std::tanh(g / limit)) * (limit * std::tanh(u / limit));
     case ir::GluKind::kSigmoidMul:
       return (1.0 / (1.0 + std::exp(-g))) * u;
+    case ir::GluKind::kRelu2: {
+      const double r = std::max(u, 0.0);
+      return r * r;
+    }
     case ir::GluKind::kSwiGlu:
       break;
   }

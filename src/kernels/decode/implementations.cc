@@ -241,11 +241,14 @@ bool AcceptsDequantGemm(const execution::CapabilityQuery& q) {
   const auto* y = Operand(q, execution::kOutputOperand);
   const bool bf16_y = y != nullptr && y->encoding == Encoding::kBF16;
   if (w != nullptr) {
-    const bool split_nvfp4 = w->encoding == Encoding::kNvfp4 && w->layout == Layout::kSplit;
-    if (w->params.tensor_scale && !split_nvfp4) return false;
+    const bool nvfp4_split_or_atoms =
+        w->encoding == Encoding::kNvfp4 &&
+        (w->layout == Layout::kSplit || w->layout == Layout::kScaleAtoms);
+    if (w->params.tensor_scale && !nvfp4_split_or_atoms) return false;
     if (w->layout == Layout::kGgmlNvfp4Blocks && (!kGgmlNvfp4DequantGemm || q.arch != 121))
       return false;
-    if (split_nvfp4 && (w->params.f16_activations || Nvfp4DeclaredGemmTakes(q, *w))) return false;
+    if (nvfp4_split_or_atoms && (w->params.f16_activations || Nvfp4DeclaredGemmTakes(q, *w)))
+      return false;
   }
   if (bf16_y && (!w || !AffineGroupedPipeArch(*w, q.arch))) return false;
   if ((x != nullptr && x->encoding == Encoding::kBF16) || bf16_y) {
@@ -442,6 +445,10 @@ bool AcceptsFp8Plain(const execution::CapabilityQuery& q) {
     return false;
   const auto* w = Operand(q, 0);
   if (w == nullptr || w->ne[0] == 0) return true;  // shape-only query
+  const auto* y = Operand(q, execution::kOutputOperand);
+  if (w->ne[1] % fp8::kGroup != 0 &&
+      (w->ne[1] < fp8::kGroup || (y != nullptr && y->encoding == Encoding::kBF16)))
+    return false;
   format::TensorFormat f{.encoding = w->encoding, .params = w->params, .layout = w->layout};
   f.shape = ir::ShapeOf({w->ne[0], w->ne[1]});
   f.stacked = w->stacked;
@@ -731,11 +738,18 @@ bool AffineGroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch
          (w.params.group == 32 || (w.params.group >= 64 && (w.params.group % 64) == 0)) &&
          (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
 }
+bool Nvfp4GroupedPipeArch(const execution::OperandFormat& w, std::uint32_t arch) {
+  return arch == 121 && w.encoding == Encoding::kNvfp4 &&
+         (w.layout == Layout::kSplit || w.layout == Layout::kScaleAtoms) &&
+         (w.ne[0] == 0 || (w.ne[0] % 64) == 0);
+}
 ir::ProductArithmetic AffineGroupedArithmetic(const execution::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* ids = Operand(
       q, q.op == ir::Fused(ir::FusedKind::kMatMulIdGlu) ? std::uint8_t{3} : std::uint8_t{2});
-  if (!w || !AffineGroupedPipeArch(*w, q.arch)) return ir::ProductArithmetic::kImplementation;
+  if (!w || (!AffineGroupedPipeArch(*w, q.arch) && !Nvfp4GroupedPipeArch(*w, q.arch))) {
+    return ir::ProductArithmetic::kImplementation;
+  }
   const std::uint64_t tokens = (ids && ids->ne[1] != 0) ? ids->ne[1] : q.rows;
   if (tokens < kGroupedGluMinRows) return ir::ProductArithmetic::kImplementation;
   return ir::ProductArithmetic::kBf16F32;
@@ -754,7 +768,10 @@ bool AcceptsGrouped(const execution::CapabilityQuery& q) {
   if (!w || !x || !ids) return true;
   const bool bf16_x = x->encoding == Encoding::kBF16;
   const bool bf16_out = out && out->encoding == Encoding::kBF16;
-  if ((bf16_x || bf16_out) && !AffineGroupedPipeArch(*w, q.arch)) return false;
+  if ((bf16_x || bf16_out) && !AffineGroupedPipeArch(*w, q.arch) &&
+      !Nvfp4GroupedPipeArch(*w, q.arch)) {
+    return false;
+  }
   if (!w->ne[0] || !x->ne[0] || !ids->ne[0]) return true;
   if (w->memory && w->memory->is_view) return false;
   if ((bf16_x || bf16_out) && ids->ne[1] < kGroupedGluMinRows) return false;
@@ -1110,8 +1127,10 @@ Declared Declare(const Bound& b) {
     case Template::kGrouped:
       d.rules = {
           WeightRule(0, b.gate),
-          DenseRule(1, b.gate == DecoderId::kAffineSplit ? std::span<const Encoding>(kF32OrBf16)
-                                                         : std::span<const Encoding>(kF32)),
+          DenseRule(1, (b.gate == DecoderId::kAffineSplit || b.gate == DecoderId::kNvfp4Split ||
+                        b.gate == DecoderId::kNvfp4Atoms)
+                           ? std::span<const Encoding>(kF32OrBf16)
+                           : std::span<const Encoding>(kF32)),
           DenseRule(2, kI32)};
       d.rule_count = 3;
       break;
@@ -1145,8 +1164,8 @@ const std::vector<Declared>& Table() {
         // other decoders keep their own prefill products until screened.
         if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
             id != DecoderId::kAffinePermuted && id != DecoderId::kNvfp4GgmlBlocks &&
-            id != DecoderId::kNvfp4Split && id != DecoderId::kQ1_0Blocks &&
-            id != DecoderId::kPq2_0Blocks)
+            id != DecoderId::kNvfp4Split && id != DecoderId::kNvfp4Atoms &&
+            id != DecoderId::kQ1_0Blocks && id != DecoderId::kPq2_0Blocks)
           continue;
         if ((static_cast<Template>(j) == Template::kFp8Gemm ||
              static_cast<Template>(j) == Template::kFp8GluGemm ||
@@ -1290,7 +1309,7 @@ Implementation Declaration(const Declared& d) {
       c.shape.min_rows = kFp8GemmMinRows;
       c.shape.max_rows = kMaxMatrixRows;
       c.shape.k_multiple = fp8::kGroup;
-      c.shape.n_multiple = fp8::kGroup;
+      c.shape.n_multiple = 16;
       c.device.min_arch = 121;
       c.device.max_arch = 121;
       c.device.needs = execution::kFp8Mma;
@@ -1336,7 +1355,7 @@ Implementation Declaration(const Declared& d) {
       } else {
         c.op = operation = ir::Fused(ir::FusedKind::kPreparedFp8Product);
         c.accepts = &AcceptsPreparedFp8;
-        c.shape.n_multiple = fp8::kGroup;
+        c.shape.n_multiple = 16;
         c.expansion = execution::Expansion::kTransientWorkspace;
       }
       c.splits = d.splits;
@@ -1430,7 +1449,10 @@ Implementation Declaration(const Declared& d) {
     case Template::kGrouped:
       c.op = ir::Primitive(ir::Op::kMatMulId);
       c.accepts = &AcceptsGrouped;
-      if (d.bound.gate == DecoderId::kAffineSplit) c.product_arithmetic = &AffineGroupedArithmetic;
+      if (d.bound.gate == DecoderId::kAffineSplit || d.bound.gate == DecoderId::kNvfp4Split ||
+          d.bound.gate == DecoderId::kNvfp4Atoms) {
+        c.product_arithmetic = &AffineGroupedArithmetic;
+      }
       if (DecoderHasMma(d.bound.gate)) {
         c.device.min_arch = 80;
         c.device.needs = execution::kBf16Mma;

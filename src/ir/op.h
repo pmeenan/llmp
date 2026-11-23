@@ -590,6 +590,7 @@ enum class GluKind : std::uint8_t {
   kSwiGluOai,
   kSwiGluSoftcap,
   kSigmoidMul,
+  kRelu2,
 };
 // kSwiGluOai's sigmoid gain (OpenAI's gpt-oss, ggml_swiglu_oai's alpha).
 inline constexpr float kSwiGluOaiAlpha = 1.702f;

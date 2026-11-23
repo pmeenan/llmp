@@ -313,6 +313,7 @@ std::optional<VecQGlu> VecQGluKind(ir::GluKind kind) {
     case ir::GluKind::kGeGluErf:
     case ir::GluKind::kSwiGluSoftcap:
     case ir::GluKind::kSigmoidMul:
+    case ir::GluKind::kRelu2:
       return std::nullopt;
   }
   return std::nullopt;
@@ -1603,8 +1604,14 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
         return Refused("unsupported row-interleaved decoder part");
       }
     }
-  } else if (d.format.encoding == Encoding::kNvfp4 &&
-             d.format.layout == format::Layout::kScaleAtoms && w.ref.expert_array) {
+  } else if (d.format.encoding == Encoding::kNvfp4 && w.ref.expert_array &&
+             (d.format.layout == format::Layout::kScaleAtoms ||
+              (d.format.layout == format::Layout::kSplit &&
+               std::ranges::any_of(p_.nodes(), [&](const ir::Node& n) {
+                 return n.key == ir::Fused(FusedKind::kMoeExperts) &&
+                        n.Params<ir::MoeExpertsParams>().ungated_relu2 &&
+                        (n.src[0] == out || n.src[1] == out);
+               })))) {
     const std::uint64_t stride = options_.expert_stride ? options_.expert_stride(w.ref) : 0;
     if (stride == 0) return Refused("a CUTLASS expert slab without its stride");
     const bool ungated_moe = std::ranges::any_of(p_.nodes(), [&](const ir::Node& n) {
@@ -1613,13 +1620,15 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
              (n.src[0] == out || n.src[1] == out);
     });
     if (ungated_moe) {
-      // Ungated NVFP4 experts: bind each weight's codes and scale-atoms parts
+      // Ungated NVFP4 experts: bind each weight's codes and scale parts
       // separately at the layer's expert stride (independent of slab order).
       const std::int64_t codes_bytes = rows * (k / 2);
-      const std::int64_t scales_bytes =
-          static_cast<std::int64_t>((static_cast<std::uint64_t>(rows) + moe::kScaleRows - 1) /
-                                    moe::kScaleRows * moe::kScaleRows) *
-          (k / 16);
+      const std::int64_t scale_rows =
+          d.format.layout == format::Layout::kSplit
+              ? rows
+              : static_cast<std::int64_t>((static_cast<std::uint64_t>(rows) + moe::kScaleRows - 1) /
+                                          moe::kScaleRows * moe::kScaleRows);
+      const std::int64_t scales_bytes = scale_rows * (k / 16);
       if (stride < static_cast<std::uint64_t>(codes_bytes) ||
           stride < static_cast<std::uint64_t>(scales_bytes)) {
         return Refused("expert stride smaller than codes or scale atoms");
@@ -2107,6 +2116,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           return ggml_glu_split(c_, s[0], s[1], GGML_GLU_OP_GEGLU_ERF);
         case ir::GluKind::kSigmoidMul:
           return Refused("sigmoid_mul is only valid on fused glu_mul_mat");
+        case ir::GluKind::kRelu2:
+          return Relu2(c_, s[1]);
       }
       return Refused("an unknown GLU");
     }
@@ -6427,7 +6438,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       return {};
     }
     case FusedKind::kMoeGlu: {
-      ggml_tensor* t = MoeGlu(c_, src(0), src(1), src(2), src(3), src(4));
+      const bool relu2 = n.Params<ir::GluParams>().kind == ir::GluKind::kRelu2;
+      ggml_tensor* t = MoeGlu(c_, src(0), src(1), src(2), src(3), src(4), relu2);
       Node(t, id);
       set(0, t);
       return {};
@@ -6773,12 +6785,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           return Refused("ungated NVFP4 experts require separate codes and scale-atoms parts");
         }
         if (nt <= kMoeGemvWaveTokens) {
+          const bool up_split = desc(0).format.layout == format::Layout::kSplit;
+          const bool down_split = desc(1).format.layout == format::Layout::kSplit;
           ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
           Node(x, id);
-          ggml_tensor* act =
-              MoeGemvRelu2(c_, up_codes, up_scales, x, src(3), f, src(8), slot_weights);
-          ggml_tensor* down =
-              MoeGemv(c_, down_codes, act, src(3), width, 0, width, 0, 0, down_scales);
+          ggml_tensor* act = MoeGemvRelu2(c_, up_codes, up_scales, x, src(3), f, src(8),
+                                          slot_weights, up_split);
+          ggml_tensor* down = MoeGemv(c_, down_codes, act, src(3), width, 0, width, 0, 0,
+                                      down_scales, down_split);
           t = MoeCombine(c_, down, src(3), src(9), sum_weights, shared, shared_gate);
           inner = {act, down};
         } else {

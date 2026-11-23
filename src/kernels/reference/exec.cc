@@ -278,6 +278,10 @@ double Glu(const ir::GluParams& p, double g, double u) {
     }
     case ir::GluKind::kSigmoidMul:
       return (1.0 / (1.0 + std::exp(-g))) * u;
+    case ir::GluKind::kRelu2: {
+      const double r = u > 0.0 ? u : 0.0;
+      return r * r;
+    }
   }
   return 0.0;
 }

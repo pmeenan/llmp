@@ -254,6 +254,9 @@ class Fp4GemmTest : public ::testing::Test {
       case ir::GluKind::kSigmoidMul:
         ADD_FAILURE() << "sigmoid_mul is not tested on FP4";
         return nullptr;
+      case ir::GluKind::kRelu2:
+        ADD_FAILURE() << "relu2 is not tested on FP4";
+        return nullptr;
     }
     auto* out = reinterpret_cast<float*>(Allocate(static_cast<std::size_t>(k * rows) * 4));
     Bound(node, out);

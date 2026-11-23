@@ -1179,9 +1179,12 @@ Out InferGlu(const Ctx& c) {
   LLMP_TRY(Zero(c, 2, 2));
   const bool clamped = p.kind == GluKind::kSwiGluClamp || p.kind == GluKind::kSwiGluOai;
   const bool softcap = p.kind == GluKind::kSwiGluSoftcap;
-  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(GluKind::kSwiGluSoftcap) ||
-      !Finite(p.limit) || !Finite(p.up_limit) || (clamped || softcap) != (p.limit > 0.0f) ||
-      softcap != (p.up_limit > 0.0f) || (!softcap && p.up_limit != 0.0f)) {
+  const bool known_kind =
+      static_cast<std::uint8_t>(p.kind) <= static_cast<std::uint8_t>(GluKind::kSwiGluSoftcap) ||
+      p.kind == GluKind::kRelu2;
+  if (!known_kind || !Finite(p.limit) || !Finite(p.up_limit) ||
+      (clamped || softcap) != (p.limit > 0.0f) || softcap != (p.up_limit > 0.0f) ||
+      (!softcap && p.up_limit != 0.0f)) {
     return Fail(GraphError::kParams, c,
                 "a known kind; positive limit(s) for clamped/softcapped kinds only");
   }
