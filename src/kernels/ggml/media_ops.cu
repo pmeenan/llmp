@@ -183,6 +183,16 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
   const std::int64_t w_nb0 = w.nb[0];
   const std::int64_t w_nb1 = w.nb[1];
   const std::int64_t w_nb2 = w.nb[2];
+  // Fast float4 weight load path when weights are contiguous F32 [K, IC/g, OC]
+  // with 16-byte aligned rows (1 float4 LDG per thread instead of 4 scalar LDGs).
+  const bool a_vec4 = !kTransposed && w_f32 && w_nb0 == 1 && w_nb1 == s.k && (w_nb2 % 4) == 0 &&
+                      (reinterpret_cast<std::uintptr_t>(w_f32_ptr) % 16U) == 0U;
+  const int a_vec_o = tid / 2;        // 0..kTileM-1
+  const int a_vec_r = (tid & 1) * 4;  // 0 or 4
+  const int a_vec_og = o0 + a_vec_o;
+  const bool a_vec_valid = a_vec_og < s.ocg;
+  const float* __restrict__ a_vec_row =
+      a_vec4 && a_vec_valid ? (w_f32_ptr + (((g * s.ocg) + a_vec_og) * w_nb2)) : nullptr;
   const bool b_in_bounds =
       !kTransposed && col_valid && ((col * s.stride) - s.padding >= 0) &&
       ((col * s.stride) + ((s.k - 1) * s.dilation) - s.padding < s.t_in);
@@ -193,54 +203,73 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
   int b_cur_k = b_k0 % step_mod;
   float a_next[4], b_next[kB_Rows];
   const auto load = [&](int r0) {
-    const int ar = r0 + a_r;
-    const int ac = a_cur_c;
-    const int ak = kTransposed ? (ar < reduction ? taps.tap[tap0 + a_cur_k] : 0) : a_cur_k;
-    if (ar < reduction) {
-      if constexpr (kTransposed) {
-        const std::int64_t base_off = (ak * w_nb0) + (((g * s.icg) + ac) * w_nb2);
+    if (a_vec4 && (r0 + kGemmK <= reduction)) {
+      if (a_vec_valid) {
+        const float4 v = *reinterpret_cast<const float4*>(a_vec_row + r0 + a_vec_r);
+        a_next[0] = v.x;
+        a_next[1] = v.y;
+        a_next[2] = v.z;
+        a_next[3] = v.w;
+      } else {
+        a_next[0] = a_next[1] = a_next[2] = a_next[3] = 0.0f;
+      }
+      a_cur_c += step_c;
+      a_cur_k += step_k;
+      if (a_cur_k >= step_mod) {
+        a_cur_k -= step_mod;
+        ++a_cur_c;
+      }
+    } else {
+      const int ar = r0 + a_r;
+      const int ac = a_cur_c;
+      const int ak = kTransposed ? (ar < reduction ? taps.tap[tap0 + a_cur_k] : 0) : a_cur_k;
+      if (ar < reduction) {
+        if constexpr (kTransposed) {
+          const std::int64_t base_off = (ak * w_nb0) + (((g * s.icg) + ac) * w_nb2);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const int o = o0 + a_o + (kAO_Stride * i);
-          if (o < s.ocg) {
-            const std::int64_t off = base_off + (o * w_nb1);
-            a_next[i] = w_f32 ? w_f32_ptr[off] : Read(w, off);
-          } else {
-            a_next[i] = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            const int o = o0 + a_o + (kAO_Stride * i);
+            if (o < s.ocg) {
+              const std::int64_t off = base_off + (o * w_nb1);
+              a_next[i] = w_f32 ? w_f32_ptr[off] : Read(w, off);
+            } else {
+              a_next[i] = 0.0f;
+            }
+          }
+        } else {
+          const std::int64_t base_off = (ak * w_nb0) + (ac * w_nb1) + ((g * s.ocg) * w_nb2);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int o = o0 + a_o + (kAO_Stride * i);
+            if (o < s.ocg) {
+              const std::int64_t off = base_off + (o * w_nb2);
+              a_next[i] = w_f32 ? w_f32_ptr[off] : Read(w, off);
+            } else {
+              a_next[i] = 0.0f;
+            }
           }
         }
       } else {
-        const std::int64_t base_off = (ak * w_nb0) + (ac * w_nb1) + ((g * s.ocg) * w_nb2);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const int o = o0 + a_o + (kAO_Stride * i);
-          if (o < s.ocg) {
-            const std::int64_t off = base_off + (o * w_nb2);
-            a_next[i] = w_f32 ? w_f32_ptr[off] : Read(w, off);
-          } else {
-            a_next[i] = 0.0f;
-          }
-        }
+        for (int i = 0; i < 4; ++i) a_next[i] = 0.0f;
       }
-    } else {
-#pragma unroll
-      for (int i = 0; i < 4; ++i) a_next[i] = 0.0f;
-    }
-    a_cur_c += step_c;
-    a_cur_k += step_k;
-    if (a_cur_k >= step_mod) {
-      a_cur_k -= step_mod;
-      ++a_cur_c;
+      a_cur_c += step_c;
+      a_cur_k += step_k;
+      if (a_cur_k >= step_mod) {
+        a_cur_k -= step_mod;
+        ++a_cur_c;
+      }
     }
     int bc = b_cur_c;
     int bk = b_cur_k;
     if (!kTransposed && b_in_bounds && (r0 + kGemmK <= reduction)) {
+      const float* b_row = xg + (static_cast<std::int64_t>(bc) * s.t_in) + b_base_t;
 #pragma unroll
       for (int i = 0; i < kB_Rows; ++i) {
-        b_next[i] = xg[(static_cast<std::int64_t>(bc) * s.t_in) + b_base_t + (bk * s.dilation)];
+        b_next[i] = b_row[bk * s.dilation];
         if (++bk == step_mod) {
           bk = 0;
-          ++bc;
+          b_row += s.t_in;
         }
       }
     } else {
@@ -271,9 +300,14 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
       ++b_cur_c;
     }
   };
-  const auto store = [&](int buffer) {
+  const auto store = [&](int buffer, int r0) {
+    if (a_vec4 && (r0 + kGemmK <= reduction)) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) as[buffer][a_r][a_o + (kAO_Stride * i)] = a_next[i];
+      for (int i = 0; i < 4; ++i) as[buffer][a_vec_r + i][a_vec_o] = a_next[i];
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) as[buffer][a_r][a_o + (kAO_Stride * i)] = a_next[i];
+    }
 #pragma unroll
     for (int i = 0; i < kB_Rows; ++i) bs[buffer][b_k0 + i][b_c] = b_next[i];
   };
@@ -281,7 +315,7 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
   float acc[8][8] = {};
   if (reduction > 0) {
     load(0);
-    store(0);
+    store(0, 0);
     __syncthreads();
   }
   int buffer = 0;
@@ -303,7 +337,7 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
       }
     }
     if (more) {
-      store(buffer ^ 1);
+      store(buffer ^ 1, r0 + kGemmK);
       __syncthreads();
       buffer ^= 1;
     }
@@ -315,13 +349,35 @@ __global__ void __launch_bounds__((kTileM == 128 ? 256 : 128), 2)
     const int o = (g * s.ocg) + og;
     const float b = has_bias ? Read(bias, o * bias.nb[0]) : 0.0f;
     float* row = out + ((static_cast<std::int64_t>(n) * s.oc) + o) * s.t_out;
+    if constexpr (!kTransposed) {
+      const int c0 = col0 + (tx * 4);
+      const int c1 = c0 + 64;
+      if (c0 + 3 < cols && (reinterpret_cast<std::uintptr_t>(row + c0) % 16U) == 0U) {
+        *reinterpret_cast<float4*>(row + c0) =
+            make_float4(acc[i][0] + b, acc[i][1] + b, acc[i][2] + b, acc[i][3] + b);
+      } else {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int col = col0 + (tx * 4) + ((j / 4) * 64) + (j % 4);
-      if (col >= cols) continue;
-      int t = col;
-      if constexpr (kTransposed) t = ((q_low + col) * s.stride) + phase - s.padding;
-      if (t >= 0 && t < s.t_out) row[t] = acc[i][j] + b;
+        for (int j = 0; j < 4; ++j) {
+          if (c0 + j < cols) row[c0 + j] = acc[i][j] + b;
+        }
+      }
+      if (c1 + 3 < cols && (reinterpret_cast<std::uintptr_t>(row + c1) % 16U) == 0U) {
+        *reinterpret_cast<float4*>(row + c1) =
+            make_float4(acc[i][4] + b, acc[i][5] + b, acc[i][6] + b, acc[i][7] + b);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (c1 + j < cols) row[c1 + j] = acc[i][4 + j] + b;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col = col0 + (tx * 4) + ((j / 4) * 64) + (j % 4);
+        if (col >= cols) continue;
+        const int t = ((q_low + col) * s.stride) + phase - s.padding;
+        if (t >= 0 && t < s.t_out) row[t] = acc[i][j] + b;
+      }
     }
   }
 }
@@ -535,7 +591,7 @@ std::expected<void, KernelFailure> RunConv1dGemm(LaunchContext& launch, ggml_ten
     const int gx = (s.t_out + kGemmN - 1) / kGemmN;
     const int gy128 = (s.ocg + 127) / 128;
     const std::int64_t tiles128 = static_cast<std::int64_t>(gx) * gy128 * s.n * groups;
-    if (s.ocg > 64 && tiles128 >= 48) {
+    if (s.ocg > 64 && tiles128 >= 32) {
       const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy128),
                       static_cast<unsigned>(s.n * groups));
       ConvGemmKernel<false, 128><<<grid, 256U, 0, context.stream()>>>(

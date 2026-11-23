@@ -1867,20 +1867,32 @@ std::vector<std::expected<std::vector<float>, api::Error>> EngineSpeech::Synthes
         break;
       }
 
-      // Host forward STFT + packed iSTFT constants -> Segment 3 (generator).
+      // Host forward STFT + cached packed iSTFT constants -> Segment 3 (generator).
       const auto har = chat::KokoroForwardStft(har_source);
-      auto istft_c = ir::MakeIstftConstants(chat::kKokoroStftNfft, chat::kKokoroStftHop, hann,
-                                            stft_frames);
-      if (!istft_c) {
-        item_error = make_err(500, "kokoro istft constants: " + istft_c.error(), "server_error");
-        break;
-      }
       std::vector<float> istft_packed;
-      istft_packed.reserve(istft_c->basis.size() + istft_c->overlap.size() +
-                           istft_c->envelope.size());
-      istft_packed.insert(istft_packed.end(), istft_c->basis.begin(), istft_c->basis.end());
-      istft_packed.insert(istft_packed.end(), istft_c->overlap.begin(), istft_c->overlap.end());
-      istft_packed.insert(istft_packed.end(), istft_c->envelope.begin(), istft_c->envelope.end());
+      {
+        static std::mutex cache_mu;
+        static std::map<std::uint32_t, std::vector<float>> cache;
+        std::scoped_lock lock(cache_mu);
+        if (const auto it = cache.find(stft_frames); it != cache.end()) {
+          istft_packed = it->second;
+        } else {
+          auto istft_c = ir::MakeIstftConstants(chat::kKokoroStftNfft, chat::kKokoroStftHop, hann,
+                                                stft_frames);
+          if (!istft_c) {
+            item_error = make_err(500, "kokoro istft constants: " + istft_c.error(), "server_error");
+            break;
+          }
+          istft_packed.reserve(istft_c->basis.size() + istft_c->overlap.size() +
+                               istft_c->envelope.size());
+          istft_packed.insert(istft_packed.end(), istft_c->basis.begin(), istft_c->basis.end());
+          istft_packed.insert(istft_packed.end(), istft_c->overlap.begin(), istft_c->overlap.end());
+          istft_packed.insert(istft_packed.end(), istft_c->envelope.begin(),
+                              istft_c->envelope.end());
+          if (cache.size() >= 16) cache.erase(cache.begin());
+          cache.emplace(stft_frames, istft_packed);
+        }
+      }
 
       {
         const std::array<components::SpatialInput, 3> port_specs{

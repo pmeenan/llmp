@@ -101,7 +101,12 @@
   "795c93a173174e23196867538ccf8c89a721ed1b3d7695e56bccb92c3693f0f3": "795c93a173174e23196867538ccf8c89a721ed1b3d7695e56bccb92c3693f0f3",
   "2545719c4382aa8b51cece74b96a647cb67d6f26822f9e32f4420554d16c599d": "2545719c4382aa8b51cece74b96a647cb67d6f26822f9e32f4420554d16c599d",
   "ba02eb1ad302141a18ef56830e82aec3e43497ca87dd02fe03613cf760ee0cd8": "ba02eb1ad302141a18ef56830e82aec3e43497ca87dd02fe03613cf760ee0cd8",
-  "b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41": "b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41"
+  "b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41": "b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41",
+  "fb4c2405a16a884b737efd54086d89e4c5da519929e6c469c24e134911e59cc5": "fb4c2405a16a884b737efd54086d89e4c5da519929e6c469c24e134911e59cc5",
+  "7cee4c701a28e6fe0e5eec982318f44d03d22f4c104b8736f3ad4ac484e3b375": "7cee4c701a28e6fe0e5eec982318f44d03d22f4c104b8736f3ad4ac484e3b375",
+  "52964dd5da244f9158f90b3b1ed62715d65b4697af9c3004263e2ce577e63cdb": "52964dd5da244f9158f90b3b1ed62715d65b4697af9c3004263e2ce577e63cdb",
+  "350fe160242a462ee7bcd6d374fa1a5bfc75621235613d7774047d31ed8f30bd": "350fe160242a462ee7bcd6d374fa1a5bfc75621235613d7774047d31ed8f30bd",
+  "6c5fa80903e98d01826a37a0dfb50d4c71891ebc7d26003bf8bd02659d36090e": "6c5fa80903e98d01826a37a0dfb50d4c71891ebc7d26003bf8bd02659d36090e"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
  "compositions": {
@@ -237,7 +242,12 @@
   "795c93a173174e23196867538ccf8c89a721ed1b3d7695e56bccb92c3693f0f3": "whisper-large-v3-turbo",
   "2545719c4382aa8b51cece74b96a647cb67d6f26822f9e32f4420554d16c599d": "whisper-large-v3-turbo-cross-kv",
   "ba02eb1ad302141a18ef56830e82aec3e43497ca87dd02fe03613cf760ee0cd8": "whisper-large-v3-turbo-decoder",
-  "b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41": "whisper-large-v3-turbo-encoder"
+  "b87f61a33e23cac21d7fdfeb84475446731df7de33b554502918de17ba161f41": "whisper-large-v3-turbo-encoder",
+  "fb4c2405a16a884b737efd54086d89e4c5da519929e6c469c24e134911e59cc5": "kokoro-82m",
+  "7cee4c701a28e6fe0e5eec982318f44d03d22f4c104b8736f3ad4ac484e3b375": "kokoro-82m-acoustic",
+  "52964dd5da244f9158f90b3b1ed62715d65b4697af9c3004263e2ce577e63cdb": "kokoro-82m-generator",
+  "350fe160242a462ee7bcd6d374fa1a5bfc75621235613d7774047d31ed8f30bd": "kokoro-82m-predictor",
+  "6c5fa80903e98d01826a37a0dfb50d4c71891ebc7d26003bf8bd02659d36090e": "kokoro-82m-source"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }

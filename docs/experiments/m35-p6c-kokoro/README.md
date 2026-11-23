@@ -91,4 +91,32 @@ Shared-path, exact-FP32 optimizations landed across `StagedExecution`, `EnginePi
 | Steady-state median wall (5 runs, 3.250 s audio) | **0.04000 s** (40.00 ms) | **0.04636 s** (46.36 ms; min 45.55 ms) | **1.159×** (**0.863×** throughput) |
 | Steady-state median RTF | **0.01231** | **0.01426** | **1.159×** |
 
-**Status:** Warmed steady-state latency dropped **6.21×** (`287.8 ms → 46.36 ms`, closing 97.4% of the original 247 ms gap), leaving **2.36 ms** (`1.159×` vs `1.10×` / `44.00 ms`). Per D-128, `kokoro-82m` remains **held out of `src/runtime/approvals.cc`** until the remaining 2.36 ms gap is closed by: (a) folding static `ApplyWeightNorm(v, g)` weights at import time (~1.84 ms at 100% GB10 DRAM bandwidth, requires re-importing the published artifact), and/or (b) qualifying TF32 Conv1d under D-135 (matching PyTorch/cuDNN's default `allow_tf32 = True` on GB10, where exact-FP32 SIMT `ConvGemmKernel` currently spends ~17 ms on ~155 GFLOPs at ~9–11 TFLOP/s vs CUTLASS SIMT's 8.15 TFLOP/s).
+**Status:** Warmed steady-state latency dropped **6.21×** (`287.8 ms → 46.36 ms`, closing 97.4% of the original 247 ms gap), leaving **2.36 ms** (`1.159×` vs `1.10×` / `44.00 ms`).
+
+## Exact-FP32 Closing Pass & Approval (`P6c-TF32`, 2026-11-23 — PASS, `0.978×` Upstream, Approved as `kokoro-82m`)
+
+Closed the remaining 2.36 ms gap entirely in **exact FP32** (zero TF32 / D-126 relaxation, zero artifact re-import) via shared-path wins:
+
+1. **Enabled `layout_sinking` for typed pipelines** (`src/runtime/component_build_pipeline.cc`): sets `source->sink_layouts = !planner::Disabled(out.policy, "layout_sinking")`, cutting Kokoro D2D `Cont` memcpys 20× (`42.81 ms → 2.10 ms` across 12 requests) and `Transpose2dKernel` calls `2,688 → 924` (`p6c-tf32-prof4` vs `p6c-tf32-prof5`).
+2. **Exact-FP32 `ConvGemmKernel` vectorization** (`src/kernels/ggml/media_ops.cu`): `float4` weight loads (`LDG.E.128`) for contiguous aligned F32 weights, pointer-increment `B` loads, `float4` epilogue stores, and `tiles128 >= 32` for `128×128` tiles.
+3. **Cached iSTFT constants** (`src/runtime/engine_speech.cc`): caches `istft_packed` by `stft_frames` (bounded to 16 entries).
+
+(An experimental `InstanceNormAffine + SnakeAlpha` single-pass fusion was also tested in `p6c-tf32-speed4` and dropped per AGENTS.md rule 11: fusing `sinf()` into the 1-block-per-channel norm grid regressed warmed median latency from `40.59 ms` to `43.06 ms` compared to `SnakeAlphaKernel`'s higher-occupancy 2D grid.)
+
+### Quality Re-Verification (`p6c-tf32-qval1`, ticket 4057, `--gpu-functional --mem 12G`, `spark`)
+
+- `kokoro_gpu_test`: 1/1 passed (`samples=78000`, `rms=0.04691` vs ref `0.04715`); `media_ops_gpu_test`: 5/5 passed.
+- Log-STFT (`log(|stft| + 1e-5)`, `n_fft=1024`, `hop=256`) cosine similarity vs `kokoro 0.9.4`: **0.98351** (`L1 = 0.64559`, bound `>= 0.98`).
+- Whisper `whisper-large-v3-turbo` ASR: **0.0% WER** (`" The quick brown fox jumps over the lazy dog."`).
+
+### Folded Exclusive `--gpu` Speed Gate (`p6c-tf32-speed3`, ticket 4054, `spark`, page cache dropped)
+
+| Metric | Upstream (`kokoro 0.9.4`) | `llmp-runtime` `/v1/audio/speech` | Ratio (`llmp / ref`) |
+| --- | --- | --- | --- |
+| Load / ready time | 4.443 s | 1.705 s | — |
+| Cold call 0 | 1.4753 s | 0.3890 s | 0.264× |
+| Warmup call 1 | 0.0454 s | 0.0512 s | 1.129× |
+| Steady-state median wall (5 runs, 3.250 s audio) | **0.04150 s** (41.50 ms) | **0.04059 s** (40.59 ms; min 39.35 ms) | **0.978×** (**1.023×** faster) |
+| Steady-state median RTF | **0.01277** | **0.01249** | **0.978×** |
+
+**D-085 PASS** (`0.978× <= 1.10×`, **7.09×** faster than `APPR-TTS`'s 287.8 ms). Approved in `src/runtime/approvals.cc` (`SpeechApprovals()`) and `tests/unit/data/v1_frozen/v1-ids.json` as `kokoro-82m` (`fb4c2405a16a884b737efd54086d89e4c5da519929e6c469c24e134911e59cc5`, published on `spark` and `spark-b`).

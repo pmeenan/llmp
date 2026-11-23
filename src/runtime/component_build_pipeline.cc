@@ -21,6 +21,7 @@
 #include "engine/device_backend.h"
 #include "engine/paged_weights.h"
 #include "ir/op.h"
+#include "planner/policy.h"
 #include "runtime/audio_input.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_build_vision.h"
@@ -284,10 +285,12 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       held->composition = composition;
       held->artifacts = artifacts;
       EnginePipelineTyped out;
+      out.policy = planner::Policy{};
       auto source = std::make_shared<PipelineTypedSource>();
       source->first = admission->stages.edges.front();
       source->stages = admission->typed;
       source->edges = admission->stages.edges;
+      source->sink_layouts = !planner::Disabled(out.policy, "layout_sinking");
       // One PagedWeights per distinct component: typed stages of one
       // component (a codec's decoder and vocoder) share its registration.
       std::map<std::uint32_t, std::uint16_t> opened;
@@ -463,7 +466,6 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       out.stages = std::move(geometry->stages);
       out.request = std::move(geometry->request);
       out.backend = std::make_shared<kernels::StepBackend>(held->backend->Backend());
-      out.policy = planner::Policy{};
       out.kernel_memory = en::BackendKernelMemory(*held->backend, "pipeline typed");
       out.prepare = [held](std::span<const std::uint64_t> bases) -> Status {
         if (auto bound = held->backend->BindWorkspaces(bases); !bound) return Error(bound.error());

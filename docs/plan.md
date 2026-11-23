@@ -3999,13 +3999,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           reads them without executing them. misaki's grapheme-to-phoneme
           step runs natively, with no interpreter in serving (D-010); its
           espeak-ng fallback is GPL and belongs in the optional copyleft
-          tier (D-080). *P6c Q-gate done (0.0% WER & 0.98351 log-STFT cos vs
-          `kokoro 0.9.4`, `p6c-sp-qval4`); `P6c-SPEED` cut warmed exclusive
-          `--gpu` latency 6.21× (`287.8 ms → 46.36 ms` vs `40.00 ms` upstream,
-          `1.159×` / `0.863×` throughput, `p6c-sp-speed5`), still 2.36 ms above
-          D-085 `1.10×` (held out of `SpeechApprovals()` per D-128 pending
-          import-time weight-norm folding and/or D-135 TF32 Conv1d;
-          [P6c](experiments/m35-p6c-kokoro/README.md)).*
+          tier (D-080). *P6c + P6c-SPEED + P6c-TF32 done (2026-11-23):* exact-FP32
+          0.0% WER & 0.98351 log-STFT cos vs `kokoro 0.9.4` (`p6c-tf32-qval1`);
+          folded exclusive `--gpu` speed gate `p6c-tf32-speed3` on `spark` passed
+          (`40.59 ms` vs `41.50 ms` upstream, `0.978×` / `1.023×` faster, D-085
+          PASS); approved as `kokoro-82m` (`fb4c2405…`) in `SpeechApprovals()`
+          ([P6c](experiments/m35-p6c-kokoro/README.md)).
         - **Qwen3-TTS** (Apache-2.0, ungated; pinned at bring-up, the
           commits current on 2026-10-09 recorded here): a talker LLM that
           emits 12 Hz codec codes (about 83 ms of audio each) and a
