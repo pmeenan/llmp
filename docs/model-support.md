@@ -1425,7 +1425,7 @@ checks passed, with the coverage accounting described there.
   equality and C2/C4 are not run.
 - **Status:** served with its target (component engine); D-gate passed.
 
-## Qwen3.5 Dense and MoE MLX — import evidence only
+## Qwen3.5 Dense and MoE MLX — `qwen3.8-27b-mlx` approved for serving (not performance-qualified); `Qwen3.6-35B-A3B MLX` open
 
 These checkpoints have bounded native import and normalization evidence across
 GGUF, HuggingFace safetensors, and MLX (`mlx-lm` affine split-part and `SwitchGLU` expert)
@@ -1434,10 +1434,12 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 
 - **Architectures:** `qwen35moe`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`.
 - **Supported Checkpoints:**
-  - `Qwen3.8-27B-MLX-4bit` (`TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`): dense FFN with MLX 4-bit affine split parts (`kCodes`, `kBlockScales`, `kBiases`).
-  - `Qwen3.6-35B-A3B-MLX-4bit-MTP` (`TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b`): MoE with 3D stacked `SwitchGLU` expert projections (`switch_mlp.{gate,up,down}_proj`), 8-bit affine router and shared-expert gate, 4-bit affine shared-expert projections, and excluded auxiliary MTP drafter weights (`mtp.`, `language_model.mtp.`).
+  - `Qwen3.8-27B-MLX-4bit` (`TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`, artifact `7a8d3e67…`): dense FFN with MLX 4-bit affine split parts (`kCodes`, `kBlockScales`, `kBiases`).
+  - `Qwen3.6-35B-A3B-MLX-4bit-MTP` (`TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b`, artifact `27d99644…`): MoE with 3D stacked `SwitchGLU` expert projections (`switch_mlp.{gate,up,down}_proj`), 8-bit affine router and shared-expert gate, 4-bit affine shared-expert projections, and excluded auxiliary MTP drafter weights (`mtp.`, `language_model.mtp.`).
 - **Fold Semantics:** Zero-centered RMSNorm scale `norm.plus_one` is recorded in effective stage folds without double-folding at import (`mlx-lm` already folds `+1.0` into weights), while `gdn.value_heads_tiled` and `ssm.a_neg_exp` are folded at import time.
-- **Status:** Bounded native import, normalization, spec synthesis, validation, and stage layout qualification; both were gated in slice F17 against TensorFold and their BF16 truths ([report](experiments/m35-f17-qwen35/README.md)). In slice F12-MLX-38 (`spark-b`, `83718397`, [report](experiments/m35-f12-mlx/README.md)), `Qwen3.8-27B-MLX-4bit` (`7a8d3e67…`) passed its pre-registered same-format Q-gate against TensorFold `cb2ebf05` (0 hard mismatches on both 1,023-target short and 9,215-target depth, PPL +0.0595% / +0.0289%, mean |dNLL| 0.0210 / 0.0249), passed BF16 truth-plus-variance bounds (closer on mean |dNLL| than TensorFold), and passed 4-slot contamination (`max_abs_nll_diff = 0.0`), but missed D-085 speed (8K prefill 1,086 vs 1,459 tok/s = 0.744x; 1K C1/C2/C4 0.856x/0.847x/0.824x). Neither is approved in `approvals.cc` yet (plan.md Q35, F10a/F11c, F12).
+- **Status:**
+  - `Qwen3.8-27B-MLX-4bit` (`7a8d3e67…`): **approved for serving** in `approvals.cc` (`qwen3.8-27b-mlx`, envelope 40,960 context, 4 slots; synced to both Sparks). In `F12-MLX-SPEED` (`spark-b`, `9022e208`, [report](experiments/m35-f12-mlx/README.md)), it passed 8/8 Q-gate against TensorFold `cb2ebf05` (0 hard mismatches on short and depth) and BF16 truth, passed 4-slot contamination (`0.0`), and cleared the legacy D-085 floor (`0.910x–0.946x` TensorFold: 8K prefill `1,380.05` vs `1,459.2` = `0.946x`, C1 `14.22` vs `15.62` = `0.910x`, C2 `27.27` vs `29.12` = `0.936x`, C4 `50.97` vs `55.40` = `0.920x`), **but is NOT performance-qualified** under the 2026-11-23 `1.000x` per-phase rule.
+  - `Qwen3.6-35B-A3B-MLX-4bit-MTP` (`27d99644…`): **unapproved / open** (and **NOT performance-qualified**). Re-timed in `APPR-MLX-QWEN` on `spark-b` (`appr-mlx-q36sp`, `9022e208` + `6f5a27bb`) vs TensorFold `cb2ebf05`: 8K prefill `6,074.49` vs `7,621.91` (`0.797x`), 8K decode `75.62` vs `80.42` (`0.940x`), 1K C1 `81.24` vs `84.18` (`0.965x`), 1K C2 `121.49` vs `85.71` (`1.417x`), 1K C4 `171.50` vs `183.90` (`0.933x`; `greedy_ok: true` on all 9 native runs; Round 3 reference timed out at 1200s); depth hard mismatches (`1,212` vs TensorFold `1,190`) also remain open.
 
 ## Gemma 2 2B
 

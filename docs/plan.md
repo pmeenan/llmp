@@ -1947,6 +1947,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         prefill` `0.839x` (`6,147.7` vs `7,324.2`). Remaining 35B gaps: C4 `lm_head` dense
         `AffineVectorKernel` (`3.90 ms/step`, shared with `F12-MLX-SPEED`), 8K prefill dense
         `bf16_rows` / `SigmoidMul` / `GdnNormGate` BF16 output + `AffineGroupedPipeKernel`, and depth hard mismatches.
+        *APPR-MLX-QWEN (2026-11-23, `spark-b`, `9022e208` + `6f5a27bb`):* `Qwen3.6-35B-A3B MLX`
+        (`27d99644…`) re-timed vs TensorFold `cb2ebf05` (`appr-mlx-q36sp`, 3 native rounds / 2 ref
+        rounds before 1200s timeout): 8K prefill `6,074.49` vs `7,621.91` (`0.797x`), 8K decode
+        `75.62` vs `80.42` (`0.940x`), C1 `81.24` vs `84.18` (`0.965x`), C2 `121.49` vs `85.71`
+        (`1.417x`), C4 `171.50` vs `183.90` (`0.933x`, `greedy_ok: true` on all 9 native runs).
+        Remains **unapproved** and **NOT performance-qualified** under the `1.000x` per-phase rule
+        (prefill, 8K decode, C1, C4 < `1.000x`, and depth hard mismatches open).
       - [ ] **F10a Qwen3.8-27B EXL3 4.0/3.0 bpw** (`turboderp/Qwen3.8-27B-exl3@113cf7ab`, `@86b95530`)
         against ExLlamaV3 and TensorFold; **F11c Qwen3.8-27B FP8 and NVFP4** (`Qwen/Qwen3.8-27B-FP8@017b9c7a`,
         `nvidia/Qwen3.8-27B-NVFP4@482ca0f3`, `TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`) against vLLM
@@ -1976,6 +1983,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         vs 15.62/29.12/55.40 tok/s (0.856x/0.847x/0.824x; `greedy_ok: true` on all 9 runs). Not approved in
         `approvals.cc` until dense affine prefill and vector decode clear D-085. `Qwen3.8-Flash-Next-MLX-4bit-MTP`
         (106 GiB) remains open.
+        *APPR-MLX-QWEN (2026-11-23, `spark-b`, `9022e208` + `6f5a27bb`):* `qwen38-27b-mlx` (`7a8d3e67…`,
+        synced to both Sparks) **approved for serving** in `approvals.cc` + `v1-ids.json` (context
+        40,960, 4 slots) after `F12-MLX-SPEED` (`0.910x–0.946x` TensorFold, 8/8 Q-gate PASS), **but
+        NOT performance-qualified** under the 2026-11-23 `1.000x` per-phase rule. `approvals_test`
+        (6/6) and `approvals_models_test` (2/2) green on `spark-b`.
         *Q35-C4 (2026-11-17, [report](experiments/m35-q35c4/README.md)):* the C4 gap had two
         causes. The first is the decode module's vector products, which re-read F32 inputs for
         every output row: they now compute 2-4 output rows a warp where the screen measured >= 1.05x,

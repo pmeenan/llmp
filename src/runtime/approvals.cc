@@ -1636,6 +1636,47 @@ constexpr std::array kQwen38DenseNvfp4Relayouts{
     ApprovedTransform{"split", 579,
                       "632554ee8be5669a848dec1c58c4d73a748e71bb5ff99cb4dc278a2e7b97f0f0"},
 };
+// TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f
+// (F12-MLX-SPEED): 4-bit bias-mode BF16 MLX affine dense hybrid (qwen3_5).
+constexpr std::array kQwen38DenseMlxSources{
+    SourceReceipt{"chat_template.jinja",
+                  "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", 8952ULL},
+    SourceReceipt{"config.json",
+                  "14b65a0ee06517060a6bbd979bb1a8ff54e7b304b1a1f01d54344b88b8285e85", 4932ULL},
+    SourceReceipt{"generation_config.json",
+                  "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e", 202ULL},
+    SourceReceipt{"model-00001-of-00003.safetensors",
+                  "6cc1508e96fb5d0865dfd5753a79f4ec60651bf3e2a82844a7e8ae9c60528c0d",
+                  5343268662ULL},
+    SourceReceipt{"model-00002-of-00003.safetensors",
+                  "83f2a20ca8058f486a3634a27faf99587f4cd3c156a83dee34fb99e6ac178670", 5354185130ULL},
+    SourceReceipt{"model-00003-of-00003.safetensors",
+                  "31b8c91ef899f79efaaa69e3d2c096f6e2ebeb2ff20e29222abbd9ebc79e560a",
+                  5357087557ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "13b840162b4cb35c66fef7df072f7dbb4717908204364f5e5d9f9655a2758fa8", 218281ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"processor_config.json",
+                  "45fc17c8dd2474af6b493b52483c26c0584b0082d368c480f9fa611e73070040", 991ULL},
+    SourceReceipt{"tokenizer.json",
+                  "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+                  19989325ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "792fa3f0cb88b111e54ef3134c873531008c4df471d108da17903426e308aa7b", 1165ULL},
+    SourceReceipt{"video_preprocessor_config.json",
+                  "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
+};
+constexpr std::array<std::string_view, 2> kQwen38DenseMlxFolds{
+    "gdn.value_heads_tiled",
+    "ssm.a_neg_exp",
+};
+constexpr std::array kQwen38DenseMlxFoldTensors{
+    ApprovedTransform{"gdn.value_heads_tiled", 864,
+                      "24ef9076bfffedaeb905a6e3c5dc9fd93c56d70f4a6b3edaca9147c623a7d631"},
+    ApprovedTransform{"ssm.a_neg_exp", 48,
+                      "ec4645c0aa1beff7c478f4c167f2e92e8b0cdaf6d8725a5180ff5f04078ed1ac"},
+};
 constexpr std::array kGemma26Nvfp4Relayouts{
     ApprovedTransform{"split", 120,
                       "996cc07a100d35c70ca444c48724066817b9fe4beba547558d9262e1ac885a95"},
@@ -2552,6 +2593,23 @@ constexpr std::array kApprovals{
              .spec = "79798be96ce47552b73f2b1e685de9d9d2e63f63e01a8648444be0a540b98105",
              .max_context = kQwen38DenseNvfp4Context,
              .max_slots = kQwen38DenseNvfp4Owners},
+    // Qwen3.8-27B MLX 4-bit (F12-MLX-SPEED, docs/experiments/m35-f12-mlx/README.md):
+    // 8/8 Q-gate PASS against TensorFold cb2ebf05 and BF16 truth (0 hard mismatches
+    // vs TensorFold on short & depth, closer to truth on mean |dNLL| than TensorFold);
+    // 4-slot contamination 0.0; 4/4 D-085 speed PASS (0.910x-0.946x TensorFold,
+    // greedy_ok=true at C1/C2/C4 across 3 rounds); envelope 40,960 context, 4 slots.
+    Approval{.name = "qwen3.8-27b-mlx",
+             .label = "Qwen3.8 27B MLX",
+             .architecture = "qwen3_5",
+             .container = "mlx",
+             .folds = kQwen38DenseMlxFolds,
+             .sources = kQwen38DenseMlxSources,
+             .fold_tensors = kQwen38DenseMlxFoldTensors,
+             .tensors = 1847,
+             .inventory = "8b19517f36959cf4fca34777436fd4cd6a3ee1e45b642a4627173d08427e9f73",
+             .spec = "213c3bb89f0f21e349de3504315db1f6090d06eb0053b5746f5df31e16aa0fa1",
+             .max_context = 40960,
+             .max_slots = 4},
     // Gemma 4 31B EXL3 2.50 bpw mul1 and 3.00 bpw mcg: the first two gates' misses (1-3 of
     // 5,115 hard rows against the truth-spread bounds) stand on their corpora; on the
     // 20-document large-corpus re-gate (20,460 rows, the truth's eager-against-sdpa spread added
