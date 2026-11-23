@@ -2155,7 +2155,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   0.1568-0.1581 / 323-336 / +2.37..+2.53%), 3.0 0.3071 / 1,811-1,818 / +2.93..+2.95% against 0.308 / 1,830 / 3.397% (ExLlamaV3
   0.3064-0.3067 / 1,815-1,822 / +3.03..+3.11%). With F10a's speed (8K prefill 1.10x/1.32x, C1/C2/C4 0.919-1.105x, 3.0 C4 0.9093)
   they are approved in `runtime/approvals.cc` as `qwen3.8-27b-exl3-4.0bpw` (artifact `132ed6a0...`) and `-3.0bpw` (`1eb70d53...`),
-  envelope 8,192 context and four owners. **FP8 approved (NV4-REGATE + FP8-PREFILL, 2026-11-22,
+  envelope 8,192 context and four owners. Re-timed in **F10a-SPEED** (2026-11-23, `main` `7e98acf0`, `spark`, exclusive `--gpu` job
+  `f10a-sp-probe`, ticket 3891) against ExLlamaV3 v1.6.6: both now pass every D-085 cell with clear C4 headroom and `greedy_ok: true`
+  at C1/C2/C4 (`4.0 bpw`: 8K prefill `1,148.47/988.17 = 1.162x`, 8K decode `15.01/15.66 = 0.958x`, C1/C2/C4 `0.967x`/`0.973x`/`0.953x`;
+  `3.0 bpw`: 8K prefill `1,137.02/836.34 = 1.360x`, 8K decode `18.62/17.32 = 1.075x`, C1/C2/C4 `1.084x`/`1.045x`/`0.928x`). **FP8 approved (NV4-REGATE + FP8-PREFILL, 2026-11-22,
   [NV4-REGATE](experiments/m35-nv4regate/README.md), [FP8-PREFILL](experiments/m35-fp8pf2/README.md)):**
   `Qwen/Qwen3.8-27B-FP8@017b9c7a` (`d79f7cff...`, content `440d1d7b...`) passes the 20-document multi-geometry
   quality gate against transformers BF16 sdpa and vLLM v0.33.0 (mean |dNLL| 0.1163 against 0.1617, hard rows

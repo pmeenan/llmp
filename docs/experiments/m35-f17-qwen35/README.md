@@ -174,6 +174,14 @@ Notes on the cells:
   27 s warm-up, so the cell is invalid.
 - ExLlamaV3's figures come from its own generator (`exl3_speed.py`), as in
   D2f-1c.
+- **F10a-SPEED re-timing (2026-11-23, `main` `7e98acf0`, `spark`, exclusive `--gpu` job `f10a-sp-probe`, ticket 3891):**
+  re-timed both EXL3 rates on the shared store artifacts (`132ed6a0…` for 4.0 bpw, `1eb70d53…` for 3.0 bpw) via
+  `docs/experiments/m35-f10a/speed_gate.sh` against ExLlamaV3 v1.6.6. Both pass every D-085 cell solidly with
+  `greedy_ok: true` at C1/C2/C4:
+  - `exl3-4` (4.0 bpw): 8K prefill `1,148.47 / 988.17 = 1.162x`, 8K decode `15.01 / 15.66 = 0.958x`,
+    C1 `15.62 / 16.16 = 0.967x`, C2 `29.41 / 30.24 = 0.973x`, C4 `55.18 / 57.88 = 0.953x` (was `0.856x` here, `0.919x` in F10a).
+  - `exl3-3` (3.0 bpw): 8K prefill `1,137.02 / 836.34 = 1.360x`, 8K decode `18.62 / 17.32 = 1.075x`,
+    C1 `19.48 / 17.97 = 1.084x`, C2 `36.60 / 35.02 = 1.045x`, C4 `67.64 / 72.88 = 0.928x` (was `0.806x` here, `0.9093x` in F10a).
 
 **Every key fails C4**, against four different comparators. That points to
 one shared cause in the qwen35 hybrid's batched decode (GDN or attention

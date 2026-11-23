@@ -2025,6 +2025,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         any dump): **both pass every statistic at 512-, 64- and 1-row chunks** (4.0 0.1570-0.1572 / 323-326 / +2.46..+2.51% against
         0.160 / 350 / 2.8983%; 3.0 0.3071 / 1,811-1,818 / +2.93..+2.95% against 0.308 / 1,830 / 3.397%) and are **approved**
         (`qwen3.8-27b-exl3-4.0bpw`, `-3.0bpw`; speed per F10a above). FP8, NVFP4 and MLX stay open.
+        *F10a-SPEED (2026-11-23, `main` `7e98acf0`, `spark`, exclusive `--gpu` job `f10a-sp-probe`, ticket 3891):*
+        re-timed both EXL3 rates (`132ed6a0…` 4.0 bpw, `1eb70d53…` 3.0 bpw) against ExLlamaV3 v1.6.6 after the shared
+        EXL3/GDN/decode speedups; **both pass every D-085 cell solidly with `greedy_ok: true` at C1/C2/C4** (zero code
+        changes needed, both already approved in `approvals.cc`): `4.0 bpw` 8K prefill `1,148.47/988.17 = 1.162x`, 8K
+        decode `15.01/15.66 = 0.958x`, C1/C2/C4 `15.62/16.16 = 0.967x` / `29.41/30.24 = 0.973x` / `55.18/57.88 = 0.953x`;
+        `3.0 bpw` 8K prefill `1,137.02/836.34 = 1.360x`, 8K decode `18.62/17.32 = 1.075x`, C1/C2/C4 `19.48/17.97 = 1.084x`
+        / `36.60/35.02 = 1.045x` / `67.64/72.88 = 0.928x` (up from F17's `0.856x`/`0.806x` and F10a's `0.919x`/`0.9093x`).
         *NV4-REGATE (2026-11-21, [report](experiments/m35-nv4regate/README.md), main `af40717b`):* Qwen3.8-27B NVFP4 and FP8 re-gated on the
         owner's pre-registered multi-geometry rule (native mean over six chunks within vLLM's worst + spread + truth spread; every
         geometry within worst + 2 spread): **both pass quality** on 20 documents. Not approved: 8K prefill still misses D-085
