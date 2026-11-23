@@ -760,6 +760,22 @@ constexpr std::array kCommandR7bQ8Sources{
                   8541100160ULL},
 };
 
+// prism-ml/Bonsai-27B-gguf@f10afb355f104535e3e3e98cf7ab7795c72bd292 and
+// prism-ml/Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d
+// (F9b + F9b-SPEED + F9b-C1-SPEED, docs/experiments/m35-f9b/README.md and
+// docs/experiments/m35-f9b-speed/README.md).
+constexpr std::array kBonsaiQ1Sources{
+    SourceReceipt{"Bonsai-27B-Q1_0.gguf",
+                  "17ef842e47450caeb8eaa3ebfbbab5d2f2278b62b79be107985fb69a2f819aa0",
+                  3803452480ULL},
+};
+
+constexpr std::array kTernaryBonsaiPq2Sources{
+    SourceReceipt{"Ternary-Bonsai-27B-PQ2_0.gguf",
+                  "e4781999f1997ef97ce0c58d05750835acc999d18d83ee6489ba7ac7b14cb5f6",
+                  7165121600ULL},
+};
+
 // Llama 3.3 70B Instruct in its three 4-bit affine formats (F11, F11-3;
 // docs/experiments/m35-f11-llama33-70b, m35-f11-3): AWQ
 // casperhansen/llama-3.3-70b-instruct-awq@64d255621f40b42adaf6d1f32a47e1d4534c0f14,
@@ -2205,6 +2221,33 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
              .mapping = &spec::mappings::Dflash2GgufMapping},
+    // Bonsai-27B Q1_0 and Ternary-Bonsai-27B PQ2_0 (F9b + F9b-SPEED +
+    // F9b-C1-SPEED, docs/experiments/m35-f9b/README.md and
+    // docs/experiments/m35-f9b-speed/README.md): 10/10 Q-gate each against
+    // PrismML llama.cpp (prism-b12128-d7b2896, short and 10,240-id depth),
+    // 4-slot contamination 0.0 diff, and every D-085 speed cell passes
+    // (0.953x-1.138x on Q1_0, 0.923x-1.021x on PQ2_0); envelope C4 at 10,240
+    // context as measured.
+    Approval{.name = "bonsai-27b-q1_0",
+             .label = "Bonsai 27B Q1_0",
+             .architecture = "qwen35",
+             .container = "gguf",
+             .sources = kBonsaiQ1Sources,
+             .tensors = 851,
+             .inventory = "c136fb8f9a1a433834eca5055c64d1b629dcd5b22682c6bf49b72e7fd79bc80f",
+             .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
+             .max_context = 10240,
+             .max_slots = 4},
+    Approval{.name = "ternary-bonsai-27b-pq2_0",
+             .label = "Ternary Bonsai 27B PQ2_0",
+             .architecture = "qwen35",
+             .container = "gguf",
+             .sources = kTernaryBonsaiPq2Sources,
+             .tensors = 851,
+             .inventory = "9a4d2cbb6ff668b5ff93f88e6df169210da98399bdf85c410f4b3fbc89cc7302",
+             .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
+             .max_context = 10240,
+             .max_slots = 4},
     // Ornith 1.5 35B-A3B Q4_K_M, the routed-expert hybrid (F2): the trained
     // context and twelve owners. The Q-gate's pre-registered greedy rule held at
     // C1-C8 but failed at C12 (request 6, step 33, solo margin 0.871 against

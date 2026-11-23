@@ -177,7 +177,7 @@ plan routes to the owner although rule 3 would not.
 | ID | Item | Size | Res | Deps / conflicts | Owner? | Model |
 | --- | --- | --- | --- | --- | --- | --- |
 | F9a (done) | Phi-3.5 + Command-R 7B real-weight Q-gate vs llama.cpp (legacy tier) | M | F, X | archived; reuse generic dense mapping | no | frontier build, worker gates |
-| F9b | Bonsai-27B Q1_0 (+Q4_1 DSpark drafter), Ternary Q2_0/PQ2_0 vs PrismML's llama.cpp fork | M | F, X | reference container for the fork (provenance record, MIT **(inf)**) | no | frontier |
+| F9b (done; APPR-F9b-BONSAI) | Bonsai-27B Q1_0 (+Q4_1 DSpark drafter), Ternary Q2_0/PQ2_0 vs PrismML's llama.cpp fork | M | F, X | reference container for the fork (provenance record, MIT **(inf)**); `bonsai-27b-q1_0` (`230937be…`) and `ternary-bonsai-27b-pq2_0` (`3fc02885…`) approved (20/20 Q-gate + all D-085 speed cells PASS in `F9b-C1-SPEED`); DSpark Q4_1 drafter composition remains open | no | frontier |
 | F9c | Rotated Hadamard Bonsai-2 (`prism.hadamard.*`) instead of refusing | M | F | new IR/kernel op; after F9b | no | frontier |
 | F9d (done; APPR-F9d-GEMMA27B) | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes; approved (`06a4ca76…`, `208ef050…`, `F9d` `93dd3473` + `F9d-BF16-PREFILL` `e86af38f`) | no | frontier |
 | F6 | Kimi-Linear-48B-A3B Q8_0 (KDA + MLA NoPE) | L | F, X | mapping exists (Spike 44); KDA kernel; archived | no | frontier |
