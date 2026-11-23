@@ -3095,9 +3095,9 @@ TEST(ImportNormalizeSafetensorsTest, NullSelectedKeysAreAbsent) {
         null_plan->metadata()[static_cast<std::size_t>(at - null_plan->source().metadata.begin())];
     EXPECT_EQ(use.classification, MetadataClass::kAuxiliary) << key;
   }
-  // A required key (the layer count) given as null is missing, not mistyped.
+  // A required key (the model width) given as null is missing, not mistyped.
   auto required = base + "}}";
-  required.replace(required.find(R"("num_hidden_layers":6)"), 21, R"("num_hidden_layers":null)");
+  required.replace(required.find(R"("hidden_size":8)"), 15, R"("hidden_size":null)");
   auto missing = ParseSafetensors(bytes, required);
   ASSERT_TRUE(missing);
   const auto refused = NormalizationBound(*missing);

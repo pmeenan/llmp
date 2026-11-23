@@ -369,7 +369,11 @@ TEST_F(Dsv4FastTest, GemmaQuantGeGluPreservesFusedSlabAndIndependentRows) {
       Launched(kg::RunVecQ(launch(), fused), "fused GELU-tanh");
       const auto want = Download(reference), got = Download(fused);
       ASSERT_EQ(got.size(), want.size());
-      EXPECT_EQ(std::memcmp(got.data(), want.data(), size), 0);
+      // Routed K-quant GLU uses warp-rows (variant 4) while unfused gate/up use
+      // 4-warp striding (variant 2), so their F32 reduction order differs;
+      // dense Q8_0 keeps the same schedule and stays bit-identical.
+      ExpectNear(got, want, 1e-10, "fused vs unfused GELU-tanh");
+      if (!routed) EXPECT_EQ(std::memcmp(got.data(), want.data(), size), 0);
       const auto submission = execution_->Submission(stream_);
       ASSERT_TRUE(submission);
       const auto native_stream = reinterpret_cast<cudaStream_t>(submission->handle);
@@ -2064,9 +2068,9 @@ TEST_F(Dsv4FastTest, TheChecksRefuseWhatTheKernelsDoNotTake) {
   ggml_tensor* q3 = Place(kg::QuantizeQ8(c(), x3));
   EXPECT_FALSE(kg::CheckVecQ(Place(kg::VecQ(c(), w, q3, nullptr, 2, false))).has_value());
   EXPECT_TRUE(kg::CheckVecQ(Place(kg::VecQ(c(), w, q, nullptr, 2, false))).has_value());
-  // Routing beyond the kernel's 256 expert lanes.
-  ggml_tensor* l = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 257, 2));
-  ggml_tensor* bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 257));
+  // Routing beyond the kernel's 1024 expert lanes.
+  ggml_tensor* l = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 1025, 2));
+  ggml_tensor* bias = Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 1025));
   EXPECT_FALSE(
       kg::CheckDsv4Route(Place(kg::Dsv4Route(c(), l, bias, nullptr, nullptr, 6, true, 1e-4f, 1.0f)))
           .has_value());

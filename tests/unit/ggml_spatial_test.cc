@@ -558,7 +558,8 @@ TEST(GgmlSpatialTest, FullSourceConditionedBlockUsesSharedProductsMaskAndThreeNo
         ASSERT_TRUE(sections) << Failed(sections, &kg::KernelFailure::detail).value_or("");
         rotations += sections->sections;
       }
-      products += step.implementation == "ggml.mul_mat.cublas";
+      products +=
+          step.implementation == "ggml.mul_mat.cublas" || step.implementation == kg::kMulMatVecFRows;
       softmax += step.implementation == "ggml.soft_max";
     }
     EXPECT_EQ(norms, 2U);
@@ -962,7 +963,8 @@ TEST(GgmlSpatialTest, Whole32BlockFlowPreservesPhysicalPlansAndFinalEulerPorts) 
         ASSERT_TRUE(sections) << Failed(sections, &kg::KernelFailure::detail).value_or("");
         rotations += sections->sections;
       }
-      products += step.implementation == "ggml.mul_mat.cublas";
+      products +=
+          step.implementation == "ggml.mul_mat.cublas" || step.implementation == kg::kMulMatVecFRows;
       softmax += step.implementation == "ggml.soft_max";
     }
     EXPECT_EQ(norms, 65U);
@@ -1046,7 +1048,8 @@ TEST(GgmlSpatialTest, ActualTextEncoderUsesTypedIdsNeoxAndGqaWithoutTokenMetadat
         EXPECT_TRUE(sections->neox);
         rotations += sections->sections;
       }
-      products += step.implementation == "ggml.mul_mat.cublas";
+      products +=
+          step.implementation == "ggml.mul_mat.cublas" || step.implementation == kg::kMulMatVecFRows;
       if (step.implementation == "ggml.mul_mat.cublas") {
         // Lowering alone does not plan the physical cuBLAS scratch. Validate
         // every product after placement, including odd-token GQA score/value
@@ -1190,7 +1193,8 @@ TEST(GgmlSpatialTest, Actual1024FlowAndDecoderHaveMeasuredTypedStageEnvelopes) {
           packing = std::max(packing, checked->packing_bytes);
           ++count;
         }
-        if (step.implementation == "ggml.mul_mat.cublas" &&
+        if ((step.implementation == "ggml.mul_mat.cublas" ||
+             step.implementation == kg::kMulMatVecFRows) &&
             step.nodes.front()->src[0]->type == GGML_TYPE_BF16) {
           // The existing projection already keeps BF16 operands/F32 output;
           // this experiment does not globally change product precision.
