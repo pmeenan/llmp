@@ -73,6 +73,8 @@ class Value {
   bool is_integer() const;
   // An integer (is_integer()) that fits in 64 signed bits.
   std::optional<std::int64_t> int64() const;
+  // A non-negative integer (is_integer()) that fits in 64 unsigned bits.
+  std::optional<std::uint64_t> uint64() const;
   // Any number, correctly rounded; ±infinity when out of range.
   std::optional<double> float64() const;
 

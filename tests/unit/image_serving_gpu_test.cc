@@ -291,4 +291,68 @@ TEST_F(ImageGenerationServing, EditRequestRunsOnRealWeightsAndHonorsRefusals) {
   auto res2 = backend.GenerateImages(edit_req, ex2);
   ASSERT_TRUE(res2) << res2.error().message;
   EXPECT_EQ(res2->b64_images, res1->b64_images) << "edit generation is reproducible";
+
+  // Batched n = 3 edit wave: runs in ONE wave (prefills == 1), matches each solo seed within
+  // kSoloDistanceDb, has distinct images per seed, and repeats byte-identically.
+  {
+    auto edit_n3 = edit_req;
+    edit_n3.n = 3;
+    CountingExchange ex_batch;
+    auto batch_res = backend.GenerateImages(edit_n3, ex_batch);
+    ASSERT_TRUE(batch_res) << batch_res.error().message;
+    EXPECT_EQ(ex_batch.admits, 1U);
+    EXPECT_EQ(ex_batch.prefills, 1U) << "n=3 edit ran in one wave";
+    ASSERT_EQ(batch_res->b64_images.size(), 3U);
+    EXPECT_EQ(batch_res->seeds, (std::vector<std::uint64_t>{42, 43, 44}));
+    EXPECT_NE(batch_res->b64_images[0], batch_res->b64_images[1]);
+    EXPECT_NE(batch_res->b64_images[1], batch_res->b64_images[2]);
+
+    // Compare each batched image against its solo n=1 edit image (seed 42 already computed in res1).
+    for (std::uint32_t i = 0; i < 3; ++i) {
+      std::string solo_b64;
+      if (i == 0) {
+        solo_b64 = res1->b64_images[0];
+      } else {
+        auto solo_req = edit_req;
+        solo_req.seed = 42 + i;
+        CountingExchange solo_ex;
+        auto solo_res = backend.GenerateImages(solo_req, solo_ex);
+        ASSERT_TRUE(solo_res) << solo_res.error().message;
+        ASSERT_EQ(solo_res->b64_images.size(), 1U);
+        solo_b64 = solo_res->b64_images[0];
+      }
+      const double psnr = Psnr(solo_b64, batch_res->b64_images[i]);
+      std::fprintf(stderr, "edit n=3 image %u against its solo edit image: %.2f dB\n", i, psnr);
+      EXPECT_GE(psnr, kSoloDistanceDb) << "edit image " << i;
+    }
+
+    CountingExchange ex_repeat;
+    auto repeat_res = backend.GenerateImages(edit_n3, ex_repeat);
+    ASSERT_TRUE(repeat_res) << repeat_res.error().message;
+    EXPECT_EQ(repeat_res->b64_images, batch_res->b64_images)
+        << "batched edit wave is reproducible";
+
+    // Concurrent identical edit requests with one cancelled peer: active peers run in one wave.
+    auto peer_a = edit_req;
+    peer_a.seed = 100;
+    auto peer_b = edit_req;
+    peer_b.seed = 200;
+    auto peer_c = edit_req;
+    peer_c.seed = 300;
+    struct Gone final : CountingExchange {
+      bool Continue() override { return false; }
+    } gone;
+    CountingExchange ex_a, ex_c;
+    const std::array members{&peer_a, &peer_b, &peer_c};
+    std::array<rt::api::Exchange*, 3> exs{&ex_a, &gone, &ex_c};
+    auto conc = backend.GenerateImagesBatch(members, exs);
+    ASSERT_EQ(conc.size(), 3U);
+    ASSERT_TRUE(conc[0]) << conc[0].error().message;
+    ASSERT_FALSE(conc[1]);
+    EXPECT_EQ(conc[1].error().status, 499);
+    ASSERT_TRUE(conc[2]) << conc[2].error().message;
+    EXPECT_EQ(ex_a.prefills, 1U);
+    EXPECT_EQ(ex_c.prefills, 1U);
+    EXPECT_NE(conc[0]->b64_images[0], conc[2]->b64_images[0]);
+  }
 }

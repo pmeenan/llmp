@@ -660,6 +660,22 @@ std::optional<std::int64_t> Value::int64() const {
   return value;
 }
 
+std::optional<std::uint64_t> Value::uint64() const {
+  if (!is_integer()) {
+    return std::nullopt;
+  }
+  const std::string_view t = number();
+  if (t.empty() || t.front() == '-') {
+    return std::nullopt;
+  }
+  std::uint64_t value = 0;
+  const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), value);
+  if (ec != std::errc() || end != t.data() + t.size()) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 std::optional<double> Value::float64() const {
   if (!is_number()) {
     return std::nullopt;

@@ -1135,11 +1135,15 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
   // Without the measurement diagnostic's cap, a wave takes as many images as
   // its size's measured costs say win (ImageWavePolicy).
   const bool measured_waves = server_.serving_options().diagnostic_image_batch == 0;
+  const auto is_edit_req = [](const auto& r) {
+    return r.is_edit || !r.reference_images.empty();
+  };
   const auto wave_key = [&](const auto& r) {
     return ImageWavePolicy::Key{.model = std::string(m->name()),
                                 .width = r.adjusted_width,
                                 .height = r.adjusted_height,
-                                .steps = r.num_inference_steps};
+                                .steps = r.num_inference_steps,
+                                .is_edit = is_edit_req(r)};
   };
   const auto next_wave = [&]() {
     std::vector<std::size_t> wave;
@@ -1148,22 +1152,22 @@ std::vector<std::expected<api::ImageGenerationResult, api::Error>> NodeBackend::
       if (!wave.empty()) {
         const auto& first_req = *requests[jobs[wave.front()].member];
         const auto& cur_req = *requests[jobs[j].member];
-        if (first_req.is_edit || !first_req.reference_images.empty() || cur_req.is_edit ||
-            !cur_req.reference_images.empty()) {
+        const bool first_edit = is_edit_req(first_req);
+        const bool cur_edit = is_edit_req(cur_req);
+        if (first_edit != cur_edit) continue;
+        if (key_of(jobs[j]) != key_of(jobs[wave.front()])) continue;
+        if (first_edit && jobs[j].member != jobs[wave.front()].member &&
+            (cur_req.prompt != first_req.prompt ||
+             cur_req.reference_images != first_req.reference_images)) {
           continue;
         }
-        if (key_of(jobs[j]) != key_of(jobs[wave.front()])) continue;
       }
       wave.push_back(j);
     }
     std::size_t take = std::min(wave.size(), capacity);
-    if (!wave.empty()) {
+    if (!wave.empty() && measured_waves) {
       const auto& first = *requests[jobs[wave.front()].member];
-      if (first.is_edit || !first.reference_images.empty()) {
-        take = 1;
-      } else if (measured_waves) {
-        take = wave_policy_.Choose(wave_key(first), wave.size(), capacity);
-      }
+      take = wave_policy_.Choose(wave_key(first), wave.size(), capacity);
     }
     wave.resize(take);
     return wave;

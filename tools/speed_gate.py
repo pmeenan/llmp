@@ -239,7 +239,15 @@ V1_IDS = pathlib.Path(__file__).resolve().parent.parent / "tests/unit/data/v1_fr
 def published_ids(path: pathlib.Path = V1_IDS) -> dict[str, str]:
     """Each published name's v1 ID (a composition's own ID for the image)."""
     data = json.loads(path.read_text())
-    return {name: data["artifacts"][key] for key, name in data["names"].items()}
+    artifacts = data.get("artifacts", {})
+    compositions = data.get("compositions", {})
+    out: dict[str, str] = {}
+    for key, name in data["names"].items():
+        if key in artifacts:
+            out[name] = artifacts[key]
+        elif key in compositions:
+            out[name] = compositions[key]
+    return out
 
 
 _PUBLISHED = published_ids()

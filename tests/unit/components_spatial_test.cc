@@ -2687,15 +2687,16 @@ TEST(SpatialComponentsTest, FullFlowPays563ComponentsAndRefusesDecodedReferenceB
   // norm.rms budgets its per-head path (four more nodes); since slice P4
   // each projection budgets its input and output clamps (two nodes); since
   // slice P6b each projection budgets its 3-D slice (three nodes) and
-  // norm.rms budgets its zero-centered scale (one node).
+  // norm.rms budgets its zero-centered scale (one node); since slice P7b
+  // concat.spatial budgets its image-axis broadcast (one node).
   EXPECT_EQ(primitive_count,
-            32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U + 8U * 3U + 1U);
+            32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U + 8U * 3U + 1U + 1U);
   const auto metadata_nodes =
       owners.size() * (primitive_count + 1) + ports.size() + 2 * mapping->links.size();
   const auto metadata_bytes =
       4096ULL * (2 * metadata_nodes + source.size() + 4 * mapping->links.size() + 16 +
                  owners.size() * mapping->exports.size() + 2 * ports.size());
-  EXPECT_EQ(metadata_bytes, 42029056U);                // P6b: 3-D slice + norm.rms scale above
+  EXPECT_EQ(metadata_bytes, 42037248U);                // P7b: concat.spatial broadcast above
   EXPECT_GT(graph->metadata_bytes(), metadata_bytes);  // normalized schema parameters are extra
   RecordProperty("full_flow_primitive_ceiling", std::to_string(primitive_count));
   RecordProperty("full_flow_metadata_bytes", std::to_string(graph->metadata_bytes()));

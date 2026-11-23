@@ -47,9 +47,18 @@ TEST(ImageWavePolicy, LearnsTheSingleImageThenTheWaveThenKeepsTheWinner) {
   policy.Record(large, 0, 1.0);
   policy.Record(large, 4, 0.0);
   EXPECT_EQ(policy.Choose(large, 2, 16), 1U);
-  // Another model or step count at a measured size learns on its own.
+  // Another model, step count, or edit mode at a measured size learns on its own.
   EXPECT_EQ(policy.Choose({"other", 512, 512, 20}, 4, 16), 1U);
   EXPECT_EQ(policy.Choose({"qwen-image", 512, 512, 4}, 4, 16), 1U);
+  const ImageWavePolicy::Key small_edit{"qwen-image", 512, 512, 20, true};
+  EXPECT_EQ(policy.Choose(small_edit, 4, 16), 1U);
+  policy.Record(small_edit, 1, 1.0);
+  policy.Record(small_edit, 1, 1.0);
+  EXPECT_EQ(policy.Choose(small_edit, 4, 16), 4U);
+  policy.Record(small_edit, 4, 0.7);
+  policy.Record(small_edit, 4, 0.7);
+  EXPECT_EQ(policy.Choose(small_edit, 4, 16), 4U);
+  EXPECT_EQ(policy.Choose(small, 3, 16), 1U);  // T2I key unaffected by edit key
 }
 
 }  // namespace

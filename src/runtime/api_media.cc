@@ -179,9 +179,8 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       request.has_guidance_scale = true;
     } else if (key == "seed") {
       if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val >= 0) {
-          request.seed = static_cast<std::uint64_t>(*val);
+        if (auto val = v.uint64()) {
+          request.seed = *val;
         }
       }
     } else if (key == "response_format") {
@@ -440,13 +439,10 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
       }
     } else if (key == "seed") {
       if (v.is_integer()) {
-        auto val = v.int64();
-        if (val) {
-          if (*val == -1) {
-            request.seed = std::nullopt;
-          } else if (*val >= 0) {
-            request.seed = static_cast<std::uint64_t>(*val);
-          }
+        if (auto uval = v.uint64()) {
+          request.seed = *uval;
+        } else if (auto ival = v.int64(); ival && *ival == -1) {
+          request.seed = std::nullopt;
         }
       }
     } else if (key == "batch_size") {
@@ -626,12 +622,12 @@ std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
       R"(,"width":{},"height":{},"steps":{},"cfg_scale":{:.1f},"seed":{},"batch_size":{})",
       res.width != 0 ? res.width : req.adjusted_width,
       res.height != 0 ? res.height : req.adjusted_height, req.num_inference_steps,
-      kEffectiveCfgScale, actual_seed ? static_cast<std::int64_t>(*actual_seed) : -1, req.n);
+      kEffectiveCfgScale, actual_seed ? std::to_string(*actual_seed) : std::string("-1"), req.n);
   if (res.seeds.size() > 1) {
     params += ",\"all_seeds\":[";
     for (std::size_t i = 0; i < res.seeds.size(); ++i) {
       if (i > 0) params += ",";
-      params += std::to_string(static_cast<std::int64_t>(res.seeds[i]));
+      params += std::to_string(res.seeds[i]);
     }
     params += "]";
   }
@@ -862,11 +858,11 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       request.language = std::string(v.string());
     } else if (key == "seed") {
       if (v.is_null()) continue;
-      auto val = v.int64();
-      if (!val || *val < 0) {
+      auto val = v.uint64();
+      if (!val) {
         return Bad("seed must be a non-negative integer", "seed");
       }
-      request.seed = static_cast<std::uint64_t>(*val);
+      request.seed = *val;
     } else if (key == "temperature" || key == "top_p" || key == "repetition_penalty") {
       if (v.is_null()) continue;
       auto val = v.float64();
@@ -1524,9 +1520,8 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
       request.guidance_scale = static_cast<float>(*val);
     } else if (key == "seed") {
       if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val >= 0) {
-          request.seed = static_cast<std::uint64_t>(*val);
+        if (auto val = v.uint64()) {
+          request.seed = *val;
         }
       }
     } else {

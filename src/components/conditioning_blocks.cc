@@ -213,10 +213,20 @@ std::expected<FragmentOut, std::string> ConcatTokenEmit(Fragment& f) {
   const auto& a = f.b.tensor(aux);
   const auto axis = f.instance.params.Int("axis");
   if (spatial) {
-    if (x.ne(0) != a.ne(0) || x.ne(3) != a.ne(3) || (axis == 1 && x.ne(2) != a.ne(2)) ||
-        (axis == 2 && x.ne(1) != a.ne(1)))
+    if (x.ne(0) != a.ne(0) ||
+        (x.ne(3) != a.ne(3) && x.ne(3) != 1 && a.ne(3) != 1) ||
+        (axis == 1 && x.ne(2) != a.ne(2)) || (axis == 2 && x.ne(1) != a.ne(1)))
       return std::unexpected("spatial concatenation geometry differs");
-    return FragmentOut{.stream = f.b.Concat(f.stream, aux, static_cast<std::uint8_t>(axis))};
+    ir::TensorId lhs = f.stream;
+    ir::TensorId rhs = aux;
+    const auto out_images = std::max(x.ne(3), a.ne(3));
+    if (x.ne(3) != out_images) {
+      lhs = f.b.Repeat(lhs, ir::ShapeOf({x.ne(0), x.ne(1), x.ne(2), out_images}));
+    }
+    if (a.ne(3) != out_images) {
+      rhs = f.b.Repeat(rhs, ir::ShapeOf({a.ne(0), a.ne(1), a.ne(2), out_images}));
+    }
+    return FragmentOut{.stream = f.b.Concat(lhs, rhs, static_cast<std::uint8_t>(axis))};
   }
   if (x.ne(2) != 1 || x.ne(3) != 1 || a.ne(2) != 1 || a.ne(3) != 1)
     return std::unexpected("token concatenation geometry differs");
@@ -499,8 +509,9 @@ std::expected<SpatialShape, std::string> ConcatSpatialShape(const Instance& inst
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
   if (!auxiliary || !SpatialElements(*auxiliary) || shape.width != auxiliary->width ||
-      shape.images != auxiliary->images)
+      (shape.images != auxiliary->images && shape.images != 1 && auxiliary->images != 1))
     return std::unexpected("spatial concatenation geometry differs");
+  shape.images = std::max(shape.images, auxiliary->images);
   if (instance.params.Int("axis") == 1) {
     if (shape.channels != auxiliary->channels ||
         __builtin_add_overflow(shape.height, auxiliary->height, &shape.height))
@@ -580,20 +591,53 @@ std::expected<void, std::string> SliceSpatialReference(SpatialRefIO& io) {
   return {};
 }
 std::expected<void, std::string> ConcatSpatialReference(SpatialRefIO& io) {
-  if (io.instance.params.Int("axis") != 1) return RunSpatialStreamReference<true, true>(io);
   auto out = ValidateSpatialReference(io);
   if (!out) return std::unexpected(out.error());
-  RefIO ref{.instance = &io.instance};
-
   if (!io.auxiliary_shape) return std::unexpected("concat reference requires auxiliary shape");
-  const SpatialShape in_planes{io.shape.width, io.shape.height, io.shape.channels * io.shape.images,
-                               1};
+  const auto repeat_images = [](std::span<const double> src, std::uint64_t images) {
+    std::vector<double> dst;
+    dst.reserve(src.size() * static_cast<std::size_t>(images));
+    for (std::uint64_t n = 0; n < images; ++n) dst.insert(dst.end(), src.begin(), src.end());
+    return dst;
+  };
+  if (io.instance.params.Int("axis") != 1) {
+    if (io.shape.images == io.auxiliary_shape->images)
+      return RunSpatialStreamReference<true, true>(io);
+    SpatialRefIO expanded = io;
+    std::vector<double> in_buf, aux_buf;
+    if (expanded.shape.images == 1) {
+      in_buf = repeat_images(io.input, out->images);
+      expanded.input = in_buf;
+      expanded.shape.images = out->images;
+    }
+    if (expanded.auxiliary_shape->images == 1) {
+      aux_buf = repeat_images(io.auxiliary, out->images);
+      expanded.auxiliary = aux_buf;
+      expanded.auxiliary_shape->images = out->images;
+    }
+    auto r = RunSpatialStreamReference<true, true>(expanded);
+    if (r) io.output = std::move(expanded.output);
+    return r;
+  }
+  RefIO ref{.instance = &io.instance};
+  std::vector<double> in_buf, aux_buf;
+  std::span<const double> in_span = io.input;
+  std::span<const double> aux_span = io.auxiliary;
+  if (io.shape.images != out->images) {
+    in_buf = repeat_images(io.input, out->images);
+    in_span = in_buf;
+  }
+  if (io.auxiliary_shape->images != out->images) {
+    aux_buf = repeat_images(io.auxiliary, out->images);
+    aux_span = aux_buf;
+  }
+  const SpatialShape in_planes{io.shape.width, io.shape.height, io.shape.channels * out->images, 1};
   const SpatialShape aux_planes{io.auxiliary_shape->width, io.auxiliary_shape->height,
-                                io.auxiliary_shape->channels * io.auxiliary_shape->images, 1};
+                                io.auxiliary_shape->channels * out->images, 1};
   const SpatialShape out_planes{out->width, out->height, out->channels * out->images, 1};
   ref.segments = {{.rows = static_cast<std::uint32_t>(io.shape.width * io.shape.height)}};
-  ref.stream = ToChannelRows(io.input, in_planes);
-  ref.side = ToChannelRows(io.auxiliary, aux_planes);
+  ref.stream = ToChannelRows(in_span, in_planes);
+  ref.side = ToChannelRows(aux_span, aux_planes);
   if (auto r = io.instance.def->reference(ref); !r) return r;
   io.output = FromChannelRows(ref.stream, out_planes);
   return {};
@@ -610,7 +654,7 @@ const SpatialOps kConditionRowsSpatial{.infer_shape = ConditionSpatialShape,
 const SpatialOps kConcatSpatial{.infer_shape = ConcatSpatialShape,
                                 .emit = EmitSpatialStream<>,
                                 .reference = ConcatSpatialReference,
-                                .max_nodes = 1};
+                                .max_nodes = 2};
 const SpatialOps kSliceSpatial{.infer_shape = SliceSpatialShape,
                                .emit = EmitSpatialStream<>,
                                .reference = SliceSpatialReference,

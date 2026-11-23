@@ -36,6 +36,7 @@ class ImageWavePolicy {
   struct Key {
     std::string model;
     std::uint32_t width = 0, height = 0, steps = 0;
+    bool is_edit = false;
     auto operator<=>(const Key&) const = default;
   };
   // The wave's measured gain a speed feature needs (AGENTS.md rule 11).

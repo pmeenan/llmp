@@ -6238,5 +6238,57 @@ TEST(Components, ConvSpatialSupportsAsymmetricPadAndTemporalSum) {
   }
 }
 
+TEST(Components, ConcatSpatialBroadcastsSingleImagePrefixAcrossBatch) {
+  const ComponentDef* def = Find("concat.spatial", 1);
+  ASSERT_NE(def, nullptr);
+  ASSERT_NE(def->spatial, nullptr);
+  for (const std::int64_t axis : {1, 2}) {
+    spec::ComponentRef ref{
+        .kind = "concat.spatial", .version = 1, .params = {{"axis", axis}}};
+    auto params = Params::Of(def->params, ref);
+    ASSERT_TRUE(params.has_value()) << params.error();
+    Instance inst{
+        .def = def, .ref = &ref, .params = std::move(*params), .stage = {}, .site = Site::kLayer};
+    const SpatialShape lhs = axis == 1 ? SpatialShape{1, 3, 4, 1} : SpatialShape{1, 2, 3, 1};
+    const SpatialShape rhs = axis == 1 ? SpatialShape{1, 2, 4, 3} : SpatialShape{1, 2, 5, 3};
+    auto out_shape = def->spatial->infer_shape(inst, lhs, rhs);
+    ASSERT_TRUE(out_shape.has_value()) << out_shape.error();
+    EXPECT_EQ(out_shape->images, 3U);
+    EXPECT_EQ(out_shape->height, axis == 1 ? 5U : 2U);
+    EXPECT_EQ(out_shape->channels, axis == 1 ? 4U : 8U);
+
+    std::vector<double> lhs_vals(static_cast<std::size_t>(*SpatialElements(lhs)));
+    std::vector<double> rhs_vals(static_cast<std::size_t>(*SpatialElements(rhs)));
+    for (std::size_t i = 0; i < lhs_vals.size(); ++i) lhs_vals[i] = static_cast<double>(i + 1);
+    for (std::size_t i = 0; i < rhs_vals.size(); ++i) rhs_vals[i] = 100.0 + static_cast<double>(i);
+
+    SpatialRefIO io{.instance = inst,
+                    .shape = lhs,
+                    .input = lhs_vals,
+                    .auxiliary = rhs_vals,
+                    .auxiliary_shape = rhs};
+    ASSERT_TRUE(def->spatial->reference(io).has_value());
+    ASSERT_EQ(io.output.size(), static_cast<std::size_t>(*SpatialElements(*out_shape)));
+
+    // Verify each image n in [0..2] has identical broadcast prefix from lhs and its own rhs slice.
+    const std::size_t out_per_img = io.output.size() / 3;
+    const std::size_t rhs_per_img = rhs_vals.size() / 3;
+    for (std::size_t n = 0; n < 3; ++n) {
+      SpatialRefIO solo{.instance = inst,
+                        .shape = lhs,
+                        .input = lhs_vals,
+                        .auxiliary = std::span<const double>(rhs_vals).subspan(
+                            n * rhs_per_img, rhs_per_img),
+                        .auxiliary_shape = SpatialShape{rhs.width, rhs.height, rhs.channels, 1}};
+      ASSERT_TRUE(def->spatial->reference(solo).has_value());
+      ASSERT_EQ(solo.output.size(), out_per_img);
+      for (std::size_t k = 0; k < out_per_img; ++k) {
+        EXPECT_DOUBLE_EQ(io.output[(n * out_per_img) + k], solo.output[k])
+            << "axis=" << axis << " image=" << n << " idx=" << k;
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

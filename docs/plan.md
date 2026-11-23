@@ -1580,8 +1580,17 @@ live LLM step graph) and the remaining open M3.5 items close:
         (`ImageGenerationServing.NImagesAreTheSingleImagesOfConsecutiveSeeds`, real Qwen-Image-2.1
         weights through `Server::Start`: image i of n = 3 byte-equal to the n = 1 image of its
         seed, a seed reproducible; the n = 1 path is the one `image_generation_gpu_test` gates
-        against the reference fixture). Seeds above INT64_MAX do not round-trip through the
-        int64 seed parsers (open, with the image wave).
+        against the reference fixture).
+      - *P7a (2026-11-22, [report](experiments/m35-p7a/README.md)):* Qwen-Image-2.1 edits on
+        `/v1/images/edits` and `/sdapi/v1/img2img` (Qwen3-VL vision tower + VAE encoder +
+        block-causal edit denoiser, 23.057 dB PSNR vs upstream `diffusers`).
+      - *P7b (2026-11-22, [report](experiments/m35-p7b/README.md)):* batched `n > 1` edit waves on
+        Qwen-Image-2.1 via shared `concat.spatial` image-axis broadcasting (VAE encoder, vision
+        tower and text encoder run once per wave; edit `n=3` 56.07–59.58 dB vs solo; 20-step Edit
+        speedup 1.14× at 256² `n=2`, 1.10× at 256² `n=4`, 1.05× at 512² `n=2`, 1.10× at 512² `n=4`
+        on `spark-b`), per-mode `ImageWavePolicy` (`is_edit`), and full 64-bit unsigned seed
+        round-tripping above `INT64_MAX`. `Ming-Image-0.1-Design` remains open (checkpoint archived;
+        needs BailingMM2 MoE + Qwen2 connector + 5-component composition + reference oracle).
       - *IMGB (2026-11-21, [report](experiments/m35-image-batching/README.md); not landed):*
         concurrent image requests and one request's `n` images denoise as one wave (images
         axis of the denoiser, port views, padded prompts, halving on room); every batched

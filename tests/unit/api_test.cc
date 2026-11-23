@@ -8849,3 +8849,42 @@ TEST(ApiMediaRoutes, QwenImageEditPromptRendererAndSdImg2ImgIgnoredDenoisingStre
   EXPECT_NEAR(parsed->denoising_strength, 0.65f, 1e-4f);
   EXPECT_NE(std::ranges::find(parsed->ignored, "denoising_strength"), parsed->ignored.end());
 }
+
+TEST(ApiMediaRoutes, Unsigned64BitSeedsRoundTripAboveInt64Max) {
+  constexpr std::uint64_t kHighSeed = (std::uint64_t{1} << 63U) + 4242U;
+  // OpenAI /v1/images/generations
+  {
+    const std::string body =
+        std::format(R"({{"model":"image","prompt":"a fox","n":3,"seed":{}}})", kHighSeed);
+    auto req = api::ParseImageGenerationRequest(body, nullptr, /*is_edit=*/false);
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    ASSERT_TRUE(req->seed.has_value());
+    EXPECT_EQ(*req->seed, kHighSeed);
+  }
+  // SD WebUI /sdapi/v1/txt2img: high unsigned seed + -1 random sentinel
+  {
+    const std::string body =
+        std::format(R"({{"prompt":"a fox","batch_size":2,"seed":{}}})", kHighSeed);
+    auto req = api::ParseSdWebUiRequest(body, nullptr, /*is_img2img=*/false, "image");
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    ASSERT_TRUE(req->seed.has_value());
+    EXPECT_EQ(*req->seed, kHighSeed);
+
+    api::ImageGenerationResult res;
+    res.b64_images = {"AA==", "BB=="};
+    res.seed = kHighSeed;
+    res.seeds = {kHighSeed, kHighSeed + 1U};
+    res.width = 512;
+    res.height = 512;
+    const std::string formatted = api::FormatSdWebUiResponse(*req, res);
+    EXPECT_NE(formatted.find(std::format(R"("seed":{})", kHighSeed)), std::string::npos);
+    EXPECT_NE(formatted.find(std::format(R"("all_seeds":[{},{}])", kHighSeed, kHighSeed + 1U)),
+              std::string::npos);
+  }
+  {
+    auto req = api::ParseSdWebUiRequest(R"({"prompt":"a fox","seed":-1})", nullptr,
+                                        /*is_img2img=*/false, "image");
+    ASSERT_TRUE(req.has_value()) << req.error().message;
+    EXPECT_FALSE(req->seed.has_value());
+  }
+}

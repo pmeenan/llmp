@@ -200,8 +200,8 @@ plan routes to the owner although rule 3 would not.
 | P6a | Qwen3-TTS (talker + code2wav; shared with Omni's), voice cache, TTFA | L | F, X | after C7; PIPE | no | frontier |
 | P6b | Breeze-TTS-2 | L | F | after P6a (codec/depth decoder reuse **(inf)**) | no | frontier |
 | P6c | Kokoro-82M (misaki G2P native; espeak-ng fallback in the copyleft tier, D-080) | L | F | I1 cumsum/interp/LSTM; pickle import exists | copyleft module already allowed by D-080 | frontier |
-| P7a | Qwen-Image edits (`/v1/images/edits`, `/sdapi/v1/img2img`) | M-L | F | reference-image tower (P3b-1 family **(inf)**); ImgPin first so the image gate is citable | no | frontier |
-| P7b | Image batched waves (`n > 1` itself serves, C8-N); Ming-Image-0.1-Design composition (RGBA) | L | F, X | after P7a | no | frontier |
+| P7a (done a2693222) | Qwen-Image edits (`/v1/images/edits`, `/sdapi/v1/img2img`) | M-L | F | reference-image tower (P3b-1 family **(inf)**); ImgPin first so the image gate is citable | no | frontier |
+| P7b (Qwen-Image waves done; Ming-Image open) | Image batched waves (`n > 1` T2I IMGB + Edit waves P7b: 56.07–59.58 dB vs solo, 1.05–1.14× at 256²/512² `n=2/4`, uint64 seeds); Ming-Image-0.1-Design composition (RGBA, open: needs BailingMM2 MoE + Qwen2 connector + 5-component pipeline + reference oracle) | L | F, X | after P7a | no | frontier |
 | P8 | MiniMax H3 text/image-to-video on `/v1/videos` jobs; MP4 result spill (moved from MediaAPI) | L | F | after P5/P7 phase sharing | no (license informational, D-087) | frontier |
 | StoredImgSpec | Stored per-geometry image spec (with U8; carried from M3.6) | M | C, F | with P7a/P7b | no | frontier |
 | IC6 | Closeout: full all-models sweep (split across both Sparks), `cpu` preset build, `check:full`/`check:spark`, TensorFold re-pin, support matrix, M3.5 record | L | X (both hosts), W | everything | commit of record only (standing auth) | frontier orch, worker runs |

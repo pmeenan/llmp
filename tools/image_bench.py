@@ -32,9 +32,11 @@ import json
 import pathlib
 import shutil
 import statistics
+import struct
 import sys
 import threading
 import time
+import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import speed_gate as sg  # noqa: E402
@@ -61,13 +63,34 @@ def parse_cells(text: str) -> list[tuple[int, int]]:
     return cells
 
 
-def generate(port: int, body: dict, out: dict, start: threading.Barrier) -> None:
+def make_edit_fixture_b64(width: int = 256, height: int = 256) -> str:
+    """Deterministic RGB PNG: centered red square on pale background (matches P7a)."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = bytearray()
+    x0, x1 = width // 4, (3 * width) // 4
+    y0, y1 = height // 4, (3 * height) // 4
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            if x0 <= x < x1 and y0 <= y < y1:
+                raw.extend((220, 30, 30))
+            else:
+                raw.extend((240, 240, 240))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
+def generate(port: int, path: str, body: dict, out: dict, start: threading.Barrier) -> None:
     payload = json.dumps(body)
     start.wait()
     sent = time.monotonic()
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3600)
-        conn.request("POST", "/v1/images/generations", payload,
+        conn.request("POST", path, payload,
                      {"Content-Type": "application/json"})
         resp = conn.getresponse()
         data = resp.read()
@@ -84,15 +107,23 @@ def generate(port: int, body: dict, out: dict, start: threading.Barrier) -> None
 
 
 def run_pass(port: int, model: str, concurrency: int, n: int, size: str, steps: int,
-             seed_base: int) -> dict:
+             seed_base: int, edit_b64: str | None = None) -> dict:
     start = threading.Barrier(concurrency)
     outs: list[dict] = [{} for _ in range(concurrency)]
     threads = []
+    path = "/v1/images/edits" if edit_b64 is not None else "/v1/images/generations"
     for k in range(concurrency):
-        body = {"model": model, "prompt": PROMPTS[k % len(PROMPTS)], "n": n, "size": size,
-                "num_inference_steps": steps, "seed": seed_base + 1000 * k,
-                "response_format": "b64_json"}
-        threads.append(threading.Thread(target=generate, args=(port, body, outs[k], start)))
+        if edit_b64 is not None:
+            body = {"model": model,
+                    "prompt": "Change the red square to blue, preserve the pale background.",
+                    "image": edit_b64, "n": n, "size": size,
+                    "num_inference_steps": steps, "seed": seed_base + 1000 * k,
+                    "response_format": "b64_json"}
+        else:
+            body = {"model": model, "prompt": PROMPTS[k % len(PROMPTS)], "n": n, "size": size,
+                    "num_inference_steps": steps, "seed": seed_base + 1000 * k,
+                    "response_format": "b64_json"}
+        threads.append(threading.Thread(target=generate, args=(port, path, body, outs[k], start)))
     for t in threads:
         t.start()
     for t in threads:
@@ -119,22 +150,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, mode=0o700)
     env = sg.parse_runtime_env(args.runtime_env)
     sg.check_runtime_env(runtime, env)
+    installed = str(pathlib.Path(args.installed).expanduser()) if args.installed else f"{{share}}/{sg.V1_STORE}"
     template = ('schema_version = 2\n[storage]\ndata_dir = "{data}"\n'
-                f'installed = "{{share}}/{sg.V1_STORE}"\n'
+                f'installed = "{installed}"\n'
                 '[client]\nbind = ["loopback"]\nport = {port}\n'
                 + pathlib.Path(args.models_toml).read_text())
     config = run_dir / "node.toml"
     config.write_text(sg.render_config(template, share, run_dir / "data", args.port))
+    edit_b64 = make_edit_fixture_b64() if args.edit else None
     record = {"label": args.label, "runtime": str(runtime), "runtime_sha256": sg.sha256_file(runtime),
               "runtime_env": env, "models_toml": pathlib.Path(args.models_toml).read_text(),
-              "host": sg.host_facts(), "size": args.size, "steps": args.steps, "cells": []}
+              "host": sg.host_facts(), "size": args.size, "steps": args.steps,
+              "mode": "edit" if args.edit else "t2i", "cells": []}
     service = sg.Service(runtime, config, run_dir, args.port, env)
     sampler = sg.MemorySampler()
     try:
         record["ready_s"] = service.wait_ready()
         for concurrency, n in parse_cells(args.cells):
             passes = [run_pass(args.port, args.model, concurrency, n, args.size, args.steps,
-                               args.seed) for _ in range(1 + args.repeats)]
+                               args.seed, edit_b64) for _ in range(1 + args.repeats)]
             record["cells"].append({"cell": f"{concurrency}x{n}", "passes": passes})
             print(json.dumps({"cell": f"{concurrency}x{n}",
                               "images_s": [round(p["images_s"], 4) for p in passes],
@@ -172,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run")
     run.add_argument("--runtime", required=True)
     run.add_argument("--share", default="~/.local/share/llmp")
+    run.add_argument("--installed", default="")
     run.add_argument("--models-toml", required=True)
     run.add_argument("--model", required=True)
     run.add_argument("--out", required=True)
@@ -182,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--steps", type=int, default=20)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--repeats", type=int, default=2)
+    run.add_argument("--edit", action="store_true")
     run.add_argument("--label", default="")
     run.set_defaults(func=cmd_run)
     summary = sub.add_parser("summary")
