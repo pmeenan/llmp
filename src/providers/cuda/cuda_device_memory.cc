@@ -164,6 +164,7 @@ class CudaDeviceMemory final : public VmmProvider {
       return {};
     }
     if (host) {
+      // NOLINTNEXTLINE(performance-no-int-to-ptr): host VMM address.
       std::memset(reinterpret_cast<void*>(address), 0xa5, size.value());
       return {};
     }
@@ -266,6 +267,7 @@ std::expected<std::unique_ptr<VmmProvider>, Failure> OpenDeviceMemory(int ordina
   }
   auto memory =
       std::make_unique<CudaDeviceMemory>(device, context, std::move(classes), Bytes(common));
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read once when opening the device.
   if (const char* env = std::getenv("LLMP_POISON_ON_REMAP");
       env != nullptr && std::string_view(env) == "1") {
     memory->SetPoisonOnRemap(true);

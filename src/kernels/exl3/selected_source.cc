@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <print>
 #include <span>
 #include <string>
 #include <string_view>
@@ -232,7 +233,8 @@ CoopLayout CoopScratch(int experts, int used, int tokens, int width, int hidden,
                        bool f32, bool has_bias) {
   const auto slots = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
   const auto rows = static_cast<std::uint64_t>(CoopSlots(used));
-  const auto w = static_cast<std::uint64_t>(width), f = static_cast<std::uint64_t>(hidden);
+  const auto w = static_cast<std::uint64_t>(width);
+  const auto f = static_cast<std::uint64_t>(hidden);
   const auto lw = static_cast<std::uint64_t>(logical_width > 0 ? logical_width : width);
   CoopLayout l;
   std::uint64_t at = 0;
@@ -284,7 +286,7 @@ int HeavyExpertRows(format::Codebook codebook) {
     if (view.empty() || parsed.ec != std::errc{} || parsed.ptr != view.data() + view.size() ||
         rows < 0 || rows > kMoeFusedMaxAssignments) {
       // A mistyped A/B arm must not silently run the policy.
-      std::fprintf(stderr, "LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS='%s' is 0 (off) or a row count\n",
+      std::println(stderr, "LLMP_DIAGNOSTIC_EXL3_MOE_HEAVY_ROWS='{}' is 0 (off) or a row count",
                    text);
       std::abort();
     }
@@ -300,7 +302,8 @@ FusedLayout FusedScratch(int experts, int used, int tokens, int width, int hidde
                          int groups) {
   const auto a = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
   const auto e = static_cast<std::uint64_t>(experts);
-  const auto w = static_cast<std::uint64_t>(width), f = static_cast<std::uint64_t>(hidden);
+  const auto w = static_cast<std::uint64_t>(width);
+  const auto f = static_cast<std::uint64_t>(hidden);
   const auto temp = static_cast<std::uint64_t>(groups) * static_cast<std::uint64_t>(kMoeFusedRows);
   FusedLayout l;
   std::uint64_t at = 0;
@@ -365,11 +368,11 @@ class Call final : public SelectedCall {
       const auto table_stride = Align(pairs * sizeof(std::uint64_t));
       const auto pair_input = Align(pairs * static_cast<unsigned>(k) * 2U);
       const bool needs_x_prep = convert_input || (tokens > 1 && x_lanes == 1);
-      return 3 * table_stride + (needs_x_prep ? pair_input : 0) + pair_input;
+      return (3 * table_stride) + (needs_x_prep ? pair_input : 0) + pair_input;
     }
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
     const auto conversion = convert_input ? input : 0;
-    if (kind == Kind::kMulti) return 256 + input * 2;
+    if (kind == Kind::kMulti) return 256 + (input * 2);
     if (kind == Kind::kGemm || kind == Kind::kGemv) return conversion + input;
     const auto slice = Align(static_cast<std::uint64_t>(k) *
                              static_cast<unsigned>(std::min(n, kReconstructSliceColumns)) * 2U);
@@ -409,8 +412,8 @@ class Call final : public SelectedCall {
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
       return 2 + (convert_input ? 1U : 0U);  // includes lazy lock zeroing
     return 1U + (convert_input ? 1U : 0U) +
-           2U * static_cast<unsigned>((n + kReconstructSliceColumns - 1) /
-                                      kReconstructSliceColumns) +
+           (2U *
+            static_cast<unsigned>((n + kReconstructSliceColumns - 1) / kReconstructSliceColumns)) +
            (kind == Kind::kFused ? 0U : 2U);
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
@@ -431,7 +434,8 @@ class Call final : public SelectedCall {
       if (!tensor) return false;
       const auto facts = tensor.facts();
       if (!facts.data) return false;
-      const auto base = AddressOf(facts), bytes = facts.bytes;
+      const auto base = AddressOf(facts);
+      const auto bytes = facts.bytes;
       if (base + bytes < base) return false;
       return base >= scratch.base ? base - scratch.base >= scratch.bytes
                                   : scratch.base - base >= bytes;
@@ -475,8 +479,10 @@ class Call final : public SelectedCall {
       // The prepare kernel zeroes y before the kernels read the inputs.
       const auto apart = [](const TensorRef& a, const TensorRef& b) {
         if (!a || !b) return true;
-        const auto af = a.facts(), bf = b.facts();
-        const auto ab = AddressOf(af), bb = AddressOf(bf);
+        const auto af = a.facts();
+        const auto bf = b.facts();
+        const auto ab = AddressOf(af);
+        const auto bb = AddressOf(bf);
         return ab + af.bytes <= bb || bb + bf.bytes <= ab;
       };
       if (!apart(y, x) || !apart(y, ids) || !apart(y, routing) || !apart(y, scale) ||
@@ -625,8 +631,10 @@ class Call final : public SelectedCall {
         return Reject("EXL3 routed scratch overlaps an actual operand");
       if (kind == Kind::kGrouped) {
         const auto apart = [](const TensorRef& a, const TensorRef& b) {
-          const auto af = a.facts(), bf = b.facts();
-          const auto ab = AddressOf(af), bb = AddressOf(bf);
+          const auto af = a.facts();
+          const auto bf = b.facts();
+          const auto ab = AddressOf(af);
+          const auto bb = AddressOf(bf);
           return ab + af.bytes <= bb || bb + bf.bytes <= ab;
         };
         if (!apart(y, x) || !apart(y, ids))
@@ -689,11 +697,11 @@ class Call final : public SelectedCall {
                        .x = Address(x),
                        .x_lanes = x_lanes,
                        .x_is_f32 = convert_input,
-                       .x_prepared = needs_x_prep ? scratch.base + 3 * table_stride : 0,
+                       .x_prepared = needs_x_prep ? scratch.base + (3 * table_stride) : 0,
                        .trellis_table = scratch.base,
                        .suh_table = scratch.base + table_stride,
-                       .svh_table = scratch.base + 2 * table_stride,
-                       .a_had = scratch.base + 3 * table_stride + (needs_x_prep ? pair_input : 0),
+                       .svh_table = scratch.base + (2 * table_stride),
+                       .a_had = scratch.base + (3 * table_stride) + (needs_x_prep ? pair_input : 0),
                        .y = Address(y),
                        .output = output};
       bound->multi_plan = multi_plan;
@@ -820,8 +828,8 @@ class Call final : public SelectedCall {
         const ReconGemmOperands product{
             .w = bound->recon.w,
             .x = fused ? bound->recon.x : bound->recon.xh,
-            .y = bound->recon.y + static_cast<std::uint64_t>(column) *
-                                      static_cast<std::uint64_t>(OutputBytes(output)),
+            .y = bound->recon.y + (static_cast<std::uint64_t>(column) *
+                                   static_cast<std::uint64_t>(OutputBytes(output))),
             .m = rows,
             .k = k,
             .n = algorithm.n,
@@ -843,8 +851,8 @@ class Call final : public SelectedCall {
   bool row_tiles = false;
   const execution::Implementation* native;
   base::Sha256Digest identity;
-  std::vector<TensorRef> second_parts{};
-  TensorRef second_y{};
+  std::vector<TensorRef> second_parts;
+  TensorRef second_y;
   MultiGemmPlan multi_plan{};
   GemvPlan gemv{};
   int rows = 0, k = 0, n = 0, logical_k = 0, logical_n = 0, bits = 0;
@@ -857,9 +865,9 @@ class Call final : public SelectedCall {
   int groups = 0;
   int heavy_rows = 0;
   std::array<std::array<std::uint64_t, 3>, 3> coop_pitches{};
-  TensorRef routing{};
-  TensorRef scale{};
-  TensorRef g_bias{}, u_bias{}, d_bias{};
+  TensorRef routing;
+  TensorRef scale;
+  TensorRef g_bias, u_bias, d_bias;
   bool bias_f32 = false;
   std::uint64_t routing_stride = 0;
   int bits_down = 0, activation = 0;
@@ -869,11 +877,11 @@ class Call final : public SelectedCall {
   format::Codebook codebook = format::Codebook::kNone;
   bool half_bit = false;
   Output output = Output::kF16;
-  std::vector<TensorRef> parts{};
-  TensorRef x{};
-  TensorRef ids{};
-  TensorRef y{};
-  TensorRef bias{};
+  std::vector<TensorRef> parts;
+  TensorRef x;
+  TensorRef ids;
+  TensorRef y;
+  TensorRef bias;
   GemmPlan plan{};
   std::vector<LtAlgorithm> algorithms;
 };
@@ -982,8 +990,11 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
   constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
   if (w->ne[0] != 0) {
     if (!x || !ids) return false;
-    const std::uint64_t k = w->ne[0], n = w->ne[1], experts = w->ne[2];
-    const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
+    const std::uint64_t k = w->ne[0];
+    const std::uint64_t n = w->ne[1];
+    const std::uint64_t experts = w->ne[2];
+    const std::uint64_t used = ids->ne[0];
+    const std::uint64_t tokens = ids->ne[1];
     std::uint64_t pairs = 0;
     if (__builtin_mul_overflow(used, tokens, &pairs) || k < kSideMin || n < kSideMin ||
         k > kSideMax || n > kSideMax || k % kSideMin != 0 || n % kSideMin != 0 || experts < 1 ||
@@ -1005,7 +1016,7 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
          !packed(*y, y->encoding == format::Encoding::kF32 ? 4 : 2))) {
       return false;
     }
-    if ((k / 16) * (n / 16) * (16ULL * w->params.k_bits + (w->params.half_bit ? 8ULL : 0ULL)) >
+    if ((k / 16) * (n / 16) * ((16ULL * w->params.k_bits) + (w->params.half_bit ? 8ULL : 0ULL)) >
             kIntMax ||
         pairs * k > kIntMax || pairs * n > kIntMax) {
       return false;
@@ -1015,7 +1026,7 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
   return query.k >= kSideMin && query.n >= kSideMin && query.k <= kSideMax && query.n <= kSideMax &&
          query.rows >= 1 && query.rows <= static_cast<std::uint64_t>(kMaxRoutedPairs) &&
          (query.k / 16) * (query.n / 16) *
-                 (16ULL * w->params.k_bits + (w->params.half_bit ? 8ULL : 0ULL)) <=
+                 ((16ULL * w->params.k_bits) + (w->params.half_bit ? 8ULL : 0ULL)) <=
              kIntMax &&
          query.rows * query.k <= kIntMax && query.rows * query.n <= kIntMax;
 }
@@ -1117,20 +1128,26 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
   // the widths beyond whole 128-wide blocks), also for a shape-free query.
   if (prefill) {
     const auto half_bits = [](const execution::OperandFormat& o) {
-      return 2 * static_cast<int>(o.params.k_bits) + (o.params.half_bit ? 1 : 0);
+      return (2 * static_cast<int>(o.params.k_bits)) + (o.params.half_bit ? 1 : 0);
     };
-    const int cb = g->params.codebook == format::Codebook::kMcg    ? 1
-                   : g->params.codebook == format::Codebook::kMul1 ? 2
-                                                                   : 0;
+    int cb = 0;
+    if (g->params.codebook == format::Codebook::kMcg) {
+      cb = 1;
+    } else if (g->params.codebook == format::Codebook::kMul1) {
+      cb = 2;
+    }
     if (cb == 0 ||
         !llmp_exl3::MoeFusedSupported(half_bits(*g), half_bits(*u), half_bits(*d), cb, 128, 128))
       return false;
   }
   if (g->ne[0] == 0) return query.n % kHadamardBlock == 0;
-  const std::uint64_t width = g->ne[0], hidden = g->ne[1], experts = g->ne[2];
+  const std::uint64_t width = g->ne[0];
+  const std::uint64_t hidden = g->ne[1];
+  const std::uint64_t experts = g->ne[2];
   const std::uint64_t logical_width = x->ne[0];
   const std::uint64_t logical_hidden = params.hidden;
-  const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
+  const std::uint64_t used = ids->ne[0];
+  const std::uint64_t tokens = ids->ne[1];
   const auto side = [](std::uint64_t v) {
     return v >= static_cast<std::uint64_t>(kHadamardBlock) &&
            v <= static_cast<std::uint64_t>(kMaxDimension) && v % kHadamardBlock == 0;
@@ -1173,15 +1190,15 @@ bool AcceptsRoutedExperts(const execution::CapabilityQuery& query, bool prefill)
        !packed(*y, 4)))
     return false;
   for (const auto* weight : {g, d}) {
-    const std::uint64_t k = weight->ne[0], n = weight->ne[1];
+    const std::uint64_t k = weight->ne[0];
+    const std::uint64_t n = weight->ne[1];
     if ((k / 16) * (n / 16) *
-            (16ULL * weight->params.k_bits + (weight->params.half_bit ? 8ULL : 0ULL)) >
+            ((16ULL * weight->params.k_bits) + (weight->params.half_bit ? 8ULL : 0ULL)) >
         static_cast<std::uint64_t>(INT32_MAX))
       return false;
   }
   // The kernel indexes the F16 input as int token * W (exl3_moe_kernel).
-  if (prefill && width * tokens > static_cast<std::uint64_t>(INT32_MAX)) return false;
-  return true;
+  return !prefill || width * tokens <= static_cast<std::uint64_t>(INT32_MAX);
 }
 bool AcceptsCoop(const execution::CapabilityQuery& query) {
   return AcceptsRoutedExperts(query, false);
@@ -1276,13 +1293,13 @@ std::expected<RoutedParts, Failure> RoutedPhysicalParts(const SelectedOperand& o
     const std::uint64_t single = extent->readable;
     std::uint64_t pitch = single;
     std::uint64_t expected_bytes = 0;
-    const bool two_dim = facts.ne[0] == static_cast<std::int64_t>(single) &&
-                         facts.ne[1] == static_cast<std::int64_t>(experts) && facts.ne[2] == 1 &&
+    const bool two_dim = std::cmp_equal(facts.ne[0], single) &&
+                         std::cmp_equal(facts.ne[1], experts) && facts.ne[2] == 1 &&
                          facts.ne[3] == 1 && facts.nb[0] == 1 && facts.nb[1] >= single;
     const bool one_dim = !__builtin_mul_overflow(single, experts, &expected_bytes) &&
-                         facts.ne[0] == static_cast<std::int64_t>(expected_bytes) &&
-                         facts.ne[1] == 1 && facts.ne[2] == 1 && facts.ne[3] == 1 &&
-                         facts.nb[0] == 1 && facts.bytes == expected_bytes;
+                         std::cmp_equal(facts.ne[0], expected_bytes) && facts.ne[1] == 1 &&
+                         facts.ne[2] == 1 && facts.ne[3] == 1 && facts.nb[0] == 1 &&
+                         facts.bytes == expected_bytes;
     if (two_dim) {
       pitch = experts > 1 ? facts.nb[1] : single;
       if (__builtin_mul_overflow(experts - 1, facts.nb[1], &expected_bytes) ||
@@ -1306,7 +1323,7 @@ std::expected<RoutedParts, Failure> RoutedPhysicalParts(const SelectedOperand& o
 // (exl3_gemv_cfg and exl3_gemv_try_launch; none where it keeps the GEMM kernel).
 std::optional<GemvPlan> GemvPlanAt(const GemvCapacity& capacity, format::Codebook codebook,
                                    int rows, int k, int n, int bits, Output output) {
-  const auto rate = std::ranges::find(kGemvVariants, Variant{bits, codebook});
+  const auto* const rate = std::ranges::find(kGemvVariants, Variant{bits, codebook});
   if (rows < 1 || rows > 8 || rate == kGemvVariants.end()) return {};
   const auto& counts = capacity.blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
                                       [output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
@@ -1334,16 +1351,13 @@ GenericGemvDevices& GenericGemv() {
 // the weight's size (validate.h DeviceCrossover): above the row tiles from
 // the weight's crossover, below every packed path before it.
 std::uint16_t FusedAtDeviceCrossover(const execution::CapabilityQuery& q) {
-  return q.rows >= static_cast<std::uint64_t>(DeviceCrossover(q.arch, q.k, q.n).fused) ? 4 : 0;
+  return std::cmp_greater_equal(q.rows, DeviceCrossover(q.arch, q.k, q.n).fused) ? 4 : 0;
 }
 // The generic unfused reconstruction likewise, within the weight's own
 // unfused range only.
 std::uint16_t UnfusedAtDeviceCrossover(const execution::CapabilityQuery& q) {
   const ReconstructCrossover at = DeviceCrossover(q.arch, q.k, q.n);
-  return q.rows >= static_cast<std::uint64_t>(at.reconstruct) &&
-                 q.rows < static_cast<std::uint64_t>(at.fused)
-             ? 4
-             : 0;
+  return std::cmp_greater_equal(q.rows, at.reconstruct) && std::cmp_less(q.rows, at.fused) ? 4 : 0;
 }
 
 // A pinned source's tuned unfused reconstruction (GB10 only) ranks above the
@@ -1361,7 +1375,7 @@ std::uint16_t PinnedUnfusedPriority(const execution::CapabilityQuery& q) {
 
 bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
   auto& devices = GenericGemv();
-  const std::lock_guard lock(devices.mutex);
+  const std::scoped_lock lock(devices.mutex);
   if (devices.broad == nullptr || !devices.broad(q)) return false;
   const execution::OperandFormat* weight = nullptr;
   const execution::OperandFormat* output = nullptr;
@@ -1437,21 +1451,22 @@ class Source final : public kernels::SelectedSource {
         declaration.variant += std::format("; GEMV arch{} SMs{}; occupancy counts {}",
                                            capacity_->arch, capacity_->sms, gemv_counts);
       }
+      std::uint32_t arch_bound = 121U;
+      if (defaults_) {
+        arch_bound = defaults_->arch;
+      } else if (capacity_) {
+        arch_bound = capacity_->arch;
+      }
       if (native_name == "exl3.bias_add") {
         declaration.capability =
             execution::Capability{.op = ir::Primitive(ir::Op::kAdd),
                                   .operands = kBiasRules,
-                                  .device = {.min_arch = defaults_   ? defaults_->arch
-                                                         : capacity_ ? capacity_->arch
-                                                                     : 121U,
-                                             .max_arch = defaults_   ? defaults_->arch
-                                                         : capacity_ ? capacity_->arch
-                                                                     : 121U},
+                                  .device = {.min_arch = arch_bound, .max_arch = arch_bound},
                                   .row_invariant = true,
                                   .capturable = true,
                                   .priority = 1,
                                   .accepts = &AcceptsBias};
-      } else {
+      } else if (declaration.capability) {
         auto& capability = *declaration.capability;
         capability.row_invariant = false;
         // Pair() writes adjacent F32 results; Linear() permits F16 or F32.
@@ -1468,14 +1483,20 @@ class Source final : public kernels::SelectedSource {
         // keeps the unfused path (PinnedUnfusedPriority).
         if (native_name.starts_with("exl3.linear.reconstruct")) {
           capability.priority = 5;
-          if (native_name == "exl3.linear.reconstruct")
+          if (native_name == "exl3.linear.reconstruct") {
             capability.priority_for = &PinnedUnfusedPriority;
-        } else
-          capability.shape.max_rows = native_name == "exl3.linear.gemv"          ? 8
-                                      : native_name == "exl3.multi_linear.mgemm" ? 32
-                                                                                 : 144;
+          }
+        } else {
+          if (native_name == "exl3.linear.gemv") {
+            capability.shape.max_rows = 8;
+          } else if (native_name == "exl3.multi_linear.mgemm") {
+            capability.shape.max_rows = 32;
+          } else {
+            capability.shape.max_rows = 144;
+          }
+        }
       }
-      if (defaults_ &&
+      if (defaults_ && declaration.capability &&
           (native_name == "exl3.linear.gemm" || native_name == "exl3.multi_linear.mgemm")) {
         auto& capability = *declaration.capability;
         capability.device = {.min_arch = defaults_->arch, .max_arch = defaults_->arch};
@@ -1486,7 +1507,7 @@ class Source final : public kernels::SelectedSource {
         // available; automatic rewrites need their own measured preference.
         capability.fusion_needs_measurement = native_name == "exl3.multi_linear.mgemm";
       }
-      if (native_name == "exl3.linear.gemv" && capacity_) {
+      if (native_name == "exl3.linear.gemv" && capacity_ && declaration.capability) {
         declaration.capability->device = {.min_arch = capacity_->arch, .max_arch = capacity_->arch};
       }
     }
@@ -1502,7 +1523,12 @@ class Source final : public kernels::SelectedSource {
         canonical_.erase(canonical_.begin() + static_cast<std::ptrdiff_t>(i));
         declarations_.erase(declarations_.begin() + static_cast<std::ptrdiff_t>(i));
       }
-      const std::uint32_t dev_arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 0U;
+      std::uint32_t dev_arch = 0U;
+      if (defaults_) {
+        dev_arch = defaults_->arch;
+      } else if (capacity_) {
+        dev_arch = capacity_->arch;
+      }
       // Past upstream's AUTO_RECONSTRUCT_THRESHOLD (144 rows; exl3.py, v1.6.6) ExLlamaV3
       // reconstructs the weights into F16 workspace and multiplies with cuBLAS, fused from
       // 1,024 rows; the generic source follows the device's crossover (DeviceCrossover,
@@ -1526,6 +1552,7 @@ class Source final : public kernels::SelectedSource {
         }
       }
       for (auto& declaration : declarations_) {
+        if (!declaration.capability) continue;
         if (declaration.name.ends_with(".linear.reconstruct")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = static_cast<std::uint64_t>(at.reconstruct);
@@ -1543,10 +1570,13 @@ class Source final : public kernels::SelectedSource {
           declaration.capability->needs_tuning = false;
           declaration.capability->priority = 3;
         } else {
-          declaration.capability->priority =
-              declaration.name.ends_with(".linear.gemv")
-                  ? 2
-                  : (declaration.name.ends_with(".linear.gemm") ? 1 : 0);
+          if (declaration.name.ends_with(".linear.gemv")) {
+            declaration.capability->priority = 2;
+          } else if (declaration.name.ends_with(".linear.gemm")) {
+            declaration.capability->priority = 1;
+          } else {
+            declaration.capability->priority = 0;
+          }
           if (declaration.name.ends_with(".linear.gemm") ||
               declaration.name.ends_with(".linear.gemv")) {
             declaration.capability->needs_tuning = false;
@@ -1555,7 +1585,7 @@ class Source final : public kernels::SelectedSource {
             // No pinned shapes here: offer the GEMV only where upstream's heuristic plans
             // it with the device's real counts, else the GEMM kernel takes the product.
             auto& devices = GenericGemv();
-            const std::lock_guard lock(devices.mutex);
+            const std::scoped_lock lock(devices.mutex);
             if (devices.broad == nullptr) devices.broad = declaration.capability->accepts;
             // One counts table per architecture, the newest source's: a process has one
             // device per architecture, and a first-wins entry kept the counts of whichever
@@ -1649,6 +1679,7 @@ class Source final : public kernels::SelectedSource {
           grouped_decl.capability->row_invariant = false;
           grouped_decl.capability->priority = 2;
           grouped_decl.capability->accepts = &AcceptsGrouped;
+          const std::string routed_variant = routed_decl.variant;
           canonical_.push_back(std::move(routed_canonical));
           declarations_.push_back(std::move(routed_decl));
           canonical_.push_back(std::move(grouped_canonical));
@@ -1665,7 +1696,7 @@ class Source final : public kernels::SelectedSource {
           execution::Implementation fused_decl = coop_decl;
           fused_decl.name = "exl3.device.moe.fused";
           fused_decl.variant =
-              routed_decl.variant +
+              routed_variant +
               "; fused prefill MoE (exl3_moe): expert groups of 8 blocks, rotation, gate/up, "
               "GLU, down and rotation an expert, 64/32/16-row tiles (mul1), slots gathered in k "
               "order" +
@@ -1711,16 +1742,18 @@ class Source final : public kernels::SelectedSource {
         auto companion = declarations_[i];
         companion.name += ".row_tiles";
         companion.variant += "; 32/48/64-row tiles past 16 rows, grid by row count";
-        companion.capability->row_invariant = false;
-        companion.capability->shape.min_rows = 17;
-        // The packed GEMM's to the device's largest crossover, where DevThresh
-        // timed them against the reconstructions; the multi-GEMM's (no
-        // reconstruction alternative) to D2's measured 144.
-        companion.capability->shape.max_rows =
-            declarations_[i].name.ends_with(".multi_linear.mgemm")
-                ? 144U
-                : static_cast<std::uint64_t>(DeviceCrossoverMost(defaults_->arch) - 1);
-        companion.capability->priority = 3;
+        if (companion.capability) {
+          companion.capability->row_invariant = false;
+          companion.capability->shape.min_rows = 17;
+          // The packed GEMM's to the device's largest crossover, where DevThresh
+          // timed them against the reconstructions; the multi-GEMM's (no
+          // reconstruction alternative) to D2's measured 144.
+          companion.capability->shape.max_rows =
+              declarations_[i].name.ends_with(".multi_linear.mgemm")
+                  ? 144U
+                  : static_cast<std::uint64_t>(DeviceCrossoverMost(defaults_->arch) - 1);
+          companion.capability->priority = 3;
+        }
         canonical_.push_back(canonical_[i]);
         declarations_.push_back(std::move(companion));
       }
@@ -1741,12 +1774,14 @@ class Source final : public kernels::SelectedSource {
       companion.variant += std::format(
           "; original packed F32 input; mandatory RN F16 scratch conversion; converter {}",
           InputConversionSourceIdentity());
-      companion.capability->operands =
-          is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
-                    : std::span<const execution::OperandRule>(kF32LinearRules);
-      // The conversion is one more kernel on the owned stream: the companion
-      // captures where its product does.
-      companion.capability->capturable = is_routed || declarations_[i].capability->capturable;
+      if (companion.capability) {
+        companion.capability->operands =
+            is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
+                      : std::span<const execution::OperandRule>(kF32LinearRules);
+        // The conversion is one more kernel on the owned stream: the companion
+        // captures where its product does.
+        companion.capability->capturable = is_routed || companion.capability->capturable;
+      }
       canonical_.push_back(canonical_[i]);
       declarations_.push_back(std::move(companion));
     }
@@ -1769,7 +1804,12 @@ class Source final : public kernels::SelectedSource {
     if ((defaults_ && arch != defaults_->arch) || (capacity_ && arch != capacity_->arch)) return {};
     const bool pinned_device =
         (!defaults_ || defaults_->sms == 48) && (!capacity_ || capacity_->sms == 48);
-    const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
+    int sms = 48;
+    if (defaults_) {
+      sms = defaults_->sms;
+    } else if (capacity_) {
+      sms = capacity_->sms;
+    }
     auto result = pinned_device ? ReconstructionTuning(arch) : std::vector<execution::TunedShape>{};
     for (auto& fact : result) fact.implementation = Name(fact.implementation);
     // A declaration this source dropped (the generic unfused reconstruction
@@ -1848,7 +1888,7 @@ class Source final : public kernels::SelectedSource {
                                     execution::IdentityOf(implementation));
     };
     if (selected->operation == ir::Primitive(ir::Op::kMatMulId)) {
-      const bool grouped = implementation.name.find(".grouped") != std::string::npos;
+      const bool grouped = implementation.name.contains(".grouped");
       return Routed(node, inputs, outputs, implementation.name.ends_with(".f32_input"),
                     make(grouped ? Kind::kGrouped : Kind::kRouted));
     }
@@ -1859,7 +1899,7 @@ class Source final : public kernels::SelectedSource {
     }
     if (name == "exl3.multi_linear.mgemm") {
       auto multi = make(Kind::kMulti);
-      multi->row_tiles = implementation.name.find(".row_tiles") != std::string::npos;
+      multi->row_tiles = implementation.name.contains(".row_tiles");
       return Pair(node, inputs, outputs, std::move(multi));
     }
     if (node.nout != 1 || outputs.size() != 1 || inputs.size() != 2)
@@ -1902,13 +1942,17 @@ class Source final : public kernels::SelectedSource {
         pp.reserved != decltype(pp.reserved){} ||
         pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){})
       return Reject("EXL3 product requires its native accumulation and no hint");
-    const Kind kind = name == "exl3.linear.gemv"          ? Kind::kGemv
-                      : name == "exl3.linear.gemm"        ? Kind::kGemm
-                      : name == "exl3.linear.reconstruct" ? Kind::kReconstruct
-                                                          : Kind::kFused;
+    Kind kind = Kind::kFused;
+    if (name == "exl3.linear.gemv") {
+      kind = Kind::kGemv;
+    } else if (name == "exl3.linear.gemm") {
+      kind = Kind::kGemm;
+    } else if (name == "exl3.linear.reconstruct") {
+      kind = Kind::kReconstruct;
+    }
     auto call = make(kind);
     call->convert_input = convert_input;
-    call->row_tiles = implementation.name.find(".row_tiles") != std::string::npos;
+    call->row_tiles = implementation.name.contains(".row_tiles");
     call->rows = static_cast<int>(x.desc.ne(1));
     call->k = static_cast<int>(w.desc.ne(0));
     call->n = static_cast<int>(w.desc.ne(1));
@@ -1929,13 +1973,27 @@ class Source final : public kernels::SelectedSource {
       if (!plan) return Reject("the frozen O profile does not select this GEMV");
       call->gemv = *plan;
     } else if (kind == Kind::kGemm) {
-      const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
-      const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
-      auto plan = generic_ ? DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k,
-                                             call->n, call->bits, call->output, false,
-                                             call->half_bit, call->row_tiles)
-                           : FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k,
-                                            call->n, call->bits, call->output, call->half_bit);
+      std::uint32_t arch = 121U;
+      if (defaults_) {
+        arch = defaults_->arch;
+      } else if (capacity_) {
+        arch = capacity_->arch;
+      }
+      int sms = 48;
+      if (defaults_) {
+        sms = defaults_->sms;
+      } else if (capacity_) {
+        sms = capacity_->sms;
+      }
+      std::expected<GemmPlan, std::string> plan = std::unexpected("no measured GEMM pin");
+      if (generic_) {
+        if (!defaults_) return Reject("generic EXL3 GEMM requires device defaults");
+        plan = DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n, call->bits,
+                               call->output, false, call->half_bit, call->row_tiles);
+      } else {
+        plan = FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k, call->n,
+                              call->bits, call->output, call->half_bit);
+      }
       if (!plan && defaults_)
         plan = DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n, call->bits,
                                call->output, false, call->half_bit, call->row_tiles);
@@ -1946,9 +2004,12 @@ class Source final : public kernels::SelectedSource {
     } else {
       const auto expected =
           kind == Kind::kFused ? LinearPath::kReconstructFused : LinearPath::kReconstruct;
-      const std::uint32_t path_arch = defaults_   ? defaults_->arch
-                                      : capacity_ ? capacity_->arch
-                                                  : 0U;
+      std::uint32_t path_arch = 0U;
+      if (defaults_) {
+        path_arch = defaults_->arch;
+      } else if (capacity_) {
+        path_arch = capacity_->arch;
+      }
       // The generic source's path for the weight's own size (DeviceCrossover).
       const LinearPath declared =
           DevicePath(path_arch, call->rows, static_cast<std::uint64_t>(call->k),
@@ -1965,9 +2026,12 @@ class Source final : public kernels::SelectedSource {
         if (!algorithms) return Reject(algorithms.error());
         call->algorithms = std::move(*algorithms);
       } else {
-        const std::uint32_t dev_arch = defaults_   ? defaults_->arch
-                                       : capacity_ ? capacity_->arch
-                                                   : 0U;
+        std::uint32_t dev_arch = 0U;
+        if (defaults_) {
+          dev_arch = defaults_->arch;
+        } else if (capacity_) {
+          dev_arch = capacity_->arch;
+        }
         if (dev_arch == 0U)
           return Reject("generic EXL3 reconstruction requires a queried device architecture");
         if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, call->rows, call->k,
@@ -1994,8 +2058,18 @@ class Source final : public kernels::SelectedSource {
         persistent.base + persistent.bytes < persistent.base)
       return Reject("EXL3 persistent locks lack their declared aligned workspace");
     const auto facts = providers::QueryDeviceFacts(device);
-    const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
-    const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
+    std::uint32_t arch = 121U;
+    if (defaults_) {
+      arch = defaults_->arch;
+    } else if (capacity_) {
+      arch = capacity_->arch;
+    }
+    int sms = 48;
+    if (defaults_) {
+      sms = defaults_->sms;
+    } else if (capacity_) {
+      sms = capacity_->sms;
+    }
     if (!facts || facts->architecture != arch * 10)
       return Reject("EXL3 source device differs from its queried architecture");
     if (defaults_) {
@@ -2046,8 +2120,11 @@ class Source final : public kernels::SelectedSource {
         !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits,
                       w.desc.format.params.half_bit))
       return Reject("routed EXL3 product has an unsupported encoding or layout");
-    const std::uint64_t k = w.desc.ne(0), n = w.desc.ne(1), experts = w.desc.ne(2);
-    const std::uint64_t used = ids.desc.ne(0), tokens = ids.desc.ne(1);
+    const std::uint64_t k = w.desc.ne(0);
+    const std::uint64_t n = w.desc.ne(1);
+    const std::uint64_t experts = w.desc.ne(2);
+    const std::uint64_t used = ids.desc.ne(0);
+    const std::uint64_t tokens = ids.desc.ne(1);
     std::uint64_t pairs = 0;
     if (__builtin_mul_overflow(used, tokens, &pairs) || k < kHadamardBlock || n < kHadamardBlock ||
         k > kMaxDimension || n > kMaxDimension || k % kHadamardBlock != 0 ||
@@ -2134,11 +2211,13 @@ class Source final : public kernels::SelectedSource {
         !dense(weights, format::Encoding::kF32) || !dense(out, format::Encoding::kF32) ||
         !ir::IsContiguous(out.desc))
       return Reject("the fused EXL3 MoE has an unsupported encoding or layout");
-    const std::uint64_t width = gate.desc.ne(0), hidden = gate.desc.ne(1),
-                        experts = gate.desc.ne(2);
+    const std::uint64_t width = gate.desc.ne(0);
+    const std::uint64_t hidden = gate.desc.ne(1);
+    const std::uint64_t experts = gate.desc.ne(2);
     const std::uint64_t logical_width = x.desc.ne(0);
     const std::uint64_t logical_hidden = params.hidden;
-    const std::uint64_t used = ids.desc.ne(0), tokens = ids.desc.ne(1);
+    const std::uint64_t used = ids.desc.ne(0);
+    const std::uint64_t tokens = ids.desc.ne(1);
     const auto side = [](std::uint64_t v) {
       return v >= static_cast<std::uint64_t>(kHadamardBlock) &&
              v <= static_cast<std::uint64_t>(kMaxDimension) && v % kHadamardBlock == 0;
@@ -2217,11 +2296,14 @@ class Source final : public kernels::SelectedSource {
     call->act_limit = params.glu.limit;
     call->output = Output::kF32;
     if (prefill) {
-      const int cb = call->codebook == format::Codebook::kMcg    ? 1
-                     : call->codebook == format::Codebook::kMul1 ? 2
-                                                                 : 0;
-      const int gu = 2 * call->bits + (call->half_bit ? 1 : 0);
-      const int d = 2 * call->bits_down + (call->half_down ? 1 : 0);
+      int cb = 0;
+      if (call->codebook == format::Codebook::kMcg) {
+        cb = 1;
+      } else if (call->codebook == format::Codebook::kMul1) {
+        cb = 2;
+      }
+      const int gu = (2 * call->bits) + (call->half_bit ? 1 : 0);
+      const int d = (2 * call->bits_down) + (call->half_down ? 1 : 0);
       if (cb == 0 || !llmp_exl3::MoeFusedSupported(gu, gu, d, cb, call->k, call->n))
         return Reject("the fused prefill MoE has no kernel for these rates, codebook or widths");
       call->groups = llmp_exl3::MoeFusedGroups(defaults_->sms);
@@ -2231,7 +2313,7 @@ class Source final : public kernels::SelectedSource {
       // experts are distinct, so an expert holds at most one row a token; were
       // they not, the fused kernel still takes every expert of a call without
       // the tier) and its kernels exist.
-      if (rows > 0 && tokens > static_cast<std::uint64_t>(rows) &&
+      if (rows > 0 && std::cmp_greater(tokens, rows) &&
           heavy::MaxHeavy(call->experts, used * tokens, rows) > 0 &&
           width * hidden <= static_cast<std::uint64_t>(INT32_MAX) &&
           llmp_exl3::ReconstructLiveKernel(UpstreamCodebook(call->codebook), call->bits,
@@ -2282,8 +2364,18 @@ class Source final : public kernels::SelectedSource {
     call->codebook = w.desc.format.params.codebook;
     call->half_bit = w.desc.format.params.half_bit;
     call->output = Output::kF32;
-    const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
-    const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
+    std::uint32_t arch = 121U;
+    if (defaults_) {
+      arch = defaults_->arch;
+    } else if (capacity_) {
+      arch = capacity_->arch;
+    }
+    int sms = 48;
+    if (defaults_) {
+      sms = defaults_->sms;
+    } else if (capacity_) {
+      sms = capacity_->sms;
+    }
     std::expected<MultiGemmPlan, std::string> plan = std::unexpected("no measured multi-GEMM pin");
     if (!generic_)
       plan = FrozenMultiGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k, call->n,
@@ -2309,7 +2401,8 @@ class Source final : public kernels::SelectedSource {
 void SetHeavyExpertRowsOverride(int rows) { heavy_rows_override.store(rows < 0 ? -1 : rows); }
 std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
   const auto facts = providers::QueryDeviceFacts(device);
-  int current = -1, sms = 0;
+  int current = -1;
+  int sms = 0;
   if (!facts || facts->architecture < 800 || cudaGetDevice(&current) != cudaSuccess ||
       current != device ||
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||

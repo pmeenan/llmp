@@ -146,15 +146,16 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
                                                      int k, int n, int bits, Output output,
                                                      bool multi, bool half_bit, bool row_tiles) {
   constexpr auto rates = kCompiledVariants;
-  const auto rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
+  const auto* const rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
   if (capacity.arch < 80 || capacity.sms < 1 ||
       (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
       rows > kMaxRows || k < 128 || n < 128 || k > kMaxDimension || n > kMaxDimension || k % 128 ||
       n % 128 ||
-      std::uint64_t(rows) * static_cast<std::uint64_t>(std::max(k, n)) * (multi ? 2U : 1U) >
+      static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(std::max(k, n)) *
+              (multi ? 2U : 1U) >
           INT32_MAX ||
-      std::uint64_t(k / 16) * static_cast<std::uint64_t>(n / 16) *
-              (16U * static_cast<unsigned>(bits) + (half_bit ? 8U : 0U)) >
+      static_cast<std::uint64_t>(k / 16) * static_cast<std::uint64_t>(n / 16) *
+              ((16U * static_cast<unsigned>(bits)) + (half_bit ? 8U : 0U)) >
           INT32_MAX)
     return std::unexpected("no default packed EXL3 plan within kernel indexing bounds");
   const auto& counts =
@@ -182,19 +183,24 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   // until a screen measures them.
   int tile16 = 0;
   if (capacity.arch == 121) {
-    constexpr int kMinColumnTiles = 16, kWideTieColumnTiles = 24;
+    constexpr int kMinColumnTiles = 16;
+    constexpr int kWideTieColumnTiles = 24;
     const bool wider_on_tie = !half_bit && (bits == 2 || bits == 3);  // the screened rates
     const auto better = [&](int a, int b) {  // is shape a preferred to shape b
       if (b == 0) return true;
-      const auto ia = static_cast<std::size_t>(a), ib = static_cast<std::size_t>(b);
-      const int ca = n / kTileN[ia], cb = n / kTileN[ib];
-      const bool wa = ca >= kMinColumnTiles, wb = cb >= kMinColumnTiles;
-      const int area_a = kTileK[ia] * kTileN[ia], area_b = kTileK[ib] * kTileN[ib];
+      const auto ia = static_cast<std::size_t>(a);
+      const auto ib = static_cast<std::size_t>(b);
+      const int ca = n / kTileN[ia];
+      const int cb = n / kTileN[ib];
+      const bool wa = ca >= kMinColumnTiles;
+      const bool wb = cb >= kMinColumnTiles;
+      const int area_a = kTileK[ia] * kTileN[ia];
+      const int area_b = kTileK[ib] * kTileN[ib];
       if (wa != wb) return wa;
-      if (wa)
-        return area_a != area_b                                          ? area_a > area_b
-               : wider_on_tie && std::min(ca, cb) >= kWideTieColumnTiles ? ca < cb
-                                                                         : ca > cb;
+      if (wa) {
+        if (area_a != area_b) return area_a > area_b;
+        return (wider_on_tie && std::min(ca, cb) >= kWideTieColumnTiles) ? ca < cb : ca > cb;
+      }
       return ca != cb ? ca > cb : area_a > area_b;
     };
     for (int shape = 1; shape <= kShapes; ++shape) {
@@ -225,7 +231,7 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
     // row-independent four-shape one.
     const auto passes =
         row_tiles ? static_cast<std::uint64_t>((rows + kTileM[at] - 1) / kTileM[at]) : 1U;
-    const auto serial = passes * std::uint64_t((slices + blocks - 1) / blocks) *
+    const auto serial = passes * static_cast<std::uint64_t>((slices + blocks - 1) / blocks) *
                         static_cast<unsigned>(kTileK[at]) * static_cast<unsigned>(kTileN[at]);
     if (serial < work) {
       work = serial;
@@ -247,7 +253,7 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
   const auto at = static_cast<std::size_t>(r->shape);
   const int slices = (k / kTileK[at]) * (n / kTileN[at]);
   constexpr auto rates = kCompiledVariants;
-  const auto rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
+  const auto* const rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
   if (rate == rates.end()) return std::unexpected("unsupported rate");
   const auto& counts =
       capacity

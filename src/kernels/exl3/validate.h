@@ -86,8 +86,8 @@ inline constexpr int kMaxRows = 1 << 16;
 inline constexpr std::array kCompiledRates{1, 2, 3, 4, 5, 6, 7, 8};
 inline constexpr std::array kGemvRates{2, 3, 4};
 struct Variant {
-  int bits;
-  format::Codebook codebook;
+  int bits = 0;
+  format::Codebook codebook = format::Codebook::kNone;
   bool half_bit = false;
   bool operator==(const Variant& other) const {
     return bits == other.bits && codebook == other.codebook && half_bit == other.half_bit;
@@ -279,8 +279,10 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
 // and y overlap nothing else the call reads or writes.
 struct MoeCoopOperands {
   // Gate, up, down (C arrays: the prepare kernel reads them on device).
+  // NOLINTBEGIN(modernize-avoid-c-arrays): read in CUDA device code.
   std::uint64_t trellis[3]{}, suh[3]{}, svh[3]{};
   std::uint64_t trellis_pitch[3]{}, suh_pitch[3]{}, svh_pitch[3]{};
+  // NOLINTEND(modernize-avoid-c-arrays)
   int experts = 0;
   format::Codebook codebook = format::Codebook::kNone;
   int bits_gu = 0, bits_d = 0;
@@ -328,8 +330,10 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& operands)
 // CheckMoeCoop's checks of the weights and routing and of every scratch
 // piece.
 struct MoeFusedOperands {
+  // NOLINTBEGIN(modernize-avoid-c-arrays): read in CUDA device code.
   std::uint64_t trellis[3]{}, suh[3]{}, svh[3]{};
   std::uint64_t trellis_pitch[3]{}, suh_pitch[3]{}, svh_pitch[3]{};
+  // NOLINTEND(modernize-avoid-c-arrays)
   int experts = 0;
   format::Codebook codebook = format::Codebook::kNone;
   int bits_gu = 0, bits_d = 0;

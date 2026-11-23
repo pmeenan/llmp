@@ -141,9 +141,9 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
       return Rejected("the lock area overlaps a live launch context's");
     }
     // Queued before any launch: kernels require zeroed lock slots.
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address.
     if (const cudaError_t error =
             defer_zero ? cudaSuccess
+                       // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address.
                        : cudaMemsetAsync(reinterpret_cast<void*>(locks), 0, kLockBytes,
                                          static_cast<cudaStream_t>(native->handle));
         error != cudaSuccess) {
@@ -533,9 +533,10 @@ std::expected<void, KernelFailure> CheckCoop(const MoeCoopOperands& o) {
   return {};
 }
 llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
+  // NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
   const auto table = [&](int index) {
     return reinterpret_cast<const std::int64_t*>(o.tables) +
-           static_cast<std::ptrdiff_t>(index) * o.experts;
+           (static_cast<std::ptrdiff_t>(index) * o.experts);
   };
   const int lw = o.logical_width > 0 ? o.logical_width : o.width;
   const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
@@ -579,6 +580,7 @@ llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
   a.rows_max = o.tokens;
   a.out = static_cast<float*>(Pointer(o.y));
   a.out_stride = lw;
+  // NOLINTEND(performance-no-int-to-ptr)
   return a;
 }
 }  // namespace
@@ -614,17 +616,19 @@ std::expected<void, KernelFailure> LaunchContext::MoeCoop(const MoeCoopOperands&
 }
 
 namespace {
-int HalfBits(int bits, bool half_bit) { return 2 * bits + (half_bit ? 1 : 0); }
+int HalfBits(int bits, bool half_bit) { return (2 * bits) + (half_bit ? 1 : 0); }
 llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks) {
   const int lw = o.logical_width > 0 ? o.logical_width : o.width;
   const int lf = o.logical_hidden > 0 ? o.logical_hidden : o.hidden;
   llmp_exl3::MoeFusedArgs a;
   a.x = Pointer((o.x_is_f32 || lw < o.width) ? o.x_half : o.x);
+  // NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
   a.count = reinterpret_cast<const std::int64_t*>(o.count);
   a.token_sorted = reinterpret_cast<const std::int64_t*>(o.token_sorted);
   a.weight_sorted = Pointer(o.weight_sorted);
   a.slot_base = reinterpret_cast<const std::int64_t*>(o.slot_base);
   a.tables = reinterpret_cast<const std::int64_t*>(o.tables);
+  // NOLINTEND(performance-no-int-to-ptr)
   a.tokens = o.tokens;
   a.topk = o.used;
   a.experts = o.experts;
@@ -653,7 +657,8 @@ llmp_exl3::MoeFusedArgs FusedArgs(const MoeFusedOperands& o, std::uint64_t locks
 
 std::expected<void, KernelFailure> LaunchContext::PrepareMoeFused(const MoeFusedOperands& o) {
   if (auto checked = CheckMoeFused(o); !checked) return checked;
-  const int gu = HalfBits(o.bits_gu, o.half_gu), d = HalfBits(o.bits_d, o.half_d);
+  const int gu = HalfBits(o.bits_gu, o.half_gu);
+  const int d = HalfBits(o.bits_d, o.half_d);
   const int status =
       llmp_exl3::MoeFusedPrepare(gu, gu, d, UpstreamCodebook(o.codebook), o.width, o.hidden);
   if (status != 0) {
@@ -680,7 +685,8 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
   }
   auto stream = Begin();
   if (!stream) return AfterQueued(std::unexpected(stream.error()));
-  const int gu = HalfBits(o.bits_gu, o.half_gu), d = HalfBits(o.bits_d, o.half_d);
+  const int gu = HalfBits(o.bits_gu, o.half_gu);
+  const int d = HalfBits(o.bits_d, o.half_d);
   int status = llmp_exl3::MoeFusedLaunch(FusedArgs(o, locks_), gu, gu, d,
                                          UpstreamCodebook(o.codebook), sm_count_, *stream);
   if (status == 0 && o.heavy_rows > 0) {
@@ -693,6 +699,7 @@ std::expected<void, KernelFailure> LaunchContext::MoeFused(const MoeFusedOperand
     const int lw = o.logical_width > 0 ? o.logical_width : o.width;
     status = llmp_exl3::MoeFusedGather(
         static_cast<float*>(Pointer(o.y)), static_cast<const float*>(Pointer(o.slots)),
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): device address.
         reinterpret_cast<const int*>(o.slot_of), o.tokens, o.used, o.width, *stream, lw);
   }
   if (status == 1)
@@ -796,7 +803,10 @@ std::expected<void, KernelFailure> LaunchContext::WritePointerTable(
 }
 
 std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
-  int current = -1, sms = 0, major = 0, minor = 0;
+  int current = -1;
+  int sms = 0;
+  int major = 0;
+  int minor = 0;
   if (cudaGetDevice(&current) != cudaSuccess || current != device ||
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
@@ -805,7 +815,7 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
     (void)cudaGetLastError();
     return std::unexpected("packed EXL3 occupancy requires a current compiled CUDA device");
   }
-  PackedCapacity result{.arch = static_cast<std::uint32_t>(major * 10 + minor), .sms = sms};
+  PackedCapacity result{.arch = static_cast<std::uint32_t>((major * 10) + minor), .sms = sms};
   constexpr auto rates = kCompiledVariants;
   for (std::size_t output = 0; output < 2; ++output)
     for (std::size_t rate = 0; rate < rates.size(); ++rate)

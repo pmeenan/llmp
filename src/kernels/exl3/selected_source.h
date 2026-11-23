@@ -28,7 +28,7 @@ std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device);
 // selected product/bias, physical parts, and global activation placement.
 // Packed tuning is the authenticated cache, never a new autotuning run.
 std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> SelectedSource(
-    FrozenCache cache, std::optional<GemvCapacity> gemv = {},
+    FrozenCache cache, std::optional<GemvCapacity> capacity = {},
     std::optional<PackedCapacity> defaults = {}, bool generic = false);
 // All existing frozen pin sets plus one distinct occupancy-derived packed source.
 // No model identity selects a profile; capabilities prove each physical problem.

@@ -104,8 +104,8 @@ bool StridedOverlap(const StridedRange& a, const StridedRange& b, int count) {
   if (a.bytes == 0 || b.bytes == 0 || !Overlap(a.span, b.span)) return false;
   const std::uint64_t p = a.pitch;
   const std::uint64_t d = b.span.base >= a.span.base ? (b.span.base - a.span.base) % p
-                                                     : (p - (a.span.base - b.span.base) % p) % p;
-  return !(a.bytes <= d && d + b.bytes <= p);
+                                                     : (p - ((a.span.base - b.span.base) % p)) % p;
+  return a.bytes > d || d + b.bytes > p;
 }
 
 Range TrellisRange(const Weights& w) { return {"the trellis", w.trellis, TrellisBytes(w)}; }
@@ -230,7 +230,7 @@ std::uint64_t TrellisBytes(const Weights& w) {
     return 0;
   }
   return static_cast<std::uint64_t>(w.k / 16) * static_cast<std::uint64_t>(w.n / 16) *
-         (32ULL * static_cast<std::uint64_t>(w.bits) + (w.half_bit ? 16ULL : 0ULL));
+         ((32ULL * static_cast<std::uint64_t>(w.bits)) + (w.half_bit ? 16ULL : 0ULL));
 }
 
 std::expected<void, KernelFailure> CheckWeights(const Weights& w) {
@@ -458,7 +458,9 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
       return Rejected("routed svh pitch is smaller than one vector or not 8-byte aligned");
     }
   }
-  std::uint64_t t_span = 0, suh_span = 0, svh_span = 0;
+  std::uint64_t t_span = 0;
+  std::uint64_t suh_span = 0;
+  std::uint64_t svh_span = 0;
   const auto extra = static_cast<std::uint64_t>(o.experts - 1);
   if (__builtin_mul_overflow(extra, o.trellis_pitch, &t_span) ||
       __builtin_add_overflow(t_span, t_bytes, &t_span) ||
@@ -559,7 +561,7 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
   if (auto shape = CheckShape(plan.shape, o.weights); !shape) {
     return shape;
   }
-  if (plan.concurrency < 1 || plan.concurrency > static_cast<int>(pairs)) {
+  if (plan.concurrency < 1 || std::cmp_greater(plan.concurrency, pairs)) {
     return Rejected(std::format("concurrency {} for {} routed pairs", plan.concurrency, pairs));
   }
   if (plan.blocks > Slices(plan.shape, o.weights)) {
@@ -746,7 +748,12 @@ ReconstructCrossover DeviceCrossover(std::uint32_t arch, std::uint64_t k, std::u
   if (values < kSmallestMeasured || values > kLargestMeasured) return {};
   // Each class ends at its largest measured size, so an unmeasured size
   // within the span takes the next larger measured one's crossover.
-  const int rows = values <= kSmallestMeasured ? 64 : values <= kMiddleMeasured ? 192 : 768;
+  int rows = 768;
+  if (values <= kSmallestMeasured) {
+    rows = 64;
+  } else if (values <= kMiddleMeasured) {
+    rows = 192;
+  }
   // The GB10's one unfused range: the smallest class to 128 rows.
   if (arch == 121 && rows == 64) return {.reconstruct = 64, .fused = 129};
   return {.reconstruct = rows, .fused = rows};
@@ -841,6 +848,7 @@ std::expected<void, KernelFailure> CheckBiasApart(const LinearOperands& o, std::
                   {{"a_had", o.a_had, ScratchBytes(o)}, {"the lock area", locks, kLockBytes}});
 }
 
+namespace {
 // The fused MoEs' weights and routing (MoeCoopOperands, MoeFusedOperands):
 // their parts, inputs and output ranges, for the callers' scratch checks.
 struct MoeRanges {
@@ -899,7 +907,7 @@ std::expected<MoeRanges, KernelFailure> CheckMoeInputs(const O& o) {
       const Range all{kPartNames[j][p], bases[p], span};
       if (auto checked = CheckRange(all, alignment[p]); !checked)
         return std::unexpected(checked.error());
-      parts[3 * j + p] = {all, bytes[p], o.experts > 1 ? pitches[p] : bytes[p]};
+      parts[(3 * j) + p] = {all, bytes[p], o.experts > 1 ? pitches[p] : bytes[p]};
     }
   }
   for (std::size_t a = 0; a < parts.size(); ++a)
@@ -911,7 +919,8 @@ std::expected<MoeRanges, KernelFailure> CheckMoeInputs(const O& o) {
   if (o.tokens > 1 && (o.ids_stride < ids_row || o.ids_stride % 4 != 0 ||
                        o.weights_stride < ids_row || o.weights_stride % 4 != 0))
     return Rejected("a fused MoE routing operand has an invalid row pitch");
-  std::uint64_t ids_bytes = 0, weights_bytes = 0;
+  std::uint64_t ids_bytes = 0;
+  std::uint64_t weights_bytes = 0;
   const auto rows_before = static_cast<std::uint64_t>(o.tokens - 1);
   if (__builtin_mul_overflow(rows_before, o.tokens > 1 ? o.ids_stride : 0U, &ids_bytes) ||
       __builtin_add_overflow(ids_bytes, ids_row, &ids_bytes) ||
@@ -920,7 +929,8 @@ std::expected<MoeRanges, KernelFailure> CheckMoeInputs(const O& o) {
     return Rejected("a fused MoE routing operand's span overflows");
   const auto w = static_cast<std::uint64_t>(lw);
   const auto f = static_cast<std::uint64_t>(lf);
-  const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
+  const auto t = static_cast<std::uint64_t>(o.tokens);
+  const auto e = static_cast<std::uint64_t>(o.experts);
   const std::uint64_t b_elem = o.bias_f32 ? 4U : 2U;
   const Range x{"x", o.x, w * t * (o.x_is_f32 ? 4U : 2U)};
   const Range ids{"ids", o.ids, ids_bytes};
@@ -949,6 +959,7 @@ std::expected<MoeRanges, KernelFailure> CheckMoeInputs(const O& o) {
   r.y = y;
   return r;
 }
+}  // namespace
 
 std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
   if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
@@ -965,12 +976,14 @@ std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
   auto inputs = CheckMoeInputs(o);
   if (!inputs) return std::unexpected(inputs.error());
   const auto& [parts, x, ids, weights, scale, g_bias, u_bias, d_bias, y] = *inputs;
-  const auto w = static_cast<std::uint64_t>(o.width), f = static_cast<std::uint64_t>(o.hidden);
+  const auto w = static_cast<std::uint64_t>(o.width);
+  const auto f = static_cast<std::uint64_t>(o.hidden);
   const auto lw = static_cast<std::uint64_t>(o.logical_width > 0 ? o.logical_width : o.width);
   if (lw % 4U != 0U)
     return Rejected(
         std::format("logical width {}: the decode fused MoE requires a multiple of 4", lw));
-  const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
+  const auto t = static_cast<std::uint64_t>(o.tokens);
+  const auto e = static_cast<std::uint64_t>(o.experts);
   const auto slots = static_cast<std::uint64_t>(o.used) * t;
   const auto rows = static_cast<std::uint64_t>(o.slots_max);
   const std::uint64_t table_count = (o.g_bias != 0 || o.u_bias != 0 || o.d_bias != 0) ? 12U : 9U;
@@ -1033,10 +1046,12 @@ std::expected<void, KernelFailure> CheckMoeFused(const MoeFusedOperands& o) {
   auto inputs = CheckMoeInputs(o);
   if (!inputs) return std::unexpected(inputs.error());
   const auto& [parts, x, ids, weights, scale, g_bias, u_bias, d_bias, y] = *inputs;
-  const auto w = static_cast<std::uint64_t>(o.width), f = static_cast<std::uint64_t>(o.hidden);
+  const auto w = static_cast<std::uint64_t>(o.width);
+  const auto f = static_cast<std::uint64_t>(o.hidden);
   const auto lw = static_cast<std::uint64_t>(o.logical_width > 0 ? o.logical_width : o.width);
   const bool need_x_half = o.x_is_f32 || lw < w;
-  const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
+  const auto t = static_cast<std::uint64_t>(o.tokens);
+  const auto e = static_cast<std::uint64_t>(o.experts);
   const auto a = static_cast<std::uint64_t>(o.used) * t;
   const auto temp = static_cast<std::uint64_t>(o.groups) * static_cast<std::uint64_t>(o.rows_max);
   // exl3_moe_kernel indexes the F16 input (token * W) and the temp buffers

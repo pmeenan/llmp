@@ -49,9 +49,11 @@ constexpr std::uint64_t AlignUp(std::uint64_t v) { return (v + kAlign - 1) / kAl
 // Experts a reconstruction batch: as few equal batches as kWeightBatchBytes allows.
 constexpr int BatchExperts(int experts, int k, int n) {
   const std::uint64_t one = static_cast<std::uint64_t>(k) * static_cast<std::uint64_t>(n) * 2U;
-  const std::uint64_t fit =
-      one == 0 ? 1 : (kWeightBatchBytes / one < 1 ? 1 : kWeightBatchBytes / one);
-  const std::uint64_t e = static_cast<std::uint64_t>(experts < 1 ? 1 : experts);
+  std::uint64_t fit = 1;
+  if (one != 0 && kWeightBatchBytes / one >= 1) {
+    fit = kWeightBatchBytes / one;
+  }
+  const auto e = static_cast<std::uint64_t>(experts < 1 ? 1 : experts);
   const std::uint64_t batches = (e + fit - 1) / fit;
   return static_cast<int>((e + batches - 1) / batches);
 }
@@ -63,7 +65,8 @@ struct Layout {
 
 constexpr Layout ScratchLayout(int experts, int used, int tokens, int k, int n, int batch) {
   const std::uint64_t pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
-  const auto e = static_cast<std::uint64_t>(experts), b = static_cast<std::uint64_t>(batch);
+  const auto e = static_cast<std::uint64_t>(experts);
+  const auto b = static_cast<std::uint64_t>(batch);
   Layout l;
   std::uint64_t at = 0;
   const auto take = [&at](std::uint64_t bytes) {

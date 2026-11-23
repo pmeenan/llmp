@@ -255,9 +255,9 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
   // Within these bounds no product below overflows 64 bits.
   return q.k >= kSideMin && q.n >= kSideMin && q.k <= kSideMax && q.n <= kSideMax && q.rows >= 1 &&
-         q.rows <= static_cast<std::uint64_t>(q.row_invariant ? 128 : kMaxRows) &&
+         std::cmp_less_equal(q.rows, q.row_invariant ? 128 : kMaxRows) &&
          (q.k / 16) * (q.n / 16) *
-                 (16ULL * first->params.k_bits + (first->params.half_bit ? 8ULL : 0ULL)) <=
+                 ((16ULL * first->params.k_bits) + (first->params.half_bit ? 8ULL : 0ULL)) <=
              kIntMax &&
          q.rows * q.k * matrices <= kIntMax && q.rows * q.n * matrices <= kIntMax;
 }

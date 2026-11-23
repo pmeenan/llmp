@@ -40,6 +40,7 @@
 #ifndef LLMP_KERNELS_EXL3_HEAVY_MOE_H_
 #define LLMP_KERNELS_EXL3_HEAVY_MOE_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -62,7 +63,7 @@ constexpr int BatchExperts(int experts, int width, int hidden) {
   const std::uint64_t one =
       4U * static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hidden);
   std::uint64_t fit = one == 0 ? 1 : kWeightBatchBytes / one;
-  if (fit < 1) fit = 1;
+  fit = std::max<std::uint64_t>(fit, 1);
   if (fit > static_cast<std::uint64_t>(kMaxBatch)) fit = kMaxBatch;
   const auto e = static_cast<std::uint64_t>(experts < 1 ? 1 : experts);
   return static_cast<int>(fit < e ? fit : e);
@@ -85,8 +86,10 @@ struct Layout {
 };
 constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width, int hidden,
                                int batch) {
-  const auto e = static_cast<std::uint64_t>(experts), b = static_cast<std::uint64_t>(batch);
-  const auto w = static_cast<std::uint64_t>(width), f = static_cast<std::uint64_t>(hidden);
+  const auto e = static_cast<std::uint64_t>(experts);
+  const auto b = static_cast<std::uint64_t>(batch);
+  const auto w = static_cast<std::uint64_t>(width);
+  const auto f = static_cast<std::uint64_t>(hidden);
   Layout l;
   std::uint64_t at = 0;
   const auto take = [&at](std::uint64_t bytes) {
@@ -96,10 +99,10 @@ constexpr Layout ScratchLayout(int experts, std::uint64_t assignments, int width
   };
   l.list = take(e * 4U);
   l.live = take(4U);
-  l.tables = take(9U * e * 8U);        // g, u, d x trellis, suh, svh, by list entry
-  l.problems_gu = take(2U * b * 12U);  // GemmCoord (m, n, k): gate's, then up's
-  l.ptrs_gu = take(3U * 2U * b * 8U);  // A, B, D pointers
-  l.lds_gu = take(3U * 2U * b * 8U);   // lda, ldb, ldd
+  l.tables = take(9U * e * 8U);                      // g, u, d x trellis, suh, svh, by list entry
+  l.problems_gu = take(2U * b * 12U);                // GemmCoord (m, n, k): gate's, then up's
+  l.ptrs_gu = take(std::uint64_t{3} * 2U * b * 8U);  // A, B, D pointers
+  l.lds_gu = take(std::uint64_t{3} * 2U * b * 8U);   // lda, ldb, ldd
   l.problems_d = take(b * 12U);
   l.ptrs_d = take(3U * b * 8U);
   l.lds_d = take(3U * b * 8U);

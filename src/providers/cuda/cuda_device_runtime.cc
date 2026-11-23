@@ -46,7 +46,7 @@ PinnedHostRegistry& PinnedRegistry() {
 void RegisterPinnedRange(void* ptr, std::size_t bytes) {
   if (ptr == nullptr || bytes == 0) return;
   auto& reg = PinnedRegistry();
-  const std::lock_guard lock(reg.mutex);
+  const std::scoped_lock lock(reg.mutex);
   reg.ranges.push_back(
       PinnedHostRange{.base = reinterpret_cast<std::uintptr_t>(ptr), .bytes = bytes});
 }
@@ -54,7 +54,7 @@ void RegisterPinnedRange(void* ptr, std::size_t bytes) {
 void UnregisterPinnedRange(void* ptr) {
   if (ptr == nullptr) return;
   auto& reg = PinnedRegistry();
-  const std::lock_guard lock(reg.mutex);
+  const std::scoped_lock lock(reg.mutex);
   const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
   std::erase_if(reg.ranges, [addr](const PinnedHostRange& r) { return r.base == addr; });
 }
@@ -65,11 +65,10 @@ bool IsPinnedRange(const void* ptr, std::size_t bytes) {
   std::uintptr_t end = 0;
   if (__builtin_add_overflow(addr, bytes, &end)) return false;
   auto& reg = PinnedRegistry();
-  const std::lock_guard lock(reg.mutex);
-  for (const auto& r : reg.ranges) {
-    if (addr >= r.base && end <= r.base + r.bytes) return true;
-  }
-  return false;
+  const std::scoped_lock lock(reg.mutex);
+  return std::ranges::any_of(reg.ranges, [addr, end](const PinnedHostRange& r) {
+    return addr >= r.base && end <= r.base + r.bytes;
+  });
 }
 
 cudaStream_t Native(NativeStream stream) { return static_cast<cudaStream_t>(stream.handle); }
@@ -149,7 +148,7 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   facts.name.back() = '\0';
   // Instruction families of the queried compute capability. Physical support
   // is independent of whether this build contains SASS for that device.
-  const int arch = major * 10 + minor;
+  const int arch = (major * 10) + minor;
   facts.bf16_mma = arch >= 80;
   facts.int8_mma = arch >= 75;
   facts.fp8_mma = arch == 89 || arch == 90 || major == 10 || major == 12;

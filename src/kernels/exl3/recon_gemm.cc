@@ -197,7 +197,7 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
     const Heuristics::Key key{
         o.m, o.k, o.n, o.ldc, static_cast<int>(o.output), sm_count, alignment, o.workspace_bytes};
     {
-      const std::lock_guard lock(heuristics_->mutex);
+      const std::scoped_lock lock(heuristics_->mutex);
       if (const auto found = heuristics_->chosen.find(key); found != heuristics_->chosen.end()) {
         algo = found->second;
         return prepared;
@@ -232,7 +232,7 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
       return Rejected("cuBLASLt found no heuristic algorithm within the workspace for this GEMM");
     }
     algo = heuristic.algo;
-    const std::lock_guard lock(heuristics_->mutex);
+    const std::scoped_lock lock(heuristics_->mutex);
     heuristics_->chosen.emplace(key, algo);
     return prepared;
   }

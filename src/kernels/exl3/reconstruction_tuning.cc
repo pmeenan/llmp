@@ -151,7 +151,7 @@ std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionAlgorithms(
   }
   std::vector<LtAlgorithm> out;
   for (const int columns : ReconstructSlices(n)) {
-    const auto pin = std::ranges::find_if(kPins, [&](const auto& p) {
+    const auto* const pin = std::ranges::find_if(kPins, [&](const auto& p) {
       return p.m == rows && p.k == k && p.n == columns && p.ldc == n && p.output == output;
     });
     if (pin == kPins.end()) {
