@@ -4872,7 +4872,11 @@ std::uint8_t& Lowering::Known(TensorId root) {
 TensorId Lowering::Within(TensorId root) {
   auto& known = Known(root);
   if ((known & 1U) == 0) {
-    within_[root.v] = WithinRoot(p_, root);
+    TensorId w = WithinRoot(p_, root);
+    if (w.valid() && w != root) {
+      if (const TensorId base = Within(w); base.valid()) w = base;
+    }
+    within_[root.v] = w;
     known |= 1U;
   }
   return within_[root.v];
@@ -6082,6 +6086,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* t = WriteSlots(c_, src(0), std::span(vals).first(p.count),
                                   std::span(p.slots).first(p.count));
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "write slots"); !valid) return valid;
+      if (const TensorId owner = Within(n.out[0]); owner.valid()) Inside(t, owner, 0);
       Node(t, id);
       set(0, t);
       return {};
@@ -6115,8 +6120,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       auto opt = [&](std::size_t i) -> ggml_tensor* {
         return i < n.nsrc && n.src[i].valid() ? src(i) : nullptr;
       };
-      ggml_tensor* t =
-          BiasedAttn(c_, src(0), src(1), src(2), src(3), opt(4), opt(5), opt(6), opt(7), p.scale);
+      ggml_tensor* t = BiasedAttn(c_, src(0), src(1), src(2), src(3), opt(4), opt(5), opt(6),
+                                  opt(7), p.scale, opt(8));
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "biased attention"); !valid) return valid;
       Node(t, id);
       set(0, t);
@@ -7634,6 +7639,99 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
       n.key == ir::Fused(FusedKind::kGdnChunk) || SelectedRoutePlane(graph, n) != 0 ||
       DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
+  // In-place stream slot update: when every other reader of r (and its views)
+  // is a strict transitive ancestor of kWriteSlots and no written value aliases
+  // r, the output reuses r's buffer so only the modified slots are written.
+  if (n.key == ir::Fused(FusedKind::kWriteSlots) && root == n.out[0]) {
+    const ir::TensorId src = n.src[0];
+    const ir::TensorId src_root = graph.root(src);
+    const auto escapes = [&](std::span<const ir::TensorId> list) {
+      for (const ir::TensorId t : list) {
+        if (t.valid() && graph.root(t) == src_root) return true;
+      }
+      return false;
+    };
+    if (src == src_root && src_root != root &&
+        graph.node(graph.producer(src_root)).out[0] == src_root &&
+        graph.tensor(src_root).role == ir::Role::kActivation &&
+        graph.tensor(src_root).format == graph.tensor(root).format && !escapes(graph.outputs()) &&
+        !escapes(graph.keep())) {
+      bool value_aliases = false;
+      for (std::size_t k = 1; k < n.nsrc; ++k) {
+        if (n.src[k].valid() && graph.root(n.src[k]) == src_root) {
+          value_aliases = true;
+          break;
+        }
+      }
+      if (!value_aliases) {
+        const ir::NodeId nid = graph.producer(root);
+        const std::uint32_t start = graph.producer(src_root).v + 1;
+        std::vector<ir::NodeId> other_readers;
+        ir::NodeId min_reader = nid;
+        bool later_reader = false;
+        for (std::uint32_t i = start; i < graph.nodes().size(); ++i) {
+          if (i == nid.v) continue;
+          const ir::Node& u = graph.nodes()[i];
+          bool reads_src = false;
+          for (const ir::TensorId s : u.sources()) {
+            if (s.valid() && graph.root(s) == src_root) {
+              reads_src = true;
+              break;
+            }
+          }
+          if (!reads_src) continue;
+          if (i > nid.v) {
+            later_reader = true;
+            break;
+          }
+          other_readers.push_back(ir::NodeId{i});
+          if (i < min_reader.v) min_reader = ir::NodeId{i};
+        }
+        if (!later_reader) {
+          bool all_ancestors = true;
+          if (!other_readers.empty()) {
+            std::vector<std::uint8_t> visited(nid.v - min_reader.v + 1, 0);
+            std::vector<std::uint32_t> stack{nid.v};
+            visited[nid.v - min_reader.v] = 1;
+            while (!stack.empty()) {
+              const std::uint32_t cur = stack.back();
+              stack.pop_back();
+              for (const ir::TensorId s : graph.nodes()[cur].sources()) {
+                if (!s.valid()) continue;
+                const std::uint32_t p = graph.producer(s).v;
+                if (p >= min_reader.v && p <= nid.v && !visited[p - min_reader.v]) {
+                  visited[p - min_reader.v] = 1;
+                  stack.push_back(p);
+                }
+                const ir::TensorId sr = graph.root(s);
+                if (graph.tensor(sr).role == ir::Role::kState) {
+                  for (std::uint32_t w = cur; w-- > min_reader.v;) {
+                    if (visited[w - min_reader.v]) continue;
+                    const ir::Node& wn = graph.nodes()[w];
+                    bool writes_sr = false;
+                    ir::ForEachWrite(
+                        graph, wn, [&](ir::TensorId r) { writes_sr = writes_sr || r == sr; });
+                    if (writes_sr) {
+                      visited[w - min_reader.v] = 1;
+                      stack.push_back(w);
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            for (const ir::NodeId r : other_readers) {
+              if (!visited[r.v - min_reader.v]) {
+                all_ancestors = false;
+                break;
+              }
+            }
+          }
+          if (all_ancestors) return src_root;
+        }
+      }
+    }
+  }
   // A preparation into MXFP8 rows of a gated norm's result alone (through
   // its reshape): llmp.gdn.norm_gate writes the rows in the norm's place.
   if (n.key == ir::Primitive(Op::kPrepare) && ir::PreparedRows(graph.tensor(root).format)) {

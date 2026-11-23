@@ -1831,13 +1831,16 @@ bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
   const auto* q_pos = Operand(q, 5);
   const auto* cell_pos = Operand(q, 6);
   const auto* row_sinks = Operand(q, 7);
+  const auto* rel_proj = Operand(q, 8);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!Built(q) || !p || !std::isfinite(p->scale) || !(p->scale > 0.0F) || !queries || !keys ||
       !values || !mask || !out) {
     return false;
   }
   const bool has_rel = rel_table != nullptr;
+  const bool has_rel_proj = rel_proj != nullptr;
   if ((q_pos != nullptr) != has_rel || (cell_pos != nullptr) != has_rel) return false;
+  if (has_rel_proj && !has_rel) return false;
   const bool has_sinks = row_sinks != nullptr;
   if (!has_rel && !has_sinks) return false;
   if (keys->encoding != values->encoding) return false;
@@ -1874,6 +1877,14 @@ bool AcceptsBiasedAttn(const ex::CapabilityQuery& q) {
         cell_pos->ne != Ne{cells, 1, 1, 1} || !aligned_strides(rel_table, 4) ||
         !aligned_strides(q_pos, 4) || !aligned_strides(cell_pos, 4)) {
       return false;
+    }
+    if (has_rel_proj) {
+      if (rel_proj->encoding != Encoding::kF32 || rel_proj->ne[0] != rel_table->ne[0] ||
+          rel_proj->ne[0] > 256 || rel_proj->ne[1] == 0 ||
+          rel_proj->ne[1] > static_cast<std::uint64_t>(INT32_MAX) || rel_proj->ne[2] != 1 ||
+          rel_proj->ne[3] != 1 || !aligned_strides(rel_proj, 4)) {
+        return false;
+      }
     }
   }
   if (has_sinks) {

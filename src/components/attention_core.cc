@@ -172,11 +172,13 @@ ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir
                                         ir::TensorId rel_table, ir::TensorId q_pos,
                                         ir::TensorId cell_pos, ir::TensorId row_sinks, float scale,
                                         std::uint64_t vd, std::uint64_t heads,
-                                        std::uint64_t seg_rows) {
-  const std::array<ir::TensorId, 8> sources{queries,   keys,  values,   mask,
-                                            rel_table, q_pos, cell_pos, row_sinks};
+                                        std::uint64_t seg_rows, ir::TensorId rel_proj) {
+  const std::array<ir::TensorId, 9> sources{queries,   keys,  values,   mask,    rel_table,
+                                            q_pos,     cell_pos, row_sinks, rel_proj};
+  const std::size_t nsrc = rel_proj.valid() ? 9 : 8;
   const ir::TensorId attention =
-      b.Fused(ir::FusedKind::kBiasedAttention, sources, ir::BiasedAttnParams{.scale = scale})
+      b.Fused(ir::FusedKind::kBiasedAttention, std::span(sources).first(nsrc),
+              ir::BiasedAttnParams{.scale = scale})
           .ids[0];
   return b.Reshape(attention, Shape({vd * heads, seg_rows}));
 }

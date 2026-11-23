@@ -1555,18 +1555,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::TensorId v_rows{};
   const CellKey cells = CellsOf(f, 0);
   const ir::TensorId sinks = d.sinks && f.stream_needed ? w(kSinks) : ir::TensorId{};
-  // The relative bias's table, F32 [rel_extent, heads, rows] (each row's
-  // relative states, scaled, clipped and log scaled, times rel_proj), and
-  // the rows' sink logits, F32 [heads, rows].
-  ir::TensorId rel_table{};
+  // The relative bias's factored states, F32 [rel_dim, heads, rows] (each row's
+  // relative states, scaled, clipped and log scaled, projected on the fly by
+  // rel_proj [rel_dim, rel_extent] inside biased attention without materializing
+  // the [rel_extent, heads, rows] table), and the rows' sink logits, F32 [heads, rows].
+  ir::TensorId rel_states{};
+  ir::TensorId rel_proj{};
   ir::TensorId row_sink_logits{};
   if (f.stream_needed && d.relative_bias) {
     ir::TensorId states =
         b.Reshape(b.MatMul(w(kRel), normalized), Shape({d.rel_dim, d.heads, rows}));
-    states = EmitClipAndLogScale(f, d, b.Mul(states, w(kRelScale)), d.rel_clip);
-    rel_table =
-        b.Reshape(b.MatMul(w(kRelProj), b.Reshape(states, Shape({d.rel_dim, d.heads * rows}))),
-                  Shape({d.rel_extent, d.heads, rows}));
+    rel_states = EmitClipAndLogScale(f, d, b.Mul(states, w(kRelScale)), d.rel_clip);
+    rel_proj = w(kRelProj);
   }
   if (f.stream_needed && d.row_sinks) row_sink_logits = b.MatMul(w(kSinkProj), normalized);
   // A segment's (or a RingW sub-segment's: sub_rows its rows) attention
@@ -1584,21 +1584,21 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                        std::uint64_t{part.first_row} * nb[axis]);
       return ir::IsContiguous(Desc(b, view)) ? view : b.Cont(view);
     };
-    ir::TensorId table{};
+    ir::TensorId rel_arg{};
     ir::TensorId q_pos{};
     ir::TensorId cell_pos{};
-    if (rel_table.valid()) {
-      table = part_of(rel_table, Shape({d.rel_extent, d.heads, part.rows}), 2);
+    if (rel_states.valid()) {
+      rel_arg = part_of(rel_states, Shape({d.rel_dim, d.heads, part.rows}), 2);
       q_pos = part_of(f.step.Positions(), Shape({part.rows}), 0);
       cell_pos = f.step.CellPositionValues(s, cells, sub_first, sub_rows);
     }
     const ir::TensorId part_sinks = row_sink_logits.valid()
                                         ? part_of(row_sink_logits, Shape({d.heads, part.rows}), 1)
                                         : ir::TensorId{};
-    return EmitBiasedSegmentAttention(b, queries, keys, values, mask, table, q_pos, cell_pos,
-                                      part_sinks, scale, d.vd, d.heads, part.rows);
+    return EmitBiasedSegmentAttention(b, queries, keys, values, mask, rel_arg, q_pos, cell_pos,
+                                      part_sinks, scale, d.vd, d.heads, part.rows, rel_proj);
   };
-  const bool biased_scores = rel_table.valid() || row_sink_logits.valid();
+  const bool biased_scores = rel_states.valid() || row_sink_logits.valid();
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
     const SegmentRows& seg = f.step.segments()[s];

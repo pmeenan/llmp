@@ -229,6 +229,7 @@ struct Case {
   std::uint64_t heads = 24;
   std::uint64_t kv_heads = 8;
   std::uint64_t rel_extent = 64;
+  std::uint64_t rel_dim = 0;  // 0 => precomputed rel_table, >0 => factored rel_states @ rel_proj
   std::uint64_t mask_rows = 0;  // 0 => rows
   Encoding kv_enc = Encoding::kF16;
   Encoding mask_enc = Encoding::kF16;
@@ -255,7 +256,13 @@ void RunCase(const Case& tc) {
   const ir::TensorId mask = b.Input(ir::Dense(tc.mask_enc, ir::ShapeOf({tc.cells, mrows})));
   const ir::TensorId rel_table =
       tc.has_rel
-          ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.rel_extent, tc.heads, tc.rows})))
+          ? b.Input(ir::Dense(
+                Encoding::kF32,
+                ir::ShapeOf({tc.rel_dim > 0 ? tc.rel_dim : tc.rel_extent, tc.heads, tc.rows})))
+          : ir::TensorId{};
+  const ir::TensorId rel_proj =
+      (tc.has_rel && tc.rel_dim > 0)
+          ? b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({tc.rel_dim, tc.rel_extent})))
           : ir::TensorId{};
   const ir::TensorId q_pos =
       tc.has_rel ? b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({tc.rows}))) : ir::TensorId{};
@@ -268,9 +275,13 @@ void RunCase(const Case& tc) {
   const ir::TensorId q = b.Permute(q_raw, {0, 2, 1, 3});
   const ir::TensorId k = b.Permute(k_raw, {0, 2, 1, 3});
   const ir::TensorId v = b.Permute(v_raw, {0, 2, 1, 3});
-  const std::array<ir::TensorId, 8> srcs{q, k, v, mask, rel_table, q_pos, cell_pos, row_sinks};
+  const std::array<ir::TensorId, 9> srcs{q,     k,        v,         mask,    rel_table,
+                                         q_pos, cell_pos, row_sinks, rel_proj};
+  const std::size_t nsrc = rel_proj.valid() ? 9 : 8;
   const ir::TensorId out =
-      b.Fused(ir::FusedKind::kBiasedAttention, srcs, ir::BiasedAttnParams{.scale = scale}).ids[0];
+      b.Fused(ir::FusedKind::kBiasedAttention, std::span(srcs).first(nsrc),
+              ir::BiasedAttnParams{.scale = scale})
+          .ids[0];
   b.Output(out);
   auto graph = std::move(b).Finish();
   ASSERT_TRUE(graph.has_value()) << graph.error().detail;
@@ -312,7 +323,12 @@ void RunCase(const Case& tc) {
   bind.values.push_back({v_raw, make_f32(tc.dv * tc.kv_heads * tc.cells, dist_val)});
   bind.values.push_back({mask, std::move(mask_vals)});
   if (tc.has_rel) {
-    bind.values.push_back({rel_table, make_f32(tc.rel_extent * tc.heads * tc.rows, dist_bias)});
+    if (tc.rel_dim > 0) {
+      bind.values.push_back({rel_table, make_f32(tc.rel_dim * tc.heads * tc.rows, dist_val)});
+      bind.values.push_back({rel_proj, make_f32(tc.rel_dim * tc.rel_extent, dist_val)});
+    } else {
+      bind.values.push_back({rel_table, make_f32(tc.rel_extent * tc.heads * tc.rows, dist_bias)});
+    }
     bind.ints.push_back({q_pos, std::move(qpos_vals)});
     bind.ints.push_back({cell_pos, std::move(cpos_vals)});
   }
@@ -397,6 +413,56 @@ TEST(BiasedAttnGpuTest, GenericFallbackArbitraryShapeAndF32Kv) {
            .all_masked_last_row = true,
            .max_abs_tol = 1e-4F,
            .seed = 401});
+}
+
+TEST(BiasedAttnGpuTest, FactoredRelProjDecodePrefillAndGeneric) {
+  RunCase({.rows = 1, .cells = 256, .rel_extent = 128, .rel_dim = 16, .seed = 501});
+  RunCase({.rows = 2,
+           .cells = 1024,
+           .rel_extent = 512,
+           .rel_dim = 16,
+           .window = 512,
+           .seed = 502});
+  RunCase({.rows = 128,
+           .cells = 512,
+           .rel_extent = 256,
+           .rel_dim = 16,
+           .mask_rows = 128,
+           .window = 256,
+           .max_abs_tol = 4e-3F,
+           .seed = 503});
+  RunCase({.rows = 256,
+           .cells = 1024,
+           .rel_extent = 512,
+           .rel_dim = 16,
+           .mask_rows = 256,
+           .window = 0,
+           .all_masked_last_row = true,
+           .max_abs_tol = 4e-3F,
+           .seed = 504});
+  RunCase({.rows = 64,
+           .cells = 256,
+           .rel_extent = 128,
+           .rel_dim = 24,
+           .mask_rows = 64,
+           .window = 128,
+           .max_abs_tol = 4e-3F,
+           .seed = 505});
+  RunCase({.d = 40,
+           .dv = 48,
+           .rows = 5,
+           .cells = 77,
+           .heads = 6,
+           .kv_heads = 2,
+           .rel_extent = 32,
+           .rel_dim = 12,
+           .mask_rows = 8,
+           .kv_enc = Encoding::kF32,
+           .mask_enc = Encoding::kF32,
+           .window = 32,
+           .all_masked_last_row = true,
+           .max_abs_tol = 2e-3F,
+           .seed = 506});
 }
 
 }  // namespace

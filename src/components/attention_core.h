@@ -83,18 +83,19 @@ ir::TensorId EmitSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::Tens
                                   const ir::AttnParams& params, std::uint64_t vd,
                                   std::uint64_t heads, std::uint64_t seg_rows,
                                   bool explicit_scores = false);
-// Segment attention with optional relative-position bias (rel_table F32
-// [E, heads, rows], q_pos I32 [rows], cell_pos I32 [cells]) and optional
-// per-row sinks (row_sinks F32 [heads, rows]), lowered through
-// ir::FusedKind::kBiasedAttention (fused GPU kernel, explicit-scores
-// decomposition for CPU/fallback). At least one of relative bias or row_sinks
-// must be valid.
+// Segment attention with optional relative-position bias (either a precomputed
+// rel_table F32 [E, heads, rows], or factored rel_states F32 [Dr, heads, rows]
+// with rel_proj F32 [Dr, E] computed on the fly; plus q_pos I32 [rows] and
+// cell_pos I32 [cells]) and optional per-row sinks (row_sinks F32 [heads,
+// rows]), lowered through ir::FusedKind::kBiasedAttention (fused GPU kernel,
+// explicit-scores decomposition for CPU/fallback). At least one of relative
+// bias or row_sinks must be valid.
 ir::TensorId EmitBiasedSegmentAttention(ir::Builder& b, ir::TensorId queries, ir::TensorId keys,
                                         ir::TensorId values, ir::TensorId mask,
                                         ir::TensorId rel_table, ir::TensorId q_pos,
                                         ir::TensorId cell_pos, ir::TensorId row_sinks, float scale,
                                         std::uint64_t vd, std::uint64_t heads,
-                                        std::uint64_t seg_rows);
+                                        std::uint64_t seg_rows, ir::TensorId rel_proj = {});
 // Each `dim` values of x (F32 [dim, ...]) scaled to at most an L2 norm of
 // `threshold`: x · min(1, threshold / (|x| + 1e-6)) (Inkling 2's L2 clip).
 ir::TensorId EmitL2Clip(ir::Builder& b, ir::TensorId x, float threshold);

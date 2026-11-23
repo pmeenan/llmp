@@ -200,7 +200,11 @@ std::expected<Placement, std::string> PlaceActivations(
     }
     if (within) {
       if (const ir::TensorId owner = within(graph, t); owner.valid() && owner != t) {
-        inside.at(t.v) = owner;
+        ir::TensorId root_owner = owner;
+        while (inside.at(root_owner.v).valid() && inside.at(root_owner.v) != root_owner) {
+          root_owner = inside.at(root_owner.v);
+        }
+        inside.at(t.v) = root_owner;
         return {};
       }
     }
@@ -255,8 +259,11 @@ std::expected<Placement, std::string> PlaceActivations(
     root_of.push_back(graph.root(ir::TensorId{i}));
   }
   const auto holder = [&](ir::TensorId t) {
-    const ir::TensorId r = root_of[t.v];
-    return inside.at(r.v).valid() ? inside.at(r.v) : r;
+    ir::TensorId r = root_of[t.v];
+    while (inside.at(r.v).valid() && inside.at(r.v) != r) {
+      r = inside.at(r.v);
+    }
+    return r;
   };
   const auto read = [&](ir::TensorId t, std::int64_t s) {
     const std::size_t at = index.at(holder(t).v);

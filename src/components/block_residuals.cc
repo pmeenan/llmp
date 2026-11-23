@@ -377,8 +377,9 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
     return FragmentOut{.stream = b.Mul(b.RmsNorm(mix, d.norm_eps), parameters.Get(kNorm))};
   }
   if (d.point == "mlp") {
-    const ir::TensorId partial = Slot(b, f.residual, d.blocks);
-    const ir::TensorId r = Boundary(d.layer, d.block_layers) ? f.stream : b.Add(partial, f.stream);
+    const ir::TensorId r = Boundary(d.layer, d.block_layers)
+                               ? f.stream
+                               : b.Add(Slot(b, f.residual, d.blocks), f.stream);
     const ir::TensorId mix =
         MixOf(b, MixWithPartial(b, f.residual, d.Read(), r, queries(), d.eps), 0);
     return FragmentOut{.stream = mix, .carry = r};
@@ -402,7 +403,7 @@ std::expected<FragmentOut, std::string> MixEmit(Fragment& f) {
     return FragmentOut{
         .stream = partial, .residual = residual, .carry = partial, .carry2 = partial};
   }
-  const ir::TensorId mixes = MixWithPartial(b, f.residual, d.Read(), partial, queries(), d.eps);
+  const ir::TensorId mixes = MixWithPartial(b, residual, d.Read(), partial, queries(), d.eps);
   const ir::TensorId q = MixOf(b, mixes, 0);
   return FragmentOut{.stream = q,
                      .residual = residual,

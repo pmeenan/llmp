@@ -411,30 +411,31 @@ __global__ void __launch_bounds__(256)
   }
   __syncthreads();
 
-  if (tid == 0) {
-    float inv_rms[16];
-    for (int i = 0; i < total_n; ++i) {
+  if (warp == 0) {
+    float inv_rms_lane = 0.0f;
+    if (lane < total_n) {
       float total_ss = 0.0f;
-      for (int wp = 0; wp < 8; ++wp) total_ss += warp_ss[wp][i];
-      inv_rms[i] = rsqrtf(total_ss * inv_w + eps);
+#pragma unroll
+      for (int wp = 0; wp < 8; ++wp) total_ss += warp_ss[wp][lane];
+      inv_rms_lane = rsqrtf(total_ss * inv_w + eps);
     }
     for (int k = 0; k < q; ++k) {
-      float scores[16];
-      float m = -INFINITY;
-      for (int i = 0; i < total_n; ++i) {
+      float sc = -INFINITY;
+      if (lane < total_n) {
         float total_dot = 0.0f;
-        for (int wp = 0; wp < 8; ++wp) total_dot += warp_dot[wp][k][i];
-        scores[i] = (total_dot * inv_rms[i]) * inv_sqrt_w;
-        m = fmaxf(m, scores[i]);
+#pragma unroll
+        for (int wp = 0; wp < 8; ++wp) total_dot += warp_dot[wp][k][lane];
+        sc = (total_dot * inv_rms_lane) * inv_sqrt_w;
       }
-      float sum = 0.0f;
-      for (int i = 0; i < total_n; ++i) {
-        scores[i] = expf(scores[i] - m);
-        sum += scores[i];
-      }
-      const float inv_sum = 1.0f / sum;
-      for (int i = 0; i < total_n; ++i) {
-        w_eff[k][i] = (scores[i] * inv_sum) * inv_rms[i];
+      float m = sc;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off, 16));
+      const float ex = lane < total_n ? expf(sc - m) : 0.0f;
+      float sum = ex;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 16);
+      if (lane < total_n) {
+        w_eff[k][lane] = (ex / sum) * inv_rms_lane;
       }
     }
   }
@@ -2433,6 +2434,58 @@ __global__ void __launch_bounds__(256)
 }
 
 __global__ void __launch_bounds__(256)
+    WriteSlotsInPlaceVec4Kernel2D(float4* __restrict__ out, int w4, int streams, int s0,
+                                  const float4* __restrict__ v0, int s1,
+                                  const float4* __restrict__ v1, int s2,
+                                  const float4* __restrict__ v2, int s3,
+                                  const float4* __restrict__ v3, int s4,
+                                  const float4* __restrict__ v4, int s5,
+                                  const float4* __restrict__ v5, int s6,
+                                  const float4* __restrict__ v6) {
+  const int k = static_cast<int>(blockIdx.x);
+  const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
+  int s = s0;
+  const float4* src = v0;
+  if (k == 1) { s = s1; src = v1; }
+  else if (k == 2) { s = s2; src = v2; }
+  else if (k == 3) { s = s3; src = v3; }
+  else if (k == 4) { s = s4; src = v4; }
+  else if (k == 5) { s = s5; src = v5; }
+  else if (k == 6) { s = s6; src = v6; }
+  const float4* in_row = src + (row * w4);
+  float4* out_row = out + ((row * streams) + s) * w4;
+  for (int c = static_cast<int>(threadIdx.x); c < w4; c += 256) {
+    out_row[c] = in_row[c];
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    WriteSlotsInPlaceScalarKernel2D(float* __restrict__ out, int w, int streams, int s0,
+                                    const float* __restrict__ v0, int s1,
+                                    const float* __restrict__ v1, int s2,
+                                    const float* __restrict__ v2, int s3,
+                                    const float* __restrict__ v3, int s4,
+                                    const float* __restrict__ v4, int s5,
+                                    const float* __restrict__ v5, int s6,
+                                    const float* __restrict__ v6) {
+  const int k = static_cast<int>(blockIdx.x);
+  const std::int64_t row = static_cast<std::int64_t>(blockIdx.y);
+  int s = s0;
+  const float* src = v0;
+  if (k == 1) { s = s1; src = v1; }
+  else if (k == 2) { s = s2; src = v2; }
+  else if (k == 3) { s = s3; src = v3; }
+  else if (k == 4) { s = s4; src = v4; }
+  else if (k == 5) { s = s5; src = v5; }
+  else if (k == 6) { s = s6; src = v6; }
+  const float* in_row = src + (row * w);
+  float* out_row = out + ((row * streams) + s) * w;
+  for (int c = static_cast<int>(threadIdx.x); c < w; c += 256) {
+    out_row[c] = in_row[c];
+  }
+}
+
+__global__ void __launch_bounds__(256)
     DualRmsNormConcatKernel(const float* __restrict__ a, const float* __restrict__ b,
                             float* __restrict__ out, int w, float eps) {
   __shared__ float warp_a[8];
@@ -2561,7 +2614,7 @@ std::expected<void, KernelFailure> RunBlockMix(LaunchContext& launch, ggml_tenso
                       ((align_mask & 15U) == 0);
     const std::size_t need_smem = static_cast<std::size_t>(total_n) * static_cast<std::size_t>(w) *
                                   sizeof(float);
-    const bool use_smem = vec4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem;
+    const bool use_smem = vec4 && rows > 4 && (need_smem + sizeof(BlockMixStaticSmem)) <= max_smem;
     const std::size_t smem_bytes = use_smem ? need_smem : 0U;
     BlockMixKernel<<<static_cast<unsigned>(rows), 256, smem_bytes, context.stream()>>>(
         static_cast<const float*>(entries->data), static_cast<const float*>(queries->data),
@@ -2586,6 +2639,51 @@ std::expected<void, KernelFailure> RunWriteSlots(LaunchContext& launch, ggml_ten
       vals[k] = node->src[1 + k]->data;
       slots[k] = LlmpOpInt(node, 1 + k);
       align_mask |= reinterpret_cast<std::uintptr_t>(vals[k]);
+    }
+    const bool in_place = node->data == r->data;
+    if (in_place) {
+      int uniq_count = 0;
+      int uniq_slots[7] = {-1, -1, -1, -1, -1, -1, -1};
+      const void* uniq_vals[7] = {};
+      for (int k = 0; k < count; ++k) {
+        int found = -1;
+        for (int j = 0; j < uniq_count; ++j) {
+          if (uniq_slots[j] == slots[k]) {
+            found = j;
+            break;
+          }
+        }
+        if (found >= 0) {
+          uniq_vals[found] = vals[k];
+        } else {
+          uniq_slots[uniq_count] = slots[k];
+          uniq_vals[uniq_count] = vals[k];
+          ++uniq_count;
+        }
+      }
+      const dim3 grid(static_cast<unsigned>(uniq_count), static_cast<unsigned>(rows));
+      if ((w & 3) == 0 && (align_mask & 15U) == 0) {
+        WriteSlotsInPlaceVec4Kernel2D<<<grid, 256, 0, context.stream()>>>(
+            static_cast<float4*>(node->data), w >> 2, streams, uniq_slots[0],
+            static_cast<const float4*>(uniq_vals[0]), uniq_slots[1],
+            static_cast<const float4*>(uniq_vals[1]), uniq_slots[2],
+            static_cast<const float4*>(uniq_vals[2]), uniq_slots[3],
+            static_cast<const float4*>(uniq_vals[3]), uniq_slots[4],
+            static_cast<const float4*>(uniq_vals[4]), uniq_slots[5],
+            static_cast<const float4*>(uniq_vals[5]), uniq_slots[6],
+            static_cast<const float4*>(uniq_vals[6]));
+      } else {
+        WriteSlotsInPlaceScalarKernel2D<<<grid, 256, 0, context.stream()>>>(
+            static_cast<float*>(node->data), w, streams, uniq_slots[0],
+            static_cast<const float*>(uniq_vals[0]), uniq_slots[1],
+            static_cast<const float*>(uniq_vals[1]), uniq_slots[2],
+            static_cast<const float*>(uniq_vals[2]), uniq_slots[3],
+            static_cast<const float*>(uniq_vals[3]), uniq_slots[4],
+            static_cast<const float*>(uniq_vals[4]), uniq_slots[5],
+            static_cast<const float*>(uniq_vals[5]), uniq_slots[6],
+            static_cast<const float*>(uniq_vals[6]));
+      }
+      return;
     }
     const dim3 grid(static_cast<unsigned>(streams), static_cast<unsigned>(rows));
     if ((w & 3) == 0 && (align_mask & 15U) == 0) {

@@ -65,6 +65,7 @@ struct BiasedTensors {
   const ggml_tensor* q_pos = nullptr;
   const ggml_tensor* cell_pos = nullptr;
   const ggml_tensor* row_sinks = nullptr;
+  const ggml_tensor* rel_proj = nullptr;
   float scale = 1.0f;
 };
 
@@ -84,6 +85,9 @@ BiasedTensors Unpack(const ggml_tensor* node) {
   }
   if ((flags & 2) != 0) {
     b.row_sinks = node->src[idx++];
+  }
+  if ((flags & 4) != 0) {
+    b.rel_proj = node->src[idx++];
   }
   return b;
 }
@@ -174,6 +178,7 @@ struct KernelArgs {
   const void* v = nullptr;
   const void* mask = nullptr;
   const float* rel_table = nullptr;
+  const float* rel_proj = nullptr;
   const std::int32_t* q_pos = nullptr;
   const std::int32_t* cell_pos = nullptr;
   const float* row_sinks = nullptr;
@@ -184,10 +189,11 @@ struct KernelArgs {
   std::int64_t v_d = 0, v_cell = 0, v_head = 0;
   std::int64_t mask_c = 0, mask_row = 0;
   std::int64_t rel_dist = 0, rel_head = 0, rel_row = 0;
+  std::int64_t rel_proj_dim = 0, rel_proj_extent = 0;
   std::int64_t q_pos_stride = 0, cell_pos_stride = 0;
   std::int64_t sink_head = 0, sink_row = 0;
   std::int64_t out_head = 0, out_row = 0;
-  int d = 0, dv = 0, rows = 0, cells = 0, heads = 0, kv_heads = 0, rel_extent = 0;
+  int d = 0, dv = 0, rows = 0, cells = 0, heads = 0, kv_heads = 0, rel_extent = 0, rel_dim = 0;
   int splits = 1;
   float scale = 1.0f;
 };
@@ -260,13 +266,18 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
       static_cast<const MaskT*>(p.mask) + static_cast<std::int64_t>(row) * p.mask_row;
 
   const bool has_rel = p.rel_table != nullptr;
+  const bool has_rel_proj = p.rel_proj != nullptr;
   const int qpos = has_rel ? p.q_pos[static_cast<std::int64_t>(row) * p.q_pos_stride] : 0;
   const float* rel_base[kGqa];
+  float rel_s[kGqa];
 #pragma unroll
   for (int g = 0; g < kGqa; ++g) {
     rel_base[g] = has_rel ? p.rel_table + static_cast<std::int64_t>(head0 + g) * p.rel_head +
                                 static_cast<std::int64_t>(row) * p.rel_row
                           : nullptr;
+    rel_s[g] = (has_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim)
+                   ? rel_base[g][static_cast<std::int64_t>(lane) * p.rel_dist]
+                   : 0.0f;
   }
 
   const int c_start = static_cast<int>((static_cast<std::int64_t>(p.cells) * split) / p.splits);
@@ -303,12 +314,29 @@ __global__ void __launch_bounds__(kDecodeWarps * 32)
         in_rel = cp >= 0 && dist >= 0 && dist < p.rel_extent;
       }
 
+      float rp_lane = 0.0f;
+      if (in_rel && has_rel_proj && p.rel_dim <= 32 && lane < p.rel_dim) {
+        rp_lane = p.rel_proj[dist * p.rel_proj_extent +
+                             static_cast<std::int64_t>(lane) * p.rel_proj_dim];
+      }
+
 #pragma unroll
       for (int g = 0; g < kGqa; ++g) {
         float dot = q4[g].x * k4.x + q4[g].y * k4.y + q4[g].z * k4.z + q4[g].w * k4.w;
+        if (in_rel && has_rel_proj) {
+          if (p.rel_dim <= 32) {
+            dot += rel_s[g] * rp_lane;
+          } else {
+            for (int k = lane; k < p.rel_dim; k += 32) {
+              dot += rel_base[g][static_cast<std::int64_t>(k) * p.rel_dist] *
+                     p.rel_proj[dist * p.rel_proj_extent +
+                                static_cast<std::int64_t>(k) * p.rel_proj_dim];
+            }
+          }
+        }
         dot = WarpSum(dot);
         float score = dot + m_val;
-        if (in_rel) score += rel_base[g][dist * p.rel_dist];
+        if (in_rel && !has_rel_proj) score += rel_base[g][dist * p.rel_dist];
         if (isfinite(score)) {
           if (score > row_max[g]) {
             const float rescale = row_max[g] == -INFINITY ? 0.0f : __expf(row_max[g] - score);
@@ -504,7 +532,17 @@ __global__ void __launch_bounds__(32)
         const int cp = p.cell_pos[static_cast<std::int64_t>(c) * p.cell_pos_stride];
         const std::int64_t dist = static_cast<std::int64_t>(qpos) - static_cast<std::int64_t>(cp);
         if (cp >= 0 && dist >= 0 && dist < p.rel_extent) {
-          score += rel_base[dist * p.rel_dist];
+          if (p.rel_proj != nullptr) {
+            float rb = 0.0f;
+            for (int k = lane; k < p.rel_dim; k += 32) {
+              rb += rel_base[static_cast<std::int64_t>(k) * p.rel_dist] *
+                    p.rel_proj[dist * p.rel_proj_extent +
+                               static_cast<std::int64_t>(k) * p.rel_proj_dim];
+            }
+            score += WarpSum(rb);
+          } else {
+            score += rel_base[dist * p.rel_dist];
+          }
         }
       }
       if (isfinite(score)) {
@@ -659,12 +697,20 @@ std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_ten
         args.rel_table = static_cast<const float*>(b.rel_table->data);
         args.q_pos = static_cast<const std::int32_t*>(b.q_pos->data);
         args.cell_pos = static_cast<const std::int32_t*>(b.cell_pos->data);
-        args.rel_extent = static_cast<int>(b.rel_table->ne[0]);
         args.rel_dist = static_cast<std::int64_t>(b.rel_table->nb[0] / sizeof(float));
         args.rel_head = static_cast<std::int64_t>(b.rel_table->nb[1] / sizeof(float));
         args.rel_row = static_cast<std::int64_t>(b.rel_table->nb[2] / sizeof(float));
         args.q_pos_stride = static_cast<std::int64_t>(b.q_pos->nb[0] / sizeof(std::int32_t));
         args.cell_pos_stride = static_cast<std::int64_t>(b.cell_pos->nb[0] / sizeof(std::int32_t));
+        if (b.rel_proj != nullptr) {
+          args.rel_proj = static_cast<const float*>(b.rel_proj->data);
+          args.rel_dim = static_cast<int>(b.rel_proj->ne[0]);
+          args.rel_extent = static_cast<int>(b.rel_proj->ne[1]);
+          args.rel_proj_dim = static_cast<std::int64_t>(b.rel_proj->nb[0] / sizeof(float));
+          args.rel_proj_extent = static_cast<std::int64_t>(b.rel_proj->nb[1] / sizeof(float));
+        } else {
+          args.rel_extent = static_cast<int>(b.rel_table->ne[0]);
+        }
       }
       if (b.row_sinks != nullptr) {
         args.row_sinks = static_cast<const float*>(b.row_sinks->data);
@@ -716,12 +762,20 @@ std::expected<void, KernelFailure> RunBiasedAttn(LaunchContext& launch, ggml_ten
       args.rel_table = static_cast<const float*>(b.rel_table->data);
       args.q_pos = static_cast<const std::int32_t*>(b.q_pos->data);
       args.cell_pos = static_cast<const std::int32_t*>(b.cell_pos->data);
-      args.rel_extent = static_cast<int>(b.rel_table->ne[0]);
       args.rel_dist = static_cast<std::int64_t>(b.rel_table->nb[0] / sizeof(float));
       args.rel_head = static_cast<std::int64_t>(b.rel_table->nb[1] / sizeof(float));
       args.rel_row = static_cast<std::int64_t>(b.rel_table->nb[2] / sizeof(float));
       args.q_pos_stride = static_cast<std::int64_t>(b.q_pos->nb[0] / sizeof(std::int32_t));
       args.cell_pos_stride = static_cast<std::int64_t>(b.cell_pos->nb[0] / sizeof(std::int32_t));
+      if (b.rel_proj != nullptr) {
+        args.rel_proj = static_cast<const float*>(b.rel_proj->data);
+        args.rel_dim = static_cast<int>(b.rel_proj->ne[0]);
+        args.rel_extent = static_cast<int>(b.rel_proj->ne[1]);
+        args.rel_proj_dim = static_cast<std::int64_t>(b.rel_proj->nb[0] / sizeof(float));
+        args.rel_proj_extent = static_cast<std::int64_t>(b.rel_proj->nb[1] / sizeof(float));
+      } else {
+        args.rel_extent = static_cast<int>(b.rel_table->ne[0]);
+      }
     }
     if (b.row_sinks != nullptr) {
       args.row_sinks = static_cast<const float*>(b.row_sinks->data);

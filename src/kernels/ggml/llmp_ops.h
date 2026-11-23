@@ -279,13 +279,15 @@ std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunL2Clip(LaunchContext& launch, ggml_tensor* node);
 
 // llmp.attn.biased (ir kBiasedAttention): fused biased segment attention with
-// optional relative-position bias (rel_table F32 [E, H, R], q_pos I32 [R],
-// cell_pos I32 [C]) and optional per-row sinks (row_sinks F32 [H, R]) into
-// packed F32 [Dv, H, R]. Uses FA2 MMA prefill for F16 K/V/mask at R >= 32 and
-// a warp/split-KV online-softmax kernel otherwise.
+// optional relative-position bias (either rel_table F32 [E, H, R], or factored
+// rel_states F32 [Dr, H, R] + rel_proj F32 [Dr, E] projected on the fly; plus
+// q_pos I32 [R], cell_pos I32 [C]) and optional per-row sinks (row_sinks F32
+// [H, R]) into packed F32 [Dv, H, R]. Uses FA2 MMA prefill for F16 K/V/mask at
+// R >= 32 and a warp/split-KV online-softmax kernel otherwise.
 ggml_tensor* BiasedAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                         ggml_tensor* mask, ggml_tensor* rel_table, ggml_tensor* q_pos,
-                        ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale);
+                        ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale,
+                        ggml_tensor* rel_proj = nullptr);
 std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node);
 std::expected<std::uint64_t, KernelFailure> PlanBiasedAttn(const LaunchContext& launch,
                                                            const ggml_tensor* node);

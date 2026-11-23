@@ -5101,7 +5101,7 @@ std::expected<void, KernelFailure> CheckWriteSlots(const ggml_tensor* node) {
       w > INT32_MAX || streams < 1 || streams > 64 || rows < 1 || rows > 65535) {
     return Rejected("F32 packed streams [W, 1..64, R]");
   }
-  if (!Disjoint(node, r, false)) return Rejected("write_slots output overlaps streams");
+  if (!Disjoint(node, r, /*in_place=*/true)) return Rejected("write_slots output overlaps streams");
   for (int k = 0; k < count; ++k) {
     const int s = LlmpOpInt(node, 1 + k);
     const ggml_tensor* v = node->src[1 + k];
@@ -5198,11 +5198,13 @@ std::expected<void, KernelFailure> CheckL2Clip(const ggml_tensor* node) {
 
 ggml_tensor* BiasedAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                         ggml_tensor* mask, ggml_tensor* rel_table, ggml_tensor* q_pos,
-                        ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale) {
-  auto* node =
-      CustomPresent(context, GGML_TYPE_F32, {v->ne[0], q->ne[2], q->ne[1], 1},
-                    {q, k, v, mask, rel_table, q_pos, cell_pos, row_sinks}, kTagBiasedAttn.data());
-  const int flags = (rel_table != nullptr ? 1 : 0) | (row_sinks != nullptr ? 2 : 0);
+                        ggml_tensor* cell_pos, ggml_tensor* row_sinks, float scale,
+                        ggml_tensor* rel_proj) {
+  auto* node = CustomPresent(context, GGML_TYPE_F32, {v->ne[0], q->ne[2], q->ne[1], 1},
+                             {q, k, v, mask, rel_table, q_pos, cell_pos, row_sinks, rel_proj},
+                             kTagBiasedAttn.data());
+  const int flags = (rel_table != nullptr ? 1 : 0) | (row_sinks != nullptr ? 2 : 0) |
+                    (rel_proj != nullptr ? 4 : 0);
   WithInts(node, {0, flags});
   return WithFloat(node, 0, scale);
 }
@@ -5213,12 +5215,14 @@ std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node) {
   }
   const float scale = LlmpOpFloat(node, 0);
   const int flags = LlmpOpInt(node, 1);
-  if (!std::isfinite(scale) || !(scale > 0.0F) || flags < 1 || flags > 3) {
-    return Rejected("biased attention requires finite positive scale and rel or row_sinks");
+  if (!std::isfinite(scale) || !(scale > 0.0F) || (flags & ~7) != 0 || (flags & 3) == 0 ||
+      ((flags & 4) != 0 && (flags & 1) == 0)) {
+    return Rejected("biased attention requires finite positive scale and valid rel/sink flags");
   }
   const bool has_rel = (flags & 1) != 0;
   const bool has_sinks = (flags & 2) != 0;
-  const int arguments = 4 + (has_rel ? 3 : 0) + (has_sinks ? 1 : 0);
+  const bool has_rel_proj = (flags & 4) != 0;
+  const int arguments = 4 + (has_rel ? 3 : 0) + (has_sinks ? 1 : 0) + (has_rel_proj ? 1 : 0);
   if (auto checked = CheckCustom(node, LlmpOp::kBiasedAttn, arguments); !checked) return checked;
 
   const ggml_tensor* q = node->src[0];
@@ -5230,6 +5234,7 @@ std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node) {
   const ggml_tensor* q_pos = has_rel ? node->src[idx++] : nullptr;
   const ggml_tensor* cell_pos = has_rel ? node->src[idx++] : nullptr;
   const ggml_tensor* row_sinks = has_sinks ? node->src[idx++] : nullptr;
+  const ggml_tensor* rel_proj = has_rel_proj ? node->src[idx++] : nullptr;
 
   auto check_tensor = [&](const ggml_tensor* t, std::size_t elem_sz) -> bool {
     if (AnyEmpty({t}) || !AllSane({t}) || !AllCurrent({t}) || !Aligned(t, elem_sz)) return false;
@@ -5283,6 +5288,13 @@ std::expected<void, KernelFailure> CheckBiasedAttn(const ggml_tensor* node) {
     if (cell_pos->type != GGML_TYPE_I32 || !check_tensor(cell_pos, sizeof(std::int32_t)) ||
         !Shaped(cell_pos, cells, 1, 1)) {
       return Rejected("biased attention cell_pos must be I32 [C]");
+    }
+    if (has_rel_proj) {
+      if (!IsF32(rel_proj) || !check_tensor(rel_proj, sizeof(float)) ||
+          rel_proj->ne[0] != rel_table->ne[0] || rel_proj->ne[0] > 256 || rel_proj->ne[1] < 1 ||
+          rel_proj->ne[1] > INT32_MAX || rel_proj->ne[2] != 1 || rel_proj->ne[3] != 1) {
+        return Rejected("biased attention rel_proj must be F32 [Dr<=256, 1..INT32_MAX]");
+      }
     }
   }
   if (has_sinks) {

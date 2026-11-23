@@ -1279,10 +1279,12 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       // tiles) keep 1 tile a block so all SMs stay busy without tail imbalance;
       // wider grids group tiles to amortize the leader scan and x quantization.
       const bool single_tile = grid.x <= 32;
-      const unsigned tiles = single_tile ? 1U : (glu ? 4U : 8U);
+      const bool pair_tokens = ids->ne[1] <= 2;
+      const unsigned tiles = single_tile ? 1U : (pair_tokens ? (glu ? 2U : 4U) : (glu ? 4U : 8U));
       const dim3 tiled((grid.x + tiles - 1) / tiles, grid.y);
       const bool small_match = ids->ne[1] <= 4;
-      const int max_m = std::min<int>(static_cast<int>(grid.y), small_match ? 4 : kMatched);
+      const int max_m = std::min<int>(static_cast<int>(grid.y),
+                                      pair_tokens ? 2 : (small_match ? 4 : kMatched));
       const std::size_t smem = static_cast<std::size_t>(max_m) * per_x_smem;
       const bool use_smem = smem <= kGemvMaxSmemBytes;
       const ggml_cuda_kernel_launch_params p(tiled, dim3(256), use_smem ? smem : 0,
@@ -1299,13 +1301,19 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
       };
       if (glu) {
         if (single_tile) {
-          if (small_match) {
+          if (pair_tokens) {
+            launch_experts(std::true_type{}, std::integral_constant<int, 1>{},
+                           std::integral_constant<int, 2>{});
+          } else if (small_match) {
             launch_experts(std::true_type{}, std::integral_constant<int, 1>{},
                            std::integral_constant<int, 4>{});
           } else {
             launch_experts(std::true_type{}, std::integral_constant<int, 1>{},
                            std::integral_constant<int, kMatched>{});
           }
+        } else if (pair_tokens) {
+          launch_experts(std::true_type{}, std::integral_constant<int, 2>{},
+                         std::integral_constant<int, 2>{});
         } else if (small_match) {
           launch_experts(std::true_type{}, std::integral_constant<int, 4>{},
                          std::integral_constant<int, 4>{});
@@ -1315,13 +1323,19 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
         }
       } else {
         if (single_tile) {
-          if (small_match) {
+          if (pair_tokens) {
+            launch_experts(std::false_type{}, std::integral_constant<int, 1>{},
+                           std::integral_constant<int, 2>{});
+          } else if (small_match) {
             launch_experts(std::false_type{}, std::integral_constant<int, 1>{},
                            std::integral_constant<int, 4>{});
           } else {
             launch_experts(std::false_type{}, std::integral_constant<int, 1>{},
                            std::integral_constant<int, kMatched>{});
           }
+        } else if (pair_tokens) {
+          launch_experts(std::false_type{}, std::integral_constant<int, 4>{},
+                         std::integral_constant<int, 2>{});
         } else if (small_match) {
           launch_experts(std::false_type{}, std::integral_constant<int, 8>{},
                          std::integral_constant<int, 4>{});

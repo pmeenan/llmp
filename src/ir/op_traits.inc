@@ -596,11 +596,14 @@ LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kF
 // and Σ_i p_i u_i (including optional appended partial): [W, Q, R] F32.
 LLMP_FUSED(kBlockMix, "block_mix", sizeof(BlockMixParams), 2, 3, InferFused, ValidateBlockMix,
            kFixed, kWhole, true, DecomposeBlockMix, kDecomposition, 0, -1, -1)
-// (q [D, R, H], k [D, C, Hk], v [Dv, C, Hk], mask [C, >= R], rel_table? [E, H, R],
-// q_pos? [R], cell_pos? [C], row_sinks? [H, R]): BiasedAttnParams: F32 [Dv, H, R],
-// softmax(scale * K^T Q + mask + rel_bias; row_sinks) * V. At least one of
-// (rel_table, q_pos, cell_pos) or row_sinks must be valid.
-LLMP_FUSED(kBiasedAttention, "biased_attention", sizeof(BiasedAttnParams), 4, 8, InferFused,
+// (q [D, R, H], k [D, C, Hk], v [Dv, C, Hk], mask [C, >= R], rel_arg? [E|Dr, H, R],
+// q_pos? [R], cell_pos? [C], row_sinks? [H, R], rel_proj? [Dr, E]): BiasedAttnParams:
+// F32 [Dv, H, R], softmax(scale * K^T Q + mask + rel_bias; row_sinks) * V.
+// When rel_proj is present, rel_arg is rel_states [Dr, H, R] and rel_bias is
+// computed on the fly from (rel_states @ rel_proj)[dist]; otherwise rel_arg is
+// a pre-materialized rel_table [E, H, R]. At least one of relative bias or
+// row_sinks must be valid.
+LLMP_FUSED(kBiasedAttention, "biased_attention", sizeof(BiasedAttnParams), 4, 9, InferFused,
            ValidateBiasedAttention, kFixed, kWhole, true, DecomposeBiasedAttention,
            kDecomposition, 0, -1, -1)
 // (r [W, S, R], v0 [W, R], ...): WriteSlotsParams: replace `count` (1..7)

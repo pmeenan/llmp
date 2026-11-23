@@ -2415,6 +2415,37 @@ TEST(IrTest, BiasedAttentionHasStrictContract) {
             BiasedAttnParams{.scale = 0.0f});
     EXPECT_FALSE(b.ok()) << "biased_attention requires positive finite scale";
   }
+  {
+    Builder b;
+    const auto q = b.Input(F32({8, 3, 4}));
+    const auto k = b.Input(Dense(Encoding::kF16, ShapeOf({8, 16, 2})));
+    const auto v = b.Input(Dense(Encoding::kF16, ShapeOf({8, 16, 2})));
+    const auto mask = b.Input(Dense(Encoding::kF16, ShapeOf({16, 4})));
+    const auto states = b.Input(F32({4, 4, 3}));
+    const auto q_pos = b.Input(I32({3}));
+    const auto cell_pos = b.Input(I32({16}));
+    const auto sinks = b.Input(F32({4, 3}));
+    const auto proj = b.Input(F32({4, 10}));
+    const auto y = b.Fused(FusedKind::kBiasedAttention,
+                           std::array{q, k, v, mask, states, q_pos, cell_pos, sinks, proj},
+                           BiasedAttnParams{.scale = 0.25f})[0];
+    EXPECT_EQ(b.tensor(y).shape().ne, ShapeOf({8, 4, 3}).ne);
+    b.Output(y);
+    ASSERT_TRUE(std::move(b).Finish());
+  }
+  {
+    Builder b;
+    const auto q = b.Input(F32({8, 3, 4}));
+    const auto k = b.Input(F32({8, 16, 2}));
+    const auto v = b.Input(F32({8, 16, 2}));
+    const auto mask = b.Input(F32({16, 3}));
+    const auto sinks = b.Input(F32({4, 3}));
+    const auto proj = b.Input(F32({4, 10}));
+    b.Fused(FusedKind::kBiasedAttention,
+            std::array{q, k, v, mask, TensorId{}, TensorId{}, TensorId{}, sinks, proj},
+            BiasedAttnParams{.scale = 0.5f});
+    EXPECT_FALSE(b.ok()) << "biased_attention rel_proj requires rel_states";
+  }
 }
 
 TEST(IrTest, WriteSlotsDualRmsNormConcatAndTanhGateMixContracts) {

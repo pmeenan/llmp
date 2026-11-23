@@ -3322,6 +3322,10 @@ TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) 
   ASSERT_TRUE(accepts(base));
   auto p = base;
   p.softcap = 50;
+  EXPECT_TRUE(accepts(p));
+  p.softcap = -1;
+  EXPECT_FALSE(accepts(p));
+  p.softcap = std::numeric_limits<float>::quiet_NaN();
   EXPECT_FALSE(accepts(p));
   p = base;
   p.max_bias = 1;

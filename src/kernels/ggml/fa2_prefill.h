@@ -50,14 +50,19 @@ struct Args {
   // `classes` already holds this mask's classification at this tile geometry
   // (an earlier launch on the same mask wrote it): the pre-pass is skipped.
   bool classes_ready = false;
-  // Optional fused relative-position bias (rel_table F32 [E, H, R], q_pos I32 [R],
-  // cell_pos I32 [C]) and per-row sinks (row_sinks F32 [H, R]) for LaunchBiased.
+  // Optional fused relative-position bias (either rel_table F32 [E, H, R], or
+  // factored rel_states F32 [Dr, H, R] in rel_table + rel_proj F32 [Dr, E];
+  // plus q_pos I32 [R], cell_pos I32 [C]) and per-row sinks (row_sinks F32
+  // [H, R]) for LaunchBiased.
   const float* rel_table = nullptr;
+  const float* rel_proj = nullptr;
   const std::int32_t* q_pos = nullptr;
   const std::int32_t* cell_pos = nullptr;
   const float* row_sinks = nullptr;
   int rel_extent = 0;
+  int rel_dim = 0;
   std::int64_t rel_dist = 0, rel_head = 0, rel_row = 0;
+  std::int64_t rel_proj_dim = 0, rel_proj_extent = 0;
   std::int64_t q_pos_stride = 0, cell_pos_stride = 0;
   std::int64_t row_sinks_head = 0, row_sinks_row = 0;
 };

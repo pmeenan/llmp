@@ -188,17 +188,28 @@ constexpr int MaskSmemBytes() {
              : 0;
 }
 
+constexpr int kRelSmemMaxDim = 16;
+
 template <typename KT, bool kBiased = false>
 constexpr int SmemBytes() {
   return KT::kSmemSize + MaskSmemBytes<KT>() +
          (kBiased ? (KT::kBlockM + KT::kBlockN) * static_cast<int>(sizeof(int)) : 0);
 }
 
+template <typename KT>
+constexpr int RelSmemBytes() {
+  constexpr int bytes = KT::kBlockM * kRelSmemMaxDim * static_cast<int>(sizeof(float));
+  return (SmemBytes<KT, true>() + bytes) <= (kSmemPerSm - kSmemReservedPerBlock) ? bytes : 0;
+}
+
 // kMasked false: a node without a mask (every cell visible), its instance
 // free of the mask paths' code and live values.
 // kBiased true: applies optional per-distance relative-position bias
-// (rel_table, q_pos, cell_pos) and optional per-row sinks (row_sinks).
-template <typename KT, bool kMasked, bool kBiased = false>
+// (rel_table or factored rel_states @ rel_proj, q_pos, cell_pos) and optional
+// per-row sinks (row_sinks). kRelMode: 0 = precomputed rel_table, 1 = factored
+// rel_dim==16 aligned smem fast path (zero inner loops -> zero ptxas spill),
+// 2 = factored generic rel_dim.
+template <typename KT, bool kMasked, bool kBiased = false, int kRelMode = 0>
 __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     Forward(const __grid_constant__ Args p) {
   using Element = typename KT::Element;
@@ -328,11 +339,30 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
   [[maybe_unused]] int* s_qpos =
       reinterpret_cast<int*>(smem_ + KT::kSmemSize + MaskSmemBytes<KT>());
   [[maybe_unused]] int* s_cpos = s_qpos + kBlockM;
+  [[maybe_unused]] float* s_rel = reinterpret_cast<float*>(s_cpos + kBlockN);
+  __shared__ int s_cpos_wmax[KT::kNWarps];
+  constexpr bool kHasRelSmem = (kRelMode != 0) && (RelSmemBytes<KT>() != 0);
+  const bool use_rel_smem =
+      kHasRelSmem && p.rel_dim > 0 && p.rel_dim <= kRelSmemMaxDim;
   if constexpr (kBiased) {
     if (p.rel_table != nullptr) {
       for (int i = tidx; i < kBlockM; i += kNThreads) {
         const int row = row0 + i;
         s_qpos[i] = row < p.rows ? p.q_pos[static_cast<std::int64_t>(row) * p.q_pos_stride] : -1;
+      }
+      if constexpr (kHasRelSmem) {
+        if (use_rel_smem) {
+          const int total = kBlockM * p.rel_dim;
+          const float* rel_head_ptr = p.rel_table + static_cast<std::int64_t>(bidh) * p.rel_head;
+          for (int i = tidx; i < total; i += kNThreads) {
+            const int m = i / p.rel_dim;
+            const int d = i % p.rel_dim;
+            const int row = row0 + m;
+            s_rel[i] = row < p.rows ? rel_head_ptr[static_cast<std::int64_t>(row) * p.rel_row +
+                                                   static_cast<std::int64_t>(d) * p.rel_dist]
+                                    : 0.0f;
+          }
+        }
       }
     }
   }
@@ -412,9 +442,17 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     if constexpr (kBiased) {
       if (p.rel_table != nullptr) {
         const int col0 = n * kBlockN;
+        int wmax = -1;
         for (int i = tidx; i < kBlockN; i += kNThreads) {
-          s_cpos[i] = p.cell_pos[static_cast<std::int64_t>(col0 + i) * p.cell_pos_stride];
+          const int cp = p.cell_pos[static_cast<std::int64_t>(col0 + i) * p.cell_pos_stride];
+          s_cpos[i] = cp;
+          wmax = max(wmax, cp);
         }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          wmax = max(wmax, __shfl_xor_sync(0xffffffffu, wmax, off));
+        }
+        if ((tidx & 31) == 0) s_cpos_wmax[tidx >> 5] = wmax;
       }
     }
     FLASH_NAMESPACE::cp_async_wait<0>();
@@ -487,34 +525,129 @@ __global__ void __launch_bounds__(KT::kNThreads, KT::Is_Q_in_regs ? 2 : 0)
     }
     if constexpr (kBiased) {
       if (p.rel_table != nullptr) {
-        Tensor scores =
-            make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
-        const int lane_id = tidx & 31;
-        const int row_idx_offset = (tidx / 32) * 16 + lane_id / 4;
-        const int col_idx_offset = (lane_id % 4) * 2;
-        constexpr int warp_row_stride = KT::kNWarps * 16;
+        int tile_max_cp = -1;
 #pragma unroll
-        for (int m_rep = 0; m_rep < size<0, 1>(scores); ++m_rep) {
+        for (int w = 0; w < KT::kNWarps; ++w) tile_max_cp = max(tile_max_cp, s_cpos_wmax[w]);
+        if (tile_max_cp >= 0) {
+          Tensor scores =
+              make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
+          const int lane_id = tidx & 31;
+          const int row_idx_offset = (tidx / 32) * 16 + lane_id / 4;
+          const int col_idx_offset = (lane_id % 4) * 2;
+          constexpr int warp_row_stride = KT::kNWarps * 16;
+          if constexpr (kRelMode == 1) {
 #pragma unroll
-          for (int ii = 0; ii < size<0, 0>(scores); ++ii) {
-            const int r = row_idx_offset + m_rep * warp_row_stride + ii * 8;
-            const int row = row0 + r;
-            if (row < p.rows) {
-              const int qp = s_qpos[r];
-              const float* rel_base = p.rel_table + static_cast<std::int64_t>(bidh) * p.rel_head +
-                                      static_cast<std::int64_t>(row) * p.rel_row;
+            for (int m_rep = 0; m_rep < size<0, 1>(scores); ++m_rep) {
 #pragma unroll
-              for (int nj = 0; nj < size<1, 1>(scores); ++nj) {
+              for (int ii = 0; ii < size<0, 0>(scores); ++ii) {
+                const int r = row_idx_offset + m_rep * warp_row_stride + ii * 8;
+                const int row = row0 + r;
+                if (row < p.rows) {
+                  const int qp = s_qpos[r];
+                  if (static_cast<std::int64_t>(qp) - tile_max_cp < p.rel_extent) {
+                    const auto* rs4 = reinterpret_cast<const float4*>(s_rel + r * 16);
 #pragma unroll
-                for (int jj = 0; jj < size<1, 0>(scores); ++jj) {
-                  float& sc = scores(make_coord(ii, m_rep), make_coord(jj, nj));
-                  if (sc > -INFINITY) {
-                    const int c = col_idx_offset + nj * 8 + jj;
-                    const int cp = s_cpos[c];
-                    const std::int64_t dist =
-                        static_cast<std::int64_t>(qp) - static_cast<std::int64_t>(cp);
-                    if (cp >= 0 && dist >= 0 && dist < p.rel_extent) {
-                      sc += rel_base[dist * p.rel_dist] * inv_scale;
+                    for (int nj = 0; nj < size<1, 1>(scores); ++nj) {
+#pragma unroll
+                      for (int jj = 0; jj < size<1, 0>(scores); ++jj) {
+                        float& sc = scores(make_coord(ii, m_rep), make_coord(jj, nj));
+                        if (sc > -INFINITY) {
+                          const int c = col_idx_offset + nj * 8 + jj;
+                          const int cp = s_cpos[c];
+                          const std::int64_t dist =
+                              static_cast<std::int64_t>(qp) - static_cast<std::int64_t>(cp);
+                          if (cp >= 0 && dist >= 0 && dist < p.rel_extent) {
+                            const auto* rp4 = reinterpret_cast<const float4*>(
+                                p.rel_proj + dist * p.rel_proj_extent);
+                            float rb = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                              const float4 a = rs4[k];
+                              const float4 b = rp4[k];
+                              rb = fmaf(a.x, b.x, rb);
+                              rb = fmaf(a.y, b.y, rb);
+                              rb = fmaf(a.z, b.z, rb);
+                              rb = fmaf(a.w, b.w, rb);
+                            }
+                            sc += rb * inv_scale;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else if constexpr (kRelMode == 2) {
+#pragma unroll
+            for (int m_rep = 0; m_rep < size<0, 1>(scores); ++m_rep) {
+#pragma unroll
+              for (int ii = 0; ii < size<0, 0>(scores); ++ii) {
+                const int r = row_idx_offset + m_rep * warp_row_stride + ii * 8;
+                const int row = row0 + r;
+                if (row < p.rows) {
+                  const int qp = s_qpos[r];
+                  if (static_cast<std::int64_t>(qp) - tile_max_cp < p.rel_extent) {
+                    const float* rs_ptr =
+                        use_rel_smem ? (s_rel + r * p.rel_dim)
+                                     : (p.rel_table + static_cast<std::int64_t>(bidh) * p.rel_head +
+                                        static_cast<std::int64_t>(row) * p.rel_row);
+                    const std::int64_t rs_step = use_rel_smem ? 1 : p.rel_dist;
+#pragma unroll
+                    for (int nj = 0; nj < size<1, 1>(scores); ++nj) {
+#pragma unroll
+                      for (int jj = 0; jj < size<1, 0>(scores); ++jj) {
+                        float& sc = scores(make_coord(ii, m_rep), make_coord(jj, nj));
+                        if (sc > -INFINITY) {
+                          const int c = col_idx_offset + nj * 8 + jj;
+                          const int cp = s_cpos[c];
+                          const std::int64_t dist =
+                              static_cast<std::int64_t>(qp) - static_cast<std::int64_t>(cp);
+                          if (cp >= 0 && dist >= 0 && dist < p.rel_extent) {
+                            const float* rp = p.rel_proj + dist * p.rel_proj_extent;
+                            float rb = 0.0f;
+#pragma unroll 1
+                            for (int k = 0; k < p.rel_dim; ++k) {
+                              rb = fmaf(rs_ptr[static_cast<std::int64_t>(k) * rs_step],
+                                        rp[static_cast<std::int64_t>(k) * p.rel_proj_dim], rb);
+                            }
+                            sc += rb * inv_scale;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+#pragma unroll
+            for (int m_rep = 0; m_rep < size<0, 1>(scores); ++m_rep) {
+#pragma unroll
+              for (int ii = 0; ii < size<0, 0>(scores); ++ii) {
+                const int r = row_idx_offset + m_rep * warp_row_stride + ii * 8;
+                const int row = row0 + r;
+                if (row < p.rows) {
+                  const int qp = s_qpos[r];
+                  if (static_cast<std::int64_t>(qp) - tile_max_cp < p.rel_extent) {
+                    const float* rel_base = p.rel_table +
+                                            static_cast<std::int64_t>(bidh) * p.rel_head +
+                                            static_cast<std::int64_t>(row) * p.rel_row;
+#pragma unroll
+                    for (int nj = 0; nj < size<1, 1>(scores); ++nj) {
+#pragma unroll
+                      for (int jj = 0; jj < size<1, 0>(scores); ++jj) {
+                        float& sc = scores(make_coord(ii, m_rep), make_coord(jj, nj));
+                        if (sc > -INFINITY) {
+                          const int c = col_idx_offset + nj * 8 + jj;
+                          const int cp = s_cpos[c];
+                          const std::int64_t dist =
+                              static_cast<std::int64_t>(qp) - static_cast<std::int64_t>(cp);
+                          if (cp >= 0 && dist >= 0 && dist < p.rel_extent) {
+                            sc += rel_base[dist * p.rel_dist] * inv_scale;
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -638,11 +771,29 @@ llmp::kernels::ggml::fa2::Tile TileOf() {
 
 template <typename KT, bool kBiased = false>
 bool Raise() {
-  if (cudaFuncSetAttribute(Forward<KT, true, kBiased>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           SmemBytes<KT, kBiased>()) == cudaSuccess &&
-      cudaFuncSetAttribute(Forward<KT, false, kBiased>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           SmemBytes<KT, kBiased>()) == cudaSuccess)
-    return true;
+  constexpr int kBaseSmem = SmemBytes<KT, kBiased>();
+  bool ok =
+      cudaFuncSetAttribute(Forward<KT, true, kBiased, 0>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, kBaseSmem) == cudaSuccess &&
+      cudaFuncSetAttribute(Forward<KT, false, kBiased, 0>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, kBaseSmem) == cudaSuccess;
+  if constexpr (kBiased) {
+    constexpr int kProjSmem = kBaseSmem + RelSmemBytes<KT>();
+    ok = ok &&
+         cudaFuncSetAttribute(Forward<KT, true, true, 1>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
+             cudaSuccess &&
+         cudaFuncSetAttribute(Forward<KT, false, true, 1>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
+             cudaSuccess &&
+         cudaFuncSetAttribute(Forward<KT, true, true, 2>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
+             cudaSuccess &&
+         cudaFuncSetAttribute(Forward<KT, false, true, 2>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, kProjSmem) ==
+             cudaSuccess;
+  }
+  if (ok) return true;
   (void)cudaGetLastError();
   return false;
 }
@@ -659,10 +810,34 @@ void Queue(const Args& args, cudaStream_t stream) {
   }
   const dim3 grid(static_cast<unsigned>(m_blocks), static_cast<unsigned>(args.heads),
                   static_cast<unsigned>(args.images));
+  if constexpr (kBiased) {
+    if (args.rel_proj != nullptr) {
+      const bool has_smem = RelSmemBytes<KT>() != 0 && args.rel_dim > 0 &&
+                            args.rel_dim <= kRelSmemMaxDim;
+      const int smem = SmemBytes<KT, true>() + (has_smem ? RelSmemBytes<KT>() : 0);
+      const bool fast16 = has_smem && args.rel_dim == 16 && args.rel_proj_dim == 1 &&
+                          (args.rel_proj_extent & 3) == 0 &&
+                          ((reinterpret_cast<std::uintptr_t>(args.rel_proj) & 15U) == 0);
+      if (fast16) {
+        if (args.classes != nullptr) {
+          Forward<KT, true, true, 1><<<grid, KT::kNThreads, smem, stream>>>(args);
+        } else {
+          Forward<KT, false, true, 1><<<grid, KT::kNThreads, smem, stream>>>(args);
+        }
+      } else {
+        if (args.classes != nullptr) {
+          Forward<KT, true, true, 2><<<grid, KT::kNThreads, smem, stream>>>(args);
+        } else {
+          Forward<KT, false, true, 2><<<grid, KT::kNThreads, smem, stream>>>(args);
+        }
+      }
+      return;
+    }
+  }
   if (args.classes != nullptr) {
-    Forward<KT, true, kBiased><<<grid, KT::kNThreads, SmemBytes<KT, kBiased>(), stream>>>(args);
+    Forward<KT, true, kBiased, 0><<<grid, KT::kNThreads, SmemBytes<KT, kBiased>(), stream>>>(args);
   } else {
-    Forward<KT, false, kBiased><<<grid, KT::kNThreads, SmemBytes<KT, kBiased>(), stream>>>(args);
+    Forward<KT, false, kBiased, 0><<<grid, KT::kNThreads, SmemBytes<KT, kBiased>(), stream>>>(args);
   }
 }
 

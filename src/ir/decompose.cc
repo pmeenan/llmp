@@ -1038,7 +1038,7 @@ Outputs DecomposeL2Clip(D& d, const ParamBytes& params) {
 }
 
 Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
-  if (!d.need(4, 8)) {
+  if (!d.need(4, 9)) {
     return {};
   }
   const auto p = Get<BiasedAttnParams>(params);
@@ -1051,10 +1051,16 @@ Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
   const TensorId q_pos = d.s(5);
   const TensorId cell_pos = d.s(6);
   const TensorId row_sinks = d.s(7);
+  const TensorId rel_proj = d.s(8);
 
   const bool has_rel = rel_table.valid();
+  const bool has_rel_proj = rel_proj.valid();
   if (!d.check(q_pos.valid() == has_rel && cell_pos.valid() == has_rel, GraphError::kArity,
                "biased_attention requires rel_table, q_pos and cell_pos together")) {
+    return {};
+  }
+  if (!d.check(!has_rel_proj || has_rel, GraphError::kArity,
+               "biased_attention rel_proj requires rel_states, q_pos and cell_pos")) {
     return {};
   }
   const bool has_sinks = row_sinks.valid();
@@ -1092,9 +1098,17 @@ Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
                      cpd.format.encoding == format::Encoding::kI32 && cpd.ne(0) == cells &&
                      cpd.ne(1) == 1 && cpd.ne(2) == 1 && cpd.ne(3) == 1,
                  GraphError::kShape,
-                 "biased_attention rel inputs must be table F32 [E, H, R], q_pos I32 [R], cell_pos "
-                 "I32 [C]")) {
+                 "biased_attention rel inputs must be table/states F32 [E|Dr, H, R], q_pos I32 "
+                 "[R], cell_pos I32 [C]")) {
       return {};
+    }
+    if (has_rel_proj) {
+      const TensorDesc& rpd = d.t(rel_proj);
+      if (!d.check(rpd.format.encoding == format::Encoding::kF32 && rpd.ne(0) == td.ne(0) &&
+                       rpd.ne(1) > 0 && rpd.ne(2) == 1 && rpd.ne(3) == 1,
+                   GraphError::kShape, "biased_attention rel_proj must be F32 [Dr, E]")) {
+        return {};
+      }
     }
   }
   if (has_sinks) {
@@ -1116,7 +1130,13 @@ Outputs DecomposeBiasedAttention(D& d, const ParamBytes& params) {
   if (md.format.encoding != format::Encoding::kF32) {
     rows_mask = b.Convert(rows_mask, format::Encoding::kF32);
   }
-  const TensorId bias = has_rel ? b.RelativeBias(rel_table, q_pos, cell_pos) : TensorId{};
+  TensorId table = rel_table;
+  if (has_rel_proj) {
+    const TensorDesc& rpd = d.t(rel_proj);
+    const TensorId flat = b.Reshape(rel_table, S(rpd.ne(0), heads * rows));
+    table = b.Reshape(b.MatMul(rel_proj, flat), S(rpd.ne(1), heads, rows));
+  }
+  const TensorId bias = has_rel ? b.RelativeBias(table, q_pos, cell_pos) : TensorId{};
   logits = b.Add(logits, bias.valid() ? b.Add(bias, rows_mask) : rows_mask);
   TensorId probabilities{};
   if (has_sinks) {
