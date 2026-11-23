@@ -2054,6 +2054,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       disjoint; **0.737x vLLM**); **Llama 3.3 70B NVFP4 8K prefill 795 -> 1,131 tok/s (1.422x)**,
       C4 ~18.70 -> 19.97 tok/s (~1.068x). Open: NVFP4 8K prefill 0.737x -> >=0.909x (bounded by
       ~710 ms of F32 intermediate activations vs vLLM's BF16 activations) and MLX.
+        *F11c-SPEED (2026-11-23, `main` `2605504b`, `spark`, exclusive `--gpu` job `f11c-sp-probe`, ticket 3909):*
+        re-timed both `q38-27b-fp8` (`d79f7cff…`) and `q38-27b-nvfp4` (`16271518…`) against vLLM v0.33.0 on current
+        `main` after the shared prefill/GDN/decode speedups; **both pass all 5 D-085 cells solidly with
+        `greedy_ok: true` at C1/C2/C4** (zero code changes needed, both already approved in `approvals.cc` as
+        `qwen3.8-27b-fp8` and `qwen3.8-27b-nvfp4`): `fp8` 8K prefill `2,164.70/2,182.69 = 0.992x`, 8K decode
+        `8.31/7.74 = 1.074x`, C1/C2/C4 `8.48/7.85 = 1.080x` / `16.06/15.78 = 1.018x` / `29.42/30.65 = 0.960x`;
+        `nvfp4` 8K prefill `3,069.51/3,125.26 = 0.982x`, 8K decode `12.07/12.14 = 0.995x`, C1/C2/C4
+        `12.42/12.40 = 1.002x` / `23.40/23.86 = 0.981x` / `43.04/45.78 = 0.940x`.
         *nv4bias (2026-11-21, [report](experiments/m35-nv4bias/README.md)):* the NVFP4 n512/n64 PPL gap is no
         defect: eight chunk sizes scatter +2.96% to +3.67% (depth) with no step at any path threshold (1,024 rows,
         every large-M path, is the closest; 384 and 512 rows give byte-identical dumps), mean 3.25% against vLLM's

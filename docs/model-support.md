@@ -2164,7 +2164,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   quality gate against transformers BF16 sdpa and vLLM v0.33.0 (mean |dNLL| 0.1163 against 0.1617, hard rows
   172.7 against 209, |PPL %| 0.295 against 1.933) and every D-085 speed cell against vLLM v0.33.0
   (8K prefill 0.931x, 8K decode 1.022x, C1/C2/C4 1.025x/1.004x/0.919x, bit-identical to `main`); approved in
-  `runtime/approvals.cc` as `qwen3.8-27b-fp8`, envelope 8,192 context and four owners. **NVFP4 approved (NV4-REGATE +
+  `runtime/approvals.cc` as `qwen3.8-27b-fp8`, envelope 8,192 context and four owners. Re-timed in **F11c-SPEED**
+  (2026-11-23, `main` `2605504b`, `spark`, exclusive `--gpu` job `f11c-sp-probe`, ticket 3909) against vLLM v0.33.0:
+  all 5 D-085 cells pass with wide headroom and `greedy_ok: true` at C1/C2/C4 (8K prefill `2,164.70/2,182.69 = 0.992x`,
+  8K decode `8.31/7.74 = 1.074x`, C1/C2/C4 `1.080x`/`1.018x`/`0.960x`). **NVFP4 approved (NV4-REGATE +
   Q27-NV4-BF16, 2026-11-22, [NV4-REGATE](experiments/m35-nv4regate/README.md),
   [Q27-NV4-BF16](experiments/m35-q27-nv4-bf16/README.md)):** `nvidia/Qwen3.8-27B-NVFP4@482ca0f3` (`16271518...`, content
   `2fb02f64...`) passes the 20-document multi-geometry quality gate against transformers BF16 sdpa and vLLM v0.33.0
@@ -2173,7 +2176,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   vs vLLM, mean |dNLL| 0.1927 ≤ 0.253, hard 429 ≤ 1,194) gates against vLLM v0.33.0, and passes every D-085 speed cell
   against vLLM v0.33.0 (8K prefill 3,078.40 tok/s / 0.965x, C1 11.92 tok/s / 0.976x, C2 22.80 tok/s / 0.969x, C4 41.28
   tok/s / 0.920x, `greedy_ok: true`); approved in `runtime/approvals.cc` as `qwen3.8-27b-nvfp4`, envelope 8,192 context
-  and four owners. MLX stays open as above.
+  and four owners. Re-timed in **F11c-SPEED** (2026-11-23, `main` `2605504b`, `spark`, exclusive `--gpu` job
+  `f11c-sp-probe`, ticket 3909) against vLLM v0.33.0: all 5 D-085 cells pass with wide headroom and `greedy_ok: true` at
+  C1/C2/C4 (8K prefill `3,069.51/3,125.26 = 0.982x`, 8K decode `12.07/12.14 = 0.995x`, C1/C2/C4
+  `1.002x`/`0.981x`/`0.940x`). MLX stays open as above.
 
 ## Ornith 1.5 35B-A3B
 

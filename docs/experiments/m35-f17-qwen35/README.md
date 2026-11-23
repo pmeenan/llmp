@@ -182,6 +182,16 @@ Notes on the cells:
     C1 `15.62 / 16.16 = 0.967x`, C2 `29.41 / 30.24 = 0.973x`, C4 `55.18 / 57.88 = 0.953x` (was `0.856x` here, `0.919x` in F10a).
   - `exl3-3` (3.0 bpw): 8K prefill `1,137.02 / 836.34 = 1.360x`, 8K decode `18.62 / 17.32 = 1.075x`,
     C1 `19.48 / 17.97 = 1.084x`, C2 `36.60 / 35.02 = 1.045x`, C4 `67.64 / 72.88 = 0.928x` (was `0.806x` here, `0.9093x` in F10a).
+- **F11c-SPEED re-timing (2026-11-23, `main` `2605504b`, `spark`, exclusive `--gpu` job `f11c-sp-probe`, ticket 3909):**
+  re-timed both vLLM-compared formats on the shared store artifacts (`d79f7cff…` for FP8, `16271518…` for NVFP4) via
+  `docs/experiments/m35-f10a/speed_gate.sh` (1 round, 3 repeats after warm-up at 8K) against vLLM v0.33.0. Both pass
+  every D-085 cell solidly with `greedy_ok: true` at C1/C2/C4 (both already approved in `approvals.cc`):
+  - `q38-27b-fp8`: 8K prefill `2,164.70 / 2,182.69 = 0.992x` (was `0.143x` here, `0.931x` in FP8-PREFILL),
+    8K decode `8.31 / 7.74 = 1.074x`, C1 `8.48 / 7.85 = 1.080x`, C2 `16.06 / 15.78 = 1.018x`,
+    C4 `29.42 / 30.65 = 0.960x` (was `0.809x` here, `0.919x` in FP8-PREFILL).
+  - `q38-27b-nvfp4`: 8K prefill `3,069.51 / 3,125.26 = 0.982x` (was `0.252x` here, `0.965x` in Q27-NV4-BF16),
+    8K decode `12.07 / 12.14 = 0.995x`, C1 `12.42 / 12.40 = 1.002x`, C2 `23.40 / 23.86 = 0.981x`,
+    C4 `43.04 / 45.78 = 0.940x` (was `0.628x` here, `0.920x` in Q27-NV4-BF16).
 
 **Every key fails C4**, against four different comparators. That points to
 one shared cause in the qwen35 hybrid's batched decode (GDN or attention
