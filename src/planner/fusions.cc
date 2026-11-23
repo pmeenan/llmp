@@ -3070,8 +3070,8 @@ std::optional<Gathered> GatheredAt(const MatchContext& c, TensorId t, TensorId i
   const TensorId scale = c.node(rs).src[0];
   const ir::TensorDesc& sd = c.tensor(scale);
   if (!Weight(c, scale) &&
-      !(sd.format.encoding == Encoding::kF32 && sd.format.layout == format::Layout::kDense &&
-        sd.ne(1) == 1 && sd.ne(2) == 1 && sd.ne(3) == 1)) {
+      (sd.format.encoding != Encoding::kF32 || sd.format.layout != format::Layout::kDense ||
+       sd.ne(1) != 1 || sd.ne(2) != 1 || sd.ne(3) != 1)) {
     return std::nullopt;
   }
   return Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = scale};
@@ -3663,7 +3663,10 @@ std::optional<Match> MoeCombineMatch(const MatchContext& c, NodeId anchor) {
     }
     gd = Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = c.node(rs).src[0]};
   }
-  const auto sum = gated_sum ? gated_sum : (gd ? SharedSumAt(c, anchor, true) : std::nullopt);
+  auto sum = gated_sum;
+  if (!sum && gd) {
+    sum = SharedSumAt(c, anchor, true);
+  }
   if (!sum) {
     return std::nullopt;
   }
@@ -5732,9 +5735,9 @@ std::optional<Match> SsmOwnersMatch(const MatchContext& c, NodeId anchor) {
   }
 
   // Ordering checks.
-  for (std::size_t i = 0; i < segs.size(); ++i) {
-    if (!Undisturbed(c, b, segs[i].concat, final_node, c.graph().root(segs[i].hist_state)) ||
-        !Undisturbed(c, b, segs[i].scan, final_node, c.graph().root(segs[i].rec_state))) {
+  for (const auto& seg : segs) {
+    if (!Undisturbed(c, b, seg.concat, final_node, c.graph().root(seg.hist_state)) ||
+        !Undisturbed(c, b, seg.scan, final_node, c.graph().root(seg.rec_state))) {
       return std::nullopt;
     }
   }

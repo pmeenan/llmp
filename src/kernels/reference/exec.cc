@@ -2521,7 +2521,7 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                 s = static_cast<double>(p.softcap) * std::tanh(s / static_cast<double>(p.softcap));
               }
               scores[static_cast<std::size_t>(c - k_lo)] = s;
-              if (s > max_score) max_score = s;
+              max_score = std::max(s, max_score);
             }
             double sum = 0.0;
             for (double& s : scores) {

@@ -1858,7 +1858,7 @@ void CancelQkvConcatRewrite(RewriteContext& c, const Match& m, std::size_t /*ind
 // consecutive spatial transformer components.
 struct CancelTransposeDetail final : MatchDetail {
   TensorId source{};
-  std::optional<ir::UnaryFn> unary{};
+  std::optional<ir::UnaryFn> unary;
 };
 std::optional<Match> CancelTransposeMatch(const MatchContext& c, NodeId anchor) {
   const auto& c2 = c.node(anchor);

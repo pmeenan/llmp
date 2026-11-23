@@ -431,7 +431,7 @@ TEST(IrTest, RefusesWhatOpSetV1DoesNotDefine) {
     Builder b;
     const TensorId x = b.Input(F32({8}));
     GluParams p{};
-    p.reserved[0] = 1;
+    p.reserved = 1;
     b.Glu(x, {}, p);
     EXPECT_EQ(ErrorOf(b), GraphError::kParams);
   }
