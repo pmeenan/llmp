@@ -3115,6 +3115,171 @@ constexpr std::array kEncoderApprovals{
              .spec = "deaafa2dedd073f0593e1cea2d5f6f3e33f4cdfb4625231cc9485967da1f6119",
              .policy = ApprovedPolicy::kNone},
 };
+// Approved kSpeech compositions (slice APPR-TTS): Breeze-TTS-2 (P6b: 0.0% WER vs
+// upstream, exclusive --gpu speed gate appr-tts-speed2 on spark: 2.853x wall / 1.581x RTF
+// faster than upstream) and Qwen3-TTS 12Hz 0.6B CustomVoice (P6a-2g/2h: quality gated,
+// exclusive --gpu speed gate p6a2h-speed on spark-b: RTF 0.66-1.03x upstream BF16 across
+// C1/C2/C4). Kokoro-82M (P6c) is intentionally held out until its 7.06x warmed latency gap
+// against kokoro 0.9.4 is closed (appr-tts-speed2: 287.8 ms vs 40.7 ms).
+constexpr std::array kQwen3TtsCodec12HzSources{
+    SourceReceipt{"config.json", "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167",
+                  2336ULL},
+    SourceReceipt{"model.safetensors",
+                  "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258", 682293092ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "fcb3805e597e786d4067706e602f6688524640f8d3396790e2e09b5942fcbdfb", 234ULL},
+};
+
+constexpr std::array kBreezeTts2Sources{
+    SourceReceipt{"config.json", "57849eb756ca1602efe89afcc5c70379dd127f8deeb9f655204d4340190ea929",
+                  10161ULL},
+    SourceReceipt{"generation_config.json",
+                  "2ef3f2c0ab8d9ad241059138a795433c5410fd9954efb9625674ecd2a9529434", 251ULL},
+    SourceReceipt{"model-00001-of-00002.safetensors",
+                  "abf813781256e10cbe81f2dbb415f897556225d4dfa0282d67aa8ea164e114a9",
+                  4961989890ULL},
+    SourceReceipt{"model-00002-of-00002.safetensors",
+                  "36aa73b1a11361e1774db90d9c63c63303b294c022de112aa51904d940edcef1",
+                  2004567152ULL},
+    SourceReceipt{"model.safetensors.index.json",
+                  "19977e3d96bb502ed3165b48adff094f6bd71ec3d349940d1a3ba6a0060bd5e3", 109004ULL},
+    SourceReceipt{"special_tokens_map.json",
+                  "194f265bb588d142a16f27d9576104eb3dab3d7ba9961541d2d6e3d5e77e6470", 886ULL},
+    SourceReceipt{"tokenizer.json",
+                  "d3ec9ac3eb2392389b9f5112e85d8b43316494addb587ba7b7a9d61eac23af96", 33386945ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "2c084fd6725c2284e8aa6da095a8d036d48fe79665595bfcd50371821b620e44", 1157960ULL},
+};
+
+constexpr std::array kQwen3Tts06bCustomVoiceSources{
+    SourceReceipt{"config.json", "81aca2b6fac304944d8acf345272d8a9a727d5fc2e2e66b222ab4729340c7455",
+                  4908ULL},
+    SourceReceipt{"generation_config.json",
+                  "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa", 245ULL},
+    SourceReceipt{"merges.txt", "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+                  1671839ULL},
+    SourceReceipt{"model.safetensors",
+                  "bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb",
+                  1811626576ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119", 127ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670", 7344ULL},
+    SourceReceipt{"vocab.json", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+                  2776833ULL},
+};
+
+constexpr std::array kBreezeTts2Components{
+    SpeechComponentApproval{
+        .role = "codec",
+        .artifact =
+            Approval{.name = "breeze-tts-2-codec",
+                     .label = "BreezeTTS2",
+                     .architecture = "qwen3_tts_tokenizer_12hz",
+                     .container = "safetensors",
+                     .sources = kQwen3TtsCodec12HzSources,
+                     .tensors = 269,
+                     .inventory =
+                         "6154b0a46039a754fd0df0a36d86c3f8bebc14ece2039259646fc08c7e6c8bc1",
+                     .spec = "d924afaf148f4cab0bc1a39421a0014443b48e7847fa1ea9e173be796c05b728",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "predictor",
+        .artifact =
+            Approval{.name = "breeze-tts-2-predictor",
+                     .label = "BreezeTTS2",
+                     .architecture = "breeze",
+                     .container = "safetensors",
+                     .sources = kBreezeTts2Sources,
+                     .tensors = 112,
+                     .inventory =
+                         "d8058b3a09f17c80d315d7273ba9ee1db65272508925156382ebef06f0cc2ca4",
+                     .spec = "58bc68d8a28d5a050eb6682202928d580518dda071e1f22b5b455fc2c186fceb",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "talker",
+        .artifact =
+            Approval{.name = "breeze-tts-2-talker",
+                     .label = "BreezeTTS2",
+                     .architecture = "breeze",
+                     .container = "safetensors",
+                     .sources = kBreezeTts2Sources,
+                     .tensors = 311,
+                     .inventory =
+                         "0b0c95140506cbec77d865debfecf3081a39566d48a697d8fb4d0e09b6e10b88",
+                     .spec = "637908a591dc7ca5ebc4c2b25871820a25dd383558f0e2eb8dc40d9272c0445c",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "text_encoder",
+        .artifact =
+            Approval{.name = "breeze-tts-2-text-encoder",
+                     .label = "BreezeTTS2",
+                     .architecture = "breeze",
+                     .container = "safetensors",
+                     .sources = kBreezeTts2Sources,
+                     .tensors = 341,
+                     .inventory =
+                         "45c0ca68cf14c954876fe9a5f994d3c30943e0f5192cb5a68890b52a413da275",
+                     .spec = "44afa9368f37058b11480ebde530d44c6f67951829781e85cfac9774d4200fd9",
+                     .policy = ApprovedPolicy::kNone}},
+};
+
+constexpr std::array kQwen3Tts06bCustomVoiceComponents{
+    SpeechComponentApproval{
+        .role = "codec",
+        .artifact =
+            Approval{.name = "qwen3-tts-12hz-0.6b-customvoice-codec",
+                     .label = "Qwen3TTS06B",
+                     .architecture = "qwen3_tts_tokenizer_12hz",
+                     .container = "safetensors",
+                     .sources = kQwen3TtsCodec12HzSources,
+                     .tensors = 269,
+                     .inventory =
+                         "6154b0a46039a754fd0df0a36d86c3f8bebc14ece2039259646fc08c7e6c8bc1",
+                     .spec = "d924afaf148f4cab0bc1a39421a0014443b48e7847fa1ea9e173be796c05b728",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "predictor",
+        .artifact =
+            Approval{.name = "qwen3-tts-12hz-0.6b-customvoice-predictor",
+                     .label = "Qwen3TTS06B",
+                     .architecture = "qwen3_tts",
+                     .container = "safetensors",
+                     .sources = kQwen3Tts06bCustomVoiceSources,
+                     .tensors = 86,
+                     .inventory =
+                         "39c0efa0e6cb7743d1fb34b02030ca8f65e4eec9ce2c0eaab1d29c8e1cbe10f1",
+                     .spec = "6f7764500778cdcd569db1e45393ebe885836145d500aa935e61c4544af48d01",
+                     .policy = ApprovedPolicy::kNone}},
+    SpeechComponentApproval{
+        .role = "talker",
+        .artifact =
+            Approval{.name = "qwen3-tts-12hz-0.6b-customvoice-talker",
+                     .label = "Qwen3TTS06B",
+                     .architecture = "qwen3_tts",
+                     .container = "safetensors",
+                     .sources = kQwen3Tts06bCustomVoiceSources,
+                     .tensors = 317,
+                     .inventory =
+                         "38cd6f2c7bfbf57fa0c9be59f5000798bbeb4082f9e97ffb352e5abd08273b70",
+                     .spec = "84fd8aa9c9b6005f7a7e9dc91092a0854da9c72460d787de97ba990b40ad6223",
+                     .policy = ApprovedPolicy::kNone}},
+};
+
+constexpr std::array kSpeechApprovals{
+    SpeechApproval{.name = "breeze-tts-2",
+                   .label = "BreezeTTS2",
+                   .architecture = "BreezeTTSSpeechPipeline",
+                   .sources = {},
+                   .spec = "4bb7bcc8177ba545dde0c7e43234b234916ad05b98864b1d1db2082add23860a",
+                   .components = kBreezeTts2Components},
+    SpeechApproval{.name = "qwen3-tts-12hz-0.6b-customvoice",
+                   .label = "Qwen3TTS06B",
+                   .architecture = "Qwen3TTSSpeechPipeline",
+                   .sources = {},
+                   .spec = "13601afb6ba8ea47e7ee04401cd8544a4e24c4ba695c7bd3623c587a35037165",
+                   .components = kQwen3Tts06bCustomVoiceComponents},
+};
 }  // namespace
 
 std::span<const Approval> EncoderApprovals() { return kEncoderApprovals; }
@@ -3126,6 +3291,7 @@ const Approval* FindEncoderApproval(std::string_view architecture,
   return nullptr;
 }
 std::span<const ImageApproval> ImageApprovals() { return kImageApprovals; }
+std::span<const SpeechApproval> SpeechApprovals() { return kSpeechApprovals; }
 
 bool SourcesMatch(std::span<const SourceReceipt> receipts,
                   std::span<const artifact::Source> sources) {
@@ -3181,6 +3347,45 @@ const ImageApproval* FindImageApproval(std::string_view architecture,
       if (!source || source->container != want.container ||
           !std::ranges::equal(source->folds, want.folds) ||
           source->tensors.size() != want.tensors) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return &a;
+  }
+  return nullptr;
+}
+
+const SpeechApproval* FindSpeechApprovalNamed(std::string_view name) {
+  const auto* const found = std::ranges::find(kSpeechApprovals, name, &SpeechApproval::name);
+  return found == kSpeechApprovals.end() ? nullptr : &*found;
+}
+
+const SpeechApproval* FindSpeechApproval(std::string_view architecture,
+                                         std::span<const artifact::Source> sources,
+                                         std::span<const artifact::Artifact* const> components,
+                                         std::span<const artifact::CompositionComponent> named) {
+  for (const SpeechApproval& a : kSpeechApprovals) {
+    if (a.architecture != architecture || !SourcesMatch(a.sources, sources) ||
+        a.components.size() != components.size() || named.size() != components.size())
+      continue;
+    bool matches = true;
+    for (std::size_t i = 0; i < components.size(); ++i) {
+      const artifact::Artifact* component = components[i];
+      const SpeechComponentApproval& want = a.components[i];
+      if (component == nullptr || component->format_version() != 1 ||
+          named[i].role != want.role || component->id() != named[i].artifact ||
+          component->model().architecture != named[i].architecture ||
+          named[i].architecture != want.artifact.architecture ||
+          component->resources().size() != want.artifact.tensors ||
+          !SourcesMatch(want.artifact.sources, component->sources())) {
+        matches = false;
+        break;
+      }
+      auto source = spec::SourceOf(*component);
+      if (!source || source->container != want.artifact.container ||
+          !std::ranges::equal(source->folds, want.artifact.folds) ||
+          source->tensors.size() != want.artifact.tensors) {
         matches = false;
         break;
       }

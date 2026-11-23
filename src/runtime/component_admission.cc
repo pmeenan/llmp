@@ -1363,6 +1363,25 @@ std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
     out.typed.push_back(std::move(alone));
     out.typed_components.push_back(stage.artifact);
   }
+  if (out.spec.pipeline == spec::PipelineKind::kSpeech) {
+    const SpeechApproval* candidate = FindSpeechApproval(
+        composition.architecture(), composition.sources(), components, composition.components());
+    if (candidate != nullptr && base::ToHex(out.spec.Digest()) == candidate->spec) {
+      bool reference_match = true;
+      for (std::size_t i = 0; i < components.size(); ++i) {
+        const artifact::Artifact* a = components[i];
+        const Approval& want = candidate->components[i].artifact;
+        auto source = spec::SourceOf(*a);
+        auto comp_stored = spec::StoredSpec(*a);
+        if (!source || !comp_stored || !Transforms(*a, want) || !SourceMatches(*source, want) ||
+            !internal::CheckInventory(*source, want) || !Pinned(want, *comp_stored)) {
+          reference_match = false;
+          break;
+        }
+      }
+      if (reference_match) out.speech_approval = candidate;
+    }
+  }
   return out;
 }
 

@@ -51,3 +51,16 @@ Prompt: `"The quick brown fox jumps over the lazy dog."` (`voice="s0"`, greedy `
 - Honest HTTP 400 refusal of unknown voice, `speed != 1.0`, `stream = true`, and non-auto `language`.
 - Honest HTTP 413 `RequestMemory` refusal when the per-request memory budget cannot cover the prompt embeddings.
 - Per-request batch isolation across mixed C2 requests (200 + 400 + 499 + 200).
+
+## Exclusive `--gpu` Speed Gate & Approval (`APPR-TTS`, 2026-11-23)
+
+Folded exclusive `--gpu` timing job `appr-tts-speed2` (ticket 3836, `spark`, page cache dropped before start) comparing `llmp-runtime` `/v1/audio/speech` against upstream `llmp-tts-reference:20261103` (`attn_implementation="eager"`, `speaker="S0"`, greedy `do_sample=False`, `depth_decoder_do_sample=False`, `repetition_penalty=1.1`, `seed=42`) on `"The quick brown fox jumps over the lazy dog."` (1 warmup + 3 timed runs):
+
+| Metric | Upstream (`llmp-tts-reference:20261103`) | `llmp-runtime` `/v1/audio/speech` | Ratio (`llmp / ref`) |
+| --- | --- | --- | --- |
+| Load / ready time | 93.725 s | 4.445 s | — |
+| Warmup wall time | 15.324 s (6.640 s audio, RTF 2.308) | 5.379 s (3.680 s audio, RTF 1.462) | 0.351× wall / 0.633× RTF |
+| Steady-state median wall (3 runs) | 11.687 s (11.672 / 11.780 / 11.687 s) | **4.096 s** (4.084 / 4.096 / 4.102 s) | **0.350×** (**2.853× faster**) |
+| Steady-state median RTF | 1.760 | **1.113** | **0.632×** (**1.581× faster**) |
+
+**D-085 PASS** (`0.632× <= 1.10×`). Published as composition `a3a1d35b67fd386190ec30cce41f2f5ff6ef88fad67245db28232d1169be747f` on `spark` and `spark-b` and approved as `breeze-tts-2` in `src/runtime/approvals.cc`.

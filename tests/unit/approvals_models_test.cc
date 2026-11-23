@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "artifact/composition.h"
@@ -64,11 +65,11 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
   ASSERT_TRUE(std::filesystem::is_directory(store))
       << "no published v1 store at " << store << " (LLMP_TEST_V1_STORE)";
   std::size_t targets = 0, drafters = 0, served = 0, pipelines = 0, image_components = 0,
-              encoders = 0;
+              speech_pipelines = 0, speech_components = 0, encoders = 0;
   for (const auto& [v0, v1] : names) {
     SCOPED_TRACE(v1);
-    // An image pipeline's composition: it and its components admitted
-    // together, its stored family the pinned one.
+    // An image or speech pipeline's composition: it and its components
+    // admitted together, its stored spec the pinned one.
     if (auto composition = llmp::artifact::OpenComposition(std::filesystem::path(store) / v1, v1)) {
       std::vector<llmp::artifact::Artifact> opened;
       for (const auto& c : composition->components()) {
@@ -78,17 +79,34 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
       }
       std::vector<const llmp::artifact::Artifact*> components;
       for (const auto& a : opened) components.push_back(&a);
-      auto admitted = rt::ReadImageAdmission(*composition, components);
-      ASSERT_TRUE(admitted) << admitted.error();
-      if (admitted->approval == nullptr) {
-        // Its components' checks below name the pin that differs.
-        ADD_FAILURE() << "the composition matches no image approval's pins";
+      if (sp::FindImageMapping(composition->architecture()) != nullptr) {
+        auto admitted = rt::ReadImageAdmission(*composition, components);
+        ASSERT_TRUE(admitted) << admitted.error();
+        if (admitted->approval == nullptr) {
+          // Its components' checks below name the pin that differs.
+          ADD_FAILURE() << "the composition matches no image approval's pins";
+          ++pipelines;
+          continue;
+        }
+        EXPECT_EQ(admitted->approval, &rt::ImageApprovals().front());
+        EXPECT_EQ(llmp::base::ToHex(admitted->family.Digest()), admitted->approval->spec);
         ++pipelines;
         continue;
       }
-      EXPECT_EQ(admitted->approval, &rt::ImageApprovals().front());
-      EXPECT_EQ(llmp::base::ToHex(admitted->family.Digest()), admitted->approval->spec);
-      ++pipelines;
+      auto admitted = rt::ReadPipelineAdmission(*composition, components);
+      ASSERT_TRUE(admitted) << admitted.error();
+      if (admitted->stages.kind == sp::PipelineKind::kSpeech) {
+        if (admitted->speech_approval == nullptr) {
+          ADD_FAILURE() << "the speech composition matches no speech approval's pins";
+        } else {
+          EXPECT_EQ(admitted->speech_approval,
+                    rt::FindSpeechApprovalNamed(admitted->speech_approval->name));
+          EXPECT_EQ(llmp::base::ToHex(admitted->spec.Digest()), admitted->speech_approval->spec);
+        }
+        ++speech_pipelines;
+        continue;
+      }
+      ADD_FAILURE() << "unexpected composition pipeline kind for " << composition->architecture();
       continue;
     }
     auto artifact = rt::OpenInstalled(store, v1);
@@ -107,13 +125,26 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
       continue;
     }
     if (approval == nullptr) {
-      // An image pipeline's component, admitted with its composition above.
+      // An image or speech pipeline's component, admitted with its composition above.
       const rt::Approval* want = nullptr;
+      bool is_speech_component = false;
       for (const auto& p : rt::ImageApprovals())
         for (const rt::Approval& c : p.components)
           if (c.architecture == artifact->model().architecture &&
               rt::SourcesMatch(c.sources, artifact->sources()))
             want = &c;
+      if (want == nullptr) {
+        auto stored_comp = sp::StoredSpec(*artifact);
+        const std::string comp_spec = stored_comp ? llmp::base::ToHex(stored_comp->Digest()) : "";
+        for (const auto& p : rt::SpeechApprovals())
+          for (const rt::SpeechComponentApproval& c : p.components)
+            if (c.artifact.architecture == artifact->model().architecture &&
+                c.artifact.spec == comp_spec &&
+                rt::SourcesMatch(c.artifact.sources, artifact->sources())) {
+              want = &c.artifact;
+              is_speech_component = true;
+            }
+      }
       const bool component = want != nullptr;
       EXPECT_TRUE(component) << "no approval names it";
       if (want != nullptr) {
@@ -124,7 +155,11 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
         auto inventory = rt::internal::CheckInventory(*source, *want);
         EXPECT_TRUE(inventory) << want->name << ": " << (inventory ? "" : inventory.error());
       }
-      image_components += component ? 1 : 0;
+      if (is_speech_component) {
+        ++speech_components;
+      } else {
+        image_components += component ? 1 : 0;
+      }
       continue;
     }
     if (approval->drafter) {
@@ -181,6 +216,19 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
   EXPECT_GE(served, 1U);
   EXPECT_GE(pipelines, 1U);
   EXPECT_EQ(image_components, 3 * pipelines);
+  EXPECT_EQ(speech_pipelines, rt::SpeechApprovals().size());
+  std::vector<std::tuple<std::string_view, std::string_view, std::string_view>>
+      unique_speech_components;
+  for (const auto& p : rt::SpeechApprovals()) {
+    for (const auto& c : p.components) {
+      unique_speech_components.emplace_back(c.artifact.architecture, c.artifact.spec,
+                                            c.artifact.inventory);
+    }
+  }
+  std::ranges::sort(unique_speech_components);
+  const auto dupes = std::ranges::unique(unique_speech_components);
+  unique_speech_components.erase(dupes.begin(), dupes.end());
+  EXPECT_EQ(speech_components, unique_speech_components.size());
   EXPECT_EQ(encoders, rt::EncoderApprovals().size());
 
   // The pairs: "compositions" holds {name: {target, drafter}}.
@@ -265,6 +313,35 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
         EXPECT_TRUE(admission) << (admission ? "" : admission.error());
       }
     }
+  }
+}
+
+TEST(ApprovalsModels, ApprovedSpeechPipelinesMatchPublishedStore) {
+  const auto store = llmp::test_support::V1Store();
+  ASSERT_TRUE(std::filesystem::is_directory(store))
+      << "no published v1 store at " << store << " (LLMP_TEST_V1_STORE)";
+  ASSERT_FALSE(rt::SpeechApprovals().empty());
+  for (const rt::SpeechApproval& approval : rt::SpeechApprovals()) {
+    SCOPED_TRACE(approval.name);
+    const auto id = llmp::test_support::V1IdNamed(approval.name);
+    ASSERT_TRUE(id.has_value()) << "no pinned v1 ID named " << approval.name;
+    auto composition = llmp::artifact::OpenComposition(std::filesystem::path(store) / *id, *id);
+    ASSERT_TRUE(composition) << composition.error().ToString();
+    std::vector<llmp::artifact::Artifact> opened;
+    for (const auto& c : composition->components()) {
+      auto a = rt::OpenInstalled(store, c.artifact);
+      ASSERT_TRUE(a) << a.error();
+      opened.push_back(std::move(*a));
+    }
+    std::vector<const llmp::artifact::Artifact*> components;
+    for (const auto& a : opened) components.push_back(&a);
+    auto admitted = rt::ReadPipelineAdmission(*composition, components);
+    ASSERT_TRUE(admitted) << admitted.error();
+    EXPECT_EQ(admitted->stages.kind, sp::PipelineKind::kSpeech);
+    ASSERT_NE(admitted->speech_approval, nullptr)
+        << "speech composition " << *id << " failed speech approval verification";
+    EXPECT_EQ(admitted->speech_approval, &approval);
+    EXPECT_EQ(llmp::base::ToHex(admitted->spec.Digest()), approval.spec);
   }
 }
 

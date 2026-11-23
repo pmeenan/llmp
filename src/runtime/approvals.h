@@ -122,9 +122,35 @@ struct ImageApproval {
   std::string_view spec{};
   std::span<const Approval> components{};
 };
+
+// One component of an approved kSpeech composition, paired with its role in
+// `composition.components()` (in that order). Its `artifact` pins the
+// component artifact's source receipts, transforms, native inventory and
+// stored one-stage spec (policy kNone; no LLM envelope).
+struct SpeechComponentApproval {
+  std::string_view role{};
+  Approval artifact{};
+};
+
+// An approved speech pipeline (spec::PipelineKind::kSpeech): its composition's
+// architecture and kept files' receipts (empty when the composition keeps no
+// top-level metadata files of its own, as in Breeze-TTS-2 and Qwen3-TTS, or
+// config.json + voices/*.pt as in Kokoro-82M), the digest of the composed
+// pipeline spec it stores (its spec.json), and its components' entries in the
+// composition's (role) order. Structural speech admission does not depend on a
+// row; a matching row is an optional historical overlay.
+struct SpeechApproval {
+  std::string_view name{};
+  std::string_view label{};
+  std::string_view architecture{};
+  std::span<const SourceReceipt> sources{};
+  std::string_view spec{};
+  std::span<const SpeechComponentApproval> components{};
+};
 // NOLINTEND(readability-redundant-member-init)
 
 std::span<const ImageApproval> ImageApprovals();
+std::span<const SpeechApproval> SpeechApprovals();
 
 // Vision encoders' component artifacts (D-129, slice P3a): an LLM's
 // `encoder`, its mmproj import, pinned as a target is (sources, inventory,
@@ -151,6 +177,17 @@ const Approval* FindApprovalNamed(std::string_view name);
 // transforms, inventories and stored specs are checked by image admission;
 // mismatch there removes the optional overlay without refusing a valid model.
 const ImageApproval* FindImageApproval(
+    std::string_view architecture, std::span<const artifact::Source> sources,
+    std::span<const artifact::Artifact* const> components,
+    std::span<const artifact::CompositionComponent> named_components);
+// By name; null when none.
+const SpeechApproval* FindSpeechApprovalNamed(std::string_view name);
+// The speech pipeline entry whose full opened source closure matches the
+// composition: architecture and kept files, then ordered component roles, IDs,
+// architectures, containers, folds, receipts and resource counts. Historical
+// transforms, inventories and stored specs are checked by pipeline admission;
+// mismatch there removes the optional overlay without refusing a valid model.
+const SpeechApproval* FindSpeechApproval(
     std::string_view architecture, std::span<const artifact::Source> sources,
     std::span<const artifact::Artifact* const> components,
     std::span<const artifact::CompositionComponent> named_components);

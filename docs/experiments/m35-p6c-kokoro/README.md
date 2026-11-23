@@ -49,3 +49,17 @@ Prompt: `"The quick brown fox jumps over the lazy dog."` (`voice="af_heart"`, `s
 - Voice selection across multiple packaged `.pt` voices (`af_heart`, `bm_george`).
 - Honest HTTP 400 refusal of non-English language (`"fr"`), unknown voice (`"nonexistent_voice"`), and out-of-range speed (`5.0`).
 - Per-request batch error and mid-execution HTTP 499 cancellation isolation (failing and mid-run-cancelled peers do not fail healthy peers in the same batch).
+
+## Exclusive `--gpu` Speed Gate (`APPR-TTS`, 2026-11-23 — FAIL, Held Out of `approvals.cc`)
+
+Folded exclusive `--gpu` timing job `appr-tts-speed2` (ticket 3836, `spark`, page cache dropped before start) comparing `llmp-runtime` `/v1/audio/speech` against upstream `kokoro 0.9.4` in `llmp-tts-reference:20261103` (`af_heart`, `speed=1.0`, `seed=12345`) on `"The quick brown fox jumps over the lazy dog."` (2 warmups + 5 timed runs):
+
+| Metric | Upstream (`kokoro 0.9.4`) | `llmp-runtime` `/v1/audio/speech` | Ratio (`llmp / ref`) |
+| --- | --- | --- | --- |
+| Load / ready time | 4.285 s | 1.311 s | — |
+| Cold call 0 (incl. autotune / compile) | 1.172 s | 0.543 s | 0.463× |
+| Warmup call 1 | 0.0453 s | 0.2985 s | 6.594× |
+| Steady-state median wall (5 runs, 3.250 s audio) | **0.0407 s** (40.7 ms) | **0.2878 s** (287.8 ms) | **7.063× slower** (**0.142×** throughput) |
+| Steady-state median RTF | **0.01254** | **0.08854** | **7.063×** |
+
+**D-085 FAIL** (`7.063× > 1.10×`). The earlier P6c functional comparison (`p6c-ref2` 1.376 s vs `p6c-gpu19` 0.582 s) measured only the cold first call, where PyTorch paid ~1.13 s of cuDNN autotuning. Under warmed exclusive `--gpu` execution, `llmp-runtime` is 7.06× slower than upstream. Published as composition `fb4c2405a16a884b737efd54086d89e4c5da519929e6c469c24e134911e59cc5` on `spark` and `spark-b`, and **held out of `src/runtime/approvals.cc`** until a follow-up `P6c-SPEED` slice closes the steady-state latency gap.

@@ -185,4 +185,59 @@ TEST(Approvals, ChatSlicesAreTheRecipes) {
   }
 }
 
+TEST(Approvals, EverySpeechApprovalIsCompleteAndUnique) {
+  std::set<std::string_view> names;
+  std::set<std::string_view> component_names;
+  for (const rt::SpeechApproval& a : rt::SpeechApprovals()) {
+    SCOPED_TRACE(a.name);
+    EXPECT_TRUE(names.insert(a.name).second) << "a speech approval name twice";
+    EXPECT_EQ(rt::FindSpeechApprovalNamed(a.name), &a);
+    EXPECT_FALSE(a.label.empty());
+    EXPECT_FALSE(a.architecture.empty());
+    EXPECT_TRUE(Hex64(a.spec));
+    for (const rt::SourceReceipt& r : a.sources) {
+      EXPECT_FALSE(r.name.empty());
+      EXPECT_TRUE(Hex64(r.sha256)) << r.name;
+      EXPECT_NE(r.bytes, 0U) << r.name;
+    }
+    ASSERT_FALSE(a.components.empty());
+    std::set<std::string_view> roles;
+    for (const rt::SpeechComponentApproval& c : a.components) {
+      SCOPED_TRACE(c.role);
+      EXPECT_FALSE(c.role.empty());
+      EXPECT_TRUE(roles.insert(c.role).second) << "duplicate component role";
+      EXPECT_TRUE(component_names.insert(c.artifact.name).second) << "duplicate component name";
+      EXPECT_FALSE(c.artifact.label.empty());
+      EXPECT_FALSE(c.artifact.architecture.empty());
+      EXPECT_FALSE(c.artifact.container.empty());
+      EXPECT_FALSE(c.artifact.drafter);
+      EXPECT_EQ(c.artifact.policy, rt::ApprovedPolicy::kNone);
+      EXPECT_FALSE(c.artifact.sources.empty());
+      for (const rt::SourceReceipt& r : c.artifact.sources) {
+        EXPECT_FALSE(r.name.empty());
+        EXPECT_TRUE(Hex64(r.sha256)) << r.name;
+        EXPECT_NE(r.bytes, 0U) << r.name;
+      }
+      EXPECT_GT(c.artifact.tensors, c.artifact.arrays);
+      EXPECT_TRUE(Hex64(c.artifact.inventory));
+      EXPECT_TRUE(Hex64(c.artifact.spec));
+      if (!c.artifact.fold_tensors.empty()) {
+        ASSERT_EQ(c.artifact.fold_tensors.size(), c.artifact.folds.size());
+        for (std::size_t i = 0; i < c.artifact.folds.size(); ++i) {
+          EXPECT_EQ(c.artifact.fold_tensors[i].name, c.artifact.folds[i]);
+          EXPECT_NE(c.artifact.fold_tensors[i].tensors, 0U);
+          EXPECT_TRUE(Hex64(c.artifact.fold_tensors[i].digest));
+        }
+      }
+      for (const rt::ApprovedTransform& r : c.artifact.relayouts) {
+        EXPECT_TRUE(llmp::format::LayoutByName(r.name).has_value()) << r.name;
+        EXPECT_NE(r.tensors, 0U);
+        EXPECT_TRUE(Hex64(r.digest));
+      }
+    }
+  }
+  EXPECT_EQ(rt::FindSpeechApprovalNamed("no-such-speech-model"), nullptr);
+  EXPECT_EQ(rt::FindSpeechApproval("KokoroModel", {}, {}, {}), nullptr);
+}
+
 }  // namespace

@@ -251,6 +251,9 @@ std::expected<ImageAdmission, std::string> ReadImageAdmission(
 struct PipelineAdmission {
   spec::ModelSpec spec{};  // the composition's
   spec::PipelineStages stages{};
+  // Optional historical overlay for an approved kSpeech composition whose
+  // complete source closure, transforms, inventories and stored specs match.
+  const SpeechApproval* speech_approval = nullptr;
   // The token stage's component (an index of the composition's
   // components), when the kind has one.
   std::optional<std::uint32_t> token_component{};

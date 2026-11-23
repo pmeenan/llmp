@@ -275,7 +275,7 @@ new pin or source change.
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / embedding | Vision towers (P3a, P3b-1b, P1c), E4B's audio tower (P4b: chat `input_audio` and `/v1/audio/transcriptions`), E4B's vision tower beside it in one model (AUDIO-3) and P5b video are served; `EmbeddingGemma-2` (`embedding_gemma2`) is implemented and Q-gated on `/v1/embeddings` (`0.999994–0.999998` cos vs HF FP32; speed gate open, not in `approvals.cc`, [EMB](experiments/m35-emb/README.md)); other encoders are not implemented and refuse with `400` (`C8` open) | `EmbeddingGemma-2`: batched `/v1/embeddings` + Matryoshka verified vs `transformers 5.22.1` FP32/BF16 |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Whisper-large-v3-turbo`, `Qwen3-TTS`) | generation / speech / MCP | `/v1/audio/speech` runs Qwen3-TTS 12 Hz 0.6B CustomVoice (P6a-2g/2h: quality gated, RTF 0.67–1.03×), `Breeze-TTS-2` (P6b: 0.0% WER vs upstream, 2.30× faster in functional run), and `Kokoro-82M` (P6c: 0.0% WER vs `kokoro 0.9.4`, 2.36× faster in functional run); `/v1/audio/transcriptions` runs `Whisper-large-v3-turbo` (WH: 0.0000 WER vs HF; speed gate open, needs decoder KV cache); `kSpeech` composition approval schema open (none in `approvals.cc`); `/v1/videos` and `Ming-Image` generation refuse with `400` (`C8` open) | `Breeze-TTS-2` ([P6b](experiments/m35-p6b-breeze/README.md)), `Kokoro-82M` ([P6c](experiments/m35-p6c-kokoro/README.md)), `Whisper-large-v3-turbo` ([WH](experiments/m35-wh/README.md)) real-weight Q-gates |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Whisper-large-v3-turbo`, `Qwen3-TTS`) | generation / speech / MCP | `/v1/audio/speech` serves and approves `Qwen3-TTS` 12 Hz 0.6B CustomVoice (`qwen3-tts-12hz-0.6b-customvoice`, `078430fb…`; P6a-2g/2h: quality gated, exclusive `--gpu` RTF 0.66–1.03×) and `Breeze-TTS-2` (`breeze-tts-2`, `a3a1d35b…`; P6b: 0.0% WER vs upstream, exclusive `--gpu` `appr-tts-speed2`: 2.853× wall / 1.581× RTF faster, `APPR-TTS`); `Kokoro-82M` (`fb4c2405…`; P6c: 0.0% WER vs `kokoro 0.9.4`) runs on `/v1/audio/speech` but failed its warmed exclusive `--gpu` speed gate (`appr-tts-speed2`: 287.8 ms vs 40.7 ms, 7.06× slower / 0.142× throughput, held out of `approvals.cc`, `P6c-SPEED` open); `/v1/audio/transcriptions` runs `Whisper-large-v3-turbo` (WH: 0.0000 WER vs HF; speed gate open); `/v1/videos` and `Ming-Image` generation refuse with `400` (`C8` open) | `Qwen3-TTS` 0.6B ([P6a](experiments/m35-p6a-qwen3-tts/README.md)) and `Breeze-TTS-2` ([P6b](experiments/m35-p6b-breeze/README.md)) approved in `SpeechApprovals()`; `Kokoro-82M` ([P6c](experiments/m35-p6c-kokoro/README.md)) & `Whisper-large-v3-turbo` ([WH](experiments/m35-wh/README.md)) Q-gated (speed open) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -334,9 +334,12 @@ pipelines are served (P1, below):
   `NodeBackend` refuses every model but a runnable speech composition with
   `400 / invalid_model_type` (`404` for an unknown model) before admission or any audio decode
   (slice 0g removed the test-only `Served` callback hooks); `Server::Make` registers decision,
-  embedding, speech and video compositions as their `EnginePipeline` adapters (I4). Only
-  Qwen3-TTS 12 Hz 0.6B CustomVoice runs (`NodeBackend::SynthesizeSpeechBatch`, P6a-2g); the
-  rest are not served (`C8` open).
+  embedding, speech and video compositions as their `EnginePipeline` adapters (I4). `Qwen3-TTS`
+  12 Hz 0.6B CustomVoice (`qwen3-tts-12hz-0.6b-customvoice`, P6a-2g/2h) and `Breeze-TTS-2`
+  (`breeze-tts-2`, P6b, `APPR-TTS`) are served and approved in `SpeechApprovals()`; `Kokoro-82M`
+  (P6c) runs on `/v1/audio/speech` (Q-gated, speed gate open) and `Whisper-large-v3-turbo` (WH)
+  runs on `/v1/audio/transcriptions` (Q-gated, speed gate open); the rest are not served (`C8`
+  open).
   Voice cloning (C7, 2026-11-12): a `/v1/audio/speech` request with `reference_audio` (or its
   transcript `reference_text`, which needs `reference_audio`) is refused with
   `400 / unsupported_parameter` unless the speech model's `EngineSpeech` voice cache
@@ -2822,11 +2825,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     wired; `NodeBackend::GenerateVideo` refuses every model with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions (`Qwen3-TTS`: 12 Hz 0.6B CustomVoice runs,
-    the 1.7B, VoiceDesign and Base checkpoints are owed; `Breeze-TTS-2` (P6b),
-    `Kokoro-82M` (P6c), and `Whisper-large-v3-turbo` (WH) are implemented and
-    Q-gated, with `kSpeech` composition approval schema / exclusive `--gpu`
-    speed gates open):
+  - Text-to-Speech & Transcriptions (`Qwen3-TTS` 12 Hz 0.6B CustomVoice and
+    `Breeze-TTS-2` are served and approved in `SpeechApprovals()` (`APPR-TTS`);
+    Qwen3-TTS 1.7B, VoiceDesign and Base checkpoints are owed; `Kokoro-82M` (P6c)
+    is Q-gated at 0.0% WER but failed its warmed exclusive `--gpu` speed gate
+    (`appr-tts-speed2`: 287.8 ms vs 40.7 ms, 7.06× slower, held out of `approvals.cc`);
+    `Whisper-large-v3-turbo` (WH) is Q-gated with speed gate open):
     `llmp import <checkpoint> --speech-codec <checkpoint>/speech_tokenizer` publishes the talker,
     code predictor and codec (code2wav of `Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4`, P6a-1) as one
     speech composition, and `/v1/audio/speech` synthesizes from it, batching requests (P6a-2g).

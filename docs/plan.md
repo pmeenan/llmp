@@ -3897,13 +3897,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           It does voice design from instructions, and voice cloning from
           a reference clip, which goes through the codec's encoder.
           Classifier-free guidance doubles its rows. Streaming output.
+          *P6b + APPR-TTS done (2026-11-23):* 0.0% WER vs upstream; exclusive
+          `--gpu` speed gate `appr-tts-speed2` on `spark` passed (4.096 s vs
+          11.687 s, 2.853× wall / 1.581× RTF faster); approved as `breeze-tts-2`
+          (`a3a1d35b…`) in `SpeechApprovals()` ([P6b](experiments/m35-p6b-breeze/README.md)).
         - **Kokoro-82M:** StyleTTS 2 with an ISTFTNet vocoder and a
           PL-BERT encoder, over misaki phonemes, with 54 voice packs, at
           24 kHz. Its weights and voices are PyTorch pickles, so import
           reads them without executing them. misaki's grapheme-to-phoneme
           step runs natively, with no interpreter in serving (D-010); its
           espeak-ng fallback is GPL and belongs in the optional copyleft
-          tier (D-080).
+          tier (D-080). *P6c Q-gate done (0.0% WER vs `kokoro 0.9.4`); exclusive
+          `--gpu` speed gate `appr-tts-speed2` FAILED (287.8 ms vs 40.7 ms warmed
+          steady-state, 7.06× slower / 0.142× throughput; held out of
+          `SpeechApprovals()` until `P6c-SPEED` closes the gap;
+          [P6c](experiments/m35-p6c-kokoro/README.md)).*
         - **Qwen3-TTS** (Apache-2.0, ungated; pinned at bring-up, the
           commits current on 2026-10-09 recorded here): a talker LLM that
           emits 12 Hz codec codes (about 83 ms of audio each) and a

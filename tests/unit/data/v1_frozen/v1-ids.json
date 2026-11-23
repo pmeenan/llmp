@@ -84,7 +84,15 @@
   "52782f78a71087ca890676fe015c8beff5c11c2ee071279c4f08c7af058e6a47": "52782f78a71087ca890676fe015c8beff5c11c2ee071279c4f08c7af058e6a47",
   "230937bea14f9e2ab3722375a0f0bc37feb33fc929565d523bab8a1549b7a5b0": "230937bea14f9e2ab3722375a0f0bc37feb33fc929565d523bab8a1549b7a5b0",
   "3fc0288562cfa318c524ad554fb7cd11c59837d65713b4727827cf3496c0e63f": "3fc0288562cfa318c524ad554fb7cd11c59837d65713b4727827cf3496c0e63f",
-  "ba2b995112049d36d2f8703dee9c56e8d17aba60ac61c77c491012963232e0bb": "ba2b995112049d36d2f8703dee9c56e8d17aba60ac61c77c491012963232e0bb"
+  "ba2b995112049d36d2f8703dee9c56e8d17aba60ac61c77c491012963232e0bb": "ba2b995112049d36d2f8703dee9c56e8d17aba60ac61c77c491012963232e0bb",
+  "a3a1d35b67fd386190ec30cce41f2f5ff6ef88fad67245db28232d1169be747f": "a3a1d35b67fd386190ec30cce41f2f5ff6ef88fad67245db28232d1169be747f",
+  "34f1006cb0b88f26c59800829d2ec5e75035b2f07a5b443c4a763ef1f2eb5618": "34f1006cb0b88f26c59800829d2ec5e75035b2f07a5b443c4a763ef1f2eb5618",
+  "fe5ede9e47bd8dedb5ff75a3d8c22ccccf9d9b836bde8a6fb5af12adb796fedf": "fe5ede9e47bd8dedb5ff75a3d8c22ccccf9d9b836bde8a6fb5af12adb796fedf",
+  "5dc7c71b3c56b2b846c2bef2bbaeb6d8fafba9cb91c1ab70d2557235feb5fd23": "5dc7c71b3c56b2b846c2bef2bbaeb6d8fafba9cb91c1ab70d2557235feb5fd23",
+  "b6c0c28fa25170d8ed82a700f6357ec91a31429f56ac5fdb4c490cb5419f0c42": "b6c0c28fa25170d8ed82a700f6357ec91a31429f56ac5fdb4c490cb5419f0c42",
+  "078430fb11a03ec55c9e7412b8e1442c723c07c1e35cc8ddb5123511914e034d": "078430fb11a03ec55c9e7412b8e1442c723c07c1e35cc8ddb5123511914e034d",
+  "75e04e940867fe625627962aa4cdc0ab7447acfcb052a961bd9d610cd26aa564": "75e04e940867fe625627962aa4cdc0ab7447acfcb052a961bd9d610cd26aa564",
+  "bd01e676ee6bba8fa5e212e5791a86fe31296610577de7d31291a34451234ca8": "bd01e676ee6bba8fa5e212e5791a86fe31296610577de7d31291a34451234ca8"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
  "compositions": {
@@ -204,7 +212,15 @@
   "230937bea14f9e2ab3722375a0f0bc37feb33fc929565d523bab8a1549b7a5b0": "bonsai-27b-q1_0",
   "3fc0288562cfa318c524ad554fb7cd11c59837d65713b4727827cf3496c0e63f": "ternary-bonsai-27b-pq2_0",
   "ba2b995112049d36d2f8703dee9c56e8d17aba60ac61c77c491012963232e0bb": "nemotron-3-super-120b-a12b-nvfp4",
-  "52782f78a71087ca890676fe015c8beff5c11c2ee071279c4f08c7af058e6a47": "gemma-4-31b-it-nvfp4"
+  "52782f78a71087ca890676fe015c8beff5c11c2ee071279c4f08c7af058e6a47": "gemma-4-31b-it-nvfp4",
+  "a3a1d35b67fd386190ec30cce41f2f5ff6ef88fad67245db28232d1169be747f": "breeze-tts-2",
+  "34f1006cb0b88f26c59800829d2ec5e75035b2f07a5b443c4a763ef1f2eb5618": "qwen3-tts-codec-12hz",
+  "fe5ede9e47bd8dedb5ff75a3d8c22ccccf9d9b836bde8a6fb5af12adb796fedf": "breeze-tts-2-predictor",
+  "5dc7c71b3c56b2b846c2bef2bbaeb6d8fafba9cb91c1ab70d2557235feb5fd23": "breeze-tts-2-talker",
+  "b6c0c28fa25170d8ed82a700f6357ec91a31429f56ac5fdb4c490cb5419f0c42": "breeze-tts-2-text-encoder",
+  "078430fb11a03ec55c9e7412b8e1442c723c07c1e35cc8ddb5123511914e034d": "qwen3-tts-12hz-0.6b-customvoice",
+  "75e04e940867fe625627962aa4cdc0ab7447acfcb052a961bd9d610cd26aa564": "qwen3-tts-12hz-0.6b-customvoice-predictor",
+  "bd01e676ee6bba8fa5e212e5791a86fe31296610577de7d31291a34451234ca8": "qwen3-tts-12hz-0.6b-customvoice-talker"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }
