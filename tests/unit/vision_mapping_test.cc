@@ -452,4 +452,52 @@ TEST(VisionMapping, NemotronSuperVlPlansRadioVisionEncoderStage) {
   EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {500, 512, 3, 1}));
 }
 
+TEST(VisionMapping, Inkling2MiniPlansVisionEncoderStage) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/thinkingmachines/"
+      "Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7";
+  if (!std::filesystem::exists(dir / "config.json")) {
+    GTEST_SKIP() << "Inkling-2-Mini checkpoint not present";
+  }
+  auto source = im::ReadCheckpoint(dir);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->container, "safetensors");
+  EXPECT_EQ(source->architecture, "inkling2_loop");
+  const sp::Mapping* mapping =
+      im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_EQ(mapping->architecture, "inkling2_vision");
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  EXPECT_EQ(plan->canonical.tensors.size(), 422U);
+  const auto& stage = plan->spec.stages.front();
+  const auto& input = stage.layers.front().components.front();
+  ASSERT_EQ(input.kind, "image.input");
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 40);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 40 * 40);
+  EXPECT_EQ(std::get<std::string>(input.Find("filter")->value), "bicubic");
+  EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {480, 480, 3, 1}},
+                          llmp::components::SpatialOwner{1, {320, 720, 3, 1}},
+                          llmp::components::SpatialOwner{2, {800, 480, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 3U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{12, 12, 2304, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{8, 18, 2304, 1}));
+  EXPECT_EQ(graph->outputs()[2].shape, (llmp::components::SpatialShape{20, 12, 2304, 1}));
+  EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {500, 480, 3, 1}));
+}
+
 }  // namespace

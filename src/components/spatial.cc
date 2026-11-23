@@ -59,12 +59,12 @@ std::uint64_t Index(SpatialShape s, std::uint64_t x, std::uint64_t y, std::uint6
 constexpr std::array kConvParams{
     ParamSpec{.name = "in_channels", .type = ParamType::kInt, .least = 1, .most = 65536},
     ParamSpec{.name = "out_channels", .type = ParamType::kInt, .least = 1, .most = 65536},
-    ParamSpec{.name = "kernel", .type = ParamType::kInt, .least = 1, .most = 16},
+    ParamSpec{.name = "kernel", .type = ParamType::kInt, .least = 1, .most = 32},
     ParamSpec{.name = "stride",
               .type = ParamType::kInt,
               .required = false,
               .least = 1,
-              .most = 16,
+              .most = 32,
               .fallback = 1},
     ParamSpec{.name = "padding",
               .type = ParamType::kInt,
@@ -103,14 +103,18 @@ constexpr std::array kConvParams{
     // Concat(kernel, kernel2, axis=2) into [out_w, out_h, co, 1] (slice P5c).
     ParamSpec{.name = "paired", .type = ParamType::kBool, .required = false, .fallback = 0},
     // A bias-free patch embedding whose source weight is stored flat as 2-D
-    // [k * k * in_channels, out_channels] (Llama 4's Llama4UnfoldConvolution)
-    // rather than 4-D [k, k, in_channels, out_channels]; same element order.
+    // [k * k * in_channels, out_channels] (Llama 4's Llama4UnfoldConvolution,
+    // RADIO, Inkling2) rather than 4-D [k, k, in_channels, out_channels].
     ParamSpec{.name = "flat_kernel", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // With flat_kernel: the flattened patch dimension is channel-last HWC
+    // ([k, k, in_channels], channel fastest: Inkling2) instead of CHW.
+    ParamSpec{.name = "channel_last", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 // kConv's node budget: a biased convolution is one node; a bias-free
-// patch embedding 8 a channel and 4 (ConvEmit). Every spatial builder's
-// arena is capped by Graph::kMaxNodes whatever a definition declares.
-constexpr std::uint16_t kConvMaxNodes = 32;
+// patch embedding 8 (or 9 with channel_last) a channel and 4 (ConvEmit).
+// Every spatial builder's arena is capped by Graph::kMaxNodes whatever a
+// definition declares.
+constexpr std::uint16_t kConvMaxNodes = 36;
 constexpr std::array kConvRoles{
     WeightRole{.name = "kernel", .encodings = defs::kSpatialEncodings},
     WeightRole{.name = "bias", .encodings = defs::kSpatialEncodings},
@@ -129,8 +133,8 @@ bool ConvHasBias(const Instance& in) {
 }
 std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in) {
   const auto k = static_cast<std::uint64_t>(in.params.Int("kernel"));
-  if (in.site != Site::kLayer || k < 1 || k > 16)
-    return std::unexpected("spatial convolution requires a layer and a kernel in [1, 16]");
+  if (in.site != Site::kLayer || k < 1 || k > 32)
+    return std::unexpected("spatial convolution requires a layer and a kernel in [1, 32]");
   const auto ci = static_cast<std::uint64_t>(in.params.Int("in_channels"));
   const auto co = static_cast<std::uint64_t>(in.params.Int("out_channels"));
   const auto taps = static_cast<std::uint64_t>(in.params.Int("temporal_kernel"));
@@ -139,6 +143,17 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   // The bias is the checkpoint's when it has one (a ViT patch embedding
   // without one, Gemma 4's, binds only the kernel).
   const bool bias = ConvHasBias(in);
+  if (in.params.Flag("channel_last") && !in.params.Flag("flat_kernel"))
+    return std::unexpected("channel_last spatial convolution requires flat_kernel");
+  if (in.params.Flag("flat_kernel")) {
+    const std::uint64_t per_channel = in.params.Flag("channel_last") ? 9 : 8;
+    if (bias || taps != 0 || in.params.Flag("paired") ||
+        in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
+        in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0 ||
+        (ci * per_channel) + 4 > kConvMaxNodes)
+      return std::unexpected("a flat-kernel convolution must be a bias-free patch embedding");
+    return std::vector{defs::Role(0, {k * k * ci, co})};
+  }
   if (taps != 0) {
     if (!bias) return std::unexpected("a temporal convolution needs its bias");
     if (in.params.Flag("paired"))
@@ -151,13 +166,6 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
     if (!bias) return std::unexpected("a paired convolution needs its bias");
     return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co}),
                        defs::Role(2, {k, k, ci, co})};
-  }
-  if (in.params.Flag("flat_kernel")) {
-    if (bias || taps != 0 || in.params.Flag("paired") ||
-        in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
-        (ci * 8) + 4 > kConvMaxNodes)
-      return std::unexpected("a flat-kernel convolution must be a bias-free patch embedding");
-    return std::vector{defs::Role(0, {k * k * ci, co})};
   }
   if (!bias) {
     if (in.params.Int("pad_right") != 0 || in.params.Int("pad_bottom") != 0)
@@ -201,6 +209,12 @@ std::expected<SpatialShape, std::string> ConvShape(const Instance& in, SpatialSh
   const bool paired = in.params.Flag("paired");
   if (paired && s.images != 1 && s.images != 2)
     return std::unexpected("paired spatial convolution takes 1 or 2 images");
+  const bool must_divide =
+      in.params.Flag("flat_kernel") ||
+      (!ConvHasBias(in) && stride == k && pad == 0 && (k * 9) + 5 > kConvMaxNodes);
+  if (must_divide && (s.width % k != 0 || s.height % k != 0))
+    return std::unexpected(
+        "bias-free patch spatial convolution requires input dimensions divisible by kernel");
   const std::uint64_t out_w = ((w - k) / stride) + 1;
   const std::uint64_t out_h = ((h - k) / stride) + 1;
   SpatialShape out{out_w, out_h, static_cast<std::uint64_t>(in.params.Int("out_channels")),
@@ -338,8 +352,14 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     kernel = b.Convert(kernel, format::Encoding::kF32);
   if (f.shape.images != 1 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
     return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
-  if (params.stride != k || params.padding != 0 || (ci * 8) + 4 > kConvMaxNodes ||
+  const bool channel_last = f.instance.params.Flag("channel_last");
+  const std::uint64_t per_channel = channel_last ? 9 : 8;
+  if (params.stride != k || params.padding != 0 || (ci * per_channel) + 4 > kConvMaxNodes ||
       f.shape.width % k != 0 || f.shape.height % k != 0) {
+    if (channel_last || f.instance.params.Flag("flat_kernel") || (k * 9) + 5 > kConvMaxNodes)
+      return std::unexpected(
+          "bias-free spatial convolution exceeds row-im2col kernel budget or requires divisible "
+          "patch geometry");
     // im2col a kernel row: the padded input's taps of row ky for every
     // output position, [kx, ci, px, py] (a strided view: kx and the output
     // column step by 1 and the stride, the output row by stride rows), times
@@ -384,10 +404,16 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
                c * plane * 4);
     const auto patches =
         b.Reshape(b.Cont(b.Permute(channel, {0, 2, 1, 3})), ir::ShapeOf({k * k, pw * ph}));
-    // The kernel's rows of channel c: [k k, out] (its [kx, ky] contiguous).
-    const auto rows = b.Cont(b.View(kernel, ir::ShapeOf({k * k, co}),
-                                    {4, k * k * ci * 4, k * k * ci * co * 4, k * k * ci * co * 4},
-                                    c * k * k * 4));
+    // The kernel's rows of channel c: [k k, out]. CHW has [kx, ky] contiguous
+    // at offset c * k * k; HWC (channel_last) steps by ci elements per tap.
+    const auto rows =
+        channel_last
+            ? b.Reshape(b.Cont(b.View(kernel, ir::ShapeOf({1, k * k, co}),
+                                      {4, ci * 4, k * k * ci * 4, k * k * ci * co * 4}, c * 4)),
+                        ir::ShapeOf({k * k, co}))
+            : b.Cont(b.View(kernel, ir::ShapeOf({k * k, co}),
+                            {4, k * k * ci * 4, k * k * ci * co * 4, k * k * ci * co * 4},
+                            c * k * k * 4));
     const auto product = b.MatMul(rows, patches);  // [out, patches]
     sum = c == 0 ? product : b.Add(sum, product);
   }
@@ -448,6 +474,7 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   const auto pad = io.instance.params.Int("padding");
   const auto stride = static_cast<std::uint64_t>(io.instance.params.Int("stride"));
   const bool temporal_sum = io.instance.params.Flag("temporal_sum");
+  const bool channel_last = io.instance.params.Flag("channel_last");
   // Independent scalar cross-correlation in WHCN order; no forced legacy casts.
   for (std::uint64_t n = 0; n < out->images; ++n)
     for (std::uint64_t c = 0; c < co; ++c)
@@ -469,6 +496,10 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
                         kx + (k * (ky + (k * (t + (taps * (ci + (io.shape.channels * c)))))));
                     w_val += io.kernel[weight];
                   }
+                } else if (channel_last) {
+                  const auto weight =
+                      ci + (io.shape.channels * (kx + (k * (ky + (k * c)))));
+                  w_val = io.kernel[weight];
                 } else {
                   const auto weight =
                       kx + (k * (ky + (k * ((taps - 1) + (taps * (ci + (io.shape.channels * c)))))));

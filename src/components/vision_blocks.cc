@@ -955,6 +955,15 @@ constexpr std::array kRopeParams{
               .least = 0,
               .most = 4096,
               .fallback = 0},
+    // axes_normal / axes_normal_yx: `prefix_tokens` leading non-patch tokens
+    // at (0, 0) followed by a dynamic rectangular patch grid whose (w, h) is
+    // taken from the `auxiliary` shape-template operand (1-based (x+1, y+1)).
+    ParamSpec{.name = "prefix_tokens",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1024,
+              .fallback = 0},
 };
 bool VisionLayout(const Instance& in) { return in.params.Name("layout") == "vision"; }
 bool SequenceLayout(const Instance& in) { return in.params.Name("layout") == "sequence"; }
@@ -973,9 +982,17 @@ std::expected<SpatialShape, std::string> RopeShape(const Instance& in, SpatialSh
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   const std::uint64_t parts = in.params.Flag("qkv") ? 3 : 1;
   const auto cls_grid = static_cast<std::uint64_t>(in.params.Int("cls_grid"));
+  const auto prefix_tokens = static_cast<std::uint64_t>(in.params.Int("prefix_tokens"));
   const bool axes_normal = AxesNormalLayout(in);
+  const bool aux_ok =
+      prefix_tokens == 0
+          ? !auxiliary.has_value()
+          : (axes_normal && cls_grid == 0 && auxiliary.has_value() && SpatialElements(*auxiliary) &&
+             auxiliary->images == 1 && auxiliary->width <= 65536 && auxiliary->height <= 65536 &&
+             (shape.width == 1 || shape.height == 1) &&
+             shape.width * shape.height == prefix_tokens + (auxiliary->width * auxiliary->height));
   // Each head's halves rotate in pairs: a head of a multiple of 4.
-  if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
+  if (!aux_ok || !SpatialElements(shape) || shape.images != 1 ||
       shape.channels % (heads * parts) != 0 || (shape.channels / heads / parts) % 4 != 0 ||
       shape.width > 65536 || shape.height > 65536 ||
       shape.width * shape.height > std::uint64_t{INT32_MAX} ||
@@ -1028,8 +1045,9 @@ ir::TensorId GridPositions(ir::Builder& b, ir::TensorId iota, std::uint64_t w, s
 // layout), each head's first d / 2 rotated by its patch's first axis and
 // its last d / 2 by its second, then its planes again.
 std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
-  auto shape = RopeShape(f.instance, f.shape, std::nullopt);
-  if (!shape || !f.weights.empty() || f.auxiliary || f.carry)
+  auto shape = RopeShape(f.instance, f.shape,
+                         f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
+  if (!shape || !f.weights.empty() || f.carry)
     return std::unexpected("an axial rotation's operands differ");
   auto& b = f.builder;
   const std::uint64_t w = shape->width;
@@ -1040,10 +1058,24 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   const std::uint64_t d = rotated / heads / (f.instance.params.Flag("qkv") ? 2 : 1);
   const std::uint64_t all_heads = rotated / d;
   const auto cls_grid = static_cast<std::uint64_t>(f.instance.params.Int("cls_grid"));
-  const auto iota = IotaF32(b, cls_grid != 0 ? cls_grid : std::max(w, h));
+  const auto prefix_tokens = static_cast<std::uint64_t>(f.instance.params.Int("prefix_tokens"));
+  const std::uint64_t iota_len =
+      prefix_tokens != 0 ? std::max(f.auxiliary->shape.width, f.auxiliary->shape.height)
+                         : (cls_grid != 0 ? cls_grid : std::max(w, h));
+  const auto iota = IotaF32(b, iota_len);
   ir::TensorId px{};
   ir::TensorId py{};
-  if (cls_grid != 0) {
+  if (prefix_tokens != 0) {
+    const std::uint64_t gw = f.auxiliary->shape.width;
+    const std::uint64_t gh = f.auxiliary->shape.height;
+    const auto zeros = b.Fill(ir::ShapeOf({prefix_tokens}), 0.0F);
+    const auto px_f =
+        b.Concat(zeros, b.Scale(GridPositionsF32(b, iota, gw, gh, true), 1.0F, 1.0F), 0);
+    const auto py_f =
+        b.Concat(zeros, b.Scale(GridPositionsF32(b, iota, gw, gh, false), 1.0F, 1.0F), 0);
+    px = b.Convert(px_f, format::Encoding::kI32);
+    py = b.Convert(py_f, format::Encoding::kI32);
+  } else if (cls_grid != 0) {
     const auto zero = b.Fill(ir::ShapeOf({1}), 0.0F);
     const auto px_f = b.Concat(b.Scale(GridPositionsF32(b, iota, cls_grid, cls_grid, true), 1.0F, 1.0F),
                                zero, 0);
@@ -1117,8 +1149,10 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
 std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
   auto shape = RopeShape(io.instance, io.shape, io.auxiliary_shape);
   const auto elems = SpatialElements(io.shape);
-  if (!shape || !elems || io.input.size() != *elems || !io.kernel.empty() || !io.bias.empty() ||
-      !io.auxiliary.empty() || !io.carry.empty())
+  const auto aux_elems =
+      io.auxiliary_shape ? SpatialElements(*io.auxiliary_shape) : std::optional<std::uint64_t>{0};
+  if (!shape || !elems || !aux_elems || io.input.size() != *elems || !io.kernel.empty() ||
+      !io.bias.empty() || io.auxiliary.size() != *aux_elems || !io.carry.empty())
     return std::unexpected("an axial rotation reference's operands differ");
   const std::uint64_t w = shape->width;
   const std::uint64_t n = w * shape->height;
@@ -1185,10 +1219,18 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
                               : 1.0F;
     const bool yx = AxesNormalYx(io.instance);
     const auto cls_grid = static_cast<std::uint64_t>(io.instance.params.Int("cls_grid"));
+    const auto prefix_tokens = static_cast<std::uint64_t>(io.instance.params.Int("prefix_tokens"));
     for (std::uint64_t t = 0; t < n; ++t) {
       float px_t = 0.0F;
       float py_t = 0.0F;
-      if (cls_grid != 0) {
+      if (prefix_tokens != 0) {
+        if (t >= prefix_tokens) {
+          const std::uint64_t idx = t - prefix_tokens;
+          const std::uint64_t gw = io.auxiliary_shape->width;
+          px_t = static_cast<float>((idx % gw) + 1);
+          py_t = static_cast<float>((idx / gw) + 1);
+        }
+      } else if (cls_grid != 0) {
         if (t < cls_grid * cls_grid) {
           px_t = static_cast<float>((t % cls_grid) + 1);
           py_t = static_cast<float>((t / cls_grid) + 1);
@@ -1380,8 +1422,12 @@ constexpr std::array kTokenParams{
               .required = false,
               .least = 1,
               .most = 1024,
-              .fallback = 1}};
-constexpr std::array kTokenRoles{WeightRole{.name = "token", .encodings = kNormEncodings}};
+              .fallback = 1},
+    // When true, binds an additional `position` weight of the same shape as
+    // `token` and adds them (`class_embedding + cls_position_embedding`).
+    ParamSpec{.name = "with_position", .type = ParamType::kBool, .required = false, .fallback = 0}};
+constexpr std::array kTokenRoles{WeightRole{.name = "token", .encodings = kNormEncodings},
+                                 WeightRole{.name = "position", .encodings = kNormEncodings}};
 
 std::expected<std::vector<RoleShape>, std::string> TokenRoles(const Instance& in) {
   if (in.site != Site::kLayer) return std::unexpected("a spatial token requires a layer");
@@ -1389,6 +1435,10 @@ std::expected<std::vector<RoleShape>, std::string> TokenRoles(const Instance& in
   const auto count = static_cast<std::uint64_t>(in.params.Int("count"));
   if (in.params.Name("mode") == "row_break" && count != 1)
     return std::unexpected("row_break spatial token requires count == 1");
+  if (in.params.Flag("with_position")) {
+    if (count > 1) return std::vector<RoleShape>{Role(0, {c, count}), Role(1, {c, count})};
+    return std::vector<RoleShape>{Role(0, {c}), Role(1, {c})};
+  }
   if (count > 1) return std::vector<RoleShape>{Role(0, {c, count})};
   return std::vector<RoleShape>{Role(0, {c})};
 }
@@ -1408,7 +1458,10 @@ std::expected<SpatialShape, std::string> TokenShape(const Instance& in, SpatialS
 }
 std::expected<SpatialValue, std::string> TokenEmit(SpatialFragment& f) {
   auto out = TokenShape(f.instance, f.shape, std::nullopt);
-  if (!out || f.weights.size() != 1 || f.auxiliary || f.carry)
+  const bool with_pos = f.instance.params.Flag("with_position");
+  const bool has_pos = f.weights.size() >= 2 && f.weights[1].valid();
+  if (!out || f.weights.empty() || !f.weights[0].valid() || f.weights.size() > 2 ||
+      with_pos != has_pos || f.auxiliary || f.carry)
     return std::unexpected("a spatial token's operands differ");
   auto& b = f.builder;
   const std::uint64_t w = f.shape.width;
@@ -1416,7 +1469,8 @@ std::expected<SpatialValue, std::string> TokenEmit(SpatialFragment& f) {
   const std::uint64_t c = f.shape.channels;
   const auto count = static_cast<std::uint64_t>(f.instance.params.Int("count"));
   const auto mode = f.instance.params.Name("mode");
-  const auto tok = NormScale(b, f.weights[0]);  // F32 [c] or [c, count]
+  auto tok = NormScale(b, f.weights[0]);  // F32 [c] or [c, count]
+  if (with_pos) tok = b.Add(tok, NormScale(b, f.weights[1]));
   if (mode == "row_break") {
     const auto tok_rep = b.Repeat(b.Reshape(tok, ir::ShapeOf({1, 1, c, 1})), ir::ShapeOf({1, h, c, 1}));
     const auto cat = b.Concat(b.Cont(f.input), tok_rep, 0);  // [w + 1, h, c, 1]
@@ -1442,10 +1496,29 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
     return std::unexpected("a spatial token reference's operands differ");
   const auto count = static_cast<std::uint64_t>(io.instance.params.Int("count"));
   const auto mode = io.instance.params.Name("mode");
-  std::span<const float> tok = !io.kernel.empty() ? io.kernel
-                               : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
-  if (tok.size() != io.shape.channels * count)
-    return std::unexpected("a spatial token reference's weight differs");
+  const bool with_pos = io.instance.params.Flag("with_position");
+  std::vector<float> combined;
+  std::span<const float> tok;
+  if (with_pos) {
+    std::vector<std::vector<float>> w;
+    if (!io.weights.empty()) {
+      auto bound = PrepareSpatialReference(io);
+      if (!bound) return std::unexpected(bound.error());
+      w = std::move(bound->weights);
+    } else {
+      w = {{io.kernel.begin(), io.kernel.end()}, {io.bias.begin(), io.bias.end()}};
+    }
+    if (w.size() != 2 || w[0].size() != io.shape.channels * count || w[1].size() != w[0].size())
+      return std::unexpected("a spatial token reference's weights differ");
+    combined.resize(w[0].size());
+    for (std::size_t i = 0; i < combined.size(); ++i) combined[i] = w[0][i] + w[1][i];
+    tok = combined;
+  } else {
+    tok = !io.kernel.empty() ? io.kernel
+                             : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
+    if (tok.size() != io.shape.channels * count)
+      return std::unexpected("a spatial token reference's weight differs");
+  }
   const std::uint64_t w = io.shape.width;
   const std::uint64_t h = io.shape.height;
   const std::uint64_t c = io.shape.channels;
@@ -1479,8 +1552,9 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
   }
   return {};
 }
-// Convert, reshape, repeat, cont, concat, reshape, view, cont, reshape: 10.
-const SpatialOps kToken{TokenShape, TokenEmit, TokenReference, 12};
+// Convert, optional position convert+add, reshape, repeat, cont, concat, reshape, view, cont,
+// reshape: 12 (14 with_position).
+const SpatialOps kToken{TokenShape, TokenEmit, TokenReference, 15};
 
 }  // namespace
 

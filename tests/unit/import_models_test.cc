@@ -1963,5 +1963,26 @@ TEST(ImportModelsTest, NemotronSuperVl120BNvfp4TextAndVisionNormalizeCleanly) {
   EXPECT_EQ(vision_plan->canonical.tensors.size(), 392U);
 }
 
+TEST(ImportModelsTest, Inkling2MiniVisionComponentNormalizesCleanly) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/thinkingmachines/"
+      "Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7";
+  if (!Exists(dir / "config.json")) {
+    GTEST_SKIP() << "Inkling-2-Mini checkpoint not present";
+  }
+  auto checkpoint = ReadCheckpoint(dir);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->container, "safetensors");
+  EXPECT_EQ(checkpoint->architecture, "inkling2_loop");
+
+  const spec::Mapping* vision_mapping =
+      FindImportMapping(checkpoint->container, checkpoint->architecture, "vision");
+  ASSERT_NE(vision_mapping, nullptr);
+  EXPECT_EQ(vision_mapping->architecture, "inkling2_vision");
+  auto vision_plan = PlanSpatialComponent(*checkpoint, *vision_mapping);
+  ASSERT_TRUE(vision_plan.has_value()) << vision_plan.error().ToString();
+  EXPECT_EQ(vision_plan->canonical.tensors.size(), 422U);
+}
+
 }  // namespace
 }  // namespace llmp::import

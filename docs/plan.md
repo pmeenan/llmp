@@ -1859,6 +1859,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       outside INK-4b vLLM bounds; INK-4b depth 6/6 PASS). Served (M3.5, `APPR-INK`) in
       `approvals.cc` as `inkling-2-mini` (`f447ea0a…`, context 10,240, 4 slots), synced to both
       `spark` and `spark-b`; DSpark drafter, vision tower, GGUF, and MLX remain open.
+      *INK-VISION (2026-11-23, [report](experiments/m35-ink-vision/README.md)):* declarative
+      `inkling2_vision` 23-layer ViT mapping (`spec/mappings/vision_inkling.{h,cc}`) over shared
+      spatial components (`conv.spatial` `channel_last` + kernel up to 32, `token.spatial`
+      `with_position`, `rope.spatial` `prefix_tokens` with dynamic auxiliary grid). Imported on
+      `spark` (`8c1712e9…`, 636.6 MB, 422 tensors) and GPU-verified on GB10 (`ink-vis-gpu2`,
+      1,873 ms) across 5 aspect-ratio images (`480×480`, `640×480`, `320×720`, `800×480`,
+      `120×80`): 5/5 PASS within pre-registered 2× BF16 self-variance bounds vs PyTorch FP32
+      truth (`rel_rms 0.0053–0.0105`, `min_cos >= 0.9993`, `mean_cos >= 0.99994`) and BF16 SDPA
+      (`rel_rms 0.019–0.046`, `min_cos >= 0.9772`). Open: multimodal VLM composition/chat gate,
+      DSpark drafter, GGUF, and MLX.
 - [ ] **Unserved-inventory items (2026-11-16, slice INV; AGENTS.md rule 11: "not served" is never
       an outcome).** Every model and format in the NAS archive gets a gate and an approval; the
       table of what is missing today is [m35-schedule](m35-schedule.md#unserved-inventory-2026-11-16).

@@ -575,5 +575,212 @@ TEST(VisionBlocks, DynamicTailSliceAndAuxiliaryReshape) {
   for (std::size_t i = 0; i < in1.size(); ++i) EXPECT_NEAR((*out1)[i], in1[i], 1e-6);
 }
 
+// Slice INK-VISION (Inkling 2 vision tower).
+
+TEST(VisionBlocks, FlatKernelChannelLastPatchConvolutionMatchesReference) {
+  RunCase({.name = "conv.spatial flat_kernel channel_last",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"channel_last", true},
+                                    {"flat_kernel", true},
+                                    {"in_channels", std::int64_t{3}},
+                                    {"kernel", std::int64_t{2}},
+                                    {"out_channels", std::int64_t{4}},
+                                    {"stride", std::int64_t{2}}},
+                         .weights = {{.role = "kernel", .tensor = "k"}}},
+           .tensors = {{"k", ir::Dense(format::Encoding::kF32, ir::ShapeOf({12, 4}))}},
+           .values = {Values(48, 27)},
+           .owners = {{4, 6, 3, 1}, {6, 4, 3, 1}}});
+}
+
+TEST(VisionBlocks, SpatialTokenPrependWithPositionMatchesReference) {
+  RunCase({.name = "token.spatial prepend with_position",
+           .component = {.kind = "token.spatial",
+                         .params = {{"channels", std::int64_t{4}},
+                                    {"mode", std::string("prepend")},
+                                    {"with_position", true}},
+                         .weights = {{.role = "token", .tensor = "tok"},
+                                     {.role = "position", .tensor = "pos"}}},
+           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                       {"pos", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+           .values = {Values(4, 28), Values(4, 29)},
+           .owners = {{3, 2, 4, 1}, {2, 3, 4, 1}}});
+  RunCase({.name = "token.spatial prepend count=2 with_position",
+           .component = {.kind = "token.spatial",
+                         .params = {{"channels", std::int64_t{4}},
+                                    {"count", std::int64_t{2}},
+                                    {"mode", std::string("prepend")},
+                                    {"with_position", true}},
+                         .weights = {{.role = "token", .tensor = "tok"},
+                                     {.role = "position", .tensor = "pos"}}},
+           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4, 2}))},
+                       {"pos", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4, 2}))}},
+           .values = {Values(8, 35), Values(8, 36)},
+           .owners = {{3, 2, 4, 1}, {2, 3, 4, 1}}});
+}
+
+TEST(VisionBlocks, InkVisionComponentGuardsRefuseInvalidConfigurations) {
+  auto stage_of = [](spec::ComponentRef comp, std::vector<spec::GraphLink> links = {}) {
+    spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+    stage.stream.width = 3;
+    stage.layers.push_back({.components = {std::move(comp)}});
+    stage.links = std::move(links);
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+    spec::Canonicalize(model);
+    return model;
+  };
+  // conv.spatial: channel_last without flat_kernel refused.
+  {
+    auto m = stage_of({.kind = "conv.spatial",
+                       .params = {{"channel_last", true},
+                                  {"in_channels", std::int64_t{3}},
+                                  {"kernel", std::int64_t{2}},
+                                  {"out_channels", std::int64_t{4}},
+                                  {"stride", std::int64_t{2}}},
+                       .weights = {{.role = "kernel", .tensor = "k"}}});
+    EXPECT_FALSE(InstancesOf(m, 0));
+  }
+  // conv.spatial: flat_kernel + paired refused (even before paired early return).
+  {
+    auto m = stage_of({.kind = "conv.spatial",
+                       .params = {{"channel_last", true},
+                                  {"flat_kernel", true},
+                                  {"in_channels", std::int64_t{3}},
+                                  {"kernel", std::int64_t{2}},
+                                  {"out_channels", std::int64_t{4}},
+                                  {"paired", true},
+                                  {"stride", std::int64_t{2}}},
+                       .weights = {{.role = "kernel", .tensor = "k"},
+                                   {.role = "bias", .tensor = "b"},
+                                   {.role = "kernel2", .tensor = "k2"}}});
+    EXPECT_FALSE(InstancesOf(m, 0));
+  }
+  // conv.spatial: flat_kernel with non-divisible input dims refused by InferSpatialStage.
+  {
+    auto m = stage_of({.kind = "conv.spatial",
+                       .params = {{"channel_last", true},
+                                  {"flat_kernel", true},
+                                  {"in_channels", std::int64_t{3}},
+                                  {"kernel", std::int64_t{2}},
+                                  {"out_channels", std::int64_t{4}},
+                                  {"stride", std::int64_t{2}}},
+                       .weights = {{.role = "kernel", .tensor = "k"}}});
+    EXPECT_TRUE(InferSpatialStage(m, {4, 6, 3, 1}));
+    EXPECT_FALSE(InferSpatialStage(m, {5, 6, 3, 1}));
+    EXPECT_FALSE(InferSpatialStage(m, {4, 5, 3, 1}));
+  }
+  // rope.spatial: prefix_tokens with non-axes_normal layout refused.
+  {
+    spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+    stage.stream.width = 16;
+    stage.layers.push_back(
+        {.components = {
+             {.kind = "token.spatial",
+              .params = {{"channels", std::int64_t{16}}, {"mode", std::string("prepend")}},
+              .weights = {{.role = "token", .tensor = "tok"}}},
+             {.kind = "rope.spatial",
+              .params = {{"base", 10000.0},
+                         {"heads", std::int64_t{2}},
+                         {"layout", std::string("vision")},
+                         {"prefix_tokens", std::int64_t{1}}}}}});
+    stage.links = {{.input = 0}, {.input = 1, .auxiliary = std::uint16_t{0}}};
+    spec::ModelSpec m{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+    spec::Canonicalize(m);
+    EXPECT_FALSE(InferSpatialStage(m, {3, 2, 16, 1}));
+  }
+  // rope.spatial: prefix_tokens with mismatched auxiliary grid refused.
+  {
+    spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+    stage.stream.width = 16;
+    stage.layers.push_back(
+        {.components = {
+             {.kind = "token.spatial",
+              .params = {{"channels", std::int64_t{16}},
+                         {"count", std::int64_t{2}},
+                         {"mode", std::string("prepend")}},
+              .weights = {{.role = "token", .tensor = "tok"}}},
+             {.kind = "rope.spatial",
+              .params = {{"base", 10000.0},
+                         {"heads", std::int64_t{2}},
+                         {"layout", std::string("axes_normal")},
+                         {"prefix_tokens", std::int64_t{1}}}}}});
+    stage.links = {{.input = 0}, {.input = 1, .auxiliary = std::uint16_t{0}}};
+    spec::ModelSpec m{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+    spec::Canonicalize(m);
+    EXPECT_FALSE(InferSpatialStage(m, {3, 2, 16, 1}));
+  }
+}
+
+TEST(VisionBlocks, AxialNormalRopeWithPrefixTokensAndDynamicGrid) {
+  // Prepend 1 CLS token to a dynamic rectangular grid, project QKV (3*C),
+  // apply axes_normal RoPE with prefix_tokens=1 and auxiliary=input (0),
+  // and compare against RopeReference on two distinct rectangular grids.
+  spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+  stage.stream.width = 16;
+  stage.layers.push_back(
+      {.components = {
+           {.kind = "token.spatial",
+            .params = {{"channels", std::int64_t{16}}, {"mode", std::string("prepend")}},
+            .weights = {{.role = "token", .tensor = "tok"}}},
+           {.kind = "concat.spatial", .params = {{"axis", std::int64_t{2}}}},
+           {.kind = "concat.spatial", .params = {{"axis", std::int64_t{2}}}},
+           {.kind = "rope.spatial",
+            .params = {{"base", 10000.0},
+                       {"heads", std::int64_t{2}},
+                       {"layout", std::string("axes_normal")},
+                       {"prefix_tokens", std::int64_t{1}},
+                       {"qkv", true}}}}});
+  stage.links = {{.input = 0},
+                 {.input = 1, .auxiliary = std::uint16_t{1}},
+                 {.input = 2, .auxiliary = std::uint16_t{1}},
+                 {.input = 3, .auxiliary = std::uint16_t{0}}};
+  spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+  spec::Canonicalize(model);
+  const std::array<BoundTensor, 1> bound{
+      BoundTensor{.name = "tok", .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({16}))}};
+  const std::array<std::span<const BoundTensor>, 1> tables{bound};
+  const std::array owners{SpatialOwner{0, {3, 2, 16, 1}}, SpatialOwner{1, {2, 4, 16, 1}}};
+  Budget budget;
+  auto graph = BuildSpatialStep(model, tables, owners, budget.Payment());
+  ASSERT_TRUE(graph) << Failed(graph).value_or("");
+  auto executor = ref::Executor::Create(graph->graph());
+  ASSERT_TRUE(executor);
+  const auto tok = Values(16, 30);
+  ASSERT_TRUE(executor->BindValues(graph->weights()[0].tensor, tok));
+  std::vector<std::vector<float>> inputs(owners.size());
+  for (std::size_t o = 0; o < owners.size(); ++o) {
+    inputs[o] = Values(static_cast<std::size_t>(*SpatialElements(owners[o].shape)), 31 + o);
+    ASSERT_TRUE(executor->BindValues(graph->graph().inputs()[o], inputs[o]));
+  }
+  ASSERT_TRUE(executor->Run());
+  auto instances = InstancesOf(model, 0);
+  ASSERT_TRUE(instances);
+  for (std::size_t o = 0; o < owners.size(); ++o) {
+    const auto& sh = owners[o].shape;
+    const std::uint64_t n = 1 + (sh.width * sh.height);
+    // Build expected QKV input [1, n, 48, 1] by prepending tok and tripling channels.
+    std::vector<double> qkv(static_cast<std::size_t>(n * 48));
+    for (std::uint64_t rep = 0; rep < 3; ++rep) {
+      for (std::uint64_t c = 0; c < 16; ++c) {
+        const std::uint64_t out_c = (rep * 16) + c;
+        qkv[out_c * n] = tok[c];
+        for (std::uint64_t i = 0; i < sh.width * sh.height; ++i) {
+          qkv[(out_c * n) + 1 + i] = inputs[o][i + (c * sh.width * sh.height)];
+        }
+      }
+    }
+    const std::vector<double> aux(inputs[o].begin(), inputs[o].end());
+    SpatialRefIO oracle{instances->layers[0][3], {1, n, 48, 1}, qkv, {}, {}, {}};
+    oracle.auxiliary = aux;
+    oracle.auxiliary_shape = sh;
+    ASSERT_TRUE(RunSpatialReference(oracle)) << RunSpatialReference(oracle).error();
+    auto actual = executor->Values(graph->graph().outputs()[o]);
+    ASSERT_TRUE(actual);
+    ASSERT_EQ(actual->size(), oracle.output.size());
+    for (std::size_t j = 0; j < actual->size(); ++j)
+      EXPECT_NEAR((*actual)[j], oracle.output[j], 1e-4 * (1 + std::abs(oracle.output[j])))
+          << "owner " << o << " value " << j;
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components
