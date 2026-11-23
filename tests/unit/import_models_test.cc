@@ -1930,5 +1930,38 @@ TEST(ImportModelsTest, NemotronBolt74BNormalizesCleanly) {
   EXPECT_EQ(plan->spec().stages[0].layers.size(), 88U);
 }
 
+TEST(ImportModelsTest, NemotronSuperVl120BNvfp4TextAndVisionNormalizeCleanly) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650a835292c678994a1fa3fb653250fb508";
+  if (!Exists(dir / "config.json")) {
+    GTEST_SKIP() << "Nemotron 3.5 Super VL 120B NVFP4 checkpoint not present";
+  }
+  auto checkpoint = ReadCheckpoint(dir);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->container, "safetensors");
+  EXPECT_EQ(checkpoint->architecture, "nemotron_h_omni");
+
+  // Text backbone normalizes cleanly as nemotron_h (88 layers, 512 experts).
+  auto text_plan = Normalize(*checkpoint, {4ULL << 30U, 1ULL << 48U});
+  if (!text_plan.has_value() && text_plan.error().item < checkpoint->tensors.size()) {
+    ADD_FAILURE() << "failed item[" << text_plan.error().item
+                  << "]: " << checkpoint->tensors[text_plan.error().item].name;
+  }
+  ASSERT_TRUE(text_plan.has_value()) << text_plan.error().ToString();
+  EXPECT_EQ(text_plan->canonical().architecture, "nemotron_h");
+  ASSERT_EQ(text_plan->spec().stages.size(), 1U);
+  EXPECT_EQ(text_plan->spec().stages[0].layers.size(), 88U);
+
+  // Vision encoder component normalizes cleanly as radio_vision (392 tensors).
+  const spec::Mapping* vision_mapping =
+      FindImportMapping(checkpoint->container, checkpoint->architecture, "vision");
+  ASSERT_NE(vision_mapping, nullptr);
+  EXPECT_EQ(vision_mapping->architecture, "radio_vision");
+  auto vision_plan = PlanSpatialComponent(*checkpoint, *vision_mapping);
+  ASSERT_TRUE(vision_plan.has_value()) << vision_plan.error().ToString();
+  EXPECT_EQ(vision_plan->canonical.tensors.size(), 392U);
+}
+
 }  // namespace
 }  // namespace llmp::import

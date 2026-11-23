@@ -712,6 +712,16 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(vision_pixtral_llama4_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # C-RADIO vision tower (Nemotron 3.5 Super VL, F13-Nemotron-VL).
+  add_executable(vision_radio_gpu_test vision_radio_gpu_test.cc)
+  target_include_directories(vision_radio_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(vision_radio_gpu_test PRIVATE llmp_runtime_serving llmp_chat
+                                                      llmp_json llmp_test_golden
+                                                      llmp_test_v1_frozen
+                                                      llmp_test_artifact_writer)
+  llmp_gpu_gtest(vision_radio_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # D-129's vision LLM for Gemma 4 (P3a-3): 26B-A4B and 31B with their
   # gemma4v towers, images through the chat route's path against mtmd.
   add_executable(vision_serving_gemma4_gpu_test vision_serving_gemma4_gpu_test.cc)

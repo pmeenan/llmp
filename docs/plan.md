@@ -2261,6 +2261,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `52–56`/`35` short and `338–358`/`337` depth) and D-085 speed (8K prefill `0.338x`, 8K decode `0.771x`, 1K
         C1/C2/C4 `0.793x`/`0.663x`/`0.600x`) remain open pending shared Mamba2/MoE optimizations and Q-gate follow-up
         before approval in `approvals.cc`.
+      - [ ] **F13-Nemotron-VL Nemotron 3.5 Super VL 120B-A12B NVFP4** (`nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650`,
+        vision artifact `2ef2a940…`): declarative `radio_vision` C-RADIOv4-H mapping, `nemotron_h_omni` text-backbone
+        mapping, ModelOpt 0.37 `modelopt_mixed` importer support, shared spatial component extensions (`crop_square` CPE,
+        multi-token `prepend`, `relu2`, dynamic tail `slice.spatial`, auxiliary `reshape.spatial`), native vision import,
+        and real-weight GB10 GPU verification vs PyTorch eager/SDPA across 5 aspect-ratio images landed
+        (`rel_rms 0.0153–0.0380`, `min_cos >= 0.9942`, `mean_cos >= 0.99984`, matching PyTorch's own `0.038` BF16
+        SDPA-vs-eager spread; [report](experiments/m35-f13-nemotron-vl/README.md)). Open: 73 GB text artifact import
+        (deferred for `spark-b` disk headroom), VLM composition/serving in `llmp-runtime`, multimodal Q-gate, and speed
+        gate (sharing `F11-Nemotron`'s Mamba2/MoE speed work).
       - [ ] **NB Nemotron 3.5 Bolt-74B-A9B** (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`,
         artifact `34b5d1ed…`, mixed-precision ModelOpt `W4A16_NVFP4` + GGML-packed `Q8_0`/`IQ2_XXS`
         heterogeneous Puzzle MoE): bring-up, Q-gate vs vLLM v0.33.0 (**6/6 PASS** short+depth),

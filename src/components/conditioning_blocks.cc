@@ -20,9 +20,9 @@ namespace {
 // hardtanh (Qwen-Image's VAE output, an audio codec's clamp to [-1, 1]),
 // silu, relu (Gemma 4's audio subsampling, slice P4) and gelu_erf (a codec's
 // ConvNeXt blocks, nn.GELU(), slice P6a-1).
-constexpr std::array<std::string_view, 10> kElementwiseActivations{
-    "hardtanh", "silu", "relu", "gelu_erf", "gelu_tanh", "tanh", "sigmoid", "leaky_relu", "exp",
-    "sin"};
+constexpr std::array<std::string_view, 11> kElementwiseActivations{
+    "hardtanh", "silu", "relu", "relu2", "gelu_erf", "gelu_tanh", "tanh", "sigmoid", "leaky_relu",
+    "exp", "sin"};
 constexpr std::array kElementwiseActivationParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations},
     ParamSpec{.name = "negative_slope",
@@ -49,6 +49,9 @@ std::expected<SpatialValue, std::string> ActivationElementwiseEmit(SpatialFragme
     value = f.builder.Clamp(f.input, -1.0F, 1.0F);
   } else if (activation == "relu") {
     value = f.builder.Unary(f.input, ir::UnaryFn::kRelu);
+  } else if (activation == "relu2") {
+    const auto r = f.builder.Unary(f.input, ir::UnaryFn::kRelu);
+    value = f.builder.Mul(r, r);
   } else if (activation == "gelu_erf") {
     value = f.builder.Unary(f.input, ir::UnaryFn::kGeluErf);
   } else if (activation == "gelu_tanh") {
@@ -86,6 +89,9 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
       io.output[i] = std::clamp(x, -1.0F, 1.0F);
     } else if (activation == "relu") {
       io.output[i] = std::max(x, 0.0F);
+    } else if (activation == "relu2") {
+      const double r = std::max(static_cast<double>(x), 0.0);
+      io.output[i] = r * r;
     } else if (activation == "gelu_erf") {
       io.output[i] = static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)));
     } else if (activation == "gelu_tanh") {
@@ -263,7 +269,13 @@ std::expected<void, std::string> ConcatTokenReference(RefIO& io) {
 }
 constexpr std::array kSliceParams{
     ParamSpec{.name = "start", .type = ParamType::kInt, .least = 0, .most = 4294967295.0},
-    ParamSpec{.name = "rows", .type = ParamType::kInt, .least = 1, .most = 4294967295.0},
+    // 0 (when blocks == 0): slice from `start` to the end of the axis (in_rows - start).
+    ParamSpec{.name = "rows",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4294967295.0,
+              .fallback = 0},
     ParamSpec{.name = "input_rows",
               .type = ParamType::kInt,
               .required = false,
@@ -286,14 +298,20 @@ constexpr std::array kSliceParams{
               .most = 2,
               .fallback = 1}};
 // The slice's first row and rows of `in_rows`, nullopt where the blocks do
-// not divide them.
+// not divide them or a dynamic tail slice has no remaining rows.
 std::optional<std::pair<std::uint64_t, std::uint64_t>> SliceRows(const Instance& in,
                                                                  std::uint64_t in_rows) {
   const auto start = static_cast<std::uint64_t>(in.params.Int("start"));
   const auto rows = static_cast<std::uint64_t>(in.params.Int("rows"));
   const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
-  if (blocks == 0) return std::pair{start, rows};
-  if (in_rows % blocks != 0) return std::nullopt;
+  if (blocks == 0) {
+    if (rows == 0) {
+      if (start >= in_rows) return std::nullopt;
+      return std::pair{start, in_rows - start};
+    }
+    return std::pair{start, rows};
+  }
+  if (rows == 0 || in_rows % blocks != 0) return std::nullopt;
   const std::uint64_t per = in_rows / blocks;
   return std::pair{start * per, rows * per};
 }
@@ -379,16 +397,38 @@ std::expected<void, std::string> ScaledTokenReference(RefIO& io) {
     io.stream[i] = io.carry[i] + ((scale.size() == 1 ? scale[0] : scale[i / width]) * io.stream[i]);
   return {};
 }
+// Explicit (width, height), or both 0 with an auxiliary shape-template input
+// whose (width, height) are copied dynamically (e.g. restoring a 2-D patch
+// grid after a sequence-flattened prefix-token ViT stage).
 constexpr std::array kReshapeParams{
-    ParamSpec{.name = "width", .type = ParamType::kInt, .least = 1, .most = 4294967295.0},
-    ParamSpec{.name = "height", .type = ParamType::kInt, .least = 1, .most = 4294967295.0}};
+    ParamSpec{.name = "width",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4294967295.0,
+              .fallback = 0},
+    ParamSpec{.name = "height",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4294967295.0,
+              .fallback = 0}};
 std::expected<SpatialShape, std::string> ReshapeShape(const Instance& in, SpatialShape x,
                                                       std::optional<SpatialShape> auxiliary) {
-  const SpatialShape out{static_cast<std::uint64_t>(in.params.Int("width")),
-                         static_cast<std::uint64_t>(in.params.Int("height")), x.channels, x.images};
+  auto w = static_cast<std::uint64_t>(in.params.Int("width"));
+  auto h = static_cast<std::uint64_t>(in.params.Int("height"));
+  if (w == 0 && h == 0) {
+    if (!auxiliary || !Count(*auxiliary) || auxiliary->images != x.images)
+      return std::unexpected("dynamic spatial reshape requires a matching auxiliary shape");
+    w = auxiliary->width;
+    h = auxiliary->height;
+  } else if (auxiliary || w == 0 || h == 0) {
+    return std::unexpected("spatial reshape must specify positive width and height without auxiliary");
+  }
+  const SpatialShape out{w, h, x.channels, x.images};
   const auto x_elems = Count(x);
   const auto out_elems = Count(out);
-  if (auxiliary || !x_elems || !out_elems || *x_elems != *out_elems)
+  if (!x_elems || !out_elems || *x_elems != *out_elems)
     return std::unexpected("spatial reshape must retain complete typed storage");
   return out;
 }
@@ -404,8 +444,10 @@ std::expected<SpatialValue, std::string> ReshapeEmit(SpatialFragment& f) {
 std::expected<void, std::string> ReshapeReference(SpatialRefIO& io) {
   auto out = ReshapeShape(io.instance, io.shape, io.auxiliary_shape);
   const auto out_elems = out ? Count(*out) : std::nullopt;
-  if (!out || !out_elems || io.input.size() != *out_elems || !io.kernel.empty() ||
-      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+  const auto aux_elems = io.auxiliary_shape ? Count(*io.auxiliary_shape) : std::optional<std::uint64_t>{0};
+  if (!out || !out_elems || !aux_elems || io.input.size() != *out_elems ||
+      io.auxiliary.size() != *aux_elems || !io.kernel.empty() || !io.bias.empty() ||
+      !io.carry.empty())
     return std::unexpected("spatial reshape reference operands differ");
   io.output.assign(io.input.begin(), io.input.end());
   return {};

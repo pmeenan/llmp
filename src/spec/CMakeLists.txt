@@ -14,7 +14,8 @@ add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc image_spatial.
                              mappings/qwen35.cc mappings/clef.cc mappings/nemotron_h.cc mappings/mla.cc
                              mappings/frontier.cc mappings/drafters.cc
                              mappings/qwen_image.cc mappings/qwen_image_vae.cc
-                             mappings/ming_transformer.cc mappings/vision_siglip.cc mappings/audio_conformer.cc
+                             mappings/ming_transformer.cc mappings/vision_siglip.cc
+                             mappings/vision_radio.cc mappings/audio_conformer.cc
                              mappings/qwen3_tts_codec.cc mappings/qwen3_tts.cc
                              mappings/qwen3_tts_predictor.cc mappings/qwen3_tts_speaker.cc
                              mappings/breeze_tts.cc

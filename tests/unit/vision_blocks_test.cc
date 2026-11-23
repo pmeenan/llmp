@@ -482,5 +482,98 @@ TEST(VisionBlocks, FlatKernelPatchConvolutionMatchesReference) {
            .owners = {{4, 6, 3, 1}}});
 }
 
+// Slice F13-Nemotron-VL (C-RADIO vision tower + ReLU^2 projector).
+
+TEST(VisionBlocks, ResizedPositionTableWithCropSquare) {
+  RunCase({.name = "embedding.position side half-pixel crop_square",
+           .component = {.kind = "embedding.position",
+                         .params = {{"channels", std::int64_t{3}},
+                                    {"corners", std::string("half_pixel")},
+                                    {"crop_square", true},
+                                    {"positions", std::int64_t{16}},
+                                    {"side", std::int64_t{4}}},
+                         .weights = {{.role = "table", .tensor = "table"}}},
+           .tensors = {{"table", ir::Dense(format::Encoding::kF32, ir::ShapeOf({3, 16}))}},
+           .values = {Values(48, 21)},
+           .owners = {{3, 2, 3, 1}, {2, 4, 3, 1}, {5, 3, 3, 1}}});
+}
+
+TEST(VisionBlocks, SpatialTokenPrependSingleAndMulti) {
+  RunCase({.name = "token.spatial prepend 1",
+           .component = {.kind = "token.spatial",
+                         .params = {{"channels", std::int64_t{4}},
+                                    {"mode", std::string("prepend")}},
+                         .weights = {{.role = "token", .tensor = "tok"}}},
+           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+           .values = {Values(4, 22)},
+           .owners = {{3, 2, 4, 1}, {2, 2, 4, 1}}});
+  RunCase({.name = "token.spatial prepend 3",
+           .component = {.kind = "token.spatial",
+                         .params = {{"channels", std::int64_t{4}},
+                                    {"count", std::int64_t{3}},
+                                    {"mode", std::string("prepend")}},
+                         .weights = {{.role = "token", .tensor = "tok"}}},
+           .tensors = {{"tok", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4, 3}))}},
+           .values = {Values(12, 23)},
+           .owners = {{3, 2, 4, 1}, {2, 3, 4, 1}}});
+}
+
+TEST(VisionBlocks, ActivationElementwiseRelu2) {
+  RunCase({.name = "activation.elementwise relu2",
+           .component = {.kind = "activation.elementwise",
+                         .params = {{"activation", std::string("relu2")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 4, 1}, {1, 5, 4, 1}}});
+}
+
+TEST(VisionBlocks, DynamicTailSliceAndAuxiliaryReshape) {
+  // Prepend 2 prefix tokens -> slice tail (start=2, rows=0) -> reshape back
+  // dynamically to the original [w, h] via auxiliary link to input (0).
+  spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+  stage.stream.width = 4;
+  stage.layers.push_back(
+      {.components = {
+           {.kind = "token.spatial",
+            .params = {{"channels", std::int64_t{4}},
+                       {"count", std::int64_t{2}},
+                       {"mode", std::string("prepend")}},
+            .weights = {{.role = "token", .tensor = "tok"}}},
+           {.kind = "slice.spatial",
+            .params = {{"axis", std::int64_t{1}},
+                       {"rows", std::int64_t{0}},
+                       {"start", std::int64_t{2}}}},
+           {.kind = "reshape.spatial",
+            .params = {{"height", std::int64_t{0}}, {"width", std::int64_t{0}}}}}});
+  stage.links = {{.input = 0}, {.input = 1}, {.input = 2, .auxiliary = std::uint16_t{0}}};
+  spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+  spec::Canonicalize(model);
+  const std::array<BoundTensor, 1> bound{
+      BoundTensor{.name = "tok", .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({4, 2}))}};
+  const std::array<std::span<const BoundTensor>, 1> tables{bound};
+  const std::array owners{SpatialOwner{0, {3, 2, 4, 1}}, SpatialOwner{1, {2, 4, 4, 1}}};
+  Budget budget;
+  auto graph = BuildSpatialStep(model, tables, owners, budget.Payment());
+  ASSERT_TRUE(graph) << Failed(graph).value_or("");
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (SpatialShape{3, 2, 4, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (SpatialShape{2, 4, 4, 1}));
+  auto executor = ref::Executor::Create(graph->graph());
+  ASSERT_TRUE(executor);
+  ASSERT_TRUE(executor->BindValues(graph->weights()[0].tensor, Values(8, 24)));
+  const auto in0 = Values(24, 25);
+  const auto in1 = Values(32, 26);
+  ASSERT_TRUE(executor->BindValues(graph->graph().inputs()[0], in0));
+  ASSERT_TRUE(executor->BindValues(graph->graph().inputs()[1], in1));
+  ASSERT_TRUE(executor->Run());
+  auto out0 = executor->Values(graph->graph().outputs()[0]);
+  auto out1 = executor->Values(graph->graph().outputs()[1]);
+  ASSERT_TRUE(out0 && out1);
+  ASSERT_EQ(out0->size(), in0.size());
+  ASSERT_EQ(out1->size(), in1.size());
+  for (std::size_t i = 0; i < in0.size(); ++i) EXPECT_NEAR((*out0)[i], in0[i], 1e-6);
+  for (std::size_t i = 0; i < in1.size(); ++i) EXPECT_NEAR((*out1)[i], in1[i], 1e-6);
+}
+
 }  // namespace
 }  // namespace llmp::components

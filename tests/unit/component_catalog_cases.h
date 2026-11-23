@@ -1330,6 +1330,16 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                     .tensors = {{"tok", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))}},
                 },
                 CatalogSpatialCase{
+                    .label = "prepend_multi",
+                    .ref = MakeRef("token.spatial", 1,
+                                   {P("channels", I(2)), P("count", I(3)), P("mode", N("prepend"))},
+                                   {{.role = "token", .tensor = "tok"}}),
+                    .owner = SpatialOwner{0, {2, 2, 2, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {{"tok", ir::Dense(Encoding::kF32, ir::ShapeOf({2, 3}))}},
+                },
+                CatalogSpatialCase{
                     .label = "row_break",
                     .ref =
                         MakeRef("token.spatial", 1, {P("channels", I(2)), P("mode", N("row_break"))},

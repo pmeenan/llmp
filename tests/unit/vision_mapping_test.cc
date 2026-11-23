@@ -405,4 +405,51 @@ TEST(VisionMapping, AnUnmappedProjectorIsRefused) {
                                      source->tensors, source->container));
 }
 
+TEST(VisionMapping, NemotronSuperVlPlansRadioVisionEncoderStage) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650a835292c678994a1fa3fb653250fb508";
+  if (!std::filesystem::exists(dir / "config.json")) {
+    GTEST_SKIP() << "Nemotron 3.5 Super VL checkpoint not present";
+  }
+  auto source = im::ReadCheckpoint(dir);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->container, "safetensors");
+  EXPECT_EQ(source->architecture, "nemotron_h_omni");
+  const sp::Mapping* mapping =
+      im::FindImportMapping(source->container, source->architecture, "vision");
+  ASSERT_NE(mapping, nullptr);
+  EXPECT_EQ(mapping->architecture, "radio_vision");
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  EXPECT_EQ(plan->canonical.tensors.size(), 392U);
+  const auto& stage = plan->spec.stages.front();
+  const auto& input = stage.layers.front().components.front();
+  ASSERT_EQ(input.kind, "image.input");
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("align")->value), 32);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("min_pixels")->value), 1024 * 16 * 16);
+  EXPECT_EQ(std::get<std::int64_t>(input.Find("max_pixels")->value), 13312 * 16 * 16);
+  EXPECT_EQ(std::get<std::string>(input.Find("filter")->value), "bicubic");
+  EXPECT_EQ(std::get<std::string>(input.Find("span_layers")->value), "none");
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {512, 512, 3, 1}},
+                          llmp::components::SpatialOwner{1, {640, 480, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{16, 16, 4096, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{20, 15, 4096, 1}));
+  EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {500, 512, 3, 1}));
+}
+
 }  // namespace

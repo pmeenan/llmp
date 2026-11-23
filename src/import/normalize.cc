@@ -1345,6 +1345,9 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       if (spec::MatchesCanonicalKey(m, key, selected_keys[i])) return selected_values[i];
     return nullptr;
   };
+  // Transformers hybrid configs (e.g. NemotronH_Omni_Reasoning_V3's llm_config)
+  // may omit `num_hidden_layers` when `layers_block_type` / `layer_type_key`
+  // explicitly enumerates every layer.
   if (layers == 0 && !m.layer_type_key.empty()) {
     if (const auto* schedule = value_for(m.layer_type_key)) {
       std::size_t count = 0;

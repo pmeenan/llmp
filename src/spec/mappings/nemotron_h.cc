@@ -389,7 +389,7 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
 constexpr auto kNemotronHAuxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 55> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 56> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"auto_map.", "transformers custom modeling class provenance"};
@@ -424,6 +424,7 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"num_local_experts", "parent model expert count"};
   out[next++] = AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss weight"};
   out[next++] = AuxiliaryNamespace{"sound_config", "multimodal audio encoder config"};
+  out[next++] = AuxiliaryNamespace{"sound_config.", "multimodal audio encoder config fields"};
   out[next++] = AuxiliaryNamespace{"downsample_ratio", "multimodal vision pixel shuffle ratio"};
   out[next++] = AuxiliaryNamespace{"force_image_size", "multimodal vision input size"};
   out[next++] = AuxiliaryNamespace{"image_tag_type", "multimodal image tag format"};
@@ -450,13 +451,15 @@ constexpr auto kNemotronHAuxiliary = [] {
   return out;
 }();
 
-constexpr std::array<std::string_view, 6> kNemotronHNulls{
+constexpr std::array<std::string_view, 8> kNemotronHNulls{
     "moe_latent_size",
     "sliding_window",
     "time_step_limit",
     "ssm.time_step_limit",
     "sound_config",
     "mtp_num_hidden_layers",
+    "sound_context_token_id",
+    "video_context_token_id",
 };
 
 constexpr auto kNemotronHSemantic = [] {
@@ -470,10 +473,12 @@ constexpr auto kNemotronHSemantic = [] {
   return out;
 }();
 
-constexpr std::array<std::string_view, 5> kNemotronHIgnoredPrefixes{
-    "mtp.", "model.mtp.", "backbone.mtp.", "vision_model.", "mlp1."};
+constexpr std::array<std::string_view, 8> kNemotronHIgnoredPrefixes{
+    "mtp.",           "model.mtp.",       "backbone.mtp.",  "language_model.mtp.",
+    "vision_model.",  "vision_projector.", "mlp1.",         "sound_encoder."};
 
-constexpr std::array<std::string_view, 14> kNemotronHIgnoredTensors{
+constexpr std::array<std::string_view, 15> kNemotronHIgnoredTensors{
+    "lm_head.input_scale",
     "backbone.layers.{layer}.mixer.in_proj.input_scale",
     "backbone.layers.{layer}.mixer.out_proj.input_scale",
     "backbone.layers.{layer}.mixer.q_proj.input_scale",

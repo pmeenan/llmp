@@ -316,6 +316,9 @@ constexpr std::array kPositionParams{
               .type = ParamType::kName,
               .required = false,
               .choices = kPositionCorners},
+    // With side: RADIO's Cropped Position Embedding (CPE) — bilinearly resize
+    // the square side x side table to max(w, h) x max(w, h) and crop [:w, :h].
+    ParamSpec{.name = "crop_square", .type = ParamType::kBool, .required = false, .fallback = 0},
     // Allow inputs shorter than `positions` (1-axis decoder tables: slice the
     // first width * height * images rows of the table).
     ParamSpec{.name = "slice", .type = ParamType::kBool, .required = false, .fallback = 0},
@@ -324,13 +327,17 @@ constexpr std::array kPositionParams{
     ParamSpec{
         .name = "constant_first", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
-constexpr std::array kPositionRoles{WeightRole{.name = "table", .encodings = kNormEncodings}};
+constexpr std::array kPositionRoles{
+    WeightRole{.name = "table",
+               .encodings = kNormEncodings,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b100}}};
 
 bool TwoAxes(const Instance& in) { return in.params.Int("axes") == 2; }
 bool SliceTable(const Instance& in) { return in.params.Flag("slice"); }
 bool ConstantFirst(const Instance& in) { return in.params.Flag("constant_first"); }
 std::uint64_t Side(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("side")); }
 bool HalfPixel(const Instance& in) { return in.params.Name("corners") == "half_pixel"; }
+bool CropSquare(const Instance& in) { return in.params.Flag("crop_square"); }
 // Output o's source position in a table of `side` resized to n.
 struct Sampling {
   double ratio = 0, bias = 0;
@@ -344,21 +351,21 @@ Sampling SamplingOf(std::uint64_t side, std::uint64_t n, bool half) {
   return {.ratio = n > 1 ? static_cast<double>(side - 1) / static_cast<double>(n - 1) : 0.0};
 }
 ir::TensorId IotaF32(ir::Builder& b, std::uint64_t n);
-// Bilinear weights, F32 [side, n]: output o's source s (SamplingOf:
-// aligned corners, o (side - 1) / (n - 1), 0 for n = 1; or half-pixel,
-// clamped to [0, side - 1]), weight max(0, 1 - |s - i|) at table index i.
-ir::TensorId CornerWeights(ir::Builder& b, ir::TensorId iota, std::uint64_t side, std::uint64_t n,
-                           bool half) {
-  const auto sampling = SamplingOf(side, n, half);
+// Bilinear weights, F32 [side, n_out]: output o in [0, n_out) samples a grid
+// of size `n_grid` (n_grid == n_out for direct resize; max(w, h) for CPE
+// crop_square) from a table of size `side`.
+ir::TensorId CornerWeights(ir::Builder& b, ir::TensorId iota, std::uint64_t side,
+                           std::uint64_t n_out, std::uint64_t n_grid, bool half) {
+  const auto sampling = SamplingOf(side, n_grid, half);
   const auto first = [&](std::uint64_t m) {
     return b.Cont(b.View(iota, ir::ShapeOf({m}), {4, m * 4, m * 4, m * 4}, 0));
   };
   const auto index =
-      b.Repeat(b.Reshape(first(side), ir::ShapeOf({side, 1})), ir::ShapeOf({side, n}));
+      b.Repeat(b.Reshape(first(side), ir::ShapeOf({side, 1})), ir::ShapeOf({side, n_out}));
   auto at =
-      b.Scale(first(n), static_cast<float>(sampling.ratio), static_cast<float>(sampling.bias));
+      b.Scale(first(n_out), static_cast<float>(sampling.ratio), static_cast<float>(sampling.bias));
   if (sampling.clamp) at = b.Clamp(at, 0.0F, static_cast<float>(side - 1));
-  const auto source = b.Repeat(b.Reshape(at, ir::ShapeOf({1, n})), ir::ShapeOf({side, n}));
+  const auto source = b.Repeat(b.Reshape(at, ir::ShapeOf({1, n_out})), ir::ShapeOf({side, n_out}));
   const auto distance = b.Unary(b.Sub(source, index), ir::UnaryFn::kAbs);
   return b.Unary(b.Scale(distance, -1.0F, 1.0F), ir::UnaryFn::kRelu);
 }
@@ -379,8 +386,9 @@ std::expected<std::vector<RoleShape>, std::string> PositionRoles(const Instance&
 }
 std::expected<FragmentOut, std::string> PositionEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};
-  if (TwoAxes(f.instance) || Side(f.instance) != 0)
-    return std::unexpected("a two-axis position table needs its value's planes");
+  if (TwoAxes(f.instance) || Side(f.instance) != 0 || HalfPixel(f.instance) ||
+      CropSquare(f.instance))
+    return std::unexpected("a two-axis or resized position table needs its value's planes");
   const auto& x = f.b.tensor(f.stream);
   if (!f.stream.valid() ||
       x.ne(0) != static_cast<std::uint64_t>(f.instance.params.Int("channels")) ||
@@ -390,8 +398,10 @@ std::expected<FragmentOut, std::string> PositionEmit(Fragment& f) {
   return FragmentOut{.stream = f.b.Add(f.stream, NormScale(f.b, f.Weight(0)))};
 }
 std::expected<void, std::string> PositionReference(RefIO& io) {
-  if (TwoAxes(*io.instance) || Side(*io.instance) != 0)
-    return std::unexpected("a two-axis position table's reference needs its value's planes");
+  if (TwoAxes(*io.instance) || Side(*io.instance) != 0 || HalfPixel(*io.instance) ||
+      CropSquare(*io.instance))
+    return std::unexpected(
+        "a two-axis or resized position table's reference needs its value's planes");
   const auto c = static_cast<std::uint64_t>(io.instance->params.Int("channels"));
   const auto n = static_cast<std::uint64_t>(io.instance->params.Int("positions"));
   if (io.rows() != n || io.stream.size() != c * n || io.weights.size() != 1 ||
@@ -403,8 +413,9 @@ std::expected<void, std::string> PositionReference(RefIO& io) {
 std::expected<SpatialShape, std::string> PositionShape(const Instance& in, SpatialShape shape,
                                                        std::optional<SpatialShape> auxiliary) {
   const auto positions = static_cast<std::uint64_t>(in.params.Int("positions"));
-  if (HalfPixel(in) && Side(in) == 0)
-    return std::unexpected("a position table's corners apply to a resized (side) table only");
+  if ((HalfPixel(in) || CropSquare(in)) && Side(in) == 0)
+    return std::unexpected(
+        "a position table's corners or crop_square apply to a resized (side) table only");
   if (const auto side = Side(in); side != 0) {
     if (TwoAxes(in) || auxiliary || !SpatialElements(shape) || shape.images != 1 ||
         side * side != positions || std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
@@ -444,18 +455,20 @@ std::expected<SpatialValue, std::string> ResizedPositionEmit(SpatialFragment& f)
   const std::uint64_t h = shape->height;
   const std::uint64_t c = shape->channels;
   const std::uint64_t side = Side(f.instance);
+  const std::uint64_t grid_w = CropSquare(f.instance) ? std::max(w, h) : w;
+  const std::uint64_t grid_h = CropSquare(f.instance) ? std::max(w, h) : h;
   const auto iota = IotaF32(b, std::max({side, w, h}));
   const auto table = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({c, side, side}));
   // [x, c, y] · columns' [x, w] -> [c y, w], as [y, c, w].
   const auto by_x =
       b.Reshape(b.Cont(b.Permute(table, {1, 0, 2, 3})), ir::ShapeOf({side, c * side}));
-  const auto across =
-      b.MatMul(by_x, CornerWeights(b, iota, side, w, HalfPixel(f.instance)));  // [c y, w]
+  const auto across = b.MatMul(
+      by_x, CornerWeights(b, iota, side, w, grid_w, HalfPixel(f.instance)));  // [c y, w]
   const auto by_y =
       b.Reshape(b.Cont(b.Permute(b.Reshape(across, ir::ShapeOf({c, side, w})), {1, 0, 2, 3})),
                 ir::ShapeOf({side, c * w}));
-  const auto resized =
-      b.MatMul(by_y, CornerWeights(b, iota, side, h, HalfPixel(f.instance)));  // [c w, h]
+  const auto resized = b.MatMul(
+      by_y, CornerWeights(b, iota, side, h, grid_h, HalfPixel(f.instance)));  // [c w, h]
   // [c, w, h] -> planes [w, h, c].
   const auto planes = b.Cont(b.Permute(b.Reshape(resized, ir::ShapeOf({c, w, h})), {2, 0, 1, 3}));
   return SpatialValue{b.Add(b.Cont(f.input), b.Reshape(planes, ir::ShapeOf({w, h, c, 1}))), *shape};
@@ -538,16 +551,18 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
     const std::uint64_t c = shape->channels;
     if (table.size() != c * side * side)
       return std::unexpected("a resized position table reference's table differs");
+    const std::uint64_t grid_w = CropSquare(io.instance) ? std::max(w, h) : w;
+    const std::uint64_t grid_h = CropSquare(io.instance) ? std::max(w, h) : h;
     io.output.resize(io.input.size());
     for (std::uint64_t ch = 0; ch < c; ++ch)
       for (std::uint64_t y = 0; y < h; ++y)
         for (std::uint64_t x = 0; x < w; ++x) {
           double sum = 0;
           for (std::uint64_t j = 0; j < side; ++j) {
-            const double wy = CornerWeight(j, y, side, h, HalfPixel(io.instance));
+            const double wy = CornerWeight(j, y, side, grid_h, HalfPixel(io.instance));
             if (wy == 0) continue;
             for (std::uint64_t i = 0; i < side; ++i) {
-              const double wx = CornerWeight(i, x, side, w, HalfPixel(io.instance));
+              const double wx = CornerWeight(i, x, side, grid_w, HalfPixel(io.instance));
               if (wx != 0) sum += wx * wy * table[ch + (c * (i + (side * j)))];
             }
           }
@@ -1298,30 +1313,44 @@ const SpatialOps kStandardize{StandardizeShape, StandardizeEmit, StandardizeRefe
 
 // -------------------------------------------------------------- token.spatial
 
-// Insert a learned 1-D token [channels] into a spatial value [w, h, c, 1]:
-// - "append": appends the token after all w * h patches, outputting
-//   [1, w * h + 1, c, 1] (Llama 4's trailing CLS token).
-// - "row_break": appends the token after each row 0 .. h - 2 of the grid,
+// Insert learned token(s) into a spatial value [w, h, c, 1]:
+// - "append": appends `count` tokens after all w * h patches, outputting
+//   [1, w * h + count, c, 1] (Llama 4's trailing CLS token).
+// - "prepend": prepends `count` tokens before all w * h patches, outputting
+//   [1, count + w * h, c, 1] (RADIO's CLS + register prefix tokens).
+// - "row_break": appends 1 token after each row 0 .. h - 2 of the grid,
 //   outputting [1, w * h + h - 1, c, 1] (Pixtral's [IMG_BREAK] separator).
-constexpr std::array<std::string_view, 2> kTokenModes{"append", "row_break"};
+constexpr std::array<std::string_view, 3> kTokenModes{"append", "prepend", "row_break"};
 constexpr std::array kTokenParams{
     ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
-    ParamSpec{.name = "mode", .type = ParamType::kName, .choices = kTokenModes}};
+    ParamSpec{.name = "mode", .type = ParamType::kName, .choices = kTokenModes},
+    ParamSpec{.name = "count",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 1024,
+              .fallback = 1}};
 constexpr std::array kTokenRoles{WeightRole{.name = "token", .encodings = kNormEncodings}};
 
 std::expected<std::vector<RoleShape>, std::string> TokenRoles(const Instance& in) {
   if (in.site != Site::kLayer) return std::unexpected("a spatial token requires a layer");
   const auto c = static_cast<std::uint64_t>(in.params.Int("channels"));
+  const auto count = static_cast<std::uint64_t>(in.params.Int("count"));
+  if (in.params.Name("mode") == "row_break" && count != 1)
+    return std::unexpected("row_break spatial token requires count == 1");
+  if (count > 1) return std::vector<RoleShape>{Role(0, {c, count})};
   return std::vector<RoleShape>{Role(0, {c})};
 }
 std::expected<SpatialShape, std::string> TokenShape(const Instance& in, SpatialShape shape,
                                                     std::optional<SpatialShape> auxiliary) {
+  const auto count = static_cast<std::uint64_t>(in.params.Int("count"));
   if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
-      std::cmp_not_equal(shape.channels, in.params.Int("channels")))
+      std::cmp_not_equal(shape.channels, in.params.Int("channels")) ||
+      (in.params.Name("mode") == "row_break" && count != 1))
     return std::unexpected("a spatial token's geometry differs");
   const std::uint64_t n = shape.width * shape.height;
   const std::uint64_t out_rows =
-      in.params.Name("mode") == "row_break" ? n + shape.height - 1 : n + 1;
+      in.params.Name("mode") == "row_break" ? n + shape.height - 1 : n + count;
   SpatialShape out{1, out_rows, shape.channels, 1};
   if (!SpatialElements(out)) return std::unexpected("a spatial token's output overflows");
   return out;
@@ -1334,8 +1363,10 @@ std::expected<SpatialValue, std::string> TokenEmit(SpatialFragment& f) {
   const std::uint64_t w = f.shape.width;
   const std::uint64_t h = f.shape.height;
   const std::uint64_t c = f.shape.channels;
-  const auto tok = NormScale(b, f.weights[0]);  // F32 [c]
-  if (f.instance.params.Name("mode") == "row_break") {
+  const auto count = static_cast<std::uint64_t>(f.instance.params.Int("count"));
+  const auto mode = f.instance.params.Name("mode");
+  const auto tok = NormScale(b, f.weights[0]);  // F32 [c] or [c, count]
+  if (mode == "row_break") {
     const auto tok_rep = b.Repeat(b.Reshape(tok, ir::ShapeOf({1, 1, c, 1})), ir::ShapeOf({1, h, c, 1}));
     const auto cat = b.Concat(b.Cont(f.input), tok_rep, 0);  // [w + 1, h, c, 1]
     const std::uint64_t full = (w + 1) * h;
@@ -1344,10 +1375,11 @@ std::expected<SpatialValue, std::string> TokenEmit(SpatialFragment& f) {
         b.Cont(b.View(flat, ir::ShapeOf({out->height, c}), {4, full * 4, full * c * 4, full * c * 4}, 0));
     return SpatialValue{b.Reshape(sliced, ir::ShapeOf({1, out->height, c, 1})), *out};
   }
-  // append: [w * h, c] concat [1, c] along dim 0 -> [w * h + 1, c].
+  // append / prepend: [w * h, c] concat [count, c] along dim 0 -> [w * h + count, c].
   const auto flat = b.Reshape(b.Cont(f.input), ir::ShapeOf({w * h, c}));
-  const auto tok_row = b.Reshape(tok, ir::ShapeOf({1, c}));
-  const auto cat = b.Concat(flat, tok_row, 0);
+  const auto tok_rows =
+      count > 1 ? b.Cont(b.Transpose(tok)) : b.Reshape(tok, ir::ShapeOf({1, c}));
+  const auto cat = mode == "prepend" ? b.Concat(tok_rows, flat, 0) : b.Concat(flat, tok_rows, 0);
   return SpatialValue{b.Reshape(cat, ir::ShapeOf({1, out->height, c, 1})), *out};
 }
 std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
@@ -1357,16 +1389,18 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
   if (!out || !in_elems || !out_elems || io.input.size() != *in_elems || !io.auxiliary.empty() ||
       !io.carry.empty())
     return std::unexpected("a spatial token reference's operands differ");
+  const auto count = static_cast<std::uint64_t>(io.instance.params.Int("count"));
+  const auto mode = io.instance.params.Name("mode");
   std::span<const float> tok = !io.kernel.empty() ? io.kernel
                                : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
-  if (tok.size() != io.shape.channels)
+  if (tok.size() != io.shape.channels * count)
     return std::unexpected("a spatial token reference's weight differs");
   const std::uint64_t w = io.shape.width;
   const std::uint64_t h = io.shape.height;
   const std::uint64_t c = io.shape.channels;
   const std::uint64_t out_rows = out->height;
   io.output.assign(static_cast<std::size_t>(*out_elems), 0.0);
-  if (io.instance.params.Name("mode") == "row_break") {
+  if (mode == "row_break") {
     for (std::uint64_t ch = 0; ch < c; ++ch) {
       std::uint64_t dst = 0;
       for (std::uint64_t y = 0; y < h; ++y) {
@@ -1378,9 +1412,19 @@ std::expected<void, std::string> TokenReference(SpatialRefIO& io) {
     return {};
   }
   const std::uint64_t n = w * h;
+  if (mode == "prepend") {
+    for (std::uint64_t ch = 0; ch < c; ++ch) {
+      for (std::uint64_t k = 0; k < count; ++k)
+        io.output[k + (out_rows * ch)] = tok[ch + (c * k)];
+      for (std::uint64_t i = 0; i < n; ++i)
+        io.output[(count + i) + (out_rows * ch)] = io.input[i + (n * ch)];
+    }
+    return {};
+  }
   for (std::uint64_t ch = 0; ch < c; ++ch) {
     for (std::uint64_t i = 0; i < n; ++i) io.output[i + (out_rows * ch)] = io.input[i + (n * ch)];
-    io.output[n + (out_rows * ch)] = tok[ch];
+    for (std::uint64_t k = 0; k < count; ++k)
+      io.output[(n + k) + (out_rows * ch)] = tok[ch + (c * k)];
   }
   return {};
 }

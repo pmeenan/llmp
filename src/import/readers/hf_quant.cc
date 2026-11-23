@@ -351,7 +351,7 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       return Refuse(Rule::kConfig, "a quant_method that is not a string");
     }
     const std::string_view m = method->string();
-    if (m == "modelopt" || m == "modelopt_fp4") {
+    if (m == "modelopt" || m == "modelopt_fp4" || m == "modelopt_mixed") {
       auto q = ModelOpt(object);
       if (!q) {
         return std::unexpected(q.error());
@@ -1168,11 +1168,24 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
     return from_hf;
   }
   if (has_config && *from_hf != from_config) {
+    // ModelOpt 0.37 MIXED_PRECISION checkpoints can list extra quantized
+    // modules (e.g. MTP drafter layers) in hf_quant_config.json that
+    // config.json's quantization_config omits; accept when hf_quant_config.json
+    // is a conflict-free superset of config.json's layer map.
+    const bool compatible_layers =
+        (*from_hf).has_value() && from_config.has_value() &&
+        ((**from_hf).layers == from_config->layers ||
+         ((**from_hf).algorithm == "MIXED_PRECISION" &&
+          (**from_hf).layers.size() >= from_config->layers.size() &&
+          std::ranges::all_of(from_config->layers, [&](const auto& kv) {
+            const auto it = (**from_hf).layers.find(kv.first);
+            return it != (**from_hf).layers.end() && it->second == kv.second;
+          })));
     const bool compatible_exclusions = (*from_hf).has_value() && from_config.has_value() &&
                                        (**from_hf).method == from_config->method &&
                                        (**from_hf).algorithm == from_config->algorithm &&
                                        (**from_hf).scheme == from_config->scheme &&
-                                       (**from_hf).layers == from_config->layers &&
+                                       compatible_layers &&
                                        (**from_hf).block_rows == from_config->block_rows &&
                                        (**from_hf).block_cols == from_config->block_cols &&
                                        (**from_hf).bits == from_config->bits &&
