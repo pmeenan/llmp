@@ -39,6 +39,76 @@ one Spark and on two.
 
 ---
 
+## D-142: Performance qualification requires >= 1.000x parity on prefill and decode separately against the fastest reference (2026-11-23, status: accepted — owner direction 2026-11-23; supersedes D-085's 0.909x / 1.10x floor for performance qualification)
+
+**Decision.** For every supported model, quantization, and mode — existing and
+new — performance qualification requires matching or beating (`>= 1.000×`) the
+fastest applicable reference engine on **prefill and decode separately** at
+equivalent quality and precision.
+
+1. **No offsetting.** Faster prefill never offsets slower decode, faster decode
+   never offsets slower prefill, faster `C4` never offsets slower `C2`, and
+   faster whole-request wall time never excuses a slower phase. Keep
+   whole-request wall timing as a cross-check so work pushed outside a phase
+   window is still caught, never as a substitute for phase parity.
+2. **Matched comparison conditions.** Compare on the same hardware and current
+   OS/driver stack, same checkpoint and quantization, same activation and KV
+   precision, same cache state, same prompt and output lengths, same context
+   depth, and same concurrency (`C1`/`C2`/`C4` where applicable). Compare plain
+   decoding and speculative decoding separately. Name the fastest applicable
+   reference explicitly for each phase and workload point (for example, current
+   `llama.cpp`, `ExLlamaV3`, `vLLM`, `SGLang`, `TensorFold`, or upstream
+   modality reference).
+3. **Statistical rigor and uncertainty.** Use repeated, interleaved runs (ABBA
+   or balanced paired blocks) on an idle host (`--gpu`) and record uncertainty
+   (paired block ratios, 95% confidence interval, and spread; `tools/parity_gate.py`).
+   - Any reproducible loss (`< 1.000×`) is an open performance gap, however
+     small.
+   - Inconclusive results near `1.000×` are classified `unresolved` and must be
+     rerun with sufficient repeats/blocks.
+   - Declaring `parity` within measurement resolution requires a predeclared,
+     justified equivalence bound (one-sided non-inferiority within that bound).
+     Overlapping min–max ranges alone never establish equivalence or parity.
+4. **Separate serving approval from performance qualification.** Track
+   **approved for serving** (`approvals.cc` serving admission, quality-gated
+   working models) separately from **performance-qualified** (`PerformanceStatus`:
+   `kUnmeasured`, `kUnresolved`, `kSlower`, `kQualified`). Keep working models
+   available for serving while their performance gaps are closed; never claim
+   performance qualification until every required cell passes under this rule.
+5. **Engineering discipline and fast iteration.** Treat every parity gap as a
+   debugging task: inspect the reference engine's source and binaries, compare
+   the expensive operations and the time between them (launch gaps, graph
+   capture, host overhead, workspace/layout choices), and fix the shared
+   implementation (D-107). **Run targeted kernel/operator measurements for just
+   the parts of the pipeline being worked on before running full end-to-end
+   comparisons**, so iteration stays fast on limited exclusive measurement
+   resources; run the full interleaved ABBA end-to-end comparison once the
+   targeted change closes the gap. If a cost is genuinely unavoidable due to
+   required llmpalooza behaviour (such as residency/catalog accounting or
+   paging invariants), measure that cost in isolation and bring it to the owner
+   before treating it as an exception.
+
+**Context.** Under D-085's coarse ~10% (`0.909×`–`1.10×`) floor, 53 of 94
+approved entries in `approvals.cc` landed with at least one cell `< 1.000×`
+(many at `0.91–0.99×` on prefill or `C2`/`C4` decode), and 40 more were
+unmeasured, stale, or non-interleaved ([audit scorecard](experiments/m35-perf-audit/scorecard.md)).
+On 2026-11-23 the owner tightened performance qualification to strict
+`>= 1.000×` per phase against the fastest applicable reference so no model is
+called performance-qualified while leaving reproducible speed on the table.
+
+**Consequences.**
+- D-085's 10-minute operational rule, memory-as-tradeoff rule, and
+  speed-before-bit-exactness rule remain in force; only its ~10% (`0.909×`/
+  `1.10×`) coarse floor for performance qualification is superseded.
+- `src/runtime/approvals.h` and `approvals.cc` carry `PerformanceStatus`
+  alongside serving approval; `docs/model-support.md` reports Serving and
+  Performance (D-142) separately; `docs/plan.md` reopens items closed under
+  the old `0.909×` floor; `tools/parity_gate.py` enforces ABBA paired-block
+  classification and no-offsetting verdicts.
+
+**Reopen if.** The owner explicitly relaxes the per-phase `>= 1.000×` floor or
+grants a measured, isolated exception for a specific llmpalooza invariant.
+
 ## D-141: Architecture mappings schedule layer visits; a looped transformer unrolls into one stage layer a visit over shared stored layers  (2026-11-20, status: decided by the orchestrator for slice INK-2, owner review pending; extends D-109's mapping vocabulary and D-107's one engine of shared components)
 
 **Decision.** A mapping may declare a layer schedule (`spec::LayerSchedule`):
@@ -4579,7 +4649,7 @@ given stream, whose handle and workspace they borrow.
 - The loose process-level memory comparison fails and the excess is
   llmpalooza's own.
 
-## D-085: Anything that runs longer than 10 minutes runs only when its result is needed  (2026-09-27, status: accepted; the owner added speed before bit exactness on 2026-09-28 and the tie-aware greedy rule on 2026-10-03; amends D-084's milestone-gate tiers, D-061's tiers, and how D-079's protocols are sized)
+## D-085: Anything that runs longer than 10 minutes runs only when its result is needed  (2026-09-27, status: accepted; the owner added speed before bit exactness on 2026-09-28 and the tie-aware greedy rule on 2026-10-03; amends D-084's milestone-gate tiers, D-061's tiers, and how D-079's protocols are sized; coarse ~10% / 0.909x–1.10x performance qualification floor superseded by D-142 on 2026-11-23)
 
 **Decision.** The owner, on 2026-09-27: any operation that takes more than
 10 minutes should run "only when actually necessary and not as part of any

@@ -53,6 +53,17 @@ struct SourceReceipt {
 // mapping's rule for its values, or a shared route's (component_build.cc).
 enum class ApprovedPolicy : std::uint8_t { kMapping, kMappingOrNone, kNone };
 
+// Performance qualification status under D-142 (>= 1.000x on prefill and
+// decode separately against the fastest applicable reference in interleaved
+// runs), tracked independently from serving approval so working models stay
+// served while performance gaps are closed.
+enum class PerformanceStatus : std::uint8_t {
+  kUnmeasured,
+  kUnresolved,
+  kSlower,
+  kQualified,
+};
+
 // An importer transform the artifact records (D-113): an applied fold (by
 // its name) or relayout (by the layout its sources held, format::Info's
 // name), the tensors it covers and the SHA-256 of their names, sorted, each
@@ -103,6 +114,9 @@ struct Approval {
   // The mapping its spec was synthesized by (its policies; a drafter's
   // composition and drafting recipe); null: its architecture's.
   const spec::Mapping& (*mapping)() = nullptr;
+  // Performance qualification under D-142, tracked separately from serving
+  // approval.
+  PerformanceStatus performance = PerformanceStatus::kUnmeasured;
 };
 
 std::span<const Approval> Approvals();
@@ -121,6 +135,7 @@ struct ImageApproval {
   std::span<const SourceReceipt> sources{};
   std::string_view spec{};
   std::span<const Approval> components{};
+  PerformanceStatus performance = PerformanceStatus::kUnmeasured;
 };
 
 // One component of an approved kSpeech composition, paired with its role in
@@ -146,6 +161,7 @@ struct SpeechApproval {
   std::span<const SourceReceipt> sources{};
   std::string_view spec{};
   std::span<const SpeechComponentApproval> components{};
+  PerformanceStatus performance = PerformanceStatus::kUnmeasured;
 };
 // NOLINTEND(readability-redundant-member-init)
 

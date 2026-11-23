@@ -2352,7 +2352,8 @@ constexpr std::array kApprovals{
              .spec = "5d9a04370e581d5bddc1eeda9b1c4eb6222372ec5bd0d3db723bafacc999c28f",
              .tied_output = true,
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "gemma-3-4b-it-qat-q4_0",
              .label = "Gemma3",
              .architecture = "gemma3",
@@ -2364,7 +2365,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 131072,
              .max_slots = 4,
-             .wide_context = 4096},
+             .wide_context = 4096,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 2 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL,
     // docs/experiments/m35-f9d/README.md): 4-slot contamination 0.0, speed against vLLM v0.33.0
     // passes every D-085 cell (8K prefill 0.971x, 1K prefill 0.951x, 8K decode 1.230x,
@@ -2381,7 +2383,8 @@ constexpr std::array kApprovals{
              .spec = "f697b5ae0cba36c4ff932baf72e3ebc2bdb5f3ea41b6d063b2d509e10764aa8c",
              .tied_output = true,
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 3 27B-it BF16 safetensors (F9d + F9d-BF16-PREFILL,
     // docs/experiments/m35-f9d/README.md): short Q-gate PASS (mean |dNLL| 0.02801 <= 0.035),
     // 4-slot contamination 0.0, speed against vLLM v0.33.0 passes 8K prefill (0.917x) and all
@@ -2399,7 +2402,8 @@ constexpr std::array kApprovals{
              .spec = "0c306d8b7f156b4cdc65cc1ba25478dfc652d31c8ad78c3ed5fb9b6f053f871b",
              .tied_output = true,
              .max_context = 16384,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "gemma-4-26b-a4b-it-ud-q4_k_m",
              .label = "Gemma26",
              .architecture = "gemma4",
@@ -2412,7 +2416,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners,
-             .gates = kGemma4Experts},
+             .gates = kGemma4Experts,
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-31b-it-ud-q4_k_xl",
              .label = "Gemma31",
              .architecture = "gemma4",
@@ -2423,7 +2428,8 @@ constexpr std::array kApprovals{
              .spec = "c0f37f67eb41ae311aa5ccbc700c4bd2a33921a7725ba6737a0e0873afd4705d",
              .tied_output = true,
              .max_context = kGemma4Context,
-             .max_slots = kGemma4Owners},
+             .max_slots = kGemma4Owners,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 26B-A4B EXL3 (D2f-2e): quality against transformers BF16 in Gemma 4's own
     // turn inside the truth-spread bounds at both rates, speed against ExLlamaV3 v1.6.6
     // inside D-085 (decode 0.96-1.04x, prefill 1.18x at 2,048 tokens); envelope C4 at
@@ -2441,7 +2447,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
-             .gates = kGemma4Experts},
+             .gates = kGemma4Experts,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "gemma-4-26b-a4b-it-exl3-4.10bpw",
              .label = "Gemma26 EXL3 4.10",
              .architecture = "gemma4",
@@ -2454,7 +2461,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma426bTrellisContext,
              .max_slots = kGemma426bTrellisOwners,
-             .gates = kGemma4Experts},
+             .gates = kGemma4Experts,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 26B-A4B NVFP4 (G4-NV-26B + G4-NV-26B-PF2, docs/experiments/m35-g4nv26/README.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
     // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
@@ -2473,7 +2481,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma426bNvfp4Context,
              .max_slots = kGemma426bNvfp4Owners,
-             .gates = kGemma4Experts},
+             .gates = kGemma4Experts,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 31B EXL3 (G4-31): quality against transformers BF16 in Gemma 4's own turn inside
     // the truth-spread bounds at 4.00, 3.00 and 2.00 bpw (mul1; the 4.00 control's one
     // fresh-row n512 PPL miss is diagnosed as one document's FA2 prefill one-off, not a native
@@ -2489,7 +2498,8 @@ constexpr std::array kApprovals{
              .spec = "6891a366e218659224c95b5604746610f86ffaa0a14eb3558d6d26ae0330df83",
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
-             .max_slots = kGemma431TrellisOwners},
+             .max_slots = kGemma431TrellisOwners,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "gemma-4-31b-it-exl3-3.00bpw",
              .label = "Gemma31 EXL3 3.00",
              .architecture = "gemma4",
@@ -2500,7 +2510,8 @@ constexpr std::array kApprovals{
              .spec = "6891a366e218659224c95b5604746610f86ffaa0a14eb3558d6d26ae0330df83",
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
-             .max_slots = kGemma431TrellisOwners},
+             .max_slots = kGemma431TrellisOwners,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "gemma-4-31b-it-exl3-2.00bpw",
              .label = "Gemma31 EXL3 2.00",
              .architecture = "gemma4",
@@ -2511,7 +2522,8 @@ constexpr std::array kApprovals{
              .spec = "6891a366e218659224c95b5604746610f86ffaa0a14eb3558d6d26ae0330df83",
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
-             .max_slots = kGemma431TrellisOwners},
+             .max_slots = kGemma431TrellisOwners,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 31B NVFP4 (G4-31B-NVFP4, docs/experiments/m35-g4-31b-nvfp4/README.md):
     // quality against transformers BF16 sdpa and vLLM v0.33.0 on 5,115 turn rows inside the
     // pre-registered truth-spread bounds at n512/n8/n1; 4-slot contamination 0.0 max_abs_nll_diff;
@@ -2528,7 +2540,8 @@ constexpr std::array kApprovals{
              .spec = "c9e97caa32cd0b28fe254b5a092cd361c787ec9e4baa5a75316b5bcd2d02c373",
              .tied_output = true,
              .max_context = kGemma431bNvfp4Context,
-             .max_slots = kGemma431bNvfp4Owners},
+             .max_slots = kGemma431bNvfp4Owners,
+             .performance = PerformanceStatus::kSlower},
     // Qwen3.8-27B EXL3 (REGATE-2): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) on a pre-registered 20-document corpus (20,460 rows) inside the
     // truth-spread bounds with the truth's eager-vs-sdpa spread added, at 512-, 64- and 1-row
@@ -2545,7 +2558,8 @@ constexpr std::array kApprovals{
              .inventory = "25925d4566f029c689e2a5041fa00f7d7be99bcf6fbdbbeaee6962fe971f9f1f",
              .spec = "24c44bd6ac7ec19b998096d2e3048cb95a25bb86047fa4432a22b4d930da13be",
              .max_context = kQwen38DenseTrellisContext,
-             .max_slots = kQwen38DenseTrellisOwners},
+             .max_slots = kQwen38DenseTrellisOwners,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "qwen3.8-27b-exl3-3.0bpw",
              .label = "Qwen3.8 27B EXL3 3.0",
              .architecture = "qwen3_5",
@@ -2556,7 +2570,8 @@ constexpr std::array kApprovals{
              .inventory = "f47f105c004abcfefb3dafb91b90781550d39d17fc6829e4147fb3bb6c4c5a6a",
              .spec = "24c44bd6ac7ec19b998096d2e3048cb95a25bb86047fa4432a22b4d930da13be",
              .max_context = kQwen38DenseTrellisContext,
-             .max_slots = kQwen38DenseTrellisOwners},
+             .max_slots = kQwen38DenseTrellisOwners,
+             .performance = PerformanceStatus::kSlower},
     // Qwen3.8-27B FP8 (NV4-REGATE + FP8-PREFILL): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) and vLLM v0.33.0 on a pre-registered 20-document corpus
     // (20,460 rows) inside the multi-geometry truth-spread bounds at 64- to 1,024-row chunks
@@ -2573,7 +2588,8 @@ constexpr std::array kApprovals{
              .inventory = "31654b0ddfba0e00f4f421184031e41842d6d8bfbf1bfb77fd1a42733542119a",
              .spec = "6421e643ab480a5914e9fa8d89948235c0a02ce382744ad9df39655abb1ad310",
              .max_context = kQwen38DenseFp8Context,
-             .max_slots = kQwen38DenseFp8Owners},
+             .max_slots = kQwen38DenseFp8Owners,
+             .performance = PerformanceStatus::kSlower},
     // Qwen3.8-27B NVFP4 (NV4-REGATE + Q27-NV4-BF16): quality against transformers BF16 sdpa
     // (Qwen/Qwen3.8-27B@37561816) and vLLM v0.33.0 on the pre-registered 20-document corpus
     // (20,460 rows, docs/experiments/m35-nv4regate) and against vLLM v0.33.0 on short (1,023
@@ -2592,12 +2608,14 @@ constexpr std::array kApprovals{
              .inventory = "05d68fefb374ce9041fd9fbad6b707fea355923f252584038e7b0a51f00105de",
              .spec = "79798be96ce47552b73f2b1e685de9d9d2e63f63e01a8648444be0a540b98105",
              .max_context = kQwen38DenseNvfp4Context,
-             .max_slots = kQwen38DenseNvfp4Owners},
+             .max_slots = kQwen38DenseNvfp4Owners,
+             .performance = PerformanceStatus::kSlower},
     // Qwen3.8-27B MLX 4-bit (F12-MLX-SPEED, docs/experiments/m35-f12-mlx/README.md):
     // 8/8 Q-gate PASS against TensorFold cb2ebf05 and BF16 truth (0 hard mismatches
     // vs TensorFold on short & depth, closer to truth on mean |dNLL| than TensorFold);
     // 4-slot contamination 0.0; 4/4 D-085 speed PASS (0.910x-0.946x TensorFold,
-    // greedy_ok=true at C1/C2/C4 across 3 rounds); envelope 40,960 context, 4 slots.
+    // greedy_ok=true at C1/C2/C4 across 3 rounds; slower under D-142); envelope 40,960
+    // context, 4 slots.
     Approval{.name = "qwen3.8-27b-mlx",
              .label = "Qwen3.8 27B MLX",
              .architecture = "qwen3_5",
@@ -2609,7 +2627,8 @@ constexpr std::array kApprovals{
              .inventory = "8b19517f36959cf4fca34777436fd4cd6a3ee1e45b642a4627173d08427e9f73",
              .spec = "213c3bb89f0f21e349de3504315db1f6090d06eb0053b5746f5df31e16aa0fa1",
              .max_context = 40960,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 31B EXL3 2.50 bpw mul1 and 3.00 bpw mcg: the first two gates' misses (1-3 of
     // 5,115 hard rows against the truth-spread bounds) stand on their corpora; on the
     // 20-document large-corpus re-gate (20,460 rows, the truth's eager-against-sdpa spread added
@@ -2625,7 +2644,8 @@ constexpr std::array kApprovals{
              .spec = "6891a366e218659224c95b5604746610f86ffaa0a14eb3558d6d26ae0330df83",
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
-             .max_slots = kGemma431TrellisOwners},
+             .max_slots = kGemma431TrellisOwners,
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-31b-it-exl3-3.00bpw-mcg",
              .label = "Gemma31 EXL3 3.00 mcg",
              .architecture = "gemma4",
@@ -2636,7 +2656,8 @@ constexpr std::array kApprovals{
              .spec = "6891a366e218659224c95b5604746610f86ffaa0a14eb3558d6d26ae0330df83",
              .tied_output = true,
              .max_context = kGemma431TrellisContext,
-             .max_slots = kGemma431TrellisOwners},
+             .max_slots = kGemma431TrellisOwners,
+             .performance = PerformanceStatus::kSlower},
     // Llama 4 Scout UD-Q4_K_XL (F7a): quality against llama.cpp v0.6.0 on the same file
     // inside bounds from its own spread (ten comparisons on the earlier artifact; the short
     // five re-run on this artifact 9f2cbb61, APPR 2026-11-20, README section 6), speed better
@@ -2655,7 +2676,8 @@ constexpr std::array kApprovals{
              .inventory = "0a7d891670796937bbeeb6567d5ba14b3e6a90ac39bf299e176d594818575349",
              .spec = "41086b2532accf19474d5e90db04397d41491a90703d453d0a694155f4d89a93",
              .max_context = 32768,
-             .max_slots = 12},
+             .max_slots = 12,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 E4B (F16e): each format re-passed its gate on X3's GGML patch 0017
     // (runtime afc46088…, job x3f-regate3, docs/experiments/m35-x3-pdl-verify).
     // Envelope: C4 at 8K. Inventories and spec: gemma4_small_models_test.cc.
@@ -2672,7 +2694,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "gemma-4-e4b-it-q4_k_m",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2684,7 +2707,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "gemma-4-e4b-it-bf16",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2696,7 +2720,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "gemma-4-e4b-it-qat-ud-q4_k_xl",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2708,7 +2733,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kUnmeasured},
     // qat UD-Q2_K_XL (F16e-rest): its TQ2_0 per-layer table pages through the
     // decode library's native rows (docs/experiments/m35-f16-gemma4-e4b, section 8).
     Approval{.name = "gemma-4-e4b-it-qat-ud-q2_k_xl",
@@ -2722,7 +2748,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "gemma-4-e4b-it-qat-q4_0",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -2734,7 +2761,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kUnmeasured},
     // E2B Q8_0 (F16f-a): quality against transformers BF16 in its turn (F16f-q),
     // envelope C4 at 8K as E4B's. Spec and inventory: gemma4_small_models_test.cc.
     Approval{.name = "gemma-4-e2b-it-q8_0",
@@ -2748,7 +2776,8 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
-             .gates = kGemma4PerLayer},
+             .gates = kGemma4PerLayer,
+             .performance = PerformanceStatus::kUnresolved},
     // Gemma 4 12B-it GGUF Q8_0 and Q4_K_M (G4-12, docs/experiments/m35-g4-12/README.md):
     // quality against llama.cpp v0.9.0 (cd959bae) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds; 4-slot
@@ -2765,7 +2794,8 @@ constexpr std::array kApprovals{
              .spec = "2905d2e538605499ca7e1bb7740fa1eb2c10f10df5294d34cd109e7b6eb6d402",
              .tied_output = true,
              .max_context = kGemma412bContext,
-             .max_slots = kGemma412bOwners},
+             .max_slots = kGemma412bOwners,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "gemma-4-12b-it-q4_k_m",
              .label = "Gemma4 12B",
              .architecture = "gemma4",
@@ -2776,7 +2806,8 @@ constexpr std::array kApprovals{
              .spec = "2905d2e538605499ca7e1bb7740fa1eb2c10f10df5294d34cd109e7b6eb6d402",
              .tied_output = true,
              .max_context = kGemma412bContext,
-             .max_slots = kGemma412bOwners},
+             .max_slots = kGemma412bOwners,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",
@@ -2789,7 +2820,8 @@ constexpr std::array kApprovals{
              .max_context = 262144,
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
-             .target = "gemma-4-26b-a4b-it-ud-q4_k_m"},
+             .target = "gemma-4-26b-a4b-it-ud-q4_k_m",
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "mtp-gemma-4-31b-it",
              .label = "Gemma31 assistant",
              .architecture = "gemma4-assistant",
@@ -2802,7 +2834,8 @@ constexpr std::array kApprovals{
              .max_context = 262144,
              .max_slots = 4,
              .policy = ApprovedPolicy::kNone,
-             .target = "gemma-4-31b-it-ud-q4_k_xl"},
+             .target = "gemma-4-31b-it-ud-q4_k_xl",
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "qwen2.5-0.5b-instruct-fp16",
              .label = "Qwen2.5 FP16",
              .architecture = "qwen2",
@@ -2812,7 +2845,8 @@ constexpr std::array kApprovals{
              .inventory = "f80c4d5b2a974a164fe890b3695da3d94cf6f3526266df12ac67799bc0d90ac2",
              .spec = "d673370e16b0b37fe06a16305abcf032842a8d792afa6b9e30f77e10027f5403",
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.0bpw",
              .label = "Qwen2.5 EXL3 4.0",
              .architecture = "qwen2",
@@ -2822,7 +2856,8 @@ constexpr std::array kApprovals{
              .inventory = "fac1aa40c2bd7e690872017f3cc02712f886fd411f726f601312d9201fffad3c",
              .spec = "7d52f0cb668ef4a6e29ddad3d11c8cb482ee98e8646e095d9906a3397a941477",
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "qwen2.5-0.5b-instruct-exl3-4.5bpw",
              .label = "Qwen2.5 EXL3 4.5",
              .architecture = "qwen2",
@@ -2832,7 +2867,8 @@ constexpr std::array kApprovals{
              .inventory = "5d60dbe367c9e8dd7b5803bc69bf2d64cec762e4b65db795306e44cf0e46e426",
              .spec = "7d52f0cb668ef4a6e29ddad3d11c8cb482ee98e8646e095d9906a3397a941477",
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "llama-3.2-1b-instruct-q8_0",
              .label = "Llama 3.2 1B Q8_0",
              .architecture = "llama",
@@ -2843,7 +2879,8 @@ constexpr std::array kApprovals{
              .spec = "cbf7950a9a03027877b4ff8fe5d60d0abb2ada79a3dd397b710a5b405ebc6357",
              .tied_output = true,
              .max_context = 131072,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "llama-3.2-1b-instruct-q4_k_m",
              .label = "Llama 3.2 1B Q4_K_M",
              .architecture = "llama",
@@ -2854,7 +2891,8 @@ constexpr std::array kApprovals{
              .spec = "cbf7950a9a03027877b4ff8fe5d60d0abb2ada79a3dd397b710a5b405ebc6357",
              .tied_output = true,
              .max_context = 131072,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Phi-3.5-mini (F9a): LongRoPE, fused QKV and gate-up. Its envelope the
     // Q-gate's (10,240-id depth; the runtime's 131,072 is not exercised).
     Approval{.name = "phi35-mini-instruct-q8_0",
@@ -2867,7 +2905,8 @@ constexpr std::array kApprovals{
              .spec = "b20a0e3abfe1651c1af9d205d92454e956d97fcece4af045152ef44a09de3a7c",
              .tied_output = false,
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kUnresolved},
     // Command-R 7B (F9a): the GGUF's 8,192 context is the ceiling.
     Approval{.name = "command-r7b-12-2024-q8_0",
              .label = "Command-R 7B Q8_0",
@@ -2879,7 +2918,8 @@ constexpr std::array kApprovals{
              .spec = "7faaff35fd61118ab8c3d6fd88be8d63cef3515b84374e34f876b6b72e6db240",
              .tied_output = true,
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Llama 3.3 70B AWQ, GPTQ and compressed-tensors (F11): quality against
     // vLLM and an FP32 truth of the same weights passed (F11, F11-2a: short and
     // 10,240-id depth), and speed within D-085 of vLLM in every cell (F11-2d,
@@ -2894,7 +2934,8 @@ constexpr std::array kApprovals{
              .inventory = "07dedc984c9540c0d9b61af4ae5054eed4353f7ff964f532bbff759f1514d777",
              .spec = "97f4793d7a528829093c251255d2ed65b1ef1ff6b56fba074720530cc1b1e262",
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "llama-3.3-70b-instruct-gptq",
              .label = "Llama 3.3 70B GPTQ",
              .architecture = "llama",
@@ -2904,7 +2945,8 @@ constexpr std::array kApprovals{
              .inventory = "364477a29a0a2116ec7bd1b1d096b5c13e17535052d117a73c429a7016a55788",
              .spec = "37a8cdf7b94ae6c50050c4a1479d0b3a7fb515dc6aa375ad1bd6754a79b41b6d",
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "llama-3.3-70b-instruct-w4a16",
              .label = "Llama 3.3 70B W4A16",
              .architecture = "llama",
@@ -2914,7 +2956,8 @@ constexpr std::array kApprovals{
              .inventory = "006743cf60ae1d9cb6a01cb44ed5164402b92d47600a3e8d74d287a02fadf4c3",
              .spec = "37a8cdf7b94ae6c50050c4a1479d0b3a7fb515dc6aa375ad1bd6754a79b41b6d",
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Qwen3.8-27B Q4_K_M, the dense hybrid (F1): its envelope the Q-gate's
     // (docs/experiments/m35-qwen38-27b/README.md): twelve owners, the
     // trained context.
@@ -2927,7 +2970,8 @@ constexpr std::array kApprovals{
              .inventory = "62941a122dcbb457747931e82deb9b19108148d3d8592d827ad9f077ed37e7e8",
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 262144,
-             .max_slots = 12},
+             .max_slots = 12,
+             .performance = PerformanceStatus::kUnresolved},
     // Qwen3.5-4B NVFP4 GGUF (F17 + Q35-C9 + Q35-DQ + Q35-SPEED,
     // docs/experiments/m35-f17-qwen35/README.md, m35-q35dq/README.md):
     // closer to BF16 truth than llama.cpp on every metric (short & depth);
@@ -2945,7 +2989,8 @@ constexpr std::array kApprovals{
              .inventory = "63ce59456678dc15a778d844b81670cc12a6845f29da7e973a5e42e29a04f439",
              .spec = "5e42f65156693af4ed21da417295cb5ff842c485ed8a2eec75dd631fff5042bc",
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Its MTP drafter (P2a, `llmp import --component mtp --target`): one NextN
     // block, composed with the approved target above.
     Approval{.name = "mtp-qwen3.8-27b-q4_0",
@@ -2961,7 +3006,8 @@ constexpr std::array kApprovals{
              .max_slots = 12,
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
-             .mapping = &spec::mappings::Qwen35MtpMapping},
+             .mapping = &spec::mappings::Qwen35MtpMapping,
+             .performance = PerformanceStatus::kSlower},
     // Its DFlash2 drafter (P2b, `llmp import --component dflash2 --target`):
     // five conv-wrapped blocks over the target's injected features and a
     // candidate selector, composed with the approved target above; the
@@ -2982,7 +3028,8 @@ constexpr std::array kApprovals{
              .max_slots = 12,
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
-             .mapping = &spec::mappings::Dflash2GgufMapping},
+             .mapping = &spec::mappings::Dflash2GgufMapping,
+             .performance = PerformanceStatus::kSlower},
     // Bonsai-27B Q1_0 and Ternary-Bonsai-27B PQ2_0 (F9b + F9b-SPEED +
     // F9b-C1-SPEED, docs/experiments/m35-f9b/README.md and
     // docs/experiments/m35-f9b-speed/README.md): 10/10 Q-gate each against
@@ -2999,7 +3046,8 @@ constexpr std::array kApprovals{
              .inventory = "c136fb8f9a1a433834eca5055c64d1b629dcd5b22682c6bf49b72e7fd79bc80f",
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "ternary-bonsai-27b-pq2_0",
              .label = "Ternary Bonsai 27B PQ2_0",
              .architecture = "qwen35",
@@ -3009,7 +3057,8 @@ constexpr std::array kApprovals{
              .inventory = "9a4d2cbb6ff668b5ff93f88e6df169210da98399bdf85c410f4b3fbc89cc7302",
              .spec = "d4e40a07b426a5cfda5c812adcb8a3f960cd4500110186c72699f0e83bafaf19",
              .max_context = 10240,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Ornith 1.5 35B-A3B Q4_K_M, the routed-expert hybrid (F2): the trained
     // context and twelve owners. The Q-gate's pre-registered greedy rule held at
     // C1-C8 but failed at C12 (request 6, step 33, solo margin 0.871 against
@@ -3025,7 +3074,8 @@ constexpr std::array kApprovals{
              .inventory = "9b59b3dec6d40ca223fc82b76bfd50ef9136fd296b293be00131fc7732c7f0f2",
              .spec = "7e5854ba54a9dacce88113df6c156151b05cfa4863bc8f3315b110932e4c49c6",
              .max_context = 262144,
-             .max_slots = 12},
+             .max_slots = 12,
+             .performance = PerformanceStatus::kUnresolved},
     // gpt-oss-120b MXFP4 (F4, docs/experiments/m35-gpt-oss-120b/README.md):
     // the trained context and twelve owners (D-102: no count cap from a
     // speed cell). Failed cells accepted by the orchestrator, 2026-11-04: C12
@@ -3040,7 +3090,8 @@ constexpr std::array kApprovals{
              .inventory = "4955ff3fcceef564c7f1c0418240c2d3f59175277bfffbbed50bccb0e6ee4012",
              .spec = "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78",
              .max_context = 131072,
-             .max_slots = 12},
+             .max_slots = 12,
+             .performance = PerformanceStatus::kSlower},
     // gpt-oss-120b EXL3 4.02 bpw (GO-EXL3 + GO-EXL3-SPEED,
     // docs/experiments/m35-go-exl3/README.md and m35-go-exl3-speed/README.md):
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
@@ -3060,7 +3111,8 @@ constexpr std::array kApprovals{
              .spec = "25226cab410b645910bc6b7632dc9f4dadc213bdbe2d528ab8064e62fc749f21",
              .max_context = kGptOss120bTrellisContext,
              .max_slots = kGptOss120bTrellisOwners,
-             .mapping = &spec::mappings::GptOssMapping},
+             .mapping = &spec::mappings::GptOssMapping,
+             .performance = PerformanceStatus::kSlower},
     // MiMo-V2.6-Flash-RL EXL3 2.27 bpw (MIMO-EXL3 + MIMO-EXL3-SPEED,
     // docs/experiments/m35-mimo-exl3/README.md and m35-mimo-exl3-speed/README.md):
     // quality against ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103@31246ea7c9a8)
@@ -3082,7 +3134,8 @@ constexpr std::array kApprovals{
              .spec = "e83a84fbb87c5dcee85caec4126198c8b8b44a2c72fff8be0e7389d5aa24d78f",
              .max_context = kMimoV26FlashRlTrellisContext,
              .max_slots = kMimoV26FlashRlTrellisOwners,
-             .mapping = &spec::mappings::Mimo2Mapping},
+             .mapping = &spec::mappings::Mimo2Mapping,
+             .performance = PerformanceStatus::kSlower},
     // Nemotron 3 Super 120B-A12B NVFP4 (F11-Nemotron + F11-NEMOTRON-SPEED + APPR-F11-NEMOTRON,
     // docs/experiments/m35-f11-nemotron/README.md): quality against vLLM v0.33.0
     // (b512/b1024/b2048) passes short 3/3 and depth 2/3 (b512 PPL -1.4027% lower/better than
@@ -3103,7 +3156,8 @@ constexpr std::array kApprovals{
              .spec = "cb2096a5923b4116df7f87ed2a19492dd1b3e4296f04ef2e7bd7b1465813117a",
              .max_context = kNemotron3SuperNvfp4Context,
              .max_slots = kNemotron3SuperNvfp4Owners,
-             .mapping = &spec::mappings::NemotronHMapping},
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kSlower},
     // Nemotron 3.5 Bolt 74B-A9B-24GB (NB-Bolt-74B + NB-Bolt-74B-SPEED + APPR-NB-BOLT,
     // docs/experiments/m35-nb-bolt/README.md): quality against vLLM v0.33.0
     // (b512/b1024/b2048) passes 6/6 short & depth, 4-slot contamination clean
@@ -3123,7 +3177,8 @@ constexpr std::array kApprovals{
              .spec = "0a59654faed33707adfce2a369e329d049439bd8f09fa4dcdf4d9784edf392c5",
              .max_context = kNemotron35Bolt74bContext,
              .max_slots = kNemotron35Bolt74bOwners,
-             .mapping = &spec::mappings::NemotronHMapping},
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kSlower},
     // Nemotron 3.5 Lightning 30B-A3B NVFP4 (NB-Lightning + NB-Lightning-SPEED +
     // NB-Lightning-Truth, docs/experiments/m35-nb-lightning/README.md): independent PyTorch/HF
     // BF16-dequant truth (NemotronHForCausalLM, truth_ppl 13.9365) resolves the matched-KV
@@ -3148,7 +3203,8 @@ constexpr std::array kApprovals{
              .spec = "25034825ef253f06ecc9852eedba7d3396a986888e5eb902d97c63d4fdf98fa5",
              .max_context = kNemotron35Lightning30bContext,
              .max_slots = kNemotron35Lightning30bOwners,
-             .mapping = &spec::mappings::NemotronHMapping},
+             .mapping = &spec::mappings::NemotronHMapping,
+             .performance = PerformanceStatus::kSlower},
     // Inkling 2 Mini NVFP4 + MXFP8 (INK-4b + INK-10 + APPR-INK,
     // docs/experiments/m35-ink4/README.md, docs/experiments/m35-ink10/README.md):
     // INK-4b depth 6/6 PASS vs vLLM 8192 & short closer to F32 truth than vLLM;
@@ -3169,7 +3225,8 @@ constexpr std::array kApprovals{
              .spec = "0e3890e02ba48a5443bf2eaae54a7c978369748ebe121f3da457a75538456292",
              .max_context = kInkling2MiniContext,
              .max_slots = kInkling2MiniOwners,
-             .mapping = &spec::mappings::InklingMapping},
+             .mapping = &spec::mappings::InklingMapping,
+             .performance = PerformanceStatus::kSlower},
     // gpt-oss-20b MXFP4 (GO-20B, docs/experiments/m35-go20b/README.md): quality
     // against llama.cpp v0.6.0 (d8123504) on short (1,023 targets) and depth
     // (9,215 targets) inside the pre-registered 5-geometry self-variance bounds;
@@ -3185,7 +3242,8 @@ constexpr std::array kApprovals{
              .inventory = "c427aa0dea69b60fe419fd482acac3c582f371fef4971509b09e665d6a28fbed",
              .spec = "2005bfc02f4649663d415185fe1dfdda41d790e024aaa169959ee69e977aad68",
              .max_context = kGptOss20bMxfp4Context,
-             .max_slots = kGptOss20bMxfp4Owners},
+             .max_slots = kGptOss20bMxfp4Owners,
+             .performance = PerformanceStatus::kUnresolved},
     // Muse Glimmer 30B Q4_K_M (F3, docs/experiments/m35-muse-glimmer-30b/README.md):
     // the trained context and twelve owners.
     Approval{.name = "muse-glimmer-30b-q4_k_m",
@@ -3197,7 +3255,8 @@ constexpr std::array kApprovals{
              .inventory = "afb25698f15cf33d54ec0f49fdbb184882fa7fba1749e9f9098beb7b58cb3711",
              .spec = "93ebbd1d7f0b329800dab020d6439cc799b09b7f7750924a6689602fce441b60",
              .max_context = 131072,
-             .max_slots = 12},
+             .max_slots = 12,
+             .performance = PerformanceStatus::kSlower},
     // unsloth's GLM-4.7-Flash Q8_0 GGUF (slice F5, docs/experiments/m35-glm-4-7-flash):
     // the Q-gate's envelope (context 202,752 as the file states, 12 slots; D-102: no
     // count cap from a speed cell). Failed cell recorded, 2026-11-05: the C12
@@ -3212,7 +3271,8 @@ constexpr std::array kApprovals{
              .inventory = "ea2a9e2d1d882396c844af505f36618cdb2472daca8031113afc4371f50fbea8",
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = 202752,
-             .max_slots = 12},
+             .max_slots = 12,
+             .performance = PerformanceStatus::kSlower},
     // unsloth's GLM-4.7-Flash MXFP4_MOE and Q4_K_M GGUFs (GLM-F5, GLM32K, GLM-MX-QGATE):
     // quality against transformers BF16 sdpa (zai-org/GLM-4.7-Flash@7dd20894) on short (1,023
     // targets at n512/n8/n1) inside the pre-registered truth-spread bounds, 4-slot contamination
@@ -3230,7 +3290,8 @@ constexpr std::array kApprovals{
              .inventory = "115c2ec06f735a270c5624004867e445939d8c4b7edd48525b5b5031903c3ebf",
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = kGlm47FlashQuantContext,
-             .max_slots = kGlm47FlashQuantOwners},
+             .max_slots = kGlm47FlashQuantOwners,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "glm-4.7-flash-q4_k_m",
              .label = "GLM-4.7-Flash GGUF",
              .architecture = "deepseek2",
@@ -3241,7 +3302,8 @@ constexpr std::array kApprovals{
              .inventory = "04ebeb6114b734706ec4ff7db12ef208cea3d18dc0ce65768358cfd22e93370b",
              .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
              .max_context = kGlm47FlashQuantContext,
-             .max_slots = kGlm47FlashQuantOwners},
+             .max_slots = kGlm47FlashQuantOwners,
+             .performance = PerformanceStatus::kUnresolved},
     // Kimi-Linear-48B-A3B-Instruct Q8_0 (F6-KIMI + F6-KIMI-SPEED,
     // docs/experiments/m35-f6-kimi/README.md and speed-opt.md): quality against
     // llama.cpp v0.9.0 (cd959bae b12110) on short (1,023 targets) and depth
@@ -3260,7 +3322,8 @@ constexpr std::array kApprovals{
              .inventory = "357665d2912665b6bf8c376d43ff44f16815df8ea818be35af6f7e12ca496e81",
              .spec = "402355efc0249fd3aa27f254004a25ace3c0bd59465bdcbea11cbf3d26a85d34",
              .max_context = kKimiLinearQ8Context,
-             .max_slots = kKimiLinearQ8Owners},
+             .max_slots = kKimiLinearQ8Owners,
+             .performance = PerformanceStatus::kUnresolved},
     // Mistral Small 4 119B (slice F8, docs/experiments/m35-f8-mistral-small-4): every
     // quant's Q-gate passed against llama.cpp (GGUF) or ExLlamaV3 v1.6.6 (EXL3) at short,
     // depth and long, and C4 contamination is clean (README section 3); 4 owners as
@@ -3278,7 +3341,8 @@ constexpr std::array kApprovals{
              .inventory = "3c0353e576a0a43fdb00a7f124d76f7b339a5e945383f0ae7f051af4ad1a8d51",
              .spec = "bd98481157f6a01244bac7e815ce1f0ac8cd9f0bdce7cd834287ad1b87c76a2c",
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kUnresolved},
     Approval{.name = "mistral-small-4-119b-ud-q4_k_xl",
              .label = "Mistral Small 4 GGUF",
              .architecture = "mistral4",
@@ -3289,7 +3353,8 @@ constexpr std::array kApprovals{
              .inventory = "6abf93eb17c012c12542724bff7fe5e6261493f0971f8c865a6d27804e844a64",
              .spec = "8c24c90e1f1a0ed228c5fd988f15c1315682a0e2148a9302e75bd4445b396245",
              .max_context = 8192,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kQualified},
     // Mistral Small 4 119B EXL3 2.03 / 3.03 / 4.03 bpw (APPR-MISTRAL4-EXL3; F8 Q-gates in
     // docs/experiments/m35-f8-mistral-small-4/README.md, KVB split in m35-kvb/README.md, and
     // F8-EXL3-SPEED in docs/experiments/m35-f8-exl3-speed/README.md): quality against ExLlamaV3
@@ -3308,7 +3373,8 @@ constexpr std::array kApprovals{
              .inventory = "02eb806f9371ee6dc1bae79e540391403fa8b73962e121a25bcf1929714f25c0",
              .spec = "c7cf42bea27d4c1367bd5c1b480b0d073b119f5c60b4de6868f59eafeca3fd04",
              .max_context = 1048576,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "mistral-small-4-119b-exl3-3.03bpw",
              .label = "Mistral Small 4 EXL3 3.03",
              .architecture = "mistral3",
@@ -3320,7 +3386,8 @@ constexpr std::array kApprovals{
              .inventory = "6582af33dc2f64494659764be62a1f26628225e540b8071365a6231b0d18bc69",
              .spec = "c7cf42bea27d4c1367bd5c1b480b0d073b119f5c60b4de6868f59eafeca3fd04",
              .max_context = 1048576,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     Approval{.name = "mistral-small-4-119b-exl3-4.03bpw",
              .label = "Mistral Small 4 EXL3 4.03",
              .architecture = "mistral3",
@@ -3332,7 +3399,8 @@ constexpr std::array kApprovals{
              .inventory = "4ca001b83b53f1ecd5c17af70564c2eb38b7655625034e615146f50c4b36c675",
              .spec = "c7cf42bea27d4c1367bd5c1b480b0d073b119f5c60b4de6868f59eafeca3fd04",
              .max_context = 1048576,
-             .max_slots = 4},
+             .max_slots = 4,
+             .performance = PerformanceStatus::kSlower},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.
@@ -3346,7 +3414,8 @@ constexpr std::array kApprovals{
              .inventory = "a580f533d1b0ffe53e0650a17e5e479328cc8f3d1dd5aaeedb2987f7d0f1d01a",
              .spec = "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb",
              .max_context = 262144,
-             .max_slots = kAnyOwners},
+             .max_slots = kAnyOwners,
+             .performance = PerformanceStatus::kUnresolved},
     // The native import (`llmp import`), its experts and n-gram table relaid
     // out and its norms and A folded; served beside its drafter below bit for
     // bit as the v0 pair (docs/experiments/m36-numerical-audit/
@@ -3374,7 +3443,8 @@ constexpr std::array kApprovals{
              .max_context = 262144,
              .max_slots = kAnyOwners,
              .gates = kModelOptGates,
-             .mapping = &spec::mappings::Qwen38Mapping},
+             .mapping = &spec::mappings::Qwen38Mapping,
+             .performance = PerformanceStatus::kSlower},
     // Its MTP drafter (`llmp import --component mtp --draft-head`), with
     // Mia's selected head; composed with the approved native target.
     Approval{.name = "qwen3.8-flash-next-modelopt-mtp-mia47172",
@@ -3394,7 +3464,8 @@ constexpr std::array kApprovals{
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-flash-next-modelopt",
-             .mapping = &spec::mappings::Qwen38MtpMapping},
+             .mapping = &spec::mappings::Qwen38MtpMapping,
+             .performance = PerformanceStatus::kSlower},
     // Re-imported self-contained (SelfArt, 2026-11-16), its model type the
     // checkpoint's own (`qwen4_exp`, a dialect of this mapping); its payload
     // byte for byte the earlier import's.
@@ -3412,7 +3483,8 @@ constexpr std::array kApprovals{
              .max_context = 262144,
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
-             .mapping = &spec::mappings::Qwen38Mapping},
+             .mapping = &spec::mappings::Qwen38Mapping,
+             .performance = PerformanceStatus::kUnmeasured},
     // Its mapping deliberately has no policy rules: the engine's default
     // outside the shared route's own recipe.
     Approval{.name = "deepseek-v4-flash-0731-ud-q2_k_xl",
@@ -3426,7 +3498,8 @@ constexpr std::array kApprovals{
              .spec = "44c7eb37336be510acca6fe22ad676036bd8a40504593d1145e560879f7493de",
              .max_context = 1048576,
              .max_slots = kAnyOwners,
-             .policy = ApprovedPolicy::kMappingOrNone},
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kSlower},
     // antirez/deepseek-v4-gguf@f71f23d5's community GGUF (IQ2_XXS gate/up
     // experts, Q2_K down, F16 compressor APE, mixing and router tables),
     // imported natively as v1 e7c0d0e4. It lists no shared-expert clamps, so
@@ -3452,7 +3525,8 @@ constexpr std::array kApprovals{
              .spec = "ddaaa1d38bd6a501b9ef891bc0f639a70f41b19ff85a85674be5d77470e7a8e8",
              .max_context = 262144,
              .max_slots = 4,
-             .policy = ApprovedPolicy::kMappingOrNone},
+             .policy = ApprovedPolicy::kMappingOrNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "dspark-deepseek-v4-flash-0731-q8_0",
              .label = "DSpark",
              .architecture = "dflash",
@@ -3466,7 +3540,8 @@ constexpr std::array kApprovals{
              .max_context = 1048576,
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
-             .target = "deepseek-v4-flash-0731-ud-q2_k_xl"},
+             .target = "deepseek-v4-flash-0731-ud-q2_k_xl",
+             .performance = PerformanceStatus::kSlower},
     // EmbeddingGemma-2 (EMB + EMB-SPEED, docs/experiments/m35-emb/README.md): Q-gate PASS
     // (0.999990-0.999998 cosine vs HF FP32, 0 primitive fallbacks); exclusive --gpu speed gate
     // PASS (B=1 3.25x, B=8 2.65x, B=16 2.37x, B=32 1.82x vs HF transformers 5.22.1); envelope
@@ -3480,7 +3555,8 @@ constexpr std::array kApprovals{
              .inventory = "5a9478d8b986512aa4567051018af8e3aedd17636e120e641bbc5f8092ab8a1c",
              .spec = "16de729af5f6b735c5ac7eacf37cf9af1430e4a605938414b9ef5fd553b66e17",
              .max_context = 2048,
-             .max_slots = 16},
+             .max_slots = 16,
+             .performance = PerformanceStatus::kUnresolved},
 };
 
 // Qwen-Image-2.1 (Qwen/Qwen-Image-2.1@790c9263): the pipeline's kept files
@@ -3591,7 +3667,8 @@ constexpr std::array kImageApprovals{
                   .architecture = "QwenImage21Pipeline",
                   .sources = kQwenImageSources,
                   .spec = "ef266ac1b35803f731982a027d31e3656eb31ddd7fde94f4d549bc70ef70a88a",
-                  .components = kQwenImageComponents},
+                  .components = kQwenImageComponents,
+                  .performance = PerformanceStatus::kUnresolved},
 };
 
 }  // namespace
@@ -3635,7 +3712,8 @@ constexpr Approval Gemma4Vision(std::string_view name, std::span<const SourceRec
                   .tensors = 356,
                   .inventory = inventory,
                   .spec = spec,
-                  .policy = ApprovedPolicy::kNone};
+                  .policy = ApprovedPolicy::kNone,
+                  .performance = PerformanceStatus::kUnmeasured};
 }
 // Gemma 4 E4B's audio tower (the clip_audio mapping's gemma4a projector,
 // slice P4a): its encoder gate passed against transformers within its own
@@ -3710,7 +3788,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 439,
              .inventory = "3b77a8cd2336a8c1e2247bd1872f153ad916a5b9da8597ee762229b5ba741787",
              .spec = "0990acbb150bbbabc3605cd2fc2c081ccd48a31b777895c102f30654d4f47d4c",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Gemma4Vision("gemma-4-26b-a4b-it-vision-bf16", kGemma26VisionSources,
                  "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
                  "bbc2b94c43621eb9efb0fe1369fb0e834c0a5f057ec339d8a4f646863a4b2efe"),
@@ -3737,7 +3816,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 334,
              .inventory = "36143f70f22c4f381cff48ad01e6b49ab84ac7111ef34d1cbfbbca024d82e060",
              .spec = "33f9a4e442fdf376e840b19e56b975e25b0fbf537026bdaf990e3e061d0b12b1",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "clef-vision-bf16",
              .label = "Qwen3VLVision",
              .architecture = "clip",
@@ -3746,7 +3826,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 334,
              .inventory = "36143f70f22c4f381cff48ad01e6b49ab84ac7111ef34d1cbfbbca024d82e060",
              .spec = "33f9a4e442fdf376e840b19e56b975e25b0fbf537026bdaf990e3e061d0b12b1",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "clef-flash-vision-bf16",
              .label = "Qwen3VLVision",
              .architecture = "clip",
@@ -3755,7 +3836,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 334,
              .inventory = "33895af0af29bd033ca774615f54018277c29e3352c8128aa8db20d3b6a22e20",
              .spec = "3335e821e460446184a5d4a31974d436b9f0cba696e080fba02cca646d65a832",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kSlower},
     // Gemma 4 E4B's vision tower (the clip mapping's gemma4v with clipped
     // linears and no standardization, slice AUDIO-3): within transformers'
     // own BF16-vs-F32 spread on seven images
@@ -3771,7 +3853,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 211,
              .inventory = "965593141ee17d5a0c51953b4e3548b23023612a4276224886eac355c03bcbfe",
              .spec = "ff9c950382fce78560bf946b0a091c24f87fa560fd9285f0296587e02627cc99",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "gemma-4-e4b-it-audio-bf16",
              .label = "Gemma4Audio",
              .architecture = "clip",
@@ -3780,7 +3863,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 272,
              .inventory = "2da5ebf58c4bda7ad9701203235157280265cfb7acc8a254bee1de4b471864d7",
              .spec = "c68c36737a11c3f8f1e2e3f637d2ce4792939e4b216cda6433eff5d252da33d2",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "gemma-4-e4b-it-audio-safetensors",
              .label = "Gemma4Audio",
              .architecture = "gemma4",
@@ -3791,7 +3875,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 272,
              .inventory = "d01dbdf8d6242fcffac0adef8de5cf646e5b579901c6e6e2a6ef900853d639a1",
              .spec = "c1262c4d13d15a25a9c699691c29bfb5221378585b1c10064945d7769505e27f",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "mistral-small-4-119b-vision-bf16",
              .label = "PixtralVision",
              .architecture = "clip",
@@ -3800,7 +3885,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 223,
              .inventory = "bdcd9056d0b07f31cc420d832e4fd1d6d2c061462046abb100415517badc760a",
              .spec = "f5be0997019dfdbbbc75b6d2216dc64e851f8ead718151bde11c37ac39ef4a16",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
     Approval{.name = "llama-4-scout-17b-16e-vision-bf16",
              .label = "Llama4Vision",
              .architecture = "clip",
@@ -3809,7 +3895,8 @@ constexpr std::array kEncoderApprovals{
              .tensors = 554,
              .inventory = "834caf8b3cf1967a665ac61594cb29ebcbfffde0ac69363f2dcd2524098607ac",
              .spec = "deaafa2dedd073f0593e1cea2d5f6f3e33f4cdfb4625231cc9485967da1f6119",
-             .policy = ApprovedPolicy::kNone},
+             .policy = ApprovedPolicy::kNone,
+             .performance = PerformanceStatus::kUnmeasured},
 };
 // Approved kSpeech compositions (slices APPR-TTS, APPR-WH, P6c-TF32): Breeze-TTS-2 (P6b: 0.0% WER
 // vs upstream, exclusive --gpu speed gate appr-tts-speed2 on spark: 2.853x wall / 1.581x RTF
@@ -4316,25 +4403,29 @@ constexpr std::array kSpeechApprovals{
                    .architecture = "BreezeTTSSpeechPipeline",
                    .sources = {},
                    .spec = "4bb7bcc8177ba545dde0c7e43234b234916ad05b98864b1d1db2082add23860a",
-                   .components = kBreezeTts2Components},
+                   .components = kBreezeTts2Components,
+                   .performance = PerformanceStatus::kUnresolved},
     SpeechApproval{.name = "qwen3-tts-12hz-0.6b-customvoice",
                    .label = "Qwen3TTS06B",
                    .architecture = "Qwen3TTSSpeechPipeline",
                    .sources = {},
                    .spec = "13601afb6ba8ea47e7ee04401cd8544a4e24c4ba695c7bd3623c587a35037165",
-                   .components = kQwen3Tts06bCustomVoiceComponents},
+                   .components = kQwen3Tts06bCustomVoiceComponents,
+                   .performance = PerformanceStatus::kSlower},
     SpeechApproval{.name = "whisper-large-v3-turbo",
                    .label = "WhisperLargeV3Turbo",
                    .architecture = "WhisperForConditionalGeneration",
                    .sources = {},
                    .spec = "811bd98d0e9873310466ae9556d7495f24e728e69b9b54fd5c7e912dc56b12dd",
-                   .components = kWhisperLargeV3TurboComponents},
+                   .components = kWhisperLargeV3TurboComponents,
+                   .performance = PerformanceStatus::kSlower},
     SpeechApproval{.name = "kokoro-82m",
                    .label = "Kokoro82M",
                    .architecture = "KokoroModel",
                    .sources = kKokoro82mCompositionSources,
                    .spec = "79df2491a2bd891c38e398d841f39c75e530a2e3a6a345dade395d36505718f6",
-                   .components = kKokoro82mComponents},
+                   .components = kKokoro82mComponents,
+                   .performance = PerformanceStatus::kUnresolved},
 };
 }  // namespace
 

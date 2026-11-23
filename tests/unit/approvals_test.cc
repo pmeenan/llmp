@@ -241,4 +241,58 @@ TEST(Approvals, EverySpeechApprovalIsCompleteAndUnique) {
   EXPECT_EQ(rt::FindSpeechApproval("KokoroModel", {}, {}, {}), nullptr);
 }
 
+TEST(Approvals, PerformanceStatusIsTrackedSeparatelyFromServingApproval) {
+  std::size_t qualified = 0;
+  std::size_t unresolved = 0;
+  std::size_t unmeasured = 0;
+  std::size_t slower = 0;
+  auto count_status = [&](rt::PerformanceStatus status) {
+    switch (status) {
+      case rt::PerformanceStatus::kQualified:
+        ++qualified;
+        break;
+      case rt::PerformanceStatus::kUnresolved:
+        ++unresolved;
+        break;
+      case rt::PerformanceStatus::kUnmeasured:
+        ++unmeasured;
+        break;
+      case rt::PerformanceStatus::kSlower:
+        ++slower;
+        break;
+    }
+  };
+
+  for (const rt::Approval& a : rt::Approvals()) count_status(a.performance);
+  for (const rt::Approval& a : rt::EncoderApprovals()) count_status(a.performance);
+  for (const rt::ImageApproval& a : rt::ImageApprovals()) count_status(a.performance);
+  for (const rt::SpeechApproval& a : rt::SpeechApprovals()) count_status(a.performance);
+
+  const std::size_t total = rt::Approvals().size() + rt::EncoderApprovals().size() +
+                            rt::ImageApprovals().size() + rt::SpeechApprovals().size();
+  EXPECT_EQ(qualified + unresolved + unmeasured + slower, total);
+  EXPECT_GE(qualified, 1U);
+
+  // Spot-check serving approval remains intact regardless of D-142 performance status.
+  const rt::Approval* mistral = rt::FindApprovalNamed("mistral-small-4-119b-ud-q4_k_xl");
+  ASSERT_NE(mistral, nullptr);
+  EXPECT_EQ(mistral->performance, rt::PerformanceStatus::kQualified);
+
+  const rt::Approval* qwen_mlx = rt::FindApprovalNamed("qwen3.8-flash-next-mlx");
+  ASSERT_NE(qwen_mlx, nullptr);
+  EXPECT_EQ(qwen_mlx->performance, rt::PerformanceStatus::kUnmeasured);
+
+  const rt::Approval* llama70_awq = rt::FindApprovalNamed("llama-3.3-70b-instruct-awq");
+  ASSERT_NE(llama70_awq, nullptr);
+  EXPECT_EQ(llama70_awq->performance, rt::PerformanceStatus::kSlower);
+
+  const rt::SpeechApproval* kokoro = rt::FindSpeechApprovalNamed("kokoro-82m");
+  ASSERT_NE(kokoro, nullptr);
+  EXPECT_EQ(kokoro->performance, rt::PerformanceStatus::kUnresolved);
+
+  ASSERT_EQ(rt::ImageApprovals().size(), 1U);
+  EXPECT_EQ(rt::ImageApprovals()[0].name, "qwen-image-2.1");
+  EXPECT_EQ(rt::ImageApprovals()[0].performance, rt::PerformanceStatus::kUnresolved);
+}
+
 }  // namespace

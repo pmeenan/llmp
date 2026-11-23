@@ -85,7 +85,7 @@ and license/provenance obligations stay binding. (D-121)
   never dispatch. Kernels from GGML, ExLlamaV3, others or our own (on measured
   need) share one contract; the plan picks per operation, architecture and
   shape by correctness and speed; each engine at least as fast as its
-  reference end to end (D-085). No runtime plugin ABI. (D-028, D-052, D-053, D-080)
+  reference per phase (D-085, D-142). No runtime plugin ABI. (D-028, D-052, D-053, D-080)
 - **One engine of shared components; optimize once.** Models are component
   specs over our graph IR, not per-family code; an optimization lands in the
   component, pattern or lifecycle piece, never one model. Sharding is TP, PP
@@ -180,12 +180,18 @@ review → commit loop, the heavy path, the ground rules in brief.
    and will bite again); a third-party one also updates its docs/upstream/ entry.
 3. **Measure what a decision hangs on** on the real target or a current
    source; never present an estimate as a measurement; otherwise ship it and
-   see. Checks are coarse (D-085): ~10% slower? does it fit? — counters and a
-   few repeats (stricter: M3.6's 1% gate). Bounds are your judgment from
-   measured baselines, written down before the run (D-079). Only
-   license/provenance permissions, commits and load-bearing changes go to the
-   owner. nsys only to chase a counter gap; TensorFold re-pinned only at a
-   milestone's entry and exit.
+   see. Performance qualification requires `>= 1.000×` on prefill and decode
+   separately against the fastest applicable reference in repeated interleaved
+   (ABBA) runs with recorded uncertainty (D-142; no offsetting, serving
+   approval tracked separately from performance qualification; `tools/parity_gate.py`).
+   Iterate with targeted kernel/operator measurements on the pipeline part
+   being worked on before running full end-to-end comparisons (D-142).
+   Quick sanity checks stay cheap (D-085's 10-minute rule). Bounds are your
+   judgment from measured baselines, written down before the run (D-079). Only
+   license/provenance permissions, commits, load-bearing changes and isolated
+   unavoidable llmpalooza-overhead exceptions go to the owner. nsys only to
+   chase a counter gap; TensorFold re-pinned only at a milestone's entry and
+   exit.
 4. **Fix the docs the change makes wrong** in the same unit of work.
 5. **Commit only on the user's authorization** (D-075). The main agent has
    standing authorization (owner, 2026-10-04) to commit completed plan tasks of
@@ -296,28 +302,31 @@ review → commit loop, the heavy path, the ground rules in brief.
       measured option within memory; with several streams finish all work
       soonest, not fair time-sharing; cancel between chunks. A starvation bound
       (judgment default 60 s of unit time) reorders so no client times out,
-      never refuses or cancels (owner, 2026-10-20; D-102). A concurrency
-      gate that a decode-window metric fails may be judged on whole-run wall
-      throughput, so work a change pushes outside that window counts (owner,
-      2026-11-16).
+      never refuses or cancels (owner, 2026-10-20; D-102). Keep whole-request
+      wall throughput as a cross-check so work pushed outside a phase window is
+      still caught, never to offset a slower prefill or decode phase (D-142).
     - *Speed over bit-exactness, at the same quality.* Defaults may change bits
       but not quality; quality-for-speed trades (quantized KV or attention,
       approximate sampling, lossy transcodes, FP8 image linears) are per-alias
       modes, off by default (D-108, D-085). No v0 or retired-runner
       compatibility is owed (owner, 2026-10-15).
-    - *A speed-only feature must win where it runs (owner, 2026-11-15).*
-      D-085's 1.10x band is for changes not meant to change speed. A
-      speed-only feature (speculation, fast path, fusion) runs only where it is
-      at least 1.05x the better baseline (or a smaller gain shown by at least 3
-      runs per arm with non-overlapping ranges); elsewhere its policy picks the
-      baseline; running anywhere slower is a failed gate. Paper cuts count
-      (owner, 2026-11-16): by judgement, a change whose own part (operator,
-      stage) measures at least 1.05x faster may land with a smaller
-      end-to-end gain if no end-to-end cell regresses; record both. The policy is generic
-      and driven by measured costs first: make the shared pipeline as good as
-      it can be, then a family or model override may take the last few
-      percent, kept separate as an override on top, measured like any other
-      cell, never the first thing reached for (owner, 2026-11-15).
+    - *Performance qualification requires `>= 1.000×` per phase; a speed-only
+      feature must win where it runs (owner, 2026-11-15, 2026-11-23; D-142).*
+      Performance qualification requires `>= 1.000×` on prefill and decode
+      separately against the fastest applicable reference (no offsetting,
+      interleaved ABBA runs; serving approval tracked separately from
+      performance qualification). A speed-only feature (speculation, fast path,
+      fusion) runs only where it is at least 1.05x the better baseline (or a
+      smaller gain shown by at least 3 runs per arm with non-overlapping
+      ranges); elsewhere its policy picks the baseline; running anywhere slower
+      is a failed gate. Paper cuts count (owner, 2026-11-16): by judgement, a
+      change whose own part (operator, stage) measures at least 1.05x faster
+      may land with a smaller end-to-end gain if no end-to-end cell regresses;
+      record both. The policy is generic and driven by measured costs first:
+      make the shared pipeline as good as it can be, then a family or model
+      override may take the last few percent, kept separate as an override on
+      top, measured like any other cell, never the first thing reached for
+      (owner, 2026-11-15).
     - *Gates measure quality, not agreement (owner, 2026-11-05).* Compare with
       an independent truth (upstream code, exact FP32/BF16, a same-format
       reference) within its own measured variance on the axis tested; never
